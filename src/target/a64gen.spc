@@ -1136,6 +1136,9 @@ pub(package) struct Gen {
     // Under `shrink`, whether warm code accessed local stack slots via sp (CSR-only shrink-wrap: entry
     // allocates the stack frame, while callee-saved registers and x29/x30 stay deferred to `after`).
     warm_sp: bool,
+    // Whether `cr.lv.after` was pre-expanded by `reshrunk`, and how many homeless expansions ran.
+    shrink_preset: bool,
+    shrink_tries: u8,
     // Bottom-up IPRA clobber table (null when inactive), per-piece visibility, and computed mask.
     ipra_clob: *const u64,
     ipra_len: usize,
@@ -1356,6 +1359,10 @@ extend Gen {
                 continue;
             }
             let nm = o.name_of(r.sym);
+            if nm == place::TK_PRE_GP_SYM || nm == place::TK_BOTH_GP_SYM {
+                cm |= 0xFFFFFFFFu64 << 32;
+                continue;
+            }
             if nm.starts_with("__sc_tk.") || nm.starts_with("__sc_pk.") {
                 continue;
             }
@@ -3687,8 +3694,8 @@ extend Gen as gc::NativeGen {
         }
     }
 
-    fn tick_move_x(self: &mut Self, rd: u8) {
-        self.emit(a::mov_reg(false, rd, a::IP0));
+    fn tick_move_x(self: &mut Self, rd: u8, first: bool) {
+        self.emit(a::mov_reg(false, rd, ast::pick(first, a::IP1, a::IP0)));
     }
 
     fn shrink_inst_x(self: &Self, i: u32, t: Inst) bool {
@@ -3952,8 +3959,12 @@ extend Gen {
         // canary and the analysis of the body but its layout.
         if self.cr.again {
             self.cr.again = false;
-            self.cr.lv.after.truncate(0);
+            if !self.shrink_preset {
+                self.cr.lv.after.truncate(0);
+            }
         } else {
+            self.shrink_preset = false;
+            self.shrink_tries = 0;
             intrin::of_symbols(unsafe &*self.cr.pkg, b, "aarch64", &mut self.cr.itpl);
             fill(&mut self.cr.lay_at, 2 * b.pool.len(), NONE);
             self.cr.nlay = 0;
@@ -3985,7 +3996,11 @@ extend Gen {
         // The layout once shrink-wrapping chose the blocks it puts last (`shrinkable`, `after`), which made
         // it when it read the live ranges and chose none (`laid`).
         self.laid = false;
-        self.cr.shrink = !self.pm && !self.cr.no_shrink && self.shrinkable();
+        self.cr.shrink = if self.shrink_preset {
+            true
+        } else {
+            !self.pm && !self.cr.no_shrink && self.shrinkable()
+        };
         self.warm_sp = false;
         self.ecode.truncate(0);
         if !self.laid {
@@ -4019,6 +4034,13 @@ extend Gen {
         self.plan_homes();
         self.cr.seg_reset();
         if self.cr.shrink && self.cr.lv.homeless(&self.cr.want) {
+            if self.shrink_tries < 1 && b.insts.len() as u32 <= lv::WARM_SIZE && place::shrink_expand_homeless(
+                &mut self.cr,
+                self.scr,
+                ast::pick(self.scr == XSCR_LEAF || self.scr == XSCR_RARE, 12u32, 7u32),
+            ) {
+                return self.reshrunk(s, local);
+            }
             return self.unshrunk(s, local);
         }
         // The return address, the variadic arguments and an over-aligned frame are reached through x29;
@@ -4105,13 +4127,28 @@ extend Gen {
         return ast::pick(self.sp_args, a::SP, a::FP);
     }
 
+    // Retry shrink-wrapping `s` with an expanded `cr.lv.after` set that absorbs homeless warm blocks.
+    fn reshrunk(self: &mut Self, s: u32, local: bool) bool {
+        let prev_preset = self.shrink_preset;
+        self.shrink_tries += 1;
+        self.shrink_preset = true;
+        self.cr.again = true;
+        let ok = self.func_once(s, local);
+        self.shrink_preset = prev_preset;
+        self.shrink_tries -= 1;
+        return ok;
+    }
+
     // The warm code of shrink-wrapped function `s` needs the frame: once more, with the frame set up at the
     // entry.
     fn unshrunk(self: &mut Self, s: u32, local: bool) bool {
+        let prev_preset = self.shrink_preset;
+        self.shrink_preset = false;
         self.cr.no_shrink = true;
         self.cr.again = true;
         let ok = self.func_once(s, local);
         self.cr.no_shrink = false;
+        self.shrink_preset = prev_preset;
         return ok;
     }
 
@@ -4741,13 +4778,23 @@ extend Gen {
             } else {
                 k as i64
             };
-            if kv >= 0 && kv < 32 || kv < 0 && kv > -32 {
-                let m = if kv < 0 {
-                    -kv
-                } else {
-                    kv
-                };
-                self.emit(a::ccmp(sf, kv < 0, true, ra, m as u32, nzcv, run));
+            if kv >= 0 && kv < 32 {
+                self.emit(a::ccmp(sf, false, true, ra, kv as u32, nzcv, run));
+                self.cr.tmps = t0;
+                self.cr.lock = l0;
+                return lc;
+            }
+            if kv < 0 && kv > -32 {
+                self.emit(a::ccmn_imm(sf, ra, (-kv) as u32, nzcv, run));
+                self.cr.tmps = t0;
+                self.cr.lock = l0;
+                return lc;
+            }
+            // An unsigned or equality constant of the register's width whose negation is below 32:
+            // `ccmn` adds that negation, which sets every flag `ccmp` with the constant would.
+            let neg = 0u64.wrapping_sub(k) & mask_of(bits);
+            if !signed && bits >= 32 && neg != 0 && neg < 32 {
+                self.emit(a::ccmn_imm(sf, ra, neg as u32, nzcv, run));
                 self.cr.tmps = t0;
                 self.cr.lock = l0;
                 return lc;
@@ -8543,7 +8590,8 @@ extend Gen {
         return have;
     }
 
-    /// The tick thunks (`place::TK_PRE_SYM`, `TK_BOTH_SYM`) in the object that defines `__sc_preempt_check`.
+    /// The tick thunks (`place::TK_PRE_SYM`, `TK_BOTH_SYM`, `TK_PRE_GP_SYM`, `TK_BOTH_GP_SYM`) in the object
+    /// that defines `__sc_preempt_check`.
     pub(package) fn tick_thunks(self: &mut Self) {
         let elf = self.elf;
         let cold = self.cold_text();
@@ -10249,28 +10297,42 @@ const fn pair_at(xs: &Vector<u32>, vs: &Vector<u32>, j: u32) (u32, u32) {
 }
 
 // Tick thunk `nm` (`place::tick_calls`), global and hidden, in the cold text: under a frame record it saves
-// x0..x15 and q0..q31 (640 bytes), calls `callees` in turn, puts the last result in w16 and restores them,
-// so its callers lose x16, x17 and x30 alone.
-fn tick_thunk(o: &mut ob::Obj, elf: bool, cold: str, nm: str, callees: []str) {
+// x0..x15 and, unless `gp_only`, q0..q31 (128 or 640 bytes, plus a 16-byte result slot when calling two
+// callees), calls `callees` in turn, puts the last result in w16 (and the first result in w17 when calling
+// two callees) and restores them, so its callers lose x16, x17 and x30 alone (plus q0..q31 when `gp_only`).
+fn tick_thunk(o: &mut ob::Obj, elf: bool, cold: str, nm: str, callees: []str, gp_only: bool) {
     let k = o.sym(nm);
+    let both = callees.len() > 1;
+    let save_bytes: u32 = ast::pick(gp_only, 128u32, 640u32);
+    let room = save_bytes + ast::pick(both, 16u32, 0u32);
     let mut ws = Vector::<u32>::new();
     let mut rl = Vector::<CRel>::new();
     ws.push(a::ldstp(a::M_X, false, 3, a::FP, a::LR, a::SP, -16));
     ws.push(a::mov_sp(a::FP, a::SP));
-    ws.push(a::sub_imm(true, a::SP, a::SP, 640));
+    ws.push(a::sub_imm(true, a::SP, a::SP, room));
     for q in 0..8u32 {
         ws.push(a::ldstp(a::M_X, false, 2, 2 * q, 2 * q + 1, a::SP, 16 * q as i32));
     }
-    for q in 0..16u32 {
-        ws.push(a::ldstp(a::M_VQ, false, 2, 2 * q, 2 * q + 1, a::SP, 128 + 32 * q as i32));
+    if !gp_only {
+        for q in 0..16u32 {
+            ws.push(a::ldstp(a::M_VQ, false, 2, 2 * q, 2 * q + 1, a::SP, 128 + 32 * q as i32));
+        }
     }
     for c in 0..callees.len() {
         rl.push(CRel { at: ws.len() as u32, kind: a::R_BRANCH26, sym: o.sym(callees[c]), addend: 0 });
         ws.push(a::bl(0));
+        if both && c == 0 {
+            ws.push(a::ldst_uimm(a::M_W, false, 0, a::SP, save_bytes));
+        }
     }
     ws.push(a::mov_reg(false, a::IP0, 0));
-    for q in 0..16u32 {
-        ws.push(a::ldstp(a::M_VQ, true, 2, 2 * q, 2 * q + 1, a::SP, 128 + 32 * q as i32));
+    if both {
+        ws.push(a::ldst_uimm(a::M_W, true, a::IP1, a::SP, save_bytes));
+    }
+    if !gp_only {
+        for q in 0..16u32 {
+            ws.push(a::ldstp(a::M_VQ, true, 2, 2 * q, 2 * q + 1, a::SP, 128 + 32 * q as i32));
+        }
     }
     for q in 0..8u32 {
         ws.push(a::ldstp(a::M_X, true, 2, 2 * q, 2 * q + 1, a::SP, 16 * q as i32));

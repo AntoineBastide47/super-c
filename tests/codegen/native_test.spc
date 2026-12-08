@@ -1132,11 +1132,11 @@ b5:
         object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut o),
         "the arm64 object",
     );
-    // MOV w16, w0 (the thunks' results); BL (the hooks' 2, `spin`'s 1, the thunks' 3); STP of x registers at
-    // sp (the thunks' 16).
-    assert_eq(elf_texts_count(&o, 0xFFFFFFFF, 0x2A0003F0), 2);
-    assert_eq(elf_texts_count(&o, 0xFC000000, 0x94000000), 6);
-    assert_eq(elf_texts_count(&o, 0xFFC003E0, 0xA90003E0), 16);
+    // MOV w16, w0 (the 4 thunks' results); BL (the hooks' 2, `spin`'s 1, the 4 thunks' 6); STP of x
+    // registers at sp (the 4 thunks' 32).
+    assert_eq(elf_texts_count(&o, 0xFFFFFFFF, 0x2A0003F0), 4);
+    assert_eq(elf_texts_count(&o, 0xFC000000, 0x94000000), 9);
+    assert_eq(elf_texts_count(&o, 0xFFC003E0, 0xA90003E0), 32);
     let mut x = Vector::<u8>::new();
     assert(
         object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x),
@@ -1148,11 +1148,11 @@ b5:
     for q in 0..texts.len() {
         let (at, size) = texts[q];
         for k in at..at + size - 2 {
-            // MOV r11d, eax: the thunks' results.
+            // MOV r11d, eax: the 4 thunks' results.
             r11 += (x[k] == 0x41 && x[k + 1] == 0x89 && x[k + 2] == 0xC3) as u32;
         }
     }
-    assert_eq(r11, 2);
+    assert_eq(r11, 4);
     if !cli::has_cc() {
         return; // a C driver links it
     }
@@ -32246,4 +32246,744 @@ int main(void) {
     if cli::has_cc() {
         assert_eq(run_native_with(lir, drv, TAIL), 0);
     }
+}
+
+// Count ELF RELA relocations across all `.rela.text*` sections targeting symbol `want`.
+const fn elf_reloc_count(o: &Vector<u8>, want: str) u32 {
+    if o.len() < 64 {
+        return 0;
+    }
+    let shoff = le_at(o, 0x28, 8) as usize;
+    let shsize = le_at(o, 0x3A, 2) as usize;
+    let shnum = le_at(o, 0x3C, 2) as usize;
+    let shstr = le_at(o, shoff + le_at(o, 0x3E, 2) as usize * shsize + 0x18, 8) as usize;
+    let mut sym_off: usize = 0;
+    let mut sym_ent: usize = 0;
+    let mut str_off: usize = 0;
+    for k in 0..shnum {
+        let sh = shoff + k * shsize;
+        let ty = le_at(o, sh + 4, 4);
+        if ty == 2 {
+            sym_off = le_at(o, sh + 0x18, 8) as usize;
+            sym_ent = le_at(o, sh + 0x38, 8) as usize;
+            let link = le_at(o, sh + 0x28, 4) as usize;
+            str_off = le_at(o, shoff + link * shsize + 0x18, 8) as usize;
+        }
+    }
+    if sym_ent == 0 {
+        return 0;
+    }
+    let mut count: u32 = 0;
+    for k in 0..shnum {
+        let sh = shoff + k * shsize;
+        if le_at(o, sh + 4, 4) != 4 {
+            continue;
+        }
+        let sname = shstr + le_at(o, sh, 4) as usize;
+        if o[sname] != b'.' || o[sname + 1] != b'r' || o[sname + 2] != b'e' || o[sname + 3] != b'l' || o[sname + 4] != b'a' || o[sname + 5] != b'.' || o[sname + 6] != b't' {
+            continue;
+        }
+        let roff = le_at(o, sh + 0x18, 8) as usize;
+        let rsz = le_at(o, sh + 0x20, 8) as usize;
+        let rent = le_at(o, sh + 0x38, 8) as usize;
+        if rent == 0 {
+            continue;
+        }
+        let nr = rsz / rent;
+        for r in 0..nr {
+            let sym_i = (le_at(o, roff + r * rent + 8, 8) >> 32) as usize;
+            let noff = str_off + le_at(o, sym_off + sym_i * sym_ent, 4) as usize;
+            let mut eq = true;
+            for j in 0..want.len() {
+                if noff + j >= o.len() || o[noff + j] != want[j] {
+                    eq = false;
+                    break;
+                }
+            }
+            if eq && noff + want.len() < o.len() && o[noff + want.len()] == 0 {
+                count += 1;
+            }
+        }
+    }
+    return count;
+}
+
+// `TK_BOTH` pairs `__sc_preempt_check` + `__sc_cancel_tick` even when BOTH return values are live, and
+// chooses GP-only thunks (`__sc_tk.both_gp`, `__sc_tk.pre_gp`) when no vector/FP register is live across
+// the tick vs full thunks (`__sc_tk.both`, `__sc_tk.pre`) when a vector/FP register is live.
+@test
+fn tick_both_live_returns_and_gp_only_thunks() {
+    let lir = M"(lir ptr 8
+sym @hook fn global
+sym @__sc_preempt_check fn global
+sym @__sc_cancel_tick fn global
+sym @both_gp_live fn global
+sym @both_fp_live fn global
+sym @pre_gp_live fn global
+sym @pre_fp_live fn global
+fn @__sc_preempt_check
+  sig () -> i32
+b0:
+  call @hook() : () -> void
+  v0 = iconst.i32 2048
+  ret v0
+fn @__sc_cancel_tick
+  sig () -> i32
+b0:
+  call @hook() : () -> void
+  v0 = iconst.i32 7
+  ret v0
+fn @both_gp_live
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i32 1
+  v5 = iconst.i32 0
+  jmp b1(v3, v3, v4)
+b1(v6: i64, v7: i64, v8: i32):
+  v9 = icmp.ult v6, v0
+  br v9, b2, b5
+b2:
+  v10 = mul.i64 v6, v1
+  v11 = add.i64 v7, v10
+  v12 = add.i64 v11, v2
+  v13 = sub.i32 v8, v4
+  v14 = icmp.eq v13, v5
+  br v14, b3, b4(v5, v13)
+b3: unlikely
+  v15 = call.i32 @__sc_preempt_check() : () -> i32
+  v16 = call.i32 @__sc_cancel_tick() : () -> i32
+  jmp b4(v16, v15)
+b4(v17: i32, v18: i32):
+  v19 = zext.i64 v17
+  v20 = zext.i64 v18
+  v21 = add.i64 v12, v19
+  v22 = add.i64 v21, v20
+  v23 = iconst.i64 1
+  v24 = add.i64 v6, v23
+  jmp b1(v24, v22, v18)
+b5:
+  ret v7
+fn @both_fp_live
+  sig (i64, i64, i64, f64, ptr) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: f64, v4: ptr):
+  v5 = iconst.i64 0
+  v6 = iconst.i32 1
+  v7 = iconst.i32 0
+  v8 = fconst.f64 0x0
+  jmp b1(v5, v5, v6, v8)
+b1(v9: i64, v10: i64, v11: i32, v12: f64):
+  v13 = icmp.ult v9, v0
+  br v13, b2, b5
+b2:
+  v14 = mul.i64 v9, v1
+  v15 = add.i64 v10, v14
+  v16 = add.i64 v15, v2
+  v17 = fadd.f64 v12, v3
+  v18 = sub.i32 v11, v6
+  v19 = icmp.eq v18, v7
+  br v19, b3, b4(v7, v18)
+b3: unlikely
+  v20 = call.i32 @__sc_preempt_check() : () -> i32
+  v21 = call.i32 @__sc_cancel_tick() : () -> i32
+  jmp b4(v21, v20)
+b4(v22: i32, v23: i32):
+  v24 = zext.i64 v22
+  v25 = zext.i64 v23
+  v26 = add.i64 v16, v24
+  v27 = add.i64 v26, v25
+  v28 = iconst.i64 1
+  v29 = add.i64 v9, v28
+  jmp b1(v29, v27, v23, v17)
+b5:
+  store v12, v4 align 3
+  ret v10
+fn @pre_gp_live
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i32 1
+  jmp b1(v2, v2, v3)
+b1(v4: i64, v5: i64, v6: i32):
+  v7 = icmp.ult v4, v0
+  br v7, b2, b5
+b2:
+  v8 = add.i64 v5, v1
+  v9 = iconst.i32 1
+  v10 = sub.i32 v6, v9
+  v11 = iconst.i32 0
+  v12 = icmp.eq v10, v11
+  br v12, b3, b4(v10)
+b3: unlikely
+  v13 = call.i32 @__sc_preempt_check() : () -> i32
+  jmp b4(v13)
+b4(v14: i32):
+  v15 = zext.i64 v14
+  v16 = add.i64 v8, v15
+  v17 = iconst.i64 1
+  v18 = add.i64 v4, v17
+  jmp b1(v18, v16, v14)
+b5:
+  ret v5
+fn @pre_fp_live
+  sig (i64, i64, f64, ptr) -> i64
+b0(v0: i64, v1: i64, v2: f64, v3: ptr):
+  v4 = iconst.i64 0
+  v5 = iconst.i32 1
+  v6 = fconst.f64 0x0
+  jmp b1(v4, v4, v5, v6)
+b1(v7: i64, v8: i64, v9: i32, v10: f64):
+  v11 = icmp.ult v7, v0
+  br v11, b2, b5
+b2:
+  v12 = add.i64 v8, v1
+  v13 = fadd.f64 v10, v2
+  v14 = iconst.i32 1
+  v15 = sub.i32 v9, v14
+  v16 = iconst.i32 0
+  v17 = icmp.eq v15, v16
+  br v17, b3, b4(v15)
+b3: unlikely
+  v18 = call.i32 @__sc_preempt_check() : () -> i32
+  jmp b4(v18)
+b4(v19: i32):
+  v20 = zext.i64 v19
+  v21 = add.i64 v12, v20
+  v22 = iconst.i64 1
+  v23 = add.i64 v7, v22
+  jmp b1(v23, v21, v19, v13)
+b5:
+  store v10, v3 align 3
+  ret v8
+)";
+    let mut o64 = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut o64),
+        "arm64 object",
+    );
+    assert_eq(elf_reloc_count(&o64, "__sc_tk.both_gp"), 1);
+    assert_eq(elf_reloc_count(&o64, "__sc_tk.both"), 1);
+    assert_eq(elf_reloc_count(&o64, "__sc_tk.pre_gp"), 1);
+    assert_eq(elf_reloc_count(&o64, "__sc_tk.pre"), 1);
+    // Only the two `both` thunks themselves call `__sc_cancel_tick`, never the caller loops.
+    assert_eq(elf_reloc_count(&o64, "__sc_cancel_tick"), 2);
+
+    let mut ox = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut ox),
+        "x86-64 object",
+    );
+    assert_eq(elf_reloc_count(&ox, "__sc_tk.both_gp"), 1);
+    assert_eq(elf_reloc_count(&ox, "__sc_tk.both"), 1);
+    assert_eq(elf_reloc_count(&ox, "__sc_tk.pre_gp"), 1);
+    assert_eq(elf_reloc_count(&ox, "__sc_tk.pre"), 1);
+    assert_eq(elf_reloc_count(&ox, "__sc_cancel_tick"), 2);
+
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+int64_t both_gp_live(int64_t, int64_t, int64_t);
+int64_t both_fp_live(int64_t, int64_t, int64_t, double, double *);
+int64_t pre_gp_live(int64_t, int64_t);
+int64_t pre_fp_live(int64_t, int64_t, double, double *);
+static int hooks;
+void hook(void) {
+#if defined(__aarch64__)
+  __asm__ volatile("mov x0, #7\n mov x1, #7\n mov x2, #7\n mov x3, #7\n mov x4, #7\n mov x5, #7\n mov x6, #7\n mov x7, #7\n mov x8, #7\n mov x9, #7\n mov x10, #7\n mov x11, #7\n mov x12, #7\n mov x13, #7\n mov x14, #7\n mov x15, #7\n movi v0.16b, #7\n movi v1.16b, #7\n movi v2.16b, #7\n movi v3.16b, #7\n movi v4.16b, #7\n movi v5.16b, #7\n movi v6.16b, #7\n movi v7.16b, #7\n movi v8.16b, #7\n movi v9.16b, #7\n movi v10.16b, #7\n movi v11.16b, #7\n movi v12.16b, #7\n movi v13.16b, #7\n movi v14.16b, #7\n movi v15.16b, #7\n movi v16.16b, #7\n movi v17.16b, #7\n movi v18.16b, #7\n movi v19.16b, #7\n movi v20.16b, #7\n movi v21.16b, #7\n movi v22.16b, #7\n movi v23.16b, #7\n movi v24.16b, #7\n movi v25.16b, #7\n movi v26.16b, #7\n movi v27.16b, #7\n movi v28.16b, #7\n movi v29.16b, #7\n movi v30.16b, #7\n movi v31.16b, #7" ::: "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+#elif defined(__x86_64__)
+  __asm__ volatile("mov $7, %%eax\n mov $7, %%ecx\n mov $7, %%edx\n mov $7, %%esi\n mov $7, %%edi\n mov $7, %%r8d\n mov $7, %%r9d\n mov $7, %%r10d\n mov $7, %%r11d\n pcmpeqd %%xmm0, %%xmm0\n pcmpeqd %%xmm1, %%xmm1\n pcmpeqd %%xmm2, %%xmm2\n pcmpeqd %%xmm3, %%xmm3\n pcmpeqd %%xmm4, %%xmm4\n pcmpeqd %%xmm5, %%xmm5\n pcmpeqd %%xmm6, %%xmm6\n pcmpeqd %%xmm7, %%xmm7\n pcmpeqd %%xmm8, %%xmm8\n pcmpeqd %%xmm9, %%xmm9\n pcmpeqd %%xmm10, %%xmm10\n pcmpeqd %%xmm11, %%xmm11\n pcmpeqd %%xmm12, %%xmm12\n pcmpeqd %%xmm13, %%xmm13\n pcmpeqd %%xmm14, %%xmm14\n pcmpeqd %%xmm15, %%xmm15" ::: "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+#endif
+  hooks++;
+}
+static int64_t expected_both(int64_t n, int64_t a, int64_t b) {
+  int64_t acc = 0;
+  uint32_t spc = 1;
+  for (int64_t i = 0; i < n; i++) {
+    acc += i * a + b;
+    spc -= 1u;
+    uint32_t can = 0;
+    if (spc == 0) { spc = 2048u; can = 7u; }
+    acc += (int64_t)can + (int64_t)spc;
+  }
+  return acc;
+}
+static int64_t expected_pre(int64_t n, int64_t a) {
+  int64_t acc = 0;
+  uint32_t spc = 1;
+  for (int64_t i = 0; i < n; i++) {
+    acc += a;
+    spc -= 1u;
+    if (spc == 0) spc = 2048u;
+    acc += (int64_t)spc;
+  }
+  return acc;
+}
+int main(void) {
+  double f1 = 0.0, f2 = 0.0;
+  int64_t r1 = pre_gp_live(2050, 13);
+  if (r1 != expected_pre(2050, 13)) return 1;
+  if (hooks != 2) return 2;
+  int64_t r2 = pre_fp_live(2050, 17, 0.25, &f2);
+  if (r2 != expected_pre(2050, 17)) return 3;
+  if (f2 != 2050.0 * 0.25) return 4;
+  if (hooks != 4) return 5;
+  int64_t r3 = both_gp_live(2050, 3, 11);
+  if (r3 != expected_both(2050, 3, 11)) return 6;
+  if (hooks != 8) return 7;
+  int64_t r4 = both_fp_live(2050, 3, 11, 0.5, &f1);
+  if (r4 != expected_both(2050, 3, 11)) return 8;
+  if (f1 != 2050.0 * 0.5) return 9;
+  if (hooks != 12) return 10;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// `ccmn_imm` encodes ARM64 `CCMN (immediate)` and `FOLD_CCMP` uses it for negative constants (-31..-1)
+// across both signed and unsigned/equality 32-bit and 64-bit comparisons.
+@test
+fn a64_ccmn_imm_negative_constants() {
+    // Direct encoding check: `ccmn w12, #1, #4, ne` and `ccmn x5, #31, #2, lt`.
+    assert_eq(a64::ccmn_imm(false, 12, 1, 4, a64::NE), 0x3A411984u32);
+    assert_eq(a64::ccmn_imm(true, 5, 31, 2, a64::LT), 0xBA5FB8A2u32);
+
+    let lir = M"(lir ptr 8
+sym @and32_m1 fn global
+sym @or32_m1 fn global
+sym @and32_m31 fn global
+sym @and64_m1 fn global
+sym @or64_m31 fn global
+sym @all32_m1 fn global
+sym @all32_m31 fn global
+sym @all64_m1 fn global
+sym @all64_m31 fn global
+fn @and32_m1
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 2
+  v3 = and.i32 v0, v2
+  v4 = iconst.i32 0
+  v5 = icmp.ne v3, v4
+  v6 = iconst.i32 4294967295
+  v7 = icmp.ne v1, v6
+  v8 = and.i8 v5, v7
+  v9 = zext.i32 v8
+  ret v9
+fn @or32_m1
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 0
+  v3 = icmp.eq v0, v2
+  v4 = iconst.i32 4294967295
+  v5 = icmp.eq v1, v4
+  v6 = or.i8 v3, v5
+  v7 = zext.i32 v6
+  ret v7
+fn @and32_m31
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 0
+  v3 = icmp.ne v0, v2
+  v4 = iconst.i32 4294967265
+  v5 = icmp.ult v1, v4
+  v6 = and.i8 v3, v5
+  v7 = zext.i32 v6
+  ret v7
+fn @and64_m1
+  sig (i64, i64) -> i32
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.ne v0, v2
+  v4 = iconst.i64 -1
+  v5 = icmp.ne v1, v4
+  v6 = and.i8 v3, v5
+  v7 = zext.i32 v6
+  ret v7
+fn @or64_m31
+  sig (i64, i64) -> i32
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.eq v0, v2
+  v4 = iconst.i64 -31
+  v5 = icmp.uge v1, v4
+  v6 = or.i8 v3, v5
+  v7 = zext.i32 v6
+  ret v7
+fn @all32_m1
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 0
+  v3 = iconst.i32 4294967295
+  v4 = icmp.ne v0, v2
+  v5 = icmp.eq v1, v3
+  v6 = and.i8 v4, v5
+  v7 = zext.i32 v6
+  v8 = icmp.ne v0, v2
+  v9 = icmp.ne v1, v3
+  v10 = and.i8 v8, v9
+  v11 = zext.i32 v10
+  v12 = iconst.i32 1
+  v13 = shl.i32 v11, v12
+  v14 = or.i32 v7, v13
+  v15 = icmp.ne v0, v2
+  v16 = icmp.slt v1, v3
+  v17 = and.i8 v15, v16
+  v18 = zext.i32 v17
+  v19 = iconst.i32 2
+  v20 = shl.i32 v18, v19
+  v21 = or.i32 v14, v20
+  v22 = icmp.ne v0, v2
+  v23 = icmp.sle v1, v3
+  v24 = and.i8 v22, v23
+  v25 = zext.i32 v24
+  v26 = iconst.i32 3
+  v27 = shl.i32 v25, v26
+  v28 = or.i32 v21, v27
+  v29 = icmp.ne v0, v2
+  v30 = icmp.sgt v1, v3
+  v31 = and.i8 v29, v30
+  v32 = zext.i32 v31
+  v33 = iconst.i32 4
+  v34 = shl.i32 v32, v33
+  v35 = or.i32 v28, v34
+  v36 = icmp.ne v0, v2
+  v37 = icmp.sge v1, v3
+  v38 = and.i8 v36, v37
+  v39 = zext.i32 v38
+  v40 = iconst.i32 5
+  v41 = shl.i32 v39, v40
+  v42 = or.i32 v35, v41
+  v43 = icmp.ne v0, v2
+  v44 = icmp.ult v1, v3
+  v45 = and.i8 v43, v44
+  v46 = zext.i32 v45
+  v47 = iconst.i32 6
+  v48 = shl.i32 v46, v47
+  v49 = or.i32 v42, v48
+  v50 = icmp.ne v0, v2
+  v51 = icmp.ule v1, v3
+  v52 = and.i8 v50, v51
+  v53 = zext.i32 v52
+  v54 = iconst.i32 7
+  v55 = shl.i32 v53, v54
+  v56 = or.i32 v49, v55
+  v57 = icmp.ne v0, v2
+  v58 = icmp.ugt v1, v3
+  v59 = and.i8 v57, v58
+  v60 = zext.i32 v59
+  v61 = iconst.i32 8
+  v62 = shl.i32 v60, v61
+  v63 = or.i32 v56, v62
+  v64 = icmp.ne v0, v2
+  v65 = icmp.uge v1, v3
+  v66 = and.i8 v64, v65
+  v67 = zext.i32 v66
+  v68 = iconst.i32 9
+  v69 = shl.i32 v67, v68
+  v70 = or.i32 v63, v69
+  ret v70
+fn @all32_m31
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 0
+  v3 = iconst.i32 4294967265
+  v4 = icmp.ne v0, v2
+  v5 = icmp.eq v1, v3
+  v6 = and.i8 v4, v5
+  v7 = zext.i32 v6
+  v8 = icmp.ne v0, v2
+  v9 = icmp.ne v1, v3
+  v10 = and.i8 v8, v9
+  v11 = zext.i32 v10
+  v12 = iconst.i32 1
+  v13 = shl.i32 v11, v12
+  v14 = or.i32 v7, v13
+  v15 = icmp.ne v0, v2
+  v16 = icmp.slt v1, v3
+  v17 = and.i8 v15, v16
+  v18 = zext.i32 v17
+  v19 = iconst.i32 2
+  v20 = shl.i32 v18, v19
+  v21 = or.i32 v14, v20
+  v22 = icmp.ne v0, v2
+  v23 = icmp.sle v1, v3
+  v24 = and.i8 v22, v23
+  v25 = zext.i32 v24
+  v26 = iconst.i32 3
+  v27 = shl.i32 v25, v26
+  v28 = or.i32 v21, v27
+  v29 = icmp.ne v0, v2
+  v30 = icmp.sgt v1, v3
+  v31 = and.i8 v29, v30
+  v32 = zext.i32 v31
+  v33 = iconst.i32 4
+  v34 = shl.i32 v32, v33
+  v35 = or.i32 v28, v34
+  v36 = icmp.ne v0, v2
+  v37 = icmp.sge v1, v3
+  v38 = and.i8 v36, v37
+  v39 = zext.i32 v38
+  v40 = iconst.i32 5
+  v41 = shl.i32 v39, v40
+  v42 = or.i32 v35, v41
+  v43 = icmp.ne v0, v2
+  v44 = icmp.ult v1, v3
+  v45 = and.i8 v43, v44
+  v46 = zext.i32 v45
+  v47 = iconst.i32 6
+  v48 = shl.i32 v46, v47
+  v49 = or.i32 v42, v48
+  v50 = icmp.ne v0, v2
+  v51 = icmp.ule v1, v3
+  v52 = and.i8 v50, v51
+  v53 = zext.i32 v52
+  v54 = iconst.i32 7
+  v55 = shl.i32 v53, v54
+  v56 = or.i32 v49, v55
+  v57 = icmp.ne v0, v2
+  v58 = icmp.ugt v1, v3
+  v59 = and.i8 v57, v58
+  v60 = zext.i32 v59
+  v61 = iconst.i32 8
+  v62 = shl.i32 v60, v61
+  v63 = or.i32 v56, v62
+  v64 = icmp.ne v0, v2
+  v65 = icmp.uge v1, v3
+  v66 = and.i8 v64, v65
+  v67 = zext.i32 v66
+  v68 = iconst.i32 9
+  v69 = shl.i32 v67, v68
+  v70 = or.i32 v63, v69
+  ret v70
+fn @all64_m1
+  sig (i64, i64) -> i32
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 -1
+  v4 = icmp.ne v0, v2
+  v5 = icmp.eq v1, v3
+  v6 = and.i8 v4, v5
+  v7 = zext.i32 v6
+  v8 = icmp.ne v0, v2
+  v9 = icmp.ne v1, v3
+  v10 = and.i8 v8, v9
+  v11 = zext.i32 v10
+  v12 = iconst.i32 1
+  v13 = shl.i32 v11, v12
+  v14 = or.i32 v7, v13
+  v15 = icmp.ne v0, v2
+  v16 = icmp.slt v1, v3
+  v17 = and.i8 v15, v16
+  v18 = zext.i32 v17
+  v19 = iconst.i32 2
+  v20 = shl.i32 v18, v19
+  v21 = or.i32 v14, v20
+  v22 = icmp.ne v0, v2
+  v23 = icmp.sle v1, v3
+  v24 = and.i8 v22, v23
+  v25 = zext.i32 v24
+  v26 = iconst.i32 3
+  v27 = shl.i32 v25, v26
+  v28 = or.i32 v21, v27
+  v29 = icmp.ne v0, v2
+  v30 = icmp.sgt v1, v3
+  v31 = and.i8 v29, v30
+  v32 = zext.i32 v31
+  v33 = iconst.i32 4
+  v34 = shl.i32 v32, v33
+  v35 = or.i32 v28, v34
+  v36 = icmp.ne v0, v2
+  v37 = icmp.sge v1, v3
+  v38 = and.i8 v36, v37
+  v39 = zext.i32 v38
+  v40 = iconst.i32 5
+  v41 = shl.i32 v39, v40
+  v42 = or.i32 v35, v41
+  v43 = icmp.ne v0, v2
+  v44 = icmp.ult v1, v3
+  v45 = and.i8 v43, v44
+  v46 = zext.i32 v45
+  v47 = iconst.i32 6
+  v48 = shl.i32 v46, v47
+  v49 = or.i32 v42, v48
+  v50 = icmp.ne v0, v2
+  v51 = icmp.ule v1, v3
+  v52 = and.i8 v50, v51
+  v53 = zext.i32 v52
+  v54 = iconst.i32 7
+  v55 = shl.i32 v53, v54
+  v56 = or.i32 v49, v55
+  v57 = icmp.ne v0, v2
+  v58 = icmp.ugt v1, v3
+  v59 = and.i8 v57, v58
+  v60 = zext.i32 v59
+  v61 = iconst.i32 8
+  v62 = shl.i32 v60, v61
+  v63 = or.i32 v56, v62
+  v64 = icmp.ne v0, v2
+  v65 = icmp.uge v1, v3
+  v66 = and.i8 v64, v65
+  v67 = zext.i32 v66
+  v68 = iconst.i32 9
+  v69 = shl.i32 v67, v68
+  v70 = or.i32 v63, v69
+  ret v70
+fn @all64_m31
+  sig (i64, i64) -> i32
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 -31
+  v4 = icmp.ne v0, v2
+  v5 = icmp.eq v1, v3
+  v6 = and.i8 v4, v5
+  v7 = zext.i32 v6
+  v8 = icmp.ne v0, v2
+  v9 = icmp.ne v1, v3
+  v10 = and.i8 v8, v9
+  v11 = zext.i32 v10
+  v12 = iconst.i32 1
+  v13 = shl.i32 v11, v12
+  v14 = or.i32 v7, v13
+  v15 = icmp.ne v0, v2
+  v16 = icmp.slt v1, v3
+  v17 = and.i8 v15, v16
+  v18 = zext.i32 v17
+  v19 = iconst.i32 2
+  v20 = shl.i32 v18, v19
+  v21 = or.i32 v14, v20
+  v22 = icmp.ne v0, v2
+  v23 = icmp.sle v1, v3
+  v24 = and.i8 v22, v23
+  v25 = zext.i32 v24
+  v26 = iconst.i32 3
+  v27 = shl.i32 v25, v26
+  v28 = or.i32 v21, v27
+  v29 = icmp.ne v0, v2
+  v30 = icmp.sgt v1, v3
+  v31 = and.i8 v29, v30
+  v32 = zext.i32 v31
+  v33 = iconst.i32 4
+  v34 = shl.i32 v32, v33
+  v35 = or.i32 v28, v34
+  v36 = icmp.ne v0, v2
+  v37 = icmp.sge v1, v3
+  v38 = and.i8 v36, v37
+  v39 = zext.i32 v38
+  v40 = iconst.i32 5
+  v41 = shl.i32 v39, v40
+  v42 = or.i32 v35, v41
+  v43 = icmp.ne v0, v2
+  v44 = icmp.ult v1, v3
+  v45 = and.i8 v43, v44
+  v46 = zext.i32 v45
+  v47 = iconst.i32 6
+  v48 = shl.i32 v46, v47
+  v49 = or.i32 v42, v48
+  v50 = icmp.ne v0, v2
+  v51 = icmp.ule v1, v3
+  v52 = and.i8 v50, v51
+  v53 = zext.i32 v52
+  v54 = iconst.i32 7
+  v55 = shl.i32 v53, v54
+  v56 = or.i32 v49, v55
+  v57 = icmp.ne v0, v2
+  v58 = icmp.ugt v1, v3
+  v59 = and.i8 v57, v58
+  v60 = zext.i32 v59
+  v61 = iconst.i32 8
+  v62 = shl.i32 v60, v61
+  v63 = or.i32 v56, v62
+  v64 = icmp.ne v0, v2
+  v65 = icmp.uge v1, v3
+  v66 = and.i8 v64, v65
+  v67 = zext.i32 v66
+  v68 = iconst.i32 9
+  v69 = shl.i32 v67, v68
+  v70 = or.i32 v63, v69
+  ret v70
+)";
+    let mut o64 = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut o64),
+        "arm64 object",
+    );
+    // All 45 chains (5 small + 4 * 10) emit `CCMN (immediate)` (`0x3A400800` / `0xBA400800`), with zero
+    // register `CCMP` (`0x7A400000` / `0xFA400000`) fallback.
+    assert_eq(elf_texts_count(&o64, 0x7FE00C10, 0x3A400800), 45);
+    assert_eq(elf_texts_count(&o64, 0x7FE00C10, 0x7A400000), 0);
+
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+#include <limits.h>
+int32_t and32_m1(int32_t, int32_t);
+int32_t or32_m1(int32_t, int32_t);
+int32_t and32_m31(int32_t, int32_t);
+int32_t and64_m1(int64_t, int64_t);
+int32_t or64_m31(int64_t, int64_t);
+int32_t all32_m1(int32_t, int32_t);
+int32_t all32_m31(int32_t, int32_t);
+int32_t all64_m1(int64_t, int64_t);
+int32_t all64_m31(int64_t, int64_t);
+static int32_t ref32(int32_t a, int32_t b, int32_t k) {
+  if (a == 0) return 0;
+  uint32_t ub = (uint32_t)b, uk = (uint32_t)k;
+  int32_t r = 0;
+  if (b == k) r |= 1 << 0;
+  if (b != k) r |= 1 << 1;
+  if (b <  k) r |= 1 << 2;
+  if (b <= k) r |= 1 << 3;
+  if (b >  k) r |= 1 << 4;
+  if (b >= k) r |= 1 << 5;
+  if (ub <  uk) r |= 1 << 6;
+  if (ub <= uk) r |= 1 << 7;
+  if (ub >  uk) r |= 1 << 8;
+  if (ub >= uk) r |= 1 << 9;
+  return r;
+}
+static int32_t ref64(int64_t a, int64_t b, int64_t k) {
+  if (a == 0) return 0;
+  uint64_t ub = (uint64_t)b, uk = (uint64_t)k;
+  int32_t r = 0;
+  if (b == k) r |= 1 << 0;
+  if (b != k) r |= 1 << 1;
+  if (b <  k) r |= 1 << 2;
+  if (b <= k) r |= 1 << 3;
+  if (b >  k) r |= 1 << 4;
+  if (b >= k) r |= 1 << 5;
+  if (ub <  uk) r |= 1 << 6;
+  if (ub <= uk) r |= 1 << 7;
+  if (ub >  uk) r |= 1 << 8;
+  if (ub >= uk) r |= 1 << 9;
+  return r;
+}
+int main(void) {
+  const int32_t v32[] = {0, 1, -1, -2, -30, -31, -32, INT32_MIN, INT32_MIN + 1, INT32_MAX - 1, INT32_MAX};
+  const int64_t v64[] = {0, 1, -1, -2, -30, -31, -32, INT64_MIN, INT64_MIN + 1, INT64_MAX - 1, INT64_MAX};
+  for (int ai = 0; ai < 2; ai++) {
+    int32_t a32 = ai ? 2 : 0;
+    int64_t a64 = ai ? 1 : 0;
+    for (int i = 0; i < (int)(sizeof(v32) / sizeof(v32[0])); i++) {
+      int32_t x = v32[i];
+      if (and32_m1(a32, x) != (((a32 & 2) != 0) && (x != -1))) return 1;
+      if (or32_m1(a32, x) != ((a32 == 0) || (x == -1))) return 2;
+      if (and32_m31(a32, x) != ((a32 != 0) && ((uint32_t)x < (uint32_t)-31))) return 3;
+      if (all32_m1(a32, x) != ref32(a32, x, -1)) return 4;
+      if (all32_m31(a32, x) != ref32(a32, x, -31)) return 5;
+    }
+    for (int i = 0; i < (int)(sizeof(v64) / sizeof(v64[0])); i++) {
+      int64_t x = v64[i];
+      if (and64_m1(a64, x) != ((a64 != 0) && (x != -1))) return 6;
+      if (or64_m31(a64, x) != ((a64 == 0) || ((uint64_t)x >= (uint64_t)-31))) return 7;
+      if (all64_m1(a64, x) != ref64(a64, x, -1)) return 8;
+      if (all64_m31(a64, x) != ref64(a64, x, -31)) return 9;
+    }
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
 }

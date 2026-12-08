@@ -736,7 +736,8 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
 /// Per unit `u` that `want` marks, into `outs[u]`, the record a build without the LIR optimizer keeps of
 /// the unit (`add_defs`): the symbols it defines with the facts the other units' code reads of them
 /// (`chash::sym_ref`, `Package::defines`): its count, then per symbol its kind, linkage, flags (bit 0
-/// `Sym.used`, bit 1 `Sym.ext`), spelling and section spelling (length all ones for its kind's).
+/// `Sym.used`, bit 1 `Sym.ext`, bit 3 `Sym.pkg_internal`, bit 4 `Sym.cold`), spelling and section spelling
+/// (length all ones for its kind's).
 pub(package) fn defs(pk: &Package, want: &Vector<bool>, outs: &mut Vector<String>) {
     outs.truncate(0);
     outs.resize_default(want.len());

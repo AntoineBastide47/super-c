@@ -92,7 +92,7 @@ pub(package) interface NativeGen {
     fn panic_x(self: &mut Self, t: Inst, m: str);
     fn trap_x(self: &mut Self);
     fn tick_emit_x(self: &mut Self, th: u32, both: bool, i: u32);
-    fn tick_move_x(self: &mut Self, rd: u8);
+    fn tick_move_x(self: &mut Self, rd: u8, first: bool);
     fn shrink_inst_x(self: &Self, i: u32, t: Inst) bool;
     fn asm_emit_x(self: &mut Self, text: str) bool;
     fn emit_naked_obj_x(self: &mut Self, sec: u8, k2: u32, fl: u8);
@@ -1286,28 +1286,47 @@ pub(package) fn ret<G: RegGen + NativeGen>(g: &mut G, t: Inst) {
     g.emit_epi_jump_x();
 }
 
-/// Shared tick-thunk call emitter (`TK_PRE`, `TK_BOTH`).
+/// Shared tick-thunk call emitter (`TK_PRE`, `TK_BOTH`), choosing GP-only thunks when no vector register
+/// is held or reserved at instruction `i`.
 pub(package) fn tick_call<G: RegGen + NativeGen>(g: &mut G, i: u32) bool {
     let both = g.cr_ref().tick[i as usize] == place::TK_BOTH;
-    let th = g.cr_ref().obj().sym(ast::pick(both, place::TK_BOTH_SYM, place::TK_PRE_SYM));
-    g.tick_emit_x(th, both, i);
-    let r = ast::pick(both, i + 1, i);
-    if g.cr_ref().lv.uses[r as usize] == 0 {
-        return true;
-    }
-    let rd = if both {
-        let home = g.seg_take(r);
-        let rd = if home != NOREG {
-            home
-        } else {
-            g.alloc(false)
-        };
-        g.cr_mut().bind(r, rd);
-        rd
-    } else {
-        g.def(i)
+    let vmask = ~0u64 << g.vreg0() as u64;
+    let gp_only = {
+        let cr = g.cr_ref();
+        ((cr.held | cr.fixed_busy | cr.lock | cr.tmps) & vmask) == 0
     };
-    g.tick_move_x(rd);
+    let sym = if both {
+        ast::pick(gp_only, place::TK_BOTH_GP_SYM, place::TK_BOTH_SYM)
+    } else {
+        ast::pick(gp_only, place::TK_PRE_GP_SYM, place::TK_PRE_SYM)
+    };
+    let th = g.cr_ref().obj().sym(sym);
+    let u0 = g.cr_ref().lv.uses[i as usize] != 0;
+    let u1 = both && g.cr_ref().lv.uses[i as usize + 1] != 0;
+    // Allocate destination registers before emitting the call so any eviction/spill happens while the
+    // thunk's result scratch registers (`IP0`/`IP1` or `r10`/`r11`) are free. Lock `rd0` while allocating
+    // `rd1` so `def(i + 1)` cannot evict or alias `rd0` before `tick_emit_x` writes it.
+    let l0 = g.cr_ref().lock;
+    let rd0 = if u0 {
+        let r = g.def(i);
+        g.cr_mut().lock |= bit(r);
+        r
+    } else {
+        NOREG
+    };
+    let rd1 = if u1 {
+        g.def(i + 1)
+    } else {
+        NOREG
+    };
+    g.cr_mut().lock = l0;
+    g.tick_emit_x(th, both, i);
+    if rd0 != NOREG {
+        g.tick_move_x(rd0, both);
+    }
+    if rd1 != NOREG {
+        g.tick_move_x(rd1, false);
+    }
     return true;
 }
 
@@ -2869,12 +2888,20 @@ pub(package) const fn vlanes_meta(t: Inst, c: u8, tys: &[u8; 4]) (u8, u8, u8, u3
     return (rule, vt, lt, eb, n, n * eb);
 }
 
-/// Emit both safepoint tick thunks (`TK_PRE_SYM`, `TK_BOTH_SYM`) via target `emit_fn`.
-pub(package) fn tick_thunks(o: &mut ob::Obj, flag: bool, cold: str, emit_fn: fn(&mut ob::Obj, bool, str, str, []str)) {
+/// Emit all four safepoint tick thunks (`TK_PRE_SYM`, `TK_BOTH_SYM`, `TK_PRE_GP_SYM`, `TK_BOTH_GP_SYM`)
+/// via target `emit_fn`.
+pub(package) fn tick_thunks(
+    o: &mut ob::Obj,
+    flag: bool,
+    cold: str,
+    emit_fn: fn(&mut ob::Obj, bool, str, str, []str, bool),
+) {
     let pre: []str = ["__sc_preempt_check"];
     let both: []str = ["__sc_preempt_check", "__sc_cancel_tick"];
-    emit_fn(o, flag, cold, place::TK_PRE_SYM, pre);
-    emit_fn(o, flag, cold, place::TK_BOTH_SYM, both);
+    emit_fn(o, flag, cold, place::TK_PRE_SYM, pre, false);
+    emit_fn(o, flag, cold, place::TK_BOTH_SYM, both, false);
+    emit_fn(o, flag, cold, place::TK_PRE_GP_SYM, pre, true);
+    emit_fn(o, flag, cold, place::TK_BOTH_GP_SYM, both, true);
 }
 
 /// Shared hookless instruction prelude and terminator dispatch across `a64gen` and `x64gen`.

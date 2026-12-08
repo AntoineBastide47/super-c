@@ -2417,6 +2417,11 @@ pub(package) const fn is_alloc(name: str) bool {
     };
 }
 
+/// Whether `name` is a coroutine preemption or cancellation runtime hook.
+pub(package) const fn is_preempt(name: str) bool {
+    return name == "__sc_preempt_check" || name == "__sc_cancel_tick";
+}
+
 /// Whether `name` is a modeled trap, panic, bounds-check, or abort routine.
 pub(package) const fn is_trap(name: str) bool {
     let c = icode_of(name);

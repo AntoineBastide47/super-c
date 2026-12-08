@@ -308,16 +308,20 @@ fn win_unwind(
 
 // Tick thunk `nm` (`place::tick_calls`), global and hidden, in the cold text: under a frame record it pushes
 // the general registers a value may hold (rax, rcx, rdx, rsi, rdi, r8, r9 for System V; rax, rcx, rdx, r8,
-// r9 for Microsoft x64, whose callee keeps rsi and rdi), aligns rsp and saves the vector registers the
-// callee may write (xmm0..xmm15; xmm0..xmm5 above the 32-byte shadow space), calls `callees` in turn, puts
-// the last result in r11d and restores them, so its callers lose r10 and r11 alone.
-fn tick_thunk(o: &mut ob::Obj, win: bool, cold: str, nm: str, callees: []str) {
+// r9 for Microsoft x64, whose callee keeps rsi and rdi), aligns rsp and, unless `gp_only`, saves the vector
+// registers the callee may write (xmm0..xmm15; xmm0..xmm5 above the 32-byte shadow space), calls `callees`
+// in turn, puts the last result in r11d (and the first result in r10d when calling two callees) and restores
+// them, so its callers lose r10 and r11 alone (plus caller-saved xmm registers when `gp_only`).
+fn tick_thunk(o: &mut ob::Obj, win: bool, cold: str, nm: str, callees: []str, gp_only: bool) {
     let k = o.sym(nm);
     let wregs: []u8 = [0u8, 1, 2, 8, 9];
     let sregs: []u8 = [0u8, 1, 2, 6, 7, 8, 9];
     let regs = ast::pick(win, wregs, sregs);
-    let nv: u32 = ast::pick(win, 6u32, 16u32);
+    let nv: u32 = ast::pick(gp_only, 0u32, ast::pick(win, 6u32, 16u32));
     let base: u32 = ast::pick(win, 32u32, 0u32);
+    let both = callees.len() > 1;
+    let res0 = base + 16 * nv;
+    let room = res0 + ast::pick(both, 16u32, 0u32);
     let mut bs = Vector::<u8>::new();
     let mut rl = Vector::<CRel>::new();
     // push rbp; mov rbp, rsp.
@@ -328,11 +332,12 @@ fn tick_thunk(o: &mut ob::Obj, win: bool, cold: str, nm: str, callees: []str) {
         }
         bs.push(0x50 + (regs[q] & 7));
     }
-    // sub rsp, imm32; and rsp, -16.
-    bs.extend_from_slice([0x48u8, 0x81, 0xEC]);
-    let room = base + 16 * nv;
-    for q in 0..4u32 {
-        bs.push((room >> 8 * q) as u8);
+    // sub rsp, imm32 (when room != 0); and rsp, -16.
+    if room != 0 {
+        bs.extend_from_slice([0x48u8, 0x81, 0xEC]);
+        for q in 0..4u32 {
+            bs.push((room >> 8 * q) as u8);
+        }
     }
     bs.extend_from_slice([0x48u8, 0x83, 0xE4, 0xF0]);
     for q in 0..nv {
@@ -343,9 +348,15 @@ fn tick_thunk(o: &mut ob::Obj, win: bool, cold: str, nm: str, callees: []str) {
         bs.push(0xE8);
         rl.push(CRel { at: bs.len() as u32, kind: x::R_PLT32, sym: o.sym(callees[c]), addend: -4 });
         bs.extend_from_slice([0u8, 0, 0, 0]);
+        if both && c == 0 {
+            tick_mov32(&mut bs, 0x89, 0, res0);
+        }
     }
-    // mov r11d, eax.
+    // mov r11d, eax; and for `both`, mov r10d, [rsp + res0].
     bs.extend_from_slice([0x41u8, 0x89, 0xC3]);
+    if both {
+        tick_mov32(&mut bs, 0x8B, S0, res0);
+    }
     for q in 0..nv {
         tick_movups(&mut bs, 0x10, q as u8, base + 16 * q);
     }
@@ -386,6 +397,29 @@ fn tick_movups(bs: &mut Vector<u8>, op: u8, r: u8, off: u32) {
         bs.push(0x44);
     }
     bs.push(0x0F);
+    bs.push(op);
+    let rr = (r & 7) << 3;
+    if off == 0 {
+        bs.push(0x04 | rr);
+        bs.push(0x24);
+    } else if off < 128 {
+        bs.push(0x44 | rr);
+        bs.push(0x24);
+        bs.push(off as u8);
+    } else {
+        bs.push(0x84 | rr);
+        bs.push(0x24);
+        for q in 0..4u32 {
+            bs.push((off >> 8 * q) as u8);
+        }
+    }
+}
+
+// MOV (`op` 0x89 store `r`, 0x8B load `r`) of 32-bit GP register `r` at rsp + `off`.
+fn tick_mov32(bs: &mut Vector<u8>, op: u8, r: u8, off: u32) {
+    if r >= 8 {
+        bs.push(0x44);
+    }
     bs.push(op);
     let rr = (r & 7) << 3;
     if off == 0 {
@@ -3899,8 +3933,8 @@ extend Gen as gc::NativeGen {
         }
     }
 
-    fn tick_move_x(self: &mut Self, rd: u8) {
-        self.c.mov_rr(4, rd, S1);
+    fn tick_move_x(self: &mut Self, rd: u8, first: bool) {
+        self.c.mov_rr(4, rd, ast::pick(first, S0, S1));
     }
 
     fn shrink_inst_x(self: &Self, i: u32, t: Inst) bool {
@@ -8649,7 +8683,8 @@ extend Gen {
         return have;
     }
 
-    /// The tick thunks (`place::TK_PRE_SYM`, `TK_BOTH_SYM`) in the object that defines `__sc_preempt_check`.
+    /// The tick thunks (`place::TK_PRE_SYM`, `TK_BOTH_SYM`, `TK_PRE_GP_SYM`, `TK_BOTH_GP_SYM`) in the object
+    /// that defines `__sc_preempt_check`.
     pub(package) fn tick_thunks(self: &mut Self) {
         let win = self.win;
         let cold = self.cold_text();

@@ -133,6 +133,22 @@ pub(package) const fn bounded_pgo(b: &Body, bu: Budget) bool {
     return bu.all >= SPEED.all && b.insts.len() as u32 <= (bu.all * 2).min(384u32);
 }
 
+// Quick O(arity) check before `folds_small`: folding requires at least one integer constant or slot-derived
+// address argument at call `t` of caller `c`.
+const fn has_fold_arg(c: &Body, t: Inst) bool {
+    let n = t.aux.min(64) as u32;
+    for q in 0..n {
+        let v = c.pool[(t.c + q) as usize];
+        if v != VNONE && (v & (VPARAM | VFLAG)) == 0 {
+            let op = c.insts[v as usize].op;
+            if op == O_ICONST || op == O_SLOTADDR || op == O_PTRADD {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// Whether the blocks of body `e` that call `t` of `c` reaches fit budget `bu` (`small`): a branch or a
 /// switch on an entry parameter whose argument is a constant, or on its comparison with a constant, takes
 /// its one edge (`scale(x, 1)` reaches one arm of `switch mode`); a load or store through a parameter whose
@@ -1071,7 +1087,10 @@ extend Inliner {
                 // registers and instructions.
                 if (c.fmath & ~e.fmath) != 0 && (f & IL_FLOAT) != 0 || e.ct && !c.ct || !pk.cpu_of(e).within(
                     pk.cpu_of(c),
-                ) || !warm && (f & IL_FWD) == 0 && !always || cold || size + e.insts.len() as u32 > CALLER_MAX && !tiny || e.blocks[0].param_len as u32 != t.aux as u32 || !fits_base && !always && !sole && !leaf_ok && (pgo_cold || !folds_small(
+                ) || !warm && (f & IL_FWD) == 0 && !always || cold || size + e.insts.len() as u32 > CALLER_MAX && !tiny || e.blocks[0].param_len as u32 != t.aux as u32 || !fits_base && !always && !sole && !leaf_ok && (pgo_cold || !has_fold_arg(
+                    c,
+                    t,
+                ) || !folds_small(
                     e,
                     c,
                     t,

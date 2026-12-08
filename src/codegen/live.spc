@@ -3421,10 +3421,23 @@ extend Live {
             fill(&mut sp.first, ns, NONE);
             fill(&mut sp.last, ns, 0);
             fill(&mut sp.own, ns, false);
+            fill(&mut sp.esc, ns, false);
             // The slot of each address: a `ptradd` from a slot's address, through any chain of them, whatever
             // block holds it (one may come after its uses in instruction order).
             for j in 0..ni {
-                let mut v = j as u32;
+                let t0 = b.insts[j];
+                if t0.op == O_SLOTADDR {
+                    sp.of[j] = t0.a;
+                    continue;
+                }
+                if t0.op != O_PTRADD || !is_inst(t0.a) {
+                    continue;
+                }
+                if t0.a as usize < j {
+                    sp.of[j] = sp.of[t0.a as usize];
+                    continue;
+                }
+                let mut v = t0.a;
                 // Each step goes to the base of an earlier `ptradd` of the chain: at most one per instruction.
                 for _ in 0..ni {
                     let t = b.insts[v as usize];
@@ -3459,42 +3472,59 @@ extend Live {
                 }
             }
             for k in 0..b.blocks.len() {
+                if k < self.rpo.len() && self.rpo[k] == NONE || k < self.pos.len() && self.pos[k] == NONE {
+                    continue;
+                }
                 let bk = b.blocks[k];
                 for j in bk.start..bk.start + bk.len {
                     let t = b.insts[j as usize];
                     let p = sp.pos[j as usize];
-                    // An access that runs in another block (its reader's) counts as one of two blocks.
-                    let kb = ast::pick(p < bk.start + bk.len, k as u32, SPAN_BLOCKS);
+                    // An access folded/sunk into another block conservatively escapes its slot so multi-block
+                    // coloring only tracks accesses that execute inside their own block `k`.
+                    let cross = p < bk.start || p >= bk.start + bk.len;
+                    let kb = ast::pick(!cross, k as u32, SPAN_BLOCKS);
                     if t.op == O_PTRADD {
                         sp.escape(t.b);
                     } else if t.op == O_LOAD {
-                        sp.access(t.a, kb, p, false);
+                        if cross {
+                            sp.escape(t.a);
+                        } else {
+                            sp.access(t.a, kb, p, false);
+                        }
                         // A vector wider than a register may stay in the bytes it loads (`place::Core::
                         // load_in_place`): its last read is the slot's too, or the slot keeps bytes of its own
                         // when the value lives past the block.
                         if wide_vec(t.ty) {
                             let l = self.last[j as usize];
-                            if self.end[j as usize] == self.pos[k] && l != 0 {
+                            if !cross && self.end[j as usize] == self.pos[k] && l != 0 {
                                 sp.access(t.a, kb, sp.pos[l as usize], false);
                             } else {
                                 sp.escape(t.a);
                             }
                         }
                     } else if t.op == O_STORE {
-                        sp.access(t.a, kb, p, true);
+                        if cross {
+                            sp.escape(t.a);
+                        } else {
+                            sp.access(t.a, kb, p, true);
+                        }
                         sp.escape(t.b);
                         // A call's result in memory stored right after it: the call may write the slot in its
                         // place (`place::Core::result_into`).
-                        if is_inst(t.b) && into_store(b, t.b) == j {
+                        if !cross && is_inst(t.b) && into_store(b, t.b) == j {
                             sp.access(t.a, kb, sp.pos[t.b as usize], true);
                         }
                     } else if t.op == O_MEMCPY || t.op == O_MEMSET {
-                        if t.op == O_MEMCPY {
+                        if t.op == O_MEMCPY && !cross {
                             sp.access(t.b, kb, p, false);
                         } else {
                             sp.escape(t.b);
                         }
-                        sp.access(t.a, kb, p, true);
+                        if cross {
+                            sp.escape(t.a);
+                        } else {
+                            sp.access(t.a, kb, p, true);
+                        }
                         sp.escape(t.c);
                     } else if t.op == O_CALL || t.op == O_CALLIND {
                         let esc = if t.op == O_CALL {
@@ -3507,15 +3537,33 @@ extend Live {
                         let sret = (b.pool[t.b as usize + 2] & AGG) != 0;
                         for q in 0..t.aux as u32 {
                             let v = b.pool[(t.c + q) as usize];
-                            if q < np && ((b.pool[(t.b + 3 + q) as usize] & AGG) != 0 || q < 64 && (esc >> q as u64 & 1) == 0) {
+                            if !cross && q < np && ((b.pool[(t.b + 3 + q) as usize] & AGG) != 0 || q < 64 && (esc >> q as u64 & 1) == 0) {
                                 sp.access(v, kb, p, false);
-                            } else if q == np && sret {
+                            } else if !cross && q == np && sret {
                                 sp.access(v, kb, p, true);
                             } else {
                                 sp.escape(v);
                             }
                         }
                     }
+                }
+            }
+            // If any non-escaping live slot spans multiple blocks, color all non-escaping live slots
+            // across the CFG using `Spans`'s persistent scratch vectors (zero per-function allocations).
+            let nb = b.blocks.len();
+            if nb > 1 && nb <= 2048 && ns <= 256 && self.rpo.len() == nb && self.pos.len() == nb {
+                let mut n_multi: u32 = 0;
+                let mut n_col: u32 = 0;
+                for k in 0..ns {
+                    if self.slot_al[k] != 0 && !sp.esc[k] && sp.blk[k] != NONE {
+                        n_col += 1;
+                        if sp.blk[k] == SPAN_BLOCKS {
+                            n_multi += 1;
+                        }
+                    }
+                }
+                if n_multi != 0 && n_col > 1 {
+                    return self.color_multi_slots(pk, b, at, off);
                 }
             }
         }
@@ -3577,6 +3625,409 @@ extend Live {
             top = top.max(o + size);
             sp.live.push(sp.last[k] as u64 << 32 | k as u64);
             self.slot_end.set(k, sp.last[k]);
+        }
+        return top;
+    }
+
+    // Multi-block stack-slot coloring for non-escaping live slots (`!sp.esc[k] && sp.blk[k] != NONE`):
+    // reuses `Live.spans` scratch vectors and `Live.{rpo,pos,pat,preds}` with zero per-function allocations.
+    fn color_multi_slots(self: &mut Self, pk: &Package, b: &Body, at: u32, off: &mut Vector<u32>) u32 {
+        let ns = b.slots.len();
+        let nb = b.blocks.len();
+        let sp = &mut self.spans;
+        // Dedicated bytes for escaped or unaccessed live slots, and dense id `0..m` for colorable ones.
+        let mut end = at;
+        fill(&mut sp.c_id, ns, NONE);
+        sp.c_slot.truncate(0);
+        for k in 0..ns {
+            let al = self.slot_al[k];
+            if al == 0 {
+                continue;
+            }
+            if sp.esc[k] || sp.blk[k] == NONE {
+                end = end + al - 1 & ~(al - 1);
+                off[k] = end;
+                end += b.slots[k].size;
+            } else {
+                sp.c_id[k] = sp.c_slot.len() as u32;
+                sp.c_slot.push(k as u32);
+            }
+        }
+        let base = end;
+        let m = sp.c_slot.len();
+        let wcnt = (m + 63) / 64;
+        let tw = nb * wcnt;
+        fill(&mut sp.rpo_blk, nb, NONE);
+        for k in 0..nb {
+            let r = self.rpo[k];
+            if r != NONE && self.pos[k] != NONE && r as usize < nb {
+                sp.rpo_blk[r as usize] = k as u32;
+            }
+        }
+        fill(&mut sp.has_write, tw, 0);
+        fill(&mut sp.up_read, tw, 0);
+        fill(&mut sp.kill, tw, 0);
+        fill(&mut sp.t_seen, m, NONE);
+        fill(&mut sp.t_lo, m, NONE);
+        fill(&mut sp.t_hi, m, 0);
+        fill(&mut sp.blk_at, nb + 1, 0);
+        sp.blk_s.truncate(0);
+        sp.blk_lo.truncate(0);
+        sp.blk_hi.truncate(0);
+
+        // Single forward scan over reachable blocks: compute `has_write`, `up_read`, `kill`, and compact
+        // per-block `[lo, hi]` spans for each touched colorable slot.
+        for k in 0..nb {
+            sp.blk_at[k] = sp.blk_s.len() as u32;
+            if self.rpo[k] == NONE || self.pos[k] == NONE {
+                continue;
+            }
+            let kb = k * wcnt;
+            let bk = b.blocks[k];
+            sp.touched.truncate(0);
+            for j in bk.start..bk.start + bk.len {
+                let t = b.insts[j as usize];
+                let p = sp.pos[j as usize];
+                if t.op == O_LOAD {
+                    sp.note_col(t.a, k as u32, kb, p, true, false, false);
+                    if wide_vec(t.ty) {
+                        let l = self.last[j as usize];
+                        if self.end[j as usize] == self.pos[k] && l != 0 {
+                            sp.note_col(t.a, k as u32, kb, sp.pos[l as usize], true, false, false);
+                        }
+                    }
+                } else if t.op == O_STORE {
+                    let s = if is_inst(t.a) {
+                        sp.of[t.a as usize]
+                    } else {
+                        NONE
+                    };
+                    let fk = s != NONE && b.insts[t.a as usize].op == O_SLOTADDR && t.c == 0 && type_bytes(
+                        b.type_of(t.b),
+                        pk.ptr_bytes,
+                    ) >= b.slots[s as usize].size;
+                    sp.note_col(t.a, k as u32, kb, p, false, true, fk);
+                    if is_inst(t.b) && into_store(b, t.b) == j {
+                        sp.note_col(t.a, k as u32, kb, sp.pos[t.b as usize], false, true, fk);
+                    }
+                } else if t.op == O_MEMCPY || t.op == O_MEMSET {
+                    if t.op == O_MEMCPY {
+                        sp.note_col(t.b, k as u32, kb, p, true, false, false);
+                    }
+                    let s = if is_inst(t.a) {
+                        sp.of[t.a as usize]
+                    } else {
+                        NONE
+                    };
+                    let mut fk = false;
+                    if s != NONE && b.insts[t.a as usize].op == O_SLOTADDR && is_inst(t.c) {
+                        let ci = b.insts[t.c as usize];
+                        if ci.op == O_ICONST && ci.ty != T_I128 {
+                            let n = ci.a as u64 | ci.b as u64 << 32;
+                            fk = n >= b.slots[s as usize].size as u64;
+                        }
+                    }
+                    sp.note_col(t.a, k as u32, kb, p, false, true, fk);
+                } else if t.op == O_CALL || t.op == O_CALLIND {
+                    let esc = if t.op == O_CALL {
+                        pk.syms[b.syms[t.a as usize] as usize].esc
+                    } else {
+                        ~0u64
+                    };
+                    let np = b.pool[t.b as usize];
+                    let rt = b.pool[t.b as usize + 2];
+                    let sret = (rt & AGG) != 0;
+                    for q in 0..t.aux as u32 {
+                        let v = b.pool[(t.c + q) as usize];
+                        if q < np && (b.pool[(t.b + 3 + q) as usize] & AGG) != 0 {
+                            sp.note_col(v, k as u32, kb, p, true, false, false);
+                        } else if q < np && q < 64 && (esc >> q as u64 & 1) == 0 {
+                            sp.note_col(v, k as u32, kb, p, true, true, false);
+                        } else if q == np && sret {
+                            let s = if is_inst(v) {
+                                sp.of[v as usize]
+                            } else {
+                                NONE
+                            };
+                            let fk = s != NONE && b.insts[v as usize].op == O_SLOTADDR && b.pool[(rt & ~AGG) as usize] >= b.slots[s as usize].size;
+                            sp.note_col(v, k as u32, kb, p, false, true, fk);
+                        }
+                    }
+                }
+            }
+            for q in 0..sp.touched.len() {
+                let ci = sp.touched[q] as usize;
+                sp.blk_s.push(ci as u32);
+                sp.blk_lo.push(sp.t_lo[ci]);
+                sp.blk_hi.push(sp.t_hi[ci]);
+            }
+        }
+        sp.blk_at[nb] = sp.blk_s.len() as u32;
+
+        // Forward dataflow: `born` (may-have-been-written).
+        fill(&mut sp.born_in, tw, 0);
+        fill(&mut sp.born_out, tw, 0);
+        for _ in 0..nb + 2 {
+            let mut changed = false;
+            for r in 0..nb {
+                let k = sp.rpo_blk[r];
+                if k == NONE {
+                    continue;
+                }
+                let kb = k as usize * wcnt;
+                let p0 = self.pat[k as usize] as usize;
+                let p1 = self.pat[k as usize + 1] as usize;
+                for w in 0..wcnt {
+                    let mut bi: u64 = 0;
+                    for pi in p0..p1 {
+                        let pr = self.preds[pi] as usize;
+                        if self.rpo[pr] != NONE && self.pos[pr] != NONE {
+                            bi |= sp.born_out[pr * wcnt + w];
+                        }
+                    }
+                    let bo = bi | sp.has_write[kb + w];
+                    if bi != sp.born_in[kb + w] || bo != sp.born_out[kb + w] {
+                        sp.born_in[kb + w] = bi;
+                        sp.born_out[kb + w] = bo;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Any upward-exposed read without a preceding write seeds block 0 so it is treated as born at entry.
+        let mut uninit = false;
+        for w in 0..wcnt {
+            let mut mask: u64 = 0;
+            for r in 0..nb {
+                let k = sp.rpo_blk[r];
+                if k != NONE {
+                    let kb = k as usize * wcnt + w;
+                    mask |= sp.up_read[kb] & ~sp.born_in[kb];
+                }
+            }
+            if mask != 0 {
+                sp.born_in[w] |= mask;
+                sp.born_out[w] |= mask;
+                uninit = true;
+            }
+        }
+        if uninit {
+            for _ in 0..nb + 2 {
+                let mut changed = false;
+                for r in 0..nb {
+                    let k = sp.rpo_blk[r];
+                    if k == NONE {
+                        continue;
+                    }
+                    let kb = k as usize * wcnt;
+                    let p0 = self.pat[k as usize] as usize;
+                    let p1 = self.pat[k as usize + 1] as usize;
+                    for w in 0..wcnt {
+                        let mut bi = if k == 0 {
+                            sp.born_in[w]
+                        } else {
+                            0u64
+                        };
+                        for pi in p0..p1 {
+                            let pr = self.preds[pi] as usize;
+                            if self.rpo[pr] != NONE && self.pos[pr] != NONE {
+                                bi |= sp.born_out[pr * wcnt + w];
+                            }
+                        }
+                        let bo = bi | sp.has_write[kb + w];
+                        if bi != sp.born_in[kb + w] || bo != sp.born_out[kb + w] {
+                            sp.born_in[kb + w] = bi;
+                            sp.born_out[kb + w] = bo;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+
+        // Backward dataflow: `need` (`need_in = up_read | (need_out & ~kill)`).
+        fill(&mut sp.need_in, tw, 0);
+        fill(&mut sp.need_out, tw, 0);
+        for _ in 0..nb + 2 {
+            let mut changed = false;
+            let mut r = nb;
+            while r > 0 {
+                r -= 1;
+                let k = sp.rpo_blk[r];
+                if k == NONE {
+                    continue;
+                }
+                let kb = k as usize * wcnt;
+                let bk = b.blocks[k as usize];
+                b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut sp.es);
+                for w in 0..wcnt {
+                    let mut no: u64 = 0;
+                    for e in 0..sp.es.len() {
+                        let s = b.edge_target(sp.es[e]) as usize;
+                        if self.rpo[s] != NONE && self.pos[s] != NONE {
+                            no |= sp.need_in[s * wcnt + w];
+                        }
+                    }
+                    let ni = sp.up_read[kb + w] | no & ~sp.kill[kb + w];
+                    if ni != sp.need_in[kb + w] || no != sp.need_out[kb + w] {
+                        sp.need_in[kb + w] = ni;
+                        sp.need_out[kb + w] = no;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Single-block write-first slots keep `slot_end` for `lends_home`.
+        for ci in 0..m {
+            let s = sp.c_slot[ci] as usize;
+            if sp.blk[s] != SPAN_BLOCKS && !sp.own[s] {
+                self.slot_end[s] = sp.last[s];
+            }
+        }
+
+        // Symmetric interference matrix (`m * wcnt` words).
+        fill(&mut sp.interf, m * wcnt, 0);
+        for r in 0..nb {
+            let k = sp.rpo_blk[r];
+            if k == NONE {
+                continue;
+            }
+            let kb = k as usize * wcnt;
+            let a0 = sp.blk_at[k as usize] as usize;
+            let a1 = sp.blk_at[k as usize + 1] as usize;
+            // All pairs live-in or live-out interfere.
+            if wcnt == 1 {
+                let li = sp.born_in[kb] & sp.need_in[kb];
+                if (li & li.wrapping_sub(1)) != 0 {
+                    let mut ml = li;
+                    while ml != 0 {
+                        let ci = ml.trailing_zeros();
+                        ml &= ml - 1;
+                        sp.interf[ci] |= li;
+                    }
+                }
+                let lo = sp.born_out[kb] & sp.need_out[kb];
+                if (lo & lo.wrapping_sub(1)) != 0 {
+                    let mut mo = lo;
+                    while mo != 0 {
+                        let ci = mo.trailing_zeros();
+                        mo &= mo - 1;
+                        sp.interf[ci] |= lo;
+                    }
+                }
+            } else {
+                for w in 0..wcnt {
+                    let li = sp.born_in[kb + w] & sp.need_in[kb + w];
+                    let lo = sp.born_out[kb + w] & sp.need_out[kb + w];
+                    let mut ml = li;
+                    while ml != 0 {
+                        let bit_i = ml.trailing_zeros();
+                        ml &= ml - 1;
+                        let ci = w * 64 + bit_i;
+                        for w2 in 0..wcnt {
+                            let li2 = sp.born_in[kb + w2] & sp.need_in[kb + w2];
+                            sp.interf[ci * wcnt + w2] |= li2;
+                        }
+                    }
+                    let mut mo = lo;
+                    while mo != 0 {
+                        let bit_i = mo.trailing_zeros();
+                        mo &= mo - 1;
+                        let ci = w * 64 + bit_i;
+                        for w2 in 0..wcnt {
+                            let lo2 = sp.born_out[kb + w2] & sp.need_out[kb + w2];
+                            sp.interf[ci * wcnt + w2] |= lo2;
+                        }
+                    }
+                }
+            }
+            // Touched slots in block `k` interfere with all live-through slots and overlapping touched slots.
+            for i in a0..a1 {
+                let ca = sp.blk_s[i] as usize;
+                let wa = ca >> 6;
+                let ba = 1u64 << (ca & 63) as u64;
+                let a_in = (sp.born_in[kb + wa] & sp.need_in[kb + wa] & ba) != 0;
+                let a_out = (sp.born_out[kb + wa] & sp.need_out[kb + wa] & ba) != 0;
+                let alo = ast::pick(a_in, 0u32, sp.blk_lo[i]);
+                let ahi = ast::pick(a_out, u32::MAX, sp.blk_hi[i]);
+                for w2 in 0..wcnt {
+                    let th = sp.born_in[kb + w2] & sp.need_in[kb + w2] & sp.born_out[kb + w2] & sp.need_out[kb + w2];
+                    if th != 0 {
+                        sp.interf[ca * wcnt + w2] |= th;
+                        let mut mt = th;
+                        while mt != 0 {
+                            let bit_j = mt.trailing_zeros();
+                            mt &= mt - 1;
+                            let cb = w2 * 64 + bit_j;
+                            sp.interf[cb * wcnt + wa] |= ba;
+                        }
+                    }
+                }
+                for j in i + 1..a1 {
+                    let cb = sp.blk_s[j] as usize;
+                    let wb = cb >> 6;
+                    let bb = 1u64 << (cb & 63) as u64;
+                    let b_in = (sp.born_in[kb + wb] & sp.need_in[kb + wb] & bb) != 0;
+                    let b_out = (sp.born_out[kb + wb] & sp.need_out[kb + wb] & bb) != 0;
+                    let blo = ast::pick(b_in, 0u32, sp.blk_lo[j]);
+                    let bhi = ast::pick(b_out, u32::MAX, sp.blk_hi[j]);
+                    if alo <= bhi && blo <= ahi {
+                        sp.interf[ca * wcnt + wb] |= bb;
+                        sp.interf[cb * wcnt + wa] |= ba;
+                    }
+                }
+            }
+        }
+
+        // Greedy packing in descending `(size, align)` order at lowest non-overlapping aligned offset >= `base`.
+        sp.order.truncate(0);
+        for ci in 0..m {
+            let s = sp.c_slot[ci] as usize;
+            let sz_inv = (~b.slots[s].size & 0xFFFFFFFF) as u64;
+            let al_inv = (~self.slot_al[s] & 0xFFFF) as u64;
+            sp.order.push(sz_inv << 32 | al_inv << 16 | ci as u64);
+        }
+        sp.order.sort();
+        sp.placed.truncate(0);
+        let mut top = base;
+        for q in 0..sp.order.len() {
+            let ci = (sp.order[q] & 0xFFFF) as usize;
+            let s = sp.c_slot[ci] as usize;
+            let al = self.slot_al[s];
+            let size = b.slots[s].size;
+            let mut o = base + al - 1 & ~(al - 1);
+            for _ in 0..sp.placed.len() + 1 {
+                let mut moved = false;
+                for p in 0..sp.placed.len() {
+                    let cj = sp.placed[p] as usize;
+                    if (sp.interf[ci * wcnt + (cj >> 6)] >> (cj & 63) as u64 & 1) == 0 {
+                        continue;
+                    }
+                    let sj = sp.c_slot[cj] as usize;
+                    let oj = off[sj];
+                    let sj_sz = b.slots[sj].size;
+                    if o < oj + sj_sz && oj < o + size {
+                        o = oj + sj_sz + al - 1 & ~(al - 1);
+                        moved = true;
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+            off[s] = o;
+            top = top.max(o + size);
+            sp.placed.push(ci as u32);
         }
         return top;
     }
@@ -6082,32 +6533,65 @@ extend Live {
             let t = term(b, k);
             for e in 0..edge_count(t) {
                 let ed = edge_of(b, t, e);
-                let pt = self.pos[b.edge_target(ed) as usize];
+                let tk = b.edge_target(ed);
+                let pt = self.pos[tk as usize];
                 if pt == NONE || pt as usize > p {
                     continue;
                 }
-                let ps = b.blocks[b.edge_target(ed) as usize].param_start as usize;
+                let ps = b.blocks[tk as usize].param_start as usize;
                 for j in 0..b.edge_nargs(ed) as usize {
                     let a = self.arg(b, ed, j as u32);
                     let y = ni + ps + j;
-                    if a == VNONE || (a & (VPARAM | VFLAG)) != 0 || self.def_blk[a as usize] != k {
+                    if a == VNONE || (a & (VPARAM | VFLAG)) != 0 {
                         continue;
                     }
-                    let quiet = self.kc[p] == self.kc[pt as usize] && (!calls || self.cfirst[p] == NONE || self.last[y] <= self.cfirst[p]);
-                    let past = self.end[a as usize] != p as u32 && self.kc[self.end[a as usize] as usize + 1] > self.kc[p + 1];
-                    if quiet && past && self.end[y] == p as u32 && self.last[y] <= a {
-                        self.kw[a as usize] = self.kw[a as usize].max(self.kw[y] + 1);
-                        continue;
-                    }
-                    if self.kw[y] >= self.wt[a as usize] {
-                        continue;
-                    }
-                    let near = self.kc[p] == self.kc[pt as usize] && (!calls || self.cfirst[p] == NONE || a < self.cfirst[p]);
-                    if !near && (self.end[y] != p as u32 || !self.over(b, y as u32, a)) {
-                        continue;
-                    }
-                    if !self.reads_after(b, k, a, VPARAM | (y - ni) as u32) {
-                        self.kw[y] = self.wt[a as usize];
+                    let ak = self.def_blk[a as usize];
+                    let pv = VPARAM | (y - ni) as u32;
+                    if ak == k {
+                        let quiet = self.kc[p] == self.kc[pt as usize] && (!calls || self.cfirst[p] == NONE || self.last[y] <= self.cfirst[p]);
+                        let past = self.end[a as usize] != p as u32 && self.kc[self.end[a as usize] as usize + 1] > self.kc[p + 1];
+                        if quiet && past && self.end[y] == p as u32 && self.last[y] <= a {
+                            let top = self.kw[a as usize].max(self.kw[y] + 1);
+                            self.kw[a as usize] = top;
+                            if self.greedy && !self.rare[k as usize] && self.kw[y] + 1 < top {
+                                self.kw[y] = top - 1;
+                            }
+                            continue;
+                        }
+                        let near = self.kc[p] == self.kc[pt as usize] && (!calls || self.cfirst[p] == NONE || a < self.cfirst[p]);
+                        if !near && (self.end[y] != p as u32 || !self.over(b, y as u32, a)) {
+                            continue;
+                        }
+                        if !self.reads_after(b, k, a, pv) {
+                            let top = self.kw[y].max(self.wt[a as usize]);
+                            self.kw[y] = top;
+                            if self.greedy && !self.rare[k as usize] && self.freq[k as usize] * 4 >= self.freq[tk as usize] {
+                                self.kw[a as usize] = self.kw[a as usize].max(top);
+                            }
+                        }
+                    } else if self.greedy && self.inner[tk as usize] == tk && self.in_loop(tk, ak) && !self.rare[k as usize] && !self.rare[ak as usize] {
+                        let ap = self.pos[ak as usize];
+                        if ap == NONE || ap < pt || ap > p as u32 {
+                            continue;
+                        }
+                        if !self.reads_after(b, ak, a, pv) && (self.over(b, y as u32, a) || self.end[y] < ap) {
+                            let y_call = self.kc[ap as usize] > self.kc[pt as usize] || calls && self.cfirst[ap as usize] != NONE && self.cfirst[ap as usize] < a;
+                            let a_call = self.kc[p + 1] > self.kc[ap as usize + 1] || calls && self.clast[ap as usize] != NONE && self.clast[ap as usize] > a;
+                            let hot = self.freq[ak as usize] * 4 >= self.freq[tk as usize];
+                            if !y_call && a_call {
+                                let top = self.kw[a as usize].max(self.kw[y] + 1);
+                                self.kw[a as usize] = top;
+                                if hot && self.kw[y] + 1 < top {
+                                    self.kw[y] = top - 1;
+                                }
+                            } else {
+                                let top = self.kw[y].max(self.wt[a as usize]);
+                                self.kw[y] = top;
+                                if hot {
+                                    self.kw[a as usize] = self.kw[a as usize].max(top);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -6387,7 +6871,7 @@ extend Live {
                     let compat = all & ~bb;
                     if compat != 0 {
                         let keep_tier = if (all & ~cs) != 0 {
-                            (compat & ~cs) != 0
+                            (compat & (~cs | cused)) != 0
                         } else if (all & cused) != 0 {
                             (compat & cused) != 0
                         } else {
@@ -7704,17 +8188,17 @@ extend Live {
                 let ad = self.def_blk[ax as usize];
                 let adp = ast::pick(ad != NONE, self.pos[ad as usize], NONE);
                 if adp != NONE && adp <= pp {
-                    let lim = (pp + 1).min(adp + 64);
+                    let lim = (pp + 1).min(adp + 128);
                     for q in adp..lim {
                         if q != dp && self.in_loop(k, self.order[q as usize]) {
-                            busy |= self.bmask[q as usize];
+                            busy |= self.bmask[q as usize] | ~self.add_ok[q as usize];
                         }
                     }
                 }
                 for u in self.su_at[ax as usize]..self.su_at[ax as usize + 1] {
                     let q = self.su[u as usize];
                     if q != dp {
-                        busy |= self.thru[q as usize];
+                        busy |= self.thru[q as usize] | ~self.add_ok[q as usize];
                     }
                 }
             }
@@ -8237,6 +8721,80 @@ extend Live {
     // register `r` so `x` takes `r` whole, cleanly un-committing their `thru`/`part`/`bmask` and
     // predecessor-edge slots and pushing newly homeless values onto bounded `requeue` (max 2 evictions per
     // value) so outer values split around `x`'s hot loop.
+    // Total back-edge execution weight of loop-header coalescing ties that segment `sz` currently
+    // shares on register `r`: evicting `sz` breaks those ties and inserts a back-edge copy on every
+    // iteration.
+    const fn back_coalesced_wt(self: &Self, b: &Body, sz: u32, r: u8) u64 {
+        let ni = b.insts.len() as u32;
+        let nv = ni + b.params.len() as u32;
+        let n = self.end.len() as u32;
+        let mut extra: u64 = 0;
+        if sz >= ni && sz < nv {
+            let k = self.def_blk[sz as usize];
+            if self.inner[k as usize] != k {
+                return 0;
+            }
+            let j = sz - ni - b.blocks[k as usize].param_start;
+            for i in self.pat[k as usize]..self.pat[k as usize + 1] {
+                let p = self.preds[i as usize];
+                let pp = self.pos[p as usize];
+                if pp == NONE || !self.in_loop(k, p) {
+                    continue;
+                }
+                let t = term(b, p);
+                for e in 0..edge_count(t) {
+                    let ed = edge_of(b, t, e);
+                    if b.edge_target(ed) != k || j >= b.edge_nargs(ed) {
+                        continue;
+                    }
+                    let av = self.arg(b, ed, j);
+                    if av == VNONE {
+                        continue;
+                    }
+                    let ax = self.vix(b, av);
+                    if ax >= n || ax == sz {
+                        continue;
+                    }
+                    let s2 = self.held(ax, pp);
+                    if s2 != NONE && self.seg_r[s2 as usize] == r {
+                        extra += self.freq[p as usize].min(self.freq[k as usize]);
+                    }
+                }
+            }
+            return extra;
+        }
+        if sz < ni {
+            let v = self.val_of(b, sz);
+            for u in self.su_at[sz as usize]..self.su_at[sz as usize + 1] {
+                let q = self.su[u as usize];
+                let k = self.order[q as usize];
+                let bk = b.blocks[k as usize];
+                if self.sul[u as usize] != bk.start + bk.len - 1 {
+                    continue;
+                }
+                let t = term(b, k);
+                for e in 0..edge_count(t) {
+                    let ed = edge_of(b, t, e);
+                    let tk = b.edge_target(ed);
+                    if self.inner[tk as usize] != tk || !self.in_loop(tk, k) || self.pos[tk as usize] == NONE {
+                        continue;
+                    }
+                    for j in 0..b.edge_nargs(ed) {
+                        if self.arg(b, ed, j) != v {
+                            continue;
+                        }
+                        let y = ni + b.blocks[tk as usize].param_start + j;
+                        let s2 = self.held(y, self.pos[tk as usize]);
+                        if s2 != NONE && self.seg_r[s2 as usize] == r {
+                            extra += self.freq[k as usize].min(self.freq[tk as usize]);
+                        }
+                    }
+                }
+            }
+        }
+        return extra;
+    }
+
     fn evict_active(
         self: &mut Self,
         b: &Body,
@@ -8414,11 +8972,14 @@ extend Live {
                 }
                 blk_s[nb_blk] = s;
                 nb_blk += 1;
-                let sw = ast::pick(
+                let mut sw = ast::pick(
                     (want[sz as usize] & WANT_REMAT) != 0,
                     self.seg_wt[s as usize] / 2,
                     self.seg_wt[s as usize],
                 );
+                if self.rcount[r as usize] >= 2 {
+                    sw += self.back_coalesced_wt(b, sz, r);
+                }
                 sum_wt += sw;
                 sum_span += self.seg_span[s as usize];
                 any_loop_z = any_loop_z || self.seg_loop[s as usize];
@@ -9592,9 +10153,32 @@ struct Spans {
     first: Vector<u32>, // per slot, where its first access runs
     last: Vector<u32>, // per slot, where its last access runs
     own: Vector<bool>, // per slot, whether it takes bytes of its own: its address goes elsewhere, or a read is first
-    order: Vector<u64>, // the slots that share: first access << 32 | slot
+    esc: Vector<bool>, // per slot, whether its address escapes (cannot share bytes across blocks)
+    order: Vector<u64>, // the slots that share: sort key | slot
     live: Vector<u64>, // the spans placed in the current block that may still hold a value: last << 32 | slot
     us: Vector<Value>,
+    // Persistent scratch for multi-block slot coloring (`color_multi_slots`, zero per-function allocations).
+    c_id: Vector<u32>,
+    c_slot: Vector<u32>,
+    rpo_blk: Vector<u32>,
+    has_write: Vector<u64>,
+    up_read: Vector<u64>,
+    kill: Vector<u64>,
+    born_in: Vector<u64>,
+    born_out: Vector<u64>,
+    need_in: Vector<u64>,
+    need_out: Vector<u64>,
+    interf: Vector<u64>,
+    placed: Vector<u32>,
+    t_seen: Vector<u32>,
+    t_lo: Vector<u32>,
+    t_hi: Vector<u32>,
+    touched: Vector<u32>,
+    blk_at: Vector<u32>,
+    blk_s: Vector<u32>,
+    blk_lo: Vector<u32>,
+    blk_hi: Vector<u32>,
+    es: Vector<u32>,
 }
 
 extend Spans {
@@ -9618,7 +10202,46 @@ extend Spans {
     // A use of `v` other than an access: a slot address it is goes where the spans cannot follow it.
     const fn escape(self: &mut Self, v: Value) {
         if is_inst(v) && self.of[v as usize] != NONE {
-            self.own[self.of[v as usize] as usize] = true;
+            let s = self.of[v as usize] as usize;
+            self.own[s] = true;
+            self.esc[s] = true;
+        }
+    }
+
+    // Record an access of colorable slot address `v` in block `k` (word base `kb`) at position `p`.
+    fn note_col(self: &mut Self, v: Value, k: u32, kb: usize, p: u32, is_read: bool, is_write: bool, is_kill: bool) {
+        if !is_inst(v) || self.of[v as usize] == NONE {
+            return;
+        }
+        let s = self.of[v as usize] as usize;
+        let ci = self.c_id[s];
+        if ci == NONE {
+            return;
+        }
+        let cu = ci as usize;
+        let wi = kb + (cu >> 6);
+        let bit_c = 1u64 << (cu & 63) as u64;
+        if is_read && (self.kill[wi] & bit_c) == 0 {
+            self.up_read[wi] |= bit_c;
+        }
+        if is_write {
+            self.has_write[wi] |= bit_c;
+        }
+        if is_kill {
+            self.kill[wi] |= bit_c;
+        }
+        if self.t_seen[cu] != k {
+            self.t_seen[cu] = k;
+            self.t_lo[cu] = p;
+            self.t_hi[cu] = p;
+            self.touched.push(ci);
+        } else {
+            if p < self.t_lo[cu] {
+                self.t_lo[cu] = p;
+            }
+            if p > self.t_hi[cu] {
+                self.t_hi[cu] = p;
+            }
         }
     }
 }

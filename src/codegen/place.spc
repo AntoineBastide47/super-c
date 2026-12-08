@@ -502,11 +502,13 @@ pub(package) fn osym_of(p: &Package, b: &Body, o: &mut ob::Obj, osym: &mut Osyms
 }
 
 /// A safepoint tick's call of `__sc_preempt_check` that a register-keeping thunk takes (`tick_calls`): the
-/// thunk saves every register a value may hold, makes the call and returns its result in the generator's
-/// scratch register, so the call writes no home and needs no save around it. It runs once in 2048 ticks.
+/// thunk saves every register a value may hold (or GP registers only when no vector register is live), makes
+/// the call and returns its result in the generator's scratch register, so the call writes no home and needs
+/// no save around it. It runs once in 2048 ticks.
 pub(package) const TK_PRE: u8 = 1;
 /// That call with the call of `__sc_cancel_tick` right after it (a combined safepoint's), which the thunk
-/// makes too: the thunk returns the second call's result.
+/// makes too: the thunk returns the first call's result in the second scratch register (`IP1` / `r10d`) and
+/// the second call's result in the primary scratch register (`IP0` / `r11d`).
 pub(package) const TK_BOTH: u8 = 2;
 /// The second call of a TK_BOTH pair: its thunk makes it, and it emits nothing.
 pub(package) const TK_SKIP: u8 = 3;
@@ -514,6 +516,8 @@ pub(package) const TK_SKIP: u8 = 3;
 /// (`tick_syms`), which each object's tick calls name.
 pub(package) const TK_PRE_SYM: str<'static> = "__sc_tk.pre";
 pub(package) const TK_BOTH_SYM: str<'static> = "__sc_tk.both";
+pub(package) const TK_PRE_GP_SYM: str<'static> = "__sc_tk.pre_gp";
+pub(package) const TK_BOTH_GP_SYM: str<'static> = "__sc_tk.both_gp";
 
 /// The package symbols of `__sc_preempt_check` and `__sc_cancel_tick` when package `p` defines both (the
 /// object that defines the first makes the thunks), else NONE: the tick calls are then plain calls.
@@ -527,8 +531,8 @@ pub(package) const fn tick_syms(p: &Package) (u32, u32) {
 }
 
 /// Per instruction of body `b` (`out`), how a tick thunk takes it (`TK_*`, 0 for none): a call of package
-/// symbol `pre` with no argument, with the call of `can` with no argument right after it in its block when
-/// nothing reads the first's result (`lv.uses`). Nothing when `pre` is NONE (`tick_syms`).
+/// symbol `pre` with no argument, paired with a call of `can` with no argument right after it in its block
+/// (`TK_BOTH` / `TK_SKIP`). Nothing when `pre` is NONE (`tick_syms`).
 pub(package) fn tick_calls(b: &Body, lv: &lv::Live, pre: u32, can: u32, out: &mut Vector<u8>) {
     fill(out, b.insts.len(), 0);
     if pre == NONE {
@@ -541,7 +545,7 @@ pub(package) fn tick_calls(b: &Body, lv: &lv::Live, pre: u32, can: u32, out: &mu
             continue;
         }
         out[i] = TK_PRE;
-        if i + 1 < n && lv.def_blk[i + 1] == lv.def_blk[i] && lv.uses[i] == 0 {
+        if i + 1 < n && lv.def_blk[i + 1] == lv.def_blk[i] {
             let u = b.insts[i + 1];
             if u.op == O_CALL && b.syms[u.a as usize] == can && b.pool[u.b as usize] == 0 {
                 out[i] = TK_BOTH;
@@ -3733,7 +3737,6 @@ pub(package) const fn call_over_arg(cr: &Core, t: Inst) (u32, u32) {
 /// update `cr.max_align`, and place all live slots starting at `out`.
 pub(package) fn slot_layout(cr: &mut Core, out: u32, a16: []bool) u32 {
     let b = cr.b();
-    let pkg = cr.p();
     fill(&mut cr.rslot, b.slots.len(), false);
     for i in 0..b.insts.len() {
         if cr.rload[i] != 0 {
@@ -3755,7 +3758,7 @@ pub(package) fn slot_layout(cr: &mut Core, out: u32, a16: []bool) u32 {
         }
         cr.lv.slot_al.set(k, al);
     }
-    return cr.lv.place_slots(pkg, b, out, &mut cr.slot_off);
+    return cr.lv.place_slots(cr.p(), cr.b(), out, &mut cr.slot_off);
 }
 
 /// Record uses of instruction `i` and (for terminators) its edge parameters on `cr`.
@@ -3879,6 +3882,141 @@ pub(package) const fn frame_moves(mv: &Vector<Mv>, cs: u64) bool {
     return false;
 }
 
+// Pull into `cr.lv.after` every non-entry warm block that can reach `after` and cannot reach any warm
+// function exit (`O_RET`/`O_TRAP`/`O_UNREACHABLE`) without entering `after`. Never moves entry block 0
+// or any block inside a loop headed by block 0.
+pub(package) fn shrink_close_after(cr: &mut Core) {
+    let b = cr.b();
+    let nb = b.blocks.len();
+    if cr.lv.after.len() != nb || nb == 0 || cr.lv.after[0] {
+        return;
+    }
+    let mut can_exit = Vector::<bool>::new();
+    let mut can_after = Vector::<bool>::new();
+    let mut w_exit = Vector::<u32>::new();
+    let mut w_after = Vector::<u32>::new();
+    let mut es = Vector::<u32>::new();
+    can_exit.resize_default(nb);
+    can_after.resize_default(nb);
+    for k in 0..nb {
+        if cr.lv.rpo[k] == NONE || cr.lv.after[k] {
+            continue;
+        }
+        let bk = b.blocks[k];
+        b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut es);
+        if es.len() == 0 {
+            can_exit.set(k, true);
+            w_exit.push(k as u32);
+        } else {
+            for e in 0..es.len() {
+                if cr.lv.after[b.edge_target(es[e]) as usize] {
+                    can_after.set(k, true);
+                    w_after.push(k as u32);
+                    break;
+                }
+            }
+        }
+    }
+    while let Some(k) = w_exit.pop() {
+        let p0 = cr.lv.pat[k as usize] as usize;
+        let p1 = cr.lv.pat[k as usize + 1] as usize;
+        for pi in p0..p1 {
+            let p = cr.lv.preds[pi] as usize;
+            if cr.lv.rpo[p] != NONE && !cr.lv.after[p] && !can_exit[p] {
+                can_exit.set(p, true);
+                w_exit.push(p as u32);
+            }
+        }
+    }
+    if !can_exit[0] {
+        return;
+    }
+    while let Some(k) = w_after.pop() {
+        let p0 = cr.lv.pat[k as usize] as usize;
+        let p1 = cr.lv.pat[k as usize + 1] as usize;
+        for pi in p0..p1 {
+            let p = cr.lv.preds[pi] as usize;
+            if cr.lv.rpo[p] != NONE && !cr.lv.after[p] && !can_after[p] {
+                can_after.set(p, true);
+                w_after.push(p as u32);
+            }
+        }
+    }
+    for k in 1..nb {
+        if cr.lv.rpo[k] != NONE && !cr.lv.after[k] && !can_exit[k] && can_after[k] && (cr.lv.inner[k] == NONE || !cr.lv.in_loop(
+            0,
+            k as u32,
+        )) {
+            cr.lv.after.set(k, true);
+        }
+    }
+}
+
+// When shrink-wrapping's register plan fails with `homeless` values in warm blocks (e.g., an inlined
+// loop or high-pressure block after a chain of early-return checks), expand `after` to absorb those
+// non-entry warm blocks and re-check profitability (`frame_pays` and `frame_half`).
+pub(package) fn shrink_expand_homeless(cr: &mut Core, xscr: u64, xcap: u32) bool {
+    let b = cr.b();
+    let nb = b.blocks.len();
+    if cr.lv.after.len() != nb || nb == 0 || cr.lv.after[0] {
+        return false;
+    }
+    let mut framed = Vector::<bool>::new();
+    framed.extend_copy(&cr.lv.after);
+    let ni = b.insts.len();
+    let mut added = false;
+    let mut entry_homeless = false;
+    let mut entry_max_end: u32 = 0;
+    for x in 0..cr.lv.end.len() {
+        let d = cr.lv.def_blk[x];
+        let held = x < cr.lv.segd.len() && cr.lv.segd[x] && !cr.lv.seg_mem[x];
+        let active = cr.lv.uses[x] != 0 && !(x < ni && cr.lv.pfold[x]);
+        if (cr.want[x] & (lv::WANT_CALLEE | lv::WANT_SCRATCH)) != 0 && !held && active && d != NONE && cr.lv.pos[d as usize] != NONE && !cr.lv.after[d as usize] {
+            if d != 0 {
+                if !framed[d as usize] {
+                    framed.set(d as usize, true);
+                    added = true;
+                }
+            } else {
+                entry_homeless = true;
+                if cr.lv.end[x] > entry_max_end {
+                    entry_max_end = cr.lv.end[x];
+                }
+            }
+        }
+    }
+    if entry_homeless {
+        for k in 1..nb {
+            let q = cr.lv.pos[k];
+            if q == NONE || framed[k] || q > entry_max_end {
+                continue;
+            }
+            let in_non_entry_loop = cr.lv.inner[k] != NONE && !cr.lv.in_loop(0, k as u32);
+            let pressure = q as usize < cr.lv.bmask.len() && (cr.lv.bmask[q as usize] & xscr).count_ones() as u32 + 1 >= xcap;
+            if in_non_entry_loop || pressure {
+                framed.set(k, true);
+                added = true;
+            }
+        }
+    }
+    if !added {
+        return false;
+    }
+    cr.lv.set_after(b, &framed);
+    shrink_close_after(cr);
+    if cr.lv.after[0] {
+        cr.lv.after.truncate(0);
+        return false;
+    }
+    let into = cr.lv.after_into(b);
+    let out = cr.lv.after_out(b);
+    if !cr.lv.frame_pays(into, 0) || !cr.lv.frame_half(into, out) {
+        cr.lv.after.truncate(0);
+        return false;
+    }
+    return true;
+}
+
 pub(package) fn shrink_eval(
     cr: &mut Core,
     framed: &Vector<bool>,
@@ -3890,6 +4028,7 @@ pub(package) fn shrink_eval(
     let b = cr.b();
     let pkg = cr.p();
     cr.lv.set_after(b, framed);
+    shrink_close_after(cr);
     if warm.len() == 0 {
         return (true, false);
     }
@@ -3926,6 +4065,7 @@ pub(package) fn shrink_eval(
     }
     if relayout {
         cr.lv.set_after(b, framed);
+        shrink_close_after(cr);
     }
     return (true, false);
 }

@@ -3315,6 +3315,15 @@ extend Package {
             if os.ext {
                 self.syms.index_mut(s as usize).ext = true;
             }
+            if os.used {
+                self.syms.index_mut(s as usize).used = true;
+            }
+            if os.cold {
+                self.syms.index_mut(s as usize).cold = true;
+            }
+            if os.sect != NONE && self.syms[s as usize].sect == NONE {
+                self.syms.index_mut(s as usize).sect = self.name(other.spell(os.sect));
+            }
             // A call marks its callee (`Sym.sec`) in the package that lowers the call.
             self.syms.index_mut(s as usize).sec = self.syms[s as usize].sec || os.sec;
             if os.sig != NONE && self.syms[s as usize].sig == NONE {

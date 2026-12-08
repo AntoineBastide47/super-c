@@ -2,6 +2,8 @@
 import lir::ir as *;
 import lir::parse as lparse;
 import codegen::live as lv;
+import target::a64 as a64;
+import target::a64mir as a64mir;
 
 // `Live::assign` over `b` with the callee-saved registers `xc`, the caller-saved ones `xs` and the ones
 // that pass arguments too `xw`; no parameter arrives in a register.
@@ -1532,4 +1534,359 @@ b3(v16: i64):
     assert(reg_in(&live, 0, 0) == 19 || reg_in(&live, 0, 0) == 20, "v4 gets CSR");
     assert(reg_in(&live, 2, 0) == 19 || reg_in(&live, 2, 0) == 20, "v6 gets remaining CSR instead of spilling");
     assert(reg_in(&live, 0, 0) != reg_in(&live, 2, 0), "distinct CSRs");
+}
+
+// A multi-block loop whose back-edge step is defined in a body block (before the latch) pairs its
+// header parameter and step so the parameter takes a preheader-compatible register and the step
+// coalesces with zero back-edge copy.
+@test
+fn greedy_multiblock_loop_step_coalesces_header_param() {
+    let mut err = String::new();
+    let p = lparse::parse(
+        M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = add.i64 v0, v1
+  v4 = icmp.ne v3, v2
+  br v4, b1(v2, v1), b5
+b1(v5: i64, v6: i64):
+  v7 = icmp.ult v5, v0
+  br v7, b2, b4(v5)
+b2:
+  v8 = iconst.i64 1
+  v9 = sub.i64 v5, v8
+  v10 = icmp.ne v9, v2
+  br v10, b3, b3
+b3:
+  v11 = add.i64 v6, v8
+  v12 = icmp.ult v11, v0
+  br v12, b1(v9, v11), b4(v9)
+b4(v13: i64):
+  v14 = add.i64 v13, v3
+  ret v14
+b5:
+  ret v3
+)",
+        &mut err,
+    ).unwrap();
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.greedy = true;
+    live.three = true;
+    live.run(b);
+    let ni = b.insts.len();
+    let mut want = Vector::<u8>::new();
+    fill(&mut want, live.end.len(), lv::WANT_SCRATCH);
+    // `v3` = inst 0 (live across b0->b4, takes a register in b0), `v5` = ni + 3 (header param),
+    // `v9` = inst 6 (`sub.i64 v5, v8`, defined in b2, passed on back-edge from b3 to b1).
+    assert(b.insts[6].op == O_SUB, "step sub in b2");
+    plan(&mut live, b, &want, 0, 0xF << 9, 0);
+    let rh = reg_in(&live, ni + 3, 1);
+    assert(rh != lv::REG_NONE, "header param gets register");
+    assert_eq(reg_in(&live, 6, 2), rh);
+    assert_eq(reg_in(&live, 6, 3), rh);
+}
+
+// When an outer loop header param's unplaced step lives across an inner loop whose scratch cap is
+// exhausted (`add_ok` allows only CSRs), the header param coalesces into an already-saved CSR
+// (`cused`) rather than picking a scratch register that forces a back-edge copy every iteration.
+@test
+fn greedy_loop_header_uses_cused_when_inner_loop_fills_scratch() {
+    let mut err = String::new();
+    let p = lparse::parse(
+        M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = add.i64 v0, v1
+  jmp b1(v0)
+b1(v3: i64):
+  v4 = iconst.i64 1
+  v5 = add.i64 v3, v2
+  v6 = sub.i64 v3, v4
+  jmp b2(v5)
+b2(v7: i64):
+  v8 = add.i64 v7, v2
+  v9 = icmp.ult v8, v1
+  br v9, b2(v8), b3
+b3:
+  v10 = icmp.ne v6, v4
+  br v10, b1(v6), b4
+b4:
+  v11 = add.i64 v6, v2
+  ret v11
+)",
+        &mut err,
+    ).unwrap();
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.greedy = true;
+    live.three = true;
+    live.run(b);
+    let np = live.order.len();
+    let ni = b.insts.len();
+    // Force inner loop block `b2` to allow only 1 scratch home (taken by `v7`/`v8`), while a paired
+    // CSR (`x19`, `x20`) has `x19` used by `v2` (read inside inner loop `b2`, so placed first) so
+    // `x20` is already in `cused`.
+    fill(&mut live.scap, np, 4);
+    live.scap[live.pos[2] as usize] = 1;
+    let mut want = Vector::<u8>::new();
+    want.resize_default(live.end.len());
+    // `v2` = inst 0, `v3` = ni + 2 (outer param), `v6` = inst 4 (`sub` step), `v7` = ni + 3 (inner param),
+    // `v8` = inst 6 (inner step).
+    assert(b.insts[4].op == O_SUB && b.insts[6].op == O_ADD, "outer sub and inner add");
+    want[0] = lv::WANT_CALLEE;
+    want[ni + 2] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[4] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[ni + 3] = lv::WANT_SCRATCH;
+    want[6] = lv::WANT_SCRATCH;
+    plan_paired(&mut live, b, &want, 3 << 19, 3 << 9, 0, 1 << 19);
+    let rh = reg_in(&live, ni + 2, 1);
+    assert(rh == 19 || rh == 20, "outer header param takes already-saved CSR");
+    assert_eq(reg_in(&live, 4, 1), rh);
+    assert_eq(reg_in(&live, 4, 3), rh);
+}
+
+// A multi-block loop step that crosses a call inside the loop body (while its header param does not)
+// is placed before the header param so both coalesce into one call-safe register with zero copies.
+@test
+fn greedy_loop_step_crossing_call_coalesces_with_header() {
+    let mut err = String::new();
+    let p = lparse::parse(
+        M"(lir ptr 8
+sym @g fn global
+sym @f fn global
+fn @f
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  jmp b1(v0)
+b1(v2: i64):
+  v3 = iconst.i64 1
+  v4 = add.i64 v2, v3
+  jmp b2
+b2:
+  v5 = call.i64 @g(v1) : (i64) -> i64
+  v6 = icmp.ult v4, v5
+  br v6, b1(v4), b3
+b3:
+  ret v4
+)",
+        &mut err,
+    ).unwrap();
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.greedy = true;
+    live.three = true;
+    live.run(b);
+    let np = live.order.len();
+    let ni = b.insts.len();
+    // Call `v5` is inst 4 in `b2`; `v2` = ni + 2 (header param), `v4` = inst 2 (step).
+    assert(b.insts[2].op == O_ADD && b.insts[4].op == O_CALL, "step add and body call");
+    fill(&mut live.cfirst, np, NONE);
+    fill(&mut live.clast, np, NONE);
+    live.cfirst[live.pos[2] as usize] = 4;
+    live.clast[live.pos[2] as usize] = 4;
+    let mut want = Vector::<u8>::new();
+    want.resize_default(live.end.len());
+    want[ni + 2] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[2] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    plan(&mut live, b, &want, 1 << 19, 1 << 9, 0);
+    assert_eq(reg_in(&live, 2, 1), 19);
+    assert_eq(reg_in(&live, 2, 2), 19);
+    assert_eq(reg_in(&live, ni + 2, 1), 19);
+}
+
+// ARM64 MIR peepholes:
+// 1. `ands rd, rn, #(1<<k); b.eq/b.ne` and `and rd, rn, #(1<<k); cbz/cbnz rd` -> `tbz`/`tbnz`
+//    when `rd` is provably dead and the target fits 14-bit range (preserving live `rd` and far targets).
+// 2. `tst wR, #0xff; b.eq/b.ne` -> `cbz`/`cbnz` when an earlier instruction proves upper 24 bits zero
+//    (and preserving `tst` when upper bits are unknown or clobbered).
+@test
+fn a64_mir_ands_tbz_and_tst_mask_cbz_peepholes() {
+    let mut buf = a64mir::MirBuf::new();
+    let mut out = Vector::<u32>::new();
+    let mut remap = Vector::<u32>::new();
+    let imm_bit0_32 = a64::logical_imm(1, false);
+    let imm_bit3_32 = a64::logical_imm(8, false);
+    let imm_bit40_64 = a64::logical_imm(1u64 << 40, true);
+    let imm_ff_32 = a64::logical_imm(0xFF, false);
+    let imm_7f_32 = a64::logical_imm(0x7F, false);
+
+    // 1. `ldrb w0, [x5]; ands w1, w0, #1; b.ne +12; mov w1, #0; ret; mov w1, #2; ret`
+    // `w1` is overwritten before any read on both successors -> `tbnz w0, #0`.
+    let c1: [u32; 7] = [
+        a64::ldst_uimm(a64::M_B, true, 0, 5, 0),
+        a64::logic_imm(false, 3, 1, 0, imm_bit0_32),
+        a64::bcond(a64::NE, 12),
+        a64::movw(false, 2, 1, 0, 0),
+        a64::RET,
+        a64::movw(false, 2, 1, 2, 0),
+        a64::RET,
+    ];
+    let f1: [u8; 7] = [0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(8);
+    buf.fix_tgt.truncate(0);
+    assert(a64mir::optimize(&mut buf, c1[0..7], f1[0..7], &mut out, &mut remap), "ands bit0 fused");
+    assert_eq(out.len(), 6);
+    assert_eq(out[1] & 0xFFF8001F, 0x37000000); // tbnz w0, #0
+
+    // 2. 64-bit `ands x9, x0, #(1<<40); b.eq +8; ret; ret` (`x9` caller-saved dead at ret) -> `tbz x0, #40`.
+    let c2: [u32; 4] = [a64::logic_imm(true, 3, 9, 0, imm_bit40_64), a64::bcond(a64::EQ, 8), a64::RET, a64::RET];
+    let f2: [u8; 4] = [0, 2, 2, 3];
+    remap.resize_default(5);
+    assert(a64mir::optimize(&mut buf, c2[0..4], f2[0..4], &mut out, &mut remap), "64-bit ands bit40 fused");
+    assert_eq(out.len(), 3);
+    assert_eq(out[0] & 0xFFF8001F, 0xB6400000); // tbz x0, #40 (b5=1, b40=8)
+
+    // 3. Negative: `w1` is LIVE on fallthrough (`mov w0, w1`) -> MUST NOT delete `ands`.
+    let c3: [u32; 7] = [
+        a64::ldst_uimm(a64::M_B, true, 0, 5, 0),
+        a64::logic_imm(false, 3, 1, 0, imm_bit0_32),
+        a64::bcond(a64::NE, 12),
+        a64::mov_reg(false, 0, 1),
+        a64::RET,
+        a64::movw(false, 2, 1, 2, 0),
+        a64::RET,
+    ];
+    let f3: [u8; 7] = [0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(8);
+    assert(!a64mir::optimize(&mut buf, c3[0..7], f3[0..7], &mut out, &mut remap), "live rd keeps ands");
+
+    // 4. `and w9, w0, #8; cbnz w9, +12; mov w0, #1; ret; mov w0, #2; ret` -> `tbnz w0, #3`.
+    let c4: [u32; 6] = [
+        a64::logic_imm(false, 0, 9, 0, imm_bit3_32),
+        a64::cbz(false, true, 9, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        a64::movw(false, 2, 0, 2, 0),
+        a64::RET,
+    ];
+    let f4: [u8; 6] = [0, 2, 0, 2, 1, 2];
+    remap.resize_default(7);
+    assert(a64mir::optimize(&mut buf, c4[0..6], f4[0..6], &mut out, &mut remap), "and+cbnz fused to tbnz");
+    assert_eq(out.len(), 5);
+    assert_eq(out[0] & 0xFFF8001F, 0x37180000); // tbnz w0, #3
+
+    // 5. Negative: 14-bit range guard — `b.ne` target > 8000 words away MUST NOT become `tbnz`.
+    let c5: [u32; 4] = [
+        a64::logic_imm(false, 3, a64::ZR, 0, imm_bit0_32),
+        a64::bcond(a64::NE, 9000 * 4),
+        a64::RET,
+        a64::RET,
+    ];
+    let f5: [u8; 4] = [0, 2, 2, 3];
+    remap.resize_default(5);
+    assert(!a64mir::optimize(&mut buf, c5[0..4], f5[0..4], &mut out, &mut remap), "far b.ne stays b.ne");
+
+    // 6. `ldrb w1, [x0]; tst w1, #0xff; b.eq +12; ...` -> `cbz w1`.
+    let c6: [u32; 7] = [
+        a64::ldst_uimm(a64::M_B, true, 1, 0, 0),
+        a64::logic_imm(false, 3, a64::ZR, 1, imm_ff_32),
+        a64::bcond(a64::EQ, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        a64::movw(false, 2, 0, 2, 0),
+        a64::RET,
+    ];
+    let f6: [u8; 7] = [0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(8);
+    assert(a64mir::optimize(&mut buf, c6[0..7], f6[0..7], &mut out, &mut remap), "ldrb + tst 0xff fused");
+    assert_eq(out.len(), 6);
+    assert_eq(out[1] & 0xFF00001F, 0x34000001); // cbz w1
+
+    // 7. `uxtb w1, w2; tst w1, #0xff; b.ne +12; ...` -> `cbnz w1`.
+    let c7: [u32; 7] = [
+        a64::uxt(1, 2, 8),
+        a64::logic_imm(false, 3, a64::ZR, 1, imm_ff_32),
+        a64::bcond(a64::NE, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        a64::movw(false, 2, 0, 2, 0),
+        a64::RET,
+    ];
+    let f7: [u8; 7] = [0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(8);
+    assert(a64mir::optimize(&mut buf, c7[0..7], f7[0..7], &mut out, &mut remap), "uxtb + tst 0xff fused");
+    assert_eq(out.len(), 6);
+    assert_eq(out[1] & 0xFF00001F, 0x35000001); // cbnz w1
+
+    // 8. `and w1, w2, #0x7f; tst w1, #0xff; b.eq +12; ...` -> `cbz w1`.
+    let c8: [u32; 7] = [
+        a64::logic_imm(false, 0, 1, 2, imm_7f_32),
+        a64::logic_imm(false, 3, a64::ZR, 1, imm_ff_32),
+        a64::bcond(a64::EQ, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        a64::movw(false, 2, 0, 2, 0),
+        a64::RET,
+    ];
+    let f8: [u8; 7] = [0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(8);
+    assert(a64mir::optimize(&mut buf, c8[0..7], f8[0..7], &mut out, &mut remap), "and 0x7f + tst 0xff fused");
+    assert_eq(out.len(), 6);
+    assert_eq(out[1] & 0xFF00001F, 0x34000001); // cbz w1
+
+    // 9. `cset w1, eq; tst w1, #0xff; b.ne +12; ...` -> `cbnz w1`.
+    let c9: [u32; 7] = [
+        a64::cset(false, 1, a64::EQ),
+        a64::logic_imm(false, 3, a64::ZR, 1, imm_ff_32),
+        a64::bcond(a64::NE, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        a64::movw(false, 2, 0, 2, 0),
+        a64::RET,
+    ];
+    let f9: [u8; 7] = [0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(8);
+    assert(a64mir::optimize(&mut buf, c9[0..7], f9[0..7], &mut out, &mut remap), "cset + tst 0xff fused");
+    assert_eq(out.len(), 6);
+    assert_eq(out[1] & 0xFF00001F, 0x35000001); // cbnz w1
+
+    // 10. `movz w1, #0x42; tst w1, #0xff; b.eq +12; ...` -> `cbz w1`.
+    let c10: [u32; 7] = [
+        a64::movw(false, 2, 1, 0x42, 0),
+        a64::logic_imm(false, 3, a64::ZR, 1, imm_ff_32),
+        a64::bcond(a64::EQ, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        a64::movw(false, 2, 0, 2, 0),
+        a64::RET,
+    ];
+    let f10: [u8; 7] = [0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(8);
+    assert(a64mir::optimize(&mut buf, c10[0..7], f10[0..7], &mut out, &mut remap), "movz + tst 0xff fused");
+    assert_eq(out.len(), 6);
+    assert_eq(out[1] & 0xFF00001F, 0x34000001); // cbz w1
+
+    // 11. Negative: `ldr w1, [x0]; tst w1, #0xff; b.eq +12` (upper 24 bits unknown) -> MUST NOT fuse.
+    let c11: [u32; 7] = [
+        a64::ldst_uimm(a64::M_W, true, 1, 0, 0),
+        a64::logic_imm(false, 3, a64::ZR, 1, imm_ff_32),
+        a64::bcond(a64::EQ, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        a64::movw(false, 2, 0, 2, 0),
+        a64::RET,
+    ];
+    let f11: [u8; 7] = [0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(8);
+    assert(!a64mir::optimize(&mut buf, c11[0..7], f11[0..7], &mut out, &mut remap), "32-bit ldr keeps tst");
+
+    // 12. Negative: intervening `add w1, w1, #1` clobbers `ldrb` upper-zero guarantee -> MUST NOT fuse.
+    let c12: [u32; 8] = [
+        a64::ldst_uimm(a64::M_B, true, 1, 0, 0),
+        a64::add_imm(false, 1, 1, 1),
+        a64::logic_imm(false, 3, a64::ZR, 1, imm_ff_32),
+        a64::bcond(a64::EQ, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        a64::movw(false, 2, 0, 2, 0),
+        a64::RET,
+    ];
+    let f12: [u8; 8] = [0, 0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(9);
+    assert(!a64mir::optimize(&mut buf, c12[0..8], f12[0..8], &mut out, &mut remap), "clobbered zbits keeps tst");
 }

@@ -18,8 +18,9 @@ the nearest backend before implementing a new instruction set.
      rare/late-frame blocks last) and records folded use lists (`uses_of`) and next-use cursors
      (`Live::advance` after each instruction; eviction prefers clean registers, then farthest next use).
 2. **Frame layout (`Live::place_slots`)**:
-   - Outgoing stack arguments, LIR slots (single-block non-escaping slots with disjoint live
-     spans share bytes), spill slots, then callee-saved registers and frame pointer.
+   - Outgoing stack arguments, LIR slots (non-escaping slots with disjoint single-block or
+     multi-block CFG live ranges share bytes), spill slots, then callee-saved registers and
+     frame pointer.
 3. **Register plan (`Live::assign`)**:
    - Weighs candidate values by block frequency and places heaviest first (with block
      parameters placed no later than their back-edge step `Live.kw`).
@@ -39,7 +40,9 @@ the nearest backend before implementing a new instruction set.
      precede the branch; keep register state across single-predecessor fallthrough
      (`Live::continues`) or intersect common predecessor registers (`Core::join_note`/`join_in`).
    - Calls in rare blocks save live scratch registers around themselves (`save_scratch`) using
-     `Live::dead_past`; safepoint ticks use register-preserving thunks (`place::tick_calls`).
+     `Live::dead_past`; safepoint ticks use register-preserving thunks (`place::tick_calls`,
+     choosing GP-only thunks when no vector register is live and fusing paired ticks even when
+     both return values are used).
 5. **`finish` and retries**:
    - Resolve branch fixups, emit relocations, call-frame unwind rows (`OFrame`), and DWARF line
      rows (`OLine`). arm64 retries out-of-range conditional branches; failed shrink-wrap tries
@@ -52,9 +55,12 @@ function. Never emit wrong machine code.
 
 - `shrinkable` moves the prologue/epilogue onto edges entering/leaving framed blocks
   (`Live::after`, laid out last) when all calls lie in rare blocks or when framed-edge cost is
-  cheaper than an entry frame (`Live::frame_half`/`frame_pays`/`frame_keeps`). On arm64, when
-  warm code touches `sp` (local slots) without `x29`, CSR-only shrink-wrap (`warm_sp`) keeps
-  `sub sp` at entry and defers callee-saved register saves/restores to framed edges.
+  cheaper than an entry frame (`Live::frame_half`/`frame_pays`/`frame_keeps`). `place::shrink_close_after`
+  absorbs non-entry setup blocks that cannot reach a warm exit, and arm64 retries once via
+  `place::shrink_expand_homeless` when warm code runs out of scratch registers before falling back
+  to an entry frame. On arm64, when warm code touches `sp` (local slots) without `x29`, CSR-only
+  shrink-wrap (`warm_sp`) keeps `sub sp` at entry and defers callee-saved register saves/restores to
+  framed edges.
 - Disabled for bodies with stack canaries, slots aligned past 16 bytes, inline asm, return
   addresses, variadics, entry frame use, or arm64 PSTATE.DIT constant-time bodies.
 - Microsoft x64 forbids edges from framed blocks back to warm code (unwinder epilogue rule).

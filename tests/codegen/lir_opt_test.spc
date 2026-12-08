@@ -27016,3 +27016,50 @@ b3:
     let tl = text_of(&after, "alloc_loop");
     assert(!tl.contains("unlikely"), tl.as_str());
 }
+
+// Non-optimized incremental builds (`lhold::defs`/`add_defs`) and parallel shard merges (`Package::absorb`)
+// must preserve `@cold`, `@used`, and link sections on cross-unit function references so `preserve_most`
+// and `sc_wide_ret` match between the defining unit and every caller unit.
+@test
+fn defs_and_absorb_preserve_cold_abi() {
+    let mut def_pk = Package::new(8);
+    let cs = def_pk.symbol("cold_ret24", SK_FUNC);
+    def_pk.syms.index_mut(cs as usize).unit = 0;
+    def_pk.syms.index_mut(cs as usize).cold = true;
+    def_pk.syms.index_mut(cs as usize).pkg_internal = true;
+    assert(place::preserve_most(&def_pk, cs, 0), "clean defining unit uses preserve_most");
+    assert(!place::sc_wide_ret(&def_pk, cs, 0), "clean defining unit uses sret for 24B return");
+
+    let mut want = Vector::<bool>::new();
+    want.push(true);
+    let mut recs = Vector::<String>::new();
+    lhold::defs(&def_pk, &want, &mut recs);
+    assert(lhold::defs_ok(recs.at(0).as_str()), "defs record valid");
+
+    let mut inc_pk = Package::new(8);
+    let is = inc_pk.symbol("cold_ret24", SK_FUNC);
+    lhold::add_defs(&mut inc_pk, 0, recs.at(0).as_str());
+    assert(inc_pk.syms[is as usize].cold, "add_defs restores Sym.cold");
+    assert(inc_pk.syms[is as usize].pkg_internal, "add_defs restores Sym.pkg_internal");
+    assert(place::preserve_most(&inc_pk, is, 0), "incremental caller matches preserve_most");
+    assert(!place::sc_wide_ret(&inc_pk, is, 0), "incremental caller matches sret ABI");
+
+    // A parallel shard referencing an undefined `@cold`/`@used`/sectioned callee keeps those attrs on absorb.
+    let mut shard = Package::new(8);
+    let sc = shard.symbol("ref_cold", SK_FUNC);
+    shard.syms.index_mut(sc as usize).cold = true;
+    let su = shard.symbol("ref_used", SK_FUNC);
+    shard.syms.index_mut(su as usize).used = true;
+    let ss = shard.symbol("ref_sect", SK_FUNC);
+    shard.set_section(ss, "__TEXT,__custom");
+
+    let mut merged = Package::new(8);
+    assert(merged.absorb(&shard), "absorb shard");
+    let mc = merged.find_symbol("ref_cold");
+    let mu = merged.find_symbol("ref_used");
+    let ms = merged.find_symbol("ref_sect");
+    assert(merged.syms[mc as usize].cold, "absorb preserves Sym.cold on undef ref");
+    assert(merged.syms[mu as usize].used, "absorb preserves Sym.used on undef ref");
+    assert(merged.syms[ms as usize].sect != NONE, "absorb preserves Sym.sect on undef ref");
+    assert_eq(merged.spell(merged.syms[ms as usize].sect), "__TEXT,__custom");
+}

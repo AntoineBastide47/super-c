@@ -2067,10 +2067,11 @@ extend Opt {
                     f |= BLOCK_UNLIKELY;
                 } else if t.op == O_CALL {
                     let sy = pk.syms[b.syms[t.a as usize] as usize];
-                    if sy.cold || is_abort_name(pk.spell(sy.name)) {
+                    let nm = pk.spell(sy.name);
+                    if sy.cold || le::is_trap(nm) || nm == "_exit" || nm == "__assert_fail" {
                         f |= BLOCK_UNLIKELY;
                     }
-                    if is_alloc_or_cold_sym(pk, sy) || (self.call_fx(pk, b, t) & FX_SLOW) != 0 || is_preempt_sym(pk, sy) {
+                    if is_alloc_or_cold_sym(pk, sy) || (self.call_fx(pk, b, t) & FX_SLOW) != 0 || le::is_preempt(nm) {
                         any_slow = true;
                     }
                 }
@@ -2145,7 +2146,7 @@ extend Opt {
                     continue;
                 }
                 let sy = pk.syms[b.syms[t.a as usize] as usize];
-                if is_preempt_sym(pk, sy) {
+                if le::is_preempt(pk.spell(sy.name)) {
                     m |= 3;
                 } else if is_alloc_or_cold_sym(pk, sy) || (self.call_fx(pk, b, t) & FX_SLOW) != 0 {
                     m |= 1;
@@ -14156,7 +14157,6 @@ extend Opt {
             return false;
         }
         let mut nloads: u32 = 0;
-        let mut es = Vector::<u32>::new();
         for x in 0..ni {
             if x < self.repl.len() && self.repl[x] != VNONE {
                 continue;
@@ -14197,9 +14197,9 @@ extend Opt {
                 }
             }
             if u.op == O_JMP || u.op == O_BR || u.op == O_SWITCH {
-                b.succ_edges(u, &mut es);
-                for ei in 0..es.len() {
-                    let e = es[ei];
+                b.succ_edges(u, &mut self.edges);
+                for ei in 0..self.edges.len() {
+                    let e = self.edges[ei];
                     let tb = b.blocks[b.edge_target(e) as usize];
                     for m in 0..b.edge_nargs(e) {
                         // Skip edge arguments whose target block parameter was already replaced (`diamond`).
@@ -26131,7 +26131,8 @@ extend Opt {
             }
         }
         let empty_fx: []u8 = [];
-        if is_slow_body(p, b, empty_fx, has_csum.as_slice(), csums.as_slice()) {
+        let mut slow_edges = Vector::<u32>::new();
+        if is_slow_body(p, b, empty_fx, has_csum.as_slice(), csums.as_slice(), &mut slow_edges) {
             f |= FX_SLOW;
         }
         let mut ret_flags: u8 = 0;
@@ -28921,33 +28922,19 @@ const fn slot_place_const(b: &Body, v: Value, ptr: u32, off: &mut i64) u32 {
 // growth helper, or panic/abort routine. Never propagated unconditionally by `effects`/`compute_summary`.
 const FX_SLOW: u8 = 32;
 
-const fn is_abort_name(name0: str) bool {
-    let name = if name0.starts_with("__sc_x_") {
-        name0.slice(7, name0.len())
-    } else {
-        name0
-    };
-    return name == "abort" || name == "_exit" || name == "__assert_fail";
-}
-
 const fn is_alloc_or_cold_sym(pk: &Package, sy: Sym) bool {
     if sy.alloc == ALLOC_FRESH || sy.alloc == ALLOC_FREE || sy.cold {
         return true;
     }
     let nm = pk.spell(sy.name);
-    return nm.starts_with("sc_lk_") || is_abort_name(nm);
-}
-
-const fn is_preempt_sym(pk: &Package, sy: Sym) bool {
-    let nm = pk.spell(sy.name);
-    return nm == "__sc_preempt_check" || nm == "__sc_cancel_tick";
+    return nm.starts_with("sc_lk_") || le::is_trap(nm) || nm == "_exit" || nm == "__assert_fail";
 }
 
 // Whether body `b` is a growth/allocation/panic-only helper: calls at least one slow/allocator/cold callee
 // (or only panics with no `O_RET`) and has no path from entry to `O_RET` that avoids slow calls while
 // performing a non-frame memory write (so `Vector::reserve`/`grow_for`/`grow_to` qualify while `Vector::push`
 // does not).
-fn is_slow_body(p: &Package, b: &Body, fx_by_body: []u8, has_csum: []bool, csums: []BodySum) bool {
+fn is_slow_body(p: &Package, b: &Body, fx_by_body: []u8, has_csum: []bool, csums: []BodySum, edges: &mut Vector<u32>) bool {
     let nb = b.blocks.len();
     if b.naked || nb == 0 || nb > 32 || b.insts.len() > 160 {
         return false;
@@ -28956,7 +28943,6 @@ fn is_slow_body(p: &Package, b: &Body, fx_by_body: []u8, has_csum: []bool, csums
     let mut any_slow = false;
     let mut any_panic = false;
     let mut any_ret = false;
-    let mut edges = Vector::<u32>::new();
     for k in 0..nb {
         let bk = b.blocks[k];
         if bk.len == 0 {
@@ -29044,7 +29030,7 @@ fn is_slow_body(p: &Package, b: &Body, fx_by_body: []u8, has_csum: []bool, csums
         if bk.len == 0 {
             continue;
         }
-        b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut edges);
+        b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], edges);
         for ei in 0..edges.len() {
             let s = b.edge_target(edges[ei]) as usize;
             if s >= nb || (bflag[s] & 3) != 0 {
@@ -29083,11 +29069,12 @@ fn infer_slow_fx(
     let mut queued = Vector::<bool>::new();
     fill(&mut queued, held, false);
     let mut work = Vector::<u32>::new();
+    let mut slow_edges = Vector::<u32>::new();
     for k in 0..held {
         if k as u32 == pre_b || k as u32 == can_b || (fx[k] & FX_SLOW) != 0 {
             continue;
         }
-        if is_slow_body(p, &bodies[k], fx.as_slice(), empty_b, empty_s) {
+        if is_slow_body(p, &bodies[k], fx.as_slice(), empty_b, empty_s, &mut slow_edges) {
             fx[k] |= FX_SLOW;
             for y in rc_at[k]..rc_at[k + 1] {
                 let d = rc[y as usize] as usize;
@@ -29108,7 +29095,7 @@ fn infer_slow_fx(
         if k as u32 == pre_b || k as u32 == can_b || (fx[k] & FX_SLOW) != 0 {
             continue;
         }
-        if is_slow_body(p, &bodies[k], fx.as_slice(), empty_b, empty_s) {
+        if is_slow_body(p, &bodies[k], fx.as_slice(), empty_b, empty_s, &mut slow_edges) {
             fx[k] |= FX_SLOW;
             for y in rc_at[k]..rc_at[k + 1] {
                 let d = rc[y as usize] as usize;

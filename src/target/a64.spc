@@ -50,6 +50,11 @@ pub(package) const fn ccmp(sf: bool, neg: bool, imm: bool, rn: u32, rm: u32, nzc
     return sfb(sf) | on(!neg, 0x40000000) | 0x3A400000 | rm << 16 | cond << 12 | on(imm, 0x800) | rn << 5 | nzcv;
 }
 
+/// CCMN (immediate): adds 5-bit unsigned `imm` to `rn` when `cond` holds, else sets `nzcv`.
+pub(package) const fn ccmn_imm(sf: bool, rn: u32, imm: u32, nzcv: u32, cond: u32) u32 {
+    return ccmp(sf, true, true, rn, imm, nzcv, cond);
+}
+
 /// The flags (N, Z, C, V as bits 3 to 0) that satisfy condition `c`.
 pub(package) const fn nzcv_for(c: u32) u32 {
     return if c == EQ || c == LE {
@@ -1506,6 +1511,12 @@ lemma ccmp_fields(sf: bool, neg: bool, imm: bool, rn: u32, rm: u32, nzcv: u32, c
     requires rn < 32 && rm < 32 && nzcv < 16 && cond < 16
     ensures (ccmp(sf, neg, imm, rn, rm, nzcv, cond) >> 5 & 31) == rn
     ensures (ccmp(sf, neg, imm, rn, rm, nzcv, cond) >> 16 & 31) == rm
+{}
+
+lemma ccmn_imm_fields(sf: bool, rn: u32, imm: u32, nzcv: u32, cond: u32)
+    requires rn < 32 && imm < 32 && nzcv < 16 && cond < 16
+    ensures (ccmn_imm(sf, rn, imm, nzcv, cond) >> 5 & 31) == rn
+    ensures (ccmn_imm(sf, rn, imm, nzcv, cond) >> 16 & 31) == imm
 {}
 
 lemma addsub_imm_fields(sf: bool, op: u32, s: bool, rd: u32, rn: u32, imm: u32, sh: bool)

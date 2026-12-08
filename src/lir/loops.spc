@@ -294,6 +294,12 @@ pub(package) struct LoopOpt {
     gplain: bool,
     gclip: bool,
     gu: u32,
+    // Persistent scratch for `collapse_outer` / `single_trip_outer` / `elide_countdown` (zero per-loop allocs).
+    ot_has_inner: Vector<bool>,
+    ot_reach: Vector<bool>,
+    ot_pred_cnt: Vector<u32>,
+    ot_pred_of: Vector<u32>,
+    ot_q: Vector<u32>,
     // Rotation: the header's values the body uses (`hvals`), and per header parameter, instruction and
     // flag its index there (NONE: not used); the body's parameters' first new number and old range; the
     // header copy's parameters and instructions.
@@ -1395,15 +1401,24 @@ extend LoopOpt {
         lbs: []u32,
     ) bool {
         let nb = b.blocks.len();
-        let mut has_inner = Vector::<bool>::new();
-        fill(&mut has_inner, nb, false);
+        let mut any_nested = false;
         for k in 0..nb {
             if lparent[k] != NONE {
-                has_inner[lparent[k] as usize] = true;
+                any_nested = true;
+                break;
+            }
+        }
+        if !any_nested {
+            return false;
+        }
+        fill(&mut self.ot_has_inner, nb, false);
+        for k in 0..nb {
+            if lparent[k] != NONE {
+                self.ot_has_inner[lparent[k] as usize] = true;
             }
         }
         for h in 0..nb {
-            if inner[h] == h as u32 && has_inner[h] && preh[h] != NONE {
+            if inner[h] == h as u32 && self.ot_has_inner[h] && preh[h] != NONE {
                 if self.single_trip_outer(b, ptr, h as u32, preh[h], inner, lb_at, lbs) {
                     return true;
                 }
@@ -1557,20 +1572,17 @@ extend LoopOpt {
         }
         // BFS from `ih` within `h`'s loop (without crossing `h`) to collect all reachable back-edges and
         // single-predecessor links inside the inner region.
-        let mut reach = Vector::<bool>::new();
-        let mut pred_cnt = Vector::<u32>::new();
-        let mut pred_of = Vector::<u32>::new();
-        fill(&mut reach, nb, false);
-        fill(&mut pred_cnt, nb, 0);
-        fill(&mut pred_of, nb, NONE);
-        let mut q = Vector::<u32>::new();
-        reach[ih as usize] = true;
-        q.push(ih);
+        fill(&mut self.ot_reach, nb, false);
+        fill(&mut self.ot_pred_cnt, nb, 0);
+        fill(&mut self.ot_pred_of, nb, NONE);
+        self.ot_q.truncate(0);
+        self.ot_reach[ih as usize] = true;
+        self.ot_q.push(ih);
         let mut back_src = StaticVector::<u32, 8>::new();
         let mut back_edge = StaticVector::<u32, 8>::new();
         let mut qi: usize = 0;
-        while qi < q.len() && qi < nb {
-            let u = q[qi];
+        while qi < self.ot_q.len() && qi < nb {
+            let u = self.ot_q[qi];
             qi += 1;
             let tu = term(b, u);
             b.succ_edges(tu, &mut self.edges);
@@ -1587,17 +1599,17 @@ extend LoopOpt {
                     if chain_blks.contains(&s) {
                         return false;
                     }
-                    pred_cnt[s as usize] += 1;
-                    pred_of[s as usize] = u;
-                    if !reach[s as usize] {
-                        reach[s as usize] = true;
-                        q.push(s);
+                    self.ot_pred_cnt[s as usize] += 1;
+                    self.ot_pred_of[s as usize] = u;
+                    if !self.ot_reach[s as usize] {
+                        self.ot_reach[s as usize] = true;
+                        self.ot_q.push(s);
                     }
                 }
             }
         }
-        // Also count the entry edge into `ih` so `pred_cnt[ih]` reflects all live predecessors.
-        pred_cnt[ih as usize] += 1;
+        // Also count the entry edge into `ih` so `ot_pred_cnt[ih]` reflects all live predecessors.
+        self.ot_pred_cnt[ih as usize] += 1;
         // Prove every reachable back-edge to `h` forces `h` to take `out_edge`.
         for j in 0..back_src.len() {
             let src = back_src[j];
@@ -1615,10 +1627,10 @@ extend LoopOpt {
             if !proven {
                 let mut cur_b = src;
                 for _ in 0..4 {
-                    if pred_cnt[cur_b as usize] != 1 {
+                    if self.ot_pred_cnt[cur_b as usize] != 1 {
                         break;
                     }
-                    let pr = pred_of[cur_b as usize];
+                    let pr = self.ot_pred_of[cur_b as usize];
                     if pr == NONE {
                         break;
                     }
@@ -1891,8 +1903,6 @@ extend LoopOpt {
             return false;
         }
         let nb = b.blocks.len();
-        let mut reach = Vector::<bool>::new();
-        let mut q = Vector::<u32>::new();
         // Look for a countdown header parameter `tk` whose check branch can never trigger within `best_m`.
         for qi in 0..hb.param_len as u32 {
             let tk = VPARAM | hb.param_start + qi;
@@ -1962,13 +1972,13 @@ extend LoopOpt {
                     continue;
                 }
                 // Verify by induction that ignoring `dead_edge`, every reachable back-edge passes `tk_next`.
-                fill(&mut reach, nb, false);
-                q.truncate(0);
-                reach[h as usize] = true;
-                q.push(h);
+                fill(&mut self.ot_reach, nb, false);
+                self.ot_q.truncate(0);
+                self.ot_reach[h as usize] = true;
+                self.ot_q.push(h);
                 let mut q_i: usize = 0;
-                while q_i < q.len() && q_i < nb {
-                    let u = q[q_i];
+                while q_i < self.ot_q.len() && q_i < nb {
+                    let u = self.ot_q[q_i];
                     q_i += 1;
                     b.succ_edges(term(b, u), &mut self.edges);
                     for e in 0..self.edges.len() {
@@ -1977,18 +1987,18 @@ extend LoopOpt {
                             continue;
                         }
                         let s = b.edge_target(ed);
-                        if self.inl[s as usize] && s != h && !reach[s as usize] {
-                            reach[s as usize] = true;
-                            q.push(s);
+                        if self.inl[s as usize] && s != h && !self.ot_reach[s as usize] {
+                            self.ot_reach[s as usize] = true;
+                            self.ot_q.push(s);
                         }
                     }
                 }
-                if !reach[br_blk as usize] {
+                if !self.ot_reach[br_blk as usize] {
                     continue;
                 }
                 let mut ind_ok = true;
                 for bi in 0..back_src.len() {
-                    if !reach[back_src[bi] as usize] {
+                    if !self.ot_reach[back_src[bi] as usize] {
                         continue;
                     }
                     let ba = b.edge_arg(back_edge[bi], qi);
@@ -2005,8 +2015,8 @@ extend LoopOpt {
                         break;
                     }
                     let jpi = (ba & ~VPARAM) - b.blocks[jb as usize].param_start;
-                    for ri in 0..q.len() {
-                        let u = q[ri];
+                    for ri in 0..self.ot_q.len() {
+                        let u = self.ot_q[ri];
                         b.succ_edges(term(b, u), &mut self.edges);
                         for e in 0..self.edges.len() {
                             let ed = self.edges[e];
