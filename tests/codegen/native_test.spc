@@ -33705,3 +33705,134 @@ b0(v0: ptr, v1: ptr, v2: i64):
     assert(has_mset0, "__sc_out.mset0 shared stub emitted");
     assert(has_mcpy, "__sc_out.mcpy shared stub emitted");
 }
+
+// Batched native regression for rotated nested/multi-continue latches (`rotate_latches` with `cr.fix`
+// backward branches and `need_ft_b`), inline shrink-wrap prologue/epilogue (`inlined_pro`), and
+// multi-register return coalescing (`plan_rhint`).
+@test
+fn native_rotated_latches_shrink_wrap_and_multi_ret() {
+    let lir = M"(lir ptr 8
+sym @probe_nested fn global
+sym @fallthrough_multi fn global
+sym @shrink_wrap_fast fn global
+sym @slow_helper fn global noinline
+fn @slow_helper
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 3
+  v2 = mul.i64 v0, v1
+  v3 = iconst.i64 5
+  v4 = add.i64 v2, v3
+  ret v4
+fn @probe_nested
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = icmp.eq v1, v3
+  br v5, b7, b1(v3, v1)
+b1(v6: i64, v7: i64):
+  v8 = ptradd v0, v6 * 8 inbounds
+  v9 = load.i64 v8 align 3
+  v10 = icmp.eq v9, v2
+  br v10, b6, b2
+b2:
+  v11 = and.i64 v9, v4
+  v12 = and.i64 v2, v4
+  v13 = icmp.ne v11, v12
+  br v13, b5, b3
+b3:
+  v14 = icmp.ult v9, v2
+  br v14, b5, b4
+b4:
+  jmp b5
+b5:
+  v15 = add.i64 v6, v4
+  v16 = sub.i64 v7, v4
+  v17 = icmp.ne v16, v3
+  br v17, b1(v15, v16), b7
+b6:
+  ret v6
+b7:
+  v18 = iconst.i64 18446744073709551615
+  ret v18
+fn @fallthrough_multi
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  v3 = iconst.i64 2
+  v4 = iconst.i64 3
+  v5 = iconst.i64 7
+  v6 = icmp.eq v0, v1
+  br v6, b6, b1(v1, v1)
+b1(v7: i64, v8: i64):
+  v9 = and.i64 v7, v5
+  v10 = icmp.eq v9, v2
+  br v10, b5(v8), b2
+b2:
+  v11 = icmp.eq v9, v3
+  br v11, b5(v8), b3
+b3:
+  v12 = icmp.eq v9, v4
+  br v12, b5(v8), b4
+b4:
+  v13 = add.i64 v8, v7
+  jmp b5(v13)
+b5(v14: i64):
+  v15 = add.i64 v7, v2
+  v16 = icmp.ult v15, v0
+  br v16, b1(v15, v14), b7
+b6:
+  ret v1
+b7:
+  ret v14
+fn @shrink_wrap_fast
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.eq v0, v2
+  br v3, b1, b2
+b1:
+  v4 = add.i64 v1, v1
+  ret v4
+b2:
+  v5 = call.i64 @slow_helper(v0) : (i64) -> i64
+  v6 = call.i64 @slow_helper(v1) : (i64) -> i64
+  v7 = add.i64 v5, v6
+  v8 = add.i64 v7, v0
+  v9 = add.i64 v8, v1
+  ret v9
+)";
+    let mut o = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), TAIL | OMIT_FP, &mut o),
+        "arm64 object",
+    );
+    assert(o.len() > 0, "non-empty arm64 object");
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+int64_t probe_nested(const int64_t *, int64_t, int64_t);
+int64_t fallthrough_multi(int64_t);
+int64_t shrink_wrap_fast(int64_t, int64_t);
+int main(void) {
+  int64_t a[6] = {10, 21, 30, 42, 55, 60};
+  if (probe_nested(a, 6, 42) != 3) return 1;
+  if (probe_nested(a, 6, 99) != -1) return 2;
+  if (probe_nested(a, 0, 10) != -1) return 3;
+  int64_t want = 0;
+  for (int64_t i = 0; i < 20; i++) {
+    int64_t r = i & 7;
+    if (r != 1 && r != 2 && r != 3) want += i;
+  }
+  if (fallthrough_multi(20) != want) return 4;
+  if (fallthrough_multi(0) != 0) return 5;
+  if (shrink_wrap_fast(0, 17) != 34) return 6;
+  if (shrink_wrap_fast(4, 5) != (17 + 20 + 4 + 5)) return 7;
+  return 0;
+}
+)";
+    assert_eq(run_native_with(lir, drv, TAIL | OMIT_FP), 0);
+}

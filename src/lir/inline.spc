@@ -556,7 +556,7 @@ pub(package) const fn cheap(b: &Body) bool {
         }
         for i in bk.start..bk.start + bk.len {
             let op = b.insts[i as usize].op;
-            warm += (op != O_ICONST && op != O_FCONST && op != O_SYMADDR && op != O_SLOTADDR) as u32;
+            warm += (op != O_ICONST && op != O_FCONST && op != O_SYMADDR && op != O_SLOTADDR && op != O_RET) as u32;
         }
     }
     return warm <= SHRINK.warm && b.insts.len() as u32 <= SHRINK.all;
@@ -1080,7 +1080,7 @@ extend Inliner {
                 } else if cap_large {
                     (f & IL_SHRINK) != 0 || small(e, cb)
                 } else {
-                    (f & cf) != 0
+                    (f & cf) != 0 || cf == IL_SHRINK && (f & IL_CHEAP) != 0 && warm_leaf(pk, e)
                 };
                 // A float rewrite the caller allows and the callee does not would apply to the copy (of a
                 // callee that computes with floats). A constant-time callee's copy runs unchecked in a caller

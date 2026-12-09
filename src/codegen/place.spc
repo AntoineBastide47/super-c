@@ -2489,18 +2489,49 @@ extend Core {
         let n = self.lv.end.len();
         fill(&mut self.lv.rhint, n, lv::REG_NONE);
         let rl = self.self_lay.ret;
-        if rl.kind != ab::L_REG || rl.n != 1 {
+        if rl.kind != ab::L_REG || rl.n == 0 {
             return;
         }
-        let pa = self.self_lay.parts[rl.p0 as usize];
+        let rt = b.pool[b.sig as usize + 2];
+        if rl.n == 1 && (rt & AGG) == 0 {
+            let pa = self.self_lay.parts[rl.p0 as usize];
+            for k in 0..b.blocks.len() {
+                let t = term(b, k as u32);
+                if self.lv.pos[k] == NONE || t.op != O_RET || t.a == VNONE || (t.a & VFLAG) != 0 {
+                    continue;
+                }
+                let ty = self.vt(t.a);
+                if !in_mem(ty) && is_v(ty) == pa.v {
+                    self.lv.rhint[self.vx(t.a) as usize] = pa.reg + ast::pick(pa.v, v0, 0);
+                }
+            }
+            return;
+        }
+        if (rt & AGG) == 0 {
+            return;
+        }
+        let pv = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
         for k in 0..b.blocks.len() {
-            let t = term(b, k as u32);
-            if self.lv.pos[k] == NONE || t.op != O_RET || t.a == VNONE || (t.a & VFLAG) != 0 {
+            let bk = b.blocks[k];
+            let end = bk.start + bk.len - 1;
+            if self.lv.pos[k] == NONE || b.insts[end as usize].op != O_RET {
                 continue;
             }
-            let ty = self.vt(t.a);
-            if !in_mem(ty) && is_v(ty) == pa.v {
-                self.lv.rhint[self.vx(t.a) as usize] = pa.reg + ast::pick(pa.v, v0, 0);
+            let mut j = end;
+            while j > bk.start {
+                let t = b.insts[j as usize - 1];
+                let q = self.part_store(t, pv, false);
+                if q == NONE {
+                    break;
+                }
+                j -= 1;
+                if t.b != VNONE && (t.b & VFLAG) == 0 {
+                    let pa = self.self_lay.parts[(rl.p0 + q) as usize];
+                    let vx = self.vx(t.b) as usize;
+                    if self.lv.rhint[vx] == lv::REG_NONE {
+                        self.lv.rhint[vx] = pa.reg + ast::pick(pa.v, v0, 0);
+                    }
+                }
             }
         }
     }

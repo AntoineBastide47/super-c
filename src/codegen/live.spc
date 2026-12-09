@@ -524,8 +524,8 @@ pub(package) struct Live {
     // `spans`' groups (`lcomp`, `lgain`, `lcost`, `lbad`), kept blocks (`lkeep`) and best ones (`lbest`);
     // per entry of `su` the block's last instruction that reads the value (`sul`); the registers that save
     // moves (`hq`); per register, the last position a parameter that arrived in it holds it (`arr_hi`).
-    vseg: Vector<u32>,
-    vnext: Vector<u32>,
+    pub(package) vseg: Vector<u32>,
+    pub(package) vnext: Vector<u32>,
     sgen: u32,
     // What a callee-saved register the body does not save yet costs the value that takes it (`assign`):
     // SAVE_COST, less in a body that sets its frame up on the edges into the blocks of `after` alone.
@@ -1467,7 +1467,8 @@ extend Live {
             let fc = (self.fold_ops & FOLD_FCMP) != 0 && t.op == O_FCMP && !is_vec(b.type_of(t.a)) && t.aux != C_ONE && t.aux != C_UEQ;
             self.pfold[i] = (self.fold_ops & FOLD_CMP) != 0 && (t.op == O_ICMP && b.type_of(t.a) != T_I128 || fc) && self.count[i] != 0 && self.cnd[i] == self.count[i];
         }
-        // An `and`'s uses as an equality with 0.
+        // An `and`'s uses as an equality with 0 (and on ARM64 `FOLD_CCMP`, direct single-bit i8 `and`
+        // conditions on `O_BR` / `O_SELECT`).
         fill(&mut self.cnd, ni, 0);
         self.scan_ops([O_ICMP]);
         for q in 0..self.scan.len() {
@@ -1478,6 +1479,21 @@ extend Live {
                 t.b,
             ) == 0 {
                 self.cnd[t.a as usize] += 1;
+            }
+        }
+        if (self.fold_ops & FOLD_CCMP) != 0 && (self.fold_ops & FOLD_TST) != 0 {
+            self.scan_ops([O_BR, O_SELECT]);
+            for q in 0..self.scan.len() {
+                let t = b.insts[self.scan[q] as usize];
+                if (t.a & (VPARAM | VFLAG)) == 0 {
+                    let a = b.insts[t.a as usize];
+                    if a.op == O_AND && a.ty == T_I8 {
+                        let m = int_const(b, a.b);
+                        if m != 0 && (m & m - 1) == 0 && m >> 8 == 0 {
+                            self.cnd[t.a as usize] += 1;
+                        }
+                    }
+                }
             }
         }
         self.scan_ops(
@@ -7484,7 +7500,7 @@ extend Live {
         if self.rare[k as usize] || (b.blocks[k as usize].flags & BLOCK_COLD) != 0 {
             return f;
         }
-        let floor = ast::pick(self.inner[k as usize] != NONE, FREQ_ENTRY / 2, FREQ_ENTRY / 3);
+        let floor = ast::pick(self.inner[k as usize] != NONE, FREQ_ENTRY, FREQ_ENTRY / 3);
         return f.max(floor);
     }
 

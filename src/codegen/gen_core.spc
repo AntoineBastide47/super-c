@@ -1843,7 +1843,10 @@ pub(package) fn call_reg_moves<G: RegGen + Mover + NativeGen>(
         }
         let mv = loc.kind == ab::L_REG && !agg && (!in_mem(vty) || g.cr_ref().lay.whole_vreg(loc, vty)) && src.kind != LC_VAL;
         let ren = g.cr_ref().cren[k as usize];
-        let clean = !ren && (va.reg != NOREG && va.clean && !g.cr_ref().narrow(v) || va.reg == NOREG && (va.home == H_SLOT || va.home == H_ARG));
+        let clean = !ren && (va.reg != NOREG && va.clean && !g.cr_ref().narrow(v) || va.reg == NOREG && (va.home == H_SLOT || va.home == H_ARG) || g.cr_ref().lv.zero_param(
+            b,
+            v,
+        ) || g.cr_ref().arrived_ext(v, false));
         g.cr_mut().push_call_flags(mv || ren, clean, false);
         if !mv || ren {
             continue;

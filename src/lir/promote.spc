@@ -1278,12 +1278,18 @@ extend Promoter {
                     let mut bad = false;
                     for f in self.fat[cs as usize]..self.fat[cs as usize + 1] {
                         let fl = self.flds[f as usize];
-                        let overlaps = fl.off < co + cp.size && co < fl.off + size_of(fl.ty, self.ptr);
+                        let fw = size_of(fl.ty, self.ptr);
+                        let overlaps = fl.off < co + cp.size && co < fl.off + fw;
                         if !overlaps {
                             continue;
                         }
                         let partial_dst_ok = self.partial[cs as usize] && side == 0 && (op == O_MEMSET || cp.sslot == NONE || !self.cand[cp.sslot as usize]);
-                        if !in_range(fl, co, cp.size, self.ptr) || self.partial[cs as usize] && !partial_dst_ok {
+                        let memset_part_ok = op == O_MEMSET && side == 0 && !is_vec(fl.ty) && fl.ty != T_I128 && conv_op(
+                            fl.ty,
+                            int_type(fw as u32),
+                            self.ptr,
+                        ) != NO_CONV;
+                        if !in_range(fl, co, cp.size, self.ptr) && !memset_part_ok || self.partial[cs as usize] && !partial_dst_ok {
                             bad = true;
                             break;
                         }
@@ -2254,7 +2260,11 @@ extend Promoter {
         }
         if cp.dslot != NONE && self.cand[cp.dslot as usize] {
             for f2 in self.fat[cp.dslot as usize]..self.fat[cp.dslot as usize + 1] {
-                if in_range(self.flds[f2 as usize], cp.doff, cp.size, self.ptr) {
+                let fl = self.flds[f2 as usize];
+                if in_range(fl, cp.doff, cp.size, self.ptr) {
+                    self.write(f2, k);
+                } else if t.op == O_MEMSET && fl.off < cp.doff + cp.size && cp.doff < fl.off + size_of(fl.ty, self.ptr) {
+                    self.read(f2, k);
                     self.write(f2, k);
                 }
             }
@@ -2519,7 +2529,11 @@ extend Promoter {
             let base = self.fat[cp.dslot as usize];
             for f2 in base..self.fat[cp.dslot as usize + 1] {
                 let fl = self.flds[f2 as usize];
+                let fw = size_of(fl.ty, self.ptr);
                 if !in_range(fl, cp.doff, cp.size, self.ptr) {
+                    if t.op == O_MEMSET && fl.off < cp.doff + cp.size && cp.doff < fl.off + fw {
+                        self.rename_memset_part(b, i, f2, fl, cp.doff, cp.size, cp.byte);
+                    }
                     continue;
                 }
                 let rel = fl.off - cp.doff;
@@ -2563,7 +2577,11 @@ extend Promoter {
         let base = self.fat[cp.dslot as usize];
         for f2 in base..self.fat[cp.dslot as usize + 1] {
             let fl = self.flds[f2 as usize];
+            let fw = size_of(fl.ty, self.ptr);
             if !in_range(fl, cp.doff, cp.size, self.ptr) {
+                if t.op == O_MEMSET && fl.off < cp.doff + cp.size && cp.doff < fl.off + fw {
+                    self.rename_memset_part(b, i, f2, fl, cp.doff, cp.size, cp.byte);
+                }
                 continue;
             }
             let rel = fl.off - cp.doff;
@@ -2589,6 +2607,29 @@ extend Promoter {
             self.set(f2, v);
         }
         return NONE;
+    }
+
+    // Read-modify-write a scalar field `f2` partially overlapped by `O_MEMSET` over `[doff .. doff + size)`.
+    fn rename_memset_part(self: &mut Self, b: &Body, i: u32, f2: u32, fl: Fld, doff: i64, size: i64, byte: u64) {
+        let fw = size_of(fl.ty, self.ptr);
+        let lo = ast::pick(fl.off > doff, fl.off, doff);
+        let hi = ast::pick(fl.off + fw < doff + size, fl.off + fw, doff + size);
+        let it = int_type(fw as u32);
+        let fv = self.value(b, f2);
+        let mut v = self.convert(b, i, fv, fl.ty, it);
+        let sh = 8 * (lo - fl.off) as u64;
+        let nb = (hi - lo) as u64;
+        let raw_mask = (1u64 << 8 * nb) - 1;
+        let clr = ~(raw_mask << sh) & mask_of(type_bits(it, self.ptr));
+        let mc = self.push(b, i, iconst(it, clr));
+        v = self.push(b, i, Inst { op: O_AND, ty: it, aux: 0, a: v, b: mc, c: VNONE });
+        let bx = byte & 0xFF;
+        if bx != 0 {
+            let fill_bits = (bx * 0x0101010101010101u64 & raw_mask) << sh;
+            let fc = self.push(b, i, iconst(it, fill_bits));
+            v = self.push(b, i, Inst { op: O_OR, ty: it, aux: 0, a: v, b: fc, c: VNONE });
+        }
+        self.set(f2, self.convert(b, i, v, it, fl.ty));
     }
 
     // The bound (`MEM_BOOL`, `MEM_RANGE`: flags and bound) of the load of slot `s`'s field `fl` right after

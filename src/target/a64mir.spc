@@ -1458,20 +1458,17 @@ const fn inst_zbits(mi: MInst, zbits: &[u8; 32]) u8 {
     if (mi.fl & MF_SF64) == 0 {
         // Every 32-bit GP write clears bits 63..32 on ARM64.
         if mi.op == MO_BITF && mi.sub == 2 {
-            // ubfm wD, wN, #immr, #imms
+            // ubfm wD, wN, #immr, #imms (`ubfx` / `lsr` / `uxtb` / `uxth`).
             let immr = w >> 16 & 31;
             let imms = w >> 10 & 31;
-            if immr == 0 && imms == 7 {
-                return 8;
-            }
-            if immr == 0 && imms == 15 {
-                return 16;
-            }
-            if imms == 31 && immr >= 24 {
-                return 8;
-            }
-            if imms == 31 && immr >= 16 {
-                return 16;
+            if imms >= immr {
+                let ew = imms - immr + 1;
+                if ew <= 8 {
+                    return 8;
+                }
+                if ew <= 16 {
+                    return 16;
+                }
             }
         }
         if mi.op == MO_MOVK && mi.sub == 2 && mi.sz == 0 {
@@ -1605,13 +1602,29 @@ const fn inst_zbits(mi: MInst, zbits: &[u8; 32]) u8 {
     if mi.op == MO_BITF && mi.sub == 2 {
         let immr = w >> 16 & 63;
         let imms = w >> 10 & 63;
-        if imms == 63 && immr >= 56 {
+        if imms >= immr {
+            let ew = imms - immr + 1;
+            if ew <= 8 {
+                return 8;
+            }
+            if ew <= 16 {
+                return 16;
+            }
+            if ew <= 32 {
+                return 32;
+            }
+        }
+    }
+    if mi.op == MO_OTHER && ((w & 0x3FFFFC00) == 0x38BFC000 || (w & 0x3FFFFC00) == 0x08DFFC00) {
+        // `ldapr` / `ldar` unsigned atomic loads zero-extend narrow widths.
+        let sz = w >> 30;
+        if sz == 0 {
             return 8;
         }
-        if imms == 63 && immr >= 48 {
+        if sz == 1 {
             return 16;
         }
-        if imms == 63 && immr >= 32 {
+        if sz == 2 {
             return 32;
         }
     }
@@ -1901,12 +1914,13 @@ fn pass1_segment(
     lo: usize,
     hi: usize,
     dead_at_ret: u64,
+    zbits_io: &mut [u8; 32],
     stats: &mut MirStats,
 ) bool {
     let mut changed = false;
     let mut copy_of: [u8; 32] = [NO_REG; 32];
     let mut copy32: [u8; 32] = [NO_REG; 32];
-    let mut zbits: [u8; 32] = [0; 32];
+    let mut zbits: [u8; 32] = *zbits_io;
     let mut zero_mask: u32 = 0;
 
     // 1A: Forward pass — redundant move/zero-ext elimination + copy/zero propagation.
@@ -2128,6 +2142,12 @@ fn pass1_segment(
         let fl_ok = !writes_fl || flags_dead;
         if pure && (mj.wr & SP_BIT) == 0 && (writes_reg || writes_fl) && reg_dead && fl_ok && (!writes_fl || (mj.fl & MF_RFLAGS) == 0) {
             insts.index_mut(j).fl |= MF_DEAD;
+            let mut dm = (mj.wr & 0x7FFFFFFFu64) as u32;
+            while dm != 0 {
+                let dr = dm.trailing_zeros();
+                dm &= dm - 1;
+                zbits[dr] = 0;
+            }
             stats.dead_write += 1;
             changed = true;
             continue;
@@ -2146,6 +2166,7 @@ fn pass1_segment(
         }
     }
 
+    *zbits_io = zbits;
     return changed;
 }
 
@@ -2284,26 +2305,32 @@ const fn reg_dead_from_d(
             if mk.sub == 6 {
                 return (rbit & dead_at_ret) != 0;
             }
-            if mk.sub == 0 && hops == 0 {
+            if mk.sub == 0 && hops < 2 {
                 let tgt = branch_target(insts, flags, fix_tgt, k);
                 if tgt <= n {
                     k = tgt;
-                    hops = 1;
+                    hops += 1;
                     continue;
                 }
             }
-            if can_fork && (mk.sub == 1 || mk.sub == 2 || mk.sub == 3) {
+            if mk.sub == 1 || mk.sub == 2 || mk.sub == 3 {
                 let tgt = branch_target(insts, flags, fix_tgt, k);
                 if tgt <= n {
-                    return reg_dead_from_d(insts, flags, fix_tgt, k + 1, rbit, dead_at_ret, false) && reg_dead_from_d(
-                        insts,
-                        flags,
-                        fix_tgt,
-                        tgt,
-                        rbit,
-                        dead_at_ret,
-                        false,
-                    );
+                    if can_fork {
+                        return reg_dead_from_d(insts, flags, fix_tgt, k + 1, rbit, dead_at_ret, false) && reg_dead_from_d(
+                            insts,
+                            flags,
+                            fix_tgt,
+                            tgt,
+                            rbit,
+                            dead_at_ret,
+                            false,
+                        );
+                    }
+                    if tgt < n && (flags[tgt] & 32) != 0 {
+                        k += 1;
+                        continue;
+                    }
                 }
             }
             return false;
@@ -2395,6 +2422,9 @@ const fn collect_flag_consumers(insts: &Vector<MInst>, flags: []u8, cmp_idx: usi
             return (false, 0);
         }
         if mh.op == MO_BR && (mh.sub == 0 || mh.sub == 6 || mh.sub == 7) {
+            return (cc_mask != 0, cc_mask);
+        }
+        if mh.op == MO_BR && (mh.sub == 2 || mh.sub == 3) && flags_dead_from(insts, flags, hi, true) {
             return (cc_mask != 0, cc_mask);
         }
     } else {
@@ -2925,7 +2955,155 @@ fn pass2_segment(
         }
     }
 
-    // 2C: Compare-branch fusion at segment end `hi` (`b.eq` / `b.ne` not a branch target).
+    // 2B3: 0/1-producing op (`lsr xD, xS, #63`, `lsr wD, wS, #31`, 1-bit `ubfx`, `and rD, rS, #1`)
+    // + `cmp rD, #0` feeding only `cset rE, ne/eq` -> delete `cmp`, replace `cset ne` with `mov`
+    // (or retarget producer directly to `rE` when `rD` is dead), replace `cset eq` with `eor #1`.
+    for j in lo..hi {
+        let mj = insts[j];
+        if (mj.fl & (MF_DEAD | MF_PIN)) != 0 {
+            continue;
+        }
+        let (cz_ok, _, test_rn) = decode_cmp_zero(mj.w);
+        if !cz_ok || test_rn >= 31 {
+            continue;
+        }
+        let (cok, cc_mask) = collect_flag_consumers(insts, flags, j, hi);
+        if !cok || cc_mask == 0 || (cc_mask & ~(1u32 << a::EQ | 1u32 << a::NE)) != 0 {
+            continue;
+        }
+        let test_bit = gbit(test_rn, false);
+        let mut all_cset = true;
+        let mut rn_clob = false;
+        let mut n_cons: u32 = 0;
+        let mut last_u: usize = j;
+        let mut ck = j + 1;
+        while ck < hi {
+            let mk = insts[ck];
+            if (mk.fl & MF_DEAD) != 0 {
+                ck += 1;
+                continue;
+            }
+            if (mk.fl & MF_RFLAGS) != 0 {
+                if mk.op != MO_CSEL || (mk.w & 0x7FFF0FE0) != 0x1A9F07E0 || rn_clob {
+                    all_cset = false;
+                    break;
+                }
+                n_cons += 1;
+                last_u = ck;
+            }
+            if (mk.fl & MF_WFLAGS) != 0 {
+                break;
+            }
+            if (mk.wr & test_bit) != 0 {
+                rn_clob = true;
+            }
+            ck += 1;
+        }
+        // Reject if a trailing `b.cond` at `hi` reads these flags.
+        if !all_cset || n_cons == 0 || ck == hi && hi < n && (flags[hi] & 1) == 0 && insts[hi].op == MO_BR && insts[hi].sub == 1 {
+            continue;
+        }
+        // Scan backward in `[lo..j)` for the producer of `test_rn` and verify it strictly yields 0 or 1.
+        let mut prod_idx: usize = n;
+        let mut prod_can_retarget = false;
+        let mut rn_read_between = false;
+        let mut steps: u32 = 0;
+        let mut p = j;
+        while p > lo && steps < 8 {
+            p -= 1;
+            let mp = insts[p];
+            if (mp.fl & MF_DEAD) != 0 {
+                continue;
+            }
+            if (mp.wr & test_bit) != 0 {
+                if (mp.fl & MF_PIN) == 0 && mp.dst as u32 == test_rn {
+                    let pw = mp.w;
+                    let is_bool_prod = if mp.op == MO_BITF && mp.sub == 2 {
+                        let sf = (mp.fl & MF_SF64) != 0;
+                        let mask: u32 = ast::pick(sf, 63u32, 31u32);
+                        let immr = pw >> 16 & mask;
+                        let imms = pw >> 10 & mask;
+                        imms == immr
+                    } else if mp.op == MO_ALU_IMM && mp.sub == 2 && (mp.sz == 0 || mp.sz == 3) {
+                        let sf = (mp.fl & MF_SF64) != 0;
+                        let (lok, mask) = a::logical_imm_value(pw >> 10 & 0x1FFF, sf);
+                        lok && mask == 1
+                    } else {
+                        false
+                    };
+                    if is_bool_prod {
+                        prod_idx = p;
+                        prod_can_retarget = (mp.fl & MF_WFLAGS) == 0;
+                    }
+                }
+                break;
+            }
+            if (mp.rd & test_bit) != 0 {
+                rn_read_between = true;
+            }
+            steps += 1;
+        }
+        if prod_idx == n {
+            continue;
+        }
+        // Delete `cmp test_rn, #0` and rewrite every `cset` consumer.
+        insts.index_mut(j).fl |= MF_DEAD;
+        let mut u = j + 1;
+        while u <= last_u {
+            let mu = insts[u];
+            if (mu.fl & MF_DEAD) != 0 {
+                u += 1;
+                continue;
+            }
+            if (mu.fl & MF_RFLAGS) != 0 && mu.op == MO_CSEL && (mu.w & 0x7FFF0FE0) == 0x1A9F07E0 {
+                let rd = mu.w & 31;
+                // Raw `csinc` cond `EQ` encodes `cset rd, ne` (`test_rn != 0`); `NE` encodes `cset rd, eq` (`test_rn == 0`).
+                if mu.sz == a::EQ as u8 {
+                    if rd == test_rn {
+                        insts.index_mut(u).fl |= MF_DEAD;
+                    } else {
+                        let mut retargeted = false;
+                        if n_cons == 1 && prod_can_retarget && !rn_read_between && rd < 31 {
+                            let rd_bit = gbit(rd, false);
+                            let mut safe = true;
+                            for mid in prod_idx + 1..u {
+                                let mm = insts[mid];
+                                if (mm.fl & MF_DEAD) != 0 {
+                                    continue;
+                                }
+                                if ((mm.rd | mm.wr) & rd_bit) != 0 || (mm.rd & test_bit) != 0 {
+                                    safe = false;
+                                    break;
+                                }
+                            }
+                            if safe && reg_dead_from(insts, flags, fix_tgt, u + 1, test_bit, dead_at_ret) {
+                                let mp = insts[prod_idx];
+                                let nw = mp.w & ~31u32 | rd;
+                                insts[prod_idx] = decode_minst(nw, mp.src, false);
+                                insts.index_mut(u).fl |= MF_DEAD;
+                                stats.dead_write += 1;
+                                retargeted = true;
+                            }
+                        }
+                        if !retargeted {
+                            insts[u] = decode_minst(a::mov_reg(false, rd, test_rn), mu.src, false);
+                        }
+                    }
+                } else {
+                    insts[u] = decode_minst(
+                        a::logic_imm(false, 2, rd, test_rn, a::logical_imm(1, false)),
+                        mu.src,
+                        false,
+                    );
+                }
+            }
+            u += 1;
+        }
+        stats.flag_fuse += 1;
+        changed = true;
+    }
+
+    // 2C: Compare-branch fusion at segment end `hi` (`b.eq` / `b.ne` / `b.lt` / `b.ge` / `b.mi` / `b.pl` not a branch target).
     if hi < n && (flags[hi] & 1) == 0 {
         let mut mh = insts[hi];
         if mh.op == MO_BR && mh.sub == 1 && (mh.sz == a::EQ as u8 || mh.sz == a::NE as u8) {
@@ -3012,6 +3190,39 @@ fn pass2_segment(
                     written_after |= mp.wr;
                     overwritten_after = (overwritten_after | mp.wr) & ~mp.rd;
                     read_after |= mp.rd;
+                    steps += 1;
+                }
+            }
+        } else if mh.op == MO_BR && mh.sub == 1 && (mh.sz == a::LT as u8 || mh.sz == a::GE as u8 || mh.sz == a::MI as u8 || mh.sz == a::PL as u8) {
+            if flags_dead_after_bcond(insts, flags, hi) {
+                let is_neg = mh.sz == a::LT as u8 || mh.sz == a::MI as u8;
+                let bw = mh.w;
+                let old_off = sext(bw >> 5 & 0x7FFFF, 19) * 4;
+                let mut written_after: u64 = 0;
+                let mut steps: u32 = 0;
+                let mut p = hi;
+                while p > lo && steps < 5 {
+                    p -= 1;
+                    let mp = insts[p];
+                    if (mp.fl & MF_DEAD) != 0 {
+                        continue;
+                    }
+                    if (mp.fl & (MF_PIN | MF_RFLAGS)) != 0 {
+                        break;
+                    }
+                    if (mp.fl & MF_WFLAGS) != 0 {
+                        let (cz_ok, cz_sf, cz_rn) = decode_cmp_zero(mp.w);
+                        if cz_ok && (written_after & gbit(cz_rn, false)) == 0 && tbz_fits(flags, fix_tgt, hi, n, bw) {
+                            let bit: u32 = ast::pick(cz_sf, 63u32, 31u32);
+                            let nw = a::tbz(is_neg, cz_rn, bit, old_off);
+                            insts.index_mut(p).fl |= MF_DEAD;
+                            insts[hi] = decode_minst(nw, mh.src, true);
+                            stats.br_fuse += 1;
+                            changed = true;
+                        }
+                        break;
+                    }
+                    written_after |= mp.wr;
                     steps += 1;
                 }
             }
@@ -3469,6 +3680,34 @@ fn pass3_segment(insts: &mut Vector<MInst>, flags: []u8, lo: usize, hi: usize, s
                             continue;
                         }
                     }
+                } else if is_pair && alive_a && alive_b {
+                    let (pok2, pm2, pload2, d1, d2, rn2, off2) = decode_pair_ldst(mj.w);
+                    if pok2 && pload2 && pm2 == m1 && rn2 == rn1 && off2 == off1 {
+                        let fw1 = fwd_store_word(m1, r1a, d1);
+                        let fw2 = fwd_store_word(m1, r1b, d2);
+                        if fw1 == 0 && fw2 == 0 {
+                            insts.index_mut(j).fl |= MF_DEAD;
+                            stats.st_ld_fwd += 1;
+                            changed = true;
+                            continue;
+                        } else if fw1 == 0 && fw2 != 0xFFFFFFFF || fw2 == 0 && fw1 != 0xFFFFFFFF {
+                            let fw = ast::pick(fw1 == 0, fw2, fw1);
+                            insts[j] = decode_minst(fw, mj.src, false);
+                            stats.st_ld_fwd += 1;
+                            changed = true;
+                            let nw_wr = insts[j].wr;
+                            if (nw_wr & bbit) != 0 {
+                                break;
+                            }
+                            if (nw_wr & ra_bit) != 0 {
+                                alive_a = false;
+                            }
+                            if (nw_wr & rb_bit) != 0 {
+                                alive_b = false;
+                            }
+                            continue;
+                        }
+                    }
                 }
             }
             if (mj.wr & bbit) != 0 {
@@ -3600,6 +3839,34 @@ fn pass3_segment(insts: &mut Vector<MInst>, flags: []u8, lo: usize, hi: usize, s
                             continue;
                         }
                     }
+                } else if is_pair && alive_a && alive_b {
+                    let (pok2, pm2, pload2, d1, d2, rn2, off2) = decode_pair_ldst(mj.w);
+                    if pok2 && pload2 && pm2 == m1 && rn2 == rn1 && off2 == off1 {
+                        let fw1 = cse_load_word(m1, r1a, d1);
+                        let fw2 = cse_load_word(m1, r1b, d2);
+                        if fw1 == 0 && fw2 == 0 {
+                            insts.index_mut(j).fl |= MF_DEAD;
+                            stats.ld_cse += 1;
+                            changed = true;
+                            continue;
+                        } else if fw1 == 0 && fw2 != 0xFFFFFFFF || fw2 == 0 && fw1 != 0xFFFFFFFF {
+                            let fw = ast::pick(fw1 == 0, fw2, fw1);
+                            insts[j] = decode_minst(fw, mj.src, false);
+                            stats.ld_cse += 1;
+                            changed = true;
+                            let nw_wr = insts[j].wr;
+                            if (nw_wr & bbit) != 0 {
+                                break;
+                            }
+                            if (nw_wr & ra_bit) != 0 {
+                                alive_a = false;
+                            }
+                            if (nw_wr & rb_bit) != 0 {
+                                alive_b = false;
+                            }
+                            continue;
+                        }
+                    }
                 }
             }
             if (mj.wr & bbit) != 0 {
@@ -3700,13 +3967,14 @@ fn pass4_pair_segment(insts: &mut Vector<MInst>, lo: usize, hi: usize, stats: &m
             gbit(r1, false)
         };
         let bbit = gbit(rn1, true);
-        let lim = (i + 13).min(hi);
+        let mut live_seen: u32 = 0;
         let mut j = i + 1;
-        while j < lim {
+        while j < hi && live_seen < 24 {
             if (insts[j].fl & MF_DEAD) != 0 {
                 j += 1;
                 continue;
             }
+            live_seen += 1;
             if (insts[j].fl & MF_PIN) != 0 {
                 break;
             }
@@ -3714,7 +3982,7 @@ fn pass4_pair_segment(insts: &mut Vector<MInst>, lo: usize, hi: usize, stats: &m
                 let (ok2, m2, load2, r2, rn2, off2) = decode_single_ldst(insts[j].w);
                 if ok2 && m2 == m1 && load2 == load1 && rn2 == rn1 && (off2 == off1 + scale || off2 == off1 - scale) {
                     let lo_off = ast::pick(off1 < off2, off1, off2);
-                    let load_ok = !load1 || r1 != r2 && (fp || r1 != rn1 && r2 != rn1 && r1 < 31 && r2 < 31);
+                    let load_ok = !load1 || r1 != r2 && (fp || r1 != rn1 && r1 < 31 && r2 < 31);
                     if load_ok && lo_off % scale == 0 && lo_off >= -64 * scale && lo_off <= 63 * scale {
                         let r2b = if fp {
                             vbit(r2)
@@ -4477,21 +4745,39 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
     }
 
     let mut changed = false;
+    let mut zbits_carry: [u8; 32] = [0; 32];
     let mut i: usize = 0;
     while i < n {
         if (buf.insts[i].fl & MF_PIN) != 0 {
+            let mi = buf.insts[i];
+            if (flags[i] & 1) != 0 || mi.op != MO_BR || mi.sub != 1 && mi.sub != 2 && mi.sub != 3 {
+                zbits_carry = [0; 32];
+            }
             i += 1;
             continue;
         }
         let lo = i;
+        if (flags[lo] & 1) != 0 {
+            zbits_carry = [0; 32];
+        }
         i += 1;
         while i < n && (flags[i] & 1) == 0 && (buf.insts[i].fl & MF_PIN) == 0 {
             i += 1;
         }
         let hi = i;
+        let zbits_in = zbits_carry;
         // Even a 1-instruction segment before a `b.cond` can fuse `cmp`/`tst` + `b.eq/b.ne` -> `cbz`/`tbz`.
         let c1 = if hi - lo >= 1 {
-            pass1_segment(&mut buf.insts, flags, &buf.fix_tgt, lo, hi, buf.dead_at_ret, &mut buf.stats)
+            pass1_segment(
+                &mut buf.insts,
+                flags,
+                &buf.fix_tgt,
+                lo,
+                hi,
+                buf.dead_at_ret,
+                &mut zbits_carry,
+                &mut buf.stats,
+            )
         } else {
             false
         };
@@ -4503,7 +4789,17 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
         };
         // Cleanup copies introduced by store-to-load forwarding or load CSE.
         let c3b = if c3 {
-            pass1_segment(&mut buf.insts, flags, &buf.fix_tgt, lo, hi, buf.dead_at_ret, &mut buf.stats)
+            zbits_carry = zbits_in;
+            pass1_segment(
+                &mut buf.insts,
+                flags,
+                &buf.fix_tgt,
+                lo,
+                hi,
+                buf.dead_at_ret,
+                &mut zbits_carry,
+                &mut buf.stats,
+            )
         } else {
             false
         };

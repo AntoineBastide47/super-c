@@ -2338,10 +2338,62 @@ extend LoopOpt {
             self.cf_next.push(b.edge_arg(be, j));
         }
         let t = term(b, eb);
-        if (t.a & (VPARAM | VFLAG)) != 0 || !self.defined_in(t.a) || b.insts[t.a as usize].op != O_ICMP {
+        let stay_true = self.inl[b.edge_target(t.b) as usize];
+        return self.dead_finite_cond(b, ptr, h, stay_true, t.a, 0);
+    }
+
+    fn dead_finite_cond(self: &Self, b: &Body, ptr: u32, h: u32, stay_true: bool, cond: Value, depth: u32) bool {
+        if depth > 4 || (cond & (VPARAM | VFLAG)) != 0 || cond == VNONE || !self.defined_in(cond) {
             return false;
         }
-        let ci = b.insts[t.a as usize];
+        let ci = b.insts[cond as usize];
+        if stay_true {
+            if ci.op == O_AND {
+                return self.dead_finite_cond(b, ptr, h, true, ci.a, depth + 1) || self.dead_finite_cond(
+                    b,
+                    ptr,
+                    h,
+                    true,
+                    ci.b,
+                    depth + 1,
+                );
+            }
+            if ci.op == O_SELECT && is_const(b, ci.c) && raw_const(b, ci.c) == 0 {
+                return self.dead_finite_cond(b, ptr, h, true, ci.a, depth + 1) || self.dead_finite_cond(
+                    b,
+                    ptr,
+                    h,
+                    true,
+                    ci.b,
+                    depth + 1,
+                );
+            }
+        } else {
+            if ci.op == O_OR {
+                return self.dead_finite_cond(b, ptr, h, false, ci.a, depth + 1) || self.dead_finite_cond(
+                    b,
+                    ptr,
+                    h,
+                    false,
+                    ci.b,
+                    depth + 1,
+                );
+            }
+            if ci.op == O_SELECT && is_const(b, ci.b) && raw_const(b, ci.b) != 0 {
+                return self.dead_finite_cond(b, ptr, h, false, ci.a, depth + 1) || self.dead_finite_cond(
+                    b,
+                    ptr,
+                    h,
+                    false,
+                    ci.c,
+                    depth + 1,
+                );
+            }
+        }
+        if ci.op != O_ICMP {
+            return false;
+        }
+        let hb = b.blocks[h as usize];
         let (x, bound, pred) = if self.defined_in(ci.a) && !self.defined_in(ci.b) {
             (ci.a, ci.b, ci.aux)
         } else if self.defined_in(ci.b) && !self.defined_in(ci.a) {
@@ -2349,7 +2401,7 @@ extend LoopOpt {
         } else {
             return false;
         };
-        let stay = if self.inl[b.edge_target(t.b) as usize] {
+        let stay = if stay_true {
             pred
         } else {
             opposite(pred)
@@ -2392,13 +2444,13 @@ extend LoopOpt {
             return false;
         }
         let w = type_bits(ty, ptr);
-        if si.op == O_ADDO || si.op == O_SUBO {
+        if si.op == O_ADDO || si.op == O_SUBO || si.op == O_ADD || si.op == O_SUB {
             let mut step: u64 = 0;
-            if si.op == O_ADDO && si.a == q && is_const(b, si.b) {
+            if (si.op == O_ADDO || si.op == O_ADD) && si.a == q && is_const(b, si.b) {
                 step = raw_const(b, si.b);
-            } else if si.op == O_ADDO && si.b == q && is_const(b, si.a) {
+            } else if (si.op == O_ADDO || si.op == O_ADD) && si.b == q && is_const(b, si.a) {
                 step = raw_const(b, si.a);
-            } else if si.op == O_SUBO && si.a == q && is_const(b, si.b) {
+            } else if (si.op == O_SUBO || si.op == O_SUB) && si.a == q && is_const(b, si.b) {
                 step = 0u64.wrapping_sub(raw_const(b, si.b));
             } else {
                 return false;
@@ -2655,12 +2707,31 @@ extend LoopOpt {
             };
             self.args.push(r);
         }
+        let mut did_mb = false;
+        let mut mstart: u32 = 0;
+        let mut mb: u32 = NONE;
         if let Some(m) = run {
-            self.mem_put(b, ptr, m, count);
+            if m.dst_load != NONE && m.extra == 0 {
+                let z = b.push_at(iconst_of(b.type_of(count), 0), at);
+                let nz = b.push_at(Inst { op: O_ICMP, ty: T_I8, aux: C_NE, a: count, b: z, c: VNONE }, at);
+                mb = xb + 1;
+                let e_run = b.edge(mb, []);
+                let e_skip = b.edge(b.edge_target(out), &self.args);
+                let _ = b.push_at(Inst { op: O_BR, ty: T_NONE, aux: 0, a: nz, b: e_run, c: e_skip }, at);
+                did_mb = true;
+            } else if m.dst_load != NONE {
+                let mut mm = m;
+                mm.dst = b.push_at(b.insts[m.dst_load as usize], at);
+                self.mem_put(b, ptr, mm, count);
+            } else {
+                self.mem_put(b, ptr, m, count);
+            }
         }
         let target = b.edge_target(out);
-        let e = b.edge(target, &self.args);
-        let _ = b.push_at(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e, b: 0, c: 0 }, at);
+        if !did_mb {
+            let e = b.edge(target, &self.args);
+            let _ = b.push_at(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e, b: 0, c: 0 }, at);
+        }
         let pb = b.blocks[p as usize];
         b.blocks.push(
             Block { start: start, len: b.insts.len() as u32 - start, param_start: ps, param_len: np2, flags: pb.flags },
@@ -2676,6 +2747,31 @@ extend LoopOpt {
         self.inl.push(false);
         while self.powner.len() < b.params.len() {
             self.powner.push(xb);
+        }
+        if did_mb {
+            while self.owner.len() < b.insts.len() {
+                self.owner.push(xb);
+            }
+            mstart = b.insts.len() as u32;
+            let mut mm = run.unwrap();
+            mm.dst = b.push_at(b.insts[mm.dst_load as usize], at);
+            self.mem_put(b, ptr, mm, count);
+            let e_done = b.edge(target, &self.args);
+            let _ = b.push_at(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_done, b: 0, c: 0 }, at);
+            b.blocks.push(
+                Block {
+                    start: mstart,
+                    len: b.insts.len() as u32 - mstart,
+                    param_start: b.params.len() as u32,
+                    param_len: 0,
+                    flags: pb.flags,
+                },
+            );
+            push_count(b, p);
+            self.inl.push(false);
+            while self.owner.len() < b.insts.len() {
+                self.owner.push(mb);
+            }
         }
         if !pure {
             // The exit edge enters the block with the values that pass through.
@@ -2702,6 +2798,9 @@ extend LoopOpt {
             return true;
         }
         self.proxy.push(p);
+        if did_mb {
+            self.proxy.push(p);
+        }
         // The preheader enters the block, or a guard that enters it when the bound lets the counter step
         // without wrapping and the loop otherwise.
         let mut to = xb;
@@ -2765,13 +2864,32 @@ extend LoopOpt {
             return none;
         }
         let n = type_bytes(ty, ptr);
-        let (dst, idx, doff) = self.run_addr(b, h, t.a, t.c, n);
+        let mut dst_load = NONE;
+        let mut copy_ld = ld;
+        if ld != NONE && t.b != ld {
+            let l = b.insts[ld as usize];
+            let ltag = tbaa(l);
+            let stag = tbaa(t);
+            let apart_ld = self.apart(cl, st, ld) || ltag != 0 && stag != 0 && ltag != stag;
+            if l.op == O_LOAD && l.ty == T_PTR && (l.aux & MEM_VOLATILE) == 0 && !self.defined_in(l.a) && self.owner[ld as usize] == sb && apart_ld && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && self.read_only_by(
+                b,
+                ld,
+                t.a,
+            ) {
+                dst_load = ld;
+                copy_ld = NONE;
+            } else {
+                return none;
+            }
+        }
+        let (dst, idx, doff) = self.run_addr(b, h, t.a, t.c, n, dst_load);
         if dst == VNONE {
             return none;
         }
         let mut m = MemRun {
-            copy: ld != NONE,
-            dst: dst,
+            copy: copy_ld != NONE,
+            dst: ast::pick(dst_load == NONE, dst, VNONE),
+            dst_load: dst_load,
             src: VNONE,
             idx: idx,
             scale: n,
@@ -2781,7 +2899,7 @@ extend LoopOpt {
             k: 0,
             extra: extra,
         };
-        if ld == NONE {
+        if copy_ld == NONE {
             if self.defined_in(t.b) {
                 return none;
             }
@@ -2803,14 +2921,14 @@ extend LoopOpt {
             m.k = c;
             return Some(m);
         }
-        let l = b.insts[ld as usize];
-        if t.b != ld || l.ty != ty || (l.aux & MEM_VOLATILE) != 0 || !self.apart(cl, st, ld) {
+        let l = b.insts[copy_ld as usize];
+        if t.b != copy_ld || l.ty != ty || (l.aux & MEM_VOLATILE) != 0 || !self.apart(cl, st, copy_ld) {
             return none;
         }
-        if !self.read_only_by(b, ld, st) {
+        if !self.read_only_by(b, copy_ld, st) {
             return none;
         }
-        let (src, sidx, soff) = self.run_addr(b, h, l.a, l.c, n);
+        let (src, sidx, soff) = self.run_addr(b, h, l.a, l.c, n, VNONE);
         if src == VNONE || sidx != idx {
             return none;
         }
@@ -2873,7 +2991,16 @@ extend LoopOpt {
             return none;
         }
         let e = scale_of(b.insts[a0 as usize]);
-        let mut m = MemRun { copy: true, dst: VNONE, src: VNONE, idx: NONE, scale: e, byte: VNONE, extra: extra };
+        let mut m = MemRun {
+            copy: true,
+            dst: VNONE,
+            dst_load: NONE,
+            src: VNONE,
+            idx: NONE,
+            scale: e,
+            byte: VNONE,
+            extra: extra,
+        };
         // Per pair, the stored bytes' offset from the destination's element and the loaded one's.
         let mut offs = StaticVector::<(i64, i64, u32), MR_PAIRS>::new();
         for x in 0..sts.len() {
@@ -2888,8 +3015,8 @@ extend LoopOpt {
             if l.ty != ty || (l.aux & MEM_VOLATILE) != 0 || !self.read_only_by(b, t.b, sts[x]) {
                 return none;
             }
-            let (dst, idx, doff) = self.run_addr(b, h, t.a, t.c, e);
-            let (src, sidx, soff) = self.run_addr(b, h, l.a, l.c, e);
+            let (dst, idx, doff) = self.run_addr(b, h, t.a, t.c, e, VNONE);
+            let (src, sidx, soff) = self.run_addr(b, h, l.a, l.c, e, VNONE);
             if dst == VNONE || src == VNONE || sidx != idx || m.dst != VNONE && (dst != m.dst || src != m.src || idx != m.idx) {
                 return none;
             }
@@ -2940,13 +3067,13 @@ extend LoopOpt {
     // Address `a` plus offset `c` of an access of `n` bytes in loop `h` as `base + r * n + off`: `base` from
     // before the loop, `r` header parameter `idx` (its index among the header's) stepping by 1 (`cf_next`).
     // (VNONE, 0, 0) when not.
-    const fn run_addr(self: &Self, b: &Body, h: u32, a: Value, c: u32, n: u32) (Value, u32, u32) {
+    const fn run_addr(self: &Self, b: &Body, h: u32, a: Value, c: u32, n: u32, allow_base: Value) (Value, u32, u32) {
         let no = (VNONE, 0u32, 0u32);
         if (a & (VPARAM | VFLAG)) != 0 || a == VNONE || !self.defined_in(a) {
             return no;
         }
         let x = b.insts[a as usize];
-        if x.op != O_PTRADD || scale_of(x) != n || self.defined_in(x.a) || !self.header_param(x.b) {
+        if x.op != O_PTRADD || scale_of(x) != n || self.defined_in(x.a) && x.a != allow_base || !self.header_param(x.b) {
             return no;
         }
         let j = (x.b & ~VPARAM) - b.blocks[h as usize].param_start;
@@ -15533,11 +15660,7 @@ extend LoopOpt {
     // leave within that.
     fn trip(self: &mut Self, b: &Body, ptr: u32, h: u32, p: u32, u: u32, e: u32) u32 {
         let t = term(b, e);
-        if t.op != O_BR || (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE {
-            return 0;
-        }
-        let ci = b.insts[t.a as usize];
-        if ci.op != O_ICMP {
+        if t.op != O_BR || (t.a & VPARAM) != 0 || t.a == VNONE {
             return 0;
         }
         // Which edge leaves: the one whose target is outside the loop (the latch's other edge goes back).
@@ -15546,8 +15669,17 @@ extend LoopOpt {
         if out_taken == out_other {
             return 0;
         }
+        let is_flag = (t.a & VFLAG) != 0;
+        let ci = b.insts[(t.a & ~VFLAG) as usize];
+        if is_flag {
+            if ci.op != O_SUBO || (ci.aux & OV_SIGNED) != 0 || !is_const(b, ci.b) {
+                return 0;
+            }
+        } else if ci.op != O_ICMP {
+            return 0;
+        }
         // The comparison's counted side `x` and constant side; `swap` when the constant comes first.
-        let (x, kv, swap) = if is_const(b, ci.b) {
+        let (x, kv, swap) = if is_flag || is_const(b, ci.b) {
             (ci.a, ci.b, false)
         } else if is_const(b, ci.a) {
             (ci.b, ci.a, true)
@@ -15611,7 +15743,9 @@ extend LoopOpt {
             if xop != 0 && le::int_fold(base_op(xop), ty, ptr, v, xs, &mut xv) != le::FOLD_OK {
                 return 0;
             }
-            let holds = if swap {
+            let holds = if is_flag {
+                le::icmp(C_ULT, ty, ptr, xv, k)
+            } else if swap {
                 le::icmp(ci.aux, ty, ptr, k, xv)
             } else {
                 le::icmp(ci.aux, ty, ptr, xv, k)
@@ -17052,6 +17186,7 @@ pub(package) const MR_PAIRS: usize = 8;
 struct MemRun {
     copy: bool,
     dst: Value,
+    dst_load: u32, // invariant base-pointer load inside loop (`NONE` if `dst` is already outside)
     src: Value,
     idx: u32,
     scale: u32,

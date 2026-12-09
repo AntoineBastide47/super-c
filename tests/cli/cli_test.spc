@@ -9627,6 +9627,46 @@ fn tu_cache_keeps_the_convention_of_an_exported_callee() {
     assert_eq(p.run_bin(), 7);
 }
 
+// A caller's optimization reads each lower-level callee's post-optimization summary (`Opt::call_esc`,
+// `Opt::call_wargs`) rather than the pre-optimization `Sym` fields, so a module compiled against a
+// `.tu_cache`-replayed callee whose escape summary changes during optimization produces the exact same
+// object as an uncached build.
+@test
+fn tu_cache_matches_uncached_when_callee_escape_summary_changes() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/b.spc",
+        "pub struct Big {\n    pub a: u64,\n    pub b: u64,\n    pub c: u64,\n    pub d: u64,\n    pub e: u64,\n    pub f: u64,\n    pub g: u64,\n    pub h: u64,\n}\n\n@noinline\npub fn leak(p: *const Big) usize {\n    return p as usize;\n}\n\n@noinline\npub fn check(x: &Big, y: &Big) bool {\n    if x.a == 0 {\n        if x.a != 0 {\n            return leak(x) == 0;\n        }\n    }\n    return x.a == y.a && x.h == y.h;\n}\n",
+    );
+    p.mkfile(
+        "src/a.spc",
+        "import b;\n\n@noinline\npub fn run(src: &b::Big, other: &b::Big, cond: bool) i32 {\n    let s = *src;\n    if cond {\n        if b::check(&s, other) {\n            return 7;\n        }\n    }\n    return 3;\n}\n",
+    );
+    p.mkfile(
+        "src/main.spc",
+        "import a;\nimport b;\n\nfn main() i32 {\n    let x = b::Big { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };\n    let y = b::Big { a: 1, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 8 };\n    return a::run(&x, &y, true);\n}\n",
+    );
+    let root = p.dir();
+    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the first build");
+    assert_eq(p.run_bin(), 7);
+    p.mkfile(
+        "src/a.spc",
+        "import b;\n\n@noinline\npub fn run(src: &b::Big, other: &b::Big, cond: bool) i32 {\n    let s = *src;\n    if cond {\n        if b::check(&s, other) {\n            return 9;\n        }\n    }\n    return 3;\n}\n",
+    );
+    let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build --profile=release -o bin");
+    assert(r.ok() && r.out_shows("native: b replayed") && r.out_shows("native: a native"), "b replays, a compiles");
+    assert_eq(p.run_bin(), 9);
+    let obj = format("{}/build/release/raw/a.o", root);
+    let warm = loader::read_file(&obj).unwrap_or(String::new());
+    assert(
+        cli::superc_env_in(root, "SC_NO_TU_CACHE", "1 SC_NO_EMIT_CACHE=1", "build --profile=release -o bin").ok(),
+        "the uncached build",
+    );
+    let cold = loader::read_file(&obj).unwrap_or(String::new());
+    assert(warm.len() != 0 && warm.equals(&cold), "a's object matches the uncached build");
+}
+
 // A native object whose input is the same as the one at its path (`nat_piece_key`: the bodies, data and the
 // facts of what they name) is that object again: an edit of one module compiles its own object and reuses
 // the instances' (`SC_NATIVE_STATS`), and the program is the one a build without caches gives. An object

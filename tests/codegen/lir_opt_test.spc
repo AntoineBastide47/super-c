@@ -27259,3 +27259,177 @@ b0(v0: i64):
     }
     assert(call_bool, "direct call site stamped with SIG_BOOL");
 }
+
+// Regression tests for JoinFact.z0 soundness (`join(0, i <u cap)` when `cap == 0`), wrap-around
+// `edge_bound`/`edge_below`, `ptradd.inbounds` null simplification, reflexive equality threading,
+// `masked_eq_cmp`, and nested `O_AND` `bit_set` merging.
+@test
+fn join_zero_soundness_and_opt_folds() {
+    let lir = M"(lir ptr 8
+sym @join_zero_cap fn global
+sym @wrap_select_bound fn global
+sym @ptradd_inbounds_null fn global
+sym @masked_eq_fold fn global
+sym @bit_set_and_merge fn global
+sym @scoped_loop_body fn global
+sym @scoped_loop_run fn global noinline
+sym @scoped_loop_drive fn global
+fn @join_zero_cap
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = icmp.ne v1, v2
+  br v4, b1(v2, v2), b4
+b1(v5: i64, v6: i64):
+  v7 = icmp.ult v5, v0
+  br v7, b2, b3
+b2:
+  v8 = add.i64 v5, v3
+  v9 = add.i64 v6, v3
+  v10 = icmp.ult v8, v0
+  br v10, b1(v8, v9), b3
+b3:
+  ret v6
+b4:
+  ret v2
+fn @wrap_select_bound
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = icmp.eq v0, v2
+  br v4, b5, b1
+b1:
+  v5 = sub.i64 v0, v3
+  v6 = and.i64 v1, v5
+  jmp b2(v6, v0)
+b2(v7: i64, v8: i64):
+  v9 = icmp.ult v7, v0
+  br v9, b3, b6
+b3:
+  v10 = add.i64 v7, v3
+  v11 = icmp.uge v10, v0
+  v12 = select.i64 v11, v2, v10
+  v13 = sub.i64 v8, v3
+  v14 = icmp.ne v13, v2
+  br v14, b2(v12, v13), b4
+b4:
+  ret v12
+b5:
+  ret v2
+b6:
+  panic "oob"
+fn @ptradd_inbounds_null
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 16
+  v3 = iconst.i64 7
+  v4 = iconst.i64 9
+  v5 = iconst.ptr 0
+  v6 = icmp.eq v0, v5
+  br v6, b2, b1
+b1:
+  v7 = ptradd v0, v2 * 1 inbounds
+  v8 = ptrtoint.i64 v7
+  v9 = icmp.eq v8, v1
+  br v9, b2, b3
+b2:
+  ret v3
+b3:
+  ret v4
+fn @masked_eq_fold
+  sig (i8, i8) -> i8
+b0(v0: i8, v1: i8):
+  v2 = iconst.i8 1
+  v3 = and.i8 v0, v2
+  v4 = and.i8 v1, v2
+  v5 = icmp.ne v3, v4
+  ret v5
+fn @bit_set_and_merge
+  sig (i64) -> i8
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = iconst.i64 4
+  v3 = iconst.i64 2
+  v4 = icmp.uge v0, v1
+  v5 = icmp.ule v0, v2
+  v6 = and.i8 v4, v5
+  v7 = icmp.ne v0, v3
+  v8 = and.i8 v6, v7
+  ret v8
+fn @scoped_loop_body
+  sig (ptr, i64) -> void
+  ref p0 24 noalias
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 8
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  store v2, v0+16 align 3
+  jmp b1(v3)
+b1(v5: i64):
+  v6 = icmp.ult v5, v1
+  br v6, b2, b3
+b2:
+  v7 = load.i64 v0+16 align 3
+  v8 = add.i64 v7, v2
+  store v8, v0+16 align 3
+  v9 = add.i64 v5, v4
+  jmp b1(v9)
+b3:
+  ret
+fn @scoped_loop_run
+  sig (ptr, i64) -> void
+  ref p0 24 noalias
+b0(v0: ptr, v1: i64):
+  call @scoped_loop_body(v0, v1) : (ptr, i64) -> void
+  ret
+fn @scoped_loop_drive
+  sig (i64) -> i64
+  slot s0 size 24 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  store v2, v1 align 3
+  store v2, v1+8 align 3
+  store v2, v1+16 align 3
+  call @scoped_loop_run(v1, v0) : (ptr, i64) -> void
+  v3 = load.i64 v1+16 align 3
+  ret v3
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    // JoinFact.z0 soundness: `cap == 0` must return 0, not treat `0 <u 0` as true.
+    let z_args: []u64 = [0, 1];
+    same_result(&before, &after, "join_zero_cap", z_args, 0);
+    let nz_args: []u64 = [4, 1];
+    same_result(&before, &after, "join_zero_cap", nz_args, 3);
+    // Wrap-around select eliminates the redundant `i <u cap` panic check.
+    let wt = text_of(&after, "wrap_select_bound");
+    assert(!wt.as_str().contains("panic"), wt.as_str());
+    let w_args: []u64 = [8, 11];
+    same_result(&before, &after, "wrap_select_bound", w_args, 3);
+    // `ptradd.inbounds` null check simplifies to base null check and folds after dominating `v0 != 0`.
+    let pt = text_of(&after, "ptradd_inbounds_null");
+    assert(!pt.as_str().contains("ptradd"), pt.as_str());
+    let p0: []u64 = [0];
+    same_result(&before, &after, "ptradd_inbounds_null", p0, 7);
+    let p1: []u64 = [64];
+    same_result(&before, &after, "ptradd_inbounds_null", p1, 9);
+    // `masked_eq_fold`: `(x & 1) != (y & 1)` -> `((x ^ y) & 1) != 0`.
+    let mt = text_of(&after, "masked_eq_fold");
+    assert(mt.as_str().contains("xor.i8"), mt.as_str());
+    for pair in [(0u64, 0u64, 0u64), (0, 1, 1), (2, 3, 1), (3, 5, 0)] {
+        let a: []u64 = [pair.0, pair.1];
+        same_result(&before, &after, "masked_eq_fold", a, pair.2);
+    }
+    // `bit_set_and_merge`: `(x >= 1 && x <= 4) && x != 2` preserves exact membership.
+    for pair in [(0u64, 0u64), (1, 1), (2, 0), (3, 1), (4, 1), (5, 0)] {
+        let a: []u64 = [pair.0];
+        same_result(&before, &after, "bit_set_and_merge", a, pair.1);
+    }
+    // `loop_carry` must respect scope alias classes when inlined body stores to a field inside a loop.
+    let sl3: []u64 = [3];
+    same_result(&before, &after, "scoped_loop_drive", sl3, 32);
+}

@@ -1757,7 +1757,7 @@ pub(package) fn zero_one(b: &Body, v: Value, depth: u32) bool {
         return k < 64 && (b.bools >> k as u64 & 1) != 0;
     }
     let t = b.insts[v as usize];
-    if t.op == O_ICMP || t.op == O_FCMP || t.op == O_LOAD && (t.aux & MEM_BOOL) != 0 {
+    if t.op == O_ICMP || t.op == O_FCMP || t.op == O_LOAD && (t.aux & MEM_BOOL) != 0 || t.op == O_ICONST && is_int(t.ty) && t.ty != T_I128 && t.b == 0 && t.a <= 1 {
         return true;
     }
     if t.op == O_CALL || t.op == O_CALLIND {
@@ -2229,6 +2229,7 @@ extend Body {
             d.sig = self.move_sig(self.sig, &mut map, &mut d.pool);
         }
         d.refs.extend_copy(&self.refs);
+        d.naked = self.naked;
         return d;
     }
 
