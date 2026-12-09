@@ -4565,3 +4565,215 @@ fn match_hull<const B: usize>(tm: &Terms<B>, x: &Term<B>, la: u64, ha: u64, lb: 
     }
     return lo, hi;
 }
+
+// ---- TCB soundness proofs ----------------------------------------------------------------------
+
+lemma tlit_roundtrip(t: u32, sel: u64, pos: bool)
+    requires sel <= 3
+    ensures (tlit(t, sel, pos) >> 3) as u32 == t
+    ensures (tlit(t, sel, pos) >> 1 & 3) == sel
+    ensures (tlit(t, sel, pos) & 1) != 0 == pos
+{}
+
+lemma tlit_injective(t1: u32, s1: u64, p1: bool, t2: u32, s2: u64, p2: bool)
+    requires s1 <= 3 && s2 <= 3
+    requires tlit(t1, s1, p1) == tlit(t2, s2, p2)
+    ensures t1 == t2 && s1 == s2 && p1 == p2
+{
+    tlit_roundtrip(t1, s1, p1);
+    tlit_roundtrip(t2, s2, p2);
+}
+
+lemma blast_lit_polarity_involution(l: u32)
+    ensures (l ^ 1 ^ 1) == l
+    ensures (l ^ 1) != l
+    ensures (L_TRUE ^ 1) == L_FALSE
+    ensures (L_FALSE ^ 1) == L_TRUE
+{}
+
+lemma fmt_layout_and_fx_of(w: u32, fd: u64)
+    requires w >= 3 && w <= 64
+    requires (fd & 0xFFFF) as u32 + 2 <= w
+    ensures Blaster::<NUM_NARROW>::fx_of(w, fd) >= 16
+    ensures Blaster::<NUM_NARROW>::fx_of(w, fd) >= w - 1 - (fd & 0xFFFF) as u32 + 4
+    ensures Blaster::<NUM_NARROW>::fx_of(w, fd) <= 67
+{}
+
+lemma fmt_ieee_standard()
+    ensures Blaster::<NUM_NARROW>::fx_of(32, FD32) == 16
+    ensures Blaster::<NUM_NARROW>::fx_of(64, FD64) == 16
+{}
+
+lemma limb_congruence(x: &Num<NUM_NARROW>, a: usize, b: usize)
+    requires a == b
+    ensures x.limb(a) == x.limb(b)
+{}
+
+lemma num_bit_u64_exact(v: u64, x: Num<NUM_NARROW>, i: u32)
+    requires x == u64_val::<NUM_NARROW>(v)
+    ensures i < 64 ==> num_bit::<NUM_NARROW>(x, i) == ((v >> i as u64 & 1) != 0)
+    ensures i >= 64 ==> !num_bit::<NUM_NARROW>(x, i)
+{
+    assert x.limb(0) == v && x.limb(1) == 0 && x.limb(2) == 0 && x.limb(3) == 0 by {};
+    assert !x.is_negative() by {};
+    if i < 64 {
+        assert (i / 64) as usize == 0 && (i % 64) as u64 == i as u64 by {};
+        limb_congruence(&x, (i / 64) as usize, 0);
+    } else if i < 128 {
+        assert (i / 64) as usize == 1 by {};
+        limb_congruence(&x, (i / 64) as usize, 1);
+    } else if i < 192 {
+        assert (i / 64) as usize == 2 by {};
+        limb_congruence(&x, (i / 64) as usize, 2);
+    } else if i < 256 {
+        assert (i / 64) as usize == 3 by {};
+        limb_congruence(&x, (i / 64) as usize, 3);
+    }
+}
+
+lemma kbits_bit_matches_twos_complement(v: i64, i: u32)
+    requires i < 64
+    ensures if i < 63 {
+        (v >> i as i64 & 1) != 0
+    } else {
+        v < 0
+    } == ((v as u64 >> i as u64 & 1) != 0)
+{}
+
+lemma min_bits_u64_bounds(v: u64)
+    ensures min_bits::<NUM_NARROW>(u64_val::<NUM_NARROW>(v)) >= 1
+    ensures min_bits::<NUM_NARROW>(u64_val::<NUM_NARROW>(v)) <= 65
+    ensures v == 0 ==> min_bits::<NUM_NARROW>(u64_val::<NUM_NARROW>(v)) == 1
+    ensures v == 1 ==> min_bits::<NUM_NARROW>(u64_val::<NUM_NARROW>(v)) == 2
+{
+    let x = u64_val::<NUM_NARROW>(v);
+    assert !x.is_negative() && x.limb(0) == v && x.limb(1) == 0 && x.limb(2) == 0 && x.limb(3) == 0 by {};
+    if v != 0 {
+        assert v.leading_zeros() <= 63 by {};
+    }
+}
+
+lemma smix64_deterministic(x: u64, y: u64)
+    requires x == y
+    ensures smix64(x) == smix64(y)
+{}
+
+lemma nat_of_width_no_overflow(a: u32, b: u32)
+    requires a >= 1 && a <= NAT_MAX
+    requires b >= 1 && b <= NAT_MAX
+    ensures a.max(b) + 1 <= NAT_MAX + 1
+    ensures a + b <= 2 * NAT_MAX
+    ensures a.min(b) >= 1 && a.min(b) <= NAT_MAX
+{}
+
+lemma host_lt_irreflexive_asymmetric(a: u64, b: u64, w: u16)
+    requires w == 32 || w == 64
+    ensures !host_lt(a, a, w)
+    ensures host_lt(a, b, w) ==> !host_lt(b, a, w)
+    ensures host_nan(a, w) ==> !host_lt(a, b, w) && !host_lt(b, a, w)
+{}
+
+lemma host_nan_inf_disjoint(v: u64, w: u16)
+    requires w == 32 || w == 64
+    ensures !(host_nan(v, w) && host_inf(v, w))
+{
+    if w == 32 {
+        assert !(f32::from_bits(v as u32).is_nan() && (v & 0x7FFFFFFFu64) == 0x7F800000u64) by {};
+    } else {
+        assert !(f64::from_bits(v).is_nan() && (v & 0x7FFFFFFFFFFFFFFFu64) == 0x7FF0000000000000u64) by {};
+    }
+}
+
+lemma host_next_specials_fixed(v: u64, up: bool, w: u16)
+    requires w == 32 || w == 64
+    requires host_nan(v, w) || host_inf(v, w)
+    ensures host_next(v, up, w) == v
+{}
+
+lemma host_next_finite_monotone_f32(v: u32, up: bool)
+    requires !host_nan(v, 32) && !host_inf(v, 32)
+    ensures !host_nan(host_next(v, up, 32), 32)
+    ensures up ==> host_lt(v, host_next(v, true, 32), 32)
+    ensures !up ==> host_lt(host_next(v, false, 32), v, 32)
+{}
+
+lemma host_next_finite_monotone_f64(v: u64, up: bool)
+    requires !host_nan(v, 64) && !host_inf(v, 64)
+    ensures !host_nan(host_next(v, up, 64), 64)
+    ensures up ==> host_lt(v, host_next(v, true, 64), 64)
+    ensures !up ==> host_lt(host_next(v, false, 64), v, 64)
+{}
+
+lemma blast_mul_nonneg(a: int, b: int)
+    requires a >= 0 && b >= 0
+    ensures a * b >= 0
+    decreases a
+{
+    if a > 0 {
+        blast_mul_nonneg(a - 1, b);
+    }
+}
+
+lemma udiv_bounds_lemmas_sound(a: u64, b: u64)
+    requires b >= 1
+    ensures a / b <= a
+    ensures a % b < b && a % b <= a
+    ensures a < b ==> a / b == 0 && a % b == a
+    ensures a >= b ==> a / b >= 1
+    ensures b >= 2 && a >= 1 ==> a / b < a
+    ensures b == 1 ==> a / b == a && a % b == 0
+    ensures a == b ==> a / b == 1 && a % b == 0
+{
+    let qi: int = (a / b) as int;
+    let ri: int = (a % b) as int;
+    let ai: int = a as int;
+    let bi: int = b as int;
+    assert ai == qi * bi + ri by {};
+    if b >= 2 && a >= 1 {
+        if qi >= ai {
+            blast_mul_nonneg(qi - ai, bi);
+            blast_mul_nonneg(ai, bi - 2);
+            assert qi * bi >= 2 * ai by {};
+        }
+    }
+    if a == b {
+        if qi >= 2 {
+            blast_mul_nonneg(qi - 2, bi);
+            assert qi * bi >= 2 * bi by {};
+        }
+    }
+}
+
+lemma ushr_var_lemmas_sound(a: u64, b: u64)
+    requires b < 64
+    ensures a >> b <= a
+    ensures b >= 1 && a >= 1 ==> a >> b < a
+{}
+
+lemma float_identities_f64_sound(a: f64, b: f64)
+    ensures !(a + b).is_nan() && a == 0.0 ==> a + b == b
+    ensures !(a + b).is_nan() && b == 0.0 ==> a + b == a
+    ensures !(a * b).is_nan() && a == 0.0 ==> a * b == 0.0
+    ensures !(a * b).is_nan() && b == 0.0 ==> a * b == 0.0
+    ensures !(a * b).is_nan() && a == 1.0 ==> a * b == b
+    ensures !(a * b).is_nan() && b == 1.0 ==> a * b == a
+    ensures !(a / b).is_nan() && a == 0.0 ==> a / b == 0.0
+    ensures !(a / b).is_nan() && b == 1.0 ==> a / b == a
+    ensures !a.is_nan() && a >= 0.0 ==> a.floor() >= 0.0
+    ensures !a.is_nan() && a <= 0.0 ==> a.ceil() <= 0.0
+    ensures a == 0.0 ==> a.sqrt() == 0.0
+{}
+
+lemma float_identities_f32_sound(a: f32, b: f32)
+    ensures !(a + b).is_nan() && a == 0.0f32 ==> a + b == b
+    ensures !(a + b).is_nan() && b == 0.0f32 ==> a + b == a
+    ensures !(a * b).is_nan() && a == 0.0f32 ==> a * b == 0.0f32
+    ensures !(a * b).is_nan() && b == 0.0f32 ==> a * b == 0.0f32
+    ensures !(a * b).is_nan() && a == 1.0f32 ==> a * b == b
+    ensures !(a * b).is_nan() && b == 1.0f32 ==> a * b == a
+    ensures !(a / b).is_nan() && a == 0.0f32 ==> a / b == 0.0f32
+    ensures !(a / b).is_nan() && b == 1.0f32 ==> a / b == a
+    ensures !a.is_nan() && a >= 0.0f32 ==> a.floor() >= 0.0f32
+    ensures !a.is_nan() && a <= 0.0f32 ==> a.ceil() <= 0.0f32
+    ensures a == 0.0f32 ==> a.sqrt() == 0.0f32
+{}

@@ -197,3 +197,172 @@ extend MoveForest {
         }
     }
 }
+
+/// A forest parent array is topologically well-formed when its size fits the 24-bit Event cap
+/// and every non-root points to a strictly earlier node (`build_into` pushes roots first with
+/// `MP_NONE`, and `child` appends `id > parent`).
+spec fn wf_parents(parents: Seq<u32>) bool {
+    return parents.len() <= 0xFFFFFF && forall i in 0..parents.len() { parents[i] == MP_NONE || parents[i] as int < i };
+}
+
+/// Depth of path `p` in a well-formed forest (0 for a local root).
+spec fn depth_of(parents: Seq<u32>, p: nat) nat
+    requires wf_parents(parents) && p < parents.len()
+    decreases p
+{
+    return if parents[p] == MP_NONE {
+        0
+    } else {
+        1 + depth_of(parents, parents[p] as nat)
+    };
+}
+
+/// Root ancestor of path `p` in a well-formed forest.
+spec fn root_of(parents: Seq<u32>, p: nat) nat
+    requires wf_parents(parents) && p < parents.len()
+    decreases p
+{
+    return if parents[p] == MP_NONE {
+        p
+    } else {
+        root_of(parents, parents[p] as nat)
+    };
+}
+
+/// Whether `anc` is an ancestor of `node` (reflexive: `anc == node` holds).
+spec fn is_ancestor(parents: Seq<u32>, anc: nat, node: nat) bool
+    requires wf_parents(parents) && node < parents.len()
+    decreases node
+{
+    return anc == node || parents[node] != MP_NONE && is_ancestor(parents, anc, parents[node] as nat);
+}
+
+/// `elem_key` packs `(kind, data & 0xFFFFFF, sub)` into disjoint bit fields with exact roundtrip.
+lemma mp_elem_key_roundtrip(kind: u8, data: u32, sub: u32)
+    ensures (elem_key(kind, data, sub) >> 56) as u8 == kind
+    ensures (elem_key(kind, data, sub) >> 32 & 0xFFFFFFu64) as u32 == (data & 0xFFFFFFu32)
+    ensures (elem_key(kind, data, sub) & 0xFFFFFFFFu64) as u32 == sub
+{}
+
+/// Distinct canonical projection components produce distinct `elem_key` values.
+lemma mp_elem_key_injective(k1: u8, d1: u32, s1: u32, k2: u8, d2: u32, s2: u32)
+    requires elem_key(k1, d1, s1) == elem_key(k2, d2, s2)
+    ensures k1 == k2 && (d1 & 0xFFFFFFu32) == (d2 & 0xFFFFFFu32) && s1 == s2
+{}
+
+/// Appending a local root (`MP_NONE`) preserves forest well-formedness.
+lemma mp_push_root_wf(parents: Seq<u32>)
+    requires wf_parents(parents) && parents.len() < 0xFFFFFF
+    ensures wf_parents(parents.push(MP_NONE))
+{}
+
+/// Appending a child under an existing parent preserves forest well-formedness and strict parent order.
+lemma mp_push_child_wf(parents: Seq<u32>, parent: u32)
+    requires wf_parents(parents) && parents.len() < 0xFFFFFF && parent as int < parents.len()
+    ensures wf_parents(parents.push(parent))
+    ensures parents.push(parent)[parents.len()] as int < parents.len()
+{}
+
+/// Every node's parent (if any) is strictly smaller, in bounds, and never the node itself.
+lemma mp_parent_bounds(parents: Seq<u32>, p: nat)
+    requires wf_parents(parents) && p < parents.len()
+    ensures parents[p] != p as u32
+    ensures parents[p] != MP_NONE ==> parents[p] as nat < p && parents[p] as int < parents.len()
+{}
+
+/// Depth is strictly greater than parent's depth and bounded by the path id (`depth_of(p) <= p`).
+lemma mp_depth_bounds(parents: Seq<u32>, p: nat)
+    requires wf_parents(parents) && p < parents.len()
+    ensures depth_of(parents, p) <= p
+    ensures parents[p] != MP_NONE ==> depth_of(parents, p) == depth_of(parents, parents[p] as nat) + 1
+    decreases p
+{
+    if parents[p] != MP_NONE {
+        mp_depth_bounds(parents, parents[p] as nat);
+    }
+}
+
+/// Every path reaches a valid root (`parents[root] == MP_NONE`), and parent/child share the same root.
+lemma mp_root_consistent(parents: Seq<u32>, p: nat)
+    requires wf_parents(parents) && p < parents.len()
+    ensures root_of(parents, p) <= p && root_of(parents, p) < parents.len()
+    ensures parents[root_of(parents, p)] == MP_NONE
+    ensures parents[p] != MP_NONE ==> root_of(parents, p) == root_of(parents, parents[p] as nat)
+    decreases p
+{
+    if parents[p] != MP_NONE {
+        mp_root_consistent(parents, parents[p] as nat);
+    }
+}
+
+/// Ancestor ids are at most the descendant id, and strict ancestors have strictly smaller ids.
+lemma mp_ancestor_le(parents: Seq<u32>, anc: nat, node: nat)
+    requires wf_parents(parents) && node < parents.len() && is_ancestor(parents, anc, node)
+    ensures anc <= node
+    ensures anc != node ==> anc < node && depth_of(parents, anc) < depth_of(parents, node)
+    decreases node
+{
+    if anc != node {
+        let par = parents[node] as nat;
+        mp_ancestor_le(parents, anc, par);
+    }
+}
+
+/// Ancestor relation is antisymmetric: no cycle can exist in the move-path forest.
+lemma mp_ancestor_acyclic(parents: Seq<u32>, a: nat, b: nat)
+    requires wf_parents(parents) && a < parents.len() && b < parents.len()
+    requires is_ancestor(parents, a, b) && is_ancestor(parents, b, a)
+    ensures a == b
+{
+    mp_ancestor_le(parents, a, b);
+    mp_ancestor_le(parents, b, a);
+}
+
+/// Ancestor relation is transitive.
+lemma mp_ancestor_trans(parents: Seq<u32>, a: nat, b: nat, c: nat)
+    requires wf_parents(parents) && b < parents.len() && c < parents.len()
+    requires is_ancestor(parents, a, b) && is_ancestor(parents, b, c)
+    ensures is_ancestor(parents, a, c)
+    decreases c
+{
+    if b != c {
+        mp_ancestor_trans(parents, a, b, parents[c] as nat);
+    }
+}
+
+/// Every path's root is an ancestor of that path.
+lemma mp_root_is_ancestor(parents: Seq<u32>, p: nat)
+    requires wf_parents(parents) && p < parents.len()
+    ensures is_ancestor(parents, root_of(parents, p), p)
+    decreases p
+{
+    if parents[p] != MP_NONE {
+        mp_root_is_ancestor(parents, parents[p] as nat);
+    }
+}
+
+/// A leaf (a path with no children in `parents`) has no strict descendants: its subtree is `{p}`.
+lemma mp_leaf_singleton_subtree(parents: Seq<u32>, p: nat, node: nat)
+    requires wf_parents(parents) && p < parents.len() && node < parents.len()
+    requires forall c in 0..parents.len() { parents[c] != p as u32 }
+    requires is_ancestor(parents, p, node)
+    ensures node == p
+    decreases node
+{
+    if node != p {
+        let par = parents[node] as nat;
+        if par == p {
+            assert(parents[node] == p as u32);
+        } else {
+            mp_leaf_singleton_subtree(parents, p, par);
+        }
+    }
+}
+
+/// Path ids below the 24-bit Event cap fit without truncation and index into the leaf/covered bitsets.
+lemma mp_id_and_bitset_bounds(npaths: nat, p: nat)
+    requires npaths <= 0xFFFFFF && p < npaths
+    ensures (p as u32 & 0xFFFFFFu32) == p as u32
+    ensures p as u32 != MP_NONE
+    ensures p / 64 < (npaths + 63) / 64
+{}

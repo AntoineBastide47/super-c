@@ -36049,6 +36049,539 @@ lemma order_facts_64(x: u64, w: u64, a: u64)
     ensures !le::icmp(C_ULT, T_I64, 8, a, x) || !le::icmp(C_ULT, T_I64, 8, x, folded(O_ADD, T_I64, a, 1))
 {}
 
+// `fold_checked` and `checked_range`: `x - x` never overflows (signed or unsigned); unsigned `a - b`
+// never underflows when `lbound(a) >= ubound(b)`; signed `a op b` never overflows when the exact
+// interval `[rlo, rhi]` lies within `[tmin, tmax]`.
+lemma checked_sub_self_safe(ty: u8, x: u64)
+    requires fits_type(ty, x)
+    ensures folded(O_SUB, ty, x, x) == 0
+    ensures !le::overflows(O_SUBO, ty, 8, false, x, x)
+    ensures !le::overflows(O_SUBO, ty, 8, true, x, x)
+{
+    if ty == T_I8 || ty == T_I16 || ty == T_I32 {} else {}
+}
+
+lemma checked_subu_safe(ty: u8, x: u64, y: u64, lx: u64, hy: u64)
+    requires fits_type(ty, x) && fits_type(ty, y) && x >= lx && y <= hy && lx >= hy
+    ensures !le::overflows(O_SUBO, ty, 8, false, x, y)
+{
+    if ty == T_I8 || ty == T_I16 || ty == T_I32 {} else {}
+}
+
+lemma mul_interval_bounds(a: int, b: int, al: int, ah: int, bl: int, bh: int)
+    requires al <= a && a <= ah && bl <= b && b <= bh
+    ensures a * b >= al * bl || a * b >= al * bh || a * b >= ah * bl || a * b >= ah * bh
+    ensures a * b <= al * bl || a * b <= al * bh || a * b <= ah * bl || a * b <= ah * bh
+{
+    if a >= 0 {
+        assert a * bl <= a * b && a * b <= a * bh by {};
+        if bl >= 0 {
+            assert al * bl <= a * bl by {};
+        } else {
+            assert ah * bl <= a * bl by {};
+        }
+        if bh >= 0 {
+            assert a * bh <= ah * bh by {};
+        } else {
+            assert a * bh <= al * bh by {};
+        }
+    } else {
+        assert a * bh <= a * b && a * b <= a * bl by {};
+        if bh >= 0 {
+            assert al * bh <= a * bh by {};
+        } else {
+            assert ah * bh <= a * bh by {};
+        }
+        if bl >= 0 {
+            assert a * bl <= ah * bl by {};
+        } else {
+            assert a * bl <= al * bl by {};
+        }
+    }
+}
+
+lemma checked_signed_interval_safe(a: int, b: int, al: int, ah: int, bl: int, bh: int, tmin: int, tmax: int)
+    requires al <= a && a <= ah && bl <= b && b <= bh
+    ensures !(al + bl >= tmin && ah + bh <= tmax) || tmin <= a + b && a + b <= tmax
+    ensures !(al - bh >= tmin && ah - bl <= tmax) || tmin <= a - b && a - b <= tmax
+    ensures !(al * bl >= tmin && al * bh >= tmin && ah * bl >= tmin && ah * bh >= tmin && al * bl <= tmax && al * bh <= tmax && ah * bl <= tmax && ah * bh <= tmax) || tmin <= a * b && a * b <= tmax
+{
+    mul_interval_bounds(a, b, al, ah, bl, bh);
+}
+
+// `srange`: `O_NEG`, `O_AND` with non-negative constant, `O_LSHR`, `O_ASHR`, `O_SDIV` and `O_SREM`.
+lemma srange_extra_holds(x: i64, al: i64, ah: i64, c: i64, s: u64)
+    requires al <= x && x <= ah
+    ensures !(al > i64::MIN) || -ah <= -x && -x <= -al
+    ensures c < 0 || (x & c) >= 0 && (x & c) <= c
+    ensures s < 1 || s >= 64 || (x as u64 >> s) as i64 >= 0 && (x as u64 >> s) as i64 <= (u64::MAX >> s) as i64
+    ensures s >= 64 || al >> s as i64 <= x >> s as i64 && x >> s as i64 <= ah >> s as i64
+    ensures c <= 0 || al / c <= x / c && x / c <= ah / c
+    ensures c <= 0 || -(c - 1) <= x % c && x % c <= c - 1
+    ensures c <= 0 || al < 0 || 0 <= x % c && x % c <= c - 1
+{}
+
+// `range_fold` and `divide_signed`: non-negative signed division/remainder equals unsigned, non-negative
+// signed pow2 division/remainder equals `lshr`/`and`, non-negative `ashr` equals `lshr`, and non-negative
+// `sext` equals `zext`.
+lemma sdiv_nonneg_as_udiv_8(x: u64, y: u64)
+    requires fits_type(T_I8, x) && fits_type(T_I8, y) && y != 0 && x <= 0x7F && y <= 0x7F
+    ensures folded(O_SDIV, T_I8, x, y) == folded(O_UDIV, T_I8, x, y)
+    ensures folded(O_SREM, T_I8, x, y) == folded(O_UREM, T_I8, x, y)
+{
+    assert sign_extend(x, 8) == x as i64 && sign_extend(y, 8) == y as i64 by {};
+    assert (x as i64 / y as i64) as u64 == x / y && (x as i64 % y as i64) as u64 == x % y by {};
+}
+
+lemma sdiv_nonneg_as_udiv_16(x: u64, y: u64)
+    requires fits_type(T_I16, x) && fits_type(T_I16, y) && y != 0 && x <= 0x7FFF && y <= 0x7FFF
+    ensures folded(O_SDIV, T_I16, x, y) == folded(O_UDIV, T_I16, x, y)
+    ensures folded(O_SREM, T_I16, x, y) == folded(O_UREM, T_I16, x, y)
+{
+    assert sign_extend(x, 16) == x as i64 && sign_extend(y, 16) == y as i64 by {};
+    assert (x as i64 / y as i64) as u64 == x / y && (x as i64 % y as i64) as u64 == x % y by {};
+}
+
+lemma sdiv_nonneg_as_udiv_32(x: u64, y: u64)
+    requires fits_type(T_I32, x) && fits_type(T_I32, y) && y != 0 && x <= 0x7FFFFFFF && y <= 0x7FFFFFFF
+    ensures folded(O_SDIV, T_I32, x, y) == folded(O_UDIV, T_I32, x, y)
+    ensures folded(O_SREM, T_I32, x, y) == folded(O_UREM, T_I32, x, y)
+{
+    assert sign_extend(x, 32) == x as i64 && sign_extend(y, 32) == y as i64 by {};
+    assert (x as i64 / y as i64) as u64 == x / y && (x as i64 % y as i64) as u64 == x % y by {};
+}
+
+lemma sdiv_nonneg_as_udiv_64(x: u64, y: u64)
+    requires y != 0 && x <= 0x7FFFFFFFFFFFFFFF && y <= 0x7FFFFFFFFFFFFFFF
+    ensures folded(O_SDIV, T_I64, x, y) == folded(O_UDIV, T_I64, x, y)
+    ensures folded(O_SREM, T_I64, x, y) == folded(O_UREM, T_I64, x, y)
+{}
+
+lemma sdiv_neg1_safe_8(x: u64)
+    requires fits_type(T_I8, x) && x != 0x80
+    ensures folded(O_SDIV, T_I8, x, 0xFF) == folded(O_NEG, T_I8, x, 0)
+    ensures folded(O_SREM, T_I8, x, 0xFF) == 0
+{}
+
+lemma sdiv_neg1_safe_16(x: u64)
+    requires fits_type(T_I16, x) && x != 0x8000
+    ensures folded(O_SDIV, T_I16, x, 0xFFFF) == folded(O_NEG, T_I16, x, 0)
+    ensures folded(O_SREM, T_I16, x, 0xFFFF) == 0
+{}
+
+lemma sdiv_neg1_safe_32(x: u64)
+    requires fits_type(T_I32, x) && x != 0x80000000
+    ensures folded(O_SDIV, T_I32, x, 0xFFFFFFFF) == folded(O_NEG, T_I32, x, 0)
+    ensures folded(O_SREM, T_I32, x, 0xFFFFFFFF) == 0
+{}
+
+lemma sdiv_neg1_safe_64(x: u64)
+    requires fits_type(T_I64, x) && x != 0x8000000000000000
+    ensures folded(O_SDIV, T_I64, x, 0xFFFFFFFFFFFFFFFF) == folded(O_NEG, T_I64, x, 0)
+    ensures folded(O_SREM, T_I64, x, 0xFFFFFFFFFFFFFFFF) == 0
+{}
+
+lemma ashr_sext_nonneg(f: u8, t: u8, x: u64, s: u64)
+    requires fits_type(f, x) && f < t && t <= T_I64 && x <= ones(f) >> 1
+    ensures s >= type_bits(f, 8) as u64 || folded(O_ASHR, f, x, s) == folded(O_LSHR, f, x, s)
+    ensures converted(O_SEXT, f, t, x) == converted(O_ZEXT, f, t, x)
+{
+    if f == T_I8 || f == T_I16 || f == T_I32 {} else {}
+}
+
+// `range_fold`: two-operand disjoint unsigned and signed range comparisons.
+lemma rf_cmp_ranges_u(x: u64, y: u64, lx: u64, hx: u64, ly: u64, hy: u64)
+    requires lx <= x && x <= hx && ly <= y && y <= hy
+    ensures !(hx < ly) || x < y && x <= y && x != y && !(x == y) && !(x > y) && !(x >= y)
+    ensures !(lx > hy) || x > y && x >= y && x != y && !(x == y) && !(x < y) && !(x <= y)
+    ensures !(hx <= ly) || x <= y && !(x > y)
+    ensures !(lx >= hy) || x >= y && !(x < y)
+{}
+
+lemma rf_cmp_ranges_s(x: int, y: int, lx: int, hx: int, ly: int, hy: int)
+    requires lx <= x && x <= hx && ly <= y && y <= hy
+    ensures !(hx < ly) || x < y && x <= y && x != y && !(x == y) && !(x > y) && !(x >= y)
+    ensures !(lx > hy) || x > y && x >= y && x != y && !(x == y) && !(x < y) && !(x <= y)
+    ensures !(hx <= ly) || x <= y && !(x > y)
+    ensures !(lx >= hy) || x >= y && !(x < y)
+{}
+
+// `simplify` and `cancel`: double unary cancellation, `-(x - y) == y - x`, bitwise complement,
+// XOR cancellation, absorption and idempotence.
+lemma unary_and_bitwise_laws(ty: u8, x: u64, y: u64)
+    requires fits_type(ty, x) && fits_type(ty, y)
+    ensures folded(O_NEG, ty, folded(O_NEG, ty, x, 0), 0) == x
+    ensures folded(O_NOT, ty, folded(O_NOT, ty, x, 0), 0) == x
+    ensures folded(O_NEG, ty, folded(O_SUB, ty, x, y), 0) == folded(O_SUB, ty, y, x)
+    ensures folded(O_AND, ty, x, folded(O_NOT, ty, x, 0)) == 0
+    ensures folded(O_OR, ty, x, folded(O_NOT, ty, x, 0)) == ones(ty)
+    ensures folded(O_XOR, ty, x, folded(O_NOT, ty, x, 0)) == ones(ty)
+    ensures folded(O_XOR, ty, folded(O_XOR, ty, x, y), y) == x
+    ensures folded(O_OR, ty, folded(O_AND, ty, x, y), x) == x
+    ensures folded(O_AND, ty, folded(O_OR, ty, x, y), x) == x
+    ensures folded(O_AND, ty, folded(O_AND, ty, x, y), x) == folded(O_AND, ty, x, y)
+    ensures folded(O_OR, ty, folded(O_OR, ty, x, y), x) == folded(O_OR, ty, x, y)
+{}
+
+// `add_pair`: constant reassociation for bitwise `and`, `or`, `xor` and wrapping `mul`.
+lemma reassoc_bit(ty: u8, x: u64, a: u64, b: u64)
+    requires fits_type(ty, x) && fits_type(ty, a) && fits_type(ty, b)
+    ensures folded(O_AND, ty, folded(O_AND, ty, x, a), b) == folded(O_AND, ty, x, folded(O_AND, ty, a, b))
+    ensures folded(O_OR, ty, folded(O_OR, ty, x, a), b) == folded(O_OR, ty, x, folded(O_OR, ty, a, b))
+    ensures folded(O_XOR, ty, folded(O_XOR, ty, x, a), b) == folded(O_XOR, ty, x, folded(O_XOR, ty, a, b))
+{}
+
+lemma reassoc_mul_mod(x: int, a: int, b: int, m: int)
+    requires x >= 0 && a >= 0 && b >= 0 && m >= 1
+    ensures x * a % m * b % m == x * (a * b % m) % m
+{
+    arith::mul_nonneg(x, a);
+    arith::mul_nonneg(a, b);
+    arith::mod_mul(x * a, b, m);
+    arith::mod_mod(x * a, m);
+    arith::mod_mul(x * a % m, b, m);
+    arith::mod_mul(x, a * b, m);
+    arith::mod_mod(a * b, m);
+    arith::mod_mul(x, a * b % m, m);
+    assert x * a * b == x * (a * b) by {};
+}
+
+// `simplify`: `O_SEXT(O_SEXT(x)) == O_SEXT(x)` and `O_SEXT(O_ZEXT(x)) == O_ZEXT(x)`.
+lemma ext_chain_sext_sext_8_16(s: u8, x: u64)
+    requires fits_type(T_I8, x) && (s == T_I32 || s == T_I64)
+    ensures converted(O_SEXT, T_I16, s, converted(O_SEXT, T_I8, T_I16, x)) == converted(O_SEXT, T_I8, s, x)
+{
+    if s == T_I32 {} else {}
+}
+
+lemma ext_chain_sext_sext_hi(g: u8, x: u64)
+    requires fits_type(g, x) && (g == T_I8 || g == T_I16)
+    ensures converted(O_SEXT, T_I32, T_I64, converted(O_SEXT, g, T_I32, x)) == converted(O_SEXT, g, T_I64, x)
+{
+    if g == T_I8 {} else {}
+}
+
+lemma ext_chain_sext_zext(g: u8, f: u8, s: u8, x: u64)
+    requires fits_type(g, x) && g < f && f < s && s <= T_I64
+    ensures converted(O_SEXT, f, s, converted(O_ZEXT, g, f, x)) == converted(O_ZEXT, g, s, x)
+{
+    if g == T_I8 && f == T_I16 && s == T_I32 {} else if g == T_I8 && f == T_I16 && s == T_I64 {} else if g == T_I8 && f == T_I32 && s == T_I64 {} else {}
+}
+
+// `shift_pair`: `(x >>s k) << k == x & (ones << k)` at each integer width.
+lemma ashr_shl_mask_8(x: u64, k: u64)
+    requires fits_type(T_I8, x) && k >= 1 && k < 8
+    ensures folded(O_SHL, T_I8, folded(O_ASHR, T_I8, x, k), k) == folded(O_AND, T_I8, x, 0xFFu64 << k & 0xFF)
+{}
+
+lemma ashr_shl_mask_16(x: u64, k: u64)
+    requires fits_type(T_I16, x) && k >= 1 && k < 16
+    ensures folded(O_SHL, T_I16, folded(O_ASHR, T_I16, x, k), k) == folded(O_AND, T_I16, x, 0xFFFFu64 << k & 0xFFFF)
+{}
+
+lemma ashr_shl_mask_32(x: u64, k: u64)
+    requires fits_type(T_I32, x) && k >= 1 && k < 32
+    ensures folded(O_SHL, T_I32, folded(O_ASHR, T_I32, x, k), k) == folded(
+        O_AND,
+        T_I32,
+        x,
+        0xFFFFFFFFu64 << k & 0xFFFFFFFF,
+    )
+{}
+
+lemma ashr_shl_word64(s: i64, k: u64)
+    requires k >= 1 && k < 64
+    ensures (s >> k as i64) as u64 << k == (s as u64 & ~0u64 << k)
+{}
+
+lemma ashr_shl_mask_64(x: u64, k: u64)
+    requires fits_type(T_I64, x) && k >= 1 && k < 64
+    ensures folded(O_SHL, T_I64, folded(O_ASHR, T_I64, x, k), k) == folded(O_AND, T_I64, x, ~0u64 << k)
+{
+    let sh = (x as i64 >> k as i64) as u64;
+    assert folded(O_ASHR, T_I64, x, k) == sh by {};
+    assert folded(O_SHL, T_I64, sh, k) == sh << k by {};
+    assert folded(O_AND, T_I64, x, ~0u64 << k) == (x & ~0u64 << k) by {};
+    assert (x as i64) as u64 == x by {};
+    ashr_shl_word64(x as i64, k);
+}
+
+// `simplify`: impossible bitmask equalities and equality cancellation across `not`/`neg`.
+lemma icmp_mask_and_unary(ty: u8, x: u64, y: u64, m: u64, k: u64)
+    requires fits_type(ty, x) && fits_type(ty, y) && fits_type(ty, m) && fits_type(ty, k)
+    ensures (k & ~m & ones(ty)) == 0 || folded(O_AND, ty, x, m) != k
+    ensures (k & m) == m || folded(O_OR, ty, x, m) != k
+    ensures folded(O_NOT, ty, x, 0) == folded(O_NOT, ty, y, 0) == (x == y)
+    ensures folded(O_NEG, ty, x, 0) == folded(O_NEG, ty, y, 0) == (x == y)
+{}
+
+spec fn w128_lo(op: u8, xl: u64, xh: u64, yl: u64, yh: u64) u64 {
+    let (_, l, _) = le::int128_fold(op, xl, xh, yl, yh);
+    return l;
+}
+
+spec fn w128_hi(op: u8, xl: u64, xh: u64, yl: u64, yh: u64) u64 {
+    let (_, _, h) = le::int128_fold(op, xl, xh, yl, yh);
+    return h;
+}
+
+// `simplify_wide` on 128-bit integers: algebraic identities and negation simplifications against `le::int128_fold`.
+lemma wide_identities_holds(xl: u64, xh: u64, yl: u64, yh: u64)
+    ensures w128_lo(O_MUL, xl, xh, 0, 0) == 0 && w128_hi(O_MUL, xl, xh, 0, 0) == 0
+    ensures w128_lo(O_AND, xl, xh, 0, 0) == 0 && w128_hi(O_AND, xl, xh, 0, 0) == 0
+    ensures w128_lo(O_AND, xl, xh, ~0u64, ~0u64) == xl && w128_hi(O_AND, xl, xh, ~0u64, ~0u64) == xh
+    ensures w128_lo(O_OR, xl, xh, ~0u64, ~0u64) == ~0u64 && w128_hi(O_OR, xl, xh, ~0u64, ~0u64) == ~0u64
+    ensures w128_lo(O_SUB, xl, xh, xl, xh) == 0 && w128_hi(O_SUB, xl, xh, xl, xh) == 0
+    ensures w128_lo(O_XOR, xl, xh, xl, xh) == 0 && w128_hi(O_XOR, xl, xh, xl, xh) == 0
+    ensures w128_lo(O_AND, xl, xh, xl, xh) == xl && w128_hi(O_AND, xl, xh, xl, xh) == xh
+    ensures w128_lo(O_OR, xl, xh, xl, xh) == xl && w128_hi(O_OR, xl, xh, xl, xh) == xh
+    ensures w128_lo(O_NEG, w128_lo(O_NEG, xl, xh, 0, 0), w128_hi(O_NEG, xl, xh, 0, 0), 0, 0) == xl
+    ensures w128_hi(O_NEG, w128_lo(O_NEG, xl, xh, 0, 0), w128_hi(O_NEG, xl, xh, 0, 0), 0, 0) == xh
+    ensures w128_lo(O_NOT, w128_lo(O_NOT, xl, xh, 0, 0), w128_hi(O_NOT, xl, xh, 0, 0), 0, 0) == xl
+    ensures w128_hi(O_NOT, w128_lo(O_NOT, xl, xh, 0, 0), w128_hi(O_NOT, xl, xh, 0, 0), 0, 0) == xh
+    ensures w128_lo(O_ADD, xl, xh, w128_lo(O_NEG, yl, yh, 0, 0), w128_hi(O_NEG, yl, yh, 0, 0)) == w128_lo(
+        O_SUB,
+        xl,
+        xh,
+        yl,
+        yh,
+    )
+    ensures w128_hi(O_ADD, xl, xh, w128_lo(O_NEG, yl, yh, 0, 0), w128_hi(O_NEG, yl, yh, 0, 0)) == w128_hi(
+        O_SUB,
+        xl,
+        xh,
+        yl,
+        yh,
+    )
+    ensures w128_lo(O_SUB, xl, xh, w128_lo(O_NEG, yl, yh, 0, 0), w128_hi(O_NEG, yl, yh, 0, 0)) == w128_lo(
+        O_ADD,
+        xl,
+        xh,
+        yl,
+        yh,
+    )
+    ensures w128_hi(O_SUB, xl, xh, w128_lo(O_NEG, yl, yh, 0, 0), w128_hi(O_NEG, yl, yh, 0, 0)) == w128_hi(
+        O_ADD,
+        xl,
+        xh,
+        yl,
+        yh,
+    )
+{}
+
+lemma wide_mul_neg1_holds(xl: u64, xh: u64)
+    ensures w128_lo(O_MUL, xl, xh, ~0u64, ~0u64) == w128_lo(O_NEG, xl, xh, 0, 0)
+    ensures w128_hi(O_MUL, xl, xh, ~0u64, ~0u64) == w128_hi(O_NEG, xl, xh, 0, 0)
+{
+    le::mul64_holds(xl, ~0u64);
+    let ph = le::mul_high(false, xl, ~0u64, 64);
+    assert xl.wrapping_mul(~0u64) == 0u64.wrapping_sub(xl) by {};
+    assert xh.wrapping_mul(~0u64) == 0u64.wrapping_sub(xh) by {};
+    if xl == 0 {
+        assert ph == 0u64 by {};
+        assert ph.wrapping_add(0u64.wrapping_sub(xl)).wrapping_add(0u64.wrapping_sub(xh)) == (~xh).wrapping_add(1) by {};
+    } else {
+        assert ph == xl - 1 by {};
+        assert ph.wrapping_add(0u64.wrapping_sub(xl)) == ~0u64 by {};
+        assert (~0u64).wrapping_add(0u64.wrapping_sub(xh)) == ~xh by {};
+    }
+}
+
+lemma u128_shl1_mod(y: u128)
+    ensures (y << 1usize) as int == y as int * 2 % 340282366920938463463374607431768211456
+{
+    let m128: int = 340282366920938463463374607431768211456;
+    if y < 170141183460469231731687303715884105728u128 {
+        assert (y << 1usize) as int == y as int * 2 by {};
+        arith::mod_unique(y as int * 2, 0, y as int * 2, m128);
+    } else {
+        assert (y << 1usize) as int == y as int * 2 - m128 by {};
+        arith::mod_unique(y as int * 2, 1, y as int * 2 - m128, m128);
+    }
+}
+
+lemma wide_mul_pow2_holds(x: u128, k: usize)
+    requires k < 128
+    decreases k
+    ensures x as int * arith::pow2(k as nat) % 340282366920938463463374607431768211456 == (x << k) as int
+{
+    let m128: int = 340282366920938463463374607431768211456;
+    if k == 0 {
+        assert arith::pow2(0) == 1 by {};
+    } else {
+        wide_mul_pow2_holds(x, k - 1);
+        let y = x << k - 1;
+        assert y << 1usize == x << k by {};
+        u128_shl1_mod(y);
+        let p = arith::pow2((k - 1) as nat);
+        assert arith::pow2(k as nat) == 2 * p by {};
+        arith::mod_mul(x as int * p, 2, m128);
+        assert x as int * p * 2 == x as int * (2 * p) by {};
+    }
+}
+
+lemma wide_mask_step(x: u128, k: usize)
+    requires k >= 1 && k < 128
+    ensures (x & (1u128 << k) - 1) as int == (x & (1u128 << k - 1) - 1) as int + if (x >> k - 1 & 1u128) == 0 {
+        0u128
+    } else {
+        1u128 << k - 1
+    } as int
+{
+    let lo = x & (1u128 << k - 1) - 1;
+    let hi = x >> k - 1 & 1u128;
+    if hi == 0 {
+        assert (x & (1u128 << k) - 1) == lo by {};
+    } else {
+        assert (x & (1u128 << k) - 1) == (lo | 1u128 << k - 1) && (lo & 1u128 << k - 1) == 0 by {};
+        assert (lo | 1u128 << k - 1) as int == lo as int + (1u128 << k - 1) as int by {};
+    }
+}
+
+lemma wide_divrem_pow2_holds(x: u128, k: usize)
+    requires k < 128
+    decreases k
+    ensures x as int / arith::pow2(k as nat) == (x >> k) as int
+    ensures x as int % arith::pow2(k as nat) == (x & (1u128 << k) - 1) as int
+{
+    if k == 0 {
+        assert arith::pow2(0) == 1 by {};
+    } else {
+        wide_divrem_pow2_holds(x, k - 1);
+        let p = arith::pow2((k - 1) as nat);
+        assert arith::pow2(k as nat) == 2 * p by {};
+        arith::div_mod(x as int, p);
+        let qd = (x >> k - 1) as int;
+        let rd = (x & (1u128 << k - 1) - 1) as int;
+        arith::div_mod(qd, 2);
+        let q2 = qd / 2;
+        let bit = qd % 2;
+        arith::mul_eq(p, qd, 2 * q2 + bit);
+        assert x as int == q2 * (2 * p) + bit * p + rd by {};
+        assert 0 <= bit * p + rd && bit * p + rd < 2 * p by {};
+        arith::mod_unique(x as int, q2, bit * p + rd, 2 * p);
+        assert x >> k - 1 >> 1usize == x >> k by {};
+        assert q2 == (x >> k) as int by {};
+        shl128_pow2(k - 1);
+        wide_mask_step(x, k);
+        assert (x >> k - 1 & 1u128) as int == bit by {};
+    }
+}
+
+lemma wide_div_one_holds(x: u128, s: i128)
+    ensures x / 1u128 == x && x % 1u128 == 0
+    ensures s / 1i128 == s && s % 1i128 == 0
+{}
+
+// Strict IEEE-754 float identities, `O_FCMP` laws, and `fast_math` subtraction by ±0.0.
+lemma float_extra_holds(v: f64, u: f32, w: f64)
+    ensures (--v).to_bits() == v.to_bits() && (--u).to_bits() == u.to_bits()
+    ensures v != v || (v - 0.0).to_bits() == v.to_bits()
+    ensures u != u || (u - 0.0f32).to_bits() == u.to_bits()
+    ensures v != v || v - 0.0 == v && v - f64::from_bits(0x8000000000000000) == v
+    ensures u != u || u - 0.0f32 == u && u - f32::from_bits(0x80000000) == u
+    ensures !(v > f64::from_bits(0x7FF0000000000000)) && !(v < f64::from_bits(0xFFF0000000000000))
+    ensures !(u > f32::from_bits(0x7F800000)) && !(u < f32::from_bits(0xFF800000))
+    ensures -v < -w == w < v && -v <= -w == w <= v && -v == -w == (w == v)
+{}
+
+// Proved `ARITH_NUW` / `ARITH_NSW` monotonic comparisons and signed range preservation (`opt::fold`, `srange`).
+lemma nuw_nsw_arith_holds(xu: u64, yu: u64, xs: i64, k: i64, lo: i64, hi: i64)
+    requires xu as int + yu as int <= u64::MAX as int
+    requires lo <= xs && xs <= hi
+    requires lo as int + k as int >= i64::MIN as int && hi as int + k as int <= i64::MAX as int
+    ensures xu.wrapping_add(yu) >= xu && xu.wrapping_add(yu) >= yu
+    ensures k < 0 || xs.wrapping_add(k) >= xs
+    ensures k <= 0 || xs.wrapping_add(k) > xs
+    ensures lo + k <= xs + k && xs + k <= hi + k
+{}
+
+// Proved `DIV_EXACT` / `ARITH_NUW` / `ARITH_NSW` cancellation identities (`opt::fold`).
+lemma exact_div_identities(x: int, q: int, c: int)
+    requires c > 0 && x >= 0 && x % c == 0
+    requires q >= 0
+    ensures x / c * c == x
+    ensures q * c / c == q && q * c % c == 0
+{
+    arith::div_mod(x, c);
+    arith::mod_unique(q * c, q, 0, c);
+}
+
+// Signed exact division by `2^k` matches arithmetic right shift `ashr` (`opt::strength`):
+// any in-range exact multiple `xs = q << k` recovers `q` under `>> k` and has zero low `k` bits.
+lemma exact_sdiv_pow2_ashr(q: i64, k: i64)
+    requires 1 <= k && k < 63
+    requires q >= i64::MIN >> k && q <= i64::MAX >> k
+    decreases k
+    ensures q << k >> k == q
+    ensures ((q << k) as u64 & (1u64 << k as u64) - 1) == 0
+{
+    if k > 1 {
+        assert q >= i64::MIN >> 1 && q <= i64::MAX >> 1 by {};
+        let p = q << 1;
+        assert p >> 1 == q by {};
+        assert p >= i64::MIN >> k - 1 && p <= i64::MAX >> k - 1 by {};
+        exact_sdiv_pow2_ashr(p, k - 1);
+        assert p << k - 1 == q << k by {};
+        assert q << k >> k == p << k - 1 >> k - 1 >> 1 by {};
+    }
+}
+
+// Proved non-NaN and no-`-0.0` float identities (`AF_NONNAN | AF_NO_NEG0`): `x + 0.0 == x` bitwise and
+// IEEE-754 min/max commutativity without `vzr` signed-zero replay.
+lemma float_no_neg0_identities(x: f64, y: f64, u: f32, v: f32)
+    requires x == x && x.to_bits() != 0x8000000000000000
+    requires y == y && y.to_bits() != 0x8000000000000000
+    requires u == u && u.to_bits() != 0x80000000
+    requires v == v && v.to_bits() != 0x80000000
+    ensures (x + 0.0).to_bits() == x.to_bits() && (0.0 + x).to_bits() == x.to_bits()
+    ensures (u + 0.0f32).to_bits() == u.to_bits() && (0.0f32 + u).to_bits() == u.to_bits()
+    ensures if x < y {
+        x
+    } else {
+        y
+    }.to_bits() == if y < x {
+        y
+    } else {
+        x
+    }.to_bits()
+    ensures if x > y {
+        x
+    } else {
+        y
+    }.to_bits() == if y > x {
+        y
+    } else {
+        x
+    }.to_bits()
+    ensures if u < v {
+        u
+    } else {
+        v
+    }.to_bits() == if v < u {
+        v
+    } else {
+        u
+    }.to_bits()
+    ensures if u > v {
+        u
+    } else {
+        v
+    }.to_bits() == if v > u {
+        v
+    } else {
+        u
+    }.to_bits()
+{}
+
+// Proved known-zero bit folding (`KZERO_*`) and aligned pointer offset preservation (`ALIGN_KEY`).
+lemma known_zero_and_fold(x: u64, kz: u64, m: u64, align: u64, off: u64)
+    requires (x & kz) == 0 && (kz & m) == m
+    requires align >= 2 && (align & align - 1) == 0 && (x & align - 1) == 0 && (off & align - 1) == 0
+    ensures (x & m) == 0
+    ensures (x.wrapping_add(off) & align - 1) == 0
+{}
+
 // Whether body `b` has a run of stores of 0 `Opt::zero_fills` makes one fill, `w`, `z` and `out` scratch.
 fn has_zero_fill(
     pk: &Package,

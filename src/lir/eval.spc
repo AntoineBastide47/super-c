@@ -2157,11 +2157,11 @@ pub(package) const fn overflows(op: u8, ty: u8, ptr: u32, signed: bool, x: u64, 
             return ov64(op, true, x, y);
         }
         let r = if op == O_ADDO {
-            a + c
+            a.wrapping_add(c)
         } else if op == O_SUBO {
-            a - c
+            a.wrapping_sub(c)
         } else {
-            a * c
+            a.wrapping_mul(c)
         };
         return r != sign_extend(r as u64, bits);
     }
@@ -2172,9 +2172,9 @@ pub(package) const fn overflows(op: u8, ty: u8, ptr: u32, signed: bool, x: u64, 
         return y > x;
     }
     let r = if op == O_ADDO {
-        x + y
+        x.wrapping_add(y)
     } else {
-        x * y
+        x.wrapping_mul(y)
     };
     return r != trunc_bits(r, bits);
 }
@@ -2182,19 +2182,24 @@ pub(package) const fn overflows(op: u8, ty: u8, ptr: u32, signed: bool, x: u64, 
 // Whether 64-bit `op` of `x` and `y` overflows.
 const fn ov64(op: u8, signed: bool, x: u64, y: u64) bool {
     if signed {
-        let a = x as i64;
-        let c = y as i64;
-        return switch op {
-            ir::O_ADDO => a.overflowing_add(c).1,
-            ir::O_SUBO => a.overflowing_sub(c).1,
-            _ => a.overflowing_mul(c).1,
+        let a = (x as i64) as i128;
+        let c = (y as i64) as i128;
+        let r = switch op {
+            ir::O_ADDO => a + c,
+            ir::O_SUBO => a - c,
+            _ => a * c,
         };
+        return r < i64::MIN || r > i64::MAX;
     }
-    return switch op {
-        ir::O_ADDO => x.overflowing_add(y).1,
-        ir::O_SUBO => x.overflowing_sub(y).1,
-        _ => x.overflowing_mul(y).1,
+    if op == O_SUBO {
+        return x < y;
+    }
+    let r = if op == O_ADDO {
+        x as u128 + y
+    } else {
+        x as u128 * y
     };
+    return r > u64::MAX;
 }
 
 pub(package) const fn icmp(c: u16, ty: u8, ptr: u32, x: u64, y: u64) bool {
@@ -4104,3 +4109,220 @@ lemma sdiv128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
     sdiv_words(xl, xh, yl, yh);
     sdiv_value(xl, xh, yl, yh, d.ql, d.qh, d.rl, d.rh);
 }
+
+// ---- Binary16, checked overflow, mul_high, fcmp and int_fold proved ----
+
+// Every binary16 encoding round-trips through `half_to_f32_bits` and `f32_bits_to_half` when not NaN,
+// preserves its sign bit, ±0 and ±inf, and quiets every NaN.
+@prove_exhaustive
+lemma half_roundtrip_holds(h: u16)
+    ensures half_to_f32_bits(h) >> 31 == h as u32 >> 15
+    ensures (h & 0x7FFF) > 0x7C00 || f32_bits_to_half(half_to_f32_bits(h)) == h
+    ensures (h & 0x7FFF) <= 0x7C00 || (half_to_f32_bits(h) & 0x7FC00000) == 0x7FC00000 && (f32_bits_to_half(
+        half_to_f32_bits(h),
+    ) & 0x7E00) == 0x7E00
+{}
+
+// `ov64` equals exact out-of-range checks in unbounded `int` for signed and unsigned 64-bit ops.
+lemma ov64_holds(x: u64, y: u64)
+    ensures ov64(O_ADDO, false, x, y) == x as int + y as int > u64::MAX as int
+    ensures ov64(O_SUBO, false, x, y) == x as int < y as int
+    ensures ov64(O_MULO, false, x, y) == x as int * y as int > u64::MAX as int
+    ensures ov64(O_ADDO, true, x, y) == ((x as i64) as int + (y as i64) as int < i64::MIN as int || (x as i64) as int + (y as i64) as int > i64::MAX as int)
+    ensures ov64(O_SUBO, true, x, y) == ((x as i64) as int - (y as i64) as int < i64::MIN as int || (x as i64) as int - (y as i64) as int > i64::MAX as int)
+    ensures ov64(O_MULO, true, x, y) == ((x as i64) as int * (y as i64) as int < i64::MIN as int || (x as i64) as int * (y as i64) as int > i64::MAX as int)
+{}
+
+// `overflows` on unsigned `O_ADDO`, `O_SUBO`, `O_MULO` at each integer width against exact `int`.
+lemma overflows_u_8(x: u64, y: u64)
+    requires x <= 0xFF && y <= 0xFF
+    ensures overflows(O_ADDO, T_I8, 8, false, x, y) == x as int + y as int > 0xFF
+    ensures overflows(O_SUBO, T_I8, 8, false, x, y) == x < y
+    ensures overflows(O_MULO, T_I8, 8, false, x, y) == x as int * y as int > 0xFF
+{}
+
+lemma overflows_u_16(x: u64, y: u64)
+    requires x <= 0xFFFF && y <= 0xFFFF
+    ensures overflows(O_ADDO, T_I16, 8, false, x, y) == x as int + y as int > 0xFFFF
+    ensures overflows(O_SUBO, T_I16, 8, false, x, y) == x < y
+    ensures overflows(O_MULO, T_I16, 8, false, x, y) == x as int * y as int > 0xFFFF
+{}
+
+lemma overflows_u_32(x: u64, y: u64)
+    requires x <= 0xFFFFFFFF && y <= 0xFFFFFFFF
+    ensures overflows(O_ADDO, T_I32, 8, false, x, y) == x as int + y as int > 0xFFFFFFFF
+    ensures overflows(O_SUBO, T_I32, 8, false, x, y) == x < y
+    ensures overflows(O_MULO, T_I32, 8, false, x, y) == x as int * y as int > 0xFFFFFFFF
+{}
+
+lemma overflows_u_64(x: u64, y: u64)
+    ensures overflows(O_ADDO, T_I64, 8, false, x, y) == x as int + y as int > u64::MAX as int
+    ensures overflows(O_SUBO, T_I64, 8, false, x, y) == x < y
+    ensures overflows(O_MULO, T_I64, 8, false, x, y) == x as int * y as int > u64::MAX as int
+{
+    ov64_holds(x, y);
+}
+
+// `sign_extend(r, bits) != r` iff `r` lies outside the signed `bits`-bit range.
+lemma sign_extend_range(r: i64, bits: u32, lo: i64, hi: i64)
+    requires bits == 8 && lo == -128 && hi == 127 || bits == 16 && lo == -32768 && hi == 32767 || bits == 32 && lo == -2147483648 && hi == 2147483647
+    ensures r != sign_extend(r as u64, bits) == (r < lo || r > hi)
+{
+    if bits == 8 {} else if bits == 16 {} else {}
+}
+
+// Signed `i64` arithmetic on 32-bit values never wraps.
+lemma i64_arith_exact(a: i64, c: i64)
+    requires a >= -2147483648 && a <= 2147483647 && c >= -2147483648 && c <= 2147483647
+    ensures a.wrapping_add(c) as int == a as int + c as int
+    ensures a.wrapping_sub(c) as int == a as int - c as int
+    ensures a.wrapping_mul(c) as int == a as int * c as int
+{}
+
+// `overflows` on signed `O_ADDO`, `O_SUBO`, `O_MULO` at each integer width against exact `int`.
+lemma overflows_s_8(x: u64, y: u64)
+    requires x <= 0xFF && y <= 0xFF
+    ensures overflows(O_ADDO, T_I8, 8, true, x, y) == (sign_extend(x, 8) as int + sign_extend(y, 8) as int < -128 || sign_extend(
+        x,
+        8,
+    ) as int + sign_extend(y, 8) as int > 127)
+    ensures overflows(O_SUBO, T_I8, 8, true, x, y) == (sign_extend(x, 8) as int - sign_extend(y, 8) as int < -128 || sign_extend(
+        x,
+        8,
+    ) as int - sign_extend(y, 8) as int > 127)
+    ensures overflows(O_MULO, T_I8, 8, true, x, y) == (sign_extend(x, 8) as int * sign_extend(y, 8) as int < -128 || sign_extend(
+        x,
+        8,
+    ) as int * sign_extend(y, 8) as int > 127)
+{
+    let a = sign_extend(x, 8);
+    let c = sign_extend(y, 8);
+    i64_arith_exact(a, c);
+    sign_extend_range(a.wrapping_add(c), 8, -128, 127);
+    sign_extend_range(a.wrapping_sub(c), 8, -128, 127);
+    sign_extend_range(a.wrapping_mul(c), 8, -128, 127);
+}
+
+lemma overflows_s_16(x: u64, y: u64)
+    requires x <= 0xFFFF && y <= 0xFFFF
+    ensures overflows(O_ADDO, T_I16, 8, true, x, y) == (sign_extend(x, 16) as int + sign_extend(y, 16) as int < -32768 || sign_extend(
+        x,
+        16,
+    ) as int + sign_extend(y, 16) as int > 32767)
+    ensures overflows(O_SUBO, T_I16, 8, true, x, y) == (sign_extend(x, 16) as int - sign_extend(y, 16) as int < -32768 || sign_extend(
+        x,
+        16,
+    ) as int - sign_extend(y, 16) as int > 32767)
+    ensures overflows(O_MULO, T_I16, 8, true, x, y) == (sign_extend(x, 16) as int * sign_extend(y, 16) as int < -32768 || sign_extend(
+        x,
+        16,
+    ) as int * sign_extend(y, 16) as int > 32767)
+{
+    let a = sign_extend(x, 16);
+    let c = sign_extend(y, 16);
+    i64_arith_exact(a, c);
+    sign_extend_range(a.wrapping_add(c), 16, -32768, 32767);
+    sign_extend_range(a.wrapping_sub(c), 16, -32768, 32767);
+    sign_extend_range(a.wrapping_mul(c), 16, -32768, 32767);
+}
+
+lemma overflows_s_32(x: u64, y: u64)
+    requires x <= 0xFFFFFFFF && y <= 0xFFFFFFFF
+    ensures overflows(O_ADDO, T_I32, 8, true, x, y) == (sign_extend(x, 32) as int + sign_extend(y, 32) as int < -2147483648 || sign_extend(
+        x,
+        32,
+    ) as int + sign_extend(y, 32) as int > 2147483647)
+    ensures overflows(O_SUBO, T_I32, 8, true, x, y) == (sign_extend(x, 32) as int - sign_extend(y, 32) as int < -2147483648 || sign_extend(
+        x,
+        32,
+    ) as int - sign_extend(y, 32) as int > 2147483647)
+    ensures overflows(O_MULO, T_I32, 8, true, x, y) == (sign_extend(x, 32) as int * sign_extend(y, 32) as int < -2147483648 || sign_extend(
+        x,
+        32,
+    ) as int * sign_extend(y, 32) as int > 2147483647)
+{
+    let a = sign_extend(x, 32);
+    let c = sign_extend(y, 32);
+    i64_arith_exact(a, c);
+    sign_extend_range(a.wrapping_add(c), 32, -2147483648, 2147483647);
+    sign_extend_range(a.wrapping_sub(c), 32, -2147483648, 2147483647);
+    sign_extend_range(a.wrapping_mul(c), 32, -2147483648, 2147483647);
+}
+
+lemma overflows_s_64(x: u64, y: u64)
+    ensures overflows(O_ADDO, T_I64, 8, true, x, y) == ((x as i64) as int + (y as i64) as int < i64::MIN as int || (x as i64) as int + (y as i64) as int > i64::MAX as int)
+    ensures overflows(O_SUBO, T_I64, 8, true, x, y) == ((x as i64) as int - (y as i64) as int < i64::MIN as int || (x as i64) as int - (y as i64) as int > i64::MAX as int)
+    ensures overflows(O_MULO, T_I64, 8, true, x, y) == ((x as i64) as int * (y as i64) as int < i64::MIN as int || (x as i64) as int * (y as i64) as int > i64::MAX as int)
+{
+    ov64_holds(x, y);
+}
+
+// `mul_high` unsigned equals floor((x * y) / 2^bits) for 8, 16, 32 and 64 bits.
+lemma mul_high_u_8(x: u64, y: u64)
+    requires x <= 0xFF && y <= 0xFF
+    ensures mul_high(false, x, y, 8) as int == x as int * y as int / 256
+{}
+
+lemma mul_high_u_16(x: u64, y: u64)
+    requires x <= 0xFFFF && y <= 0xFFFF
+    ensures mul_high(false, x, y, 16) as int == x as int * y as int / 65536
+{}
+
+lemma mul_high_u_32(x: u64, y: u64)
+    requires x <= 0xFFFFFFFF && y <= 0xFFFFFFFF
+    ensures mul_high(false, x, y, 32) as int == x as int * y as int / 4294967296
+{}
+
+lemma mul_high_u_64(x: u64, y: u64)
+    ensures mul_high(false, x, y, 64) as int == x as int * y as int / 18446744073709551616
+{
+    mul64_holds(x, y);
+    mul64_value(x, y);
+}
+
+// `fcmp` IEEE-754 laws: NaN ordering, negation duality, and symmetry.
+lemma fcmp_laws(x: f64, y: f64)
+    ensures !(x != x || y != y) || !fcmp(C_OEQ, x, y) && !fcmp(C_ONE, x, y) && !fcmp(C_OLT, x, y) && !fcmp(C_OLE, x, y) && !fcmp(
+        C_OGT,
+        x,
+        y,
+    ) && !fcmp(C_OGE, x, y) && fcmp(C_UNO, x, y) && fcmp(C_UEQ, x, y) && fcmp(C_UNE, x, y)
+    ensures fcmp(C_OEQ, x, y) == !fcmp(C_UNE, x, y)
+    ensures fcmp(C_ONE, x, y) == !fcmp(C_UEQ, x, y)
+    ensures fcmp(C_OEQ, x, y) == fcmp(C_OEQ, y, x) && fcmp(C_ONE, x, y) == fcmp(C_ONE, y, x)
+    ensures fcmp(C_OLT, x, y) == fcmp(C_OGT, y, x) && fcmp(C_OLE, x, y) == fcmp(C_OGE, y, x)
+    ensures !fcmp(C_OLT, x, x) && !fcmp(C_OGT, x, x) && !fcmp(C_ONE, x, x) && fcmp(C_UEQ, x, x)
+    ensures fcmp(C_OLT, -x, -y) == fcmp(C_OGT, x, y) && fcmp(C_OLE, -x, -y) == fcmp(C_OGE, x, y)
+    ensures fcmp(C_OEQ, -x, -y) == fcmp(C_OEQ, x, y) && fcmp(C_UNE, -x, -y) == fcmp(C_UNE, x, y)
+{}
+
+spec fn fold_trap(op: u8, ty: u8, x: u64, y: u64) u8 {
+    let mut r: u64 = 0;
+    return int_fold(op, ty, 8, x, y, &mut r);
+}
+
+spec fn fold_val(op: u8, ty: u8, x: u64, y: u64) u64 {
+    let mut r: u64 = 0;
+    let _ = int_fold(op, ty, 8, x, y, &mut r);
+    return r;
+}
+
+// `int_fold` trap conditions and division-remainder identity.
+lemma int_fold_laws(ty: u8, x: u64, y: u64)
+    requires ty >= T_I8 && ty <= T_I64
+    requires x == trunc_bits(x, type_bits(ty, 8)) && y == trunc_bits(y, type_bits(ty, 8))
+    ensures fold_trap(O_UDIV, ty, x, 0) == FOLD_DIV_ZERO && fold_trap(O_SDIV, ty, x, 0) == FOLD_DIV_ZERO
+    ensures fold_trap(O_UREM, ty, x, 0) == FOLD_DIV_ZERO && fold_trap(O_SREM, ty, x, 0) == FOLD_DIV_ZERO
+    ensures y < type_bits(ty, 8) as u64 || fold_trap(O_SHL, ty, x, y) == FOLD_SHIFT && fold_trap(O_LSHR, ty, x, y) == FOLD_SHIFT && fold_trap(
+        O_ASHR,
+        ty,
+        x,
+        y,
+    ) == FOLD_SHIFT
+    ensures y == 0 || fold_trap(O_UDIV, ty, x, y) == FOLD_OK && fold_trap(O_UREM, ty, x, y) == FOLD_OK && fold_val(
+        O_UDIV,
+        ty,
+        x,
+        y,
+    ) as int * y as int + fold_val(O_UREM, ty, x, y) as int == x as int && fold_val(O_UREM, ty, x, y) < y
+{}

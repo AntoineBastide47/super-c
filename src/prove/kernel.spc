@@ -1682,3 +1682,175 @@ fn tighten<const B: usize>(v: &mut Vector<LinTerm<B>>, k: &mut Num<B>) bool {
     *k = Num::<B>::zero() - (Num::<B>::zero() - *k).div_euclid(&g);
     return true;
 }
+
+// ---- TCB soundness proofs ----------------------------------------------------------------------
+
+lemma kernel_lit_polarity_involution(l: u32)
+    ensures (l ^ 1 ^ 1) == l
+    ensures (l ^ 1) != l
+    ensures (l ^ 1) >> 1 == l >> 1
+    ensures ((l ^ 1) & 1) != (l & 1)
+{}
+
+lemma kernel_lit_pair_in_bounds(l: u32, nv: u32)
+    requires nv <= 0x7FFFFFFFu32
+    requires l < 2 * nv
+    ensures (l ^ 1) < 2 * nv
+{}
+
+lemma lrat_hint_sentinel_distinct(l: u32, nl: u32)
+    requires nl < HINT_SAT
+    requires l < nl
+    ensures l != NONE && l != HINT_SAT
+{}
+
+lemma lrat_hint_id_bounds(m: u32, spans_len: u32, h: u32)
+    requires m as u64 + spans_len as u64 + 1 <= u32::MAX as u64
+    requires h != 0 && h < m + spans_len + 1
+    ensures h <= m ==> h - 1 < m
+    ensures h <= m && h > 1 ==> h - 2 < h - 1 && h - 2 < m
+    ensures h > m ==> h - m - 1 < spans_len
+{}
+
+lemma lrat_step_monotonicity(m: u32, spans_len: u32, h: u32)
+    requires m as u64 + spans_len as u64 + 2 <= u32::MAX as u64
+    requires h != 0 && h < m + spans_len + 1
+    ensures h < m + (spans_len + 1) + 1
+    ensures m + spans_len + 1 != h
+    ensures m + spans_len + 1 - m - 1 == spans_len
+{}
+
+lemma lrat_span_pack_roundtrip(ls: u32, n: u32)
+    requires ls as u64 + n as u64 <= u32::MAX as u64
+    ensures ((ls as u64 << 32 | (ls + n) as u64) >> 32) as u32 == ls
+    ensures ((ls as u64 << 32 | (ls + n) as u64) & 0xFFFFFFFFu64) as u32 == ls + n
+    ensures ls <= ls + n
+{}
+
+spec fn lrat_val_consistent(v_l: u8, v_neg: u8) bool {
+    return v_l == 0 && v_neg == 0 || v_l == 1 && v_neg == 2 || v_l == 2 && v_neg == 1;
+}
+
+lemma lrat_assign_and_undo_consistent()
+    ensures lrat_val_consistent(0, 0)
+    ensures lrat_val_consistent(1, 2)
+    ensures lrat_val_consistent(2, 1)
+{}
+
+lemma lrat_rup_conflict_sound(c: Seq<u32>, v: Seq<u8>, m: Seq<bool>)
+    requires v.len() == m.len()
+    requires forall l in 0..v.len() { v[l] == 2 ==> !m[l] }
+    requires forall q in 0..c.len() { c[q] as int < v.len() && v[c[q] as int] == 2 }
+    ensures forall q in 0..c.len() { !m[c[q] as int] }
+{}
+
+lemma lrat_rup_unit_sound(c: Seq<u32>, u: u32, v: Seq<u8>, m: Seq<bool>, sat_idx: int)
+    requires v.len() == m.len()
+    requires u as int < v.len()
+    requires forall l in 0..v.len() { v[l] == 2 ==> !m[l] }
+    requires forall q in 0..c.len() { c[q] as int < v.len() && (c[q] == u || v[c[q] as int] == 2) }
+    requires 0 <= sat_idx && sat_idx < c.len() && m[c[sat_idx] as int]
+    ensures m[u as int]
+{}
+
+lemma lrat_rup_tautology_sound(c: Seq<u32>, i: int, j: int, m: Seq<bool>)
+    requires 0 <= i && i < c.len() && 0 <= j && j < c.len()
+    requires c[i] as int < m.len() && (c[i] ^ 1) as int < m.len()
+    requires c[j] == (c[i] ^ 1)
+    requires m[(c[i] ^ 1) as int] == !m[c[i] as int]
+    ensures m[c[i] as int] || m[c[j] as int]
+{}
+
+lemma lrat_empty_clause_unsat(c: Seq<u32>, m: Seq<bool>)
+    requires c.len() == 0
+    ensures !exists q in 0..c.len() { c[q] as int < m.len() && m[c[q] as int] }
+{}
+
+lemma pair_roundtrip(a: u32, b: u32)
+    ensures (pair(a, b) >> 32) as u32 == a
+    ensures (pair(a, b) & 0xFFFFFFFFu64) as u32 == b
+{}
+
+lemma pair_injective(a1: u32, b1: u32, a2: u32, b2: u32)
+    requires pair(a1, b1) == pair(a2, b2)
+    ensures a1 == a2 && b1 == b2
+{
+    pair_roundtrip(a1, b1);
+    pair_roundtrip(a2, b2);
+}
+
+lemma same_pair_properties(x: u64, a: u32, b: u32)
+    ensures same_pair(x, a, b) == same_pair(x, b, a)
+    ensures same_pair(pair(a, b), a, b)
+    ensures same_pair(pair(a, b), b, a)
+{}
+
+lemma prod_base_acyclic()
+    ensures !prod_base(RW_PROD)
+    ensures !prod_base(RW_CUT)
+    ensures !prod_base(RW_HYP)
+    ensures !prod_base(RW_FIX_LE)
+    ensures !prod_base(RW_FIX_GE)
+{}
+
+lemma tree_child_progress(node: u32, left: u32, right: u32, n: u32)
+    requires left > node && right > node && left < n && right < n
+    ensures n - left < n - node
+    ensures n - right < n - node
+{}
+
+lemma kernel_mul_nonneg(a: int, b: int)
+    requires a >= 0 && b >= 0
+    ensures a * b >= 0
+    decreases a
+{
+    if a > 0 {
+        kernel_mul_nonneg(a - 1, b);
+    }
+}
+
+lemma farkas_combination_sound(a: int, b: int, ma: int, mb: int)
+    requires ma > 0 && mb > 0 && a <= 0 && b <= 0
+    ensures ma * a + mb * b <= 0
+{
+    kernel_mul_nonneg(ma, -a);
+    kernel_mul_nonneg(mb, -b);
+}
+
+lemma product_row_sound(a: int, b: int)
+    requires a <= 0 && b <= 0
+    ensures -(a * b) <= 0
+{
+    kernel_mul_nonneg(-a, -b);
+}
+
+lemma cg_tighten_sound(sum: int, q: int, k: int, g: int)
+    requires g > 0
+    requires sum == g * q
+    requires sum + k <= 0
+    ensures q + if k >= 0 {
+        (k + g - 1) / g
+    } else {
+        k / g
+    } <= 0
+{
+    let r = if k >= 0 {
+        (k + g - 1) / g
+    } else {
+        k / g
+    };
+    assert r * g <= k + g - 1 by {};
+    if q + r >= 1 {
+        kernel_mul_nonneg(q + r - 1, g);
+        assert (q + r) * g >= g by {};
+    }
+}
+
+lemma split_dichotomy_sound(atom: int, v: int)
+    ensures atom - v <= 0 || v + 1 - atom <= 0
+{}
+
+lemma fixed_bounds_unique(lo: int, hi: int, y: int)
+    requires lo <= y && y <= hi && lo == hi
+    ensures y == lo
+{}

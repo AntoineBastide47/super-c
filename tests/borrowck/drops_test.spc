@@ -539,3 +539,133 @@ fn conditional_overwrite_drops_without_leak_or_double_free() {
         assert_eq(s.len(), 18usize);
     }
 }
+
+const FLAG_OPT_SRC: str = M"(fn take(s: String) { s.free(); }
+fn f_cut_replace(r: &mut String, v: String) String {
+    let old = unsafe *r;
+    *r = v;
+    return old;
+}
+fn f_cut_multi(r: &mut String, a: String, b: String, c: String) String {
+    *r = a;
+    let old = unsafe *r;
+    *r = b;
+    *r = c;
+    return old;
+}
+fn f_cut_cond(cond: bool, r: &mut String, a: String, b: String) String {
+    let old = unsafe *r;
+    if cond {
+        *r = a;
+    }
+    *r = b;
+    return old;
+}
+fn f_over_cond_dse(c: bool, t: String) usize {
+    let mut s = String::new();
+    if c {
+        take(s);
+    }
+    s = t;
+    return s.len();
+}
+fn f_dead_block(r: &mut String, v: String) {
+    return;
+    *r = v;
+}
+fn main() i32 { return 0; }
+)";
+
+@test
+fn static_drop_flags_and_dead_flag_writes_are_eliminated() {
+    let p = typed_package(FLAG_OPT_SRC);
+    let u = (p.modules.len() - 1) as ModuleId;
+    let mut ow = bfx::Owner::new(&p);
+
+    // 1. `let old = unsafe *r; *r = v;`: flag is provably false at `*r = v`, so the overwrite drop
+    //    and its drop flag are eliminated completely.
+    let c1 = schedule(&p, "f_cut_replace");
+    assert_eq(c1.over, 0);
+    assert_eq(c1.overc, 0);
+    assert_eq(c1.cond, 0);
+
+    // 2. `*r = a; let old = unsafe *r; *r = b; *r = c;`:
+    //    - `*r = a`: flag provably true -> promoted to unconditional `DK_OVER`.
+    //    - `*r = b`: flag provably false -> eliminated.
+    //    - `*r = c`: flag provably true (re-armed by `*r = b`) -> promoted to unconditional `DK_OVER`.
+    //    Zero drop flags remain in the entire function.
+    let c2 = schedule(&p, "f_cut_multi");
+    assert_eq(c2.over, 2);
+    assert_eq(c2.overc, 0);
+    assert_eq(c2.cond, 0);
+
+    // 3. Conditional re-init after cut-move: `*r = a` is eliminated (flag false); `*r = b` stays
+    //    guarded (`DK_OVERC`) because flag is true on the `if` branch and false on the fallthrough.
+    let c3 = schedule(&p, "f_cut_cond");
+    assert_eq(c3.over, 0);
+    assert_eq(c3.overc, 1);
+
+    // 4. Unreachable block overwrite schedules nothing.
+    let c4 = schedule(&p, "f_dead_block");
+    assert_eq(c4.over, 0);
+    assert_eq(c4.overc, 0);
+    assert_eq(c4.cond, 0);
+
+    // 5. Backward flag liveness + intra-block coalescing on `f_over_cond_dse`:
+    //    only 2 flag writes survive (one `true` in entry, one `false` in the move arm);
+    //    entry init, storage-live clear, and post-drop `s = t` flag store are all eliminated.
+    let mut lw = irl::Lowerer::new(&p, u, NODE_NONE);
+    elaborated(&p, "f_over_cond_dse", &mut lw);
+    assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
+    let b = &lw.body;
+    let mut fl: u32 = 0xFFFFFFFF;
+    for bi in 0..b.blocks.len() {
+        let t = b.blocks.at(bi).term;
+        if t.kind == irc::TM_DROP && t.args_len == 1 {
+            fl = t.args_start;
+        }
+    }
+    assert(fl != 0xFFFFFFFF, "the conditional overwrite keeps its guard flag");
+    let mut writes: u32 = 0;
+    for si in 0..b.statements.len() {
+        let st = *b.statements.at(si);
+        if st.kind == irc::ST_ASSIGN && b.places.at(st.place as usize).base == fl {
+            writes += 1;
+        }
+    }
+    assert_eq(writes, 2);
+}
+
+const fn cond_multi_overwrite(c1: bool, c2: bool, log: *mut i32) {
+    let mut x = TrackDrop { tag: 1, log: log };
+    if c1 {
+        consume_track(x);
+    }
+    x = TrackDrop { tag: 10, log: log };
+    if c2 {
+        consume_track(x);
+    }
+    x = TrackDrop { tag: 100, log: log };
+    let _ = x.tag;
+}
+
+const fn short_circuit_track(c: bool, log: *mut i32) bool {
+    return c || TrackDrop { tag: 7, log: log }.tag > 0;
+}
+
+@test
+fn optimized_flag_writes_preserve_exact_raii_runtime() {
+    for c1 in [false, true] {
+        for c2 in [false, true] {
+            let mut sum: i32 = 0;
+            cond_multi_overwrite(c1, c2, &mut sum);
+            assert_eq(sum, 111);
+        }
+    }
+    let mut sum_t: i32 = 0;
+    assert(short_circuit_track(true, &mut sum_t));
+    assert_eq(sum_t, 0);
+    let mut sum_f: i32 = 0;
+    assert(short_circuit_track(false, &mut sum_f));
+    assert_eq(sum_f, 7);
+}

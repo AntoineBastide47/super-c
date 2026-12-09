@@ -1389,3 +1389,34 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
     }
     return true;
 }
+
+// ---- Wasm linker LEB128 decode and relocation arithmetic proofs ----
+
+// `sleb` final-byte sign extension: for 1-byte (`sh = 7`) and 2-byte (`sh = 14`) signed LEB128 values,
+// OR-ing `-1 << sh` when bit 6 of the final byte is set equals arithmetic sign extension from bit `sh - 1`.
+lemma wasm_sleb_sign_ext_holds(c0: u8, c1: u8)
+    ensures (c0 & 0x80) != 0 || ((c0 & 0x7F) as i64 | ast::pick((c0 & 0x40) != 0, -1i64 << 7, 0i64)) == (c0 & 0x7F) as i64 << 57 >> 57
+    ensures (c1 & 0x80) != 0 || ((c0 & 0x7F) as i64 | (c1 & 0x7F) as i64 << 7 | ast::pick(
+        (c1 & 0x40) != 0,
+        -1i64 << 14,
+        0i64,
+    )) == ((c0 & 0x7F) as i64 | (c1 & 0x7F) as i64 << 7) << 50 >> 50
+{}
+
+// Wasm memory-address relocation (`R_MEMORY_ADDR_LEB`/`SLEB`/`I32`): when `addr + addend` stays in
+// `[0, 2^32)`, the patched `u32` equals `addr + addend` exactly and round-trips through 5-byte `uleb5` and
+// `sleb5`.
+lemma wasm_mem_addr_reloc_holds(addr: u32, addend: i64)
+    requires addend >= -0x100000000 && addend <= 0x100000000
+    requires addr as i64 + addend >= 0 && addr as i64 + addend <= 0xFFFFFFFF
+    ensures ((addr as i64 + addend) as u32) as i64 == addr as i64 + addend
+    ensures (((addr as i64 + addend) as u32 & 0x7F | ((addr as i64 + addend) as u32 >> 7 & 0x7F) << 7 | ((addr as i64 + addend) as u32 >> 14 & 0x7F) << 14 | ((addr as i64 + addend) as u32 >> 21 & 0x7F) << 21) as u64 | ((addr as i64 + addend) as u32 >> 28 & 0x0F) as u64 << 28) == (addr as i64 + addend) as u64
+{}
+
+// `layout_memory`: stack/data alignment to 16 bytes keeps every segment aligned and non-overlapping.
+lemma wasm_mem_align16_holds(pos: u64)
+    requires pos <= 0xFFFFFFFF - 16
+    ensures lu::align_up(pos, 16) % 16 == 0 && pos <= lu::align_up(pos, 16) && lu::align_up(pos, 16) < pos + 16
+{
+    lu::align_up_holds(pos, 4);
+}

@@ -198,7 +198,9 @@ extend str {
     }
 
     /// True when the view has no bytes.
-    pub const fn is_empty(self: &str) bool {
+    pub const fn is_empty(self: &str) bool
+        ensures |r| r == (self.len() == 0)
+    {
         return self.len == 0;
     }
 
@@ -220,7 +222,10 @@ extend str {
 
     /// The sub-view of bytes [start, end): allocation-free, it borrows `self`'s bytes. Panics unless
     /// `start <= end <= len`; the caller keeps `start`/`end` on UTF-8 boundaries.
-    pub const fn slice<'a>(self: &str<'a>, start: usize, end: usize) str<'a> {
+    pub const fn slice<'a>(self: &str<'a>, start: usize, end: usize) str<'a>
+        panics if start > end || end > self.len()
+        ensures |r| r.len() == end - start
+    {
         if start > end || end > self.len {
             panic("str::slice: range out of bounds");
         }
@@ -230,7 +235,9 @@ extend str {
     // --- search --------------------------------------------------------------------------------.
 
     /// True when the bytes begin with `prefix`.
-    pub const fn starts_with(self: &str, prefix: str) bool {
+    pub const fn starts_with(self: &str, prefix: str) bool
+        ensures |r| !r || prefix.len() <= self.len()
+    {
         if prefix.len > self.len {
             return false;
         }
@@ -241,7 +248,9 @@ extend str {
     }
 
     /// True when the bytes end with `suffix`.
-    pub const fn ends_with(self: &str, suffix: str) bool {
+    pub const fn ends_with(self: &str, suffix: str) bool
+        ensures |r| !r || suffix.len() <= self.len()
+    {
         if suffix.len > self.len {
             return false;
         }
@@ -252,7 +261,10 @@ extend str {
     }
 
     /// First index of byte `byte`, or -1 if absent.
-    pub const fn find_byte(self: &str, byte: u8) isize {
+    pub const fn find_byte(self: &str, byte: u8) isize
+        ensures |r| r < 0 || r as usize < self.len()
+        ensures |r| self.len() <= isize::MAX as usize ==> r == -1 || r >= 0
+    {
         for i in 0..self.len {
             if unsafe self.ptr[i] == byte {
                 return i as isize;
@@ -263,7 +275,10 @@ extend str {
 
     /// First byte index where `needle` occurs, or -1 if absent (naive O(n*m) window scan; a byte search,
     /// which vectorizes, for a one-byte needle).
-    pub const fn find(self: &str, needle: str) isize {
+    pub const fn find(self: &str, needle: str) isize
+        ensures |r| r < 0 || r as usize + needle.len() <= self.len()
+        ensures |r| self.len() <= isize::MAX as usize ==> r == -1 || r >= 0
+    {
         if needle.len == 0 {
             return 0;
         }
@@ -283,16 +298,22 @@ extend str {
     }
 
     /// True when `needle` occurs as a substring.
-    pub const fn contains(self: &str, needle: str) bool {
+    pub const fn contains(self: &str, needle: str) bool
+        ensures |r| !r || needle.len() <= self.len()
+    {
         return self.find(needle) >= 0;
     }
 
     // --- trim (returns sub-views; no allocation) -----------------------------------------------.
 
     /// The view with leading ASCII whitespace (space, tab, newline, carriage return) removed.
-    pub const fn trim_start<'a>(self: &str<'a>) str<'a> {
+    pub const fn trim_start<'a>(self: &str<'a>) str<'a>
+        ensures |r| r.len() <= self.len()
+    {
         let mut start: usize = 0;
-        while start < self.len {
+        while start < self.len
+            invariant start <= self.len
+        {
             let b = unsafe self.ptr[start];
             if b != 32 && b != 9 && b != 10 && b != 13 {
                 break;
@@ -303,9 +324,13 @@ extend str {
     }
 
     /// The view with trailing ASCII whitespace removed.
-    pub const fn trim_end<'a>(self: &str<'a>) str<'a> {
+    pub const fn trim_end<'a>(self: &str<'a>) str<'a>
+        ensures |r| r.len() <= self.len()
+    {
         let mut end = self.len;
-        while end > 0 {
+        while end > 0
+            invariant end <= self.len
+        {
             let b = unsafe self.ptr[end - 1];
             if b != 32 && b != 9 && b != 10 && b != 13 {
                 break;
@@ -316,7 +341,9 @@ extend str {
     }
 
     /// The view with ASCII whitespace removed from both ends.
-    pub const fn trim<'a>(self: &str<'a>) str<'a> {
+    pub const fn trim<'a>(self: &str<'a>) str<'a>
+        ensures |r| r.len() <= self.len()
+    {
         let t = self.trim_start();
         return t.trim_end();
     }

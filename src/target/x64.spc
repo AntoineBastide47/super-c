@@ -2016,3 +2016,157 @@ lemma commutes_holds(o: u32)
     requires o < 256
     ensures commutes(o) == (o == 0x54 || o >= 0x56 && o <= 0x59 || o >= 0x74 && o <= 0x76 || o == 0xD4 || o == 0xD5 || o >= 0xDA && o <= 0xDE || o == 0xE0 || o >= 0xE3 && o <= 0xE5 || o >= 0xEA && o <= 0xEF || o >= 0xF4 && o <= 0xF6 || o >= 0xFC && o <= 0xFE)
 {}
+
+// REX prefix byte (`rex_rr`, `rex_m`): top nibble 0100, non-overlapping W/R/X/B bits round-trip cleanly.
+@prove_exhaustive
+lemma rex_byte_fields(w: bool, r: u32, x: u32, b: u32)
+    requires r < 2 && x < 2 && b < 2
+    ensures (0x40u32 | w as u32 << 3 | r << 2 | x << 1 | b) >> 4 == 4
+    ensures ((0x40u32 | w as u32 << 3 | r << 2 | x << 1 | b) >> 3 & 1) == w as u32
+    ensures ((0x40u32 | w as u32 << 3 | r << 2 | x << 1 | b) >> 2 & 1) == r
+    ensures ((0x40u32 | w as u32 << 3 | r << 2 | x << 1 | b) >> 1 & 1) == x
+    ensures ((0x40u32 | w as u32 << 3 | r << 2 | x << 1 | b) & 1) == b
+{}
+
+// ModRM byte (`modrm_rr`, `modrm_n`): non-overlapping mod (2 bits), reg (3 bits), rm (3 bits) round-trip.
+@prove_exhaustive
+lemma modrm_fields(md: u32, reg: u32, rm: u32)
+    requires md < 4 && reg < 8 && rm < 8
+    ensures (md << 6 | reg << 3 | rm) < 256
+    ensures (md << 6 | reg << 3 | rm) >> 6 == md
+    ensures ((md << 6 | reg << 3 | rm) >> 3 & 7) == reg
+    ensures ((md << 6 | reg << 3 | rm) & 7) == rm
+{}
+
+// SIB byte (`modrm_n`): non-overlapping scale (2 bits, factor 1<<scale), index (3 bits), base (3 bits).
+@prove_exhaustive
+lemma sib_fields(scale: u32, idx: u32, base: u32)
+    requires scale < 4 && idx < 8 && base < 8
+    ensures (scale << 6 | idx << 3 | base) < 256
+    ensures (scale << 6 | idx << 3 | base) >> 6 == scale
+    ensures ((scale << 6 | idx << 3 | base) >> 3 & 7) == idx
+    ensures ((scale << 6 | idx << 3 | base) & 7) == base
+{}
+
+// VEX 2-byte (`0xC5`) and 3-byte (`0xC4`) prefix packing (`vex_rr`, `vex_rm`): fields do not overlap and
+// decode back to the exact registers, map, W, L, and pp; when `mm == 1 && !w && x == 1 && b == 1`, the
+// 2-byte form encodes the exact same effective prefix bits as the 3-byte form.
+lemma vex_fields(dst: u32, src1: u32, rm: u32, idx: u32, mm: u32, w: bool, l: bool, pfx: u32)
+    requires dst < 16 && src1 < 16 && rm < 16 && idx < 16
+    requires mm >= 1 && mm <= 3 && (pfx == 0 || pfx == 0x66 || pfx == 0xF3 || pfx == 0xF2)
+    ensures (inv_bit(dst, 3) << 7 | inv_bit(idx, 3) << 6 | inv_bit(rm, 3) << 5 | mm) < 256
+    ensures (((inv_bit(dst, 3) << 7 | inv_bit(idx, 3) << 6 | inv_bit(rm, 3) << 5 | mm) >> 7 ^ 1) << 3 | dst & 7) == dst
+    ensures (((inv_bit(dst, 3) << 7 | inv_bit(idx, 3) << 6 | inv_bit(rm, 3) << 5 | mm) >> 6 & 1 ^ 1) << 3 | idx & 7) == idx
+    ensures (((inv_bit(dst, 3) << 7 | inv_bit(idx, 3) << 6 | inv_bit(rm, 3) << 5 | mm) >> 5 & 1 ^ 1) << 3 | rm & 7) == rm
+    ensures ((inv_bit(dst, 3) << 7 | inv_bit(idx, 3) << 6 | inv_bit(rm, 3) << 5 | mm) & 31) == mm
+    ensures (w as u32 << 7 | inv_vvvv(src1) << 3 | l as u32 << 2 | pp_of(pfx)) < 256
+    ensures (w as u32 << 7 | inv_vvvv(src1) << 3 | l as u32 << 2 | pp_of(pfx)) >> 7 == w as u32
+    ensures ((w as u32 << 7 | inv_vvvv(src1) << 3 | l as u32 << 2 | pp_of(pfx)) >> 3 & 15 ^ 15) == src1
+    ensures ((w as u32 << 7 | inv_vvvv(src1) << 3 | l as u32 << 2 | pp_of(pfx)) >> 2 & 1) == l as u32
+    ensures ((w as u32 << 7 | inv_vvvv(src1) << 3 | l as u32 << 2 | pp_of(pfx)) & 3) == pp_of(pfx)
+    ensures (inv_bit(dst, 3) << 7 | inv_vvvv(src1) << 3 | l as u32 << 2 | pp_of(pfx)) < 256
+    ensures (((inv_bit(dst, 3) << 7 | inv_vvvv(src1) << 3 | l as u32 << 2 | pp_of(pfx)) >> 7 ^ 1) << 3 | dst & 7) == dst
+    ensures ((inv_bit(dst, 3) << 7 | inv_vvvv(src1) << 3 | l as u32 << 2 | pp_of(pfx)) >> 3 & 15 ^ 15) == src1
+    ensures ((inv_bit(dst, 3) << 7 | inv_vvvv(src1) << 3 | l as u32 << 2 | pp_of(pfx)) >> 2 & 1) == l as u32
+    ensures ((inv_bit(dst, 3) << 7 | inv_vvvv(src1) << 3 | l as u32 << 2 | pp_of(pfx)) & 3) == pp_of(pfx)
+{
+    reg_fields(dst);
+    reg_fields(src1);
+    reg_fields(rm);
+    reg_fields(idx);
+    pp_holds(pfx);
+}
+
+// EVEX 3-byte payload (`evex_p`, `evex_r`): P0/P1/P2 pack full 5-bit register numbers (0..31), opcode map,
+// W, LL, pp, and fixed bits (`P0[3]=0`, `P1[2]=1`, `P2[7]=0`, `P2[4]=0`, `P2[2:0]=0`) without overlap.
+lemma evex_fields(reg: u32, v: u32, rm: u32, mm: u32, w: bool, ll: u32, pfx: u32)
+    requires reg < 32 && v < 32 && rm < 32 && mm >= 1 && mm <= 3 && ll < 3
+    requires pfx == 0 || pfx == 0x66 || pfx == 0xF3 || pfx == 0xF2
+    ensures (inv_bit(reg, 3) << 7 | inv_bit(rm, 4) << 6 | inv_bit(rm, 3) << 5 | inv_bit(reg, 4) << 4 | mm) < 256
+    ensures ((inv_bit(reg, 3) << 7 | inv_bit(rm, 4) << 6 | inv_bit(rm, 3) << 5 | inv_bit(reg, 4) << 4 | mm) >> 3 & 1) == 0
+    ensures ((inv_bit(reg, 3) << 7 | inv_bit(rm, 4) << 6 | inv_bit(rm, 3) << 5 | inv_bit(reg, 4) << 4 | mm) & 7) == mm
+    ensures (((inv_bit(reg, 3) << 7 | inv_bit(rm, 4) << 6 | inv_bit(rm, 3) << 5 | inv_bit(reg, 4) << 4 | mm) >> 7 ^ 1) << 3 | ((inv_bit(
+        reg,
+        3,
+    ) << 7 | inv_bit(rm, 4) << 6 | inv_bit(rm, 3) << 5 | inv_bit(reg, 4) << 4 | mm) >> 4 & 1 ^ 1) << 4 | reg & 7) == reg
+    ensures (((inv_bit(reg, 3) << 7 | inv_bit(rm, 4) << 6 | inv_bit(rm, 3) << 5 | inv_bit(reg, 4) << 4 | mm) >> 5 & 1 ^ 1) << 3 | ((inv_bit(
+        reg,
+        3,
+    ) << 7 | inv_bit(rm, 4) << 6 | inv_bit(rm, 3) << 5 | inv_bit(reg, 4) << 4 | mm) >> 6 & 1 ^ 1) << 4 | rm & 7) == rm
+    ensures (w as u32 << 7 | inv_vvvv(v) << 3 | 4 | pp_of(pfx)) < 256
+    ensures ((w as u32 << 7 | inv_vvvv(v) << 3 | 4 | pp_of(pfx)) >> 2 & 1) == 1
+    ensures (w as u32 << 7 | inv_vvvv(v) << 3 | 4 | pp_of(pfx)) >> 7 == w as u32
+    ensures ((w as u32 << 7 | inv_vvvv(v) << 3 | 4 | pp_of(pfx)) & 3) == pp_of(pfx)
+    ensures (ll << 5 | inv_bit(v, 4) << 3) < 256
+    ensures ((ll << 5 | inv_bit(v, 4) << 3) >> 5 & 3) == ll
+    ensures ((w as u32 << 7 | inv_vvvv(v) << 3 | 4 | pp_of(pfx)) >> 3 & 15 ^ 15 | ((ll << 5 | inv_bit(v, 4) << 3) >> 3 & 1 ^ 1) << 4) == v
+{
+    reg_fields(reg);
+    reg_fields(v);
+    reg_fields(rm);
+    pp_holds(pfx);
+}
+
+// `test_ri` narrowing: when `k <= 0x7F`, 8-bit `test r8, imm8` produces the exact same ZF, SF (= 0), and
+// low-byte parity (PF) as 32-bit and 64-bit `test r, imm32`; when `k <= 0x7FFFFFFF`, 32-bit `test r32, imm32`
+// produces the exact same ZF, SF (= 0), and PF as 64-bit `test r64, imm32`. (CF = OF = 0 in all widths.)
+lemma test_ri_narrow_holds(a: u64, k: u32)
+    ensures k > 0x7F || (a as u8 & k as u8) == 0 == ((a & ((k as i32) as i64) as u64) == 0)
+    ensures k > 0x7F || (a as u8 & k as u8) == 0 == ((a as u32 & k) == 0)
+    ensures k > 0x7F || (a as u8 & k as u8) >> 7 == 0 && (a as u32 & k) >> 31 == 0 && (a & ((k as i32) as i64) as u64) >> 63 == 0
+    ensures k > 0x7F || (a as u8 & k as u8) == (a & ((k as i32) as i64) as u64 & 0xFF) as u8
+    ensures k > 0x7FFFFFFF || (a as u32 & k) == 0 == ((a & ((k as i32) as i64) as u64) == 0)
+    ensures k > 0x7FFFFFFF || (a as u32 & k) >> 31 == 0 && (a & ((k as i32) as i64) as u64) >> 63 == 0
+    ensures k > 0x7FFFFFFF || (a as u32 & k & 0xFF) == (a & ((k as i32) as i64) as u64 & 0xFF) as u32
+{}
+
+// `alu_ri` with `AND` on 64 bits and `k >= 0`: 32-bit `and r32, imm` zero-extends to the exact 64-bit
+// result and sets the exact same ZF, SF (= 0), and low-byte parity (PF) as 64-bit `and r64, imm32`.
+lemma and_ri_32_equiv_64(a: u64, k: i32)
+    requires k >= 0
+    ensures (a as u32 & k as u32) as u64 == (a & (k as i64) as u64)
+    ensures (a as u32 & k as u32) == 0 == ((a & (k as i64) as u64) == 0)
+    ensures (a as u32 & k as u32) >> 31 == 0 && (a & (k as i64) as u64) >> 63 == 0
+    ensures (a as u32 & k as u32 & 0xFF) == (a & (k as i64) as u64 & 0xFF) as u32
+{}
+
+// `x & 0xFFFFFFFF` on 64 bits equals zero-extending the low 32 bits (`mov r32, r32`), and `xor r32, r32`
+// zeros all 64 bits via implicit 32-bit zero-extension.
+lemma and_mask32_mov32_holds(a: u64)
+    ensures (a as u32) as u64 == (a & 0xFFFFFFFF)
+    ensures (a as u32 ^ a as u32) as u64 == 0
+{}
+
+// `push` / `pop` single-byte opcode (`0x50 + rd`, `0x58 + rd`) with REX.B recovers the 4-bit register.
+@prove_exhaustive
+lemma push_pop_opcode_holds(r: u32)
+    requires r < 16
+    ensures 0x50u32 + (r & 7) >= 0x50 && 0x50u32 + (r & 7) <= 0x57
+    ensures 0x58u32 + (r & 7) >= 0x58 && 0x58u32 + (r & 7) <= 0x5F
+    ensures ((r >> 3 & 1) << 3 | 0x50u32 + (r & 7) - 0x50) == r
+    ensures ((r >> 3 & 1) << 3 | 0x58u32 + (r & 7) - 0x58) == r
+{}
+
+// `imul_ri` (`0x6B` imm8 form): -128..127 sign-extends back to `k`.
+lemma imul_ri_holds(k: i32)
+    ensures k < -128 || k >= 128 || (((k as u32 & 0xFF) as u8) as i8) as i32 == k
+{}
+
+// `d64`: 8-byte little-endian encoding round-trips back to `x`.
+lemma d64_le_holds(x: u64)
+    ensures (x & 0xFF | (x >> 8 & 0xFF) << 8 | (x >> 16 & 0xFF) << 16 | (x >> 24 & 0xFF) << 24 | (x >> 32 & 0xFF) << 32 | (x >> 40 & 0xFF) << 40 | (x >> 48 & 0xFF) << 48 | (x >> 56 & 0xFF) << 56) == x
+{}
+
+// `map_op`: maps VEX/EVEX map number (1..3) and opcode byte to legacy escape-prefixed opcode and round-trips.
+@prove_exhaustive
+lemma map_op_holds(mm: u32, op: u32)
+    requires mm >= 1 && mm <= 3 && op < 256
+    ensures (map_op(mm, op) & 0xFF) == op
+    ensures map_op(mm, op) >> 8 == if mm == 1 {
+        0x0Fu32
+    } else if mm == 2 {
+        0x0F38u32
+    } else {
+        0x0F3Au32
+    }
+{}

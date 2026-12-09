@@ -942,7 +942,10 @@ pub(package) const fn dom_meet(idom: &Vector<u32>, num: &Vector<u32>, a0: u32, c
 }
 
 /// `v` as `n` copies of `x`, its buffer reused.
-pub(package) fn fill<T: Copy>(v: &mut Vector<T>, n: usize, x: T) {
+pub(package) fn fill<T: Copy>(v: &mut Vector<T>, n: usize, x: T)
+    panics if n as int > Vector::<T, Global>::max_len()
+    ensures v.view().len() == n as int
+{
     v.assign_fill(n, x);
 }
 

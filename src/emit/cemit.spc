@@ -20498,50 +20498,7 @@ fn push_c_byte_list(bytes: str, dst: &mut String) {
 /// byte-string bodies decode their escapes; matchertext and raw bodies are the bytes themselves.
 /// `tmp` is scratch.
 pub(package) fn str_const_bytes(raw: str, form: i64, tmp: &mut String, out: &mut String) {
-    let tk = form & 255;
-    let seg = (form & 256) != 0;
-    let mut r = raw;
-    if tk == tt::TokenType::ByteStringLiteral as i64 && r.len() >= 1 && r.byte_at(0) == b'b' {
-        // Strip the `b` prefix; the quotes fall to the next check.
-        r = r.slice(1, r.len());
-    }
-    if r.len() >= 2 && r.byte_at(0) == 34 && r.byte_at(r.len() - 1) == 34 {
-        r = r.slice(1, r.len() - 1);
-    } else if r.len() >= 5 && r.byte_at(0) == b'M' && r.byte_at(r.len() - 1) == 34 {
-        // `M`, a delimiter chain, a quote, then the outer matcher pair around the text.
-        let mut q: usize = 1;
-        while q < r.len() && r.byte_at(q) != 34 {
-            q += 1;
-        }
-        let n = r.len();
-        if q + 4 <= n && mt_pair(r.byte_at(q + 1), r.byte_at(n - 2)) {
-            r = r.slice(q + 2, n - 2);
-        }
-    }
-    if seg && (tk == tt::TokenType::StringLiteral as i64 || tk == tt::TokenType::RawStringLiteral as i64) {
-        tmp.truncate(0);
-        let mut i: usize = 0;
-        while i < r.len() {
-            let c = r.byte_at(i);
-            tmp.push_byte(c);
-            if (c == 123 || c == 125) && i + 1 < r.len() && r.byte_at(i + 1) == c {
-                i += 2;
-            } else {
-                i += 1;
-            }
-        }
-        r = tmp.as_str();
-    }
-    if tk == tt::TokenType::StringLiteral as i64 || tk == tt::TokenType::ByteStringLiteral as i64 {
-        tok::str_decode(r, out);
-    } else {
-        out.push_str(r);
-    }
-}
-
-// Are `o` and `c` a matchertext matcher pair?
-const fn mt_pair(o: u8, c: u8) bool {
-    return o == b'(' && c == b')' || o == b'[' && c == b']' || o == b'{' && c == b'}';
+    tok::str_const_bytes(raw, form, tmp, out);
 }
 
 /// Float literal text `txt` as a C literal: the exact spelling without `_` separators, the language

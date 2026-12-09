@@ -401,3 +401,55 @@ lemma sleb_step(x: i64)
     ensures (x & 0x7F | x >> 7 << 7) == x
     ensures !(x >> 7 == 0 && (x & 0x40) == 0 || x >> 7 == -1 && (x & 0x40) != 0) || (x & 0x7F) << 57 >> 57 == x
 {}
+
+// `u32le` and `u64le`: little-endian byte packing round-trips back to the original word.
+lemma u32le_holds(x: u32)
+    ensures (x & 0xFF | (x >> 8 & 0xFF) << 8 | (x >> 16 & 0xFF) << 16 | (x >> 24 & 0xFF) << 24) == x
+{}
+
+lemma u64le_holds(x: u64)
+    ensures ((x as u32) as u64 | ((x >> 32) as u32) as u64 << 32) == x
+{}
+
+// Compact unsigned LEB128 (`ob::uleb`): 1-byte (`< 128`), 2-byte (`< 16384`), 3-byte (`< 2^21`), and
+// 4-byte (`< 2^28`) encodings set the continuation bit on every non-final byte, clear it on the final byte,
+// and decode back to `x`.
+lemma uleb_compact_1_2(x: u64)
+    ensures x >= 128 || (x & 0x7F) == x && (x & 0x80) == 0
+    ensures x < 128 || x >= 16384 || ((x & 0x7F | 0x80) & 0x80) != 0 && (x >> 7 & 0x7F & 0x80) == 0 && (x & 0x7F | (x >> 7 & 0x7F) << 7) == x
+{}
+
+lemma uleb_compact_3_4(x: u64)
+    ensures x < 16384 || x >= 0x200000 || (x >> 14 & 0x7F & 0x80) == 0 && (x & 0x7F | (x >> 7 & 0x7F) << 7 | (x >> 14 & 0x7F) << 14) == x
+    ensures x < 0x200000 || x >= 0x10000000 || (x >> 21 & 0x7F & 0x80) == 0 && (x & 0x7F | (x >> 7 & 0x7F) << 7 | (x >> 14 & 0x7F) << 14 | (x >> 21 & 0x7F) << 21) == x
+{}
+
+// Compact signed LEB128 (`ob::sleb`): 1-byte (`-64..63`) and 2-byte (`-8192..8191`) encodings terminate on
+// the exact byte and sign-extend back to `x`.
+lemma sleb_compact_1_2(x: i64)
+    ensures x < -64 || x >= 64 || (x & 0x7F & 0x80) == 0 && (x & 0x7F) << 57 >> 57 == x
+    ensures x < -8192 || x >= 8192 || (x >> 7 & 0x7F & 0x80) == 0 && (x & 0x7F | (x >> 7 & 0x7F) << 7) << 50 >> 50 == x
+{}
+
+// `Code::local` access packing (`at << 32 | k`): non-overlapping 32-bit offset and local index round-trip.
+lemma local_acc_pack_holds(at: u32, k: u32)
+    ensures ((at as u64 << 32 | k as u64) >> 32) as u32 == at
+    ensures (at as u64 << 32 | k as u64 & 0xFFFFFFFF) as u32 == k
+{}
+
+// Folding a stack slot's offset `slot_off` (`O_SLOTADDR`) with a load/store offset `off` into the Wasm
+// `memarg` offset: when the frame address `fp + slot_off` does not wrap `u32` and `0 <= slot_off + off < 2^32`,
+// Wasm's 33-bit effective address `fp + (slot_off + off)` equals the unfolded `(fp + slot_off) + off` for both
+// non-negative and negative `off`.
+lemma memarg_slot_fold_holds(fp: u32, slot_off: u32, off: i32)
+    requires fp as u64 + slot_off as u64 < 0x100000000u64
+    requires slot_off as i64 + off as i64 >= 0 && slot_off as i64 + off as i64 <= 0xFFFFFFFF
+    ensures off < 0 || fp.wrapping_add(slot_off) as u64 + off as u64 == fp as u64 + (slot_off as i64 + off as i64) as u64
+    ensures off >= 0 || fp.wrapping_add(slot_off).wrapping_add(off as u32) as u64 == fp as u64 + (slot_off as i64 + off as i64) as u64
+{}
+
+// `has_addend`: exact set of Wasm linking-convention relocation kinds carrying an addend.
+@prove_exhaustive
+lemma has_addend_holds(k: u8)
+    ensures has_addend(k) == (k == R_MEMORY_ADDR_LEB || k == R_MEMORY_ADDR_SLEB || k == R_MEMORY_ADDR_I32 || k == R_FUNCTION_OFFSET_I32 || k == R_SECTION_OFFSET_I32)
+{}

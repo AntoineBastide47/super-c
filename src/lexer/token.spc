@@ -233,3 +233,52 @@ pub(package) fn str_decode(raw: str, dst: &mut String) {
         }
     }
 }
+
+/// Decoded bytes of a `CK_STR` literal (`raw` = token spelling, `form` = `TokenType | seg << 8`)
+/// onto `out`, using `tmp` as scratch for doubled-brace collapse.
+pub(package) fn str_const_bytes(raw: str, form: i64, tmp: &mut String, out: &mut String) {
+    let tk = form & 255;
+    let seg = (form & 256) != 0;
+    let mut r = raw;
+    if tk == TokenType::ByteStringLiteral as i64 && r.len() >= 1 && r.byte_at(0) == b'b' {
+        // Strip the `b` prefix; the quotes fall to the next check.
+        r = r.slice(1, r.len());
+    }
+    if r.len() >= 2 && r.byte_at(0) == 34 && r.byte_at(r.len() - 1) == 34 {
+        r = r.slice(1, r.len() - 1);
+    } else if r.len() >= 5 && r.byte_at(0) == b'M' && r.byte_at(r.len() - 1) == 34 {
+        // `M`, a delimiter chain, a quote, then the outer matcher pair around the text.
+        let mut q: usize = 1;
+        while q < r.len() && r.byte_at(q) != 34 {
+            q += 1;
+        }
+        let n = r.len();
+        if q + 4 <= n && mt_pair(r.byte_at(q + 1), r.byte_at(n - 2)) {
+            r = r.slice(q + 2, n - 2);
+        }
+    }
+    if seg && (tk == TokenType::StringLiteral as i64 || tk == TokenType::RawStringLiteral as i64) {
+        tmp.truncate(0);
+        let mut i: usize = 0;
+        while i < r.len() {
+            let c = r.byte_at(i);
+            tmp.push_byte(c);
+            if (c == 123 || c == 125) && i + 1 < r.len() && r.byte_at(i + 1) == c {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        r = tmp.as_str();
+    }
+    if tk == TokenType::StringLiteral as i64 || tk == TokenType::ByteStringLiteral as i64 {
+        str_decode(r, out);
+    } else {
+        out.push_str(r);
+    }
+}
+
+// Are `o` and `c` a matchertext matcher pair?
+const fn mt_pair(o: u8, c: u8) bool {
+    return o == b'(' && c == b')' || o == b'[' && c == b']' || o == b'{' && c == b'}';
+}

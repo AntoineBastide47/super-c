@@ -186,14 +186,16 @@ pub fn spawn<F: fn move() T + Send + 'static, T: Send>(f: F) JoinHandle<T> {
         // Nothing was published: take the payload back and free it with the closure and everything
         // it owns at the block's end (`panic` never returns, so no later scope end runs), release the
         // cell, then stop.
-        {
-            let _payload = unsafe {
+        let pcell = {
+            let payload = unsafe {
                 env[0]
             };
+            let pc = payload.cell;
             unsafe g.dealloc(env, sizeof(ThreadPayload<F, T>), alignof(ThreadPayload<F, T>));
-        }
+            pc
+        };
         // Both references are this side's: the second drop frees the cell.
-        cell_drop(c);
+        cell_drop(pcell);
         cell_drop(c);
         panic("thread::spawn: the OS cannot create a thread");
     }

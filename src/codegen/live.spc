@@ -846,15 +846,24 @@ extend Live {
 
     // `def_blk` for the `n` value indexes of `b`: each instruction's and block parameter's block (NONE for
     // the others, a used flag's).
-    fn def_blocks(self: &mut Self, b: &Body, n: usize) {
+    fn def_blocks(self: &mut Self, b: &Body, n: usize)
+        panics if true
+        ensures self.def_blk.view().len() == n as int
+    {
         fill(&mut self.def_blk, n, NONE);
         let ni = b.insts.len();
-        for k in 0..b.blocks.len() {
+        for k in 0..b.blocks.len()
+            invariant self.def_blk.view().len() == n as int
+        {
             let bk = b.blocks[k];
-            for i in bk.start..bk.start + bk.len {
+            for i in bk.start..bk.start + bk.len
+                invariant self.def_blk.view().len() == n as int
+            {
                 self.def_blk[i as usize] = k as u32;
             }
-            for q in 0..bk.param_len as u32 {
+            for q in 0..bk.param_len as u32
+                invariant self.def_blk.view().len() == n as int
+            {
                 self.def_blk[ni + (bk.param_start + q) as usize] = k as u32;
             }
         }
@@ -950,7 +959,10 @@ extend Live {
     //
     // The other instructions fold as `fold_ops` lets them (`FOLD_*`).
     // Whether index `v` of `b` is the 64-bit extension `FOLD_XIDX` folds into its one access.
-    const fn ext_index(self: &Self, b: &Body, v: Value) bool {
+    const fn ext_index(self: &Self, b: &Body, v: Value) bool
+        panics if true
+        ensures |r| !r || v as int < b.insts.view().len() && v as int < self.pfold.view().len()
+    {
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || self.count[v as usize] != 1 || self.pfold[v as usize] {
             return false;
         }
@@ -1267,19 +1279,32 @@ extend Live {
     }
 
     // `by_op` and `op_at` for `b` (`folds`).
-    fn group_ops(self: &mut Self, b: &Body) {
+    fn group_ops(self: &mut Self, b: &Body)
+        panics if true
+        ensures self.op_at.view().len() == 257 && self.by_op.view().len() == b.insts.view().len()
+        ensures self.fold.view().len() == old(self.fold.view()).len() && self.pfold.view().len() == old(self.pfold.view()).len() && self.xtrunc.view().len() == old(self.xtrunc.view()).len() && self.sunk.view().len() == old(self.sunk.view()).len() && self.conj.view().len() == old(self.conj.view()).len() && self.carry.view().len() == old(self.carry.view()).len()
+    {
         let ni = b.insts.len();
         self.iblk_ok = false;
         fill(&mut self.op_at, 257, 0);
-        for i in 0..ni {
+        for i in 0..ni
+            invariant self.op_at.view().len() == 257
+            invariant self.fold.view().len() == old(self.fold.view()).len() && self.pfold.view().len() == old(self.pfold.view()).len() && self.xtrunc.view().len() == old(self.xtrunc.view()).len() && self.sunk.view().len() == old(self.sunk.view()).len() && self.conj.view().len() == old(self.conj.view()).len() && self.carry.view().len() == old(self.carry.view()).len()
+        {
             self.op_at[b.insts[i].op as usize + 1] += 1;
         }
-        for o in 0..256usize {
+        for o in 0..256usize
+            invariant self.op_at.view().len() == 257
+            invariant self.fold.view().len() == old(self.fold.view()).len() && self.pfold.view().len() == old(self.pfold.view()).len() && self.xtrunc.view().len() == old(self.xtrunc.view()).len() && self.sunk.view().len() == old(self.sunk.view()).len() && self.conj.view().len() == old(self.conj.view()).len() && self.carry.view().len() == old(self.carry.view()).len()
+        {
             self.op_at[o + 1] += self.op_at[o];
         }
         fill(&mut self.op_cur, 256, 0);
         fill(&mut self.by_op, ni, 0);
-        for i in 0..ni {
+        for i in 0..ni
+            invariant self.op_at.view().len() == 257 && self.by_op.view().len() == ni as int
+            invariant self.fold.view().len() == old(self.fold.view()).len() && self.pfold.view().len() == old(self.pfold.view()).len() && self.xtrunc.view().len() == old(self.xtrunc.view()).len() && self.sunk.view().len() == old(self.sunk.view()).len() && self.conj.view().len() == old(self.conj.view()).len() && self.carry.view().len() == old(self.carry.view()).len()
+        {
             let o = b.insts[i].op as usize;
             self.by_op[(self.op_at[o] + self.op_cur[o]) as usize] = i as u32;
             self.op_cur[o] += 1;
@@ -1324,7 +1349,15 @@ extend Live {
     }
 
     // `scan`: the instructions of the opcodes `ops` lists (each once), in index order (`by_op`).
-    fn scan_ops(self: &mut Self, ops: []u8) {
+    fn scan_ops(self: &mut Self, ops: []u8)
+        panics if true
+        ensures self.op_at.view().len() == old(self.op_at.view()).len() && self.by_op.view().len() == old(self.by_op.view()).len()
+        ensures self.fold.view().len() == old(self.fold.view()).len() && self.pfold.view().len() == old(self.pfold.view()).len()
+        ensures self.count.view().len() == old(self.count.view()).len() && self.cnd.view().len() == old(self.cnd.view()).len()
+        ensures self.andu.view().len() == old(self.andu.view()).len() && self.xtrunc.view().len() == old(self.xtrunc.view()).len()
+        ensures self.sunk.view().len() == old(self.sunk.view()).len() && self.conj.view().len() == old(self.conj.view()).len()
+        ensures self.carry.view().len() == old(self.carry.view()).len() && self.def_blk.view().len() == old(self.def_blk.view()).len()
+    {
         self.scan.truncate(0);
         let mut nonempty: u32 = 0;
         for k in 0..ops.len() {
@@ -4266,7 +4299,10 @@ extend Live {
     }
 
     // The difference and the sum `FOLD_ADDSUB` folds into lane select `t`: (VNONE, VNONE) when none.
-    pub(package) const fn addsub_parts(self: &Self, b: &Body, t: Inst) (Value, Value) {
+    pub(package) const fn addsub_parts(self: &Self, b: &Body, t: Inst) (Value, Value)
+        panics if true
+        ensures |r| r.0 == VNONE || r.0 as int < b.insts.view().len() && r.1 as int < b.insts.view().len()
+    {
         let nb = type_bytes(t.ty, 8);
         if t.op != O_VSEL || !is_float(lane_type(t.ty)) || nb != 16 && (nb != 32 || (self.fold_ops & FOLD_ADDSUB_WIDE) == 0) || !is_inst(
             t.a,
@@ -4296,36 +4332,59 @@ extend Live {
 
     // The product `FOLD_VMLA` folds into vector sum or difference `t`: its second operand, else (a sum) its
     // first. VNONE when none.
-    pub(package) fn vmla_mul(self: &Self, b: &Body, t: Inst) Value {
+    pub(package) const fn vmla_mul(self: &Self, b: &Body, t: Inst) Value
+        panics if true
+        ensures |r| r == VNONE || r as int < b.insts.view().len()
+    {
         let lt = lane_type(t.ty);
         let nb = type_bytes(t.ty, 8);
-        if !is_int(lt) || nb != 8 && nb != 16 {
+        if !is_int(lt) || nb != 8 && nb != 16 || t.a == t.b {
             return VNONE;
         }
         let narrow = type_bytes(lt, 8) < 8;
-        let ok = |v: Value| (v & (VPARAM | VFLAG)) == 0 && v != VNONE && (b.insts[v as usize].op == O_MUL && narrow || b.insts[v as usize].op == O_VMULW && nb == 16) && b.insts[v as usize].ty == t.ty && self.count[v as usize] == 1;
-        if ok(t.b) && t.b != t.a {
-            return t.b;
+        let sides: u32 = ast::pick(t.op == O_ADD, 2, 1);
+        for s in 0..sides {
+            let v = ast::pick(s == 0, t.b, t.a);
+            if (v & (VPARAM | VFLAG)) == 0 && v != VNONE {
+                let iv = b.insts[v as usize];
+                if (iv.op == O_MUL && narrow || iv.op == O_VMULW && nb == 16) && iv.ty == t.ty && self.count[v as usize] == 1 {
+                    return v;
+                }
+            }
         }
-        return ast::pick(t.op == O_ADD && ok(t.a) && t.a != t.b, t.a, VNONE);
+        return VNONE;
     }
 
     // The right shift by an immediate `FOLD_VMLA` folds into vector sum `t` when no product does: its second
     // operand, else its first. VNONE when none.
-    pub(package) fn vsra_shift(self: &Self, b: &Body, t: Inst) Value {
-        let ok = |v: Value| is_inst(v) && (b.insts[v as usize].op == O_LSHR || b.insts[v as usize].op == O_ASHR) && b.insts[v as usize].ty == t.ty && self.count[v as usize] == 1 && self.vshimm(
-            b,
-            b.insts[v as usize],
-        ) != NONE && self.vshimm(b, b.insts[v as usize]) != 0;
-        if ok(t.b) && t.b != t.a {
-            return t.b;
+    pub(package) const fn vsra_shift(self: &Self, b: &Body, t: Inst) Value
+        panics if true
+        ensures |r| r == VNONE || r as int < b.insts.view().len()
+    {
+        if t.a == t.b {
+            return VNONE;
         }
-        return ast::pick(ok(t.a) && t.a != t.b, t.a, VNONE);
+        for s in 0..2u32 {
+            let v = ast::pick(s == 0, t.b, t.a);
+            if is_inst(v) {
+                let iv = b.insts[v as usize];
+                if (iv.op == O_LSHR || iv.op == O_ASHR) && iv.ty == t.ty && self.count[v as usize] == 1 {
+                    let sh = self.vshimm(b, iv);
+                    if sh != NONE && sh != 0 {
+                        return v;
+                    }
+                }
+            }
+        }
+        return VNONE;
     }
 
     // The absolute difference `FOLD_VSAD` folds into widening sum `t`: its second operand, an unsigned
     // `SIMD_ABS_DIFF` of two byte vectors of one use, when `t` sums into 8-byte lanes. VNONE when none.
-    pub(package) const fn vsad_diff(self: &Self, b: &Body, t: Inst) Value {
+    pub(package) const fn vsad_diff(self: &Self, b: &Body, t: Inst) Value
+        panics if true
+        ensures |r| r == VNONE || r as int < b.insts.view().len()
+    {
         let v = t.b;
         if type_bytes(lane_type(t.ty), 8) != 8 || (v & (VPARAM | VFLAG)) != 0 || v == VNONE || self.count[v as usize] != 1 {
             return VNONE;
@@ -4337,7 +4396,10 @@ extend Live {
 
     // The extension `FOLD_VWADD` folds into vector sum `t`: its second operand, else its first. VNONE when
     // none.
-    pub(package) const fn vwadd_ext(self: &Self, b: &Body, t: Inst) Value {
+    pub(package) const fn vwadd_ext(self: &Self, b: &Body, t: Inst) Value
+        panics if true
+        ensures |r| r == VNONE || r as int < b.insts.view().len()
+    {
         let lt = lane_type(t.ty);
         if !is_int(lt) || type_bytes(lt, 8) < 2 || type_bytes(t.ty, 8) != 16 {
             return VNONE;
@@ -4350,7 +4412,10 @@ extend Live {
 
     // Whether `v`, with one use, is a `bitcast` to lanes of type `lt` of a 16-byte `vziplo` or `vziphi`,
     // with one use, of a vector of half-width lanes with zeros (`FOLD_VWADD`).
-    const fn zero_zip(self: &Self, b: &Body, lt: u8, v: Value) bool {
+    const fn zero_zip(self: &Self, b: &Body, lt: u8, v: Value) bool
+        panics if true
+        ensures |r| !r || v as int < b.insts.view().len()
+    {
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || self.count[v as usize] != 1 || b.insts[v as usize].op != O_BITCAST {
             return false;
         }
@@ -10701,7 +10766,10 @@ pub(package) const fn bfi_of(b: &Body, t: Inst) Bfi {
 
 /// The value instruction `v` of `b` inverts (`not v`, or `xor v` with all ones of its width); VNONE when it
 /// is no inversion.
-pub(package) const fn inversion(b: &Body, v: Value) Value {
+pub(package) const fn inversion(b: &Body, v: Value) Value
+    panics if true
+    ensures |r| r == VNONE || v as int < b.insts.view().len()
+{
     if !is_inst(v) {
         return VNONE;
     }
@@ -10723,7 +10791,10 @@ pub(package) const fn inversion(b: &Body, v: Value) Value {
 
 /// The operand of `and`, `or` or `xor` `t` of `b` that is a folded inversion (`FOLD_NOT`, `folded`); VNONE
 /// when none.
-pub(package) const fn not_side(b: &Body, folded: &Vector<bool>, t: Inst) Value {
+pub(package) const fn not_side(b: &Body, folded: &Vector<bool>, t: Inst) Value
+    panics if true
+    ensures |r| r == VNONE || r as int < b.insts.view().len()
+{
     if t.op != O_AND && t.op != O_OR && t.op != O_XOR {
         return VNONE;
     }
@@ -10778,7 +10849,10 @@ pub(package) const fn bls_parts(b: &Body, t: Inst) (u8, Value, Value) {
 /// `and`, `or` or `xor`, not folded, of a load (its first operand for a `sub`) of the store's address and
 /// offset, of the operation's type, neither volatile nor bounded, nor folded; the other operand no folded
 /// value. VNONE when not.
-pub(package) const fn rmw_load(b: &Body, folded: &Vector<bool>, t: Inst) Value {
+pub(package) const fn rmw_load(b: &Body, folded: &Vector<bool>, t: Inst) Value
+    panics if true
+    ensures |r| r == VNONE || r as int < b.insts.view().len()
+{
     let v = t.b;
     if !is_inst(v) {
         return VNONE;
@@ -11048,7 +11122,10 @@ const fn const_val(b: &Body, v: Value) u64 {
 
 /// The operand of 32- or 64-bit sum, difference or bitwise operation `t` that is a folded shift by a
 /// constant (`FOLD_SHOP`): `t.b`, else `t.a`; VNONE when neither is.
-pub(package) const fn shop_side(b: &Body, pfold: &Vector<bool>, t: Inst) Value {
+pub(package) const fn shop_side(b: &Body, pfold: &Vector<bool>, t: Inst) Value
+    panics if true
+    ensures |r| r == VNONE || r as int < b.insts.view().len()
+{
     let ops = t.op == O_ADD || t.op == O_SUB || t.op == O_AND || t.op == O_OR || t.op == O_XOR;
     if !ops || !is_int(t.ty) || t.ty == T_I128 {
         return VNONE;
@@ -11227,9 +11304,13 @@ const fn negated(b: &Body, v: Value, s: Value, w: u64, masks: bool) bool {
         }
     }
     let p = b.insts[u as usize];
-    let c = int_const(b, p.a);
-    let n = if p.op == O_SUB && c != u64::MAX && (masked && c % w == 0 || c == w) {
-        p.b
+    let n = if p.op == O_SUB {
+        let c = int_const(b, p.a);
+        if c != u64::MAX && (masked && c % w == 0 || c == w) {
+            p.b
+        } else {
+            VNONE
+        }
     } else if p.op == O_NEG && masked {
         p.a
     } else {
@@ -11248,7 +11329,10 @@ const fn negated(b: &Body, v: Value, s: Value, w: u64, masks: bool) bool {
 
 /// The shift a scaled index of an address takes (`lea_of`): 1 to 3 for a shift left by that constant, else
 /// 0.
-pub(package) const fn lea_shift(b: &Body, v: Value) u32 {
+pub(package) const fn lea_shift(b: &Body, v: Value) u32
+    panics if true
+    ensures |r| r == 0 || v as int < b.insts.view().len()
+{
     if !is_inst(v) || b.insts[v as usize].op != O_SHL {
         return 0;
     }
@@ -11459,7 +11543,10 @@ pub(package) const fn lane_slide(b: &Body, t: Inst) u32 {
 
 /// Whether `t` of `b` is a scalar float `fadd` of lanes 0 and 1 (in either order) of one float vector of two
 /// lanes (`FOLD_LANE_PAIR`).
-pub(package) const fn lane_pair(b: &Body, t: Inst) bool {
+pub(package) const fn lane_pair(b: &Body, t: Inst) bool
+    panics if true
+    ensures |r| !r || t.a as int < b.insts.view().len() && t.b as int < b.insts.view().len()
+{
     if t.op != O_FADD || is_vec(t.ty) || !is_inst(t.a) || !is_inst(t.b) {
         return false;
     }
@@ -11484,7 +11571,10 @@ pub(package) const fn lane0_op(b: &Body, pfold: &Vector<bool>, t: Inst) bool {
 }
 
 /// The float vector of 8 or 16 bytes whose lane 0 value `v` reads (`vextract`), VNONE when not one.
-pub(package) const fn lane0_of(b: &Body, v: Value) Value {
+pub(package) const fn lane0_of(b: &Body, v: Value) Value
+    panics if true
+    ensures |r| r == VNONE || v as int < b.insts.view().len()
+{
     if !is_inst(v) {
         return VNONE;
     }
@@ -11636,7 +11726,10 @@ pub(package) const fn shl_fits(b: &Body, t: Inst, k: u64) bool {
 }
 
 /// Whether `v` of `b` is an integer constant; its bits in `out`.
-pub(package) const fn const_of(b: &Body, v: Value, out: &mut u64) bool {
+pub(package) const fn const_of(b: &Body, v: Value, out: &mut u64) bool
+    panics if true
+    ensures |r| !r || v as int < b.insts.view().len()
+{
     if (v & (VPARAM | VFLAG)) != 0 {
         return false;
     }

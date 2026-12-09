@@ -1210,7 +1210,9 @@ extend<A: Allocator> String<A> {
     // --- search --------------------------------------------------------------------------------.
 
     /// True when the bytes begin with `prefix`.
-    pub const fn starts_with(self: &String<A>, prefix: str) bool {
+    pub const fn starts_with(self: &String<A>, prefix: str) bool
+        ensures |r| !r || prefix.len() <= self.len()
+    {
         if prefix.len() > self.len() {
             return false;
         }
@@ -1221,7 +1223,9 @@ extend<A: Allocator> String<A> {
     }
 
     /// True when the bytes end with `suffix`.
-    pub const fn ends_with(self: &String<A>, suffix: str) bool {
+    pub const fn ends_with(self: &String<A>, suffix: str) bool
+        ensures |r| !r || suffix.len() <= self.len()
+    {
         let n = self.len();
         if suffix.len() > n {
             return false;
@@ -1233,7 +1237,9 @@ extend<A: Allocator> String<A> {
     }
 
     /// First index of byte `b`, or `len` (a past-the-end sentinel) if absent.
-    pub const fn index_of_byte(self: &String<A>, b: u8) usize {
+    pub const fn index_of_byte(self: &String<A>, b: u8) usize
+        ensures |r| r <= self.len()
+    {
         let n = self.len();
         let p = self.as_ptr();
         for i in 0..n {
@@ -1245,11 +1251,15 @@ extend<A: Allocator> String<A> {
     }
 
     /// Last index of byte `b`, or `len` if absent.
-    pub const fn last_index_of_byte(self: &String<A>, b: u8) usize {
+    pub const fn last_index_of_byte(self: &String<A>, b: u8) usize
+        ensures |r| r <= self.len()
+    {
         let n = self.len();
         let p = self.as_ptr();
         let mut i = n;
-        while i > 0 {
+        while i > 0
+            invariant i <= n
+        {
             i = i - 1;
             if unsafe p[i] == b {
                 return i;
@@ -1277,7 +1287,9 @@ extend<A: Allocator> String<A> {
     }
 
     /// First byte index where `needle` occurs, or `len` if absent (naive O(n*m) window scan).
-    pub const fn find(self: &String<A>, needle: str) usize {
+    pub const fn find(self: &String<A>, needle: str) usize
+        ensures |r| r == self.len() || r + needle.len() <= self.len()
+    {
         let n = self.len();
         if needle.len() == 0 {
             return 0;
@@ -1296,7 +1308,9 @@ extend<A: Allocator> String<A> {
     }
 
     /// Last byte index where `needle` occurs, or `len` if absent.
-    pub const fn rfind(self: &String<A>, needle: str) usize {
+    pub const fn rfind(self: &String<A>, needle: str) usize
+        ensures |r| r == self.len() || r + needle.len() <= self.len()
+    {
         let n = self.len();
         if needle.len() == 0 {
             return n;
@@ -1306,7 +1320,9 @@ extend<A: Allocator> String<A> {
         }
         let p = self.as_ptr();
         let mut i = n - needle.len() + 1; // one past the highest candidate; walk down to 0
-        while i > 0 {
+        while i > 0
+            invariant i <= n - needle.len() + 1
+        {
             i = i - 1;
             if unsafe memcmp(unsafe (p + i), needle.ptr(), needle.len()) == 0 {
                 return i;
@@ -1316,7 +1332,9 @@ extend<A: Allocator> String<A> {
     }
 
     /// True when `needle` occurs as a substring.
-    pub const fn contains(self: &String<A>, needle: str) bool {
+    pub const fn contains(self: &String<A>, needle: str) bool
+        ensures |r| !r || needle.len() <= self.len()
+    {
         return self.find(needle) != self.len();
     }
 

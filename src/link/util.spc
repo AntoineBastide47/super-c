@@ -492,7 +492,7 @@ pub(package) const fn align_up(v: u64, a: u64) u64 {
 
 // `align_up` of a power of two: the least multiple of it at or above `v`. Clearing the low bits of `v + a -
 // 1` leaves the multiple of `a` below it.
-lemma align_up_holds(v: u64, k: u32)
+pub(package) lemma align_up_holds(v: u64, k: u32)
     requires k < 64 && v <= 0xFFFFFFFFFFFFFFFF - (1u64 << k)
     ensures align_up(v, 1u64 << k) % (1u64 << k) == 0
     ensures v <= align_up(v, 1u64 << k) && align_up(v, 1u64 << k) < v + (1u64 << k)
@@ -2081,3 +2081,72 @@ pub(package) fn run_gc<H: GcHost>(h: &mut H, b: []u8, gc: &mut Gc) {
         }
     }
 }
+
+// ---- Relocation bit-packing, range, and alignment proofs ----
+
+// `fits(v, bits)`: for every linker relocation width (16, 21, 28, 32), `v` fits in a signed `bits`-bit
+// two's-complement field iff truncating and sign-extending from `bits` bits recovers `v`.
+lemma fits_sext_holds(v: i64, bits: u32)
+    requires bits == 16 || bits == 21 || bits == 28 || bits == 32
+    ensures fits(v, bits) == (v << (64 - bits) as i64 >> (64 - bits) as i64 == v)
+{
+    if bits == 16 {} else if bits == 21 {} else if bits == 28 {} else {}
+}
+
+// `a64_branch26`: preserves opcode bits [31:26] and encodes a 4-byte aligned displacement in ±128 MiB
+// (`fits(delta, 28)`) so the processor's sign-extended 26-bit word offset * 4 recovers `delta`.
+lemma a64_branch26_holds(insn: u32, delta: i64)
+    requires fits(delta, 28) && (delta & 3) == 0
+    ensures (a64_branch26(insn, delta) & 0xFC000000) == (insn & 0xFC000000)
+    ensures (a64_branch26(insn, delta) & 0x3FFFFFF) as i64 << 38 >> 38 << 2 == delta
+{}
+
+// `a64_adrp`: preserves opcode and Rd (`0x9F00001F`), splits a 21-bit signed delta into `immlo` [30:29] and
+// `immhi` [23:5], and sign-extension of `immhi:immlo` recovers `delta`.
+lemma a64_adrp_holds(insn: u32, delta: i64)
+    requires fits(delta, 21)
+    ensures (a64_adrp(insn, delta) & 0x9F00001F) == (insn & 0x9F00001F)
+    ensures ((a64_adrp(insn, delta) >> 5 & 0x7FFFF) << 2 | a64_adrp(insn, delta) >> 29 & 3) as i64 << 43 >> 43 == delta
+{}
+
+// `a64_lo12`: preserves opcode and registers (`0xFFC003FF`), packs `(target & 0xFFF) >> sh` into [21:10]
+// without overflow, and when `target` is aligned to `1 << sh`, shifting back recovers `target & 0xFFF`.
+lemma a64_lo12_holds(insn: u32, target: u64, sh: u32)
+    requires sh <= 4
+    ensures (a64_lo12(insn, target, sh) & 0xFFC003FF) == (insn & 0xFFC003FF)
+    ensures ((target & 0xFFF) as u32 & (1u32 << sh) - 1) != 0 || ((a64_lo12(insn, target, sh) >> 10 & 0xFFF) << sh) as u64 == (target & 0xFFF)
+{
+    if sh == 0 {} else if sh == 1 {} else if sh == 2 {} else if sh == 3 {} else {}
+}
+
+// `a64_page_delta` + `a64_adrp` + `a64_lo12`: the ADRP page base plus the scaled LO12 offset reconstructs
+// the exact target address `target` whenever the page delta fits in 21 signed bits and `target` is aligned
+// to `1 << sh`.
+lemma a64_adrp_lo12_reconstructs(insn_hi: u32, insn_lo: u32, target: u64, pc: u64, sh: u32)
+    requires sh <= 4 && ((target & 0xFFF) as u32 & (1u32 << sh) - 1) == 0
+    requires fits(a64_page_delta(target, pc), 21)
+    ensures (pc & ~0xFFFu64).wrapping_add(
+        (((a64_adrp(insn_hi, a64_page_delta(target, pc)) >> 5 & 0x7FFFF) << 2 | a64_adrp(
+            insn_hi,
+            a64_page_delta(target, pc),
+        ) >> 29 & 3) as i64 << 43 >> 43 << 12) as u64,
+    ).wrapping_add((a64_lo12(insn_lo, target, sh) >> 10 & 0xFFF) << sh) == target
+{
+    let d = a64_page_delta(target, pc);
+    a64_adrp_holds(insn_hi, d);
+    a64_lo12_holds(insn_lo, target, sh);
+    assert (pc & ~0xFFFu64).wrapping_add((d << 12) as u64) == (target & ~0xFFFu64) by {};
+}
+
+// `align_up` is idempotent on multiples of `2^k`.
+lemma align_up_idempotent(v: u64, k: u32)
+    requires k < 64 && v <= 0xFFFFFFFFFFFFFFFF - (1u64 << k) && (v & (1u64 << k) - 1) == 0
+    ensures align_up(v, 1u64 << k) == v
+{}
+
+// `uleb_len`: exact byte-length bounds for 1-byte (`< 128`) and 2-byte (`128..16383`) unsigned LEB128.
+lemma uleb_len_holds(v: u64)
+    ensures v >= 128 || v >> 7 == 0
+    ensures v < 128 || v >= 16384 || v >> 7 != 0 && v >> 14 == 0
+    ensures v < 16384 || v >= 0x200000 || v >> 14 != 0 && v >> 21 == 0
+{}

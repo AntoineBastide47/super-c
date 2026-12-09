@@ -1926,3 +1926,131 @@ lemma cas_fields(size: u32, a: bool, r: bool, rs: u32, rt: u32, rn: u32)
     ensures (cas(size, a, r, rs, rt, rn) & 31) == rt
     ensures (cas(size, a, r, rs, rt, rn) >> 5 & 31) == rn
 {}
+
+// `msize` and `uimm_fits`: access log2-size is 0..4, and any fitting offset is non-negative, aligned to
+// `1 << msize(m)`, fits the 12-bit scaled field of `ldst_uimm`, and round-trips through `ldst_uimm`.
+lemma uimm_fits_holds(m: u32, load: bool, rt: u32, rn: u32, off: i64)
+    requires m <= M_VQ && rt < 32 && rn < 32
+    ensures msize(m) <= 4
+    ensures !uimm_fits(m, off) || off >= 0 && off >> msize(m) as i64 < 4096 && off >> msize(m) as i64 << msize(m) as i64 == off
+    ensures !uimm_fits(m, off) || (ldst_uimm(m, load, rt, rn, off as u32) >> 10 & 0xFFF) as i64 << msize(m) as i64 == off
+{
+    let s = msize(m);
+    if uimm_fits(m, off) {
+        if s == 0 {
+            assert off >> 0 << 0 == off by {};
+        } else if s == 1 {
+            assert (off & 1) == 0 && off >> 1 < 4096 by {};
+            assert off >> 1 << 1 == off by {};
+        } else if s == 2 {
+            assert (off & 3) == 0 && off >> 2 < 4096 by {};
+            assert off >> 2 << 2 == off by {};
+        } else if s == 3 {
+            assert (off & 7) == 0 && off >> 3 < 4096 by {};
+            assert off >> 3 << 3 == off by {};
+        } else {
+            assert s == 4 && (off & 15) == 0 && off >> 4 < 4096 by {};
+            assert off >> 4 << 4 == off by {};
+        }
+    }
+}
+
+// `minmax_imm_fits`: even opcodes (SMAX/SMIN) sign-extend 8 bits, odd opcodes (UMAX/UMIN) zero-extend 8 bits.
+lemma minmax_imm_fits_holds(opc: u32, imm: i64)
+    requires opc < 4 && minmax_imm_fits(opc, imm)
+    ensures (opc & 1) != 0 || (((imm as u32 & 0xFF) as u8) as i8) as i64 == imm
+    ensures (opc & 1) == 0 || (imm as u32 & 0xFF) as i64 == imm
+{}
+
+// `brk`: 16-bit immediate field round-trips cleanly.
+lemma brk_fields(imm: u32)
+    requires imm < 65536
+    ensures (brk(imm) >> 5 & 0xFFFF) == imm
+    ensures (brk(imm) & 0xFFE0001F) == 0xD4200000
+{}
+
+// Arm ARM `VFPExpandImm`: the exact IEEE-754 bits that `FMOV (immediate)` expands `imm8` into.
+const fn fp_imm8_decode(d: bool, imm8: u32) u64 {
+    let a = (imm8 >> 7 & 1) as u64;
+    let b = (imm8 >> 6 & 1) as u64;
+    let nb = b ^ 1;
+    let rest = (imm8 & 0x3F) as u64;
+    if d {
+        let rep = ast::pick(b != 0, 0xFFu64, 0u64);
+        return a << 63 | nb << 62 | rep << 54 | rest << 48;
+    }
+    let rep = ast::pick(b != 0, 0x1Fu64, 0u64);
+    return a << 31 | nb << 30 | rep << 25 | rest << 19;
+}
+
+// `fp_imm8` soundness: whenever it succeeds, the 8-bit immediate expands back to the exact float bits.
+lemma fp_imm8_sound(d: bool, bits: u64)
+    ensures fp_imm8(d, bits) == 0xFFFFFFFF || fp_imm8(d, bits) < 256 && fp_imm8_decode(d, fp_imm8(d, bits)) == bits
+{}
+
+// `fp_imm8` completeness: every 8-bit immediate round-trips through `fp_imm8_decode` and `fp_imm8`.
+@prove_exhaustive
+lemma fp_imm8_complete(d: bool, imm8: u32)
+    requires imm8 < 256
+    ensures fp_imm8(d, fp_imm8_decode(d, imm8)) == imm8
+{}
+
+// `fmov_imm` and SVE encoders: all fields sit in disjoint bit ranges and decode back cleanly.
+lemma fmov_imm_fields(d: bool, rd: u32, imm8: u32)
+    requires rd < 32 && imm8 < 256
+    ensures (fmov_imm(d, rd, imm8) & 31) == rd
+    ensures (fmov_imm(d, rd, imm8) >> 13 & 0xFF) == imm8
+    ensures (fmov_imm(d, rd, imm8) >> 22 & 3) == ast::pick(d, 1u32, 0u32)
+{}
+
+lemma sve_ptrue_fields(sz: u32, pd: u32, pat: u32)
+    requires sz < 4 && pd < 16 && pat < 32
+    ensures (sve_ptrue(sz, pd, pat) & 15) == pd
+    ensures (sve_ptrue(sz, pd, pat) >> 5 & 31) == pat
+    ensures (sve_ptrue(sz, pd, pat) >> 22 & 3) == sz
+{}
+
+lemma sve_cmpne_imm_fields(sz: u32, pd: u32, pg: u32, zn: u32, imm: i32)
+    requires sz < 4 && pd < 16 && pg < 8 && zn < 32 && imm >= -16 && imm < 16
+    ensures (sve_cmpne_imm(sz, pd, pg, zn, imm) & 15) == pd
+    ensures (sve_cmpne_imm(sz, pd, pg, zn, imm) >> 5 & 31) == zn
+    ensures (sve_cmpne_imm(sz, pd, pg, zn, imm) >> 10 & 7) == pg
+    ensures sext(sve_cmpne_imm(sz, pd, pg, zn, imm) >> 16 & 31, 5) == imm as i64
+    ensures (sve_cmpne_imm(sz, pd, pg, zn, imm) >> 22 & 3) == sz
+{}
+
+lemma sve_ld1_st1_fields(sz: u32, zt: u32, pg: u32, xn: u32)
+    requires sz < 4 && zt < 32 && pg < 8 && xn < 32
+    ensures (sve_ld1(sz, zt, pg, xn) & 31) == zt
+    ensures (sve_ld1(sz, zt, pg, xn) >> 5 & 31) == xn
+    ensures (sve_ld1(sz, zt, pg, xn) >> 10 & 7) == pg
+    ensures (sve_ld1(sz, zt, pg, xn) >> 21 & 3) == sz && (sve_ld1(sz, zt, pg, xn) >> 23 & 3) == sz
+    ensures (sve_st1(sz, zt, pg, xn) & 31) == zt
+    ensures (sve_st1(sz, zt, pg, xn) >> 5 & 31) == xn
+    ensures (sve_st1(sz, zt, pg, xn) >> 10 & 7) == pg
+    ensures (sve_st1(sz, zt, pg, xn) >> 21 & 3) == sz && (sve_st1(sz, zt, pg, xn) >> 23 & 3) == sz
+{}
+
+lemma sve_sel_fields(sz: u32, zd: u32, pv: u32, zn: u32, zm: u32)
+    requires sz < 4 && zd < 32 && pv < 16 && zn < 32 && zm < 32
+    ensures (sve_sel(sz, zd, pv, zn, zm) & 31) == zd
+    ensures (sve_sel(sz, zd, pv, zn, zm) >> 5 & 31) == zn
+    ensures (sve_sel(sz, zd, pv, zn, zm) >> 10 & 15) == pv
+    ensures (sve_sel(sz, zd, pv, zn, zm) >> 16 & 31) == zm
+    ensures (sve_sel(sz, zd, pv, zn, zm) >> 22 & 3) == sz
+{}
+
+// Splitting a 24-bit `add`/`sub` immediate into `(m >> 12) << 12` plus `m & 0xFFF` fits two 12-bit
+// `addsub_imm` instructions and computes the exact 32-bit and 64-bit sum/difference.
+lemma addsub_24_split_holds(a: u64, m: u64)
+    requires m < 1u64 << 24
+    ensures m >> 12 < 4096 && (m & 0xFFF) < 4096
+    ensures a.wrapping_add(m >> 12 << 12).wrapping_add(m & 0xFFF) == a.wrapping_add(m)
+    ensures a.wrapping_sub(m >> 12 << 12).wrapping_sub(m & 0xFFF) == a.wrapping_sub(m)
+    ensures (a as u32).wrapping_add((m >> 12 << 12) as u32).wrapping_add((m & 0xFFF) as u32) == (a as u32).wrapping_add(
+        m as u32,
+    )
+    ensures (a as u32).wrapping_sub((m >> 12 << 12) as u32).wrapping_sub((m & 0xFFF) as u32) == (a as u32).wrapping_sub(
+        m as u32,
+    )
+{}

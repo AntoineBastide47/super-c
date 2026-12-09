@@ -948,3 +948,151 @@ fn emit(b: &mut Body, sw: &Sw, i: Inst) Value {
 fn konst(b: &mut Body, sw: &Sw, ty: u8, v: u64) Value {
     return emit(b, sw, Inst { op: O_ICONST, ty: ty, aux: 0, a: v as u32, b: (v >> 32) as u32, c: VNONE });
 }
+
+// `switch_span`: flipping the sign bit `sb = 1 << (bits - 1)` turns signed order into unsigned order,
+// and subtracting the unflipped signed minimum `slo ^ sb` modulo `2^bits` equals subtracting `slo` from
+// the flipped value, so `v - lo <=u span - 1` tests exact signed membership without wraparound.
+lemma switch_span_signed_order(v: u64, slo: u64, shi: u64, bits: u32)
+    requires bits == 8 || bits == 16 || bits == 32 || bits == 64
+    requires v <= trunc_bits(~0u64, bits) && slo <= shi && shi <= trunc_bits(~0u64, bits)
+    ensures (v.wrapping_sub(slo ^ 1u64 << (bits - 1) as u64) & trunc_bits(~0u64, bits)) == ((v ^ 1u64 << (bits - 1) as u64).wrapping_sub(
+        slo,
+    ) & trunc_bits(~0u64, bits))
+    ensures (v.wrapping_sub(slo ^ 1u64 << (bits - 1) as u64) & trunc_bits(~0u64, bits)) <= shi - slo == (sign_extend(
+        v,
+        bits,
+    ) >= sign_extend(slo ^ 1u64 << (bits - 1) as u64, bits) && sign_extend(v, bits) <= sign_extend(
+        shi ^ 1u64 << (bits - 1) as u64,
+        bits,
+    ))
+{
+    if bits == 8 || bits == 16 || bits == 32 {} else {}
+}
+
+// `build`: two ranges `[alo, ahi]` and `[alo ^ m, ahi ^ m]` differing in one bit `m` above `alo ^ ahi`
+// match `x` iff `(x & ~m) - (alo & ~m) <=u ahi - alo` (and `(x & ~m) == (alo & ~m)` when `alo == ahi`).
+lemma bit_mask_merge(x: u64, alo: u64, ahi: u64, m: u64)
+    requires m != 0 && (m & m - 1) == 0 && alo <= ahi && (alo ^ ahi) < m
+    ensures (x >= alo && x <= ahi || x >= (alo ^ m) && x <= (ahi ^ m)) == (x & ~m).wrapping_sub(alo & ~m) <= ahi - alo
+    ensures alo != ahi || (x == alo || x == (alo ^ m)) == ((x & ~m) == (alo & ~m))
+{
+    assert (alo & m) == (ahi & m) && (alo & ~m) <= (ahi & ~m) && (ahi & ~m) - (alo & ~m) == ahi - alo by {};
+    let xm = x & ~m;
+    let al = alo & ~m;
+    let ah = ahi & ~m;
+    assert xm.wrapping_sub(al) <= ah - al == (xm >= al && xm <= ah) by {};
+    if (x & m) == (alo & m) {
+        assert (x >= alo && x <= ahi) == (xm >= al && xm <= ah) by {};
+        assert !(x >= (alo ^ m) && x <= (ahi ^ m)) by {};
+    } else {
+        assert (x >= (alo ^ m) && x <= (ahi ^ m)) == (xm >= al && xm <= ah) by {};
+        assert !(x >= alo && x <= ahi) by {};
+    }
+}
+
+// `bit_test`: when `base == 0 && hi < 64` and `mask` has no bits set above `span`, `x <= hi` guarantees
+// `x < 64` and `((mask >> x) & 1) != 0` equals `(x <= span) && ((mask >> (x & 63)) & 1) != 0`.
+lemma bit_test_uncovered_no_range(x: u64, span: u64, mask: u64)
+    requires span < 64 && x < 64 && (span == 63 || mask >> span + 1 == 0)
+    ensures (mask >> x & 1) != 0 == (x <= span && (mask >> (x & 63) & 1) != 0)
+{}
+
+// `table`: for every power-of-two lane width `w` in {1, 2, 4, 8, 16, 32, 64}, packing `c` at
+// `(v - base) * w` and reading `(tab >> (((x - base) << log2(w)) & 63)) & mask_w` recovers `c` for
+// `x == v`, leaves other slots untouched, and needs no range check or `& 63` when `base == 0 && x <= hi`.
+lemma reg_table_pack_1(tab: u64, idx: u64, c: u64)
+    requires idx < 64 && c <= 1 && (tab >> idx & 1) == 0
+    ensures ((tab | c << idx) >> idx & 1) == c
+    ensures idx == (idx & 63)
+{}
+
+lemma reg_table_pack_2(tab: u64, idx: u64, c: u64)
+    requires idx < 32 && c <= 3 && (tab >> (idx << 1) & 3) == 0
+    ensures ((tab | c << (idx << 1)) >> (idx << 1) & 3) == c
+    ensures idx << 1 < 64 && idx << 1 == (idx << 1 & 63)
+{}
+
+lemma reg_table_pack_4(tab: u64, idx: u64, c: u64)
+    requires idx < 16 && c <= 15 && (tab >> (idx << 2) & 15) == 0
+    ensures ((tab | c << (idx << 2)) >> (idx << 2) & 15) == c
+    ensures idx << 2 < 64 && idx << 2 == (idx << 2 & 63)
+{}
+
+lemma reg_table_pack_8_16_32(tab: u64, idx: u64, c: u64, lw: u64)
+    requires lw == 3 && idx < 8 && c <= 0xFF || lw == 4 && idx < 4 && c <= 0xFFFF || lw == 5 && idx < 2 && c <= 0xFFFFFFFF
+    requires (tab >> (idx << lw) & (1u64 << (1u64 << lw)) - 1) == 0
+    ensures ((tab | c << (idx << lw)) >> (idx << lw) & (1u64 << (1u64 << lw)) - 1) == c
+    ensures idx << lw < 64 && idx << lw == (idx << lw & 63)
+{
+    if lw == 3 {} else if lw == 4 {} else {}
+}
+
+// `linear_table`: affine specializations (`step == 1`, `step == -1`, `step == 2^k`) match
+// `(c0 + step * q) & rmask` modulo `2^rbits`.
+lemma linear_table_neg1(c0: u64, q: u64, rbits: u32)
+    requires rbits == 8 || rbits == 16 || rbits == 32 || rbits == 64
+    ensures (c0.wrapping_add(trunc_bits(~0u64, rbits).wrapping_mul(q)) & trunc_bits(~0u64, rbits)) == (c0.wrapping_sub(
+        q,
+    ) & trunc_bits(~0u64, rbits))
+{
+    if rbits == 8 {
+        assert 0xFFu64.wrapping_mul(q) == (q << 8).wrapping_sub(q) by {};
+    } else if rbits == 16 {
+        assert 0xFFFFu64.wrapping_mul(q) == (q << 16).wrapping_sub(q) by {};
+    } else if rbits == 32 {
+        assert 0xFFFFFFFFu64.wrapping_mul(q) == (q << 32).wrapping_sub(q) by {};
+    } else {
+        assert 0xFFFFFFFFFFFFFFFFu64.wrapping_mul(q) == 0u64.wrapping_sub(q) by {};
+    }
+}
+
+lemma shl_step(x: u64, k: u64)
+    requires k >= 1 && k < 64
+    ensures (x << k - 1).wrapping_mul(2) == x << k
+{
+    let y = x << k - 1;
+    assert y.wrapping_mul(2) == y << 1 by {};
+    assert x << k - 1 << 1 == x << k by {};
+}
+
+lemma wmul_assoc2(a: u64, q: u64)
+    ensures a.wrapping_mul(2).wrapping_mul(q) == a.wrapping_mul(q).wrapping_mul(2)
+{}
+
+lemma mul_pow2_shl(q: u64, k: u64)
+    requires k < 64
+    decreases k
+    ensures (1u64 << k).wrapping_mul(q) == q << k
+{
+    if k > 0 {
+        let p = 1u64 << k - 1;
+        mul_pow2_shl(q, k - 1);
+        shl_step(1u64, k);
+        wmul_assoc2(p, q);
+        shl_step(q, k);
+    }
+}
+
+lemma linear_table_pow2(c0: u64, q: u64, k: u64, rbits: u32)
+    requires (rbits == 8 || rbits == 16 || rbits == 32 || rbits == 64) && k < rbits as u64
+    ensures (c0.wrapping_add((1u64 << k).wrapping_mul(q)) & trunc_bits(~0u64, rbits)) == (c0.wrapping_add(q << k) & trunc_bits(
+        ~0u64,
+        rbits,
+    ))
+{
+    mul_pow2_shl(q, k);
+}
+
+lemma linear_table_unit(c0: u64, q: u64, rbits: u32)
+    requires rbits == 8 || rbits == 16 || rbits == 32 || rbits == 64
+    ensures (c0.wrapping_add(1u64.wrapping_mul(q)) & trunc_bits(~0u64, rbits)) == (c0.wrapping_add(q) & trunc_bits(
+        ~0u64,
+        rbits,
+    ))
+{}
+
+// Covering range check elimination (`use_symbol_table`, `table`, `linear_table`).
+lemma covering_range_no_check(x: u64, top: u64, hi: u64)
+    requires x <= top && top <= hi
+    ensures x <= hi
+{}

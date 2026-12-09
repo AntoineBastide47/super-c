@@ -482,6 +482,11 @@ extend MoveFlow {
         return (self.mi.capacity() * sizeof(u64) + self.di.capacity() * sizeof(u64) + self.mm.capacity() * sizeof(u64) + self.errs.capacity() * sizeof(MoveErr) + self.s_reached.capacity() * sizeof(bool) + self.s_queue.capacity() * sizeof(u32) + self.s_queued.capacity() * sizeof(bool) + self.s_scratch.capacity() * sizeof(u32) + self.s_sub.capacity() * sizeof(u32) + (self.s_ctx.mi.capacity() + self.s_ctx.di.capacity() + self.s_ctx.mm.capacity()) * 8) as u64;
     }
 
+    /// True when block `bi` is reachable from `b.entry` in the solved CFG.
+    pub(package) const fn reached(self: &Self, bi: u32) bool {
+        return bi as usize < self.s_reached.len() && self.s_reached[bi as usize];
+    }
+
     /// May move path `path` hold a value just before `point` of block `bi` (after `build_into`)? The
     /// block's state-changing events before the point replay over its entry row. A path holds a value
     /// when a path of its subtree may be initialized and is a leaf or has storage no child tracks
@@ -726,3 +731,143 @@ extend MoveFlow {
         }
     }
 }
+
+// ---- Dataflow lattice, transfer-function, and termination-bound proofs -----------------------------------
+
+spec fn df_sub(a: u64, b: u64) bool {
+    return (a & ~b) == 0;
+}
+
+spec fn df_bit(w: u64, b: u64) bool
+    requires b < 64
+{
+    return (w >> b & 1u64) != 0;
+}
+
+/// Backward liveness word transfer: `live_in = use | (live_out & ~def)`.
+spec fn live_transfer(use_w: u64, def_w: u64, out_w: u64) u64 {
+    return use_w | out_w & ~def_w;
+}
+
+/// Liveness transfer is monotone in `live_out` and preserves exact gen/kill semantics.
+lemma df_liveness_transfer_sound(use_w: u64, def_w: u64, o1: u64, o2: u64)
+    requires df_sub(o1, o2)
+    ensures df_sub(live_transfer(use_w, def_w, o1), live_transfer(use_w, def_w, o2))
+    ensures df_sub(use_w, live_transfer(use_w, def_w, o1))
+    ensures (live_transfer(use_w, def_w, o1) & (def_w & ~use_w)) == 0u64
+    ensures df_sub(o1 & ~def_w, live_transfer(use_w, def_w, o1))
+{}
+
+/// Liveness join strict-progress invariant: joining `add_w` into `old_w` preserves every set bit
+/// (`df_sub(old_w, old_w | add_w)`), and whenever the word changes (`(old_w | add_w) != old_w`),
+/// at least one previously-clear bit becomes set (`(add_w & ~old_w) != 0`), so each 64-bit word
+/// can change at most 64 times.
+lemma df_liveness_termination_bound(old_w: u64, add_w: u64)
+    ensures df_sub(old_w, old_w | add_w)
+    ensures (old_w | add_w) != old_w == ((add_w & ~old_w) != 0u64)
+    ensures (old_w | add_w | add_w) == (old_w | add_w)
+{}
+
+/// Move/init lattice partial order: maybe-init and maybe-moved grow; definitely-init shrinks.
+spec fn mf_le(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64) bool {
+    return df_sub(mi1, mi2) && df_sub(di2, di1) && df_sub(mm1, mm2);
+}
+
+/// Move/init lattice well-formedness: every definitely-initialized path is also maybe-initialized.
+spec fn mf_wf(mi: u64, di: u64) bool {
+    return df_sub(di, mi);
+}
+
+/// Move/init lattice order is reflexive, antisymmetric, and transitive.
+lemma df_mf_order_laws(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64, mi3: u64, di3: u64, mm3: u64)
+    ensures mf_le(mi1, di1, mm1, mi1, di1, mm1)
+    ensures mf_le(mi1, di1, mm1, mi2, di2, mm2) && mf_le(mi2, di2, mm2, mi1, di1, mm1) ==> mi1 == mi2 && di1 == di2 && mm1 == mm2
+    ensures mf_le(mi1, di1, mm1, mi2, di2, mm2) && mf_le(mi2, di2, mm2, mi3, di3, mm3) ==> mf_le(
+        mi1,
+        di1,
+        mm1,
+        mi3,
+        di3,
+        mm3,
+    )
+{}
+
+/// Move/init join `(mi1 | mi2, di1 & di2, mm1 | mm2)` is the least upper bound, preserves `di <= mi`,
+/// and detects change iff the incoming state is not already `<=` the target state.
+lemma df_mf_join_laws(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64, umi: u64, udi: u64, umm: u64)
+    ensures mf_le(mi1, di1, mm1, mi1 | mi2, di1 & di2, mm1 | mm2)
+    ensures mf_le(mi2, di2, mm2, mi1 | mi2, di1 & di2, mm1 | mm2)
+    ensures mf_le(mi1, di1, mm1, umi, udi, umm) && mf_le(mi2, di2, mm2, umi, udi, umm) ==> mf_le(
+        mi1 | mi2,
+        di1 & di2,
+        mm1 | mm2,
+        umi,
+        udi,
+        umm,
+    )
+    ensures mf_wf(mi1, di1) && mf_wf(mi2, di2) ==> mf_wf(mi1 | mi2, di1 & di2)
+    ensures ((mi1 | mi2) != mi1 || (di1 & di2) != di1 || (mm1 | mm2) != mm1) == !mf_le(mi2, di2, mm2, mi1, di1, mm1)
+{}
+
+/// `EV_ASSIGN` transfer on subtree mask `m` and ancestor mask `anc`: preserves `di <= mi`, is
+/// monotone in `(mi, di, mm)`, sets `mi`/`di` and clears `mm` on `m`, marks `anc` maybe-init,
+/// and leaves all unrelated paths untouched.
+lemma df_transfer_assign_sound(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64, m: u64, anc: u64)
+    requires mf_le(mi1, di1, mm1, mi2, di2, mm2)
+    ensures mf_le(mi1 | m | anc, di1 | m, mm1 & ~m, mi2 | m | anc, di2 | m, mm2 & ~m)
+    ensures mf_wf(mi1, di1) ==> mf_wf(mi1 | m | anc, di1 | m)
+    ensures df_sub(m, mi1 | m | anc) && df_sub(m, di1 | m) && (mm1 & ~m & m) == 0u64
+    ensures df_sub(anc, mi1 | m | anc)
+    ensures ((mi1 | m | anc) & ~(m | anc)) == (mi1 & ~(m | anc))
+    ensures ((di1 | m) & ~m) == (di1 & ~m)
+    ensures (mm1 & ~m & ~m) == (mm1 & ~m)
+{}
+
+/// `EV_DEAD` transfer on subtree mask `m`: preserves `di <= mi`, is monotone, clears all three bits
+/// on `m`, and frames all other paths.
+lemma df_transfer_dead_sound(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64, m: u64)
+    requires mf_le(mi1, di1, mm1, mi2, di2, mm2)
+    ensures mf_le(mi1 & ~m, di1 & ~m, mm1 & ~m, mi2 & ~m, di2 & ~m, mm2 & ~m)
+    ensures mf_wf(mi1, di1) ==> mf_wf(mi1 & ~m, di1 & ~m)
+    ensures (mi1 & ~m & m) == 0u64 && (di1 & ~m & m) == 0u64 && (mm1 & ~m & m) == 0u64
+    ensures (mi1 & ~m & ~m) == (mi1 & ~m) && (di1 & ~m & ~m) == (di1 & ~m) && (mm1 & ~m & ~m) == (mm1 & ~m)
+{}
+
+/// `EV_MOVE` / `EV_MOVE_CUT` transfer on subtree mask `m`: preserves `di <= mi`, is monotone,
+/// clears `mi`/`di` and sets `mm` on `m`, and frames all other paths.
+lemma df_transfer_move_sound(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64, m: u64)
+    requires mf_le(mi1, di1, mm1, mi2, di2, mm2)
+    ensures mf_le(mi1 & ~m, di1 & ~m, mm1 | m, mi2 & ~m, di2 & ~m, mm2 | m)
+    ensures mf_wf(mi1, di1) ==> mf_wf(mi1 & ~m, di1 & ~m)
+    ensures (mi1 & ~m & m) == 0u64 && (di1 & ~m & m) == 0u64 && df_sub(m, mm1 | m)
+    ensures (mi1 & ~m & ~m) == (mi1 & ~m) && (di1 & ~m & ~m) == (di1 & ~m) && ((mm1 | m) & ~m) == (mm1 & ~m)
+{}
+
+/// Easy-block fast path (`MoveFlow::build_into`): when `(mm & um) | (um & ~di) == 0`, every used
+/// path is definitely initialized and not maybe-moved, and any local assign `a` in the block keeps
+/// that invariant true.
+lemma df_easy_block_sound(di: u64, mm: u64, um: u64, a: u64, bit: u64)
+    requires bit < 64 && (mm & um | um & ~di) == 0u64 && df_bit(um, bit)
+    ensures df_bit(di, bit) && !df_bit(mm, bit)
+    ensures df_bit(di | a, bit) && !df_bit(mm & ~a, bit)
+{}
+
+/// Move/init fixpoint strict-progress invariant: every non-trivial join moves strictly upward in
+/// `mf_le` by flipping at least one `mi`/`mm` bit from 0 to 1 or one `di` bit from 1 to 0, and
+/// joining is idempotent once absorbed.
+lemma df_moveflow_termination_bound(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64)
+    ensures mf_le(mi1, di1, mm1, mi1 | mi2, di1 & di2, mm1 | mm2)
+    ensures ((mi1 | mi2) != mi1 || (di1 & di2) != di1 || (mm1 | mm2) != mm1) == ((mi2 & ~mi1) != 0u64 || (di1 & ~di2) != 0u64 || (mm2 & ~mm1) != 0u64)
+    ensures (mi1 | mi2 | mi2) == (mi1 | mi2) && (di1 & di2 & di2) == (di1 & di2) && (mm1 | mm2 | mm2) == (mm1 | mm2)
+{}
+
+/// Unchecked bit-index bounds for `bit_get`/`bit_set`/`bit_clear` over `ceil(npaths/64)` words.
+lemma df_bit_index_bounds(npaths: nat, i: nat)
+    requires i < npaths
+    ensures i / 64 < if npaths == 0 {
+        1
+    } else {
+        (npaths + 63) / 64
+    }
+    ensures i % 64 < 64
+{}

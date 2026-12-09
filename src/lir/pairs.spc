@@ -586,3 +586,108 @@ lemma byte_words(l: u64, h: u64, k: usize)
     ensures k >= 8 || (((h as u128 << 64usize | l) >> 8 * k) as u64 & 0xFF) == (l >> 8 * k as u64 & 0xFF)
     ensures k < 8 || (((h as u128 << 64usize | l) >> 8 * k) as u64 & 0xFF) == (h >> 8 * (k - 8) as u64 & 0xFF)
 {}
+
+// ---- Specialized zero-word and constant-shift word forms, proved ----
+
+// Zero low/high word eliminations for add, sub and neg.
+lemma add_sub_neg_zero_words(al: u64, ah: u64, bl: u64, bh: u64)
+    ensures bl == lo128(O_ADD, 0, ah, bl, bh) && w64(O_ADD, ah, bh) == hi128(O_ADD, 0, ah, bl, bh)
+    ensures al == lo128(O_ADD, al, ah, 0, bh) && w64(O_ADD, ah, bh) == hi128(O_ADD, al, ah, 0, bh)
+    ensures al == lo128(O_SUB, al, ah, 0, bh) && w64(O_SUB, ah, bh) == hi128(O_SUB, al, ah, 0, bh)
+    ensures 0 == lo128(O_NEG, 0, ah, 0, 0) && w64(O_NEG, ah, 0) == hi128(O_NEG, 0, ah, 0, 0)
+{}
+
+// Zero-word eliminations for 128-bit multiplication (including widening 64x64 -> 128).
+lemma mul_zero_both_hi(al: u64, bl: u64)
+    ensures w64(O_MUL, al, bl) == lo128(O_MUL, al, 0, bl, 0)
+    ensures le::mul_high(false, al, bl, 64) == hi128(O_MUL, al, 0, bl, 0)
+{
+    mul_words(al, 0, bl, 0);
+}
+
+lemma mul_zero_a_hi(al: u64, bl: u64, bh: u64)
+    ensures w64(O_ADD, le::mul_high(false, al, bl, 64), w64(O_MUL, al, bh)) == hi128(O_MUL, al, 0, bl, bh)
+{
+    mul_words(al, 0, bl, bh);
+}
+
+lemma mul_zero_b_hi(al: u64, ah: u64, bl: u64)
+    ensures w64(O_ADD, le::mul_high(false, al, bl, 64), w64(O_MUL, ah, bl)) == hi128(O_MUL, al, ah, bl, 0)
+{
+    mul_words(al, ah, bl, 0);
+}
+
+lemma mul_zero_lo_words(al: u64, ah: u64, bl: u64, bh: u64)
+    ensures 0 == lo128(O_MUL, 0, ah, bl, bh) && w64(O_MUL, ah, bl) == hi128(O_MUL, 0, ah, bl, bh)
+    ensures 0 == lo128(O_MUL, al, ah, 0, bh) && w64(O_MUL, al, bh) == hi128(O_MUL, al, ah, 0, bh)
+{
+    mul_words(0, ah, bl, bh);
+    mul_words(al, ah, 0, bh);
+}
+
+// Comparison with equal high words or against zero.
+lemma cmp_fast_words(c: u16, al: u64, ah: u64, bl: u64)
+    requires c <= C_UGE
+    ensures c > C_NE || le::icmp(c, T_I64, 8, al, bl) == le::icmp128(c, al, ah, bl, ah)
+    ensures c > C_NE || le::icmp(c, T_I64, 8, w64(O_OR, al, ah), 0) == le::icmp128(c, al, ah, 0, 0)
+    ensures c > C_NE || le::icmp(c, T_I64, 8, w64(O_OR, al, ah), 0) == le::icmp128(c, 0, 0, al, ah)
+    ensures c <= C_NE || le::icmp(
+        if c <= C_SGE {
+            c + 4
+        } else {
+            c
+        },
+        T_I64,
+        8,
+        al,
+        bl,
+    ) == le::icmp128(c, al, ah, bl, ah)
+{
+    if c <= C_NE {
+        cmp_words_eq(c, al, ah, bl, ah);
+        cmp_words_eq(c, al, ah, 0, 0);
+        cmp_words_eq(c, 0, 0, al, ah);
+    } else {
+        cmp_words_order(c, al, ah, bl, ah);
+    }
+}
+
+// Constant-shift word forms: shift by 0, by 1..63, by 64, and by 65..127.
+lemma shift_const_zero_and_64(l: u64, h: u64)
+    ensures l == lo128(O_SHL, l, h, 0, 0) && h == hi128(O_SHL, l, h, 0, 0)
+    ensures l == lo128(O_LSHR, l, h, 0, 0) && h == hi128(O_LSHR, l, h, 0, 0)
+    ensures l == lo128(O_ASHR, l, h, 0, 0) && h == hi128(O_ASHR, l, h, 0, 0)
+    ensures 0 == lo128(O_SHL, l, h, 64, 0) && l == hi128(O_SHL, l, h, 64, 0)
+    ensures h == lo128(O_LSHR, l, h, 64, 0) && 0 == hi128(O_LSHR, l, h, 64, 0)
+    ensures h == lo128(O_ASHR, l, h, 64, 0) && w64(O_ASHR, h, 63) == hi128(O_ASHR, l, h, 64, 0)
+{}
+
+lemma shl_const_in(l: u64, h: u64, k: u64)
+    requires k >= 1 && k < 64
+    ensures w64(O_SHL, l, k) == lo128(O_SHL, l, h, k, 0)
+    ensures w64(O_OR, w64(O_SHL, h, k), w64(O_LSHR, l, 64 - k)) == hi128(O_SHL, l, h, k, 0)
+{}
+
+lemma shr_const_in(l: u64, h: u64, k: u64)
+    requires k >= 1 && k < 64
+    ensures w64(O_OR, w64(O_LSHR, l, k), w64(O_SHL, h, 64 - k)) == lo128(O_LSHR, l, h, k, 0)
+    ensures w64(O_LSHR, h, k) == hi128(O_LSHR, l, h, k, 0)
+    ensures w64(O_OR, w64(O_LSHR, l, k), w64(O_SHL, h, 64 - k)) == lo128(O_ASHR, l, h, k, 0)
+    ensures w64(O_ASHR, h, k) == hi128(O_ASHR, l, h, k, 0)
+{
+    ashr_hi_word_in(l, h, k);
+}
+
+lemma shift_const_past(l: u64, h: u64, k: u64)
+    requires k > 64 && k < 128
+    ensures 0 == lo128(O_SHL, l, h, k, 0) && w64(O_SHL, l, k - 64) == hi128(O_SHL, l, h, k, 0)
+    ensures w64(O_LSHR, h, k - 64) == lo128(O_LSHR, l, h, k, 0) && 0 == hi128(O_LSHR, l, h, k, 0)
+    ensures w64(O_ASHR, h, k - 64) == lo128(O_ASHR, l, h, k, 0) && w64(O_ASHR, h, 63) == hi128(O_ASHR, l, h, k, 0)
+{}
+
+// Per-word bitwise constant identities (`bit_word`).
+lemma bit_word_identities(x: u64)
+    ensures w64(O_AND, x, 0) == 0 && w64(O_AND, 0, x) == 0 && w64(O_AND, x, ~0u64) == x && w64(O_AND, ~0u64, x) == x
+    ensures w64(O_OR, x, 0) == x && w64(O_OR, 0, x) == x && w64(O_OR, x, ~0u64) == ~0u64 && w64(O_OR, ~0u64, x) == ~0u64
+    ensures w64(O_XOR, x, 0) == x && w64(O_XOR, 0, x) == x
+{}

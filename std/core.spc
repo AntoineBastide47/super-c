@@ -7734,7 +7734,9 @@ extend char {
 /// a field out of a value that implements Free (a plain `let x = v.field;` is rejected there: the
 /// destructor cannot run on a partial value). The raw-pointer read/write pair transfers ownership
 /// without dropping either side; drop-on-assign deliberately ignores raw places.
-pub const fn replace<T>(slot: &mut T, value: T) T {
+pub const fn replace<T>(slot: &mut T, value: T) T
+    ensures |r| r == old(*slot) && *slot == value
+{
     let p = slot as *mut T;
     let old = unsafe *p;
     unsafe *p = value;

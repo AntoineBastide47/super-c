@@ -551,6 +551,181 @@ lemma enum_holds(tag: u64, n: u64, ua: u64, us: u64)
     round_up_holds(round_up(tag, ua) + us, sa);
 }
 
+// Two multiples of `a` in `[v, v + a)` are equal.
+lemma multiple_unique(v: u64, a: u64, r: u64, m: u64)
+    requires a >= 1 && v <= 0xFFFFFFFFFFFFFFFF - a
+    requires v <= r && r < v + a && r % a == 0
+    requires v <= m && m < v + a && m % a == 0
+    ensures r == m
+{
+    let qr = r / a;
+    let qm = m / a;
+    assert qr as int * a as int == r as int && qm as int * a as int == m as int by {};
+    if qr > qm {
+        arith::mul_le(qm as int + 1, qr as int, a as int);
+    } else if qm > qr {
+        arith::mul_le(qr as int + 1, qm as int, a as int);
+    }
+}
+
+// Divisibility is transitive on positive `u64`s.
+lemma divides_trans(r: u64, m: u64, d: u64)
+    requires m >= 1 && d >= 1 && r % m == 0 && m % d == 0
+    ensures r % d == 0
+{
+    let q = r / m;
+    let k = m / d;
+    assert r as int == q as int * m as int && m as int == k as int * d as int by {};
+    arith::mul_eq(q as int, m as int, k as int * d as int);
+    arith::mod_unique(r as int, q as int * k as int, 0, d as int);
+}
+
+// `round_up` is idempotent on multiples of `a`.
+lemma round_up_idempotent(v: u64, a: u64)
+    requires a >= 1 && v <= 0xFFFFFFFFFFFFFFFF - a && v % a == 0
+    ensures round_up(v, a) == v
+{
+    round_up_holds(v, a);
+    multiple_unique(v, a, round_up(v, a), v);
+}
+
+// `round_up` is monotone in `v`.
+lemma round_up_monotone(v1: u64, v2: u64, a: u64)
+    requires a >= 1 && v1 <= v2 && v2 <= 0xFFFFFFFFFFFFFFFF - a
+    ensures round_up(v1, a) <= round_up(v2, a)
+{
+    if a > 1 {
+        let n1 = v1 + a - 1;
+        let n2 = v2 + a - 1;
+        assert n1 <= n2 by {};
+        assert n1 / a <= n2 / a by {};
+    }
+}
+
+// Power-of-two bit-mask rounding yields a multiple of `2^k` in `[v, v + 2^k)`.
+lemma mask_round_holds(v: u64, k: u32)
+    requires k < 64 && v <= 0xFFFFFFFFFFFFFFFF - (1u64 << k)
+    ensures (v + (1u64 << k) - 1 & ~((1u64 << k) - 1)) % (1u64 << k) == 0
+    ensures v <= (v + (1u64 << k) - 1 & ~((1u64 << k) - 1)) && (v + (1u64 << k) - 1 & ~((1u64 << k) - 1)) < v + (1u64 << k)
+{
+    let a = 1u64 << k;
+    let n = v + a - 1;
+    let m = n & ~(a - 1);
+    let lo = n & a - 1;
+    assert m + lo == n && lo < a by {};
+    assert m >> k << k == m by {};
+    assert (m >> k) * a == m >> k << k by {};
+    arith::mod_unique(m as int, (m >> k) as int, 0, a as int);
+}
+
+// `round_up` for a power-of-two alignment equals the bit-mask rounding formula `(v + a - 1) & ~(a - 1)`.
+lemma round_up_pow2_eq(v: u64, k: u32)
+    requires k < 64 && v <= 0xFFFFFFFFFFFFFFFF - (1u64 << k)
+    ensures round_up(v, 1u64 << k) == (v + (1u64 << k) - 1 & ~((1u64 << k) - 1))
+{
+    let a = 1u64 << k;
+    round_up_holds(v, a);
+    mask_round_holds(v, k);
+    multiple_unique(v, a, round_up(v, a), v + a - 1 & ~(a - 1));
+}
+
+// The maximum of two power-of-two alignments is a power of two divisible by both.
+@prove_exhaustive
+lemma pow2_max_divides(i: u32, j: u32)
+    requires i < 64 && j < 64
+    ensures ((1u64 << i).max(1u64 << j) & (1u64 << i).max(1u64 << j) - 1) == 0
+    ensures (1u64 << i).max(1u64 << j) % (1u64 << i) == 0
+    ensures (1u64 << i).max(1u64 << j) % (1u64 << j) == 0
+{}
+
+// Two consecutive struct fields placed by `place_members` have aligned, monotone, non-overlapping spans,
+// and the tail-padded aggregate size covers both and is a multiple of the aggregate alignment.
+lemma struct_fields_nonoverlap(s: u64, al1: u64, sz1: u64, al2: u64, sz2: u64, agg_al: u64)
+    requires al1 >= 1 && al2 >= 1 && agg_al >= 1
+    requires al1 < 0x100000000 && al2 < 0x100000000 && agg_al < 0x100000000
+    requires sz1 < 0x100000000 && sz2 < 0x100000000 && s < 0x100000000
+    ensures s <= round_up(s, al1) && round_up(s, al1) % al1 == 0
+    ensures round_up(s, al1) + sz1 <= round_up(round_up(s, al1) + sz1, al2)
+    ensures round_up(round_up(s, al1) + sz1, al2) % al2 == 0
+    ensures round_up(round_up(round_up(s, al1) + sz1, al2) + sz2, agg_al) >= round_up(round_up(s, al1) + sz1, al2) + sz2
+    ensures round_up(round_up(round_up(s, al1) + sz1, al2) + sz2, agg_al) % agg_al == 0
+{
+    round_up_holds(s, al1);
+    let end1 = round_up(s, al1) + sz1;
+    round_up_holds(end1, al2);
+    let end2 = round_up(end1, al2) + sz2;
+    round_up_holds(end2, agg_al);
+}
+
+// Union layout: `round_up(max(sz1, sz2), max(2^i, 2^j))` covers both variants and is divisible by both
+// variants' alignments.
+lemma union_layout_holds(sz1: u64, i: u32, sz2: u64, j: u32)
+    requires i < 32 && j < 32 && sz1 < 0x100000000 && sz2 < 0x100000000
+    ensures round_up(sz1.max(sz2), (1u64 << i).max(1u64 << j)) >= sz1
+    ensures round_up(sz1.max(sz2), (1u64 << i).max(1u64 << j)) >= sz2
+    ensures round_up(sz1.max(sz2), (1u64 << i).max(1u64 << j)) % (1u64 << i) == 0
+    ensures round_up(sz1.max(sz2), (1u64 << i).max(1u64 << j)) % (1u64 << j) == 0
+{
+    let a1 = 1u64 << i;
+    let a2 = 1u64 << j;
+    let ma = a1.max(a2);
+    let sz = sz1.max(sz2);
+    pow2_max_divides(i, j);
+    round_up_holds(sz, ma);
+    let r = round_up(sz, ma);
+    let q = r / ma;
+    let d1 = ma / a1;
+    let d2 = ma / a2;
+    assert r as int == q as int * ma as int by {};
+    assert ma as int == d1 as int * a1 as int && ma as int == d2 as int * a2 as int by {};
+    arith::mod_unique(r as int, q as int * d1 as int, 0, a1 as int);
+    arith::mod_unique(r as int, q as int * d2 as int, 0, a2 as int);
+}
+
+// Array layout (`TYPE_ARRAY`): under the `n <= u64::MAX / elem_sz` guard, `n * elem_sz` does not overflow
+// `u64`, every element `idx < n` starts at a multiple of `elem_al`, consecutive elements do not overlap,
+// and total array size is a multiple of `elem_al`.
+lemma array_layout_holds(elem_sz: u64, elem_al: u64, n: u64, idx: u64)
+    requires elem_al >= 1 && elem_sz >= 1 && elem_sz % elem_al == 0
+    requires n <= 0xFFFFFFFFFFFFFFFFu64 / elem_sz && idx < n
+    ensures n as int * elem_sz as int <= 0xFFFFFFFFFFFFFFFF
+    ensures n * elem_sz % elem_al == 0
+    ensures idx * elem_sz % elem_al == 0
+    ensures idx * elem_sz + elem_sz <= n * elem_sz
+{
+    assert n as int * elem_sz as int <= 0xFFFFFFFFFFFFFFFF by {};
+    let q = elem_sz / elem_al;
+    assert elem_sz as int == q as int * elem_al as int by {};
+    arith::mod_unique((n * elem_sz) as int, n as int * q as int, 0, elem_al as int);
+    arith::mod_unique((idx * elem_sz) as int, idx as int * q as int, 0, elem_al as int);
+    arith::mul_le(idx as int + 1, n as int, elem_sz as int);
+}
+
+// Tagged enum alignment divisibility: for a power-of-two payload alignment `2^k` and tag size 1 or 4,
+// the enum's alignment `max(tag, 2^k)` is divisible by both `tag` and `2^k`, and the total enum size is
+// divisible by both.
+lemma enum_align_divides(tag: u64, k: u32, us: u64)
+    requires (tag == 1 || tag == 4) && k < 32 && us < 0x100000000
+    ensures round_up(round_up(tag, 1u64 << k) + us, tag.max(1u64 << k)) % tag == 0
+    ensures round_up(round_up(tag, 1u64 << k) + us, tag.max(1u64 << k)) % (1u64 << k) == 0
+{
+    let ua = 1u64 << k;
+    let ti: u32 = if tag == 1 {
+        0
+    } else {
+        2
+    };
+    assert 1u64 << ti == tag by {};
+    round_up_holds(tag, ua);
+    let end = round_up(tag, ua) + us;
+    let sa = tag.max(ua);
+    pow2_max_divides(ti, k);
+    round_up_holds(end, sa);
+    let r = round_up(end, sa);
+    divides_trans(r, sa, tag);
+    divides_trans(r, sa, ua);
+}
+
 pub(package) struct Svc {
     pub(package) pkg: *const loader::Package,
     cache: Map<u64, Layout>, // (module << 32 | type) -> layout (env-free concrete only)

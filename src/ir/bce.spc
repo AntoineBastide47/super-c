@@ -4823,3 +4823,380 @@ lemma bc_group_fits(a: int, b: int, w: int, k: int)
     requires a + w <= b && 0 <= k && k < w
     ensures a + k < b
 {}
+
+// Affine scaled index from division: `i < num / d` with `1 <= a <= d` gives `a * i + r < num` for `0 <= r < a`.
+lemma bc_mul_div(i: int, a: int, d: int, num: int, r: int)
+    requires 0 <= i && 1 <= a && a <= d && 0 <= num && i < num / d && 0 <= r && r < a
+    ensures 0 <= a * i + r && a * i + r < num
+{
+    arith::div_mod(num, d);
+    arith::mul_le(i + 1, num / d, d);
+    arith::mul_le(a, d, i + 1);
+}
+
+// Affine scaled index with offset: `i < (len - b) / d` with `1 <= a <= d` and `0 <= b <= len` gives
+// `a * i + r < len` for `0 <= r < a + b`.
+lemma bc_mul_div_off(i: int, a: int, d: int, len: int, b: int, r: int)
+    requires 0 <= i && 1 <= a && a <= d && 0 <= b && b <= len && i < (len - b) / d && 0 <= r && r < a + b
+    ensures 0 <= a * i + r && a * i + r < len
+{
+    let num = len - b;
+    arith::div_mod(num, d);
+    arith::mul_le(i + 1, num / d, d);
+    arith::mul_le(a, d, i + 1);
+}
+
+// Affine scaled index from product bound: `i < n` and `a * n <= len` gives `a * i + r < len` for `0 <= r < a`.
+lemma bc_mul_bound(i: int, n: int, a: int, len: int, r: int)
+    requires 0 <= i && i < n && 1 <= a && a * n <= len && 0 <= r && r < a
+    ensures 0 <= a * i + r && a * i + r < len
+{
+    arith::mul_le(i + 1, n, a);
+}
+
+// Quotient scaled back down: `(n / a) * a <= n`.
+lemma bc_div_mul_le(n: int, a: int)
+    requires 0 <= n && 1 <= a
+    ensures 0 <= n / a * a && n / a * a <= n
+{
+    arith::div_mod(n, a);
+}
+
+// Unsigned shift-right then shift-left never exceeds the original value.
+lemma bc_shr_shl_le(n: u64, k: u64)
+    requires k < 64
+    ensures n >> k << k <= n
+{}
+
+// Unsigned shift-scaled index: `i < (n >> k)` and `r < (1 << k)` implies `(i << k) + r < n` with no wrap.
+lemma bc_shr_mul(i: u64, n: u64, k: u64, r: u64)
+    requires k >= 1 && k < 64 && i < n >> k && r < 1u64 << k
+    ensures i << k <= ~0u64 - r && (i << k) + r < n
+{
+    let q = n >> k;
+    bc_shr_shl_le(n, k);
+    assert(i + 1 <= q);
+    assert(i + 1 << k <= q << k);
+}
+
+// Strict unsigned subtraction: `1 <= b <= a` gives `0 <= a - b < a`.
+lemma bc_sub_strict(a: int, b: int)
+    requires 1 <= b && b <= a
+    ensures 0 <= a - b && a - b < a
+{}
+
+// Relative subslice offset: `0 <= lo <= i` preserves `<` and `<=` against `hi - lo`.
+lemma bc_sub_diff(i: int, lo: int, hi: int)
+    requires 0 <= lo && lo <= i
+    ensures !(i < hi) || 0 <= i - lo && i - lo < hi - lo
+    ensures !(i <= hi) || 0 <= i - lo && i - lo <= hi - lo
+{}
+
+// Same-base difference: `(x + oa) - (x + ob) == oa - ob`.
+lemma bc_same_base_sub(x: int, oa: int, ob: int)
+    requires oa >= ob
+    ensures x + oa - (x + ob) == oa - ob && x + oa - (x + ob) >= 0
+{}
+
+// Strict window addition: `x < a - y` with `0 <= y <= a` gives `x + y < a` without wrap.
+lemma bc_window_strict(x: int, y: int, a: int)
+    requires 0 <= y && y <= a && x < a - y
+    ensures x + y < a
+{}
+
+// Non-unit countdown IV: stepping down by `k >= 1` past `l >= k` (or `l > k - 1`) stays in `[0, e]`.
+lemma bc_iv_down_k(l: int, k: int, lo: int, e: int)
+    requires k >= 1 && l <= e && (l >= lo && lo >= k || l > lo && lo >= k - 1)
+    ensures 0 <= l - k && l - k < l && l - k <= e
+{}
+
+// Non-unit step-up IV wrap-safety: `l < y <= m - k + 1` keeps `l + k` in `[e, m]`.
+lemma bc_iv_up_nowrap(l: int, k: int, y: int, e: int, m: int)
+    requires 0 <= e && e <= l && l < y && k >= 1 && y <= m - k + 1
+    ensures e <= l + k && l + k <= m
+{}
+
+// Monotonicity of unsigned right shift against a constant upper bound.
+lemma bc_shr_hi(x: u64, hi: u64, c: u64)
+    requires x <= hi && c < 64
+    ensures x >> c <= hi >> c
+{}
+
+// Monotonicity of non-negative division against a constant upper bound.
+lemma bc_div_hi(x: int, hi: int, c: int)
+    requires 0 <= x && x <= hi && c >= 1
+    ensures 0 <= x / c && x / c <= hi / c
+{
+    arith::div_mod(x, c);
+    arith::div_mod(hi, c);
+    if x / c > hi / c {
+        arith::mul_le(hi / c + 1, x / c, c);
+    }
+}
+
+// Unsigned narrowing truncation never exceeds the source value: `x % 2^w <= x`.
+lemma bc_narrow_uns(x: int, w: nat)
+    requires 0 <= x
+    ensures 0 <= x % arith::pow2(w) && x % arith::pow2(w) <= x
+{
+    let p = arith::pow2(w);
+    arith::pow2_pos(w);
+    arith::div_mod(x, p);
+}
+
+// Signed cast of an unsigned length: if `0 <= i` and `i < (l as Signed<w>)` (or `<=`), then `i < l` (`<= l`).
+lemma bc_signed_cast_bound(l: int, i: int, w: nat)
+    requires 0 <= l && w >= 1 && 0 <= i
+    ensures !(i < if l % arith::pow2(w) < arith::pow2(w - 1) {
+        l % arith::pow2(w)
+    } else {
+        l % arith::pow2(w) - arith::pow2(w)
+    }) || i < l
+    ensures !(i <= if l % arith::pow2(w) < arith::pow2(w - 1) {
+        l % arith::pow2(w)
+    } else {
+        l % arith::pow2(w) - arith::pow2(w)
+    }) || i <= l
+{
+    let p = arith::pow2(w);
+    arith::pow2_pos(w);
+    arith::div_mod(l, p);
+}
+
+// Non-negative signed IV stepping up by 1 under `l < y <= smax` stays non-negative and within `smax`.
+lemma bc_signed_iv_up(l: int, y: int, e: int, smax: int)
+    requires 0 <= e && e <= l && l < y && y <= smax
+    ensures 0 <= l + 1 && e <= l + 1 && l + 1 <= y && l + 1 <= smax
+{}
+
+// `phi_facts`: two-branch min and max joins (covering both local and constant operands).
+lemma bc_phi_minmax(a: int, b: int, r: int)
+    ensures !(a < b && r == a || !(a < b) && r == b) || r <= a && r <= b
+    ensures !(a <= b && r == a || !(a <= b) && r == b) || r <= a && r <= b
+    ensures !(a < b && r == b || !(a < b) && r == a) || a <= r && b <= r
+    ensures !(a <= b && r == b || !(a <= b) && r == a) || a <= r && b <= r
+{}
+
+// `phi_facts`: one-sided clamp join (`if x >= b { x = w }` or `if x < b { x = w }`).
+lemma bc_phi_clamp(x: int, w: int, b: int, r: int)
+    ensures !(x < b && r == x || !(x < b) && r == w && w < b) || r < b
+    ensures !(x <= b && r == x || !(x <= b) && r == w && w <= b) || r <= b
+    ensures !(b <= x && r == x || !(b <= x) && r == w && b <= w) || b <= r
+{}
+
+// `cond_key_facts`: boolean conjunction true and disjunction false decompose to both sides.
+lemma bc_cond_bool(a: bool, b: bool)
+    ensures !(a && b) || a && b
+    ensures !!(a || b) || !a && !b
+{}
+
+// Exhaustive switch arms `0..k` on a non-negative scrutinee imply `k <= x` on the default arm.
+lemma bc_switch_default(x: int, k: int)
+    requires 0 <= x && k >= 1 && forall v in 0..k { x != v }
+    ensures k <= x
+{}
+
+// Dominated prior check (`x < len` and `j <= x`) and transitive subslice chain (`lo <= i < hi <= len`).
+lemma bc_dominance_prior(lo: int, i: int, hi: int, len: int)
+    ensures !(i <= hi && hi < len) || i < len
+    ensures !(lo <= i && i < hi && hi <= len) || i < len && lo <= len
+{}
+
+// Unsigned division/remainder safety: a divisor of at least 1 is non-zero.
+lemma bc_div_uns(b: int)
+    requires b >= 1
+    ensures b != 0
+{}
+
+// Signed division/remainder safety: `b >= 1`, `b <= -2`, or `b != 0 && a > smin` avoids both `/ 0` and `MIN / -1`.
+lemma bc_div_signed(a: int, b: int, smin: int)
+    requires smin < 0
+    ensures !(b >= 1) || b != 0 && !(a == smin && b == -1)
+    ensures !(b <= -2) || b != 0 && !(a == smin && b == -1)
+    ensures !(b != 0 && a > smin) || b != 0 && !(a == smin && b == -1)
+{}
+
+// Shift-count safety: `0 <= c <= hi < bits` implies `0 <= c < bits`.
+lemma bc_shift_safe(c: int, hi: int, bits: int)
+    requires 0 <= c && c <= hi && hi < bits
+    ensures 0 <= c && c < bits
+{}
+
+// Unsigned addition overflow safety from upper bounds `a <= ah`, `b <= bh`, `ah <= m - bh`.
+lemma bc_add_uns_safe(a: int, b: int, ah: int, bh: int, m: int)
+    requires 0 <= a && a <= ah && 0 <= b && b <= bh && ah <= m - bh
+    ensures 0 <= a + b && a + b <= m
+{}
+
+// Unit step overflow safety for signed or unsigned integers: `lo <= a < y <= hi` gives `lo <= a + 1 <= hi`,
+// and `lo <= y < a <= hi` gives `lo <= a - 1 <= hi`.
+lemma bc_step_safe(a: int, y: int, lo: int, hi: int)
+    ensures !(lo <= a && a < y && y <= hi) || lo <= a + 1 && a + 1 <= hi
+    ensures !(lo <= y && y < a && a <= hi) || lo <= a - 1 && a - 1 <= hi
+{}
+
+// Unsigned subtraction underflow safety: `0 <= b <= a <= m` keeps `a - b` in `[0, m]`.
+lemma bc_sub_uns_safe(a: int, b: int, m: int)
+    requires 0 <= b && b <= a && a <= m
+    ensures 0 <= a - b && a - b <= m
+{}
+
+// Unsigned multiplication overflow safety: `a <= ah`, `b <= bh`, and `bh == 0 || ah <= m / bh` keeps `a * b <= m`.
+lemma bc_mul_uns_safe(a: int, b: int, ah: int, bh: int, m: int)
+    requires 0 <= a && a <= ah && 0 <= b && b <= bh && m >= 0 && (bh == 0 || ah <= m / bh)
+    ensures 0 <= a * b && a * b <= m
+{
+    if bh > 0 {
+        arith::div_mod(m, bh);
+        arith::mul_le(a, ah, b);
+        arith::mul_le(b, bh, ah);
+        arith::mul_le(ah, m / bh, bh);
+    }
+}
+
+// Signed interval arithmetic overflow safety for `+`, `-`, and `*` (four-corner product envelope).
+lemma bc_signed_arith_safe(a: int, b: int, al: int, ah: int, bl: int, bh: int, smin: int, smax: int)
+    requires al <= a && a <= ah && bl <= b && b <= bh
+    ensures !(smin <= al + bl && ah + bh <= smax) || smin <= a + b && a + b <= smax
+    ensures !(smin <= al - bh && ah - bl <= smax) || smin <= a - b && a - b <= smax
+    ensures !(smin <= al * bl && al * bl <= smax && smin <= al * bh && al * bh <= smax && smin <= ah * bl && ah * bl <= smax && smin <= ah * bh && ah * bh <= smax) || smin <= a * b && a * b <= smax
+{
+    if b >= 0 {
+        arith::mul_le(al, a, b);
+        arith::mul_le(a, ah, b);
+        if al >= 0 {
+            arith::mul_le(bl, b, al);
+        } else {
+            arith::mul_le(b, bh, 0 - al);
+        }
+        if ah >= 0 {
+            arith::mul_le(b, bh, ah);
+        } else {
+            arith::mul_le(bl, b, 0 - ah);
+        }
+    } else {
+        arith::mul_le(al, a, 0 - b);
+        arith::mul_le(a, ah, 0 - b);
+        if ah >= 0 {
+            arith::mul_le(bl, b, ah);
+        } else {
+            arith::mul_le(b, bh, 0 - ah);
+        }
+        if al >= 0 {
+            arith::mul_le(b, bh, al);
+        } else {
+            arith::mul_le(bl, b, 0 - al);
+        }
+    }
+}
+
+// Immutable `const` item integer literal resolves to its exact value (`const_item_val`).
+lemma bc_const_item(x: int, c: int, off: int)
+    requires x == c
+    ensures x + off == c + off
+{}
+
+// Induction variable starting at a multiple of `stride` and stepping by `stride` stays a multiple (`iv_facts`).
+lemma bc_iv_stride(init: int, q: int, stride: int, n: int)
+    requires stride >= 2 && init >= 0 && init % stride == 0 && q == init / stride && n >= 0
+    ensures init == q * stride && init + n * stride == (q + n) * stride
+{
+    arith::div_mod(init, stride);
+}
+
+// Aligned unsigned step loop cannot wrap (`iv_try`): `i % k == 0 && y % k == 0 && i < y ==> i + k <= y`.
+lemma bc_iv_aligned_nowrap(i: u64, y: u64, k: u64)
+    requires k >= 2 && i % k == 0 && y % k == 0 && i < y
+    ensures i <= u64::MAX - k && i + k <= y
+{
+    let qi = i / k;
+    let qy = y / k;
+    assert(qi * k == i);
+    assert(qy * k == y);
+    assert(qi < qy);
+    assert(qi + 1 <= qy);
+    assert((qi + 1) * k <= qy * k);
+}
+
+// Forward join intersection of invariant facts (`join_intersect` Case A): a bound holding on both
+// predecessors holds after the join; weakening `<` + `<=` yields `<=`.
+lemma bc_join_intersect(c: bool, x: int, y: int)
+    requires (c ==> x < y) && (!c ==> x <= y)
+    ensures x <= y
+{}
+
+// Forward join intersection of merged-local facts (`join_intersect` Case B): if every arm assigns
+// a value `< y` (or `<= y`) to `x` against an arm-invariant bound `y`, the merged value satisfies it.
+lemma bc_join_merged_local(c: bool, x1: int, x2: int, y: int)
+    requires x1 < y && x2 < y
+    ensures if c {
+        x1
+    } else {
+        x2
+    } < y
+{}
+
+// Forward join intersection of merged-local constant bounds (`join_intersect` Case C):
+// if arm 1 bounds `x1 <= c1` and arm 2 bounds `x2 <= c2`, the merged value satisfies `x <= max(c1, c2)`.
+lemma bc_join_const_max(c: bool, x1: int, x2: int, c1: int, c2: int)
+    requires x1 <= c1 && x2 <= c2
+    ensures if c {
+        x1
+    } else {
+        x2
+    } <= if c1 >= c2 {
+        c1
+    } else {
+        c2
+    }
+{}
+
+// Shift-bound dominance (`statement`): after a checked shift of width `w` succeeds, the shift count
+// satisfies `0 <= s < w`, so indexing an array of length `>= w` is in bounds.
+lemma bc_shift_dom_bound(s: int, w: int, len: int)
+    requires 0 <= s && s < w && w <= len
+    ensures 0 <= s && s < len
+{}
+
+// Exact unsigned narrowing cast (`statement`): if `0 <= x < 2^dw`, truncating `x` to `dw` bits
+// preserves its exact value (`x % 2^dw == x`).
+lemma bc_trunc_exact_bound(x: int, mod_w: int)
+    requires 0 <= x && x < mod_w
+    ensures x % mod_w == x
+{}
+
+// Proved `requires` entry-range import (`import_entry_ranges`): `lo <= x <= hi` bounds `x`.
+lemma bc_entry_range(x: int, lo: int, hi: int, len: int)
+    requires lo <= x && x <= hi && hi < len
+    ensures lo <= x && x < len
+{}
+
+// Conditional guarded counter (`iv_scan`, `iv_try`): incrementing `l` by 1 only inside a `l < y`
+// guard preserves `entry <= l <= y` at header and exits.
+lemma bc_iv_cond_up(entry: int, l: int, y: int, inc: bool)
+    requires entry <= l && l <= y && (inc ==> l < y)
+    ensures entry <= if inc {
+        l + 1
+    } else {
+        l
+    } && if inc {
+        l + 1
+    } else {
+        l
+    } <= y
+{}
+
+// Slow counter / write cursor (`iv_scan`, `iv_facts`): incrementing `w` by 1 at most once per
+// iteration while `m < y` preserves `w <= m <= y`.
+lemma bc_slow_iv_le(w: int, m: int, y: int, inc: bool)
+    requires 0 <= w && w <= m && m < y
+    ensures if inc {
+        w + 1
+    } else {
+        w
+    } <= m + 1 && if inc {
+        w + 1
+    } else {
+        w
+    } <= y
+{}

@@ -1616,3 +1616,64 @@ const fn pair_uses(uses: &Vector<u64>, first: usize, wpos: usize, lo2: u32) usiz
     }
     return wlo;
 }
+
+// ---- Loan solver packing, conflict-rule, and scope-flow proofs -------------------------------------------
+
+/// `flood_node(o, p, d)` packs origin `o`, reference level `d <= 2`, and point `p < 2^30` injectively.
+lemma loans_flood_node_roundtrip(o: u32, p: u32, d: u32)
+    requires d <= 2 && p < 1u32 << 30
+    ensures (flood_node(o, p, d) >> 32) as u32 == o
+    ensures (flood_node(o, p, d) >> 30 & 3u64) as u32 == d
+    ensures (flood_node(o, p, d) & 0x3FFFFFFFu64) as u32 == p
+{}
+
+/// Distinct `(origin, point, level)` flood states produce distinct packed 64-bit keys.
+lemma loans_flood_node_injective(o1: u32, p1: u32, d1: u32, o2: u32, p2: u32, d2: u32)
+    requires d1 <= 2 && d2 <= 2 && p1 < 1u32 << 30 && p2 < 1u32 << 30
+    requires flood_node(o1, p1, d1) == flood_node(o2, p2, d2)
+    ensures o1 == o2 && p1 == p2 && d1 == d2
+{}
+
+/// Pure mirror of `Solver::kind_conflicts` (shared vs exclusive vs two-phase reserved loan conflict).
+spec fn loan_kind_conflicts(loan_kind: u8, activated_at: u32, acc_kind: u8, acc_point: u32) bool {
+    return if acc_kind == bf::ACC_READ {
+        if loan_kind == bf::LK_SHARED {
+            false
+        } else if loan_kind == bf::LK_RESERVED {
+            activated_at != bf::BF_NONE && acc_point > activated_at
+        } else {
+            true
+        }
+    } else {
+        true
+    };
+}
+
+/// Shared loans allow concurrent reads; exclusive (`LK_MUT`/`LK_CAP`) loans conflict with every access;
+/// reserved two-phase loans allow reads through activation and become exclusive strictly after it.
+lemma loans_conflict_rules(loan_kind: u8, act: u32, acc_kind: u8, pt: u32)
+    ensures !loan_kind_conflicts(bf::LK_SHARED, act, bf::ACC_READ, pt)
+    ensures loan_kind_conflicts(bf::LK_MUT, act, acc_kind, pt)
+    ensures loan_kind_conflicts(bf::LK_CAP, act, acc_kind, pt)
+    ensures acc_kind != bf::ACC_READ ==> loan_kind_conflicts(loan_kind, act, acc_kind, pt)
+    ensures act == bf::BF_NONE || pt <= act ==> !loan_kind_conflicts(bf::LK_RESERVED, act, bf::ACC_READ, pt)
+    ensures act != bf::BF_NONE && pt > act ==> loan_kind_conflicts(bf::LK_RESERVED, act, bf::ACC_READ, pt)
+{}
+
+/// In-scope transfer for a block: `out = (in & ~kills) | issues` is monotone in `in`,
+/// activates every issued loan, and deactivates every killed loan not re-issued.
+lemma loans_scope_transfer_sound(in1: u64, in2: u64, kills: u64, issues: u64)
+    requires (in1 & ~in2) == 0u64
+    ensures ((in1 & ~kills | issues) & ~(in2 & ~kills | issues)) == 0u64
+    ensures (issues & ~(in1 & ~kills | issues)) == 0u64
+    ensures ((in1 & ~kills | issues) & (kills & ~issues)) == 0u64
+{}
+
+/// `scope_flow` strict-progress invariant: every non-trivial join `old_w | add_w` preserves all
+/// set bits and turns on at least one previously-clear bit (`(add_w & ~old_w) != 0`), bounding
+/// updates per 64-bit word to at most 64.
+lemma loans_scope_flow_bound(old_w: u64, add_w: u64)
+    ensures (old_w & ~(old_w | add_w)) == 0u64
+    ensures (old_w | add_w) != old_w == ((add_w & ~old_w) != 0u64)
+    ensures (old_w | add_w | add_w) == (old_w | add_w)
+{}

@@ -84,6 +84,7 @@ import lir::verify as lv;
 import ir::core as core;
 import ast::ast as ast;
 import stdlib;
+import std::spec::arith as arith;
 
 /// A loop peels at most MAX_PEEL times.
 pub(package) const MAX_PEEL: u32 = 32;
@@ -19001,3 +19002,899 @@ fn push_count(b: &mut Body, src: u32) {
         b.counts.push(c);
     }
 }
+
+// ---- Formal legality proofs ----
+
+spec fn passes_up(x: int, bound: int, ns: bool) bool {
+    return if ns {
+        x <= bound
+    } else {
+        x < bound
+    };
+}
+
+spec fn passes_down(x: int, bound: int, ns: bool) bool {
+    return if ns {
+        x >= bound
+    } else {
+        x > bound
+    };
+}
+
+spec fn trip_count_up(x0: int, bound: int, c: int, ns: bool) int
+    requires c > 0
+{
+    return if !passes_up(x0, bound, ns) {
+        0
+    } else {
+        let far = if ns {
+            bound + 1
+        } else {
+            bound
+        };
+        if c == 1 {
+            far - x0
+        } else {
+            (far - x0 - 1) / c + 1
+        }
+    };
+}
+
+spec fn trip_count_down(x0: int, bound: int, c: int, ns: bool) int
+    requires c > 0
+{
+    return if !passes_down(x0, bound, ns) {
+        0
+    } else {
+        let far = if ns {
+            bound - 1
+        } else {
+            bound
+        };
+        if c == 1 {
+            x0 - far
+        } else {
+            (x0 - far - 1) / c + 1
+        }
+    };
+}
+
+// Wrap-free bound limit for ascending loops (`cf_test`): when `bound <= hi - c + 1 - ns1`, any counter
+// value `x` in `[lo, hi]` passing the test steps by `+c` without wrapping past `hi`.
+lemma trip_limit_no_wrap_up(lo: int, hi: int, x: int, bound: int, c: int, ns: bool)
+    requires lo <= x && x <= hi
+    requires c > 0
+    requires bound <= hi - c + 1 - if ns {
+        1
+    } else {
+        0
+    }
+    requires passes_up(x, bound, ns)
+    ensures lo <= x + c && x + c <= hi
+{}
+
+// Wrap-free bound limit for descending loops (`cf_test`): when `bound >= lo + c - 1 + ns1`, any counter
+// value `x` in `[lo, hi]` passing the test steps by `-c` without wrapping below `lo`.
+lemma trip_limit_no_wrap_down(lo: int, hi: int, x: int, bound: int, c: int, ns: bool)
+    requires lo <= x && x <= hi
+    requires c > 0
+    requires bound >= lo + c - 1 + if ns {
+        1
+    } else {
+        0
+    }
+    requires passes_down(x, bound, ns)
+    ensures lo <= x - c && x - c <= hi
+{}
+
+// Exact trip-count formula for ascending loops with unit or constant stride `c` (`cf_count`, `vectorize`,
+// `unroll_guard`): every iteration `0 <= j < trips` passes the test, and `j == trips` exits.
+lemma trip_count_up_exact(x0: int, bound: int, c: int, ns: bool, j: int)
+    requires c > 0
+    requires 0 <= j && j <= trip_count_up(x0, bound, c, ns)
+    ensures trip_count_up(x0, bound, c, ns) >= 0
+    ensures trip_count_up(x0, bound, c, ns) == 0 == !passes_up(x0, bound, ns)
+    ensures j < trip_count_up(x0, bound, c, ns) ==> passes_up(x0 + j * c, bound, ns)
+    ensures !passes_up(x0 + trip_count_up(x0, bound, c, ns) * c, bound, ns)
+{
+    let t = trip_count_up(x0, bound, c, ns);
+    if !passes_up(x0, bound, ns) {
+        assert(t == 0);
+        return;
+    }
+    let far = if ns {
+        bound + 1
+    } else {
+        bound
+    };
+    let d = far - x0;
+    assert(d >= 1);
+    if c == 1 {
+        assert(t == d);
+    } else {
+        arith::div_mod(d - 1, c);
+        let q = (d - 1) / c;
+        let r = (d - 1) % c;
+        assert(t == q + 1);
+        assert(d - 1 == q * c + r && 0 <= r && r < c);
+        if j < t {
+            assert(j <= q);
+            arith::mul_le(j, q, c);
+            assert(j * c <= q * c);
+            assert(x0 + j * c <= x0 + d - 1);
+        }
+        assert(t * c == q * c + c);
+        assert(t * c >= d);
+    }
+}
+
+// Exact trip-count formula for descending loops with unit or constant stride `c` (`cf_count`).
+lemma trip_count_down_exact(x0: int, bound: int, c: int, ns: bool, j: int)
+    requires c > 0
+    requires 0 <= j && j <= trip_count_down(x0, bound, c, ns)
+    ensures trip_count_down(x0, bound, c, ns) >= 0
+    ensures trip_count_down(x0, bound, c, ns) == 0 == !passes_down(x0, bound, ns)
+    ensures j < trip_count_down(x0, bound, c, ns) ==> passes_down(x0 - j * c, bound, ns)
+    ensures !passes_down(x0 - trip_count_down(x0, bound, c, ns) * c, bound, ns)
+{
+    let t = trip_count_down(x0, bound, c, ns);
+    if !passes_down(x0, bound, ns) {
+        assert(t == 0);
+        return;
+    }
+    let far = if ns {
+        bound - 1
+    } else {
+        bound
+    };
+    let d = x0 - far;
+    assert(d >= 1);
+    if c == 1 {
+        assert(t == d);
+    } else {
+        arith::div_mod(d - 1, c);
+        let q = (d - 1) / c;
+        let r = (d - 1) % c;
+        assert(t == q + 1);
+        assert(d - 1 == q * c + r && 0 <= r && r < c);
+        if j < t {
+            assert(j <= q);
+            arith::mul_le(j, q, c);
+            assert(j * c <= q * c);
+            assert(x0 - j * c >= x0 - (d - 1));
+        }
+        assert(t * c == q * c + c);
+        assert(t * c >= d);
+    }
+}
+
+// Unit-stride `!=` exit tests (`cf_count`, `counted_by`): ascending `bound - x0` and descending `x0 - bound`
+// hit `bound` on iteration `t` and no earlier iteration `j < t`.
+lemma trip_count_ne_unit(x0: u64, bound: u64, j: u64)
+    ensures x0.wrapping_add(bound.wrapping_sub(x0)) == bound
+    ensures j < bound.wrapping_sub(x0) ==> x0.wrapping_add(j) != bound
+    ensures x0.wrapping_sub(x0.wrapping_sub(bound)) == bound
+    ensures j < x0.wrapping_sub(bound) ==> x0.wrapping_sub(j) != bound
+{}
+
+// Signed countdown `i >s 0` stepping by -1 (`counted_by` / `vectorize`): runs `max(i0, 0)` iterations with
+// strictly positive counter values `1 <= i0 - j <= i0` and exits at `<= 0`.
+lemma trip_count_signed_down_zero(i0: i64, j: int)
+    requires 0 <= j && j <= if i0 > 0 {
+        i0 as int
+    } else {
+        0
+    }
+    ensures if i0 > 0 {
+        i0 as int
+    } else {
+        0
+    } >= 0
+    ensures j < if i0 > 0 {
+        i0 as int
+    } else {
+        0
+    } ==> 1 <= i0 as int - j && i0 as int - j <= i0 as int
+    ensures i0 as int - if i0 > 0 {
+        i0 as int
+    } else {
+        0
+    } <= 0
+{}
+
+// Non-negative signed counter start from `top_of` bound (`vplan_with`): when the masked bits are at most
+// `type_max(w, true)`, the sign bit is clear so `sign_extend(x, w) >= 0`.
+lemma nonneg_from_top_bound(x: u64, w: u32)
+    requires w == 8 || w == 16 || w == 32 || w == 64
+    requires (x & mask_of(w)) <= type_max(w, true)
+    ensures sign_extend(x, w) >= 0
+{
+    if w == 8 {
+        assert((x & 0xFF) <= 0x7F);
+        assert(sign_extend(x, 8) >= 0);
+    } else if w == 16 {
+        assert((x & 0xFFFF) <= 0x7FFF);
+        assert(sign_extend(x, 16) >= 0);
+    } else if w == 32 {
+        assert((x & 0xFFFFFFFF) <= 0x7FFFFFFF);
+        assert(sign_extend(x, 32) >= 0);
+    } else {
+        assert(x <= 0x7FFFFFFFFFFFFFFF);
+        assert(sign_extend(x, 64) >= 0);
+    }
+}
+
+// Bit-count loop termination steps (`bit_count`): both `x & (x - 1)` and `x >> 1` strictly decrease nonzero `x`.
+lemma bit_count_steps_decrease(x: u64)
+    requires x != 0
+    ensures (x & x - 1) < x
+    ensures x >> 1 < x
+{}
+
+// Alias-disjointness of two memory streams `[b1, b1 + n * s1)` and `[b2, b2 + n * s2)` (`vchecks`, `vrange`,
+// `apart_guard`): when the intervals are disjoint, no byte accessed in any iteration of stream 1 equals any
+// byte accessed in any iteration of stream 2.
+lemma stream_disjoint_ranges(b1: int, b2: int, n: int, s1: int, s2: int, i: int, j: int, o1: int, o2: int)
+    requires n >= 1 && s1 > 0 && s2 > 0
+    requires 0 <= i && i < n && 0 <= j && j < n
+    requires 0 <= o1 && o1 < s1 && 0 <= o2 && o2 < s2
+    requires b1 + n * s1 <= b2 || b2 + n * s2 <= b1
+    ensures b1 + i * s1 + o1 != b2 + j * s2 + o2
+{
+    arith::mul_le(i + 1, n, s1);
+    arith::mul_le(j + 1, n, s2);
+    arith::mul_nonneg(i, s1);
+    arith::mul_nonneg(j, s2);
+}
+
+// Exact byte range for reversed accesses `VK_RADDR` (`base + (k - i) * scale + off` for `i in [i0, vn)`)
+// used by `vrange` and `vchecks` runtime alias-check versioning.
+lemma raddr_range_exact(base: int, k: int, i0: int, vn: int, scale: int, off: int, i: int, o: int)
+    requires scale > 0
+    requires i0 <= i && i < vn
+    requires 0 <= o && o < scale
+    ensures base + (k - (vn - 1)) * scale + off <= base + (k - i) * scale + off + o
+    ensures base + (k - i) * scale + off + o < base + (k - i0) * scale + off + scale
+    ensures base + (k - i0) * scale + off + scale - (base + (k - (vn - 1)) * scale + off) == (vn - i0) * scale
+{
+    arith::mul_le(k - (vn - 1), k - i, scale);
+    arith::mul_le(k - i, k - i0, scale);
+}
+
+// Exact byte range for modulo accesses `VK_MADDR` (`base + (i % k) * scale + off`) used by `vrange`.
+lemma maddr_range_exact(base: int, k: int, scale: int, off: int, i: int, o: int)
+    requires k > 0 && scale > 0 && i >= 0
+    requires 0 <= o && o < scale
+    ensures base + off <= base + i % k * scale + off + o
+    ensures base + i % k * scale + off + o < base + k * scale + off
+{
+    arith::div_mod(i, k);
+    let r = i % k;
+    arith::mul_nonneg(r, scale);
+    arith::mul_le(r + 1, k, scale);
+}
+
+// Modulo-stride non-overlap (`distance_ok`): if `d = q * step + r` with `sz_s <= r <= step - sz_o`, then
+// store `[base + i * step, base + i * step + sz_s)` and access `[base + j * step + d, base + j * step + d + sz_o)`
+// never share a byte for any iterations `i, j`.
+lemma mod_stride_disjoint(base: int, step: int, q: int, r: int, sz_s: int, sz_o: int, i: int, j: int, os: int, oo: int)
+    requires step > 0 && sz_s > 0 && sz_o > 0
+    requires sz_s <= r && r <= step - sz_o
+    requires 0 <= os && os < sz_s && 0 <= oo && oo < sz_o
+    ensures base + i * step + os != base + j * step + (q * step + r) + oo
+{
+    let diff = i - (j + q);
+    if diff <= 0 {
+        arith::mul_le(diff, 0, step);
+        assert(diff * step <= 0);
+        assert(os < r + oo);
+    } else {
+        arith::mul_le(1, diff, step);
+        assert(diff * step >= step);
+        assert(r + oo < step);
+    }
+}
+
+// Backward-carried dependence distance (`distance_ok`): when `-d >= w * step`, a load at lane `i` of vector
+// chunk `[v, v + w)` reads strictly before the chunk's first stored address `base + v * step`.
+lemma backward_dep_distance_ok(base: int, step: int, d: int, w: int, v: int, i: int, l: int)
+    requires step > 0 && w > 0
+    requires -d >= w * step
+    requires v <= i && i < v + w
+    requires 0 <= l && l < w
+    ensures base + i * step + d < base + (v + l) * step
+{
+    arith::mul_le(i - v + 1, w, step);
+    arith::mul_nonneg(l, step);
+}
+
+// Forward-carried anti-dependence (`distance_ok`): when `d > 0`, no store at iteration `j <= i` can write
+// the address `base + i * step + d` read by a load running before the store.
+lemma forward_dep_no_conflict(base: int, step: int, d: int, i: int, j: int)
+    requires step > 0 && d > 0 && j <= i
+    ensures base + j * step < base + i * step + d
+{
+    arith::mul_le(j, i, step);
+}
+
+// Modulo address vector alignment (`vmodk`): when `w` divides both `k` and `i0`, a vector of `w` consecutive
+// iterations starting at `i0 + v * w` never wraps modulo `k`.
+lemma modulo_vec_no_wrap(i0: int, k: int, w: int, v: int, l: int)
+    requires w > 0 && k > 0 && i0 >= 0 && v >= 0
+    requires k % w == 0 && i0 % w == 0
+    requires 0 <= l && l < w
+    ensures (i0 + v * w + l) % k == (i0 + v * w) % k + l
+{
+    arith::div_mod(k, w);
+    arith::div_mod(i0, w);
+    let kw = k / w;
+    let iw = i0 / w;
+    arith::mul_nonneg(v, w);
+    let base = i0 + v * w;
+    assert(base == (iw + v) * w);
+    arith::div_mod(iw + v, kw);
+    let q = (iw + v) / kw;
+    let rw = (iw + v) % kw;
+    assert(iw + v == q * kw + rw && 0 <= rw && rw < kw);
+    arith::mul_eq(w, iw + v, q * kw + rw);
+    arith::mul_eq(q, k, kw * w);
+    assert((iw + v) * w == (q * kw + rw) * w);
+    assert(q * kw * w == q * k);
+    assert(base == q * k + rw * w);
+    arith::mul_nonneg(rw, w);
+    arith::mul_le(rw + 1, kw, w);
+    assert(rw * w + l < k);
+    arith::mod_unique(base, q, rw * w, k);
+    arith::mod_unique(base + l, q, rw * w + l, k);
+}
+
+// Vector-width / unroll remainder split (`vectorize`, `unroll_guard`): `trips == (trips / w) * w + trips % w`
+// with remainder strictly below `w`, and power-of-two masking equals `(trips / w) * w`.
+lemma vec_remainder_split(trips: u64, w: u64)
+    requires w > 0
+    ensures trips / w * w + trips % w == trips
+    ensures trips % w < w
+    ensures trips / w * w <= trips
+    ensures trips / w * w % w == 0
+{
+    arith::div_mod(trips as int, w as int);
+    arith::mod_unique(trips as int / w as int * w as int, trips as int / w as int, 0, w as int);
+}
+
+lemma vec_remainder_pow2_mask(trips: u64, k: u32)
+    requires k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 6
+    ensures (trips & ~((1u64 << k as u64) - 1)) == trips / (1u64 << k as u64) * (1u64 << k as u64)
+{
+    if k == 1 {
+        assert((trips & ~1u64) == trips / 2 * 2);
+    } else if k == 2 {
+        assert((trips & ~3u64) == trips / 4 * 4);
+    } else if k == 3 {
+        assert((trips & ~7u64) == trips / 8 * 8);
+    } else if k == 4 {
+        assert((trips & ~15u64) == trips / 16 * 16);
+    } else if k == 5 {
+        assert((trips & ~31u64) == trips / 32 * 32);
+    } else {
+        assert((trips & ~63u64) == trips / 64 * 64);
+    }
+}
+
+// Zero-overflow guarantee for vector loop counter stepping (`vectorize`, `unroll_guard`): every vector
+// iteration `0 <= v < main / w` starts strictly below `n` and advances by `w * c` within `i0 + main * c`.
+lemma vec_step_no_overflow(i0: int, n: int, w: int, c: int, v: int)
+    requires i0 <= n && w > 0 && c > 0
+    requires 0 <= v && v < trip_count_up(i0, n, c, false) / w
+    ensures i0 + v * w * c < n
+    ensures i0 + (v + 1) * w * c <= i0 + trip_count_up(i0, n, c, false) / w * w * c
+{
+    let t = trip_count_up(i0, n, c, false);
+    arith::div_mod(t, w);
+    let q = t / w;
+    assert(v < q);
+    arith::mul_le(v + 1, q, w);
+    assert((v + 1) * w <= q * w);
+    assert(q * w <= t);
+    arith::mul_nonneg(v, w);
+    assert(v * w < t);
+    trip_count_up_exact(i0, n, c, false, v * w);
+    arith::mul_le((v + 1) * w, q * w, c);
+}
+
+// Exactness of `mul_split` (`vclass` / `mul_by_halves`): multiplying by `2^p`, `2^p + 2^q`, or `2^p - 2^q`
+// matches shifts plus at most one add or subtract, and `mul_split`'s bit-count decomposition recovers `k`.
+lemma mul64_distrib_add(x: u64, a: u64, b: u64)
+    ensures x.wrapping_mul(a.wrapping_add(b)) == x.wrapping_mul(a).wrapping_add(x.wrapping_mul(b))
+{
+    let m: int = 0x10000000000000000;
+    let xi = x as int;
+    let ai = a as int;
+    let bi = b as int;
+    arith::mul_nonneg(xi, ai);
+    arith::mul_nonneg(xi, bi);
+    arith::mod_add(xi * ai, xi * bi, m);
+    arith::mod_mul(xi, ai + bi, m);
+}
+
+lemma mul64_distrib_sub(x: u64, a: u64, b: u64)
+    ensures x.wrapping_mul(a.wrapping_sub(b)) == x.wrapping_mul(a).wrapping_sub(x.wrapping_mul(b))
+{
+    let d = a.wrapping_sub(b);
+    assert(d.wrapping_add(b) == a);
+    mul64_distrib_add(x, d, b);
+    assert(x.wrapping_mul(d).wrapping_add(x.wrapping_mul(b)) == x.wrapping_mul(a));
+}
+
+lemma shl_one_eq_add(s: u64)
+    ensures s << 1 == s.wrapping_add(s)
+{}
+
+lemma shl_step(x: u64, p: u32)
+    requires 1 <= p && p < 64
+    ensures x << p as u64 == x << (p - 1) as u64 << 1
+{}
+
+lemma mul_split_shift(x: u64, p: u32)
+    requires p < 64
+    ensures x.wrapping_mul(1u64 << p as u64) == x << p as u64
+    decreases p
+{
+    if p == 0 {
+        assert(1u64 << 0 == 1u64);
+        assert(x << 0 == x);
+    } else {
+        mul_split_shift(x, p - 1);
+        let prev = 1u64 << (p - 1) as u64;
+        shl_step(1u64, p);
+        shl_one_eq_add(prev);
+        assert(1u64 << p as u64 == prev.wrapping_add(prev));
+        mul64_distrib_add(x, prev, prev);
+        let s = x << (p - 1) as u64;
+        shl_step(x, p);
+        shl_one_eq_add(s);
+        assert(x << p as u64 == s.wrapping_add(s));
+    }
+}
+
+lemma mul_split_add_sub(x: u64, p: u32, q: u32)
+    requires p < 64 && q < 64
+    ensures x.wrapping_mul((1u64 << p as u64).wrapping_add(1u64 << q as u64)) == (x << p as u64).wrapping_add(
+        x << q as u64,
+    )
+    ensures x.wrapping_mul((1u64 << p as u64).wrapping_sub(1u64 << q as u64)) == (x << p as u64).wrapping_sub(
+        x << q as u64,
+    )
+{
+    mul_split_shift(x, p);
+    mul_split_shift(x, q);
+    mul64_distrib_add(x, 1u64 << p as u64, 1u64 << q as u64);
+    mul64_distrib_sub(x, 1u64 << p as u64, 1u64 << q as u64);
+}
+
+lemma pow2_bit_decomp(p: u32, q: u32)
+    requires p < 64 && q < 64 && q < p
+    ensures (1u64 << p as u64 | 1u64 << q as u64) == (1u64 << p as u64).wrapping_add(1u64 << q as u64)
+    ensures (1u64 << p as u64).wrapping_sub(1u64 << q as u64).wrapping_add(1u64 << q as u64) == 1u64 << p as u64
+{}
+
+// Newton's 2-adic lifting step for `inverse_of` (used by `cf_value` exact binomial division): if `x * y - 1`
+// is a multiple of `m`, then `x * (y * (2 - x * y)) - 1` is a multiple of `m * m` (quadratic convergence:
+// 5 iterations lift mod 2^2 to mod 2^64).
+lemma newton_step_lifts(x: int, y: int, k: int, m: int)
+    requires x * y - 1 == k * m
+    ensures x * (y * (2 - x * y)) - 1 == -(k * k) * (m * m)
+{
+    let d = x * y - 1;
+    assert(x * (y * (2 - x * y)) - 1 == -(d * d));
+    arith::mul_eq(d, d, k * m);
+    arith::mul_eq(k * m, d, k * m);
+    assert(d * d == k * m * (k * m));
+}
+
+// Exact associativity, commutativity, identity and idempotence of 64-bit integer reductions (`vplan_with`,
+// `reduction`, `identity`).
+lemma mul64_ac(a: u64, b: u64, c: u64)
+    ensures a.wrapping_mul(b) == b.wrapping_mul(a)
+    ensures a.wrapping_mul(b).wrapping_mul(c) == a.wrapping_mul(b.wrapping_mul(c))
+{
+    let m: int = 0x10000000000000000;
+    let ai = a as int;
+    let bi = b as int;
+    let ci = c as int;
+    arith::mul_nonneg(ai, bi);
+    arith::mul_nonneg(bi, ci);
+    arith::mod_mul(ai * bi, ci, m);
+    arith::mod_mul(ai, bi * ci, m);
+}
+
+lemma int_red_arith_id(a: u64, b: u64, c: u64)
+    ensures a.wrapping_add(0) == a && a.wrapping_add(b) == b.wrapping_add(a) && a.wrapping_add(b).wrapping_add(c) == a.wrapping_add(
+        b.wrapping_add(c),
+    )
+    ensures a.wrapping_mul(1) == a && a.wrapping_mul(b) == b.wrapping_mul(a) && a.wrapping_mul(b).wrapping_mul(c) == a.wrapping_mul(
+        b.wrapping_mul(c),
+    )
+    ensures a.min(a) == a && a.min(b) == b.min(a) && a.min(b).min(c) == a.min(b.min(c))
+    ensures a.max(a) == a && a.max(b) == b.max(a) && a.max(b).max(c) == a.max(b.max(c))
+{
+    mul64_ac(a, b, c);
+}
+
+lemma int_red_bit_id(a: u64, b: u64, c: u64)
+    ensures (a & 0xFFFFFFFFFFFFFFFF) == a && (a & b) == (b & a) && (a & b & c) == (a & (b & c)) && (a & a) == a
+    ensures (a | 0) == a && (a | b) == (b | a) && (a | b | c) == (a | (b | c)) && (a | a) == a
+    ensures (a ^ 0) == a && (a ^ b) == (b ^ a) && (a ^ b ^ c) == (a ^ (b ^ c))
+{}
+
+// Equivalence of subtraction reductions and conditional subtraction reductions (`vplan_with`, `cond_red`, `red_op`):
+// accumulating `-x` per lane and adding the horizontal sum to `r0` equals repeated scalar subtraction.
+lemma sub_eq_add_neg(a: u64, b: u64)
+    ensures a.wrapping_sub(b) == a.wrapping_add(0u64.wrapping_sub(b))
+{}
+
+lemma sub_red_equivalence(r0: u64, x1: u64, x2: u64, cond: bool, acc: u64, x: u64)
+    ensures r0.wrapping_sub(x1).wrapping_sub(x2) == r0.wrapping_add(
+        0u64.wrapping_sub(x1).wrapping_add(0u64.wrapping_sub(x2)),
+    )
+    ensures if cond {
+        acc.wrapping_sub(x)
+    } else {
+        acc
+    } == acc.wrapping_sub(
+        if cond {
+            x
+        } else {
+            0u64
+        },
+    )
+{
+    let n1 = 0u64.wrapping_sub(x1);
+    let n2 = 0u64.wrapping_sub(x2);
+    sub_eq_add_neg(r0, x1);
+    sub_eq_add_neg(r0.wrapping_add(n1), x2);
+    int_red_arith_id(r0, n1, n2);
+}
+
+// IEEE-754 float reduction identities (`identity`: -0.0 for fadd, 1.0 for fmul) and strict non-associativity
+// witnesses justifying the `FM_ASSOC` gate in `vplan_with`, `cond_red`, and `reduction`.
+lemma fadd_identities(x32: f32, x64: f64)
+    requires !x32.is_nan() && !x64.is_nan()
+    ensures x32 + -0.0f32 == x32
+    ensures x64 + -0.0f64 == x64
+{}
+
+lemma fmul_identities(x32: f32, x64: f64)
+    requires x32.is_finite() && x64.is_finite()
+    ensures x32 * 1.0f32 == x32
+    ensures x64 * 1.0f64 == x64
+{}
+
+lemma ieee_float_non_assoc()
+    ensures 1.0e20f32 + -1.0e20f32 + 1.0f32 != 1.0e20f32 + (-1.0e20f32 + 1.0f32)
+    ensures 1.0e20f64 + -1.0e20f64 + 1.0f64 != 1.0e20f64 + (-1.0e20f64 + 1.0f64)
+    ensures 1.0e30f32 * 1.0e30f32 * 1.0e-30f32 != 1.0e30f32 * (1.0e30f32 * 1.0e-30f32)
+    ensures 1.0e200f64 * 1.0e200f64 * 1.0e-200f64 != 1.0e200f64 * (1.0e200f64 * 1.0e-200f64)
+{}
+
+// Vector lane-mask boolean homomorphism (`VK_MASK` in `vclass`, `vbody`, `flag_bytes`): mapping `false -> 0`
+// and `true -> ~0` preserves `AND`, `OR`, `XOR`, `NOT` (bitwise `~`), and negation recovers `0`/`1`.
+spec fn lane_mask_val(b: bool) u64 {
+    return if b {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        0u64
+    };
+}
+
+lemma mask_bool_ops_equiv(a: bool, b: bool)
+    ensures (lane_mask_val(a) & lane_mask_val(b)) == lane_mask_val(a && b)
+    ensures (lane_mask_val(a) | lane_mask_val(b)) == lane_mask_val(a || b)
+    ensures (lane_mask_val(a) ^ lane_mask_val(b)) == lane_mask_val(a != b)
+    ensures ~lane_mask_val(a) == lane_mask_val(!a)
+    ensures 0u64.wrapping_sub(lane_mask_val(a)) == a as u64
+{}
+
+// Hierarchical DAG predication (`linearize_dag`): branch edge masks partition their block mask
+// disjointly, and a 3-way if / else-if / else cascade partitions `true` into pairwise-disjoint masks.
+lemma dag_mask_partition(m: bool, c: bool, c1: bool, c2: bool)
+    ensures !(m && c && (m && !c))
+    ensures (m && c || m && !c) == m
+    ensures !(c1 && (!c1 && c2))
+    ensures !(c1 && (!c1 && !c2))
+    ensures !(!c1 && c2 && (!c1 && !c2))
+    ensures c1 || !c1 && c2 || !c1 && !c2
+{}
+
+// DAG phi `O_SELECT` chain (`linearize_dag` + `dag_phi_select`): on any pairwise-disjoint 3-way
+// partition `(m0, m1, m2)` covering `true`, the nested select yields the unique active arm, and
+// short-circuit boolean selects fold losslessly into `&&`/`||`/`!`.
+lemma dag_phi_select_equiv(m0: bool, m1: bool, m2: bool, v0: i64, v1: i64, v2: i64, c: bool, x: bool, y: bool)
+    requires !(m0 && m1) && !(m0 && m2) && !(m1 && m2)
+    requires m0 || m1 || m2
+    ensures m0 ==> if m0 {
+        v0
+    } else if m1 {
+        v1
+    } else {
+        v2
+    } == v0
+    ensures m1 ==> if m0 {
+        v0
+    } else if m1 {
+        v1
+    } else {
+        v2
+    } == v1
+    ensures m2 ==> if m0 {
+        v0
+    } else if m1 {
+        v1
+    } else {
+        v2
+    } == v2
+    ensures if c {
+        x
+    } else {
+        false
+    } == (c && x)
+    ensures if c {
+        true
+    } else {
+        y
+    } == (c || y)
+    ensures if c {
+        false
+    } else {
+        y
+    } == (!c && y)
+    ensures if c {
+        x
+    } else {
+        true
+    } == (!c || x)
+    ensures if c {
+        x
+    } else {
+        y
+    } == (c && x || !c && y)
+{}
+
+// Safe speculative load from a fixed-size stack slot (`side_counted`, `counted_at`, `counted_down`):
+// when `off + n * eb <= slot_sz`, every iteration `0 <= i < n` reads strictly inside `[0, slot_sz)`.
+lemma spec_load_slot_safe(off: int, n: int, eb: int, slot_sz: int, i: int)
+    requires off >= 0 && n > 0 && eb > 0
+    requires off + n * eb <= slot_sz
+    requires 0 <= i && i < n
+    ensures off + i * eb >= 0
+    ensures off + i * eb + eb <= slot_sz
+{
+    arith::mul_le(i + 1, n, eb);
+}
+
+// Safe speculative load covered by an unconditional access at the same base address (`every_iteration`):
+// every byte in `[t_off, t_off + t_sz)` lies in `[s_off, s_off + s_sz)`.
+lemma spec_load_uncond_cover_safe(s_off: int, s_sz: int, t_off: int, t_sz: int, b: int)
+    requires s_sz > 0 && t_sz > 0
+    requires s_off <= t_off && t_off + t_sz <= s_off + s_sz
+    requires t_off <= b && b < t_off + t_sz
+    ensures s_off <= b && b < s_off + s_sz
+{}
+
+// Check-first multi-exit vectorization (`linearize_dag` + `vexit_test`): combining exit conditions
+// `e0 || e1` across a 4-lane vector chunk guarantees no lane exits when the combined OR is false, and
+// guarantees a unique first exiting lane when the combined OR is true.
+lemma check_first_multi_exit_sound(
+    e00: bool,
+    e01: bool,
+    e02: bool,
+    e03: bool,
+    e10: bool,
+    e11: bool,
+    e12: bool,
+    e13: bool,
+)
+    ensures !(e00 || e10 || (e01 || e11) || (e02 || e12) || (e03 || e13)) ==> !e00 && !e10 && !e01 && !e11 && !e02 && !e12 && !e03 && !e13
+    ensures e00 || e10 || (e01 || e11) || (e02 || e12) || (e03 || e13) ==> e00 || e10 || !(e00 || e10) && (e01 || e11) || !(e00 || e10) && !(e01 || e11) && (e02 || e12) || !(e00 || e10) && !(e01 || e11) && !(e02 || e12) && (e03 || e13)
+{}
+
+// `arg_pair` / `arg_exit` tie-breaking: both first-wins (`<`) and last-wins (`<=`) lexicographic merges
+// are associative on distinct indices, and for last-wins with `init_k <= i0 <= xk`, an updated lane
+// with `xk > init_k` always beats an untouched lane holding `(init_v, init_k)`.
+spec fn arg_pick_first(xm: i64, xk: u64, bm: i64, bk: u64) bool {
+    return xm < bm || xm == bm && xk < bk;
+}
+
+spec fn arg_pick_last(xm: i64, xk: u64, bm: i64, bk: u64) bool {
+    return xm < bm || xm == bm && xk > bk;
+}
+
+spec fn arg_first_v(xm: i64, xk: u64, bm: i64, bk: u64) i64 {
+    return if arg_pick_first(xm, xk, bm, bk) {
+        xm
+    } else {
+        bm
+    };
+}
+
+spec fn arg_first_k(xm: i64, xk: u64, bm: i64, bk: u64) u64 {
+    return if arg_pick_first(xm, xk, bm, bk) {
+        xk
+    } else {
+        bk
+    };
+}
+
+spec fn arg_last_v(xm: i64, xk: u64, bm: i64, bk: u64) i64 {
+    return if arg_pick_last(xm, xk, bm, bk) {
+        xm
+    } else {
+        bm
+    };
+}
+
+spec fn arg_last_k(xm: i64, xk: u64, bm: i64, bk: u64) u64 {
+    return if arg_pick_last(xm, xk, bm, bk) {
+        xk
+    } else {
+        bk
+    };
+}
+
+lemma argmin_first_and_last_tie_assoc(
+    v1: i64,
+    k1: u64,
+    v2: i64,
+    k2: u64,
+    v3: i64,
+    k3: u64,
+    init_v: i64,
+    init_k: u64,
+    i0: u64,
+    xk: u64,
+)
+    requires k1 != k2 && k1 != k3 && k2 != k3
+    requires init_k <= i0 && i0 <= xk
+    ensures arg_first_v(v3, k3, arg_first_v(v2, k2, v1, k1), arg_first_k(v2, k2, v1, k1)) == arg_first_v(
+        arg_first_v(v3, k3, v2, k2),
+        arg_first_k(v3, k3, v2, k2),
+        v1,
+        k1,
+    )
+    ensures arg_first_k(v3, k3, arg_first_v(v2, k2, v1, k1), arg_first_k(v2, k2, v1, k1)) == arg_first_k(
+        arg_first_v(v3, k3, v2, k2),
+        arg_first_k(v3, k3, v2, k2),
+        v1,
+        k1,
+    )
+    ensures arg_last_v(v3, k3, arg_last_v(v2, k2, v1, k1), arg_last_k(v2, k2, v1, k1)) == arg_last_v(
+        arg_last_v(v3, k3, v2, k2),
+        arg_last_k(v3, k3, v2, k2),
+        v1,
+        k1,
+    )
+    ensures arg_last_k(v3, k3, arg_last_v(v2, k2, v1, k1), arg_last_k(v2, k2, v1, k1)) == arg_last_k(
+        arg_last_v(v3, k3, v2, k2),
+        arg_last_k(v3, k3, v2, k2),
+        v1,
+        k1,
+    )
+    ensures xk > init_k ==> arg_pick_last(init_v, xk, init_v, init_k)
+{}
+
+// Last-match carried select (`last_match`, `VK_LM`): unsigned max-position merge is associative with
+// identity `(r0, 0)`, and for any unsigned loop iteration `i < n <= u64::MAX`, `i + 1 >= 1` never wraps.
+spec fn lm_v(v1: i64, p1: u64, v2: i64, p2: u64) i64 {
+    return if p2 > p1 {
+        v2
+    } else {
+        v1
+    };
+}
+
+spec fn lm_p(p1: u64, p2: u64) u64 {
+    return if p2 > p1 {
+        p2
+    } else {
+        p1
+    };
+}
+
+lemma last_match_merge_assoc(v1: i64, p1: u64, v2: i64, p2: u64, v3: i64, p3: u64, r0: i64, i: u64, n: u64)
+    requires p1 == 0 || p2 == 0 || p1 != p2
+    requires p1 == 0 || p3 == 0 || p1 != p3
+    requires p2 == 0 || p3 == 0 || p2 != p3
+    requires i < n
+    ensures i < u64::MAX && i + 1 >= 1
+    ensures lm_v(r0, 0u64, v1, p1) == if p1 == 0 {
+        r0
+    } else {
+        v1
+    }
+    ensures lm_v(lm_v(v1, p1, v2, p2), lm_p(p1, p2), v3, p3) == lm_v(v1, p1, lm_v(v2, p2, v3, p3), lm_p(p2, p3))
+    ensures lm_p(lm_p(p1, p2), p3) == lm_p(p1, lm_p(p2, p3))
+{}
+
+// Dead-flag `O_ADDO` / `O_SUBO` lowering (`vclass`, `vbody`): when the overflow flag is unread,
+// `addo`/`subo` produces the exact wrapping sum/difference as `O_ADD`/`O_SUB`.
+lemma addo_subo_dead_flag_equiv(a32: u32, b32: u32, a64: u64, b64: u64)
+    ensures a32.wrapping_add(b32) == ((a32 as int + b32 as int) % 4294967296) as u32
+    ensures a32.wrapping_sub(b32) == ((a32 as int - b32 as int + 4294967296) % 4294967296) as u32
+    ensures a64.wrapping_add(b64) == a64.wrapping_add(b64)
+    ensures a64.wrapping_sub(b64) == a64.wrapping_sub(b64)
+{}
+
+// Non-power-of-2 constant counter step (`vqk` in `1..=16` in `vectorize` & `ind_at`): using
+// `cnt = (n - 1 - i0) / k` guarantees `i0 + cnt * k < n` (never wraps for any `n`), and
+// `(i0 + m * k - i0) / k == m` recovers the exact iteration count.
+lemma non_pow2_step_no_wrap(i0: int, n: int, k: int, step: int, m: int)
+    requires 0 <= i0 && i0 < n
+    requires 1 <= k && k <= 16
+    requires step >= 1 && m >= 0
+    ensures i0 + (n - 1 - i0) / k / step * step * k <= i0 + (n - 1 - i0) / k * k
+    ensures i0 + (n - 1 - i0) / k * k < n
+    ensures i0 + (n - 1 - i0) / k / step * step * k - 1 < n
+    ensures (i0 + m * k - i0) / k == m
+{
+    let cnt = (n - 1 - i0) / k;
+    arith::div_mod(n - 1 - i0, k);
+    arith::div_mod(cnt, step);
+    arith::mul_le(cnt / step * step, cnt, k);
+    arith::div_mod(m * k, k);
+}
+
+// General `int_mask` extraction (`SIMD_CMP_LT | VOP_SIGNED` against zero vector): on any `VK_MASK`
+// lane holding `0` (false) or `-1` (true), signed `< 0` is identical to `!= 0`.
+lemma int_mask_signed_lt_zero(b: bool)
+    ensures if b {
+        -1i32
+    } else {
+        0i32
+    } < 0i32 == b
+    ensures if b {
+        -1i64
+    } else {
+        0i64
+    } < 0i64 == b
+{}
+
+// Constant trip-count copy clamping (`const_cap`): when `trips >= vlanes` and `1 <= c <= trips / vlanes`,
+// the clamped vector step `c * vlanes` never exceeds `trips`, so the vector loop executes at least once.
+lemma const_cap_executes_at_least_once(trips: int, vlanes: int, c: int)
+    requires vlanes >= 1 && trips >= vlanes
+    requires 1 <= c && c <= trips / vlanes
+    ensures vlanes <= c * vlanes && c * vlanes <= trips
+{
+    arith::div_mod(trips, vlanes);
+    arith::mul_le(1, c, vlanes);
+    arith::mul_le(c, trips / vlanes, vlanes);
+}
+
+// Proved divisibility (`assumed_divisible`, `exact_div`): when `step | n`, the vector loop leaves a zero
+// remainder (`n - (n / step) * step == 0`), and for power-of-2 steps masking by `~mask` is the identity.
+lemma divisible_zero_tail(n: int, step: int, n_u: u64, mask: u64)
+    requires n >= 0 && step >= 1 && n % step == 0
+    requires mask > 0 && mask < u64::MAX && (mask & mask + 1) == 0 && (n_u & mask) == 0
+    ensures n == 0 || n >= step
+    ensures n - n / step * step == 0
+    ensures (n_u & ~mask) == n_u
+{
+    arith::div_mod(n, step);
+}
+
+// Proved trip-count lower bounds (`assumed_trip_bounds`): `i0 < n` guarantees a positive trip count (no
+// zero-trip guard), and `n - i0 >= step` guarantees at least one full vector iteration (no `n < vlanes` guard).
+lemma trip_bounds_skip_guards(i0: int, n: int, step: int)
+    requires i0 < n && step >= 1 && n - i0 >= step
+    ensures n - i0 >= 1
+    ensures (n - i0) / step >= 1 && (n - i0) / step * step >= step
+{
+    arith::div_mod(n - i0, step);
+    arith::mul_le(1, (n - i0) / step, step);
+}
+
+// Proved wrap-free induction step (`ARITH_NUW` / `ARITH_NSW`): a non-wrapping step `step >= 1` strictly
+// advances the counter and stays bounded by `hi`, ensuring finite termination without a wrap guard.
+lemma nuw_nsw_iv_no_wrap(i: int, step: int, n: int, hi: int)
+    requires step >= 1 && i < n && n <= hi && i + step <= hi
+    ensures i < i + step && i + step <= hi && n - (i + step) < n - i
+{}

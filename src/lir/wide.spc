@@ -29,6 +29,7 @@ import lir::rebuild as rb;
 import lir::verify as lv;
 import ir::core as core;
 import ast::ast as ast;
+import std::spec::arith as arith;
 
 pub(package) struct Wide {
     ni: usize, // the old body's instruction count: value `ni + p` is parameter p
@@ -1167,3 +1168,166 @@ pub(package) const fn has_wide(b: &Body, rb: u32) bool {
     }
     return false;
 }
+
+// ---- Wide-vector splitting rules, proved ----
+
+// Part-index and sub-lane mapping for `O_VEXTRACT` and `O_VINSERT`: `(k / l, k % l)` bijectively
+// locates lane `k` among `n` parts of `l` lanes each.
+lemma lane_index_split(k: u32, n: u32, l: u32)
+    requires n >= 2 && l >= 1 && k as int < n as int * l as int
+    ensures (k / l) as int * l as int + (k % l) as int == k as int
+    ensures k / l < n && k % l < l
+{}
+
+// `slide_parts`: part `j`'s lane `k` from consecutive parts `j + s / pl` and `j + s / pl + 1` at
+// offset `s % pl` selects exact lane `j * pl + s + k` of the concatenated vectors.
+lemma slide_index_map(j: u32, k: u32, s: u32, pl: u32, m: u32)
+    requires pl >= 1 && pl <= 64 && m >= 2 && m <= 64 && j < m && k < pl && s <= m * pl
+    ensures (j + s / pl) as int * pl as int + (s % pl) as int + k as int == j as int * pl as int + s as int + k as int
+    ensures j + s / pl < 2 * m
+    ensures s % pl == 0 || j + s / pl + 1 < 2 * m
+{
+    arith::div_mod(s as int, pl as int);
+    let q = (s / pl) as int;
+    assert q * pl as int <= m as int * pl as int by {};
+    if q > m as int {
+        assert q >= m as int + 1 by {};
+        assert q * pl as int >= (m as int + 1) * pl as int by {};
+    }
+    if s % pl != 0 && q >= m as int {
+        assert q * pl as int + (s % pl) as int > m as int * pl as int by {};
+    }
+}
+
+// Lane-mask split and rejoin (`mask_parts` + `whole`): splitting `m` into `2` or `4` parts of `l` bits
+// each and ORing them back at `j * l` recovers the exact low `n * l` bits of `m`.
+lemma mask_split_join_2(m: u64, l: u64)
+    requires l >= 1 && l <= 32
+    ensures (m & (1u64 << l) - 1 | (m >> l & (1u64 << l) - 1) << l) == trunc_bits(m, (2 * l) as u32)
+{}
+
+lemma mask_split_join_4(m: u64, l: u64)
+    requires l >= 1 && l <= 16
+    ensures (m & (1u64 << l) - 1 | (m >> l & (1u64 << l) - 1) << l | (m >> 2 * l & (1u64 << l) - 1) << 2 * l | (m >> 3 * l & (1u64 << l) - 1) << 3 * l) == trunc_bits(
+        m,
+        (4 * l) as u32,
+    )
+{}
+
+lemma lshr_step(x: u64, sh: u64)
+    requires sh >= 1 && sh < 64
+    ensures x >> sh == x >> 1 >> sh - 1
+{}
+
+// Bitwise `and`, `or`, `xor` and full-width `not` distribute across split lane-mask parts (`mask_op`).
+lemma shift_bit_dist(a: u64, b: u64, sh: u64)
+    requires sh < 64
+    decreases sh
+    ensures (a & b) >> sh == (a >> sh & b >> sh)
+    ensures (a | b) >> sh == (a >> sh | b >> sh)
+    ensures (a ^ b) >> sh == (a >> sh ^ b >> sh)
+{
+    if sh > 0 {
+        lshr_step(a & b, sh);
+        lshr_step(a | b, sh);
+        lshr_step(a ^ b, sh);
+        lshr_step(a, sh);
+        lshr_step(b, sh);
+        assert (a & b) >> 1 == (a >> 1 & b >> 1) by {};
+        assert (a | b) >> 1 == (a >> 1 | b >> 1) by {};
+        assert (a ^ b) >> 1 == (a >> 1 ^ b >> 1) by {};
+        shift_bit_dist(a >> 1, b >> 1, sh - 1);
+    }
+}
+
+lemma shift_not_mask(a: u64, mask: u64, sh: u64)
+    requires sh < 64 && (sh == 0 || mask >> 64 - sh == 0)
+    decreases sh
+    ensures (~a >> sh & mask) == (~(a >> sh) & mask)
+{
+    if sh > 0 {
+        lshr_step(~a, sh);
+        lshr_step(a, sh);
+        assert ~a >> 1 == (~(a >> 1) & 0x7FFFFFFFFFFFFFFF) by {};
+        shift_bit_dist(~(a >> 1), 0x7FFFFFFFFFFFFFFF, sh - 1);
+        assert (0x7FFFFFFFFFFFFFFFu64 >> sh - 1 & mask) == mask by {};
+        if sh > 1 {
+            assert mask >> 64 - (sh - 1) == 0 by {
+                lshr_step(mask, 64 - (sh - 1));
+            };
+        }
+        shift_not_mask(a >> 1, mask, sh - 1);
+    }
+}
+
+lemma mask_op_distributes(a: u64, b: u64, mask: u64, sh: u64)
+    requires sh < 64 && (sh == 0 || mask >> 64 - sh == 0)
+    ensures ((a & b) >> sh & mask) == (a >> sh & mask & (b >> sh & mask))
+    ensures ((a | b) >> sh & mask) == (a >> sh & mask | b >> sh & mask)
+    ensures ((a ^ b) >> sh & mask) == (a >> sh & mask ^ b >> sh & mask)
+    ensures (~a >> sh & mask) == (~(a >> sh & mask) & mask)
+{
+    shift_bit_dist(a, b, sh);
+    shift_not_mask(a, mask, sh);
+}
+
+lemma mask_low_fits(l: u64, sh: u64)
+    requires l >= 1 && l <= 32 && sh < 64 && sh + l <= 64
+    ensures sh == 0 || (1u64 << l) - 1 >> 64 - sh == 0
+{}
+
+// `conv_parts`: narrowing by 2 (`O_VUNZIP`) and by 4 (two `O_VUNZIP` levels) extracts the exact low
+// bits of each lane, and widening by 2 (`O_VZIPLO`/`O_VZIPHI` with 0 or sign mask) zero- or sign-extends.
+lemma conv_narrow_and_widen(x: u64)
+    ensures (x & 0xFFFFFFFF & 0xFFFF) == (x & 0xFFFF)
+    ensures (x & 0xFFFF & 0xFF) == (x & 0xFF)
+    ensures (x & 0xFFFFFFFF & 0xFFFF & 0xFF) == (x & 0xFF)
+    ensures (x & 0xFF | if (x & 0x80) != 0 {
+        0xFFu64
+    } else {
+        0u64
+    } << 8) == trunc_bits(sign_extend(x & 0xFF, 8) as u64, 16)
+    ensures (x & 0xFFFF | if (x & 0x8000) != 0 {
+        0xFFFFu64
+    } else {
+        0u64
+    } << 16) == trunc_bits(sign_extend(x & 0xFFFF, 16) as u64, 32)
+    ensures (x & 0xFFFFFFFF | if (x & 0x80000000) != 0 {
+        0xFFFFFFFFu64
+    } else {
+        0u64
+    } << 32) == sign_extend(x & 0xFFFFFFFF, 32) as u64
+{}
+
+// `reduce_parts`: combining lower and upper halves preserves associative/commutative integer reductions
+// (`add`, `mul`, `and`, `or`, `xor`, `min`, `max`, signed and unsigned).
+lemma reduce_tree_holds(a0: u64, a1: u64, b0: u64, b1: u64)
+    ensures a0.wrapping_add(b0).wrapping_add(a1.wrapping_add(b1)) == a0.wrapping_add(a1).wrapping_add(
+        b0.wrapping_add(b1),
+    )
+    ensures a0.wrapping_mul(b0).wrapping_mul(a1.wrapping_mul(b1)) == a0.wrapping_mul(a1).wrapping_mul(
+        b0.wrapping_mul(b1),
+    )
+    ensures (a0 & b0 & (a1 & b1)) == (a0 & a1 & (b0 & b1))
+    ensures (a0 | b0 | (a1 | b1)) == (a0 | a1 | (b0 | b1))
+    ensures (a0 ^ b0 ^ (a1 ^ b1)) == (a0 ^ a1 ^ (b0 ^ b1))
+    ensures a0.min(b0).min(a1.min(b1)) == a0.min(a1).min(b0.min(b1))
+    ensures a0.max(b0).max(a1.max(b1)) == a0.max(a1).max(b0.max(b1))
+    ensures (a0 as i64).min(b0 as i64).min((a1 as i64).min(b1 as i64)) == (a0 as i64).min(a1 as i64).min(
+        (b0 as i64).min(b1 as i64),
+    )
+    ensures (a0 as i64).max(b0 as i64).max((a1 as i64).max(b1 as i64)) == (a0 as i64).max(a1 as i64).max(
+        (b0 as i64).max(b1 as i64),
+    )
+{}
+
+// `masked_parts`: a constant part mask of all ones enables every lane `k < l`, and 0 disables every lane.
+lemma masked_const_part(l: u64, k: u64)
+    requires l >= 1 && l <= 64 && k < l
+    ensures (if l == 64 {
+        ~0u64
+    } else {
+        (1u64 << l) - 1
+    } >> k & 1) == 1
+    ensures (0u64 >> k & 1) == 0
+{}

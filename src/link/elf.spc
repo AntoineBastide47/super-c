@@ -17,6 +17,7 @@ import std::platform::fs;
 import ast::ast as ast;
 import codegen::obj as ob;
 import target::elf as *;
+import std::spec::arith as arith;
 
 /// What a link produces: an executable, or a shared library (`soname` its name).
 pub(package) const K_EXE: u8 = 0;
@@ -1666,7 +1667,10 @@ fn grow(l: &mut L, o: u32, size: u64, align: u64) u64 {
 
 const fn congruent(off: u64, va: u64, page: u64) u64 {
     let no = off - off % page + va % page;
-    return ast::pick(no < off, no + page, no);
+    if no < off {
+        return no + page;
+    }
+    return no;
 }
 
 fn layout(l: &mut L, o: &Opts, b: []u8) {
@@ -3164,3 +3168,56 @@ fn phdr(h: &mut Vector<u8>, ty: u32, flags: u32, off: u64, addr: u64, filesz: u6
     lu::w32s(h, [ty, flags]);
     lu::w64s(h, [off, addr, addr, filesz, memsz, align]);
 }
+
+// ---- ELF segment congruence and relocation bit-patching proofs ----
+
+// `congruent(off, va, page)`: yields the smallest file offset `>= off` congruent to `va` modulo `page`
+// (`PT_LOAD` requirement `p_offset % p_align == p_vaddr % p_align`).
+lemma elf_congruent_holds(off: u64, va: u64, page: u64)
+    requires page >= 1 && page <= 0x1000000 && off <= 0xFFFFFFFFFFFFFFFF - page
+    ensures congruent(off, va, page) >= off && congruent(off, va, page) < off + page
+    ensures congruent(off, va, page) % page == va % page
+{
+    arith::div_mod(off as int, page as int);
+    arith::div_mod(va as int, page as int);
+    let q = off / page;
+    let r = va % page;
+    let no = off - off % page + r;
+    if no < off {
+        arith::mod_unique((no + page) as int, q as int + 1, r as int, page as int);
+    } else {
+        arith::mod_unique(no as int, q as int, r as int, page as int);
+    }
+}
+
+// `R_X86_64_PC32` / `R_X86_64_PLT32`: when `lu::fits(sa - pa, 32)`, sign-extending the 32-bit patched
+// displacement and adding to `pa` recovers `sa`.
+lemma elf_x64_pc32_holds(sa: u64, pa: u64)
+    requires lu::fits(sa.wrapping_sub(pa) as i64, 32)
+    ensures pa.wrapping_add(((((sa.wrapping_sub(pa) as i64) as u32) as i32) as i64) as u64) == sa
+{}
+
+// `A_CONDBR19` / `A_LD_PREL_LO19`: preserves opcode/rt/cond (`0xFF00001F`), and when `fits(d, 21)` and
+// 4-byte aligned, sign-extending [23:5] * 4 recovers `d`.
+lemma elf_a64_condbr19_holds(insn: u32, d: i64)
+    requires lu::fits(d, 21) && (d & 3) == 0
+    ensures ((insn & 0xFF00001F | ((d >> 2) as u32 & 0x7FFFF) << 5) & 0xFF00001F) == (insn & 0xFF00001F)
+    ensures ((insn & 0xFF00001F | ((d >> 2) as u32 & 0x7FFFF) << 5) >> 5 & 0x7FFFF) as i64 << 45 >> 45 << 2 == d
+{}
+
+// `A_TSTBR14`: preserves opcode/bit/rt (`0xFFF8001F`), and when `fits(d, 16)` and 4-byte aligned,
+// sign-extending [18:5] * 4 recovers `d`.
+lemma elf_a64_tstbr14_holds(insn: u32, d: i64)
+    requires lu::fits(d, 16) && (d & 3) == 0
+    ensures ((insn & 0xFFF8001F | ((d >> 2) as u32 & 0x3FFF) << 5) & 0xFFF8001F) == (insn & 0xFFF8001F)
+    ensures ((insn & 0xFFF8001F | ((d >> 2) as u32 & 0x3FFF) << 5) >> 5 & 0x3FFF) as i64 << 50 >> 50 << 2 == d
+{}
+
+// AArch64 TLS local-exec MOVZ+MOVK (`< 2^32`) and ADD HI12+LO12 (`< 2^24`) pairs reconstruct `tp` cleanly
+// without clobbering opcode or register bits.
+lemma elf_a64_tls_le_holds(insn: u32, rd: u32, tp: u64)
+    requires rd < 32
+    ensures tp >= 1u64 << 32 || (((0xD2A00000u32 | rd | (tp >> 16 & 0xFFFF) as u32 << 5) >> 5 & 0xFFFF) as u64 << 16 | ((0xF2800000u32 | rd | (tp & 0xFFFF) as u32 << 5) >> 5 & 0xFFFF) as u64) == tp
+    ensures tp >= 1u64 << 24 || (((insn & 0xFFC003FF | (tp >> 12 & 0xFFF) as u32 << 10) >> 10 & 0xFFF) as u64 << 12 | ((insn & 0xFFC003FF | (tp & 0xFFF) as u32 << 10) >> 10 & 0xFFF) as u64) == tp
+    ensures ((insn & 0xFFE0001F | (tp & 0xFFFF) as u32 << 5) & 0xFFE0001F) == (insn & 0xFFE0001F)
+{}

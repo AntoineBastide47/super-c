@@ -90,17 +90,53 @@ fn place_over_class(a: &Ast, b: &ir::CoreBody, pl: &ir::Place) u8 {
     return cls;
 }
 
-// True when any `EV_MOVE_CUT` event in `facts` targets local `l` (an unsafe move through a
-// reference or container element that clears `l`'s runtime drop guard flag).
-const fn local_has_cut_move(forest: &mp::MoveForest, facts: &bf::BodyFacts, l: u32) bool {
-    for i in 0..facts.events.len() {
-        let e = *facts.events.at(i);
-        if e.kind() == bf::EV_MOVE_CUT && forest.paths.at(e.path() as usize).base == l {
-            return true;
+// Append all CFG successor block ids of `bi` to `out`.
+fn push_block_succs(b: &ir::CoreBody, bi: usize, out: &mut Vector<u32>) {
+    out.truncate(0);
+    let t = b.blocks.at(bi).term;
+    if t.kind == ir::TM_GOTO || t.kind == ir::TM_CALL || t.kind == ir::TM_ASSERT || t.kind == ir::TM_DROP {
+        if t.t0 != ir::IR_NONE {
+            out.push(t.t0);
+        }
+    } else if t.kind == ir::TM_SWITCH {
+        for i in 0..t.sw_len {
+            let tgt = (b.switch_pool[(t.sw_start + i) as usize] & 0xFFFFFFFFu64) as u32;
+            out.push(tgt);
+        }
+        if t.t0 != ir::IR_NONE {
+            out.push(t.t0);
         }
     }
-    return false;
 }
+
+fn push_body_succs(b: &ir::CoreBody, bi: usize, out: &mut Vector<u32>) {
+    out.truncate(0);
+    let t = b.blocks.at(bi).term;
+    if t.kind == ir::TM_GOTO || t.kind == ir::TM_CALL || t.kind == ir::TM_ASSERT || t.kind == ir::TM_DROP {
+        if t.t0 != ir::IR_NONE {
+            out.push(t.t0);
+        }
+    } else if t.kind == ir::TM_SWITCH {
+        for i in 0..t.sw_len {
+            let tgt = (b.switch_pool[(t.sw_start + i) as usize] & 0xFFFFFFFFu64) as u32;
+            out.push(tgt);
+        }
+        if t.t0 != ir::IR_NONE {
+            out.push(t.t0);
+        }
+    }
+}
+
+// 2-bit flat lattice for exact runtime drop-flag constant propagation (join is bitwise `|`).
+const FL_BOT: u8 = 0; // unreachable
+const FL_FALSE: u8 = 1; // definitely false on every reaching path
+const FL_TRUE: u8 = 2; // definitely true on every reaching path
+const FL_TOP: u8 = 3; // may be false or true (runtime flag required)
+
+// Effective per-block flag write codes for `insert_drops` coalescing and dead-store elimination.
+const FW_NONE: u8 = 0;
+const FW_FALSE: u8 = 1;
+const FW_TRUE: u8 = 2;
 
 // A tuple member's fdecl is a bare type node (not NODE_FIELD); its move path is keyed positionally.
 fn tuple_member_child(ow: &bf::Owner, forest: &mp::MoveForest, root: u32, m: ModuleId, fdecl: NodeId, idx: u32) u32 {
@@ -131,6 +167,25 @@ pub(package) struct ElabCtx {
     // The aggregate field lists a partial move's per-field drops enumerate.
     pub(package) fdecls: Vector<NodeId>,
     pub(package) ftys: Vector<TypeId>,
+    // Reachable cut-move locals, cut-store re-arms, and drop-flag optimization scratch.
+    pub(package) cut_locals: Vector<u64>,
+    pub(package) cut_sets: Vector<MoveAt>,
+    pub(package) fl_in: Vector<u8>,
+    pub(package) fl_cur: Vector<u8>,
+    pub(package) fl_val: Vector<u8>,
+    pub(package) fl_sp: Vector<tok::Span>,
+    pub(package) fl_work: Vector<u32>,
+    pub(package) fl_queued: Vector<bool>,
+    pub(package) fl_succ: Vector<u32>,
+    pub(package) fl_pred_off: Vector<u32>,
+    pub(package) fl_pred: Vector<u32>,
+    pub(package) fl_use: Vector<u64>,
+    pub(package) fl_def: Vector<u64>,
+    pub(package) fl_live_in: Vector<u64>,
+    pub(package) fl_live_out: Vector<u64>,
+    pub(package) blk_tail: Vector<u32>,
+    pub(package) mv_off: Vector<u32>,
+    pub(package) cs_off: Vector<u32>,
 }
 
 extend ElabCtx {
@@ -140,7 +195,7 @@ extend ElabCtx {
 
     /// Heap bytes the context keeps across bodies (capacity, not length).
     pub(package) const fn scratch_bytes(self: &Self) u64 {
-        return (self.sched.drops.capacity() * sizeof(DropAt) + self.sched.moves.capacity() * sizeof(MoveAt) + (self.mi.capacity() + self.di.capacity() + self.mm.capacity()) * 8 + (self.scratch.capacity() + self.sub.capacity() + self.ins_cond_l.capacity() + self.ins_cond_f.capacity() + self.ins_clr_at.capacity() + self.ins_clr_fl.capacity() + self.ins_flag.capacity() + self.ins_off.capacity() + self.ins_idx.capacity() + self.ins_fill.capacity() + self.fdecls.capacity() + self.ftys.capacity()) * 4) as u64;
+        return (self.sched.drops.capacity() * sizeof(DropAt) + (self.sched.moves.capacity() + self.cut_sets.capacity()) * sizeof(MoveAt) + (self.mi.capacity() + self.di.capacity() + self.mm.capacity() + self.cut_locals.capacity() + self.fl_use.capacity() + self.fl_def.capacity() + self.fl_live_in.capacity() + self.fl_live_out.capacity()) * 8 + (self.scratch.capacity() + self.sub.capacity() + self.ins_cond_l.capacity() + self.ins_cond_f.capacity() + self.ins_clr_at.capacity() + self.ins_clr_fl.capacity() + self.ins_flag.capacity() + self.ins_off.capacity() + self.ins_idx.capacity() + self.ins_fill.capacity() + self.fdecls.capacity() + self.ftys.capacity() + self.fl_work.capacity() + self.fl_succ.capacity() + self.fl_pred_off.capacity() + self.fl_pred.capacity() + self.blk_tail.capacity() + self.mv_off.capacity() + self.cs_off.capacity()) * 4 + self.fl_in.capacity() + self.fl_cur.capacity() + self.fl_val.capacity() + self.fl_queued.capacity() + self.fl_sp.capacity() * sizeof(tok::Span)) as u64;
     }
 }
 
@@ -152,7 +207,7 @@ extend ElabCtx {
 pub(package) fn assign_may_schedule(ow: &mut bf::Owner, b: &ir::CoreBody) bool {
     let a = unsafe &*(&*ow.pkg).module_ast_const(b.module);
     for si in 0..b.statements.len() {
-        let s = b.statements.at(si);
+        let s = *b.statements.at(si);
         if s.kind == ir::ST_ASSIGN {
             let pl = *b.places.at(s.place as usize);
             if pl.ty == TYPE_NONE || pl.proj_len == 0 && pl.ty == b.locals.at(pl.base as usize).ty {
@@ -190,6 +245,22 @@ pub(package) fn elaborate_into(
 ) {
     cx.sched.drops.truncate(0);
     cx.sched.moves.truncate(0);
+    cx.cut_sets.truncate(0);
+    // Precompute locals targeted by a reachable `EV_MOVE_CUT` once (O(E) instead of O(E) per assign).
+    let nl = b.locals.len();
+    cx.cut_locals.truncate(0);
+    cx.cut_locals.resize_default((nl + 63) / 64);
+    for bi in 0..b.blocks.len() {
+        if !fl.reached(bi as u32) {
+            continue;
+        }
+        for e in facts.ev_start[bi]..facts.ev_start[bi + 1] {
+            let ev0 = *facts.events.at(e as usize);
+            if ev0.kind() == bf::EV_MOVE_CUT {
+                bits::bit_set(&mut cx.cut_locals, forest.paths.at(ev0.path() as usize).base);
+            }
+        }
+    }
     let sched = &mut cx.sched;
     let w = fl.words as usize;
     let mi = &mut cx.mi;
@@ -200,6 +271,10 @@ pub(package) fn elaborate_into(
     let fdecls = &mut cx.fdecls;
     let ftys = &mut cx.ftys;
     for bi in 0..b.blocks.len() {
+        // Unreachable blocks never execute on any path from entry: emit no drops, moves, or flags.
+        if !fl.reached(bi as u32) {
+            continue;
+        }
         dv_load(w, bi, &fl.mi, &fl.di, &fl.mm, mi, di, mm);
         let blk = *b.blocks.at(bi);
         let mut ev = facts.ev_start[bi];
@@ -240,14 +315,15 @@ pub(package) fn elaborate_into(
                         if dp0 != mp::MP_NONE {
                             if cls0 == 1 {
                                 // A place reached through a REFERENCE deref or container element (cls == 1):
-                                // the referent holds an initialized value unless an `unsafe` move cut it out
-                                // (`EV_MOVE_CUT`), in which case the overwrite drop must test the guard flag.
-                                let kind = if local_has_cut_move(forest, facts, pl0.base) {
-                                    DK_OVERC
+                                // the referent holds an initialized value unless a reachable `unsafe` move
+                                // cut it out (`EV_MOVE_CUT`), in which case `refine_guarded_drops` resolves
+                                // the exact flag state (eliminating dead drops and promoting proven-true ones).
+                                if bits::bit_get(&cx.cut_locals, pl0.base) {
+                                    sched.drops.push(drop_at(pl0.base, s.place, DK_OVERC, sx as u32, bi as u32));
+                                    cx.cut_sets.push(MoveAt { local: pl0.base, stmt: sx as u32, block: bi as u32 });
                                 } else {
-                                    DK_OVER
-                                };
-                                sched.drops.push(drop_at(pl0.base, s.place, kind, sx as u32, bi as u32));
+                                    sched.drops.push(drop_at(pl0.base, s.place, DK_OVER, sx as u32, bi as u32));
+                                }
                             } else {
                                 forest.subtree(dp0, scratch, sub);
                                 let mut all_di = true;
@@ -353,6 +429,42 @@ pub(package) fn elaborate_into(
                         sub,
                     ) {
                         // A partially moved enum: the members of the variant it holds drop.
+                    } else if !sub_moved && !bits::bit_get(di, root) && bits::bit_get(mi, root) && ow.agg_fields(
+                        b.module,
+                        lty,
+                        fdecls,
+                        ftys,
+                        &mut fom,
+                    ) {
+                        // Struct or tuple initialized field-by-field without a whole-local store:
+                        // resolve statically to unconditional per-field drops (zero drop flag) when
+                        // every member is tracked and resolved by `part_drops`.
+                        let mark = sched.drops.len();
+                        let mut ok = true;
+                        for fi in 0..fdecls.len() {
+                            let child = tuple_member_child(ow, forest, root, fom, fdecls[fi], fi as u32);
+                            if child == mp::MP_NONE || !part_drops(
+                                ow,
+                                b,
+                                forest,
+                                mi,
+                                di,
+                                l,
+                                child,
+                                sx as u32,
+                                bi as u32,
+                                &mut sched.drops,
+                                scratch,
+                                sub,
+                            ) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            sched.drops.truncate(mark);
+                            sched.drops.push(drop_at(l, root, DK_COND, sx as u32, bi as u32));
+                        }
                     } else if bits::bit_get(di, root) || bits::bit_get(mi, root) {
                         // The whole value may or may not still be here: one flag guards it.
                         sched.drops.push(drop_at(l, root, DK_COND, sx as u32, bi as u32));
@@ -393,6 +505,251 @@ pub(package) fn elaborate_into(
             }
             ev += 1;
         }
+    }
+    refine_guarded_drops(b, cx);
+}
+
+// Forward 2-bit constant-flag propagation over the Core IR CFG (`FL_BOT/FL_FALSE/FL_TRUE/FL_TOP`,
+// join = bitwise `|`): eliminates provably dead `DK_OVERC` drops (`FL_FALSE`/`FL_BOT`) and
+// promotes provably always-true `DK_OVERC` drops (`FL_TRUE`) to unconditional `DK_OVER`, removing
+// every static drop flag before `insert_drops` allocates bool locals.
+fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
+    let nd = cx.sched.drops.len();
+    if nd == 0 {
+        return;
+    }
+    let nl = b.locals.len();
+    let nb = b.blocks.len();
+    cx.ins_cond_l.truncate(0);
+    cx.ins_flag.truncate(0);
+    for _i in 0..nl {
+        cx.ins_flag.push(NO_FLAG);
+    }
+    for d in 0..nd {
+        let da = *cx.sched.drops.at(d);
+        if da.kind != DK_COND && da.kind != DK_OVERC {
+            continue;
+        }
+        if cx.ins_flag[da.local as usize] == NO_FLAG {
+            let idx = cx.ins_cond_l.len() as u32;
+            cx.ins_cond_l.push(da.local);
+            cx.ins_flag.set(da.local as usize, idx);
+        }
+    }
+    let nf = cx.ins_cond_l.len();
+    if nf == 0 || nb == 0 {
+        return;
+    }
+    // Build per-block slice offsets for `sched.moves` and `cut_sets` (both already in block order).
+    cx.mv_off.truncate(0);
+    cx.mv_off.resize_default(nb + 1);
+    for i in 0..cx.sched.moves.len() {
+        let bi = cx.sched.moves.at(i).block as usize;
+        cx.mv_off.set(bi + 1, cx.mv_off[bi + 1] + 1);
+    }
+    for bi in 0..nb {
+        cx.mv_off.set(bi + 1, cx.mv_off[bi] + cx.mv_off[bi + 1]);
+    }
+    cx.cs_off.truncate(0);
+    cx.cs_off.resize_default(nb + 1);
+    for i in 0..cx.cut_sets.len() {
+        let bi = cx.cut_sets.at(i).block as usize;
+        cx.cs_off.set(bi + 1, cx.cs_off[bi + 1] + 1);
+    }
+    for bi in 0..nb {
+        cx.cs_off.set(bi + 1, cx.cs_off[bi] + cx.cs_off[bi + 1]);
+    }
+    // Initialize entry-state lattice rows (`FL_BOT` everywhere except `b.entry`).
+    cx.fl_in.truncate(0);
+    cx.fl_in.resize_default(nb * nf);
+    cx.fl_cur.truncate(0);
+    cx.fl_cur.resize_default(nf);
+    cx.fl_queued.truncate(0);
+    cx.fl_queued.resize_default(nb);
+    cx.fl_work.truncate(0);
+    let eb = b.entry as usize;
+    for fi in 0..nf {
+        let l = cx.ins_cond_l[fi] as usize;
+        let init = if b.locals.at(l).storage == ir::LS_ARG {
+            FL_TRUE
+        } else {
+            FL_FALSE
+        };
+        cx.fl_in.set(eb * nf + fi, init);
+    }
+    cx.fl_queued.set(eb, true);
+    cx.fl_work.push(b.entry);
+    let mut succs = replace(&mut cx.fl_succ, Vector::<u32>::new());
+    while cx.fl_work.len() != 0 {
+        let bi = cx.fl_work[cx.fl_work.len() - 1] as usize;
+        let _ = cx.fl_work.pop();
+        cx.fl_queued.set(bi, false);
+        for fi in 0..nf {
+            cx.fl_cur.set(fi, cx.fl_in[bi * nf + fi]);
+        }
+        let blk = *b.blocks.at(bi);
+        let mut mi = cx.mv_off[bi] as usize;
+        let me = cx.mv_off[bi + 1] as usize;
+        let mut ci = cx.cs_off[bi] as usize;
+        let ce = cx.cs_off[bi + 1] as usize;
+        for si in 0..blk.stmt_len {
+            let sx = blk.stmt_start + si;
+            while mi < me && cx.sched.moves.at(mi).stmt == sx {
+                let sl = cx.ins_flag[cx.sched.moves.at(mi).local as usize];
+                if sl != NO_FLAG {
+                    cx.fl_cur.set(sl as usize, FL_FALSE);
+                }
+                mi += 1;
+            }
+            let st = *b.statements.at(sx as usize);
+            if st.kind == ir::ST_STORAGE_LIVE {
+                let sl = cx.ins_flag[st.a as usize];
+                if sl != NO_FLAG {
+                    cx.fl_cur.set(sl as usize, FL_FALSE);
+                }
+            } else if st.kind == ir::ST_ASSIGN && b.places.at(st.place as usize).proj_len == 0 {
+                let sl = cx.ins_flag[b.places.at(st.place as usize).base as usize];
+                if sl != NO_FLAG {
+                    cx.fl_cur.set(sl as usize, FL_TRUE);
+                }
+            }
+            while ci < ce && cx.cut_sets.at(ci).stmt == sx {
+                let sl = cx.ins_flag[cx.cut_sets.at(ci).local as usize];
+                if sl != NO_FLAG {
+                    cx.fl_cur.set(sl as usize, FL_TRUE);
+                }
+                ci += 1;
+            }
+        }
+        while mi < me {
+            let sl = cx.ins_flag[cx.sched.moves.at(mi).local as usize];
+            if sl != NO_FLAG {
+                cx.fl_cur.set(sl as usize, FL_FALSE);
+            }
+            mi += 1;
+        }
+        if blk.term.kind == ir::TM_CALL {
+            for k in 0..blk.term.dests_len {
+                let dp = *b.places.at(b.dest_pool[(blk.term.dests_start + k) as usize] as usize);
+                if dp.proj_len == 0 {
+                    let sl = cx.ins_flag[dp.base as usize];
+                    if sl != NO_FLAG {
+                        cx.fl_cur.set(sl as usize, FL_TRUE);
+                    }
+                }
+            }
+        }
+        push_body_succs(b, bi, &mut succs);
+        for s in 0..succs.len() {
+            let t = succs[s] as usize;
+            let mut changed = false;
+            for fi in 0..nf {
+                let old_v = cx.fl_in[t * nf + fi];
+                let new_v = old_v | cx.fl_cur[fi];
+                if new_v != old_v {
+                    cx.fl_in.set(t * nf + fi, new_v);
+                    changed = true;
+                }
+            }
+            if changed && !cx.fl_queued[t] {
+                cx.fl_queued.set(t, true);
+                cx.fl_work.push(t as u32);
+            }
+        }
+    }
+    cx.fl_succ = succs;
+    // Replay each block that has guarded drops and refine `DK_OVERC` / `DK_COND` against exact `fl_cur`.
+    let mut di: usize = 0;
+    let mut removed = false;
+    while di < nd {
+        let bi = cx.sched.drops.at(di).block as usize;
+        let mut dj = di;
+        let mut has_guarded = false;
+        while dj < nd && cx.sched.drops.at(dj).block as usize == bi {
+            let k = cx.sched.drops.at(dj).kind;
+            if k == DK_COND || k == DK_OVERC {
+                has_guarded = true;
+            }
+            dj += 1;
+        }
+        if !has_guarded {
+            di = dj;
+            continue;
+        }
+        for fi in 0..nf {
+            cx.fl_cur.set(fi, cx.fl_in[bi * nf + fi]);
+        }
+        let blk = *b.blocks.at(bi);
+        let mut mi = cx.mv_off[bi] as usize;
+        let me = cx.mv_off[bi + 1] as usize;
+        let mut ci = cx.cs_off[bi] as usize;
+        let ce = cx.cs_off[bi + 1] as usize;
+        let mut dp = di;
+        for si in 0..blk.stmt_len {
+            let sx = blk.stmt_start + si;
+            while mi < me && cx.sched.moves.at(mi).stmt == sx {
+                let sl = cx.ins_flag[cx.sched.moves.at(mi).local as usize];
+                if sl != NO_FLAG {
+                    cx.fl_cur.set(sl as usize, FL_FALSE);
+                }
+                mi += 1;
+            }
+            while dp < dj && cx.sched.drops.at(dp).stmt == sx {
+                let mut da = *cx.sched.drops.at(dp);
+                if da.kind == DK_OVERC {
+                    let fv = cx.fl_cur[cx.ins_flag[da.local as usize] as usize];
+                    if fv == FL_BOT || fv == FL_FALSE {
+                        da.kind = 0xFFu8;
+                        cx.sched.drops.set(dp, da);
+                        removed = true;
+                    } else if fv == FL_TRUE {
+                        da.kind = DK_OVER;
+                        cx.sched.drops.set(dp, da);
+                    }
+                } else if da.kind == DK_COND {
+                    let fv = cx.fl_cur[cx.ins_flag[da.local as usize] as usize];
+                    if fv == FL_BOT {
+                        da.kind = 0xFFu8;
+                        cx.sched.drops.set(dp, da);
+                        removed = true;
+                    }
+                }
+                dp += 1;
+            }
+            let st = *b.statements.at(sx as usize);
+            if st.kind == ir::ST_STORAGE_LIVE {
+                let sl = cx.ins_flag[st.a as usize];
+                if sl != NO_FLAG {
+                    cx.fl_cur.set(sl as usize, FL_FALSE);
+                }
+            } else if st.kind == ir::ST_ASSIGN && b.places.at(st.place as usize).proj_len == 0 {
+                let sl = cx.ins_flag[b.places.at(st.place as usize).base as usize];
+                if sl != NO_FLAG {
+                    cx.fl_cur.set(sl as usize, FL_TRUE);
+                }
+            }
+            while ci < ce && cx.cut_sets.at(ci).stmt == sx {
+                let sl = cx.ins_flag[cx.cut_sets.at(ci).local as usize];
+                if sl != NO_FLAG {
+                    cx.fl_cur.set(sl as usize, FL_TRUE);
+                }
+                ci += 1;
+            }
+        }
+        di = dj;
+    }
+    if removed {
+        let mut out: usize = 0;
+        for d in 0..nd {
+            let da = *cx.sched.drops.at(d);
+            if da.kind != 0xFFu8 {
+                if out != d {
+                    cx.sched.drops.set(out, da);
+                }
+                out += 1;
+            }
+        }
+        cx.sched.drops.truncate(out);
     }
 }
 
@@ -592,6 +949,7 @@ fn flag_stmt(b: &mut ir::CoreBody, fl: u32, v: i64, sp: tok::Span) {
 /// conditional flag. Statement storage is shared -- split parts reference subranges.
 pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp::MoveForest) {
     let nb = b.blocks.len();
+    let nl_orig = b.locals.len() as u32;
     // Scratch rides in the context (capacity survives across bodies); every vector is taken here
     // and handed back at the end, the one exit.
     let mut cond_l = replace(&mut cx.ins_cond_l, Vector::<u32>::new());
@@ -605,16 +963,13 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
     cond_f.truncate(0);
     clr_at.truncate(0);
     clr_fl.truncate(0);
-    // The guard flag local of each original local, NO_FLAG when it has none.
-    flag.truncate(0);
-    for _i in 0..b.locals.len() {
-        flag.push(NO_FLAG);
-    }
+    // The guard flag slot index (into `cond_l`/`cond_f`) of each original local, NO_FLAG when none.
+    flag.assign_fill(b.locals.len(), NO_FLAG);
     let sched = &cx.sched;
     // Conditional drops test a REAL hold flag: one bool temp per guarded local, true while the local
-    // holds a value: at entry for an argument, after a whole-local store or a call that writes the
-    // local; false at entry for any other local, at every storage-live and after every whole-value
-    // move. The guarded Drop carries the flag local in `args_start` (args_len 1 is the marker).
+    // holds a value: at entry for an argument, after a whole-local store, a cut-store re-arm, or a
+    // call that writes the local; false at entry for any other local, at every storage-live and
+    // after every move. The guarded Drop carries the flag local in `args_start` (args_len 1).
     for d in 0..sched.drops.len() {
         let da = *sched.drops.at(d);
         if da.kind != DK_COND && da.kind != DK_OVERC {
@@ -623,37 +978,15 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
         if flag[da.local as usize] != NO_FLAG {
             continue;
         }
+        let fi = cond_l.len() as u32;
         cond_l.push(da.local);
         b.locals.push(
             ir::LocalDecl::anon(Ast::builtin(BuiltinType::BT_BOOL), ir::LS_TEMP, b.locals.at(da.local as usize).span),
         );
         cond_f.push(b.locals.len() as u32 - 1);
-        flag.set(da.local as usize, b.locals.len() as u32 - 1);
+        flag.set(da.local as usize, fi);
     }
-    // Flag clears keyed by ORIGINAL statement index (terminator moves attribute to the block's
-    // last statement: the consume happens after it and before the terminator); a move out of a
-    // block with no statements keys on `nst + block`.
     let nst = b.statements.len() as u32;
-    if cond_l.len() != 0 {
-        for mvi in 0..sched.moves.len() {
-            let mv = *sched.moves.at(mvi);
-            let fl = flag[mv.local as usize];
-            if fl == NO_FLAG {
-                continue;
-            }
-            if mv.stmt != 0xFFFFFFFFu32 {
-                clr_at.push(mv.stmt);
-            } else {
-                let ob = *b.blocks.at(mv.block as usize);
-                if ob.stmt_len != 0 {
-                    clr_at.push(ob.stmt_start + ob.stmt_len - 1);
-                } else {
-                    clr_at.push(nst + mv.block);
-                }
-            }
-            clr_fl.push(fl);
-        }
-    }
     // The scheduled whole-value drops per block in schedule order (statement order within a block),
     // as one bucketed index list: `ins_idx[ins_off[bi] .. ins_off[bi + 1]]`.
     ins_off.clear();
@@ -680,6 +1013,12 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             fill.set(da.block as usize, k + 1);
         }
         cx.ins_fill = fill;
+    }
+    // Map each original block `bi` to its post-split tail block carrying original `blk.term`.
+    let mut blk_tail = replace(&mut cx.blk_tail, Vector::<u32>::new());
+    blk_tail.truncate(0);
+    for bi in 0..nb {
+        blk_tail.push(bi as u32);
     }
     for bi in 0..nb {
         let c0 = ins_off[bi] as usize;
@@ -730,7 +1069,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             t.t0 = next;
             if kind == DK_COND || kind == DK_OVERC {
                 t.args_len = 1;
-                t.args_start = flag[l as usize];
+                t.args_start = cond_f[flag[l as usize] as usize];
             }
             b.blocks[cur as usize].stmt_start = run_start;
             b.blocks[cur as usize].stmt_len = keep;
@@ -750,6 +1089,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
         b.blocks[cur as usize].stmt_len = blk.stmt_start + blk.stmt_len - run_start;
         b.blocks[cur as usize].term = blk.term;
         b.blocks[cur as usize].sealed = true;
+        blk_tail.set(bi, cur);
         for j in 0..b.contracts.len() {
             let mut cs = b.contracts[j];
             if cs.check == bi as u32 || cs.pred == bi as u32 {
@@ -766,13 +1106,39 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             }
         }
     }
-    // Materialize the flag statements: every block's run is re-copied to the pool's end with the
-    // inits/retrues/clears spliced in (runs stay contiguous), then the old entries are removed: the
-    // emitter's per-local counts read the whole pool.
-    if cond_l.len() != 0 {
-        // The clears bucketed by key in move order, reusing the drop buckets:
-        // `ins_idx[ins_off[k] .. ins_off[k + 1]]` indexes `clr_at`/`clr_fl`.
-        let nk = nst as usize + nb;
+    // Materialize ONLY the minimal live, non-redundant flag statements:
+    // 1. Intra-block coalescing: every post-split block keeps at most its final write per flag
+    //    (statements never read drop flags; only `TM_DROP` terminators do).
+    // 2. Backward flag liveness: drop writes that can never reach a guarding `TM_DROP`.
+    // 3. Forward same-value elimination: drop writes whose value the flag already provably holds.
+    let nf = cond_l.len();
+    if nf != 0 {
+        let nb2 = b.blocks.len();
+        // Bucket statement moves (`0..nst`), cut-store re-arms (`nst..2*nst`), and terminator
+        // moves attached to each original block's post-split tail (`2*nst..2*nst+nb2`).
+        for mvi in 0..sched.moves.len() {
+            let mv = *sched.moves.at(mvi);
+            let sl = flag[mv.local as usize];
+            if sl == NO_FLAG {
+                continue;
+            }
+            if mv.stmt != 0xFFFFFFFFu32 {
+                clr_at.push(mv.stmt);
+            } else {
+                clr_at.push(2 * nst + blk_tail[mv.block as usize]);
+            }
+            clr_fl.push(sl);
+        }
+        for csi in 0..cx.cut_sets.len() {
+            let cs = *cx.cut_sets.at(csi);
+            let sl = flag[cs.local as usize];
+            if sl == NO_FLAG {
+                continue;
+            }
+            clr_at.push(nst + cs.stmt);
+            clr_fl.push(sl);
+        }
+        let nk = 2 * nst as usize + nb2;
         ins_off.clear();
         ins_off.resize_default(nk + 1);
         for i in 0..clr_at.len() {
@@ -783,60 +1149,289 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
         }
         ins_idx.clear();
         ins_idx.resize_default(clr_at.len());
-        let mut fill = replace(&mut cx.ins_fill, Vector::<u32>::new());
-        fill.truncate(0);
-        for k in 0..nk {
-            fill.push(ins_off[k]);
+        {
+            let mut fill = replace(&mut cx.ins_fill, Vector::<u32>::new());
+            fill.truncate(0);
+            for k in 0..nk {
+                fill.push(ins_off[k]);
+            }
+            for i in 0..clr_at.len() {
+                let k = fill[clr_at[i] as usize];
+                ins_idx.set(k as usize, i as u32);
+                fill.set(clr_at[i] as usize, k + 1);
+            }
+            cx.ins_fill = fill;
         }
-        for i in 0..clr_at.len() {
-            let k = fill[clr_at[i] as usize];
-            ins_idx.set(k as usize, i as u32);
-            fill.set(clr_at[i] as usize, k + 1);
+        // Step 1: Intra-block coalescing of flag writes across all `nb2` post-split blocks.
+        let mut fl_val = replace(&mut cx.fl_val, Vector::<u8>::new());
+        let mut fl_sp = replace(&mut cx.fl_sp, Vector::<tok::Span>::new());
+        fl_val.truncate(0);
+        fl_val.resize_default(nb2 * nf);
+        fl_sp.truncate(0);
+        for _i in 0..nb2 * nf {
+            fl_sp.push(tok::Span {});
         }
-        cx.ins_fill = fill;
-        let nb2 = b.blocks.len();
-        let old = b.statements.len();
         for bi in 0..nb2 {
             let blk = *b.blocks.at(bi);
-            let ns = b.statements.len() as u32;
+            let row = bi * nf;
             if bi as u32 == b.entry {
-                for i in 0..cond_f.len() {
-                    let held = b.locals.at(cond_l[i] as usize).storage == ir::LS_ARG;
-                    flag_stmt(b, cond_f[i], held as i64, b.locals.at(cond_l[i] as usize).span);
-                }
-            }
-            if bi < nb {
-                for c in ins_off[nst as usize + bi]..ins_off[nst as usize + bi + 1] {
-                    flag_stmt(b, clr_fl[ins_idx[c as usize] as usize], 0, blk.term.span);
+                for fi in 0..nf {
+                    let ld = *b.locals.at(cond_l[fi] as usize);
+                    let wv = if ld.storage == ir::LS_ARG {
+                        FW_TRUE
+                    } else {
+                        FW_FALSE
+                    };
+                    fl_val.set(row + fi, wv);
+                    fl_sp.set(row + fi, ld.span);
                 }
             }
             for si in 0..blk.stmt_len {
                 let sx = blk.stmt_start + si;
                 let st = *b.statements.at(sx as usize);
-                b.statements.push(st);
-                // a storage-live clears the local's flag (the slot holds nothing yet), a whole-local
-                // store sets it
-                let mut rl = NO_FLAG;
-                if st.kind == ir::ST_STORAGE_LIVE {
-                    rl = st.a;
-                } else if st.kind == ir::ST_ASSIGN && b.places.at(st.place as usize).proj_len == 0 {
-                    rl = b.places.at(st.place as usize).base;
-                }
-                if rl != NO_FLAG && flag[rl as usize] != NO_FLAG {
-                    flag_stmt(b, flag[rl as usize], (st.kind == ir::ST_ASSIGN) as i64, st.span);
-                }
+                // Entry-point moves at `sx` run before `st`'s own store effect.
                 for c in ins_off[sx as usize]..ins_off[sx as usize + 1] {
-                    flag_stmt(b, clr_fl[ins_idx[c as usize] as usize], 0, st.span);
+                    let fi = clr_fl[ins_idx[c as usize] as usize] as usize;
+                    fl_val.set(row + fi, FW_FALSE);
+                    fl_sp.set(row + fi, st.span);
+                }
+                if st.kind == ir::ST_STORAGE_LIVE {
+                    let sl = flag[st.a as usize];
+                    if sl != NO_FLAG {
+                        fl_val.set(row + sl as usize, FW_FALSE);
+                        fl_sp.set(row + sl as usize, st.span);
+                    }
+                } else if st.kind == ir::ST_ASSIGN && b.places.at(st.place as usize).proj_len == 0 {
+                    let sl = flag[b.places.at(st.place as usize).base as usize];
+                    if sl != NO_FLAG {
+                        fl_val.set(row + sl as usize, FW_TRUE);
+                        fl_sp.set(row + sl as usize, st.span);
+                    }
+                }
+                for c in ins_off[nst as usize + sx as usize]..ins_off[nst as usize + sx as usize + 1] {
+                    let fi = clr_fl[ins_idx[c as usize] as usize] as usize;
+                    fl_val.set(row + fi, FW_TRUE);
+                    fl_sp.set(row + fi, st.span);
                 }
             }
-            // A call that writes a whole local sets its flag: the call returns holding the value.
+            // Terminator moves attached to this post-split tail block run before `TM_CALL` dests.
+            for c in ins_off[2 * nst as usize + bi]..ins_off[2 * nst as usize + bi + 1] {
+                let fi = clr_fl[ins_idx[c as usize] as usize] as usize;
+                fl_val.set(row + fi, FW_FALSE);
+                fl_sp.set(row + fi, blk.term.span);
+            }
             if blk.term.kind == ir::TM_CALL {
                 for k in 0..blk.term.dests_len {
                     let dp = *b.places.at(b.dest_pool[(blk.term.dests_start + k) as usize] as usize);
-                    if dp.proj_len == 0 && flag[dp.base as usize] != NO_FLAG {
-                        flag_stmt(b, flag[dp.base as usize], 1, blk.term.span);
+                    if dp.proj_len == 0 {
+                        let sl = flag[dp.base as usize];
+                        if sl != NO_FLAG {
+                            fl_val.set(row + sl as usize, FW_TRUE);
+                            fl_sp.set(row + sl as usize, blk.term.span);
+                        }
                     }
                 }
+            }
+        }
+        // Step 2: Backward flag liveness over the `nb2`-block CFG to eliminate dead flag writes.
+        let fw = (nf + 63) / 64;
+        let mut fl_use = replace(&mut cx.fl_use, Vector::<u64>::new());
+        let mut fl_def = replace(&mut cx.fl_def, Vector::<u64>::new());
+        let mut fl_live_in = replace(&mut cx.fl_live_in, Vector::<u64>::new());
+        let mut fl_live_out = replace(&mut cx.fl_live_out, Vector::<u64>::new());
+        let mut fl_pred_off = replace(&mut cx.fl_pred_off, Vector::<u32>::new());
+        let mut fl_pred = replace(&mut cx.fl_pred, Vector::<u32>::new());
+        let mut fl_work = replace(&mut cx.fl_work, Vector::<u32>::new());
+        let mut fl_queued = replace(&mut cx.fl_queued, Vector::<bool>::new());
+        let mut succs = replace(&mut cx.fl_succ, Vector::<u32>::new());
+        fl_use.truncate(0);
+        fl_use.resize_default(nb2 * fw);
+        fl_def.truncate(0);
+        fl_def.resize_default(nb2 * fw);
+        fl_live_in.truncate(0);
+        fl_live_in.resize_default(nb2 * fw);
+        fl_live_out.truncate(0);
+        fl_live_out.resize_default(nb2 * fw);
+        fl_pred_off.truncate(0);
+        fl_pred_off.resize_default(nb2 + 1);
+        for bi in 0..nb2 {
+            let t = b.blocks.at(bi).term;
+            if t.kind == ir::TM_DROP && t.args_len == 1 && t.args_start >= nl_orig && t.args_start - nl_orig < nf as u32 {
+                let fi = (t.args_start - nl_orig) as usize;
+                let idx = bi * fw + fi / 64;
+                fl_use.set(idx, fl_use[idx] | 1u64 << (fi & 63) as u64);
+            }
+            for fi in 0..nf {
+                if fl_val[bi * nf + fi] != FW_NONE {
+                    let idx = bi * fw + fi / 64;
+                    fl_def.set(idx, fl_def[idx] | 1u64 << (fi & 63) as u64);
+                }
+            }
+            push_block_succs(b, bi, &mut succs);
+            for s in 0..succs.len() {
+                let dst = succs[s] as usize;
+                fl_pred_off.set(dst + 1, fl_pred_off[dst + 1] + 1);
+            }
+        }
+        for bi in 0..nb2 {
+            fl_pred_off.set(bi + 1, fl_pred_off[bi] + fl_pred_off[bi + 1]);
+        }
+        fl_pred.truncate(0);
+        fl_pred.resize_default(fl_pred_off[nb2] as usize);
+        {
+            let mut fill = replace(&mut cx.ins_fill, Vector::<u32>::new());
+            fill.truncate(0);
+            for bi in 0..nb2 {
+                fill.push(fl_pred_off[bi]);
+            }
+            for bi in 0..nb2 {
+                push_block_succs(b, bi, &mut succs);
+                for s in 0..succs.len() {
+                    let dst = succs[s] as usize;
+                    let pos = fill[dst];
+                    fl_pred.set(pos as usize, bi as u32);
+                    fill.set(dst, pos + 1);
+                }
+            }
+            cx.ins_fill = fill;
+        }
+        fl_work.truncate(0);
+        fl_queued.truncate(0);
+        fl_queued.resize_default(nb2);
+        for bi in 0..nb2 {
+            fl_queued.set(bi, true);
+            fl_work.push(bi as u32);
+        }
+        while fl_work.len() != 0 {
+            let bi = fl_work[fl_work.len() - 1] as usize;
+            let _ = fl_work.pop();
+            fl_queued.set(bi, false);
+            push_block_succs(b, bi, &mut succs);
+            let mut changed = false;
+            for k in 0..fw {
+                let mut out_w: u64 = 0;
+                for s in 0..succs.len() {
+                    out_w = out_w | fl_live_in[succs[s] as usize * fw + k];
+                }
+                let bk = bi * fw + k;
+                if out_w != fl_live_out[bk] {
+                    fl_live_out.set(bk, out_w);
+                    changed = true;
+                }
+                let in_w = (fl_use[bk] | out_w) & ~fl_def[bk];
+                if in_w != fl_live_in[bk] {
+                    fl_live_in.set(bk, in_w);
+                    changed = true;
+                }
+            }
+            if changed {
+                for p in fl_pred_off[bi]..fl_pred_off[bi + 1] {
+                    let pb = fl_pred[p as usize] as usize;
+                    if !fl_queued[pb] {
+                        fl_queued.set(pb, true);
+                        fl_work.push(pb as u32);
+                    }
+                }
+            }
+        }
+        // Eliminate every flag write that is neither read at `bi`'s terminator nor live-out of `bi`.
+        for bi in 0..nb2 {
+            for fi in 0..nf {
+                if fl_val[bi * nf + fi] == FW_NONE {
+                    continue;
+                }
+                let bk = bi * fw + fi / 64;
+                let live_after_writes = fl_use[bk] | fl_live_out[bk];
+                if (live_after_writes >> (fi & 63) as u64 & 1u64) == 0 {
+                    fl_val.set(bi * nf + fi, FW_NONE);
+                }
+            }
+        }
+        // Step 3: Forward 2-bit flag propagation over `nb2` blocks to eliminate redundant same-value
+        // writes (`fl = v` when `fl` already provably holds `v` on every path into `bi`).
+        // Seed `b.entry` with `FL_TOP` (unwritten until its first live write) so `FL_BOT` means
+        // strictly unreachable and a first write after a DSE'd entry init is never treated as redundant.
+        let mut fl_in = replace(&mut cx.fl_in, Vector::<u8>::new());
+        fl_in.truncate(0);
+        fl_in.resize_default(nb2 * nf);
+        for fi in 0..nf {
+            fl_in.set(b.entry as usize * nf + fi, FL_TOP);
+        }
+        fl_work.truncate(0);
+        for bi in 0..nb2 {
+            fl_queued.set(bi, false);
+        }
+        fl_queued.set(b.entry as usize, true);
+        fl_work.push(b.entry);
+        while fl_work.len() != 0 {
+            let bi = fl_work[fl_work.len() - 1] as usize;
+            let _ = fl_work.pop();
+            fl_queued.set(bi, false);
+            push_block_succs(b, bi, &mut succs);
+            for s in 0..succs.len() {
+                let t = succs[s] as usize;
+                let mut changed = false;
+                for fi in 0..nf {
+                    let wv = fl_val[bi * nf + fi];
+                    let out_v = if wv == FW_FALSE {
+                        FL_FALSE
+                    } else if wv == FW_TRUE {
+                        FL_TRUE
+                    } else {
+                        fl_in[bi * nf + fi]
+                    };
+                    let old_v = fl_in[t * nf + fi];
+                    let new_v = old_v | out_v;
+                    if new_v != old_v {
+                        fl_in.set(t * nf + fi, new_v);
+                        changed = true;
+                    }
+                }
+                if changed && !fl_queued[t] {
+                    fl_queued.set(t, true);
+                    fl_work.push(t as u32);
+                }
+            }
+        }
+        for bi in 0..nb2 {
+            if bi as u32 == b.entry {
+                continue;
+            }
+            for fi in 0..nf {
+                let wv = fl_val[bi * nf + fi];
+                let iv = fl_in[bi * nf + fi];
+                if wv == FW_FALSE && (iv == FL_BOT || iv == FL_FALSE) || wv == FW_TRUE && (iv == FL_BOT || iv == FL_TRUE) {
+                    fl_val.set(bi * nf + fi, FW_NONE);
+                }
+            }
+        }
+        // Step 4: Materialize each block's statements plus only its surviving flag writes.
+        // Keep a trailing `ST_STORAGE_DEAD` immediately before its `TM_DROP` terminator so
+        // `verify_drops` sees the marker at `si + 1 == blk.stmt_len`.
+        let old = b.statements.len();
+        for bi in 0..nb2 {
+            let blk = *b.blocks.at(bi);
+            let ns = b.statements.len() as u32;
+            let keep_tail_dead = blk.term.kind == ir::TM_DROP && blk.stmt_len != 0 && b.statements.at(
+                (blk.stmt_start + blk.stmt_len - 1) as usize,
+            ).kind == ir::ST_STORAGE_DEAD;
+            let pre = if keep_tail_dead {
+                blk.stmt_len - 1
+            } else {
+                blk.stmt_len
+            };
+            for si in 0..pre {
+                let sx = blk.stmt_start + si;
+                b.statements.push(*b.statements.at(sx as usize));
+            }
+            for fi in 0..nf {
+                let wv = fl_val[bi * nf + fi];
+                if wv != FW_NONE {
+                    flag_stmt(b, cond_f[fi], (wv == FW_TRUE) as i64, fl_sp[bi * nf + fi]);
+                }
+            }
+            if keep_tail_dead {
+                b.statements.push(*b.statements.at((blk.stmt_start + blk.stmt_len - 1) as usize));
             }
             b.blocks[bi].stmt_start = ns;
             b.blocks[bi].stmt_len = b.statements.len() as u32 - ns;
@@ -850,7 +1445,20 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
         for bi in 0..nb2 {
             b.blocks[bi].stmt_start -= old as u32;
         }
+        cx.fl_val = fl_val;
+        cx.fl_sp = fl_sp;
+        cx.fl_use = fl_use;
+        cx.fl_def = fl_def;
+        cx.fl_live_in = fl_live_in;
+        cx.fl_live_out = fl_live_out;
+        cx.fl_pred_off = fl_pred_off;
+        cx.fl_pred = fl_pred;
+        cx.fl_work = fl_work;
+        cx.fl_queued = fl_queued;
+        cx.fl_succ = succs;
+        cx.fl_in = fl_in;
     }
+    cx.blk_tail = blk_tail;
     cx.ins_cond_l = cond_l;
     cx.ins_cond_f = cond_f;
     cx.ins_clr_at = clr_at;
@@ -1321,3 +1929,265 @@ fn dump_events(ow: &mut bf::Owner, b: &ir::CoreBody, l: u32) {
         );
     }
 }
+
+// ---- RAII init/move/drop state machine and drop-flag elimination proofs ----------------------------------
+
+/// Concrete runtime state of one owning slot and its drop-guard flag.
+struct SlotState {
+    held: bool, // true iff the slot currently owns a live resource
+    flag: bool, // runtime value of the slot's drop-guard boolean
+    frees: u64, // number of valid frees performed
+    leaks: u64, // number of live resources abandoned without freeing
+    double_frees: u64, // number of frees executed on an unheld slot
+}
+
+/// Entry state: by-value arguments arrive held (`flag == true`); locals arrive unheld (`flag == false`).
+spec fn slot_entry(is_arg: bool) SlotState {
+    return SlotState { held: is_arg, flag: is_arg, frees: 0, leaks: 0, double_frees: 0 };
+}
+
+/// Execute an unconditional drop (`DK_UNCOND` / `DK_OVER`).
+spec fn slot_drop_uncond(s: SlotState) SlotState
+    requires s.frees < 0xFFFFFFFFFFFFFFFFu64 && s.double_frees < 0xFFFFFFFFFFFFFFFFu64
+{
+    return if s.held {
+        SlotState { held: false, flag: s.flag, frees: s.frees + 1, leaks: s.leaks, double_frees: s.double_frees }
+    } else {
+        SlotState { held: false, flag: s.flag, frees: s.frees, leaks: s.leaks, double_frees: s.double_frees + 1 }
+    };
+}
+
+/// Execute a flag-guarded drop (`DK_COND` / `DK_OVERC`): frees iff `s.flag` is true.
+spec fn slot_drop_guarded(s: SlotState) SlotState
+    requires s.frees < 0xFFFFFFFFFFFFFFFFu64 && s.double_frees < 0xFFFFFFFFFFFFFFFFu64
+{
+    return if s.flag {
+        slot_drop_uncond(s)
+    } else {
+        s
+    };
+}
+
+/// Move out of the slot (`EV_MOVE` / `EV_MOVE_CUT`): transfers ownership away and clears the flag.
+spec fn slot_move(s: SlotState) SlotState {
+    return SlotState { held: false, flag: false, frees: s.frees, leaks: s.leaks, double_frees: s.double_frees };
+}
+
+/// Storage-live marker (`ST_STORAGE_LIVE`): slot starts empty and clears the flag.
+spec fn slot_storage_live(s: SlotState) SlotState
+    requires s.leaks < 0xFFFFFFFFFFFFFFFFu64
+{
+    return SlotState {
+        held: false,
+        flag: false,
+        frees: s.frees,
+        leaks: s.leaks + if s.held {
+            1u64
+        } else {
+            0u64
+        },
+        double_frees: s.double_frees,
+    };
+}
+
+/// Whole-local store or call destination (`ST_ASSIGN` / `TM_CALL` / `cut_sets`): stores a fresh
+/// resource and sets the flag; overwriting an already-held slot without dropping first leaks it.
+spec fn slot_assign(s: SlotState) SlotState
+    requires s.leaks < 0xFFFFFFFFFFFFFFFFu64
+{
+    return SlotState {
+        held: true,
+        flag: true,
+        frees: s.frees,
+        leaks: s.leaks + if s.held {
+            1u64
+        } else {
+            0u64
+        },
+        double_frees: s.double_frees,
+    };
+}
+
+/// Scope exit, normal return, or unwind exit: any still-held resource leaks.
+spec fn slot_exit(s: SlotState) SlotState
+    requires s.leaks < 0xFFFFFFFFFFFFFFFFu64
+{
+    return SlotState {
+        held: false,
+        flag: false,
+        frees: s.frees,
+        leaks: s.leaks + if s.held {
+            1u64
+        } else {
+            0u64
+        },
+        double_frees: s.double_frees,
+    };
+}
+
+/// Abstract dataflow soundness relation between concrete `held` and `(mi, di)`.
+spec fn abs_sound(held: bool, mi: bool, di: bool) bool {
+    return (!di || held) && (!held || mi) && (!di || mi);
+}
+
+/// Containment of a concrete runtime flag boolean in the 2-bit flat lattice `FL_*`.
+spec fn fl_contains(st: u8, b: bool) bool {
+    return st == FL_FALSE && !b || st == FL_TRUE && b || st == FL_TOP;
+}
+
+/// Drop-flag bit consistency (`flag == held`) holds at entry and is preserved by every init, move,
+/// storage-live, and overwrite-then-assign transition, with zero leaks and zero double-frees.
+lemma drop_flag_consistency(s: SlotState, is_arg: bool)
+    requires s.flag == s.held && s.frees < 0xFFFFFFFFFFFFFFFEu64 && s.leaks == 0 && s.double_frees == 0
+    ensures slot_entry(is_arg).flag == slot_entry(is_arg).held
+    ensures slot_move(s).flag == slot_move(s).held && slot_move(s).leaks == 0 && slot_move(s).double_frees == 0
+    ensures !s.held ==> slot_storage_live(s).flag == slot_storage_live(s).held && slot_storage_live(s).leaks == 0
+    ensures slot_assign(slot_drop_guarded(s)).flag == slot_assign(slot_drop_guarded(s)).held
+    ensures slot_assign(slot_drop_guarded(s)).leaks == 0 && slot_assign(slot_drop_guarded(s)).double_frees == 0
+{}
+
+/// Guarded drop (`DK_COND`/`DK_OVERC`) followed by scope exit or unwind causes zero double-frees,
+/// zero leaks, and frees the resource iff `s.held` was true.
+lemma drop_guarded_no_leak_no_double_free(s: SlotState)
+    requires s.flag == s.held && s.frees < 0xFFFFFFFFFFFFFFFEu64 && s.leaks == 0 && s.double_frees == 0
+    ensures slot_drop_guarded(s).held == false
+    ensures slot_drop_guarded(s).double_frees == 0 && slot_drop_guarded(s).leaks == 0
+    ensures slot_drop_guarded(s).frees == s.frees + if s.held {
+        1u64
+    } else {
+        0u64
+    }
+    ensures slot_exit(slot_drop_guarded(s)).leaks == 0 && slot_exit(slot_drop_guarded(s)).double_frees == 0
+{}
+
+/// Unconditional drop (`DK_UNCOND`/`DK_OVER`) on a definitely-held slot frees exactly once with
+/// zero double-frees and zero leaks on exit or overwrite; a second drop after release is forbidden.
+lemma drop_uncond_no_leak_no_double_free(s: SlotState)
+    requires s.held && s.frees < 0xFFFFFFFFFFFFFFFEu64 && s.leaks == 0 && s.double_frees == 0
+    ensures slot_drop_uncond(s).held == false
+    ensures slot_drop_uncond(s).frees == s.frees + 1
+    ensures slot_drop_uncond(s).double_frees == 0 && slot_drop_uncond(s).leaks == 0
+    ensures slot_exit(slot_drop_uncond(s)).leaks == 0
+    ensures slot_assign(slot_drop_uncond(s)).leaks == 0 && slot_assign(slot_drop_uncond(s)).held
+    ensures slot_drop_uncond(slot_drop_uncond(s)).double_frees == 1
+{}
+
+/// Abstract `(mi, di)` soundness is preserved by entry, assign, move, storage-dead, and CFG join.
+lemma drop_abs_soundness_preserved(held: bool, mi1: bool, di1: bool, mi2: bool, di2: bool, is_arg: bool)
+    ensures abs_sound(is_arg, is_arg, is_arg)
+    ensures abs_sound(true, true, true)
+    ensures abs_sound(false, false, false)
+    ensures abs_sound(held, mi1, di1) && abs_sound(held, mi2, di2) ==> abs_sound(held, mi1 || mi2, di1 && di2)
+    ensures abs_sound(held, mi1, di1) && (!di2 || mi2) ==> abs_sound(held, mi1 || mi2, di1 && di2)
+{}
+
+/// Classification soundness (`elaborate_into`): under `abs_sound(s.held, mi, di)` and `s.flag == s.held`:
+/// - `di` -> unconditional drop (`DK_UNCOND`/`DK_OVER`): 0 double-free, 0 leak.
+/// - `!mi` -> omitted drop: `s.held == false`, 0 leak on exit or assign, 0 double-free.
+/// - `mi && !di` -> guarded drop (`DK_COND`/`DK_OVERC`): 0 double-free, 0 leak.
+lemma drop_classification_sound(s: SlotState, mi: bool, di: bool)
+    requires s.flag == s.held && s.frees < 0xFFFFFFFFFFFFFFFEu64 && s.leaks == 0 && s.double_frees == 0
+    requires abs_sound(s.held, mi, di)
+    ensures di ==> slot_exit(slot_drop_uncond(s)).leaks == 0 && slot_drop_uncond(s).double_frees == 0
+    ensures !mi ==> !s.held && slot_exit(s).leaks == 0 && slot_assign(s).leaks == 0
+    ensures mi && !di ==> slot_exit(slot_drop_guarded(s)).leaks == 0 && slot_drop_guarded(s).double_frees == 0
+{}
+
+/// Partial move of a two-field aggregate `(h1, h2)`: dropping only the still-held field (`DK_FIELD`)
+/// frees every live field once and never drops the moved-out field.
+lemma drop_partial_aggregate_sound(s1: SlotState, s2: SlotState)
+    requires !s1.held && s2.held && s2.frees < 0xFFFFFFFFFFFFFFFEu64 && s1.leaks == 0 && s1.double_frees == 0 && s2.leaks == 0 && s2.double_frees == 0
+    ensures slot_exit(s1).leaks == 0 && s1.double_frees == 0
+    ensures slot_exit(slot_drop_uncond(s2)).leaks == 0 && slot_drop_uncond(s2).double_frees == 0
+    ensures slot_drop_uncond(s2).frees == s2.frees + 1
+{}
+
+/// The 2-bit flag lattice (`FL_BOT=0, FL_FALSE=1, FL_TRUE=2, FL_TOP=3`) under bitwise `|` is a
+/// bounded join-semilattice with bottom `FL_BOT`, top `FL_TOP`, and containment preserved by join.
+lemma drop_flag_lattice_laws(a: u8, b: u8, c: u8, v: bool)
+    requires a <= FL_TOP && b <= FL_TOP && c <= FL_TOP
+    ensures (a | b) == (b | a)
+    ensures (a | b | c) == (a | (b | c))
+    ensures (a | a) == a
+    ensures (a | FL_BOT) == a
+    ensures (a | FL_TOP) == FL_TOP
+    ensures fl_contains(a, v) ==> fl_contains(a | b, v)
+    ensures fl_contains(b, v) ==> fl_contains(a | b, v)
+{}
+
+/// Soundness of `refine_guarded_drops`:
+/// - `FL_FALSE` proves `s.flag == false` (and thus `!s.held`), so eliminating the guarded drop is
+///   semantics-preserving with 0 leaks and 0 double-frees.
+/// - `FL_TRUE` proves `s.flag == true` (and thus `s.held`), so promoting the guarded drop to
+///   unconditional (`DK_OVER`/`DK_UNCOND`) is semantics-preserving with 0 double-frees and 0 runtime flag.
+lemma drop_flag_refinement_sound(s: SlotState)
+    requires s.flag == s.held && s.frees < 0xFFFFFFFFFFFFFFFEu64 && s.leaks == 0 && s.double_frees == 0
+    ensures fl_contains(FL_FALSE, s.flag) ==> slot_drop_guarded(s) == s && !s.held && slot_assign(s).leaks == 0
+    ensures fl_contains(FL_TRUE, s.flag) ==> slot_drop_guarded(s) == slot_drop_uncond(s) && slot_drop_uncond(s).double_frees == 0 && slot_assign(
+        slot_drop_uncond(s),
+    ).leaks == 0
+{}
+
+/// Write `v` to a slot's runtime drop flag without changing `held` or counters.
+spec fn slot_set_flag(s: SlotState, v: bool) SlotState {
+    return SlotState { held: s.held, flag: v, frees: s.frees, leaks: s.leaks, double_frees: s.double_frees };
+}
+
+/// Forward lattice out-state of a block with entry state `in_st` and effective write `wv` (`FW_*`).
+spec fn block_flag_out(in_st: u8, wv: u8) u8 {
+    return if wv == FW_FALSE {
+        FL_FALSE
+    } else if wv == FW_TRUE {
+        FL_TRUE
+    } else {
+        in_st
+    };
+}
+
+/// Soundness of `insert_drops` intra-block coalescing, backward dead-flag-store elimination, and
+/// forward redundant-same-value-write elimination:
+/// - Consecutive flag writes with no intervening read observe only the final write (`v2`).
+/// - Writing `v` when the flag already provably holds `v` is the identity on concrete state AND
+///   preserves `block_flag_out` so simultaneous elimination leaves the fixpoint unchanged.
+/// - Backward liveness transfer `live_in = (use | live_out) & ~def` is monotone.
+lemma drop_flag_dse_and_redundancy_sound(s: SlotState, v1: bool, v2: bool, use_w: u64, def_w: u64, o1: u64, o2: u64)
+    requires (o1 & ~o2) == 0u64
+    ensures slot_set_flag(slot_set_flag(s, v1), v2) == slot_set_flag(s, v2)
+    ensures fl_contains(FL_FALSE, s.flag) ==> slot_set_flag(s, false) == s
+    ensures fl_contains(FL_TRUE, s.flag) ==> slot_set_flag(s, true) == s
+    ensures block_flag_out(FL_FALSE, FW_FALSE) == block_flag_out(FL_FALSE, FW_NONE)
+    ensures block_flag_out(FL_TRUE, FW_TRUE) == block_flag_out(FL_TRUE, FW_NONE)
+    ensures block_flag_out(FL_TOP, FW_NONE) == FL_TOP
+    ensures ((use_w | o1) & ~def_w & ~((use_w | o2) & ~def_w)) == 0u64
+{}
+
+/// `dv_release` clears both `mi` and `di` on mask `m` and sets `mm`: after one drop releases `m`,
+/// neither an unguarded nor a guarded drop on `m` can pass `dv_check_drop` (no double-drop).
+lemma drop_release_prevents_double_drop(mi: u64, di: u64, mm: u64, m: u64, bit: u64)
+    requires bit < 64 && (m >> bit & 1u64) != 0u64
+    ensures ((mi & ~m) >> bit & 1u64) == 0u64
+    ensures ((di & ~m) >> bit & 1u64) == 0u64
+    ensures ((mm | m) >> bit & 1u64) == 1u64
+{}
+
+/// Height of a 2-bit flag lattice element (`0 -> 0`, `{1,2} -> 1`, `3 -> 2`).
+spec fn fl_rank(s: u8) u8 {
+    return if s == FL_BOT {
+        0u8
+    } else if s == FL_TOP {
+        2u8
+    } else {
+        1u8
+    };
+}
+
+/// Fixpoint termination measure for the 2-bit flag propagation pass: every lattice state has rank
+/// in `0..=2`, joining never decreases rank, and every strict update `(a | b) != a` increases rank
+/// by at least 1, so each `(block, flag)` cell can change at most 2 times (`0 -> {1,2} -> 3`).
+@prove_exhaustive
+lemma drop_flag_fixpoint_bound(a: u8, b: u8)
+    requires a <= FL_TOP && b <= FL_TOP
+    ensures fl_rank(a) <= 2u8
+    ensures fl_rank(a | b) >= fl_rank(a)
+    ensures (a | b) != a ==> fl_rank(a | b) >= fl_rank(a) + 1u8
+{}

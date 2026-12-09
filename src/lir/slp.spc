@@ -28,6 +28,7 @@ import lir::verify as lv;
 import lir::loops as lu;
 import ir::core as core;
 import ast::ast as ast;
+import std::spec::arith as arith;
 
 // The bytes of the narrowest pack.
 const VBYTES: u32 = 16;
@@ -1753,7 +1754,10 @@ extend Slp {
 const fn fit(got: u32, n: u32, size: u32) u32 {
     let mut m = n;
     // Each step halves `m`: at most 3 steps from 64 bytes.
-    while m > got && m * size > VBYTES {
+    for _ in 0..3 {
+        if m <= got || m * size <= VBYTES {
+            break;
+        }
         m = m / 2;
     }
     return ast::pick(m <= got && m * size >= VBYTES, m, 0u32);
@@ -1870,3 +1874,409 @@ const fn extract_src(b: &Body, v: Value) (Value, u32, bool) {
     }
     return t.a, t.aux as u32, mark;
 }
+
+// ---- Formal legality proofs ----
+
+// `fit` selects either 0 or a valid power-of-two lane count `m` within `got` and `n` covering at least
+// `VBYTES` bytes, and always succeeds when `got * size >= VBYTES`.
+spec fn fit_valid(got: u32, n: u32, size: u32, m: u32) bool {
+    return (m == 0 || m <= got && m <= n && m as u64 * size as u64 >= VBYTES as u64 && (m & m - 1) == 0) && (got as u64 * size as u64 >= VBYTES as u64 ==> m != 0);
+}
+
+lemma slp_fit_valid_4(got: u32, n: u32)
+    requires n == 4 || n == 8 || n == 16
+    ensures fit_valid(got, n, 4, fit(got, n, 4))
+{
+    let m = fit(got, n, 4);
+    if n == 4 {
+        assert(
+            m == if got >= 4 {
+                4u32
+            } else {
+                0u32
+            },
+        );
+    } else if n == 8 {
+        assert(
+            m == if got >= 8 {
+                8u32
+            } else if got >= 4 {
+                4u32
+            } else {
+                0u32
+            },
+        );
+    } else {
+        assert(
+            m == if got >= 16 {
+                16u32
+            } else if got >= 8 {
+                8u32
+            } else if got >= 4 {
+                4u32
+            } else {
+                0u32
+            },
+        );
+    }
+}
+
+lemma slp_fit_valid_8(got: u32, n: u32)
+    requires n == 2 || n == 4 || n == 8 || n == 16
+    ensures fit_valid(got, n, 8, fit(got, n, 8))
+{
+    let m = fit(got, n, 8);
+    if n == 2 {
+        assert(
+            m == if got >= 2 {
+                2u32
+            } else {
+                0u32
+            },
+        );
+    } else if n == 4 {
+        assert(
+            m == if got >= 4 {
+                4u32
+            } else if got >= 2 {
+                2u32
+            } else {
+                0u32
+            },
+        );
+    } else if n == 8 {
+        assert(
+            m == if got >= 8 {
+                8u32
+            } else if got >= 4 {
+                4u32
+            } else if got >= 2 {
+                2u32
+            } else {
+                0u32
+            },
+        );
+    } else {
+        assert(
+            m == if got >= 16 {
+                16u32
+            } else if got >= 8 {
+                8u32
+            } else if got >= 4 {
+                4u32
+            } else if got >= 2 {
+                2u32
+            } else {
+                0u32
+            },
+        );
+    }
+}
+
+// `perm_lane` and `perm_back` are in-bounds mutual inverses on `0..n` for every XOR permutation (`s < n`)
+// and lane rotation (`n <= s < 2 * n`) when `n` is a power of two (2, 4, 8, 16).
+lemma slp_perm_bijection(n: u32, s: u32, k: u32)
+    requires n == 2 || n == 4 || n == 8 || n == 16
+    requires s < 2 * n
+    requires k < n
+    ensures perm_lane(n, s, k) < n
+    ensures perm_back(n, s, k) < n
+    ensures perm_lane(n, s, perm_back(n, s, k)) == k
+    ensures perm_back(n, s, perm_lane(n, s, k)) == k
+{
+    if s < n {
+        if n == 2 {
+            assert((k ^ s) < 2);
+        } else if n == 4 {
+            assert((k ^ s) < 4);
+        } else if n == 8 {
+            assert((k ^ s) < 8);
+        } else {
+            assert((k ^ s) < 16);
+        }
+    } else {
+        let j = (k + s - n) % n;
+        assert(j < n);
+        assert((j + 2 * n - s) % n == k);
+        let p = (k + 2 * n - s) % n;
+        assert(p < n);
+        assert((p + s - n) % n == k);
+    }
+}
+
+// Low-half and high-half zip permutations (`2 * n` and `2 * n + 1`) stay within `0..n`.
+lemma slp_perm_zip_bounds(n: u32, s: u32, k: u32)
+    requires n == 2 || n == 4 || n == 8 || n == 16
+    requires s == 2 * n || s == 2 * n + 1
+    requires k < n
+    ensures perm_lane(n, s, k) < n
+{
+    if s == 2 * n {
+        assert(perm_lane(n, s, k) == k / 2);
+    } else {
+        assert(perm_lane(n, s, k) == n / 2 + k / 2);
+    }
+}
+
+// Contiguous lane addresses `base + off + q * size` are strictly ordered, pairwise byte-disjoint for
+// distinct lanes `q1 != q2`, and cover `[base + off, base + off + n * size)`.
+lemma slp_contig_offsets(base: int, off: int, size: int, n: int, q1: int, q2: int, b1: int, b2: int)
+    requires size > 0 && n > 0
+    requires 0 <= q1 && q1 < n && 0 <= q2 && q2 < n
+    requires 0 <= b1 && b1 < size && 0 <= b2 && b2 < size
+    ensures base + off <= base + off + q1 * size + b1
+    ensures base + off + q1 * size + b1 < base + off + n * size
+    ensures q1 < q2 ==> base + off + q1 * size + size <= base + off + q2 * size
+    ensures q1 != q2 ==> base + off + q1 * size + b1 != base + off + q2 * size + b2
+{
+    if q1 < q2 {
+        assert((q2 - q1 - 1) * size >= 0);
+    } else if q2 < q1 {
+        assert((q1 - q2 - 1) * size >= 0);
+    }
+}
+
+// Same-base disjointness in `apart`: if `[ox, ox + sx)` and `[oy, oy + sy)` do not overlap, no byte
+// accessed by `x` equals any byte accessed by `y`.
+lemma slp_apart_disjoint(base: int, ox: int, sx: int, oy: int, sy: int, bx: int, by: int)
+    requires sx > 0 && sy > 0
+    requires 0 <= bx && bx < sx && 0 <= by && by < sy
+    requires ox + sx <= oy || oy + sy <= ox
+    ensures base + ox + bx != base + oy + by
+{}
+
+// Commutative operand reordering in `build` (`slp_comm_op`) is bit-exact for integer operations.
+lemma slp_comm_swap_int(a32: u32, b32: u32, a64: u64, b64: u64)
+    ensures a32.wrapping_add(b32) == b32.wrapping_add(a32)
+    ensures a32.wrapping_mul(b32) == b32.wrapping_mul(a32)
+    ensures (a32 & b32) == (b32 & a32)
+    ensures (a32 | b32) == (b32 | a32)
+    ensures (a32 ^ b32) == (b32 ^ a32)
+    ensures a64.wrapping_add(b64) == b64.wrapping_add(a64)
+    ensures a64.wrapping_mul(b64) == b64.wrapping_mul(a64)
+    ensures (a64 & b64) == (b64 & a64)
+    ensures (a64 | b64) == (b64 | a64)
+    ensures (a64 ^ b64) == (b64 ^ a64)
+{}
+
+// Identity lanes (`identity`): `add`, `sub`, `or` and `xor` with right operand `0` preserve every lane.
+lemma slp_identity_lanes(x32: u32, x64: u64)
+    ensures x32.wrapping_add(0) == x32
+    ensures x32.wrapping_sub(0) == x32
+    ensures (x32 | 0) == x32
+    ensures (x32 ^ 0) == x32
+    ensures x64.wrapping_add(0) == x64
+    ensures x64.wrapping_sub(0) == x64
+    ensures (x64 | 0) == x64
+    ensures (x64 ^ 0) == x64
+{}
+
+// Shared-condition select (`O_SELECT` in `isomorphic`/`vector`): lane-wise equivalence.
+lemma slp_select_shared_cond(c: bool, a0: u64, a1: u64, b0: u64, b1: u64)
+    ensures c ==> if c {
+        a0
+    } else {
+        b0
+    } == a0 && if c {
+        a1
+    } else {
+        b1
+    } == a1
+    ensures !c ==> if c {
+        a0
+    } else {
+        b0
+    } == b0 && if c {
+        a1
+    } else {
+        b1
+    } == b1
+{}
+
+// Exact associativity and commutativity of 32-bit wrapping multiplication (`O_MUL` reductions).
+lemma slp_mul32_ac(a: u32, b: u32, c: u32)
+    ensures a.wrapping_mul(b) == b.wrapping_mul(a)
+    ensures a.wrapping_mul(b).wrapping_mul(c) == a.wrapping_mul(b.wrapping_mul(c))
+{
+    let m: int = 0x100000000;
+    let ai = a as int;
+    let bi = b as int;
+    let ci = c as int;
+    arith::mul_nonneg(ai, bi);
+    arith::mul_nonneg(bi, ci);
+    arith::mod_mul(ai * bi, ci, m);
+    arith::mod_mul(ai, bi * ci, m);
+}
+
+// Reduction chunking (`red_seeds` / `emit`): folding 8 terms in two 4-lane vectors combined lane-wise,
+// reduced horizontally, plus a scalar tail equals left-to-right scalar evaluation.
+lemma slp_red_chunk_add_u32(a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32, b2: u32, b3: u32, tail: u32)
+    ensures a0.wrapping_add(b0).wrapping_add(a1.wrapping_add(b1)).wrapping_add(
+        a2.wrapping_add(b2).wrapping_add(a3.wrapping_add(b3)),
+    ).wrapping_add(tail) == a0.wrapping_add(a1).wrapping_add(a2).wrapping_add(a3).wrapping_add(b0).wrapping_add(b1).wrapping_add(
+        b2,
+    ).wrapping_add(b3).wrapping_add(tail)
+{}
+
+lemma slp_red_chunk_mul_u32(a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32, b2: u32, b3: u32, tail: u32)
+    ensures a0.wrapping_mul(b0).wrapping_mul(a1.wrapping_mul(b1)).wrapping_mul(
+        a2.wrapping_mul(b2).wrapping_mul(a3.wrapping_mul(b3)),
+    ).wrapping_mul(tail) == a0.wrapping_mul(a1).wrapping_mul(a2).wrapping_mul(a3).wrapping_mul(b0).wrapping_mul(b1).wrapping_mul(
+        b2,
+    ).wrapping_mul(b3).wrapping_mul(tail)
+{
+    let p01 = a0.wrapping_mul(a1);
+    let q01 = b0.wrapping_mul(b1);
+    slp_mul32_ac(a0, b0, a1.wrapping_mul(b1));
+    slp_mul32_ac(b0, a1, b1);
+    slp_mul32_ac(a1, b0, b1);
+    slp_mul32_ac(a0, a1, b0.wrapping_mul(b1));
+    assert(a0.wrapping_mul(b0).wrapping_mul(a1.wrapping_mul(b1)) == p01.wrapping_mul(q01));
+
+    let p23 = a2.wrapping_mul(a3);
+    let q23 = b2.wrapping_mul(b3);
+    slp_mul32_ac(a2, b2, a3.wrapping_mul(b3));
+    slp_mul32_ac(b2, a3, b3);
+    slp_mul32_ac(a3, b2, b3);
+    slp_mul32_ac(a2, a3, b2.wrapping_mul(b3));
+    assert(a2.wrapping_mul(b2).wrapping_mul(a3.wrapping_mul(b3)) == p23.wrapping_mul(q23));
+
+    let pa = p01.wrapping_mul(p23);
+    let pb = q01.wrapping_mul(q23);
+    slp_mul32_ac(p01, q01, p23.wrapping_mul(q23));
+    slp_mul32_ac(q01, p23, q23);
+    slp_mul32_ac(p23, q01, q23);
+    slp_mul32_ac(p01, p23, q01.wrapping_mul(q23));
+    assert(p01.wrapping_mul(q01).wrapping_mul(p23.wrapping_mul(q23)) == pa.wrapping_mul(pb));
+
+    slp_mul32_ac(p01, a2, a3);
+    assert(pa == a0.wrapping_mul(a1).wrapping_mul(a2).wrapping_mul(a3));
+    slp_mul32_ac(pa, q01, q23);
+    slp_mul32_ac(pa, b0, b1);
+    slp_mul32_ac(pa.wrapping_mul(q01), b2, b3);
+    assert(pa.wrapping_mul(pb) == pa.wrapping_mul(b0).wrapping_mul(b1).wrapping_mul(b2).wrapping_mul(b3));
+}
+
+lemma slp_red_chunk_and_u32(a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32, b2: u32, b3: u32, tail: u32)
+    ensures (a0 & b0 & (a1 & b1) & (a2 & b2 & (a3 & b3)) & tail) == (a0 & a1 & a2 & a3 & b0 & b1 & b2 & b3 & tail)
+{}
+
+lemma slp_red_chunk_or_u32(a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32, b2: u32, b3: u32, tail: u32)
+    ensures (a0 | b0 | (a1 | b1) | (a2 | b2 | (a3 | b3)) | tail) == (a0 | a1 | a2 | a3 | b0 | b1 | b2 | b3 | tail)
+{}
+
+lemma slp_red_chunk_xor_u32(a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32, b2: u32, b3: u32, tail: u32)
+    ensures (a0 ^ b0 ^ (a1 ^ b1) ^ (a2 ^ b2 ^ (a3 ^ b3)) ^ tail) == (a0 ^ a1 ^ a2 ^ a3 ^ b0 ^ b1 ^ b2 ^ b3 ^ tail)
+{}
+
+lemma slp_red_chunk_equiv_u64(a0: u64, a1: u64, b0: u64, b1: u64, tail: u64)
+    ensures a0.wrapping_add(b0).wrapping_add(a1.wrapping_add(b1)).wrapping_add(tail) == a0.wrapping_add(a1).wrapping_add(
+        b0,
+    ).wrapping_add(b1).wrapping_add(tail)
+    ensures (a0 & b0 & (a1 & b1) & tail) == (a0 & a1 & b0 & b1 & tail)
+    ensures (a0 | b0 | (a1 | b1) | tail) == (a0 | a1 | b0 | b1 | tail)
+    ensures (a0 ^ b0 ^ (a1 ^ b1) ^ tail) == (a0 ^ a1 ^ b0 ^ b1 ^ tail)
+{}
+
+// Strict IEEE-754 float addition and multiplication are not associative, justifying `self.assoc` in `red_op_ok`.
+lemma slp_ieee_float_non_assoc()
+    ensures 1.0e20f32 + -1.0e20f32 + 1.0f32 != 1.0e20f32 + (-1.0e20f32 + 1.0f32)
+    ensures 1.0e20f64 + -1.0e20f64 + 1.0f64 != 1.0e20f64 + (-1.0e20f64 + 1.0f64)
+    ensures 1.0e30f32 * 1.0e30f32 * 1.0e-30f32 != 1.0e30f32 * (1.0e30f32 * 1.0e-30f32)
+    ensures 1.0e200f64 * 1.0e200f64 * 1.0e-200f64 != 1.0e200f64 * (1.0e200f64 * 1.0e-200f64)
+{}
+
+// `wide` bit-packing places distinct lanes into disjoint bit ranges within 64-bit words.
+lemma slp_wide_bit_layout(q1: u32, q2: u32, lb: u32, n: u32)
+    requires lb == 8 || lb == 16 || lb == 32 || lb == 64
+    requires n <= 64
+    requires q1 < n && q2 < n && q1 < q2
+    ensures q1 * lb % 64 + lb <= 64
+    ensures q1 * lb / 64 < q2 * lb / 64 || q1 * lb / 64 == q2 * lb / 64 && q1 * lb % 64 + lb <= q2 * lb % 64
+{
+    if lb == 8 {
+        assert(q1 * 8 % 64 + 8 <= 64);
+    } else if lb == 16 {
+        assert(q1 * 16 % 64 + 16 <= 64);
+    } else if lb == 32 {
+        assert(q1 * 32 % 64 + 32 <= 64);
+    } else {
+        assert(q1 * 64 % 64 == 0);
+        assert(q1 * 64 / 64 == q1);
+        assert(q2 * 64 / 64 == q2);
+    }
+}
+
+// Conditional two's-complement lane negation (`neg_lanes` in `emit` and `PK_ALTOP`):
+// `(v ^ 0) - 0 == v` and `(v ^ ~0) - (~0) == 0 - v` in wrapping 32-bit and 64-bit arithmetic.
+lemma slp_cond_neg_i32(v: u32)
+    ensures (v ^ 0u32).wrapping_sub(0u32) == v
+    ensures (v ^ 0xFFFFFFFFu32).wrapping_sub(0xFFFFFFFFu32) == 0u32.wrapping_sub(v)
+{}
+
+lemma slp_cond_neg_i64(v: u64)
+    ensures (v ^ 0u64).wrapping_sub(0u64) == v
+    ensures (v ^ 0xFFFFFFFFFFFFFFFFu64).wrapping_sub(0xFFFFFFFFFFFFFFFFu64) == 0u64.wrapping_sub(v)
+{}
+
+// Strict IEEE-754 float subtraction equivalence (`PK_ALTOP` `fadd`/`fsub` via sign-bit XOR `neg_lanes`):
+// for all finite `f32` and `f64` (including `+0.0` and `-0.0`), `a - b == a + (-b)` holds bit-exactly
+// even without `FM_ASSOC`, `(a - b).is_nan() == (a + -b).is_nan()` holds for all floats (including
+// infinities and NaNs), and XOR with the IEEE-754 sign bit flips only the sign bit (involution).
+lemma slp_fsub_eq_fadd_neg_f32(a: f32, b: f32, bits: u32)
+    ensures a.is_finite() && b.is_finite() ==> a - b == a + -b
+    ensures (a - b).is_nan() == (a + -b).is_nan()
+    ensures (bits ^ 0u32) == bits
+    ensures (bits ^ 0x80000000u32 ^ 0x80000000u32) == bits
+    ensures ((bits ^ 0x80000000u32) & 0x7FFFFFFFu32) == (bits & 0x7FFFFFFFu32)
+{}
+
+lemma slp_fsub_eq_fadd_neg_f64(a: f64, b: f64, bits: u64)
+    ensures a.is_finite() && b.is_finite() ==> a - b == a + -b
+    ensures (a - b).is_nan() == (a + -b).is_nan()
+    ensures (bits ^ 0u64) == bits
+    ensures (bits ^ 0x8000000000000000u64 ^ 0x8000000000000000u64) == bits
+    ensures ((bits ^ 0x8000000000000000u64) & 0x7FFFFFFFFFFFFFFFu64) == (bits & 0x7FFFFFFFFFFFFFFFu64)
+{}
+
+// Mixed-sign straight-line reductions (`red_seeds` + `neg_lanes`):
+// subtracting a sum or mixing `+`/`-` equals summing the lane-negated terms in wrapping arithmetic.
+lemma slp_mixed_sign_red_equiv_u32(a: u32, b: u32, c: u32, d: u32)
+    ensures a.wrapping_add(b).wrapping_sub(c.wrapping_add(d)) == a.wrapping_add(b).wrapping_add(0u32.wrapping_sub(c)).wrapping_add(
+        0u32.wrapping_sub(d),
+    )
+    ensures a.wrapping_sub(b).wrapping_add(c).wrapping_sub(d) == a.wrapping_add(0u32.wrapping_sub(b)).wrapping_add(c).wrapping_add(
+        0u32.wrapping_sub(d),
+    )
+{}
+
+// Alternating add/sub pack (`PK_ALTOP`): applying conditional negation to `b` and adding equals
+// lane-wise `O_ADD` / `O_SUB` for any lane sign mask.
+spec fn slp_alt_lane(a: u32, b: u32, sub: bool) u32 {
+    return a.wrapping_add(
+        (b ^ if sub {
+            0xFFFFFFFFu32
+        } else {
+            0u32
+        }).wrapping_sub(
+            if sub {
+                0xFFFFFFFFu32
+            } else {
+                0u32
+            },
+        ),
+    );
+}
+
+lemma slp_alt_addsub_equiv(a0: u32, b0: u32, a1: u32, b1: u32, sub0: bool, sub1: bool)
+    ensures slp_alt_lane(a0, b0, sub0) == if sub0 {
+        a0.wrapping_sub(b0)
+    } else {
+        a0.wrapping_add(b0)
+    }
+    ensures slp_alt_lane(a1, b1, sub1) == if sub1 {
+        a1.wrapping_sub(b1)
+    } else {
+        a1.wrapping_add(b1)
+    }
+{}

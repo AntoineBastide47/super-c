@@ -909,10 +909,10 @@ const UNKNOWN_ISA: Isa = Isa {
 
 /// Instruction set `isa` (an `ISAS` index, or -1 for an unknown one).
 pub(package) const fn isa(isa: i32) Isa {
-    if isa < 0 {
+    let t: []Isa = ISAS;
+    if isa < 0 || isa as usize >= t.len() {
         return UNKNOWN_ISA;
     }
-    let t: []Isa = ISAS;
     return t[isa as usize];
 }
 

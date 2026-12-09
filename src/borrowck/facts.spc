@@ -6396,3 +6396,57 @@ extend Owner {
         self.sc_istores = replace(&mut g.istores, Vector::<StoreVia>::new());
     }
 }
+
+// ---- Reference-level edge algebra and Event packing proofs -----------------------------------------------
+
+/// Level 2 is absorbing under every edge, and canonical edges map levels 0 and 1 as documented.
+lemma bf_sd_level_canonical(e: u8, d: u32)
+    ensures d >= 2 ==> sd_level(e, d) == 2
+    ensures sd_level(SD_KEEP, 0) == 0 && sd_level(SD_KEEP, 1) == 1
+    ensures sd_level(SD_DEREF, 0) == SD_DROP && sd_level(SD_DEREF, 1) == 0
+    ensures sd_level(SD_DEREF2, 0) == SD_DROP && sd_level(SD_DEREF2, 1) == SD_DROP
+    ensures sd_level(SD_REF, 0) == 1 && sd_level(SD_REF, 1) == 2
+    ensures sd_level(SD_SAT, 0) == 2 && sd_level(SD_SAT, 1) == 2
+    ensures sd_level(SD_KEEP_SAT, 0) == 0 && sd_level(SD_KEEP_SAT, 1) == 2
+{}
+
+/// `sd_then(a, b)` acts by function composition on reference levels 0, 1, and 2.
+lemma bf_sd_then_action(a: u8, b: u8, d: u32)
+    requires d <= 2
+    ensures sd_level(sd_then(a, b), d) == if sd_level(a, d) == SD_DROP {
+        3u32
+    } else {
+        sd_level(b, sd_level(a, d))
+    }
+{}
+
+/// `SD_KEEP` is the left and right identity of `sd_then` on valid 4-bit edge encodings (`< 16`).
+lemma bf_sd_then_identity(e: u8)
+    requires e < 16
+    ensures sd_then(SD_KEEP, e) == e
+    ensures sd_then(e, SD_KEEP) == e
+{}
+
+/// `sd_then` is associative on all valid 4-bit edge encodings (`16^3 = 4096` cases).
+@prove_exhaustive
+lemma bf_sd_then_assoc(a: u8, b: u8, c: u8)
+    requires a < 16 && b < 16 && c < 16
+    ensures sd_then(sd_then(a, b), c) == sd_then(a, sd_then(b, c))
+{}
+
+/// Lifting through one reference then dereferencing preserves level 0; lifting past 1 saturates;
+/// unlifting by 1 recovers level 0 from `SD_REF` while keeping level 2 saturated.
+lemma bf_sd_lift_sink_unlift(k: u32)
+    ensures sd_level(sd_then(SD_REF, SD_DEREF), 0) == 0
+    ensures sd_level(sd_then(SD_REF, SD_DEREF), 1) == 2
+    ensures sd_level(sd_unlift(SD_REF, 1), 0) == 0 && sd_level(sd_unlift(SD_REF, 1), 1) == 2
+    ensures sd_keeps(SD_KEEP) && sd_keeps(SD_KEEP_SAT) && !sd_keeps(SD_DEREF) && !sd_keeps(SD_REF)
+    ensures k >= 2 ==> sd_lift(k) == SD_SAT && sd_sink(k) == SD_DEREF2
+{}
+
+/// `Event` packs `kind` (8 bits) and `path` (24 bits) without overlap or truncation.
+lemma bf_event_pack_roundtrip(kind: u8, path: u32, point: u32, sp: tok::Span)
+    requires path <= 0xFFFFFFu32
+    ensures ev(kind, path, point, sp).kind() == kind
+    ensures ev(kind, path, point, sp).path() == path
+{}

@@ -229,3 +229,125 @@ pub(package) const fn nfixed(fixed: u32, np: u32) u32 {
         np
     };
 }
+
+// `align_up` is idempotent on multiples of `2^k`.
+lemma align_up_idempotent(x: u32, k: u32)
+    requires k < 32 && x <= 0xFFFFFFFF - (1u32 << k) && (x & (1u32 << k) - 1) == 0
+    ensures align_up(x, 1u32 << k) == x
+{}
+
+// `align_up` is monotone in `x`.
+lemma align_up_monotone(x1: u32, x2: u32, k: u32)
+    requires k < 32 && x1 <= x2 && x2 <= 0xFFFFFFFF - (1u32 << k)
+    ensures align_up(x1, 1u32 << k) <= align_up(x2, 1u32 << k)
+{
+    align_up_holds(x1, k);
+    align_up_holds(x2, k);
+    let a = 1u32 << k;
+    let r1 = align_up(x1, a);
+    let r2 = align_up(x2, a);
+    if r1 > r2 {
+        let q1 = r1 / a;
+        let q2 = r2 / a;
+        assert q1 as int * a as int == r1 as int && q2 as int * a as int == r2 as int by {};
+        arith::mul_le(q2 as int + 1, q1 as int, a as int);
+    }
+}
+
+// Consecutive ABI stack argument slots placed with `align_up` are aligned, monotone, and non-overlapping,
+// and the 16-byte rounded `stack_bytes` covers both and is 16-byte aligned.
+lemma stack_slots_nonoverlap(off: u32, sz1: u32, k1: u32, sz2: u32, k2: u32)
+    requires k1 <= 4 && k2 <= 4 && off < 0x10000000 && sz1 < 0x10000000 && sz2 < 0x10000000
+    ensures off <= align_up(off, 1u32 << k1) && align_up(off, 1u32 << k1) % (1u32 << k1) == 0
+    ensures align_up(off, 1u32 << k1) + sz1 <= align_up(align_up(off, 1u32 << k1) + sz1, 1u32 << k2)
+    ensures align_up(align_up(off, 1u32 << k1) + sz1, 1u32 << k2) % (1u32 << k2) == 0
+    ensures align_up(align_up(align_up(off, 1u32 << k1) + sz1, 1u32 << k2) + sz2, 16) >= align_up(
+        align_up(off, 1u32 << k1) + sz1,
+        1u32 << k2,
+    ) + sz2
+    ensures align_up(align_up(align_up(off, 1u32 << k1) + sz1, 1u32 << k2) + sz2, 16) % 16 == 0
+{
+    align_up_holds(off, k1);
+    let end1 = align_up(off, 1u32 << k1) + sz1;
+    align_up_holds(end1, k2);
+    let end2 = align_up(end1, 1u32 << k2) + sz2;
+    align_up_holds(end2, 4);
+}
+
+// `nfixed`: strips `SIG_VARIADIC` for variadic signatures and returns `np` for non-variadic ones.
+lemma nfixed_holds(fixed: u32, np: u32)
+    ensures (fixed & SIG_VARIADIC) != 0 || nfixed(fixed, np) == np
+    ensures (fixed & SIG_VARIADIC) == 0 || (nfixed(fixed, np) & SIG_VARIADIC) == 0 && (nfixed(fixed, np) | SIG_VARIADIC) == fixed
+{}
+
+// `intrinsic_part` GP chunking: each iteration takes 1..=8 bytes within `[0, size)` without overshooting.
+lemma intrinsic_chunk_holds(size: u32, k: u32)
+    requires k < size
+    ensures (size - k).min(8) >= 1 && (size - k).min(8) <= 8
+    ensures k + (size - k).min(8) <= size
+    ensures k + (size - k).min(8) == size || k + 8 <= size
+{}
+
+// Scalar LIR types: `type_align` is a power of two in 1..=16 and divides `type_bytes` on 32- and 64-bit targets.
+@prove_exhaustive
+lemma scalar_align_pow2(t: u8, p64: bool)
+    requires t >= T_I8 && t <= T_PTR
+    ensures type_bytes(
+        t,
+        if p64 {
+            8
+        } else {
+            4
+        },
+    ) >= 1
+    ensures (type_align(
+        t,
+        if p64 {
+            8
+        } else {
+            4
+        },
+    ) & type_align(
+        t,
+        if p64 {
+            8
+        } else {
+            4
+        },
+    ) - 1) == 0
+    ensures type_align(
+        t,
+        if p64 {
+            8
+        } else {
+            4
+        },
+    ) >= 1 && type_align(
+        t,
+        if p64 {
+            8
+        } else {
+            4
+        },
+    ) <= 16
+    ensures type_bytes(
+        t,
+        if p64 {
+            8
+        } else {
+            4
+        },
+    ) % type_align(
+        t,
+        if p64 {
+            8
+        } else {
+            4
+        },
+    ) == 0
+{}
+
+// `none()` produces an empty location (`L_NONE`, zero parts).
+lemma none_loc_holds()
+    ensures none().kind == L_NONE && none().n == 0 && none().size == 0
+{}

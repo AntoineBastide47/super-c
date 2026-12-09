@@ -2914,3 +2914,53 @@ fn sign(l: &L, img: &mut Vector<u8>, ident: str, sig_off: u64, uuid_at: usize, j
     s.extend_from_slice(&hashes);
     img.extend_from_slice(&s);
 }
+
+// ---- Mach-O relocation and chained-fixup bit-packing proofs ----
+
+// `relocation_info` word 1: `symnum` [23:0], `pcrel` [24], `len` [26:25], `ext` [27], `ty` [31:28]
+// partition all 32 bits cleanly.
+lemma macho_reloc_word1_fields(symnum: u32, pcrel: bool, len: u32, ext: bool, ty: u32)
+    requires symnum < 0x1000000 && len < 4 && ty < 16
+    ensures ((symnum | pcrel as u32 << 24 | len << 25 | ext as u32 << 27 | ty << 28) & 0xFFFFFF) == symnum
+    ensures ((symnum | pcrel as u32 << 24 | len << 25 | ext as u32 << 27 | ty << 28) >> 24 & 1) != 0 == pcrel
+    ensures ((symnum | pcrel as u32 << 24 | len << 25 | ext as u32 << 27 | ty << 28) >> 25 & 3) == len
+    ensures ((symnum | pcrel as u32 << 24 | len << 25 | ext as u32 << 27 | ty << 28) >> 27 & 1) != 0 == ext
+    ensures (symnum | pcrel as u32 << 24 | len << 25 | ext as u32 << 27 | ty << 28) >> 28 == ty
+{}
+
+// `R_ADDEND`: 24-bit signed addend in `symnum` sign-extends to `[-2^23, 2^23 - 1]` and preserves its low
+// 24 bits.
+lemma macho_addend24_holds(symnum: u32)
+    requires symnum < 0x1000000
+    ensures (symnum << 8) as i32 >> 8 >= -8388608 && (symnum << 8) as i32 >> 8 < 8388608
+    ensures (((symnum << 8) as i32 >> 8) as u32 & 0xFFFFFF) == symnum
+{}
+
+// `R_PAGEOFF12` load/store scale decoder: yields shift 0..4 for every instruction, matching 1/2/4/8/16-byte
+// AArch64 unsigned-offset loads/stores and 0 for ADD.
+lemma macho_pageoff12_shift_holds(insn: u32)
+    ensures if (insn & 0x3B000000) == 0x39000000 {
+        ast::pick((insn & 0x04800000) == 0x04800000, 4u32, insn >> 30)
+    } else {
+        0u32
+    } <= 4
+{}
+
+// `R_TLVP_LOAD_PAGEOFF12`: rewrites LDR into `ADD Xd, Xn, #(t & 0xFFF)` with non-overlapping fields.
+lemma macho_tlvp_add_holds(insn: u32, t: u64)
+    ensures ((0x91000000u32 | (t & 0xFFF) as u32 << 10 | (insn >> 5 & 31) << 5 | insn & 31) & 31) == (insn & 31)
+    ensures ((0x91000000u32 | (t & 0xFFF) as u32 << 10 | (insn >> 5 & 31) << 5 | insn & 31) >> 5 & 31) == (insn >> 5 & 31)
+    ensures ((0x91000000u32 | (t & 0xFFF) as u32 << 10 | (insn >> 5 & 31) << 5 | insn & 31) >> 10 & 0xFFF) == (t & 0xFFF) as u32
+{}
+
+// Chained fixup pointer word (`DYLD_CHAINED_PTR_64_OFFSET`): rebase (`bind = 0`, target in [35:0], next
+// delta in [62:51]) and bind (`bind = 1`, ordinal in [23:0], next in [62:51]) pack without overlap.
+lemma macho_chained_ptr_holds(target: u64, imp: u32, next: u64)
+    requires target < 1u64 << 36 && imp < 0x1000000 && next < 4096
+    ensures ((target | next << 51) & 0xFFFFFFFFF) == target
+    ensures ((target | next << 51) >> 51 & 0xFFF) == next
+    ensures (target | next << 51) >> 63 == 0
+    ensures ((imp as u64 | next << 51 | 1u64 << 63) & 0xFFFFFF) == imp as u64
+    ensures ((imp as u64 | next << 51 | 1u64 << 63) >> 51 & 0xFFF) == next
+    ensures (imp as u64 | next << 51 | 1u64 << 63) >> 63 == 1
+{}

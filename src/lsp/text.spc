@@ -14,10 +14,15 @@ pub(package) struct Pos {
 }
 
 /// Byte offset of each line start (line 0 starts at 0; a new line after every '\n', '\r\n', or lone '\r').
-pub(package) fn line_starts(src: str) Vector<u32> {
+pub(package) fn line_starts(src: str) Vector<u32>
+    panics if true
+    ensures |r| r.view().len() >= 1
+{
     let mut ls = Vector::<u32>::new();
     ls.push(0);
-    for i in 0..src.len() {
+    for i in 0..src.len()
+        invariant ls.view().len() >= 1
+    {
         if src[i] == b'\n' || src[i] == b'\r' && (i + 1 == src.len() || src[i + 1] != b'\n') {
             ls.push((i + 1) as u32);
         }

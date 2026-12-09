@@ -2188,3 +2188,38 @@ fn section_header(h: &mut Vector<u8>, name: str, vsize: u64, rva: u64, raw: u64,
     ob::put_padded(h, name, 8);
     lu::w32s(h, [vsize as u32, rva as u32, raw as u32, ast::pick(raw == 0, 0u32, off as u32), 0, 0, 0, flags]);
 }
+
+// ---- PE/COFF relocation and base-relocation block proofs ----
+
+// `REL_REL32..REL_REL32_5`: for `k = ty - REL_REL32` in `0..=5`, when `t + addend - (pr + 4 + k)` fits in
+// signed 32 bits, adding the patched displacement back to `pr + 4 + k` reaches `t + addend`.
+lemma pe_rel32_family_holds(t: u64, pr: u64, ty: u16, stored: u32)
+    requires ty >= REL_REL32 && ty <= REL_REL32_5 && pr <= 0xFFFFFFFFFFFFFFF0
+    requires lu::fits(
+        t.wrapping_add(((stored as i32) as i64) as u64).wrapping_sub(pr + 4 + (ty - REL_REL32) as u64) as i64,
+        32,
+    )
+    ensures (pr + 4 + (ty - REL_REL32) as u64).wrapping_add(
+        ((stored.wrapping_add(t.wrapping_sub(pr + 4 + (ty - REL_REL32) as u64) as u32) as i32) as i64) as u64,
+    ) == t.wrapping_add(((stored as i32) as i64) as u64)
+{
+    let end = pr + 4 + (ty - REL_REL32) as u64;
+    let d = t.wrapping_add(((stored as i32) as i64) as u64).wrapping_sub(end) as i64;
+    assert stored.wrapping_add(t.wrapping_sub(end) as u32) == d as u32 by {};
+    assert ((d as u32) as i32) as i64 == d by {};
+}
+
+// `.reloc` `IMAGE_REL_BASED_DIR64` entry (`0xA000 | (rva & 0xFFF)`): top 4 bits are type 10 (DIR64), low
+// 12 bits are the offset inside the 4 KiB page, and `page + offset == rva`.
+lemma pe_base_reloc_entry_holds(rva: u32)
+    ensures (0xA000u32 | rva & 0xFFF) >> 12 == 10
+    ensures ((0xA000u32 | rva & 0xFFF) & 0xFFF) == (rva & 0xFFF)
+    ensures (rva & ~0xFFFu32) + ((0xA000u32 | rva & 0xFFF) & 0xFFF) == rva
+{}
+
+// `REL_SECREL`: section-relative offset `t - base` plus stored addend preserves the offset inside the
+// section when `t >= base` and fits in `u32`.
+lemma pe_secrel_holds(t: u64, base: u64, stored: u32)
+    requires t >= base && t - base <= 0xFFFFFFFF && stored as u64 <= 0xFFFFFFFF - (t - base)
+    ensures stored.wrapping_add(t.wrapping_sub(base) as u32) as u64 == t - base + stored as u64
+{}
