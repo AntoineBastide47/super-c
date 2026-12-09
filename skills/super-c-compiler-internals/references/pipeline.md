@@ -24,6 +24,10 @@ typecheck, per item       -- type inference, obligations, instance recording; it
   |                          (item-index.md); the prelude gate job publishes the prelude's
   |                          types (type-identity.md); the serial path runs the same jobs
   |                          in order
+gen_struct::desugar       -- post-typecheck fixpoint AST desugar (`src/typechecker/gen_struct.spc`;
+  |                          no-op unless `Package::has_generative_structs()`): synthesizes plain
+  |                          concrete structs and unrolled `extend` methods, remaps concrete uses,
+  |                          and records `Package.gen_ty_map` / `Package.gen_fn_map` before freeze
 discharge_obligations     -- cross-module reflection-bound obligations, once all modules typed
   |
 borrowck_all              -- lowers every body to Core IR (kept in irl::Keep, viewed by the
@@ -100,8 +104,10 @@ Order facts that surprise people:
 - **HIR runs inside the resolve stage**, per module, immediately after that module's
   `resolve()`, not before resolution and not after typecheck (`resolve_module`,
   `src/driver/emit.spc`).
-- There is **no separate desugar pass or `src/desugar/`**: `src/hir/lower.spc` IS the
-  desugar stage. The parser is `src/ast/parser.spc` (no `src/parser/` either).
+- There is **no `src/desugar/`**: `src/hir/lower.spc` is the pre-typecheck sugar desugar
+  (`launch`, `select`, `parallel for`), and `src/typechecker/gen_struct.spc` is the post-typecheck
+  generative-struct desugar (skipped when no generative syntax exists). The parser is
+  `src/ast/parser.spc` (no `src/parser/` either).
 - Core IR lowering happens **inside borrowck** (and again on demand during emission for
   instances); `core_ir_pass`, `layout_pass`, `cemit_pass` in the driver are env-gated
   verification reruns, not production stages.

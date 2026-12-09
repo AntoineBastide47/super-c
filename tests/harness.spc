@@ -7,6 +7,7 @@ import ast::parser as par;
 import resolver::resolver as res;
 import hir::lower as hirl;
 import typechecker::typechecker as tc;
+import typechecker::gen_struct as gs;
 import borrowck::borrowck as bck;
 import driver::emit as demit;
 import driver::test as dtest;
@@ -182,6 +183,13 @@ fn check_from(p: &mut loader::Package, from: usize, stop: i32, as_std: bool, r: 
     for i in from..n {
         h_typecheck(p, i, uidx, r);
     }
+    if r.errors == 0 && p.has_generative_structs() {
+        let mut ge = String::new();
+        if !gs::desugar_package(p, &mut ge) {
+            r.errors = 1;
+            copy_msg(&mut r.first[0], &ge);
+        }
+    }
     if r.errors == 0 && as_std {
         let te = demit::build_simd_table(p, n);
         if te.len() != 0 {
@@ -292,6 +300,12 @@ pub(package) fn compile_ast(src: str, stop: i32) CompiledAst {
     if rr.errors == 0 && stop != STAGE_RESOLVE {
         for i in 0..n {
             h_typecheck(&mut p, i, uidx, &mut rr);
+        }
+        if rr.errors == 0 && p.has_generative_structs() {
+            let mut ge = String::new();
+            if !gs::desugar_package(&mut p, &mut ge) {
+                rr.errors = 1;
+            }
         }
     }
     // Detach the user module's AST for inspection beside the package that holds its types.
@@ -454,6 +468,12 @@ fn emit_from(p: &mut loader::Package, from: usize, user_only: bool, code: &mut S
         reopen_items(p, from);
         for i in from..n {
             h_typecheck(p, i, uidx, &mut rr);
+        }
+        if rr.errors == 0 && p.has_generative_structs() {
+            let mut ge = String::new();
+            if !gs::desugar_package(p, &mut ge) {
+                rr.errors = 1;
+            }
         }
     }
     if rr.errors != 0 {

@@ -676,7 +676,13 @@ extend InstGraph {
                 let r9 = if y.kind == TypeKind::TYPE_DYN {
                     g.intern_dyn_g(it.module, it.decl, &na[0], it.n, y.qualifier)
                 } else {
-                    g.intern_instance_g(it.module, it.decl, &na[0], it.n)
+                    let inst_t = g.intern_instance_g(it.module, it.decl, &na[0], it.n);
+                    if unsafe (&*self.pkg).has_gen_syntax {
+                        let gm = unsafe (&*self.pkg).gen_ty_of(inst_t);
+                        pick(gm != TYPE_NONE, gm, inst_t)
+                    } else {
+                        inst_t
+                    }
                 };
                 r9
             },
@@ -1786,6 +1792,51 @@ extend InstGraph {
             let t = &b.block_ref(i as u32).term;
             if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE {
                 continue;
+            }
+            // Calls inside generic functions targeting a generative struct's template extend
+            // redirect to the concrete synthesized method for the grounded receiver/type args.
+            if unsafe (&*self.pkg).has_gen_syntax {
+                let cext = unsafe (*(&*self.pkg).module_ast_const(t.callee.module)).container_of(t.callee.node);
+                if cext != NODE_NONE && unsafe (&*self.pkg).is_gen_tmpl_ext(t.callee.module, cext) {
+                    let mut gty = TYPE_NONE;
+                    if t.args_len != 0 {
+                        let mut r0 = b.operand(b.oper_arg(t.args_start as usize)).ty;
+                        for _ in 0..4 {
+                            let ry = *a.type_at(r0);
+                            if ry.kind == TypeKind::TYPE_REFERENCE || ry.kind == TypeKind::TYPE_POINTER {
+                                r0 = ry.as_data.elem;
+                            } else {
+                                break;
+                            }
+                        }
+                        if r0 != TYPE_NONE && self.concrete_subst(a, r0, frame, 0) {
+                            gty = self.subst_intern(a, r0, frame, 0);
+                        }
+                    }
+                    if gty == TYPE_NONE && t.recv != TYPE_NONE && self.concrete_subst(a, t.recv, frame, 0) {
+                        gty = self.subst_intern(a, t.recv, frame, 0);
+                    }
+                    if gty == TYPE_NONE && t.dests_len != 0 {
+                        let dty = b.place(b.dest_arg(t.dests_start as usize)).ty;
+                        if dty != TYPE_NONE && self.concrete_subst(a, dty, frame, 0) {
+                            gty = self.subst_intern(a, dty, frame, 0);
+                        }
+                    }
+                    if gty != TYPE_NONE {
+                        let sfn = unsafe (&*self.pkg).gen_fn_of(t.callee.module, t.callee.node, gty);
+                        if sfn.node != NODE_NONE {
+                            let eg = unsafe (*(&*self.pkg).module_ast_const(t.callee.module)).ext(cext).extend_def.generics.len;
+                            let drop_n = pick(eg < t.targs_len, eg, t.targs_len);
+                            let rem = t.targs_len - drop_n;
+                            if rem != 0 {
+                                self.note_call(a, sfn, b, t.targs_start + drop_n, rem, frame, t.span);
+                            } else {
+                                self.edge_fn(sfn);
+                            }
+                            continue;
+                        }
+                    }
+                }
             }
             if !self.note_iface_call(a, t, b, frame) && t.targs_len != 0 && !self.recv_binds(t) {
                 self.note_call(a, t.callee, b, t.targs_start, t.targs_len, frame, t.span);
@@ -3884,7 +3935,7 @@ extend InstGraph {
                     }
                     continue;
                 }
-                if a.at_const(nid).kind != NodeKind::NODE_EXTEND {
+                if a.at_const(nid).kind != NodeKind::NODE_EXTEND || p.is_gen_tmpl_ext(m as ModuleId, nid) {
                     continue;
                 }
                 let d = self.ext_target(a, nid);
@@ -3971,7 +4022,7 @@ extend InstGraph {
                         self.cur_unit = u0;
                     }
                 } else if n.kind == NodeKind::NODE_EXTEND {
-                    if a.ext(nid).extend_def.generics.len != 0 {
+                    if a.ext(nid).extend_def.generics.len != 0 || p.is_gen_tmpl_ext(m as ModuleId, nid) {
                         // Generic-extend methods run under their instances' frames.
                         continue;
                     }
@@ -3987,7 +4038,9 @@ extend InstGraph {
                             self.cur_unit = u0;
                         }
                     }
-                } else if (n.kind == NodeKind::NODE_STRUCT || n.kind == NodeKind::NODE_ENUM) && a.ext(nid).aggregate.generics.len == 0 {
+                } else if (n.kind == NodeKind::NODE_STRUCT || n.kind == NodeKind::NODE_ENUM) && a.ext(nid).aggregate.generics.len == 0 && !unsafe a.ext(
+                    nid,
+                ).aggregate.is_generative {
                     // A concrete aggregate is emitted whether or not a body names it, and with it
                     // the instances its members hold.
                     self.check_members(a, nid);

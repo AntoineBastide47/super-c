@@ -9,8 +9,9 @@ array lengths, const generic arguments, `static_assert`, enum discriminants, `Re
 tail)` panics with `head` then `tail` without allocating, so a message can name a type
 (`panic_parts(Reflect::type_info::<Self>().qualified_name, "[i]: index out of bounds")`).
 Compile-time reflection lives under `Reflect::` (`Reflect::type_info::<T>()`, `Reflect::fields(&v)`,
-`Reflect::variants(&e)`, `Reflect::payloads(v)`, `unsafe Reflect::zeroed::<T>()`); bare names are
-rejected outside `std/`, `ffi/`, and `std_internals` packages.
+`Reflect::fields_of::<T>()`, `Reflect::variants(&e)`, `Reflect::payloads(v)`,
+`unsafe Reflect::zeroed::<T>()`); bare names are rejected outside `std/`, `ffi/`, and
+`std_internals` packages.
 A failed evaluation there is an error, and a local constant's initializer cannot read a
 variable. A constant context can call any function. Outside one, a `const fn` call whose
 arguments are constant (literals, constants, `sizeof`, operators, aggregates and `const fn`
@@ -57,6 +58,18 @@ static_assert(sizeof(Header) == 8, "Header must stay 8 bytes");
   call the type check records, once every module is typed, and for every other instance the
   build uses, also one reached only through another generic body. Each failure is reported
   once.
+- **Generative structs and struct-literal `inline for`:** a non-extern `struct` body (not a
+  `union` or `extern "C"` struct) may contain `inline for f in Reflect::fields_of::<T>() { ... }`
+  mixed with fixed fields and `if` / `else if` / `else` guards over compile-time field metadata
+  (`f.has_meta`, `f.meta_bool`, `f.meta_int`, `f.meta_str`, `f.index`, `f.size`, `f.name`,
+  `f.is_pub`, `sizeof`, `alignof`). Inside the loop, `f.name` supplies the generated field
+  identifier and `f.type` supplies the source field's type (e.g., `pub f.name: Option<f.type>,`).
+  Struct literals (for generative or plain structs) support `inline for f in Reflect::fields_of::<T>()`
+  and `inline for f in Reflect::fields(&v)` with `f.name: expr` and `if` / `else` guards. `T` must
+  resolve to a non-union struct or tuple; generated field visibility is the stricter of the
+  template field and source field visibilities; duplicate generated field names and
+  self-recursive or infinite-size cycles are errors. `extend`, `@derive`, lifetimes, const
+  generics, and generic functions work over generative structs.
 
 ## Build Constants and Platform Gating
 

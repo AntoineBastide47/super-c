@@ -20,6 +20,7 @@ import resolver::resolver as resolver;
 import hir::lower as hirl;
 import target::table as tgt;
 import typechecker::typechecker as tc;
+import typechecker::gen_struct as gs;
 import borrowck::borrowck as bck;
 import borrowck::flow_ir as bfi;
 import sc_runtime;
@@ -2853,7 +2854,10 @@ fn reach_roots(p: &loader::Package, g: &ig::InstGraph, live: *const bool, testin
                 if !unsafe n.as_data.const_def.is_extern && reach_root(p, a, m as ModuleId, nid, false, false) {
                     fns.push(DefId { module: m as ModuleId, node: nid });
                 }
-            } else if n.kind == NodeKind::NODE_EXTEND && a.ext(nid).extend_def.generics.len == 0 {
+            } else if n.kind == NodeKind::NODE_EXTEND && a.ext(nid).extend_def.generics.len == 0 && !p.is_gen_tmpl_ext(
+                m as ModuleId,
+                nid,
+            ) {
                 let ms = a.ext(nid).extend_def.items;
                 for j in 0..ms.len {
                     let mid = unsafe a.list(ms)[j as usize];
@@ -15789,7 +15793,10 @@ fn lint_build_entries(p: &loader::Package, m: usize, only_mod: i32, ents: &mut V
     for i in 0..items.len {
         let iid = unsafe (*a).list(items)[i as usize];
         let it = unsafe (*a).at_const(iid);
-        if it.kind == NodeKind::NODE_IMPORT {
+        if it.kind == NodeKind::NODE_IMPORT || p.is_gen_tmpl_ext(m as ModuleId, iid) || p.is_gen_synth(
+            m as ModuleId,
+            iid,
+        ) {
             continue;
         }
         if it.kind == NodeKind::NODE_EXTEND {
@@ -15853,6 +15860,9 @@ fn lint_item_candidate(a: *const Ast, iid: NodeId, in_iface_extend: bool, pub_to
         );
     }
     if it.kind == NodeKind::NODE_STRUCT || it.kind == NodeKind::NODE_ENUM {
+        if unsafe (*a).ext(iid).aggregate.is_generative {
+            return false;
+        }
         return !vis_exported(unsafe (*a).ext(iid).aggregate.vis) && !attr_any(
             a,
             iid,
@@ -16152,6 +16162,9 @@ pub(package) fn lint_unused_items(p: &mut loader::Package, only_mod: i32, sink: 
         let items = unsafe (*a).at_const((*a).root).as_data.program.items;
         for i in 0..items.len {
             let iid = unsafe (*a).list(items)[i as usize];
+            if p.is_gen_tmpl_ext(m as ModuleId, iid) || p.is_gen_synth(m as ModuleId, iid) {
+                continue;
+            }
             let it = unsafe (*a).at_const(iid);
             if it.kind == NodeKind::NODE_EXTEND {
                 let in_iface = unsafe (*a).ext(iid).extend_def.interface_type != NODE_NONE;
@@ -16226,6 +16239,9 @@ fn ap_check_module_on(p: &mut loader::Package, m: usize, errs: &mut diag::Errors
     let items = unsafe (*a).at_const((*a).root).as_data.program.items;
     for i in 0..items.len {
         let iid = unsafe (*a).list(items)[i as usize];
+        if p.is_gen_tmpl_ext(m as ModuleId, iid) {
+            continue;
+        }
         if unsafe (*a).at_const(iid).kind == NodeKind::NODE_EXTEND {
             let ms = unsafe (*a).ext(iid).extend_def.items;
             for j in 0..ms.len {
@@ -16297,6 +16313,9 @@ fn lint_const_suggest(p: &mut loader::Package, only_mod: i32, fixes: *mut Vector
         let items = unsafe (*a).at_const((*a).root).as_data.program.items;
         for i in 0..items.len {
             let iid = unsafe (*a).list(items)[i as usize];
+            if p.is_gen_tmpl_ext(m as ModuleId, iid) || p.is_gen_synth(m as ModuleId, iid) {
+                continue;
+            }
             if unsafe (*a).at_const(iid).kind == NodeKind::NODE_EXTEND {
                 let in_iface = unsafe (*a).ext(iid).extend_def.interface_type != NODE_NONE;
                 let ms = unsafe (*a).ext(iid).extend_def.items;
@@ -16345,6 +16364,9 @@ fn import_side_effects(p: &loader::Package, mid: ModuleId) bool {
     let items = unsafe (*a).at_const((*a).root).as_data.program.items;
     for i in 0..items.len {
         let iid = unsafe (*a).list(items)[i as usize];
+        if p.is_gen_tmpl_ext(mid, iid) {
+            continue;
+        }
         if unsafe (*a).at_const(iid).kind == NodeKind::NODE_EXTEND {
             let d = unsafe (*a).resolution_def(unsafe (*a).ext(iid).extend_def.target_type);
             let tt = unsafe (*a).type_of(unsafe (*a).ext(iid).extend_def.target_type);
@@ -18013,6 +18035,9 @@ pub(package) fn check_package(p: &mut loader::Package, target: i32) bool {
     let mut want = Vector::<bool>::new();
     want.resize_default(n);
     p.ok = typecheck_stage(p, &want, null, null) && p.ok;
+    if p.ok && p.has_generative_structs() {
+        p.ok = gs::desugar_package(p, null) && p.ok;
+    }
     return p.ok;
 }
 
@@ -18103,6 +18128,9 @@ pub(package) fn lint_package(
         }
         // Fixes are collected only for the selected modules: the others lint nothing.
         p.ok = typecheck_stage(p, &want, fixes, ftexts) && p.ok;
+    }
+    if p.ok && p.has_generative_structs() {
+        p.ok = gs::desugar_package(p, null) && p.ok;
     }
     if p.ok {
         check_package_wide(p, n);
@@ -18702,6 +18730,9 @@ pub(package) fn run_package(
             want.push(lint && lint_reported(p, i, -1));
         }
         p.ok = typecheck_stage(p, &want, null, null) && p.ok;
+    }
+    if p.ok && p.has_generative_structs() {
+        p.ok = gs::desugar_package(p, null) && p.ok;
     }
     if p.ok {
         let td0 = ticks_ms();

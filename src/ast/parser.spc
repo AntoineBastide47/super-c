@@ -454,6 +454,12 @@ extend Parser {
                 let e = self.parse_expression();
                 self.expect(TokenType::RightBrace, "'}'");
                 e
+            } else if Parser::is_identifier_token(self.peek_type()) && self.current + 2 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::Dot && self.tokens[self.current + 2].kind() == TokenType::Type {
+                let st = self.raw_peek().start();
+                let b = self.identifier();
+                self.advance(); // '.'
+                let tend = self.advance().end(); // 'type'
+                self.mk(NodeKind::NODE_FIELD_TYPE, Span::new(st, tend), NodeAs { single: SingleData { value: b } })
             } else if Parser::is_identifier_token(self.peek_type()) || self.check(TokenType::SelfUpper) {
                 let st = self.raw_peek().start();
                 self.pattern_type_after(self.parse_type_arg_path(), st)
@@ -946,6 +952,16 @@ extend Parser {
                 NodeKind::NODE_DYN_TYPE,
                 Span::new(start, self.node_span(inner).end),
                 NodeAs { indirect_type: IndirectTypeData { ty: inner, qualifier: TYPE_QUAL_NONE } },
+            );
+        }
+        if Parser::is_identifier_token(self.peek_type()) && self.current + 2 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::Dot && self.tokens[self.current + 2].kind() == TokenType::Type {
+            let b = self.identifier();
+            self.advance(); // '.'
+            let tend = self.advance().end(); // 'type'
+            return self.mk(
+                NodeKind::NODE_FIELD_TYPE,
+                Span::new(start, tend),
+                NodeAs { single: SingleData { value: b } },
             );
         }
         if Parser::is_identifier_token(self.peek_type()) || self.check(TokenType::SelfUpper) {
@@ -1677,7 +1693,19 @@ extend Parser {
                 );
             }
         }
-        let name = self.identifier();
+        let mut name = self.identifier();
+        if self.check(TokenType::Dot) && self.current + 1 < self.tokens.len() && self.text_is(
+            self.tokens[self.current + 1],
+            "name",
+        ) {
+            self.advance(); // '.'
+            let nend = self.advance().end(); // 'name'
+            name = self.mk(
+                NodeKind::NODE_FIELD_NAME,
+                Span::new(self.node_span(name).start, nend),
+                NodeAs { single: SingleData { value: name } },
+            );
+        }
         self.expect(TokenType::Colon, "':'");
         let ty = self.parse_type();
         let fid = self.mk(
@@ -1729,11 +1757,111 @@ extend Parser {
         return self.ast.commit(mark);
     }
 
+    // Parse `{ ... }` items inside a struct body or struct-body `NODE_FIELD_FOR`/`NODE_FIELD_IF`:
+    // regular fields, `inline for` field generators, and (when `in_for`) `if`/`else` guards.
+    fn parse_struct_field_items(self: &mut Self, in_for: bool, is_gen: &mut bool) NodeList {
+        let mark = self.ast.mark();
+        while !self.check(TokenType::RightBrace) && !self.at_end() {
+            if self.check(TokenType::InlineFor) {
+                *is_gen = true;
+                self.ast.push(self.parse_field_for(false, is_gen));
+                let _ = self.match(TokenType::Comma);
+                continue;
+            }
+            if in_for && self.check(TokenType::If) {
+                self.ast.push(self.parse_field_if(false, is_gen));
+                let _ = self.match(TokenType::Comma);
+                continue;
+            }
+            let mut is_ghost = false;
+            let f = self.parse_field_i(&mut is_ghost);
+            if is_ghost {
+                if self.ghost_ok {
+                    self.ghosts.push(f);
+                }
+            } else {
+                self.ast.push(f);
+            }
+            if !self.match(TokenType::Comma) {
+                break;
+            }
+        }
+        return self.ast.commit(mark);
+    }
+
+    // Parse `inline for <ident> in <iterable> { <items> }` in a struct body (`is_init == false`)
+    // or a struct initializer (`is_init == true`).
+    fn parse_field_for(self: &mut Self, is_init: bool, is_gen: &mut bool) NodeId {
+        self.ast.has_gen_syntax = true;
+        let start = self.raw_peek().start();
+        self.advance(); // InlineFor
+        self.expect(TokenType::For, "'for'");
+        let binding = self.identifier();
+        self.expect(TokenType::In, "'in'");
+        let iterable = self.parse_range_mode(RangeContext::RANGE_FOR, ExpressionGrammar::EXPR_CONDITION);
+        let bstart = self.raw_peek().start();
+        self.expect(TokenType::LeftBrace, "'{'");
+        let items = if is_init {
+            self.parse_init_field_items(true)
+        } else {
+            self.parse_struct_field_items(true, is_gen)
+        };
+        self.expect(TokenType::RightBrace, "'}'");
+        let body = self.fin(NodeKind::NODE_BLOCK, bstart, NodeAs { block: BlockData { statements: items } });
+        return self.mk_ext(
+            NodeKind::NODE_FIELD_FOR,
+            Span::new(start, self.node_span(body).end),
+            NodeExt { for_stmt: ForData { binding: binding, iterable: iterable, body: body } },
+        );
+    }
+
+    // Parse `if <cond> { <items> } [else if ... | else { <items> }]` inside a `NODE_FIELD_FOR`.
+    fn parse_field_if(self: &mut Self, is_init: bool, is_gen: &mut bool) NodeId {
+        let start = self.raw_peek().start();
+        self.advance(); // If
+        let cond = self.parse_condition_expression();
+        let tstart = self.raw_peek().start();
+        self.expect(TokenType::LeftBrace, "'{'");
+        let titems = if is_init {
+            self.parse_init_field_items(true)
+        } else {
+            self.parse_struct_field_items(true, is_gen)
+        };
+        self.expect(TokenType::RightBrace, "'}'");
+        let then_br = self.fin(NodeKind::NODE_BLOCK, tstart, NodeAs { block: BlockData { statements: titems } });
+        let mut else_br = NODE_NONE;
+        if self.match(TokenType::Else) {
+            if self.check(TokenType::If) {
+                else_br = self.parse_field_if(is_init, is_gen);
+            } else {
+                let estart = self.raw_peek().start();
+                self.expect(TokenType::LeftBrace, "'{'");
+                let eitems = if is_init {
+                    self.parse_init_field_items(true)
+                } else {
+                    self.parse_struct_field_items(true, is_gen)
+                };
+                self.expect(TokenType::RightBrace, "'}'");
+                else_br = self.fin(NodeKind::NODE_BLOCK, estart, NodeAs { block: BlockData { statements: eitems } });
+            }
+        }
+        let end_pos = if else_br != NODE_NONE {
+            self.node_span(else_br).end
+        } else {
+            self.node_span(then_br).end
+        };
+        return self.mk(
+            NodeKind::NODE_FIELD_IF,
+            Span::new(start, end_pos),
+            NodeAs { if_stmt: IfData { condition: cond, then_branch: then_br, else_branch: else_br } },
+        );
+    }
+
     // A struct's fields between its braces, its ghost fields apart (`ghosts`).
-    fn parse_struct_fields(self: &mut Self, ghosts: &mut Vector<NodeId>) NodeList {
+    fn parse_struct_fields(self: &mut Self, ghosts: &mut Vector<NodeId>, is_gen: &mut bool) NodeList {
         let ok = replace(&mut self.ghost_ok, true);
         let held = replace(&mut self.ghosts, Vector::<NodeId>::new());
-        let members = self.parse_fields();
+        let members = self.parse_struct_field_items(false, is_gen);
         *ghosts = replace(&mut self.ghosts, held);
         self.ghost_ok = ok;
         return members;
@@ -1741,6 +1869,7 @@ extend Parser {
 
     pub(package) fn parse_struct(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
+        let is_union = self.check(TokenType::Union);
         self.advance();
         let name = self.identifier();
         let mut lifetimes = NodeList { start: 0, len: 0 };
@@ -1768,9 +1897,10 @@ extend Parser {
         let mut members = NodeList { start: 0, len: 0 };
         let mut ghosts = Vector::<NodeId>::new();
         let mut is_tuple = false;
+        let mut is_gen = false;
         if invariants.len() != 0 {
             self.expect(TokenType::LeftBrace, "'{' (a struct with invariants names its fields)");
-            members = self.parse_struct_fields(&mut ghosts);
+            members = self.parse_struct_fields(&mut ghosts, &mut is_gen);
             self.expect(TokenType::RightBrace, "'}'");
         } else if self.match(TokenType::LeftParen) {
             members = self.parse_comma_types(TokenType::RightParen);
@@ -1779,8 +1909,15 @@ extend Parser {
             self.expect(TokenType::Semicolon, "';'");
         } else if !self.match(TokenType::Semicolon) {
             self.expect(TokenType::LeftBrace, "'{'");
-            members = self.parse_struct_fields(&mut ghosts);
+            members = self.parse_struct_fields(&mut ghosts, &mut is_gen);
             self.expect(TokenType::RightBrace, "'}'");
+        }
+        if is_gen && (is_union || self.in_extern) {
+            self.errors.emit_span(
+                dc::SYNTAX_ERROR,
+                Span::new(start, self.previous_end()),
+                String::from_str("'inline for' field generation is only allowed in a non-extern struct"),
+            );
         }
         let gm = self.ast.mark();
         for j in 0..ghosts.len() {
@@ -1791,7 +1928,13 @@ extend Parser {
             NodeKind::NODE_STRUCT,
             start,
             NodeExt {
-                aggregate: AggregateData { name: name, generics: generics, members: members, is_tuple: is_tuple },
+                aggregate: AggregateData {
+                    name: name,
+                    generics: generics,
+                    members: members,
+                    is_tuple: is_tuple,
+                    is_generative: is_gen,
+                },
             },
         );
         self.ast.set_lifetimes(decl, lifetimes);
@@ -2860,12 +3003,34 @@ extend Parser {
         return self.ast.commit(mark);
     }
 
-    pub(package) fn parse_struct_initializer_after(self: &mut Self, ty: NodeId, start: u32) NodeId {
-        self.expect(TokenType::LeftBrace, "'{'");
+    fn parse_init_field_items(self: &mut Self, in_for: bool) NodeList {
         let mark = self.ast.mark();
+        let mut dummy_gen = false;
         while !self.check(TokenType::RightBrace) && !self.at_end() {
+            if self.check(TokenType::InlineFor) {
+                self.ast.push(self.parse_field_for(true, &mut dummy_gen));
+                let _ = self.match(TokenType::Comma);
+                continue;
+            }
+            if in_for && self.check(TokenType::If) {
+                self.ast.push(self.parse_field_if(true, &mut dummy_gen));
+                let _ = self.match(TokenType::Comma);
+                continue;
+            }
             let field_start = self.raw_peek().start();
-            let name = self.identifier();
+            let mut name = self.identifier();
+            if self.check(TokenType::Dot) && self.current + 1 < self.tokens.len() && self.text_is(
+                self.tokens[self.current + 1],
+                "name",
+            ) {
+                self.advance(); // '.'
+                let nend = self.advance().end(); // 'name'
+                name = self.mk(
+                    NodeKind::NODE_FIELD_NAME,
+                    Span::new(self.node_span(name).start, nend),
+                    NodeAs { single: SingleData { value: name } },
+                );
+            }
             let mut value = name;
             if self.match(TokenType::Colon) {
                 value = self.parse_expression();
@@ -2881,7 +3046,12 @@ extend Parser {
                 break;
             }
         }
-        let fields = self.ast.commit(mark);
+        return self.ast.commit(mark);
+    }
+
+    pub(package) fn parse_struct_initializer_after(self: &mut Self, ty: NodeId, start: u32) NodeId {
+        self.expect(TokenType::LeftBrace, "'{'");
+        let fields = self.parse_init_field_items(false);
         self.expect(TokenType::RightBrace, "'}'");
         return self.fin(
             NodeKind::NODE_STRUCT_INITIALIZER,

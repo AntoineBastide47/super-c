@@ -781,6 +781,10 @@ extend Builder {
             NODE_TYPE_PATH => {
                 self.b_type_path(self.nd(id).as_data.type_path, unsafe (*self.ast).type_bindings(id), false);
             },
+            NODE_FIELD_TYPE => {
+                self.st.push(self.node_text(n.as_data.single.value));
+                self.st.push(self.p.txt(".type"));
+            },
             NODE_POINTER_TYPE => {
                 self.st.push(
                     self.p.txt(
@@ -1361,9 +1365,21 @@ extend Builder {
                 }
             },
             NODE_FIELD_INITIALIZER => {
-                self.st.push(self.node_text(n.as_data.field_initializer.name));
+                let fnm = n.as_data.field_initializer.name;
+                if self.nd(fnm).kind == NodeKind::NODE_FIELD_NAME {
+                    self.st.push(self.node_text(self.nd(fnm).as_data.single.value));
+                    self.st.push(self.p.txt(".name"));
+                } else {
+                    self.st.push(self.node_text(fnm));
+                }
                 self.st.push(self.p.txt(": "));
                 self.st.push(self.b_expr(n.as_data.field_initializer.value));
+            },
+            NODE_FIELD_FOR => {
+                self.st.push(self.b_field_for(id, true));
+            },
+            NODE_FIELD_IF => {
+                self.st.push(self.b_field_if(id, true));
             },
             NODE_IF => {
                 // If-expression (`let x = if c { a; } else { self; };`).
@@ -1504,22 +1520,54 @@ extend Builder {
             return self.b_trivia_list("{", fz, fields, open_end, close_pos, "}", true);
         }
         // Struct literals: `{ a: 1, self: 2 }` flat, or broken one per line with a trailing comma.
+        let mut has_for = false;
+        for i in 0..fields.len {
+            let fk = self.nd(self.list_at(fields, i)).kind;
+            if fk == NodeKind::NODE_FIELD_FOR || fk == NodeKind::NODE_FIELD_IF {
+                has_for = true;
+                break;
+            }
+        }
         let n = self.st.len() - fz;
         let inner = self.st.len();
-        self.st.push(self.p.line());
+        self.st.push(
+            if has_for {
+                self.p.hardline()
+            } else {
+                self.p.line()
+            },
+        );
         for i in 0..n {
             if i > 0 {
-                self.st.push(self.p.txt(","));
-                self.st.push(self.p.line());
+                let pk = self.nd(self.list_at(fields, (i - 1) as u32)).kind;
+                if pk != NodeKind::NODE_FIELD_FOR && pk != NodeKind::NODE_FIELD_IF {
+                    self.st.push(self.p.txt(","));
+                }
+                self.st.push(
+                    if has_for {
+                        self.p.hardline()
+                    } else {
+                        self.p.line()
+                    },
+                );
             }
             self.st.push(self.st[fz + i]);
         }
-        self.st.push(self.p.ifbreak(","));
+        let lastk = self.nd(self.list_at(fields, (n - 1) as u32)).kind;
+        if lastk != NodeKind::NODE_FIELD_FOR && lastk != NodeKind::NODE_FIELD_IF {
+            self.st.push(self.p.ifbreak(","));
+        }
         let ic = self.cat(inner);
         self.st.truncate(fz);
         self.st.push(self.p.txt("{"));
         self.st.push(self.p.indent(ic));
-        self.st.push(self.p.line());
+        self.st.push(
+            if has_for {
+                self.p.hardline()
+            } else {
+                self.p.line()
+            },
+        );
         self.st.push(self.p.txt("}"));
         let body = self.cat(fz);
         return self.p.group(body);
@@ -2296,7 +2344,76 @@ extend Builder {
         return self.cat(v);
     }
 
+    fn b_field_block(self: &mut Self, blk: NodeId, is_init: bool) d::DocId {
+        let v = self.st.len();
+        let stmts = self.nd(blk).as_data.block.statements;
+        if stmts.len == 0 {
+            self.st.push(self.p.txt("{}"));
+            return self.cat(v);
+        }
+        self.st.push(self.p.txt("{"));
+        let inner = self.st.len();
+        for i in 0..stmts.len {
+            let sid = self.list_at(stmts, i);
+            self.st.push(self.p.hardline());
+            let sk = self.nd(sid).kind;
+            if is_init {
+                self.st.push(self.b_expr(sid));
+                if sk == NodeKind::NODE_FIELD_INITIALIZER {
+                    self.st.push(self.p.txt(","));
+                }
+            } else {
+                self.st.push(self.b_field(sid));
+                if sk == NodeKind::NODE_FIELD {
+                    self.st.push(self.p.txt(","));
+                }
+            }
+        }
+        let ic = self.cat(inner);
+        self.st.push(self.p.indent(ic));
+        self.st.push(self.p.hardline());
+        self.st.push(self.p.txt("}"));
+        return self.cat(v);
+    }
+
+    fn b_field_for(self: &mut Self, id: NodeId, is_init: bool) d::DocId {
+        let fd = unsafe self.ext(id).for_stmt;
+        let v = self.st.len();
+        self.st.push(self.p.txt("inline for "));
+        self.st.push(self.node_text(fd.binding));
+        self.st.push(self.p.txt(" in "));
+        self.st.push(self.b_expr(fd.iterable));
+        self.st.push(self.p.txt(" "));
+        self.st.push(self.b_field_block(fd.body, is_init));
+        return self.cat(v);
+    }
+
+    fn b_field_if(self: &mut Self, id: NodeId, is_init: bool) d::DocId {
+        let ifs = self.nd(id).as_data.if_stmt;
+        let v = self.st.len();
+        self.st.push(self.p.txt("if "));
+        self.st.push(self.b_expr(ifs.condition));
+        self.st.push(self.p.txt(" "));
+        self.st.push(self.b_field_block(ifs.then_branch, is_init));
+        if ifs.else_branch != NODE_NONE {
+            self.st.push(self.p.txt(" else "));
+            if self.nd(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
+                self.st.push(self.b_field_if(ifs.else_branch, is_init));
+            } else {
+                self.st.push(self.b_field_block(ifs.else_branch, is_init));
+            }
+        }
+        return self.cat(v);
+    }
+
     fn b_field(self: &mut Self, id: NodeId) d::DocId {
+        let nk = self.nd(id).kind;
+        if nk == NodeKind::NODE_FIELD_FOR {
+            return self.b_field_for(id, false);
+        }
+        if nk == NodeKind::NODE_FIELD_IF {
+            return self.b_field_if(id, false);
+        }
         let f = self.nd(id).as_data.field;
         let v = self.st.len();
         if f.vis != VIS_PRIVATE {
@@ -2305,7 +2422,12 @@ extend Builder {
         if unsafe (*self.ast).is_ghost_field(id) {
             self.st.push(self.p.txt("ghost "));
         }
-        self.st.push(self.node_text(f.name));
+        if self.nd(f.name).kind == NodeKind::NODE_FIELD_NAME {
+            self.st.push(self.node_text(self.nd(f.name).as_data.single.value));
+            self.st.push(self.p.txt(".name"));
+        } else {
+            self.st.push(self.node_text(f.name));
+        }
         self.st.push(self.p.txt(": "));
         self.st.push(self.b_type(f.ty));
         return self.cat(v);
@@ -2391,7 +2513,7 @@ extend Builder {
                 self.b_item(id)
             };
             self.st.push(doc);
-            if what == 2 || what == 3 {
+            if what == 2 || what == 3 && self.nd(id).kind == NodeKind::NODE_FIELD {
                 self.st.push(self.p.txt(","));
             }
             prev_end = sp.end;

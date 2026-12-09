@@ -859,6 +859,10 @@ pub(package) const fn kind_of(k: NodeKind) SyntaxKind {
         NODE_EXISTS => Exists,
         NODE_OLD => Old,
         NODE_BOOL_TYPE => TypePath,
+        NODE_FIELD_FOR => InlineFor,
+        NODE_FIELD_IF => If,
+        NODE_FIELD_TYPE => TypePath,
+        NODE_FIELD_NAME => Identifier,
     };
 }
 

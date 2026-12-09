@@ -9,6 +9,8 @@ import ast::ast as *;
 import module::loader as loader;
 import target::table as tgt;
 import typechecker::render as rnd;
+import typechecker::typechecker as tc;
+import std::mem::ptr;
 import ir::layout as lay;
 import ast::parser as par;
 import lsp::text as ltext;
@@ -810,7 +812,7 @@ struct ReflectDoc {
     pub(package) doc: str<'static>,
 }
 
-const REFLECT_INTRINSICS: [ReflectDoc; 5] = [
+const REFLECT_INTRINSICS: [ReflectDoc; 6] = [
     ReflectDoc {
         name: "type_info",
         sig: "Reflect::type_info::<T>() TypeInfo",
@@ -827,6 +829,11 @@ const REFLECT_INTRINSICS: [ReflectDoc; 5] = [
         doc: "The field binder of a struct, tuple or union: the body is checked once and emitted once per field, `f.value` at the field's own type. `&mut v` makes `f.value` writable; a second subject adds `f.other`.",
     },
     ReflectDoc {
+        name: "fields_of",
+        sig: "inline for f in Reflect::fields_of::<T>() { .. }",
+        doc: "The compile-time field binder of a struct or tuple type `T` inside a struct body or struct literal: generates one field or initializer per field of `T`, with `f.name` as the identifier and `f.type` as its type.",
+    },
+    ReflectDoc {
         name: "variants",
         sig: "inline for v in Reflect::variants(&e) { .. }   Reflect::variants(&a, &b)",
         doc: "The variant binder of an enum, in declaration order: one copy of the body per variant. `v.is_active` reads the subject; a second subject adds `v.other_active`.",
@@ -838,11 +845,21 @@ const REFLECT_INTRINSICS: [ReflectDoc; 5] = [
     },
 ];
 
-const FIELD_BINDER_DOCS: [ReflectDoc; 11] = [
+const FIELD_BINDER_DOCS: [ReflectDoc; 13] = [
     ReflectDoc {
         name: "name",
         sig: "f.name: str<'static>",
-        doc: "The field's name (`_0`, `_1`, .. for a tuple): a per-copy constant.",
+        doc: "The field's name (`_0`, `_1`, .. for a tuple): a per-copy constant (or generated field identifier in a struct body / struct literal).",
+    },
+    ReflectDoc {
+        name: "type",
+        sig: "f.type",
+        doc: "The field's concrete type inside a struct-body or struct-literal `inline for` over `Reflect::fields_of::<T>()`.",
+    },
+    ReflectDoc {
+        name: "is_pub",
+        sig: "f.is_pub: bool",
+        doc: "Whether the source field is declared `pub`: a per-copy constant.",
     },
     ReflectDoc { name: "index", sig: "f.index: usize", doc: "The field's position: a per-copy constant." },
     ReflectDoc {
@@ -935,7 +952,29 @@ pub(package) fn reflect_hover(p: &loader::Package, mi: usize, off: u32) Option<S
     let a = mod_ast(p, mi);
     let src = p.modules.at(mi).source.as_str();
     let id = node_at_or_before(a, off);
-    if id == NODE_NONE || unsafe (*a).at_const(id).kind != NodeKind::NODE_IDENTIFIER {
+    if id == NODE_NONE {
+        return None;
+    }
+    let idk = unsafe (*a).at_const(id).kind;
+    if idk == NodeKind::NODE_FIELD_TYPE {
+        let docs: []ReflectDoc = FIELD_BINDER_DOCS;
+        for k in 0..docs.len() {
+            if docs.at(k).name == "type" {
+                return Some(reflect_doc_md(docs.at(k)));
+            }
+        }
+        return None;
+    }
+    if idk == NodeKind::NODE_FIELD_NAME {
+        let docs: []ReflectDoc = FIELD_BINDER_DOCS;
+        for k in 0..docs.len() {
+            if docs.at(k).name == "name" {
+                return Some(reflect_doc_md(docs.at(k)));
+            }
+        }
+        return None;
+    }
+    if idk != NodeKind::NODE_IDENTIFIER {
         return None;
     }
     let sp = unsafe (*a).at_const(id).as_data.name.text;
@@ -974,7 +1013,11 @@ pub(package) fn reflect_hover(p: &loader::Package, mi: usize, off: u32) Option<S
             return None;
         }
         let blid = unsafe (*a).resolution(ob);
-        if blid == NODE_NONE || unsafe (*a).at_const(blid).kind != NodeKind::NODE_INLINE_FOR {
+        if blid == NODE_NONE {
+            return None;
+        }
+        let blk = unsafe (*a).at_const(blid).kind;
+        if blk != NodeKind::NODE_INLINE_FOR && blk != NodeKind::NODE_FIELD_FOR {
             return None;
         }
         let it = unsafe (*a).ext(blid).for_stmt.iterable;
@@ -1201,12 +1244,21 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     if sh.is_some() {
         return sh;
     }
+    let a = mod_ast(p, mi);
+    let id = node_at_or_before(a, off);
+    if id != NODE_NONE {
+        let idk = unsafe (*a).at_const(id).kind;
+        if idk == NodeKind::NODE_FIELD_TYPE || idk == NodeKind::NODE_FIELD_NAME {
+            let rh = reflect_hover(p, mi, off);
+            if rh.is_some() {
+                return rh;
+            }
+        }
+    }
     let kh = keyword_hover_at(src, off, false);
     if kh.is_some() {
         return kh;
     }
-    let a = mod_ast(p, mi);
-    let id = node_at_or_before(a, off);
     if id == NODE_NONE {
         return keyword_hover_at(src, off, true);
     }
@@ -1911,6 +1963,47 @@ const fn item_vis(a: *const Ast, id: NodeId) u8 {
 // Fields and methods of the aggregate decl (dm, dn): fields from its member list, methods from every
 // module's `extend` blocks whose target resolves to it. `req_mod` is the module the request came
 // from: only the fields and methods it sees are offered.
+fn comp_gen_fields(p: &loader::Package, req_mod: usize, a: *const Ast, ty: TypeId, out: &mut Vector<CompItem>) {
+    let mut scratch = Ast::new(0);
+    scratch.module = 0xFFFF;
+    scratch.gt = unsafe (*a).gt;
+    let nty = unsafe (*a).pool.len();
+    for i in 0..nty {
+        let _ = scratch.pool.insert_ty(*unsafe (*a).pool.at(i));
+    }
+    let nin = unsafe (*a).pool.ninst();
+    for i in 0..nin {
+        let _ = scratch.pool.insert_inst(unsafe (*a).pool.instance(i));
+    }
+    let ncl = unsafe (*a).pool.nclin();
+    for i in 0..ncl {
+        scratch.pool.clins.push(*unsafe (*a).pool.const_lin_at(i));
+    }
+    scratch.pool.simd = unsafe (*a).pool.simd;
+    scratch.pool.mask = unsafe (*a).pool.mask;
+    let p_ptr = ptr::cast_mut(p);
+    let mut checker = tc::TypeChecker::new(&mut scratch, "", p_ptr);
+    let gi = checker.tc_gen_expand(ty, tok::Span::empty(), false);
+    if gi < 0 || !checker.gen_infos[gi as usize].ok {
+        return;
+    }
+    let src = p.modules.at(req_mod).source.as_str();
+    let nf = checker.gen_infos[gi as usize].fields.len();
+    for i in 0..nf {
+        let gf = checker.gen_infos[gi as usize].fields.at(i);
+        if !seen(p, req_mod, gf.tmpl_mod as usize, gf.tmpl_vis) {
+            continue;
+        }
+        if gf.src_node != NODE_NONE && !seen(p, req_mod, gf.src_mod as usize, gf.src_vis) {
+            continue;
+        }
+        let mut tbuf = String::new();
+        rnd::render_type_str(p, &scratch, src, gf.ty, &mut tbuf);
+        let detail = format("{}: {}", gf.name.as_str(), tbuf.as_str());
+        comp_push(out, &gf.name, 5, detail);
+    }
+}
+
 fn comp_aggregate(p: &loader::Package, dm: usize, dn: NodeId, req_mod: usize, out: &mut Vector<CompItem>) {
     let da = mod_ast(p, dm);
     let n = unsafe (*da).at_const(dn);
@@ -1920,11 +2013,15 @@ fn comp_aggregate(p: &loader::Package, dm: usize, dn: NodeId, req_mod: usize, ou
             let mid = unsafe (*da).list(ms)[i as usize];
             let mk = unsafe (*da).at_const(mid).kind;
             if mk == NodeKind::NODE_FIELD {
+                let fnm = unsafe (*da).at_const(mid).as_data.field.name;
+                if unsafe (*da).at_const(fnm).kind == NodeKind::NODE_FIELD_NAME {
+                    continue;
+                }
                 if !seen(p, req_mod, dm, unsafe (*da).at_const(mid).as_data.field.vis) {
                     continue;
                 }
                 let d = decl_signature(p, DefId { module: dm as ModuleId, node: mid });
-                comp_push(out, name_str(p, dm, unsafe (*da).at_const(mid).as_data.field.name), 5, d);
+                comp_push(out, name_str(p, dm, fnm), 5, d);
             }
         }
     }
@@ -1989,6 +2086,9 @@ fn comp_module_publics(p: &loader::Package, req: usize, mm: usize, out: &mut Vec
     let items = unsafe (*am).at_const((*am).root).as_data.program.items;
     for i in 0..items.len {
         let iid = unsafe (*am).list(items)[i as usize];
+        if p.is_gen_synth(mm as ModuleId, iid) {
+            continue;
+        }
         let n = unsafe (*am).at_const(iid);
         let v = item_vis(am, iid);
         if v < VIS_MODULE || !seen(p, req, mm, v) {
@@ -2108,6 +2208,10 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
     let mut t = unsafe (*a).type_of(mo);
     let mut guard = 0;
     while t != TYPE_NONE && guard < 8 {
+        let remapped = p.gen_ty_of(t);
+        if remapped != TYPE_NONE {
+            t = remapped;
+        }
         let y = *unsafe (*a).type_at(t);
         if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
             t = y.as_data.elem;
@@ -2115,9 +2219,18 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
             continue;
         }
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
+            if y.kind == TypeKind::TYPE_STRUCT && unsafe (*mod_ast(p, y.module as usize)).ext(y.as_data.decl).aggregate.is_generative {
+                comp_gen_fields(p, mi, a, t, &mut out);
+            }
             comp_aggregate(p, y.module as usize, y.as_data.decl, mi, &mut out);
         } else if y.kind == TypeKind::TYPE_INSTANCE {
             let it = *unsafe (*a).instance(y.as_data.inst);
+            if unsafe (*mod_ast(p, it.module as usize)).at_const(it.decl).kind == NodeKind::NODE_STRUCT && unsafe (*mod_ast(
+                p,
+                it.module as usize,
+            )).ext(it.decl).aggregate.is_generative {
+                comp_gen_fields(p, mi, a, t, &mut out);
+            }
             comp_aggregate(p, it.module as usize, it.decl, mi, &mut out);
         }
         break;
@@ -2932,6 +3045,10 @@ pub(package) fn type_definition(p: &loader::Package, mi: usize, off: u32) Option
     let mut t = unsafe (*a).type_of(id);
     let mut guard = 0;
     while t != TYPE_NONE && guard < 8 {
+        let remapped = p.gen_ty_of(t);
+        if remapped != TYPE_NONE {
+            t = remapped;
+        }
         let y = *unsafe (*a).type_at(t);
         if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
             t = y.as_data.elem;

@@ -1404,6 +1404,10 @@ extend Svc {
         if dkind != NodeKind::NODE_STRUCT {
             return Layout { ok: false };
         }
+        if unsafe ast.ext(dn).aggregate.is_generative {
+            self.pending += 1;
+            return Layout { ok: false };
+        }
         let is_union = unsafe ast.ext(dn).aggregate.is_union;
         let is_tuple = unsafe ast.ext(dn).aggregate.is_tuple;
         let mut acc = LayoutAcc { is_union: is_union };

@@ -107,6 +107,12 @@ extend tc::TypeChecker {
         let nk = unsafe (*a).at_const(id).kind;
         switch nk {
             NODE_FUNCTION => {
+                if unsafe (*self.package).has_gen_syntax {
+                    let ext = unsafe (*a).container_of(id);
+                    if ext != NODE_NONE && unsafe (*self.package).is_gen_tmpl_ext(self.cur_module(), ext) {
+                        return;
+                    }
+                }
                 let td = ctx.st.pr.start();
                 self.tc_check_elision(id);
                 ctx.st.pr.stop(bfi::BP_DECL, td);
@@ -114,15 +120,22 @@ extend tc::TypeChecker {
             },
             NODE_STRUCT | NODE_ENUM => {
                 let td = ctx.st.pr.start();
-                self.tc_check_field_lifetimes(id, unsafe (*a).ext(id).aggregate.members);
-                // Every layout is settled here: a type no object can hold is reported once.
                 let agg = unsafe (*a).ext(id).aggregate;
+                if agg.is_generative {
+                    ctx.st.pr.stop(bfi::BP_DECL, td);
+                    return;
+                }
+                self.tc_check_field_lifetimes(id, agg.members);
+                // Every layout is settled here: a type no object can hold is reported once.
                 if agg.generics.len == 0 {
                     let _ = self.tc_size_limit(self.named_type_of(self.cur_module(), id), self.name_span(agg.name));
                 }
                 ctx.st.pr.stop(bfi::BP_DECL, td);
             },
             NODE_EXTEND => {
+                if unsafe (*self.package).is_gen_tmpl_ext(self.cur_module(), id) {
+                    return;
+                }
                 self.bc_check_assoc_lifetimes(id);
                 let ms = unsafe (*a).ext(id).extend_def.items;
                 for j in 0..ms.len {
@@ -2534,7 +2547,7 @@ extend tc::TypeChecker {
             if k == NodeKind::NODE_FUNCTION {
                 let ra = self.bc_fn_ret_attr(m, id);
                 unsafe (&mut *self.package).set_item_ret_attr(m, id, ra);
-            } else if k == NodeKind::NODE_EXTEND {
+            } else if k == NodeKind::NODE_EXTEND && !unsafe (*self.package).is_gen_tmpl_ext(m, id) {
                 let ms = unsafe (*a).ext(id).extend_def.items;
                 for j in 0..ms.len {
                     let mid = unsafe (*a).list(ms)[j as usize];

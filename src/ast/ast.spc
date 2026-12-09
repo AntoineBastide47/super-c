@@ -56,6 +56,16 @@ pub(package) struct Seed {
     pub(package) def: DefId,
 }
 
+/// One field reference resolved against a concrete generative struct instance during typecheck:
+/// `node` is the member-name / field-initializer / pattern-field node whose resolution will be set
+/// to the synthesized `NODE_FIELD` at `field_idx` of `inst_ty` during `gen_struct::desugar_package`.
+@derive(Copy, Persist)
+pub(package) struct GenFieldRef {
+    pub(package) node: NodeId,
+    pub(package) inst_ty: TypeId,
+    pub(package) field_idx: u32,
+}
+
 // The `@derive(Copy)` tags of this file restate the derivation for the bootstrap compiler, which checks a
 // `Copy` bound against written conformances only.
 @derive(Copy)
@@ -584,6 +594,15 @@ pub(package) enum NodeKind {
     // The type `bool` with no source text: the result of a struct's `invariant` method, which the parser
     // builds (`Parser::expand_invariants`). Its span is the first clause's keyword.
     NODE_BOOL_TYPE,
+    // `inline for f in Reflect::fields_of::<T>() { .. }` inside a struct body or struct initializer
+    // (ForData in NodeExt; body is a NODE_BLOCK of fields/initializers/NODE_FIELD_IF/nested loops).
+    NODE_FIELD_FOR,
+    // `if cond { .. } [else ..]` inside a NODE_FIELD_FOR (IfData in NodeAs).
+    NODE_FIELD_IF,
+    // `f.type` in type position inside a struct-body NODE_FIELD_FOR (SingleData: binder ident).
+    NODE_FIELD_TYPE,
+    // `f.name` in field declaration or struct-literal field name position (SingleData: binder ident).
+    NODE_FIELD_NAME,
 }
 
 pub(package) const VA_START: u8 = 0;
@@ -725,6 +744,8 @@ pub(package) struct AggregateData {
     pub(package) is_union: bool,
     pub(package) is_tuple: bool,
     pub(package) is_extern: bool,
+    /// True when the struct body contains at least one `NODE_FIELD_FOR` (`inline for` field generator).
+    pub(package) is_generative: bool,
     /// An enum with an explicit discriminant: `Ast::enum_int` of its discriminants, which its check
     /// (`tc_enum_tags`) records; 0 before.
     pub(package) discr_int: u8,
@@ -1205,12 +1226,13 @@ const EXT_KINDS: [bool; 128] = [
     [NodeKind::NODE_CLOSURE as usize] = true,
     [NodeKind::NODE_FORALL as usize] = true,
     [NodeKind::NODE_EXISTS as usize] = true,
+    [NodeKind::NODE_FIELD_FOR as usize] = true,
 ];
 
 /// Whether `name` is a compiler intrinsic no declaration defines (`dyn_cast`, `type_info`, `fields`,
-/// `variants`, `payloads`, `zeroed`, `dangling`): the type checker recognizes the unresolved name.
+/// `fields_of`, `variants`, `payloads`, `zeroed`, `dangling`): the type checker recognizes the unresolved name.
 pub(package) const fn intrinsic_value_name(name: str) bool {
-    return name == "dyn_cast" || name == "type_info" || name == "fields" || name == "variants" || name == "payloads" || name == "zeroed" || name == "dangling";
+    return name == "dyn_cast" || name == "type_info" || name == "fields" || name == "fields_of" || name == "variants" || name == "payloads" || name == "zeroed" || name == "dangling";
 }
 
 /// The value a block whose last statement is `n` (node `id`) yields in value position: the
@@ -3953,6 +3975,8 @@ pub(package) struct Ast {
     pub(package) has_c_value: bool,
     /// A field of the module pins its C member name (`@import` on a header type's field).
     pub(package) has_member_pins: bool,
+    /// The module contains at least one struct-body or struct-literal `inline for` (`NODE_FIELD_FOR`).
+    pub(package) has_gen_syntax: bool,
     // Per call node: the (fmod<<40 | fdecl<<8 | skip) the borrow-check pass replays from typechecking.
     pub(package) call_info: Map<u32, u64>,
     /// The associated type bindings of each type path that has some (`Add<i32, Output = T>`), by
@@ -3989,6 +4013,10 @@ pub(package) struct Ast {
     /// and locals by resolution, never by text); `init_resolutions` re-applies them so a re-resolve
     /// of the retained arena keeps them.
     pub(package) seeds: Vector<Seed>,
+    /// Field accesses, struct-literal fields, and struct-pattern fields resolved against a concrete
+    /// generative struct instance during typecheck; rewritten to real synthesized `NODE_FIELD` DefIds
+    /// by `gen_struct::desugar_package` before borrowck.
+    pub(package) gen_field_refs: Vector<GenFieldRef>,
     /// The tables freed at their last reader in a batch build: the body-arena entries of
     /// `call_info` and `mono` with the bodies (`release_body_facts`), `method_refs` and `seeds`
     /// after the checks (`release_checked_tables`).
@@ -4419,6 +4447,7 @@ extend Ast {
         self.sink_body = old.sink_body;
         self.has_c_value = old.has_c_value;
         self.has_member_pins = old.has_member_pins;
+        self.has_gen_syntax = old.has_gen_syntax;
         self.sugar_marks = old.sugar_marks;
         self.hir_base = old.hir_base;
         self.hir_body = old.hir_body;
@@ -5262,6 +5291,10 @@ extend Ast {
         }
         for i in 0..self.used.len() {
             self.used[i] = pub_map1(map, self.used[i]);
+        }
+        for i in 0..self.gen_field_refs.len() {
+            let g = self.gen_field_refs.index_mut(i);
+            g.inst_ty = pub_map1(map, g.inst_ty);
         }
         for i in 0..self.used_inst.len() {
             let ii = self.used_inst[i];
@@ -6229,7 +6262,7 @@ extend Ast {
     /// `F<{K}>`). The parser reads every other argument as a type, a lifetime or an integer literal.
     pub(package) const fn is_const_expr_arg(self: &Self, id: NodeId) bool {
         let k = self.at_const(id).kind;
-        return k != NodeKind::NODE_TYPE_PATH && k != NodeKind::NODE_POINTER_TYPE && k != NodeKind::NODE_REFERENCE_TYPE && k != NodeKind::NODE_SLICE_TYPE && k != NodeKind::NODE_ARRAY_TYPE && k != NodeKind::NODE_FUNCTION_TYPE && k != NodeKind::NODE_DYN_TYPE && k != NodeKind::NODE_TUPLE_TYPE && k != NodeKind::NODE_PATTERN_TYPE && k != NodeKind::NODE_LIFETIME && k != NodeKind::NODE_LITERAL && k != NodeKind::NODE_BOOL_TYPE;
+        return k != NodeKind::NODE_TYPE_PATH && k != NodeKind::NODE_POINTER_TYPE && k != NodeKind::NODE_REFERENCE_TYPE && k != NodeKind::NODE_SLICE_TYPE && k != NodeKind::NODE_ARRAY_TYPE && k != NodeKind::NODE_FUNCTION_TYPE && k != NodeKind::NODE_DYN_TYPE && k != NodeKind::NODE_TUPLE_TYPE && k != NodeKind::NODE_PATTERN_TYPE && k != NodeKind::NODE_LIFETIME && k != NodeKind::NODE_LITERAL && k != NodeKind::NODE_BOOL_TYPE && k != NodeKind::NODE_FIELD_TYPE;
     }
 
     /// The type node of signature slot `slot`: a parameter's declared type (NODE_NONE when it has none),

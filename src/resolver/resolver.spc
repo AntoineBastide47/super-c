@@ -1147,6 +1147,11 @@ extend Resolver {
             self.resolve_lifetime(id);
             return;
         }
+        if kind == NodeKind::NODE_FIELD_TYPE {
+            let b = self.ast.at_const(id).as_data.single.value;
+            self.resolve_ref(b, b, Namespace::NS_VALUE, "value");
+            return;
+        }
         if kind == NodeKind::NODE_TYPE_PATH {
             let tp = self.ast.at_const(id).as_data.type_path;
             let mq = self.module_qualified_type(tp.parts);
@@ -1372,14 +1377,101 @@ extend Resolver {
         self.scope_exit();
     }
 
+    fn resolve_field_for_members(self: &mut Self, id: NodeId) {
+        let fd = unsafe self.ast.ext(id).for_stmt;
+        self.resolve_expr(fd.iterable);
+        self.scope_enter();
+        self.declare(fd.binding, id, Namespace::NS_VALUE);
+        if fd.body != NODE_NONE {
+            self.resolve_members(self.ast.at_const(fd.body).as_data.block.statements);
+        }
+        self.scope_exit();
+    }
+
+    fn resolve_field_if_members(self: &mut Self, id: NodeId) {
+        let ifs = self.ast.at_const(id).as_data.if_stmt;
+        self.resolve_expr(ifs.condition);
+        if ifs.then_branch != NODE_NONE {
+            self.resolve_members(self.ast.at_const(ifs.then_branch).as_data.block.statements);
+        }
+        if ifs.else_branch != NODE_NONE {
+            if self.ast.at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
+                self.resolve_field_if_members(ifs.else_branch);
+            } else {
+                self.resolve_members(self.ast.at_const(ifs.else_branch).as_data.block.statements);
+            }
+        }
+    }
+
+    fn resolve_init_fields(self: &mut Self, fields: NodeList) {
+        for i in 0..fields.len {
+            let fid = self.child(fields, i);
+            let fk = self.ast.at_const(fid).kind;
+            if fk == NodeKind::NODE_FIELD_INITIALIZER {
+                let fi = self.ast.at_const(fid).as_data.field_initializer;
+                if self.ast.at_const(fi.name).kind == NodeKind::NODE_FIELD_NAME {
+                    let b = self.ast.at_const(fi.name).as_data.single.value;
+                    self.resolve_ref(b, b, Namespace::NS_VALUE, "value");
+                }
+                self.resolve_expr(fi.value);
+            } else if fk == NodeKind::NODE_FIELD_FOR {
+                let fd = unsafe self.ast.ext(fid).for_stmt;
+                self.resolve_expr(fd.iterable);
+                self.scope_enter();
+                self.declare(fd.binding, fid, Namespace::NS_VALUE);
+                if fd.body != NODE_NONE {
+                    self.resolve_init_fields(self.ast.at_const(fd.body).as_data.block.statements);
+                }
+                self.scope_exit();
+            } else if fk == NodeKind::NODE_FIELD_IF {
+                let ifs = self.ast.at_const(fid).as_data.if_stmt;
+                self.resolve_expr(ifs.condition);
+                if ifs.then_branch != NODE_NONE {
+                    self.resolve_init_fields(self.ast.at_const(ifs.then_branch).as_data.block.statements);
+                }
+                if ifs.else_branch != NODE_NONE {
+                    if self.ast.at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
+                        self.resolve_init_if(ifs.else_branch);
+                    } else {
+                        self.resolve_init_fields(self.ast.at_const(ifs.else_branch).as_data.block.statements);
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_init_if(self: &mut Self, id: NodeId) {
+        let ifs = self.ast.at_const(id).as_data.if_stmt;
+        self.resolve_expr(ifs.condition);
+        if ifs.then_branch != NODE_NONE {
+            self.resolve_init_fields(self.ast.at_const(ifs.then_branch).as_data.block.statements);
+        }
+        if ifs.else_branch != NODE_NONE {
+            if self.ast.at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
+                self.resolve_init_if(ifs.else_branch);
+            } else {
+                self.resolve_init_fields(self.ast.at_const(ifs.else_branch).as_data.block.statements);
+            }
+        }
+    }
+
     fn resolve_members(self: &mut Self, members: NodeList) {
         for i in 0..members.len {
             let mid = self.child(members, i);
             let mk = self.ast.at_const(mid).kind;
             if mk == NodeKind::NODE_FIELD {
                 let fld = self.ast.at_const(mid).as_data.field;
-                self.declare(fld.name, mid, Namespace::NS_VALUE);
+                if self.ast.at_const(fld.name).kind == NodeKind::NODE_FIELD_NAME {
+                    let b = self.ast.at_const(fld.name).as_data.single.value;
+                    self.resolve_ref(b, b, Namespace::NS_VALUE, "value");
+                } else {
+                    self.declare(fld.name, mid, Namespace::NS_VALUE);
+                }
                 self.resolve_type(fld.ty);
+            } else if mk == NodeKind::NODE_FIELD_FOR {
+                self.resolve_field_for_members(mid);
+            } else if mk == NodeKind::NODE_FIELD_IF {
+                self.resolve_field_if_members(mid);
             } else {
                 // NODE_VARIANT.
                 let vr = unsafe self.ast.at_const(mid).as_data.variant;
@@ -1962,11 +2054,7 @@ extend Resolver {
             NODE_STRUCT_INITIALIZER => {
                 let si = self.ast.at_const(id).as_data.struct_initializer;
                 self.resolve_type_name(si.ty);
-                for i in 0..si.fields.len {
-                    let fid = self.child(si.fields, i);
-                    let val = self.ast.at_const(fid).as_data.field_initializer.value; // field names deferred
-                    self.resolve_expr(val);
-                }
+                self.resolve_init_fields(si.fields);
             },
             NODE_BLOCK => {
                 self.resolve_block(id);

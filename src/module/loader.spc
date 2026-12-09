@@ -585,6 +585,29 @@ pub(package) struct Package {
     pub(package) ce_mem: u64,
     /// What the checked prelude stage left for the second one (`driver::emit::check_prelude`).
     pub(package) carry: PreludeCarry,
+    /// Generative struct desugar tables (`typechecker::gen_struct::desugar_package`): empty unless
+    /// the package uses at least one struct with `inline for` fields.
+    pub(package) has_gen_syntax: bool,
+    /// `gen_ty_map`: concrete `TYPE_INSTANCE` -> synthesized concrete `TYPE_STRUCT`.
+    pub(package) gen_ty_map: Map<TypeId, TypeId>,
+    /// `gen_fn_map`: concrete `(ext_mod, ext_fn, inst_ty)` -> synthesized concrete method `DefId`.
+    pub(package) gen_fn_map: Vector<GenFnEntry>,
+    pub(package) gen_fn_idx: Map<u64, u32>,
+    /// Abstract `extend` blocks targeting a generative struct (key `module << 32 | node`): skipped
+    /// by borrowck/lint/emission because their demanded concrete copies are synthesized per instance.
+    pub(package) gen_tmpl_exts: Set<u64>,
+    /// Synthesized concrete structs and `extend` blocks emitted by `gen_struct::desugar_package`
+    /// (key `module << 32 | node`): skipped by report-only unused/const-suggest lints.
+    pub(package) gen_synth_items: Set<u64>,
+}
+
+/// One synthesized concrete method entry for a generative struct (`Package.gen_fn_map`).
+@derive(Copy)
+pub(package) struct GenFnEntry {
+    pub(package) ext_mod: ModuleId,
+    pub(package) ext_fn: NodeId,
+    pub(package) inst_ty: TypeId,
+    pub(package) synth: DefId,
 }
 
 /// The prelude stage's results the second stage's item schedule starts from: the prelude items'
@@ -5933,6 +5956,7 @@ extend Package {
             },
         );
         self.mod_index.insert(h, id as u32);
+        let gen = has_ast && ast.has_gen_syntax;
         let (pkg, scope) = self.module_place(&path, &file);
         self.modules.push(
             Module {
@@ -5949,6 +5973,9 @@ extend Package {
                 implicit_index: file.as_str().ends_with("/"),
             },
         );
+        if gen {
+            self.has_gen_syntax = true;
+        }
         // A module loaded after `bind_types` (an import resolved on demand) joins the package
         // identity at once: every module of a bound package interns into the one table.
         if has_ast && self.tt.deref().get_ref().len() != 0 {
@@ -8652,5 +8679,132 @@ extend Package {
                 }
             }
         }
+    }
+
+    /// Recompute `has_gen_syntax` across all loaded modules (after prelude restore or LSP reparse).
+    pub(package) const fn refresh_gen_syntax(self: &mut Self) {
+        let mut any = false;
+        for m in 0..self.modules.len() {
+            if self.modules[m].has_ast && self.modules[m].ast.get_ref().has_gen_syntax {
+                any = true;
+                break;
+            }
+        }
+        self.has_gen_syntax = any;
+    }
+
+    /// True if any loaded module uses generative struct or struct-literal `inline for` syntax.
+    @always_inline
+    pub(package) const fn has_generative_structs(self: &Self) bool {
+        return self.has_gen_syntax;
+    }
+
+    /// Synthesized concrete `TYPE_STRUCT` for concrete generative `TYPE_INSTANCE` `t`, or `TYPE_NONE`.
+    @always_inline
+    pub(package) fn gen_ty_of(self: &Self, t: TypeId) TypeId {
+        if !self.has_gen_syntax {
+            return TYPE_NONE;
+        }
+        return self.gen_ty_of_slow(t);
+    }
+
+    fn gen_ty_of_slow(self: &Self, t: TypeId) TypeId {
+        if self.gen_ty_map.len() == 0 {
+            return TYPE_NONE;
+        }
+        return switch self.gen_ty_map.get(&t) {
+            Some(v) => *v,
+            None => TYPE_NONE,
+        };
+    }
+
+    /// Hash key for `(ext_mod, ext_fn, inst_ty)` in `gen_fn_idx`.
+    const fn gen_fn_key(ext_mod: ModuleId, ext_fn: NodeId, inst_ty: TypeId) u64 {
+        let mut h = (ext_mod as u64).wrapping_mul(0x9E3779B97F4A7C15u64) ^ (ext_fn as u64).wrapping_mul(
+            0xBF58476D1CE4E5B9u64,
+        );
+        h = (h ^ h >> 30).wrapping_mul(0x94D049BB133111EBu64) ^ inst_ty as u64;
+        return h ^ h >> 31;
+    }
+
+    /// Record synthesized concrete method `synth` for `(ext_mod, ext_fn, inst_ty)`.
+    pub(package) fn gen_fn_put(self: &mut Self, ext_mod: ModuleId, ext_fn: NodeId, inst_ty: TypeId, synth: DefId) {
+        let idx = self.gen_fn_map.len() as u32;
+        self.gen_fn_map.push(GenFnEntry { ext_mod: ext_mod, ext_fn: ext_fn, inst_ty: inst_ty, synth: synth });
+        let k = Package::gen_fn_key(ext_mod, ext_fn, inst_ty);
+        if !self.gen_fn_idx.contains_key(&k) {
+            self.gen_fn_idx.insert(k, idx);
+        }
+    }
+
+    /// Synthesized concrete method for `(ext_mod, ext_fn, inst_ty)`, or `NODE_NONE`.
+    @always_inline
+    pub(package) fn gen_fn_of(self: &Self, ext_mod: ModuleId, ext_fn: NodeId, inst_ty: TypeId) DefId {
+        if !self.has_gen_syntax {
+            return DefId { module: 0, node: NODE_NONE };
+        }
+        return self.gen_fn_of_slow(ext_mod, ext_fn, inst_ty);
+    }
+
+    fn gen_fn_of_slow(self: &Self, ext_mod: ModuleId, ext_fn: NodeId, inst_ty: TypeId) DefId {
+        if self.gen_fn_map.len() == 0 {
+            return DefId { module: 0, node: NODE_NONE };
+        }
+        let k = Package::gen_fn_key(ext_mod, ext_fn, inst_ty);
+        if let Some(i0) = self.gen_fn_idx.get(&k) {
+            let e = *self.gen_fn_map.at((*i0) as usize);
+            if e.ext_mod == ext_mod && e.ext_fn == ext_fn && e.inst_ty == inst_ty {
+                return e.synth;
+            }
+        }
+        for i in 0..self.gen_fn_map.len() {
+            let e = *self.gen_fn_map.at(i);
+            if e.ext_mod == ext_mod && e.ext_fn == ext_fn && e.inst_ty == inst_ty {
+                return e.synth;
+            }
+        }
+        return DefId { module: 0, node: NODE_NONE };
+    }
+
+    /// True when `(m, ext_node)` is an abstract `extend` block targeting a generative struct.
+    @always_inline
+    pub(package) fn is_gen_tmpl_ext(self: &Self, m: ModuleId, ext_node: NodeId) bool {
+        if !self.has_gen_syntax {
+            return false;
+        }
+        return self.is_gen_tmpl_ext_slow(m, ext_node);
+    }
+
+    fn is_gen_tmpl_ext_slow(self: &Self, m: ModuleId, ext_node: NodeId) bool {
+        if self.gen_tmpl_exts.len() != 0 && self.gen_tmpl_exts.contains(&(m as u64 << 32 | ext_node as u64)) {
+            return true;
+        }
+        if m as usize >= self.modules.len() || !self.modules[m as usize].has_ast {
+            return false;
+        }
+        let a = self.modules[m as usize].ast.get_ref();
+        if a.at_const(ext_node).kind != NodeKind::NODE_EXTEND {
+            return false;
+        }
+        let tgt = a.ext(ext_node).extend_def.target_type;
+        let td = a.resolution_def(tgt);
+        if td.node == NODE_NONE || td.module as usize >= self.modules.len() || !self.modules[td.module as usize].has_ast {
+            return false;
+        }
+        let ta = self.modules[td.module as usize].ast.get_ref();
+        return ta.at_const(td.node).kind == NodeKind::NODE_STRUCT && unsafe ta.ext(td.node).aggregate.is_generative;
+    }
+
+    /// True when `(m, node)` is a synthesized concrete struct or `extend` block from generative desugaring.
+    @always_inline
+    pub(package) fn is_gen_synth(self: &Self, m: ModuleId, node: NodeId) bool {
+        if !self.has_gen_syntax {
+            return false;
+        }
+        return self.is_gen_synth_slow(m, node);
+    }
+
+    fn is_gen_synth_slow(self: &Self, m: ModuleId, node: NodeId) bool {
+        return self.gen_synth_items.len() != 0 && self.gen_synth_items.contains(&(m as u64 << 32 | node as u64));
     }
 }

@@ -11223,6 +11223,12 @@ extend Lower {
     // keeps its meaning after they are popped; itself when it names no parameter or cannot ground.
     fn grounded(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId) (ModuleId, TypeId) {
         if Lower::ast(c, m).type_concrete(t) {
+            if Lower::p(c).has_gen_syntax {
+                let gm = Lower::p(c).gen_ty_of(t);
+                if gm != TYPE_NONE {
+                    return (m, gm);
+                }
+            }
             return (m, t);
         }
         let mut g = TYPE_NONE;

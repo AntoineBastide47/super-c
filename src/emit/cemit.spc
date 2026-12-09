@@ -1259,7 +1259,10 @@ extend CEmit {
             let items = unsafe (*da).at_const((*da).root).as_data.program.items;
             for i in 0..items.len {
                 let iid = unsafe (*da).list(items)[i as usize];
-                if unsafe (*da).at_const(iid).kind != NodeKind::NODE_EXTEND {
+                if unsafe (*da).at_const(iid).kind != NodeKind::NODE_EXTEND || self.p().is_gen_tmpl_ext(
+                    xm as ModuleId,
+                    iid,
+                ) {
                     continue;
                 }
                 let ed = unsafe (*da).ext(iid).extend_def;
@@ -13981,7 +13984,7 @@ extend CEmit {
         for i in 0..items.len {
             let iid = unsafe (*da).list(items)[i as usize];
             let itn = unsafe (*da).at_const(iid);
-            if itn.kind != NodeKind::NODE_EXTEND || unsafe (*da).ext(iid).extend_def.target_type == NODE_NONE || unsafe (*da).ext(
+            if itn.kind != NodeKind::NODE_EXTEND || self.p().is_gen_tmpl_ext(dm, iid) || unsafe (*da).ext(iid).extend_def.target_type == NODE_NONE || unsafe (*da).ext(
                 iid,
             ).extend_def.interface_type == NODE_NONE {
                 continue;
@@ -17159,6 +17162,89 @@ extend CEmit {
             }
             self.sput(csfx);
             return ok6;
+        }
+        // A call inside a monomorphized generic function targeting a generative struct's template
+        // extend method redirects to the concrete synthesized method for the grounded receiver.
+        if self.p().has_gen_syntax {
+            let cext = unsafe (*self.p().module_ast_const(callee.module)).container_of(callee.node);
+            if cext != NODE_NONE && self.p().is_gen_tmpl_ext(callee.module, cext) {
+                let mut gty = TYPE_NONE;
+                if self.self_first(callee) && recv_ty != TYPE_NONE {
+                    let mut r0 = recv_ty;
+                    let ba = self.p().module_ast_const(b.module);
+                    for _ in 0..4 {
+                        let ry = *unsafe (*ba).type_at(r0);
+                        if ry.kind == TypeKind::TYPE_REFERENCE || ry.kind == TypeKind::TYPE_POINTER {
+                            r0 = ry.as_data.elem;
+                        } else {
+                            break;
+                        }
+                    }
+                    let mut gr = TYPE_NONE;
+                    if self.mg.ground(b.module, r0, b.module, &mut gr) {
+                        gty = gr;
+                    }
+                }
+                if gty == TYPE_NONE && impl_ty != TYPE_NONE {
+                    let mut gr = TYPE_NONE;
+                    if self.mg.ground(b.module, impl_ty, b.module, &mut gr) {
+                        gty = gr;
+                    }
+                }
+                if gty == TYPE_NONE && dest_ty != TYPE_NONE {
+                    let mut gr = TYPE_NONE;
+                    if self.mg.ground(b.module, dest_ty, b.module, &mut gr) {
+                        gty = gr;
+                    }
+                }
+                if gty == TYPE_NONE && targs_len != 0 {
+                    let td = self.mg.ext_target(callee.module, cext);
+                    if td.node != NODE_NONE {
+                        let tda = self.p().module_ast_const(td.module);
+                        let ng = unsafe (*tda).ext(td.node).aggregate.generics.len;
+                        if ng != 0 && targs_len >= ng && ng <= 8 {
+                            let mut ga: [TypeId; 8] = [[0] = TYPE_NONE];
+                            let mut ok_g = true;
+                            for k9 in 0..ng {
+                                if !self.mg.ground(
+                                    b.module,
+                                    b.targ_pool[(targs_start + k9) as usize],
+                                    b.module,
+                                    &mut ga[k9 as usize],
+                                ) {
+                                    ok_g = false;
+                                    break;
+                                }
+                            }
+                            if ok_g {
+                                let da = self.p().module_ast_ptr(b.module);
+                                let raw_t = unsafe (*da).intern_instance(td.module, td.node, &ga[0], ng as u8);
+                                let gm = self.p().gen_ty_of(raw_t);
+                                gty = pick(gm != TYPE_NONE, gm, raw_t);
+                            }
+                        }
+                    }
+                }
+                if gty != TYPE_NONE {
+                    let sfn = self.p().gen_fn_of(callee.module, callee.node, gty);
+                    if sfn.node != NODE_NONE {
+                        let eg = unsafe (*self.p().module_ast_const(callee.module)).ext(cext).extend_def.generics.len;
+                        let drop_n = pick(eg < targs_len, eg, targs_len);
+                        return self.callee_sym_i(
+                            b,
+                            sfn,
+                            targs_start + drop_n,
+                            targs_len - drop_n,
+                            recv_ty,
+                            dest_ty,
+                            iface,
+                            impl_ty,
+                            sym,
+                            dst,
+                        );
+                    }
+                }
+            }
         }
         // A keyed extend's method (`ext_keyed`): the call's arguments are the extend's, then the
         // method's own, and spell the instance as a generic function's do.

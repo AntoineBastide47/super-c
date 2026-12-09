@@ -1141,7 +1141,14 @@ extend Mangler {
         let da = self.p().module_ast_ptr(dm);
         let y = *unsafe (*pa).type_at(t);
         if unsafe (*pa).type_concrete(t) {
-            *out = unsafe (*da).reintern(unsafe &*pa, t);
+            let mut r0 = unsafe (*da).reintern(unsafe &*pa, t);
+            if self.p().has_gen_syntax {
+                let gm0 = self.p().gen_ty_of(r0);
+                if gm0 != TYPE_NONE {
+                    r0 = gm0;
+                }
+            }
+            *out = r0;
             return true;
         }
         if y.has_pat() {
@@ -1253,7 +1260,13 @@ extend Mangler {
             } else if y.kind == TypeKind::TYPE_DYN {
                 unsafe (*da).intern_dyn(it.module, it.decl, &it.args[0], it.n, y.qualifier)
             } else {
-                unsafe (*da).intern_instance(it.module, it.decl, &it.args[0], it.n)
+                let r0 = unsafe (*da).intern_instance(it.module, it.decl, &it.args[0], it.n);
+                if self.p().has_gen_syntax {
+                    let gm0 = self.p().gen_ty_of(r0);
+                    pick(gm0 != TYPE_NONE, gm0, r0)
+                } else {
+                    r0
+                }
             };
             return true;
         }

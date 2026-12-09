@@ -5718,6 +5718,9 @@ extend Owner {
         if !is_enum && unsafe self.ast_of(om).ext(od).aggregate.is_union {
             return false;
         }
+        if !is_enum && unsafe self.ast_of(om).ext(od).aggregate.is_generative {
+            return true;
+        }
         let base = self.tys.len();
         self.push_member_types(om, od);
         let mut r = false;

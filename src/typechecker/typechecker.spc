@@ -444,6 +444,59 @@ struct PendStep {
     pub(package) s: ConstStep,
 }
 
+// Active `inline for f in Reflect::fields_of::<T>()` binder during generative struct expansion.
+pub(package) struct GenBinder {
+    pub(package) module: ModuleId,
+    pub(package) for_node: NodeId,
+    pub(package) name: String,
+    pub(package) ty: TypeId,
+    pub(package) vis: u8,
+    pub(package) owner_mod: ModuleId,
+    pub(package) src_node: NodeId,
+    pub(package) index: u32,
+}
+
+// One expanded concrete field of a concrete generative struct instance.
+pub(package) struct GenFieldInfo {
+    pub(package) name: String,
+    pub(package) ty: TypeId,
+    pub(package) vis: u8,
+    pub(package) tmpl_mod: ModuleId,
+    pub(package) tmpl_vis: u8,
+    pub(package) src_mod: ModuleId,
+    pub(package) src_vis: u8,
+    pub(package) tmpl_node: NodeId,
+    pub(package) src_node: NodeId,
+    pub(package) src_ty: TypeId,
+    pub(package) for_node: NodeId,
+    pub(package) index: u32,
+}
+
+pub(package) struct GenStructInfo {
+    pub(package) ok: bool,
+    pub(package) fields: Vector<GenFieldInfo>,
+}
+
+// Compile-time value for generative struct `if` guards (`NODE_FIELD_IF`).
+pub(package) struct GenVal {
+    pub(package) kind: u8, // 0 = err, 1 = bool, 2 = int, 3 = str
+    pub(package) b: bool,
+    pub(package) i: i64,
+    pub(package) s: String,
+}
+
+extend GenVal {
+    fn bv(v: bool) GenVal {
+        return GenVal { kind: 1, b: v, i: 0, s: String::new() };
+    }
+    fn iv(v: i64) GenVal {
+        return GenVal { kind: 2, b: false, i: v, s: String::new() };
+    }
+    const fn sv(v: String) GenVal {
+        return GenVal { kind: 3, b: false, i: 0, s: v };
+    }
+}
+
 /// The per-module checker. Also the state substrate for the borrowck pass, which extends TypeChecker
 /// and re-walks function bodies after check() (Ast.call_info bridges the two).
 /// Hot typechecking state, memo maps, and prelude lookup hits are packed contiguously at the start;
@@ -762,6 +815,17 @@ pub(package) struct TypeChecker<'a> {
     // Presence bitset mirroring moved[0..nmoved] (bit index = decl NodeId), so is_moved is
     // O(1) per identifier. Kept in sync at every moved[] mutation site.
     pub(package) moved_bits: Vector<u64>,
+    // On-demand generative struct field expansion (module-local, zero locking during parallel check).
+    has_gen_syntax: bool,
+    pub(package) gen_cache: Map<TypeId, u32>,
+    pub(package) gen_infos: Vector<GenStructInfo>,
+    gen_busy: Vector<TypeId>,
+    gen_cycle: bool,
+    pub(package) gen_binders: Vector<GenBinder>,
+    // 0xFFFF normally; template's declaring module while checking a synthesized generative method.
+    pub(package) gen_origin_mod: ModuleId,
+    // True while checking an `extend` targeting a generative struct (signatures checked, bodies deferred).
+    in_gen_extend: bool,
     // Large inline borrowck and loop stacks kept at the end of `TypeChecker` (>11 KB combined).
     pub(package) nmoved: u32,
     pub(package) nlate: u32,
@@ -1620,6 +1684,8 @@ extend<'a> TypeChecker<'a> {
             ph_result: ph_lookup(package, "Result"),
             ph_uint: ph_lookup(package, "UInt"),
             ph_int: ph_lookup(package, "Int"),
+            has_gen_syntax: unsafe (&*package).has_gen_syntax,
+            gen_origin_mod: 0xFFFF,
         };
         t.icx.sv.ast = ast;
         for i in 0..unsafe (&*package).modules.len() {
@@ -10881,6 +10947,9 @@ extend<'a> TypeChecker<'a> {
     /// module goes through resolve_type's per-node cache, foreign modules through the memoized
     /// Context-free lowering.
     pub(package) fn lower_type_in(self: &mut Self, m: ModuleId, id: NodeId) TypeId {
+        if self.has_gen_syntax && self.gen_binders.len() != 0 {
+            return self.lower_foreign_type(m, id);
+        }
         if m == self.cur_module() {
             return self.resolve_type(id);
         }
@@ -11561,6 +11630,14 @@ extend<'a> TypeChecker<'a> {
     fn lower_foreign_type(self: &mut Self, m: ModuleId, id: NodeId) TypeId {
         let a = self.mod_ast(m);
         let nk = unsafe (*a).at_const(id).kind;
+        if nk == NodeKind::NODE_FIELD_TYPE {
+            let b = unsafe (*a).at_const(id).as_data.single.value;
+            let bt = self.tc_gen_binder_ty(m, b);
+            return pick(bt != TYPE_NONE, bt, TYPE_ERROR);
+        }
+        if nk == NodeKind::NODE_BOOL_TYPE {
+            return Ast::builtin(BuiltinType::BT_BOOL);
+        }
         if nk == NodeKind::NODE_TYPE_PATH {
             let d = unsafe (*a).resolution_def(id);
             let args = unsafe (*a).at_const(id).as_data.type_path.args;
@@ -11919,6 +11996,20 @@ extend<'a> TypeChecker<'a> {
             },
             NODE_BOOL_TYPE => {
                 result = Ast::builtin(BuiltinType::BT_BOOL);
+            },
+            NODE_FIELD_TYPE => {
+                let b = unsafe (*a).at_const(id).as_data.single.value;
+                let bt = self.tc_gen_binder_ty(self.cur_module(), b);
+                if bt != TYPE_NONE {
+                    result = bt;
+                } else {
+                    self.errors.emit_span(
+                        dc::FIELD_BINDER_ONLY_USED_THROUGH_NAME,
+                        unsafe (*a).at_const(id).span,
+                        format("'.type' is only valid inside a struct 'inline for'"),
+                    );
+                    result = TYPE_ERROR;
+                }
             },
             NODE_DYN_TYPE => {
                 let q = unsafe (*a).at_const(id).as_data.indirect_type.qualifier;
@@ -15761,10 +15852,11 @@ extend<'a> TypeChecker<'a> {
         return span_is(self.mod_src(d.module), nm, "Reflect");
     }
 
-    // Returns the reflection intrinsic kind for `c` (0 = none, 1 = type_info, 2 = zeroed,
-    // 3 = fields, 4 = variants, 5 = payloads) and sets `*bare` (true for legacy bare name).
-    fn tc_reflect_callee(self: &Self, a: *const Ast, c: NodeId, bare: &mut bool) u8 {
+    // Returns the reflection intrinsic kind for `c` in module `m` (0 = none, 1 = type_info,
+    // 2 = zeroed, 3 = fields, 4 = variants, 5 = payloads, 6 = fields_of) and sets `*bare`.
+    fn tc_reflect_callee_in(self: &Self, m: ModuleId, c: NodeId, bare: &mut bool) u8 {
         *bare = false;
+        let a = self.mod_ast(m);
         let nd = unsafe (*a).at_const(c);
         let mut sp = Span { start: 0, end: 0 };
         let mut is_bare = false;
@@ -15786,7 +15878,7 @@ extend<'a> TypeChecker<'a> {
         } else {
             return 0;
         }
-        let s = self.source.slice(sp.start as usize, sp.end as usize);
+        let s = self.mod_src(m).slice(sp.start as usize, sp.end as usize);
         let k: u8 = if s == "type_info" {
             1
         } else if s == "zeroed" {
@@ -15797,6 +15889,8 @@ extend<'a> TypeChecker<'a> {
             4
         } else if s == "payloads" {
             5
+        } else if s == "fields_of" {
+            6
         } else {
             0
         };
@@ -15804,6 +15898,12 @@ extend<'a> TypeChecker<'a> {
             *bare = is_bare;
         }
         return k;
+    }
+
+    // Returns the reflection intrinsic kind for `c` (0 = none, 1 = type_info, 2 = zeroed,
+    // 3 = fields, 4 = variants, 5 = payloads, 6 = fields_of) and sets `*bare` (true for legacy bare name).
+    fn tc_reflect_callee(self: &Self, a: *const Ast, c: NodeId, bare: &mut bool) u8 {
+        return self.tc_reflect_callee_in(unsafe (*a).module, c, bare);
     }
 
     // Reject bare reflection intrinsic names outside `std/`, `ffi/`, and `std_internals` packages
@@ -15817,6 +15917,1229 @@ extend<'a> TypeChecker<'a> {
         }
         self.errors.emit_span(dc::CANNOT_FIND, sp, format("use 'Reflect::{}' instead of bare '{}'", name, name));
         return false;
+    }
+
+    // Generative struct reflection (`struct S<T> { inline for f in Reflect::fields_of::<T>() { ... } }`).
+    @always_inline
+    pub(package) fn tc_is_gen_struct(self: &Self, m: ModuleId, d: NodeId) bool {
+        if !self.has_gen_syntax || d == NODE_NONE {
+            return false;
+        }
+        return self.tc_is_gen_struct_slow(m, d);
+    }
+
+    fn tc_is_gen_struct_slow(self: &Self, m: ModuleId, d: NodeId) bool {
+        let a = self.mod_ast(m);
+        return unsafe (*a).at_const(d).kind == NodeKind::NODE_STRUCT && unsafe (*a).ext(d).aggregate.is_generative;
+    }
+
+    // Index in `self.gen_binders` matching identifier `ident` in module `m`, or -1.
+    @always_inline
+    fn tc_gen_binder_idx(self: &Self, m: ModuleId, ident: NodeId) i32 {
+        if self.gen_binders.len() == 0 || ident == NODE_NONE {
+            return -1;
+        }
+        return self.tc_gen_binder_idx_slow(m, ident);
+    }
+
+    fn tc_gen_binder_idx_slow(self: &Self, m: ModuleId, ident: NodeId) i32 {
+        let a = self.mod_ast(m);
+        let d = unsafe (*a).resolution_def(ident);
+        let mut i = self.gen_binders.len();
+        while i > 0 {
+            i -= 1;
+            let b = self.gen_binders.at(i);
+            if d.node != NODE_NONE && b.module == d.module && b.for_node == d.node {
+                return i as i32;
+            }
+        }
+        return -1;
+    }
+
+    fn tc_gen_binder_ty(self: &Self, m: ModuleId, ident: NodeId) TypeId {
+        let idx = self.tc_gen_binder_idx(m, ident);
+        if idx < 0 {
+            return TYPE_NONE;
+        }
+        return self.gen_binders.at(idx as usize).ty;
+    }
+
+    // Size or alignment of concrete `ty` for compile-time `f.size` / `sizeof(f.type)` guards.
+    fn tc_gen_type_size(self: &mut Self, ty: TypeId, is_align: bool) i64 {
+        if ty == TYPE_NONE || ty == TYPE_ERROR {
+            return -1;
+        }
+        let mut lsv = lay::Svc::new(self.package);
+        let lo = lsv.layout(self.cur_module(), ty);
+        lsv.free();
+        if lo.ok {
+            return pick(is_align, lo.align as i64, lo.size as i64);
+        }
+        let y = *self.type_at(ty);
+        if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
+            return pick(self.tc_ptr32(), 4i64, 8i64);
+        }
+        if y.kind == TypeKind::TYPE_SLICE {
+            let p = pick(self.tc_ptr32(), 4i64, 8i64);
+            return pick(is_align, p, p * 2);
+        }
+        if y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() {
+            let es = self.tc_gen_type_size(y.as_data.arr.elem, false);
+            let ea = self.tc_gen_type_size(y.as_data.arr.elem, true);
+            if es >= 0 && ea >= 1 {
+                return pick(is_align, ea, es * y.as_data.arr.len as i64);
+            }
+        }
+        return -1;
+    }
+
+    // Parse `Reflect::fields_of::<T>()` (or bare `fields_of::<T>()` in std/ffi) in module `m`;
+    // returns the single type argument node `T`, or NODE_NONE on error.
+    fn tc_gen_fields_of_targ(self: &mut Self, m: ModuleId, iter: NodeId, emit: bool, at: tok::Span) NodeId {
+        let a = self.mod_ast(m);
+        if iter == NODE_NONE || unsafe (*a).at_const(iter).kind != NodeKind::NODE_CALL {
+            if emit {
+                self.errors.emit_span(
+                    dc::FIELDS_V_VARIANTS_E_ONLY_VALID,
+                    at,
+                    format("struct 'inline for' iterable must be 'Reflect::fields_of::<T>()'"),
+                );
+            }
+            return NODE_NONE;
+        }
+        let cd = unsafe (*a).at_const(iter).as_data.call;
+        let callee = cd.callee;
+        let mut rbare = false;
+        let mut rkind: u8 = 0;
+        let mut targs = NodeList { start: 0, len: 0 };
+        let mut has_targs = false;
+        if unsafe (*a).at_const(callee).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
+            let spx = unsafe (*a).at_const(callee).as_data.specialization;
+            rkind = self.tc_reflect_callee_in(m, spx.expression, &mut rbare);
+            targs = spx.types;
+            has_targs = true;
+        } else {
+            rkind = self.tc_reflect_callee_in(m, callee, &mut rbare);
+        }
+        if rkind != 6 {
+            if emit {
+                self.errors.emit_span(
+                    dc::FIELDS_V_VARIANTS_E_ONLY_VALID,
+                    at,
+                    format("struct 'inline for' iterable must be 'Reflect::fields_of::<T>()'"),
+                );
+            }
+            return NODE_NONE;
+        }
+        if rbare && emit && m == self.cur_module() {
+            if !self.tc_check_reflect_bare("fields_of", at) {
+                return NODE_NONE;
+            }
+        }
+        if !has_targs || targs.len != 1 || cd.args.len != 0 {
+            if emit {
+                self.errors.emit_span(
+                    dc::TAKES_EXACTLY_ONE_TYPE_ARGUMENT,
+                    at,
+                    format("Reflect::fields_of takes exactly one type argument and no values"),
+                );
+            }
+            return NODE_NONE;
+        }
+        return unsafe (*a).list(targs)[0];
+    }
+
+    // Collect the concrete fields of `src_ty` (regular struct, tuple struct, TupleN, or concrete
+    // generative struct) into `out`.
+    pub(package) fn tc_gen_src_fields(
+        self: &mut Self,
+        src_ty: TypeId,
+        at: tok::Span,
+        emit: bool,
+        out: &mut Vector<GenBinder>,
+    ) bool {
+        if src_ty == TYPE_NONE || src_ty == TYPE_ERROR {
+            return false;
+        }
+        let mut st = self.strip(src_ty);
+        let mapped = unsafe (&*self.package).gen_ty_of(st);
+        if mapped != TYPE_NONE {
+            st = mapped;
+        }
+        let mut sm: ModuleId = 0;
+        let mut sd = NODE_NONE;
+        let mut sgp = Defs8 {};
+        let mut sga = Tys8 {};
+        let mut sgn: i32 = 0;
+        if !self.aggregate_of(st, &mut sm, &mut sd, &mut sgp, &mut sga, &mut sgn) {
+            if emit {
+                let ts = self.type_str(st);
+                self.errors.emit_span(
+                    dc::FIELDS_ITERATES_STRUCT_TUPLE_UNION_TYPE,
+                    at,
+                    format("Reflect::fields_of requires a struct or tuple type; '{}' is not a struct", ts.as_str()),
+                );
+            }
+            return false;
+        }
+        let sa = self.mod_ast(sm);
+        if unsafe (*sa).at_const(sd).kind != NodeKind::NODE_STRUCT || unsafe (*sa).ext(sd).aggregate.is_union {
+            if emit {
+                let ts = self.type_str(st);
+                self.errors.emit_span(
+                    dc::FIELDS_ITERATES_STRUCT_TUPLE_UNION_TYPE,
+                    at,
+                    format("Reflect::fields_of requires a struct or tuple type; '{}' is not a struct", ts.as_str()),
+                );
+            }
+            return false;
+        }
+        if unsafe (*sa).ext(sd).aggregate.is_generative {
+            let gi = self.tc_gen_expand(st, at, emit);
+            if gi < 0 || !self.gen_infos[gi as usize].ok {
+                return false;
+            }
+            let nf = self.gen_infos[gi as usize].fields.len();
+            for i in 0..nf {
+                let gf = self.gen_infos[gi as usize].fields.at(i);
+                out.push(
+                    GenBinder {
+                        module: 0,
+                        for_node: NODE_NONE,
+                        name: gf.name.clone(),
+                        ty: gf.ty,
+                        vis: gf.vis,
+                        owner_mod: pick(gf.src_vis <= gf.tmpl_vis, gf.src_mod, gf.tmpl_mod),
+                        src_node: gf.src_node,
+                        index: i as u32,
+                    },
+                );
+            }
+            return true;
+        }
+        let is_tuple = unsafe (*sa).ext(sd).aggregate.is_tuple;
+        let ms = unsafe (*sa).ext(sd).aggregate.members;
+        let mut idx: u32 = 0;
+        for i in 0..ms.len {
+            let mid = unsafe (*sa).list(ms)[i as usize];
+            let mn = *unsafe (*sa).at_const(mid);
+            if is_tuple {
+                let ft = self.subst_type(self.lower_type_in(sm, mid), &sgp[0], &sga[0], sgn);
+                out.push(
+                    GenBinder {
+                        module: 0,
+                        for_node: NODE_NONE,
+                        name: format("_{}", idx),
+                        ty: ft,
+                        vis: VIS_PUB,
+                        owner_mod: sm,
+                        src_node: NODE_NONE,
+                        index: idx,
+                    },
+                );
+                idx += 1;
+            } else if mn.kind == NodeKind::NODE_FIELD {
+                let nsp = unsafe (*sa).at_const(mn.as_data.field.name).as_data.name.text;
+                let nm = self.mod_src(sm).slice(nsp.start as usize, nsp.end as usize);
+                let ft = self.subst_type(self.decl_type_in(sm, mid), &sgp[0], &sga[0], sgn);
+                out.push(
+                    GenBinder {
+                        module: 0,
+                        for_node: NODE_NONE,
+                        name: String::from(nm),
+                        ty: ft,
+                        vis: mn.as_data.field.vis,
+                        owner_mod: sm,
+                        src_node: mid,
+                        index: idx,
+                    },
+                );
+                idx += 1;
+            }
+        }
+        return true;
+    }
+
+    const fn tc_gen_meta_lookup(self: &Self, dm: ModuleId, node: NodeId, key: str, out_ma: &mut MetaAttr) bool {
+        if node == NODE_NONE {
+            return false;
+        }
+        let da = self.mod_ast(dm);
+        let dsrc = self.mod_src(dm);
+        for i in 0..unsafe (*da).metas.len() {
+            let m2 = *unsafe (*da).metas.at(i);
+            if m2.owner == node && dsrc.slice(m2.key.start as usize, m2.key.end as usize) == key {
+                *out_ma = m2;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Evaluate a compile-time guard expression in module `om` against active `gen_binders` and `(gp, ga)`.
+    pub(package) fn tc_gen_eval(
+        self: &mut Self,
+        om: ModuleId,
+        id: NodeId,
+        gp: *const DefId,
+        ga: *const TypeId,
+        gn: i32,
+        at: tok::Span,
+        emit: bool,
+    ) GenVal {
+        let err = GenVal { kind: 0, b: false, i: 0, s: String::new() };
+        if id == NODE_NONE {
+            return err;
+        }
+        let a = self.mod_ast(om);
+        let nd = *unsafe (*a).at_const(id);
+        let src = self.mod_src(om);
+        switch nd.kind {
+            NODE_LITERAL => {
+                let tt = unsafe nd.as_data.literal.token_type;
+                if tt == TokenType::True || tt == TokenType::False {
+                    return GenVal::bv(tt == TokenType::True);
+                }
+                if tt == TokenType::IntegerLiteral {
+                    let mut mag: u64 = 0;
+                    if self.lit_mag_in(om, id, &mut mag) {
+                        return GenVal::iv(mag as i64);
+                    }
+                    return err;
+                }
+                if tt == TokenType::StringLiteral || tt == TokenType::RawStringLiteral {
+                    let sp = nd.span;
+                    let s = if sp.end >= sp.start + 2 {
+                        String::from(src.slice((sp.start + 1) as usize, (sp.end - 1) as usize))
+                    } else {
+                        String::new()
+                    };
+                    return GenVal::sv(s);
+                }
+                return err;
+            },
+            NODE_IDENTIFIER => {
+                let d = unsafe (*a).resolution_def(id);
+                if d.node != NODE_NONE {
+                    for k in 0..gn {
+                        let p = unsafe gp[k as usize];
+                        if p.module == d.module && p.node == d.node {
+                            let y = *self.type_at(unsafe ga[k as usize]);
+                            if y.kind == TypeKind::TYPE_CONST {
+                                return GenVal::iv(y.as_data.value);
+                            }
+                        }
+                    }
+                }
+                return err;
+            },
+            NODE_UNARY => {
+                let u = unsafe nd.as_data.unary;
+                let v = self.tc_gen_eval(om, u.operand, gp, ga, gn, at, emit);
+                if u.op == TokenType::Bang && v.kind == 1 {
+                    return GenVal::bv(!v.b);
+                }
+                if u.op == TokenType::Minus && v.kind == 2 {
+                    return GenVal::iv(-v.i);
+                }
+                return err;
+            },
+            NODE_BINARY => {
+                let b = unsafe nd.as_data.binary;
+                let l = self.tc_gen_eval(om, b.left, gp, ga, gn, at, emit);
+                if l.kind == 0 {
+                    return err;
+                }
+                if b.op == TokenType::AmpersandAmpersand && l.kind == 1 {
+                    return if !l.b {
+                        GenVal::bv(false)
+                    } else {
+                        self.tc_gen_eval(om, b.right, gp, ga, gn, at, emit)
+                    };
+                }
+                if b.op == TokenType::PipePipe && l.kind == 1 {
+                    return if l.b {
+                        GenVal::bv(true)
+                    } else {
+                        self.tc_gen_eval(om, b.right, gp, ga, gn, at, emit)
+                    };
+                }
+                let r = self.tc_gen_eval(om, b.right, gp, ga, gn, at, emit);
+                if r.kind == 0 || l.kind != r.kind {
+                    return err;
+                }
+                if b.op == TokenType::EqualEqual || b.op == TokenType::BangEqual {
+                    let eq = if l.kind == 1 {
+                        l.b == r.b
+                    } else if l.kind == 2 {
+                        l.i == r.i
+                    } else {
+                        l.s.as_str() == r.s.as_str()
+                    };
+                    return GenVal::bv(pick(b.op == TokenType::EqualEqual, eq, !eq));
+                }
+                if l.kind == 2 {
+                    switch b.op {
+                        LessThan => {
+                            return GenVal::bv(l.i < r.i);
+                        },
+                        LessThanEqual => {
+                            return GenVal::bv(l.i <= r.i);
+                        },
+                        GreaterThan => {
+                            return GenVal::bv(l.i > r.i);
+                        },
+                        GreaterThanEqual => {
+                            return GenVal::bv(l.i >= r.i);
+                        },
+                        Plus => {
+                            return GenVal::iv(l.i + r.i);
+                        },
+                        Minus => {
+                            return GenVal::iv(l.i - r.i);
+                        },
+                        Star => {
+                            return GenVal::iv(l.i * r.i);
+                        },
+                        Slash => {
+                            if r.i != 0 {
+                                return GenVal::iv(l.i / r.i);
+                            }
+                        },
+                        Percent => {
+                            if r.i != 0 {
+                                return GenVal::iv(l.i % r.i);
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                return err;
+            },
+            NODE_MEMBER => {
+                let md = unsafe nd.as_data.member;
+                if md.path {
+                    return err;
+                }
+                let bi = self.tc_gen_binder_idx(om, md.object);
+                if bi < 0 {
+                    return err;
+                }
+                let msp = unsafe (*a).at_const(md.member).as_data.name.text;
+                let mname = src.slice(msp.start as usize, msp.end as usize);
+                if mname == "name" {
+                    return GenVal::sv(self.gen_binders.at(bi as usize).name.clone());
+                }
+                if mname == "index" {
+                    return GenVal::iv(self.gen_binders.at(bi as usize).index);
+                }
+                if mname == "is_pub" {
+                    return GenVal::bv(self.gen_binders.at(bi as usize).vis == VIS_PUB);
+                }
+                if mname == "size" {
+                    let sz = self.tc_gen_type_size(self.gen_binders.at(bi as usize).ty, false);
+                    if sz >= 0 {
+                        return GenVal::iv(sz);
+                    }
+                }
+                return err;
+            },
+            NODE_CALL => {
+                let cd = nd.as_data.call;
+                let cn = *unsafe (*a).at_const(cd.callee);
+                if cn.kind != NodeKind::NODE_MEMBER || unsafe cn.as_data.member.path || cd.args.len != 1 {
+                    return err;
+                }
+                let bi = self.tc_gen_binder_idx(om, cn.as_data.member.object);
+                if bi < 0 {
+                    return err;
+                }
+                let msp = unsafe (*a).at_const(cn.as_data.member.member).as_data.name.text;
+                let mname = src.slice(msp.start as usize, msp.end as usize);
+                let a0 = unsafe (*a).list(cd.args)[0];
+                let a0n = *unsafe (*a).at_const(a0);
+                if a0n.kind != NodeKind::NODE_LITERAL || a0n.span.end < a0n.span.start + 2 {
+                    return err;
+                }
+                let key = src.slice((a0n.span.start + 1) as usize, (a0n.span.end - 1) as usize);
+                let bm = self.gen_binders.at(bi as usize).owner_mod;
+                let bn = self.gen_binders.at(bi as usize).src_node;
+                let mut ma = MetaAttr {
+                    owner: NODE_NONE,
+                    vkind: 0,
+                    ival: 0,
+                    key: tok::Span::empty(),
+                    vspan: tok::Span::empty(),
+                };
+                let found = self.tc_gen_meta_lookup(bm, bn, key, &mut ma);
+                if mname == "has_meta" {
+                    return GenVal::bv(found);
+                }
+                if mname == "meta_bool" {
+                    return GenVal::bv(found && ma.vkind == 0 && ma.ival != 0);
+                }
+                if mname == "meta_int" {
+                    return GenVal::iv(pick(found && ma.vkind == 1, ma.ival, 0i64));
+                }
+                if mname == "meta_str" {
+                    let sv = if found && ma.vkind == 2 {
+                        let bsrc = self.mod_src(bm);
+                        String::from(bsrc.slice(ma.vspan.start as usize, ma.vspan.end as usize))
+                    } else {
+                        String::new()
+                    };
+                    return GenVal::sv(sv);
+                }
+                return err;
+            },
+            NODE_SIZEOF | NODE_ALIGNOF => {
+                let tn = nd.as_data.single.value;
+                self.st_nocache += 1;
+                let raw = self.lower_foreign_type(om, tn);
+                self.st_nocache -= 1;
+                let ty = self.subst_type(raw, gp, ga, gn);
+                let sz = self.tc_gen_type_size(ty, nd.kind == NodeKind::NODE_ALIGNOF);
+                if sz >= 0 {
+                    return GenVal::iv(sz);
+                }
+                return err;
+            },
+            _ => {
+                return err;
+            },
+        }
+    }
+
+    fn tc_gen_eval_bool(
+        self: &mut Self,
+        om: ModuleId,
+        cond: NodeId,
+        gp: *const DefId,
+        ga: *const TypeId,
+        gn: i32,
+        at: tok::Span,
+        emit: bool,
+        ok: &mut bool,
+    ) bool {
+        let v = self.tc_gen_eval(om, cond, gp, ga, gn, at, emit);
+        if v.kind != 1 {
+            if emit {
+                self.errors.emit_span(
+                    dc::FIELDS_V_VARIANTS_E_ONLY_VALID,
+                    at,
+                    format("'if' condition inside struct 'inline for' must be a compile-time bool over field metadata"),
+                );
+            }
+            *ok = false;
+            return false;
+        }
+        return v.b;
+    }
+
+    fn tc_gen_expand_if(
+        self: &mut Self,
+        om: ModuleId,
+        id: NodeId,
+        gp: *const DefId,
+        ga: *const TypeId,
+        gn: i32,
+        at: tok::Span,
+        emit: bool,
+        out: &mut Vector<GenFieldInfo>,
+        ok: &mut bool,
+    ) {
+        let ifs = unsafe (*self.mod_ast(om)).at_const(id).as_data.if_stmt;
+        if self.tc_gen_eval_bool(om, ifs.condition, gp, ga, gn, at, emit, ok) {
+            if ifs.then_branch != NODE_NONE {
+                let stmts = unsafe (*self.mod_ast(om)).at_const(ifs.then_branch).as_data.block.statements;
+                self.tc_gen_expand_list(om, stmts, gp, ga, gn, at, emit, out, ok);
+            }
+        } else if ifs.else_branch != NODE_NONE {
+            if unsafe (*self.mod_ast(om)).at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
+                self.tc_gen_expand_if(om, ifs.else_branch, gp, ga, gn, at, emit, out, ok);
+            } else {
+                let stmts = unsafe (*self.mod_ast(om)).at_const(ifs.else_branch).as_data.block.statements;
+                self.tc_gen_expand_list(om, stmts, gp, ga, gn, at, emit, out, ok);
+            }
+        }
+    }
+
+    fn tc_gen_expand_list(
+        self: &mut Self,
+        om: ModuleId,
+        list: NodeList,
+        gp: *const DefId,
+        ga: *const TypeId,
+        gn: i32,
+        at: tok::Span,
+        emit: bool,
+        out: &mut Vector<GenFieldInfo>,
+        ok: &mut bool,
+    ) {
+        for i in 0..list.len {
+            let mid = unsafe (*self.mod_ast(om)).list(list)[i as usize];
+            let mn = *unsafe (*self.mod_ast(om)).at_const(mid);
+            if mn.kind == NodeKind::NODE_FIELD {
+                let fld = mn.as_data.field;
+                let mut fname = String::new();
+                let mut src_mod = om;
+                let mut src_vis = VIS_PUB;
+                let mut src_node = NODE_NONE;
+                let mut src_ty = TYPE_NONE;
+                let mut for_node = NODE_NONE;
+                if unsafe (*self.mod_ast(om)).at_const(fld.name).kind == NodeKind::NODE_FIELD_NAME {
+                    let b = unsafe (*self.mod_ast(om)).at_const(fld.name).as_data.single.value;
+                    let bi = self.tc_gen_binder_idx(om, b);
+                    if bi < 0 {
+                        if emit {
+                            self.errors.emit_span(
+                                dc::FIELD_BINDER_ONLY_USED_THROUGH_NAME,
+                                at,
+                                format("'.name' is only valid inside a struct 'inline for'"),
+                            );
+                        }
+                        *ok = false;
+                        continue;
+                    }
+                    let gb = self.gen_binders.at(bi as usize);
+                    fname = gb.name.clone();
+                    src_mod = gb.owner_mod;
+                    src_vis = gb.vis;
+                    src_node = gb.src_node;
+                    src_ty = gb.ty;
+                    for_node = gb.for_node;
+                } else {
+                    let nsp = unsafe (*self.mod_ast(om)).at_const(fld.name).as_data.name.text;
+                    fname = String::from(self.mod_src(om).slice(nsp.start as usize, nsp.end as usize));
+                    if self.gen_binders.len() != 0 {
+                        let gb = self.gen_binders.at(self.gen_binders.len() - 1);
+                        src_ty = gb.ty;
+                        for_node = gb.for_node;
+                    }
+                }
+                self.st_nocache += 1;
+                let raw_ty = self.lower_foreign_type(om, fld.ty);
+                self.st_nocache -= 1;
+                let fty = self.subst_type(raw_ty, gp, ga, gn);
+                let mut dup = false;
+                for k in 0..out.len() {
+                    if out.at(k).name.as_str() == fname.as_str() {
+                        dup = true;
+                        break;
+                    }
+                }
+                if dup {
+                    if emit {
+                        self.errors.emit_span(
+                            dc::DUPLICATE_DEFINITION,
+                            at,
+                            format("duplicate field '{}' in generative struct expansion", fname.as_str()),
+                        );
+                    }
+                    *ok = false;
+                    continue;
+                }
+                if emit && fty != TYPE_NONE && fty != TYPE_ERROR && self.tc_attr(om, mid, AttrKind::ATTR_OWNED) != null && self.type_at(
+                    fty,
+                ).kind != TypeKind::TYPE_POINTER {
+                    self.errors.emit_span(
+                        dc::OWNED_APPLIES_RAW_POINTER_FIELD,
+                        at,
+                        format("'@owned' applies to a raw pointer field ('*mut T' or '*const T')"),
+                    );
+                }
+                let eff_vis = pick(fld.vis < src_vis, fld.vis, src_vis);
+                out.push(
+                    GenFieldInfo {
+                        name: fname,
+                        ty: fty,
+                        vis: eff_vis,
+                        tmpl_mod: om,
+                        tmpl_vis: fld.vis,
+                        src_mod: src_mod,
+                        src_vis: src_vis,
+                        tmpl_node: mid,
+                        src_node: src_node,
+                        src_ty: src_ty,
+                        for_node: for_node,
+                        index: 0,
+                    },
+                );
+            } else if mn.kind == NodeKind::NODE_FIELD_FOR {
+                let fd = unsafe (*self.mod_ast(om)).ext(mid).for_stmt;
+                let targ = self.tc_gen_fields_of_targ(om, fd.iterable, emit, at);
+                if targ == NODE_NONE {
+                    *ok = false;
+                    continue;
+                }
+                self.st_nocache += 1;
+                let raw_src = self.lower_foreign_type(om, targ);
+                self.st_nocache -= 1;
+                let src_ty = self.subst_type(raw_src, gp, ga, gn);
+                let mut sfields = Vector::<GenBinder>::new();
+                if !self.tc_gen_src_fields(src_ty, at, emit, &mut sfields) {
+                    *ok = false;
+                    continue;
+                }
+                for j in 0..sfields.len() {
+                    let sf = sfields.at(j);
+                    self.gen_binders.push(
+                        GenBinder {
+                            module: om,
+                            for_node: mid,
+                            name: sf.name.clone(),
+                            ty: sf.ty,
+                            vis: sf.vis,
+                            owner_mod: sf.owner_mod,
+                            src_node: sf.src_node,
+                            index: sf.index,
+                        },
+                    );
+                    if fd.body != NODE_NONE {
+                        let stmts = unsafe (*self.mod_ast(om)).at_const(fd.body).as_data.block.statements;
+                        self.tc_gen_expand_list(om, stmts, gp, ga, gn, at, emit, out, ok);
+                    }
+                    let _ = self.gen_binders.pop();
+                }
+            } else if mn.kind == NodeKind::NODE_FIELD_IF {
+                self.tc_gen_expand_if(om, mid, gp, ga, gn, at, emit, out, ok);
+            }
+        }
+    }
+
+    // Expand a concrete generative struct (either `TYPE_INSTANCE` or non-generic `TYPE_STRUCT`)
+    // into its concrete `GenFieldInfo` list, cached locally on this `TypeChecker`.
+    // Returns index into `self.gen_infos`, or -1 if `ty` is not concrete / not generative.
+    pub(package) fn tc_gen_expand(self: &mut Self, ty: TypeId, at: tok::Span, emit: bool) i32 {
+        if ty == TYPE_NONE || ty == TYPE_ERROR {
+            return -1;
+        }
+        let base = self.strip(ty);
+        let y = *self.type_at(base);
+        if y.kind == TypeKind::TYPE_INSTANCE && !y.concrete {
+            return -1;
+        }
+        let mut om: ModuleId = 0;
+        let mut od = NODE_NONE;
+        let mut gp = Defs8 {};
+        let mut ga = Tys8 {};
+        let mut gn: i32 = 0;
+        if !self.aggregate_of(base, &mut om, &mut od, &mut gp, &mut ga, &mut gn) {
+            return -1;
+        }
+        if !self.tc_is_gen_struct(om, od) {
+            return -1;
+        }
+        switch self.gen_cache.get(&base) {
+            Some(idx) => {
+                return (*idx) as i32;
+            },
+            None => {},
+        }
+        for i in 0..self.gen_busy.len() {
+            if self.gen_busy[i] == base || self.gen_busy.len() >= 16 {
+                self.gen_cycle = true;
+                if emit {
+                    let ts = self.type_str(base);
+                    self.errors.emit_span(
+                        dc::TYPE_EMBEDS_ITSELF_VALUE_SO_WOULD,
+                        at,
+                        format("recursive generative struct expansion for '{}'", ts.as_str()),
+                    );
+                    let idx = self.gen_infos.len() as u32;
+                    self.gen_infos.push(GenStructInfo { ok: false, fields: Vector::<GenFieldInfo>::new() });
+                    self.gen_cache.insert(base, idx);
+                    return idx as i32;
+                }
+                return -2;
+            }
+        }
+        self.gen_busy.push(base);
+        let mut fields = Vector::<GenFieldInfo>::new();
+        let mut ok = true;
+        let members = unsafe (*self.mod_ast(om)).ext(od).aggregate.members;
+        self.tc_gen_expand_list(om, members, &gp[0], &ga[0], gn, at, emit, &mut fields, &mut ok);
+        let _ = self.gen_busy.pop();
+        for i in 0..fields.len() {
+            fields[i].index = i as u32;
+        }
+        if !ok && !emit {
+            return -1;
+        }
+        let idx = self.gen_infos.len() as u32;
+        self.gen_infos.push(GenStructInfo { ok: ok, fields: fields });
+        self.gen_cache.insert(base, idx);
+        return idx as i32;
+    }
+
+    // Validate a generative struct declaration's template members during `check_item`.
+    fn tc_gen_validate_if(self: &mut Self, id: NodeId) {
+        let ifs = unsafe (*self.cur_ast()).at_const(id).as_data.if_stmt;
+        if ifs.then_branch != NODE_NONE {
+            self.tc_gen_validate_list(unsafe (*self.cur_ast()).at_const(ifs.then_branch).as_data.block.statements, true);
+        }
+        if ifs.else_branch != NODE_NONE {
+            if unsafe (*self.cur_ast()).at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
+                self.tc_gen_validate_if(ifs.else_branch);
+            } else {
+                self.tc_gen_validate_list(
+                    unsafe (*self.cur_ast()).at_const(ifs.else_branch).as_data.block.statements,
+                    true,
+                );
+            }
+        }
+    }
+
+    fn tc_gen_validate_list(self: &mut Self, list: NodeList, in_for: bool) {
+        for i in 0..list.len {
+            let mid = unsafe (*self.cur_ast()).list(list)[i as usize];
+            let mn = *unsafe (*self.cur_ast()).at_const(mid);
+            if mn.kind == NodeKind::NODE_FIELD {
+                if !in_for {
+                    let ft = self.decl_type(mid);
+                    self.tc_no_reg(mn.as_data.field.ty, ft);
+                }
+            } else if mn.kind == NodeKind::NODE_FIELD_FOR {
+                let fd = unsafe (*self.cur_ast()).ext(mid).for_stmt;
+                let sp = unsafe (*self.cur_ast()).at_const(fd.iterable).span;
+                let _ = self.tc_gen_fields_of_targ(self.cur_module(), fd.iterable, true, sp);
+                if fd.body != NODE_NONE {
+                    self.tc_gen_validate_list(unsafe (*self.cur_ast()).at_const(fd.body).as_data.block.statements, true);
+                }
+            } else if mn.kind == NodeKind::NODE_FIELD_IF {
+                self.tc_gen_validate_if(mid);
+            }
+        }
+    }
+
+    // Collect the concrete target fields of struct `sty` (generative or regular) for struct-literal
+    // `inline for` checking.
+    fn tc_gen_struct_fields_of(
+        self: &mut Self,
+        sty: TypeId,
+        smod: ModuleId,
+        decl: NodeId,
+        gp: *const DefId,
+        ga: *const TypeId,
+        gn: i32,
+        is_gen: bool,
+        at: tok::Span,
+        out: &mut Vector<GenFieldInfo>,
+    ) bool {
+        if is_gen {
+            let gi = self.tc_gen_expand(sty, at, true);
+            if gi < 0 || !self.gen_infos[gi as usize].ok {
+                return false;
+            }
+            let nf = self.gen_infos[gi as usize].fields.len();
+            for i in 0..nf {
+                let gf = self.gen_infos[gi as usize].fields.at(i);
+                out.push(
+                    GenFieldInfo {
+                        name: gf.name.clone(),
+                        ty: gf.ty,
+                        vis: gf.vis,
+                        tmpl_mod: gf.tmpl_mod,
+                        tmpl_vis: gf.tmpl_vis,
+                        src_mod: gf.src_mod,
+                        src_vis: gf.src_vis,
+                        tmpl_node: gf.tmpl_node,
+                        src_node: gf.src_node,
+                        src_ty: gf.src_ty,
+                        for_node: gf.for_node,
+                        index: gf.index,
+                    },
+                );
+            }
+            return true;
+        }
+        let sa = self.mod_ast(smod);
+        let ms = unsafe (*sa).ext(decl).aggregate.members;
+        let mut idx: u32 = 0;
+        for i in 0..ms.len {
+            let mid = unsafe (*sa).list(ms)[i as usize];
+            let mn = *unsafe (*sa).at_const(mid);
+            if mn.kind != NodeKind::NODE_FIELD {
+                continue;
+            }
+            let nsp = unsafe (*sa).at_const(mn.as_data.field.name).as_data.name.text;
+            let nm = self.mod_src(smod).slice(nsp.start as usize, nsp.end as usize);
+            let ft = self.subst_type(self.decl_type_in(smod, mid), gp, ga, gn);
+            out.push(
+                GenFieldInfo {
+                    name: String::from(nm),
+                    ty: ft,
+                    vis: mn.as_data.field.vis,
+                    tmpl_mod: smod,
+                    tmpl_vis: mn.as_data.field.vis,
+                    src_mod: smod,
+                    src_vis: VIS_PUB,
+                    tmpl_node: mid,
+                    src_node: mid,
+                    src_ty: ft,
+                    for_node: NODE_NONE,
+                    index: idx,
+                },
+            );
+            idx += 1;
+        }
+        return true;
+    }
+
+    // Walk a struct literal's items when it contains `NODE_FIELD_FOR`/`NODE_FIELD_IF`, checking
+    // coverage, duplicates, visibility, and fixed initializers. Dynamic initializers inside
+    // `NODE_FIELD_FOR` are unrolled and fully typechecked by `gen_struct::desugar_package`.
+    fn tc_gen_init_walk_if(
+        self: &mut Self,
+        id: NodeId,
+        sty: TypeId,
+        is_gen: bool,
+        targets: &Vector<GenFieldInfo>,
+        seen: &mut Vector<bool>,
+        in_for: bool,
+    ) {
+        let ifs = unsafe (*self.cur_ast()).at_const(id).as_data.if_stmt;
+        let sp = unsafe (*self.cur_ast()).at_const(ifs.condition).span;
+        let mut ok = true;
+        let no_p = Defs8 {};
+        let no_a = Tys8 {};
+        if self.tc_gen_eval_bool(self.cur_module(), ifs.condition, &no_p[0], &no_a[0], 0, sp, true, &mut ok) {
+            if ifs.then_branch != NODE_NONE {
+                self.tc_gen_init_walk_list(
+                    unsafe (*self.cur_ast()).at_const(ifs.then_branch).as_data.block.statements,
+                    sty,
+                    is_gen,
+                    targets,
+                    seen,
+                    in_for,
+                );
+            }
+        } else if ifs.else_branch != NODE_NONE {
+            if unsafe (*self.cur_ast()).at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
+                self.tc_gen_init_walk_if(ifs.else_branch, sty, is_gen, targets, seen, in_for);
+            } else {
+                self.tc_gen_init_walk_list(
+                    unsafe (*self.cur_ast()).at_const(ifs.else_branch).as_data.block.statements,
+                    sty,
+                    is_gen,
+                    targets,
+                    seen,
+                    in_for,
+                );
+            }
+        }
+    }
+
+    fn tc_gen_init_walk_list(
+        self: &mut Self,
+        list: NodeList,
+        sty: TypeId,
+        is_gen: bool,
+        targets: &Vector<GenFieldInfo>,
+        seen: &mut Vector<bool>,
+        in_for: bool,
+    ) {
+        let m = self.cur_module();
+        for i in 0..list.len {
+            let fid = unsafe (*self.cur_ast()).list(list)[i as usize];
+            let fk = unsafe (*self.cur_ast()).at_const(fid).kind;
+            if fk == NodeKind::NODE_FIELD_INITIALIZER {
+                let fi = unsafe (*self.cur_ast()).at_const(fid).as_data.field_initializer;
+                let fsp = unsafe (*self.cur_ast()).at_const(fi.name).span;
+                let mut fname = String::new();
+                if unsafe (*self.cur_ast()).at_const(fi.name).kind == NodeKind::NODE_FIELD_NAME {
+                    let b = unsafe (*self.cur_ast()).at_const(fi.name).as_data.single.value;
+                    let bi = self.tc_gen_binder_idx(m, b);
+                    if bi < 0 {
+                        self.errors.emit_span(
+                            dc::FIELD_BINDER_ONLY_USED_THROUGH_NAME,
+                            fsp,
+                            format("'.name' is only valid inside a struct 'inline for'"),
+                        );
+                        continue;
+                    }
+                    fname = self.gen_binders.at(bi as usize).name.clone();
+                } else {
+                    let nsp = self.name_span(fi.name);
+                    fname = String::from(self.source.slice(nsp.start as usize, nsp.end as usize));
+                }
+                let mut hit: i32 = -1;
+                for k in 0..targets.len() {
+                    if targets.at(k).name.as_str() == fname.as_str() {
+                        hit = k as i32;
+                        break;
+                    }
+                }
+                if hit < 0 {
+                    if !in_for {
+                        self.check_expr(fi.value);
+                    }
+                    let ts = self.type_str(sty);
+                    self.errors.emit_span(
+                        dc::NO_FIELD,
+                        fsp,
+                        format("no field '{}' on '{}'", fname.as_str(), ts.as_str()),
+                    );
+                    continue;
+                }
+                let gf = targets.at(hit as usize);
+                if seen[hit as usize] {
+                    self.errors.emit_span(
+                        dc::FIELD_INITIALIZED_TWICE,
+                        fsp,
+                        format("field '{}' is initialized twice", fname.as_str()),
+                    );
+                }
+                seen[hit as usize] = true;
+                if !self.vis_seen(gf.tmpl_mod, gf.tmpl_vis) || !self.vis_seen(gf.src_mod, gf.src_vis) {
+                    self.errors.emit_span(
+                        dc::INACCESSIBLE_FIELD,
+                        fsp,
+                        format(
+                            "field '{}' is {}",
+                            fname.as_str(),
+                            if gf.vis == VIS_PRIVATE {
+                                "private"
+                            } else {
+                                "not visible here"
+                            },
+                        ),
+                    );
+                }
+                if !in_for {
+                    self.check_expr_w(fi.value, gf.ty);
+                    if is_gen {
+                        unsafe (*self.cur_ast()).gen_field_refs.push(
+                            GenFieldRef { node: fi.name, inst_ty: self.strip(sty), field_idx: gf.index },
+                        );
+                    } else {
+                        unsafe (*self.cur_ast()).set_resolution_def(
+                            fi.name,
+                            DefId { module: gf.tmpl_mod, node: gf.tmpl_node },
+                        );
+                    }
+                    if !self.compatible(gf.ty, fi.value) {
+                        self.err_mismatch(fi.value, gf.ty);
+                    }
+                }
+            } else if fk == NodeKind::NODE_FIELD_FOR {
+                let fd = unsafe (*self.cur_ast()).ext(fid).for_stmt;
+                let isp = unsafe (*self.cur_ast()).at_const(fd.iterable).span;
+                let mut src_ty = TYPE_NONE;
+                if unsafe (*self.cur_ast()).at_const(fd.iterable).kind == NodeKind::NODE_CALL {
+                    let cd = unsafe (*self.cur_ast()).at_const(fd.iterable).as_data.call;
+                    let mut rbare = false;
+                    let mut rkind: u8 = 0;
+                    let mut targs = NodeList { start: 0, len: 0 };
+                    if unsafe (*self.cur_ast()).at_const(cd.callee).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
+                        let spx = unsafe (*self.cur_ast()).at_const(cd.callee).as_data.specialization;
+                        rkind = self.tc_reflect_callee_in(m, spx.expression, &mut rbare);
+                        targs = spx.types;
+                    } else {
+                        rkind = self.tc_reflect_callee_in(m, cd.callee, &mut rbare);
+                    }
+                    if rkind == 6 {
+                        if rbare && !self.tc_check_reflect_bare("fields_of", isp) {
+                            continue;
+                        }
+                        if targs.len == 1 && cd.args.len == 0 {
+                            src_ty = self.resolve_type(unsafe (*self.cur_ast()).list(targs)[0]);
+                        } else {
+                            self.errors.emit_span(
+                                dc::TAKES_EXACTLY_ONE_TYPE_ARGUMENT,
+                                isp,
+                                format("Reflect::fields_of takes exactly one type argument and no values"),
+                            );
+                            continue;
+                        }
+                    } else if rkind == 3 {
+                        if rbare && !self.tc_check_reflect_bare("fields", isp) {
+                            continue;
+                        }
+                        if cd.args.len != 1 && cd.args.len != 2 {
+                            self.errors.emit_span(
+                                dc::FIELDS_TAKES_ONE_TWO_REFERENCE_ARGUMENTS,
+                                isp,
+                                format("Reflect::fields takes one or two arguments"),
+                            );
+                            continue;
+                        }
+                        let a0 = unsafe (*self.cur_ast()).list(cd.args)[0];
+                        let t0 = self.check_expr(a0);
+                        if cd.args.len == 2 {
+                            let a1 = unsafe (*self.cur_ast()).list(cd.args)[1];
+                            let _ = self.check_expr(a1);
+                        }
+                        if t0 != TYPE_NONE && t0 != TYPE_ERROR {
+                            src_ty = self.strip(t0);
+                        }
+                    } else {
+                        self.errors.emit_span(
+                            dc::FIELDS_V_VARIANTS_E_ONLY_VALID,
+                            isp,
+                            format(
+                                "struct-literal 'inline for' requires 'Reflect::fields_of::<T>()' or 'Reflect::fields(v)'",
+                            ),
+                        );
+                        continue;
+                    }
+                } else {
+                    self.errors.emit_span(
+                        dc::FIELDS_V_VARIANTS_E_ONLY_VALID,
+                        isp,
+                        format(
+                            "struct-literal 'inline for' requires 'Reflect::fields_of::<T>()' or 'Reflect::fields(v)'",
+                        ),
+                    );
+                    continue;
+                }
+                let mut sfields = Vector::<GenBinder>::new();
+                if !self.tc_gen_src_fields(src_ty, isp, true, &mut sfields) {
+                    continue;
+                }
+                for j in 0..sfields.len() {
+                    let sf = sfields.at(j);
+                    self.gen_binders.push(
+                        GenBinder {
+                            module: m,
+                            for_node: fid,
+                            name: sf.name.clone(),
+                            ty: sf.ty,
+                            vis: sf.vis,
+                            owner_mod: sf.owner_mod,
+                            src_node: sf.src_node,
+                            index: sf.index,
+                        },
+                    );
+                    if fd.body != NODE_NONE {
+                        self.tc_gen_init_walk_list(
+                            unsafe (*self.cur_ast()).at_const(fd.body).as_data.block.statements,
+                            sty,
+                            is_gen,
+                            targets,
+                            seen,
+                            true,
+                        );
+                    }
+                    let _ = self.gen_binders.pop();
+                }
+            } else if fk == NodeKind::NODE_FIELD_IF {
+                self.tc_gen_init_walk_if(fid, sty, is_gen, targets, seen, in_for);
+            }
+        }
+    }
+
+    // Check a struct literal that either targets a generative struct or contains `NODE_FIELD_FOR`/`NODE_FIELD_IF`.
+    fn check_gen_struct_init(
+        self: &mut Self,
+        id: NodeId,
+        sty: TypeId,
+        smod: ModuleId,
+        decl: NodeId,
+        gp: *const DefId,
+        ga: *const TypeId,
+        gn: i32,
+        is_gen: bool,
+        has_ff: bool,
+        inferred: bool,
+    ) TypeId {
+        let sp = unsafe (*self.cur_ast()).at_const(id).span;
+        let fields = unsafe (*self.cur_ast()).at_const(id).as_data.struct_initializer.fields;
+        if !unsafe (*self.cur_ast()).type_concrete(self.strip(sty)) {
+            // Symbolic generative literal inside a generic function: validate headers and defer unrolling.
+            return sty;
+        }
+        let mut targets = Vector::<GenFieldInfo>::new();
+        if !self.tc_gen_struct_fields_of(sty, smod, decl, gp, ga, gn, is_gen, sp, &mut targets) {
+            return sty;
+        }
+        let mut seen = Vector::<bool>::new();
+        for _ in 0..targets.len() {
+            seen.push(false);
+        }
+        if has_ff {
+            self.tc_gen_init_walk_list(fields, sty, is_gen, &targets, &mut seen, false);
+        } else {
+            for i in 0..fields.len {
+                let fid = unsafe (*self.cur_ast()).list(fields)[i as usize];
+                let fi = unsafe (*self.cur_ast()).at_const(fid).as_data.field_initializer;
+                let fname = self.name_span(fi.name);
+                let ms = self.source.slice(fname.start as usize, fname.end as usize);
+                let mut hit: i32 = -1;
+                for k in 0..targets.len() {
+                    if targets.at(k).name.as_str() == ms {
+                        hit = k as i32;
+                        break;
+                    }
+                }
+                let ft = if hit >= 0 {
+                    targets.at(hit as usize).ty
+                } else {
+                    TYPE_NONE
+                };
+                if !inferred {
+                    self.check_expr_w(fi.value, ft);
+                }
+                if hit < 0 {
+                    if !inferred {
+                        self.err_no_field(fname, sty);
+                    }
+                    continue;
+                }
+                let gf = targets.at(hit as usize);
+                if seen[hit as usize] {
+                    self.errors.emit_span(
+                        dc::FIELD_INITIALIZED_TWICE,
+                        fname,
+                        format("field '{}' is initialized twice", ms),
+                    );
+                }
+                seen[hit as usize] = true;
+                unsafe (*self.cur_ast()).gen_field_refs.push(
+                    GenFieldRef { node: fi.name, inst_ty: self.strip(sty), field_idx: gf.index },
+                );
+                if !self.vis_seen(gf.tmpl_mod, gf.tmpl_vis) || !self.vis_seen(gf.src_mod, gf.src_vis) {
+                    self.errors.emit_span(
+                        dc::INACCESSIBLE_FIELD,
+                        fname,
+                        format(
+                            "field '{}' is {}",
+                            ms,
+                            if gf.vis == VIS_PRIVATE {
+                                "private"
+                            } else {
+                                "not visible here"
+                            },
+                        ),
+                    );
+                }
+                if !self.compatible(ft, fi.value) {
+                    self.err_mismatch(fi.value, ft);
+                }
+            }
+        }
+        if sty != TYPE_ERROR {
+            let zeroable = self.tc_zeroable(smod, decl, ga, gn);
+            for k in 0..targets.len() {
+                if seen[k] {
+                    continue;
+                }
+                let gf = targets.at(k);
+                let vis_ok = self.vis_seen(gf.tmpl_mod, gf.tmpl_vis) && self.vis_seen(gf.src_mod, gf.src_vis);
+                if (vis_ok || zeroable) && self.tc_zero_ok(gf.ty, 0) {
+                    continue;
+                }
+                self.errors.emit_span(
+                    dc::MISSING_FIELD_OMITTED_FIELD_ZERO_FILLED,
+                    sp,
+                    format(
+                        "missing field '{}': an omitted field is zero-filled, and zero is not a valid value of its type here",
+                        gf.name.as_str(),
+                    ),
+                );
+            }
+        }
+        return sty;
     }
 
     // The kind of reflection loop `binder` of module `m` is: 0 `fields`, 1 `variants`, 2 `payloads`.
@@ -17377,6 +18700,20 @@ extend<'a> TypeChecker<'a> {
         if om == self.ph_slicemut.mid && od == self.ph_slicemut.node {
             return false;
         }
+        if self.tc_is_gen_struct(om, od) {
+            let gi = self.tc_gen_expand(ty, tok::Span::empty(), false);
+            if gi < 0 {
+                return false;
+            }
+            let nf = self.gen_infos[gi as usize].fields.len();
+            for i in 0..nf {
+                let ft = self.gen_infos[gi as usize].fields.at(i).ty;
+                if !self.tc_copy_marker(ft, depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
         return self.tc_agg_members_marker(om, od, &gp[0], &ga[0], gn, true, false, depth);
     }
     // True while checking a method of the prelude `UnsafeCell`: the one place `&T as *mut T` is allowed
@@ -17505,6 +18842,20 @@ extend<'a> TypeChecker<'a> {
                 // (e.g. `extend<T: Send + Sync> Arc<T> as Send` is Send only for a Send + Sync payload).
                 return self.ext_bounds_hold(imod, extnode, &ea[0], en, depth + 1);
             }
+        }
+        if self.tc_is_gen_struct(om, od) {
+            let gi = self.tc_gen_expand(self.strip(ty), tok::Span::empty(), false);
+            if gi < 0 {
+                return false;
+            }
+            let nf = self.gen_infos[gi as usize].fields.len();
+            for i in 0..nf {
+                let ft = self.gen_infos[gi as usize].fields.at(i).ty;
+                if !self.tc_thread_marker(ft, sync, depth + 1) {
+                    return false;
+                }
+            }
+            return true;
         }
         return self.tc_agg_members_marker(om, od, &gp[0], &ga[0], gn, false, sync, depth);
     }
@@ -18068,6 +19419,33 @@ extend<'a> TypeChecker<'a> {
         ).kind != NodeKind::NODE_STRUCT {
             return pick(zst, 1u32, TYPE_NONE);
         }
+        if self.tc_is_gen_struct(om, od) {
+            let gi = self.tc_gen_expand(ty, tok::Span::empty(), false);
+            if gi < 0 {
+                return pick(zst, 1u32, TYPE_NONE);
+            }
+            let nf = self.gen_infos[gi as usize].fields.len();
+            for i in 0..nf {
+                let ft = self.gen_infos[gi as usize].fields.at(i).ty;
+                if !zst {
+                    if ft == TYPE_NONE {
+                        continue;
+                    }
+                    let fk = self.type_at(ft).kind;
+                    if fk == TypeKind::TYPE_POINTER || fk == TypeKind::TYPE_REFERENCE {
+                        continue;
+                    }
+                    if self.tc_is_stateful_allocator(ft) {
+                        return ft;
+                    }
+                }
+                let inner = self.tc_struct_scan(ft, depth + 1, zst);
+                if inner != TYPE_NONE {
+                    return inner;
+                }
+            }
+            return TYPE_NONE;
+        }
         let is_tuple = unsafe (*self.mod_ast(om)).ext(od).aggregate.is_tuple;
         let ms = unsafe (*self.mod_ast(om)).ext(od).aggregate.members;
         for i in 0..ms.len {
@@ -18289,6 +19667,22 @@ extend<'a> TypeChecker<'a> {
         }
         let fe = self.tc_free_extend(om, od);
         if fe.node == NODE_NONE {
+            if self.tc_is_gen_struct(om, od) {
+                let gi = self.tc_gen_expand(self.strip(ty), tok::Span::empty(), false);
+                if gi < 0 {
+                    return true; // symbolic generative instance: conservatively owning
+                }
+                let nf = self.gen_infos[gi as usize].fields.len();
+                for i in 0..nf {
+                    let ft = self.gen_infos[gi as usize].fields.at(i).ty;
+                    let tn = self.gen_infos[gi as usize].fields.at(i).tmpl_node;
+                    let tm = self.gen_infos[gi as usize].fields.at(i).tmpl_mod;
+                    if self.tc_attr(tm, tn, AttrKind::ATTR_OWNED) != null || self.tc_type_is_free(ft) {
+                        return true;
+                    }
+                }
+                return false;
+            }
             return self.tc_type_derives_free(om, od, &gp[0], &ga[0], gn);
         }
         let fm = fe.module;
@@ -18375,7 +19769,7 @@ extend<'a> TypeChecker<'a> {
 
     // Whether the bounds of extend `e`'s parameters hold for receiver `target` (an extend that does
     // not apply to it answers true: the method lookup decides applicability).
-    fn ext_bounds_hold_for(self: &mut Self, target: TypeId, e: DefId) bool {
+    pub(package) fn ext_bounds_hold_for(self: &mut Self, target: TypeId, e: DefId) bool {
         let extnode = e.node;
         let ia = self.mod_ast(e.module);
         let gens = unsafe (*ia).ext(extnode).extend_def.generics;
@@ -21662,7 +23056,7 @@ extend<'a> TypeChecker<'a> {
     // `Copy` is derived, so a written `extend T as Copy {}` restates the derivation and must agree with it:
     // a copy of a value that owns memory would free that memory twice.
     fn check_copy_conformance(self: &mut Self, id: NodeId, iface: DefId, self_ty: TypeId) {
-        if !self.is_copy_iface(iface) || self_ty == TYPE_NONE || self.tc_copy_marker(self_ty, 0) {
+        if self.in_gen_extend || !self.is_copy_iface(iface) || self_ty == TYPE_NONE || self.tc_copy_marker(self_ty, 0) {
             return;
         }
         let itype = unsafe (*self.cur_ast()).ext(id).extend_def.interface_type;
@@ -21683,6 +23077,9 @@ extend<'a> TypeChecker<'a> {
     // chunks it feeds or its order (the proofs read a `T: Hash` or `T: Ord` behind a shared reference as
     // fixed): a key that changed in place would lose its slot.
     fn check_hash_conformance(self: &mut Self, id: NodeId, iface: DefId, self_ty: TypeId) {
+        if self.in_gen_extend {
+            return;
+        }
         let bh = is_ph(iface, self.ph_bhash);
         let ord = is_ph(iface, self.ph_ord);
         if !is_ph(iface, self.ph_hash) && !bh && !ord || self_ty == TYPE_NONE || self.tc_cell_free(self_ty, 0) {
@@ -26079,7 +27476,7 @@ extend TypeChecker {
     // Whether the module being checked sees an item or field of module `m` with visibility `v`: one of its own,
     // or a `VIS_MODULE` or wider one `Package::vis_ok` admits.
     const fn vis_seen(self: &Self, m: ModuleId, v: u8) bool {
-        return m == self.cur_module() || v >= VIS_MODULE && (self.package == null || unsafe (*self.package).vis_ok(
+        return m == self.cur_module() || self.gen_origin_mod != 0xFFFF && m == self.gen_origin_mod || v >= VIS_MODULE && (self.package == null || unsafe (*self.package).vis_ok(
             self.cur_module(),
             m,
             v,
@@ -26558,9 +27955,15 @@ extend TypeChecker {
                     self.errors.emit_span(
                         dc::FIELDS_V_VARIANTS_E_ONLY_VALID,
                         sp2,
-                        format(
-                            "Reflect::fields(&v)/Reflect::variants(&e) are only valid as the iterable of an 'inline for'",
-                        ),
+                        if rkind == 6 {
+                            format(
+                                "Reflect::fields_of::<T>() is only valid as the iterable of a struct or struct-literal 'inline for'",
+                            )
+                        } else {
+                            format(
+                                "Reflect::fields(&v)/Reflect::variants(&e) are only valid as the iterable of an 'inline for'",
+                            )
+                        },
                     );
                     return TYPE_NONE;
                 }
@@ -29932,6 +31335,83 @@ extend TypeChecker {
             return TYPE_NONE;
         }
         if self.aggregate_of(base, &mut bmod, &mut bdecl, &mut gp, &mut ga, &mut gn) {
+            if self.tc_is_gen_struct(bmod, bdecl) {
+                let mut mhit_g = DefId { module: 0, node: NODE_NONE };
+                let mut dconf_g = TYPE_NONE;
+                if prefer_method {
+                    mhit_g = self.tc_call_method(base, bmod, bdecl, name, want, &mut dconf_g);
+                }
+                if mhit_g.node == NODE_NONE {
+                    let gi = self.tc_gen_expand(base, name, true);
+                    if gi >= 0 {
+                        let ms = self.source.slice(name.start as usize, name.end as usize);
+                        let mut g_digits = name.end > name.start && name.end - name.start <= 2;
+                        let mut gdi = name.start;
+                        while gdi < name.end && g_digits {
+                            if self.source[gdi as usize] < b'0' || self.source[gdi as usize] > b'9' {
+                                g_digits = false;
+                            }
+                            gdi += 1;
+                        }
+                        let alt = if g_digits {
+                            format("_{}", ms)
+                        } else {
+                            String::new()
+                        };
+                        let nf = self.gen_infos[gi as usize].fields.len();
+                        let mut ghit: i32 = -1;
+                        for k in 0..nf {
+                            let fnm = self.gen_infos[gi as usize].fields.at(k).name.as_str();
+                            if fnm == ms || g_digits && fnm == alt.as_str() {
+                                ghit = k as i32;
+                                break;
+                            }
+                        }
+                        if ghit >= 0 {
+                            let gf = self.gen_infos[gi as usize].fields.at(ghit as usize);
+                            let fty = gf.ty;
+                            let fidx = gf.index;
+                            let tmod = gf.tmpl_mod;
+                            let tvis = gf.tmpl_vis;
+                            let smod = gf.src_mod;
+                            let svis = gf.src_vis;
+                            let evis = gf.vis;
+                            if !self.vis_seen(tmod, tvis) || !self.vis_seen(smod, svis) {
+                                self.errors.emit_span(
+                                    dc::INACCESSIBLE_FIELD,
+                                    name,
+                                    format(
+                                        "field '{}' is {}",
+                                        ms,
+                                        if evis == VIS_PRIVATE {
+                                            "private"
+                                        } else {
+                                            "not visible here"
+                                        },
+                                    ),
+                                );
+                            }
+                            unsafe (*self.cur_ast()).gen_field_refs.push(
+                                GenFieldRef { node: mname, inst_ty: self.strip(base), field_idx: fidx },
+                            );
+                            return fty;
+                        }
+                    }
+                    if !prefer_method {
+                        mhit_g = self.tc_applicable_method(bmod, bdecl, name, base);
+                    }
+                }
+                if mhit_g.node != NODE_NONE {
+                    unsafe (*self.cur_ast()).set_resolution_def(mname, mhit_g);
+                    if dconf_g == TYPE_ERROR {
+                        return TYPE_ERROR;
+                    }
+                    if dconf_g != TYPE_NONE {
+                        self.dflt_conf.insert(mname, dconf_g);
+                    }
+                    return self.subst_type(self.decl_type_in(mhit_g.module, mhit_g.node), &gp[0], &ga[0], gn);
+                }
+            }
             let mut mhit = DefId { module: 0, node: NODE_NONE };
             let mut fhit = NODE_NONE;
             let mut digits = name.end > name.start && name.end - name.start <= 2;
@@ -30950,6 +32430,20 @@ extend TypeChecker {
             self.tc_inst_bounds(id, sty);
         }
         let fields = unsafe (*a).at_const(id).as_data.struct_initializer.fields;
+        if decl != NODE_NONE && variant == NODE_NONE {
+            let is_gen = self.tc_is_gen_struct(smod, decl);
+            let mut has_ff = false;
+            for i in 0..fields.len {
+                let fk = unsafe (*a).at_const(unsafe (*a).list(fields)[i as usize]).kind;
+                if fk == NodeKind::NODE_FIELD_FOR || fk == NodeKind::NODE_FIELD_IF {
+                    has_ff = true;
+                    break;
+                }
+            }
+            if is_gen || has_ff {
+                return self.check_gen_struct_init(id, sty, smod, decl, &gp[0], &ga[0], gn, is_gen, has_ff, inferred);
+            }
+        }
         // The written type of the literal: its context's, else its own path's arguments.
         let fm = self.lt_env.len();
         let mut pf = self.tc_frame_of(id);
@@ -31144,6 +32638,27 @@ extend TypeChecker {
         // A type asserting `Zeroable` (std's views and containers) is empty when zero: its private
         // fields hold no other invariant, and each field's type is still checked below.
         let zeroable = self.tc_zeroable(m, decl, &ga[0], gn);
+        if self.tc_is_gen_struct(m, decl) {
+            let gi = self.tc_gen_expand(ty, tok::Span::empty(), false);
+            if gi < 0 {
+                return false;
+            }
+            let nf = self.gen_infos[gi as usize].fields.len();
+            for j in 0..nf {
+                let tm = self.gen_infos[gi as usize].fields.at(j).tmpl_mod;
+                let tv = self.gen_infos[gi as usize].fields.at(j).tmpl_vis;
+                let sm = self.gen_infos[gi as usize].fields.at(j).src_mod;
+                let sv = self.gen_infos[gi as usize].fields.at(j).src_vis;
+                let ft = self.gen_infos[gi as usize].fields.at(j).ty;
+                if !zeroable && (!self.vis_seen(tm, tv) || !self.vis_seen(sm, sv)) {
+                    return false;
+                }
+                if !self.tc_zero_ok(ft, depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
         let members = unsafe (*self.mod_ast(m)).ext(decl).aggregate.members;
         for j in 0..members.len {
             let mid = unsafe (*self.mod_ast(m)).list(members)[j as usize];
@@ -35937,6 +37452,21 @@ extend TypeChecker {
             let fcallee = unsafe (*a).at_const(iter).as_data.call.callee;
             let mut rbare = false;
             let rkind = self.tc_reflect_callee(a, fcallee, &mut rbare);
+            if rkind == 6 {
+                let fsp = unsafe (*a).at_const(iter).span;
+                self.errors.emit_span(
+                    dc::FIELDS_V_VARIANTS_E_ONLY_VALID,
+                    fsp,
+                    format(
+                        "Reflect::fields_of::<T>() is only valid in a struct body or struct literal; use 'Reflect::fields(&v)' in a statement",
+                    ),
+                );
+                if le >= 0 {
+                    self.tc_loop_pop(le, unsafe (*self.cur_ast()).at_const(id).span);
+                }
+                self.loop_depth = self.loop_depth - 1;
+                return;
+            }
             if rkind >= 3 {
                 let fsp = unsafe (*a).at_const(iter).span;
                 if rbare {
@@ -36655,13 +38185,58 @@ extend TypeChecker {
             let mut field_type = pick(base == TYPE_ERROR, TYPE_ERROR, TYPE_NONE);
             if agg && nameId != NODE_NONE {
                 let fname = self.name_span(nameId);
-                let field = self.find_member(bmod, decl, fname);
-                if field != NODE_NONE {
-                    unsafe (*self.cur_ast()).set_resolution_def(nameId, DefId { module: bmod, node: field });
-                    self.check_field_visibility(bmod, field, fname);
-                    field_type = self.subst_type(self.decl_type_in(bmod, field), &gp[0], &ga[0], gn);
+                if self.tc_is_gen_struct(bmod, decl) {
+                    let gi = self.tc_gen_expand(base, fname, true);
+                    let mut ghit: i32 = -1;
+                    let ms = self.source.slice(fname.start as usize, fname.end as usize);
+                    if gi >= 0 {
+                        let nf = self.gen_infos[gi as usize].fields.len();
+                        for k in 0..nf {
+                            if self.gen_infos[gi as usize].fields.at(k).name.as_str() == ms {
+                                ghit = k as i32;
+                                break;
+                            }
+                        }
+                    }
+                    if ghit >= 0 {
+                        let gf = self.gen_infos[gi as usize].fields.at(ghit as usize);
+                        let tmod = gf.tmpl_mod;
+                        let tvis = gf.tmpl_vis;
+                        let smod = gf.src_mod;
+                        let svis = gf.src_vis;
+                        let evis = gf.vis;
+                        field_type = gf.ty;
+                        let fidx = gf.index;
+                        if !self.vis_seen(tmod, tvis) || !self.vis_seen(smod, svis) {
+                            self.errors.emit_span(
+                                dc::INACCESSIBLE_FIELD,
+                                fname,
+                                format(
+                                    "field '{}' is {}",
+                                    ms,
+                                    if evis == VIS_PRIVATE {
+                                        "private"
+                                    } else {
+                                        "not visible here"
+                                    },
+                                ),
+                            );
+                        }
+                        unsafe (*self.cur_ast()).gen_field_refs.push(
+                            GenFieldRef { node: nameId, inst_ty: self.strip(base), field_idx: fidx },
+                        );
+                    } else {
+                        self.err_no_field(fname, base);
+                    }
                 } else {
-                    self.err_no_field(fname, base);
+                    let field = self.find_member(bmod, decl, fname);
+                    if field != NODE_NONE {
+                        unsafe (*self.cur_ast()).set_resolution_def(nameId, DefId { module: bmod, node: field });
+                        self.check_field_visibility(bmod, field, fname);
+                        field_type = self.subst_type(self.decl_type_in(bmod, field), &gp[0], &ga[0], gn);
+                    } else {
+                        self.err_no_field(fname, base);
+                    }
                 }
             }
             let children = unsafe (*self.cur_ast()).at_const(id).as_data.pattern.children;
@@ -36939,6 +38514,70 @@ extend TypeChecker {
     // its members (none for the declaration itself), holds `(tm, td)` by value: as a member, an
     // array element, or through a member aggregate. 1 = it does; -1 = the walk passed
     // BYVAL_MAX_DEPTH aggregates; 0 = it does not. `seen` lists the types walked without a hit.
+    @always_inline
+    fn tc_holds_by_value_field(
+        self: &mut Self,
+        mut ft: TypeId,
+        tm: ModuleId,
+        td: NodeId,
+        depth: i32,
+        seen: &mut Vector<TypeId>,
+        stack: &mut Vector<TypeId>,
+    ) i32 {
+        if ft == TYPE_NONE || ft == TYPE_ERROR {
+            return 0;
+        }
+        let mut y = *self.type_at(ft);
+        while y.kind == TypeKind::TYPE_ARRAY {
+            ft = y.as_data.elem;
+            y = *self.type_at(ft);
+        }
+        let mut cm: ModuleId = 0;
+        let mut cd = NODE_NONE;
+        let mut cgp = Defs8 {};
+        let mut cga = Tys8 {};
+        let mut cgn: i32 = 0;
+        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
+            cm = y.module;
+            cd = y.as_data.decl;
+        } else if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *unsafe (*self.cur_ast()).instance(y.as_data.inst);
+            cm = it.module;
+            cd = it.decl;
+            let gens = unsafe (*self.mod_ast(cm)).ext(cd).aggregate.generics;
+            while cgn as u32 < gens.len && cgn < it.n as i32 && cgn as usize < cgp.len() {
+                cgp[cgn as usize] = DefId { module: cm, node: unsafe (*self.mod_ast(cm)).list(gens)[cgn as usize] };
+                cga[cgn as usize] = unsafe it.args[cgn as usize];
+                cgn += 1;
+            }
+        } else {
+            return 0;
+        }
+        if cm == tm && cd == td {
+            return 1;
+        }
+        for k in 0..stack.len() {
+            if stack[k] == ft {
+                return 1;
+            }
+        }
+        let mut walked = false;
+        for k in 0..seen.len() {
+            walked = walked || seen[k] == ft;
+        }
+        if walked {
+            return 0;
+        }
+        if depth == BYVAL_MAX_DEPTH {
+            return -1;
+        }
+        seen.push(ft);
+        stack.push(ft);
+        let r = self.tc_holds_by_value(cm, cd, &cgp, &cga, cgn, tm, td, depth + 1, seen, stack);
+        let _ = stack.pop();
+        return r;
+    }
+
     fn tc_holds_by_value(
         self: &mut Self,
         m: ModuleId,
@@ -36950,8 +38589,52 @@ extend TypeChecker {
         td: NodeId,
         depth: i32,
         seen: &mut Vector<TypeId>,
+        stack: &mut Vector<TypeId>,
     ) i32 {
         let a = self.mod_ast(m);
+        if self.has_gen_syntax && unsafe (*a).at_const(d).kind == NodeKind::NODE_STRUCT && unsafe (*a).ext(d).aggregate.is_generative {
+            let ng = unsafe (*a).ext(d).aggregate.generics.len;
+            let mut gty = TYPE_NONE;
+            if ng == 0 {
+                gty = unsafe (*self.cur_ast()).intern_type(
+                    Ty { kind: TYPE_STRUCT, qualifier: 0, concrete: true, module: m, as_data: TyAs { decl: d } },
+                );
+            } else if gn >= ng as i32 {
+                let mut concrete = true;
+                for k in 0..ng {
+                    let arg = ga[k as usize];
+                    if arg == TYPE_NONE || !self.type_at(arg).concrete {
+                        concrete = false;
+                        break;
+                    }
+                }
+                if concrete {
+                    gty = unsafe (*self.cur_ast()).intern_instance(m, d, &ga[0], ng as u8);
+                }
+            }
+            if gty == TYPE_NONE {
+                return 0;
+            }
+            self.gen_cycle = false;
+            let gi = self.tc_gen_expand(gty, tok::Span::empty(), false);
+            if gi == -2 || self.gen_cycle {
+                return 1;
+            }
+            if gi < 0 || !self.gen_infos[gi as usize].ok {
+                return 0;
+            }
+            let mut ftys = Vector::<TypeId>::with_capacity(self.gen_infos[gi as usize].fields.len());
+            for fi in 0..self.gen_infos[gi as usize].fields.len() {
+                ftys.push(self.gen_infos[gi as usize].fields.at(fi).ty);
+            }
+            for fi in 0..ftys.len() {
+                let r = self.tc_holds_by_value_field(ftys[fi], tm, td, depth, seen, stack);
+                if r != 0 {
+                    return r;
+                }
+            }
+            return 0;
+        }
         let members = unsafe (*a).ext(d).aggregate.members;
         for i in 0..members.len {
             let mid = unsafe (*a).list(members)[i as usize];
@@ -36971,6 +38654,9 @@ extend TypeChecker {
                 }
                 let lt = self.lower_type_in(m, tn);
                 let mut ft = self.subst_type(lt, &gp[0], &ga[0], gn);
+                if ft == TYPE_NONE || ft == TYPE_ERROR {
+                    continue;
+                }
                 let mut y = *self.type_at(ft);
                 while y.kind == TypeKind::TYPE_ARRAY {
                     ft = y.as_data.elem;
@@ -37003,6 +38689,11 @@ extend TypeChecker {
                 if cm == tm && cd == td {
                     return 1;
                 }
+                for k in 0..stack.len() {
+                    if stack[k] == ft {
+                        return 1;
+                    }
+                }
                 let mut walked = false;
                 for k in 0..seen.len() {
                     walked = walked || seen[k] == ft;
@@ -37014,7 +38705,9 @@ extend TypeChecker {
                     return -1;
                 }
                 seen.push(ft);
-                let r = self.tc_holds_by_value(cm, cd, &cgp, &cga, cgn, tm, td, depth + 1, seen);
+                stack.push(ft);
+                let r = self.tc_holds_by_value(cm, cd, &cgp, &cga, cgn, tm, td, depth + 1, seen, stack);
+                let _ = stack.pop();
                 if r != 0 {
                     return r;
                 }
@@ -37023,7 +38716,7 @@ extend TypeChecker {
         return 0;
     }
 
-    fn check_item(self: &mut Self, id: NodeId) {
+    pub(package) fn check_item(self: &mut Self, id: NodeId) {
         self.tc_attr_exprs(id);
         let a = self.cur_ast();
         let nk = unsafe (*a).at_const(id).kind;
@@ -37223,7 +38916,7 @@ extend TypeChecker {
                     let rt = self.tc_result_type(id);
                     self.tc_contracts(id, rt);
                 }
-                if fnd.body != NODE_NONE && !fnd.is_intrinsic() {
+                if fnd.body != NODE_NONE && !fnd.is_intrinsic() && !self.in_gen_extend {
                     // An `unsafe fn` body is one big unsafe context: raw-pointer work inside needs
                     // no per-statement markers; the safety obligation sits at the call sites. A naked
                     // function's `@unsafe` is the marker of its assembly.
@@ -37348,6 +39041,23 @@ extend TypeChecker {
                 let agg = unsafe (*a).ext(id).aggregate;
                 let members = agg.members;
                 let packed = nk == NodeKind::NODE_STRUCT && self.tc_attr(self.cur_module(), id, AttrKind::ATTR_PACKED) != null;
+                if agg.is_generative {
+                    self.tc_gen_validate_list(members, false);
+                    if agg.generics.len == 0 {
+                        let sty = unsafe (*self.cur_ast()).intern_type(
+                            Ty {
+                                kind: TYPE_STRUCT,
+                                qualifier: 0,
+                                concrete: true,
+                                module: self.cur_module(),
+                                as_data: TyAs { decl: id },
+                            },
+                        );
+                        let sp = unsafe (*self.cur_ast()).at_const(id).span;
+                        let _ = self.tc_gen_expand(sty, sp, true);
+                    }
+                    return;
+                }
                 if agg.is_tuple {
                     for i in 0..members.len {
                         let mid = unsafe (*self.cur_ast()).list(members)[i as usize];
@@ -37422,6 +39132,7 @@ extend TypeChecker {
                     self.tc_ordered(id, agg, packed);
                 }
                 let mut seen = Vector::<TypeId>::new();
+                let mut stack = Vector::<TypeId>::new();
                 let no_params = Defs8 {};
                 let no_args = Tys8 {};
                 let held = self.tc_holds_by_value(
@@ -37434,6 +39145,7 @@ extend TypeChecker {
                     id,
                     0,
                     &mut seen,
+                    &mut stack,
                 );
                 if held == 1 {
                     let sp = unsafe (*self.cur_ast()).at_const(id).span;
@@ -37478,8 +39190,10 @@ extend TypeChecker {
                 }
                 let saved = self.current_self;
                 let saved_impl = self.current_extend;
+                let saved_ge = self.in_gen_extend;
                 self.current_self = unsafe (*a).resolution(tgt);
                 self.current_extend = id;
+                self.in_gen_extend = td.node != NODE_NONE && self.tc_is_gen_struct(td.module, td.node);
                 self.tc_check_ext_target(id);
                 self.tc_check_receivers(id);
                 if unsafe (*self.cur_ast()).ext(id).extend_def.interface_type != NODE_NONE {
@@ -37490,6 +39204,7 @@ extend TypeChecker {
                 self.check_associated(unsafe (*self.cur_ast()).ext(id).extend_def.items);
                 self.current_self = saved;
                 self.current_extend = saved_impl;
+                self.in_gen_extend = saved_ge;
             },
             NODE_CONST => {
                 // The declaration's own record (`decl_type_in`): the lowering reads the slot.

@@ -1178,6 +1178,7 @@ pub(package) fn recompile(
         let old_sc = p.modules[i].ast.get_ref().shape_children;
         let _ = replace(p.modules[i].ast.get_mut(), na);
         p.modules[i].ast.get_mut().module = i as ModuleId;
+        p.refresh_gen_syntax();
         p.modules[i].src_id = dutil::str_id(&ns9);
         p.modules[i].mtime = 0;
         p.modules[i].source = ns9;
@@ -2817,6 +2818,7 @@ pub(package) fn probe_begin(p: &mut loader::Package, target: i32, mi: usize, syn
     let old_sn = p.modules[mi].ast.get_ref().shape_nodes;
     let old_sc = p.modules[mi].ast.get_ref().shape_children;
     sv.ast = replace(p.modules[mi].ast.get_mut(), na);
+    p.refresh_gen_syntax();
     sv.source = replace(&mut p.modules[mi].source, ns);
     sv.src_id = p.modules[mi].src_id;
     sv.mtime = p.modules[mi].mtime;
@@ -2827,12 +2829,14 @@ pub(package) fn probe_begin(p: &mut loader::Package, target: i32, mi: usize, syn
     if old_sn == 0 || old_sh != new_a.shape_hash || old_sn != new_a.shape_nodes || old_sc != new_a.shape_children {
         let _ = replace(p.modules[mi].ast.get_mut(), replace(&mut sv.ast, Ast::new(0)));
         p.modules[mi].source = replace(&mut sv.source, String::new());
+        p.refresh_gen_syntax();
         return sv;
     }
     let mut scratch = Vector::<DiagRec>::new();
     if !lsp_resolve_module(p, mi, false, &mut scratch) {
         let _ = replace(p.modules[mi].ast.get_mut(), replace(&mut sv.ast, Ast::new(0)));
         p.modules[mi].source = replace(&mut sv.source, String::new());
+        p.refresh_gen_syntax();
         return sv;
     }
     p.reset_module_states(mi);

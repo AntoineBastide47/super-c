@@ -43,6 +43,12 @@ in place by move. Downstream stages never see sugar nodes.
   coercions, captures, integer pattern values, format/compound-assign/string-switch lowerings,
   and constant attribute args. Rejected nodes carry `TYPE_ERROR` (suppressed downstream;
   `assert_no_error_type` rejects any surviving `TYPE_ERROR`).
+- `gen_struct::desugar_package` (`src/typechecker/gen_struct.spc`) runs right after typecheck
+  (instant no-op when `!Package::has_generative_structs()`): expands concrete generative structs
+  and struct-literal `inline for` blocks to plain concrete structs and methods in deterministic
+  order, remaps concrete uses across user modules, and populates `Package.gen_ty_map` /
+  `Package.gen_fn_map` (bridged by `InstGraph`, `Mangler`, `Lowerer`, `Interp`, `cemit`, and
+  `borrowck/facts.spc` for generic functions).
 - `discharge_obligations` verifies deferred reflection-bound obligations (`fields`/`variants`/
   `payloads`) across modules and generic interface defaults.
 - **Freeze point:** all semantic decision tables become read-only at typecheck completion; only
