@@ -27957,3 +27957,35 @@ b3(v10: i8, v11: i64, v12: i64):
     let a3: []u64 = [29, 0];
     same_result(&before, &after, "f", a3, 0);
 }
+
+@test
+fn val_param_cycle_forwarded_load() {
+    let lir = M"(lir ptr 8
+sym @pick_i64 fn global
+sym @param_cycle_forwarded_load fn global
+fn @pick_i64
+  sig (i8, i64, i64) -> i64
+  bool p0
+b0(v0: i8, v1: i64, v2: i64):
+  br v0, b1(v1), b1(v2)
+b1(v3: i64):
+  ret v3
+fn @param_cycle_forwarded_load
+  sig (i8, i64) -> i64
+  bool p0
+  slot s0 size 8 align 3
+b0(v0: i8, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  store v1, v2 align 3
+  v4 = load.i64 v2 align 3
+  v5 = call.i64 @pick_i64(v0, v3, v4) : (i8, i64, i64) -> i64
+  ret v5
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    let f_args: []u64 = [0, 2056];
+    same_result(&before, &after, "param_cycle_forwarded_load", f_args, 2056);
+    let t_args: []u64 = [1, 2056];
+    same_result(&before, &after, "param_cycle_forwarded_load", t_args, 0);
+}

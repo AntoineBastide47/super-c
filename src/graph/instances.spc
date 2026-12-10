@@ -13,6 +13,7 @@ import lexer::token as tok;
 import lexer::token_type as tt;
 import typechecker::typechecker as tc;
 import ir::inline as inl;
+import std::simd;
 
 /// Record kinds.
 pub(package) const IG_AGG: u8 = 0; // generic struct/enum instantiation
@@ -62,16 +63,16 @@ struct ExtRow {
 }
 
 // What an extend's target syntax says about the instances it applies to, read once per `exts` row:
-// `ext_applies` and `bind_ext_keys` ask per record and per call site.
+// `ext_applies` and `bind_ext_keys` ask per record and per call site. Packed to 24 bytes.
 struct ExtShape {
-    pub(package) ident: bool, // `ext_is_identity`: applies to every instance, binding its parameters in order
-    pub(package) inst: bool, // the target is an instance type
-    pub(package) wide: bool, // more generic parameters than an application check tracks
     pub(package) np: u32, // `ext_arity`: the leading target arguments the extend constrains
     pub(package) pn: u32, // the target's argument count
     pub(package) xs: u32, // its first `XSlot` in `xslots` (`np` of them)
     pub(package) ss: u32, // its first `ESig` in `esigs`
     pub(package) sn: u32, // its `ESig` count
+    pub(package) ident: bool, // `ext_is_identity`: applies to every instance, binding its parameters in order
+    pub(package) inst: bool, // the target is an instance type
+    pub(package) wide: bool, // more generic parameters than an application check tracks
     pub(package) keyed: bool, // `ext_keyed`: a use names every parameter, in order; no target instance binds them
 }
 
@@ -133,12 +134,46 @@ pub(package) struct LenFault {
 
 /// The package's closed set of generic instantiations, reached by walking every live body's
 /// demands to a fixpoint; records are deduplicated by (kind, def, argument keys).
+/// Hot interning, edge-recording, and walk fields are packed contiguously at the start; the two
+/// large embedded `Lowerer` scratch states and cold fault/output buffers sit at the end.
 pub(package) struct InstGraph {
     pub(package) pkg: *const loader::Package,
     pub(package) recs: Vector<InstRec>,
     pub(package) keys: Vector<ArgKey>, // flat argument-key pool
-    index: Vector<u32>, // open addressing over recs (hash lookup, exact compare)
+    index: Vector<u32>, // open addressing over recs (linear SIMD tag probe, exact compare)
+    index_ctrl: Vector<u8>, // 1-byte hash tags (0 = empty, tag | 0x80 = occupied) + 16 mirrored tail bytes
+    // The argument keys of the record being interned: every add() reads this buffer, so the hot
+    // walk never allocates a per-record key vector.
+    argbuf: Vector<ArgKey>,
+    // Per record: RF_* bits. A speculative record comes from signature propagation or the demand
+    // cross product (or from expanding such a record) and may never be emitted, so its length
+    // faults are not errors. A demand from a root or a demanded record promotes it, and a promoted
+    // record that was already walked walks again, demanded.
+    flags: Vector<u8>,
+    // Per record: what created it, to locate its demand site: ORG_BODY | a kept body index, ORG_MEMBER
+    // | (module << 32 | member type node), or 0.
+    origin: Vector<u64>,
+    cur_org: u64, // the origin of records added now
+    cur_rec: u32, // the record being expanded (IG_NONE = a root)
+    cur_unit: u32,
+    in_spec: bool, // records added now are speculative
+    pub(package) overflow: bool, // budget exhausted; the report marks itself partial
+    fault_hit: bool,
+    step_fault: bool,
+    budget: u32,
     cursor: usize, // worklist: recs[cursor..] await expansion
+    // Reachability: unit keys by dense id (`UNIT_DEAD`, then `UNIT_ROOT`), the index of the keys, the
+    // references between units (`esrc[i]` references `edst[i]`), the unit the walk runs in, and a
+    // filter of the references just recorded (most repeat within a walk).
+    unit_key: Vector<u64>,
+    unit_ix: Map<u64, u32>,
+    erecent: Vector<u64>,
+    esrc: Vector<u32>,
+    edst: Vector<u32>,
+    // Final ids already fully walked by note_type under an EMPTY frame by a demanded walk: bodies
+    // name the same interned types over and over, and a completed depth-0 walk covers every revisit.
+    // A speculative walk sets no entry: a later demanded walk must still promote what it reaches.
+    noted: Vector<bool>,
     exts: Vector<ExtRow>, // every extend in the package with a resolved target declaration
     // Indexes over `exts`: expansion asks per call site and per aggregate record, so owner and
     // target lookups must not rescan the extend list.
@@ -156,10 +191,6 @@ pub(package) struct InstGraph {
     step_head: Map<u64, u32>,
     step_next: Vector<u32>,
     step_base: Vector<u32>,
-    // Final ids already fully walked by note_type under an EMPTY frame by a demanded walk: bodies
-    // name the same interned types over and over, and a completed depth-0 walk covers every revisit.
-    // A speculative walk sets no entry: a later demanded walk must still promote what it reaches.
-    noted: Vector<bool>,
     // Demand cross product cursors: per demanded method declaration, how many records of its
     // target's instance group it has paired.
     // Groups only grow in record order, so a round pairs each declaration with the new records
@@ -177,15 +208,6 @@ pub(package) struct InstGraph {
     // add bodies.
     kept: Vector<irl::KeptBody>,
     kept_box: Vector<Box<irl::KeptBody>>,
-    // The argument keys of the record being interned: every add() reads this buffer, so the hot
-    // walk never allocates a per-record key vector.
-    argbuf: Vector<ArgKey>,
-    /// The shared scratch Lowerer: every body lowers through its (capacity-retaining) pools, and
-    /// only an exact-size compact copy lands in `kept`: no growth chains, no retained slack.
-    low: irl::Lowerer,
-    // The scratch Lowerer of the constant initializers `collect` walks: a walk can lower a body
-    // through `low`, never another constant.
-    clow: irl::Lowerer,
     wcache: Vector<WalkCache>, // per slot
     wpool: Vector<u32>, // the lists of every `wcache` entry
     // The cache being built stamps every type it lists with its slot + 1: final ids in `wt_stamp`
@@ -202,33 +224,16 @@ pub(package) struct InstGraph {
     /// TU, so nothing seeds from its bodies: the instances they alone reach would land in the shared
     /// type header with no code naming them.
     live: *const bool,
-    pub(package) bodies: u64, // walked body count (roots + expansions)
-    pub(package) rounds: u64, // worklist drains until the demand cross product added nothing
-    pub(package) overflow: bool, // budget exhausted; the report marks itself partial
-    budget: u32,
-    pub(package) faults: Vector<LenFault>,
-    // The message of a length fault a type walk found and its caller has not located yet.
-    fault_msg: String,
-    fault_hit: bool,
-    // The record being expanded failed one of its const-generic steps: that step is the
-    // instantiation's error, and the type walks report no finding of their own for it (a step
-    // that overflows usually makes the whole expression overflow too).
-    step_fault: bool,
-    // Per record: what created it, to locate its demand site: ORG_BODY | a kept body index, ORG_MEMBER
-    // | (module << 32 | member type node), or 0.
-    origin: Vector<u64>,
-    cur_org: u64, // the origin of records added now
-    cur_rec: u32, // the record being expanded (IG_NONE = a root)
-    // Per record: RF_* bits. A speculative record comes from signature propagation or the demand
-    // cross product (or from expanding such a record) and may never be emitted, so its length
-    // faults are not errors. A demand from a root or a demanded record promotes it, and a promoted
-    // record that was already walked walks again, demanded.
-    flags: Vector<u8>,
-    in_spec: bool, // records added now are speculative
     redo: Vector<u32>, // promoted records to walk again
     // Cleared frames for reuse (`take_frame`): every record expansion builds a frame, and a fresh
     // one per record would be an allocation per record.
     spool: Vector<Vector<Subst>>,
+    pub(package) bodies: u64, // walked body count (roots + expansions)
+    pub(package) rounds: u64, // worklist drains until the demand cross product added nothing
+    // Cold diagnostics, static-demand, reachability output, and large scratch Lowerers.
+    pub(package) faults: Vector<LenFault>,
+    // The message of a length fault a type walk found and its caller has not located yet.
+    fault_msg: String,
     // `check_ty`'s finding: the aggregate member holding the length (decl node NODE_NONE = the
     // checked type itself holds it).
     chk_decl: DefId,
@@ -238,17 +243,14 @@ pub(package) struct InstGraph {
     // `free`, in that order, deduplicated, each a method of a generic extend without generics of
     // its own.
     dm_static: Vector<DefId>,
-    // Reachability: unit keys by dense id (`UNIT_DEAD`, then `UNIT_ROOT`), the index of the keys, the
-    // references between units (`esrc[i]` references `edst[i]`), the unit the walk runs in, and a
-    // filter of the references just recorded (most repeat within a walk).
-    unit_key: Vector<u64>,
-    unit_ix: Map<u64, u32>,
-    esrc: Vector<u32>,
-    edst: Vector<u32>,
-    cur_unit: u32,
-    erecent: Vector<u64>,
     /// The concrete functions `reach` found, as `module << 32 | node`.
     pub(package) reached: Set<u64>,
+    /// The shared scratch Lowerer: every body lowers through its (capacity-retaining) pools, and
+    /// only an exact-size compact copy lands in `kept`: no growth chains, no retained slack.
+    low: irl::Lowerer,
+    // The scratch Lowerer of the constant initializers `collect` walks: a walk can lower a body
+    // through `low`, never another constant.
+    clow: irl::Lowerer,
 }
 
 // Reachability unit keys, the kind in the top bits: a record (its id), a concrete function, a concrete
@@ -304,22 +306,20 @@ extend InstGraph {
 
     // The dense id of unit `key`, interned on first use.
     fn unit(self: &mut Self, key: u64) u32 {
-        if self.unit_key.len() == 0 {
+        if unlikely(self.unit_key.len() == 0) {
             self.unit_key.push(0xFFFFFFFFFFFFFFFFu64);
             self.unit_key.push(U_ROOT);
             self.unit_ix.insert(U_ROOT, UNIT_ROOT);
             self.erecent.resize_default(EDGE_RECENT);
         }
-        switch self.unit_ix.get(&key) {
-            Some(v) => {
-                return *v;
+        return switch self.unit_ix.entry(key) {
+            Occupied(o) => *o.get(),
+            Vacant(v) => {
+                let id = self.unit_key.len() as u32;
+                self.unit_key.push(key);
+                *v.insert(id)
             },
-            None => {},
-        }
-        let id = self.unit_key.len() as u32;
-        self.unit_key.push(key);
-        self.unit_ix.insert(key, id);
-        return id;
+        };
     }
 
     // Run the walks that follow in unit `key`; returns the unit to restore.
@@ -370,11 +370,47 @@ extend InstGraph {
 
     /// Bytes the argument keys, records and index hold (SC_TYPE_STATS).
     pub(package) const fn retained_bytes(self: &Self) u64 {
-        return (self.keys.len() * sizeof(ArgKey) + self.recs.len() * sizeof(InstRec) + self.index.len() * 4) as u64;
+        return (self.keys.len() * sizeof(ArgKey) + self.recs.len() * sizeof(InstRec) + self.index.len() * 4 + self.index_ctrl.len()) as u64;
+    }
+
+    @noinline
+    fn grow_index(self: &mut Self) {
+        let mut cap: usize = 64;
+        for _ in 0..64 {
+            if cap >= (self.recs.len() + 1) * 4 {
+                break;
+            }
+            cap = cap * 2;
+        }
+        let mask = cap - 1;
+        let mut nix = Vector::<u32>::with_capacity(cap);
+        nix.assign_fill(cap, IG_NONE);
+        let mut nctrl = Vector::<u8>::with_capacity(cap + 16);
+        nctrl.resize_default(cap + 16);
+        let ncp = nctrl.as_mut_ptr();
+        let nip = nix.as_mut_ptr();
+        for r in 0..self.recs.len() {
+            let rh = self.recs.at(r).hash;
+            let rtag = (rh >> 57) as u8 | 0x80u8;
+            let mut i2 = rh as usize & mask;
+            for _ in 0..cap {
+                if unsafe ncp[i2] == 0 {
+                    unsafe ncp[i2] = rtag;
+                    if i2 < 16 {
+                        unsafe ncp[cap + i2] = rtag;
+                    }
+                    unsafe nip[i2] = r as u32;
+                    break;
+                }
+                i2 = i2 + 1 & mask;
+            }
+        }
+        self.index = nix;
+        self.index_ctrl = nctrl;
     }
 
     const fn spend(self: &mut Self, n: u32) bool {
-        if self.budget < n {
+        if unlikely(self.budget < n) {
             self.budget = 0;
             self.overflow = true;
             return false;
@@ -389,7 +425,7 @@ extend InstGraph {
     pub(package) fn add(self: &mut Self, kind: u8, def: DefId, fresh: &mut bool) u32 {
         let ts = unsafe TS_ON;
         let mut t0: u64 = 0;
-        if ts {
+        if unlikely(ts) {
             ts_add(TS_IGADD, 1);
             t0 = ts_now();
         }
@@ -398,36 +434,63 @@ extend InstGraph {
         for i in 0..self.argbuf.len() {
             h = skey_mix(h, self.argbuf.at(i).ty);
         }
-        if self.index.len() == 0 || (self.recs.len() + 1) * 4 >= self.index.len() * 3 {
-            let mut cap: usize = 64;
-            while cap < (self.recs.len() + 1) * 4 {
-                cap = cap * 2;
-            }
-            let mut nix = Vector::<u32>::with_capacity(cap);
-            for _ in 0..cap {
-                nix.push(IG_NONE);
-            }
-            for r in 0..self.recs.len() {
-                let rh = self.recs.at(r).hash;
-                let mut i2 = rh as usize & cap - 1;
-                let step2 = (rh >> 32) as usize | 1;
-                while nix[i2] != IG_NONE {
-                    i2 = i2.wrapping_add(step2) & cap - 1;
-                }
-                nix.set(i2, r as u32);
-            }
-            self.index = nix;
+        if unlikely(self.index.len() == 0 || (self.recs.len() + 1) * 4 >= self.index.len() * 3) {
+            self.grow_index();
         }
-        let mask = self.index.len() - 1;
-        let mut i = h as usize & mask;
-        let step = (h >> 32) as usize | 1;
-        // An odd step visits every slot of the power-of-two table, and the load bound keeps one free.
-        let mut probes: usize = 0;
-        loop {
-            assert(probes < self.index.len(), "the instance index keeps a free slot");
-            probes += 1;
-            let cur = self.index[i];
-            if cur == IG_NONE {
+        let cap = self.index.len();
+        let mask = cap - 1;
+        let tag = (h >> 57) as u8 | 0x80u8;
+        let vtag = u8x16::splat(tag);
+        let vzero = u8x16::splat(0u8);
+        let cp = self.index_ctrl.as_ptr();
+        let ip = self.index.as_ptr();
+        let mut pos = h as usize & mask;
+        let max_groups = (cap >> 4) + 1;
+        for _g in 0..max_groups {
+            let grp = unsafe simd::load_unaligned::<u8, 16>(cp + pos);
+            let mut mm = grp.equal(vtag).to_bits();
+            for _m in 0..16 {
+                if mm == 0 {
+                    break;
+                }
+                let bit = mm.trailing_zeros();
+                mm &= mm - 1;
+                let slot = pos + bit & mask;
+                let cur = unsafe ip[slot];
+                let r = self.recs.at(cur as usize);
+                if r.hash == h && r.kind == kind && r.def.module == def.module && r.def.node == def.node && r.args_len as usize == self.argbuf.len() {
+                    let mut eq = true;
+                    for k in 0..r.args_len {
+                        if self.keys.at((r.args_start + k) as usize).ty != self.argbuf.at(k as usize).ty {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    if eq {
+                        let fl = self.flags[cur as usize];
+                        if !self.in_spec && (fl & RF_SPEC) != 0 {
+                            self.flags.set(cur as usize, fl & ~(RF_SPEC | RF_DEAD));
+                            if (fl & RF_WALKED) != 0 {
+                                self.redo.push(cur);
+                            }
+                            // The pairings skipped it: pair every group again from its start (`add` keeps the
+                            // pairs already made).
+                            self.pair_cur.clear();
+                        }
+                        *fresh = false;
+                        self.edge(U_REC | cur as u64);
+                        if unlikely(ts) {
+                            ts_add(TS_IGADD_HIT, 1);
+                            ts_add(TS_IGADD_NS, ts_now() - t0);
+                        }
+                        return cur;
+                    }
+                }
+            }
+            let em = grp.equal(vzero).to_bits();
+            if em != 0 {
+                let bit = em.trailing_zeros();
+                let slot = pos + bit & mask;
                 let start = self.keys.len() as u32;
                 for k in 0..self.argbuf.len() {
                     self.keys.push(*self.argbuf.at(k));
@@ -458,45 +521,22 @@ extend InstGraph {
                     },
                 );
                 let id = self.recs.len() as u32 - 1;
-                self.index.set(i, id);
+                self.index.set(slot, id);
+                self.index_ctrl.set(slot, tag);
+                if slot < 16 {
+                    self.index_ctrl.set(cap + slot, tag);
+                }
                 *fresh = true;
                 self.edge(U_REC | id as u64);
-                if ts {
+                if unlikely(ts) {
                     ts_add(TS_IGADD_NS, ts_now() - t0);
                 }
                 return id;
             }
-            let r = self.recs.at(cur as usize);
-            if r.hash == h && r.kind == kind && r.def.module == def.module && r.def.node == def.node && r.args_len as usize == self.argbuf.len() {
-                let mut eq = true;
-                for k in 0..r.args_len {
-                    if self.keys.at((r.args_start + k) as usize).ty != self.argbuf.at(k as usize).ty {
-                        eq = false;
-                        break;
-                    }
-                }
-                if eq {
-                    let fl = self.flags[cur as usize];
-                    if !self.in_spec && (fl & RF_SPEC) != 0 {
-                        self.flags.set(cur as usize, fl & ~(RF_SPEC | RF_DEAD));
-                        if (fl & RF_WALKED) != 0 {
-                            self.redo.push(cur);
-                        }
-                        // The pairings skipped it: pair every group again from its start (`add` keeps the
-                        // pairs already made).
-                        self.pair_cur.clear();
-                    }
-                    *fresh = false;
-                    self.edge(U_REC | cur as u64);
-                    if ts {
-                        ts_add(TS_IGADD_HIT, 1);
-                        ts_add(TS_IGADD_NS, ts_now() - t0);
-                    }
-                    return cur;
-                }
-            }
-            i = i.wrapping_add(step) & mask;
+            pos = pos + 16 & mask;
         }
+        assert(false, "the instance index keeps a free slot");
+        return 0;
     }
 
     // The nesting depth of `t` through element types and instance arguments, capped at
@@ -2186,12 +2226,12 @@ extend InstGraph {
                 continue;
             }
             let key = skey_mix(0, rec.def.module as u64 << 32 | rec.def.node as u64);
-            let gi = switch gk.get(&key) {
-                Some(v) => *v,
-                None => {
-                    gk.insert(key, groups.len() as u64);
+            let gi = switch gk.entry(key) {
+                Occupied(o) => *o.get(),
+                Vacant(v) => {
+                    let id = groups.len() as u64;
                     groups.push(Vector::<u32>::new());
-                    groups.len() as u64 - 1
+                    *v.insert(id)
                 },
             };
             groups[gi as usize].push(r as u32);
@@ -3114,48 +3154,46 @@ extend InstGraph {
     // The `kept` index of `(m, node)`'s lowering, lowering it on first demand; -1 = cannot lower.
     fn body_idx(self: &mut Self, m: ModuleId, node: NodeId, closure: bool) i64 {
         let key = skey_mix(0, m as u64 << 32 | node as u64);
-        let hit = switch self.kept_ix.get(&key) {
-            Some(v) => (*v) as i64,
-            None => (-2) as i64,
+        return switch self.kept_ix.entry(key) {
+            Occupied(o) => (*o.get()) as i64,
+            Vacant(v) => {
+                let mut kb = irl::KeptBody::empty(m, node);
+                let mut ki: i64 = -1;
+                if self.keep != null {
+                    let kp = unsafe &mut *self.keep;
+                    ki = (switch kp.ix.get(&key) {
+                        Some(v2) => (*v2) as i64,
+                        None => -1,
+                    });
+                    if ki >= 0 {
+                        assert(kp.viewers == 0);
+                        kb = replace(&mut kp.kept[ki as usize], irl::KeptBody::empty(m, node));
+                    }
+                }
+                if ki < 0 {
+                    self.low.retarget(m);
+                    let ok = if closure {
+                        self.low.lower_closure_body(node)
+                    } else {
+                        self.low.lower_fn(node)
+                    };
+                    if !ok {
+                        v.insert(ki as u64);
+                        return ki;
+                    }
+                    kb = irl::KeptBody::copy(&self.low.body, &self.low.closures);
+                }
+                let slot = self.wcache.len() as i64;
+                if self.kept.len() < self.kept.capacity() {
+                    self.kept.push(kb);
+                } else {
+                    self.kept_box.push(Box::new(kb));
+                }
+                self.wcache.push(WalkCache { built: false });
+                v.insert(slot as u64);
+                slot
+            },
         };
-        if hit != -2 {
-            return hit;
-        }
-        let mut kb = irl::KeptBody::empty(m, node);
-        let mut ki: i64 = -1;
-        if self.keep != null {
-            let kp = unsafe &mut *self.keep;
-            ki = (switch kp.ix.get(&key) {
-                Some(v) => (*v) as i64,
-                None => -1,
-            });
-            if ki >= 0 {
-                assert(kp.viewers == 0);
-                kb = replace(&mut kp.kept[ki as usize], irl::KeptBody::empty(m, node));
-            }
-        }
-        if ki < 0 {
-            self.low.retarget(m);
-            let ok = if closure {
-                self.low.lower_closure_body(node)
-            } else {
-                self.low.lower_fn(node)
-            };
-            if !ok {
-                self.kept_ix.insert(key, ki as u64);
-                return ki;
-            }
-            kb = irl::KeptBody::copy(&self.low.body, &self.low.closures);
-        }
-        let slot = self.wcache.len() as i64;
-        if self.kept.len() < self.kept.capacity() {
-            self.kept.push(kb);
-        } else {
-            self.kept_box.push(Box::new(kb));
-        }
-        self.wcache.push(WalkCache { built: false });
-        self.kept_ix.insert(key, slot as u64);
-        return slot;
     }
 
     /// The body of slot `ki` (a `kept_ix` value).
@@ -3180,13 +3218,17 @@ extend InstGraph {
             return;
         }
         if (t & TYPE_PROV) != 0 {
-            let seen = switch self.wt_seen.get(&(t as u64)) {
-                Some(v) => *v == stamp as u64,
-                None => false,
-            };
-            if !seen {
-                self.wt_seen.insert(t, stamp);
-                self.wpool.push(t);
+            switch self.wt_seen.entry(t) {
+                Occupied(mut o) => {
+                    if *o.get() != stamp as u64 {
+                        *o.get_mut() = stamp;
+                        self.wpool.push(t);
+                    }
+                },
+                Vacant(v) => {
+                    v.insert(stamp);
+                    self.wpool.push(t);
+                },
             }
             return;
         }
@@ -3838,9 +3880,7 @@ extend InstGraph {
                         let mid = unsafe a.list(ms)[j as usize];
                         let key = skey_mix(0, m as u64 << 32 | mid as u64);
                         // The first interface listing a member owns it, as `iface_of_member` finds.
-                        if !self.iface_of.contains_key(&key) {
-                            self.iface_of.insert(key, nid);
-                        }
+                        self.iface_of.entry(key).or_insert(nid);
                     }
                     continue;
                 }
@@ -3883,12 +3923,16 @@ extend InstGraph {
                     continue;
                 }
                 let key = skey_mix(0, m as u64 << 32 | st.owner as u64);
-                let next = switch self.step_head.get(&key) {
-                    Some(v) => *v,
-                    None => IG_NONE,
-                };
-                self.step_next.set(base as usize + i, next);
-                self.step_head.insert(key, base + i as u32);
+                switch self.step_head.entry(key) {
+                    Occupied(mut o) => {
+                        self.step_next.set(base as usize + i, *o.get());
+                        *o.get_mut() = base + i as u32;
+                    },
+                    Vacant(v) => {
+                        self.step_next.set(base as usize + i, IG_NONE);
+                        v.insert(base + i as u32);
+                    },
+                }
             }
         }
         // Chain the rows per target back to front, so each chain lists its rows in `exts` order.
@@ -3897,9 +3941,17 @@ extend InstGraph {
         while x > 0 {
             x -= 1;
             let row = *self.exts.at(x);
-            let d = DefId { module: row.dmod, node: row.ddecl };
-            self.ext_next.set(x, self.ext_first(d));
-            self.ext_head.insert(skey_mix(0, row.dmod as u64 << 32 | row.ddecl as u64), x as u32);
+            let key = skey_mix(0, row.dmod as u64 << 32 | row.ddecl as u64);
+            switch self.ext_head.entry(key) {
+                Occupied(mut o) => {
+                    self.ext_next.set(x, *o.get());
+                    *o.get_mut() = x as u32;
+                },
+                Vacant(v) => {
+                    self.ext_next.set(x, IG_NONE);
+                    v.insert(x as u32);
+                },
+            }
         }
         for m in 0..p.modules.len() {
             if !p.modules.at(m).has_ast || self.module_elided(m) {

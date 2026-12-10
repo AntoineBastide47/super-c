@@ -77,5 +77,10 @@ Do not retry these rejected levers without new evidence:
   guards on constant div/shift (`-O2` removes; native `switch` for `match` did win ~9% on lexer);
   parallel instance drain with 1 shard/demand (9x slower; keep `2 * jobs` waves); parallel
   `InstGraph.collect` (breaks canonical discovery order); copying kept bodies (+76 MiB RSS).
+- **Prover/SAT:** contiguous per-literal watch slabs or splitting original binary watches ahead of
+  original long watches (breaks LIFO clause-loading search order on float/bounds proofs and
+  regresses wall time via per-literal reset/compaction overhead; keep exact LIFO `wlink` order with
+  inline clause headers, zero-`pool` binary clauses, and packed 16 B `VarData`/`DecVar`); partial
+  restart trail reuse (keeps bad decision prefixes across Luby restarts and exhausts step budgets).
 - **Toolchain/architecture:** PGO (`-fprofile-use` regressed borrowck/typecheck ~9%); non-CPU
   test pool sizes; immutable compiler snapshot DB (+44 MiB for serial-only LSP).

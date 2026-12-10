@@ -310,24 +310,40 @@ const HINT_SAT: u32 = NONE - 1;
 // returns HINT_SAT if satisfied or >= 2 unset literals, NONE if all false (conflict), else the sole unset lit.
 @always_inline
 const fn scan_hint(lp: *const u32, cs: usize, ce: usize, vp: *const u8, nl: u32) u32 {
+    if ce - cs == 2 {
+        let l0 = unsafe lp[cs];
+        let l1 = unsafe lp[cs + 1];
+        if unlikely(l0 >= nl || l1 >= nl) {
+            return HINT_SAT;
+        }
+        let v0 = unsafe vp[l0 as usize];
+        let v1 = unsafe vp[l1 as usize];
+        if unlikely(v0 == 1 || v1 == 1) {
+            return HINT_SAT;
+        }
+        let u0 = v0 == 0;
+        let u1 = v1 == 0 && l1 != l0;
+        if unlikely(u0 && u1) {
+            return HINT_SAT;
+        }
+        return pick(u0, l0, pick(u1, l1, NONE));
+    }
     let mut free = NONE;
+    let mut nfree: u32 = 0;
     for q in cs..ce {
         let l = unsafe lp[q];
-        if l >= nl {
+        if unlikely(l >= nl) {
             return HINT_SAT;
         }
         let v = unsafe vp[l as usize];
-        if v == 1 {
+        if unlikely(v == 1) {
             return HINT_SAT;
         }
-        if v == 0 && l != free {
-            if free != NONE {
-                return HINT_SAT;
-            }
-            free = l;
-        }
+        let is_u = v == 0 && l != free;
+        free = pick(is_u, l, free);
+        nfree += is_u as u32;
     }
-    return free;
+    return pick(nfree > 1, HINT_SAT, free);
 }
 
 // The LRAT checker's clauses (spans into `proof`, zero copy) and grow-only 3-state assignment.
@@ -406,38 +422,37 @@ extend Lrat {
                 }
             }
             let sp_p = self.spans.as_ptr();
-            for j in hs..hs + nh {
-                if holds {
-                    break;
-                }
-                let h = unsafe pf_p[j];
-                if h == 0 || h >= id {
-                    self.undo();
-                    return false;
-                }
-                let res = if h <= m {
-                    let cs = if h == 1 {
-                        0usize
-                    } else {
-                        (unsafe cnf_ep[(h - 2) as usize]) as usize
-                    };
-                    let ce = (unsafe cnf_ep[(h - 1) as usize]) as usize;
-                    if cs > ce || ce > cnf_lits_len {
-                        HINT_SAT
-                    } else {
-                        scan_hint(cnf_lp, cs, ce, vp, nl32)
+            if !holds {
+                for j in hs..hs + nh {
+                    let h = unsafe pf_p[j];
+                    if unlikely(h == 0 || h >= id) {
+                        self.undo();
+                        return false;
                     }
-                } else {
-                    let sp = unsafe sp_p[(h - m - 1) as usize];
-                    scan_hint(pf_p, (sp >> 32) as usize, (sp & 0xFFFFFFFFu64) as usize, vp, nl32)
-                };
-                if res == HINT_SAT {
-                    self.undo();
-                    return false;
-                }
-                if res == NONE {
-                    holds = true;
-                } else {
+                    let res = if h <= m {
+                        let cs = if h == 1 {
+                            0usize
+                        } else {
+                            (unsafe cnf_ep[(h - 2) as usize]) as usize
+                        };
+                        let ce = (unsafe cnf_ep[(h - 1) as usize]) as usize;
+                        if unlikely(cs > ce || ce > cnf_lits_len) {
+                            HINT_SAT
+                        } else {
+                            scan_hint(cnf_lp, cs, ce, vp, nl32)
+                        }
+                    } else {
+                        let sp = unsafe sp_p[(h - m - 1) as usize];
+                        scan_hint(pf_p, (sp >> 32) as usize, (sp & 0xFFFFFFFFu64) as usize, vp, nl32)
+                    };
+                    if unlikely(res == HINT_SAT) {
+                        self.undo();
+                        return false;
+                    }
+                    if unlikely(res == NONE) {
+                        holds = true;
+                        break;
+                    }
                     let rl = res as usize;
                     if unsafe vp[rl] == 0 {
                         unsafe vp[rl] = 1;
@@ -548,8 +563,8 @@ const fn sel_walk<const B: usize>(tm: &Terms<B>, u0: u32, k: u32) (u32, u32) {
     for _s in 0..LIN_MAX {
         let x = tm.ref_at(u);
         if x.op == T_AGG {
-            let v = if kx.op == T_INT && !kx.k.is_negative() && kx.k < wide::<B>(x.b) {
-                tm.args[(x.a + kx.k.to_i64() as u32) as usize]
+            let v = if kx.op == T_INT && !tm.num_ref(kx).is_negative() && *tm.num_ref(kx) < wide::<B>(x.b) {
+                tm.args[(x.a + tm.num_ref(kx).to_i64() as u32) as usize]
             } else {
                 NONE
             };
@@ -560,7 +575,7 @@ const fn sel_walk<const B: usize>(tm: &Terms<B>, u0: u32, k: u32) (u32, u32) {
         }
         let k2 = tm.args[(x.a + 1) as usize];
         let k2x = tm.ref_at(k2);
-        if k2 == k || kx.op == T_INT && k2x.op == T_INT && k2x.k == kx.k {
+        if k2 == k || kx.op == T_INT && k2x.op == T_INT && (k2x.k_ix == kx.k_ix || *tm.num_ref(k2x) == *tm.num_ref(kx)) {
             return tm.args[(x.a + 2) as usize], NONE;
         }
         if kx.op != T_INT || k2x.op != T_INT {
@@ -599,9 +614,11 @@ pub(package) const SEQ_VIEWA: u64 = 10;
 // Whether term `t` applies sequence function `op` (`Prover::sq_of`).
 pub(package) const fn seq_term<const B: usize>(tm: &Terms<B>, t: u32, op: u64) bool {
     let x = tm.ref_at(t);
-    return x.op == T_CALL && x.k.limb(0) == op && x.k.limb(1) == 256 && x.k == Num::<B>::one().shl(72) + u64_val::<B>(
-        op,
-    );
+    if x.op != T_CALL {
+        return false;
+    }
+    let xk = tm.num_ref(x);
+    return xk.limb(0) == op && xk.limb(1) == 256 && *xk == Num::<B>::one().shl(72) + u64_val::<B>(op);
 }
 
 // Whether `b` is the member that element read `a` (`SEQ_AT` of index `i`) names in view `v` of array `x`
@@ -622,7 +639,7 @@ pub(package) const fn seq_fold<const B: usize>(tm: &Terms<B>, a: u32, v: u32, b:
         return false;
     }
     let (ix, kx) = (tm.ref_at(i), tm.ref_at(bx.b));
-    return bx.b == i || ix.op == T_INT && kx.op == T_INT && ix.k == kx.k;
+    return bx.b == i || ix.op == T_INT && kx.op == T_INT && (ix.k_ix == kx.k_ix || *tm.num_ref(ix) == *tm.num_ref(kx));
 }
 
 const fn pair(a: u32, b: u32) u64 {
@@ -1051,7 +1068,9 @@ extend<const B: usize> Kernel<B> {
         if pf.end == X_CONST {
             let x = tm.at(f.a);
             let y = tm.at(f.b);
-            return (x.op == T_INT && y.op == T_INT || x.op == T_BOOL && y.op == T_BOOL) && x.k != y.k;
+            return (x.op == T_INT && y.op == T_INT || x.op == T_BOOL && y.op == T_BOOL) && x.k_ix != y.k_ix && *tm.num_ref(
+                &x,
+            ) != *tm.num_ref(&y);
         }
         return false;
     }
@@ -1074,7 +1093,7 @@ extend<const B: usize> Kernel<B> {
             self.used.push(U_LIT << 32 | f.p as u64);
             let l = st.lits[f.p as usize];
             let c = tm.at(f.b);
-            return l >> 1 == f.a as u64 && tm.is_bool(f.a) && c.op == T_BOOL && c.k == wide::<B>((l & 1) as i64);
+            return l >> 1 == f.a as u64 && tm.is_bool(f.a) && c.op == T_BOOL && c.k_ix == (l & 1) as u32;
         }
         if f.kind == F_TRANS {
             if f.p >= i || f.q >= i {
@@ -1095,7 +1114,7 @@ extend<const B: usize> Kernel<B> {
         if f.kind == F_CONG {
             let x = tm.at(f.a);
             let y = tm.at(f.b);
-            if !same_op(&x, &y) || pooled(x.op) && x.b != y.b {
+            if !same_op(tm, &x, &y) || pooled(x.op) && x.b != y.b {
                 return false;
             }
             // Two constants of one value at two types are one value.
@@ -1143,7 +1162,7 @@ extend<const B: usize> Kernel<B> {
             // Of a downcast `down(y, v)`, the literal of variant `v` joined with `y`.
             let bx = tm.at(x.a);
             let qx = tm.at(f.q);
-            let base = if bx.op == T_DOWN && qx.op == T_AGG && qx.k == bx.k + Num::<B>::one() {
+            let base = if bx.op == T_DOWN && qx.op == T_AGG && *tm.num_ref(&qx) == tm.num(&bx) + Num::<B>::one() {
                 bx.a
             } else {
                 x.a

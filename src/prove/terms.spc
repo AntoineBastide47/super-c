@@ -3,6 +3,7 @@
 // The walk (`prove.spc`) builds them, the solvers (`solver.spc`) decide formulas over them, and the
 // certificate checker (`kernel.spc`) reads them: their meaning here is trusted by all three.
 import ast::ast as *;
+import std::simd;
 
 // The prover's numbers: exact integers of `B` bits. A prover of `B`-bit numbers reads integer types
 // of up to `B - 64` bits (`int_limit`), which leaves room for their sign and sums. A function proves
@@ -255,8 +256,8 @@ const fn compound(op: u8) bool {
 // type, or the same constant, sum, difference, product, negation, quotient or remainder, whose exact
 // value no type changes (a quotient truncates toward zero and a remainder takes the dividend's sign at
 // every type).
-pub(package) const fn same_op<const B: usize>(x: &Term<B>, y: &Term<B>) bool {
-    return x.op == y.op && x.k == y.k && (exact_op(x.op) || x.op == T_INT || x.w == y.w && x.sg == y.sg);
+pub(package) const fn same_op<const B: usize>(tm: &Terms<B>, x: &Term, y: &Term) bool {
+    return x.op == y.op && (x.k_ix == y.k_ix || *tm.num_ref(x) == *tm.num_ref(y)) && (exact_op(x.op) || x.op == T_INT || x.w == y.w && x.sg == y.sg);
 }
 
 // Whether operation `op` has one exact value at every type: a sum, difference, product, negation,
@@ -335,8 +336,9 @@ pub(package) const fn count_key<const B: usize>(kind: i64) Num<B> {
 }
 
 // Whether `x` is a bit count (`count_key`).
-pub(package) const fn is_count<const B: usize>(x: &Term<B>) bool {
-    return x.op == T_CALL && x.b == 1 && count_key::<B>(0) < x.k && x.k <= count_key::<B>(3);
+pub(package) const fn is_count<const B: usize>(tm: &Terms<B>, x: &Term) bool {
+    let k = tm.num(x);
+    return x.op == T_CALL && x.b == 1 && count_key::<B>(0) < k && k <= count_key::<B>(3);
 }
 
 pub(package) const fn exact_w(w: u16) bool {
@@ -344,7 +346,7 @@ pub(package) const fn exact_w(w: u16) bool {
 }
 
 // Whether an integer term is guaranteed to lie in `Terms::range(x.w, x.sg)` without overflow.
-pub(package) const fn bounded_atom<const B: usize>(x: &Term<B>) bool {
+pub(package) const fn bounded_atom(x: &Term) bool {
     if x.w <= W_BOOL || exact_w(x.w) {
         return false;
     }
@@ -365,12 +367,14 @@ const fn fits_in_type(aw: u16, asg: bool, w: u16, sg: bool) bool {
 // The most terms a wrapping sum's equality compares (`Terms::sum_terms`).
 const SUM_TERMS: usize = 64;
 
-pub(package) struct Term<const B: usize> {
-    pub(package) k: Num<B>,
+// 16-byte compact term node (8 terms per 128 B cache line). Numeric payloads live out-of-line in
+// `Terms.nums`, with `k_ix == 0` always `0` and `k_ix == 1` always `1`.
+pub(package) struct Term {
     pub(package) a: u32,
     pub(package) b: u32,
-    pub(package) op: u8,
+    pub(package) k_ix: u32,
     pub(package) w: u16,
+    pub(package) op: u8,
     pub(package) sg: bool,
 }
 
@@ -382,10 +386,18 @@ pub(package) const fn has_k(op: u8) bool {
     return (HAS_K_MASK >> op as u64 & 1u64) != 0;
 }
 
+const CTRL_EMPTY: u8 = 0x80;
+const WIDE_K_MASK: u64 = 1u64 << T_INT as u64 | 1u64 << T_CALL as u64 | 1u64 << T_AGG as u64;
+const OWN_BITTY_MASK: u64 = 1u64 << T_DIV as u64 | 1u64 << T_REM as u64 | 1u64 << T_BAND as u64 | 1u64 << T_BOR as u64 | 1u64 << T_BXOR as u64 | 1u64 << T_SHL as u64 | 1u64 << T_SHR as u64 | 1u64 << T_BNOT as u64 | 1u64 << T_CAST as u64 | 1u64 << T_ORD as u64 | 1u64 << T_CLZ as u64 | (1u64 << (T_FMID - T_FADD + 1) as u64) - 1 << T_FADD as u64;
+const UNDER_BITTY_MASK: u64 = 1u64 << T_ADD as u64 | 1u64 << T_SUB as u64 | 1u64 << T_MUL as u64 | 1u64 << T_NEG as u64 | 1u64 << T_LT as u64 | 1u64 << T_LE as u64 | 1u64 << T_EQ as u64 | 1u64 << T_NE as u64 | 1u64 << T_NOT as u64 | 1u64 << T_AND as u64 | 1u64 << T_OR as u64;
+
 // The hash-consed term table: a term built twice is one term, so equal values compare by index.
 pub(package) struct Terms<const B: usize> {
-    pub(package) ts: Vector<Term<B>>,
-    ix_keys: Vector<u64>,
+    pub(package) ts: Vector<Term>,
+    // Out-of-line numeric payloads indexed by `Term.k_ix`: `[0] = 0`, `[1] = 1`.
+    pub(package) nums: Vector<Num<B>>,
+    // SwissTable-style 1-byte SIMD control tags (CTRL_EMPTY = 0x80, occupied = 7-bit h2) and term ids.
+    ix_ctrl: Vector<u8>,
     ix_vals: Vector<u32>,
     ix_len: usize,
     true_id: u32,
@@ -405,12 +417,11 @@ pub(package) struct Terms<const B: usize> {
     // Each value a float rewrite's model made of an IEEE operation, by its term: that operation's term.
     shapes: DenseU32,
     // Per term, its linear form when it is a sum, a difference, a negation or a product by a constant
-    // (`lin_form`'s rules), made with the term (`store_form`): [lf_at[t], lf_at[t] + lf_n[t]) of `forms`,
-    // its constant first (atom NONE), then its atoms by index, each once with a coefficient other than 0.
-    // NONE for any other term, and for one whose form has more than FORM_MAX atoms or a number past B
-    // bits: `lin_form` walks its operands.
-    lf_at: Vector<u32>,
-    lf_n: Vector<u32>,
+    // (`lin_form`'s rules), made with the term (`store_form`): packed `at as u64 | (n as u64) << 32`
+    // indexing [at, at + n) of `forms`, its constant first (atom NONE), then its atoms by index, each
+    // once with a coefficient other than 0. Low 32 bits NONE for any other term, and for one whose form
+    // has more than FORM_MAX atoms or a number past B bits: `lin_form` walks its operands.
+    lf: Vector<u64>,
     forms: Vector<LinTerm<B>>,
     fa: Vector<LinTerm<B>>,
     fb: Vector<LinTerm<B>>,
@@ -433,9 +444,13 @@ pub(package) const fn wide<const B: usize>(v: i64) Num<B> {
 
 extend<const B: usize> Terms<B> {
     pub(package) fn new() Terms<B> {
+        let mut nums = Vector::<Num<B>>::new();
+        nums.push(Num::<B>::zero());
+        nums.push(Num::<B>::one());
         return Terms::<B> {
-            ts: Vector::<Term<B>>::new(),
-            ix_keys: Vector::<u64>::new(),
+            ts: Vector::<Term>::new(),
+            nums: nums,
+            ix_ctrl: Vector::<u8>::new(),
             ix_vals: Vector::<u32>::new(),
             ix_len: 0,
             true_id: NONE,
@@ -447,24 +462,29 @@ extend<const B: usize> Terms<B> {
             big: Num::<B>::one().shl(B / 2 - 8),
             choices: Map::<u32, (u32, u32, u32)>::new(),
             shapes: DenseU32::new(),
-            lf_at: Vector::<u32>::new(),
-            lf_n: Vector::<u32>::new(),
+            lf: Vector::<u64>::new(),
             forms: Vector::<LinTerm<B>>::new(),
             fa: Vector::<LinTerm<B>>::new(),
             fb: Vector::<LinTerm<B>>::new(),
         };
     }
 
-    pub(package) fn clear(self: &mut Self) {
+    pub(package) const fn clear(self: &mut Self) {
         self.ts.clear_copy();
-        if self.ix_vals.len() > 4096 {
-            self.ix_keys.clear_copy();
+        if self.nums.len() > 4096 {
+            self.nums = Vector::<Num<B>>::new();
+            self.nums.push(Num::<B>::zero());
+            self.nums.push(Num::<B>::one());
+        } else {
+            self.nums.truncate_copy(2);
+        }
+        if self.ix_ctrl.len() > 4096 {
+            self.ix_ctrl.clear_copy();
             self.ix_vals.clear_copy();
-            self.ix_keys = Vector::<u64>::new();
+            self.ix_ctrl = Vector::<u8>::new();
             self.ix_vals = Vector::<u32>::new();
-        } else if self.ix_vals.len() != 0 {
-            let cap = self.ix_vals.len();
-            self.ix_vals.assign_fill(cap, NONE);
+        } else if self.ix_ctrl.len() != 0 {
+            self.ix_ctrl.as_mut_slice().fill(CTRL_EMPTY);
         }
         self.ix_len = 0;
         self.true_id = NONE;
@@ -474,43 +494,64 @@ extend<const B: usize> Terms<B> {
         self.bitty.clear_copy();
         self.choices.clear();
         self.shapes.clear();
-        self.lf_at.clear_copy();
-        self.lf_n.clear_copy();
+        self.lf.clear_copy();
         self.forms.clear_copy();
     }
 
     @always_inline
-    pub(package) const fn at(self: &Self, t: u32) Term<B> {
+    pub(package) const fn at(self: &Self, t: u32) Term {
         return unsafe self.ts.as_ptr()[t as usize];
     }
 
     @always_inline
-    pub(package) const fn ref_at(self: &Self, t: u32) &Term<B> {
+    pub(package) const fn ref_at(self: &Self, t: u32) &Term {
         return unsafe &*(self.ts.as_ptr() + t as usize);
     }
 
+    @always_inline
+    pub(package) const fn num(self: &Self, x: &Term) Num<B> {
+        return unsafe self.nums.as_ptr()[x.k_ix as usize];
+    }
+
+    @always_inline
+    pub(package) const fn num_ref(self: &Self, x: &Term) &Num<B> {
+        return unsafe &*(self.nums.as_ptr() + x.k_ix as usize);
+    }
+
+    @always_inline
+    pub(package) const fn num_at(self: &Self, t: u32) Num<B> {
+        return unsafe self.nums.as_ptr()[(unsafe self.ts.as_ptr()[t as usize]).k_ix as usize];
+    }
+
+    @always_inline
+    pub(package) const fn k0(self: &Self, x: &Term) u64 {
+        return (unsafe self.nums.as_ptr()[x.k_ix as usize]).limb(0);
+    }
+
+    @always_inline
+    pub(package) const fn k0_at(self: &Self, t: u32) u64 {
+        return (unsafe self.nums.as_ptr()[(unsafe self.ts.as_ptr()[t as usize]).k_ix as usize]).limb(0);
+    }
+
     @inline
-    pub(package) const fn key(self: &Self, t: &Term<B>) u64 {
-        let mut h = hmix(0xCBF29CE484222325u64, t.op as u64 << 24 | t.w as u64 << 1 | t.sg as u64);
+    const fn key_parts(self: &Self, op: u8, a: u32, b: u32, w: u16, sg: bool, k: &Num<B>) u64 {
+        let mut h = hmix(0xCBF29CE484222325u64, op as u64 << 24 | w as u64 << 1 | sg as u64);
         // A call's argument list is hashed by content: `a` is only where it lies.
-        let is_pool = pooled(t.op);
-        let pos: u64 = if is_pool {
-            0
-        } else {
-            t.a
-        };
-        h = hmix(h, pos << 32 | t.b as u64);
-        if has_k(t.op) {
-            h = hmix(h, t.k.limb(0));
-            if t.op == T_INT || t.op == T_CALL || t.op == T_AGG {
-                h = hmix(h, t.k.limb(1));
-                h = hmix(h, t.k.limb(2));
-                h = hmix(h, t.k.limb(3));
+        let is_pool = pooled(op);
+        let pos: u64 = pick(is_pool, 0u64, a);
+        h = hmix(h, pos << 32 | b as u64);
+        if has_k(op) {
+            h = hmix(h, k.limb(0));
+            if (WIDE_K_MASK >> op as u64 & 1u64) != 0 {
+                h = hmix(h, k.limb(1));
+                h = hmix(h, k.limb(2));
+                h = hmix(h, k.limb(3));
             }
         }
         if is_pool {
-            for j in t.a..t.a + t.b {
-                h = hmix(h, self.args[j as usize]);
+            let ap = self.args.as_ptr();
+            for j in a..a + b {
+                h = hmix(h, unsafe ap[j as usize]);
             }
         }
         h = (h ^ h >> 30).wrapping_mul(0xBF58476D1CE4E5B9u64);
@@ -518,18 +559,57 @@ extend<const B: usize> Terms<B> {
     }
 
     @inline
-    pub(package) const fn same(self: &Self, x: &Term<B>, y: &Term<B>) bool {
-        if x.op != y.op || x.b != y.b || x.w != y.w || x.sg != y.sg {
+    pub(package) const fn key(self: &Self, t: &Term) u64 {
+        return self.key_parts(t.op, t.a, t.b, t.w, t.sg, self.num_ref(t));
+    }
+
+    @inline
+    const fn same_parts(self: &Self, x: &Term, op: u8, a: u32, b: u32, w: u16, sg: bool, k: &Num<B>) bool {
+        if x.op != op || x.b != b || x.w != w || x.sg != sg {
             return false;
         }
-        if has_k(x.op) && x.k != y.k {
+        if !pooled(op) {
+            if x.a != a {
+                return false;
+            }
+            return !has_k(op) || *self.num_ref(x) == *k;
+        }
+        if has_k(op) && *self.num_ref(x) != *k {
             return false;
         }
-        if !pooled(x.op) {
-            return x.a == y.a;
+        let ap = self.args.as_ptr();
+        let xa = x.a as usize;
+        let ya = a as usize;
+        for j in 0..b as usize {
+            if unsafe ap[xa + j] != unsafe ap[ya + j] {
+                return false;
+            }
         }
-        for j in 0..x.b {
-            if self.args[(x.a + j) as usize] != self.args[(y.a + j) as usize] {
+        return true;
+    }
+
+    @inline
+    const fn same_kix(self: &Self, x: &Term, op: u8, a: u32, b: u32, w: u16, sg: bool, k_ix: u32) bool {
+        if x.op != op || x.b != b || x.w != w || x.sg != sg {
+            return false;
+        }
+        if !pooled(op) {
+            if x.a != a {
+                return false;
+            }
+            if !has_k(op) || x.k_ix == k_ix {
+                return true;
+            }
+            return k_ix > 1 && x.k_ix > 1 && *self.num_ref(x) == unsafe self.nums.as_ptr()[k_ix as usize];
+        }
+        if has_k(op) && x.k_ix != k_ix && (k_ix <= 1 || x.k_ix <= 1 || *self.num_ref(x) != unsafe self.nums.as_ptr()[k_ix as usize]) {
+            return false;
+        }
+        let ap = self.args.as_ptr();
+        let xa = x.a as usize;
+        let ya = a as usize;
+        for j in 0..b as usize {
+            if unsafe ap[xa + j] != unsafe ap[ya + j] {
                 return false;
             }
         }
@@ -538,112 +618,223 @@ extend<const B: usize> Terms<B> {
 
     @noinline
     fn grow_ix(self: &mut Self) {
-        let old_cap = self.ix_vals.len();
+        let old_cap = self.ix_ctrl.len();
         let new_cap = if old_cap == 0 {
             64usize
         } else {
             old_cap * 2
         };
-        let mut nk = Vector::<u64>::new();
-        nk.resize_default(new_cap);
+        let mut nc = Vector::<u8>::new();
+        nc.assign_fill(new_cap, CTRL_EMPTY);
         let mut nv = Vector::<u32>::new();
-        nv.assign_fill(new_cap, NONE);
-        let mask = new_cap - 1;
-        for i in 0..old_cap {
-            let id = self.ix_vals[i];
-            if id != NONE {
-                let kh = self.ix_keys[i];
-                let mut s = kh as usize & mask;
-                for _p in 0..new_cap {
-                    if nv[s] == NONE {
-                        nk.set(s, kh);
-                        nv.set(s, id);
-                        break;
-                    }
-                    s = s + 1 & mask;
+        nv.resize_default(new_cap);
+        let ng = new_cap >> 4;
+        let gmask = ng - 1;
+        let empty_v = Simd::<u8, 16>::splat(CTRL_EMPTY);
+        let ncp = nc.as_mut_ptr();
+        let nvp = nv.as_mut_ptr();
+        let nt = self.ts.len();
+        for id in 0..nt {
+            let h = self.key(self.ref_at(id as u32));
+            let tag = (h >> 57) as u8;
+            let mut g = (h >> 4) as usize & gmask;
+            let mut step: usize = 0;
+            for _p in 0..ng {
+                let base = g << 4;
+                let grp = unsafe simd::load_unaligned::<u8, 16>(ncp + base);
+                let emp = grp.equal(empty_v).to_bits();
+                if emp != 0 {
+                    let slot = base + emp.trailing_zeros();
+                    unsafe ncp[slot] = tag;
+                    unsafe nvp[slot] = id as u32;
+                    break;
                 }
+                step += 1;
+                g = g + step & gmask;
             }
         }
-        self.ix_keys = nk;
+        self.ix_ctrl = nc;
         self.ix_vals = nv;
     }
 
-    const fn probe_ix(self: &Self, t: &Term<B>, h: u64) (u32, usize) {
-        let cap = self.ix_vals.len();
-        if cap == 0 {
+    @inline
+    const fn probe_ix_k(self: &Self, op: u8, a: u32, b: u32, w: u16, sg: bool, k: &Num<B>, h: u64) (u32, usize) {
+        let cap = self.ix_ctrl.len();
+        if unlikely(cap == 0) {
             return NONE, 0;
         }
-        let mask = cap - 1;
-        let mut slot = h as usize & mask;
+        let ng = cap >> 4;
+        let gmask = ng - 1;
+        let mut g = (h >> 4) as usize & gmask;
+        let tag = (h >> 57) as u8;
+        let tag_v = Simd::<u8, 16>::splat(tag);
+        let empty_v = Simd::<u8, 16>::splat(CTRL_EMPTY);
+        let cp = self.ix_ctrl.as_ptr();
         let vp = self.ix_vals.as_ptr();
-        let kp = self.ix_keys.as_ptr();
         let tp = self.ts.as_ptr();
-        for _p in 0..cap {
-            let id = unsafe vp[slot];
-            if id == NONE {
-                return NONE, slot;
+        let mut step: usize = 0;
+        for _p in 0..ng {
+            let base = g << 4;
+            let grp = unsafe simd::load_unaligned::<u8, 16>(cp + base);
+            let mut m = grp.equal(tag_v).to_bits();
+            for _k in 0..16 {
+                if m == 0 {
+                    break;
+                }
+                let slot = base + m.trailing_zeros();
+                let id = unsafe vp[slot];
+                if self.same_parts(unsafe &*(tp + id as usize), op, a, b, w, sg, k) {
+                    return id, slot;
+                }
+                m &= m - 1;
             }
-            if unsafe kp[slot] == h && self.same(unsafe &*(tp + id as usize), t) {
-                return id, slot;
+            let emp = grp.equal(empty_v).to_bits();
+            if emp != 0 {
+                return NONE, base + emp.trailing_zeros();
             }
-            slot = slot + 1 & mask;
+            step += 1;
+            g = g + step & gmask;
         }
-        return NONE, slot;
+        return NONE, 0;
     }
 
-    // The index of term `t`: the earlier one when it was built before.
-    pub(package) fn make(self: &mut Self, t: Term<B>) u32 {
-        let h = self.key(&t);
-        if (self.ix_len + 1) * 10 > self.ix_vals.len() * 7 {
-            self.grow_ix();
+    @inline
+    const fn probe_ix_kix(self: &Self, op: u8, a: u32, b: u32, w: u16, sg: bool, k_ix: u32, h: u64) (u32, usize) {
+        let cap = self.ix_ctrl.len();
+        if unlikely(cap == 0) {
+            return NONE, 0;
         }
-        let (hit, slot) = self.probe_ix(&t, h);
-        if hit != NONE {
-            if pooled(t.op) {
-                self.args.truncate_copy(t.a as usize);
+        let ng = cap >> 4;
+        let gmask = ng - 1;
+        let mut g = (h >> 4) as usize & gmask;
+        let tag = (h >> 57) as u8;
+        let tag_v = Simd::<u8, 16>::splat(tag);
+        let empty_v = Simd::<u8, 16>::splat(CTRL_EMPTY);
+        let cp = self.ix_ctrl.as_ptr();
+        let vp = self.ix_vals.as_ptr();
+        let tp = self.ts.as_ptr();
+        let mut step: usize = 0;
+        for _p in 0..ng {
+            let base = g << 4;
+            let grp = unsafe simd::load_unaligned::<u8, 16>(cp + base);
+            let mut m = grp.equal(tag_v).to_bits();
+            for _k in 0..16 {
+                if m == 0 {
+                    break;
+                }
+                let slot = base + m.trailing_zeros();
+                let id = unsafe vp[slot];
+                if self.same_kix(unsafe &*(tp + id as usize), op, a, b, w, sg, k_ix) {
+                    return id, slot;
+                }
+                m &= m - 1;
             }
-            return hit;
+            let emp = grp.equal(empty_v).to_bits();
+            if emp != 0 {
+                return NONE, base + emp.trailing_zeros();
+            }
+            step += 1;
+            g = g + step & gmask;
         }
+        return NONE, 0;
+    }
+
+    @inline
+    fn insert_new(self: &mut Self, t: Term, h: u64, slot: usize) u32 {
         let n = self.ts.len() as u32;
-        let own = t.op >= T_DIV && t.op <= T_CAST || t.op == T_ORD || t.op == T_CLZ || float_op(t.op) || t.op == T_MUL && self.ref_at(
-            t.a,
-        ).op != T_INT && self.ref_at(t.b).op != T_INT;
-        let under = t.op >= T_ADD && t.op <= T_NEG || t.op >= T_LT && t.op <= T_OR;
-        let unary = t.op == T_NEG || t.op == T_NOT;
-        self.bitty.push(own || under && (self.bitty[t.a as usize] || !unary && self.bitty[t.b as usize]));
+        let op = t.op;
+        let a = t.a;
+        let b = t.b;
+        let mul_const = op == T_MUL && (self.ref_at(a).op == T_INT || self.ref_at(b).op == T_INT);
+        let own = (OWN_BITTY_MASK >> op as u64 & 1u64) != 0 || op == T_MUL && !mul_const;
+        let under = (UNDER_BITTY_MASK >> op as u64 & 1u64) != 0;
+        let unary = op == T_NEG || op == T_NOT;
+        self.bitty.push(own || under && (self.bitty[a as usize] || !unary && self.bitty[b as usize]));
         self.ts.push(t);
-        self.ix_keys.set(slot, h);
-        self.ix_vals.set(slot, n);
+        unsafe self.ix_ctrl.as_mut_ptr()[slot] = (h >> 57) as u8;
+        unsafe self.ix_vals.as_mut_ptr()[slot] = n;
         self.ix_len += 1;
-        self.lf_at.push(NONE);
-        self.lf_n.push(0);
-        if is_sum(self, n) {
+        self.lf.push(NONE);
+        if op == T_ADD || op == T_SUB || op == T_NEG || mul_const {
             self.store_form(n);
         }
         return n;
     }
 
-    // The linear form of new term `n` from its operands' (`lf_at`): two sorted lists merged.
+    // The index of term with existing payload index `k_ix` (0 for zero, 1 for one).
+    pub(package) fn make_kix(self: &mut Self, op: u8, a: u32, b: u32, w: u16, sg: bool, k_ix: u32) u32 {
+        let h = self.key_parts(op, a, b, w, sg, unsafe &*(self.nums.as_ptr() + k_ix as usize));
+        if unlikely((self.ix_len + 1) * 5 > self.ix_ctrl.len() * 4) {
+            self.grow_ix();
+        }
+        let (hit, slot) = self.probe_ix_kix(op, a, b, w, sg, k_ix, h);
+        if hit != NONE {
+            if pooled(op) {
+                self.args.truncate_copy(a as usize);
+            }
+            return hit;
+        }
+        return self.insert_new(Term { a: a, b: b, k_ix: k_ix, w: w, op: op, sg: sg }, h, slot);
+    }
+
+    // Fast path for terms without a numeric payload (`k_ix = 0`).
+    @always_inline
+    pub(package) fn make0(self: &mut Self, op: u8, a: u32, b: u32, w: u16, sg: bool) u32 {
+        return self.make_kix(op, a, b, w, sg, 0);
+    }
+
+    // The index of term with numeric payload `k`: allocates a `nums` slot only on hash-cons miss.
+    pub(package) fn make_k(self: &mut Self, op: u8, a: u32, b: u32, w: u16, sg: bool, k: Num<B>) u32 {
+        if k.is_zero() {
+            return self.make_kix(op, a, b, w, sg, 0);
+        }
+        if k == Num::<B>::one() {
+            return self.make_kix(op, a, b, w, sg, 1);
+        }
+        let h = self.key_parts(op, a, b, w, sg, &k);
+        if unlikely((self.ix_len + 1) * 5 > self.ix_ctrl.len() * 4) {
+            self.grow_ix();
+        }
+        let (hit, slot) = self.probe_ix_k(op, a, b, w, sg, &k, h);
+        if hit != NONE {
+            if pooled(op) {
+                self.args.truncate_copy(a as usize);
+            }
+            return hit;
+        }
+        let k_ix = self.nums.len() as u32;
+        self.nums.push(k);
+        return self.insert_new(Term { a: a, b: b, k_ix: k_ix, w: w, op: op, sg: sg }, h, slot);
+    }
+
+    // The index of term `t`: the earlier one when it was built before.
+    @always_inline
+    pub(package) fn make(self: &mut Self, t: Term) u32 {
+        return self.make_kix(t.op, t.a, t.b, t.w, t.sg, t.k_ix);
+    }
+
+    // The linear form of new term `n` from its operands' (`lf`): two sorted lists merged.
     fn store_form(self: &mut Self, n: u32) {
-        let x = self.ts[n as usize];
+        let xr = self.ref_at(n);
+        let (op, a, b) = (xr.op, xr.a, xr.b);
         let mut k = Num::<B>::zero();
         let mut fa = replace(&mut self.fa, Vector::<LinTerm<B>>::new());
         let mut fb = replace(&mut self.fb, Vector::<LinTerm<B>>::new());
         fa.clear_copy();
         fb.clear_copy();
-        let ok = if x.op == T_MUL {
-            let (kc, other) = if self.ts[x.a as usize].op == T_INT {
-                (self.ts[x.a as usize].k, x.b)
+        let ok = if op == T_MUL {
+            let (kc, other) = if self.ref_at(a).op == T_INT {
+                (self.num_at(a), b)
             } else {
-                (self.ts[x.b as usize].k, x.a)
+                (self.num_at(b), a)
             };
             self.scaled(other, kc, &mut k, &mut fa)
-        } else if x.op == T_NEG {
-            self.scaled(x.a, wide::<B>(-1), &mut k, &mut fa)
+        } else if op == T_NEG {
+            self.scaled(a, wide::<B>(-1), &mut k, &mut fa)
         } else {
-            self.scaled(x.a, Num::<B>::one(), &mut k, &mut fa) && self.scaled(
-                x.b,
-                pick(x.op == T_ADD, Num::<B>::one(), wide::<B>(-1)),
+            self.scaled(a, Num::<B>::one(), &mut k, &mut fa) && self.scaled(
+                b,
+                pick(op == T_ADD, Num::<B>::one(), wide::<B>(-1)),
                 &mut k,
                 &mut fb,
             )
@@ -682,8 +873,8 @@ extend<const B: usize> Terms<B> {
                 }
             }
             if fits {
-                self.lf_at.set(n as usize, start as u32);
-                self.lf_n.set(n as usize, (self.forms.len() - start) as u32);
+                let cnt = (self.forms.len() - start) as u64;
+                self.lf.set(n as usize, start as u64 | cnt << 32);
             } else {
                 self.forms.truncate_copy(start);
             }
@@ -693,19 +884,20 @@ extend<const B: usize> Terms<B> {
     }
 
     // Add `c * t` to the form in `k` and `out` (sorted by atom when `out` is empty): `t`'s constant, its
-    // stored form (`lf_at`) or `t` as an atom. False for a sum, difference, negation or product by a
+    // stored form (`lf`) or `t` as an atom. False for a sum, difference, negation or product by a
     // constant without a stored form, and for a number past B bits.
     fn scaled(self: &Self, t: u32, c: Num<B>, k: &mut Num<B>, out: &mut Vector<LinTerm<B>>) bool {
         let y = self.ref_at(t);
         if y.op == T_INT {
-            return add_product(k, c, y.k);
+            return add_product(k, c, self.num(y));
         }
-        let at = self.lf_at[t as usize];
+        let span = self.lf[t as usize];
+        let at = span as u32;
         if at != NONE {
             if !add_product(k, c, self.forms[at as usize].c) {
                 return false;
             }
-            let end = at + self.lf_n[t as usize];
+            let end = at + (span >> 32) as u32;
             if c == Num::<B>::one() {
                 for j in at + 1..end {
                     out.push(self.forms[j as usize]);
@@ -745,15 +937,17 @@ extend<const B: usize> Terms<B> {
     }
 
     /// Whether integer terms `a` and `b` have one linear form (`(x + y) - 1` and `x + (y - 1)`), from their
-    /// stored forms; None when one has none (`lf_at`). `sa` and `sb` are scratch.
+    /// stored forms; None when one has none (`lf`). `sa` and `sb` are scratch.
     pub(package) fn same_lin(self: &Self, a: u32, b: u32, sa: &mut Vector<LinTerm<B>>, sb: &mut Vector<LinTerm<B>>) Option<
         bool
     > {
-        let aa = self.lf_at[a as usize];
-        let ba = self.lf_at[b as usize];
+        let sa_span = self.lf[a as usize];
+        let sb_span = self.lf[b as usize];
+        let aa = sa_span as u32;
+        let ba = sb_span as u32;
         if aa != NONE && ba != NONE {
-            let an = self.lf_n[a as usize];
-            if an != self.lf_n[b as usize] {
+            let an = (sa_span >> 32) as u32;
+            if an != (sb_span >> 32) as u32 {
                 return Some(false);
             }
             for j in 0..an {
@@ -791,7 +985,7 @@ extend<const B: usize> Terms<B> {
         if ck(Some(k)).is_none() {
             return self.var(w, sg);
         }
-        return self.make(Term::<B> { k: k, a: 0, b: 0, op: T_INT, w: w, sg: sg });
+        return self.make_k(T_INT, 0, 0, w, sg, k);
     }
 
     pub(package) fn boolean(self: &mut Self, v: bool) u32 {
@@ -799,14 +993,14 @@ extend<const B: usize> Terms<B> {
             if self.true_id != NONE {
                 return self.true_id;
             }
-            let id = self.make(Term::<B> { k: wide::<B>(1), a: 0, b: 0, op: T_BOOL, w: W_BOOL, sg: false });
+            let id = self.make_kix(T_BOOL, 0, 0, W_BOOL, false, 1);
             self.true_id = id;
             return id;
         }
         if self.false_id != NONE {
             return self.false_id;
         }
-        let id = self.make(Term::<B> { k: Num::<B>::zero(), a: 0, b: 0, op: T_BOOL, w: W_BOOL, sg: false });
+        let id = self.make0(T_BOOL, 0, 0, W_BOOL, false);
         self.false_id = id;
         return id;
     }
@@ -814,7 +1008,7 @@ extend<const B: usize> Terms<B> {
     pub(package) fn var(self: &mut Self, w: u16, sg: bool) u32 {
         let n = self.nvars;
         self.nvars += 1;
-        return self.make(Term::<B> { k: Num::<B>::zero(), a: n, b: 0, op: T_VAR, w: w, sg: sg });
+        return self.make0(T_VAR, n, 0, w, sg);
     }
 
     @always_inline
@@ -859,8 +1053,8 @@ extend<const B: usize> Terms<B> {
                 b = c.a;
             }
             let c = self.ts[b as usize];
-            if c.op == T_INT && !c.k.is_negative() && c.w != 64 {
-                b = self.int(c.k, 64, false);
+            if c.op == T_INT && !self.num_ref(&c).is_negative() && c.w != 64 {
+                b = self.int(self.num(&c), 64, false);
             }
         }
         let y = self.ts[b as usize];
@@ -877,30 +1071,32 @@ extend<const B: usize> Terms<B> {
             return self.neg(q, w, sg);
         }
         if x.op == T_INT && y.op == T_INT {
+            let xk = self.num(&x);
+            let yk = self.num(&y);
             let r = if op == T_ADD {
-                ck(x.k.checked_add(&y.k))
+                ck(xk.checked_add(&yk))
             } else if op == T_SUB {
-                ck(x.k.checked_sub(&y.k))
+                ck(xk.checked_sub(&yk))
             } else if op == T_MUL {
-                ck(x.k.checked_mul(&y.k))
-            } else if (op == T_DIV || op == T_REM) && !y.k.is_zero() {
+                ck(xk.checked_mul(&yk))
+            } else if (op == T_DIV || op == T_REM) && y.k_ix != 0 {
                 // Truncated toward zero; the remainder takes the dividend's sign.
                 let z = Num::<B>::zero();
-                let ya = y.k.abs();
-                let q0 = x.k.abs().div_euclid(&ya);
-                let q = pick(x.k.is_negative() != y.k.is_negative(), z - q0, q0);
+                let ya = yk.abs();
+                let q0 = xk.abs().div_euclid(&ya);
+                let q = pick(xk.is_negative() != yk.is_negative(), z - q0, q0);
                 let (lo, hi) = Terms::<B>::range(w, sg);
                 if !exact_w(w) && (q < lo || hi < q) {
                     Option::<Num<B>>::None
                 } else if op == T_DIV {
                     Some(q)
                 } else {
-                    Some(x.k - y.k * q)
+                    Some(xk - yk * q)
                 }
             } else if (op == T_BAND || op == T_BOR || op == T_BXOR) && w > W_BOOL && w <= 64 {
                 // The bits of a fixed width, as `Eval::apply` reads them.
-                let p = bits_of(x.k, w);
-                let q = bits_of(y.k, w);
+                let p = bits_of(xk, w);
+                let q = bits_of(yk, w);
                 let r = if op == T_BAND {
                     p & q
                 } else if op == T_BOR {
@@ -909,16 +1105,16 @@ extend<const B: usize> Terms<B> {
                     p ^ q
                 };
                 Some(val_of::<B>(r, w, sg))
-            } else if (op == T_SHL || op == T_SHR) && w > W_BOOL && w <= 64 && !y.k.is_negative() && y.k < wide::<B>(w) {
+            } else if (op == T_SHL || op == T_SHR) && w > W_BOOL && w <= 64 && !yk.is_negative() && yk < wide::<B>(w) {
                 // A count below the width; a signed `>>` of a negative value is the floor of its quotient.
-                let c = y.k.to_i64() as u64;
+                let c = yk.to_i64() as u64;
                 if op == T_SHL {
-                    Some(val_of::<B>(bits_of(u64_val::<B>(bits_of(x.k, w) << c), w), w, sg))
-                } else if sg && x.k.is_negative() {
+                    Some(val_of::<B>(bits_of(u64_val::<B>(bits_of(xk, w) << c), w), w, sg))
+                } else if sg && xk.is_negative() {
                     let d = Num::<B>::one().shl(c as usize);
-                    Some(x.k.div_euclid(&d))
+                    Some(xk.div_euclid(&d))
                 } else {
-                    Some(val_of::<B>(bits_of(x.k, w) >> c, w, sg))
+                    Some(val_of::<B>(bits_of(xk, w) >> c, w, sg))
                 }
             } else {
                 Option::<Num<B>>::None
@@ -927,7 +1123,7 @@ extend<const B: usize> Terms<B> {
                 return self.int(v, w, sg);
             }
         }
-        if (op == T_ADD || op == T_SUB || op == T_SHL || op == T_SHR) && y.op == T_INT && y.k.is_zero() {
+        if (op == T_ADD || op == T_SUB || op == T_SHL || op == T_SHR) && y.op == T_INT && y.k_ix == 0 {
             return a;
         }
         // A sum or difference with constant parts is its base plus one constant, as `u + c` or `u - c` (`c`
@@ -950,32 +1146,23 @@ extend<const B: usize> Terms<B> {
                     let neg = c.is_negative();
                     let kv = self.int(pick(neg, Num::<B>::zero() - c, c), w, sg);
                     if neg {
-                        return self.make(Term::<B> { k: Num::<B>::zero(), a: base, b: kv, op: T_SUB, w: w, sg: sg });
+                        return self.make0(T_SUB, base, kv, w, sg);
                     }
-                    return self.make(
-                        Term::<B> {
-                            k: Num::<B>::zero(),
-                            a: pick(base < kv, base, kv),
-                            b: pick(base < kv, kv, base),
-                            op: T_ADD,
-                            w: w,
-                            sg: sg,
-                        },
-                    );
+                    return self.make0(T_ADD, pick(base < kv, base, kv), pick(base < kv, kv, base), w, sg);
                 }
             }
         }
-        if (op == T_ADD || op == T_BOR || op == T_BXOR) && x.op == T_INT && x.k.is_zero() {
+        if (op == T_ADD || op == T_BOR || op == T_BXOR) && x.op == T_INT && x.k_ix == 0 {
             return b;
         }
-        if (op == T_BOR || op == T_BXOR) && y.op == T_INT && y.k.is_zero() {
+        if (op == T_BOR || op == T_BXOR) && y.op == T_INT && y.k_ix == 0 {
             return a;
         }
         // An `and` with every bit of the width is its other operand, with no bit 0; an `or` with every bit
         // is every bit: `v & 0xFFFFFFFFFFFFFFFF` and `v` are one term.
         if (op == T_BAND || op == T_BOR) && w > W_BOOL && w <= 64 && (x.op == T_INT || y.op == T_INT) {
             let (c, o) = pick(y.op == T_INT, (y, a), (x, b));
-            let bits = bits_of(c.k, w);
+            let bits = bits_of(self.num(&c), w);
             if op == T_BAND && bits == width_mask(w) {
                 return o;
             }
@@ -991,9 +1178,9 @@ extend<const B: usize> Terms<B> {
         }
         // A commutative operation keeps its operands in index order, so `x + y` and `y + x` are one term.
         if a > b && (op == T_ADD || op == T_MUL || op == T_BAND || op == T_BOR || op == T_BXOR) {
-            return self.make(Term::<B> { k: Num::<B>::zero(), a: b, b: a, op: op, w: w, sg: sg });
+            return self.make0(op, b, a, w, sg);
         }
-        return self.make(Term::<B> { k: Num::<B>::zero(), a: a, b: b, op: op, w: w, sg: sg });
+        return self.make0(op, a, b, w, sg);
     }
 
     // Term `t` of type (`w`, `sg`) as a base and a constant offset: `u + c` and `c + u` are (`u`, `c`), `u - c`
@@ -1001,16 +1188,17 @@ extend<const B: usize> Terms<B> {
     pub(package) const fn off_split(self: &Self, t: u32, w: u16, sg: bool) (u32, Num<B>) {
         let x = self.ts[t as usize];
         if x.op == T_INT {
-            return NONE, x.k;
+            return NONE, self.num(&x);
         }
         if (x.op == T_ADD || x.op == T_SUB) && x.w == w && x.sg == sg {
             let xa = self.ts[x.a as usize];
             let xb = self.ts[x.b as usize];
             if xb.op == T_INT && xa.op != T_INT {
-                return x.a, pick(x.op == T_ADD, xb.k, Num::<B>::zero() - xb.k);
+                let xbk = self.num(&xb);
+                return x.a, pick(x.op == T_ADD, xbk, Num::<B>::zero() - xbk);
             }
             if x.op == T_ADD && xa.op == T_INT && xb.op != T_INT {
-                return x.b, xa.k;
+                return x.b, self.num(&xa);
             }
         }
         return t, Num::<B>::zero();
@@ -1139,7 +1327,7 @@ extend<const B: usize> Terms<B> {
             } else {
                 (fs[j], p)
             };
-            p = self.make(Term::<B> { k: Num::<B>::zero(), a: l, b: r, op: T_MUL, w: w, sg: sg });
+            p = self.make0(T_MUL, l, r, w, sg);
         }
         return p;
     }
@@ -1147,40 +1335,42 @@ extend<const B: usize> Terms<B> {
     pub(package) fn neg(self: &mut Self, a: u32, w: u16, sg: bool) u32 {
         let x = self.ts[a as usize];
         if x.op == T_INT {
-            if let Some(v) = ck(Num::<B>::zero().checked_sub(&x.k)) {
+            if let Some(v) = ck(Num::<B>::zero().checked_sub(self.num_ref(&x))) {
                 return self.int(v, w, sg);
             }
         }
-        return self.make(Term::<B> { k: Num::<B>::zero(), a: a, b: 0, op: T_NEG, w: w, sg: sg });
+        return self.make0(T_NEG, a, 0, w, sg);
     }
 
     pub(package) fn unary(self: &mut Self, op: u8, a: u32, w: u16, sg: bool) u32 {
         let x = self.ts[a as usize];
         // An integer constant converted: its value in the new type (the low bits for a fixed width; an
         // exact integer keeps it, a `nat` one at least 0).
-        if op == T_CAST && x.op == T_INT && w > W_BOOL && (!exact_w(w) || w == W_INT || !x.k.is_negative()) {
+        if op == T_CAST && x.op == T_INT && w > W_BOOL && (!exact_w(w) || w == W_INT || !self.num_ref(&x).is_negative()) {
+            let xk = self.num(&x);
             let v = if exact_w(w) {
-                x.k
+                xk
             } else {
-                Terms::<B>::wrap(x.k, w, sg)
+                Terms::<B>::wrap(xk, w, sg)
             };
             return self.int(v, w, sg);
         }
         // A boolean constant converted: 0 or 1.
         if op == T_CAST && x.op == T_BOOL && w > W_BOOL {
-            return self.int(x.k, w, sg);
+            return self.int(self.num(&x), w, sg);
         }
         // `~k` of a constant of a fixed width: `-k - 1` signed, `max - k` unsigned.
         if op == T_BNOT && x.op == T_INT && w > W_BOOL && w <= 64 {
+            let xk = self.num(&x);
             let r = if sg {
-                Num::<B>::zero() - x.k - Num::<B>::one()
+                Num::<B>::zero() - xk - Num::<B>::one()
             } else {
                 let (_lo, hi) = Terms::<B>::range(w, false);
-                hi - x.k
+                hi - xk
             };
             return self.int(r, w, sg);
         }
-        return self.make(Term::<B> { k: Num::<B>::zero(), a: a, b: 0, op: op, w: w, sg: sg });
+        return self.make0(op, a, 0, w, sg);
     }
 
     // Float operation `op` (T_FADD, T_FMUL, T_FDIV, T_FREM) of width `w` and format `fd` over floats `a` and
@@ -1189,14 +1379,14 @@ extend<const B: usize> Terms<B> {
         let x = self.ts[a as usize];
         let y = self.ts[b as usize];
         if x.op == T_INT && y.op == T_INT {
-            if let Some(v) = fold_float(op, w, false, fd, w, x.k, y.k) {
+            if let Some(v) = fold_float(op, w, false, fd, w, self.num(&x), self.num(&y)) {
                 return self.int(v, w, false);
             }
         }
         // A division by a power of two whose reciprocal is normal is the product by the reciprocal: both
         // round the same exact value once (IEEE 754), in every rounding mode.
         if op == T_FDIV && y.op == T_INT && (fd == FD32 && w == 32 || fd == FD64 && w == 64) {
-            let c = y.k.limb(0);
+            let c = self.k0(&y);
             let (frac, ex, one) = pick(
                 w == 32,
                 (0x7FFFFFu64, 0x7F800000u64, 0x3F800000u64),
@@ -1204,7 +1394,7 @@ extend<const B: usize> Terms<B> {
             );
             let normal = (c & ex) != 0 && (c & ex) != ex;
             if (c & frac) == 0 && normal {
-                if let Some(r) = fold_float(T_FDIV, w, false, fd, w, u64_val::<B>(one), y.k) {
+                if let Some(r) = fold_float(T_FDIV, w, false, fd, w, u64_val::<B>(one), self.num(&y)) {
                     let rb = r.limb(0);
                     if (rb & ex) != 0 && (rb & ex) != ex {
                         let rt = self.int(r, w, false);
@@ -1214,9 +1404,9 @@ extend<const B: usize> Terms<B> {
             }
         }
         if (op == T_FADD || op == T_FMUL) && a > b {
-            return self.make(Term::<B> { k: u64_val::<B>(fd), a: b, b: a, op: op, w: w, sg: false });
+            return self.make_k(op, b, a, w, false, u64_val::<B>(fd));
         }
-        return self.make(Term::<B> { k: u64_val::<B>(fd), a: a, b: b, op: op, w: w, sg: false });
+        return self.make_k(op, a, b, w, false, u64_val::<B>(fd));
     }
 
     // The sign bit of a float of width `w`, and the mask of the bits below it.
@@ -1230,7 +1420,7 @@ extend<const B: usize> Terms<B> {
         let x = self.ts[a as usize];
         let (sb, _mg) = Terms::<B>::fsign_num(w);
         if x.op == T_INT {
-            return self.int(x.k ^ sb, w, false);
+            return self.int(self.num(&x) ^ sb, w, false);
         }
         let m = self.int(sb, w, false);
         return self.arith(T_BXOR, a, m, w, false);
@@ -1241,7 +1431,7 @@ extend<const B: usize> Terms<B> {
         let x = self.ts[a as usize];
         let (_sb, mg) = Terms::<B>::fsign_num(w);
         if x.op == T_INT {
-            return self.int(x.k & mg, w, false);
+            return self.int(self.num(&x) & mg, w, false);
         }
         let m = self.int(mg, w, false);
         return self.arith(T_BAND, a, m, w, false);
@@ -1253,7 +1443,7 @@ extend<const B: usize> Terms<B> {
         let y = self.ts[b as usize];
         let (sb, mg) = Terms::<B>::fsign_num(w);
         if x.op == T_INT && y.op == T_INT {
-            return self.int(x.k & mg | y.k & sb, w, false);
+            return self.int(self.num(&x) & mg | self.num(&y) & sb, w, false);
         }
         let ma = self.fabs(a, w);
         let sm = self.int(sb, w, false);
@@ -1267,34 +1457,34 @@ extend<const B: usize> Terms<B> {
     pub(package) fn fconv(self: &mut Self, op: u8, a: u32, w: u16, sg: bool, k: u64) u32 {
         let x = self.ts[a as usize];
         if x.op == T_INT && (op != T_ITOF || x.w <= 64) {
-            if let Some(v) = fold_float(op, w, sg, k, x.w, x.k, Num::<B>::zero()) {
+            if let Some(v) = fold_float(op, w, sg, k, x.w, self.num(&x), Num::<B>::zero()) {
                 return self.int(v, w, sg);
             }
         }
         if op == T_FCVT && x.w == w && k >> 32 == (k & 0xFFFFFFFF) {
             return a;
         }
-        return self.make(Term::<B> { k: u64_val::<B>(k), a: a, b: 0, op: op, w: w, sg: sg });
+        return self.make_k(op, a, 0, w, sg, u64_val::<B>(k));
     }
 
     // Float `a` of width `w` and format `fd` rounded to an integral value by mode `md` (FR_ROUND ..).
     pub(package) fn frint(self: &mut Self, a: u32, md: u16, w: u16, fd: u64) u32 {
-        return self.make(Term::<B> { k: u64_val::<B>(fd | md as u64 << 32), a: a, b: 0, op: T_FRINT, w: w, sg: false });
+        return self.make_k(T_FRINT, a, 0, w, false, u64_val::<B>(fd | md as u64 << 32));
     }
 
     // `b` plus the greatest (`up`) or least real that rounds to float `a` of width `w` and format `fd`,
     // rounded once (T_FMID): the bounds of `p + b` for every real `p` that rounds to `a`.
     pub(package) fn fmid(self: &mut Self, a: u32, b: u32, up: bool, w: u16, fd: u64) u32 {
-        return self.make(Term::<B> { k: u64_val::<B>(fd | up as u64 << 32), a: a, b: b, op: T_FMID, w: w, sg: false });
+        return self.make_k(T_FMID, a, b, w, false, u64_val::<B>(fd | up as u64 << 32));
     }
 
     // The total order key (T_FKEY) of float `a` of width `w` and format `fd`.
     pub(package) fn fkey(self: &mut Self, a: u32, w: u16, fd: u64) u32 {
         let x = self.ts[a as usize];
         if x.op == T_INT {
-            return self.int(Terms::<B>::key_of(x.k, w), w, false);
+            return self.int(Terms::<B>::key_of(self.num(&x), w), w, false);
         }
-        return self.make(Term::<B> { k: u64_val::<B>(fd), a: a, b: 0, op: T_FKEY, w: w, sg: false });
+        return self.make_k(T_FKEY, a, 0, w, false, u64_val::<B>(fd));
     }
 
     // The total order key of encoding `v` of width `w`.
@@ -1311,7 +1501,7 @@ extend<const B: usize> Terms<B> {
     pub(package) fn ffma(self: &mut Self, xs: &Vector<u32>, w: u16, fd: u64) u32 {
         let a = self.args.len() as u32;
         self.args.extend_copy(xs);
-        return self.make(Term::<B> { k: u64_val::<B>(fd), a: a, b: xs.len() as u32, op: T_FFMA, w: w, sg: false });
+        return self.make_k(T_FFMA, a, xs.len() as u32, w, false, u64_val::<B>(fd));
     }
 
     // The IEEE comparison `op` (T_FLT, T_FLE, T_FEQ) of floats `a` and `b` of format `fd`.
@@ -1336,14 +1526,14 @@ extend<const B: usize> Terms<B> {
         let x = self.ts[a as usize];
         let y = self.ts[b as usize];
         if x.op == T_INT && y.op == T_INT && x.w <= 64 {
-            if let Some(v) = fold_fcmp(op, x.w, fd, x.k.limb(0), y.k.limb(0)) {
+            if let Some(v) = fold_fcmp(op, x.w, fd, self.k0(&x), self.k0(&y)) {
                 return self.boolean(v);
             }
         }
         if op == T_FEQ && a > b {
-            return self.make(Term::<B> { k: u64_val::<B>(fd), a: b, b: a, op: op, w: W_BOOL, sg: false });
+            return self.make_k(op, b, a, W_BOOL, false, u64_val::<B>(fd));
         }
-        return self.make(Term::<B> { k: u64_val::<B>(fd), a: a, b: b, op: op, w: W_BOOL, sg: false });
+        return self.make_k(op, a, b, W_BOOL, false, u64_val::<B>(fd));
     }
 
     // `a` where boolean `c` holds, else `b`, for integers of width `w`: `c` widened to a mask of ones.
@@ -1412,7 +1602,7 @@ extend<const B: usize> Terms<B> {
             } else if y.op == T_CAST && y.w == w && y.sg == sg && self.ts[y.a as usize].op == T_ADD {
                 work.push(y.a);
             } else if y.op == T_INT {
-                c = c + y.k;
+                c = c + self.num(&y);
             } else {
                 out.push(t);
             }
@@ -1456,14 +1646,16 @@ extend<const B: usize> Terms<B> {
         let x = self.ts[a as usize];
         let y = self.ts[b as usize];
         if x.op == T_INT && y.op == T_INT || x.op == T_BOOL && y.op == T_BOOL {
+            let xk = self.num(&x);
+            let yk = self.num(&y);
             let r = if op == T_LT {
-                x.k < y.k
+                xk < yk
             } else if op == T_LE {
-                x.k <= y.k
+                xk <= yk
             } else if op == T_EQ {
-                x.k == y.k
+                xk == yk
             } else {
-                x.k != y.k
+                xk != yk
             };
             return self.boolean(r);
         }
@@ -1475,14 +1667,15 @@ extend<const B: usize> Terms<B> {
         if x.op == T_INT != (y.op == T_INT) {
             let (c, v) = pick(x.op == T_INT, (x, y), (y, x));
             if v.w > W_BOOL && (c.w != v.w || c.sg != v.sg) {
+                let ck_v = self.num(&c);
                 let (lo, hi) = Terms::<B>::range(v.w, v.sg);
                 let fits = if exact_w(v.w) {
-                    v.w != W_NAT || !c.k.is_negative()
+                    v.w != W_NAT || !ck_v.is_negative()
                 } else {
-                    lo <= c.k && c.k <= hi
+                    lo <= ck_v && ck_v <= hi
                 };
                 if fits {
-                    let k = self.int(c.k, v.w, v.sg);
+                    let k = self.int(ck_v, v.w, v.sg);
                     if x.op == T_INT {
                         return self.cmp(op, k, b);
                     }
@@ -1494,20 +1687,13 @@ extend<const B: usize> Terms<B> {
         // another value of its type, where each member is that value's member at its place.
         // Two variant literals (`T_AGG` marked with the variant, `Prover::rvalue`) of different variants differ;
         // a variant literal and another value are an atom (their variants may differ).
-        if (op == T_EQ || op == T_NE) && x.op == T_AGG && y.op == T_AGG && x.k != y.k && x.w == W_OTHER && y.w == W_OTHER {
+        if (op == T_EQ || op == T_NE) && x.op == T_AGG && y.op == T_AGG && x.k_ix != y.k_ix && *self.num_ref(&x) != *self.num_ref(
+            &y,
+        ) && x.w == W_OTHER && y.w == W_OTHER {
             return self.boolean(op == T_NE);
         }
-        if (op == T_EQ || op == T_NE) && (x.op == T_AGG && !x.k.is_zero() || y.op == T_AGG && !y.k.is_zero()) && !(x.op == T_AGG && y.op == T_AGG) {
-            return self.make(
-                Term::<B> {
-                    k: Num::<B>::zero(),
-                    a: pick(a < b, a, b),
-                    b: pick(a < b, b, a),
-                    op: op,
-                    w: W_BOOL,
-                    sg: false,
-                },
-            );
+        if (op == T_EQ || op == T_NE) && (x.op == T_AGG && x.k_ix != 0 || y.op == T_AGG && y.k_ix != 0) && !(x.op == T_AGG && y.op == T_AGG) {
+            return self.make0(op, pick(a < b, a, b), pick(a < b, b, a), W_BOOL, false);
         }
         if (op == T_EQ || op == T_NE) && (x.op == T_AGG || y.op == T_AGG) && (x.op != T_AGG || y.op != T_AGG || x.b == y.b) && x.w == W_OTHER && y.w == W_OTHER {
             let (ag, other) = pick(x.op == T_AGG, (x, b), (y, a));
@@ -1533,19 +1719,19 @@ extend<const B: usize> Terms<B> {
         }
         // An order against a constant is a comparison of its operands.
         if x.op == T_ORD && y.op == T_INT {
-            return self.ord_vs(op, x, y.k, false);
+            return self.ord_vs(op, x, self.num(&y), false);
         }
         if y.op == T_ORD && x.op == T_INT {
-            return self.ord_vs(op, y, x.k, true);
+            return self.ord_vs(op, y, self.num(&x), true);
         }
         if a > b && (op == T_EQ || op == T_NE) {
-            return self.make(Term::<B> { k: Num::<B>::zero(), a: b, b: a, op: op, w: W_BOOL, sg: false });
+            return self.make0(op, b, a, W_BOOL, false);
         }
-        return self.make(Term::<B> { k: Num::<B>::zero(), a: a, b: b, op: op, w: W_BOOL, sg: false });
+        return self.make0(op, a, b, W_BOOL, false);
     }
 
     // `s op c` for the order `s` of `o.a` and `o.b` (-1, 0 or 1) and constant `c`; `flip`: `c op s`.
-    fn ord_vs(self: &mut Self, op: u8, o: Term<B>, c: Num<B>, flip: bool) u32 {
+    fn ord_vs(self: &mut Self, op: u8, o: Term, c: Num<B>, flip: bool) u32 {
         let m1 = wide::<B>(-1);
         let one = Num::<B>::one();
         // s < c and s <= c by c; c < s is not s <= c, c <= s is not s < c.
@@ -1590,13 +1776,13 @@ extend<const B: usize> Terms<B> {
 
     // The order of integers `a` and `b` (-1, 0 or 1), of type (`w`, `sg`).
     pub(package) fn ord(self: &mut Self, a: u32, b: u32, w: u16, sg: bool) u32 {
-        return self.make(Term::<B> { k: Num::<B>::zero(), a: a, b: b, op: T_ORD, w: w, sg: sg });
+        return self.make0(T_ORD, a, b, w, sg);
     }
 
     pub(package) fn not(self: &mut Self, a: u32) u32 {
         let x = self.ts[a as usize];
         if x.op == T_BOOL {
-            return self.boolean(x.k.is_zero());
+            return self.boolean(x.k_ix == 0);
         }
         if x.op == T_NOT {
             return x.a;
@@ -1613,7 +1799,7 @@ extend<const B: usize> Terms<B> {
         if x.op == T_NE {
             return self.cmp(T_EQ, x.a, x.b);
         }
-        return self.make(Term::<B> { k: Num::<B>::zero(), a: a, b: 0, op: T_NOT, w: W_BOOL, sg: false });
+        return self.make0(T_NOT, a, 0, W_BOOL, false);
     }
 
     pub(package) fn and(self: &mut Self, a: u32, b: u32) u32 {
@@ -1626,16 +1812,7 @@ extend<const B: usize> Terms<B> {
         if self.is_false(a) || self.is_false(b) {
             return self.boolean(false);
         }
-        return self.make(
-            Term::<B> {
-                k: Num::<B>::zero(),
-                a: pick(a < b, a, b),
-                b: pick(a < b, b, a),
-                op: T_AND,
-                w: W_BOOL,
-                sg: false,
-            },
-        );
+        return self.make0(T_AND, pick(a < b, a, b), pick(a < b, b, a), W_BOOL, false);
     }
 
     pub(package) fn or(self: &mut Self, a: u32, b: u32) u32 {
@@ -1648,16 +1825,7 @@ extend<const B: usize> Terms<B> {
         if self.is_true(a) || self.is_true(b) {
             return self.boolean(true);
         }
-        return self.make(
-            Term::<B> {
-                k: Num::<B>::zero(),
-                a: pick(a < b, a, b),
-                b: pick(a < b, b, a),
-                op: T_OR,
-                w: W_BOOL,
-                sg: false,
-            },
-        );
+        return self.make0(T_OR, pick(a < b, a, b), pick(a < b, b, a), W_BOOL, false);
     }
 
     // A `const fn` call of the callee keyed `key` over the arguments `xs`, of type (`w`, `sg`).
@@ -1666,7 +1834,7 @@ extend<const B: usize> Terms<B> {
         for j in 0..xs.len() {
             self.args.push(xs[j]);
         }
-        return self.make(Term::<B> { k: u64_val::<B>(key), a: a, b: xs.len() as u32, op: T_CALL, w: w, sg: sg });
+        return self.make_k(T_CALL, a, xs.len() as u32, w, sg, u64_val::<B>(key));
     }
 
     // A function term of key `k` (a key no callee's `u64` key reaches: the prover's own functions).
@@ -1675,7 +1843,7 @@ extend<const B: usize> Terms<B> {
         for j in 0..xs.len() {
             self.args.push(xs[j]);
         }
-        return self.make(Term::<B> { k: k, a: a, b: xs.len() as u32, op: T_CALL, w: w, sg: sg });
+        return self.make_k(T_CALL, a, xs.len() as u32, w, sg, k);
     }
 
     pub(package) fn pool(self: &mut Self, op: u8, xs: &Vector<u32>, k: Num<B>) u32 {
@@ -1683,7 +1851,7 @@ extend<const B: usize> Terms<B> {
         for j in 0..xs.len() {
             self.args.push(xs[j]);
         }
-        return self.make(Term::<B> { k: k, a: a, b: xs.len() as u32, op: op, w: W_OTHER, sg: false });
+        return self.make_k(op, a, xs.len() as u32, W_OTHER, false, k);
     }
 
     // `v` with member `key` replaced by `x`.
@@ -1692,16 +1860,16 @@ extend<const B: usize> Terms<B> {
         self.args.push(v);
         self.args.push(key);
         self.args.push(x);
-        return self.make(Term::<B> { k: Num::<B>::zero(), a: a, b: 3, op: T_UPD, w: W_OTHER, sg: false });
+        return self.make0(T_UPD, a, 3, W_OTHER, false);
     }
 
     // Member read `sel(v, key)` of width `w` and sign `sg` where the table indexes it, else NONE.
     pub(package) const fn find_sel(self: &Self, v: u32, key: u32, w: u16, sg: bool) u32 {
-        if self.ix_vals.len() == 0 {
+        if unlikely(self.ix_ctrl.len() == 0) {
             return NONE;
         }
-        let t = Term::<B> { k: Num::<B>::zero(), a: v, b: key, op: T_SEL, w: w, sg: sg };
-        let (hit, _) = self.probe_ix(&t, self.key(&t));
+        let h = self.key_parts(T_SEL, v, key, w, sg, unsafe &*self.nums.as_ptr());
+        let (hit, _) = self.probe_ix_kix(T_SEL, v, key, w, sg, 0, h);
         return hit;
     }
 
@@ -1713,7 +1881,7 @@ extend<const B: usize> Terms<B> {
         for _s in 0..LIN_MAX {
             let x = self.ts.at(v as usize);
             if x.op == T_AGG && kop == T_INT {
-                let kk = self.ts.at(key as usize).k;
+                let kk = self.num_at(key);
                 if !kk.is_negative() && kk < wide::<B>(x.b) {
                     return self.args[(x.a + kk.to_i64() as u32) as usize];
                 }
@@ -1729,12 +1897,12 @@ extend<const B: usize> Terms<B> {
             if kop != T_INT || self.ts.at(k2 as usize).op != T_INT {
                 break;
             }
-            if self.ts.at(key as usize).k == self.ts.at(k2 as usize).k {
+            if self.num_at(key) == self.num_at(k2) {
                 return self.args[(xa + 2) as usize];
             }
             v = self.args[xa as usize];
         }
-        return self.make(Term::<B> { k: Num::<B>::zero(), a: v, b: key, op: T_SEL, w: w, sg: sg });
+        return self.make0(T_SEL, v, key, w, sg);
     }
 
     // The range of type (`w`, `sg`) as (lo, hi).
@@ -1817,10 +1985,11 @@ extend<const B: usize> Terms<B> {
         let x = self.ts[a as usize];
         let aw = x.w as usize;
         if x.op == T_INT && aw > W_BOOL as usize && !exact_w(x.w) {
+            let xk = self.num(&x);
             let mut top: i64 = -1;
             let mut low: i64 = -1;
             for i in 0..aw {
-                if x.k.bit(i) {
+                if xk.bit(i) {
                     top = i as i64;
                     if low < 0 {
                         low = i as i64;
@@ -1836,16 +2005,16 @@ extend<const B: usize> Terms<B> {
             };
             return self.int(wide::<B>(res), w, sg);
         }
-        return self.make(Term::<B> { k: wide::<B>(mode), a: a, b: 0, op: T_CLZ, w: w, sg: sg });
+        return self.make_k(T_CLZ, a, 0, w, sg, wide::<B>(mode));
     }
 
     pub(package) fn bounds(self: &Self, t: u32) Option<(Num<B>, Num<B>)> {
-        let x = self.ts[t as usize];
+        let x = self.ref_at(t);
         if x.w <= W_BOOL {
             return None;
         }
         if x.op == T_CLZ {
-            let aw = self.ts[x.a as usize].w;
+            let aw = self.ref_at(x.a).w;
             if aw > W_BOOL && !exact_w(aw) {
                 return Some((Num::<B>::zero(), wide::<B>(aw)));
             }
@@ -1855,8 +2024,8 @@ extend<const B: usize> Terms<B> {
             return Some((wide::<B>(-1), Num::<B>::one()));
         }
         if x.op == T_MUL {
-            let p = self.ts[x.a as usize];
-            let q = self.ts[x.b as usize];
+            let p = self.ref_at(x.a);
+            let q = self.ref_at(x.b);
             if p.w <= W_BOOL || q.w <= W_BOOL || exact_w(p.w) || exact_w(q.w) || p.op == T_MUL || q.op == T_MUL {
                 return None;
             }
@@ -1887,12 +2056,13 @@ extend<const B: usize> Terms<B> {
         }
         let (lo, hi) = Terms::<B>::range(x.w, x.sg);
         if !x.sg && (x.op == T_REM || x.op == T_BAND) {
-            let y = self.ts[x.b as usize];
-            if y.op == T_INT && !y.k.is_negative() && !y.k.is_zero() {
+            let y = self.ref_at(x.b);
+            if y.op == T_INT && y.k_ix != 0 && !self.num_ref(y).is_negative() {
+                let yk = self.num(y);
                 let top = if x.op == T_REM {
-                    y.k - Num::<B>::one()
+                    yk - Num::<B>::one()
                 } else {
-                    y.k
+                    yk
                 };
                 return Some((lo, top));
             }
@@ -1903,7 +2073,7 @@ extend<const B: usize> Terms<B> {
     // The least value of atom `t`: its bounds' (`bounds`), 0 for a `nat` whose value is one (`nat_valued`),
     // None where it has none.
     pub(package) fn low(self: &Self, t: u32) Option<Num<B>> {
-        if self.ts[t as usize].w == W_NAT && self.nat_valued(t, 0) {
+        if self.ref_at(t).w == W_NAT && self.nat_valued(t, 0) {
             return Some(Num::<B>::zero());
         }
         return switch self.bounds(t) {
@@ -1917,9 +2087,9 @@ extend<const B: usize> Terms<B> {
     // values. An operation typed `nat` over an `int` is not: `x as nat` keeps the term `x`, its fact `x >= 0`
     // only on the path, so `(i as nat) / 3` of a spec function's other branch may be below 0.
     pub(package) fn nat_valued(self: &Self, t: u32, depth: u32) bool {
-        let x = self.ts[t as usize];
+        let x = self.ref_at(t);
         if x.op == T_INT {
-            return !x.k.is_negative();
+            return !self.num_ref(x).is_negative();
         }
         if x.w == W_NAT && (x.op == T_VAR || x.op == T_CALL || x.op == T_SEL || x.op == T_LOAD) {
             return true;
@@ -1929,9 +2099,9 @@ extend<const B: usize> Terms<B> {
         }
         for side in 0..2u32 {
             let u = pick(side == 0, x.a, x.b);
-            let ut = self.ts[u as usize];
+            let ut = self.ref_at(u);
             let fixed = !exact_w(ut.w) && ut.w > W_BOOL && !ut.sg;
-            if !fixed && !(ut.w == W_NAT && self.nat_valued(u, depth + 1)) && !(ut.op == T_INT && !ut.k.is_negative()) {
+            if !fixed && !(ut.w == W_NAT && self.nat_valued(u, depth + 1)) && !(ut.op == T_INT && !self.num_ref(ut).is_negative()) {
                 return false;
             }
         }
@@ -1940,7 +2110,7 @@ extend<const B: usize> Terms<B> {
 
     // Both bounds of atom `t` in one `bounds` call (plus `W_NAT` `nat_valued` low bound).
     pub(package) fn atom_bounds(self: &Self, t: u32) (Option<Num<B>>, Option<Num<B>>) {
-        let lo_nat = self.ts.at(t as usize).w == W_NAT && self.nat_valued(t, 0);
+        let lo_nat = self.ref_at(t).w == W_NAT && self.nat_valued(t, 0);
         if let Some((l, h)) = self.bounds(t) {
             return Some(
                 if lo_nat {
@@ -1990,40 +2160,63 @@ extend<const B: usize> Terms<B> {
     }
 }
 
-// O(1) generation-stamped dense u32 -> u32 map keyed by term id: zero hashing, O(1) clear.
+struct DenseSlot {
+    stamp: u32,
+    val: u32,
+}
+
+extend DenseSlot as Default {
+    pub fn default() DenseSlot {
+        return DenseSlot { stamp: 0, val: 0 };
+    }
+}
+
+// O(1) generation-stamped dense u32 -> u32 map keyed by term id: packed single-line slots, O(1) clear.
 pub(package) struct DenseU32 {
-    stamp: Vector<u32>,
-    val: Vector<u32>,
+    slots: Vector<DenseSlot>,
     len: usize,
     now: u32,
 }
 
 extend DenseU32 {
     pub(package) const fn new() DenseU32 {
-        return DenseU32 { stamp: Vector::<u32>::new(), val: Vector::<u32>::new(), len: 0, now: 1 };
+        return DenseU32 { slots: Vector::<DenseSlot>::new(), len: 0, now: 1 };
     }
 
     pub(package) const fn len(self: &Self) usize {
         return self.len;
     }
 
-    pub(package) fn clear(self: &mut Self) {
+    pub(package) const fn clear(self: &mut Self) {
         self.len = 0;
-        if self.stamp.len() == 0 {
+        if self.slots.len() == 0 {
             return;
         }
         self.now = self.now.wrapping_add(1);
-        if self.now == 0 {
-            self.stamp.as_mut_slice().fill(0);
+        if unlikely(self.now == 0) {
+            let p = self.slots.as_mut_ptr();
+            for i in 0..self.slots.len() {
+                unsafe p[i].stamp = 0;
+            }
             self.now = 1;
+        }
+    }
+
+    pub(package) fn ensure_len(self: &mut Self, n: usize) {
+        if unlikely(n > self.slots.len()) {
+            let nl = n.max(self.slots.len() * 2);
+            self.slots.resize_default(nl);
         }
     }
 
     @always_inline
     pub(package) const fn get(self: &Self, k: &u32) Option<&u32> {
         let i = (*k) as usize;
-        if i < self.stamp.len() && unsafe self.stamp.as_ptr()[i] == self.now {
-            return Some(unsafe &*(self.val.as_ptr() + i));
+        if i < self.slots.len() {
+            let p = unsafe (self.slots.as_ptr() + i);
+            if unsafe (*p).stamp == self.now {
+                return Some(unsafe &(*p).val);
+            }
         }
         return None;
     }
@@ -2031,72 +2224,174 @@ extend DenseU32 {
     @always_inline
     pub(package) const fn contains_key(self: &Self, k: &u32) bool {
         let i = (*k) as usize;
-        return i < self.stamp.len() && unsafe self.stamp.as_ptr()[i] == self.now;
+        return i < self.slots.len() && unsafe self.slots.as_ptr()[i].stamp == self.now;
     }
 
     @always_inline
     pub(package) fn insert(self: &mut Self, k: u32, v: u32) {
         let i = k as usize;
-        if i >= self.stamp.len() {
-            let nl = (i + 1).max(self.stamp.len() * 2);
-            self.stamp.resize_default(nl);
-            self.val.resize_default(nl);
+        if unlikely(i >= self.slots.len()) {
+            let nl = (i + 1).max(self.slots.len() * 2);
+            self.slots.resize_default(nl);
         }
-        let sp = self.stamp.as_mut_ptr();
-        if unsafe sp[i] != self.now {
-            unsafe sp[i] = self.now;
+        let p = unsafe (self.slots.as_mut_ptr() + i);
+        if unsafe (*p).stamp != self.now {
+            unsafe (*p).stamp = self.now;
             self.len += 1;
         }
-        unsafe self.val.as_mut_ptr()[i] = v;
+        unsafe (*p).val = v;
+    }
+
+    @always_inline
+    pub(package) fn get_or_insert(self: &mut Self, k: u32, v: u32) (u32, bool) {
+        let i = k as usize;
+        if unlikely(i >= self.slots.len()) {
+            let nl = (i + 1).max(self.slots.len() * 2);
+            self.slots.resize_default(nl);
+        }
+        let p = unsafe (self.slots.as_mut_ptr() + i);
+        if unsafe (*p).stamp == self.now {
+            return unsafe (*p).val, false;
+        }
+        unsafe (*p).stamp = self.now;
+        unsafe (*p).val = v;
+        self.len += 1;
+        return v, true;
     }
 }
 
-// O(1) generation-stamped open-addressing u64 -> u32 hash table: single-mul hash, O(1) clear,
-// zero SipHash or drop_entries scans on reset.
+extend DenseU32 as Default {
+    pub fn default() DenseU32 {
+        return DenseU32::new();
+    }
+}
+
+// 4-byte-per-key generation-stamped dense set for small dense `u32` ids (e.g. term indices).
+pub(package) struct DenseSet {
+    stamps: Vector<u32>,
+    len: usize,
+    now: u32,
+}
+
+extend DenseSet {
+    pub(package) const fn new() DenseSet {
+        return DenseSet { stamps: Vector::<u32>::new(), len: 0, now: 1 };
+    }
+
+    pub(package) const fn len(self: &Self) usize {
+        return self.len;
+    }
+
+    pub(package) const fn clear(self: &mut Self) {
+        self.len = 0;
+        if self.stamps.len() == 0 {
+            return;
+        }
+        self.now = self.now.wrapping_add(1);
+        if unlikely(self.now == 0) {
+            self.stamps.as_mut_slice().fill(0);
+            self.now = 1;
+        }
+    }
+
+    @always_inline
+    pub(package) const fn contains_key(self: &Self, k: &u32) bool {
+        let i = (*k) as usize;
+        return i < self.stamps.len() && unsafe self.stamps.as_ptr()[i] == self.now;
+    }
+
+    @always_inline
+    pub(package) fn insert(self: &mut Self, k: u32, _v: bool) {
+        let i = k as usize;
+        if unlikely(i >= self.stamps.len()) {
+            let nl = (i + 1).max(self.stamps.len() * 2);
+            self.stamps.resize_default(nl);
+        }
+        let p = unsafe (self.stamps.as_mut_ptr() + i);
+        if unsafe *p != self.now {
+            unsafe *p = self.now;
+            self.len += 1;
+        }
+    }
+}
+
+extend DenseSet as Default {
+    pub fn default() DenseSet {
+        return DenseSet::new();
+    }
+}
+
+struct HashU64Slot {
+    key: u64,
+    val: u32,
+    stamp: u32,
+}
+
+extend HashU64Slot as Default {
+    pub fn default() HashU64Slot {
+        return HashU64Slot { key: 0, val: 0, stamp: 0 };
+    }
+}
+
+// O(1) generation-stamped open-addressing u64 -> u32 hash table: 16-byte packed slots (single cache line
+// per probe), single-mul hash, O(1) clear, zero SipHash or drop_entries scans on reset.
 pub(package) struct HashU64U32 {
-    keys: Vector<u64>,
-    vals: Vector<u32>,
-    stamp: Vector<u32>,
+    slots: Vector<HashU64Slot>,
     len: usize,
     now: u32,
 }
 
 extend HashU64U32 {
     pub(package) fn new() HashU64U32 {
-        return HashU64U32 {
-            keys: Vector::<u64>::new(),
-            vals: Vector::<u32>::new(),
-            stamp: Vector::<u32>::new(),
-            len: 0,
-            now: 1,
-        };
+        return HashU64U32 { slots: Vector::<HashU64Slot>::new(), len: 0, now: 1 };
     }
 
-    pub(package) fn clear(self: &mut Self) {
+    pub(package) const fn len(self: &Self) usize {
+        return self.len;
+    }
+
+    pub(package) const fn clear(self: &mut Self) {
         self.len = 0;
-        if self.stamp.len() == 0 {
+        if self.slots.len() == 0 {
             return;
         }
         self.now = self.now.wrapping_add(1);
-        if self.now == 0 {
-            self.stamp.as_mut_slice().fill(0);
+        if unlikely(self.now == 0) {
+            let p = self.slots.as_mut_ptr();
+            for i in 0..self.slots.len() {
+                unsafe p[i].stamp = 0;
+            }
             self.now = 1;
         }
     }
 
     pub(package) fn clear_keeping(self: &mut Self, max_cap: usize) {
         self.len = 0;
-        if self.stamp.len() > max_cap {
-            self.keys.clear_copy();
-            self.vals.clear_copy();
-            self.stamp.clear_copy();
-            self.keys = Vector::<u64>::new();
-            self.vals = Vector::<u32>::new();
-            self.stamp = Vector::<u32>::new();
+        if self.slots.len() > max_cap {
+            self.slots.clear_copy();
+            self.slots = Vector::<HashU64Slot>::new();
             self.now = 1;
             return;
         }
         self.clear();
+    }
+
+    pub(package) fn reserve(self: &mut Self, n: usize) {
+        if 2 * n <= self.slots.len() {
+            return;
+        }
+        let mut new_cap: usize = if self.slots.len() == 0 {
+            32
+        } else {
+            self.slots.len() * 2
+        };
+        for _s in 0..32 {
+            if 2 * n <= new_cap {
+                break;
+            }
+            new_cap *= 2;
+        }
+        self.grow_to(new_cap);
     }
 
     @always_inline
@@ -2106,22 +2401,22 @@ extend HashU64U32 {
 
     @always_inline
     pub(package) const fn get(self: &Self, k: &u64) Option<&u32> {
-        let cap = self.stamp.len();
-        if self.len == 0 || cap == 0 {
+        let cap = self.slots.len();
+        if self.len == 0 || unlikely(cap == 0) {
             return None;
         }
         let mask = cap - 1;
         let key = *k;
         let now = self.now;
         let mut i = HashU64U32::slot_of(key, mask);
-        let sp = self.stamp.as_ptr();
-        let kp = self.keys.as_ptr();
+        let sp = self.slots.as_ptr();
         for _ in 0..cap {
-            if unsafe sp[i] != now {
+            let p = unsafe (sp + i);
+            if unsafe (*p).stamp != now {
                 return None;
             }
-            if unsafe kp[i] == key {
-                return Some(unsafe &*(self.vals.as_ptr() + i));
+            if unsafe (*p).key == key {
+                return Some(unsafe &(*p).val);
             }
             i = i + 1 & mask;
         }
@@ -2133,75 +2428,128 @@ extend HashU64U32 {
         return self.get(k).is_some();
     }
 
-    fn grow(self: &mut Self) {
-        let old_cap = self.stamp.len();
-        let new_cap = if old_cap == 0 {
-            32usize
-        } else {
-            old_cap * 2
-        };
+    @noinline
+    fn grow_to(self: &mut Self, new_cap: usize) {
+        let old_cap = self.slots.len();
         let mask = new_cap - 1;
-        let mut nkeys = Vector::<u64>::with_capacity(new_cap);
-        let mut nvals = Vector::<u32>::with_capacity(new_cap);
-        let mut nstamp = Vector::<u32>::with_capacity(new_cap);
-        nkeys.resize_default(new_cap);
-        nvals.resize_default(new_cap);
-        nstamp.resize_default(new_cap);
+        let mut nslots = Vector::<HashU64Slot>::with_capacity(new_cap);
+        nslots.resize_default(new_cap);
         let now = self.now;
-        let osp = self.stamp.as_ptr();
-        let okp = self.keys.as_ptr();
-        let ovp = self.vals.as_ptr();
-        let nsp = nstamp.as_mut_ptr();
-        let nkp = nkeys.as_mut_ptr();
-        let nvp = nvals.as_mut_ptr();
+        let osp = self.slots.as_ptr();
+        let nsp = nslots.as_mut_ptr();
         for j in 0..old_cap {
-            if unsafe osp[j] != now {
+            let oe = unsafe (osp + j);
+            if unsafe (*oe).stamp != now {
                 continue;
             }
-            let key = unsafe okp[j];
+            let key = unsafe (*oe).key;
+            let val = unsafe (*oe).val;
             let mut i = HashU64U32::slot_of(key, mask);
             for _ in 0..new_cap {
-                if unsafe nsp[i] == 0 {
-                    unsafe nsp[i] = 1;
-                    unsafe nkp[i] = key;
-                    unsafe nvp[i] = unsafe ovp[j];
+                let ne = unsafe (nsp + i);
+                if unsafe (*ne).stamp == 0 {
+                    unsafe (*ne).stamp = 1;
+                    unsafe (*ne).key = key;
+                    unsafe (*ne).val = val;
                     break;
                 }
                 i = i + 1 & mask;
             }
         }
-        self.keys = nkeys;
-        self.vals = nvals;
-        self.stamp = nstamp;
+        self.slots = nslots;
         self.now = 1;
+    }
+
+    @noinline
+    fn grow(self: &mut Self) {
+        let old_cap = self.slots.len();
+        let new_cap = if old_cap == 0 {
+            32usize
+        } else {
+            old_cap * 2
+        };
+        self.grow_to(new_cap);
     }
 
     @always_inline
     pub(package) fn insert(self: &mut Self, k: u64, v: u32) {
-        if 2 * (self.len + 1) > self.stamp.len() {
+        if unlikely(2 * (self.len + 1) > self.slots.len()) {
             self.grow();
         }
-        let cap = self.stamp.len();
+        let cap = self.slots.len();
         let mask = cap - 1;
         let now = self.now;
         let mut i = HashU64U32::slot_of(k, mask);
-        let sp = self.stamp.as_mut_ptr();
-        let kp = self.keys.as_mut_ptr();
-        let vp = self.vals.as_mut_ptr();
+        let sp = self.slots.as_mut_ptr();
         for _ in 0..cap {
-            if unsafe sp[i] != now {
-                unsafe sp[i] = now;
-                unsafe kp[i] = k;
-                unsafe vp[i] = v;
+            let p = unsafe (sp + i);
+            if unsafe (*p).stamp != now {
+                unsafe (*p).stamp = now;
+                unsafe (*p).key = k;
+                unsafe (*p).val = v;
                 self.len += 1;
                 return;
             }
-            if unsafe kp[i] == k {
-                unsafe vp[i] = v;
+            if unsafe (*p).key == k {
+                unsafe (*p).val = v;
                 return;
             }
             i = i + 1 & mask;
         }
+    }
+
+    @always_inline
+    pub(package) fn insert_if_new(self: &mut Self, k: u64, v: u32) bool {
+        if unlikely(2 * (self.len + 1) > self.slots.len()) {
+            self.grow();
+        }
+        let cap = self.slots.len();
+        let mask = cap - 1;
+        let now = self.now;
+        let mut i = HashU64U32::slot_of(k, mask);
+        let sp = self.slots.as_mut_ptr();
+        for _ in 0..cap {
+            let p = unsafe (sp + i);
+            if unsafe (*p).stamp != now {
+                unsafe (*p).stamp = now;
+                unsafe (*p).key = k;
+                unsafe (*p).val = v;
+                self.len += 1;
+                return true;
+            }
+            if unsafe (*p).key == k {
+                return false;
+            }
+            i = i + 1 & mask;
+        }
+        return false;
+    }
+
+    @always_inline
+    pub(package) fn get_or_insert(self: &mut Self, k: u64, v: u32) (u32, bool) {
+        if unlikely(2 * (self.len + 1) > self.slots.len()) {
+            self.grow();
+        }
+        let cap = self.slots.len();
+        let mask = cap - 1;
+        let now = self.now;
+        let mut i = HashU64U32::slot_of(k, mask);
+        let sp = self.slots.as_mut_ptr();
+        for _ in 0..cap {
+            let p = unsafe (sp + i);
+            if unsafe (*p).stamp != now {
+                unsafe (*p).stamp = now;
+                unsafe (*p).key = k;
+                unsafe (*p).val = v;
+                self.len += 1;
+                return v, true;
+            }
+            if unsafe (*p).key == k {
+                return unsafe (*p).val, false;
+            }
+            i = i + 1 & mask;
+        }
+        return v, false;
     }
 }
 
@@ -2356,7 +2704,7 @@ pub(package) fn merge_terms<const B: usize>(v: &mut Vector<LinTerm<B>>, s: usize
         for j in s..e {
             keys.push(v[j].atom as u64 << 32 | (j - s) as u64);
         }
-        keys.sort();
+        sort_u64(&mut keys);
         let mut part = Vector::<LinTerm<B>>::with_capacity(e - s);
         for q in 0..keys.len() {
             part.push(v[s + (keys[q] & 0xFFFFFFFF) as usize]);
@@ -2414,10 +2762,10 @@ pub(package) fn lin_form<const B: usize>(
         let e = stack.pop().unwrap();
         let x = tm.ref_at(e.atom);
         if x.op == T_INT {
-            if !add_product(k, e.c, x.k) {
+            if !add_product(k, e.c, tm.num(x)) {
                 return false;
             }
-        } else if tm.lf_at[e.atom as usize] != NONE {
+        } else if tm.lf[e.atom as usize] as u32 != NONE {
             if !tm.scaled(e.atom, e.c, k, out) {
                 return false;
             }
@@ -2443,9 +2791,9 @@ pub(package) fn lin_form<const B: usize>(
             }
         } else if x.op == T_MUL && (tm.ref_at(x.a).op == T_INT || tm.ref_at(x.b).op == T_INT) {
             let (kc, other) = if tm.ref_at(x.a).op == T_INT {
-                (tm.ref_at(x.a).k, x.b)
+                (tm.num_at(x.a), x.b)
             } else {
-                (tm.ref_at(x.b).k, x.a)
+                (tm.num_at(x.b), x.a)
             };
             switch scale(e.c, kc) {
                 Some(v) => stack.push(LinTerm::<B> { c: v, atom: other }),
@@ -2460,29 +2808,352 @@ pub(package) fn lin_form<const B: usize>(
     return false;
 }
 
-// Direct ascending sort of `u64` slices without generic `Ord`/`OrdLess` dispatch: insertion sort
-// for small ranges, iterative median-of-3 Hoare quicksort with heapsort fallback for worst cases.
-pub(package) const fn sort_u64_ptr(p: *mut u64, n: usize) {
+@always_inline
+const fn cswap_u64_ptr(p: *mut u64, i: usize, j: usize) {
+    let a = unsafe p[i];
+    let b = unsafe p[j];
+    let lt = b < a;
+    unsafe p[i] = pick(lt, b, a);
+    unsafe p[j] = pick(lt, a, b);
+}
+
+// Branchless 4-element sorting network on `p[0..4]`.
+@always_inline
+const fn sort4_u64(p: *mut u64) {
+    let mut a = unsafe p[0];
+    let mut b = unsafe p[1];
+    let mut c = unsafe p[2];
+    let mut d = unsafe p[3];
+    let l0 = b < a;
+    let a1 = pick(l0, b, a);
+    let b1 = pick(l0, a, b);
+    let l1 = d < c;
+    let c1 = pick(l1, d, c);
+    let d1 = pick(l1, c, d);
+    let l2 = c1 < a1;
+    a = pick(l2, c1, a1);
+    let c2 = pick(l2, a1, c1);
+    let l3 = d1 < b1;
+    let b2 = pick(l3, d1, b1);
+    d = pick(l3, b1, d1);
+    let l4 = c2 < b2;
+    b = pick(l4, c2, b2);
+    c = pick(l4, b2, c2);
+    unsafe p[0] = a;
+    unsafe p[1] = b;
+    unsafe p[2] = c;
+    unsafe p[3] = d;
+}
+
+// Branchless small sort for `n <= 48`: sorting networks up to 4, branchless bubble-down up to 8,
+// insertion sort for 9..=48.
+const fn sort_u64_small(p: *mut u64, n: usize) {
     if n <= 1 {
         return;
     }
-    if n <= 24 {
-        for i in 1..n {
-            let key = unsafe p[i];
+    if n == 2 {
+        cswap_u64_ptr(p, 0, 1);
+        return;
+    }
+    if n == 3 {
+        let a0 = unsafe p[0];
+        let b0 = unsafe p[1];
+        let c0 = unsafe p[2];
+        let l0 = b0 < a0;
+        let a1 = pick(l0, b0, a0);
+        let b1 = pick(l0, a0, b0);
+        let l1 = c0 < b1;
+        let b2 = pick(l1, c0, b1);
+        let c1 = pick(l1, b1, c0);
+        let l2 = b2 < a1;
+        unsafe p[0] = pick(l2, b2, a1);
+        unsafe p[1] = pick(l2, a1, b2);
+        unsafe p[2] = c1;
+        return;
+    }
+    sort4_u64(p);
+    if n == 4 {
+        return;
+    }
+    if n <= 8 {
+        for i in 4..n {
             let mut j = i;
-            while j > 0 && unsafe p[j - 1] > key {
+            for _k in 0..8 {
+                if j == 0 {
+                    break;
+                }
+                cswap_u64_ptr(p, j - 1, j);
+                j -= 1;
+            }
+        }
+        return;
+    }
+    for i in 4..n {
+        let key = unsafe p[i];
+        if key < unsafe p[i - 1] {
+            let mut j = i;
+            for _k in 0..48 {
+                if j == 0 || unsafe p[j - 1] <= key {
+                    break;
+                }
                 unsafe p[j] = unsafe p[j - 1];
                 j -= 1;
             }
             unsafe p[j] = key;
         }
+    }
+}
+
+// 8-bit LSD radix sort using a stack scratch buffer of `CAP` elements (`n <= CAP`), skipping every
+// byte position where `diff` has no varying bits.
+@noinline
+const fn radix_sort_u64_buf<const CAP: usize>(p: *mut u64, n: usize, diff: u64) {
+    let mut buf: [u64; CAP] = [0; CAP];
+    let mut cnt: [u32; 256] = [0; 256];
+    let mut src: *mut u64 = p;
+    let mut dst: *mut u64 = &mut buf[0];
+    let mut first_pass = true;
+    for b in 0..8usize {
+        let sh = (b * 8) as u64;
+        if (diff >> sh & 0xFF) == 0 {
+            continue;
+        }
+        if !first_pass {
+            for k in 0..256usize {
+                cnt[k] = 0;
+            }
+        }
+        first_pass = false;
+        for i in 0..n {
+            let d = (unsafe src[i] >> sh & 0xFF) as usize;
+            cnt[d] += 1;
+        }
+        let mut sum: u32 = 0;
+        for k in 0..256usize {
+            let c = cnt[k];
+            cnt[k] = sum;
+            sum += c;
+        }
+        for i in 0..n {
+            let v = unsafe src[i];
+            let d = (v >> sh & 0xFF) as usize;
+            let pos = cnt[d] as usize;
+            cnt[d] = (pos + 1) as u32;
+            unsafe dst[pos] = v;
+        }
+        let tmp = src;
+        src = dst;
+        dst = tmp;
+    }
+    if src != p {
+        for i in 0..n {
+            unsafe p[i] = unsafe src[i];
+        }
+    }
+}
+
+// Heapsort fallback for worst-case depth on huge (`n > 4096`) arrays.
+@noinline
+const fn heapsort_u64(p: *mut u64, n: usize) {
+    if n <= 1 {
         return;
     }
+    let mut start = n >> 1;
+    for _h in 0..n {
+        if start == 0 {
+            break;
+        }
+        start -= 1;
+        let mut root = start;
+        for _s in 0..64 {
+            let left = (root << 1) + 1;
+            if left >= n {
+                break;
+            }
+            let right = left + 1;
+            let mut best = root;
+            if unsafe p[left] > unsafe p[best] {
+                best = left;
+            }
+            if right < n && unsafe p[right] > unsafe p[best] {
+                best = right;
+            }
+            if best == root {
+                break;
+            }
+            let t = unsafe p[root];
+            unsafe p[root] = unsafe p[best];
+            unsafe p[best] = t;
+            root = best;
+        }
+    }
+    let mut end = n;
+    for _e in 0..n {
+        if end <= 1 {
+            break;
+        }
+        end -= 1;
+        let t = unsafe p[end];
+        unsafe p[end] = unsafe p[0];
+        unsafe p[0] = t;
+        let mut root: usize = 0;
+        for _s in 0..64 {
+            let left = (root << 1) + 1;
+            if left >= end {
+                break;
+            }
+            let right = left + 1;
+            let mut best = root;
+            if unsafe p[left] > unsafe p[best] {
+                best = left;
+            }
+            if right < end && unsafe p[right] > unsafe p[best] {
+                best = right;
+            }
+            if best == root {
+                break;
+            }
+            let tmp = unsafe p[root];
+            unsafe p[root] = unsafe p[best];
+            unsafe p[best] = tmp;
+            root = best;
+        }
+    }
+}
+
+// Dispatch `p[0..n]` (`n <= 4096`) to small sort or tiered stack-buffered 8-bit LSD radix sort.
+const fn sort_u64_upto_4096(p: *mut u64, n: usize) {
+    if n <= 48 {
+        sort_u64_small(p, n);
+        return;
+    }
+    let first = unsafe p[0];
+    let mut prev = first;
+    let mut diff: u64 = 0;
+    let mut out_of_order: u64 = 0;
+    for i in 1..n {
+        let cur = unsafe p[i];
+        diff |= cur ^ first;
+        out_of_order |= (prev > cur) as u64;
+        prev = cur;
+    }
+    if diff == 0 || out_of_order == 0 {
+        return;
+    }
+    if n <= 256 {
+        radix_sort_u64_buf::<256>(p, n, diff);
+    } else if n <= 1024 {
+        radix_sort_u64_buf::<1024>(p, n, diff);
+    } else {
+        radix_sort_u64_buf::<4096>(p, n, diff);
+    }
+}
+
+// Branchless BlockQuicksort partition for `p[lo..hi]` (`hi - lo > 4096`), returning `split` in
+// `(lo, hi)` with `p[lo..split] <= pivot <= p[split..hi]`.
+const fn block_partition_u64(p: *mut u64, lo: usize, hi: usize) usize {
+    let len = hi - lo;
+    let mid = lo + (len >> 1);
+    let last = hi - 1;
+    let a0 = unsafe p[lo];
+    let b0 = unsafe p[mid];
+    let c0 = unsafe p[last];
+    let l0 = b0 < a0;
+    let a1 = pick(l0, b0, a0);
+    let b1 = pick(l0, a0, b0);
+    let l1 = c0 < b1;
+    let b2 = pick(l1, c0, b1);
+    let c1 = pick(l1, b1, c0);
+    let l2 = b2 < a1;
+    let a2 = pick(l2, b2, a1);
+    let pivot = pick(l2, a1, b2);
+    unsafe p[lo] = a2;
+    unsafe p[mid] = pivot;
+    unsafe p[last] = c1;
+
+    let mut off_l: [u8; 64] = [0; 64];
+    let mut off_r: [u8; 64] = [0; 64];
+    let mut start_l: usize = 0;
+    let mut num_l: usize = 0;
+    let mut start_r: usize = 0;
+    let mut num_r: usize = 0;
+    let mut l = lo;
+    let mut r = hi;
+    for _blk in 0..len {
+        if r - l < 128 {
+            break;
+        }
+        if num_l == 0 {
+            start_l = 0;
+            for k in 0..64usize {
+                off_l[num_l] = k as u8;
+                num_l += (unsafe p[l + k] >= pivot) as usize;
+            }
+        }
+        if num_r == 0 {
+            start_r = 0;
+            for k in 0..64usize {
+                off_r[num_r] = k as u8;
+                num_r += (unsafe p[r - 1 - k] <= pivot) as usize;
+            }
+        }
+        let num = num_l.min(num_r);
+        for k in 0..num {
+            let il = l + off_l[start_l + k] as usize;
+            let ir = r - 1 - off_r[start_r + k] as usize;
+            let t = unsafe p[il];
+            unsafe p[il] = unsafe p[ir];
+            unsafe p[ir] = t;
+        }
+        num_l -= num;
+        num_r -= num;
+        start_l += num;
+        start_r += num;
+        if num_l == 0 {
+            l += 64;
+        }
+        if num_r == 0 {
+            r -= 64;
+        }
+    }
+    let mut i = l;
+    let mut j = r;
+    for _rem in 0..256 {
+        for _a in 0..256 {
+            if i >= j || unsafe p[i] >= pivot {
+                break;
+            }
+            i += 1;
+        }
+        for _b in 0..256 {
+            if j <= i || unsafe p[j - 1] <= pivot {
+                break;
+            }
+            j -= 1;
+        }
+        if i >= j {
+            break;
+        }
+        j -= 1;
+        let t = unsafe p[i];
+        unsafe p[i] = unsafe p[j];
+        unsafe p[j] = t;
+        i += 1;
+    }
+    return pick(i >= hi, hi - 1, pick(i <= lo, lo + 1, i));
+}
+
+// Iterative branchless BlockQuicksort for `n > 4096`, delegating every subrange `<= 4096` to
+// 8-bit LSD radix sort and falling back to heapsort on pathological depth.
+@noinline
+const fn sort_u64_large(p: *mut u64, n: usize) {
     let mut lo_stk: [usize; 64] = [0; 64];
     let mut hi_stk: [usize; 64] = [0; 64];
+    let mut dep_stk: [u8; 64] = [0; 64];
     let mut sp: usize = 1;
     lo_stk[0] = 0;
     hi_stk[0] = n;
+    dep_stk[0] = 48;
     let max_iter = 4 * n;
     for _iter in 0..max_iter {
         if sp == 0 {
@@ -2491,69 +3162,26 @@ pub(package) const fn sort_u64_ptr(p: *mut u64, n: usize) {
         sp -= 1;
         let mut lo = lo_stk[sp];
         let mut hi = hi_stk[sp];
+        let mut dep = dep_stk[sp];
         for _step in 0..n {
             let len = hi - lo;
-            if len <= 24 {
-                for i in lo + 1..hi {
-                    let key = unsafe p[i];
-                    let mut j = i;
-                    while j > lo && unsafe p[j - 1] > key {
-                        unsafe p[j] = unsafe p[j - 1];
-                        j -= 1;
-                    }
-                    unsafe p[j] = key;
-                }
+            if len <= 4096 {
+                sort_u64_upto_4096(unsafe (p + lo), len);
                 break;
             }
-            let mid = lo + (len >> 1);
-            let last = hi - 1;
-            let mut a = unsafe p[lo];
-            let mut b = unsafe p[mid];
-            let mut c = unsafe p[last];
-            if b < a {
-                let t = a;
-                a = b;
-                b = t;
+            if unlikely(dep == 0) {
+                heapsort_u64(unsafe (p + lo), len);
+                break;
             }
-            if c < b {
-                let t = b;
-                b = c;
-                c = t;
-                if b < a {
-                    let t2 = a;
-                    a = b;
-                    b = t2;
-                }
-            }
-            unsafe p[lo] = a;
-            unsafe p[mid] = b;
-            unsafe p[last] = c;
-            let pivot = b;
-            let mut i = lo;
-            let mut j = last;
-            for _p in 0..len {
-                while unsafe p[i] < pivot {
-                    i += 1;
-                }
-                while unsafe p[j] > pivot {
-                    j -= 1;
-                }
-                if i >= j {
-                    break;
-                }
-                let t = unsafe p[i];
-                unsafe p[i] = unsafe p[j];
-                unsafe p[j] = t;
-                i += 1;
-                j -= 1;
-            }
-            let split = j + 1;
+            dep -= 1;
+            let split = block_partition_u64(p, lo, hi);
             let l_len = split - lo;
             let r_len = hi - split;
             if l_len > r_len {
                 if sp < 64 && l_len > 1 {
                     lo_stk[sp] = lo;
                     hi_stk[sp] = split;
+                    dep_stk[sp] = dep;
                     sp += 1;
                 }
                 lo = split;
@@ -2561,12 +3189,28 @@ pub(package) const fn sort_u64_ptr(p: *mut u64, n: usize) {
                 if sp < 64 && r_len > 1 {
                     lo_stk[sp] = split;
                     hi_stk[sp] = hi;
+                    dep_stk[sp] = dep;
                     sp += 1;
                 }
                 hi = split;
             }
         }
     }
+}
+
+// Direct ascending sort of `u64` slices without generic `Ord`/`OrdLess` dispatch: branchless small
+// sort (`n <= 48`), stack-buffered 8-bit LSD radix sort skipping uniform bytes (`n <= 4096`), and
+// iterative branchless BlockQuicksort with heapsort fallback (`n > 4096`).
+pub(package) const fn sort_u64_ptr(p: *mut u64, n: usize) {
+    if n <= 48 {
+        sort_u64_small(p, n);
+        return;
+    }
+    if likely(n <= 4096) {
+        sort_u64_upto_4096(p, n);
+        return;
+    }
+    sort_u64_large(p, n);
 }
 
 pub(package) const fn sort_u64(v: &mut Vector<u64>) {

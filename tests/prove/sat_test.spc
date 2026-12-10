@@ -419,18 +419,18 @@ fn fterm(tm: &mut Terms<B>, op: u8, w: u16, xs: []u64, rw: u16, rsg: bool) u32 {
     if op == T_FFMA {
         let a = tm.args.len() as u32;
         tm.args.extend_copy(&ks);
-        return tm.make(Term::<B> { k: u64_val::<B>(fd), a: a, b: 3, op: op, w: w, sg: false });
+        return tm.make_k(op, a, 3, w, false, u64_val::<B>(fd));
     }
     if op == T_FTOI {
-        return tm.make(Term::<B> { k: u64_val::<B>(fd), a: ks[0], b: 0, op: op, w: rw, sg: rsg });
+        return tm.make_k(op, ks[0], 0, rw, rsg, u64_val::<B>(fd));
     }
     if op == T_FCVT {
-        return tm.make(Term::<B> { k: u64_val::<B>(hfd(rw) | fd << 32), a: ks[0], b: 0, op: op, w: rw, sg: rsg });
+        return tm.make_k(op, ks[0], 0, rw, rsg, u64_val::<B>(hfd(rw) | fd << 32));
     }
     if op == T_FSQRT {
-        return tm.make(Term::<B> { k: u64_val::<B>(fd), a: ks[0], b: 0, op: op, w: w, sg: false });
+        return tm.make_k(op, ks[0], 0, w, false, u64_val::<B>(fd));
     }
-    return tm.make(Term::<B> { k: u64_val::<B>(fd), a: ks[0], b: ks[1], op: op, w: w, sg: false });
+    return tm.make_k(op, ks[0], ks[1], w, false, u64_val::<B>(fd));
 }
 
 // The format code of the built-in float of width `w`.
@@ -646,7 +646,7 @@ fn float_conversions_and_comparisons_match_the_host() {
                     let mut tc = Terms::<B>::new();
                     let x = tc.int(u64_val::<B>(a), w, false);
                     let y = tc.int(u64_val::<B>(b), w, false);
-                    let c = tc.make(Term::<B> { k: u64_val::<B>(hfd(w)), a: x, b: y, op: op, w: W_BOOL, sg: false });
+                    let c = tc.make_k(op, x, y, W_BOOL, false, u64_val::<B>(hfd(w)));
                     let want = host_cmp(op, w, a, b);
                     let mut ls = Vector::<u64>::new();
                     ls.push(tlit(c, SEL_ATOM, !want));
@@ -661,9 +661,7 @@ fn float_conversions_and_comparisons_match_the_host() {
             for md in 0..5u16 {
                 let mut tr = Terms::<B>::new();
                 let x = tr.int(u64_val::<B>(a), w, false);
-                let t = tr.make(
-                    Term::<B> { k: u64_val::<B>(hfd(w) | md as u64 << 32), a: x, b: 0, op: T_FRINT, w: w, sg: false },
-                );
+                let t = tr.make_k(T_FRINT, x, 0, w, false, u64_val::<B>(hfd(w) | md as u64 << 32));
                 let f = pick(w == 32, f32::from_bits(a as u32), f64::from_bits(a));
                 let g = if md == FR_ROUND {
                     f.round()
@@ -689,9 +687,7 @@ fn float_conversions_and_comparisons_match_the_host() {
                 let a = pick(w == 32, (v as f32).to_bits(), v.to_bits());
                 let mut tr = Terms::<B>::new();
                 let x = tr.int(u64_val::<B>(a), w, false);
-                let t = tr.make(
-                    Term::<B> { k: u64_val::<B>(hfd(w) | md as u64 << 32), a: x, b: 0, op: T_FRINT, w: w, sg: false },
-                );
+                let t = tr.make_k(T_FRINT, x, 0, w, false, u64_val::<B>(hfd(w) | md as u64 << 32));
                 let f = pick(w == 32, f32::from_bits(a as u32), f64::from_bits(a));
                 let g = if md == FR_ROUND {
                     f.round()
@@ -725,7 +721,7 @@ fn float_conversions_and_comparisons_match_the_host() {
                     u64_val::<B>(x)
                 };
                 let it = tm.int(kx, iws[j], isgs[j]);
-                let t = tm.make(Term::<B> { k: u64_val::<B>(hfd(w)), a: it, b: 0, op: T_ITOF, w: w, sg: false });
+                let t = tm.make_k(T_ITOF, it, 0, w, false, u64_val::<B>(hfd(w)));
                 let hv = host_itof(x, iws[j], isgs[j], w);
                 if !bits_give(&mut tm, t, w, false, true, hv) {
                     assert(false, format("{:x} of ({}, {}) as width {}: host {:x}", x, iws[j], isgs[j], w, hv).as_str());
@@ -842,17 +838,15 @@ fn soft_term(tm: &mut Terms<B>, op: u8, w: u16, fd: u64, xs: []u64, md: u16) u32
     if op == T_FFMA {
         let a = tm.args.len() as u32;
         tm.args.extend_copy(&ks);
-        return tm.make(Term::<B> { k: k, a: a, b: 3, op: op, w: w, sg: false });
+        return tm.make_k(op, a, 3, w, false, k);
     }
-    return tm.make(
-        Term::<B> {
-            k: k,
-            a: ks[0],
-            b: pick(xs.len() > 1, ks[pick(xs.len() > 1, 1usize, 0)], 0u32),
-            op: op,
-            w: pick(op >= T_FLT && op <= T_FEQ, W_BOOL, w),
-            sg: false,
-        },
+    return tm.make_k(
+        op,
+        ks[0],
+        pick(xs.len() > 1, ks[pick(xs.len() > 1, 1usize, 0)], 0u32),
+        pick(op >= T_FLT && op <= T_FEQ, W_BOOL, w),
+        false,
+        k,
     );
 }
 
@@ -1033,7 +1027,7 @@ fn soft_cvt<
             tm.int(u64_val::<B>(src), sw, false)
         };
         let k = pick(op == T_FCVT, rfd | sfd << 32, rfd);
-        let t = tm.make(Term::<B> { k: u64_val::<B>(k), a: s, b: 0, op: op, w: rw, sg: false });
+        let t = tm.make_k(op, s, 0, rw, false, u64_val::<B>(k));
         if !soft_give(&mut tm, t, rw, rfd, want) {
             assert(
                 false,
@@ -1083,7 +1077,7 @@ fn soft_pair<const E: usize, const F: usize, const FAM: FloatFamily>(fo: bool, o
     for (vs, j) in [(xs, 0u32), (ys, 1u32)] {
         let (t, rw, v) = if op == T_FKEY {
             let k = tm.int(u64_val::<B>(vs[0]), w, false);
-            let t = tm.make(Term::<B> { k: u64_val::<B>(fd), a: k, b: 0, op: op, w: w, sg: false });
+            let t = tm.make_k(op, k, 0, w, false, u64_val::<B>(fd));
             (t, w, Terms::<B>::key_of(u64_val::<B>(vs[0]), w).limb(0))
         } else {
             (soft_term(&mut tm, op, w, fd, vs, md), w, soft_host::<E, F, FAM>(op, vs, md))
@@ -1522,9 +1516,7 @@ fn midpoint_sums_bound_every_rounding() {
             let kp = tm.int(u64_val::<B>(p), w, false);
             let ko = tm.int(u64_val::<B>(o), w, false);
             for up in [false, true] {
-                let t = tm.make(
-                    Term::<B> { k: u64_val::<B>(fd | up as u64 << 32), a: kp, b: ko, op: T_FMID, w: w, sg: false },
-                );
+                let t = tm.make_k(T_FMID, kp, ko, w, false, u64_val::<B>(fd | up as u64 << 32));
                 let want = pick(up, hi[k], lo[k]);
                 // The rounded value: an infinity past the largest finite value.
                 let wc = if want == i64::MAX - 1 {

@@ -505,6 +505,10 @@ extend Lowerer {
         }
         self.t.clear();
         self.body.clear(DefId { module: self.module, node: owner }, self.module);
+        if owner != NODE_NONE {
+            let osp = unsafe (&*(&*self.pkg).module_ast_const(self.module)).at_const(owner).span;
+            self.body.inst_ticks = unsafe (&*self.pkg).co_inst_on(self.module, osp);
+        }
         self.err = "";
         self.err_node = NODE_NONE;
         self.user_err = NODE_NONE;

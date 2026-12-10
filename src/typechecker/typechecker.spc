@@ -400,8 +400,8 @@ pub(package) fn dup_conformance_index(p: &loader::Package) Map<ConfKey, u64> {
         for k in 0..items.len {
             let id = unsafe a.list(items)[k as usize];
             let key = dup_conf_key(a, id);
-            if key.iface.node != NODE_NONE && !idx.contains_key(&key) {
-                idx.insert(key, j as u64 << 32 | id as u64);
+            if key.iface.node != NODE_NONE {
+                idx.entry(key).or_insert(j as u64 << 32 | id as u64);
             }
         }
     }
@@ -446,45 +446,23 @@ struct PendStep {
 
 /// The per-module checker. Also the state substrate for the borrowck pass, which extends TypeChecker
 /// and re-walks function bodies after check() (Ast.call_info bridges the two).
+/// Hot typechecking state, memo maps, and prelude lookup hits are packed contiguously at the start;
+/// cold/auxiliary state and the large inline borrowck arrays (`moved`, `late`, `borrows`, `loop_stack`)
+/// sit at the end so hot expression/type checks stay in a small set of cache lines.
 pub(package) struct TypeChecker<'a> {
     /// The module's Ast, mutated IN PLACE in its `Package.modules` slot (never moved out): package
     /// lookups that land back on this module read the live tree with no override indirection.
     pub(package) ast: *mut Ast,
+    pub(package) package: *mut loader::Package,
     pub(package) source: str<'a>,
     pub(package) current_self: NodeId,
     pub(package) current_extend: NodeId,
-    /// The per-body mutable walk state: expected type, function
-    /// state, closures, returns, and unsafe state live here, isolated from the module-wide caches.
-    pub(package) icx: inf::InferenceContext,
-    pub(package) package: *mut loader::Package,
-    /// Some module of the package declares a register type (`@value`): the inferred types that
-    /// would store one are checked (`tc_no_held_reg`).
-    pub(package) has_reg: bool,
-    // The type node under resolution is the target of a pointer or a reference, or a type alias's
-    // definition: an opaque C type with no layout is valid there (`tc_opaque_value`). The next
-    // `resolve_type_at` reads and clears it.
-    pub(package) opq_target: bool,
-    pub(package) alias_depth: u32,
-    // The local constant initializer being checked (start << 32 | end, 0 = none): a variable bound
-    // outside it has no compile-time value.
-    const_init: u64,
-    // A constant's initializer is under conversion: its whole value is a constant (`tc_pat_const`).
-    const_value: bool,
-    // Extends by peeled target, built on the first lookup (see `ext_begin`): `ext_heads` maps
-    // (target module << 32 | target decl) to the target's list in `ext_lists`.
-    ext_hits: Vector<ExtHit>,
-    ext_heads: Map<u64, u32>,
-    ext_lists: Vector<ExtList>,
-    ext_blankets: Vector<ExtHit>, // the generic extends of the extension scope (`ext_blanket`)
-    ext_indexed: Vector<u8>, // per module: 1 once its extends are in `ext_hits`
-    pub(package) moved: [NodeId; 1024],
-    pub(package) nmoved: u32,
-    /// Split-initialization tracking: immutable `let x;` bindings assigned on SOME path so far;
-    /// a second assignment (or one on a path that may repeat) is "cannot assign twice".
-    pub(package) late: [NodeId; 256],
-    pub(package) nlate: u32,
-    pub(package) borrows: [Borrow; 256],
-    pub(package) nborrows: u32,
+    /// The item under check (its index record; ITEM_NONE outside `check_one`), the top-level
+    /// item's node and the exclusive start of that item's own module-arena range
+    /// (`ItemSched.top_lo`): what `decl_is_own` and the engine's reader identity read.
+    pub(package) cur_item: loader::ItemId,
+    pub(package) cur_top: NodeId,
+    pub(package) cur_lo: NodeId,
     pub(package) scope_depth: u32,
     pub(package) loop_depth: u32,
     // The depth of ghost code around the check (a spec function or a lemma, a contract clause, an
@@ -503,6 +481,137 @@ pub(package) struct TypeChecker<'a> {
     old_ok: u32,
     in_old: u32,
     old_sp: tok::Span,
+    pub(package) alias_depth: u32,
+    /// Expressions checked so far that have TYPE_ERROR (`check_expr_w`).
+    err_exprs: u32,
+    /// Some module of the package declares a register type (`@value`): the inferred types that
+    /// would store one are checked (`tc_no_held_reg`).
+    pub(package) has_reg: bool,
+    // The type node under resolution is the target of a pointer or a reference, or a type alias's
+    // definition: an opaque C type with no layout is valid there (`tc_opaque_value`). The next
+    // `resolve_type_at` reads and clears it.
+    pub(package) opq_target: bool,
+    // A constant's initializer is under conversion: its whole value is a constant (`tc_pat_const`).
+    const_value: bool,
+    pub(package) lint: bool,
+    in_extern: bool, // checking an `extern` block's items: they keep the C names they declare
+    /// An evaluation (`ev`, `ev_static`, `fn_recheck_as`) since the caller cleared it failed over a
+    /// node this or another check rejected: that diagnostic stands, so the failure reports nothing.
+    ev_err: bool,
+    // Format helpers are marked used once per module, not once per print call.
+    pub(package) fmt_marked: bool,
+    // The local constant initializer being checked (start << 32 | end, 0 = none): a variable bound
+    // outside it has no compile-time value.
+    const_init: u64,
+    /// The per-body mutable walk state: expected type, function
+    /// state, closures, returns, and unsafe state live here, isolated from the module-wide caches.
+    pub(package) icx: inf::InferenceContext,
+    // Hot lookup and memo tables accessed throughout expression and type checking.
+    // (target, name-content, query kind) -> packed DefId (module<<32|node), misses included
+    // (node == NODE_NONE). Valid for the whole check: the ext scope, ASTs and self.cur_module() (the
+    // privacy filter input) are all fixed per checker. mark_method_used is re-fired on method hits
+    // (idempotent set), so used-lint marking is unchanged.
+    pub(package) method_memo: Map<MQKey<'a>, u64>,
+    // (aggregate, member name) -> its field or variant (`find_member`), misses included: a lookup
+    // scanned the member list, and a large enum's variants answer the same names over and over.
+    pub(package) member_memo: Map<MQKey<'a>, NodeId>,
+    pub(package) method_all_memo: Map<MQKey<'a>, u64>,
+    pub(package) method_all_pool: Vector<DefId>,
+    /// Foreign declaration types (`decl_type_in` for another module's fields, parameters, consts and
+    /// generic parameters), keyed `module << 32 | decl`: a foreign declaration has no type slot in
+    /// this checker's pool, and every member access or call re-lowered its type syntax (126k times
+    /// per transpile of the compiler). Entries are recorded only when the lowering raised no
+    /// diagnostic, the `lower_memo` rule. The value is the type; a nonzero high word `item + 1` marks
+    /// the owner's record as item `item` read it, valid for that reader only (visibility is per item).
+    pub(package) fdecl_memo: Map<u64, u64>,
+    // Foreign generic-instance lowering memo, (module<<32|node) -> current-pool TypeId,
+    // HEAVY NODES ONLY (type paths with generic args; anything cheaper loses to the hash probe).
+    // Foreign lowering is context-free (resolution_def/builtin_of_decl/const-eval only; Self and
+    // generic params lower to identity types, substitution happens in callers). DIAGNOSTICS GATE:
+    // entries are inserted only when the lowering emitted no new errors and the result is not
+    // TYPE_ERROR, so error-carrying programs re-emit their diagnostics exactly as before.
+    pub(package) lower_memo: Map<u64, TypeId>,
+    // Tc_peel_target memo, (module<<32|node) -> packed DefId. The first peel does the
+    // named_type_of interning; repeats re-derived the same DefId from frozen inputs.
+    pub(package) peel_memo: Map<u64, u64>,
+    // Extends by peeled target, built on the first lookup (see `ext_begin`): `ext_heads` maps
+    // (target module << 32 | target decl) to the target's list in `ext_lists`.
+    ext_heads: Map<u64, u32>,
+    ext_hits: Vector<ExtHit>,
+    ext_lists: Vector<ExtList>,
+    ext_blankets: Vector<ExtHit>, // the generic extends of the extension scope (`ext_blanket`)
+    ext_indexed: Vector<u8>, // per module: 1 once its extends are in `ext_hits`
+    // Whether an extend, (module<<32|node), binds positionally (`ext_is_identity`): its target is
+    // lowered only for the extends that do not.
+    pub(package) ext_id_memo: Map<u64, bool>,
+    // Bound and marker verdicts (`type_satisfies`, `tc_copy_marker`, `tc_thread_marker`) of the
+    // outermost query in progress, keyed by type, bound and depth: within one query the verdict is a
+    // function of the key. Emptied when the outermost frame returns. A frame under a
+    // `tc_type_is_free` walk (whose answers read the walk's stack) or one that recorded a diagnostic
+    // or an obligation is never stored. Value: verdict bit 0, `mark_recv` written bit 1, the last
+    // written `mark_recv` in the high half.
+    sat_memo: Map<SatKey, u64>,
+    sat_nest: u32,
+    /// The receiver type the last aggregate lookup resolved on: what tc_mark_method_used pairs a method
+    /// with, since the lookups themselves are keyed by the receiver's DECL and never carry its arguments.
+    pub(package) mark_recv: cell::Cell<TypeId>,
+    // `mark_recv` writes so far: a memoized verdict replays the last write of its walk.
+    mark_n: cell::Cell<u32>,
+    // `subst_type`'s memo for one call: instance nodes with compound arguments -> substituted type.
+    subst_memo: Map<TypeId, TypeId>,
+    // Memoized "does a value of this type carry a borrow": a pure function of the interned type, so
+    // caching per (module, TypeId) makes the DEEP structural check O(1) after first use (it runs on
+    // every method call and every binding/return). 1 = carries, 0 = does not.
+    pub(package) carries_memo: Map<u64, u8>,
+    // Per-interned-type `tc_type_is_free` result: -1 unknown, 0 no, 1 yes. Free-ness is a stable fact of
+    // a concrete type (extends are parse-time facts), so the full result caches by TypeId.
+    pub(package) type_free_memo: Vector<u64>,
+    // Per (TypeId, depth 0..4) `tc_carries_borrow_rec` result, same encoding; only computations
+    // that never touched a TYPE_FUNCTION are cached (closure answers move under the walk).
+    pub(package) carries_borrow_memo: Vector<u64>,
+    // (module<<32|decl) -> packed (module<<32|extend) of the type's Free extend (0 = none).
+    // Same shape as codegen's CG-3 memo; the first full scan already interned everything the
+    // repeat scans would, so pool order is unchanged.
+    pub(package) free_ext_memo: Map<u64, u64>,
+    pub(package) free_derive_memo: Map<u64, u64>, // (module<<32|decl) -> 1 = not owning, 2 = derives Free (non-generic only)
+    // Per-aggregate variance of each lifetime-then-type parameter, 2 bits each (V_*), packed LSB-first,
+    // keyed by decl (module << 32 | node). Lazy + memoized; a recursive-type cycle resolves to the
+    // conservative all-V_INVARIANT (over-restricts only recursion). `variance_wip` marks a decl whose
+    // inference is on the stack. Consumed by the invariance check and by the function-type lifetime
+    // positions (`loader::SlotVariance`).
+    pub(package) variance_of: Map<u64, u64>,
+    pub(package) variance_wip: Map<u64, bool>,
+    // Per member name node resolved to an inherited default of a generic interface on a receiver
+    // that is not a type parameter (`tc_pick_conf_method`), or to an interface method through a type
+    // parameter whose bounds reach its interface with several arguments (`tc_pick_bound_conf`):
+    // `dyn I<args>` naming the conformance the call runs it under.
+    pub(package) dflt_conf: Map<NodeId, TypeId>,
+    // Prelude lookup hits resolved once at construction, for the names the checker asks for per call.
+    pub(package) ph_str: loader::LookupHit,
+    pub(package) ph_string: loader::LookupHit,
+    pub(package) ph_unsafecell: loader::LookupHit,
+    pub(package) ph_hash: loader::LookupHit,
+    pub(package) ph_bhash: loader::LookupHit,
+    pub(package) ph_ord: loader::LookupHit,
+    pub(package) ph_send: loader::LookupHit,
+    pub(package) ph_sync: loader::LookupHit,
+    pub(package) ph_copy: loader::LookupHit,
+    pub(package) ph_free: loader::LookupHit,
+    pub(package) ph_fnptr: loader::LookupHit,
+    pub(package) ph_zeroable: loader::LookupHit,
+    pub(package) ph_allocator: loader::LookupHit,
+    pub(package) ph_slice: loader::LookupHit,
+    pub(package) ph_slicemut: loader::LookupHit,
+    pub(package) ph_range: loader::LookupHit,
+    pub(package) ph_box: loader::LookupHit,
+    pub(package) ph_global: loader::LookupHit,
+    pub(package) ph_option: loader::LookupHit,
+    pub(package) ph_result: loader::LookupHit,
+    pub(package) ph_uint: loader::LookupHit, // the prelude's UInt/Int: what admits a wide integer literal
+    pub(package) ph_int: loader::LookupHit,
+    /// `TupleN` at index N (2..=TUPLE_MAX).
+    pub(package) ph_tuple: [loader::LookupHit; TUPLE_MAX + 1],
+    // Auxiliary typechecking state (regions, deferred inference, const-linear forms, diagnostics).
     pub(package) fields_depth: u32, // nesting inside `inline for .. in fields(..)` bodies (closures rejected there)
     guard_top: u32, // the innermost `if` around the check inside such a body (`Ast.ob_guards` + 1)
     // A closure block body without written results under check (`clos_ret_on`): the result its
@@ -516,13 +625,6 @@ pub(package) struct TypeChecker<'a> {
     // lifetimes take the ids after it (universal: they outlive the whole body), and every other
     // region is existential, allocated one per lifetime slot of a value's type as the body is walked.
     pub(package) region_next: u32,
-    // Per-aggregate variance of each lifetime-then-type parameter, 2 bits each (V_*), packed LSB-first,
-    // keyed by decl (module << 32 | node). Lazy + memoized; a recursive-type cycle resolves to the
-    // conservative all-V_INVARIANT (over-restricts only recursion). `variance_wip` marks a decl whose
-    // inference is on the stack. Consumed by the invariance check and by the function-type lifetime
-    // positions (`loader::SlotVariance`).
-    pub(package) variance_of: Map<u64, u64>,
-    pub(package) variance_wip: Map<u64, bool>,
     // The call whose argument conversion is under check (`tc_lt_call_toks`).
     pub(package) lt_call: LtCall,
     // The written types the expressions under check are checked against, innermost last
@@ -560,16 +662,6 @@ pub(package) struct TypeChecker<'a> {
     // Why the last `bound_holds` failed on an associated type binding (`its 'Output' is 'i64'`);
     // empty when it did not.
     pub(package) bind_miss: String,
-    // Per member name node resolved to an inherited default of a generic interface on a receiver
-    // that is not a type parameter (`tc_pick_conf_method`), or to an interface method through a type
-    // parameter whose bounds reach its interface with several arguments (`tc_pick_bound_conf`):
-    // `dyn I<args>` naming the conformance the call runs it under.
-    pub(package) dflt_conf: Map<NodeId, TypeId>,
-    /// Expressions checked so far that have TYPE_ERROR (`check_expr_w`).
-    err_exprs: u32,
-    /// An evaluation (`ev`, `ev_static`, `fn_recheck_as`) since the caller cleared it failed over a
-    /// node this or another check rejected: that diagnostic stands, so the failure reports nothing.
-    ev_err: bool,
     /// Constant-trap errors reported so far (`tc_ct_report`): a mandatory evaluation whose
     /// initializer reported one reports nothing more.
     ct_n: u32,
@@ -587,18 +679,18 @@ pub(package) struct TypeChecker<'a> {
     ct_ctx: str<'static>,
     /// Set by `tc_lin` when a constant or coefficient of the form leaves i128.
     lin_ovf: bool,
-    /// The type a const-generic argument under check expects (TYPE_NONE outside one): among the
-    /// disjoint extends of a generic type that each define an associated constant, the one of
-    /// that type is the one a bare `W::K` names (`tc_value_member`).
-    vm_want: TypeId,
     /// Set by `tc_lin_top` when it reported the form's typing error.
     lin_err: bool,
     /// `tc_lin`'s typing of the form it builds: the join of its typed leaves (BT_COUNT: none yet),
     /// the first leaf whose type does not join (NODE_NONE: none) and that type, the leaves that
     /// take the form's type (literals and limits) with their values, and the largest shift count.
     lin_ty: BuiltinType,
-    lin_mis: NodeId,
     lin_mis_bt: BuiltinType,
+    lin_mis: NodeId,
+    /// The type a const-generic argument under check expects (TYPE_NONE outside one): among the
+    /// disjoint extends of a generic type that each define an associated constant, the one of
+    /// that type is the one a bare `W::K` names (`tc_value_member`).
+    vm_want: TypeId,
     lin_lits: Vector<LinLeaf>,
     lin_shift: i64,
     /// `tc_lin`'s steps, in evaluation order (`tc_lin_top` checks and records them).
@@ -608,28 +700,20 @@ pub(package) struct TypeChecker<'a> {
     /// Nonzero: steps go to `st_cap` instead (an alias body or a parameter default, which its user
     /// substitutes and records as its own), and `st_nocache` lowers past the type memos.
     st_capture: u32,
-    st_cap: Vector<ConstStep>,
     st_nocache: u32,
+    st_cap: Vector<ConstStep>,
     /// Per generic alias (module << 32 | node): its body's steps over its own parameters, as
     /// start << 32 | count in `alias_pool`.
     alias_steps: Map<u64, u64>,
     alias_pool: Vector<ConstStep>,
-    pub(package) lint: bool,
     /// Non-null routes the package-global method marks into a log the driver replays in item order.
     pub(package) mark_log: *mut TcMarkLog,
-    /// The item under check (its index record; ITEM_NONE outside `check_one`), the top-level
-    /// item's node and the exclusive start of that item's own module-arena range
-    /// (`ItemSched.top_lo`): what `decl_is_own` and the engine's reader identity read.
-    pub(package) cur_item: loader::ItemId,
-    pub(package) cur_top: NodeId,
-    pub(package) cur_lo: NodeId,
     /// The components the item under check depends on (`check_orphans`: the module's items'
     /// components and theirs). The checked state the engine and the foreign reads may see.
     pub(package) reach: gitems::Reach,
     /// `check_orphans`: the diagnostics of each top-level node that is no item, in declaration
     /// order, for the driver to publish at the node's place among the items.
     pub(package) orphan_errs: Vector<diag::Errors>,
-    pub(package) free_derive_memo: Map<u64, u64>, // (module<<32|decl) -> 1 = not owning, 2 = derives Free (non-generic only)
     // Unsafe-expression span ranges (start<<32|end) the walk records per function; the Core IR
     // free-move rules consult them in place of the walk's unsafe_depth.
     pub(package) bc_unsafe_spans: Vector<u64>,
@@ -637,10 +721,34 @@ pub(package) struct TypeChecker<'a> {
     pub(package) bin_spine: Vector<NodeId>, // `check_binary`'s stack of left-nested binary nodes (shared by nested checks)
     pub(package) derive_low: i64, // lowest `derive_busy` index the walk assumed false (FREE_BUSY_NONE: none)
     pub(package) mut_used: Vector<NodeId>, // bindings whose mutability was required (unnecessary-mut lint)
-    pub(package) loop_stack: [LoopEntry; 32],
-    pub(package) nloops: u32,
-    pub(package) loop_floor: u32,
     pub(package) errors: diag::Errors,
+    // The `S::f(..)` arguments a generic call postponed until its inference binds their parameter
+    // (`tc_callee_param_open`); `tc_check_postponed` checks and removes each.
+    pub(package) post_paths: Vector<NodeId>,
+    /// Deferred inference (`let mut v = Vector::new(); v.push(1);`): `dfr_let` is the let without an
+    /// annotation whose initializer is under check, and a generic argument that initializer leaves
+    /// open becomes a hole its later uses bind (`dfr_holes`). A body that made holes is checked again,
+    /// each such let with its solved type as its annotation (`dfr_ann`) and each such closure
+    /// parameter with its solved type (`dfr_cparams`); `dfr_again` marks that second check.
+    pub(package) dfr_let: NodeId,
+    /// The let whose annotation is under resolution: a `_` in it becomes a hole (`tc_wild`).
+    pub(package) dfr_wild: NodeId,
+    pub(package) dfr_again: bool,
+    /// The variant call under inference is a let's initializer: a parameter its payload leaves open
+    /// becomes a hole (`tc_infer_gen_args`).
+    pub(package) dfr_here: bool,
+    pub(package) dfr_holes: Vector<DfrHole>,
+    pub(package) dfr_ann: Map<u32, TypeId>,
+    pub(package) dfr_cparams: Map<u32, TypeId>,
+    /// Errors deferred inference reports itself (a conflict, a member of a wholly open local): kept
+    /// across the second check, which discards the first check's other diagnostics.
+    pub(package) dfr_errs: Vector<DfrErr>,
+    // The module's conformance extends by (interface, target), built on the first conformance check:
+    // `dup_heads` holds the first item position of each key, `dup_next` links an item position to the
+    // next one with its key (EXT_END ends a list).
+    dup_heads: Map<ConfKey, u32>,
+    dup_next: Vector<u32>,
+    dup_built: bool,
     // Per-decl index of the LAST node whose resolution targets it (built lazily from the
     // resolver's tables; the one typechecker-added resolution kind that can target a binding
     // (break/continue -> loop node) is folded in at its set site). Replaces the full-arena scan
@@ -654,120 +762,18 @@ pub(package) struct TypeChecker<'a> {
     // Presence bitset mirroring moved[0..nmoved] (bit index = decl NodeId), so is_moved is
     // O(1) per identifier. Kept in sync at every moved[] mutation site.
     pub(package) moved_bits: Vector<u64>,
-    // (module<<32|decl) -> packed (module<<32|extend) of the type's Free extend (0 = none).
-    // Same shape as codegen's CG-3 memo; the first full scan already interned everything the
-    // repeat scans would, so pool order is unchanged.
-    pub(package) free_ext_memo: Map<u64, u64>,
-    // Per-interned-type `tc_type_is_free` result: -1 unknown, 0 no, 1 yes. Free-ness is a stable fact of
-    // a concrete type (extends are parse-time facts), so the full result caches by TypeId.
-    pub(package) type_free_memo: Vector<u64>,
-    // Per (TypeId, depth 0..4) `tc_carries_borrow_rec` result, same encoding; only computations
-    // that never touched a TYPE_FUNCTION are cached (closure answers move under the walk).
-    pub(package) carries_borrow_memo: Vector<u64>,
-    // Format helpers are marked used once per module, not once per print call.
-    pub(package) fmt_marked: bool,
-    // (target, name-content, query kind) -> packed DefId (module<<32|node), misses included
-    // (node == NODE_NONE). Valid for the whole check: the ext scope, ASTs and self.cur_module() (the
-    // privacy filter input) are all fixed per checker. mark_method_used is re-fired on method hits
-    // (idempotent set), so used-lint marking is unchanged.
-    pub(package) method_memo: Map<MQKey<'a>, u64>,
-    // (aggregate, member name) -> its field or variant (`find_member`), misses included: a lookup
-    // scanned the member list, and a large enum's variants answer the same names over and over.
-    pub(package) member_memo: Map<MQKey<'a>, NodeId>,
-    pub(package) method_all_memo: Map<MQKey<'a>, u64>,
-    pub(package) method_all_pool: Vector<DefId>,
-    /// The receiver type the last aggregate lookup resolved on: what tc_mark_method_used pairs a method
-    /// with, since the lookups themselves are keyed by the receiver's DECL and never carry its arguments.
-    pub(package) mark_recv: cell::Cell<TypeId>,
-    // Tc_peel_target memo, (module<<32|node) -> packed DefId. The first peel does the
-    // named_type_of interning; repeats re-derived the same DefId from frozen inputs.
-    pub(package) peel_memo: Map<u64, u64>,
-    // Whether an extend, (module<<32|node), binds positionally (`ext_is_identity`): its target is
-    // lowered only for the extends that do not.
-    pub(package) ext_id_memo: Map<u64, bool>,
-    // Foreign generic-instance lowering memo, (module<<32|node) -> current-pool TypeId,
-    // HEAVY NODES ONLY (type paths with generic args; anything cheaper loses to the hash probe).
-    // Foreign lowering is context-free (resolution_def/builtin_of_decl/const-eval only; Self and
-    // generic params lower to identity types, substitution happens in callers). DIAGNOSTICS GATE:
-    // entries are inserted only when the lowering emitted no new errors and the result is not
-    // TYPE_ERROR, so error-carrying programs re-emit their diagnostics exactly as before.
-    pub(package) lower_memo: Map<u64, TypeId>,
-    /// Foreign declaration types (`decl_type_in` for another module's fields, parameters, consts and
-    /// generic parameters), keyed `module << 32 | decl`: a foreign declaration has no type slot in
-    /// this checker's pool, and every member access or call re-lowered its type syntax (126k times
-    /// per transpile of the compiler). Entries are recorded only when the lowering raised no
-    /// diagnostic, the `lower_memo` rule. The value is the type; a nonzero high word `item + 1` marks
-    /// the owner's record as item `item` read it, valid for that reader only (visibility is per item).
-    pub(package) fdecl_memo: Map<u64, u64>,
-    // The `S::f(..)` arguments a generic call postponed until its inference binds their parameter
-    // (`tc_callee_param_open`); `tc_check_postponed` checks and removes each.
-    pub(package) post_paths: Vector<NodeId>,
-    /// Deferred inference (`let mut v = Vector::new(); v.push(1);`): `dfr_let` is the let without an
-    /// annotation whose initializer is under check, and a generic argument that initializer leaves
-    /// open becomes a hole its later uses bind (`dfr_holes`). A body that made holes is checked again,
-    /// each such let with its solved type as its annotation (`dfr_ann`) and each such closure
-    /// parameter with its solved type (`dfr_cparams`); `dfr_again` marks that second check.
-    pub(package) dfr_let: NodeId,
-    pub(package) dfr_holes: Vector<DfrHole>,
-    pub(package) dfr_ann: Map<u32, TypeId>,
-    pub(package) dfr_cparams: Map<u32, TypeId>,
-    pub(package) dfr_again: bool,
-    /// The let whose annotation is under resolution: a `_` in it becomes a hole (`tc_wild`).
-    pub(package) dfr_wild: NodeId,
-    /// The variant call under inference is a let's initializer: a parameter its payload leaves open
-    /// becomes a hole (`tc_infer_gen_args`).
-    pub(package) dfr_here: bool,
-    /// Errors deferred inference reports itself (a conflict, a member of a wholly open local): kept
-    /// across the second check, which discards the first check's other diagnostics.
-    pub(package) dfr_errs: Vector<DfrErr>,
-    // Memoized "does a value of this type carry a borrow": a pure function of the interned type, so
-    // caching per (module, TypeId) makes the DEEP structural check O(1) after first use (it runs on
-    // every method call and every binding/return). 1 = carries, 0 = does not.
-    pub(package) carries_memo: Map<u64, u8>,
-    // Bound and marker verdicts (`type_satisfies`, `tc_copy_marker`, `tc_thread_marker`) of the
-    // outermost query in progress, keyed by type, bound and depth: within one query the verdict is a
-    // function of the key. Emptied when the outermost frame returns. A frame under a
-    // `tc_type_is_free` walk (whose answers read the walk's stack) or one that recorded a diagnostic
-    // or an obligation is never stored. Value: verdict bit 0, `mark_recv` written bit 1, the last
-    // written `mark_recv` in the high half.
-    sat_memo: Map<SatKey, u64>,
-    sat_nest: u32,
-    // `mark_recv` writes so far: a memoized verdict replays the last write of its walk.
-    mark_n: cell::Cell<u32>,
-    // `subst_type`'s memo for one call: instance nodes with compound arguments -> substituted type.
-    subst_memo: Map<TypeId, TypeId>,
-    // The module's conformance extends by (interface, target), built on the first conformance check:
-    // `dup_heads` holds the first item position of each key, `dup_next` links an item position to the
-    // next one with its key (EXT_END ends a list).
-    dup_heads: Map<ConfKey, u32>,
-    dup_next: Vector<u32>,
-    dup_built: bool,
-    // Prelude lookup hits resolved once at construction, for the names the checker asks for per call.
-    pub(package) ph_str: loader::LookupHit,
-    pub(package) ph_string: loader::LookupHit,
-    pub(package) ph_unsafecell: loader::LookupHit,
-    pub(package) ph_hash: loader::LookupHit,
-    pub(package) ph_bhash: loader::LookupHit,
-    pub(package) ph_ord: loader::LookupHit,
-    pub(package) ph_send: loader::LookupHit,
-    pub(package) ph_sync: loader::LookupHit,
-    pub(package) ph_copy: loader::LookupHit,
-    pub(package) ph_free: loader::LookupHit,
-    pub(package) ph_fnptr: loader::LookupHit,
-    pub(package) ph_zeroable: loader::LookupHit,
-    pub(package) ph_allocator: loader::LookupHit,
-    pub(package) ph_slice: loader::LookupHit,
-    pub(package) ph_slicemut: loader::LookupHit,
-    in_extern: bool, // checking an `extern` block's items: they keep the C names they declare
-    pub(package) ph_range: loader::LookupHit,
-    pub(package) ph_box: loader::LookupHit,
-    pub(package) ph_global: loader::LookupHit,
-    /// `TupleN` at index N (2..=TUPLE_MAX).
-    pub(package) ph_tuple: [loader::LookupHit; TUPLE_MAX + 1],
-    pub(package) ph_option: loader::LookupHit,
-    pub(package) ph_result: loader::LookupHit,
-    pub(package) ph_uint: loader::LookupHit, // the prelude's UInt/Int: what admits a wide integer literal
-    pub(package) ph_int: loader::LookupHit,
+    // Large inline borrowck and loop stacks kept at the end of `TypeChecker` (>11 KB combined).
+    pub(package) nmoved: u32,
+    pub(package) nlate: u32,
+    pub(package) nborrows: u32,
+    pub(package) nloops: u32,
+    pub(package) loop_floor: u32,
+    pub(package) moved: [NodeId; 1024],
+    /// Split-initialization tracking: immutable `let x;` bindings assigned on SOME path so far;
+    /// a second assignment (or one on a path that may repeat) is "cannot assign twice".
+    pub(package) late: [NodeId; 256],
+    pub(package) borrows: [Borrow; 256],
+    pub(package) loop_stack: [LoopEntry; 32],
 }
 
 fn ph_lookup(package: *mut loader::Package, name: str) loader::LookupHit {
@@ -9269,7 +9275,7 @@ extend<'a> TypeChecker<'a> {
                 }
             }
         } else {
-            if unsafe TS_ON {
+            if unlikely(unsafe TS_ON) {
                 ts_add(TS_DECLIN, 1);
             }
             switch self.fdecl_memo.get(&fkey) {
@@ -12448,12 +12454,12 @@ extend<'a> TypeChecker<'a> {
                 continue;
             }
             let key = tg.module as u64 << 32 | tg.node as u64;
-            let li = switch self.ext_heads.get(&key) {
-                Some(v) => *v,
-                None => {
-                    self.ext_heads.insert(key, self.ext_lists.len() as u32);
+            let li = switch self.ext_heads.entry(key) {
+                Occupied(o) => *o.get(),
+                Vacant(v) => {
+                    let idx = self.ext_lists.len() as u32;
                     self.ext_lists.push(ExtList { head: EXT_END, own: EXT_END, last: EXT_END });
-                    (self.ext_lists.len() - 1) as u32
+                    *v.insert(idx)
                 },
             };
             let at = self.ext_hits.len() as u32;
@@ -12486,7 +12492,7 @@ extend<'a> TypeChecker<'a> {
     /// scope in scope order, each in item order. The index covers the scope on the first call and a
     /// target module outside it on the first lookup that names it.
     fn ext_begin(self: &mut Self, tmod: ModuleId, tdecl: NodeId) ExtCursor {
-        if self.ext_indexed.len() == 0 {
+        if unlikely(self.ext_indexed.len() == 0) {
             self.ext_indexed.resize_default(self.pkg_count());
             // The extension scope: the current module, then its import closure, then the prelude
             // modules, whose items every module sees (`a * x` for `a: T` reaches `T as Mul<Simd<T, N>>`
@@ -12504,7 +12510,7 @@ extend<'a> TypeChecker<'a> {
                 }
             }
         }
-        if self.ext_indexed[tmod as usize] == 0 {
+        if unlikely(self.ext_indexed[tmod as usize] == 0) {
             self.ext_index_module(tmod, false);
         }
         let head = switch self.ext_heads.get(&(tmod as u64 << 32 | tdecl as u64)) {
@@ -12592,13 +12598,15 @@ extend<'a> TypeChecker<'a> {
     }
 
     fn find_member(self: &mut Self, m: ModuleId, decl: NodeId, name: tok::Span) NodeId {
-        let mq = MQKey { m: m, decl: decl, kind: 0, name: self.source.slice(name.start as usize, name.end as usize) };
-        if let Some(v) = self.member_memo.get(&mq) {
-            return *v;
-        }
-        let r = self.find_member_cstr(m, decl, mq.name);
-        self.member_memo.insert(mq, r);
-        return r;
+        let qname = self.source.slice(name.start as usize, name.end as usize);
+        let mq = MQKey { m: m, decl: decl, kind: 0, name: qname };
+        return switch self.member_memo.entry(mq) {
+            Occupied(o) => *o.get(),
+            Vacant(v) => {
+                let r = TypeChecker::find_member_raw(self.ast, self.source, self.package, m, decl, qname);
+                *v.insert(r)
+            },
+        };
     }
     // The ghost field of struct `decl` (in module `m`) spelled `name`; NODE_NONE when none.
     fn find_ghost_field(self: &Self, m: ModuleId, decl: NodeId, name: tok::Span) NodeId {
@@ -12617,9 +12625,25 @@ extend<'a> TypeChecker<'a> {
     }
 
     // The field or variant of aggregate `decl` (in module `m`) spelled `name`; NODE_NONE when none.
-    fn find_member_cstr(self: &Self, m: ModuleId, decl: NodeId, name: str) NodeId {
-        let a = self.mod_ast(m);
-        let src = self.mod_src(m);
+    fn find_member_raw(
+        cur_ast: *mut Ast,
+        cur_src: str<'a>,
+        package: *mut loader::Package,
+        m: ModuleId,
+        decl: NodeId,
+        name: str,
+    ) NodeId {
+        let cur_m = unsafe (*cur_ast).module;
+        let a = if m != cur_m {
+            unsafe (*package).modules[m as usize].ast.get()
+        } else {
+            cur_ast
+        };
+        let src = if m != cur_m {
+            unsafe (*package).modules[m as usize].source.as_str()
+        } else {
+            cur_src
+        };
         let d = unsafe (*a).at_const(decl);
         if d.kind != NodeKind::NODE_STRUCT && d.kind != NodeKind::NODE_ENUM {
             return NODE_NONE;
@@ -12635,6 +12659,11 @@ extend<'a> TypeChecker<'a> {
             }
         }
         return NODE_NONE;
+    }
+
+    // The field or variant of aggregate `decl` (in module `m`) spelled `name`; NODE_NONE when none.
+    fn find_member_cstr(self: &Self, m: ModuleId, decl: NodeId, name: str) NodeId {
+        return TypeChecker::find_member_raw(self.ast, self.source, self.package, m, decl, name);
     }
 
     // The extend whose `Self` a bare reference to generic aggregate `agg` at type node `id` names:
@@ -21977,13 +22006,15 @@ extend<'a> TypeChecker<'a> {
                 iface: unsafe (*a).resolution_def(unsafe (*a).ext(id).extend_def.interface_type),
                 tgt: unsafe (*a).resolution_def(unsafe (*a).ext(id).extend_def.target_type),
             };
-            switch self.dup_heads.get(&key) {
-                Some(v) => {
-                    self.dup_next[i as usize] = *v;
+            switch self.dup_heads.entry(key) {
+                Occupied(mut o) => {
+                    self.dup_next[i as usize] = *o.get();
+                    *o.get_mut() = i;
                 },
-                None => {},
+                Vacant(v) => {
+                    v.insert(i);
+                },
             }
-            self.dup_heads.insert(key, i);
         }
         self.dup_built = true;
     }

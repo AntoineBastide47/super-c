@@ -53,12 +53,189 @@ const SIM_LANE_SMAX: usize = 7;
 const SIM_LANE_SMAX_SUB: usize = 9;
 const SIM_LANE_ALT_BOUND: usize = 15;
 
+// Packed 16-byte gate record (8 per 128 B cache line): `out_op` packs `op` (2 bits) in bits 30..31
+// and the output variable (`v >> 1`, < 2^30) in bits 0..30.
 struct Gate {
-    out: u32,
+    out_op: u32,
     a: u32,
     b: u32,
     c: u32,
-    op: u8,
+}
+
+@always_inline
+const fn make_gate(v: u32, a: u32, b: u32, c: u32, op: u8) Gate {
+    return Gate { out_op: v >> 1 | op as u32 << 30, a: a, b: b, c: c };
+}
+
+// Single-array 16-byte slot (8 slots per 128 B cache line) for O(1)-clear generation-stamped
+// u64 -> u32 hash tables (`gates`, `muxes`, `atoms`, `vk`).
+@derive(Copy)
+struct GateSlot {
+    key: u64,
+    val: u32,
+    stamp: u32,
+}
+
+struct GateTable {
+    ptr: *mut GateSlot,
+    cap: usize,
+    len: usize,
+    now: u32,
+    shift: u32,
+    buf: Vector<GateSlot>,
+}
+
+extend GateTable {
+    fn new() GateTable {
+        return GateTable { ptr: null, cap: 0, len: 0, now: 1, shift: 64, buf: Vector::<GateSlot>::new() };
+    }
+
+    const fn clear(self: &mut Self) {
+        self.len = 0;
+        if self.cap == 0 {
+            return;
+        }
+        self.now = self.now.wrapping_add(1);
+        if unlikely(self.now == 0) {
+            let sp = self.ptr;
+            for i in 0..self.cap {
+                unsafe sp[i].stamp = 0;
+            }
+            self.now = 1;
+        }
+    }
+
+    // Mix all 64 bits (including high tag/selector bits of `gates` and `muxes`) into the top
+    // `log2(cap)` bits via Fibonacci hashing so `and2(a,b)` and `xor2(a,b)` never collide on home.
+    @always_inline
+    const fn slot_of(k: u64, shift: u32) usize {
+        return ((k ^ k >> 32).wrapping_mul(0x9E3779B97F4A7C15u64) >> shift as u64) as usize;
+    }
+
+    @always_inline
+    const fn get(self: &Self, k: &u64) Option<&u32> {
+        let cap = self.cap;
+        if unlikely(self.len == 0 || cap == 0) {
+            return None;
+        }
+        let mask = cap - 1;
+        let key = *k;
+        let now = self.now;
+        let sp = self.ptr;
+        let mut i = GateTable::slot_of(key, self.shift);
+        for _ in 0..cap {
+            let s = unsafe sp[i];
+            if s.stamp != now {
+                return None;
+            }
+            if s.key == key {
+                return Some(unsafe &sp[i].val);
+            }
+            i = i + 1 & mask;
+        }
+        return None;
+    }
+
+    @always_inline
+    const fn contains_key(self: &Self, k: &u64) bool {
+        return self.get(k).is_some();
+    }
+
+    @noinline
+    fn grow(self: &mut Self) {
+        let old_cap = self.cap;
+        let new_cap = if old_cap == 0 {
+            256usize
+        } else {
+            old_cap * 2
+        };
+        let new_shift = if old_cap == 0 {
+            56u32
+        } else {
+            self.shift - 1
+        };
+        let mask = new_cap - 1;
+        let mut nbuf = Vector::<GateSlot>::with_capacity(new_cap);
+        nbuf.assign_fill(new_cap, GateSlot { key: 0, val: 0, stamp: 0 });
+        let nsp = nbuf.as_mut_ptr();
+        let osp = self.ptr;
+        let now = self.now;
+        for j in 0..old_cap {
+            let s = unsafe osp[j];
+            if s.stamp != now {
+                continue;
+            }
+            let mut i = GateTable::slot_of(s.key, new_shift);
+            for _ in 0..new_cap {
+                if unsafe nsp[i].stamp == 0 {
+                    unsafe nsp[i] = GateSlot { key: s.key, val: s.val, stamp: 1 };
+                    break;
+                }
+                i = i + 1 & mask;
+            }
+        }
+        self.buf = nbuf;
+        self.ptr = self.buf.as_mut_ptr();
+        self.cap = new_cap;
+        self.shift = new_shift;
+        self.now = 1;
+    }
+
+    // Single-probe lookup or vacant-slot reservation (grows first if load would exceed 50%).
+    // Returns `(true, stored_val)` on hit, or `(false, slot_idx)` ready for `put_at`.
+    @always_inline
+    fn probe_or_slot(self: &mut Self, key: u64) (bool, u32) {
+        if unlikely(self.len * 2 >= self.cap) {
+            self.grow();
+        }
+        let cap = self.cap;
+        let mask = cap - 1;
+        let now = self.now;
+        let sp = self.ptr;
+        let mut i = GateTable::slot_of(key, self.shift);
+        for _ in 0..cap {
+            let s = unsafe sp[i];
+            if s.stamp != now {
+                return (false, i as u32);
+            }
+            if s.key == key {
+                return (true, s.val);
+            }
+            i = i + 1 & mask;
+        }
+        return (false, 0);
+    }
+
+    @always_inline
+    const fn put_at(self: &mut Self, slot: u32, key: u64, val: u32) {
+        unsafe self.ptr[slot as usize] = GateSlot { key: key, val: val, stamp: self.now };
+        self.len += 1;
+    }
+
+    @always_inline
+    fn insert(self: &mut Self, k: u64, v: u32) {
+        if unlikely(self.len * 2 >= self.cap) {
+            self.grow();
+        }
+        let cap = self.cap;
+        let mask = cap - 1;
+        let now = self.now;
+        let sp = self.ptr;
+        let mut i = GateTable::slot_of(k, self.shift);
+        for _ in 0..cap {
+            let s = unsafe sp[i];
+            if s.stamp != now {
+                unsafe sp[i] = GateSlot { key: k, val: v, stamp: now };
+                self.len += 1;
+                return;
+            }
+            if s.key == k {
+                unsafe sp[i].val = v;
+                return;
+            }
+            i = i + 1 & mask;
+        }
+    }
 }
 
 // Clauses: clause j is [ends[j - 1], ends[j]) of `lits` (from 0 for the first).
@@ -72,6 +249,7 @@ pub(package) struct Cnf {
     ends_cap: usize,
     pub(package) p_lits: *mut u32,
     pub(package) p_ends: *mut u32,
+    pub(package) units: Vector<u64>,
 }
 
 extend Cnf {
@@ -86,6 +264,7 @@ extend Cnf {
             ends_cap: 0,
             p_lits: null,
             p_ends: null,
+            units: Vector::<u64>::new(),
         };
         c.clear();
         return c;
@@ -126,6 +305,7 @@ extend Cnf {
         self.nv = 1;
         self.lits_len = 0;
         self.ends_len = 0;
+        self.units.clear_copy();
         if self.lits_cap == 0 {
             self.grow_lits(1);
         }
@@ -154,6 +334,14 @@ extend Cnf {
         if unlikely(en == self.ends_cap) {
             self.grow_ends(1);
         }
+        let prev = if en == 0 {
+            0u32
+        } else {
+            unsafe self.p_ends[en - 1]
+        };
+        if self.lits_len as u32 - prev == 1 {
+            self.units.push(en as u64 << 32 | (unsafe self.p_lits[prev as usize]) as u64);
+        }
         unsafe self.p_ends[en] = self.lits_len as u32;
         self.ends_len = en + 1;
     }
@@ -171,6 +359,7 @@ extend Cnf {
         if unlikely(en == self.ends_cap) {
             self.grow_ends(1);
         }
+        self.units.push(en as u64 << 32 | l as u64);
         unsafe self.p_ends[en] = n1 as u32;
         self.ends_len = en + 1;
     }
@@ -213,6 +402,156 @@ extend Cnf {
         self.end();
     }
 
+    @always_inline
+    fn push_and2(self: &mut Self, v: u32, a: u32, b: u32) {
+        let n = self.lits_len;
+        if unlikely(n + 7 > self.lits_cap) {
+            self.grow_lits(7);
+        }
+        let en = self.ends_len;
+        if unlikely(en + 3 > self.ends_cap) {
+            self.grow_ends(3);
+        }
+        let lp = self.p_lits;
+        let ep = self.p_ends;
+        let vn = v ^ 1;
+        unsafe lp[n] = vn;
+        unsafe lp[n + 1] = a;
+        unsafe lp[n + 2] = vn;
+        unsafe lp[n + 3] = b;
+        unsafe lp[n + 4] = v;
+        unsafe lp[n + 5] = a ^ 1;
+        unsafe lp[n + 6] = b ^ 1;
+        unsafe ep[en] = (n + 2) as u32;
+        unsafe ep[en + 1] = (n + 4) as u32;
+        unsafe ep[en + 2] = (n + 7) as u32;
+        self.lits_len = n + 7;
+        self.ends_len = en + 3;
+    }
+
+    @always_inline
+    fn push_xor2(self: &mut Self, v: u32, a: u32, b: u32) {
+        let n = self.lits_len;
+        if unlikely(n + 12 > self.lits_cap) {
+            self.grow_lits(12);
+        }
+        let en = self.ends_len;
+        if unlikely(en + 4 > self.ends_cap) {
+            self.grow_ends(4);
+        }
+        let lp = self.p_lits;
+        let ep = self.p_ends;
+        let vn = v ^ 1;
+        let an = a ^ 1;
+        let bn = b ^ 1;
+        unsafe lp[n] = vn;
+        unsafe lp[n + 1] = a;
+        unsafe lp[n + 2] = b;
+        unsafe lp[n + 3] = vn;
+        unsafe lp[n + 4] = an;
+        unsafe lp[n + 5] = bn;
+        unsafe lp[n + 6] = v;
+        unsafe lp[n + 7] = an;
+        unsafe lp[n + 8] = b;
+        unsafe lp[n + 9] = v;
+        unsafe lp[n + 10] = a;
+        unsafe lp[n + 11] = bn;
+        unsafe ep[en] = (n + 3) as u32;
+        unsafe ep[en + 1] = (n + 6) as u32;
+        unsafe ep[en + 2] = (n + 9) as u32;
+        unsafe ep[en + 3] = (n + 12) as u32;
+        self.lits_len = n + 12;
+        self.ends_len = en + 4;
+    }
+
+    @always_inline
+    fn push_mux(self: &mut Self, s: u32, t: u32, e: u32, v: u32) {
+        let n = self.lits_len;
+        if unlikely(n + 18 > self.lits_cap) {
+            self.grow_lits(18);
+        }
+        let en = self.ends_len;
+        if unlikely(en + 6 > self.ends_cap) {
+            self.grow_ends(6);
+        }
+        let lp = self.p_lits;
+        let ep = self.p_ends;
+        let sn = s ^ 1;
+        let tn = t ^ 1;
+        let en1 = e ^ 1;
+        let vn = v ^ 1;
+        unsafe lp[n] = sn;
+        unsafe lp[n + 1] = tn;
+        unsafe lp[n + 2] = v;
+        unsafe lp[n + 3] = sn;
+        unsafe lp[n + 4] = t;
+        unsafe lp[n + 5] = vn;
+        unsafe lp[n + 6] = s;
+        unsafe lp[n + 7] = en1;
+        unsafe lp[n + 8] = v;
+        unsafe lp[n + 9] = s;
+        unsafe lp[n + 10] = e;
+        unsafe lp[n + 11] = vn;
+        unsafe lp[n + 12] = tn;
+        unsafe lp[n + 13] = en1;
+        unsafe lp[n + 14] = v;
+        unsafe lp[n + 15] = t;
+        unsafe lp[n + 16] = e;
+        unsafe lp[n + 17] = vn;
+        unsafe ep[en] = (n + 3) as u32;
+        unsafe ep[en + 1] = (n + 6) as u32;
+        unsafe ep[en + 2] = (n + 9) as u32;
+        unsafe ep[en + 3] = (n + 12) as u32;
+        unsafe ep[en + 4] = (n + 15) as u32;
+        unsafe ep[en + 5] = (n + 18) as u32;
+        self.lits_len = n + 18;
+        self.ends_len = en + 6;
+    }
+
+    @always_inline
+    fn push_maj(self: &mut Self, a: u32, b: u32, c: u32, v: u32) {
+        let n = self.lits_len;
+        if unlikely(n + 18 > self.lits_cap) {
+            self.grow_lits(18);
+        }
+        let en = self.ends_len;
+        if unlikely(en + 6 > self.ends_cap) {
+            self.grow_ends(6);
+        }
+        let lp = self.p_lits;
+        let ep = self.p_ends;
+        let an = a ^ 1;
+        let bn = b ^ 1;
+        let cn = c ^ 1;
+        let vn = v ^ 1;
+        unsafe lp[n] = an;
+        unsafe lp[n + 1] = bn;
+        unsafe lp[n + 2] = v;
+        unsafe lp[n + 3] = an;
+        unsafe lp[n + 4] = cn;
+        unsafe lp[n + 5] = v;
+        unsafe lp[n + 6] = bn;
+        unsafe lp[n + 7] = cn;
+        unsafe lp[n + 8] = v;
+        unsafe lp[n + 9] = a;
+        unsafe lp[n + 10] = b;
+        unsafe lp[n + 11] = vn;
+        unsafe lp[n + 12] = a;
+        unsafe lp[n + 13] = c;
+        unsafe lp[n + 14] = vn;
+        unsafe lp[n + 15] = b;
+        unsafe lp[n + 16] = c;
+        unsafe lp[n + 17] = vn;
+        unsafe ep[en] = (n + 3) as u32;
+        unsafe ep[en + 1] = (n + 6) as u32;
+        unsafe ep[en + 2] = (n + 9) as u32;
+        unsafe ep[en + 3] = (n + 12) as u32;
+        unsafe ep[en + 4] = (n + 15) as u32;
+        unsafe ep[en + 5] = (n + 18) as u32;
+        self.lits_len = n + 18;
+        self.ends_len = en + 6;
+    }
+
     pub(package) const fn pop_unit(self: &mut Self) {
         if self.lits_len > 0 {
             self.lits_len -= 1;
@@ -220,35 +559,40 @@ extend Cnf {
         if self.ends_len > 0 {
             self.ends_len -= 1;
         }
+        while self.units.len() > 0 && (self.units[self.units.len() - 1] >> 32) as usize >= self.ends_len {
+            self.units.truncate(self.units.len() - 1);
+        }
     }
 }
 
 pub(package) struct Blaster<const B: usize> {
+    // Hot circuit-building fields packed contiguously at the start of `Blaster`.
     pub(package) cnf: Cnf,
     pub(package) ok: bool,
     bits: bool,
-    gates: HashU64U32, // and2 and xor2 by their inputs
-    muxes: HashU64U32, // mux by its inputs, each below 2^21
-    fm: DenseU32, // a formula's literal
-    atoms: HashU64U32, // `term << 2 | sel`: an atom's variable
-    vk: HashU64U32, // `term << 16 | width`: the start of its bits in `vecs`
+    dag: Vector<Gate>, // gates built in topological order (`simulate`)
+    gates: GateTable, // and2 and xor2 by their inputs
+    muxes: GateTable, // mux by its inputs, each below 2^21
+    atoms: GateTable, // `term << 2 | sel`: an atom's variable
+    vk: GateTable, // `term << 16 | width`: the start of its bits in `vecs`
     vecs: Vector<u32>,
+    fm: DenseU32, // a formula's literal
     nat: DenseU32,
     pub(package) leaves: Vector<u32>, // the integer terms the bits leave free, in order
     work: Vector<u64>,
     dep: Vector<u64>,
     nstack: Vector<u32>,
+    // Cold float-blasting state.
     fx: u32, // the width of a float operation's signed exponents (`fx_of`)
     // Where `round_pack` breaks a tie by `tie_up` (round the magnitude up) rather than to even (`fmid`).
     tie_on: u32,
     tie_up: u32,
-    fterms: Vector<u32>, // the float operations built, in order (`float_lemmas`)
     nan_c: u32, // where the float operation being built is NaN (`nan_if`)
+    cands_made: bool,
+    fterms: Vector<u32>, // the float operations built, in order (`float_lemmas`)
     nan_of: DenseU32, // per float operation built, `nan_c`
     cands: Map<u32, Vector<u64>>, // the constants a float term is compared with (`cands_of`)
-    cands_made: bool,
     boxes: Map<u32, Vector<u64>>, // the bounds of a float operation built (`box_lemmas`)
-    dag: Vector<Gate>, // gates built in topological order (`simulate`)
 }
 
 extend<const B: usize> Blaster<B> {
@@ -257,12 +601,13 @@ extend<const B: usize> Blaster<B> {
             cnf: Cnf::new(),
             ok: true,
             bits: false,
-            gates: HashU64U32::new(),
-            muxes: HashU64U32::new(),
-            fm: DenseU32::new(),
-            atoms: HashU64U32::new(),
-            vk: HashU64U32::new(),
+            dag: Vector::<Gate>::new(),
+            gates: GateTable::new(),
+            muxes: GateTable::new(),
+            atoms: GateTable::new(),
+            vk: GateTable::new(),
             vecs: Vector::<u32>::new(),
+            fm: DenseU32::new(),
             nat: DenseU32::new(),
             leaves: Vector::<u32>::new(),
             work: Vector::<u64>::new(),
@@ -271,13 +616,12 @@ extend<const B: usize> Blaster<B> {
             fx: 16,
             tie_on: L_FALSE,
             tie_up: L_FALSE,
-            fterms: Vector::<u32>::new(),
             nan_c: L_FALSE,
+            cands_made: false,
+            fterms: Vector::<u32>::new(),
             nan_of: DenseU32::new(),
             cands: Map::<u32, Vector<u64>>::new(),
-            cands_made: false,
             boxes: Map::<u32, Vector<u64>>::new(),
-            dag: Vector::<Gate>::new(),
         };
     }
 
@@ -355,7 +699,7 @@ extend<const B: usize> Blaster<B> {
                     } else if lb && self.const_bits(tm, a, &mut kv) {
                         st = self.fix_leaf(tm, b, &kv);
                     } else if tm.at(a).op == T_INT && tm.at(b).op == T_INT {
-                        if tm.at(a).k != tm.at(b).k {
+                        if tm.at(a).k_ix != tm.at(b).k_ix && tm.num_at(a) != tm.num_at(b) {
                             self.unit(L_FALSE);
                             st = 2;
                         }
@@ -402,18 +746,24 @@ extend<const B: usize> Blaster<B> {
                     }
                     let ka = a as u64 << 16 | n as u64;
                     let kb = b as u64 << 16 | n as u64;
-                    let ha = self.vk.contains_key(&ka);
-                    let hb = self.vk.contains_key(&kb);
-                    if !ha && !hb {
+                    let sa = switch self.vk.get(&ka) {
+                        Some(v) => *v,
+                        None => NONE,
+                    };
+                    let sb = switch self.vk.get(&kb) {
+                        Some(v) => *v,
+                        None => NONE,
+                    };
+                    if sa == NONE && sb == NONE {
                         let mut r = Vector::<u32>::with_capacity(n as usize);
                         self.fresh_of(xa.w, xa.sg, &mut r);
                         self.keep(a, &r);
                         self.keep(b, &r);
                         self.leaves.push(a);
-                    } else if ha && !hb {
-                        self.alias_leaf(b, *self.vk.get(&ka).unwrap(), n);
-                    } else if !ha && hb {
-                        self.alias_leaf(a, *self.vk.get(&kb).unwrap(), n);
+                    } else if sa != NONE && sb == NONE {
+                        self.alias_leaf(b, sa, n);
+                    } else if sa == NONE && sb != NONE {
+                        self.alias_leaf(a, sb, n);
                     }
                     continue;
                 }
@@ -436,13 +786,17 @@ extend<const B: usize> Blaster<B> {
                     continue;
                 }
                 let kn = nar_t as u64 << 16 | nn as u64;
-                if !self.vk.contains_key(&kn) {
-                    let mut rn = Vector::<u32>::with_capacity(nn as usize);
-                    self.fresh_of(xn.w, xn.sg, &mut rn);
-                    self.keep(nar_t, &rn);
-                    self.leaves.push(nar_t);
-                }
-                let s0 = *self.vk.get(&kn).unwrap();
+                let s0 = switch self.vk.get(&kn) {
+                    Some(v) => *v,
+                    None => {
+                        let start = self.vecs.len() as u32;
+                        let mut rn = Vector::<u32>::with_capacity(nn as usize);
+                        self.fresh_of(xn.w, xn.sg, &mut rn);
+                        self.keep(nar_t, &rn);
+                        self.leaves.push(nar_t);
+                        start
+                    },
+                };
                 let mut rw = Vector::<u32>::with_capacity(nw as usize);
                 for i in 0..nw {
                     rw.push(self.vecs[(s0 + i.min(nn - 1)) as usize]);
@@ -534,7 +888,7 @@ extend<const B: usize> Blaster<B> {
             }
             out.clear_copy();
             for i in 0..n {
-                out.push(pick(num_bit(x.k, i), L_TRUE, L_FALSE));
+                out.push(pick(num_bit(tm.num(&x), i), L_TRUE, L_FALSE));
             }
             return true;
         }
@@ -796,32 +1150,37 @@ extend<const B: usize> Blaster<B> {
         }
         let ones = u64x2::splat(u64::MAX);
         let zeros = u64x2::splat(0u64);
-        let batches: u64 = pick(self.cnf.nv <= 8192, 2, 1);
+        let two_batches = self.cnf.nv <= 8192;
         let dag_len = self.dag.len();
         let dp = self.dag.as_ptr();
         let ep = self.cnf.p_ends;
         let lp = self.cnf.p_lits;
         let ends_len = self.cnf.ends_len;
-        for batch in 0..batches {
-            val.assign_fill(nv, zeros);
+        let units_len = self.cnf.units.len();
+        let up = self.cnf.units.as_ptr();
+        let bseed0 = (nv as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
+        if two_batches {
+            val.assign_fill(nv * 2, zeros);
             let vp = val.as_mut_ptr();
             unsafe vp[0] = ones;
+            unsafe vp[1] = ones;
             for gi in 0..dag_len {
-                unsafe vp[(unsafe dp[gi]).out as usize] = ones;
+                let oi = ((unsafe dp[gi]).out_op & 0x3FFFFFFFu32) as usize * 2;
+                unsafe vp[oi] = ones;
             }
-            let bseed = batch.wrapping_mul(0xD1B54A32D192ED03u64) ^ (nv as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
+            let bseed1 = 0xD1B54A32D192ED03u64 ^ bseed0;
             for v in 1..nv {
-                if (unsafe vp[v])[0] != 0 {
+                let vi = v * 2;
+                if (unsafe vp[vi])[0] != 0 {
                     continue;
                 }
-                let s0 = smix64(bseed ^ (v as u64).wrapping_mul(0xBF58476D1CE4E5B9u64));
+                let vh = (v as u64).wrapping_mul(0xBF58476D1CE4E5B9u64);
+                let s0 = smix64(bseed0 ^ vh);
                 let s1 = smix64(s0);
-                let lo = if batch == 0 {
-                    s0 & ~1u64 | (v & 1) as u64
-                } else {
-                    s0
-                };
-                unsafe vp[v] = u64x2::from_array([lo, s1]);
+                unsafe vp[vi] = u64x2::from_array([s0 & ~1u64 | (v & 1) as u64, s1]);
+                let t0 = smix64(bseed1 ^ vh);
+                let t1 = smix64(t0);
+                unsafe vp[vi + 1] = u64x2::from_array([t0, t1]);
             }
             for j in 0..self.leaves.len() {
                 let t = self.leaves[j];
@@ -873,175 +1232,181 @@ extend<const B: usize> Blaster<B> {
                     jj.wrapping_mul(10).wrapping_add(3),
                     pick((j & 1) == 0, smin, smax),
                 ];
-                let lseed = bseed ^ (jj + 1).wrapping_mul(0x94D049BB133111EBu64);
-                let mut sign4: u64 = 0;
-                let mut sign8: u64 = 0;
-                let mut sign12: u64 = 0;
+                let lh = (jj + 1).wrapping_mul(0x94D049BB133111EBu64);
+                let lseed0 = bseed0 ^ lh;
+                let lseed1 = bseed1 ^ lh;
+                let mut sign4_0: u64 = 0;
+                let mut sign8_0: u64 = 0;
+                let mut sign12_0: u64 = 0;
+                let mut sign4_1: u64 = 0;
+                let mut sign12_1: u64 = 0;
                 for b in 0..w {
                     let lit = self.vecs[(start + b) as usize];
                     let v = (lit >> 1) as usize;
                     if v == 0 {
                         continue;
                     }
-                    let r0 = smix64(lseed ^ (b as u64).wrapping_mul(0x517CC1B727220A95u64));
+                    let bh = (b as u64).wrapping_mul(0x517CC1B727220A95u64);
+                    let r0 = smix64(lseed0 ^ bh);
                     let r1 = smix64(r0 ^ 0xA0761D6478BD642Fu64);
-                    let mut lo: u64 = 0;
-                    if batch == 0 {
-                        let mut m16: u64 = 0;
-                        if b < 64 {
-                            for k in 0..16usize {
-                                m16 |= (edges[k] >> b as u64 & 1) << k as u64;
-                            }
-                        } else {
-                            for k in 0..16usize {
-                                let hi_bit = if sg {
-                                    edges[k] >> 63 & 1
-                                } else if k == SIM_LANE_MAX || k == SIM_LANE_SMAX || k == SIM_LANE_SMAX_SUB || k == SIM_LANE_ALT_BOUND && (j & 1) != 0 {
-                                    1u64
-                                } else {
-                                    0u64
-                                };
-                                m16 |= hi_bit << k as u64;
-                            }
+                    let mut m16: u64 = 0;
+                    if b < 64 {
+                        for k in 0..16usize {
+                            m16 |= (edges[k] >> b as u64 & 1) << k as u64;
                         }
-                        let m4 = if b < 4 {
-                            let bits = r0 & 0x00000000FFFF0000u64;
-                            if b == 3 {
-                                sign4 = bits;
-                            }
-                            bits
-                        } else if sg {
-                            sign4
-                        } else {
-                            0u64
-                        };
-                        let m8 = if b < 8 {
-                            let bits = r0 & 0x0000FFFF00000000u64;
-                            if b == 7 {
-                                sign8 = bits;
-                            }
-                            bits
-                        } else if sg {
-                            sign8
-                        } else {
-                            0u64
-                        };
-                        let mhi = if w == 32 && !sg {
-                            if b == 30 {
-                                0u64
-                            } else if b >= 26 && b <= 29 {
-                                0xFFFF000000000000u64
-                            } else {
-                                r0 & 0xFFFF000000000000u64
-                            }
-                        } else if w == 64 && !sg {
-                            if b == 62 {
-                                0u64
-                            } else if b >= 55 && b <= 61 {
-                                0xFFFF000000000000u64
-                            } else {
-                                r0 & 0xFFFF000000000000u64
-                            }
-                        } else if b < 12 {
-                            let bits = r0 & 0xFFFF000000000000u64;
-                            if b == 11 {
-                                sign12 = bits;
-                            }
-                            bits
-                        } else if sg {
-                            sign12
-                        } else {
-                            0u64
-                        };
-                        lo = m16 | m4 | m8 | mhi;
                     } else {
-                        let ml = if w == 32 && !sg {
-                            if b == 31 {
-                                0u64
-                            } else if b == 30 {
-                                0x00000000FFFF0000u64
-                            } else if b >= 26 && b <= 29 {
-                                0x000000000000FFFFu64
+                        for k in 0..16usize {
+                            let hi_bit = if sg {
+                                edges[k] >> 63 & 1
+                            } else if k == SIM_LANE_MAX || k == SIM_LANE_SMAX || k == SIM_LANE_SMAX_SUB || k == SIM_LANE_ALT_BOUND && (j & 1) != 0 {
+                                1u64
                             } else {
-                                r0 & 0x00000000FFFFFFFFu64
-                            }
-                        } else if w == 64 && !sg {
-                            if b == 63 {
                                 0u64
-                            } else if b == 62 {
-                                0x00000000FFFF0000u64
-                            } else if b >= 55 && b <= 61 {
-                                0x000000000000FFFFu64
-                            } else {
-                                r0 & 0x00000000FFFFFFFFu64
-                            }
-                        } else if b < 6 {
-                            let bits = r0 & 0x00000000FFFFFFFFu64;
-                            if b == 5 {
-                                sign4 = bits;
-                            }
-                            bits
-                        } else if sg {
-                            sign4
-                        } else {
-                            0u64
-                        };
-                        let mh = if b < 12 {
-                            let bits = r0 & 0xFFFFFFFF00000000u64;
-                            if b == 11 {
-                                sign12 = bits;
-                            }
-                            bits
-                        } else if sg {
-                            sign12
-                        } else {
-                            0u64
-                        };
-                        lo = ml | mh;
+                            };
+                            m16 |= hi_bit << k as u64;
+                        }
                     }
-                    unsafe vp[v] = u64x2::from_array([lo, r1]);
+                    let m4 = if b < 4 {
+                        let bits = r0 & 0x00000000FFFF0000u64;
+                        if b == 3 {
+                            sign4_0 = bits;
+                        }
+                        bits
+                    } else if sg {
+                        sign4_0
+                    } else {
+                        0u64
+                    };
+                    let m8 = if b < 8 {
+                        let bits = r0 & 0x0000FFFF00000000u64;
+                        if b == 7 {
+                            sign8_0 = bits;
+                        }
+                        bits
+                    } else if sg {
+                        sign8_0
+                    } else {
+                        0u64
+                    };
+                    let mhi = if w == 32 && !sg {
+                        if b == 30 {
+                            0u64
+                        } else if b >= 26 && b <= 29 {
+                            0xFFFF000000000000u64
+                        } else {
+                            r0 & 0xFFFF000000000000u64
+                        }
+                    } else if w == 64 && !sg {
+                        if b == 62 {
+                            0u64
+                        } else if b >= 55 && b <= 61 {
+                            0xFFFF000000000000u64
+                        } else {
+                            r0 & 0xFFFF000000000000u64
+                        }
+                    } else if b < 12 {
+                        let bits = r0 & 0xFFFF000000000000u64;
+                        if b == 11 {
+                            sign12_0 = bits;
+                        }
+                        bits
+                    } else if sg {
+                        sign12_0
+                    } else {
+                        0u64
+                    };
+                    let vi = v * 2;
+                    unsafe vp[vi] = u64x2::from_array([m16 | m4 | m8 | mhi, r1]);
+                    let q0 = smix64(lseed1 ^ bh);
+                    let q1 = smix64(q0 ^ 0xA0761D6478BD642Fu64);
+                    let ml = if w == 32 && !sg {
+                        if b == 31 {
+                            0u64
+                        } else if b == 30 {
+                            0x00000000FFFF0000u64
+                        } else if b >= 26 && b <= 29 {
+                            0x000000000000FFFFu64
+                        } else {
+                            q0 & 0x00000000FFFFFFFFu64
+                        }
+                    } else if w == 64 && !sg {
+                        if b == 63 {
+                            0u64
+                        } else if b == 62 {
+                            0x00000000FFFF0000u64
+                        } else if b >= 55 && b <= 61 {
+                            0x000000000000FFFFu64
+                        } else {
+                            q0 & 0x00000000FFFFFFFFu64
+                        }
+                    } else if b < 6 {
+                        let bits = q0 & 0x00000000FFFFFFFFu64;
+                        if b == 5 {
+                            sign4_1 = bits;
+                        }
+                        bits
+                    } else if sg {
+                        sign4_1
+                    } else {
+                        0u64
+                    };
+                    let mh = if b < 12 {
+                        let bits = q0 & 0xFFFFFFFF00000000u64;
+                        if b == 11 {
+                            sign12_1 = bits;
+                        }
+                        bits
+                    } else if sg {
+                        sign12_1
+                    } else {
+                        0u64
+                    };
+                    unsafe vp[vi + 1] = u64x2::from_array([ml | mh, q1]);
                 }
             }
-            let mut cs: u32 = 0;
-            for ci in 0..ends_len {
-                let ce = unsafe ep[ci];
-                if ce - cs == 1 {
-                    let l = unsafe lp[cs as usize];
-                    let v = (l >> 1) as usize;
-                    if v != 0 {
-                        unsafe vp[v] = pick((l & 1) == 0, ones, zeros);
-                    }
+            for ui in 0..units_len {
+                let l = (unsafe up[ui]) as u32;
+                let vi = (l & ~1u32) as usize;
+                if vi != 0 {
+                    let uv = pick((l & 1) == 0, ones, zeros);
+                    unsafe vp[vi] = uv;
+                    unsafe vp[vi + 1] = uv;
                 }
-                cs = ce;
             }
             for gi in 0..dag_len {
                 let g = unsafe dp[gi];
-                let mut va = unsafe vp[(g.a >> 1) as usize];
-                if (g.a & 1) != 0 {
-                    va = ~va;
-                }
-                let mut vb = unsafe vp[(g.b >> 1) as usize];
-                if (g.b & 1) != 0 {
-                    vb = ~vb;
-                }
-                let out = if g.op == GATE_AND {
-                    va & vb
-                } else if g.op == GATE_XOR {
-                    va ^ vb
+                let ai = (g.a & ~1u32) as usize;
+                let bi = (g.b & ~1u32) as usize;
+                let ma = u64x2::splat(0u64.wrapping_sub(g.a & 1));
+                let mb = u64x2::splat(0u64.wrapping_sub(g.b & 1));
+                let va0 = unsafe vp[ai] ^ ma;
+                let va1 = unsafe vp[ai + 1] ^ ma;
+                let vb0 = unsafe vp[bi] ^ mb;
+                let vb1 = unsafe vp[bi + 1] ^ mb;
+                let op = (g.out_op >> 30) as u8;
+                let oi = ((g.out_op & 0x3FFFFFFFu32) << 1) as usize;
+                if op == GATE_AND {
+                    unsafe vp[oi] = va0 & vb0;
+                    unsafe vp[oi + 1] = va1 & vb1;
+                } else if op == GATE_XOR {
+                    unsafe vp[oi] = va0 ^ vb0;
+                    unsafe vp[oi + 1] = va1 ^ vb1;
                 } else {
-                    let mut vc = unsafe vp[(g.c >> 1) as usize];
-                    if (g.c & 1) != 0 {
-                        vc = ~vc;
-                    }
-                    if g.op == GATE_MUX {
-                        va & vb | ~va & vc
+                    let ci_ix = (g.c & ~1u32) as usize;
+                    let mc = u64x2::splat(0u64.wrapping_sub(g.c & 1));
+                    let vc0 = unsafe vp[ci_ix] ^ mc;
+                    let vc1 = unsafe vp[ci_ix + 1] ^ mc;
+                    if op == GATE_MUX {
+                        unsafe vp[oi] = va0 & vb0 | ~va0 & vc0;
+                        unsafe vp[oi + 1] = va1 & vb1 | ~va1 & vc1;
                     } else {
-                        va & vb | vc & (va | vb)
+                        unsafe vp[oi] = va0 & vb0 | vc0 & (va0 | vb0);
+                        unsafe vp[oi + 1] = va1 & vb1 | vc1 & (va1 | vb1);
                     }
-                };
-                unsafe vp[g.out as usize] = out;
+                }
             }
-            let mut alive = ones;
+            let mut alive0 = ones;
+            let mut alive1 = ones;
             let mut ci = ends_len;
             while ci > 0 {
                 ci -= 1;
@@ -1051,31 +1416,249 @@ extend<const B: usize> Blaster<B> {
                     unsafe ep[ci - 1]
                 };
                 let e = unsafe ep[ci];
-                let mut sat = zeros;
+                let mut sat0 = zeros;
+                let mut sat1 = zeros;
                 for j in s..e {
                     let l = unsafe lp[j as usize];
-                    let mut v = unsafe vp[(l >> 1) as usize];
-                    if (l & 1) != 0 {
-                        v = ~v;
-                    }
-                    sat = sat | v;
+                    let li = (l & ~1u32) as usize;
+                    let ml = u64x2::splat(0u64.wrapping_sub(l & 1));
+                    sat0 = sat0 | unsafe vp[li] ^ ml;
+                    sat1 = sat1 | unsafe vp[li + 1] ^ ml;
                 }
-                alive = alive & sat;
-                if alive[0] == 0 && alive[1] == 0 {
+                alive0 = alive0 & sat0;
+                alive1 = alive1 & sat1;
+                if (alive0[0] | alive0[1] | alive1[0] | alive1[1]) == 0 {
                     break;
                 }
             }
-            if alive[0] != 0 || alive[1] != 0 {
-                let word: usize = pick(alive[0] != 0, 0, 1);
-                let bit = alive[word].trailing_zeros() as u64;
+            if alive0[0] != 0 || alive0[1] != 0 {
+                let word: usize = pick(alive0[0] != 0, 0, 1);
+                let bit = alive0[word].trailing_zeros() as u64;
                 model.clear_copy();
                 model.reserve(nv);
                 for v in 0..nv {
-                    model.push(((unsafe vp[v])[word] >> bit & 1) != 0);
+                    model.push(((unsafe vp[v * 2])[word] >> bit & 1) != 0);
                 }
                 if Blaster::<B>::verify_model(&self.cnf, model) {
                     return true;
                 }
+            }
+            if alive1[0] != 0 || alive1[1] != 0 {
+                let word: usize = pick(alive1[0] != 0, 0, 1);
+                let bit = alive1[word].trailing_zeros() as u64;
+                model.clear_copy();
+                model.reserve(nv);
+                for v in 0..nv {
+                    model.push(((unsafe vp[v * 2 + 1])[word] >> bit & 1) != 0);
+                }
+                if Blaster::<B>::verify_model(&self.cnf, model) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        val.assign_fill(nv, zeros);
+        let vp = val.as_mut_ptr();
+        unsafe vp[0] = ones;
+        for gi in 0..dag_len {
+            unsafe vp[((unsafe dp[gi]).out_op & 0x3FFFFFFFu32) as usize] = ones;
+        }
+        for v in 1..nv {
+            if (unsafe vp[v])[0] != 0 {
+                continue;
+            }
+            let s0 = smix64(bseed0 ^ (v as u64).wrapping_mul(0xBF58476D1CE4E5B9u64));
+            let s1 = smix64(s0);
+            unsafe vp[v] = u64x2::from_array([s0 & ~1u64 | (v & 1) as u64, s1]);
+        }
+        for j in 0..self.leaves.len() {
+            let t = self.leaves[j];
+            let n = *self.nat.get(&t).unwrap();
+            let start = *self.vk.get(&(t as u64 << 16 | n as u64)).unwrap();
+            if self.vecs[start as usize] <= L_FALSE {
+                continue;
+            }
+            let sg = self.vecs[(start + n - 1) as usize] > L_FALSE;
+            let w = pick(sg, n, n - 1);
+            let w64 = w.min(64);
+            let umax = if w64 >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << w64 as u64) - 1
+            };
+            let smax = pick(sg, umax >> 1, umax);
+            let smin = pick(sg, 1u64 << (w64 - 1) as u64, 0u64);
+            let jj = j as u64;
+            let e12 = if w == 32 && !sg {
+                SIM_F32_A[j & 3]
+            } else if w == 64 && !sg {
+                SIM_F64_A[j & 3]
+            } else {
+                jj.wrapping_mul(3).wrapping_add(2)
+            };
+            let e13 = if w == 32 && !sg {
+                SIM_F32_B[j & 3]
+            } else if w == 64 && !sg {
+                SIM_F64_B[j & 3]
+            } else {
+                jj.wrapping_mul(7).wrapping_add(5)
+            };
+            let edges: [u64; 16] = [
+                0,
+                1,
+                u64::MAX,
+                jj,
+                jj.wrapping_add(1),
+                0u64.wrapping_sub(jj.wrapping_add(1)),
+                1u64 << jj % w64 as u64,
+                smax,
+                smin,
+                smax.wrapping_sub(jj),
+                smin.wrapping_add(jj),
+                pick((j & 1) == 0, 0x5555555555555555u64, 0xAAAAAAAAAAAAAAAAu64),
+                e12,
+                e13,
+                jj.wrapping_mul(10).wrapping_add(3),
+                pick((j & 1) == 0, smin, smax),
+            ];
+            let lseed = bseed0 ^ (jj + 1).wrapping_mul(0x94D049BB133111EBu64);
+            let mut sign4: u64 = 0;
+            let mut sign8: u64 = 0;
+            let mut sign12: u64 = 0;
+            for b in 0..w {
+                let lit = self.vecs[(start + b) as usize];
+                let v = (lit >> 1) as usize;
+                if v == 0 {
+                    continue;
+                }
+                let r0 = smix64(lseed ^ (b as u64).wrapping_mul(0x517CC1B727220A95u64));
+                let r1 = smix64(r0 ^ 0xA0761D6478BD642Fu64);
+                let mut m16: u64 = 0;
+                if b < 64 {
+                    for k in 0..16usize {
+                        m16 |= (edges[k] >> b as u64 & 1) << k as u64;
+                    }
+                } else {
+                    for k in 0..16usize {
+                        let hi_bit = if sg {
+                            edges[k] >> 63 & 1
+                        } else if k == SIM_LANE_MAX || k == SIM_LANE_SMAX || k == SIM_LANE_SMAX_SUB || k == SIM_LANE_ALT_BOUND && (j & 1) != 0 {
+                            1u64
+                        } else {
+                            0u64
+                        };
+                        m16 |= hi_bit << k as u64;
+                    }
+                }
+                let m4 = if b < 4 {
+                    let bits = r0 & 0x00000000FFFF0000u64;
+                    if b == 3 {
+                        sign4 = bits;
+                    }
+                    bits
+                } else if sg {
+                    sign4
+                } else {
+                    0u64
+                };
+                let m8 = if b < 8 {
+                    let bits = r0 & 0x0000FFFF00000000u64;
+                    if b == 7 {
+                        sign8 = bits;
+                    }
+                    bits
+                } else if sg {
+                    sign8
+                } else {
+                    0u64
+                };
+                let mhi = if w == 32 && !sg {
+                    if b == 30 {
+                        0u64
+                    } else if b >= 26 && b <= 29 {
+                        0xFFFF000000000000u64
+                    } else {
+                        r0 & 0xFFFF000000000000u64
+                    }
+                } else if w == 64 && !sg {
+                    if b == 62 {
+                        0u64
+                    } else if b >= 55 && b <= 61 {
+                        0xFFFF000000000000u64
+                    } else {
+                        r0 & 0xFFFF000000000000u64
+                    }
+                } else if b < 12 {
+                    let bits = r0 & 0xFFFF000000000000u64;
+                    if b == 11 {
+                        sign12 = bits;
+                    }
+                    bits
+                } else if sg {
+                    sign12
+                } else {
+                    0u64
+                };
+                unsafe vp[v] = u64x2::from_array([m16 | m4 | m8 | mhi, r1]);
+            }
+        }
+        for ui in 0..units_len {
+            let l = (unsafe up[ui]) as u32;
+            let v = (l >> 1) as usize;
+            if v != 0 {
+                unsafe vp[v] = pick((l & 1) == 0, ones, zeros);
+            }
+        }
+        for gi in 0..dag_len {
+            let g = unsafe dp[gi];
+            let va = unsafe vp[(g.a >> 1) as usize] ^ u64x2::splat(0u64.wrapping_sub(g.a & 1));
+            let vb = unsafe vp[(g.b >> 1) as usize] ^ u64x2::splat(0u64.wrapping_sub(g.b & 1));
+            let op = (g.out_op >> 30) as u8;
+            let out = if op == GATE_AND {
+                va & vb
+            } else if op == GATE_XOR {
+                va ^ vb
+            } else {
+                let vc = unsafe vp[(g.c >> 1) as usize] ^ u64x2::splat(0u64.wrapping_sub(g.c & 1));
+                if op == GATE_MUX {
+                    va & vb | ~va & vc
+                } else {
+                    va & vb | vc & (va | vb)
+                }
+            };
+            unsafe vp[(g.out_op & 0x3FFFFFFFu32) as usize] = out;
+        }
+        let mut alive = ones;
+        let mut ci = ends_len;
+        while ci > 0 {
+            ci -= 1;
+            let s = if ci == 0 {
+                0u32
+            } else {
+                unsafe ep[ci - 1]
+            };
+            let e = unsafe ep[ci];
+            let mut sat = zeros;
+            for j in s..e {
+                let l = unsafe lp[j as usize];
+                let v = unsafe vp[(l >> 1) as usize] ^ u64x2::splat(0u64.wrapping_sub(l & 1));
+                sat = sat | v;
+            }
+            alive = alive & sat;
+            if alive[0] == 0 && alive[1] == 0 {
+                break;
+            }
+        }
+        if alive[0] != 0 || alive[1] != 0 {
+            let word: usize = pick(alive[0] != 0, 0, 1);
+            let bit = alive[word].trailing_zeros() as u64;
+            model.clear_copy();
+            model.reserve(nv);
+            for v in 0..nv {
+                model.push(((unsafe vp[v])[word] >> bit & 1) != 0);
+            }
+            if Blaster::<B>::verify_model(&self.cnf, model) {
+                return true;
             }
         }
         return false;
@@ -1156,7 +1739,7 @@ extend<const B: usize> Blaster<B> {
         self.dep.push(t as u64 << 16 | k as u64);
     }
 
-    const fn is_cmp(tm: &Terms<B>, x: &Term<B>) bool {
+    const fn is_cmp(tm: &Terms<B>, x: &Term) bool {
         return (x.op == T_LT || x.op == T_LE || x.op == T_EQ || x.op == T_NE) && tm.is_int(x.a) && tm.is_int(x.b);
     }
 
@@ -1286,7 +1869,7 @@ extend<const B: usize> Blaster<B> {
             };
             let w = x.w as u32;
             let mut n = if x.op == T_INT {
-                min_bits(x.k)
+                min_bits(tm.num(&x))
             } else if x.op == T_ADD || x.op == T_SUB {
                 a.max(b) + 1
             } else if x.op == T_NEG {
@@ -1366,7 +1949,7 @@ extend<const B: usize> Blaster<B> {
         let mut q = Vector::<u32>::new();
         if x.op == T_INT {
             for i in 0..kk {
-                r.push(pick(num_bit(x.k, i), L_TRUE, L_FALSE));
+                r.push(pick(num_bit(tm.num(&x), i), L_TRUE, L_FALSE));
             }
         } else if x.op == T_ADD || x.op == T_SUB {
             self.get(tm, x.a, kk, &mut p);
@@ -1432,7 +2015,7 @@ extend<const B: usize> Blaster<B> {
             self.divide(tm, &x, &mut r);
         } else if x.op == T_CLZ {
             let aw = tm.at(x.a).w as usize;
-            let mode = x.k.to_i64();
+            let mode = tm.num_ref(&x).to_i64();
             self.get(tm, x.a, aw as u32, &mut p);
             let mut bw: usize = 1;
             while bw < 16 && 1usize << bw <= aw {
@@ -1485,9 +2068,9 @@ extend<const B: usize> Blaster<B> {
         self.keep(t, &r);
     }
 
-    fn formula(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term<B>) u32 {
+    fn formula(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term) u32 {
         if x.op == T_BOOL {
-            return pick(x.k.is_zero(), L_FALSE, L_TRUE);
+            return pick(x.k_ix == 0, L_FALSE, L_TRUE);
         }
         if x.op == T_NOT {
             return *self.fm.get(&x.a).unwrap() ^ 1;
@@ -1536,20 +2119,22 @@ extend<const B: usize> Blaster<B> {
 
     fn atom(self: &mut Self, t: u32, sel: u64) u32 {
         let key = t as u64 << 2 | sel;
-        if let Some(v) = self.atoms.get(&key) {
-            return *v << 1;
+        let (hit, sv) = self.atoms.probe_or_slot(key);
+        if hit {
+            return sv << 1;
         }
         let l = self.fresh();
-        self.atoms.insert(key, l >> 1);
+        self.atoms.put_at(sv, key, l >> 1);
         return l;
     }
 
     // ---- gates ----------------------------------------------------------------------------------
 
+    @always_inline
     const fn fresh(self: &mut Self) u32 {
         let v = self.cnf.nv;
         self.cnf.nv += 1;
-        if self.cnf.lits_len > CNF_MAX {
+        if unlikely(self.cnf.lits_len > CNF_MAX) {
             self.ok = false;
         }
         return v << 1;
@@ -1580,16 +2165,15 @@ extend<const B: usize> Blaster<B> {
             return a;
         }
         let key = 1u64 << 62 | a.min(b) as u64 << 31 | a.max(b) as u64;
-        if let Some(v) = self.gates.get(&key) {
-            return *v;
+        let (hit, sv) = self.gates.probe_or_slot(key);
+        if hit {
+            return sv;
         }
         let v = self.fresh();
-        self.clause(v ^ 1, a, NONE);
-        self.clause(v ^ 1, b, NONE);
-        self.clause(v, a ^ 1, b ^ 1);
-        self.gates.insert(key, v);
+        self.gates.put_at(sv, key, v);
+        self.cnf.push_and2(v, a, b);
         if self.bits {
-            self.dag.push(Gate { out: v >> 1, a: a, b: b, c: 0, op: GATE_AND });
+            self.dag.push(make_gate(v, a, b, 0, GATE_AND));
         }
         return v;
     }
@@ -1617,17 +2201,15 @@ extend<const B: usize> Blaster<B> {
         let a = a0 & ~1u32;
         let b = b0 & ~1u32;
         let key = 2u64 << 62 | a.min(b) as u64 << 31 | a.max(b) as u64;
-        if let Some(v) = self.gates.get(&key) {
-            return *v ^ neg;
+        let (hit, sv) = self.gates.probe_or_slot(key);
+        if hit {
+            return sv ^ neg;
         }
         let v = self.fresh();
-        self.clause(v ^ 1, a, b);
-        self.clause(v ^ 1, a ^ 1, b ^ 1);
-        self.clause(v, a ^ 1, b);
-        self.clause(v, a, b ^ 1);
-        self.gates.insert(key, v);
+        self.gates.put_at(sv, key, v);
+        self.cnf.push_xor2(v, a, b);
         if self.bits {
-            self.dag.push(Gate { out: v >> 1, a: a, b: b, c: 0, op: GATE_XOR });
+            self.dag.push(make_gate(v, a, b, 0, GATE_XOR));
         }
         return v ^ neg;
     }
@@ -1659,23 +2241,21 @@ extend<const B: usize> Blaster<B> {
         let (s1, t1, e1) = pick((s & 1) != 0, (s ^ 1, e, t), (s, t, e));
         let key = s1 as u64 << 42 | t1 as u64 << 21 | e1 as u64;
         let small = (s1 | t1 | e1) < 1 << 21;
+        let mut slot: u32 = 0;
         if small {
-            if let Some(v) = self.muxes.get(&key) {
-                return *v;
+            let (hit, sv) = self.muxes.probe_or_slot(key);
+            if hit {
+                return sv;
             }
+            slot = sv;
         }
         let v = self.fresh();
         if small {
-            self.muxes.insert(key, v);
+            self.muxes.put_at(slot, key, v);
         }
-        self.clause(s ^ 1, t ^ 1, v);
-        self.clause(s ^ 1, t, v ^ 1);
-        self.clause(s, e ^ 1, v);
-        self.clause(s, e, v ^ 1);
-        self.clause(t ^ 1, e ^ 1, v);
-        self.clause(t, e, v ^ 1);
+        self.cnf.push_mux(s, t, e, v);
         if self.bits {
-            self.dag.push(Gate { out: v >> 1, a: s, b: t, c: e, op: GATE_MUX });
+            self.dag.push(make_gate(v, s, t, e, GATE_MUX));
         }
         return v;
     }
@@ -1710,14 +2290,9 @@ extend<const B: usize> Blaster<B> {
             return self.and2(x ^ ne, y ^ ne) ^ ne;
         }
         let v = self.fresh();
-        self.clause(a ^ 1, b ^ 1, v);
-        self.clause(a ^ 1, c ^ 1, v);
-        self.clause(b ^ 1, c ^ 1, v);
-        self.clause(a, b, v ^ 1);
-        self.clause(a, c, v ^ 1);
-        self.clause(b, c, v ^ 1);
+        self.cnf.push_maj(a, b, c, v);
         if self.bits {
-            self.dag.push(Gate { out: v >> 1, a: a, b: b, c: c, op: GATE_MAJ });
+            self.dag.push(make_gate(v, a, b, c, GATE_MAJ));
         }
         return v;
     }
@@ -1827,7 +2402,7 @@ extend<const B: usize> Blaster<B> {
     // `>>` of a negative `a` is the floor of `a / 2^b` over `a`'s exact value. A count below 0 or of the
     // width or more is not defined (any value of the type), but a wide shift (`k` 1) of a count past
     // the width gives 0, or -1 for a negative `a` shifted right.
-    fn shift(self: &mut Self, tm: &Terms<B>, x: &Term<B>, r: &mut Vector<u32>) {
+    fn shift(self: &mut Self, tm: &Terms<B>, x: &Term, r: &mut Vector<u32>) {
         let w = x.w as u32;
         let left = x.op == T_SHL;
         let arith = !left && x.sg;
@@ -1879,7 +2454,7 @@ extend<const B: usize> Blaster<B> {
         for _i in other.len() as u32..sh.len() as u32 {
             other.push(other[other.len() - 1]);
         }
-        if !x.k.is_zero() {
+        if x.k_ix != 0 {
             let big = self.and2(nonneg, below ^ 1);
             let mut past = Vector::<u32>::new();
             for _i in 0..sh.len() {
@@ -1929,7 +2504,7 @@ extend<const B: usize> Blaster<B> {
     // `a / b` or `a % b` of type (w, sg), truncated toward zero, the remainder with `a`'s sign: the
     // magnitudes by restoring division, the signs after. A zero divisor or a quotient outside the type
     // is not defined (any value).
-    fn divide(self: &mut Self, tm: &Terms<B>, x: &Term<B>, r: &mut Vector<u32>) {
+    fn divide(self: &mut Self, tm: &Terms<B>, x: &Term, r: &mut Vector<u32>) {
         let w = x.w as u32;
         let n = self.nat_of(tm, x.a).max(self.nat_of(tm, x.b));
         let mut av = Vector::<u32>::new();
@@ -2433,10 +3008,10 @@ extend<const B: usize> Blaster<B> {
 
     // The value of float operation `x` (`Terms::farith`, `fconv`, `frint`, `ffma`) into `r`: its encoding or
     // its integer, then the zero sign bit of an unsigned value.
-    fn float_value(self: &mut Self, tm: &Terms<B>, x: &Term<B>, r: &mut Vector<u32>) {
+    fn float_value(self: &mut Self, tm: &Terms<B>, x: &Term, r: &mut Vector<u32>) {
         let w = x.w as u32;
-        let fd = x.k.limb(0) & 0xFFFFFFFF;
-        let hi = x.k.limb(0) >> 32;
+        let fd = tm.k0(x) & 0xFFFFFFFF;
+        let hi = tm.k0(x) >> 32;
         let mut a = Vector::<u32>::new();
         let mut b = Vector::<u32>::new();
         let mut v = Vector::<u32>::new();
@@ -2523,9 +3098,9 @@ extend<const B: usize> Blaster<B> {
     }
 
     // `a + b`, `a * b` or `a / b` (`Terms::farith`) into `v`.
-    fn float_arith(self: &mut Self, tm: &Terms<B>, x: &Term<B>, v: &mut Vector<u32>) {
+    fn float_arith(self: &mut Self, tm: &Terms<B>, x: &Term, v: &mut Vector<u32>) {
         let w = x.w as u32;
-        let fd = x.k.limb(0) & 0xFFFFFFFF;
+        let fd = tm.k0(x) & 0xFFFFFFFF;
         let mut a = Vector::<u32>::new();
         let mut b = Vector::<u32>::new();
         let mut sp = Vector::<u32>::new();
@@ -2644,9 +3219,9 @@ extend<const B: usize> Blaster<B> {
     // `a`, `4 sig + 2` away from zero and `4 sig - 2` toward it (`4 sig - 1` below a normal power of two,
     // whose lower gap is half; 0 for a zero, whose sign they keep). A bound is one of them when `a` is
     // even, the ties' choice; else a tie of the sum rounds toward `a`. Infinities and NaN as `a + b`.
-    fn fmid(self: &mut Self, tm: &Terms<B>, x: &Term<B>, up: bool, v: &mut Vector<u32>) {
+    fn fmid(self: &mut Self, tm: &Terms<B>, x: &Term, up: bool, v: &mut Vector<u32>) {
         let w = x.w as u32;
-        let fd = x.k.limb(0) & 0xFFFFFFFF;
+        let fd = tm.k0(x) & 0xFFFFFFFF;
         let mut a = Vector::<u32>::new();
         let mut b = Vector::<u32>::new();
         self.get(tm, x.a, w, &mut a);
@@ -2733,9 +3308,9 @@ extend<const B: usize> Blaster<B> {
     // the difference of their exponents, by one doubling and subtraction per unit of d, exact, at `b`'s
     // exponent and with `a`'s sign. Where those steps would pass FREM_CELLS, the result is a value that
     // keeps what fmod keeps: below `|b|`, at most `|a|`, of `a`'s sign, not NaN.
-    fn frem(self: &mut Self, tm: &Terms<B>, x: &Term<B>, v: &mut Vector<u32>) {
+    fn frem(self: &mut Self, tm: &Terms<B>, x: &Term, v: &mut Vector<u32>) {
         let w = x.w as u32;
-        let fd = x.k.limb(0) & 0xFFFFFFFF;
+        let fd = tm.k0(x) & 0xFFFFFFFF;
         let (e, m, _fo) = Blaster::<B>::fmt(w, fd);
         let bias = (1i64 << (e - 1) as i64) - 1;
         let mut a = Vector::<u32>::new();
@@ -2976,10 +3551,10 @@ extend<const B: usize> Blaster<B> {
     // the next binade leaves less than the mask past it, so the mask gives that binade's first value, the
     // right result. Halves to even add one less than the half, and one more where the integral part is
     // odd.
-    fn frint(self: &mut Self, tm: &Terms<B>, x: &Term<B>, v: &mut Vector<u32>) {
+    fn frint(self: &mut Self, tm: &Terms<B>, x: &Term, v: &mut Vector<u32>) {
         let w = x.w as u32;
-        let fd = x.k.limb(0) & 0xFFFFFFFF;
-        let md = (x.k.limb(0) >> 32) as u16;
+        let fd = tm.k0(x) & 0xFFFFFFFF;
+        let md = (tm.k0(x) >> 32) as u16;
         let (e, m, _fo) = Blaster::<B>::fmt(w, fd);
         let fx = self.fx;
         let bias = (1i64 << (e - 1) as i64) - 1;
@@ -3081,9 +3656,9 @@ extend<const B: usize> Blaster<B> {
     }
 
     // `x * y + z` rounded once (`Terms::ffma`) into `v`.
-    fn ffma(self: &mut Self, tm: &Terms<B>, x: &Term<B>, v: &mut Vector<u32>) {
+    fn ffma(self: &mut Self, tm: &Terms<B>, x: &Term, v: &mut Vector<u32>) {
         let w = x.w as u32;
-        let fd = x.k.limb(0) & 0xFFFFFFFF;
+        let fd = tm.k0(x) & 0xFFFFFFFF;
         let (e, m, _fo) = Blaster::<B>::fmt(w, fd);
         let bias = (1i64 << (e - 1) as i64) - 1;
         let mut xa = Vector::<u32>::new();
@@ -3173,9 +3748,9 @@ extend<const B: usize> Blaster<B> {
 
     // `a as` integer type (w, sg) of float `a` (`Terms::fconv`, its format `k`): truncated toward zero,
     // saturated at the type's ends, NaN 0; its exact value into `r`.
-    fn float_to_int(self: &mut Self, tm: &Terms<B>, x: &Term<B>, r: &mut Vector<u32>) {
+    fn float_to_int(self: &mut Self, tm: &Terms<B>, x: &Term, r: &mut Vector<u32>) {
         let k = tm.at(x.a).w as u32;
-        let sfd = x.k.limb(0) & 0xFFFFFFFF;
+        let sfd = tm.k0(x) & 0xFFFFFFFF;
         self.fx = Blaster::<B>::fx_of(k, sfd);
         let fxw = self.fx;
         let (e, m, _fo) = Blaster::<B>::fmt(k, sfd);
@@ -3232,9 +3807,9 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The IEEE comparison `x` (T_FLT, T_FLE, T_FEQ) of two floats, as a literal.
-    fn float_cmp(self: &mut Self, tm: &Terms<B>, x: &Term<B>) u32 {
+    fn float_cmp(self: &mut Self, tm: &Terms<B>, x: &Term) u32 {
         let w = tm.at(x.a).w as u32;
-        let fd = x.k.limb(0) & 0xFFFFFFFF;
+        let fd = tm.k0(x) & 0xFFFFFFFF;
         self.fx = Blaster::<B>::fx_of(w, fd);
         let mut a = Vector::<u32>::new();
         let mut b = Vector::<u32>::new();
@@ -3293,9 +3868,9 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The facts of float operation `t` (`x`), built.
-    fn float_lemmas(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term<B>) {
+    fn float_lemmas(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term) {
         let w = x.w as u32;
-        let fd = x.k.limb(0) & 0xFFFFFFFF;
+        let fd = tm.k0(x) & 0xFFFFFFFF;
         let nc = self.nan_c;
         self.nan_of.insert(t, nc);
         let mut c = Vector::<u32>::new();
@@ -3522,7 +4097,7 @@ extend<const B: usize> Blaster<B> {
                 self.imply(&c, eq_h);
             }
         } else if x.op == T_FRINT {
-            let md = (x.k.limb(0) >> 32) as u16;
+            let md = (tm.k0(x) >> 32) as u16;
             let r0 = self.fcmp_bits(T_FLE, &zero, &r, w, fd);
             let r1 = self.fcmp_bits(T_FLE, &r, &zero, w, fd);
             c.clear_copy();
@@ -3549,7 +4124,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The facts of float operation `t` (`x`) against the earlier operations of its kind and format.
-    fn pair_lemmas(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term<B>) {
+    fn pair_lemmas(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term) {
         let mut seen: u32 = 0;
         let mut j = self.fterms.len();
         for _k in 0..self.fterms.len() {
@@ -3559,9 +4134,9 @@ extend<const B: usize> Blaster<B> {
             j -= 1;
             let u = self.fterms[j];
             let y = tm.at(u);
-            if y.op != x.op || !(y.k == x.k) || y.w != x.w || y.sg != x.sg || tm.at(y.a).w != tm.at(x.a).w || tm.at(y.a).sg != tm.at(
-                x.a,
-            ).sg {
+            if y.op != x.op || y.k_ix != x.k_ix && *tm.num_ref(&y) != *tm.num_ref(x) || y.w != x.w || y.sg != x.sg || tm.at(
+                y.a,
+            ).w != tm.at(x.a).w || tm.at(y.a).sg != tm.at(x.a).sg {
                 continue;
             }
             seen += 1;
@@ -3619,8 +4194,8 @@ extend<const B: usize> Blaster<B> {
         let sx = tm.at(sq_t);
         let mx = tm.at(mul_t);
         let w = sx.w as u32;
-        let fd = sx.k.limb(0) & 0xFFFFFFFF;
-        if mx.w as u32 != w || (mx.k.limb(0) & 0xFFFFFFFF) != fd || mx.a != mx.b {
+        let fd = tm.k0(&sx) & 0xFFFFFFFF;
+        if mx.w as u32 != w || (tm.k0(&mx) & 0xFFFFFFFF) != fd || mx.a != mx.b {
             return;
         }
         let (_e, m, _fo) = Blaster::<B>::fmt(w, fd);
@@ -3667,8 +4242,8 @@ extend<const B: usize> Blaster<B> {
         let ix = tm.at(itof_t);
         let fx = tm.at(ftoi_t);
         let fw = ix.w as u32;
-        let fd = ix.k.limb(0) & 0xFFFFFFFF;
-        if tm.at(fx.a).w as u32 != fw || (fx.k.limb(0) & 0xFFFFFFFF) != fd {
+        let fd = tm.k0(&ix) & 0xFFFFFFFF;
+        if tm.at(fx.a).w as u32 != fw || (tm.k0(&fx) & 0xFFFFFFFF) != fd {
             return;
         }
         let (e, m, fo) = Blaster::<B>::fmt(fw, fd);
@@ -3734,8 +4309,8 @@ extend<const B: usize> Blaster<B> {
         let ox = tm.at(op_t);
         let ix = tm.at(itof_t);
         let fw = ox.w as u32;
-        let fd = ox.k.limb(0) & 0xFFFFFFFF;
-        if ix.w as u32 != fw || (ix.k.limb(0) & 0xFFFFFFFF) != fd {
+        let fd = tm.k0(&ox) & 0xFFFFFFFF;
+        if ix.w as u32 != fw || (tm.k0(&ix) & 0xFFFFFFFF) != fd {
             return;
         }
         let (_e, m, fo) = Blaster::<B>::fmt(fw, fd);
@@ -3809,14 +4384,14 @@ extend<const B: usize> Blaster<B> {
     // - `sqrt(b)` vs `a * a` duality;
     // - `T_ITOF` vs `T_FTOI` exact-integer truncation;
     // - `T_FMUL`/`T_FADD` of exact `T_ITOF`s against `T_ITOF` of the integer product/sum.
-    fn cross_float_lemmas(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term<B>) {
+    fn cross_float_lemmas(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term) {
         // 1-ULP round-trip for `q = sqrt(b) * sqrt(b)` on finite positive normal `b`.
         if x.op == T_FMUL && x.a == x.b {
             let rx = tm.at(x.a);
             let w = x.w as u32;
-            let fd = x.k.limb(0) & 0xFFFFFFFF;
+            let fd = tm.k0(x) & 0xFFFFFFFF;
             let (_e, m, fo) = Blaster::<B>::fmt(w, fd);
-            if rx.op == T_FSQRT && rx.w as u32 == w && (rx.k.limb(0) & 0xFFFFFFFF) == fd && !fo && m >= 3 {
+            if rx.op == T_FSQRT && rx.w as u32 == w && (tm.k0(&rx) & 0xFFFFFFFF) == fd && !fo && m >= 3 {
                 self.fx = Blaster::<B>::fx_of(w, fd);
                 let b = self.fbits(tm, rx.a, w);
                 let q = self.fbits(tm, t, w);
@@ -3884,9 +4459,9 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The facts of two operations `t` (`x`) and `u` (`y`) of one kind and format.
-    fn pair(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term<B>, u: u32, y: &Term<B>) {
+    fn pair(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term, u: u32, y: &Term) {
         let w = x.w as u32;
-        let fd = x.k.limb(0) & 0xFFFFFFFF;
+        let fd = tm.k0(x) & 0xFFFFFFFF;
         let mut c = Vector::<u32>::new();
         if x.op == T_FTOI || x.op == T_ITOF {
             // `as` saturates and is monotone, NaN aside; an integer rounds monotonically.
@@ -3896,7 +4471,7 @@ extend<const B: usize> Blaster<B> {
                 (self.nat_of(tm, x.a).max(self.nat_of(tm, y.a)), true)
             };
             let sw = tm.at(x.a).w as u32;
-            let sfd = x.k.limb(0) & 0xFFFFFFFF;
+            let sfd = tm.k0(x) & 0xFFFFFFFF;
             let (ta, ua) = if fl {
                 let mut p = Vector::<u32>::new();
                 let mut q = Vector::<u32>::new();
@@ -3965,7 +4540,7 @@ extend<const B: usize> Blaster<B> {
             return;
         }
         let sw = tm.at(x.a).w as u32;
-        let sfd = pick(x.op == T_FCVT, x.k.limb(0) >> 32, fd);
+        let sfd = pick(x.op == T_FCVT, tm.k0(x) >> 32, fd);
         self.fx = Blaster::<B>::fx_of(w, fd).max(Blaster::<B>::fx_of(sw, sfd));
         let tr = self.fbits(tm, t, w);
         let ur = self.fbits(tm, u, w);
@@ -4086,26 +4661,21 @@ extend<const B: usize> Blaster<B> {
                     continue;
                 }
                 let (y, z) = (tm.at(x.a), tm.at(x.b));
-                let (v, k) = if y.op == T_INT && z.op != T_INT {
-                    (x.b, y.k)
+                let (v, kv) = if y.op == T_INT && z.op != T_INT {
+                    (x.b, tm.k0(&y))
                 } else if z.op == T_INT && y.op != T_INT {
-                    (x.a, z.k)
+                    (x.a, tm.k0(&z))
                 } else {
                     continue;
                 };
-                let mut cs = switch self.cands.get(&v) {
-                    Some(c) => c.clone(),
-                    None => Vector::<u64>::new(),
-                };
-                let kv = k.limb(0);
                 // A NaN bounds nothing: every order comparison with it is false.
                 let vw = tm.at(v).w;
                 if (vw == 32 || vw == 64) && host_nan(kv, vw) {
                     continue;
                 }
+                let cs = self.cands.entry(v).or_insert_with(|| Vector::<u64>::new());
                 if !cs.contains(&kv) && cs.len() < BOX_CANDS {
                     cs.push(kv);
-                    self.cands.insert(v, cs);
                 }
             }
         }
@@ -4124,15 +4694,11 @@ extend<const B: usize> Blaster<B> {
         let (sb, mg) = (fsign(w), fsign(w) - 1);
         let inf = pick(w == 32, 0x7F800000u64, 0x7FF0000000000000u64);
         if x.op == T_INT {
-            out.push(x.k.limb(0));
-            out.push(x.k.limb(0));
+            out.push(tm.k0(&x));
+            out.push(tm.k0(&x));
             return out;
         }
-        if (x.op == T_BXOR || x.op == T_BAND) && tm.at(x.b).op == T_INT && tm.at(x.b).k.limb(0) == pick(
-            x.op == T_BXOR,
-            sb,
-            mg,
-        ) {
+        if (x.op == T_BXOR || x.op == T_BAND) && tm.at(x.b).op == T_INT && tm.k0_at(x.b) == pick(x.op == T_BXOR, sb, mg) {
             let inner = self.bounds_of(tm, x.a, w);
             for j in 0..inner.len() / 2 {
                 let (lo, hi) = (inner[2 * j], inner[2 * j + 1]);
@@ -4202,9 +4768,9 @@ extend<const B: usize> Blaster<B> {
     // pair of their boxes whose corners the host computes without NaN, the clause that the operands in
     // their box put `t` in the corners' hull, and against each constant `t` is compared with that the
     // hull decides; the hull is one of `t`'s boxes.
-    fn box_lemmas(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term<B>, nc: u32) {
+    fn box_lemmas(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term, nc: u32) {
         let w = x.w;
-        let fd = x.k.limb(0) & 0xFFFFFFFF;
+        let fd = tm.k0(x) & 0xFFFFFFFF;
         let unary = x.op == T_FSQRT || x.op == T_FRINT || x.op == T_FCVT;
         let fma = x.op == T_FFMA;
         if !(x.op == T_FADD || x.op == T_FMUL || x.op == T_FDIV || x.op == T_FMID || unary || fma) || host_fw(w, fd) == 0 {
@@ -4217,7 +4783,7 @@ extend<const B: usize> Blaster<B> {
             (x.a, x.b, x.b)
         };
         let sw = tm.at(oa).w;
-        let sfd = pick(x.op == T_FCVT, x.k.limb(0) >> 32, fd);
+        let sfd = pick(x.op == T_FCVT, tm.k0(x) >> 32, fd);
         if host_fw(sw, sfd) == 0 {
             return;
         }
@@ -4431,10 +4997,10 @@ const fn host_inf(v: u64, w: u16) bool {
 }
 
 // The host's square root or rounding (`x.op`) of encoding `v` of width `w`; NONE64 for a NaN.
-const fn host_unary<const B: usize>(x: &Term<B>, v: u64) u64 {
+const fn host_unary(x: &Term, k0: u64, v: u64) u64 {
     let w = x.w;
     let f = pick(w == 32, f32::from_bits(v as u32), f64::from_bits(v));
-    let md = (x.k.limb(0) >> 32) as u16;
+    let md = (k0 >> 32) as u16;
     let r = if x.op == T_FSQRT {
         pick(w == 32, (f as f32).sqrt(), f.sqrt())
     } else if md == FR_ROUND {
@@ -4485,7 +5051,7 @@ const fn host_fma(a: u64, b: u64, c: u64, w: u16) u64 {
 // of the host's results at the corners (`a * b + c` is linear in each operand, and rounding keeps the
 // order); (NONE64, NONE64) where a NaN may lie inside (a corner's, an infinity against a zero factor or
 // another infinity, a divisor's zero).
-fn match_hull<const B: usize>(tm: &Terms<B>, x: &Term<B>, la: u64, ha: u64, lb: u64, hb: u64, lc: u64, hc: u64, sw: u16) (
+fn match_hull<const B: usize>(tm: &Terms<B>, x: &Term, la: u64, ha: u64, lb: u64, hb: u64, lc: u64, hc: u64, sw: u16) (
     u64,
     u64
 ) {
@@ -4497,12 +5063,12 @@ fn match_hull<const B: usize>(tm: &Terms<B>, x: &Term<B>, la: u64, ha: u64, lb: 
         if x.op == T_FSQRT && host_lt(la, 0, w) {
             return none;
         }
-        cs.push(host_unary(x, la));
-        cs.push(host_unary(x, ha));
+        cs.push(host_unary(x, tm.k0(x), la));
+        cs.push(host_unary(x, tm.k0(x), ha));
     } else if x.op == T_FCVT {
         for v in [la, ha] {
             cs.push(
-                switch fold_float(T_FCVT, w, false, x.k.limb(0), sw, u64_val::<B>(v), Num::<B>::zero()) {
+                switch fold_float(T_FCVT, w, false, tm.k0(x), sw, u64_val::<B>(v), Num::<B>::zero()) {
                     Some(r) => r.limb(0),
                     None => NONE64,
                 },
@@ -4525,8 +5091,8 @@ fn match_hull<const B: usize>(tm: &Terms<B>, x: &Term<B>, la: u64, ha: u64, lb: 
         }
         // A bound of `p + o` lies between the sums with `p` and with its neighbor on the bound's side.
         if x.op == T_FMID {
-            let up = x.k.limb(0) >> 32 != 0;
-            let fd = x.k.limb(0) & 0xFFFFFFFF;
+            let up = tm.k0(x) >> 32 != 0;
+            let fd = tm.k0(x) & 0xFFFFFFFF;
             for (p, q) in [(la, lb), (la, hb), (ha, lb), (ha, hb)] {
                 for v in [p, host_next(p, up, w)] {
                     cs.push(
@@ -4543,7 +5109,7 @@ fn match_hull<const B: usize>(tm: &Terms<B>, x: &Term<B>, la: u64, ha: u64, lb: 
                 break;
             }
             cs.push(
-                switch fold_float(x.op, w, false, x.k.limb(0), w, u64_val::<B>(p), u64_val::<B>(q)) {
+                switch fold_float(x.op, w, false, tm.k0(x), w, u64_val::<B>(p), u64_val::<B>(q)) {
                     Some(r) => r.limb(0),
                     None => NONE64,
                 },
