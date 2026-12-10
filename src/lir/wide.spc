@@ -539,11 +539,22 @@ extend Wide {
             self.at[i as usize] = first;
             return true;
         }
-        if op == O_TRUNC && ws && (wd || tb == self.rb) && fb == 2 * tb {
+        if op == O_TRUNC && ws && (wd || tb == self.rb) && (fb == 2 * tb || fb == 4 * tb) {
             self.parts_of(b, out, i, t.a);
+            let mut cur = Vector::<Value>::with_capacity(self.tmp.len());
+            cur.extend_copy(&self.tmp);
+            if fb == 4 * tb {
+                let mb = 2 * type_bytes(lane_type(t.ty), 8);
+                let mt = vec_type(int_type(mb), self.rb / mb);
+                let mut mid = Vector::<Value>::with_capacity(cur.len() / 2);
+                for k in 0..cur.len() / 2 {
+                    mid.push(self.unzip_pair(b, out, i, mt, cur[2 * k], cur[2 * k + 1]));
+                }
+                cur = mid;
+            }
             let pt = ast::pick(wd, self.part_type(t.ty), t.ty);
-            for k in 0..self.tmp.len() / 2 {
-                let p = self.unzip_pair(b, out, i, pt, self.tmp[2 * k], self.tmp[2 * k + 1]);
+            for k in 0..cur.len() / 2 {
+                let p = self.unzip_pair(b, out, i, pt, cur[2 * k], cur[2 * k + 1]);
                 if wd {
                     self.parts.push(p);
                 } else {
@@ -903,8 +914,37 @@ extend Wide {
         return true;
     }
 
-    // `and`, `or` or `xor` `t` (instruction `i`) of a split lane mask by its parts. Whether it did.
+    // `and`, `or`, `xor` or full-width `not` `t` (instruction `i`) of a split lane mask by its parts. Whether it did.
     fn mask_op(self: &mut Self, b: &Body, out: &mut Body, i: u32, t: Inst) bool {
+        if t.op == O_NOT {
+            if (t.a & VFLAG) != 0 {
+                return false;
+            }
+            let xa = self.ix(t.a);
+            let m = self.mask[xa];
+            if self.at[xa] == NONE || m == 0 {
+                return false;
+            }
+            let n = m >> 16;
+            let l = m & 0xFFFF;
+            // Splitting `~x` preserves every bit of `t.ty` iff the mask parts cover the whole type.
+            if n * l != type_bits(t.ty, 8) {
+                return false;
+            }
+            let pt = mask_int(l);
+            let low = rb::iconst(b, out, i, pt, (1u64 << l as u64) - 1);
+            let first = self.parts.len() as u32;
+            for j in 0..n {
+                let mut pv = rb::un_aux(b, out, i, O_NOT, pt, t.aux, self.parts[(self.at[xa] + j) as usize]);
+                if l < type_bits(pt, 8) {
+                    pv = rb::bin(b, out, i, O_AND, pt, pv, low);
+                }
+                self.parts.push(pv);
+            }
+            self.at[i as usize] = first;
+            self.mask[i as usize] = m;
+            return true;
+        }
         let mut m: u32 = 0;
         for v in [t.a, t.b] {
             if (v & VFLAG) == 0 && self.at[self.ix(v)] != NONE && self.mask[self.ix(v)] != 0 {
@@ -930,9 +970,9 @@ extend Wide {
     }
 
     // Reduction `t` (instruction `i`) of a split vector: its parts combined lane-wise as the halves of a
-    // tree (lower with upper, until one part), then that part reduced. A sum, product or bitwise reduction
-    // of integers, whose order does not matter, or a tree sum or product of floats, whose first levels
-    // these are. Whether it did.
+    // tree (lower with upper, until one part), then that part reduced. A sum, product, min, max or bitwise
+    // reduction of integers, whose order does not matter, or a tree sum or product of floats, whose first
+    // levels these are. Whether it did.
     fn reduce_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, t: Inst) bool {
         let code = (t.aux & VOP_CODE) as u32;
         if t.b != 1 || t.c != VNONE || code < core::OP_SIMD || code >= core::OP_CMP_LANES {
@@ -947,6 +987,7 @@ extend Wide {
         let tree = c == core::SIMD_REDUCE_ADD_TREE || c == core::SIMD_REDUCE_MUL_TREE;
         let add = c == core::SIMD_REDUCE_ADD || c == core::SIMD_REDUCE_ADD_ORD || c == core::SIMD_REDUCE_ADD_TREE;
         let mul = c == core::SIMD_REDUCE_MUL || c == core::SIMD_REDUCE_MUL_ORD || c == core::SIMD_REDUCE_MUL_TREE;
+        let minmax = c == core::SIMD_REDUCE_MIN || c == core::SIMD_REDUCE_MAX;
         let fl = is_float(lane_type(vt));
         let lop = if add {
             ast::pick(fl, O_FADD, O_ADD)
@@ -958,6 +999,8 @@ extend Wide {
             O_OR
         } else if c == core::SIMD_REDUCE_XOR {
             O_XOR
+        } else if minmax && !fl {
+            O_VOP
         } else {
             return false;
         };
@@ -968,10 +1011,16 @@ extend Wide {
         let pt = self.part_type(vt);
         let mut ops = Vector::<Value>::with_capacity(n as usize);
         self.operand_parts(b, out, i, v, n, &mut ops);
+        let mm_aux = (core::OP_SIMD + ast::pick(c == core::SIMD_REDUCE_MIN, core::SIMD_MIN, core::SIMD_MAX) as u32) as u16 | t.aux & VOP_SIGNED;
         let mut h = n / 2;
         while h != 0 {
             for j in 0..h as usize {
-                ops[j] = rb::bin(b, out, i, lop, pt, ops[j], ops[j + h as usize]);
+                ops[j] = if lop == O_VOP {
+                    let pair = out.pool_list([ops[j], ops[j + h as usize]]);
+                    rb::bin_aux(b, out, i, O_VOP, pt, mm_aux, pair, 2)
+                } else {
+                    rb::bin(b, out, i, lop, pt, ops[j], ops[j + h as usize])
+                };
             }
             h /= 2;
         }
@@ -991,7 +1040,7 @@ extend Wide {
                 t,
             ) || self.slide_parts(b, out, i, t);
         }
-        if (op == O_AND || op == O_OR || op == O_XOR) && is_int(t.ty) {
+        if (op == O_AND || op == O_OR || op == O_XOR || op == O_NOT) && is_int(t.ty) {
             return self.mask_op(b, out, i, t);
         }
         // A lane of a split vector: the lane of its part; an insert replaces the lane in its part alone.

@@ -9,12 +9,17 @@ referenced only through spans and optional origin `NodeId`s.
 ## CoreBody and Pools (`src/ir/core.spc`)
 
 `CoreBody` holds `owner: DefId`, `module: ModuleId`, `args`/`returns`, flags (`is_generic`,
-`has_reflect`, `has_lists`, `has_unchecked`, `has_zst_cond`, `has_uninit_decl`), `entry`, and
-flat pools: `locals`, `blocks`, `statements`, `places`, `projections`, `operands`, `rvalues`,
-`constants`, `oper_pool`, `dest_pool`, `switch_pool`, `targ_pool`, `user_moves` (bitset of
+`has_reflect`, `has_lists`, `has_unchecked`, `has_zst_cond`, `has_uninit_decl`), `entry`, a sealed
+`CoreArena` holding the 11 index-validated pools (`locals`, `blocks`, `statements`, `places`,
+`projections`, `operands`, `rvalues`, `constants`, `oper_pool`, `dest_pool`, `switch_pool`; bulk
+rewrites `unseal` into `CoreTables` and re-seal via `CoreArena::seal`, while `compact_from` uses
+zero-scan proved `seal_same` and `remap_types` remaps types in place with proved index preservation;
+read-only hot passes use zero-copy `block_ref`/`stmt_ref`/`rvalue_ref`), and auxiliary pools: `targ_pool`, `user_moves` (bitset of
 user-visible moves), `bytes`, `simd_aux`, `demands`, `contracts`, `ranges`, `quants`, and
 contract size counters (`contract_blocks`/`contract_stmts`/`contract_locals`, subtracted by the
 inliner's size gate). `CoreBody::clear` resets lengths while keeping capacities across bodies.
+Contract skipping and fact extraction live in `src/ir/contracts.spc` (outside `src/ir/core.spc` so
+`&CoreBody` helpers stay outside `CoreArena`'s invariant boundary).
 
 ### Contract and Spec Sites
 
@@ -23,11 +28,13 @@ inliner's size gate). `CoreBody::clear` resets lengths while keeping capacities 
   (`CT_OLD_RUN` under `-fcontract-checks`); `ghost let`/`ghost x = e` use `CT_GHOST` (`LK_GHOST`,
   no storage deaths); `forall`/`exists` record `QuantSite` in `quants` (prover reads as one
   formula; `-fcontract-checks` executes the loop).
-- `src/prove/prove.spc` checks kept bodies before `skip_contracts` empties chains to
-  `TM_UNREACHABLE` (unless `-fcontract-checks` or `-fno-prove` for `CT_PATTERN`; ghost sites are
-  always skipped). Proved `requires` on fully proved callees feed `CoreBody.entry_ranges` into
-  LIR; proved bounds checks become `CHECK_PROVER` proven twins. Spec functions and lemmas are
-  kept for the prover and never emitted.
+- `src/prove/prove.spc` checks kept bodies before `skip_contracts` (`src/ir/contracts.spc`) empties
+  chains to `TM_UNREACHABLE` (unless `-fcontract-checks` or `-fno-prove` for `CT_PATTERN`; ghost
+  sites are always skipped). Proved contracts and facts bridge into Core IR and LIR: `entry_ranges`,
+  `entry_rels`, `entry_nonnull`, `noalias_params`, cached struct-invariant `field_facts`,
+  `CHECK_PROVER` proven twins, `Rvalue.pflags` (`RVF_NUW`/`NSW`/`EXACT`/`RVF_F_*`),
+  `Terminator.proved` (`CP_BOUNDS`/`CP_NO_PANIC`/`CP_SW_COVERED`), `body_flags`, `ret_flags`, and
+  `float_params`. Spec functions and lemmas are kept for the prover and never emitted.
 
 ## Locals, Places, Operands, Constants
 
@@ -85,9 +92,11 @@ over an added entry block (failing calls record `TailMiss` with `TR_*` reasons):
   escape analysis plus interprocedural `CaptureStore` (`src/ir/capture.spc`), loop induction
   variable bounds, and on-demand integer interval/stride/bit solver. All internal tables are
   strictly bounded (exceeding a bound falls back to unknown / `BR_RESOURCE_LIMIT`).
-- **BCE (`src/ir/bce.spc`):** eliminates bounds checks and panic-only guards (`doomed_panic`),
-  folds proven checks, and widens consecutive root+offset guards into `IN_GROUP_FITS`
-  (`__sc_fits`) while preserving overflow/panic order.
+- **BCE (`src/ir/bce.spc`):** eliminates raw bounds checks and panic-only guards (`doomed_panic`),
+  folds proven checks, widens consecutive root+offset guards into `IN_GROUP_FITS` (`__sc_fits`)
+  while preserving overflow/panic order, and proves stdlib bounds-checked calls
+  (`Vector`/`Slice`/`str`/`Array` via per-worker cached `SBK_*` classification) to stamp
+  `CP_BOUNDS` for direct inline lowering in `lir::lower` and `cemit`.
 
 ## Borrowck Replay Tape (`TP_*`)
 

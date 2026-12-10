@@ -11,8 +11,8 @@ Inspect individual `.spc` files for pass-level details and constants.
 
 | File | Responsibility |
 |---|---|
-| `ir.spc` | Core LIR records (`Package`, `Body`, `Sym`, `BodySum`, `Cpu`), opcode table, block/memory/vector flags (`pkg_internal`, `rare_callee`), `zero_one`, builder API |
-| `lower.spc` | Core IR to LIR (`Lower::body`, `Lower::glue`), RPO lowering, `tidy`, `forward_slots`, vector lowering, TBAA tags, `-fblock-counts`, `SC_PROFILE_USE` odds, guarded devirtualization |
+| `ir.spc` | Core LIR records (`Package`, `Body`, `Sym`, `BodySum`, `Cpu`), opcode table and packed 256-byte `OP_FORMS`/`op_form`, block/memory/vector flags (`pkg_internal`, `rare_callee`), `zero_one`, builder API |
+| `lower.spc` | Core IR to LIR (`Lower::body`, `Lower::glue`), RPO lowering, `tidy`, `forward_slots`, vector lowering, TBAA tags, direct inline lowering of `CP_BOUNDS` stdlib calls (`lower_std_bounds_call`), zero-instruction `Body.field_ranges`/`field_rels` + `O_ASSUME`/nonnull/noalias/arith/float flags, `-fblock-counts`, `SC_PROFILE_USE` odds, guarded devirtualization |
 | `verify.spc` | Structural verifier (`Verifier::check`: dominance, block-param arity/types, slot bounds/alignment, TBAA tags, reducibility, `check_calls`) and stack-protector analysis (`protected`) |
 | `print.spc`, `parse.spc` | Round-trip LIR text printer and parser (print, parse, print is byte-identical) |
 | `eval.spc` | Byte-addressed LIR interpreter (`int_fold`, `int128_fold`, `float_op`, C heap/libm/crypto models); shared folding oracle with `opt.spc` |
@@ -20,15 +20,15 @@ Inspect individual `.spc` files for pass-level details and constants.
 | `opt.spc` | Single-body dominator-tree GVN, load/store forwarding, join-block load carrying, cold-diamond load PRE, private-slot/TBAA/`@owned` alias classes, range/order/bounds-check coalescing, constant division, if-conversion, jump threading, static cold-branch inference (`infer_cold_branches`, `FX_SLOW`), dead store/alloc elimination, `post_loop_cleanup`, `compute_summary`, `dead_args`, `internalize_and_prune` |
 | `inline.spc` | LIR inliner (replaces Core IR inliner in optimizing native builds), level budgets (`SHRINK`/`SIZE`/`SPEED`/`FAST`), capped `IL_SOLE` (sole-caller slot/generic/loop limits), lazy `mark_loops`, `slot_params`, dispatch-check stripping |
 | `promote.spc` | Scalar replacement, partitioned partial SROA, and mem2reg of private slots (`Promoter`), `<= 32 B` aggregate register promotion, slot copy merging |
-| `loops.spc` | Loop transforms: `final_values`, dead finite-loop elimination, full/partial unrolling (`exposed` triggers `post_loop_cleanup`), loop vectorization (`vectorize`, masked SVE/predicated tails, lane-count reductions), bounds-check versioning, unswitching, rotation, `pointer_ivs`, `down_counts`, `wide_ivs` |
+| `loops.spc` | Loop transforms: `final_values`, dead finite-loop elimination, countdown elision, DAG linearization, full/partial unrolling (`exposed` triggers `post_loop_cleanup`), loop vectorization (`vectorize`, early-exit vectorization, masked SVE/predicated tails, lane-count reductions), bounds-check versioning, unswitching, rotation, `pointer_ivs`, `down_counts`, `wide_ivs` |
 | `slp.spc` | Bottom-up SLP vectorizer (`Slp::plan`, `emit`) over consecutive stores, loads, insert chains, and reduction trees |
 | `pairs.spc` | 128-bit integer lowering to word pairs (`split_pairs`) with proof lemmas against `eval::int128_fold` |
 | `wide.spc` | Legalization splitting of vectors wider than `Cpu.vector` into register-wide parts (`split_wide`) |
-| `switches.spc` | Switch lowering and jump-table/decision-tree helpers |
+| `switches.spc` | Switch lowering: linear tables and sub-byte bitmaps (`<= 4`-bit entries) before `switch_lookup`, wider bitmaps (`<= 64`-bit) as fallback, jump-table and decision-tree helpers |
 | `ct.spc` | Constant-time taint verifier (`Check::violations`, error 558) and secret-mark stripping (`Check::strip`) |
 | `chash.spc` | 128-bit content hashing (`sym_ref`, `sym_hash`, `body_hash`, `data_hash`) for native keys and optimizer cache |
 | `hold.spc` | Per-TU cached held records (facts, `BodySum` summaries, `rare_callee`/`pm_calls`, inlinable optimized bodies via inline payload or `HELD_OC_BODY` reference into `.opt_cache/pack`, free data; `defs`/`add_defs` preserving `used`/`ext`/`pkg_internal`/`cold`/section at `-O0`) so replayed units match cold builds |
-| `ocache.spc` | Cross-build optimizer result cache (`.opt_cache/pack`, `index`, `VER = 7`: shared string pool, presence-bitmask `Body`/`Ent` wire format, string-pool GC compaction, read-only `View` for `hold.spc`), dependency tracking via `Reads` (including post-opt `BodySum`), verified by `SC_OPT_CACHE_VERIFY=1` |
+| `ocache.spc` | Cross-build optimizer result cache (`.opt_cache/pack`, `index`, `VER = 8`: shared string pool, presence-bitmask `Body`/`Ent` wire format, string-pool GC compaction, read-only `View` for `hold.spc`), dependency tracking via `Reads` (including post-opt `BodySum`), verified by `SC_OPT_CACHE_VERIFY=1` |
 
 Optimization reporting (`--opt-report[=PATH]` / `SC_OPT_REPORT`) collects vectorization, inlining,
 and bounds-check outcomes into `src/utils/opt_report.spc` (sorted JSONL, zero change to compiled bytes).

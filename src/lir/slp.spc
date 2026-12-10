@@ -50,14 +50,16 @@ const PK_SPLAT: u8 = 4; // one value in every lane
 const PK_GATHER: u8 = 5; // any values
 const PK_PERM: u8 = 6; // another pack's lanes in another order: lane `perm_lane(n, s, k)` (`perm_ok`)
 const PK_EXTR: u8 = 7; // lanes of vectors `a` and `b` (VNONE: one), each lane an extract (`extract_src`)
+const PK_ALTOP: u8 = 8; // mixed `add`/`sub` or `fadd`/`fsub` lanes in one block (`neg_lanes` + `add`/`fadd`)
 
 struct Pack {
     pub(package) kind: u8,
     pub(package) ty: u8, // the lanes' type
     pub(package) n: u32, // the lane count
     pub(package) lane: u32, // its lanes: `lv[lane .. lane + n]`
-    pub(package) a: u32, // PK_OP: the operand packs (`b` NONE for a unary operation); PK_PERM: its source, `s`
+    pub(package) a: u32, // PK_OP/PK_ALTOP: operand packs (`b`/`c` NONE when unused); PK_PERM: source, `s`
     pub(package) b: u32,
+    pub(package) c: u32,
     pub(package) blk: u32, // PK_GATHER, PK_PERM: the block it runs in, right before instruction `at` (NONE: at its end)
     pub(package) at: u32,
     pub(package) vec: Value, // its vector once made (VNONE: not yet)
@@ -83,8 +85,10 @@ pub(package) struct Slp {
     lv: Vector<Value>,
     // The lanes `build` takes, a stack: each call's from its `at` on.
     tmp: Vector<Value>,
+    tsign: Vector<bool>, // `red_seeds`: parallel to `tmp`, whether term is subtracted
     opened: Vector<bool>, // `red_seeds`: per instruction of the block, an add another add opens
     open: Vector<Value>, // `red_seeds`: the terms still to open
+    osign: Vector<bool>, // `red_seeds`: parallel to `open`, whether subtree is negated
     iown: Vector<u32>, // per instruction, its PK_OP or PK_LOAD pack (NONE: none)
     pown: Vector<u32>, // per block parameter, its PK_PARAM pack (NONE: none)
     iblk: Vector<u32>, // per instruction, its block
@@ -110,8 +114,10 @@ pub(package) struct Slp {
     bvs: Vector<(u32, u32)>, // per insert seed: its last insert, the pack of its lanes
     ins_a: Vector<u32>, // per instruction, the inserts that take it as their vector
     rpk: Vector<u32>, // the packs of the sum seeds' terms, `n` terms each
+    rpneg: Vector<u64>, // parallel to `rpk`: bitmask of lanes to negate before combining
     rrest: Vector<(u32, u32)>, // per sum seed: its first term in `rterm` past its packs, their count
     rterm: Vector<Value>,
+    rtneg: Vector<bool>, // parallel to `rterm`: whether remainder term is subtracted
     uses: Vector<u32>, // per instruction, its uses, edge arguments too
     inuse: Vector<u32>, // per instruction, its uses by the packs' lanes, the seeds' stores and sums
     kept: Vector<bool>, // `pays`: per instruction, whether its scalar stays for a use outside the packs
@@ -164,7 +170,9 @@ extend Slp {
         self.bvs.truncate(0);
         self.rrest.truncate(0);
         self.rterm.truncate(0);
+        self.rtneg.truncate(0);
         self.rpk.truncate(0);
+        self.rpneg.truncate(0);
         let ni = b.insts.len();
         let np = b.params.len();
         let nb = b.blocks.len();
@@ -258,8 +266,11 @@ extend Slp {
         for p in 0..self.packs.len() {
             let pk = self.packs[p];
             let l0 = self.lv[pk.lane as usize];
-            if pk.kind == PK_OP || pk.kind == PK_LOAD {
+            if pk.kind == PK_OP || pk.kind == PK_ALTOP || pk.kind == PK_LOAD {
                 gain += (pk.real - 1) as u64 * w[self.iblk[pk.tpl as usize] as usize];
+                if pk.kind == PK_ALTOP {
+                    cost += ast::pick(is_int(pk.ty), 2u64, 1u64) * w[self.iblk[pk.tpl as usize] as usize];
+                }
             } else if pk.kind == PK_SPLAT || pk.kind == PK_GATHER {
                 // Splats of one value are one (the optimizer numbers them).
                 let mut again = false;
@@ -346,26 +357,33 @@ extend Slp {
             let q0 = p0 - b.blocks[self.pblk[p0 as usize] as usize].param_start;
             b.pool[(e + 2 + q0) as usize] = v;
         }
-        // A sum's root: the reduction of the sum of its terms' vectors.
+        // A sum's root: the reduction of the sum of its terms' vectors (negating subtracted lanes).
         for x in 0..self.reds.len() {
             let (r, p0, np) = self.reds[x];
             let t = b.insts[r as usize];
+            let base_op = red_base_op(t.op);
+            let sub_op = ast::pick(base_op == O_FADD, O_FSUB, O_SUB);
             let k = self.iblk[r as usize];
-            let mut v = self.term(b, self.rpk[p0 as usize], k, r);
+            let pk0 = self.rpk[p0 as usize];
+            let mut v = self.term(b, pk0, k, r);
+            v = self.neg_lanes(b, v, t.ty, self.packs[pk0 as usize].n, self.rpneg[p0 as usize], k, r);
             for q in 1..np {
-                let w = self.term(b, self.rpk[(p0 + q) as usize], k, r);
-                v = self.make(b, Inst { op: t.op, ty: b.type_of(v), aux: 0, a: v, b: w, c: VNONE }, k, r, true);
+                let pkq = self.rpk[(p0 + q) as usize];
+                let mut w = self.term(b, pkq, k, r);
+                w = self.neg_lanes(b, w, t.ty, self.packs[pkq as usize].n, self.rpneg[(p0 + q) as usize], k, r);
+                v = self.make(b, Inst { op: base_op, ty: b.type_of(v), aux: 0, a: v, b: w, c: VNONE }, k, r, true);
             }
             let one = [v];
             let at = b.pool_list(one[0..1]);
-            let code = (core::OP_SIMD + core::SIMD_REDUCE_ADD as u32) as u16;
+            let code = red_simd_code(base_op);
             let mut red = self.make(b, Inst { op: O_VOP, ty: t.ty, aux: code, a: at, b: 1, c: VNONE }, k, r, true);
-            // The terms past the packs, added to the reduction in order.
+            // The terms past the packs, added or subtracted in order.
             let (r0, nr) = self.rrest[x];
             for q in r0..r0 + nr {
+                let rop = ast::pick(self.rtneg[q as usize], sub_op, base_op);
                 red = self.make(
                     b,
-                    Inst { op: t.op, ty: t.ty, aux: 0, a: red, b: self.rterm[q as usize], c: VNONE },
+                    Inst { op: rop, ty: t.ty, aux: 0, a: red, b: self.rterm[q as usize], c: VNONE },
                     k,
                     r,
                     true,
@@ -426,11 +444,29 @@ extend Slp {
     // the widest pack's lane count of them) pack.
     fn red_seeds(self: &mut Self, b: &Body, k: u32) {
         let bk = b.blocks[k as usize];
-        // The adds another add of the block opens (`inner`): no root.
+        if bk.len < 4 {
+            return;
+        }
+        // Quick scan: skip blocks with no reduction candidate (either an inner chain or a same-op pair)
+        // before touching `self.opened` or scanning the block again.
+        let mut any_cand = false;
+        for i in bk.start..bk.start + bk.len - 1 {
+            let t = b.insts[i as usize];
+            if red_op_ok(t.op, t.ty, self.ptr, self.assoc, b.ct) {
+                if self.inner(b, t.a, k, t) || self.inner(b, t.b, k, t) || (t.a & (VPARAM | VFLAG)) == 0 && (t.b & (VPARAM | VFLAG)) == 0 && t.a != VNONE && t.b != VNONE && b.insts[t.a as usize].op == b.insts[t.b as usize].op {
+                    any_cand = true;
+                    break;
+                }
+            }
+        }
+        if !any_cand {
+            return;
+        }
+        // The reductions another reduction of the block opens (`inner`): no root.
         fill(&mut self.opened, bk.len as usize, false);
         for i in bk.start..bk.start + bk.len - 1 {
             let t = b.insts[i as usize];
-            if t.op == O_ADD || t.op == O_FADD {
+            if red_op_ok(t.op, t.ty, self.ptr, self.assoc, b.ct) {
                 for o in [t.a, t.b] {
                     if self.inner(b, o, k, t) {
                         self.opened[(o - bk.start) as usize] = true;
@@ -440,35 +476,49 @@ extend Slp {
         }
         for i in bk.start..bk.start + bk.len - 1 {
             let t = b.insts[i as usize];
-            let fl = t.op == O_FADD && self.assoc;
-            if t.op != O_ADD && !fl || self.iown[i as usize] != NONE || self.opened[(i - bk.start) as usize] {
+            if !red_op_ok(t.op, t.ty, self.ptr, self.assoc, b.ct) || self.iown[i as usize] != NONE || self.opened[(i - bk.start) as usize] {
                 continue;
             }
             let n = self.lane_count(t.ty);
             if n == 0 {
                 continue;
             }
-            // The terms, left to right: a stack of the values still to open.
+            // A standalone op with neither child in the reduction tree has only 2 terms; it can only
+            // build a non-gather pack when both operands are same-opcode instructions.
+            if !self.inner(b, t.a, k, t) && !self.inner(b, t.b, k, t) {
+                if (t.a & (VPARAM | VFLAG)) != 0 || (t.b & (VPARAM | VFLAG)) != 0 || t.a == VNONE || t.b == VNONE || b.insts[t.a as usize].op != b.insts[t.b as usize].op {
+                    continue;
+                }
+            }
+            // The terms, left to right: a stack of `(value, negated)` still to open.
             let at = self.tmp.len();
+            self.tsign.truncate(at);
             self.open.truncate(0);
+            self.osign.truncate(0);
             self.open.push(i);
-            // Each step opens one add of the block or takes one term: at most 2 * len + 1 steps.
+            self.osign.push(false);
+            // Each step opens one inner op of the block or takes one term: at most 2 * len + 1 steps.
             let mut steps: u32 = 0;
             while self.open.len() != 0 && steps <= 2 * bk.len + 1 {
                 steps += 1;
                 let v = self.open.pop().unwrap();
+                let neg = self.osign.pop().unwrap();
                 if v == i || self.inner(b, v, k, t) {
-                    // Its right term after its left.
+                    // Its right term after its left; `sub`/`fsub` flips the right operand's sign.
                     let x = b.insts[v as usize];
+                    let flip = x.op == O_SUB || x.op == O_FSUB;
                     self.open.push(x.b);
+                    self.osign.push(neg != flip);
                     self.open.push(x.a);
+                    self.osign.push(neg);
                 } else {
                     self.tmp.push(v);
+                    self.tsign.push(neg);
                 }
             }
             let got = (self.tmp.len() - at) as u32;
             let size = type_bytes(t.ty, self.ptr);
-            // One pack of the terms, or a pack of each `n` of them, the rest (`rest`) added to the reduction.
+            // One pack of the terms, or a pack of each `n` of them, the rest (`rest`) combined with the reduction.
             let one = got <= n && fit(got, n, size) == got;
             let np = if one {
                 1u32
@@ -488,20 +538,34 @@ extend Slp {
                 let r0 = self.rpk.len() as u32;
                 let mut keep = true;
                 let per = (got - rest) / np;
+                let mut neg_cost: i64 = 0;
                 for q in 0..np {
                     let vp = self.build(b, at as u32 + q * per, per, t.ty, k, i, 0);
                     keep = keep && vp != NONE && self.packs[vp as usize].kind != PK_SPLAT && self.packs[vp as usize].kind != PK_GATHER;
                     if !keep {
                         break;
                     }
+                    let mut nmask: u64 = 0;
+                    for j in 0..per {
+                        if self.tsign[at + (q * per + j) as usize] {
+                            nmask |= 1u64 << j as u64;
+                        }
+                    }
+                    let all = (1u64 << per as u64) - 1;
+                    if nmask == all {
+                        neg_cost += 1;
+                    } else if nmask != 0 {
+                        neg_cost += ast::pick(is_int(t.ty), 2i64, 1i64);
+                    }
                     self.rpk.push(vp);
+                    self.rpneg.push(nmask);
                 }
                 for p in np0..self.packs.len() {
                     keep = keep && (self.packs[p].kind != PK_GATHER || self.consts(b, self.packs[p]));
                 }
-                // The adds that the vector adds and the reduction replace.
+                // The ops that the vector ops and the reduction replace, less any lane-negation cost.
                 let w = self.wgt[k as usize] as i64;
-                let saved = (got - np - rest) as i64 * w - self.red_step as i64 * per.trailing_zeros() as i64 * w;
+                let saved = (got - np - rest) as i64 * w - self.red_step as i64 * per.trailing_zeros() as i64 * w - neg_cost * w;
                 for x in at..at + (got - rest) as usize {
                     self.use_lane(self.tmp[x], 1);
                 }
@@ -511,16 +575,19 @@ extend Slp {
                     self.rrest.push((self.rterm.len() as u32, rest));
                     for x in at + (got - rest) as usize..at + got as usize {
                         self.rterm.push(self.tmp[x]);
+                        self.rtneg.push(self.tsign[x]);
                     }
                 } else {
                     for x in at..at + (got - rest) as usize {
                         self.use_lane(self.tmp[x], -1);
                     }
                     self.rpk.truncate(r0 as usize);
+                    self.rpneg.truncate(r0 as usize);
                     self.drop_packs(b, np0, nl0, ne0);
                 }
             }
             self.tmp.truncate(at);
+            self.tsign.truncate(at);
         }
     }
 
@@ -532,10 +599,10 @@ extend Slp {
         }
         for p in np0..self.packs.len() {
             let pk = self.packs[p];
-            if pk.kind == PK_OP {
+            if pk.kind == PK_OP || pk.kind == PK_ALTOP {
                 self.use_operands(b, p as u32, -1);
             }
-            if pk.kind != PK_OP && pk.kind != PK_LOAD && pk.kind != PK_PARAM {
+            if pk.kind != PK_OP && pk.kind != PK_ALTOP && pk.kind != PK_LOAD && pk.kind != PK_PARAM {
                 continue;
             }
             for q in 0..pk.n {
@@ -562,7 +629,7 @@ extend Slp {
             return false;
         }
         let x = b.insts[v as usize];
-        return x.op == r.op && x.ty == r.ty && self.uses[v as usize] == 1;
+        return red_base_op(x.op) == red_base_op(r.op) && x.ty == r.ty && self.uses[v as usize] == 1;
     }
 
     // The parameters of block `k` whose arguments on an edge into it are loads from consecutive
@@ -913,12 +980,120 @@ extend Slp {
         }
         self.use_operands(b, p, 1);
         // The operands' packs, for the vector instruction right before the last lane: an identity lane's
-        // operands are its value and 0 (VNONE, `lane_bits`).
+        // operands are its value and 0 (VNONE, `lane_bits`); a commutative binary op aligns its operands
+        // across lanes (`slp_comm_swap_int`) so splats, consecutive loads, constants and existing packs land
+        // in the same operand slot.
+        let top_op = b.insts[tpl as usize].op;
+        if kind == PK_ALTOP {
+            for q in 0..n {
+                self.tmp.push(b.insts[self.tmp[(at + q) as usize] as usize].a);
+            }
+            let pa = self.build(b, top as u32, n, ty, self.iblk[last as usize], last, depth + 1);
+            self.tmp.truncate(top);
+            self.packs.index_mut(p as usize).a = pa;
+            for q in 0..n {
+                self.tmp.push(b.insts[self.tmp[(at + q) as usize] as usize].b);
+            }
+            let pb = self.build(b, top as u32, n, ty, self.iblk[last as usize], last, depth + 1);
+            self.tmp.truncate(top);
+            self.packs.index_mut(p as usize).b = pb;
+            return p;
+        }
+        if top_op == O_SELECT {
+            for q in 0..n {
+                self.tmp.push(b.insts[self.tmp[(at + q) as usize] as usize].b);
+            }
+            let pa = self.build(b, top as u32, n, ty, self.iblk[last as usize], last, depth + 1);
+            self.tmp.truncate(top);
+            self.packs.index_mut(p as usize).a = pa;
+            for q in 0..n {
+                self.tmp.push(b.insts[self.tmp[(at + q) as usize] as usize].c);
+            }
+            let pb = self.build(b, top as u32, n, ty, self.iblk[last as usize], last, depth + 1);
+            self.tmp.truncate(top);
+            self.packs.index_mut(p as usize).b = pb;
+            return p;
+        }
+        if top_op == O_FMA {
+            for q in 0..n {
+                self.tmp.push(b.insts[self.tmp[(at + q) as usize] as usize].a);
+            }
+            let pa = self.build(b, top as u32, n, ty, self.iblk[last as usize], last, depth + 1);
+            self.tmp.truncate(top);
+            self.packs.index_mut(p as usize).a = pa;
+            for q in 0..n {
+                self.tmp.push(b.insts[self.tmp[(at + q) as usize] as usize].b);
+            }
+            let pb = self.build(b, top as u32, n, ty, self.iblk[last as usize], last, depth + 1);
+            self.tmp.truncate(top);
+            self.packs.index_mut(p as usize).b = pb;
+            for q in 0..n {
+                self.tmp.push(b.insts[self.tmp[(at + q) as usize] as usize].c);
+            }
+            let pc = self.build(b, top as u32, n, ty, self.iblk[last as usize], last, depth + 1);
+            self.tmp.truncate(top);
+            self.packs.index_mut(p as usize).c = pc;
+            return p;
+        }
+        if top_op == O_BITCAST {
+            let src_ty = b.type_of(b.insts[tpl as usize].a);
+            for q in 0..n {
+                self.tmp.push(b.insts[self.tmp[(at + q) as usize] as usize].a);
+            }
+            let pa = self.build(b, top as u32, n, src_ty, self.iblk[last as usize], last, depth + 1);
+            self.tmp.truncate(top);
+            self.packs.index_mut(p as usize).a = pa;
+            return p;
+        }
+        let mut swaps: u64 = 0;
+        if !unary(top_op) && slp_comm_op(top_op, self.assoc) && n <= 64 {
+            let size = type_bytes(ty, self.ptr) as i64;
+            let mut q0 = n;
+            let mut a0 = VNONE;
+            let mut b0 = VNONE;
+            for q in 0..n {
+                if (ids >> q as u64 & 1) == 0 {
+                    let t = b.insts[self.tmp[(at + q) as usize] as usize];
+                    q0 = q;
+                    a0 = t.a;
+                    b0 = t.b;
+                    // With identity lanes (whose second operand is constant 0), put a constant in slot b.
+                    if ids != 0 && lane_bits(b, a0).is_some() && lane_bits(b, b0).is_none() {
+                        swaps |= 1u64 << q as u64;
+                        a0 = t.b;
+                        b0 = t.a;
+                    }
+                    break;
+                }
+            }
+            for q in q0 + 1..n {
+                if (ids >> q as u64 & 1) != 0 {
+                    continue;
+                }
+                let t = b.insts[self.tmp[(at + q) as usize] as usize];
+                let dq = (q - q0) as i64;
+                let keep_sc = self.lane_match(b, a0, t.a, dq, size, ty) + self.lane_match(b, b0, t.b, dq, size, ty) + ast::pick(
+                    ids != 0 && lane_bits(b, t.b).is_some(),
+                    4u32,
+                    0,
+                );
+                let swap_sc = self.lane_match(b, a0, t.b, dq, size, ty) + self.lane_match(b, b0, t.a, dq, size, ty) + ast::pick(
+                    ids != 0 && lane_bits(b, t.a).is_some(),
+                    4u32,
+                    0,
+                );
+                if swap_sc > keep_sc {
+                    swaps |= 1u64 << q as u64;
+                }
+            }
+        }
         for q in 0..n {
             let v = self.tmp[(at + q) as usize];
             self.tmp.push(
                 if (ids >> q as u64 & 1) != 0 {
                     v
+                } else if (swaps >> q as u64 & 1) != 0 {
+                    b.insts[v as usize].b
                 } else {
                     b.insts[v as usize].a
                 },
@@ -927,12 +1102,14 @@ extend Slp {
         let pa = self.build(b, top as u32, n, ty, self.iblk[last as usize], last, depth + 1);
         self.tmp.truncate(top);
         self.packs.index_mut(p as usize).a = pa;
-        if !unary(b.insts[tpl as usize].op) {
+        if !unary(top_op) {
             for q in 0..n {
                 let v = self.tmp[(at + q) as usize];
                 self.tmp.push(
                     if (ids >> q as u64 & 1) != 0 {
                         VNONE
+                    } else if (swaps >> q as u64 & 1) != 0 {
+                        b.insts[v as usize].a
                     } else {
                         b.insts[v as usize].b
                     },
@@ -996,6 +1173,7 @@ extend Slp {
                 lane: lane,
                 a: NONE,
                 b: NONE,
+                c: NONE,
                 blk: blk,
                 at: uat,
                 vec: VNONE,
@@ -1102,14 +1280,28 @@ extend Slp {
             hi = hi.max(v);
         }
         let t0 = b.insts[l0 as usize];
+        let mut same_op = true;
+        let mut alt_int = is_int(ty) && (t0.op == O_ADD || t0.op == O_SUB);
+        let mut alt_flt = is_float(ty) && (t0.op == O_FADD || t0.op == O_FSUB);
         for q in 0..n {
             let v = self.tmp[(at + q) as usize];
             let t = b.insts[v as usize];
             // A load's alignment may differ: the vector takes the first lane's.
             let flags = ast::pick(t0.op == O_LOAD, 0xFFF0u16, 0xFFFFu16);
-            if t.op != t0.op || t.ty != ty || (t.aux & flags) != (t0.aux & flags) || self.iblk[v as usize] != self.iblk[l0 as usize] {
+            if t.ty != ty || (t.aux & flags) != (t0.aux & flags) || self.iblk[v as usize] != self.iblk[l0 as usize] {
                 return 0;
             }
+            if t.op != t0.op {
+                same_op = false;
+            }
+            alt_int = alt_int && (t.op == O_ADD || t.op == O_SUB);
+            alt_flt = alt_flt && (t.op == O_FADD || t.op == O_FSUB);
+        }
+        if !same_op {
+            if alt_int || alt_flt {
+                return PK_ALTOP;
+            }
+            return 0;
         }
         if t0.op == O_LOAD {
             if (t0.aux & MEM_VOLATILE) != 0 || hi - lo > SPAN_MAX {
@@ -1137,13 +1329,90 @@ extend Slp {
             return PK_LOAD;
         }
         let op = t0.op;
+        if op == O_SELECT {
+            if b.ct || !(is_int(ty) || is_float(ty)) || self.owner(t0.a) != NONE {
+                return 0;
+            }
+            for q in 1..n {
+                if b.insts[self.tmp[(at + q) as usize] as usize].a != t0.a {
+                    return 0;
+                }
+            }
+            return PK_OP;
+        }
+        if is_int(ty) && (op == O_SHL || op == O_LSHR || op == O_ASHR && ty == T_I32) {
+            let k0 = const_bits(b, t0.b);
+            if k0.is_none() || k0.unwrap() >= type_bits(ty, self.ptr) as u64 {
+                return 0;
+            }
+            for q in 1..n {
+                let kq = const_bits(b, b.insts[self.tmp[(at + q) as usize] as usize].b);
+                if kq.is_none() || kq.unwrap() != k0.unwrap() {
+                    return 0;
+                }
+            }
+            return PK_OP;
+        }
+        if op == O_BITCAST {
+            let st = b.type_of(t0.a);
+            if !(st == T_I32 || st == T_F32 || st == T_I64 || st == T_F64) || type_bytes(st, self.ptr) != type_bytes(
+                ty,
+                self.ptr,
+            ) {
+                return 0;
+            }
+            for q in 1..n {
+                if b.type_of(b.insts[self.tmp[(at + q) as usize] as usize].a) != st {
+                    return 0;
+                }
+            }
+            return PK_OP;
+        }
         let int_op = op == O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR || op == O_NEG || op == O_NOT || op == O_MUL && type_bytes(
             ty,
             self.ptr,
         ) < 8;
-        let float_op = op >= O_FADD && op <= O_FNEG || op == O_FSQRT;
+        let float_op = op >= O_FADD && op <= O_FNEG || op == O_FSQRT || op == O_FMA;
         // A secret mark on each lane: one on the vector (the constant-time check derives the same secrets).
         return ast::pick(is_int(ty) && int_op || is_float(ty) && float_op || op == O_SECRET, PK_OP, 0u8);
+    }
+
+    // Score how well operand `x` at lane offset `dq` aligns with anchor operand `a` for commutative
+    // operand reordering (`build`).
+    const fn lane_match(self: &Self, b: &Body, a: Value, x: Value, dq: i64, size: i64, ty: u8) u32 {
+        if x == a {
+            return 8;
+        }
+        if plain_load(b, a, ty) && plain_load(b, x, ty) {
+            let (r0, o0) = address(b, b.insts[a as usize]);
+            let (rx, ox) = address(b, b.insts[x as usize]);
+            if rx == r0 && ox == o0 + dq * size {
+                return 10;
+            }
+            if rx == r0 {
+                return 3;
+            }
+        }
+        let oa = self.owner(a);
+        if oa != NONE && self.owner(x) == oa {
+            return 6;
+        }
+        if lane_bits(b, a).is_some() && lane_bits(b, x).is_some() {
+            return 4;
+        }
+        let ia = a != VNONE && (a & (VPARAM | VFLAG)) == 0;
+        let ix = x != VNONE && (x & (VPARAM | VFLAG)) == 0;
+        if ia && ix && self.iblk[a as usize] == self.iblk[x as usize] && b.insts[a as usize].op == b.insts[x as usize].op && b.insts[a as usize].op != O_LOAD {
+            return 2;
+        }
+        if a != VNONE && x != VNONE && (a & VPARAM) != 0 && (x & VPARAM) != 0 && (a & VFLAG) == 0 && (x & VFLAG) == 0 {
+            let pa = a & ~VPARAM;
+            let px = x & ~VPARAM;
+            if self.pblk[pa as usize] != 0 && self.pblk[pa as usize] == self.pblk[px as usize] {
+                return 2;
+            }
+        }
+        return 0;
     }
 
     // The lanes of `tmp[at .. at + n]` of type `ty` that are each the operation of itself and 0 (a bit
@@ -1168,7 +1437,7 @@ extend Slp {
             } else {
                 Inst { op: O_ICONST, ty: T_NONE, aux: 0, a: 0, b: 0, c: VNONE }
             };
-            let op = t.op == O_ADD || t.op == O_OR || t.op == O_XOR;
+            let op = t.op == O_ADD || t.op == O_SUB || t.op == O_OR || t.op == O_XOR;
             if op && t.ty == ty && self.iown[v as usize] == NONE && (op0 == 0 || t.op == op0 && t.aux == aux0 && self.iblk[v as usize] == k) {
                 for r in 0..q {
                     if self.tmp[(at + r) as usize] == v {
@@ -1235,9 +1504,18 @@ extend Slp {
                 self.use_lane(v, d);
             } else {
                 let t = b.insts[v as usize];
-                self.use_lane(t.a, d);
-                if !unary(t.op) {
+                if t.op == O_SELECT {
                     self.use_lane(t.b, d);
+                    self.use_lane(t.c, d);
+                } else if t.op == O_FMA {
+                    self.use_lane(t.a, d);
+                    self.use_lane(t.b, d);
+                    self.use_lane(t.c, d);
+                } else {
+                    self.use_lane(t.a, d);
+                    if !unary(t.op) {
+                        self.use_lane(t.b, d);
+                    }
                 }
             }
         }
@@ -1256,7 +1534,7 @@ extend Slp {
         let mut gain = saved;
         for p in np0..np1 {
             let pk = self.packs[p];
-            if pk.kind == PK_OP || pk.kind == PK_LOAD {
+            if pk.kind == PK_OP || pk.kind == PK_ALTOP || pk.kind == PK_LOAD {
                 let mut real: i64 = 0;
                 for q in 0..pk.n {
                     let v = self.lv[(pk.lane + q) as usize];
@@ -1268,13 +1546,23 @@ extend Slp {
                     }
                     if !self.kept[v as usize] {
                         real += 1;
-                    } else if pk.kind == PK_OP {
+                    } else if pk.kind == PK_OP || pk.kind == PK_ALTOP {
                         let t = b.insts[v as usize];
-                        self.keep(t.a);
-                        self.keep(t.b);
+                        if t.op == O_SELECT {
+                            self.keep(t.b);
+                            self.keep(t.c);
+                        } else if t.op == O_FMA {
+                            self.keep(t.a);
+                            self.keep(t.b);
+                            self.keep(t.c);
+                        } else {
+                            self.keep(t.a);
+                            self.keep(t.b);
+                        }
                     }
                 }
-                gain += (real - 1) * self.wgt[self.iblk[pk.tpl as usize] as usize] as i64;
+                let extra = ast::pick(pk.kind == PK_ALTOP, ast::pick(is_int(pk.ty), 2i64, 1i64), 0i64);
+                gain += (real - 1 - extra) * self.wgt[self.iblk[pk.tpl as usize] as usize] as i64;
             } else if pk.kind == PK_GATHER && !self.consts(b, pk) {
                 gain -= (pk.n as i64 + 1 + GATHER_COST as i64) * self.wgt[pk.blk as usize] as i64;
             } else if pk.kind == PK_PERM {
@@ -1286,7 +1574,7 @@ extend Slp {
         // `kept` back to false: the lanes and their operands.
         for p in np0..np1 {
             let pk = self.packs[p];
-            if pk.kind != PK_OP && pk.kind != PK_LOAD {
+            if pk.kind != PK_OP && pk.kind != PK_ALTOP && pk.kind != PK_LOAD {
                 continue;
             }
             for q in 0..pk.n {
@@ -1295,10 +1583,19 @@ extend Slp {
                     continue;
                 }
                 self.kept[v as usize] = false;
-                if pk.kind == PK_OP {
+                if pk.kind == PK_OP || pk.kind == PK_ALTOP {
                     let t = b.insts[v as usize];
-                    self.unkeep(t.a);
-                    self.unkeep(t.b);
+                    if t.op == O_SELECT {
+                        self.unkeep(t.b);
+                        self.unkeep(t.c);
+                    } else if t.op == O_FMA {
+                        self.unkeep(t.a);
+                        self.unkeep(t.b);
+                        self.unkeep(t.c);
+                    } else {
+                        self.unkeep(t.a);
+                        self.unkeep(t.b);
+                    }
                 }
             }
         }
@@ -1550,12 +1847,17 @@ extend Slp {
         let vt = vec_type(pk.ty, pk.n);
         let l0 = self.lv[pk.lane as usize];
         let mut v = VNONE;
-        if pk.kind == PK_OP {
+        if pk.kind == PK_OP || pk.kind == PK_ALTOP {
             let va = self.vector(b, pk.a);
             let vb = if pk.b == NONE {
                 VNONE
             } else {
                 self.vector(b, pk.b)
+            };
+            let vc = if pk.c == NONE {
+                VNONE
+            } else {
+                self.vector(b, pk.c)
             };
             let mut last = pk.tpl;
             for q in 0..pk.n {
@@ -1564,13 +1866,38 @@ extend Slp {
                     last = last.max(l);
                 }
             }
-            let mut t = b.insts[pk.tpl as usize];
-            t.ty = vt;
-            t.a = va;
-            if pk.b != NONE {
-                t.b = vb;
+            let blk = self.iblk[last as usize];
+            if pk.kind == PK_ALTOP {
+                let mut smask: u64 = 0;
+                for q in 0..pk.n {
+                    let lop = b.insts[self.lv[(pk.lane + q) as usize] as usize].op;
+                    if lop == O_SUB || lop == O_FSUB {
+                        smask |= 1u64 << q as u64;
+                    }
+                }
+                let vb_s = self.neg_lanes(b, vb, pk.ty, pk.n, smask, blk, last);
+                let aop = ast::pick(is_float(pk.ty), O_FADD, O_ADD);
+                v = self.make(b, Inst { op: aop, ty: vt, aux: 0, a: va, b: vb_s, c: VNONE }, blk, last, true);
+            } else {
+                let mut t = b.insts[pk.tpl as usize];
+                t.ty = vt;
+                if t.op == O_SELECT {
+                    t.b = va;
+                    t.c = vb;
+                    v = self.make(b, t, blk, last, true);
+                } else if t.op == O_FMA {
+                    let ops = [va, vb, vc];
+                    let at3 = b.pool_list(ops[0..3]);
+                    let code = (core::OP_SIMD + core::SIMD_FMA as u32) as u16;
+                    v = self.make(b, Inst { op: O_VOP, ty: vt, aux: code, a: at3, b: 3, c: VNONE }, blk, last, true);
+                } else {
+                    t.a = va;
+                    if pk.b != NONE {
+                        t.b = vb;
+                    }
+                    v = self.make(b, t, blk, last, true);
+                }
             }
-            v = self.make(b, t, self.iblk[last as usize], last, true);
         } else if pk.kind == PK_PERM {
             // At the user, of the source's vector: a `swizzle` of lane k from lane k ^ s; a rotation, a
             // `shuffle` of the vector with itself from lane r on (`lv::lane_slide`); its low or high half's
@@ -1635,7 +1962,9 @@ extend Slp {
             let mut t = b.insts[l0 as usize];
             let (root, off) = address(b, t);
             t.ty = vt;
+            t.aux &= ~(MEM_BOOL | MEM_RANGE);
             t.a = root;
+            t.b = VNONE;
             t.c = off as u32;
             v = self.make(b, t, self.iblk[first as usize], first, false);
         } else {
@@ -1693,6 +2022,56 @@ extend Slp {
         return self.make(b, Inst { op: O_WCONST, ty: vt, aux: 0, a: w, b: nw, c: VNONE }, k, at, false);
     }
 
+    // Negate the subset of lanes selected by bitmask `nmask` in vector `v` (of `n` lanes of `ty`) in block
+    // `k` before `at`. Uses `(v ^ mask) - mask` for integers (`slp_cond_neg_i32`/`slp_cond_neg_i64`) and
+    // `v * [+-1.0]` for floats (`slp_fsub_eq_fadd_neg_one`), which is bit-exact in strict IEEE-754.
+    fn neg_lanes(self: &mut Self, b: &mut Body, v: Value, ty: u8, n: u32, nmask: u64, k: u32, at: u32) Value {
+        if nmask == 0 {
+            return v;
+        }
+        let vt = b.type_of(v);
+        let all = (1u64 << n as u64) - 1;
+        if nmask == all {
+            let nop = ast::pick(is_float(ty), O_FNEG, O_NEG);
+            return self.make(b, Inst { op: nop, ty: vt, aux: 0, a: v, b: VNONE, c: VNONE }, k, at, true);
+        }
+        let lb = type_bits(ty, self.ptr);
+        let nw = (n * lb + 63) / 64;
+        let w = b.words.len() as u32;
+        b.words.resize_default(b.words.len() + nw as usize);
+        let fl = is_float(ty);
+        for q in 0..n {
+            let neg = (nmask >> q as u64 & 1) != 0;
+            let mut bits = if fl && lb == 32 {
+                ast::pick(neg, 0x80000000u64, 0u64)
+            } else if fl {
+                ast::pick(neg, 0x8000000000000000u64, 0u64)
+            } else if neg && lb == 32 {
+                0xFFFFFFFFu64
+            } else if neg {
+                u64::MAX
+            } else {
+                0u64
+            };
+            if lb < 64 {
+                bits &= (1u64 << lb as u64) - 1;
+            }
+            let bit = (q * lb) as u64;
+            let idx = (w as u64 + bit / 64) as usize;
+            b.words[idx] = b.words[idx] | bits << bit % 64;
+        }
+        if fl {
+            let it = vec_type(ast::pick(lb == 32, T_I32, T_I64), n);
+            let c = self.make(b, Inst { op: O_WCONST, ty: it, aux: 0, a: w, b: nw, c: VNONE }, k, at, false);
+            let bi = self.make(b, Inst { op: O_BITCAST, ty: it, aux: 0, a: v, b: VNONE, c: VNONE }, k, at, true);
+            let x = self.make(b, Inst { op: O_XOR, ty: it, aux: 0, a: bi, b: c, c: VNONE }, k, at, true);
+            return self.make(b, Inst { op: O_BITCAST, ty: vt, aux: 0, a: x, b: VNONE, c: VNONE }, k, at, true);
+        }
+        let c = self.make(b, Inst { op: O_WCONST, ty: vt, aux: 0, a: w, b: nw, c: VNONE }, k, at, false);
+        let x = self.make(b, Inst { op: O_XOR, ty: vt, aux: 0, a: v, b: c, c: VNONE }, k, at, true);
+        return self.make(b, Inst { op: O_SUB, ty: vt, aux: 0, a: x, b: c, c: VNONE }, k, at, true);
+    }
+
     // The scalar uses of the vector parameters' lanes, in the instructions before `ni` and those made
     // that read no vector, read the lanes out of the vectors; an edge's argument for a vector parameter
     // stays.
@@ -1703,7 +2082,7 @@ extend Slp {
                 continue;
             }
             let mut t = b.insts[i];
-            let f = op_info(t.op).form;
+            let f = op_form(t.op);
             if lv::operand_a(f) {
                 t.a = self.lane_of(t.a);
             }
@@ -1814,7 +2193,47 @@ const fn perm_cost(pk: Pack) u64 {
 }
 
 const fn unary(op: u8) bool {
-    return op == O_NEG || op == O_NOT || op == O_FNEG || op == O_FSQRT || op == O_SECRET;
+    return op == O_NEG || op == O_NOT || op == O_FNEG || op == O_FSQRT || op == O_SECRET || op == O_BITCAST;
+}
+
+const fn slp_comm_op(op: u8, assoc: bool) bool {
+    return op == O_ADD || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR || (op == O_FADD || op == O_FMUL) && assoc;
+}
+
+const fn red_base_op(op: u8) u8 {
+    if op == O_SUB {
+        return O_ADD;
+    }
+    if op == O_FSUB {
+        return O_FADD;
+    }
+    return op;
+}
+
+@always_inline
+const fn red_op_ok(op: u8, ty: u8, ptr: u32, assoc: bool, ct: bool) bool {
+    if is_int(ty) {
+        return op == O_ADD || op == O_SUB || !ct && (op == O_AND || op == O_OR || op == O_XOR || op == O_MUL && type_bytes(
+            ty,
+            ptr,
+        ) < 8);
+    }
+    return is_float(ty) && assoc && (op == O_FADD || op == O_FSUB || !ct && op == O_FMUL);
+}
+
+const fn red_simd_code(op: u8) u16 {
+    let c = if op == O_AND {
+        core::SIMD_REDUCE_AND
+    } else if op == O_OR {
+        core::SIMD_REDUCE_OR
+    } else if op == O_XOR {
+        core::SIMD_REDUCE_XOR
+    } else if op == O_MUL || op == O_FMUL {
+        core::SIMD_REDUCE_MUL
+    } else {
+        core::SIMD_REDUCE_ADD
+    };
+    return (core::OP_SIMD + c as u32) as u16;
 }
 
 // Whether `v` is a load of type `ty` that is not volatile.

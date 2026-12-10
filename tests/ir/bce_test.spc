@@ -665,8 +665,9 @@ fn cut_hi_only(s: []i32, lo: usize, hi: usize) []i32 {
 
 fn check_body(opers: u32) ir::CoreBody {
     let mut b = ir::CoreBody::new(DefId { module: 0, node: 0 }, 0);
+    let mut bt = b.unseal();
     let ut = Ast::builtin(BuiltinType::BT_USIZE);
-    let l = b.add_local(
+    let l = bt.add_local(
         ir::LocalDecl {
             ty: ut,
             storage: ir::LS_TEMP,
@@ -679,14 +680,14 @@ fn check_body(opers: u32) ir::CoreBody {
             dkind: ir::LK_NONE,
         },
     );
-    b.places.push(ir::Place { base: l, proj_start: 0, proj_len: 0, ty: ut });
-    b.constants.push(
+    bt.places.push(ir::Place { base: l, proj_start: 0, proj_len: 0, ty: ut });
+    bt.constants.push(
         ir::Constant { kind: ir::CK_INT, ty: ut, val: 0, raw: tok_span(), item: DefId { module: 0, node: NODE_NONE } },
     );
-    b.operands.push(ir::Operand { kind: ir::OP_CONST, data: 0, ty: ut });
-    b.oper_pool.push(0);
-    b.oper_pool.push(0);
-    b.rvalues.push(
+    bt.operands.push(ir::Operand { kind: ir::OP_CONST, data: 0, ty: ut });
+    bt.oper_pool.push(0);
+    bt.oper_pool.push(0);
+    bt.rvalues.push(
         ir::Rvalue {
             kind: ir::RV_INTRINSIC,
             a: 0,
@@ -696,12 +697,13 @@ fn check_body(opers: u32) ir::CoreBody {
             item: DefId { module: 0, node: NODE_NONE },
         },
     );
-    b.statements.push(ir::Statement { kind: ir::ST_ASSIGN, place: 0, rvalue: 0, a: 0, span: tok_span() });
-    let blk = b.add_block();
-    b.blocks[blk as usize].stmt_start = 0;
-    b.blocks[blk as usize].stmt_len = 1;
-    b.blocks[blk as usize].term.kind = ir::TM_RETURN;
-    b.blocks[blk as usize].sealed = true;
+    bt.statements.push(ir::Statement { kind: ir::ST_ASSIGN, place: 0, rvalue: 0, a: 0, span: tok_span() });
+    let blk = bt.add_block();
+    bt.blocks[blk as usize].stmt_start = 0;
+    bt.blocks[blk as usize].stmt_len = 1;
+    bt.blocks[blk as usize].term.kind = ir::TM_RETURN;
+    bt.blocks[blk as usize].sealed = true;
+    b.seal(bt);
     return b;
 }
 
@@ -716,8 +718,9 @@ fn verifier_rejects_malformed_checks() {
     assert_eq(irv::verify(&bad, 4096, null), "check-operand-count");
     // Operand range past the pool.
     let mut bad2 = check_body(2);
-    bad2.oper_pool.truncate(1);
-    assert_eq(irv::verify(&bad2, 4096, null), "check-operand-out-of-range");
+    let mut bt = bad2.unseal();
+    bt.oper_pool.truncate(1);
+    assert_eq(irv::verify_tables(&bt), "check-operand-out-of-range");
     // A well-formed check verifies.
     let good = check_body(2);
     assert_eq(irv::verify(&good, 4096, null), "");
@@ -917,17 +920,19 @@ fn verifier_rejects_unchecked_projection() {
     assert_eq(irv::verify(&lw.body, tp, &p), "");
     // corrupt: route the projection operand through the raw `i` parameter, not the check result.
     let mut hit = false;
-    for j in 0..lw.body.projections.len() {
-        if lw.body.projections.at(j).kind != ir::PJ_INDEX_OP {
+    let mut bt = lw.body.unseal();
+    for j in 0..bt.projections.len() {
+        if bt.projections.at(j).kind != ir::PJ_INDEX_OP {
             continue;
         }
-        let old = *lw.body.operands.at(lw.body.projections.at(j).data as usize);
+        let old = *bt.operands.at(bt.projections.at(j).data as usize);
         let il = lw.body.returns + 1; // locals: return slots, then params v, i
-        lw.body.places.push(ir::Place { base: il, proj_start: 0, proj_len: 0, ty: old.ty });
-        lw.body.operands.push(ir::Operand { kind: ir::OP_COPY, data: lw.body.places.len() as u32 - 1, ty: old.ty });
-        lw.body.projections[j].data = lw.body.operands.len() as u32 - 1;
+        bt.places.push(ir::Place { base: il, proj_start: 0, proj_len: 0, ty: old.ty });
+        bt.operands.push(ir::Operand { kind: ir::OP_COPY, data: bt.places.len() as u32 - 1, ty: old.ty });
+        bt.projections[j].data = bt.operands.len() as u32 - 1;
         hit = true;
     }
+    lw.body.seal(bt);
     assert(hit, "an indexed projection exists");
     assert_eq(irv::verify(&lw.body, tp, &p), "index-not-checked");
 }
@@ -946,17 +951,19 @@ fn verifier_rejects_unvalidated_slice_end() {
     assert_eq(irv::verify(&lw.body, tp, &p), "");
     // corrupt: hand RV_SLICE the raw `b2` parameter instead of the validated exclusive end.
     let mut hit = false;
-    for j in 0..lw.body.rvalues.len() {
-        if lw.body.rvalues.at(j).kind != ir::RV_SLICE {
+    let mut bt = lw.body.unseal();
+    for j in 0..bt.rvalues.len() {
+        if bt.rvalues.at(j).kind != ir::RV_SLICE {
             continue;
         }
-        let old = *lw.body.operands.at(lw.body.rvalues.at(j).item.node as usize);
+        let old = *bt.operands.at(bt.rvalues.at(j).item.node as usize);
         let bl = lw.body.returns + 2; // locals: return slots, then params v, a2, b2
-        lw.body.places.push(ir::Place { base: bl, proj_start: 0, proj_len: 0, ty: old.ty });
-        lw.body.operands.push(ir::Operand { kind: ir::OP_COPY, data: lw.body.places.len() as u32 - 1, ty: old.ty });
-        lw.body.rvalues[j].item.node = lw.body.operands.len() as u32 - 1;
+        bt.places.push(ir::Place { base: bl, proj_start: 0, proj_len: 0, ty: old.ty });
+        bt.operands.push(ir::Operand { kind: ir::OP_COPY, data: bt.places.len() as u32 - 1, ty: old.ty });
+        bt.rvalues[j].item.node = bt.operands.len() as u32 - 1;
         hit = true;
     }
+    lw.body.seal(bt);
     assert(hit, "a slice rvalue exists");
     assert_eq(irv::verify(&lw.body, tp, &p), "slice-end-not-validated");
 }

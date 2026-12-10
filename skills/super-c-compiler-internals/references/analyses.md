@@ -23,7 +23,7 @@ single-call helpers.
 | Core CFG, RPO, loop headers/blocks | `ir::facts::Facts` (reused) | `Prover`'s `Facts` per body | next body |
 | Tracked/escaped locals, `&mut` slots, struct invariant locals, `@owned` pointers, `@counter` types | `Prover::scan_tracked`, `inv_scan`, `own_scan`, `counters_of` | `Prover` per body (`ctr_ty`, `cell_free`, `conf_memo` per prover) | next body (`*_ty`/`memo`: build) |
 | Hash-consed terms, linear forms, choices, float shapes | `Terms::make` (`src/prove/terms.spc`) | `Prover.tm` | `Terms::clear` / next body |
-| Proved bounds checks and parameter ranges | `Prover::note_check`, `irc::skip_contracts` | `Prover.facts` (`PROVEN` twins in `Keep`), `CoreBody.entry_ranges` | build / body |
+| Proved checks, call bounds/no-panic, arith/float/dead-switch facts, parameter/invariant facts | `Prover::note_check`, `ir::contracts::skip_contracts` / `extract_struct_inv` (cached per invariant in `emit.spc`) | `Prover.facts` (`PROVEN` twins, `Rvalue.pflags`, `Terminator.proved`, `body_flags`, `ret_flags`, `float_params` in `Keep`), `CoreBody` `entry_*`/`noalias_params`/`field_facts` | build / body (`check_kept` returns early when every module hits proof cache) |
 | Raw-pointer-reading invariants and reached spec functions | `prove::omi_set_of` (`src/prove/prove.spc`) | `Shared.omi` | end of `prove_cached` / `check_kept` |
 | Module proof keys, CTFE value/eval deps, and cross-module body read dependencies | `prove_keys` (`src/driver/emit.spc`), `tuc::ce_mod_vals` / `body_evals`, `Prover::note_read` | `__sc_prove` and `<cache>/.prove/` (sealed with `!end <hash>`) | change of any listed input |
 | LSP incremental proof reachability, cache, and resumable state | `lsp::analysis::prove_reach`, `prove_module` | `Package.prove_cache`, `prove_resume`, `prove_owed` | next module check or edit |
@@ -32,7 +32,7 @@ single-call helpers.
 
 | Fact | Producer | Stored in | Valid until |
 |---|---|---|---|
-| Core CFG, RPO, idom (BCE) | `ir::facts::build_cfg` | `Facts` per body | BCE folds an edge |
+| Core CFG, RPO, idom, flat stdlib `SBK_*` table (BCE) | `ir::facts::build_cfg`, `Bce::init_sbk` / `sbk_of` | `Facts` per body; `Bce.sbk_mod_off` / `sbk_mod_len` / `sbk_flat` per worker | BCE folds an edge (`sbk_*`: package) |
 | Parameter capture / return alias / returned view-length summaries | `ir::capture::CaptureStore::build` | `Package.cap_store` | end of `cemit_package` |
 | C control-flow shape (RPO, idom, postdom, loops) | `emit::cflow::build_into` | `CEmit.cf_ext` (C backend only) | next body |
 | Training profile counts (`SC_PROFILE_USE`) | `lir::ir::profile_parse` | `Lower.prof` -> `lir::run::profile_use` | whole build |

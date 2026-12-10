@@ -154,6 +154,15 @@ const NE_KEY: u64 = 1u64 << 48;
 // The key of a value's proved unsigned additive room (`v <= MAX - r`, from non-overflowing unsigned
 // `O_ADDO` / `O_SUBO` in `Opt::order_facts`), in the bounds' table.
 const ROOM_KEY: u64 = 1u64 << 49;
+// Scoped prover-assumption keys in `ub` (`LOG_UB`): float class flags (`AF_*`), pointer alignment
+// `align_log2`, proved non-null pointer, and known-zero bit masks (low/high 32-bit halves).
+const FKNOWN_KEY: u64 = 1u64 << 50;
+const ALIGN_KEY: u64 = 1u64 << 51;
+const NONNULL_KEY: u64 = 1u64 << 52;
+const KZERO_LO_KEY: u64 = 1u64 << 53;
+const KZERO_HI_KEY: u64 = 1u64 << 54;
+const UB_PLAIN_KEY: u64 = 1u64 << 63;
+const UB_PLAIN_TAG: u32 = (UB_PLAIN_KEY >> 40) as u32;
 // `Opt::overwrite` keeps at most PEND_MAX stores, and a fill of at most FILL_MAX bytes.
 const PEND_MAX: u32 = 8;
 const FILL_MAX: u32 = 512;
@@ -561,6 +570,10 @@ pub(package) struct Opt {
     eqs: ScopedMap, // `eq_key(x, y)` -> 1 where `x == y` holds, 0 where `x != y` holds
     ub: ScopedMap, // value -> constant `k` << 1 | 1 when `value <u k` holds, `k` << 1 when `value <=u k`
     nsigned: u32, // the signed bounds `ub` holds (`SLO_KEY`, `SHI_KEY`): not 0 while it holds one
+    ub_tags: u32, // bitmask of `key >> 40` tags (or `UB_PLAIN_TAG`) ever entered into `ub` in this body
+    ub_bloom: u64, // 64-bit monotone Bloom filter of values entered into `ub` under plain/NN/UP/UP2
+    lb_bloom: u64, // 64-bit monotone Bloom filter of values entered into `ub` under LB/NZ
+    sr_bloom: u64, // 64-bit monotone Bloom filter of values entered into `ub` under SLO/SHI
     log: Vector<u8>,
     places: Vector<Place>,
     recent: Vector<u32>, // the `places` entries made last in the walk's block and its dominators (`carry`)
@@ -855,6 +868,12 @@ extend Opt {
             kept: K_NONE,
             promote: !stdlib::env_is("SC_LIR_PROMOTE", "0"),
             fx_sc: FxScratch::new(),
+            pure: ScopedMap::default(),
+            mem: ScopedMap::default(),
+            cond: ScopedMap::default(),
+            rel: ScopedMap::default(),
+            eqs: ScopedMap::default(),
+            ub: ScopedMap::default(),
         };
     }
 
@@ -1438,7 +1457,7 @@ extend Opt {
                 let sb = b.blocks[s as usize];
                 let mut plain = true;
                 for j in sb.start..sb.start + sb.len - 1 {
-                    let fm = op_info(b.insts[j as usize].op).form;
+                    let fm = op_form(b.insts[j as usize].op);
                     plain = plain && fm != F_CALL && fm != F_CALLIND && fm != F_VOP && fm != F_ASM;
                 }
                 if gn != n || gx != x || !plain || size + sb.len > CLONE_INSTS {
@@ -1565,7 +1584,7 @@ extend Opt {
             b.begin(p0 + q as u32);
             for j in sb.start..sb.start + sb.len - 1 {
                 let mut u = b.insts[j as usize];
-                let fm = op_info(u.op).form;
+                let fm = op_form(u.op);
                 if lv::operand_a(fm) {
                     u.a = chain_val(&lmap, u.a);
                 }
@@ -2753,7 +2772,7 @@ extend Opt {
                 if pure_const(pk, b, t) {
                     continue;
                 }
-                let f = op_info(t.op).form;
+                let f = op_form(t.op);
                 if f == F_ASM || f == F_SWITCH {
                     ok = false;
                     break;
@@ -2872,7 +2891,7 @@ extend Opt {
             for ji in s..e {
                 let t = b.insts[insts[ji] as usize];
                 h = mix(h, t.op as u64 | t.ty as u64 << 8 | t.aux as u64 << 16);
-                let f = op_info(t.op).form;
+                let f = op_form(t.op);
                 if f == F_CALL || f == F_PANIC {
                     h = mix(h, t.a);
                 } else if t.op == O_SYMADDR {
@@ -3064,7 +3083,7 @@ extend Opt {
                 if s.op != u.op || s.ty != u.ty || s.aux != u.aux {
                     return false;
                 }
-                let f = op_info(s.op).form;
+                let f = op_form(s.op);
                 if f == F_CALL || f == F_CALLIND {
                     if f == F_CALL && s.a != u.a {
                         return false;
@@ -3291,7 +3310,7 @@ extend Opt {
             for ji in s..e {
                 let idx = insts[ji];
                 let mut t = b.insts[idx as usize];
-                let f = op_info(t.op).form;
+                let f = op_form(t.op);
                 let mut any = false;
                 if f == F_CALL || f == F_CALLIND {
                     if f == F_CALLIND {
@@ -5104,8 +5123,11 @@ extend Opt {
     fn operands(self: &mut Self, b: &Body) {
         let ni = b.insts.len();
         self.ops_at.truncate(0);
+        self.ops_at.reserve(ni + 1);
         self.ops_arg.truncate(0);
+        self.ops_arg.reserve(ni);
         self.ops.truncate(0);
+        self.ops.reserve(ni * 2);
         self.rcall = false;
         self.counted = false;
         for i in 0..ni {
@@ -5352,10 +5374,10 @@ extend Opt {
         let mut has_mem = false;
         for i in 0..ni {
             let t = b.insts[i];
-            if self.private(t) {
+            let op = t.op;
+            if op < O_LOAD || self.private(t) {
                 continue;
             }
-            let op = t.op;
             if op == O_LOAD || op == O_STORE || op == O_MEMCPY || op == O_MEMSET || op == O_VOP {
                 has_mem = true;
             }
@@ -6664,12 +6686,13 @@ extend Opt {
         for i in 0..b.insts.len() {
             let op = b.insts[i].op;
             if op == O_LOAD || op == O_STORE {
-                self.aobj[i] = self.object(pk, b, b.insts[i].a);
-            }
-            if op == O_LOAD && (self.frz[i] || self.rodata(pk, i as u32)) {
-                self.acls[i] = CL_FROZEN;
-            } else if op == O_LOAD || op == O_STORE {
-                self.acls[i] = self.acc(b, i as u32, b.insts[i].a);
+                let a = b.insts[i].a;
+                self.aobj[i] = self.object(pk, b, a);
+                if op == O_LOAD && (self.frz[i] || self.rodata(pk, i as u32)) {
+                    self.acls[i] = CL_FROZEN;
+                } else {
+                    self.acls[i] = self.acc(b, i as u32, a);
+                }
             }
         }
         // Each block in a loop, once.
@@ -7569,6 +7592,10 @@ extend Opt {
         self.rel.clear_keeping(KEEP_SLOTS);
         self.ub.clear_keeping(KEEP_SLOTS);
         self.nsigned = 0;
+        self.ub_tags = 0;
+        self.ub_bloom = 0;
+        self.lb_bloom = 0;
+        self.sr_bloom = 0;
         self.eqs.clear_keeping(KEEP_SLOTS);
         self.log.truncate(0);
         self.seed_entry_facts(pk, b);
@@ -7596,7 +7623,7 @@ extend Opt {
             let bk = b.blocks[k];
             for i in bk.start..bk.start + bk.len {
                 let t = b.insts[i as usize];
-                if self.writes_inst(pk, b, t) && !self.private(t) {
+                if t.op >= O_LOAD && self.writes_inst(pk, b, t) && !self.private(t) {
                     let g = if (t.aux & MEM_VOLATILE) != 0 && (t.op == O_LOAD || t.op == O_STORE) {
                         0usize
                     } else {
@@ -7638,16 +7665,14 @@ extend Opt {
             self.stack.push(self.log.len() as u64 << 33 | 1);
             // The places its dominator knew last; those of a state no longer current are not found.
             self.recent.truncate(0);
-            for r in 0..RECENT_MAX {
-                let at = if k == 0 {
-                    NONE
-                } else {
-                    self.end_recent[(dep - 1) * RECENT_MAX + r]
-                };
-                if at == NONE {
-                    break;
+            if k != 0 {
+                for r in 0..RECENT_MAX {
+                    let at = self.end_recent[(dep - 1) * RECENT_MAX + r];
+                    if at == NONE {
+                        break;
+                    }
+                    self.recent.push(at);
                 }
-                self.recent.push(at);
             }
             self.pre_dom = NONE;
             self.pre_cold = NONE;
@@ -7785,53 +7810,62 @@ extend Opt {
                     }
                     continue;
                 }
-                let g = write_tag(pk, b, t);
                 let pbefore = self.pstate;
-                // An access of a private slot's memory has states of its own: no other access touches it.
-                let private = self.private(t);
-                self.prior = if private {
-                    pbefore
-                } else if g < TBAA_TAGS {
-                    unsafe self.tstate[g]
+                let mut private = false;
+                let mut wr = false;
+                if t.op < O_LOAD {
+                    self.prior = self.tstate[0];
+                    self.pprior = pbefore;
+                    self.tprior = self.tstate[0];
+                    self.state = self.tstate[0];
                 } else {
-                    self.tstate[0]
-                };
-                self.pprior = pbefore;
-                self.tprior = self.tstate[0];
-                let wr = g < TBAA_TAGS && self.writes_inst(pk, b, t);
-                if wr {
-                    states += 1;
-                    if private {
-                        self.pstate = states;
-                    } else if g == 0 || (t.aux & MEM_VOLATILE) != 0 {
-                        self.tbefore = self.tstate;
-                        let ds = self.tstate[TBAA_COUNT_DELTA as usize];
-                        self.tstate = [states; TBAA_TAGS];
-                        // A plain untagged store, or a direct call that neither preempts nor writes global
-                        // memory (or is a known non-yielding C runtime routine), cannot migrate a coroutine.
-                        let no_migrate = t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 || t.op == O_CALL && {
-                            let sy = pk.syms[b.syms[t.a as usize] as usize];
-                            let cfx = self.call_fx(pk, b, t);
-                            (cfx & FX_PREEMPT) == 0 && ((cfx & FX_WRITE) == 0 || no_preempt_libc(pk.spell(sy.name)))
-                        };
-                        if no_migrate {
-                            self.tstate[TBAA_COUNT_DELTA as usize] = ds;
-                        }
+                    let g = write_tag(pk, b, t);
+                    // An access of a private slot's memory has states of its own: no other access touches it.
+                    private = self.private(t);
+                    self.prior = if private {
+                        pbefore
+                    } else if g < TBAA_TAGS {
+                        unsafe self.tstate[g]
                     } else {
-                        self.tbefore = self.tstate;
-                        unsafe self.tstate[g] = states;
-                        if g != TBAA_COUNT as usize {
-                            self.tstate[0] = states;
+                        self.tstate[0]
+                    };
+                    self.pprior = pbefore;
+                    self.tprior = self.tstate[0];
+                    wr = g < TBAA_TAGS && self.writes_inst(pk, b, t);
+                    if wr {
+                        states += 1;
+                        if private {
+                            self.pstate = states;
+                        } else if g == 0 || (t.aux & MEM_VOLATILE) != 0 {
+                            self.tbefore = self.tstate;
+                            let ds = self.tstate[TBAA_COUNT_DELTA as usize];
+                            self.tstate = [states; TBAA_TAGS];
+                            // A plain untagged store, or a direct call that neither preempts nor writes global
+                            // memory (or is a known non-yielding C runtime routine), cannot migrate a coroutine.
+                            let no_migrate = t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 || t.op == O_CALL && {
+                                let sy = pk.syms[b.syms[t.a as usize] as usize];
+                                let cfx = self.call_fx(pk, b, t);
+                                (cfx & FX_PREEMPT) == 0 && ((cfx & FX_WRITE) == 0 || no_preempt_libc(pk.spell(sy.name)))
+                            };
+                            if no_migrate {
+                                self.tstate[TBAA_COUNT_DELTA as usize] = ds;
+                            }
+                        } else {
+                            self.tbefore = self.tstate;
+                            unsafe self.tstate[g] = states;
+                            if g != TBAA_COUNT as usize {
+                                self.tstate[0] = states;
+                            }
                         }
                     }
+                    self.state = if private {
+                        self.pstate
+                    } else if g < TBAA_TAGS {
+                        unsafe self.tstate[g]
+                    } else {
+                        self.tstate[0]
+                    };
                 }
-                self.state = if private {
-                    self.pstate
-                } else if g < TBAA_TAGS {
-                    unsafe self.tstate[g]
-                } else {
-                    self.tstate[0]
-                };
                 // An instruction `thread` replaced is gone; one `speculate` moved stays as it is.
                 if self.moved[i as usize] {
                     continue;
@@ -7846,99 +7880,118 @@ extend Opt {
                     // A load of a small by-value aggregate parameter moves to the entry's start, before any
                     // call (`agg_params`); one of part of an integer chunk reads the chunk (`agg_chunk`).
                     let u = b.insts[i as usize];
-                    if (u.op == O_STORE || u.op == O_MEMSET) && self.repl[i as usize] == VNONE && i + 1 < bk.start + bk.len && b.insts[i as usize + 1].op == O_RET {
-                        changed = self.ret_chunks(pk, b, k as u32, i) || changed;
-                    }
-                    if u.op == O_ICMP && self.repl[i as usize] == VNONE && self.null_test(pk, b, k as u32, i) {
-                        changed = true;
-                        self.refold = true;
-                    }
-                    if u.op == O_SELECT && self.repl[i as usize] == VNONE && self.select_loads(pk, b, k as u32, i) {
-                        changed = true;
-                    } else if u.op == O_LOAD && self.repl[i as usize] == VNONE && self.load_select_slot(
-                        pk,
-                        b,
-                        k as u32,
-                        i,
-                    ) {
-                        changed = true;
-                        self.pend.truncate(0);
-                        self.refold = true;
-                    }
-                    if u.op == O_SELECT && self.repl[i as usize] == VNONE && is_int(u.ty) && u.ty != T_PTR && u.ty != T_I128 {
-                        changed = self.select_step(b, k as u32, i) || changed;
-                    }
-                    // A select on a condition the branches before the block decide is that side.
-                    if b.insts[i as usize].op == O_SELECT && self.repl[i as usize] == VNONE {
-                        let d = self.cond_at(b, k as u32, u.a, THREAD_DEPTH);
-                        if d != 0 {
-                            self.repl[i as usize] = ast::pick(d == 1, u.b, u.c);
-                            changed = true;
-                        }
-                    }
-                    // A comparison the branches before the block decide, returned: that constant.
-                    if u.op == O_RET && is_op(b, u.a, O_ICMP) {
-                        let d = self.cond_at(b, k as u32, u.a, THREAD_DEPTH);
-                        if d != 0 {
-                            let c = self.constant(b, b.type_of(u.a), ast::pick(d == 1, 1u64, 0u64));
-                            b.insts.index_mut(i as usize).a = c;
-                            changed = true;
-                        }
-                    }
-                    if u.op == O_BR && self.repl[i as usize] == VNONE && u.b != u.c {
-                        // A branch on `x ^ 1` of a 0/1 value is a branch on `x` with swapped edges.
-                        if (u.a & (VPARAM | VFLAG)) == 0 && u.a != VNONE {
-                            let ca = b.insts[u.a as usize];
-                            if ca.op == O_XOR && int_bits(b, ca.b) == Some(1) && zero_one(b, ca.a, ZO_DEPTH) {
-                                b.insts[i as usize] = Inst {
-                                    op: O_BR,
-                                    ty: T_NONE,
-                                    aux: br_swap(u.aux),
-                                    a: ca.a,
-                                    b: u.c,
-                                    c: u.b,
-                                };
-                                changed = true;
+                    if u.op >= O_LOAD || u.op == O_ICMP {
+                        if self.repl[i as usize] == VNONE {
+                            if u.op == O_LOAD {
+                                if self.load_select_slot(pk, b, k as u32, i) {
+                                    changed = true;
+                                    self.pend.truncate(0);
+                                    self.refold = true;
+                                }
+                                if self.repl[i as usize] == VNONE && is_op(b, u.a, O_SLOTADDR) && self.rslot[b.insts[u.a as usize].a as usize] != NONE {
+                                    changed = self.res_chunk(pk, b, k as u32, i, u) || changed;
+                                }
+                                if self.aggp != 0 && self.repl[i as usize] == VNONE && (u.a & VPARAM) != 0 && (u.a & ~VPARAM) >= b.blocks[0].param_start && (u.a & ~VPARAM) - b.blocks[0].param_start < 64 && (self.aggp >> ((u.a & ~VPARAM) - b.blocks[0].param_start) as u64 & 1) != 0 {
+                                    changed = self.agg_chunk(
+                                        pk,
+                                        b,
+                                        k as u32,
+                                        i,
+                                        u,
+                                        (u.a & ~VPARAM) - b.blocks[0].param_start,
+                                    ) || changed;
+                                    if self.repl[i as usize] == VNONE && !self.moved[i as usize] && (k != 0 || called) {
+                                        self.moved[i as usize] = true;
+                                        self.blk_of[i as usize] = 0;
+                                        self.extra.push(i);
+                                        changed = true;
+                                    }
+                                }
+                                if self.repl[i as usize] == VNONE && (b.field_ranges.len() != 0 || b.field_rels.len() != 0) && (u.aux & MEM_VOLATILE) == 0 && (is_int(
+                                    u.ty,
+                                ) && u.ty != T_I128 || u.ty == T_PTR) && (u.a & VPARAM) != 0 && (u.a & VFLAG) == 0 {
+                                    let e0 = b.blocks[0];
+                                    let p = u.a & ~VPARAM;
+                                    if p >= e0.param_start && p < e0.param_start + e0.param_len as u32 && (i as usize < self.frz.len() && self.frz[i as usize] || self.tstate[0] == 0 && k < self.inner.len() && self.inner[k] == NONE) {
+                                        self.seed_field_load(pk, b, k as u32, i, p - e0.param_start, u.c, u.ty);
+                                    }
+                                }
+                            } else if u.op == O_ICMP {
+                                if self.null_test(pk, b, k as u32, i) {
+                                    changed = true;
+                                    self.refold = true;
+                                }
+                            } else if u.op == O_SELECT {
+                                if self.select_loads(pk, b, k as u32, i) {
+                                    changed = true;
+                                }
+                                if self.repl[i as usize] == VNONE && is_int(u.ty) && u.ty != T_PTR && u.ty != T_I128 {
+                                    changed = self.select_step(b, k as u32, i) || changed;
+                                }
+                                // A select on a condition the branches before the block decide is that side.
+                                if b.insts[i as usize].op == O_SELECT && self.repl[i as usize] == VNONE {
+                                    let d = self.cond_at(b, k as u32, u.a, THREAD_DEPTH);
+                                    if d != 0 {
+                                        self.repl[i as usize] = ast::pick(d == 1, u.b, u.c);
+                                        changed = true;
+                                    }
+                                }
+                            } else if u.op == O_STORE || u.op == O_MEMSET {
+                                if i + 1 < bk.start + bk.len && b.insts[i as usize + 1].op == O_RET {
+                                    changed = self.ret_chunks(pk, b, k as u32, i) || changed;
+                                }
+                            } else if u.op == O_BR {
+                                if u.b != u.c {
+                                    // A branch on `x ^ 1` of a 0/1 value is a branch on `x` with swapped edges.
+                                    if (u.a & (VPARAM | VFLAG)) == 0 && u.a != VNONE {
+                                        let ca = b.insts[u.a as usize];
+                                        if ca.op == O_XOR && int_bits(b, ca.b) == Some(1) && zero_one(b, ca.a, ZO_DEPTH) {
+                                            b.insts[i as usize] = Inst {
+                                                op: O_BR,
+                                                ty: T_NONE,
+                                                aux: br_swap(u.aux),
+                                                a: ca.a,
+                                                b: u.c,
+                                                c: u.b,
+                                            };
+                                            changed = true;
+                                        }
+                                    }
+                                    changed = self.edge_selects(b, i) || changed;
+                                    if self.merge_exits(b, k as u32, i) {
+                                        changed = true;
+                                        self.refold = true;
+                                        self.exits = true;
+                                    }
+                                }
+                            } else if u.op == O_CALL {
+                                if u.ty != T_NONE && is_int(u.ty) && u.ty != T_I128 && u.a as usize < self.has_csum.len() && self.has_csum[u.a as usize] {
+                                    let cs = self.csums[u.a as usize];
+                                    if (cs.ret_flags & RET_REL) != 0 {
+                                        self.seed_call_ret_rel(pk, b, i, u, cs.ret_lo as u64);
+                                    }
+                                    if (cs.ret_flags & RET_REL2) != 0 {
+                                        self.seed_call_ret_rel(pk, b, i, u, cs.ret_hi as u64);
+                                    }
+                                }
+                                called = true;
+                            } else if u.op == O_CALLIND {
+                                called = true;
+                            } else if u.op == O_RET {
+                                // A comparison the branches before the block decide, returned: that constant.
+                                if is_op(b, u.a, O_ICMP) {
+                                    let d = self.cond_at(b, k as u32, u.a, THREAD_DEPTH);
+                                    if d != 0 {
+                                        let c = self.constant(b, b.type_of(u.a), ast::pick(d == 1, 1u64, 0u64));
+                                        b.insts.index_mut(i as usize).a = c;
+                                        changed = true;
+                                    }
+                                }
                             }
-                        }
-                        changed = self.edge_selects(b, i) || changed;
-                        if self.merge_exits(b, k as u32, i) {
-                            changed = true;
-                            self.refold = true;
-                            self.exits = true;
+                        } else if u.op == O_CALL || u.op == O_CALLIND {
+                            called = true;
                         }
                     }
-                    if u.op == O_LOAD && self.repl[i as usize] == VNONE && is_op(b, u.a, O_SLOTADDR) && self.rslot[b.insts[u.a as usize].a as usize] != NONE {
-                        changed = self.res_chunk(pk, b, k as u32, i, u) || changed;
-                    }
-                    if self.aggp != 0 && u.op == O_LOAD && self.repl[i as usize] == VNONE && (u.a & VPARAM) != 0 && (u.a & ~VPARAM) >= b.blocks[0].param_start && (u.a & ~VPARAM) - b.blocks[0].param_start < 64 && (self.aggp >> ((u.a & ~VPARAM) - b.blocks[0].param_start) as u64 & 1) != 0 {
-                        changed = self.agg_chunk(pk, b, k as u32, i, u, (u.a & ~VPARAM) - b.blocks[0].param_start) || changed;
-                    }
-                    if self.aggp != 0 && u.op == O_LOAD && self.repl[i as usize] == VNONE && !self.moved[i as usize] && (k != 0 || called) && (u.a & VPARAM) != 0 && (u.a & ~VPARAM) >= b.blocks[0].param_start && (u.a & ~VPARAM) - b.blocks[0].param_start < 64 && (self.aggp >> ((u.a & ~VPARAM) - b.blocks[0].param_start) as u64 & 1) != 0 {
-                        self.moved[i as usize] = true;
-                        self.blk_of[i as usize] = 0;
-                        self.extra.push(i);
-                        changed = true;
-                    }
-                    if self.repl[i as usize] == VNONE && u.op == O_LOAD && (b.field_ranges.len() != 0 || b.field_rels.len() != 0) && (u.aux & MEM_VOLATILE) == 0 && is_int(
-                        u.ty,
-                    ) && u.ty != T_I128 && (u.a & VPARAM) != 0 && (u.a & VFLAG) == 0 {
-                        let e0 = b.blocks[0];
-                        let p = u.a & ~VPARAM;
-                        if p >= e0.param_start && p < e0.param_start + e0.param_len as u32 && (i as usize < self.frz.len() && self.frz[i as usize] || self.tstate[0] == 0 && k < self.inner.len() && self.inner[k] == NONE) {
-                            self.seed_field_load(pk, b, k as u32, i, p - e0.param_start, u.c, u.ty);
-                        }
-                    }
-                    if self.repl[i as usize] == VNONE && u.op == O_CALL && u.ty != T_NONE && is_int(u.ty) && u.ty != T_I128 && u.a as usize < self.has_csum.len() && self.has_csum[u.a as usize] {
-                        let cs = self.csums[u.a as usize];
-                        if (cs.ret_flags & RET_REL) != 0 {
-                            self.seed_call_ret_rel(pk, b, i, u, cs.ret_lo as u64);
-                        }
-                        if (cs.ret_flags & RET_REL2) != 0 {
-                            self.seed_call_ret_rel(pk, b, i, u, cs.ret_hi as u64);
-                        }
-                    }
-                    called = called || u.op == O_CALL || u.op == O_CALLIND;
                     // A store the visit dropped wrote nothing.
                     if t.op == O_STORE && self.repl[i as usize] == DROPPED {
                         if !private {
@@ -7954,8 +8007,11 @@ extend Opt {
                             self.carry(pk, b, k as u32, i);
                         }
                     }
-                    if self.repl[i as usize] == VNONE && (self.pend.len() != 0 || t.op == O_STORE || t.op == O_MEMSET) {
-                        changed = self.overwrite(pk, b, i) || changed;
+                    if self.repl[i as usize] == VNONE {
+                        let uop = b.insts[i as usize].op;
+                        if (uop >= O_LOAD || uop >= O_SDIV && uop <= O_UREM || uop >= O_ADDO && uop <= O_MULO || uop == O_SYMADDR) && (self.pend.len() != 0 || uop == O_STORE || uop == O_MEMSET) {
+                            changed = self.overwrite(pk, b, i) || changed;
+                        }
                     }
                 } else {
                     changed = true;
@@ -7984,13 +8040,17 @@ extend Opt {
             // The children that join edges into parameters (or warm 2-pred diamonds for cold-side load PRE)
             // pop last, in reverse postorder: such a join comes after the blocks before it (`join_in`, `pre_cold_load`).
             let (k0, k1) = (self.kid_at[k], self.kid_at[k + 1]);
-            for late in 0..2u32 {
-                for c in 0..k1 - k0 {
-                    let x = self.kids[ast::pick(late == 0, k1 - 1 - c, k0 + c) as usize];
-                    let np = self.pred_at[x as usize + 1] - self.pred_at[x as usize];
-                    let join = (b.blocks[x as usize].param_len != 0 || np == 2 && (b.blocks[x as usize].flags & BLOCK_RARE) == 0) && np >= 2 && np <= JOIN_PREDS && self.inner[x as usize] != x;
-                    if join == (late == 0) {
-                        self.stack.push((dep + 1) as u64 << 33 | x as u64 << 1);
+            if k1 == k0 + 1 {
+                self.stack.push((dep + 1) as u64 << 33 | self.kids[k0 as usize] as u64 << 1);
+            } else if k1 > k0 {
+                for late in 0..2u32 {
+                    for c in 0..k1 - k0 {
+                        let x = self.kids[ast::pick(late == 0, k1 - 1 - c, k0 + c) as usize];
+                        let np = self.pred_at[x as usize + 1] - self.pred_at[x as usize];
+                        let join = (b.blocks[x as usize].param_len != 0 || np == 2 && (b.blocks[x as usize].flags & BLOCK_RARE) == 0) && np >= 2 && np <= JOIN_PREDS && self.inner[x as usize] != x;
+                        if join == (late == 0) {
+                            self.stack.push((dep + 1) as u64 << 33 | x as u64 << 1);
+                        }
                     }
                 }
             }
@@ -8704,9 +8764,26 @@ extend Opt {
     fn enter(self: &mut Self, table: u8, key: u64, v: u32) {
         self.table(table).push_scoped(key, v);
         self.log.push(table);
-        if table == LOG_UB && (key & (SLO_KEY | SHI_KEY)) != 0 {
-            self.nsigned += 1;
+        if table == LOG_UB {
+            let tag = (key >> 40) as u32;
+            self.ub_tags |= ast::pick(tag == 0, UB_PLAIN_TAG, tag);
+            let bbit = bloom_bit(key as u32);
+            if tag == 0 || (key & (NN_KEY | UP_KEY | UP2_KEY)) != 0 {
+                self.ub_bloom |= bbit;
+            }
+            if (key & (LB_KEY | NZ_KEY)) != 0 {
+                self.lb_bloom |= bbit;
+            }
+            if (key & (SLO_KEY | SHI_KEY)) != 0 {
+                self.sr_bloom |= bbit;
+                self.nsigned += 1;
+            }
         }
+    }
+
+    @always_inline
+    const fn ub_has(self: &Self, key: u64) bool {
+        return self.ub.len() != 0 && (self.ub_tags & (key >> 40) as u32) != 0;
     }
 
     // ---- If-conversion and order facts ----
@@ -8974,7 +9051,7 @@ extend Opt {
             if s.op != u.op || s.ty != u.ty || s.aux != u.aux {
                 return NONE;
             }
-            let f = op_info(s.op).form;
+            let f = op_form(s.op);
             if f == F_JMP {
                 if b.edge_target(s.a) != b.edge_target(u.a) {
                     return NONE;
@@ -9113,7 +9190,7 @@ extend Opt {
             if t.op == O_ICONST || t.op == O_FCONST {
                 continue;
             }
-            let f = op_info(t.op).form;
+            let f = op_form(t.op);
             if lv::operand_a(f) {
                 t.a = self.val(t.a);
             }
@@ -9166,7 +9243,7 @@ extend Opt {
             ) {
                 continue;
             }
-            let f = op_info(u.op).form;
+            let f = op_form(u.op);
             if f != F_UN && f != F_BIN && f != F_CMP && f != F_TRI && f != F_PTRADD {
                 continue;
             }
@@ -9230,14 +9307,14 @@ extend Opt {
 
     const fn remap_inst_ops(self: &Self, t0: Inst) Inst {
         let mut t = t0;
-        let f = op_info(t.op).form;
-        if lv::operand_a(f) {
+        let m = lv::op_use_mask(t.op);
+        if (m & lv::U_A) != 0 {
             t.a = self.val(t.a);
         }
-        if lv::operand_b(f) {
+        if (m & lv::U_B) != 0 {
             t.b = self.val(t.b);
         }
-        if lv::operand_c(f) {
+        if (m & lv::U_C) != 0 {
             t.c = self.val(t.c);
         }
         return t;
@@ -9357,19 +9434,26 @@ extend Opt {
                     let sg = (head & 1) != 0;
                     let lo = b.field_ranges[3 * x + 1];
                     let hi = b.field_ranges[3 * x + 2];
-                    let nz = if sg {
-                        lo as i64 >= 1 || hi as i64 <= -1
+                    if mty == T_PTR {
+                        if !sg && lo >= 1 {
+                            self.enter(LOG_UB, NONNULL_KEY | i as u64, 1);
+                            self.enter(LOG_UB, NZ_KEY | i as u64, 1);
+                        }
                     } else {
-                        lo >= 1
-                    };
-                    if nz {
-                        self.enter(LOG_UB, NZ_KEY | i as u64, 1);
+                        let nz = if sg {
+                            lo as i64 >= 1 || hi as i64 <= -1
+                        } else {
+                            lo >= 1
+                        };
+                        if nz {
+                            self.enter(LOG_UB, NZ_KEY | i as u64, 1);
+                        }
                     }
                     break;
                 }
             }
         }
-        if b.field_rels.len() == 0 {
+        if b.field_rels.len() == 0 || mty == T_PTR {
             return;
         }
         let e0 = b.blocks[0];
@@ -9980,14 +10064,49 @@ extend Opt {
         if v == VNONE || (v & VFLAG) != 0 {
             return true;
         }
-        if self.nsigned != 0 {
+        if self.nsigned != 0 && (self.sr_bloom & bloom_bit(v)) != 0 {
             return false;
         }
         if (v & VPARAM) != 0 {
-            return param_range(b, v).is_none();
+            return b.ranges.len() == 0 || param_range(b, v).is_none();
         }
-        let op = b.insts[v as usize].op;
-        return op != O_ICONST && op != O_LOAD && op != O_CALL && op != O_ZEXT && op != O_SEXT && op != O_AND && op != O_LSHR && op != O_ASHR && op != O_UREM && op != O_UDIV && op != O_SREM && op != O_ICMP && (depth == 0 || op != O_SELECT && op != O_ADD && op != O_SUB && op != O_MUL);
+        let t = b.insts[v as usize];
+        let op = t.op;
+        if op == O_LOAD {
+            return (t.aux & (MEM_BOOL | MEM_RANGE)) == 0 && ((t.a & VPARAM) == 0 || b.refs.len() == 0 || t.c != 8 && t.c != 4) && (b.field_ranges.len() == 0 || !(v as usize < self.frz.len() && self.frz[v as usize] || v as usize < self.entry_fload.len() && self.entry_fload[v as usize] != 0));
+        }
+        if op == O_CALL {
+            return t.a as usize >= self.has_csum.len() || !self.has_csum[t.a as usize] || (self.csums[t.a as usize].ret_flags & (RET_RANGE | RET_BOOL)) == 0;
+        }
+        if op >= O_SDIV && op <= O_UREM || op == O_LSHR || op == O_ASHR {
+            return int_bits(b, t.b).is_none() || depth == 0 && op == O_SDIV;
+        }
+        return op != O_ICONST && op != O_ZEXT && op != O_SEXT && op != O_AND && op != O_ICMP && op != O_FCMP && (depth == 0 || op != O_SELECT && op != O_ADD && op != O_SUB && op != O_MUL && op != O_NEG);
+    }
+
+    const fn may_lbound_pos(self: &Self, b: &Body, v: Value) bool {
+        if v == VNONE || (v & VFLAG) != 0 {
+            return false;
+        }
+        let bb = bloom_bit(v);
+        if ((self.lb_bloom | self.sr_bloom) & bb) != 0 {
+            return true;
+        }
+        if (v & VPARAM) != 0 {
+            return b.ranges.len() != 0;
+        }
+        let t = b.insts[v as usize];
+        let op = t.op;
+        if op == O_ICONST || op == O_OR || op == O_ADD || op == O_SUB || op == O_XOR || op == O_ZEXT || op == O_SEXT || op == O_SELECT || op == O_MUL || op == O_NEG || op == O_SDIV {
+            return true;
+        }
+        if op == O_CALL {
+            return t.a as usize < self.has_csum.len() && self.has_csum[t.a as usize] && (self.csums[t.a as usize].ret_flags & (RET_RANGE | RET_BOOL)) != 0;
+        }
+        if op == O_LOAD && b.field_ranges.len() != 0 && (v as usize < self.frz.len() && self.frz[v as usize] || v as usize < self.entry_fload.len() && self.entry_fload[v as usize] != 0) {
+            return true;
+        }
+        return false;
     }
 
     // The signed range `(lo, hi)` of integer `v` (of at most 64 bits) here, `depth` operations deep: a
@@ -10018,7 +10137,7 @@ extend Opt {
         let mut lo = tmin;
         let mut hi = tmax;
         let mut known = false;
-        if self.nsigned != 0 {
+        if self.nsigned != 0 && (self.sr_bloom & bloom_bit(v)) != 0 {
             if let Some(f) = self.ub.get(&(SLO_KEY | v as u64)) {
                 lo = lo.max(clamp_i64(signed_bound(b, *f, w), tmin, tmax));
                 known = true;
@@ -10029,15 +10148,17 @@ extend Opt {
             }
         }
         // A parameter's range for the call (`param_range`): a signed one, or an unsigned one below the sign bit.
-        if let Some((sg, plo, phi)) = param_range(b, v) {
-            if sg {
-                lo = lo.max(sign_extend(plo, w));
-                hi = hi.min(sign_extend(phi, w));
-                known = true;
-            } else if phi <= tmax as u64 {
-                lo = lo.max(plo as i64);
-                hi = hi.min(phi as i64);
-                known = true;
+        if (v & VPARAM) != 0 && b.ranges.len() != 0 {
+            if let Some((sg, plo, phi)) = param_range(b, v) {
+                if sg {
+                    lo = lo.max(sign_extend(plo, w));
+                    hi = hi.min(sign_extend(phi, w));
+                    known = true;
+                } else if phi <= tmax as u64 {
+                    lo = lo.max(plo as i64);
+                    hi = hi.min(phi as i64);
+                    known = true;
+                }
             }
         }
         // A post-opt callee summary's return range (`BodySum`: `RET_RANGE` or `RET_BOOL`).
@@ -10080,7 +10201,7 @@ extend Opt {
             }
         }
         // At least 0: the unsigned least value the branches set is a signed one too (`len != 0`: `len - 1 >= 0`).
-        if known && lo >= 0 {
+        if known && lo >= 0 && (self.lb_bloom & bloom_bit(v)) != 0 && self.ub_has(LB_KEY) {
             if let Some(f) = self.ub.get(&(LB_KEY | v as u64)) {
                 let c = int_bits(b, *f >> 1).unwrap() & mask_of(w);
                 let c1 = c + (*f & 1) as u64;
@@ -10121,7 +10242,7 @@ extend Opt {
             let t = b.insts[v as usize];
             let m = mask_of(w);
             let mut r = Option::<(i64, i64)>::None;
-            if t.op == O_ICMP {
+            if t.op == O_ICMP || t.op == O_FCMP {
                 r = Some((0, 1));
             } else if t.op == O_ZEXT {
                 let w0 = type_bits(b.type_of(t.a), pk.ptr_bytes);
@@ -10251,6 +10372,23 @@ extend Opt {
                         r = Some((slo, mag - 1));
                     }
                 }
+            } else if depth != 0 && t.op == O_NEG && !self.no_srange(b, t.a, depth - 1) {
+                if let Some(a) = self.srange(pk, b, t.a, depth - 1) {
+                    if a.0 > tmin {
+                        r = Some((-a.1, -a.0));
+                    }
+                }
+            } else if depth != 0 && t.op == O_SDIV {
+                if let Some(kb) = int_bits(b, t.b) {
+                    let c = sign_extend(kb, w);
+                    if c > 0 {
+                        let (al, ah) = switch self.srange(pk, b, t.a, depth - 1) {
+                            Some(a) => a,
+                            None => (tmin, tmax),
+                        };
+                        r = Some((al / c, ah / c));
+                    }
+                }
             } else if depth != 0 && (t.op == O_ADD || t.op == O_SUB || t.op == O_MUL) && !self.no_srange(
                 b,
                 t.a,
@@ -10265,12 +10403,28 @@ extend Opt {
                             let rh = ha + hb;
                             if rl >= tmin && rh <= tmax {
                                 r = Some((rl as i64, rh as i64));
+                            } else if (t.aux & ARITH_NSW) != 0 {
+                                let tmin128 = tmin as i128;
+                                let tmax128 = tmax as i128;
+                                let cl = ast::pick(rl < tmin128, tmin128, ast::pick(rl > tmax128, tmax128, rl)) as i64;
+                                let ch = ast::pick(rh > tmax128, tmax128, ast::pick(rh < tmin128, tmin128, rh)) as i64;
+                                if cl <= ch {
+                                    r = Some((cl, ch));
+                                }
                             }
                         } else if t.op == O_SUB {
                             let rl = la - hb;
                             let rh = ha - lb;
                             if rl >= tmin && rh <= tmax {
                                 r = Some((rl as i64, rh as i64));
+                            } else if (t.aux & ARITH_NSW) != 0 {
+                                let tmin128 = tmin as i128;
+                                let tmax128 = tmax as i128;
+                                let cl = ast::pick(rl < tmin128, tmin128, ast::pick(rl > tmax128, tmax128, rl)) as i64;
+                                let ch = ast::pick(rh > tmax128, tmax128, ast::pick(rh < tmin128, tmin128, rh)) as i64;
+                                if cl <= ch {
+                                    r = Some((cl, ch));
+                                }
                             }
                         } else {
                             let p0 = la * lb;
@@ -10338,24 +10492,29 @@ extend Opt {
             return Some(k.unwrap() & m);
         }
         let mut best = Option::<u64>::None;
-        if let Some(f) = self.ub.get(&(LB_KEY | v as u64)) {
-            let c = int_bits(b, *f >> 1).unwrap() & width_mask(b.type_of(*f >> 1), pk.ptr_bytes);
-            // Above the type's greatest value: the block does not run.
-            best = Some(
-                if (*f & 1) == 0 || c == m {
-                    c
-                } else {
-                    c + 1
-                },
-            );
+        let lb_hit = (self.lb_bloom & bloom_bit(v)) != 0;
+        if lb_hit && self.ub_has(LB_KEY) {
+            if let Some(f) = self.ub.get(&(LB_KEY | v as u64)) {
+                let c = int_bits(b, *f >> 1).unwrap() & width_mask(b.type_of(*f >> 1), pk.ptr_bytes);
+                // Above the type's greatest value: the block does not run.
+                best = Some(
+                    if (*f & 1) == 0 || c == m {
+                        c
+                    } else {
+                        c + 1
+                    },
+                );
+            }
         }
-        if (best.is_none() || best.unwrap() == 0) && self.ub.get(&(NZ_KEY | v as u64)).is_some() {
+        if lb_hit && (best.is_none() || best.unwrap() == 0) && self.ub_has(NZ_KEY) && self.ub.get(&(NZ_KEY | v as u64)).is_some() {
             best = Some(1);
         }
         // An unsigned parameter's range for the call (a signed one is `srange`'s, below).
-        if let Some((sg, plo, _)) = param_range(b, v) {
-            if !sg && (best.is_none() || plo > best.unwrap()) {
-                best = Some(plo);
+        if (v & VPARAM) != 0 && b.ranges.len() != 0 {
+            if let Some((sg, plo, _)) = param_range(b, v) {
+                if !sg && (best.is_none() || plo > best.unwrap()) {
+                    best = Some(plo);
+                }
             }
         }
         // A signed range at or above 0 bounds the unsigned value from below too.
@@ -10500,8 +10659,8 @@ extend Opt {
             return Some(k.unwrap() & width_mask(b.type_of(v), pk.ptr_bytes));
         }
         let mut best = Option::<u64>::None;
-        let has_ub = self.ub.len() != 0;
-        if has_ub {
+        let has_ub = self.ub.len() != 0 && (self.ub_bloom & bloom_bit(v)) != 0;
+        if has_ub && (self.ub_tags & UB_PLAIN_TAG) != 0 {
             if let Some(f) = self.ub.get(&(v as u64)) {
                 let c = int_bits(b, *f >> 1).unwrap() & width_mask(b.type_of(*f >> 1), pk.ptr_bytes);
                 best = if (*f & 1) == 0 {
@@ -10515,36 +10674,42 @@ extend Opt {
             }
         }
         // An unsigned parameter's range for the call (a signed one is `srange`'s, below).
-        if let Some((sg, _, phi)) = param_range(b, v) {
-            if !sg && (best.is_none() || phi < best.unwrap()) {
-                best = Some(phi);
+        if (v & VPARAM) != 0 && b.ranges.len() != 0 {
+            if let Some((sg, _, phi)) = param_range(b, v) {
+                if !sg && (best.is_none() || phi < best.unwrap()) {
+                    best = Some(phi);
+                }
             }
         }
         // A value at least 0 as a signed one (`param_bounds`) clears its sign bit.
-        if has_ub && self.ub.get(&(NN_KEY | v as u64)).is_some() {
+        if has_ub && (self.ub_tags & (NN_KEY >> 40) as u32) != 0 && self.ub.get(&(NN_KEY | v as u64)).is_some() {
             let h = width_mask(b.type_of(v), pk.ptr_bytes) >> 1;
             if best.is_none() || h < best.unwrap() {
                 best = Some(h);
             }
         }
         // At most the bound of a value the branches keep it at most (`note_le`), below it where `v <u f` holds.
-        if depth != 0 && has_ub {
-            if let Some(f) = self.ub.get(&(UP_KEY | v as u64)) {
-                let mut u = self.ubound(pk, b, *f, depth - 1);
-                if u.is_some() && self.below(v, *f) {
-                    u = Some(u.unwrap().max(1) - 1);
-                }
-                if u.is_some() && (best.is_none() || u.unwrap() < best.unwrap()) {
-                    best = u;
+        if depth != 0 && has_ub && (self.ub_tags & ((UP_KEY | UP2_KEY) >> 40) as u32) != 0 {
+            if (self.ub_tags & (UP_KEY >> 40) as u32) != 0 {
+                if let Some(f) = self.ub.get(&(UP_KEY | v as u64)) {
+                    let mut u = self.ubound(pk, b, *f, depth - 1);
+                    if u.is_some() && self.below(v, *f) {
+                        u = Some(u.unwrap().max(1) - 1);
+                    }
+                    if u.is_some() && (best.is_none() || u.unwrap() < best.unwrap()) {
+                        best = u;
+                    }
                 }
             }
-            if let Some(f) = self.ub.get(&(UP2_KEY | v as u64)) {
-                let mut u = self.ubound(pk, b, *f, depth - 1);
-                if u.is_some() && self.below(v, *f) {
-                    u = Some(u.unwrap().max(1) - 1);
-                }
-                if u.is_some() && (best.is_none() || u.unwrap() < best.unwrap()) {
-                    best = u;
+            if (self.ub_tags & (UP2_KEY >> 40) as u32) != 0 {
+                if let Some(f) = self.ub.get(&(UP2_KEY | v as u64)) {
+                    let mut u = self.ubound(pk, b, *f, depth - 1);
+                    if u.is_some() && self.below(v, *f) {
+                        u = Some(u.unwrap().max(1) - 1);
+                    }
+                    if u.is_some() && (best.is_none() || u.unwrap() < best.unwrap()) {
+                        best = u;
+                    }
                 }
             }
         }
@@ -10797,10 +10962,145 @@ extend Opt {
             }
             return ast::pick(t.op == O_AND && (c & c.wrapping_add(1)) == 0 && hi <= c, t.a, VNONE);
         }
+        // Non-negative signed division/remainder equals unsigned division/remainder (which unlocks
+        // power-of-two shift/mask and unsigned magic without sign fixup). `ubound` already checks `srange`.
+        if t.op == O_SDIV || t.op == O_SREM {
+            let m = width_mask(t.ty, pk.ptr_bytes);
+            let half = m >> 1;
+            let a_ub = self.ubound(pk, b, t.a, UB_DEPTH);
+            if a_ub.is_some() && a_ub.unwrap() <= half {
+                let b_ub = self.ubound(pk, b, t.b, UB_DEPTH);
+                if b_ub.is_some() && b_ub.unwrap() <= half {
+                    let uop = ast::pick(t.op == O_SDIV, O_UDIV, O_UREM);
+                    b.insts[i as usize] = Inst {
+                        op: uop,
+                        ty: t.ty,
+                        aux: ast::pick(uop == O_UDIV, t.aux, 0u16),
+                        a: t.a,
+                        b: t.b,
+                        c: VNONE,
+                    };
+                    let k = int_bits(b, t.b);
+                    if k.is_some() {
+                        let c = k.unwrap() & m;
+                        if c != 0 && a_ub.unwrap() < c {
+                            if uop == O_UREM {
+                                return t.a;
+                            }
+                            b.insts[i as usize] = iconst(t.ty, 0);
+                        }
+                    }
+                    return VNONE;
+                }
+            }
+            // Signed division/remainder by -1 when dividend is proven strictly above `tmin`.
+            let k = int_bits(b, t.b);
+            if k.is_some() && (k.unwrap() & m) == m && !self.no_srange(b, t.a, UB_DEPTH) {
+                if let Some(sr) = self.srange(pk, b, t.a, UB_DEPTH) {
+                    let tmin = -((m >> 1) as i64) - 1;
+                    if sr.0 > tmin {
+                        b.insts[i as usize] = if t.op == O_SDIV {
+                            Inst { op: O_NEG, ty: t.ty, aux: 0, a: t.a, b: VNONE, c: VNONE }
+                        } else {
+                            iconst(t.ty, 0)
+                        };
+                    }
+                }
+            }
+            return VNONE;
+        }
+        // Arithmetic right shift of a non-negative integer is a logical right shift (`ubound` checks `srange`).
+        if t.op == O_ASHR {
+            let m = width_mask(t.ty, pk.ptr_bytes);
+            if let Some(hi) = self.ubound(pk, b, t.a, 2) {
+                if hi <= m >> 1 {
+                    let k = int_bits(b, t.b);
+                    if k.is_some() && (k.unwrap() & m) < type_bits(t.ty, pk.ptr_bytes) as u64 && hi >> (k.unwrap() & m) == 0 {
+                        b.insts[i as usize] = iconst(t.ty, 0);
+                    } else {
+                        b.insts[i as usize] = Inst { op: O_LSHR, ty: t.ty, aux: 0, a: t.a, b: t.b, c: VNONE };
+                    }
+                }
+            }
+            return VNONE;
+        }
+        // Sign extension of an integer whose source sign bit is known clear is a zero extension (`ubound` checks `srange`).
+        if t.op == O_SEXT && is_int(t.ty) {
+            let ft = b.type_of(t.a);
+            if is_int(ft) && ft != T_I128 && ft != T_PTR {
+                let try_ub = self.ub_has(UB_PLAIN_KEY | NN_KEY | UP_KEY | UP2_KEY | SLO_KEY | SHI_KEY | SHV_KEY) || b.ranges.len() != 0 || b.field_ranges.len() != 0 || (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && {
+                    let aop = b.insts[t.a as usize].op;
+                    aop == O_AND || aop == O_LSHR || aop == O_ZEXT || aop == O_UREM || aop == O_UDIV || aop == O_LOAD || aop == O_ICMP || aop == O_FCMP || aop == O_CALL || aop == O_SELECT || aop >= O_CLZ && aop <= O_POPCNT
+                };
+                if try_ub {
+                    let fm = width_mask(ft, pk.ptr_bytes);
+                    if let Some(hi) = self.ubound(pk, b, t.a, 2) {
+                        if hi <= fm >> 1 {
+                            b.insts[i as usize] = Inst { op: O_ZEXT, ty: t.ty, aux: 0, a: t.a, b: VNONE, c: VNONE };
+                        }
+                    }
+                }
+            }
+            return VNONE;
+        }
         if t.op == O_ICMP && t.aux <= C_UGE {
             let k = int_bits(b, t.b);
             let at = b.type_of(t.a);
-            if k.is_none() || is_vec(at) || at == T_I128 {
+            if is_vec(at) || at == T_I128 {
+                return VNONE;
+            }
+            // Two non-constant operands with disjoint ranges (`ubound(a) < lbound(b)` or signed ranges).
+            // Lazily query `lbound` first (gated by per-value `may_lbound_pos`) and cap depth at 1.
+            if k.is_none() {
+                let c = t.aux;
+                if c <= C_NE && !self.ub_has(LB_KEY | SLO_KEY | SHI_KEY | SHV_KEY | UB_PLAIN_KEY) && b.ranges.len() == 0 {
+                    return VNONE;
+                }
+                let d1: u32 = 1;
+                if (c <= C_NE || c >= C_SLT && c <= C_SGE) && !self.no_srange(b, t.a, d1) && !self.no_srange(b, t.b, d1) {
+                    if let Some((al, ah)) = self.srange(pk, b, t.a, d1) {
+                        if let Some((bl, bh)) = self.srange(pk, b, t.b, d1) {
+                            let yes = c == C_NE && (ah < bl || al > bh) || c == C_SLT && ah < bl || c == C_SLE && ah <= bl || c == C_SGT && al > bh || c == C_SGE && al >= bh;
+                            let no = c == C_EQ && (ah < bl || al > bh) || c == C_SLT && al >= bh || c == C_SLE && al > bh || c == C_SGT && ah <= bl || c == C_SGE && ah < bl;
+                            if yes || no {
+                                b.insts[i as usize] = iconst(t.ty, yes as u64);
+                                return VNONE;
+                            }
+                        }
+                    }
+                }
+                if c <= C_NE || c >= C_ULT && c <= C_UGE {
+                    let mut ab = false;
+                    let mut ale = false;
+                    if self.may_lbound_pos(b, t.b) {
+                        if let Some(lbv) = self.lbound(pk, b, t.b, d1) {
+                            if lbv > 0 {
+                                if let Some(uav) = self.ubound(pk, b, t.a, d1) {
+                                    ab = uav < lbv;
+                                    ale = uav <= lbv;
+                                }
+                            }
+                        }
+                    }
+                    let mut ba = false;
+                    let mut age = false;
+                    if !ab && !ale && self.may_lbound_pos(b, t.a) {
+                        if let Some(lav) = self.lbound(pk, b, t.a, d1) {
+                            if lav > 0 {
+                                if let Some(ubv) = self.ubound(pk, b, t.b, d1) {
+                                    ba = lav > ubv;
+                                    age = lav >= ubv;
+                                }
+                            }
+                        }
+                    }
+                    let yes = c == C_NE && (ab || ba) || c == C_ULT && ab || c == C_ULE && ale || c == C_UGT && ba || c == C_UGE && age;
+                    let no = c == C_EQ && (ab || ba) || c == C_ULT && age || c == C_ULE && ba || c == C_UGT && ale || c == C_UGE && ab;
+                    if yes || no {
+                        b.insts[i as usize] = iconst(t.ty, yes as u64);
+                        return VNONE;
+                    }
+                }
                 return VNONE;
             }
             // A signed compare that the value's signed range decides (a negative range too).
@@ -12449,6 +12749,13 @@ extend Opt {
         if v == VNONE || (v & VFLAG) != 0 {
             return 0;
         }
+        if self.ub_has(FKNOWN_KEY) {
+            if let Some(fk) = self.ub.get(&(FKNOWN_KEY | v as u64)) {
+                if (*fk & (AF_NONNAN | AF_FINITE) as u32) != 0 {
+                    return FC_NUMBER;
+                }
+            }
+        }
         if (v & VPARAM) != 0 {
             return if depth == 0 {
                 0
@@ -12551,6 +12858,15 @@ extend Opt {
     // operand itself. A minimum or maximum with a number operand takes it first (`VOP_NUMBER`): a NaN of
     // the other gives it in either order, and the target blends no lane for a NaN of its own.
     fn float_known(self: &mut Self, pk: &Package, b: &mut Body, i: u32, t: &mut Inst) bool {
+        if t.op == O_FCMP && !is_vec(b.type_of(t.a)) && t.a == t.b {
+            let finite = ((pk.fmath | b.fmath) & FM_FINITE) != 0;
+            if finite || self.fclass(pk, b, t.a, VNONE, 0, UB_DEPTH) == FC_NUMBER {
+                let res = t.aux == C_OEQ || t.aux == C_OLE || t.aux == C_OGE || t.aux == C_UEQ;
+                *t = iconst(t.ty, res as u64);
+                return true;
+            }
+            return false;
+        }
         let lt = ast::pick(is_vec(t.ty), lane_type(t.ty), t.ty);
         if lt != T_F32 && lt != T_F64 {
             return false;
@@ -12564,11 +12880,27 @@ extend Opt {
             } else {
                 VNONE
             };
-            if x == VNONE || (self.fclass(pk, b, x, VNONE, 0, UB_DEPTH) & FC_QUIET) == 0 {
-                return false;
+            if x != VNONE && (self.fclass(pk, b, x, VNONE, 0, UB_DEPTH) & FC_QUIET) != 0 {
+                self.repl[i as usize] = x;
+                return true;
             }
-            self.repl[i as usize] = x;
-            return true;
+            // Item 8: `x + (+0.0) == x` when `x` is proved non-NaN and `!= -0.0`.
+            let zp = if float_splat(b, t.b) == Some(0u64) {
+                t.a
+            } else if float_splat(b, t.a) == Some(0u64) {
+                t.b
+            } else {
+                VNONE
+            };
+            if zp != VNONE {
+                if let Some(fk) = self.ub.get(&(FKNOWN_KEY | zp as u64)) {
+                    if (*fk & (AF_NONNAN | AF_NO_NEG0) as u32) == (AF_NONNAN | AF_NO_NEG0) as u32 {
+                        self.repl[i as usize] = zp;
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
         if !minmax_vop(*t) {
             return false;
@@ -13221,7 +13553,7 @@ extend Opt {
         for e in 0..self.edges.len() {
             if b.edge_target(self.edges[e]) == k {
                 for q in 0..bk.param_len as u32 {
-                    self.prepl[(bk.param_start + q) as usize] = b.edge_arg(self.edges[e], q);
+                    self.prepl[(bk.param_start + q) as usize] = self.val(b.edge_arg(self.edges[e], q));
                 }
                 return true;
             }
@@ -13398,6 +13730,9 @@ extend Opt {
         // when `thread` changes nothing; when it does move an edge, line `self.kept = K_GRAPH` drops them.
         self.tdirty.truncate(0);
         let nb = b.blocks.len();
+        if nb <= 1 && (nb == 0 || self.pred_at[1] == self.pred_at[0]) {
+            return false;
+        }
         fill(&mut self.hdr, nb, false);
         self.dfirst.clear_keeping(KEEP_SLOTS);
         self.dcopy.clear_keeping(KEEP_SLOTS);
@@ -13405,9 +13740,13 @@ extend Opt {
         fill(&mut self.dedge, nb, NONE);
         self.dslots_ok = false;
         for k in 0..nb {
+            if self.rpo[k] == NONE {
+                continue;
+            }
             for x in self.pred_at[k]..self.pred_at[k + 1] {
-                if self.rpo[k] != NONE && self.dominates(k as u32, self.preds[x as usize]) {
+                if self.dominates(k as u32, self.preds[x as usize]) {
                     self.hdr[k] = true;
+                    break;
                 }
             }
         }
@@ -13429,11 +13768,12 @@ extend Opt {
         fill(&mut self.ireader, b.insts.len(), NONE);
         for k in 0..nb {
             let bk = b.blocks[k];
+            let k_u32 = k as u32;
+            let k_reach = self.rpo[k] != NONE;
             for i in bk.start..bk.start + bk.len {
                 let is_or = count && b.insts[i as usize].op == O_OR;
-                let u0 = self.ops_at[i as usize];
-                for u in 0..self.ops_at[i as usize + 1] - u0 {
-                    let v = self.ops[(u0 + u) as usize];
+                for u in self.ops_at[i as usize]..self.ops_at[i as usize + 1] {
+                    let v = self.ops[u as usize];
                     if v == VNONE {
                         continue;
                     }
@@ -13441,8 +13781,17 @@ extend Opt {
                         let q = (v & ~VPARAM) as usize;
                         self.pcount[q] = (self.pcount[q] + 1).min(2);
                         self.puser[q] = i;
-                        if self.pblock[q] != k as u32 {
-                            self.preader[q] = self.reader(self.preader[q], k as u32);
+                        if self.pblock[q] != k_u32 {
+                            let cur = self.preader[q];
+                            if cur != k_u32 && cur != MULTI {
+                                self.preader[q] = if !k_reach {
+                                    MULTI
+                                } else if cur == NONE {
+                                    k_u32
+                                } else {
+                                    self.reader(cur, k_u32)
+                                };
+                            }
                         }
                     } else {
                         let x = (v & ~VFLAG) as usize;
@@ -13452,8 +13801,17 @@ extend Opt {
                         if is_or {
                             self.in_or[x] = true;
                         }
-                        if self.blk_of[x] != k as u32 {
-                            self.ireader[x] = self.reader(self.ireader[x], k as u32);
+                        if self.blk_of[x] != k_u32 {
+                            let cur = self.ireader[x];
+                            if cur != k_u32 && cur != MULTI {
+                                self.ireader[x] = if !k_reach {
+                                    MULTI
+                                } else if cur == NONE {
+                                    k_u32
+                                } else {
+                                    self.reader(cur, k_u32)
+                                };
+                            }
                         }
                     }
                 }
@@ -13746,7 +14104,7 @@ extend Opt {
                 continue;
             }
             h = mix(h, t.op as u64 | t.ty as u64 << 8 | t.aux as u64 << 16);
-            let f = op_info(t.op).form;
+            let f = op_form(t.op);
             if f == F_CALL || f == F_PANIC {
                 h = mix(h, t.a);
             }
@@ -13793,7 +14151,7 @@ extend Opt {
             if s.op != u.op || s.ty != u.ty || s.aux != u.aux {
                 return false;
             }
-            let f = op_info(s.op).form;
+            let f = op_form(s.op);
             if f == F_CALL {
                 if s.a != u.a || !same_call_sig(b, s.b, u.b) {
                     return false;
@@ -13918,7 +14276,7 @@ extend Opt {
         for j in 0..ba.len {
             let i = ba.start + j;
             let mut t = b.insts[i as usize];
-            let f = op_info(t.op).form;
+            let f = op_form(t.op);
             let mut any = false;
             if f == F_CALL {
                 for q in 0..t.aux as u32 {
@@ -15463,7 +15821,7 @@ extend Opt {
                 let mut used_k: u8 = 0;
                 for ix in bk.start..bk.start + bk.len {
                     let mut u = b.insts[ix as usize];
-                    let fm = op_info(u.op).form;
+                    let fm = op_form(u.op);
                     let mut ch = false;
                     if lv::operand_a(fm) && (u.a & VPARAM) != 0 {
                         let q = u.a & ~VPARAM;
@@ -15869,7 +16227,7 @@ extend Opt {
             let mut used_k: u8 = 0;
             for ix in bk.start..bk.start + bk.len {
                 let mut u = b.insts[ix as usize];
-                let fm = op_info(u.op).form;
+                let fm = op_form(u.op);
                 let mut ch = false;
                 if lv::operand_a(fm) && (u.a & VPARAM) != 0 {
                     let q = u.a & ~VPARAM;
@@ -16049,28 +16407,54 @@ extend Opt {
     }
 
     // The value `v` stands for now.
-    const fn val(self: &Self, v: Value) Value {
-        if v == VNONE {
-            return v;
-        }
-        if (v & VPARAM) != 0 {
-            let r = self.prepl[(v & ~VPARAM) as usize];
-            return ast::pick(r == VNONE, v, r);
-        }
-        if (v & VFLAG) != 0 && self.frepl[(v & ~VFLAG) as usize] != VNONE {
-            return self.frepl[(v & ~VFLAG) as usize];
-        }
-        let r = self.repl[(v & ~VFLAG) as usize];
-        if r == VNONE {
-            return v;
-        }
-        if (r & VPARAM) != 0 {
-            let pr = self.prepl[(r & ~VPARAM) as usize];
-            if pr != VNONE {
-                return pr;
+    const fn val(self: &Self, v0: Value) Value {
+        let mut v = v0;
+        // Follow chains through `prepl` (set by `param_cycles` before the walk visits a value's
+        // definition) and `repl`/`frepl` (set when the walk forwards that definition).
+        for _ in 0..8 {
+            if v == VNONE {
+                return v;
             }
+            if (v & VPARAM) != 0 {
+                let p = (v & ~VPARAM) as usize;
+                let r = if p < self.prepl.len() {
+                    self.prepl[p]
+                } else {
+                    VNONE
+                };
+                if r == VNONE || r == v {
+                    return v;
+                }
+                v = r;
+                continue;
+            }
+            let idx = (v & ~VFLAG) as usize;
+            if (v & VFLAG) != 0 && idx < self.frepl.len() {
+                let fr = self.frepl[idx];
+                if fr != VNONE && fr != v {
+                    v = fr;
+                    continue;
+                }
+            }
+            let r = if idx < self.repl.len() {
+                self.repl[idx]
+            } else {
+                VNONE
+            };
+            if r == VNONE || r == DROPPED {
+                return v;
+            }
+            let nr = if (r & VPARAM) != 0 {
+                r
+            } else {
+                r | v & VFLAG
+            };
+            if nr == v {
+                return v;
+            }
+            v = nr;
         }
-        return r | v & VFLAG;
+        return v;
     }
 
     // The integer constant of type `ty` and bits `v` (truncated to it) the dominating blocks hold or the walk
@@ -16548,8 +16932,8 @@ extend Opt {
         return true;
     }
 
-    // Checked operation `i` of constants, or of an identity (`x + 0`, `x - 0`, `x * 1`, `x * 0`): its value
-    // and flag replaced by the result and a constant flag. Whether it folded.
+    // Checked operation `i` of constants, or of an identity (`x + 0`, `x - 0`, `x - x`, `x * 1`, `x * 0`):
+    // its value and flag replaced by the result and a constant flag. Whether it folded.
     fn fold_checked(self: &mut Self, pk: &Package, b: &mut Body, i: u32) bool {
         let t = b.insts[i as usize];
         if is_vec(t.ty) || t.ty == T_I128 {
@@ -16572,6 +16956,8 @@ extend Opt {
             let _ = le::int_fold(base, t.ty, pk.ptr_bytes, ca.unwrap(), cb.unwrap(), &mut r);
             val = self.constant(b, t.ty, r);
             flag = le::overflows(t.op, t.ty, pk.ptr_bytes, signed, ca.unwrap(), cb.unwrap()) as u64;
+        } else if t.op == O_SUBO && t.a == t.b {
+            val = self.constant(b, t.ty, 0);
         } else if cb.is_some() && (cb.unwrap() == 0 && t.op != O_MULO || cb.unwrap() == 1 && t.op == O_MULO) {
             val = t.a;
         } else if cb.is_some() && cb.unwrap() == 0 && t.op == O_MULO || ca.is_some() && ca.unwrap() == 0 && t.op == O_MULO {
@@ -16635,49 +17021,67 @@ extend Opt {
     // hoisting. Whether it changed.
     fn visit(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t0 = b.insts[i as usize];
+        if t0.op == O_ICONST || t0.op == O_FCONST || t0.op == O_SLOTADDR {
+            return self.number(pk, b, k, i);
+        }
         if t0.op == O_CALL && i as usize < self.nofx.len() {
             self.nofx[i as usize] = (self.call_fx(pk, b, t0) & (FX_WRITE | FX_ARG | FX_STALL | FX_PREEMPT)) == 0;
         }
         let mut t = self.remap_inst_ops(t0);
-        let f = op_info(t.op).form;
+        // Channel 2: ingest proved `O_ASSUME` into dominator-scoped fact tables (zero runtime cost).
+        if t.op == O_ASSUME {
+            b.insts[i as usize] = t;
+            self.ingest_assume(pk, b, t);
+            return !same(t, t0);
+        }
+        let m = lv::op_use_mask(t.op);
+        let has_pin = self.ub.len() != 0 && (self.ub_tags & UB_PLAIN_TAG) != 0;
         if !is_terminator(t.op) {
             let mark = t.op == O_SECRET || t.op == O_PUBLIC;
-            if lv::operand_a(f) {
-                t.a = self.select_arm(pk, b, k, t.a);
-                if !mark {
+            if (m & lv::U_A) != 0 {
+                if k != 0 && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && b.insts[t.a as usize].op == O_SELECT {
+                    t.a = self.select_arm(pk, b, k, t.a);
+                }
+                if has_pin && !mark && (self.ub_bloom & bloom_bit(t.a)) != 0 {
                     t.a = self.pinned_const(pk, b, t.a);
                 }
             }
-            if lv::operand_b(f) {
-                t.b = self.select_arm(pk, b, k, t.b);
-                if !mark {
+            if (m & lv::U_B) != 0 {
+                if k != 0 && (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && b.insts[t.b as usize].op == O_SELECT {
+                    t.b = self.select_arm(pk, b, k, t.b);
+                }
+                if has_pin && !mark && (self.ub_bloom & bloom_bit(t.b)) != 0 {
                     t.b = self.pinned_const(pk, b, t.b);
                 }
             }
-            if t.op == O_SELECT {
+            if has_pin && t.op == O_SELECT && (self.ub_bloom & bloom_bit(t.c)) != 0 {
                 t.c = self.pinned_const(pk, b, t.c);
             }
-        } else if t.op == O_SWITCH || t.op == O_RET && t.a != VNONE {
+        } else if has_pin && (t.op == O_SWITCH || t.op == O_RET && t.a != VNONE) && (self.ub_bloom & bloom_bit(t.a)) != 0 {
             t.a = self.pinned_const(pk, b, t.a);
         }
-        if f == F_CALL || f == F_CALLIND {
-            for q in 0..t.aux as u32 {
-                let at = (t.c + q) as usize;
-                b.pool[at] = self.val(b.pool[at]);
-            }
-        } else if f == F_VOP || f == F_ASM {
-            for q in 0..t.b {
-                let at = (t.a + q) as usize;
-                b.pool[at] = self.val(b.pool[at]);
+        if (m & lv::U_POOL) != 0 {
+            if t.op == O_CALL || t.op == O_CALLIND {
+                for q in 0..t.aux as u32 {
+                    let at = (t.c + q) as usize;
+                    b.pool[at] = self.val(b.pool[at]);
+                }
+            } else {
+                for q in 0..t.b {
+                    let at = (t.a + q) as usize;
+                    b.pool[at] = self.val(b.pool[at]);
+                }
             }
         }
         if is_terminator(t.op) {
-            b.succ_edges(t, &mut self.edges);
-            for e in 0..self.edges.len() {
-                let x = self.edges[e];
-                for q in 0..b.edge_nargs(x) {
-                    let at = (x + 2 + q) as usize;
-                    b.pool[at] = self.val(b.pool[at]);
+            if (m & lv::U_EDGE) != 0 {
+                let nec = edge_count(t);
+                for e in 0..nec {
+                    let x = edge_of(b, t, e);
+                    for q in 0..b.edge_nargs(x) {
+                        let at = (x + 2 + q) as usize;
+                        b.pool[at] = self.val(b.pool[at]);
+                    }
                 }
             }
             // A branch on a flag's `xor` with 1 (`!f`) is one on the flag, its edges swapped.
@@ -16799,359 +17203,470 @@ extend Opt {
             b.insts[i as usize] = t;
             return !same(t, t0);
         }
-        // A choice or a count by the bits of a lane-wise comparison's mask uses the comparison's lane mask,
-        // which stays in vector registers (`mask_choose`, `mask_count`); the bits sum each lane's bit where
-        // the target has no instruction for them (`mask_sum`). An unchecked gather of known lanes loads each
-        // lane itself (`gather_lanes`), and an integer lane of a vector load is a load of its own
-        // (`lane_load`).
-        if t.op == O_VEXTRACT && self.lane_load(pk, b, k, i, &mut t) || t.op == O_VOP && (self.mask_choose(
-            b,
-            k,
-            i,
-            &mut t,
-        ) || self.mask_sum(pk, b, k, i, &mut t) || self.gather_lanes(pk, b, k, i, &mut t) || self.lane0_access(
-            pk,
-            b,
-            k,
-            i,
-            &mut t,
-        )) || t.op == O_POPCNT && self.mask_count(b, k, i, &mut t) || (t.op == O_VOP || t.op == O_FADD) && self.float_known(
-            pk,
-            b,
-            i,
-            &mut t,
-        ) {
-            b.insts[i as usize] = t;
-            return true;
-        }
-        // A float minimum or maximum of the operands of one in scope is that one (a lane quieted for a
-        // minimum and for a maximum).
-        if minmax_vop(t) {
-            let h = value_hash(b, t);
-            let found = switch self.pure.get(&h) {
-                Some(v) => *v,
-                None => NONE,
-            };
-            if found != NONE && same_value(b, b.insts[found as usize], t) {
-                self.repl[i as usize] = found;
-                return true;
-            }
-            self.enter(LOG_PURE, h, i);
-        }
-        // A reference is never null (`nonnull`).
-        if t.op == O_ICMP && (t.aux == C_EQ || t.aux == C_NE) && (int_bits(b, t.b) == Some(0u64) && nonnull(
-            b,
-            t.a,
-            pk.ptr_bytes,
-        ) || int_bits(b, t.a) == Some(0u64) && nonnull(b, t.b, pk.ptr_bytes)) {
-            t = iconst(t.ty, (t.aux == C_NE) as u64);
-        }
-        // An `inbounds` `ptradd(base, off)` is null iff `base` is null (`PTR_INBOUNDS` cannot leave an
-        // allocation or wrap across 0, and a non-zero offset from null is UB). Testing `base` directly
-        // lets `ptradd` fold into loads/stores and lets dominating null checks eliminate the test.
-        if t.op == O_ICMP && (t.aux == C_EQ || t.aux == C_NE) && (int_bits(b, t.b) == Some(0u64) || int_bits(b, t.a) == Some(
-            0u64,
-        )) {
-            let z_rhs = int_bits(b, t.b) == Some(0u64);
-            let mut base = ast::pick(z_rhs, t.a, t.b);
-            let mut stripped = false;
-            for _ in 0..4 {
-                if is_op(b, base, O_PTRTOINT) && type_bits(b.type_of(base), pk.ptr_bytes) == pk.ptr_bytes * 8 && b.type_of(
-                    b.insts[base as usize].a,
-                ) == T_PTR {
-                    base = b.insts[base as usize].a;
-                    continue;
-                }
-                if is_op(b, base, O_PTRADD) && (b.insts[base as usize].aux & PTR_INBOUNDS) != 0 {
-                    base = b.insts[base as usize].a;
-                    stripped = true;
-                    continue;
-                }
-                break;
-            }
-            if stripped {
-                t.a = base;
-                t.b = self.constant(b, T_PTR, 0);
-            }
-        }
-        // An unsigned compare with a constant that the largest value of its other side settles (`umax_cmp`): a
-        // shift amount masked below the width, a bit count, a remainder.
-        if t.op == O_ICMP && t.aux >= C_ULT && t.aux <= C_UGE {
-            let r = umax_cmp(b, t, pk.ptr_bytes);
-            if r.is_some() {
-                t = iconst(t.ty, r.unwrap() as u64);
-            }
-        }
-        // An equality of a value from before the block with a constant that the branches into the block
-        // settle (`entry_fact`): the `None` test of an `Option` a loop that stops on `Some` returns. So is
-        // `x <u 1`, which is `x == 0`, and `x >=u 1` (a bounds check of index 0 after a length test).
-        let below1 = t.op == O_ICMP && (t.aux == C_ULT || t.aux == C_UGE) && int_bits(b, t.b) == Some(1u64);
-        if below1 && (t.a & VFLAG) == 0 && !((t.a & VPARAM) == 0 && (t.a as usize >= self.blk_of.len() || self.blk_of[t.a as usize] == k)) && int_bits(
-            b,
-            t.a,
-        ).is_none() {
-            let r = self.entry_fact(pk, b, k, t.a, 0, THREAD_DEPTH);
-            if r.is_some() {
-                t = iconst(t.ty, (r.unwrap() == (t.aux == C_ULT)) as u64);
-            }
-        } else if t.op == O_ICMP && (t.aux == C_EQ || t.aux == C_NE) {
-            let kb = int_bits(b, t.b);
-            let a = ast::pick(kb.is_some(), t.a, t.b);
-            let kc = if kb.is_some() {
-                kb
-            } else {
-                int_bits(b, t.a)
-            };
-            let local = (a & VFLAG) != 0 || (a & VPARAM) == 0 && (a as usize >= self.blk_of.len() || self.blk_of[a as usize] == k);
-            if kc.is_some() && int_bits(b, a).is_none() && !local {
-                let r = self.entry_fact(pk, b, k, a, kc.unwrap(), THREAD_DEPTH);
-                if r.is_some() {
-                    t = iconst(t.ty, (r.unwrap() == (t.aux == C_EQ)) as u64);
-                }
-            } else if kc.is_none() && !local && is_int(b.type_of(t.a)) {
-                // Two values from before the block (`a` is the second) that the branches into it settle to
-                // constants (`count_fact`): two lengths each tested against 32, then against each other.
-                let la = (t.a & VFLAG) != 0 || (t.a & VPARAM) == 0 && (t.a as usize >= self.blk_of.len() || self.blk_of[t.a as usize] == k);
-                let x = if la {
-                    Option::<u64>::None
-                } else {
-                    self.count_fact(pk, b, k, t.a)
-                };
-                if x.is_some() {
-                    let y = self.count_fact(pk, b, k, t.b);
-                    if y.is_some() {
-                        t = iconst(t.ty, (x.unwrap() == y.unwrap() == (t.aux == C_EQ)) as u64);
+        // Per-opcode pre-normalization before committing `t` into `b.insts[i]`.
+        if t.op == O_LOAD || t.op == O_STORE || t.op == O_PTRADD {
+            // Item 7: upgrade `O_LOAD` / `O_STORE` alignment from dominating proved `ALIGN_KEY`.
+            if t.op != O_PTRADD && self.ub_has(ALIGN_KEY) {
+                let (base, off) = address(b, t);
+                if let Some(al) = self.ub.get(&(ALIGN_KEY | base as u64)) {
+                    let a = al.min(6) as u16;
+                    let cur_a = t.aux & 0xF;
+                    if a > cur_a && (off & (1i64 << a as i64) - 1) == 0 {
+                        t.aux = t.aux & ~0xFu16 | a;
                     }
                 }
             }
-        }
-        // A load or a store through a constant index of a slot's address, its bytes inside the slot and aligned
-        // as the verifier asks: the index joins the offset (`simplify` keeps a slot's index, which may be past
-        // the slot on a path that never runs), so the access is a place of the slot for `recall` and the
-        // promotion.
-        if (t.op == O_LOAD || t.op == O_STORE) && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b != VNONE {
-            let pa = b.insts[t.a as usize];
-            let ix = int_bits(b, pa.b);
-            let mut base: i64 = 0;
-            let s = if ix.is_some() {
-                slot_place(b, pa.a, &mut base)
-            } else {
-                NONE
-            };
-            if s != NONE {
-                let rel = (t.c as i32) as i128 + pa.c as i32 + sign_extend(
-                    ix.unwrap(),
-                    type_bits(b.type_of(pa.b), pk.ptr_bytes),
-                ) as i128 * scale_of(pa);
-                let off = base as i128 + rel;
-                let vt = if t.op == O_LOAD {
-                    t.ty
+            // A load or a store through a constant index of a slot's address, its bytes inside the slot and aligned
+            // as the verifier asks: the index joins the offset (`simplify` keeps a slot's index, which may be past
+            // the slot on a path that never runs), so the access is a place of the slot for `recall` and the
+            // promotion.
+            if t.op != O_PTRADD && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b != VNONE {
+                let pa = b.insts[t.a as usize];
+                let ix = int_bits(b, pa.b);
+                let mut base: i64 = 0;
+                let s = if ix.is_some() {
+                    slot_place(b, pa.a, &mut base)
                 } else {
-                    b.type_of(t.b)
+                    NONE
                 };
-                let al = (t.aux & 15) as u64;
-                let sl = b.slots[s as usize];
-                if off >= 0 && off + type_bytes(vt, pk.ptr_bytes) <= sl.size && al <= sl.align_log2 as u64 && (off as u64 & (1u64 << al) - 1) == 0 && rel >= -0x80000000 && rel <= 0x7FFFFFFF {
-                    t.a = pa.a;
-                    t.c = rel as u32;
+                if s != NONE {
+                    let rel = (t.c as i32) as i128 + pa.c as i32 + sign_extend(
+                        ix.unwrap(),
+                        type_bits(b.type_of(pa.b), pk.ptr_bytes),
+                    ) as i128 * scale_of(pa);
+                    let off = base as i128 + rel;
+                    let vt = if t.op == O_LOAD {
+                        t.ty
+                    } else {
+                        b.type_of(t.b)
+                    };
+                    let al = (t.aux & 15) as u64;
+                    let sl = b.slots[s as usize];
+                    if off >= 0 && off + type_bytes(vt, pk.ptr_bytes) <= sl.size && al <= sl.align_log2 as u64 && (off as u64 & (1u64 << al) - 1) == 0 && rel >= -0x80000000 && rel <= 0x7FFFFFFF {
+                        t.a = pa.a;
+                        t.c = rel as u32;
+                    }
                 }
             }
-        }
-        // A load or a store through a constant offset from another address takes that address and the sum
-        // of the offsets: one place per base for `recall`, and an addressing mode for the code generator.
-        if (t.op == O_LOAD || t.op == O_STORE) && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b == VNONE {
-            let off = (t.c as i32) as i64 + (b.insts[t.a as usize].c as i32) as i64;
-            if off >= -0x80000000 && off <= 0x7FFFFFFF {
-                t.a = b.insts[t.a as usize].a;
-                t.c = off as u32;
-            }
-        }
-        // Through an indexed address with an offset (a field of an element): that address without the
-        // offset, made right before it once, and the offset joins the access's (`ldr x, [x, #off]` on
-        // arm64 after one `add`; the accesses of other fields share the address). Not for an address moved
-        // or made in this walk: its place in the instructions is not where it runs.
-        // An indexed address from an indexed address with an offset (an element of a row at an offset) the
-        // same: the rows' elements at one index are then one address and constant offsets (`lir::slp` packs
-        // their loads).
-        if (t.op == O_LOAD || t.op == O_STORE || t.op == O_PTRADD && t.b != VNONE) && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b != VNONE && b.insts[t.a as usize].c != 0 && !self.moved[t.a as usize] && !slot_based(
-            b,
-            b.insts[t.a as usize].a,
-        ) {
-            let pa = b.insts[t.a as usize];
-            let off = (t.c as i32) as i64 + (pa.c as i32) as i64;
-            if off >= -0x80000000 && off <= 0x7FFFFFFF {
-                let mut q = switch self.unbiased.get(&t.a) {
-                    Some(x) => *x,
-                    None => NONE,
-                };
-                if q == NONE {
-                    q = self.before(
-                        b,
-                        self.blk_of[t.a as usize],
-                        t.a,
-                        Inst { op: O_PTRADD, ty: pa.ty, aux: pa.aux & PTR_SCALE, a: pa.a, b: pa.b, c: 0 },
-                    );
-                    self.unbiased.insert(t.a, q);
-                }
-                t.a = q;
-                t.c = off as u32;
-                if t.op == O_PTRADD {
-                    // `q` may leave the object: no longer in bounds of its base.
-                    t.aux &= ~PTR_INBOUNDS;
+            // A load or a store through a constant offset from another address takes that address and the sum
+            // of the offsets: one place per base for `recall`, and an addressing mode for the code generator.
+            if t.op != O_PTRADD && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b == VNONE {
+                let off = (t.c as i32) as i64 + (b.insts[t.a as usize].c as i32) as i64;
+                if off >= -0x80000000 && off <= 0x7FFFFFFF {
+                    t.a = b.insts[t.a as usize].a;
+                    t.c = off as u32;
                 }
             }
-        }
-        b.insts[i as usize] = t;
-        // A copy or a fill of no byte does nothing.
-        let size = if t.op == O_MEMCPY || t.op == O_MEMSET {
-            int_bits(b, t.c)
-        } else {
-            Option::<u64>::None
-        };
-        if size.is_some() && size.unwrap() == 0 {
-            self.repl[i as usize] = DROPPED;
-            return true;
-        }
-        // A copy of 1, 2, 4 or 8 bytes is a load and a store of an integer that size, untagged (the bytes
-        // of any type): the load reads before the store writes, as a copy of overlapping bytes must.
-        if t.op == O_MEMCPY && size.is_some() && (t.aux & MEM_VOLATILE) == 0 {
-            let n = size.unwrap();
-            let ty = if n == 1 {
-                T_I8
-            } else if n == 2 {
-                T_I16
-            } else if n == 4 {
-                T_I32
-            } else if n == 8 {
-                T_I64
-            } else {
-                T_NONE
-            };
-            let wait = ty != T_NONE && self.wait_copies && (self.slot_copy(b, t.a) || self.slot_copy(b, t.b));
-            self.waited = self.waited || wait;
-            if ty != T_NONE && !wait {
-                let v = self.before(b, k, i, Inst { op: O_LOAD, ty: ty, aux: 0, a: t.b, b: VNONE, c: 0 });
-                t = Inst { op: O_STORE, ty: T_NONE, aux: 0, a: t.a, b: v, c: 0 };
-                b.insts[i as usize] = t;
-            }
-        }
-        // A fill of 1, 2, 4 or 8 bytes with a constant byte is a store of the integer of those bytes.
-        let fill = if t.op == O_MEMSET && (t.aux & MEM_VOLATILE) == 0 {
-            int_bits(b, t.b)
-        } else {
-            Option::<u64>::None
-        };
-        if size.is_some() && fill.is_some() {
-            let n = size.unwrap();
-            if n == 1 || n == 2 || n == 4 || n == 8 {
-                let ty = int_type(n as u32);
-                let v = self.constant(b, ty, (fill.unwrap() & 0xFF) * 0x0101010101010101 & width_mask(ty, 8));
-                // At a constant offset from an address: that address and the offset.
-                let (base, off) = if is_op(b, t.a, O_PTRADD) && b.insts[t.a as usize].b == VNONE {
-                    (b.insts[t.a as usize].a, b.insts[t.a as usize].c)
-                } else {
-                    (t.a, 0u32)
-                };
-                t = Inst { op: O_STORE, ty: T_NONE, aux: 0, a: base, b: v, c: off };
-                b.insts[i as usize] = t;
-            }
-        }
-        if t.op == O_MEMCPY && (t.aux & MEM_VOLATILE) == 0 && size.is_some() && self.result_into(pk, b, k, i, t) {
-            return true;
-        }
-        if t.op == O_MEMCPY && (t.aux & MEM_VOLATILE) == 0 && size.is_some() {
-            // A copy of the bytes a copy of as many wrote, with no write since (neither memory state
-            // changed): a copy of that copy's source, which holds them still when that copy did not
-            // overlap it (no move, or one between two private memories), as a move (the source may be
-            // the destination's bytes). The source copy may then go.
-            let m = self.recall(t.b, self.pprior, T_NONE, self.tprior, 0);
-            let mut fwd = false;
-            if m != VNONE {
-                let c = b.insts[m as usize];
-                let ca = self.base(b, c.a);
-                let cb = self.base(b, c.b);
-                let apart = (c.aux & MEM_OVERLAP) == 0 || ca != NONE && cb != NONE && ca != cb;
-                if c.op == O_MEMCPY && c.a == t.b && int_bits(b, c.c) == size && c.b != t.b && apart {
-                    t.b = c.b;
-                    t.aux |= MEM_OVERLAP;
-                    b.insts[i as usize] = t;
-                    fwd = true;
-                }
-            }
-            if !fwd {
-                // Single-write non-escaping slot populated by a dominating copy whose source is clean up to `i`.
-                let sb = self.base(b, t.b) as usize;
-                if sb != NONE as usize && !self.sesc[sb] && self.wat[sb + 1] - self.wat[sb] == 1 {
-                    let w = self.wl[self.wat[sb] as usize];
-                    let off = self.base_off(t.b);
-                    let sz = size.unwrap() as i64;
-                    if w.copy != NONE && w.off == off && w.end == off + sz && w.blk != k && self.dominates(w.blk, k) && self.inner[k as usize] == self.inner[w.blk as usize] && self.repl[w.copy as usize] == VNONE {
-                        let c = b.insts[w.copy as usize];
-                        let src = self.val(c.b);
-                        if c.op == O_MEMCPY && (c.aux & MEM_VOLATILE) == 0 && src != VNONE && src != t.b && self.base(
+            // Through an indexed address with an offset (a field of an element): that address without the
+            // offset, made right before it once, and the offset joins the access's (`ldr x, [x, #off]` on
+            // arm64 after one `add`; the accesses of other fields share the address). Not for an address moved
+            // or made in this walk: its place in the instructions is not where it runs.
+            // An indexed address from an indexed address with an offset (an element of a row at an offset) the
+            // same: the rows' elements at one index are then one address and constant offsets (`lir::slp` packs
+            // their loads).
+            if (t.op != O_PTRADD || t.b != VNONE) && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b != VNONE && b.insts[t.a as usize].c != 0 && !self.moved[t.a as usize] && !slot_based(
+                b,
+                b.insts[t.a as usize].a,
+            ) {
+                let pa = b.insts[t.a as usize];
+                let off = (t.c as i32) as i64 + (pa.c as i32) as i64;
+                if off >= -0x80000000 && off <= 0x7FFFFFFF {
+                    let mut q = switch self.unbiased.get(&t.a) {
+                        Some(x) => *x,
+                        None => NONE,
+                    };
+                    if q == NONE {
+                        q = self.before(
                             b,
-                            src,
-                        ) != sb as u32 && self.copy_src_clean(pk, b, w.copy, w.blk, k, i, src, sz, true) {
-                            t.b = src;
-                            t.aux |= MEM_OVERLAP;
-                            b.insts[i as usize] = t;
+                            self.blk_of[t.a as usize],
+                            t.a,
+                            Inst { op: O_PTRADD, ty: pa.ty, aux: pa.aux & PTR_SCALE, a: pa.a, b: pa.b, c: 0 },
+                        );
+                        self.unbiased.insert(t.a, q);
+                    }
+                    t.a = q;
+                    t.c = off as u32;
+                    if t.op == O_PTRADD {
+                        // `q` may leave the object: no longer in bounds of its base.
+                        t.aux &= ~PTR_INBOUNDS;
+                    }
+                }
+            }
+        } else if t.op == O_ICMP {
+            // A reference or prover-assumed non-null pointer is never null (`nonnull` / `NONNULL_KEY`).
+            if t.aux == C_EQ || t.aux == C_NE {
+                let has_nn = self.ub_has(NONNULL_KEY);
+                if int_bits(b, t.b) == Some(0u64) && (nonnull(b, t.a, pk.ptr_bytes) || has_nn && self.ub.get(
+                    &(NONNULL_KEY | t.a as u64),
+                ).is_some()) || int_bits(b, t.a) == Some(0u64) && (nonnull(b, t.b, pk.ptr_bytes) || has_nn && self.ub.get(
+                    &(NONNULL_KEY | t.b as u64),
+                ).is_some()) {
+                    t = iconst(t.ty, (t.aux == C_NE) as u64);
+                }
+            }
+            // An `inbounds` `ptradd(base, off)` is null iff `base` is null (`PTR_INBOUNDS` cannot leave an
+            // allocation or wrap across 0, and a non-zero offset from null is UB). Testing `base` directly
+            // lets `ptradd` fold into loads/stores and lets dominating null checks eliminate the test.
+            if t.op == O_ICMP && (t.aux == C_EQ || t.aux == C_NE) && (int_bits(b, t.b) == Some(0u64) || int_bits(b, t.a) == Some(
+                0u64,
+            )) {
+                let z_rhs = int_bits(b, t.b) == Some(0u64);
+                let mut base = ast::pick(z_rhs, t.a, t.b);
+                let mut stripped = false;
+                for _ in 0..4 {
+                    if is_op(b, base, O_PTRTOINT) && type_bits(b.type_of(base), pk.ptr_bytes) == pk.ptr_bytes * 8 && b.type_of(
+                        b.insts[base as usize].a,
+                    ) == T_PTR {
+                        base = b.insts[base as usize].a;
+                        continue;
+                    }
+                    if is_op(b, base, O_PTRADD) && (b.insts[base as usize].aux & PTR_INBOUNDS) != 0 {
+                        base = b.insts[base as usize].a;
+                        stripped = true;
+                        continue;
+                    }
+                    break;
+                }
+                if stripped {
+                    t.a = base;
+                    t.b = self.constant(b, T_PTR, 0);
+                }
+            }
+            // Item 5: non-wrapping arithmetic comparisons (`x +nuw y <u x` is false; `x +nsw k <s x` for `k >= 0` is false).
+            if t.op == O_ICMP && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
+                let ta = b.insts[t.a as usize];
+                if ta.op == O_ADD && (ta.aux & (ARITH_NUW | ARITH_NSW)) != 0 && !is_vec(ta.ty) {
+                    if (ta.aux & ARITH_NUW) != 0 && (ta.a == t.b || ta.b == t.b) {
+                        if t.aux == C_ULT {
+                            t = iconst(t.ty, 0);
+                        } else if t.aux == C_UGE {
+                            t = iconst(t.ty, 1);
+                        }
+                    } else if (ta.aux & ARITH_NSW) != 0 && ta.a == t.b {
+                        if let Some(kc) = int_bits(b, ta.b) {
+                            let w = type_bits(ta.ty, pk.ptr_bytes);
+                            if w > 0 && w <= 64 {
+                                let sk = sign_extend(kc, w);
+                                if sk >= 0 && t.aux == C_SLT {
+                                    t = iconst(t.ty, 0);
+                                } else if sk >= 0 && t.aux == C_SGE {
+                                    t = iconst(t.ty, 1);
+                                } else if sk > 0 && t.aux == C_SGT {
+                                    t = iconst(t.ty, 1);
+                                } else if sk > 0 && t.aux == C_SLE {
+                                    t = iconst(t.ty, 0);
+                                }
+                            }
                         }
                     }
                 }
             }
-            // Keyed by the destination and both states after the copy; not in `recent`, whose places
-            // `carry` keeps across writes that do not touch them, as a source's write would.
-            self.enter(LOG_MEM, place_hash(t.a, self.pstate, T_NONE, self.tstate[0], 0), self.places.len() as u32);
-            self.places.push(
-                Place { addr: t.a, off: self.pstate, ty: T_NONE, tag: 0, state: self.tstate[0], val: i, mem: 0 },
-            );
-            if i as usize < self.copy_st.len() {
-                self.copy_st[i as usize] = self.tstate[0];
-                self.copy_pst[i as usize] = self.pstate;
+            // An unsigned compare with a constant that the largest value of its other side settles (`umax_cmp`): a
+            // shift amount masked below the width, a bit count, a remainder.
+            if t.op == O_ICMP && t.aux >= C_ULT && t.aux <= C_UGE {
+                let r = umax_cmp(b, t, pk.ptr_bytes);
+                if r.is_some() {
+                    t = iconst(t.ty, r.unwrap() as u64);
+                }
             }
-        }
-        // Record constant-byte `O_MEMSET` under its destination and post-write memory states so
-        // immediately following loads (even on escaping slots) fold to the filled constant.
-        if t.op == O_MEMSET && (t.aux & MEM_VOLATILE) == 0 && size.is_some() && fill.is_some() {
-            self.enter(LOG_MEM, place_hash(t.a, self.pstate, T_NONE, self.tstate[0], 0), self.places.len() as u32);
-            self.places.push(
-                Place { addr: t.a, off: self.pstate, ty: T_NONE, tag: 0, state: self.tstate[0], val: i, mem: 0 },
-            );
-        }
-        // Clear MEM_OVERLAP when the destination and source are proven disjoint (separate private
-        // memories, a non-leaking stack slot against a pointer not derived from it, or non-overlapping
-        // constant offsets within the same private memory).
-        if t.op == O_MEMCPY && (t.aux & MEM_OVERLAP) != 0 {
-            let ca = self.base(b, t.a);
-            let cb = self.base(b, t.b);
-            let sa = if (t.a & (VPARAM | VFLAG)) == 0 && t.a as usize < self.pder.len() {
-                self.pder[t.a as usize]
-            } else {
-                NONE
-            };
-            let sb = if (t.b & (VPARAM | VFLAG)) == 0 && t.b as usize < self.pder.len() {
-                self.pder[t.b as usize]
-            } else {
-                NONE
-            };
-            let a_foreign = sa != NONE && !self.pleak[sa as usize] && ((t.b & (VPARAM | VFLAG)) != 0 || t.b as usize < self.pder.len() && self.pder[t.b as usize] != sa);
-            let b_foreign = sb != NONE && !self.pleak[sb as usize] && ((t.a & (VPARAM | VFLAG)) != 0 || t.a as usize < self.pder.len() && self.pder[t.a as usize] != sb);
-            let mut same_apart = false;
-            if ca != NONE && ca == cb && size.is_some() {
-                let diff = self.base_off(t.a) - self.base_off(t.b);
-                let dist = if diff < 0 {
-                    0i64.wrapping_sub(diff)
+            // An equality of a value from before the block with a constant that the branches into the block
+            // settle (`entry_fact`): the `None` test of an `Option` a loop that stops on `Some` returns. So is
+            // `x <u 1`, which is `x == 0`, and `x >=u 1` (a bounds check of index 0 after a length test).
+            let below1 = t.op == O_ICMP && (t.aux == C_ULT || t.aux == C_UGE) && int_bits(b, t.b) == Some(1u64);
+            if below1 && (t.a & VFLAG) == 0 && !((t.a & VPARAM) == 0 && (t.a as usize >= self.blk_of.len() || self.blk_of[t.a as usize] == k)) && int_bits(
+                b,
+                t.a,
+            ).is_none() {
+                let r = self.entry_fact(pk, b, k, t.a, 0, THREAD_DEPTH);
+                if r.is_some() {
+                    t = iconst(t.ty, (r.unwrap() == (t.aux == C_ULT)) as u64);
+                }
+            } else if t.op == O_ICMP && (t.aux == C_EQ || t.aux == C_NE) {
+                let kb = int_bits(b, t.b);
+                let a = ast::pick(kb.is_some(), t.a, t.b);
+                let kc = if kb.is_some() {
+                    kb
                 } else {
-                    diff
+                    int_bits(b, t.a)
                 };
-                same_apart = dist as u64 >= size.unwrap();
+                let local = (a & VFLAG) != 0 || (a & VPARAM) == 0 && (a as usize >= self.blk_of.len() || self.blk_of[a as usize] == k);
+                if kc.is_some() && int_bits(b, a).is_none() && !local {
+                    let r = self.entry_fact(pk, b, k, a, kc.unwrap(), THREAD_DEPTH);
+                    if r.is_some() {
+                        t = iconst(t.ty, (r.unwrap() == (t.aux == C_EQ)) as u64);
+                    }
+                } else if kc.is_none() && !local && is_int(b.type_of(t.a)) {
+                    // Two values from before the block (`a` is the second) that the branches into it settle to
+                    // constants (`count_fact`): two lengths each tested against 32, then against each other.
+                    let la = (t.a & VFLAG) != 0 || (t.a & VPARAM) == 0 && (t.a as usize >= self.blk_of.len() || self.blk_of[t.a as usize] == k);
+                    let x = if la {
+                        Option::<u64>::None
+                    } else {
+                        self.count_fact(pk, b, k, t.a)
+                    };
+                    if x.is_some() {
+                        let y = self.count_fact(pk, b, k, t.b);
+                        if y.is_some() {
+                            t = iconst(t.ty, (x.unwrap() == y.unwrap() == (t.aux == C_EQ)) as u64);
+                        }
+                    }
+                }
             }
-            if ca != NONE && cb != NONE && ca != cb || a_foreign || b_foreign || same_apart {
-                t.aux &= ~MEM_OVERLAP;
+        } else if t.op == O_AND {
+            // Item 9: fold `x & k` to `0` when all bits of `k` are proved known-zero on `x`.
+            if self.ub_has(KZERO_LO_KEY | KZERO_HI_KEY) && !is_vec(t.ty) && t.ty != T_I128 {
+                if let Some(kc) = int_bits(b, t.b) {
+                    let kz = self.known_zero_bits(t.a);
+                    let m = width_mask(t.ty, pk.ptr_bytes);
+                    if (kz & (kc & m)) == (kc & m) {
+                        t = iconst(t.ty, 0);
+                    }
+                }
+            }
+        } else if t.op == O_MUL {
+            // Item 5: exact-division algebraic identity (`(x /exact c) * c == x`).
+            if !is_vec(t.ty) {
+                if (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
+                    let da = b.insts[t.a as usize];
+                    if (da.op == O_UDIV || da.op == O_SDIV) && da.aux == DIV_EXACT && da.b == t.b {
+                        self.repl[i as usize] = da.a;
+                        return true;
+                    }
+                }
+                if (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE {
+                    let db = b.insts[t.b as usize];
+                    if (db.op == O_UDIV || db.op == O_SDIV) && db.aux == DIV_EXACT && db.b == t.a {
+                        self.repl[i as usize] = db.a;
+                        return true;
+                    }
+                }
+            }
+        } else if t.op == O_UDIV || t.op == O_SDIV {
+            // Item 5: exact-division algebraic identity (`(x *nuw/nsw c) /exact c == x`).
+            if t.aux == DIV_EXACT && !is_vec(t.ty) && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
+                let ma = b.insts[t.a as usize];
+                let need = ast::pick(t.op == O_UDIV, ARITH_NUW, ARITH_NSW);
+                if ma.op == O_MUL && (ma.aux & need) != 0 {
+                    if ma.b == t.b {
+                        self.repl[i as usize] = ma.a;
+                        return true;
+                    }
+                    if ma.a == t.b {
+                        self.repl[i as usize] = ma.b;
+                        return true;
+                    }
+                }
+            }
+        } else if t.op == O_VEXTRACT || t.op == O_VOP || t.op == O_POPCNT || t.op == O_FADD || t.op == O_FCMP {
+            // A choice or a count by the bits of a lane-wise comparison's mask uses the comparison's lane mask,
+            // which stays in vector registers (`mask_choose`, `mask_count`); the bits sum each lane's bit where
+            // the target has no instruction for them (`mask_sum`). An unchecked gather of known lanes loads each
+            // lane itself (`gather_lanes`), and an integer lane of a vector load is a load of its own
+            // (`lane_load`).
+            if t.op == O_VEXTRACT && self.lane_load(pk, b, k, i, &mut t) || t.op == O_VOP && (self.mask_choose(
+                b,
+                k,
+                i,
+                &mut t,
+            ) || self.mask_sum(pk, b, k, i, &mut t) || self.gather_lanes(pk, b, k, i, &mut t) || self.lane0_access(
+                pk,
+                b,
+                k,
+                i,
+                &mut t,
+            )) || t.op == O_POPCNT && self.mask_count(b, k, i, &mut t) || (t.op == O_VOP || t.op == O_FADD || t.op == O_FCMP) && self.float_known(
+                pk,
+                b,
+                i,
+                &mut t,
+            ) {
                 b.insts[i as usize] = t;
+                return true;
+            }
+            // A float minimum or maximum of the operands of one in scope is that one (a lane quieted for a
+            // minimum and for a maximum).
+            if minmax_vop(t) {
+                let h = value_hash(b, t);
+                let found = switch self.pure.get(&h) {
+                    Some(v) => *v,
+                    None => NONE,
+                };
+                if found != NONE && same_value(b, b.insts[found as usize], t) {
+                    self.repl[i as usize] = found;
+                    return true;
+                }
+                self.enter(LOG_PURE, h, i);
+            }
+        }
+        b.insts[i as usize] = t;
+        if t.op == O_MEMCPY || t.op == O_MEMSET {
+            // A copy or a fill of no byte does nothing.
+            let size = int_bits(b, t.c);
+            if size.is_some() && size.unwrap() == 0 {
+                self.repl[i as usize] = DROPPED;
+                return true;
+            }
+            // A copy of 1, 2, 4 or 8 bytes is a load and a store of an integer that size, untagged (the bytes
+            // of any type): the load reads before the store writes, as a copy of overlapping bytes must.
+            if t.op == O_MEMCPY && size.is_some() && (t.aux & MEM_VOLATILE) == 0 {
+                let n = size.unwrap();
+                let ty = if n == 1 {
+                    T_I8
+                } else if n == 2 {
+                    T_I16
+                } else if n == 4 {
+                    T_I32
+                } else if n == 8 {
+                    T_I64
+                } else {
+                    T_NONE
+                };
+                let wait = ty != T_NONE && self.wait_copies && (self.slot_copy(b, t.a) || self.slot_copy(b, t.b));
+                self.waited = self.waited || wait;
+                if ty != T_NONE && !wait {
+                    let v = self.before(b, k, i, Inst { op: O_LOAD, ty: ty, aux: 0, a: t.b, b: VNONE, c: 0 });
+                    t = Inst { op: O_STORE, ty: T_NONE, aux: 0, a: t.a, b: v, c: 0 };
+                    b.insts[i as usize] = t;
+                }
+            }
+            // A fill of 1, 2, 4 or 8 bytes with a constant byte is a store of the integer of those bytes.
+            let fill = if t.op == O_MEMSET && (t.aux & MEM_VOLATILE) == 0 {
+                int_bits(b, t.b)
+            } else {
+                Option::<u64>::None
+            };
+            if size.is_some() && fill.is_some() {
+                let n = size.unwrap();
+                if n == 1 || n == 2 || n == 4 || n == 8 {
+                    let ty = int_type(n as u32);
+                    let v = self.constant(b, ty, (fill.unwrap() & 0xFF) * 0x0101010101010101 & width_mask(ty, 8));
+                    // At a constant offset from an address: that address and the offset.
+                    let (base, off) = if is_op(b, t.a, O_PTRADD) && b.insts[t.a as usize].b == VNONE {
+                        (b.insts[t.a as usize].a, b.insts[t.a as usize].c)
+                    } else {
+                        (t.a, 0u32)
+                    };
+                    t = Inst { op: O_STORE, ty: T_NONE, aux: 0, a: base, b: v, c: off };
+                    b.insts[i as usize] = t;
+                }
+            }
+            if t.op == O_MEMCPY && (t.aux & MEM_VOLATILE) == 0 && size.is_some() && self.result_into(pk, b, k, i, t) {
+                return true;
+            }
+            if t.op == O_MEMCPY && (t.aux & MEM_VOLATILE) == 0 && size.is_some() {
+                // A copy of the bytes a copy of as many wrote, with no write since (neither memory state
+                // changed): a copy of that copy's source, which holds them still when that copy did not
+                // overlap it (no move, or one between two private memories), as a move (the source may be
+                // the destination's bytes). The source copy may then go.
+                let m = self.recall(t.b, self.pprior, T_NONE, self.tprior, 0);
+                let mut fwd = false;
+                if m != VNONE {
+                    let c = b.insts[m as usize];
+                    let ca = self.base(b, c.a);
+                    let cb = self.base(b, c.b);
+                    let apart = (c.aux & MEM_OVERLAP) == 0 || ca != NONE && cb != NONE && ca != cb;
+                    if c.op == O_MEMCPY && c.a == t.b && int_bits(b, c.c) == size && c.b != t.b && apart {
+                        t.b = c.b;
+                        t.aux |= MEM_OVERLAP;
+                        b.insts[i as usize] = t;
+                        fwd = true;
+                    }
+                }
+                if !fwd {
+                    // Single-write non-escaping slot populated by a dominating copy whose source is clean up to `i`.
+                    let sb = self.base(b, t.b) as usize;
+                    if sb != NONE as usize && !self.sesc[sb] && self.wat[sb + 1] - self.wat[sb] == 1 {
+                        let w = self.wl[self.wat[sb] as usize];
+                        let off = self.base_off(t.b);
+                        let sz = size.unwrap() as i64;
+                        if w.copy != NONE && w.off == off && w.end == off + sz && w.blk != k && self.dominates(w.blk, k) && self.inner[k as usize] == self.inner[w.blk as usize] && self.repl[w.copy as usize] == VNONE {
+                            let c = b.insts[w.copy as usize];
+                            let src = self.val(c.b);
+                            if c.op == O_MEMCPY && (c.aux & MEM_VOLATILE) == 0 && src != VNONE && src != t.b && self.base(
+                                b,
+                                src,
+                            ) != sb as u32 && self.copy_src_clean(pk, b, w.copy, w.blk, k, i, src, sz, true) {
+                                t.b = src;
+                                t.aux |= MEM_OVERLAP;
+                                b.insts[i as usize] = t;
+                            }
+                        }
+                    }
+                }
+                // Keyed by the destination and both states after the copy; not in `recent`, whose places
+                // `carry` keeps across writes that do not touch them, as a source's write would.
+                self.enter(LOG_MEM, place_hash(t.a, self.pstate, T_NONE, self.tstate[0], 0), self.places.len() as u32);
+                self.places.push(
+                    Place { addr: t.a, off: self.pstate, ty: T_NONE, tag: 0, state: self.tstate[0], val: i, mem: 0 },
+                );
+                if i as usize < self.copy_st.len() {
+                    self.copy_st[i as usize] = self.tstate[0];
+                    self.copy_pst[i as usize] = self.pstate;
+                }
+            }
+            // Record constant-byte `O_MEMSET` under its destination and post-write memory states so
+            // immediately following loads (even on escaping slots) fold to the filled constant.
+            if t.op == O_MEMSET && (t.aux & MEM_VOLATILE) == 0 && size.is_some() && fill.is_some() {
+                self.enter(LOG_MEM, place_hash(t.a, self.pstate, T_NONE, self.tstate[0], 0), self.places.len() as u32);
+                self.places.push(
+                    Place { addr: t.a, off: self.pstate, ty: T_NONE, tag: 0, state: self.tstate[0], val: i, mem: 0 },
+                );
+            }
+            // Clear MEM_OVERLAP when the destination and source are proven disjoint (separate private
+            // memories, a non-leaking stack slot against a pointer not derived from it, or non-overlapping
+            // constant offsets within the same private memory).
+            if t.op == O_MEMCPY && (t.aux & MEM_OVERLAP) != 0 {
+                let ca = self.base(b, t.a);
+                let cb = self.base(b, t.b);
+                let sa = if (t.a & (VPARAM | VFLAG)) == 0 && t.a as usize < self.pder.len() {
+                    self.pder[t.a as usize]
+                } else {
+                    NONE
+                };
+                let sb = if (t.b & (VPARAM | VFLAG)) == 0 && t.b as usize < self.pder.len() {
+                    self.pder[t.b as usize]
+                } else {
+                    NONE
+                };
+                let a_foreign = sa != NONE && !self.pleak[sa as usize] && ((t.b & (VPARAM | VFLAG)) != 0 || t.b as usize < self.pder.len() && self.pder[t.b as usize] != sa);
+                let b_foreign = sb != NONE && !self.pleak[sb as usize] && ((t.a & (VPARAM | VFLAG)) != 0 || t.a as usize < self.pder.len() && self.pder[t.a as usize] != sb);
+                let mut same_apart = false;
+                if ca != NONE && ca == cb && size.is_some() {
+                    let diff = self.base_off(t.a) - self.base_off(t.b);
+                    let dist = if diff < 0 {
+                        0i64.wrapping_sub(diff)
+                    } else {
+                        diff
+                    };
+                    same_apart = dist as u64 >= size.unwrap();
+                }
+                if ca != NONE && cb != NONE && ca != cb || a_foreign || b_foreign || same_apart {
+                    t.aux &= ~MEM_OVERLAP;
+                    b.insts[i as usize] = t;
+                }
             }
         }
         if t.op == O_CALL || t.op == O_CALLIND {
+            // Channel 4: ingest callee `BodySum` float flags and parameter-relative return facts.
+            if t.op == O_CALL && t.a as usize < self.has_csum.len() && self.has_csum[t.a as usize] {
+                let cs = self.csums[t.a as usize];
+                if (cs.ret_flags & (RET_FLOAT_NONNAN | RET_FLOAT_FINITE | RET_FLOAT_NONNEG | RET_FLOAT_NONEG0)) != 0 {
+                    let ff = (cs.ret_flags >> 3 & 0xF) as u32;
+                    let prev = switch self.ub.get(&(FKNOWN_KEY | i as u64)) {
+                        Some(v) => *v,
+                        None => 0u32,
+                    };
+                    self.enter(LOG_UB, FKNOWN_KEY | i as u64, prev | ff);
+                }
+                if cs.ret_rel != 0 {
+                    let lc = (cs.ret_rel >> 16) - 1;
+                    let pi = cs.ret_rel & 0xFFFF;
+                    if pi < t.aux as u32 {
+                        let arg = b.pool[(t.c + pi) as usize];
+                        self.ingest_ret_rel(pk, b, i, arg, lc as u16);
+                    }
+                }
+            }
             t = self.copied_args(pk, b, i);
         }
         if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 {
@@ -17741,10 +18256,13 @@ extend Opt {
             if b.insts[i as usize].op == O_ICMP && self.icmp_select(pk, b, k, i) {
                 return true;
             }
-            let rr = self.range_fold(pk, b, i);
-            if rr != VNONE {
-                self.repl[i as usize] = rr;
-                return true;
+            let rop = b.insts[i as usize].op;
+            if rop == O_ICMP || rop == O_SUB || rop >= O_SDIV && rop <= O_AND || rop == O_LSHR || rop == O_ASHR || rop == O_SEXT {
+                let rr = self.range_fold(pk, b, i);
+                if rr != VNONE {
+                    self.repl[i as usize] = rr;
+                    return true;
+                }
             }
             if b.insts[i as usize].op == O_ICMP && self.flag_test(b, k, i) {
                 if self.repl[i as usize] == VNONE {
@@ -17801,13 +18319,16 @@ extend Opt {
             )) {
                 return true;
             }
-            if lop == O_MUL || lop == O_UDIV || lop == O_UREM {
+            if lop == O_MUL || lop == O_UDIV || lop == O_UREM || lop == O_SDIV && b.insts[i as usize].aux == DIV_EXACT {
                 self.pow2(b, i);
             }
             let lop2 = b.insts[i as usize].op;
             if lop2 == O_LSHR || lop2 == O_SHL || lop2 == O_ASHR {
                 self.shift_pair(pk, b, k, i);
-            } else if lop2 == O_ADD || lop2 == O_SUB {
+            } else if (lop2 == O_ADD || lop2 == O_SUB || lop2 == O_MUL || lop2 == O_AND || lop2 == O_OR || lop2 == O_XOR) && int_bits(
+                b,
+                b.insts[i as usize].b,
+            ).is_some() {
                 self.add_pair(pk, b, i);
             } else if lop2 == O_PTRADD && self.inner[k as usize] != NONE {
                 self.split_base(b, k, i);
@@ -18545,12 +19066,43 @@ extend Opt {
     // counter steps).
     fn add_pair(self: &mut Self, pk: &Package, b: &mut Body, i: u32) {
         let t = b.insts[i as usize];
-        if t.op != O_ADD && t.op != O_SUB || !is_int(t.ty) || t.ty == T_I128 || (t.a & (VPARAM | VFLAG)) != 0 {
+        let bits = type_bits(t.ty, pk.ptr_bytes);
+        if !is_int(t.ty) || t.ty == T_I128 || (t.a & (VPARAM | VFLAG)) != 0 {
             return;
         }
         let x = b.insts[t.a as usize];
         let k2 = int_bits(b, t.b);
-        if x.op != O_ADD && x.op != O_SUB || x.ty != t.ty || k2.is_none() {
+        if x.ty != t.ty || k2.is_none() {
+            return;
+        }
+        if t.op == O_MUL || t.op == O_AND || t.op == O_OR || t.op == O_XOR {
+            if x.op != t.op {
+                return;
+            }
+            let k1 = int_bits(b, x.b);
+            if k1.is_none() {
+                return;
+            }
+            let (a, c) = (k1.unwrap(), k2.unwrap());
+            let r = if t.op == O_MUL {
+                a.wrapping_mul(c)
+            } else if t.op == O_AND {
+                a & c
+            } else if t.op == O_OR {
+                a | c
+            } else {
+                a ^ c
+            };
+            let rv = trunc_bits(r, bits);
+            let kv = self.constant(b, t.ty, rv);
+            b.insts[i as usize] = Inst { op: t.op, ty: t.ty, aux: 0, a: x.a, b: kv, c: VNONE };
+            let f = simplify(pk, b, i);
+            if f != VNONE {
+                self.repl[i as usize] = f;
+            }
+            return;
+        }
+        if t.op != O_ADD && t.op != O_SUB || x.op != O_ADD && x.op != O_SUB {
             return;
         }
         let k1 = int_bits(b, x.b);
@@ -18567,7 +19119,7 @@ extend Opt {
         } else {
             0u64.wrapping_sub(k2.unwrap())
         };
-        let kv = self.constant(b, t.ty, trunc_bits(s1.wrapping_add(s2), type_bits(t.ty, pk.ptr_bytes)));
+        let kv = self.constant(b, t.ty, trunc_bits(s1.wrapping_add(s2), bits));
         b.insts[i as usize] = Inst { op: O_ADD, ty: t.ty, aux: 0, a: x.a, b: kv, c: VNONE };
     }
 
@@ -18677,10 +19229,8 @@ extend Opt {
             b.insts[i as usize] = Inst { op: t.op, ty: t.ty, aux: 0, a: x.a, b: sv, c: VNONE };
             return;
         }
-        if t.op == O_ASHR || x.op != ast::pick(t.op == O_LSHR, O_SHL, O_LSHR) || k.is_none() || k.unwrap() == 0 || k.unwrap() >= bits || int_bits(
-            b,
-            x.b,
-        ) != k {
+        let back_ok = t.op == O_LSHR && x.op == O_SHL || t.op == O_SHL && (x.op == O_LSHR || x.op == O_ASHR);
+        if !back_ok || k.is_none() || k.unwrap() == 0 || k.unwrap() >= bits || int_bits(b, x.b) != k {
             return;
         }
         let ones = trunc_bits(0xFFFFFFFFFFFFFFFF, bits as u32);
@@ -18693,11 +19243,42 @@ extend Opt {
         b.insts[i as usize] = Inst { op: O_AND, ty: t.ty, aux: 0, a: x.a, b: mv, c: VNONE };
     }
 
-    // Instruction `i`, an integer product, unsigned quotient or unsigned remainder by a power of two:
-    // in place a shift left, a shift right or a mask.
+    // Instruction `i`, an integer product, unsigned quotient or unsigned remainder by a power of two
+    // (scalar or 128-bit): in place a shift left, a shift right or a mask.
     fn pow2(self: &mut Self, b: &mut Body, i: u32) {
         let t = b.insts[i as usize];
-        if t.op != O_MUL && t.op != O_UDIV && t.op != O_UREM || !is_int(t.ty) || t.ty == T_I128 {
+        if t.op != O_MUL && t.op != O_UDIV && t.op != O_UREM && !(t.op == O_SDIV && t.aux == DIV_EXACT) || !is_int(t.ty) {
+            return;
+        }
+        if t.ty == T_I128 {
+            let w = wide_of(b, t.b);
+            if w.is_none() {
+                return;
+            }
+            let (yl, yh) = w.unwrap();
+            let lo_pow = yh == 0 && yl > 1 && (yl & yl - 1) == 0;
+            let hi_pow = yl == 0 && yh != 0 && (yh & yh - 1) == 0;
+            if !lo_pow && !hi_pow {
+                return;
+            }
+            let k: u64 = if lo_pow {
+                yl.trailing_zeros() as u64
+            } else {
+                64 + yh.trailing_zeros() as u64
+            };
+            if t.op == O_UREM {
+                let (ml, mh) = if lo_pow {
+                    (yl - 1, 0u64)
+                } else {
+                    (~0u64, yh - 1)
+                };
+                let mv = self.wconstant(b, ml, mh);
+                b.insts[i as usize] = Inst { op: O_AND, ty: T_I128, aux: 0, a: t.a, b: mv, c: VNONE };
+                return;
+            }
+            let sv = self.wconstant(b, k, 0);
+            let op = ast::pick(t.op == O_MUL, O_SHL, O_LSHR);
+            b.insts[i as usize] = Inst { op: op, ty: T_I128, aux: 0, a: t.a, b: sv, c: VNONE };
             return;
         }
         let c = int_bits(b, t.b);
@@ -18705,6 +19286,16 @@ extend Opt {
             return;
         }
         let y = c.unwrap();
+        if t.op == O_SDIV {
+            let bits = type_bits(t.ty, 8);
+            let half = mask_of(bits) >> 1;
+            if y < 2 || y > half {
+                return;
+            }
+            let s = self.constant(b, t.ty, y.trailing_zeros() as u64);
+            b.insts[i as usize] = Inst { op: O_ASHR, ty: t.ty, aux: 0, a: t.a, b: s, c: VNONE };
+            return;
+        }
         if t.op == O_UREM {
             let m = self.constant(b, t.ty, y - 1);
             b.insts[i as usize] = Inst { op: O_AND, ty: t.ty, aux: 0, a: t.a, b: m, c: VNONE };
@@ -18712,7 +19303,251 @@ extend Opt {
         }
         let s = self.constant(b, t.ty, y.trailing_zeros() as u64);
         let op = ast::pick(t.op == O_MUL, O_SHL, O_LSHR);
-        b.insts[i as usize] = Inst { op: op, ty: t.ty, aux: 0, a: t.a, b: s, c: VNONE };
+        let ax = ast::pick(t.op == O_UDIV && t.aux == DIV_EXACT, SH_EXACT, 0u16);
+        b.insts[i as usize] = Inst { op: op, ty: t.ty, aux: ax, a: t.a, b: s, c: VNONE };
+    }
+
+    // Channel 2: ingest one proved `O_ASSUME` into dominator-scoped fact tables.
+    fn ingest_assume(self: &mut Self, pk: &Package, b: &Body, t: Inst) {
+        if t.a == VNONE || (t.a & VFLAG) != 0 {
+            return;
+        }
+        if t.aux == AK_COND {
+            self.enter(LOG_COND, t.a, 1);
+            self.cond_parts(pk, b, t.a, true, 4);
+            self.assume_cond_extra(pk, b, t.a, 4);
+        } else if (t.aux & AK_MASK) == AK_FLOAT {
+            let ff = (t.aux & 0xF) as u32;
+            let prev = switch self.ub.get(&(FKNOWN_KEY | t.a as u64)) {
+                Some(v) => *v,
+                None => 0u32,
+            };
+            self.enter(LOG_UB, FKNOWN_KEY | t.a as u64, prev | ff);
+        } else if (t.aux & AK_MASK) == AK_ALIGN {
+            let al = (t.aux & 0x3F) as u32;
+            let prev = switch self.ub.get(&(ALIGN_KEY | t.a as u64)) {
+                Some(v) => *v,
+                None => 0u32,
+            };
+            if al > prev {
+                self.enter(LOG_UB, ALIGN_KEY | t.a as u64, al);
+            }
+        }
+    }
+
+    fn note_kzero(self: &mut Self, v: Value, mask: u64) {
+        if v == VNONE || (v & VFLAG) != 0 || mask == 0 {
+            return;
+        }
+        let lo = (mask & 0xFFFFFFFFu64) as u32;
+        let hi = (mask >> 32) as u32;
+        if lo != 0 {
+            let prev = switch self.ub.get(&(KZERO_LO_KEY | v as u64)) {
+                Some(x) => *x,
+                None => 0u32,
+            };
+            self.enter(LOG_UB, KZERO_LO_KEY | v as u64, prev | lo);
+        }
+        if hi != 0 {
+            let prev = switch self.ub.get(&(KZERO_HI_KEY | v as u64)) {
+                Some(x) => *x,
+                None => 0u32,
+            };
+            self.enter(LOG_UB, KZERO_HI_KEY | v as u64, prev | hi);
+        }
+    }
+
+    const fn known_zero_bits(self: &Self, v: Value) u64 {
+        if v == VNONE || (v & VFLAG) != 0 {
+            return 0;
+        }
+        let lo = switch self.ub.get(&(KZERO_LO_KEY | v as u64)) {
+            Some(x) => (*x) as u64,
+            None => 0u64,
+        };
+        let hi = switch self.ub.get(&(KZERO_HI_KEY | v as u64)) {
+            Some(x) => (*x) as u64,
+            None => 0u64,
+        };
+        return hi << 32 | lo;
+    }
+
+    fn note_align_ptr(self: &mut Self, b: &Body, v: Value, align: u64) {
+        if align < 2 || (align & align - 1) != 0 {
+            return;
+        }
+        let al = align.trailing_zeros().min(30) as u32;
+        if (v & (VPARAM | VFLAG)) == 0 && v != VNONE && b.insts[v as usize].op == O_PTRTOINT {
+            let pv = b.insts[v as usize].a;
+            if pv != VNONE && (pv & VFLAG) == 0 {
+                let prev = switch self.ub.get(&(ALIGN_KEY | pv as u64)) {
+                    Some(x) => *x,
+                    None => 0u32,
+                };
+                if al > prev {
+                    self.enter(LOG_UB, ALIGN_KEY | pv as u64, al);
+                }
+            }
+        }
+    }
+
+    fn assume_cond_extra(self: &mut Self, pk: &Package, b: &Body, c: Value, depth: u32) {
+        if c == VNONE || (c & (VPARAM | VFLAG)) != 0 {
+            return;
+        }
+        let t = b.insts[c as usize];
+        if t.op == O_AND && depth != 0 {
+            self.assume_cond_extra(pk, b, t.a, depth - 1);
+            self.assume_cond_extra(pk, b, t.b, depth - 1);
+            return;
+        }
+        if t.op == O_ICMP && !is_vec(b.type_of(t.a)) {
+            // Non-null pointer: `p != 0`.
+            if t.aux == C_NE && b.type_of(t.a) == T_PTR {
+                if int_bits(b, t.b) == Some(0u64) && (t.a & VFLAG) == 0 {
+                    self.enter(LOG_UB, NONNULL_KEY | t.a as u64, 1);
+                } else if int_bits(b, t.a) == Some(0u64) && (t.b & VFLAG) == 0 {
+                    self.enter(LOG_UB, NONNULL_KEY | t.b as u64, 1);
+                }
+            }
+            // Known-zero bits and alignment from `(x & mask) == 0` or `(x % k) == 0`.
+            if t.aux == C_EQ {
+                let lhs = if int_bits(b, t.b) == Some(0u64) {
+                    t.a
+                } else if int_bits(b, t.a) == Some(0u64) {
+                    t.b
+                } else {
+                    VNONE
+                };
+                if lhs != VNONE && (lhs & (VPARAM | VFLAG)) == 0 {
+                    let lt = b.insts[lhs as usize];
+                    let m = width_mask(lt.ty, pk.ptr_bytes);
+                    if lt.op == O_AND {
+                        if let Some(km) = int_bits(b, lt.b) {
+                            let mk = km & m;
+                            self.note_kzero(lt.a, mk);
+                            if mk > 0 && (mk + 1 & mk) == 0 {
+                                self.note_align_ptr(b, lt.a, mk + 1);
+                            }
+                        } else if let Some(km) = int_bits(b, lt.a) {
+                            let mk = km & m;
+                            self.note_kzero(lt.b, mk);
+                            if mk > 0 && (mk + 1 & mk) == 0 {
+                                self.note_align_ptr(b, lt.b, mk + 1);
+                            }
+                        }
+                    } else if lt.op == O_UREM || lt.op == O_SREM {
+                        if let Some(kd) = int_bits(b, lt.b) {
+                            let d = kd & m;
+                            if d >= 2 && (d & d - 1) == 0 {
+                                self.note_kzero(lt.a, d - 1);
+                                self.note_align_ptr(b, lt.a, d);
+                            }
+                        }
+                    }
+                }
+            }
+            // Known-zero high bits from `x <u 2^k` or `x <=u 2^k - 1`.
+            if (t.aux == C_ULT || t.aux == C_ULE) && (t.a & VFLAG) == 0 {
+                if let Some(kc) = int_bits(b, t.b) {
+                    let m = width_mask(b.type_of(t.a), pk.ptr_bytes);
+                    let hi = if t.aux == C_ULT {
+                        if (kc & m) == 0 {
+                            0u64
+                        } else {
+                            (kc & m) - 1
+                        }
+                    } else {
+                        kc & m
+                    };
+                    if hi < m {
+                        let bits = 64 - hi.leading_zeros() as u32;
+                        if bits < 64 {
+                            self.note_kzero(t.a, m & ~((1u64 << bits as u64) - 1));
+                        }
+                    }
+                }
+            }
+        } else if t.op == O_FCMP && !is_vec(b.type_of(t.a)) {
+            // Ordered float comparison proves both operands non-NaN (`AF_NONNAN`), and `>= 0.0` / `> 0.0` adds sign facts.
+            if t.aux >= C_OEQ && t.aux <= C_OGE {
+                let mut fa = AF_NONNAN as u32;
+                let mut fb = AF_NONNAN as u32;
+                let fty = b.type_of(t.a);
+                let zero_a = const_bits(b, t.a).is_some() && (const_bits(b, t.a).unwrap() & ~(1u64 << (type_bits(fty, 8) - 1) as u64)) == 0;
+                let zero_b = const_bits(b, t.b).is_some() && (const_bits(b, t.b).unwrap() & ~(1u64 << (type_bits(fty, 8) - 1) as u64)) == 0;
+                if zero_b && t.aux == C_OGE {
+                    fa |= AF_NONNEG;
+                } else if zero_b && t.aux == C_OGT {
+                    fa |= AF_NONNEG | AF_NO_NEG0;
+                } else if zero_a && t.aux == C_OLE {
+                    fb |= AF_NONNEG;
+                } else if zero_a && t.aux == C_OLT {
+                    fb |= AF_NONNEG | AF_NO_NEG0;
+                }
+                if (t.a & VFLAG) == 0 {
+                    let pa = switch self.ub.get(&(FKNOWN_KEY | t.a as u64)) {
+                        Some(v) => *v,
+                        None => 0u32,
+                    };
+                    self.enter(LOG_UB, FKNOWN_KEY | t.a as u64, pa | fa);
+                }
+                if (t.b & VFLAG) == 0 {
+                    let pb = switch self.ub.get(&(FKNOWN_KEY | t.b as u64)) {
+                        Some(v) => *v,
+                        None => 0u32,
+                    };
+                    self.enter(LOG_UB, FKNOWN_KEY | t.b as u64, pb | fb);
+                }
+            }
+        }
+    }
+
+    // Channel 4: ingest callee `BodySum.ret_rel` (`res <lc> arg`) into scoped `rel` / `ub` / `eq`.
+    fn ingest_ret_rel(self: &mut Self, pk: &Package, b: &Body, res: Value, arg: Value, lc: u16) {
+        if res == VNONE || arg == VNONE || (arg & VFLAG) != 0 || b.type_of(res) != b.type_of(arg) {
+            return;
+        }
+        if lc == C_EQ {
+            self.enter(LOG_EQ, eq_key(res, arg), 1);
+            self.note_le(res, arg);
+            self.note_le(arg, res);
+        } else if lc == C_NE {
+            self.enter(LOG_EQ, eq_key(res, arg), 0);
+        } else if lc == C_ULT {
+            self.enter(LOG_REL, rel_key(res, arg), 1);
+            self.enter(LOG_UB, NZ_KEY | arg as u64, 1);
+            self.note_le(res, arg);
+        } else if lc == C_ULE {
+            self.note_le(res, arg);
+        } else if lc == C_UGT {
+            self.enter(LOG_REL, rel_key(arg, res), 1);
+            self.enter(LOG_UB, NZ_KEY | res as u64, 1);
+            self.note_le(arg, res);
+        } else if lc == C_UGE {
+            self.note_le(arg, res);
+        } else if lc == C_SLT && self.nonneg(pk, b, res) {
+            self.enter(LOG_REL, rel_key(res, arg), 1);
+            self.note_le(res, arg);
+        } else if lc == C_SLE && self.nonneg(pk, b, res) {
+            self.note_le(res, arg);
+        }
+    }
+
+    // The 128-bit constant `(lo, hi)`, made in the entry block once per value.
+    fn wconstant(self: &mut Self, b: &mut Body, lo: u64, hi: u64) Value {
+        let h = mix(mix(O_WCONST as u64 | T_I128 as u64 << 8, lo), hi);
+        let f = switch self.made.get(&h) {
+            Some(y) => *y,
+            None => NONE,
+        };
+        if f != NONE && wide_of(b, f) == Some((lo, hi)) {
+            return f;
+        }
+        let w = b.words.len() as u32;
+        b.words.push(lo);
+        b.words.push(hi);
+        return self.add_const(b, Inst { op: O_WCONST, ty: T_I128, aux: 0, a: w, b: 2, c: VNONE }, h);
     }
 
     // Store `i` of block `k`, the last of stores of pieces of one integer value `x` (`x as u8`,
@@ -20520,29 +21355,46 @@ extend Opt {
     }
 
     // Whether value `v` is read by instructions and edges of block `k` alone.
-    fn only_in(self: &mut Self, b: &Body, v: Value, k: u32) bool {
+    const fn only_in(self: &mut Self, b: &Body, v: Value, k: u32) bool {
         return self.only_step(b, v, NONE, k);
     }
 
     // Whether counter `q` of header `h` is read only there and by `next`, its step.
-    fn only_step(self: &mut Self, b: &Body, q: Value, next: Value, h: u32) bool {
+    const fn only_step(self: &mut Self, b: &Body, q: Value, next: Value, h: u32) bool {
         for j in 0..b.blocks.len() {
+            if j as u32 == h {
+                continue;
+            }
             let bj = b.blocks[j];
             for i in bj.start..bj.start + bj.len {
-                if i == next || j as u32 == h {
+                if i == next {
                     continue;
                 }
-                lv::uses(b, b.insts[i as usize], &mut self.uses);
-                for u in 0..self.uses.len() {
-                    if self.uses[u] == q {
-                        return false;
+                let t = b.insts[i as usize];
+                let m = lv::op_use_mask(t.op);
+                if (m & lv::U_A) != 0 && t.a == q || (m & lv::U_B) != 0 && t.b == q || (m & lv::U_C) != 0 && t.c == q {
+                    return false;
+                }
+                if (m & lv::U_POOL) != 0 {
+                    let (s, n) = if t.op == O_CALL || t.op == O_CALLIND {
+                        (t.c as usize, t.aux as usize)
+                    } else {
+                        (t.a as usize, t.b as usize)
+                    };
+                    for u in s..s + n {
+                        if b.pool[u] == q {
+                            return false;
+                        }
                     }
                 }
-                b.succ_edges(b.insts[i as usize], &mut self.edges);
-                for e in 0..self.edges.len() {
-                    for x in 0..b.edge_nargs(self.edges[e]) {
-                        if b.edge_arg(self.edges[e], x) == q {
-                            return false;
+                if (m & lv::U_EDGE) != 0 {
+                    let nec = edge_count(t);
+                    for e in 0..nec {
+                        let ed = edge_of(b, t, e);
+                        for x in 0..b.edge_nargs(ed) {
+                            if b.edge_arg(ed, x) == q {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -21395,8 +22247,38 @@ extend Opt {
             d as u64
         };
         let wm = width_mask(lt, pk.ptr_bytes);
+        let mut n_nonneg = false;
+        if !vec {
+            if let Some(hi) = self.ubound(pk, b, n, UB_DEPTH) {
+                n_nonneg = hi <= wm >> 1;
+            }
+            if !n_nonneg && !self.no_srange(b, n, UB_DEPTH) {
+                if let Some(sr) = self.srange(pk, b, n, UB_DEPTH) {
+                    n_nonneg = sr.0 >= 0;
+                }
+            }
+        }
         if (ad & ad - 1) == 0 {
             let s = ad.trailing_zeros() as u64;
+            if n_nonneg {
+                if !quot {
+                    let mv = self.lane_const(b, ty, ad - 1);
+                    self.repl[i as usize] = self.before(
+                        b,
+                        k,
+                        i,
+                        Inst { op: O_AND, ty: ty, aux: 0, a: n, b: mv, c: VNONE },
+                    );
+                    return true;
+                }
+                let sv = self.lane_const(b, ty, s);
+                let mut q = self.before(b, k, i, Inst { op: O_LSHR, ty: ty, aux: 0, a: n, b: sv, c: VNONE });
+                if d < 0 {
+                    q = self.before(b, k, i, Inst { op: O_NEG, ty: ty, aux: 0, a: q, b: VNONE, c: VNONE });
+                }
+                self.repl[i as usize] = q;
+                return true;
+            }
             let mut sgn = n;
             if s > 1 {
                 let sv = self.lane_const(b, ty, s - 1);
@@ -21444,7 +22326,13 @@ extend Opt {
             h
         };
         let top = self.lane_const(b, ty, bits as u64 - 1);
-        let q = if d > 0 {
+        let q = if n_nonneg {
+            if d > 0 {
+                h
+            } else {
+                self.before(b, k, i, Inst { op: O_NEG, ty: ty, aux: 0, a: h, b: VNONE, c: VNONE })
+            }
+        } else if d > 0 {
             let neg = self.before(b, k, i, Inst { op: O_LSHR, ty: ty, aux: 0, a: n, b: top, c: VNONE });
             self.before(b, k, i, Inst { op: O_ADD, ty: ty, aux: 0, a: h, b: neg, c: VNONE })
         } else {
@@ -21793,7 +22681,7 @@ extend Opt {
         }
         // On a hash collision the newer entry shadows the older: either is correct.
         self.enter(LOG_PURE, h, i);
-        return self.hoist(pk, b, k, i, false, false, false);
+        return self.inner[k as usize] != NONE && self.hoist(pk, b, k, i, false, false, false);
     }
 
     // Division `i` of a scalar float by a power of 2 whose reciprocal is a normal number: in place, the
@@ -21840,7 +22728,8 @@ extend Opt {
         let nsz = (fm & FM_NSZ) != 0;
         if cb.is_some() {
             let c = cb.unwrap();
-            if op == O_FADD && c == 0 && nsz || (op == O_FMUL || op == O_FDIV) && c == one && finite {
+            let sign = ast::pick(t.ty == T_F64, 1u64 << 63, 1u64 << 31);
+            if (op == O_FADD || op == O_FSUB) && (c & ~sign) == 0 && nsz || (op == O_FMUL || op == O_FDIV) && c == one && finite {
                 return t.a;
             }
             if op == O_FMUL && c == 0 && finite && nsz {
@@ -22017,6 +22906,9 @@ extend Opt {
                             }
                         }
                     }
+                }
+                if t.op <= O_UITOFP && t.op != O_ICMP || t.op == O_INTTOPTR || t.op >= O_CLZ && t.op <= O_POPCNT {
+                    continue;
                 }
                 let u0 = self.ops_at[i as usize];
                 let u1 = self.ops_at[i as usize + 1];
@@ -22513,12 +23405,15 @@ extend Opt {
         for k in 0..nb {
             let bk = b.blocks[k];
             for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op <= O_UITOFP && t.op != O_ICMP || t.op == O_INTTOPTR || t.op >= O_CLZ && t.op <= O_POPCNT {
+                    continue;
+                }
                 let u0 = self.ops_at[i as usize];
                 let u1 = self.ops_at[i as usize + 1];
                 if u0 == u1 {
                     continue;
                 }
-                let t = b.insts[i as usize];
                 let is_call = t.op == O_CALL;
                 let mut call_loaded = false;
                 let mut call_esc: u64 = 0;
@@ -24574,7 +25469,7 @@ extend Opt {
 
     // Whether every operand of `t` is defined outside loop `h`.
     const fn invariant(self: &Self, t: Inst, h: u32) bool {
-        let f = op_info(t.op).form;
+        let f = op_form(t.op);
         return (!lv::operand_a(f) || self.outside(t.a, h)) && (!lv::operand_b(f) || self.outside(t.b, h)) && (!lv::operand_c(
             f,
         ) || self.outside(t.c, h));
@@ -24861,30 +25756,34 @@ extend Opt {
             }
         }
         // The moved instructions left, grouped by block: `into[work[k] .. work[k + 1]]`.
-        fill(&mut self.work, nb + 1, 0);
-        for q in 0..self.hoisted.len() {
-            if self.live[(self.hoisted[q] as u32) as usize] {
-                self.work[(self.hoisted[q] >> 32) as usize + 1] += 1;
+        let has_hoist = self.hoisted.len() != 0;
+        if has_hoist {
+            fill(&mut self.work, nb + 1, 0);
+            for q in 0..self.hoisted.len() {
+                if self.live[(self.hoisted[q] as u32) as usize] {
+                    self.work[(self.hoisted[q] >> 32) as usize + 1] += 1;
+                }
             }
-        }
-        for k in 0..nb {
-            self.work[k + 1] += self.work[k];
-        }
-        fill(&mut self.into, self.work[nb] as usize, 0);
-        fill(&mut self.newidx, nb, 0);
-        for q in 0..self.hoisted.len() {
-            let i = self.hoisted[q] as u32;
-            if self.live[i as usize] {
-                let k = (self.hoisted[q] >> 32) as usize;
-                self.into[(self.work[k] + self.newidx[k]) as usize] = i;
-                self.newidx[k] += 1;
+            for k in 0..nb {
+                self.work[k + 1] += self.work[k];
+            }
+            fill(&mut self.into, self.work[nb] as usize, 0);
+            fill(&mut self.newidx, nb, 0);
+            for q in 0..self.hoisted.len() {
+                let i = self.hoisted[q] as u32;
+                if self.live[i as usize] {
+                    let k = (self.hoisted[q] >> 32) as usize;
+                    self.into[(self.work[k] + self.newidx[k]) as usize] = i;
+                    self.newidx[k] += 1;
+                }
             }
         }
         // The instructions to run right before each (`pre`), in the order the walk made them.
         // Counted into `pre_at[i + 2]`, summed, then placed with `pre_at[i + 1]` as the cursor: it ends at
         // the range's end, so `pre_list[pre_at[i] .. pre_at[i + 1]]` holds instruction `i`'s.
-        fill(&mut self.pre_at, ni + 2, 0);
-        if self.pre.len() != 0 {
+        let has_pre = self.pre.len() != 0;
+        if has_pre {
+            fill(&mut self.pre_at, ni + 2, 0);
             for q in 0..self.pre.len() {
                 self.pre_at[(self.pre[q] >> 32) as usize + 2] += 1;
             }
@@ -24928,11 +25827,13 @@ extend Opt {
             while cur != NONE {
                 let ck = b.blocks[cur as usize];
                 for i in ck.start..ck.start + ck.len - 1 {
-                    for q in self.pre_at[i as usize]..self.pre_at[i as usize + 1] {
-                        let x = self.pre_list[q as usize];
-                        if self.live[x as usize] {
-                            self.newidx[x as usize] = n;
-                            n += 1;
+                    if has_pre {
+                        for q in self.pre_at[i as usize]..self.pre_at[i as usize + 1] {
+                            let x = self.pre_list[q as usize];
+                            if self.live[x as usize] {
+                                self.newidx[x as usize] = n;
+                                n += 1;
+                            }
                         }
                     }
                     if self.live[i as usize] && !self.moved[i as usize] {
@@ -24940,9 +25841,11 @@ extend Opt {
                         n += 1;
                     }
                 }
-                for q in self.work[cur as usize]..self.work[cur as usize + 1] {
-                    self.newidx[self.into[q as usize] as usize] = n;
-                    n += 1;
+                if has_hoist {
+                    for q in self.work[cur as usize]..self.work[cur as usize + 1] {
+                        self.newidx[self.into[q as usize] as usize] = n;
+                        n += 1;
+                    }
                 }
                 if self.nxt[cur as usize] == NONE {
                     self.newidx[(ck.start + ck.len - 1) as usize] = n;
@@ -24985,18 +25888,22 @@ extend Opt {
                 let ck = b.blocks[cur as usize];
                 flags &= ck.flags;
                 for i in ck.start..ck.start + ck.len - 1 {
-                    for q in self.pre_at[i as usize]..self.pre_at[i as usize + 1] {
-                        let x = self.pre_list[q as usize];
-                        if self.live[x as usize] {
-                            self.emit(b, x);
+                    if has_pre {
+                        for q in self.pre_at[i as usize]..self.pre_at[i as usize + 1] {
+                            let x = self.pre_list[q as usize];
+                            if self.live[x as usize] {
+                                self.emit(b, x);
+                            }
                         }
                     }
                     if self.live[i as usize] && !self.moved[i as usize] {
                         self.emit(b, i);
                     }
                 }
-                for q in self.work[cur as usize]..self.work[cur as usize + 1] {
-                    self.emit(b, self.into[q as usize]);
+                if has_hoist {
+                    for q in self.work[cur as usize]..self.work[cur as usize + 1] {
+                        self.emit(b, self.into[q as usize]);
+                    }
                 }
                 if self.nxt[cur as usize] == NONE {
                     self.emit(b, ck.start + ck.len - 1);
@@ -25190,6 +26097,9 @@ extend Opt {
             return;
         }
         let t = b.insts[i as usize];
+        if t.op <= O_UITOFP && t.op != O_ICMP || t.op == O_INTTOPTR || t.op >= O_CLZ && t.op <= O_POPCNT {
+            return;
+        }
         let m = lv::op_use_mask(t.op);
         if m == 0 {
             return;
@@ -25519,9 +26429,10 @@ extend Opt {
         // Each block enters the walk once.
         while self.work.len() != 0 {
             let k = self.work.pop().unwrap();
-            b.succ_edges(term(b, k), &mut self.edges);
-            for e in 0..self.edges.len() {
-                let s = b.edge_target(self.edges[e]);
+            let t = term(b, k);
+            let nec = edge_count(t);
+            for e in 0..nec {
+                let s = b.edge_target(edge_of(b, t, e));
                 if self.bmap[s as usize] == NONE {
                     self.bmap[s as usize] = 0;
                     self.work.push(s);
@@ -25532,6 +26443,7 @@ extend Opt {
 
     // Instruction or parameter `x` (an instruction index, or the instruction count plus a parameter
     // index) is live.
+    @always_inline
     fn mark(self: &mut Self, x: u32) {
         if !self.live[x as usize] {
             self.live[x as usize] = true;
@@ -25539,6 +26451,7 @@ extend Opt {
         }
     }
 
+    @always_inline
     const fn renum(self: &Self, v: Value) Value {
         if v == VNONE {
             return v;
@@ -25551,44 +26464,48 @@ extend Opt {
 
     fn emit(self: &mut Self, b: &mut Body, i: u32) {
         let mut t = b.insts[i as usize];
-        let f = op_info(t.op).form;
-        if lv::operand_a(f) {
+        let m = lv::op_use_mask(t.op);
+        if (m & lv::U_A) != 0 {
             t.a = self.renum(t.a);
         }
-        if lv::operand_b(f) {
+        if (m & lv::U_B) != 0 {
             t.b = self.renum(t.b);
         }
-        if lv::operand_c(f) {
+        if (m & lv::U_C) != 0 {
             t.c = self.renum(t.c);
         }
-        if f == F_CALL || f == F_CALLIND {
-            for q in 0..t.aux as u32 {
-                self.renum_pool(b, t.c + q);
-            }
-        } else if f == F_VOP || f == F_ASM {
-            for q in 0..t.b {
-                self.renum_pool(b, t.a + q);
+        if (m & lv::U_POOL) != 0 {
+            if t.op == O_CALL || t.op == O_CALLIND {
+                for q in 0..t.aux as u32 {
+                    self.renum_pool(b, t.c + q);
+                }
+            } else {
+                for q in 0..t.b {
+                    self.renum_pool(b, t.a + q);
+                }
             }
         }
         // Each edge: its target's number, and the arguments of the parameters that stay.
-        b.succ_edges(t, &mut self.edges);
-        for e in 0..self.edges.len() {
-            let x = self.edges[e];
-            if self.done_pool[x as usize] {
-                continue;
-            }
-            self.done_pool[x as usize] = true;
-            let tk = b.pool[x as usize];
-            let tb = b.blocks[tk as usize];
-            let mut kept: u32 = 0;
-            for q in 0..b.pool[x as usize + 1] {
-                if self.live[b.insts.len() + (tb.param_start + q) as usize] {
-                    b.pool[(x + 2 + kept) as usize] = self.renum(b.pool[(x + 2 + q) as usize]);
-                    kept += 1;
+        if (m & lv::U_EDGE) != 0 {
+            let nec = edge_count(t);
+            for e in 0..nec {
+                let x = edge_of(b, t, e);
+                if self.done_pool[x as usize] {
+                    continue;
                 }
+                self.done_pool[x as usize] = true;
+                let tk = b.pool[x as usize];
+                let tb = b.blocks[tk as usize];
+                let mut kept: u32 = 0;
+                for q in 0..b.pool[x as usize + 1] {
+                    if self.live[b.insts.len() + (tb.param_start + q) as usize] {
+                        b.pool[(x + 2 + kept) as usize] = self.renum(b.pool[(x + 2 + q) as usize]);
+                        kept += 1;
+                    }
+                }
+                b.pool[x as usize] = self.bmap[tk as usize];
+                b.pool[x as usize + 1] = kept;
             }
-            b.pool[x as usize] = self.bmap[tk as usize];
-            b.pool[x as usize + 1] = kept;
         }
         if t.op == O_SLOTADDR {
             self.sused[t.a as usize] = 0;
@@ -26607,7 +27524,7 @@ pub(package) fn effects(
     let bound = held + 134 * (rc.len() + rp.len()) + 1;
     for _ in 0..bound {
         if work.len() == 0 {
-            stalls(&mut fx, cs, &rc_at, &rc, held);
+            stalls(&mut fx, bodies, cs, &rc_at, &rc, held);
             if pre_b != NONE {
                 fx[pre_b as usize] = FX_PREEMPT;
             }
@@ -26767,7 +27684,7 @@ fn spans(
 // that come back are those whose own code does and each of whose calls' bodies does, from none up. Per
 // body its live calls of bodies not known to come back (`left`); one that comes back takes one from each
 // call of it (`rc[rc_at[c]..rc_at[c + 1]]`, a caller per live call).
-fn stalls(fx: &mut Vector<u8>, cs: &Calls, rc_at: &Vector<u32>, rc: &Vector<u32>, held: usize) {
+fn stalls(fx: &mut Vector<u8>, bs: &Vector<Body>, cs: &Calls, rc_at: &Vector<u32>, rc: &Vector<u32>, held: usize) {
     let n = fx.len();
     let mut back = Vector::<bool>::with_capacity(n);
     for k in 0..n {
@@ -26777,6 +27694,11 @@ fn stalls(fx: &mut Vector<u8>, cs: &Calls, rc_at: &Vector<u32>, rc: &Vector<u32>
     fill(&mut left, held, 0);
     let mut work = Vector::<u32>::with_capacity(held);
     for k in 0..held {
+        if (bs[k].pflags & PF_TOTAL) != 0 && (fx[k] & FX_STALL) == 0 {
+            back[k] = true;
+            work.push(k as u32);
+            continue;
+        }
         for x in cs.at[k]..cs.at[k + 1] {
             if cs.live[x as usize] && !back[cs.callee[x as usize] as usize] {
                 left[k] += 1;
@@ -26815,12 +27737,15 @@ fn stalls(fx: &mut Vector<u8>, cs: &Calls, rc_at: &Vector<u32>, rc: &Vector<u32>
 // The flags (`FX_*`) of body `b`'s own instructions (`effects`), and into `w` the parameters whose memory
 // they may write: a call of a body counts for none here.
 fn own_effects(p: &Package, b: &Body, w: &mut u64, fs: &mut FxScratch, known_acyclic: bool) u8 {
-    let mut f: u8 = ast::pick(!known_acyclic && has_stall_cycle(b, fs), FX_STALL, 0);
+    let total = (b.pflags & PF_TOTAL) != 0;
+    let mut f: u8 = ast::pick(!total && !known_acyclic && has_stall_cycle(b, fs), FX_STALL, 0);
     for k in 0..b.blocks.len() {
         let bk = b.blocks[k];
         let end = b.insts[(bk.start + bk.len - 1) as usize].op;
         if end == O_PANIC || end == O_UNREACHABLE {
-            f |= FX_STALL;
+            if !total {
+                f |= FX_STALL;
+            }
             continue;
         }
         for i in bk.start..bk.start + bk.len {
@@ -27696,10 +28621,18 @@ extend Opt {
         if sym != NONE {
             let nm = p.spell(p.syms[sym as usize].name);
             if nm == "__sc_preempt_check" {
-                return BodySum { fx: FX_PREEMPT, ret_flags: 0, wargs: 0, esc: 0, ret_lo: 0, ret_hi: 0 };
+                return BodySum { fx: FX_PREEMPT, ret_flags: 0, ret_rel: 0, wargs: 0, esc: 0, ret_lo: 0, ret_hi: 0 };
             }
             if nm == "__sc_cancel_tick" {
-                return BodySum { fx: FX_READ | FX_PREEMPT, ret_flags: 0, wargs: 0, esc: 0, ret_lo: 0, ret_hi: 0 };
+                return BodySum {
+                    fx: FX_READ | FX_PREEMPT,
+                    ret_flags: 0,
+                    ret_rel: 0,
+                    wargs: 0,
+                    esc: 0,
+                    ret_lo: 0,
+                    ret_hi: 0,
+                };
             }
         }
         let acyclic = self.known_acyclic();
@@ -27729,6 +28662,9 @@ extend Opt {
                 let t = b.insts[i as usize];
                 if t.op != O_CALL || call_target(p, b, t) == NONE {
                     continue;
+                }
+                if b.syms[t.a as usize] == sym && (b.pflags & PF_TOTAL) == 0 {
+                    f |= FX_STALL;
                 }
                 let (cfx, cwargs) = if t.a as usize < has_csum.len() && has_csum[t.a as usize] {
                     let cs = csums[t.a as usize];
@@ -27779,7 +28715,7 @@ extend Opt {
         if is_slow_body(p, b, empty_fx, has_csum.as_slice(), csums.as_slice(), &mut slow_edges) {
             f |= FX_SLOW;
         }
-        let mut ret_flags: u8 = 0;
+        let mut ret_flags: u16 = 0;
         let mut ret_lo: i64 = 0;
         let mut ret_hi: i64 = 0;
         if b.sig != NONE {
@@ -27946,12 +28882,43 @@ extend Opt {
                 }
             }
         }
-        return BodySum { fx: f, ret_flags: ret_flags, wargs: w, esc: esc, ret_lo: ret_lo, ret_hi: ret_hi };
+        // Combine inferred return facts with proved `ensures` seeds (`Body.seed_ret_*`).
+        let sf = b.seed_ret_flags;
+        if (sf & RET_NONNULL) != 0 {
+            ret_flags |= RET_NONNULL;
+        }
+        if (sf & RET_BOOL) != 0 {
+            ret_flags |= RET_BOOL;
+        }
+        ret_flags |= sf & (RET_FLOAT_NONNAN | RET_FLOAT_FINITE | RET_FLOAT_NONNEG | RET_FLOAT_NONEG0);
+        if (sf & RET_RANGE) != 0 {
+            if (ret_flags & RET_RANGE) != 0 {
+                let nlo = ret_lo.max(b.seed_ret_lo);
+                let nhi = ret_hi.min(b.seed_ret_hi);
+                if nlo <= nhi {
+                    ret_lo = nlo;
+                    ret_hi = nhi;
+                }
+            } else {
+                ret_flags |= RET_RANGE;
+                ret_lo = b.seed_ret_lo;
+                ret_hi = b.seed_ret_hi;
+            }
+        }
+        return BodySum {
+            fx: f,
+            ret_flags: ret_flags,
+            ret_rel: b.seed_ret_rel,
+            wargs: w,
+            esc: esc,
+            ret_lo: ret_lo,
+            ret_hi: ret_hi,
+        };
     }
 }
 
 /// Stamp `SIG_NONNULL` / `SIG_BOOL` onto `b`'s own return signature when `ret_flags` proves them.
-pub(package) fn stamp_ret_flags(b: &mut Body, ret_flags: u8) {
+pub(package) fn stamp_ret_flags(b: &mut Body, ret_flags: u16) {
     if b.sig == NONE {
         return;
     }
@@ -28015,6 +28982,73 @@ pub(package) fn stamp_call_flags(b: &mut Body, has_csum: &Vector<bool>, csums: &
         }
         b.insts[i].b = b.signature(&ps, fl & ~SIG_VARIADIC, (fl & SIG_VARIADIC) != 0, rc | add);
     }
+}
+
+/// Replace every `O_ASSUME` in `b` (and dead pure feeders in `-O0`) with a dead `iconst.i8 0` so
+/// codegen emits 0 machine instructions; optimizing builds' subsequent `Opt::run` deletes them completely.
+pub(package) fn strip_assumes(b: &mut Body) bool {
+    let n = b.insts.len();
+    let mut any = false;
+    for i in 0..n {
+        if b.insts[i].op == O_ASSUME {
+            b.insts[i] = iconst(T_I8, 0);
+            any = true;
+        }
+    }
+    if !any {
+        return false;
+    }
+    let mut uses = Vector::<u32>::new();
+    fill(&mut uses, n, 0);
+    let mut us = Vector::<Value>::new();
+    for i in 0..n {
+        lv::uses_edges(b, b.insts[i], &mut us);
+        for q in 0..us.len() {
+            let v = us[q];
+            if v != VNONE && (v & VPARAM) == 0 {
+                let ix = (v & ~VFLAG) as usize;
+                if ix < n {
+                    uses[ix] += 1;
+                }
+            }
+        }
+    }
+    for x in 0..b.scopes.len() {
+        let v = b.scopes[x].root;
+        if v != VNONE && (v & VPARAM) == 0 {
+            let ix = (v & ~VFLAG) as usize;
+            if ix < n {
+                uses[ix] += 1;
+            }
+        }
+    }
+    let mut idx = n;
+    while idx > 0 {
+        idx -= 1;
+        if uses[idx] != 0 {
+            continue;
+        }
+        let t = b.insts[idx];
+        if t.op == O_ICONST && t.ty == T_I8 && t.a == 0 && t.b == 0 {
+            continue;
+        }
+        let droppable = pure_op(t.op) && !(t.op >= O_SDIV && t.op <= O_UREM) || t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0;
+        if !droppable {
+            continue;
+        }
+        lv::uses_edges(b, t, &mut us);
+        for q in 0..us.len() {
+            let v = us[q];
+            if v != VNONE && (v & VPARAM) == 0 {
+                let ix = (v & ~VFLAG) as usize;
+                if ix < n && uses[ix] != 0 {
+                    uses[ix] -= 1;
+                }
+            }
+        }
+        b.insts[idx] = iconst(T_I8, 0);
+    }
+    return true;
 }
 
 // The body index a direct call `t` of `b` reaches (NONE: not a call, or no body).
@@ -28525,7 +29559,7 @@ const fn wide_of(b: &Body, v: Value) Option<(u64, u64)> {
 // an operation on constants become constants; an operation with a constant that leaves its other operand
 // is that operand.
 fn simplify_wide(b: &mut Body, i: u32) Value {
-    let t = b.insts[i as usize];
+    let mut t = b.insts[i as usize];
     let mut r: (u64, u64) = (0, 0);
     if t.op == O_ZEXT || t.op == O_SEXT {
         let x = int_bits(b, t.a);
@@ -28546,32 +29580,97 @@ fn simplify_wide(b: &mut Body, i: u32) Value {
                 0u64
             }
         );
-    } else if t.op >= O_ADD && t.op <= O_NOT && t.op != O_SDIV && t.op != O_UDIV && t.op != O_SREM && t.op != O_UREM {
+    } else if t.op >= O_ADD && t.op <= O_NOT {
+        let op = t.op;
+        if (op == O_ADD || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR) && wide_of(b, t.a).is_some() && wide_of(
+            b,
+            t.b,
+        ).is_none() {
+            let sw = t.a;
+            t.a = t.b;
+            t.b = sw;
+            b.insts[i as usize] = t;
+        }
         let x = wide_of(b, t.a);
-        let y = if t.op == O_NEG || t.op == O_NOT {
+        let y = if op == O_NEG || op == O_NOT {
             Option::<(u64, u64)>::Some((0, 0))
         } else {
             wide_of(b, t.b)
         };
-        if y.is_some() && x.is_none() {
+        if x.is_some() && y.is_some() {
+            let (xl, xh) = x.unwrap();
+            let (yl, yh) = y.unwrap();
+            let (trap, rl, rh) = le::int128_fold(op, xl, xh, yl, yh);
+            if trap != le::FOLD_OK {
+                return VNONE;
+            }
+            r = (rl, rh);
+        } else if op == O_NEG || op == O_NOT {
+            if is_op(b, t.a, op) {
+                return b.insts[t.a as usize].a;
+            }
+            if op == O_NEG && is_op(b, t.a, O_SUB) {
+                let s = b.insts[t.a as usize];
+                b.insts[i as usize] = Inst { op: O_SUB, ty: T_I128, aux: 0, a: s.b, b: s.a, c: VNONE };
+            }
+            return VNONE;
+        } else if y.is_some() {
             let (yl, yh) = y.unwrap();
             let zero = yl == 0 && yh == 0;
-            return ast::pick(
-                zero && (t.op == O_ADD || t.op == O_SUB || t.op == O_OR || t.op == O_XOR || t.op == O_SHL || t.op == O_LSHR || t.op == O_ASHR) || yl == 1 && yh == 0 && t.op == O_MUL,
-                t.a,
-                VNONE,
-            );
+            let one = yl == 1 && yh == 0;
+            let ones = yl == ~0u64 && yh == ~0u64;
+            if zero && (op == O_ADD || op == O_SUB || op == O_OR || op == O_XOR || op == O_SHL || op == O_LSHR || op == O_ASHR) || one && (op == O_MUL || op == O_UDIV || op == O_SDIV) || ones && op == O_AND {
+                return t.a;
+            }
+            if zero && (op == O_MUL || op == O_AND) || one && (op == O_UREM || op == O_SREM) {
+                r = (0, 0);
+            } else if ones && op == O_OR {
+                r = (~0u64, ~0u64);
+            } else if ones && op == O_MUL {
+                b.insts[i as usize] = Inst { op: O_NEG, ty: T_I128, aux: 0, a: t.a, b: VNONE, c: VNONE };
+                return VNONE;
+            } else {
+                return cancel(b, t);
+            }
+        } else {
+            if op == O_ADD || op == O_SUB {
+                if is_op(b, t.b, O_NEG) {
+                    let o = ast::pick(op == O_ADD, O_SUB, O_ADD);
+                    b.insts[i as usize] = Inst {
+                        op: o,
+                        ty: T_I128,
+                        aux: 0,
+                        a: t.a,
+                        b: b.insts[t.b as usize].a,
+                        c: VNONE,
+                    };
+                    return VNONE;
+                }
+                if op == O_ADD && is_op(b, t.a, O_NEG) {
+                    b.insts[i as usize] = Inst {
+                        op: O_SUB,
+                        ty: T_I128,
+                        aux: 0,
+                        a: t.b,
+                        b: b.insts[t.a as usize].a,
+                        c: VNONE,
+                    };
+                    return VNONE;
+                }
+            }
+            if t.a == t.b {
+                if op == O_AND || op == O_OR {
+                    return t.a;
+                }
+                if op == O_SUB || op == O_XOR {
+                    r = (0, 0);
+                } else {
+                    return VNONE;
+                }
+            } else {
+                return cancel(b, t);
+            }
         }
-        if x.is_none() || y.is_none() {
-            return cancel(b, t);
-        }
-        let (xl, xh) = x.unwrap();
-        let (yl, yh) = y.unwrap();
-        let (trap, rl, rh) = le::int128_fold(t.op, xl, xh, yl, yh);
-        if trap != le::FOLD_OK {
-            return VNONE;
-        }
-        r = (rl, rh);
     } else {
         return VNONE;
     }
@@ -29392,6 +30491,24 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             if int_bits(b, c.b).unwrap() == 0 && (c.aux == C_UGT || c.aux == C_ULE) {
                 c.aux = ast::pick(c.aux == C_UGT, C_NE, C_EQ);
             }
+            // Impossible bitmask equalities: `(x & m) == k` when `(k & ~m) != 0`, `(x | m) == k` when `(k & m) != m`.
+            if (c.aux == C_EQ || c.aux == C_NE) && (c.a & (VPARAM | VFLAG)) == 0 && c.a != VNONE {
+                let lhs = b.insts[c.a as usize];
+                let lm = if lhs.op == O_AND || lhs.op == O_OR {
+                    int_bits(b, lhs.b)
+                } else {
+                    Option::<u64>::None
+                };
+                if lm.is_some() {
+                    let wm = width_mask(b.type_of(c.a), ptr);
+                    let mv = lm.unwrap() & wm;
+                    let kv = kk & wm;
+                    if lhs.op == O_AND && (kv & ~mv & wm) != 0 || lhs.op == O_OR && (kv & mv) != mv {
+                        b.insts[i as usize] = iconst(t.ty, (c.aux == C_NE) as u64);
+                        return VNONE;
+                    }
+                }
+            }
             b.insts[i as usize] = c;
         } else if t.a == t.b {
             let c = t.aux;
@@ -29399,159 +30516,21 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
                 t.ty,
                 (c == C_EQ || c == C_SLE || c == C_SGE || c == C_ULE || c == C_UGE) as u64,
             );
-        }
-        return VNONE;
-    }
-    // A scalar constant's bits read as another type of its width, a float constant negated (its sign bit
-    // flipped): constants.
-    if (t.op == O_BITCAST || t.op == O_FNEG) && !is_vec(t.ty) && t.ty != T_I128 && t.ty != T_PTR && (t.a & (VPARAM | VFLAG)) == 0 {
-        let x = b.insts[t.a as usize];
-        if (x.op == O_FCONST || x.op == O_ICONST && t.op == O_BITCAST) && type_bits(x.ty, 8) == type_bits(t.ty, 8) {
-            let w = type_bits(t.ty, 8);
-            let flip = ast::pick(t.op == O_FNEG, 1u64 << (w - 1) as u64, 0u64);
-            let r = trunc_bits(x.b as u64 << 32 | x.a as u64, w) ^ flip;
-            b.insts[i as usize] = Inst {
-                op: ast::pick(is_float(t.ty), O_FCONST, O_ICONST),
-                ty: t.ty,
-                aux: 0,
-                a: r as u32,
-                b: (r >> 32) as u32,
-                c: VNONE,
-            };
-            return VNONE;
-        }
-    }
-    // `copysign(k, x) < 0.0` (`<=`), `> 0.0` (`>=`), `k` a nonzero number: whether `x`'s sign bit is set (clear),
-    // as `(bits(x) & sign) >u bits(k)` (`<u`): the sign bit alone is above the magnitude (`sign_test`).
-    if t.op == O_FCMP && is_op(b, t.a, O_BITCAST) {
-        let (x, neg) = sign_test(b, i);
-        if x != VNONE {
-            let (ya, k) = sign_or(b, b.insts[t.a as usize].a, type_bits(b.type_of(t.a), 8));
-            b.insts[i as usize] = Inst {
-                op: O_ICMP,
-                ty: t.ty,
-                aux: ast::pick(neg, C_UGT, C_ULT),
-                a: ya,
-                b: k,
-                c: VNONE,
-            };
-            return VNONE;
-        }
-    }
-    if t.op >= O_FADD && t.op <= O_FDIV {
-        let x = float_const(b, t.a);
-        let y = float_const(b, t.b);
-        // -0.0 + v is v when v is no signaling NaN: the result of an arithmetic operation.
-        let neg0 = 1u64 << (type_bits(t.ty, 8) - 1) as u64;
-        if t.op == O_FADD && x.is_some() && x.unwrap() == neg0 && quiet(b, t.b) {
-            return t.b;
-        }
-        if t.op == O_FADD && y.is_some() && y.unwrap() == neg0 && quiet(b, t.a) {
-            return t.a;
-        }
-        // So is 1.0 * v.
-        let one: u64 = ast::pick(t.ty == T_F32, 0x3F800000, 0x3FF0000000000000);
-        if t.op == O_FMUL && x.is_some() && x.unwrap() == one && quiet(b, t.b) && (t.ty == T_F32 || t.ty == T_F64) {
-            return t.b;
-        }
-        if t.op == O_FMUL && y.is_some() && y.unwrap() == one && quiet(b, t.a) && (t.ty == T_F32 || t.ty == T_F64) {
-            return t.a;
-        }
-        if x.is_some() && y.is_some() {
-            let r = le::float_op(t.op, t.ty, x.unwrap(), y.unwrap());
-            // A NaN result keeps its operation: the machine chooses its payload.
-            if !is_nan(t.ty, r) {
-                b.insts[i as usize] = Inst {
-                    op: O_FCONST,
-                    ty: t.ty,
-                    aux: 0,
-                    a: r as u32,
-                    b: (r >> 32) as u32,
-                    c: VNONE,
-                };
+        } else if (t.aux == C_EQ || t.aux == C_NE) && (t.a & (VPARAM | VFLAG)) == 0 && (t.b & (VPARAM | VFLAG)) == 0 {
+            let la = b.insts[t.a as usize];
+            let lb = b.insts[t.b as usize];
+            if la.op == lb.op && (la.op == O_NOT || la.op == O_NEG) {
+                b.insts[i as usize] = Inst { op: O_ICMP, ty: t.ty, aux: t.aux, a: la.a, b: lb.a, c: VNONE };
             }
         }
         return VNONE;
     }
-    // A value's bits read as another type and back are the value.
-    if t.op == O_BITCAST && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_BITCAST && b.type_of(
-        b.insts[t.a as usize].a,
-    ) == t.ty {
-        return b.insts[t.a as usize].a;
-    }
-    // A pointer turned into an integer of its width and back is the pointer, and the reverse.
-    if (t.op == O_INTTOPTR || t.op == O_PTRTOINT) && (t.a & (VPARAM | VFLAG)) == 0 {
-        let x = b.insts[t.a as usize];
-        if (x.op == O_PTRTOINT && t.op == O_INTTOPTR || x.op == O_INTTOPTR && t.op == O_PTRTOINT) && b.type_of(x.a) == t.ty && type_bits(
-            b.type_of(t.a),
-            ptr,
-        ) == ptr * 8 {
-            return x.a;
-        }
-    }
-    if t.op == O_TRUNC && b.type_of(t.a) == T_I128 {
-        let x = wide_of(b, t.a);
-        if x.is_some() {
-            b.insts[i as usize] = iconst(t.ty, x.unwrap().0);
-        }
-        return VNONE;
-    }
-    // A truncation of an extension or a truncation: the operand at the type (itself, extended, truncated).
-    // An extension of a truncated bit count of the extension's type: the count, which any type holds.
-    if (t.op == O_TRUNC || t.op == O_ZEXT || t.op == O_SEXT) && is_int(t.ty) && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
-        let w = b.insts[t.a as usize];
-        let ft = if w.op == O_ZEXT || w.op == O_SEXT || w.op == O_TRUNC {
-            b.type_of(w.a)
-        } else {
-            T_NONE
-        };
-        if t.op == O_TRUNC && (w.op == O_ZEXT || w.op == O_SEXT || w.op == O_TRUNC) && is_int(ft) {
-            if ft == t.ty {
-                return w.a;
-            }
-            let wider = type_bits(ft, ptr) > type_bits(t.ty, ptr);
-            b.insts[i as usize] = Inst {
-                op: ast::pick(wider, O_TRUNC, w.op),
-                ty: t.ty,
-                aux: 0,
-                a: w.a,
-                b: VNONE,
-                c: VNONE,
-            };
+    // Skip float, conversion, and bitcast rules in one branch for integer ALU ops (`O_ADD..O_NOT`).
+    if t.op >= O_FCMP {
+        if t.op > O_INTTOPTR && t.op != O_FMA && t.op != O_FSQRT {
             return VNONE;
         }
-        if t.op == O_ZEXT && w.op == O_TRUNC && ft == t.ty && type_bits(w.ty, ptr) >= 8 && (w.a & VPARAM) == 0 && b.insts[w.a as usize].op >= O_CLZ && b.insts[w.a as usize].op <= O_POPCNT {
-            return w.a;
-        }
-        if (t.op == O_ZEXT || t.op == O_SEXT) && w.op == O_ZEXT {
-            b.insts[i as usize] = Inst { op: O_ZEXT, ty: t.ty, aux: 0, a: w.a, b: VNONE, c: VNONE };
-            return VNONE;
-        }
-        if t.op == O_SEXT && w.op == O_SEXT {
-            b.insts[i as usize] = Inst { op: O_SEXT, ty: t.ty, aux: 0, a: w.a, b: VNONE, c: VNONE };
-            return VNONE;
-        }
-        if t.op == O_SEXT && zero_one(b, t.a, ZO_DEPTH) {
-            b.insts[i as usize] = Inst { op: O_ZEXT, ty: t.ty, aux: 0, a: t.a, b: VNONE, c: VNONE };
-            return VNONE;
-        }
-    }
-    // A constant integer as a float is that float (one rounding to nearest, as the instruction's).
-    if (t.op == O_SITOFP || t.op == O_UITOFP) && (t.ty == T_F32 || t.ty == T_F64) && b.type_of(t.a) != T_I128 {
-        let x = int_bits(b, t.a);
-        let mut r: u64 = 0;
-        if x.is_some() && le::scalar_convert(t.op, t.aux, b.type_of(t.a), t.ty, ptr, x.unwrap(), &mut r) {
-            b.insts[i as usize] = Inst { op: O_FCONST, ty: t.ty, aux: 0, a: r as u32, b: (r >> 32) as u32, c: VNONE };
-        }
-        return VNONE;
-    }
-    if t.op == O_SEXT || t.op == O_ZEXT || t.op == O_TRUNC || t.op == O_INTTOPTR || t.op == O_PTRTOINT {
-        let x = int_bits(b, t.a);
-        let mut r: u64 = 0;
-        if x.is_some() && le::scalar_convert(t.op, t.aux, b.type_of(t.a), t.ty, ptr, x.unwrap(), &mut r) {
-            b.insts[i as usize] = iconst(t.ty, r);
-        }
-        return VNONE;
+        return simplify_float_cast(b, i, t, ptr);
     }
     if !is_int(t.ty) || t.op < O_ADD || t.op > O_NOT {
         return VNONE;
@@ -29581,6 +30560,13 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         return VNONE;
     }
     if op == O_NEG || op == O_NOT {
+        if is_op(b, t.a, op) {
+            return b.insts[t.a as usize].a;
+        }
+        if op == O_NEG && is_op(b, t.a, O_SUB) {
+            let s = b.insts[t.a as usize];
+            b.insts[i as usize] = Inst { op: O_SUB, ty: t.ty, aux: 0, a: s.b, b: s.a, c: VNONE };
+        }
         return VNONE;
     }
     let ones = trunc_bits(0xFFFFFFFFFFFFFFFF, type_bits(t.ty, ptr));
@@ -29672,6 +30658,15 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             b.insts[i as usize] = iconst(t.ty, 0);
         }
     }
+    // Bitwise complement identities: `x & ~x == 0`, `x | ~x == ones`, `x ^ ~x == ones`.
+    if (op == O_AND || op == O_OR || op == O_XOR) && (is_op(b, t.a, O_NOT) && b.insts[t.a as usize].a == t.b || is_op(
+        b,
+        t.b,
+        O_NOT,
+    ) && b.insts[t.b as usize].a == t.a) {
+        b.insts[i as usize] = iconst(t.ty, ast::pick(op == O_AND, 0u64, ones));
+        return VNONE;
+    }
     // `(x - y) - x` and `x - (x + y)` are `-y` (a constant negated), `x - (x - y)` is `y`.
     if op == O_SUB && t.ty != T_I128 {
         let none = Inst { op: 0, ty: 0, aux: 0, a: VNONE, b: VNONE, c: VNONE };
@@ -29707,7 +30702,251 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             return VNONE;
         }
     }
-    return cancel(b, t);
+    if op == O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR {
+        return cancel(b, t);
+    }
+    return VNONE;
+}
+
+// Float, conversion, and bitcast folds split out of `simplify` to keep the integer fast path compact.
+const fn simplify_float_cast(b: &mut Body, i: u32, t: Inst, ptr: u32) Value {
+    if t.op == O_FNEG && !is_vec(t.ty) && is_op(b, t.a, O_FNEG) {
+        return b.insts[t.a as usize].a;
+    }
+    if t.op == O_FMA && !is_vec(t.ty) && is_op(b, t.a, O_FNEG) && is_op(b, t.b, O_FNEG) {
+        b.insts[i as usize] = Inst {
+            op: O_FMA,
+            ty: t.ty,
+            aux: t.aux,
+            a: b.insts[t.a as usize].a,
+            b: b.insts[t.b as usize].a,
+            c: t.c,
+        };
+        return VNONE;
+    }
+    if (t.op == O_BITCAST || t.op == O_FNEG) && !is_vec(t.ty) && t.ty != T_I128 && t.ty != T_PTR && (t.a & (VPARAM | VFLAG)) == 0 {
+        let x = b.insts[t.a as usize];
+        if (x.op == O_FCONST || x.op == O_ICONST && t.op == O_BITCAST) && type_bits(x.ty, 8) == type_bits(t.ty, 8) {
+            let w = type_bits(t.ty, 8);
+            let flip = ast::pick(t.op == O_FNEG, 1u64 << (w - 1) as u64, 0u64);
+            let r = trunc_bits(x.b as u64 << 32 | x.a as u64, w) ^ flip;
+            b.insts[i as usize] = Inst {
+                op: ast::pick(is_float(t.ty), O_FCONST, O_ICONST),
+                ty: t.ty,
+                aux: 0,
+                a: r as u32,
+                b: (r >> 32) as u32,
+                c: VNONE,
+            };
+            return VNONE;
+        }
+    }
+    if t.op == O_FCMP && is_op(b, t.a, O_BITCAST) {
+        let (x, neg) = sign_test(b, i);
+        if x != VNONE {
+            let (ya, k) = sign_or(b, b.insts[t.a as usize].a, type_bits(b.type_of(t.a), 8));
+            b.insts[i as usize] = Inst {
+                op: O_ICMP,
+                ty: t.ty,
+                aux: ast::pick(neg, C_UGT, C_ULT),
+                a: ya,
+                b: k,
+                c: VNONE,
+            };
+            return VNONE;
+        }
+    }
+    if t.op == O_FCMP && !is_vec(b.type_of(t.a)) {
+        let ft = b.type_of(t.a);
+        if ft == T_F32 || ft == T_F64 {
+            let fa = float_const(b, t.a);
+            let fb = float_const(b, t.b);
+            if fa.is_some() && fb.is_some() {
+                b.insts[i as usize] = iconst(t.ty, le::fcmp_bits(t.aux, ft, fa.unwrap(), fb.unwrap()) as u64);
+                return VNONE;
+            }
+            if fa.is_some() && is_nan(ft, fa.unwrap()) || fb.is_some() && is_nan(ft, fb.unwrap()) {
+                let res = t.aux == C_UNO || t.aux == C_UEQ || t.aux == C_UNE;
+                b.insts[i as usize] = iconst(t.ty, res as u64);
+                return VNONE;
+            }
+            let pinf = ast::pick(ft == T_F64, 0x7FF0000000000000u64, 0x7F800000u64);
+            let ninf = ast::pick(ft == T_F64, 0xFFF0000000000000u64, 0xFF800000u64);
+            if fb == Some(pinf) && t.aux == C_OGT || fb == Some(ninf) && t.aux == C_OLT || fa == Some(pinf) && t.aux == C_OLT || fa == Some(
+                ninf,
+            ) && t.aux == C_OGT {
+                b.insts[i as usize] = iconst(t.ty, 0);
+                return VNONE;
+            }
+            if t.a == t.b {
+                if t.aux == C_OLT || t.aux == C_OGT || t.aux == C_ONE {
+                    b.insts[i as usize] = iconst(t.ty, 0);
+                    return VNONE;
+                }
+                if t.aux == C_UEQ {
+                    b.insts[i as usize] = iconst(t.ty, 1);
+                    return VNONE;
+                }
+            }
+            if is_op(b, t.a, O_FNEG) && is_op(b, t.b, O_FNEG) {
+                b.insts[i as usize] = Inst {
+                    op: O_FCMP,
+                    ty: t.ty,
+                    aux: t.aux,
+                    a: b.insts[t.b as usize].a,
+                    b: b.insts[t.a as usize].a,
+                    c: VNONE,
+                };
+                return VNONE;
+            }
+        }
+        return VNONE;
+    }
+    if (t.op >= O_FADD && t.op <= O_FDIV || t.op == O_FSQRT) && (t.ty == T_F32 || t.ty == T_F64) {
+        let x = float_const(b, t.a);
+        if t.op == O_FSQRT {
+            if x.is_some() {
+                let r = le::float_op(O_FSQRT, t.ty, x.unwrap(), 0);
+                if !is_nan(t.ty, r) {
+                    b.insts[i as usize] = Inst {
+                        op: O_FCONST,
+                        ty: t.ty,
+                        aux: 0,
+                        a: r as u32,
+                        b: (r >> 32) as u32,
+                        c: VNONE,
+                    };
+                }
+            }
+            return VNONE;
+        }
+        let y = float_const(b, t.b);
+        let neg0 = 1u64 << (type_bits(t.ty, 8) - 1) as u64;
+        if t.op == O_FADD && x.is_some() && x.unwrap() == neg0 && quiet(b, t.b) {
+            return t.b;
+        }
+        if t.op == O_FADD && y.is_some() && y.unwrap() == neg0 && quiet(b, t.a) {
+            return t.a;
+        }
+        if t.op == O_FSUB && y.is_some() && y.unwrap() == 0 && quiet(b, t.a) {
+            return t.a;
+        }
+        let one: u64 = ast::pick(t.ty == T_F32, 0x3F800000, 0x3FF0000000000000);
+        if t.op == O_FMUL && x.is_some() && x.unwrap() == one && quiet(b, t.b) {
+            return t.b;
+        }
+        if (t.op == O_FMUL || t.op == O_FDIV) && y.is_some() && y.unwrap() == one && quiet(b, t.a) {
+            return t.a;
+        }
+        if x.is_some() && y.is_some() {
+            let r = le::float_op(t.op, t.ty, x.unwrap(), y.unwrap());
+            if !is_nan(t.ty, r) {
+                b.insts[i as usize] = Inst {
+                    op: O_FCONST,
+                    ty: t.ty,
+                    aux: 0,
+                    a: r as u32,
+                    b: (r >> 32) as u32,
+                    c: VNONE,
+                };
+            }
+        }
+        return VNONE;
+    }
+    if t.op == O_BITCAST && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_BITCAST && b.type_of(
+        b.insts[t.a as usize].a,
+    ) == t.ty {
+        return b.insts[t.a as usize].a;
+    }
+    if (t.op == O_INTTOPTR || t.op == O_PTRTOINT) && (t.a & (VPARAM | VFLAG)) == 0 {
+        let x = b.insts[t.a as usize];
+        if (x.op == O_PTRTOINT && t.op == O_INTTOPTR || x.op == O_INTTOPTR && t.op == O_PTRTOINT) && b.type_of(x.a) == t.ty && type_bits(
+            b.type_of(t.a),
+            ptr,
+        ) == ptr * 8 {
+            return x.a;
+        }
+    }
+    if t.op == O_TRUNC && b.type_of(t.a) == T_I128 {
+        let x = wide_of(b, t.a);
+        if x.is_some() {
+            b.insts[i as usize] = iconst(t.ty, x.unwrap().0);
+        }
+        return VNONE;
+    }
+    if (t.op == O_TRUNC || t.op == O_ZEXT || t.op == O_SEXT) && is_int(t.ty) && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
+        let w = b.insts[t.a as usize];
+        let ft = if w.op == O_ZEXT || w.op == O_SEXT || w.op == O_TRUNC {
+            b.type_of(w.a)
+        } else {
+            T_NONE
+        };
+        if t.op == O_TRUNC && (w.op == O_ZEXT || w.op == O_SEXT || w.op == O_TRUNC) && is_int(ft) {
+            if ft == t.ty {
+                return w.a;
+            }
+            let wider = type_bits(ft, ptr) > type_bits(t.ty, ptr);
+            b.insts[i as usize] = Inst {
+                op: ast::pick(wider, O_TRUNC, w.op),
+                ty: t.ty,
+                aux: 0,
+                a: w.a,
+                b: VNONE,
+                c: VNONE,
+            };
+            return VNONE;
+        }
+        if t.op == O_ZEXT && w.op == O_TRUNC && ft == t.ty && type_bits(w.ty, ptr) >= 8 && (w.a & VPARAM) == 0 && b.insts[w.a as usize].op >= O_CLZ && b.insts[w.a as usize].op <= O_POPCNT {
+            return w.a;
+        }
+        if t.op == O_ZEXT && w.op == O_ZEXT {
+            b.insts[i as usize] = Inst { op: O_ZEXT, ty: t.ty, aux: 0, a: w.a, b: VNONE, c: VNONE };
+            return VNONE;
+        }
+        if t.op == O_SEXT && (w.op == O_SEXT || w.op == O_ZEXT) {
+            b.insts[i as usize] = Inst { op: w.op, ty: t.ty, aux: 0, a: w.a, b: VNONE, c: VNONE };
+            return VNONE;
+        }
+        if t.op == O_SEXT && zero_one(b, t.a, ZO_DEPTH) {
+            b.insts[i as usize] = Inst { op: O_ZEXT, ty: t.ty, aux: 0, a: t.a, b: VNONE, c: VNONE };
+            return VNONE;
+        }
+    }
+    if (t.op == O_FPEXT || t.op == O_FPTRUNC) && (t.ty == T_F32 || t.ty == T_F64) {
+        let x = float_const(b, t.a);
+        let mut r: u64 = 0;
+        if x.is_some() && le::scalar_convert(t.op, t.aux, b.type_of(t.a), t.ty, ptr, x.unwrap(), &mut r) && !is_nan(
+            t.ty,
+            r,
+        ) {
+            b.insts[i as usize] = Inst { op: O_FCONST, ty: t.ty, aux: 0, a: r as u32, b: (r >> 32) as u32, c: VNONE };
+        }
+        return VNONE;
+    }
+    if (t.op == O_FPTOSI || t.op == O_FPTOUI) && is_int(t.ty) && t.ty != T_I128 && t.ty != T_PTR {
+        let x = float_const(b, t.a);
+        let mut r: u64 = 0;
+        if x.is_some() && le::scalar_convert(t.op, t.aux, b.type_of(t.a), t.ty, ptr, x.unwrap(), &mut r) {
+            b.insts[i as usize] = iconst(t.ty, r);
+        }
+        return VNONE;
+    }
+    if (t.op == O_SITOFP || t.op == O_UITOFP) && (t.ty == T_F32 || t.ty == T_F64) && b.type_of(t.a) != T_I128 {
+        let x = int_bits(b, t.a);
+        let mut r: u64 = 0;
+        if x.is_some() && le::scalar_convert(t.op, t.aux, b.type_of(t.a), t.ty, ptr, x.unwrap(), &mut r) {
+            b.insts[i as usize] = Inst { op: O_FCONST, ty: t.ty, aux: 0, a: r as u32, b: (r >> 32) as u32, c: VNONE };
+        }
+        return VNONE;
+    }
+    if t.op == O_SEXT || t.op == O_ZEXT || t.op == O_TRUNC || t.op == O_INTTOPTR || t.op == O_PTRTOINT {
+        let x = int_bits(b, t.a);
+        let mut r: u64 = 0;
+        if x.is_some() && le::scalar_convert(t.op, t.aux, b.type_of(t.a), t.ty, ptr, x.unwrap(), &mut r) {
+            b.insts[i as usize] = iconst(t.ty, r);
+        }
+    }
+    return VNONE;
 }
 
 // The operand a sum or difference `t` leaves when one of its terms cancels: `(x + y) - x` is `y`,
@@ -29735,7 +30974,58 @@ const fn cancel(b: &Body, t: Inst) Value {
     if t.op == O_ADD && as_ && same_term(b, a.b, t.b) {
         return a.a;
     }
-    return ast::pick(t.op == O_ADD && (c.op == O_SUB || c.op == O_SUBO) && same_term(b, c.b, t.a), c.a, VNONE);
+    if t.op == O_ADD && (c.op == O_SUB || c.op == O_SUBO) && same_term(b, c.b, t.a) {
+        return c.a;
+    }
+    // XOR cancellation: `(x ^ y) ^ y == x`, `(x ^ y) ^ x == y` (and commuted).
+    if t.op == O_XOR {
+        if a.op == O_XOR {
+            if same_term(b, a.b, t.b) {
+                return a.a;
+            }
+            if same_term(b, a.a, t.b) {
+                return a.b;
+            }
+        }
+        if c.op == O_XOR {
+            if same_term(b, c.b, t.a) {
+                return c.a;
+            }
+            if same_term(b, c.a, t.a) {
+                return c.b;
+            }
+        }
+    }
+    // Bitwise absorption and idempotence: `(x & y) | x == x`, `(x | y) & x == x`, `(x & y) & x == x & y`.
+    if t.op == O_OR {
+        if a.op == O_AND && (same_term(b, a.a, t.b) || same_term(b, a.b, t.b)) {
+            return t.b;
+        }
+        if c.op == O_AND && (same_term(b, c.a, t.a) || same_term(b, c.b, t.a)) {
+            return t.a;
+        }
+        if a.op == O_OR && (same_term(b, a.a, t.b) || same_term(b, a.b, t.b)) {
+            return t.a;
+        }
+        if c.op == O_OR && (same_term(b, c.a, t.a) || same_term(b, c.b, t.a)) {
+            return t.b;
+        }
+    }
+    if t.op == O_AND {
+        if a.op == O_OR && (same_term(b, a.a, t.b) || same_term(b, a.b, t.b)) {
+            return t.b;
+        }
+        if c.op == O_OR && (same_term(b, c.a, t.a) || same_term(b, c.b, t.a)) {
+            return t.a;
+        }
+        if a.op == O_AND && (same_term(b, a.a, t.b) || same_term(b, a.b, t.b)) {
+            return t.a;
+        }
+        if c.op == O_AND && (same_term(b, c.a, t.a) || same_term(b, c.b, t.a)) {
+            return t.b;
+        }
+    }
+    return VNONE;
 }
 
 // Whether `h` is at most half of `a`: `a >> c` for a constant `c` from 1 below the width, or `a / k` for
@@ -30338,7 +31628,7 @@ fn zero_bits(b: &Body, v: Value, ptr: u32, depth: u32) u64 {
         zero_bits(b, t.a, ptr, d) & zero_bits(b, t.b, ptr, d)
     } else if t.op == O_SELECT {
         zero_bits(b, t.b, ptr, d) & zero_bits(b, t.c, ptr, d)
-    } else if t.op == O_SHL || t.op == O_LSHR {
+    } else if t.op == O_SHL || t.op == O_LSHR || t.op == O_ASHR {
         let c = int_bits(b, t.b);
         if c.is_none() || c.unwrap() >= type_bits(t.ty, ptr) as u64 {
             return 0;
@@ -30346,8 +31636,44 @@ fn zero_bits(b: &Body, v: Value, ptr: u32, depth: u32) u64 {
         let s = c.unwrap();
         if t.op == O_SHL {
             zero_bits(b, t.a, ptr, d) << s | (1u64 << s) - 1
-        } else {
+        } else if t.op == O_LSHR {
             (zero_bits(b, t.a, ptr, d) & m) >> s | ~(m >> s)
+        } else {
+            let za = zero_bits(b, t.a, ptr, d) & m;
+            let sign = 1u64 << (type_bits(t.ty, ptr) - 1) as u64;
+            if (za & sign) != 0 {
+                za >> s | ~(m >> s)
+            } else {
+                0
+            }
+        }
+    } else if t.op == O_SEXT {
+        let at = b.type_of(t.a);
+        if !is_int(at) || at == T_PTR || at == T_I128 {
+            return 0;
+        }
+        let za = zero_bits(b, t.a, ptr, d);
+        let sign = 1u64 << (type_bits(at, ptr) - 1) as u64;
+        if (za & sign) != 0 {
+            za | ~width_mask(at, ptr)
+        } else {
+            0
+        }
+    } else if t.op == O_UREM || t.op == O_UDIV {
+        let c = int_bits(b, t.b);
+        if c.is_none() || (c.unwrap() & m) == 0 {
+            return 0;
+        }
+        let dv = c.unwrap() & m;
+        let top = if t.op == O_UREM {
+            dv - 1
+        } else {
+            m / dv
+        };
+        if top == 0 {
+            m
+        } else {
+            ~(u64::MAX >> top.leading_zeros() as u64)
         }
     } else {
         0
@@ -30976,10 +32302,14 @@ const fn call_alloc(pk: &Package, b: &Body, t: Inst) u8 {
 // a load's or a store's own, an allocation's `errno` (an `i32`); a free writes none; 0 for any other write,
 // which may touch any.
 const fn write_tag(pk: &Package, b: &Body, t: Inst) usize {
+    if t.op == O_LOAD || t.op == O_STORE {
+        return tbaa(t);
+    }
+    if t.op != O_CALL {
+        return 0;
+    }
     let a = call_alloc(pk, b, t);
-    return if t.op == O_LOAD || t.op == O_STORE {
-        tbaa(t)
-    } else if a == ALLOC_FRESH {
+    return if a == ALLOC_FRESH {
         tbaa_of(T_I32) as usize
     } else if a == ALLOC_FREE {
         TBAA_TAGS
@@ -31429,8 +32759,14 @@ const fn result_addr(b: &Body, t: Inst, hops: &Vector<u32>, v: Value) bool {
 }
 
 // Whether `t` and `u` are the same instruction.
+@always_inline
 const fn same(t: Inst, u: Inst) bool {
     return t.op == u.op && t.ty == u.ty && t.aux == u.aux && t.a == u.a && t.b == u.b && t.c == u.c;
+}
+
+@always_inline
+const fn bloom_bit(v: u32) u64 {
+    return 1u64 << ((v ^ v >> 6 ^ v >> 12) & 63) as u64;
 }
 
 // `v` within `[lo, hi]`.
@@ -31519,6 +32855,9 @@ const fn value_hash(b: &Body, t: Inst) u64 {
     if t.op == O_PTRADD {
         // Of the address alone: one a reference takes (`PTR_NONNULL`) is the same value.
         return hash(Inst { op: t.op, ty: t.ty, aux: t.aux & PTR_SCALE, a: t.a, b: t.b, c: t.c });
+    }
+    if t.op == O_ADD || t.op == O_SUB || t.op == O_MUL || t.op == O_SHL || t.op == O_NEG || t.op == O_SDIV || t.op == O_UDIV {
+        return hash(Inst { op: t.op, ty: t.ty, aux: 0, a: t.a, b: t.b, c: t.c });
     }
     if t.op == O_VOP {
         // Of its operands (`minmax_vop`: the one vector operation the walk numbers).
@@ -31777,6 +33116,12 @@ const fn same_value(b: &Body, t: Inst, u: Inst) bool {
         return same(
             Inst { op: t.op, ty: t.ty, aux: t.aux & PTR_SCALE, a: t.a, b: t.b, c: t.c },
             Inst { op: u.op, ty: u.ty, aux: u.aux & PTR_SCALE, a: u.a, b: u.b, c: u.c },
+        );
+    }
+    if t.op == u.op && (t.op == O_ADD || t.op == O_SUB || t.op == O_MUL || t.op == O_SHL || t.op == O_NEG || t.op == O_SDIV || t.op == O_UDIV) {
+        return same(
+            Inst { op: t.op, ty: t.ty, aux: 0, a: t.a, b: t.b, c: t.c },
+            Inst { op: u.op, ty: u.ty, aux: 0, a: u.a, b: u.b, c: u.c },
         );
     }
     if t.op == O_VOP && u.op == O_VOP {
@@ -32975,7 +34320,7 @@ const fn twins(b: &Body, x: u32, y: u32) bool {
         if s.op != u.op || s.ty != u.ty || s.aux != u.aux {
             return false;
         }
-        let f = op_info(s.op).form;
+        let f = op_form(s.op);
         if f == F_JMP {
             if b.edge_target(s.a) != b.edge_target(u.a) {
                 return false;
@@ -33729,7 +35074,7 @@ extend Opt {
         }
         for i in 0..b.insts.len() {
             let t = b.insts[i];
-            if op_info(t.op).form == F_SLOT && rg.uout[i] {
+            if op_form(t.op) == F_SLOT && rg.uout[i] {
                 rg.sout[t.a as usize] = true;
             }
         }
@@ -33813,7 +35158,7 @@ extend Opt {
             let bk = b.blocks[rg.blocks[r] as usize];
             for i in bk.start..bk.start + bk.len {
                 let t = b.insts[i as usize];
-                let f = op_info(t.op).form;
+                let f = op_form(t.op);
                 if f == F_SLOT && rg.sout[t.a as usize] || f == F_ASM {
                     return false;
                 }
@@ -33837,7 +35182,7 @@ extend Opt {
                     let vf = if param {
                         F_NONE
                     } else {
-                        op_info(b.insts[v as usize].op).form
+                        op_form(b.insts[v as usize].op)
                     };
                     if vf == F_IMM || vf == F_WIDE || vf == F_SYM || vf == F_SLOT && !rg.sout[b.insts[v as usize].a as usize] {
                         let mut seen = false;
@@ -33986,7 +35331,7 @@ extend Opt {
             let bk = c.blocks[rg.blocks[r] as usize];
             for i in bk.start..bk.start + bk.len {
                 let mut t = c.insts[i as usize];
-                let f = op_info(t.op).form;
+                let f = op_form(t.op);
                 if lv::operand_a(f) {
                     t.a = cold_value(rg, np0, at, t.a);
                 }
@@ -37690,6 +39035,8 @@ lemma order_facts_64(x: u64, w: u64, a: u64)
     ensures !le::icmp(C_ULE, T_I64, 8, w, x) || !le::icmp(C_ULT, T_I64, 8, x, folded(O_SUB, T_I64, x, w))
     ensures !le::icmp(C_ULT, T_I64, 8, a, x) || !le::icmp(C_ULT, T_I64, 8, x, folded(O_ADD, T_I64, a, 1))
 {}
+
+// ---- Extended algebraic, range, overflow, 128-bit and float rewrites, proved ----
 
 // `fold_checked` and `checked_range`: `x - x` never overflows (signed or unsigned); unsigned `a - b`
 // never underflows when `lbound(a) >= ubound(b)`; signed `a op b` never overflows when the exact

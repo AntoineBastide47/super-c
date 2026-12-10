@@ -193,7 +193,22 @@ extend Pairs {
         if op == O_ICMP && b.type_of(t.a) == T_I128 {
             let (al, ah) = (self.lo[self.ix(t.a)], self.hi[self.ix(t.a)]);
             let (bl, bh) = (self.lo[self.ix(t.b)], self.hi[self.ix(t.b)]);
+            let same_hi = ah == bh || const_word(out, ah).is_some() && const_word(out, ah) == const_word(out, bh);
             if t.aux == C_EQ || t.aux == C_NE {
+                if same_hi {
+                    self.lo[x] = self.cmp(b, out, i, t.aux, al, bl);
+                    return true;
+                }
+                if is_zero(out, bl) && is_zero(out, bh) {
+                    let d = rb::bin(b, out, i, O_OR, T_I64, al, ah);
+                    self.lo[x] = self.cmp(b, out, i, t.aux, d, rb::iconst(b, out, i, T_I64, 0));
+                    return true;
+                }
+                if is_zero(out, al) && is_zero(out, ah) {
+                    let d = rb::bin(b, out, i, O_OR, T_I64, bl, bh);
+                    self.lo[x] = self.cmp(b, out, i, t.aux, d, rb::iconst(b, out, i, T_I64, 0));
+                    return true;
+                }
                 let d = rb::bin(
                     b,
                     out,
@@ -212,6 +227,10 @@ extend Pairs {
             } else {
                 t.aux
             };
+            if same_hi {
+                self.lo[x] = self.cmp(b, out, i, uc, al, bl);
+                return true;
+            }
             let he = self.cmp(b, out, i, C_EQ, ah, bh);
             let lc = self.cmp(b, out, i, uc, al, bl);
             let hc = self.cmp(b, out, i, t.aux, ah, bh);
@@ -275,10 +294,19 @@ extend Pairs {
                 h = rb::un(b, out, i, O_NOT, T_I64, ah);
             } else if op == O_NEG {
                 // -x: the low word negated; the high one negated, less 1 when the low word is not 0.
-                l = rb::un(b, out, i, O_NEG, T_I64, al);
-                let nz = self.cmp(b, out, i, C_NE, al, rb::iconst(b, out, i, T_I64, 0));
-                let nw = rb::un(b, out, i, O_ZEXT, T_I64, nz);
-                h = rb::bin(b, out, i, O_SUB, T_I64, rb::un(b, out, i, O_NEG, T_I64, ah), nw);
+                if is_zero(out, al) {
+                    l = al;
+                    h = if is_zero(out, ah) {
+                        ah
+                    } else {
+                        rb::un(b, out, i, O_NEG, T_I64, ah)
+                    };
+                } else {
+                    l = rb::un(b, out, i, O_NEG, T_I64, al);
+                    let nz = self.cmp(b, out, i, C_NE, al, rb::iconst(b, out, i, T_I64, 0));
+                    let nw = rb::un(b, out, i, O_ZEXT, T_I64, nz);
+                    h = rb::bin(b, out, i, O_SUB, T_I64, rb::un(b, out, i, O_NEG, T_I64, ah), nw);
+                }
             } else if op == O_SHL || op == O_LSHR || op == O_ASHR {
                 let (l2, h2) = self.shift(b, out, i, op, al, ah, self.lo[self.ix(t.b)]);
                 l = l2;
@@ -286,22 +314,48 @@ extend Pairs {
             } else {
                 let (bl, bh) = (self.lo[self.ix(t.b)], self.hi[self.ix(t.b)]);
                 if op == O_ADD {
-                    l = rb::bin(b, out, i, O_ADD, T_I64, al, bl);
-                    let c = rb::un(b, out, i, O_ZEXT, T_I64, self.cmp(b, out, i, C_ULT, l, al));
-                    h = rb::bin(b, out, i, O_ADD, T_I64, rb::bin(b, out, i, O_ADD, T_I64, ah, bh), c);
+                    if is_zero(out, al) {
+                        l = bl;
+                        h = add_word(b, out, i, ah, bh);
+                    } else if is_zero(out, bl) {
+                        l = al;
+                        h = add_word(b, out, i, ah, bh);
+                    } else {
+                        l = rb::bin(b, out, i, O_ADD, T_I64, al, bl);
+                        let c = rb::un(b, out, i, O_ZEXT, T_I64, self.cmp(b, out, i, C_ULT, l, al));
+                        h = add_word(b, out, i, add_word(b, out, i, ah, bh), c);
+                    }
                 } else if op == O_SUB {
-                    l = rb::bin(b, out, i, O_SUB, T_I64, al, bl);
-                    let c = rb::un(b, out, i, O_ZEXT, T_I64, self.cmp(b, out, i, C_ULT, al, bl));
-                    h = rb::bin(b, out, i, O_SUB, T_I64, rb::bin(b, out, i, O_SUB, T_I64, ah, bh), c);
+                    if is_zero(out, bl) {
+                        l = al;
+                        h = sub_word(b, out, i, ah, bh);
+                    } else {
+                        l = rb::bin(b, out, i, O_SUB, T_I64, al, bl);
+                        let c = rb::un(b, out, i, O_ZEXT, T_I64, self.cmp(b, out, i, C_ULT, al, bl));
+                        h = rb::bin(b, out, i, O_SUB, T_I64, sub_word(b, out, i, ah, bh), c);
+                    }
                 } else if op == O_MUL {
-                    // The low words' full product, plus the cross products shifted up by 64.
-                    l = rb::bin(b, out, i, O_MUL, T_I64, al, bl);
-                    let p = rb::bin(b, out, i, O_MULHU, T_I64, al, bl);
-                    let q = rb::bin(b, out, i, O_ADD, T_I64, p, rb::bin(b, out, i, O_MUL, T_I64, al, bh));
-                    h = rb::bin(b, out, i, O_ADD, T_I64, q, rb::bin(b, out, i, O_MUL, T_I64, ah, bl));
+                    // The low words' full product, plus the cross products shifted up by 64, omitting zero terms.
+                    if is_zero(out, al) {
+                        l = al;
+                        h = mul_word(b, out, i, ah, bl);
+                    } else if is_zero(out, bl) {
+                        l = bl;
+                        h = mul_word(b, out, i, al, bh);
+                    } else {
+                        l = rb::bin(b, out, i, O_MUL, T_I64, al, bl);
+                        let mut acc = rb::bin(b, out, i, O_MULHU, T_I64, al, bl);
+                        if !is_zero(out, bh) {
+                            acc = rb::bin(b, out, i, O_ADD, T_I64, acc, rb::bin(b, out, i, O_MUL, T_I64, al, bh));
+                        }
+                        if !is_zero(out, ah) {
+                            acc = rb::bin(b, out, i, O_ADD, T_I64, acc, rb::bin(b, out, i, O_MUL, T_I64, ah, bl));
+                        }
+                        h = acc;
+                    }
                 } else {
-                    l = rb::bin(b, out, i, op, T_I64, al, bl);
-                    h = rb::bin(b, out, i, op, T_I64, ah, bh);
+                    l = bit_word(b, out, i, op, al, bl);
+                    h = bit_word(b, out, i, op, ah, bh);
                 }
             }
         } else {
@@ -312,10 +366,105 @@ extend Pairs {
         return true;
     }
 
-    // `(l, h)` shifted by `n` (an i64 below 128) by shift operation `op`: within the words by `n & 63`,
+    // `(l, h)` shifted by `n` (an i64 below 128) by shift operation `op`: when `n` is a known constant
+    // below 128, emit the exact direct word shifts with no selects; else within the words by `n & 63`,
     // the bits that cross between them through a shift by 1 and one by `63 - (n & 63)` (so 0 crosses
     // nothing), then, when `n` is 64 or more, the words moved over.
     fn shift(self: &mut Self, b: &Body, out: &mut Body, i: u32, op: u8, l: Value, h: Value, n: Value) (Value, Value) {
+        let kn = const_word(out, n);
+        if kn.is_some() && kn.unwrap() < 128 {
+            let k = kn.unwrap();
+            if k == 0 {
+                return (l, h);
+            }
+            if k == 64 {
+                if op == O_SHL {
+                    return (rb::iconst(b, out, i, T_I64, 0), l);
+                }
+                let fill = if op == O_ASHR && !is_zero(out, h) {
+                    rb::bin(b, out, i, O_ASHR, T_I64, h, rb::iconst(b, out, i, T_I64, 63))
+                } else {
+                    rb::iconst(b, out, i, T_I64, 0)
+                };
+                return (h, fill);
+            }
+            if k > 64 {
+                let sk = rb::iconst(b, out, i, T_I64, k - 64);
+                if op == O_SHL {
+                    let hi = if is_zero(out, l) {
+                        l
+                    } else {
+                        rb::bin(b, out, i, O_SHL, T_I64, l, sk)
+                    };
+                    return (rb::iconst(b, out, i, T_I64, 0), hi);
+                }
+                let lo = if is_zero(out, h) {
+                    h
+                } else {
+                    rb::bin(b, out, i, op, T_I64, h, sk)
+                };
+                let fill = if op == O_ASHR && !is_zero(out, h) {
+                    rb::bin(b, out, i, O_ASHR, T_I64, h, rb::iconst(b, out, i, T_I64, 63))
+                } else {
+                    rb::iconst(b, out, i, T_I64, 0)
+                };
+                return (lo, fill);
+            }
+            let sk = rb::iconst(b, out, i, T_I64, k);
+            let rk = rb::iconst(b, out, i, T_I64, 64 - k);
+            if op == O_SHL {
+                let lw = if is_zero(out, l) {
+                    l
+                } else {
+                    rb::bin(b, out, i, O_SHL, T_I64, l, sk)
+                };
+                let hw = if is_zero(out, l) {
+                    if is_zero(out, h) {
+                        h
+                    } else {
+                        rb::bin(b, out, i, O_SHL, T_I64, h, sk)
+                    }
+                } else if is_zero(out, h) {
+                    rb::bin(b, out, i, O_LSHR, T_I64, l, rk)
+                } else {
+                    rb::bin(
+                        b,
+                        out,
+                        i,
+                        O_OR,
+                        T_I64,
+                        rb::bin(b, out, i, O_SHL, T_I64, h, sk),
+                        rb::bin(b, out, i, O_LSHR, T_I64, l, rk),
+                    )
+                };
+                return (lw, hw);
+            }
+            let hw = if is_zero(out, h) {
+                h
+            } else {
+                rb::bin(b, out, i, op, T_I64, h, sk)
+            };
+            let lw = if is_zero(out, h) {
+                if is_zero(out, l) {
+                    l
+                } else {
+                    rb::bin(b, out, i, O_LSHR, T_I64, l, sk)
+                }
+            } else if is_zero(out, l) {
+                rb::bin(b, out, i, O_SHL, T_I64, h, rk)
+            } else {
+                rb::bin(
+                    b,
+                    out,
+                    i,
+                    O_OR,
+                    T_I64,
+                    rb::bin(b, out, i, O_LSHR, T_I64, l, sk),
+                    rb::bin(b, out, i, O_SHL, T_I64, h, rk),
+                )
+            };
+            return (lw, hw);
+        }
         let s = rb::bin(b, out, i, O_AND, T_I64, n, rb::iconst(b, out, i, T_I64, 63));
         let r = rb::bin(b, out, i, O_XOR, T_I64, s, rb::iconst(b, out, i, T_I64, 63));
         let big = self.cmp(
@@ -344,6 +493,74 @@ extend Pairs {
         };
         return (self.sel(b, out, i, T_I64, big, hw, lw), self.sel(b, out, i, T_I64, big, fill, hw));
     }
+}
+
+// Constant 64-bit integer value of `v` in `out`, if it is an `O_ICONST`.
+const fn const_word(out: &Body, v: Value) Option<u64> {
+    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || out.insts[v as usize].op != O_ICONST {
+        return None;
+    }
+    let t = out.insts[v as usize];
+    return Some(t.b as u64 << 32 | t.a as u64);
+}
+
+const fn is_zero(out: &Body, v: Value) bool {
+    return const_word(out, v) == Some(0u64);
+}
+
+fn add_word(b: &Body, out: &mut Body, i: u32, x: Value, y: Value) Value {
+    if is_zero(out, x) {
+        return y;
+    }
+    if is_zero(out, y) {
+        return x;
+    }
+    return rb::bin(b, out, i, O_ADD, T_I64, x, y);
+}
+
+fn sub_word(b: &Body, out: &mut Body, i: u32, x: Value, y: Value) Value {
+    if is_zero(out, y) {
+        return x;
+    }
+    return rb::bin(b, out, i, O_SUB, T_I64, x, y);
+}
+
+fn mul_word(b: &Body, out: &mut Body, i: u32, x: Value, y: Value) Value {
+    if is_zero(out, x) {
+        return x;
+    }
+    if is_zero(out, y) {
+        return y;
+    }
+    return rb::bin(b, out, i, O_MUL, T_I64, x, y);
+}
+
+fn bit_word(b: &Body, out: &mut Body, i: u32, op: u8, x: Value, y: Value) Value {
+    let cx = const_word(out, x);
+    let cy = const_word(out, y);
+    if op == O_AND {
+        if cx == Some(0u64) || cy == Some(~0u64) {
+            return x;
+        }
+        if cy == Some(0u64) || cx == Some(~0u64) {
+            return y;
+        }
+    } else if op == O_OR {
+        if cx == Some(~0u64) || cy == Some(0u64) {
+            return x;
+        }
+        if cy == Some(~0u64) || cx == Some(0u64) {
+            return y;
+        }
+    } else if op == O_XOR {
+        if cy == Some(0u64) {
+            return x;
+        }
+        if cx == Some(0u64) {
+            return y;
+        }
+    }
+    return rb::bin(b, out, i, op, T_I64, x, y);
 }
 
 // Whether `b` has an i128 value.

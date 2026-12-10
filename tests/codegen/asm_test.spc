@@ -2956,3 +2956,93 @@ fn an_indirect_callee_loads_into_the_register_it_calls() {
     let xr = x.as_str().slice(xc as usize + 7, xc as usize + 7 + end as usize);
     assert(x.as_str().contains(format("movq 16(%rsi), {}", xr).as_str()) && x.as_str().find("(%rsp)") < 0, x.as_str());
 }
+
+// Compact proved encodings across x86-64 (`testb`, `andl`, `movl` for `& 0xFFFFFFFF`), AArch64 (24-bit
+// `add` split into two immediate `add`s), and Wasm (stack-slot offset folded into load/store memarg).
+const COMPACT_X64_AND_TEST: str = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 64
+  v2 = and.i64 v0, v1
+  v3 = iconst.i64 0
+  v4 = icmp.eq v2, v3
+  br v4, b1, b2
+b1:
+  v5 = iconst.i64 4660
+  v6 = and.i64 v0, v5
+  ret v6
+b2:
+  v7 = iconst.i64 4294967295
+  v8 = and.i64 v0, v7
+  ret v8
+)";
+
+const COMPACT_A64_ADD24: str = M"(lir ptr 8
+sym @g fn global
+fn @g
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 74565
+  v2 = add.i64 v0, v1
+  ret v2
+)";
+
+const COMPACT_WASM_SLOT: str = M"(lir ptr 4
+sym @h fn global
+fn @h
+  sig (i32) -> i32
+  slot s0 size 16 align 2
+  slot s1 size 16 align 2
+b0(v0: i32):
+  v1 = slotaddr s1
+  store v0, v1+4 align 2
+  v2 = load.i32 v1+4 align 2
+  ret v2
+)";
+
+@test
+fn proved_compact_encodings_fire_across_targets() {
+    let x = code_of(COMPACT_X64_AND_TEST, "f", "linux", "x86_64", false);
+    assert(x.as_str().find("testb") >= 0 && x.as_str().find("testq") < 0, x.as_str());
+    assert(x.as_str().find("andl") >= 0 && x.as_str().find("andq") < 0, x.as_str());
+    assert(x.as_str().find("movl %edi, %eax") >= 0, x.as_str());
+
+    let a = code_of(COMPACT_A64_ADD24, "g", "macos", "aarch64", false);
+    assert(a.as_str().find("lsl #12") >= 0 && a.as_str().find("movz") < 0 && a.as_str().find("movk") < 0, a.as_str());
+
+    let mut err = String::new();
+    let pw = lparse::parse(COMPACT_WASM_SLOT, &mut err).unwrap();
+    let fw: [u32; 1] = [pw.find_symbol("h")];
+    let ds: [u32; 0] = [];
+    let mut o = Vector::<u8>::new();
+    assert(
+        nat::object(
+            &pw,
+            tgt::axis_index("wasm", false),
+            tgt::axis_index("wasm32", true),
+            fw[0..1],
+            ds[0..0],
+            "",
+            &mut o,
+            &mut err,
+        ),
+        err.as_str(),
+    );
+    let mut bodies = Vector::<(usize, usize)>::new();
+    assert(wasm_bodies(&o, &mut bodies) && bodies.len() == 1, "one body");
+    let (w0, w1) = bodies[0];
+    let mut w = String::new();
+    let mut p2 = w0;
+    while p2 < w1 {
+        let mut s = String::new();
+        let l = wa::disassemble(&o, p2, w1, &mut s) as usize;
+        assert(l != 0, "the body decodes");
+        w.push_string(&s);
+        w.push_byte(b'\n');
+        p2 += l;
+    }
+    assert(w.as_str().find("i32.store 20") >= 0 && w.as_str().find("i32.load 20") >= 0, w.as_str());
+    assert(w.as_str().find("i32.const 16") < 0, w.as_str());
+}

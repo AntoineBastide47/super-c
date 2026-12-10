@@ -16,6 +16,7 @@ import module::loader as loader;
 import build_system::manifest as bman;
 import graph::items as gitems;
 import ir::core as ir;
+import ir::contracts as ir_ct;
 import ir::lower as irl;
 import ir::layout as lay;
 import borrowck::facts as bcf;
@@ -2981,7 +2982,7 @@ extend Interp {
     /// comes back (IV_UNIT for none) and every return slot lands in `self.rets` for multi-return
     /// call sites (read it before the next frame runs).
     pub(package) fn run(self: &mut Self, b: &ir::CoreBody, args: &Vector<IVal>) IVal {
-        let env = self.obj_new(b.locals.len() as u32);
+        let env = self.obj_new(b.locals_len() as u32);
         if env == 0 {
             return none();
         }
@@ -2989,10 +2990,10 @@ extend Interp {
         self.in_run += 1;
         for i in 0..args.len() {
             let li = b.returns as usize + i;
-            if li < b.locals.len() {
+            if li < b.locals_len() {
                 // a reference-typed parameter binds the caller's value WITHOUT a copy: an
                 // aggregate handle is the reference, so cloning would sever the aliasing
-                let lty = b.locals.at(li).ty;
+                let lty = b.local(li as u32).ty;
                 let a0 = *args.at(i);
                 let mut av = if a0.kind != IV_OBJ && a0.kind != IV_STR && a0.kind != IV_PTR {
                     a0
@@ -3011,18 +3012,18 @@ extend Interp {
         let all = !self.pa_on && !unsafe (&*self.pkg).contract_checks_run(b.module);
         let mut blk = b.entry;
         if b.contracts.len() != 0 {
-            blk = ir::past_site(b, blk, all);
+            blk = ir_ct::past_site(b, blk, all);
         }
         let mut r = none();
         loop {
-            if blk as usize >= b.blocks.len() {
+            if blk as usize >= b.blocks_len() {
                 let _ = self.bail();
                 break;
             }
-            let bb = *b.blocks.at(blk as usize);
+            let bb = b.block(blk);
             let mut si: u32 = 0;
             while si < bb.stmt_len && !self.failed {
-                let s = *b.statements.at((bb.stmt_start + si) as usize);
+                let s = b.stmt(bb.stmt_start + si);
                 if self.lint_on && self.in_run == 1 {
                     self.top_span = s.span;
                 }
@@ -3035,7 +3036,7 @@ extend Interp {
                         self.note_unsup(
                             b.module,
                             s.span,
-                            b.rvalues.at(s.rvalue as usize).kind,
+                            b.rvalue(s.rvalue).kind,
                             ir::IR_NONE as u8,
                             DefId { module: 0, node: NODE_NONE },
                         );
@@ -3059,7 +3060,7 @@ extend Interp {
             if t.kind == ir::TM_GOTO || t.kind == ir::TM_DROP {
                 blk = t.t0;
                 if b.contracts.len() != 0 {
-                    blk = ir::past_site(b, blk, all);
+                    blk = ir_ct::past_site(b, blk, all);
                 }
             } else if t.kind == ir::TM_SWITCH {
                 let d = self.operand(b, env, t.a);
@@ -3070,7 +3071,7 @@ extend Interp {
                 }
                 let mut target = t.t0;
                 for k in 0..t.sw_len {
-                    let pair = b.switch_pool[(t.sw_start + k) as usize];
+                    let pair = b.switch_pair((t.sw_start + k) as usize);
                     if (pair >> 32) as i64 == (d.i & 0xFFFFFFFF) {
                         target = (pair & 0xFFFFFFFFu64) as u32;
                         break;
@@ -3078,6 +3079,10 @@ extend Interp {
                 }
                 blk = target;
             } else if t.kind == ir::TM_ASSERT {
+                if t.proved == ir::CP_ASSUME {
+                    blk = t.t0;
+                    continue;
+                }
                 let c = self.operand(b, env, t.a);
                 if c.kind != IV_BOOL || c.i == 0 {
                     if self.pa_on && !self.failed && c.kind == IV_BOOL {
@@ -4045,7 +4050,7 @@ extend Interp {
                 } else {
                     TYPE_NONE
                 };
-                let ot = b.operands.at(b.oper_pool[t.args_start as usize] as usize).ty;
+                let ot = b.operand(b.oper_arg(t.args_start as usize)).ty;
                 if pt0 != TYPE_NONE && fa.type_at(pt0).kind == TypeKind::TYPE_BUILTIN && ot != TYPE_NONE && (unsafe &*self.p().module_ast_const(
                     b.module,
                 )).type_at(ot).kind == TypeKind::TYPE_REFERENCE {
@@ -4068,7 +4073,7 @@ extend Interp {
             if pty == TYPE_NONE || fa.type_at(pty).kind != TypeKind::TYPE_REFERENCE {
                 continue;
             }
-            let op = *b.operands.at(b.oper_pool[t.args_start as usize + i] as usize);
+            let op = b.operand(b.oper_arg(t.args_start as usize + i));
             if v.kind == IV_OBJ && op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
                 // A constant aggregate: nothing else names it, so its handle is its referent.
                 continue;
@@ -4098,7 +4103,7 @@ extend Interp {
             return self.fail();
         }
         for i in 0..t.args_len {
-            let opid = b.oper_pool[(t.args_start + i) as usize];
+            let opid = b.oper_arg((t.args_start + i) as usize);
             let v = self.operand(b, env, opid);
             if self.failed {
                 return false;
@@ -4205,8 +4210,8 @@ extend Interp {
             // No task exists at compile time: the cancellation probe reports none, as the combined
             // safepoint does.
             if t.dests_len >= 1 {
-                let dp = b.dest_pool[t.dests_start as usize];
-                self.write_place(b, env, dp, iv_int(b.module, b.places.at(dp as usize).ty, 0));
+                let dp = b.dest_arg(t.dests_start as usize);
+                self.write_place(b, env, dp, iv_int(b.module, b.place(dp).ty, 0));
             }
             return !self.failed;
         }
@@ -4220,9 +4225,9 @@ extend Interp {
                 // (`Terminator.recv`), else the receiver, else the `Self` result.
                 let mut st_t = t.recv;
                 if st_t == TYPE_NONE && t.args_len != 0 {
-                    st_t = b.operands.at(b.oper_pool[t.args_start as usize] as usize).ty;
+                    st_t = b.operand(b.oper_arg(t.args_start as usize)).ty;
                 } else if st_t == TYPE_NONE && t.dests_len >= 1 {
-                    st_t = b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty;
+                    st_t = b.place(b.dest_arg(t.dests_start as usize)).ty;
                 }
                 let mut sm2: ModuleId = 0;
                 let mut st2 = TYPE_NONE;
@@ -4230,9 +4235,9 @@ extend Interp {
                     // `Float::pow(x, e)`: the interface names no implementor; a `Self` first
                     // argument does, else the `Self` result, as the emitter reads them.
                     if t.args_len != 0 && self.p().self_typed_param0(DefId { module: fm, node: fnode }) {
-                        st_t = b.operands.at(b.oper_pool[t.args_start as usize] as usize).ty;
+                        st_t = b.operand(b.oper_arg(t.args_start as usize)).ty;
                     } else if t.dests_len >= 1 {
-                        st_t = b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty;
+                        st_t = b.place(b.dest_arg(t.dests_start as usize)).ty;
                     }
                 }
                 if st_t == TYPE_NONE || !self.rty(b.module, st_t, &mut sm2, &mut st2) {
@@ -4431,11 +4436,11 @@ extend Interp {
                         bound = self.bind_extend_from(&mut binds, b.module, t.recv, fm, ext);
                     } else if t.args_len != 0 && self.p().self_first(DefId { module: fm, node: fnode }) {
                         // A method's receiver; an associated function's first argument is none.
-                        let rty = b.operands.at(b.oper_pool[t.args_start as usize] as usize).ty;
+                        let rty = b.operand(b.oper_arg(t.args_start as usize)).ty;
                         bound = self.bind_extend_from(&mut binds, b.module, rty, fm, ext);
                     }
                     if !bound && t.dests_len >= 1 {
-                        let dty = b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty;
+                        let dty = b.place(b.dest_arg(t.dests_start as usize)).ty;
                         bound = dty != TYPE_NONE && self.bind_extend_from(&mut binds, b.module, dty, fm, ext);
                     }
                     if !bound {
@@ -4478,7 +4483,7 @@ extend Interp {
             let mut hv = none();
             if self.call_memo.find(mkey, fm, fnode, args, &mut hv) {
                 if t.dests_len >= 1 {
-                    let dp = b.dest_pool[t.dests_start as usize];
+                    let dp = b.dest_arg(t.dests_start as usize);
                     self.write_place(b, env, dp, hv);
                 }
                 return !self.failed;
@@ -4567,7 +4572,7 @@ extend Interp {
             for k in 0..self.rets.len() {
                 unsafe (*self.obj_ptr(id)).slots.set(k, *self.rets.at(k));
             }
-            let dty = b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty;
+            let dty = b.place(b.dest_arg(t.dests_start as usize)).ty;
             r = IVal { kind: IV_OBJ, tm: b.module, ty: self.vty(b, dty), i: id, f: 0.0 };
         }
         if memoable && r.kind != IV_OBJ && r.kind != IV_PTR && !self.deferred {
@@ -4583,7 +4588,7 @@ extend Interp {
             } else {
                 *self.rets.at(di as usize)
             };
-            let dp = b.dest_pool[(t.dests_start + di) as usize];
+            let dp = b.dest_arg((t.dests_start + di) as usize);
             self.write_place(b, env, dp, dv);
         }
         return !self.failed;
@@ -4709,7 +4714,7 @@ extend Interp {
         }
         let mut out = none();
         let rt = if t.dests_len >= 1 {
-            b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty
+            b.place(b.dest_arg(t.dests_start as usize)).ty
         } else {
             TYPE_NONE
         };
@@ -4923,7 +4928,7 @@ extend Interp {
             out = iv_float(b.module, rt, v);
         }
         if t.dests_len >= 1 && out.kind != IV_UNIT {
-            let dp = b.dest_pool[t.dests_start as usize];
+            let dp = b.dest_arg(t.dests_start as usize);
             self.write_place(b, env, dp, out);
         }
         return !self.failed;
@@ -5803,14 +5808,14 @@ extend Interp {
             return;
         }
         let b = &lw.body;
-        for i in 0..b.locals.len() {
-            let ld = b.locals.at(i);
+        for i in 0..b.locals_len() {
+            let ld = b.local(i as u32);
             if ld.storage == ir::LS_STATIC_REF {
                 self.item_queue(ld.item, work, ready);
             }
         }
-        for i in 0..b.constants.len() {
-            let c = b.constants.at(i);
+        for i in 0..b.consts_len() {
+            let c = b.constant(i as u32);
             if c.kind == ir::CK_ITEM && c.targ_len() == 0 {
                 self.item_queue(c.item, work, ready);
             }
@@ -6403,15 +6408,15 @@ extend Interp {
     }
 
     fn resolve_place(self: &mut Self, b: &ir::CoreBody, env: u32, pid: ir::PlaceId, obj: &mut u32, slot: &mut u32) bool {
-        let pl = *b.places.at(pid as usize);
+        let pl = b.place(pid);
         *obj = env;
         *slot = pl.base;
-        if b.locals.at(pl.base as usize).storage == ir::LS_STATIC_REF {
+        if b.local(pl.base).storage == ir::LS_STATIC_REF {
             // a referenced item: its place is its cell, which the local slot points at from the
             // first touch on, so projections read through it like any other local
             let mut cref = unsafe (*self.obj_ptr(env)).slots[pl.base as usize];
             if cref.kind == IV_NONE {
-                let cell = self.item_cell(b.locals.at(pl.base as usize).item);
+                let cell = self.item_cell(b.local(pl.base).item);
                 if cell == 0 {
                     return false;
                 }
@@ -6426,7 +6431,7 @@ extend Interp {
         }
         let mut cur = unsafe (*self.obj_ptr(*obj)).slots[(*slot) as usize];
         for i in 0..pl.proj_len {
-            let pj = *b.projections.at((pl.proj_start + i) as usize);
+            let pj = b.proj(pl.proj_start + i);
             // a string literal materializes into its object form the moment a projection reads
             // through it (identity is preserved by writing the object back)
             if cur.kind == IV_STR {
@@ -6659,8 +6664,8 @@ extend Interp {
     }
 
     fn read_place(self: &mut Self, b: &ir::CoreBody, env: u32, pid: ir::PlaceId) IVal {
-        let pl = *b.places.at(pid as usize);
-        if pl.proj_len == 0 && b.locals.at(pl.base as usize).storage != ir::LS_STATIC_REF {
+        let pl = b.place(pid);
+        if pl.proj_len == 0 && b.local(pl.base).storage != ir::LS_STATIC_REF {
             return unsafe (*self.obj_ptr(env)).slots[pl.base as usize];
         }
         let mut obj: u32 = 0;
@@ -6708,7 +6713,7 @@ extend Interp {
         if v.kind != IV_INT && v.kind != IV_FLOAT {
             return v;
         }
-        let pty = b.places.at(pid as usize).ty;
+        let pty = b.place(pid).ty;
         if v.ty == pty && v.tm == b.module {
             return v;
         }
@@ -6726,8 +6731,8 @@ extend Interp {
     }
 
     fn write_place(self: &mut Self, b: &ir::CoreBody, env: u32, pid: ir::PlaceId, v0: IVal) {
-        let pl = *b.places.at(pid as usize);
-        if pl.proj_len == 0 && b.locals.at(pl.base as usize).storage != ir::LS_STATIC_REF && v0.kind != IV_OBJ && v0.kind != IV_STR && v0.kind != IV_PTR && v0.kind != IV_NONE {
+        let pl = b.place(pid);
+        if pl.proj_len == 0 && b.local(pl.base).storage != ir::LS_STATIC_REF && v0.kind != IV_OBJ && v0.kind != IV_STR && v0.kind != IV_PTR && v0.kind != IV_NONE {
             let v = self.place_typed(b, pid, v0);
             unsafe (*self.obj_ptr(env)).slots.set(pl.base as usize, v);
             return;
@@ -6810,7 +6815,7 @@ extend Interp {
     // ---- operands and rvalues ---------------------------------------------------------------------
 
     fn operand(self: &mut Self, b: &ir::CoreBody, env: u32, opid: ir::OperandId) IVal {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
             let v = self.read_place(b, env, op.data);
             return self.place_typed(b, op.data, v);
@@ -6818,7 +6823,7 @@ extend Interp {
         if op.kind != ir::OP_CONST {
             return self.bail();
         }
-        let c = *b.constants.at(op.data as usize);
+        let c = b.constant(op.data);
         if c.kind == ir::CK_INT {
             // `null` IS the abstract null pointer, whatever type the record coalesced to
             if c.raw.end > c.raw.start {
@@ -6893,7 +6898,7 @@ extend Interp {
     }
 
     fn rvalue(self: &mut Self, b: &ir::CoreBody, env: u32, rid: ir::RvalueId) IVal {
-        let rv = *b.rvalues.at(rid as usize);
+        let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE {
             return self.operand(b, env, rv.a);
         }
@@ -6949,7 +6954,7 @@ extend Interp {
         if rv.kind == ir::RV_SIMD {
             let mut x: [IVal; 4] = [none(); 4];
             for k in 0..rv.b {
-                unsafe x[k as usize] = self.operand(b, env, b.oper_pool[(rv.a + k) as usize]);
+                unsafe x[k as usize] = self.operand(b, env, b.oper_arg((rv.a + k) as usize));
             }
             if self.failed {
                 return none();
@@ -7026,9 +7031,9 @@ extend Interp {
             return self.cast(v, b.module, rv.target);
         }
         if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
-            let pl = *b.places.at(rv.a as usize);
-            let it = b.locals.at(pl.base as usize).item;
-            if pl.proj_len == 0 && b.locals.at(pl.base as usize).storage == ir::LS_STATIC_REF && (unsafe &*self.p().module_ast_const(
+            let pl = b.place(rv.a);
+            let it = b.local(pl.base).item;
+            if pl.proj_len == 0 && b.local(pl.base).storage == ir::LS_STATIC_REF && (unsafe &*self.p().module_ast_const(
                 it.module,
             )).at_const(it.node).kind == NodeKind::NODE_CONST {
                 // a constant's or static's address is its cell, a `static mut`'s too
@@ -7079,7 +7084,7 @@ extend Interp {
             unsafe (*self.obj_ptr(id)).dm = rv.item.module;
             unsafe (*self.obj_ptr(id)).dn = rv.item.node;
             for i in 0..rv.b {
-                let opid = b.oper_pool[(rv.a + i) as usize];
+                let opid = b.oper_arg((rv.a + i) as usize);
                 if opid == ir::IR_NONE {
                     return self.bail();
                 }
@@ -7241,15 +7246,15 @@ extend Interp {
             }
             if rv.c == ir::IN_CHUNK {
                 // no tick budget at compile time: one chunk runs to the loop's end
-                return self.operand(b, env, b.oper_pool[(rv.a + 1) as usize]);
+                return self.operand(b, env, b.oper_arg((rv.a + 1) as usize));
             }
             if rv.c == ir::IN_LIKELY || rv.c == ir::IN_UNLIKELY || rv.c == ir::IN_DECLASSIFY {
-                return self.operand(b, env, b.oper_pool[rv.a as usize]);
+                return self.operand(b, env, b.oper_arg(rv.a as usize));
             }
             if rv.c == ir::IN_GROUP_FITS {
-                let iv = self.operand(b, env, b.oper_pool[rv.a as usize]);
-                let lv = self.operand(b, env, b.oper_pool[(rv.a + 1) as usize]);
-                let wv = self.operand(b, env, b.oper_pool[(rv.a + 2) as usize]);
+                let iv = self.operand(b, env, b.oper_arg(rv.a as usize));
+                let lv = self.operand(b, env, b.oper_arg((rv.a + 1) as usize));
+                let wv = self.operand(b, env, b.oper_arg((rv.a + 2) as usize));
                 if iv.kind != IV_INT || lv.kind != IV_INT || wv.kind != IV_INT {
                     return self.bail();
                 }
@@ -7264,7 +7269,7 @@ extend Interp {
             }
             if rv.c == ir::IN_VOLATILE_LOAD {
                 // At compile time a volatile access is an ordinary one.
-                let pv = self.operand(b, env, b.oper_pool[rv.a as usize]);
+                let pv = self.operand(b, env, b.oper_arg(rv.a as usize));
                 let mut v = none();
                 if self.failed || !self.loadp(pv, &mut v) {
                     return self.bail();
@@ -7272,8 +7277,8 @@ extend Interp {
                 return v;
             }
             if rv.c == ir::IN_VOLATILE_STORE {
-                let pv = self.operand(b, env, b.oper_pool[rv.a as usize]);
-                let v = self.operand(b, env, b.oper_pool[(rv.a + 1) as usize]);
+                let pv = self.operand(b, env, b.oper_arg(rv.a as usize));
+                let v = self.operand(b, env, b.oper_arg((rv.a + 1) as usize));
                 if self.failed || !self.store_through(pv, v) {
                     return self.bail();
                 }
@@ -7281,8 +7286,8 @@ extend Interp {
             }
             if rv.c == ir::IN_BOUNDS || rv.c == ir::IN_BOUNDS_PROVEN {
                 // PROVEN keeps the identical check here: CTFE catches a false proof as a trap
-                let iv = self.operand(b, env, b.oper_pool[rv.a as usize]);
-                let lv = self.operand(b, env, b.oper_pool[(rv.a + 1) as usize]);
+                let iv = self.operand(b, env, b.oper_arg(rv.a as usize));
+                let lv = self.operand(b, env, b.oper_arg((rv.a + 1) as usize));
                 if iv.kind != IV_INT || lv.kind != IV_INT {
                     return self.bail();
                 }
@@ -7299,9 +7304,9 @@ extend Interp {
                 return iv_int(b.module, rv.target, iv.i);
             }
             if rv.c == ir::IN_BOUNDS_GROUP || rv.c == ir::IN_BOUNDS_GROUP_PROVEN {
-                let iv = self.operand(b, env, b.oper_pool[rv.a as usize]);
-                let lv = self.operand(b, env, b.oper_pool[(rv.a + 1) as usize]);
-                let wv = self.operand(b, env, b.oper_pool[(rv.a + 2) as usize]);
+                let iv = self.operand(b, env, b.oper_arg(rv.a as usize));
+                let lv = self.operand(b, env, b.oper_arg((rv.a + 1) as usize));
+                let wv = self.operand(b, env, b.oper_arg((rv.a + 2) as usize));
                 if iv.kind != IV_INT || lv.kind != IV_INT || wv.kind != IV_INT {
                     return self.bail();
                 }
@@ -7323,9 +7328,9 @@ extend Interp {
                 return iv_int(b.module, rv.target, iv.i);
             }
             if rv.c == ir::IN_RANGE_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS_PROVEN {
-                let sv = self.operand(b, env, b.oper_pool[rv.a as usize]);
-                let ev = self.operand(b, env, b.oper_pool[(rv.a + 1) as usize]);
-                let nv = self.operand(b, env, b.oper_pool[(rv.a + 2) as usize]);
+                let sv = self.operand(b, env, b.oper_arg(rv.a as usize));
+                let ev = self.operand(b, env, b.oper_arg((rv.a + 1) as usize));
+                let nv = self.operand(b, env, b.oper_arg((rv.a + 2) as usize));
                 if sv.kind != IV_INT || ev.kind != IV_INT || nv.kind != IV_INT {
                     return self.bail();
                 }
@@ -7508,7 +7513,7 @@ extend Interp {
         }
         let base2 = si;
         for i in 0..rv.b {
-            let opid = b.oper_pool[(rv.a + i) as usize];
+            let opid = b.oper_arg((rv.a + i) as usize);
             if opid == ir::IR_NONE {
                 // an omitted member zero-fills (C initializer semantics); a union's inactive
                 // members stay empty, an unresolvable field type stays empty (reads bail)
@@ -7762,11 +7767,11 @@ extend Interp {
     // The type of operand `k` of vector rvalue `rv` in body `b`.
     const fn vop_ty(b: &ir::CoreBody, rv: &ir::Rvalue, k: u32) TypeId {
         let op = if rv.kind == ir::RV_SIMD {
-            b.oper_pool[(rv.a + k) as usize]
+            b.oper_arg((rv.a + k) as usize)
         } else {
             pick(k == 0, rv.a, rv.b)
         };
-        return b.operands.at(op as usize).ty;
+        return b.operand(op).ty;
     }
 
     // Lane `i` of vector value `v`, typed `(em, et)`; none when `v` holds no such lane.
@@ -10647,7 +10652,7 @@ extend Interp {
                 }
                 self.store(id, 0, v);
                 self.pa_refs.push(id);
-                av.push(iv_ptr(b.module, b.locals.at(b.returns as usize + i).ty, id, 0));
+                av.push(iv_ptr(b.module, b.local((b.returns as usize + i) as u32).ty, id, 0));
             } else {
                 av.push(v);
             }

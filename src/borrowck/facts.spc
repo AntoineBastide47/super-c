@@ -7,6 +7,7 @@ import ast::ast as *;
 import lexer::token as tok;
 import module::loader as loader;
 import ir::core as ir;
+import ir::contracts as ir_ct;
 import borrowck::move_paths as mp;
 import utils::bits as bits;
 import atomic;
@@ -598,11 +599,11 @@ pub(package) fn bucket_loans_by_base(
     flat: &mut Vector<u32>,
     cur: &mut Vector<u32>,
 ) {
-    let nlc = b.locals.len();
+    let nlc = b.locals_len();
     start.truncate(0);
     start.resize_default(nlc + 1);
     for l in 0..loans.len() {
-        let base = b.places.at(loans.at(l).place as usize).base as usize;
+        let base = b.place(loans.at(l).place).base as usize;
         start.set(base + 1, start[base + 1] + 1);
     }
     cur.truncate(0);
@@ -613,7 +614,7 @@ pub(package) fn bucket_loans_by_base(
     flat.truncate(0);
     flat.resize_default(loans.len());
     for l in 0..loans.len() {
-        let base = b.places.at(loans.at(l).place as usize).base as usize;
+        let base = b.place(loans.at(l).place).base as usize;
         flat.set(cur[base] as usize, l as u32);
         cur.set(base, cur[base] + 1);
     }
@@ -799,10 +800,10 @@ extend Gen {
 
     fn number_points(self: &mut Self) {
         let mut acc: u32 = 0;
-        let nb = self.body().blocks.len();
+        let nb = self.body().blocks_len();
         for bi in 0..nb {
             self.f.block_base.push(acc);
-            acc += self.body().blocks.at(bi).stmt_len * 2 + 2;
+            acc += self.body().block_ref(bi as u32).stmt_len * 2 + 2;
         }
         self.f.npoints = acc;
     }
@@ -812,7 +813,7 @@ extend Gen {
     }
 
     const fn term_entry(self: &Self, blk: u32) u32 {
-        return self.f.block_base[blk as usize] + self.body().blocks.at(blk as usize).stmt_len * 2;
+        return self.f.block_base[blk as usize] + self.body().block_ref(blk).stmt_len * 2;
     }
 
     // The name of lifetime node `lt` of module `m`, empty when elided: absent or `'_`, which
@@ -944,7 +945,7 @@ extend Gen {
         self.f.uni_name.push(tok::Span::empty());
         let bmod = self.body().module;
         let fnode = self.body().owner.node;
-        let nlocals = self.body().locals.len();
+        let nlocals = self.body().locals_len();
         let nrets = self.body().returns;
         let nargs = self.body().args;
         let mut params = NodeList { start: 0, len: 0 };
@@ -962,7 +963,7 @@ extend Gen {
             if l >= nlocals {
                 break;
             }
-            let lty = self.body().locals.at(l).ty;
+            let lty = self.body().local(l as u32).ty;
             if !self.owner().carries(bmod, lty) {
                 continue;
             }
@@ -976,7 +977,7 @@ extend Gen {
         }
         // Return-slot placeholders.
         for r in 0..nrets {
-            let lty = self.body().locals.at(r as usize).ty;
+            let lty = self.body().local(r).ty;
             if !self.owner().carries(bmod, lty) {
                 self.f.ret_origin.push(BF_NONE);
                 continue;
@@ -995,10 +996,10 @@ extend Gen {
         let mut names = Vector::<tok::Span>::new();
         let mut binders = Vector::<NodeId>::new();
         for l in 0..nlocals {
-            let d = self.body().locals.at(l).decl;
+            let d = self.body().local(l as u32).decl;
             if d == NODE_NONE || self.owner().ast_of(bmod).at_const(d).kind != NodeKind::NODE_LET || !self.owner().carries(
                 bmod,
-                self.body().locals.at(l).ty,
+                self.body().local(l as u32).ty,
             ) {
                 continue;
             }
@@ -1017,7 +1018,7 @@ extend Gen {
         }
         // Inference origins: one per borrow-carrying local.
         for l in 0..nlocals {
-            let ld = *self.body().locals.at(l);
+            let ld = self.body().local(l as u32);
             if ld.storage == ir::LS_STATIC_REF {
                 self.f.local_origin.push(BF_NONE);
                 self.f.observed.push(false);
@@ -1043,7 +1044,9 @@ extend Gen {
         self.f.nlive = nlocals as u32;
         for l in 0..nlocals {
             let mut d = BF_NONE;
-            if self.f.local_origin[l] != BF_NONE && self.f.observed[l] && self.closure_ty(self.body().locals.at(l).ty) {
+            if self.f.local_origin[l] != BF_NONE && self.f.observed[l] && self.closure_ty(
+                self.body().local(l as u32).ty,
+            ) {
                 d = self.f.norigins;
                 self.f.norigins += 1;
                 self.f.origin_local.push(self.f.nlive);
@@ -1099,7 +1102,7 @@ extend Gen {
     }
 
     const fn place_of(self: &Self, p: ir::PlaceId) ir::Place {
-        return *self.body().places.at(p as usize);
+        return self.body().place(p);
     }
 
     const fn origin_of_place(self: &Self, p: ir::PlaceId) u32 {
@@ -1125,12 +1128,12 @@ extend Gen {
     const fn behind_raw(self: &Self, pid: ir::PlaceId) bool {
         let pl = self.place_of(pid);
         let a = self.owner().ast_of(self.body().module);
-        let mut prev = self.body().locals.at(pl.base as usize).ty;
+        let mut prev = self.body().local(pl.base).ty;
         if prev != TYPE_NONE && a.type_at(prev).kind == TypeKind::TYPE_POINTER {
             return true;
         }
         for i in 0..pl.proj_len {
-            let pj = *self.body().projections.at((pl.proj_start + i) as usize);
+            let pj = self.body().proj(pl.proj_start + i);
             if prev != TYPE_NONE && a.type_at(prev).kind == TypeKind::TYPE_POINTER {
                 return true;
             }
@@ -1161,10 +1164,10 @@ extend Gen {
     // index into a view value (`s[i]` of a `[]T` is the viewed storage, as `(*r)[i]` is).
     const fn ref_steps(self: &Self, p: ir::PlaceId) u32 {
         let pl = self.place_of(p);
-        let mut prev = self.body().locals.at(pl.base as usize).ty;
+        let mut prev = self.body().local(pl.base).ty;
         let mut n: u32 = 0;
         for i in 0..pl.proj_len {
-            let pj = *self.body().projections.at((pl.proj_start + i) as usize);
+            let pj = self.body().proj(pl.proj_start + i);
             if pj.kind == ir::PJ_DEREF || (pj.kind == ir::PJ_INDEX_OP || pj.kind == ir::PJ_INDEX_CONST) && self.view_ty(
                 prev,
             ) {
@@ -1212,9 +1215,9 @@ extend Gen {
     // so no loan tracks it: exactly like a raw-pointer base.
     fn shared_deref(self: &Self, p: ir::PlaceId) bool {
         let pl = self.place_of(p);
-        let mut prev = self.body().locals.at(pl.base as usize).ty;
+        let mut prev = self.body().local(pl.base).ty;
         for i in 0..pl.proj_len {
-            let pj = *self.body().projections.at((pl.proj_start + i) as usize);
+            let pj = self.body().proj(pl.proj_start + i);
             if pj.kind == ir::PJ_DEREF && prev != TYPE_NONE {
                 let y = *self.owner().ast_of(self.body().module).type_at(prev);
                 if y.kind == TypeKind::TYPE_REFERENCE && y.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 {
@@ -1299,7 +1302,7 @@ extend Gen {
     // A view of type `vty` read out of place `pl` pins the container when the view carries borrows,
     // the container does not, and the frame owns the container (no raw base, no deref on the way).
     fn pin_view(self: &mut Self, pl: ir::PlaceId, vty: TypeId, dor: u32, level: u8, exit: u32, sp: tok::Span) {
-        let bty = self.body().locals.at(self.place_of(pl).base as usize).ty;
+        let bty = self.body().local(self.place_of(pl).base).ty;
         let m = self.body().module;
         if bty != TYPE_NONE && !self.behind_raw(pl) && !self.behind(pl) && self.owner().carries(m, vty) && !self.owner().carries(
             m,
@@ -1520,7 +1523,7 @@ extend Gen {
                 self.stores.push(StoreVia::plain(sb.from, dor, entry, e, te, inner, more));
             }
         }
-        let rv = *self.body().rvalues.at(s.rvalue as usize);
+        let rv = self.body().rvalue(s.rvalue);
         let start = rv.a;
         let mut len: u32 = 0;
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_DYN || rv.kind == ir::RV_REPEAT {
@@ -1530,14 +1533,14 @@ extend Gen {
         }
         for i in 0..len {
             let oi = if rv.kind == ir::RV_AGGREGATE || rv.kind == ir::RV_CLOSURE {
-                self.body().oper_pool[(start + i) as usize]
+                self.body().oper_arg((start + i) as usize)
             } else {
                 start
             };
             if oi == ir::IR_NONE {
                 continue;
             }
-            let op = *self.body().operands.at(oi as usize);
+            let op = self.body().operand(oi);
             if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && self.place_of(op.data).base == pl.base && self.owner().carries(
                 self.body().module,
                 self.place_of(op.data).ty,
@@ -1592,12 +1595,12 @@ extend Gen {
     // payload element after its downcast).
     fn place_bounds(self: &mut Self, pid: ir::PlaceId) u8 {
         let pl = self.place_of(pid);
-        let mut prev = self.body().locals.at(pl.base as usize).ty;
+        let mut prev = self.body().local(pl.base).ty;
         let mut enm = DefId { module: 0, node: NODE_NONE };
         let mut var = NODE_NONE;
         let mut r: u8 = 0;
         for i in 0..pl.proj_len {
-            let pj = *self.body().projections.at((pl.proj_start + i) as usize);
+            let pj = self.body().proj(pl.proj_start + i);
             if pj.kind == ir::PJ_DOWNCAST {
                 enm = self.agg_decl(prev);
                 var = pj.sub;
@@ -1798,10 +1801,10 @@ extend Gen {
             return false;
         }
         let l = self.f.origin_local[o as usize];
-        if l == BF_NONE || l as usize >= self.body().locals.len() {
+        if l == BF_NONE || l as usize >= self.body().locals_len() {
             return false;
         }
-        let d = self.agg_decl(self.body().locals.at(l as usize).ty);
+        let d = self.agg_decl(self.body().local(l).ty);
         return d.node != NODE_NONE && self.owner().interior_mask(d.module, d.node, 0) != 0;
     }
 
@@ -1969,7 +1972,7 @@ extend Gen {
     // A value read of a place: liveness, init/move event, and the matching access.
     @always_inline
     fn op_read(self: &mut Self, opid: ir::OperandId, point: u32, sp: tok::Span) {
-        let op = *self.body().operands.at(opid as usize);
+        let op = self.body().operand(opid);
         if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || self.in_ghost {
             return;
         }
@@ -1981,7 +1984,7 @@ extend Gen {
             self.live_use(self.f.drop_slot[pl.base as usize]);
         }
         let path = self.forest().place_path[op.data as usize];
-        let base_st = self.body().locals.at(pl.base as usize).storage;
+        let base_st = self.body().local(pl.base).storage;
         if base_st == ir::LS_STATIC_REF {
             return;
         }
@@ -2070,11 +2073,11 @@ extend Gen {
     // TYPE_NONE.
     fn value_sig(self: &Self, op: u32, ckey: &mut u64) TypeId {
         let a = self.owner().ast_of(self.body().module);
-        let y = *a.type_at(self.body().operands.at(op as usize).ty);
+        let y = *a.type_at(self.body().operand(op).ty);
         let mut sig = TYPE_NONE;
         *ckey = 0;
         if y.fn_sig() {
-            sig = self.body().operands.at(op as usize).ty;
+            sig = self.body().operand(op).ty;
         } else if y.kind == TypeKind::TYPE_DYN {
             sig = a.dyn_fn_sig(&y);
         } else if y.kind == TypeKind::TYPE_GENERIC || y.kind == TypeKind::TYPE_FUNCTION {
@@ -2189,19 +2192,19 @@ extend Gen {
         }
         at.push(p);
         for d2 in 0..t.dests_len {
-            let dor = self.origin_of_place(self.body().dest_pool[(t.dests_start + d2) as usize]);
+            let dor = self.origin_of_place(self.body().dest_arg((t.dests_start + d2) as usize));
             if dor == BF_NONE {
                 continue;
             }
             if t.a != ir::IR_NONE {
-                let cop = *self.body().operands.at(t.a as usize);
+                let cop = self.body().operand(t.a);
                 if cop.kind == ir::OP_COPY || cop.kind == ir::OP_MOVE {
                     self.subset_d(self.origin_of_place(cop.data), dor, entry, SD_KEEP_SAT);
                 }
             }
             // The classes give no reference depths: what lies behind a reference saturates.
             for i in 0..np {
-                let oi = *self.body().operands.at(self.body().oper_pool[(t.args_start + i) as usize] as usize);
+                let oi = self.body().operand(self.body().oper_arg((t.args_start + i) as usize));
                 if (oi.kind == ir::OP_COPY || oi.kind == ir::OP_MOVE) && lt_meet(
                     &cls,
                     at[i as usize],
@@ -2218,7 +2221,7 @@ extend Gen {
             return;
         }
         for i in 0..np {
-            let oi = *self.body().operands.at(self.body().oper_pool[(t.args_start + i) as usize] as usize);
+            let oi = self.body().operand(self.body().oper_arg((t.args_start + i) as usize));
             if oi.kind != ir::OP_COPY && oi.kind != ir::OP_MOVE {
                 continue;
             }
@@ -2244,7 +2247,7 @@ extend Gen {
         // (`Owner::cap_reach`; every capture before its body is checked), or the caller storage a
         // parameter's type names.
         let cop = if t.a != ir::IR_NONE {
-            *self.body().operands.at(t.a as usize)
+            self.body().operand(t.a)
         } else {
             ir::Operand { kind: ir::OP_CONST, data: 0, ty: TYPE_NONE }
         };
@@ -2260,7 +2263,7 @@ extend Gen {
         if (cop.kind == ir::OP_COPY || cop.kind == ir::OP_MOVE) && !self.behind_raw(cop.data) {
             let tor = self.origin_of_place(cop.data);
             for i in 0..np {
-                let oi = *self.body().operands.at(self.body().oper_pool[(t.args_start + i) as usize] as usize);
+                let oi = self.body().operand(self.body().oper_arg((t.args_start + i) as usize));
                 if tor == BF_NONE || oi.kind != ir::OP_COPY && oi.kind != ir::OP_MOVE {
                     continue;
                 }
@@ -2322,7 +2325,7 @@ extend Gen {
             } else {
                 self.interior_reach(py.as_data.elem, &mut reach);
             }
-            let oj = *self.body().operands.at(self.body().oper_pool[(t.args_start + j) as usize] as usize);
+            let oj = self.body().operand(self.body().oper_arg((t.args_start + j) as usize));
             if oj.kind != ir::OP_COPY && oj.kind != ir::OP_MOVE || self.behind_raw(oj.data) {
                 continue;
             }
@@ -2348,7 +2351,7 @@ extend Gen {
                 &mut loader::Invariant {},
             );
             for i in 0..np {
-                let oi = *self.body().operands.at(self.body().oper_pool[(t.args_start + i) as usize] as usize);
+                let oi = self.body().operand(self.body().oper_arg((t.args_start + i) as usize));
                 if i == j || oi.kind != ir::OP_COPY && oi.kind != ir::OP_MOVE {
                     continue;
                 }
@@ -2463,7 +2466,7 @@ extend Gen {
         if t.kind != ir::TM_CALL || t.callee.node != NODE_NONE || t.a == ir::IR_NONE {
             return t;
         }
-        let y = *self.owner().ast_of(self.body().module).type_at(self.body().operands.at(t.a as usize).ty);
+        let y = *self.owner().ast_of(self.body().module).type_at(self.body().operand(t.a).ty);
         if y.kind == TypeKind::TYPE_FUNCTION && !y.fn_sig() && self.owner().ast_of(y.module).at_const(y.as_data.decl).kind == NodeKind::NODE_FUNCTION {
             t.callee = DefId { module: y.module, node: y.as_data.decl };
         }
@@ -3628,7 +3631,7 @@ extend Gen {
     // pair, yet the callee would hold two live paths to storage one of them writes.
     fn arg_clashes(self: &mut Self, t: &ir::Terminator, kinds: &Vector<u8>) {
         for j in 1..t.args_len {
-            let oj = *self.body().operands.at(self.body().oper_pool[(t.args_start + j) as usize] as usize);
+            let oj = self.body().operand(self.body().oper_arg((t.args_start + j) as usize));
             if oj.kind != ir::OP_COPY && oj.kind != ir::OP_MOVE {
                 continue;
             }
@@ -3637,7 +3640,7 @@ extend Gen {
                 continue;
             }
             for i in 0..j {
-                let oi = *self.body().operands.at(self.body().oper_pool[(t.args_start + i) as usize] as usize);
+                let oi = self.body().operand(self.body().oper_arg((t.args_start + i) as usize));
                 if oi.kind != ir::OP_COPY && oi.kind != ir::OP_MOVE {
                     continue;
                 }
@@ -3852,8 +3855,8 @@ extend Gen {
     }
 
     fn walk(self: &mut Self) {
-        let nlocals = self.body().locals.len() as u32;
-        let nb = self.body().blocks.len();
+        let nlocals = self.body().locals_len() as u32;
+        let nb = self.body().blocks_len();
         let ew = ((nlocals + 63) / 64).max(1);
         if self.f.nlive < nlocals {
             self.f.nlive = nlocals;
@@ -3880,9 +3883,9 @@ extend Gen {
                 self.seen.truncate(0);
                 self.seen.resize_default(lw as usize);
             }
-            let blk = *self.body().blocks.at(bi);
+            let blk = self.body().block(bi as u32);
             for si in 0..blk.stmt_len {
-                let s = *self.body().statements.at((blk.stmt_start + si) as usize);
+                let s = self.body().stmt(blk.stmt_start + si);
                 let entry = self.stmt_entry(bi as u32, si);
                 let exit = entry + 1;
                 if s.kind == ir::ST_ASSIGN {
@@ -3931,7 +3934,7 @@ extend Gen {
                 // An assert's message and reported values are read, never moved.
                 self.calling = true;
                 for i2 in 0..t.args_len {
-                    self.op_read(self.body().oper_pool[(t.args_start + i2) as usize], entry, t.span);
+                    self.op_read(self.body().oper_arg((t.args_start + i2) as usize), entry, t.span);
                 }
                 self.calling = false;
             } else if t.kind == ir::TM_CALL {
@@ -3972,19 +3975,17 @@ extend Gen {
                         if sig != TYPE_NONE {
                             break;
                         }
-                        let dp2 = self.body().dest_pool[(t.dests_start + d2) as usize];
+                        let dp2 = self.body().dest_arg((t.dests_start + d2) as usize);
                         let dor2 = self.origin_of_place(dp2);
                         if dor2 == BF_NONE {
                             continue;
                         }
-                        let cop = *self.body().operands.at(t.a as usize);
+                        let cop = self.body().operand(t.a);
                         if cop.kind == ir::OP_COPY || cop.kind == ir::OP_MOVE {
                             self.subset_d(self.origin_of_place(cop.data), dor2, entry, SD_KEEP_SAT);
                         }
                         for i2 in 0..t.args_len {
-                            let oi2 = *self.body().operands.at(
-                                self.body().oper_pool[(t.args_start + i2) as usize] as usize,
-                            );
+                            let oi2 = self.body().operand(self.body().oper_arg((t.args_start + i2) as usize));
                             if oi2.kind == ir::OP_COPY || oi2.kind == ir::OP_MOVE {
                                 self.subset_d(self.origin_of_place(oi2.data), dor2, entry, SD_KEEP_SAT);
                             }
@@ -3996,7 +3997,7 @@ extend Gen {
                 let mut dsd0 = SD_KEEP;
                 let mut dmut0 = false;
                 for d in 0..t.dests_len {
-                    let dp = self.body().dest_pool[(t.dests_start + d) as usize];
+                    let dp = self.body().dest_arg((t.dests_start + d) as usize);
                     if dor0 == BF_NONE {
                         dor0 = self.origin_of_place(dp);
                         dsd0 = self.store_edge(dp);
@@ -4065,8 +4066,8 @@ extend Gen {
                 let frees = t.args_len == 1 && (cs.fl & 2) != 0;
                 let mut autoref: u64 = 0; // the arguments below STATIC_PARAMS_MAX taken by implicit autoref
                 for i in 0..t.args_len {
-                    let opid = self.body().oper_pool[(t.args_start + i) as usize];
-                    let op = *self.body().operands.at(opid as usize);
+                    let opid = self.body().oper_arg((t.args_start + i) as usize);
+                    let op = self.body().operand(opid);
                     let mut implicit = false;
                     if kinds[i as usize] != 0 && (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) {
                         let bmod = self.body().module;
@@ -4153,7 +4154,7 @@ extend Gen {
                 if sfl != 0 {
                     for i in 0..t.args_len.min(STATIC_PARAMS_MAX) {
                         let sk = (sfl >> (2 * i) as u64 & 3u64) as u8;
-                        let oi = *self.body().operands.at(self.body().oper_pool[(t.args_start + i) as usize] as usize);
+                        let oi = self.body().operand(self.body().oper_arg((t.args_start + i) as usize));
                         if sk != 0 && (oi.kind == ir::OP_COPY || oi.kind == ir::OP_MOVE) {
                             let auto = (autoref >> i as u64 & 1u64) != 0;
                             let e = ast::pick(sk == 1 || auto, SD_KEEP, SD_DEREF);
@@ -4179,9 +4180,7 @@ extend Gen {
                 for j in 0..ptyn.len() {
                     let mut interior = false;
                     if kinds[j] == 0 {
-                        let oj = *self.body().operands.at(
-                            self.body().oper_pool[(t.args_start + j as u32) as usize] as usize,
-                        );
+                        let oj = self.body().operand(self.body().oper_arg((t.args_start + j as u32) as usize));
                         interior = (oj.kind == ir::OP_COPY || oj.kind == ir::OP_MOVE) && self.holds_mut(
                             self.place_of(oj.data).ty,
                             0,
@@ -4206,9 +4205,7 @@ extend Gen {
                     }
                     self.owner().rel_widen(self.rel, true, &mut jtok);
                     if jtok.len() != 0 {
-                        let oj = *self.body().operands.at(
-                            self.body().oper_pool[(t.args_start + j as u32) as usize] as usize,
-                        );
+                        let oj = self.body().operand(self.body().oper_arg((t.args_start + j as u32) as usize));
                         // A pointee that can hold a borrow takes the store: a frame-owned container
                         // (an autoref with no deref on the way) here, else the storage the reference
                         // reaches, resolved once the whole body's facts exist.
@@ -4238,9 +4235,7 @@ extend Gen {
                             if i == j || tor == BF_NONE {
                                 continue;
                             }
-                            let oi = *self.body().operands.at(
-                                self.body().oper_pool[(t.args_start + i as u32) as usize] as usize,
-                            );
+                            let oi = self.body().operand(self.body().oper_arg((t.args_start + i as u32) as usize));
                             if oi.kind != ir::OP_COPY && oi.kind != ir::OP_MOVE {
                                 continue;
                             }
@@ -4273,7 +4268,7 @@ extend Gen {
                 // borrows can land in the container (`v.push(&x)`), so they flow into the
                 // receiver's origin. Other cross-argument stores are the signature checks' job.
                 if self.loans && t.args_len != 0 && kinds[0] == 2 && (cs.fl & 1) != 0 {
-                    let op0 = *self.body().operands.at(self.body().oper_pool[t.args_start as usize] as usize);
+                    let op0 = self.body().operand(self.body().oper_arg(t.args_start as usize));
                     if op0.kind == ir::OP_COPY || op0.kind == ir::OP_MOVE {
                         // A container the FRAME owns (no deref on the way, non-reference base)
                         // takes the store here; through a reference it lands in the storage the
@@ -4282,7 +4277,7 @@ extend Gen {
                         let mut through0 = false;
                         let p0 = self.place_of(op0.data);
                         let mut owned0 = !self.behind(op0.data);
-                        let b0ty = self.body().locals.at(p0.base as usize).ty;
+                        let b0ty = self.body().local(p0.base).ty;
                         // A `&dyn` / `&mut dyn` value points at its object like a reference.
                         if b0ty != TYPE_NONE && (self.owner().ast_of(self.body().module).type_at(b0ty).kind == TypeKind::TYPE_REFERENCE || self.owner().ast_of(
                             self.body().module,
@@ -4316,9 +4311,7 @@ extend Gen {
                             self.owner().rel_widen(self.rel, true, &mut jtok0);
                             // An argument the callee does not declare has no tokens, so no tie.
                             for j in 1..ptyn.len() {
-                                let oj = *self.body().operands.at(
-                                    self.body().oper_pool[t.args_start as usize + j] as usize,
-                                );
+                                let oj = self.body().operand(self.body().oper_arg(t.args_start as usize + j));
                                 if oj.kind != ir::OP_COPY && oj.kind != ir::OP_MOVE {
                                     continue;
                                 }
@@ -4358,7 +4351,7 @@ extend Gen {
                     }
                 }
                 for d in 0..t.dests_len {
-                    let dp = self.body().dest_pool[(t.dests_start + d) as usize];
+                    let dp = self.body().dest_arg((t.dests_start + d) as usize);
                     self.write_place(dp, exit, t.span);
                 }
                 // A borrow-carrying result derives from its RECEIVER (the walk's result-pin hook)
@@ -4366,7 +4359,7 @@ extend Gen {
                 // tokens, or the elision rule (one borrowing input feeds an elided return).
                 if self.loans {
                     for d in 0..t.dests_len {
-                        let dp = self.body().dest_pool[(t.dests_start + d) as usize];
+                        let dp = self.body().dest_arg((t.dests_start + d) as usize);
                         let dor = self.origin_of_place(dp);
                         if dor == BF_NONE {
                             continue;
@@ -4376,8 +4369,8 @@ extend Gen {
                             continue;
                         }
                         for i in 0..t.args_len {
-                            let opid = self.body().oper_pool[(t.args_start + i) as usize];
-                            let op = *self.body().operands.at(opid as usize);
+                            let opid = self.body().oper_arg((t.args_start + i) as usize);
+                            let op = self.body().operand(opid);
                             if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
                                 continue;
                             }
@@ -4548,7 +4541,7 @@ extend Gen {
         // The borrow itself reads (shared) or claims (mutable) the place. A two-phase `&mut`
         // (temp destination) claims nothing at issue: its activation carries the claim.
         let mut ak = ACC_READ;
-        if mutb && self.body().locals.at(self.place_of(s.place).base as usize).storage != ir::LS_TEMP {
+        if mutb && self.body().local(self.place_of(s.place).base).storage != ir::LS_TEMP {
             ak = ACC_WRITE;
         }
         self.access(src, BF_NONE, ak, entry, s.span);
@@ -4565,7 +4558,7 @@ extend Gen {
             let mut kind = LK_SHARED;
             if mutb {
                 kind = LK_MUT;
-                if self.body().locals.at(self.place_of(s.place).base as usize).storage == ir::LS_TEMP {
+                if self.body().local(self.place_of(s.place).base).storage == ir::LS_TEMP {
                     kind = LK_RESERVED;
                 }
             }
@@ -4626,7 +4619,7 @@ extend Gen {
     }
 
     fn stmt_assign(self: &mut Self, s: &ir::Statement, entry: u32, exit: u32) {
-        let rv = *self.body().rvalues.at(s.rvalue as usize);
+        let rv = self.body().rvalue(s.rvalue);
         let mut dor = self.origin_of_place(s.place);
         // A raw-pointer destination is the unsafe world's handoff: the stored value's origins do
         // not flow through it.
@@ -4642,7 +4635,7 @@ extend Gen {
         }
         // An array's slice view borrows the array like `&x` / `&mut x`: the view holds the loan.
         if rv.kind == ir::RV_USE && rv.b != 0 {
-            let op = *self.body().operands.at(rv.a as usize);
+            let op = self.body().operand(rv.a);
             if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
                 self.borrow_place(s, op.data, rv.b == 2, dor, entry, exit);
                 return;
@@ -4685,8 +4678,8 @@ extend Gen {
                 }
             }
             for i in 0..rv.b {
-                let opid = self.body().oper_pool[(rv.a + i) as usize];
-                let op = *self.body().operands.at(opid as usize);
+                let opid = self.body().oper_arg((rv.a + i) as usize);
+                let op = self.body().operand(opid);
                 if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
                     continue;
                 }
@@ -4747,7 +4740,7 @@ extend Gen {
             }
             self.op_read(rv.a, entry, s.span);
             self.plain_copy = false;
-            let op = *self.body().operands.at(rv.a as usize);
+            let op = self.body().operand(rv.a);
             if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
                 let aor = self.origin_of_place(op.data);
                 self.flow_into(aor, dor, entry, self.place_edge(op.data), s.place);
@@ -4809,20 +4802,20 @@ extend Gen {
             // writes through its `[]mut T` slice, as a call taking the view does (a raw pointer
             // carries no loan).
             for i in 0..rv.b {
-                let opid = self.body().oper_pool[(rv.a + i) as usize];
+                let opid = self.body().oper_arg((rv.a + i) as usize);
                 if opid == ir::IR_NONE {
                     // Omitted struct member: no operand, C zero-fills.
                     continue;
                 }
                 self.op_read(opid, entry, s.span);
-                let op = *self.body().operands.at(opid as usize);
+                let op = self.body().operand(opid);
                 if rv.kind == ir::RV_SIMD && i == 0 && ir::simd_writes(rv.c) && op.kind != ir::OP_CONST && self.mut_view_place(
                     op.data,
                 ) {
                     self.access(op.data, BF_NONE, ACC_WRITE, entry, s.span);
                 }
                 if rv.kind == ir::RV_AGGREGATE {
-                    let op = *self.body().operands.at(opid as usize);
+                    let op = self.body().operand(opid);
                     if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
                         let aor = self.origin_of_place(op.data);
                         self.flow_into(aor, dor, entry, self.place_edge(op.data), s.place);
@@ -4878,7 +4871,7 @@ extend Gen {
             self.owner().sc_lb_flat = lb_flat;
             self.owner().sc_curp = curp;
         } else {
-            let nloc = self.body().locals.len();
+            let nloc = self.body().locals_len();
             let mut lmask: u64 = ~0u64;
             if nloc <= 64 {
                 lmask = 0;
@@ -4973,8 +4966,8 @@ extend Gen {
             return false;
         }
         for i in 0..pa.proj_len {
-            let ea = *self.body().projections.at((pa.proj_start + i) as usize);
-            let eb = *self.body().projections.at((pb.proj_start + i) as usize);
+            let ea = self.body().proj(pa.proj_start + i);
+            let eb = self.body().proj(pb.proj_start + i);
             if ea.kind != eb.kind {
                 return false;
             }
@@ -4996,15 +4989,15 @@ extend Gen {
 /// May accesses of `a` and `b` touch overlapping storage? Same base local, and neither path proves
 /// disjointness (differing fields, variants, or constant indexes) before one ends.
 pub(package) const fn places_conflict(b: &ir::CoreBody, a: ir::PlaceId, c: ir::PlaceId) bool {
-    let pa = *b.places.at(a as usize);
-    let pc = *b.places.at(c as usize);
+    let pa = b.place(a);
+    let pc = b.place(c);
     if pa.base != pc.base {
         return false;
     }
     let n = pa.proj_len.min(pc.proj_len);
     for i in 0..n {
-        let ea = *b.projections.at((pa.proj_start + i) as usize);
-        let ec = *b.projections.at((pc.proj_start + i) as usize);
+        let ea = b.proj(pa.proj_start + i);
+        let ec = b.proj(pc.proj_start + i);
         if ea.kind != ec.kind {
             // Differing shapes at the same depth still reach overlapping storage only through the
             // same chain; stay conservative and report overlap.
@@ -5053,7 +5046,7 @@ extend Owner {
 
     /// Module `m`'s frozen AST (types are read through it).
     pub(package) const fn ast_of(self: &Self, m: ModuleId) &Ast {
-        return unsafe &*self.p().module_ast_const(m);
+        return unsafe &*self.p().module_syntax(m);
     }
 
     const fn src_of(self: &Self, m: ModuleId) str<'static> {
@@ -6368,7 +6361,7 @@ extend Owner {
             mf: mf,
             f: replace(dst, BodyFacts::empty()),
             assign_sites: sites,
-            ghost: ir::ghost_blocks(
+            ghost: ir_ct::ghost_blocks(
                 b,
                 unsafe (&*self.pkg).contract_checks_run(b.module),
                 unsafe (&*self.pkg).ghost_fn(b.owner),

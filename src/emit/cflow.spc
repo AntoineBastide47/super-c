@@ -48,12 +48,12 @@ pub(package) struct CFlow {
 
 // A block that only forwards: no statements, an unconditional goto. Predecessors thread through it.
 const fn trivial(b: &ir::CoreBody, x: u32) bool {
-    let blk = b.blocks.at(x as usize);
+    let blk = b.block(x);
     if blk.term.kind != ir::TM_GOTO {
         return false;
     }
     for i in 0..blk.stmt_len {
-        let k = b.statements.at((blk.stmt_start + i) as usize).kind;
+        let k = b.stmt(blk.stmt_start + i).kind;
         if k != ir::ST_STORAGE_LIVE && k != ir::ST_STORAGE_DEAD {
             return false;
         }
@@ -63,7 +63,7 @@ const fn trivial(b: &ir::CoreBody, x: u32) bool {
 
 // Raw successor edge count (switch: one per arm plus the otherwise edge).
 const fn n_succ(b: &ir::CoreBody, x: u32) u32 {
-    let t = b.blocks.at(x as usize).term;
+    let t = b.block(x).term;
     if t.kind == ir::TM_RETURN || t.kind == ir::TM_UNREACHABLE {
         return 0;
     }
@@ -85,7 +85,7 @@ pub(package) const fn const_switch_edge(b: &ir::CoreBody, x: u32) u32 {
 
 // Raw k-th successor block (pre-threading).
 const fn raw_succ(b: &ir::CoreBody, x: u32, k: u32) u32 {
-    let t = b.blocks.at(x as usize).term;
+    let t = b.block(x).term;
     if t.kind == ir::TM_SWITCH {
         let ce = const_switch_edge(b, x);
         let sk = if ce == NONE {
@@ -94,7 +94,7 @@ const fn raw_succ(b: &ir::CoreBody, x: u32, k: u32) u32 {
             ce
         };
         if sk < t.sw_len {
-            return (b.switch_pool[(t.sw_start + sk) as usize] & 0xFFFFFFFFu64) as u32;
+            return (b.switch_pair((t.sw_start + sk) as usize) & 0xFFFFFFFFu64) as u32;
         }
         return t.t0;
     }
@@ -124,7 +124,7 @@ extend CFlow {
     /// Rebuild in place: every vector clears and refills, so a pooled CFlow analyzes function
     /// after function without allocating once its high-water capacity is reached.
     pub(package) fn build_into(self: &mut Self, b: &ir::CoreBody) {
-        let n = b.blocks.len() as u32;
+        let n = b.blocks_len() as u32;
         self.n = n;
         self.entry = 0;
         self.reducible = true;
@@ -167,7 +167,7 @@ extend CFlow {
             while trivial(b, c) && *self.s_state.at(c as usize) == 0 {
                 self.s_state.set(c as usize, 1);
                 self.s_stack.push(c);
-                c = b.blocks.at(c as usize).term.t0;
+                c = b.block(c).term.t0;
             }
             let target = if *self.s_state.at(c as usize) == 2 {
                 *self.thread.at(c as usize)
@@ -192,7 +192,7 @@ extend CFlow {
         {
             let mut has_switch = false;
             for x in 0..n {
-                if b.blocks.at(x as usize).term.kind == ir::TM_SWITCH {
+                if b.block(x).term.kind == ir::TM_SWITCH {
                     has_switch = true;
                     break;
                 }
@@ -718,7 +718,7 @@ extend CFlow {
             if !*self.reach.at(x as usize) {
                 continue;
             }
-            let t = b.blocks.at(x as usize).term;
+            let t = b.block(x).term;
             if t.kind != ir::TM_SWITCH {
                 continue;
             }

@@ -39,7 +39,8 @@ pub(package) struct HFunc {
     pub(package) pre_insts: u32,
     pub(package) sect: u32,
     pub(package) fx: u8,
-    pub(package) ret_flags: u8,
+    pub(package) ret_flags: u16,
+    pub(package) ret_rel: u32,
     pub(package) wargs: u64,
     pub(package) esc: u64,
     pub(package) ret_lo: i64,
@@ -243,6 +244,7 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
             },
             fx: sy.fx,
             ret_flags: sum.ret_flags,
+            ret_rel: sum.ret_rel,
             wargs: r.wargs_of(k),
             esc: sy.esc,
             ret_lo: sum.ret_lo,
@@ -699,7 +701,15 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
         pk.held.wargs.push(f.wargs);
         pk.held.esc.push(f.esc);
         pk.held.sums.push(
-            BodySum { fx: f.fx, ret_flags: f.ret_flags, wargs: f.wargs, esc: f.esc, ret_lo: f.ret_lo, ret_hi: f.ret_hi },
+            BodySum {
+                fx: f.fx,
+                ret_flags: f.ret_flags,
+                ret_rel: f.ret_rel,
+                wargs: f.wargs,
+                esc: f.esc,
+                ret_lo: f.ret_lo,
+                ret_hi: f.ret_hi,
+            },
         );
         pk.held.spans.extend_copy(&f.spans);
         pk.held.span_at.push(pk.held.spans.len() as u32);

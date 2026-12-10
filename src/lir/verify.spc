@@ -265,7 +265,7 @@ extend Verifier {
             } else {
                 lo <= hi
             };
-            if k >= np || b.params[(entry.param_start + k) as usize] != T_PTR || !is_int(mty) || mty == T_I128 || !ordered {
+            if k >= np || b.params[(entry.param_start + k) as usize] != T_PTR || !(is_int(mty) && mty != T_I128 || mty == T_PTR && !sg && lo >= 1) || !ordered {
                 return self.fail_body(name, "a field range is not an ordered integer range of a pointer parameter");
             }
         }
@@ -327,7 +327,7 @@ extend Verifier {
         }
         if (v & VFLAG) != 0 {
             let k = v & ~VFLAG;
-            return ast::pick(k as usize >= b.insts.len() || op_info(b.insts[k as usize].op).form != F_OVF, T_NONE, T_I8);
+            return ast::pick(k as usize >= b.insts.len() || op_form(b.insts[k as usize].op) != F_OVF, T_NONE, T_I8);
         }
         if v as usize >= b.insts.len() {
             return T_NONE;
@@ -495,12 +495,13 @@ extend Verifier {
             );
         }
         if op >= O_ADD && op <= O_ASHR {
+            let aux_ok = t.aux == 0 || op == O_LSHR && t.aux == SH_EXACT || (op == O_ADD || op == O_SUB || op == O_MUL || op == O_SHL) && (t.aux & ~(ARITH_NUW | ARITH_NSW)) == 0 || (op == O_SDIV || op == O_UDIV) && t.aux == DIV_EXACT;
             return self.need(
                 name,
                 b,
                 i,
-                int_like(t.ty) && ta == t.ty && tb == t.ty && (t.aux == 0 || op == O_LSHR && t.aux == SH_EXACT),
-                "two integer operands of the result's type (an exact flag on a logical right shift only)",
+                int_like(t.ty) && ta == t.ty && tb == t.ty && aux_ok,
+                "two integer operands of the result's type and valid arithmetic flags",
             );
         }
         if op >= O_SEXT && op <= O_INTTOPTR {
@@ -523,7 +524,10 @@ extend Verifier {
                 "a wide constant of its type's words"
             ),
             ir::O_SYMADDR => (t.ty == T_PTR && t.a as usize < b.syms.len(), "the address of a body symbol"),
-            ir::O_NEG | ir::O_NOT => (int_like(t.ty) && ta == t.ty, "an integer operand of the result's type"),
+            ir::O_NEG | ir::O_NOT => (
+                int_like(t.ty) && ta == t.ty && (t.aux == 0 || op == O_NEG && (t.aux & ~(ARITH_NUW | ARITH_NSW)) == 0),
+                "an integer operand of the result's type"
+            ),
             ir::O_SPLAT => (is_vec(t.ty) && ta == lane_type(t.ty), "a vector of the operand's type in each lane"),
             ir::O_VCMP => (
                 is_vec(ta) && tb == ta && t.ty == mask_type(ta) && vcmp_ok(t.aux, lane_type(ta)),
@@ -606,6 +610,12 @@ extend Verifier {
             ),
             ir::O_FNEG | ir::O_FSQRT => (float_like(t.ty) && ta == t.ty, "a float operand of the result's type"),
             ir::O_SECRET | ir::O_PUBLIC => (t.ty != T_NONE && ta == t.ty, "an operand of the result's type"),
+            ir::O_ASSUME => (
+                t.ty == T_NONE && (t.aux == AK_COND && ta == T_I8 || (t.aux & AK_MASK) == AK_FLOAT && (t.aux & 0xF) != 0 && (t.aux & 0xF0) == 0 && float_like(
+                    ta,
+                ) || (t.aux & AK_MASK) == AK_ALIGN && (t.aux & 0xFF) >= 1 && (t.aux & 0xFF) <= 30 && ta == T_PTR),
+                "an i8 condition, float value, or aligned pointer for assume"
+            ),
             ir::O_MEMCPY | ir::O_MEMSET => (
                 t.ty == T_NONE && ta == T_PTR && tb == ast::pick(op == O_MEMCPY, T_PTR, T_I8) && is_int(tc) && tc != T_I128 && t.aux <= MEM_OVERLAP,
                 "a destination pointer, a source, an integer size"
@@ -966,7 +976,7 @@ extend Verifier {
             for j in 0..blk.len {
                 let i = blk.start + j;
                 let t = b.insts[i as usize];
-                let f = op_info(t.op).form;
+                let f = op_form(t.op);
                 if !self.use_ok(k as u32, i, t.a, operand_a(f)) || !self.use_ok(k as u32, i, t.b, operand_b(f)) || !self.use_ok(
                     k as u32,
                     i,
@@ -1113,11 +1123,13 @@ pub(package) const fn op_use_mask(op: u8) u8 {
 }
 
 /// Whether operand `a` of form `f` is a value.
+@always_inline
 pub(package) const fn operand_a(f: u8) bool {
     return (unsafe FORM_OPS[f as usize] & 1) != 0;
 }
 
 /// Whether operand `b` of form `f` is a value (VNONE allowed where optional).
+@always_inline
 pub(package) const fn operand_b(f: u8) bool {
     return (unsafe FORM_OPS[f as usize] & 2) != 0;
 }

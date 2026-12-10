@@ -548,6 +548,7 @@ b0:
   v3 = vop.shuffle.v4i32 (v2, v2) lanes [3, 2, 5, 0]
   v4 = vop.reduce_add.s.i32 (v3)
   v5 = icmp.slt v4, v4
+  assume v5
   br v5, b1, b2
 b1: cold
   panic "lane fault" lane v4

@@ -338,7 +338,12 @@ pub(package) const O_PUBLIC: u8 = 91;
 /// the ratio of the lane counts, modulo the lane's width (a loop's dot product, `lir::loops`; arm64's
 /// SDOT and UDOT, x86-64's PMADDWD, wasm's `i32x4.dot_i16x8_s`).
 pub(package) const O_VDOT: u8 = 92;
-pub(package) const OP_COUNT: u8 = 93;
+/// Proved assumption marker (`ty = T_NONE`, `form = F_UN`): `aux` selects `AK_COND` (`a` is an `i8`
+/// proved nonzero), `AK_FLOAT | AF_*` (`a` is a float with proved IEEE-754 class flags), or
+/// `AK_ALIGN | log2` (`a` is a `ptr` proved aligned to `1 << log2`). Stripped before codegen (0 machine
+/// instructions).
+pub(package) const O_ASSUME: u8 = 93;
+pub(package) const OP_COUNT: u8 = 94;
 
 /// One opcode: its text name and its operand form.
 pub(package) struct OpInfo {
@@ -346,7 +351,7 @@ pub(package) struct OpInfo {
     pub(package) form: u8,
 }
 
-pub(package) const OPS: [OpInfo; 93] = [
+const OPS_BASE: [OpInfo; 94] = [
     OpInfo { name: "", form: F_NONE },
     OpInfo { name: "iconst", form: F_IMM },
     OpInfo { name: "fconst", form: F_IMM },
@@ -440,7 +445,31 @@ pub(package) const OPS: [OpInfo; 93] = [
     OpInfo { name: "secret", form: F_UN },
     OpInfo { name: "public", form: F_UN },
     OpInfo { name: "vdot", form: F_TRI },
+    OpInfo { name: "assume", form: F_UN },
 ];
+
+const fn ops_table() [OpInfo; 256] {
+    let mut t = [OpInfo { name: "", form: F_NONE }; 256];
+    let base: []OpInfo = OPS_BASE;
+    for i in 0..base.len() {
+        t[i] = base[i];
+    }
+    return t;
+}
+
+pub(package) const OPS: [OpInfo; 256] = ops_table();
+
+const fn op_forms_table() [u8; 256] {
+    let mut t = [F_NONE; 256];
+    let base: []OpInfo = OPS_BASE;
+    for i in 0..base.len() {
+        t[i] = base[i].form;
+    }
+    return t;
+}
+
+/// Packed operand-form table (256 bytes, 4 L1 cache lines) indexed by opcode `u8` with no bounds check.
+pub(package) const OP_FORMS: [u8; 256] = op_forms_table();
 
 /// Whether every byte of vector `v` of `b` is below 16: an `and` with a constant whose bytes are.
 pub(package) const fn small_bytes(b: &Body, v: Value) bool {
@@ -566,7 +595,10 @@ pub(package) const fn vec_words(b: &Body, v: Value, vt: u8, out: &mut [u64; 8]) 
 
 /// The comparison whose mask bits value `m` of `b` is: a `vop` comparison (`SIMD_CMP_EQ` .. `SIMD_CMP_GE`)
 /// of two vectors of one type, of a condition one `O_VCMP` takes; its condition and operands.
-pub(package) const fn mask_cmp(b: &Body, m: Value) Option<(u16, Value, Value)> {
+pub(package) const fn mask_cmp(b: &Body, m: Value) Option<(u16, Value, Value)>
+    panics if true
+    ensures |r| r.is_none() || m as int < b.insts.view().len()
+{
     if (m & (VPARAM | VFLAG)) != 0 || m == VNONE {
         return None;
     }
@@ -594,7 +626,10 @@ pub(package) const fn mask_cmp_of(b: &Body, t: Inst) Option<(u16, Value, Value)>
 }
 
 /// Whether `v` is a vector of zeros: a splat of 0 or a wide constant of zero words.
-pub(package) const fn zero_vec(b: &Body, v: Value) bool {
+pub(package) const fn zero_vec(b: &Body, v: Value) bool
+    panics if true
+    ensures |r| !r || v as int < b.insts.view().len()
+{
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return false;
     }
@@ -731,7 +766,11 @@ pub(package) const fn mask_of(w: u32) u64 {
 }
 
 /// Whether value `v` of `b` is an instruction of operation `op`.
-pub(package) const fn is_op(b: &Body, v: Value, op: u8) bool {
+@always_inline
+pub(package) const fn is_op(b: &Body, v: Value, op: u8) bool
+    panics if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && v as int >= b.insts.view().len()
+    ensures |r| !r || v as int < b.insts.view().len()
+{
     return v != VNONE && (v & (VPARAM | VFLAG)) == 0 && b.insts[v as usize].op == op;
 }
 
@@ -774,7 +813,10 @@ pub(package) const fn sign_and(b: &Body, ya: Value, k: Value, w: u32) Value {
 
 /// When `o` is `(bits(x) & sign) | k` (`sign_and`, in either order) of `w`-bit floats: the `and` and `k`,
 /// else (VNONE, VNONE).
-pub(package) const fn sign_or(b: &Body, o: Value, w: u32) (Value, Value) {
+pub(package) const fn sign_or(b: &Body, o: Value, w: u32) (Value, Value)
+    panics if true
+    ensures |r| r.0 == VNONE || o as int < b.insts.view().len()
+{
     if !is_op(b, o, O_OR) {
         return (VNONE, VNONE);
     }
@@ -845,20 +887,34 @@ lemma sign_test_holds(x: f64, k: u64, y: f32, j: u32)
 {}
 
 /// The bits of `v` of `b` when an `iconst` defines it.
-pub(package) const fn int_bits(b: &Body, v: Value) Option<u64> {
-    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_ICONST {
+@always_inline
+pub(package) const fn int_bits(b: &Body, v: Value) Option<u64>
+    panics if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && v as int >= b.insts.view().len()
+    ensures |r| r.is_none() || v as int < b.insts.view().len()
+{
+    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return None;
     }
     let t = b.insts[v as usize];
+    if t.op != O_ICONST {
+        return None;
+    }
     return Some(t.b as u64 << 32 | t.a as u64);
 }
 
 /// The bits of `v` of `b` when an `iconst` or an `fconst` defines it.
-pub(package) const fn const_bits(b: &Body, v: Value) Option<u64> {
-    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_ICONST && b.insts[v as usize].op != O_FCONST {
+@always_inline
+pub(package) const fn const_bits(b: &Body, v: Value) Option<u64>
+    panics if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && v as int >= b.insts.view().len()
+    ensures |r| r.is_none() || v as int < b.insts.view().len()
+{
+    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return None;
     }
     let t = b.insts[v as usize];
+    if t.op != O_ICONST && t.op != O_FCONST {
+        return None;
+    }
     return Some(t.b as u64 << 32 | t.a as u64);
 }
 
@@ -888,6 +944,7 @@ pub(package) const fn name_byte(c: u8) bool {
 }
 
 /// The number of edges of terminator `t` (`edge_of`), 0 for any other instruction.
+@always_inline
 pub(package) const fn edge_count(t: Inst) u32 {
     return if t.op == O_JMP {
         1
@@ -901,6 +958,7 @@ pub(package) const fn edge_count(t: Inst) u32 {
 }
 
 /// Edge `k` of terminator `t` of `b`.
+@always_inline
 pub(package) const fn edge_of(b: &Body, t: Inst, k: u32) u32 {
     if t.op == O_JMP {
         return t.a;
@@ -960,8 +1018,11 @@ pub(package) const fn grown(n: u32) usize {
 }
 
 /// `v` as a copy of `from`, its buffer reused.
-pub(package) fn assign<T: Copy>(v: &mut Vector<T>, from: &Vector<T>) {
-    v.truncate(0);
+pub(package) fn assign<T: Copy>(v: &mut Vector<T>, from: &Vector<T>)
+    panics if from.view().len() > Vector::<T, Global>::max_len()
+    ensures v.view().len() == from.view().len()
+{
+    v.clear();
     v.extend_copy(from);
 }
 
@@ -1012,7 +1073,10 @@ pub(package) const fn address_of(b: &Body, v: Value) (Value, i64) {
 }
 
 /// Block `k`'s terminator.
-pub(package) const fn term(b: &Body, k: u32) Inst {
+pub(package) const fn term(b: &Body, k: u32) Inst
+    panics if true
+    ensures k as int < b.blocks.view().len()
+{
     let bk = b.blocks[k as usize];
     return b.insts[(bk.start + bk.len - 1) as usize];
 }
@@ -1056,8 +1120,13 @@ pub(package) const fn asm_clob(b: &Body, r: u32, k: u32) u32 {
 
 /// The row of opcode `op`.
 pub(package) const fn op_info(op: u8) OpInfo {
-    let t: []OpInfo = OPS;
-    return t[op as usize];
+    return OPS[op as usize];
+}
+
+/// The operand form (`F_*`) of opcode `op`.
+@always_inline
+pub(package) const fn op_form(op: u8) u8 {
+    return OP_FORMS[op as usize];
 }
 
 /// Whether `op` ends a block.
@@ -1204,6 +1273,8 @@ pub(package) const fn unguarded(t: Inst) Inst {
     let mut u = t;
     if t.op == O_LOAD {
         u.aux = t.aux & ~(MEM_BOOL | MEM_RANGE);
+    } else if t.op == O_ADD || t.op == O_SUB || t.op == O_MUL || t.op == O_NEG || t.op == O_SHL || t.op == O_SDIV || t.op == O_UDIV {
+        u.aux = 0;
     }
     return u;
 }
@@ -1212,6 +1283,22 @@ pub(package) const MEM_OVERLAP: u16 = 1;
 /// A logical right shift (`lshr`) that shifts out only zero bits (the text's `lshr.exact`): its operand's
 /// integer values are multiples of 2^amount, so it divides a polynomial (`lir::loops`' final values).
 pub(package) const SH_EXACT: u16 = 1;
+/// Prover-discharged integer arithmetic flags (`O_ADD`, `O_SUB`, `O_MUL`, `O_SHL`, `O_NEG`): no unsigned
+/// wrap (`.nuw`) and no signed wrap (`.nsw`).
+pub(package) const ARITH_NUW: u16 = 1;
+pub(package) const ARITH_NSW: u16 = 2;
+/// Prover-discharged exact division flag (`O_SDIV`, `O_UDIV`): `a % b == 0` (`.exact`).
+pub(package) const DIV_EXACT: u16 = 1;
+/// `O_ASSUME` kinds in `aux`: `AK_COND` (`a` is `i8` nonzero), `AK_FLOAT | AF_*` (float class facts on
+/// `a`), `AK_ALIGN | log2` (`a` is `ptr` aligned to `1 << log2`).
+pub(package) const AK_MASK: u16 = 0xFF00;
+pub(package) const AK_COND: u16 = 0;
+pub(package) const AK_FLOAT: u16 = 0x0100;
+pub(package) const AK_ALIGN: u16 = 0x0200;
+pub(package) const AF_NONNAN: u16 = 1;
+pub(package) const AF_FINITE: u16 = 2;
+pub(package) const AF_NONNEG: u16 = 4;
+pub(package) const AF_NO_NEG0: u16 = 8;
 /// A `clz` or `ctz` whose result is read only where its operand is not 0 (the text's `clz.nz`): its result
 /// for 0 is any value, so a target whose bit scan leaves 0 undefined takes no fix-up (x86-64's `bsr`,
 /// `bsf`). A rewrite that reads the count where the operand may be 0 drops the flag.
@@ -1605,18 +1692,29 @@ pub(package) const FX_STALL: u8 = 8;
 pub(package) const FX_PREEMPT: u8 = 16;
 
 /// Post-optimization return-value facts (`BodySum.ret_flags`): nonnull pointer, 0/1 bool, signed range,
-/// or up to two proved return-to-parameter/field relations packed into `ret_lo`/`ret_hi` when `RET_RANGE` is unset.
-pub(package) const RET_NONNULL: u8 = 1;
-pub(package) const RET_BOOL: u8 = 2;
-pub(package) const RET_RANGE: u8 = 4;
-pub(package) const RET_REL: u8 = 8;
-pub(package) const RET_REL2: u8 = 16;
+/// Post-optimization summary return flags (`BodySum.ret_flags`): non-null pointer, 0/1 bool, signed range,
+/// up to two proved return-to-parameter/field relations packed into `ret_lo`/`ret_hi` when `RET_RANGE` is unset,
+/// and proved IEEE-754 float properties (`!is_nan`, `is_finite`, `>= 0.0`, `!= -0.0`).
+pub(package) const RET_NONNULL: u16 = 1;
+pub(package) const RET_BOOL: u16 = 2;
+pub(package) const RET_RANGE: u16 = 4;
+pub(package) const RET_REL: u16 = 8;
+pub(package) const RET_REL2: u16 = 16;
+pub(package) const RET_FLOAT_NONNAN: u16 = 32;
+pub(package) const RET_FLOAT_FINITE: u16 = 64;
+pub(package) const RET_FLOAT_NONNEG: u16 = 128;
+pub(package) const RET_FLOAT_NONEG0: u16 = 256;
+
+/// Proved body flags (`Body.pflags`): panic-free and finite-terminating (`decreases` + all `OB_PANIC`
+/// discharged).
+pub(package) const PF_TOTAL: u8 = 1;
 
 /// Post-optimization summary of a body (`Run::job`), read by higher-level callers through `oc::Reads`.
 @derive(Copy)
 pub(package) struct BodySum {
     pub(package) fx: u8,
-    pub(package) ret_flags: u8,
+    pub(package) ret_flags: u16,
+    pub(package) ret_rel: u32, // 0 or ((cond + 1) << 16 | param_idx) for proved `ret <cond> arg[k]`
     pub(package) wargs: u64,
     pub(package) esc: u64,
     pub(package) ret_lo: i64,
@@ -1869,6 +1967,15 @@ pub(package) struct Body {
     /// A naked function (`@unsafe(naked)`): its machine code is its `O_ASM` templates alone, in order,
     /// without a prologue or an epilogue.
     pub(package) naked: bool,
+    /// Prover-discharged body flags (`PF_*`, e.g. `PF_TOTAL`: panic-free and terminating).
+    pub(package) pflags: u8,
+    /// Proved `ensures` return-value facts (`RET_*`) seeded into `BodySum`.
+    pub(package) seed_ret_flags: u16,
+    /// Proved `ensures` parameter-relative return fact (`0` or `(cond + 1) << 16 | param_idx`).
+    pub(package) seed_ret_rel: u32,
+    /// Proved `ensures` signed return range `[seed_ret_lo, seed_ret_hi]` when `RET_RANGE` is set.
+    pub(package) seed_ret_lo: i64,
+    pub(package) seed_ret_hi: i64,
     cur: u32, // the block `emit` appends to
 }
 
@@ -1967,12 +2074,17 @@ extend Body {
         self.ct = false;
         self.cpu = Cpu::none();
         self.naked = false;
+        self.pflags = 0;
+        self.seed_ret_flags = 0;
+        self.seed_ret_rel = 0;
+        self.seed_ret_lo = 0;
+        self.seed_ret_hi = 0;
         self.cur = 0;
     }
 
     /// Whether `o` is the same body: every table and fact equal (the emission cursor aside).
     pub(package) const fn same(self: &Self, o: &Body) bool {
-        return self.insts == o.insts && self.blocks == o.blocks && self.params == o.params && self.pool == o.pool && self.words == o.words && self.slots == o.slots && self.syms == o.syms && self.msgs == o.msgs && self.locs == o.locs && self.lines == o.lines && self.inl == o.inl && self.sig == o.sig && self.refs == o.refs && self.owned == o.owned && self.bools == o.bools && self.ranges == o.ranges && self.rels == o.rels && self.field_ranges == o.field_ranges && self.field_rels == o.field_rels && self.counts == o.counts && self.fmath == o.fmath && self.scopes == o.scopes && self.ct == o.ct && self.cpu == o.cpu && self.naked == o.naked;
+        return self.insts == o.insts && self.blocks == o.blocks && self.params == o.params && self.pool == o.pool && self.words == o.words && self.slots == o.slots && self.syms == o.syms && self.msgs == o.msgs && self.locs == o.locs && self.lines == o.lines && self.inl == o.inl && self.sig == o.sig && self.refs == o.refs && self.owned == o.owned && self.bools == o.bools && self.ranges == o.ranges && self.rels == o.rels && self.field_ranges == o.field_ranges && self.field_rels == o.field_rels && self.counts == o.counts && self.fmath == o.fmath && self.scopes == o.scopes && self.ct == o.ct && self.cpu == o.cpu && self.naked == o.naked && self.pflags == o.pflags && self.seed_ret_flags == o.seed_ret_flags && self.seed_ret_rel == o.seed_ret_rel && self.seed_ret_lo == o.seed_ret_lo && self.seed_ret_hi == o.seed_ret_hi;
     }
 
     /// Copy the body-level metadata tables and flags into a cleared `o` (keeping `o`'s instructions,
@@ -1999,6 +2111,11 @@ extend Body {
         o.ct = self.ct;
         o.cpu = self.cpu;
         o.naked = self.naked;
+        o.pflags = self.pflags;
+        o.seed_ret_flags = self.seed_ret_flags;
+        o.seed_ret_rel = self.seed_ret_rel;
+        o.seed_ret_lo = self.seed_ret_lo;
+        o.seed_ret_hi = self.seed_ret_hi;
     }
 
     /// This body's copy into `o`, whose buffers it reuses.
@@ -2028,6 +2145,11 @@ extend Body {
         o.ct = self.ct;
         o.cpu = self.cpu;
         o.naked = self.naked;
+        o.pflags = self.pflags;
+        o.seed_ret_flags = self.seed_ret_flags;
+        o.seed_ret_rel = self.seed_ret_rel;
+        o.seed_ret_lo = self.seed_ret_lo;
+        o.seed_ret_hi = self.seed_ret_hi;
         o.cur = 0;
     }
 
@@ -2059,6 +2181,11 @@ extend Body {
             ct: self.ct,
             cpu: self.cpu,
             naked: self.naked,
+            pflags: self.pflags,
+            seed_ret_flags: self.seed_ret_flags,
+            seed_ret_rel: self.seed_ret_rel,
+            seed_ret_lo: self.seed_ret_lo,
+            seed_ret_hi: self.seed_ret_hi,
             cur: 0,
         };
     }
@@ -2090,6 +2217,11 @@ extend Body {
             ct: self.ct,
             cpu: self.cpu,
             naked: self.naked,
+            pflags: self.pflags,
+            seed_ret_flags: self.seed_ret_flags,
+            seed_ret_rel: self.seed_ret_rel,
+            seed_ret_lo: self.seed_ret_lo,
+            seed_ret_hi: self.seed_ret_hi,
             cur: 0,
         };
     }
@@ -2109,7 +2241,7 @@ extend Body {
         }
         for i in 0..self.insts.len() {
             let mut t = self.insts[i];
-            let f = op_info(t.op).form;
+            let f = op_form(t.op);
             if f == F_CALL || f == F_CALLIND {
                 t.b = self.move_sig(t.b, map, out);
                 t.c = self.move_range(t.c, t.aux, map, out);
@@ -2373,7 +2505,9 @@ extend Body {
     // ---- Reading ----
 
     /// The type of value `v`.
-    pub(package) const fn type_of(self: &Self, v: Value) u8 {
+    pub(package) const fn type_of(self: &Self, v: Value) u8
+        panics if (v & VPARAM) != 0 && (v & ~VPARAM) as int >= self.params.view().len() || (v & (VPARAM | VFLAG)) == 0 && v as int >= self.insts.view().len()
+    {
         if (v & VPARAM) != 0 {
             return self.params[(v & ~VPARAM) as usize];
         }
@@ -2384,18 +2518,24 @@ extend Body {
     }
 
     /// Edge `e`'s target block.
-    pub(package) const fn edge_target(self: &Self, e: u32) u32 {
+    pub(package) const fn edge_target(self: &Self, e: u32) u32
+        panics if e as int >= self.pool.len() as int
+    {
         return self.pool[e as usize];
     }
 
     /// Edge `e`'s argument count.
-    pub(package) const fn edge_nargs(self: &Self, e: u32) u32 {
+    pub(package) const fn edge_nargs(self: &Self, e: u32) u32
+        panics if e as int + 1 >= self.pool.len() as int
+    {
         return self.pool[e as usize + 1];
     }
 
     /// Edge `e`'s argument `i`.
-    pub(package) const fn edge_arg(self: &Self, e: u32, i: u32) Value {
-        return self.pool[(e + 2 + i) as usize];
+    pub(package) const fn edge_arg(self: &Self, e: u32, i: u32) Value
+        panics if e as int + 2 + i as int >= self.pool.len() as int
+    {
+        return self.pool[e as usize + 2 + i as usize];
     }
 
     /// Instruction `t` appended with instruction `from`'s location and inline site. Its value.

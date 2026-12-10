@@ -300,7 +300,7 @@ extend Solver {
         // Return points, found once for every escape candidate.
         let bd = unsafe &*self.b;
         for bi in 0..nb {
-            let blk = bd.blocks.at(bi as usize);
+            let blk = bd.block(bi);
             if blk.term.kind == ir::TM_RETURN {
                 self.ret_pts.push(f.block_base[bi as usize] + blk.stmt_len * 2);
             }
@@ -376,7 +376,7 @@ extend Solver {
                 }
                 continue;
             }
-            let pl = *self.body().places.at(ac.place as usize);
+            let pl = self.body().place(ac.place);
             // A new closure value ends the destruction its drop slot stands for; a read of the whole
             // value passes it on (`Gen::op_read`).
             let ds = f.drop_slot[pl.base as usize];
@@ -479,7 +479,7 @@ extend Solver {
                 cur.set(k, lvr.live_out[bi as usize * lw + k]);
             }
             // Return slots are consumed by the return terminator itself.
-            if bd.blocks.at(bi as usize).term.kind == ir::TM_RETURN {
+            if bd.block_ref(bi).term.kind == ir::TM_RETURN {
                 for r in 0..bd.returns {
                     cur.set((r / 64) as usize, cur[(r / 64) as usize] | 1u64 << (r & 63));
                 }
@@ -614,7 +614,7 @@ extend Solver {
                     members.push(l as u32);
                 }
             }
-            if bd.blocks.at(bi as usize).term.kind == ir::TM_RETURN {
+            if bd.block_ref(bi).term.kind == ir::TM_RETURN {
                 for r in 0..bd.returns {
                     let owns = (self.s_omask[(r / 64) as usize] >> (r & 63) as u64 & 1u64) != 0;
                     if owns && open[r as usize] == 0 {
@@ -1085,7 +1085,7 @@ extend Solver {
         let lo = *f.loans.at(li as usize);
         // A loan never flows into the origin of the local it borrows: `&mut p` handed onward must
         // not pin `p` through p's OWN origin (the invariance backlink would self-contain it).
-        let self_org = f.local_origin[self.body().places.at(lo.place as usize).base as usize];
+        let self_org = f.local_origin[self.body().place(lo.place).base as usize];
         assert(f.npoints < 1u32 << 30, "a flood node leaves room for its level bits");
         self.work.push(flood_node(lo.origin, lo.issued_at, lo.level));
         let mut succs = replace(&mut self.succs, Vector::<u32>::new());
@@ -1165,7 +1165,7 @@ extend Solver {
     // Is `p` the entry point of a call terminator?
     const fn call_entry(self: &Self, p: u32) bool {
         let bi = self.point_block[p as usize] as usize;
-        let blk = self.body().blocks.at(bi);
+        let blk = self.body().block(bi as u32);
         return blk.term.kind == ir::TM_CALL && self.fx().block_base[bi] + blk.stmt_len * 2 == p;
     }
 
@@ -1271,7 +1271,7 @@ extend Solver {
                 let base = if ac.place == bf::BF_NONE {
                     ac.local as usize
                 } else {
-                    self.body().places.at(ac.place as usize).base as usize
+                    self.body().place(ac.place).base as usize
                 };
                 it0 = self.s_lb_start[base] as usize;
                 it1 = self.s_lb_start[base + 1] as usize;
@@ -1287,7 +1287,7 @@ extend Solver {
                     // Whole-local access: the borrowed storage dies. A loan THROUGH a reference or a
                     // view borrows foreign storage and merely becomes unreachable (its kill handles
                     // it); the reference's own loans keep that storage alive.
-                    if lo.through || self.body().places.at(lo.place as usize).base != ac.local {
+                    if lo.through || self.body().place(lo.place).base != ac.local {
                         continue;
                     }
                 } else {
@@ -1339,7 +1339,7 @@ extend Solver {
                 }
                 if overwrite && (lo.deref || ac.place != bf::BF_NONE && self.body().deref_past(
                     lo.place,
-                    self.body().places.at(ac.place as usize).proj_len,
+                    self.body().place(ac.place).proj_len,
                 )) {
                     // Overwriting the reference a reborrow went through (a call argument's, or one the
                     // borrowed place derefs past the written one) replaces the reference, not the
@@ -1398,8 +1398,8 @@ extend Solver {
                 // A reborrow's storage belongs to the reference or view it went through.
                 continue;
             }
-            let pl = *bd.places.at(lo.place as usize);
-            let st = bd.locals.at(pl.base as usize).storage;
+            let pl = bd.place(lo.place);
+            let st = bd.local(pl.base).storage;
             if st == ir::LS_STATIC_REF {
                 continue;
             }
@@ -1503,7 +1503,7 @@ extend Solver {
             let base = if ac.place == bf::BF_NONE {
                 ac.local as usize
             } else {
-                bd.places.at(ac.place as usize).base as usize
+                bd.place(ac.place).base as usize
             };
             d.transfer_block(d.point_block[ac.point as usize], ac.point, &mut row);
             for it in start[base]..start[base + 1] {
@@ -1542,7 +1542,7 @@ pub(package) fn solve_reference(b: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg
         let mut req = Vector::<u64>::new();
         req.resize_default(pwords as usize);
         let mut work = Vector::<u64>::new();
-        let self_org = f.local_origin[b.places.at(lo.place as usize).base as usize];
+        let self_org = f.local_origin[b.place(lo.place).base as usize];
         work.push(flood_node(lo.origin, lo.issued_at, lo.level));
         let mut succs = Vector::<u32>::new();
         while work.len() != 0 {

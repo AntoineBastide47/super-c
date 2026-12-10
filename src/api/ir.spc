@@ -180,9 +180,9 @@ fn user_move(b: &ir::CoreBody, op: u32, start: u32, end: u32, out: &mut Vector<P
     if w >= b.user_moves.len() || (b.user_moves[w] >> (op % 64) as u64 & 1) == 0 {
         return;
     }
-    let o = &b.operands[op as usize];
+    let o = b.operand(op);
     if o.kind == ir::OP_COPY || o.kind == ir::OP_MOVE {
-        out.push(PlaceEvent { local: b.places[o.data as usize].base, range: syn::TextRange { start: start, end: end } });
+        out.push(PlaceEvent { local: b.place(o.data).base, range: syn::TextRange { start: start, end: end } });
     }
 }
 
@@ -192,8 +192,8 @@ fn materialize(s: &ses::Session, b: &ir::CoreBody) CoreFunction {
     let a = p.modules[b.module as usize].ast.get_ref();
     let src = p.modules[b.module as usize].source.as_str();
     let mut f = CoreFunction { text: irp::print_body(b), generic: b.is_generic };
-    for i in 0..b.locals.len() {
-        let l = &b.locals[i];
+    for i in 0..b.locals_len() {
+        let l = b.local(i as u32);
         let mut ty = String::new();
         if l.ty != TYPE_NONE {
             rnd::render_type_str(p, a, src, l.ty, &mut ty);
@@ -205,8 +205,8 @@ fn materialize(s: &ses::Session, b: &ir::CoreBody) CoreFunction {
         }
         f.locals.push(Local { name: name, ty: ty, param: l.storage == ir::LS_ARG });
     }
-    for k in 0..b.blocks.len() {
-        let bb = &b.blocks[k];
+    for k in 0..b.blocks_len() {
+        let bb = b.block(k as u32);
         let t = &bb.term;
         let kind = switch t.kind {
             ir::TM_GOTO => Terminator::Goto,
@@ -223,7 +223,7 @@ fn materialize(s: &ses::Session, b: &ir::CoreBody) CoreFunction {
         }
         if t.kind == ir::TM_SWITCH {
             for j in 0..t.sw_len {
-                let tg = (b.switch_pool[(t.sw_start + j) as usize] & 0xFFFFFFFF) as u32;
+                let tg = (b.switch_pair((t.sw_start + j) as usize) & 0xFFFFFFFF) as u32;
                 if !succ.contains(&tg) {
                     succ.push(tg);
                 }
@@ -237,31 +237,28 @@ fn materialize(s: &ses::Session, b: &ir::CoreBody) CoreFunction {
             }
             f.calls.push(Call { callee: callee, range: syn::TextRange { start: t.span.start, end: t.span.end } });
             for j in 0..t.args_len {
-                user_move(b, b.oper_pool[(t.args_start + j) as usize], t.span.start, t.span.end, &mut f.moves);
+                user_move(b, b.oper_arg((t.args_start + j) as usize), t.span.start, t.span.end, &mut f.moves);
             }
         }
         if t.kind == ir::TM_DROP {
             f.drops.push(
-                PlaceEvent {
-                    local: b.places[t.a as usize].base,
-                    range: syn::TextRange { start: t.span.start, end: t.span.end },
-                },
+                PlaceEvent { local: b.place(t.a).base, range: syn::TextRange { start: t.span.start, end: t.span.end } },
             );
         }
         for si in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-            let st = &b.statements[si as usize];
+            let st = b.stmt(si);
             if st.kind != ir::ST_ASSIGN {
                 continue;
             }
-            let rv = &b.rvalues[st.rvalue as usize];
+            let rv = b.rvalue(st.rvalue);
             let r = syn::TextRange { start: st.span.start, end: st.span.end };
             if rv.kind == ir::RV_REF {
-                f.borrows.push(PlaceEvent { local: b.places[rv.a as usize].base, range: r, mutable: rv.b == 1 });
+                f.borrows.push(PlaceEvent { local: b.place(rv.a).base, range: r, mutable: rv.b == 1 });
             } else if rv.kind == ir::RV_USE {
                 user_move(b, rv.a, r.start, r.end, &mut f.moves);
             } else if rv.kind == ir::RV_AGGREGATE {
                 for j in 0..rv.b {
-                    user_move(b, b.oper_pool[(rv.a + j) as usize], r.start, r.end, &mut f.moves);
+                    user_move(b, b.oper_arg((rv.a + j) as usize), r.start, r.end, &mut f.moves);
                 }
             }
         }

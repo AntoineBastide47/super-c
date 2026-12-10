@@ -68,10 +68,10 @@ pub(package) struct Schedule {
 // referent: overwrite frees unconditionally), 0 = raw-pointer or index storage (never
 // auto-free: fresh allocations and array literals write through these before values exist).
 fn place_over_class(a: &Ast, b: &ir::CoreBody, pl: &ir::Place) u8 {
-    let mut cur = b.locals.at(pl.base as usize).ty;
+    let mut cur = b.local(pl.base).ty;
     let mut cls: u8 = 2;
     for i in 0..pl.proj_len {
-        let pr = *b.projections.at((pl.proj_start + i) as usize);
+        let pr = b.proj(pl.proj_start + i);
         if pr.kind == ir::PJ_DEREF {
             if cur == TYPE_NONE || a.type_at(cur).kind != TypeKind::TYPE_REFERENCE {
                 return 0; // raw-pointer storage: unsafe writes never auto-free
@@ -91,7 +91,7 @@ fn place_over_class(a: &Ast, b: &ir::CoreBody, pl: &ir::Place) u8 {
 }
 
 // Append all CFG successor block ids of `bi` to `out`.
-fn push_block_succs(b: &ir::CoreBody, bi: usize, out: &mut Vector<u32>) {
+fn push_block_succs(b: &ir::CoreTables, bi: usize, out: &mut Vector<u32>) {
     out.truncate(0);
     let t = b.blocks.at(bi).term;
     if t.kind == ir::TM_GOTO || t.kind == ir::TM_CALL || t.kind == ir::TM_ASSERT || t.kind == ir::TM_DROP {
@@ -111,14 +111,14 @@ fn push_block_succs(b: &ir::CoreBody, bi: usize, out: &mut Vector<u32>) {
 
 fn push_body_succs(b: &ir::CoreBody, bi: usize, out: &mut Vector<u32>) {
     out.truncate(0);
-    let t = b.blocks.at(bi).term;
+    let t = b.block(bi as u32).term;
     if t.kind == ir::TM_GOTO || t.kind == ir::TM_CALL || t.kind == ir::TM_ASSERT || t.kind == ir::TM_DROP {
         if t.t0 != ir::IR_NONE {
             out.push(t.t0);
         }
     } else if t.kind == ir::TM_SWITCH {
         for i in 0..t.sw_len {
-            let tgt = (b.switch_pool[(t.sw_start + i) as usize] & 0xFFFFFFFFu64) as u32;
+            let tgt = (b.switch_pair((t.sw_start + i) as usize) & 0xFFFFFFFFu64) as u32;
             out.push(tgt);
         }
         if t.t0 != ir::IR_NONE {
@@ -206,11 +206,11 @@ extend ElabCtx {
 /// answer for a generic type is not memoized.
 pub(package) fn assign_may_schedule(ow: &mut bf::Owner, b: &ir::CoreBody) bool {
     let a = unsafe &*(&*ow.pkg).module_ast_const(b.module);
-    for si in 0..b.statements.len() {
-        let s = *b.statements.at(si);
+    for si in 0..b.stmts_len() {
+        let s = b.stmt(si as u32);
         if s.kind == ir::ST_ASSIGN {
-            let pl = *b.places.at(s.place as usize);
-            if pl.ty == TYPE_NONE || pl.proj_len == 0 && pl.ty == b.locals.at(pl.base as usize).ty {
+            let pl = b.place(s.place);
+            if pl.ty == TYPE_NONE || pl.proj_len == 0 && pl.ty == b.local(pl.base).ty {
                 continue;
             }
             if place_over_class(a, b, &pl) != 0 && ow.owns(b.owner, b.module, pl.ty) {
@@ -225,8 +225,8 @@ pub(package) fn assign_may_schedule(ow: &mut bf::Owner, b: &ir::CoreBody) bool {
 /// its storage death or the old value of a store whose destination place owns (through a reference
 /// too), so a body with neither needs no move facts and no elaboration at all.
 pub(package) fn may_schedule(ow: &mut bf::Owner, b: &ir::CoreBody) bool {
-    for l in 0..b.locals.len() {
-        let ty = b.locals.at(l).ty;
+    for l in 0..b.locals_len() {
+        let ty = b.local(l as u32).ty;
         if ty != TYPE_NONE && ow.owns(b.owner, b.module, ty) {
             return true;
         }
@@ -247,10 +247,10 @@ pub(package) fn elaborate_into(
     cx.sched.moves.truncate(0);
     cx.cut_sets.truncate(0);
     // Precompute locals targeted by a reachable `EV_MOVE_CUT` once (O(E) instead of O(E) per assign).
-    let nl = b.locals.len();
+    let nl = b.locals_len();
     cx.cut_locals.truncate(0);
     cx.cut_locals.resize_default((nl + 63) / 64);
-    for bi in 0..b.blocks.len() {
+    for bi in 0..b.blocks_len() {
         if !fl.reached(bi as u32) {
             continue;
         }
@@ -270,18 +270,18 @@ pub(package) fn elaborate_into(
     let sub = &mut cx.sub;
     let fdecls = &mut cx.fdecls;
     let ftys = &mut cx.ftys;
-    for bi in 0..b.blocks.len() {
+    for bi in 0..b.blocks_len() {
         // Unreachable blocks never execute on any path from entry: emit no drops, moves, or flags.
         if !fl.reached(bi as u32) {
             continue;
         }
         dv_load(w, bi, &fl.mi, &fl.di, &fl.mm, mi, di, mm);
-        let blk = *b.blocks.at(bi);
+        let blk = b.block(bi as u32);
         let mut ev = facts.ev_start[bi];
         let ev_end = facts.ev_start[bi + 1];
         for si in 0..blk.stmt_len {
             let sx = (blk.stmt_start + si) as usize;
-            let s = *b.statements.at(sx);
+            let s = b.stmt(sx as u32);
             let exit = facts.block_base[bi] + si * 2 + 1;
             // Entry-point events (reads, moves) land before this statement's own effect.
             while ev < ev_end && facts.events.at(ev as usize).point < exit {
@@ -299,7 +299,7 @@ pub(package) fn elaborate_into(
             if s.kind == ir::ST_ASSIGN {
                 // overwriting an initialized destructible value frees it first (language rule);
                 // stores through raw pointers are unsafe storage and never auto-free
-                let pl0 = *b.places.at(s.place as usize);
+                let pl0 = b.place(s.place);
                 if pl0.ty != TYPE_NONE && ow.owns(b.owner, b.module, pl0.ty) {
                     let a0 = unsafe &*(&*ow.pkg).module_ast_const(b.module);
                     let cls0 = place_over_class(a0, b, &pl0);
@@ -348,9 +348,9 @@ pub(package) fn elaborate_into(
             }
             if s.kind == ir::ST_STORAGE_DEAD {
                 let l = s.a;
-                let decl = b.locals.at(l as usize).decl;
-                let lty = b.locals.at(l as usize).ty;
-                let declared = decl != NODE_NONE || b.locals.at(l as usize).storage == ir::LS_INL;
+                let decl = b.local(l).decl;
+                let lty = b.local(l).ty;
+                let declared = decl != NODE_NONE || b.local(l).storage == ir::LS_INL;
                 if declared && ow.owns(b.owner, b.module, lty) {
                     let root = forest.local_root[l as usize];
                     forest.subtree(root, scratch, sub);
@@ -518,8 +518,8 @@ fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
     if nd == 0 {
         return;
     }
-    let nl = b.locals.len();
-    let nb = b.blocks.len();
+    let nl = b.locals_len();
+    let nb = b.blocks_len();
     cx.ins_cond_l.truncate(0);
     cx.ins_flag.truncate(0);
     for _i in 0..nl {
@@ -570,7 +570,7 @@ fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
     let eb = b.entry as usize;
     for fi in 0..nf {
         let l = cx.ins_cond_l[fi] as usize;
-        let init = if b.locals.at(l).storage == ir::LS_ARG {
+        let init = if b.local(l as u32).storage == ir::LS_ARG {
             FL_TRUE
         } else {
             FL_FALSE
@@ -587,7 +587,7 @@ fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
         for fi in 0..nf {
             cx.fl_cur.set(fi, cx.fl_in[bi * nf + fi]);
         }
-        let blk = *b.blocks.at(bi);
+        let blk = b.block(bi as u32);
         let mut mi = cx.mv_off[bi] as usize;
         let me = cx.mv_off[bi + 1] as usize;
         let mut ci = cx.cs_off[bi] as usize;
@@ -601,14 +601,14 @@ fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
                 }
                 mi += 1;
             }
-            let st = *b.statements.at(sx as usize);
+            let st = b.stmt(sx);
             if st.kind == ir::ST_STORAGE_LIVE {
                 let sl = cx.ins_flag[st.a as usize];
                 if sl != NO_FLAG {
                     cx.fl_cur.set(sl as usize, FL_FALSE);
                 }
-            } else if st.kind == ir::ST_ASSIGN && b.places.at(st.place as usize).proj_len == 0 {
-                let sl = cx.ins_flag[b.places.at(st.place as usize).base as usize];
+            } else if st.kind == ir::ST_ASSIGN && b.place(st.place).proj_len == 0 {
+                let sl = cx.ins_flag[b.place(st.place).base as usize];
                 if sl != NO_FLAG {
                     cx.fl_cur.set(sl as usize, FL_TRUE);
                 }
@@ -630,7 +630,7 @@ fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
         }
         if blk.term.kind == ir::TM_CALL {
             for k in 0..blk.term.dests_len {
-                let dp = *b.places.at(b.dest_pool[(blk.term.dests_start + k) as usize] as usize);
+                let dp = b.place(b.dest_arg((blk.term.dests_start + k) as usize));
                 if dp.proj_len == 0 {
                     let sl = cx.ins_flag[dp.base as usize];
                     if sl != NO_FLAG {
@@ -679,7 +679,7 @@ fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
         for fi in 0..nf {
             cx.fl_cur.set(fi, cx.fl_in[bi * nf + fi]);
         }
-        let blk = *b.blocks.at(bi);
+        let blk = b.block(bi as u32);
         let mut mi = cx.mv_off[bi] as usize;
         let me = cx.mv_off[bi + 1] as usize;
         let mut ci = cx.cs_off[bi] as usize;
@@ -716,14 +716,14 @@ fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
                 }
                 dp += 1;
             }
-            let st = *b.statements.at(sx as usize);
+            let st = b.stmt(sx);
             if st.kind == ir::ST_STORAGE_LIVE {
                 let sl = cx.ins_flag[st.a as usize];
                 if sl != NO_FLAG {
                     cx.fl_cur.set(sl as usize, FL_FALSE);
                 }
-            } else if st.kind == ir::ST_ASSIGN && b.places.at(st.place as usize).proj_len == 0 {
-                let sl = cx.ins_flag[b.places.at(st.place as usize).base as usize];
+            } else if st.kind == ir::ST_ASSIGN && b.place(st.place).proj_len == 0 {
+                let sl = cx.ins_flag[b.place(st.place).base as usize];
                 if sl != NO_FLAG {
                     cx.fl_cur.set(sl as usize, FL_TRUE);
                 }
@@ -900,7 +900,7 @@ fn part_drops(
 // A fresh place of local `l` naming move path `path` (not a root): the path's projection chain,
 // rebuilt from the keys (bits 56.. the kind, 32..55 the `data` with 0xFFFFFF for a named field's
 // IR_NONE, the low 32 the `sub`).
-fn path_place(b: &mut ir::CoreBody, forest: &mp::MoveForest, l: u32, path: u32) ir::Place {
+fn path_place(b: &mut ir::CoreTables, forest: &mp::MoveForest, l: u32, path: u32) ir::Place {
     let mut n: u32 = 0;
     let mut p = path;
     while forest.paths.at(p as usize).parent != mp::MP_NONE {
@@ -935,7 +935,7 @@ fn path_place(b: &mut ir::CoreBody, forest: &mp::MoveForest, l: u32, path: u32) 
 const NO_FLAG: u32 = 0xFFFFFFFF;
 
 // One `flag = <v>` statement appended to the pool (fresh constant/operand/rvalue/place entries).
-fn flag_stmt(b: &mut ir::CoreBody, fl: u32, v: i64, sp: tok::Span) {
+fn flag_stmt(b: &mut ir::CoreTables, fl: u32, v: i64, sp: tok::Span) {
     let bt = Ast::builtin(BuiltinType::BT_BOOL);
     b.constants.push(
         ir::Constant { kind: ir::CK_BOOL, ty: bt, val: v, raw: sp, item: DefId { module: 0, node: NODE_NONE } },
@@ -948,8 +948,9 @@ fn flag_stmt(b: &mut ir::CoreBody, fl: u32, v: i64, sp: tok::Span) {
 /// marker's block splits there, the drop chains to the remainder, and `args_len` carries the
 /// conditional flag. Statement storage is shared -- split parts reference subranges.
 pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp::MoveForest) {
-    let nb = b.blocks.len();
-    let nl_orig = b.locals.len() as u32;
+    let mut bt = b.unseal();
+    let nb = bt.blocks.len();
+    let nl_orig = bt.locals.len() as u32;
     // Scratch rides in the context (capacity survives across bodies); every vector is taken here
     // and handed back at the end, the one exit.
     let mut cond_l = replace(&mut cx.ins_cond_l, Vector::<u32>::new());
@@ -964,7 +965,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
     clr_at.truncate(0);
     clr_fl.truncate(0);
     // The guard flag slot index (into `cond_l`/`cond_f`) of each original local, NO_FLAG when none.
-    flag.assign_fill(b.locals.len(), NO_FLAG);
+    flag.assign_fill(bt.locals.len(), NO_FLAG);
     let sched = &cx.sched;
     // Conditional drops test a REAL hold flag: one bool temp per guarded local, true while the local
     // holds a value: at entry for an argument, after a whole-local store, a cut-store re-arm, or a
@@ -980,13 +981,13 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
         }
         let fi = cond_l.len() as u32;
         cond_l.push(da.local);
-        b.locals.push(
-            ir::LocalDecl::anon(Ast::builtin(BuiltinType::BT_BOOL), ir::LS_TEMP, b.locals.at(da.local as usize).span),
+        bt.locals.push(
+            ir::LocalDecl::anon(Ast::builtin(BuiltinType::BT_BOOL), ir::LS_TEMP, bt.locals.at(da.local as usize).span),
         );
-        cond_f.push(b.locals.len() as u32 - 1);
+        cond_f.push(bt.locals.len() as u32 - 1);
         flag.set(da.local as usize, fi);
     }
-    let nst = b.statements.len() as u32;
+    let nst = bt.statements.len() as u32;
     // The scheduled whole-value drops per block in schedule order (statement order within a block),
     // as one bucketed index list: `ins_idx[ins_off[bi] .. ins_off[bi + 1]]`.
     ins_off.clear();
@@ -1026,7 +1027,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
         if c0 == c1 {
             continue;
         }
-        let blk = *b.blocks.at(bi);
+        let blk = *bt.blocks.at(bi);
         let mut run_start = blk.stmt_start;
         let mut cur = bi as u32;
         for c in c0..c1 {
@@ -1047,23 +1048,23 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                 // decl, index and type; else the path's projection chain from the root
                 let mp0 = *forest.paths.at(da.path as usize);
                 if mp0.parent == mp::MP_NONE {
-                    b.projections.push(ir::Projection { kind: ir::PJ_FIELD, data: da.fdata, sub: da.fsub, ty: da.fty });
-                    b.places.push(
-                        ir::Place { base: l, proj_start: b.projections.len() as u32 - 1, proj_len: 1, ty: da.fty },
+                    bt.projections.push(ir::Projection { kind: ir::PJ_FIELD, data: da.fdata, sub: da.fsub, ty: da.fty });
+                    bt.places.push(
+                        ir::Place { base: l, proj_start: bt.projections.len() as u32 - 1, proj_len: 1, ty: da.fty },
                     );
                 } else {
-                    b.places.push(path_place(b, forest, l, da.path));
+                    bt.places.push(path_place(&mut bt, forest, l, da.path));
                 }
             } else if !over {
-                b.places.push(ir::Place { base: l, proj_start: 0, proj_len: 0, ty: b.locals.at(l as usize).ty });
+                bt.places.push(ir::Place { base: l, proj_start: 0, proj_len: 0, ty: bt.locals.at(l as usize).ty });
             }
             let pl = if over {
                 da.path
             } else {
-                b.places.len() as u32 - 1
+                bt.places.len() as u32 - 1
             };
-            let next = b.add_block();
-            let sp = b.statements.at(cut as usize).span;
+            let next = bt.add_block();
+            let sp = bt.statements.at(cut as usize).span;
             let mut t = ir::term0(ir::TM_DROP, sp);
             t.a = pl;
             t.t0 = next;
@@ -1071,10 +1072,10 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                 t.args_len = 1;
                 t.args_start = cond_f[flag[l as usize] as usize];
             }
-            b.blocks[cur as usize].stmt_start = run_start;
-            b.blocks[cur as usize].stmt_len = keep;
-            b.blocks[cur as usize].term = t;
-            b.blocks[cur as usize].sealed = true;
+            bt.blocks[cur as usize].stmt_start = run_start;
+            bt.blocks[cur as usize].stmt_len = keep;
+            bt.blocks[cur as usize].term = t;
+            bt.blocks[cur as usize].sealed = true;
             run_start = if over {
                 cut
             } else {
@@ -1085,10 +1086,10 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
         // The final part carries the original run tail and terminator, and so the sites that name the
         // block by its terminator: a contract's check and the block that enters its chain, a quantifier's
         // check.
-        b.blocks[cur as usize].stmt_start = run_start;
-        b.blocks[cur as usize].stmt_len = blk.stmt_start + blk.stmt_len - run_start;
-        b.blocks[cur as usize].term = blk.term;
-        b.blocks[cur as usize].sealed = true;
+        bt.blocks[cur as usize].stmt_start = run_start;
+        bt.blocks[cur as usize].stmt_len = blk.stmt_start + blk.stmt_len - run_start;
+        bt.blocks[cur as usize].term = blk.term;
+        bt.blocks[cur as usize].sealed = true;
         blk_tail.set(bi, cur);
         for j in 0..b.contracts.len() {
             let mut cs = b.contracts[j];
@@ -1113,7 +1114,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
     // 3. Forward same-value elimination: drop writes whose value the flag already provably holds.
     let nf = cond_l.len();
     if nf != 0 {
-        let nb2 = b.blocks.len();
+        let nb2 = bt.blocks.len();
         // Bucket statement moves (`0..nst`), cut-store re-arms (`nst..2*nst`), and terminator
         // moves attached to each original block's post-split tail (`2*nst..2*nst+nb2`).
         for mvi in 0..sched.moves.len() {
@@ -1172,11 +1173,11 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             fl_sp.push(tok::Span {});
         }
         for bi in 0..nb2 {
-            let blk = *b.blocks.at(bi);
+            let blk = *bt.blocks.at(bi);
             let row = bi * nf;
             if bi as u32 == b.entry {
                 for fi in 0..nf {
-                    let ld = *b.locals.at(cond_l[fi] as usize);
+                    let ld = *bt.locals.at(cond_l[fi] as usize);
                     let wv = if ld.storage == ir::LS_ARG {
                         FW_TRUE
                     } else {
@@ -1188,7 +1189,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             }
             for si in 0..blk.stmt_len {
                 let sx = blk.stmt_start + si;
-                let st = *b.statements.at(sx as usize);
+                let st = *bt.statements.at(sx as usize);
                 // Entry-point moves at `sx` run before `st`'s own store effect.
                 for c in ins_off[sx as usize]..ins_off[sx as usize + 1] {
                     let fi = clr_fl[ins_idx[c as usize] as usize] as usize;
@@ -1201,8 +1202,8 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                         fl_val.set(row + sl as usize, FW_FALSE);
                         fl_sp.set(row + sl as usize, st.span);
                     }
-                } else if st.kind == ir::ST_ASSIGN && b.places.at(st.place as usize).proj_len == 0 {
-                    let sl = flag[b.places.at(st.place as usize).base as usize];
+                } else if st.kind == ir::ST_ASSIGN && bt.places.at(st.place as usize).proj_len == 0 {
+                    let sl = flag[bt.places.at(st.place as usize).base as usize];
                     if sl != NO_FLAG {
                         fl_val.set(row + sl as usize, FW_TRUE);
                         fl_sp.set(row + sl as usize, st.span);
@@ -1222,7 +1223,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             }
             if blk.term.kind == ir::TM_CALL {
                 for k in 0..blk.term.dests_len {
-                    let dp = *b.places.at(b.dest_pool[(blk.term.dests_start + k) as usize] as usize);
+                    let dp = *bt.places.at(bt.dest_pool[(blk.term.dests_start + k) as usize] as usize);
                     if dp.proj_len == 0 {
                         let sl = flag[dp.base as usize];
                         if sl != NO_FLAG {
@@ -1255,7 +1256,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
         fl_pred_off.truncate(0);
         fl_pred_off.resize_default(nb2 + 1);
         for bi in 0..nb2 {
-            let t = b.blocks.at(bi).term;
+            let t = bt.blocks.at(bi).term;
             if t.kind == ir::TM_DROP && t.args_len == 1 && t.args_start >= nl_orig && t.args_start - nl_orig < nf as u32 {
                 let fi = (t.args_start - nl_orig) as usize;
                 let idx = bi * fw + fi / 64;
@@ -1267,7 +1268,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                     fl_def.set(idx, fl_def[idx] | 1u64 << (fi & 63) as u64);
                 }
             }
-            push_block_succs(b, bi, &mut succs);
+            push_block_succs(&bt, bi, &mut succs);
             for s in 0..succs.len() {
                 let dst = succs[s] as usize;
                 fl_pred_off.set(dst + 1, fl_pred_off[dst + 1] + 1);
@@ -1285,7 +1286,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                 fill.push(fl_pred_off[bi]);
             }
             for bi in 0..nb2 {
-                push_block_succs(b, bi, &mut succs);
+                push_block_succs(&bt, bi, &mut succs);
                 for s in 0..succs.len() {
                     let dst = succs[s] as usize;
                     let pos = fill[dst];
@@ -1306,7 +1307,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             let bi = fl_work[fl_work.len() - 1] as usize;
             let _ = fl_work.pop();
             fl_queued.set(bi, false);
-            push_block_succs(b, bi, &mut succs);
+            push_block_succs(&bt, bi, &mut succs);
             let mut changed = false;
             for k in 0..fw {
                 let mut out_w: u64 = 0;
@@ -1367,7 +1368,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             let bi = fl_work[fl_work.len() - 1] as usize;
             let _ = fl_work.pop();
             fl_queued.set(bi, false);
-            push_block_succs(b, bi, &mut succs);
+            push_block_succs(&bt, bi, &mut succs);
             for s in 0..succs.len() {
                 let t = succs[s] as usize;
                 let mut changed = false;
@@ -1408,11 +1409,11 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
         // Step 4: Materialize each block's statements plus only its surviving flag writes.
         // Keep a trailing `ST_STORAGE_DEAD` immediately before its `TM_DROP` terminator so
         // `verify_drops` sees the marker at `si + 1 == blk.stmt_len`.
-        let old = b.statements.len();
+        let old = bt.statements.len();
         for bi in 0..nb2 {
-            let blk = *b.blocks.at(bi);
-            let ns = b.statements.len() as u32;
-            let keep_tail_dead = blk.term.kind == ir::TM_DROP && blk.stmt_len != 0 && b.statements.at(
+            let blk = *bt.blocks.at(bi);
+            let ns = bt.statements.len() as u32;
+            let keep_tail_dead = blk.term.kind == ir::TM_DROP && blk.stmt_len != 0 && bt.statements.at(
                 (blk.stmt_start + blk.stmt_len - 1) as usize,
             ).kind == ir::ST_STORAGE_DEAD;
             let pre = if keep_tail_dead {
@@ -1422,28 +1423,28 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             };
             for si in 0..pre {
                 let sx = blk.stmt_start + si;
-                b.statements.push(*b.statements.at(sx as usize));
+                bt.statements.push(*bt.statements.at(sx as usize));
             }
             for fi in 0..nf {
                 let wv = fl_val[bi * nf + fi];
                 if wv != FW_NONE {
-                    flag_stmt(b, cond_f[fi], (wv == FW_TRUE) as i64, fl_sp[bi * nf + fi]);
+                    flag_stmt(&mut bt, cond_f[fi], (wv == FW_TRUE) as i64, fl_sp[bi * nf + fi]);
                 }
             }
             if keep_tail_dead {
-                b.statements.push(*b.statements.at((blk.stmt_start + blk.stmt_len - 1) as usize));
+                bt.statements.push(*bt.statements.at((blk.stmt_start + blk.stmt_len - 1) as usize));
             }
-            b.blocks[bi].stmt_start = ns;
-            b.blocks[bi].stmt_len = b.statements.len() as u32 - ns;
+            bt.blocks[bi].stmt_start = ns;
+            bt.blocks[bi].stmt_len = bt.statements.len() as u32 - ns;
         }
-        let n = b.statements.len();
+        let n = bt.statements.len();
         for i in old..n {
-            let st = *b.statements.at(i);
-            b.statements.set(i - old, st);
+            let st = *bt.statements.at(i);
+            bt.statements.set(i - old, st);
         }
-        b.statements.truncate(n - old);
+        bt.statements.truncate(n - old);
         for bi in 0..nb2 {
-            b.blocks[bi].stmt_start -= old as u32;
+            bt.blocks[bi].stmt_start -= old as u32;
         }
         cx.fl_val = fl_val;
         cx.fl_sp = fl_sp;
@@ -1466,6 +1467,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
     cx.ins_flag = flag;
     cx.ins_off = ins_off;
     cx.ins_idx = ins_idx;
+    b.seal(bt);
 }
 
 // The elaborated-body verifier (validation builds). It recomputes the move/init state of every
@@ -1516,7 +1518,7 @@ fn dv_check_drop(
     scratch: &mut Vector<u32>,
     sub: &mut Vector<u32>,
 ) str<'static> {
-    let pl = *b.places.at(t.a as usize);
+    let pl = b.place(t.a);
     if pl.proj_len == 0 {
         let root = forest.local_root[pl.base as usize];
         forest.subtree(root, scratch, sub);
@@ -1668,7 +1670,7 @@ fn dv_owned_paths(ow: &mut bf::Owner, b: &ir::CoreBody, forest: &mp::MoveForest)
 }
 
 pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> {
-    let nl = b.locals.len();
+    let nl = b.locals_len();
     // A closure's captures are argument locals the body never destroys: the env owns them across
     // every call (see `Lowerer::lower_closure_body`).
     let mut cap_lo: u32 = 0xFFFFFFFFu32;
@@ -1680,7 +1682,7 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
     }
     let mut tracked = Vector::<bool>::new();
     for l in 0..nl {
-        let ld = *b.locals.at(l);
+        let ld = b.local(l as u32);
         // A ghost variable holds a snapshot nothing destroys: no code reads it at run time.
         let declared = (ld.decl != NODE_NONE || ld.storage == ir::LS_INL) && ld.dkind != ir::LK_GHOST;
         let cap = l as u32 >= cap_lo && l as u32 < cap_hi;
@@ -1695,7 +1697,7 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
     ow.generate_into(b, &forest, &mut facts, false);
     let mut cfg = df::Cfg::empty();
     cfg.build_into(b);
-    let nb = b.blocks.len();
+    let nb = b.blocks_len();
     let np = forest.paths.len() as u32;
     let mut w = ((np + 63) / 64) as usize;
     if w == 0 {
@@ -1714,7 +1716,7 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
     let mut csub = Vector::<u32>::new();
     let eb = b.entry as usize * w;
     for l in 0..nl {
-        let st = b.locals.at(l).storage;
+        let st = b.local(l as u32).storage;
         if (st == ir::LS_ARG || st == ir::LS_STATIC_REF) && l as u32 >= b.returns {
             forest.subtree(forest.local_root[l], &mut scratch, &mut sub);
             for i in 0..sub.len() {
@@ -1792,7 +1794,7 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
             continue;
         }
         dv_load(w, bi, &rmi, &rdi, &rmm, &mut mi, &mut di, &mut mm);
-        let blk = *b.blocks.at(bi);
+        let blk = b.block(bi as u32);
         let t = blk.term;
         let base = facts.block_base[bi];
         let mut ev = facts.ev_start[bi];
@@ -1811,10 +1813,10 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
                 );
                 ev += 1;
             }
-            let s = *b.statements.at((blk.stmt_start + si) as usize);
+            let s = b.stmt(blk.stmt_start + si);
             if s.kind == ir::ST_STORAGE_DEAD && tracked[s.a as usize] {
                 let root = forest.local_root[s.a as usize];
-                let dropped = si + 1 == blk.stmt_len && t.kind == ir::TM_DROP && b.places.at(t.a as usize).base == s.a;
+                let dropped = si + 1 == blk.stmt_len && t.kind == ir::TM_DROP && b.place(t.a).base == s.a;
                 if dropped {
                     smi.clear();
                     sdi.clear();
@@ -1828,8 +1830,8 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
                     let mut n: usize = 0;
                     while n <= nb {
                         n += 1;
-                        let ct = b.blocks.at(cb).term;
-                        if ct.kind != ir::TM_DROP || b.places.at(ct.a as usize).base != s.a {
+                        let ct = b.block(cb as u32).term;
+                        if ct.kind != ir::TM_DROP || b.place(ct.a).base != s.a {
                             break;
                         }
                         let r = dv_check_drop(b, &forest, &ct, &mut smi, &mut sdi, &mut smm, &mut scratch, &mut sub);
@@ -1839,7 +1841,7 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
                         }
                         chain.set(cb, true);
                         cb = ct.t0 as usize;
-                        if b.blocks.at(cb).stmt_len != 0 {
+                        if b.block(cb as u32).stmt_len != 0 {
                             break;
                         }
                     }
@@ -1875,11 +1877,11 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
                 ev += 1;
             }
         }
-        if t.kind == ir::TM_DROP && !chain[bi] && tracked[b.places.at(t.a as usize).base as usize] {
+        if t.kind == ir::TM_DROP && !chain[bi] && tracked[b.place(t.a).base as usize] {
             // An overwrite drop or a user-written destruction: judged where it stands.
             let r = dv_check_drop(b, &forest, &t, &mut mi, &mut di, &mut mm, &mut scratch, &mut sub);
             if r.len() != 0 {
-                dv_where(ow, b, bi, b.places.at(t.a as usize).base);
+                dv_where(ow, b, bi, b.place(t.a).base);
                 return r;
             }
         }

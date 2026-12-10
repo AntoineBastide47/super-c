@@ -454,9 +454,15 @@ extend Code {
     }
 
     /// Overwrite the 32-bit field at `at` with `x`.
-    pub(package) const fn patch32(self: &mut Self, at: u32, x: u32) {
-        for k in 0..4u32 {
-            self.b[(at + k) as usize] = (x >> 8 * k & 0xFF) as u8;
+    pub(package) const fn patch32(self: &mut Self, at: u32, x: u32)
+        panics if at as int + 4 > self.b.len() as int
+        ensures self.b.view().len() == old(self.b.view()).len()
+    {
+        let p = at as usize;
+        for k in 0..4u32
+            invariant self.b.view().len() == old(self.b.view()).len()
+        {
+            self.b[p + k as usize] = (x >> 8 * k & 0xFF) as u8;
         }
     }
 
@@ -725,7 +731,9 @@ extend Code {
     }
 
     /// `dst` = `dst` op `k` (a sign-extended 32-bit immediate; 8 bits when it fits).
-    pub(package) fn alu_ri(self: &mut Self, op: u32, sz: u32, dst: u8, k: i32) {
+    pub(package) fn alu_ri(self: &mut Self, op: u32, sz0: u32, dst: u8, k: i32) {
+        // 32-bit `and` with a non-negative immediate zero-extends to 64 bits and sets the same flags (`and_ri_32_equiv_64`).
+        let sz = ast::pick(op == AND && sz0 == 8 && k >= 0, 4u32, sz0);
         self.osize(sz);
         // The accumulator has forms without ModRM (`op` * 8 + 4 and + 5).
         if sz == 1 {
@@ -810,7 +818,15 @@ extend Code {
     }
 
     /// The flags of `a` & `k` (`sz` 1: the low byte against 8 bits).
-    pub(package) fn test_ri(self: &mut Self, sz: u32, a: u8, k: u32) {
+    pub(package) fn test_ri(self: &mut Self, sz0: u32, a: u8, k: u32) {
+        // Narrow to 8-bit or 32-bit when the upper immediate bits are zero (`test_ri_narrow_holds`).
+        let sz = if sz0 >= 4 && k <= 0x7F {
+            1u32
+        } else if sz0 == 8 && k <= 0x7FFFFFFF {
+            4u32
+        } else {
+            sz0
+        };
         // The accumulator has forms without ModRM (A8, A9).
         if sz == 1 {
             if a == RAX {

@@ -18031,7 +18031,7 @@ b0(v0: i64, v1: i64):
   v13 = call.i64 @twice(v2) : (ptr) -> i64
   v14 = call.i64 @open(v2) : (ptr) -> i64
   v15 = xor.i64 v11, v12
-  v16 = xor.i64 v15, v13
+  v16 = add.i64 v15, v13
   v17 = xor.i64 v16, v14
   ret v17
 )",
@@ -27432,4 +27432,528 @@ b0(v0: i64):
     // `loop_carry` must respect scope alias classes when inlined body stores to a field inside a loop.
     let sl3: []u64 = [3];
     same_result(&before, &after, "scoped_loop_drive", sl3, 32);
+}
+
+@test
+fn signed_and_unsigned_checked_range_and_sub_self_fold() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @sadd fn global
+sym @smul fn global
+sym @usub fn global
+sym @subself fn global
+fn @sadd
+  sig (i16, i16) -> i32
+b0(v0: i16, v1: i16):
+  v2 = sext.i32 v0
+  v3 = sext.i32 v1
+  v4, v5 = addo.s.i32 v2, v3
+  br v5, b1, b2
+b1:
+  panic "overflow"
+b2:
+  ret v4
+fn @smul
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 255
+  v3 = and.i32 v0, v2
+  v4 = and.i32 v1, v2
+  v5, v6 = mulo.s.i32 v3, v4
+  br v6, b1, b2
+b1:
+  panic "overflow"
+b2:
+  ret v5
+fn @usub
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 100
+  v3 = iconst.i32 50
+  v4 = icmp.uge v0, v2
+  br v4, b1, b4
+b1:
+  v5 = icmp.ule v1, v3
+  br v5, b2, b4
+b2:
+  v6, v7 = subo.u.i32 v0, v1
+  br v7, b3, b5
+b3:
+  panic "overflow"
+b4:
+  v8 = iconst.i32 0
+  ret v8
+b5:
+  ret v6
+fn @subself
+  sig (i64) -> i64
+b0(v0: i64):
+  v1, v2 = subo.s.i64 v0, v0
+  br v2, b1, b2
+b1:
+  panic "overflow"
+b2:
+  ret v1
+)",
+    );
+    for name in ["sadd", "smul", "usub", "subself"] {
+        let t = text_of(&a, name);
+        assert(!t.contains("panic") && !t.contains("addo") && !t.contains("mulo") && !t.contains("subo"), t.as_str());
+    }
+    let a1: [u64; 2] = [0x8000, 0x8000];
+    same_result(&b, &a, "sadd", a1, 0xFFFF0000);
+    let a2: [u64; 2] = [0x123456FF, 0x765432FF];
+    same_result(&b, &a, "smul", a2, 255 * 255);
+    let a3: [u64; 2] = [120, 45];
+    same_result(&b, &a, "usub", a3, 75);
+    let a4: [u64; 1] = [0x8000000000000000];
+    same_result(&b, &a, "subself", a4, 0);
+}
+
+@test
+fn nonneg_sdiv_srem_ashr_sext_and_disjoint_range_cmp_fold() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @sdiv8 fn global
+sym @srem8 fn global
+sym @sdiv_neg1 fn global
+sym @ashr_nn fn global
+sym @sext_nn fn global
+sym @disjoint fn global
+fn @sdiv8
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 1023
+  v2 = and.i32 v0, v1
+  v3 = iconst.i32 8
+  v4 = sdiv.i32 v2, v3
+  ret v4
+fn @srem8
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 1023
+  v2 = and.i32 v0, v1
+  v3 = iconst.i32 8
+  v4 = srem.i32 v2, v3
+  ret v4
+fn @sdiv_neg1
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 255
+  v2 = and.i32 v0, v1
+  v3 = iconst.i32 4294967295
+  v4 = sdiv.i32 v2, v3
+  ret v4
+fn @ashr_nn
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 255
+  v2 = and.i32 v0, v1
+  v3 = iconst.i32 3
+  v4 = ashr.i32 v2, v3
+  ret v4
+fn @sext_nn
+  sig (i8) -> i64
+b0(v0: i8):
+  v1 = iconst.i8 127
+  v2 = and.i8 v0, v1
+  v3 = sext.i64 v2
+  ret v3
+fn @disjoint
+  sig (i32, i32) -> i8
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 7
+  v3 = and.i32 v0, v2
+  v4 = iconst.i32 16
+  v5 = or.i32 v1, v4
+  v6 = icmp.ult v3, v5
+  ret v6
+)",
+    );
+    let td = text_of(&a, "sdiv8");
+    assert(!td.contains("sdiv") && td.contains("lshr.i32"), td.as_str());
+    let tr = text_of(&a, "srem8");
+    assert(!tr.contains("srem") && tr.contains("and.i32"), tr.as_str());
+    let tn = text_of(&a, "sdiv_neg1");
+    assert(!tn.contains("sdiv") && tn.contains("neg.i32"), tn.as_str());
+    let ta = text_of(&a, "ashr_nn");
+    assert(!ta.contains("ashr") && ta.contains("lshr.i32"), ta.as_str());
+    let ts = text_of(&a, "sext_nn");
+    assert(!ts.contains("sext") && ts.contains("zext.i64"), ts.as_str());
+    let tc = text_of(&a, "disjoint");
+    assert(!tc.contains("icmp"), tc.as_str());
+    let x1: [u64; 1] = [999];
+    same_result(&b, &a, "sdiv8", x1, 999 / 8);
+    same_result(&b, &a, "srem8", x1, 999 % 8);
+    same_result(&b, &a, "sdiv_neg1", x1, 0u32.wrapping_sub(999 & 255));
+    same_result(&b, &a, "ashr_nn", x1, (999 & 255) >> 3);
+    let x2: [u64; 1] = [200];
+    same_result(&b, &a, "sext_nn", x2, 200 & 127);
+    let x3: [u64; 2] = [5, 0];
+    same_result(&b, &a, "disjoint", x3, 1);
+}
+
+@test
+fn algebraic_bitwise_reassoc_ext_shift_and_mask_cmp_fold() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @ident fn global
+sym @reassoc fn global
+sym @extchain fn global
+sym @ashr_shl fn global
+sym @mask_eq fn global
+fn @ident
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = neg.i64 v0
+  v3 = neg.i64 v2
+  v4 = not.i64 v3
+  v5 = not.i64 v4
+  v6 = xor.i64 v5, v1
+  v7 = xor.i64 v6, v1
+  v8 = and.i64 v7, v1
+  v9 = or.i64 v8, v7
+  v10 = and.i64 v9, v4
+  v11 = or.i64 v9, v10
+  ret v11
+fn @reassoc
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 255
+  v2 = and.i64 v0, v1
+  v3 = iconst.i64 15
+  v4 = and.i64 v2, v3
+  v5 = iconst.i64 3
+  v6 = mul.i64 v4, v5
+  v7 = iconst.i64 5
+  v8 = mul.i64 v6, v7
+  ret v8
+fn @extchain
+  sig (i8) -> i64
+b0(v0: i8):
+  v1 = zext.i32 v0
+  v2 = sext.i64 v1
+  ret v2
+fn @ashr_shl
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 4
+  v2 = ashr.i64 v0, v1
+  v3 = shl.i64 v2, v1
+  ret v3
+fn @mask_eq
+  sig (i64, i64) -> i8
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 3
+  v3 = and.i64 v0, v2
+  v4 = iconst.i64 5
+  v5 = icmp.eq v3, v4
+  v6 = not.i64 v0
+  v7 = not.i64 v1
+  v8 = icmp.eq v6, v7
+  v9 = or.i8 v5, v8
+  ret v9
+)",
+    );
+    let ti = text_of(&a, "ident");
+    assert(
+        !ti.contains("neg") && !ti.contains("not") && !ti.contains("xor") && !ti.contains("and") && !ti.contains("or"),
+        ti.as_str(),
+    );
+    let tr = text_of(&a, "reassoc");
+    assert(tr.contains("iconst.i64 15") && !tr.contains("iconst.i64 255") && !tr.contains("iconst.i64 3"), tr.as_str());
+    let te = text_of(&a, "extchain");
+    assert(!te.contains("sext") && te.contains("zext.i64 v0"), te.as_str());
+    let ts = text_of(&a, "ashr_shl");
+    assert(!ts.contains("ashr") && !ts.contains("shl") && ts.contains("and.i64"), ts.as_str());
+    let tm = text_of(&a, "mask_eq");
+    assert(!tm.contains("not.i64") && !tm.contains("and.i64") && tm.contains("icmp.eq v0, v1"), tm.as_str());
+    let xs: [u64; 2] = [0x123456789ABCDEF5, 0x9876543210];
+    same_result(&b, &a, "ident", xs, xs[0]);
+    same_result(&b, &a, "reassoc", xs[0..1], (xs[0] & 15) * 15);
+    let xb: [u64; 1] = [0xF0];
+    same_result(&b, &a, "extchain", xb, 0xF0);
+    same_result(&b, &a, "ashr_shl", xs[0..1], xs[0] & ~15u64);
+    same_result(&b, &a, "mask_eq", xs, 0);
+    let eqs: [u64; 2] = [42, 42];
+    same_result(&b, &a, "mask_eq", eqs, 1);
+}
+
+@test
+fn wide_i128_pow2_identities_and_pairs_zero_word_const_shift() {
+    let none = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    let (b, a) = optimized_split(
+        M"(lir ptr 8
+sym @udiv16 fn global
+sym @urem16 fn global
+sym @wmul64 fn global
+sym @eq0 fn global
+fn @udiv16
+  sig (i128) -> i128
+b0(v0: i128):
+  v1 = wconst.i128 0x10, 0x0
+  v2 = udiv.i128 v0, v1
+  ret v2
+fn @urem16
+  sig (i128) -> i128
+b0(v0: i128):
+  v1 = wconst.i128 0x10, 0x0
+  v2 = urem.i128 v0, v1
+  ret v2
+fn @wmul64
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = zext.i128 v0
+  v3 = zext.i128 v1
+  v4 = mul.i128 v2, v3
+  v5 = wconst.i128 0x40, 0x0
+  v6 = lshr.i128 v4, v5
+  v7 = trunc.i64 v6
+  ret v7
+fn @eq0
+  sig (i128) -> i8
+b0(v0: i128):
+  v1 = wconst.i128 0x0, 0x0
+  v2 = icmp.eq v0, v1
+  ret v2
+)",
+        0,
+        false,
+        il::SPEED,
+        none,
+        true,
+        false,
+    );
+    let td = text_of(&a, "udiv16");
+    assert(!td.contains("udiv") && !td.contains("select"), td.as_str());
+    let tr = text_of(&a, "urem16");
+    assert(!tr.contains("urem") && tr.contains("and.i64"), tr.as_str());
+    let tm = text_of(&a, "wmul64");
+    assert(tm.contains("mulhu.i64") && !tm.contains("select") && !tm.contains("add.i64"), tm.as_str());
+    let te = text_of(&a, "eq0");
+    assert(te.contains("or.i64") && !te.contains("xor.i64"), te.as_str());
+    let p: [u64; 2] = [0xFFFFFFFFFFFFFF00, 0x1000000000000001];
+    same_result(&b, &a, "wmul64", p, (p[0] as u128 * p[1] >> 64usize) as u64);
+}
+
+@test
+fn float_strict_ieee754_fcmp_sqrt_conv_and_fma_fold() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @fident fn global
+sym @fcmp_fold fn global
+sym @fconv fn global
+fn @fident
+  sig (f64) -> f64
+b0(v0: f64):
+  v1 = fconst.f64 0x0
+  v2 = fadd.f64 v0, v1
+  v3 = fneg.f64 v2
+  v4 = fneg.f64 v3
+  v5 = fsub.f64 v4, v1
+  v6 = fconst.f64 0x3ff0000000000000
+  v7 = fdiv.f64 v5, v6
+  ret v7
+fn @fcmp_fold
+  sig (f64, f64) -> i8
+b0(v0: f64, v1: f64):
+  v2 = fconst.f64 0x7ff0000000000000
+  v3 = fcmp.ogt v0, v2
+  v4 = fcmp.olt v0, v0
+  v5 = fneg.f64 v0
+  v6 = fneg.f64 v1
+  v7 = fcmp.olt v5, v6
+  v8 = or.i8 v3, v4
+  v9 = or.i8 v8, v7
+  ret v9
+fn @fconv
+  sig () -> i32
+b0:
+  v0 = fconst.f64 0x4022000000000000
+  v1 = fsqrt.f64 v0
+  v2 = fptosi.i32 v1
+  ret v2
+)",
+    );
+    let ti = text_of(&a, "fident");
+    assert(!ti.contains("fneg") && !ti.contains("fsub") && !ti.contains("fdiv"), ti.as_str());
+    let tc = text_of(&a, "fcmp_fold");
+    assert(!tc.contains("fneg") && tc.contains("fcmp.olt v1, v0"), tc.as_str());
+    let tf = text_of(&a, "fconv");
+    assert(!tf.contains("fsqrt") && !tf.contains("fptosi") && tf.contains("iconst.i32 3"), tf.as_str());
+    let empty: [u64; 0] = [];
+    same_result(&b, &a, "fconv", empty, 3);
+    let xs: [u64; 2] = [0x4000000000000000, 0x3FF0000000000000];
+    same_result(&b, &a, "fcmp_fold", xs, 1);
+    let nans: [u64; 2] = [0x7FF8000000000000, 0x3FF0000000000000];
+    same_result(&b, &a, "fcmp_fold", nans, 0);
+}
+
+@test
+fn switches_subbyte_bitmap_linear_and_covered_range_eliminate() {
+    let none = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    let (b, a) = optimized_split(
+        M"(lir ptr 8
+sym @bool12 fn global
+sym @linear fn global
+fn @bool12
+  sig (i32) -> i8
+b0(v0: i32):
+  v1 = iconst.i8 0
+  v2 = iconst.i8 1
+  switch v0 [0 -> b1(v2), 2 -> b1(v2), 5 -> b1(v2), 9 -> b1(v2), 11 -> b1(v2), 15 -> b1(v2), 20 -> b1(v2), 25 -> b1(v2), 30 -> b1(v2), 35 -> b1(v2), 40 -> b1(v2), 45 -> b1(v2)] else b1(v1)
+b1(v3: i8):
+  ret v3
+fn @linear
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = iconst.i32 100
+  v3 = iconst.i32 104
+  v4 = iconst.i32 108
+  v5 = iconst.i32 112
+  v6 = iconst.i32 116
+  v7 = iconst.i32 120
+  v8 = iconst.i32 124
+  v9 = iconst.i32 128
+  v10 = iconst.i32 132
+  switch v0 [10 -> b1(v2), 11 -> b1(v3), 12 -> b1(v4), 13 -> b1(v5), 14 -> b1(v6), 15 -> b1(v7), 16 -> b1(v8), 17 -> b1(v9), 18 -> b1(v10)] else b1(v1)
+b1(v11: i32):
+  ret v11
+)",
+        0,
+        false,
+        il::SPEED,
+        none,
+        false,
+        true,
+    );
+    let tb = text_of(&a, "bool12");
+    assert(!tb.contains("switch") && !tb.contains("br ") && tb.contains("lshr.i64"), tb.as_str());
+    let tl = text_of(&a, "linear");
+    assert(!tl.contains("switch") && !tl.contains("br ") && tl.contains("shl.i32"), tl.as_str());
+    for x in 0..50u64 {
+        let xs: [u64; 1] = [x];
+        let want_b: u64 = (x == 0 || x == 2 || x == 5 || x == 9 || x == 11 || x == 15 || x == 20 || x == 25 || x == 30 || x == 35 || x == 40 || x == 45) as u64;
+        same_result(&b, &a, "bool12", xs, want_b);
+        let want_l: u64 = if x >= 10 && x <= 18 {
+            100 + 4 * (x - 10)
+        } else {
+            0
+        };
+        same_result(&b, &a, "linear", xs, want_l);
+    }
+}
+
+@test
+fn wide_vector_quarter_trunc_and_reduce_minmax() {
+    let src = M"(lir ptr 8
+sym @qtrunc fn global
+sym @rmin fn global
+fn @qtrunc
+  sig (ptr, ptr) -> void
+b0(v0: ptr, v1: ptr):
+  v2 = load.v16i32 v0 align 4
+  v3 = trunc.v16i8 v2
+  store v3, v1 align 4
+  ret
+fn @rmin
+  sig (ptr) -> i32
+b0(v0: ptr):
+  v1 = load.v8i32 v0 align 4
+  v2 = vop.reduce_min.s.i32(v1)
+  ret v2
+)";
+    let mut err = String::new();
+    let q = lparse::parse(src, &mut err);
+    assert(q.is_some(), err.as_str());
+    let mut pk = q.unwrap();
+    pk.cpu.vector = 16;
+    let sealed = Vector::<bool>::new();
+    lrun::optimize(
+        &mut pk,
+        &sealed,
+        lopt::Config {
+            inline: il::SPEED,
+            loops: lu::Budgets {
+                peel: 0,
+                partial: 0,
+                version: 0,
+                version_checks: u32::MAX,
+                unswitch: 0,
+                rotate: 0,
+                vector: 0,
+                interleave: 0,
+                fin: 0,
+            },
+            jobs: 1,
+        },
+    );
+    let tq = text_of(&pk, "qtrunc");
+    assert(!tq.contains("slot ") && tq.contains("vunzip"), tq.as_str());
+    let tm = text_of(&pk, "rmin");
+    assert(!tm.contains("slot ") && tm.contains("vop.min.s.v4i32"), tm.as_str());
+}
+
+// Regression test: `param_cycles` sets `prepl[p] = v` before the walk visits `v`'s definition; when the
+// walk later forwards `v` (`repl[v] = w`), `Opt::val(p)` must follow `prepl -> repl` transitively so uses
+// of `p` take `w` instead of keeping a dangling load of a dead-stored slot `v`.
+@test
+fn param_cycles_follows_forwarded_load_replacement() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i32, i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i32, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i32 31
+  v4 = iconst.i32 29
+  v5 = iconst.i64 0
+  store v1, v2 align 3
+  v6 = load.i64 v2 align 3
+  v7 = icmp.eq v0, v3
+  br v7, b3(v7, v5, v6), b1
+b1:
+  v8 = icmp.eq v0, v4
+  br v8, b2, b3(v8, v5, v6)
+b2:
+  v9 = icmp.ne v6, v5
+  jmp b3(v9, v5, v6)
+b3(v10: i8, v11: i64, v12: i64):
+  v13 = select.i64 v10, v11, v12
+  ret v13
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    let tf = text_of(&after, "f");
+    assert(!tf.contains("slot "), tf.as_str());
+    let a0: []u64 = [20, 2032];
+    same_result(&before, &after, "f", a0, 2032);
+    let a1: []u64 = [31, 2032];
+    same_result(&before, &after, "f", a1, 0);
+    let a2: []u64 = [29, 2032];
+    same_result(&before, &after, "f", a2, 0);
+    let a3: []u64 = [29, 0];
+    same_result(&before, &after, "f", a3, 0);
 }

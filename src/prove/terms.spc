@@ -343,6 +343,14 @@ pub(package) const fn exact_w(w: u16) bool {
     return w >= W_NAT;
 }
 
+// Whether an integer term is guaranteed to lie in `Terms::range(x.w, x.sg)` without overflow.
+pub(package) const fn bounded_atom<const B: usize>(x: &Term<B>) bool {
+    if x.w <= W_BOOL || exact_w(x.w) {
+        return false;
+    }
+    return x.op == T_VAR || x.op == T_LOAD || x.op == T_SEL || x.op == T_CALL || x.op == T_BAND || x.op == T_BOR || x.op == T_BXOR || x.op == T_BNOT || x.op == T_CAST || x.op == T_DIV || x.op == T_SHL || x.op == T_SHR && !x.sg;
+}
+
 // Whether every value of fixed-width integer type `(aw, asg)` fits in fixed-width type `(w, sg)`.
 const fn fits_in_type(aw: u16, asg: bool, w: u16, sg: bool) bool {
     if aw <= W_BOOL || exact_w(aw) || w <= W_BOOL || exact_w(w) {

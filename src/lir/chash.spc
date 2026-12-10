@@ -125,7 +125,7 @@ extend Hash128 as Hasher {
 // The hashes below take every field of these records: a field added to one is added there. A body's size
 // is a 64-bit host's (its tables hold pointers).
 static_assert(sizeof(Sym) == 56, "sym_hash hashes every field of a symbol");
-static_assert(sizeof(usize) != 8 || sizeof(Body) == 512, "body_hash hashes every field of a body");
+static_assert(sizeof(usize) != 8 || sizeof(Body) == 536, "body_hash hashes every field of a body");
 static_assert(sizeof(DataDef) == 24, "data_hash hashes every field of a data definition");
 static_assert(sizeof(Reloc) == 16, "data_hash hashes every field of a relocation");
 static_assert(sizeof(Slot) == 8, "body_hash hashes every field of a slot");
@@ -238,7 +238,10 @@ pub(package) fn body_hash(h: &mut Hash128, pk: &Package, b: &Body, facts: bool, 
     h.u64s(&b.field_ranges);
     h.u64s(&b.field_rels);
     h.u64s(&b.counts);
-    h.w(b.fmath as u64 | b.ct as u64 << 8 | b.naked as u64 << 9);
+    h.w(b.fmath as u64 | b.ct as u64 << 8 | b.naked as u64 << 9 | b.pflags as u64 << 16 | b.seed_ret_flags as u64 << 24);
+    h.w(b.seed_ret_rel);
+    h.w(b.seed_ret_lo as u64);
+    h.w(b.seed_ret_hi as u64);
     h.w(b.scopes.len() as u64);
     for k in 0..b.scopes.len() {
         let c = b.scopes[k];

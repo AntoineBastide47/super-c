@@ -63,7 +63,7 @@ extend MoveForest {
         f.local_root.truncate(0);
         f.place_path.truncate(0);
         f.place_cut.truncate(0);
-        for l in 0..b.locals.len() {
+        for l in 0..b.locals_len() {
             f.paths.push(
                 MovePath {
                     base: l as ir::LocalId,
@@ -71,7 +71,7 @@ extend MoveForest {
                     first_child: MP_NONE,
                     next_sibling: MP_NONE,
                     elem: 0,
-                    ty: b.locals.at(l).ty,
+                    ty: b.local(l as u32).ty,
                 },
             );
             f.local_root.push(f.paths.len() as u32 - 1);
@@ -80,12 +80,12 @@ extend MoveForest {
         if f.paths.len() > 0xFFFFFF {
             panic("move-path id overflows the 24-bit Event encoding");
         }
-        for p in 0..b.places.len() {
-            let pl = *b.places.at(p);
+        for p in 0..b.places_len() {
+            let pl = b.place(p as u32);
             let mut cur = f.local_root[pl.base as usize];
             let mut cut = MP_NONE;
             for i in 0..pl.proj_len {
-                let pj = *b.projections.at((pl.proj_start + i) as usize);
+                let pj = b.proj(pl.proj_start + i);
                 if pj.kind == ir::PJ_FIELD {
                     cur = f.child(cur, elem_key(pj.kind, ir::field_data(&pj), pj.sub), pj.ty, pl.base);
                 } else if pj.kind == ir::PJ_DOWNCAST {
@@ -197,6 +197,8 @@ extend MoveForest {
         }
     }
 }
+
+// ---- Move-path forest invariants, proved -----------------------------------------------------------------
 
 /// A forest parent array is topologically well-formed when its size fits the 24-bit Event cap
 /// and every non-root points to a strictly earlier node (`build_into` pushes roots first with

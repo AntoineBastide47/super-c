@@ -665,6 +665,9 @@ extend Eval {
             self.copy_words(dst, self.word(&f, b, t.a), value_words(t.ty, ptr));
             return true;
         }
+        if op == O_ASSUME {
+            return true;
+        }
         if op == O_PTRADD {
             let mut p = self.val(&f, b, t.a);
             if t.b != VNONE {
@@ -2236,6 +2239,11 @@ const fn fcmp(c: u16, x: f64, y: f64) bool {
         ir::C_OGT => x > y,
         _ => x >= y,
     };
+}
+
+/// Float comparison `c` of encoded `ty` (`T_F32` or `T_F64`) values `x` and `y`.
+pub(package) const fn fcmp_bits(c: u16, ty: u8, x: u64, y: u64) bool {
+    return fcmp(c, to_f64(ty, x), to_f64(ty, y));
 }
 
 const fn to_f64(ty: u8, w: u64) f64 {

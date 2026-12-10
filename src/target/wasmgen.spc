@@ -2012,8 +2012,10 @@ extend Gen {
     fn maddr(self: &mut Self, v: Value) {
         let h = self.mhome(v);
         self.c.local(w::LOCAL_GET, self.fp);
-        self.c.i32_const(h as i32);
-        self.c.op(w::I32_ADD);
+        if h != 0 {
+            self.c.i32_const(h as i32);
+            self.c.op(w::I32_ADD);
+        }
     }
 
     // Push the i64 word `k` of memory value `v`.
@@ -3509,6 +3511,40 @@ extend Gen {
         self.c.op(w::END);
     }
 
+    // Whether address `v` is a stack slot (`O_SLOTADDR`) whose offset plus `off` fits an unsigned 32-bit
+    // memarg offset (`wasm::memarg_slot_fold_holds`).
+    const fn slot_addr_of(self: &Self, v: Value, off: i32, out_off: &mut u32) bool {
+        if (v & (VPARAM | VFLAG)) != 0 || !self.remat[v as usize] {
+            return false;
+        }
+        let at = self.b().insts[v as usize];
+        if at.op != O_SLOTADDR {
+            return false;
+        }
+        let sum = self.slot_off[at.a as usize] as i64 + off as i64;
+        if sum < 0 || sum > 0xFFFFFFFF {
+            return false;
+        }
+        *out_off = sum as u32;
+        return true;
+    }
+
+    // Push the base address for a memory access at `v + off` and return its non-negative memarg offset.
+    fn addr_push(self: &mut Self, v: Value, off: i32) u32 {
+        let mut so: u32 = 0;
+        if self.slot_addr_of(v, off, &mut so) {
+            self.c.local(w::LOCAL_GET, self.fp);
+            return so;
+        }
+        self.get(v);
+        if off >= 0 {
+            return off as u32;
+        }
+        self.c.i32_const(off);
+        self.c.op(w::I32_ADD);
+        return 0;
+    }
+
     // Vector load `t` onto the stack: `v128.load`, `v128.load64_zero` or `v128.load32_zero`.
     fn vload_push(self: &mut Self, t: Inst) {
         let off = t.c as i32;
@@ -3518,13 +3554,9 @@ extend Gen {
             15u32
         };
         let n = type_bytes(t.ty, 4);
-        self.get(t.a);
-        if off < 0 {
-            self.c.i32_const(off);
-            self.c.op(w::I32_ADD);
-        }
+        let mo = self.addr_push(t.a, off);
         self.sop(ast::pick(n == 16, w::V128_LOAD, ast::pick(n == 8, 0x5Du32, 0x5C)));
-        self.c.memarg(ast::pick(al < log2u(n), al, log2u(n)), ast::pick(off < 0, 0, off as u32));
+        self.c.memarg(ast::pick(al < log2u(n), al, log2u(n)), mo);
     }
 
     fn load(self: &mut Self, i: u32, t: Inst) bool {
@@ -3538,9 +3570,15 @@ extend Gen {
             if self.home[i as usize] == NONE {
                 return true;
             }
+            let nb = type_bytes(t.ty, 4);
+            let mut so: u32 = 0;
+            if self.slot_addr_of(t.a, off, &mut so) && so as u64 + nb as u64 <= 0xFFFFFFFF {
+                self.copy_mem(self.fp, self.home[i as usize], self.fp, so, nb);
+                return true;
+            }
             let a = self.tmp(w::I32);
             self.addr_into(t.a, off, a);
-            self.copy_mem(self.fp, self.home[i as usize], a, 0, type_bytes(t.ty, 4));
+            self.copy_mem(self.fp, self.home[i as usize], a, 0, nb);
             return true;
         }
         self.load_push(t);
@@ -3552,12 +3590,8 @@ extend Gen {
     fn load_push(self: &mut Self, t: Inst) {
         let off = t.c as i32;
         let al = (t.aux & 15) as u32;
-        self.get(t.a);
-        if off < 0 {
-            self.c.i32_const(off);
-            self.c.op(w::I32_ADD);
-        }
-        self.load_al(t.ty, ast::pick(off < 0, 0, off as u32), al);
+        let mo = self.addr_push(t.a, off);
+        self.load_al(t.ty, mo, al);
     }
 
     // Extension `t` (`sext` or `zext`) of a narrow integer load its reader computes in place
@@ -3591,19 +3625,25 @@ extend Gen {
         };
         let off = x.c as i32;
         let al = (x.aux & 15) as u32;
-        self.get(x.a);
-        if off < 0 {
-            self.c.i32_const(off);
-            self.c.op(w::I32_ADD);
-        }
+        let mo = self.addr_push(x.a, off);
         let nat = log2u(type_bytes(x.ty, 4));
         self.c.op(op);
-        self.c.memarg(ast::pick(al < nat, al, nat), ast::pick(off < 0, 0, off as u32));
+        self.c.memarg(ast::pick(al < nat, al, nat), mo);
         return true;
     }
 
     // Local `a` = the address in `v` plus `off`.
     fn addr_into(self: &mut Self, v: Value, off: i32, a: u32) {
+        let mut so: u32 = 0;
+        if self.slot_addr_of(v, off, &mut so) {
+            self.c.local(w::LOCAL_GET, self.fp);
+            if so != 0 {
+                self.c.i32_const(so as i32);
+                self.c.op(w::I32_ADD);
+            }
+            self.c.local(w::LOCAL_SET, a);
+            return;
+        }
         self.get(v);
         if off != 0 {
             self.c.i32_const(off);
@@ -3621,20 +3661,19 @@ extend Gen {
             15u32
         };
         if self.mem_v(t.b) {
+            let nb = type_bytes(vt, 4);
+            let h = self.mhome(t.b);
+            let mut so: u32 = 0;
+            if self.slot_addr_of(t.a, off, &mut so) && so as u64 + nb as u64 <= 0xFFFFFFFF {
+                self.copy_mem(self.fp, so, self.fp, h, nb);
+                return true;
+            }
             let a = self.tmp(w::I32);
             self.addr_into(t.a, off, a);
-            let h = self.mhome(t.b);
-            self.copy_mem(a, 0, self.fp, h, type_bytes(vt, 4));
+            self.copy_mem(a, 0, self.fp, h, nb);
             return true;
         }
-        self.get(t.a);
-        let mut o: u32 = 0;
-        if off >= 0 {
-            o = off as u32;
-        } else {
-            self.c.i32_const(off);
-            self.c.op(w::I32_ADD);
-        }
+        let o = self.addr_push(t.a, off);
         if is_vec(vt) {
             // `v128.store`, or `v128.store64_lane` or `v128.store32_lane` of lane 0.
             let n = type_bytes(vt, 4);

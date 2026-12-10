@@ -587,11 +587,18 @@ pub(package) struct Live {
     rcount: Vector<u32>,
     requeue: Vector<u32>,
     ev_k: Vector<u32>,
-    // `spans` scratch: per-block external entry cost and late-edge/prune flags for splitting around calls.
+    // `spans` scratch: per-block external entry cost, late-edge/prune flags, and per-range CSR edges.
     sp_ec: Vector<u64>,
     sp_bad: Vector<bool>,
     sp_ok: Vector<bool>,
     sp_keep2: Vector<bool>,
+    sp_sat: Vector<u32>,
+    sp_succs: Vector<u32>,
+    sp_pat: Vector<u32>,
+    sp_preds: Vector<u32>,
+    sp_pec: Vector<u64>,
+    sp_ext_ec: Vector<u64>,
+    sp_ext_bad: Vector<bool>,
     // `layout` scratch: Kahn forward-pred counts and per-scope max-heaps for Ext-TSP block layout.
     lay_fdeg: Vector<u32>,
     lay_slot: Vector<u32>,
@@ -5261,7 +5268,7 @@ extend Live {
         self.work.truncate(0);
         let mut checked = false;
         for k in 0..ni {
-            checked = checked || op_info(b.insts[k].op).form == F_OVF;
+            checked = checked || op_form(b.insts[k].op) == F_OVF;
         }
         let scan = ast::pick(checked, ni, 0);
         for k in 0..scan {
@@ -7342,10 +7349,11 @@ extend Live {
                             let mut bg: u64 = 0;
                             let mut br = REG_NONE;
                             let mut left = any;
+                            self.prepare_spans(b, dp, st, nl);
                             while left != 0 {
                                 let r = left.trailing_zeros() as u8;
                                 left &= ~(1u64 << r as u64);
-                                let g = self.spans(b, dp, st, r, false);
+                                let g = self.spans(b, dp, st, r, false, bg);
                                 if g > bg {
                                     bg = g;
                                     br = r;
@@ -9869,15 +9877,22 @@ extend Live {
             }
         }
         self.rdone.truncate(0);
+        let mut prepared = false;
         // Each step takes one register out of `left`.
         while left != 0 {
             let r = self.pick(left, sets, cused, true, pinm);
             let bit = 1u64 << r as u64;
             left &= ~bit;
-            if self.rtop[r as usize] <= gain {
+            let fresh = (bit & cs & ~cused) != 0;
+            let cap = if fresh {
+                gain.saturating_add(self.save)
+            } else {
+                gain
+            };
+            if self.rtop[r as usize] <= cap {
                 continue;
             }
-            let key = self.rsig[r as usize] ^ ((bit & cs & ~cused) != 0) as u64;
+            let key = self.rsig[r as usize] ^ fresh as u64;
             let mut tried = false;
             for j in 0..self.rdone.len() {
                 tried = tried || self.rdone[j] == key;
@@ -9886,7 +9901,11 @@ extend Live {
                 continue;
             }
             self.rdone.push(key);
-            let g = self.spans(b, dp, st, r, (bit & cs & ~cused) != 0);
+            if !prepared {
+                self.prepare_spans(b, dp, st, nl);
+                prepared = true;
+            }
+            let g = self.spans(b, dp, st, r, fresh, gain);
             if g > gain {
                 gain = g;
                 br = r;
@@ -9998,89 +10017,191 @@ extend Live {
 
     // Run connected-component profit analysis over `lblk` blocks where `self.sp_ok[i]` is true,
     // populating `self.lkeep` and returning the total net load savings.
-    fn spans_run(self: &mut Self, b: &Body, dp: u32, st: u32, nl: usize) u64 {
-        self.lcomp.truncate(0);
-        self.lcomp.reserve(nl);
+    // Precompute internal successor/predecessor CSR and fixed external predecessor costs once per live range
+    // so `spans` and `spans_run` avoid re-walking `term` / `preds` / `pos` for every candidate register.
+    fn prepare_spans(self: &mut Self, b: &Body, dp: u32, st: u32, nl: usize) {
+        self.ensure_pred_ec(b);
+        self.sp_sat.truncate(0);
+        self.sp_sat.reserve(nl + 1);
+        self.sp_succs.truncate(0);
+        self.sp_pat.truncate(0);
+        self.sp_pat.reserve(nl + 1);
+        self.sp_preds.truncate(0);
+        self.sp_pec.truncate(0);
+        self.sp_ext_ec.truncate(0);
+        self.sp_ext_ec.reserve(nl);
+        self.sp_ext_bad.truncate(0);
+        self.sp_ext_bad.reserve(nl);
         for i in 0..nl {
-            self.lcomp.push(i as u32);
+            self.sp_sat.push(self.sp_succs.len() as u32);
+            let q = self.lblk[i];
+            let k = self.order[q as usize];
+            let t = term(b, k);
+            for e in 0..edge_count(t) {
+                let sp = self.pos[b.edge_target(edge_of(b, t, e)) as usize];
+                if sp != NONE && sp != dp && self.lin[sp as usize] == st {
+                    self.sp_succs.push(self.lix[sp as usize]);
+                }
+            }
+            self.sp_pat.push(self.sp_preds.len() as u32);
+            let mut eec: u64 = 0;
+            let mut ebad = false;
+            if q != dp {
+                for j in self.pat[k as usize]..self.pat[k as usize + 1] {
+                    let p = self.preds[j as usize];
+                    let pp = self.pos[p as usize];
+                    if pp == NONE {
+                        continue;
+                    }
+                    let c = self.pred_ec[j as usize];
+                    if pp == dp || self.lin[pp as usize] == st {
+                        self.sp_preds.push(self.lix[pp as usize]);
+                        self.sp_pec.push(c);
+                    } else if c == u64::MAX {
+                        ebad = true;
+                    } else {
+                        eec += c;
+                    }
+                }
+            }
+            self.sp_ext_ec.push(eec);
+            self.sp_ext_bad.push(ebad);
+        }
+        self.sp_sat.push(self.sp_succs.len() as u32);
+        self.sp_pat.push(self.sp_preds.len() as u32);
+    }
+
+    fn spans_run(self: &mut Self, nl: usize, use_ec: bool) u64 {
+        if self.lcomp.len() < nl {
+            self.lcomp.resize_default(nl);
+        }
+        for i in 0..nl {
+            self.lcomp[i] = i as u32;
         }
         fill(&mut self.lgain, nl, 0);
         fill(&mut self.lcost, nl, 0);
         fill(&mut self.lbad, nl, false);
-        fill(&mut self.lkeep, nl, false);
         for i in 0..nl {
             if !self.sp_ok[i] {
                 continue;
             }
-            let t = term(b, self.order[self.lblk[i] as usize]);
-            for e in 0..edge_count(t) {
-                let sp = self.pos[b.edge_target(edge_of(b, t, e)) as usize];
-                if sp == NONE || sp == dp || self.lin[sp as usize] != st || !self.sp_ok[self.lix[sp as usize] as usize] {
+            let s0 = self.sp_sat[i];
+            let s1 = self.sp_sat[i + 1];
+            for e in s0..s1 {
+                let j = self.sp_succs[e as usize];
+                if !self.sp_ok[j as usize] {
                     continue;
                 }
                 let ra = self.group(i as u32);
-                let rb = self.group(self.lix[sp as usize]);
+                let rb = self.group(j);
                 if ra != rb {
                     self.lcomp[ra as usize] = rb;
                 }
             }
         }
-        for i in 0..nl {
-            if !self.sp_ok[i] {
-                continue;
-            }
-            let g = self.group(i as u32) as usize;
-            let q = self.lblk[i];
-            let k = self.order[q as usize];
-            self.lgain[g] += self.lnow[i];
-            if q == dp {
-                continue;
-            }
-            for j in self.pat[k as usize]..self.pat[k as usize + 1] {
-                let p = self.preds[j as usize];
-                let pp = self.pos[p as usize];
-                if pp == NONE || (pp == dp || self.lin[pp as usize] == st) && self.sp_ok[self.lix[pp as usize] as usize] {
+        if use_ec {
+            for i in 0..nl {
+                if !self.sp_ok[i] {
                     continue;
                 }
-                let c = self.pred_ec[j as usize];
-                if c == u64::MAX {
+                let g = self.group(i as u32) as usize;
+                self.lcomp[i] = g as u32;
+                self.lgain[g] += self.lnow[i];
+                self.lcost[g] += self.sp_ec[i];
+            }
+        } else {
+            for i in 0..nl {
+                if !self.sp_ok[i] {
+                    continue;
+                }
+                let g = self.group(i as u32) as usize;
+                self.lcomp[i] = g as u32;
+                self.lgain[g] += self.lnow[i];
+                if self.sp_ext_bad[i] {
                     self.lbad[g] = true;
-                } else {
-                    self.lcost[g] += c;
+                }
+                self.lcost[g] += self.sp_ext_ec[i];
+                let p0 = self.sp_pat[i];
+                let p1 = self.sp_pat[i + 1];
+                for j in p0..p1 {
+                    if self.sp_ok[self.sp_preds[j as usize] as usize] {
+                        continue;
+                    }
+                    let c = self.sp_pec[j as usize];
+                    if c == u64::MAX {
+                        self.lbad[g] = true;
+                    } else {
+                        self.lcost[g] += c;
+                    }
                 }
             }
         }
         let mut total: u64 = 0;
         for i in 0..nl {
-            if !self.sp_ok[i] {
-                continue;
-            }
-            let g = self.group(i as u32) as usize;
-            if self.lbad[g] || self.lgain[g] <= self.lcost[g] {
-                continue;
-            }
-            self.lkeep[i] = true;
-            if g == i {
-                total += self.lgain[g] - self.lcost[g];
+            if self.sp_ok[i] && self.lcomp[i] == i as u32 && !self.lbad[i] && self.lgain[i] > self.lcost[i] {
+                total += self.lgain[i] - self.lcost[i];
             }
         }
         return total;
     }
 
-    fn spans(self: &mut Self, b: &Body, dp: u32, st: u32, r: u8, fresh: bool) u64 {
-        self.ensure_pred_ec(b);
+    fn fill_keep(self: &mut Self, nl: usize, second: bool) {
+        if second {
+            fill(&mut self.sp_keep2, nl, false);
+            for i in 0..nl {
+                if self.sp_ok[i] {
+                    let g = self.lcomp[i] as usize;
+                    if !self.lbad[g] && self.lgain[g] > self.lcost[g] {
+                        self.sp_keep2[i] = true;
+                    }
+                }
+            }
+        } else {
+            fill(&mut self.lkeep, nl, false);
+            for i in 0..nl {
+                if self.sp_ok[i] {
+                    let g = self.lcomp[i] as usize;
+                    if !self.lbad[g] && self.lgain[g] > self.lcost[g] {
+                        self.lkeep[i] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn spans(self: &mut Self, b: &Body, dp: u32, st: u32, r: u8, fresh: bool, min_gain: u64) u64 {
         let nl = self.lblk.len();
         let bit = 1u64 << r as u64;
+        let cap = if fresh {
+            min_gain.saturating_add(self.save)
+        } else {
+            min_gain
+        };
         fill(&mut self.sp_ok, nl, false);
+        let mut any_ok = false;
+        let mut sum_now: u64 = 0;
         for i in 0..nl {
-            self.sp_ok[i] = (self.lav[i] & bit) != 0;
+            let ok = (self.lav[i] & bit) != 0;
+            self.sp_ok[i] = ok;
+            if ok {
+                any_ok = true;
+                sum_now += self.lnow[i];
+            }
+        }
+        if !any_ok || sum_now <= cap {
+            return 0;
         }
         if !self.greedy {
-            let mut total = self.spans_run(b, dp, st, nl);
-            if fresh {
-                total = total - total.min(self.save);
+            let total = self.spans_run(nl, false);
+            if total <= cap {
+                return 0;
             }
-            return total;
+            self.fill_keep(nl, false);
+            return if fresh {
+                total - self.save
+            } else {
+                total
+            };
         }
         // Under greedy splitting, isolate blocks entered by late edges from outside `r` so a late edge
         // on a downstream join never poisons an upstream hot loop or pre-call region, and also test
@@ -10093,24 +10214,25 @@ extend Live {
             if !self.sp_ok[i] {
                 continue;
             }
-            let q = self.lblk[i];
-            if q == dp {
-                continue;
-            }
-            let k = self.order[q as usize];
-            for j in self.pat[k as usize]..self.pat[k as usize + 1] {
-                let p = self.preds[j as usize];
-                let pp = self.pos[p as usize];
-                if pp == NONE || (pp == dp || self.lin[pp as usize] == st) && self.sp_ok[self.lix[pp as usize] as usize] {
+            let mut ec = self.sp_ext_ec[i];
+            let mut bad = self.sp_ext_bad[i];
+            let p0 = self.sp_pat[i];
+            let p1 = self.sp_pat[i + 1];
+            for j in p0..p1 {
+                if self.sp_ok[self.sp_preds[j as usize] as usize] {
                     continue;
                 }
-                let c = self.pred_ec[j as usize];
+                let c = self.sp_pec[j as usize];
                 if c == u64::MAX {
-                    self.sp_bad[i] = true;
-                    any_bad = true;
+                    bad = true;
                 } else {
-                    self.sp_ec[i] += c;
+                    ec += c;
                 }
+            }
+            self.sp_ec[i] = ec;
+            if bad {
+                self.sp_bad[i] = true;
+                any_bad = true;
             }
         }
         if any_bad {
@@ -10138,7 +10260,7 @@ extend Live {
                 }
             }
         }
-        let mut total = self.spans_run(b, dp, st, nl);
+        let total = self.spans_run(nl, !any_bad);
         let mut any_prune = false;
         for i in 0..nl {
             if !self.sp_ok[i] || self.sp_ec[i] <= self.lnow[i] {
@@ -10146,33 +10268,52 @@ extend Live {
             }
             let k = self.order[self.lblk[i] as usize];
             if self.inner[k as usize] == NONE {
-                let g = self.group(i as u32) as usize;
-                if !self.lkeep[i] || self.lcost[g] != 0 {
+                let g = self.lcomp[i] as usize;
+                if self.lbad[g] || self.lgain[g] <= self.lcost[g] || self.lcost[g] != 0 {
                     any_prune = true;
                     break;
                 }
             }
         }
-        if any_prune {
-            let saved = replace(&mut self.lkeep, Vector::<bool>::new());
-            self.sp_keep2 = saved;
-            for i in 0..nl {
-                if self.sp_ok[i] && self.sp_ec[i] > self.lnow[i] && self.inner[self.order[self.lblk[i] as usize] as usize] == NONE {
-                    self.sp_ok[i] = false;
-                }
+        if !any_prune {
+            if total <= cap {
+                return 0;
             }
-            let total2 = self.spans_run(b, dp, st, nl);
-            if total2 > total {
-                total = total2;
+            self.fill_keep(nl, false);
+            return if fresh {
+                total - self.save
             } else {
-                let prev = replace(&mut self.sp_keep2, Vector::<bool>::new());
-                self.lkeep = prev;
+                total
+            };
+        }
+        let saved_first = total > cap;
+        if saved_first {
+            self.fill_keep(nl, true);
+        }
+        for i in 0..nl {
+            if self.sp_ok[i] && self.sp_ec[i] > self.lnow[i] && self.inner[self.order[self.lblk[i] as usize] as usize] == NONE {
+                self.sp_ok[i] = false;
             }
         }
-        if fresh {
-            total = total - total.min(self.save);
+        let total2 = self.spans_run(nl, false);
+        if total2 > total && total2 > cap {
+            self.fill_keep(nl, false);
+            return if fresh {
+                total2 - self.save
+            } else {
+                total2
+            };
         }
-        return total;
+        if saved_first {
+            let prev = replace(&mut self.sp_keep2, Vector::<bool>::new());
+            self.lkeep = prev;
+            return if fresh {
+                total - self.save
+            } else {
+                total
+            };
+        }
+        return 0;
     }
 
     // What a load on an edge from block `p` into block `k` weighs against a load in a block: `EDGE_BLOCK`
@@ -10193,6 +10334,7 @@ extend Live {
 
     // The group of `spans` that entry `i` of `lblk` is in (`lcomp`), the paths made shorter: each step goes
     // one entry up.
+    @always_inline
     const fn group(self: &mut Self, i: u32) u32 {
         let mut j = i;
         while self.lcomp[j as usize] != j {

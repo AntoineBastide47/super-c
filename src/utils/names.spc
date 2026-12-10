@@ -3,7 +3,13 @@
 // half, about two probes; the arena grows geometrically and never moves a spelling's offset.
 
 /// An interning table of byte strings.
-pub(package) struct Names {
+pub(package) struct Names
+    invariant self.offsets.view().len() >= 1
+    invariant forall i in 0..self.offsets.view().len() - 1 {
+        self.offsets.view()[i] <= self.offsets.view()[i + 1] && self.offsets.view()[i + 1] as int <= self.strs.view().len()
+    }
+    invariant self.offsets.view()[self.offsets.view().len() - 1] as int <= self.strs.view().len()
+{
     strs: String,
     offsets: Vector<u32>, // id `i` spells `strs[offsets[i] .. offsets[i + 1]]`
     table: Vector<u32>, // id + 1 per slot, 0 = empty; a power of two at least twice the count
@@ -30,13 +36,9 @@ extend Names {
         }
         let mut tab = Vector::<u32>::new();
         tab.resize_default(slots);
-        let mut n = Names {
-            strs: String::with_capacity(bytes),
-            offsets: Vector::<u32>::with_capacity(ids * 2 + 1),
-            table: tab,
-        };
-        n.offsets.push(0);
-        return n;
+        let mut offs = Vector::<u32>::with_capacity(ids * 2 + 1);
+        offs.push(0);
+        return Names { strs: String::with_capacity(bytes), offsets: offs, table: tab };
     }
 
     /// The number of interned names.
@@ -56,8 +58,12 @@ extend Names {
 
     /// The spelling of name `id` (below `count`).
     pub(package) const fn spell(self: &Names, id: u32) str {
-        let a = self.offsets[id as usize] as usize;
-        let b = self.offsets[id as usize + 1] as usize;
+        let i = id as usize;
+        if i >= self.offsets.len() - 1 {
+            panic("Names::spell: id out of bounds");
+        }
+        let a = self.offsets[i] as usize;
+        let b = self.offsets[i + 1] as usize;
         return self.strs.as_str().slice(a, b);
     }
 
@@ -98,7 +104,9 @@ extend Names {
         assert(probes <= mask);
         let id = self.count() as u32;
         self.strs.push_str(s);
-        self.offsets.push(self.strs.len() as u32);
+        let end = self.strs.len();
+        assert(end <= u32::MAX as usize && end >= self.offsets[self.offsets.len() - 1] as usize);
+        self.offsets.push(end as u32);
         self.table[i] = id + 1;
         if (id as usize + 2) * 2 > self.table.len() {
             self.grow();

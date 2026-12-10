@@ -26,6 +26,7 @@ import sc_runtime;
 import std::parallel::runtime as prt;
 import std::parallel::sync as psync;
 import ir::core as irc;
+import ir::contracts as ir_ct;
 import ir::lower as irl;
 import ir::print as irp;
 import ir::verify as irv;
@@ -959,7 +960,7 @@ fn typecheck_stage(
     let par = p.jobs != 1 && n > 1;
     if par {
         set_stage_locks(p, true);
-        p.wl_on = true;
+        p.wl_init();
         for i in 0..n {
             // Pin the syntax arrays: a checker synthesizes nodes while other tasks read
             // pre-existing ones.
@@ -1919,8 +1920,8 @@ extend CemitOut {
 }
 
 fn body_uses_tls(p: &loader::Package, b: &irc::CoreBody) bool {
-    for i in 0..b.locals.len() {
-        let l = b.locals.at(i);
+    for i in 0..b.locals_len() {
+        let l = b.local(i as u32);
         if l.storage == irc::LS_STATIC_REF && l.item.node != NODE_NONE && unsafe (*p.module_ast_const(l.item.module)).attr_of(
             l.item.node,
             AttrKind::ATTR_THREAD_LOCAL,
@@ -3585,12 +3586,13 @@ fn bind_rounds(cem: &mut cbe::CEmit, dow: &mut DropCtx, lw: &mut irl::Lowerer, s
         }
         for k in 0..sites.len() {
             let st = *sites.at(k);
-            let tm = &mut lw.body.blocks.index_mut(st.blk as usize).term;
+            let mut tm = lw.body.block(st.blk).term;
             tm.callee = st.md;
             tm.iface = TYPE_NONE;
             tm.recv = st.recv;
             tm.targs_start += tm.targs_len - st.own;
             tm.targs_len = st.own;
+            lw.body.set_term(st.blk, tm);
         }
         if dow.apply_drops(lw) == 0 {
             return;
@@ -3630,8 +3632,8 @@ fn bound_calls(
     sites: &mut Vector<BoundSite>,
 ) {
     sites.clear();
-    for i in 0..b.blocks.len() {
-        let t = b.blocks.at(i).term;
+    for i in 0..b.blocks_len() {
+        let t = b.block(i as u32).term;
         let mut rv = TYPE_NONE;
         let md = cem.bound_target(b, &t, &mut rv);
         if md.node == NODE_NONE || !dow.inl.kept(md) || dow.inl.only_fixed && !dow.inl.fixed_result(pkg, md) && !inl::always_native(
@@ -4103,7 +4105,7 @@ fn cemit_drain_slice_one(
             for k2 in 0..o.dclo_keys.len() {
                 if o.dclo_keys[k2] == ckey {
                     known = true;
-                    if o.dclo.at(k2).body.blocks.len() != 0 {
+                    if o.dclo.at(k2).body.blocks_len() != 0 {
                         own_ci = k2 as u64;
                     }
                     break;
@@ -5469,7 +5471,7 @@ pub(package) fn cemit_package(
                         if vix != 0xFFFFFFFFFFFFFFFFu64 && o.dvkeys[vix as usize] != 0 {
                             let zk = o.dvkeys[vix as usize];
                             let zseen = lw_cache.contains_key(&zk);
-                            if !zseen && o.dvars.at(vix as usize).body.blocks.len() != 0 {
+                            if !zseen && o.dvars.at(vix as usize).body.blocks_len() != 0 {
                                 while cfs.len() < lws.len() {
                                     cfs.push(cfl::CFlow::new_empty());
                                     cf_ok.push(false);
@@ -5491,7 +5493,7 @@ pub(package) fn cemit_package(
                             let cseen = cl_cache.contains_key(&ckey);
                             if !cseen {
                                 let lw9 = replace(o.dclo.index_mut(k2), irl::Lowerer::new(p, 0, NODE_NONE));
-                                if lw9.body.blocks.len() != 0 {
+                                if lw9.body.blocks_len() != 0 {
                                     let slot = clws.len() as u64;
                                     clws.push(lw9);
                                     cl_cache.insert(ckey, slot);
@@ -6648,6 +6650,14 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         }
         // Each body's cold regions to functions of their own, in the cold text (`outline_cold`).
         lopt::outline_cold(pkg);
+        o.lir = Some(l);
+    } else if o.lir.is_some() {
+        // Strip `O_ASSUME` markers in unoptimized (`-O0`) builds so codegen emits 0 instructions.
+        let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
+        let pkg = &mut l.deref_mut().pkg;
+        for k in 0..pkg.bodies.len() {
+            let _ = lopt::strip_assumes(&mut pkg.bodies[k]);
+        }
         o.lir = Some(l);
     }
     // Without the optimizer, each module this build emitted keeps the symbols it defines (`lhold::defs`),
@@ -7844,8 +7854,8 @@ fn cemit_simd_entries(
             dow.apply_drops(&mut lw);
             dow.inl.off = off;
             dow.lir_inlines = li;
-            for k in 0..lw.body.blocks.len() {
-                let t = lw.body.blocks.at(k).term;
+            for k in 0..lw.body.blocks_len() {
+                let t = lw.body.block(k as u32).term;
                 ok = ok && !(t.kind == irc::TM_CALL && t.callee.module == en.module);
             }
         }
@@ -8801,22 +8811,20 @@ extend DropCtx {
                 let mut conv = irc::CoreBody::compact_from(&lw.body);
                 for i in 0..conv.contracts.len() {
                     if conv.contracts[i].kind == CT_ENSURES {
-                        irc::skip_site(&mut conv, i);
+                        ir_ct::skip_site(&mut conv, i);
                     }
                 }
                 let mut cm = Vector::<irt::TailMiss>::new();
                 if irt::convert(&mut conv, &mut self.ow, &mut cm) != 0 {
-                    irc::skip_tail_ensures(&mut lw.body, &conv);
+                    ir_ct::skip_tail_ensures(&mut lw.body, &conv);
                 }
             }
             let pk = unsafe &*lw.pkg;
-            irc::skip_contracts(
-                &mut lw.body,
-                checks,
-                pk.pat_checks_run(),
-                req_ast(pk, &lw.body),
-                lay::target_for(pk.arch).ptr == 4,
-            );
+            let ra = req_ast(pk, &lw.body);
+            if ra != null && lw.body.contracts.len() != 0 {
+                note_kept_owns_disjoint(pk, &mut lw.body);
+            }
+            ir_ct::skip_contracts(&mut lw.body, checks, pk.pat_checks_run(), ra, lay::target_for(pk.arch).ptr == 4);
             let mut misses = Vector::<irt::TailMiss>::new();
             let _ = irt::convert(&mut lw.body, &mut self.ow, &mut misses);
         }
@@ -8837,6 +8845,21 @@ extend DropCtx {
                 }
             }
             self.pr.stop(prb::P_INLINE, im);
+        } else if allow_inline && !self.inl.off && self.lir_inlines {
+            let mut has_np = false;
+            for bi in 0..lw.body.blocks_len() {
+                if lw.body.block(bi as u32).term.proved == irc::CP_NO_PANIC {
+                    has_np = true;
+                    break;
+                }
+            }
+            if has_np {
+                let im = self.pr.start();
+                self.inl.only_nopanic = true;
+                inl::run(lw, &mut self.inl, &mut ist);
+                self.inl.only_nopanic = false;
+                self.pr.stop(prb::P_INLINE, im);
+            }
         }
         // Bounds-check elimination runs HERE, on the final elaborated body, so every emission
         // path (seed, instance, closure, wrapper) proves against the exact statements it emits.
@@ -8860,8 +8883,8 @@ extend DropCtx {
             // The callees the inliner looked at (spliced or not), then the calls the body keeps.
             self.deps.extend_copy(&self.inl.deps);
             self.inl.deps.truncate(0);
-            for i in 0..lw.body.blocks.len() {
-                let t = &lw.body.blocks.at(i).term;
+            for i in 0..lw.body.blocks_len() {
+                let t = &lw.body.block(i as u32).term;
                 if t.kind == irc::TM_CALL && t.callee.node != NODE_NONE {
                     self.deps.push(t.callee.module as u64 << 32 | t.callee.node as u64);
                 }
@@ -14940,11 +14963,11 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
             if b.module as usize < n && p.bc_lazy(b.module as usize) {
                 bt.touch_mod(b.module as usize);
             }
-            for l in 0..b.locals.len() {
-                bt.touch_ty(b.module, b.locals.at(l).ty, 0);
+            for l in 0..b.locals_len() {
+                bt.touch_ty(b.module, b.local(l as u32).ty, 0);
             }
-            for k in 0..b.blocks.len() {
-                let t = &b.blocks.at(k).term;
+            for k in 0..b.blocks_len() {
+                let t = &b.block(k as u32).term;
                 if t.kind == irc::TM_DROP && !bt.dropped {
                     bt.dropped = true;
                     for tm in 0..n {
@@ -14996,8 +15019,8 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
                 }
             }
             // A function a body names as a value.
-            for k in 0..b.constants.len() {
-                let c = b.constants.at(k);
+            for k in 0..b.consts_len() {
+                let c = b.constant(k as u32);
                 if c.kind != irc::CK_ITEM || c.item.node == NODE_NONE || c.item.module as usize >= n || !p.bc_lazy(
                     c.item.module as usize,
                 ) {
@@ -17580,24 +17603,47 @@ fn shared_record(p: &loader::Package, k1: u64, k2: u64) String {
     return loader::join2(&p.prove_dir, format("{:x}-{:x}", k1, k2).as_str());
 }
 
-// Whether prover fact payload `pay` is valid for body `b` (bounds/binop rvalue, proved TM_ASSERT, or proved TM_SWITCH).
-const fn fact_valid(b: &irc::CoreBody, pay: u64) bool {
-    if pay > 0xFFFFFFFFu64 {
+// Whether proof fact payload `v` names a valid rvalue, `TM_CALL` block, switch edge, float fact,
+// or body flag in `b`.
+const fn fact_valid(b: &irc::CoreBody, v: u64) bool {
+    if v > 0xFFFFFFFFu64 {
         return false;
     }
-    let p = pay as u32;
+    let p = v as u32;
+    if (p & irc::FACT_CALL_BOUNDS) != 0 {
+        let bi = (p & irc::FACT_CALL_MASK) as usize;
+        return bi < b.blocks_len() && b.block(bi as u32).term.kind == irc::TM_CALL;
+    }
     let tag = p & irc::FACT_TAG_MASK;
-    if tag == irc::FACT_RVALUE {
-        return p as usize < b.rvalues.len();
+    if tag == 0 {
+        return p as usize < b.rvalues_len();
     }
-    if tag == irc::FACT_ASSERT {
-        let bi = (p & ~irc::FACT_TAG_MASK) as usize;
-        return bi < b.blocks.len() && b.blocks.at(bi).term.kind == irc::TM_ASSERT;
+    let val = p & irc::FACT_VAL_MASK;
+    if tag == irc::FACT_SW_DEAD {
+        let bi = (val >> 8) as usize;
+        let arm = val & 0xFF;
+        if bi >= b.blocks_len() {
+            return false;
+        }
+        let tk = b.block(bi as u32).term.kind;
+        if arm == irc::FACT_ASSERT_ARM {
+            return tk == irc::TM_ASSERT;
+        }
+        return tk == irc::TM_SWITCH && (arm == irc::FACT_DFLT_ARM || arm < b.block(bi as u32).term.sw_len);
     }
-    if tag == irc::FACT_SWITCH {
-        let bi = (p >> irc::FACT_SW_BLK_SHIFT & irc::FACT_SW_BLK_MASK) as usize;
-        let arm = p & irc::FACT_SW_ARM_MASK;
-        return bi < b.blocks.len() && b.blocks.at(bi).term.kind == irc::TM_SWITCH && arm <= b.blocks.at(bi).term.sw_len;
+    if tag == irc::FACT_ARITH_NUW || tag == irc::FACT_ARITH_NSW || tag == irc::FACT_DIV_EXACT {
+        return val as usize < b.rvalues_len();
+    }
+    if tag == irc::FACT_BODY_FLAGS {
+        return val <= irc::BF_TOTAL as u32;
+    }
+    if tag == irc::FACT_FLOAT_LOCAL {
+        let idx = (val & 0x00FFFFFF) as usize;
+        return idx < b.locals_len();
+    }
+    if tag == irc::FACT_FLOAT_RV {
+        let idx = (val & 0x00FFFFFF) as usize;
+        return idx < b.rvalues_len();
     }
     return false;
 }
@@ -17665,17 +17711,161 @@ const fn parse_hex64(s: str) Option<u64> {
 // Skip the contract checks of every kept body the build does not run (`irc::skip_contracts`), before
 // the inliner copies a callee or the evaluator runs one.
 pub(package) fn skip_kept_contracts(p: &loader::Package, keep: &mut irl::Keep, keep_pats: bool) {
+    let ptr32 = lay::target_for(p.arch).ptr == 4;
+    let mut inv_cache = Map::<usize, Vector<irc::FieldFact>>::new();
     for k in 0..keep.kept.len() {
+        let req = req_ast(p, &keep.kept.at(k).body);
         if keep.kept.at(k).body.contracts.len() != 0 {
-            let req = req_ast(p, &keep.kept.at(k).body);
+            if req != null {
+                note_kept_owns_disjoint(p, &mut keep.kept.index_mut(k).body);
+            }
             let keep_checks = p.contract_checks_run(keep.kept.at(k).body.module);
-            irc::skip_contracts(
-                &mut keep.kept.index_mut(k).body,
-                keep_checks,
-                keep_pats,
-                req,
-                lay::target_for(p.arch).ptr == 4,
-            );
+            ir_ct::skip_contracts(&mut keep.kept.index_mut(k).body, keep_checks, keep_pats, req, ptr32);
+        }
+        // Extract pure field facts from parameter struct invariants when proofs ran.
+        if req != null {
+            extract_kept_struct_invs(p, keep, k, &mut inv_cache);
+        }
+    }
+}
+
+// Mark raw-pointer parameters claimed by distinct `owns(p, ...)` calls in proved `requires` sites
+// as non-aliasing (`CoreBody.noalias_params`, Item 4), and mark pure 1-arg `const fn` length/cap
+// getters (`len`/`cap`/`is_empty`) in proved contract sites so `skip_contracts` can lower them to
+// zero-cost `O_ASSUME` facts (`dst.len() % k == 0`, `dst.len() >= N`, etc.).
+fn note_kept_owns_disjoint(p: &loader::Package, b: &mut irc::CoreBody) {
+    let mut bits = Vector::<u64>::new();
+    let mut owned_mask: u64 = 0;
+    let mut count: u32 = 0;
+    for i in 0..b.contracts.len() {
+        let ck = b.contracts[i].kind;
+        if ck != ast::CT_REQUIRES && ck != ast::CT_INVARIANT && ck != ast::CT_ASSERT {
+            continue;
+        }
+        bits.truncate(0);
+        bits.resize_default((b.blocks_len() + 63) / 64);
+        irc::site_mark(b, b.contracts[i], &mut bits);
+        for bi in 0..b.blocks_len() as u32 {
+            if !irc::in_blocks(&bits, bi) {
+                continue;
+            }
+            let tm = b.block(bi).term;
+            if tm.kind != irc::TM_CALL || tm.callee.node == NODE_NONE || tm.args_len < 1 {
+                continue;
+            }
+            let cm = tm.callee.module as usize;
+            if cm >= p.modules.len() || !p.modules.at(cm).has_ast {
+                continue;
+            }
+            let ca = unsafe &*p.module_ast_const(tm.callee.module);
+            let nd = ca.at_const(tm.callee.node);
+            if nd.kind != NodeKind::NODE_FUNCTION {
+                continue;
+            }
+            let nm_sp = ca.at_const(ca.ext_name(tm.callee.node)).span;
+            let src = p.modules.at(cm).source.as_str();
+            if nm_sp.end as usize > src.len() {
+                continue;
+            }
+            let nm = src.slice(nm_sp.start as usize, nm_sp.end as usize);
+            if ck == ast::CT_REQUIRES && nm == "owns" {
+                let a0 = b.oper_arg(tm.args_start as usize);
+                let o = b.operand(a0);
+                if o.kind == irc::OP_COPY || o.kind == irc::OP_MOVE {
+                    let pl = b.place(o.data);
+                    if pl.proj_len == 0 && pl.base >= b.returns && pl.base < b.returns + b.args {
+                        let pi = pl.base - b.returns;
+                        if pi < 64 && (owned_mask >> pi as u64 & 1) == 0 {
+                            owned_mask |= 1u64 << pi as u64;
+                            count += 1;
+                        }
+                    }
+                }
+            } else if tm.proved == irc::CP_NONE && tm.args_len == 1 && tm.dests_len == 1 && (nm == "len" || nm == "cap" || nm == "is_empty") {
+                let fd = ca.ext(tm.callee.node).function;
+                if fd.is_const() && !fd.is_extern() && !fd.is_ghost() {
+                    b.set_term_proved(bi, irc::CP_ASSUME);
+                }
+            }
+        }
+    }
+    if count >= 2 {
+        b.noalias_params |= owned_mask;
+    }
+}
+
+// Extract pure field facts from any struct parameter's `invariant` method into `keep.kept[k].body.field_facts`,
+// caching the extracted facts per invariant body index in `inv_cache`.
+fn extract_kept_struct_invs(
+    p: &loader::Package,
+    keep: &mut irl::Keep,
+    k: usize,
+    inv_cache: &mut Map<usize, Vector<irc::FieldFact>>,
+) {
+    let mut pairs = Vector::<u64>::new();
+    {
+        let b = &keep.kept.at(k).body;
+        if !p.modules.at(b.module as usize).has_ast {
+            return;
+        }
+        let a = unsafe &*p.module_ast_const(b.module);
+        for l in b.returns..b.returns + b.args {
+            let mut ty = b.local(l).ty;
+            if ty == TYPE_NONE {
+                continue;
+            }
+            let y0 = *a.type_at(ty);
+            if y0.kind == TypeKind::TYPE_REFERENCE {
+                ty = y0.as_data.elem;
+            }
+            let y = *a.type_at(ty);
+            if y.kind != TypeKind::TYPE_STRUCT {
+                continue;
+            }
+            let dm = b.module;
+            let dn = y.as_data.decl;
+            if dn == NODE_NONE || !p.modules.at(dm as usize).has_ast {
+                continue;
+            }
+            let da = unsafe &*p.module_ast_const(dm);
+            let (cs, ce) = da.contracts_of(dn);
+            if cs == ce {
+                continue;
+            }
+            let binder = da.contracts.at(cs as usize).binder;
+            if binder == NODE_NONE || dm == b.owner.module && binder == b.owner.node {
+                continue;
+            }
+            if let Some(ik) = keep.ix.get(&skey_mix(0, dm as u64 << 32 | binder as u64)) {
+                let iku = (*ik) as usize;
+                if iku != k && iku < keep.kept.len() {
+                    pairs.push(l as u64 << 32 | iku as u64);
+                }
+            }
+        }
+    }
+    for j in 0..pairs.len() {
+        let l = (pairs[j] >> 32) as u32;
+        let iku = (pairs[j] & 0xFFFFFFFFu64) as usize;
+        if inv_cache.get(&iku).is_none() {
+            let mut facts = Vector::<irc::FieldFact>::new();
+            let ib = &keep.kept.at(iku).body;
+            if p.modules.at(ib.module as usize).has_ast {
+                let ia = unsafe &*p.module_ast_const(ib.module);
+                ir_ct::extract_struct_inv(&mut facts, ib, ia);
+            }
+            inv_cache.insert(iku, facts);
+        }
+        if let Some(facts) = inv_cache.get(&iku) {
+            let dst = &mut keep.kept.index_mut(k).body.field_facts;
+            for fi in 0..facts.len() {
+                if dst.len() >= 16 {
+                    break;
+                }
+                let mut f = *facts.at(fi);
+                f.param = l;
+                dst.push(f);
+            }
         }
     }
 }
@@ -18635,46 +18825,186 @@ pub(package) fn run_package(
             let s = p.prove_fd.get(&key).map(|x: &u64| *x).unwrap_or(0);
             p.prove_fd.insert(key, s.wrapping_add(h));
         }
-        // Apply every prover-verified fact (bounds checks, div/shift/arith safety, runtime asserts,
-        // and dead switch branches) before the inliner, instances, and emitters copy the body.
+        // Apply all proved facts across Channels 1-3 onto kept CoreBodies before inlining/emission.
+        // Group dead switch edges per `(kept_idx, block_idx)` so multi-edge folds run once cleanly.
         let (mut n_chk, mut n_bin, mut n_asrt, mut n_sw) = (0u32, 0u32, 0u32, 0u32);
+        let mut sw_dead = Map::<u64, Vector<u32>>::new();
         for j in 0..facts.len() {
             let f = facts[j];
             let ki = (f >> 32) as usize;
-            let pay = (f & 0xFFFFFFFFu64) as u32;
-            let tag = pay & irc::FACT_TAG_MASK;
+            let payload = (f & 0xFFFFFFFFu64) as u32;
             let body = &mut irkeep.kept.index_mut(ki).body;
-            if tag == irc::FACT_RVALUE {
-                let rv = (&mut body.rvalues).index_mut(pay as usize);
+            if (payload & irc::FACT_CALL_BOUNDS) != 0 {
+                let bi = payload & irc::FACT_CALL_MASK;
+                let tm = body.block(bi).term;
+                if tm.kind == irc::TM_CALL {
+                    let kind = if (payload & irc::FACT_CALL_NOPANIC) == irc::FACT_CALL_NOPANIC {
+                        irc::CP_NO_PANIC
+                    } else {
+                        irc::CP_BOUNDS
+                    };
+                    // `CP_BOUNDS` takes precedence over `CP_NO_PANIC`.
+                    if tm.proved != irc::CP_BOUNDS {
+                        body.set_term_proved(bi, kind);
+                    }
+                }
+                continue;
+            }
+            let tag = payload & irc::FACT_TAG_MASK;
+            let val = payload & irc::FACT_VAL_MASK;
+            if tag == 0 {
+                let rv = body.rvalue(payload);
                 if rv.kind == irc::RV_INTRINSIC && irc::is_check(rv.c) {
-                    rv.c = irc::proven_twin(rv.c);
-                    rv.item.module = irc::CHECK_PROVER;
+                    body.set_rv_check_proved(payload, irc::proven_twin(rv.c), irc::CHECK_PROVER);
                     n_chk += 1;
                 } else if rv.kind == irc::RV_BINARY {
-                    rv.item.module = irc::CHECK_PROVER;
+                    body.set_rv_check_proved(payload, rv.c, irc::CHECK_PROVER);
                     n_bin += 1;
                 }
-            } else if tag == irc::FACT_ASSERT {
-                let bi = (pay & ~irc::FACT_TAG_MASK) as usize;
-                let tm = &mut body.blocks.index_mut(bi).term;
-                if tm.kind == irc::TM_ASSERT {
-                    let tgt = tm.t0;
-                    let sp = tm.span;
-                    *tm = irc::goto_term(tgt, sp);
-                    n_asrt += 1;
-                }
-            } else if tag == irc::FACT_SWITCH {
-                let bi = (pay >> irc::FACT_SW_BLK_SHIFT & irc::FACT_SW_BLK_MASK) as usize;
-                let arm = pay & irc::FACT_SW_ARM_MASK;
-                let tm0 = body.blocks.at(bi).term;
-                if tm0.kind == irc::TM_SWITCH && arm <= tm0.sw_len {
-                    let tgt = if arm == tm0.sw_len {
-                        tm0.t0
+            } else if tag == irc::FACT_SW_DEAD {
+                let bi = val >> 8;
+                let arm = val & 0xFF;
+                if arm == irc::FACT_ASSERT_ARM {
+                    let tm = body.block(bi).term;
+                    if tm.kind == irc::TM_ASSERT {
+                        body.set_term_proved(bi, irc::CP_ASSUME);
+                        n_asrt += 1;
+                    }
+                } else {
+                    let skey = ki as u64 << 32 | bi as u64;
+                    if let Some(v) = sw_dead.get_mut(&skey) {
+                        v.push(arm);
                     } else {
-                        (body.switch_pool[(tm0.sw_start + arm) as usize] & 0xFFFFFFFFu64) as u32
-                    };
-                    body.blocks.index_mut(bi).term = irc::goto_term(tgt, tm0.span);
-                    n_sw += 1;
+                        let mut v = Vector::<u32>::new();
+                        v.push(arm);
+                        sw_dead.insert(skey, v);
+                    }
+                }
+            } else if tag == irc::FACT_ARITH_NUW {
+                body.set_rv_pflag(val, irc::RVF_NUW);
+            } else if tag == irc::FACT_ARITH_NSW {
+                body.set_rv_pflag(val, irc::RVF_NSW);
+            } else if tag == irc::FACT_DIV_EXACT {
+                body.set_rv_pflag(val, irc::RVF_EXACT);
+            } else if tag == irc::FACT_BODY_FLAGS {
+                body.body_flags |= val as u8;
+            } else if tag == irc::FACT_FLOAT_LOCAL {
+                let ff = val >> 24 & 0xF;
+                let loc = val & 0x00FFFFFF;
+                if loc == 0 && body.returns == 1 {
+                    if (ff & irc::FF_NONNAN) != 0 {
+                        body.ret_flags |= irc::CRET_F_NONNAN;
+                    }
+                    if (ff & irc::FF_FINITE) != 0 {
+                        body.ret_flags |= irc::CRET_F_FINITE;
+                    }
+                    if (ff & irc::FF_NONNEG) != 0 {
+                        body.ret_flags |= irc::CRET_F_NONNEG;
+                    }
+                    if (ff & irc::FF_NONEG0) != 0 {
+                        body.ret_flags |= irc::CRET_F_NONEG0;
+                    }
+                } else {
+                    let mut found = false;
+                    for q in 0..body.float_params.len() {
+                        if (body.float_params[q] & 0x00FFFFFF) == loc {
+                            body.float_params[q] |= ff << 24;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        body.float_params.push(ff << 24 | loc);
+                    }
+                }
+            } else if tag == irc::FACT_FLOAT_RV {
+                let ff = val >> 24 & 0xF;
+                let rid = (val & 0x00FFFFFF) as usize;
+                let mut pf: u8 = 0;
+                if (ff & irc::FF_NONNAN) != 0 {
+                    pf |= irc::RVF_F_NONNAN;
+                }
+                if (ff & irc::FF_FINITE) != 0 {
+                    pf |= irc::RVF_F_FINITE;
+                }
+                if (ff & irc::FF_NONNEG) != 0 {
+                    pf |= irc::RVF_F_NONNEG;
+                }
+                if (ff & irc::FF_NONEG0) != 0 {
+                    pf |= irc::RVF_F_NONEG0;
+                }
+                body.set_rv_pflag(rid as u32, pf);
+            }
+        }
+        // Apply grouped dead switch edges deterministically (sorted keys).
+        let mut sw_keys = Vector::<u64>::with_capacity(sw_dead.len());
+        for (k, _v) in sw_dead.iter() {
+            sw_keys.push(*k);
+        }
+        sw_keys.sort();
+        for q in 0..sw_keys.len() {
+            let skey = sw_keys[q];
+            let ki = (skey >> 32) as usize;
+            let bi = (skey & 0xFFFFFFFFu64) as usize;
+            let arms = sw_dead.get(&skey).unwrap();
+            let body = &mut irkeep.kept.index_mut(ki).body;
+            let tm = body.block(bi as u32).term;
+            if tm.kind != irc::TM_SWITCH {
+                continue;
+            }
+            let mut dflt_dead = false;
+            let mut live_tgt = irc::IR_NONE;
+            let mut nlive: u32 = 0;
+            for ai in 0..tm.sw_len {
+                let mut dead = false;
+                for aj in 0..arms.len() {
+                    if arms[aj] == ai {
+                        dead = true;
+                        break;
+                    }
+                }
+                if !dead {
+                    nlive += 1;
+                    live_tgt = (body.switch_pair((tm.sw_start + ai) as usize) & 0xFFFFFFFFu64) as u32;
+                }
+            }
+            for aj in 0..arms.len() {
+                if arms[aj] == irc::FACT_DFLT_ARM {
+                    dflt_dead = true;
+                    break;
+                }
+            }
+            if !dflt_dead {
+                nlive += 1;
+                live_tgt = tm.t0;
+            }
+            if nlive == 1 && live_tgt != irc::IR_NONE {
+                // Sole live edge: fold `TM_SWITCH` directly to `TM_GOTO`.
+                let mut nt = irc::term0(irc::TM_GOTO, tm.span);
+                nt.t0 = live_tgt;
+                body.set_term(bi as u32, nt);
+                n_sw += 1;
+            } else if nlive > 1 {
+                // Multi-way switch with some dead edges: redirect dead arms to a fresh `TM_UNREACHABLE` block
+                // and stamp `CP_SW_COVERED` when the default edge is dead.
+                let mut unreach = irc::IR_NONE;
+                if dflt_dead || arms.len() != 0 {
+                    unreach = body.push_empty_block(irc::term0(irc::TM_UNREACHABLE, tm.span));
+                }
+                if unreach != irc::IR_NONE {
+                    for aj in 0..arms.len() {
+                        let arm = arms[aj];
+                        if arm == irc::FACT_DFLT_ARM {
+                            let mut bt = body.block(bi as u32).term;
+                            bt.t0 = unreach;
+                            bt.proved = irc::CP_SW_COVERED;
+                            body.set_term(bi as u32, bt);
+                            n_sw += 1;
+                        } else if arm < tm.sw_len {
+                            body.set_switch_target((tm.sw_start + arm) as usize, unreach);
+                            n_sw += 1;
+                        }
+                    }
                 }
             }
         }

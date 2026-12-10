@@ -337,21 +337,28 @@ pub(package) const RV_SIMD: u8 = 14;
 /// The live edge of switch block `x` of `b` when it switches on a literal: the index of the case it
 /// takes (`sw_len` for the default edge), IR_NONE otherwise. Every pass that walks the control flow
 /// skips the dead edges.
-pub(package) const fn const_switch_edge(b: &CoreBody, x: u32) u32 {
-    let t = b.blocks.at(x as usize).term;
+pub(package) const fn const_switch_edge(b: &CoreBody, x: u32) u32
+    panics if x as int >= b.blocks_n()
+{
+    let t = b.block(x).term;
     if t.kind != TM_SWITCH {
         return IR_NONE;
     }
-    let op = *b.operands.at(t.a as usize);
+    let op = b.operand(t.a);
     if op.kind != OP_CONST {
         return IR_NONE;
     }
-    let c = *b.constants.at(op.data as usize);
+    let c = b.constant(op.data);
     if c.kind != CK_INT && c.kind != CK_BOOL {
         return IR_NONE;
     }
+    let nsw = b.switch_pool_len();
+    if t.sw_len == 0 {
+        return 0;
+    }
+    assert t.sw_start as int + t.sw_len as int <= nsw as int by {};
     for k in 0..t.sw_len {
-        if (b.switch_pool[(t.sw_start + k) as usize] >> 32) as u32 == c.val as u32 {
+        if (b.switch_pair(t.sw_start as usize + k as usize) >> 32) as u32 == c.val as u32 {
             return k;
         }
     }
@@ -922,6 +929,101 @@ pub(package) const fn type_payload(c: u8) bool {
 /// instances and emission copy the body: BCE's re-verification (`SC_CORE_IR`) cannot re-prove it.
 pub(package) const CHECK_PROVER: ModuleId = 0xFFFF;
 
+/// Call-site proof facts stamped onto `Terminator.proved` by the prover (`driver/emit.spc`).
+pub(package) const CP_NONE: u8 = 0;
+/// Prover proved this std container index/range/slice/byte_at/set call is in bounds on every path:
+/// LIR lowering and C emission lower it directly to unchecked access (zero bounds-check branch).
+pub(package) const CP_BOUNDS: u8 = 1;
+/// Prover proved this contracted call's `requires` and `!panics if` hold unconditionally on every
+/// path: inlining may treat its panic edges and internal bounds checks as unreachable/proven.
+pub(package) const CP_NO_PANIC: u8 = 2;
+/// Prover proved this `TM_SWITCH`'s default arm is unreachable: LIR lowering emits a pure
+/// `O_UNREACHABLE` default block so `switches.spc` / codegen omit range checks.
+pub(package) const CP_SW_COVERED: u8 = 3;
+/// Proved pure boolean assertion/contract/invariant kept for LIR `O_ASSUME` emission (no runtime
+/// panic check; C emission and CTFE treat it as a no-op jump).
+pub(package) const CP_ASSUME: u8 = 4;
+
+/// High-bit tags in the lower 32 bits of a prover fact (`kept << 32 | payload`): bit 31 clear is an
+/// rvalue index (when bits 30..28 are 0) or one of the tagged channels below; bit 31 set is a
+/// `TM_CALL` block index (`payload & FACT_CALL_MASK`), bit 30 distinguishing `CP_NO_PANIC` from
+/// `CP_BOUNDS`.
+pub(package) const FACT_CALL_BOUNDS: u32 = 0x80000000;
+pub(package) const FACT_CALL_NOPANIC: u32 = 0xC0000000;
+pub(package) const FACT_CALL_MASK: u32 = 0x3FFFFFFF;
+pub(package) const FACT_TAG_MASK: u32 = 0xF0000000;
+pub(package) const FACT_VAL_MASK: u32 = 0x0FFFFFFF;
+/// Dead switch edge (`blk << 8 | arm`, `arm == FACT_DFLT_ARM` for default `t0`, `FACT_ASSERT_ARM`
+/// for a proved runtime `TM_ASSERT`).
+pub(package) const FACT_SW_DEAD: u32 = 0x10000000;
+pub(package) const FACT_ASSERT_ARM: u32 = 0xFE;
+pub(package) const FACT_DFLT_ARM: u32 = 0xFF;
+/// Proved non-wrapping unsigned arithmetic (`RV_BINARY`/`RV_UNARY` rvalue index).
+pub(package) const FACT_ARITH_NUW: u32 = 0x20000000;
+/// Proved non-wrapping signed arithmetic (`RV_BINARY`/`RV_UNARY` rvalue index).
+pub(package) const FACT_ARITH_NSW: u32 = 0x30000000;
+/// Proved exact division (`a % b == 0`, `RV_BINARY` rvalue index).
+pub(package) const FACT_DIV_EXACT: u32 = 0x40000000;
+/// Body-level proved flags (`BF_*` in low bits).
+pub(package) const FACT_BODY_FLAGS: u32 = 0x50000000;
+pub(package) const BF_TOTAL: u8 = 1; // proved panic-free and finite-terminating
+/// Proved IEEE-754 float facts on a parameter local (`(ff << 24) | local`) or rvalue (`(ff << 24) | rv`).
+pub(package) const FACT_FLOAT_LOCAL: u32 = 0x60000000;
+pub(package) const FACT_FLOAT_RV: u32 = 0x70000000;
+pub(package) const FF_NONNAN: u32 = 1;
+pub(package) const FF_FINITE: u32 = 2;
+pub(package) const FF_NONNEG: u32 = 4;
+pub(package) const FF_NONEG0: u32 = 8;
+
+/// Prover-discharged flags on `Rvalue.pflags`.
+pub(package) const RVF_NUW: u8 = 1;
+pub(package) const RVF_NSW: u8 = 2;
+pub(package) const RVF_EXACT: u8 = 4;
+pub(package) const RVF_F_NONNAN: u8 = 8;
+pub(package) const RVF_F_FINITE: u8 = 16;
+pub(package) const RVF_F_NONNEG: u8 = 32;
+pub(package) const RVF_F_NONEG0: u8 = 64;
+
+/// Core-IR return-summary seed flags (`CoreBody.ret_flags`, matching `lir::ir::RET_*`).
+pub(package) const CRET_NONNULL: u16 = 1;
+pub(package) const CRET_BOOL: u16 = 2;
+pub(package) const CRET_RANGE: u16 = 4;
+pub(package) const CRET_F_NONNAN: u16 = 32;
+pub(package) const CRET_F_FINITE: u16 = 64;
+pub(package) const CRET_F_NONNEG: u16 = 128;
+pub(package) const CRET_F_NONEG0: u16 = 256;
+
+/// Struct invariant field fact kinds (`FieldFact.kind`).
+pub(package) const FFK_FIELD_CMP_FIELD: u8 = 1; // param.f1 <op> param.f2
+pub(package) const FFK_FIELD_CMP_CONST: u8 = 2; // param.f1 <op> val
+pub(package) const FFK_FIELD_REM_ZERO: u8 = 3; // param.f1 % val == 0
+pub(package) const FFK_FIELD_NONNULL: u8 = 4; // param.f1 != null
+
+/// A pure relational/range/nonnull/divisibility fact extracted from a parameter's proved struct
+/// `invariant` method for LIR `O_ASSUME` emission at function entry.
+@derive(Copy)
+pub(package) struct FieldFact {
+    pub(package) param: u32, // CoreBody parameter local index
+    pub(package) f1: u32, // first struct field index
+    pub(package) f2: u32, // second struct field index (FFK_FIELD_CMP_FIELD)
+    pub(package) op: u8, // tt::TokenType comparison operator
+    pub(package) kind: u8, // FFK_*
+    pub(package) val: u64, // constant (FFK_FIELD_CMP_CONST / FFK_FIELD_REM_ZERO)
+}
+
+/// Proved std container bounds-checked call shapes (`ir::inline::std_bounds_kind`), shared by
+/// `ir/inline.spc`, `lir/lower.spc`, and `emit/cemit.spc`.
+pub(package) const SBK_NONE: u8 = 0;
+pub(package) const SBK_ELEM_PTR: u8 = 1; // Vector::{index,index_mut,at}, Slice/SliceMut::{index,at,get,index_mut}, str::index
+pub(package) const SBK_ARR_ELEM_PTR: u8 = 2; // Array::{index,index_mut,at}
+pub(package) const SBK_STR_BYTE_AT: u8 = 3; // str::byte_at
+pub(package) const SBK_STR_SLICE: u8 = 4; // str::slice
+pub(package) const SBK_RANGE_SLICE: u8 = 5; // Vector/Slice/SliceMut/str::index_range[_mut]
+pub(package) const SBK_ARR_RANGE_SLICE: u8 = 6; // Array::index_range[_mut]
+pub(package) const SBK_ELEM_SET: u8 = 7; // Vector::set
+pub(package) const SBK_SLICE_SET: u8 = 8; // SliceMut::set (self by value)
+pub(package) const SBK_ARR_SET: u8 = 9; // Array::set
+
 /// The PROVEN twin of check intrinsic `c` (`c` itself for a proven one).
 pub(package) const fn proven_twin(c: u8) u8 {
     return if c == IN_BOUNDS {
@@ -959,6 +1061,7 @@ pub(package) struct Rvalue {
     pub(package) item: DefId, // selected method/decl when the kind carries one
     pub(package) kind: u8,
     pub(package) c: u8,
+    pub(package) pflags: u8, // RVF_* prover-discharged arithmetic/float flags (uses trailing pad)
 }
 
 /// Whether rvalue `r` is a comparison of a type parameter's values (an RV_BINARY whose item the lowering
@@ -969,7 +1072,15 @@ pub(package) const fn generic_cmp(r: &Rvalue) bool {
 
 /// An Rvalue that selects no item.
 pub(package) const fn rv(kind: u8, a: u32, b: u32, c: u8, target: TypeId) Rvalue {
-    return Rvalue { a: a, b: b, target: target, item: DefId { module: 0, node: NODE_NONE }, kind: kind, c: c };
+    return Rvalue {
+        a: a,
+        b: b,
+        target: target,
+        item: DefId { module: 0, node: NODE_NONE },
+        kind: kind,
+        c: c,
+        pflags: 0,
+    };
 }
 
 /// Statement kinds.
@@ -1118,11 +1229,14 @@ pub(package) struct Terminator {
     pub(package) kind: u8,
     pub(package) is_variadic: bool,
     pub(package) intr: u8, // TM_CALL: a CI_* verified intrinsic kind, CI_NONE otherwise
+    pub(package) proved: u8, // TM_CALL: a CP_* prover fact stamped before inlining/emission
 }
-static_assert(sizeof(Terminator) == 68, "Terminator stays 68 bytes: intr sits in the tail padding");
+static_assert(sizeof(Terminator) == 68, "Terminator stays 68 bytes: intr and proved sit in the tail padding");
 
 /// A terminator of `kind` with no operands and no successor.
-pub(package) const fn term0(kind: u8, sp: tok::Span) Terminator {
+pub(package) const fn term0(kind: u8, sp: tok::Span) Terminator
+    ensures |r| r.kind == kind
+{
     return Terminator {
         kind: kind,
         a: IR_NONE,
@@ -1140,6 +1254,7 @@ pub(package) const fn term0(kind: u8, sp: tok::Span) Terminator {
         targs_len: 0,
         is_variadic: false,
         intr: CI_NONE,
+        proved: CP_NONE,
         span: sp,
     };
 }
@@ -1221,658 +1336,25 @@ pub(package) const FREL_R_FIELD: u64 = 1u64 << 37;
 pub(package) const FREL_R_SHIFT: u64 = 13;
 pub(package) const FREL_ID_MASK: u64 = 0xFFFFFF;
 /// Tag bits in the low 32 bits of a prover fact (`kept_idx << 32 | payload`).
-pub(package) const FACT_TAG_MASK: u32 = 0xC0000000;
-pub(package) const FACT_RVALUE: u32 = 0x00000000; // low 30 bits = rvalue index
-pub(package) const FACT_ASSERT: u32 = 0x40000000; // low 30 bits = block index of proved TM_ASSERT
-pub(package) const FACT_SWITCH: u32 = 0x80000000; // bits 29..10 = block index, bits 9..0 = arm index (sw_len = default t0)
-pub(package) const FACT_SW_BLK_MASK: u32 = 0x000FFFFF;
-pub(package) const FACT_SW_ARM_MASK: u32 = 0x000003FF;
-pub(package) const FACT_SW_BLK_SHIFT: u32 = 10;
-
-/// Skip each contract check of `b` the build does not run: every one, or with `keep_checks` only the
-/// `decreases` measures and the ghost code (`assert .. by`, lemma calls), which have no run-time
-/// check. A conversion into a pattern type (`CT_PATTERN`) runs with `keep_pats`: the build did not
-/// prove it, or runs the contract checks. A skipped chain's blocks become empty `unreachable` ones, so
-/// no later pass reads the check (the inliner's vet rejects an assertion).
-/// `req`, the body's module syntax when every call of the body's function is proved (the build
-/// proves, and C calls no `@export`), else null: a skipped `requires` then holds at the entry, and its
-/// range of a parameter is noted (`entry_ranges`; usize 32-bit under `ptr32`).
-pub(package) fn skip_contracts(b: &mut CoreBody, keep_checks: bool, keep_pats: bool, req: *const Ast, ptr32: bool) {
-    for i in 0..b.contracts.len() {
-        let k = b.contracts[i].kind;
-        if k == CT_PATTERN && !keep_pats || k != CT_PATTERN && (!keep_checks || k == CT_DECREASES || k == CT_PANICS || is_ghost_site(
-            k,
-        )) {
-            if k == CT_REQUIRES && req != null {
-                note_requires(b, i, unsafe &*req, ptr32);
-            } else if k == CT_ENSURES && req != null && b.returns == 1 {
-                note_ensures(b, i, unsafe &*req, ptr32);
-            }
-            skip_site(b, i);
-        }
-    }
-}
-
-// Whether block `blk` reaches `target` when `cl == false` solely through gotos and `&&` false-edges
-// (`TM_SWITCH` on `cl` taking default `t0`) without overwriting `cl`.
-const fn reaches_check_false(b: &CoreBody, blk: BlockId, target: BlockId, cl: u32) bool {
-    let mut cur = blk;
-    for _ in 0..16 {
-        if cur == target {
-            return true;
-        }
-        let bk = b.blocks[cur as usize];
-        for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
-            let st = b.statements[j as usize];
-            if st.kind == ST_ASSIGN && b.places[st.place as usize].base == cl {
-                return false;
-            }
-        }
-        let tm = bk.term;
-        if tm.kind == TM_GOTO || tm.kind == TM_DROP {
-            cur = tm.t0;
-            continue;
-        }
-        if tm.kind == TM_SWITCH && tm.sw_len == 1 {
-            let so = b.operands[tm.a as usize];
-            let on_cl = (so.kind == OP_COPY || so.kind == OP_MOVE) && b.places[so.data as usize].proj_len == 0 && b.places[so.data as usize].base == cl;
-            if on_cl && (b.switch_pool[tm.sw_start as usize] >> 32) as u32 == 1 {
-                cur = tm.t0;
-                continue;
-            }
-        }
-        return false;
-    }
-    return false;
-}
-
-// Find the `RV_BINARY` assigned to local `cl` in block `blk` (directly or via one `RV_USE` temp).
-fn note_block_compare(b: &mut CoreBody, blk: BlockId, cl: u32, a: &Ast, ptr32: bool, for_ret: bool) {
-    let bk = b.blocks[blk as usize];
-    let mut src = u32::MAX;
-    for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
-        let st = b.statements[j as usize];
-        if st.kind != ST_ASSIGN || b.places[st.place as usize].base != cl || b.places[st.place as usize].proj_len != 0 {
-            continue;
-        }
-        let rv = b.rvalues[st.rvalue as usize];
-        if rv.kind == RV_BINARY {
-            note_compare(b, blk, rv.a, rv.b, rv.c, a, ptr32, for_ret);
-            return;
-        }
-        if rv.kind == RV_USE {
-            let op = b.operands[rv.a as usize];
-            if (op.kind == OP_COPY || op.kind == OP_MOVE) && b.places[op.data as usize].proj_len == 0 {
-                src = b.places[op.data as usize].base;
-            }
-        }
-    }
-    if src == u32::MAX {
-        return;
-    }
-    for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
-        let st = b.statements[j as usize];
-        if st.kind != ST_ASSIGN || b.places[st.place as usize].base != src || b.places[st.place as usize].proj_len != 0 {
-            continue;
-        }
-        let rv = b.rvalues[st.rvalue as usize];
-        if rv.kind == RV_BINARY {
-            note_compare(b, blk, rv.a, rv.b, rv.c, a, ptr32, for_ret);
-            return;
-        }
-    }
-}
-
-// Walk `&&` conjunct blocks starting at `cur` up to `stop` (`s.check`), extracting each comparison on
-// `cl` that must hold for the contract assertion to pass.
-fn note_and_chain(
-    b: &mut CoreBody,
-    bits: &Vector<u64>,
-    cur: BlockId,
-    stop: BlockId,
-    cl: u32,
-    a: &Ast,
-    ptr32: bool,
-    for_ret: bool,
-    depth: u32,
-) {
-    if depth == 0 || !in_blocks(bits, cur) {
-        return;
-    }
-    let tm = b.blocks[cur as usize].term;
-    if tm.kind == TM_SWITCH && tm.sw_len == 1 {
-        let so = b.operands[tm.a as usize];
-        let on_cl = (so.kind == OP_COPY || so.kind == OP_MOVE) && b.places[so.data as usize].proj_len == 0 && b.places[so.data as usize].base == cl;
-        let entry = b.switch_pool[tm.sw_start as usize];
-        let val = (entry >> 32) as u32;
-        let rhs = entry as u32;
-        if on_cl && val == 1 && reaches_check_false(b, tm.t0, stop, cl) {
-            note_block_compare(b, cur, cl, a, ptr32, for_ret);
-            note_and_chain(b, bits, rhs, tm.t0, cl, a, ptr32, for_ret, depth - 1);
-            if tm.t0 != stop {
-                note_and_chain(b, bits, tm.t0, stop, cl, a, ptr32, for_ret, depth - 1);
-            }
-        }
-        return;
-    }
-    if cur == stop || tm.kind == TM_GOTO && reaches_check_false(b, tm.t0, stop, cl) {
-        note_block_compare(b, cur, cl, a, ptr32, for_ret);
-        return;
-    }
-    if (tm.kind == TM_GOTO || tm.kind == TM_CALL || tm.kind == TM_DROP) && tm.t0 != cur {
-        note_and_chain(b, bits, tm.t0, stop, cl, a, ptr32, for_ret, depth - 1);
-    }
-}
-
-/// The range and pairwise parameter relations that `requires` site `i` of `b` states (`entry_ranges`, `entry_rels`).
-fn note_requires(b: &mut CoreBody, i: usize, a: &Ast, ptr32: bool) {
-    let s = b.contracts[i];
-    let t = b.blocks[s.check as usize].term;
-    if t.kind != TM_ASSERT {
-        return;
-    }
-    let co = b.operands[t.a as usize];
-    if co.kind != OP_COPY && co.kind != OP_MOVE {
-        return;
-    }
-    let cl = b.places[co.data as usize].base;
-    let mut bits = Vector::<u64>::new();
-    bits.resize_default((b.blocks.len() + 63) / 64);
-    site_mark(b, s, &mut bits);
-    note_and_chain(b, &bits, s.chain, s.check, cl, a, ptr32, false, 16);
-}
-
-/// The return-value integer range that `ensures` site `i` of `b` states (`entry_ranges` under `RET_RANGE_LOCAL`).
-fn note_ensures(b: &mut CoreBody, i: usize, a: &Ast, ptr32: bool) {
-    let s = b.contracts[i];
-    let t = b.blocks[s.check as usize].term;
-    if t.kind != TM_ASSERT {
-        return;
-    }
-    let co = b.operands[t.a as usize];
-    if co.kind != OP_COPY && co.kind != OP_MOVE {
-        return;
-    }
-    let cl = b.places[co.data as usize].base;
-    let mut bits = Vector::<u64>::new();
-    bits.resize_default((b.blocks.len() + 63) / 64);
-    site_mark(b, s, &mut bits);
-    note_and_chain(b, &bits, s.chain, s.check, cl, a, ptr32, true, 16);
-}
-
-// Whether type `ty` is an infinite-precision specification integer (`int` or `nat`).
-const fn is_math_int(a: &Ast, ty: TypeId) bool {
-    let t = *a.type_at(ty);
-    if t.kind != TypeKind::TYPE_BUILTIN {
-        return false;
-    }
-    let bt = unsafe t.as_data.builtin;
-    return bt == BuiltinType::BT_INT || bt == BuiltinType::BT_NAT;
-}
-
-// Resolve an operand in `blk` to an integer/null constant: `(ok, val, is_signed)`.
-// Peels at most one local `RV_USE` or lossless `RV_CAST` (to `int`/`nat` or zero pointer cast).
-const fn resolve_const_int(b: &CoreBody, blk: BlockId, x: OperandId, a: &Ast) (bool, u64, bool) {
-    let o = b.operands[x as usize];
-    if o.kind == OP_CONST && b.constants[o.data as usize].kind == CK_INT {
-        let ct = *a.type_at(b.constants[o.data as usize].ty);
-        let csg = ct.kind == TypeKind::TYPE_BUILTIN && !bt_is_unsigned(unsafe ct.as_data.builtin);
-        return true, b.constants[o.data as usize].val as u64, csg;
-    }
-    if o.kind != OP_COPY && o.kind != OP_MOVE {
-        return false, 0, false;
-    }
-    let pl = b.places[o.data as usize];
-    if pl.proj_len != 0 || pl.base < b.returns + b.args {
-        return false, 0, false;
-    }
-    let bk = b.blocks[blk as usize];
-    let mut found = false;
-    let mut val: u64 = 0;
-    let mut csg = false;
-    for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
-        let st = b.statements[j as usize];
-        if st.kind != ST_ASSIGN || b.places[st.place as usize].base != pl.base || b.places[st.place as usize].proj_len != 0 {
-            continue;
-        }
-        if found {
-            return false, 0, false;
-        }
-        let rv = b.rvalues[st.rvalue as usize];
-        if rv.kind == RV_USE || rv.kind == RV_CAST {
-            let so = b.operands[rv.a as usize];
-            if so.kind == OP_CONST && b.constants[so.data as usize].kind == CK_INT {
-                let cv = b.constants[so.data as usize].val as u64;
-                if rv.kind == RV_USE || cv == 0 || is_math_int(a, rv.target) {
-                    let ct = *a.type_at(b.constants[so.data as usize].ty);
-                    found = true;
-                    val = cv;
-                    csg = ct.kind == TypeKind::TYPE_BUILTIN && !bt_is_unsigned(unsafe ct.as_data.builtin);
-                    continue;
-                }
-            }
-        }
-        return false, 0, false;
-    }
-    return found, val, csg;
-}
-
-// Resolve operand `x` in `blk` to a PlaceId directly or via one local `RV_USE` / lossless `as int` `RV_CAST`.
-const fn resolve_place(b: &CoreBody, blk: BlockId, x: OperandId, a: &Ast) PlaceId {
-    let o = b.operands[x as usize];
-    if o.kind != OP_COPY && o.kind != OP_MOVE {
-        return IR_NONE;
-    }
-    let pid = o.data;
-    let pl = b.places[pid as usize];
-    if pl.proj_len != 0 || pl.base < b.returns + b.args {
-        return pid;
-    }
-    let bk = b.blocks[blk as usize];
-    let mut found = IR_NONE;
-    for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
-        let st = b.statements[j as usize];
-        if st.kind != ST_ASSIGN || b.places[st.place as usize].base != pl.base || b.places[st.place as usize].proj_len != 0 {
-            continue;
-        }
-        if found != IR_NONE {
-            return IR_NONE;
-        }
-        let rv = b.rvalues[st.rvalue as usize];
-        if rv.kind == RV_USE || rv.kind == RV_CAST && is_math_int(a, rv.target) {
-            let so = b.operands[rv.a as usize];
-            if so.kind == OP_COPY || so.kind == OP_MOVE {
-                found = so.data;
-                continue;
-            }
-        }
-        return IR_NONE;
-    }
-    return found;
-}
-
-// Whether two places name the same base local and exact same projection chain.
-const fn same_place(b: &CoreBody, p1: PlaceId, p2: PlaceId) bool {
-    if p1 == p2 {
-        return true;
-    }
-    let a = b.places[p1 as usize];
-    let c = b.places[p2 as usize];
-    if a.base != c.base || a.proj_len != c.proj_len {
-        return false;
-    }
-    for k in 0..a.proj_len {
-        let x = b.projections[(a.proj_start + k) as usize];
-        let y = b.projections[(c.proj_start + k) as usize];
-        if x.kind != y.kind || x.data != y.data || x.sub != y.sub {
-            return false;
-        }
-    }
-    return true;
-}
-
-// Whether `pid` is a parameter field path: optional single `PJ_DEREF` of a reference parameter,
-// followed by 1+ `PJ_FIELD` projections. Under `for_ret`, the field must be immutable across the call.
-const fn is_param_field(b: &CoreBody, pid: PlaceId, a: &Ast, for_ret: bool) bool {
-    if pid == IR_NONE || pid as usize >= b.places.len() {
-        return false;
-    }
-    let pl = b.places[pid as usize];
-    if pl.base < b.returns || pl.base >= b.returns + b.args || pl.proj_len == 0 {
-        return false;
-    }
-    let mut idx: u32 = 0;
-    if b.projections[pl.proj_start as usize].kind == PJ_DEREF {
-        let bty = *a.type_at(b.locals[pl.base as usize].ty);
-        if bty.kind != TypeKind::TYPE_REFERENCE {
-            return false;
-        }
-        if for_ret && (bty.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 || b.locals[pl.base as usize].is_mutable) {
-            return false;
-        }
-        idx = 1;
-    } else if for_ret && b.locals[pl.base as usize].is_mutable {
-        return false;
-    }
-    if idx >= pl.proj_len {
-        return false;
-    }
-    for k in idx..pl.proj_len {
-        if b.projections[(pl.proj_start + k) as usize].kind != PJ_FIELD {
-            return false;
-        }
-    }
-    return true;
-}
-
-// Map comparison token `op` to `(swap, REL_*)`, or `(false, u64::MAX)`.
-const fn rel_of_op(op: u8) (bool, u64) {
-    if op == tt::TokenType::EqualEqual as u8 {
-        return false, REL_EQ;
-    }
-    if op == tt::TokenType::BangEqual as u8 {
-        return false, REL_NE;
-    }
-    if op == tt::TokenType::LessThan as u8 {
-        return false, REL_LT;
-    }
-    if op == tt::TokenType::LessThanEqual as u8 {
-        return false, REL_LE;
-    }
-    if op == tt::TokenType::GreaterThan as u8 {
-        return true, REL_LT;
-    }
-    if op == tt::TokenType::GreaterThanEqual as u8 {
-        return true, REL_LE;
-    }
-    return false, u64::MAX;
-}
-
-// Compute tight `[lo, hi]` from `val <o> c` for an integer of width `w` and signedness `sg`.
-const fn range_of_cmp(o: u8, c: u64, w: u32, sg: bool) (bool, u64, u64) {
-    let m = if w >= 64 {
-        ~0u64
-    } else {
-        (1u64 << w as u64) - 1
-    };
-    let (tmin, tmax) = if sg {
-        (~0u64 << (w - 1) as u64, m >> 1)
-    } else {
-        (0u64, m)
-    };
-    let less = |a: u64, z: u64| if sg {
-        a as i64 < z as i64
-    } else {
-        a < z
-    };
-    let (mut lo, mut hi) = (tmin, tmax);
-    if o == tt::TokenType::LessThan as u8 {
-        if !less(tmin, c) {
-            return false, 0, 0;
-        }
-        hi = c.wrapping_sub(1);
-    } else if o == tt::TokenType::LessThanEqual as u8 {
-        hi = c;
-    } else if o == tt::TokenType::GreaterThan as u8 {
-        if !less(c, tmax) {
-            return false, 0, 0;
-        }
-        lo = c.wrapping_add(1);
-    } else if o == tt::TokenType::GreaterThanEqual as u8 {
-        lo = c;
-    } else if o == tt::TokenType::EqualEqual as u8 {
-        lo = c;
-        hi = c;
-    } else if o == tt::TokenType::BangEqual as u8 && c == tmin {
-        lo = c.wrapping_add(1);
-    } else if o == tt::TokenType::BangEqual as u8 && c == tmax {
-        hi = c.wrapping_sub(1);
-    } else {
-        return false, 0, 0;
-    }
-    return true, lo, hi;
-}
-
-const fn flip_cmp(op: u8) u8 {
-    if op == tt::TokenType::LessThan as u8 {
-        return tt::TokenType::GreaterThan as u8;
-    }
-    if op == tt::TokenType::LessThanEqual as u8 {
-        return tt::TokenType::GreaterThanEqual as u8;
-    }
-    if op == tt::TokenType::GreaterThan as u8 {
-        return tt::TokenType::LessThan as u8;
-    }
-    if op == tt::TokenType::GreaterThanEqual as u8 {
-        return tt::TokenType::LessThanEqual as u8;
-    }
-    return op;
-}
-
-// Classify a resolved place for `note_compare`:
-// kind 0 = none, kind 1 = scalar param/ret local (id = LocalId or REL_RET_LOCAL), kind 2 = param field (id = PlaceId).
-const fn classify_place(b: &CoreBody, pid: PlaceId, a: &Ast, for_ret: bool) (u8, u32, TypeId) {
-    if pid == IR_NONE {
-        return 0, u32::MAX, TYPE_NONE;
-    }
-    let pl = b.places[pid as usize];
-    if pl.proj_len == 0 {
-        if for_ret && b.returns == 1 && pl.base == 0 {
-            return 1, REL_RET_LOCAL, b.locals[0].ty;
-        }
-        if pl.base >= b.returns && pl.base < b.returns + b.args {
-            if !for_ret || !b.locals[pl.base as usize].is_mutable {
-                return 1, pl.base, b.locals[pl.base as usize].ty;
-            }
-        }
-        return 0, u32::MAX, TYPE_NONE;
-    }
-    if is_param_field(b, pid, a, for_ret) {
-        return 2, pid, pl.ty;
-    }
-    return 0, u32::MAX, TYPE_NONE;
-}
-
-// `entry_ranges` / `entry_rels` / `entry_nonnull` / `entry_field_ranges` / `entry_field_rels` of `x op y`.
-fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: u8, a: &Ast, ptr32: bool, for_ret: bool) {
-    let rx = resolve_place(b, blk, x, a);
-    let ry = resolve_place(b, blk, y, a);
-    let (ckx, cvx, csgx) = resolve_const_int(b, blk, x, a);
-    let (cky, cvy, csgy) = resolve_const_int(b, blk, y, a);
-    let (kx, idx, tx) = classify_place(b, rx, a, for_ret);
-    let (ky, idy, ty) = classify_place(b, ry, a, for_ret);
-    // 1. Pointer non-null: `p != null` (requires) or `r != null` (ensures).
-    if op == tt::TokenType::BangEqual as u8 {
-        if kx == 1 && cky && cvy == 0 && a.type_at(tx).kind == TypeKind::TYPE_POINTER {
-            if for_ret && idx == REL_RET_LOCAL {
-                b.entry_nonnull |= 1u64;
-                return;
-            }
-            if !for_ret && idx >= b.returns && idx - b.returns < 63 {
-                b.entry_nonnull |= 1u64 << (1 + idx - b.returns) as u64;
-                return;
-            }
-        }
-        if ky == 1 && ckx && cvx == 0 && a.type_at(ty).kind == TypeKind::TYPE_POINTER {
-            if for_ret && idy == REL_RET_LOCAL {
-                b.entry_nonnull |= 1u64;
-                return;
-            }
-            if !for_ret && idy >= b.returns && idy - b.returns < 63 {
-                b.entry_nonnull |= 1u64 << (1 + idy - b.returns) as u64;
-                return;
-            }
-        }
-    }
-    // 2. Pairwise relation: param-param, ret-param, param-field, ret-field, or field-field.
-    if kx != 0 && ky != 0 {
-        // Under `ensures`, at least one side must be `ret` (`REL_RET_LOCAL`), and not both.
-        if for_ret && !((kx == 1 && idx == REL_RET_LOCAL) != (ky == 1 && idy == REL_RET_LOCAL)) {
-            return;
-        }
-        if kx == ky && idx == idy || kx == 2 && ky == 2 && same_place(b, idx, idy) {
-            return;
-        }
-        let lx = *a.type_at(tx);
-        let ly = *a.type_at(ty);
-        if lx.kind == TypeKind::TYPE_BUILTIN && ly.kind == TypeKind::TYPE_BUILTIN {
-            let btx = unsafe lx.as_data.builtin;
-            let bty = unsafe ly.as_data.builtin;
-            let wx = bt_int_width(btx, ptr32);
-            let wy = bt_int_width(bty, ptr32);
-            let sgx = !bt_is_unsigned(btx);
-            let sgy = !bt_is_unsigned(bty);
-            if wx != 0 && wx <= 64 && wx == wy && sgx == sgy {
-                let (sw, rc) = rel_of_op(op);
-                if rc != u64::MAX {
-                    let (k1, id1, k2, id2) = if sw {
-                        (ky, idy, kx, idx)
-                    } else {
-                        (kx, idx, ky, idy)
-                    };
-                    if k1 == 1 && k2 == 1 {
-                        if id1 <= FREL_ID_MASK as u32 && id2 <= FREL_ID_MASK as u32 {
-                            let rec = id1 as u64 << 36 | id2 as u64 << 12 | sgx as u64 << 8 | rc;
-                            let mut dup = false;
-                            for e in 0..b.entry_rels.len() {
-                                if b.entry_rels[e] == rec {
-                                    dup = true;
-                                    break;
-                                }
-                            }
-                            if !dup {
-                                b.entry_rels.push(rec);
-                            }
-                        }
-                    } else if id1 <= FREL_ID_MASK as u32 && id2 <= FREL_ID_MASK as u32 {
-                        let rec = pick(k1 == 2, FREL_L_FIELD, 0u64) | id1 as u64 << FREL_L_SHIFT | pick(
-                            k2 == 2,
-                            FREL_R_FIELD,
-                            0u64,
-                        ) | id2 as u64 << FREL_R_SHIFT | sgx as u64 << 8 | rc;
-                        let mut dup = false;
-                        for e in 0..b.entry_field_rels.len() {
-                            if b.entry_field_rels[e] == rec {
-                                dup = true;
-                                break;
-                            }
-                        }
-                        if !dup {
-                            b.entry_field_rels.push(rec);
-                        }
-                    }
-                }
-            }
-        }
-        return;
-    }
-    // 3. Value-to-constant range: param/ret range (`entry_ranges`) or entry field range (`entry_field_ranges`).
-    let (ek, eid, ety, cv, csg, o) = if kx != 0 && cky {
-        (kx, idx, tx, cvy, csgy, op)
-    } else if ky != 0 && ckx {
-        (ky, idy, ty, cvx, csgx, flip_cmp(op))
-    } else {
-        return;
-    };
-    // Under `ensures`, only `ret <op> CONST` is a return range (not post-call param/field ranges).
-    if for_ret && !(ek == 1 && eid == REL_RET_LOCAL) {
-        return;
-    }
-    let ly = *a.type_at(ety);
-    if ly.kind != TypeKind::TYPE_BUILTIN {
-        return;
-    }
-    let bt = unsafe ly.as_data.builtin;
-    let w = bt_int_width(bt, ptr32);
-    if w == 0 || w > 64 {
-        return;
-    }
-    let sg = !bt_is_unsigned(bt);
-    // Reject constants (e.g. from `as int`) that lie outside the target type's representable range.
-    let mask = if w >= 64 {
-        ~0u64
-    } else {
-        (1u64 << w as u64) - 1
-    };
-    let (tmin, tmax) = if sg {
-        (~0u64 << (w - 1) as u64, mask >> 1)
-    } else {
-        (0u64, mask)
-    };
-    if sg {
-        if !csg && cv > tmax || csg && (cv as i64 < tmin as i64 || cv as i64 > tmax as i64) {
-            return;
-        }
-    } else if csg && cv as i64 < 0 || cv > tmax {
-        return;
-    }
-    let (ok, lo, hi) = range_of_cmp(o, cv, w, sg);
-    if !ok {
-        return;
-    }
-    let less = |a: u64, z: u64| if sg {
-        a as i64 < z as i64
-    } else {
-        a < z
-    };
-    if ek == 1 {
-        let key = if for_ret {
-            RET_RANGE_LOCAL as u64
-        } else {
-            eid as u64
-        };
-        for e in 0..b.entry_ranges.len() / 3 {
-            if b.entry_ranges[3 * e] >> 1 == key {
-                let (ol, oh) = (b.entry_ranges[3 * e + 1], b.entry_ranges[3 * e + 2]);
-                b.entry_ranges[3 * e + 1] = pick(less(ol, lo), lo, ol);
-                b.entry_ranges[3 * e + 2] = pick(less(hi, oh), hi, oh);
-                return;
-            }
-        }
-        b.entry_ranges.push(key << 1 | sg as u64);
-        b.entry_ranges.push(lo);
-        b.entry_ranges.push(hi);
-        return;
-    }
-    // `ek == 2`: entry field range (`requires s.len > 0`, `self.repr.small.len >= 0x80`, ...).
-    for e in 0..b.entry_field_ranges.len() / 3 {
-        let ep = (b.entry_field_ranges[3 * e] >> 1) as PlaceId;
-        if same_place(b, ep, eid) && (b.entry_field_ranges[3 * e] & 1) == sg as u64 {
-            let (ol, oh) = (b.entry_field_ranges[3 * e + 1], b.entry_field_ranges[3 * e + 2]);
-            b.entry_field_ranges[3 * e + 1] = pick(less(ol, lo), lo, ol);
-            b.entry_field_ranges[3 * e + 2] = pick(less(hi, oh), hi, oh);
-            return;
-        }
-    }
-    b.entry_field_ranges.push(eid as u64 << 1 | sg as u64);
-    b.entry_field_ranges.push(lo);
-    b.entry_field_ranges.push(hi);
-}
-
-/// The blocks of `b` that no build runs, as bits: all of them for the body of a spec function or a lemma
-/// (`whole`); else those of the contract sites, every site but a pattern type's without `checks_run`, else
-/// the ghost code and the measures (as `skip_contracts`). A read in them moves nothing and uses no value:
-/// the borrow check skips it.
-pub(package) fn ghost_blocks(b: &CoreBody, checks_run: bool, whole: bool) Vector<u64> {
-    let mut out = Vector::<u64>::new();
-    if whole {
-        out.resize_default((b.blocks.len() + 63) / 64);
-        for i in 0..b.blocks.len() {
-            out.set(i / 64, out[i / 64] | 1u64 << (i % 64) as u64);
-        }
-        return out;
-    }
-    for i in 0..b.contracts.len() {
-        let s = b.contracts[i];
-        if s.kind == CT_PATTERN || checks_run && s.kind != CT_DECREASES && s.kind != CT_PANICS && !is_ghost_site(s.kind) {
-            continue;
-        }
-        if out.len() == 0 {
-            out.resize_default((b.blocks.len() + 63) / 64);
-        }
-        site_mark(b, s, &mut out);
-    }
-    return out;
-}
 
 /// Mark in `bits` (one per block of `b`) the blocks of contract site `s`: those its chain reaches
 /// before its continuation. The drop elaboration appends the blocks of a chain's drops at the body's
 /// end, so they need not lie in `[s.chain, s.cont)`. Each block enters once.
 pub(package) fn site_mark(b: &CoreBody, s: ContractSite, bits: &mut Vector<u64>) {
-    if s.chain == s.cont || s.chain as usize >= b.blocks.len() {
+    if s.chain == s.cont || s.chain as usize >= b.blocks_len() {
         return;
     }
     let mut stack = Vector::<u32>::new();
     stack.push(s.chain);
     while let Some(x) = stack.pop() {
-        if x == s.cont || x as usize >= b.blocks.len() || in_blocks(bits, x) {
+        if x == s.cont || x as usize >= b.blocks_len() || in_blocks(bits, x) {
             continue;
         }
         bits.set(x as usize / 64, bits[x as usize / 64] | 1u64 << (x % 64) as u64);
-        let t = b.blocks[x as usize].term;
+        let t = b.block(x).term;
         if t.kind == TM_SWITCH {
             for k in t.sw_start..t.sw_start + t.sw_len {
-                stack.push(b.switch_pool[k as usize] as u32);
+                stack.push(b.switch_pair(k as usize) as u32);
             }
         }
         if t.kind != TM_RETURN && t.kind != TM_UNREACHABLE && t.t0 != IR_NONE {
@@ -1889,86 +1371,6 @@ pub(package) const fn in_blocks(bits: &Vector<u64>, blk: u32) bool {
 /// Whether a contract site of kind `k` is ghost code in a body: no build runs it.
 pub(package) const fn is_ghost_site(k: u32) bool {
     return k == CT_ASSERT || k == CT_GHOST || k == CT_OLD || k == CT_STATIC;
-}
-
-/// The block a jump of `b` to `blk` reaches: past a site that starts there, which the evaluator does not
-/// run (a body it runs before the proofs still holds the site): a ghost site, a `panics if` (where the
-/// function may panic, no check), and with `all` a contract check too (no `-fcontract-checks`, no proof
-/// run: a clause may call a spec function).
-pub(package) const fn past_site(b: &CoreBody, blk: BlockId, all: bool) BlockId {
-    for i in 0..b.contracts.len() {
-        let s = b.contracts[i];
-        if s.chain == blk && (all || is_ghost_site(s.kind) || s.kind == CT_PANICS) {
-            return s.cont;
-        }
-    }
-    return blk;
-}
-
-/// Skip contract check `i` of `b` (`skip_contracts`).
-pub(package) fn skip_site(b: &mut CoreBody, i: usize) {
-    let s = b.contracts[i];
-    let mut bits = Vector::<u64>::new();
-    bits.resize_default((b.blocks.len() + 63) / 64);
-    site_mark(b, s, &mut bits);
-    // Every edge into the check goes to its continuation: the site's predecessor's, and the edges of
-    // the blocks the drop elaboration put before it (a local dropped before an `ensures`).
-    for blk in 0..b.blocks.len() {
-        if in_blocks(&bits, blk as u32) {
-            continue;
-        }
-        let t = b.blocks[blk].term;
-        if t.kind == TM_SWITCH {
-            for k in t.sw_start..t.sw_start + t.sw_len {
-                let e = b.switch_pool[k as usize];
-                if e as u32 == s.chain {
-                    b.switch_pool.set(k as usize, e >> 32 << 32 | s.cont as u64);
-                }
-            }
-        }
-        if t.kind != TM_RETURN && t.kind != TM_UNREACHABLE && t.t0 == s.chain {
-            b.blocks[blk].term.t0 = s.cont;
-        }
-    }
-    for blk in 0..b.blocks.len() {
-        if in_blocks(&bits, blk as u32) {
-            let sp = b.blocks[blk].term.span;
-            b.blocks[blk].stmt_len = 0;
-            b.blocks[blk].term = term0(TM_UNREACHABLE, sp);
-        }
-    }
-}
-
-/// Skip the `ensures` checks on the path from each call of `b`'s function to itself that the
-/// tail-call pass converted in `conv` (a copy of `b` whose `ensures` checks were skipped, then
-/// converted): the jump replaces those checks, which the proof covers.
-pub(package) const fn skip_tail_ensures(b: &mut CoreBody, conv: &CoreBody) {
-    for j in 0..conv.tail_jumps.len() {
-        let call = conv.tail_jumps[j];
-        if call as usize >= b.blocks.len() || b.blocks[call as usize].term.kind != TM_CALL {
-            continue;
-        }
-        let mut x = b.blocks[call as usize].term.t0;
-        for _k in 0..b.blocks.len() {
-            let mut site = b.contracts.len();
-            for i in 0..b.contracts.len() {
-                if b.contracts[i].pred == x && b.contracts[i].kind == CT_ENSURES && b.blocks[x as usize].term.t0 == b.contracts[i].chain {
-                    site = i;
-                }
-            }
-            if site < b.contracts.len() {
-                let cont = b.contracts[site].cont;
-                skip_site(b, site);
-                x = cont;
-                continue;
-            }
-            let t = b.blocks[x as usize].term;
-            if t.kind != TM_GOTO {
-                break;
-            }
-            x = t.t0;
-        }
-    }
 }
 
 /// One lowered body. All ranges index the body-local pools below; nothing points at another body.
@@ -2015,17 +1417,7 @@ pub(package) struct CoreBody {
     pub(package) contract_blocks: u32,
     pub(package) contract_stmts: u32,
     pub(package) contract_locals: u32,
-    pub(package) locals: Vector<LocalDecl>,
-    pub(package) blocks: Vector<BasicBlock>,
-    pub(package) statements: Vector<Statement>,
-    pub(package) places: Vector<Place>,
-    pub(package) projections: Vector<Projection>,
-    pub(package) operands: Vector<Operand>,
-    pub(package) rvalues: Vector<Rvalue>,
-    pub(package) constants: Vector<Constant>,
-    pub(package) oper_pool: Vector<OperandId>, // argument/aggregate operand ranges
-    pub(package) dest_pool: Vector<PlaceId>, // call destination ranges
-    pub(package) switch_pool: Vector<u64>, // TM_SWITCH pairs: value<<32 | target (values are u32-encoded)
+    a: CoreArena,
     pub(package) targ_pool: Vector<TypeId>, // generic-argument ranges for calls and item constants
     // Bit per operand: this OP_MOVE is a USER consumption (let/return/argument/aggregate/assign
     // positions the walk's move rules check) -- pattern binds, downcasts, and spills stay unmarked.
@@ -2065,28 +1457,810 @@ pub(package) struct CoreBody {
     /// Proved entry/return integer relations involving at least one parameter struct/slice field:
     /// `(is_f1 << 62) | (id1 << 38) | (is_f2 << 37) | (id2 << 13) | (sg << 8) | REL_*`.
     pub(package) entry_field_rels: Vector<u64>,
+    /// Prover-discharged body flags (`BF_*`, e.g. `BF_TOTAL`).
+    pub(package) body_flags: u8,
+    /// Proved `ensures` return-value summary flags (`CRET_*`).
+    pub(package) ret_flags: u16,
+    /// Proved `ensures` parameter-relative return fact (`0` or `(lir_cond + 1) << 16 | param_idx`).
+    pub(package) ret_rel: u32,
+    /// Proved `ensures` signed return range `[ret_lo, ret_hi]` when `CRET_RANGE` is set.
+    pub(package) ret_lo: i64,
+    pub(package) ret_hi: i64,
+    /// Proved IEEE-754 float flags per parameter local: `(ff << 24) | local`.
+    pub(package) float_params: Vector<u32>,
+    /// Parameter bitmask (first 64 params) proved non-aliasing via `owns` in `requires`.
+    pub(package) noalias_params: u64,
+    /// Pure field facts extracted from parameter struct invariants for entry `O_ASSUME` lowering.
+    pub(package) field_facts: Vector<FieldFact>,
     pub(package) entry: BlockId,
 }
 
 // An exact-capacity copy of `v` (a kept body never grows).
-fn exact<T: Copy>(v: &Vector<T>) Vector<T> {
+fn exact<T: Copy>(v: &Vector<T>) Vector<T>
+    panics if v.view().len() > Vector::<T, Global>::max_len()
+    ensures |r| r.view() == v.view()
+{
     let mut out = Vector::<T>::with_capacity(v.len());
     out.extend_copy(v);
     return out;
 }
 
+const fn remap_locals_vec(v: &mut Vector<LocalDecl>, map: &Vector<TypeId>)
+    panics if true
+    ensures v.view().len() == old(v.view().len())
+{
+    for i in 0..v.len()
+        invariant v.view().len() == old(v.view().len())
+    {
+        let mut l = v[i];
+        l.ty = pub_map1(map, l.ty);
+        v.set(i, l);
+    }
+}
+
+const fn remap_places_vec(v: &mut Vector<Place>, map: &Vector<TypeId>, nl: usize, nj: usize)
+    panics if true
+    requires forall q in 0..v.view().len() { place_ok(v.view()[q], nl as int, nj as int) }
+    ensures v.view().len() == old(v.view().len())
+    ensures forall q in 0..v.view().len() { place_ok(v.view()[q], nl as int, nj as int) }
+{
+    for i in 0..v.len()
+        invariant v.view().len() == old(v.view().len())
+        invariant forall q in 0..v.view().len() { place_ok(v.view()[q], nl as int, nj as int) }
+    {
+        let mut pl = v[i];
+        pl.ty = pub_map1(map, pl.ty);
+        v.set(i, pl);
+    }
+}
+
+const fn remap_projs_vec(v: &mut Vector<Projection>, map: &Vector<TypeId>, no: usize)
+    panics if true
+    requires forall q in 0..v.view().len() { proj_ok(v.view()[q], no as int) }
+    ensures v.view().len() == old(v.view().len())
+    ensures forall q in 0..v.view().len() { proj_ok(v.view()[q], no as int) }
+{
+    for i in 0..v.len()
+        invariant v.view().len() == old(v.view().len())
+        invariant forall q in 0..v.view().len() { proj_ok(v.view()[q], no as int) }
+    {
+        let mut pj = v[i];
+        pj.ty = pub_map1(map, pj.ty);
+        v.set(i, pj);
+    }
+}
+
+const fn remap_opers_vec(v: &mut Vector<Operand>, map: &Vector<TypeId>, nc: usize, np: usize)
+    panics if true
+    requires forall q in 0..v.view().len() { oper_ok(v.view()[q], nc as int, np as int) }
+    ensures v.view().len() == old(v.view().len())
+    ensures forall q in 0..v.view().len() { oper_ok(v.view()[q], nc as int, np as int) }
+{
+    for i in 0..v.len()
+        invariant v.view().len() == old(v.view().len())
+        invariant forall q in 0..v.view().len() { oper_ok(v.view()[q], nc as int, np as int) }
+    {
+        let mut o = v[i];
+        o.ty = pub_map1(map, o.ty);
+        v.set(i, o);
+    }
+}
+
+const fn remap_consts_vec(v: &mut Vector<Constant>, map: &Vector<TypeId>)
+    panics if true
+    ensures v.view().len() == old(v.view().len())
+{
+    for i in 0..v.len()
+        invariant v.view().len() == old(v.view().len())
+    {
+        let mut c = v[i];
+        c.ty = pub_map1(map, c.ty);
+        v.set(i, c);
+    }
+}
+
+const fn remap_blocks_vec(
+    v: &mut Vector<BasicBlock>,
+    map: &Vector<TypeId>,
+    ns: usize,
+    nb: usize,
+    np: usize,
+    no: usize,
+    nsw: usize,
+    nop: usize,
+    ndp: usize,
+)
+    panics if true
+    requires forall q in 0..v.view().len() { blk_stmts_ok(v.view()[q], ns as int, nb as int) }
+    requires forall q in 0..v.view().len() {
+        blk_term_ok(v.view()[q], np as int, no as int, nsw as int, nop as int, ndp as int)
+    }
+    ensures v.view().len() == old(v.view().len())
+    ensures forall q in 0..v.view().len() { blk_stmts_ok(v.view()[q], ns as int, nb as int) }
+    ensures forall q in 0..v.view().len() {
+        blk_term_ok(v.view()[q], np as int, no as int, nsw as int, nop as int, ndp as int)
+    }
+{
+    for i in 0..v.len()
+        invariant v.view().len() == old(v.view().len())
+        invariant forall q in 0..v.view().len() {
+            blk_stmts_ok(v.view()[q], ns as int, nb as int) && blk_term_ok(
+                v.view()[q],
+                np as int,
+                no as int,
+                nsw as int,
+                nop as int,
+                ndp as int,
+            )
+        }
+    {
+        let mut bk = v[i];
+        bk.term.iface = pub_map1(map, bk.term.iface);
+        bk.term.recv = pub_map1(map, bk.term.recv);
+        v.set(i, bk);
+    }
+}
+
+const fn remap_rvals_vec(v: &mut Vector<Rvalue>, map: &Vector<TypeId>, no: usize, np: usize, nop: usize)
+    panics if true
+    requires forall q in 0..v.view().len() { rval_op_ok(v.view()[q], no as int, np as int) }
+    requires forall q in 0..v.view().len() { rval_ext_ok(v.view()[q], no as int, np as int, nop as int) }
+    ensures v.view().len() == old(v.view().len())
+    ensures forall q in 0..v.view().len() { rval_op_ok(v.view()[q], no as int, np as int) }
+    ensures forall q in 0..v.view().len() { rval_ext_ok(v.view()[q], no as int, np as int, nop as int) }
+{
+    for i in 0..v.len()
+        invariant v.view().len() == old(v.view().len())
+        invariant forall q in 0..v.view().len() {
+            rval_op_ok(v.view()[q], no as int, np as int) && rval_ext_ok(v.view()[q], no as int, np as int, nop as int)
+        }
+    {
+        let mut r = v[i];
+        r.target = pub_map1(map, r.target);
+        if r.kind == RV_DYN || r.kind == RV_INTRINSIC && type_payload(r.c) {
+            r.b = pub_map1(map, r.b);
+        }
+        v.set(i, r);
+    }
+}
+
 extend CoreBody {
+    pub(package) spec fn locals_n(self: &Self) int {
+        return self.a.locals_n();
+    }
+
+    pub(package) spec fn blocks_n(self: &Self) int {
+        return self.a.blocks_n();
+    }
+
+    pub(package) spec fn stmts_n(self: &Self) int {
+        return self.a.stmts_n();
+    }
+
+    pub(package) spec fn places_n(self: &Self) int {
+        return self.a.places_n();
+    }
+
+    pub(package) spec fn projs_n(self: &Self) int {
+        return self.a.projs_n();
+    }
+
+    pub(package) spec fn operands_n(self: &Self) int {
+        return self.a.operands_n();
+    }
+
+    pub(package) spec fn rvalues_n(self: &Self) int {
+        return self.a.rvalues_n();
+    }
+
+    pub(package) spec fn consts_n(self: &Self) int {
+        return self.a.consts_n();
+    }
+
+    pub(package) spec fn oper_pool_n(self: &Self) int {
+        return self.a.oper_pool_n();
+    }
+
+    pub(package) spec fn dest_pool_n(self: &Self) int {
+        return self.a.dest_pool_n();
+    }
+
+    pub(package) spec fn switch_pool_n(self: &Self) int {
+        return self.a.switch_pool_n();
+    }
+
+    @always_inline
+    pub(package) const fn locals_len(self: &Self) usize
+        ensures |r| r as int == self.locals_n()
+    {
+        return self.a.t.locals.len();
+    }
+
+    @always_inline
+    pub(package) const fn blocks_len(self: &Self) usize
+        ensures |r| r as int == self.blocks_n()
+    {
+        return self.a.t.blocks.len();
+    }
+
+    @always_inline
+    pub(package) const fn stmts_len(self: &Self) usize
+        ensures |r| r as int == self.stmts_n()
+    {
+        return self.a.t.statements.len();
+    }
+
+    @always_inline
+    pub(package) const fn places_len(self: &Self) usize
+        ensures |r| r as int == self.places_n()
+    {
+        return self.a.t.places.len();
+    }
+
+    @always_inline
+    pub(package) const fn projs_len(self: &Self) usize
+        ensures |r| r as int == self.projs_n()
+    {
+        return self.a.t.projections.len();
+    }
+
+    @always_inline
+    pub(package) const fn operands_len(self: &Self) usize
+        ensures |r| r as int == self.operands_n()
+    {
+        return self.a.t.operands.len();
+    }
+
+    @always_inline
+    pub(package) const fn rvalues_len(self: &Self) usize
+        ensures |r| r as int == self.rvalues_n()
+    {
+        return self.a.t.rvalues.len();
+    }
+
+    @always_inline
+    pub(package) const fn consts_len(self: &Self) usize
+        ensures |r| r as int == self.consts_n()
+    {
+        return self.a.t.constants.len();
+    }
+
+    @always_inline
+    pub(package) const fn oper_pool_len(self: &Self) usize
+        ensures |r| r as int == self.oper_pool_n()
+    {
+        return self.a.t.oper_pool.len();
+    }
+
+    @always_inline
+    pub(package) const fn dest_pool_len(self: &Self) usize
+        ensures |r| r as int == self.dest_pool_n()
+    {
+        return self.a.t.dest_pool.len();
+    }
+
+    @always_inline
+    pub(package) const fn switch_pool_len(self: &Self) usize
+        ensures |r| r as int == self.switch_pool_n()
+    {
+        return self.a.t.switch_pool.len();
+    }
+
+    @always_inline
+    pub(package) const fn place(self: &Self, p: PlaceId) Place
+        panics if p as int >= self.places_n()
+        ensures |r| r.base as int < self.locals_n() && (r.proj_len == 0 || r.proj_start as int + r.proj_len as int <= self.projs_n())
+    {
+        return self.a.t.places[p as usize];
+    }
+
+    @always_inline
+    pub(package) const fn proj(self: &Self, j: ProjId) Projection
+        panics if j as int >= self.projs_n()
+        ensures |r| r.kind != PJ_INDEX_OP || r.data as int < self.operands_n()
+    {
+        return self.a.t.projections[j as usize];
+    }
+
+    @always_inline
+    pub(package) const fn operand(self: &Self, o: OperandId) Operand
+        panics if o as int >= self.operands_n()
+        ensures |r| r.kind == OP_CONST && r.data as int < self.consts_n() || r.kind != OP_CONST && r.data as int < self.places_n()
+    {
+        return self.a.t.operands[o as usize];
+    }
+
+    @always_inline
+    pub(package) const fn oper_arg(self: &Self, j: usize) OperandId
+        panics if j as int >= self.oper_pool_n()
+        ensures |r| r == IR_NONE || r as int < self.operands_n()
+    {
+        return self.a.t.oper_pool[j];
+    }
+
+    @always_inline
+    pub(package) const fn dest_arg(self: &Self, j: usize) PlaceId
+        panics if j as int >= self.dest_pool_n()
+        ensures |r| r == IR_NONE || r as int < self.places_n()
+    {
+        return self.a.t.dest_pool[j];
+    }
+
+    @always_inline
+    pub(package) const fn switch_pair(self: &Self, j: usize) u64
+        panics if j as int >= self.switch_pool_n()
+        ensures |r| (r & 0xFFFFFFFFu64) as int < self.blocks_n()
+    {
+        return self.a.t.switch_pool[j];
+    }
+
+    @always_inline
+    pub(package) const fn stmt_ref(self: &Self, s: StmtId) &Statement
+        panics if s as int >= self.stmts_n()
+    {
+        return self.a.t.statements.at(s as usize);
+    }
+
+    @always_inline
+    pub(package) const fn rvalue_ref(self: &Self, r: RvalueId) &Rvalue
+        panics if r as int >= self.rvalues_n()
+    {
+        return self.a.t.rvalues.at(r as usize);
+    }
+
+    @always_inline
+    pub(package) const fn block_ref(self: &Self, k: BlockId) &BasicBlock
+        panics if k as int >= self.blocks_n()
+    {
+        return self.a.t.blocks.at(k as usize);
+    }
+
+    @always_inline
+    pub(package) const fn stmt(self: &Self, s: StmtId) Statement
+        panics if s as int >= self.stmts_n()
+        ensures |r| (r.kind != ST_ASSIGN || r.place as int < self.places_n() && r.rvalue as int < self.rvalues_n()) && (r.kind != ST_STORAGE_LIVE && r.kind != ST_STORAGE_DEAD || r.a as int < self.locals_n())
+    {
+        return self.a.t.statements[s as usize];
+    }
+
+    @always_inline
+    pub(package) const fn local(self: &Self, l: LocalId) LocalDecl
+        panics if l as int >= self.locals_n()
+    {
+        return self.a.t.locals[l as usize];
+    }
+
+    @always_inline
+    pub(package) const fn constant(self: &Self, c: ConstId) Constant
+        panics if c as int >= self.consts_n()
+    {
+        return self.a.t.constants[c as usize];
+    }
+
+    @always_inline
+    pub(package) const fn rvalue(self: &Self, r: RvalueId) Rvalue
+        panics if r as int >= self.rvalues_n()
+        ensures |x| (x.kind != RV_USE && x.kind != RV_UNARY && x.kind != RV_CAST || x.a as int < self.operands_n()) && (x.kind != RV_BINARY && x.kind != RV_REPEAT || x.a as int < self.operands_n() && x.b as int < self.operands_n()) && (x.kind != RV_REF && x.kind != RV_ADDR && x.kind != RV_LEN && x.kind != RV_DISCRIMINANT || x.a as int < self.places_n())
+        ensures |x| (x.kind != RV_SLICE || x.a as int < self.places_n() && (x.b == IR_NONE || x.b as int < self.operands_n()) && (x.item.node == IR_NONE || x.item.node as int < self.operands_n())) && (x.kind != RV_AGGREGATE && x.kind != RV_CLOSURE && x.kind != RV_SIMD && (x.kind != RV_INTRINSIC || type_payload(
+            x.c,
+        )) || x.b == 0 || x.a as int + x.b as int <= self.oper_pool_n())
+    {
+        let x = self.a.t.rvalues[r as usize];
+        assert rval_op_ok(x, self.a.t.operands.view().len(), self.a.t.places.view().len()) by {};
+
+        assert rval_ext_ok(
+            x,
+            self.a.t.operands.view().len(),
+            self.a.t.places.view().len(),
+            self.a.t.oper_pool.view().len(),
+        ) by {};
+        return x;
+    }
+
+    @always_inline
+    pub(package) const fn block(self: &Self, k: BlockId) BasicBlock
+        panics if k as int >= self.blocks_n()
+        ensures |bk| (bk.stmt_len == 0 || bk.stmt_start as int + bk.stmt_len as int <= self.stmts_n()) && (bk.term.kind != TM_GOTO && bk.term.kind != TM_DROP && bk.term.kind != TM_ASSERT && bk.term.kind != TM_SWITCH && bk.term.kind != TM_CALL || bk.term.t0 as int < self.blocks_n())
+        ensures |bk| (bk.term.kind != TM_DROP || bk.term.a as int < self.places_n()) && (bk.term.kind != TM_ASSERT && bk.term.kind != TM_SWITCH || bk.term.a as int < self.operands_n()) && (bk.term.kind != TM_SWITCH || bk.term.sw_len == 0 || bk.term.sw_start as int + bk.term.sw_len as int <= self.switch_pool_n()) && (bk.term.kind != TM_CALL || (bk.term.a == IR_NONE || bk.term.a as int < self.operands_n()) && (bk.term.args_len == 0 || bk.term.args_start as int + bk.term.args_len as int <= self.oper_pool_n()) && (bk.term.dests_len == 0 || bk.term.dests_start as int + bk.term.dests_len as int <= self.dest_pool_n()))
+    {
+        let bk = self.a.t.blocks[k as usize];
+        assert blk_stmts_ok(bk, self.a.t.statements.view().len(), self.a.t.blocks.view().len()) by {};
+
+        assert blk_term_ok(
+            bk,
+            self.a.t.places.view().len(),
+            self.a.t.operands.view().len(),
+            self.a.t.switch_pool.view().len(),
+            self.a.t.oper_pool.view().len(),
+            self.a.t.dest_pool.view().len(),
+        ) by {};
+        return bk;
+    }
+
+    pub(package) const fn unseal(self: &mut Self) CoreTables {
+        return self.a.unseal();
+    }
+
+    pub(package) fn reserve_pools(
+        self: &mut Self,
+        locals: usize,
+        blocks: usize,
+        statements: usize,
+        places: usize,
+        projections: usize,
+        operands: usize,
+        rvalues: usize,
+        constants: usize,
+        oper_pool: usize,
+        dest_pool: usize,
+        switch_pool: usize,
+    ) {
+        self.a.reserve_pools(
+            locals,
+            blocks,
+            statements,
+            places,
+            projections,
+            operands,
+            rvalues,
+            constants,
+            oper_pool,
+            dest_pool,
+            switch_pool,
+        );
+    }
+
+    pub(package) const fn seal(self: &mut Self, t: CoreTables)
+        panics if true
+    {
+        self.a = CoreArena::seal(t);
+    }
+
+    pub(package) fn seal_from(self: &mut Self, t: &mut CoreTables)
+        panics if true
+    {
+        self.a = CoreArena::seal(replace(t, CoreTables::empty()));
+    }
+
+    pub(package) const fn set_term_proved(self: &mut Self, bi: BlockId, p: u8)
+        panics if bi as int >= self.blocks_n()
+        ensures self.blocks_n() == old(self.blocks_n()) && self.rvalues_n() == old(self.rvalues_n())
+    {
+        let mut bk = self.a.t.blocks[bi as usize];
+        bk.term.proved = p;
+        self.a.t.blocks.set(bi as usize, bk);
+    }
+
+    pub(package) const fn set_rv_pflag(self: &mut Self, ri: RvalueId, pf: u8)
+        panics if ri as int >= self.rvalues_n()
+        ensures self.blocks_n() == old(self.blocks_n()) && self.rvalues_n() == old(self.rvalues_n())
+    {
+        let mut r = self.a.t.rvalues[ri as usize];
+        r.pflags |= pf;
+        self.a.t.rvalues.set(ri as usize, r);
+    }
+
+    pub(package) const fn set_rv_check_proved(self: &mut Self, ri: RvalueId, nc: u8, m: ModuleId)
+        panics if true
+        ensures self.blocks_n() == old(self.blocks_n()) && self.rvalues_n() == old(self.rvalues_n())
+    {
+        if ri as usize >= self.a.t.rvalues.len() {
+            panic("CoreBody::set_rv_check_proved: out of range");
+        }
+        let mut r = self.a.t.rvalues[ri as usize];
+        if r.kind == RV_INTRINSIC && is_check(r.c) {
+            if type_payload(nc) {
+                panic("CoreBody::set_rv_check_proved: bad check code");
+            }
+            assert rval_op_ok(r, self.a.t.operands.view().len(), self.a.t.places.view().len()) by {};
+
+            assert rval_ext_ok(
+                r,
+                self.a.t.operands.view().len(),
+                self.a.t.places.view().len(),
+                self.a.t.oper_pool.view().len(),
+            ) by {};
+            r.c = nc;
+            r.item.module = m;
+            assert rval_op_ok(r, self.a.t.operands.view().len(), self.a.t.places.view().len()) by {};
+
+            assert rval_ext_ok(
+                r,
+                self.a.t.operands.view().len(),
+                self.a.t.places.view().len(),
+                self.a.t.oper_pool.view().len(),
+            ) by {};
+            self.a.t.rvalues.set(ri as usize, r);
+        } else if r.kind == RV_BINARY {
+            assert rval_op_ok(r, self.a.t.operands.view().len(), self.a.t.places.view().len()) by {};
+
+            assert rval_ext_ok(
+                r,
+                self.a.t.operands.view().len(),
+                self.a.t.places.view().len(),
+                self.a.t.oper_pool.view().len(),
+            ) by {};
+            r.item.module = m;
+            assert rval_op_ok(r, self.a.t.operands.view().len(), self.a.t.places.view().len()) by {};
+
+            assert rval_ext_ok(
+                r,
+                self.a.t.operands.view().len(),
+                self.a.t.places.view().len(),
+                self.a.t.oper_pool.view().len(),
+            ) by {};
+            self.a.t.rvalues.set(ri as usize, r);
+        }
+    }
+
+    pub(package) const fn set_term(self: &mut Self, bi: BlockId, tm: Terminator)
+        panics if true
+        ensures self.blocks_n() == old(self.blocks_n())
+    {
+        if bi as usize >= self.a.t.blocks.len() {
+            panic("CoreBody::set_term: block out of range");
+        }
+        let nb = self.a.t.blocks.len();
+        let np = self.a.t.places.len();
+        let no = self.a.t.operands.len();
+        let nsw = self.a.t.switch_pool.len();
+        let nop = self.a.t.oper_pool.len();
+        let ndp = self.a.t.dest_pool.len();
+        if (tm.kind == TM_GOTO || tm.kind == TM_DROP || tm.kind == TM_ASSERT || tm.kind == TM_SWITCH || tm.kind == TM_CALL) && tm.t0 as usize >= nb {
+            panic("CoreBody::set_term: bad target");
+        }
+        if tm.kind == TM_DROP && tm.a as usize >= np {
+            panic("CoreBody::set_term: bad drop place");
+        }
+        if (tm.kind == TM_ASSERT || tm.kind == TM_SWITCH) && tm.a as usize >= no {
+            panic("CoreBody::set_term: bad operand");
+        }
+        if tm.kind == TM_SWITCH && tm.sw_len != 0 && (tm.sw_start as usize > nsw || tm.sw_len as usize > nsw - tm.sw_start as usize) {
+            panic("CoreBody::set_term: bad switch range");
+        }
+        if tm.kind == TM_CALL {
+            if tm.a != IR_NONE && tm.a as usize >= no {
+                panic("CoreBody::set_term: bad call operand");
+            }
+            if tm.args_len != 0 && (tm.args_start as usize > nop || tm.args_len as usize > nop - tm.args_start as usize) {
+                panic("CoreBody::set_term: bad call args");
+            }
+            if tm.dests_len != 0 && (tm.dests_start as usize > ndp || tm.dests_len as usize > ndp - tm.dests_start as usize) {
+                panic("CoreBody::set_term: bad call dests");
+            }
+        }
+        let mut bk = self.a.t.blocks[bi as usize];
+        assert blk_stmts_ok(bk, self.a.t.statements.view().len(), self.a.t.blocks.view().len()) by {};
+        bk.term = tm;
+        assert blk_stmts_ok(bk, self.a.t.statements.view().len(), self.a.t.blocks.view().len()) by {};
+
+        assert blk_term_ok(
+            bk,
+            self.a.t.places.view().len(),
+            self.a.t.operands.view().len(),
+            self.a.t.switch_pool.view().len(),
+            self.a.t.oper_pool.view().len(),
+            self.a.t.dest_pool.view().len(),
+        ) by {};
+        self.a.t.blocks.set(bi as usize, bk);
+    }
+
+    pub(package) const fn set_block_unreachable(self: &mut Self, bi: BlockId, sp: tok::Span)
+        panics if bi as int >= self.blocks_n()
+        ensures self.blocks_n() == old(self.blocks_n())
+    {
+        let bk = BasicBlock { stmt_start: 0, stmt_len: 0, term: term0(TM_UNREACHABLE, sp), sealed: true };
+        assert blk_stmts_ok(bk, self.a.t.statements.view().len(), self.a.t.blocks.view().len()) by {};
+
+        assert blk_term_ok(
+            bk,
+            self.a.t.places.view().len(),
+            self.a.t.operands.view().len(),
+            self.a.t.switch_pool.view().len(),
+            self.a.t.oper_pool.view().len(),
+            self.a.t.dest_pool.view().len(),
+        ) by {};
+        self.a.t.blocks.set(bi as usize, bk);
+    }
+
+    pub(package) const fn set_switch_target(self: &mut Self, j: usize, target: BlockId)
+        panics if true
+        ensures self.blocks_n() == old(self.blocks_n()) && self.switch_pool_n() == old(self.switch_pool_n())
+    {
+        if j >= self.a.t.switch_pool.len() {
+            panic("CoreBody::set_switch_target: out of range");
+        }
+        let e = self.a.t.switch_pool[j];
+        self.set_switch_pair(j, e >> 32 << 32 | target as u64);
+    }
+
+    pub(package) const fn set_switch_pair(self: &mut Self, j: usize, pair: u64)
+        panics if true
+        ensures self.blocks_n() == old(self.blocks_n()) && self.switch_pool_n() == old(self.switch_pool_n())
+    {
+        if j >= self.a.t.switch_pool.len() || (pair & 0xFFFFFFFFu64) as usize >= self.a.t.blocks.len() {
+            panic("CoreBody::set_switch_pair: out of range");
+        }
+        self.a.t.switch_pool.set(j, pair);
+    }
+
+    pub(package) const fn set_rv_c(self: &mut Self, ri: RvalueId, nc: u8)
+        panics if true
+        ensures self.rvalues_n() == old(self.rvalues_n())
+    {
+        if ri as usize >= self.a.t.rvalues.len() {
+            panic("CoreBody::set_rv_c: out of range");
+        }
+        let mut r = self.a.t.rvalues[ri as usize];
+        assert rval_op_ok(r, self.a.t.operands.view().len(), self.a.t.places.view().len()) by {};
+
+        assert rval_ext_ok(
+            r,
+            self.a.t.operands.view().len(),
+            self.a.t.places.view().len(),
+            self.a.t.oper_pool.view().len(),
+        ) by {};
+        if r.kind == RV_INTRINSIC && !type_payload(nc) && r.b != 0 && (r.a as usize > self.a.t.oper_pool.len() || r.b as usize > self.a.t.oper_pool.len() - r.a as usize) {
+            panic("CoreBody::set_rv_c: bad range");
+        }
+        r.c = nc;
+        assert rval_op_ok(r, self.a.t.operands.view().len(), self.a.t.places.view().len()) by {};
+
+        assert rval_ext_ok(
+            r,
+            self.a.t.operands.view().len(),
+            self.a.t.places.view().len(),
+            self.a.t.oper_pool.view().len(),
+        ) by {};
+        self.a.t.rvalues.set(ri as usize, r);
+    }
+
+    pub(package) const fn set_rv(self: &mut Self, ri: RvalueId, rv0: Rvalue)
+        panics if true
+        ensures self.rvalues_n() == old(self.rvalues_n())
+    {
+        if ri as usize >= self.a.t.rvalues.len() {
+            panic("CoreBody::set_rv: out of range");
+        }
+        let no = self.a.t.operands.len();
+        let np = self.a.t.places.len();
+        let nop = self.a.t.oper_pool.len();
+        if (rv0.kind == RV_USE || rv0.kind == RV_UNARY || rv0.kind == RV_CAST) && rv0.a as usize >= no {
+            panic("CoreBody::set_rv: bad unary");
+        }
+        if (rv0.kind == RV_BINARY || rv0.kind == RV_REPEAT) && (rv0.a as usize >= no || rv0.b as usize >= no) {
+            panic("CoreBody::set_rv: bad binary");
+        }
+        if (rv0.kind == RV_REF || rv0.kind == RV_ADDR || rv0.kind == RV_LEN || rv0.kind == RV_DISCRIMINANT) && rv0.a as usize >= np {
+            panic("CoreBody::set_rv: bad place");
+        }
+        if rv0.kind == RV_SLICE && (rv0.a as usize >= np || rv0.b != IR_NONE && rv0.b as usize >= no || rv0.item.node != IR_NONE && rv0.item.node as usize >= no) {
+            panic("CoreBody::set_rv: bad slice");
+        }
+        if (rv0.kind == RV_AGGREGATE || rv0.kind == RV_CLOSURE || rv0.kind == RV_SIMD || rv0.kind == RV_INTRINSIC && !type_payload(
+            rv0.c,
+        )) && rv0.b != 0 && (rv0.a as usize > nop || rv0.b as usize > nop - rv0.a as usize) {
+            panic("CoreBody::set_rv: bad range");
+        }
+        assert rval_op_ok(rv0, self.a.t.operands.view().len(), self.a.t.places.view().len()) by {};
+
+        assert rval_ext_ok(
+            rv0,
+            self.a.t.operands.view().len(),
+            self.a.t.places.view().len(),
+            self.a.t.oper_pool.view().len(),
+        ) by {};
+        self.a.t.rvalues.set(ri as usize, rv0);
+    }
+
+    pub(package) fn push_place(self: &mut Self, pl: Place) PlaceId
+        panics if true
+        ensures |r| r as int < self.places_n()
+    {
+        let nl = self.a.t.locals.len();
+        let nj = self.a.t.projections.len();
+        let id = self.a.t.places.len();
+        if id >= 0xFFFFFFFFusize || pl.base as usize >= nl || pl.proj_len != 0 && (pl.proj_start as usize > nj || pl.proj_len as usize > nj - pl.proj_start as usize) {
+            panic("CoreBody::push_place: bad place");
+        }
+        let mut t = self.a.unseal();
+        t.places.push(pl);
+        self.a = CoreArena::seal(t);
+        return id as PlaceId;
+    }
+
+    pub(package) fn replace_operand_const(self: &mut Self, oi: OperandId, c: Constant)
+        panics if true
+        ensures self.operands_n() == old(self.operands_n()) && self.blocks_n() == old(self.blocks_n())
+    {
+        if oi as usize >= self.a.t.operands.len() {
+            panic("CoreBody::replace_operand_const: out of range");
+        }
+        let mut t = self.a.unseal();
+        let cid = t.constants.len();
+        if cid >= 0xFFFFFFFFusize {
+            panic("CoreBody::replace_operand_const: const overflow");
+        }
+        t.constants.push(c);
+        let mut o = t.operands[oi as usize];
+        o.kind = OP_CONST;
+        o.data = cid as u32;
+        t.operands.set(oi as usize, o);
+        self.a = CoreArena::seal(t);
+    }
+
+    pub(package) const fn set_term_a(self: &mut Self, bi: BlockId, oi: OperandId)
+        panics if true
+        ensures self.blocks_n() == old(self.blocks_n())
+    {
+        if bi as usize >= self.a.t.blocks.len() {
+            panic("CoreBody::set_term_a: out of range");
+        }
+        let mut tm = self.a.t.blocks[bi as usize].term;
+        if tm.kind == TM_DROP {
+            panic("CoreBody::set_term_a: drop expects place");
+        }
+        tm.a = oi;
+        self.set_term(bi, tm);
+    }
+
+    pub(package) fn push_group_ops(self: &mut Self, iop: u32, lop: u32, w: i64, ut: TypeId) u32
+        panics if true
+    {
+        let mut t = self.a.unseal();
+        t.constants.push(
+            Constant {
+                kind: CK_INT,
+                ty: ut,
+                val: w,
+                raw: tok::Span::empty(),
+                item: DefId { module: 0, node: NODE_NONE },
+            },
+        );
+        t.operands.push(Operand { kind: OP_CONST, data: t.constants.len() as u32 - 1, ty: ut });
+        let wop = t.operands.len() as u32 - 1;
+        let start = t.oper_pool.len() as u32;
+        t.oper_pool.push(iop);
+        t.oper_pool.push(lop);
+        t.oper_pool.push(wop);
+        self.a = CoreArena::seal(t);
+        return start;
+    }
+
+    pub(package) fn push_empty_block(self: &mut Self, tm: Terminator) BlockId
+        panics if true
+        ensures |r| r as int < self.blocks_n()
+    {
+        let mut t = self.a.unseal();
+        let id = t.blocks.len();
+        if id >= 0xFFFFFFFFusize {
+            panic("CoreBody::push_empty_block: overflow");
+        }
+        t.blocks.push(BasicBlock { stmt_start: 0, stmt_len: 0, term: tm, sealed: true });
+        self.a = CoreArena::seal(t);
+        return id as BlockId;
+    }
+
     /// True when a projection of place `pl` is a deref: the place reaches through a reference.
-    pub(package) const fn place_has_deref(self: &Self, pl: PlaceId) bool {
+    pub(package) const fn place_has_deref(self: &Self, pl: PlaceId) bool
+        panics if pl as int >= self.places_n()
+    {
         return self.deref_past(pl, 0);
     }
 
     /// True when a projection of place `pl` past its first `n` is a deref: a place `n` projections
     /// long on its path holds a reference the place reaches through.
-    pub(package) const fn deref_past(self: &Self, pl: PlaceId, n: u32) bool {
-        let p = self.places.at(pl as usize);
+    pub(package) const fn deref_past(self: &Self, pl: PlaceId, n: u32) bool
+        panics if pl as int >= self.places_n()
+    {
+        let p = self.place(pl);
+        let nj = self.projs_len();
+        if p.proj_len == 0 {
+            return false;
+        }
+        assert p.proj_start as int + p.proj_len as int <= nj as int by {};
         for i in n..p.proj_len {
-            if self.projections.at((p.proj_start + i) as usize).kind == PJ_DEREF {
+            if self.a.t.projections[p.proj_start as usize + i as usize].kind == PJ_DEREF {
                 return true;
             }
         }
@@ -2096,51 +2270,22 @@ extend CoreBody {
     /// Rewrite every type this body holds through a publication map (`Package::map_type` for the
     /// body's module): locals, places, projections, operands, constants, generic arguments, rvalue
     /// result types and the type payloads of dyn construction and the measuring intrinsics.
-    pub(package) const fn remap_types(self: &mut Self, map: &Vector<TypeId>) {
-        for i in 0..self.locals.len() {
-            let l = self.locals.index_mut(i);
-            l.ty = pub_map1(map, l.ty);
-        }
-        for i in 0..self.places.len() {
-            let pl = self.places.index_mut(i);
-            pl.ty = pub_map1(map, pl.ty);
-        }
-        for i in 0..self.projections.len() {
-            let pj = self.projections.index_mut(i);
-            pj.ty = pub_map1(map, pj.ty);
-        }
-        for i in 0..self.operands.len() {
-            let o = self.operands.index_mut(i);
-            o.ty = pub_map1(map, o.ty);
-        }
-        for i in 0..self.constants.len() {
-            let c = self.constants.index_mut(i);
-            c.ty = pub_map1(map, c.ty);
-        }
+    pub(package) fn remap_types(self: &mut Self, map: &Vector<TypeId>)
+        panics if true
+    {
+        self.a.remap_types(map);
         for i in 0..self.targ_pool.len() {
             self.targ_pool[i] = pub_map1(map, self.targ_pool[i]);
         }
-        for i in 0..self.blocks.len() {
-            let t = &mut self.blocks.index_mut(i).term;
-            t.iface = pub_map1(map, t.iface);
-            t.recv = pub_map1(map, t.recv);
-        }
         for i in 0..self.demands.len() {
-            let t = self.demands.index_mut(i);
-            t.iface = pub_map1(map, t.iface);
-            t.recv = pub_map1(map, t.recv);
-        }
-        for i in 0..self.rvalues.len() {
-            let rv = self.rvalues.index_mut(i);
-            rv.target = pub_map1(map, rv.target);
-            if rv.kind == RV_DYN || rv.kind == RV_INTRINSIC && type_payload(rv.c) {
-                rv.b = pub_map1(map, rv.b);
-            }
+            let tm = self.demands.index_mut(i);
+            tm.iface = pub_map1(map, tm.iface);
+            tm.recv = pub_map1(map, tm.recv);
         }
     }
 
     pub(package) const fn new(owner: DefId, module: ModuleId) CoreBody {
-        return CoreBody { owner: owner, module: module };
+        return CoreBody { owner: owner, module: module, a: CoreArena::empty() };
     }
 
     /// Re-seed for a fresh body, keeping every pool's heap capacity so the next lowering refills
@@ -2164,17 +2309,9 @@ extend CoreBody {
         self.has_uninit_decl = false;
         self.elaborated = false;
         self.inline_size_ok = false;
-        self.locals.truncate(0);
-        self.blocks.truncate(0);
-        self.statements.truncate(0);
-        self.places.truncate(0);
-        self.projections.truncate(0);
-        self.operands.truncate(0);
-        self.rvalues.truncate(0);
-        self.constants.truncate(0);
-        self.oper_pool.truncate(0);
-        self.dest_pool.truncate(0);
-        self.switch_pool.truncate(0);
+        let mut t = self.a.unseal();
+        t.clear();
+        self.a = CoreArena::seal_empty(t);
         self.targ_pool.truncate(0);
         self.user_moves.truncate(0);
         self.asms.truncate(0);
@@ -2191,17 +2328,22 @@ extend CoreBody {
         self.entry_nonnull = 0;
         self.entry_field_ranges.truncate(0);
         self.entry_field_rels.truncate(0);
+        self.body_flags = 0;
+        self.ret_flags = 0;
+        self.ret_rel = 0;
+        self.ret_lo = 0;
+        self.ret_hi = 0;
+        self.float_params.truncate(0);
+        self.noalias_params = 0;
+        self.field_facts.truncate(0);
         self.entry = 0;
     }
 
     /// The bytes the body's pools hold (capacity, slack included).
     pub(package) const fn retained_bytes(self: &Self) u64 {
-        let mut n = self.locals.capacity() * sizeof(LocalDecl) + self.blocks.capacity() * sizeof(BasicBlock);
-        n += self.statements.capacity() * sizeof(Statement) + self.places.capacity() * sizeof(Place);
-        n += self.projections.capacity() * sizeof(Projection) + self.operands.capacity() * sizeof(Operand);
-        n += self.rvalues.capacity() * sizeof(Rvalue) + self.constants.capacity() * sizeof(Constant);
-        n += (self.oper_pool.capacity() + self.dest_pool.capacity() + self.targ_pool.capacity() + self.simd_aux.capacity() + self.tail_jumps.capacity()) * 4 + self.contracts.capacity() * sizeof(ContractSite) + self.ranges.capacity() * sizeof(RangeLoop) + self.quants.capacity() * sizeof(QuantSite) + (self.entry_ranges.capacity() + self.entry_rels.capacity() + self.entry_field_ranges.capacity() + self.entry_field_rels.capacity()) * 8;
-        n += (self.switch_pool.capacity() + self.user_moves.capacity()) * 8;
+        let mut n = self.a.retained_bytes();
+        n += (self.targ_pool.capacity() + self.simd_aux.capacity() + self.tail_jumps.capacity() + self.float_params.capacity()) * 4 + self.contracts.capacity() * sizeof(ContractSite) + self.ranges.capacity() * sizeof(RangeLoop) + self.quants.capacity() * sizeof(QuantSite) + (self.entry_ranges.capacity() + self.entry_rels.capacity() + self.entry_field_ranges.capacity() + self.entry_field_rels.capacity()) * 8 + self.field_facts.capacity() * sizeof(FieldFact);
+        n += self.user_moves.capacity() * 8;
         n += self.asms.capacity() * sizeof(AsmRec) + self.asm_spans.capacity() * sizeof(tok::Span);
         n += self.demands.capacity() * sizeof(Terminator) + self.bytes.capacity();
         return n as u64;
@@ -2210,7 +2352,9 @@ extend CoreBody {
     /// An exact-size deep copy: every pool reserves its final length, so a kept body carries no
     /// growth slack and costs one allocation per non-empty pool. The copy leaves out the borrow
     /// pass inputs `has_uninit_decl` and `user_moves`: every reader of them runs before the copy.
-    pub(package) fn compact_from(src: &CoreBody) CoreBody {
+    pub(package) fn compact_from(src: &CoreBody) CoreBody
+        panics if true
+    {
         let mut out = CoreBody::new(src.owner, src.module);
         out.args = src.args;
         out.returns = src.returns;
@@ -2228,17 +2372,7 @@ extend CoreBody {
         out.elaborated = src.elaborated;
         out.inline_size_ok = src.inline_size_ok;
         out.entry = src.entry;
-        out.locals = exact(&src.locals);
-        out.blocks = exact(&src.blocks);
-        out.statements = exact(&src.statements);
-        out.places = exact(&src.places);
-        out.projections = exact(&src.projections);
-        out.operands = exact(&src.operands);
-        out.rvalues = exact(&src.rvalues);
-        out.constants = exact(&src.constants);
-        out.oper_pool = exact(&src.oper_pool);
-        out.dest_pool = exact(&src.dest_pool);
-        out.switch_pool = exact(&src.switch_pool);
+        out.a = CoreArena::compact_from(&src.a);
         out.targ_pool = exact(&src.targ_pool);
         out.asms = exact(&src.asms);
         out.asm_spans = exact(&src.asm_spans);
@@ -2254,22 +2388,110 @@ extend CoreBody {
         out.entry_nonnull = src.entry_nonnull;
         out.entry_field_ranges = exact(&src.entry_field_ranges);
         out.entry_field_rels = exact(&src.entry_field_rels);
+        out.body_flags = src.body_flags;
+        out.ret_flags = src.ret_flags;
+        out.ret_rel = src.ret_rel;
+        out.ret_lo = src.ret_lo;
+        out.ret_hi = src.ret_hi;
+        out.float_params = exact(&src.float_params);
+        out.noalias_params = src.noalias_params;
+        out.field_facts = exact(&src.field_facts);
         return out;
     }
 
-    /// Append statement `place = rv`.
     /// Does the body hold a preemption safepoint (plain or combined)?
     pub(package) const fn has_safepoint(self: &Self) bool {
-        for si in 0..self.statements.len() {
-            let s = *self.statements.at(si);
+        for si in 0..self.stmts_len() {
+            let s = self.stmt(si as u32);
             if s.kind == ST_ASSIGN {
-                let rv = *self.rvalues.at(s.rvalue as usize);
+                let rv = self.rvalue(s.rvalue);
                 if rv.kind == RV_INTRINSIC && (rv.c as u32 == IN_SAFEPOINT as u32 || rv.c as u32 == IN_SAFEPOINT_C as u32) {
                     return true;
                 }
             }
         }
         return false;
+    }
+}
+
+// The value of hex digit `c`, or -1.
+pub(package) const fn hex_digit(c: u8) i64 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return -1;
+}
+
+// ---- verified CoreBody arena --------------------------------------------------------------------
+
+pub(package) struct CoreTables {
+    pub(package) locals: Vector<LocalDecl>,
+    pub(package) blocks: Vector<BasicBlock>,
+    pub(package) statements: Vector<Statement>,
+    pub(package) places: Vector<Place>,
+    pub(package) projections: Vector<Projection>,
+    pub(package) operands: Vector<Operand>,
+    pub(package) rvalues: Vector<Rvalue>,
+    pub(package) constants: Vector<Constant>,
+    pub(package) oper_pool: Vector<OperandId>,
+    pub(package) dest_pool: Vector<PlaceId>,
+    pub(package) switch_pool: Vector<u64>,
+}
+
+extend CoreTables {
+    pub(package) const fn place_has_deref(self: &Self, pl: PlaceId) bool {
+        let p = self.places[pl as usize];
+        for i in 0..p.proj_len {
+            if self.projections[p.proj_start as usize + i as usize].kind == PJ_DEREF {
+                return true;
+            }
+        }
+        return false;
+    }
+    pub(package) const fn empty() CoreTables
+        ensures |r| r.locals.view().len() == 0 && r.blocks.view().len() == 0 && r.statements.view().len() == 0
+        ensures |r| r.places.view().len() == 0 && r.projections.view().len() == 0 && r.operands.view().len() == 0
+        ensures |r| r.rvalues.view().len() == 0 && r.constants.view().len() == 0 && r.oper_pool.view().len() == 0
+        ensures |r| r.dest_pool.view().len() == 0 && r.switch_pool.view().len() == 0
+    {
+        return CoreTables {
+            locals: Vector::<LocalDecl>::new(),
+            blocks: Vector::<BasicBlock>::new(),
+            statements: Vector::<Statement>::new(),
+            places: Vector::<Place>::new(),
+            projections: Vector::<Projection>::new(),
+            operands: Vector::<Operand>::new(),
+            rvalues: Vector::<Rvalue>::new(),
+            constants: Vector::<Constant>::new(),
+            oper_pool: Vector::<OperandId>::new(),
+            dest_pool: Vector::<PlaceId>::new(),
+            switch_pool: Vector::<u64>::new(),
+        };
+    }
+
+    pub(package) fn clear(self: &mut Self)
+        ensures self.locals.view().len() == 0 && self.blocks.view().len() == 0 && self.statements.view().len() == 0
+        ensures self.places.view().len() == 0 && self.projections.view().len() == 0 && self.operands.view().len() == 0
+        ensures self.rvalues.view().len() == 0 && self.constants.view().len() == 0 && self.oper_pool.view().len() == 0
+        ensures self.dest_pool.view().len() == 0 && self.switch_pool.view().len() == 0
+    {
+        self.locals.truncate(0);
+        self.blocks.truncate(0);
+        self.statements.truncate(0);
+        self.places.truncate(0);
+        self.projections.truncate(0);
+        self.operands.truncate(0);
+        self.rvalues.truncate(0);
+        self.constants.truncate(0);
+        self.oper_pool.truncate(0);
+        self.dest_pool.truncate(0);
+        self.switch_pool.truncate(0);
     }
 
     pub(package) fn push_assign(self: &mut Self, place: PlaceId, rv: Rvalue, sp: tok::Span) {
@@ -2279,13 +2501,11 @@ extend CoreBody {
         );
     }
 
-    /// Append `l = rv` through a fresh whole-local place.
     pub(package) fn assign_local(self: &mut Self, l: LocalId, rv: Rvalue, sp: tok::Span) {
         self.places.push(Place { base: l, proj_start: 0, proj_len: 0, ty: self.locals.at(l as usize).ty });
         self.push_assign(self.places.len() as u32 - 1, rv, sp);
     }
 
-    /// Append `l = op` (RV_USE at the local's type).
     pub(package) fn assign_local_use(self: &mut Self, l: LocalId, op: OperandId, sp: tok::Span) {
         self.assign_local(l, rv(RV_USE, op, 0, 0, self.locals.at(l as usize).ty), sp);
     }
@@ -2295,7 +2515,6 @@ extend CoreBody {
         return self.locals.len() as LocalId - 1;
     }
 
-    /// Open a new (unsealed) block; statements append through stmt() until seal().
     pub(package) fn add_block(self: &mut Self) BlockId {
         self.blocks.push(
             BasicBlock {
@@ -2309,16 +2528,587 @@ extend CoreBody {
     }
 }
 
-// The value of hex digit `c`, or -1.
-const fn hex_digit(c: u8) i64 {
-    if c >= 48 && c <= 57 {
-        return c - 48;
+spec fn place_ok(pl: Place, nl: int, nj: int) bool {
+    return pl.base as int < nl && (pl.proj_len == 0 || pl.proj_start as int + pl.proj_len as int <= nj);
+}
+
+spec fn proj_ok(pj: Projection, no: int) bool {
+    return pj.kind != PJ_INDEX_OP || pj.data as int < no;
+}
+
+spec fn oper_ok(op: Operand, nc: int, np: int) bool {
+    return op.kind == OP_CONST && op.data as int < nc || op.kind != OP_CONST && op.data as int < np;
+}
+
+spec fn stmt_ok(st: Statement, np: int, nr: int, nl: int) bool {
+    return (st.kind != ST_ASSIGN || st.place as int < np && st.rvalue as int < nr) && (st.kind != ST_STORAGE_LIVE && st.kind != ST_STORAGE_DEAD || st.a as int < nl);
+}
+
+spec fn rval_op_ok(r: Rvalue, no: int, np: int) bool {
+    return (r.kind != RV_USE && r.kind != RV_UNARY && r.kind != RV_CAST || r.a as int < no) && (r.kind != RV_BINARY && r.kind != RV_REPEAT || r.a as int < no && r.b as int < no) && (r.kind != RV_REF && r.kind != RV_ADDR && r.kind != RV_LEN && r.kind != RV_DISCRIMINANT || r.a as int < np);
+}
+
+spec fn rval_ext_ok(r: Rvalue, no: int, np: int, nop: int) bool {
+    return (r.kind != RV_SLICE || r.a as int < np && (r.b == IR_NONE || r.b as int < no) && (r.item.node == IR_NONE || r.item.node as int < no)) && (r.kind != RV_AGGREGATE && r.kind != RV_CLOSURE && r.kind != RV_SIMD && (r.kind != RV_INTRINSIC || type_payload(
+        r.c,
+    )) || r.b == 0 || r.a as int + r.b as int <= nop);
+}
+
+spec fn blk_stmts_ok(bk: BasicBlock, ns: int, nb: int) bool {
+    return (bk.stmt_len == 0 || bk.stmt_start as int + bk.stmt_len as int <= ns) && (bk.term.kind != TM_GOTO && bk.term.kind != TM_DROP && bk.term.kind != TM_ASSERT && bk.term.kind != TM_SWITCH && bk.term.kind != TM_CALL || bk.term.t0 as int < nb);
+}
+
+spec fn blk_term_ok(bk: BasicBlock, np: int, no: int, nsw: int, nop: int, ndp: int) bool {
+    return (bk.term.kind != TM_DROP || bk.term.a as int < np) && (bk.term.kind != TM_ASSERT && bk.term.kind != TM_SWITCH || bk.term.a as int < no) && (bk.term.kind != TM_SWITCH || bk.term.sw_len == 0 || bk.term.sw_start as int + bk.term.sw_len as int <= nsw) && (bk.term.kind != TM_CALL || (bk.term.a == IR_NONE || bk.term.a as int < no) && (bk.term.args_len == 0 || bk.term.args_start as int + bk.term.args_len as int <= nop) && (bk.term.dests_len == 0 || bk.term.dests_start as int + bk.term.dests_len as int <= ndp));
+}
+
+spec fn op_pool_ok(oi: OperandId, no: int) bool {
+    return oi == IR_NONE || oi as int < no;
+}
+
+spec fn dp_pool_ok(pi: PlaceId, np: int) bool {
+    return pi == IR_NONE || pi as int < np;
+}
+
+spec fn sw_pool_ok(pair: u64, nb: int) bool {
+    return (pair & 0xFFFFFFFFu64) as int < nb;
+}
+
+const fn check_places(t: &CoreTables)
+    panics if true
+    ensures forall p in 0..t.places.view().len() {
+        place_ok(t.places.view()[p], t.locals.view().len(), t.projections.view().len())
     }
-    if c >= 97 && c <= 102 {
-        return c - 87;
+{
+    let nl = t.locals.len();
+    let nj = t.projections.len();
+    for p in 0..t.places.len()
+        invariant forall q in 0..p as int { place_ok(t.places.view()[q], nl as int, nj as int) }
+    {
+        let pl = t.places.at(p);
+        if pl.base as usize >= nl || pl.proj_len != 0 && (pl.proj_start as usize > nj || pl.proj_len as usize > nj - pl.proj_start as usize) {
+            panic("CoreArena::seal: bad place");
+        }
     }
-    if c >= 65 && c <= 70 {
-        return c - 55;
+}
+
+const fn check_projs(t: &CoreTables)
+    panics if true
+    ensures forall j in 0..t.projections.view().len() { proj_ok(t.projections.view()[j], t.operands.view().len()) }
+{
+    let no = t.operands.len();
+    for j in 0..t.projections.len()
+        invariant forall q in 0..j as int { proj_ok(t.projections.view()[q], no as int) }
+    {
+        let pj = t.projections.at(j);
+        if pj.kind == PJ_INDEX_OP && pj.data as usize >= no {
+            panic("CoreArena::seal: bad projection");
+        }
     }
-    return -1;
+}
+
+const fn check_opers(t: &CoreTables)
+    panics if true
+    ensures forall o in 0..t.operands.view().len() {
+        oper_ok(t.operands.view()[o], t.constants.view().len(), t.places.view().len())
+    }
+{
+    let nc = t.constants.len();
+    let np = t.places.len();
+    for o in 0..t.operands.len()
+        invariant forall q in 0..o as int { oper_ok(t.operands.view()[q], nc as int, np as int) }
+    {
+        let op = t.operands.at(o);
+        if op.kind == OP_CONST {
+            if op.data as usize >= nc {
+                panic("CoreArena::seal: bad const operand");
+            }
+        } else if op.data as usize >= np {
+            panic("CoreArena::seal: bad place operand");
+        }
+    }
+}
+
+const fn check_pools(t: &CoreTables)
+    panics if true
+    ensures forall j in 0..t.oper_pool.view().len() { op_pool_ok(t.oper_pool.view()[j], t.operands.view().len()) }
+    ensures forall j in 0..t.dest_pool.view().len() { dp_pool_ok(t.dest_pool.view()[j], t.places.view().len()) }
+    ensures forall j in 0..t.switch_pool.view().len() { sw_pool_ok(t.switch_pool.view()[j], t.blocks.view().len()) }
+{
+    let no = t.operands.len();
+    let np = t.places.len();
+    let nb = t.blocks.len();
+    for j in 0..t.oper_pool.len()
+        invariant forall q in 0..j as int { op_pool_ok(t.oper_pool.view()[q], no as int) }
+    {
+        let oi = t.oper_pool[j];
+        if oi != IR_NONE && oi as usize >= no {
+            panic("CoreArena::seal: bad oper_pool");
+        }
+    }
+    for j in 0..t.dest_pool.len()
+        invariant forall q in 0..j as int { dp_pool_ok(t.dest_pool.view()[q], np as int) }
+    {
+        let pi = t.dest_pool[j];
+        if pi != IR_NONE && pi as usize >= np {
+            panic("CoreArena::seal: bad dest_pool");
+        }
+    }
+    for j in 0..t.switch_pool.len()
+        invariant forall q in 0..j as int { sw_pool_ok(t.switch_pool.view()[q], nb as int) }
+    {
+        if (t.switch_pool[j] & 0xFFFFFFFFu64) as usize >= nb {
+            panic("CoreArena::seal: bad switch_pool");
+        }
+    }
+}
+
+const fn check_stmts(t: &CoreTables)
+    panics if true
+    ensures forall s in 0..t.statements.view().len() {
+        stmt_ok(t.statements.view()[s], t.places.view().len(), t.rvalues.view().len(), t.locals.view().len())
+    }
+{
+    let np = t.places.len();
+    let nr = t.rvalues.len();
+    let nl = t.locals.len();
+    for s in 0..t.statements.len()
+        invariant forall q in 0..s as int { stmt_ok(t.statements.view()[q], np as int, nr as int, nl as int) }
+    {
+        let st = t.statements.at(s);
+        if st.kind == ST_ASSIGN && (st.place as usize >= np || st.rvalue as usize >= nr) {
+            panic("CoreArena::seal: bad assign stmt");
+        }
+        if (st.kind == ST_STORAGE_LIVE || st.kind == ST_STORAGE_DEAD) && st.a as usize >= nl {
+            panic("CoreArena::seal: bad storage stmt");
+        }
+    }
+}
+
+const fn check_rvals_op(t: &CoreTables)
+    panics if true
+    ensures forall r in 0..t.rvalues.view().len() {
+        rval_op_ok(t.rvalues.view()[r], t.operands.view().len(), t.places.view().len())
+    }
+{
+    let no = t.operands.len();
+    let np = t.places.len();
+    for r in 0..t.rvalues.len()
+        invariant forall q in 0..r as int { rval_op_ok(t.rvalues.view()[q], no as int, np as int) }
+    {
+        let rv0 = t.rvalues.at(r);
+        if (rv0.kind == RV_USE || rv0.kind == RV_UNARY || rv0.kind == RV_CAST) && rv0.a as usize >= no {
+            panic("CoreArena::seal: bad unary rvalue");
+        }
+        if (rv0.kind == RV_BINARY || rv0.kind == RV_REPEAT) && (rv0.a as usize >= no || rv0.b as usize >= no) {
+            panic("CoreArena::seal: bad binary rvalue");
+        }
+        if (rv0.kind == RV_REF || rv0.kind == RV_ADDR || rv0.kind == RV_LEN || rv0.kind == RV_DISCRIMINANT) && rv0.a as usize >= np {
+            panic("CoreArena::seal: bad place rvalue");
+        }
+    }
+}
+
+const fn check_rvals_ext(t: &CoreTables)
+    panics if true
+    ensures forall r in 0..t.rvalues.view().len() {
+        rval_ext_ok(t.rvalues.view()[r], t.operands.view().len(), t.places.view().len(), t.oper_pool.view().len())
+    }
+{
+    let no = t.operands.len();
+    let np = t.places.len();
+    let nop = t.oper_pool.len();
+    for r in 0..t.rvalues.len()
+        invariant forall q in 0..r as int { rval_ext_ok(t.rvalues.view()[q], no as int, np as int, nop as int) }
+    {
+        let rv0 = t.rvalues.at(r);
+        if rv0.kind == RV_SLICE && (rv0.a as usize >= np || rv0.b != IR_NONE && rv0.b as usize >= no || rv0.item.node != IR_NONE && rv0.item.node as usize >= no) {
+            panic("CoreArena::seal: bad slice rvalue");
+        }
+        if (rv0.kind == RV_AGGREGATE || rv0.kind == RV_CLOSURE || rv0.kind == RV_SIMD || rv0.kind == RV_INTRINSIC && !type_payload(
+            rv0.c,
+        )) && rv0.b != 0 && (rv0.a as usize > nop || rv0.b as usize > nop - rv0.a as usize) {
+            panic("CoreArena::seal: bad range rvalue");
+        }
+    }
+}
+
+const fn check_blocks_stmts(t: &CoreTables)
+    panics if true
+    ensures forall k in 0..t.blocks.view().len() {
+        blk_stmts_ok(t.blocks.view()[k], t.statements.view().len(), t.blocks.view().len())
+    }
+{
+    let ns = t.statements.len();
+    let nb = t.blocks.len();
+    for k in 0..nb
+        invariant forall q in 0..k as int { blk_stmts_ok(t.blocks.view()[q], ns as int, nb as int) }
+    {
+        let bk = t.blocks.at(k);
+        if bk.stmt_len != 0 && (bk.stmt_start as usize > ns || bk.stmt_len as usize > ns - bk.stmt_start as usize) {
+            panic("CoreArena::seal: bad block stmts");
+        }
+        let tk = bk.term.kind;
+        if (tk == TM_GOTO || tk == TM_DROP || tk == TM_ASSERT || tk == TM_SWITCH || tk == TM_CALL) && bk.term.t0 as usize >= nb {
+            panic("CoreArena::seal: bad block target");
+        }
+    }
+}
+
+const fn check_blocks_term(t: &CoreTables)
+    panics if true
+    ensures forall k in 0..t.blocks.view().len() {
+        blk_term_ok(
+            t.blocks.view()[k],
+            t.places.view().len(),
+            t.operands.view().len(),
+            t.switch_pool.view().len(),
+            t.oper_pool.view().len(),
+            t.dest_pool.view().len(),
+        )
+    }
+{
+    let nb = t.blocks.len();
+    let np = t.places.len();
+    let no = t.operands.len();
+    let nsw = t.switch_pool.len();
+    let nop = t.oper_pool.len();
+    let ndp = t.dest_pool.len();
+    for k in 0..nb
+        invariant forall q in 0..k as int {
+            blk_term_ok(t.blocks.view()[q], np as int, no as int, nsw as int, nop as int, ndp as int)
+        }
+    {
+        let tm = &t.blocks.at(k).term;
+        if tm.kind == TM_DROP && tm.a as usize >= np {
+            panic("CoreArena::seal: bad drop place");
+        }
+        if (tm.kind == TM_ASSERT || tm.kind == TM_SWITCH) && tm.a as usize >= no {
+            panic("CoreArena::seal: bad term operand");
+        }
+        if tm.kind == TM_SWITCH && tm.sw_len != 0 && (tm.sw_start as usize > nsw || tm.sw_len as usize > nsw - tm.sw_start as usize) {
+            panic("CoreArena::seal: bad switch range");
+        }
+        if tm.kind == TM_CALL {
+            if tm.a != IR_NONE && tm.a as usize >= no {
+                panic("CoreArena::seal: bad call operand");
+            }
+            if tm.args_len != 0 && (tm.args_start as usize > nop || tm.args_len as usize > nop - tm.args_start as usize) {
+                panic("CoreArena::seal: bad call args");
+            }
+            if tm.dests_len != 0 && (tm.dests_start as usize > ndp || tm.dests_len as usize > ndp - tm.dests_start as usize) {
+                panic("CoreArena::seal: bad call dests");
+            }
+        }
+    }
+}
+
+pub(package) struct CoreArena
+    invariant forall p in 0..self.t.places.view().len() {
+        place_ok(self.t.places.view()[p], self.t.locals.view().len(), self.t.projections.view().len())
+    }
+    invariant forall j in 0..self.t.projections.view().len() {
+        proj_ok(self.t.projections.view()[j], self.t.operands.view().len())
+    }
+    invariant forall o in 0..self.t.operands.view().len() {
+        oper_ok(self.t.operands.view()[o], self.t.constants.view().len(), self.t.places.view().len())
+    }
+    invariant forall j in 0..self.t.oper_pool.view().len() {
+        op_pool_ok(self.t.oper_pool.view()[j], self.t.operands.view().len())
+    }
+    invariant forall j in 0..self.t.dest_pool.view().len() {
+        dp_pool_ok(self.t.dest_pool.view()[j], self.t.places.view().len())
+    }
+    invariant forall j in 0..self.t.switch_pool.view().len() {
+        sw_pool_ok(self.t.switch_pool.view()[j], self.t.blocks.view().len())
+    }
+    invariant forall s in 0..self.t.statements.view().len() {
+        stmt_ok(
+            self.t.statements.view()[s],
+            self.t.places.view().len(),
+            self.t.rvalues.view().len(),
+            self.t.locals.view().len(),
+        )
+    }
+    invariant forall r in 0..self.t.rvalues.view().len() {
+        rval_op_ok(self.t.rvalues.view()[r], self.t.operands.view().len(), self.t.places.view().len())
+    }
+    invariant forall r in 0..self.t.rvalues.view().len() {
+        rval_ext_ok(
+            self.t.rvalues.view()[r],
+            self.t.operands.view().len(),
+            self.t.places.view().len(),
+            self.t.oper_pool.view().len(),
+        )
+    }
+    invariant forall k in 0..self.t.blocks.view().len() {
+        blk_stmts_ok(self.t.blocks.view()[k], self.t.statements.view().len(), self.t.blocks.view().len())
+    }
+    invariant forall k in 0..self.t.blocks.view().len() {
+        blk_term_ok(
+            self.t.blocks.view()[k],
+            self.t.places.view().len(),
+            self.t.operands.view().len(),
+            self.t.switch_pool.view().len(),
+            self.t.oper_pool.view().len(),
+            self.t.dest_pool.view().len(),
+        )
+    }
+{
+    t: CoreTables,
+}
+
+lemma copy_places_ok(a: Seq<Place>, b: Seq<Place>, nl: int, nj: int)
+    requires a == b && forall p in 0..a.len() { place_ok(a[p], nl, nj) }
+    ensures forall p in 0..b.len() { place_ok(b[p], nl, nj) }
+{}
+
+lemma copy_projs_ok(a: Seq<Projection>, b: Seq<Projection>, no: int)
+    requires a == b && forall j in 0..a.len() { proj_ok(a[j], no) }
+    ensures forall j in 0..b.len() { proj_ok(b[j], no) }
+{}
+
+lemma copy_opers_ok(a: Seq<Operand>, b: Seq<Operand>, nc: int, np: int)
+    requires a == b && forall o in 0..a.len() { oper_ok(a[o], nc, np) }
+    ensures forall o in 0..b.len() { oper_ok(b[o], nc, np) }
+{}
+
+lemma copy_op_pool_ok(a: Seq<OperandId>, b: Seq<OperandId>, no: int)
+    requires a == b && forall j in 0..a.len() { op_pool_ok(a[j], no) }
+    ensures forall j in 0..b.len() { op_pool_ok(b[j], no) }
+{}
+
+lemma copy_dp_pool_ok(a: Seq<PlaceId>, b: Seq<PlaceId>, np: int)
+    requires a == b && forall j in 0..a.len() { dp_pool_ok(a[j], np) }
+    ensures forall j in 0..b.len() { dp_pool_ok(b[j], np) }
+{}
+
+lemma copy_sw_pool_ok(a: Seq<u64>, b: Seq<u64>, nb: int)
+    requires a == b && forall j in 0..a.len() { sw_pool_ok(a[j], nb) }
+    ensures forall j in 0..b.len() { sw_pool_ok(b[j], nb) }
+{}
+
+lemma copy_stmts_ok(a: Seq<Statement>, b: Seq<Statement>, np: int, nr: int, nl: int)
+    requires a == b && forall s in 0..a.len() { stmt_ok(a[s], np, nr, nl) }
+    ensures forall s in 0..b.len() { stmt_ok(b[s], np, nr, nl) }
+{}
+
+lemma copy_rval_op_ok(a: Seq<Rvalue>, b: Seq<Rvalue>, no: int, np: int)
+    requires a == b && forall r in 0..a.len() { rval_op_ok(a[r], no, np) }
+    ensures forall r in 0..b.len() { rval_op_ok(b[r], no, np) }
+{}
+
+lemma copy_rval_ext_ok(a: Seq<Rvalue>, b: Seq<Rvalue>, no: int, np: int, nop: int)
+    requires a == b && forall r in 0..a.len() { rval_ext_ok(a[r], no, np, nop) }
+    ensures forall r in 0..b.len() { rval_ext_ok(b[r], no, np, nop) }
+{}
+
+lemma copy_blk_stmts_ok(a: Seq<BasicBlock>, b: Seq<BasicBlock>, ns: int, nb: int)
+    requires a == b && forall k in 0..a.len() { blk_stmts_ok(a[k], ns, nb) }
+    ensures forall k in 0..b.len() { blk_stmts_ok(b[k], ns, nb) }
+{}
+
+lemma copy_blk_term_ok(a: Seq<BasicBlock>, b: Seq<BasicBlock>, np: int, no: int, nsw: int, nop: int, ndp: int)
+    requires a == b && forall k in 0..a.len() { blk_term_ok(a[k], np, no, nsw, nop, ndp) }
+    ensures forall k in 0..b.len() { blk_term_ok(b[k], np, no, nsw, nop, ndp) }
+{}
+
+extend CoreArena {
+    pub(package) const fn empty() CoreArena {
+        return CoreArena { t: CoreTables::empty() };
+    }
+
+    pub(package) const fn unseal(self: &mut Self) CoreTables
+        ensures |r| r.locals.view().len() == old(self.locals_n()) && r.blocks.view().len() == old(self.blocks_n()) && r.statements.view().len() == old(self.stmts_n()) && r.places.view().len() == old(self.places_n()) && r.projections.view().len() == old(self.projs_n()) && r.operands.view().len() == old(self.operands_n()) && r.rvalues.view().len() == old(self.rvalues_n()) && r.constants.view().len() == old(self.consts_n()) && r.oper_pool.view().len() == old(self.oper_pool_n()) && r.dest_pool.view().len() == old(self.dest_pool_n()) && r.switch_pool.view().len() == old(self.switch_pool_n())
+    {
+        return replace(&mut self.t, CoreTables::empty());
+    }
+
+    pub(package) const fn seal(t: CoreTables) CoreArena
+        panics if true
+        ensures |r| r.locals_n() == old(t.locals.view().len()) && r.blocks_n() == old(t.blocks.view().len()) && r.stmts_n() == old(t.statements.view().len()) && r.places_n() == old(t.places.view().len()) && r.projs_n() == old(t.projections.view().len()) && r.operands_n() == old(t.operands.view().len()) && r.rvalues_n() == old(t.rvalues.view().len()) && r.consts_n() == old(t.constants.view().len()) && r.oper_pool_n() == old(t.oper_pool.view().len()) && r.dest_pool_n() == old(t.dest_pool.view().len()) && r.switch_pool_n() == old(t.switch_pool.view().len())
+    {
+        check_places(&t);
+        check_projs(&t);
+        check_opers(&t);
+        check_pools(&t);
+        check_stmts(&t);
+        check_rvals_op(&t);
+        check_rvals_ext(&t);
+        check_blocks_stmts(&t);
+        check_blocks_term(&t);
+        return CoreArena { t: t };
+    }
+
+    pub(package) const fn seal_empty(t: CoreTables) CoreArena
+        requires t.locals.view().len() == 0 && t.blocks.view().len() == 0 && t.statements.view().len() == 0
+        requires t.places.view().len() == 0 && t.projections.view().len() == 0 && t.operands.view().len() == 0
+        requires t.rvalues.view().len() == 0 && t.constants.view().len() == 0 && t.oper_pool.view().len() == 0
+        requires t.dest_pool.view().len() == 0 && t.switch_pool.view().len() == 0
+    {
+        return CoreArena { t: t };
+    }
+
+    const fn seal_same(src: &CoreArena, t: CoreTables) CoreArena
+        requires t.locals.view() == src.t.locals.view() && t.blocks.view() == src.t.blocks.view()
+        requires t.statements.view() == src.t.statements.view() && t.places.view() == src.t.places.view()
+        requires t.projections.view() == src.t.projections.view() && t.operands.view() == src.t.operands.view()
+        requires t.rvalues.view() == src.t.rvalues.view() && t.constants.view() == src.t.constants.view()
+        requires t.oper_pool.view() == src.t.oper_pool.view() && t.dest_pool.view() == src.t.dest_pool.view()
+        requires t.switch_pool.view() == src.t.switch_pool.view()
+    {
+        copy_places_ok(src.t.places.view(), t.places.view(), t.locals.view().len(), t.projections.view().len());
+        copy_projs_ok(src.t.projections.view(), t.projections.view(), t.operands.view().len());
+        copy_opers_ok(src.t.operands.view(), t.operands.view(), t.constants.view().len(), t.places.view().len());
+        copy_op_pool_ok(src.t.oper_pool.view(), t.oper_pool.view(), t.operands.view().len());
+        copy_dp_pool_ok(src.t.dest_pool.view(), t.dest_pool.view(), t.places.view().len());
+        copy_sw_pool_ok(src.t.switch_pool.view(), t.switch_pool.view(), t.blocks.view().len());
+        copy_stmts_ok(
+            src.t.statements.view(),
+            t.statements.view(),
+            t.places.view().len(),
+            t.rvalues.view().len(),
+            t.locals.view().len(),
+        );
+        copy_rval_op_ok(src.t.rvalues.view(), t.rvalues.view(), t.operands.view().len(), t.places.view().len());
+        copy_rval_ext_ok(
+            src.t.rvalues.view(),
+            t.rvalues.view(),
+            t.operands.view().len(),
+            t.places.view().len(),
+            t.oper_pool.view().len(),
+        );
+        copy_blk_stmts_ok(src.t.blocks.view(), t.blocks.view(), t.statements.view().len(), t.blocks.view().len());
+        copy_blk_term_ok(
+            src.t.blocks.view(),
+            t.blocks.view(),
+            t.places.view().len(),
+            t.operands.view().len(),
+            t.switch_pool.view().len(),
+            t.oper_pool.view().len(),
+            t.dest_pool.view().len(),
+        );
+        return CoreArena { t: t };
+    }
+
+    pub(package) fn remap_types(self: &mut Self, map: &Vector<TypeId>)
+        panics if true
+    {
+        let nl = self.t.locals.len();
+        let nj = self.t.projections.len();
+        let no = self.t.operands.len();
+        let nc = self.t.constants.len();
+        let np = self.t.places.len();
+        let ns = self.t.statements.len();
+        let nb = self.t.blocks.len();
+        let nsw = self.t.switch_pool.len();
+        let nop = self.t.oper_pool.len();
+        let ndp = self.t.dest_pool.len();
+        remap_locals_vec(&mut self.t.locals, map);
+        remap_places_vec(&mut self.t.places, map, nl, nj);
+        remap_projs_vec(&mut self.t.projections, map, no);
+        remap_opers_vec(&mut self.t.operands, map, nc, np);
+        remap_consts_vec(&mut self.t.constants, map);
+        remap_blocks_vec(&mut self.t.blocks, map, ns, nb, np, no, nsw, nop, ndp);
+        remap_rvals_vec(&mut self.t.rvalues, map, no, np, nop);
+    }
+
+    pub(package) fn compact_from(src: &CoreArena) CoreArena
+        panics if true
+    {
+        let t = CoreTables {
+            locals: exact(&src.t.locals),
+            blocks: exact(&src.t.blocks),
+            statements: exact(&src.t.statements),
+            places: exact(&src.t.places),
+            projections: exact(&src.t.projections),
+            operands: exact(&src.t.operands),
+            rvalues: exact(&src.t.rvalues),
+            constants: exact(&src.t.constants),
+            oper_pool: exact(&src.t.oper_pool),
+            dest_pool: exact(&src.t.dest_pool),
+            switch_pool: exact(&src.t.switch_pool),
+        };
+        return CoreArena::seal_same(src, t);
+    }
+
+    pub(package) fn reserve_pools(
+        self: &mut Self,
+        locals: usize,
+        blocks: usize,
+        statements: usize,
+        places: usize,
+        projections: usize,
+        operands: usize,
+        rvalues: usize,
+        constants: usize,
+        oper_pool: usize,
+        dest_pool: usize,
+        switch_pool: usize,
+    ) {
+        self.t.locals.reserve_exact(locals);
+        self.t.blocks.reserve_exact(blocks);
+        self.t.statements.reserve_exact(statements);
+        self.t.places.reserve_exact(places);
+        self.t.projections.reserve_exact(projections);
+        self.t.operands.reserve_exact(operands);
+        self.t.rvalues.reserve_exact(rvalues);
+        self.t.constants.reserve_exact(constants);
+        self.t.oper_pool.reserve_exact(oper_pool);
+        self.t.dest_pool.reserve_exact(dest_pool);
+        self.t.switch_pool.reserve_exact(switch_pool);
+    }
+
+    pub(package) const fn retained_bytes(self: &Self) usize {
+        let mut n = self.t.locals.capacity() * sizeof(LocalDecl) + self.t.blocks.capacity() * sizeof(BasicBlock);
+        n += self.t.statements.capacity() * sizeof(Statement) + self.t.places.capacity() * sizeof(Place);
+        n += self.t.projections.capacity() * sizeof(Projection) + self.t.operands.capacity() * sizeof(Operand);
+        n += self.t.rvalues.capacity() * sizeof(Rvalue) + self.t.constants.capacity() * sizeof(Constant);
+        n += (self.t.oper_pool.capacity() + self.t.dest_pool.capacity()) * 4 + self.t.switch_pool.capacity() * 8;
+        return n;
+    }
+
+    pub(package) spec fn locals_n(self: &Self) int {
+        return self.t.locals.view().len();
+    }
+
+    pub(package) spec fn blocks_n(self: &Self) int {
+        return self.t.blocks.view().len();
+    }
+
+    pub(package) spec fn stmts_n(self: &Self) int {
+        return self.t.statements.view().len();
+    }
+
+    pub(package) spec fn places_n(self: &Self) int {
+        return self.t.places.view().len();
+    }
+
+    pub(package) spec fn projs_n(self: &Self) int {
+        return self.t.projections.view().len();
+    }
+
+    pub(package) spec fn operands_n(self: &Self) int {
+        return self.t.operands.view().len();
+    }
+
+    pub(package) spec fn rvalues_n(self: &Self) int {
+        return self.t.rvalues.view().len();
+    }
+
+    pub(package) spec fn consts_n(self: &Self) int {
+        return self.t.constants.view().len();
+    }
+
+    pub(package) spec fn oper_pool_n(self: &Self) int {
+        return self.t.oper_pool.view().len();
+    }
+
+    pub(package) spec fn dest_pool_n(self: &Self) int {
+        return self.t.dest_pool.view().len();
+    }
+
+    pub(package) spec fn switch_pool_n(self: &Self) int {
+        return self.t.switch_pool.view().len();
+    }
 }

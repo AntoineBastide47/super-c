@@ -278,6 +278,12 @@ extend Printer {
         if b.ct {
             out.push_str("  ct\n");
         }
+        if (b.pflags & PF_TOTAL) != 0 {
+            out.push_str("  total\n");
+        }
+        if b.seed_ret_flags != 0 || b.seed_ret_rel != 0 {
+            out.format_into("  retseed {} {} {} {}\n", b.seed_ret_flags, b.seed_ret_rel, b.seed_ret_lo, b.seed_ret_hi);
+        }
         if b.cpu.own {
             let k = b.cpu;
             out.format_into(
@@ -501,8 +507,35 @@ extend Printer {
             out.push_str(rmw_name(t.aux >> 4));
         } else if t.op == O_MEMCPY && t.aux == MEM_OVERLAP {
             out.push_str(".overlap");
+        } else if (t.op == O_ADD || t.op == O_SUB || t.op == O_MUL || t.op == O_SHL || t.op == O_NEG) && t.aux != 0 {
+            if (t.aux & ARITH_NUW) != 0 {
+                out.push_str(".nuw");
+            }
+            if (t.aux & ARITH_NSW) != 0 {
+                out.push_str(".nsw");
+            }
+        } else if (t.op == O_SDIV || t.op == O_UDIV) && t.aux == DIV_EXACT {
+            out.push_str(".exact");
         } else if t.op == O_LSHR && t.aux == SH_EXACT {
             out.push_str(".exact");
+        } else if t.op == O_ASSUME && t.aux != 0 {
+            if (t.aux & AK_MASK) == AK_FLOAT {
+                out.push_str(".float");
+                if (t.aux & AF_NONNAN) != 0 {
+                    out.push_str(".nonnan");
+                }
+                if (t.aux & AF_FINITE) != 0 {
+                    out.push_str(".finite");
+                }
+                if (t.aux & AF_NONNEG) != 0 {
+                    out.push_str(".nonneg");
+                }
+                if (t.aux & AF_NO_NEG0) != 0 {
+                    out.push_str(".noneg0");
+                }
+            } else if (t.aux & AK_MASK) == AK_ALIGN {
+                out.format_into(".align.{}", 1u32 << (t.aux & 0x3F) as u32);
+            }
         } else if (t.op == O_CLZ || t.op == O_CTZ) && t.aux == CNT_NONZERO {
             out.push_str(".nz");
         } else if (t.op == O_FPTOSI || t.op == O_FPTOUI) && t.aux == CV_UNCHECKED {

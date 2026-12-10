@@ -723,6 +723,24 @@ extend<'a> Parser<'a> {
                 self.body.ct = true;
                 return self.line_end_loc(&mut loc);
             }
+            if w == "total" {
+                self.body.pflags |= PF_TOTAL;
+                return self.line_end_loc(&mut loc);
+            }
+            if w == "retseed" {
+                let mut fl: u32 = 0;
+                let mut rel: u32 = 0;
+                let mut lo: i64 = 0;
+                let mut hi: i64 = 0;
+                if !self.uint(&mut fl) || fl > 255 || !self.uint(&mut rel) || !self.int(&mut lo) || !self.int(&mut hi) {
+                    return self.fail("expected 'retseed <flags> <rel> <lo> <hi>'");
+                }
+                self.body.seed_ret_flags = fl as u8;
+                self.body.seed_ret_rel = rel;
+                self.body.seed_ret_lo = lo;
+                self.body.seed_ret_hi = hi;
+                return self.line_end_loc(&mut loc);
+            }
             if w == "cpu" {
                 // `cpu <register bytes> <vec_bits> <vec_perm3> <vec_mulw> <vec_dot> <flags> <half>`: the
                 // processor facts of a body compiled for more features than the build (`Body.cpu`,
@@ -1201,9 +1219,66 @@ extend<'a> Parser<'a> {
                 t.aux |= MULW_HIGH;
                 pi += 1;
             }
+        } else if (op == O_ADD || op == O_SUB || op == O_MUL || op == O_SHL || op == O_NEG) && pi < self.parts.len() && (self.parts[pi] == "nuw" || self.parts[pi] == "nsw") {
+            if self.parts[pi] == "nuw" {
+                t.aux |= ARITH_NUW;
+                pi += 1;
+            }
+            if pi < self.parts.len() && self.parts[pi] == "nsw" {
+                t.aux |= ARITH_NSW;
+                pi += 1;
+            }
+        } else if (op == O_SDIV || op == O_UDIV) && pi < self.parts.len() && self.parts[pi] == "exact" {
+            t.aux = DIV_EXACT;
+            pi += 1;
         } else if op == O_LSHR && pi < self.parts.len() && self.parts[pi] == "exact" {
             t.aux = SH_EXACT;
             pi += 1;
+        } else if op == O_ASSUME && pi < self.parts.len() {
+            if self.parts[pi] == "float" {
+                pi += 1;
+                let mut ff: u16 = 0;
+                while pi < self.parts.len() {
+                    if self.parts[pi] == "nonnan" {
+                        ff |= AF_NONNAN;
+                    } else if self.parts[pi] == "finite" {
+                        ff |= AF_FINITE;
+                    } else if self.parts[pi] == "nonneg" {
+                        ff |= AF_NONNEG;
+                    } else if self.parts[pi] == "noneg0" {
+                        ff |= AF_NO_NEG0;
+                    } else {
+                        return self.fail("unknown assume.float flag");
+                    }
+                    pi += 1;
+                }
+                if ff == 0 {
+                    return self.fail("expected at least one assume.float flag");
+                }
+                t.aux = AK_FLOAT | ff;
+            } else if self.parts[pi] == "align" {
+                pi += 1;
+                if pi >= self.parts.len() {
+                    return self.fail("expected alignment after 'assume.align'");
+                }
+                let mut av: u64 = 0;
+                let d = self.parts[pi];
+                if d.len() == 0 {
+                    return self.fail("expected alignment");
+                }
+                for q in 0..d.len() {
+                    let c = d.byte_at(q);
+                    if c < b'0' || c > b'9' {
+                        return self.fail("expected numeric alignment");
+                    }
+                    av = av * 10 + (c - b'0') as u64;
+                }
+                if av < 2 || (av & av - 1) != 0 || av > 1u64 << 30 {
+                    return self.fail("alignment must be a power of 2 in 2..=2^30");
+                }
+                t.aux = AK_ALIGN | av.trailing_zeros() as u16;
+                pi += 1;
+            }
         } else if (op == O_CLZ || op == O_CTZ) && pi < self.parts.len() && self.parts[pi] == "nz" {
             t.aux = CNT_NONZERO;
             pi += 1;

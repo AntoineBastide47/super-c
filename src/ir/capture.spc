@@ -88,6 +88,13 @@ extend CaptureStore {
         return x != ir::IR_NONE && i < 64 && (self.esc[x as usize] >> i as u64 & 1) == 0;
     }
 
+    /// Whether any kept body call `t` may run can capture a pointer reached from argument `i` past
+    /// the call (false when no kept body answers for `t`).
+    pub(package) fn may_keep(self: &Self, pkg: *const loader::Package, t: &ir::Terminator, i: u32) bool {
+        let x = self.entry(target(pkg, t));
+        return x != ir::IR_NONE && (i >= 64 || (self.esc[x as usize] >> i as u64 & 1) != 0);
+    }
+
     /// Whether no result of call `t` may point into what its argument `i` points into (each kept body it
     /// may run returns no pointer from parameter `i`).
     pub(package) fn returns_none(self: &Self, pkg: *const loader::Package, t: &ir::Terminator, i: u32) bool {
@@ -173,8 +180,8 @@ extend CaptureStore {
                     views.push(x as u32);
                 }
             }
-            for k in 0..b.blocks.len() {
-                let t = b.blocks.at(k).term;
+            for k in 0..b.blocks_len() {
+                let t = b.block(k as u32).term;
                 let e = if t.kind == ir::TM_CALL {
                     self.entry(target(pkg, &t))
                 } else {
@@ -349,7 +356,7 @@ fn group_of(pkg: *const loader::Package, d: DefId) u64 {
 fn scalar_result(pkg: *const loader::Package, b: &ir::CoreBody) bool {
     let da = unsafe &*(&*pkg).module_ast_const(b.module);
     for i in 0..b.returns {
-        if i as usize < b.locals.len() && da.type_at(b.locals.at(i as usize).ty).kind != TypeKind::TYPE_BUILTIN {
+        if i as usize < b.locals_len() && da.type_at(b.local(i).ty).kind != TypeKind::TYPE_BUILTIN {
             return false;
         }
     }
@@ -358,12 +365,12 @@ fn scalar_result(pkg: *const loader::Package, b: &ir::CoreBody) bool {
 
 // Whether body `b` returns one value of a prelude struct (a view: a slice, a string).
 fn view_result(pkg: *const loader::Package, b: &ir::CoreBody) bool {
-    if b.returns != 1 || b.locals.len() == 0 {
+    if b.returns != 1 || b.locals_len() == 0 {
         return false;
     }
     let p = unsafe &*pkg;
     let da = unsafe &*p.module_ast_const(b.module);
-    let y = *da.type_at(b.locals.at(0).ty);
+    let y = *da.type_at(b.local(0).ty);
     let m = if y.kind == TypeKind::TYPE_STRUCT {
         y.module
     } else if y.kind == TypeKind::TYPE_INSTANCE {
@@ -420,7 +427,7 @@ pub(package) fn view_len_operand(pkg: *const loader::Package, b: &ir::CoreBody, 
     let da = unsafe &*pk.module_ast_const(rv.item.module);
     let members = da.ext(rv.item.node).aggregate.members;
     for j in 0..members.len {
-        let opid = b.oper_pool[(rv.a + j) as usize];
+        let opid = b.oper_arg((rv.a + j) as usize);
         if opid != ir::IR_NONE && prelude_field(pkg, b, rv.target, unsafe da.list(members)[j as usize], "len") {
             return opid;
         }
@@ -450,11 +457,11 @@ const fn whole_op_local(b: &ir::CoreBody, opid: u32) u32 {
     if opid == ir::IR_NONE {
         return ir::IR_NONE;
     }
-    let op = *b.operands.at(opid as usize);
-    if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || b.places.at(op.data as usize).proj_len != 0 {
+    let op = b.operand(opid);
+    if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || b.place(op.data).proj_len != 0 {
         return ir::IR_NONE;
     }
-    return b.places.at(op.data as usize).base;
+    return b.place(op.data).base;
 }
 
 // The parameter whose value the length of every view body `b` returns equals, or IR_NONE: the result
@@ -465,7 +472,7 @@ const fn whole_op_local(b: &ir::CoreBody, opid: u32) u32 {
 // part, borrowed or addressed is not tracked. `lv` is scratch: per local the value it holds (`n`), then the view length
 // it holds (`n + l`).
 fn view_len_param(pkg: *const loader::Package, st: &CaptureStore, b: &ir::CoreBody, lv: &mut Vector<u32>) u32 {
-    let n = b.locals.len();
+    let n = b.locals_len();
     if b.has_reflect || b.has_lists {
         return ir::IR_NONE;
     }
@@ -481,18 +488,18 @@ fn view_len_param(pkg: *const loader::Package, st: &CaptureStore, b: &ir::CoreBo
     let mut settled = false;
     for _ in 0..SCAN_ROUNDS {
         let mut changed = false;
-        for k in 0..b.blocks.len() {
-            let bb = b.blocks.at(k);
+        for k in 0..b.blocks_len() {
+            let bb = b.block(k as u32);
             for si in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let s = *b.statements.at(si as usize);
+                let s = b.stmt(si);
                 if s.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let rv = b.rvalue(s.rvalue);
                 if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
-                    changed = lv_kill(lv, n, b.places.at(rv.a as usize).base as usize) || changed;
+                    changed = lv_kill(lv, n, b.place(rv.a).base as usize) || changed;
                 }
-                let pl = b.places.at(s.place as usize);
+                let pl = b.place(s.place);
                 let l = pl.base as usize;
                 let mut val = LV_NONE;
                 let mut vl = LV_NONE;
@@ -512,7 +519,7 @@ fn view_len_param(pkg: *const loader::Package, st: &CaptureStore, b: &ir::CoreBo
                 }
                 changed = lv_def(lv, n, l, val, vl) || changed;
             }
-            let t = b.blocks.at(k).term;
+            let t = b.block(k as u32).term;
             if t.kind != ir::TM_CALL {
                 continue;
             }
@@ -522,10 +529,10 @@ fn view_len_param(pkg: *const loader::Package, st: &CaptureStore, b: &ir::CoreBo
                 ir::IR_NONE
             };
             for i in 0..t.dests_len {
-                let pl = b.places.at(b.dest_pool[(t.dests_start + i) as usize] as usize);
+                let pl = b.place(b.dest_arg((t.dests_start + i) as usize));
                 let mut vl = LV_NONE;
                 if j < t.args_len && pl.proj_len == 0 {
-                    let q = whole_op_local(b, b.oper_pool[(t.args_start + j) as usize]);
+                    let q = whole_op_local(b, b.oper_arg((t.args_start + j) as usize));
                     if q != ir::IR_NONE {
                         vl = lv[q as usize];
                     }
@@ -609,21 +616,21 @@ fn op_bits(b: &ir::CoreBody, da: &Ast, src: &Vector<u64>, opid: u32) u64 {
     if opid == ir::IR_NONE {
         return 0;
     }
-    let op = *b.operands.at(opid as usize);
+    let op = b.operand(opid);
     if op.kind == ir::OP_CONST || derefs(b, da, op.data) != 0 {
         return 0;
     }
-    return src[b.places.at(op.data as usize).base as usize];
+    return src[b.place(op.data).base as usize];
 }
 
 // The number of derefs among place `pl`'s projections: an index of anything but an array or a vector
 // value (a pointer, a view) reads the storage it points at, as a deref does.
 fn derefs(b: &ir::CoreBody, da: &Ast, pl: u32) u32 {
-    let p = b.places.at(pl as usize);
+    let p = b.place(pl);
     let mut n: u32 = 0;
-    let mut ty = b.locals.at(p.base as usize).ty;
+    let mut ty = b.local(p.base).ty;
     for i in 0..p.proj_len {
-        let pj = b.projections.at((p.proj_start + i) as usize);
+        let pj = b.proj(p.proj_start + i);
         if pj.kind == ir::PJ_DEREF {
             n += 1;
         } else if pj.kind == ir::PJ_INDEX_OP || pj.kind == ir::PJ_INDEX_CONST {
@@ -644,7 +651,7 @@ fn place_bits(b: &ir::CoreBody, da: &Ast, src: &Vector<u64>, pl: u32) u64 {
     if derefs(b, da, pl) != 1 {
         return 0;
     }
-    return src[b.places.at(pl as usize).base as usize];
+    return src[b.place(pl).base as usize];
 }
 
 // Value `v` (bits) is written to place `pl`: a local, or a field of one, holds it (true when its bits
@@ -654,8 +661,8 @@ fn flow(b: &ir::CoreBody, da: &Ast, held: &mut Vector<u64>, o: &mut Scan, pl: u3
     if v == 0 {
         return false;
     }
-    let l = b.places.at(pl as usize).base as usize;
-    let ds = b.locals.at(l).storage;
+    let l = b.place(pl).base as usize;
+    let ds = b.local(l as u32).storage;
     if derefs(b, da, pl) != 0 || ds == ir::LS_STATIC_REF {
         o.esc |= v;
         return false;
@@ -685,7 +692,7 @@ fn scan(
     collect: bool,
 ) Scan {
     let da = unsafe &*(&*pkg).module_ast_const(b.module);
-    let nl = b.locals.len();
+    let nl = b.locals_len();
     held.truncate(0);
     held.resize_default(nl);
     let np = b.args.min(64);
@@ -695,7 +702,7 @@ fn scan(
         if l >= nl {
             break;
         }
-        let y = da.type_at(b.locals.at(l).ty);
+        let y = da.type_at(b.local(l as u32).ty);
         if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
             held[l] = 1u64 << i as u64;
             all |= held[l];
@@ -709,14 +716,14 @@ fn scan(
     // Each round adds bits to locals; a body the rounds do not settle lets every parameter escape.
     for _ in 0..SCAN_ROUNDS {
         let mut changed = false;
-        for k in 0..b.blocks.len() {
-            let bb = b.blocks.at(k);
+        for k in 0..b.blocks_len() {
+            let bb = b.block(k as u32);
             for si in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let s = *b.statements.at(si as usize);
+                let s = b.stmt(si);
                 if s.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let rv = b.rvalue(s.rvalue);
                 let mut v: u64 = 0;
                 if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY {
                     v = op_bits(b, da, held, rv.a);
@@ -733,19 +740,19 @@ fn scan(
                     v = place_bits(b, da, held, rv.a);
                     if derefs(b, da, rv.a) == 0 {
                         // The address of a local: a read through it is out of this scan's sight.
-                        o.esc |= held[b.places.at(rv.a as usize).base as usize];
+                        o.esc |= held[b.place(rv.a).base as usize];
                     }
                 } else if rv.kind == ir::RV_AGGREGATE {
                     // An aggregate holds what its operands hold: a field read of its local reads them.
                     for q in 0..rv.b {
-                        v |= op_bits(b, da, held, b.oper_pool[(rv.a + q) as usize]);
+                        v |= op_bits(b, da, held, b.oper_arg((rv.a + q) as usize));
                     }
                 } else if rv.kind == ir::RV_REPEAT || rv.kind == ir::RV_DYN {
                     o.esc |= op_bits(b, da, held, rv.a);
                 } else if ir::has_op_range(&rv) {
                     // Captured by a closure, or an operand of a vector operation or an intrinsic.
                     for q in 0..rv.b {
-                        o.esc |= op_bits(b, da, held, b.oper_pool[(rv.a + q) as usize]);
+                        o.esc |= op_bits(b, da, held, b.oper_arg((rv.a + q) as usize));
                     }
                 }
                 changed = flow(b, da, held, &mut o, s.place, v) || changed;
@@ -762,11 +769,11 @@ fn scan(
                 let mut v: u64 = 0;
                 for i in 0..t.args_len {
                     if i >= 64 || (rm >> i as u64 & 1) != 0 {
-                        v |= op_bits(b, da, held, b.oper_pool[(t.args_start + i) as usize]);
+                        v |= op_bits(b, da, held, b.oper_arg((t.args_start + i) as usize));
                     }
                 }
                 for i in 0..t.dests_len {
-                    changed = flow(b, da, held, &mut o, b.dest_pool[(t.dests_start + i) as usize], v) || changed;
+                    changed = flow(b, da, held, &mut o, b.dest_arg((t.dests_start + i) as usize), v) || changed;
                 }
             }
         }
@@ -781,16 +788,16 @@ fn scan(
     if !collect {
         return Scan { esc: o.esc | ~all, ret: o.ret | ~all };
     }
-    for k in 0..b.blocks.len() {
-        let t = b.blocks.at(k).term;
+    for k in 0..b.blocks_len() {
+        let t = b.block(k as u32).term;
         if t.kind == ir::TM_DROP {
             // The drop glue of a value behind a parameter, or of a local holding a pointer into one, gets
             // a pointer to it. A scalar, a pointer or a reference has none.
-            let dk = da.type_at(b.places.at(t.a as usize).ty).kind;
+            let dk = da.type_at(b.place(t.a).ty).kind;
             if dk != TypeKind::TYPE_BUILTIN && dk != TypeKind::TYPE_POINTER && dk != TypeKind::TYPE_REFERENCE {
                 o.esc |= place_bits(b, da, held, t.a);
                 if derefs(b, da, t.a) == 0 {
-                    o.esc |= held[b.places.at(t.a as usize).base as usize];
+                    o.esc |= held[b.place(t.a).base as usize];
                 }
             }
             continue;
@@ -800,7 +807,7 @@ fn scan(
         }
         let to = st.tgt[(st.blk[at as usize] + k as u32) as usize];
         for i in 0..t.args_len {
-            let v = op_bits(b, da, held, b.oper_pool[(t.args_start + i) as usize]) & ~o.esc;
+            let v = op_bits(b, da, held, b.oper_arg((t.args_start + i) as usize)) & ~o.esc;
             if v == 0 {
                 continue;
             }

@@ -98,11 +98,11 @@ fn is_sliceable(da: &Ast, sv: &SafeViews, ty0: TypeId) bool {
 
 // The def-chain mark of operand `opid` when it copies a whole local; 3 (poisoned) otherwise.
 const fn op_mark(b: &ir::CoreBody, marks: &Vector<u8>, opid: u32) u8 {
-    let o = *b.operands.at(opid as usize);
+    let o = b.operand(opid);
     if o.kind != ir::OP_COPY && o.kind != ir::OP_MOVE {
         return 3;
     }
-    let p = *b.places.at(o.data as usize);
+    let p = b.place(o.data);
     if p.proj_len != 0 {
         return 3;
     }
@@ -138,7 +138,7 @@ const fn lane_class(da: &Ast, y: &Ty) u8 {
 fn vec_types(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue) str<'static> {
     let res = *da.type_at(r.target);
     if r.kind == ir::RV_BINARY || r.kind == ir::RV_UNARY || r.kind == ir::RV_CAST && r.b == ir::CAST_NUMERIC {
-        let a = *da.type_at(b.operands.at(r.a as usize).ty);
+        let a = *da.type_at(b.operand(r.a).ty);
         if a.kind != TypeKind::TYPE_SIMD && res.kind != TypeKind::TYPE_SIMD {
             return "";
         }
@@ -153,11 +153,11 @@ fn vec_types(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue) str<'static> {
         let shift = t == tt::TokenType::LeftShift || t == tt::TokenType::RightShift;
         let int_only = shift || t == tt::TokenType::Percent || t == tt::TokenType::Ampersand || t == tt::TokenType::Pipe || t == tt::TokenType::Caret || t == tt::TokenType::Tilde;
         let rhs = if r.kind == ir::RV_BINARY {
-            b.operands.at(r.b as usize).ty
+            b.operand(r.b).ty
         } else {
             r.target
         };
-        if r.target != b.operands.at(r.a as usize).ty || rhs != r.target && !(shift && rhs == a.as_data.arr.elem) {
+        if r.target != b.operand(r.a).ty || rhs != r.target && !(shift && rhs == a.as_data.arr.elem) {
             return "vector-operand-types";
         }
         if k != 0 && (int_only && k == 3 || r.kind == ir::RV_UNARY && t == tt::TokenType::Minus && k == 2) {
@@ -171,7 +171,7 @@ fn vec_types(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue) str<'static> {
     let op = ir::simd_op(r.c);
     let mut tys: [TypeId; 4] = [TYPE_NONE; 4];
     for k in 0..r.b {
-        unsafe tys[k as usize] = b.operands.at(b.oper_pool[(r.a + k) as usize] as usize).ty;
+        unsafe tys[k as usize] = b.operand(b.oper_arg((r.a + k) as usize)).ty;
     }
     // The vector operand: the stored one, the last of the masked forms, the choice's first, else
     // operand 0 (the result for `iota` and the loads).
@@ -347,61 +347,45 @@ fn lane_rules(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue, tys: &[TypeId; 4], v: 
 }
 
 /// First violated rule as a static string, or "" when the body verifies.
-pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::Package) str<'static> {
-    if b.blocks.len() == 0 {
-        return "no-blocks";
-    }
-    if b.entry as usize >= b.blocks.len() {
-        return "entry-out-of-range";
-    }
-    for i in 0..b.locals.len() {
-        if b.locals.at(i).ty as usize >= type_bound {
-            return "local-type-out-of-range";
-        }
-    }
-    for i in 0..b.places.len() {
-        let p = b.places.at(i);
-        if p.base as usize >= b.locals.len() {
+/// Check index ranges on unsealed `CoreTables` (enforced by `CoreArena::seal` for `CoreBody`).
+pub(package) const fn verify_tables(t: &ir::CoreTables) str<'static> {
+    for i in 0..t.places.len() {
+        let p = t.places[i];
+        if p.base as usize >= t.locals.len() {
             return "place-base-out-of-range";
         }
-        if p.proj_len != 0 && (p.proj_start + p.proj_len) as usize > b.projections.len() {
+        if p.proj_len != 0 && (p.proj_start + p.proj_len) as usize > t.projections.len() {
             return "place-proj-out-of-range";
         }
     }
-    for i in 0..b.projections.len() {
-        let pj = b.projections.at(i);
-        if pj.kind == ir::PJ_INDEX_OP && pj.data as usize >= b.operands.len() {
+    for i in 0..t.projections.len() {
+        let pj = t.projections[i];
+        if pj.kind == ir::PJ_INDEX_OP && pj.data as usize >= t.operands.len() {
             return "proj-index-operand";
         }
-        if pj.ty as usize >= type_bound {
-            return "proj-type-out-of-range";
-        }
     }
-    for i in 0..b.operands.len() {
-        let o = b.operands.at(i);
+    for i in 0..t.operands.len() {
+        let o = t.operands[i];
         if o.kind == ir::OP_COPY || o.kind == ir::OP_MOVE {
-            if o.data as usize >= b.places.len() {
+            if o.data as usize >= t.places.len() {
                 return "operand-place-out-of-range";
             }
-        } else if o.data as usize >= b.constants.len() {
+        } else if o.data as usize >= t.constants.len() {
             return "operand-const-out-of-range";
         }
     }
-    for i in 0..b.rvalues.len() {
-        let r = b.rvalues.at(i);
+    for i in 0..t.rvalues.len() {
+        let r = t.rvalues[i];
         if r.kind == ir::RV_USE || r.kind == ir::RV_UNARY || r.kind == ir::RV_CAST {
-            if r.a as usize >= b.operands.len() {
+            if r.a as usize >= t.operands.len() {
                 return "rvalue-operand-out-of-range";
             }
-            if r.kind == ir::RV_CAST && r.b > ir::CAST_UNCHECKED {
-                return "cast-kind";
-            }
         } else if r.kind == ir::RV_BINARY || r.kind == ir::RV_REPEAT {
-            if r.a as usize >= b.operands.len() || r.b as usize >= b.operands.len() {
+            if r.a as usize >= t.operands.len() || r.b as usize >= t.operands.len() {
                 return "rvalue-operand-out-of-range";
             }
         } else if r.kind == ir::RV_REF || r.kind == ir::RV_ADDR || r.kind == ir::RV_LEN || r.kind == ir::RV_DISCRIMINANT {
-            if r.a as usize >= b.places.len() {
+            if r.a as usize >= t.places.len() {
                 return "rvalue-place-out-of-range";
             }
         } else if r.kind == ir::RV_INTRINSIC && ir::is_check(r.c) {
@@ -409,11 +393,144 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
             if r.b != want {
                 return "check-operand-count";
             }
-            if r.a as usize + want as usize > b.oper_pool.len() {
+            if r.a as usize + want as usize > t.oper_pool.len() {
                 return "check-operand-out-of-range";
             }
             for k in 0..want {
-                if b.oper_pool[(r.a + k) as usize] as usize >= b.operands.len() {
+                if t.oper_pool[(r.a + k) as usize] as usize >= t.operands.len() {
+                    return "check-operand-out-of-range";
+                }
+            }
+        }
+    }
+    for i in 0..t.statements.len() {
+        let s = t.statements[i];
+        if s.kind == ir::ST_ASSIGN {
+            if s.place as usize >= t.places.len() {
+                return "stmt-place-out-of-range";
+            }
+            if s.rvalue as usize >= t.rvalues.len() {
+                return "stmt-rvalue-out-of-range";
+            }
+        } else if s.kind == ir::ST_STORAGE_LIVE || s.kind == ir::ST_STORAGE_DEAD {
+            if s.a as usize >= t.locals.len() {
+                return "storage-local-out-of-range";
+            }
+        }
+    }
+    for i in 0..t.blocks.len() {
+        let blk = t.blocks[i];
+        if blk.stmt_len != 0 && (blk.stmt_start + blk.stmt_len) as usize > t.statements.len() {
+            return "block-stmts-out-of-range";
+        }
+        let tm = &blk.term;
+        if tm.kind == ir::TM_GOTO || tm.kind == ir::TM_DROP || tm.kind == ir::TM_ASSERT {
+            if tm.t0 as usize >= t.blocks.len() {
+                return "successor-out-of-range";
+            }
+        } else if tm.kind == ir::TM_SWITCH {
+            if tm.a as usize >= t.operands.len() {
+                return "switch-operand";
+            }
+            if tm.t0 as usize >= t.blocks.len() {
+                return "switch-otherwise";
+            }
+            for k in 0..tm.sw_len {
+                let pair = t.switch_pool[(tm.sw_start + k) as usize];
+                if (pair & 0xFFFFFFFFu64) as usize >= t.blocks.len() {
+                    return "switch-target";
+                }
+            }
+        } else if tm.kind == ir::TM_CALL {
+            if tm.t0 as usize >= t.blocks.len() {
+                return "call-successor";
+            }
+            if tm.a != ir::IR_NONE && tm.a as usize >= t.operands.len() {
+                return "call-callee-operand";
+            }
+            if tm.args_len != 0 && (tm.args_start + tm.args_len) as usize > t.oper_pool.len() {
+                return "call-args-out-of-range";
+            }
+            if tm.dests_len != 0 && (tm.dests_start + tm.dests_len) as usize > t.dest_pool.len() {
+                return "call-dests-out-of-range";
+            }
+            for k in 0..tm.dests_len {
+                if t.dest_pool[(tm.dests_start + k) as usize] as usize >= t.places.len() {
+                    return "call-dest-place";
+                }
+            }
+        }
+    }
+    return "";
+}
+
+pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::Package) str<'static> {
+    if b.blocks_len() == 0 {
+        return "no-blocks";
+    }
+    if b.entry as usize >= b.blocks_len() {
+        return "entry-out-of-range";
+    }
+    for i in 0..b.locals_len() {
+        if b.local(i as u32).ty as usize >= type_bound {
+            return "local-type-out-of-range";
+        }
+    }
+    for i in 0..b.places_len() {
+        let p = b.place(i as u32);
+        if p.base as usize >= b.locals_len() {
+            return "place-base-out-of-range";
+        }
+        if p.proj_len != 0 && (p.proj_start + p.proj_len) as usize > b.projs_len() {
+            return "place-proj-out-of-range";
+        }
+    }
+    for i in 0..b.projs_len() {
+        let pj = b.proj(i as u32);
+        if pj.kind == ir::PJ_INDEX_OP && pj.data as usize >= b.operands_len() {
+            return "proj-index-operand";
+        }
+        if pj.ty as usize >= type_bound {
+            return "proj-type-out-of-range";
+        }
+    }
+    for i in 0..b.operands_len() {
+        let o = b.operand(i as u32);
+        if o.kind == ir::OP_COPY || o.kind == ir::OP_MOVE {
+            if o.data as usize >= b.places_len() {
+                return "operand-place-out-of-range";
+            }
+        } else if o.data as usize >= b.consts_len() {
+            return "operand-const-out-of-range";
+        }
+    }
+    for i in 0..b.rvalues_len() {
+        let r = b.rvalue(i as u32);
+        if r.kind == ir::RV_USE || r.kind == ir::RV_UNARY || r.kind == ir::RV_CAST {
+            if r.a as usize >= b.operands_len() {
+                return "rvalue-operand-out-of-range";
+            }
+            if r.kind == ir::RV_CAST && r.b > ir::CAST_UNCHECKED {
+                return "cast-kind";
+            }
+        } else if r.kind == ir::RV_BINARY || r.kind == ir::RV_REPEAT {
+            if r.a as usize >= b.operands_len() || r.b as usize >= b.operands_len() {
+                return "rvalue-operand-out-of-range";
+            }
+        } else if r.kind == ir::RV_REF || r.kind == ir::RV_ADDR || r.kind == ir::RV_LEN || r.kind == ir::RV_DISCRIMINANT {
+            if r.a as usize >= b.places_len() {
+                return "rvalue-place-out-of-range";
+            }
+        } else if r.kind == ir::RV_INTRINSIC && ir::is_check(r.c) {
+            let want = ir::check_arity(r.c);
+            if r.b != want {
+                return "check-operand-count";
+            }
+            if r.a as usize + want as usize > b.oper_pool_len() {
+                return "check-operand-out-of-range";
+            }
+            for k in 0..want {
+                if b.oper_arg((r.a + k) as usize) as usize >= b.operands_len() {
                     return "check-operand-out-of-range";
                 }
             }
@@ -423,13 +540,13 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
                 return "intrinsic-type-out-of-range";
             }
         } else if r.kind == ir::RV_SLICE {
-            if r.a as usize >= b.places.len() {
+            if r.a as usize >= b.places_len() {
                 return "slice-place-out-of-range";
             }
-            if r.b != ir::IR_NONE && r.b as usize >= b.operands.len() {
+            if r.b != ir::IR_NONE && r.b as usize >= b.operands_len() {
                 return "slice-start-out-of-range";
             }
-            if r.item.node != ir::IR_NONE && r.item.node as usize >= b.operands.len() {
+            if r.item.node != ir::IR_NONE && r.item.node as usize >= b.operands_len() {
                 return "slice-end-out-of-range";
             }
         } else if r.kind == ir::RV_SIMD {
@@ -437,12 +554,12 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
                 return "simd-code-or-arity";
             }
             for k in 0..r.b {
-                if (r.a + k) as usize >= b.oper_pool.len() || b.oper_pool[(r.a + k) as usize] as usize >= b.operands.len() {
+                if (r.a + k) as usize >= b.oper_pool_len() || b.oper_arg((r.a + k) as usize) as usize >= b.operands_len() {
                     return "rvalue-range-out-of-range";
                 }
             }
         } else if r.kind == ir::RV_AGGREGATE || r.kind == ir::RV_CLOSURE || r.kind == ir::RV_INTRINSIC {
-            if r.b != 0 && (r.a + r.b) as usize > b.oper_pool.len() {
+            if r.b != 0 && (r.a + r.b) as usize > b.oper_pool_len() {
                 return "rvalue-range-out-of-range";
             }
         } else if r.kind > ir::RV_SIMD {
@@ -452,70 +569,73 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
             return "rvalue-type-out-of-range";
         }
     }
-    for i in 0..b.statements.len() {
-        let s = b.statements.at(i);
+    for i in 0..b.stmts_len() {
+        let s = b.stmt(i as u32);
         if s.kind == ir::ST_ASSIGN {
-            if s.place as usize >= b.places.len() {
+            if s.place as usize >= b.places_len() {
                 return "stmt-place-out-of-range";
             }
-            if s.rvalue as usize >= b.rvalues.len() {
+            if s.rvalue as usize >= b.rvalues_len() {
                 return "stmt-rvalue-out-of-range";
             }
         }
         if s.kind == ir::ST_STORAGE_LIVE || s.kind == ir::ST_STORAGE_DEAD {
-            if s.a as usize >= b.locals.len() {
+            if s.a as usize >= b.locals_len() {
                 return "storage-local-out-of-range";
             }
         }
     }
     // Blocks: sealed, statement runs in range, successors exist, calls resolved.
-    for i in 0..b.blocks.len() {
-        let blk = b.blocks.at(i);
+    for i in 0..b.blocks_len() {
+        let blk = b.block(i as u32);
         if !blk.sealed {
             return "unsealed-block";
         }
-        if (blk.stmt_start + blk.stmt_len) as usize > b.statements.len() {
+        if (blk.stmt_start + blk.stmt_len) as usize > b.stmts_len() {
             return "block-stmts-out-of-range";
         }
         let t = &blk.term;
         if t.intr != ir::CI_NONE && t.kind != ir::TM_CALL {
             return "intrinsic-not-call";
         }
+        if t.proved != ir::CP_NONE && t.kind != ir::TM_CALL && !(t.kind == ir::TM_ASSERT && t.proved == ir::CP_ASSUME) && !(t.kind == ir::TM_SWITCH && t.proved == ir::CP_SW_COVERED) {
+            return "proved-not-call";
+        }
         if t.kind == ir::TM_GOTO || t.kind == ir::TM_DROP || t.kind == ir::TM_ASSERT {
-            if t.t0 as usize >= b.blocks.len() {
+            if t.t0 as usize >= b.blocks_len() {
                 return "successor-out-of-range";
             }
         } else if t.kind == ir::TM_SWITCH {
-            if t.a as usize >= b.operands.len() {
+            if t.a as usize >= b.operands_len() {
                 return "switch-operand";
             }
-            if t.t0 as usize >= b.blocks.len() {
+            if t.t0 as usize >= b.blocks_len() {
                 return "switch-otherwise";
             }
             for k in 0..t.sw_len {
-                let pair = b.switch_pool[(t.sw_start + k) as usize];
-                if (pair & 0xFFFFFFFFu64) as usize >= b.blocks.len() {
+                let pair = b.switch_pair((t.sw_start + k) as usize);
+                if (pair & 0xFFFFFFFFu64) as usize >= b.blocks_len() {
                     return "switch-target";
                 }
             }
         } else if t.kind == ir::TM_CALL {
-            if t.t0 as usize >= b.blocks.len() {
+            if t.t0 as usize >= b.blocks_len() {
                 return "call-successor";
             }
             if t.callee.node == NODE_NONE && t.a == ir::IR_NONE {
                 return "call-unresolved";
             }
-            if t.a != ir::IR_NONE && t.a as usize >= b.operands.len() {
+            if t.a != ir::IR_NONE && t.a as usize >= b.operands_len() {
                 return "call-callee-operand";
             }
-            if t.args_len != 0 && (t.args_start + t.args_len) as usize > b.oper_pool.len() {
+            if t.args_len != 0 && (t.args_start + t.args_len) as usize > b.oper_pool_len() {
                 return "call-args-out-of-range";
             }
-            if t.dests_len != 0 && (t.dests_start + t.dests_len) as usize > b.dest_pool.len() {
+            if t.dests_len != 0 && (t.dests_start + t.dests_len) as usize > b.dest_pool_len() {
                 return "call-dests-out-of-range";
             }
             for k in 0..t.dests_len {
-                if b.dest_pool[(t.dests_start + k) as usize] as usize >= b.places.len() {
+                if b.dest_arg((t.dests_start + k) as usize) as usize >= b.places_len() {
                     return "call-dest-place";
                 }
             }
@@ -532,7 +652,7 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
     }
     // Return-slot layout: locals [0, returns) are LS_RET.
     for i in 0..b.returns {
-        if i as usize >= b.locals.len() || b.locals.at(i as usize).storage != ir::LS_RET {
+        if i as usize >= b.locals_len() || b.local(i).storage != ir::LS_RET {
             return "return-slot-layout";
         }
     }
@@ -545,22 +665,22 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
         let da = unsafe &*pk.module_ast_const(b.module);
         let sv = safe_views(pk);
         let mut marks = Vector::<u8>::new();
-        marks.resize_default(b.locals.len());
+        marks.resize_default(b.locals_len());
         // Only the blocks' live runs are the body: a rewrite that re-copies runs (drop
         // elaboration's flag materialization) leaves dead entries behind in the pool.
-        for bi in 0..b.blocks.len() {
-            let blk = *b.blocks.at(bi);
+        for bi in 0..b.blocks_len() {
+            let blk = b.block(bi as u32);
             for si in 0..blk.stmt_len {
-                let s = b.statements.at((blk.stmt_start + si) as usize);
+                let s = b.stmt(blk.stmt_start + si);
                 if s.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let p0 = *b.places.at(s.place as usize);
+                let p0 = b.place(s.place);
                 if p0.proj_len != 0 {
                     marks.set(p0.base as usize, 3);
                     continue;
                 }
-                let r = *b.rvalues.at(s.rvalue as usize);
+                let r = b.rvalue(s.rvalue);
                 let mut m: u8 = 3;
                 if r.kind == ir::RV_INTRINSIC && (r.c == ir::IN_BOUNDS_GROUP || r.c == ir::IN_BOUNDS_GROUP_PROVEN) && r.item.node == ir::CHECK_VEC {
                     m = 4;
@@ -576,21 +696,21 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
                 }
             }
         }
-        for i in 0..b.blocks.len() {
-            let t = &b.blocks.at(i).term;
+        for i in 0..b.blocks_len() {
+            let t = &b.block(i as u32).term;
             if t.kind == ir::TM_CALL {
                 for k in 0..t.dests_len {
-                    let dp = *b.places.at(b.dest_pool[(t.dests_start + k) as usize] as usize);
+                    let dp = b.place(b.dest_arg((t.dests_start + k) as usize));
                     marks.set(dp.base as usize, 3);
                 }
             }
         }
         let mut fail: str<'static> = "";
-        for i in 0..b.places.len() {
-            let p = b.places.at(i);
-            let mut cur = b.locals.at(p.base as usize).ty;
+        for i in 0..b.places_len() {
+            let p = b.place(i as u32);
+            let mut cur = b.local(p.base).ty;
             for j in 0..p.proj_len {
-                let pj = *b.projections.at((p.proj_start + j) as usize);
+                let pj = b.proj(p.proj_start + j);
                 let lanes = cur != TYPE_NONE && da.type_at(peel_refs(da, cur)).kind == TypeKind::TYPE_SIMD;
                 if pj.kind == ir::PJ_INDEX_OP && (lanes || is_checked_view(da, &sv, cur)) && op_mark(b, &marks, pj.data) != 1 {
                     fail = "index-not-checked";
@@ -598,11 +718,11 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
                 cur = pj.ty;
             }
         }
-        for i in 0..b.rvalues.len() {
-            let r = b.rvalues.at(i);
+        for i in 0..b.rvalues_len() {
+            let r = b.rvalue(i as u32);
             if r.kind == ir::RV_CAST && (r.b == ir::CAST_SIMD_ARRAY || r.b == ir::CAST_MASK_BITS) {
                 // A vector and its array, a mask and `u64`: either way round.
-                let s0 = *da.type_at(b.operands.at(r.a as usize).ty);
+                let s0 = *da.type_at(b.operand(r.a).ty);
                 let t0 = *da.type_at(r.target);
                 let v = pick(s0.is_vec(), s0, t0);
                 let o = pick(s0.is_vec(), t0, s0);
@@ -615,21 +735,21 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
                     fail = "cast-types";
                 }
             }
-            let vt = vec_types(da, b, r);
+            let vt = vec_types(da, b, &r);
             if vt.len() != 0 {
                 fail = vt;
             }
             if r.kind == ir::RV_SIMD && (r.c == ir::SIMD_LOAD || r.c == ir::SIMD_STORE) && op_mark(
                 b,
                 &marks,
-                b.oper_pool[(r.a + 1) as usize],
+                b.oper_arg((r.a + 1) as usize),
             ) != 4 {
                 fail = "vector-access-not-checked";
             }
             if r.kind != ir::RV_SLICE {
                 continue;
             }
-            if !is_sliceable(da, &sv, b.places.at(r.a as usize).ty) {
+            if !is_sliceable(da, &sv, b.place(r.a).ty) {
                 continue;
             }
             if r.item.node == ir::IR_NONE || op_mark(b, &marks, r.item.node) != 2 {

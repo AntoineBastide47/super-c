@@ -1082,18 +1082,18 @@ extend InstGraph {
     // The first binding past the return slots, then the first statement, of body `b` whose type
     // holds the pending length fault under `frame`; the owner declaration when neither does.
     fn fault_span(self: &Self, b: &ir::CoreBody, a: &Ast, frame: &Vector<Subst>) tok::Span {
-        for i in b.returns as usize..b.locals.len() {
-            let l = b.locals.at(i);
+        for i in b.returns as usize..b.locals_len() {
+            let l = b.local(i as u32);
             if l.span.end != 0 && self.ty_bad(a, l.ty, frame, 0) {
                 return l.span;
             }
         }
-        for i in 0..b.statements.len() {
-            let st = b.statements.at(i);
+        for i in 0..b.stmts_len() {
+            let st = b.stmt(i as u32);
             if st.kind != ir::ST_ASSIGN || st.span.end == 0 {
                 continue;
             }
-            let rv = b.rvalues.at(st.rvalue as usize);
+            let rv = b.rvalue(st.rvalue);
             if self.ty_bad(a, rv.target, frame, 0) {
                 return st.span;
             }
@@ -1280,11 +1280,12 @@ extend InstGraph {
 
     // Check the type statement `si` of body `b` measures with `sizeof`/`alignof`, if any.
     fn check_measured(self: &mut Self, b: &ir::CoreBody, si: u32, a: &Ast, frame: &Vector<Subst>) {
-        let st = b.statements.at(si as usize);
+        let st = b.stmt(si);
         if st.kind != ir::ST_ASSIGN {
             return;
         }
-        let mt = measured(b.rvalues.at(st.rvalue as usize));
+        let rv = b.rvalue(st.rvalue);
+        let mt = measured(&rv);
         if mt != TYPE_NONE && self.check_ty(a, mt, frame, 0) {
             self.take_check(a.module, st.span);
         }
@@ -1293,9 +1294,9 @@ extend InstGraph {
     // Check the cast statement `si` of body `b` under `frame`: a generic body's `as` gets its types per
     // instance, where they must form a cast the checker accepts between concrete types (`cast_ok`).
     fn check_cast(self: &mut Self, b: &ir::CoreBody, si: u32, a: &Ast, frame: &Vector<Subst>) {
-        let st = *b.statements.at(si as usize);
-        let rv = *b.rvalues.at(st.rvalue as usize);
-        let s0 = b.operands.at(rv.a as usize).ty;
+        let st = b.stmt(si);
+        let rv = b.rvalue(st.rvalue);
+        let s0 = b.operand(rv.a).ty;
         if !self.concrete_subst(a, s0, frame, 0) || !self.concrete_subst(a, rv.target, frame, 0) {
             return;
         }
@@ -1362,8 +1363,8 @@ extend InstGraph {
         if r.kind != IG_AGG {
             // The call with the record's arguments, else the first call of its declaration.
             let mut first = tok::Span { start: 0, end: 0 };
-            for i in 0..b.blocks.len() {
-                let t = b.blocks.at(i).term;
+            for i in 0..b.blocks_len() {
+                let t = b.block(i as u32).term;
                 if t.kind != ir::TM_CALL || t.callee.module != r.def.module || t.callee.node != r.def.node {
                     continue;
                 }
@@ -1386,18 +1387,18 @@ extend InstGraph {
             }
             return first;
         }
-        for i in 0..b.locals.len() {
-            let l = b.locals.at(i);
+        for i in 0..b.locals_len() {
+            let l = b.local(i as u32);
             if l.span.end != 0 && ty_names(a, l.ty, r.def, 0) {
                 return l.span;
             }
         }
-        for i in 0..b.statements.len() {
-            let st = b.statements.at(i);
+        for i in 0..b.stmts_len() {
+            let st = b.stmt(i as u32);
             if st.kind != ir::ST_ASSIGN || st.span.end == 0 {
                 continue;
             }
-            let rv = b.rvalues.at(st.rvalue as usize);
+            let rv = b.rvalue(st.rvalue);
             if ty_names(a, rv.target, r.def, 0) {
                 return st.span;
             }
@@ -1416,8 +1417,8 @@ extend InstGraph {
         }
         let rs = ra.at_const(ra.ext_name(r.def.node)).as_data.name.text;
         let rname = p.modules.at(r.def.module as usize).source.as_str().slice(rs.start as usize, rs.end as usize);
-        for i in 0..b.blocks.len() {
-            let t = b.blocks.at(i).term;
+        for i in 0..b.blocks_len() {
+            let t = b.block(i as u32).term;
             if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || !self.iface_of.contains_key(
                 &skey_mix(0, t.callee.module as u64 << 32 | t.callee.node as u64),
             ) {
@@ -1429,9 +1430,9 @@ extend InstGraph {
                 return t.span;
             }
         }
-        for i in 0..b.statements.len() {
-            let st = b.statements.at(i);
-            if st.kind == ir::ST_ASSIGN && st.span.end != 0 && b.rvalues.at(st.rvalue as usize).kind == ir::RV_DYN {
+        for i in 0..b.stmts_len() {
+            let st = b.stmt(i as u32);
+            if st.kind == ir::ST_ASSIGN && st.span.end != 0 && b.rvalue(st.rvalue).kind == ir::RV_DYN {
                 return st.span;
             }
         }
@@ -1720,43 +1721,43 @@ extend InstGraph {
     // compile time, so only its function values are references (`edge_fn`): what its value can hold.
     fn walk_body(self: &mut Self, b: &ir::CoreBody, a: &Ast, frame: &Vector<Subst>) {
         self.bodies += 1;
-        for i in 0..b.locals.len() {
-            self.note_type(a, b.locals.at(i).ty, frame, 0);
+        for i in 0..b.locals_len() {
+            self.note_type(a, b.local(i as u32).ty, frame, 0);
         }
-        for i in 0..b.rvalues.len() {
-            self.note_type(a, b.rvalues.at(i).target, frame, 0);
+        for i in 0..b.rvalues_len() {
+            self.note_type(a, b.rvalue_ref(i as u32).target, frame, 0);
         }
         if self.fault_hit {
             let sp = self.fault_span(b, a, frame);
             self.take_fault(a.module, sp);
         }
-        for i in 0..b.statements.len() {
+        for i in 0..b.stmts_len() {
             self.check_measured(b, i as u32, a, frame);
         }
-        for i in 0..b.constants.len() {
-            let c = b.constants.at(i);
+        for i in 0..b.consts_len() {
+            let c = b.constant(i as u32);
             if c.kind == ir::CK_ITEM && c.targ_len() != 0 {
                 self.note_call(a, c.item, b, c.targ_start(), c.targ_len(), frame, c.raw);
             } else if c.kind == ir::CK_ITEM {
                 self.edge_fn(c.item);
             }
         }
-        for i in 0..b.blocks.len() {
-            let t = b.blocks.at(i).term;
+        for i in 0..b.blocks_len() {
+            let t = &b.block_ref(i as u32).term;
             if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE {
                 continue;
             }
-            if !self.note_iface_call(a, &t, b, frame) && t.targs_len != 0 && !self.recv_binds(&t) {
+            if !self.note_iface_call(a, t, b, frame) && t.targs_len != 0 && !self.recv_binds(t) {
                 self.note_call(a, t.callee, b, t.targs_start, t.targs_len, frame, t.span);
             }
-            self.note_method(a, &t, b, frame);
+            self.note_method(a, t, b, frame);
         }
-        for i in 0..b.rvalues.len() {
-            let rv = *b.rvalues.at(i);
+        for i in 0..b.rvalues_len() {
+            let rv = b.rvalue_ref(i as u32);
             if rv.kind == ir::RV_DYN {
-                self.note_dyn(a, &rv, b, frame);
-            } else if rv.kind == ir::RV_BINARY && binop_dispatches(a, b, &rv) {
-                self.note_binop(a, &rv, b, frame);
+                self.note_dyn(a, rv, b, frame);
+            } else if rv.kind == ir::RV_BINARY && binop_dispatches(a, b, rv) {
+                self.note_binop(a, rv, b, frame);
             }
         }
     }
@@ -1766,7 +1767,7 @@ extend InstGraph {
     // pairs (`cross_demand`), walk under the conformance's arguments, as its vtable calls them.
     fn note_dyn(self: &mut Self, a: &Ast, rv: &ir::Rvalue, b: &ir::CoreBody, frame: &Vector<Subst>) {
         let p = unsafe &*self.pkg;
-        let mut st = b.operands.at(rv.a as usize).ty;
+        let mut st = b.operand(rv.a).ty;
         let mut dt = rv.target;
         for _ in 0..4 {
             let sy = *a.type_at(st);
@@ -1898,7 +1899,7 @@ extend InstGraph {
             if t.args_len == 0 {
                 return;
             }
-            rt = b.operands.at(b.oper_pool[t.args_start as usize] as usize).ty;
+            rt = b.operand(b.oper_arg(t.args_start as usize)).ty;
         }
         let mut guard = 0;
         while guard < 4 {
@@ -1956,7 +1957,7 @@ extend InstGraph {
         }
         let mut rt = t.recv;
         if rt == TYPE_NONE && t.args_len != 0 {
-            rt = b.operands.at(b.oper_pool[t.args_start as usize] as usize).ty;
+            rt = b.operand(b.oper_arg(t.args_start as usize)).ty;
         }
         for _ in 0..4 {
             if rt == TYPE_NONE {
@@ -3208,11 +3209,11 @@ extend InstGraph {
             self.wt_casts.truncate(0);
             self.wt_bins.truncate(0);
             let mut w = WalkCache { built: true, tys: self.wpool.len() as u32 };
-            for i in 0..b.locals.len() {
-                self.list_type(b.locals.at(i).ty, stamp);
+            for i in 0..b.locals_len() {
+                self.list_type(b.local(i as u32).ty, stamp);
             }
-            for i in 0..b.rvalues.len() {
-                let rv = b.rvalues.at(i);
+            for i in 0..b.rvalues_len() {
+                let rv = b.rvalue_ref(i as u32);
                 self.list_type(rv.target, stamp);
                 if rv.kind == ir::RV_DYN {
                     self.wt_dyns.push(i as u32);
@@ -3221,30 +3222,30 @@ extend InstGraph {
                 }
             }
             w.consts = self.wpool.len() as u32;
-            for i in 0..b.constants.len() {
-                if b.constants.at(i).kind == ir::CK_ITEM {
+            for i in 0..b.consts_len() {
+                if b.constant(i as u32).kind == ir::CK_ITEM {
                     self.wpool.push(i as u32);
                 }
             }
             w.meas = self.wpool.len() as u32;
-            for i in 0..b.statements.len() {
-                let st = b.statements.at(i);
+            for i in 0..b.stmts_len() {
+                let st = b.stmt_ref(i as u32);
                 if st.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = b.rvalues.at(st.rvalue as usize);
+                let rv = b.rvalue_ref(st.rvalue);
                 if measured(rv) != TYPE_NONE {
                     self.wpool.push(i as u32);
                 }
                 if rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC && (!a.type_at(rv.target).concrete || !a.type_at(
-                    b.operands.at(rv.a as usize).ty,
+                    b.operand(rv.a).ty,
                 ).concrete) {
                     self.wt_casts.push(i as u32);
                 }
             }
             w.calls = self.wpool.len() as u32;
-            for i in 0..b.blocks.len() {
-                let t = &b.blocks.at(i).term;
+            for i in 0..b.blocks_len() {
+                let t = &b.block_ref(i as u32).term;
                 if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE {
                     let ifc = self.iface_of.contains_key(
                         &skey_mix(0, t.callee.module as u64 << 32 | t.callee.node as u64),
@@ -3265,8 +3266,8 @@ extend InstGraph {
                 self.wpool.push(self.wt_bins[i]);
             }
             w.stats = self.wpool.len() as u32;
-            for i in 0..b.locals.len() {
-                if b.locals.at(i).storage == ir::LS_STATIC_REF && b.locals.at(i).item.node != NODE_NONE {
+            for i in 0..b.locals_len() {
+                if b.local(i as u32).storage == ir::LS_STATIC_REF && b.local(i as u32).item.node != NODE_NONE {
                     self.wpool.push(i as u32);
                 }
             }
@@ -3296,15 +3297,15 @@ extend InstGraph {
             self.check_cast(b, si, a, frame);
         }
         for i in w.bins..w.stats {
-            let rv = *b.rvalues.at(self.wpool[i as usize] as usize);
-            self.note_binop(a, &rv, b, frame);
+            let rv = b.rvalue_ref(self.wpool[i as usize]);
+            self.note_binop(a, rv, b, frame);
         }
         for i in w.stats..w.end {
             // A constant's or static's data can hold function values (`walk_body`).
-            self.edge_fn(b.locals.at(self.wpool[i as usize] as usize).item);
+            self.edge_fn(b.local(self.wpool[i as usize]).item);
         }
         for i in w.consts..w.meas {
-            let c = *b.constants.at(self.wpool[i as usize] as usize);
+            let c = b.constant(self.wpool[i as usize]);
             if c.targ_len() != 0 {
                 self.note_call(a, c.item, b, c.targ_start(), c.targ_len(), frame, c.raw);
             } else {
@@ -3313,20 +3314,20 @@ extend InstGraph {
         }
         for i in w.calls..w.dyns {
             let e = self.wpool[i as usize];
-            let t = b.blocks.at((e >> 2) as usize).term;
-            let iface = (e & 2) != 0 && self.note_iface_call(a, &t, b, frame);
+            let t = &b.block_ref(e >> 2).term;
+            let iface = (e & 2) != 0 && self.note_iface_call(a, t, b, frame);
             if !iface && t.targs_len != 0 && (e & 1) == 0 {
                 self.note_call(a, t.callee, b, t.targs_start, t.targs_len, frame, t.span);
             } else if !iface && (e & 1) == 0 {
                 self.edge(U_CALL | t.callee.module as u64 << 32 | t.callee.node as u64);
             }
             if (e & 1) != 0 {
-                self.note_method_of(a, &t, b, frame);
+                self.note_method_of(a, t, b, frame);
             }
         }
         for i in w.dyns..w.casts {
-            let rv = *b.rvalues.at(self.wpool[i as usize] as usize);
-            self.note_dyn(a, &rv, b, frame);
+            let rv = b.rvalue_ref(self.wpool[i as usize]);
+            self.note_dyn(a, rv, b, frame);
         }
         self.cur_org = org0;
     }
@@ -3468,10 +3469,10 @@ extend InstGraph {
         } else {
             t.op_method()
         };
-        if name.len() == 0 || rv.a as usize >= b.operands.len() {
+        if name.len() == 0 || rv.a as usize >= b.operands_len() {
             return;
         }
-        let mut ot = b.operands.at(rv.a as usize).ty;
+        let mut ot = b.operand(rv.a).ty;
         for _ in 0..4 {
             if ot == TYPE_NONE {
                 return;
@@ -3998,10 +3999,10 @@ extend InstGraph {
 // Whether binary operator `rv` of body `b` (tree `a`) may dispatch to an operator method: its left
 // operand is not a builtin scalar, pointer to one or `str` (an aggregate, or a type a frame binds).
 fn binop_dispatches(a: &Ast, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
-    if rv.a as usize >= b.operands.len() {
+    if rv.a as usize >= b.operands_len() {
         return false;
     }
-    let mut t = b.operands.at(rv.a as usize).ty;
+    let mut t = b.operand(rv.a).ty;
     for _ in 0..4 {
         if t == TYPE_NONE {
             return false;

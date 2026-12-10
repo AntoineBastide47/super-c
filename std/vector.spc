@@ -681,6 +681,8 @@ extend<T: Copy, A: Allocator> Vector<T, A> {
     pub fn extend_copy(self: &mut Vector<T, A>, src: &Vector<T, A>)
         panics if self.view().len() + src.view().len() > Vector::<T, A>::max_len()
         ensures self.view().len() == old(self.view()).len() + src.view().len()
+        ensures forall k in 0..old(self.view()).len() { self.view()[k] == old(self.view())[k] }
+        ensures forall k in 0..src.view().len() { self.view()[old(self.view()).len() + k] == src.view()[k] }
     {
         self.extend_from_slice(src.as_slice());
     }
@@ -691,13 +693,18 @@ extend<T: Copy, A: Allocator> Vector<T, A> {
     pub fn extend_from_slice(self: &mut Vector<T, A>, src: []T)
         panics if self.view().len() + src.view().len() > Vector::<T, A>::max_len()
         ensures self.view().len() == old(self.view()).len() + src.view().len()
+        ensures forall k in 0..old(self.view()).len() { self.view()[k] == old(self.view())[k] }
+        ensures forall k in 0..src.view().len() { self.view()[old(self.view()).len() + k] == src.view()[k] }
     {
         let n = src.len();
         self.reserve(n);
         let m = self.len;
+        ghost let v0 = old(self.view());
         ghost let b0 = block(self.ptr);
         for j in 0..n
             invariant self.invariant() && self.len == m && m as int + n as int <= self.cap as int && block(self.ptr).len() == b0.len()
+            invariant forall k in 0..m as int { block(self.ptr)[k] == v0[k] }
+            invariant forall k in 0..j as int { block(self.ptr)[m as int + k] == src.view()[k] }
         {
             unsafe self.ptr[m + j] = src[j];
         }

@@ -151,7 +151,7 @@ pub(package) fn rewrite_list<R: Rebuilder>(
 /// Rewrite a passthrough instruction `t` (old index `i`), remapping its scalar operands, pool lists,
 /// and branch/switch edges, and emit it into `out`.
 pub(package) fn rewrite_inst<R: Rebuilder>(r: &mut R, sc: &mut Scratch, b: &Body, out: &mut Body, i: u32, t: Inst) Value {
-    let f = op_info(t.op).form;
+    let f = op_form(t.op);
     let mut u = t;
     if lv::operand_a(f) {
         u.a = r.whole_val(b, out, i, t.a);

@@ -131,8 +131,8 @@ fn schedule(p: &loader::Package, name: str) DropCounts {
     assert(irv::verify(&lw.body, tp, p).len() == 0, "rewritten body verifies");
     // Explicit drop terminators exist for every whole-value entry.
     let mut drops_in_ir: u32 = 0;
-    for b in 0..lw.body.blocks.len() {
-        if lw.body.blocks.at(b).term.kind == irc::TM_DROP {
+    for b in 0..lw.body.blocks_len() {
+        if lw.body.block(b as u32).term.kind == irc::TM_DROP {
             drops_in_ir += 1;
         }
     }
@@ -282,20 +282,20 @@ fn conditional_temporary_flag_starts_clear() {
         elaborated(&p, name, &mut lw);
         let b = &lw.body;
         let mut fl: u32 = 0xFFFFFFFF;
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if t.kind == irc::TM_DROP && t.args_len == 1 {
                 fl = t.args_start;
             }
         }
         assert(fl != 0xFFFFFFFF, "the temporary gets a guarded drop");
-        let entry = *b.blocks.at(b.entry as usize);
+        let entry = b.block(b.entry);
         let mut init: i64 = -1;
         for si in 0..entry.stmt_len {
-            let st = *b.statements.at((entry.stmt_start + si) as usize);
-            if init < 0 && st.kind == irc::ST_ASSIGN && b.places.at(st.place as usize).base == fl {
-                let rv = *b.rvalues.at(st.rvalue as usize);
-                init = b.constants.at(b.operands.at(rv.a as usize).data as usize).val;
+            let st = b.stmt(entry.stmt_start + si);
+            if init < 0 && st.kind == irc::ST_ASSIGN && b.place(st.place).base == fl {
+                let rv = b.rvalue(st.rvalue);
+                init = b.constant(b.operand(rv.a).data).val;
             }
         }
         assert(init == 0, "the flag is clear at entry");
@@ -326,23 +326,23 @@ fn verifier_rejects_tampered_drops() {
         elaborated(&p, "f_cond", &mut lw);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
         let mut gb: usize = 0xFFFFFFFF;
-        for b in 0..lw.body.blocks.len() {
-            let t = lw.body.blocks.at(b).term;
+        for b in 0..lw.body.blocks_len() {
+            let t = lw.body.block(b as u32).term;
             if t.kind == irc::TM_DROP && t.args_len == 1 {
                 gb = b;
             }
         }
         assert(gb != 0xFFFFFFFF, "the maybe-moved local gets a guarded drop");
-        let keep = lw.body.blocks.at(gb).term;
+        let keep = lw.body.block(gb as u32).term;
         let mut t1 = keep;
         t1.args_len = 0;
-        lw.body.blocks[gb].term = t1;
+        lw.body.set_term(gb as u32, t1);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "drop-of-unowned");
         let mut t2 = keep;
         t2.kind = irc::TM_GOTO;
-        lw.body.blocks[gb].term = t2;
+        lw.body.set_term(gb as u32, t2);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "dead-without-drop");
-        lw.body.blocks[gb].term = keep;
+        lw.body.set_term(gb as u32, keep);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
     }
 
@@ -353,12 +353,12 @@ fn verifier_rejects_tampered_drops() {
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
         let mut db: usize = 0xFFFFFFFF;
         let mut sl: u32 = 0;
-        for b in 0..lw.body.blocks.len() {
-            let blk = *lw.body.blocks.at(b);
+        for b in 0..lw.body.blocks_len() {
+            let blk = lw.body.block(b as u32);
             for si in 0..blk.stmt_len {
-                let st = *lw.body.statements.at((blk.stmt_start + si) as usize);
+                let st = lw.body.stmt(blk.stmt_start + si);
                 if st.kind == irc::ST_STORAGE_DEAD {
-                    let ld = *lw.body.locals.at(st.a as usize);
+                    let ld = lw.body.local(st.a);
                     if ld.decl != NODE_NONE && ow.owns(lw.body.owner, lw.body.module, ld.ty) {
                         db = b;
                         sl = st.a;
@@ -367,16 +367,18 @@ fn verifier_rejects_tampered_drops() {
             }
         }
         assert(db != 0xFFFFFFFF, "moved local storage-dead block found");
-        let ty = lw.body.locals.at(sl as usize).ty;
-        lw.body.places.push(irc::Place { base: sl, proj_start: 0, proj_len: 0, ty: ty });
-        let pl = (lw.body.places.len() - 1) as u32;
-        let next = lw.body.add_block();
-        lw.body.blocks[next as usize].term.kind = irc::TM_RETURN;
-        lw.body.blocks[next as usize].sealed = true;
-        lw.body.blocks[db].term.kind = irc::TM_DROP;
-        lw.body.blocks[db].term.a = pl;
-        lw.body.blocks[db].term.args_len = 1;
-        lw.body.blocks[db].term.t0 = next;
+        let ty = lw.body.local(sl).ty;
+        let mut bt = lw.body.unseal();
+        bt.places.push(irc::Place { base: sl, proj_start: 0, proj_len: 0, ty: ty });
+        let pl = (bt.places.len() - 1) as u32;
+        let next = bt.add_block();
+        bt.blocks[next as usize].term.kind = irc::TM_RETURN;
+        bt.blocks[next as usize].sealed = true;
+        bt.blocks[db].term.kind = irc::TM_DROP;
+        bt.blocks[db].term.a = pl;
+        bt.blocks[db].term.args_len = 1;
+        bt.blocks[db].term.t0 = next;
+        lw.body.seal(bt);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "guarded-drop-of-unowned");
     }
 
@@ -386,17 +388,17 @@ fn verifier_rejects_tampered_drops() {
         elaborated(&p, "f_part", &mut lw);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
         let mut db: usize = 0xFFFFFFFF;
-        for b in 0..lw.body.blocks.len() {
-            if lw.body.blocks.at(b).term.kind == irc::TM_DROP {
+        for b in 0..lw.body.blocks_len() {
+            if lw.body.block(b as u32).term.kind == irc::TM_DROP {
                 db = b;
             }
         }
         assert(db != 0xFFFFFFFF, "partial move field drop found");
-        let keep = lw.body.blocks.at(db).term;
-        let p_local = lw.body.places.at(keep.a as usize).base;
+        let keep = lw.body.block(db as u32).term;
+        let p_local = lw.body.place(keep.a).base;
         let mut moved_field: u32 = 0xFFFFFFFF;
-        for pi in 0..lw.body.places.len() {
-            let pl = *lw.body.places.at(pi);
+        for pi in 0..lw.body.places_len() {
+            let pl = lw.body.place(pi as u32);
             if pl.base == p_local && pl.proj_len == 1 && pi as u32 != keep.a {
                 moved_field = pi as u32;
                 break;
@@ -406,19 +408,19 @@ fn verifier_rejects_tampered_drops() {
         let mut tf = keep;
         tf.a = moved_field;
         tf.args_len = 0;
-        lw.body.blocks[db].term = tf;
+        lw.body.set_term(db as u32, tf);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "field-drop-of-unowned");
         tf.args_len = 1;
-        lw.body.blocks[db].term = tf;
+        lw.body.set_term(db as u32, tf);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "guarded-field-drop-of-unowned");
-        let pty = lw.body.locals.at(p_local as usize).ty;
-        lw.body.places.push(irc::Place { base: p_local, proj_start: 0, proj_len: 0, ty: pty });
+        let pty = lw.body.local(p_local).ty;
+        let whole_pl = lw.body.push_place(irc::Place { base: p_local, proj_start: 0, proj_len: 0, ty: pty });
         let mut tw = keep;
-        tw.a = (lw.body.places.len() - 1) as u32;
+        tw.a = whole_pl;
         tw.args_len = 1;
-        lw.body.blocks[db].term = tw;
+        lw.body.set_term(db as u32, tw);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "guarded-drop-of-partial");
-        lw.body.blocks[db].term = keep;
+        lw.body.set_term(db as u32, keep);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
     }
 
@@ -428,18 +430,20 @@ fn verifier_rejects_tampered_drops() {
         elaborated(&p, "f_part3", &mut lw);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
         let mut b2: usize = 0xFFFFFFFF;
-        for b in 0..lw.body.blocks.len() {
-            let t = lw.body.blocks.at(b).term;
+        for b in 0..lw.body.blocks_len() {
+            let t = lw.body.block(b as u32).term;
             if t.kind == irc::TM_DROP {
                 let nxt = t.t0 as usize;
-                if nxt < lw.body.blocks.len() && lw.body.blocks.at(nxt).term.kind == irc::TM_DROP {
+                if nxt < lw.body.blocks_len() && lw.body.block(nxt as u32).term.kind == irc::TM_DROP {
                     b2 = nxt;
                     break;
                 }
             }
         }
         assert(b2 != 0xFFFFFFFF, "two-field drop chain found");
-        lw.body.blocks[b2].term.kind = irc::TM_GOTO;
+        let mut tb = lw.body.block(b2 as u32).term;
+        tb.kind = irc::TM_GOTO;
+        lw.body.set_term(b2 as u32, tb);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "dead-with-unreleased-value");
     }
 
@@ -449,17 +453,19 @@ fn verifier_rejects_tampered_drops() {
         elaborated(&p, "f_simple", &mut lw);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
         let mut db: usize = 0xFFFFFFFF;
-        for b in 0..lw.body.blocks.len() {
-            if lw.body.blocks.at(b).term.kind == irc::TM_DROP {
+        for b in 0..lw.body.blocks_len() {
+            if lw.body.block(b as u32).term.kind == irc::TM_DROP {
                 db = b;
             }
         }
         assert(db != 0xFFFFFFFF, "unconditional drop found");
-        let blk = *lw.body.blocks.at(db);
-        let dead_idx = (blk.stmt_start + blk.stmt_len - 1) as usize;
-        assert(lw.body.statements.at(dead_idx).kind == irc::ST_STORAGE_DEAD, "drop follows storage-dead");
-        lw.body.blocks[db].stmt_len -= 1;
-        lw.body.blocks[db].term.kind = irc::TM_GOTO;
+        let blk = lw.body.block(db as u32);
+        let dead_idx = blk.stmt_start + blk.stmt_len - 1;
+        assert(lw.body.stmt(dead_idx).kind == irc::ST_STORAGE_DEAD, "drop follows storage-dead");
+        let mut bt = lw.body.unseal();
+        bt.blocks[db].stmt_len -= 1;
+        bt.blocks[db].term.kind = irc::TM_GOTO;
+        lw.body.seal(bt);
         assert_eq(ird::verify_drops(&mut ow, &lw.body), "return-with-live-value");
     }
 }
@@ -489,8 +495,8 @@ fn borrow_pass_keeps_elaborated_bodies() {
     let kb = &keep.kept.at(ki as usize).body;
     assert(kb.elaborated && kb.inline_size_ok, "kept elaborated, small before the rewrite");
     let mut guarded: u32 = 0;
-    for b in 0..kb.blocks.len() {
-        let tm = kb.blocks.at(b).term;
+    for b in 0..kb.blocks_len() {
+        let tm = kb.block(b as u32).term;
         if tm.kind == irc::TM_DROP && tm.args_len == 1 {
             guarded += 1;
         }
@@ -619,17 +625,17 @@ fn static_drop_flags_and_dead_flag_writes_are_eliminated() {
     assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
     let b = &lw.body;
     let mut fl: u32 = 0xFFFFFFFF;
-    for bi in 0..b.blocks.len() {
-        let t = b.blocks.at(bi).term;
+    for bi in 0..b.blocks_len() {
+        let t = b.block(bi as u32).term;
         if t.kind == irc::TM_DROP && t.args_len == 1 {
             fl = t.args_start;
         }
     }
     assert(fl != 0xFFFFFFFF, "the conditional overwrite keeps its guard flag");
     let mut writes: u32 = 0;
-    for si in 0..b.statements.len() {
-        let st = *b.statements.at(si);
-        if st.kind == irc::ST_ASSIGN && b.places.at(st.place as usize).base == fl {
+    for si in 0..b.stmts_len() {
+        let st = b.stmt(si as u32);
+        if st.kind == irc::ST_ASSIGN && b.place(st.place).base == fl {
             writes += 1;
         }
     }

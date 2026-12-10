@@ -23,11 +23,11 @@ const fn check_name(c: u8) str<'static> {
 }
 
 fn p_place(out: &mut String, b: &ir::CoreBody, pl: ir::PlaceId) {
-    let p = b.places.at(pl as usize);
+    let p = b.place(pl);
     out.push_str("_");
     out.push_u64(p.base);
     for i in 0..p.proj_len {
-        let pj = b.projections.at((p.proj_start + i) as usize);
+        let pj = b.proj(p.proj_start + i);
         if pj.kind == ir::PJ_DEREF {
             out.push_str(".*");
         } else if pj.kind == ir::PJ_FIELD {
@@ -53,7 +53,7 @@ fn p_operand(out: &mut String, b: &ir::CoreBody, op: ir::OperandId) {
         out.push_str("_"); // an aggregate member a designated literal leaves zero
         return;
     }
-    let o = b.operands.at(op as usize);
+    let o = b.operand(op);
     if o.kind == ir::OP_COPY {
         out.push_str("copy ");
         p_place(out, b, o.data);
@@ -61,7 +61,7 @@ fn p_operand(out: &mut String, b: &ir::CoreBody, op: ir::OperandId) {
         out.push_str("move ");
         p_place(out, b, o.data);
     } else {
-        let c = b.constants.at(o.data as usize);
+        let c = b.constant(o.data);
         if c.kind == ir::CK_INT || c.kind == ir::CK_BOOL {
             out.push_str("const ");
             out.push_u64(c.val as u64);
@@ -86,7 +86,7 @@ fn p_operand(out: &mut String, b: &ir::CoreBody, op: ir::OperandId) {
 }
 
 fn p_rvalue(out: &mut String, b: &ir::CoreBody, rid: ir::RvalueId) {
-    let r = b.rvalues.at(rid as usize);
+    let r = b.rvalue(rid);
     if r.kind == ir::RV_USE {
         p_operand(out, b, r.a);
     } else if r.kind == ir::RV_REF {
@@ -136,7 +136,7 @@ fn p_rvalue(out: &mut String, b: &ir::CoreBody, rid: ir::RvalueId) {
             if i != 0 {
                 out.push_str(", ");
             }
-            p_operand(out, b, b.oper_pool[(r.a + i) as usize]);
+            p_operand(out, b, b.oper_arg((r.a + i) as usize));
         }
         out.push_str("]");
         if r.kind == ir::RV_SIMD && ir::simd_op(r.c).rule == ir::SR_INDEX && r.item.node != ir::IR_NONE {
@@ -173,7 +173,7 @@ fn p_rvalue(out: &mut String, b: &ir::CoreBody, rid: ir::RvalueId) {
             if i != 0 {
                 out.push_str(", ");
             }
-            p_operand(out, b, b.oper_pool[(r.a + i) as usize]);
+            p_operand(out, b, b.oper_arg((r.a + i) as usize));
         }
         out.push_str(")");
     } else if r.kind == ir::RV_SLICE {
@@ -208,15 +208,15 @@ pub(package) fn print_body(b: &ir::CoreBody) String {
     out.push_str(" rets=");
     out.push_u64(b.returns);
     out.push_str(" locals=");
-    out.push_u64(b.locals.len() as u64);
+    out.push_u64(b.locals_len() as u64);
     out.push_str("\n");
-    for bi in 0..b.blocks.len() {
+    for bi in 0..b.blocks_len() {
         out.push_str("bb");
         out.push_u64(bi as u64);
         out.push_str(":\n");
-        let blk = b.blocks.at(bi);
+        let blk = b.block(bi as u32);
         for si in 0..blk.stmt_len {
-            let s = b.statements.at((blk.stmt_start + si) as usize);
+            let s = b.stmt(blk.stmt_start + si);
             out.push_str("  ");
             if s.kind == ir::ST_ASSIGN {
                 p_place(&mut out, b, s.place);
@@ -244,7 +244,7 @@ pub(package) fn print_body(b: &ir::CoreBody) String {
             p_operand(&mut out, b, t.a);
             out.push_str(")");
             for k in 0..t.sw_len {
-                let pair = b.switch_pool[(t.sw_start + k) as usize];
+                let pair = b.switch_pair((t.sw_start + k) as usize);
                 out.push_str(" ");
                 out.push_u64(pair >> 32);
                 out.push_str("->bb");
@@ -268,12 +268,17 @@ pub(package) fn print_body(b: &ir::CoreBody) String {
                 if k != 0 {
                     out.push_str(", ");
                 }
-                p_operand(&mut out, b, b.oper_pool[(t.args_start + k) as usize]);
+                p_operand(&mut out, b, b.oper_arg((t.args_start + k) as usize));
             }
             out.push_str(")");
             if t.intr != ir::CI_NONE {
                 out.push_str(" intrinsic ");
                 out.push_str(ir::ci_name(t.intr));
+            }
+            if t.proved == ir::CP_BOUNDS {
+                out.push_str(" [proved]");
+            } else if t.proved == ir::CP_NO_PANIC {
+                out.push_str(" [proved_nopanic]");
             }
             out.push_str(" -> bb");
             out.push_u64(t.t0);

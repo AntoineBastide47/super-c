@@ -5609,6 +5609,19 @@ extend Gen {
             self.cr.va.index_mut(i as usize).clean = false;
             return true;
         }
+        // Masking a 64-bit value to its low 32 bits is a 32-bit move (`x64::and_mask32_mov32_holds`).
+        if op == O_AND && bits == 64 && self.cr.const_of(t.b, &mut z) && z == 0xFFFFFFFF {
+            let ra = self.reg(t.a);
+            let n = self.next_reg(i);
+            let rd = if n != NOREG && n != ra {
+                self.def(i)
+            } else {
+                self.def_over(i, t.a, ra)
+            };
+            self.c.mov_rr(4, rd, ra);
+            self.cr.va.index_mut(i as usize).clean = false;
+            return true;
+        }
         if alu {
             let aop = alu_of(op);
             // An operand that only memory holds (a stack parameter, a spilled value): the operation reads it
@@ -8281,8 +8294,10 @@ extend Gen {
         let to = b.edge_target(b.switch_edge(t, 0));
         self.switch_index(r, sz, lk.min, lk.span);
         let mut stubs = Vector::<u32>::new();
-        self.c.alu_ri(x::CMP, ast::pick(sz == 8, 8u32, 4), S0, (lk.span - 1) as i32);
-        self.to_default(x::CC_A, d, &mut stubs);
+        if !sws::default_unreachable(b, t) {
+            self.c.alu_ri(x::CMP, ast::pick(sz == 8, 8u32, 4), S0, (lk.span - 1) as i32);
+            self.to_default(x::CC_A, d, &mut stubs);
+        }
         if lk.holes != 0 {
             // bt S1, S0 (0F A3): a hole's bit sets the carry.
             self.c.mov_ri(S1, lk.holes);

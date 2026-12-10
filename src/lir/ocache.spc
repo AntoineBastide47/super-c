@@ -92,6 +92,8 @@ const BM_CT: u32 = 1 << 23;
 const BM_CPU_NONE: u32 = 1 << 24;
 const BM_CPU_FULL: u32 = 1 << 25;
 const BM_NAKED: u32 = 1 << 26;
+const BM_PFLAGS: u32 = 1 << 27;
+const BM_SEED_RET: u32 = 1 << 28;
 
 const fn locs_nonzero(locs: &Vector<u32>) bool {
     for i in 0..locs.len() {
@@ -192,6 +194,12 @@ extend Body as Persist {
         if self.naked {
             m |= BM_NAKED;
         }
+        if self.pflags != 0 {
+            m |= BM_PFLAGS;
+        }
+        if self.seed_ret_flags != 0 || self.seed_ret_rel != 0 || self.seed_ret_lo != 0 || self.seed_ret_hi != 0 {
+            m |= BM_SEED_RET;
+        }
         m.save(w);
         if (m & BM_INSTS) != 0 {
             save_pvec(&self.insts, w);
@@ -265,6 +273,15 @@ extend Body as Persist {
         }
         if (m & BM_CPU_FULL) != 0 {
             self.cpu.save(w);
+        }
+        if (m & BM_PFLAGS) != 0 {
+            self.pflags.save(w);
+        }
+        if (m & BM_SEED_RET) != 0 {
+            self.seed_ret_flags.save(w);
+            self.seed_ret_rel.save(w);
+            self.seed_ret_lo.save(w);
+            self.seed_ret_hi.save(w);
         }
     }
 
@@ -359,11 +376,20 @@ extend Body as Persist {
             self.cpu = Cpu::none();
         }
         self.naked = (m & BM_NAKED) != 0;
+        if (m & BM_PFLAGS) != 0 {
+            self.pflags = load_new::<u8>(r);
+        }
+        if (m & BM_SEED_RET) != 0 {
+            self.seed_ret_flags = load_new::<u16>(r);
+            self.seed_ret_rel = load_new::<u32>(r);
+            self.seed_ret_lo = load_new::<i64>(r);
+            self.seed_ret_hi = load_new::<i64>(r);
+        }
     }
 }
 
 const MAGIC: u64 = 0x31454843414F4353u64; // "SCOACHE1"
-const VER: u64 = 7;
+const VER: u64 = 8;
 
 /// An entry (see the module comment): the symbols read (`syms`), the calls looked at (`calls`), the
 /// functions whose results the job read (`reads`), and the bodies' symbols, messages and line files all

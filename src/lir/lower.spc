@@ -11,6 +11,7 @@ import ast::ast as *;
 import emit::cemit as cbe;
 import emit::mangle as mbe;
 import ir::core as irc;
+import ir::inline as inl;
 import ir::interp as iri;
 import ir::layout as lay;
 import lexer::token as tok;
@@ -19,6 +20,7 @@ import module::loader as loader;
 import target::table as tgt;
 import target::intrin as intrin;
 import utils::names as nm;
+import utils::opt_report as optr;
 import std::float as fl;
 import lir::verify as lv;
 import lir::print as lp;
@@ -290,6 +292,8 @@ pub(package) struct Lower {
     uoffs: Vector<u32>,
     ls: LScratch, // the bodies' scratch the lowering reuses
     lent: bool, // it holds a cache set `swap_caches` gave it, to give back at the next call
+    rep_fn: String, // current function symbol name for `--opt-report`
+    rep_batch: Vector<optr::Entry>,
 }
 
 extend Lower {
@@ -319,7 +323,7 @@ extend Lower {
     }
 
     const fn ast(c: &cbe::CEmit, m: ModuleId) &'static Ast {
-        return unsafe &*(*c.pkg).module_ast_const(m);
+        return unsafe &*(*c.pkg).module_syntax(m);
     }
 
     // The file id of module `m`'s source, added once.
@@ -1699,23 +1703,23 @@ extend EnumL as Copy {}
 // of the view), or a closure captures the binding (a capture by reference names the place itself). An
 // element store goes through the header's pointer, not into the header.
 const fn header_written(b: &irc::CoreBody, l: u32) bool {
-    for k in 0..b.blocks.len() {
-        let bb = b.blocks.at(k);
+    for k in 0..b.blocks_len() {
+        let bb = b.block_ref(k as u32);
         for si in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-            let s = b.statements.at(si as usize);
+            let s = b.stmt_ref(si);
             if s.kind != irc::ST_ASSIGN {
                 continue;
             }
             if header_place(b, l, s.place) {
                 return true;
             }
-            let rv = b.rvalues.at(s.rvalue as usize);
+            let rv = b.rvalue_ref(s.rvalue);
             if (rv.kind == irc::RV_REF && rv.b == 1 || rv.kind == irc::RV_ADDR) && header_place(b, l, rv.a) {
                 return true;
             }
             if rv.kind == irc::RV_CLOSURE {
                 for q in 0..rv.b {
-                    let op = b.operands.at(b.oper_pool[(rv.a + q) as usize] as usize);
+                    let op = b.operand(b.oper_arg((rv.a + q) as usize));
                     if op.kind != irc::OP_CONST && header_place(b, l, op.data) {
                         return true;
                     }
@@ -1725,7 +1729,7 @@ const fn header_written(b: &irc::CoreBody, l: u32) bool {
         let t = &bb.term;
         if t.kind == irc::TM_CALL {
             for i in 0..t.dests_len {
-                if header_place(b, l, b.dest_pool[(t.dests_start + i) as usize]) {
+                if header_place(b, l, b.dest_arg((t.dests_start + i) as usize)) {
                     return true;
                 }
             }
@@ -1736,8 +1740,8 @@ const fn header_written(b: &irc::CoreBody, l: u32) bool {
 
 // Whether place `pl` of `b` is local `l` or a field of it: its header, not an element.
 const fn header_place(b: &irc::CoreBody, l: u32, pl: u32) bool {
-    let p = b.places.at(pl as usize);
-    return p.base == l && (p.proj_len == 0 || b.projections.at(p.proj_start as usize).kind == irc::PJ_FIELD);
+    let p = b.place(pl);
+    return p.base == l && (p.proj_len == 0 || b.proj(p.proj_start).kind == irc::PJ_FIELD);
 }
 
 /// `v` rounded up to a multiple of `a`.
@@ -1973,7 +1977,7 @@ extend Lower {
         let mut vals = Vector::<Value>::new();
         let mut backs = Vector::<(PlaceRef, Value, u8)>::new();
         for k in 0..d.nout {
-            let op = b.operands[b.oper_pool[(rv.a + k) as usize] as usize];
+            let op = b.operand(b.oper_arg((rv.a + k) as usize));
             if op.kind != irc::OP_COPY && op.kind != irc::OP_MOVE {
                 return self.fail("asm-out");
             }
@@ -2002,7 +2006,7 @@ extend Lower {
             backs.push((p, a, p.ti.mty));
         }
         for k in 0..d.nin {
-            let opid = b.oper_pool[(rv.a + d.nout + k) as usize];
+            let opid = b.oper_arg((rv.a + d.nout + k) as usize);
             let mut vi = TyI { cls: 0 };
             if !self.ty(c, b.module, Lower::op_ty(b, opid), &mut vi) {
                 return false;
@@ -2031,7 +2035,7 @@ extend Lower {
     // IN_VOLATILE_STORE(p, v): `v` written where `p` points with volatile accesses. A zero-sized value
     // has no bytes to write.
     fn volatile_store(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rv: irc::Rvalue) bool {
-        let vop = b.oper_pool[(rv.a + 1) as usize];
+        let vop = b.oper_arg((rv.a + 1) as usize);
         let mut vi = TyI { cls: 0 };
         if !self.ty(c, b.module, Lower::op_ty(b, vop), &mut vi) {
             return false;
@@ -2039,7 +2043,7 @@ extend Lower {
         if vi.cls == VC_ZST {
             return true;
         }
-        let a = self.operand(c, b, b.oper_pool[rv.a as usize]);
+        let a = self.operand(c, b, b.oper_arg(rv.a as usize));
         if a == VNONE {
             return false;
         }
@@ -2382,7 +2386,20 @@ extend Lower {
         c.mg.rec_on = ro && !c.renders(b.module);
         self.err = "";
         self.dbg = self.dump.len() != 0 && self.dump.as_str() == name;
+        let rep = Lower::p(c).opt_rep;
+        if rep != null && unsafe (*rep).on {
+            self.rep_fn.clear();
+            self.rep_fn.push_str(name);
+            self.rep_batch.truncate(0);
+        }
         let ok = self.body_i(c, b, name, cm, cnode, noret);
+        if rep != null && unsafe (*rep).on {
+            if ok {
+                unsafe (*rep).push_batch(&mut self.rep_batch);
+            } else {
+                self.rep_batch.truncate(0);
+            }
+        }
         c.collect_demand = cd;
         c.mg.rec_on = ro;
         if !ok {
@@ -2479,6 +2496,12 @@ extend Lower {
         // A function with more features than the build's (`@target_feature`, a run-time copy): its own
         // registers and instructions.
         self.b.cpu = c.body_cpu();
+        // Prover-discharged body flags (`BF_TOTAL` -> `PF_TOTAL`) and `ensures` return-summary seeds.
+        self.b.pflags = ast::pick((b.body_flags & irc::BF_TOTAL) != 0, PF_TOTAL, 0u8);
+        self.b.seed_ret_flags = b.ret_flags;
+        self.b.seed_ret_rel = b.ret_rel;
+        self.b.seed_ret_lo = b.ret_lo;
+        self.b.seed_ret_hi = b.ret_hi;
         // Captures: the trailing argument locals of a closure body, read through its env.
         let mut ncaps: u32 = 0;
         let mut nparams = b.args;
@@ -2498,7 +2521,7 @@ extend Lower {
         let cap_base = b.returns + nparams;
         // Which locals need memory (a projection other than through a pointer, an address taken), and
         // which have their address escape (then no result is written straight into them).
-        let n = b.locals.len();
+        let n = b.locals_len();
         let mut mem = replace(&mut self.ls.bi_mem, Vector::<bool>::new());
         fill(&mut mem, n, false);
         self.escaped.truncate(0);
@@ -2508,7 +2531,7 @@ extend Lower {
             return false;
         }
         for l in 0..n {
-            let d = b.locals[l];
+            let d = b.local(l as u32);
             let mut info = LInfo { kind: LK_MEM, byref: false, ti: TyI { cls: VC_ZST }, var: NONE, addr: VNONE };
             if d.storage == irc::LS_STATIC_REF {
                 info.kind = LK_STATIC;
@@ -2540,7 +2563,7 @@ extend Lower {
             } else {
                 if !self.ty(c, b.module, d.ty, &mut info.ti) {
                     if self.dbg {
-                        eprint("lir-debug local {} of {}\n", l, b.locals.len());
+                        eprint("lir-debug local {} of {}\n", l, b.locals_len());
                     }
                     self.ls.bi_mem = mem;
                     return false;
@@ -2741,30 +2764,30 @@ extend Lower {
 
     // Mark in `mem` the locals that need memory and in `escaped` those whose address escapes.
     fn scan(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, mem: &mut Vector<bool>) bool {
-        for p in 0..b.places.len() {
-            let pl = b.places[p];
+        for p in 0..b.places_len() {
+            let pl = b.place(p as u32);
             if pl.proj_len == 0 || mem[pl.base as usize] {
                 continue;
             }
-            let first = b.projections[pl.proj_start as usize];
+            let first = b.proj(pl.proj_start);
             if first.kind == irc::PJ_DEREF {
                 continue;
             }
             // A field or an index through a pointer local reads the pointer.
             let mut ti = TyI { cls: 0 };
-            if !self.ty(c, b.module, b.locals[pl.base as usize].ty, &mut ti) {
+            if !self.ty(c, b.module, b.local(pl.base).ty, &mut ti) {
                 return false;
             }
             if !(ti.cls == VC_SCALAR && ti.mty == T_PTR) {
                 mem[pl.base as usize] = true;
             }
         }
-        for si in 0..b.statements.len() {
-            let s = b.statements[si];
+        for si in 0..b.stmts_len() {
+            let s = b.stmt_ref(si as u32);
             if s.kind != irc::ST_ASSIGN {
                 continue;
             }
-            let rv = b.rvalues[s.rvalue as usize];
+            let rv = b.rvalue_ref(s.rvalue);
             if rv.kind == irc::RV_REF || rv.kind == irc::RV_ADDR || rv.kind == irc::RV_SLICE {
                 self.take_addr(b, rv.a, mem);
             } else if rv.kind == irc::RV_CLOSURE && rv.b != 0 {
@@ -2774,7 +2797,7 @@ extend Lower {
                 }
                 let by = unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps;
                 for i in 0..rv.b {
-                    let op = b.operands[b.oper_pool[(rv.a + i) as usize] as usize];
+                    let op = b.operand(b.oper_arg((rv.a + i) as usize));
                     if (by >> i as u64 & 1) != 0 && op.kind != irc::OP_CONST {
                         self.take_addr(b, op.data, mem);
                     }
@@ -2783,14 +2806,14 @@ extend Lower {
                 self.take_addr(b, s.place, mem);
             }
         }
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks[bi].term;
+        for bi in 0..b.blocks_len() {
+            let t = &b.block_ref(bi as u32).term;
             if t.kind != irc::TM_CALL || t.callee.node == NODE_NONE {
                 continue;
             }
             for i in 0..t.args_len {
-                let opid = b.oper_pool[(t.args_start + i) as usize];
-                let op = b.operands[opid as usize];
+                let opid = b.oper_arg((t.args_start + i) as usize);
+                let op = b.operand(opid);
                 if op.kind == irc::OP_CONST {
                     continue;
                 }
@@ -2805,8 +2828,8 @@ extend Lower {
     }
 
     const fn take_addr(self: &mut Self, b: &irc::CoreBody, pid: u32, mem: &mut Vector<bool>) {
-        let pl = b.places[pid as usize];
-        if pl.proj_len == 0 || b.projections[pl.proj_start as usize].kind != irc::PJ_DEREF {
+        let pl = b.place(pid);
+        if pl.proj_len == 0 || b.proj(pl.proj_start).kind != irc::PJ_DEREF {
             mem[pl.base as usize] = true;
             self.escaped[pl.base as usize] = true;
         }
@@ -2814,7 +2837,7 @@ extend Lower {
 
     // The reachable core blocks in reverse postorder (`order`), their LIR blocks and predecessors.
     fn cfg(self: &mut Self, b: &irc::CoreBody) bool {
-        let nb = b.blocks.len();
+        let nb = b.blocks_len();
         self.virt = nb as u32;
         self.lblk.resize_default(nb);
         for k in 0..nb {
@@ -2955,10 +2978,10 @@ extend Lower {
 
     // The successors of core block `blk`, appended to `out`.
     fn succs(b: &irc::CoreBody, blk: u32, out: &mut Vector<u32>) {
-        let t = b.blocks[blk as usize].term;
+        let t = b.block(blk).term;
         if t.kind == irc::TM_SWITCH {
             for k in 0..t.sw_len {
-                out.push(b.switch_pool[(t.sw_start + k) as usize] as u32);
+                out.push(b.switch_pair((t.sw_start + k) as usize) as u32);
             }
         }
         if t.kind != irc::TM_RETURN && t.kind != irc::TM_UNREACHABLE && t.t0 != irc::IR_NONE {
@@ -2975,7 +2998,7 @@ extend Lower {
     // referent of no known size.
     fn ref_of(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, l: u32) u32 {
         let mut rm = b.module;
-        let mut rt = b.locals[l as usize].ty;
+        let mut rt = b.local(l).ty;
         let y = Lower::resolved(c, b.module, rt, &mut rm, &mut rt);
         if y.kind != TypeKind::TYPE_REFERENCE {
             return 0;
@@ -2990,7 +3013,7 @@ extend Lower {
             return 0;
         }
         let mt = y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8;
-        let fixed = !b.locals[l as usize].is_mutable;
+        let fixed = !b.local(l).is_mutable;
         return ei.size | if mt && fixed {
             REF_NOALIAS
         } else if !mt && fixed && self.frozen_top(c, rm, y.as_data.elem) {
@@ -3028,7 +3051,7 @@ extend Lower {
     // of its referent (`owned_fields`), whose buffers hold no `UnsafeCell` when `shared` (a `&T`).
     fn owned_of(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, l: u32, k: u64, shared: bool) {
         let mut rm = b.module;
-        let mut rt = b.locals[l as usize].ty;
+        let mut rt = b.local(l).ty;
         let y = Lower::resolved(c, b.module, rt, &mut rm, &mut rt);
         self.owned_of_type(c, rm, y.as_data.elem, k, shared);
     }
@@ -3249,11 +3272,11 @@ extend Lower {
     // the language keeps its elements unchanged during the call (`str::from_raw`'s promise for a `str`).
     // 0 for any other.
     fn view_ref(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, l: u32) u32 {
-        if b.locals[l as usize].is_mutable && header_written(b, l) {
+        if b.local(l).is_mutable && header_written(b, l) {
             return 0;
         }
         let mut rm = b.module;
-        let mut rt = b.locals[l as usize].ty;
+        let mut rt = b.local(l).ty;
         let y = Lower::resolved(c, b.module, rt, &mut rm, &mut rt);
         let text = y.kind == TypeKind::TYPE_STRUCT && Lower::p(c).is_prelude_item(
             DefId { module: y.module, node: y.as_data.decl },
@@ -3301,7 +3324,7 @@ extend Lower {
     fn param_range(self: &mut Self, c: &cbe::CEmit, b: &irc::CoreBody, l: u32, k: u64) {
         let mut rm = b.module;
         let mut rt = TYPE_NONE;
-        let y = Lower::resolved(c, b.module, b.locals[l as usize].ty, &mut rm, &mut rt);
+        let y = Lower::resolved(c, b.module, b.local(l).ty, &mut rm, &mut rt);
         if y.kind != TypeKind::TYPE_BUILTIN {
             let ub = self.enum_bound(c, rm, rt);
             if ub != VNONE {
@@ -3375,10 +3398,10 @@ extend Lower {
         etys: &Vector<u8>,
         pid: irc::PlaceId,
     ) (u32, u32, u8) {
-        if pid == irc::IR_NONE || pid as usize >= b.places.len() {
+        if pid == irc::IR_NONE || pid as usize >= b.places_len() {
             return (NONE, 0, T_NONE);
         }
-        let p = b.places[pid as usize];
+        let p = b.place(pid);
         let mut pk = NONE;
         for k in 0..pl.len() {
             if pl[k] == p.base {
@@ -3391,10 +3414,10 @@ extend Lower {
         }
         let err0 = self.err;
         let mut rm = b.module;
-        let mut rt = b.locals[p.base as usize].ty;
+        let mut rt = b.local(p.base).ty;
         let mut idx: u32 = 0;
         let _ = Lower::resolved(c, rm, rt, &mut rm, &mut rt);
-        if b.projections[p.proj_start as usize].kind == irc::PJ_DEREF {
+        if b.proj(p.proj_start).kind == irc::PJ_DEREF {
             let y = *Lower::ast(c, rm).type_at(rt);
             if y.kind != TypeKind::TYPE_REFERENCE {
                 self.err = err0;
@@ -3409,7 +3432,7 @@ extend Lower {
         }
         let mut off: u32 = 0;
         for j in idx..p.proj_len {
-            let pj = b.projections[(p.proj_start + j) as usize];
+            let pj = b.proj(p.proj_start + j);
             if pj.kind != irc::PJ_FIELD {
                 self.err = err0;
                 return (NONE, 0, T_NONE);
@@ -3485,17 +3508,20 @@ extend Lower {
             if info.ti.cls == VC_SCALAR && info.ti.mty == T_I8 && ptys.len() < 64 && Lower::builtin(
                 c,
                 b.module,
-                b.locals[l as usize].ty,
+                b.local(l).ty,
             ) == BuiltinType::BT_BOOL {
                 self.b.bools |= 1u64 << ptys.len() as u64;
             }
             if info.ti.cls == VC_SCALAR && is_int(info.ti.mty) && info.ti.mty != T_I128 {
                 self.param_range(c, b, l, ptys.len() as u64);
             }
-            ptys.push(self.param_code(c, b.module, b.locals[l as usize].ty, info.ti));
+            ptys.push(self.param_code(c, b.module, b.local(l).ty, info.ti));
             if info.ti.cls == VC_SCALAR {
                 etys.push(info.ti.mty);
                 r = self.ref_of(c, b, l);
+                if r == 0 && info.ti.mty == T_PTR && i < 64 && (b.noalias_params >> i as u64 & 1) != 0 {
+                    r = REF_NOALIAS | 1;
+                }
                 if (r & (REF_NOALIAS | REF_READONLY)) != 0 {
                     self.owned_of(c, b, l, self.b.refs.len() as u64, (r & REF_READONLY) != 0);
                 }
@@ -3505,10 +3531,10 @@ extend Lower {
             } else {
                 etys.push(T_PTR);
                 r = self.view_ref(c, b, l);
-                if r == 0 && (ptys[ptys.len() - 1] & AGG) != 0 && !Lower::is_array(c, b.module, b.locals[l as usize].ty) && info.ti.size > 0 && info.ti.size <= REF_BYTES {
+                if r == 0 && (ptys[ptys.len() - 1] & AGG) != 0 && !Lower::is_array(c, b.module, b.local(l).ty) && info.ti.size > 0 && info.ti.size <= REF_BYTES {
                     // A by-value aggregate parameter has its own caller-allocated storage for the call.
                     r = REF_NOALIAS | info.ti.size;
-                    self.owned_of_type(c, b.module, b.locals[l as usize].ty, self.b.refs.len() as u64, false);
+                    self.owned_of_type(c, b.module, b.local(l).ty, self.b.refs.len() as u64, false);
                 }
             }
             self.b.refs.push(r);
@@ -3670,7 +3696,7 @@ extend Lower {
         let mut tys = replace(&mut self.ls.en_tys, Vector::<TypeId>::new());
         tys.truncate(0);
         for r in 0..b.returns {
-            tys.push(b.locals[r as usize].ty);
+            tys.push(b.local(r).ty);
         }
         let mut ret = self.rets_code(c, b.module, &tys);
         self.ls.en_tys = tys;
@@ -3753,7 +3779,7 @@ extend Lower {
                 let a = self.new_slot(info.ti);
                 self.li.index_mut(l as usize).addr = a;
                 self.store(v, a, 0, false);
-            } else if b.locals[l as usize].is_mutable && Lower::is_array(c, b.module, b.locals[l as usize].ty) {
+            } else if b.local(l).is_mutable && Lower::is_array(c, b.module, b.local(l).ty) {
                 // The caller's array (a C array parameter): a mutable one takes a copy, as C does.
                 let a = self.new_slot(info.ti);
                 self.memcpy(a, v, info.ti.size);
@@ -3764,6 +3790,28 @@ extend Lower {
         }
         if (ret & AGG) != 0 {
             self.ret_ptr = self.b.param(b0, pl.len() as u32);
+        }
+        // Channel 2/3 (Item 8): emit proved IEEE-754 float assumptions on entry float parameters.
+        for fp in 0..b.float_params.len() {
+            let entry = b.float_params[fp];
+            let loc = entry & 0x00FFFFFF;
+            let ff = (entry >> 24) as u16 & 0xF;
+            if ff == 0 {
+                continue;
+            }
+            for k in 0..pl.len() {
+                if pl[k] == loc {
+                    let pv = self.b.param(b0, k as u32);
+                    if is_float(self.vty(pv)) {
+                        let _ = self.inst(O_ASSUME, T_NONE, AK_FLOAT | ff, pv, VNONE, VNONE);
+                    }
+                    break;
+                }
+            }
+        }
+        // Channel 2 (Item 3): emit proved struct invariant field assumptions at entry.
+        if b.field_facts.len() != 0 {
+            self.emit_field_facts(c, b, b0, &pl);
         }
         let mut share = replace(&mut self.ls.sh_out, Vector::<u32>::new());
         let mut ss = replace(&mut self.ls.sh_scratch, ShareScratch::new());
@@ -3828,15 +3876,17 @@ extend Lower {
         let nl = self.li.len();
         fill(out, nl, NONE);
         fill(&mut self.dropped, nl, false);
-        for bb in b.blocks.as_slice() {
-            if bb.term.kind == irc::TM_DROP && b.places[bb.term.a as usize].base as usize < nl {
-                self.dropped[b.places[bb.term.a as usize].base as usize] = true;
+        for bi in 0..b.blocks_len() {
+            let bb = b.block_ref(bi as u32);
+            if bb.term.kind == irc::TM_DROP && b.place(bb.term.a).base as usize < nl {
+                self.dropped[b.place(bb.term.a).base as usize] = true;
             }
         }
         // Per local its candidate index (NONE: none): a slot local both markers name.
         fill(&mut ss.ci, nl, NONE);
         fill(&mut ss.seen, nl, 0);
-        for s in b.statements.as_slice() {
+        for si in 0..b.stmts_len() {
+            let s = b.stmt_ref(si as u32);
             if (s.kind == irc::ST_STORAGE_LIVE || s.kind == irc::ST_STORAGE_DEAD) && s.a as usize < nl {
                 ss.seen[s.a as usize] |= ast::pick(s.kind == irc::ST_STORAGE_LIVE, 1u8, 2u8);
             }
@@ -3854,14 +3904,14 @@ extend Lower {
         }
         // The candidates live at each block's entry: a forward union over the edges (`cfg`'s successors),
         // each block's markers as one step, `live & keep | born` (`share_walk`'s set at its end).
-        let nb = b.blocks.len();
+        let nb = b.blocks_len();
         fill(&mut ss.live_in, nb, 0);
         fill(&mut ss.keep, nb, ~0u64);
         fill(&mut ss.born, nb, 0);
         for k in 0..nb {
-            let bb = b.blocks[k];
+            let bb = b.block_ref(k as u32);
             for q in 0..bb.stmt_len {
-                let s = b.statements[(bb.stmt_start + q) as usize];
+                let s = b.stmt_ref(bb.stmt_start + q);
                 if s.a as usize >= nl || ss.ci[s.a as usize] == NONE {
                     continue;
                 }
@@ -3925,11 +3975,11 @@ extend Lower {
     // Each set of the candidates (`share_plan`'s `ci`) live in core block `k` of `b`, from `live` at its
     // entry, recorded in `conf`.
     const fn share_walk(b: &irc::CoreBody, k: usize, live: u64, ci: &Vector<u32>, conf: &mut Vector<u64>) {
-        let bb = b.blocks[k];
+        let bb = b.block_ref(k as u32);
         let mut cur = live;
         Lower::share_meet(cur, conf);
         for q in 0..bb.stmt_len {
-            let s = b.statements[(bb.stmt_start + q) as usize];
+            let s = b.stmt_ref(bb.stmt_start + q);
             if s.a as usize >= ci.len() || ci[s.a as usize] == NONE {
                 continue;
             }
@@ -4091,7 +4141,7 @@ extend Lower {
 
     // Where place `pid` lives, its projections applied.
     fn place(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, pid: u32, out: &mut PlaceRef) bool {
-        let pl = b.places[pid as usize];
+        let pl = b.place(pid);
         let l = pl.base;
         let info = self.li[l as usize];
         let mut cur = PlaceRef {
@@ -4099,7 +4149,7 @@ extend Lower {
             var: NONE,
             addr: VNONE,
             m: b.module,
-            t: b.locals[l as usize].ty,
+            t: b.local(l).ty,
             ti: info.ti,
             packed: false,
         };
@@ -4117,7 +4167,7 @@ extend Lower {
             cur.addr = info.addr;
         } else if info.kind == LK_ZST {
             cur.kind = PR_ZST;
-            cur.addr = self.sentinel(c, b.module, b.locals[l as usize].ty);
+            cur.addr = self.sentinel(c, b.module, b.local(l).ty);
         } else if info.kind == LK_STATIC {
             let mut v = VNONE;
             if !self.static_ref(c, b, l, &mut v, &mut cur.addr) {
@@ -4134,7 +4184,7 @@ extend Lower {
             }
             if info.ti.cls == VC_ZST {
                 cur.kind = PR_ZST;
-                cur.addr = self.sentinel(c, b.module, b.locals[l as usize].ty);
+                cur.addr = self.sentinel(c, b.module, b.local(l).ty);
             }
         } else {
             // A capture: its env field, or the binding that field points at.
@@ -4149,7 +4199,7 @@ extend Lower {
             }
             if info.ti.cls == VC_ZST {
                 cur.kind = PR_ZST;
-                cur.addr = self.sentinel(c, b.module, b.locals[l as usize].ty);
+                cur.addr = self.sentinel(c, b.module, b.local(l).ty);
             }
         }
         let mut variant = NODE_NONE;
@@ -4157,7 +4207,7 @@ extend Lower {
         let mut pat_t = TYPE_NONE;
         let mut vbase: u32 = 0;
         for i in 0..pl.proj_len {
-            let pj = b.projections[(pl.proj_start + i) as usize];
+            let pj = b.proj(pl.proj_start + i);
             if i == 0 && cur.t == TYPE_NONE && self.upack.contains_key(&l) {
                 // A result of an untyped local's call.
                 let o0 = (*self.upack.get(&l).unwrap() & 0xFFFFFFFF) as u32;
@@ -4339,7 +4389,7 @@ extend Lower {
     // Whether zero-sized place `pl` keeps its own address instead of the sentinel, as C's references do:
     // `*p` is the pointer, and a field of a sized struct (a flexible array member) sits at its offset.
     fn zst_place_kept(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, pl: irc::Place) bool {
-        let last = b.projections[(pl.proj_start + pl.proj_len - 1) as usize];
+        let last = b.proj(pl.proj_start + pl.proj_len - 1);
         if last.kind == irc::PJ_DEREF {
             return true;
         }
@@ -4353,9 +4403,9 @@ extend Lower {
             return false;
         }
         let ownt = if pl.proj_len > 1 {
-            b.projections[(pl.proj_start + pl.proj_len - 2) as usize].ty
+            b.proj(pl.proj_start + pl.proj_len - 2).ty
         } else {
-            b.locals[pl.base as usize].ty
+            b.local(pl.base).ty
         };
         let mut om = b.module;
         let mut ot = ownt;
@@ -4543,7 +4593,7 @@ extend Lower {
 
     // A static or constant item's storage `addr`, or its folded value `val` (a const parameter).
     fn static_ref(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, l: u32, val: &mut Value, addr: &mut Value) bool {
-        let d = b.locals[l as usize];
+        let d = b.local(l);
         let item = d.item;
         let mut cv: i64 = 0;
         let mut bt = BuiltinType::BT_COUNT;
@@ -4677,19 +4727,19 @@ extend Lower {
 
     // The type of operand `opid` (a copy without one has its place's).
     const fn op_ty(b: &irc::CoreBody, opid: u32) TypeId {
-        let op = b.operands[opid as usize];
+        let op = b.operand(opid);
         if op.ty == TYPE_NONE && op.kind != irc::OP_CONST {
-            return b.places[op.data as usize].ty;
+            return b.place(op.data).ty;
         }
         return op.ty;
     }
 
     // The value of scalar operand `opid`; VNONE for a zero-sized one.
     fn operand(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, opid: u32) Value {
-        let op = b.operands[opid as usize];
+        let op = b.operand(opid);
         if op.kind == irc::OP_CONST {
             let mut ti = self.hint;
-            let ct = b.constants[op.data as usize].ty;
+            let ct = b.constant(op.data).ty;
             let t0 = ast::pick(ct != TYPE_NONE, ct, op.ty);
             if t0 != TYPE_NONE && !self.ty(c, b.module, t0, &mut ti) {
                 return VNONE;
@@ -4708,7 +4758,7 @@ extend Lower {
 
     // The address of operand `opid` held in memory: its place, or a temporary holding the constant.
     fn operand_addr(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, opid: u32, ti: TyI) Value {
-        let op = b.operands[opid as usize];
+        let op = b.operand(opid);
         if op.kind != irc::OP_CONST {
             let mut p = PlaceRef { kind: 0 };
             if !self.place(c, b, op.data, &mut p) {
@@ -4732,7 +4782,7 @@ extend Lower {
         if ti.cls == VC_ZST {
             return true;
         }
-        let op = b.operands[opid as usize];
+        let op = b.operand(opid);
         self.hint = ti;
         if ti.cls == VC_SCALAR {
             let v = self.operand(c, b, opid);
@@ -4893,7 +4943,7 @@ extend Lower {
 
     // Scalar constant `cid` of type `ti`.
     fn constant(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, cid: u32, ti: TyI) Value {
-        let k = b.constants[cid as usize];
+        let k = b.constant(cid);
         if k.kind == irc::CK_UNIT || ti.cls == VC_ZST {
             return VNONE;
         }
@@ -5041,7 +5091,7 @@ extend Lower {
 
     // Store constant `cid` of memory type `ti` at `dst`.
     fn const_into(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, cid: u32, dst: Value, ti: TyI) bool {
-        let k = b.constants[cid as usize];
+        let k = b.constant(cid);
         if ti.cls == VC_ZST || k.kind == irc::CK_UNIT {
             return true;
         }
@@ -5122,7 +5172,7 @@ extend Lower {
 
     // The value of rvalue `rid`, of scalar type `ti`.
     fn rvalue(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rid: u32, ti: TyI) Value {
-        let rv = b.rvalues[rid as usize];
+        let rv = b.rvalue(rid);
         if rv.kind == irc::RV_USE {
             let v = self.operand(c, b, rv.a);
             // A raw pointer retyped as a reference (`&*(p + i)`, which the Core IR makes a use): never null.
@@ -5134,6 +5184,10 @@ extend Lower {
                 if ry.kind == TypeKind::TYPE_REFERENCE && oy.kind == TypeKind::TYPE_POINTER {
                     return self.nonnull_copy(v);
                 }
+            }
+            if v != VNONE && (rv.pflags & 0x78) != 0 && is_float(self.vty(v)) {
+                let af = (rv.pflags >> 3 & 0xF) as u16;
+                let _ = self.inst(O_ASSUME, T_NONE, AK_FLOAT | af, v, VNONE, VNONE);
             }
             return v;
         }
@@ -5348,12 +5402,13 @@ extend Lower {
                 return self.arith(O_SUB, z, x);
             }
             let z = self.zero(ty);
-            if !self.wrap && signed {
+            let nsw = (rv.pflags & irc::RVF_NSW) != 0;
+            if !self.wrap && signed && !nsw {
                 let o = self.inst(O_SUBO, ty, OV_SIGNED, z, x, VNONE);
                 self.check(VFLAG | o, "attempt to negate with overflow");
                 return o;
             }
-            return self.arith(O_SUB, z, x);
+            return self.inst(O_SUB, ty, ast::pick(nsw, ARITH_NSW, 0u16), z, x, VNONE);
         }
         if t == tt::TokenType::Bang && !is_vec(ty) && Lower::builtin(c, b.module, at) == BuiltinType::BT_BOOL {
             let one = self.iconst(T_I8, 1);
@@ -6003,7 +6058,12 @@ extend Lower {
                     le::float_op(op, ct, xi.b as u64 << 32 | xi.a as u64, yi.b as u64 << 32 | yi.a as u64),
                 );
             }
-            return self.arith(op, x, y);
+            let res = self.arith(op, x, y);
+            if res != VNONE && (rv.pflags & 0x78) != 0 && is_float(self.vty(res)) {
+                let af = (rv.pflags >> 3 & 0xF) as u16;
+                let _ = self.inst(O_ASSUME, T_NONE, AK_FLOAT | af, res, VNONE, VNONE);
+            }
+            return res;
         }
         x = self.int_to(x, ct, sa);
         y = self.int_to(y, ct, sb);
@@ -6013,7 +6073,13 @@ extend Lower {
         let proved = rv.item.module == irc::CHECK_PROVER;
         if t == tt::TokenType::Plus || t == tt::TokenType::Minus || t == tt::TokenType::Star {
             let op = ast::pick(t == tt::TokenType::Plus, O_ADD, ast::pick(t == tt::TokenType::Minus, O_SUB, O_MUL));
-            if checked && !self.wrap && !proved {
+            let aflags = ast::pick((rv.pflags & irc::RVF_NUW) != 0, ARITH_NUW, 0u16) | ast::pick(
+                (rv.pflags & irc::RVF_NSW) != 0,
+                ARITH_NSW,
+                0u16,
+            );
+            let no_ovf = proved || signed && (aflags & ARITH_NSW) != 0 || !signed && (aflags & ARITH_NUW) != 0;
+            if checked && !self.wrap && !no_ovf {
                 let oo = ast::pick(
                     t == tt::TokenType::Plus,
                     O_ADDO,
@@ -6023,7 +6089,7 @@ extend Lower {
                 self.check(VFLAG | o, irc::lane_trap_msg(irc::RV_BINARY, t as u8, false));
                 return o;
             }
-            return self.arith(op, x, y);
+            return self.inst(op, ct, aflags, x, y, VNONE);
         }
         if t == tt::TokenType::Slash || t == tt::TokenType::Percent {
             let div = t == tt::TokenType::Slash;
@@ -6048,7 +6114,8 @@ extend Lower {
             } else {
                 ast::pick(signed, O_SREM, O_UREM)
             };
-            return self.arith(op, x, y);
+            let df = ast::pick(div && (rv.pflags & irc::RVF_EXACT) != 0, DIV_EXACT, 0u16);
+            return self.inst(op, ct, df, x, y, VNONE);
         }
         let op = switch t {
             Ampersand => O_AND,
@@ -6066,11 +6133,11 @@ extend Lower {
 
     // The value of integer constant operand `opid` into `out`; false for another operand.
     const fn const_int(self: &Self, c: &cbe::CEmit, b: &irc::CoreBody, opid: u32, out: &mut i64) bool {
-        let op = b.operands[opid as usize];
+        let op = b.operand(opid);
         if op.kind != irc::OP_CONST {
             return false;
         }
-        let k = b.constants[op.data as usize];
+        let k = b.constant(op.data);
         return k.kind == irc::CK_INT && k.int_value(Lower::const_src(c, b, &k), out);
     }
 
@@ -6461,7 +6528,7 @@ extend Lower {
 
     // `len` of place `pid`: an array's or a vector's count, a view's or a container's length field.
     fn len(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, pid: u32, ti: TyI) Value {
-        let pl = b.places[pid as usize];
+        let pl = b.place(pid);
         let mut rm = b.module;
         let mut rt = TYPE_NONE;
         let y = Lower::resolved(c, b.module, pl.ty, &mut rm, &mut rt);
@@ -6498,7 +6565,7 @@ extend Lower {
 
     // The discriminant of the enum at place `pid` (behind its references).
     fn discriminant(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, pid: u32, ti: TyI) Value {
-        let pl = b.places[pid as usize];
+        let pl = b.place(pid);
         let mut p = PlaceRef { kind: 0 };
         if !self.place(c, b, pid, &mut p) {
             return VNONE;
@@ -6606,7 +6673,7 @@ extend Lower {
             return self.zero_here(ti.mty);
         }
         if k == irc::IN_VOLATILE_LOAD {
-            let a = self.operand(c, b, b.oper_pool[rv.a as usize]);
+            let a = self.operand(c, b, b.oper_arg(rv.a as usize));
             if a == VNONE {
                 return VNONE;
             }
@@ -6614,14 +6681,14 @@ extend Lower {
             return self.inst(O_LOAD, ti.mty, al | MEM_VOLATILE, a, VNONE, 0);
         }
         if k == irc::IN_DECLASSIFY {
-            let x = self.operand(c, b, b.oper_pool[rv.a as usize]);
+            let x = self.operand(c, b, b.oper_arg(rv.a as usize));
             if x == VNONE {
                 return VNONE;
             }
             return self.inst(O_PUBLIC, ti.mty, 0, x, VNONE, VNONE);
         }
         if k == irc::IN_VA_ARG {
-            let ap = self.place_addr_op(c, b, b.oper_pool[rv.a as usize]);
+            let ap = self.place_addr_op(c, b, b.oper_arg(rv.a as usize));
             if ap == VNONE {
                 return VNONE;
             }
@@ -6638,7 +6705,7 @@ extend Lower {
             return self.inst(O_VAARG, mt, 0, ap, VNONE, VNONE);
         }
         if k == irc::IN_DYN_TID || k == irc::IN_DYN_DATA {
-            let opid = b.oper_pool[rv.a as usize];
+            let opid = b.oper_arg(rv.a as usize);
             let fat = TyI { cls: VC_MEM, mty: T_NONE, size: 2 * self.pkg.ptr_bytes, align: self.pkg.ptr_bytes };
             let fa = self.operand_addr(c, b, opid, fat);
             if fa == VNONE {
@@ -6672,7 +6739,7 @@ extend Lower {
         // A chunk's bounds count as the C helper's 64-bit two's complement: a signed index sign-extends.
         let sg = k == irc::IN_CHUNK && Lower::signed(c, b.module, rv.target);
         for i in 0..n {
-            let x = self.operand(c, b, b.oper_pool[(rv.a + i) as usize]);
+            let x = self.operand(c, b, b.oper_arg((rv.a + i) as usize));
             if x == VNONE {
                 return self.fail_v("intrinsic-operand");
             }
@@ -6788,7 +6855,7 @@ extend Lower {
 
     // The address of the place of operand `opid` (a copy or a move).
     fn place_addr_op(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, opid: u32) Value {
-        let op = b.operands[opid as usize];
+        let op = b.operand(opid);
         if op.kind == irc::OP_CONST {
             return self.fail_v("place-operand");
         }
@@ -6821,7 +6888,7 @@ extend Lower {
         let mut mem_arg = false;
         let mut last_mem = false;
         for i in 0..rv.b {
-            let opid = b.oper_pool[(rv.a + i) as usize];
+            let opid = b.oper_arg((rv.a + i) as usize);
             let t = Lower::op_ty(b, opid);
             let mut oi = TyI { cls: 0 };
             if !self.ty(c, b.module, t, &mut oi) {
@@ -6858,7 +6925,7 @@ extend Lower {
         }
         // The second lane type: the result's, or for `cast_changed` its cast result operand's.
         let wt = if rv.c == irc::SIMD_CAST_CHANGED && rv.b > 1 {
-            Lower::op_ty(b, b.oper_pool[(rv.a + 1) as usize])
+            Lower::op_ty(b, b.oper_arg((rv.a + 1) as usize))
         } else {
             rv.target
         };
@@ -7006,7 +7073,7 @@ extend Lower {
         ti: TyI,
         place_ty: TypeId,
     ) bool {
-        let rv = b.rvalues[rid as usize];
+        let rv = b.rvalue(rid);
         if rv.kind == irc::RV_USE {
             if rv.target != TYPE_NONE && self.arr_view(c, b, rv.a, rv.target, dst) {
                 return true;
@@ -7066,7 +7133,7 @@ extend Lower {
             return true;
         }
         if rv.kind == irc::RV_INTRINSIC && rv.c == irc::IN_VOLATILE_LOAD {
-            let a = self.operand(c, b, b.oper_pool[rv.a as usize]);
+            let a = self.operand(c, b, b.oper_arg(rv.a as usize));
             if a == VNONE {
                 return false;
             }
@@ -7113,7 +7180,7 @@ extend Lower {
     // An array operand used as a slice view: `{ &array, N }`; false when `opid` is no array or `want`
     // no view.
     fn arr_view(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, opid: u32, want: TypeId, dst: Value) bool {
-        let op = b.operands[opid as usize];
+        let op = b.operand(opid);
         if op.kind == irc::OP_CONST {
             return false;
         }
@@ -7186,13 +7253,13 @@ extend Lower {
             };
             let mut holes = false;
             for i in 0..rv.b {
-                holes = holes || b.oper_pool[(rv.a + i) as usize] == irc::IR_NONE;
+                holes = holes || b.oper_arg((rv.a + i) as usize) == irc::IR_NONE;
             }
             if holes {
                 self.memset0(base, ei.size * rv.b);
             }
             for i in 0..rv.b {
-                let opid = b.oper_pool[(rv.a + i) as usize];
+                let opid = b.oper_arg((rv.a + i) as usize);
                 if opid == irc::IR_NONE {
                     continue;
                 }
@@ -7239,7 +7306,7 @@ extend Lower {
                 if k >= rv.b {
                     break;
                 }
-                let opid = b.oper_pool[(rv.a + k) as usize];
+                let opid = b.oper_arg((rv.a + k) as usize);
                 k += 1;
                 if opid == irc::IR_NONE {
                     continue;
@@ -7260,7 +7327,7 @@ extend Lower {
         // (no operand reads `dst`: `direct`); an omitted member is 0.
         let mut holes = rv.b != fl.len() as u32;
         for i in 0..rv.b {
-            holes = holes || b.oper_pool[(rv.a + i) as usize] == irc::IR_NONE;
+            holes = holes || b.oper_arg((rv.a + i) as usize) == irc::IR_NONE;
         }
         if holes {
             self.memset0(dst, ti.size);
@@ -7272,7 +7339,7 @@ extend Lower {
         self.ls.ag_ord.sort();
         for k in 0..self.ls.ag_ord.len() {
             let i = self.ls.ag_ord[k] as u32;
-            let opid = b.oper_pool[(rv.a + i) as usize];
+            let opid = b.oper_arg((rv.a + i) as usize);
             if opid == irc::IR_NONE {
                 continue;
             }
@@ -7390,7 +7457,7 @@ extend Lower {
     // A view of part of a place: `{ storage + start, end - start }`, its end the place's length when
     // absent.
     fn slice(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rv: irc::Rvalue, dst: Value, place_ty: TypeId) bool {
-        let bpl = b.places[rv.a as usize];
+        let bpl = b.place(rv.a);
         let mut rm = b.module;
         let mut rt = TYPE_NONE;
         let by = Lower::resolved(c, b.module, bpl.ty, &mut rm, &mut rt);
@@ -7483,7 +7550,7 @@ extend Lower {
         let mut off: u32 = 0;
         let mut any = false;
         for i in 0..rv.b {
-            let opid = b.oper_pool[(rv.a + i) as usize];
+            let opid = b.oper_arg((rv.a + i) as usize);
             let mut oi = TyI { cls: 0 };
             if !self.ty(c, b.module, Lower::op_ty(b, opid), &mut oi) {
                 return false;
@@ -7778,8 +7845,8 @@ extend Lower {
         }
         if py.kind != TypeKind::TYPE_REFERENCE && py.kind != TypeKind::TYPE_POINTER {
             if py.kind == TypeKind::TYPE_BUILTIN {
-                let op = b.operands[opid as usize];
-                if op.kind == irc::OP_CONST && b.constants[op.data as usize].kind == irc::CK_WIDE {
+                let op = b.operand(opid);
+                if op.kind == irc::OP_CONST && b.constant(op.data).kind == irc::CK_WIDE {
                     return AM_WIDE;
                 }
             }
@@ -7880,7 +7947,7 @@ extend Lower {
         let mut v = VNONE;
         let mut t: u32 = 0;
         if am == AM_REF || am == AM_ZST_REF {
-            let op = b.operands[opid as usize];
+            let op = b.operand(opid);
             if am == AM_ZST_REF {
                 v = self.sentinel(c, b.module, aty);
             } else if op.kind == irc::OP_CONST || ti.cls != VC_MEM {
@@ -7932,7 +7999,7 @@ extend Lower {
                 t = self.param_sig(c, rm, y.as_data.elem, ei);
             }
         } else if am == AM_WIDE {
-            let k = b.constants[b.operands[opid as usize].data as usize];
+            let k = b.constant(b.operand(opid).data);
             let w = *Lower::ast(c, b.module).wide_lits.at(k.val as usize);
             v = self.iconst(T_I64, w.limbs[0]);
             t = T_I64;
@@ -7963,11 +8030,11 @@ extend Lower {
                 }
             } else {
                 // A copy the callee owns; a moved local's own memory when its address never escapes.
-                let op = b.operands[opid as usize];
+                let op = b.operand(opid);
                 let pl = if op.kind == irc::OP_CONST {
                     irc::Place { base: 0, proj_start: 0, proj_len: 1, ty: TYPE_NONE }
                 } else {
-                    b.places[op.data as usize]
+                    b.place(op.data)
                 };
                 if op.kind == irc::OP_MOVE && pl.proj_len == 0 && self.li[pl.base as usize].kind == LK_MEM && !self.escaped[pl.base as usize] && pl.base >= b.returns + b.args {
                     v = self.li[pl.base as usize].addr;
@@ -8107,11 +8174,11 @@ extend Lower {
     // ---- Blocks and statements ----
 
     fn lower_block(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, blk: u32) bool {
-        let bb = b.blocks[blk as usize];
+        let bb = b.block_ref(blk);
         for k in 0..bb.stmt_len {
-            let s = b.statements[(bb.stmt_start + k) as usize];
+            let s = b.stmt_ref(bb.stmt_start + k);
             self.loc = self.loc_at(c, s.span.start);
-            if !self.stmt(c, b, s) {
+            if !self.stmt(c, b, *s) {
                 if self.dbg {
                     eprint("lir-debug at bb{} statement {}\n", blk, k);
                 }
@@ -8121,7 +8188,7 @@ extend Lower {
         self.loc = self.loc_at(c, bb.term.span.start);
         self.fresh = NONE;
         if bb.stmt_len != 0 {
-            let s = b.statements[(bb.stmt_start + bb.stmt_len - 1) as usize];
+            let s = b.stmt_ref(bb.stmt_start + bb.stmt_len - 1);
             if s.kind == irc::ST_STORAGE_LIVE {
                 self.fresh = s.a;
             }
@@ -8140,7 +8207,7 @@ extend Lower {
         if s.kind != irc::ST_ASSIGN {
             return true;
         }
-        let rv = b.rvalues[s.rvalue as usize];
+        let rv = b.rvalue(s.rvalue);
         if rv.kind == irc::RV_INTRINSIC {
             if rv.c == irc::IN_SAFEPOINT {
                 self.tick(false);
@@ -8166,12 +8233,12 @@ extend Lower {
                 return true;
             }
         }
-        let pty = b.places[s.place as usize].ty;
+        let pty = b.place(s.place).ty;
         let mut ti = TyI { cls: 0 };
         if pty == TYPE_NONE {
             // A place of an untyped local: the type its walk ends at.
             let mut p = PlaceRef { kind: 0 };
-            if !self.place(c, b, s.place, &mut p) || b.locals[b.places[s.place as usize].base as usize].ty != TYPE_NONE {
+            if !self.place(c, b, s.place, &mut p) || b.local(b.place(s.place).base).ty != TYPE_NONE {
                 return self.fail("untyped-place");
             }
             ti = p.ti;
@@ -8186,8 +8253,8 @@ extend Lower {
             return true;
         }
         if rv.kind == irc::RV_USE {
-            let op = b.operands[rv.a as usize];
-            if op.kind == irc::OP_CONST && b.constants[op.data as usize].kind == irc::CK_UNIT {
+            let op = b.operand(rv.a);
+            if op.kind == irc::OP_CONST && b.constant(op.data).kind == irc::CK_UNIT {
                 return true;
             }
             if op.kind != irc::OP_CONST && op.ty != TYPE_NONE {
@@ -8238,11 +8305,11 @@ extend Lower {
     // Whether rvalue `rid` can build straight into place `pid`: a whole local whose address never
     // escapes and that no operand reads.
     const fn direct(self: &Self, b: &irc::CoreBody, pid: u32, rid: u32) bool {
-        let pl = b.places[pid as usize];
+        let pl = b.place(pid);
         if pl.proj_len != 0 || self.escaped[pl.base as usize] || self.li[pl.base as usize].kind != LK_MEM {
             return false;
         }
-        let rv = b.rvalues[rid as usize];
+        let rv = b.rvalue(rid);
         if rv.kind == irc::RV_USE {
             return true; // a copy, overlapping or not
         }
@@ -8254,12 +8321,12 @@ extend Lower {
         } else if rv.kind == irc::RV_REPEAT || rv.kind == irc::RV_CAST || rv.kind == irc::RV_DYN {
             return !Lower::reads(b, rv.a, pl.base);
         } else if rv.kind == irc::RV_SLICE {
-            return b.places[rv.a as usize].base != pl.base;
+            return b.place(rv.a).base != pl.base;
         } else if rv.kind == irc::RV_BINARY {
             return !Lower::reads(b, rv.a, pl.base) && !Lower::reads(b, rv.b, pl.base);
         }
         for i in 0..n {
-            let opid = b.oper_pool[(lo + i) as usize];
+            let opid = b.oper_arg((lo + i) as usize);
             if opid != irc::IR_NONE && Lower::reads(b, opid, pl.base) {
                 return false;
             }
@@ -8269,8 +8336,8 @@ extend Lower {
 
     // Whether operand `opid` reads local `l`.
     const fn reads(b: &irc::CoreBody, opid: u32, l: u32) bool {
-        let op = b.operands[opid as usize];
-        return op.kind != irc::OP_CONST && b.places[op.data as usize].base == l;
+        let op = b.operand(opid);
+        return op.kind != irc::OP_CONST && b.place(op.data).base == l;
     }
 
     // A preemption tick: the counter goes down on every path (`TICK_STEP`), and the runtime's check runs
@@ -8367,8 +8434,8 @@ extend Lower {
     // Whether a block that returns follows core block `from` on a path that does not take the edge from
     // the block being lowered to its successor `not`.
     fn returns_past(self: &mut Self, b: &irc::CoreBody, from: u32, not: u32) bool {
-        if self.ls.rp_seen.len() < b.blocks.len() {
-            fill(&mut self.ls.rp_seen, b.blocks.len(), false);
+        if self.ls.rp_seen.len() < b.blocks_len() {
+            fill(&mut self.ls.rp_seen, b.blocks_len(), false);
         }
         self.ls.rp_work.truncate(0);
         self.ls.rp_work.push(from);
@@ -8379,7 +8446,7 @@ extend Lower {
         while at < self.ls.rp_work.len() && !found {
             let k = self.ls.rp_work[at];
             at += 1;
-            found = b.blocks[k as usize].term.kind == irc::TM_RETURN;
+            found = b.block(k).term.kind == irc::TM_RETURN;
             for e in self.sat[k as usize]..self.sat[k as usize + 1] {
                 let x = self.sl[e as usize];
                 if !self.ls.rp_seen[x as usize] && (k != self.cur || x != not) {
@@ -8402,10 +8469,10 @@ extend Lower {
         if self.vty(v) == T_PTR {
             v = self.int_to(v, self.ptr_int(), false);
         }
-        let ty = b.operands[t.a as usize].ty;
+        let ty = b.operand(t.a).ty;
         if t.sw_len == 1 && ty != TYPE_NONE && Lower::builtin(c, b.module, ty) == BuiltinType::BT_BOOL {
             // A bool's one case: a two-way branch, which the code generator fuses with its comparison.
-            let pr = b.switch_pool[t.sw_start as usize];
+            let pr = b.switch_pair(t.sw_start as usize);
             let to = pr as u32;
             let ec = self.edge(self.lblk[to as usize], self.cur, to);
             let ed = self.edge(self.lblk[t.t0 as usize], self.cur, t.t0);
@@ -8461,7 +8528,7 @@ extend Lower {
         let signed = ty != TYPE_NONE && Lower::signed(c, b.module, ty);
         if t.sw_len == 1 {
             // One case (an enum's tag tested once): a branch on the equality.
-            let pr = b.switch_pool[t.sw_start as usize];
+            let pr = b.switch_pair(t.sw_start as usize);
             let mut cv = (pr >> 32) as i64;
             if cv >= 2147483648 && signed {
                 cv -= 4294967296;
@@ -8476,7 +8543,7 @@ extend Lower {
         let w0 = self.b.words.len() as u32;
         let mut es = Vector::<u32>::new();
         for k in 0..t.sw_len {
-            let pr = b.switch_pool[(t.sw_start + k) as usize];
+            let pr = b.switch_pair((t.sw_start + k) as usize);
             let mut cv = (pr >> 32) as i64;
             if cv >= 2147483648 && signed {
                 cv -= 4294967296;
@@ -8485,10 +8552,237 @@ extend Lower {
             let to = pr as u32;
             es.push(self.edge(self.lblk[to as usize], self.cur, to));
         }
+        if t.proved == irc::CP_SW_COVERED {
+            let ub = self.block();
+            self.b.blocks.index_mut(ub as usize).flags = BLOCK_COLD;
+            es.push(self.edge(ub, NONE, NONE));
+            let el = self.b.pool_list(es[0..es.len()]);
+            let _ = self.inst(O_SWITCH, T_NONE, t.sw_len as u16, v, w0, el);
+            self.b.begin(ub);
+            let _ = self.inst(O_UNREACHABLE, T_NONE, 0, VNONE, VNONE, VNONE);
+            return true;
+        }
         es.push(self.edge(self.lblk[t.t0 as usize], self.cur, t.t0));
         let el = self.b.pool_list(es[0..es.len()]);
         let _ = self.inst(O_SWITCH, T_NONE, t.sw_len as u16, v, w0, el);
         return true;
+    }
+
+    // Lower proved struct invariant field facts (`b.field_facts`) into zero-instruction `Body.field_ranges`
+    // and `Body.field_rels` metadata (falling back to entry `O_ASSUME` only for `FFK_FIELD_REM_ZERO`).
+    fn emit_field_facts(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, b0: u32, pl: &Vector<u32>) {
+        let mut flds = Vector::<FieldAt>::new();
+        let mut last_param: u32 = NONE;
+        let mut last_pk: usize = pl.len();
+        let mut last_ok = false;
+        for fi in 0..b.field_facts.len() {
+            let ff = b.field_facts[fi];
+            if ff.param != last_param {
+                last_param = ff.param;
+                last_pk = pl.len();
+                last_ok = false;
+                for k in 0..pl.len() {
+                    if pl[k] == ff.param {
+                        last_pk = k;
+                        break;
+                    }
+                }
+                if last_pk < pl.len() && last_pk as u64 < FREL_K_MASK {
+                    let base = self.b.param(b0, last_pk as u32);
+                    if self.vty(base) == T_PTR {
+                        let mut sty = b.local(ff.param).ty;
+                        let (mut rm, mut rt) = (b.module, TYPE_NONE);
+                        let y0 = Lower::resolved(c, b.module, sty, &mut rm, &mut rt);
+                        if y0.kind == TypeKind::TYPE_REFERENCE {
+                            sty = y0.as_data.elem;
+                            let _ = Lower::resolved(c, rm, sty, &mut rm, &mut rt);
+                        }
+                        flds.truncate(0);
+                        last_ok = self.fields_of(c, rm, rt, &mut flds);
+                    }
+                }
+            }
+            if !last_ok {
+                continue;
+            }
+            let pk = last_pk as u32;
+            let mut f1_ix = flds.len();
+            let mut f2_ix = flds.len();
+            for q in 0..flds.len() {
+                if flds[q].idx == ff.f1 {
+                    f1_ix = q;
+                }
+                if flds[q].idx == ff.f2 {
+                    f2_ix = q;
+                }
+            }
+            if f1_ix >= flds.len() {
+                continue;
+            }
+            let fa1 = flds[f1_ix];
+            if fa1.mty == T_NONE || fa1.mty == T_I128 || is_vec(fa1.mty) || is_float(fa1.mty) {
+                continue;
+            }
+            if ff.kind == irc::FFK_FIELD_NONNULL && fa1.mty == T_PTR {
+                let nhead = pk as u64 << 40 | fa1.off as u64 << 8 | T_PTR as u64 << 1;
+                let mut found = false;
+                for x in 0..self.b.field_ranges.len() / 3 {
+                    if self.b.field_ranges[3 * x] == nhead {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    self.b.field_ranges.push(nhead);
+                    self.b.field_ranges.push(1);
+                    self.b.field_ranges.push(u64::MAX);
+                }
+            } else if ff.kind == irc::FFK_FIELD_CMP_FIELD && f2_ix < flds.len() && is_int(fa1.mty) {
+                let fa2 = flds[f2_ix];
+                if fa2.mty == fa1.mty && fa1.off as u64 <= FREL_OFF_MASK && fa2.off as u64 <= FREL_OFF_MASK {
+                    let sg1 = Lower::signed(c, fa1.m, fa1.t);
+                    let sg2 = Lower::signed(c, fa2.m, fa2.t);
+                    let op = ff.op as tt::TokenType;
+                    let eq_op = op == tt::TokenType::EqualEqual || op == tt::TokenType::BangEqual;
+                    if sg1 == sg2 || eq_op {
+                        let (mut off1, mut off2, mut rop) = (fa1.off, fa2.off, 255u64);
+                        if op == tt::TokenType::EqualEqual {
+                            rop = REL_EQ;
+                        } else if op == tt::TokenType::BangEqual {
+                            rop = REL_NE;
+                        } else if op == tt::TokenType::LessThan {
+                            rop = REL_LT;
+                        } else if op == tt::TokenType::LessThanEqual {
+                            rop = REL_LE;
+                        } else if op == tt::TokenType::GreaterThan {
+                            off1 = fa2.off;
+                            off2 = fa1.off;
+                            rop = REL_LT;
+                        } else if op == tt::TokenType::GreaterThanEqual {
+                            off1 = fa2.off;
+                            off2 = fa1.off;
+                            rop = REL_LE;
+                        }
+                        if rop <= REL_LE {
+                            let w0 = FREL_IS_FIELD | pk as u64 << FREL_K_SHIFT | off1 as u64 << FREL_OFF_SHIFT | fa1.mty as u64 << 9 | sg1 as u64 << 8 | rop;
+                            let w1 = FREL_IS_FIELD | pk as u64 << FREL_K_SHIFT | off2 as u64 << FREL_OFF_SHIFT;
+                            let mut dup = false;
+                            for x in 0..self.b.field_rels.len() / 2 {
+                                if self.b.field_rels[2 * x] == w0 && self.b.field_rels[2 * x + 1] == w1 {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if !dup {
+                                self.b.field_rels.push(w0);
+                                self.b.field_rels.push(w1);
+                            }
+                        }
+                    }
+                }
+            } else if ff.kind == irc::FFK_FIELD_CMP_CONST && is_int(fa1.mty) {
+                let sg1 = Lower::signed(c, fa1.m, fa1.t);
+                let w = type_bits(fa1.mty, self.pkg.ptr_bytes);
+                let op = ff.op as tt::TokenType;
+                let mut ok = false;
+                let (mut lo, mut hi) = (0u64, 0u64);
+                if sg1 {
+                    let smin = sign_extend(1u64 << (w - 1) as u64, w);
+                    let smax = ((1u64 << (w - 1) as u64) - 1) as i64;
+                    let sv = sign_extend(ff.val, w);
+                    if op == tt::TokenType::EqualEqual {
+                        lo = sv as u64;
+                        hi = sv as u64;
+                        ok = true;
+                    } else if op == tt::TokenType::LessThan && sv > smin {
+                        lo = smin as u64;
+                        hi = (sv - 1) as u64;
+                        ok = true;
+                    } else if op == tt::TokenType::LessThanEqual {
+                        lo = smin as u64;
+                        hi = sv as u64;
+                        ok = true;
+                    } else if op == tt::TokenType::GreaterThan && sv < smax {
+                        lo = (sv + 1) as u64;
+                        hi = smax as u64;
+                        ok = true;
+                    } else if op == tt::TokenType::GreaterThanEqual {
+                        lo = sv as u64;
+                        hi = smax as u64;
+                        ok = true;
+                    }
+                } else {
+                    let umax = mask_of(w);
+                    let uv = ff.val & umax;
+                    if op == tt::TokenType::EqualEqual {
+                        lo = uv;
+                        hi = uv;
+                        ok = true;
+                    } else if op == tt::TokenType::LessThan && uv > 0 {
+                        lo = 0;
+                        hi = uv - 1;
+                        ok = true;
+                    } else if op == tt::TokenType::LessThanEqual {
+                        lo = 0;
+                        hi = uv;
+                        ok = true;
+                    } else if op == tt::TokenType::GreaterThan && uv < umax {
+                        lo = uv + 1;
+                        hi = umax;
+                        ok = true;
+                    } else if op == tt::TokenType::GreaterThanEqual {
+                        lo = uv;
+                        hi = umax;
+                        ok = true;
+                    } else if op == tt::TokenType::BangEqual && uv == 0 {
+                        lo = 1;
+                        hi = umax;
+                        ok = true;
+                    }
+                }
+                if ok {
+                    let nhead = pk as u64 << 40 | fa1.off as u64 << 8 | fa1.mty as u64 << 1 | sg1 as u64;
+                    let mut merged = false;
+                    for x in 0..self.b.field_ranges.len() / 3 {
+                        if self.b.field_ranges[3 * x] == nhead {
+                            let olo = self.b.field_ranges[3 * x + 1];
+                            let ohi = self.b.field_ranges[3 * x + 2];
+                            if sg1 {
+                                let nlo = (olo as i64).max(lo as i64);
+                                let nhi = (ohi as i64).min(hi as i64);
+                                if nlo <= nhi {
+                                    self.b.field_ranges[3 * x + 1] = nlo as u64;
+                                    self.b.field_ranges[3 * x + 2] = nhi as u64;
+                                }
+                            } else {
+                                let nlo = olo.max(lo);
+                                let nhi = ohi.min(hi);
+                                if nlo <= nhi {
+                                    self.b.field_ranges[3 * x + 1] = nlo;
+                                    self.b.field_ranges[3 * x + 2] = nhi;
+                                }
+                            }
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if !merged {
+                        self.b.field_ranges.push(nhead);
+                        self.b.field_ranges.push(lo);
+                        self.b.field_ranges.push(hi);
+                    }
+                }
+            } else if ff.kind == irc::FFK_FIELD_REM_ZERO && is_int(fa1.mty) && ff.val > 1 {
+                let base = self.b.param(b0, pk);
+                let v1 = self.load_tagged(fa1.mty, base, fa1.off, fa1.packed, tbaa_of(fa1.mty));
+                let sg1 = Lower::signed(c, fa1.m, fa1.t);
+                let kv = self.iconst(fa1.mty, ff.val);
+                let rem = self.arith(ast::pick(sg1, O_SREM, O_UREM), v1, kv);
+                let z = self.iconst(fa1.mty, 0);
+                let cmp = self.icmp(C_EQ, rem, z);
+                let _ = self.inst(O_ASSUME, T_NONE, AK_COND, cmp, VNONE, VNONE);
+            }
+        }
     }
 
     fn ret(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, t: irc::Terminator) bool {
@@ -8523,6 +8817,13 @@ extend Lower {
         if cond == VNONE {
             return self.fail("assert-operand");
         }
+        if t.proved == irc::CP_ASSUME {
+            if self.vty(cond) == T_I8 {
+                let _ = self.inst(O_ASSUME, T_NONE, AK_COND, cond, VNONE, VNONE);
+            }
+            self.goto(t.t0);
+            return true;
+        }
         let fail = self.block();
         self.b.blocks.index_mut(fail as usize).flags = BLOCK_COLD;
         let eo = self.edge(self.lblk[t.t0 as usize], self.cur, t.t0);
@@ -8534,8 +8835,8 @@ extend Lower {
         let mut head = String::from_str("assertion failed: `");
         let msg = t.args_len == 1;
         if t.args_len == 4 {
-            let l = b.constants[b.operands[b.oper_pool[(t.args_start + 2) as usize] as usize].data as usize];
-            let r = b.constants[b.operands[b.oper_pool[(t.args_start + 3) as usize] as usize].data as usize];
+            let l = b.constant(b.operand(b.oper_arg((t.args_start + 2) as usize)).data);
+            let r = b.constant(b.operand(b.oper_arg((t.args_start + 3) as usize)).data);
             push_src(src.slice(l.raw.start as usize, l.raw.end as usize), &mut head);
             head.push_str(ast::pick(t.sw_len == 2, " == ", " != "));
             push_src(src.slice(r.raw.start as usize, r.raw.end as usize), &mut head);
@@ -8556,8 +8857,8 @@ extend Lower {
             let mut kind: u64 = 0;
             let mut w: [Value; 4] = [VNONE, VNONE, VNONE, VNONE];
             for k in 0..2u32 {
-                let opid = b.oper_pool[(t.args_start + k) as usize];
-                let ot = b.operands[opid as usize].ty;
+                let opid = b.oper_arg((t.args_start + k) as usize);
+                let ot = b.operand(opid).ty;
                 let bt = Lower::builtin(c, b.module, ot);
                 let mut v = VNONE;
                 let mut n = self.iconst(T_I64, 0);
@@ -8618,7 +8919,7 @@ extend Lower {
         let mut ml = self.zero(self.ptr_int());
         if msg {
             let strt = TyI { cls: VC_MEM, mty: T_NONE, size: 2 * self.pkg.ptr_bytes, align: self.pkg.ptr_bytes };
-            let sa = self.operand_addr(c, b, b.oper_pool[t.args_start as usize], strt);
+            let sa = self.operand_addr(c, b, b.oper_arg(t.args_start as usize), strt);
             if sa == VNONE {
                 return false;
             }
@@ -8635,7 +8936,7 @@ extend Lower {
     // A scheduled drop: the free glue of the value at the place (its flag first, when guarded), a dyn
     // value's table entry, each element of an array.
     fn drop_term(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, t: irc::Terminator) bool {
-        let pl = b.places[t.a as usize];
+        let pl = b.place(t.a);
         let mut rm = b.module;
         let mut rt = TYPE_NONE;
         let y = Lower::resolved(c, b.module, pl.ty, &mut rm, &mut rt);
@@ -8805,6 +9106,16 @@ extend Lower {
             self.after_call(c, t);
             return true;
         }
+        if t.proved == irc::CP_BOUNDS && t.callee.node != NODE_NONE {
+            let r = self.proved_bounds_call(c, b, t);
+            if r == 1 {
+                self.after_call(c, t);
+                return true;
+            }
+            if r == 2 {
+                return false;
+            }
+        }
         let mut args = replace(&mut self.ls.ct_args, Vector::<Value>::new());
         let mut tys = replace(&mut self.ls.ct_tys, Vector::<u32>::new());
         let mut name = replace(&mut self.ls.ct_name, String::new());
@@ -8844,7 +9155,7 @@ extend Lower {
         let pb = self.pkg.ptr_bytes;
         let fat = TyI { cls: VC_MEM, mty: T_NONE, size: 2 * pb, align: pb };
         if t.callee.node == NODE_NONE {
-            let ct = b.operands[t.a as usize].ty;
+            let ct = b.operand(t.a).ty;
             let mut cm = b.module;
             let mut ctt = TYPE_NONE;
             let mut cenv: usize = 0;
@@ -9002,7 +9313,7 @@ extend Lower {
         // arguments read the caller's.
         self.bind_callee(c, b, &t, snapped);
         for i in first..t.args_len {
-            let opid = b.oper_pool[(t.args_start + i) as usize];
+            let opid = b.oper_arg((t.args_start + i) as usize);
             if variadic && nfixed == NONE && t.callee.node != NODE_NONE {
                 let fd = Lower::ast(c, pcallee.module).at_const(pcallee.node);
                 if fd.kind == NodeKind::NODE_FUNCTION && i >= Lower::ast(c, pcallee.module).ext(pcallee.node).function.params.len {
@@ -9031,12 +9342,10 @@ extend Lower {
         let mut dst = VNONE;
         let mut dplace = PlaceRef { kind: PR_ZST };
         if t.dests_len == 1 {
-            let dp = b.dest_pool[t.dests_start as usize];
-            dty = b.places[dp as usize].ty;
-            let ub = b.places[dp as usize].base;
-            if b.locals[ub as usize].ty == TYPE_NONE && b.places[dp as usize].proj_len == 0 && self.upack.contains_key(
-                &ub,
-            ) {
+            let dp = b.dest_arg(t.dests_start as usize);
+            dty = b.place(dp).ty;
+            let ub = b.place(dp).base;
+            if b.local(ub).ty == TYPE_NONE && b.place(dp).proj_len == 0 && self.upack.contains_key(&ub) {
                 // Several results into an untyped local: its memory takes them; zero-sized ones return
                 // nothing.
                 let lt = (*self.upack.get(&ub).unwrap() >> 32) as u32;
@@ -9064,7 +9373,7 @@ extend Lower {
                 if !self.place(c, b, dp, &mut dplace) {
                     return false;
                 }
-                let pl = b.places[dp as usize];
+                let pl = b.place(dp);
                 // A local whose storage just became live holds no value an escaped pointer may read.
                 let unseen = !self.escaped[pl.base as usize] || self.fresh == pl.base;
                 // A result in registers comes in words (`result_words`): the call writes a temporary.
@@ -9079,7 +9388,7 @@ extend Lower {
         } else if t.dests_len > 1 {
             let mut rtys = Vector::<TypeId>::new();
             for r in 0..t.dests_len {
-                rtys.push(b.places[b.dest_pool[(t.dests_start + r) as usize] as usize].ty);
+                rtys.push(b.place(b.dest_arg((t.dests_start + r) as usize)).ty);
             }
             let saved = replace(&mut self.ret_off, Vector::<u32>::new());
             let lt = self.pack(c, b.module, &rtys);
@@ -9106,7 +9415,7 @@ extend Lower {
                     self.inst(O_CALL, T_NONE, args.len() as u16, k, sg, at)
                 };
                 for r in 0..t.dests_len {
-                    let dp = b.dest_pool[(t.dests_start + r) as usize];
+                    let dp = b.dest_arg((t.dests_start + r) as usize);
                     let mut ri = TyI { cls: 0 };
                     if !self.ty(c, b.module, rtys[r as usize], &mut ri) {
                         return false;
@@ -9174,7 +9483,7 @@ extend Lower {
         }
         if t.dests_len == 1 && ti.cls == VC_SCALAR {
             let mut p = PlaceRef { kind: 0 };
-            if !self.place(c, b, b.dest_pool[t.dests_start as usize], &mut p) || !self.write(c, p, r) {
+            if !self.place(c, b, b.dest_arg(t.dests_start as usize), &mut p) || !self.write(c, p, r) {
                 return false;
             }
         } else if t.dests_len == 1 && ti.cls == VC_MEM && r != dst {
@@ -9648,8 +9957,8 @@ extend Lower {
     // Whether call `t` moves local `l` as an argument (its memory then passes to the callee).
     const fn moved_arg(b: &irc::CoreBody, t: &irc::Terminator, l: u32) bool {
         for i in 0..t.args_len {
-            let op = b.operands[b.oper_pool[(t.args_start + i) as usize] as usize];
-            if op.kind != irc::OP_CONST && b.places[op.data as usize].base == l {
+            let op = b.operand(b.oper_arg((t.args_start + i) as usize));
+            if op.kind != irc::OP_CONST && b.place(op.data).base == l {
                 return true;
             }
         }
@@ -9665,12 +9974,373 @@ extend Lower {
         return unsafe (&*cf).ncaps;
     }
 
+    // Record a prover-eliminated bounds check for `--opt-report`.
+    fn record_proved_bce(self: &mut Self, c: &cbe::CEmit, b: &irc::CoreBody, sp: tok::Span, is_range: bool) {
+        let rep = Lower::p(c).opt_rep;
+        if rep == null || !unsafe (*rep).on {
+            return;
+        }
+        let pk = Lower::p(c);
+        let m = b.module as usize;
+        let file = if m < pk.modules.len() {
+            pk.modules.at(m).file.as_str()
+        } else {
+            "?"
+        };
+        let (line, col) = if m < pk.lines.len() {
+            optr::span_line_col(&pk.lines[m], sp.start)
+        } else {
+            (0u32, 0u32)
+        };
+        self.rep_batch.push(
+            optr::Entry {
+                pass: optr::PASS_BOUNDS_CHECK,
+                status: optr::ST_ELIMINATED,
+                line: line,
+                col: col,
+                lanes: 0,
+                copies: 0,
+                file: String::from_str(file),
+                function: self.rep_fn.clone(),
+                callee: String::new(),
+                kind: String::from_str(
+                    if is_range {
+                        "range"
+                    } else {
+                        "element"
+                    },
+                ),
+                reason: String::from_str("prover"),
+            },
+        );
+    }
+
+    // Lower a prover-verified std container bounds/range/slice/set `TM_CALL` directly to unchecked
+    // pointer arithmetic / slice construction (zero bounds-check branch). Returns 0 if not handled,
+    // 1 on success, 2 on lowering error.
+    fn proved_bounds_call(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, t: irc::Terminator) u8 {
+        let sbk = inl::std_bounds_kind(Lower::p(c), t.callee, t.args_len);
+        if sbk == irc::SBK_NONE {
+            return 0;
+        }
+        // Only lower direct receiver calls (never dyn dispatch).
+        let mut dm0 = b.module;
+        let mut dt0 = TYPE_NONE;
+        let mut ds0: u32 = 0;
+        if c.dyn_recv_of(b, &t, &mut dm0, &mut dt0, &mut ds0) != irc::IR_NONE {
+            return 0;
+        }
+        let op0 = b.oper_arg(t.args_start as usize);
+        let aty0 = Lower::op_ty(b, op0);
+        let mut rti = TyI { cls: 0 };
+        if !self.ty(c, b.module, aty0, &mut rti) {
+            return 2;
+        }
+        self.bind_callee(c, b, &t, false);
+        let am0 = self.arg_mode(c, b, t.callee, 0, op0);
+        let mut recv_ptr = VNONE;
+        if sbk == irc::SBK_SLICE_SET {
+            if am0 == AM_DEREF {
+                recv_ptr = self.operand(c, b, op0);
+            } else {
+                recv_ptr = self.operand_addr(c, b, op0, rti);
+            }
+        } else if am0 == AM_REF {
+            let op = b.operand(op0);
+            recv_ptr = if op.kind == irc::OP_CONST || rti.cls != VC_MEM {
+                self.operand_addr(c, b, op0, rti)
+            } else {
+                self.place_addr(c, b, op.data)
+            };
+        } else if am0 == AM_ZST_REF {
+            recv_ptr = self.sentinel(c, b.module, aty0);
+        } else if am0 == AM_BOX || am0 == AM_BOXREF {
+            let mut rm = b.module;
+            let mut rt = TYPE_NONE;
+            let mut y = Lower::resolved(c, b.module, aty0, &mut rm, &mut rt);
+            let ba = if am0 == AM_BOXREF {
+                let p = self.operand(c, b, op0);
+                y = Lower::resolved(c, rm, y.as_data.elem, &mut rm, &mut rt);
+                p
+            } else {
+                self.operand_addr(c, b, op0, rti)
+            };
+            let mut f = FIELD_NONE;
+            let _ = y;
+            if ba != VNONE && self.named_field(c, rm, rt, "ptr", &mut f) {
+                recv_ptr = self.load_tagged(T_PTR, ba, f.off, false, self.tag_of(T_PTR, false));
+            }
+        } else {
+            recv_ptr = self.operand(c, b, op0);
+        }
+        self.binds.clear();
+        if recv_ptr == VNONE {
+            return 2;
+        }
+        let base = if sbk == irc::SBK_ARR_ELEM_PTR || sbk == irc::SBK_ARR_RANGE_SLICE || sbk == irc::SBK_ARR_SET {
+            recv_ptr
+        } else {
+            self.load_tagged(T_PTR, recv_ptr, 0, false, self.tag_of(T_PTR, false))
+        };
+        let pi = self.ptr_int();
+        let pb = self.pkg.ptr_bytes;
+        if sbk == irc::SBK_ELEM_PTR || sbk == irc::SBK_ARR_ELEM_PTR {
+            if t.dests_len != 1 {
+                return 0;
+            }
+            let dp = b.dest_arg(t.dests_start as usize);
+            let dty = b.place(dp).ty;
+            let mut rm = b.module;
+            let mut rt = TYPE_NONE;
+            let ry = Lower::resolved(c, b.module, dty, &mut rm, &mut rt);
+            if ry.kind != TypeKind::TYPE_REFERENCE && ry.kind != TypeKind::TYPE_POINTER {
+                return 0;
+            }
+            let mut em = rm;
+            let mut et = TYPE_NONE;
+            if !c.mg.resolve(rm, ry.as_data.elem, &mut em, &mut et) {
+                return 0;
+            }
+            let mut eti = TyI { cls: 0 };
+            if !self.ty(c, em, et, &mut eti) {
+                return 2;
+            }
+            let raw_idx = self.operand(c, b, b.oper_arg((t.args_start + 1) as usize));
+            if raw_idx == VNONE {
+                return 2;
+            }
+            let idx = self.int_to(raw_idx, pi, false);
+            let n0 = self.b.insts.len() as u32;
+            let mut ptr = if eti.cls == VC_ZST || eti.size == 0 {
+                base
+            } else {
+                self.ptradd(base, idx, eti.size, 0)
+            };
+            if ry.kind == TypeKind::TYPE_REFERENCE {
+                if (ptr & (VPARAM | VFLAG)) == 0 && ptr != VNONE && ptr >= n0 && self.b.insts[ptr as usize].op == O_PTRADD {
+                    self.b.insts.index_mut(ptr as usize).aux |= PTR_NONNULL;
+                } else {
+                    ptr = self.nonnull_copy(ptr);
+                }
+            }
+            let mut p = PlaceRef { kind: 0 };
+            if !self.place(c, b, dp, &mut p) || !self.write(c, p, ptr) {
+                return 2;
+            }
+            self.record_proved_bce(c, b, t.span, false);
+            return 1;
+        }
+        if sbk == irc::SBK_STR_BYTE_AT {
+            if t.dests_len != 1 {
+                return 0;
+            }
+            let dp = b.dest_arg(t.dests_start as usize);
+            let raw_idx = self.operand(c, b, b.oper_arg((t.args_start + 1) as usize));
+            if raw_idx == VNONE {
+                return 2;
+            }
+            let idx = self.int_to(raw_idx, pi, false);
+            let ep = self.ptradd(base, idx, 1, 0);
+            let byte = self.load_tagged(T_I8, ep, 0, false, self.tag_of(T_I8, false));
+            let mut p = PlaceRef { kind: 0 };
+            if !self.place(c, b, dp, &mut p) || !self.write(c, p, byte) {
+                return 2;
+            }
+            self.record_proved_bce(c, b, t.span, false);
+            return 1;
+        }
+        if sbk == irc::SBK_STR_SLICE {
+            if t.dests_len != 1 {
+                return 0;
+            }
+            let dp = b.dest_arg(t.dests_start as usize);
+            let rlo = self.operand(c, b, b.oper_arg((t.args_start + 1) as usize));
+            let rhi = self.operand(c, b, b.oper_arg((t.args_start + 2) as usize));
+            if rlo == VNONE || rhi == VNONE {
+                return 2;
+            }
+            let lo = self.int_to(rlo, pi, false);
+            let hi = self.int_to(rhi, pi, false);
+            let ptr = self.ptradd(base, lo, 1, 0);
+            let len = self.arith(O_SUB, hi, lo);
+            let mut dplace = PlaceRef { kind: 0 };
+            if !self.place(c, b, dp, &mut dplace) {
+                return 2;
+            }
+            self.store_tagged(ptr, dplace.addr, 0, false, self.tag_of(T_PTR, false));
+            self.store_tagged(len, dplace.addr, pb, false, self.tag_of(pi, false));
+            self.record_proved_bce(c, b, t.span, true);
+            return 1;
+        }
+        if sbk == irc::SBK_RANGE_SLICE || sbk == irc::SBK_ARR_RANGE_SLICE {
+            if t.dests_len != 1 {
+                return 0;
+            }
+            let dp = b.dest_arg(t.dests_start as usize);
+            let dty = b.place(dp).ty;
+            let mut esize: u32 = 1;
+            if !Lower::is_str(c, b.module, dty) {
+                let mut rm = b.module;
+                let mut rt = TYPE_NONE;
+                let ry = Lower::resolved(c, b.module, dty, &mut rm, &mut rt);
+                if ry.kind != TypeKind::TYPE_INSTANCE {
+                    return 0;
+                }
+                let inst = Lower::ast(c, rm).instance(ry.as_data.inst);
+                if inst.n == 0 {
+                    return 0;
+                }
+                let mut em = rm;
+                let mut et = TYPE_NONE;
+                if !c.mg.resolve(rm, inst.args[0], &mut em, &mut et) {
+                    return 0;
+                }
+                let mut eti = TyI { cls: 0 };
+                if !self.ty(c, em, et, &mut eti) {
+                    return 2;
+                }
+                esize = ast::pick(eti.cls == VC_ZST, 0u32, eti.size);
+            }
+            let op1 = b.oper_arg((t.args_start + 1) as usize);
+            let mut rati = TyI { cls: 0 };
+            if !self.ty(c, b.module, Lower::op_ty(b, op1), &mut rati) {
+                return 2;
+            }
+            let ra = self.operand_addr(c, b, op1, rati);
+            if ra == VNONE {
+                return 2;
+            }
+            let lo = self.load_tagged(pi, ra, 0, false, self.tag_of(pi, false));
+            let end = self.load_tagged(pi, ra, pb, false, self.tag_of(pi, false));
+            let inc = self.load(T_I8, ra, 2 * pb, false);
+            let inc_u = self.int_to(inc, pi, false);
+            let hi = self.arith(O_ADD, end, inc_u);
+            let len = self.arith(O_SUB, hi, lo);
+            let ptr = if esize == 0 {
+                base
+            } else {
+                self.ptradd(base, lo, esize, 0)
+            };
+            let mut dplace = PlaceRef { kind: 0 };
+            if !self.place(c, b, dp, &mut dplace) {
+                return 2;
+            }
+            self.store_tagged(ptr, dplace.addr, 0, false, self.tag_of(T_PTR, false));
+            self.store_tagged(len, dplace.addr, pb, false, self.tag_of(pi, false));
+            self.record_proved_bce(c, b, t.span, true);
+            return 1;
+        }
+        if sbk == irc::SBK_ELEM_SET || sbk == irc::SBK_SLICE_SET || sbk == irc::SBK_ARR_SET {
+            let op1 = b.oper_arg((t.args_start + 1) as usize);
+            let op2 = b.oper_arg((t.args_start + 2) as usize);
+            // Resolve element type from the receiver (never from `op2`, which may be an untyped/narrower
+            // integer literal coerced to the element type at the call site).
+            let mut rm = b.module;
+            let mut rt = TYPE_NONE;
+            let mut ry = Lower::resolved(c, b.module, aty0, &mut rm, &mut rt);
+            if ry.kind == TypeKind::TYPE_REFERENCE || ry.kind == TypeKind::TYPE_POINTER {
+                ry = Lower::resolved(c, rm, ry.as_data.elem, &mut rm, &mut rt);
+            }
+            let mut em = rm;
+            let mut et = TYPE_NONE;
+            if ry.kind == TypeKind::TYPE_ARRAY {
+                if !c.mg.resolve(rm, ry.as_data.elem, &mut em, &mut et) {
+                    return 0;
+                }
+            } else if ry.kind == TypeKind::TYPE_INSTANCE {
+                let inst = Lower::ast(c, rm).instance(ry.as_data.inst);
+                if inst.n == 0 || !c.mg.resolve(rm, inst.args[0], &mut em, &mut et) {
+                    return 0;
+                }
+            } else {
+                return 0;
+            }
+            let mut eti = TyI { cls: 0 };
+            if !self.ty(c, em, et, &mut eti) {
+                return 2;
+            }
+            let aty2 = Lower::op_ty(b, op2);
+            let mut vti = TyI { cls: 0 };
+            if !self.ty(c, b.module, aty2, &mut vti) {
+                return 2;
+            }
+            if eti.cls == VC_SCALAR {
+                if aty2 != TYPE_NONE && vti.cls != VC_SCALAR {
+                    return 0;
+                }
+            } else if eti.cls == VC_MEM {
+                if vti.cls != VC_MEM || vti.size != eti.size {
+                    return 0;
+                }
+            }
+            let raw_idx = self.operand(c, b, op1);
+            if raw_idx == VNONE {
+                return 2;
+            }
+            let idx = self.int_to(raw_idx, pi, false);
+            let ep = if eti.cls == VC_ZST || eti.size == 0 {
+                base
+            } else {
+                self.ptradd(base, idx, eti.size, 0)
+            };
+            let etag = self.tag_of_type(c, eti.mty, em, et, false);
+            let need_drop = c.is_destructible(em, et);
+            if need_drop {
+                if eti.cls == VC_ZST {
+                    if !self.drop_at(c, em, et, ep, 0) {
+                        return 2;
+                    }
+                } else {
+                    let tmp = self.new_slot(eti);
+                    if eti.cls == VC_SCALAR {
+                        let old = self.load_tagged(eti.mty, ep, 0, false, etag);
+                        self.store_tagged(old, tmp, 0, false, etag);
+                        self.hint = eti;
+                        let mut nv = self.operand(c, b, op2);
+                        if nv == VNONE {
+                            return 2;
+                        }
+                        if aty2 != TYPE_NONE && vti.mty != eti.mty {
+                            nv = self.fit(nv, eti.mty, Lower::signed(c, b.module, aty2));
+                        }
+                        self.store_tagged(nv, ep, 0, false, etag);
+                    } else {
+                        self.memcpy(tmp, ep, eti.size);
+                        if !self.operand_into(c, b, op2, ep, eti) {
+                            return 2;
+                        }
+                    }
+                    if !self.drop_at(c, em, et, tmp, 0) {
+                        return 2;
+                    }
+                }
+            } else if eti.cls == VC_SCALAR {
+                self.hint = eti;
+                let mut nv = self.operand(c, b, op2);
+                if nv == VNONE {
+                    return 2;
+                }
+                if aty2 != TYPE_NONE && vti.mty != eti.mty {
+                    nv = self.fit(nv, eti.mty, Lower::signed(c, b.module, aty2));
+                }
+                self.store_tagged(nv, ep, 0, false, etag);
+            } else if eti.cls == VC_MEM {
+                if !self.operand_into(c, b, op2, ep, eti) {
+                    return 2;
+                }
+            }
+            self.record_proved_bce(c, b, t.span, false);
+            return 1;
+        }
+        return 0;
+    }
+
     // A verified intrinsic call: memory copy and fill, atomics and fences.
     fn intrinsic_call(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, t: irc::Terminator) bool {
         let k = t.intr;
         let mut v = Vector::<Value>::new();
         for i in 0..t.args_len {
-            let x = self.operand(c, b, b.oper_pool[(t.args_start + i) as usize]);
+            let x = self.operand(c, b, b.oper_arg((t.args_start + i) as usize));
             if x == VNONE {
                 return self.fail("intrinsic-argument");
             }
@@ -9700,8 +10370,8 @@ extend Lower {
         if t.dests_len == 1 && res != VNONE {
             let mut p = PlaceRef { kind: 0 };
             let mut ti = TyI { cls: 0 };
-            let dp = b.dest_pool[t.dests_start as usize];
-            if !self.ty(c, b.module, b.places[dp as usize].ty, &mut ti) {
+            let dp = b.dest_arg(t.dests_start as usize);
+            if !self.ty(c, b.module, b.place(dp).ty, &mut ti) {
                 return false;
             }
             if ti.cls == VC_SCALAR {
@@ -9725,15 +10395,10 @@ extend Lower {
     ) bool {
         let mut so: i64 = 0;
         let mut fo: i64 = 0;
-        let sk = self.const_int(c, b, b.oper_pool[(t.args_start + oi) as usize], &mut so);
-        let fk = fi == NONE || self.const_int(c, b, b.oper_pool[(t.args_start + fi) as usize], &mut fo);
+        let sk = self.const_int(c, b, b.oper_arg((t.args_start + oi) as usize), &mut so);
+        let fk = fi == NONE || self.const_int(c, b, b.oper_arg((t.args_start + fi) as usize), &mut fo);
         let mut dti = TyI { cls: VC_ZST, mty: T_NONE, size: 0, align: 1 };
-        if t.dests_len == 1 && !self.ty(
-            c,
-            b.module,
-            b.places[b.dest_pool[t.dests_start as usize] as usize].ty,
-            &mut dti,
-        ) {
+        if t.dests_len == 1 && !self.ty(c, b.module, b.place(b.dest_arg(t.dests_start as usize)).ty, &mut dti) {
             return false;
         }
         let mut rslot = VNONE;
@@ -9781,7 +10446,7 @@ extend Lower {
         if rslot != VNONE {
             let r = self.load(dti.mty, rslot, 0, false);
             let mut p = PlaceRef { kind: 0 };
-            return self.place(c, b, b.dest_pool[t.dests_start as usize], &mut p) && self.write(c, p, r);
+            return self.place(c, b, b.dest_arg(t.dests_start as usize), &mut p) && self.write(c, p, r);
         }
         return true;
     }
@@ -9859,7 +10524,7 @@ extend Lower {
             r = self.inst(O_ARMW, self.vty(v[1]), o | op << 4, v[0], v[1], 0);
         } else {
             let mut wk: i64 = 0;
-            let weak = self.const_int(c, b, b.oper_pool[(t.args_start + 3) as usize], &mut wk) && wk != 0;
+            let weak = self.const_int(c, b, b.oper_arg((t.args_start + 3) as usize), &mut wk) && wk != 0;
             r = self.inst(O_ACAS, T_I8, o | fo as u16 << 3 | ast::pick(weak, ACAS_WEAK, 0), v[0], v[1], v[2]);
         }
         if rslot != VNONE && r != VNONE {
@@ -10346,17 +11011,17 @@ extend Lower {
     // and offsets. The results' types come from the body's projections of them where they name every
     // result, else from the callee's signature with its own arguments bound.
     fn untyped(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody) bool {
-        let n = b.locals.len();
+        let n = b.locals_len();
         // Each untyped local's call destination: itself for one, its source's for a copy.
         let mut root = Vector::<u32>::new();
         let mut any = false;
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks[bi].term;
+        for bi in 0..b.blocks_len() {
+            let t = &b.block_ref(bi as u32).term;
             if t.kind != irc::TM_CALL || t.dests_len != 1 {
                 continue;
             }
-            let dp = b.places[b.dest_pool[t.dests_start as usize] as usize];
-            if dp.proj_len == 0 && b.locals[dp.base as usize].ty == TYPE_NONE {
+            let dp = b.place(b.dest_arg(t.dests_start as usize));
+            if dp.proj_len == 0 && b.local(dp.base).ty == TYPE_NONE {
                 if !any {
                     root.reserve(n);
                     for _ in 0..n {
@@ -10376,41 +11041,41 @@ extend Lower {
                 break;
             }
             grew = false;
-            for si in 0..b.statements.len() {
-                let st = b.statements[si];
+            for si in 0..b.stmts_len() {
+                let st = b.stmt(si as u32);
                 if st.kind != irc::ST_ASSIGN {
                     continue;
                 }
-                let dp = b.places[st.place as usize];
-                let rv = b.rvalues[st.rvalue as usize];
-                if dp.proj_len != 0 || root[dp.base as usize] != NONE || b.locals[dp.base as usize].ty != TYPE_NONE || rv.kind != irc::RV_USE {
+                let dp = b.place(st.place);
+                let rv = b.rvalue(st.rvalue);
+                if dp.proj_len != 0 || root[dp.base as usize] != NONE || b.local(dp.base).ty != TYPE_NONE || rv.kind != irc::RV_USE {
                     continue;
                 }
-                let op = b.operands[rv.a as usize];
-                if op.kind != irc::OP_CONST && b.places[op.data as usize].proj_len == 0 && root[b.places[op.data as usize].base as usize] != NONE {
-                    root[dp.base as usize] = root[b.places[op.data as usize].base as usize];
+                let op = b.operand(rv.a);
+                if op.kind != irc::OP_CONST && b.place(op.data).proj_len == 0 && root[b.place(op.data).base as usize] != NONE {
+                    root[dp.base as usize] = root[b.place(op.data).base as usize];
                     grew = true;
                 }
             }
         }
         // The projections' result types, per destination and result.
         let mut seen = Map::<u64, TypeId>::new();
-        for pi in 0..b.places.len() {
-            let pl = b.places[pi];
+        for pi in 0..b.places_len() {
+            let pl = b.place(pi as u32);
             if pl.proj_len == 0 || root[pl.base as usize] == NONE {
                 continue;
             }
-            let pj = b.projections[pl.proj_start as usize];
+            let pj = b.proj(pl.proj_start);
             if pj.kind == irc::PJ_FIELD && pj.ty != TYPE_NONE {
                 seen.insert(root[pl.base as usize] as u64 << 32 | pj.data as u64, pj.ty);
             }
         }
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks[bi].term;
+        for bi in 0..b.blocks_len() {
+            let t = &b.block_ref(bi as u32).term;
             if t.kind != irc::TM_CALL || t.dests_len != 1 {
                 continue;
             }
-            let l = b.places[b.dest_pool[t.dests_start as usize] as usize].base;
+            let l = b.place(b.dest_arg(t.dests_start as usize)).base;
             if root[l as usize] != l || self.upack.contains_key(&l) {
                 continue;
             }
@@ -10437,9 +11102,9 @@ extend Lower {
                 let mut rm = b.module;
                 let mut rt = TYPE_NONE;
                 let mut renv: usize = 0;
-                if !c.mg.resolve_env(b.module, b.operands[t.a as usize].ty, &mut rm, &mut rt, &mut renv) {
+                if !c.mg.resolve_env(b.module, b.operand(t.a).ty, &mut rm, &mut rt, &mut renv) {
                     rm = b.module;
-                    rt = b.operands[t.a as usize].ty;
+                    rt = b.operand(t.a).ty;
                     renv = c.mg.subs.len();
                 }
                 let mut y = *Lower::ast(c, rm).type_at(rt);
@@ -12006,7 +12671,9 @@ extend Lower {
     // when nothing uses D between S's first use and the copy and, when D's address goes further,
     // nothing there reads or writes memory through another address. A value built in temporaries and
     // moved into its variable then fills the variable's slot alone. Whether a copy went.
-    fn forward_slots(self: &mut Self) bool {
+    fn forward_slots(self: &mut Self) bool
+        panics if true
+    {
         let ni = self.b.insts.len();
         let ns = self.b.slots.len();
         fill(&mut self.td.kill, ni, false);
@@ -12062,17 +12729,23 @@ extend Lower {
         fill(&mut self.td.slast, ns, NONE);
         fill(&mut self.td.slastb, ns, NONE);
         let mut any = false;
-        for k in 0..nb {
+        for k in 0..nb
+            invariant self.b.slots.view().len() == ns as int && self.td.srep.view().len() == ns as int && self.td.sesc.view().len() == ns as int && self.td.sblk.view().len() == ns as int && self.td.sseen.view().len() == ns as int && self.td.snuse.view().len() == ns as int && self.td.sfirst.view().len() == ns as int && self.td.slast.view().len() == ns as int && self.td.slastb.view().len() == ns as int
+        {
             let bk = self.b.blocks[k];
             // The last instruction of the block that may reach memory through an unknown address.
             let mut opaque = NONE;
-            for i in bk.start..bk.start + bk.len {
+            for i in bk.start..bk.start + bk.len
+                invariant self.b.slots.view().len() == ns as int && self.td.srep.view().len() == ns as int && self.td.sesc.view().len() == ns as int && self.td.sblk.view().len() == ns as int && self.td.sseen.view().len() == ns as int && self.td.snuse.view().len() == ns as int && self.td.sfirst.view().len() == ns as int && self.td.slast.view().len() == ns as int && self.td.slastb.view().len() == ns as int
+            {
                 let t = self.b.insts[i as usize];
                 if t.op == O_MEMCPY && self.forward_copy(t, i, k as u32, opaque) {
                     any = true;
                     continue;
                 }
-                for q in self.td.uat[i as usize]..self.td.uat[i as usize + 1] {
+                for q in self.td.uat[i as usize]..self.td.uat[i as usize + 1]
+                    invariant self.b.slots.view().len() == ns as int && self.td.srep.view().len() == ns as int && self.td.sesc.view().len() == ns as int && self.td.sblk.view().len() == ns as int && self.td.sseen.view().len() == ns as int && self.td.snuse.view().len() == ns as int && self.td.sfirst.view().len() == ns as int && self.td.slast.view().len() == ns as int && self.td.slastb.view().len() == ns as int
+                {
                     let u = self.td.ul[q as usize];
                     if !self.is_slot_addr(u) {
                         continue;
@@ -12107,7 +12780,11 @@ extend Lower {
     // `forward_copy` of copy `t`, instruction `i` of block `k`, whose last instruction that may reach
     // memory through an unknown address is `opaque`: whether it forwarded the source slot into the
     // destination slot and dropped the copy.
-    fn forward_copy(self: &mut Self, t: Inst, i: u32, k: u32, opaque: u32) bool {
+    fn forward_copy(self: &mut Self, t: Inst, i: u32, k: u32, opaque: u32) bool
+        requires self.td.srep.view().len() == self.b.slots.view().len() && self.td.sesc.view().len() == self.b.slots.view().len() && self.td.sblk.view().len() == self.b.slots.view().len() && self.td.sseen.view().len() == self.b.slots.view().len() && self.td.snuse.view().len() == self.b.slots.view().len() && self.td.sfirst.view().len() == self.b.slots.view().len() && self.td.slast.view().len() == self.b.slots.view().len() && self.td.slastb.view().len() == self.b.slots.view().len()
+        panics if true
+        ensures self.b.slots.view().len() == old(self.b.slots.view()).len() && self.td.srep.view().len() == old(self.td.srep.view()).len() && self.td.sesc.view().len() == old(self.td.sesc.view()).len() && self.td.sblk.view().len() == old(self.td.sblk.view()).len() && self.td.sseen.view().len() == old(self.td.sseen.view()).len() && self.td.snuse.view().len() == old(self.td.snuse.view()).len() && self.td.sfirst.view().len() == old(self.td.sfirst.view()).len() && self.td.slast.view().len() == old(self.td.slast.view()).len() && self.td.slastb.view().len() == old(self.td.slastb.view()).len() && self.td.kill.view().len() == old(self.td.kill.view()).len() && self.td.smap.view().len() == old(self.td.smap.view()).len() && self.td.uat.view().len() == old(self.td.uat.view()).len()
+    {
         if !self.is_slot_addr(t.a) || !self.is_slot_addr(t.b) || (t.c & (VPARAM | VFLAG)) != 0 {
             return false;
         }
@@ -12143,18 +12820,25 @@ extend Lower {
     }
 
     // Whether value `v` is a slot's address (`forward_slots`).
-    const fn is_slot_addr(self: &Self, v: Value) bool {
+    const fn is_slot_addr(self: &Self, v: Value) bool
+        panics if (v & (VPARAM | VFLAG)) == 0 && v as int >= self.td.smap.view().len()
+        ensures |r| !r || v as int < self.td.smap.view().len()
+    {
         return (v & (VPARAM | VFLAG)) == 0 && self.td.smap[v as usize] != NONE;
     }
 
     // The slot slot `s` became (`forward_slots`).
-    const fn slot_rep(self: &Self, s: u32) u32 {
+    const fn slot_rep(self: &Self, s: u32) u32
+        panics if true
+        ensures |r| r as int < self.td.srep.view().len()
+    {
         let mut r = s;
         for _ in 0..self.td.srep.len() {
-            if self.td.srep[r as usize] == r {
+            let p = self.td.srep[r as usize];
+            if p == r {
                 return r;
             }
-            r = self.td.srep[r as usize];
+            r = p;
         }
         panic("a slot forwarding chain is acyclic");
     }

@@ -1201,6 +1201,11 @@ extend Inliner {
         o.fmath = c.fmath;
         o.ct = c.ct;
         o.cpu = c.cpu;
+        o.pflags = c.pflags;
+        o.seed_ret_flags = c.seed_ret_flags;
+        o.seed_ret_rel = c.seed_ret_rel;
+        o.seed_ret_lo = c.seed_ret_lo;
+        o.seed_ret_hi = c.seed_ret_hi;
         for x in 0..c.scopes.len() {
             let sc = c.scopes[x];
             o.scopes.push(Scope { site: sc.site, group: sc.group, root: self.cval(sc.root) });
@@ -1351,7 +1356,7 @@ extend Inliner {
     // Caller instruction `t` with its values, blocks and pool lists in the new numbering.
     fn caller_inst(self: &mut Self, c: &Body, t0: Inst, o: &mut Body) Inst {
         let mut t = t0;
-        let f = op_info(t.op).form;
+        let f = op_form(t.op);
         if lv::operand_a(f) {
             t.a = self.cval(t.a);
         }
@@ -1826,7 +1831,7 @@ extend Inliner {
     // Callee instruction `t0`, copied for site `s` with table bases `bs` into `o`.
     fn callee_inst(self: &mut Self, t0: Inst, s: Site, bs: Bases, o: &mut Body) Inst {
         let mut t = t0;
-        let f = op_info(t.op).form;
+        let f = op_form(t.op);
         if t.op == O_RET {
             // A jump to the continuation, with the result.
             self.args.truncate(0);

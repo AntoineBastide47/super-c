@@ -11,26 +11,28 @@ fn graph(off: []u32, succ: []u32) ir::CoreBody {
     let ut = Ast::builtin(BuiltinType::BT_I32);
     let sp = tok::Span { start: 0, end: 0 };
     let mut b = ir::CoreBody::new(DefId { module: 0, node: 0 }, 0);
-    let l = b.add_local(ir::LocalDecl::anon(ut, ir::LS_TEMP, sp));
-    b.places.push(ir::Place { base: l, proj_start: 0, proj_len: 0, ty: ut });
-    b.operands.push(ir::Operand { kind: ir::OP_COPY, data: 0, ty: ut });
+    let mut bt = b.unseal();
+    let l = bt.add_local(ir::LocalDecl::anon(ut, ir::LS_TEMP, sp));
+    bt.places.push(ir::Place { base: l, proj_start: 0, proj_len: 0, ty: ut });
+    bt.operands.push(ir::Operand { kind: ir::OP_COPY, data: 0, ty: ut });
     for i in 0..off.len() - 1 {
-        let x = b.add_block() as usize;
+        let x = bt.add_block() as usize;
         let k = off[i + 1] - off[i];
-        b.blocks[x].sealed = true;
+        bt.blocks[x].sealed = true;
         if k == 0 {
-            b.blocks[x].term.kind = ir::TM_RETURN;
+            bt.blocks[x].term.kind = ir::TM_RETURN;
             continue;
         }
-        b.blocks[x].term.kind = ir::TM_SWITCH;
-        b.blocks[x].term.a = 0;
-        b.blocks[x].term.sw_start = b.switch_pool.len() as u32;
-        b.blocks[x].term.sw_len = k - 1;
+        bt.blocks[x].term.kind = ir::TM_SWITCH;
+        bt.blocks[x].term.a = 0;
+        bt.blocks[x].term.sw_start = bt.switch_pool.len() as u32;
+        bt.blocks[x].term.sw_len = k - 1;
         for j in 0..k - 1 {
-            b.switch_pool.push(j as u64 << 32 | succ[(off[i] + j) as usize] as u64);
+            bt.switch_pool.push(j as u64 << 32 | succ[(off[i] + j) as usize] as u64);
         }
-        b.blocks[x].term.t0 = succ[(off[i + 1] - 1) as usize];
+        bt.blocks[x].term.t0 = succ[(off[i + 1] - 1) as usize];
     }
+    b.seal(bt);
     return b;
 }
 

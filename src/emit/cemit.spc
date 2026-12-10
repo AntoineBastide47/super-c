@@ -904,31 +904,47 @@ extend CEmit {
         s9.clear();
         self.scratch.push(s9);
     }
-    fn uget(self: &mut Self) Vector<u32> {
-        let v9 = switch self.u32_pool.pop() {
+    fn uget(self: &mut Self) Vector<u32>
+        panics if true
+        ensures |r| r.view().len() == 0
+        ensures self.sx_inline.view().len() == old(self.sx_inline.view()).len() && self.sx_rtrap.view().len() == old(self.sx_rtrap.view()).len() && self.sx_uses.view().len() == old(self.sx_uses.view()).len() && self.sx_bare.view().len() == old(self.sx_bare.view()).len() && self.sx_deref.view().len() == old(self.sx_deref.view()).len() && self.sx_drop.view().len() == old(self.sx_drop.view()).len() && self.sx_call_fwd.view().len() == old(self.sx_call_fwd.view()).len() && self.sx_cs_off.view().len() == old(self.sx_cs_off.view()).len() && self.sx_cs_len.view().len() == old(self.sx_cs_len.view()).len()
+    {
+        let mut v9 = switch self.u32_pool.pop() {
             Some(v) => v,
             None => Vector::<u32>::new(),
         };
+        v9.clear_copy();
         return v9;
     }
 
-    fn uput(self: &mut Self, v: Vector<u32>) {
+    fn uput(self: &mut Self, v: Vector<u32>)
+        panics if true
+        ensures self.sx_inline.view().len() == old(self.sx_inline.view()).len() && self.sx_rtrap.view().len() == old(self.sx_rtrap.view()).len() && self.sx_uses.view().len() == old(self.sx_uses.view()).len() && self.sx_bare.view().len() == old(self.sx_bare.view()).len() && self.sx_deref.view().len() == old(self.sx_deref.view()).len() && self.sx_drop.view().len() == old(self.sx_drop.view()).len() && self.sx_call_fwd.view().len() == old(self.sx_call_fwd.view()).len() && self.sx_cs_off.view().len() == old(self.sx_cs_off.view()).len() && self.sx_cs_len.view().len() == old(self.sx_cs_len.view()).len()
+    {
         let mut v9 = v;
-        v9.clear();
+        v9.clear_copy();
         self.u32_pool.push(v9);
     }
 
-    fn bget(self: &mut Self) Vector<bool> {
-        let v9 = switch self.bool_pool.pop() {
+    fn bget(self: &mut Self) Vector<bool>
+        panics if true
+        ensures |r| r.view().len() == 0
+        ensures self.sx_inline.view().len() == old(self.sx_inline.view()).len() && self.sx_rtrap.view().len() == old(self.sx_rtrap.view()).len() && self.sx_uses.view().len() == old(self.sx_uses.view()).len() && self.sx_bare.view().len() == old(self.sx_bare.view()).len() && self.sx_deref.view().len() == old(self.sx_deref.view()).len() && self.sx_drop.view().len() == old(self.sx_drop.view()).len() && self.sx_call_fwd.view().len() == old(self.sx_call_fwd.view()).len() && self.sx_cs_off.view().len() == old(self.sx_cs_off.view()).len() && self.sx_cs_len.view().len() == old(self.sx_cs_len.view()).len()
+    {
+        let mut v9 = switch self.bool_pool.pop() {
             Some(v) => v,
             None => Vector::<bool>::new(),
         };
+        v9.clear_copy();
         return v9;
     }
 
-    fn bput(self: &mut Self, v: Vector<bool>) {
+    fn bput(self: &mut Self, v: Vector<bool>)
+        panics if true
+        ensures self.sx_inline.view().len() == old(self.sx_inline.view()).len() && self.sx_rtrap.view().len() == old(self.sx_rtrap.view()).len() && self.sx_uses.view().len() == old(self.sx_uses.view()).len() && self.sx_bare.view().len() == old(self.sx_bare.view()).len() && self.sx_deref.view().len() == old(self.sx_deref.view()).len() && self.sx_drop.view().len() == old(self.sx_drop.view()).len() && self.sx_call_fwd.view().len() == old(self.sx_call_fwd.view()).len() && self.sx_cs_off.view().len() == old(self.sx_cs_off.view()).len() && self.sx_cs_len.view().len() == old(self.sx_cs_len.view()).len()
+    {
         let mut v9 = v;
-        v9.clear();
+        v9.clear_copy();
         self.bool_pool.push(v9);
     }
 
@@ -1341,22 +1357,22 @@ extend CEmit {
     // The C-visible fixed-array length of the value a place denotes, or -1: the recorded types may
     // say "slice" (a checker coercion), but a FIELD's declared type says what C emitted.
     fn place_c_arr_len(self: &mut Self, b: &ir::CoreBody, plid: ir::PlaceId) i64 {
-        let pl = *b.places.at(plid as usize);
+        let pl = b.place(plid);
         if pl.proj_len == 0 {
-            let n = self.arr_n(b, b.locals.at(pl.base as usize).ty);
+            let n = self.arr_n(b, b.local(pl.base).ty);
             if n > 0 {
                 return n;
             }
             return 0 - 1;
         }
-        let pj = *b.projections.at((pl.proj_start + pl.proj_len - 1) as usize);
+        let pj = b.proj(pl.proj_start + pl.proj_len - 1);
         if pj.kind != ir::PJ_FIELD {
             return 0 - 1;
         }
         let prev = if pl.proj_len >= 2 {
-            b.projections.at((pl.proj_start + pl.proj_len - 2) as usize).ty
+            b.proj(pl.proj_start + pl.proj_len - 2).ty
         } else {
-            b.locals.at(pl.base as usize).ty
+            b.local(pl.base).ty
         };
         let mut rm = b.module;
         let mut rt = prev;
@@ -1409,7 +1425,7 @@ extend CEmit {
     // pointer even though the OPERAND is recorded with the value type. Mirrors emit_call_arg's
     // param inspection so caller and callee always agree.
     fn arg_slot_erased(self: &mut Self, b: &ir::CoreBody, callee0: DefId, i: u32, opid: ir::OperandId) bool {
-        let aty = b.operands.at(opid as usize).ty;
+        let aty = b.operand(opid).ty;
         if aty == TYPE_NONE || !self.erased(b, aty) {
             return false;
         }
@@ -1464,7 +1480,7 @@ extend CEmit {
         // A nested array passes to a parameter `T const (*)[M]`: ISO C before C23 accepts the
         // `T (*)[M]` of a non-const array only through a cast (`-Wpedantic`).
         let mut rm = b.module;
-        let mut rt = b.operands.at(opid as usize).ty;
+        let mut rt = b.operand(opid).ty;
         if rt != TYPE_NONE && (callee0.node == NODE_NONE || self.param_decl_kind(callee0, i) == TypeKind::TYPE_ARRAY) {
             self.rty(b, rt, &mut rm, &mut rt);
             let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
@@ -1481,9 +1497,9 @@ extend CEmit {
 
     // The type of operand `opid`: a copy or move without one has its place's.
     const fn operand_ty(self: &Self, b: &ir::CoreBody, opid: ir::OperandId) TypeId {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.ty == TYPE_NONE && (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) {
-            return b.places.at(op.data as usize).ty;
+            return b.place(op.data).ty;
         }
         return op.ty;
     }
@@ -1572,17 +1588,14 @@ extend CEmit {
         ).function.is_variadic() {
             return self.emit_vararg(b, opid, dst);
         }
-        if self.extern_fn(callee) && self.wrap_ptr(b, b.operands.at(opid as usize).ty) {
+        if self.extern_fn(callee) && self.wrap_ptr(b, b.operand(opid).ty) {
             // C declares the parameter a pointer to the array itself: convert the value.
             dst.push_str("(void *)(");
             let okx = self.emit_operand(b, opid, dst);
             dst.push_str(")");
             return okx;
         }
-        if self.extern_fn(callee) && self.void_ptr_param(callee, i) && self.typed_ptr(
-            b,
-            b.operands.at(opid as usize).ty,
-        ) {
+        if self.extern_fn(callee) && self.void_ptr_param(callee, i) && self.typed_ptr(b, b.operand(opid).ty) {
             // The pointer converts to the declared `void *`, which the C call must spell: the
             // header may declare another pointee (Winsock's `char *` option values).
             dst.push_str("(void *)(");
@@ -1648,7 +1661,7 @@ extend CEmit {
                             }
                             let pbt = unsafe (*fap).type_at(pty).as_data.builtin;
                             let abt = self.int_builtin(b, self.operand_ty(b, opid));
-                            if self.extern_fn(callee) && b.operands.at(opid as usize).kind != ir::OP_CONST && abt != pbt && bt_int_width(
+                            if self.extern_fn(callee) && b.operand(opid).kind != ir::OP_CONST && abt != pbt && bt_int_width(
                                 abt,
                                 false,
                             ) != 0 && bt_int_width(pbt, false) != 0 {
@@ -1663,9 +1676,9 @@ extend CEmit {
                                 dst.push_str(")");
                                 return okw;
                             }
-                            let op0 = *b.operands.at(opid as usize);
+                            let op0 = b.operand(opid);
                             if op0.kind == ir::OP_CONST {
-                                let c0 = *b.constants.at(op0.data as usize);
+                                let c0 = b.constant(op0.data);
                                 if c0.kind == ir::CK_WIDE {
                                     let aW = self.p().module_ast_const(b.module);
                                     let wW = *unsafe (*aW).wide_lits.at(c0.val as usize);
@@ -1707,7 +1720,7 @@ extend CEmit {
             }
             return self.emit_operand(b, opid, dst);
         }
-        let aty = b.operands.at(opid as usize).ty;
+        let aty = b.operand(opid).ty;
         let mut rm = b.module;
         let mut rt = aty;
         self.rty(b, aty, &mut rm, &mut rt);
@@ -1737,9 +1750,9 @@ extend CEmit {
             let it = *unsafe (*a2).instance(ay.as_data.inst);
             if !param_box && self.is_prelude(it.module, it.decl, "Box") {
                 // A folded definition (`&b`) binds looser than the member access.
-                let op9 = *b.operands.at(opid as usize);
-                let folded = op9.kind != ir::OP_CONST && b.places.at(op9.data as usize).proj_len == 0 && *self.sx_inline.at(
-                    b.places.at(op9.data as usize).base as usize,
+                let op9 = b.operand(opid);
+                let folded = op9.kind != ir::OP_CONST && b.place(op9.data).proj_len == 0 && *self.sx_inline.at(
+                    b.place(op9.data).base as usize,
                 ) != ir::IR_NONE;
                 dst.push_str(mbe::if_s(folded, "(", ""));
                 let ok = self.emit_operand(b, opid, dst);
@@ -1891,7 +1904,7 @@ extend CEmit {
     fn stored_returns(self: &mut Self, b: &ir::CoreBody) u32 {
         let mut n: u32 = 0;
         for r in 0..b.returns {
-            if !self.erased(b, b.locals.at(r as usize).ty) {
+            if !self.erased(b, b.local(r).ty) {
                 n += 1;
             }
         }
@@ -1905,7 +1918,7 @@ extend CEmit {
     // unless every owning member is a zero-length array (it moves, but holds no element). An explicit
     // `.free()` through a pointer frees the pointee: never a no-op.
     fn drop_emits_nothing(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
-        let pl = *b.places.at(t.a as usize);
+        let pl = b.place(t.a);
         let a = self.p().module_ast_const(b.module);
         let uk = unsafe (*a).type_at(pl.ty).kind;
         if uk == TypeKind::TYPE_POINTER || uk == TypeKind::TYPE_REFERENCE {
@@ -2179,10 +2192,10 @@ extend CEmit {
 
     fn refuse(self: &mut Self, b: &ir::CoreBody) {
         let mut m = b.module;
-        let mut sp = if b.locals.len() != 0 {
-            b.locals.at(0).span
+        let mut sp = if b.locals_len() != 0 {
+            b.local(0).span
         } else {
-            b.blocks.at(b.entry as usize).term.span
+            b.block(b.entry).term.span
         };
         if self.err == inst_depth_why() && self.is_std(m) {
             // A growing chain refused inside std is the user's error: report it at the outermost
@@ -2297,7 +2310,7 @@ extend CEmit {
                 // definition, which callers need complete.
                 let mut tys = Vector::<TypeId>::new();
                 for r in 0..b.returns {
-                    tys.push(b.locals.at(r as usize).ty);
+                    tys.push(b.local(r).ty);
                 }
                 if !self.emit_ret_pack_typedef(b.module, &tys, name, &fname) {
                     return false;
@@ -2306,7 +2319,7 @@ extend CEmit {
         } else {
             let mut rty = TYPE_NONE;
             if b.returns == 1 {
-                rty = b.locals.at(0).ty;
+                rty = b.local(0).ty;
             }
             // A fixed array returned by value returns in its carrier (C cannot return arrays),
             // named `<name>_ret` here (`Mangler::ret_pack`).
@@ -2352,12 +2365,12 @@ extend CEmit {
         // copy undefined (C11 6.7.3.1), so such a function declares none.
         let mut has_arr = false;
         for i in 0..b.args {
-            let t = b.locals.at((b.returns + i) as usize).ty;
+            let t = b.local(b.returns + i).ty;
             has_arr = has_arr || !self.erased(b, t) && self.arr_n(b, t) > 0;
         }
         for i in 0..b.args {
             let l = (b.returns + i) as usize;
-            if self.erased(b, b.locals.at(l).ty) {
+            if self.erased(b, b.local(l as u32).ty) {
                 // Zero-sized by-value params take no C parameter.
                 continue;
             }
@@ -2366,11 +2379,11 @@ extend CEmit {
                 pnames.push_str(", ");
             }
             np9 += 1;
-            if split && self.is_view_mut(b, b.locals.at(l).ty) {
+            if split && self.is_view_mut(b, b.local(l as u32).ty) {
                 pnames.format_into("__sc_sp{}, __sc_sn{}", l, l);
                 views.push(l as u32);
                 let mut out = replace(&mut self.out, String::new());
-                let ok = self.split_view_param(b, b.locals.at(l).ty, l as u32, !has_arr, &mut out);
+                let ok = self.split_view_param(b, b.local(l as u32).ty, l as u32, !has_arr, &mut out);
                 self.out = out;
                 if !ok {
                     return false;
@@ -2387,14 +2400,14 @@ extend CEmit {
             // to the caller's array during the call (through `&mut self` of the same value, a
             // static) must not reach the body. A 128-bit integer arrives as C's `__int128`: the body
             // reads its limbs.
-            if self.arr_n(b, b.locals.at(l).ty) > 0 || self.c128_of(b, b.locals.at(l).ty) != 0 {
+            if self.arr_n(b, b.local(l as u32).ty) > 0 || self.c128_of(b, b.local(l as u32).ty) != 0 {
                 nm.clear();
                 ap_name(l as u32, &mut nm);
                 arrcp.push(l as u32);
             }
             pnames.push_str(nm.as_str().slice(pick(nm.as_str().starts_with("restrict "), 9usize, 0), nm.len()));
             let mut out = replace(&mut self.out, String::new());
-            let ok = self.param_c(b.module, b.locals.at(l).ty, &nm, &mut out);
+            let ok = self.param_c(b.module, b.local(l as u32).ty, &nm, &mut out);
             self.out = out;
             self.sput(nm);
             if !ok {
@@ -2437,7 +2450,7 @@ extend CEmit {
             self.lspell(l, &mut nm3);
             self.out.push_str("  ");
             let mut out = replace(&mut self.out, String::new());
-            let ok = self.ty_c(b.module, b.locals.at(l as usize).ty, &nm3, &mut out);
+            let ok = self.ty_c(b.module, b.local(l).ty, &nm3, &mut out);
             self.out = out;
             self.sput(nm3);
             if !ok {
@@ -2464,15 +2477,15 @@ extend CEmit {
             let mut nm2 = String::new();
             self.lspell(l, &mut nm2);
             let mut ts2 = String::new();
-            if !self.ty_c(b.module, b.locals.at(l as usize).ty, &nm2, &mut ts2) {
+            if !self.ty_c(b.module, b.local(l).ty, &nm2, &mut ts2) {
                 return false;
             }
             self.out.push_str("  ");
             self.out.push_string(&ts2);
-            if self.c128_of(b, b.locals.at(l as usize).ty) != 0 {
+            if self.c128_of(b, b.local(l).ty) != 0 {
                 self.out.push_str(" = SC_C128_OUT(");
                 ts2.clear();
-                if !self.ty_c(b.module, b.locals.at(l as usize).ty, "", &mut ts2) {
+                if !self.ty_c(b.module, b.local(l).ty, "", &mut ts2) {
                     return false;
                 }
                 self.out.push_string(&ts2);
@@ -2497,8 +2510,8 @@ extend CEmit {
     // The context operation (`lir::ir::SYS_CTXSWAP`, `SYS_CTXENTRY`) naked function `b` calls, or NONE16
     // (`tc_check_naked`): read from its Core IR, as its syntax is released.
     fn ctx_prim_of(self: &Self, b: &ir::CoreBody) u16 {
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE {
                 continue;
             }
@@ -2611,7 +2624,7 @@ extend CEmit {
             return false;
         }
         for i in 0..b.args {
-            let ty = b.locals.at((b.returns + i) as usize).ty;
+            let ty = b.local(b.returns + i).ty;
             if !self.erased(b, ty) && self.is_view_mut(b, ty) {
                 return true;
             }
@@ -2644,7 +2657,7 @@ extend CEmit {
     // parameter `split_abi` splits? Mirrors `emit_call_arg`: a reference or pointer parameter takes
     // the argument's address instead.
     fn split_arg(self: &mut Self, b: &ir::CoreBody, callee0: DefId, i: u32, opid: ir::OperandId) bool {
-        if !self.is_view_mut(b, b.operands.at(opid as usize).ty) {
+        if !self.is_view_mut(b, b.operand(opid).ty) {
             return false;
         }
         let mut callee = callee0;
@@ -2665,12 +2678,13 @@ extend CEmit {
             return false;
         }
         let mut rm = b.module;
-        let mut rt = b.locals.at(l as usize).ty;
+        let mut rt = b.local(l).ty;
         self.rty(b, rt, &mut rm, &mut rt);
         let py = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
-        return py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 && !b.locals.at(
-            l as usize,
-        ).is_mutable && !self.mg.is_zst(rm, py.as_data.elem);
+        return py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 && !b.local(l).is_mutable && !self.mg.is_zst(
+            rm,
+            py.as_data.elem,
+        );
     }
 
     // Spell `[]mut T` parameter local `l` of type `(b.module, t)` as the two C parameters it passes
@@ -2751,7 +2765,7 @@ extend CEmit {
         let mut np: u32 = 0;
         for i in 0..b.args {
             let l = (b.returns + i) as usize;
-            let ty = b.locals.at(l).ty;
+            let ty = b.local(l as u32).ty;
             if self.erased(b, ty) {
                 continue;
             }
@@ -2849,7 +2863,7 @@ extend CEmit {
         refs: &mut Vector<u32>,
         defs: &mut Vector<u32>,
     ) {
-        let pl = *b.places.at(pid as usize);
+        let pl = b.place(pid);
         refs.set(pl.base as usize, *refs.at(pl.base as usize) + 1);
         if is_def && pl.proj_len == 0 {
             defs.set(pl.base as usize, *defs.at(pl.base as usize) + 1);
@@ -2875,34 +2889,34 @@ extend CEmit {
         reads: &mut Vector<u32>,
         hardw: &mut Vector<bool>,
     ) {
-        let n = b.locals.len();
+        let n = b.locals_len();
         self.sx_uses.clear();
         self.sx_bare.clear();
         self.sx_deref.clear();
         self.sx_uses.resize_default(n);
         self.sx_bare.resize_default(n);
         self.sx_deref.resize_default(n);
-        for o in 0..b.operands.len() {
-            let op = *b.operands.at(o);
+        for o in 0..b.operands_len() {
+            let op = b.operand(o as u32);
             if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
-                let pl = *b.places.at(op.data as usize);
+                let pl = b.place(op.data);
                 let base = pl.base as usize;
                 refs.set(base, refs[base] + 1);
                 self.sx_uses.set(base, self.sx_uses[base] + 1);
                 reads.set(base, reads[base] + 1);
                 if pl.proj_len == 0 {
                     self.sx_bare.set(base, self.sx_bare[base] + 1);
-                } else if pl.proj_len == 1 && b.projections.at(pl.proj_start as usize).kind == ir::PJ_DEREF {
+                } else if pl.proj_len == 1 && b.proj(pl.proj_start).kind == ir::PJ_DEREF {
                     self.sx_deref.set(base, self.sx_deref[base] + 1);
                 }
             }
         }
-        for si in 0..b.statements.len() {
-            let s = *b.statements.at(si);
+        for si in 0..b.stmts_len() {
+            let s = b.stmt(si as u32);
             if s.kind == ir::ST_ASSIGN {
                 self.count_place(b, s.place, true, refs, defs);
-                let pl = *b.places.at(s.place as usize);
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let pl = b.place(s.place);
+                let rv = b.rvalue(s.rvalue);
                 if pl.proj_len != 0 {
                     reads.set(pl.base as usize, *reads.at(pl.base as usize) + 1);
                 } else if !CEmit::pure_rvalue(rv.kind) {
@@ -2910,43 +2924,40 @@ extend CEmit {
                 }
                 if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT || rv.kind == ir::RV_SLICE {
                     self.count_place(b, rv.a, false, refs, defs);
-                    let rb = b.places.at(rv.a as usize).base as usize;
+                    let rb = b.place(rv.a).base as usize;
                     reads.set(rb, *reads.at(rb) + 1);
                 }
             }
         }
         self.sx_drop.clear();
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             let drop = t.kind == ir::TM_DROP && !self.drop_emits_nothing(b, &t);
             self.sx_drop.push(drop);
             if drop {
                 self.count_place(b, t.a, false, refs, defs);
-                reads.set(
-                    b.places.at(t.a as usize).base as usize,
-                    *reads.at(b.places.at(t.a as usize).base as usize) + 1,
-                );
+                reads.set(b.place(t.a).base as usize, *reads.at(b.place(t.a).base as usize) + 1);
                 if t.args_len == 1 {
                     // A guarded drop reads its move flag (a local carried on args_start, not a place).
                     reads.set(t.args_start as usize, *reads.at(t.args_start as usize) + 1);
                 }
-            } else if t.kind == ir::TM_GOTO && t.a != ir::IR_NONE && b.operands.at(t.a as usize).kind != ir::OP_CONST {
+            } else if t.kind == ir::TM_GOTO && t.a != ir::IR_NONE && b.operand(t.a).kind != ir::OP_CONST {
                 // A bounds check `bce` folded keeps its condition operand for re-proof; no C reads
                 // it, so the condition's store is dead unless something else reads it.
-                let pl = *b.places.at(b.operands.at(t.a as usize).data as usize);
+                let pl = b.place(b.operand(t.a).data);
                 let base = pl.base as usize;
                 refs.set(base, refs[base] - 1);
                 self.sx_uses.set(base, self.sx_uses[base] - 1);
                 reads.set(base, reads[base] - 1);
                 if pl.proj_len == 0 {
                     self.sx_bare.set(base, self.sx_bare[base] - 1);
-                } else if pl.proj_len == 1 && b.projections.at(pl.proj_start as usize).kind == ir::PJ_DEREF {
+                } else if pl.proj_len == 1 && b.proj(pl.proj_start).kind == ir::PJ_DEREF {
                     self.sx_deref.set(base, self.sx_deref[base] - 1);
                 }
             } else if t.kind == ir::TM_CALL {
                 for d in 0..t.dests_len {
-                    self.count_place(b, b.dest_pool[(t.dests_start + d) as usize], true, refs, defs);
-                    let pl = *b.places.at(b.dest_pool[(t.dests_start + d) as usize] as usize);
+                    self.count_place(b, b.dest_arg((t.dests_start + d) as usize), true, refs, defs);
+                    let pl = b.place(b.dest_arg((t.dests_start + d) as usize));
                     if pl.proj_len != 0 {
                         reads.set(pl.base as usize, *reads.at(pl.base as usize) + 1);
                     } else {
@@ -3039,9 +3050,9 @@ extend CEmit {
     // Whether `rv` is a cast that changes nothing in C (`same_c_type`): it spells as its operand and
     // copies it.
     fn same_c_cast(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
-        return rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC && b.operands.at(rv.a as usize).kind != ir::OP_CONST && self.same_c_type(
+        return rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC && b.operand(rv.a).kind != ir::OP_CONST && self.same_c_type(
             b,
-            b.operands.at(rv.a as usize).ty,
+            b.operand(rv.a).ty,
             rv.target,
         );
     }
@@ -3076,14 +3087,14 @@ extend CEmit {
         let mut i = copy;
         while i > start as usize {
             i -= 1;
-            let s = *b.statements.at(i);
+            let s = b.stmt(i as u32);
             if s.kind == ir::ST_STORAGE_LIVE || s.kind == ir::ST_STORAGE_DEAD {
                 continue;
             }
             if s.kind != ir::ST_ASSIGN {
                 return false;
             }
-            let pl = *b.places.at(s.place as usize);
+            let pl = b.place(s.place);
             return pl.base == source && pl.proj_len == 0;
         }
         return false;
@@ -3095,7 +3106,7 @@ extend CEmit {
     // parameters and locals keep their source spelling, C keywords and collisions disambiguated;
     // temporaries and return slots stay `_N`.
     fn setup_locals(self: &mut Self, b: &ir::CoreBody) {
-        let n = b.locals.len();
+        let n = b.locals_len();
         self.ml_ch.clear();
         self.ml_chunks.clear();
         self.ml_alias.clear();
@@ -3125,47 +3136,45 @@ extend CEmit {
         self.count_all(b, &mut refs, &mut defs, &mut reads, &mut hardw);
         // First statement of each statement's block, built on the first mutable binding copy.
         let mut stmt_block = Vector::<u32>::new();
-        for si in 0..b.statements.len() {
-            let s = *b.statements.at(si);
+        for si in 0..b.stmts_len() {
+            let s = b.stmt(si as u32);
             if s.kind != ir::ST_ASSIGN {
                 continue;
             }
-            let pl = *b.places.at(s.place as usize);
+            let pl = b.place(s.place);
             if pl.proj_len != 0 || pl.base as usize < b.returns as usize {
                 continue;
             }
-            let dstore = b.locals.at(pl.base as usize).storage;
+            let dstore = b.local(pl.base).storage;
             // A spliced callee's parameter or binding (LS_INL) merges like a temporary.
             if dstore != ir::LS_USER && dstore != ir::LS_TEMP && dstore != ir::LS_INL {
                 continue;
             }
-            let rv = *b.rvalues.at(s.rvalue as usize);
+            let rv = b.rvalue(s.rvalue);
             if rv.kind != ir::RV_USE && !self.same_c_cast(b, &rv) {
                 continue;
             }
-            let op = *b.operands.at(rv.a as usize);
+            let op = b.operand(rv.a);
             if op.kind != ir::OP_MOVE && op.kind != ir::OP_COPY {
                 continue;
             }
-            let sp = *b.places.at(op.data as usize);
+            let sp = b.place(op.data);
             if sp.proj_len != 0 || sp.base == pl.base {
                 continue;
             }
-            let ss = b.locals.at(sp.base as usize).storage;
-            let tempish = sp.base as usize >= b.returns as usize && ss != ir::LS_ARG && ss != ir::LS_STATIC_REF && b.locals.at(
-                sp.base as usize,
+            let ss = b.local(sp.base).storage;
+            let tempish = sp.base as usize >= b.returns as usize && ss != ir::LS_ARG && ss != ir::LS_STATIC_REF && b.local(
+                sp.base,
             ).decl == NODE_NONE;
-            let user_source = ss == ir::LS_USER && b.locals.at(sp.base as usize).decl != NODE_NONE && !b.locals.at(
-                sp.base as usize,
-            ).is_mutable && dstore == ir::LS_TEMP;
+            let user_source = ss == ir::LS_USER && b.local(sp.base).decl != NODE_NONE && !b.local(sp.base).is_mutable && dstore == ir::LS_TEMP;
             let mut binding_source = false;
-            if ss == ir::LS_USER && dstore == ir::LS_USER && b.locals.at(pl.base as usize).is_mutable {
+            if ss == ir::LS_USER && dstore == ir::LS_USER && b.local(pl.base).is_mutable {
                 if stmt_block.len() == 0 {
-                    for _k in 0..b.statements.len() {
+                    for _k in 0..b.stmts_len() {
                         stmt_block.push(ir::IR_NONE);
                     }
-                    for bi in 0..b.blocks.len() {
-                        let blk = *b.blocks.at(bi);
+                    for bi in 0..b.blocks_len() {
+                        let blk = b.block(bi as u32);
                         for k in 0..blk.stmt_len {
                             stmt_block.set((blk.stmt_start + k) as usize, blk.stmt_start);
                         }
@@ -3173,7 +3182,7 @@ extend CEmit {
                 }
                 binding_source = self.adjacent_copy_source(b, si, *stmt_block.at(si), sp.base);
             }
-            let inline_pattern_dest = dstore == ir::LS_USER && b.locals.at(pl.base as usize).dkind == ir::LK_PATTERN && *defs.at(
+            let inline_pattern_dest = dstore == ir::LS_USER && b.local(pl.base).dkind == ir::LK_PATTERN && *defs.at(
                 pl.base as usize,
             ) == 1 && *self.sx_uses.at(pl.base as usize) == 1;
             // A closure capture is an argument too, but it spells `__env->name`, not a plain local;
@@ -3214,8 +3223,8 @@ extend CEmit {
             if ss != ir::LS_ARG && !tempish && !user_source && !binding_source {
                 continue;
             }
-            let dty = b.locals.at(pl.base as usize).ty;
-            let sty = b.locals.at(sp.base as usize).ty;
+            let dty = b.local(pl.base).ty;
+            let sty = b.local(sp.base).ty;
             let mut types_ok = dty != TYPE_NONE && (sty == TYPE_NONE || self.coal_type_compatible(b, dty, sty, sp.base));
             if dty == TYPE_NONE && sty == TYPE_NONE {
                 let mut ds = self.sget();
@@ -3273,14 +3282,14 @@ extend CEmit {
         self.sx_addr.clear();
         self.sx_addr.resize_default(n);
         // The statements of the blocks: a skipped contract's stay in the pool, in no block (`ir::skip_site`).
-        for bi in 0..b.blocks.len() {
-            let blk = *b.blocks.at(bi);
+        for bi in 0..b.blocks_len() {
+            let blk = b.block(bi as u32);
             for i in blk.stmt_start..blk.stmt_start + blk.stmt_len {
-                let st = *b.statements.at(i as usize);
+                let st = b.stmt(i);
                 if st.kind == ir::ST_ASSIGN {
-                    let rv = *b.rvalues.at(st.rvalue as usize);
+                    let rv = b.rvalue(st.rvalue);
                     if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
-                        self.sx_addr.set(b.places.at(rv.a as usize).base as usize, true);
+                        self.sx_addr.set(b.place(rv.a).base as usize, true);
                     }
                 }
             }
@@ -3296,7 +3305,7 @@ extend CEmit {
 
     // The C names of `b`'s locals after coalescing (`lspell`).
     fn name_locals(self: &mut Self, b: &ir::CoreBody) {
-        let n = b.locals.len();
+        let n = b.locals_len();
         // Every C ordinary-namespace identifier the body references is reserved: a local that reused
         // one would hide it and silently change what a later use means. Collected: the typedef names
         // of every local type, every enum-variant constant the body constructs, and the source names
@@ -3308,19 +3317,19 @@ extend CEmit {
             // (reserve_local_ty only inserts into sx_reserved, which is idempotent).
             self.sx_seen_ty.clear();
             for l in 0..n {
-                let ty = b.locals.at(l).ty;
+                let ty = b.local(l as u32).ty;
                 if ty != TYPE_NONE && !self.sx_seen_ty.contains_key(&(ty as u64)) {
                     self.sx_seen_ty.insert(ty, 1);
                     self.reserve_local_ty(b.module, ty);
                 }
-                if b.locals.at(l).storage == ir::LS_STATIC_REF {
-                    let it = b.locals.at(l).item;
+                if b.local(l as u32).storage == ir::LS_STATIC_REF {
+                    let it = b.local(l as u32).item;
                     self.reserve_item(it.module, it.node);
                 }
             }
         }
-        for ri in 0..b.rvalues.len() {
-            let rv = *b.rvalues.at(ri);
+        for ri in 0..b.rvalues_len() {
+            let rv = b.rvalue(ri as u32);
             if rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_VARIANT {
                 let edecl = self.agg_decl(b, rv.target);
                 if edecl != NODE_NONE {
@@ -3332,8 +3341,8 @@ extend CEmit {
                 }
             }
         }
-        for ci in 0..b.constants.len() {
-            let c = *b.constants.at(ci);
+        for ci in 0..b.consts_len() {
+            let c = b.constant(ci as u32);
             if c.kind == ir::CK_ITEM {
                 self.reserve_item(c.item.module, c.item.node);
             }
@@ -3341,8 +3350,8 @@ extend CEmit {
         // A body that renders no C names its locals for its signature alone, where a parameter that
         // shares a callee's name hides nothing.
         let calls = self.render_all || self.renders(b.module);
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if calls && t.kind == ir::TM_CALL && t.callee.node != NODE_NONE {
                 // Reserve the EXACT emitted call symbol: the mangled name a generic/method/interface
                 // /cross-module call spells (e.g. `id__i32`), which a source name alone misses.
@@ -3377,11 +3386,11 @@ extend CEmit {
         for l in 0..n {
             let start = self.sx_nm_pool.len();
             if *self.sx_coal.at(l) == l as u32 && l >= b.returns as usize {
-                let st = b.locals.at(l).storage;
+                let st = b.local(l as u32).storage;
                 if st != ir::LS_TEMP && st != ir::LS_STATIC_REF {
-                    let decl = b.locals.at(l).decl;
+                    let decl = b.local(l as u32).decl;
                     if decl != NODE_NONE {
-                        let sp = b.locals.at(l).name();
+                        let sp = b.local(l as u32).name();
                         if sp.end > sp.start {
                             self.mg.ident(b.module, sp, &mut self.sx_nm_pool);
                             let nm0 = self.sx_nm_pool.as_str().slice(start, self.sx_nm_pool.len());
@@ -3436,19 +3445,19 @@ extend CEmit {
         if s.kind != ir::ST_ASSIGN {
             return false;
         }
-        let pl = *b.places.at(s.place as usize);
+        let pl = b.place(s.place);
         if pl.proj_len != 0 {
             return false;
         }
-        let rv = *b.rvalues.at(s.rvalue as usize);
+        let rv = b.rvalue(s.rvalue);
         if rv.kind != ir::RV_USE && rv.kind != ir::RV_CAST {
             return false;
         }
-        let op = *b.operands.at(rv.a as usize);
+        let op = b.operand(rv.a);
         if op.kind != ir::OP_MOVE && op.kind != ir::OP_COPY {
             return false;
         }
-        let sp = *b.places.at(op.data as usize);
+        let sp = b.place(op.data);
         if sp.proj_len != 0 || *self.sx_coal.at(pl.base as usize) != *self.sx_coal.at(sp.base as usize) {
             return false;
         }
@@ -3462,11 +3471,11 @@ extend CEmit {
         if s.kind != ir::ST_ASSIGN {
             return false;
         }
-        let pl = *b.places.at(s.place as usize);
+        let pl = b.place(s.place);
         if pl.proj_len != 0 || pl.base as usize < b.returns as usize {
             return false;
         }
-        let st = b.locals.at(pl.base as usize).storage;
+        let st = b.local(pl.base).storage;
         if st == ir::LS_ARG || st == ir::LS_STATIC_REF {
             return false;
         }
@@ -3481,14 +3490,14 @@ extend CEmit {
     // index compares by its operand id (a conservative match: distinct ids that happen to hold the
     // same value read as different, which only forgoes a rewrite).
     const fn places_equal(self: &Self, b: &ir::CoreBody, a: u32, c: u32) bool {
-        let pa = *b.places.at(a as usize);
-        let pc = *b.places.at(c as usize);
+        let pa = b.place(a);
+        let pc = b.place(c);
         if pa.base != pc.base || pa.proj_len != pc.proj_len {
             return false;
         }
         for i in 0..pa.proj_len {
-            let ja = *b.projections.at((pa.proj_start + i) as usize);
-            let jc = *b.projections.at((pc.proj_start + i) as usize);
+            let ja = b.proj(pa.proj_start + i);
+            let jc = b.proj(pc.proj_start + i);
             if ja.kind != jc.kind || ja.data != jc.data || ja.sub != jc.sub {
                 return false;
             }
@@ -3545,21 +3554,21 @@ extend CEmit {
         if s.kind != ir::ST_ASSIGN {
             return false;
         }
-        let pl = *b.places.at(s.place as usize);
+        let pl = b.place(s.place);
         // See through a store of an inlined temporary (`x = _t` where `_t = x op y`): the binary
         // reaches the store directly, so the compound form still applies.
         let mut rvid = s.rvalue;
-        let rv0 = *b.rvalues.at(rvid as usize);
+        let rv0 = b.rvalue(rvid);
         if rv0.kind == ir::RV_USE {
-            let op = *b.operands.at(rv0.a as usize);
+            let op = b.operand(rv0.a);
             if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
-                let p = *b.places.at(op.data as usize);
+                let p = b.place(op.data);
                 if p.proj_len == 0 && *self.sx_inline.at(p.base as usize) != ir::IR_NONE {
                     rvid = *self.sx_inline.at(p.base as usize);
                 }
             }
         }
-        let rv = *b.rvalues.at(rvid as usize);
+        let rv = b.rvalue(rvid);
         if rv.kind != ir::RV_BINARY || !self.is_scalar(b, pl.ty) {
             return false;
         }
@@ -3568,7 +3577,7 @@ extend CEmit {
         if opstr.len() == 0 || self.arith_fn(b, &rv, &mut abt).len() != 0 {
             return false;
         }
-        let la = *b.operands.at(rv.a as usize);
+        let la = b.operand(rv.a);
         if la.kind != ir::OP_COPY && la.kind != ir::OP_MOVE {
             return false;
         }
@@ -3617,7 +3626,7 @@ extend CEmit {
         if s.kind != ir::ST_ASSIGN {
             return false;
         }
-        let pl = *b.places.at(s.place as usize);
+        let pl = b.place(s.place);
         return pl.proj_len == 0 && *self.sx_inline.at(pl.base as usize) != ir::IR_NONE;
     }
 
@@ -3655,7 +3664,7 @@ extend CEmit {
     // where it is when its path indexes by no operand and dereferences at most its base, a local never
     // written whole. One pass over the statements, the operands and the terminators.
     fn fold_addresses(self: &mut Self, b: &ir::CoreBody) {
-        let n = b.locals.len();
+        let n = b.locals_len();
         let mut writes = self.uget(); // whole-local writes, per coalesced root
         let mut defrv = self.uget(); // the root's last whole definition (its one when writes == 1)
         let mut defl = self.uget(); // the local that definition names (the root or one merged into it)
@@ -3670,8 +3679,8 @@ extend CEmit {
             defrv.push(ir::IR_NONE);
             defl.push(ir::IR_NONE);
         }
-        for si in 0..b.statements.len() {
-            let st = *b.statements.at(si);
+        for si in 0..b.stmts_len() {
+            let st = b.stmt(si as u32);
             if st.kind == ir::ST_STORAGE_LIVE || st.kind == ir::ST_STORAGE_DEAD {
                 continue;
             }
@@ -3683,12 +3692,12 @@ extend CEmit {
             }
             if self.is_coalesced_store(b, &st) {
                 // Its whole-local read is no read: the copy emits nothing.
-                let src = b.operands.at(b.rvalues.at(st.rvalue as usize).a as usize).data;
-                let r = (*self.sx_coal.at(b.places.at(src as usize).base as usize)) as usize;
+                let src = b.operand(b.rvalue(st.rvalue).a).data;
+                let r = (*self.sx_coal.at(b.place(src).base as usize)) as usize;
                 merged.set(r, merged[r] + 1);
                 continue;
             }
-            let pl = *b.places.at(st.place as usize);
+            let pl = b.place(st.place);
             if pl.proj_len == 0 {
                 let r = (*self.sx_coal.at(pl.base as usize)) as usize;
                 writes.set(r, writes[r] + 1);
@@ -3697,29 +3706,29 @@ extend CEmit {
             } else {
                 self.addr_use(b, st.place, &mut bad);
             }
-            let rv = *b.rvalues.at(st.rvalue as usize);
+            let rv = b.rvalue(st.rvalue);
             if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT || rv.kind == ir::RV_SLICE {
                 self.addr_use(b, rv.a, &mut bad);
             }
         }
-        for o in 0..b.operands.len() {
-            let op = *b.operands.at(o);
-            if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && b.places.at(op.data as usize).proj_len == 0 {
-                let r = (*self.sx_coal.at(b.places.at(op.data as usize).base as usize)) as usize;
+        for o in 0..b.operands_len() {
+            let op = b.operand(o as u32);
+            if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && b.place(op.data).proj_len == 0 {
+                let r = (*self.sx_coal.at(b.place(op.data).base as usize)) as usize;
                 bare.set(r, bare[r] + 1);
             } else if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
                 self.addr_use(b, op.data, &mut bad);
             }
         }
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if t.kind == ir::TM_DROP {
                 self.addr_use(b, t.a, &mut bad);
             } else if t.kind == ir::TM_CALL {
                 for d in 0..t.dests_len {
-                    let dp = b.dest_pool[(t.dests_start + d) as usize];
-                    let r = (*self.sx_coal.at(b.places.at(dp as usize).base as usize)) as usize;
-                    if b.places.at(dp as usize).proj_len == 0 {
+                    let dp = b.dest_arg((t.dests_start + d) as usize);
+                    let r = (*self.sx_coal.at(b.place(dp).base as usize)) as usize;
+                    if b.place(dp).proj_len == 0 {
                         writes.set(r, writes[r] + 2); // a call's result: no address definition
                     } else {
                         self.addr_use(b, dp, &mut bad);
@@ -3728,17 +3737,17 @@ extend CEmit {
             }
         }
         for l in 0..n {
-            let st = b.locals.at(l).storage;
+            let st = b.local(l as u32).storage;
             if *self.sx_coal.at(l) != l as u32 || l < b.returns as usize || bad[l] || bare[l] != merged[l] || writes[l] != 1 {
                 continue;
             }
-            if st != ir::LS_TEMP && st != ir::LS_INL && !(st == ir::LS_USER && !b.locals.at(l).is_mutable) {
+            if st != ir::LS_TEMP && st != ir::LS_INL && !(st == ir::LS_USER && !b.local(l as u32).is_mutable) {
                 continue;
             }
             if self.cap_on && l as u32 >= self.cap_base && l as u32 < b.returns + b.args {
                 continue;
             }
-            let rv = *b.rvalues.at(defrv[l] as usize);
+            let rv = b.rvalue(defrv[l]);
             if rv.kind != ir::RV_REF && rv.kind != ir::RV_ADDR {
                 continue;
             }
@@ -3747,12 +3756,12 @@ extend CEmit {
             if self.ref_cast_needed(b, rv.target, rv.a) {
                 continue;
             }
-            let ap = *b.places.at(rv.a as usize);
+            let ap = b.place(rv.a);
             let ab = (*self.sx_coal.at(ap.base as usize)) as usize;
             let mut stays = ab != l && *self.sx_inline.at(ab) == ir::IR_NONE;
-            let mut prev = b.locals.at(ap.base as usize).ty;
+            let mut prev = b.local(ap.base).ty;
             for i in 0..ap.proj_len {
-                let pj = *b.projections.at((ap.proj_start + i) as usize);
+                let pj = b.proj(ap.proj_start + i);
                 // An operand index stays only into an array held in place (an index through a pointer
                 // reads the pointer again where the use spells it).
                 if pj.kind == ir::PJ_INDEX_OP && (prev == TYPE_NONE || self.rty_y(b, prev).kind != TypeKind::TYPE_ARRAY || !self.fixed_index(
@@ -3781,15 +3790,15 @@ extend CEmit {
     // `fold_addresses`: does index operand `opid` keep its value wherever the folded place is spelled?
     // A constant, a temporary written once or an argument never written, whose address is never taken.
     const fn fixed_index(self: &Self, b: &ir::CoreBody, opid: u32, writes: &Vector<u32>, bad: &Vector<bool>) bool {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
             return true;
         }
-        let pl = *b.places.at(op.data as usize);
+        let pl = b.place(op.data);
         if pl.proj_len != 0 {
             return false;
         }
-        let st = b.locals.at(pl.base as usize).storage;
+        let st = b.local(pl.base).storage;
         let r = (*self.sx_coal.at(pl.base as usize)) as usize;
         let most = pick(st == ir::LS_ARG, 0u32, 1u32);
         return (st == ir::LS_TEMP || st == ir::LS_INL || st == ir::LS_ARG) && writes[r] <= most && !bad[r];
@@ -3797,8 +3806,8 @@ extend CEmit {
 
     // `fold_addresses`: a use of place `p` disqualifies its root unless it dereferences it first.
     const fn addr_use(self: &Self, b: &ir::CoreBody, p: u32, bad: &mut Vector<bool>) {
-        let pl = *b.places.at(p as usize);
-        if pl.proj_len == 0 || b.projections.at(pl.proj_start as usize).kind != ir::PJ_DEREF {
+        let pl = b.place(p);
+        if pl.proj_len == 0 || b.proj(pl.proj_start).kind != ir::PJ_DEREF {
             bad.set((*self.sx_coal.at(pl.base as usize)) as usize, true);
         }
     }
@@ -3810,7 +3819,7 @@ extend CEmit {
         if d == ir::IR_NONE {
             return ir::IR_NONE;
         }
-        let rv = *b.rvalues.at(d as usize);
+        let rv = b.rvalue(d);
         if rv.kind != ir::RV_REF && rv.kind != ir::RV_ADDR {
             return ir::IR_NONE;
         }
@@ -3824,29 +3833,29 @@ extend CEmit {
 
     // Whether operand `opid` reads local `l` through no projection (a whole-local copy/move).
     const fn op_is_bare_local(self: &Self, b: &ir::CoreBody, opid: u32, l: u32) bool {
-        if opid == ir::IR_NONE || opid as usize >= b.operands.len() {
+        if opid == ir::IR_NONE || opid as usize >= b.operands_len() {
             return false;
         }
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
             return false;
         }
-        let pl = *b.places.at(op.data as usize);
+        let pl = b.place(op.data);
         return pl.proj_len == 0 && pl.base == l;
     }
 
     // A call returning a pointer/reference can also fold through one direct dereference: `_p = f();
     // x = *_p` becomes `x = *f()`. No field/index chain is accepted here.
     const fn op_is_deref_local(self: &Self, b: &ir::CoreBody, opid: u32, l: u32) bool {
-        if opid == ir::IR_NONE || opid as usize >= b.operands.len() {
+        if opid == ir::IR_NONE || opid as usize >= b.operands_len() {
             return false;
         }
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
             return false;
         }
-        let pl = *b.places.at(op.data as usize);
-        return pl.base == l && pl.proj_len == 1 && b.projections.at(pl.proj_start as usize).kind == ir::PJ_DEREF;
+        let pl = b.place(op.data);
+        return pl.base == l && pl.proj_len == 1 && b.proj(pl.proj_start).kind == ir::PJ_DEREF;
     }
 
     const fn op_is_call_use(self: &Self, b: &ir::CoreBody, opid: u32, l: u32) bool {
@@ -3856,7 +3865,7 @@ extend CEmit {
     // Whether rvalue `rid` reads local `l` as a bare operand: the adjacency probe for the one
     // statement that immediately follows an inline candidate's definition.
     const fn rvalue_reads_local_bare(self: &Self, b: &ir::CoreBody, rid: u32, l: u32) bool {
-        let rv = *b.rvalues.at(rid as usize);
+        let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_REPEAT || rv.kind == ir::RV_DYN {
             return self.op_is_bare_local(b, rv.a, l);
         }
@@ -3864,13 +3873,13 @@ extend CEmit {
             return self.op_is_bare_local(b, rv.a, l) || self.op_is_bare_local(b, rv.b, l);
         }
         if CEmit::is_likely(&rv) {
-            return self.op_is_bare_local(b, b.oper_pool[rv.a as usize], l);
+            return self.op_is_bare_local(b, b.oper_arg(rv.a as usize), l);
         }
         if rv.kind == ir::RV_AGGREGATE || rv.kind == ir::RV_CLOSURE || rv.kind == ir::RV_SIMD {
             // B is a genuine operand count here (RV_INTRINSIC overloads b as a TypeId, so it is
             // excluded; a temp used only inside an intrinsic stays declared, which is safe).
             for i in 0..rv.b {
-                if self.op_is_bare_local(b, b.oper_pool[(rv.a + i) as usize], l) {
+                if self.op_is_bare_local(b, b.oper_arg((rv.a + i) as usize), l) {
                     return true;
                 }
             }
@@ -3880,7 +3889,7 @@ extend CEmit {
     }
 
     const fn rvalue_reads_call_use(self: &Self, b: &ir::CoreBody, rid: u32, l: u32) bool {
-        let rv = *b.rvalues.at(rid as usize);
+        let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_REPEAT || rv.kind == ir::RV_DYN {
             return self.op_is_call_use(b, rv.a, l);
         }
@@ -3893,20 +3902,20 @@ extend CEmit {
     // Whether an operand reads through a projection (dereference, field, or index), so it reads
     // memory rather than a whole local value.
     const fn op_is_projected(self: &Self, b: &ir::CoreBody, opid: u32) bool {
-        if opid == ir::IR_NONE || opid as usize >= b.operands.len() {
+        if opid == ir::IR_NONE || opid as usize >= b.operands_len() {
             return false;
         }
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
             return false;
         }
-        return b.places.at(op.data as usize).proj_len > 0;
+        return b.place(op.data).proj_len > 0;
     }
 
     // Whether an inlinable-kind rvalue reads memory (any projected operand or projected place-read).
     // A memory-reading definition cannot be folded across a store that might alias that memory.
     const fn rvalue_reads_mem(self: &Self, b: &ir::CoreBody, rid: u32) bool {
-        let rv = *b.rvalues.at(rid as usize);
+        let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST {
             return self.op_is_projected(b, rv.a);
         }
@@ -3914,14 +3923,14 @@ extend CEmit {
             return self.op_is_projected(b, rv.a) || self.op_is_projected(b, rv.b);
         }
         if CEmit::is_likely(&rv) {
-            return self.op_is_projected(b, b.oper_pool[rv.a as usize]);
+            return self.op_is_projected(b, b.oper_arg(rv.a as usize));
         }
         if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT {
-            return b.places.at(rv.a as usize).proj_len > 0;
+            return b.place(rv.a).proj_len > 0;
         }
         if rv.kind == ir::RV_AGGREGATE {
             for i in 0..rv.b {
-                if self.op_is_projected(b, b.oper_pool[(rv.a + i) as usize]) {
+                if self.op_is_projected(b, b.oper_arg((rv.a + i) as usize)) {
                     return true;
                 }
             }
@@ -3941,14 +3950,14 @@ extend CEmit {
         fwd: &mut Vector<u32>,
         pass: u32,
     ) bool {
-        if opid == ir::IR_NONE || opid as usize >= b.operands.len() {
+        if opid == ir::IR_NONE || opid as usize >= b.operands_len() {
             return false;
         }
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
             return false;
         }
-        let pl = *b.places.at(op.data as usize);
+        let pl = b.place(op.data);
         if pl.proj_len != 0 {
             return false;
         }
@@ -3974,7 +3983,7 @@ extend CEmit {
         fwd: &mut Vector<u32>,
         pass: u32,
     ) bool {
-        let rv = *b.rvalues.at(rid as usize);
+        let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST {
             return self.op_taints(b, rv.a, taint, l, fwd, pass);
         }
@@ -3982,11 +3991,11 @@ extend CEmit {
             return self.op_taints(b, rv.a, taint, l, fwd, pass) || self.op_taints(b, rv.b, taint, l, fwd, pass);
         }
         if CEmit::is_likely(&rv) {
-            return self.op_taints(b, b.oper_pool[rv.a as usize], taint, l, fwd, pass);
+            return self.op_taints(b, b.oper_arg(rv.a as usize), taint, l, fwd, pass);
         }
         if rv.kind == ir::RV_AGGREGATE {
             for i in 0..rv.b {
-                if self.op_taints(b, b.oper_pool[(rv.a + i) as usize], taint, l, fwd, pass) {
+                if self.op_taints(b, b.oper_arg((rv.a + i) as usize), taint, l, fwd, pass) {
                     return true;
                 }
             }
@@ -4016,12 +4025,12 @@ extend CEmit {
         if s.kind != ir::ST_ASSIGN {
             return false;
         }
-        let srv = *b.rvalues.at(s.rvalue as usize);
+        let srv = b.rvalue(s.rvalue);
         if srv.kind == ir::RV_INTRINSIC && !CEmit::is_size_query(&srv) || srv.kind == ir::RV_SIMD {
             // Asm/new/safepoint and a vector store carry an effect, a vector load reads memory.
             return false;
         }
-        let pl = *b.places.at(s.place as usize);
+        let pl = b.place(s.place);
         if rall || rset[pl.base as usize] == stamp {
             // Writes a local the definition reads, or one a definition folded into it reads.
             return false;
@@ -4086,7 +4095,7 @@ extend CEmit {
             }
             // The rvalue's operands and places, then each one's reads.
             ops.truncate(0);
-            let rv = *b.rvalues.at(r as usize);
+            let rv = b.rvalue(r);
             *traps = *traps || self.rv_traps(b, r);
             if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST {
                 ops.push(rv.a);
@@ -4094,24 +4103,24 @@ extend CEmit {
                 ops.push(rv.a);
                 ops.push(rv.b);
             } else if CEmit::is_likely(&rv) {
-                ops.push(b.oper_pool[rv.a as usize]);
+                ops.push(b.oper_arg(rv.a as usize));
             } else if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT {
                 CEmit::read_place(b, rv.a, rset, stamp, &mut ops);
             } else if rv.kind == ir::RV_AGGREGATE {
                 for i in 0..rv.b {
-                    ops.push(b.oper_pool[(rv.a + i) as usize]);
+                    ops.push(b.oper_arg((rv.a + i) as usize));
                 }
             }
             let mut k: usize = 0;
             while k < ops.len() {
                 let o = ops[k];
                 k += 1;
-                if o == ir::IR_NONE || b.operands.at(o as usize).kind == ir::OP_CONST {
+                if o == ir::IR_NONE || b.operand(o).kind == ir::OP_CONST {
                     continue;
                 }
-                let p = b.operands.at(o as usize).data;
+                let p = b.operand(o).data;
                 CEmit::read_place(b, p, rset, stamp, &mut ops);
-                let pl = *b.places.at(p as usize);
+                let pl = b.place(p);
                 let x = pl.base as usize;
                 let folds = if x < cand as usize {
                     *self.sx_inline.at(x) != ir::IR_NONE
@@ -4137,18 +4146,18 @@ extend CEmit {
     // statement two definitions fold into can change: `rd` counts the folds into each (see
     // `compute_inline`), and `all` checks every statement, as a vector fold is not counted there.
     fn one_panic_per_reader(self: &mut Self, b: &ir::CoreBody, def_idx: &Vector<u32>, rd: &Vector<u32>, all: bool) {
-        let n = b.locals.len();
+        let n = b.locals_len();
         // Per local: whether its folded spelling can panic, 0 not yet asked, 1 no, 2 yes.
         let mut tr = self.uget();
         tr.resize_default(n);
         let mut locs = self.uget();
-        for bi in 0..b.blocks.len() {
-            let blk = *b.blocks.at(bi);
+        for bi in 0..b.blocks_len() {
+            let blk = b.block(bi as u32);
             for si in 0..blk.stmt_len {
                 let rs = (blk.stmt_start + si) as usize;
-                if (all || (rd[rs] & ~RD_NEW) >= 2) && b.statements.at(rs).kind == ir::ST_ASSIGN {
+                if (all || (rd[rs] & ~RD_NEW) >= 2) && b.stmt(rs as u32).kind == ir::ST_ASSIGN {
                     locs.truncate(0);
-                    CEmit::rvalue_fold_locs(b, b.statements.at(rs).rvalue, &mut locs);
+                    CEmit::rvalue_fold_locs(b, b.stmt(rs as u32).rvalue, &mut locs);
                     self.keep_last_panic(b, &locs, &mut tr, def_idx);
                 }
             }
@@ -4166,7 +4175,7 @@ extend CEmit {
 
     // The locals rvalue `rid` reads that a fold may spell in place (`fold_locs`).
     fn rvalue_fold_locs(b: &ir::CoreBody, rid: u32, locs: &mut Vector<u32>) {
-        let rv = *b.rvalues.at(rid as usize);
+        let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_DYN {
             CEmit::fold_locs(b, rv.a, locs);
         } else if rv.kind == ir::RV_BINARY || rv.kind == ir::RV_REPEAT {
@@ -4176,7 +4185,7 @@ extend CEmit {
             CEmit::fold_place_locs(b, rv.a, locs);
         } else if ir::has_op_range(&rv) {
             for i in 0..rv.b {
-                CEmit::fold_locs(b, b.oper_pool[(rv.a + i) as usize], locs);
+                CEmit::fold_locs(b, b.oper_arg((rv.a + i) as usize), locs);
             }
         }
     }
@@ -4245,21 +4254,21 @@ extend CEmit {
     // The locals operand `opid` reads that a fold may spell in place: a whole local, a place's
     // index operands.
     fn fold_locs(b: &ir::CoreBody, opid: u32, locs: &mut Vector<u32>) {
-        if opid == ir::IR_NONE || b.operands.at(opid as usize).kind == ir::OP_CONST {
+        if opid == ir::IR_NONE || b.operand(opid).kind == ir::OP_CONST {
             return;
         }
-        let p = b.operands.at(opid as usize).data;
-        if b.places.at(p as usize).proj_len == 0 {
-            locs.push(b.places.at(p as usize).base);
+        let p = b.operand(opid).data;
+        if b.place(p).proj_len == 0 {
+            locs.push(b.place(p).base);
         } else {
             CEmit::fold_place_locs(b, p, locs);
         }
     }
 
     fn fold_place_locs(b: &ir::CoreBody, p: u32, locs: &mut Vector<u32>) {
-        let pl = *b.places.at(p as usize);
+        let pl = b.place(p);
         for i in 0..pl.proj_len {
-            let pj = *b.projections.at((pl.proj_start + i) as usize);
+            let pj = b.proj(pl.proj_start + i);
             if pj.kind == ir::PJ_INDEX_OP {
                 CEmit::fold_locs(b, pj.data, locs);
             }
@@ -4273,14 +4282,14 @@ extend CEmit {
         if k != 0 {
             return k == 2;
         }
-        let rv = *b.rvalues.at(rid as usize);
+        let rv = b.rvalue(rid);
         let mut t = false;
         if rv.kind == ir::RV_BINARY {
             let mut bt = BuiltinType::BT_VOID;
             let f = self.arith_fn(b, &rv, &mut bt);
             t = f.len() != 0 && f != "fmod" && f != "fmodf";
         } else if rv.kind == ir::RV_UNARY && (rv.b as u8) as tt::TokenType == tt::TokenType::Minus {
-            t = int_signed(self.int_builtin(b, b.operands.at(rv.a as usize).ty));
+            t = int_signed(self.int_builtin(b, b.operand(rv.a).ty));
         }
         self.sx_rtrap.set(rid as usize, pick(t, 2u8, 1u8));
         return t;
@@ -4288,10 +4297,10 @@ extend CEmit {
 
     // `fold_reads` of place `p`: its base, and its index operands into `ops`.
     fn read_place(b: &ir::CoreBody, p: u32, rset: &mut Vector<u32>, stamp: u32, ops: &mut Vector<u32>) {
-        let pl = *b.places.at(p as usize);
+        let pl = b.place(p);
         rset.set(pl.base as usize, stamp);
         for i in 0..pl.proj_len {
-            let pj = *b.projections.at((pl.proj_start + i) as usize);
+            let pj = b.proj(pl.proj_start + i);
             if pj.kind == ir::PJ_INDEX_OP {
                 ops.push(pj.data);
             }
@@ -4300,9 +4309,9 @@ extend CEmit {
 
     // Whether place `p` indexes by a bare read of local `l`.
     const fn place_indexes_by(self: &Self, b: &ir::CoreBody, p: u32, l: u32) bool {
-        let pl = *b.places.at(p as usize);
+        let pl = b.place(p);
         for i in 0..pl.proj_len {
-            let pj = *b.projections.at((pl.proj_start + i) as usize);
+            let pj = b.proj(pl.proj_start + i);
             if pj.kind == ir::PJ_INDEX_OP && self.op_is_bare_local(b, pj.data, l) {
                 return true;
             }
@@ -4311,9 +4320,9 @@ extend CEmit {
     }
 
     const fn op_indexes_by(self: &Self, b: &ir::CoreBody, opid: u32, l: u32) bool {
-        return opid != ir::IR_NONE && b.operands.at(opid as usize).kind != ir::OP_CONST && self.place_indexes_by(
+        return opid != ir::IR_NONE && b.operand(opid).kind != ir::OP_CONST && self.place_indexes_by(
             b,
-            b.operands.at(opid as usize).data,
+            b.operand(opid).data,
             l,
         );
     }
@@ -4338,10 +4347,10 @@ extend CEmit {
     // A store's own place is no such position: C evaluates it unordered with its value, which may
     // be a forwarded call.
     const fn stmt_new_read(self: &Self, b: &ir::CoreBody, s: &ir::Statement, l: u32) bool {
-        let rv = *b.rvalues.at(s.rvalue as usize);
+        let rv = b.rvalue(s.rvalue);
         if rv.kind == ir::RV_INTRINSIC && ir::has_op_range(&rv) {
             for i in 0..rv.b {
-                if self.op_is_bare_local(b, b.oper_pool[(rv.a + i) as usize], l) {
+                if self.op_is_bare_local(b, b.oper_arg((rv.a + i) as usize), l) {
                     return CEmit::spells_operand(rv.c, i);
                 }
             }
@@ -4358,7 +4367,7 @@ extend CEmit {
         }
         if rv.kind == ir::RV_AGGREGATE {
             for i in 0..rv.b {
-                if self.op_indexes_by(b, b.oper_pool[(rv.a + i) as usize], l) {
+                if self.op_indexes_by(b, b.oper_arg((rv.a + i) as usize), l) {
                     return true;
                 }
             }
@@ -4380,7 +4389,7 @@ extend CEmit {
             1
         };
         for i in first..t.args_len {
-            let o = b.oper_pool[(t.args_start + i) as usize];
+            let o = b.oper_arg((t.args_start + i) as usize);
             if self.op_is_bare_local(b, o, l) || self.op_indexes_by(b, o, l) {
                 return true;
             }
@@ -4395,13 +4404,10 @@ extend CEmit {
     // operand pass, one statement/terminator pass, then a per-candidate look-ahead of at most
     // INLINE_LOOKAHEAD statements (a read farther away leaves the temporary declared).
     fn compute_inline(self: &mut Self, b: &ir::CoreBody, coal_root: &Vector<bool>) {
-        let n = b.locals.len();
+        let n = b.locals_len();
         self.sx_rtrap.clear();
-        self.sx_rtrap.resize_default(b.rvalues.len());
-        self.sx_inline.clear();
-        for _l in 0..n {
-            self.sx_inline.push(ir::IR_NONE);
-        }
+        self.sx_rtrap.resize_default(b.rvalues_len());
+        self.sx_inline.assign_fill(n, ir::IR_NONE);
         let mut ndef = self.uget();
         let mut blocked = self.bget();
         let mut def_rv = self.uget();
@@ -4410,10 +4416,8 @@ extend CEmit {
         ndef.resize_default(n);
         blocked.resize_default(n);
         def_idx.resize_default(n);
-        for _l in 0..n {
-            def_rv.push(ir::IR_NONE);
-            def_blk.push(ir::IR_NONE);
-        }
+        def_rv.assign_fill(n, ir::IR_NONE);
+        def_blk.assign_fill(n, ir::IR_NONE);
         // A local read in part never folds.
         for l in 0..n {
             blocked.set(l, self.sx_uses[l] != self.sx_bare[l]);
@@ -4421,13 +4425,13 @@ extend CEmit {
         // Whether a statement stores a vector rvalue or a vector-array cast: else `vec_literals` and
         // `vec_fusion` find nothing.
         let mut vecs = false;
-        for bi in 0..b.blocks.len() {
-            let blk = *b.blocks.at(bi);
+        for bi in 0..b.blocks_len() {
+            let blk = b.block(bi as u32);
             for si in 0..blk.stmt_len {
-                let s = *b.statements.at((blk.stmt_start + si) as usize);
+                let s = b.stmt(blk.stmt_start + si);
                 if s.kind == ir::ST_ASSIGN {
-                    let pl = *b.places.at(s.place as usize);
-                    let rv = *b.rvalues.at(s.rvalue as usize);
+                    let pl = b.place(s.place);
+                    let rv = b.rvalue(s.rvalue);
                     // A vector-array cast is a `memcpy` statement (`emit_vec_cast_store`), no expression.
                     let vcast = rv.kind == ir::RV_CAST && rv.b == ir::CAST_SIMD_ARRAY;
                     vecs = vecs || vcast;
@@ -4457,19 +4461,19 @@ extend CEmit {
                         blocked.set(pl.base as usize, true);
                     }
                     if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT || rv.kind == ir::RV_SLICE {
-                        blocked.set(b.places.at(rv.a as usize).base as usize, true);
+                        blocked.set(b.place(rv.a).base as usize, true);
                     }
                 }
             }
             let t = blk.term;
             if *self.sx_drop.at(bi) {
-                blocked.set(b.places.at(t.a as usize).base as usize, true);
+                blocked.set(b.place(t.a).base as usize, true);
                 if t.args_len == 1 {
                     blocked.set(t.args_start as usize, true);
                 }
             } else if t.kind == ir::TM_CALL {
                 for d in 0..t.dests_len {
-                    blocked.set(b.places.at(b.dest_pool[(t.dests_start + d) as usize] as usize).base as usize, true);
+                    blocked.set(b.place(b.dest_arg((t.dests_start + d) as usize)).base as usize, true);
                 }
             }
         }
@@ -4525,17 +4529,17 @@ extend CEmit {
         // the order of a call's arguments and of an operator's operands unspecified, so such a
         // reader takes one fold only: two folded expressions that may trap never race.
         let mut rd = self.uget();
-        rd.resize_default(b.statements.len() + b.blocks.len());
+        rd.resize_default(b.stmts_len() + b.blocks_len());
         // Whether two definitions fold into one statement (`one_panic_per_reader`).
         let mut multi = false;
         // Per local: the candidate whose folded spelling reads it (`fold_reads`, stamp = candidate + 1).
         let mut rset = self.uget();
         rset.resize_default(n);
         for l in 0..n {
-            let ls = b.locals.at(l).storage;
-            let pattern = b.locals.at(l).dkind == ir::LK_PATTERN;
+            let ls = b.local(l as u32).storage;
+            let pattern = b.local(l as u32).dkind == ir::LK_PATTERN;
             // A spliced callee's parameter or binding (LS_INL) folds like a temporary.
-            if ls != ir::LS_TEMP && ls != ir::LS_INL && !(ls == ir::LS_USER && (!b.locals.at(l).is_mutable || pattern)) {
+            if ls != ir::LS_TEMP && ls != ir::LS_INL && !(ls == ir::LS_USER && (!b.local(l as u32).is_mutable || pattern)) {
                 continue;
             }
             if *self.sx_coal.at(l) != l as u32 || l < b.returns as usize {
@@ -4557,10 +4561,10 @@ extend CEmit {
             // aggregate temporary folds only into a whole-value copy (`x = _agg`, including a return
             // slot store), never into a comparison, a discriminant test, or a call argument. Scalars
             // are never address-taken in those spots and fold anywhere.
-            let scalar = self.is_scalar(b, b.locals.at(l).ty);
+            let scalar = self.is_scalar(b, b.local(l as u32).ty);
             let bd = *def_blk.at(l);
             let di = *def_idx.at(l);
-            let blk = *b.blocks.at(bd as usize);
+            let blk = b.block(bd);
             let drv = *def_rv.at(l);
             let reads_mem = *mem_taint.at(l);
             // The read set (`fold_reads`), built when the first statement between needs it.
@@ -4580,13 +4584,10 @@ extend CEmit {
                     break;
                 }
                 let rs = (blk.stmt_start + sk) as usize;
-                let s2 = *b.statements.at(rs);
+                let s2 = b.stmt(rs as u32);
                 if s2.kind == ir::ST_ASSIGN && self.rvalue_reads_local_bare(b, s2.rvalue, l as u32) {
                     // An array copy is a `memcpy` from the temp's storage: it needs the temp itself.
-                    if (scalar || b.rvalues.at(s2.rvalue as usize).kind == ir::RV_USE && self.arr_n(
-                        b,
-                        b.locals.at(l).ty,
-                    ) < 0) && (rd[rs] & RD_NEW) == 0 {
+                    if (scalar || b.rvalue(s2.rvalue).kind == ir::RV_USE && self.arr_n(b, b.local(l as u32).ty) < 0) && (rd[rs] & RD_NEW) == 0 {
                         self.sx_inline.set(l, drv);
                         multi = multi || rd[rs] != 0;
                         rd.set(rs, rd[rs] + 1);
@@ -4630,7 +4631,7 @@ extend CEmit {
             ) {
                 self.sx_inline.set(l, drv);
             }
-            let rt = b.statements.len() + bd as usize;
+            let rt = b.stmts_len() + bd as usize;
             if !inlined && ok && scalar && blk.term.kind == ir::TM_CALL && self.call_new_read(b, &blk.term, l as u32) {
                 // A folded argument that cannot panic is safe in any argument order: only the ones
                 // that can are limited to one per call. The chain is walked for a second fold only.
@@ -4648,7 +4649,8 @@ extend CEmit {
                         &mut rs_on,
                     );
                 }
-                let calm = CEmit::is_size_query(b.rvalues.at(drv as usize)) || rs_on && !rall && !traps;
+                let dr = b.rvalue(drv);
+                let calm = CEmit::is_size_query(&dr) || rs_on && !rall && !traps;
                 if calm || rd[rt] == 0 {
                     self.sx_inline.set(l, drv);
                     if !calm {
@@ -4665,11 +4667,11 @@ extend CEmit {
         if b.returns > 1 {
             for l in 0..b.returns as usize {
                 // An array slot is copied into its carrier member, never spelled as an initializer.
-                if *blocked.at(l) || *ndef.at(l) != 1 || self.sx_bare[l] != 0 || self.arr_n(b, b.locals.at(l).ty) >= 0 {
+                if *blocked.at(l) || *ndef.at(l) != 1 || self.sx_bare[l] != 0 || self.arr_n(b, b.local(l as u32).ty) >= 0 {
                     continue;
                 }
                 let bd = *def_blk.at(l);
-                if bd == ir::IR_NONE || b.blocks.at(bd as usize).term.kind != ir::TM_RETURN {
+                if bd == ir::IR_NONE || b.block(bd).term.kind != ir::TM_RETURN {
                     continue;
                 }
                 let drv = *def_rv.at(l);
@@ -4677,11 +4679,11 @@ extend CEmit {
                 let mut traps = false;
                 let mut rall = false;
                 let mut rs_on = false;
-                let blk = *b.blocks.at(bd as usize);
+                let blk = b.block(bd);
                 let mut ok = true;
                 let mut sk = *def_idx.at(l) + 1;
                 while sk < blk.stmt_len {
-                    let s = *b.statements.at((blk.stmt_start + sk) as usize);
+                    let s = b.stmt(blk.stmt_start + sk);
                     if !rs_on && s.kind == ir::ST_ASSIGN {
                         self.ensure_fold_reads(
                             b,
@@ -4709,14 +4711,14 @@ extend CEmit {
         }
         self.uput(rset);
         // A repeat spells its element at every lane or element: an element that computes binds once.
-        for i in 0..b.rvalues.len() {
-            let rv = *b.rvalues.at(i);
-            if rv.kind != ir::RV_REPEAT || b.operands.at(rv.a as usize).kind == ir::OP_CONST {
+        for i in 0..b.rvalues_len() {
+            let rv = b.rvalue(i as u32);
+            if rv.kind != ir::RV_REPEAT || b.operand(rv.a).kind == ir::OP_CONST {
                 continue;
             }
-            let x = *b.places.at(b.operands.at(rv.a as usize).data as usize);
+            let x = b.place(b.operand(rv.a).data);
             let d = *self.sx_inline.at(x.base as usize);
-            if x.proj_len == 0 && d != ir::IR_NONE && b.rvalues.at(d as usize).kind != ir::RV_USE {
+            if x.proj_len == 0 && d != ir::IR_NONE && b.rvalue(d).kind != ir::RV_USE {
                 self.sx_inline.set(x.base as usize, ir::IR_NONE);
             }
         }
@@ -4739,15 +4741,15 @@ extend CEmit {
         // chain length before its reader.
         let mut chain = self.uget();
         chain.resize_default(n);
-        for bi in 0..b.blocks.len() {
-            let blk = *b.blocks.at(bi);
+        for bi in 0..b.blocks_len() {
+            let blk = b.block(bi as u32);
             for si in 0..blk.stmt_len {
-                let s = *b.statements.at((blk.stmt_start + si) as usize);
+                let s = b.stmt(blk.stmt_start + si);
                 if !self.is_inlined_store(b, &s) {
                     continue;
                 }
                 let d = 1 + self.rvalue_chain(b, s.rvalue, &chain);
-                let l = b.places.at(s.place as usize).base as usize;
+                let l = b.place(s.place).base as usize;
                 if d > INLINE_CHAIN_MAX {
                     self.sx_inline.set(l, ir::IR_NONE);
                 } else {
@@ -4761,7 +4763,7 @@ extend CEmit {
         for l in 0..n {
             let d = *def_rv.at(l);
             if *ndef.at(l) == 1 && d != ir::IR_NONE && *blocked.at((*self.sx_coal.at(l)) as usize) {
-                let k = b.rvalues.at(d as usize).kind;
+                let k = b.rvalue(d).kind;
                 addr_cand = addr_cand || k == ir::RV_REF || k == ir::RV_ADDR;
             }
         }
@@ -4784,21 +4786,21 @@ extend CEmit {
         if self.simd_on {
             return;
         }
-        let n = b.locals.len();
+        let n = b.locals_len();
         let mut defs = self.uget();
         defs.resize_default(n);
-        for i in 0..b.statements.len() {
-            let st = *b.statements.at(i);
+        for i in 0..b.stmts_len() {
+            let st = b.stmt(i as u32);
             if st.kind == ir::ST_ASSIGN {
-                let k = b.places.at(st.place as usize).base as usize;
+                let k = b.place(st.place).base as usize;
                 defs.set(k, defs[k] + 1);
             }
         }
-        for i in 0..b.blocks.len() {
-            let t = &b.blocks.at(i).term;
+        for i in 0..b.blocks_len() {
+            let t = &b.block(i as u32).term;
             if t.kind == ir::TM_CALL {
                 for j in 0..t.dests_len {
-                    let k = b.places.at(b.dest_pool[(t.dests_start + j) as usize] as usize).base as usize;
+                    let k = b.place(b.dest_arg((t.dests_start + j) as usize)).base as usize;
                     defs.set(k, defs[k] + 1);
                 }
             }
@@ -4806,22 +4808,22 @@ extend CEmit {
         // Per merged local: the statement whose loop computes its lanes.
         let mut at = self.uget();
         at.resize_default(n);
-        for bi in 0..b.blocks.len() {
-            let blk = *b.blocks.at(bi);
+        for bi in 0..b.blocks_len() {
+            let blk = b.block(bi as u32);
             let end = (blk.stmt_start + blk.stmt_len) as usize;
             let mut k = end;
             while k > blk.stmt_start as usize {
                 k -= 1;
-                let s = *b.statements.at(k);
-                if s.kind != ir::ST_ASSIGN || b.places.at(s.place as usize).proj_len != 0 {
+                let s = b.stmt(k as u32);
+                if s.kind != ir::ST_ASSIGN || b.place(s.place).proj_len != 0 {
                     continue;
                 }
-                let p0 = b.places.at(s.place as usize).base;
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let p0 = b.place(s.place).base;
+                let rv = b.rvalue(s.rvalue);
                 let cmp = rv.kind == ir::RV_SIMD && rv.c >= ir::SIMD_CMP_EQ && rv.c <= ir::SIMD_CMP_GE;
                 // A result coalesced into the local it is copied to (`let m = a < b;`): that local.
                 let p = *self.sx_coal.at(p0 as usize);
-                let st = b.locals.at(p as usize).storage;
+                let st = b.local(p).storage;
                 if self.sx_uses[p as usize] != 1 || defs[p as usize] != 1 || p != p0 && (self.sx_uses[p0 as usize] != 1 || defs[p0 as usize] != 1) || st != ir::LS_TEMP && st != ir::LS_USER || *self.sx_addr.at(
                     p as usize,
                 ) || *self.sx_inline.at(p as usize) != ir::IR_NONE || !cmp && !self.lane_value(b, &rv, true) {
@@ -4833,35 +4835,36 @@ extend CEmit {
                     if j > k + 32 {
                         break;
                     }
-                    let sj = *b.statements.at(j);
-                    if sj.kind == ir::ST_ASSIGN && CEmit::rv_reads(b, b.rvalues.at(sj.rvalue as usize), p) {
-                        r = j;
-                        break;
+                    let sj = b.stmt(j as u32);
+                    if sj.kind == ir::ST_ASSIGN {
+                        let rj = b.rvalue(sj.rvalue);
+                        if CEmit::rv_reads(b, &rj, p) {
+                            r = j;
+                            break;
+                        }
                     }
                 }
                 if r == end {
                     continue;
                 }
-                let rr = *b.rvalues.at(b.statements.at(r).rvalue as usize);
+                let rr = b.rvalue(b.stmt(r as u32).rvalue);
                 // A slice store merges the vector it stores.
-                let store = rr.kind == ir::RV_SIMD && rr.c == ir::SIMD_STORE && b.operands.at(
-                    b.oper_pool[(rr.a + 2) as usize] as usize,
-                ).kind != ir::OP_CONST && b.places.at(
-                    b.operands.at(b.oper_pool[(rr.a + 2) as usize] as usize).data as usize,
-                ).base == p;
+                let store = rr.kind == ir::RV_SIMD && rr.c == ir::SIMD_STORE && b.operand(
+                    b.oper_arg((rr.a + 2) as usize),
+                ).kind != ir::OP_CONST && b.place(b.operand(b.oper_arg((rr.a + 2) as usize)).data).base == p;
                 if !store && !self.lane_value(b, &rr, false) {
                     continue;
                 }
                 // A comparison merges into the `choose` it gives the lanes of (its mask operand).
-                if cmp && !(rr.kind == ir::RV_SIMD && rr.c == ir::SIMD_CHOOSE && b.operands.at(
-                    b.oper_pool[rr.a as usize] as usize,
-                ).kind != ir::OP_CONST && b.places.at(b.operands.at(b.oper_pool[rr.a as usize] as usize).data as usize).base == p) {
+                if cmp && !(rr.kind == ir::RV_SIMD && rr.c == ir::SIMD_CHOOSE && b.operand(b.oper_arg(rr.a as usize)).kind != ir::OP_CONST && b.place(
+                    b.operand(b.oper_arg(rr.a as usize)).data,
+                ).base == p) {
                     continue;
                 }
                 // The loop that computes the lanes: the reader's, or its own reader's when it merges too.
-                let q = b.places.at(b.statements.at(r).place as usize).base;
+                let q = b.place(b.stmt(r as u32).place).base;
                 let e = pick(
-                    b.places.at(b.statements.at(r).place as usize).proj_len == 0 && at[q as usize] != 0,
+                    b.place(b.stmt(r as u32).place).proj_len == 0 && at[q as usize] != 0,
                     at[q as usize],
                     r as u32,
                 );
@@ -4869,17 +4872,17 @@ extend CEmit {
                 // earlier lane wrote, where the vector reads every lane first. A load from another
                 // slice (borrowed apart, so not overlapping) merges only on wasm: elsewhere the C
                 // compiler, unable to tell the two apart, keeps the merged loop scalar.
-                let ev = *b.rvalues.at(b.statements.at(e as usize).rvalue as usize);
+                let ev = b.rvalue(b.stmt(e).rvalue);
                 if rv.kind == ir::RV_SIMD && rv.c == ir::SIMD_LOAD && ev.kind == ir::RV_SIMD && ev.c == ir::SIMD_STORE && (!self.isa().merge_apart || CEmit::rv_reads(
                     b,
                     &rv,
-                    b.places.at(b.operands.at(b.oper_pool[ev.a as usize] as usize).data as usize).base,
+                    b.place(b.operand(b.oper_arg(ev.a as usize)).data).base,
                 )) {
                     continue;
                 }
                 let mut quiet = true;
                 for m in k + 1..e as usize {
-                    if self.assign_clobbers_rv(b, *b.statements.at(m), &rv) {
+                    if self.assign_clobbers_rv(b, b.stmt(m as u32), &rv) {
                         quiet = false;
                     }
                 }
@@ -4899,8 +4902,8 @@ extend CEmit {
         if sm.kind != ir::ST_ASSIGN {
             return false;
         }
-        let pm = *b.places.at(sm.place as usize);
-        let rm = *b.rvalues.at(sm.rvalue as usize);
+        let pm = b.place(sm.place);
+        let rm = b.rvalue(sm.rvalue);
         let stores = rm.kind == ir::RV_SIMD && (ir::simd_op(rm.c).rule == ir::SR_STORE || ir::simd_op(rm.c).rule == ir::SR_MSTORE);
         let writes = rm.kind == ir::RV_INTRINSIC && !ir::is_check(rm.c);
         return pm.proj_len != 0 || stores || writes || *self.sx_addr.at(pm.base as usize) || CEmit::rv_reads(
@@ -4920,29 +4923,29 @@ extend CEmit {
     // indexes stay in the vector.
     fn gather_loads(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) {
         self.sx_gload.clear();
-        for _ in 0..b.rvalues.len() {
+        for _ in 0..b.rvalues_len() {
             self.sx_gload.push(ir::IR_NONE);
         }
         let mut path = self.uget(); // the statements walked, latest first
-        for bi in 0..b.blocks.len() {
+        for bi in 0..b.blocks_len() {
             if !*cf.reach.at(bi) {
                 continue;
             }
-            let blk = *b.blocks.at(bi);
+            let blk = b.block(bi as u32);
             for k in 0..blk.stmt_len {
-                let sk = *b.statements.at((blk.stmt_start + k) as usize);
+                let sk = b.stmt(blk.stmt_start + k);
                 if sk.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = *b.rvalues.at(sk.rvalue as usize);
+                let rv = b.rvalue(sk.rvalue);
                 if rv.kind != ir::RV_SIMD || rv.c != ir::SIMD_GATHER && rv.c != ir::SIMD_GATHER_UNCHECKED {
                     continue;
                 }
-                let x = *b.operands.at(b.oper_pool[(rv.a + 1) as usize] as usize);
-                if x.kind == ir::OP_CONST || b.places.at(x.data as usize).proj_len != 0 {
+                let x = b.operand(b.oper_arg((rv.a + 1) as usize));
+                if x.kind == ir::OP_CONST || b.place(x.data).proj_len != 0 {
                     continue;
                 }
-                let mut cur = b.places.at(x.data as usize).base;
+                let mut cur = b.place(x.data).base;
                 let mut load = ir::IR_NONE;
                 let mut stop = false;
                 path.truncate(0);
@@ -4955,32 +4958,32 @@ extend CEmit {
                             break;
                         }
                         let pb = *cf.pred_list.at((*cf.pred_start.at(cb as usize)) as usize);
-                        let tk = b.blocks.at(pb as usize).term.kind;
+                        let tk = b.block(pb).term.kind;
                         if tk != ir::TM_GOTO && tk != ir::TM_ASSERT && cfl::const_switch_edge(b, pb) == cfl::NONE {
                             break;
                         }
                         cb = pb;
-                        j = b.blocks.at(pb as usize).stmt_len;
+                        j = b.block(pb).stmt_len;
                         continue;
                     }
                     j -= 1;
-                    let at = b.blocks.at(cb as usize).stmt_start + j;
-                    let sj = *b.statements.at(at as usize);
-                    if sj.kind != ir::ST_ASSIGN || b.places.at(sj.place as usize).base != cur {
+                    let at = b.block(cb).stmt_start + j;
+                    let sj = b.stmt(at);
+                    if sj.kind != ir::ST_ASSIGN || b.place(sj.place).base != cur {
                         path.push(at);
                         continue;
                     }
-                    if b.places.at(sj.place as usize).proj_len != 0 {
+                    if b.place(sj.place).proj_len != 0 {
                         stop = true;
                         continue;
                     }
-                    let dr = *b.rvalues.at(sj.rvalue as usize);
+                    let dr = b.rvalue(sj.rvalue);
                     if dr.kind == ir::RV_SIMD && dr.c == ir::SIMD_LOAD {
                         load = sj.rvalue;
-                    } else if dr.kind == ir::RV_USE && b.operands.at(dr.a as usize).kind != ir::OP_CONST && b.places.at(
-                        b.operands.at(dr.a as usize).data as usize,
+                    } else if dr.kind == ir::RV_USE && b.operand(dr.a).kind != ir::OP_CONST && b.place(
+                        b.operand(dr.a).data,
                     ).proj_len == 0 {
-                        cur = b.places.at(b.operands.at(dr.a as usize).data as usize).base;
+                        cur = b.place(b.operand(dr.a).data).base;
                         path.push(at);
                     } else {
                         stop = true;
@@ -4989,10 +4992,10 @@ extend CEmit {
                 if load == ir::IR_NONE {
                     continue;
                 }
-                let lr = *b.rvalues.at(load as usize);
+                let lr = b.rvalue(load);
                 let mut quiet = true;
                 for q in 0..path.len() {
-                    let sm = *b.statements.at(path[q] as usize);
+                    let sm = b.stmt(path[q]);
                     // Only an address-taken local can hold the elements a slice views.
                     if sm.kind == ir::ST_STORAGE_DEAD && *self.sx_addr.at(sm.a as usize) || self.assign_clobbers_rv(
                         b,
@@ -5019,12 +5022,12 @@ extend CEmit {
         if load == ir::IR_NONE {
             return out;
         }
-        let lr = *b.rvalues.at(load as usize);
+        let lr = b.rvalue(load);
         let mut sl = String::new();
         let mut st = String::new();
-        if self.emit_operand(b, b.oper_pool[lr.a as usize], &mut sl) && self.emit_operand(
+        if self.emit_operand(b, b.oper_arg(lr.a as usize), &mut sl) && self.emit_operand(
             b,
-            b.oper_pool[(lr.a + 1) as usize],
+            b.oper_arg((lr.a + 1) as usize),
             &mut st,
         ) && plain_spelling(&sl) && (plain_spelling(&st) || int_literal(&st)) {
             out.format_into("{}.ptr[{} + __sc_i]", sl.as_str(), st.as_str());
@@ -5043,7 +5046,7 @@ extend CEmit {
             let mut n: i64 = 0;
             let mut bt = BuiltinType::BT_VOID;
             let mut rbt = BuiltinType::BT_VOID;
-            let _ = self.vec_ty(b, b.operands.at(rv.a as usize).ty, &mut n, &mut bt);
+            let _ = self.vec_ty(b, b.operand(rv.a).ty, &mut n, &mut bt);
             let _ = self.vec_ty(b, rv.target, &mut n, &mut rbt);
             let t = if rv.kind == ir::RV_CAST {
                 vec_cast_tpl(bt, rbt)
@@ -5063,7 +5066,7 @@ extend CEmit {
         let mut bt = BuiltinType::BT_VOID;
         let mut rbt = BuiltinType::BT_VOID;
         let vi = pick(rv.c == ir::SIMD_CHOOSE, 1u32, 0u32);
-        let _ = self.vec_ty(b, b.operands.at(b.oper_pool[(rv.a + vi) as usize] as usize).ty, &mut n, &mut bt);
+        let _ = self.vec_ty(b, b.operand(b.oper_arg((rv.a + vi) as usize)).ty, &mut n, &mut bt);
         let _ = self.vec_ty(b, rv.target, &mut n, &mut rbt);
         let t = vec_simd_tpl(rv.c, bt, rbt);
         return t.len() != 0 && !(def && t.contains("__sc_f"));
@@ -5080,20 +5083,20 @@ extend CEmit {
         } else if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_REPEAT {
             (0u32, 1u32)
         } else {
-            return rv.kind != ir::RV_LEN && rv.kind != ir::RV_DISCRIMINANT && rv.kind != ir::RV_REF && rv.kind != ir::RV_ADDR && rv.kind != ir::RV_SLICE || b.places.at(
-                rv.a as usize,
+            return rv.kind != ir::RV_LEN && rv.kind != ir::RV_DISCRIMINANT && rv.kind != ir::RV_REF && rv.kind != ir::RV_ADDR && rv.kind != ir::RV_SLICE || b.place(
+                rv.a,
             ).base == l;
         };
         for i in 0..len {
             let o = if rv.kind == ir::RV_BINARY {
                 pick(i == 0, rv.a, rv.b)
             } else if ir::has_op_range(rv) {
-                b.oper_pool[(st + i) as usize]
+                b.oper_arg((st + i) as usize)
             } else {
                 rv.a
             };
-            let x = *b.operands.at(o as usize);
-            if x.kind != ir::OP_CONST && b.places.at(x.data as usize).base == l {
+            let x = b.operand(o);
+            if x.kind != ir::OP_CONST && b.place(x.data).base == l {
                 return true;
             }
         }
@@ -5102,12 +5105,12 @@ extend CEmit {
 
     // The merged vector local (`vec_fusion`) operand `opid` reads, or IR_NONE.
     fn fused_local(self: &Self, b: &ir::CoreBody, opid: u32) u32 {
-        let x = *b.operands.at(opid as usize);
-        if self.simd_on || x.kind == ir::OP_CONST || b.places.at(x.data as usize).proj_len != 0 {
+        let x = b.operand(opid);
+        if self.simd_on || x.kind == ir::OP_CONST || b.place(x.data).proj_len != 0 {
             return ir::IR_NONE;
         }
-        let l = b.places.at(x.data as usize).base;
-        let k = self.rty_y(b, b.locals.at(l as usize).ty).kind;
+        let l = b.place(x.data).base;
+        let k = self.rty_y(b, b.local(l).ty).kind;
         return pick(
             *self.sx_inline.at(l as usize) != ir::IR_NONE && (k == TypeKind::TYPE_SIMD || k == TypeKind::TYPE_MASK),
             l,
@@ -5118,7 +5121,7 @@ extend CEmit {
     // Append to `pre` the lane `__sc_v<p>` of merged vector local `p` inside a lane loop, after those of
     // the merged locals it reads: its load or its operation's template over their lanes.
     fn fused_lanes(self: &mut Self, b: &ir::CoreBody, p: u32, pre: &mut String) bool {
-        let rv = *b.rvalues.at((*self.sx_inline.at(p as usize)) as usize);
+        let rv = b.rvalue(*self.sx_inline.at(p as usize));
         let nops = if rv.kind == ir::RV_SIMD {
             rv.b
         } else if rv.kind == ir::RV_BINARY {
@@ -5134,14 +5137,14 @@ extend CEmit {
         let _ = self.vec_ty(b, rv.target, &mut n, &mut rbt);
         for i in 0..nops {
             let opid = if rv.kind == ir::RV_SIMD {
-                b.oper_pool[(rv.a + i) as usize]
+                b.oper_arg((rv.a + i) as usize)
             } else {
                 pick(i == 0, rv.a, rv.b)
             };
             let q = self.fused_local(b, opid);
             let mut on: i64 = 0;
             let mut obt = BuiltinType::BT_VOID;
-            let vec = self.vec_ty(b, b.operands.at(opid as usize).ty, &mut on, &mut obt) && obt != BuiltinType::BT_VOID;
+            let vec = self.vec_ty(b, b.operand(opid).ty, &mut on, &mut obt) && obt != BuiltinType::BT_VOID;
             if vec && bt == BuiltinType::BT_VOID {
                 bt = obt;
             }
@@ -5169,9 +5172,9 @@ extend CEmit {
         }
         if rv.kind == ir::RV_SIMD && rv.c == ir::SIMD_CHOOSE {
             let mut cn: i64 = 0;
-            let _ = self.vec_ty(b, b.operands.at(b.oper_pool[(rv.a + 1) as usize] as usize).ty, &mut cn, &mut bt);
+            let _ = self.vec_ty(b, b.operand(b.oper_arg((rv.a + 1) as usize)).ty, &mut cn, &mut bt);
         }
-        let t = if rv.kind == ir::RV_SIMD && rv.c == ir::SIMD_CHOOSE && self.fused_local(b, b.oper_pool[rv.a as usize]) != ir::IR_NONE {
+        let t = if rv.kind == ir::RV_SIMD && rv.c == ir::SIMD_CHOOSE && self.fused_local(b, b.oper_arg(rv.a as usize)) != ir::IR_NONE {
             "$d = $a ? $b : $c;" // a merged comparison gives the lane's truth, not its bit
         } else if rv.kind == ir::RV_SIMD {
             vec_simd_tpl(rv.c, bt, rbt)
@@ -5197,27 +5200,25 @@ extend CEmit {
     // Mark (`sx_inline`) each temporary array that a repeat or array literal defines and that only
     // the next statement in its block reads, a cast to a vector of its lanes.
     fn vec_literals(self: &mut Self, b: &ir::CoreBody) {
-        for bi in 0..b.blocks.len() {
-            let blk = *b.blocks.at(bi);
+        for bi in 0..b.blocks_len() {
+            let blk = b.block(bi as u32);
             for k in 1..blk.stmt_len {
-                let s = *b.statements.at((blk.stmt_start + k) as usize);
-                let d = *b.statements.at((blk.stmt_start + k - 1) as usize);
-                if s.kind != ir::ST_ASSIGN || d.kind != ir::ST_ASSIGN || b.places.at(d.place as usize).proj_len != 0 {
+                let s = b.stmt(blk.stmt_start + k);
+                let d = b.stmt(blk.stmt_start + k - 1);
+                if s.kind != ir::ST_ASSIGN || d.kind != ir::ST_ASSIGN || b.place(d.place).proj_len != 0 {
                     continue;
                 }
-                let rv = *b.rvalues.at(s.rvalue as usize);
-                let dv = *b.rvalues.at(d.rvalue as usize);
+                let rv = b.rvalue(s.rvalue);
+                let dv = b.rvalue(d.rvalue);
                 if rv.kind != ir::RV_CAST || rv.b != ir::CAST_SIMD_ARRAY {
                     continue;
                 }
-                let a = b.places.at(d.place as usize).base;
-                let x = *b.operands.at(rv.a as usize);
-                let lit = dv.kind == ir::RV_REPEAT && b.operands.at(dv.b as usize).kind == ir::OP_CONST || dv.kind == ir::RV_AGGREGATE && dv.c == ir::AGG_ARRAY;
-                if lit && x.kind != ir::OP_CONST && b.places.at(x.data as usize).proj_len == 0 && b.places.at(
-                    x.data as usize,
-                ).base == a && self.sx_uses[a as usize] == 1 && b.locals.at(a as usize).storage == ir::LS_TEMP && *self.sx_coal.at(
-                    a as usize,
-                ) == a && self.rty_y(b, rv.target).kind == TypeKind::TYPE_SIMD {
+                let a = b.place(d.place).base;
+                let x = b.operand(rv.a);
+                let lit = dv.kind == ir::RV_REPEAT && b.operand(dv.b).kind == ir::OP_CONST || dv.kind == ir::RV_AGGREGATE && dv.c == ir::AGG_ARRAY;
+                if lit && x.kind != ir::OP_CONST && b.place(x.data).proj_len == 0 && b.place(x.data).base == a && self.sx_uses[a as usize] == 1 && b.local(
+                    a,
+                ).storage == ir::LS_TEMP && *self.sx_coal.at(a as usize) == a && self.rty_y(b, rv.target).kind == TypeKind::TYPE_SIMD {
                     self.sx_inline.set(a as usize, d.rvalue);
                 }
             }
@@ -5227,7 +5228,7 @@ extend CEmit {
     // The longest fold chain among rvalue `rid`'s whole-local operands (`chain` is 0 for a local
     // that does not fold).
     const fn rvalue_chain(self: &Self, b: &ir::CoreBody, rid: u32, chain: &Vector<u32>) u32 {
-        let rv = *b.rvalues.at(rid as usize);
+        let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST {
             return CEmit::op_chain(b, rv.a, chain);
         }
@@ -5243,7 +5244,7 @@ extend CEmit {
             }
         } else if rv.kind == ir::RV_AGGREGATE {
             for i in 0..rv.b {
-                let d2 = CEmit::op_chain(b, b.oper_pool[(rv.a + i) as usize], chain);
+                let d2 = CEmit::op_chain(b, b.oper_arg((rv.a + i) as usize), chain);
                 if d2 > d {
                     d = d2;
                 }
@@ -5256,11 +5257,11 @@ extend CEmit {
         if opid == ir::IR_NONE {
             return 0;
         }
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
             return 0;
         }
-        let pl = *b.places.at(op.data as usize);
+        let pl = b.place(op.data);
         if pl.proj_len != 0 {
             return CEmit::place_chain(b, op.data, chain);
         }
@@ -5269,12 +5270,12 @@ extend CEmit {
 
     // The longest fold chain among place `p`'s index operands.
     const fn place_chain(b: &ir::CoreBody, p: u32, chain: &Vector<u32>) u32 {
-        let pl = *b.places.at(p as usize);
+        let pl = b.place(p);
         let mut d: u32 = 0;
         for i in 0..pl.proj_len {
-            let pj = *b.projections.at((pl.proj_start + i) as usize);
-            if pj.kind == ir::PJ_INDEX_OP && b.operands.at(pj.data as usize).kind != ir::OP_CONST {
-                let ip = *b.places.at(b.operands.at(pj.data as usize).data as usize);
+            let pj = b.proj(pl.proj_start + i);
+            if pj.kind == ir::PJ_INDEX_OP && b.operand(pj.data).kind != ir::OP_CONST {
+                let ip = b.place(b.operand(pj.data).data);
                 if ip.proj_len == 0 && chain[ip.base as usize] > d {
                     d = chain[ip.base as usize];
                 }
@@ -5290,7 +5291,7 @@ extend CEmit {
             return;
         }
         self.wx_on = true;
-        let n = b.locals.len();
+        let n = b.locals_len();
         self.wx_woff.clear();
         self.wx_coff.clear();
         self.wx_wst.clear();
@@ -5301,21 +5302,21 @@ extend CEmit {
         self.wx_woff.push(0);
         self.wx_coff.push(0);
         // Counts at [base + 1], then prefix sums: [l] is local l's first slot.
-        for si in 0..b.statements.len() {
-            let s = *b.statements.at(si);
+        for si in 0..b.stmts_len() {
+            let s = b.stmt(si as u32);
             self.wx_sblk.push(ir::IR_NONE);
             if s.kind == ir::ST_ASSIGN && s.place != ir::IR_NONE {
-                let base = b.places.at(s.place as usize).base as usize + 1;
+                let base = b.place(s.place).base as usize + 1;
                 self.wx_woff.set(base, self.wx_woff[base] + 1);
             }
         }
-        for bi in 0..b.blocks.len() {
-            let blk = *b.blocks.at(bi);
+        for bi in 0..b.blocks_len() {
+            let blk = b.block(bi as u32);
             for si in 0..blk.stmt_len {
                 self.wx_sblk.set((blk.stmt_start + si) as usize, bi as u32);
             }
             if blk.term.kind == ir::TM_CALL && blk.term.dests_len == 1 {
-                let base = b.places.at(b.dest_pool[blk.term.dests_start as usize] as usize).base as usize + 1;
+                let base = b.place(b.dest_arg(blk.term.dests_start as usize)).base as usize + 1;
                 self.wx_coff.set(base, self.wx_coff[base] + 1);
             }
         }
@@ -5328,10 +5329,10 @@ extend CEmit {
             cur.push(self.wx_woff[l]);
         }
         self.wx_wst.resize_default(self.wx_woff[n] as usize);
-        for si in 0..b.statements.len() {
-            let s = *b.statements.at(si);
+        for si in 0..b.stmts_len() {
+            let s = b.stmt(si as u32);
             if s.kind == ir::ST_ASSIGN && s.place != ir::IR_NONE {
-                let base = b.places.at(s.place as usize).base as usize;
+                let base = b.place(s.place).base as usize;
                 self.wx_wst.set(cur[base] as usize, si as u32);
                 cur.set(base, cur[base] + 1);
             }
@@ -5341,10 +5342,10 @@ extend CEmit {
             cur.push(self.wx_coff[l]);
         }
         self.wx_cblk.resize_default(self.wx_coff[n] as usize);
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if t.kind == ir::TM_CALL && t.dests_len == 1 {
-                let base = b.places.at(b.dest_pool[t.dests_start as usize] as usize).base as usize;
+                let base = b.place(b.dest_arg(t.dests_start as usize)).base as usize;
                 self.wx_cblk.set(cur[base] as usize, bi as u32);
                 cur.set(base, cur[base] + 1);
             }
@@ -5355,31 +5356,31 @@ extend CEmit {
     // Inline a single-use slice/array length into a loop comparison when its source is not written
     // in that loop. Re-evaluating `value.len` is then equivalent and removes the bound temporary.
     fn compute_loop_inline(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) {
-        for h in 0..b.blocks.len() {
+        for h in 0..b.blocks_len() {
             if !*cf.is_header.at(h) {
                 continue;
             }
-            let t = b.blocks.at(h).term;
+            let t = b.block(h as u32).term;
             if t.kind != ir::TM_SWITCH {
                 continue;
             }
-            let cop = *b.operands.at(t.a as usize);
+            let cop = b.operand(t.a);
             if cop.kind != ir::OP_COPY && cop.kind != ir::OP_MOVE {
                 continue;
             }
-            let cp = *b.places.at(cop.data as usize);
+            let cp = b.place(cop.data);
             if cp.proj_len != 0 || *self.sx_inline.at(cp.base as usize) == ir::IR_NONE {
                 continue;
             }
-            let crv = *b.rvalues.at((*self.sx_inline.at(cp.base as usize)) as usize);
+            let crv = b.rvalue(*self.sx_inline.at(cp.base as usize));
             if crv.kind != ir::RV_BINARY {
                 continue;
             }
-            let ro = *b.operands.at(crv.b as usize);
+            let ro = b.operand(crv.b);
             if ro.kind != ir::OP_COPY && ro.kind != ir::OP_MOVE {
                 continue;
             }
-            let rp = *b.places.at(ro.data as usize);
+            let rp = b.place(ro.data);
             let bound = rp.base as usize;
             if rp.proj_len != 0 || bound < b.returns as usize || *self.sx_inline.at(bound) != ir::IR_NONE {
                 continue;
@@ -5395,16 +5396,16 @@ extend CEmit {
             let mut nwhole: u32 = 0;
             for k in self.wx_woff[bound]..self.wx_woff[bound + 1] {
                 let si = self.wx_wst[k as usize];
-                let s = *b.statements.at(si as usize);
-                if self.wx_sblk[si as usize] == ir::IR_NONE || b.places.at(s.place as usize).proj_len != 0 {
+                let s = b.stmt(si);
+                if self.wx_sblk[si as usize] == ir::IR_NONE || b.place(s.place).proj_len != 0 {
                     continue;
                 }
                 nwhole += 1;
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let rv = b.rvalue(s.rvalue);
                 if rv.kind == ir::RV_LEN {
                     def = s.rvalue;
                     def_block = self.wx_sblk[si as usize];
-                    source = b.places.at(rv.a as usize).base;
+                    source = b.place(rv.a).base;
                 }
             }
             if nwhole != 1 || def == ir::IR_NONE || !cf.dominates(def_block, h as u32) {
@@ -5443,12 +5444,12 @@ extend CEmit {
     fn vec_forward(self: &Self, b: &ir::CoreBody, si: usize, src: u32, dst: u32) bool {
         let mut n: i64 = 0;
         let mut bt = BuiltinType::BT_VOID;
-        if !self.vec_ty(b, b.locals.at(dst as usize).ty, &mut n, &mut bt) || bt == BuiltinType::BT_VOID {
+        if !self.vec_ty(b, b.local(dst).ty, &mut n, &mut bt) || bt == BuiltinType::BT_VOID {
             return false;
         }
         let mut blk = ir::IR_NONE;
-        for i in 0..b.blocks.len() {
-            let bk = b.blocks.at(i);
+        for i in 0..b.blocks_len() {
+            let bk = b.block(i as u32);
             if si >= bk.stmt_start as usize && si < (bk.stmt_start + bk.stmt_len) as usize {
                 blk = i as u32;
             }
@@ -5458,8 +5459,8 @@ extend CEmit {
         }
         // Back to the definition: past storage markers, and into a block's one predecessor when that one
         // jumps to it (sixteen steps at most).
-        let mut k = si - b.blocks.at(blk as usize).stmt_start as usize;
-        let mut rv = *b.rvalues.at(b.statements.at(si).rvalue as usize);
+        let mut k = si - b.block(blk).stmt_start as usize;
+        let mut rv = b.rvalue(b.stmt(si as u32).rvalue);
         let mut found = false;
         for _ in 0..16 {
             if k == 0 {
@@ -5467,25 +5468,25 @@ extend CEmit {
                 if blk == ir::IR_NONE {
                     return false;
                 }
-                k = b.blocks.at(blk as usize).stmt_len as usize;
+                k = b.block(blk).stmt_len as usize;
                 continue;
             }
             k -= 1;
-            let d = *b.statements.at(b.blocks.at(blk as usize).stmt_start as usize + k);
+            let d = b.stmt((b.block(blk).stmt_start as usize + k) as u32);
             if d.kind == ir::ST_STORAGE_LIVE || d.kind == ir::ST_STORAGE_DEAD {
                 continue;
             }
-            if d.kind != ir::ST_ASSIGN || b.places.at(d.place as usize).base != src || b.places.at(d.place as usize).proj_len != 0 {
+            if d.kind != ir::ST_ASSIGN || b.place(d.place).base != src || b.place(d.place).proj_len != 0 {
                 return false;
             }
-            rv = *b.rvalues.at(d.rvalue as usize);
+            rv = b.rvalue(d.rvalue);
             found = true;
             break;
         }
         if found && rv.kind == ir::RV_USE {
             // A copy of another vector writes `dst` as well.
-            let o = *b.operands.at(rv.a as usize);
-            return o.kind == ir::OP_CONST || b.places.at(o.data as usize).base != dst;
+            let o = b.operand(rv.a);
+            return o.kind == ir::OP_CONST || b.place(o.data).base != dst;
         }
         if !found || !self.vec_rv(b, &rv) && !(rv.kind == ir::RV_CAST && rv.b == ir::CAST_SIMD_ARRAY) {
             return false;
@@ -5498,8 +5499,8 @@ extend CEmit {
             return true;
         }
         for i in 0..rv.b {
-            let y = *b.operands.at(b.oper_pool[(rv.a + i) as usize] as usize);
-            if y.kind != ir::OP_CONST && b.places.at(y.data as usize).base == dst {
+            let y = b.operand(b.oper_arg((rv.a + i) as usize));
+            if y.kind != ir::OP_CONST && b.place(y.data).base == dst {
                 return false;
             }
         }
@@ -5511,14 +5512,14 @@ extend CEmit {
     const fn sole_goto_pred(b: &ir::CoreBody, cur: u32) u32 {
         let mut pred = ir::IR_NONE;
         let mut ins: u32 = 0;
-        for i in 0..b.blocks.len() {
-            let t = &b.blocks.at(i).term;
+        for i in 0..b.blocks_len() {
+            let t = &b.block(i as u32).term;
             if t.kind != ir::TM_RETURN && t.kind != ir::TM_UNREACHABLE && t.t0 == cur {
                 ins += 1;
                 pred = pick(t.kind == ir::TM_GOTO, i as u32, ir::IR_NONE);
             }
             for k in 0..pick(t.kind == ir::TM_SWITCH, t.sw_len, 0) {
-                if (b.switch_pool[(t.sw_start + k) as usize] & 0xFFFFFFFF) as u32 == cur {
+                if (b.switch_pair((t.sw_start + k) as usize) & 0xFFFFFFFF) as u32 == cur {
                     ins += 2;
                 }
             }
@@ -5566,7 +5567,7 @@ extend CEmit {
         init_blk: &Vector<u32>,
         out: &mut Vector<bool>,
     ) {
-        let base = (*self.sx_coal.at(b.places.at(pid as usize).base as usize)) as usize;
+        let base = (*self.sx_coal.at(b.place(pid).base as usize)) as usize;
         if *init_blk.at(base) != cfl::NONE && !cf.dominates(*init_blk.at(base), bi) {
             out.set(base, true);
         }
@@ -5585,7 +5586,7 @@ extend CEmit {
     // declaration inside it, and a follow only the range loop reaches is an exit from its body that may
     // read the index (`loop { for i in 0..n { if f(i) { return i; } } }`).
     const fn index_read_past_outer_loop(b: &ir::CoreBody, cf: &cfl::CFlow, init: u32) bool {
-        let t = b.blocks.at(init as usize).term;
+        let t = b.block(init).term;
         let mut h = init;
         let mut outer = *cf.loop_of.at(init as usize);
         if t.kind == ir::TM_GOTO && *cf.is_header.at((*cf.thread.at(t.t0 as usize)) as usize) {
@@ -5607,7 +5608,7 @@ extend CEmit {
     }
 
     fn compute_fusion(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) {
-        let n = b.locals.len();
+        let n = b.locals_len();
         self.sx_fuse.clear();
         self.sx_declared.clear();
         self.sx_fuse.resize_default(n);
@@ -5629,26 +5630,26 @@ extend CEmit {
         // Pass 1: first write per local, in emission (reverse-postorder) order.
         for oi in 0..cf.order.len() {
             let bi = *cf.order.at(oi);
-            let blk = *b.blocks.at(bi as usize);
+            let blk = b.block(bi);
             for si in 0..blk.stmt_len {
-                let s = *b.statements.at((blk.stmt_start + si) as usize);
+                let s = b.stmt(blk.stmt_start + si);
                 let mut wl = ir::IR_NONE;
                 let mut ok_init = false;
                 let mut is_array_init = false;
                 if s.kind == ir::ST_ASSIGN {
-                    let pl = *b.places.at(s.place as usize);
-                    let rv0 = *b.rvalues.at(s.rvalue as usize);
+                    let pl = b.place(s.place);
+                    let rv0 = b.rvalue(s.rvalue);
                     wl = *self.sx_coal.at(pl.base as usize);
                     ok_init = pl.proj_len == 0 && self.fusable_init_rvalue(b, &rv0);
                     is_array_init = rv0.kind == ir::RV_AGGREGATE && rv0.c == ir::AGG_ARRAY;
                     let mut src = ir::IR_NONE;
                     if rv0.kind == ir::RV_REF || rv0.kind == ir::RV_ADDR || rv0.kind == ir::RV_SLICE {
                         src = rv0.a;
-                    } else if rv0.kind == ir::RV_USE && rv0.b != 0 && b.operands.at(rv0.a as usize).kind != ir::OP_CONST {
-                        src = b.operands.at(rv0.a as usize).data; // an array's slice view
+                    } else if rv0.kind == ir::RV_USE && rv0.b != 0 && b.operand(rv0.a).kind != ir::OP_CONST {
+                        src = b.operand(rv0.a).data; // an array's slice view
                     }
                     if src != ir::IR_NONE && !b.place_has_deref(src) {
-                        borrowed.set((*self.sx_coal.at(b.places.at(src as usize).base as usize)) as usize, true);
+                        borrowed.set((*self.sx_coal.at(b.place(src).base as usize)) as usize, true);
                     }
                 }
                 if wl != ir::IR_NONE && !*seen.at(wl as usize) {
@@ -5664,8 +5665,8 @@ extend CEmit {
             let t = blk.term;
             if t.kind == ir::TM_CALL {
                 for d in 0..t.dests_len {
-                    let dp = b.dest_pool[(t.dests_start + d) as usize];
-                    let pl = *b.places.at(dp as usize);
+                    let dp = b.dest_arg((t.dests_start + d) as usize);
+                    let pl = b.place(dp);
                     let wl = *self.sx_coal.at(pl.base as usize);
                     if !*seen.at(wl as usize) {
                         seen.set(wl as usize, true);
@@ -5695,9 +5696,9 @@ extend CEmit {
         // one side of a branch (`a && f(T::new())`) runs where the init does not dominate.
         for oi in 0..cf.order.len() {
             let bi = *cf.order.at(oi);
-            let blk = *b.blocks.at(bi as usize);
+            let blk = b.block(bi);
             for si in 0..blk.stmt_len {
-                let s = *b.statements.at((blk.stmt_start + si) as usize);
+                let s = b.stmt(blk.stmt_start + si);
                 if s.kind == ir::ST_ASSIGN {
                     self.dom_check_place(b, cf, s.place, bi, &init_blk, &mut bad);
                 } else if s.kind == ir::ST_STORAGE_DEAD {
@@ -5710,7 +5711,7 @@ extend CEmit {
             let t = blk.term;
             if t.kind == ir::TM_CALL {
                 for d in 0..t.dests_len {
-                    self.dom_check_place(b, cf, b.dest_pool[(t.dests_start + d) as usize], bi, &init_blk, &mut bad);
+                    self.dom_check_place(b, cf, b.dest_arg((t.dests_start + d) as usize), bi, &init_blk, &mut bad);
                 }
             } else if t.kind == ir::TM_DROP {
                 self.dom_check_place(b, cf, t.a, bi, &init_blk, &mut bad);
@@ -5721,15 +5722,15 @@ extend CEmit {
             nread.set(rb, nread[rb] + self.sx_uses[l]);
         }
         // A guarded drop reads its move flag, a local carried on args_start, not an operand.
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if t.kind == ir::TM_DROP && t.args_len == 1 {
                 let fl = (*self.sx_coal.at(t.args_start as usize)) as usize;
                 nread.set(fl, *nread.at(fl) + 1);
             }
         }
         for l in 0..n {
-            let st = b.locals.at(l).storage;
+            let st = b.local(l as u32).storage;
             if st != ir::LS_USER && st != ir::LS_TEMP && st != ir::LS_INL {
                 continue;
             }
@@ -5743,12 +5744,12 @@ extend CEmit {
             // lexical scope across a loop exit. A range-loop index is scoped to that loop and may
             // declare at its initializer even when the loop is nested.
             if *cf.loop_of.at((*init_blk.at(l)) as usize) != cfl::NONE {
-                if b.locals.at(l).dkind != ir::LK_FOR || CEmit::index_read_past_outer_loop(b, cf, *init_blk.at(l)) {
+                if b.local(l as u32).dkind != ir::LK_FOR || CEmit::index_read_past_outer_loop(b, cf, *init_blk.at(l)) {
                     continue;
                 }
             }
-            let mut decl_ok = self.simple_decl_type(b, b.locals.at(l).ty);
-            if b.locals.at(l).ty == TYPE_NONE {
+            let mut decl_ok = self.simple_decl_type(b, b.local(l as u32).ty);
+            if b.local(l as u32).ty == TYPE_NONE {
                 let mut rs = self.sget();
                 decl_ok = self.untyped_ret_struct(b, l as u32, &mut rs);
                 self.sput(rs);
@@ -5758,7 +5759,7 @@ extend CEmit {
                 continue;
             }
             {
-                if self.rty_y(b, b.locals.at(l).ty).kind == TypeKind::TYPE_ARRAY && !*direct_array.at(l) {
+                if self.rty_y(b, b.local(l as u32).ty).kind == TypeKind::TYPE_ARRAY && !*direct_array.at(l) {
                     continue;
                 }
             }
@@ -5783,13 +5784,10 @@ extend CEmit {
         if self.is_dead_store(b, s) || self.is_coalesced_store(b, s) || self.is_inlined_store(b, s) {
             return false;
         }
-        if s.kind == ir::ST_ASSIGN && b.rvalues.at(s.rvalue as usize).kind == ir::RV_SIMD {
+        if s.kind == ir::ST_ASSIGN && b.rvalue(s.rvalue).kind == ir::RV_SIMD {
             return true;
         }
-        if s.kind == ir::ST_ASSIGN && b.places.at(s.place as usize).ty != TYPE_NONE && self.erased(
-            b,
-            b.places.at(s.place as usize).ty,
-        ) {
+        if s.kind == ir::ST_ASSIGN && b.place(s.place).ty != TYPE_NONE && self.erased(b, b.place(s.place).ty) {
             return false;
         }
         return true;
@@ -5801,7 +5799,7 @@ extend CEmit {
     // condition `_r != 5` becomes `f(..) != 5`. The call still executes at the same point (nothing runs
     // between), and the continuation's sole predecessor is this call, so no path skips it.
     fn compute_call_fwd(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) {
-        let n = b.locals.len();
+        let n = b.locals_len();
         self.sx_call_fwd.clear();
         self.sx_cs_pool.clear();
         self.sx_cs_off.clear();
@@ -5820,54 +5818,54 @@ extend CEmit {
         for l in 0..n {
             bad.set(l, self.sx_uses[l] != self.sx_bare[l] + self.sx_deref[l]);
         }
-        for si in 0..b.statements.len() {
-            let s = *b.statements.at(si);
+        for si in 0..b.stmts_len() {
+            let s = b.stmt(si as u32);
             if s.kind == ir::ST_ASSIGN {
                 if !self.is_coalesced_store(b, &s) {
                     // Any other store defeats the single-def call dest.
-                    bad.set(b.places.at(s.place as usize).base as usize, true);
+                    bad.set(b.place(s.place).base as usize, true);
                 }
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let rv = b.rvalue(s.rvalue);
                 if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT || rv.kind == ir::RV_SLICE {
-                    bad.set(b.places.at(rv.a as usize).base as usize, true);
+                    bad.set(b.place(rv.a).base as usize, true);
                 }
                 if (rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_SLICE) && !b.place_has_deref(
                     rv.a,
                 ) {
-                    esc.set(b.places.at(rv.a as usize).base as usize, true);
-                } else if rv.kind == ir::RV_USE && rv.b != 0 && b.operands.at(rv.a as usize).kind != ir::OP_CONST {
-                    esc.set(b.places.at(b.operands.at(rv.a as usize).data as usize).base as usize, true);
+                    esc.set(b.place(rv.a).base as usize, true);
+                } else if rv.kind == ir::RV_USE && rv.b != 0 && b.operand(rv.a).kind != ir::OP_CONST {
+                    esc.set(b.place(b.operand(rv.a).data).base as usize, true);
                 } else if ir::has_op_range(&rv) && rv.kind != ir::RV_AGGREGATE && rv.kind != ir::RV_SIMD {
                     // A closure takes its by-reference captures, inline assembly its outputs.
                     for i in 0..rv.b {
-                        let op = *b.operands.at(b.oper_pool[(rv.a + i) as usize] as usize);
+                        let op = b.operand(b.oper_arg((rv.a + i) as usize));
                         if op.kind != ir::OP_CONST {
-                            esc.set(b.places.at(op.data as usize).base as usize, true);
+                            esc.set(b.place(op.data).base as usize, true);
                         }
                     }
                 }
             }
         }
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if t.kind == ir::TM_DROP {
-                esc.set(b.places.at(t.a as usize).base as usize, true);
+                esc.set(b.place(t.a).base as usize, true);
             } else if t.kind == ir::TM_CALL {
                 for i in 0..t.args_len {
-                    let op = *b.operands.at(b.oper_pool[(t.args_start + i) as usize] as usize);
+                    let op = b.operand(b.oper_arg((t.args_start + i) as usize));
                     if op.kind != ir::OP_CONST && !b.place_has_deref(op.data) {
-                        esc.set(b.places.at(op.data as usize).base as usize, true);
+                        esc.set(b.place(op.data).base as usize, true);
                     }
                 }
-                if t.callee.node == NODE_NONE && b.operands.at(t.a as usize).kind != ir::OP_CONST {
-                    esc.set(b.places.at(b.operands.at(t.a as usize).data as usize).base as usize, true);
+                if t.callee.node == NODE_NONE && b.operand(t.a).kind != ir::OP_CONST {
+                    esc.set(b.place(b.operand(t.a).data).base as usize, true);
                 }
             }
             if *self.sx_drop.at(bi) {
-                bad.set(b.places.at(t.a as usize).base as usize, true);
+                bad.set(b.place(t.a).base as usize, true);
             } else if t.kind == ir::TM_CALL {
                 for d in 0..t.dests_len {
-                    let dp = *b.places.at(b.dest_pool[(t.dests_start + d) as usize] as usize);
+                    let dp = b.place(b.dest_arg((t.dests_start + d) as usize));
                     if dp.proj_len == 0 {
                         ncall.set(dp.base as usize, *ncall.at(dp.base as usize) + 1);
                     } else {
@@ -5876,47 +5874,47 @@ extend CEmit {
                 }
             }
         }
-        for bi in 0..b.blocks.len() {
+        for bi in 0..b.blocks_len() {
             if !*cf.reach.at(bi) {
                 continue;
             }
-            let t = b.blocks.at(bi).term;
-            if t.kind != ir::TM_CALL || t.dests_len != 1 {
+            let t = b.block(bi as u32).term;
+            if t.kind != ir::TM_CALL || t.dests_len != 1 || t.proved == ir::CP_BOUNDS {
                 continue;
             }
-            let dp = *b.places.at(b.dest_pool[t.dests_start as usize] as usize);
+            let dp = b.place(b.dest_arg(t.dests_start as usize));
             let r = dp.base;
             let root = *self.sx_coal.at(r as usize);
             if dp.proj_len != 0 || r as usize < b.returns as usize {
                 continue;
             }
             let cont = cf.succ(b, bi as u32, 0);
-            let cblk = *b.blocks.at(cont as usize);
+            let cblk = b.block(cont);
             let assert_use = self.assert_call_use(b, &cblk, root);
             let uses = self.sx_bare[root as usize] + self.sx_deref[root as usize];
             if *ncall.at(r as usize) != 1 || *bad.at(r as usize) || *bad.at(root as usize) || uses != 1 && !(assert_use && uses == 2) {
                 continue;
             }
-            if self.erased(b, b.locals.at(root as usize).ty) {
+            if self.erased(b, b.local(root).ty) {
                 continue;
             }
             // A fixed-array result stores through a `_ret` carrier + memcpy, not a plain expression.
             {
-                if self.arr_n(b, b.locals.at(root as usize).ty) > 0 {
+                if self.arr_n(b, b.local(root).ty) > 0 {
                     continue;
                 }
             }
             // An aggregate result is taken by address in the equality/ordering/overload dispatch, and
             // C forbids the address of a call rvalue; fold it only into a whole-value copy or return.
-            let scalar = self.is_scalar(b, b.locals.at(root as usize).ty);
+            let scalar = self.is_scalar(b, b.local(root).ty);
             // The use must sit in the continuation with nothing emitted before it.
             let mut before = false;
             let mut used = false;
             for si in 0..cblk.stmt_len {
-                let s = *b.statements.at((cblk.stmt_start + si) as usize);
+                let s = b.stmt(cblk.stmt_start + si);
                 if s.kind == ir::ST_ASSIGN && self.rvalue_reads_call_use(b, s.rvalue, root) {
                     // A repeat spells its element at every element: the call keeps its temp and runs once.
-                    if b.rvalues.at(s.rvalue as usize).kind == ir::RV_REPEAT {
+                    if b.rvalue(s.rvalue).kind == ir::RV_REPEAT {
                         before = true;
                         break;
                     }
@@ -5930,12 +5928,7 @@ extend CEmit {
                         }
                         break;
                     }
-                    used = (scalar || b.rvalues.at(s.rvalue as usize).kind == ir::RV_USE) && self.fwd_keeps(
-                        b,
-                        &s,
-                        root,
-                        &esc,
-                    );
+                    used = (scalar || b.rvalue(s.rvalue).kind == ir::RV_USE) && self.fwd_keeps(b, &s, root, &esc);
                     // The sole read, but not a foldable position -> keep the temp.
                     before = !used;
                     break;
@@ -5978,10 +5971,10 @@ extend CEmit {
     ) {
         let mut done = self.bget();
         let mut chain = self.uget();
-        done.resize_default(b.blocks.len());
+        done.resize_default(b.blocks_len());
         for oi in 0..cf.order.len() {
             let head = *cf.order.at(oi);
-            if *done.at(head as usize) || b.blocks.at(head as usize).term.kind != ir::TM_CALL {
+            if *done.at(head as usize) || b.block(head).term.kind != ir::TM_CALL {
                 continue;
             }
             // The chain: call blocks, each the only content of its block after the first, ending in
@@ -5992,14 +5985,15 @@ extend CEmit {
                 done.set(c as usize, true);
                 chain.push(c);
                 let nx = cf.succ(b, c, 0);
-                if nx == cfl::NONE || *done.at(nx as usize) || b.blocks.at(nx as usize).term.kind != ir::TM_CALL || chain.len() >= b.blocks.len() {
+                if nx == cfl::NONE || *done.at(nx as usize) || b.block(nx).term.kind != ir::TM_CALL || chain.len() >= b.blocks_len() {
                     c = nx;
                     break;
                 }
-                let nb = *b.blocks.at(nx as usize);
+                let nb = b.block(nx);
                 let mut emits = false;
                 for si in 0..nb.stmt_len {
-                    emits = emits || self.stmt_emits(b, b.statements.at((nb.stmt_start + si) as usize));
+                    let st = b.stmt(nb.stmt_start + si);
+                    emits = emits || self.stmt_emits(b, &st);
                 }
                 if emits {
                     c = nx;
@@ -6010,10 +6004,11 @@ extend CEmit {
             if c == cfl::NONE {
                 continue;
             }
-            let ublk = *b.blocks.at(c as usize);
+            let ublk = b.block(c);
             let mut sx = ir::IR_NONE;
             for si in 0..ublk.stmt_len {
-                if self.stmt_emits(b, b.statements.at((ublk.stmt_start + si) as usize)) {
+                let st = b.stmt(ublk.stmt_start + si);
+                if self.stmt_emits(b, &st) {
                     sx = ublk.stmt_start + si;
                     break;
                 }
@@ -6021,14 +6016,14 @@ extend CEmit {
             if sx == ir::IR_NONE {
                 continue;
             }
-            let s = *b.statements.at(sx as usize);
-            if s.kind != ir::ST_ASSIGN || b.rvalues.at(s.rvalue as usize).kind != ir::RV_AGGREGATE {
+            let s = b.stmt(sx);
+            if s.kind != ir::ST_ASSIGN || b.rvalue(s.rvalue).kind != ir::RV_AGGREGATE {
                 continue;
             }
-            let rv = *b.rvalues.at(s.rvalue as usize);
-            let pl = *b.places.at(s.place as usize);
+            let rv = b.rvalue(s.rvalue);
+            let pl = b.place(s.place);
             let sroot = *self.sx_coal.at(pl.base as usize);
-            let elementwise = rv.c == ir::AGG_ARRAY && pl.proj_len == 0 && self.rty_y(b, b.locals.at(sroot as usize).ty).kind == TypeKind::TYPE_ARRAY && !*self.sx_fuse.at(
+            let elementwise = rv.c == ir::AGG_ARRAY && pl.proj_len == 0 && self.rty_y(b, b.local(sroot).ty).kind == TypeKind::TYPE_ARRAY && !*self.sx_fuse.at(
                 sroot as usize,
             );
             // Walk the chain from its end: each forwarded call fills an earlier element than the
@@ -6052,7 +6047,7 @@ extend CEmit {
                 // One call in an initializer: every other member must be a value it cannot change.
                 let mut kept = true;
                 for i in 0..rv.b {
-                    let opid = b.oper_pool[(rv.a + i) as usize];
+                    let opid = b.oper_arg((rv.a + i) as usize);
                     if i != next_elem && opid != ir::IR_NONE && !self.fwd_value_kept(b, opid, esc) {
                         kept = false;
                     }
@@ -6062,8 +6057,8 @@ extend CEmit {
                 }
             }
             for j in first..chain.len() {
-                let t = b.blocks.at(chain[j] as usize).term;
-                let r = b.places.at(b.dest_pool[t.dests_start as usize] as usize).base;
+                let t = b.block(chain[j]).term;
+                let r = b.place(b.dest_arg(t.dests_start as usize)).base;
                 self.sx_call_fwd.set(r as usize, true);
                 self.sx_call_fwd.set((*self.sx_coal.at(r as usize)) as usize, true);
             }
@@ -6083,11 +6078,11 @@ extend CEmit {
         bad: &Vector<bool>,
         ncall: &Vector<u32>,
     ) u32 {
-        let t = b.blocks.at(bi as usize).term;
-        if t.dests_len != 1 {
+        let t = b.block(bi).term;
+        if t.dests_len != 1 || t.proved == ir::CP_BOUNDS {
             return rv.b;
         }
-        let dp = *b.places.at(b.dest_pool[t.dests_start as usize] as usize);
+        let dp = b.place(b.dest_arg(t.dests_start as usize));
         let r = dp.base;
         let root = *self.sx_coal.at(r as usize);
         if dp.proj_len != 0 || r < b.returns || *self.sx_call_fwd.at(root as usize) || *ncall.at(r as usize) != 1 || *bad.at(
@@ -6095,11 +6090,11 @@ extend CEmit {
         ) || *bad.at(root as usize) || self.sx_bare[root as usize] != 1 || self.sx_deref[root as usize] != 0 {
             return rv.b;
         }
-        if self.erased(b, b.locals.at(root as usize).ty) || self.arr_n(b, b.locals.at(root as usize).ty) > 0 {
+        if self.erased(b, b.local(root).ty) || self.arr_n(b, b.local(root).ty) > 0 {
             return rv.b;
         }
         for i in 0..rv.b {
-            if self.op_is_bare_local(b, b.oper_pool[(rv.a + i) as usize], root) {
+            if self.op_is_bare_local(b, b.oper_arg((rv.a + i) as usize), root) {
                 return i;
             }
         }
@@ -6112,16 +6107,16 @@ extend CEmit {
     // pointer reaches (`esc`) read whole, are safe; so is a store's place whose address only such
     // locals give (one leading dereference, indexes by them).
     fn fwd_keeps(self: &Self, b: &ir::CoreBody, s: &ir::Statement, root: u32, esc: &Vector<bool>) bool {
-        let rv = *b.rvalues.at(s.rvalue as usize);
+        let rv = b.rvalue(s.rvalue);
         if rv.kind == ir::RV_BINARY {
             let other = pick(self.op_is_call_use(b, rv.a, root), rv.b, rv.a);
             if !self.fwd_value_kept(b, other, esc) {
                 return false;
             }
         }
-        let pl = *b.places.at(s.place as usize);
+        let pl = b.place(s.place);
         for i in 0..pl.proj_len {
-            let pj = *b.projections.at((pl.proj_start + i) as usize);
+            let pj = b.proj(pl.proj_start + i);
             if pj.kind == ir::PJ_DEREF && i != 0 || pj.kind == ir::PJ_INDEX_OP && !self.fwd_value_kept(b, pj.data, esc) {
                 return false;
             }
@@ -6139,11 +6134,11 @@ extend CEmit {
     // An operand a call cannot change: a constant, or a whole local `fwd_local_kept` admits that
     // spells as itself.
     fn fwd_value_kept(self: &Self, b: &ir::CoreBody, opid: u32, esc: &Vector<bool>) bool {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
             return true;
         }
-        let pl = *b.places.at(op.data as usize);
+        let pl = b.place(op.data);
         return pl.proj_len == 0 && *self.sx_inline.at(pl.base as usize) == ir::IR_NONE && !*self.sx_call_fwd.at(
             pl.base as usize,
         ) && self.fwd_local_kept(b, pl.base, esc);
@@ -6153,7 +6148,7 @@ extend CEmit {
     // (a constant's value is fixed), no array argument (a pointer in C) and no closure capture
     // (environment storage).
     fn fwd_local_kept(self: &Self, b: &ir::CoreBody, l: u32, esc: &Vector<bool>) bool {
-        let d = b.locals.at(l as usize);
+        let d = b.local(l);
         if d.storage == ir::LS_STATIC_REF {
             if d.item.node == NODE_NONE || Ast::in_body(d.item.node) {
                 return false;
@@ -6174,7 +6169,7 @@ extend CEmit {
         }
         let mut diag: u32 = 0;
         for i in 0..2 {
-            if self.op_is_call_use(b, b.oper_pool[(t.args_start + i as u32) as usize], l) {
+            if self.op_is_call_use(b, b.oper_arg((t.args_start + i as u32) as usize), l) {
                 diag += 1;
             }
         }
@@ -6182,7 +6177,7 @@ extend CEmit {
             return false;
         }
         for i in 0..blk.stmt_len {
-            let s = *b.statements.at((blk.stmt_start + i) as usize);
+            let s = b.stmt(blk.stmt_start + i);
             if s.kind == ir::ST_ASSIGN && self.rvalue_reads_call_use(b, s.rvalue, l) {
                 return self.is_inlined_store(b, &s);
             }
@@ -6265,7 +6260,7 @@ extend CEmit {
             o.push_str("  int32_t __sc_spc = 2048;\n");
         }
         // Every non-argument local declares up front, explicitly typed; unit locals carry no C.
-        for l in 0..b.locals.len() {
+        for l in 0..b.locals_len() {
             if self.ml_lf.len() != 0 && self.ml_lf[l].state != LF_NONE && self.ml_alias[l] == ir::IR_NONE {
                 // A lane-mask local's temps (`lf_scan`), whatever its own value's spelling.
                 let f = self.ml_lf[l];
@@ -6277,7 +6272,7 @@ extend CEmit {
                     o.push_str(";\n");
                 }
             }
-            let st = b.locals.at(l).storage;
+            let st = b.local(l as u32).storage;
             if st == ir::LS_ARG {
                 continue;
             }
@@ -6303,7 +6298,7 @@ extend CEmit {
                     continue;
                 }
             } else {
-                let ml = if self.simd_on && b.locals.at(l).ty != TYPE_NONE && self.rty_y(b, b.locals.at(l).ty).kind == TypeKind::TYPE_MASK {
+                let ml = if self.simd_on && b.local(l as u32).ty != TYPE_NONE && self.rty_y(b, b.local(l as u32).ty).kind == TypeKind::TYPE_MASK {
                     self.lane_only(b, l as u32);
                     self.ml_root(l as u32)
                 } else {
@@ -6327,7 +6322,7 @@ extend CEmit {
                 // Return-slot forwarding made `_0` dead; drop its declaration.
                 continue;
             }
-            if b.locals.at(l).ty == TYPE_NONE {
+            if b.local(l as u32).ty == TYPE_NONE {
                 // Untyped temps recover their type from whatever writes them (rvalue target or a
                 // call destination); scalars fall back to int64_t.
                 if self.pack_void(b, l as u32) {
@@ -6372,18 +6367,18 @@ extend CEmit {
             let mut slot: u64 = 0;
             let mut md: u8 = 2;
             if self.mg.subs.len() != 0 {
-                md = self.decl_class(b, b.locals.at(l).ty);
+                md = self.decl_class(b, b.local(l as u32).ty);
             } else {
-                let dk = skey_mix(self.mg.mark_ctx as u64, b.module as u64 << 32 | b.locals.at(l).ty as u64);
+                let dk = skey_mix(self.mg.mark_ctx as u64, b.module as u64 << 32 | b.local(l as u32).ty as u64);
                 slot = (switch self.decl_memo.get(&dk) {
                     Some(v) => *v,
                     None => {
                         let mut t0 = String::new();
-                        let mut md0 = self.decl_class(b, b.locals.at(l).ty);
+                        let mut md0 = self.decl_class(b, b.local(l as u32).ty);
                         let mut tx = String::new();
-                        if md0 == 2 && self.ty_c(b.module, b.locals.at(l).ty, "", &mut t0) && self.ty_c(
+                        if md0 == 2 && self.ty_c(b.module, b.local(l as u32).ty, "", &mut t0) && self.ty_c(
                             b.module,
-                            b.locals.at(l).ty,
+                            b.local(l as u32).ty,
                             "x",
                             &mut tx,
                         ) {
@@ -6436,7 +6431,7 @@ extend CEmit {
                 o.push_str(";\n");
             } else {
                 let mut ts = self.sget();
-                ok = self.ty_c(b.module, b.locals.at(l).ty, &nm, &mut ts);
+                ok = self.ty_c(b.module, b.local(l as u32).ty, &nm, &mut ts);
                 if ok {
                     o.push_str("  ");
                     o.push_string(&ts);
@@ -6463,7 +6458,7 @@ extend CEmit {
             // The long string constants the statements spell, declared ahead of them.
             o.insert_str(lit_at, &self.lit_decls);
         }
-        if b.returns == 1 && self.erased(b, b.locals.at(0).ty) && o.as_str().ends_with("  return;\n") {
+        if b.returns == 1 && self.erased(b, b.local(0).ty) && o.as_str().ends_with("  return;\n") {
             o.truncate(o.len() - 10);
         }
         o.push_str("}\n");
@@ -6481,10 +6476,10 @@ extend CEmit {
         let mut chain_default = self.uget();
         let mut chain_target = self.uget();
         let mut chain_kind = self.uget();
-        need.resize_default(b.blocks.len());
-        skip.resize_default(b.blocks.len());
-        chain_kind.resize_default(b.blocks.len());
-        for _i in 0..b.blocks.len() {
+        need.resize_default(b.blocks_len());
+        skip.resize_default(b.blocks_len());
+        chain_kind.resize_default(b.blocks_len());
+        for _i in 0..b.blocks_len() {
             chain_default.push(cfl::NONE);
             chain_target.push(cfl::NONE);
         }
@@ -6495,7 +6490,7 @@ extend CEmit {
             if *skip.at(x as usize) {
                 continue;
             }
-            let t = b.blocks.at(x as usize).term;
+            let t = b.block(x).term;
             if t.kind != ir::TM_SWITCH || t.sw_len != 1 {
                 continue;
             }
@@ -6503,7 +6498,7 @@ extend CEmit {
             let mut cur = x;
             let mut d = cf.succ(b, cur, 1);
             while *cf.preds.at(d as usize) == 1 && self.block_output_empty(b, d) {
-                let dt = b.blocks.at(d as usize).term;
+                let dt = b.block(d).term;
                 if dt.kind != ir::TM_SWITCH || dt.sw_len != 1 || cf.succ(b, d, 0) != target {
                     break;
                 }
@@ -6523,7 +6518,7 @@ extend CEmit {
             if *skip.at(x as usize) {
                 continue;
             }
-            let t = b.blocks.at(x as usize).term;
+            let t = b.block(x).term;
             if t.kind != ir::TM_SWITCH || t.sw_len != 1 {
                 continue;
             }
@@ -6531,7 +6526,7 @@ extend CEmit {
             if *cf.preds.at(mid as usize) != 1 || !self.block_output_empty(b, mid) {
                 continue;
             }
-            let mt = b.blocks.at(mid as usize).term;
+            let mt = b.block(mid).term;
             let fail = cf.succ(b, x, 1);
             if mt.kind == ir::TM_SWITCH && mt.sw_len == 1 && cf.succ(b, mid, 1) == fail {
                 skip.set(mid as usize, true);
@@ -6554,7 +6549,7 @@ extend CEmit {
             } else {
                 cfl::NONE
             };
-            let t = b.blocks.at(x as usize).term;
+            let t = b.block(x).term;
             if t.kind == ir::TM_SWITCH {
                 let mut cs = cfl::NONE;
                 if self.const_switch_succ(b, cf, x, &mut cs) {
@@ -6606,7 +6601,7 @@ extend CEmit {
                 o.push_u64(x);
                 o.push_str(": ;\n");
             }
-            let blk = *b.blocks.at(x as usize);
+            let blk = b.block(x);
             if !self.emit_block_content(o, b, x) {
                 ok = false;
                 break;
@@ -6664,9 +6659,10 @@ extend CEmit {
     // inlined, or unit). Such a loop header is pure condition evaluation, so it reconstructs as a
     // native `while (cond)` instead of `while (1) { if (cond) .. else break; }`.
     fn block_output_empty(self: &mut Self, b: &ir::CoreBody, x: u32) bool {
-        let blk = *b.blocks.at(x as usize);
+        let blk = b.block(x);
         for i in 0..blk.stmt_len {
-            if self.stmt_emits(b, b.statements.at((blk.stmt_start + i) as usize)) {
+            let st = b.stmt(blk.stmt_start + i);
+            if self.stmt_emits(b, &st) {
                 return false;
             }
         }
@@ -6691,7 +6687,7 @@ extend CEmit {
         let mut d = self.sget();
         let mut n: u32 = 0;
         loop {
-            let t = b.blocks.at(cur as usize).term;
+            let t = b.block(cur).term;
             d.clear();
             if !self.emit_operand(b, t.a, &mut d) {
                 self.sput(d);
@@ -6701,7 +6697,7 @@ extend CEmit {
                 o.push_str(mbe::if_s(and, " && ", " || "));
             }
             n += 1;
-            self.push_case_test(o, false, self.is_bool(b, b.operands.at(t.a as usize).ty), &d, self.case_val(b, &t, 0));
+            self.push_case_test(o, false, self.is_bool(b, b.operand(t.a).ty), &d, self.case_val(b, &t, 0));
             if and {
                 if n == 2 {
                     break;
@@ -6737,13 +6733,13 @@ extend CEmit {
     // bb_target;` lines. The otherwise edge is the switch's `default` (an enum discriminant needs one
     // for -Wswitch), else a `goto` after the tests; neither when it is `next`.
     fn emit_switch_gotos(self: &mut Self, o: &mut String, b: &ir::CoreBody, cf: &cfl::CFlow, x: u32, next: u32) bool {
-        let t = b.blocks.at(x as usize).term;
+        let t = b.block(x).term;
         let mut d = self.sget();
         if !self.emit_operand(b, t.a, &mut d) {
             self.sput(d);
             return false;
         }
-        let isb = self.is_bool(b, b.operands.at(t.a as usize).ty);
+        let isb = self.is_bool(b, b.operand(t.a).ty);
         let ot = cf.succ(b, x, t.sw_len);
         if t.sw_len >= 2 && !isb {
             o.push_str("  switch (");
@@ -6796,7 +6792,7 @@ extend CEmit {
     // value by value as ISO C has no case range, SWITCH_LINE_CASES labels to a line. False when case
     // `k` starts no labels.
     fn case_labels(self: &mut Self, o: &mut String, dry: bool, b: &ir::CoreBody, cf: &cfl::CFlow, x: u32, k: u32) bool {
-        let t = b.blocks.at(x as usize).term;
+        let t = b.block(x).term;
         let target = cf.succ(b, x, k);
         if target == cf.succ(b, x, t.sw_len) {
             return false;
@@ -6832,12 +6828,12 @@ extend CEmit {
         if blk.term.kind != ir::TM_RETURN || blk.term.args_len == ir::RET_CANCEL || b.returns != 1 || self.arr_ret {
             return ir::IR_NONE;
         }
-        if self.erased(b, b.locals.at(0).ty) {
+        if self.erased(b, b.local(0).ty) {
             return ir::IR_NONE;
         }
         let mut i = blk.stmt_len;
         while i > 0 {
-            let k = b.statements.at((blk.stmt_start + i - 1) as usize).kind;
+            let k = b.stmt(blk.stmt_start + i - 1).kind;
             if k == ir::ST_STORAGE_LIVE || k == ir::ST_STORAGE_DEAD {
                 i -= 1;
                 continue;
@@ -6848,15 +6844,15 @@ extend CEmit {
             return ir::IR_NONE;
         }
         let idx = i - 1;
-        let s = *b.statements.at((blk.stmt_start + idx) as usize);
+        let s = b.stmt(blk.stmt_start + idx);
         if s.kind != ir::ST_ASSIGN {
             return ir::IR_NONE;
         }
-        let pl = *b.places.at(s.place as usize);
+        let pl = b.place(s.place);
         if pl.base != 0 || pl.proj_len != 0 {
             return ir::IR_NONE;
         }
-        let rv = *b.rvalues.at(s.rvalue as usize);
+        let rv = b.rvalue(s.rvalue);
         if rv.kind == ir::RV_INTRINSIC || rv.kind == ir::RV_REPEAT || rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_ARRAY || !self.fusable_init_rvalue(
             b,
             &rv,
@@ -6864,9 +6860,9 @@ extend CEmit {
             return ir::IR_NONE;
         }
         if rv.kind == ir::RV_USE {
-            let op = *b.operands.at(rv.a as usize);
+            let op = b.operand(rv.a);
             if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
-                if b.places.at(op.data as usize).base == 0 {
+                if b.place(op.data).base == 0 {
                     // The slot reads itself; leave the copy in place.
                     return ir::IR_NONE;
                 }
@@ -6883,42 +6879,42 @@ extend CEmit {
     fn mark_reached_writes(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) bool {
         let mut dead = false;
         let mut held: usize = 0;
-        for bi in 0..b.blocks.len() {
-            dead = dead || !cf.reach[bi] && b.blocks.at(bi).stmt_len != 0;
-            held += b.blocks.at(bi).stmt_len as usize;
+        for bi in 0..b.blocks_len() {
+            dead = dead || !cf.reach[bi] && b.block(bi as u32).stmt_len != 0;
+            held += b.block(bi as u32).stmt_len as usize;
         }
-        if !dead && held >= b.statements.len() {
+        if !dead && held >= b.stmts_len() {
             return false;
         }
         self.sx_rw.clear();
-        self.sx_rw.resize_default(b.locals.len());
-        for bi in 0..b.blocks.len() {
+        self.sx_rw.resize_default(b.locals_len());
+        for bi in 0..b.blocks_len() {
             if !cf.reach[bi] {
                 continue;
             }
-            let blk = *b.blocks.at(bi);
+            let blk = b.block(bi as u32);
             for si in 0..blk.stmt_len {
-                let s = *b.statements.at((blk.stmt_start + si) as usize);
+                let s = b.stmt(blk.stmt_start + si);
                 if s.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let rv = b.rvalue(s.rvalue);
                 if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_ASM {
                     return false;
                 }
-                self.sx_rw.set(self.sx_coal[b.places.at(s.place as usize).base as usize] as usize, true);
+                self.sx_rw.set(self.sx_coal[b.place(s.place).base as usize] as usize, true);
                 if rv.kind == ir::RV_SLICE {
-                    self.sx_rw.set(self.sx_coal[b.places.at(rv.a as usize).base as usize] as usize, true);
+                    self.sx_rw.set(self.sx_coal[b.place(rv.a).base as usize] as usize, true);
                 }
             }
             let t = blk.term;
             if t.kind == ir::TM_DROP {
-                self.sx_rw.set(self.sx_coal[b.places.at(t.a as usize).base as usize] as usize, true);
+                self.sx_rw.set(self.sx_coal[b.place(t.a).base as usize] as usize, true);
             }
             for d in 0..pick(t.kind == ir::TM_CALL, t.dests_len, 0) {
-                let dp = b.dest_pool[(t.dests_start + d) as usize];
+                let dp = b.dest_arg((t.dests_start + d) as usize);
                 if dp != ir::IR_NONE {
-                    self.sx_rw.set(self.sx_coal[b.places.at(dp as usize).base as usize] as usize, true);
+                    self.sx_rw.set(self.sx_coal[b.place(dp).base as usize] as usize, true);
                 }
             }
         }
@@ -6930,23 +6926,23 @@ extend CEmit {
     // (it would otherwise trip -Werror=unused-variable). Conservative: any read, any non-forwarded
     // write, or any `return _0` keeps it live.
     fn ret_slot_live(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) bool {
-        if b.returns != 1 || self.arr_ret || self.erased(b, b.locals.at(0).ty) {
+        if b.returns != 1 || self.arr_ret || self.erased(b, b.local(0).ty) {
             return true;
         }
-        for o in 0..b.operands.len() {
-            let op = *b.operands.at(o);
+        for o in 0..b.operands_len() {
+            let op = b.operand(o as u32);
             if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
-                if b.places.at(op.data as usize).base == 0 {
+                if b.place(op.data).base == 0 {
                     return true;
                 }
             }
         }
-        for bi in 0..b.blocks.len() {
+        for bi in 0..b.blocks_len() {
             if !*cf.reach.at(bi) {
                 // Unreachable blocks (the fall-off return sentinel) never emit.
                 continue;
             }
-            let blk = *b.blocks.at(bi);
+            let blk = b.block(bi as u32);
             let skip = self.ret_fwd_idx(b, &blk);
             if blk.term.kind == ir::TM_RETURN && blk.term.args_len != ir::RET_CANCEL && skip == ir::IR_NONE {
                 // A cancellation return spells a zero literal, never the slot.
@@ -6956,8 +6952,8 @@ extend CEmit {
                 if si == skip {
                     continue;
                 }
-                let s = *b.statements.at((blk.stmt_start + si) as usize);
-                if s.kind == ir::ST_ASSIGN && b.places.at(s.place as usize).base == 0 {
+                let s = b.stmt(blk.stmt_start + si);
+                if s.kind == ir::ST_ASSIGN && b.place(s.place).base == 0 {
                     return true;
                 }
             }
@@ -6968,23 +6964,23 @@ extend CEmit {
     // Emit a block's statements and terminator effect, applying return-slot forwarding. Shared by the
     // structured driver and the goto layout so both spell the same body.
     fn emit_block_content(self: &mut Self, o: &mut String, b: &ir::CoreBody, bi: u32) bool {
-        let blk = b.blocks.at(bi as usize);
-        let skip = self.ret_fwd_idx(b, blk);
+        let blk = b.block(bi);
+        let skip = self.ret_fwd_idx(b, &blk);
         for si in 0..blk.stmt_len {
             if si == skip {
                 continue;
             }
-            let s = *b.statements.at((blk.stmt_start + si) as usize);
+            let s = b.stmt(blk.stmt_start + si);
             if !self.emit_stmt(o, b, &s) {
                 return false;
             }
         }
         if skip != ir::IR_NONE {
-            let k = ast::pick(b.returns == 1, self.c128_of(b, b.locals.at(0).ty), 0);
+            let k = ast::pick(b.returns == 1, self.c128_of(b, b.local(0).ty), 0);
             o.push_str(
                 mbe::if_s(k == 0, "  return ", mbe::if_s(k == 1, "  return SC_C128_IN_S(", "  return SC_C128_IN_U(")),
             );
-            if !self.emit_rvalue(b, b.statements.at((blk.stmt_start + skip) as usize).rvalue, o) {
+            if !self.emit_rvalue(b, b.stmt(blk.stmt_start + skip).rvalue, o) {
                 return false;
             }
             o.push_str(mbe::if_s(k == 0, ";\n", ");\n"));
@@ -7006,8 +7002,8 @@ extend CEmit {
     fn plan_structured(self: &mut Self, o: &mut String, b: &ir::CoreBody, cf: &cfl::CFlow) bool {
         self.sx_emitted.clear();
         self.sx_lbl.clear();
-        self.sx_emitted.resize_default(b.blocks.len());
-        self.sx_lbl.resize_default(b.blocks.len());
+        self.sx_emitted.resize_default(b.blocks_len());
+        self.sx_lbl.resize_default(b.blocks_len());
         self.sx_goto = false;
         let err = self.err;
         if !self.emit_region(o, b, cf, cf.entry, cfl::NONE, cfl::NONE, cfl::NONE, true) {
@@ -7017,7 +7013,7 @@ extend CEmit {
         if self.sx_goto {
             return false;
         }
-        for i in 0..b.blocks.len() {
+        for i in 0..b.blocks_len() {
             if *self.sx_lbl.at(i) && !*self.sx_emitted.at(i) {
                 return false;
             }
@@ -7027,7 +7023,7 @@ extend CEmit {
 
     // The structured pass proper; runs only after plan_structured returned true (no goto needed).
     fn emit_structured(self: &mut Self, o: &mut String, b: &ir::CoreBody, cf: &cfl::CFlow) bool {
-        for i in 0..b.blocks.len() {
+        for i in 0..b.blocks_len() {
             self.sx_emitted.set(i, false);
         }
         return self.emit_region(o, b, cf, cf.entry, cfl::NONE, cfl::NONE, cfl::NONE, false);
@@ -7098,8 +7094,8 @@ extend CEmit {
     // The value of case `k` of switch terminator `t`: the pool's 32 bits, sign-extended for a signed
     // discriminant (an enum with a negative tag, a negative integer pattern).
     fn case_val(self: &Self, b: &ir::CoreBody, t: &ir::Terminator, k: u32) i64 {
-        let v = (b.switch_pool[(t.sw_start + k) as usize] >> 32) as i64;
-        let ty = b.operands.at(t.a as usize).ty;
+        let v = (b.switch_pair((t.sw_start + k) as usize) >> 32) as i64;
+        let ty = b.operand(t.a).ty;
         if v < 2147483648 || ty == TYPE_NONE {
             return v;
         }
@@ -7236,7 +7232,7 @@ extend CEmit {
                 self.wu(o, dry, node);
                 self.w(o, dry, ": ;\n");
             }
-            let blk = *b.blocks.at(node as usize);
+            let blk = b.block(node);
             if !dry {
                 if !self.emit_block_content(o, b, node) {
                     return false;
@@ -7313,11 +7309,11 @@ extend CEmit {
         tail: &mut u32,
     ) bool {
         let arm_stop = pick(f != cfl::NONE, f, rstop);
-        let t = b.blocks.at(x as usize).term;
+        let t = b.block(x).term;
         if !dry && !self.emit_operand(b, t.a, d) {
             return false;
         }
-        let isb = self.is_bool(b, b.operands.at(t.a as usize).ty);
+        let isb = self.is_bool(b, b.operand(t.a).ty);
         if t.sw_len >= 2 && !isb {
             // An arm that leaves the enclosing loop jumps past the switch (`sx_sw_brk`).
             let brk0 = self.sx_sw_brk;
@@ -7415,13 +7411,13 @@ extend CEmit {
             // The link as a flat `else if`: the decisions its own region would make (block emitted,
             // test, true arm, the join counted as a fall-through) without one more level.
             self.sx_emitted.set(ot as usize, true);
-            let lt = b.blocks.at(ot as usize).term;
+            let lt = b.block(ot).term;
             d.clear();
             if !dry && !self.emit_operand(b, lt.a, d) {
                 return false;
             }
             self.w(o, dry, " else if (");
-            let lb = self.is_bool(b, b.operands.at(lt.a as usize).ty);
+            let lb = self.is_bool(b, b.operand(lt.a).ty);
             self.push_case_test(o, dry, lb, d, self.case_val(b, &lt, 0));
             self.w(o, dry, ") {\n");
             if !self.emit_region(o, b, cf, cf.succ(b, ot, 0), arm_stop, brk, cont, dry) {
@@ -7452,7 +7448,7 @@ extend CEmit {
         dry: bool,
         d: &String,
     ) bool {
-        let t = b.blocks.at(x as usize).term;
+        let t = b.block(x).term;
         let ot = cf.succ(b, x, t.sw_len);
         self.w(o, dry, "  switch (");
         self.ws(o, dry, d);
@@ -7491,7 +7487,7 @@ extend CEmit {
     // the planning pass sees too, so both passes decide alike, and a long `else if` chain renders
     // flat instead of one nested region per arm.
     fn else_if_link(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow, ot: u32, stop: u32, brk: u32, cont: u32) bool {
-        let t = b.blocks.at(ot as usize).term;
+        let t = b.block(ot).term;
         if t.kind != ir::TM_SWITCH || t.sw_len != 1 || *cf.preds.at(ot as usize) != 1 || ot == brk || ot == cont {
             return false;
         }
@@ -7540,16 +7536,16 @@ extend CEmit {
         rvalue: &mut u32,
         step: &mut String,
     ) bool {
-        let t = b.blocks.at(h as usize).term;
-        let cop = *b.operands.at(t.a as usize);
+        let t = b.block(h).term;
+        let cop = b.operand(t.a);
         if cop.kind != ir::OP_COPY && cop.kind != ir::OP_MOVE {
             return false;
         }
-        let cp = *b.places.at(cop.data as usize);
+        let cp = b.place(cop.data);
         if cp.proj_len != 0 || *self.sx_inline.at(cp.base as usize) == ir::IR_NONE {
             return false;
         }
-        let crv = *b.rvalues.at((*self.sx_inline.at(cp.base as usize)) as usize);
+        let crv = b.rvalue(*self.sx_inline.at(cp.base as usize));
         if crv.kind != ir::RV_BINARY {
             return false;
         }
@@ -7557,17 +7553,17 @@ extend CEmit {
         if ct != tt::TokenType::LessThan && ct != tt::TokenType::LessThanEqual && ct != tt::TokenType::GreaterThan && ct != tt::TokenType::GreaterThanEqual {
             return false;
         }
-        let lo = *b.operands.at(crv.a as usize);
+        let lo = b.operand(crv.a);
         if lo.kind != ir::OP_COPY && lo.kind != ir::OP_MOVE {
             return false;
         }
-        let lp = *b.places.at(lo.data as usize);
+        let lp = b.place(lo.data);
         if lp.proj_len != 0 {
             return false;
         }
         let index = lp.base;
         // A static's place spells its item symbol, which `lspell` cannot: its step stays in the body.
-        if b.locals.at(index as usize).storage == ir::LS_STATIC_REF {
+        if b.local(index).storage == ir::LS_STATIC_REF {
             return false;
         }
         let mut found = false;
@@ -7576,22 +7572,22 @@ extend CEmit {
             if bi == h {
                 continue;
             }
-            let bb = *b.blocks.at(bi as usize);
+            let bb = b.block(bi);
             if bb.term.kind != ir::TM_GOTO {
                 continue;
             }
             let mut si = bb.stmt_len;
             while si > 0 {
                 si -= 1;
-                let s = *b.statements.at((bb.stmt_start + si) as usize);
+                let s = b.stmt(bb.stmt_start + si);
                 if s.kind == ir::ST_STORAGE_LIVE || s.kind == ir::ST_STORAGE_DEAD {
                     continue;
                 }
                 if s.kind != ir::ST_ASSIGN {
                     break;
                 }
-                let dp = *b.places.at(s.place as usize);
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let dp = b.place(s.place);
+                let rv = b.rvalue(s.rvalue);
                 if dp.proj_len != 0 || dp.base != index || rv.kind != ir::RV_BINARY || !self.op_is_bare_local(
                     b,
                     rv.a,
@@ -7603,16 +7599,16 @@ extend CEmit {
                 if ot != tt::TokenType::Plus && ot != tt::TokenType::Minus {
                     break;
                 }
-                let ro = *b.operands.at(rv.b as usize);
+                let ro = b.operand(rv.b);
                 if ro.kind != ir::OP_CONST {
                     break;
                 }
-                let c = *b.constants.at(ro.data as usize);
+                let c = b.constant(ro.data);
                 if c.kind != ir::CK_INT || c.val != 1 {
                     break;
                 }
                 // An integer step overflow traps: `++`/`--` only where the header test bounds it.
-                let ib = self.int_builtin(b, b.locals.at(index as usize).ty);
+                let ib = self.int_builtin(b, b.local(index).ty);
                 if (int_signed(ib) || bt_is_unsigned(ib)) && !self.step_bounded(b, cf, h, &crv, ot, bb.stmt_start + si) {
                     break;
                 }
@@ -7647,8 +7643,8 @@ extend CEmit {
         if !(ct == tt::TokenType::LessThan && ot == tt::TokenType::Plus || ct == tt::TokenType::GreaterThan && ot == tt::TokenType::Minus) {
             return false;
         }
-        let index = b.places.at(b.operands.at(crv.a as usize).data as usize).base as usize;
-        if self.int_builtin(b, b.operands.at(crv.b as usize).ty) != self.int_builtin(b, b.locals.at(index).ty) {
+        let index = b.place(b.operand(crv.a).data).base as usize;
+        if self.int_builtin(b, b.operand(crv.b).ty) != self.int_builtin(b, b.local(index as u32).ty) {
             return false;
         }
         if self.sx_addr[index] {
@@ -7689,7 +7685,7 @@ extend CEmit {
 
     // Move an immediately preceding fused zero-initializer into a counted `for` header.
     fn take_loop_init(self: &mut Self, o: &mut String, b: &ir::CoreBody, index: u32, init: &mut String) bool {
-        let local = *b.locals.at(index as usize);
+        let local = b.local(index);
         if local.dkind == ir::LK_LET {
             return false;
         }
@@ -7699,18 +7695,16 @@ extend CEmit {
         let mut rid = ir::IR_NONE;
         self.wx_build(b);
         for k in self.wx_woff[index as usize]..self.wx_woff[index as usize + 1] {
-            let s = *b.statements.at(self.wx_wst[k as usize] as usize);
-            if b.places.at(s.place as usize).proj_len != 0 {
+            let s = b.stmt(self.wx_wst[k as usize]);
+            if b.place(s.place).proj_len != 0 {
                 continue;
             }
-            let rv = *b.rvalues.at(s.rvalue as usize);
+            let rv = b.rvalue(s.rvalue);
             if rv.kind != ir::RV_USE {
                 continue;
             }
-            let op = *b.operands.at(rv.a as usize);
-            if op.kind != ir::OP_CONST || b.constants.at(op.data as usize).kind != ir::CK_INT || b.constants.at(
-                op.data as usize,
-            ).val != 0 || rid != ir::IR_NONE {
+            let op = b.operand(rv.a);
+            if op.kind != ir::OP_CONST || b.constant(op.data).kind != ir::CK_INT || b.constant(op.data).val != 0 || rid != ir::IR_NONE {
                 return false;
             }
             rid = s.rvalue;
@@ -7744,7 +7738,7 @@ extend CEmit {
     }
 
     fn do_loop_latch(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow, h: u32, out: &mut u32) bool {
-        if b.blocks.at(h as usize).term.kind != ir::TM_GOTO {
+        if b.block(h).term.kind != ir::TM_GOTO {
             return false;
         }
         let lf = *cf.loop_follow.at(h as usize);
@@ -7753,11 +7747,11 @@ extend CEmit {
             if !*cf.reach.at(p as usize) || *cf.loop_of.at(p as usize) != h {
                 continue;
             }
-            let t = b.blocks.at(p as usize).term;
+            let t = b.block(p).term;
             if t.kind != ir::TM_SWITCH || t.sw_len != 1 || !self.block_output_empty(b, p) {
                 continue;
             }
-            let raw_case = (b.switch_pool[t.sw_start as usize] & 0xFFFFFFFFu64) as u32;
+            let raw_case = (b.switch_pair(t.sw_start as usize) & 0xFFFFFFFFu64) as u32;
             let case_t = *cf.thread.at(raw_case as usize);
             let other = *cf.thread.at(t.t0 as usize);
             if !(case_t == h && other == lf || case_t == lf && other == h) {
@@ -7784,7 +7778,7 @@ extend CEmit {
             self.w(o, dry, ": ;\n");
         }
         let lf = *cf.loop_follow.at(h as usize);
-        let blk = *b.blocks.at(h as usize);
+        let blk = b.block(h);
         let t = blk.term;
         let mut latch = cfl::NONE;
         if self.do_loop_latch(b, cf, h, &mut latch) {
@@ -7796,16 +7790,16 @@ extend CEmit {
             if !self.emit_region(o, b, cf, cf.succ(b, h, 0), latch, lf, latch, dry) {
                 return false;
             }
-            let lt = b.blocks.at(latch as usize).term;
+            let lt = b.block(latch).term;
             let mut d = self.sget();
             if !dry && !self.emit_operand(b, lt.a, &mut d) {
                 self.sput(d);
                 return false;
             }
             self.w(o, dry, "  } while (");
-            let raw_case = (b.switch_pool[lt.sw_start as usize] & 0xFFFFFFFFu64) as u32;
+            let raw_case = (b.switch_pair(lt.sw_start as usize) & 0xFFFFFFFFu64) as u32;
             let case_t = *cf.thread.at(raw_case as usize);
-            let isb = self.is_bool(b, b.operands.at(lt.a as usize).ty);
+            let isb = self.is_bool(b, b.operand(lt.a).ty);
             let mut ok = true;
             if case_t == h {
                 self.push_case_test(o, dry, isb, &d, self.case_val(b, &lt, 0));
@@ -7831,7 +7825,7 @@ extend CEmit {
                     self.sput(d);
                     return false;
                 }
-                let isb = self.is_bool(b, b.operands.at(t.a as usize).ty);
+                let isb = self.is_bool(b, b.operand(t.a).ty);
                 let mut loop_index = ir::IR_NONE;
                 let mut skip_place = ir::IR_NONE;
                 let mut skip_rvalue = ir::IR_NONE;
@@ -7892,7 +7886,7 @@ extend CEmit {
                 self.sput(d);
                 return false;
             }
-            let isb = self.is_bool(b, b.operands.at(t.a as usize).ty);
+            let isb = self.is_bool(b, b.operand(t.a).ty);
             self.w(o, dry, "  if (");
             self.push_case_test(o, dry, isb, &d, self.case_val(b, &t, 0));
             self.sput(d);
@@ -7979,15 +7973,15 @@ extend CEmit {
     // borrows mutably or receives a call result into a capture the env holds by value, or a part of
     // one reached through no dereference. A capture held by pointer (`cap_mut`) is written behind it.
     fn env_written(self: &mut Self, b: &ir::CoreBody, ncaps: u32) bool {
-        for si in 0..b.statements.len() {
-            let st = *b.statements.at(si);
+        for si in 0..b.stmts_len() {
+            let st = b.stmt(si as u32);
             if st.kind != ir::ST_ASSIGN || st.place == ir::IR_NONE {
                 continue;
             }
             if self.env_place(b, st.place, ncaps) {
                 return true;
             }
-            let rv = *b.rvalues.at(st.rvalue as usize);
+            let rv = b.rvalue(st.rvalue);
             let mut wp = ir::IR_NONE;
             if (rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR) && rv.b == 1 || rv.kind == ir::RV_SLICE && self.is_view_mut(
                 b,
@@ -7995,7 +7989,7 @@ extend CEmit {
             ) {
                 wp = rv.a;
             } else if rv.kind == ir::RV_USE && rv.b == 2 {
-                let op = *b.operands.at(rv.a as usize);
+                let op = b.operand(rv.a);
                 if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
                     wp = op.data;
                 }
@@ -8004,20 +7998,20 @@ extend CEmit {
                 return true;
             }
         }
-        for bi in 0..b.blocks.len() {
-            let tm = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let tm = b.block(bi as u32).term;
             if tm.kind != ir::TM_CALL {
                 continue;
             }
             for d in 0..tm.dests_len {
-                let dp = b.dest_pool[(tm.dests_start + d) as usize];
+                let dp = b.dest_arg((tm.dests_start + d) as usize);
                 if dp != ir::IR_NONE && self.env_place(b, dp, ncaps) {
                     return true;
                 }
             }
             // A place argument of a `&mut` parameter is borrowed at the call (an autoref receiver).
             for j in 0..pick(tm.callee.node != NODE_NONE, tm.args_len, 0) {
-                let op = *b.operands.at(b.oper_pool[(tm.args_start + j) as usize] as usize);
+                let op = b.operand(b.oper_arg((tm.args_start + j) as usize));
                 if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || !self.env_place(b, op.data, ncaps) {
                     continue;
                 }
@@ -8037,16 +8031,16 @@ extend CEmit {
     // Whether place `pl` of closure body `b` is storage of its env: a capture held by value with
     // storage, or a part of one reached through no dereference.
     fn env_place(self: &mut Self, b: &ir::CoreBody, pl: ir::PlaceId, ncaps: u32) bool {
-        let p = *b.places.at(pl as usize);
+        let p = b.place(pl);
         if p.base < self.cap_base || p.base >= self.cap_base + ncaps || (self.cap_mut >> (p.base - self.cap_base) as u64 & 1u64) != 0 {
             return false;
         }
         for i in 0..p.proj_len {
-            if b.projections.at((p.proj_start + i) as usize).kind == ir::PJ_DEREF {
+            if b.proj(p.proj_start + i).kind == ir::PJ_DEREF {
                 return false;
             }
         }
-        return !self.erased(b, b.locals.at(p.base as usize).ty);
+        return !self.erased(b, b.local(p.base).ty);
     }
 
     fn emit_closure_inner(
@@ -8108,14 +8102,14 @@ extend CEmit {
             let mut cmat9: usize = 0;
             for k in 0..ncaps {
                 let l = (self.cap_base + k) as usize;
-                if self.erased(b, b.locals.at(l).ty) {
+                if self.erased(b, b.local(l as u32).ty) {
                     // Zero-sized captures take no env storage (reads are erased).
                     continue;
                 }
                 cmat9 += 1;
                 let cs = (*self.cap_off.at(k as usize)) as usize;
                 let cname = self.cap_pool.as_str().slice(cs, cs + (*self.cap_len.at(k as usize)) as usize);
-                if !self.mg.env_field(b.module, b.locals.at(l).ty, cname, cf, k, env_out) {
+                if !self.mg.env_field(b.module, b.local(l as u32).ty, cname, cf, k, env_out) {
                     return self.fail("closure-cap-ty");
                 }
                 env_out.push_str("; ");
@@ -8132,7 +8126,7 @@ extend CEmit {
         }
         let mut rty = TYPE_NONE;
         if b.returns == 1 {
-            rty = b.locals.at(0).ty;
+            rty = b.local(0).ty;
         }
         if rty != TYPE_NONE && self.erased(b, rty) {
             rty = TYPE_NONE;
@@ -8144,7 +8138,7 @@ extend CEmit {
             // Several results, or a fixed array, return in their carrier (`Mangler::ret_pack`).
             let mut tys = Vector::<TypeId>::new();
             for r in 0..b.returns {
-                tys.push(b.locals.at(r as usize).ty);
+                tys.push(b.local(r).ty);
             }
             self.mret.truncate(0);
             let okp = self.mg.ret_pack(b.module, &tys, &mut self.mret);
@@ -8183,7 +8177,7 @@ extend CEmit {
         let mut arrcp = Vector::<u32>::new();
         for i in 0..np {
             let l = (b.returns + i) as usize;
-            if self.erased(b, b.locals.at(l).ty) {
+            if self.erased(b, b.local(l as u32).ty) {
                 // Zero-sized by-value params take no C parameter.
                 continue;
             }
@@ -8193,13 +8187,13 @@ extend CEmit {
             np9 += 1;
             let mut nm = self.sget();
             self.lspell(l as u32, &mut nm);
-            if self.arr_n(b, b.locals.at(l).ty) > 0 || self.c128_of(b, b.locals.at(l).ty) != 0 {
+            if self.arr_n(b, b.local(l as u32).ty) > 0 || self.c128_of(b, b.local(l as u32).ty) != 0 {
                 nm.clear();
                 ap_name(l as u32, &mut nm);
                 arrcp.push(l as u32);
             }
             let mut out = replace(&mut self.out, String::new());
-            let ok = self.param_c(b.module, b.locals.at(l).ty, &nm, &mut out);
+            let ok = self.param_c(b.module, b.local(l as u32).ty, &nm, &mut out);
             self.out = out;
             self.sput(nm);
             if !ok {
@@ -8235,7 +8229,7 @@ extend CEmit {
     // returns C `void` (`stored_returns`), so the call is a statement and the results, with every
     // untyped local a whole copy joins to them, have no storage.
     fn pack_void(self: &mut Self, b: &ir::CoreBody, l: u32) bool {
-        if b.locals.at(l as usize).ty != TYPE_NONE {
+        if b.local(l).ty != TYPE_NONE {
             return false;
         }
         self.pv_build(b);
@@ -8247,7 +8241,7 @@ extend CEmit {
             return;
         }
         self.pv_on = true;
-        let n = b.locals.len();
+        let n = b.locals_len();
         self.pv_void.clear();
         self.pv_void.resize_default(n);
         // The packs: untyped locals joined by whole copies, each group named by its root.
@@ -8255,22 +8249,22 @@ extend CEmit {
         for l in 0..n {
             root.push(l as u32);
         }
-        for si in 0..b.statements.len() {
-            let st = *b.statements.at(si);
-            if st.kind != ir::ST_ASSIGN || st.place == ir::IR_NONE || b.places.at(st.place as usize).proj_len != 0 {
+        for si in 0..b.stmts_len() {
+            let st = b.stmt(si as u32);
+            if st.kind != ir::ST_ASSIGN || st.place == ir::IR_NONE || b.place(st.place).proj_len != 0 {
                 continue;
             }
-            let rv = *b.rvalues.at(st.rvalue as usize);
+            let rv = b.rvalue(st.rvalue);
             if rv.kind != ir::RV_USE {
                 continue;
             }
-            let op = *b.operands.at(rv.a as usize);
-            if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || b.places.at(op.data as usize).proj_len != 0 {
+            let op = b.operand(rv.a);
+            if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || b.place(op.data).proj_len != 0 {
                 continue;
             }
-            let d = pv_find(&root, b.places.at(st.place as usize).base);
-            let c = pv_find(&root, b.places.at(op.data as usize).base);
-            if b.locals.at(d as usize).ty == TYPE_NONE && b.locals.at(c as usize).ty == TYPE_NONE && d != c {
+            let d = pv_find(&root, b.place(st.place).base);
+            let c = pv_find(&root, b.place(op.data).base);
+            if b.local(d).ty == TYPE_NONE && b.local(c).ty == TYPE_NONE && d != c {
                 root.set(d as usize, c);
             }
         }
@@ -8280,13 +8274,13 @@ extend CEmit {
         cand.resize_default(n);
         stored.resize_default(n);
         let mut any = false;
-        for bi in 0..b.blocks.len() {
-            let tm = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let tm = b.block(bi as u32).term;
             if tm.kind != ir::TM_CALL || tm.dests_len != 1 {
                 continue;
             }
-            let dp = *b.places.at(b.dest_pool[tm.dests_start as usize] as usize);
-            if dp.proj_len != 0 || b.locals.at(dp.base as usize).ty != TYPE_NONE {
+            let dp = b.place(b.dest_arg(tm.dests_start as usize));
+            if dp.proj_len != 0 || b.local(dp.base).ty != TYPE_NONE {
                 continue;
             }
             let r = pv_find(&root, dp.base) as usize;
@@ -8311,13 +8305,13 @@ extend CEmit {
             }
         }
         if any {
-            for p in 0..b.places.len() {
-                let pl = *b.places.at(p);
-                if pl.proj_len == 0 || b.locals.at(pl.base as usize).ty != TYPE_NONE {
+            for p in 0..b.places_len() {
+                let pl = b.place(p as u32);
+                if pl.proj_len == 0 || b.local(pl.base).ty != TYPE_NONE {
                     continue;
                 }
                 let r = pv_find(&root, pl.base) as usize;
-                if cand[r] && !stored[r] && !self.erased(b, b.projections.at(pl.proj_start as usize).ty) {
+                if cand[r] && !stored[r] && !self.erased(b, b.proj(pl.proj_start).ty) {
                     stored.set(r, true);
                 }
             }
@@ -8338,16 +8332,16 @@ extend CEmit {
         // An untyped COPY of an untyped local chases the source's writer.
         self.wx_build(b);
         for k in self.wx_woff[l as usize]..self.wx_woff[l as usize + 1] {
-            let st = *b.statements.at(self.wx_wst[k as usize] as usize);
-            if b.places.at(st.place as usize).proj_len != 0 {
+            let st = b.stmt(self.wx_wst[k as usize]);
+            if b.place(st.place).proj_len != 0 {
                 continue;
             }
-            let rv = *b.rvalues.at(st.rvalue as usize);
+            let rv = b.rvalue(st.rvalue);
             if rv.kind == ir::RV_USE {
-                let op = *b.operands.at(rv.a as usize);
+                let op = b.operand(rv.a);
                 if op.ty == TYPE_NONE && (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) {
-                    let spl = *b.places.at(op.data as usize);
-                    if spl.proj_len == 0 && spl.base != l && b.locals.at(spl.base as usize).ty == TYPE_NONE {
+                    let spl = b.place(op.data);
+                    if spl.proj_len == 0 && spl.base != l && b.local(spl.base).ty == TYPE_NONE {
                         if self.untyped_ret_struct_d(b, spl.base, sym, depth + 1) {
                             return true;
                         }
@@ -8356,13 +8350,13 @@ extend CEmit {
             }
         }
         for k in self.wx_coff[l as usize]..self.wx_coff[l as usize + 1] {
-            let tm = b.blocks.at(self.wx_cblk[k as usize] as usize).term;
-            let dp = *b.places.at(b.dest_pool[tm.dests_start as usize] as usize);
+            let tm = b.block(self.wx_cblk[k as usize]).term;
+            let dp = b.place(b.dest_arg(tm.dests_start as usize));
             if dp.proj_len != 0 {
                 continue;
             }
             if tm.callee.node == NODE_NONE {
-                if tm.a != ir::IR_NONE && self.mg.fn_ret_pack(b.module, b.operands.at(tm.a as usize).ty, sym) {
+                if tm.a != ir::IR_NONE && self.mg.fn_ret_pack(b.module, b.operand(tm.a).ty, sym) {
                     return true;
                 }
                 continue;
@@ -8409,28 +8403,28 @@ extend CEmit {
     // The recorded type of whatever writes untyped local `l` (an rvalue's target, an operand's
     // type, or a call destination's declared return); TYPE_NONE when nothing carries one.
     fn untyped_local_ty(self: &Self, b: &ir::CoreBody, l: u32) TypeId {
-        for si in 0..b.statements.len() {
-            let s = *b.statements.at(si);
+        for si in 0..b.stmts_len() {
+            let s = b.stmt(si as u32);
             if s.kind != ir::ST_ASSIGN || s.place == ir::IR_NONE {
                 continue;
             }
-            let pl = *b.places.at(s.place as usize);
+            let pl = b.place(s.place);
             if pl.base != l || pl.proj_len != 0 {
                 continue;
             }
-            let rv = *b.rvalues.at(s.rvalue as usize);
+            let rv = b.rvalue(s.rvalue);
             if rv.target != TYPE_NONE {
                 return rv.target;
             }
             if rv.kind == ir::RV_USE {
-                let op = *b.operands.at(rv.a as usize);
+                let op = b.operand(rv.a);
                 if op.ty != TYPE_NONE {
                     return op.ty;
                 }
                 if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
-                    let spl = *b.places.at(op.data as usize);
+                    let spl = b.place(op.data);
                     if spl.proj_len == 0 && spl.base != l {
-                        let src_ty = b.locals.at(spl.base as usize).ty;
+                        let src_ty = b.local(spl.base).ty;
                         if src_ty != TYPE_NONE {
                             return src_ty;
                         }
@@ -8438,13 +8432,13 @@ extend CEmit {
                 }
             }
         }
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if t.kind != ir::TM_CALL || t.dests_len != 1 || t.callee.node == NODE_NONE || t.callee.module != b.module {
                 // Foreign return types live in a foreign pool: unusable here.
                 continue;
             }
-            let dp = *b.places.at(b.dest_pool[t.dests_start as usize] as usize);
+            let dp = b.place(b.dest_arg(t.dests_start as usize));
             if dp.base != l || dp.proj_len != 0 {
                 continue;
             }
@@ -8462,23 +8456,23 @@ extend CEmit {
     // The element count an open-array local is filled with (its RV_REPEAT count or array-literal
     // arity); 0 = no filler found.
     const fn filled_len(self: &Self, b: &ir::CoreBody, l: u32) u64 {
-        for si in 0..b.statements.len() {
-            let s = *b.statements.at(si);
+        for si in 0..b.stmts_len() {
+            let s = b.stmt(si as u32);
             if s.kind != ir::ST_ASSIGN || s.place == ir::IR_NONE {
                 continue;
             }
-            let pl = *b.places.at(s.place as usize);
+            let pl = b.place(s.place);
             if pl.base != l || pl.proj_len != 0 {
                 continue;
             }
-            let rv = *b.rvalues.at(s.rvalue as usize);
+            let rv = b.rvalue(s.rvalue);
             if rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_ARRAY {
                 return rv.b;
             }
             if rv.kind == ir::RV_REPEAT {
-                let cnt = *b.operands.at(rv.b as usize);
+                let cnt = b.operand(rv.b);
                 if cnt.kind == ir::OP_CONST {
-                    let c = *b.constants.at(cnt.data as usize);
+                    let c = b.constant(cnt.data);
                     if c.kind == ir::CK_INT && c.val > 0 {
                         return c.val as u64;
                     }
@@ -8492,11 +8486,11 @@ extend CEmit {
     // array member from a variable)?
     fn agg_has_array_field(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         for i in 0..rv.b {
-            let opid = b.oper_pool[(rv.a + i) as usize];
+            let opid = b.oper_arg((rv.a + i) as usize);
             if opid == ir::IR_NONE {
                 continue;
             }
-            let op = *b.operands.at(opid as usize);
+            let op = b.operand(opid);
             if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
                 continue;
             }
@@ -8539,12 +8533,12 @@ extend CEmit {
                 if !ok {
                     break;
                 }
-                let opid = b.oper_pool[(rv.a + i) as usize];
+                let opid = b.oper_arg((rv.a + i) as usize);
                 if opid == ir::IR_NONE {
                     continue;
                 }
                 {
-                    let aty9 = b.operands.at(opid as usize).ty;
+                    let aty9 = b.operand(opid).ty;
                     if aty9 != TYPE_NONE && self.erased(b, aty9) {
                         // Zero-sized field: no C member to store.
                         continue;
@@ -8558,7 +8552,7 @@ extend CEmit {
                 } else {
                     self.mg.field_ident(am, fid, &mut fnm);
                 }
-                let op = *b.operands.at(opid as usize);
+                let op = b.operand(opid);
                 let y = self.rty_y(b, op.ty);
                 let is_arr = (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && y.kind == TypeKind::TYPE_ARRAY;
                 if is_arr {
@@ -8624,8 +8618,8 @@ extend CEmit {
             if !ok {
                 break;
             }
-            let opid = b.oper_pool[(rv.a + i) as usize];
-            let aty = b.operands.at(opid as usize).ty;
+            let opid = b.oper_arg((rv.a + i) as usize);
+            let aty = b.operand(opid).ty;
             if aty != TYPE_NONE && self.erased(b, aty) {
                 // Zero-sized payload member: no C storage.
                 continue;
@@ -8656,7 +8650,7 @@ extend CEmit {
     // A fixed-array literal whose temporary was coalesced with its final local can initialize that
     // local directly. C array assignment is illegal, so this must run at the declaration point.
     fn emit_array_init(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
-        let pl = *b.places.at(s.place as usize);
+        let pl = b.place(s.place);
         if pl.proj_len != 0 {
             return false;
         }
@@ -8667,7 +8661,7 @@ extend CEmit {
         let mut name = self.sget();
         self.lspell(root, &mut name);
         o.push_str("  ");
-        let okd = self.ty_c(b.module, b.locals.at(root as usize).ty, &name, o);
+        let okd = self.ty_c(b.module, b.local(root).ty, &name, o);
         self.sput(name);
         if !okd {
             return false;
@@ -8703,15 +8697,15 @@ extend CEmit {
             return self.fail("stmt");
         }
         {
-            let rv0 = *b.rvalues.at(s.rvalue as usize);
+            let rv0 = b.rvalue(s.rvalue);
             if rv0.kind == ir::RV_INTRINSIC && rv0.c as u32 == ir::IN_ASM as u32 {
                 return self.emit_asm_stmt(o, b, &rv0);
             }
             if rv0.kind == ir::RV_INTRINSIC && rv0.c == ir::IN_VOLATILE_STORE {
                 return self.emit_volatile_store(o, b, &rv0);
             }
-            let sb = b.places.at(s.place as usize).base as usize;
-            let lf = if self.ml_lf.len() != 0 && b.places.at(s.place as usize).proj_len == 0 {
+            let sb = b.place(s.place).base as usize;
+            let lf = if self.ml_lf.len() != 0 && b.place(s.place).proj_len == 0 {
                 self.ml_lf[sb].state
             } else {
                 LF_NONE
@@ -8722,7 +8716,7 @@ extend CEmit {
             if self.vec_rv(b, &rv0) {
                 return self.emit_vec_store(o, b, s, &rv0);
             }
-            if rv0.kind == ir::RV_USE && lf != LF_BITS && self.ml_chunks.len() != 0 && b.places.at(s.place as usize).proj_len == 0 && self.ml_alias[sb] != ir::IR_NONE && self.ml_src(
+            if rv0.kind == ir::RV_USE && lf != LF_BITS && self.ml_chunks.len() != 0 && b.place(s.place).proj_len == 0 && self.ml_alias[sb] != ir::IR_NONE && self.ml_src(
                 sb as u32,
             ) != ir::IR_NONE {
                 // The copy of a comparison's result its `choose` reads as the comparison's lane temps.
@@ -8762,7 +8756,7 @@ extend CEmit {
                 }
                 if rv0.c as u32 == ir::IN_VA_START as u32 && rv0.b != 0 {
                     mac.push_str(", ");
-                    if !self.emit_operand(b, b.oper_pool[rv0.a as usize], &mut mac) {
+                    if !self.emit_operand(b, b.oper_arg(rv0.a as usize), &mut mac) {
                         return false;
                     }
                 }
@@ -8773,30 +8767,30 @@ extend CEmit {
         }
         // Rvalues are effect-free (calls are terminators), so a VOID-typed store carries no C
         // (untyped places are real data whose type recovers at declaration).
-        if b.places.at(s.place as usize).ty != TYPE_NONE && self.erased(b, b.places.at(s.place as usize).ty) {
+        if b.place(s.place).ty != TYPE_NONE && self.erased(b, b.place(s.place).ty) {
             return true;
         }
-        if b.places.at(s.place as usize).proj_len == 0 && self.pack_void(b, b.places.at(s.place as usize).base) {
+        if b.place(s.place).proj_len == 0 && self.pack_void(b, b.place(s.place).base) {
             // A copy of results with no C value.
             return true;
         }
         // A stored CK_UNIT is the lowerer's "no meaningful value" marker (expression-statement
         // results); the established emitter never materializes it.
         {
-            let rv0 = *b.rvalues.at(s.rvalue as usize);
+            let rv0 = b.rvalue(s.rvalue);
             if rv0.kind == ir::RV_USE {
-                let op0 = *b.operands.at(rv0.a as usize);
-                if op0.kind == ir::OP_CONST && b.constants.at(op0.data as usize).kind == ir::CK_UNIT {
+                let op0 = b.operand(rv0.a);
+                if op0.kind == ir::OP_CONST && b.constant(op0.data).kind == ir::CK_UNIT {
                     return true;
                 }
             }
         }
         {
-            let rv0 = *b.rvalues.at(s.rvalue as usize);
+            let rv0 = b.rvalue(s.rvalue);
             if rv0.kind == ir::RV_AGGREGATE && rv0.c == ir::AGG_ARRAY {
-                let pl9 = *b.places.at(s.place as usize);
+                let pl9 = b.place(s.place);
                 let root9 = *self.sx_coal.at(pl9.base as usize);
-                let root_array = self.rty_y(b, b.locals.at(root9 as usize).ty).kind == TypeKind::TYPE_ARRAY;
+                let root_array = self.rty_y(b, b.local(root9).ty).kind == TypeKind::TYPE_ARRAY;
                 if root_array && pl9.proj_len == 0 && *self.sx_fuse.at(root9 as usize) && !*self.sx_declared.at(
                     root9 as usize,
                 ) {
@@ -8805,8 +8799,8 @@ extend CEmit {
                 // An array literal COERCED to a slice view: `(Slice__T){ (T[N]){..}, N }`; the
                 // compound literal lives to the end of the enclosing block.
                 let mut rmS = b.module;
-                let mut rtS = b.places.at(s.place as usize).ty;
-                self.rty(b, b.places.at(s.place as usize).ty, &mut rmS, &mut rtS);
+                let mut rtS = b.place(s.place).ty;
+                self.rty(b, b.place(s.place).ty, &mut rmS, &mut rtS);
                 let yS = *unsafe (*self.p().module_ast_const(rmS)).type_at(rtS);
                 if yS.kind == TypeKind::TYPE_INSTANCE {
                     let itS = *unsafe (*self.p().module_ast_const(rmS)).instance(yS.as_data.inst);
@@ -8820,7 +8814,7 @@ extend CEmit {
                         let mut et9 = self.sget();
                         let mut ok9 = self.emit_place(b, s.place, &mut lhs9) && self.ty_c(
                             b.module,
-                            b.places.at(s.place as usize).ty,
+                            b.place(s.place).ty,
                             "",
                             &mut cast9,
                         ) && self.mg.ctype(rmS, itS.args[0], "", &mut et9);
@@ -8830,7 +8824,7 @@ extend CEmit {
                                 root9 as usize,
                             );
                             if fuse9 {
-                                ok9 = self.ty_c(b.module, b.locals.at(root9 as usize).ty, &lhs9, o);
+                                ok9 = self.ty_c(b.module, b.local(root9).ty, &lhs9, o);
                                 if ok9 {
                                     self.sx_declared.set(root9 as usize, true);
                                 }
@@ -8884,11 +8878,11 @@ extend CEmit {
     fn emit_stmt_tail(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement) bool {
         // a capturing closure erased to `dyn fn` boxes its env first: statement-level emission.
         {
-            let rv0 = *b.rvalues.at(s.rvalue as usize);
+            let rv0 = b.rvalue(s.rvalue);
             if rv0.kind == ir::RV_DYN {
                 let mut omD = b.module;
-                let mut otD = b.operands.at(rv0.a as usize).ty;
-                self.rty(b, b.operands.at(rv0.a as usize).ty, &mut omD, &mut otD);
+                let mut otD = b.operand(rv0.a).ty;
+                self.rty(b, b.operand(rv0.a).ty, &mut omD, &mut otD);
                 if unsafe (*self.p().module_ast_const(omD)).type_at(otD).kind == TypeKind::TYPE_FUNCTION {
                     return self.emit_dyn_env_store(o, b, s, &rv0, omD, otD);
                 }
@@ -8896,9 +8890,9 @@ extend CEmit {
         }
         // A store whose source is a NEVER-typed temp sits on a dead path: emit nothing.
         {
-            let rv0 = *b.rvalues.at(s.rvalue as usize);
+            let rv0 = b.rvalue(s.rvalue);
             if rv0.kind == ir::RV_USE {
-                let op0 = *b.operands.at(rv0.a as usize);
+                let op0 = b.operand(rv0.a);
                 if (op0.kind == ir::OP_COPY || op0.kind == ir::OP_MOVE) && op0.ty != TYPE_NONE {
                     if self.rty_y(b, op0.ty).kind == TypeKind::TYPE_NEVER {
                         return true;
@@ -8908,26 +8902,22 @@ extend CEmit {
         }
         // Fixed C arrays cannot assign: whole-array stores copy bytes.
         {
-            let an = self.arr_n(b, b.places.at(s.place as usize).ty);
+            let an = self.arr_n(b, b.place(s.place).ty);
             if an > 0 {
-                let rv0 = *b.rvalues.at(s.rvalue as usize);
+                let rv0 = b.rvalue(s.rvalue);
                 let mut zero = rv0.kind == ir::RV_INTRINSIC && rv0.c == ir::IN_ZEROED;
                 if rv0.kind != ir::RV_USE && !zero {
                     return self.fail("array-store");
                 }
-                if !zero && b.operands.at(rv0.a as usize).kind == ir::OP_CONST {
-                    let c0 = *b.constants.at(b.operands.at(rv0.a as usize).data as usize);
+                if !zero && b.operand(rv0.a).kind == ir::OP_CONST {
+                    let c0 = b.constant(b.operand(rv0.a).data);
                     zero = c0.kind == ir::CK_INT && c0.val == 0;
                 }
                 if zero {
                     // Zeroing a whole array is a byte fill.
                     let mut zl = self.sget();
                     let okz = self.emit_place(b, s.place, &mut zl);
-                    if okz && rv0.kind == ir::RV_INTRINSIC && self.mg.holds_box(
-                        b.module,
-                        b.places.at(s.place as usize).ty,
-                        0,
-                    ) {
+                    if okz && rv0.kind == ir::RV_INTRINSIC && self.mg.holds_box(b.module, b.place(s.place).ty, 0) {
                         // An array of values that hold a Box has no all-zero form.
                         o.push_str("  __sc_panic_str((const uint8_t *)\"");
                         o.push_str(ZEROED_BOX_MSG);
@@ -8945,7 +8935,7 @@ extend CEmit {
                     self.sput(zl);
                     return okz;
                 }
-                let op0 = *b.operands.at(rv0.a as usize);
+                let op0 = b.operand(rv0.a);
                 if op0.kind != ir::OP_COPY && op0.kind != ir::OP_MOVE {
                     return self.fail("array-store");
                 }
@@ -8957,7 +8947,7 @@ extend CEmit {
                     // recorded type keeps the spelled count): zero-fill, then copy what exists.
                     let mut short_src = false;
                     {
-                        let sn = self.arr_n(b, b.places.at(op0.data as usize).ty);
+                        let sn = self.arr_n(b, b.place(op0.data).ty);
                         if sn > 0 && sn < an {
                             short_src = true;
                         }
@@ -8990,7 +8980,7 @@ extend CEmit {
         if self.try_compound_assign(o, b, s) {
             return self.err.len() == 0;
         }
-        let pl0 = *b.places.at(s.place as usize);
+        let pl0 = b.place(s.place);
         let root0 = *self.sx_coal.at(pl0.base as usize);
         let fuse_decl = pl0.proj_len == 0 && *self.sx_fuse.at(root0 as usize) && !*self.sx_declared.at(root0 as usize);
         if !fuse_decl {
@@ -9014,7 +9004,7 @@ extend CEmit {
             o.push_str("  ");
             self.sx_declared.set(root0 as usize, true);
             let mut decl = self.sget();
-            if !self.ty_c(b.module, b.locals.at(root0 as usize).ty, &lhs, &mut decl) {
+            if !self.ty_c(b.module, b.local(root0).ty, &lhs, &mut decl) {
                 return false;
             }
             o.push_string(&decl);
@@ -9107,8 +9097,8 @@ extend CEmit {
                 let cs = *b.asm_spans.at((d.cons + i) as usize);
                 push_c_asm_str(src.slice(cs.start as usize, cs.end as usize), o);
                 o.push_str("(");
-                let opid = b.oper_pool[(rv.a + i) as usize];
-                let op = *b.operands.at(opid as usize);
+                let opid = b.oper_arg((rv.a + i) as usize);
+                let op = b.operand(opid);
                 if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
                     ok = self.emit_place(b, op.data, o);
                 } else {
@@ -9129,7 +9119,7 @@ extend CEmit {
                 let cs = *b.asm_spans.at((d.cons + d.nout + i) as usize);
                 push_c_asm_str(src.slice(cs.start as usize, cs.end as usize), o);
                 o.push_str("(");
-                let opid = b.oper_pool[(rv.a + d.nout + i) as usize];
+                let opid = b.oper_arg((rv.a + d.nout + i) as usize);
                 ok = self.emit_operand(b, opid, o);
                 o.push_str(")");
             }
@@ -9151,7 +9141,7 @@ extend CEmit {
     // True when array literal `rv` leaves a slot unwritten (an IR_NONE operand).
     const fn lit_has_holes(b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         for i in 0..rv.b {
-            if b.oper_pool[(rv.a + i) as usize] == ir::IR_NONE {
+            if b.oper_arg((rv.a + i) as usize) == ir::IR_NONE {
                 return true;
             }
         }
@@ -9164,7 +9154,7 @@ extend CEmit {
         let sparse = CEmit::lit_has_holes(b, rv);
         let mut emitted: u32 = 0;
         for i in 0..rv.b {
-            let op = b.oper_pool[(rv.a + i) as usize];
+            let op = b.oper_arg((rv.a + i) as usize);
             if op == ir::IR_NONE {
                 continue;
             }
@@ -9205,7 +9195,7 @@ extend CEmit {
             if !ok {
                 break;
             }
-            let opid = b.oper_pool[(rv.a + i) as usize];
+            let opid = b.oper_arg((rv.a + i) as usize);
             if opid == ir::IR_NONE {
                 continue;
             }
@@ -9224,7 +9214,7 @@ extend CEmit {
     // `dst = op;`, or an array copy when `op` reads a fixed-array place: C cannot assign or
     // initialize an array from a variable.
     fn emit_member_store(self: &mut Self, o: &mut String, b: &ir::CoreBody, dst: &String, opid: u32) bool {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && self.rty_y(b, op.ty).kind == TypeKind::TYPE_ARRAY {
             return self.emit_array_copy(o, b, dst, op.data);
         }
@@ -9281,7 +9271,7 @@ extend CEmit {
         if rv.kind == ir::RV_SIMD {
             nops = rv.b;
             for i in 0..nops {
-                unsafe ops[i as usize] = b.oper_pool[(rv.a + i) as usize];
+                unsafe ops[i as usize] = b.oper_arg((rv.a + i) as usize);
             }
         } else if rv.kind == ir::RV_BINARY {
             nops = 2;
@@ -9303,7 +9293,7 @@ extend CEmit {
         for i in 0..nops {
             let opid = unsafe ops[i as usize];
             let mut on: i64 = 0;
-            let ot = b.operands.at(opid as usize).ty;
+            let ot = b.operand(opid).ty;
             unsafe lanes[i as usize] = self.vec_ty(b, ot, &mut on, &mut obt) && self.rty_y(b, ot).kind == TypeKind::TYPE_SIMD;
             if unsafe lanes[i as usize] && (n == 0 || c == ir::SIMD_CHOOSE) {
                 n = on;
@@ -9321,7 +9311,7 @@ extend CEmit {
         }
         // The result's lanes: of the cast result for the changed-lane mask.
         let rt = if c == ir::SIMD_CAST_CHANGED {
-            b.operands.at(ops[1] as usize).ty
+            b.operand(ops[1]).ty
         } else {
             rv.target
         };
@@ -9345,7 +9335,7 @@ extend CEmit {
                 pn = rn;
                 pbt = rbt;
             } else {
-                let _ = self.vec_ty(b, b.operands.at((unsafe ops[vi]) as usize).ty, &mut pn, &mut pbt);
+                let _ = self.vec_ty(b, b.operand(unsafe ops[vi]).ty, &mut pn, &mut pbt);
             }
             vp.pl = self.vplan(
                 ir::OP_SIMD + pick(ld, ir::SIMD_LOAD, ir::SIMD_STORE) as u32,
@@ -9468,12 +9458,12 @@ extend CEmit {
         let mut sp: [String; 4] = [String::new(), String::new(), String::new(), String::new()];
         let mut ok = true;
         for i in 0..rv.b {
-            ok = ok && self.emit_operand(b, b.oper_pool[(rv.a + i) as usize], unsafe &mut sp[i as usize]);
+            ok = ok && self.emit_operand(b, b.oper_arg((rv.a + i) as usize), unsafe &mut sp[i as usize]);
         }
         let vk = pick(op.rule == ir::SR_MASKED || op.rule >= ir::SR_MLOAD, op.arity as u32 - 1, 0u32);
         let mut n: i64 = 0;
         let mut bt = BuiltinType::BT_VOID;
-        ok = ok && self.vec_ty(b, b.operands.at(b.oper_pool[(rv.a + vk) as usize] as usize).ty, &mut n, &mut bt);
+        ok = ok && self.vec_ty(b, b.operand(b.oper_arg((rv.a + vk) as usize)).ty, &mut n, &mut bt);
         let mut rn: i64 = 0;
         let mut rbt = bt;
         let mut rm = b.module;
@@ -9501,7 +9491,7 @@ extend CEmit {
         // expression (its own checks included) must run exactly once whatever the lanes do. A name or
         // a literal is read where it is used.
         for i in 0..rv.b {
-            let ot = b.operands.at(b.oper_pool[(rv.a + i) as usize] as usize).ty;
+            let ot = b.operand(b.oper_arg((rv.a + i) as usize)).ty;
             let k = self.rty_y(b, ot).kind;
             if k != TypeKind::TYPE_SIMD && k != TypeKind::TYPE_ARRAY && !plain_spelling(unsafe sp[i as usize].as_str()) {
                 let mut nm = String::new();
@@ -9620,12 +9610,7 @@ extend CEmit {
                 if self.simd_on && (c == ir::SIMD_GATHER || c == ir::SIMD_SCATTER || c == ir::SIMD_GATHER_UNCHECKED) {
                     let mut xn: i64 = 0;
                     let mut ib = BuiltinType::BT_VOID;
-                    let _ = self.vec_ty(
-                        b,
-                        b.operands.at(b.oper_pool[(rv.a + 1) as usize] as usize).ty,
-                        &mut xn,
-                        &mut ib,
-                    );
+                    let _ = self.vec_ty(b, b.operand(b.oper_arg((rv.a + 1) as usize)).ty, &mut xn, &mut ib);
                     let m = unsafe sp[(op.arity - 2) as usize].as_str();
                     let unchecked = c == ir::SIMD_GATHER_UNCHECKED;
                     checked = unchecked || self.index_check_planned(o, &sp[0], &sp[1], m, n, ib);
@@ -10263,11 +10248,11 @@ extend CEmit {
         };
         if planned && vp.res == VR_LANES {
             pd.clear();
-            pd.format_into("__sc_ml{}", b.places.at(place as usize).base);
+            pd.format_into("__sc_ml{}", b.place(place).base);
         }
         if planned && vp.kinds[0] == VK_LANES {
             psp[0].clear();
-            psp[0].format_into("__sc_ml{}", self.ml_src(b.places.at(b.operands.at(ops[0] as usize).data as usize).base));
+            psp[0].format_into("__sc_ml{}", self.ml_src(b.place(b.operand(ops[0]).data).base));
         }
         if planned && !traps {
             let pok = self.emit_planned(o, &vp, &psp, na, &pd);
@@ -10281,9 +10266,10 @@ extend CEmit {
             o.push_str("  uint64_t __sc_m = 0;\n");
         }
         // A comparison that only `count` reads sums its lanes instead of packing their bits.
-        let sum = mask && rv.kind == ir::RV_SIMD && c >= ir::SIMD_CMP_EQ && c <= ir::SIMD_CMP_GE && b.places.at(
-            place as usize,
-        ).proj_len == 0 && self.count_kind(b, b.places.at(place as usize).base) == CK_SUM;
+        let sum = mask && rv.kind == ir::RV_SIMD && c >= ir::SIMD_CMP_EQ && c <= ir::SIMD_CMP_GE && b.place(place).proj_len == 0 && self.count_kind(
+            b,
+            b.place(place).base,
+        ) == CK_SUM;
         if sum {
             let st = String::from_str(t).replace("|= (uint64_t)", "+= (uint64_t)").replace(" << __sc_i", "");
             self.vec_loop(o, &st, d.as_str(), sp, lanes, n, bt, rbt, c, mask, pre, fz);
@@ -10413,13 +10399,13 @@ extend CEmit {
         }
         let mut n: i64 = 0;
         let mut bt = BuiltinType::BT_VOID;
-        if !self.vec_ty(b, b.operands.at(b.oper_pool[rv.a as usize] as usize).ty, &mut n, &mut bt) {
+        if !self.vec_ty(b, b.operand(b.oper_arg(rv.a as usize)).ty, &mut n, &mut bt) {
             return false;
         }
         for i in 1..rv.b {
             let mut n2: i64 = 0;
             let mut bt2 = BuiltinType::BT_VOID;
-            if !self.vec_ty(b, b.operands.at(b.oper_pool[(rv.a + i) as usize] as usize).ty, &mut n2, &mut bt2) || n2 != n || bt2 != bt {
+            if !self.vec_ty(b, b.operand(b.oper_arg((rv.a + i) as usize)).ty, &mut n2, &mut bt2) || n2 != n || bt2 != bt {
                 return false;
             }
         }
@@ -10502,7 +10488,7 @@ extend CEmit {
         }
         let n = pick(rv.kind == ir::RV_SIMD, rv.b, 0u32);
         for i in 0..n {
-            let x = *b.operands.at(b.oper_pool[(rv.a + i) as usize] as usize);
+            let x = b.operand(b.oper_arg((rv.a + i) as usize));
             if x.kind != ir::OP_CONST && self.addressable(b, x.data) {
                 return true;
             }
@@ -10513,8 +10499,8 @@ extend CEmit {
     // Whether a pointer may address place `p`: a local whose address the body takes, a static, or a
     // place behind a projection (a field, an element, a dereference).
     const fn addressable(self: &Self, b: &ir::CoreBody, p: ir::PlaceId) bool {
-        let pl = *b.places.at(p as usize);
-        return pl.proj_len != 0 || *self.sx_addr.at(pl.base as usize) || b.locals.at(pl.base as usize).storage == ir::LS_STATIC_REF;
+        let pl = b.place(p);
+        return pl.proj_len != 0 || *self.sx_addr.at(pl.base as usize) || b.local(pl.base).storage == ir::LS_STATIC_REF;
     }
 
     // The bytes of parameter `i` of table entry `e` (its result for VP_RET).
@@ -10875,9 +10861,9 @@ extend CEmit {
             if vp.pl.form == sp::PF_SCALAR {
                 return false;
             }
-            let l = b.places.at(place as usize).base;
+            let l = b.place(place).base;
             let mut to = u;
-            if b.places.at(place as usize).proj_len == 0 && self.ml_lanes(b, l, &mut to) {
+            if b.place(place).proj_len == 0 && self.ml_lanes(b, l, &mut to) {
                 let mut cl: u64 = 0;
                 let mut ch = vp.pl.chunks;
                 if to != u {
@@ -10890,14 +10876,14 @@ extend CEmit {
                 return true;
             }
             // The one read is `count`: the chunks' lane masks summed, then reduced (`count_kind`).
-            if b.places.at(place as usize).proj_len == 0 && self.count_kind(b, l) == CK_FOLD {
+            if b.place(place).proj_len == 0 && self.count_kind(b, l) == CK_FOLD {
                 let _ = self.count_plan(b, l, vp);
                 vp.res = VR_FOLD;
                 return true;
             }
             // The one test of the result by `any`, `none`, `all` or `!all`: a lane-mask reduction.
             let mut all = false;
-            if b.places.at(place as usize).proj_len == 0 && self.mask_red(b, l, n, &mut all) {
+            if b.place(place).proj_len == 0 && self.mask_red(b, l, n, &mut all) {
                 vp.wres = self.ventry(
                     pick(all, ir::OP_ALL_LANES, ir::OP_ANY_LANES),
                     u,
@@ -10941,7 +10927,7 @@ extend CEmit {
                 if rule == ir::SR_CHANGED {
                     // The key names the cast result's lanes (`tc_simd_shape`).
                     let mut cn: i64 = 0;
-                    let _ = self.vec_ty(b, b.operands.at(ops[1] as usize).ty, &mut cn, &mut r);
+                    let _ = self.vec_ty(b, b.operand(ops[1]).ty, &mut cn, &mut r);
                 }
             } else if rule == ir::SR_LANES {
                 r = rbt;
@@ -11024,7 +11010,7 @@ extend CEmit {
         let mut r = pick(rule == ir::SR_RT_INDEX, bt, rbt);
         if rule == ir::SR_RT_INDEX {
             let mut xn: i64 = 0;
-            let _ = self.vec_ty(b, b.operands.at(b.oper_pool[(rv.a + 1) as usize] as usize).ty, &mut xn, &mut r);
+            let _ = self.vec_ty(b, b.operand(b.oper_arg((rv.a + 1) as usize)).ty, &mut xn, &mut r);
         }
         let pl = self.vplan(ir::OP_SIMD + c as u32, bt, r, n);
         if pl.form == sp::PF_SCALAR || whole && pl.form != sp::PF_NATIVE {
@@ -11115,15 +11101,15 @@ extend CEmit {
     // uses are counted on the first ask.
     fn lane_only(self: &mut Self, b: &ir::CoreBody, l: u32) u32 {
         if self.ml_ch.len() == 0 {
-            let nl = b.locals.len();
+            let nl = b.locals_len();
             self.ml_cnt.resize_default(nl);
             self.ml_def.resize_default(nl);
             let mut cp = self.uget(); // per local: the statement that copies it whole
             cp.resize_default(nl);
             let mut sb = self.uget(); // per statement: its block
-            sb.resize_default(b.statements.len());
-            for i in 0..b.blocks.len() {
-                let bb = b.blocks.at(i);
+            sb.resize_default(b.stmts_len());
+            for i in 0..b.blocks_len() {
+                let bb = b.block(i as u32);
                 for k in bb.stmt_start..bb.stmt_start + bb.stmt_len {
                     sb.set(k as usize, i as u32);
                 }
@@ -11141,57 +11127,57 @@ extend CEmit {
             }
             // Every operand names one use; a reference, a second definition or a call result
             // disqualifies the local.
-            for i in 0..b.operands.len() {
-                let x = *b.operands.at(i);
+            for i in 0..b.operands_len() {
+                let x = b.operand(i as u32);
                 if x.kind != ir::OP_CONST {
-                    let k = b.places.at(x.data as usize).base as usize;
+                    let k = b.place(x.data).base as usize;
                     self.ml_cnt.set(k, self.ml_cnt[k] + 1);
                 }
             }
-            for i in 0..b.statements.len() {
-                let st = *b.statements.at(i);
+            for i in 0..b.stmts_len() {
+                let st = b.stmt(i as u32);
                 if st.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let k = b.places.at(st.place as usize).base as usize;
+                let k = b.place(st.place).base as usize;
                 self.ml_def.set(k, pick(self.ml_def[k] == ir::IR_NONE, i as u32, ir::IR_NONE - 1));
-                let rv = *b.rvalues.at(st.rvalue as usize);
+                let rv = b.rvalue(st.rvalue);
                 if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_BINARY {
                     for x in [rv.a, pick(rv.kind == ir::RV_BINARY, rv.b, rv.a)] {
-                        let xo = *b.operands.at(x as usize);
-                        if xo.kind != ir::OP_CONST && b.places.at(xo.data as usize).proj_len == 0 {
-                            self.ml_use.set(b.places.at(xo.data as usize).base as usize, i as u32);
+                        let xo = b.operand(x);
+                        if xo.kind != ir::OP_CONST && b.place(xo.data).proj_len == 0 {
+                            self.ml_use.set(b.place(xo.data).base as usize, i as u32);
                         }
                     }
                 }
                 if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
-                    let rk = b.places.at(rv.a as usize).base as usize;
+                    let rk = b.place(rv.a).base as usize;
                     self.ml_cnt.set(rk, self.ml_cnt[rk] + 2);
                 }
                 if rv.kind == ir::RV_SIMD && rv.c == ir::SIMD_CHOOSE {
-                    let m = *b.operands.at(b.oper_pool[rv.a as usize] as usize);
-                    if m.kind != ir::OP_CONST && b.places.at(m.data as usize).proj_len == 0 {
-                        self.ml_ch.set(b.places.at(m.data as usize).base as usize, i as u32);
+                    let m = b.operand(b.oper_arg(rv.a as usize));
+                    if m.kind != ir::OP_CONST && b.place(m.data).proj_len == 0 {
+                        self.ml_ch.set(b.place(m.data).base as usize, i as u32);
                     }
                 }
-                if rv.kind == ir::RV_USE && b.places.at(st.place as usize).proj_len == 0 {
-                    let x = *b.operands.at(rv.a as usize);
-                    if x.kind != ir::OP_CONST && b.places.at(x.data as usize).proj_len == 0 {
-                        cp.set(b.places.at(x.data as usize).base as usize, i as u32);
+                if rv.kind == ir::RV_USE && b.place(st.place).proj_len == 0 {
+                    let x = b.operand(rv.a);
+                    if x.kind != ir::OP_CONST && b.place(x.data).proj_len == 0 {
+                        cp.set(b.place(x.data).base as usize, i as u32);
                     }
                 }
             }
-            for i in 0..b.blocks.len() {
-                let t = &b.blocks.at(i).term;
+            for i in 0..b.blocks_len() {
+                let t = &b.block(i as u32).term;
                 if self.popcount_call(t) {
-                    let x = *b.operands.at(b.oper_pool[t.args_start as usize] as usize);
-                    if x.kind != ir::OP_CONST && b.places.at(x.data as usize).proj_len == 0 {
-                        self.ml_use.set(b.places.at(x.data as usize).base as usize, ML_POP);
+                    let x = b.operand(b.oper_arg(t.args_start as usize));
+                    if x.kind != ir::OP_CONST && b.place(x.data).proj_len == 0 {
+                        self.ml_use.set(b.place(x.data).base as usize, ML_POP);
                     }
                 }
                 if t.kind == ir::TM_CALL {
                     for j in 0..t.dests_len {
-                        let k = b.places.at(b.dest_pool[(t.dests_start + j) as usize] as usize).base as usize;
+                        let k = b.place(b.dest_arg((t.dests_start + j) as usize)).base as usize;
                         self.ml_cnt.set(k, self.ml_cnt[k] + 2);
                     }
                 }
@@ -11222,7 +11208,7 @@ extend CEmit {
                     if self.ml_ch[i] != ir::IR_NONE || ci == ir::IR_NONE || self.ml_cnt[i] != 1 || di >= ir::IR_NONE - 1 {
                         continue;
                     }
-                    let t = b.places.at(b.statements.at(ci as usize).place as usize).base as usize;
+                    let t = b.place(b.stmt(ci).place).base as usize;
                     let ch = self.ml_ch[t];
                     if ch != ir::IR_NONE && self.ml_def[t] == ci && straight(
                         b,
@@ -11249,7 +11235,7 @@ extend CEmit {
 
     // Whether local `l` is a mask.
     fn lf_mask(self: &Self, b: &ir::CoreBody, l: u32) bool {
-        let t = b.locals.at(l as usize).ty;
+        let t = b.local(l).ty;
         return t != TYPE_NONE && self.rty_y(b, t).kind == TypeKind::TYPE_MASK;
     }
 
@@ -11267,10 +11253,10 @@ extend CEmit {
     fn lf_def(self: &mut Self, b: &ir::CoreBody, l: u32) LfMask {
         let none = lf_none();
         let mut f = none;
-        let rv = *b.rvalues.at(b.statements.at(self.ml_def[l as usize] as usize).rvalue as usize);
+        let rv = b.rvalue(b.stmt(self.ml_def[l as usize]).rvalue);
         if rv.kind == ir::RV_SIMD && rv.c >= ir::SIMD_CMP_EQ && rv.c <= ir::SIMD_CMP_GE {
             let mut bt = BuiltinType::BT_VOID;
-            let _ = self.vec_ty(b, b.operands.at(b.oper_pool[rv.a as usize] as usize).ty, &mut f.n, &mut bt);
+            let _ = self.vec_ty(b, b.operand(b.oper_arg(rv.a as usize)).ty, &mut f.n, &mut bt);
             f.u = lane_mask_bt(bt);
             if self.vplan_quiet(ir::OP_SIMD + rv.c as u32, bt, BuiltinType::BT_BOOL, f.n).form != sp::PF_SCALAR {
                 return none;
@@ -11314,7 +11300,7 @@ extend CEmit {
     fn lf_takes(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue, f: &LfMask) bool {
         let mut cn: i64 = 0;
         let mut cbt = BuiltinType::BT_VOID;
-        let _ = self.vec_ty(b, b.operands.at(b.oper_pool[(rv.a + 1) as usize] as usize).ty, &mut cn, &mut cbt);
+        let _ = self.vec_ty(b, b.operand(b.oper_arg((rv.a + 1) as usize)).ty, &mut cn, &mut cbt);
         let cp = self.vplan_quiet(ir::OP_CHOOSE_LANES, cbt, cbt, cn);
         return lane_mask_bt(cbt) == f.u && cn == f.n && cp.form == f.pl.form && cp.chunk_lanes == f.pl.chunk_lanes;
     }
@@ -11347,11 +11333,11 @@ extend CEmit {
         if x == ir::IR_NONE {
             return;
         }
-        let o = *b.operands.at(x as usize);
+        let o = b.operand(x);
         if o.kind != ir::OP_COPY && o.kind != ir::OP_MOVE {
             return;
         }
-        let l = b.places.at(o.data as usize).base as usize;
+        let l = b.place(o.data).base as usize;
         seen.set(l, seen[l] + 1);
         let d = dblk[l];
         if !(d == bi && dk[l] < k && cf.dominates(bi, bi) || d != bi && cf.dominates(d, bi)) {
@@ -11369,7 +11355,7 @@ extend CEmit {
         if !self.simd_on || !self.vec_prog {
             return;
         }
-        let nl = b.locals.len();
+        let nl = b.locals_len();
         let mut masks = false;
         for l in b.returns as usize..nl {
             masks = masks || self.lf_mask(b, l as u32);
@@ -11396,51 +11382,51 @@ extend CEmit {
         dblk.resize_default(nl);
         dk.resize_default(nl);
         lane.resize_default(nl);
-        for i in 0..b.operands.len() {
-            let x = *b.operands.at(i);
+        for i in 0..b.operands_len() {
+            let x = b.operand(i as u32);
             if x.kind == ir::OP_COPY || x.kind == ir::OP_MOVE {
-                let p = *b.places.at(x.data as usize);
+                let p = b.place(x.data);
                 cnt.set(p.base as usize, cnt[p.base as usize] + 1);
                 if p.proj_len != 0 {
                     bad.set(p.base as usize, 1);
                 }
             }
         }
-        for bi in 0..b.blocks.len() {
-            let bb = *b.blocks.at(bi);
+        for bi in 0..b.blocks_len() {
+            let bb = b.block(bi as u32);
             for k in 0..bb.stmt_len {
-                let s = *b.statements.at((bb.stmt_start + k) as usize);
+                let s = b.stmt(bb.stmt_start + k);
                 if s.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let p = *b.places.at(s.place as usize);
+                let p = b.place(s.place);
                 dblk.set(p.base as usize, bi as u32);
                 dk.set(p.base as usize, k);
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let rv = b.rvalue(s.rvalue);
                 if p.proj_len != 0 {
                     bad.set(p.base as usize, 1);
                 }
                 if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT || rv.kind == ir::RV_SLICE {
-                    bad.set(b.places.at(rv.a as usize).base as usize, 1);
+                    bad.set(b.place(rv.a).base as usize, 1);
                 }
             }
             let t = bb.term;
             for j in 0..pick(t.kind == ir::TM_CALL, t.dests_len, 0u32) {
-                bad.set(b.places.at(b.dest_pool[(t.dests_start + j) as usize] as usize).base as usize, 1);
+                bad.set(b.place(b.dest_arg((t.dests_start + j) as usize)).base as usize, 1);
             }
             if t.kind == ir::TM_DROP {
-                bad.set(b.places.at(t.a as usize).base as usize, 1);
+                bad.set(b.place(t.a).base as usize, 1);
             }
         }
-        for bi in 0..b.blocks.len() {
-            let bb = *b.blocks.at(bi);
+        for bi in 0..b.blocks_len() {
+            let bb = b.block(bi as u32);
             let bu = bi as u32;
             for k in 0..bb.stmt_len {
-                let s = *b.statements.at((bb.stmt_start + k) as usize);
+                let s = b.stmt(bb.stmt_start + k);
                 if s.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let rv = b.rvalue(s.rvalue);
                 let r = rv.kind;
                 if r == ir::RV_USE || r == ir::RV_UNARY || r == ir::RV_CAST || r == ir::RV_DYN || r == ir::RV_BINARY || r == ir::RV_REPEAT {
                     CEmit::lf_read(b, cf, rv.a, bu, k, &mut seen, &mut bad, &dblk, &dk);
@@ -11452,7 +11438,7 @@ extend CEmit {
                     CEmit::lf_read(b, cf, rv.item.node, bu, k, &mut seen, &mut bad, &dblk, &dk);
                 }
                 for j in 0..pick(ir::has_op_range(&rv), rv.b, 0u32) {
-                    CEmit::lf_read(b, cf, b.oper_pool[(rv.a + j) as usize], bu, k, &mut seen, &mut bad, &dblk, &dk);
+                    CEmit::lf_read(b, cf, b.oper_arg((rv.a + j) as usize), bu, k, &mut seen, &mut bad, &dblk, &dk);
                 }
             }
             let t = bb.term;
@@ -11461,7 +11447,7 @@ extend CEmit {
                 CEmit::lf_read(b, cf, t.a, bu, k, &mut seen, &mut bad, &dblk, &dk);
             }
             for j in 0..pick(t.kind == ir::TM_CALL || t.kind == ir::TM_ASSERT, t.args_len, 0u32) {
-                CEmit::lf_read(b, cf, b.oper_pool[(t.args_start + j) as usize], bu, k, &mut seen, &mut bad, &dblk, &dk);
+                CEmit::lf_read(b, cf, b.oper_arg((t.args_start + j) as usize), bu, k, &mut seen, &mut bad, &dblk, &dk);
             }
         }
         // The candidates by definition: a round settles one more link of an operator or copy chain.
@@ -11477,7 +11463,7 @@ extend CEmit {
                     continue;
                 }
                 // A comparison one `choose` reads is `lane_only`'s.
-                if self.ml_ch[l] != ir::IR_NONE && b.rvalues.at(b.statements.at(d as usize).rvalue as usize).kind == ir::RV_SIMD {
+                if self.ml_ch[l] != ir::IR_NONE && b.rvalue(b.stmt(d).rvalue).kind == ir::RV_SIMD {
                     continue;
                 }
                 let f = self.lf_def(b, l as u32);
@@ -11497,14 +11483,14 @@ extend CEmit {
             for l in 0..nl {
                 lane.set(l, 0);
             }
-            for i in 0..b.statements.len() {
-                let s = *b.statements.at(i);
+            for i in 0..b.stmts_len() {
+                let s = b.stmt(i as u32);
                 if s.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let rv = b.rvalue(s.rvalue);
                 if rv.kind == ir::RV_SIMD && rv.c == ir::SIMD_CHOOSE {
-                    let x = lf_local(b, b.oper_pool[rv.a as usize]);
+                    let x = lf_local(b, b.oper_arg(rv.a as usize));
                     if x != ir::IR_NONE && self.ml_lf[x as usize].state != LF_NONE {
                         let f = self.ml_lf[x as usize];
                         if self.lf_takes(b, &rv, &f) {
@@ -11513,7 +11499,7 @@ extend CEmit {
                     }
                     continue;
                 }
-                let p = *b.places.at(s.place as usize);
+                let p = b.place(s.place);
                 if p.proj_len != 0 || self.ml_lf[p.base as usize].state == LF_NONE || self.ml_def[p.base as usize] != i as u32 {
                     continue;
                 }
@@ -11530,7 +11516,7 @@ extend CEmit {
                 if self.ml_lf[l].state == LF_NONE {
                     continue;
                 }
-                let rv = *b.rvalues.at(b.statements.at(self.ml_def[l] as usize).rvalue as usize);
+                let rv = b.rvalue(b.stmt(self.ml_def[l]).rvalue);
                 let mut drop = lane[l] == 0;
                 for j in 0..pick(rv.kind == ir::RV_SIMD, 0u32, pick(rv.kind == ir::RV_BINARY, 2u32, 1u32)) {
                     let x = lf_local(b, pick(j == 0, rv.a, rv.b));
@@ -11567,7 +11553,7 @@ extend CEmit {
             }
             let mut x = l as u32;
             for _ in 0..nl {
-                let rv = *b.rvalues.at(b.statements.at(self.ml_def[x as usize] as usize).rvalue as usize);
+                let rv = b.rvalue(b.stmt(self.ml_def[x as usize]).rvalue);
                 if rv.kind != ir::RV_USE {
                     break;
                 }
@@ -11582,7 +11568,7 @@ extend CEmit {
             if self.ml_lf[l].state == LF_NONE {
                 continue;
             }
-            let rv = *b.rvalues.at(b.statements.at(self.ml_def[l] as usize).rvalue as usize);
+            let rv = b.rvalue(b.stmt(self.ml_def[l]).rvalue);
             if rv.kind == ir::RV_USE {
                 self.ml_alias.set(l, lf_local(b, rv.a));
             } else {
@@ -11609,7 +11595,7 @@ extend CEmit {
     // Mask operator `rv` into lane-mask local `s.place` (`ml_lf`): its entry over its operands' lane
     // masks, then its bits when it keeps them.
     fn emit_lf_op(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
-        let l = b.places.at(s.place as usize).base;
+        let l = b.place(s.place).base;
         let f = self.ml_lf[l as usize];
         let un = rv.kind == ir::RV_UNARY;
         let mut vp = vplan_none();
@@ -11629,8 +11615,8 @@ extend CEmit {
     // The bits of lane-mask local `p` (whole) after its definition, when it keeps them (LF_BITS):
     // each chunk's lane bits shifted into place.
     fn lf_bits(self: &mut Self, o: &mut String, b: &ir::CoreBody, p: ir::PlaceId) bool {
-        let l = b.places.at(p as usize).base;
-        if self.ml_lf.len() == 0 || b.places.at(p as usize).proj_len != 0 || self.ml_lf[l as usize].state != LF_BITS {
+        let l = b.place(p).base;
+        if self.ml_lf.len() == 0 || b.place(p).proj_len != 0 || self.ml_lf[l as usize].state != LF_BITS {
             return true;
         }
         let f = self.ml_lf[l as usize];
@@ -11664,21 +11650,21 @@ extend CEmit {
         if d >= ir::IR_NONE - 1 {
             return false;
         }
-        let rv = *b.rvalues.at(b.statements.at(d as usize).rvalue as usize);
+        let rv = b.rvalue(b.stmt(d).rvalue);
         if rv.kind != ir::RV_SIMD || rv.c < ir::SIMD_CMP_EQ || rv.c > ir::SIMD_CMP_GE {
             return false;
         }
         let mut n: i64 = 0;
         let mut bt = BuiltinType::BT_VOID;
-        let _ = self.vec_ty(b, b.operands.at(b.oper_pool[rv.a as usize] as usize).ty, &mut n, &mut bt);
+        let _ = self.vec_ty(b, b.operand(b.oper_arg(rv.a as usize)).ty, &mut n, &mut bt);
         // A comparison into mask bits (AVX-512) writes the mask itself, as `vec_plan_of` plans it.
         if self.vplan_quiet(ir::OP_SIMD + rv.c as u32, bt, BuiltinType::BT_BOOL, n).form != sp::PF_SCALAR {
             return false;
         }
-        let cr = *b.rvalues.at(b.statements.at(ci as usize).rvalue as usize);
+        let cr = b.rvalue(b.stmt(ci).rvalue);
         let mut cn: i64 = 0;
         let mut cbt = BuiltinType::BT_VOID;
-        let _ = self.vec_ty(b, b.operands.at(b.oper_pool[(cr.a + 1) as usize] as usize).ty, &mut cn, &mut cbt);
+        let _ = self.vec_ty(b, b.operand(b.oper_arg((cr.a + 1) as usize)).ty, &mut cn, &mut cbt);
         let u = lane_mask_bt(bt);
         let pk = self.p();
         let pl = sp::plan(
@@ -11761,14 +11747,14 @@ extend CEmit {
             if stop_pop && u == ML_POP {
                 return (x, u, cast);
             }
-            let st = *b.statements.at(u as usize);
-            let rv = *b.rvalues.at(st.rvalue as usize);
+            let st = b.stmt(u);
+            let rv = b.rvalue(st.rvalue);
             if !stop_pop && rv.kind == ir::RV_BINARY {
                 return (x, u, cast);
             }
-            let y = b.places.at(st.place as usize).base;
+            let y = b.place(st.place).base;
             let to_u64 = rv.kind == ir::RV_CAST && !cast && unsafe self.rty_y(b, rv.target).as_data.builtin == BuiltinType::BT_U64;
-            if b.places.at(st.place as usize).proj_len != 0 || self.ml_def[y as usize] != u || rv.kind != ir::RV_USE && !to_u64 {
+            if b.place(st.place).proj_len != 0 || self.ml_def[y as usize] != u || rv.kind != ir::RV_USE && !to_u64 {
                 return (ir::IR_NONE, ir::IR_NONE, false);
             }
             cast = cast || to_u64;
@@ -11785,10 +11771,10 @@ extend CEmit {
         if x == ir::IR_NONE || !cast {
             return false;
         }
-        let rv = *b.rvalues.at(b.statements.at(u as usize).rvalue as usize);
+        let rv = b.rvalue(b.stmt(u).rvalue);
         let t = rv.c as tt::TokenType;
-        let ka = *b.operands.at(rv.a as usize);
-        let k = pick(ka.kind != ir::OP_CONST && b.places.at(ka.data as usize).base == x, rv.b, rv.a);
+        let ka = b.operand(rv.a);
+        let k = pick(ka.kind != ir::OP_CONST && b.place(ka.data).base == x, rv.b, rv.a);
         let mut v: u64 = 0;
         if t != tt::TokenType::EqualEqual && t != tt::TokenType::BangEqual || !self.const_u64(b, k, &mut v, 0) {
             return false;
@@ -11808,13 +11794,13 @@ extend CEmit {
     // entry over its chunks (when several) and the `reduce_add` entry. False when one is missing.
     fn count_plan(self: &mut Self, b: &ir::CoreBody, l: u32, vp: &mut VPlan) bool {
         let d = self.ml_def[l as usize];
-        let rv = *b.rvalues.at(b.statements.at(d as usize).rvalue as usize);
+        let rv = b.rvalue(b.stmt(d).rvalue);
         if rv.kind != ir::RV_SIMD || rv.c < ir::SIMD_CMP_EQ || rv.c > ir::SIMD_CMP_GE {
             return false;
         }
         let mut n: i64 = 0;
         let mut bt = BuiltinType::BT_VOID;
-        let _ = self.vec_ty(b, b.operands.at(b.oper_pool[rv.a as usize] as usize).ty, &mut n, &mut bt);
+        let _ = self.vec_ty(b, b.operand(b.oper_arg(rv.a as usize)).ty, &mut n, &mut bt);
         let u = lane_mask_bt(bt);
         vp.pl = self.vplan(ir::OP_CMP_LANES + (rv.c - ir::SIMD_CMP_EQ) as u32, bt, u, n);
         let cl = vp.pl.chunk_lanes;
@@ -11847,11 +11833,11 @@ extend CEmit {
         if !self.popcount_call(t) {
             return false;
         }
-        let x = *b.operands.at(b.oper_pool[t.args_start as usize] as usize);
-        if x.kind == ir::OP_CONST || b.places.at(x.data as usize).proj_len != 0 {
+        let x = b.operand(b.oper_arg(t.args_start as usize));
+        if x.kind == ir::OP_CONST || b.place(x.data).proj_len != 0 {
             return false;
         }
-        let a = b.places.at(x.data as usize).base;
+        let a = b.place(x.data).base;
         let _ = self.lane_only(b, a);
         let mut y = a;
         // Back through the copies and the cast to the comparison: ten steps at most, as `mask_count`.
@@ -11860,15 +11846,15 @@ extend CEmit {
             if d >= ir::IR_NONE - 1 {
                 return false;
             }
-            let rv = *b.rvalues.at(b.statements.at(d as usize).rvalue as usize);
+            let rv = b.rvalue(b.stmt(d).rvalue);
             if rv.kind == ir::RV_SIMD {
                 return self.mask_count(b, y) == a && self.count_kind(b, y) != CK_BITS;
             }
-            let o = *b.operands.at(rv.a as usize);
-            if rv.kind != ir::RV_USE && rv.kind != ir::RV_CAST || o.kind == ir::OP_CONST || b.places.at(o.data as usize).proj_len != 0 {
+            let o = b.operand(rv.a);
+            if rv.kind != ir::RV_USE && rv.kind != ir::RV_CAST || o.kind == ir::OP_CONST || b.place(o.data).proj_len != 0 {
                 return false;
             }
-            y = b.places.at(o.data as usize).base;
+            y = b.place(o.data).base;
         }
         return false;
     }
@@ -11890,26 +11876,26 @@ extend CEmit {
     // The value of operand `opid`: an integer constant, or a single-use temporary (`sx_inline`) of
     // an unsigned type computing one with `~`, `+`, `-`, `<<`, `>>` or a cast, in its type's width.
     fn const_u64(self: &Self, b: &ir::CoreBody, opid: ir::OperandId, out: &mut u64, depth: u32) bool {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
-            let c = *b.constants.at(op.data as usize);
+            let c = b.constant(op.data);
             *out = c.val as u64;
             return c.kind == ir::CK_INT;
         }
         if depth > 8 || op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
             return false;
         }
-        let pl = *b.places.at(op.data as usize);
+        let pl = b.place(op.data);
         if pl.proj_len != 0 || *self.sx_inline.at(pl.base as usize) == ir::IR_NONE {
             return false;
         }
-        let y = self.rty_y(b, b.locals.at(pl.base as usize).ty);
+        let y = self.rty_y(b, b.local(pl.base).ty);
         let bt = unsafe y.as_data.builtin;
         if y.kind != TypeKind::TYPE_BUILTIN || !bt_is_unsigned(bt) {
             return false;
         }
         let w = bt_int_width(bt, lay::target_for(self.p().arch).ptr == 4) as u64;
-        let rv = *b.rvalues.at((*self.sx_inline.at(pl.base as usize)) as usize);
+        let rv = b.rvalue(*self.sx_inline.at(pl.base as usize));
         let mut a: u64 = 0;
         let mut c: u64 = 0;
         if !self.const_u64(b, rv.a, &mut a, depth + 1) {
@@ -12045,9 +12031,9 @@ extend CEmit {
     // array literal or repeat (`vec_literals`), else a lane loop, as C assigns no array.
     fn emit_vec_cast_store(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
         let to_vec = self.rty_y(b, rv.target).kind == TypeKind::TYPE_SIMD;
-        let x = *b.operands.at(rv.a as usize);
-        if to_vec && x.kind != ir::OP_CONST && *self.sx_inline.at(b.places.at(x.data as usize).base as usize) != ir::IR_NONE {
-            let lv = *b.rvalues.at((*self.sx_inline.at(b.places.at(x.data as usize).base as usize)) as usize);
+        let x = b.operand(rv.a);
+        if to_vec && x.kind != ir::OP_CONST && *self.sx_inline.at(b.place(x.data).base as usize) != ir::IR_NONE {
+            let lv = b.rvalue(*self.sx_inline.at(b.place(x.data).base as usize));
             let mut n: i64 = 0;
             let mut bt = BuiltinType::BT_VOID;
             let _ = self.vec_ty(b, rv.target, &mut n, &mut bt);
@@ -12065,7 +12051,7 @@ extend CEmit {
                     ok = ok && self.emit_operand(b, lv.a, &mut e);
                 } else if lv.kind != ir::RV_REPEAT {
                     e.clear();
-                    ok = ok && self.emit_operand(b, b.oper_pool[(lv.a + i) as usize], &mut e);
+                    ok = ok && self.emit_operand(b, b.oper_arg((lv.a + i) as usize), &mut e);
                 }
                 o.push_string(&e);
             }
@@ -12104,8 +12090,8 @@ extend CEmit {
         o.push_str(", ");
         let mut ok = self.emit_place(b, src, o);
         o.push_str(", sizeof(");
-        if self.arr_n(b, b.places.at(src as usize).ty) > 0 {
-            ok = ok && self.ty_c(b.module, b.places.at(src as usize).ty, "", o);
+        if self.arr_n(b, b.place(src).ty) > 0 {
+            ok = ok && self.ty_c(b.module, b.place(src).ty, "", o);
         } else {
             o.push_string(dst);
         }
@@ -12116,10 +12102,10 @@ extend CEmit {
     // `[v; N]` with a small constant count unrolls to element stores (the count operand id rides
     // rv.b); larger repeats stay unfrozen.
     fn emit_repeat_stores(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
-        let cnt = *b.operands.at(rv.b as usize);
+        let cnt = b.operand(rv.b);
         let mut cv: i64 = 0 - 1;
         if cnt.kind == ir::OP_CONST {
-            let c0 = *b.constants.at(cnt.data as usize);
+            let c0 = b.constant(cnt.data);
             if c0.kind == ir::CK_INT && c0.val >= 0 {
                 cv = c0.val;
             }
@@ -12127,7 +12113,7 @@ extend CEmit {
         if cv < 0 {
             // A symbolic count (a named const or const-generic): the DESTINATION's array length
             // IS the count by typing.
-            let nR = self.arr_n(b, b.places.at(s.place as usize).ty);
+            let nR = self.arr_n(b, b.place(s.place).ty);
             if nR > 0 {
                 cv = nR;
             }
@@ -12139,8 +12125,8 @@ extend CEmit {
         let mut el = self.sget();
         let mut ok = self.emit_place(b, s.place, &mut base);
         // C cannot assign an array: an array element (`[[v; M]; N]`) is copied into each slot.
-        let eop = *b.operands.at(rv.a as usize);
-        if (eop.kind == ir::OP_COPY || eop.kind == ir::OP_MOVE) && self.arr_n(b, b.places.at(eop.data as usize).ty) > 0 {
+        let eop = b.operand(rv.a);
+        if (eop.kind == ir::OP_COPY || eop.kind == ir::OP_MOVE) && self.arr_n(b, b.place(eop.data).ty) > 0 {
             let lim = if cv <= 16 {
                 cv
             } else {
@@ -12242,11 +12228,11 @@ extend CEmit {
     // True when local `l` spells as its own declared C local (not a forwarded call, a static, or
     // a captured-environment member).
     const fn plain_local(self: &Self, b: &ir::CoreBody, l: u32) bool {
-        return !*self.sx_call_fwd.at(l as usize) && b.locals.at(l as usize).storage != ir::LS_STATIC_REF && !(self.cap_on && l >= self.cap_base && l as usize < self.cap_base as usize + self.cap_off.len());
+        return !*self.sx_call_fwd.at(l as usize) && b.local(l).storage != ir::LS_STATIC_REF && !(self.cap_on && l >= self.cap_base && l as usize < self.cap_base as usize + self.cap_off.len());
     }
 
     fn emit_place(self: &mut Self, b: &ir::CoreBody, pid: ir::PlaceId, dst: &mut String) bool {
-        return self.emit_place_lim(b, pid, b.places.at(pid as usize).proj_len, dst);
+        return self.emit_place_lim(b, pid, b.place(pid).proj_len, dst);
     }
 
     // Local `l`'s forwarded call text (see sx_call_fwd).
@@ -12265,10 +12251,10 @@ extend CEmit {
             dst.push_str("(");
             self.call_str_spell(base, dst);
             dst.push_str(")");
-        } else if b.locals.at(base as usize).storage == ir::LS_STATIC_REF {
-            let item = b.locals.at(base as usize).item;
+        } else if b.local(base).storage == ir::LS_STATIC_REF {
+            let item = b.local(base).item;
             // Its `extern` declaration names an incomplete type; a value use needs the definition.
-            self.mg.need_ty(b.module, b.locals.at(base as usize).ty);
+            self.mg.need_ty(b.module, b.local(base).ty);
             // A CONST-GENERIC parameter bound by the active instantiation is a literal, not a symbol.
             let mut cv8: i64 = 0;
             let mut bt8 = BuiltinType::BT_COUNT;
@@ -12289,7 +12275,7 @@ extend CEmit {
             }
             if self.collect_demand && !folded {
                 let h = self.stat_key(fnv(dst.as_str().slice(d0, dst.len())), item);
-                if self.mg.is_zst(b.module, b.locals.at(base as usize).ty) {
+                if self.mg.is_zst(b.module, b.local(base).ty) {
                     // Zero-sized const/static: no stub and no definition entry queue (value reads
                     // are erased; an address binds to the sentinel before this spelling is reached).
                 } else {
@@ -12300,7 +12286,7 @@ extend CEmit {
                         ev.a = b.module;
                         ev.b = item.module;
                         ev.c = item.node;
-                        ev.d = b.locals.at(base as usize).ty;
+                        ev.d = b.local(base).ty;
                         ev.s1.push_str(dst.as_str().slice(d0, dst.len()));
                         self.mg.rec.push(ev);
                     }
@@ -12311,13 +12297,13 @@ extend CEmit {
                             let mut symb = self.sget();
                             symb.push_str(dst.as_str().slice(d0, dst.len()));
                             let mut sd = String::new();
-                            if !self.tls_accessor(b.module, b.locals.at(base as usize).ty, &symb, &mut sd) {
+                            if !self.tls_accessor(b.module, b.local(base).ty, &symb, &mut sd) {
                                 self.sput(symb);
                                 return self.fail("tls-accessor");
                             }
                             // Its accessor is the item's one declaration: the header declares the
                             // object, and the definition pass skips a header-owned item.
-                            self.push_stat_item(&sd, b.module, item, &symb, b.locals.at(base as usize).ty);
+                            self.push_stat_item(&sd, b.module, item, &symb, b.local(base).ty);
                             self.sput(symb);
                         }
                         if !hdr_owned {
@@ -12326,19 +12312,14 @@ extend CEmit {
                             let mut symb = self.sget();
                             symb.push_str(dst.as_str().slice(d0, dst.len()));
                             let mut sd = String::from_str("extern ");
-                            self.stat_specs(item, b.module, b.locals.at(base as usize).ty, &mut sd);
-                            if self.ty_c(b.module, b.locals.at(base as usize).ty, &symb, &mut sd) {
+                            self.stat_specs(item, b.module, b.local(base).ty, &mut sd);
+                            if self.ty_c(b.module, b.local(base).ty, &symb, &mut sd) {
                                 sd.push_str(";\n");
-                                if self.is_tls(item) && !self.tls_accessor(
-                                    b.module,
-                                    b.locals.at(base as usize).ty,
-                                    &symb,
-                                    &mut sd,
-                                ) {
+                                if self.is_tls(item) && !self.tls_accessor(b.module, b.local(base).ty, &symb, &mut sd) {
                                     self.sput(symb);
                                     return self.fail("tls-accessor");
                                 }
-                                self.push_stat_item(&sd, b.module, item, &symb, b.locals.at(base as usize).ty);
+                                self.push_stat_item(&sd, b.module, item, &symb, b.local(base).ty);
                             }
                             self.sput(symb);
                         }
@@ -12371,7 +12352,7 @@ extend CEmit {
     // dereferenced place with its trailing deref dropped (lim = proj_len - 1), which the address-of
     // rvalue then spells without the `&`.
     fn emit_place_lim(self: &mut Self, b: &ir::CoreBody, pid: ir::PlaceId, lim: u32, dst: &mut String) bool {
-        let pl = *b.places.at(pid as usize);
+        let pl = b.place(pid);
         // A folded address local (`fold_addresses`): its dereference is the place it addresses.
         let fa = self.folded_address(b, pl.base);
         if lim == 0 {
@@ -12389,13 +12370,13 @@ extend CEmit {
         // of the destination, short enough to shift.
         let mk = dst.len();
         let mut i0: u32 = 0;
-        let mut pre = b.locals.at(pl.base as usize).ty;
+        let mut pre = b.local(pl.base).ty;
         if fa != ir::IR_NONE {
             if !self.emit_place(b, fa, dst) {
                 return false;
             }
             i0 = 1;
-            pre = b.projections.at(pl.proj_start as usize).ty;
+            pre = b.proj(pl.proj_start).ty;
         } else if !self.emit_place_base(b, pl.base, dst) {
             return false;
         }
@@ -12405,12 +12386,12 @@ extend CEmit {
             if !ok {
                 break;
             }
-            let pj = *b.projections.at((pl.proj_start + i) as usize);
+            let pj = b.proj(pl.proj_start + i);
             if pj.kind == ir::PJ_DEREF {
                 // `(*p).f` reads worse than `p->f`: when this deref feeds directly into a member
                 // access, defer it so the field/downcast spells the arrow instead of wrapping `(*..)`.
                 let nxt = if i + 1 < lim {
-                    b.projections.at((pl.proj_start + i + 1) as usize).kind
+                    b.proj(pl.proj_start + i + 1).kind
                 } else {
                     0 as u8
                 };
@@ -12572,9 +12553,9 @@ extend CEmit {
     }
 
     fn emit_operand_i(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, dst: &mut String) bool {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
-            let pl = *b.places.at(op.data as usize);
+            let pl = b.place(op.data);
             if pl.proj_len == 0 && *self.sx_inline.at(pl.base as usize) != ir::IR_NONE {
                 return self.emit_rvalue(b, *self.sx_inline.at(pl.base as usize), dst);
             }
@@ -12594,7 +12575,7 @@ extend CEmit {
     // Resolve a binary operand's VALUE type, peeling one reference (operator position auto-derefs;
     // the C operand is then a pointer). True = a reference was peeled.
     fn bin_op_ty(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, rm: &mut ModuleId, rt: &mut TypeId) bool {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         *rm = b.module;
         *rt = op.ty;
         self.rty(b, op.ty, rm, rt);
@@ -12688,11 +12669,11 @@ extend CEmit {
         if op == "add" || op == "sub" || op == "mul" || op == "shl" && (signed || narrow) {
             return op;
         }
-        let ro = *b.operands.at(rv.b as usize);
+        let ro = b.operand(rv.b);
         if ro.kind == ir::OP_CONST {
             // The exact value (`val` holds only a plain decimal spelling): a hex `0x40` shift count
             // must reach the checked helper.
-            let c = *b.constants.at(ro.data as usize);
+            let c = b.constant(ro.data);
             let mut v: i64 = 0;
             if c.kind == ir::CK_INT && c.int_value(self.const_src(b, &c), &mut v) {
                 if op == "div" || op == "rem" {
@@ -12762,9 +12743,9 @@ extend CEmit {
     // one value in the C type of its spelling. Any other operand ranges over its type, seen through
     // inlined copies and value-preserving numeric casts, as the C compiler sees through them.
     fn cmp_side(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, s: &mut CmpSide) bool {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
-            let c = *b.constants.at(op.data as usize);
+            let c = b.constant(op.data);
             if c.kind != ir::CK_INT || c.ty != TYPE_NONE && self.rty_y(b, c.ty).kind != TypeKind::TYPE_BUILTIN {
                 return false;
             }
@@ -12788,18 +12769,18 @@ extend CEmit {
             s.c_w = pick(sfx == "U" || bt == BuiltinType::BT_CHAR && v > 127, 32u32, 64u32);
             return true;
         }
-        let pl = *b.places.at(op.data as usize);
+        let pl = b.place(op.data);
         if pl.proj_len == 0 && !*self.sx_call_fwd.at(pl.base as usize) {
             let ri = *self.sx_inline.at(pl.base as usize);
             if ri != ir::IR_NONE {
-                let rv = *b.rvalues.at(ri as usize);
+                let rv = b.rvalue(ri);
                 if rv.kind == ir::RV_USE {
                     return self.cmp_side(b, rv.a, s);
                 }
                 if rv.kind == ir::RV_UNARY && (rv.b as u8) as tt::TokenType == tt::TokenType::Tilde {
                     // `~c` at a type C computes it at (`~0usize` is `~0ULL`); a narrow unsigned `~`
                     // spells a helper call.
-                    let ub = self.int_builtin(b, b.operands.at(rv.a as usize).ty);
+                    let ub = self.int_builtin(b, b.operand(rv.a).ty);
                     let spelled = int_signed(ub) || bt_is_unsigned(ub) && self.int_bits(ub) >= 32;
                     if spelled && self.cmp_side(b, rv.a, s) && s.konst {
                         s.lo = if s.uns && self.int_bits(ub) == 32 {
@@ -12812,7 +12793,7 @@ extend CEmit {
                     }
                 }
                 if rv.kind == ir::RV_LEN {
-                    let n = self.arr_n(b, b.places.at(rv.a as usize).ty);
+                    let n = self.arr_n(b, b.place(rv.a).ty);
                     if n >= 0 {
                         s.set_dec(n, true);
                         return true;
@@ -12858,8 +12839,8 @@ extend CEmit {
                         return true;
                     }
                 }
-            } else if b.locals.at(pl.base as usize).storage == ir::LS_STATIC_REF {
-                let item = b.locals.at(pl.base as usize).item;
+            } else if b.local(pl.base).storage == ir::LS_STATIC_REF {
+                let item = b.local(pl.base).item;
                 let mut v: i64 = 0;
                 let mut vbt = BuiltinType::BT_COUNT;
                 if self.mg.fold_param(item.module, item.node, &mut v, &mut vbt) {
@@ -12946,20 +12927,20 @@ extend CEmit {
     const fn read_root(self: &Self, b: &ir::CoreBody, opid: ir::OperandId) u32 {
         let mut o = opid;
         // Each step follows one inlined copy to an earlier definition; the locals bound the chain.
-        for _ in 0..b.locals.len() + 1 {
-            let op = *b.operands.at(o as usize);
+        for _ in 0..b.locals_len() + 1 {
+            let op = b.operand(o);
             if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
                 return ir::IR_NONE;
             }
-            let pl = *b.places.at(op.data as usize);
+            let pl = b.place(op.data);
             if pl.proj_len != 0 {
                 return ir::IR_NONE;
             }
             let ri = *self.sx_inline.at(pl.base as usize);
-            if ri == ir::IR_NONE || *self.sx_call_fwd.at(pl.base as usize) || b.rvalues.at(ri as usize).kind != ir::RV_USE {
+            if ri == ir::IR_NONE || *self.sx_call_fwd.at(pl.base as usize) || b.rvalue(ri).kind != ir::RV_USE {
                 return pl.base;
             }
-            o = b.rvalues.at(ri as usize).a;
+            o = b.rvalue(ri).a;
         }
         return ir::IR_NONE;
     }
@@ -12985,7 +12966,7 @@ extend CEmit {
     }
 
     fn emit_const(self: &mut Self, b: &ir::CoreBody, cid: u32, dst: &mut String) bool {
-        let c = *b.constants.at(cid as usize);
+        let c = b.constant(cid);
         if c.kind == ir::CK_INT || c.kind == ir::CK_BOOL {
             if c.kind == ir::CK_INT && c.ty != TYPE_NONE {
                 let kz = self.rty_y(b, c.ty).kind;
@@ -13083,7 +13064,7 @@ extend CEmit {
     // the data and inside `sizeof`) holds the C string literal of its bytes, or past STR_LIT_MAX
     // bytes the name of the body-scope static array holding them (long_lit).
     fn emit_str_const(self: &mut Self, b: &ir::CoreBody, cid: u32, lit: &mut String, dst: &mut String) bool {
-        let c = *b.constants.at(cid as usize);
+        let c = b.constant(cid);
         let mut bytes = self.sget();
         if c.kind == ir::CK_BYTES {
             // A folded `const fn` call's: the body holds them.
@@ -13240,11 +13221,11 @@ extend CEmit {
     // `emit_const` spells would be a wider argument (`abs(-3LL)`, which clang's -Wabsolute-value
     // reports). False for any other operand or parameter.
     fn emit_int_arg(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, bt: BuiltinType, dst: &mut String) bool {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind != ir::OP_CONST || bt != BuiltinType::BT_I8 && bt != BuiltinType::BT_I16 && bt != BuiltinType::BT_I32 {
             return false;
         }
-        let c = *b.constants.at(op.data as usize);
+        let c = b.constant(op.data);
         if c.kind != ir::CK_INT {
             return false;
         }
@@ -13260,9 +13241,9 @@ extend CEmit {
     // integer constant is cast to its declared type (an `i32` literal is `long long`, `int64_t` is
     // `long` on LP64 Linux); only a `u32` literal (`unsigned`) already has it.
     fn emit_vararg(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, dst: &mut String) bool {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
-            let c = *b.constants.at(op.data as usize);
+            let c = b.constant(op.data);
             let bt = self.int_builtin(b, c.ty);
             if c.kind == ir::CK_INT && bt != BuiltinType::BT_VOID && bt != BuiltinType::BT_U32 {
                 dst.push_str("(");
@@ -13280,11 +13261,11 @@ extend CEmit {
     // which rounds differently from the `f32` operation. A literal recorded `f32` has its suffix
     // already (push_c_float_lit).
     fn f32_lit_sfx(self: &Self, b: &ir::CoreBody, opid: ir::OperandId, pm: ModuleId, pt: TypeId, dst: &mut String) {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind != ir::OP_CONST || pt == TYPE_NONE {
             return;
         }
-        let c = *b.constants.at(op.data as usize);
+        let c = b.constant(op.data);
         if c.kind != ir::CK_FLOAT || self.is_f32(b, c.ty) {
             return; // an f32 literal is spelled with its suffix already
         }
@@ -13908,14 +13889,14 @@ extend CEmit {
         self.demand_impl_in(rm6, rt6, sym, true, tg);
     }
 
-    // `callee` (spelled with its open paren) applied to the `n` operands at `b.oper_pool[a..]`.
+    // `callee` (spelled with its open paren) applied to the `n` operands at `b.oper_arg(a..)`.
     fn emit_intrinsic_call(self: &mut Self, b: &ir::CoreBody, callee: str, a: u32, n: u32, dst: &mut String) bool {
         dst.push_str(callee);
         for i in 0..n {
             if i != 0 {
                 dst.push_str(", ");
             }
-            if !self.emit_operand(b, b.oper_pool[(a + i) as usize], dst) {
+            if !self.emit_operand(b, b.oper_arg((a + i) as usize), dst) {
                 return false;
             }
         }
@@ -14069,7 +14050,7 @@ extend CEmit {
         }
         let mut rt = t.recv;
         if rt == TYPE_NONE && t.args_len > 0 && self.self_param0(t.callee) {
-            rt = b.operands.at(b.oper_pool[t.args_start as usize] as usize).ty;
+            rt = b.operand(b.oper_arg(t.args_start as usize)).ty;
         }
         let mut g = TYPE_NONE;
         if rt == TYPE_NONE || !self.mg.ground(b.module, rt, b.module, &mut g) {
@@ -15914,9 +15895,9 @@ extend CEmit {
         if depth > 8 || opid == ir::IR_NONE {
             return false;
         }
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
-            let c = *b.constants.at(op.data as usize);
+            let c = b.constant(op.data);
             if c.kind == ir::CK_BOOL {
                 *out = c.val;
                 return true;
@@ -15927,7 +15908,7 @@ extend CEmit {
         if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
             return false;
         }
-        let pl = *b.places.at(op.data as usize);
+        let pl = b.place(op.data);
         if pl.proj_len != 0 || *self.sx_inline.at(pl.base as usize) == ir::IR_NONE {
             return false;
         }
@@ -15938,7 +15919,7 @@ extend CEmit {
         if depth > 8 {
             return false;
         }
-        let rv = *b.rvalues.at(rid as usize);
+        let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST {
             return self.const_operand_i64(b, rv.a, out, depth + 1);
         }
@@ -15988,7 +15969,7 @@ extend CEmit {
 
     // The assert helper for the operand's type: 4 bool, 3 float, 2 unsigned, 1 signed, 0 none.
     fn assert_helper_kind(self: &Self, b: &ir::CoreBody, opid: ir::OperandId) u8 {
-        return switch self.int_builtin(b, b.operands.at(opid as usize).ty) {
+        return switch self.int_builtin(b, b.operand(opid).ty) {
             BT_BOOL => 4,
             BT_F32 | BT_F64 => 3,
             BT_CHAR | BT_U8 | BT_U16 | BT_U32 | BT_U64 | BT_USIZE => 2,
@@ -16077,21 +16058,21 @@ extend CEmit {
         if t.args_len != 4 {
             return true;
         }
-        let lo = b.oper_pool[t.args_start as usize];
-        let ro = b.oper_pool[(t.args_start + 1) as usize];
+        let lo = b.oper_arg(t.args_start as usize);
+        let ro = b.oper_arg((t.args_start + 1) as usize);
         let mut forwarded = false;
-        let lop = *b.operands.at(lo as usize);
+        let lop = b.operand(lo);
         if lop.kind == ir::OP_COPY || lop.kind == ir::OP_MOVE {
-            let pl = *b.places.at(lop.data as usize);
-            forwarded = (pl.proj_len == 0 || pl.proj_len == 1 && b.projections.at(pl.proj_start as usize).kind == ir::PJ_DEREF) && *self.sx_call_fwd.at(
+            let pl = b.place(lop.data);
+            forwarded = (pl.proj_len == 0 || pl.proj_len == 1 && b.proj(pl.proj_start).kind == ir::PJ_DEREF) && *self.sx_call_fwd.at(
                 pl.base as usize,
             );
         }
         if !forwarded {
-            let rop = *b.operands.at(ro as usize);
+            let rop = b.operand(ro);
             if rop.kind == ir::OP_COPY || rop.kind == ir::OP_MOVE {
-                let pl = *b.places.at(rop.data as usize);
-                forwarded = (pl.proj_len == 0 || pl.proj_len == 1 && b.projections.at(pl.proj_start as usize).kind == ir::PJ_DEREF) && *self.sx_call_fwd.at(
+                let pl = b.place(rop.data);
+                forwarded = (pl.proj_len == 0 || pl.proj_len == 1 && b.proj(pl.proj_start).kind == ir::PJ_DEREF) && *self.sx_call_fwd.at(
                     pl.base as usize,
                 );
             }
@@ -16125,8 +16106,8 @@ extend CEmit {
         o.push_str(mbe::if_s(t.sw_len == 2, "true", "false"));
         o.push_str(", \"");
         let src = self.p().modules.at(b.module as usize).source.as_str();
-        let lsp = *b.constants.at(b.operands.at(b.oper_pool[(t.args_start + 2) as usize] as usize).data as usize);
-        let rsp = *b.constants.at(b.operands.at(b.oper_pool[(t.args_start + 3) as usize] as usize).data as usize);
+        let lsp = b.constant(b.operand(b.oper_arg((t.args_start + 2) as usize)).data);
+        let rsp = b.constant(b.operand(b.oper_arg((t.args_start + 3) as usize)).data);
         push_assert_src(src.slice(lsp.raw.start as usize, lsp.raw.end as usize), ESC_C, o);
         o.push_str(mbe::if_s(t.sw_len == 2, " == ", " != "));
         push_assert_src(src.slice(rsp.raw.start as usize, rsp.raw.end as usize), ESC_C, o);
@@ -16144,11 +16125,11 @@ extend CEmit {
     // relation directly. Equality flips for any type; ordering flips only for non-float operands
     // (a NaN makes `!(x < y)` and `x >= y` differ). Anything else falls back to `!(operand)`.
     fn emit_cond_negated(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, dst: &mut String) bool {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
-            let pl = *b.places.at(op.data as usize);
+            let pl = b.place(op.data);
             if pl.proj_len == 0 && *self.sx_inline.at(pl.base as usize) != ir::IR_NONE {
-                let rv = *b.rvalues.at((*self.sx_inline.at(pl.base as usize)) as usize);
+                let rv = b.rvalue(*self.sx_inline.at(pl.base as usize));
                 if rv.kind == ir::RV_BINARY {
                     let mut x = rv.a;
                     let r = self.cmp_fold(b, &rv, &mut x);
@@ -16242,7 +16223,7 @@ extend CEmit {
             o.push_str(mbe::if_s(k == 4, ") ? \"true\" : \"false\"); ", ")); "));
             return;
         }
-        let y = self.rty_y(b, b.operands.at(opid as usize).ty);
+        let y = self.rty_y(b, b.operand(opid).ty);
         if y.kind == TypeKind::TYPE_STRUCT {
             if self.is_prelude(y.module, y.as_data.decl, "str") {
                 o.push_str("fprintf(stderr, \"  ");
@@ -16948,11 +16929,11 @@ extend CEmit {
     ) bool {
         let mut recv_ty = TYPE_NONE;
         if t.args_len > 0 {
-            recv_ty = b.operands.at(b.oper_pool[t.args_start as usize] as usize).ty;
+            recv_ty = b.operand(b.oper_arg(t.args_start as usize)).ty;
         }
         let mut dest_ty = TYPE_NONE;
         if with_dest && t.dests_len == 1 {
-            dest_ty = b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty;
+            dest_ty = b.place(b.dest_arg(t.dests_start as usize)).ty;
         }
         return self.callee_sym(b, t.callee, t.targs_start, t.targs_len, recv_ty, dest_ty, t.iface, t.recv, dst);
     }
@@ -17566,13 +17547,13 @@ extend CEmit {
 
     // IN_VOLATILE_STORE(p, v): `*(T volatile *)(p) = v;`. A zero-sized value has no bytes to write.
     fn emit_volatile_store(self: &mut Self, o: &mut String, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
-        let v = b.oper_pool[(rv.a + 1) as usize];
+        let v = b.oper_arg((rv.a + 1) as usize);
         let vt = self.operand_ty(b, v);
         if self.erased(b, vt) {
             return true;
         }
         o.push_str("  ");
-        let mut ok = self.volatile_lvalue(b, b.oper_pool[rv.a as usize], vt, false, o);
+        let mut ok = self.volatile_lvalue(b, b.oper_arg(rv.a as usize), vt, false, o);
         o.push_str(" = ");
         ok = ok && self.emit_operand(b, v, o);
         o.push_str(";\n");
@@ -17581,7 +17562,7 @@ extend CEmit {
 
     // A fixed array flowing into a slice-typed destination wraps `{ arr, N }` (the C array decays).
     fn arr_slice_wrap(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, want: TypeId, dst: &mut String) bool {
-        let opP = *b.operands.at(opid as usize);
+        let opP = b.operand(opid);
         if opP.kind != ir::OP_COPY && opP.kind != ir::OP_MOVE {
             return false;
         }
@@ -17637,14 +17618,14 @@ extend CEmit {
     // Whether place `place` is a C lvalue no `const` qualifies: a local's own storage (no static), or
     // its one leading dereference of a `&mut T` or `*mut T` local. Any other path is not known here.
     fn place_writable_c(self: &Self, b: &ir::CoreBody, place: ir::PlaceId) bool {
-        let pl = *b.places.at(place as usize);
-        let d = b.locals.at(pl.base as usize);
+        let pl = b.place(place);
+        let d = b.local(pl.base);
         if d.storage == ir::LS_STATIC_REF {
             return false;
         }
         let mut derefs: u32 = 0;
         for i in 0..pl.proj_len {
-            if b.projections.at((pl.proj_start + i) as usize).kind == ir::PJ_DEREF {
+            if b.proj(pl.proj_start + i).kind == ir::PJ_DEREF {
                 if i != 0 {
                     return false;
                 }
@@ -17685,19 +17666,19 @@ extend CEmit {
             return true;
         }
         let mut pm = b.module;
-        let mut pt = b.places.at(place as usize).ty;
+        let mut pt = b.place(place).ty;
         self.rty(b, pt, &mut pm, &mut pt);
         // A pointer to an array of aggregates names the array's wrapper struct (`Mangler::ptr_wraps`).
         return em != pm || et != pt || self.mg.ptr_wraps(em, et);
     }
 
     fn emit_rvalue(self: &mut Self, b: &ir::CoreBody, rid: ir::RvalueId, dst: &mut String) bool {
-        let rv = *b.rvalues.at(rid as usize);
+        let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE {
             if rv.target != TYPE_NONE && self.arr_slice_wrap(b, rv.a, rv.target, dst) {
                 return true;
             }
-            if rv.b == 1 && self.rty_y(b, b.operands.at(rv.a as usize).ty).kind == TypeKind::TYPE_INSTANCE {
+            if rv.b == 1 && self.rty_y(b, b.operand(rv.a).ty).kind == TypeKind::TYPE_INSTANCE {
                 // `[]mut T` as `[]T`: the same pointer and length in the shared view's struct.
                 let mut sv = self.sget();
                 let mut ok = self.emit_operand(b, rv.a, &mut sv);
@@ -17735,9 +17716,9 @@ extend CEmit {
             // void-typed place (a generic member instantiated at `void`) has no C member or variable
             // at all, so its address is the sentinel too.
             {
-                let pty9 = b.places.at(rv.a as usize).ty;
-                let rpl9 = *b.places.at(rv.a as usize);
-                let cancels9 = rpl9.proj_len != 0 && b.projections.at((rpl9.proj_start + rpl9.proj_len - 1) as usize).kind == ir::PJ_DEREF;
+                let pty9 = b.place(rv.a).ty;
+                let rpl9 = b.place(rv.a);
+                let cancels9 = rpl9.proj_len != 0 && b.proj(rpl9.proj_start + rpl9.proj_len - 1).kind == ir::PJ_DEREF;
                 if !cancels9 && pty9 != TYPE_NONE && self.erased(b, pty9) {
                     let mut rm9 = b.module;
                     let mut rt9 = pty9;
@@ -17748,11 +17729,11 @@ extend CEmit {
                     // offset inside that struct: the address is the struct's plus the offset. A
                     // `void` field has no place in it.
                     let lastj = rpl9.proj_start as usize + rpl9.proj_len as usize;
-                    if !void9 && rpl9.proj_len != 0 && b.projections.at(lastj - 1).kind == ir::PJ_FIELD {
+                    if !void9 && rpl9.proj_len != 0 && b.proj((lastj - 1) as u32).kind == ir::PJ_FIELD {
                         let ownt = if rpl9.proj_len > 1 {
-                            b.projections.at(lastj - 2).ty
+                            b.proj((lastj - 2) as u32).ty
                         } else {
-                            b.locals.at(rpl9.base as usize).ty
+                            b.local(rpl9.base).ty
                         };
                         let mut om = b.module;
                         let mut ot = ownt;
@@ -17772,7 +17753,7 @@ extend CEmit {
                             if !unsafe (*oa).type_concrete(ot) && !self.mg.ground(om, ot, om, &mut gt) {
                                 return self.fail("zst-field-offset");
                             }
-                            let off = self.mg.lay.field_offset(om, gt, b.projections.at(lastj - 1).sub);
+                            let off = self.mg.lay.field_offset(om, gt, b.proj((lastj - 1) as u32).sub);
                             if off < 0 {
                                 return self.fail("zst-field-offset");
                             }
@@ -17787,8 +17768,8 @@ extend CEmit {
             }
             // Cast to the recorded result type: u8 buffers reborrowed as char pointers (and
             // const-ness adjustments) are checker-approved.
-            let rpl = *b.places.at(rv.a as usize);
-            let cancels = rpl.proj_len != 0 && b.projections.at((rpl.proj_start + rpl.proj_len - 1) as usize).kind == ir::PJ_DEREF;
+            let rpl = b.place(rv.a);
+            let cancels = rpl.proj_len != 0 && b.proj(rpl.proj_start + rpl.proj_len - 1).kind == ir::PJ_DEREF;
             // An array's address becomes a pointer to its wrapper struct (`Mangler::ptr_wraps`) as a
             // value converted through `__sc_wrap` (`void *`): the elements are only ever accessed
             // as elements, through the member `e`, and no cast applies to the address itself.
@@ -17806,10 +17787,7 @@ extend CEmit {
                 return self.emit_place_lim(b, rv.a, rpl.proj_len - 1, dst);
             }
             // An array parameter is a pointer in C: its value is the array's address.
-            let arr_arg = rpl.proj_len == 0 && b.locals.at(rpl.base as usize).storage == ir::LS_ARG && self.rty_y(
-                b,
-                rpl.ty,
-            ).kind == TypeKind::TYPE_ARRAY;
+            let arr_arg = rpl.proj_len == 0 && b.local(rpl.base).storage == ir::LS_ARG && self.rty_y(b, rpl.ty).kind == TypeKind::TYPE_ARRAY;
             dst.push_str(mbe::if_s(wrap, "__sc_wrap(", ""));
             if !arr_arg {
                 dst.push_str("&");
@@ -17825,7 +17803,7 @@ extend CEmit {
                 // The checker's selected conversion method, called as a plain C expression. A
                 // conv with its OWN generics (widen<M>) binds them from the argument, and its
                 // receiver is always the coercion TARGET.
-                let cvr = b.operands.at(rv.a as usize).ty;
+                let cvr = b.operand(rv.a).ty;
                 let cga = self.p().module_ast_const(rv.item.module);
                 let has_own = unsafe (*cga).at_const(rv.item.node).kind == NodeKind::NODE_FUNCTION && unsafe (*cga).ext(
                     rv.item.node,
@@ -17863,7 +17841,7 @@ extend CEmit {
             // A float converts to an integer saturating (`__sc_f2i_*`); C leaves an out-of-range value
             // undefined, which `to_int_unchecked` (CAST_UNCHECKED, a plain C cast) requires its caller to
             // exclude.
-            let fb = self.int_builtin(b, b.operands.at(rv.a as usize).ty);
+            let fb = self.int_builtin(b, b.operand(rv.a).ty);
             let tb = self.int_builtin(b, rv.target);
             if rv.b != ir::CAST_UNCHECKED && (fb == BuiltinType::BT_F32 || fb == BuiltinType::BT_F64) && (int_signed(tb) || bt_is_unsigned(
                 tb,
@@ -17885,7 +17863,7 @@ extend CEmit {
         }
         if rv.kind == ir::RV_UNARY {
             let t = (rv.b as u8) as tt::TokenType;
-            let ub = self.int_builtin(b, b.operands.at(rv.a as usize).ty);
+            let ub = self.int_builtin(b, b.operand(rv.a).ty);
             // Signed negation overflows at MIN (the checker rejects unsigned negation); a narrow unsigned
             // `~` truncates to its width.
             let hop = if t == tt::TokenType::Minus && int_signed(ub) {
@@ -18105,7 +18083,7 @@ extend CEmit {
             return self.emit_slice(b, &rv, dst);
         }
         if rv.kind == ir::RV_LEN {
-            let pl = *b.places.at(rv.a as usize);
+            let pl = b.place(rv.a);
             let mut rm = b.module;
             let mut rt = pl.ty;
             self.rty(b, pl.ty, &mut rm, &mut rt);
@@ -18146,7 +18124,7 @@ extend CEmit {
             return self.fail("len");
         }
         if rv.kind == ir::RV_DISCRIMINANT {
-            let pl = *b.places.at(rv.a as usize);
+            let pl = b.place(rv.a);
             let mut rm0 = b.module;
             let mut rt0 = pl.ty;
             self.rty(b, pl.ty, &mut rm0, &mut rt0);
@@ -18183,9 +18161,7 @@ extend CEmit {
                     return ok;
                 }
             }
-            if payload && derefs == 0 && pl.proj_len != 0 && b.projections.at(
-                (pl.proj_start + pl.proj_len - 1) as usize,
-            ).kind == ir::PJ_DEREF {
+            if payload && derefs == 0 && pl.proj_len != 0 && b.proj(pl.proj_start + pl.proj_len - 1).kind == ir::PJ_DEREF {
                 // a trailing dereference folds into the arrow: `e->tag`, not `(*e).tag`
                 let ok = self.emit_place_lim(b, rv.a, pl.proj_len - 1, dst);
                 if ok {
@@ -18351,7 +18327,7 @@ extend CEmit {
                     dst.push_str(")");
                 }
                 dst.push_str("va_arg(");
-                let ok = self.emit_operand(b, b.oper_pool[rv.a as usize], dst);
+                let ok = self.emit_operand(b, b.oper_arg(rv.a as usize), dst);
                 dst.push_str(", ");
                 if promoted.len() != 0 {
                     dst.push_str(promoted);
@@ -18378,7 +18354,7 @@ extend CEmit {
                     return self.fail("dyn-tid");
                 }
                 dst.push_str("(strcmp((");
-                let ok = self.emit_operand(b, b.oper_pool[rv.a as usize], dst);
+                let ok = self.emit_operand(b, b.oper_arg(rv.a as usize), dst);
                 dst.push_str(").vt->tid, \"");
                 dst.push_string(&spell);
                 dst.push_str("\") == 0)");
@@ -18391,7 +18367,7 @@ extend CEmit {
                     return self.fail("dyn-data");
                 }
                 dst.push_str(")(");
-                if !self.emit_operand(b, b.oper_pool[rv.a as usize], dst) {
+                if !self.emit_operand(b, b.oper_arg(rv.a as usize), dst) {
                     return false;
                 }
                 dst.push_str(").data)");
@@ -18411,7 +18387,7 @@ extend CEmit {
             }
             if k == ir::IN_BOUNDS_PROVEN as u32 {
                 // The proof made the panic edge unreachable: only the index value remains.
-                return self.emit_operand(b, b.oper_pool[rv.a as usize], dst);
+                return self.emit_operand(b, b.oper_arg(rv.a as usize), dst);
             }
             if k == ir::IN_BOUNDS_GROUP as u32 {
                 // A vector access's check names its start, lanes and length.
@@ -18427,7 +18403,7 @@ extend CEmit {
                 );
             }
             if k == ir::IN_BOUNDS_GROUP_PROVEN as u32 {
-                return self.emit_operand(b, b.oper_pool[rv.a as usize], dst);
+                return self.emit_operand(b, b.oper_arg(rv.a as usize), dst);
             }
             if k == ir::IN_GROUP_FITS as u32 {
                 return self.emit_intrinsic_call(b, "__sc_fits(", rv.a, 3, dst);
@@ -18437,7 +18413,7 @@ extend CEmit {
             }
             if k == ir::IN_RANGE_BOUNDS_PROVEN as u32 {
                 // Only the validated exclusive end remains.
-                return self.emit_operand(b, b.oper_pool[(rv.a + 1) as usize], dst);
+                return self.emit_operand(b, b.oper_arg((rv.a + 1) as usize), dst);
             }
             if k == ir::IN_RETURN_ADDRESS as u32 {
                 // wasm has no frame walk.
@@ -18451,21 +18427,21 @@ extend CEmit {
                 return true;
             }
             if k == ir::IN_VOLATILE_LOAD as u32 {
-                return self.volatile_lvalue(b, b.oper_pool[rv.a as usize], rv.target, true, dst);
+                return self.volatile_lvalue(b, b.oper_arg(rv.a as usize), rv.target, true, dst);
             }
             if k == ir::IN_DECLASSIFY as u32 {
-                return self.emit_operand(b, b.oper_pool[rv.a as usize], dst);
+                return self.emit_operand(b, b.oper_arg(rv.a as usize), dst);
             }
             if k == ir::IN_LIKELY as u32 || k == ir::IN_UNLIKELY as u32 {
                 dst.push_str("__builtin_expect(");
-                let ok = self.emit_operand(b, b.oper_pool[rv.a as usize], dst);
+                let ok = self.emit_operand(b, b.oper_arg(rv.a as usize), dst);
                 dst.push_str(mbe::if_s(k == ir::IN_LIKELY as u32, ", 1)", ", 0)"));
                 return ok;
             }
             if k == ir::IN_CHUNK as u32 {
                 // A strip-mined loop's chunk end, through the tick budget; the loop's own end where
                 // the body prints no tick. The helper counts in 64-bit two's complement.
-                let eop = b.oper_pool[(rv.a + 1) as usize];
+                let eop = b.oper_arg((rv.a + 1) as usize);
                 if !self.ticks_on(b) {
                     return self.emit_operand(b, eop, dst);
                 }
@@ -18474,7 +18450,7 @@ extend CEmit {
                 let mut ok = self.ty_c(b.module, rv.target, "", dst);
                 dst.push_str(")__sc_chunk_end(&__sc_spc, ");
                 dst.push_str(wide);
-                ok = ok && self.emit_operand(b, b.oper_pool[rv.a as usize], dst);
+                ok = ok && self.emit_operand(b, b.oper_arg(rv.a as usize), dst);
                 dst.push_str(", ");
                 dst.push_str(wide);
                 ok = ok && self.emit_operand(b, eop, dst);
@@ -18491,7 +18467,7 @@ extend CEmit {
         if rv.kind == ir::RV_DYN {
             // Borrowed erasure: the operand is already a pointer. Owned erasures (Box payloads,
             // boxed closure envs) are statement-level (emit_stmt intercepts them).
-            let oty = b.operands.at(rv.a as usize).ty;
+            let oty = b.operand(rv.a).ty;
             let mut om = b.module;
             let mut ot = oty;
             self.rty(b, oty, &mut om, &mut ot);
@@ -18596,7 +18572,7 @@ extend CEmit {
     // `(View){ .ptr = <base storage> + lo, .len = (<hi>|<container len>) [+1] - lo }`: str,
     // Slice-family instances (ptr/len members) and fixed arrays slice structurally.
     fn emit_slice(self: &mut Self, b: &ir::CoreBody, rv: &ir::Rvalue, dst: &mut String) bool {
-        let bpl = *b.places.at(rv.a as usize);
+        let bpl = b.place(rv.a);
         let mut rm = b.module;
         let mut rt = bpl.ty;
         self.rty(b, bpl.ty, &mut rm, &mut rt);
@@ -18741,8 +18717,8 @@ extend CEmit {
             if !ok {
                 break;
             }
-            let opid9 = b.oper_pool[(rv.a + i) as usize];
-            let aty9 = b.operands.at(opid9 as usize).ty;
+            let opid9 = b.oper_arg((rv.a + i) as usize);
+            let aty9 = b.operand(opid9).ty;
             if aty9 != TYPE_NONE && self.erased(b, aty9) {
                 // Zero-sized captures have no env member (see the env struct).
                 continue;
@@ -18753,7 +18729,7 @@ extend CEmit {
                 break;
             }
             let by_ref = ((cf.mut_caps | cf.ref_caps) >> i as u64 & 1u64) != 0;
-            let op = *b.operands.at(opid9 as usize);
+            let op = b.operand(opid9);
             if !by_ref && lhs.len() != 0 && (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && self.rty_y(b, aty9).kind == TypeKind::TYPE_ARRAY {
                 let mut mem = self.sget();
                 mem.push_string(lhs);
@@ -18777,7 +18753,7 @@ extend CEmit {
                 }
                 // A `restrict` parameter's address is a pointer to a `restrict`-qualified object, which
                 // the member's type is not: C converts it through `void *` without the qualifier.
-                let pl = *b.places.at(op.data as usize);
+                let pl = b.place(op.data);
                 if pl.proj_len == 0 && self.restrict_param(b, pl.base) {
                     dst.push_str("(void *)");
                 }
@@ -18802,7 +18778,7 @@ extend CEmit {
         }
         let cf = unsafe &*(*self.p().module_ast_const(rv.item.module)).closure_fact(rv.item.node);
         for i in 0..rv.b {
-            let op = *b.operands.at(b.oper_pool[(rv.a + i) as usize] as usize);
+            let op = b.operand(b.oper_arg((rv.a + i) as usize));
             let by_ref = ((cf.mut_caps | cf.ref_caps) >> i as u64 & 1u64) != 0;
             if !by_ref && (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && self.rty_y(b, op.ty).kind == TypeKind::TYPE_ARRAY {
                 return true;
@@ -18876,7 +18852,7 @@ extend CEmit {
                     dst,
                 );
                 dst.push_str(" = { ");
-                ok = self.emit_operand(b, b.oper_pool[rv.a as usize], dst);
+                ok = self.emit_operand(b, b.oper_arg(rv.a as usize), dst);
                 dst.push_str(" } }");
                 return ok;
             }
@@ -18889,7 +18865,7 @@ extend CEmit {
                 dst.push_string(&tag);
                 let mut vmat9: u32 = 0;
                 for i in 0..rv.b {
-                    let aty9 = b.operands.at(b.oper_pool[(rv.a + i) as usize] as usize).ty;
+                    let aty9 = b.operand(b.oper_arg((rv.a + i) as usize)).ty;
                     if !(aty9 != TYPE_NONE && self.erased(b, aty9)) {
                         vmat9 += 1;
                     }
@@ -18959,11 +18935,11 @@ extend CEmit {
             if !ok {
                 break;
             }
-            let opid = b.oper_pool[(rv.a + i) as usize];
+            let opid = b.oper_arg((rv.a + i) as usize);
             if opid == ir::IR_NONE {
                 continue;
             }
-            let aty = b.operands.at(opid as usize).ty;
+            let aty = b.operand(opid).ty;
             if aty != TYPE_NONE && self.erased(b, aty) {
                 continue;
             }
@@ -19701,10 +19677,10 @@ extend CEmit {
         if t.callee.node == NODE_NONE || t.args_len == 0 || self.mg.in_interface(t.callee.module, t.callee.node) == NODE_NONE {
             return ir::IR_NONE;
         }
-        let a0 = b.oper_pool[t.args_start as usize];
+        let a0 = b.oper_arg(t.args_start as usize);
         let mut om0 = b.module;
-        let mut ot0 = b.operands.at(a0 as usize).ty;
-        self.rty(b, b.operands.at(a0 as usize).ty, &mut om0, &mut ot0);
+        let mut ot0 = b.operand(a0).ty;
+        self.rty(b, b.operand(a0).ty, &mut om0, &mut ot0);
         let mut y0 = *unsafe (*self.p().module_ast_const(om0)).type_at(ot0);
         let mut n: u32 = 0;
         while (y0.kind == TypeKind::TYPE_REFERENCE || y0.kind == TypeKind::TYPE_POINTER) && n < 4 {
@@ -19746,7 +19722,7 @@ extend CEmit {
     // return's value, an unreachable abort) with NO control transfer: the structured driver owns
     // every goto, break, continue, and fall-through. GOTO and SWITCH carry no effect here.
     fn emit_term_effect(self: &mut Self, o: &mut String, b: &ir::CoreBody, bi: u32) bool {
-        let t = &b.blocks.at(bi as usize).term;
+        let t = &b.block(bi).term;
         if t.kind == ir::TM_GOTO {
             return true;
         }
@@ -19756,7 +19732,7 @@ extend CEmit {
             if !*self.sx_drop.at(bi as usize) {
                 return true;
             }
-            let pl = *b.places.at(t.a as usize);
+            let pl = b.place(t.a);
             let mut rm = b.module;
             let mut rt = pl.ty;
             self.rty(b, pl.ty, &mut rm, &mut rt);
@@ -19876,8 +19852,8 @@ extend CEmit {
                     o.push_str("  return (");
                     o.push_string(&self.mret);
                     o.push_str("){0};\n");
-                } else if b.returns == 1 && !self.erased(b, b.locals.at(0).ty) {
-                    let k = self.c128_of(b, b.locals.at(0).ty);
+                } else if b.returns == 1 && !self.erased(b, b.local(0).ty) {
+                    let k = self.c128_of(b, b.local(0).ty);
                     o.push_str(
                         mbe::if_s(
                             k == 0,
@@ -19885,7 +19861,7 @@ extend CEmit {
                             mbe::if_s(k == 1, "  return SC_C128_IN_S((", "  return SC_C128_IN_U(("),
                         ),
                     );
-                    if !self.ty_c(b.module, b.locals.at(0).ty, "", o) {
+                    if !self.ty_c(b.module, b.local(0).ty, "", o) {
                         return false;
                     }
                     o.push_str("){");
@@ -19911,11 +19887,11 @@ extend CEmit {
                 o.push_str(" __ar; memcpy(__ar._a, _0, sizeof(__ar._a)); return __ar; }\n");
             } else if b.returns == 1 {
                 // A declared `void` return counts as one UNIT slot: no value to spell.
-                if self.erased(b, b.locals.at(0).ty) {
+                if self.erased(b, b.local(0).ty) {
                     o.push_str("  return;\n");
                 } else {
                     // A 128-bit integer returns as C's `__int128` (`Mangler::ret_ctype`).
-                    let k = self.c128_of(b, b.locals.at(0).ty);
+                    let k = self.c128_of(b, b.local(0).ty);
                     o.push_str(
                         mbe::if_s(
                             k == 0,
@@ -19933,10 +19909,7 @@ extend CEmit {
                 }
                 let mut has_arr = false;
                 for r in 0..b.returns {
-                    has_arr = has_arr || !self.erased(b, b.locals.at(r as usize).ty) && self.arr_n(
-                        b,
-                        b.locals.at(r as usize).ty,
-                    ) >= 0;
+                    has_arr = has_arr || !self.erased(b, b.local(r).ty) && self.arr_n(b, b.local(r).ty) >= 0;
                 }
                 if has_arr {
                     // C initializes no array member from an array: the carrier is filled member by
@@ -19945,10 +19918,10 @@ extend CEmit {
                     o.push_string(&self.mret);
                     o.push_str(" __ar;");
                     for r in 0..b.returns {
-                        if self.erased(b, b.locals.at(r as usize).ty) {
+                        if self.erased(b, b.local(r).ty) {
                             continue;
                         }
-                        if self.arr_n(b, b.locals.at(r as usize).ty) >= 0 {
+                        if self.arr_n(b, b.local(r).ty) >= 0 {
                             o.push_str(" memcpy(__ar._");
                             o.push_u64(r);
                             o.push_str(", _");
@@ -19979,7 +19952,7 @@ extend CEmit {
                 o.push_str("){ ");
                 let mut re9: u32 = 0;
                 for r in 0..b.returns {
-                    if self.erased(b, b.locals.at(r as usize).ty) {
+                    if self.erased(b, b.local(r).ty) {
                         continue;
                     }
                     if re9 != 0 {
@@ -20012,7 +19985,7 @@ extend CEmit {
             return true;
         }
         if t.kind == ir::TM_ASSERT {
-            if self.assert_holds_const(b, t) {
+            if t.proved == ir::CP_ASSUME || self.assert_holds_const(b, t) {
                 return true;
             }
             let src = self.p().modules.at(b.module as usize).source.as_str();
@@ -20033,12 +20006,8 @@ extend CEmit {
             o.push_str(") { ");
             if t.args_len == 4 {
                 // The assert_eq/ne expression spellings ride as CK_STR constants [2] and [3].
-                let lsp = *b.constants.at(
-                    b.operands.at(b.oper_pool[(t.args_start + 2) as usize] as usize).data as usize,
-                );
-                let rsp = *b.constants.at(
-                    b.operands.at(b.oper_pool[(t.args_start + 3) as usize] as usize).data as usize,
-                );
+                let lsp = b.constant(b.operand(b.oper_arg((t.args_start + 2) as usize)).data);
+                let rsp = b.constant(b.operand(b.oper_arg((t.args_start + 3) as usize)).data);
                 o.push_str("fprintf(stderr, \"assertion failed: `");
                 push_assert_src(src.slice(lsp.raw.start as usize, lsp.raw.end as usize), ESC_FMT, o);
                 if t.sw_len == 2 {
@@ -20048,11 +20017,11 @@ extend CEmit {
                 }
                 push_assert_src(src.slice(rsp.raw.start as usize, rsp.raw.end as usize), ESC_FMT, o);
                 o.push_str("`\\n\"); ");
-                ok = self.assert_value_line(o, b, "left: ", b.oper_pool[t.args_start as usize]) && self.assert_value_line(
+                ok = self.assert_value_line(o, b, "left: ", b.oper_arg(t.args_start as usize)) && self.assert_value_line(
                     o,
                     b,
                     "right:",
-                    b.oper_pool[(t.args_start + 1) as usize],
+                    b.oper_arg((t.args_start + 1) as usize),
                 );
                 if !ok {
                     return false;
@@ -20063,7 +20032,7 @@ extend CEmit {
                 if msg {
                     self.mg.need_name(fnv("str"), true);
                     o.push_str("const str __scm = ");
-                    if !self.emit_operand(b, b.oper_pool[t.args_start as usize], o) {
+                    if !self.emit_operand(b, b.oper_arg(t.args_start as usize), o) {
                         return false;
                     }
                     o.push_str("; ");
@@ -20101,18 +20070,27 @@ extend CEmit {
             if dyn_recv != ir::IR_NONE && !self.dyn_request(om0, ot0) {
                 return false;
             }
+            if dyn_recv == ir::IR_NONE && t.proved == ir::CP_BOUNDS && t.callee.node != NODE_NONE {
+                let pr = self.emit_proved_bounds_call(b, t, o);
+                if pr == 1 {
+                    return true;
+                }
+                if pr == 2 {
+                    return false;
+                }
+            }
             if self.collect_demand && dyn_recv == ir::IR_NONE {
                 self.collect_extern_proto(t.callee);
             }
             // a forwarded destination: this call spells `f(..)` at its single read instead of storing
             // to a temporary, so it emits nothing here and builds the expression into sx_call_str.
             let mut fwd_r = ir::IR_NONE;
-            if t.dests_len == 1 && b.places.at(b.dest_pool[t.dests_start as usize] as usize).proj_len == 0 {
-                let rb = b.places.at(b.dest_pool[t.dests_start as usize] as usize).base;
+            if t.dests_len == 1 && b.place(b.dest_arg(t.dests_start as usize)).proj_len == 0 {
+                let rb = b.place(b.dest_arg(t.dests_start as usize)).base;
                 if *self.sx_call_fwd.at(rb as usize) {
                     fwd_r = rb;
                     // The result is used in place: C needs its complete type at the call.
-                    self.mg.need_ty(b.module, b.locals.at(rb as usize).ty);
+                    self.mg.need_ty(b.module, b.local(rb).ty);
                 }
             }
             // Destination analysis up front (no text): the common call then spells straight into
@@ -20123,8 +20101,8 @@ extend CEmit {
             let mut fuse_sub = false;
             let mut droot: u32 = 0;
             if t.dests_len == 1 && fwd_r == ir::IR_NONE {
-                let dp = b.dest_pool[t.dests_start as usize];
-                let dty = b.places.at(dp as usize).ty;
+                let dp = b.dest_arg(t.dests_start as usize);
+                let dty = b.place(dp).ty;
                 want = !self.erased(b, dty);
                 if dty == TYPE_NONE && t.callee.node != NODE_NONE {
                     // Untyped dest: the callee's declared return count decides, and results that
@@ -20133,14 +20111,14 @@ extend CEmit {
                     let fd9 = unsafe (*ca9).at_const(t.callee.node);
                     want = fd9.kind == NodeKind::NODE_FUNCTION && unsafe (*ca9).ext(t.callee.node).function.returns.len != 0 && !self.pack_void(
                         b,
-                        b.places.at(dp as usize).base,
+                        b.place(dp).base,
                     );
                 } else if dty == TYPE_NONE && t.a != ir::IR_NONE {
                     // A function value's several results: its result pack.
                     let mut pk9 = self.sget();
-                    want = self.mg.fn_ret_pack(b.module, b.operands.at(t.a as usize).ty, &mut pk9) && !self.pack_void(
+                    want = self.mg.fn_ret_pack(b.module, b.operand(t.a).ty, &mut pk9) && !self.pack_void(
                         b,
-                        b.places.at(dp as usize).base,
+                        b.place(dp).base,
                     );
                     self.sput(pk9);
                 }
@@ -20150,7 +20128,7 @@ extend CEmit {
                     arrdst = self.mg.ret_pack(b.module, &rtys, &mut arrty);
                 }
                 if want && !arrdst {
-                    let pl = *b.places.at(dp as usize);
+                    let pl = b.place(dp);
                     droot = *self.sx_coal.at(pl.base as usize);
                     fuse_sub = pl.proj_len == 0 && *self.sx_fuse.at(droot as usize) && !*self.sx_declared.at(
                         droot as usize,
@@ -20171,7 +20149,7 @@ extend CEmit {
                     sink.push_str("  ");
                 }
                 if t.dests_len == 1 && fwd_r == ir::IR_NONE {
-                    let dp = b.dest_pool[t.dests_start as usize];
+                    let dp = b.dest_arg(t.dests_start as usize);
                     if want && arrdst {
                         ok = self.emit_place(b, dp, &mut dplace);
                     } else if want {
@@ -20180,7 +20158,7 @@ extend CEmit {
                             ok = self.emit_place(b, dp, &mut lhs);
                             if ok {
                                 let mut decl = self.sget();
-                                let lty = b.locals.at(droot as usize).ty;
+                                let lty = b.local(droot).ty;
                                 if lty == TYPE_NONE {
                                     ok = self.untyped_ret_struct(b, droot, &mut decl);
                                     if ok {
@@ -20217,7 +20195,7 @@ extend CEmit {
                 // statement's closes the conversion's.
                 let mut c128: u8 = 0;
                 if ok && t.dests_len == 1 {
-                    let dty = b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty;
+                    let dty = b.place(b.dest_arg(t.dests_start as usize)).ty;
                     c128 = self.c128_of(b, dty);
                     if c128 != 0 {
                         sink.push_str("SC_C128_OUT(");
@@ -20226,7 +20204,7 @@ extend CEmit {
                     }
                 }
                 if ok && t.callee.node == NODE_NONE {
-                    let cop = *b.operands.at(t.a as usize);
+                    let cop = b.operand(t.a);
                     let mut cmV = b.module;
                     let mut ctV = cop.ty;
                     let mut envV: usize = 0;
@@ -20274,7 +20252,7 @@ extend CEmit {
                 } else if ok {
                     if t.dests_len == 1 && self.extern_fn(t.callee) && self.wrap_ptr(
                         b,
-                        b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty,
+                        b.place(b.dest_arg(t.dests_start as usize)).ty,
                     ) {
                         // C declares the result a pointer to the array itself: convert the value.
                         sink.push_str("(void *)");
@@ -20307,7 +20285,7 @@ extend CEmit {
                             na9 += 1;
                             continue;
                         }
-                        let opid2 = b.oper_pool[(t.args_start + i) as usize];
+                        let opid2 = b.oper_arg((t.args_start + i) as usize);
                         if self.arg_slot_erased(b, t.callee, i, opid2) {
                             // Zero-sized by-value argument: no C slot (operands are pure).
                             continue;
@@ -20370,6 +20348,301 @@ extend CEmit {
             return ok;
         }
         return self.fail("terminator");
+    }
+
+    // Emit a prover-verified std container bounds/range/slice/set `TM_CALL` directly as unchecked C
+    // pointer arithmetic / slice construction (zero bounds-check branch). Returns 0 to fall back to
+    // the normal call, 1 when emitted, 2 on error.
+    fn emit_proved_bounds_call(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator, o: &mut String) u8 {
+        let sbk = inl::std_bounds_kind(self.p(), t.callee, t.args_len);
+        if sbk == ir::SBK_NONE {
+            return 0;
+        }
+        let op0 = b.oper_arg(t.args_start as usize);
+        let aty0 = b.operand(op0).ty;
+        if aty0 != TYPE_NONE {
+            let mut rm0 = b.module;
+            let mut rt0 = TYPE_NONE;
+            if self.mg.resolve(b.module, aty0, &mut rm0, &mut rt0) {
+                let y0 = *unsafe (*self.p().module_ast_const(rm0)).type_at(rt0);
+                if y0.kind == TypeKind::TYPE_REFERENCE || y0.kind == TypeKind::TYPE_POINTER {
+                    self.mg.need_ty(rm0, y0.as_data.elem);
+                } else {
+                    self.mg.need_ty(rm0, rt0);
+                }
+            }
+        }
+        if sbk == ir::SBK_ARR_ELEM_PTR || sbk == ir::SBK_ARR_RANGE_SLICE || sbk == ir::SBK_ARR_SET {
+            // Erased zero-sized array has no `.data` field in C: fall back.
+            let mut rm0 = b.module;
+            let mut rt0 = TYPE_NONE;
+            if aty0 != TYPE_NONE && self.mg.resolve(b.module, aty0, &mut rm0, &mut rt0) {
+                let y0 = *unsafe (*self.p().module_ast_const(rm0)).type_at(rt0);
+                let arr_t = if y0.kind == TypeKind::TYPE_REFERENCE || y0.kind == TypeKind::TYPE_POINTER {
+                    y0.as_data.elem
+                } else {
+                    rt0
+                };
+                if self.mg.is_zst(rm0, arr_t) {
+                    return 0;
+                }
+            }
+        }
+        if sbk == ir::SBK_ELEM_SET || sbk == ir::SBK_SLICE_SET || sbk == ir::SBK_ARR_SET {
+            let op1 = b.oper_arg((t.args_start + 1) as usize);
+            let op2 = b.oper_arg((t.args_start + 2) as usize);
+            let aty2 = b.operand(op2).ty;
+            let mut em = b.module;
+            let mut et = TYPE_NONE;
+            if aty2 == TYPE_NONE || !self.mg.resolve(b.module, aty2, &mut em, &mut et) {
+                return 0;
+            }
+            if self.is_destructible(em, et) || self.erased(b, aty2) || self.arr_n(b, aty2) > 0 {
+                return 0;
+            }
+            let mut recv = self.sget();
+            let mut idx = self.sget();
+            let mut val = self.sget();
+            let ok = self.emit_call_arg(b, t.callee, 0, op0, &mut recv) && self.emit_call_arg(
+                b,
+                t.callee,
+                1,
+                op1,
+                &mut idx,
+            ) && self.emit_call_arg_v(b, t.callee, 2, op2, &mut val);
+            if ok {
+                o.push_str("  (");
+                o.push_string(&recv);
+                if sbk == ir::SBK_SLICE_SET {
+                    o.push_str(").ptr[");
+                } else if sbk == ir::SBK_ARR_SET {
+                    o.push_str(")->data[");
+                } else {
+                    o.push_str(")->ptr[");
+                }
+                o.push_string(&idx);
+                o.push_str("] = ");
+                o.push_string(&val);
+                o.push_str(";\n");
+            }
+            self.sput(recv);
+            self.sput(idx);
+            self.sput(val);
+            return if ok {
+                1u8
+            } else {
+                2u8
+            };
+        }
+        if t.dests_len != 1 {
+            return 0;
+        }
+        let dp = b.dest_arg(t.dests_start as usize);
+        let dty = b.place(dp).ty;
+        if dty == TYPE_NONE || self.erased(b, dty) || self.arr_n(b, dty) > 0 {
+            return 0;
+        }
+        self.mg.need_ty(b.module, dty);
+        let pl = b.place(dp);
+        let droot = *self.sx_coal.at(pl.base as usize);
+        let fuse_sub = pl.proj_len == 0 && *self.sx_fuse.at(droot as usize) && !*self.sx_declared.at(droot as usize);
+        let mut lhs = self.sget();
+        let mut ok = self.emit_place(b, dp, &mut lhs);
+        if !ok {
+            self.sput(lhs);
+            return 2;
+        }
+        let mut recv = self.sget();
+        ok = self.emit_call_arg(b, t.callee, 0, op0, &mut recv);
+        if !ok {
+            self.sput(lhs);
+            self.sput(recv);
+            return 2;
+        }
+        if sbk == ir::SBK_ELEM_PTR || sbk == ir::SBK_ARR_ELEM_PTR || sbk == ir::SBK_STR_BYTE_AT {
+            let op1 = b.oper_arg((t.args_start + 1) as usize);
+            let mut idx = self.sget();
+            ok = self.emit_call_arg(b, t.callee, 1, op1, &mut idx);
+            if ok {
+                let mut zst_elem = false;
+                if sbk == ir::SBK_ELEM_PTR {
+                    let mut rm = b.module;
+                    let mut rt = TYPE_NONE;
+                    if self.mg.resolve(b.module, dty, &mut rm, &mut rt) {
+                        let ry = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+                        if ry.kind == TypeKind::TYPE_REFERENCE || ry.kind == TypeKind::TYPE_POINTER {
+                            zst_elem = self.mg.is_zst(rm, ry.as_data.elem);
+                        }
+                    }
+                }
+                o.push_str("  ");
+                if fuse_sub {
+                    let mut decl = self.sget();
+                    ok = self.ty_c(b.module, dty, &lhs, &mut decl);
+                    if ok {
+                        self.sx_declared.set(droot as usize, true);
+                        o.push_string(&decl);
+                    }
+                    self.sput(decl);
+                } else {
+                    o.push_string(&lhs);
+                }
+                if ok {
+                    o.push_str(" = ");
+                    if sbk == ir::SBK_STR_BYTE_AT {
+                        o.push_str("((");
+                        o.push_string(&recv);
+                        o.push_str(")->ptr[");
+                        o.push_string(&idx);
+                        o.push_str("]);\n");
+                    } else if sbk == ir::SBK_ARR_ELEM_PTR {
+                        o.push_str("(&(");
+                        o.push_string(&recv);
+                        o.push_str(")->data[");
+                        o.push_string(&idx);
+                        o.push_str("]);\n");
+                    } else if zst_elem {
+                        o.push_str("((");
+                        o.push_string(&recv);
+                        o.push_str(")->ptr);\n");
+                    } else {
+                        o.push_str("((");
+                        o.push_string(&recv);
+                        o.push_str(")->ptr + (");
+                        o.push_string(&idx);
+                        o.push_str("));\n");
+                    }
+                }
+            }
+            self.sput(idx);
+            self.sput(lhs);
+            self.sput(recv);
+            return if ok {
+                1u8
+            } else {
+                2u8
+            };
+        }
+        if sbk == ir::SBK_STR_SLICE {
+            let op1 = b.oper_arg((t.args_start + 1) as usize);
+            let op2 = b.oper_arg((t.args_start + 2) as usize);
+            let mut lo = self.sget();
+            let mut hi = self.sget();
+            let mut rty_s = self.sget();
+            ok = self.emit_call_arg(b, t.callee, 1, op1, &mut lo) && self.emit_call_arg(b, t.callee, 2, op2, &mut hi) && self.ty_c(
+                b.module,
+                dty,
+                "",
+                &mut rty_s,
+            );
+            if ok && fuse_sub {
+                let mut decl = self.sget();
+                ok = self.ty_c(b.module, dty, &lhs, &mut decl);
+                if ok {
+                    self.sx_declared.set(droot as usize, true);
+                    o.push_str("  ");
+                    o.push_string(&decl);
+                    o.push_str(";\n");
+                }
+                self.sput(decl);
+            }
+            if ok {
+                o.push_str("  { size_t __sc_lo = (");
+                o.push_string(&lo);
+                o.push_str("); size_t __sc_hi = (");
+                o.push_string(&hi);
+                o.push_str("); ");
+                o.push_string(&lhs);
+                o.push_str(" = (");
+                o.push_string(&rty_s);
+                o.push_str("){ .ptr = (");
+                o.push_string(&recv);
+                o.push_str(")->ptr + __sc_lo, .len = __sc_hi - __sc_lo }; }\n");
+            }
+            self.sput(lo);
+            self.sput(hi);
+            self.sput(rty_s);
+            self.sput(lhs);
+            self.sput(recv);
+            return if ok {
+                1u8
+            } else {
+                2u8
+            };
+        }
+        if sbk == ir::SBK_RANGE_SLICE || sbk == ir::SBK_ARR_RANGE_SLICE {
+            let op1 = b.oper_arg((t.args_start + 1) as usize);
+            let r_ty = b.operand(op1).ty;
+            self.mg.need_ty(b.module, r_ty);
+            let mut zst_elem = false;
+            {
+                let mut rm = b.module;
+                let mut rt = TYPE_NONE;
+                if self.mg.resolve(b.module, dty, &mut rm, &mut rt) {
+                    let ry = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+                    if ry.kind == TypeKind::TYPE_INSTANCE {
+                        let inst = unsafe (*self.p().module_ast_const(rm)).instance(ry.as_data.inst);
+                        if inst.n != 0 {
+                            zst_elem = self.mg.is_zst(rm, inst.args[0]);
+                        }
+                    }
+                }
+            }
+            let mut rng = self.sget();
+            let mut rng_ty = self.sget();
+            let mut rty_s = self.sget();
+            ok = self.emit_call_arg(b, t.callee, 1, op1, &mut rng) && self.ty_c(b.module, r_ty, "", &mut rng_ty) && self.ty_c(
+                b.module,
+                dty,
+                "",
+                &mut rty_s,
+            );
+            if ok && fuse_sub {
+                let mut decl = self.sget();
+                ok = self.ty_c(b.module, dty, &lhs, &mut decl);
+                if ok {
+                    self.sx_declared.set(droot as usize, true);
+                    o.push_str("  ");
+                    o.push_string(&decl);
+                    o.push_str(";\n");
+                }
+                self.sput(decl);
+            }
+            if ok {
+                o.push_str("  { ");
+                o.push_string(&rng_ty);
+                o.push_str(" __sc_r = (");
+                o.push_string(&rng);
+                o.push_str("); size_t __sc_hi = __sc_r.end + (size_t)__sc_r.inclusive; ");
+                o.push_string(&lhs);
+                o.push_str(" = (");
+                o.push_string(&rty_s);
+                o.push_str("){ .ptr = (");
+                o.push_string(&recv);
+                if sbk == ir::SBK_ARR_RANGE_SLICE {
+                    o.push_str(")->data");
+                } else {
+                    o.push_str(")->ptr");
+                }
+                if !zst_elem {
+                    o.push_str(" + __sc_r.start");
+                }
+                o.push_str(", .len = __sc_hi - __sc_r.start }; }\n");
+            }
+            self.sput(rng);
+            self.sput(rng_ty);
+            self.sput(rty_s);
+            self.sput(lhs);
+            self.sput(recv);
+            return if ok {
+                1u8
+            } else {
+                2u8
+            };
+        }
+        self.sput(lhs);
+        self.sput(recv);
+        return 0;
     }
 }
 
@@ -21281,8 +21554,8 @@ const fn straight(b: &ir::CoreBody, cf: &cfl::CFlow, bd: u32, bu: u32, di: u32, 
         return di < ui;
     }
     let mut k = bd;
-    for _ in 0..b.blocks.len() {
-        let t = &b.blocks.at(k as usize).term;
+    for _ in 0..b.blocks_len() {
+        let t = &b.block(k).term;
         if t.kind != ir::TM_CALL && t.kind != ir::TM_GOTO || t.t0 == ir::IR_NONE || cf.preds[cf.thread[t.t0 as usize] as usize] != 1 {
             return false;
         }
@@ -21296,11 +21569,11 @@ const fn straight(b: &ir::CoreBody, cf: &cfl::CFlow, bd: u32, bu: u32, di: u32, 
 
 // The whole local operand `x` names, or IR_NONE (a constant, a projection).
 const fn lf_local(b: &ir::CoreBody, x: u32) u32 {
-    let o = *b.operands.at(x as usize);
-    if o.kind != ir::OP_COPY && o.kind != ir::OP_MOVE || b.places.at(o.data as usize).proj_len != 0 {
+    let o = b.operand(x);
+    if o.kind != ir::OP_COPY && o.kind != ir::OP_MOVE || b.place(o.data).proj_len != 0 {
         return ir::IR_NONE;
     }
-    return b.places.at(o.data as usize).base;
+    return b.place(o.data).base;
 }
 
 // The lane type of a lane mask of lanes `bt`: the unsigned integer of its width.

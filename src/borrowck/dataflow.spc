@@ -57,22 +57,22 @@ extend Cfg {
     /// Reset-and-fill in place, keeping vector capacity across bodies (the reusable-context path).
     pub(package) fn build_into(self: &mut Self, b: &ir::CoreBody) {
         let c = self; // keep the body below identical to the by-value builder
-        let n = b.blocks.len() as u32;
+        let n = b.blocks_len() as u32;
         c.nblocks = n;
-        c.succ.truncate(0);
-        c.succ_start.truncate(0);
-        c.pred.truncate(0);
-        c.pred_start.truncate(0);
+        c.succ.clear_copy();
+        c.succ_start.clear_copy();
+        c.pred.clear_copy();
+        c.pred_start.clear_copy();
         for bi in 0..n {
             c.succ_start.push(c.succ.len() as u32);
-            let t = b.blocks.at(bi as usize).term;
+            let t = b.block(bi).term;
             if t.kind == ir::TM_GOTO || t.kind == ir::TM_CALL || t.kind == ir::TM_ASSERT || t.kind == ir::TM_DROP {
                 if t.t0 != ir::IR_NONE {
                     c.succ.push(t.t0);
                 }
             } else if t.kind == ir::TM_SWITCH {
                 for i in 0..t.sw_len {
-                    let tgt = (b.switch_pool[(t.sw_start + i) as usize] & 0xFFFFFFFFu64) as u32;
+                    let tgt = (b.switch_pair((t.sw_start + i) as usize) & 0xFFFFFFFFu64) as u32;
                     c.succ.push(tgt);
                 }
                 if t.t0 != ir::IR_NONE {
@@ -83,27 +83,24 @@ extend Cfg {
         c.succ_start.push(c.succ.len() as u32);
         // Reverse postorder + back-edge detection from the entry (iterative three-color DFS).
         // On a DAG, RPO is a topological order, so one forward dataflow pass is the fixpoint.
-        c.rpo.truncate(0);
-        c.rpo_pos.truncate(0);
+        c.rpo.clear_copy();
         c.acyclic = true;
-        for _i in 0..n {
-            c.rpo_pos.push(0xFFFFFFFFu32);
-        }
+        c.rpo_pos.assign_fill(n as usize, 0xFFFFFFFFu32);
         if n == 0 {
             return;
         }
-        c.s_color.truncate(0);
-        c.s_color.resize_default(n as usize);
-        c.s_stack.truncate(0);
+        c.s_color.assign_fill(n as usize, 0);
+        c.s_stack.clear_copy();
         c.s_stack.push(b.entry as u64 << 32);
         c.s_color.set(b.entry as usize, 1);
         while c.s_stack.len() != 0 {
             let fr = c.s_stack[c.s_stack.len() - 1];
             let node = (fr >> 32) as u32;
             let ei = (fr & 0xFFFFFFFFu64) as u32;
-            if c.succ_start[node as usize] + ei < c.succ_start[node as usize + 1] {
+            let s0 = c.succ_start[node as usize];
+            if s0 + ei < c.succ_start[node as usize + 1] {
                 c.s_stack.set(c.s_stack.len() - 1, fr + 1);
-                let t = c.succ[(c.succ_start[node as usize] + ei) as usize];
+                let t = c.succ[(s0 + ei) as usize];
                 let col = c.s_color[t as usize];
                 if col == 1 {
                     c.acyclic = false;
@@ -560,8 +557,8 @@ extend MoveFlow {
         // Seed the entry block.
         mf.s_scratch.truncate(0);
         mf.s_sub.truncate(0);
-        for l in 0..b.locals.len() {
-            let st = b.locals.at(l).storage;
+        for l in 0..b.locals_len() {
+            let st = b.local(l as u32).storage;
             let is_ret = l as u32 < b.returns;
             if (st == ir::LS_ARG || st == ir::LS_STATIC_REF) && !is_ret {
                 let root = forest.local_root[l];

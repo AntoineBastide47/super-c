@@ -162,6 +162,7 @@ pub(package) struct Lowerer {
     pub(package) module: ModuleId,
     pub(package) src: str<'static>,
     pub(package) body: ir::CoreBody,
+    t: ir::CoreTables,
     pub(package) err: str<'static>, // first unsupported-construct reason ("" = ok)
     pub(package) err_node: NodeId, // the node that failed (diagnostic snippet in the SC_CORE_IR report)
     /// A program error found while lowering an instance (NODE_NONE when none): a vector index list
@@ -260,6 +261,7 @@ pub(package) struct Lowerer {
 /// their own lowering. `Lowerer::take_kept` makes it a Lowerer again for the consumers that need one.
 pub(package) struct KeptBody {
     pub(package) body: ir::CoreBody,
+    t: ir::CoreTables,
     pub(package) closures: Vector<NodeId>,
 }
 
@@ -426,6 +428,7 @@ extend Lowerer {
             module: module,
             src: sp,
             body: ir::CoreBody::new(DefId { module: module, node: owner }, module),
+            t: ir::CoreTables::empty(),
             err_node: NODE_NONE,
             user_err: NODE_NONE,
             list_node: NODE_NONE,
@@ -497,6 +500,10 @@ extend Lowerer {
     // heap capacity. Module context (f/pkg/src) and a caller-staged instance `env` survive. A fresh
     // Lowerer passes through as a no-op, so single-use callers are unchanged.
     fn begin_body(self: &mut Self, owner: NodeId) {
+        if self.t.locals.capacity() == 0 {
+            self.t = self.body.unseal();
+        }
+        self.t.clear();
         self.body.clear(DefId { module: self.module, node: owner }, self.module);
         self.err = "";
         self.err_node = NODE_NONE;
@@ -624,7 +631,7 @@ extend Lowerer {
         if op == ir::IR_NONE {
             return;
         }
-        let k = self.body.operands.at(op as usize).kind;
+        let k = self.t.operands.at(op as usize).kind;
         if k != ir::OP_MOVE && k != ir::OP_COPY {
             return;
         }
@@ -678,44 +685,44 @@ extend Lowerer {
     // ---- block builder ----------------------------------------------------------------------------
 
     fn open_block(self: &mut Self) ir::BlockId {
-        return self.body.add_block();
+        return self.t.add_block();
     }
 
     // Seal the open block with `t` and continue in `next` (its statement run starts now).
     const fn seal(self: &mut Self, t: ir::Terminator, next: ir::BlockId) {
         let b = self.cur as usize;
-        if !self.body.blocks[b].sealed {
-            self.body.blocks[b].stmt_start = self.run_start;
-            self.body.blocks[b].stmt_len = self.body.statements.len() as u32 - self.run_start;
-            self.body.blocks[b].term = t;
-            self.body.blocks[b].sealed = true;
+        if !self.t.blocks[b].sealed {
+            self.t.blocks[b].stmt_start = self.run_start;
+            self.t.blocks[b].stmt_len = self.t.statements.len() as u32 - self.run_start;
+            self.t.blocks[b].term = t;
+            self.t.blocks[b].sealed = true;
         }
         self.cur = next;
-        self.run_start = self.body.statements.len() as u32;
+        self.run_start = self.t.statements.len() as u32;
     }
 
     // Seal an untouched (empty) block with `unreachable` without moving the write cursor.
     const fn seal_dead(self: &mut Self, b: ir::BlockId, sp: tok::Span) {
-        if !self.body.blocks[b as usize].sealed {
-            self.body.blocks[b as usize].stmt_start = self.body.statements.len() as u32;
-            self.body.blocks[b as usize].stmt_len = 0;
-            self.body.blocks[b as usize].term = ir::term0(ir::TM_UNREACHABLE, sp);
-            self.body.blocks[b as usize].sealed = true;
+        if !self.t.blocks[b as usize].sealed {
+            self.t.blocks[b as usize].stmt_start = self.t.statements.len() as u32;
+            self.t.blocks[b as usize].stmt_len = 0;
+            self.t.blocks[b as usize].term = ir::term0(ir::TM_UNREACHABLE, sp);
+            self.t.blocks[b as usize].sealed = true;
         }
     }
 
     fn stmt(self: &mut Self, s: ir::Statement) {
-        self.body.statements.push(s);
+        self.t.statements.push(s);
     }
 
     fn assign(self: &mut Self, place: ir::PlaceId, rv: ir::Rvalue, sp: tok::Span) {
-        self.body.push_assign(place, rv, sp);
+        self.t.push_assign(place, rv, sp);
     }
 
     // ---- small constructors -----------------------------------------------------------------------
 
     fn temp(self: &mut Self, ty: TypeId, sp: tok::Span) ir::LocalId {
-        return self.body.add_local(self.local_decl(ty, ir::LS_TEMP, true, sp, NODE_NONE));
+        return self.t.add_local(self.local_decl(ty, ir::LS_TEMP, true, sp, NODE_NONE));
     }
 
     // Assign `rv` to a fresh temp of its result type and return the temp's place.
@@ -723,7 +730,7 @@ extend Lowerer {
         let pl = self.place_of_local(self.temp(rv.target, sp));
         self.assign(pl, rv, sp);
         if rv.kind == ir::RV_AGGREGATE && rv.c != ir::AGG_ARRAY {
-            self.note_known(self.body.places.at(pl as usize).base, self.body.rvalues.len() as u32 - 1);
+            self.note_known(self.t.places.at(pl as usize).base, self.t.rvalues.len() as u32 - 1);
         }
         return pl;
     }
@@ -731,7 +738,7 @@ extend Lowerer {
     // Store `rv` into destination `dest` (`lower_into`) when there is one and it holds the
     // rvalue's type: WROTE. Otherwise into a fresh temp, and the operand that reads it.
     fn rv_out(self: &mut Self, dest: ir::PlaceId, rv: ir::Rvalue, sp: tok::Span) ir::OperandId {
-        if dest != ir::IR_NONE && self.body.places.at(dest as usize).ty == rv.target {
+        if dest != ir::IR_NONE && self.t.places.at(dest as usize).ty == rv.target {
             self.assign(dest, rv, sp);
             return WROTE;
         }
@@ -741,7 +748,7 @@ extend Lowerer {
     // The place a value of type `ty` lowers into: `dest` when there is one and it holds `ty`, else a
     // fresh temp's.
     fn out_place(self: &mut Self, dest: ir::PlaceId, ty: TypeId, sp: tok::Span) ir::PlaceId {
-        if dest != ir::IR_NONE && self.body.places.at(dest as usize).ty == ty {
+        if dest != ir::IR_NONE && self.t.places.at(dest as usize).ty == ty {
             return dest;
         }
         return self.place_of_local(self.temp(ty, sp));
@@ -757,31 +764,29 @@ extend Lowerer {
     }
 
     fn place_of_local(self: &mut Self, l: ir::LocalId) ir::PlaceId {
-        let ty = self.body.locals.at(l as usize).ty;
-        self.body.places.push(ir::Place { base: l, proj_start: 0, proj_len: 0, ty: ty });
-        return self.body.places.len() as u32 - 1;
+        let ty = self.t.locals.at(l as usize).ty;
+        self.t.places.push(ir::Place { base: l, proj_start: 0, proj_len: 0, ty: ty });
+        return self.t.places.len() as u32 - 1;
     }
 
     fn place_project(self: &mut Self, base: ir::PlaceId, pj: ir::Projection) ir::PlaceId {
         // Places are append-only: extending re-emits the base's projections then the new one, so a
         // projection range stays contiguous.
-        let bp = *self.body.places.at(base as usize);
-        let start = self.body.projections.len() as u32;
+        let bp = *self.t.places.at(base as usize);
+        let start = self.t.projections.len() as u32;
         for i in 0..bp.proj_len {
-            let p = *self.body.projections.at((bp.proj_start + i) as usize);
-            self.body.projections.push(p);
+            let p = *self.t.projections.at((bp.proj_start + i) as usize);
+            self.t.projections.push(p);
         }
-        self.body.projections.push(pj);
-        self.body.places.push(ir::Place { base: bp.base, proj_start: start, proj_len: bp.proj_len + 1, ty: pj.ty });
-        return self.body.places.len() as u32 - 1;
+        self.t.projections.push(pj);
+        self.t.places.push(ir::Place { base: bp.base, proj_start: start, proj_len: bp.proj_len + 1, ty: pj.ty });
+        return self.t.places.len() as u32 - 1;
     }
 
     fn const_op(self: &mut Self, c: ir::Constant) ir::OperandId {
-        self.body.constants.push(c);
-        self.body.operands.push(
-            ir::Operand { kind: ir::OP_CONST, data: self.body.constants.len() as u32 - 1, ty: c.ty },
-        );
-        return self.body.operands.len() as u32 - 1;
+        self.t.constants.push(c);
+        self.t.operands.push(ir::Operand { kind: ir::OP_CONST, data: self.t.constants.len() as u32 - 1, ty: c.ty });
+        return self.t.operands.len() as u32 - 1;
     }
 
     // A constant operand that selects no item.
@@ -796,9 +801,9 @@ extend Lowerer {
     }
 
     fn copy_op(self: &mut Self, pl: ir::PlaceId) ir::OperandId {
-        let ty = self.body.places.at(pl as usize).ty;
-        self.body.operands.push(ir::Operand { kind: ir::OP_COPY, data: pl, ty: ty });
-        return self.body.operands.len() as u32 - 1;
+        let ty = self.t.places.at(pl as usize).ty;
+        self.t.operands.push(ir::Operand { kind: ir::OP_COPY, data: pl, ty: ty });
+        return self.t.operands.len() as u32 - 1;
     }
 
     const fn rv_use(self: &Self, op: ir::OperandId, ty: TypeId) ir::Rvalue {
@@ -818,7 +823,7 @@ extend Lowerer {
         if from >= args.len {
             return op;
         }
-        let o = *self.body.operands.at(op as usize);
+        let o = *self.t.operands.at(op as usize);
         if o.kind != ir::OP_COPY && o.kind != ir::OP_MOVE || self.borrowed_arg(target, pi, o.ty) {
             return op;
         }
@@ -830,8 +835,8 @@ extend Lowerer {
         ) == 2 {
             return op;
         }
-        let pl = *self.body.places.at(o.data as usize);
-        if pl.proj_len == 0 && self.body.locals.at(pl.base as usize).storage == ir::LS_TEMP {
+        let pl = *self.t.places.at(o.data as usize);
+        if pl.proj_len == 0 && self.t.locals.at(pl.base as usize).storage == ir::LS_TEMP {
             return op;
         }
         let r = self.root_binding(a);
@@ -1002,7 +1007,7 @@ extend Lowerer {
 
     // Store operand `op` into a fresh temp and return the temp's place (for projections off values).
     fn spill(self: &mut Self, op: ir::OperandId, sp: tok::Span) ir::PlaceId {
-        let ty = self.body.operands.at(op as usize).ty;
+        let ty = self.t.operands.at(op as usize).ty;
         return self.rv_temp(self.rv_use(op, ty), sp);
     }
 
@@ -1011,17 +1016,17 @@ extend Lowerer {
     // the scope-exit drop, keyed on `key`. Drop elaboration skips non-owning types. True when the
     // operand is such a temporary.
     fn own_temp(self: &mut Self, op: ir::OperandId, key: NodeId) bool {
-        let o = *self.body.operands.at(op as usize);
+        let o = *self.t.operands.at(op as usize);
         if o.kind != ir::OP_COPY && o.kind != ir::OP_MOVE {
             return false;
         }
-        let pl = *self.body.places.at(o.data as usize);
-        let mut ld = *self.body.locals.at(pl.base as usize);
+        let pl = *self.t.places.at(o.data as usize);
+        let mut ld = *self.t.locals.at(pl.base as usize);
         if pl.proj_len != 0 || ld.storage != ir::LS_TEMP || !self.unregistered(&ld) {
             return false;
         }
         ld.decl = key;
-        self.body.locals.set(pl.base as usize, ld);
+        self.t.locals.set(pl.base as usize, ld);
         let d = self.ext.depth as usize;
         if self.ext_on(key) && d < self.scope_local_marks.len() {
             // A temporary an arm's value borrows: the last local of the scope around the arms.
@@ -1058,7 +1063,7 @@ extend Lowerer {
     // `own_temp` for an operand an operator only reads, when its type can own: a builtin, pointer
     // or reference temporary stays unregistered, so the backend folds it into its reader.
     fn own_operand(self: &mut Self, op: ir::OperandId, key: NodeId) {
-        let k = self.f.ty(self.body.operands.at(op as usize).ty).kind;
+        let k = self.f.ty(self.t.operands.at(op as usize).ty).kind;
         if k != TypeKind::TYPE_BUILTIN && k != TypeKind::TYPE_POINTER && k != TypeKind::TYPE_REFERENCE {
             let _ = self.own_temp(op, key);
         }
@@ -1101,7 +1106,7 @@ extend Lowerer {
         while i > base {
             i -= 1;
             let l = self.scope_locals[i];
-            let sp = self.body.locals.at(l as usize).span;
+            let sp = self.t.locals.at(l as usize).span;
             self.stmt(
                 ir::Statement { kind: ir::ST_STORAGE_DEAD, place: ir::IR_NONE, rvalue: ir::IR_NONE, a: l, span: sp },
             );
@@ -1234,7 +1239,7 @@ extend Lowerer {
         }
         let mut ld = ir::LocalDecl::anon(lty, ir::LS_STATIC_REF, sp);
         ld.item = d;
-        let l = self.body.add_local(ld);
+        let l = self.t.add_local(ld);
         self.item_keys.push(key);
         self.item_ix.insert(key, l);
         return l;
@@ -1255,16 +1260,14 @@ extend Lowerer {
         let rets = fd.returns;
         for i in 0..rets.len {
             let rt = self.ret_ty(unsafe self.f.list(rets)[i as usize]);
-            let _ = self.body.add_local(self.local_decl(rt, ir::LS_RET, true, sp, NODE_NONE));
+            let _ = self.t.add_local(self.local_decl(rt, ir::LS_RET, true, sp, NODE_NONE));
         }
         self.body.returns = rets.len;
         let params = fd.params;
         for i in 0..params.len {
             let pn = unsafe self.f.list(params)[i as usize];
             let pd = unsafe self.f.node(pn).as_data.parameter;
-            let l = self.body.add_local(
-                self.local_decl(self.nty(pn), ir::LS_ARG, pd.is_mutable, self.f.node(pn).span, pn),
-            );
+            let l = self.t.add_local(self.local_decl(self.nty(pn), ir::LS_ARG, pd.is_mutable, self.f.node(pn).span, pn));
             self.bind(pn, l);
         }
         self.body.args = params.len;
@@ -1288,7 +1291,7 @@ extend Lowerer {
                 ops.push(self.copy_op(self.place_of_local(rets.len + i)));
             }
             let rt = if rets.len == 1 {
-                self.body.locals.at(0).ty
+                self.t.locals.at(0).ty
             } else {
                 Ast::builtin(BuiltinType::BT_VOID)
             };
@@ -1338,7 +1341,7 @@ extend Lowerer {
         let rets = cd.returns;
         for i in 0..rets.len {
             let rt = self.ret_ty(unsafe self.f.list(rets)[i as usize]);
-            let _ = self.body.add_local(self.local_decl(rt, ir::LS_RET, true, sp, NODE_NONE));
+            let _ = self.t.add_local(self.local_decl(rt, ir::LS_RET, true, sp, NODE_NONE));
         }
         self.body.returns = rets.len;
         if rets.len == 0 && (cd.expr_body || cd.ret_infer) {
@@ -1347,21 +1350,21 @@ extend Lowerer {
             // slots
             let bt = self.nty(cd.body);
             if bt != TYPE_NONE && !(self.f.ty(bt).kind == TypeKind::TYPE_BUILTIN && unsafe self.f.ty(bt).as_data.builtin == BuiltinType::BT_VOID) {
-                let _ = self.body.add_local(self.local_decl(bt, ir::LS_RET, true, sp, NODE_NONE));
+                let _ = self.t.add_local(self.local_decl(bt, ir::LS_RET, true, sp, NODE_NONE));
                 self.body.returns = 1;
             }
         }
         let params = cd.params;
         for i in 0..params.len {
             let pn = unsafe self.f.list(params)[i as usize];
-            let l = self.body.add_local(self.local_decl(self.nty(pn), ir::LS_ARG, false, self.f.node(pn).span, pn));
+            let l = self.t.add_local(self.local_decl(self.nty(pn), ir::LS_ARG, false, self.f.node(pn).span, pn));
             self.bind(pn, l);
         }
         let caps = cd.captures;
         for i in 0..caps.len {
             let c = unsafe self.f.list(caps)[i as usize];
             let decl = self.cap_decl(c);
-            let l = self.body.add_local(self.local_decl(self.nty(c), ir::LS_ARG, true, self.f.node(c).span, decl));
+            let l = self.t.add_local(self.local_decl(self.nty(c), ir::LS_ARG, true, self.f.node(c).span, decl));
             if decl != NODE_NONE {
                 self.bind(decl, l);
             }
@@ -1413,7 +1416,7 @@ extend Lowerer {
 
     // A one-return body of type `ty` that returns `expr` (none: the slot stays unwritten).
     fn lower_value_body(self: &mut Self, expr: NodeId, ty: TypeId, sp: tok::Span) bool {
-        let _ = self.body.add_local(self.local_decl(ty, ir::LS_RET, true, sp, NODE_NONE));
+        let _ = self.t.add_local(self.local_decl(ty, ir::LS_RET, true, sp, NODE_NONE));
         self.body.returns = 1;
         self.open_entry();
         if expr != NODE_NONE {
@@ -1455,7 +1458,7 @@ extend Lowerer {
     // A call to runtime hook `si` (no arguments, no result, no edge).
     fn mask_call(self: &mut Self, si: loader::SugarItem, sp: tok::Span) {
         let pk = unsafe &*self.pkg;
-        let c0 = self.body.oper_pool.len() as u32;
+        let c0 = self.t.oper_pool.len() as u32;
         let _ = self.emit_call(
             pk.sugar_item(si),
             ir::IR_NONE,
@@ -1477,8 +1480,11 @@ extend Lowerer {
         let t = ir::term0(ir::TM_RETURN, sp);
         let end = self.open_block();
         self.seal(t, end);
-        while self.body.blocks.len() != 0 && !self.body.blocks.at(self.body.blocks.len() - 1).sealed {
-            let _ = self.body.blocks.pop();
+        while self.t.blocks.len() != 0 && !self.t.blocks.at(self.t.blocks.len() - 1).sealed {
+            let _ = self.t.blocks.pop();
+        }
+        if self.err.len() == 0 {
+            self.body.seal_from(&mut self.t);
         }
         return self.err.len() == 0;
     }
@@ -1655,8 +1661,8 @@ extend Lowerer {
             }
             // The pattern's names bind after the value: nothing is pending while it evaluates.
             let cb = self.chk_open(ld.value, false);
-            let s0 = self.body.statements.len() as u32;
-            let b0 = self.body.blocks.len() as u32;
+            let s0 = self.t.statements.len() as u32;
+            let b0 = self.t.blocks.len() as u32;
             let blk0 = self.cur;
             let vpl = self.value_temp(ld.value, true, sp);
             self.chk_close(cb);
@@ -1667,7 +1673,7 @@ extend Lowerer {
             // The value's temp keeps its one value: the bindings read its members (`place_variant`).
             let rid = self.built_def(vpl, s0, b0, blk0);
             if rid != ir::IR_NONE {
-                self.note_known(self.body.places.at(vpl as usize).base, rid);
+                self.note_known(self.t.places.at(vpl as usize).base, rid);
             }
             self.pattern_bind(ld.name, vpl);
             if ld.is_mutable {
@@ -1679,7 +1685,7 @@ extend Lowerer {
             return;
         }
         let ty = self.nty(id);
-        let l = self.body.add_local(self.local_decl(ty, ir::LS_USER, ld.is_mutable, sp, id));
+        let l = self.t.add_local(self.local_decl(ty, ir::LS_USER, ld.is_mutable, sp, id));
         self.bind(id, l);
         self.bind(ld.name, l);
         self.user_local_live(l, sp);
@@ -1692,8 +1698,8 @@ extend Lowerer {
             self.pending_lets.push(l);
             let cb = self.chk_open(ld.value, true);
             let pl = self.place_of_local(l);
-            let s0 = self.body.statements.len() as u32;
-            let b0 = self.body.blocks.len() as u32;
+            let s0 = self.t.statements.len() as u32;
+            let b0 = self.t.blocks.len() as u32;
             let blk0 = self.cur;
             let ok = self.lower_into(ld.value, pl, true, sp);
             self.chk_close(cb);
@@ -1756,7 +1762,7 @@ extend Lowerer {
             if c.kind != CT_OLD && c.kind != CT_OLD_RUN {
                 continue;
             }
-            let (b0, s0, l0) = (self.body.blocks.len(), self.body.statements.len(), self.body.locals.len());
+            let (b0, s0, l0) = (self.t.blocks.len(), self.t.statements.len(), self.t.locals.len());
             let outer = replace(&mut self.in_site, true);
             let osp = self.f.node(c.expr).span;
             let e = self.f.node(c.expr).as_data.single.value;
@@ -1778,12 +1784,12 @@ extend Lowerer {
             // every iteration, so no reading expression owns it (`own_temp`) and none ends its storage.
             // A ghost `old` (no run-time check reads it) is a ghost variable: a snapshot of any type, which
             // nothing destroys.
-            let mut ld = *self.body.locals.at(o as usize);
+            let mut ld = *self.t.locals.at(o as usize);
             ld.decl = c.expr;
             if c.kind == CT_OLD {
                 ld.dkind = ir::LK_GHOST;
             }
-            self.body.locals.set(o as usize, ld);
+            self.t.locals.set(o as usize, ld);
             let opl = self.place_of_local(o);
             self.assign(opl, self.rv_use(op, ty), osp);
             self.bind(c.expr, o);
@@ -1813,7 +1819,7 @@ extend Lowerer {
         if hi0 == ir::IR_NONE {
             return ir::IR_NONE;
         }
-        let ho = *self.body.operands.at(hi0 as usize);
+        let ho = *self.t.operands.at(hi0 as usize);
         let mut ecst = ir::IR_NONE;
         let mut epl = ir::IR_NONE;
         if ho.kind == ir::OP_CONST {
@@ -1824,7 +1830,7 @@ extend Lowerer {
         let rpl = self.out_place(dest, bt, sp);
         let entry = self.open_block();
         self.seal(ir::goto_term(entry, sp), entry);
-        let l = self.body.add_local(self.local_decl(ity, ir::LS_USER, true, self.f.node(d.binding).span, d.binding));
+        let l = self.t.add_local(self.local_decl(ity, ir::LS_USER, true, self.f.node(d.binding).span, d.binding));
         self.bind(d.binding, l);
         let ipl = self.place_of_local(l);
         let init = self.kop(ir::CK_BOOL, bt, (!ex) as i64, sp);
@@ -1892,7 +1898,7 @@ extend Lowerer {
     }
 
     fn lower_site_in(self: &mut Self, id: NodeId, kind: u32, clause: u32, outer: bool) {
-        let (b0, s0, l0) = (self.body.blocks.len(), self.body.statements.len(), self.body.locals.len());
+        let (b0, s0, l0) = (self.t.blocks.len(), self.t.statements.len(), self.t.locals.len());
         let sp = self.f.node(id).span;
         let pred = self.cur;
         let chain = self.open_block();
@@ -1920,12 +1926,12 @@ extend Lowerer {
         } else if self.f.node(id).kind == NodeKind::NODE_LET {
             // `ghost let`: its bindings stay in scope; no storage end, as the site never runs.
             let sl = self.scope_locals.len();
-            let lb = self.body.locals.len();
+            let lb = self.t.locals.len();
             self.lower_let(id);
             self.scope_locals.truncate(sl);
-            for l in lb..self.body.locals.len() {
-                if self.body.locals.at(l).storage == ir::LS_USER {
-                    self.body.locals.index_mut(l).dkind = ir::LK_GHOST;
+            for l in lb..self.t.locals.len() {
+                if self.t.locals.at(l).storage == ir::LS_USER {
+                    self.t.locals.index_mut(l).dkind = ir::LK_GHOST;
                 }
             }
             tm.a = self.kop(ir::CK_BOOL, Ast::builtin(BuiltinType::BT_BOOL), 1, sp);
@@ -1965,9 +1971,9 @@ extend Lowerer {
         tm.t0 = cont;
         self.seal(tm, cont);
         if !self.in_site {
-            self.body.contract_blocks += (self.body.blocks.len() - b0) as u32;
-            self.body.contract_stmts += (self.body.statements.len() - s0) as u32;
-            self.body.contract_locals += (self.body.locals.len() - l0) as u32;
+            self.body.contract_blocks += (self.t.blocks.len() - b0) as u32;
+            self.body.contract_stmts += (self.t.statements.len() - s0) as u32;
+            self.body.contract_locals += (self.t.locals.len() - l0) as u32;
         }
         self.body.contracts.push(
             ir::ContractSite {
@@ -1996,7 +2002,7 @@ extend Lowerer {
             if (p.qualifier & PK_VARIANT) == 0 && bound == TYPE_NONE {
                 continue;
             }
-            let (b0, s0, l0) = (self.body.blocks.len(), self.body.statements.len(), self.body.locals.len());
+            let (b0, s0, l0) = (self.t.blocks.len(), self.t.statements.len(), self.t.locals.len());
             let pred = self.cur;
             let chain = self.open_block();
             self.seal(ir::goto_term(chain, sp), chain);
@@ -2125,7 +2131,7 @@ extend Lowerer {
             if c.kind != kind {
                 continue;
             }
-            let (b0, s0, l0) = (self.body.blocks.len(), self.body.statements.len(), self.body.locals.len());
+            let (b0, s0, l0) = (self.t.blocks.len(), self.t.statements.len(), self.t.locals.len());
             let outer = replace(&mut self.in_site, true);
             let pred = self.cur;
             let chain = self.open_block();
@@ -2177,7 +2183,7 @@ extend Lowerer {
                 return;
             }
             for i in 0..self.body.returns {
-                let ty = self.body.locals.at(i as usize).ty;
+                let ty = self.t.locals.at(i as usize).ty;
                 let mpl = self.place_project(
                     tpl,
                     ir::Projection { kind: ir::PJ_FIELD, data: member_data(NODE_NONE, i), sub: NODE_NONE, ty: ty },
@@ -2312,8 +2318,8 @@ extend Lowerer {
     ) {
         let mut t = ir::term0(ir::TM_SWITCH, sp);
         t.a = cond;
-        t.sw_start = self.body.switch_pool.len() as u32;
-        self.body.switch_pool.push(1u64 << 32 | then_b as u64);
+        t.sw_start = self.t.switch_pool.len() as u32;
+        self.t.switch_pool.push(1u64 << 32 | then_b as u64);
         t.sw_len = 1;
         t.t0 = els;
         self.seal(t, next);
@@ -2511,7 +2517,7 @@ extend Lowerer {
         self.scope_enter();
         let mark = self.scope_locals.len();
         let mut cop = self.lower_expr(c);
-        if cop != ir::IR_NONE && self.scope_locals.len() > mark && self.body.operands.at(cop as usize).kind != ir::OP_CONST {
+        if cop != ir::IR_NONE && self.scope_locals.len() > mark && self.t.operands.at(cop as usize).kind != ir::OP_CONST {
             cop = self.copy_op(self.spill(cop, sp));
         }
         self.scope_exit();
@@ -3966,7 +3972,7 @@ extend Lowerer {
             if eop == ir::IR_NONE {
                 return;
             }
-            let eo = *self.body.operands.at(eop as usize);
+            let eo = *self.t.operands.at(eop as usize);
             if eo.kind == ir::OP_CONST {
                 ecst = eo.data;
             } else {
@@ -3991,10 +3997,10 @@ extend Lowerer {
         let mut tiny = false;
         if rd.end != NODE_NONE && ecst != ir::IR_NONE && self.counted_ty(ity) && !self.binding_mut(d.binding) && self.loop_ticks() {
             let cancel_on = self.in_defer == 0 && self.chk_mask == 0 && unsafe (&*self.pkg).cancel_used && self.chk_enabled();
-            let so = *self.body.operands.at(sop as usize);
-            let ec = *self.body.constants.at(ecst as usize);
-            if !cancel_on && so.kind == ir::OP_CONST && self.body.constants.at(so.data as usize).kind == ir::CK_INT && ec.kind == ir::CK_INT {
-                let lo = self.body.constants.at(so.data as usize).val;
+            let so = *self.t.operands.at(sop as usize);
+            let ec = *self.t.constants.at(ecst as usize);
+            if !cancel_on && so.kind == ir::OP_CONST && self.t.constants.at(so.data as usize).kind == ir::CK_INT && ec.kind == ir::CK_INT {
+                let lo = self.t.constants.at(so.data as usize).val;
                 let hi = ec.val;
                 let lim: u64 = pick(rd.inclusive, 63u64, 64u64);
                 let sg = !bt_is_unsigned(unsafe self.f.ty(ity).as_data.builtin);
@@ -4111,7 +4117,7 @@ extend Lowerer {
         }
         let mut spl = ir::IR_NONE;
         let mut scst = ir::IR_NONE;
-        let so = *self.body.operands.at(sop as usize);
+        let so = *self.t.operands.at(sop as usize);
         if so.kind == ir::OP_CONST {
             scst = so.data;
         } else {
@@ -4150,7 +4156,7 @@ extend Lowerer {
     // A fresh operand for a range loop's end: the constant `ecst`, else a copy of `epl`.
     fn range_end(self: &mut Self, ecst: u32, epl: ir::PlaceId) ir::OperandId {
         if ecst != ir::IR_NONE {
-            let c = *self.body.constants.at(ecst as usize);
+            let c = *self.t.constants.at(ecst as usize);
             return self.const_op(c);
         }
         return self.copy_op(epl);
@@ -4217,35 +4223,35 @@ extend Lowerer {
             self.body.count_blocks += 2;
             self.body.chunks += 1;
         }
-        let ity = self.body.places.at(ipl as usize).ty;
+        let ity = self.t.places.at(ipl as usize).ty;
         let chunk = self.open_block();
         self.cur = chunk;
-        self.run_start = self.body.statements.len() as u32;
+        self.run_start = self.t.statements.len() as u32;
         let iop = self.copy_op(ipl);
-        let start = self.body.oper_pool.len() as u32;
-        self.body.oper_pool.push(iop);
-        self.body.oper_pool.push(eop);
+        let start = self.t.oper_pool.len() as u32;
+        self.t.oper_pool.push(iop);
+        self.t.oper_pool.push(eop);
         let lim = self.rv_temp(ir::rv(ir::RV_INTRINSIC, start, 2, ir::IN_CHUNK, ity), sp);
         let test = self.open_block();
         self.seal(ir::goto_term(test, sp), test);
         let lop = self.copy_op(lim);
         let more = self.cmp_test(ipl, lop, tt::TokenType::LessThan, sp);
         self.branch_on(more, inner, head, exit, sp);
-        self.body.blocks[pre as usize].term.t0 = chunk;
-        self.body.blocks[step as usize].term.t0 = test;
+        self.t.blocks[pre as usize].term.t0 = chunk;
+        self.t.blocks[step as usize].term.t0 = test;
     }
 
     // Do the blocks from `first` on run no call, drop or safepoint?
     const fn chunk_free(self: &Self, first: ir::BlockId) bool {
-        for bi in first as usize..self.body.blocks.len() {
-            let bb = *self.body.blocks.at(bi);
+        for bi in first as usize..self.t.blocks.len() {
+            let bb = *self.t.blocks.at(bi);
             if bb.term.kind == ir::TM_CALL || bb.term.kind == ir::TM_DROP {
                 return false;
             }
             for si in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let s = *self.body.statements.at(si as usize);
+                let s = *self.t.statements.at(si as usize);
                 if s.kind == ir::ST_ASSIGN {
-                    let rv = self.body.rvalues.at(s.rvalue as usize);
+                    let rv = self.t.rvalues.at(s.rvalue as usize);
                     if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_SAFEPOINT || rv.c == ir::IN_SAFEPOINT_C) {
                         return false;
                     }
@@ -4294,7 +4300,7 @@ extend Lowerer {
         if rpl == ir::IR_NONE {
             return;
         }
-        let rty = self.body.places.at(rpl as usize).ty;
+        let rty = self.t.places.at(rpl as usize).ty;
         let it = *self.f.instance(self.f.ty(rty).as_data.inst);
         let sd = DefId { module: it.module, node: it.decl };
         let elem = self.nty(id);
@@ -4395,10 +4401,10 @@ extend Lowerer {
         self.seal(ir::goto_term(head, sp), head);
         // t = it.next()
         let recv = self.copy_op(it_pl);
-        let start = self.body.oper_pool.len() as u32;
-        self.body.oper_pool.push(recv);
-        let dstart = self.body.dest_pool.len() as u32;
-        self.body.dest_pool.push(tpl);
+        let start = self.t.oper_pool.len() as u32;
+        self.t.oper_pool.push(recv);
+        let dstart = self.t.dest_pool.len() as u32;
+        self.t.dest_pool.push(tpl);
         let mut tm = ir::term0(ir::TM_CALL, sp);
         tm.callee = next_def;
         tm.a = ir::IR_NONE;
@@ -4451,9 +4457,9 @@ extend Lowerer {
         // the loop consumes the array into a temp that no scope drops, moves each element into the
         // binding, and frees the elements it did not take at every exit (a TailDrop). Any other
         // loop reads the elements in place.
-        let consume = d.consumes && self.f.ty(self.body.places.at(ipl as usize).ty).kind == TypeKind::TYPE_ARRAY && !self.body.place_has_deref(
+        let consume = d.consumes && self.f.ty(self.t.places.at(ipl as usize).ty).kind == TypeKind::TYPE_ARRAY && !self.t.place_has_deref(
             ipl,
-        ) && self.body.locals.at(self.body.places.at(ipl as usize).base as usize).storage != ir::LS_STATIC_REF;
+        ) && self.t.locals.at(self.t.places.at(ipl as usize).base as usize).storage != ir::LS_STATIC_REF;
         if consume {
             let aop = self.copy_op(ipl);
             self.mark_user_move(aop);
@@ -4554,7 +4560,7 @@ extend Lowerer {
             if user {
                 self.mark_user_move(op);
             }
-            let ty = self.body.places.at(dest as usize).ty;
+            let ty = self.t.places.at(dest as usize).ty;
             self.assign(dest, self.rv_use(op, ty), sp);
         }
         return true;
@@ -4586,7 +4592,7 @@ extend Lowerer {
     // `s0..` and opened blocks `b0..` from open block `blk0`: its one write there, when that is in the
     // open block (every path of the lowering ends through it). IR_NONE otherwise.
     const fn built_def(self: &Self, pl: ir::PlaceId, s0: u32, b0: u32, blk0: ir::BlockId) ir::RvalueId {
-        let b = &self.body;
+        let b = &self.t;
         let x = b.places.at(pl as usize).base;
         if b.places.at(pl as usize).proj_len != 0 {
             return ir::IR_NONE;
@@ -4634,7 +4640,7 @@ extend Lowerer {
     // members of their aggregates. NODE_NONE otherwise.
     fn place_variant(self: &Self, pl: ir::PlaceId) DefId {
         let none = DefId { module: 0, node: NODE_NONE };
-        let b = &self.body;
+        let b = &self.t;
         // The projections still to apply (`path[at..n]`); a longer path is unknown.
         let mut path = Array::<u32, 8> {};
         let mut n: usize = 0;
@@ -4786,7 +4792,7 @@ extend Lowerer {
         }
         // The base value is the value when no conversion follows it.
         let mut bdest = ir::IR_NONE;
-        if dest != ir::IR_NONE && self.plain_value(id) && self.nty(id) == self.body.places.at(dest as usize).ty {
+        if dest != ir::IR_NONE && self.plain_value(id) && self.nty(id) == self.t.places.at(dest as usize).ty {
             bdest = dest;
         }
         let base = self.lower_expr_base(id, bdest);
@@ -4825,8 +4831,8 @@ extend Lowerer {
                         if rt2 == TYPE_NONE {
                             rt2 = rt;
                         }
-                        let start = self.body.oper_pool.len() as u32;
-                        self.body.oper_pool.push(op);
+                        let start = self.t.oper_pool.len() as u32;
+                        self.t.oper_pool.push(op);
                         let rpl = self.emit_call_to(
                             m,
                             ir::IR_NONE,
@@ -4854,7 +4860,7 @@ extend Lowerer {
         let mut co = self.f.coercion(id);
         let dy = self.f.dyn_conv(id);
         {
-            let ot = self.body.operands.at(op as usize).ty;
+            let ot = self.t.operands.at(op as usize).ty;
             if ot != TYPE_NONE && self.f.ty(ot).kind == TypeKind::TYPE_ARRAY {
                 let mut vt = self.nty(id);
                 if co != null && self.view_kind(unsafe (*co).target) != 0 {
@@ -4874,9 +4880,7 @@ extend Lowerer {
                 }
             }
         }
-        if co != null && self.view_kind(unsafe (*co).target) == 1 && self.view_kind(
-            self.body.operands.at(op as usize).ty,
-        ) == 2 {
+        if co != null && self.view_kind(unsafe (*co).target) == 1 && self.view_kind(self.t.operands.at(op as usize).ty) == 2 {
             // `[]mut T` as `[]T`: the shared view borrows the view, as an array's view borrows it.
             op = self.rv_out(pick(dy == null, dest, ir::IR_NONE), ir::rv(ir::RV_USE, op, 1, 0, unsafe (*co).target), sp);
             if op == WROTE {
@@ -4943,7 +4947,7 @@ extend Lowerer {
         if callee_op == ir::IR_NONE {
             return false;
         }
-        let fy = *self.f.ty(self.body.operands.at(callee_op as usize).ty);
+        let fy = *self.f.ty(self.t.operands.at(callee_op as usize).ty);
         let sa = unsafe &*(&*self.pkg).module_ast_const(self.module);
         if !fy.fn_sig() || i >= sa.sig_len(&fy, false) {
             return false;
@@ -4958,7 +4962,7 @@ extend Lowerer {
         if !ptr || op == ir::IR_NONE {
             return op;
         }
-        let ot = self.body.operands.at(op as usize).ty;
+        let ot = self.t.operands.at(op as usize).ty;
         if ot == TYPE_NONE || self.f.ty(ot).kind != TypeKind::TYPE_REFERENCE {
             return op;
         }
@@ -4986,7 +4990,7 @@ extend Lowerer {
     // checker types the whole expression as a slice when the arms yield arrays, so each arm's array
     // becomes its view here, at span `sp`.
     fn arm_view(self: &mut Self, op: ir::OperandId, arm: NodeId, ty: TypeId, sp: tok::Span, dest: ir::PlaceId) ir::OperandId {
-        let ot = self.body.operands.at(op as usize).ty;
+        let ot = self.t.operands.at(op as usize).ty;
         if ot == TYPE_NONE || self.f.ty(ot).kind != TypeKind::TYPE_ARRAY {
             return op;
         }
@@ -5161,7 +5165,7 @@ extend Lowerer {
             // An integer to a plain enum: a value that is no discriminant fails, so no enum holds one (the
             // optimizer relies on it: `MEM_RANGE`, switch tables).
             self.check_discriminant(op, cty, self.f.node(id).span);
-            let ck = self.cast_kind(self.body.operands.at(op as usize).ty, cty);
+            let ck = self.cast_kind(self.t.operands.at(op as usize).ty, cty);
             let r = self.rv_out(dest, ir::rv(ir::RV_CAST, op, ck, 0, cty), sp);
             if er9 {
                 self.tp(ir::TP_CAST_ERASE, 0, d.expression);
@@ -5371,7 +5375,7 @@ extend Lowerer {
                 } else {
                     pick(mutable == 1, TypeQualifier::TYPE_QUAL_MUT as u8, TypeQualifier::TYPE_QUAL_NONE as u8)
                 };
-                let pty = self.body.places.at(pl as usize).ty;
+                let pty = self.t.places.at(pl as usize).ty;
                 let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
                 bty = sa.intern_type(Ty { kind: TYPE_REFERENCE, qualifier: q, as_data: TyAs { elem: pty } });
             }
@@ -5404,9 +5408,9 @@ extend Lowerer {
                 return ir::IR_NONE;
             }
             if lit_ok {
-                let o9 = *self.body.operands.at(op as usize);
+                let o9 = *self.t.operands.at(op as usize);
                 if o9.kind == ir::OP_CONST {
-                    let c9 = *self.body.constants.at(o9.data as usize);
+                    let c9 = *self.t.constants.at(o9.data as usize);
                     if c9.kind == ir::CK_INT {
                         let v9 = mag.wrapping_neg() as i64;
                         let mut ty9 = ty;
@@ -5458,7 +5462,7 @@ extend Lowerer {
             return ir::IR_NONE;
         }
         let mut ok_ord: i64 = -1;
-        let vd = self.carrier_variant(self.body.places.at(vpl as usize).ty, "Some", "Ok", &mut ok_ord);
+        let vd = self.carrier_variant(self.t.places.at(vpl as usize).ty, "Some", "Ok", &mut ok_ord);
         if ok_ord < 0 {
             self.fail_at("question-carrier", id);
             return ir::IR_NONE;
@@ -5467,8 +5471,8 @@ extend Lowerer {
         let dp = self.rv_temp(ir::rv(ir::RV_DISCRIMINANT, vpl, 0, 0, ut), sp);
         let oop = self.kop(ir::CK_INT, ut, ok_ord, sp);
         let eq = self.eq_test(dp, oop, sp);
-        let start = self.body.oper_pool.len() as u32;
-        self.body.oper_pool.push(eq);
+        let start = self.t.oper_pool.len() as u32;
+        self.t.oper_pool.push(eq);
         let cond = self.copy_op(
             self.rv_temp(ir::rv(ir::RV_INTRINSIC, start, 1, ir::IN_LIKELY, Ast::builtin(BuiltinType::BT_BOOL)), sp),
         );
@@ -5480,17 +5484,17 @@ extend Lowerer {
         // checker-selected `from` when the error types differ, and rewrap it as the RETURN type's
         // error variant into slot 0
         if self.body.returns != 0 {
-            let vty = self.body.places.at(vpl as usize).ty;
+            let vty = self.t.places.at(vpl as usize).ty;
             let mut err_ord: i64 = -1;
             let evd = self.carrier_variant(vty, "None", "Err", &mut err_ord);
-            let rt = self.body.locals.at(0).ty;
+            let rt = self.t.locals.at(0).ty;
             let mut rerr: i64 = -1;
             let rev = self.carrier_variant(rt, "None", "Err", &mut rerr);
             if err_ord < 0 || rerr < 0 {
                 self.fail_at("question-variants", id);
                 return ir::IR_NONE;
             }
-            let start = self.body.oper_pool.len() as u32;
+            let start = self.t.oper_pool.len() as u32;
             let mut n: u32 = 0;
             if self.has_payload(evd) && self.has_payload(rev) {
                 let epl0 = self.place_project(
@@ -5506,14 +5510,14 @@ extend Lowerer {
                 let conv = self.f.res(id);
                 if conv.node != NODE_NONE {
                     let cty = self.proj_payload_ty(rt, rerr, 0);
-                    let cstart = self.body.oper_pool.len() as u32;
-                    self.body.oper_pool.push(eop);
+                    let cstart = self.t.oper_pool.len() as u32;
+                    self.t.oper_pool.push(eop);
                     eop = self.emit_call(conv, ir::IR_NONE, cstart, 1, 0, 0, TYPE_NONE, TYPE_NONE, cty, sp);
                     if eop == ir::IR_NONE {
                         return ir::IR_NONE;
                     }
                 }
-                self.body.oper_pool.push(eop);
+                self.t.oper_pool.push(eop);
                 n = 1;
             }
             let rpl = self.place_of_local(0);
@@ -5533,7 +5537,7 @@ extend Lowerer {
                 kind: ir::PJ_DOWNCAST,
                 data: ok_ord as u32,
                 sub: vd.node,
-                ty: self.body.places.at(vpl as usize).ty,
+                ty: self.t.places.at(vpl as usize).ty,
             },
         );
         let fpl = self.place_project(ppl, ir::Projection { kind: ir::PJ_FIELD, data: 0, sub: NODE_NONE, ty: ty });
@@ -5675,8 +5679,8 @@ extend Lowerer {
                 // ||: false -> evaluate rhs
                 let mut tm = ir::term0(ir::TM_SWITCH, sp);
                 tm.a = cop;
-                tm.sw_start = self.body.switch_pool.len() as u32;
-                self.body.switch_pool.push(0u64 << 32 | rhs_b as u64);
+                tm.sw_start = self.t.switch_pool.len() as u32;
+                self.t.switch_pool.push(0u64 << 32 | rhs_b as u64);
                 tm.sw_len = 1;
                 tm.t0 = join;
                 self.seal(tm, rhs_b);
@@ -5811,7 +5815,7 @@ extend Lowerer {
     // The receiver operand `lop` of operator method `md`: a constant receiver (`2.0 * v` through
     // `extend f32 as Mul<V>`) of a by-reference `self` borrows a temporary.
     fn op_recv(self: &mut Self, md: DefId, lop: ir::OperandId, sp: tok::Span) ir::OperandId {
-        if self.body.operands.at(lop as usize).kind == ir::OP_CONST && self.param_is_ref(md, 0) {
+        if self.t.operands.at(lop as usize).kind == ir::OP_CONST && self.param_is_ref(md, 0) {
             return self.copy_op(self.spill(lop, sp));
         }
         return lop;
@@ -5838,7 +5842,7 @@ extend Lowerer {
             // A by-reference parameter (`other: &i32`) borrows the right operand, as `m.add(&n)` does:
             // the operand's place, or a temporary holding a constant (`m + 5`). A numeric operand of
             // another type arrives converted (`operand_fits_param`).
-            let ro = *self.body.operands.at(rop as usize);
+            let ro = *self.t.operands.at(rop as usize);
             let by_val = ro.ty == TYPE_NONE || self.f.ty(ro.ty).kind != TypeKind::TYPE_REFERENCE;
             if by_val && self.param_is_ref(DefId { module: m, node: decl }, 1) {
                 let pl = if ro.kind == ir::OP_CONST {
@@ -5848,7 +5852,7 @@ extend Lowerer {
                 };
                 let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
                 let rty = sa.intern_type(
-                    Ty { kind: TYPE_REFERENCE, as_data: TyAs { elem: self.body.places.at(pl as usize).ty } },
+                    Ty { kind: TYPE_REFERENCE, as_data: TyAs { elem: self.t.places.at(pl as usize).ty } },
                 );
                 rop = self.copy_op(self.rv_temp(ir::rv(ir::RV_REF, pl, 0, 0, rty), sp));
             }
@@ -5957,12 +5961,12 @@ extend Lowerer {
         dest: ir::PlaceId,
     ) ir::PlaceId {
         let mut d = dest;
-        if d != ir::IR_NONE && self.body.locals.at(self.body.places.at(d as usize).base as usize).storage == ir::LS_RET {
+        if d != ir::IR_NONE && self.t.locals.at(self.t.places.at(d as usize).base as usize).storage == ir::LS_RET {
             d = ir::IR_NONE;
         }
         let dst = self.out_place(d, ty, sp);
-        let dstart = self.body.dest_pool.len() as u32;
-        self.body.dest_pool.push(dst);
+        let dstart = self.t.dest_pool.len() as u32;
+        self.t.dest_pool.push(dst);
         let mut tm = ir::term0(ir::TM_CALL, sp);
         tm.callee = callee;
         tm.a = callee_op;
@@ -6011,7 +6015,7 @@ extend Lowerer {
             return ir::CI_NONE;
         }
         if k != ir::CI_FENCE {
-            let op = *self.body.operands.at(self.body.oper_pool[start as usize] as usize);
+            let op = *self.t.operands.at(self.t.oper_pool[start as usize] as usize);
             let pk = self.f.ty(op.ty).kind;
             if pk != TypeKind::TYPE_POINTER && pk != TypeKind::TYPE_REFERENCE {
                 return ir::CI_NONE;
@@ -6246,7 +6250,7 @@ extend Lowerer {
                     self.mark_user_move(rop);
                 }
                 // A constant receiver of a `&self` method (`7i64.twice()`) borrows a temporary.
-                if ptk1 == NodeKind::NODE_REFERENCE_TYPE && self.body.operands.at(rop as usize).kind == ir::OP_CONST {
+                if ptk1 == NodeKind::NODE_REFERENCE_TYPE && self.t.operands.at(rop as usize).kind == ir::OP_CONST {
                     rop = self.copy_op(self.spill(rop, sp));
                 }
                 // The checker looks the method up on the receiver's referent: a receiver behind more
@@ -6254,11 +6258,11 @@ extend Lowerer {
                 // the call takes one reference, or the value of a by-value `self`.
                 if ptk1 != NodeKind::NODE_POINTER_TYPE && (du9 == null || unsafe (*du9).n == 0) {
                     for _ in 0..8 {
-                        let ry = *self.f.ty(self.body.operands.at(rop as usize).ty);
+                        let ry = *self.f.ty(self.t.operands.at(rop as usize).ty);
                         if ry.kind != TypeKind::TYPE_REFERENCE || self.f.ty(ry.as_data.elem).kind != TypeKind::TYPE_REFERENCE {
                             break;
                         }
-                        let ro = *self.body.operands.at(rop as usize);
+                        let ro = *self.t.operands.at(rop as usize);
                         let rpl = if ro.kind == ir::OP_COPY || ro.kind == ir::OP_MOVE {
                             ro.data
                         } else {
@@ -6284,7 +6288,7 @@ extend Lowerer {
             // A reference to a `dyn fn` value or a function pointer calls its pointee (the
             // checker's `tc_ref_callable`).
             for _ in 0..8 {
-                let cy = *self.f.ty(self.body.operands.at(callee_op as usize).ty);
+                let cy = *self.f.ty(self.t.operands.at(callee_op as usize).ty);
                 if cy.kind != TypeKind::TYPE_REFERENCE || !self.ref_callable(cy.as_data.elem) {
                     break;
                 }
@@ -6512,7 +6516,7 @@ extend Lowerer {
         if res == ir::IR_NONE {
             return false;
         }
-        let ty = self.body.places.at(res as usize).ty;
+        let ty = self.t.places.at(res as usize).ty;
         if ty == TYPE_NONE {
             return false;
         }
@@ -6523,7 +6527,7 @@ extend Lowerer {
     // Move the poison in `res` into a fresh temporary, which nothing tracks or drops: on the probe-1
     // edge the result holds no value, so the ladder and the cancel return release nothing of it.
     fn poison_take(self: &mut Self, res: ir::PlaceId, sp: tok::Span) {
-        let ty = self.body.places.at(res as usize).ty;
+        let ty = self.t.places.at(res as usize).ty;
         let t = self.temp(ty, sp);
         let op = self.copy_op(res);
         let pl = self.place_of_local(t);
@@ -6545,7 +6549,7 @@ extend Lowerer {
         let pk = unsafe &*self.pkg;
         let probe = pk.sugar_item(loader::SugarItem::SI_CANCEL_PROBE);
         let it = Ast::builtin(BuiltinType::BT_I32);
-        let c0 = self.body.oper_pool.len() as u32;
+        let c0 = self.t.oper_pool.len() as u32;
         let cond = self.emit_call(probe, ir::IR_NONE, c0, 0, 0, 0, TYPE_NONE, TYPE_NONE, it, sp);
         let poison = self.poisoned(res);
         let poison_b = if poison {
@@ -6557,8 +6561,8 @@ extend Lowerer {
         let cont_b = self.open_block();
         let mut t = ir::term0(ir::TM_SWITCH, sp);
         t.a = cond;
-        t.sw_start = self.body.switch_pool.len() as u32;
-        self.body.switch_pool.push(1u64 << 32 | ast::pick(poison, poison_b, ladder_b) as u64);
+        t.sw_start = self.t.switch_pool.len() as u32;
+        self.t.switch_pool.push(1u64 << 32 | ast::pick(poison, poison_b, ladder_b) as u64);
         t.sw_len = 1;
         t.t0 = cont_b;
         if poison {
@@ -6570,11 +6574,11 @@ extend Lowerer {
         }
         let mut rl = ir::IR_NONE;
         if res != ir::IR_NONE {
-            rl = self.body.places.at(res as usize).base;
+            rl = self.t.places.at(res as usize).base;
         }
         let mark = self.scope_locals.len();
-        for l in self.chk_lbase..self.body.locals.len() as u32 {
-            let mut ld = *self.body.locals.at(l as usize);
+        for l in self.chk_lbase..self.t.locals.len() as u32 {
+            let mut ld = *self.t.locals.at(l as usize);
             if l == rl || ld.storage != ir::LS_TEMP || !self.unregistered(&ld) || ld.ty == TYPE_NONE || self.chk_poison.contains(
                 &l,
             ) {
@@ -6586,7 +6590,7 @@ extend Lowerer {
             }
             // Registered for this ladder only: the normal path still consumes the value.
             ld.decl = self.body.owner.node;
-            self.body.locals.set(l as usize, ld);
+            self.t.locals.set(l as usize, ld);
             self.scope_locals.push(l);
         }
         self.cancel_ladder(cont_b, sp);
@@ -6603,7 +6607,7 @@ extend Lowerer {
         let probe = pk.sugar_item(loader::SugarItem::SI_CANCEL_PROBE);
         let it = Ast::builtin(BuiltinType::BT_I32);
         let ut = Ast::builtin(BuiltinType::BT_VOID);
-        let c0 = self.body.oper_pool.len() as u32;
+        let c0 = self.t.oper_pool.len() as u32;
         let cond = self.emit_call(probe, ir::IR_NONE, c0, 0, 0, 0, TYPE_NONE, TYPE_NONE, it, sp);
         let poison = self.poisoned(res);
         let real_b = self.open_block();
@@ -6616,9 +6620,9 @@ extend Lowerer {
         let cont_b = self.open_block();
         let mut t = ir::term0(ir::TM_SWITCH, sp);
         t.a = cond;
-        t.sw_start = self.body.switch_pool.len() as u32;
-        self.body.switch_pool.push(2u64 << 32 | real_b as u64);
-        self.body.switch_pool.push(1u64 << 32 | ast::pick(poison, poison_b, ladder_b) as u64);
+        t.sw_start = self.t.switch_pool.len() as u32;
+        self.t.switch_pool.push(2u64 << 32 | real_b as u64);
+        self.t.switch_pool.push(1u64 << 32 | ast::pick(poison, poison_b, ladder_b) as u64);
         t.sw_len = 2;
         t.t0 = cont_b;
         self.seal(t, real_b);
@@ -6629,7 +6633,7 @@ extend Lowerer {
             // is removed first). Nothing outside the block can see it, so no loan the value carries
             // outlives the check.
             let rpl = res;
-            let sl = self.body.add_local(self.local_decl(ty, ir::LS_INL, false, sp, NODE_NONE));
+            let sl = self.t.add_local(self.local_decl(ty, ir::LS_INL, false, sp, NODE_NONE));
             self.stmt(
                 ir::Statement { kind: ir::ST_STORAGE_LIVE, place: ir::IR_NONE, rvalue: ir::IR_NONE, a: sl, span: sp },
             );
@@ -6665,7 +6669,7 @@ extend Lowerer {
         let base = self.chk_base;
         self.chk_base = self.chk_nodes.len();
         self.chk_lbases.push(self.chk_lbase);
-        self.chk_lbase = self.body.locals.len() as u32;
+        self.chk_lbase = self.t.locals.len() as u32;
         // A body that takes no cancellation checks (`chk_enabled`) needs no clean nodes: every
         // reader of them checks that first.
         if root == NODE_NONE || self.chk_mask != 0 || !self.chk_enabled() {
@@ -6783,7 +6787,7 @@ extend Lowerer {
                 if l == ir::IR_NONE {
                     return false;
                 }
-                let tk = self.f.ty(self.body.locals.at(l as usize).ty).kind;
+                let tk = self.f.ty(self.t.locals.at(l as usize).ty).kind;
                 return tk == TypeKind::TYPE_BUILTIN || tk == TypeKind::TYPE_POINTER;
             }
             if nd.kind == NodeKind::NODE_MEMBER && !unsafe nd.as_data.member.path {
@@ -6807,7 +6811,7 @@ extend Lowerer {
     fn cancel_ladder(self: &mut Self, next: ir::BlockId, sp: tok::Span) {
         let pk = unsafe &*self.pkg;
         let ut = Ast::builtin(BuiltinType::BT_VOID);
-        let b0 = self.body.oper_pool.len() as u32;
+        let b0 = self.t.oper_pool.len() as u32;
         let _ = self.emit_call(
             pk.sugar_item(loader::SugarItem::SI_CANCEL_LBEGIN),
             ir::IR_NONE,
@@ -6829,12 +6833,12 @@ extend Lowerer {
             if self.pending_lets.contains(&l) {
                 continue;
             }
-            let lsp = self.body.locals.at(l as usize).span;
+            let lsp = self.t.locals.at(l as usize).span;
             self.stmt(
                 ir::Statement { kind: ir::ST_STORAGE_DEAD, place: ir::IR_NONE, rvalue: ir::IR_NONE, a: l, span: lsp },
             );
         }
-        let e0 = self.body.oper_pool.len() as u32;
+        let e0 = self.t.oper_pool.len() as u32;
         let _ = self.emit_call(
             pk.sugar_item(loader::SugarItem::SI_CANCEL_LEND),
             ir::IR_NONE,
@@ -6853,7 +6857,7 @@ extend Lowerer {
     }
 
     fn intrinsic_value(self: &mut Self, ik: u8, bv: TypeId, ty: TypeId, sp: tok::Span, dest: ir::PlaceId) ir::OperandId {
-        return self.rv_out(dest, ir::rv(ir::RV_INTRINSIC, self.body.oper_pool.len() as u32, bv, ik, ty), sp);
+        return self.rv_out(dest, ir::rv(ir::RV_INTRINSIC, self.t.oper_pool.len() as u32, bv, ik, ty), sp);
     }
 
     // Whether `f` is an `@intrinsic` function: a call lowers to the operation it names.
@@ -6864,7 +6868,7 @@ extend Lowerer {
 
     // The place operand `op` reads, or a temp holding it.
     fn op_place(self: &mut Self, op: ir::OperandId, sp: tok::Span) ir::PlaceId {
-        let o = *self.body.operands.at(op as usize);
+        let o = *self.t.operands.at(op as usize);
         if o.kind == ir::OP_COPY || o.kind == ir::OP_MOVE {
             return o.data;
         }
@@ -6905,7 +6909,7 @@ extend Lowerer {
         let fa = unsafe &*(&*self.pkg).module_ast_const(f.module);
         let ps = fa.ext(f.node).function.params;
         for i in 0..ops.len() {
-            let ot = self.body.operands.at(ops[i] as usize).ty;
+            let ot = self.t.operands.at(ops[i] as usize).ty;
             let pt = fa.at_const(unsafe fa.list(ps)[i]).as_data.parameter.ty;
             if self.f.ty(ot).kind == TypeKind::TYPE_REFERENCE && pt != NODE_NONE && fa.at_const(pt).kind == NodeKind::NODE_REFERENCE_TYPE {
                 let pl = self.op_place(ops[i], sp);
@@ -6928,7 +6932,7 @@ extend Lowerer {
         for i in 0..pick(kind == ir::SI_BINARY && vec, 2usize, 0usize) {
             // A lane scalar beside a vector operator (`v * s`, `s * v`): the vector of the scalar in
             // every lane. A shift keeps a scalar count.
-            if self.f.ty(self.body.operands.at(ops[i] as usize).ty).kind != TypeKind::TYPE_SIMD && (i == 0 || !shift) {
+            if self.f.ty(self.t.operands.at(ops[i] as usize).ty).kind != TypeKind::TYPE_SIMD && (i == 0 || !shift) {
                 let arr = self.rv_temp(
                     ir::rv(ir::RV_REPEAT, ops[i], self.lanes_op(ty, sp), 0, self.vec_array_ty(ty)),
                     sp,
@@ -6954,13 +6958,13 @@ extend Lowerer {
             let vt = if c == ir::SIMD_LOAD {
                 ty
             } else {
-                self.body.operands.at(ops[2] as usize).ty
+                self.t.operands.at(ops[2] as usize).ty
             };
             let wop = self.lanes_op(vt, sp);
-            let start = self.body.oper_pool.len() as u32;
-            self.body.oper_pool.push(ops[1]);
-            self.body.oper_pool.push(lop);
-            self.body.oper_pool.push(wop);
+            let start = self.t.oper_pool.len() as u32;
+            self.t.oper_pool.push(ops[1]);
+            self.t.oper_pool.push(lop);
+            self.t.oper_pool.push(wop);
             let mut g = ir::rv(ir::RV_INTRINSIC, start, 3, ir::IN_BOUNDS_GROUP, Ast::builtin(BuiltinType::BT_USIZE));
             g.item.node = ir::CHECK_VEC;
             ops.set(0, self.copy_op(s));
@@ -7019,7 +7023,7 @@ extend Lowerer {
             // The operation's own body: its list is the last parameter.
             ops.truncate(ops.len() - 1);
         }
-        let n = self.env_lanes(self.body.operands.at(ops[0] as usize).ty);
+        let n = self.env_lanes(self.t.operands.at(ops[0] as usize).ty);
         let mut lst = Vector::<u64>::new();
         let mut st: u8 = 2;
         if node != NODE_NONE && unsafe (&*self.pkg).cir != null {
@@ -7168,9 +7172,9 @@ extend Lowerer {
             );
             // The report reads the values through operands of its own: the emitter counts a local's
             // reads by operand, and the comparison already holds `lsave` and `rsave`.
-            self.body.operands.push(*self.body.operands.at(lsave as usize));
-            self.body.operands.push(*self.body.operands.at(rsave as usize));
-            let nops = self.body.operands.len() as u32;
+            self.t.operands.push(*self.t.operands.at(lsave as usize));
+            self.t.operands.push(*self.t.operands.at(rsave as usize));
+            let nops = self.t.operands.len() as u32;
             let mut av = self.avget();
             av.push(nops - 2);
             av.push(nops - 1);
@@ -7190,7 +7194,7 @@ extend Lowerer {
     // When integer operand `op` becomes enum `ty` (not a C enum): an assertion that it is one of the
     // discriminants, as one range test for consecutive values, else one equality per variant.
     fn check_discriminant(self: &mut Self, op: ir::OperandId, ty: TypeId, sp: tok::Span) {
-        let src = self.body.operands.at(op as usize).ty;
+        let src = self.t.operands.at(op as usize).ty;
         if ty == TYPE_NONE || src == TYPE_NONE || self.f.ty(ty).kind != TypeKind::TYPE_ENUM || self.f.ty(src).kind != TypeKind::TYPE_BUILTIN || bt_int_width(
             unsafe self.f.ty(src).as_data.builtin,
             false,
@@ -7293,9 +7297,9 @@ extend Lowerer {
     // Operand lowering pushes nested ranges into oper_pool as it goes, so a caller must collect its
     // own operands OUTSIDE the pool and copy them in contiguously once every one is lowered.
     fn pool_ops(self: &mut Self, ops: &Vector<ir::OperandId>) u32 {
-        let start = self.body.oper_pool.len() as u32;
+        let start = self.t.oper_pool.len() as u32;
         for i in 0..ops.len() {
-            self.body.oper_pool.push(ops[i]);
+            self.t.oper_pool.push(ops[i]);
         }
         return start;
     }
@@ -7315,7 +7319,7 @@ extend Lowerer {
                 }
                 // compound assignment through an operator method: place = method(place, rhs)
                 let lop = self.copy_op(pl);
-                let lt = self.body.places.at(pl as usize).ty;
+                let lt = self.t.places.at(pl as usize).ty;
                 let res = self.lower_op_call_from(
                     id,
                     (m >> 32) as ModuleId,
@@ -7362,15 +7366,15 @@ extend Lowerer {
         }
         self.mark_user_move(rop);
         // A value read through a reference is read now, so the reference ends before the place.
-        let ro = *self.body.operands.at(rop as usize);
-        if (ro.kind == ir::OP_COPY || ro.kind == ir::OP_MOVE) && self.body.place_has_deref(ro.data) {
+        let ro = *self.t.operands.at(rop as usize);
+        if (ro.kind == ir::OP_COPY || ro.kind == ir::OP_MOVE) && self.t.place_has_deref(ro.data) {
             rop = self.copy_op(self.spill(rop, sp));
         }
         let pl = self.lower_place(d.left);
         if pl == ir::IR_NONE {
             return ir::IR_NONE;
         }
-        let lt = self.body.places.at(pl as usize).ty;
+        let lt = self.t.places.at(pl as usize).ty;
         if d.op == tt::TokenType::Equal {
             let rv = self.rv_use(rop, lt);
             self.assign(pl, rv, sp);
@@ -7697,7 +7701,7 @@ extend Lowerer {
             }
             self.lower_value_block(id, dest, true);
         } else {
-            let ty = self.body.places.at(dest as usize).ty;
+            let ty = self.t.places.at(dest as usize).ty;
             let mut op = self.lower_expr_d(id, dest);
             if op != ir::IR_NONE && op != WROTE {
                 op = self.arm_view(op, id, ty, self.f.node(id).span, dest);
@@ -7740,7 +7744,7 @@ extend Lowerer {
         self.tp(ir::TP_SCOPE_PUSH, 0, id);
         self.scope_enter();
         let stmts = self.f.node(id).as_data.block.statements;
-        let ty = self.body.places.at(dest as usize).ty;
+        let ty = self.t.places.at(dest as usize).ty;
         let mut wrote = false;
         for i in 0..stmts.len {
             let s = unsafe self.f.list(stmts)[i as usize];
@@ -7855,7 +7859,7 @@ extend Lowerer {
         if single && self.f.node(binding).kind == NodeKind::NODE_PATTERN_NAME {
             m = m || unsafe self.f.node(self.f.node(binding).as_data.pattern.name).as_data.name.is_mutable;
         }
-        let l = self.body.add_local(self.local_decl(ty, ir::LS_USER, m, sp, id));
+        let l = self.t.add_local(self.local_decl(ty, ir::LS_USER, m, sp, id));
         self.bind(id, l);
         if single {
             self.bind(binding, l);
@@ -8276,7 +8280,7 @@ extend Lowerer {
             }
             let mut pty = ty;
             if du == null && self.slice_view(ty) {
-                let by = *self.f.ty(self.body.places.at(base as usize).ty);
+                let by = *self.f.ty(self.t.places.at(base as usize).ty);
                 if by.kind == TypeKind::TYPE_REFERENCE || by.kind == TypeKind::TYPE_POINTER {
                     pty = self.storage_ty(ty, by.as_data.elem);
                 }
@@ -8292,7 +8296,7 @@ extend Lowerer {
         // scope-tracked WITHOUT a live marker (the value initialized before this point, and only
         // the scope-end dead matters for drop elaboration), so a field read does not leak it.
         if self.own_temp(op, id) {
-            return self.body.operands.at(op as usize).data;
+            return self.t.operands.at(op as usize).data;
         }
         return self.spill(op, sp);
     }
@@ -8309,13 +8313,13 @@ extend Lowerer {
             let m = unsafe (*du).method[s as usize];
             let rt = unsafe (*du).recv[s as usize];
             if m.node != NODE_NONE {
-                let mut rt2 = self.deref_ret_ty(m, self.body.places.at(base as usize).ty);
+                let mut rt2 = self.deref_ret_ty(m, self.t.places.at(base as usize).ty);
                 if rt2 == TYPE_NONE {
                     rt2 = rt;
                 }
                 let rop = self.copy_op(base);
-                let start = self.body.oper_pool.len() as u32;
-                self.body.oper_pool.push(rop);
+                let start = self.t.oper_pool.len() as u32;
+                self.t.oper_pool.push(rop);
                 // The call's result place is the base: no temporary copies it.
                 base = self.emit_call_to(m, ir::IR_NONE, start, 1, 0, 0, TYPE_NONE, TYPE_NONE, rt2, sp, ir::IR_NONE);
                 self.maybe_cancel_check(key, m, false, base, rt2, sp);
@@ -8489,7 +8493,7 @@ extend Lowerer {
         // also through the `&Target` a user Deref hop returns: the field lies in the referent's
         // storage, not the reference's.
         for _ in 0..8 {
-            let bty = self.body.places.at(base as usize).ty;
+            let bty = self.t.places.at(base as usize).ty;
             let byk = self.f.ty(bty).kind;
             if byk != TypeKind::TYPE_REFERENCE && byk != TypeKind::TYPE_POINTER {
                 break;
@@ -8500,7 +8504,7 @@ extend Lowerer {
         let fd = self.f.res(d.member);
         {
             // A variant pattern type's payload member: the variant's payload, with no test.
-            let by = *self.f.ty(self.body.places.at(base as usize).ty);
+            let by = *self.f.ty(self.t.places.at(base as usize).ty);
             if by.has_pat() && (self.f.ty(by.pat()).qualifier & PK_VARIANT) != 0 {
                 let vd = self.pat_variant(by, self.f.ty(self.f.ty(by.pat()).as_data.arr.elem).as_data.value as u32);
                 let mut ord: i64 = 0;
@@ -8511,7 +8515,7 @@ extend Lowerer {
                         kind: ir::PJ_DOWNCAST,
                         data: ord as u32,
                         sub: vd.node,
-                        ty: self.body.places.at(base as usize).ty,
+                        ty: self.t.places.at(base as usize).ty,
                     },
                 );
                 let va = unsafe (&*(&*self.pkg).module_ast_const(vd.module)).at_const(vd.node).as_data.variant;
@@ -8534,7 +8538,7 @@ extend Lowerer {
         let mut fdata = ir::IR_NONE;
         let mut fsub = fd.node;
         {
-            let bty2 = self.body.places.at(base as usize).ty;
+            let bty2 = self.t.places.at(base as usize).ty;
             if bty2 != TYPE_NONE {
                 let od = self.nominal_of(bty2);
                 if od.node != NODE_NONE {
@@ -8559,7 +8563,7 @@ extend Lowerer {
         }
         let mut pty = ty;
         if self.slice_view(ty) {
-            pty = self.storage_ty(ty, self.proj_member_ty(self.body.places.at(base as usize).ty, fd.module, fd.node));
+            pty = self.storage_ty(ty, self.proj_member_ty(self.t.places.at(base as usize).ty, fd.module, fd.node));
         }
         return self.place_project(base, ir::Projection { kind: ir::PJ_FIELD, data: fdata, sub: fsub, ty: pty });
     }
@@ -8568,7 +8572,7 @@ extend Lowerer {
 
     /// The base type behind up to three reference wrappers (types only; no place is built).
     fn peeled_view_ty(self: &mut Self, base: ir::PlaceId) TypeId {
-        let mut ty = self.body.places.at(base as usize).ty;
+        let mut ty = self.t.places.at(base as usize).ty;
         let mut guard = 0;
         while guard < 3 && ty != TYPE_NONE {
             let y = *self.f.ty(ty);
@@ -9014,7 +9018,7 @@ extend Lowerer {
         let mut pl = base;
         let mut guard = 0;
         while guard < 3 {
-            let ty = self.body.places.at(pl as usize).ty;
+            let ty = self.t.places.at(pl as usize).ty;
             if ty == TYPE_NONE {
                 break;
             }
@@ -9055,9 +9059,9 @@ extend Lowerer {
     /// check's `item.node`: `ir::CHECK_LANES` for a lane check.
     fn bounds_check_len(self: &mut Self, iop: ir::OperandId, lop: ir::OperandId, item: NodeId, sp: tok::Span) ir::PlaceId {
         let ut = Ast::builtin(BuiltinType::BT_USIZE);
-        let start = self.body.oper_pool.len() as u32;
-        self.body.oper_pool.push(iop);
-        self.body.oper_pool.push(lop);
+        let start = self.t.oper_pool.len() as u32;
+        self.t.oper_pool.push(iop);
+        self.t.oper_pool.push(lop);
         let mut rv = ir::rv(ir::RV_INTRINSIC, start, 2, ir::IN_BOUNDS, ut);
         rv.item.node = item;
         return self.rv_temp(rv, sp);
@@ -9163,11 +9167,11 @@ extend Lowerer {
 
     // Does a statement from index `from` on store to a place other than a fresh temporary?
     const fn writes_since(self: &Self, from: usize) bool {
-        for i in from..self.body.statements.len() {
-            let st = *self.body.statements.at(i);
+        for i in from..self.t.statements.len() {
+            let st = *self.t.statements.at(i);
             if st.kind == ir::ST_ASSIGN {
-                let pl = *self.body.places.at(st.place as usize);
-                if pl.proj_len != 0 || self.body.locals.at(pl.base as usize).storage != ir::LS_TEMP {
+                let pl = *self.t.places.at(st.place as usize);
+                if pl.proj_len != 0 || self.t.locals.at(pl.base as usize).storage != ir::LS_TEMP {
                     return true;
                 }
             }
@@ -9177,10 +9181,10 @@ extend Lowerer {
 
     // `base` rebuilt with a fresh bounds check before each checked element projection, in order.
     fn recheck_indices(self: &mut Self, base: ir::PlaceId, sp: tok::Span) ir::PlaceId {
-        let bp = *self.body.places.at(base as usize);
+        let bp = *self.t.places.at(base as usize);
         let mut pl = self.place_of_local(bp.base);
         for i in 0..bp.proj_len {
-            let mut pj = *self.body.projections.at((bp.proj_start + i) as usize);
+            let mut pj = *self.t.projections.at((bp.proj_start + i) as usize);
             let vt = self.peeled_view_ty(pl);
             if pj.kind == ir::PJ_INDEX_OP && self.checked_view(vt) {
                 pj.data = self.copy_op(self.bounds_check(pl, pj.data, sp));
@@ -9294,10 +9298,10 @@ extend Lowerer {
                     excl = self.copy_op(etpl);
                 }
                 let lop1 = self.copy_op(lpl);
-                let start = self.body.oper_pool.len() as u32;
-                self.body.oper_pool.push(sop);
-                self.body.oper_pool.push(excl);
-                self.body.oper_pool.push(lop1);
+                let start = self.t.oper_pool.len() as u32;
+                self.t.oper_pool.push(sop);
+                self.t.oper_pool.push(excl);
+                self.t.oper_pool.push(lop1);
                 let vtpl = self.rv_temp(ir::rv(ir::RV_INTRINSIC, start, 3, ir::IN_RANGE_BOUNDS, ut), sp);
                 eop = self.copy_op(vtpl);
                 fl = 0;
@@ -9323,7 +9327,7 @@ extend Lowerer {
         base = self.deref_refs(base);
         let mut ety = ty;
         if self.slice_view(ty) {
-            let by = *self.f.ty(self.body.places.at(base as usize).ty);
+            let by = *self.f.ty(self.t.places.at(base as usize).ty);
             if by.kind == TypeKind::TYPE_ARRAY {
                 ety = self.storage_ty(ty, by.as_data.arr.elem);
             } else if by.kind == TypeKind::TYPE_INSTANCE {
@@ -9331,7 +9335,7 @@ extend Lowerer {
             }
         }
         let blk = self.cur;
-        let nst = self.body.statements.len();
+        let nst = self.t.statements.len();
         let iop = self.lower_expr(d.index);
         if iop == ir::IR_NONE {
             return ir::IR_NONE;
@@ -9344,9 +9348,9 @@ extend Lowerer {
         // A plain-decimal constant index keeps its value in the projection: `a[0]` and `a[1]` name
         // disjoint storage, so simultaneous `&mut` borrows of distinct slots stay legal.
         {
-            let op = *self.body.operands.at(iop as usize);
+            let op = *self.t.operands.at(iop as usize);
             if op.kind == ir::OP_CONST {
-                let cn = *self.body.constants.at(op.data as usize);
+                let cn = *self.t.constants.at(op.data as usize);
                 if cn.kind == ir::CK_INT && cn.raw.end > cn.raw.start {
                     let mut dec = true;
                     for i in cn.raw.start..cn.raw.end {
@@ -9409,8 +9413,8 @@ extend Lowerer {
         // The scrutinee evaluates once into a temp the tests read. A local of a type that owns
         // nothing is tested in place when no guard runs between the tests: only the arm bodies,
         // which run after every test, can write it.
-        let s0 = self.body.statements.len() as u32;
-        let b0 = self.body.blocks.len() as u32;
+        let s0 = self.t.statements.len() as u32;
+        let b0 = self.t.blocks.len() as u32;
         let blk0 = self.cur;
         let mut vpl = self.scrutinee_local(d.value);
         if by_value || guarded || vpl == ir::IR_NONE {
@@ -9423,16 +9427,16 @@ extend Lowerer {
         // lowering sees it (`place_variant`).
         let rid = self.built_def(vpl, s0, b0, blk0);
         if rid != ir::IR_NONE {
-            self.note_known(self.body.places.at(vpl as usize).base, rid);
+            self.note_known(self.t.places.at(vpl as usize).base, rid);
         }
         // A by-value scrutinee's temporary owns the value. Every arm scope ends its storage, so drop
         // elaboration frees there what the arm's bindings did not move out.
         let mut own = ir::IR_NONE;
         if by_value {
-            own = self.body.places.at(vpl as usize).base;
-            let mut ld = *self.body.locals.at(own as usize);
+            own = self.t.places.at(vpl as usize).base;
+            let mut ld = *self.t.locals.at(own as usize);
             ld.decl = id;
-            self.body.locals.set(own as usize, ld);
+            self.t.locals.set(own as usize, ld);
         }
         let ax9: u32 = ast::pick(dest != ir::IR_NONE, 1, 0);
         self.tp(ir::TP_MATCH_PRE, ax9, id);
@@ -9488,11 +9492,11 @@ extend Lowerer {
                     self.branch_on(gop, ok_b, back, back, sp);
                     for k in bmark..bend {
                         let l = (self.moved_binds[k] >> 32) as ir::LocalId;
-                        let lk = self.f.ty(self.body.locals.at(l as usize).ty).kind;
+                        let lk = self.f.ty(self.t.locals.at(l as usize).ty).kind;
                         if lk != TypeKind::TYPE_BUILTIN && lk != TypeKind::TYPE_POINTER && lk != TypeKind::TYPE_REFERENCE {
                             let src = self.moved_binds[k] as ir::PlaceId;
                             let op = self.copy_op(self.place_of_local(l));
-                            self.assign(src, self.rv_use(op, self.body.locals.at(l as usize).ty), sp);
+                            self.assign(src, self.rv_use(op, self.t.locals.at(l as usize).ty), sp);
                         }
                     }
                     self.seal(ir::goto_term(next_arm, sp), ok_b);
@@ -9531,7 +9535,7 @@ extend Lowerer {
         if l == ir::IR_NONE {
             return ir::IR_NONE;
         }
-        let st = self.body.locals.at(l as usize).storage;
+        let st = self.t.locals.at(l as usize).storage;
         if st != ir::LS_USER && st != ir::LS_ARG {
             return ir::IR_NONE;
         }
@@ -9566,7 +9570,7 @@ extend Lowerer {
             self.fail_at("variant-ordinal", vd.node);
             return ir::IR_NONE;
         }
-        let vty = self.body.places.at(v as usize).ty;
+        let vty = self.t.places.at(v as usize).ty;
         // the C tag carries the variant's discriminant, not its ordinal
         let mut tag: i64 = 0;
         let ut = self.tag_ty(vd.module, en, ord, &mut tag);
@@ -9612,7 +9616,7 @@ extend Lowerer {
     // value-testing pattern reads the value the scrutinee refers to.
     fn pat_deref(self: &mut Self, pl: ir::PlaceId) ir::PlaceId {
         let mut cur = pl;
-        let mut y = *self.f.ty(self.body.places.at(cur as usize).ty);
+        let mut y = *self.f.ty(self.t.places.at(cur as usize).ty);
         while y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
             cur = self.place_project(cur, ir::Projection { kind: ir::PJ_DEREF, data: 0, sub: 0, ty: y.as_data.elem });
             y = *self.f.ty(y.as_data.elem);
@@ -9811,7 +9815,7 @@ extend Lowerer {
         }
         if path.parent != pat::P_NONE || path.downcast >= 0 || path.fdecl != NODE_NONE || path.pat != NODE_NONE {
             base = self.pat_deref(base);
-            let bty = self.body.places.at(base as usize).ty;
+            let bty = self.t.places.at(base as usize).ty;
             // The declared member is the sub-place's type: a pattern node carries its binding's
             // type (a reference under a by-reference binding mode) or the enum through an
             // expected-type spill.
@@ -9907,7 +9911,7 @@ extend Lowerer {
                 let mut ord: i64 = 0;
                 let _ = unsafe (&*self.pkg).variant_enum(vd, &mut ord);
                 if ord >= 0 {
-                    let bty = self.body.places.at(base as usize).ty;
+                    let bty = self.t.places.at(base as usize).ty;
                     base = self.place_project(
                         base,
                         ir::Projection { kind: ir::PJ_DOWNCAST, data: ord as u32, sub: vd.node, ty: bty },
@@ -9973,7 +9977,7 @@ extend Lowerer {
         if k0 == pat::PC_VARIANT || k0 == pat::PC_BOOL {
             // one switch over the discriminant / value; no place is read twice. The C tag carries
             // each variant's discriminant, not its ordinal.
-            let own = self.body.places.at(pl as usize).ty;
+            let own = self.t.places.at(pl as usize).ty;
             let mut tags = self.avget();
             let mut tm9: ModuleId = 0;
             let td9 = if k0 == pat::PC_VARIANT {
@@ -10025,7 +10029,7 @@ extend Lowerer {
             };
             let mut tm = ir::term0(ir::TM_SWITCH, sp);
             tm.a = sw_op;
-            tm.sw_start = self.body.switch_pool.len() as u32;
+            tm.sw_start = self.t.switch_pool.len() as u32;
             let pairs: u32 = if n.default_child != pat::P_NONE {
                 n.edge_len
             } else {
@@ -10038,7 +10042,7 @@ extend Lowerer {
                 } else {
                     ep.val as u64 & 0xFFFFFFFF
                 };
-                self.body.switch_pool.push(cv << 32 | blocks[e as usize] as u64);
+                self.t.switch_pool.push(cv << 32 | blocks[e as usize] as u64);
             }
             self.avput(tags);
             tm.sw_len = pairs;
@@ -10080,7 +10084,7 @@ extend Lowerer {
             let dflt = self.open_block();
             let mut tm = ir::term0(ir::TM_SWITCH, sp);
             tm.a = self.copy_op(pl);
-            tm.sw_start = self.body.switch_pool.len() as u32;
+            tm.sw_start = self.t.switch_pool.len() as u32;
             let mut first = dflt;
             for e in 0..n.edge_len {
                 if sw[e as usize] != 1 {
@@ -10094,7 +10098,7 @@ extend Lowerer {
                 // A piece holds at most SW_PIECE_MAX values.
                 let mut v = ep.val;
                 while v <= hi {
-                    self.body.switch_pool.push((v as u64 & 0xFFFFFFFFu64) << 32 | blocks[e as usize] as u64);
+                    self.t.switch_pool.push((v as u64 & 0xFFFFFFFFu64) << 32 | blocks[e as usize] as u64);
                     v += 1;
                 }
             }
@@ -10131,7 +10135,7 @@ extend Lowerer {
             let mut cond = ir::IR_NONE;
             if ep.kind == pat::PC_INT {
                 // A value pattern keeps its spelling; a split piece is its value.
-                let ity = self.body.places.at(pl as usize).ty;
+                let ity = self.t.places.at(pl as usize).ty;
                 let cop = if ep.node != NODE_NONE {
                     self.lower_expr(self.f.node(ep.node).as_data.single.value)
                 } else {
@@ -10143,7 +10147,7 @@ extend Lowerer {
                 cond = self.eq_test(pl, cop, sp);
             } else if ep.kind == pat::PC_RANGE && ep.node == NODE_NONE {
                 // A split piece: its bounds, except one at the type's extreme, which every value meets.
-                let ity = self.body.places.at(pl as usize).ty;
+                let ity = self.t.places.at(pl as usize).ty;
                 if ep.val != pat::dom_min(ep.uns, ep.bits) {
                     let lop = self.kop(ir::CK_INT, ity, ep.val, sp);
                     cond = self.cmp_test(pl, lop, tt::TokenType::GreaterThanEqual, sp);
@@ -10252,7 +10256,7 @@ extend Lowerer {
         sp: tok::Span,
     ) bool {
         let ne = n.edge_len as usize;
-        let pty = self.body.places.at(pl as usize).ty;
+        let pty = self.t.places.at(pl as usize).ty;
         let y = *self.f.ty(pty);
         if ne < STR_DISPATCH_MIN || y.kind != TypeKind::TYPE_STRUCT || !vd_is(
             self.view_decls().v_str,
@@ -10385,9 +10389,9 @@ extend Lowerer {
             );
             let mut tm = ir::term0(ir::TM_SWITCH, sp);
             tm.a = self.copy_op(bp);
-            tm.sw_start = self.body.switch_pool.len() as u32;
+            tm.sw_start = self.t.switch_pool.len() as u32;
             for x in 0..vals.len() {
-                self.body.switch_pool.push(vals[x] as u64 << 32 | heads[x] as u64);
+                self.t.switch_pool.push(vals[x] as u64 << 32 | heads[x] as u64);
             }
             tm.sw_len = vals.len() as u32;
             tm.t0 = dflt;
@@ -10516,7 +10520,7 @@ extend Lowerer {
         self.seal_dead(after, sp);
         for i in 0..d.arms.len {
             self.cur = armb[i as usize];
-            self.run_start = self.body.statements.len() as u32;
+            self.run_start = self.t.statements.len() as u32;
             let arm9 = unsafe self.f.list(d.arms)[i as usize];
             let ad = self.f.node(arm9).as_data.match_arm;
             // Arm bindings live in the arm's own scope: payload storage ends at the arm's end.
@@ -10542,7 +10546,7 @@ extend Lowerer {
         }
         self.avput(armb);
         self.cur = join;
-        self.run_start = self.body.statements.len() as u32;
+        self.run_start = self.t.statements.len() as u32;
     }
 
     fn cmp_test(self: &mut Self, v: ir::PlaceId, rhs: ir::OperandId, rel: tt::TokenType, sp: tok::Span) ir::OperandId {
@@ -10582,11 +10586,11 @@ extend Lowerer {
     // member is the element's type: the pattern node carries its binding's type (a reference under
     // a by-reference binding mode) or the enum through an expected-type spill.
     fn tuple_field(self: &mut Self, base: ir::PlaceId, i: u32, c: NodeId) ir::PlaceId {
-        let bp = *self.body.places.at(base as usize);
+        let bp = *self.t.places.at(base as usize);
         let mut cty = TYPE_NONE;
         let mut sub = NODE_NONE;
-        if bp.proj_len != 0 && self.body.projections.at((bp.proj_start + bp.proj_len - 1) as usize).kind == ir::PJ_DOWNCAST {
-            let lp = *self.body.projections.at((bp.proj_start + bp.proj_len - 1) as usize);
+        if bp.proj_len != 0 && self.t.projections.at((bp.proj_start + bp.proj_len - 1) as usize).kind == ir::PJ_DOWNCAST {
+            let lp = *self.t.projections.at((bp.proj_start + bp.proj_len - 1) as usize);
             cty = self.proj_payload_ty(lp.ty, lp.data, i);
         } else {
             cty = self.proj_field_ty(bp.ty, i);
@@ -10616,7 +10620,7 @@ extend Lowerer {
     // Field `fsub` (a FIELD declaration, or NODE_NONE for positional member `i`) of struct or
     // variant payload place `base`, matched by sub-pattern `c`; typed like `tuple_field`.
     fn struct_field(self: &mut Self, base: ir::PlaceId, i: u32, fsub: NodeId, c: NodeId) ir::PlaceId {
-        let bty = self.body.places.at(base as usize).ty;
+        let bty = self.t.places.at(base as usize).ty;
         let mut fty = TYPE_NONE;
         let mut om: ModuleId = 0;
         if fsub != NODE_NONE && self.proj_owner_decl(bty, &mut om) != NODE_NONE {
@@ -10635,7 +10639,7 @@ extend Lowerer {
     // some members out; drop elaboration then frees each member still owned through its move path,
     // and a member no place names has none.
     fn mention_members(self: &mut Self, base: ir::PlaceId) {
-        let bty = self.body.places.at(base as usize).ty;
+        let bty = self.t.places.at(base as usize).ty;
         let mut dm: ModuleId = 0;
         let dn = self.proj_owner_decl(bty, &mut dm);
         if dn == NODE_NONE {
@@ -10664,8 +10668,8 @@ extend Lowerer {
             self.mention_members(base);
             return;
         }
-        let bp = *self.body.places.at(base as usize);
-        let lp = *self.body.projections.at((bp.proj_start + bp.proj_len - 1) as usize);
+        let bp = *self.t.places.at(base as usize);
+        let lp = *self.t.projections.at((bp.proj_start + bp.proj_len - 1) as usize);
         let mut dm: ModuleId = 0;
         let vid = self.proj_variant_node(lp.ty, lp.data, &mut dm);
         if vid == NODE_NONE {
@@ -10689,11 +10693,11 @@ extend Lowerer {
     // Bind name pattern `p` to place `v`. A by-reference binding mode shows as one more reference
     // layer on the binding's checked type than on the place: the binding borrows the place.
     fn bind_name(self: &mut Self, p: NodeId, v: ir::PlaceId, sp: tok::Span) {
-        let ty = self.body.places.at(v as usize).ty;
+        let ty = self.t.places.at(v as usize).ty;
         let bty = self.nty(p);
         let by_ref = bty != TYPE_NONE && self.ref_depth(bty) == self.ref_depth(ty) + 1;
         let lty = pick(by_ref, bty, ty);
-        let l = self.body.add_local(self.local_decl(lty, ir::LS_USER, true, sp, p));
+        let l = self.t.add_local(self.local_decl(lty, ir::LS_USER, true, sp, p));
         self.bind(p, l);
         self.user_local_live(l, sp);
         let pl = self.place_of_local(l);
@@ -10707,7 +10711,7 @@ extend Lowerer {
         let rv = self.rv_use(op, ty);
         self.assign(pl, rv, sp);
         // A binding is immutable (`lower_let` forgets a `let mut` pattern's).
-        self.note_known(l, self.body.rvalues.len() as u32 - 1);
+        self.note_known(l, self.t.rvalues.len() as u32 - 1);
     }
 
     // The number of reference layers on `t`.

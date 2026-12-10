@@ -458,7 +458,7 @@ extend Promoter {
     // aggregate result's memory) is a use; any other (a stored value, an edge's argument, another argument) lets the
     // address stay where the slot's merges cannot see it.
     fn note_uses(self: &mut Self, b: &Body, i: u32, t: Inst, ops_at: []u32, ops_arg: []u32, ops: []Value) {
-        let f = op_info(t.op).form;
+        let f = op_form(t.op);
         if f == F_LOAD {
             self.use_of(t.a, i);
         } else if f == F_STORE {
@@ -840,7 +840,7 @@ extend Promoter {
                 continue;
             }
             // An access of the slot, or a call (which may take it): the run of stores ends.
-            let f = op_info(u.op).form;
+            let f = op_form(u.op);
             if (f == F_LOAD || u.op == O_MEMCPY || u.op == O_MEMSET) && self.slot_of(u.a) == sl || u.op == O_MEMCPY && self.slot_of(
                 u.b,
             ) == sl || f == F_CALL || f == F_CALLIND {
@@ -3085,7 +3085,7 @@ extend Promoter {
                 }
                 for x in self.xat[i as usize]..self.xat[i as usize + 1] {
                     let mut t = self.xins[self.xorder[x as usize] as usize].1;
-                    let f = op_info(t.op).form;
+                    let f = op_form(t.op);
                     if lv::operand_a(f) {
                         t.a = self.val(t.a);
                     }
@@ -3145,7 +3145,7 @@ extend Promoter {
     // Instruction `t0` of `b` with its values, pool lists and edges renumbered.
     fn inst(self: &mut Self, b: &Body, k: u32, t0: Inst, o: &mut Body) Inst {
         let mut t = t0;
-        let f = op_info(t.op).form;
+        let f = op_form(t.op);
         if t.op == O_SLOTADDR && self.mslot[t.a as usize] != NONE {
             t.a = self.mslot[t.a as usize];
         }

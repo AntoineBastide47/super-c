@@ -142,7 +142,7 @@ extend Summarizer {
         if p.item_of(b.owner.module, b.owner.node) == loader::ITEM_NONE {
             return;
         }
-        let nb = b.blocks.len();
+        let nb = b.blocks_len();
         let rmods = unsafe &*self.reported;
         // A body without a call of a reported function is in no cycle: it needs no summary, and a call
         // of it passes, as a call of a member of another component does.
@@ -151,7 +151,7 @@ extend Summarizer {
             if calls {
                 break;
             }
-            let t = &b.blocks.at(k).term;
+            let t = &b.block(k as u32).term;
             calls = t.kind == ir::TM_CALL && t.callee.node != NODE_NONE && (t.callee.node & NODE_BODY) == 0 && rmods[t.callee.module as usize];
         }
         if !calls {
@@ -168,7 +168,7 @@ extend Summarizer {
         self.next.truncate(0);
         self.next.resize_default(nb);
         for k in 0..nb {
-            let t = &b.blocks.at(k).term;
+            let t = &b.block(k as u32).term;
             self.next.set(k, t.t0);
             let r = if t.kind == ir::TM_RETURN || t.kind == ir::TM_ASSERT || t.kind == ir::TM_UNREACHABLE {
                 PK_END
@@ -237,7 +237,7 @@ extend Summarizer {
         while qi < self.queue.len() {
             let k = self.queue[qi] as usize;
             qi += 1;
-            let t = &b.blocks.at(k).term;
+            let t = &b.block(k as u32).term;
             let role = self.role[k];
             let mut pt = Point {
                 callee: DefId { module: 0, node: NODE_NONE },
@@ -256,7 +256,7 @@ extend Summarizer {
                 self.succ_to(t.t0);
             } else if role == PK_BRANCH {
                 for i in 0..t.sw_len {
-                    self.succ_to((b.switch_pool[(t.sw_start + i) as usize] & 0xFFFFFFFFu64) as u32);
+                    self.succ_to((b.switch_pair((t.sw_start + i) as usize) & 0xFFFFFFFFu64) as u32);
                 }
                 self.succ_to(t.t0);
             }
@@ -517,8 +517,8 @@ extend Recur {
                 self.edges.push(f as u32);
                 self.members[f].cyclic = true;
             }
-            for k in 0..b.blocks.len() {
-                let t = &b.blocks.at(k).term;
+            for k in 0..b.blocks_len() {
+                let t = &b.block(k as u32).term;
                 if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || !graph[t.callee.module as usize] {
                     continue;
                 }

@@ -5546,6 +5546,17 @@ extend Gen {
                     );
                     return true;
                 }
+                // 24-bit non-aligned constant past 16 bits: two `addsub_imm`s instead of movz + movk + add/sub
+                // (`a64::addsub_24_split_holds`).
+                if m >= 65536 && a::logical_imm(m as u64, sf) == 0xFFFFFFFF && a::logical_imm(k, sf) == 0xFFFFFFFF {
+                    let ra = self.reg(t.a);
+                    let rd = self.def_step(i);
+                    let sub = neg != kv < 0;
+                    let aop = ast::pick(sub, 1u32, 0u32);
+                    self.emit(a::addsub_imm(sf, aop, false, rd, ra, (m >> 12) as u32, true));
+                    self.emit(a::addsub_imm(sf, aop, false, rd, rd, (m & 0xFFF) as u32, false));
+                    return true;
+                }
             }
         }
         // The top bit of the width added or subtracted flips it: `eor` of that bit, no move of the constant.
@@ -8723,8 +8734,10 @@ extend Gen {
         // The load's index extension: UXTX (LSL) of 64 bits, UXTW of 32.
         let ext: u32 = ast::pick(bits == 64 || !direct, 3, 2);
         let mut stubs = Vector::<u32>::new();
-        self.emit(a::cmp_imm(bits == 64, ix, lk.span - 1));
-        self.to_default(a::bcond(a::HI, 0), gc::BTest { kind: T_CC, cc: a::HI, reg: 0 }, d, &mut stubs);
+        if !sws::default_unreachable(b, t) {
+            self.emit(a::cmp_imm(bits == 64, ix, lk.span - 1));
+            self.to_default(a::bcond(a::HI, 0), gc::BTest { kind: T_CC, cc: a::HI, reg: 0 }, d, &mut stubs);
+        }
         if lk.holes != 0 {
             // A hole's bit of the mask, shifted to bit 0.
             self.mov_imm(a::IP0 as u8, lk.holes, true);

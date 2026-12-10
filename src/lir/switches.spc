@@ -96,6 +96,18 @@ fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
         dflt: dflt,
         top: top,
     };
+    let lin = linear_table(b, &sw, &vals, &first, ptr);
+    if lin != NONE {
+        b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: lin, b: 0, c: 0 };
+        return true;
+    }
+    // Sub-byte bitmaps (1/2/4-bit entries packed in one u64) beat a memory lookup table; wider tables
+    // (8..64-bit entries) defer to `switch_lookup` so dense byte/word tables stay in rodata.
+    let sub_tab = table(b, &sw, &vals, &first, ptr, 4);
+    if sub_tab != NONE {
+        b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: sub_tab, b: 0, c: 0 };
+        return true;
+    }
     // A dense switch the backends lower to a table stays: one of values (`switch_lookup`), or one of
     // branches for TABLE_MIN or more clusters; without `tables`, one of branches whose cases pass nothing.
     let mut lk = Lookup::new();
@@ -115,7 +127,7 @@ fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
     ) {
         return false;
     }
-    let tab = table(b, &sw, &vals, &first, ptr);
+    let tab = table(b, &sw, &vals, &first, ptr, 64);
     if tab != NONE {
         b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: tab, b: 0, c: 0 };
         return true;
@@ -214,6 +226,13 @@ pub(package) fn use_symbol_table(b: &mut Body, k: u32, st: &SymTable, tab: u32, 
     let at = bk.start + bk.len - 1;
     let t = b.insts[at as usize];
     let ty = b.type_of(t.a);
+    let bits = type_bits(ty, ptr);
+    let all = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits as u64) - 1
+    };
+    let top = top_of(b, t.a, all, ptr, 2, false);
     let sw = Sw {
         x: t.a,
         ty: ty,
@@ -221,22 +240,29 @@ pub(package) fn use_symbol_table(b: &mut Body, k: u32, st: &SymTable, tab: u32, 
         inl: inl_of(b, at),
         flags: bk.flags & BLOCK_RARE,
         dflt: b.switch_edge(t, t.aux),
+        top: top,
     };
     let it = ast::pick(ptr == 8, T_I64, T_I32);
-    let ck = b.add_block([]);
+    let covered = st.min == 0 && top < st.span as u64 || edge_unreachable(b, sw.dflt);
     let ld = b.add_block([]);
-    b.blocks.index_mut(ck as usize).flags = sw.flags;
     b.blocks.index_mut(ld as usize).flags = sw.flags;
-    b.begin(ck);
     let mut x = sw.x;
-    if st.min != 0 {
-        let lo = konst(b, &sw, ty, st.min);
-        x = emit(b, &sw, Inst { op: O_SUB, ty: ty, aux: 0, a: x, b: lo, c: VNONE });
-    }
-    let n = konst(b, &sw, ty, st.span);
-    let inb = emit(b, &sw, Inst { op: O_ICMP, ty: T_I8, aux: C_ULT, a: x, b: n, c: VNONE });
-    let el = b.edge(ld, []);
-    let _ = emit(b, &sw, Inst { op: O_BR, ty: T_NONE, aux: 0, a: inb, b: el, c: sw.dflt });
+    let entry = if covered {
+        ld
+    } else {
+        let ck = b.add_block([]);
+        b.blocks.index_mut(ck as usize).flags = sw.flags;
+        b.begin(ck);
+        if st.min != 0 {
+            let lo = konst(b, &sw, ty, st.min);
+            x = emit(b, &sw, Inst { op: O_SUB, ty: ty, aux: 0, a: x, b: lo, c: VNONE });
+        }
+        let n = konst(b, &sw, ty, st.span);
+        let inb = emit(b, &sw, Inst { op: O_ICMP, ty: T_I8, aux: C_ULT, a: x, b: n, c: VNONE });
+        let el = b.edge(ld, []);
+        let _ = emit(b, &sw, Inst { op: O_BR, ty: T_NONE, aux: 0, a: inb, b: el, c: sw.dflt });
+        ck
+    };
     b.begin(ld);
     if type_bits(ty, ptr) < type_bits(it, ptr) {
         x = emit(b, &sw, Inst { op: O_ZEXT, ty: it, aux: 0, a: x, b: VNONE, c: VNONE });
@@ -254,7 +280,7 @@ pub(package) fn use_symbol_table(b: &mut Body, k: u32, st: &SymTable, tab: u32, 
         let et = b.edge(st.to, args[0..1]);
         let _ = emit(b, &sw, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: et, b: VNONE, c: VNONE });
     }
-    b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: b.edge(ck, []), b: VNONE, c: VNONE };
+    b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: b.edge(entry, []), b: VNONE, c: VNONE };
 }
 
 /// A switch takes a table (`switch_span`) from this many cases.
@@ -315,7 +341,25 @@ pub(package) const fn switch_span(b: &Body, t: Inst, bits: u32, min: &mut u64, s
 /// `bits` wide, pointers `ptr` bytes) that hold every value the switched one takes (`top_of`): an entry
 /// past `span` is the default's. 0 when that would double the entries or pass TABLE_MAX, or the values are
 /// unknown: the table then needs its bound test.
+/// Whether edge `e` of `b` targets a block that immediately terminates with `O_UNREACHABLE`.
+pub(package) const fn edge_unreachable(b: &Body, e: u32) bool {
+    let tgt = b.edge_target(e);
+    if tgt as usize >= b.blocks.len() {
+        return false;
+    }
+    let bk = b.blocks[tgt as usize];
+    return bk.len == 1 && b.insts[bk.start as usize].op == O_UNREACHABLE;
+}
+
+/// Whether switch `t`'s default edge immediately terminates with `O_UNREACHABLE` (proved covered).
+pub(package) const fn default_unreachable(b: &Body, t: Inst) bool {
+    return t.op == O_SWITCH && edge_unreachable(b, b.switch_edge(t, t.aux));
+}
+
 pub(package) fn covering_span(b: &Body, t: Inst, bits: u32, ptr: u32, min: u64, span: u32) u32 {
+    if default_unreachable(b, t) {
+        return span;
+    }
     if min != 0 {
         return 0;
     }
@@ -406,9 +450,10 @@ pub(package) fn switch_lookup(b: &Body, t: Inst, bits: u32, ptr: u32, fwd: bool,
         }
     }
     let d = edge(n);
+    let d_unreach = edge_unreachable(b, d);
     let fill = consts_to(b, d, to, np);
     let span = lk.span;
-    if !fill && span > n && span > 64 {
+    if !fill && !d_unreach && span > n && span > 64 {
         return false;
     }
     let m = if bits == 64 {
@@ -425,7 +470,7 @@ pub(package) fn switch_lookup(b: &Body, t: Inst, bits: u32, ptr: u32, fwd: bool,
         at[(b.words[(t.b + k) as usize].wrapping_sub(lk.min) & m) as usize] = k;
     }
     lk.holes = 0;
-    if !fill {
+    if !fill && !d_unreach {
         for x in 0..span {
             if at[x as usize] == NONE {
                 lk.holes |= 1u64 << x as u64;
@@ -464,15 +509,28 @@ pub(package) fn switch_lookup(b: &Body, t: Inst, bits: u32, ptr: u32, fwd: bool,
 // `first[v]` (the module comment): every edge goes to one block of one integer parameter (directly, or
 // through a block that only jumps there) and passes a constant, each case's in `w` bits (8, 16, 32), the
 // cases from `base` (0 when it fits, else the least) packed into 64 bits. NONE when not.
-fn table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: u32) u32 {
+fn table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: u32, max_w: u64) u32 {
     let de = forward(b, sw.dflt);
-    let j = b.edge_target(de);
+    let d_unreach = edge_unreachable(b, de);
     let n = vals.len();
-    if n < 2 || b.blocks[j as usize].param_len != 1 || b.edge_nargs(de) != 1 {
+    if n < 2 {
+        return NONE;
+    }
+    let ref_e = if d_unreach {
+        forward(b, *first.get(&vals[0]).unwrap())
+    } else {
+        de
+    };
+    let j = b.edge_target(ref_e);
+    if b.blocks[j as usize].param_len != 1 || b.edge_nargs(ref_e) != 1 {
         return NONE;
     }
     let rt = b.params[b.blocks[j as usize].param_start as usize];
-    let dv = konst_of(b, b.edge_arg(de, 0));
+    let dv = if d_unreach {
+        Some(0u64)
+    } else {
+        konst_of(b, b.edge_arg(de, 0))
+    };
     if !is_int(rt) || rt == T_I128 || dv.is_none() {
         return NONE;
     }
@@ -495,7 +553,13 @@ fn table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: 
         }
         top |= c.unwrap() & rmask;
     }
-    let w: u64 = if top < 256 {
+    let w: u64 = if top < 2 {
+        1
+    } else if top < 4 {
+        2
+    } else if top < 16 {
+        4
+    } else if top < 256 {
         8
     } else if top < 65536 {
         16
@@ -504,6 +568,9 @@ fn table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: 
     } else {
         64
     };
+    if w > max_w {
+        return NONE;
+    }
     // A table up to the greatest value the switched one takes needs no range test.
     let hi = if sw.top > vals[n - 1] && sw.top < 64 && (sw.top + 1) * w <= 64 {
         sw.top
@@ -529,23 +596,30 @@ fn table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: 
         }
         tab |= c << (v - base) * w;
     }
+    let covered = base == 0 && sw.top <= hi || d_unreach;
     let k = open(b, sw);
     let mut x = sw.x;
     if base != 0 {
         let kb = konst(b, sw, sw.ty, base);
         x = emit(b, sw, Inst { op: O_SUB, ty: sw.ty, aux: 0, a: x, b: kb, c: 0 });
     }
-    let ks = konst(b, sw, sw.ty, hi - base);
-    let inr = emit(b, sw, Inst { op: O_ICMP, ty: T_I8, aux: C_ULE, a: x, b: ks, c: 0 });
     let mut x64 = x;
     if sw.ty != T_I64 {
         x64 = emit(b, sw, Inst { op: O_ZEXT, ty: T_I64, aux: 0, a: x, b: VNONE, c: VNONE });
     }
-    let lw = konst(b, sw, T_I64, w.trailing_zeros() as u64);
-    let amt = emit(b, sw, Inst { op: O_SHL, ty: T_I64, aux: 0, a: x64, b: lw, c: 0 });
-    // The amount within the width: the range test discards the constant past the table.
-    let k63 = konst(b, sw, T_I64, 63);
-    let am = emit(b, sw, Inst { op: O_AND, ty: T_I64, aux: 0, a: amt, b: k63, c: 0 });
+    let amt = if w == 1 {
+        x64
+    } else {
+        let lw = konst(b, sw, T_I64, w.trailing_zeros() as u64);
+        emit(b, sw, Inst { op: O_SHL, ty: T_I64, aux: 0, a: x64, b: lw, c: 0 })
+    };
+    // The amount within the width: omitted when `covered` guarantees `amt < 64`.
+    let am = if covered {
+        amt
+    } else {
+        let k63 = konst(b, sw, T_I64, 63);
+        emit(b, sw, Inst { op: O_AND, ty: T_I64, aux: 0, a: amt, b: k63, c: 0 })
+    };
     let kt = konst(b, sw, T_I64, tab);
     let mut r = emit(b, sw, Inst { op: O_LSHR, ty: T_I64, aux: 0, a: kt, b: am, c: 0 });
     if w < 64 && w < rbits as u64 {
@@ -555,8 +629,128 @@ fn table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: 
     if rt != T_I64 {
         r = emit(b, sw, Inst { op: O_TRUNC, ty: rt, aux: 0, a: r, b: VNONE, c: VNONE });
     }
-    let kd = b.edge_arg(de, 0);
-    let s = emit(b, sw, Inst { op: O_SELECT, ty: rt, aux: 0, a: inr, b: r, c: kd });
+    let s = if covered {
+        r
+    } else {
+        let ks = konst(b, sw, sw.ty, hi - base);
+        let inr = emit(b, sw, Inst { op: O_ICMP, ty: T_I8, aux: C_ULE, a: x, b: ks, c: 0 });
+        let kd = b.edge_arg(de, 0);
+        emit(b, sw, Inst { op: O_SELECT, ty: rt, aux: 0, a: inr, b: r, c: kd })
+    };
+    let out = b.edge(j, [s]);
+    let _ = emit(b, sw, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: out, b: 0, c: 0 });
+    return b.edge(k, []);
+}
+
+// The edge into a branchless affine dispatch for `sw` when `n >= 3` contiguous cases all enter one block
+// of one integer parameter passing constants `c0 + step * (v - base)` modulo `rt`'s width (`step != 0`),
+// and the default enters that block passing a constant too. NONE when not.
+fn linear_table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: u32) u32 {
+    let de = forward(b, sw.dflt);
+    let d_unreach = edge_unreachable(b, de);
+    let n = vals.len();
+    if n < 3 {
+        return NONE;
+    }
+    let ref_e = if d_unreach {
+        forward(b, *first.get(&vals[0]).unwrap())
+    } else {
+        de
+    };
+    let j = b.edge_target(ref_e);
+    if b.blocks[j as usize].param_len != 1 || b.edge_nargs(ref_e) != 1 {
+        return NONE;
+    }
+    let base = vals[0];
+    let hi = vals[n - 1];
+    if hi - base + 1 != n as u64 {
+        return NONE;
+    }
+    let rt = b.params[b.blocks[j as usize].param_start as usize];
+    let dv = if d_unreach {
+        Some(0u64)
+    } else {
+        konst_of(b, b.edge_arg(de, 0))
+    };
+    if !is_int(rt) || rt == T_I128 || dv.is_none() {
+        return NONE;
+    }
+    let rbits = type_bits(rt, ptr);
+    let rmask = if rbits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << rbits as u64) - 1
+    };
+    let mut c0: u64 = 0;
+    let mut step: u64 = 0;
+    for q in 0..n {
+        let e = forward(b, *first.get(&vals[q]).unwrap());
+        if b.edge_target(e) != j {
+            return NONE;
+        }
+        let ck = konst_of(b, b.edge_arg(e, 0));
+        if ck.is_none() {
+            return NONE;
+        }
+        let cv = ck.unwrap() & rmask;
+        if q == 0 {
+            c0 = cv;
+        } else if q == 1 {
+            step = cv.wrapping_sub(c0) & rmask;
+            if step == 0 {
+                return NONE;
+            }
+        } else if (c0.wrapping_add(step.wrapping_mul(q as u64)) & rmask) != cv {
+            return NONE;
+        }
+    }
+    let covered = base == 0 && sw.top <= hi || d_unreach;
+    let k = open(b, sw);
+    let mut d = sw.x;
+    if base != 0 {
+        let kb = konst(b, sw, sw.ty, base);
+        d = emit(b, sw, Inst { op: O_SUB, ty: sw.ty, aux: 0, a: d, b: kb, c: 0 });
+    }
+    let sbits = type_bits(sw.ty, ptr);
+    let mut dr = d;
+    if sbits < rbits {
+        dr = emit(b, sw, Inst { op: O_ZEXT, ty: rt, aux: 0, a: d, b: VNONE, c: VNONE });
+    } else if sbits > rbits {
+        dr = emit(b, sw, Inst { op: O_TRUNC, ty: rt, aux: 0, a: d, b: VNONE, c: VNONE });
+    }
+    let r = if step == 1 {
+        if c0 == 0 {
+            dr
+        } else {
+            let kc = konst(b, sw, rt, c0);
+            emit(b, sw, Inst { op: O_ADD, ty: rt, aux: 0, a: dr, b: kc, c: 0 })
+        }
+    } else if step == rmask {
+        let kc = konst(b, sw, rt, c0);
+        emit(b, sw, Inst { op: O_SUB, ty: rt, aux: 0, a: kc, b: dr, c: 0 })
+    } else {
+        let scaled = if (step & step - 1) == 0 {
+            let ks = konst(b, sw, rt, step.trailing_zeros() as u64);
+            emit(b, sw, Inst { op: O_SHL, ty: rt, aux: 0, a: dr, b: ks, c: 0 })
+        } else {
+            let ks = konst(b, sw, rt, step);
+            emit(b, sw, Inst { op: O_MUL, ty: rt, aux: 0, a: dr, b: ks, c: 0 })
+        };
+        if c0 == 0 {
+            scaled
+        } else {
+            let kc = konst(b, sw, rt, c0);
+            emit(b, sw, Inst { op: O_ADD, ty: rt, aux: 0, a: scaled, b: kc, c: 0 })
+        }
+    };
+    let s = if covered {
+        r
+    } else {
+        let ks = konst(b, sw, sw.ty, hi - base);
+        let inr = emit(b, sw, Inst { op: O_ICMP, ty: T_I8, aux: C_ULE, a: d, b: ks, c: 0 });
+        let kd = b.edge_arg(de, 0);
+        emit(b, sw, Inst { op: O_SELECT, ty: rt, aux: 0, a: inr, b: r, c: kd })
+    };
     let out = b.edge(j, [s]);
     let _ = emit(b, sw, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: out, b: 0, c: 0 });
     return b.edge(k, []);
@@ -844,30 +1038,39 @@ fn bit_test(b: &mut Body, sw: &Sw, cls: &Vector<Cl>, l: usize, r: usize, lo: u64
         full = full && (j == l || cls[j - 1].hi + 1 == cls[j].lo);
     }
     let ranged = !(base == lo && base + span == hi);
-    // One edge, not every value of the span: one block, `x - base <=u span` and its bit (the amount within
-    // the width: the range test discards the bit past it).
-    if es.len() == 1 && !full && ranged {
+    // One edge, not every value of the span: one block. When `base == 0 && hi < BT_SPAN`, `sw.x` is
+    // already below 64 and bits above `span` in `masks[0]` are 0, so no range test or `& 63` is needed.
+    if es.len() == 1 && !full && (ranged || base == 0 && hi < BT_SPAN) {
         let k = open(b, sw);
+        let no_range = base == 0 && hi < BT_SPAN;
         let d = if base == 0 {
             sw.x
         } else {
             let kb = konst(b, sw, sw.ty, base);
             emit(b, sw, Inst { op: O_SUB, ty: sw.ty, aux: 0, a: sw.x, b: kb, c: 0 })
         };
-        let ks = konst(b, sw, sw.ty, span);
-        let inr = emit(b, sw, Inst { op: O_ICMP, ty: T_I8, aux: C_ULE, a: d, b: ks, c: 0 });
         let mut d64 = d;
         if sw.ty != T_I64 {
             d64 = emit(b, sw, Inst { op: O_ZEXT, ty: T_I64, aux: 0, a: d, b: VNONE, c: VNONE });
         }
-        let k63 = konst(b, sw, T_I64, 63);
-        let am = emit(b, sw, Inst { op: O_AND, ty: T_I64, aux: 0, a: d64, b: k63, c: 0 });
+        let am = if no_range {
+            d64
+        } else {
+            let k63 = konst(b, sw, T_I64, 63);
+            emit(b, sw, Inst { op: O_AND, ty: T_I64, aux: 0, a: d64, b: k63, c: 0 })
+        };
         let km = konst(b, sw, T_I64, masks[0]);
         let sh = emit(b, sw, Inst { op: O_LSHR, ty: T_I64, aux: 0, a: km, b: am, c: 0 });
         let tr = emit(b, sw, Inst { op: O_TRUNC, ty: T_I8, aux: 0, a: sh, b: VNONE, c: VNONE });
         let one = konst(b, sw, T_I8, 1);
         let bit = emit(b, sw, Inst { op: O_AND, ty: T_I8, aux: 0, a: tr, b: one, c: 0 });
-        let ok = emit(b, sw, Inst { op: O_AND, ty: T_I8, aux: 0, a: inr, b: bit, c: 0 });
+        let ok = if no_range {
+            bit
+        } else {
+            let ks = konst(b, sw, sw.ty, span);
+            let inr = emit(b, sw, Inst { op: O_ICMP, ty: T_I8, aux: C_ULE, a: d, b: ks, c: 0 });
+            emit(b, sw, Inst { op: O_AND, ty: T_I8, aux: 0, a: inr, b: bit, c: 0 })
+        };
         let _ = emit(b, sw, Inst { op: O_BR, ty: T_NONE, aux: 0, a: ok, b: es[0], c: sw.dflt });
         return b.edge(k, []);
     }
@@ -948,6 +1151,8 @@ fn emit(b: &mut Body, sw: &Sw, i: Inst) Value {
 fn konst(b: &mut Body, sw: &Sw, ty: u8, v: u64) Value {
     return emit(b, sw, Inst { op: O_ICONST, ty: ty, aux: 0, a: v as u32, b: (v >> 32) as u32, c: VNONE });
 }
+
+// ---- Switch lowering rules, proved ----
 
 // `switch_span`: flipping the sign bit `sb = 1 << (bits - 1)` turns signed order into unsigned order,
 // and subtracting the unflipped signed minimum `slo ^ sb` modulo `2^bits` equals subtracting `slo` from

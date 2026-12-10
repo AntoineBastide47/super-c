@@ -65,6 +65,8 @@ pub(package) struct Run {
     ok: UnsafeCell<Vector<u8>>, // per body, its inliner facts (`il::facts`; 0: callers may not inline it)
     // Per body, its post-optimization summary (`BodySum`): written by the body's job, read by callers via `oc::Reads`.
     sums: UnsafeCell<Vector<BodySum>>,
+    // Per body, its immutable pre-optimization seeded summary (`Body.seed_ret_*`), safe to read across same-SCC calls.
+    seed_sums: Vector<BodySum>,
     // Per body whose loop transforms or packing made vectors, or whose wide vectors split while a caller
     // may hold them whole, its final form: `bodies` holds the form before them, which callers inline
     // (`job`), until `finish` swaps the two (`take_inlined`). Boxed: few
@@ -141,6 +143,30 @@ extend Run {
             arg: Vector::<u32>::new(),
             bits: Vector::<u64>::new(),
         };
+        // External read-only C library calls (`def == NONE`) never write memory, preempt, or
+        // capture non-returned pointer arguments (ISO C17 7.24.4, 7.24.6). Keep `FX_STALL` so
+        // calls are never hoisted above pointer validity guards or removed as dead.
+        for s in 0..pk.syms.len() {
+            if pk.syms[s].kind == SK_FUNC && pk.syms[s].def == NONE {
+                let raw = pk.spell(pk.syms[s].name);
+                let nm = if raw.starts_with("__sc_x_") {
+                    raw.slice(7, raw.len())
+                } else {
+                    raw
+                };
+                if nm == "memcmp" || nm == "strcmp" || nm == "strncmp" || nm == "strlen" {
+                    let y = pk.syms.index_mut(s);
+                    y.fx = FX_READ | FX_STALL;
+                    y.esc = 0;
+                    y.wargs = 0;
+                } else if nm == "memchr" {
+                    let y = pk.syms.index_mut(s);
+                    y.fx = FX_READ | FX_STALL;
+                    y.esc = 1;
+                    y.wargs = 0;
+                }
+            }
+        }
         calls_of(pk, &bodies, held, &mut cs, cf.jobs);
         let mut wargs = Vector::<u64>::new();
         let mut esc = Vector::<u64>::new();
@@ -306,11 +332,25 @@ extend Run {
             finals.push(Option::<Box<Body>>::None);
         }
         let mut sums = Vector::<BodySum>::with_capacity(n);
+        let mut seed_sums = Vector::<BodySum>::with_capacity(n);
         for k in 0..n {
             if k >= held as usize && k - held as usize < hd.sums.len() {
-                sums.push(hd.sums[k - held as usize]);
+                let hs = hd.sums[k - held as usize];
+                sums.push(hs);
+                seed_sums.push(hs);
             } else {
-                sums.push(BodySum { fx: fx[k], ret_flags: 0, wargs: wargs[k], esc: esc[k], ret_lo: 0, ret_hi: 0 });
+                let bb = &bodies[k];
+                let bs = BodySum {
+                    fx: fx[k],
+                    ret_flags: bb.seed_ret_flags,
+                    ret_rel: bb.seed_ret_rel,
+                    wargs: wargs[k],
+                    esc: esc[k],
+                    ret_lo: bb.seed_ret_lo,
+                    ret_hi: bb.seed_ret_hi,
+                };
+                sums.push(bs);
+                seed_sums.push(bs);
             }
         }
         let pgo_hot = pgo_hot_threshold(&bodies);
@@ -349,6 +389,7 @@ extend Run {
             dup: dup,
             ok: UnsafeCell::<Vector<u8>>::new(ok),
             sums: UnsafeCell::<Vector<BodySum>>::new(sums),
+            seed_sums: seed_sums,
             fin: psync::Mutex::<Vector<bool>>::new(fin),
             fin_cv: psync::Condvar::new(),
             // SC_LIR_INLINE=0 inlines nothing (a debugging aid).
@@ -802,6 +843,11 @@ extend Run {
                 unsafe (*r.opt_rep).push_batch(&mut rep_batch);
             }
         }
+        // Strip all `O_ASSUME` markers cleanly after `loops`/`slp` so codegen emits 0 instructions.
+        let stripped = strip_assumes(b);
+        if stripped {
+            sc.o.forget();
+        }
         // Once the walks forwarded the loads of the allocations' blocks; the run folds their null tests.
         let placed = sc.o.promote_places(p, b);
         // Where the backend computes them in registers: arm64 every vector; x86-64 up to 32 bytes (one
@@ -1023,6 +1069,12 @@ extend Run {
         let lower = self.level[c] < self.level[j as usize];
         let sealed = self.unit[c] != NONE && self.unit[c] != self.unit[j as usize];
         h.w(1 | lower as u64 << 1 | sealed as u64 << 2);
+        if !lower && c < self.seed_sums.len() {
+            let ss = self.seed_sums[c];
+            h.w(ss.ret_flags as u64 | ss.ret_rel as u64 << 8);
+            h.w(ss.ret_lo as u64);
+            h.w(ss.ret_hi as u64);
+        }
     }
 
     // Into `h`, the result of the job of function `s`'s body that body `j`'s job read (`oc::Reads`): its
@@ -1127,7 +1179,7 @@ extend Run {
         if let Some(f) = &c.fin {
             ch::body_hash(&mut b, p, f.deref(), false, self.lines, &mut refs);
         }
-        let same_sum = sum.fx == c.sum.fx && sum.ret_flags == c.sum.ret_flags && sum.wargs == c.sum.wargs && sum.esc == c.sum.esc && sum.ret_lo == c.sum.ret_lo && sum.ret_hi == c.sum.ret_hi;
+        let same_sum = sum.fx == c.sum.fx && sum.ret_flags == c.sum.ret_flags && sum.ret_rel == c.sum.ret_rel && sum.wargs == c.sum.wargs && sum.esc == c.sum.esc && sum.ret_lo == c.sum.ret_lo && sum.ret_hi == c.sum.ret_hi;
         if a.key() != b.key() || ok != c.ok || !same_sum {
             let s = self.bsym[j as usize];
             let name = if s == NONE {
@@ -1281,7 +1333,7 @@ extend Run {
         o.has_csum.reserve_exact(n);
         o.csums.reserve_exact(n);
         let lj = self.level[j as usize];
-        let zero = BodySum { fx: 0, ret_flags: 0, wargs: 0, esc: 0, ret_lo: 0, ret_hi: 0 };
+        let zero = BodySum { fx: 0, ret_flags: 0, ret_rel: 0, wargs: 0, esc: 0, ret_lo: 0, ret_hi: 0 };
         for ls in 0..n {
             let s = b.syms[ls];
             let sy = p.syms[s as usize];
@@ -1290,6 +1342,12 @@ extend Run {
                 if self.level[sy.def as usize] < lj {
                     o.has_csum.push(true);
                     o.csums.push(rd.summary(sy.def));
+                    continue;
+                }
+                let ss = self.seed_sums[sy.def as usize];
+                if ss.ret_flags != 0 || ss.ret_rel != 0 {
+                    o.has_csum.push(true);
+                    o.csums.push(ss);
                     continue;
                 }
             }
@@ -1637,7 +1695,7 @@ fn prune_owned(b: &mut Body) {
 // (`Body::signature_only`), which is all a replayed unit's record holds of it (`lir::hold`).
 fn out_hash(p: &Package, b: &Body, ok: u8, sum: BodySum, lines: bool) u128 {
     let mut h = ch::Hash128 { a: 0x9FB21C651E98DF25u64, b: ok };
-    h.w(sum.fx as u64 | sum.ret_flags as u64 << 8);
+    h.w(sum.fx as u64 | sum.ret_flags as u64 << 8 | sum.ret_rel as u64 << 16);
     h.w(sum.wargs);
     h.w(sum.esc);
     h.w(sum.ret_lo as u64);

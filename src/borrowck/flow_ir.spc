@@ -8,6 +8,7 @@ import module::loader as loader;
 import typechecker::typechecker as tc;
 import borrowck::borrowck as bck;
 import ir::core as ir;
+import ir::contracts as ir_ct;
 import ir::lower as irl;
 import borrowck::move_paths as bmp;
 import borrowck::facts as bfx;
@@ -162,8 +163,8 @@ extend BcStats {
             self.tape[(lw.tape[i] >> 56) as usize % TP_KINDS] += 1;
         }
         self.t[BT_TAPE] += lw.tape.len() as u64;
-        self.t[BT_IR_BYTES] += (b.locals.len() * sizeof(ir::LocalDecl) + b.blocks.len() * sizeof(ir::BasicBlock) + b.statements.len() * sizeof(ir::Statement) + b.places.len() * sizeof(ir::Place) + b.projections.len() * sizeof(ir::Projection) + b.operands.len() * sizeof(ir::Operand) + b.rvalues.len() * sizeof(ir::Rvalue) + b.constants.len() * sizeof(ir::Constant) + (b.oper_pool.len() + b.dest_pool.len() + b.targ_pool.len()) * 4 + (b.switch_pool.len() + b.user_moves.len()) * 8 + b.asms.len() * sizeof(ir::AsmRec) + b.asm_spans.len() * sizeof(tok::Span)) as u64;
-        self.t[BT_TY_SLOTS] += (b.locals.len() + b.places.len() + b.projections.len() + b.operands.len() + b.constants.len() + b.targ_pool.len() + b.rvalues.len()) as u64;
+        self.t[BT_IR_BYTES] += (b.locals_len() * sizeof(ir::LocalDecl) + b.blocks_len() * sizeof(ir::BasicBlock) + b.stmts_len() * sizeof(ir::Statement) + b.places_len() * sizeof(ir::Place) + b.projs_len() * sizeof(ir::Projection) + b.operands_len() * sizeof(ir::Operand) + b.rvalues_len() * sizeof(ir::Rvalue) + b.consts_len() * sizeof(ir::Constant) + (b.oper_pool_len() + b.dest_pool_len() + b.targ_pool.len()) * 4 + (b.switch_pool_len() + b.user_moves.len()) * 8 + b.asms.len() * sizeof(ir::AsmRec) + b.asm_spans.len() * sizeof(tok::Span)) as u64;
+        self.t[BT_TY_SLOTS] += (b.locals_len() + b.places_len() + b.projs_len() + b.operands_len() + b.consts_len() + b.targ_pool.len() + b.rvalues_len()) as u64;
     }
 
     /// The report: regions, tallies, the slowest bodies, and the retained scratch capacity.
@@ -598,8 +599,8 @@ pub(package) fn body_features(ow: &mut bfx::Owner, body: &ir::CoreBody) u32 {
         ft = ft | FT_UNINIT;
     }
     let nargs_end = body.returns + body.args;
-    for l in 0..body.locals.len() {
-        let ld = *body.locals.at(l);
+    for l in 0..body.locals_len() {
+        let ld = body.local(l as u32);
         if ld.ty == TYPE_NONE {
             if ld.storage == ir::LS_TEMP {
                 ft = ft | FT_CARRIER;
@@ -619,8 +620,8 @@ pub(package) fn body_features(ow: &mut bfx::Owner, body: &ir::CoreBody) u32 {
             ft = ft | FT_OWNED;
         }
     }
-    for r in 0..body.rvalues.len() {
-        let k = body.rvalues.at(r).kind;
+    for r in 0..body.rvalues_len() {
+        let k = body.rvalue(r as u32).kind;
         if k == ir::RV_REF || k == ir::RV_ADDR || k == ir::RV_SLICE || k == ir::RV_DYN || k == ir::RV_CLOSURE {
             ft = ft | FT_BORROW_OP;
         } else if k > ir::RV_SIMD {
@@ -628,8 +629,8 @@ pub(package) fn body_features(ow: &mut bfx::Owner, body: &ir::CoreBody) u32 {
         }
     }
     if loan_skip(ft) {
-        for bi in 0..body.blocks.len() {
-            let t = body.blocks.at(bi).term;
+        for bi in 0..body.blocks_len() {
+            let t = body.block(bi as u32).term;
             if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE && t.args_len != 0 && ow.takes_static_ref(t.callee) {
                 ft = ft | FT_BORROW_OP;
                 break;
@@ -669,11 +670,11 @@ pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &i
     };
     if on9 {
         ctx.st.t[BT_BODIES] += 1;
-        ctx.st.t[BT_BLOCKS] += body.blocks.len() as u64;
-        ctx.st.t[BT_STMTS] += body.statements.len() as u64;
-        ctx.st.t[BT_LOCALS] += body.locals.len() as u64;
-        ctx.st.t[BT_PLACES] += body.places.len() as u64;
-        ctx.st.t[BT_PROJS] += body.projections.len() as u64;
+        ctx.st.t[BT_BLOCKS] += body.blocks_len() as u64;
+        ctx.st.t[BT_STMTS] += body.stmts_len() as u64;
+        ctx.st.t[BT_LOCALS] += body.locals_len() as u64;
+        ctx.st.t[BT_PLACES] += body.places_len() as u64;
+        ctx.st.t[BT_PROJS] += body.projs_len() as u64;
         if sskip {
             ctx.st.t[BT_BORING] += 1;
         } else if lskip {
@@ -700,7 +701,7 @@ pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &i
     ow.generate_into(body, &ctx.forest, &mut ctx.facts, !lskip || ctx.validate);
     ctx.st.pr.stop(BP_FACTS, t1);
     if ctx.validate {
-        assert(ctx.facts.block_base.len() == body.blocks.len());
+        assert(ctx.facts.block_base.len() == body.blocks_len());
         if lskip {
             assert(ctx.facts.loans.len() == 0);
         }
@@ -758,7 +759,7 @@ pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &i
             ctx.alt.assert_agrees(&mut ctx.solver);
         }
         if lv_need || mv_need {
-            assert(ctx.cfg.nblocks as usize == body.blocks.len());
+            assert(ctx.cfg.nblocks as usize == body.blocks_len());
         }
         if sskip {
             assert(ctx.moves.errs.len() == 0);
@@ -783,7 +784,7 @@ pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &i
         ctx.st.top_insert(
             dt,
             body.module as u64 << 32 | body.owner.node as u64,
-            body.blocks.len() as u64 << 32 | ctx.facts.npoints as u64,
+            body.blocks_len() as u64 << 32 | ctx.facts.npoints as u64,
         );
     }
     if ctx.st.all {
@@ -799,7 +800,7 @@ pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &i
 // names a loan and a place of the body, and each fixpoint queue stayed within its monotone bound
 // (every push after the seeds follows a row change, and a row changes at most once per lattice bit).
 fn bc_validate_facts(ctx: &BorrowCtx, body: &ir::CoreBody, lv_need: bool, mv_need: bool) {
-    let nl = body.locals.len();
+    let nl = body.locals_len();
     for p in 0..ctx.forest.paths.len() {
         let mp = ctx.forest.paths.at(p);
         if p < nl {
@@ -809,7 +810,7 @@ fn bc_validate_facts(ctx: &BorrowCtx, body: &ir::CoreBody, lv_need: bool, mv_nee
             assert(ctx.forest.paths.at(mp.parent as usize).base == mp.base, "a path shares its parent's local");
         }
     }
-    let nb = body.blocks.len() as u32;
+    let nb = body.blocks_len() as u32;
     let nedges = ctx.cfg.succ.len() as u32;
     if mv_need {
         let np = ctx.forest.paths.len() as u32;
@@ -822,19 +823,19 @@ fn bc_validate_facts(ctx: &BorrowCtx, body: &ir::CoreBody, lv_need: bool, mv_nee
     }
     for l in 0..ctx.facts.loans.len() {
         let ln = ctx.facts.loans.at(l);
-        assert(ln.place as usize < body.places.len(), "a loan borrows a place of the body");
+        assert(ln.place as usize < body.places_len(), "a loan borrows a place of the body");
         let mut bi: usize = 0;
         while bi + 1 < ctx.facts.block_base.len() && ctx.facts.block_base[bi + 1] <= ln.issued_at {
             bi += 1;
         }
-        let blk = *body.blocks.at(bi);
+        let blk = body.block_ref(bi as u32);
         let si = (ln.issued_at - ctx.facts.block_base[bi]) / 2;
         if si == blk.stmt_len {
             assert(blk.term.kind == ir::TM_CALL, "a terminator loan is a call's implicit borrow");
         } else {
-            let st = *body.statements.at((blk.stmt_start + si) as usize);
+            let st = body.stmt_ref(blk.stmt_start + si);
             assert(st.kind == ir::ST_ASSIGN, "a statement loan is issued by a store");
-            let rk = body.rvalues.at(st.rvalue as usize).kind;
+            let rk = body.rvalue_ref(st.rvalue).kind;
             assert(
                 rk == ir::RV_REF || rk == ir::RV_USE || rk == ir::RV_SLICE || rk == ir::RV_CLOSURE || rk == ir::RV_AGGREGATE,
                 "a loan issues at a borrow operation",
@@ -1244,8 +1245,8 @@ extend tc::TypeChecker {
         if body.owner.node != f {
             // A closure of the function: a call of the function runs in a frame of its own.
             let mut seen: u32 = 0;
-            for bi in 0..body.blocks.len() {
-                let t = body.blocks.at(bi).term;
+            for bi in 0..body.blocks_len() {
+                let t = &body.block_ref(bi as u32).term;
                 if t.kind == ir::TM_CALL && t.callee.node == f && t.callee.module == m {
                     seen += 1;
                     if tagged {
@@ -1265,7 +1266,7 @@ extend tc::TypeChecker {
             // a copy without them answers.
             if tagged {
                 let mut conv = ir::CoreBody::compact_from(body);
-                ir::skip_contracts(&mut conv, false, unsafe (&*ow.pkg).pat_checks_run(), null, false);
+                ir_ct::skip_contracts(&mut conv, false, unsafe (&*ow.pkg).pat_checks_run(), null, false);
                 let mut cm = Vector::<irt::TailMiss>::new();
                 let done = irt::convert(&mut conv, ow, &mut cm);
                 for i in 0..cm.len() {
@@ -1303,8 +1304,8 @@ extend tc::TypeChecker {
     // The words of miss `ms` of `body`.
     fn bc_tail_reason(self: &mut Self, body: &ir::CoreBody, ms: &irt::TailMiss) String {
         let mut nm = String::from_str("a temporary");
-        if ms.local != irt::LOCAL_UNKNOWN && ms.local < body.locals.len() as u32 {
-            let ln = body.locals.at(ms.local as usize).name();
+        if ms.local != irt::LOCAL_UNKNOWN && ms.local < body.locals_len() as u32 {
+            let ln = body.local(ms.local).name();
             if ln.end > ln.start {
                 nm = format("'{}'", diag::span_str(self.source, ln.start, ln.end));
             }
@@ -1313,7 +1314,7 @@ extend tc::TypeChecker {
         }
         let mut pn = String::new();
         if ms.reason == irt::TR_ADJUST || ms.reason == irt::TR_BORROW {
-            let ln = body.locals.at((body.returns + ms.arg) as usize).name();
+            let ln = body.local(body.returns + ms.arg).name();
             pn = format("parameter '{}'", diag::span_str(self.source, ln.start, ln.end));
         }
         return switch ms.reason {
@@ -1354,8 +1355,8 @@ extend tc::TypeChecker {
     // The `fn(..)` bound type of each generic parameter whose value `body` calls, and the function
     // type of each closure naming lifetimes it calls (`Owner::gen_sigs`): the call follows them.
     fn bc_gen_sigs(self: &mut Self, ow: &mut bfx::Owner, body: &ir::CoreBody) {
-        for bi in 0..body.blocks.len() {
-            let t = body.blocks.at(bi).term;
+        for bi in 0..body.blocks_len() {
+            let t = &body.block_ref(bi as u32).term;
             if t.kind != ir::TM_CALL {
                 continue;
             }
@@ -1375,7 +1376,7 @@ extend tc::TypeChecker {
             if t.callee.node != NODE_NONE || t.a == ir::IR_NONE {
                 continue;
             }
-            let ct = body.operands.at(t.a as usize).ty;
+            let ct = body.operand(t.a).ty;
             let y = *self.type_at(ct);
             let key = y.module as u64 << 32 | y.as_data.decl as u64;
             if y.kind != TypeKind::TYPE_GENERIC && (y.kind != TypeKind::TYPE_FUNCTION || y.fn_sig()) || ow.gen_sigs.contains_key(
@@ -1436,22 +1437,22 @@ extend tc::TypeChecker {
                 cap_hi = body.returns + body.args;
             }
         }
-        let ghost = ir::ghost_blocks(
+        let ghost = ir_ct::ghost_blocks(
             body,
             unsafe (*self.package).contract_checks_run(body.module),
             unsafe (*self.package).ghost_fn(body.owner),
         );
-        for bi in 0..body.blocks.len() {
+        for bi in 0..body.blocks_len() {
             if ir::in_blocks(&ghost, bi as u32) {
                 continue;
             }
-            let blk = *body.blocks.at(bi);
+            let blk = body.block_ref(bi as u32);
             for si in 0..blk.stmt_len {
-                let s = *body.statements.at((blk.stmt_start + si) as usize);
+                let s = body.stmt_ref(blk.stmt_start + si);
                 if s.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = *body.rvalues.at(s.rvalue as usize);
+                let rv = body.rvalue_ref(s.rvalue);
                 let k = rv.kind;
                 if k == ir::RV_USE || k == ir::RV_UNARY || k == ir::RV_CAST || k == ir::RV_REPEAT || k == ir::RV_DYN {
                     self.bc_free_rule_op(body, cap_lo, cap_hi, rv.a, s.span, false, seen, out);
@@ -1475,7 +1476,7 @@ extend tc::TypeChecker {
                             body,
                             cap_lo,
                             cap_hi,
-                            body.oper_pool[(rv.a + i) as usize],
+                            body.oper_arg((rv.a + i) as usize),
                             s.span,
                             false,
                             seen,
@@ -1500,7 +1501,7 @@ extend tc::TypeChecker {
                         body,
                         cap_lo,
                         cap_hi,
-                        body.oper_pool[(t.args_start + i) as usize],
+                        body.oper_arg((t.args_start + i) as usize),
                         t.span,
                         exempt,
                         seen,
@@ -1524,10 +1525,10 @@ extend tc::TypeChecker {
         seen: &mut Vector<u64>,
         out: &mut Vector<FlowErr>,
     ) {
-        if oi == ir::IR_NONE || oi as usize >= body.operands.len() {
+        if oi == ir::IR_NONE || oi as usize >= body.operands_len() {
             return;
         }
-        let op = *body.operands.at(oi as usize);
+        let op = body.operand(oi);
         if op.kind != ir::OP_MOVE && op.kind != ir::OP_COPY {
             return;
         }
@@ -1536,10 +1537,10 @@ extend tc::TypeChecker {
             // Plumbing move (pattern bind, spill), not a user consumption.
             return;
         }
-        let pl = *body.places.at(op.data as usize);
+        let pl = body.place(op.data);
         if pl.proj_len == 0 {
             // Whole-binding move: the capture and owning-const rules apply.
-            let bl = *body.locals.at(pl.base as usize);
+            let bl = body.local(pl.base);
             if bl.storage == ir::LS_STATIC_REF && bl.item.node != NODE_NONE {
                 let ca = self.mod_ast(bl.item.module);
                 if unsafe (*ca).at_const(bl.item.node).kind == NodeKind::NODE_CONST {
@@ -1581,7 +1582,7 @@ extend tc::TypeChecker {
                 in_unsafe = true;
             }
         }
-        let base_ty = body.locals.at(pl.base as usize).ty;
+        let base_ty = body.local(pl.base).ty;
         let bk = if base_ty != TYPE_NONE {
             self.type_at(base_ty).kind
         } else {
@@ -1589,10 +1590,10 @@ extend tc::TypeChecker {
         };
         // The whole pointee moved out of a dereference (`*r`, `p[i]`): the input type of the final
         // projection is the reference/pointer itself.
-        let last = *body.projections.at((pl.proj_start + pl.proj_len - 1) as usize);
+        let last = body.proj(pl.proj_start + pl.proj_len - 1);
         let mut last_in = base_ty;
         if pl.proj_len > 1 {
-            last_in = body.projections.at((pl.proj_start + pl.proj_len - 2) as usize).ty;
+            last_in = body.proj(pl.proj_start + pl.proj_len - 2).ty;
         }
         let lik = if last_in != TYPE_NONE {
             self.type_at(last_in).kind
@@ -1686,11 +1687,11 @@ extend tc::TypeChecker {
         // move-error wording below reads them, so scan the body only when an error exists at all.
         ctx.cap_spans.truncate(0);
         if ctx.moves.errs.len() != 0 {
-            for bi in 0..body.blocks.len() {
-                let blk = *body.blocks.at(bi);
+            for bi in 0..body.blocks_len() {
+                let blk = body.block_ref(bi as u32);
                 for si in 0..blk.stmt_len {
-                    let s = *body.statements.at((blk.stmt_start + si) as usize);
-                    if s.kind == ir::ST_ASSIGN && body.rvalues.at(s.rvalue as usize).kind == ir::RV_CLOSURE {
+                    let s = body.stmt_ref(blk.stmt_start + si);
+                    if s.kind == ir::ST_ASSIGN && body.rvalue_ref(s.rvalue).kind == ir::RV_CLOSURE {
                         ctx.cap_spans.push(s.span.start);
                     }
                 }
@@ -1877,9 +1878,9 @@ extend tc::TypeChecker {
                     }
                     if ext[e.to as usize] {
                         let mut si: u32 = 0;
-                        let blk = *body.blocks.at(self.bc_uni_site(f, e.point, &mut si));
+                        let blk = body.block(self.bc_uni_site(f, e.point, &mut si) as u32);
                         let sp = if si < blk.stmt_len {
-                            body.statements.at((blk.stmt_start + si) as usize).span
+                            body.stmt(blk.stmt_start + si).span
                         } else {
                             blk.term.span
                         };
@@ -1967,7 +1968,7 @@ extend tc::TypeChecker {
         let mut seen = Vector::<bool>::new();
         for i in 0..f.loans.len() {
             let ln = *f.loans.at(i);
-            let b = body.places.at(ln.place as usize).base;
+            let b = body.place(ln.place).base;
             if !into[ln.origin as usize] || ln.through || b < body.returns + np || b >= body.returns + body.args {
                 continue;
             }
@@ -2030,7 +2031,7 @@ extend tc::TypeChecker {
         let mut stack = Vector::<u32>::new();
         for k in np..body.args {
             let lo = f.local_origin[(body.returns + k) as usize];
-            let ty = body.locals.at((body.returns + k) as usize).ty;
+            let ty = body.local(body.returns + k).ty;
             if lo == bfx::BF_NONE || k - np < 64 && (by_ptr >> (k - np) as u64 & 1u64) != 0 || !ow.owns(
                 body.owner,
                 body.owner.module,
@@ -2059,7 +2060,7 @@ extend tc::TypeChecker {
         }
         for i in 0..f.loans.len() {
             let ln = *f.loans.at(i);
-            let b = body.places.at(ln.place as usize).base;
+            let b = body.place(ln.place).base;
             if b >= body.returns + np && b < body.returns + body.args && into[ln.origin as usize] {
                 keep = keep | bit_or_all(b - body.returns - np);
             }
@@ -2128,8 +2129,8 @@ extend tc::TypeChecker {
         // A WRITE access at a call's entry is the receiver/argument autoref claiming `&mut`.
         let mut autoref_mut = false;
         if issue == bfx::BF_NONE && er.acc == bfx::ACC_WRITE {
-            for bi in 0..body.blocks.len() {
-                let blk = *body.blocks.at(bi);
+            for bi in 0..body.blocks_len() {
+                let blk = body.block_ref(bi as u32);
                 if f.block_base[bi] + blk.stmt_len * 2 == er.point && blk.term.kind == ir::TM_CALL {
                     autoref_mut = true;
                 }
@@ -2306,8 +2307,8 @@ extend tc::TypeChecker {
         for o in 0..no {
             let l = f.origin_local[o];
             let mut c: u32 = UNI_SLOTS_MAX + 1;
-            if o >= nu as usize && l != bfx::BF_NONE && l as usize < body.locals.len() {
-                c = self.bc_uni_len(body.locals.at(l as usize).ty, 0);
+            if o >= nu as usize && l != bfx::BF_NONE && l as usize < body.locals_len() {
+                c = self.bc_uni_len(body.local(l).ty, 0);
             }
             let opq = c > UNI_SLOTS_MAX;
             if opq {
@@ -2351,7 +2352,7 @@ extend tc::TypeChecker {
                     u,
                     lo,
                     unsafe (*a).slot_type_node(unsafe (*a).list(params)[i as usize]),
-                    body.locals.at(l as usize).ty,
+                    body.local(l).ty,
                     UNI_NONE,
                     true,
                 );
@@ -2369,7 +2370,7 @@ extend tc::TypeChecker {
                     u,
                     lo,
                     unsafe (*a).slot_type_node(unsafe (*a).list(rets)[r as usize]),
-                    body.locals.at(r as usize).ty,
+                    body.local(r).ty,
                     elide,
                     false,
                 );
@@ -2476,12 +2477,12 @@ extend tc::TypeChecker {
                 // A mutable borrow's edge back into the borrowed parameter carries what is later stored
                 // through it; that store's own edge reports it, where it happens.
                 let mut si: u32 = 0;
-                let blk = *body.blocks.at(self.bc_uni_site(f, e.point, &mut si));
+                let blk = body.block(self.bc_uni_site(f, e.point, &mut si) as u32);
                 if si < blk.stmt_len {
-                    let st = *body.statements.at((blk.stmt_start + si) as usize);
-                    let rv = *body.rvalues.at(st.rvalue as usize);
-                    vis = !(st.kind == ir::ST_ASSIGN && (rv.kind == ir::RV_REF || rv.kind == ir::RV_USE && rv.b != 0) && body.places.at(
-                        st.place as usize,
+                    let st = body.stmt(blk.stmt_start + si);
+                    let rv = body.rvalue(st.rvalue);
+                    vis = !(st.kind == ir::ST_ASSIGN && (rv.kind == ir::RV_REF || rv.kind == ir::RV_USE && rv.b != 0) && body.place(
+                        st.place,
                     ).base == f.origin_local[e.from as usize]);
                 }
             }
@@ -2497,10 +2498,10 @@ extend tc::TypeChecker {
                 continue;
             }
             let mut si: u32 = 0;
-            let blk = *body.blocks.at(self.bc_uni_site(f, e.point, &mut si));
+            let blk = body.block(self.bc_uni_site(f, e.point, &mut si) as u32);
             let mut sp = blk.term.span;
             if si < blk.stmt_len {
-                sp = body.statements.at((blk.stmt_start + si) as usize).span;
+                sp = body.stmt(blk.stmt_start + si).span;
             }
             let mut cat = CAT_U_STORE;
             let mut msg = format(
@@ -2750,14 +2751,14 @@ extend tc::TypeChecker {
                 break;
             }
             let deref = drops && !self.bc_uni_through(body, reads[i]);
-            rs = rs | self.bc_uni_behind(u, &pa, body.places.at(reads[i] as usize).ty, deref);
+            rs = rs | self.bc_uni_behind(u, &pa, body.place(reads[i]).ty, deref);
         }
         if all {
             pa.truncate(0);
             for i in 0..u.cnt[x as usize] {
                 pa.push(u.base[x as usize] + i);
             }
-            rs = self.bc_uni_behind(u, &pa, body.locals.at(xl as usize).ty, drops);
+            rs = self.bc_uni_behind(u, &pa, body.local(xl).ty, drops);
         }
         u.pa = pa;
         u.pc = reads;
@@ -2813,18 +2814,18 @@ extend tc::TypeChecker {
     // The places of local `xl` the operation at `point` reads into its result, into `out`.
     fn bc_uni_reads(self: &Self, body: &ir::CoreBody, f: &bfx::BodyFacts, point: u32, xl: u32, out: &mut Vector<u32>) {
         let mut si: u32 = 0;
-        let blk = *body.blocks.at(self.bc_uni_site(f, point, &mut si));
+        let blk = body.block(self.bc_uni_site(f, point, &mut si) as u32);
         let mut start: u32 = 0;
         let mut len: u32 = 0;
         let mut pool = true;
         if si < blk.stmt_len {
-            let st = *body.statements.at((blk.stmt_start + si) as usize);
+            let st = body.stmt(blk.stmt_start + si);
             if st.kind != ir::ST_ASSIGN {
                 return;
             }
-            let rv = *body.rvalues.at(st.rvalue as usize);
+            let rv = body.rvalue(st.rvalue);
             if rv.kind == ir::RV_REF || rv.kind == ir::RV_SLICE {
-                if body.places.at(rv.a as usize).base == xl {
+                if body.place(rv.a).base == xl {
                     out.push(rv.a);
                 }
                 return;
@@ -2843,15 +2844,15 @@ extend tc::TypeChecker {
         }
         for k in 0..len {
             let oi = if pool {
-                body.oper_pool[(start + k) as usize]
+                body.oper_arg((start + k) as usize)
             } else {
                 start
             };
             if oi == ir::IR_NONE {
                 continue;
             }
-            let op = *body.operands.at(oi as usize);
-            if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && body.places.at(op.data as usize).base == xl {
+            let op = body.operand(oi);
+            if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && body.place(op.data).base == xl {
                 out.push(op.data);
             }
         }
@@ -3598,11 +3599,11 @@ extend tc::TypeChecker {
         for i in 0..u.cnt[o as usize] {
             out.push(u.base[o as usize] + i);
         }
-        let pl = *body.places.at(p as usize);
-        let mut ty = body.locals.at(pl.base as usize).ty;
+        let pl = body.place(p);
+        let mut ty = body.local(pl.base).ty;
         let mut variant = NODE_NONE;
         for k in 0..pl.proj_len {
-            let pj = *body.projections.at((pl.proj_start + k) as usize);
+            let pj = body.proj(pl.proj_start + k);
             let y = *self.type_at(ty);
             if pj.kind == ir::PJ_DEREF || pj.kind == ir::PJ_INDEX_OP || pj.kind == ir::PJ_INDEX_CONST {
                 let mut d = DefId { module: 0, node: NODE_NONE };
@@ -3643,10 +3644,10 @@ extend tc::TypeChecker {
     // Does place `p` read through a reference or a view (a step `bc_uni_project` leaves the
     // reference's or view's own position at)?
     fn bc_uni_through(self: &Self, body: &ir::CoreBody, p: ir::PlaceId) bool {
-        let pl = *body.places.at(p as usize);
-        let mut ty = body.locals.at(pl.base as usize).ty;
+        let pl = body.place(p);
+        let mut ty = body.local(pl.base).ty;
         for k in 0..pl.proj_len {
-            let pj = *body.projections.at((pl.proj_start + k) as usize);
+            let pj = body.proj(pl.proj_start + k);
             let mut d = DefId { module: 0, node: NODE_NONE };
             let mut nargs: u32 = 0;
             if pj.kind == ir::PJ_DEREF && self.type_at(ty).kind == TypeKind::TYPE_REFERENCE || (pj.kind == ir::PJ_INDEX_OP || pj.kind == ir::PJ_INDEX_CONST) && self.bc_uni_decl(
@@ -3788,7 +3789,7 @@ extend tc::TypeChecker {
         pc: &mut Vector<u32>,
     ) u32 {
         pb.truncate(0);
-        if body.places.at(p as usize).base == tl {
+        if body.place(p).base == tl {
             if self.bc_uni_project(ow, u, body, tor, p, pb) {
                 return 1;
             }
@@ -3799,7 +3800,7 @@ extend tc::TypeChecker {
         for i in 0..u.cnt[tor as usize] {
             pc.push(u.base[tor as usize] + i);
         }
-        return self.bc_uni_locate(ow, u, body.locals.at(tl as usize).ty, pc, 0, body.places.at(p as usize).ty, pb, 0);
+        return self.bc_uni_locate(ow, u, body.local(tl).ty, pc, 0, body.place(p).ty, pb, 0);
     }
 
     // Emit the pairs of edge `e` from the operation at its point (see `bc_uni_map`); false when it
@@ -3819,7 +3820,7 @@ extend tc::TypeChecker {
         let xl = f.origin_local[e.from as usize];
         let tl = f.origin_local[tor as usize];
         let mut si: u32 = 0;
-        let blk = *body.blocks.at(self.bc_uni_site(f, e.point, &mut si));
+        let blk = body.block(self.bc_uni_site(f, e.point, &mut si) as u32);
         if si >= blk.stmt_len {
             return blk.term.kind == ir::TM_CALL && self.bc_uni_map_call(
                 ow,
@@ -3835,25 +3836,23 @@ extend tc::TypeChecker {
                 pc,
             );
         }
-        let st = *body.statements.at((blk.stmt_start + si) as usize);
+        let st = body.stmt(blk.stmt_start + si);
         if st.kind != ir::ST_ASSIGN {
             return false;
         }
-        let rv = *body.rvalues.at(st.rvalue as usize);
-        let dty = body.places.at(st.place as usize).ty;
+        let rv = body.rvalue(st.rvalue);
+        let dty = body.place(st.place).ty;
         // The borrowed place of a borrow (an array's view borrows the array).
         let mut q: ir::PlaceId = ir::IR_NONE;
         if rv.kind == ir::RV_REF || rv.kind == ir::RV_SLICE {
             q = rv.a;
         } else if rv.kind == ir::RV_USE && rv.b != 0 {
-            let op = *body.operands.at(rv.a as usize);
+            let op = body.operand(rv.a);
             if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
                 q = op.data;
             }
         }
-        if q != ir::IR_NONE && rv.kind != ir::RV_SLICE && body.places.at(st.place as usize).base == xl && body.places.at(
-            q as usize,
-        ).base == tl {
+        if q != ir::IR_NONE && rv.kind != ir::RV_SLICE && body.place(st.place).base == xl && body.place(q).base == tl {
             // What a mutable borrow's holder stores behind it lands in the borrowed place.
             if !self.bc_uni_project(ow, u, body, e.from, st.place, pa) || !self.bc_uni_project(ow, u, body, tor, q, pb) || pa.len() != pb.len() + 1 {
                 return false;
@@ -3869,7 +3868,7 @@ extend tc::TypeChecker {
             return false;
         }
         if q != ir::IR_NONE {
-            if body.places.at(q as usize).base != xl {
+            if body.place(q).base != xl {
                 return false;
             }
             pa.truncate(0);
@@ -3887,7 +3886,7 @@ extend tc::TypeChecker {
                 }
                 let elem = self.bc_uni_arg(dty, 0);
                 let le = self.bc_uni_len(elem, 0) as usize;
-                let ne = self.bc_uni_locate(ow, u, body.places.at(q as usize).ty, pa, 0, elem, pc, 0) as usize;
+                let ne = self.bc_uni_locate(ow, u, body.place(q).ty, pa, 0, elem, pc, 0) as usize;
                 if le + 1 != lv || ne == 0 && le != 0 {
                     return false;
                 }
@@ -3911,8 +3910,8 @@ extend tc::TypeChecker {
             return true;
         }
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_REPEAT || rv.kind == ir::RV_DYN {
-            let op = *body.operands.at(rv.a as usize);
-            if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || body.places.at(op.data as usize).base != xl {
+            let op = body.operand(rv.a);
+            if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || body.place(op.data).base != xl {
                 return false;
             }
             pa.truncate(0);
@@ -3943,12 +3942,12 @@ extend tc::TypeChecker {
         if rv.kind == ir::RV_AGGREGATE || rv.kind == ir::RV_CLOSURE {
             let mut hit = false;
             for i in 0..rv.b {
-                let oi = body.oper_pool[(rv.a + i) as usize];
+                let oi = body.oper_arg((rv.a + i) as usize);
                 if oi == ir::IR_NONE {
                     continue;
                 }
-                let op = *body.operands.at(oi as usize);
-                if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || body.places.at(op.data as usize).base != xl {
+                let op = body.operand(oi);
+                if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || body.place(op.data).base != xl {
                     continue;
                 }
                 hit = true;
@@ -3989,7 +3988,7 @@ extend tc::TypeChecker {
                                 }
                             }
                         }
-                        if !self.bc_uni_field(ow, u, dty, fnode, body.places.at(op.data as usize).ty, pc, 0) {
+                        if !self.bc_uni_field(ow, u, dty, fnode, body.place(op.data).ty, pc, 0) {
                             return false;
                         }
                     }
@@ -4221,16 +4220,16 @@ extend tc::TypeChecker {
         }
         for j in 0..term.args_len {
             u.kof.push(u.ka.len() as u32);
-            let oi = body.oper_pool[(term.args_start + j) as usize];
+            let oi = body.oper_arg((term.args_start + j) as usize);
             if j >= ps.len || oi == ir::IR_NONE {
                 continue;
             }
-            let op = *body.operands.at(oi as usize);
+            let op = body.operand(oi);
             if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
                 continue;
             }
             let k0 = u.keys.len();
-            let qty = body.places.at(op.data as usize).ty;
+            let qty = body.place(op.data).ty;
             if !self.bc_uni_arg_keys(
                 ow,
                 u,
@@ -4252,7 +4251,7 @@ extend tc::TypeChecker {
             if d >= rets.len {
                 continue;
             }
-            let dty = body.places.at(body.dest_pool[(term.dests_start + d) as usize] as usize).ty;
+            let dty = body.place(body.dest_arg((term.dests_start + d) as usize)).ty;
             let k0 = u.keys.len();
             if !self.bc_uni_walk(
                 ow,
@@ -4297,12 +4296,12 @@ extend tc::TypeChecker {
         if term.a == ir::IR_NONE {
             return false;
         }
-        let fo = *body.operands.at(term.a as usize);
+        let fo = body.operand(term.a);
         if fo.kind != ir::OP_COPY && fo.kind != ir::OP_MOVE {
             return false;
         }
         let a = self.cur_ast();
-        let mut fy = *self.type_at(body.places.at(fo.data as usize).ty);
+        let mut fy = *self.type_at(body.place(fo.data).ty);
         if fy.kind == TypeKind::TYPE_DYN && unsafe (*a).dyn_fn_sig(&fy) != TYPE_NONE {
             fy = *self.type_at(unsafe (*a).dyn_fn_sig(&fy));
         }
@@ -4335,11 +4334,11 @@ extend tc::TypeChecker {
             }
             let pt = unsafe (*a).sig_at(&fy, false, j);
             let k0 = u.keys.len();
-            let oi = body.oper_pool[(term.args_start + j) as usize];
+            let oi = body.oper_arg((term.args_start + j) as usize);
             let ok = self.bc_uni_fn_walk(u, &fy, pt, true, &mut kp, ncls, single);
             let mut lq: usize = 0;
-            if oi != ir::IR_NONE && (body.operands.at(oi as usize).kind == ir::OP_COPY || body.operands.at(oi as usize).kind == ir::OP_MOVE) {
-                lq = self.bc_uni_len(body.places.at(body.operands.at(oi as usize).data as usize).ty, 0) as usize;
+            if oi != ir::IR_NONE && (body.operand(oi).kind == ir::OP_COPY || body.operand(oi).kind == ir::OP_MOVE) {
+                lq = self.bc_uni_len(body.place(body.operand(oi).data).ty, 0) as usize;
             }
             if !ok || u.keys.len() - k0 != 2 * lq && lq != 0 {
                 u.keys.truncate(k0);
@@ -4359,7 +4358,7 @@ extend tc::TypeChecker {
                 continue;
             }
             let k0 = u.keys.len();
-            let dty = body.places.at(body.dest_pool[(term.dests_start + d) as usize] as usize).ty;
+            let dty = body.place(body.dest_arg((term.dests_start + d) as usize)).ty;
             if !self.bc_uni_fn_walk(u, &fy, unsafe (*a).sig_at(&fy, true, d), true, &mut kp, ncls, single) || u.keys.len() - k0 != 2 * self.bc_uni_len(
                 dty,
                 0,
@@ -4510,12 +4509,12 @@ extend tc::TypeChecker {
         u.bind.truncate(0);
         let mut hit = false;
         for j in 0..term.args_len {
-            let oi = body.oper_pool[(term.args_start + j) as usize];
+            let oi = body.oper_arg((term.args_start + j) as usize);
             if oi == ir::IR_NONE {
                 continue;
             }
-            let op = *body.operands.at(oi as usize);
-            if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || body.places.at(op.data as usize).base != xl {
+            let op = body.operand(oi);
+            if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || body.place(op.data).base != xl {
                 continue;
             }
             hit = true;
@@ -4543,11 +4542,11 @@ extend tc::TypeChecker {
         let mut off: usize = 0;
         let mut fp: ir::PlaceId = ir::IR_NONE;
         if term.callee.node == NODE_NONE && term.a != ir::IR_NONE {
-            let fo = *body.operands.at(term.a as usize);
+            let fo = body.operand(term.a);
             if fo.kind == ir::OP_COPY || fo.kind == ir::OP_MOVE {
-                let fy = *self.type_at(body.places.at(fo.data as usize).ty);
+                let fy = *self.type_at(body.place(fo.data).ty);
                 if fy.fn_sig() || fy.kind == TypeKind::TYPE_DYN && unsafe (*self.cur_ast()).dyn_fn_sig(&fy) != TYPE_NONE {
-                    fl = body.places.at(fo.data as usize).base;
+                    fl = body.place(fo.data).base;
                     fp = fo.data;
                     if !fy.fn_sig() {
                         off = 1;
@@ -4592,8 +4591,8 @@ extend tc::TypeChecker {
         for d in 0..term.dests_len {
             let ks = u.kof[(term.args_len + d) as usize] as usize;
             let ke = u.kof[(term.args_len + d) as usize + 1] as usize;
-            let dp = body.dest_pool[(term.dests_start + d) as usize];
-            let lv = self.bc_uni_len(body.places.at(dp as usize).ty, 0) as usize;
+            let dp = body.dest_arg((term.dests_start + d) as usize);
+            let lv = self.bc_uni_len(body.place(dp).ty, 0) as usize;
             if ks == ke || lv == 0 {
                 continue;
             }
@@ -4616,21 +4615,21 @@ extend tc::TypeChecker {
         for j in 0..term.args_len {
             let ks = u.kof[j as usize] as usize;
             let ke = u.kof[j as usize + 1] as usize;
-            let oi = body.oper_pool[(term.args_start + j) as usize];
+            let oi = body.oper_arg((term.args_start + j) as usize);
             if ks == ke || oi == ir::IR_NONE {
                 continue;
             }
-            let op = *body.operands.at(oi as usize);
+            let op = body.operand(oi);
             if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
                 continue;
             }
             let q = op.data;
-            let qty = body.places.at(q as usize).ty;
+            let qty = body.place(q).ty;
             let qy = *self.type_at(qty);
             let mut nc: usize = 0;
             let mut skip: usize = 0;
             pb.truncate(0);
-            if body.places.at(q as usize).base == tl {
+            if body.place(q).base == tl {
                 if !self.bc_uni_project(ow, u, body, tor, q, pb) {
                     return false;
                 }
@@ -4641,7 +4640,7 @@ extend tc::TypeChecker {
                 for i in 0..u.cnt[tor as usize] {
                     pc.push(u.base[tor as usize] + i);
                 }
-                nc = self.bc_uni_locate(ow, u, body.locals.at(tl as usize).ty, pc, 0, qy.as_data.elem, pb, 0) as usize;
+                nc = self.bc_uni_locate(ow, u, body.local(tl).ty, pc, 0, qy.as_data.elem, pb, 0) as usize;
                 skip = 1;
             } else {
                 // A value holding a reference into the target's value: stores land behind it.
@@ -4707,7 +4706,7 @@ extend tc::TypeChecker {
             pa.push(u.base[tor as usize] + i);
         }
         pc.truncate(0);
-        self.bc_uni_subtrees(body.locals.at(tl as usize).ty, 0, pc, 0);
+        self.bc_uni_subtrees(body.local(tl).ty, 0, pc, 0);
         let da = self.mod_ast(d.module);
         let ms = unsafe (*da).ext(d.node).aggregate.members;
         let mut hit = false;
@@ -5098,7 +5097,7 @@ extend tc::TypeChecker {
             self.bc_ir_push(out, seen, CAT_ESCAPE, er.span, msg);
             return;
         }
-        let rty = body.locals.at(ret as usize).ty;
+        let rty = body.local(ret).ty;
         let mut is_ref = false;
         if rty != TYPE_NONE {
             let k = self.type_at(rty).kind;
@@ -5106,9 +5105,9 @@ extend tc::TypeChecker {
         }
         if is_ref && !lo.pin {
             // A direct `&local` (or `&param`) reaching the return.
-            let base = body.places.at(lo.place as usize).base;
+            let base = body.place(lo.place).base;
             let mut what = "local variable";
-            if body.locals.at(base as usize).storage == ir::LS_ARG {
+            if body.local(base).storage == ir::LS_ARG {
                 what = "function parameter";
                 // A closure's arguments past its declared parameters are its captures, held by copy.
                 let oa = self.mod_ast(body.owner.module);

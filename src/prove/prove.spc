@@ -34,6 +34,8 @@ import std::parallel::data as dpar;
 import std::mem::ptr;
 import std::collections::heap as hp;
 import ir::facts as fx;
+import ir::capture as cap;
+import ir::inline as inl;
 import ir::layout as lay;
 import ir::tailcall as tcl;
 import module::loader as loader;
@@ -60,11 +62,11 @@ const fn drv_bit(j: usize) u64 {
 }
 
 // `v` as `n` entries of NONE.
-fn fill(v: &mut Vector<u32>, n: usize) {
-    v.clear();
-    for _j in 0..n {
-        v.push(NONE);
-    }
+fn fill(v: &mut Vector<u32>, n: usize)
+    panics if n as int > Vector::<u32, Global>::max_len()
+    ensures v.view().len() == n as int
+{
+    v.assign_fill(n, NONE);
 }
 
 // ---- exact evaluation --------------------------------------------------------------------------
@@ -110,6 +112,26 @@ extend<const B: usize> Eval<B> {
         self.val.set(t as usize, v);
         self.ok.set(t as usize, true);
         self.stamp.set(t as usize, self.now);
+    }
+
+    const fn nleaves(self: &Self) usize {
+        return self.leaves.len();
+    }
+
+    const fn leaf_at(self: &Self, j: usize) u32 {
+        return self.leaves[j];
+    }
+
+    const fn lo_at(self: &Self, j: usize) Num<B> {
+        return self.lo[j];
+    }
+
+    const fn hi_at(self: &Self, j: usize) Num<B> {
+        return self.hi[j];
+    }
+
+    const fn val_at(self: &Self, t: u32) Num<B> {
+        return self.val[t as usize];
     }
 
     // Whether term `t` is a leaf of evaluation: an unknown, or a value the walk does not take apart.
@@ -710,6 +732,8 @@ const SPLIT_PARTS: u32 = 16;
 // before the merged walk (`prove_body`). In the compiler's build the exact walks for facts take at most
 // 21,529 steps, but one that takes 161,043 (`memcmp_eq`), whose fact the merged walk keeps too.
 const FACTS_WALK: u32 = 32768;
+const FACTS_WALK_ONLY: u32 = 4096;
+const FACTS_BUDGET: u32 = 1200000;
 // The same for a body with obligations: ML-KEM's largest takes 49,213.
 const PROOF_WALK: u32 = 262144;
 // The walk steps per block of the merged walk (`merge_paths`): it visits each block about once (the
@@ -774,10 +798,10 @@ const MULTIPLE_ROUNDS: u32 = 8;
 const OWN_STEPS: u32 = 8000;
 // The solver steps of a check's fact (`note_check`): in the compiler build each one that holds takes at
 // most 37k.
-const FACT_STEPS: u32 = 50000;
-// The solver steps of a speculative switch-outcome fact (`note_switch`), capped tight so dynamic branches
-// fail fast without affecting proof time.
-const SW_FACT_STEPS: u32 = 400;
+const FACT_STEPS: u32 = 16000;
+const FACT_STEPS_ONLY: u32 = 4000;
+const FACT_STEPS_BOUNDS: u32 = 8000;
+const FACT_BODY_CAP: u32 = 1200000;
 // The fact sets of the paths that proved one goal (`oblige`) that a later path's facts are checked
 // against: each check scans them all, so a body of many paths (a merge after the exact walk's cap) would
 // scan a list as long as its paths.
@@ -1284,10 +1308,10 @@ const fn host_fd(fw: u16) u64 {
 // is read once. Block numbers follow no order.
 // The local operand `y` of `cb` reads whole (a copy or a move of a local), else NONE.
 const fn op_local(cb: &ir::CoreBody, y: &ir::Operand) u32 {
-    if y.kind != ir::OP_COPY && y.kind != ir::OP_MOVE || cb.places.at(y.data as usize).proj_len != 0 {
+    if y.kind != ir::OP_COPY && y.kind != ir::OP_MOVE || cb.place(y.data).proj_len != 0 {
         return NONE;
     }
-    return cb.places.at(y.data as usize).base;
+    return cb.place(y.data).base;
 }
 
 // The one rvalue `cb` assigns to local `l`, where it assigns it once, whole, and never lends it (no `&`
@@ -1297,17 +1321,17 @@ const fn set_once(cb: &ir::CoreBody, l: u32) u32 {
         return NONE;
     }
     let mut src = NONE;
-    for sid in 0..cb.statements.len() {
-        let st = cb.statements.at(sid);
+    for sid in 0..cb.stmts_len() {
+        let st = cb.stmt(sid as u32);
         if st.kind != ir::ST_ASSIGN {
             continue;
         }
-        let r = cb.rvalues.at(st.rvalue as usize);
-        if (r.kind == ir::RV_REF || r.kind == ir::RV_ADDR) && cb.places.at(r.a as usize).base == l {
+        let r = cb.rvalue(st.rvalue);
+        if (r.kind == ir::RV_REF || r.kind == ir::RV_ADDR) && cb.place(r.a).base == l {
             return NONE;
         }
-        if cb.places.at(st.place as usize).base == l {
-            if src != NONE || cb.places.at(st.place as usize).proj_len != 0 {
+        if cb.place(st.place).base == l {
+            if src != NONE || cb.place(st.place).proj_len != 0 {
                 return NONE;
             }
             src = st.rvalue;
@@ -1317,7 +1341,7 @@ const fn set_once(cb: &ir::CoreBody, l: u32) u32 {
 }
 
 fn has_cycle(cb: &ir::CoreBody) bool {
-    let n = cb.blocks.len();
+    let n = cb.blocks_len();
     // 0 unseen, 1 on the stack, 2 done.
     let mut mark = Vector::<u8>::with_capacity(n);
     mark.resize_default(n);
@@ -1327,20 +1351,20 @@ fn has_cycle(cb: &ir::CoreBody) bool {
     stack.push(cb.entry as u64 << 32);
     mark.set(cb.entry as usize, 1);
     // Each block enters once and each successor edge is taken once.
-    for _k in 0..n * 4 + cb.switch_pool.len() * 2 + 2 {
+    for _k in 0..n * 4 + cb.switch_pool_len() * 2 + 2 {
         if stack.len() == 0 {
             return false;
         }
         let top = stack[stack.len() - 1];
         let (blk, at) = ((top >> 32) as u32, (top & 0xFFFFFFFFu64) as u32);
-        let t = cb.blocks.at(blk as usize).term;
+        let t = cb.block(blk).term;
         succ.clear();
         if t.kind == ir::TM_GOTO || t.kind == ir::TM_ASSERT || t.kind == ir::TM_CALL || t.kind == ir::TM_DROP || t.kind == ir::TM_SWITCH {
             succ.push(t.t0);
         }
         if t.kind == ir::TM_SWITCH {
             for j in t.sw_start..t.sw_start + t.sw_len {
-                succ.push((cb.switch_pool[j as usize] & 0xFFFFFFFFu64) as u32);
+                succ.push((cb.switch_pair(j as usize) & 0xFFFFFFFFu64) as u32);
             }
         }
         if at as usize >= succ.len() {
@@ -1737,6 +1761,7 @@ struct Prover<const B: usize> {
     // The borrows whose references end with a call (`scan_tracked`): statement -> that call's block; and
     // the locals each borrow of which is one: such a local escapes from the borrow to that call alone.
     chain_end: Map<u32, u32>,
+    vec_elem_ref: Map<u32, bool>,
     chain_only: Vector<bool>,
     copen: Vector<u64>, // the walked path's `Path.copen`
     conf_memo: Map<u64, u64>,
@@ -2202,6 +2227,7 @@ struct Prover<const B: usize> {
     strl: loader::LookupHit,
     smut: loader::LookupHit,
     strv: loader::LookupHit, // the prelude's `str`
+    arrl: loader::LookupHit, // the prelude's `Array`
     chain_ovf: u8, // the overflow model of a chain walk: OVF_PROVE, or OVF_EXACT or OVF_PATH in a definition
     chain_depth: u32, // the depth of chain walks (a clause, a definition): `derive` anchors their facts
     exact_body: bool, // the body under proof has a local of type `int` or `nat`
@@ -2228,7 +2254,8 @@ struct Prover<const B: usize> {
     work_n: u32,
     work_seq: u32,
     merging: bool, // the walk after the exact one spent its budget: it merges paths (`push_path`)
-    walk_cap: u32, // the walk steps of a walk for facts or a merged walk (`spend`): FACTS_WALK, or MERGED_PER_BLOCK per block
+    walk_cap: u32, // the walk steps of a walk for facts or a merged walk (`spend_walk`): FACTS_WALK, or MERGED_PER_BLOCK per block
+    walk_steps: u32, // body block steps of the current walk (`spend_walk`)
     ev: Eval<B>,
     vname: Map<u32, u32>, // a parameter's unknown -> the parameter's local, for counterexamples
     // `lint --proofs` (`Package.lint_proofs`): the obligations of the body under proof, three entries each
@@ -2249,15 +2276,14 @@ struct Prover<const B: usize> {
     // -> target block) that held on every reaching path. `facts_on`: the body may give facts.
     chk_ok: Map<u32, bool>,
     chk_dead: Map<u32, bool>,
-    assert_ok: Map<u32, bool>,
-    assert_dead: Map<u32, bool>,
-    sw_ok: Map<u32, u32>,
-    sw_dead: Map<u32, bool>,
-    cblk: Vector<bool>, // blocks inside any contract site (excluded from TM_ASSERT/TM_SWITCH folding)
+    sw_seen: Set<u32>, // `TM_SWITCH` blocks visited during `walk_paths`
+    sw_live: Set<u32>, // `(blk << 8) | arm` edges reachable on at least one path
+    after_req_blk: u32, // first block after all entry `CT_REQUIRES` chains
     facts_on: bool,
     bin_facts: bool, // `facts_on` also checks dynamic `/`, `%`, `<<`, `>>` (body has contracts or pattern types)
     // The walk only gathers facts: the body has nothing to prove, so a spent budget gives no facts, no error.
     facts_only: bool,
+    fact_steps: u32,
     facts: Vector<u64>,
     // The refinement walk of a conformance's method: only its `OB_REFINE` obligations count, and
     // `refine` holds the interface's contracts (null: the interface's method has none).
@@ -2287,6 +2313,8 @@ struct Shared {
     // Package-wide invariants and spec functions they reach that read raw memory (`omi_set_of`),
     // shared across all workers when non-null.
     omi: *const Map<u64, bool>,
+    // Interprocedural parameter capture summaries over the kept bodies (`ir::capture::CaptureStore`).
+    caps: cap::CaptureStore,
 }
 
 // The kept `const fn` and spec function bodies that read a `static mut`, and the ones that call such a
@@ -2323,8 +2351,8 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
     for j in 0..fns.len() {
         let b = &keep.kept.at(fns[j]).body;
         let mut v = Vector::<usize>::new();
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if t.kind == ir::TM_CALL {
                 if let Some(c) = ix.get(&(t.callee.module as u64 << 32 | t.callee.node as u64)) {
                     v.push(*c);
@@ -2375,8 +2403,8 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
             if out.contains_key(&key) {
                 continue;
             }
-            for bi in 0..b.blocks.len() {
-                let t = b.blocks.at(bi).term;
+            for bi in 0..b.blocks_len() {
+                let t = b.block(bi as u32).term;
                 if t.kind == ir::TM_CALL && out.contains_key(&(t.callee.module as u64 << 32 | t.callee.node as u64)) {
                     out.insert(key, true);
                     changed = true;
@@ -2393,9 +2421,9 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
 
 // Whether body `b` dereferences a raw pointer or names a `static mut`.
 fn reads_static_mut(p: &loader::Package, b: &ir::CoreBody) bool {
-    for l in 0..b.locals.len() {
-        let d = b.locals.at(l).item;
-        if b.locals.at(l).storage != ir::LS_STATIC_REF || d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !p.modules.at(
+    for l in 0..b.locals_len() {
+        let d = b.local(l as u32).item;
+        if b.local(l as u32).storage != ir::LS_STATIC_REF || d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !p.modules.at(
             d.module as usize,
         ).has_ast {
             continue;
@@ -2675,6 +2703,7 @@ extend<const B: usize> Prover<B> {
             strl: p.prelude_lookup("String", true),
             smut: p.prelude_lookup("SliceMut", true),
             strv: p.prelude_lookup("str", true),
+            arrl: p.prelude_lookup("Array", true),
             chain_ovf: OVF_PROVE,
             ovf: OVF_KEEP,
             work_q: hp::BinaryHeap::<u64>::new(),
@@ -2690,8 +2719,8 @@ extend<const B: usize> Prover<B> {
         return unsafe &*self.p;
     }
 
-    fn ast_of(self: &Self, m: ModuleId) &Ast {
-        return unsafe &*(&*self.p).module_ast_const(m);
+    const fn ast_of(self: &Self, m: ModuleId) &Ast {
+        return unsafe &*(&*self.p).module_syntax(m);
     }
 
     // The kept body of function `d`, null when none is kept; a read of the job (`rd`).
@@ -2906,8 +2935,8 @@ extend<const B: usize> Prover<B> {
     // Whether body `b` has a local of an integer type of at least B/2 bits: a product of two leaves the
     // numbers, and a proof over them restarts with the wide ones (`prove_fits`), so it starts there.
     fn holds_wide(self: &Self, b: &ir::CoreBody) bool {
-        for l in 0..b.locals.len() {
-            let (n, _sg) = self.wide_bits(b.module, b.locals.at(l).ty);
+        for l in 0..b.locals_len() {
+            let (n, _sg) = self.wide_bits(b.module, b.local(l as u32).ty);
             if 2 * n >= B as i64 {
                 return true;
             }
@@ -3070,16 +3099,9 @@ extend<const B: usize> Prover<B> {
         }
         let callee = unsafe &*cbc;
         for j in 0..t.args_len {
-            if callee.returns + j < callee.locals.len() as u32 {
-                let oid = cb.oper_pool[(t.args_start + j) as usize];
-                self.unify(
-                    d.module,
-                    callee.locals.at((callee.returns + j) as usize).ty,
-                    cm,
-                    cb.operands.at(oid as usize).ty,
-                    out,
-                    0,
-                );
+            if callee.returns + j < callee.locals_len() as u32 {
+                let oid = cb.oper_arg((t.args_start + j) as usize);
+                self.unify(d.module, callee.local(callee.returns + j).ty, cm, cb.operand(oid).ty, out, 0);
             }
         }
         return true;
@@ -3767,7 +3789,7 @@ extend<const B: usize> Prover<B> {
         if f == NODE_NONE {
             return NONE;
         }
-        let d = cb.locals.at(l as usize).item;
+        let d = cb.local(l).item;
         let none = Vector::<u32>::new();
         let r = self.tm.call(skey_mix(20, d.module as u64 << 32 | d.node as u64), &none, W_OTHER, false);
         if !self.st_inv.contains_key(&r) {
@@ -3780,10 +3802,10 @@ extend<const B: usize> Prover<B> {
     // The invariant's function of static local `l` of body `cb` (`expand_static_invariants`), NODE_NONE for
     // another local or a slot (a `&mut` parameter's value, past the locals).
     fn static_inv_fn(self: &Self, cb: &ir::CoreBody, l: u32) NodeId {
-        if l as usize >= cb.locals.len() {
+        if l as usize >= cb.locals_len() {
             return NODE_NONE;
         }
-        let ld = cb.locals.at(l as usize);
+        let ld = cb.local(l);
         let d = ld.item;
         if ld.storage != ir::LS_STATIC_REF || d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(
             d.module as usize,
@@ -3805,10 +3827,10 @@ extend<const B: usize> Prover<B> {
     // Whether static local `l` of body `cb` is of a type with an invariant. No proof states its first value:
     // a read of it assumes nothing, and no reference to it may reach a callee, which would assume it.
     fn static_tinv(self: &Self, cb: &ir::CoreBody, l: u32) bool {
-        if l as usize >= cb.locals.len() {
+        if l as usize >= cb.locals_len() {
             return false;
         }
-        let ld = cb.locals.at(l as usize);
+        let ld = cb.local(l);
         let d = ld.item;
         if ld.storage != ir::LS_STATIC_REF || d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(
             d.module as usize,
@@ -3832,7 +3854,7 @@ extend<const B: usize> Prover<B> {
     // The value of static local `l` (address `r`, `static_addr`) in the walk's memory: the invariant of a
     // value memory holds is a fact (at OV_MEM: memory's blocks) until a write opens it.
     fn static_val(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &Vector<u32>, l: u32, r: u32) u32 {
-        let ty = cb.locals.at(l as usize).ty;
+        let ty = cb.local(l).ty;
         let x = self.deref(state, r, cm, ty);
         let mut listed = false;
         for q in 0..self.st_list.len() / 2 {
@@ -4703,27 +4725,25 @@ extend<const B: usize> Prover<B> {
         if self.inv_locs.len() == 0 {
             return;
         }
-        let st = *b.statements.at(sid as usize);
+        let st = b.stmt(sid);
         if st.kind != ir::ST_ASSIGN {
             return;
         }
-        let rv = *b.rvalues.at(st.rvalue as usize);
+        let rv = b.rvalue(st.rvalue);
         if rv.kind != ir::RV_USE {
             return;
         }
-        let op = *b.operands.at(rv.a as usize);
+        let op = b.operand(rv.a);
         if op.kind == ir::OP_CONST {
             return;
         }
-        let p = *b.places.at(op.data as usize);
-        if p.proj_len == 0 || b.projections.at(p.proj_start as usize).kind != ir::PJ_DOWNCAST || !self.inv_locs.contains(
-            &p.base,
-        ) {
+        let p = b.place(op.data);
+        if p.proj_len == 0 || b.proj(p.proj_start).kind != ir::PJ_DOWNCAST || !self.inv_locs.contains(&p.base) {
             return;
         }
         // A move of a payload leaves the enum partly moved: no code reads it after. A payload whose
         // invariant names `owns` holds a block, so its type is no `Copy` type: its copy is a move too.
-        if op.kind == ir::OP_MOVE || self.inv_owns(b.module, b.locals.at(p.base as usize).ty) {
+        if op.kind == ir::OP_MOVE || self.inv_owns(b.module, b.local(p.base).ty) {
             state.set(p.base as usize, NONE);
         }
     }
@@ -5105,35 +5125,35 @@ extend<const B: usize> Prover<B> {
         u32
     ) {
         let mut st = state.clone();
-        let nb = *b.blocks.at(t.t0 as usize);
+        let nb = b.block(t.t0);
         if nb.stmt_len == 0 {
             return st, dead;
         }
-        let s = *b.statements.at(nb.stmt_start as usize);
+        let s = b.stmt(nb.stmt_start);
         if s.kind != ir::ST_ASSIGN || s.place != t.a {
             return st, dead;
         }
-        let rv = b.rvalues[s.rvalue as usize];
+        let rv = b.rvalue(s.rvalue);
         if rv.kind != ir::RV_USE || rv.b != 0 {
             return st, dead;
         }
         // A whole local of a type that holds a block, moved there (`statement_in`'s rule).
-        let op = *b.operands.at(rv.a as usize);
-        if op.kind == ir::OP_CONST || b.places.at(op.data as usize).proj_len != 0 {
+        let op = b.operand(rv.a);
+        if op.kind == ir::OP_CONST || b.place(op.data).proj_len != 0 {
             return st, dead;
         }
-        let src = b.places.at(op.data as usize).base;
-        let lt = b.locals.at(src as usize).ty;
-        if src == b.places.at(t.a as usize).base || !self.inv_locs.contains(&src) || self.ast_of(b.module).type_at(lt).kind == TypeKind::TYPE_REFERENCE || !self.inv_owns(
+        let src = b.place(op.data).base;
+        let lt = b.local(src).ty;
+        if src == b.place(t.a).base || !self.inv_locs.contains(&src) || self.ast_of(b.module).type_at(lt).kind == TypeKind::TYPE_REFERENCE || !self.inv_owns(
             b.module,
             lt,
         ) {
             return st, dead;
         }
         let v = state[src as usize];
-        let p = *b.places.at(t.a as usize);
+        let p = b.place(t.a);
         // The local or slot that holds the place, and the projection its members start at.
-        let (holder, from) = if p.proj_len != 0 && b.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF {
+        let (holder, from) = if p.proj_len != 0 && b.proj(p.proj_start).kind == ir::PJ_DEREF {
             (self.slot_of[p.base as usize], 1u32)
         } else {
             (p.base, 0u32)
@@ -5142,7 +5162,7 @@ extend<const B: usize> Prover<B> {
             return st, dead;
         }
         for j in from..p.proj_len {
-            let pj = *b.projections.at((p.proj_start + j) as usize);
+            let pj = b.proj(p.proj_start + j);
             if pj.kind != ir::PJ_FIELD || pj.data == ir::PJ_UNION_FIELD {
                 return st, dead;
             }
@@ -5179,7 +5199,7 @@ extend<const B: usize> Prover<B> {
             return NONE;
         }
         let op = rv.c;
-        let xty = cb.operands.at(rv.a as usize).ty;
+        let xty = cb.operand(rv.a).ty;
         if xty != TYPE_NONE && self.raw_ptr_ty(cm, xty) {
             return self.tm.boolean(false);
         }
@@ -5235,10 +5255,10 @@ extend<const B: usize> Prover<B> {
 
     // The type of local or slot `l` of body `b`.
     const fn loc_ty(self: &Self, b: &ir::CoreBody, l: usize) TypeId {
-        return if l < b.locals.len() {
-            b.locals.at(l).ty
+        return if l < b.locals_len() {
+            b.local(l as u32).ty
         } else {
-            self.slot_ty[l - b.locals.len()]
+            self.slot_ty[l - b.locals_len()]
         };
     }
 
@@ -5259,7 +5279,7 @@ extend<const B: usize> Prover<B> {
             NONE
         };
         self.inv_end = recv_slot;
-        for l in 0..b.locals.len() + self.slot_ty.len() {
+        for l in 0..b.locals_len() + self.slot_ty.len() {
             if ends && (l == recv || l as u32 == recv_slot) {
                 continue;
             }
@@ -5271,8 +5291,8 @@ extend<const B: usize> Prover<B> {
 
     // The value argument `j` of call `t` passes (the target of a reference), and its type.
     fn arg_target(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator, j: u32) (TypeId, u32) {
-        let oid = b.oper_pool[(t.args_start + j) as usize];
-        let op = *b.operands.at(oid as usize);
+        let oid = b.oper_arg((t.args_start + j) as usize);
+        let op = b.operand(oid);
         if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
             return TYPE_NONE, NONE;
         }
@@ -5301,7 +5321,7 @@ extend<const B: usize> Prover<B> {
     // index, or the projection count for none.
     fn foreign_deref(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, p: &ir::Place) u32 {
         for k in 0..p.proj_len {
-            if b.projections.at((p.proj_start + k) as usize).kind == ir::PJ_DEREF && self.foreign(
+            if b.proj(p.proj_start + k).kind == ir::PJ_DEREF && self.foreign(
                 self.read_prefix(b, b.module, state, p, k, false),
             ) {
                 return k;
@@ -5313,13 +5333,13 @@ extend<const B: usize> Prover<B> {
     // Whether argument `j` of call `t` passes foreign memory (`foreign`): a place through such a
     // dereference, or such a reference.
     fn arg_foreign(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator, j: u32) bool {
-        let oid = b.oper_pool[(t.args_start + j) as usize];
-        let op = *b.operands.at(oid as usize);
+        let oid = b.oper_arg((t.args_start + j) as usize);
+        let op = b.operand(oid);
         if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
             return false;
         }
         if self.autoref(b, b.module, t, j) {
-            let p = *b.places.at(op.data as usize);
+            let p = b.place(op.data);
             return self.foreign_deref(b, &mut path.state, &p) < p.proj_len;
         }
         if self.ast_of(b.module).type_at(op.ty).kind != TypeKind::TYPE_REFERENCE {
@@ -5359,7 +5379,7 @@ extend<const B: usize> Prover<B> {
             fi = p.proj_start;
         } else if p.proj_len == 2 {
             let sl = self.slot_of[p.base as usize];
-            if sl == NONE || b.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF {
+            if sl == NONE || b.proj(p.proj_start).kind != ir::PJ_DEREF {
                 return NONE;
             }
             tg = sl;
@@ -5367,7 +5387,7 @@ extend<const B: usize> Prover<B> {
         } else {
             return NONE;
         }
-        let fj = *b.projections.at(fi as usize);
+        let fj = b.proj(fi);
         if fj.kind != ir::PJ_FIELD || fj.data == ir::PJ_UNION_FIELD {
             return NONE;
         }
@@ -5386,7 +5406,7 @@ extend<const B: usize> Prover<B> {
     }
 
     fn inv_call(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) {
-        if self.ghost_fn || self.is_ghost(t.callee) || self.exits(t.callee) {
+        if self.ghost_fn || self.facts_only || self.is_ghost(t.callee) || self.exits(t.callee) {
             return;
         }
         for j in 0..t.args_len {
@@ -5472,12 +5492,12 @@ extend<const B: usize> Prover<B> {
                 if self.arg_shared(b, t, aj) || self.arg_foreign(b, path, t, aj) {
                     continue;
                 }
-                let oid = b.oper_pool[(t.args_start + aj) as usize];
-                let op = *b.operands.at(oid as usize);
+                let oid = b.oper_arg((t.args_start + aj) as usize);
+                let op = b.operand(oid);
                 if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
                     continue;
                 }
-                let p = *b.places.at(op.data as usize);
+                let p = b.place(op.data);
                 let target = if self.autoref(b, b.module, t, aj) {
                     if p.proj_len == 0 {
                         let sl = self.slot_of[p.base as usize];
@@ -5547,7 +5567,7 @@ extend<const B: usize> Prover<B> {
     // Whether call `t` states no postcondition and every path from `t.t0` runs only ghost code
     // (never reading `t`'s return value except to return it) and ends at `TM_RETURN`.
     fn ghost_unwind_tail(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
-        if t.dests_len > 1 || t.t0 as usize >= b.blocks.len() {
+        if t.dests_len > 1 || t.t0 as usize >= b.blocks_len() {
             return false;
         }
         if t.callee.node != NODE_NONE {
@@ -5571,13 +5591,13 @@ extend<const B: usize> Prover<B> {
         }
         let mut dest = NONE;
         if t.dests_len == 1 {
-            let dp = *b.places.at(b.dest_pool[t.dests_start as usize] as usize);
+            let dp = b.place(b.dest_arg(t.dests_start as usize));
             if dp.proj_len != 0 {
                 return false;
             }
             dest = dp.base;
         }
-        let nb = b.blocks.len();
+        let nb = b.blocks_len();
         let mut seen = Vector::<bool>::new();
         seen.resize_default(nb);
         let mut res_locs = Vector::<u32>::new();
@@ -5612,10 +5632,10 @@ extend<const B: usize> Prover<B> {
                 }
                 continue;
             }
-            let bb = *b.blocks.at(blk as usize);
+            let bb = b.block(blk);
             let is_gb = self.gblk[blk as usize];
             for j in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let st = *b.statements.at(j as usize);
+                let st = b.stmt(j);
                 if st.kind == ir::ST_STORAGE_LIVE || st.kind == ir::ST_STORAGE_DEAD {
                     continue;
                 }
@@ -5625,34 +5645,31 @@ extend<const B: usize> Prover<B> {
                     }
                     continue;
                 }
-                let p = b.places.at(st.place as usize);
-                let rv = b.rvalues[st.rvalue as usize];
+                let p = b.place(st.place);
+                let rv = b.rvalue(st.rvalue);
                 let to_ret = p.base < b.returns && p.proj_len == 0;
                 // A pure copy/move of `t`'s return value into a local (`let keep = rule.apply(...)`):
                 // track it in `res_locs` so no ghost statement may read it except `return keep`.
-                let copy_res = !is_gb && p.proj_len == 0 && rv.kind == ir::RV_USE && b.operands.at(rv.a as usize).kind != ir::OP_CONST && b.places.at(
-                    b.operands.at(rv.a as usize).data as usize,
-                ).proj_len == 0 && res_locs.contains(&b.places.at(b.operands.at(rv.a as usize).data as usize).base);
+                let copy_res = !is_gb && p.proj_len == 0 && rv.kind == ir::RV_USE && b.operand(rv.a).kind != ir::OP_CONST && b.place(
+                    b.operand(rv.a).data,
+                ).proj_len == 0 && res_locs.contains(&b.place(b.operand(rv.a).data).base);
                 if copy_res {
                     if !to_ret && !res_locs.contains(&p.base) {
                         res_locs.push(p.base);
                     }
                     continue;
                 }
-                if !is_gb && !to_ret && b.locals.at(p.base as usize).dkind != ir::LK_GHOST && !self.ghost_field_place(
-                    b,
-                    p,
-                ) {
+                if !is_gb && !to_ret && b.local(p.base).dkind != ir::LK_GHOST && !self.ghost_field_place(b, &p) {
                     return false;
                 }
                 if !to_ret && res_locs.len() != 0 {
-                    if tcl::rv_place(&rv) && res_locs.contains(&b.places.at(rv.a as usize).base) {
+                    if tcl::rv_place(&rv) && res_locs.contains(&b.place(rv.a).base) {
                         return false;
                     }
                     tcl::rv_operands(b, &rv, &mut ops);
                     for q in 0..ops.len() {
-                        let op = *b.operands.at(ops[q] as usize);
-                        if op.kind != ir::OP_CONST && res_locs.contains(&b.places.at(op.data as usize).base) {
+                        let op = b.operand(ops[q]);
+                        if op.kind != ir::OP_CONST && res_locs.contains(&b.place(op.data).base) {
                             return false;
                         }
                     }
@@ -5672,8 +5689,8 @@ extend<const B: usize> Prover<B> {
                 }
                 if res_locs.len() != 0 {
                     for j in 0..term.args_len {
-                        let op = *b.operands.at(b.oper_pool[(term.args_start + j) as usize] as usize);
-                        if op.kind != ir::OP_CONST && res_locs.contains(&b.places.at(op.data as usize).base) {
+                        let op = b.operand(b.oper_arg((term.args_start + j) as usize));
+                        if op.kind != ir::OP_CONST && res_locs.contains(&b.place(op.data).base) {
                             return false;
                         }
                     }
@@ -5689,7 +5706,7 @@ extend<const B: usize> Prover<B> {
                 }
                 if term.kind == ir::TM_SWITCH {
                     for j in term.sw_start..term.sw_start + term.sw_len {
-                        let nxt = (b.switch_pool[j as usize] & 0xFFFFFFFFu64) as u32;
+                        let nxt = (b.switch_pair(j as usize) & 0xFFFFFFFFu64) as u32;
                         if nxt as usize < nb && !seen[nxt as usize] {
                             seen.set(nxt as usize, true);
                             stack.push(nxt);
@@ -5753,11 +5770,11 @@ extend<const B: usize> Prover<B> {
         self.uw_busy.push(key);
         let cb = unsafe &*cbp;
         let mut r = true;
-        for blk in 0..cb.blocks.len() {
+        for blk in 0..cb.blocks_len() {
             if !r || self.site_block(cb, blk) {
                 continue;
             }
-            let t = cb.blocks.at(blk).term;
+            let t = cb.block(blk as u32).term;
             if t.kind == ir::TM_DROP || t.kind == ir::TM_CALL && t.intr == ir::CI_NONE && !self.unwind_free(
                 t.callee,
                 depth + 1,
@@ -5797,11 +5814,11 @@ extend<const B: usize> Prover<B> {
         }
         let mut all = r;
         for j in 0..t.args_len {
-            let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+            let op = b.operand(b.oper_arg((t.args_start + j) as usize));
             if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
                 continue;
             }
-            let from = self.drv[b.places.at(op.data as usize).base as usize];
+            let from = self.drv[b.place(op.data).base as usize];
             all |= from;
             if self.arg_shared(b, t, j) || self.shared_read(b, t, j) {
                 continue;
@@ -5834,14 +5851,14 @@ extend<const B: usize> Prover<B> {
     // integer, or another value with an invariant. So a call given no value made from a local writes none
     // of its blocks (`gives_mem`).
     fn drv_scan(self: &mut Self, b: &ir::CoreBody) {
-        let n = b.locals.len();
+        let n = b.locals_len();
         self.drv.clear_copy();
         let mut flows = Vector::<bool>::with_capacity(n);
         let mut holds = Vector::<bool>::with_capacity(n);
         for l in 0..n {
             self.drv.push(0);
-            flows.push(!self.no_borrow(b.module, b.locals.at(l).ty, 0));
-            holds.push(self.holder_ty(b.module, b.locals.at(l).ty));
+            flows.push(!self.no_borrow(b.module, b.local(l as u32).ty, 0));
+            holds.push(self.holder_ty(b.module, b.local(l as u32).ty));
         }
         for j in 0..self.inv_locs.len() {
             self.drv_seed(b, self.inv_locs[j], drv_bit(j), 0);
@@ -5857,28 +5874,28 @@ extend<const B: usize> Prover<B> {
             assert(rounds <= 64 * n, "each round of drv_scan grows a set");
             rounds += 1;
             changed = false;
-            for k in 0..b.statements.len() {
-                let st = *b.statements.at(k);
+            for k in 0..b.stmts_len() {
+                let st = b.stmt(k as u32);
                 if st.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = b.rvalues[st.rvalue as usize];
-                let d = b.places.at(st.place as usize).base;
+                let rv = b.rvalue(st.rvalue);
+                let d = b.place(st.place).base;
                 let mut m: u64 = 0;
                 let mut back = Vector::<u32>::new();
                 if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
-                    let pb = b.places.at(rv.a as usize).base;
+                    let pb = b.place(rv.a).base;
                     m = self.drv[pb as usize];
                     back.push(pb);
                 } else if tcl::rv_place(&rv) {
-                    m = self.drv[b.places.at(rv.a as usize).base as usize];
+                    m = self.drv[b.place(rv.a).base as usize];
                 }
                 tcl::rv_operands(b, &rv, &mut ops);
                 for i in 0..ops.len() {
                     m |= self.op_drv(b, ops[i]);
-                    let op = *b.operands.at(ops[i] as usize);
+                    let op = b.operand(ops[i]);
                     if op.kind != ir::OP_CONST && self.ptr_like(b.module, op.ty) {
-                        back.push(b.places.at(op.data as usize).base);
+                        back.push(b.place(op.data).base);
                     }
                 }
                 changed = self.drv_add(&flows, d, m) || changed;
@@ -5888,8 +5905,8 @@ extend<const B: usize> Prover<B> {
                     changed = self.drv_add(&flows, back[i], md) || changed;
                 }
             }
-            for k in 0..b.blocks.len() {
-                let t = b.blocks.at(k).term;
+            for k in 0..b.blocks_len() {
+                let t = b.block(k as u32).term;
                 if t.kind != ir::TM_CALL {
                     continue;
                 }
@@ -5901,18 +5918,21 @@ extend<const B: usize> Prover<B> {
                 // argument nor the result is made from it, and the call sets none of it (it is no longer live).
                 let mut moved = Vector::<bool>::with_capacity(t.args_len as usize);
                 for j in 0..t.args_len {
-                    let o = b.oper_pool[(t.args_start + j) as usize];
-                    let op = *b.operands.at(o as usize);
-                    let mv = op.kind != ir::OP_CONST && b.places.at(op.data as usize).proj_len == 0 && holds[b.places.at(
-                        op.data as usize,
-                    ).base as usize] && !self.autoref(b, b.module, &t, j);
+                    let o = b.oper_arg((t.args_start + j) as usize);
+                    let op = b.operand(o);
+                    let mv = op.kind != ir::OP_CONST && b.place(op.data).proj_len == 0 && holds[b.place(op.data).base as usize] && !self.autoref(
+                        b,
+                        b.module,
+                        &t,
+                        j,
+                    );
                     moved.push(mv);
                     if !mv {
                         m |= self.op_drv(b, o);
                     }
                 }
                 for j in 0..t.dests_len {
-                    let dp = *b.places.at(b.dest_pool[(t.dests_start + j) as usize] as usize);
+                    let dp = b.place(b.dest_arg((t.dests_start + j) as usize));
                     if dp.proj_len != 0 || !holds[dp.base as usize] {
                         changed = self.drv_add(&flows, dp.base, m) || changed;
                     }
@@ -5920,14 +5940,14 @@ extend<const B: usize> Prover<B> {
                 // A value with an invariant the call is lent (`&mut v`, `v.f()`) keeps pointers into its own
                 // blocks alone: what it holds after the call is its own, so it is made from no other argument.
                 for j in 0..t.args_len {
-                    let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+                    let op = b.operand(b.oper_arg((t.args_start + j) as usize));
                     if op.kind == ir::OP_CONST || moved[j as usize] {
                         continue;
                     }
-                    let base = b.places.at(op.data as usize).base;
+                    let base = b.place(op.data).base;
                     let oy = *self.ast_of(b.module).type_at(op.ty);
                     let lent = if self.autoref(b, b.module, &t, j) {
-                        b.places.at(op.data as usize).proj_len == 0 && holds[base as usize]
+                        b.place(op.data).proj_len == 0 && holds[base as usize]
                     } else {
                         oy.kind == TypeKind::TYPE_REFERENCE && self.holder_ty(b.module, oy.as_data.elem)
                     };
@@ -5947,7 +5967,7 @@ extend<const B: usize> Prover<B> {
         ltaint: &mut Vector<u64>,
         seeded: &mut Vector<bool>,
     ) bool {
-        let n = b.locals.len();
+        let n = b.locals_len();
         if l as usize < n {
             ltaint.set(l as usize, ltaint[l as usize] | bit);
             seeded.set(l as usize, true);
@@ -5965,9 +5985,9 @@ extend<const B: usize> Prover<B> {
     }
 
     fn place_has_deref(self: &Self, b: &ir::CoreBody, dp: &ir::Place) bool {
-        let d_ptr = self.ptr_like(b.module, b.locals.at(dp.base as usize).ty);
+        let d_ptr = self.ptr_like(b.module, b.local(dp.base).ty);
         for j in dp.proj_start..dp.proj_start + dp.proj_len {
-            let pk = b.projections.at(j as usize).kind;
+            let pk = b.proj(j).kind;
             if pk == ir::PJ_DEREF || d_ptr && (pk == ir::PJ_INDEX_CONST || pk == ir::PJ_INDEX_OP) {
                 return true;
             }
@@ -5988,14 +6008,14 @@ extend<const B: usize> Prover<B> {
         let mut m: u64 = 0;
         let mut fi = false;
         if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
-            let sp = b.places.at(rv.a as usize);
+            let sp = b.place(rv.a);
             let pb = sp.base as usize;
             if ltaint[pb] != 0 && (!seeded[pb] || sp.proj_len != 0) {
                 m |= ltaint[pb];
                 fi = fi || from_int[pb];
             }
         } else if tcl::rv_place(rv) {
-            let sp = b.places.at(rv.a as usize);
+            let sp = b.place(rv.a);
             let pb = sp.base as usize;
             if ltaint[pb] != 0 && (!seeded[pb] || !self.no_borrow(b.module, sp.ty, 0)) {
                 m |= ltaint[pb];
@@ -6005,7 +6025,7 @@ extend<const B: usize> Prover<B> {
         tcl::rv_operands(b, rv, ops);
         let mut ptr_to_int = false;
         if rv.kind == ir::RV_CAST && ops.len() != 0 {
-            let src_ty = b.operands.at(ops[0] as usize).ty;
+            let src_ty = b.operand(ops[0]).ty;
             let (rm, rt) = self.resolve(b.module, rv.target);
             if self.ptr_like(b.module, src_ty) && self.ast_of(rm).type_at(rt).kind == TypeKind::TYPE_BUILTIN {
                 ptr_to_int = true;
@@ -6013,11 +6033,11 @@ extend<const B: usize> Prover<B> {
         }
         let mut ptr_diff = false;
         if rv.kind == ir::RV_BINARY && rv.c == tt::TokenType::Minus as u8 && ops.len() == 2 {
-            let o0 = *b.operands.at(ops[0] as usize);
-            let o1 = *b.operands.at(ops[1] as usize);
+            let o0 = b.operand(ops[0]);
+            let o1 = b.operand(ops[1]);
             if o0.kind != ir::OP_CONST && o1.kind != ir::OP_CONST {
-                let b0 = b.places.at(o0.data as usize).base as usize;
-                let b1 = b.places.at(o1.data as usize).base as usize;
+                let b0 = b.place(o0.data).base as usize;
+                let b1 = b.place(o1.data).base as usize;
                 if from_int[b0] && from_int[b1] && ltaint[b0] != 0 && ltaint[b0] == ltaint[b1] {
                     ptr_diff = true;
                 }
@@ -6027,11 +6047,11 @@ extend<const B: usize> Prover<B> {
             if ptr_diff {
                 break;
             }
-            let op = *b.operands.at(ops[i] as usize);
+            let op = b.operand(ops[i]);
             if op.kind == ir::OP_CONST {
                 continue;
             }
-            let sp = b.places.at(op.data as usize);
+            let sp = b.place(op.data);
             let pb = sp.base as usize;
             // Moving a whole holder value transfers ownership rather than extracting a pointer.
             if sp.proj_len == 0 && holds[pb] && (rv.kind == ir::RV_USE || rv.kind == ir::RV_AGGREGATE) {
@@ -6055,7 +6075,7 @@ extend<const B: usize> Prover<B> {
         if self.ghost_fn {
             return;
         }
-        let n = b.locals.len();
+        let n = b.locals_len();
         let mut ltaint = Vector::<u64>::new();
         ltaint.resize_default(n);
         let mut own_dst = Vector::<u64>::new();
@@ -6068,8 +6088,8 @@ extend<const B: usize> Prover<B> {
         from_int.resize_default(n);
         let mut any_seed = false;
         for l in 0..n {
-            holds.push(self.holder_ty(b.module, b.locals.at(l).ty));
-            stat.push(b.locals.at(l).storage == ir::LS_STATIC_REF);
+            holds.push(self.holder_ty(b.module, b.local(l as u32).ty));
+            stat.push(b.local(l as u32).storage == ir::LS_STATIC_REF);
         }
         let mut next_bit: u32 = 0;
         for j in 0..self.inv_locs.len() {
@@ -6099,7 +6119,7 @@ extend<const B: usize> Prover<B> {
             if next_bit >= 62 {
                 break;
             }
-            let y = *self.ast_of(b.module).type_at(b.locals.at(l as usize).ty);
+            let y = *self.ast_of(b.module).type_at(b.local(l).ty);
             if y.kind == TypeKind::TYPE_REFERENCE && y.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 && self.inv_here(
                 b.module,
                 y.as_data.elem,
@@ -6121,31 +6141,31 @@ extend<const B: usize> Prover<B> {
             assert(rounds <= 64 * n + 8, "each round of launder_check grows a set");
             rounds += 1;
             changed = false;
-            for blk in 0..b.blocks.len() {
+            for blk in 0..b.blocks_len() {
                 if self.gblk[blk] {
                     continue;
                 }
-                let bb = *b.blocks.at(blk);
+                let bb = b.block(blk as u32);
                 for k in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                    let st = *b.statements.at(k as usize);
+                    let st = b.stmt(k);
                     if st.kind != ir::ST_ASSIGN {
                         continue;
                     }
-                    let dp = b.places.at(st.place as usize);
+                    let dp = b.place(st.place);
                     let d = dp.base as usize;
-                    let rv = b.rvalues[st.rvalue as usize];
+                    let rv = b.rvalue(st.rvalue);
                     // Propagate static-derived pointer/reference marker.
                     if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
-                        let pb = b.places.at(rv.a as usize).base as usize;
-                        if stat[pb] && !stat[d] && self.ptr_like(b.module, b.locals.at(d).ty) {
+                        let pb = b.place(rv.a).base as usize;
+                        if stat[pb] && !stat[d] && self.ptr_like(b.module, b.local(d as u32).ty) {
                             stat.set(d, true);
                             changed = true;
                         }
                     } else if rv.kind == ir::RV_USE {
-                        let op = *b.operands.at(rv.a as usize);
-                        if op.kind != ir::OP_CONST && stat[b.places.at(op.data as usize).base as usize] && !stat[d] && self.ptr_like(
+                        let op = b.operand(rv.a);
+                        if op.kind != ir::OP_CONST && stat[b.place(op.data).base as usize] && !stat[d] && self.ptr_like(
                             b.module,
-                            b.locals.at(d).ty,
+                            b.local(d as u32).ty,
                         ) {
                             stat.set(d, true);
                             changed = true;
@@ -6155,13 +6175,13 @@ extend<const B: usize> Prover<B> {
                         continue;
                     }
                     // Writing through a dereference (`*dst = v` or `ptr[i] = v`) does not make `dst` derived from `v`.
-                    let dst_deref = self.place_has_deref(b, dp);
+                    let dst_deref = self.place_has_deref(b, &dp);
                     // A pointer stored into a field of a seeded holder is a destination block of that holder
                     // (without treating it as a tainted source read out of the holder).
                     if seeded[d] && dp.proj_len != 0 && rv.kind == ir::RV_USE {
-                        let op = *b.operands.at(rv.a as usize);
+                        let op = b.operand(rv.a);
                         if op.kind != ir::OP_CONST {
-                            let sp = b.places.at(op.data as usize);
+                            let sp = b.place(op.data);
                             if sp.proj_len == 0 && !seeded[sp.base as usize] && self.ptr_like(b.module, op.ty) {
                                 let pb = sp.base as usize;
                                 let nm = own_dst[pb] | ltaint[d];
@@ -6192,11 +6212,11 @@ extend<const B: usize> Prover<B> {
                 if t.kind == ir::TM_CALL && t.dests_len != 0 {
                     let mut m: u64 = 0;
                     for j in 0..t.args_len {
-                        let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+                        let op = b.operand(b.oper_arg((t.args_start + j) as usize));
                         if op.kind == ir::OP_CONST {
                             continue;
                         }
-                        let sp = b.places.at(op.data as usize);
+                        let sp = b.place(op.data);
                         let pb = sp.base as usize;
                         if sp.proj_len == 0 && holds[pb] && !self.autoref(b, b.module, &t, j) {
                             continue;
@@ -6207,7 +6227,7 @@ extend<const B: usize> Prover<B> {
                     }
                     if m != 0 {
                         for j in 0..t.dests_len {
-                            let dp = b.places.at(b.dest_pool[(t.dests_start + j) as usize] as usize);
+                            let dp = b.place(b.dest_arg((t.dests_start + j) as usize));
                             let d = dp.base as usize;
                             if dp.proj_len == 0 && holds[d] {
                                 continue;
@@ -6225,25 +6245,23 @@ extend<const B: usize> Prover<B> {
             }
         }
         // Check laundering sinks in non-ghost blocks.
-        for blk in 0..b.blocks.len() {
+        for blk in 0..b.blocks_len() {
             if self.gblk[blk] {
                 continue;
             }
-            let bb = *b.blocks.at(blk);
+            let bb = b.block(blk as u32);
             for k in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let st = *b.statements.at(k as usize);
+                let st = b.stmt(k);
                 if st.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let dp = b.places.at(st.place as usize);
+                let dp = b.place(st.place);
                 let d = dp.base as usize;
-                let rv = b.rvalues[st.rvalue as usize];
+                let rv = b.rvalue(st.rvalue);
                 // Moving a whole holder value transfers ownership rather than laundering a pointer.
                 if rv.kind == ir::RV_USE {
-                    let op = *b.operands.at(rv.a as usize);
-                    if op.kind != ir::OP_CONST && b.places.at(op.data as usize).proj_len == 0 && holds[b.places.at(
-                        op.data as usize,
-                    ).base as usize] {
+                    let op = b.operand(rv.a);
+                    if op.kind != ir::OP_CONST && b.place(op.data).proj_len == 0 && holds[b.place(op.data).base as usize] {
                         continue;
                     }
                 }
@@ -6263,7 +6281,7 @@ extend<const B: usize> Prover<B> {
                     continue;
                 }
                 // Sink 2: write through a raw pointer or `&mut` not derived from that holder.
-                if self.place_has_deref(b, dp) && (m & ~(ltaint[d] | own_dst[d])) != 0 {
+                if self.place_has_deref(b, &dp) && (m & ~(ltaint[d] | own_dst[d])) != 0 {
                     self.report(
                         OB_TYPE_INV << 56 | INV_SUB_LAUNDER_MEM << INV_SUB_SHIFT | st.span.start as u64,
                         dc::CANNOT_PROVE_CONTRACT,
@@ -6293,11 +6311,11 @@ extend<const B: usize> Prover<B> {
                 &t,
             )) {
                 for j in 0..t.args_len {
-                    let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+                    let op = b.operand(b.oper_arg((t.args_start + j) as usize));
                     if op.kind == ir::OP_CONST {
                         continue;
                     }
-                    let pb = b.places.at(op.data as usize).base as usize;
+                    let pb = b.place(op.data).base as usize;
                     if ltaint[pb] != 0 && from_int[pb] && self.no_borrow(b.module, op.ty, 0) {
                         self.report(
                             OB_TYPE_INV << 56 | INV_SUB_LAUNDER_CALL << INV_SUB_SHIFT | t.span.start as u64,
@@ -6318,7 +6336,7 @@ extend<const B: usize> Prover<B> {
     // The set of local or slot `l`, `bit`, on the locals that name it: a slot's parameter, a field slot's
     // holder.
     fn drv_seed(self: &mut Self, b: &ir::CoreBody, l: u32, bit: u64, depth: u32) {
-        if l as usize < b.locals.len() {
+        if l as usize < b.locals_len() {
             let x = self.drv[l as usize];
             self.drv.set(l as usize, x | bit);
             return;
@@ -6341,11 +6359,11 @@ extend<const B: usize> Prover<B> {
     // The set of operand `o`'s value (`drv`): its place's local's, none for a constant or a value of a type
     // that holds no reference or pointer but through type parameters.
     fn op_drv(self: &Self, b: &ir::CoreBody, o: u32) u64 {
-        let op = *b.operands.at(o as usize);
+        let op = b.operand(o);
         if op.kind == ir::OP_CONST || self.no_borrow(b.module, op.ty, 0) {
             return 0;
         }
-        return self.drv[b.places.at(op.data as usize).base as usize];
+        return self.drv[b.place(op.data).base as usize];
     }
 
     // Add `m` to the set of local `l` where its type lets it hold a value made from another (`flows`):
@@ -6439,7 +6457,7 @@ extend<const B: usize> Prover<B> {
     }
 
     fn arg_shared(self: &Self, b: &ir::CoreBody, t: &ir::Terminator, j: u32) bool {
-        let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+        let op = b.operand(b.oper_arg((t.args_start + j) as usize));
         if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
             return false;
         }
@@ -6469,7 +6487,7 @@ extend<const B: usize> Prover<B> {
     // The values call `t` borrowed shared keep their invariants, in the version after the call: it took
     // none of their blocks, and no clause's (`ov_apart`).
     fn inv_lent(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) {
-        if self.ghost_fn || self.is_ghost(t.callee) {
+        if self.ghost_fn || self.facts_only || self.is_ghost(t.callee) {
             return;
         }
         for j in 0..t.args_len {
@@ -6490,7 +6508,7 @@ extend<const B: usize> Prover<B> {
     }
 
     fn inv_called(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) {
-        if self.ghost_fn || self.is_ghost(t.callee) {
+        if self.ghost_fn || self.facts_only || self.is_ghost(t.callee) {
             return;
         }
         for j in 0..t.args_len {
@@ -6506,7 +6524,7 @@ extend<const B: usize> Prover<B> {
             // again at its return (`free`'s receiver too, which `inv_locs` leaves out). A value the call
             // took is the callee's, its blocks too.
             let lk = OB_TYPE_INV << 56 | INV_SUB_CALL_ARG << INV_SUB_SHIFT | j as u64 << 32 | t.span.start as u64;
-            let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+            let op = b.operand(b.oper_arg((t.args_start + j) as usize));
             let oy = *self.ast_of(b.module).type_at(op.ty);
             let auto = self.autoref(b, b.module, t, j);
             if shared || !auto && (op.ty == TYPE_NONE || oy.kind != TypeKind::TYPE_REFERENCE) {
@@ -6522,7 +6540,7 @@ extend<const B: usize> Prover<B> {
         // The call's result: its value left the callee, which proved its invariant, in the version after.
         let mut dest = NONE;
         if t.dests_len == 1 {
-            let dp = *b.places.at(b.dest_pool[t.dests_start as usize] as usize);
+            let dp = b.place(b.dest_arg(t.dests_start as usize));
             if dp.proj_len == 0 && self.inv_locs.contains(&dp.base) {
                 dest = dp.base;
                 let v = path.state[dest as usize];
@@ -6644,7 +6662,7 @@ extend<const B: usize> Prover<B> {
         // A shared reference parameter's target: nothing changes the fields its invariant reads while the
         // body runs (they hold no cell), and it held at the entry.
         for l in b.returns..b.returns + b.args {
-            let y = *self.ast_of(b.module).type_at(b.locals.at(l as usize).ty);
+            let y = *self.ast_of(b.module).type_at(b.local(l).ty);
             if y.kind != TypeKind::TYPE_REFERENCE || y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 || !self.inv_here(
                 b.module,
                 y.as_data.elem,
@@ -6668,9 +6686,9 @@ extend<const B: usize> Prover<B> {
         for l in b.returns..b.returns + b.args {
             let sl = self.slot_of[l as usize];
             let (ty, v) = if sl != NONE {
-                (self.slot_ty[sl as usize - b.locals.len()], state[sl as usize])
+                (self.slot_ty[sl as usize - b.locals_len()], state[sl as usize])
             } else {
-                let lt = b.locals.at(l as usize).ty;
+                let lt = b.local(l).ty;
                 let y = *self.ast_of(b.module).type_at(lt);
                 if y.kind == TypeKind::TYPE_REFERENCE {
                     (y.as_data.elem, self.deref(state, state[l as usize], b.module, y.as_data.elem))
@@ -6682,7 +6700,7 @@ extend<const B: usize> Prover<B> {
             let mut binds = Vector::<u64>::new();
             let im = self.inv_method(b.module, ty, &mut binds);
             if v != NONE && self.inv_here(b.module, ty) && !(im.node == b.owner.node && im.module == b.owner.module) {
-                let lt = *self.ast_of(b.module).type_at(b.locals.at(l as usize).ty);
+                let lt = *self.ast_of(b.module).type_at(b.local(l).ty);
                 let shared = lt.kind == TypeKind::TYPE_REFERENCE && lt.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8;
                 self.ov_src = l + 1 | pick(shared, SRC_REF, 0u32);
                 let f = self.inv_of(b.module, ty, v, state);
@@ -6703,7 +6721,7 @@ extend<const B: usize> Prover<B> {
         while q < self.fld_slots.len() {
             let sl = self.fld_slots[q + 2];
             let v = state[sl as usize];
-            let ty = self.slot_ty[sl as usize - b.locals.len()];
+            let ty = self.slot_ty[sl as usize - b.locals_len()];
             if v != NONE {
                 self.ov_src = sl + 1;
                 let f = self.inv_of(b.module, ty, v, state);
@@ -6726,7 +6744,7 @@ extend<const B: usize> Prover<B> {
         self.fld_slots.clear_copy();
         let mut none = Vector::<u32>::new();
         for l in b.returns..b.returns + b.args {
-            let py = *self.ast_of(b.module).type_at(b.locals.at(l as usize).ty);
+            let py = *self.ast_of(b.module).type_at(b.local(l).ty);
             let mref = py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8;
             if py.kind == TypeKind::TYPE_REFERENCE && !mref {
                 continue;
@@ -6734,12 +6752,12 @@ extend<const B: usize> Prover<B> {
             let (h, ht) = if mref {
                 (self.slot_of[l as usize], py.as_data.elem)
             } else {
-                (l, b.locals.at(l as usize).ty)
+                (l, b.local(l).ty)
             };
-            for pid in 0..b.places.len() {
-                let p = *b.places.at(pid);
+            for pid in 0..b.places_len() {
+                let p = b.place(pid as u32);
                 for at in 0..p.proj_len {
-                    let pj = *b.projections.at((p.proj_start + at) as usize);
+                    let pj = b.proj(p.proj_start + at);
                     if pj.kind != ir::PJ_FIELD || pj.ty == TYPE_NONE {
                         continue;
                     }
@@ -6761,7 +6779,7 @@ extend<const B: usize> Prover<B> {
                     if seen {
                         continue;
                     }
-                    let sl = b.locals.len() as u32 + self.slot_ty.len() as u32;
+                    let sl = b.locals_len() as u32 + self.slot_ty.len() as u32;
                     self.slot_ty.push(fy.as_data.elem);
                     self.tracked.push(true);
                     self.is_mem.push(true);
@@ -6793,7 +6811,7 @@ extend<const B: usize> Prover<B> {
                 b,
                 &path.state,
                 &path.pc,
-                b.locals.at(l as usize).ty,
+                b.local(l).ty,
                 v,
                 INV_SUB_RET_LOCAL << INV_SUB_SHIFT | l as u64 << 32 | sp.start as u64,
                 sp,
@@ -6803,10 +6821,10 @@ extend<const B: usize> Prover<B> {
             facts.push(f);
         }
         for k in 0..self.slot_ty.len() {
-            if (b.locals.len() + k) as u32 == self.inv_end {
+            if (b.locals_len() + k) as u32 == self.inv_end {
                 continue;
             }
-            let v = path.state[b.locals.len() + k];
+            let v = path.state[b.locals_len() + k];
             let ty = self.slot_ty[k];
             let f = self.inv_need(
                 b,
@@ -6879,7 +6897,7 @@ extend<const B: usize> Prover<B> {
         while q < self.ent_ref.len() {
             let (l, src) = (self.ent_ref[q], self.ent_ref[q + 1]);
             q += 2;
-            let lt = *self.ast_of(b.module).type_at(b.locals.at(l as usize).ty);
+            let lt = *self.ast_of(b.module).type_at(b.local(l).ty);
             let v = self.deref(state, state[l as usize], b.module, lt.as_data.elem);
             if v == NONE {
                 continue;
@@ -7412,8 +7430,8 @@ extend<const B: usize> Prover<B> {
         if self.is_ghost(b.owner) {
             return false;
         }
-        for l in 0..b.locals.len() {
-            let lt = b.locals.at(l).ty;
+        for l in 0..b.locals_len() {
+            let lt = b.local(l as u32).ty;
             if lt == TYPE_NONE {
                 continue;
             }
@@ -7424,8 +7442,8 @@ extend<const B: usize> Prover<B> {
             }
         }
         // A `&mut` field to such a value (`field_slots`).
-        for j in 0..b.projections.len() {
-            let pj = b.projections.at(j);
+        for j in 0..b.projs_len() {
+            let pj = b.proj(j as u32);
             if pj.kind == ir::PJ_FIELD && pj.ty != TYPE_NONE {
                 let fy = *self.ast_of(b.module).type_at(pj.ty);
                 if fy.kind == TypeKind::TYPE_REFERENCE && fy.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 && self.inv_here(
@@ -7468,7 +7486,7 @@ extend<const B: usize> Prover<B> {
     // Whether a projection of place `p` from `from` on selects a union's member.
     const fn union_below(self: &Self, cb: &ir::CoreBody, p: &ir::Place, from: u32) bool {
         for j in from..p.proj_len {
-            let pj = cb.projections.at((p.proj_start + j) as usize);
+            let pj = cb.proj(p.proj_start + j);
             if pj.kind == ir::PJ_FIELD && pj.data == ir::PJ_UNION_FIELD {
                 return true;
             }
@@ -7504,6 +7522,12 @@ extend<const B: usize> Prover<B> {
         let y = *self.ast_of(m1).type_at(t1);
         let (view, et) = if y.kind == TypeKind::TYPE_SLICE {
             (true, y.as_data.elem)
+        } else if y.kind == TypeKind::TYPE_STRUCT {
+            let (dm, dn) = self.decl_of(m1, t1);
+            if dn == NODE_NONE || !(dm == self.strv.mid && dn == self.strv.node || dm == self.strl.mid && dn == self.strl.node) {
+                return;
+            }
+            (false, Ast::builtin(BuiltinType::BT_U8))
         } else if y.kind == TypeKind::TYPE_INSTANCE {
             let it = *self.ast_of(m1).instance(y.as_data.inst);
             let view = it.module == self.slice.mid && it.decl == self.slice.node || it.module == self.smut.mid && it.decl == self.smut.node;
@@ -7996,7 +8020,12 @@ extend<const B: usize> Prover<B> {
 
     fn spend(self: &mut Self) bool {
         self.steps += 1;
-        return !(self.sv.polling && self.sv.tick(1)) && self.steps + self.sv.steps <= self.budget && self.steps <= self.walk_cap;
+        return !(self.sv.polling && self.sv.tick(1)) && self.steps + self.sv.steps <= self.budget && (self.merging || self.steps <= self.walk_cap);
+    }
+
+    fn spend_walk(self: &mut Self) bool {
+        self.walk_steps += 1;
+        return self.spend() && self.walk_steps <= self.walk_cap;
     }
 
     // ---- reports ----------------------------------------------------------------------------------
@@ -8043,10 +8072,10 @@ extend<const B: usize> Prover<B> {
         if !self.ev.collect(&self.tm, &roots) {
             return false;
         }
-        let n = self.ev.leaves.len();
+        let n = self.ev.nleaves();
         let mut domain: u64 = 1;
         for j in 0..n {
-            let span = self.ev.hi[j] - self.ev.lo[j];
+            let span = self.ev.hi_at(j) - self.ev.lo_at(j);
             if span.is_negative() || wide::<B>(ENUM_MAX as i64) <= span {
                 domain = ENUM_MAX + 1;
                 break;
@@ -8083,11 +8112,12 @@ extend<const B: usize> Prover<B> {
         let mut combos: u64 = 1;
         for j in 0..n {
             starts.push(cands.len() as u32);
-            let lo = self.ev.lo[j];
-            let hi = self.ev.hi[j];
+            let lo = self.ev.lo_at(j);
+            let hi = self.ev.hi_at(j);
             let mut mv = lo;
+            let lf = self.ev.leaf_at(j);
             for q in 0..self.sv.model.len() {
-                if self.sv.model[q] == self.ev.leaves[j] {
+                if self.sv.model[q] == lf {
                     mv = self.sv.mval[q];
                 }
             }
@@ -8138,8 +8168,8 @@ extend<const B: usize> Prover<B> {
         let b = unsafe &*self.b;
         let mut named = Vector::<u64>::new(); // local << 32 | leaf
         let mut other: u32 = 0;
-        for j in 0..self.ev.leaves.len() {
-            let t = self.ev.leaves[j];
+        for j in 0..self.ev.nleaves() {
+            let t = self.ev.leaf_at(j);
             switch self.vname.get(&t) {
                 Some(l) => named.push((*l) as u64 << 32 | t as u64),
                 None => {
@@ -8166,11 +8196,11 @@ extend<const B: usize> Prover<B> {
             if j != 0 {
                 out.push_str(", ");
             }
-            out.push_str(self.text(self.m, b.locals.at(l as usize).name()));
+            out.push_str(self.text(self.m, b.local(l).name()));
             out.push_str(" = ");
-            let v = self.ev.val[t as usize];
-            let fw = self.float_w(self.m, b.locals.at(l as usize).ty);
-            let (sw, sfd) = self.soft_fmt(self.m, b.locals.at(l as usize).ty);
+            let v = self.ev.val_at(t);
+            let fw = self.float_w(self.m, b.local(l).ty);
+            let (sw, sfd) = self.soft_fmt(self.m, b.local(l).ty);
             if fw != 0 {
                 let bits = v.limb(0);
                 if fw == 32 {
@@ -10098,7 +10128,7 @@ extend<const B: usize> Prover<B> {
         // (`owns(p, n, 8)` beside `owns(p, m * 72, 8)`): the equality of the two, proved once, for every
         // part (each would prove it again).
         let g0 = self.tm.at(goal).op;
-        if (g0 == T_OR || g0 == T_AND) && !self.in_cong && self.steps + self.sv.steps <= self.budget {
+        if !self.facts_only && (g0 == T_OR || g0 == T_AND) && !self.in_cong && self.sv.steps < self.sv.limit && self.steps + self.sv.steps <= self.budget {
             self.in_cong = true;
             let eqs = self.stated_congruence(pc0, goal);
             self.in_cong = false;
@@ -10114,7 +10144,9 @@ extend<const B: usize> Prover<B> {
         }
         // A goal that reads an element of a side of an equality of sequences: that equality's elements
         // first (`seq_stage`), before the stages that only add cases to it.
-        let seq_first = self.seqeqs.len() != 0 && self.steps + self.sv.steps <= self.budget && self.reads_seq_side(goal);
+        let seq_first = self.seqeqs.len() != 0 && self.sv.steps < self.sv.limit && self.steps + self.sv.steps <= self.budget && self.reads_seq_side(
+            goal,
+        );
         if seq_first {
             if self.seq_stage(pc0, goal) {
                 return true;
@@ -10126,29 +10158,34 @@ extend<const B: usize> Prover<B> {
         if self.holds_in(pc0, goal) {
             return true;
         }
+        if self.sv.steps >= self.sv.limit {
+            return false;
+        }
         // A pointer at an address equal to the address of `q` is `q` (`ptr_addr`), for the pointers at
         // computed addresses and the addresses the goal names.
-        let inj = self.ptr_pairs(pc0, goal);
-        if inj.len() != 0 {
-            let mut pc2 = pc0.clone();
-            for j in 0..inj.len() / 2 {
-                if self.steps + self.sv.steps > self.budget {
-                    break;
+        if !self.facts_only {
+            let inj = self.ptr_pairs(pc0, goal);
+            if inj.len() != 0 {
+                let mut pc2 = pc0.clone();
+                for j in 0..inj.len() / 2 {
+                    if self.sv.steps >= self.sv.limit || self.steps + self.sv.steps > self.budget {
+                        break;
+                    }
+                    if self.holds_in(pc0, inj[2 * j]) {
+                        pc2.push(inj[2 * j + 1]);
+                    }
                 }
-                if self.holds_in(pc0, inj[2 * j]) {
-                    pc2.push(inj[2 * j + 1]);
+                if pc2.len() != pc0.len() && self.holds_in(&pc2, goal) {
+                    return true;
                 }
-            }
-            if pc2.len() != pc0.len() && self.holds_in(&pc2, goal) {
-                return true;
             }
         }
         // Element reads of sequences the checks equated with terms of sequence functions: the reads of
         // those terms, with their facts (`seq_at`), which congruence gives the first reads.
-        if self.sv.want.len() != 0 && self.steps + self.sv.steps <= self.budget {
+        if self.sv.want.len() != 0 && self.sv.steps < self.sv.limit && self.steps + self.sv.steps <= self.budget {
             let mut pc1 = pc0.clone();
             for _r in 0..WANT_ROUNDS {
-                if self.sv.want.len() == 0 || self.steps + self.sv.steps > self.budget {
+                if self.sv.want.len() == 0 || self.sv.steps >= self.sv.limit || self.steps + self.sv.steps > self.budget {
                     break;
                 }
                 let w = replace(&mut self.sv.want, Vector::<u64>::new());
@@ -10166,7 +10203,9 @@ extend<const B: usize> Prover<B> {
         }
         // A block a removal took was held before it: the facts of the versions before, where two blocks
         // the body held apart are distinct.
-        if self.ov_had.len() != 0 && self.steps + self.sv.steps <= self.budget && self.names_held(goal) {
+        if !self.facts_only && self.ov_had.len() != 0 && self.sv.steps < self.sv.limit && self.steps + self.sv.steps <= self.budget && self.names_held(
+            goal,
+        ) {
             let mut pc1 = pc0.clone();
             pc1.extend_copy(&self.ov_had);
             self.parts = 0;
@@ -10177,7 +10216,7 @@ extend<const B: usize> Prover<B> {
         // Two applications of one opaque predicate whose operands the path proves equal are equal: the
         // solver merges them where its arithmetic implies the operands equal, not where the bits do
         // (`A::owns(p, (n | LB) << 1 >> 1, 1)` beside `A::owns(p, n, 1)`, `n < LB`).
-        if self.steps + self.sv.steps <= self.budget && !self.in_cong {
+        if !self.facts_only && self.sv.steps < self.sv.limit && self.steps + self.sv.steps <= self.budget && !self.in_cong {
             self.in_cong = true;
             let eqs = self.call_congruence(pc0, goal);
             self.in_cong = false;
@@ -10191,15 +10230,14 @@ extend<const B: usize> Prover<B> {
             }
         }
         // A goal over sequences the stages did not prove (`seq_stage`), where it was not tried first.
-        if !seq_first && self.seqeqs.len() != 0 && self.steps + self.sv.steps <= self.budget && self.names_seq(goal) && self.seq_stage(
-            pc0,
+        if !seq_first && self.seqeqs.len() != 0 && self.sv.steps < self.sv.limit && self.steps + self.sv.steps <= self.budget && self.names_seq(
             goal,
-        ) {
+        ) && self.seq_stage(pc0, goal) {
             return true;
         }
         // Unconditional conjuncts of large multi-path boolean definitions (`qvalue_big`, e.g. a struct
         // invariant with >8 paths) stated in `pc0`: surface them for quantifier instantiation as a last resort.
-        if !self.inv_goal && self.inv_split == 0 && !self.in_cong && !self.qvalue_big.is_empty() && self.steps + self.sv.steps <= self.budget {
+        if !self.facts_only && !self.inv_goal && self.inv_split == 0 && !self.in_cong && !self.qvalue_big.is_empty() && self.sv.steps < self.sv.limit && self.steps + self.sv.steps <= self.budget {
             self.pc_conjuncts(pc0, &mut all_parts, &mut have_parts);
             let mut extra = Vector::<u32>::new();
             for q in 0..all_parts.len() {
@@ -10609,6 +10647,9 @@ extend<const B: usize> Prover<B> {
         ) {
             return true;
         }
+        if self.sv.steps >= self.sv.limit {
+            return false;
+        }
         // A conjunction holds where each part does: each is proved alone, with the facts it names. Of
         // `equiv(a, b) && equiv(b, a)` one part: each `Eq` conformance proves `equiv_sym`.
         let g = self.tm.at(goal);
@@ -10876,7 +10917,7 @@ extend<const B: usize> Prover<B> {
         } else {
             pc0
         };
-        if self.qclo.len() != 0 {
+        if !self.facts_only && self.qclo.len() != 0 {
             // The quantifiers the formulas name: their instances at the witnesses, then at the terms.
             // The facts that share no unknown with the goal only add case splits: first without them.
             // Each set without bits first: the bits of the definitions' operations rarely decide an
@@ -11613,7 +11654,7 @@ extend<const B: usize> Prover<B> {
     // at most QUANT_TERMS each. Rounds for the quantifiers the instances name, at most QUANT_ROUNDS.
     // Whether any instance was added.
     fn instantiate(self: &mut Self, goal: u32, hyps: &mut Vector<u32>, mode: u8) bool {
-        if self.no_inst {
+        if self.no_inst || self.facts_only {
             return false;
         }
         let wide = mode != QI_TRIG;
@@ -12479,7 +12520,7 @@ extend<const B: usize> Prover<B> {
         let qs = cb.quants[qi as usize];
         let lo = self.operand(cb, cm, state, qs.lo, all);
         let hi = self.operand(cb, cm, state, qs.hi, all);
-        let (w, sg) = self.ty_of(cm, cb.locals.at(qs.var as usize).ty);
+        let (w, sg) = self.ty_of(cm, cb.local(qs.var).ty);
         let q = self.tm.var(W_BOOL, false);
         if !self.tm.is_int(lo) || !self.tm.is_int(hi) {
             return q;
@@ -13459,7 +13500,7 @@ extend<const B: usize> Prover<B> {
             }
         }
         if state[l as usize] == NONE {
-            let ld = cb.locals.at(l as usize);
+            let ld = cb.local(l);
             let d = ld.item;
             let v = if d.node != NODE_NONE && (d.node & NODE_BODY) == 0 && self.ast_of(d.module).at_const(d.node).kind == NodeKind::NODE_GENERIC_PARAM {
                 let c = self.const_arg(d, cm, ld.ty);
@@ -13502,7 +13543,7 @@ extend<const B: usize> Prover<B> {
     // Whether local `l` of body `cb` names a `const` item, a value nothing writes: not a `static mut`, which
     // any code may write between two reads.
     fn const_local(self: &Self, cb: &ir::CoreBody, l: u32) bool {
-        let ld = cb.locals.at(l as usize);
+        let ld = cb.local(l);
         let d = ld.item;
         if ld.storage != ir::LS_STATIC_REF || d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(
             d.module as usize,
@@ -13516,7 +13557,7 @@ extend<const B: usize> Prover<B> {
     // The value place `pl` of body `cb` holds. `all`: every whole local is modeled (a callee frame).
     // The state's last entry is the memory epoch.
     fn read_place(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, pl: u32, all: bool) u32 {
-        let p = *cb.places.at(pl as usize);
+        let p = cb.place(pl);
         if !all && !self.tracked[p.base as usize] && !self.const_local(cb, p.base) && !self.generic_local(cb, p.base) && self.static_here(
             cb,
             p.base,
@@ -13526,9 +13567,9 @@ extend<const B: usize> Prover<B> {
         let v = self.read_prefix(cb, cm, state, &p, p.proj_len, all);
         // The pointer of an `@owned` field of a local struct (`let t = new_slots(..); self.keys = t.keys;`):
         // its block, while the local keeps it (`own_src_block`).
-        if p.proj_len == 1 && p.base as usize < cb.locals.len() {
-            let pj = *cb.projections.at(p.proj_start as usize);
-            let bty = cb.locals.at(p.base as usize).ty;
+        if p.proj_len == 1 && p.base as usize < cb.locals_len() {
+            let pj = cb.proj(p.proj_start);
+            let bty = cb.local(p.base).ty;
             if pj.kind == ir::PJ_FIELD && self.owned_field(cm, bty, &pj) {
                 let ok = self.own_key(cm, bty, &pj);
                 let blk = self.sel(self.local_val(cb, cm, state, p.base), ok, W_OTHER, false);
@@ -13558,7 +13599,7 @@ extend<const B: usize> Prover<B> {
     // Whether local `l` names a const generic parameter: one term per body (`param_var`), or the
     // constant `subst` binds it to (`const_arg`).
     fn generic_local(self: &Self, cb: &ir::CoreBody, l: u32) bool {
-        let d = cb.locals.at(l as usize).item;
+        let d = cb.local(l).item;
         return d.node != NODE_NONE && (d.node & NODE_BODY) == 0 && self.pkg().modules.at(d.module as usize).has_ast && self.ast_of(
             d.module,
         ).at_const(d.node).kind == NodeKind::NODE_GENERIC_PARAM;
@@ -13575,7 +13616,7 @@ extend<const B: usize> Prover<B> {
         all: bool,
     ) u32 {
         let mut v = self.local_val(cb, cm, state, p.base);
-        let mut ty = cb.locals.at(p.base as usize).ty;
+        let mut ty = cb.local(p.base).ty;
         let mut in_union = false;
         // The slice (RK_SLICE, `[]mut`: RK_SLICE_MUT) or `str` (RK_STR) whose `ptr` member the walk just
         // read, and its value.
@@ -13583,7 +13624,7 @@ extend<const B: usize> Prover<B> {
         let mut rsx = NONE;
         let mut rty = TYPE_NONE;
         for j in p.proj_start..p.proj_start + n {
-            let pj = *cb.projections.at(j as usize);
+            let pj = cb.proj(j);
             let rk0 = replace(&mut rk, RK_NONE);
             // A member of a call's result (`Some(b)` of `v.pop()`) left a body with it: in the struct's own
             // file too, it satisfies its invariant, as the result itself does (`inv_called`).
@@ -13997,9 +14038,9 @@ extend<const B: usize> Prover<B> {
     // `arr_len_term` of the type of place `pl` of body `cb`: a member of an instance (`self.words` of a
     // `BitSet<N>`) reads its declaration's parameters as the instance's arguments.
     fn arr_len_place(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, pl: u32) u32 {
-        let p = *cb.places.at(pl as usize);
+        let p = cb.place(pl);
         let mut binds = Vector::<u64>::new();
-        if p.proj_len != 0 && cb.projections.at((p.proj_start + p.proj_len - 1) as usize).kind == ir::PJ_FIELD {
+        if p.proj_len != 0 && cb.proj(p.proj_start + p.proj_len - 1).kind == ir::PJ_FIELD {
             let bty = self.proj_base_ty(cb, &p, p.proj_len - 1);
             let (bm, bt) = self.resolve(cm, bty);
             let y = *self.ast_of(bm).type_at(bt);
@@ -14431,7 +14472,7 @@ extend<const B: usize> Prover<B> {
         p: &ir::Place,
         frame: bool,
     ) u32 {
-        let deref0 = p.proj_len != 0 && cb.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF;
+        let deref0 = p.proj_len != 0 && cb.proj(p.proj_start).kind == ir::PJ_DEREF;
         if if frame {
             !deref0
         } else {
@@ -14440,7 +14481,7 @@ extend<const B: usize> Prover<B> {
             return NONE;
         }
         let mut tg = p.base;
-        let mut tgty = cb.locals.at(p.base as usize).ty;
+        let mut tgty = cb.local(p.base).ty;
         let mut from: u32 = 0;
         let mut inner = NONE;
         if deref0 {
@@ -14482,7 +14523,7 @@ extend<const B: usize> Prover<B> {
             }
         }
         for j in from..p.proj_len {
-            let pj = *cb.projections.at((p.proj_start + j) as usize);
+            let pj = cb.proj(p.proj_start + j);
             if pj.kind == ir::PJ_DOWNCAST {
                 self.pref_key.truncate_copy(start as usize);
                 self.pref_ty.truncate(start as usize);
@@ -14546,10 +14587,10 @@ extend<const B: usize> Prover<B> {
 
     // The type of local or slot `l` of body `cb`.
     const fn target_ty(self: &Self, cb: &ir::CoreBody, l: u32) TypeId {
-        return if l as usize >= cb.locals.len() {
-            self.slot_ty[l as usize - cb.locals.len()]
+        return if l as usize >= cb.locals_len() {
+            self.slot_ty[l as usize - cb.locals_len()]
         } else {
-            cb.locals.at(l as usize).ty
+            cb.local(l).ty
         };
     }
 
@@ -14733,7 +14774,7 @@ extend<const B: usize> Prover<B> {
         }
         let obj = bx.a;
         for l in cb.returns..cb.returns + cb.args {
-            let lt = cb.locals.at(l as usize).ty;
+            let lt = cb.local(l).ty;
             let ly = *self.ast_of(cm).type_at(lt);
             if ly.kind == TypeKind::TYPE_REFERENCE && ly.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 && l as usize < state.len() {
                 let sv = state[l as usize];
@@ -14768,7 +14809,7 @@ extend<const B: usize> Prover<B> {
             let bp = self.b;
             if bp != null && l < ms.len() && ms[l] != NONE {
                 let bm = (unsafe &*bp).module;
-                let lt = (unsafe &*bp).locals.at(l).ty;
+                let lt = (unsafe &*bp).local(l as u32).ty;
                 let ly = *self.ast_of(bm).type_at(lt);
                 if ly.kind == TypeKind::TYPE_REFERENCE {
                     let mut st = ms.clone();
@@ -15029,9 +15070,9 @@ extend<const B: usize> Prover<B> {
     ) u32 {
         steps.clear_copy();
         let base = p.base as usize;
-        if cb.locals.at(base).storage == ir::LS_STATIC_REF {
+        if cb.local(base as u32).storage == ir::LS_STATIC_REF {
             for q in 0..p.proj_len {
-                let pj = *cb.projections.at((p.proj_start + q) as usize);
+                let pj = cb.proj(p.proj_start + q);
                 if pj.kind == ir::PJ_DEREF {
                     return PD_UNKNOWN;
                 }
@@ -15047,7 +15088,7 @@ extend<const B: usize> Prover<B> {
         }
         let mut par = PD_LOCAL;
         let mut j: u32 = 0;
-        if p.proj_len != 0 && cb.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF {
+        if p.proj_len != 0 && cb.proj(p.proj_start).kind == ir::PJ_DEREF {
             par = pdp[base];
             if par == PD_UNKNOWN {
                 return PD_UNKNOWN;
@@ -15056,7 +15097,7 @@ extend<const B: usize> Prover<B> {
             j = 1;
         }
         for q in j..p.proj_len {
-            let pj = *cb.projections.at((p.proj_start + q) as usize);
+            let pj = cb.proj(p.proj_start + q);
             if pj.kind == ir::PJ_DEREF {
                 if par == PD_LOCAL || par == PD_STATIC {
                     return PD_UNKNOWN;
@@ -15091,7 +15132,7 @@ extend<const B: usize> Prover<B> {
                     return PD_UNKNOWN;
                 }
                 for q2 in q + 1..p.proj_len {
-                    if cb.projections.at((p.proj_start + q2) as usize).kind == ir::PJ_DEREF {
+                    if cb.proj(p.proj_start + q2).kind == ir::PJ_DEREF {
                         return PD_UNKNOWN;
                     }
                 }
@@ -15118,16 +15159,16 @@ extend<const B: usize> Prover<B> {
         steps: &mut Vector<u32>,
     ) u32 {
         steps.clear_copy();
-        let op = *cb.operands.at(o as usize);
+        let op = cb.operand(o);
         if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
             return PD_UNKNOWN;
         }
-        let p = *cb.places.at(op.data as usize);
+        let p = cb.place(op.data);
         // A place of no pointer type passed for a reference (an implicit borrow): the place itself.
         let pty = if p.proj_len == 0 {
-            cb.locals.at(p.base as usize).ty
+            cb.local(p.base).ty
         } else {
-            cb.projections.at((p.proj_start + p.proj_len - 1) as usize).ty
+            cb.proj(p.proj_start + p.proj_len - 1).ty
         };
         let pk = self.ast_of(cb.module).type_at(pty).kind;
         if pty != TYPE_NONE && pk != TypeKind::TYPE_REFERENCE && pk != TypeKind::TYPE_POINTER {
@@ -15152,23 +15193,23 @@ extend<const B: usize> Prover<B> {
     // a call's result.
     // Number of whole-local assignments and call destinations for each local in `cb`.
     fn local_def_counts(cb: &ir::CoreBody) Vector<u32> {
-        let n = cb.locals.len();
+        let n = cb.locals_len();
         let mut defs = Vector::<u32>::with_capacity(n);
         defs.resize_default(n);
-        for bi in 0..cb.blocks.len() {
-            let bk = *cb.blocks.at(bi);
+        for bi in 0..cb.blocks_len() {
+            let bk = cb.block(bi as u32);
             for si in bk.stmt_start..bk.stmt_start + bk.stmt_len {
-                let st = *cb.statements.at(si as usize);
-                if st.kind == ir::ST_ASSIGN && cb.places.at(st.place as usize).proj_len == 0 {
-                    let l = cb.places.at(st.place as usize).base as usize;
+                let st = cb.stmt(si);
+                if st.kind == ir::ST_ASSIGN && cb.place(st.place).proj_len == 0 {
+                    let l = cb.place(st.place).base as usize;
                     defs.set(l, defs[l] + 1);
                 }
             }
             if bk.term.kind == ir::TM_CALL {
                 for j in bk.term.dests_start..bk.term.dests_start + bk.term.dests_len {
-                    let dp = cb.dest_pool[j as usize];
-                    if dp != ir::IR_NONE && cb.places.at(dp as usize).proj_len == 0 {
-                        let l = cb.places.at(dp as usize).base as usize;
+                    let dp = cb.dest_arg(j as usize);
+                    if dp != ir::IR_NONE && cb.place(dp).proj_len == 0 {
+                        let l = cb.place(dp).base as usize;
                         defs.set(l, defs[l] + 1);
                     }
                 }
@@ -15178,13 +15219,13 @@ extend<const B: usize> Prover<B> {
     }
 
     fn foot_body(self: &mut Self, cb: &ir::CoreBody) (u64, u32) {
-        let n = cb.locals.len();
+        let n = cb.locals_len();
         let a = self.ast_of(cb.module);
         let mut pdp = Vector::<u32>::with_capacity(n);
         let mut pds = Vector::<Vector<u32>>::with_capacity(n);
         for l in 0..n {
             let par = l >= cb.returns as usize && l < (cb.returns + cb.args) as usize;
-            let k = a.type_at(cb.locals.at(l).ty).kind;
+            let k = a.type_at(cb.local(l as u32).ty).kind;
             let ptr = k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_POINTER;
             pdp.push(pick(par && ptr, (l as u32).wrapping_sub(cb.returns), pick(par, PD_LOCAL, PD_UNKNOWN)));
             pds.push(Vector::<u32>::new());
@@ -15201,20 +15242,21 @@ extend<const B: usize> Prover<B> {
         }
         // Two rounds: a definition may come after a use in the block order.
         for _round in 0..2 {
-            for bi in 0..cb.blocks.len() {
-                let bk = *cb.blocks.at(bi);
+            for bi in 0..cb.blocks_len() {
+                let bk = cb.block(bi as u32);
                 for si in bk.stmt_start..bk.stmt_start + bk.stmt_len {
-                    let st = *cb.statements.at(si as usize);
+                    let st = cb.stmt(si);
                     if st.kind != ir::ST_ASSIGN {
                         continue;
                     }
-                    let pl = *cb.places.at(st.place as usize);
+                    let pl = cb.place(st.place);
                     if pl.proj_len != 0 || defs[pl.base as usize] != 1 || pl.base as usize >= first && pl.base as usize < past {
                         continue;
                     }
-                    let rv = *cb.rvalues.at(st.rvalue as usize);
+                    let rv = cb.rvalue(st.rvalue);
                     let par = if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
-                        self.fp_place(cb, cb.places.at(rv.a as usize), &pdp, &pds, &mut steps)
+                        let rpl = cb.place(rv.a);
+                        self.fp_place(cb, &rpl, &pdp, &pds, &mut steps)
                     } else if rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Plus as u8 || rv.c == tt::TokenType::Minus as u8) {
                         // A pointer into an array (`FP_ELEMS`) moved by elements: an element of that
                         // array, as an index through it is.
@@ -15242,11 +15284,11 @@ extend<const B: usize> Prover<B> {
                 if t.kind != ir::TM_CALL || t.dests_len != 1 || t.callee.node == NODE_NONE {
                     continue;
                 }
-                let dp = cb.dest_pool[t.dests_start as usize];
-                if dp == ir::IR_NONE || cb.places.at(dp as usize).proj_len != 0 || defs[cb.places.at(dp as usize).base as usize] != 1 {
+                let dp = cb.dest_arg(t.dests_start as usize);
+                if dp == ir::IR_NONE || cb.place(dp).proj_len != 0 || defs[cb.place(dp).base as usize] != 1 {
                     continue;
                 }
-                let l = cb.places.at(dp as usize).base as usize;
+                let l = cb.place(dp).base as usize;
                 if l >= first && l < past {
                     continue;
                 }
@@ -15258,7 +15300,7 @@ extend<const B: usize> Prover<B> {
                 }
                 let par = self.fp_operand(
                     cb,
-                    cb.oper_pool[(t.args_start + self.fp_par[rr as usize]) as usize],
+                    cb.oper_arg((t.args_start + self.fp_par[rr as usize]) as usize),
                     &pdp,
                     &pds,
                     &mut steps,
@@ -15277,18 +15319,18 @@ extend<const B: usize> Prover<B> {
         let mut rpar = Vector::<u32>::new();
         let mut rst = Vector::<Vector<u32>>::new();
         let mut stat = false;
-        for bi in 0..cb.blocks.len() {
-            let bk = *cb.blocks.at(bi);
+        for bi in 0..cb.blocks_len() {
+            let bk = cb.block(bi as u32);
             for si in bk.stmt_start..bk.stmt_start + bk.stmt_len {
-                let st = *cb.statements.at(si as usize);
+                let st = cb.stmt(si);
                 if st.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = *cb.rvalues.at(st.rvalue as usize);
+                let rv = cb.rvalue(st.rvalue);
                 if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE) {
                     return FP_ALL, NONE;
                 }
-                let pl = *cb.places.at(st.place as usize);
+                let pl = cb.place(st.place);
                 let par = self.fp_place(cb, &pl, &pdp, &pds, &mut steps);
                 if par == PD_UNKNOWN {
                     return FP_ALL, NONE;
@@ -15308,7 +15350,7 @@ extend<const B: usize> Prover<B> {
                 }
                 if !self.is_ghost(c) && !self.panics(c) {
                     if t.intr == ir::CI_MEMCPY || t.intr == ir::CI_MEMMOVE || t.intr == ir::CI_MEMSET {
-                        let par = self.fp_operand(cb, cb.oper_pool[t.args_start as usize], &pdp, &pds, &mut steps);
+                        let par = self.fp_operand(cb, cb.oper_arg(t.args_start as usize), &pdp, &pds, &mut steps);
                         if par == PD_UNKNOWN {
                             return FP_ALL, NONE;
                         }
@@ -15335,7 +15377,7 @@ extend<const B: usize> Prover<B> {
                         for q in 0..n {
                             let par = self.fp_operand(
                                 cb,
-                                cb.oper_pool[(t.args_start + q) as usize],
+                                cb.oper_arg((t.args_start + q) as usize),
                                 &pdp,
                                 &pds,
                                 &mut steps,
@@ -15365,7 +15407,7 @@ extend<const B: usize> Prover<B> {
                             }
                             let par = self.fp_operand(
                                 cb,
-                                cb.oper_pool[(t.args_start + q) as usize],
+                                cb.oper_arg((t.args_start + q) as usize),
                                 &pdp,
                                 &pds,
                                 &mut steps,
@@ -15392,11 +15434,12 @@ extend<const B: usize> Prover<B> {
                     }
                 }
                 for j in t.dests_start..t.dests_start + t.dests_len {
-                    let dp = cb.dest_pool[j as usize];
+                    let dp = cb.dest_arg(j as usize);
                     if dp == ir::IR_NONE {
                         continue;
                     }
-                    let par = self.fp_place(cb, cb.places.at(dp as usize), &pdp, &pds, &mut steps);
+                    let dpl = cb.place(dp);
+                    let par = self.fp_place(cb, &dpl, &pdp, &pds, &mut steps);
                     if par == PD_UNKNOWN {
                         return FP_ALL, NONE;
                     }
@@ -15408,7 +15451,7 @@ extend<const B: usize> Prover<B> {
                     }
                 }
             } else if t.kind == ir::TM_DROP {
-                let pl = *cb.places.at(t.a as usize);
+                let pl = cb.place(t.a);
                 let f = self.drop_foot(cb.module, pl.ty);
                 if f == FP_ALL {
                     return FP_ALL, NONE;
@@ -15460,7 +15503,7 @@ extend<const B: usize> Prover<B> {
 
     // Whether cast `rv` of body `cb` turns a pointer into one of another pointee layout (`layout_key`).
     fn casts_view(self: &mut Self, cb: &ir::CoreBody, rv: &ir::Rvalue) bool {
-        let ot = cb.operands.at(rv.a as usize).ty;
+        let ot = cb.operand(rv.a).ty;
         if ot == TYPE_NONE || rv.target == TYPE_NONE {
             return true;
         }
@@ -15901,16 +15944,16 @@ extend<const B: usize> Prover<B> {
         let mut args = Vector::<u32>::with_capacity(t.args_len as usize);
         let mut tys = Vector::<u64>::with_capacity(t.args_len as usize);
         for q in 0..t.args_len {
-            let oid = b.oper_pool[(t.args_start + q) as usize];
-            let op = *b.operands.at(oid as usize);
+            let oid = b.oper_arg((t.args_start + q) as usize);
+            let op = b.operand(oid);
             let copy = op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE;
             let (rm, rt) = self.resolve(b.module, op.ty);
             let y = *self.ast_of(rm).type_at(rt);
             let ptr = op.ty != TYPE_NONE && (y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER);
             if copy && ptr {
                 // A pointer a place holds (`ps[g]`, `n.parent`): its value before the call.
-                let v = if b.places.at(op.data as usize).proj_len == 0 {
-                    self.local_val(b, b.module, state, b.places.at(op.data as usize).base)
+                let v = if b.place(op.data).proj_len == 0 {
+                    self.local_val(b, b.module, state, b.place(op.data).base)
                 } else {
                     self.operand(b, b.module, state, oid, false)
                 };
@@ -15918,7 +15961,7 @@ extend<const B: usize> Prover<B> {
                 tys.push(rm as u64 << 32 | y.as_data.elem as u64);
             } else if copy && op.ty != TYPE_NONE && self.autoref(b, b.module, t, q) {
                 // An automatic borrow of a place (`a.bump()`): the place's reference, as a drop's.
-                let pl = *b.places.at(op.data as usize);
+                let pl = b.place(op.data);
                 let r = if pl.proj_len == 0 {
                     self.tm.make(Term::<B> { k: Num::<B>::zero(), a: pl.base, b: 0, op: T_MREF, w: W_OTHER, sg: false })
                 } else {
@@ -16078,7 +16121,7 @@ extend<const B: usize> Prover<B> {
         if cb.args == 0 {
             return false;
         }
-        let pt = cb.locals.at(cb.returns as usize).ty;
+        let pt = cb.local(cb.returns).ty;
         let y = *self.ast_of(cb.module).type_at(pt);
         let st = if y.kind == TypeKind::TYPE_REFERENCE {
             y.as_data.elem
@@ -16433,6 +16476,30 @@ extend<const B: usize> Prover<B> {
             let key = self.tm.int(wide::<B>(j), 64, false);
             let (ew, esg) = self.ty_of(am, at);
             let e = self.tm.sel(now, key, ew, esg);
+            // A container member's own length field is never inside an UnsafeCell (even when its
+            // element type contains one, e.g. `Package.modules: Vector<Module>` where `Module`
+            // holds `UnsafeCell<Ast>`): anchor `len(now.f) == len(fixed.f)`.
+            if at != TYPE_NONE {
+                let (cm, cd) = self.decl_of(am, at);
+                if cd != NODE_NONE {
+                    let is_v = cm == self.vecl.mid && cd == self.vecl.node || cm == self.strl.mid && cd == self.strl.node || cm == self.strv.mid && cd == self.strv.node;
+                    let is_s = cm == self.slice.mid && cd == self.slice.node || cm == self.smut.mid && cd == self.smut.node;
+                    if is_v {
+                        let fe = self.tm.sel(fixed, key, ew, esg);
+                        let nl = self.seq_len(self.view_v(e));
+                        let fl = self.seq_len(self.view_v(fe));
+                        self.anchor(nl, self.tm.cmp(T_EQ, nl, fl));
+                        let vl = self.vlen(e, self.pw, false);
+                        let vfl = self.vlen(fe, self.pw, false);
+                        self.anchor(vl, self.tm.cmp(T_EQ, vl, vfl));
+                    } else if is_s {
+                        let fe = self.tm.sel(fixed, key, ew, esg);
+                        let nl = self.sq1(SQ_SLEN, e, self.pw, false);
+                        let fl = self.sq1(SQ_SLEN, fe, self.pw, false);
+                        self.anchor(nl, self.tm.cmp(T_EQ, nl, fl));
+                    }
+                }
+            }
             out = self.tm.upd(out, key, e);
         }
         return out;
@@ -16486,7 +16553,7 @@ extend<const B: usize> Prover<B> {
     ) {
         for j in 0..self.esc.len() {
             let l = self.esc[j];
-            if self.spare_frame && l as usize < cb.locals.len() || self.ev_spares(l) {
+            if self.spare_frame && l as usize < cb.locals_len() || self.ev_spares(l) {
                 continue;
             }
             // A vector lent only as `[]mut` views keeps their length, and its elements are theirs in the
@@ -16520,10 +16587,10 @@ extend<const B: usize> Prover<B> {
     // the vector's own module its fields stay, its block's elements are unknown (`own_forget`), and its
     // view (`vec_fields`) is the view's in epoch `ep`.
     fn relink(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, l: u32, xs: u32, ep: u32) {
-        let ty = if l as usize < cb.locals.len() {
-            cb.locals.at(l as usize).ty
+        let ty = if l as usize < cb.locals_len() {
+            cb.local(l).ty
         } else {
-            self.slot_ty[l as usize - cb.locals.len()]
+            self.slot_ty[l as usize - cb.locals_len()]
         };
         let (dm, dd) = self.decl_of(cm, ty);
         if self.m != self.vecl.mid || state[l as usize] == NONE || dd == NODE_NONE || dm != self.vecl.mid || dd != self.vecl.node || !self.vec_inv() {
@@ -16563,7 +16630,7 @@ extend<const B: usize> Prover<B> {
         if locals {
             for j in 0..self.aesc.len() {
                 let r = self.aesc[j];
-                if self.spare_frame && self.ref_target(r) as usize < cb.locals.len() {
+                if self.spare_frame && self.ref_target(r) as usize < cb.locals_len() {
                     continue;
                 }
                 if !self.esc.contains(&self.ref_target(r)) {
@@ -16579,11 +16646,11 @@ extend<const B: usize> Prover<B> {
         // The blocks of `@owned` fields are memory: a copy of the field may reach them (`own_exp`). An
         // allocator's call writes none it does not move (`realloc`: `own_after`).
         for l in 0..n {
-            if state[l] != NONE && !self.keep_own && l < self.own_exp.len() && self.own_exp[l] {
-                let ty = if l < cb.locals.len() {
-                    cb.locals.at(l).ty
+            if state[l] != NONE && !self.keep_own && cb as *const ir::CoreBody == self.b && l < self.own_exp.len() && self.own_exp[l] {
+                let ty = if l < cb.locals_len() {
+                    cb.local(l as u32).ty
                 } else {
-                    self.slot_ty[l - cb.locals.len()]
+                    self.slot_ty[l - cb.locals_len()]
                 };
                 let nv = self.own_forget(cm, ty, state[l], 0, false);
                 state.set(l, nv);
@@ -16602,8 +16669,20 @@ extend<const B: usize> Prover<B> {
         self.escape_as(l, NONE);
     }
 
+    // Whether any kept body call `t` may run can capture a pointer reached from argument `j` past
+    // the call (e.g. an `unsafe` cast to a raw pointer stored in a global or another parameter).
+    fn callee_may_keep(self: &Self, t: &ir::Terminator, j: u32) bool {
+        if !self.facts_only || self.sh == null {
+            return false;
+        }
+        if t.callee.node != NODE_NONE && (t.callee.node & NODE_BODY) == 0 {
+            self.note_read(t.callee);
+        }
+        return self.shared().caps.may_keep(self.p, t, j);
+    }
+
     // Whether parameter `j` of call `t`'s callee is a reference of an elided lifetime: a region of its own,
-    // which the callee stores in no other parameter.
+    // which the callee stores in no other parameter and does not capture past the call.
     fn elided_ref_param(self: &Self, t: &ir::Terminator, j: u32) bool {
         let d = t.callee;
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
@@ -16622,7 +16701,10 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         let n = a.at_const(tyn);
-        return n.kind == NodeKind::NODE_REFERENCE_TYPE && n.as_data.indirect_type.lifetime == NODE_NONE;
+        if !(n.kind == NodeKind::NODE_REFERENCE_TYPE && n.as_data.indirect_type.lifetime == NODE_NONE) {
+            return false;
+        }
+        return unsafe n.as_data.indirect_type.qualifier != TypeQualifier::TYPE_QUAL_MUT || !self.callee_may_keep(t, j);
     }
 
     // The call of block `blk` returned: the borrows that end with it (`copen`) end, and a local no other
@@ -16758,7 +16840,7 @@ extend<const B: usize> Prover<B> {
     }
 
     fn operand(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, opid: u32, all: bool) u32 {
-        let op = *cb.operands.at(opid as usize);
+        let op = cb.operand(opid);
         if op.kind != ir::OP_CONST {
             return self.read_place(cb, cm, state, op.data, all);
         }
@@ -16790,7 +16872,7 @@ extend<const B: usize> Prover<B> {
     }
 
     fn constant(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, cid: u32, ty: TypeId) u32 {
-        let c = *cb.constants.at(cid as usize);
+        let c = cb.constant(cid);
         if c.kind == ir::CK_ITEM {
             let r = self.fn_item(cb, cm, &c);
             if r != NONE {
@@ -16830,8 +16912,8 @@ extend<const B: usize> Prover<B> {
                 return self.tm.int(k, w, sg);
             }
         }
-        // A string literal without escapes: a function of its bytes, whose view is those bytes.
-        if c.kind == ir::CK_STR && c.raw.end > c.raw.start && c.raw.end - c.raw.start <= 64 {
+        // A string literal or folded `const fn` string: a function of its decoded bytes, whose view is those bytes.
+        if c.kind == ir::CK_STR && w == W_OTHER && c.raw.end >= c.raw.start && c.raw.end - c.raw.start <= 256 {
             let sm = if c.item.node != NODE_NONE {
                 c.item.module
             } else {
@@ -16839,23 +16921,38 @@ extend<const B: usize> Prover<B> {
             };
             let src = self.pkg().modules.at(sm as usize).source.as_str();
             if c.raw.end as usize <= src.len() {
-                let text = src.slice(c.raw.start as usize, c.raw.end as usize);
-                let mut plain = true;
-                for j in 0..text.len() {
-                    plain = plain && text.byte_at(j) != 92;
-                }
-                if plain {
+                let mut tmp = String::new();
+                let mut bytes = String::new();
+                tok::str_const_bytes(src.slice(c.raw.start as usize, c.raw.end as usize), c.val, &mut tmp, &mut bytes);
+                if bytes.len() <= 64 {
                     let mut seq = self.seq_make1(SQ_EMPTY, NONE);
-                    for j in 0..text.len() {
+                    let bs = bytes.as_str();
+                    for j in 0..bs.len() {
                         let mut xs = Vector::<u32>::new();
                         xs.push(seq);
-                        xs.push(self.tm.int(wide::<B>(text.byte_at(j)), 8, false));
+                        xs.push(self.tm.int(wide::<B>(bs.byte_at(j)), 8, false));
                         seq = self.seq_make(SQ_PUSH, &xs);
                     }
                     let v = self.sq1(SQ_STRV, seq, W_OTHER, false);
                     self.vdef.insert(v, seq);
                     return v;
                 }
+            }
+        }
+        if c.kind == ir::CK_BYTES && w == W_OTHER {
+            let off = (c.val >> 32) as usize;
+            let n = (c.val & 0xFFFFFFFF) as usize;
+            if n <= 64 && off + n <= cb.bytes.len() {
+                let mut seq = self.seq_make1(SQ_EMPTY, NONE);
+                for j in 0..n {
+                    let mut xs = Vector::<u32>::new();
+                    xs.push(seq);
+                    xs.push(self.tm.int(wide::<B>(cb.bytes[off + j]), 8, false));
+                    seq = self.seq_make(SQ_PUSH, &xs);
+                }
+                let v = self.sq1(SQ_STRV, seq, W_OTHER, false);
+                self.vdef.insert(v, seq);
+                return v;
             }
         }
         // A literal wider than 64 bits of a wide integer: its stored limbs, two's complement in `w` bits.
@@ -17101,8 +17198,8 @@ extend<const B: usize> Prover<B> {
         }
         let cb = unsafe &*cbp;
         let mut frame = Vector::<u32>::new();
-        fill(&mut frame, cb.locals.len() + 1);
-        frame.set(cb.locals.len(), state[state.len() - 1]);
+        fill(&mut frame, cb.locals_len() + 1);
+        frame.set(cb.locals_len(), state[state.len() - 1]);
         if cb.args >= 1 {
             frame.set(cb.returns as usize, x);
         }
@@ -17198,14 +17295,14 @@ extend<const B: usize> Prover<B> {
         if n < d {
             return TYPE_NONE, NONE;
         }
-        let dj = *cb.projections.at((pl.proj_start + n - d) as usize);
+        let dj = cb.proj(pl.proj_start + n - d);
         if dj.kind != ir::PJ_DEREF {
             return TYPE_NONE, NONE;
         }
         let pty = if n - d == 0 {
-            cb.locals.at(pl.base as usize).ty
+            cb.local(pl.base).ty
         } else {
-            cb.projections.at((pl.proj_start + n - d - 1) as usize).ty
+            cb.proj(pl.proj_start + n - d - 1).ty
         };
         if pty == TYPE_NONE || self.ast_of(cm).type_at(pty).kind != TypeKind::TYPE_POINTER {
             return TYPE_NONE, NONE;
@@ -17219,7 +17316,7 @@ extend<const B: usize> Prover<B> {
         if whole {
             return sty, NONE;
         }
-        let fj = *cb.projections.at((pl.proj_start + n - 1) as usize);
+        let fj = cb.proj(pl.proj_start + n - 1);
         if fj.kind != ir::PJ_FIELD {
             return TYPE_NONE, NONE;
         }
@@ -17253,17 +17350,17 @@ extend<const B: usize> Prover<B> {
             if gb.args == 0 {
                 continue;
             }
-            for pi in 0..gb.places.len() {
-                let pl = *gb.places.at(pi);
-                if pl.base != gb.returns || pl.proj_len < 2 || gb.projections.at(pl.proj_start as usize).kind != ir::PJ_DEREF {
+            for pi in 0..gb.places_len() {
+                let pl = gb.place(pi as u32);
+                if pl.base != gb.returns || pl.proj_len < 2 || gb.proj(pl.proj_start).kind != ir::PJ_DEREF {
                     continue;
                 }
-                let fj = *gb.projections.at((pl.proj_start + 1) as usize);
+                let fj = gb.proj(pl.proj_start + 1);
                 if fj.kind != ir::PJ_FIELD {
                     continue;
                 }
                 let fi = if fj.sub != NODE_NONE {
-                    self.field_index(gd.module, gb.projections.at(pl.proj_start as usize).ty, fj.sub)
+                    self.field_index(gd.module, gb.proj(pl.proj_start).ty, fj.sub)
                 } else {
                     fj.data as i64
                 };
@@ -17278,14 +17375,14 @@ extend<const B: usize> Prover<B> {
     // through its block's pointer.
     fn guard_place(self: &Self, cb: &ir::CoreBody, cm: ModuleId, pl: &ir::Place) bool {
         let n = pl.proj_len;
-        if n < 2 || cb.projections.at((pl.proj_start + n - 2) as usize).kind != ir::PJ_DEREF {
+        if n < 2 || cb.proj(pl.proj_start + n - 2).kind != ir::PJ_DEREF {
             return false;
         }
-        let fj = *cb.projections.at((pl.proj_start + n - 1) as usize);
+        let fj = cb.proj(pl.proj_start + n - 1);
         if fj.kind != ir::PJ_FIELD {
             return false;
         }
-        let sty = cb.projections.at((pl.proj_start + n - 2) as usize).ty;
+        let sty = cb.proj(pl.proj_start + n - 2).ty;
         let mut gf = Vector::<u32>::new();
         self.guard_fields(cm, sty, &mut gf);
         if gf.len() == 0 {
@@ -17335,16 +17432,17 @@ extend<const B: usize> Prover<B> {
         if self.ghost_fn {
             return;
         }
-        for sid in 0..b.statements.len() {
-            let st = *b.statements.at(sid);
+        for sid in 0..b.stmts_len() {
+            let st = b.stmt(sid as u32);
             if st.kind != ir::ST_ASSIGN {
                 continue;
             }
-            let rv = *b.rvalues.at(st.rvalue as usize);
+            let rv = b.rvalue(st.rvalue);
             if rv.kind != ir::RV_ADDR && rv.kind != ir::RV_REF {
                 continue;
             }
-            if (rv.kind == ir::RV_ADDR || rv.b != 0) && self.guard_place(b, b.module, b.places.at(rv.a as usize)) {
+            let rpl = b.place(rv.a);
+            if (rv.kind == ir::RV_ADDR || rv.b != 0) && self.guard_place(b, b.module, &rpl) {
                 self.report(
                     OB_COUNTER << 56 | 5 << 40 | sid as u64,
                     dc::COUNTER_STEP,
@@ -17354,11 +17452,11 @@ extend<const B: usize> Prover<B> {
                 );
                 continue;
             }
-            let (sty, _fi) = self.counter_place(b, b.module, b.places.at(rv.a as usize), false);
+            let (sty, _fi) = self.counter_place(b, b.module, &rpl, false);
             if sty == TYPE_NONE {
                 continue;
             }
-            let dp = *b.places.at(st.place as usize);
+            let dp = b.place(st.place);
             if dp.proj_len != 0 {
                 self.report(
                     OB_COUNTER << 56 | 1 << 40 | sid as u64,
@@ -17380,22 +17478,22 @@ extend<const B: usize> Prover<B> {
         let mut ok = Map::<u32, bool>::new();
         for _r in 0..4 {
             let n0 = self.ctr_tmp.len();
-            for sid in 0..b.statements.len() {
-                let st = *b.statements.at(sid);
-                if st.kind != ir::ST_ASSIGN || b.places.at(st.place as usize).proj_len != 0 {
+            for sid in 0..b.stmts_len() {
+                let st = b.stmt(sid as u32);
+                if st.kind != ir::ST_ASSIGN || b.place(st.place).proj_len != 0 {
                     continue;
                 }
-                let rv = *b.rvalues.at(st.rvalue as usize);
+                let rv = b.rvalue(st.rvalue);
                 if rv.kind != ir::RV_USE && rv.kind != ir::RV_CAST {
                     continue;
                 }
-                let op = *b.operands.at(rv.a as usize);
-                if op.kind == ir::OP_CONST || b.places.at(op.data as usize).proj_len != 0 {
+                let op = b.operand(rv.a);
+                if op.kind == ir::OP_CONST || b.place(op.data).proj_len != 0 {
                     continue;
                 }
-                if let Some(cp) = self.ctr_tmp.get(&b.places.at(op.data as usize).base) {
+                if let Some(cp) = self.ctr_tmp.get(&b.place(op.data).base) {
                     let c = *cp;
-                    let dl = b.places.at(st.place as usize).base;
+                    let dl = b.place(st.place).base;
                     ok.insert(rv.a, true);
                     if !self.ctr_tmp.contains_key(&dl) {
                         self.ctr_tmp.insert(dl, c);
@@ -17407,25 +17505,25 @@ extend<const B: usize> Prover<B> {
                 break;
             }
         }
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if t.kind == ir::TM_CALL && t.args_len != 0 && self.atomic_op(t.callee) != 255 {
-                ok.insert(b.oper_pool[t.args_start as usize], true);
+                ok.insert(b.oper_arg(t.args_start as usize), true);
             }
         }
         let mut bad = Vector::<u32>::new();
-        for oi in 0..b.operands.len() {
-            let op = *b.operands.at(oi);
+        for oi in 0..b.operands_len() {
+            let op = b.operand(oi as u32);
             if op.kind == ir::OP_CONST {
                 continue;
             }
-            let pl = *b.places.at(op.data as usize);
+            let pl = b.place(op.data);
             if self.ctr_tmp.contains_key(&pl.base) && (pl.proj_len != 0 || !ok.contains_key(&(oi as u32))) {
                 bad.push(pl.base);
             }
         }
-        for pi in 0..b.places.len() {
-            let pl = *b.places.at(pi);
+        for pi in 0..b.places_len() {
+            let pl = b.place(pi as u32);
             if self.ctr_tmp.contains_key(&pl.base) && pl.proj_len != 0 {
                 bad.push(pl.base);
             }
@@ -17919,8 +18017,10 @@ extend<const B: usize> Prover<B> {
             if kj != k {
                 continue;
             }
-            let mut ys = Vector::<u32>::with_capacity(2);
-            ys.push(c);
+            let mut ys = Vector::<u32>::with_capacity(4);
+            ys.push(p);
+            ys.push(k);
+            ys.push(self.tm.int(wide::<B>(v), 32, false));
             ys.push(self.tm.int(wide::<B>(j as i64), 32, false));
             let d = self.tm.call(DSH_KEY, &ys, W_INT, true);
             let same = self.tm.cmp(T_EQ, p, pj);
@@ -18014,9 +18114,10 @@ extend<const B: usize> Prover<B> {
                 } else if (kn >> 32) as u32 == ki {
                     let pj = (*self.sh_p.get(&cs[j]).unwrap() >> 32) as u32;
                     let nj = (kn & 0xFFFFFFFFu64) as u32;
-                    let mut ys = Vector::<u32>::with_capacity(2);
-                    ys.push(cs[i]);
-                    ys.push(cs[j]);
+                    let mut ys = Vector::<u32>::with_capacity(4);
+                    ys.push(p);
+                    ys.push(pj);
+                    ys.push(nj);
                     ys.push(cs[j + 1]);
                     let d = self.tm.call(DSH_KEY | 1, &ys, W_INT, true);
                     let same = self.tm.cmp(T_EQ, p, pj);
@@ -18033,10 +18134,11 @@ extend<const B: usize> Prover<B> {
                 j += 2;
             }
             if lmax != 0 {
-                let mut ys = Vector::<u32>::with_capacity(1);
-                ys.push(cs[i]);
-                let d = self.tm.call(DSH_KEY | 2, &ys, W_INT, true);
                 let nl = self.tm.int(wide::<B>(lmax), W_INT, true);
+                let mut ys = Vector::<u32>::with_capacity(2);
+                ys.push(lany);
+                ys.push(nl);
+                let d = self.tm.call(DSH_KEY | 2, &ys, W_INT, true);
                 let dn = self.tm.cmp(T_EQ, d, nl);
                 let dz = self.tm.cmp(T_EQ, d, z);
                 let nany = self.tm.not(lany);
@@ -19078,10 +19180,10 @@ extend<const B: usize> Prover<B> {
         self.raw_m.insert(key, 3);
         let cb = unsafe &*cbp;
         let mut r = false;
-        for k in 0..cb.places.len() {
-            let p = *cb.places.at(k);
+        for k in 0..cb.places_len() {
+            let p = cb.place(k as u32);
             for j in 0..p.proj_len {
-                if cb.projections.at((p.proj_start + j) as usize).kind == ir::PJ_DEREF && self.raw_ptr_ty(
+                if cb.proj(p.proj_start + j).kind == ir::PJ_DEREF && self.raw_ptr_ty(
                     cb.module,
                     self.proj_base_ty(cb, &p, j),
                 ) {
@@ -19089,8 +19191,8 @@ extend<const B: usize> Prover<B> {
                 }
             }
         }
-        for k in 0..cb.blocks.len() {
-            let t = cb.blocks.at(k).term;
+        for k in 0..cb.blocks_len() {
+            let t = cb.block(k as u32).term;
             r = r || t.kind == ir::TM_CALL && t.callee.node != NODE_NONE && (t.callee.module != d.module || t.callee.node != d.node) && self.reads_raw(
                 t.callee,
             );
@@ -19107,8 +19209,8 @@ extend<const B: usize> Prover<B> {
             return cbp == null && self.mentions_owns(d) || depth > 8;
         }
         let cb = unsafe &*cbp;
-        for k in 0..cb.blocks.len() {
-            let t = cb.blocks.at(k).term;
+        for k in 0..cb.blocks_len() {
+            let t = cb.block(k as u32).term;
             if self.site_block(cb, k) || t.kind != ir::TM_CALL || t.callee.node == NODE_NONE {
                 continue;
             }
@@ -19139,8 +19241,8 @@ extend<const B: usize> Prover<B> {
         let mut r = false;
         if cbp != null {
             let cb = unsafe &*cbp;
-            for k in 0..cb.blocks.len() {
-                let t = cb.blocks.at(k).term;
+            for k in 0..cb.blocks_len() {
+                let t = cb.block(k as u32).term;
                 if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE {
                     continue;
                 }
@@ -19160,17 +19262,17 @@ extend<const B: usize> Prover<B> {
     // `owns`, or a call or a drop of a value whose invariant (this file's) does.
     fn loop_owns(self: &mut Self, b: &ir::CoreBody) bool {
         for j in 0..self.fx.lblocks.len() {
-            let bb = *b.blocks.at(self.fx.lblocks[j] as usize);
+            let bb = b.block(self.fx.lblocks[j]);
             // A write through a raw pointer to a struct whose invariant names blocks gives and takes them
             // (`mi_open`, `mi_close`).
             for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let st = *b.statements.at(sid as usize);
+                let st = b.stmt(sid);
                 if st.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let pl = *b.places.at(st.place as usize);
+                let pl = b.place(st.place);
                 for q in 0..pl.proj_len {
-                    let pj = *b.projections.at((pl.proj_start + q) as usize);
+                    let pj = b.proj(pl.proj_start + q);
                     if pj.kind == ir::PJ_DEREF && self.raw_ptr_ty(b.module, self.proj_base_ty(b, &pl, q)) && self.inv_owns(
                         b.module,
                         pj.ty,
@@ -19181,7 +19283,7 @@ extend<const B: usize> Prover<B> {
             }
             let t = bb.term;
             if t.kind == ir::TM_DROP {
-                if self.inv_owns(b.module, b.places.at(t.a as usize).ty) {
+                if self.inv_owns(b.module, b.place(t.a).ty) {
                     return true;
                 }
                 continue;
@@ -19193,7 +19295,7 @@ extend<const B: usize> Prover<B> {
                 return true;
             }
             for q in 0..t.args_len {
-                let op = *b.operands.at(b.oper_pool[(t.args_start + q) as usize] as usize);
+                let op = b.operand(b.oper_arg((t.args_start + q) as usize));
                 // A shared borrow lends its value's blocks: the call moves none of them.
                 if op.kind == ir::OP_CONST || op.ty == TYPE_NONE || self.arg_shared(b, &t, q) {
                     continue;
@@ -19259,16 +19361,16 @@ extend<const B: usize> Prover<B> {
                 let mut stack = Vector::<u32>::new();
                 let mut seen = Map::<u32, bool>::new();
                 stack.push(s.chain);
-                for _k in 0..cb.blocks.len() + 1 {
+                for _k in 0..cb.blocks_len() + 1 {
                     if stack.len() == 0 || r {
                         break;
                     }
                     let blk = stack.pop().unwrap();
-                    if blk == NONE || blk as usize >= cb.blocks.len() || seen.contains_key(&blk) {
+                    if blk == NONE || blk as usize >= cb.blocks_len() || seen.contains_key(&blk) {
                         continue;
                     }
                     seen.insert(blk, true);
-                    let t = cb.blocks.at(blk as usize).term;
+                    let t = cb.block(blk).term;
                     if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE && (self.is_owns(t.callee) || self.is_ghost(
                         t.callee,
                     ) && self.mentions_owns(t.callee)) {
@@ -19282,7 +19384,7 @@ extend<const B: usize> Prover<B> {
                     } else if t.kind == ir::TM_SWITCH {
                         stack.push(t.t0);
                         for q in t.sw_start..t.sw_start + t.sw_len {
-                            stack.push((cb.switch_pool[q as usize] & 0xFFFFFFFFu64) as u32);
+                            stack.push((cb.switch_pair(q as usize) & 0xFFFFFFFFu64) as u32);
                         }
                     }
                 }
@@ -19765,7 +19867,7 @@ extend<const B: usize> Prover<B> {
                 return;
             }
         }
-        let op = *b.operands.at(b.oper_pool[(t.args_start + pi) as usize] as usize);
+        let op = b.operand(b.oper_arg((t.args_start + pi) as usize));
         if op.ty == TYPE_NONE {
             return;
         }
@@ -19782,7 +19884,7 @@ extend<const B: usize> Prover<B> {
         let take = if (ak == AK_DEALLOC || ak == AK_REALLOC) && t.args_len >= 2 {
             let mut st = path.state.clone();
             st.set(st.len() - 1, ep0);
-            self.operand(b, b.module, &mut st, b.oper_pool[(t.args_start + 1) as usize], false)
+            self.operand(b, b.module, &mut st, b.oper_arg((t.args_start + 1) as usize), false)
         } else {
             NONE
         };
@@ -19842,7 +19944,7 @@ extend<const B: usize> Prover<B> {
 
     // `alloc_only` of body `cb`, its callee's type arguments in `subst`.
     fn alloc_only_body(self: &mut Self, cb: &ir::CoreBody, free: bool) u32 {
-        let n = cb.locals.len();
+        let n = cb.locals_len();
         let first = cb.returns as usize;
         let past = (cb.returns + cb.args) as usize;
         let defs = Prover::<B>::local_def_counts(cb);
@@ -19861,24 +19963,24 @@ extend<const B: usize> Prover<B> {
         }
         let mut pa = NONE;
         for _round in 0..3 {
-            for bi in 0..cb.blocks.len() {
-                let bk = *cb.blocks.at(bi);
+            for bi in 0..cb.blocks_len() {
+                let bk = cb.block(bi as u32);
                 for si in bk.stmt_start..bk.stmt_start + bk.stmt_len {
-                    let st = *cb.statements.at(si as usize);
+                    let st = cb.stmt(si);
                     if st.kind != ir::ST_ASSIGN {
                         continue;
                     }
-                    let pl = *cb.places.at(st.place as usize);
+                    let pl = cb.place(st.place);
                     if pl.proj_len != 0 || defs[pl.base as usize] != 1 || pl.base as usize >= first && pl.base as usize < past {
                         continue;
                     }
-                    let rv = *cb.rvalues.at(st.rvalue as usize);
+                    let rv = cb.rvalue(st.rvalue);
                     if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
-                        let src = *cb.places.at(rv.a as usize);
-                        let deref = src.proj_len != 0 && cb.projections.at(src.proj_start as usize).kind == ir::PJ_DEREF;
+                        let src = cb.place(rv.a);
+                        let deref = src.proj_len != 0 && cb.proj(src.proj_start).kind == ir::PJ_DEREF;
                         let mut inner = false;
                         for q in 1..src.proj_len {
-                            inner = inner || cb.projections.at((src.proj_start + q) as usize).kind == ir::PJ_DEREF;
+                            inner = inner || cb.proj(src.proj_start + q).kind == ir::PJ_DEREF;
                         }
                         if deref && !inner && fresh[src.base as usize] {
                             fresh.set(pl.base as usize, true);
@@ -19887,9 +19989,9 @@ extend<const B: usize> Prover<B> {
                             apar.set(pl.base as usize, apar[src.base as usize]);
                         }
                     } else if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST {
-                        let op = *cb.operands.at(rv.a as usize);
+                        let op = cb.operand(rv.a);
                         if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
-                            let src = *cb.places.at(op.data as usize);
+                            let src = cb.place(op.data);
                             if src.proj_len == 0 && fresh[src.base as usize] {
                                 fresh.set(pl.base as usize, true);
                             }
@@ -19910,9 +20012,9 @@ extend<const B: usize> Prover<B> {
                 }
                 // A `dealloc` of a parameter allocator: that allocator.
                 if free && t.kind == ir::TM_CALL && t.args_len != 0 && self.alloc_call(t.callee) == AK_DEALLOC {
-                    let op = *cb.operands.at(cb.oper_pool[t.args_start as usize] as usize);
-                    if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && cb.places.at(op.data as usize).proj_len == 0 {
-                        let ap = apar[cb.places.at(op.data as usize).base as usize];
+                    let op = cb.operand(cb.oper_arg(t.args_start as usize));
+                    if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && cb.place(op.data).proj_len == 0 {
+                        let ap = apar[cb.place(op.data).base as usize];
                         if ap != NONE {
                             if pa != NONE && pa != ap {
                                 return NONE;
@@ -19924,19 +20026,19 @@ extend<const B: usize> Prover<B> {
                 if free || t.kind != ir::TM_CALL || t.dests_len != 1 || t.args_len == 0 || self.alloc_call(t.callee) != AK_ALLOC {
                     continue;
                 }
-                let dp = cb.dest_pool[t.dests_start as usize];
-                let op = *cb.operands.at(cb.oper_pool[t.args_start as usize] as usize);
-                if dp == ir::IR_NONE || cb.places.at(dp as usize).proj_len != 0 || defs[cb.places.at(dp as usize).base as usize] != 1 || op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || cb.places.at(
-                    op.data as usize,
+                let dp = cb.dest_arg(t.dests_start as usize);
+                let op = cb.operand(cb.oper_arg(t.args_start as usize));
+                if dp == ir::IR_NONE || cb.place(dp).proj_len != 0 || defs[cb.place(dp).base as usize] != 1 || op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || cb.place(
+                    op.data,
                 ).proj_len != 0 {
                     continue;
                 }
-                let ap = apar[cb.places.at(op.data as usize).base as usize];
+                let ap = apar[cb.place(op.data).base as usize];
                 if ap == NONE || pa != NONE && pa != ap {
                     return NONE;
                 }
                 pa = ap;
-                fresh.set(cb.places.at(dp as usize).base as usize, true);
+                fresh.set(cb.place(dp).base as usize, true);
             }
         }
         if pa == NONE {
@@ -19944,25 +20046,25 @@ extend<const B: usize> Prover<B> {
         }
         // The writes: a local's place, or through a fresh pointer.
         let mut binds = Vector::<u64>::new();
-        for bi in 0..cb.blocks.len() {
-            let bk = *cb.blocks.at(bi);
+        for bi in 0..cb.blocks_len() {
+            let bk = cb.block(bi as u32);
             for si in bk.stmt_start..bk.stmt_start + bk.stmt_len {
-                let st = *cb.statements.at(si as usize);
+                let st = cb.stmt(si);
                 if st.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = *cb.rvalues.at(st.rvalue as usize);
+                let rv = cb.rvalue(st.rvalue);
                 if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE) {
                     return NONE;
                 }
-                let pl = *cb.places.at(st.place as usize);
+                let pl = cb.place(st.place);
                 if !self.ao_place(cb, &pl, &fresh) {
                     return NONE;
                 }
             }
             let t = bk.term;
             if t.kind == ir::TM_DROP {
-                let f = self.drop_foot(cb.module, cb.places.at(t.a as usize).ty);
+                let f = self.drop_foot(cb.module, cb.place(t.a).ty);
                 if f == FP_ALL || (f & (FP_LEN | FP_STATIC)) != 0 {
                     return NONE;
                 }
@@ -19976,9 +20078,12 @@ extend<const B: usize> Prover<B> {
                 return NONE;
             }
             for j in t.dests_start..t.dests_start + t.dests_len {
-                let dp = cb.dest_pool[j as usize];
-                if dp != ir::IR_NONE && !self.ao_place(cb, cb.places.at(dp as usize), &fresh) {
-                    return NONE;
+                let dp = cb.dest_arg(j as usize);
+                if dp != ir::IR_NONE {
+                    let dpl = cb.place(dp);
+                    if !self.ao_place(cb, &dpl, &fresh) {
+                        return NONE;
+                    }
                 }
             }
             let ak = self.alloc_call(c);
@@ -20032,21 +20137,21 @@ extend<const B: usize> Prover<B> {
         if ci == NONE || ci >= t.args_len {
             return NONE;
         }
-        let op = *cb.operands.at(cb.oper_pool[(t.args_start + ci) as usize] as usize);
-        if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || cb.places.at(op.data as usize).proj_len != 0 {
+        let op = cb.operand(cb.oper_arg((t.args_start + ci) as usize));
+        if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || cb.place(op.data).proj_len != 0 {
             return NONE;
         }
-        return apar[cb.places.at(op.data as usize).base as usize];
+        return apar[cb.place(op.data).base as usize];
     }
 
     // Whether place `p` of body `cb` is a local's storage or lies in a block through a fresh pointer local
     // (`alloc_only_body`).
     const fn ao_place(self: &Self, cb: &ir::CoreBody, p: &ir::Place, fresh: &Vector<bool>) bool {
-        if cb.locals.at(p.base as usize).storage == ir::LS_STATIC_REF {
+        if cb.local(p.base).storage == ir::LS_STATIC_REF {
             return false;
         }
         for q in 0..p.proj_len {
-            if cb.projections.at((p.proj_start + q) as usize).kind == ir::PJ_DEREF {
+            if cb.proj(p.proj_start + q).kind == ir::PJ_DEREF {
                 if q != 0 || !fresh[p.base as usize] {
                     return false;
                 }
@@ -20058,11 +20163,11 @@ extend<const B: usize> Prover<B> {
 
     // Whether argument `j` of call `t` is a fresh pointer local of body `cb` (`alloc_only_body`).
     const fn ao_arg(self: &Self, cb: &ir::CoreBody, t: &ir::Terminator, j: u32, fresh: &Vector<bool>) bool {
-        let op = *cb.operands.at(cb.oper_pool[(t.args_start + j) as usize] as usize);
+        let op = cb.operand(cb.oper_arg((t.args_start + j) as usize));
         if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
             return false;
         }
-        let pl = cb.places.at(op.data as usize);
+        let pl = cb.place(op.data);
         return pl.proj_len == 0 && fresh[pl.base as usize];
     }
 
@@ -20237,7 +20342,7 @@ extend<const B: usize> Prover<B> {
         }
         if t.kind == ir::TM_SWITCH {
             for j in t.sw_start..t.sw_start + t.sw_len {
-                let to = (b.switch_pool[j as usize] & 0xFFFFFFFFu64) as u32;
+                let to = (b.switch_pair(j as usize) & 0xFFFFFFFFu64) as u32;
                 if self.fx.rpo_of.len() > to as usize && self.fx.is_header(to) {
                     return true;
                 }
@@ -20265,8 +20370,8 @@ extend<const B: usize> Prover<B> {
         // The arguments' values: their reads record the loads (`mi_ld`).
         let mut args = Vector::<u32>::new();
         for j in 0..t.args_len {
-            let oid = b.oper_pool[(t.args_start + j) as usize];
-            if b.operands.at(oid as usize).kind == ir::OP_CONST {
+            let oid = b.oper_arg((t.args_start + j) as usize);
+            if b.operand(oid).kind == ir::OP_CONST {
                 continue;
             }
             args.push(self.operand(b, b.module, &mut path.state, oid, false));
@@ -20440,7 +20545,7 @@ extend<const B: usize> Prover<B> {
     // (`mi_close`); another file's write is an error (`st_err`). Whether it is a memory event.
     fn static_write(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, p: &ir::Place, v: u32) bool {
         for j in 0..p.proj_len {
-            if cb.projections.at((p.proj_start + j) as usize).kind == ir::PJ_DEREF {
+            if cb.proj(p.proj_start + j).kind == ir::PJ_DEREF {
                 return false;
             }
         }
@@ -20452,7 +20557,7 @@ extend<const B: usize> Prover<B> {
             self.st_err.push(r);
             return false;
         }
-        let ty = cb.locals.at(p.base as usize).ty;
+        let ty = cb.local(p.base).ty;
         let old = self.static_val(cb, cm, state, p.base, r);
         self.st_open(r, old, state);
         let nv = if p.proj_len == 0 {
@@ -20492,7 +20597,7 @@ extend<const B: usize> Prover<B> {
     // a write through it would skip the invariant's check.
     fn static_ref(self: &mut Self, cb: &ir::CoreBody, pc: &Vector<u32>, p: &ir::Place, sp: tok::Span) {
         for j in 0..p.proj_len {
-            if cb.projections.at((p.proj_start + j) as usize).kind == ir::PJ_DEREF {
+            if cb.proj(p.proj_start + j).kind == ir::PJ_DEREF {
                 return;
             }
         }
@@ -20595,13 +20700,13 @@ extend<const B: usize> Prover<B> {
     }
 
     fn write_at(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, pl: u32, v: u32, all: bool) bool {
-        let p = *cb.places.at(pl as usize);
+        let p = cb.place(pl);
         if !all && !self.tracked[p.base as usize] {
             return self.static_write(cb, cm, state, &p, v);
         }
         let mut dr = p.proj_len;
         for j in 0..p.proj_len {
-            if dr == p.proj_len && cb.projections.at((p.proj_start + j) as usize).kind == ir::PJ_DEREF {
+            if dr == p.proj_len && cb.proj(p.proj_start + j).kind == ir::PJ_DEREF {
                 dr = j;
             }
         }
@@ -20661,7 +20766,7 @@ extend<const B: usize> Prover<B> {
             if !all && self.has_deref(cb, &p, dr + 1) {
                 let mut dl = dr;
                 for j in dr + 1..p.proj_len {
-                    if cb.projections.at((p.proj_start + j) as usize).kind == ir::PJ_DEREF {
+                    if cb.proj(p.proj_start + j).kind == ir::PJ_DEREF {
                         dl = j;
                     }
                 }
@@ -20685,7 +20790,7 @@ extend<const B: usize> Prover<B> {
                     // event forwards (`write_place`); for a struct with an invariant, an invariant to prove.
                     if wr != NONE {
                         let wx = self.tm.at(wr);
-                        let pty = cb.projections.at((p.proj_start + wd) as usize).ty;
+                        let pty = cb.proj(p.proj_start + wd).ty;
                         let rty = self.proj_base_ty(cb, &p, wd);
                         if self.raw_ptr_ty(cm, rty) && wx.op != T_MREF && wx.op != T_PREF && wx.op != T_REF && !self.has_deref(
                             cb,
@@ -20728,7 +20833,7 @@ extend<const B: usize> Prover<B> {
             if self.ptr_index(cb, cm, &p, j) == PI_MEM {
                 if !all && j + 1 == p.proj_len {
                     let pv = self.read_prefix(cb, cm, state, &p, j, all);
-                    let pj = *cb.projections.at((p.proj_start + j) as usize);
+                    let pj = cb.proj(p.proj_start + j);
                     let bty = self.proj_base_ty(cb, &p, j);
                     let i = self.proj_key(cb, cm, state, &pj, bty, all);
                     if self.ptr_write(cb, cm, state, pv, i, v, p.ty) {
@@ -20751,7 +20856,7 @@ extend<const B: usize> Prover<B> {
         // The member written: its field keys, to the first projection of another kind.
         let mut keys = Vector::<u32>::new();
         for j in from..p.proj_len {
-            let pj = *cb.projections.at((p.proj_start + j) as usize);
+            let pj = cb.proj(p.proj_start + j);
             if pj.kind != ir::PJ_FIELD || pj.data == ir::PJ_UNION_FIELD {
                 break;
             }
@@ -20763,8 +20868,8 @@ extend<const B: usize> Prover<B> {
             let n = state.len() - 1;
             let ep0 = state[n];
             state.set(n, self.tm.var(W_OTHER, false));
-            if base as usize < cb.locals.len() {
-                let lt = cb.locals.at(base as usize).ty;
+            if base as usize < cb.locals_len() {
+                let lt = cb.local(base).ty;
                 let q = self.tm.make(
                     Term::<B> { k: Num::<B>::zero(), a: base, b: 0, op: T_MREF, w: W_OTHER, sg: false },
                 );
@@ -20817,7 +20922,7 @@ extend<const B: usize> Prover<B> {
         let rt = self.tm.at(r);
         let a0 = self.tm.args[rt.a as usize];
         let i = self.tm.args[(rt.a + 1) as usize];
-        let ety = cb.projections.at((p.proj_start + dr) as usize).ty;
+        let ety = cb.proj(p.proj_start + dr).ty;
         let (w, sg) = self.ty_of(cm, ety);
         let x = if v == NONE || dr + 1 != p.proj_len {
             self.tm.var(w, sg)
@@ -20838,6 +20943,10 @@ extend<const B: usize> Prover<B> {
             let (tm0, ty) = self.ref_ty(cb, a0);
             let nv = self.fresh(tm0, ty);
             self.vdef.insert(nv, nview);
+            let n0 = self.vlen(cv, self.pw, false);
+            let n1 = self.vlen(nv, self.pw, false);
+            let eq_len = self.tm.cmp(T_EQ, n1, n0);
+            self.anchor(nv, eq_len);
             self.ref_set(cb, state, a0, nv);
             return;
         }
@@ -20939,18 +21048,16 @@ extend<const B: usize> Prover<B> {
         p: &ir::Place,
         all: bool,
     ) u32 {
-        if all || p.proj_len < 2 || cb.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF || self.has_deref(
-            cb,
-            p,
-            1,
-        ) || cb.locals.at(p.base as usize).storage != ir::LS_ARG {
+        if all || p.proj_len < 2 || cb.proj(p.proj_start).kind != ir::PJ_DEREF || self.has_deref(cb, p, 1) || cb.local(
+            p.base,
+        ).storage != ir::LS_ARG {
             return NONE;
         }
-        let ly = *self.ast_of(cm).type_at(cb.locals.at(p.base as usize).ty);
+        let ly = *self.ast_of(cm).type_at(cb.local(p.base).ty);
         if ly.kind != TypeKind::TYPE_REFERENCE || ly.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
             return NONE;
         }
-        let last = *cb.projections.at((p.proj_start + p.proj_len - 1) as usize);
+        let last = cb.proj(p.proj_start + p.proj_len - 1);
         let aty = self.proj_base_ty(cb, p, p.proj_len - 1);
         let (am, at) = self.resolve(cm, aty);
         if last.kind != ir::PJ_INDEX_CONST && last.kind != ir::PJ_INDEX_OP || self.ast_of(am).type_at(at).kind != TypeKind::TYPE_ARRAY || !self.cell_free_of(
@@ -20982,9 +21089,9 @@ extend<const B: usize> Prover<B> {
     // The type place `p` of body `cb` has before its projection `j`.
     const fn proj_base_ty(self: &Self, cb: &ir::CoreBody, p: &ir::Place, j: u32) TypeId {
         return if j == 0 {
-            cb.locals.at(p.base as usize).ty
+            cb.local(p.base).ty
         } else {
-            cb.projections.at((p.proj_start + j - 1) as usize).ty
+            cb.proj(p.proj_start + j - 1).ty
         };
     }
 
@@ -21028,7 +21135,7 @@ extend<const B: usize> Prover<B> {
         if j >= p.proj_len {
             return PI_NONE;
         }
-        let pj = *cb.projections.at((p.proj_start + j) as usize);
+        let pj = cb.proj(p.proj_start + j);
         if pj.kind != ir::PJ_INDEX_OP && pj.kind != ir::PJ_INDEX_CONST {
             return PI_NONE;
         }
@@ -21036,12 +21143,11 @@ extend<const B: usize> Prover<B> {
         if bty == TYPE_NONE || self.ast_of(cm).type_at(bty).kind != TypeKind::TYPE_POINTER {
             return PI_NONE;
         }
-        if j > 0 && self.owned_field(
-            cm,
-            self.proj_base_ty(cb, p, j - 1),
-            cb.projections.at((p.proj_start + j - 1) as usize),
-        ) {
-            return PI_OWNED;
+        if j > 0 {
+            let pj = cb.proj(p.proj_start + j - 1);
+            if self.owned_field(cm, self.proj_base_ty(cb, p, j - 1), &pj) {
+                return PI_OWNED;
+            }
         }
         return PI_MEM;
     }
@@ -22346,10 +22452,7 @@ extend<const B: usize> Prover<B> {
     // struct members and array elements (`&mut (*n).keys[0]`): member addresses over the pointer
     // (`maddr`). NONE for another place.
     fn maddr_of(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, p: &ir::Place, all: bool) u32 {
-        if p.proj_len < 2 || cb.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF || !self.raw_ptr_ty(
-            cm,
-            cb.locals.at(p.base as usize).ty,
-        ) {
+        if p.proj_len < 2 || cb.proj(p.proj_start).kind != ir::PJ_DEREF || !self.raw_ptr_ty(cm, cb.local(p.base).ty) {
             return NONE;
         }
         let mut cur = self.local_val(cb, cm, state, p.base);
@@ -22357,9 +22460,9 @@ extend<const B: usize> Prover<B> {
         if op == T_MREF || op == T_PREF || op == T_REF {
             return NONE;
         }
-        let mut ty = cb.projections.at(p.proj_start as usize).ty;
+        let mut ty = cb.proj(p.proj_start).ty;
         for j in 1..p.proj_len {
-            let pj = *cb.projections.at((p.proj_start + j) as usize);
+            let pj = cb.proj(p.proj_start + j);
             let (rm, rt) = self.resolve(cm, ty);
             let yk = self.ast_of(rm).type_at(rt).kind;
             let field = pj.kind == ir::PJ_FIELD && pj.data == ir::IR_NONE && (yk == TypeKind::TYPE_STRUCT || yk == TypeKind::TYPE_INSTANCE && self.field_index(
@@ -22813,8 +22916,8 @@ extend<const B: usize> Prover<B> {
     // the field's promise no other pointer does while a reference to the struct lives.
     fn own_scan(self: &mut Self, b: &ir::CoreBody) {
         self.own_exp.clear_copy();
-        self.own_exp.resize_default(b.locals.len() + self.slot_ty.len());
-        let nb = b.blocks.len();
+        self.own_exp.resize_default(b.locals_len() + self.slot_ty.len());
+        let nb = b.blocks_len();
         let mut spec = Vector::<u64>::new();
         spec.resize_default((nb + 63) / 64);
         for j in 0..b.contracts.len() {
@@ -22825,19 +22928,22 @@ extend<const B: usize> Prover<B> {
             if ir::in_blocks(&spec, bi as u32) {
                 continue;
             }
-            let bb = *b.blocks.at(bi);
+            let bb = b.block(bi as u32);
             for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let st = *b.statements.at(sid as usize);
+                let st = b.stmt(sid);
                 if st.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = *b.rvalues.at(st.rvalue as usize);
+                let rv = b.rvalue(st.rvalue);
                 if tcl::rv_place(&rv) {
                     self.own_mark(b, rv.a);
                 }
                 // A borrow of an element of an `@owned` block reaches the block, not the struct.
-                if (rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR) && self.owned_elem(b, b.places.at(rv.a as usize)) {
-                    self.own_expose(b, rv.a);
+                if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
+                    let rpl = b.place(rv.a);
+                    if self.owned_elem(b, &rpl) {
+                        self.own_expose(b, rv.a);
+                    }
                 }
                 tcl::rv_operands(b, &rv, &mut ops);
                 for k in 0..ops.len() {
@@ -22849,26 +22955,26 @@ extend<const B: usize> Prover<B> {
                 self.own_mark_op(b, t.a);
             } else if t.kind == ir::TM_CALL {
                 for k in 0..t.args_len {
-                    self.own_mark_op(b, b.oper_pool[(t.args_start + k) as usize]);
+                    self.own_mark_op(b, b.oper_arg((t.args_start + k) as usize));
                 }
             }
         }
     }
 
     fn own_mark_op(self: &mut Self, b: &ir::CoreBody, o: u32) {
-        if o != ir::IR_NONE && b.operands.at(o as usize).kind != ir::OP_CONST {
-            self.own_mark(b, b.operands.at(o as usize).data);
+        if o != ir::IR_NONE && b.operand(o).kind != ir::OP_CONST {
+            self.own_mark(b, b.operand(o).data);
         }
     }
 
     // Place `pl` of body `b` reads an `@owned` field's pointer (no index of its block follows): its local,
     // or the slot of the `&mut` parameter it goes through, is `own_exp`.
     fn own_mark(self: &mut Self, b: &ir::CoreBody, pl: u32) {
-        let p = *b.places.at(pl as usize);
+        let p = b.place(pl);
         for j in 0..p.proj_len {
-            let pj = *b.projections.at((p.proj_start + j) as usize);
+            let pj = b.proj(p.proj_start + j);
             if self.owned_field(b.module, self.proj_base_ty(b, &p, j), &pj) && self.ptr_index(b, b.module, &p, j + 1) != PI_OWNED {
-                let deref0 = p.proj_len != 0 && b.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF;
+                let deref0 = p.proj_len != 0 && b.proj(p.proj_start).kind == ir::PJ_DEREF;
                 let sl = self.slot_of[p.base as usize];
                 let at = if deref0 && sl != NONE {
                     sl as usize
@@ -22884,8 +22990,8 @@ extend<const B: usize> Prover<B> {
     // The local, or the slot of the `&mut` parameter it goes through, of owned element place `pl`
     // (`owned_elem`): its blocks are `own_exp`.
     const fn own_expose(self: &mut Self, b: &ir::CoreBody, pl: u32) {
-        let p = *b.places.at(pl as usize);
-        let deref0 = p.proj_len != 0 && b.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF;
+        let p = b.place(pl);
+        let deref0 = p.proj_len != 0 && b.proj(p.proj_start).kind == ir::PJ_DEREF;
         let sl = self.slot_of[p.base as usize];
         self.own_exp.set(pick(deref0 && sl != NONE, sl as usize, p.base as usize), true);
     }
@@ -22994,6 +23100,64 @@ extend<const B: usize> Prover<B> {
         return s;
     }
 
+    // A fresh vector value with the same length as `old` (for element-only writes `set`/`index_mut`).
+    fn same_len_vec(self: &mut Self, old: u32) u32 {
+        let s = self.tm.var(W_OTHER, false);
+        let n0 = self.vlen(old, self.pw, false);
+        let n1 = self.vlen(s, self.pw, false);
+        let f = self.tm.cmp(T_EQ, n1, n0);
+        self.anchor(s, f);
+        let l0 = self.seq_len(self.view_v(old));
+        let l1 = self.seq_len(self.view_v(s));
+        let g = self.tm.cmp(T_EQ, l1, l0);
+        self.anchor(s, g);
+        return s;
+    }
+
+    // Whether `r` (`T_MREF` or `T_PREF`) addresses a fixed local or field path (no dynamic index).
+    const fn fixed_ref(self: &Self, r: u32) bool {
+        let x = self.tm.at(r);
+        if x.op == T_MREF {
+            return true;
+        }
+        if x.op != T_PREF {
+            return false;
+        }
+        let e = x.a as usize;
+        let a0 = self.pref_at[e];
+        for q in a0..a0 + self.pref_n[e] {
+            if self.tm.at(self.pref_key[q as usize]).op != T_INT {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Like `havoc_write` for an element-only vector write (`set`/`index_mut`): forgets elements while
+    // keeping `vlen` and sibling struct fields intact.
+    fn havoc_vec_len(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, pl: u32) bool {
+        if self.m == self.vecl.mid {
+            return self.havoc_write(b, state, pl);
+        }
+        let p = b.place(pl);
+        for j in 0..p.proj_len {
+            let pk = b.proj(p.proj_start + j).kind;
+            if pk == ir::PJ_INDEX_OP || pk == ir::PJ_DOWNCAST {
+                return self.havoc_write(b, state, pl);
+            }
+        }
+        let old = self.read_place(b, b.module, state, pl, false);
+        if old == NONE {
+            return self.havoc_write(b, state, pl);
+        }
+        let nv = self.same_len_vec(old);
+        self.havoc_idx = true;
+        let m = self.write_at(b, b.module, state, pl, nv, false);
+        self.havoc_idx = false;
+        self.spare_frame = false;
+        return m;
+    }
+
     // An iteration of the loop the header scans may write place `pl` (`write_at` with an unknown value,
     // any element where it indexes): whether the write is a memory event.
     fn havoc_write(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, pl: u32) bool {
@@ -23006,7 +23170,7 @@ extend<const B: usize> Prover<B> {
 
     const fn has_deref(self: &Self, cb: &ir::CoreBody, p: &ir::Place, from: u32) bool {
         for j in from..p.proj_len {
-            if cb.projections.at((p.proj_start + j) as usize).kind == ir::PJ_DEREF {
+            if cb.proj(p.proj_start + j).kind == ir::PJ_DEREF {
                 return true;
             }
         }
@@ -23029,7 +23193,7 @@ extend<const B: usize> Prover<B> {
         if from == p.proj_len {
             return v;
         }
-        let pj = *cb.projections.at((p.proj_start + from) as usize);
+        let pj = cb.proj(p.proj_start + from);
         if pj.kind == ir::PJ_DOWNCAST || pj.kind == ir::PJ_DEREF {
             return NONE;
         }
@@ -23125,7 +23289,7 @@ extend<const B: usize> Prover<B> {
         v: u32,
         shg: &mut Vector<u32>,
     ) {
-        if v == NONE || self.tm.at(v).op != T_MREF || self.ref_target(v) as usize < b.locals.len() || !self.shared_param(
+        if v == NONE || self.tm.at(v).op != T_MREF || self.ref_target(v) as usize < b.locals_len() || !self.shared_param(
             t,
             j,
         ) {
@@ -23145,7 +23309,7 @@ extend<const B: usize> Prover<B> {
         let mut q: usize = 0;
         while q < shg.len() {
             let l = shg[q];
-            let ty = self.slot_ty[l as usize - cb.locals.len()];
+            let ty = self.slot_ty[l as usize - cb.locals_len()];
             let nv = self.keep_ghosts(cb.module, ty, shg[q + 1], state[l as usize]);
             state.set(l as usize, nv);
             q += 2;
@@ -23181,10 +23345,10 @@ extend<const B: usize> Prover<B> {
     // Local `l` of body `cb` holds an unknown value from here on. The value is made now, not at the
     // next read: a chain reads a copy of the state, and the body must read the same value after it.
     fn forget(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, l: u32) {
-        let ty = if l as usize >= cb.locals.len() {
-            self.slot_ty[l as usize - cb.locals.len()]
+        let ty = if l as usize >= cb.locals_len() {
+            self.slot_ty[l as usize - cb.locals_len()]
         } else {
-            cb.locals.at(l as usize).ty
+            cb.local(l).ty
         };
         let v = self.fresh(cm, ty);
         state.set(l as usize, v);
@@ -23251,7 +23415,7 @@ extend<const B: usize> Prover<B> {
         let mut j = p.proj_len;
         while j > 0 {
             j -= 1;
-            if cb.projections.at((p.proj_start + j) as usize).kind == ir::PJ_DEREF || self.ptr_index(cb, cm, p, j) == PI_MEM {
+            if cb.proj(p.proj_start + j).kind == ir::PJ_DEREF || self.ptr_index(cb, cm, p, j) == PI_MEM {
                 let r = self.read_prefix(cb, cm, state, p, j, false);
                 self.leak(r);
                 return;
@@ -23266,7 +23430,7 @@ extend<const B: usize> Prover<B> {
         let mut j = p.proj_len;
         while j > 0 {
             j -= 1;
-            let k = cb.projections.at((p.proj_start + j) as usize).kind;
+            let k = cb.proj(p.proj_start + j).kind;
             if k == ir::PJ_DEREF && self.raw_ptr_ty(cm, self.proj_base_ty(cb, p, j)) || self.ptr_index(cb, cm, p, j) == PI_MEM {
                 let r = self.read_prefix(cb, cm, state, p, j, false);
                 self.leak(r);
@@ -23654,7 +23818,7 @@ extend<const B: usize> Prover<B> {
         key: u64,
         sp: tok::Span,
     ) u32 {
-        let sf = self.float_w(cm, cb.operands.at(rv.a as usize).ty);
+        let sf = self.float_w(cm, cb.operand(rv.a).ty);
         let tf = self.float_w(cm, rv.target);
         let xs = self.tm.at(x);
         if sf != 0 && tf != 0 {
@@ -23787,9 +23951,7 @@ extend<const B: usize> Prover<B> {
     ) u32 {
         let r = self.rvalue_in(cb, cm, state, pc, rid, all, ovf, key, sp);
         // An address of a place is never null.
-        if cb.rvalues.at(rid as usize).kind == ir::RV_ADDR && r != NONE && self.tm.at(r).w == W_OTHER && !self.ptrd.contains_key(
-            &r,
-        ) {
+        if cb.rvalue(rid).kind == ir::RV_ADDR && r != NONE && self.tm.at(r).w == W_OTHER && !self.ptrd.contains_key(&r) {
             self.ptrd.insert(r, true);
             let nl = self.null_ptr();
             let f = self.tm.cmp(T_NE, r, nl);
@@ -23810,14 +23972,14 @@ extend<const B: usize> Prover<B> {
         key: u64,
         sp: tok::Span,
     ) u32 {
-        let rv = *cb.rvalues.at(rid as usize);
+        let rv = cb.rvalue(rid);
         let (w, sg) = self.ty_of(cm, rv.target);
         if rv.kind == ir::RV_DISCRIMINANT && w > W_BOOL && w <= 64 {
             let x = self.read_place(cb, cm, state, rv.a, all);
             // A variant literal's: its variant's tag.
             let xt = self.tm.at(x);
             if xt.op == T_AGG && !xt.k.is_zero() {
-                let (dm, dn) = self.decl_of(cm, cb.places.at(rv.a as usize).ty);
+                let (dm, dn) = self.decl_of(cm, cb.place(rv.a).ty);
                 let vi = (xt.k - Num::<B>::one()).to_i64();
                 let mut tag = vi;
                 let mut neg = false;
@@ -23842,7 +24004,7 @@ extend<const B: usize> Prover<B> {
                 x
             };
             let t = self.tm.make(Term::<B> { k: Num::<B>::zero(), a: tx, b: 0, op: T_TAG, w: w, sg: sg });
-            let (dm, dn) = self.decl_of(cm, cb.places.at(rv.a as usize).ty);
+            let (dm, dn) = self.decl_of(cm, cb.place(rv.a).ty);
             if self.vleaf.contains_key(&x) {
                 self.variant_facts(x, t, NONE, 0, dm, dn);
             }
@@ -23864,7 +24026,7 @@ extend<const B: usize> Prover<B> {
             let x = self.operand(cb, cm, state, rv.a, all);
             // A mutable view (`b` 2) borrows the array: what the borrower writes, the array holds after it,
             // so the array's value is unknown from here on (the view keeps the one it had).
-            let op = *cb.operands.at(rv.a as usize);
+            let op = cb.operand(rv.a);
             if rv.b == 2 && op.kind != ir::OP_CONST {
                 self.write_place(cb, cm, state, op.data, NONE, all);
             }
@@ -23888,17 +24050,24 @@ extend<const B: usize> Prover<B> {
                     return sv;
                 }
             }
+            let own = !all && cb as *const ir::CoreBody == self.b;
+            if own && self.facts_on && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && rv.b == 0 && rid < 0x00FFFFFF {
+                let fw = self.float_w(cm, rv.target);
+                if fw != 0 && x != NONE {
+                    self.note_float_facts(ir::FACT_FLOAT_RV, rid, pc, x, fw);
+                }
+            }
             return x;
         }
         if !all && (rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_SLICE) {
-            let p = *cb.places.at(rv.a as usize);
+            let p = cb.place(rv.a);
             self.static_ref(cb, pc, &p, sp);
             // A `&mut` through a raw pointer writes where the pointer points: outside the blocks a shared
             // parameter lends (`next_write`).
             let mut rd = NONE;
             if self.omi_lend && rv.kind == ir::RV_REF && rv.b != 0 {
                 for j in 0..p.proj_len {
-                    if cb.projections.at((p.proj_start + j) as usize).kind == ir::PJ_DEREF && self.raw_ptr_ty(
+                    if cb.proj(p.proj_start + j).kind == ir::PJ_DEREF && self.raw_ptr_ty(
                         cm,
                         self.proj_base_ty(cb, &p, j),
                     ) {
@@ -23908,7 +24077,7 @@ extend<const B: usize> Prover<B> {
             }
             if rd != NONE {
                 let q = self.read_prefix(cb, cm, state, &p, rd, false);
-                let g = self.own_cover(q, cm, cb.projections.at((p.proj_start + rd) as usize).ty);
+                let g = self.own_cover(q, cm, cb.proj(p.proj_start + rd).ty);
                 self.oblige(
                     pc,
                     g,
@@ -23921,8 +24090,13 @@ extend<const B: usize> Prover<B> {
                 );
             }
         }
+        let rpl = if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_SLICE {
+            cb.place(rv.a)
+        } else {
+            ir::Place { base: 0, proj_start: 0, proj_len: 0, ty: TYPE_NONE }
+        };
         // A `&mut` of a local or of a member lent to one call escapes at the call (`call`), for the call.
-        let lent = !all && rv.kind == ir::RV_REF && (rv.b != 0 && member_place(cb, cb.places.at(rv.a as usize)) && self.dest_tmp != NONE && self.scoped[self.dest_tmp as usize] || self.in_vborrow);
+        let lent = !all && rv.kind == ir::RV_REF && (rv.b != 0 && member_place(cb, &rpl) && self.dest_tmp != NONE && self.scoped[self.dest_tmp as usize] || self.in_vborrow);
         let lazy = rv.kind == ir::RV_REF && self.dest_tmp != NONE && self.lazy[self.dest_tmp as usize];
         // A shared borrow of a cell-free place (`no_cell`) lets nothing write it, where the body makes no
         // pointer from a reference (`ptr_cast`); a shared borrow only a ghost call reads (`ghost_tmp`)
@@ -23930,15 +24104,14 @@ extend<const B: usize> Prover<B> {
         let ghost_ro = !all && rv.kind == ir::RV_REF && rv.b == 0 && self.dest_tmp != NONE && self.ghost_tmp[self.dest_tmp as usize];
         let ro = ghost_ro || !all && rv.kind == ir::RV_REF && rv.b == 0 && !self.ptr_cast && (self.cell_free_of(
             cm,
-            cb.places.at(rv.a as usize).ty,
+            rpl.ty,
             NODE_NONE,
         ) || self.dest_tmp != NONE && self.cell_tmp[self.dest_tmp as usize]);
         if !all && !lent && !lazy && !ro && (rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_SLICE) && !self.owned_elem(
             cb,
-            cb.places.at(rv.a as usize),
+            &rpl,
         ) {
-            let p = *cb.places.at(rv.a as usize);
-            self.borrow_reach(cb, cm, state, &p);
+            self.borrow_reach(cb, cm, state, &rpl);
         }
         if !all && rv.kind == ir::RV_CAST {
             let x = self.operand(cb, cm, state, rv.a, all);
@@ -23946,9 +24119,9 @@ extend<const B: usize> Prover<B> {
         }
         if !all && rv.kind == ir::RV_CLOSURE {
             for j in rv.a..rv.a + rv.b {
-                let op = *cb.operands.at(cb.oper_pool[j as usize] as usize);
+                let op = cb.operand(cb.oper_arg(j as usize));
                 if op.kind != ir::OP_CONST {
-                    self.escape(cb.places.at(op.data as usize).base);
+                    self.escape(cb.place(op.data).base);
                 }
             }
         }
@@ -23958,7 +24131,7 @@ extend<const B: usize> Prover<B> {
         // A raw address of a member of a local, or through the `&mut` of a local or a slot: the reference to
         // it (`place_ref`), which a write through the pointer finds (`ptr_target`).
         if rv.kind == ir::RV_ADDR {
-            let p = *cb.places.at(rv.a as usize);
+            let p = cb.place(rv.a);
             let pr = self.place_ref_in(cb, cm, state, &p, all);
             if pr != NONE {
                 return pr;
@@ -23986,7 +24159,7 @@ extend<const B: usize> Prover<B> {
             return self.tm.unary(T_REF, v, W_OTHER, false);
         }
         if rv.kind == ir::RV_REF {
-            let p = *cb.places.at(rv.a as usize);
+            let p = cb.place(rv.a);
             if rv.b != 0 {
                 let ma = self.maddr_of(cb, cm, state, &p, all);
                 if ma != NONE {
@@ -23996,9 +24169,7 @@ extend<const B: usize> Prover<B> {
             // In a definition's walk a `&mut` of a local, or a reborrow of a `&mut` parameter (`byval`), is
             // one of its own frame: marked 1.
             let own = all && self.def_walk && rv.b != 0;
-            if own && p.proj_len == 1 && cb.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF && self.byval.contains(
-                &p.base,
-            ) {
+            if own && p.proj_len == 1 && cb.proj(p.proj_start).kind == ir::PJ_DEREF && self.byval.contains(&p.base) {
                 return self.tm.make(
                     Term::<B> { k: Num::<B>::zero(), a: p.base, b: 1, op: T_MREF, w: W_OTHER, sg: false },
                 );
@@ -24017,21 +24188,18 @@ extend<const B: usize> Prover<B> {
                         },
                     );
                 }
-                if !self.ptr_cast && (self.frozen(cm, cb.locals.at(p.base as usize).ty) || self.container(
-                    cm,
-                    cb.locals.at(p.base as usize).ty,
-                )) {
+                if !self.ptr_cast && (self.frozen(cm, cb.local(p.base).ty) || self.container(cm, cb.local(p.base).ty)) {
                     return self.tm.unary(T_REF, v, W_OTHER, false);
                 }
             }
             // A shared reference to a member of a frozen local (`&s[7]`, `&p.x`) refers to the member's value.
             if rv.b == 0 && p.proj_len != 0 && !self.ptr_cast && (all || self.tracked[p.base as usize]) && self.frozen(
                 cm,
-                cb.locals.at(p.base as usize).ty,
+                cb.local(p.base).ty,
             ) {
                 let mut direct = true;
                 for j in 0..p.proj_len {
-                    direct = direct && cb.projections.at((p.proj_start + j) as usize).kind != ir::PJ_DEREF;
+                    direct = direct && cb.proj(p.proj_start + j).kind != ir::PJ_DEREF;
                 }
                 if direct {
                     let v = self.read_place(cb, cm, state, rv.a, all);
@@ -24040,22 +24208,19 @@ extend<const B: usize> Prover<B> {
             }
             // A shared reference to a member of the frozen value a shared reference refers to (`Some(a)` of a
             // `switch` on `self: &Option<T>`) refers to the member's value.
-            if rv.b == 0 && p.proj_len >= 2 && cb.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF && !self.ptr_cast && (all || self.tracked[p.base as usize]) && !self.has_deref(
+            if rv.b == 0 && p.proj_len >= 2 && cb.proj(p.proj_start).kind == ir::PJ_DEREF && !self.ptr_cast && (all || self.tracked[p.base as usize]) && !self.has_deref(
                 cb,
                 &p,
                 1,
             ) {
                 let v0 = self.local_val(cb, cm, state, p.base);
-                if v0 != NONE && self.tm.at(v0).op == T_REF && self.frozen(
-                    cm,
-                    cb.projections.at(p.proj_start as usize).ty,
-                ) {
+                if v0 != NONE && self.tm.at(v0).op == T_REF && self.frozen(cm, cb.proj(p.proj_start).ty) {
                     let v = self.read_place(cb, cm, state, rv.a, all);
                     return self.tm.unary(T_REF, v, W_OTHER, false);
                 }
             }
             // A shared reborrow `&*x` of a reference to a frozen value is that reference.
-            if rv.b == 0 && p.proj_len == 1 && cb.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF && (all || self.tracked[p.base as usize]) {
+            if rv.b == 0 && p.proj_len == 1 && cb.proj(p.proj_start).kind == ir::PJ_DEREF && (all || self.tracked[p.base as usize]) {
                 let v = self.local_val(cb, cm, state, p.base);
                 if v != NONE && self.tm.at(v).op == T_REF {
                     return v;
@@ -24080,11 +24245,11 @@ extend<const B: usize> Prover<B> {
             self.ref_locals.push(0);
             self.ref_locals.push(p.base as u64 << 32 | state[p.base as usize] as u64);
             for j in 0..p.proj_len {
-                let pj = *cb.projections.at((p.proj_start + j) as usize);
+                let pj = cb.proj(p.proj_start + j);
                 if pj.kind == ir::PJ_INDEX_OP {
-                    let op = *cb.operands.at(pj.data as usize);
-                    let l = cb.places.at(op.data as usize).base as usize;
-                    plain = plain && (op.kind == ir::OP_CONST || cb.places.at(op.data as usize).proj_len == 0 && l < state.len() && state[l] != NONE);
+                    let op = cb.operand(pj.data);
+                    let l = cb.place(op.data).base as usize;
+                    plain = plain && (op.kind == ir::OP_CONST || cb.place(op.data).proj_len == 0 && l < state.len() && state[l] != NONE);
                     if plain && op.kind != ir::OP_CONST {
                         self.ref_locals.push(l as u64 << 32 | state[l] as u64);
                     }
@@ -24102,8 +24267,8 @@ extend<const B: usize> Prover<B> {
         }
         if rv.kind == ir::RV_AGGREGATE && !all {
             for j in rv.a..rv.a + rv.b {
-                let o = cb.oper_pool[j as usize];
-                if o != ir::IR_NONE && cb.operands.at(o as usize).kind != ir::OP_CONST {
+                let o = cb.oper_arg(j as usize);
+                if o != ir::IR_NONE && cb.operand(o).kind != ir::OP_CONST {
                     let x = self.operand(cb, cm, state, o, all);
                     self.leak(x);
                 }
@@ -24117,7 +24282,7 @@ extend<const B: usize> Prover<B> {
             if vi >= 0 {
                 let mut xs = Vector::<u32>::with_capacity(rv.b as usize);
                 for j in rv.a..rv.a + rv.b {
-                    let o = cb.oper_pool[j as usize];
+                    let o = cb.oper_arg(j as usize);
                     xs.push(
                         if o == ir::IR_NONE {
                             self.tm.var(W_OTHER, false)
@@ -24150,7 +24315,7 @@ extend<const B: usize> Prover<B> {
             }
             let un = rv.c == ir::AGG_STRUCT && self.is_union_ty(cm, rv.target);
             for j in rv.a..rv.a + rv.b {
-                let o = cb.oper_pool[j as usize];
+                let o = cb.oper_arg(j as usize);
                 // An omitted member holds zero: the lowering zero-fills it. A union's other members hold the
                 // given one's bytes (`union_coherence`).
                 let z = if o != ir::IR_NONE || un {
@@ -24166,8 +24331,8 @@ extend<const B: usize> Prover<B> {
                 xs.push(
                     if o == ir::IR_NONE {
                         pick(z != NONE, z, self.tm.var(W_OTHER, false))
-                    } else if ety != TYPE_NONE && cb.operands.at(o as usize).kind == ir::OP_CONST {
-                        self.constant(cb, cm, cb.operands.at(o as usize).data, ety)
+                    } else if ety != TYPE_NONE && cb.operand(o).kind == ir::OP_CONST {
+                        self.constant(cb, cm, cb.operand(o).data, ety)
                     } else {
                         self.operand(cb, cm, state, o, all)
                     },
@@ -24237,7 +24402,7 @@ extend<const B: usize> Prover<B> {
             };
         }
         if rv.kind == ir::RV_LEN {
-            let at = cb.places.at(rv.a as usize).ty;
+            let at = cb.place(rv.a).ty;
             let n = self.array_len(cm, at);
             if n >= 0 && w > W_BOOL {
                 return self.tm.int(wide::<B>(n), w, sg);
@@ -24254,7 +24419,7 @@ extend<const B: usize> Prover<B> {
         if rv.kind == ir::RV_UNARY {
             let x = self.operand(cb, cm, state, rv.a, all);
             let op = rv.b as u8;
-            let fw = self.float_w(cm, cb.operands.at(rv.a as usize).ty);
+            let fw = self.float_w(cm, cb.operand(rv.a).ty);
             if fw != 0 {
                 return if op == tt::TokenType::Minus as u8 {
                     self.tm.fneg(x, fw)
@@ -24267,6 +24432,13 @@ extend<const B: usize> Prover<B> {
             }
             if op == tt::TokenType::Minus as u8 && self.tm.is_int(x) && w > W_BOOL {
                 let e = self.tm.neg(x, w, sg);
+                let own = !all && cb as *const ir::CoreBody == self.b;
+                if own && self.facts_on && !self.facts_only && !exact_w(w) && w <= 64 && rid < ir::FACT_VAL_MASK {
+                    let fits = self.tm.in_range(e);
+                    if sg {
+                        self.note_check(true, ir::FACT_ARITH_NSW | rid, pc, fits);
+                    }
+                }
                 return self.checked(e, pc, ovf, key, sp);
             }
             if op == tt::TokenType::Tilde as u8 && self.tm.is_int(x) && w > W_BOOL && !exact_w(w) {
@@ -24278,10 +24450,18 @@ extend<const B: usize> Prover<B> {
             let x = self.operand(cb, cm, state, rv.a, all);
             let y = self.operand(cb, cm, state, rv.b, all);
             let op = rv.c;
-            let xty = cb.operands.at(rv.a as usize).ty;
+            let xty = cb.operand(rv.a).ty;
             let fw = self.float_w(cm, xty);
             if fw != 0 {
-                return self.float_binary(cb, op, x, y, fw, w, sg);
+                let r = self.float_binary(cb, op, x, y, fw, w, sg);
+                let own = !all && cb as *const ir::CoreBody == self.b;
+                if own && self.facts_on && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && self.float_w(
+                    cm,
+                    rv.target,
+                ) == fw && rid < 0x00FFFFFF {
+                    self.note_float_facts(ir::FACT_FLOAT_RV, rid, pc, r, fw);
+                }
+                return r;
             }
             if (op == tt::TokenType::Plus as u8 || op == tt::TokenType::Minus as u8) && xty != TYPE_NONE && self.ast_of(
                 cm,
@@ -24305,25 +24485,21 @@ extend<const B: usize> Prover<B> {
                     if to == T_MUL {
                         self.product_facts(pc, e);
                     }
-                    let nf0 = self.failed.len();
-                    let res = self.checked(e, pc, ovf, key, sp);
-                    if ovf == OVF_PROVE && own && self.facts_on && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && !exact_w(
-                        w,
-                    ) && !self.chk_dead.contains_key(&rid) {
-                        if res == e && self.failed.len() == nf0 && !self.over {
-                            self.chk_ok.insert(rid, true);
+                    if own && self.facts_on && !self.facts_only && !exact_w(w) && w <= 64 && rid < ir::FACT_VAL_MASK {
+                        let fits = self.tm.in_range(e);
+                        if sg {
+                            self.note_check(true, ir::FACT_ARITH_NSW | rid, pc, fits);
                         } else {
-                            let _ = self.chk_ok.remove(&rid);
-                            self.chk_dead.insert(rid, true);
+                            self.note_check(true, ir::FACT_ARITH_NUW | rid, pc, fits);
                         }
                     }
-                    return res;
+                    return self.checked(e, pc, ovf, key, sp);
                 }
                 if op == tt::TokenType::Slash as u8 || op == tt::TokenType::Percent as u8 {
                     // A zero divisor traps in every profile: past the operation it is not zero.
                     let z = self.tm.int(Num::<B>::zero(), self.tm.at(y).w, self.tm.at(y).sg);
                     let nz = self.tm.cmp(T_NE, y, z);
-                    if self.bin_facts && !exact_w(w) && cb.operands.at(rv.b as usize).kind != ir::OP_CONST {
+                    if self.bin_facts && !exact_w(w) && cb.operand(rv.b).kind != ir::OP_CONST {
                         let safe = if sg {
                             let (lo, _hi) = Terms::<B>::range(w, sg);
                             let xx = self.tm.at(x);
@@ -24340,7 +24516,13 @@ extend<const B: usize> Prover<B> {
                         self.note_check(own, rid, pc, safe);
                     }
                     self.check_fact(pc, nz, key, sp);
-                    return self.divided(pc, op == tt::TokenType::Slash as u8, x, y, w, sg);
+                    let qr = self.divided(pc, op == tt::TokenType::Slash as u8, x, y, w, sg);
+                    if op == tt::TokenType::Slash as u8 && own && self.facts_on && !self.facts_only && !exact_w(w) && w <= 64 && rid < ir::FACT_VAL_MASK {
+                        let qy = self.tm.arith(T_MUL, qr, y, w, sg);
+                        let ex = self.tm.cmp(T_EQ, x, qy);
+                        self.note_check(true, ir::FACT_DIV_EXACT | rid, pc, ex);
+                    }
+                    return qr;
                 }
                 let bo = if op == tt::TokenType::Ampersand as u8 {
                     T_BAND
@@ -24374,7 +24556,7 @@ extend<const B: usize> Prover<B> {
                     let wv = self.tm.int(wide::<B>(bw), yx.w, yx.sg);
                     let c1 = self.tm.cmp(T_LE, z, y);
                     let c2 = self.tm.cmp(T_LT, y, wv);
-                    if self.bin_facts && !exact_w(bw) && cb.operands.at(rv.b as usize).kind != ir::OP_CONST {
+                    if self.bin_facts && !exact_w(bw) && cb.operand(rv.b).kind != ir::OP_CONST {
                         let sc = self.tm.and(c1, c2);
                         self.note_check(own, rid, pc, sc);
                     }
@@ -24415,7 +24597,7 @@ extend<const B: usize> Prover<B> {
             // `ensures`, `T::equiv` of the two.
             let ghost_eq = self.clause_cb == cb as *const ir::CoreBody || self.is_ghost(cb.owner) || self.in_ghost && self.b == cb as *const ir::CoreBody;
             if !ghost_eq && !ints && !bools && (op == tt::TokenType::EqualEqual as u8 || op == tt::TokenType::BangEqual as u8) {
-                let (m2, t2) = self.resolve(cm, cb.operands.at(rv.a as usize).ty);
+                let (m2, t2) = self.resolve(cm, cb.operand(rv.a).ty);
                 if t2 != TYPE_NONE && self.ast_of(m2).type_at(t2).kind == TypeKind::TYPE_GENERIC {
                     let e = self.equiv_term(m2, t2, x, y);
                     return pick(op == tt::TokenType::EqualEqual as u8, e, self.tm.not(e));
@@ -24425,7 +24607,7 @@ extend<const B: usize> Prover<B> {
             if !ints && !bools && (op == tt::TokenType::EqualEqual as u8 || op == tt::TokenType::BangEqual as u8) && self.tm.at(
                 x,
             ).w == W_OTHER && self.tm.at(y).w == W_OTHER {
-                let ot = cb.operands.at(rv.a as usize).ty;
+                let ot = cb.operand(rv.a).ty;
                 let et = self.seq_elem(cm, ot);
                 let (kt, vt) = self.dict_types(cm, ot);
                 // A struct's equality holds where its members' does (`struct_ext`); a sequence's and a dict's
@@ -24480,10 +24662,10 @@ extend<const B: usize> Prover<B> {
             }
         }
         // A cast from a pointer or a reference to a pointer keeps the address, which a reference's is not null.
-        if rv.kind == ir::RV_CAST && rv.target != TYPE_NONE && cb.operands.at(rv.a as usize).ty != TYPE_NONE && self.ast_of(
-            cm,
-        ).type_at(rv.target).kind == TypeKind::TYPE_POINTER {
-            let sk = self.ast_of(cm).type_at(cb.operands.at(rv.a as usize).ty).kind;
+        if rv.kind == ir::RV_CAST && rv.target != TYPE_NONE && cb.operand(rv.a).ty != TYPE_NONE && self.ast_of(cm).type_at(
+            rv.target,
+        ).kind == TypeKind::TYPE_POINTER {
+            let sk = self.ast_of(cm).type_at(cb.operand(rv.a).ty).kind;
             if sk == TypeKind::TYPE_POINTER {
                 return self.operand(cb, cm, state, rv.a, all);
             }
@@ -24502,7 +24684,7 @@ extend<const B: usize> Prover<B> {
         if rv.kind == ir::RV_CAST && (rv.b == ir::CAST_NUMERIC as u32 || rv.b == ir::CAST_UNCHECKED as u32) && (self.float_w(
             cm,
             rv.target,
-        ) != 0 || self.float_w(cm, cb.operands.at(rv.a as usize).ty) != 0) {
+        ) != 0 || self.float_w(cm, cb.operand(rv.a).ty) != 0) {
             let x = self.operand(cb, cm, state, rv.a, all);
             return self.float_cast(cb, cm, pc, &rv, x, w, sg, ovf, key, sp);
         }
@@ -24514,9 +24696,9 @@ extend<const B: usize> Prover<B> {
             return self.tm.call(skey_mix(MASK_BITS_KEY, pick(w == W_OTHER, 1u64, 0u64)), &xs, w, sg);
         }
         // A pointer's address (`p as usize`).
-        if rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC as u32 && w == self.pw && !sg && cb.operands.at(
-            rv.a as usize,
-        ).ty != TYPE_NONE && self.ast_of(cm).type_at(cb.operands.at(rv.a as usize).ty).kind == TypeKind::TYPE_POINTER {
+        if rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC as u32 && w == self.pw && !sg && cb.operand(rv.a).ty != TYPE_NONE && self.ast_of(
+            cm,
+        ).type_at(cb.operand(rv.a).ty).kind == TypeKind::TYPE_POINTER {
             let x = self.operand(cb, cm, state, rv.a, all);
             return self.ptr_addr(x);
         }
@@ -24614,7 +24796,7 @@ extend<const B: usize> Prover<B> {
         }
         // `likely(c)` and `unlikely(c)` are `c`.
         if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_LIKELY || rv.c == ir::IN_UNLIKELY) && rv.b == 1 {
-            return self.operand(cb, cm, state, cb.oper_pool[rv.a as usize], all);
+            return self.operand(cb, cm, state, cb.oper_arg(rv.a as usize), all);
         }
         // A safepoint's report: 0, the path that goes on. Its cancellation, 1, unwinds as a panic does, which
         // the check at the safepoint covers (`statement`).
@@ -24624,8 +24806,8 @@ extend<const B: usize> Prover<B> {
         // A strip-mined loop's chunk end (`IN_CHUNK(i, end)`): where `i < end`, a value above `i` and at most
         // `end`.
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_CHUNK && rv.b == 2 && w > W_BOOL {
-            let x = self.operand(cb, cm, state, cb.oper_pool[rv.a as usize], all);
-            let y = self.operand(cb, cm, state, cb.oper_pool[(rv.a + 1) as usize], all);
+            let x = self.operand(cb, cm, state, cb.oper_arg(rv.a as usize), all);
+            let y = self.operand(cb, cm, state, cb.oper_arg((rv.a + 1) as usize), all);
             // A definition's walk reads one chunk to the end: the chunks only place the preemption points,
             // which do nothing here (the safepoint reports 0), so each choice computes the same values,
             // and a loop the arguments fix keeps its trip count.
@@ -24641,10 +24823,10 @@ extend<const B: usize> Prover<B> {
             return r;
         }
         if rv.kind == ir::RV_INTRINSIC && ir::is_check(rv.c) && rv.b >= 2 {
-            let x = self.operand(cb, cm, state, cb.oper_pool[rv.a as usize], all);
-            let y = self.operand(cb, cm, state, cb.oper_pool[(rv.a + 1) as usize], all);
+            let x = self.operand(cb, cm, state, cb.oper_arg(rv.a as usize), all);
+            let y = self.operand(cb, cm, state, cb.oper_arg((rv.a + 1) as usize), all);
             let z = if rv.b >= 3 {
-                self.operand(cb, cm, state, cb.oper_pool[(rv.a + 2) as usize], all)
+                self.operand(cb, cm, state, cb.oper_arg((rv.a + 2) as usize), all)
             } else {
                 NONE
             };
@@ -24717,7 +24899,7 @@ extend<const B: usize> Prover<B> {
     // The length and the view of container place `pl` of body `cb` (an array of a known length, a
     // view, a vector, a string); NONE both for another one.
     fn cont_view(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, pl: u32) (u32, u32) {
-        let ty = cb.places.at(pl as usize).ty;
+        let ty = cb.place(pl).ty;
         let n = self.array_len(cm, ty);
         let v = self.read_place(cb, cm, state, pl, false);
         if n >= 0 {
@@ -24806,7 +24988,7 @@ extend<const B: usize> Prover<B> {
         let s0 = self.wsp;
         if !all {
             self.wpc = pc;
-            self.wsp = cb.statements.at(sid as usize).span;
+            self.wsp = cb.stmt(sid).span;
         }
         self.statement_in(cb, cm, state, pc, sid, all, ovf);
         self.wpc = w0;
@@ -24823,7 +25005,7 @@ extend<const B: usize> Prover<B> {
         all: bool,
         ovf: u8,
     ) {
-        let s = *cb.statements.at(sid as usize);
+        let s = cb.stmt(sid);
         // A local's storage starts again (a loop's local): no reference reaches it yet.
         if s.kind == ir::ST_STORAGE_LIVE && !all {
             self.unescape(s.a);
@@ -24832,14 +25014,14 @@ extend<const B: usize> Prover<B> {
             return;
         }
 
-        let rv = *cb.rvalues.at(s.rvalue as usize);
+        let rv = cb.rvalue(s.rvalue);
         if !all && rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE) {
             self.mem_event(cb, cm, state);
         }
         // A borrow whose references end with a call: open until that call returns (`chain_close`).
         if !all && rv.kind == ir::RV_REF {
             if let Some(e) = self.chain_end.get(&sid) {
-                let l = cb.places.at(rv.a as usize).base;
+                let l = cb.place(rv.a).base;
                 if self.chain_only[l as usize] {
                     self.copen.push(l as u64 << 32 | (*e) as u64);
                 }
@@ -24892,16 +25074,16 @@ extend<const B: usize> Prover<B> {
             );
             Self::inv_proved(pc, &fs);
         }
-        let dp = *cb.places.at(s.place as usize);
+        let dp = cb.place(s.place);
         self.dest_tmp = pick(dp.proj_len == 0, dp.base, NONE);
         self.in_vborrow = self.vborrow.contains_key(&sid);
         let v0 = self.rvalue(cb, cm, state, pc, s.rvalue, all, ovf, OB_OVERFLOW << 56 | sid as u64, s.span);
         self.dest_tmp = NONE;
         self.in_vborrow = false;
-        let v = if !all && (rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST) && cb.operands.at(rv.a as usize).kind != ir::OP_CONST {
-            let sp = *cb.places.at(cb.operands.at(rv.a as usize).data as usize);
-            let sty = if sp.proj_len == 0 && sp.base as usize < cb.locals.len() {
-                cb.locals.at(sp.base as usize).ty
+        let v = if !all && (rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST) && cb.operand(rv.a).kind != ir::OP_CONST {
+            let sp = cb.place(cb.operand(rv.a).data);
+            let sty = if sp.proj_len == 0 && sp.base as usize < cb.locals_len() {
+                cb.local(sp.base).ty
             } else {
                 sp.ty
             };
@@ -24926,7 +25108,7 @@ extend<const B: usize> Prover<B> {
             dp.proj_len
         };
         let fty = if fk < dp.proj_len && !self.has_deref(cb, &dp, fk + 1) && !self.mem_from(cb, &dp, fk + 1) {
-            cb.projections.at((dp.proj_start + fk) as usize).ty
+            cb.proj(dp.proj_start + fk).ty
         } else {
             TYPE_NONE
         };
@@ -24988,15 +25170,16 @@ extend<const B: usize> Prover<B> {
         }
         // A whole local of a type that holds a block, assigned elsewhere: moved, it holds no value.
         if !all && s.kind == ir::ST_ASSIGN && self.inv_locs.len() != 0 {
-            let rv = *cb.rvalues.at(s.rvalue as usize);
+            let rv = cb.rvalue(s.rvalue);
             if rv.kind == ir::RV_USE && rv.b == 0 {
-                let op = *cb.operands.at(rv.a as usize);
-                if op.kind != ir::OP_CONST && cb.places.at(op.data as usize).proj_len == 0 {
-                    let l = cb.places.at(op.data as usize).base;
-                    let lt = cb.locals.at(l as usize).ty;
-                    if l != cb.places.at(s.place as usize).base && self.inv_locs.contains(&l) && self.ast_of(cm).type_at(
+                let op = cb.operand(rv.a);
+                if op.kind != ir::OP_CONST && cb.place(op.data).proj_len == 0 {
+                    let l = cb.place(op.data).base;
+                    let lt = cb.local(l).ty;
+                    if l != cb.place(s.place).base && self.inv_locs.contains(&l) && self.ast_of(cm).type_at(lt).kind != TypeKind::TYPE_REFERENCE && self.inv_owns(
+                        cm,
                         lt,
-                    ).kind != TypeKind::TYPE_REFERENCE && self.inv_owns(cm, lt) {
+                    ) {
                         state.set(l as usize, NONE);
                     }
                 }
@@ -25041,14 +25224,14 @@ extend<const B: usize> Prover<B> {
     ) {
         let d = self.operand(cb, cm, state, t.a, all);
         // A float's patterns are not its encodings: its edges are unknown.
-        let dx = if self.float_w(cm, cb.operands.at(t.a as usize).ty) != 0 {
+        let dx = if self.float_w(cm, cb.operand(t.a).ty) != 0 {
             Term::<B> { k: Num::<B>::zero(), a: 0, b: 0, op: T_VAR, w: W_OTHER, sg: false }
         } else {
             self.tm.at(d)
         };
         let mut other = self.tm.boolean(true);
         for j in t.sw_start..t.sw_start + t.sw_len {
-            let pr = cb.switch_pool[j as usize];
+            let pr = cb.switch_pair(j as usize);
             let tgt = (pr & 0xFFFFFFFFu64) as u32;
             let val = (pr >> 32) as u32;
             let c = if dx.w == W_BOOL {
@@ -25146,14 +25329,14 @@ extend<const B: usize> Prover<B> {
             return;
         }
         let mut frame = Vector::<u32>::new();
-        fill(&mut frame, cb.locals.len() + 1);
-        frame.set(cb.locals.len(), state[state.len() - 1]);
+        fill(&mut frame, cb.locals_len() + 1);
+        frame.set(cb.locals_len(), state[state.len() - 1]);
         // A `&mut` parameter holds the value its argument refers to (`call_value`), read and written in its
         // slot (`byval`).
         let mut bv = Vector::<u32>::new();
         for j in 0..xs.len() {
             let l = cb.returns as usize + j;
-            let lt = *self.ast_of(d.module).type_at(cb.locals.at(l).ty);
+            let lt = *self.ast_of(d.module).type_at(cb.local(l as u32).ty);
             if !axiom && lt.kind == TypeKind::TYPE_REFERENCE && lt.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 && self.tm.at(
                 xs[j],
             ).op == T_REF {
@@ -25169,9 +25352,9 @@ extend<const B: usize> Prover<B> {
         }
         // The type of the value defined: the result's, or the referent's of that parameter.
         let vty = if outp == NONE {
-            cb.locals.at(0).ty
+            cb.local(0).ty
         } else {
-            self.ast_of(d.module).type_at(cb.locals.at((cb.returns + outp) as usize).ty).as_data.elem
+            self.ast_of(d.module).type_at(cb.local(cb.returns + outp).ty).as_data.elem
         };
         let site = ir::ContractSite { chain: cb.entry, check: NONE, kind: CT_ENSURES, value: ir::IR_NONE };
         let mut leaves = Vector::<u64>::new();
@@ -25586,7 +25769,34 @@ extend<const B: usize> Prover<B> {
             },
         );
         let fpc = self.fp_pc;
+        let diff_body = cb as *const ir::CoreBody != self.b;
+        let saved_esc = if diff_body {
+            replace(&mut self.esc, Vector::<u32>::new())
+        } else {
+            Vector::<u32>::new()
+        };
+        let saved_aesc = if diff_body {
+            replace(&mut self.aesc, Vector::<u32>::new())
+        } else {
+            Vector::<u32>::new()
+        };
+        let saved_views = if diff_body {
+            replace(&mut self.views, Vector::<u64>::new())
+        } else {
+            Vector::<u64>::new()
+        };
+        let saved_pend = if diff_body {
+            self.pend.clone()
+        } else {
+            Vector::<u64>::new()
+        };
         let r = self.chain_walk(cb, cm, s, state, pc, all, wsp, leaves_out);
+        if diff_body {
+            self.esc = saved_esc;
+            self.aesc = saved_aesc;
+            self.views = saved_views;
+            self.pend = saved_pend;
+        }
         self.fp_pc = fpc;
         self.clause_cb = oc;
         return r;
@@ -25751,10 +25961,10 @@ extend<const B: usize> Prover<B> {
                     continue;
                 }
             }
-            let bb = *cb.blocks.at(sb.blk as usize);
+            let bb = cb.block(sb.blk);
             let n0 = full.len();
             for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let st = *cb.statements.at(sid as usize);
+                let st = cb.stmt(sid);
                 if st.kind != ir::ST_ASSIGN {
                     continue;
                 }
@@ -25896,7 +26106,7 @@ extend<const B: usize> Prover<B> {
         if d.node == NODE_NONE || d.node != self.trigd || d.module as i32 != self.trigm || t.args_len != 1 || t.dests_len != 1 {
             return NONE;
         }
-        let v = self.operand(cb, cm, state, cb.oper_pool[t.args_start as usize], all);
+        let v = self.operand(cb, cm, state, cb.oper_arg(t.args_start as usize), all);
         if self.utrig_on && !self.utrig.contains(&v) {
             self.utrig.push(v);
         }
@@ -25953,7 +26163,7 @@ extend<const B: usize> Prover<B> {
             // callee whose footprint is empty (`foot_of`) writes none.
             if self.def_walk && self.call_wrote && self.may_write(cb, t) {
                 for j in 0..t.args_len {
-                    let op = *cb.operands.at(cb.oper_pool[(t.args_start + j) as usize] as usize);
+                    let op = cb.operand(cb.oper_arg((t.args_start + j) as usize));
                     let mv = if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
                         0u8
                     } else {
@@ -25970,10 +26180,10 @@ extend<const B: usize> Prover<B> {
         }
         self.give_back(cb, state, &back, all);
         if t.dests_len == 1 {
-            self.write_place(cb, cm, state, cb.dest_pool[t.dests_start as usize], r, all);
+            self.write_place(cb, cm, state, cb.dest_arg(t.dests_start as usize), r, all);
         } else {
             for j in t.dests_start..t.dests_start + t.dests_len {
-                self.write_place(cb, cm, state, cb.dest_pool[j as usize], NONE, all);
+                self.write_place(cb, cm, state, cb.dest_arg(j as usize), NONE, all);
             }
         }
     }
@@ -26051,11 +26261,11 @@ extend<const B: usize> Prover<B> {
             }
         }
         let mut frame = Vector::<u32>::new();
-        fill(&mut frame, ccb.locals.len() + 1);
-        frame.set(ccb.locals.len(), state[state.len() - 1]);
+        fill(&mut frame, ccb.locals_len() + 1);
+        frame.set(ccb.locals_len(), state[state.len() - 1]);
         for j in 0..t.args_len {
-            if ccb.returns + j < ccb.locals.len() as u32 {
-                let x = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + j) as usize], all);
+            if ccb.returns + j < ccb.locals_len() as u32 {
+                let x = self.operand(cb, cm, state, cb.oper_arg((t.args_start + j) as usize), all);
                 frame.set((ccb.returns + j) as usize, self.implicit_ref(cb, t, j, x));
             }
         }
@@ -26085,7 +26295,7 @@ extend<const B: usize> Prover<B> {
             let s = ccb.contracts[j];
             if (s.kind == CT_OLD || s.kind == CT_OLD_RUN) && s.value != ir::IR_NONE {
                 let (_f, v) = self.chain(ccb, dm, s, &frame, &mut none, true, sp);
-                let o = ccb.places.at(ccb.operands.at(s.value as usize).data as usize).base;
+                let o = ccb.place(ccb.operand(s.value).data).base;
                 if v != NONE {
                     frame.set(o as usize, v);
                 }
@@ -26265,8 +26475,8 @@ extend<const B: usize> Prover<B> {
         j: u32,
         all: bool,
     ) (u64, TypeId) {
-        let oid = cb.oper_pool[(t.args_start + j) as usize];
-        let op = *cb.operands.at(oid as usize);
+        let oid = cb.oper_arg((t.args_start + j) as usize);
+        let op = cb.operand(oid);
         if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
             return MA_UNKNOWN, TYPE_NONE;
         }
@@ -26316,8 +26526,8 @@ extend<const B: usize> Prover<B> {
             } else {
                 state[(ma & 0xFFFFFFFFu64) as usize]
             };
-            let idx = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 1) as usize], all);
-            let val = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 2) as usize], all);
+            let idx = self.operand(cb, cm, state, cb.oper_arg((t.args_start + 1) as usize), all);
+            let val = self.operand(cb, cm, state, cb.oper_arg((t.args_start + 2) as usize), all);
             if !self.tm.is_int(cur) || !self.tm.is_int(idx) || !self.tm.is_int(val) {
                 return false;
             }
@@ -26363,7 +26573,7 @@ extend<const B: usize> Prover<B> {
                 state.set((ma & 0xFFFFFFFFu64) as usize, nv);
             }
             if t.dests_len == 1 {
-                self.write_place(cb, cm, state, cb.dest_pool[t.dests_start as usize], NONE, all);
+                self.write_place(cb, cm, state, cb.dest_arg(t.dests_start as usize), NONE, all);
             }
             return true;
         }
@@ -26371,7 +26581,7 @@ extend<const B: usize> Prover<B> {
         if t.dests_len != 1 {
             return false;
         }
-        let rty = cb.places.at(cb.dest_pool[t.dests_start as usize] as usize).ty;
+        let rty = cb.place(cb.dest_arg(t.dests_start as usize)).ty;
         let (w, sg) = self.ty_of(cm, rty);
         if w <= W_BOOL || exact_w(w) {
             return false;
@@ -26383,9 +26593,9 @@ extend<const B: usize> Prover<B> {
         }
         let mut xs: [u32; 2] = [NONE, NONE];
         for j in 0u32..2 {
-            let oid = cb.oper_pool[(t.args_start + j) as usize];
+            let oid = cb.oper_arg((t.args_start + j) as usize);
             let mut x = self.operand(cb, cm, state, oid, all);
-            let oy = *self.ast_of(cm).type_at(cb.operands.at(oid as usize).ty);
+            let oy = *self.ast_of(cm).type_at(cb.operand(oid).ty);
             if oy.kind == TypeKind::TYPE_REFERENCE && (!self.autoref(cb, cm, t, j) || !self.tm.is_int(x)) {
                 x = self.deref(state, x, cm, oy.as_data.elem);
             }
@@ -26405,7 +26615,7 @@ extend<const B: usize> Prover<B> {
         } else {
             state.set((ma & 0xFFFFFFFFu64) as usize, r);
         }
-        self.write_place(cb, cm, state, cb.dest_pool[t.dests_start as usize], q, all);
+        self.write_place(cb, cm, state, cb.dest_arg(t.dests_start as usize), q, all);
         return true;
     }
 
@@ -26440,7 +26650,7 @@ extend<const B: usize> Prover<B> {
         if t.args_len != n {
             return NONE;
         }
-        let rty = cb.places.at(cb.dest_pool[t.dests_start as usize] as usize).ty;
+        let rty = cb.place(cb.dest_arg(t.dests_start as usize)).ty;
         let (w, sg) = self.ty_of(cm, rty);
         if k >= WK_ZERO && k <= WK_MIN {
             if w <= W_BOOL || exact_w(w) {
@@ -26460,10 +26670,10 @@ extend<const B: usize> Prover<B> {
         }
         let mut xs: [u32; 2] = [NONE, NONE];
         for j in 0..n {
-            let oid = cb.oper_pool[(t.args_start + j) as usize];
+            let oid = cb.oper_arg((t.args_start + j) as usize);
             let mut x = self.operand(cb, cm, state, oid, all);
             // `self` and `other` are shared references: their values.
-            let oy = *self.ast_of(cm).type_at(cb.operands.at(oid as usize).ty);
+            let oy = *self.ast_of(cm).type_at(cb.operand(oid).ty);
             if oy.kind == TypeKind::TYPE_REFERENCE && (!self.autoref(cb, cm, t, j) || !self.tm.is_int(x)) {
                 x = self.deref(state, x, cm, oy.as_data.elem);
             }
@@ -26698,7 +26908,7 @@ extend<const B: usize> Prover<B> {
         // `f32_bits`/`f32_from_bits`/`f64_bits`/`f64_from_bits` keep the encoding; `sc_f16_to_f32` and
         // `sc_f32_to_f16` are hardware IEEE binary16 conversions.
         if in_flt && t.args_len == 1 {
-            let oid = cb.oper_pool[t.args_start as usize];
+            let oid = cb.oper_arg(t.args_start as usize);
             if full == "f32_bits" || full == "f32_from_bits" || full == "f64_bits" || full == "f64_from_bits" {
                 return self.operand(cb, cm, state, oid, all);
             }
@@ -26720,13 +26930,9 @@ extend<const B: usize> Prover<B> {
         }
         // `to_bits` and `from_bits` keep the encoding, the value both sides hold.
         if method && t.args_len == 1 && (full == "to_bits" || full == "from_bits") {
-            let oid = cb.oper_pool[t.args_start as usize];
-            let rty = cb.places.at(cb.dest_pool[t.dests_start as usize] as usize).ty;
-            let (fty, ity) = pick(
-                full == "to_bits",
-                (cb.operands.at(oid as usize).ty, rty),
-                (rty, cb.operands.at(oid as usize).ty),
-            );
+            let oid = cb.oper_arg(t.args_start as usize);
+            let rty = cb.place(cb.dest_arg(t.dests_start as usize)).ty;
+            let (fty, ity) = pick(full == "to_bits", (cb.operand(oid).ty, rty), (rty, cb.operand(oid).ty));
             let fw = self.float_w(cm, fty);
             let (iw, isg) = self.ty_of(cm, ity);
             if fw == 0 || iw != fw || isg {
@@ -26734,7 +26940,7 @@ extend<const B: usize> Prover<B> {
             }
             return self.operand(cb, cm, state, oid, all);
         }
-        let fw = self.float_w(cm, cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty);
+        let fw = self.float_w(cm, cb.operand(cb.oper_arg(t.args_start as usize)).ty);
         if fw == 0 {
             return NONE;
         }
@@ -26770,8 +26976,8 @@ extend<const B: usize> Prover<B> {
         }
         let mut xs = Vector::<u32>::with_capacity(3);
         for j in 0..n {
-            let oid = cb.oper_pool[(t.args_start + j) as usize];
-            if self.float_w(cm, cb.operands.at(oid as usize).ty) != fw {
+            let oid = cb.oper_arg((t.args_start + j) as usize);
+            if self.float_w(cm, cb.operand(oid).ty) != fw {
                 return NONE;
             }
             xs.push(self.operand(cb, cm, state, oid, all));
@@ -26848,15 +27054,15 @@ extend<const B: usize> Prover<B> {
         if self.soft_rank_cap != 0 && soft_rank(k) >= self.soft_rank_cap {
             return NONE;
         }
-        let rty = cb.places.at(cb.dest_pool[t.dests_start as usize] as usize).ty;
+        let rty = cb.place(cb.dest_arg(t.dests_start as usize)).ty;
         let (rw, rfd) = self.soft_fmt(cm, rty);
         let mut xs = Vector::<u32>::with_capacity(3);
         let mut fw: [u16; 3] = [0, 0, 0];
         let mut fds: [u64; 3] = [0, 0, 0];
         for j in 0..t.args_len {
-            let oid = cb.oper_pool[(t.args_start + j) as usize];
+            let oid = cb.oper_arg((t.args_start + j) as usize);
             let mut x = self.operand(cb, cm, state, oid, all);
-            let mut oty = cb.operands.at(oid as usize).ty;
+            let mut oty = cb.operand(oid).ty;
             let oy = *self.ast_of(cm).type_at(oty);
             if oy.kind == TypeKind::TYPE_REFERENCE && (!self.autoref(cb, cm, t, j) || !self.tm.is_int(x) && !self.tm.is_bool(
                 x,
@@ -27121,15 +27327,15 @@ extend<const B: usize> Prover<B> {
         }
         let owned = String::from_str(self.text(d.module, a.at_const(a.ext_name(d.node)).span));
         let name = owned.as_str();
-        let rty = cb.places.at(cb.dest_pool[t.dests_start as usize] as usize).ty;
+        let rty = cb.place(cb.dest_arg(t.dests_start as usize)).ty;
         let (rw, _rsg) = self.secret_elem(cm, rty);
         // The arguments: a `Secret`'s integer, or the value of another argument.
         let mut xs: [u32; 3] = [NONE, NONE, NONE];
         let mut ws: [u16; 3] = [W_OTHER, W_OTHER, W_OTHER];
         for j in 0..t.args_len {
-            let oid = cb.oper_pool[(t.args_start + j) as usize];
+            let oid = cb.oper_arg((t.args_start + j) as usize);
             let mut x = self.operand(cb, cm, state, oid, all);
-            let oty = cb.operands.at(oid as usize).ty;
+            let oty = cb.operand(oid).ty;
             let oy = *self.ast_of(cm).type_at(oty);
             if !self.autoref(cb, cm, t, j) && oy.kind == TypeKind::TYPE_REFERENCE {
                 x = self.deref(state, x, cm, oy.as_data.elem);
@@ -27892,9 +28098,13 @@ extend<const B: usize> Prover<B> {
                 ) {
                     let kv = self.tm.int(*k, self.tm.at(t.b).w, self.tm.at(t.b).sg);
                     let within = self.tm.cmp(T_LE, t.b, kv);
+                    let bge0 = self.at_least(t.b, 0);
                     let lim = self.tm.int(at.k.shl(k.limb(0) as usize), t.w, t.sg);
                     let le = self.tm.cmp(T_LE, r, lim);
-                    fs.push(self.imp(within, le));
+                    let ge = self.tm.cmp(T_LE, t.a, r);
+                    let cond = self.tm.and(bge0, within);
+                    fs.push(self.imp(cond, le));
+                    fs.push(self.imp(cond, ge));
                 }
             }
         } else {
@@ -28163,7 +28373,9 @@ extend<const B: usize> Prover<B> {
     // `x >= k` as a formula: true where `x`'s type has no value below `k` (an unsigned type and `k` 0).
     fn at_least(self: &mut Self, x: u32, k: i64) u32 {
         let xt = self.tm.at(x);
-        if k == 0 && (xt.w == W_NAT || !exact_w(xt.w) && !xt.sg) || xt.op == T_INT && !(xt.k < wide::<B>(k)) {
+        if k == 0 && (xt.w == W_NAT && (xt.op == T_VAR || xt.op == T_LOAD || xt.op == T_SEL || xt.op == T_CALL) || !xt.sg && bounded_atom(
+            &xt,
+        )) || xt.op == T_INT && !(xt.k < wide::<B>(k)) {
             return self.tm.boolean(true);
         }
         let c = self.tm.int(wide::<B>(k), xt.w, xt.sg);
@@ -28839,7 +29051,7 @@ extend<const B: usize> Prover<B> {
         all: bool,
     ) u32 {
         let rty = if t.dests_len == 1 {
-            cb.places.at(cb.dest_pool[t.dests_start as usize] as usize).ty
+            cb.place(cb.dest_arg(t.dests_start as usize)).ty
         } else {
             TYPE_NONE
         };
@@ -28874,7 +29086,7 @@ extend<const B: usize> Prover<B> {
         let mut muts = Vector::<u64>::new();
         let mut gen_arg = false;
         for j in t.args_start..t.args_start + t.args_len {
-            let oid = cb.oper_pool[j as usize];
+            let oid = cb.oper_arg(j as usize);
             if (all || self.ghost_blk || self.soft_check_k != 0) && !ghost {
                 let ma = self.mut_arg(cb, cm, state, t, j - t.args_start);
                 if ma == MA_UNKNOWN {
@@ -28883,9 +29095,9 @@ extend<const B: usize> Prover<B> {
                 if ma != MA_NONE {
                     let id2 = (ma & 0xFFFFFFFFu64) as u32;
                     let (v, vt) = if ma >> 32 == MA_PLACE {
-                        (self.read_place(cb, cm, state, id2, all), cb.places.at(id2 as usize).ty)
+                        (self.read_place(cb, cm, state, id2, all), cb.place(id2).ty)
                     } else {
-                        let lt = cb.locals.at(id2 as usize).ty;
+                        let lt = cb.local(id2).ty;
                         let ly = *self.ast_of(cm).type_at(lt);
                         (
                             self.local_val(cb, cm, state, id2),
@@ -28907,7 +29119,7 @@ extend<const B: usize> Prover<B> {
                 return self.tm.var(w, sg);
             }
             let x0 = self.operand(cb, cm, state, oid, all);
-            let oty = cb.operands.at(oid as usize).ty;
+            let oty = cb.operand(oid).ty;
             // A reference a spec function reads: the value it refers to in this state, so that two calls
             // in one state are one term and a call in a later state another.
             let ot = *self.ast_of(cm).type_at(oty);
@@ -29122,7 +29334,7 @@ extend<const B: usize> Prover<B> {
                 } else {
                     xs[0]
                 };
-                let ep = self.slice_ep(cm, cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty, state);
+                let ep = self.slice_ep(cm, cb.operand(cb.oper_arg(t.args_start as usize)).ty, state);
                 let view = self.view_s(sx, ep);
                 let e = self.seq_at(view, xs[1], ew, esg);
                 return self.tm.unary(T_REF, e, W_OTHER, false);
@@ -29146,7 +29358,7 @@ extend<const B: usize> Prover<B> {
             };
             // A literal's length is its member (`slice_field`).
             let n = self.slice_field(sx, true);
-            self.len_cap(cm, cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty, sx);
+            self.len_cap(cm, cb.operand(cb.oper_arg(t.args_start as usize)).ty, sx);
             return if w == self.pw && !sg {
                 n
             } else {
@@ -29189,7 +29401,7 @@ extend<const B: usize> Prover<B> {
             let (m2, t2) = if t.recv != TYPE_NONE {
                 self.resolve(cm, t.recv)
             } else if t.args_len >= 1 {
-                let oty = cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty;
+                let oty = cb.operand(cb.oper_arg(t.args_start as usize)).ty;
                 let (m1, t1) = self.resolve(cm, oty);
                 let y1 = *self.ast_of(m1).type_at(t1);
                 if y1.kind == TypeKind::TYPE_REFERENCE {
@@ -29236,7 +29448,7 @@ extend<const B: usize> Prover<B> {
         // A method of the interface on a value (`a - b` of a `T: Scalar`): its conformance at the receiver's
         // type, in ghost code.
         if t.recv == TYPE_NONE && iface_member && gb && !ghost && t.args_len >= 1 {
-            let oty = cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty;
+            let oty = cb.operand(cb.oper_arg(t.args_start as usize)).ty;
             let (m1, t1) = self.resolve(cm, oty);
             let y1 = *self.ast_of(m1).type_at(t1);
             let (m2, t2) = if y1.kind == TypeKind::TYPE_REFERENCE {
@@ -29629,7 +29841,7 @@ extend<const B: usize> Prover<B> {
         if p.proj_len == 0 {
             return false;
         }
-        let pj = *cb.projections.at((p.proj_start + p.proj_len - 1) as usize);
+        let pj = cb.proj(p.proj_start + p.proj_len - 1);
         if pj.kind != ir::PJ_FIELD || pj.sub == NODE_NONE {
             return false;
         }
@@ -29641,10 +29853,10 @@ extend<const B: usize> Prover<B> {
     // is not a `const fn`, and no write but into its own temporaries.
     fn pure_chain(self: &Self, cb: &ir::CoreBody, s: ir::ContractSite, expr: tok::Span) bool {
         let mut stack = Vector::<u32>::new();
-        let mut seen = Vector::<bool>::with_capacity(cb.blocks.len());
-        seen.resize_default(cb.blocks.len());
+        let mut seen = Vector::<bool>::with_capacity(cb.blocks_len());
+        seen.resize_default(cb.blocks_len());
         stack.push(s.chain);
-        for _k in 0..cb.blocks.len() + 1 {
+        for _k in 0..cb.blocks_len() + 1 {
             if stack.len() == 0 {
                 return true;
             }
@@ -29653,14 +29865,14 @@ extend<const B: usize> Prover<B> {
                 continue;
             }
             seen.set(blk as usize, true);
-            let bb = *cb.blocks.at(blk as usize);
+            let bb = cb.block(blk);
             for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let st = *cb.statements.at(sid as usize);
+                let st = cb.stmt(sid);
                 if st.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let p = *cb.places.at(st.place as usize);
-                let ld = cb.locals.at(p.base as usize);
+                let p = cb.place(st.place);
+                let ld = cb.local(p.base);
                 // Ghost code writes its own locals, the ghost variables and the ghost fields.
                 let gv = ir::is_ghost_site(s.kind) && (ld.dkind == ir::LK_GHOST || self.ghost_field_place(cb, &p));
                 let own = ld.storage == ir::LS_TEMP || ld.storage == ir::LS_USER && ld.span.start >= expr.start && ld.span.end <= expr.end;
@@ -29673,9 +29885,7 @@ extend<const B: usize> Prover<B> {
             }
             let t = bb.term;
             // A drop of a temporary of the clause ends a value the clause made.
-            if t.kind == ir::TM_DROP && !(cb.places.at(t.a as usize).proj_len == 0 && cb.locals.at(
-                cb.places.at(t.a as usize).base as usize,
-            ).storage == ir::LS_TEMP) {
+            if t.kind == ir::TM_DROP && !(cb.place(t.a).proj_len == 0 && cb.local(cb.place(t.a).base).storage == ir::LS_TEMP) {
                 return false;
             }
             if t.kind == ir::TM_CALL && !self.is_const_fn(t.callee) && !self.panics(t.callee) && !self.is_ghost(
@@ -29688,7 +29898,7 @@ extend<const B: usize> Prover<B> {
             } else if t.kind == ir::TM_SWITCH {
                 stack.push(t.t0);
                 for j in t.sw_start..t.sw_start + t.sw_len {
-                    stack.push((cb.switch_pool[j as usize] & 0xFFFFFFFFu64) as u32);
+                    stack.push((cb.switch_pair(j as usize) & 0xFFFFFFFFu64) as u32);
                 }
             }
         }
@@ -30721,12 +30931,12 @@ extend<const B: usize> Prover<B> {
         let nm = self.text(d.module, a.at_const(a.ext_name(d.node)).span);
         // The receiver's declaration (the first argument's type), or the result's for a constructor.
         let (rm, rd) = if t.args_len != 0 {
-            self.decl_of(cm, cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty)
+            self.decl_of(cm, cb.operand(cb.oper_arg(t.args_start as usize)).ty)
         } else {
             (0 as ModuleId, NODE_NONE)
         };
         let (om, od) = if t.dests_len == 1 {
-            self.decl_of(cm, cb.places.at(cb.dest_pool[t.dests_start as usize] as usize).ty)
+            self.decl_of(cm, cb.place(cb.dest_arg(t.dests_start as usize)).ty)
         } else {
             (0 as ModuleId, NODE_NONE)
         };
@@ -30805,6 +31015,8 @@ extend<const B: usize> Prover<B> {
                 VK_LEN
             } else if nm == "index" {
                 VK_INDEX
+            } else if nm == "index_range" {
+                VK_RANGE
             } else if nm == "ptr" && t.args_len == 1 {
                 VK_SPTR
             } else {
@@ -30859,11 +31071,65 @@ extend<const B: usize> Prover<B> {
 
     // `holds` within `steps`.
     fn holds_within(self: &mut Self, pc: &Vector<u32>, goal: u32, steps: u32) bool {
+        if self.sv.steps >= self.sv.limit {
+            return false;
+        }
         let limit = self.sv.limit;
         self.sv.limit = limit.min(self.sv.steps.saturating_add(steps));
         let ok = self.holds(pc, goal);
         self.sv.limit = limit;
         return ok;
+    }
+
+    // Check an optional optimization fact without charging its solver/walk steps against the body's
+    // contract proof budget (`sv.steps`/`steps`), bounded instead by `FACT_BODY_CAP` per body.
+    // Non-priority checks (arithmetic overflow, dead switch arms) stop at a third of the budget so
+    // they cannot starve bounds checks (`priority = true`).
+    fn fact_holds(self: &mut Self, pc: &Vector<u32>, goal: u32, lim: u32, priority: bool) bool {
+        if self.tm.is_true(goal) || self.stated(pc, goal) {
+            return true;
+        }
+        if self.tm.is_false(goal) {
+            return false;
+        }
+        let base_cap = pick(self.facts_only, self.budget, FACT_BODY_CAP);
+        let cap = pick(priority, base_cap, base_cap / 3);
+        if self.fact_steps >= cap {
+            return false;
+        }
+        let s0 = self.sv.steps;
+        let w0 = self.steps;
+        let ws0 = self.walk_steps;
+        let wc0 = self.walk_cap;
+        let fo0 = self.facts_only;
+        let h0 = self.sv.halted;
+        let gu0 = self.sv.gave_up;
+        let ov0 = self.over;
+        let p0 = self.parts;
+        let rem = cap - self.fact_steps;
+        let step_lim = lim.min(rem);
+        let limit = self.sv.limit;
+        self.sv.limit = s0.saturating_add(step_lim);
+        self.walk_cap = w0.saturating_add(step_lim);
+        self.facts_only = true;
+        let ok = self.holds(pc, goal);
+        let failed_over = !ov0 && self.over;
+        let used = self.sv.steps.saturating_sub(s0).saturating_add(self.steps.saturating_sub(w0));
+        self.sv.steps = s0;
+        self.steps = w0;
+        self.walk_steps = ws0;
+        self.walk_cap = wc0;
+        self.facts_only = fo0;
+        self.sv.halted = h0;
+        self.sv.gave_up = gu0;
+        self.sv.limit = limit;
+        self.parts = p0;
+        if failed_over && !(self.sv.polling && self.sv.halted) {
+            self.over = false;
+            self.over_at.clear();
+        }
+        self.fact_steps = self.fact_steps.saturating_add(used);
+        return ok && !failed_over;
     }
 
     // `s.subrange(lo, hi)`.
@@ -30890,7 +31156,7 @@ extend<const B: usize> Prover<B> {
         if v == NONE {
             return NONE, NONE;
         }
-        let mut ty = b.operands.at(b.oper_pool[t.args_start as usize] as usize).ty;
+        let mut ty = b.operand(b.oper_arg(t.args_start as usize)).ty;
         let a = self.ast_of(b.module);
         if a.type_at(ty).kind == TypeKind::TYPE_REFERENCE || a.type_at(ty).kind == TypeKind::TYPE_POINTER {
             ty = a.type_at(ty).as_data.elem;
@@ -30906,10 +31172,43 @@ extend<const B: usize> Prover<B> {
         if dm == self.vecl.mid && dd == self.vecl.node {
             self.vec_fields(v);
         }
-        if dm == self.vecl.mid && dd == self.vecl.node || dm == self.strl.mid && dd == self.strl.node {
+        if dm == self.vecl.mid && dd == self.vecl.node || dm == self.strl.mid && dd == self.strl.node || dm == self.strv.mid && dd == self.strv.node {
             return self.vlen(v, self.pw, false), self.view_v(v);
         }
+        if dm == self.arrl.mid && dd == self.arrl.node {
+            let (rm, rt) = self.resolve(b.module, ty);
+            let ry = *self.ast_of(rm).type_at(rt);
+            if ry.kind == TypeKind::TYPE_INSTANCE {
+                let inst = self.ast_of(rm).instance(ry.as_data.inst);
+                if inst.n >= 2 {
+                    let n = self.const_type_term(rm, inst.args[1]);
+                    if n != NONE {
+                        return n, NONE;
+                    }
+                }
+            }
+        }
         return NONE, NONE;
+    }
+
+    // Const generic type argument `ty` (in module `m`, e.g. `N` of `Array<T, N>`) as a `usize` term.
+    fn const_type_term(self: &mut Self, m: ModuleId, ty: TypeId) u32 {
+        let us = Ast::builtin(BuiltinType::BT_USIZE);
+        let (lm, lt) = self.resolve(m, ty);
+        let ly = *self.ast_of(lm).type_at(lt);
+        if ly.kind == TypeKind::TYPE_CONST {
+            let c = ly.cval();
+            let mut k = Num::<B>::zero();
+            k.set_limb(0, c.limb(0));
+            k.set_limb(1, c.limb(1));
+            return self.tm.int(Terms::<B>::wrap(k, 128, true), self.pw, false);
+        }
+        if ly.kind == TypeKind::TYPE_GENERIC {
+            let d = DefId { module: ly.module, node: ly.as_data.decl };
+            let c = self.const_arg(d, lm, us);
+            return pick(c != NONE, c, self.param_var(d, lm, us));
+        }
+        return NONE;
     }
 
     // Whether function `d` states a contract: a `requires`, an `ensures` or a `panics if`.
@@ -30974,26 +31273,39 @@ extend<const B: usize> Prover<B> {
         self.vdef.insert(v, view);
     }
 
-    // The bounds check of modeled element or range call `t` (`index`, `index_mut`, `index_range`): an
-    // obligation, then a fact of the path. A range's bounds: `lo <= hi <= len`, its end inclusive with
-    // `inclusive` (`hi < len`, the range one longer).
+    // The bounds check of modeled element or range call `t` (`index`, `index_mut`, `at`, `set`,
+    // `index_range`, `str::byte_at`, `str::slice`, `Array::*`): records a `FACT_CALL_BOUNDS` fact
+    // whenever the condition holds on every path, and obliges/assumes it in contracted or ghost code.
     fn bounds_check(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) {
+        let sbk = inl::std_bounds_kind(self.pkg(), t.callee, t.args_len);
         let k = self.sq_kind(b, b.module, t);
-        let elem = k == VK_INDEX || k == VK_SINDEX || k == VK_INDEX_MUT || k == VK_SINDEX_MUT;
-        if !elem && k != VK_RANGE && k != VK_RANGE_MUT || t.args_len != 2 {
+        let sq_elem = k == VK_INDEX || k == VK_SINDEX || k == VK_INDEX_MUT || k == VK_SINDEX_MUT;
+        let sq_range = k == VK_RANGE || k == VK_RANGE_MUT;
+        let is_sq = (sq_elem || sq_range) && t.args_len == 2;
+        if !is_sq && sbk == ir::SBK_NONE {
             return;
         }
         let (n, _view) = self.recv_cont(b, path, t);
         if n == NONE {
             return;
         }
-        let x = self.operand(b, b.module, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false);
-        let c = if elem {
+        let c = if sbk == ir::SBK_STR_SLICE {
+            let lo = self.operand(b, b.module, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
+            let hi = self.operand(b, b.module, &mut path.state, b.oper_arg((t.args_start + 2) as usize), false);
+            if !self.tm.is_int(lo) || !self.tm.is_int(hi) {
+                return;
+            }
+            let l1 = self.tm.cmp(T_LE, lo, hi);
+            let h1 = self.tm.cmp(T_LE, hi, n);
+            self.tm.and(l1, h1)
+        } else if sq_elem || sbk == ir::SBK_ELEM_PTR || sbk == ir::SBK_ARR_ELEM_PTR || sbk == ir::SBK_STR_BYTE_AT || sbk == ir::SBK_ELEM_SET || sbk == ir::SBK_SLICE_SET || sbk == ir::SBK_ARR_SET {
+            let x = self.operand(b, b.module, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
             if !self.tm.is_int(x) {
                 return;
             }
             self.tm.cmp(T_LT, x, n)
         } else {
+            let x = self.operand(b, b.module, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
             let (lo, hi, inc) = self.range_parts(x);
             if lo == NONE {
                 return;
@@ -31010,18 +31322,28 @@ extend<const B: usize> Prover<B> {
             let bb = self.tm.and(inc, incl);
             self.tm.or(a, bb)
         };
-        let key = pick(self.in_ghost, OB_GHOST, OB_PANIC) << 56 | 3 << 53 | t.span.start as u64;
-        self.oblige(
-            &path.pc,
-            c,
-            key,
-            t.span,
-            format("cannot prove that this index is in bounds"),
-            String::from_str(
-                pick(self.in_ghost, "ghost code never runs: each of its checks is an obligation", NO_PANIC_NOTE),
-            ),
-        );
-        path.pc.push(c);
+        if sbk != ir::SBK_NONE && b as *const ir::CoreBody == self.b && path.blk <= ir::FACT_CALL_MASK {
+            self.note_check(true, ir::FACT_CALL_BOUNDS | path.blk, &path.pc, c);
+        }
+        // Only oblige when in ghost or contracted code, and avoid duplicating a callee's own `panics if`
+        // obligation for non-`sq_effect` methods (`Vector::set`, `str::byte_at`) whose `CT_PANICS`
+        // check runs later in `call_in`.
+        if (self.in_ghost || self.no_panic) && (is_sq || !self.has_clause(t.callee, CT_PANICS)) {
+            let key = pick(self.in_ghost, OB_GHOST, OB_PANIC) << 56 | 3 << 53 | t.span.start as u64;
+            self.oblige(
+                &path.pc,
+                c,
+                key,
+                t.span,
+                format("cannot prove that this index is in bounds"),
+                String::from_str(
+                    pick(self.in_ghost, "ghost code never runs: each of its checks is an obligation", NO_PANIC_NOTE),
+                ),
+            );
+        }
+        if !path.pc.contains(&c) {
+            path.pc.push(c);
+        }
     }
 
     // The start, the end and the inclusive flag of range value `r` (`Range<usize>`), NONE where it is no
@@ -31049,8 +31371,8 @@ extend<const B: usize> Prover<B> {
         t: &ir::Terminator,
         all: bool,
     ) u32 {
-        let oid = cb.oper_pool[t.args_start as usize];
-        let op = *cb.operands.at(oid as usize);
+        let oid = cb.oper_arg(t.args_start as usize);
+        let op = cb.operand(oid);
         if self.autoref(cb, cm, t, 0) {
             return self.read_place(cb, cm, state, op.data, all);
         }
@@ -31086,13 +31408,13 @@ extend<const B: usize> Prover<B> {
             return NONE;
         }
         let rty = if t.dests_len == 1 {
-            cb.places.at(cb.dest_pool[t.dests_start as usize] as usize).ty
+            cb.place(cb.dest_arg(t.dests_start as usize)).ty
         } else {
             TYPE_NONE
         };
         let mut xs = Vector::<u32>::new();
         if k == SQ_VIEW {
-            let rt = cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty;
+            let rt = cb.operand(cb.oper_arg(t.args_start as usize)).ty;
             let v = self.recv_value(cb, cm, state, t, all);
             let (vm, vd) = self.decl_of(cm, rt);
             let vx = self.tm.at(v);
@@ -31117,13 +31439,13 @@ extend<const B: usize> Prover<B> {
         }
         if k == SQ_DLEN {
             let d = self.recv_value(cb, cm, state, t, all);
-            let (kt, _vt) = self.dict_types(cm, cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty);
+            let (kt, _vt) = self.dict_types(cm, cb.operand(cb.oper_arg(t.args_start as usize)).ty);
             return self.dict_len(cm, kt, d);
         }
         if k >= SQ_DHAS && k <= SQ_DREM {
             let d = self.recv_value(cb, cm, state, t, all);
-            let key = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 1) as usize], all);
-            let (kt, _vt) = self.dict_types(cm, cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty);
+            let key = self.operand(cb, cm, state, cb.oper_arg((t.args_start + 1) as usize), all);
+            let (kt, _vt) = self.dict_types(cm, cb.operand(cb.oper_arg(t.args_start as usize)).ty);
             if k == SQ_DHAS {
                 return self.dict_has(cm, kt, d, key);
             }
@@ -31134,18 +31456,18 @@ extend<const B: usize> Prover<B> {
             xs.push(d);
             xs.push(key);
             if k == SQ_DINS {
-                xs.push(self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 2) as usize], all));
+                xs.push(self.operand(cb, cm, state, cb.oper_arg((t.args_start + 2) as usize), all));
             }
             return self.sq(k, &xs, W_OTHER, false);
         }
         if k == SQ_BLOCK {
             // The struct's block member, where the argument reads an `@owned` field; else unknown.
-            let op = *cb.operands.at(cb.oper_pool[t.args_start as usize] as usize);
+            let op = cb.operand(cb.oper_arg(t.args_start as usize));
             if op.kind != ir::OP_CONST {
-                let pl = *cb.places.at(op.data as usize);
+                let pl = cb.place(op.data);
                 if pl.proj_len != 0 {
                     let fj = pl.proj_len - 1;
-                    let pj = *cb.projections.at((pl.proj_start + fj) as usize);
+                    let pj = cb.proj(pl.proj_start + fj);
                     let bty = self.proj_base_ty(cb, &pl, fj);
                     if self.owned_field(cm, bty, &pj) && (all || self.tracked[pl.base as usize]) {
                         let sv = self.read_prefix(cb, cm, state, &pl, fj, all);
@@ -31162,7 +31484,7 @@ extend<const B: usize> Prover<B> {
         }
         if k == SQ_AT {
             let s = self.recv_value(cb, cm, state, t, all);
-            let i = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 1) as usize], all);
+            let i = self.operand(cb, cm, state, cb.oper_arg((t.args_start + 1) as usize), all);
             let (w, sg) = self.pointee_w(cm, rty);
             let e = self.seq_at(s, i, w, sg);
             // A small aggregate element is the aggregate of its members (`eta`), as a call's result is:
@@ -31173,7 +31495,7 @@ extend<const B: usize> Prover<B> {
         }
         if (k == SQ_TAKE || k == SQ_SKIP) && t.args_len == 2 {
             let sv = self.recv_value(cb, cm, state, t, all);
-            let n = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 1) as usize], all);
+            let n = self.operand(cb, cm, state, cb.oper_arg((t.args_start + 1) as usize), all);
             let ni = self.sq_index(n);
             xs.push(sv);
             if k == SQ_TAKE {
@@ -31188,7 +31510,7 @@ extend<const B: usize> Prover<B> {
         if k == SQ_PUSH || k == SQ_UPD || k == SQ_SUB || k == SQ_CAT {
             xs.push(self.recv_value(cb, cm, state, t, all));
             for j in 1..t.args_len {
-                let x = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + j) as usize], all);
+                let x = self.operand(cb, cm, state, cb.oper_arg((t.args_start + j) as usize), all);
                 xs.push(
                     if j == 1 && k != SQ_PUSH && k != SQ_CAT || j == 2 && k == SQ_SUB {
                         self.sq_index(x)
@@ -31202,7 +31524,7 @@ extend<const B: usize> Prover<B> {
         let v = self.recv_value(cb, cm, state, t, all);
         let (w, sg) = self.ty_of(cm, rty);
         if k == VK_LEN || k == VK_SLEN {
-            self.len_cap(cm, cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty, v);
+            self.len_cap(cm, cb.operand(cb.oper_arg(t.args_start as usize)).ty, v);
         }
         if k == VK_LEN {
             return self.vlen(v, w, sg);
@@ -31220,13 +31542,13 @@ extend<const B: usize> Prover<B> {
                 let n = self.slice_field(v, true);
                 return pick(w == self.pw && !sg, n, self.tm.unary(T_CAST, n, w, sg));
             }
-            let i = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 1) as usize], all);
+            let i = self.operand(cb, cm, state, cb.oper_arg((t.args_start + 1) as usize), all);
             let (ew, esg) = self.pointee_w(cm, rty);
             let e = if vx.op == T_VIEW {
                 let key = self.index_key(i);
                 self.sel(vx.a, key, ew, esg)
             } else {
-                let ep = self.slice_ep(cm, cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty, state);
+                let ep = self.slice_ep(cm, cb.operand(cb.oper_arg(t.args_start as usize)).ty, state);
                 let view = self.view_s(v, ep);
                 self.seq_at(view, i, ew, esg)
             };
@@ -31235,7 +31557,7 @@ extend<const B: usize> Prover<B> {
             return self.tm.unary(T_REF, ev, W_OTHER, false);
         }
         if k == VK_INDEX {
-            let i = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 1) as usize], all);
+            let i = self.operand(cb, cm, state, cb.oper_arg((t.args_start + 1) as usize), all);
             let view = self.view_v(v);
             let (ew, esg) = self.pointee_w(cm, rty);
             let e = self.seq_at(view, i, ew, esg);
@@ -31350,12 +31672,12 @@ extend<const B: usize> Prover<B> {
     // The reference call `t`'s receiver is (`T_MREF`, `T_PREF`): an implicit borrow of a place, or a
     // reference the receiver holds; NONE when it reaches memory otherwise.
     fn recv_ref(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, t: &ir::Terminator) u32 {
-        let oid = cb.oper_pool[t.args_start as usize];
-        let op = *cb.operands.at(oid as usize);
+        let oid = cb.oper_arg(t.args_start as usize);
+        let op = cb.operand(oid);
         if op.kind == ir::OP_CONST {
             return NONE;
         }
-        let p = *cb.places.at(op.data as usize);
+        let p = cb.place(op.data);
         if self.autoref(cb, cm, t, 0) {
             return self.place_ref(cb, cm, state, &p);
         }
@@ -31375,14 +31697,14 @@ extend<const B: usize> Prover<B> {
         }
         let cm = b.module;
         let dest = if t.dests_len == 1 {
-            b.dest_pool[t.dests_start as usize]
+            b.dest_arg(t.dests_start as usize)
         } else {
             ir::IR_NONE
         };
         if k == VK_SINDEX_MUT {
             // A reference to element `i` of the view: a write through it changes the view (`write_place`).
             let s = self.recv_value(b, cm, &mut path.state, t, false);
-            let i = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false);
+            let i = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
             let i2 = self.sq_index(i);
             let r = self.sq2(SQ_SEREF, s, i2, W_OTHER, false);
             if dest != ir::IR_NONE {
@@ -31397,7 +31719,7 @@ extend<const B: usize> Prover<B> {
             // A shared view of a `[]mut`: its elements now, which no write changes while it lives.
             let sv = self.recv_value(b, cm, &mut path.state, t, false);
             let ov = self.view_s(sv, path.state[path.state.len() - 1]);
-            let xs = self.fresh(cm, b.places.at(dest as usize).ty);
+            let xs = self.fresh(cm, b.place(dest).ty);
             self.sdef.insert(xs as u64 << 32 | self.tm.boolean(false) as u64, ov);
             let sl = self.sq1(SQ_SLEN, xs, self.pw, false);
             let ol = self.sq1(SQ_SLEN, sv, self.pw, false);
@@ -31411,10 +31733,10 @@ extend<const B: usize> Prover<B> {
             }
             // A view of elements `lo` to `hi - 1` (`hi` included with `inclusive`), in this memory epoch.
             // A `[]mut` one may write them: the container is memory from here on, as for `as_mut_slice`.
-            let dty = b.places.at(dest as usize).ty;
+            let dty = b.place(dest).ty;
             let xs = self.fresh(cm, dty);
             let (n, view) = self.recv_cont(b, path, t);
-            let r = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false);
+            let r = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
             let (lo, hi0, inc) = self.range_parts(r);
             if n != NONE && lo != NONE && (self.tm.is_false(inc) || self.tm.is_true(inc)) {
                 let hi = if self.tm.is_true(inc) {
@@ -31452,7 +31774,7 @@ extend<const B: usize> Prover<B> {
             // the container is memory from here on (`escape`).
             let tg = self.recv_target(b, cm, &mut path.state, t);
             let cv = self.recv_value(b, cm, &mut path.state, t, false);
-            let mut rty = b.operands.at(b.oper_pool[t.args_start as usize] as usize).ty;
+            let mut rty = b.operand(b.oper_arg(t.args_start as usize)).ty;
             if self.ast_of(cm).type_at(rty).kind == TypeKind::TYPE_REFERENCE {
                 rty = self.ast_of(cm).type_at(rty).as_data.elem;
             }
@@ -31461,15 +31783,15 @@ extend<const B: usize> Prover<B> {
                 self.vec_fields(cv);
             }
             let ov = self.view_v(cv);
-            let xs = self.fresh(cm, b.places.at(dest as usize).ty);
-            let ep = self.slice_ep(cm, b.places.at(dest as usize).ty, &path.state);
+            let xs = self.fresh(cm, b.place(dest).ty);
+            let ep = self.slice_ep(cm, b.place(dest).ty, &path.state);
             self.sdef.insert(xs as u64 << 32 | ep as u64, ov);
             let sl = self.sq1(SQ_SLEN, xs, self.pw, false);
             let ol = self.seq_len(ov);
             path.pc.push(self.tm.cmp(T_EQ, sl, ol));
             self.write_place(b, cm, &mut path.state, dest, xs, false);
-            let (dm, dd) = self.decl_of(cm, b.places.at(dest as usize).ty);
-            let rpl = b.operands.at(b.oper_pool[t.args_start as usize] as usize).data;
+            let (dm, dd) = self.decl_of(cm, b.place(dest).ty);
+            let rpl = b.operand(b.oper_arg(t.args_start as usize)).data;
             let member = self.autoref(b, cm, t, 0) && member_of_ref(b, rpl);
             if member && dd != NODE_NONE && dm == self.smut.mid && dd == self.smut.node && rdd != NODE_NONE && rdm == self.vecl.mid && rdd == self.vecl.node {
                 // A vector member of a referent (`self.data`): each call after is the view's elements
@@ -31492,7 +31814,7 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         if k == VK_INDEX_MUT {
-            let i = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false);
+            let i = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
             let i2 = self.sq_index(i);
             let r = self.sq2(SQ_EREF, rr, i2, W_OTHER, false);
             if dest != ir::IR_NONE {
@@ -31510,13 +31832,13 @@ extend<const B: usize> Prover<B> {
     // Whether operand `oi` of body `b` is an argument of a call whose callee's clauses state its
     // precondition (`pre_of` or `pre_any` of that parameter): the handoff proves it at the call.
     fn handoff_arg(self: &Self, b: &ir::CoreBody, oi: u32) bool {
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE {
                 continue;
             }
             for j in 0..t.args_len {
-                if b.oper_pool[(t.args_start + j) as usize] != oi {
+                if b.oper_arg((t.args_start + j) as usize) != oi {
                     continue;
                 }
                 let cbp = self.contract_body(self.contract_of(t.callee));
@@ -31524,16 +31846,16 @@ extend<const B: usize> Prover<B> {
                     return false;
                 }
                 let cb = unsafe &*cbp;
-                for k in 0..cb.blocks.len() {
-                    let u = cb.blocks.at(k).term;
+                for k in 0..cb.blocks_len() {
+                    let u = cb.block(k as u32).term;
                     if u.kind != ir::TM_CALL || u.args_len == 0 || !(self.is_pre(u.callee, 0) || self.is_pre(
                         u.callee,
                         1,
                     )) {
                         continue;
                     }
-                    let a0 = *cb.operands.at(cb.oper_pool[u.args_start as usize] as usize);
-                    if a0.kind != ir::OP_CONST && cb.places.at(a0.data as usize).base == cb.returns + j {
+                    let a0 = cb.operand(cb.oper_arg(u.args_start as usize));
+                    if a0.kind != ir::OP_CONST && cb.place(a0.data).base == cb.returns + j {
                         return true;
                     }
                 }
@@ -31545,28 +31867,28 @@ extend<const B: usize> Prover<B> {
     fn needs_proof(self: &mut Self, b: &ir::CoreBody) bool {
         let mut need = has_sites(b) || self.inv_body(b);
         // A body that reaches a counter field, or a member its guard reads (`count_step`).
-        for pi in 0..b.places.len() {
+        for pi in 0..b.places_len() {
             if need {
                 break;
             }
-            let pl = b.places.at(pi);
+            let pl = b.place(pi as u32);
             let mut c = false;
             for d in 1..3u32 {
                 if pl.proj_len >= d {
-                    let pj = *b.projections.at((pl.proj_start + pl.proj_len - d) as usize);
+                    let pj = b.proj(pl.proj_start + pl.proj_len - d);
                     c = c || pj.kind == ir::PJ_DEREF && self.counted(b.module, pj.ty);
                 }
             }
-            need = c && (self.counter_place(b, b.module, pl, false).0 != TYPE_NONE || self.counter_place(
+            need = c && (self.counter_place(b, b.module, &pl, false).0 != TYPE_NONE || self.counter_place(
                 b,
                 b.module,
-                pl,
+                &pl,
                 true,
-            ).0 != TYPE_NONE || self.guard_place(b, b.module, pl));
+            ).0 != TYPE_NONE || self.guard_place(b, b.module, &pl));
         }
         // A body that reads or writes a static with an invariant (its own or its type's).
         if !need {
-            for l in 0..b.locals.len() {
+            for l in 0..b.locals_len() {
                 if self.static_inv_fn(b, l as u32) != NODE_NONE || self.static_tinv(b, l as u32) {
                     need = true;
                     break;
@@ -31574,8 +31896,8 @@ extend<const B: usize> Prover<B> {
             }
         }
         if !need {
-            for bi in 0..b.blocks.len() {
-                let t = b.blocks.at(bi).term;
+            for bi in 0..b.blocks_len() {
+                let t = b.block(bi as u32).term;
                 if t.kind == ir::TM_CALL && self.has_clause(self.contract_of(t.callee), CT_REQUIRES) {
                     need = true;
                     break;
@@ -31584,10 +31906,10 @@ extend<const B: usize> Prover<B> {
         }
         // A float's unchecked conversion: its precondition, as a call's `requires`.
         need = need || b.has_unchecked;
-        for oi in 0..b.operands.len() {
-            let op = *b.operands.at(oi);
+        for oi in 0..b.operands_len() {
+            let op = b.operand(oi as u32);
             if op.kind == ir::OP_CONST {
-                let c = *b.constants.at(op.data as usize);
+                let c = b.constant(op.data);
                 if c.kind == ir::CK_ITEM && self.has_clause(self.contract_of(c.item), CT_REQUIRES) && !self.handoff_arg(
                     b,
                     oi as u32,
@@ -31609,34 +31931,39 @@ extend<const B: usize> Prover<B> {
         return need;
     }
 
-    // Whether the walk of body `b` may give facts for the build (step 6): it holds a bounds check,
-    // dynamic `/`/`%`/`<<`/`>>`, overflow check, or switch/assert terminator, and either the prover
-    // already walks the body (`needs`) or it has a fact source (pattern type, contracted callee).
-    // Functions called from outside proved code (`@export`, `main`) give no facts.
+    // Whether the walk of body `b` may give facts for the build (step 6): it holds a bounds check, and a
+    // fact the checks can use (a contract, a callee's contract, a value of a pattern type); its function
+    // is called only from code the build proves (not `@export`: C passes any value; not `main`: the
+    // runtime passes any arguments).
     fn facts_wanted(self: &mut Self, b: &ir::CoreBody, needs: bool) bool {
         self.bin_facts = false;
         let mut has_chk = false;
         let mut has_bin = false;
         let mut has_ovf = false;
-        for r in 0..b.rvalues.len() {
-            let rv = b.rvalues.at(r);
+        for r in 0..b.rvalues_len() {
+            let rv = b.rvalue(r as u32);
             has_chk = has_chk || rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS || rv.c == ir::IN_BOUNDS_GROUP);
-            has_bin = has_bin || rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Slash as u8 || rv.c == tt::TokenType::Percent as u8 || rv.c == tt::TokenType::LeftShift as u8 || rv.c == tt::TokenType::RightShift as u8) && b.operands.at(
-                rv.b as usize,
+            has_bin = has_bin || rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Slash as u8 || rv.c == tt::TokenType::Percent as u8 || rv.c == tt::TokenType::LeftShift as u8 || rv.c == tt::TokenType::RightShift as u8) && b.operand(
+                rv.b,
             ).kind != ir::OP_CONST;
             has_ovf = has_ovf || rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Plus as u8 || rv.c == tt::TokenType::Minus as u8 || rv.c == tt::TokenType::Star as u8);
         }
         let mut has_term = false;
-        if needs {
-            for bi in 0..b.blocks.len() {
-                let tk = b.blocks.at(bi).term.kind;
-                if tk == ir::TM_SWITCH || tk == ir::TM_ASSERT {
-                    has_term = true;
-                    break;
-                }
+        let mut has_call_chk = false;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
+            if needs && (t.kind == ir::TM_SWITCH || t.kind == ir::TM_ASSERT) {
+                has_term = true;
+            }
+            if !has_call_chk && t.kind == ir::TM_CALL && t.callee.node != NODE_NONE && inl::std_bounds_kind(
+                self.pkg(),
+                t.callee,
+                t.args_len,
+            ) != ir::SBK_NONE {
+                has_call_chk = true;
             }
         }
-        if !has_chk && !has_bin && !has_ovf && !has_term || b.owner.node == NODE_NONE || (b.owner.node & NODE_BODY) != 0 {
+        if !has_chk && !has_bin && !has_ovf && !has_term && !has_call_chk || b.owner.node == NODE_NONE || (b.owner.node & NODE_BODY) != 0 {
             return false;
         }
         let a = self.ast_of(b.owner.module);
@@ -31650,23 +31977,28 @@ extend<const B: usize> Prover<B> {
             self.bin_facts = has_bin;
             return true;
         }
-        if !has_chk && !has_bin {
+        if !has_chk && !has_bin && !has_call_chk {
             return false;
         }
-        for l in 0..b.locals.len() {
-            let t = b.locals.at(l).ty;
+        for l in 0..b.locals_len() {
+            let t = b.local(l as u32).ty;
             if t != TYPE_NONE && self.ast_of(b.module).type_at(t).has_pat() {
                 self.bin_facts = has_bin;
                 return true;
             }
         }
+        // Uncontracted bodies with only stdlib bounds calls (`has_call_chk`) are handled in O(N) by `ir::bce`;
+        // only raw `IN_BOUNDS`/`IN_RANGE_BOUNDS` sites with a contracted callee enter SMT `facts_only`.
         if !has_chk {
             return false;
         }
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
+            if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE {
+                continue;
+            }
             let c = self.contract_of(t.callee);
-            if t.kind == ir::TM_CALL && (self.has_clause(c, CT_ENSURES) || self.has_clause(c, CT_REQUIRES)) {
+            if self.has_clause(c, CT_ENSURES) || self.has_clause(c, CT_REQUIRES) {
                 self.bin_facts = has_bin;
                 return true;
             }
@@ -31680,10 +32012,10 @@ extend<const B: usize> Prover<B> {
     // each such write to the target, which escapes only where the reference is passed on, and no
     // iteration writes the target unseen.
     fn scan_lazy(self: &mut Self, b: &ir::CoreBody) {
-        let nl = b.locals.len();
+        let nl = b.locals_len();
         let mut inloop = Vector::<bool>::new();
-        inloop.resize_default(b.blocks.len());
-        for h in 0..b.blocks.len() {
+        inloop.resize_default(b.blocks_len());
+        for h in 0..b.blocks_len() {
             if self.fx.is_header(h as u32) {
                 self.fx.loop_scan(h as u32);
                 for j in 0..self.fx.lblocks.len() {
@@ -31694,29 +32026,29 @@ extend<const B: usize> Prover<B> {
         // Each local's definitions: 1 for a member reference outside every loop, 2 for another.
         let mut defs = Vector::<u32>::new();
         defs.resize_default(nl);
-        for bi in 0..b.blocks.len() {
-            let bb = *b.blocks.at(bi);
+        for bi in 0..b.blocks_len() {
+            let bb = b.block(bi as u32);
             for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let st = *b.statements.at(sid as usize);
-                if st.kind != ir::ST_ASSIGN || b.places.at(st.place as usize).proj_len != 0 {
+                let st = b.stmt(sid);
+                if st.kind != ir::ST_ASSIGN || b.place(st.place).proj_len != 0 {
                     continue;
                 }
-                let d = b.places.at(st.place as usize).base as usize;
-                let rv = *b.rvalues.at(st.rvalue as usize);
-                let one = rv.kind == ir::RV_REF && !inloop[bi] && b.places.at(rv.a as usize).proj_len != 0;
+                let d = b.place(st.place).base as usize;
+                let rv = b.rvalue(st.rvalue);
+                let one = rv.kind == ir::RV_REF && !inloop[bi] && b.place(rv.a).proj_len != 0;
                 defs.set(d, defs[d] + pick(one, 1u32, 2u32));
             }
             let t = bb.term;
             if t.kind == ir::TM_CALL {
                 for j in t.dests_start..t.dests_start + t.dests_len {
-                    let d = b.places.at(b.dest_pool[j as usize] as usize).base as usize;
+                    let d = b.place(b.dest_arg(j as usize)).base as usize;
                     defs.set(d, defs[d] + 2);
                 }
                 // A method call through the reference lends it on.
                 for j in 0..t.args_len {
-                    let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+                    let op = b.operand(b.oper_arg((t.args_start + j) as usize));
                     if op.kind != ir::OP_CONST && self.autoref(b, b.module, &t, j) {
-                        let d = b.places.at(op.data as usize).base as usize;
+                        let d = b.place(op.data).base as usize;
                         defs.set(d, defs[d] + 2);
                     }
                 }
@@ -31727,19 +32059,19 @@ extend<const B: usize> Prover<B> {
             self.lazy.push(defs[l] == 1);
         }
         // A local read as a value (copied, moved, passed) or borrowed, itself or through it, is not.
-        for j in 0..b.operands.len() {
-            let o = *b.operands.at(j);
+        for j in 0..b.operands_len() {
+            let o = b.operand(j as u32);
             if o.kind == ir::OP_COPY || o.kind == ir::OP_MOVE {
-                let p = *b.places.at(o.data as usize);
-                if p.proj_len == 0 || b.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF {
+                let p = b.place(o.data);
+                if p.proj_len == 0 || b.proj(p.proj_start).kind != ir::PJ_DEREF {
                     self.lazy.set(p.base as usize, false);
                 }
             }
         }
-        for r in 0..b.rvalues.len() {
-            let rv = *b.rvalues.at(r);
+        for r in 0..b.rvalues_len() {
+            let rv = b.rvalue(r as u32);
             if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_SLICE {
-                let src = b.places.at(rv.a as usize).base as usize;
+                let src = b.place(rv.a).base as usize;
                 self.lazy.set(src, false);
             }
         }
@@ -31747,11 +32079,11 @@ extend<const B: usize> Prover<B> {
 
     fn has_ptr_cast(self: &Self, m: ModuleId, b: &ir::CoreBody) bool {
         let a = self.ast_of(m);
-        for r in 0..b.rvalues.len() {
-            let rv = *b.rvalues.at(r);
+        for r in 0..b.rvalues_len() {
+            let rv = b.rvalue(r as u32);
             if rv.kind == ir::RV_CAST && rv.target != TYPE_NONE && a.type_at(rv.target).kind == TypeKind::TYPE_POINTER {
                 // A pointer made from another pointer reaches only what that one did.
-                let st = b.operands.at(rv.a as usize).ty;
+                let st = b.operand(rv.a).ty;
                 if st == TYPE_NONE || a.type_at(st).kind != TypeKind::TYPE_POINTER {
                     return true;
                 }
@@ -31771,7 +32103,7 @@ extend<const B: usize> Prover<B> {
         bool,
         TypeId
     ) {
-        let op = *cb.operands.at(cb.oper_pool[(t.args_start + j) as usize] as usize);
+        let op = cb.operand(cb.oper_arg((t.args_start + j) as usize));
         if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
             return (true, TYPE_NONE);
         }
@@ -31837,7 +32169,7 @@ extend<const B: usize> Prover<B> {
     // value is frozen or a container and no reference becomes a pointer; not a `&mut` lent to one
     // call) also changes at each memory event.
     fn scan_tracked(self: &mut Self, b: &ir::CoreBody) {
-        let nl = b.locals.len();
+        let nl = b.locals_len();
         self.pref_tg.clear_copy();
         self.pref_tgty.clear();
         self.pref_m.clear();
@@ -31852,7 +32184,7 @@ extend<const B: usize> Prover<B> {
         self.mem_list.clear_copy();
         self.has_st_inv = false;
         for l in 0..nl {
-            self.tracked.push(b.locals.at(l).storage != ir::LS_STATIC_REF);
+            self.tracked.push(b.local(l as u32).storage != ir::LS_STATIC_REF);
             self.is_mem.push(false);
             if self.static_inv_fn(b, l as u32) != NODE_NONE {
                 self.has_st_inv = true;
@@ -31864,10 +32196,10 @@ extend<const B: usize> Prover<B> {
         // arguments are values that hold no reference.
         let mut uses = Vector::<u32>::with_capacity(nl);
         uses.resize_default(nl);
-        for j in 0..b.operands.len() {
-            let o = *b.operands.at(j);
+        for j in 0..b.operands_len() {
+            let o = b.operand(j as u32);
             if o.kind == ir::OP_COPY || o.kind == ir::OP_MOVE {
-                let l = b.places.at(o.data as usize).base as usize;
+                let l = b.place(o.data).base as usize;
                 uses.set(l, uses[l] + 1);
             }
         }
@@ -31877,36 +32209,34 @@ extend<const B: usize> Prover<B> {
         // A temporary's struct literal, and a `&mut` temporary's whole local: a `&mut` a literal holds.
         let mut lit = Map::<u32, u32>::new();
         let mut whole = Map::<u32, u32>::new();
-        for si in 0..b.statements.len() {
-            let st = *b.statements.at(si);
-            if st.kind != ir::ST_ASSIGN || b.places.at(st.place as usize).proj_len != 0 {
+        for si in 0..b.stmts_len() {
+            let st = b.stmt(si as u32);
+            if st.kind != ir::ST_ASSIGN || b.place(st.place).proj_len != 0 {
                 continue;
             }
-            let rv = *b.rvalues.at(st.rvalue as usize);
-            let d = b.places.at(st.place as usize).base;
+            let rv = b.rvalue(st.rvalue);
+            let d = b.place(st.place).base;
             if rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_STRUCT {
                 lit.insert(d, st.rvalue);
-            } else if rv.kind == ir::RV_REF && rv.b != 0 && b.places.at(rv.a as usize).proj_len == 0 {
-                whole.insert(d, b.places.at(rv.a as usize).base);
+            } else if rv.kind == ir::RV_REF && rv.b != 0 && b.place(rv.a).proj_len == 0 {
+                whole.insert(d, b.place(rv.a).base);
             }
         }
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if t.kind != ir::TM_CALL || self.is_ghost(t.callee) {
                 continue;
             }
             let mut ok = true;
             for j in t.dests_start..t.dests_start + t.dests_len {
-                ok = ok && self.frozen(b.module, b.places.at(b.dest_pool[j as usize] as usize).ty);
+                ok = ok && self.frozen(b.module, b.place(b.dest_arg(j as usize)).ty);
             }
             for j in 0..t.args_len {
-                let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+                let op = b.operand(b.oper_arg((t.args_start + j) as usize));
                 let shared = self.ast_of(b.module).type_at(op.ty).kind == TypeKind::TYPE_REFERENCE && self.ast_of(
                     b.module,
                 ).type_at(op.ty).qualifier != TypeQualifier::TYPE_QUAL_MUT as u8;
-                let tmp = op.kind != ir::OP_CONST && b.places.at(op.data as usize).proj_len == 0 && b.locals.at(
-                    b.places.at(op.data as usize).base as usize,
-                ).storage == ir::LS_TEMP;
+                let tmp = op.kind != ir::OP_CONST && b.place(op.data).proj_len == 0 && b.local(b.place(op.data).base).storage == ir::LS_TEMP;
                 ok = ok && (op.kind == ir::OP_CONST || self.frozen(b.module, op.ty) || shared || tmp && !self.autoref(
                     b,
                     b.module,
@@ -31923,39 +32253,43 @@ extend<const B: usize> Prover<B> {
             let mut last = NONE;
             let mut holder = NONE;
             for j in 0..t.args_len {
-                let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+                let op = b.operand(b.oper_arg((t.args_start + j) as usize));
                 if op.kind == ir::OP_CONST || self.frozen(b.module, op.ty) {
                     continue;
                 }
-                let base = b.places.at(op.data as usize).base;
+                let base = b.place(op.data).base;
                 let y = self.ast_of(b.module).type_at(op.ty);
-                if y.kind == TypeKind::TYPE_REFERENCE && y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 && b.places.at(
-                    op.data as usize,
+                if y.kind == TypeKind::TYPE_REFERENCE && y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 && b.place(
+                    op.data,
                 ).proj_len == 0 {
+                    if self.callee_may_keep(&t, j) {
+                        n = 2;
+                        break;
+                    }
                     n += 1;
                     last = base;
                     holder = NONE;
-                } else if b.places.at(op.data as usize).proj_len == 0 && uses[base as usize] == 1 && lit.contains_key(
-                    &base,
-                ) {
-                    let rv = *b.rvalues.at((*lit.get(&base).unwrap()) as usize);
+                } else if b.place(op.data).proj_len == 0 && uses[base as usize] == 1 && lit.contains_key(&base) {
+                    let rv = b.rvalue(*lit.get(&base).unwrap());
                     for q in rv.a..rv.a + rv.b {
-                        let o = b.oper_pool[q as usize];
-                        if o == ir::IR_NONE || b.operands.at(o as usize).kind == ir::OP_CONST || b.places.at(
-                            b.operands.at(o as usize).data as usize,
-                        ).proj_len != 0 {
+                        let o = b.oper_arg(q as usize);
+                        if o == ir::IR_NONE || b.operand(o).kind == ir::OP_CONST || b.place(b.operand(o).data).proj_len != 0 {
                             continue;
                         }
-                        let fy = self.ast_of(b.module).type_at(b.operands.at(o as usize).ty);
+                        let fy = self.ast_of(b.module).type_at(b.operand(o).ty);
                         if fy.kind == TypeKind::TYPE_REFERENCE && fy.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
+                            if self.callee_may_keep(&t, j) {
+                                n = 2;
+                                break;
+                            }
                             n += 1;
-                            last = b.places.at(b.operands.at(o as usize).data as usize).base;
+                            last = b.place(b.operand(o).data).base;
                             holder = base;
                         }
                     }
                 }
             }
-            if n == 1 && uses[last as usize] == 1 && b.locals.at(last as usize).storage == ir::LS_TEMP && (holder == NONE || whole.contains_key(
+            if n == 1 && uses[last as usize] == 1 && b.local(last).storage == ir::LS_TEMP && (holder == NONE || whole.contains_key(
                 &last,
             )) {
                 self.scoped.set(last as usize, true);
@@ -31970,19 +32304,19 @@ extend<const B: usize> Prover<B> {
         self.cell_tmp.resize_default(nl);
         self.ghost_tmp.clear_copy();
         self.ghost_tmp.resize_default(nl);
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             // A ghost call (a lemma that names no block or unit) reads its shared references and writes nothing.
             if t.kind == ir::TM_CALL && self.is_ghost(t.callee) && !(self.is_lemma(t.callee) && self.mentions_owns(
                 t.callee,
             )) {
                 for j in 0..t.args_len {
-                    let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
-                    if op.kind == ir::OP_CONST || b.places.at(op.data as usize).proj_len != 0 {
+                    let op = b.operand(b.oper_arg((t.args_start + j) as usize));
+                    if op.kind == ir::OP_CONST || b.place(op.data).proj_len != 0 {
                         continue;
                     }
-                    let l = b.places.at(op.data as usize).base as usize;
-                    if uses[l] == 1 && b.locals.at(l).storage == ir::LS_TEMP && self.shared_param(&t, j) {
+                    let l = b.place(op.data).base as usize;
+                    if uses[l] == 1 && b.local(l as u32).storage == ir::LS_TEMP && self.shared_param(&t, j) {
                         self.ghost_tmp.set(l, true);
                     }
                 }
@@ -31991,12 +32325,12 @@ extend<const B: usize> Prover<B> {
                 continue;
             }
             for j in 0..t.args_len {
-                let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
-                if op.kind == ir::OP_CONST || b.places.at(op.data as usize).proj_len != 0 {
+                let op = b.operand(b.oper_arg((t.args_start + j) as usize));
+                if op.kind == ir::OP_CONST || b.place(op.data).proj_len != 0 {
                     continue;
                 }
-                let l = b.places.at(op.data as usize).base as usize;
-                if uses[l] == 1 && b.locals.at(l).storage == ir::LS_TEMP && self.shared_param(&t, j) && self.plain_struct_ref(
+                let l = b.place(op.data).base as usize;
+                if uses[l] == 1 && b.local(l as u32).storage == ir::LS_TEMP && self.shared_param(&t, j) && self.plain_struct_ref(
                     b.module,
                     op.ty,
                 ) {
@@ -32010,23 +32344,81 @@ extend<const B: usize> Prover<B> {
         // most CHAIN_CALLS calls on. A parameter of its own region is kept by no other parameter; the
         // locals each borrow of which is one (`chain_only`) escape only while one is open.
         self.chain_end.clear();
+        self.vec_elem_ref.clear();
         self.chain_only.clear_copy();
         self.chain_only.resize_default(nl);
         let mut arg_of = Map::<u32, u64>::new();
+        let mut varg0 = Map::<u32, u32>::new();
+        let mut bad_el = Vector::<bool>::with_capacity(nl);
+        bad_el.resize_default(nl);
         let mut bad = Vector::<bool>::with_capacity(nl);
         bad.resize_default(nl);
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for si in 0..b.stmts_len() {
+            let st = b.stmt(si as u32);
+            if st.kind != ir::ST_ASSIGN {
+                continue;
+            }
+            let rv = b.rvalue(st.rvalue);
+            if tcl::rv_place(&rv) {
+                let p = b.place(rv.a);
+                if p.proj_len == 0 {
+                    bad_el.set(p.base as usize, true);
+                }
+            }
+            let mut ops = Vector::<u32>::new();
+            tcl::rv_operands(b, &rv, &mut ops);
+            for k in 0..ops.len() {
+                let op = b.operand(ops[k]);
+                if op.kind != ir::OP_CONST && b.place(op.data).proj_len == 0 {
+                    bad_el.set(b.place(op.data).base as usize, true);
+                }
+            }
+        }
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
+            if t.kind == ir::TM_CALL {
+                for j in 0..t.args_len {
+                    let op = b.operand(b.oper_arg((t.args_start + j) as usize));
+                    if op.kind != ir::OP_CONST && b.place(op.data).proj_len == 0 {
+                        bad_el.set(b.place(op.data).base as usize, true);
+                    }
+                }
+            }
             if t.kind != ir::TM_CALL {
                 continue;
             }
-            let plain = !self.is_ghost(t.callee) && self.sq_kind(b, b.module, &t) == 0;
+            let vk = self.sq_kind(b, b.module, &t);
+            let sbk = if t.callee.node != NODE_NONE {
+                inl::std_bounds_kind(self.pkg(), t.callee, t.args_len)
+            } else {
+                ir::SBK_NONE
+            };
+            if (vk == VK_INDEX_MUT || sbk == ir::SBK_ELEM_SET) && t.args_len >= 2 {
+                let op0 = b.operand(b.oper_arg(t.args_start as usize));
+                if op0.kind != ir::OP_CONST && !self.autoref(b, b.module, &t, 0) {
+                    let pl0 = b.place(op0.data);
+                    if pl0.proj_len == 0 {
+                        let safe_el = if sbk == ir::SBK_ELEM_SET {
+                            true
+                        } else if t.dests_len == 1 {
+                            let dp = b.place(b.dest_arg(t.dests_start as usize));
+                            dp.proj_len == 0 && b.local(dp.base).storage == ir::LS_TEMP && !bad_el[dp.base as usize]
+                        } else {
+                            false
+                        };
+                        if safe_el {
+                            varg0.insert(pl0.base, bi as u32);
+                        }
+                    }
+                }
+            }
+            let plain = !self.is_ghost(t.callee) && vk == 0;
             for j in 0..t.args_len {
-                let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+                let op = b.operand(b.oper_arg((t.args_start + j) as usize));
                 if op.kind == ir::OP_CONST {
                     continue;
                 }
-                let pl = *b.places.at(op.data as usize);
+                let pl = b.place(op.data);
                 if self.autoref(b, b.module, &t, j) {
                     // An automatic borrow ends with its call where that call's results hold no reference.
                     let frees = self.ref_free_results(b, &t) || self.result_frees(&t);
@@ -32041,17 +32433,17 @@ extend<const B: usize> Prover<B> {
                 }
             }
         }
-        for si in 0..b.statements.len() {
-            let st = *b.statements.at(si);
+        for si in 0..b.stmts_len() {
+            let st = b.stmt(si as u32);
             if st.kind != ir::ST_ASSIGN {
                 continue;
             }
-            let rv = *b.rvalues.at(st.rvalue as usize);
+            let rv = b.rvalue(st.rvalue);
             if rv.kind == ir::RV_CLOSURE {
                 for j in rv.a..rv.a + rv.b {
-                    let op = *b.operands.at(b.oper_pool[j as usize] as usize);
+                    let op = b.operand(b.oper_arg(j as usize));
                     if op.kind != ir::OP_CONST {
-                        bad.set(b.places.at(op.data as usize).base as usize, true);
+                        bad.set(b.place(op.data).base as usize, true);
                     }
                 }
                 continue;
@@ -32059,11 +32451,11 @@ extend<const B: usize> Prover<B> {
             if rv.kind != ir::RV_REF && rv.kind != ir::RV_ADDR && rv.kind != ir::RV_SLICE {
                 continue;
             }
-            let p = *b.places.at(rv.a as usize);
-            let dp = *b.places.at(st.place as usize);
+            let p = b.place(rv.a);
+            let dp = b.place(st.place);
             let mut end = NONE;
-            if rv.kind == ir::RV_REF && !self.ptr_cast && !self.has_deref(b, &p, 0) && dp.proj_len == 0 && b.locals.at(
-                dp.base as usize,
+            if rv.kind == ir::RV_REF && !self.ptr_cast && !self.has_deref(b, &p, 0) && dp.proj_len == 0 && b.local(
+                dp.base,
             ).storage == ir::LS_TEMP && uses[dp.base as usize] == 1 {
                 let mut cur = dp.base;
                 for _k in 0..CHAIN_CALLS {
@@ -32073,7 +32465,7 @@ extend<const B: usize> Prover<B> {
                             break;
                         },
                     };
-                    let t = b.blocks.at(bi as usize).term;
+                    let t = b.block(bi).term;
                     if self.ref_free_results(b, &t) || self.result_frees(&t) {
                         end = bi;
                         break;
@@ -32081,11 +32473,20 @@ extend<const B: usize> Prover<B> {
                     if t.dests_len != 1 {
                         break;
                     }
-                    let np = *b.places.at(b.dest_pool[t.dests_start as usize] as usize);
-                    if np.proj_len != 0 || b.locals.at(np.base as usize).storage != ir::LS_TEMP || uses[np.base as usize] != 1 {
+                    let np = b.place(b.dest_arg(t.dests_start as usize));
+                    if np.proj_len != 0 || b.local(np.base).storage != ir::LS_TEMP || uses[np.base as usize] != 1 {
                         break;
                     }
                     cur = np.base;
+                }
+            }
+            if rv.kind == ir::RV_REF && rv.b != 0 && dp.proj_len == 0 && b.local(dp.base).storage == ir::LS_TEMP && uses[dp.base as usize] == 1 && varg0.contains_key(
+                &dp.base,
+            ) {
+                let pty = self.proj_base_ty(b, &p, p.proj_len);
+                let (dm, dd) = self.decl_of(b.module, pty);
+                if dm == self.vecl.mid && dd == self.vecl.node {
+                    self.vec_elem_ref.insert(si as u32, true);
                 }
             }
             if end != NONE {
@@ -32100,28 +32501,28 @@ extend<const B: usize> Prover<B> {
         // The blocks of the contract chains: ghost code, which writes nothing, so a borrow there of a local the
         // source names lets nothing reach it.
         self.cblocks.clear_copy();
-        self.cblocks.resize_default((b.blocks.len() + 63) / 64);
+        self.cblocks.resize_default((b.blocks_len() + 63) / 64);
         for j in 0..b.contracts.len() {
             ir::site_mark(b, b.contracts[j], &mut self.cblocks);
         }
-        for bi in 0..b.blocks.len() {
-            let bk = *b.blocks.at(bi);
+        for bi in 0..b.blocks_len() {
+            let bk = b.block(bi as u32);
             let ghost = ir::in_blocks(&self.cblocks, bi as u32);
             for sid in bk.stmt_start..bk.stmt_start + bk.stmt_len {
-                let s = *b.statements.at(sid as usize);
+                let s = b.stmt(sid);
                 if s.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let rv = b.rvalue(s.rvalue);
                 if rv.kind == ir::RV_ADDR || rv.kind == ir::RV_REF || rv.kind == ir::RV_SLICE {
-                    let p = *b.places.at(rv.a as usize);
+                    let p = b.place(rv.a);
                     // A `&mut` of a whole local or of a member into a temporary lent to one call (`scoped`): the
                     // call's effect on it is `lent`'s, and no other memory event reaches it.
-                    let dp = *b.places.at(s.place as usize);
+                    let dp = b.place(s.place);
                     let ghost_borrow = rv.kind == ir::RV_REF && rv.b == 0 && dp.proj_len == 0 && self.ghost_tmp[dp.base as usize];
                     let lent = ghost_borrow || rv.kind == ir::RV_REF && (rv.b != 0 && member_place(b, &p) && dp.proj_len == 0 && self.scoped[dp.base as usize] || rv.b == 0 && dp.proj_len == 0 && self.cell_tmp[dp.base as usize]) && !self.ptr_cast;
-                    let lty = b.locals.at(p.base as usize).ty;
-                    let named = ghost && b.locals.at(p.base as usize).storage != ir::LS_TEMP;
+                    let lty = b.local(p.base).ty;
+                    let named = ghost && b.local(p.base).storage != ir::LS_TEMP;
                     if !lent && !named && !self.owned_elem(b, &p) && (rv.kind != ir::RV_REF || rv.b != 0 || self.ptr_cast || !self.frozen(
                         b.module,
                         lty,
@@ -32130,9 +32531,9 @@ extend<const B: usize> Prover<B> {
                     }
                 } else if rv.kind == ir::RV_CLOSURE {
                     for j in rv.a..rv.a + rv.b {
-                        let op = *b.operands.at(b.oper_pool[j as usize] as usize);
+                        let op = b.operand(b.oper_arg(j as usize));
                         if op.kind != ir::OP_CONST {
-                            self.is_mem.set(b.places.at(op.data as usize).base as usize, true);
+                            self.is_mem.set(b.place(op.data).base as usize, true);
                         }
                     }
                 }
@@ -32141,8 +32542,8 @@ extend<const B: usize> Prover<B> {
         // A borrow that only a container's view call reads, its block's last statement: the call
         // escapes the container (`sq_effect`), so far as the view lets it change.
         self.vborrow.clear();
-        for bi in 0..b.blocks.len() {
-            let bk = *b.blocks.at(bi);
+        for bi in 0..b.blocks_len() {
+            let bk = b.block(bi as u32);
             if bk.term.kind != ir::TM_CALL || bk.term.args_len != 1 || bk.stmt_len == 0 || self.sq_kind(
                 b,
                 b.module,
@@ -32151,10 +32552,10 @@ extend<const B: usize> Prover<B> {
                 continue;
             }
             let sid = bk.stmt_start + bk.stmt_len - 1;
-            let st = *b.statements.at(sid as usize);
-            let op = *b.operands.at(b.oper_pool[bk.term.args_start as usize] as usize);
-            if st.kind == ir::ST_ASSIGN && op.kind != ir::OP_CONST && b.places.at(op.data as usize).proj_len == 0 && st.place == op.data && b.rvalues.at(
-                st.rvalue as usize,
+            let st = b.stmt(sid);
+            let op = b.operand(b.oper_arg(bk.term.args_start as usize));
+            if st.kind == ir::ST_ASSIGN && op.kind != ir::OP_CONST && b.place(op.data).proj_len == 0 && st.place == op.data && b.rvalue(
+                st.rvalue,
             ).kind == ir::RV_REF {
                 self.vborrow.insert(sid, true);
             }
@@ -32162,16 +32563,16 @@ extend<const B: usize> Prover<B> {
         // A call's implicit borrow of a place reaches its local, unless the borrow ends with the call
         // (`borrow_ends`) or only reads (`shared_read`); a modeled method of a container changes only
         // what it models (`sq_effect`).
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if t.kind != ir::TM_CALL {
                 continue;
             }
             let sk = self.sq_kind(b, b.module, &t);
             let mut mut_view = false;
             if (sk == VK_RANGE_MUT || sk == VK_AS_SLICE) && t.dests_len == 1 && t.args_len != 0 {
-                let (dm, dd) = self.decl_of(b.module, b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty);
-                let mut rty = b.operands.at(b.oper_pool[t.args_start as usize] as usize).ty;
+                let (dm, dd) = self.decl_of(b.module, b.place(b.dest_arg(t.dests_start as usize)).ty);
+                let mut rty = b.operand(b.oper_arg(t.args_start as usize)).ty;
                 if self.ast_of(b.module).type_at(rty).kind == TypeKind::TYPE_REFERENCE {
                     rty = self.ast_of(b.module).type_at(rty).as_data.elem;
                 }
@@ -32183,8 +32584,8 @@ extend<const B: usize> Prover<B> {
             }
             for j in 0..t.args_len {
                 if self.autoref(b, b.module, &t, j) && !self.shared_read(b, &t, j) && !self.cell_read(b, &t, j) {
-                    let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
-                    self.is_mem.set(b.places.at(op.data as usize).base as usize, true);
+                    let op = b.operand(b.oper_arg((t.args_start + j) as usize));
+                    self.is_mem.set(b.place(op.data).base as usize, true);
                 }
             }
         }
@@ -32198,7 +32599,7 @@ extend<const B: usize> Prover<B> {
     // The span of contract site `s` of body `cb` in module `cm`: its condition.
     fn site_span(self: &Self, cm: ModuleId, s: ir::ContractSite) tok::Span {
         if s.kind == CT_PATTERN || s.kind == CT_STATIC {
-            return unsafe (*self.b).blocks.at(s.check as usize).term.span;
+            return unsafe (*self.b).block(s.check).term.span;
         }
         let a = self.ast_of(cm);
         return a.at_const(a.contracts.at(s.clause as usize).expr).span;
@@ -32208,7 +32609,7 @@ extend<const B: usize> Prover<B> {
     // `assert .. by` from `assert` to its block's end; a lemma call statement.
     fn site_extent(self: &Self, b: &ir::CoreBody, s: ir::ContractSite) tok::Span {
         if s.kind == CT_GHOST || s.kind == CT_STATIC {
-            return b.blocks.at(s.check as usize).term.span;
+            return b.block(s.check).term.span;
         }
         let sp = self.site_span(b.module, s);
         if s.kind != CT_ASSERT {
@@ -32468,14 +32869,14 @@ extend<const B: usize> Prover<B> {
             return;
         }
         let mut bits = Vector::<u64>::new();
-        bits.resize_default((b.blocks.len() + 63) / 64);
+        bits.resize_default((b.blocks_len() + 63) / 64);
         for j in 0..b.contracts.len() {
             if b.contracts[j].kind == CT_REQUIRES || b.contracts[j].kind == CT_ENSURES {
                 ir::site_mark(b, b.contracts[j], &mut bits);
             }
         }
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if !ir::in_blocks(&bits, bi as u32) || t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || (t.callee.node & NODE_BODY) != 0 {
                 continue;
             }
@@ -32627,7 +33028,10 @@ extend<const B: usize> Prover<B> {
     // proves.
     fn index_call(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
         let k = self.sq_kind(b, b.module, t);
-        return k == VK_INDEX || k == VK_SINDEX || k == VK_INDEX_MUT || k == VK_SINDEX_MUT || k == VK_RANGE || k == VK_RANGE_MUT;
+        if k == VK_INDEX || k == VK_SINDEX || k == VK_INDEX_MUT || k == VK_SINDEX_MUT || k == VK_RANGE || k == VK_RANGE_MUT {
+            return true;
+        }
+        return inl::std_bounds_kind(self.pkg(), t.callee, t.args_len) != ir::SBK_NONE;
     }
 
     // The name function `d` declares, `?` for a function value.
@@ -32698,11 +33102,11 @@ extend<const B: usize> Prover<B> {
             return 1;
         }
         let cb = unsafe &*cbp;
-        for blk in 0..cb.blocks.len() {
+        for blk in 0..cb.blocks_len() {
             if self.site_block(cb, blk) {
                 continue;
             }
-            let t = cb.blocks.at(blk).term;
+            let t = cb.block(blk as u32).term;
             if t.kind == ir::TM_ASSERT {
                 return 1;
             }
@@ -32781,13 +33185,13 @@ extend<const B: usize> Prover<B> {
             return self.mp_site(d.module, a.at_const(a.ext_name(d.node)).span);
         }
         let cb = unsafe &*cbp;
-        for blk in 0..cb.blocks.len() {
+        for blk in 0..cb.blocks_len() {
             if self.site_block(cb, blk) {
                 continue;
             }
-            let bb = cb.blocks.at(blk);
+            let bb = cb.block(blk as u32);
             for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let st = *cb.statements.at(sid as usize);
+                let st = cb.stmt(sid);
                 if st.kind == ir::ST_ASSIGN && self.op_may_panic(d.module, cb, &st) && !self.loop_safe(cb, &st) {
                     return self.mp_site(d.module, st.span);
                 }
@@ -32810,14 +33214,14 @@ extend<const B: usize> Prover<B> {
     // floats or of an address, a shift by a constant below the width or by an enum's tag (`tag_count`), a
     // division or a remainder by a constant other than 0 and -1, or a check proved already.
     fn op_may_panic(self: &Self, m: ModuleId, cb: &ir::CoreBody, st: &ir::Statement) bool {
-        let rv = cb.rvalues.at(st.rvalue as usize);
-        if !Self::may_panic(rv) {
+        let rv = cb.rvalue(st.rvalue);
+        if !Self::may_panic(&rv) {
             return false;
         }
         if rv.kind == ir::RV_INTRINSIC {
             return rv.c != ir::IN_BOUNDS_PROVEN && rv.c != ir::IN_RANGE_BOUNDS_PROVEN && rv.c != ir::IN_BOUNDS_GROUP_PROVEN;
         }
-        let ty = cb.places.at(st.place as usize).ty;
+        let ty = cb.place(st.place).ty;
         // An address past its object is undefined, not a panic.
         let (pm, pt) = self.resolve(m, ty);
         if self.float_w(m, ty) != 0 || ty != TYPE_NONE && self.ast_of(pm).type_at(pt).kind == TypeKind::TYPE_POINTER {
@@ -32826,13 +33230,13 @@ extend<const B: usize> Prover<B> {
         if rv.kind != ir::RV_BINARY {
             return true;
         }
-        let y = cb.operands.at(rv.b as usize);
+        let y = cb.operand(rv.b);
         let op = rv.c;
         let shift = op == tt::TokenType::LeftShift as u8 || op == tt::TokenType::RightShift as u8;
-        if y.kind != ir::OP_CONST || cb.constants.at(y.data as usize).kind != ir::CK_INT {
-            return !shift || !self.tag_count(m, cb, y, ty);
+        if y.kind != ir::OP_CONST || cb.constant(y.data).kind != ir::CK_INT {
+            return !shift || !self.tag_count(m, cb, &y, ty);
         }
-        let c = cb.constants.at(y.data as usize);
+        let c = cb.constant(y.data);
         let sm = pick(c.item.node != NODE_NONE, c.item.module, cb.module);
         let mut k: i64 = 0;
         if !c.int_value(&self.pkg().modules.at(sm as usize).source, &mut k) {
@@ -32852,10 +33256,10 @@ extend<const B: usize> Prover<B> {
     // cast of a value of an enum whose every tag is below the width of type `ty` (`1u64 << f as u64`).
     fn tag_count(self: &Self, m: ModuleId, cb: &ir::CoreBody, y: &ir::Operand, ty: TypeId) bool {
         let src = set_once(cb, op_local(cb, y));
-        if src == NONE || cb.rvalues.at(src as usize).kind != ir::RV_CAST {
+        if src == NONE || cb.rvalue(src).kind != ir::RV_CAST {
             return false;
         }
-        let x = cb.operands.at(cb.rvalues.at(src as usize).a as usize);
+        let x = cb.operand(cb.rvalue(src).a);
         let (w, _) = self.ty_of(m, ty);
         if x.ty == TYPE_NONE || w == W_OTHER {
             return false;
@@ -32879,7 +33283,7 @@ extend<const B: usize> Prover<B> {
     // its head compares the index with an end below it (`ind < end`) before the body, so in the body neither
     // `ind + 1` nor the check of `ind` against an end the body sets once fails.
     const fn loop_safe(self: &Self, cb: &ir::CoreBody, st: &ir::Statement) bool {
-        let rv = cb.rvalues.at(st.rvalue as usize);
+        let rv = cb.rvalue(st.rvalue);
         let step = rv.kind == ir::RV_BINARY && rv.c == tt::TokenType::Plus as u8;
         let check = rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_BOUNDS && rv.b == 2;
         if !step && !check {
@@ -32888,37 +33292,41 @@ extend<const B: usize> Prover<B> {
         for q in 0..cb.ranges.len() {
             let r = cb.ranges[q];
             // The head's guard: `ind < end`, with `end` a constant or a local set once.
-            let hb = cb.blocks.at(r.head as usize);
+            let hb = cb.block(r.head);
             let mut guard = false;
             let mut end = NONE;
             for sid in hb.stmt_start..hb.stmt_start + hb.stmt_len {
-                let g = cb.statements.at(sid as usize);
-                let gr = cb.rvalues.at(g.rvalue as usize);
+                let g = cb.stmt(sid);
+                let gr = cb.rvalue(g.rvalue);
                 let lt = g.kind == ir::ST_ASSIGN && gr.kind == ir::RV_BINARY && gr.c == tt::TokenType::LessThan as u8;
-                if lt && op_local(cb, cb.operands.at(gr.a as usize)) == r.ind {
-                    let eo = cb.operands.at(gr.b as usize);
-                    end = op_local(cb, eo);
-                    guard = eo.kind == ir::OP_CONST || end != NONE && set_once(cb, end) != NONE;
+                if lt {
+                    let ga = cb.operand(gr.a);
+                    if op_local(cb, &ga) == r.ind {
+                        let eo = cb.operand(gr.b);
+                        end = op_local(cb, &eo);
+                        guard = eo.kind == ir::OP_CONST || end != NONE && set_once(cb, end) != NONE;
+                    }
                 }
             }
             if !guard {
                 continue;
             }
             if step {
-                let one = cb.operands.at(rv.b as usize);
+                let one = cb.operand(rv.b);
                 let mut by_one = false;
                 if one.kind == ir::OP_CONST {
-                    let k = cb.constants.at(one.data as usize);
+                    let k = cb.constant(one.data);
                     by_one = k.kind == ir::CK_INT && k.val == 1;
                 }
-                let pl = cb.places.at(st.place as usize);
-                if pl.base == r.ind && pl.proj_len == 0 && op_local(cb, cb.operands.at(rv.a as usize)) == r.ind && by_one {
+                let pl = cb.place(st.place);
+                let ra = cb.operand(rv.a);
+                if pl.base == r.ind && pl.proj_len == 0 && op_local(cb, &ra) == r.ind && by_one {
                     return true;
                 }
             } else {
-                let io = cb.operands.at(cb.oper_pool[rv.a as usize] as usize);
-                let lo = cb.operands.at(cb.oper_pool[rv.a as usize + 1] as usize);
-                if end != NONE && op_local(cb, io) == r.ind && op_local(cb, lo) == end {
+                let io = cb.operand(cb.oper_arg(rv.a as usize));
+                let lo = cb.operand(cb.oper_arg(rv.a as usize + 1));
+                if end != NONE && op_local(cb, &io) == r.ind && op_local(cb, &lo) == end {
                     return true;
                 }
             }
@@ -32932,22 +33340,22 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         let cb = unsafe &*cbp;
-        for sid in 0..cb.statements.len() {
-            let st = *cb.statements.at(sid);
+        for sid in 0..cb.stmts_len() {
+            let st = cb.stmt(sid as u32);
             if st.kind != ir::ST_ASSIGN {
                 continue;
             }
             if self.through_ptr(d.module, cb, st.place) {
                 return false;
             }
-            let rv = *cb.rvalues.at(st.rvalue as usize);
+            let rv = cb.rvalue(st.rvalue);
             if (rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR) && rv.b != 0 && self.through_ptr(d.module, cb, rv.a) {
                 return false;
             }
         }
         // A call that does not return (`panic`) ends the path: it writes nothing a return reads.
-        for blk in 0..cb.blocks.len() {
-            let t = cb.blocks.at(blk).term;
+        for blk in 0..cb.blocks_len() {
+            let t = cb.block(blk as u32).term;
             if t.kind == ir::TM_DROP || t.kind == ir::TM_CALL && (t.intr != ir::CI_NONE || !self.panics(t.callee) && !self.reads_only(
                 t.callee,
                 depth + 1,
@@ -32970,8 +33378,8 @@ extend<const B: usize> Prover<B> {
         if !dispatch && !dec && has_cycle(cb) {
             return false;
         }
-        for blk in 0..cb.blocks.len() {
-            let t = cb.blocks.at(blk).term;
+        for blk in 0..cb.blocks_len() {
+            let t = cb.block(blk as u32).term;
             if t.kind == ir::TM_CALL && !(dec && t.callee.node == d.node && t.callee.module == d.module) && !self.ends_k(
                 t.callee,
                 depth + 1,
@@ -32983,110 +33391,46 @@ extend<const B: usize> Prover<B> {
         return true;
     }
 
-    // Fast speculative fact query bounded to `steps` via `holds_in_at` (skips expensive quantifier/seq
-    // fallback stages) and leaves solver step/budget/halt state untouched. Skips quantified path contexts
-    // where speculative solver calls can disturb quantifier-heavy proof budgets.
-    fn fact_holds(self: &mut Self, pc: &Vector<u32>, goal: u32, steps: u32) bool {
-        if self.tm.is_true(goal) || self.stated(pc, goal) {
-            return true;
-        }
-        if self.tm.is_false(goal) {
-            return false;
-        }
-        if self.qclo.len() != 0 {
-            return false;
-        }
-        let s0 = self.sv.steps;
-        let lim = self.sv.limit;
-        let h0 = self.sv.halted;
-        let g0 = self.sv.gave_up;
-        let o0 = self.over;
-        let p0 = self.parts;
-        let ok = self.holds_in_at(pc, goal, steps);
-        self.sv.steps = s0;
-        self.sv.limit = lim;
-        self.sv.halted = h0;
-        self.sv.gave_up = g0;
-        self.over = o0;
-        self.parts = p0;
-        return ok;
-    }
-
-    // Whether `c` is a bare boolean variable (or its negation), already decided by `prop_prune`.
-    const fn is_bare_bvar(self: &Self, c: u32) bool {
-        let mut x = self.tm.at(c);
-        if x.op == T_NOT {
-            x = self.tm.at(x.a);
-        }
-        return x.op == T_VAR;
-    }
-
-    // Track `TM_SWITCH` at block `me`: record in `sw_ok` when every reaching path proves the same unique
-    // target block; otherwise mark in `sw_dead`.
-    fn note_switch(self: &mut Self, me: u32, pc: &Vector<u32>, live: &Vector<u64>) {
-        let tgt0 = (live[0] >> 32) as u32;
-        let mut same = true;
-        for j in 1..live.len() {
-            if (live[j] >> 32) as u32 != tgt0 {
-                same = false;
-                break;
-            }
-        }
-        let mut proved = NONE;
-        if same {
-            proved = tgt0;
-        } else if let Some(prev) = self.sw_ok.get(&me) {
-            let pt = *prev;
-            let mut cond = NONE;
-            for j in 0..live.len() {
-                if (live[j] >> 32) as u32 == pt {
-                    let c = (live[j] & 0xFFFFFFFFu64) as u32;
-                    cond = if cond == NONE {
-                        c
-                    } else {
-                        self.tm.or(cond, c)
-                    };
-                }
-            }
-            if cond != NONE && !self.is_bare_bvar(cond) && self.fact_holds(pc, cond, SW_FACT_STEPS) {
-                proved = pt;
-            }
-        } else {
-            if live.len() == 2 {
-                let c0 = (live[0] & 0xFFFFFFFFu64) as u32;
-                let c1 = (live[1] & 0xFFFFFFFFu64) as u32;
-                if !self.is_bare_bvar(c0) && self.fact_holds(pc, c0, SW_FACT_STEPS) {
-                    proved = (live[0] >> 32) as u32;
-                } else if !self.is_bare_bvar(c1) && self.fact_holds(pc, c1, SW_FACT_STEPS) {
-                    proved = (live[1] >> 32) as u32;
-                }
-            }
-        }
-        if proved == NONE {
-            let _ = self.sw_ok.remove(&me);
-            self.sw_dead.insert(me, true);
-            return;
-        }
-        if let Some(prev) = self.sw_ok.get(&me) {
-            if *prev != proved {
-                let _ = self.sw_ok.remove(&me);
-                self.sw_dead.insert(me, true);
-            }
-            return;
-        }
-        self.sw_ok.insert(me, proved);
-    }
-
     // Fact `f` of a check on the path `pc`: in ghost code an obligation first (`key` at `sp`).
     // Bounds check `rid` of the body under proof (`own`), reached on a path with conditions `pc`: a fact
     // for the build while `f` (the check's condition) holds on every path that reaches it.
+    // Record proved IEEE-754 float facts (`!is_nan`, `is_finite`, `>= 0.0`, `!= -0.0`) on `idx`
+    // (`FACT_FLOAT_LOCAL` or `FACT_FLOAT_RV`) when `pc` implies them on every path.
+    fn note_float_facts(self: &mut Self, tag: u32, idx: u32, pc: &Vector<u32>, x: u32, fw: u16) {
+        if self.facts_only || fw != 32 && fw != 64 || idx >= 0x00FFFFFF || x == NONE || self.tm.at(x).w != fw {
+            return;
+        }
+        let fd = host_fd(fw);
+        let nonnan = self.tm.not(self.float_class(FC_NAN, x, fw, fd));
+        self.note_check(true, tag | ir::FF_NONNAN << 24 | idx, pc, nonnan);
+        let finite = self.float_class(FC_FINITE, x, fw, fd);
+        self.note_check(true, tag | ir::FF_FINITE << 24 | idx, pc, finite);
+        let zero = self.tm.int(Num::<B>::zero(), fw, false);
+        let nonneg = self.tm.fcmp(T_FLE, zero, x, fd);
+        self.note_check(true, tag | ir::FF_NONNEG << 24 | idx, pc, nonneg);
+        let (sb, _mg) = Terms::<B>::fsign_num(fw);
+        let neg0 = self.tm.int(sb, fw, false);
+        let no_neg0 = self.tm.cmp(T_NE, x, neg0);
+        self.note_check(true, tag | ir::FF_NONEG0 << 24 | idx, pc, no_neg0);
+    }
+
     fn note_check(self: &mut Self, own: bool, rid: u32, pc: &Vector<u32>, f: u32) {
         if !own || !self.facts_on || self.cost_on || self.in_ghost || self.chain_depth != 0 || self.chk_dead.contains_key(
             &rid,
         ) {
             return;
         }
-        if self.holds_within(pc, f, FACT_STEPS) {
+        let tag = rid & ir::FACT_TAG_MASK;
+        if (tag == ir::FACT_ARITH_NUW || tag == ir::FACT_ARITH_NSW || tag == ir::FACT_DIV_EXACT || tag == ir::FACT_SW_DEAD || tag == ir::FACT_CALL_NOPANIC || tag == ir::FACT_FLOAT_LOCAL || tag == ir::FACT_FLOAT_RV) && unsafe (&*self.b).quants.len() != 0 {
+            return;
+        }
+        let is_bounds = (rid & ir::FACT_CALL_BOUNDS) != 0 || tag == 0;
+        let lim = if is_bounds {
+            pick(self.facts_only, FACT_STEPS_BOUNDS, FACT_STEPS)
+        } else {
+            FACT_STEPS_ONLY
+        };
+        if self.fact_holds(pc, f, lim, is_bounds) {
             self.chk_ok.insert(rid, true);
             return;
         }
@@ -33124,7 +33468,7 @@ extend<const B: usize> Prover<B> {
     const fn return_span(self: &Self, b: &ir::CoreBody, blk: u32) tok::Span {
         let mut x = blk;
         for _k in 0..64 {
-            let t = b.blocks.at(x as usize).term;
+            let t = b.block(x).term;
             if t.kind == ir::TM_RETURN {
                 return t.span;
             }
@@ -33148,13 +33492,61 @@ extend<const B: usize> Prover<B> {
     }
 
     // Whether kept body `b` has a function-level `decreases` measure.
-    fn has_fn_dec(self: &Self, b: &ir::CoreBody) bool {
+    const fn has_fn_dec(self: &Self, b: &ir::CoreBody) bool {
         for x in 0..b.contracts.len() {
             if b.contracts[x].kind == CT_DECREASES && !self.loop_site(b, x as u32) {
                 return true;
             }
         }
         return false;
+    }
+
+    // Whether body `b` (just proved panic-free) is guaranteed to terminate on every input: every loop
+    // in `b` is a bounded range/quantifier loop or carries a proved `decreases` measure, and every call
+    // in `b` either recurses under `b.owner`'s proved `decreases` or ends (`ends`).
+    fn body_ends_total(self: &mut Self, b: &ir::CoreBody) bool {
+        if self.ends(b.owner, 0) {
+            return true;
+        }
+        for j in 0..self.fx.rpo.len() {
+            let h = self.fx.rpo[j];
+            if !self.fx.is_header(h) {
+                continue;
+            }
+            let mut ok = false;
+            for q in 0..b.quants.len() {
+                ok = ok || b.block(b.quants[q].entry).term.t0 == h;
+            }
+            for q in 0..b.ranges.len() {
+                let r = b.ranges[q];
+                ok = ok || r.head == h && (r.end_pl != ir::IR_NONE || r.end_k != ir::IR_NONE);
+            }
+            let mut x = self.site_of_pred[h as usize];
+            for _k in 0..b.contracts.len() {
+                if ok || x == NONE || !self.loop_site(b, x) {
+                    break;
+                }
+                ok = b.contracts[x as usize].kind == CT_DECREASES;
+                x = self.site_of_pred[b.contracts[x as usize].cont as usize];
+            }
+            if !ok {
+                return false;
+            }
+        }
+        let dec = self.has_clause(b.owner, CT_DECREASES);
+        for blk in 0..b.blocks_len() {
+            if self.gblk[blk] {
+                continue;
+            }
+            let t = b.block(blk as u32).term;
+            if t.kind == ir::TM_CALL && !(dec && t.callee.node == b.owner.node && t.callee.module == b.owner.module) && !self.ends(
+                t.callee,
+                0,
+            ) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // In a function with a `decreases` measure, each loop needs its own measure, unless it counts
@@ -33169,7 +33561,7 @@ extend<const B: usize> Prover<B> {
             // A quantifier's loop never runs in a proof (`quantifier`) and runs over a bounded range.
             let mut quant = false;
             for q in 0..b.quants.len() {
-                quant = quant || b.blocks.at(b.quants[q].entry as usize).term.t0 == h;
+                quant = quant || b.block(b.quants[q].entry).term.t0 == h;
             }
             if quant {
                 continue;
@@ -33179,7 +33571,7 @@ extend<const B: usize> Prover<B> {
                 self.report(
                     0xFD00000000000000u64 | h as u64,
                     dc::CANNOT_PROVE_CONTRACT,
-                    b.blocks.at(h as usize).term.span,
+                    b.block(h).term.span,
                     format("a spec function cannot loop: state it by recursion"),
                     String::new(),
                 );
@@ -33203,7 +33595,7 @@ extend<const B: usize> Prover<B> {
                 self.report(
                     0xFD00000000000000u64 | h as u64,
                     dc::CANNOT_PROVE_CONTRACT,
-                    b.blocks.at(h as usize).term.span,
+                    b.block(h).term.span,
                     format(
                         "this loop needs a 'decreases' measure: {}",
                         if self.ghost_fn || self.gblk[h as usize] {
@@ -33350,9 +33742,9 @@ extend<const B: usize> Prover<B> {
                     if k < kb.body.args {
                         self.unify(
                             ib.module,
-                            ib.locals.at((ib.returns + k) as usize).ty,
+                            ib.local(ib.returns + k).ty,
                             kb.body.module,
-                            kb.body.locals.at((kb.body.returns + k) as usize).ty,
+                            kb.body.local(kb.body.returns + k).ty,
                             &mut self.refine_subst,
                             0,
                         );
@@ -33555,8 +33947,8 @@ extend<const B: usize> Prover<B> {
     }
 
     fn cf_scan_body(self: &mut Self, cb: &ir::CoreBody, out: &mut Vector<u64>) {
-        for i in 0..cb.blocks.len() {
-            let t = cb.blocks.at(i).term;
+        for i in 0..cb.blocks_len() {
+            let t = cb.block(i as u32).term;
             if t.kind != ir::TM_CALL || t.targs_len != 1 || t.callee.module != self.wcfree.mid || t.callee.node != self.wcfree.node {
                 continue;
             }
@@ -33609,8 +34001,8 @@ extend<const B: usize> Prover<B> {
         // The locals the claim names, each name once, in the body's order.
         let mut names = Vector::<str>::new();
         let mut params = String::new();
-        for l in 0..b.locals.len() {
-            let nm = self.text(m, b.locals.at(l).name());
+        for l in 0..b.locals_len() {
+            let nm = self.text(m, b.local(l as u32).name());
             if nm.len() == 0 || names.contains(&nm) || !names_word(cond, nm) {
                 continue;
             }
@@ -33620,7 +34012,7 @@ extend<const B: usize> Prover<B> {
             names.push(nm);
             params.push_str(nm);
             params.push_str(": ");
-            let ty = rnd::type_str_of(self.p, a, src, b.locals.at(l).ty);
+            let ty = rnd::type_str_of(self.p, a, src, b.local(l as u32).ty);
             params.push_string(&ty);
         }
         let mut lemma = format("lemma {}({})\n", name.as_str(), params.as_str());
@@ -33635,8 +34027,8 @@ extend<const B: usize> Prover<B> {
             for q in 0..parts.len() {
                 let rt = parts[q];
                 let mut other = false;
-                for l in 0..b.locals.len() {
-                    let nm = self.text(m, b.locals.at(l).name());
+                for l in 0..b.locals_len() {
+                    let nm = self.text(m, b.local(l as u32).name());
                     other = other || nm.len() != 0 && names_word(rt, nm) && !names.contains(&nm);
                 }
                 if !other {
@@ -33846,6 +34238,7 @@ extend<const B: usize> Prover<B> {
         self.bin_facts = false;
         self.clear_terms();
         self.sv.steps = 0;
+        self.fact_steps = 0;
         self.steps = 0;
         self.set_budget(b.module);
         self.over = false;
@@ -33880,8 +34273,8 @@ extend<const B: usize> Prover<B> {
         }
         // The `requires` clauses at the entry, over the parameters' unknowns.
         let mut st = Vector::<u32>::new();
-        fill(&mut st, b.locals.len() + 1);
-        st.set(b.locals.len(), self.tm.var(W_OTHER, false));
+        fill(&mut st, b.locals_len() + 1);
+        st.set(b.locals_len(), self.tm.var(W_OTHER, false));
         for l in b.returns..b.returns + b.args {
             self.forget(b, b.module, &mut st, l);
         }
@@ -33902,10 +34295,10 @@ extend<const B: usize> Prover<B> {
                     self.report(
                         OB_EVAL << 56 | k as u64 << 8 | 2 | l as u64 << 40,
                         dc::PROVE_EXHAUSTIVE_DOMAIN,
-                        b.locals.at(l as usize).name(),
+                        b.local(l).name(),
                         format(
                             "'@prove_exhaustive' cannot enumerate the values of parameter '{}'",
-                            self.text(b.module, b.locals.at(l as usize).name()),
+                            self.text(b.module, b.local(l).name()),
                         ),
                         String::from_str(
                             "a parameter must be a 'bool', an integer, an enum without payloads, or a shared reference to one of them",
@@ -33926,7 +34319,7 @@ extend<const B: usize> Prover<B> {
             }
             sizes.format_into(
                 "'{}' takes {} values",
-                self.text(b.module, b.locals.at(dims[j].l as usize).name()),
+                self.text(b.module, b.local(dims[j].l).name()),
                 dims[j].count.to_string().as_str(),
             );
         }
@@ -33949,7 +34342,7 @@ extend<const B: usize> Prover<B> {
     // `st`.
     fn pdim(self: &mut Self, b: &ir::CoreBody, l: u32, st: &Vector<u32>, pc: &Vector<u32>) Option<PDim<B>> {
         let a = self.ast_of(b.module);
-        let mut ty = b.locals.at(l as usize).ty;
+        let mut ty = b.local(l).ty;
         if ty == TYPE_NONE {
             return None;
         }
@@ -34200,8 +34593,8 @@ extend<const B: usize> Prover<B> {
     // their results, then their parameters), its result `r`: parameter by parameter.
     fn shell_frame(self: &mut Self, cb: &ir::CoreBody, b: &ir::CoreBody, state: &Vector<u32>, r: u32) Vector<u32> {
         let mut frame = Vector::<u32>::new();
-        fill(&mut frame, cb.locals.len() + 1);
-        frame.set(cb.locals.len(), state[state.len() - 1]);
+        fill(&mut frame, cb.locals_len() + 1);
+        frame.set(cb.locals_len(), state[state.len() - 1]);
         // Parameter `k` of each: the result slots before them may differ (`void` stated or not).
         for k in 0..cb.args {
             if k < b.args {
@@ -34264,10 +34657,11 @@ extend<const B: usize> Prover<B> {
         let nf = self.facts.len();
         self.over = false;
         self.walk_body(bp, refining, 0);
-        if self.over && (self.steps > self.walk_cap || self.work_n as usize >= PATHS_MAX) {
+        if self.over && (self.facts_only || self.steps > self.walk_cap || self.walk_steps > self.walk_cap || self.work_n as usize >= PATHS_MAX) {
             self.errs.set(m, diag::Errors::new());
+            let mcap = pick(self.facts_only, 16u32, MERGED_PER_BLOCK) * (unsafe (*bp).blocks_len()) as u32;
             self.merging = true;
-            self.walk_body(bp, refining, MERGED_PER_BLOCK * (unsafe (*bp).blocks.len()) as u32);
+            self.walk_body(bp, refining, mcap);
             self.merging = false;
             if !self.facts_only && (self.over || self.errs.at(m).errors.len() != 0) {
                 self.facts.truncate_copy(nf);
@@ -34346,8 +34740,8 @@ extend<const B: usize> Prover<B> {
                 continue;
             }
             let cb = unsafe &*cbp;
-            for q in 0..cb.blocks.len() {
-                let t = cb.blocks.at(q).term;
+            for q in 0..cb.blocks_len() {
+                let t = cb.block(q as u32).term;
                 if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE && (t.callee.node & NODE_BODY) == 0 && self.reads_raw(
                     t.callee,
                 ) {
@@ -34447,7 +34841,10 @@ extend<const B: usize> Prover<B> {
         self.bin_facts = false;
         self.reveal_scan(b);
         let needs = self.needs_proof(b) || refining || self.ghost_fn || self.soft_check_k != 0;
-        let facts = own && !self.ghost_fn && self.soft_check_k == 0 && self.facts_wanted(b, needs);
+        let facts = own && !self.ghost_fn && !refining && self.soft_check_k == 0 && self.const_subst.len() == 0 && self.cf_denied.len() == 0 && self.cf_assumed.len() == 0 && self.eq_assumed.len() == 0 && self.facts_wanted(
+            b,
+            needs,
+        );
         if !needs && !facts {
             return;
         }
@@ -34458,27 +34855,33 @@ extend<const B: usize> Prover<B> {
         } else if needs {
             PROOF_WALK
         } else {
-            FACTS_WALK
+            FACTS_WALK_ONLY
         };
         self.chk_ok.clear();
         self.chk_dead.clear();
-        self.assert_ok.clear();
-        self.assert_dead.clear();
-        self.sw_ok.clear();
-        self.sw_dead.clear();
+        self.sw_seen.clear();
+        self.sw_live.clear();
+        self.after_req_blk = b.entry;
         self.pan_cond = NONE;
         self.refine_pan = NONE;
         self.b = bp;
         self.clear_terms();
         self.own_alloc = self.alloc_conf_key(b.owner);
-        for l in 0..b.locals.len() {
-            let (w, _sg) = self.ty_of(b.module, b.locals.at(l).ty);
+        for l in 0..b.locals_len() {
+            let (w, _sg) = self.ty_of(b.module, b.local(l as u32).ty);
             self.exact_body = self.exact_body || exact_w(w);
         }
         self.sv.steps = 0;
+        self.fact_steps = 0;
         self.steps = 0;
+        self.walk_steps = 0;
         self.set_budget(b.module);
+        if self.facts_only && self.budget > FACTS_BUDGET {
+            self.budget = FACTS_BUDGET;
+            self.sv.limit = FACTS_BUDGET;
+        }
         self.over = false;
+        self.over_at.clear();
         self.failed.clear();
         self.begin_sites(b, !own);
         // A caller counts the blocks a clause names from its terms: an `@opaque` call shows none.
@@ -34508,7 +34911,7 @@ extend<const B: usize> Prover<B> {
         }
         if own && !self.ghost_fn && self.omi_nonempty() {
             for l in b.returns..b.returns + b.args {
-                self.omi_lend = self.omi_lend || self.omi_ty(b.module, b.locals.at(l as usize).ty);
+                self.omi_lend = self.omi_lend || self.omi_ty(b.module, b.local(l).ty);
             }
         }
         // A conversion into a pattern type is no contract of the function: it proves no overflow. Nor is a
@@ -34529,12 +34932,12 @@ extend<const B: usize> Prover<B> {
         // A slot per `&mut T` parameter (`slot_ty`), past the locals; the memory epoch last.
         self.slot_ty.clear();
         self.slot_of.clear_copy();
-        fill(&mut self.slot_of, b.locals.len());
+        fill(&mut self.slot_of, b.locals_len());
         for l in b.returns..b.returns + b.args {
-            let py = *self.ast_of(b.module).type_at(b.locals.at(l as usize).ty);
+            let py = *self.ast_of(b.module).type_at(b.local(l).ty);
             // A pointer made from it reaches it as `leak` records (an escape, or an inline array alone).
             if py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
-                self.slot_of.set(l as usize, b.locals.len() as u32 + self.slot_ty.len() as u32);
+                self.slot_of.set(l as usize, b.locals_len() as u32 + self.slot_ty.len() as u32);
                 self.slot_ty.push(py.as_data.elem);
                 self.tracked.push(true);
                 self.is_mem.push(true);
@@ -34548,7 +34951,7 @@ extend<const B: usize> Prover<B> {
         self.own_scan(b);
         self.ctr_scan(b);
         let mut st = Vector::<u32>::new();
-        fill(&mut st, b.locals.len() + self.slot_ty.len() + 1);
+        fill(&mut st, b.locals_len() + self.slot_ty.len() + 1);
         let ne = st.len() - 1;
         st.set(ne, self.tm.var(W_OTHER, false));
         self.vname.clear();
@@ -34565,7 +34968,7 @@ extend<const B: usize> Prover<B> {
             }
             self.forget(b, b.module, &mut st, l);
             self.vname.insert(st[l as usize], l);
-            let py = *self.ast_of(b.module).type_at(b.locals.at(l as usize).ty);
+            let py = *self.ast_of(b.module).type_at(b.local(l).ty);
             if py.kind == TypeKind::TYPE_REFERENCE && py.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 {
                 self.sref.push(st[l as usize]);
             }
@@ -34582,7 +34985,7 @@ extend<const B: usize> Prover<B> {
         self.p_entry.clear_copy();
         self.hdr_none.clear();
         for l in b.returns..b.returns + b.args {
-            if !b.locals.at(l as usize).is_mutable && self.inv_locs.contains(&l) {
+            if !b.local(l).is_mutable && self.inv_locs.contains(&l) {
                 self.p_entry.push(l as u64 << 32 | st[l as usize] as u64);
             }
         }
@@ -34593,7 +34996,7 @@ extend<const B: usize> Prover<B> {
         self.soft_model_fd = 0;
         self.soft_splits.clear_copy();
         if self.soft_check_k != 0 && b.returns == 1 && b.args <= 3 {
-            let rty = b.locals.at(0).ty;
+            let rty = b.local(0).ty;
             let (rw, rfd) = self.soft_fmt(b.module, rty);
             let mut xs = Vector::<u32>::with_capacity(b.args as usize);
             let mut fw: [u16; 3] = [0, 0, 0];
@@ -34601,7 +35004,7 @@ extend<const B: usize> Prover<B> {
             let mut ok = true;
             for j in 0..b.args {
                 let l = b.returns + j;
-                let mut oty = b.locals.at(l as usize).ty;
+                let mut oty = b.local(l).ty;
                 let oy = *self.ast_of(b.module).type_at(oty);
                 let x = if oy.kind == TypeKind::TYPE_REFERENCE {
                     oty = oy.as_data.elem;
@@ -34681,7 +35084,7 @@ extend<const B: usize> Prover<B> {
                 let s = ib.contracts[j];
                 if (s.kind == CT_OLD || s.kind == CT_OLD_RUN) && s.value != ir::IR_NONE {
                     let (_f, v) = self.chain(ib, ib.module, s, &frame, &pc0, true, none);
-                    let o = ib.places.at(ib.operands.at(s.value as usize).data as usize).base;
+                    let o = ib.place(ib.operand(s.value).data).base;
                     if v != NONE {
                         self.refine_olds.push(o as u64 << 32 | v as u64);
                     }
@@ -34716,37 +35119,46 @@ extend<const B: usize> Prover<B> {
                 return;
             }
             if self.work_n == 0 {
-                // Every path ended: each check, runtime assert, and switch that held on every path
-                // that reached it is a fact.
-                if self.facts_on && own {
+                // Every path ended: each check that held on every path that reached it is a fact.
+                if self.facts_on && own && self.failed.len() == 0 {
                     let mut rs = Vector::<u32>::new();
                     for (r, _v) in self.chk_ok.iter() {
-                        if *r < ir::FACT_ASSERT {
-                            rs.push(*r);
+                        rs.push(*r);
+                    }
+                    // Channel 1: dead switch edges (arms never live on any reachable path).
+                    for blk in self.sw_seen.iter() {
+                        let bk = *blk;
+                        let tm = b.block(bk).term;
+                        if tm.kind != ir::TM_SWITCH || bk >= 0xFFFFF || tm.sw_len > 64 {
+                            continue;
+                        }
+                        let mut nlive: u32 = 0;
+                        for j in 0..tm.sw_len {
+                            if self.sw_live.contains(&(bk << 8 | j)) {
+                                nlive += 1;
+                            }
+                        }
+                        if self.sw_live.contains(&(bk << 8 | ir::FACT_DFLT_ARM)) {
+                            nlive += 1;
+                        }
+                        if nlive == 0 {
+                            continue;
+                        }
+                        for j in 0..tm.sw_len {
+                            if !self.sw_live.contains(&(bk << 8 | j)) {
+                                rs.push(ir::FACT_SW_DEAD | bk << 8 | j);
+                            }
+                        }
+                        if !self.sw_live.contains(&(bk << 8 | ir::FACT_DFLT_ARM)) {
+                            rs.push(ir::FACT_SW_DEAD | bk << 8 | ir::FACT_DFLT_ARM);
                         }
                     }
-                    for (bi, _v) in self.assert_ok.iter() {
-                        if *bi < ir::FACT_ASSERT {
-                            rs.push(ir::FACT_ASSERT | *bi);
-                        }
-                    }
-                    for (bi, tgt) in self.sw_ok.iter() {
-                        let tm = b.blocks.at((*bi) as usize).term;
-                        if tm.kind == ir::TM_SWITCH && *bi <= ir::FACT_SW_BLK_MASK && tm.sw_len <= ir::FACT_SW_ARM_MASK {
-                            let mut arm = u32::MAX;
-                            for j in 0..tm.sw_len {
-                                if (b.switch_pool[(tm.sw_start + j) as usize] & 0xFFFFFFFFu64) as u32 == *tgt {
-                                    arm = j;
-                                    break;
-                                }
-                            }
-                            if arm == u32::MAX && tm.t0 == *tgt {
-                                arm = tm.sw_len;
-                            }
-                            if arm != u32::MAX {
-                                rs.push(ir::FACT_SWITCH | *bi << ir::FACT_SW_BLK_SHIFT | arm);
-                            }
-                        }
+                    // Channel 3 (Item 11): proved panic-free and finite-terminating body (`BF_TOTAL`).
+                    if self.no_panic && !self.has_clause(b.owner, CT_PANICS) && self.ast_of(b.owner.module).attr_of(
+                        b.owner.node,
+                        AttrKind::ATTR_TRUSTED,
+                    ) == null && self.body_ends_total(b) {
+                        rs.push(ir::FACT_BODY_FLAGS | ir::BF_TOTAL as u32);
                     }
                     rs.sort();
                     for j in 0..rs.len() {
@@ -34755,7 +35167,7 @@ extend<const B: usize> Prover<B> {
                 }
                 return;
             }
-            if !self.spend() {
+            if !self.spend_walk() {
                 if self.over_at.len() == 0 {
                     self.over_at = String::from_str("the walk of the body's paths");
                 }
@@ -34777,37 +35189,32 @@ extend<const B: usize> Prover<B> {
     fn begin_sites(self: &mut Self, b: &ir::CoreBody, refining: bool) {
         self.fx.begin(b, self.p);
         self.scan_tracked(b);
-        let nb = b.blocks.len();
+        let nb = b.blocks_len();
         fill(&mut self.site_of_chain, nb);
         fill(&mut self.site_of_pred, nb);
         fill(&mut self.chunk_of, nb);
         for c in 0..nb {
-            let bb = b.blocks.at(c);
+            let bb = b.block(c as u32);
             if bb.term.kind != ir::TM_GOTO || bb.stmt_len == 0 {
                 continue;
             }
-            let s = b.statements.at((bb.stmt_start + bb.stmt_len - 1) as usize);
-            if s.kind == ir::ST_ASSIGN && b.rvalues.at(s.rvalue as usize).kind == ir::RV_INTRINSIC && b.rvalues.at(
-                s.rvalue as usize,
-            ).c == ir::IN_CHUNK && b.blocks.at(bb.term.t0 as usize).term.kind == ir::TM_SWITCH {
+            let s = b.stmt(bb.stmt_start + bb.stmt_len - 1);
+            if s.kind == ir::ST_ASSIGN && b.rvalue(s.rvalue).kind == ir::RV_INTRINSIC && b.rvalue(s.rvalue).c == ir::IN_CHUNK && b.block(
+                bb.term.t0,
+            ).term.kind == ir::TM_SWITCH {
                 self.chunk_of.set(bb.term.t0 as usize, c as u32);
             }
         }
         self.gblk.clear_copy();
         self.gblk.resize_default(nb);
-        self.cblk.clear();
-        self.cblk.resize_default(nb);
         let mut gbits = Vector::<u64>::new();
         gbits.resize_default((nb + 63) / 64);
         let mut sbits = Vector::<u64>::new();
         sbits.resize_default((nb + 63) / 64);
-        let mut cbits = Vector::<u64>::new();
-        cbits.resize_default((nb + 63) / 64);
         for j in 0..b.contracts.len() {
             let s = b.contracts[j];
             self.site_of_chain.set(s.chain as usize, j as u32);
             self.site_of_pred.set(s.pred as usize, j as u32);
-            ir::site_mark(b, s, &mut cbits);
             if ir::is_ghost_site(s.kind) {
                 ir::site_mark(b, s, &mut gbits);
             }
@@ -34835,9 +35242,21 @@ extend<const B: usize> Prover<B> {
         }
         for x in 0..nb {
             self.gblk.set(x, ir::in_blocks(&gbits, x as u32));
-            self.cblk.set(x, ir::in_blocks(&cbits, x as u32));
             self.sblk.push(ir::in_blocks(&sbits, x as u32));
         }
+        let mut ar = b.entry;
+        for _ in 0..b.contracts.len() + 1 {
+            if ar as usize >= nb {
+                break;
+            }
+            let si = self.site_of_pred[ar as usize];
+            if si != NONE && b.contracts[si as usize].kind == CT_REQUIRES {
+                ar = b.contracts[si as usize].cont;
+            } else {
+                break;
+            }
+        }
+        self.after_req_blk = ar;
     }
 
     fn push_path(self: &mut Self, path: Path) {
@@ -34932,8 +35351,22 @@ extend<const B: usize> Prover<B> {
     // and inline arrays references may reach and the views are the unions: a memory event forgets more.
     // False, `a` unchanged, where they do not agree.
     fn merge_paths(self: &mut Self, a: &mut Path, b: &Path) bool {
-        if a.m0 != b.m0 || a.state.len() != b.state.len() || a.lm.as_slice() != b.lm.as_slice() || a.ov != b.ov || a.pend.as_slice() != b.pend.as_slice() || a.mi.as_slice() != b.mi.as_slice() || a.fresh.as_slice() != b.fresh.as_slice() || a.ens.as_slice() != b.ens.as_slice() {
+        if a.m0 != b.m0 || a.state.len() != b.state.len() || a.lm.as_slice() != b.lm.as_slice() {
             return false;
+        }
+        if !self.facts_only && (a.ov != b.ov || a.pend.as_slice() != b.pend.as_slice() || a.mi.as_slice() != b.mi.as_slice() || a.fresh.as_slice() != b.fresh.as_slice() || a.ens.as_slice() != b.ens.as_slice()) {
+            return false;
+        }
+        if self.facts_only {
+            if a.ov != b.ov {
+                a.ov = self.ov_new(OV_BASE, NONE);
+            }
+            if a.pend.as_slice() != b.pend.as_slice() {
+                a.pend.clear_copy();
+            }
+            a.mi.clear_copy();
+            a.fresh.clear_copy();
+            a.ens.clear_copy();
         }
         let mut diff = Vector::<u32>::new();
         for i in 0..a.state.len() {
@@ -34943,6 +35376,10 @@ extend<const B: usize> Prover<B> {
             }
             let (tx, ty) = (self.tm.at(x), self.tm.at(y));
             if ty.w != tx.w || ty.sg != tx.sg {
+                if self.facts_only {
+                    a.state.set(i, NONE);
+                    continue;
+                }
                 return false;
             }
             diff.push(i as u32);
@@ -35003,21 +35440,26 @@ extend<const B: usize> Prover<B> {
                 cb = self.tm.and(cb, b.pc[j]);
             }
         }
+        let drop_or = self.facts_only && (k + kept.len() > 48 || diff.len() > 6);
         for q in 0..diff.len() {
             let i = diff[q] as usize;
             let t = self.tm.at(a.state[i]);
             let x = self.tm.var(t.w, t.sg);
-            let ea = self.tm.cmp(T_EQ, x, a.state[i]);
-            let eb = self.tm.cmp(T_EQ, x, b.state[i]);
-            ca = self.tm.and(ca, ea);
-            cb = self.tm.and(cb, eb);
+            if !drop_or {
+                let ea = self.tm.cmp(T_EQ, x, a.state[i]);
+                let eb = self.tm.cmp(T_EQ, x, b.state[i]);
+                ca = self.tm.and(ca, ea);
+                cb = self.tm.and(cb, eb);
+            }
             a.state.set(i, x);
         }
-        let f = self.tm.or(ca, cb);
         a.pc.truncate_copy(k);
         a.pc.extend_copy(&kept);
-        if !self.tm.is_true(f) {
-            a.pc.push(f);
+        if !drop_or {
+            let f = self.tm.or(ca, cb);
+            if !self.tm.is_true(f) {
+                a.pc.push(f);
+            }
         }
         return true;
     }
@@ -35044,7 +35486,7 @@ extend<const B: usize> Prover<B> {
         // the head's invariants cut the loop.
         let ck = self.chunk_of[to as usize];
         if ck != NONE && from != ck {
-            self.enter(b, path, from, b.blocks.at(to as usize).term.t0);
+            self.enter(b, path, from, b.block(to).term.t0);
             return;
         }
         if ck == NONE && self.soft_check_k == 0 && self.fx.rpo_of.len() > to as usize && self.fx.is_header(to) {
@@ -35175,7 +35617,7 @@ extend<const B: usize> Prover<B> {
     }
 
     // Whether contract site `x` of `b` is a loop's clause (its owner is not the body's function).
-    fn loop_site(self: &Self, b: &ir::CoreBody, x: u32) bool {
+    const fn loop_site(self: &Self, b: &ir::CoreBody, x: u32) bool {
         let c = *self.ast_of(b.module).contracts.at(b.contracts[x as usize].clause as usize);
         return c.owner != b.owner.node && (c.kind == CT_INVARIANT || c.kind == CT_DECREASES);
     }
@@ -35273,13 +35715,9 @@ extend<const B: usize> Prover<B> {
         let rs = self.inv_end;
         if rs != NONE && path.state[rs as usize] != NONE {
             let (rk, rsp, what) = if back {
-                (
-                    INV_SUB_LOOP_RECV_BACK << INV_SUB_SHIFT,
-                    b.blocks.at(from as usize).term.span,
-                    "at the end of this iteration"
-                )
+                (INV_SUB_LOOP_RECV_BACK << INV_SUB_SHIFT, b.block(from).term.span, "at the end of this iteration")
             } else {
-                (INV_SUB_LOOP_RECV_START << INV_SUB_SHIFT, b.blocks.at(h as usize).term.span, "where this loop starts")
+                (INV_SUB_LOOP_RECV_START << INV_SUB_SHIFT, b.block(h).term.span, "where this loop starts")
             };
             let rty = self.loc_ty(b, rs as usize);
             let _ = self.inv_need(
@@ -35301,15 +35739,15 @@ extend<const B: usize> Prover<B> {
             // next iteration writes it before it reads it.
             self.fx.loop_scan(h);
             for j in 0..self.fx.lblocks.len() {
-                let bb = b.blocks.at(self.fx.lblocks[j] as usize);
+                let bb = b.block(self.fx.lblocks[j]);
                 for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                    let st = *b.statements.at(sid as usize);
+                    let st = b.stmt(sid);
                     if st.kind == ir::ST_STORAGE_LIVE && self.inv_locs.contains(&st.a) {
                         self.inv_dead.push(st.a);
                     }
                 }
             }
-            let sp = b.blocks.at(from as usize).term.span;
+            let sp = b.block(from).term.span;
             let _ = self.inv_unwind(
                 b,
                 &path.state,
@@ -35354,7 +35792,7 @@ extend<const B: usize> Prover<B> {
         if rg != NONE {
             let r = b.ranges[rg as usize];
             lo = self.local_val(b, b.module, &mut path.state, r.ind);
-            let ity = b.locals.at(r.ind as usize).ty;
+            let ity = b.local(r.ind).ty;
             if r.end_pl != ir::IR_NONE {
                 hi = self.read_place(b, b.module, &mut path.state, r.end_pl, false);
             } else if r.end_k != ir::IR_NONE {
@@ -35368,27 +35806,27 @@ extend<const B: usize> Prover<B> {
         let mut pskip: u64 = 0;
         let mut ldef = Map::<u32, u32>::new();
         for j in 0..self.fx.lblocks.len() {
-            let bb = b.blocks.at(self.fx.lblocks[j] as usize);
+            let bb = b.block(self.fx.lblocks[j]);
             for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let st = *b.statements.at(sid as usize);
-                if st.kind == ir::ST_ASSIGN && b.places.at(st.place as usize).proj_len == 0 {
-                    ldef.insert(b.places.at(st.place as usize).base, st.rvalue);
+                let st = b.stmt(sid);
+                if st.kind == ir::ST_ASSIGN && b.place(st.place).proj_len == 0 {
+                    ldef.insert(b.place(st.place).base, st.rvalue);
                 }
             }
         }
         for j in 0..self.fx.lblocks.len() {
-            let t = b.blocks.at(self.fx.lblocks[j] as usize).term;
+            let t = b.block(self.fx.lblocks[j]).term;
             if t.kind != ir::TM_CALL || t.dests_len != 1 || t.args_len == 0 || self.sq_kind(b, b.module, &t) != VK_SINDEX_MUT {
                 continue;
             }
-            let op = *b.operands.at(b.oper_pool[t.args_start as usize] as usize);
-            if op.kind == ir::OP_CONST || b.places.at(op.data as usize).proj_len != 0 {
+            let op = b.operand(b.oper_arg(t.args_start as usize));
+            if op.kind == ir::OP_CONST || b.place(op.data).proj_len != 0 {
                 continue;
             }
-            let pb = param_bit(b, ref_origin(b, &ldef, b.places.at(op.data as usize).base));
+            let pb = param_bit(b, ref_origin(b, &ldef, b.place(op.data).base));
             if pb != 0 {
                 pskip |= pb;
-                prefs.push(b.places.at(b.dest_pool[t.dests_start as usize] as usize).base);
+                prefs.push(b.place(b.dest_arg(t.dests_start as usize)).base);
             }
         }
         // The locals the loop's statements and calls may make memory (`is_mem`): a memory event of an
@@ -35397,45 +35835,54 @@ extend<const B: usize> Prover<B> {
         // the local that holds it.
         let mut lmem = Vector::<u32>::new();
         for j in 0..self.fx.lblocks.len() {
-            let bb = *b.blocks.at(self.fx.lblocks[j] as usize);
+            let bb = b.block(self.fx.lblocks[j]);
             for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let st = *b.statements.at(sid as usize);
+                let st = b.stmt(sid);
                 if st.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let rv = *b.rvalues.at(st.rvalue as usize);
+                let rv = b.rvalue(st.rvalue);
                 // A borrow that ends with a call of the loop reaches nothing past the iteration.
                 let ends_in = switch self.chain_end.get(&sid) {
-                    Some(e) => self.chain_only[b.places.at(rv.a as usize).base as usize] && self.fx.lblocks.contains(e),
+                    Some(e) => self.chain_only[b.place(rv.a).base as usize] && self.fx.lblocks.contains(e),
                     None => false,
                 };
-                if (rv.kind == ir::RV_ADDR || rv.kind == ir::RV_REF || rv.kind == ir::RV_SLICE) && !ends_in && !self.owned_elem(
-                    b,
-                    b.places.at(rv.a as usize),
-                ) && !self.has_deref(b, b.places.at(rv.a as usize), 0) && !self.mem_from(
-                    b,
-                    b.places.at(rv.a as usize),
-                    0,
+                if (rv.kind == ir::RV_ADDR || rv.kind == ir::RV_REF || rv.kind == ir::RV_SLICE) && !ends_in && !self.vec_elem_ref.contains_key(
+                    &sid,
                 ) {
-                    lmem.push(b.places.at(rv.a as usize).base);
+                    let rpl = b.place(rv.a);
+                    if !self.owned_elem(b, &rpl) && !self.has_deref(b, &rpl, 0) && !self.mem_from(b, &rpl, 0) {
+                        lmem.push(rpl.base);
+                    }
                 } else if rv.kind == ir::RV_CLOSURE {
                     for q in rv.a..rv.a + rv.b {
-                        let op = *b.operands.at(b.oper_pool[q as usize] as usize);
+                        let op = b.operand(b.oper_arg(q as usize));
                         if op.kind != ir::OP_CONST {
-                            lmem.push(b.places.at(op.data as usize).base);
+                            lmem.push(b.place(op.data).base);
                         }
                     }
                 }
             }
             if bb.term.kind == ir::TM_CALL && self.sq_kind(b, b.module, &bb.term) == 0 && !self.borrow_ends(b, &bb.term) {
+                let sbk = if bb.term.callee.node != NODE_NONE {
+                    inl::std_bounds_kind(self.pkg(), bb.term.callee, bb.term.args_len)
+                } else {
+                    ir::SBK_NONE
+                };
                 for q in 0..bb.term.args_len {
-                    let op = *b.operands.at(b.oper_pool[(bb.term.args_start + q) as usize] as usize);
+                    if q == 0 && sbk == ir::SBK_ELEM_SET {
+                        continue;
+                    }
+                    let op = b.operand(b.oper_arg((bb.term.args_start + q) as usize));
                     if op.kind != ir::OP_CONST && self.autoref(b, b.module, &bb.term, q) && !self.shared_read(
                         b,
                         &bb.term,
                         q,
-                    ) && !self.cell_read(b, &bb.term, q) && !self.has_deref(b, b.places.at(op.data as usize), 0) {
-                        lmem.push(b.places.at(op.data as usize).base);
+                    ) && !self.cell_read(b, &bb.term, q) {
+                        let opl = b.place(op.data);
+                        if !self.has_deref(b, &opl, 0) {
+                            lmem.push(opl.base);
+                        }
                     }
                 }
             }
@@ -35457,37 +35904,43 @@ extend<const B: usize> Prover<B> {
         // second time each reads as unknown the references and members the loop writes (a reference one
         // iteration changes is the place another writes through).
         for j in 0..self.fx.lblocks.len() {
-            let bb = *b.blocks.at(self.fx.lblocks[j] as usize);
+            let bb = b.block(self.fx.lblocks[j]);
             for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let st = *b.statements.at(sid as usize);
+                let st = b.stmt(sid);
                 if st.kind == ir::ST_ASSIGN {
                     let _ = self.havoc_write(b, &mut path.state, st.place);
                 }
             }
             if bb.term.kind == ir::TM_CALL || bb.term.kind == ir::TM_DROP {
                 for q in bb.term.dests_start..bb.term.dests_start + bb.term.dests_len {
-                    let _ = self.havoc_write(b, &mut path.state, b.dest_pool[q as usize]);
+                    let _ = self.havoc_write(b, &mut path.state, b.dest_arg(q as usize));
                 }
             }
         }
         for j in 0..self.fx.lblocks.len() {
-            let bb = *b.blocks.at(self.fx.lblocks[j] as usize);
+            let bb = b.block(self.fx.lblocks[j]);
             // A contract chain's statements write only its own temporaries, which no later iteration reads.
             let chain = ir::in_blocks(&self.cblocks, self.fx.lblocks[j]);
             for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                let st = *b.statements.at(sid as usize);
+                let st = b.stmt(sid);
                 if st.kind != ir::ST_ASSIGN || chain {
                     continue;
                 }
                 // A place the loop borrows mutably or takes the address of: whatever the borrow reaches may
                 // write it in an iteration (a call it is lent to, a write through it, each an event of its own).
-                let rv = *b.rvalues.at(st.rvalue as usize);
-                if rv.kind == ir::RV_REF && rv.b != 0 || rv.kind == ir::RV_ADDR {
+                let rv = b.rvalue(st.rvalue);
+                if rv.kind == ir::RV_REF && rv.b != 0 {
+                    if self.vec_elem_ref.contains_key(&sid) {
+                        let _ = self.havoc_vec_len(b, &mut path.state, rv.a);
+                    } else {
+                        let _ = self.havoc_write(b, &mut path.state, rv.a);
+                    }
+                } else if rv.kind == ir::RV_ADDR {
                     let _ = self.havoc_write(b, &mut path.state, rv.a);
                 }
-                let pl = *b.places.at(st.place as usize);
+                let pl = b.place(st.place);
                 let plain = !(rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE));
-                if pl.proj_len != 0 && b.projections.at(pl.proj_start as usize).kind == ir::PJ_DEREF && prefs.contains(
+                if pl.proj_len != 0 && b.proj(pl.proj_start).kind == ir::PJ_DEREF && prefs.contains(
                     &ref_origin(b, &ldef, pl.base),
                 ) && !self.has_deref(b, &pl, 1) && plain {
                     pevent = true;
@@ -35502,19 +35955,27 @@ extend<const B: usize> Prover<B> {
                     lreach = ~0u64;
                 }
             }
-            if bb.term.kind == ir::TM_DROP && self.owned_elem(b, b.places.at(bb.term.a as usize)) {
-                self.forget_elems(b, &mut path.state, bb.term.a);
+            if bb.term.kind == ir::TM_DROP {
+                let dpl = b.place(bb.term.a);
+                if self.owned_elem(b, &dpl) {
+                    self.forget_elems(b, &mut path.state, bb.term.a);
+                }
             }
             if bb.term.kind == ir::TM_CALL || bb.term.kind == ir::TM_DROP {
                 for q in bb.term.dests_start..bb.term.dests_start + bb.term.dests_len {
-                    let _ = self.havoc_write(b, &mut path.state, b.dest_pool[q as usize]);
+                    let _ = self.havoc_write(b, &mut path.state, b.dest_arg(q as usize));
                 }
                 // A receiver an unmodeled call borrows implicitly (`v.sort()`), or a reference it is passed
                 // that was made before the loop: the callee may write what they reach. A modeled method's
                 // effect is its model's (below).
                 if bb.term.kind == ir::TM_CALL && !self.is_ghost(bb.term.callee) && self.sq_kind(b, b.module, &bb.term) == 0 {
+                    let sbk = if bb.term.callee.node != NODE_NONE {
+                        inl::std_bounds_kind(self.pkg(), bb.term.callee, bb.term.args_len)
+                    } else {
+                        ir::SBK_NONE
+                    };
                     for q in 0..bb.term.args_len {
-                        let op = *b.operands.at(b.oper_pool[(bb.term.args_start + q) as usize] as usize);
+                        let op = b.operand(b.oper_arg((bb.term.args_start + q) as usize));
                         if op.kind == ir::OP_CONST {
                             continue;
                         }
@@ -35530,17 +35991,33 @@ extend<const B: usize> Prover<B> {
                             continue;
                         }
                         if self.autoref(b, b.module, &bb.term, q) {
-                            let _ = self.havoc_write(b, &mut path.state, op.data);
+                            if q == 0 && sbk == ir::SBK_ELEM_SET {
+                                let _ = self.havoc_vec_len(b, &mut path.state, op.data);
+                            } else {
+                                let _ = self.havoc_write(b, &mut path.state, op.data);
+                            }
                             continue;
                         }
-                        let pl = *b.places.at(op.data as usize);
+                        let pl = b.place(op.data);
                         let v = if pl.proj_len == 0 {
                             path.state[pl.base as usize]
                         } else {
                             NONE
                         };
                         if v != NONE && (self.tm.at(v).op == T_MREF || self.tm.at(v).op == T_PREF) {
-                            self.forget(b, b.module, &mut path.state, self.ref_target(v));
+                            if q == 0 && sbk == ir::SBK_ELEM_SET && self.m != self.vecl.mid && self.fixed_ref(v) {
+                                let old = self.ref_get(&path.state, v);
+                                if old != NONE {
+                                    let nv = self.same_len_vec(old);
+                                    self.ref_set(b, &mut path.state, v, nv);
+                                } else {
+                                    let (rm, rty) = self.ref_ty(b, v);
+                                    let f = self.fresh(rm, rty);
+                                    self.ref_set(b, &mut path.state, v, f);
+                                }
+                            } else {
+                                self.forget(b, b.module, &mut path.state, self.ref_target(v));
+                            }
                         }
                     }
                 }
@@ -35551,14 +36028,17 @@ extend<const B: usize> Prover<B> {
                 // An element write through a `[]mut` parameter reaches only the parameter's memory, which
                 // no local shares.
                 let param_write = k == VK_SINDEX_MUT && bb.term.dests_len == 1 && prefs.contains(
-                    &b.places.at(b.dest_pool[bb.term.dests_start as usize] as usize).base,
+                    &b.place(b.dest_arg(bb.term.dests_start as usize)).base,
                 );
                 let quiet = k == VK_LEN || k == VK_SPTR || k == VK_SLEN || k == VK_INDEX || k == VK_SINDEX || k == VK_SHARE || k == VK_RANGE || k == SQ_VIEW;
                 let ghost = bb.term.kind == ir::TM_CALL && self.is_ghost(bb.term.callee);
-                let elem = bb.term.kind == ir::TM_DROP && self.owned_elem(b, b.places.at(bb.term.a as usize)) || self.elem_call(
-                    b,
-                    &bb.term,
-                );
+                let drop_owned = if bb.term.kind == ir::TM_DROP {
+                    let dpl = b.place(bb.term.a);
+                    self.owned_elem(b, &dpl)
+                } else {
+                    false
+                };
+                let elem = drop_owned || self.elem_call(b, &bb.term);
                 eevent = eevent || elem;
                 // A call that writes no heap or parameter memory (an order's comparison, `foot_of`) changes
                 // only its result (and statics, when this body uses an invariant static).
@@ -35569,9 +36049,22 @@ extend<const B: usize> Prover<B> {
                     lreach |= self.loop_reach(b, &ldef, &bb.term);
                 }
                 if k == VK_INDEX_MUT {
-                    let tg = self.recv_target(b, b.module, &mut path.state, &bb.term);
-                    if tg != NONE {
-                        self.forget(b, b.module, &mut path.state, tg);
+                    let rr = self.recv_ref(b, b.module, &mut path.state, &bb.term);
+                    if rr != NONE && self.m != self.vecl.mid && self.fixed_ref(rr) {
+                        let old = self.ref_get(&path.state, rr);
+                        if old != NONE {
+                            let nv = self.same_len_vec(old);
+                            self.ref_set(b, &mut path.state, rr, nv);
+                        } else {
+                            let (rm, rty) = self.ref_ty(b, rr);
+                            let f = self.fresh(rm, rty);
+                            self.ref_set(b, &mut path.state, rr, f);
+                        }
+                    } else {
+                        let tg = self.recv_target(b, b.module, &mut path.state, &bb.term);
+                        if tg != NONE {
+                            self.forget(b, b.module, &mut path.state, tg);
+                        }
                     }
                 }
             }
@@ -35589,7 +36082,7 @@ extend<const B: usize> Prover<B> {
             self.views = replace(&mut path.views, Vector::<u64>::new());
             for j in 0..self.mem_list.len() {
                 let l = self.mem_list[j];
-                if lmem.contains(&l) || l as usize >= b.locals.len() && self.slot_lent(b, l, &lmem) {
+                if lmem.contains(&l) || l as usize >= b.locals_len() && self.slot_lent(b, l, &lmem) {
                     self.escape(l);
                     // A borrow of an earlier iteration may still reach it: no call of this one ends it.
                     if l as usize < self.chain_only.len() && self.chain_only[l as usize] {
@@ -35691,25 +36184,34 @@ extend<const B: usize> Prover<B> {
         self.in_ghost = self.ghost_fn || self.gblk[path.blk as usize];
         self.in_static = path.blk as usize < self.sblk.len() && self.sblk[path.blk as usize];
         self.ghost_blk = self.in_ghost;
-        let bb = *b.blocks.at(path.blk as usize);
+        let bb = b.block(path.blk);
         let ovf = self.ovf;
         self.mi_dirty = replace(&mut path.mi, Vector::<u32>::new());
         self.mi_fresh = replace(&mut path.fresh, Vector::<u32>::new());
         self.mi_wrote = replace(&mut path.wrote, Vector::<u32>::new());
         self.mi_lds.clear_copy();
+        // Check proved IEEE-754 float facts on entry float parameters once `requires` are in `path.pc`.
+        if self.facts_on && !self.refining && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && path.blk == self.after_req_blk {
+            for l in b.returns..b.returns + b.args {
+                let fw = self.float_w(b.module, b.local(l).ty);
+                if fw != 0 && l < 0x00FFFFFF && path.state[l as usize] != NONE {
+                    self.note_float_facts(ir::FACT_FLOAT_LOCAL, l, &path.pc, path.state[l as usize], fw);
+                }
+            }
+        }
         for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
             if self.links.len() != 0 {
-                let st = *b.statements.at(sid as usize);
+                let st = b.stmt(sid);
                 if st.kind == ir::ST_ASSIGN {
                     self.end_links(b, st.place);
-                    let rv = *b.rvalues.at(st.rvalue as usize);
+                    let rv = b.rvalue(st.rvalue);
                     if tcl::rv_place(&rv) {
                         self.end_links(b, rv.a);
                     }
                     let mut ops = Vector::<u32>::new();
                     tcl::rv_operands(b, &rv, &mut ops);
                     for k in 0..ops.len() {
-                        let op = *b.operands.at(ops[k] as usize);
+                        let op = b.operand(ops[k]);
                         if op.kind != ir::OP_CONST {
                             self.end_links(b, op.data);
                         }
@@ -35746,8 +36248,8 @@ extend<const B: usize> Prover<B> {
         } else if t.kind == ir::TM_DROP {
             // The destructor assumes the value's invariant, and may panic past the other values.
             self.begin_ov_step(b, &path.state);
-            let dty = b.places.at(t.a as usize).ty;
-            let pl = *b.places.at(t.a as usize);
+            let dty = b.place(t.a).ty;
+            let pl = b.place(t.a);
             let dead = pick(pl.proj_len == 0, pl.base, NONE);
             if !self.ghost_fn && self.inv_here(b.module, dty) {
                 let dv = self.read_place(b, b.module, &mut path.state, t.a, false);
@@ -35788,11 +36290,7 @@ extend<const B: usize> Prover<B> {
             // An element of an `@owned` block: its destructor reaches it alone (the other elements and the
             // blocks stay), and it holds no value after.
             let elem = self.owned_elem(b, &pl);
-            let skip = pick(
-                pl.proj_len == 0 && self.owns(b.module, b.locals.at(pl.base as usize).ty) || elem,
-                0u64,
-                ~0u64,
-            );
+            let skip = pick(pl.proj_len == 0 && self.owns(b.module, b.local(pl.base).ty) || elem, 0u64, ~0u64);
             let fr0 = self.fr_base.len();
             let ovd = self.ov;
             let (framed, fr_st) = self.frame_drop(b, &mut path.state, &pl, dty);
@@ -35854,7 +36352,6 @@ extend<const B: usize> Prover<B> {
             for j in 0..b.contracts.len() {
                 assert_by = assert_by || b.contracts[j].check == me && b.contracts[j].kind == CT_ASSERT;
             }
-            let nf0 = self.failed.len();
             if self.in_ghost {
                 let msg = if assert_by {
                     format("cannot prove this 'assert'")
@@ -35879,20 +36376,9 @@ extend<const B: usize> Prover<B> {
                     String::from_str(NO_PANIC_NOTE),
                 );
             }
-            if (!self.refining || self.refine_all) && self.facts_on && !self.cost_on && !self.in_ghost && !self.in_static && self.chain_depth == 0 && !assert_by && !self.cblk[me as usize] && me < ir::FACT_ASSERT && !self.assert_dead.contains_key(
-                &me,
-            ) {
-                let proved = if self.no_panic && self.pan_cond == NONE {
-                    self.failed.len() == nf0 && !self.over
-                } else {
-                    self.fact_holds(&path.pc, c, FACT_STEPS)
-                };
-                if proved {
-                    self.assert_ok.insert(me, true);
-                } else {
-                    let _ = self.assert_ok.remove(&me);
-                    self.assert_dead.insert(me, true);
-                }
+            // Record proved runtime `assert(cond)` so LIR lowers it as `O_ASSUME` with zero panic branch.
+            if !assert_by && !self.facts_only && !self.in_ghost && !self.refining && me < 0xFFFFF {
+                self.note_check(true, ir::FACT_SW_DEAD | me << 8 | ir::FACT_ASSERT_ARM, &path.pc, c);
             }
             // The path where the check fails ends: the obligation covers it (a short-circuit's false
             // branch of `assert a && b` states `!a`).
@@ -35909,13 +36395,40 @@ extend<const B: usize> Prover<B> {
             // An edge whose condition the path refutes is never taken (`chain`).
             let mut live = Vector::<u64>::with_capacity(edges.len());
             self.prop_prune(&path.pc, &edges, &mut live);
+            let in_cut_loop = self.chunk_of[me as usize] != NONE || self.fx.rpo_of.len() > me as usize && self.fx.is_header(
+                me,
+            );
+            if self.facts_on && !self.facts_only && !self.refining && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && !in_cut_loop && b.quants.len() == 0 && me < 0xFFFFF && t.sw_len <= 64 {
+                self.sw_seen.insert(me);
+                for ej in 0..edges.len() {
+                    let arm_id = if ej < t.sw_len as usize {
+                        ej as u32
+                    } else {
+                        ir::FACT_DFLT_ARM
+                    };
+                    let key = me << 8 | arm_id;
+                    if self.sw_live.contains(&key) {
+                        continue;
+                    }
+                    let mut in_live = false;
+                    for lk in 0..live.len() {
+                        if live[lk] == edges[ej] {
+                            in_live = true;
+                            break;
+                        }
+                    }
+                    if !in_live {
+                        continue;
+                    }
+                    let cond = (edges[ej] & 0xFFFFFFFFu64) as u32;
+                    let ncond = self.tm.not(cond);
+                    if !self.fact_holds(&path.pc, ncond, FACT_STEPS_ONLY, false) {
+                        self.sw_live.insert(key);
+                    }
+                }
+            }
             if live.len() == 0 {
                 return;
-            }
-            if (!self.refining || self.refine_all) && self.facts_on && !self.cost_on && !self.in_ghost && !self.in_static && self.chain_depth == 0 && !self.cblk[me as usize] && self.chunk_of[me as usize] == NONE && me <= ir::FACT_SW_BLK_MASK && t.sw_len <= ir::FACT_SW_ARM_MASK && !self.sw_dead.contains_key(
-                &me,
-            ) {
-                self.note_switch(me, &path.pc, &live);
             }
             // Each edge but the last takes a copy of the path, the last the path itself.
             for j in 0..live.len() - 1 {
@@ -35943,6 +36456,16 @@ extend<const B: usize> Prover<B> {
             }
             if !self.refining || self.refine_all {
                 self.inv_return(b, &path, sp);
+            }
+            // Channel 3/4 (Items 6 & 8): proved float facts on return local 0 (`FACT_FLOAT_LOCAL` 0).
+            if self.facts_on && !self.refining && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && b.returns == 1 {
+                let rfw = self.float_w(b.module, b.local(0).ty);
+                if rfw != 0 {
+                    let rv = self.local_val(b, b.module, &mut path.state, 0);
+                    if rv != NONE {
+                        self.note_float_facts(ir::FACT_FLOAT_LOCAL, 0, &path.pc, rv, rfw);
+                    }
+                }
             }
             if self.soft_check_k != 0 && self.soft_model != NONE {
                 let ret = self.local_val(b, b.module, &mut path.state, 0);
@@ -36141,12 +36664,12 @@ extend<const B: usize> Prover<B> {
             return;
         }
         let mut frame = Vector::<u32>::new();
-        fill(&mut frame, cb.locals.len() + 1);
-        let ne = cb.locals.len();
+        fill(&mut frame, cb.locals_len() + 1);
+        let ne = cb.locals_len();
         frame.set(ne, path.state[path.state.len() - 1]);
         for j in 0..t.args_len {
-            if cb.returns + j < cb.locals.len() as u32 {
-                let x0 = self.operand(b, b.module, &mut path.state, b.oper_pool[(t.args_start + j) as usize], false);
+            if cb.returns + j < cb.locals_len() as u32 {
+                let x0 = self.operand(b, b.module, &mut path.state, b.oper_arg((t.args_start + j) as usize), false);
                 let x = self.implicit_ref(b, t, j, x0);
                 frame.set((cb.returns + j) as usize, x);
             }
@@ -36172,7 +36695,7 @@ extend<const B: usize> Prover<B> {
     // view's elements after it, also where the call wrote through a copy of the view.
     fn call(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) {
         for k in 0..t.args_len {
-            let op = *b.operands.at(b.oper_pool[(t.args_start + k) as usize] as usize);
+            let op = b.operand(b.oper_arg((t.args_start + k) as usize));
             if op.kind != ir::OP_CONST {
                 self.end_links(b, op.data);
             }
@@ -36191,8 +36714,8 @@ extend<const B: usize> Prover<B> {
         // pointer into them.
         if self.omi_lend && t.args_len != 0 && self.may_write(b, t) {
             for j in 0..t.args_len {
-                let oid = b.oper_pool[(t.args_start + j) as usize];
-                let op = *b.operands.at(oid as usize);
+                let oid = b.oper_arg((t.args_start + j) as usize);
+                let op = b.operand(oid);
                 if op.kind == ir::OP_CONST || op.ty == TYPE_NONE || !self.raw_ptr_ty(b.module, op.ty) {
                     continue;
                 }
@@ -36247,11 +36770,11 @@ extend<const B: usize> Prover<B> {
     // the storage, so the array or vector it views is unknown from here on, and its link ends.
     fn copied_links(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, ops: &Vector<u32>) {
         for k in 0..ops.len() {
-            let op = *b.operands.at(ops[k] as usize);
-            if op.kind == ir::OP_CONST || b.places.at(op.data as usize).proj_len != 0 {
+            let op = b.operand(ops[k]);
+            if op.kind == ir::OP_CONST || b.place(op.data).proj_len != 0 {
                 continue;
             }
-            let v = state[b.places.at(op.data as usize).base as usize];
+            let v = state[b.place(op.data).base as usize];
             let mut q: usize = 0;
             while q < self.links.len() {
                 if (self.links[q] & 0xFFFFFFFFu64) as u32 == v {
@@ -36287,8 +36810,8 @@ extend<const B: usize> Prover<B> {
             return back;
         }
         for j in 0..t.args_len {
-            let oid = b.oper_pool[(t.args_start + j) as usize];
-            if b.operands.at(oid as usize).kind == ir::OP_CONST {
+            let oid = b.oper_arg((t.args_start + j) as usize);
+            if b.operand(oid).kind == ir::OP_CONST {
                 continue;
             }
             let x = self.operand(b, b.module, state, oid, all);
@@ -36311,7 +36834,7 @@ extend<const B: usize> Prover<B> {
             let pl = (back[q] >> 32) as u32;
             let ep0 = state[state.len() - 1];
             let view = self.view_s(sv, ep0);
-            let (dm, dd) = self.decl_of(b.module, b.places.at(pl as usize).ty);
+            let (dm, dd) = self.decl_of(b.module, b.place(pl).ty);
             let a = if dd != NODE_NONE && dm == self.vecl.mid && dd == self.vecl.node {
                 let nv = self.tm.var(W_OTHER, false);
                 self.vdef.insert(nv, view);
@@ -36355,7 +36878,7 @@ extend<const B: usize> Prover<B> {
             }
             let r = self.wide_op(b, b.module, &mut path.state, &mut path.pc, t, false, ovf, key, t.span);
             if r != NONE {
-                self.write_place(b, b.module, &mut path.state, b.dest_pool[t.dests_start as usize], r, false);
+                self.write_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), r, false);
                 return;
             }
         }
@@ -36363,7 +36886,7 @@ extend<const B: usize> Prover<B> {
         if self.soft_kind(t.callee) != 0 {
             let r = self.soft_op(b, b.module, &mut path.state, t, false);
             if r != NONE {
-                self.write_place(b, b.module, &mut path.state, b.dest_pool[t.dests_start as usize], r, false);
+                self.write_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), r, false);
                 return;
             }
         }
@@ -36371,7 +36894,7 @@ extend<const B: usize> Prover<B> {
         if self.unal_kind(t.callee) != 0 {
             let r = self.unal_read(b, b.module, &mut path.state, &path.pc, t, false);
             if r != NONE {
-                self.write_place(b, b.module, &mut path.state, b.dest_pool[t.dests_start as usize], r, false);
+                self.write_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), r, false);
                 return;
             }
             if self.unal_write(b, path, t) {
@@ -36402,8 +36925,8 @@ extend<const B: usize> Prover<B> {
         // A block freed while it holds a struct with an invariant (`*mut S` given to `dealloc`): the struct's
         // blocks are the caller's from there, as a write through the pointer opens it (`mi_open`).
         if ak == AK_DEALLOC && t.args_len >= 2 && !self.ghost_fn {
-            let opid = b.oper_pool[(t.args_start + 1) as usize];
-            let op = *b.operands.at(opid as usize);
+            let opid = b.oper_arg((t.args_start + 1) as usize);
+            let op = b.operand(opid);
             let y = *self.ast_of(b.module).type_at(op.ty);
             if op.ty != TYPE_NONE && y.kind == TypeKind::TYPE_POINTER && self.mi_type(b.module, y.as_data.elem) {
                 let r = self.operand(b, b.module, &mut path.state, opid, false);
@@ -36424,12 +36947,12 @@ extend<const B: usize> Prover<B> {
             }
         }
         if ak == AK_ALLOC && t.args_len >= 2 {
-            asize = self.operand(b, b.module, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false);
+            asize = self.operand(b, b.module, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
             aprod = self.size_product(&path.pc, asize);
         } else if ak == AK_REALLOC && t.args_len >= 4 {
-            asize = self.operand(b, b.module, &mut path.state, b.oper_pool[(t.args_start + 3) as usize], false);
+            asize = self.operand(b, b.module, &mut path.state, b.oper_arg((t.args_start + 3) as usize), false);
             aprod = self.size_product(&path.pc, asize);
-            let pv = self.operand(b, b.module, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false);
+            let pv = self.operand(b, b.module, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
             let mut et = TYPE_NONE;
             aold = self.block_of_ptr(b, &path.state, pv, &mut et);
 
@@ -36465,8 +36988,8 @@ extend<const B: usize> Prover<B> {
             }
         }
         // An element or a range of a modeled container panics outside its bounds: a check of a body with
-        // contracts or of ghost code.
-        if self.in_ghost || self.no_panic {
+        // contracts or of ghost code, and a prover fact whenever `facts_on`.
+        if self.in_ghost || self.no_panic || self.facts_on {
             self.bounds_check(b, path, t);
         }
         // A modeled method of a container: its new value and view (`sq_effect`).
@@ -36480,14 +37003,14 @@ extend<const B: usize> Prover<B> {
                 r = self.float_call(b, b.module, &mut path.state, t, false);
             }
             if r != NONE {
-                self.write_place(b, b.module, &mut path.state, b.dest_pool[t.dests_start as usize], r, false);
+                self.write_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), r, false);
                 return;
             }
         }
         let d = t.callee;
         let tv = self.trigger_value(b, b.module, &mut path.state, t, false);
         if tv != NONE {
-            self.write_place(b, b.module, &mut path.state, b.dest_pool[t.dests_start as usize], tv, false);
+            self.write_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), tv, false);
             return;
         }
         // Ghost code never runs: a panic in it is a check that fails. A body with contracts reaches none.
@@ -36524,8 +37047,8 @@ extend<const B: usize> Prover<B> {
         // `borrow_ends`), whose other fields keep theirs; an element of an `@owned` block that the call
         // borrows alone (`v.ptr[i].free()`), whose other elements keep theirs.
         let arecv = if t.args_len != 0 && self.autoref(b, b.module, t, 0) {
-            let p0 = *b.places.at(b.operands.at(b.oper_pool[t.args_start as usize] as usize).data as usize);
-            let rp = b.operands.at(b.oper_pool[t.args_start as usize] as usize).data;
+            let p0 = b.place(b.operand(b.oper_arg(t.args_start as usize)).data);
+            let rp = b.operand(b.oper_arg(t.args_start as usize)).data;
             if (ak != AK_NONE || self.borrow_ends(b, t)) && self.field_path(b, &p0, p0.proj_len) {
                 rp
             } else if self.elem_call(b, t) {
@@ -36537,8 +37060,8 @@ extend<const B: usize> Prover<B> {
             NONE
         };
         for j in 0..t.args_len {
-            let oid = b.oper_pool[(t.args_start + j) as usize];
-            let op = *b.operands.at(oid as usize);
+            let oid = b.oper_arg((t.args_start + j) as usize);
+            let op = b.operand(oid);
             if j == 0 && arecv != NONE {
                 continue;
             }
@@ -36547,7 +37070,7 @@ extend<const B: usize> Prover<B> {
             } else if self.autoref(b, b.module, t, j) && !reads && !self.shared_read(b, t, j) {
                 // Through a raw pointer it reaches memory, not the local that holds the pointer; a member
                 // borrow reaches that member alone (`borrow_reach`).
-                let pl = *b.places.at(op.data as usize);
+                let pl = b.place(op.data);
                 if !self.raw_reach(b, b.module, &mut path.state, &pl) {
                     let pr = self.place_ref(b, b.module, &mut path.state, &pl);
                     self.shared_target(b, &path.state, t, j, pr, &mut shg);
@@ -36561,8 +37084,8 @@ extend<const B: usize> Prover<B> {
                         }
                     }
                 }
-            } else if !reads && op.kind != ir::OP_CONST && !self.shared_read(b, t, j) && !(b.places.at(op.data as usize).proj_len == 0 && self.scoped[b.places.at(
-                op.data as usize,
+            } else if !reads && op.kind != ir::OP_CONST && !self.shared_read(b, t, j) && !(b.place(op.data).proj_len == 0 && self.scoped[b.place(
+                op.data,
             ).base as usize]) {
                 // A shared read (`shared_read`) lets the callee keep no way to write what it reads.
                 let v = self.operand(b, b.module, &mut path.state, oid, false);
@@ -36583,14 +37106,14 @@ extend<const B: usize> Prover<B> {
         self.own_check(&mut path.pc, t.span);
         // An unknown result of a small frozen aggregate type is the aggregate of its members (`eta`).
         let r = if t.dests_len == 1 && self.tm.at(r0).op == T_VAR {
-            self.eta(b.module, b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty, r0, 0)
+            self.eta(b.module, b.place(b.dest_arg(t.dests_start as usize)).ty, r0, 0)
         } else {
             r0
         };
         // A `str` aggregate returned by a helper such as `str::from_raw(ptr, len)`: record its view in the
         // caller's state (`src_bytes` / `ptr_slice`).
         if t.dests_len == 1 && r != NONE && self.tm.at(r).op == T_AGG && self.tm.at(r).b == 2 {
-            let dty = b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty;
+            let dty = b.place(b.dest_arg(t.dests_start as usize)).ty;
             if self.is_str_ty(b.module, dty) {
                 let rx = self.tm.at(r);
                 let (ptr, len) = (self.tm.args[rx.a as usize], self.tm.args[(rx.a + 1) as usize]);
@@ -36600,7 +37123,7 @@ extend<const B: usize> Prover<B> {
         // A raw pointer result of a call that takes one mutable borrow: its `ensures` may say where it
         // points (`ptr_defs`).
         let borrow_one = t.dests_len == 1 && self.ast_of(b.module).type_at(
-            b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty,
+            b.place(b.dest_arg(t.dests_start as usize)).ty,
         ).kind == TypeKind::TYPE_POINTER && self.one_borrow(b, t);
         // No memory event: a function that reads only, one whose footprint writes no heap/parameter memory
         // (and no statics when this body tracks an invariant static), and in ghost code also a call of such
@@ -36692,16 +37215,16 @@ extend<const B: usize> Prover<B> {
             let cm = cdm;
             // The callee's frame: its parameters are the arguments, its result the call's.
             let mut frame = Vector::<u32>::new();
-            fill(&mut frame, cb.locals.len() + 1);
-            let ne = cb.locals.len();
+            fill(&mut frame, cb.locals_len() + 1);
+            let ne = cb.locals_len();
             frame.set(ne, path.state[path.state.len() - 1]);
             // The automatic borrows of places no reference names (`place_ref`): parameter << 32 | place.
             let mut unnamed = Vector::<u64>::new();
             for j in 0..t.args_len {
-                if cb.returns + j < cb.locals.len() as u32 {
-                    let oid = b.oper_pool[(t.args_start + j) as usize];
+                if cb.returns + j < cb.locals_len() as u32 {
+                    let oid = b.oper_arg((t.args_start + j) as usize);
                     let x = if self.autoref(b, b.module, t, j) {
-                        let pl = *b.places.at(b.operands.at(oid as usize).data as usize);
+                        let pl = b.place(b.operand(oid).data);
                         if pl.proj_len == 0 && self.tracked[pl.base as usize] {
                             let _ = self.local_val(b, b.module, &mut path.state, pl.base);
                             self.tm.make(
@@ -36714,7 +37237,7 @@ extend<const B: usize> Prover<B> {
                             } else {
                                 // A reference to the place's value: before the call for the `requires` and
                                 // the `old` values, after it for the `ensures` (below).
-                                let pd = b.operands.at(oid as usize).data;
+                                let pd = b.operand(oid).data;
                                 unnamed.push((cb.returns + j) as u64 << 32 | pd as u64);
                                 let v = self.read_place(b, b.module, &mut path.state, pd, false);
                                 self.tm.unary(T_REF, v, W_OTHER, false)
@@ -36723,21 +37246,21 @@ extend<const B: usize> Prover<B> {
                     } else {
                         let x0 = self.operand(b, b.module, &mut path.state, oid, false);
                         let x1 = self.implicit_ref(b, t, j, x0);
-                        let op = *b.operands.at(oid as usize);
+                        let op = b.operand(oid);
                         // The value's own type: a place's local for a whole local (the coercion to the
                         // parameter's type gives the place that type).
                         let aty = if op.kind == ir::OP_CONST {
                             op.ty
-                        } else if b.places.at(op.data as usize).proj_len == 0 {
-                            b.locals.at(b.places.at(op.data as usize).base as usize).ty
+                        } else if b.place(op.data).proj_len == 0 {
+                            b.local(b.place(op.data).base).ty
                         } else {
-                            b.places.at(op.data as usize).ty
+                            b.place(op.data).ty
                         };
                         self.share_arg(
                             b.module,
                             aty,
                             cm,
-                            cb.locals.at((cb.returns + j) as usize).ty,
+                            cb.local(cb.returns + j).ty,
                             x1,
                             &mut path.state,
                             &mut path.pc,
@@ -36763,17 +37286,36 @@ extend<const B: usize> Prover<B> {
                 let s = cb.contracts[j];
                 if (s.kind == CT_OLD || s.kind == CT_OLD_RUN) && s.value != ir::IR_NONE {
                     let (_f, v) = self.chain(cb, cm, s, &frame, &path.pc, true, t.span);
-                    let o = cb.places.at(cb.operands.at(s.value as usize).data as usize).base;
+                    let o = cb.place(cb.operand(s.value).data).base;
                     if v != NONE {
                         frame.set(o as usize, v);
                     }
                 }
             }
+            let mut np_cond = NONE;
+            let track_np = self.facts_on && !self.in_ghost && self.chain_depth == 0 && b as *const ir::CoreBody == self.b && !own && !ghost && cb.blocks_len() <= 128 && path.blk <= ir::FACT_CALL_MASK && self.has_clause(
+                c,
+                CT_PANICS,
+            ) && inl::std_bounds_kind(self.pkg(), d, t.args_len) == ir::SBK_NONE && d.node != NODE_NONE && (d.node & NODE_BODY) == 0 && self.ast_of(
+                d.module,
+            ).at_const(d.node).kind == NodeKind::NODE_FUNCTION && self.ast_of(d.module).attr_of(
+                d.node,
+                AttrKind::ATTR_TRUSTED,
+            ) == null && !self.ast_of(d.module).ext(d.node).function.is_extern() && self.kept_index(d) != NONE;
+            let np_nf0 = self.failed.len();
+            let np_proved = self.no_panic && (self.pan_cond == NONE || self.tm.is_false(self.pan_cond)) && self.chain_depth == 0;
             for j in 0..cb.contracts.len() {
                 let s = cb.contracts[j];
                 if s.kind == CT_REQUIRES {
                     let (f, _v) = self.chain(cb, cm, s, &frame, &path.pc, true, t.span);
                     self.ov_name(f, SRC_REQ | j as u32);
+                    if track_np && !np_proved && f != NONE {
+                        np_cond = if np_cond == NONE {
+                            f
+                        } else {
+                            self.tm.and(np_cond, f)
+                        };
+                    }
                     let csp = self.site_span(cm, s);
                     self.oblige(
                         &path.pc,
@@ -36783,19 +37325,28 @@ extend<const B: usize> Prover<B> {
                         format("cannot prove the 'requires' of '{}' at this call", name.as_str()),
                         format("the clause: {}", self.text(cm, csp)),
                     );
-                } else if s.kind == CT_PANICS && (self.in_ghost || self.no_panic && self.chain_depth == 0) {
+                } else if s.kind == CT_PANICS && (self.in_ghost || self.no_panic && self.chain_depth == 0 || track_np) {
                     // A body with contracts, and ghost code, proves that the callee does not panic.
                     let (f, _v) = self.chain(cb, cm, s, &frame, &path.pc, true, t.span);
                     let nf = self.tm.not(f);
-                    let csp = self.site_span(cm, s);
-                    self.oblige(
-                        &path.pc,
-                        nf,
-                        pick(self.in_ghost, OB_GHOST, OB_PANIC) << 56 | 3 << 53 | t.span.start as u64 << 16 | j as u64,
-                        t.span,
-                        format("cannot prove that '{}' does not panic at this call", name.as_str()),
-                        format("the clause: {}", self.text(cm, csp)),
-                    );
+                    if track_np && !np_proved && nf != NONE {
+                        np_cond = if np_cond == NONE {
+                            nf
+                        } else {
+                            self.tm.and(np_cond, nf)
+                        };
+                    }
+                    if self.in_ghost || self.no_panic && self.chain_depth == 0 {
+                        let csp = self.site_span(cm, s);
+                        self.oblige(
+                            &path.pc,
+                            nf,
+                            pick(self.in_ghost, OB_GHOST, OB_PANIC) << 56 | 3 << 53 | t.span.start as u64 << 16 | j as u64,
+                            t.span,
+                            format("cannot prove that '{}' does not panic at this call", name.as_str()),
+                            format("the clause: {}", self.text(cm, csp)),
+                        );
+                    }
                 } else if s.kind == CT_DECREASES && own && !self.loop_site(cb, j as u32) {
                     let (_f, v) = self.chain(cb, cm, s, &frame, &path.pc, true, t.span);
                     let goal = self.decrease(v, path.m0);
@@ -36809,6 +37360,21 @@ extend<const B: usize> Prover<B> {
                     );
                 }
             }
+            if track_np {
+                let fid = ir::FACT_CALL_NOPANIC | path.blk;
+                if np_proved {
+                    if !self.cost_on && !self.chk_dead.contains_key(&fid) {
+                        if self.failed.len() == np_nf0 && !self.over {
+                            self.chk_ok.insert(fid, true);
+                        } else {
+                            let _ = self.chk_ok.remove(&fid);
+                            self.chk_dead.insert(fid, true);
+                        }
+                    }
+                } else if np_cond != NONE {
+                    self.note_check(true, fid, &path.pc, np_cond);
+                }
+            }
             self.mem = null;
             let ep_pre = path.state[path.state.len() - 1];
             if !pure && !ghost {
@@ -36816,7 +37382,7 @@ extend<const B: usize> Prover<B> {
                 self.forget_all(b, &mut path.state, &prb);
                 self.ghosts_back(b, &mut path.state, &shg);
             }
-            let ne2 = cb.locals.len();
+            let ne2 = cb.locals_len();
             frame.set(ne2, path.state[path.state.len() - 1]);
             for q in 0..unnamed.len() {
                 let v = self.read_place(b, b.module, &mut path.state, (unnamed[q] & 0xFFFFFFFFu64) as u32, false);
@@ -36890,18 +37456,18 @@ extend<const B: usize> Prover<B> {
             self.write_outs(b, b.module, &mut path.state, t, false);
         }
         if t.dests_len == 1 {
-            self.write_place(b, b.module, &mut path.state, b.dest_pool[t.dests_start as usize], r, false);
+            self.write_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), r, false);
             if r != NONE && !ghost_callee {
                 self.res_of.insert(r, true);
             }
         } else {
             for j in t.dests_start..t.dests_start + t.dests_len {
-                self.write_place(b, b.module, &mut path.state, b.dest_pool[j as usize], NONE, false);
+                self.write_place(b, b.module, &mut path.state, b.dest_arg(j as usize), NONE, false);
             }
         }
         self.st_report(&path.pc, t.span);
         if (ak == AK_ALLOC || ak == AK_REALLOC) && t.dests_len == 1 {
-            let rv = self.read_place(b, b.module, &mut path.state, b.dest_pool[t.dests_start as usize], false);
+            let rv = self.read_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), false);
             if ak == AK_ALLOC && !self.mi_fresh.contains(&rv) {
                 self.mi_fresh.push(rv);
             }
@@ -36916,10 +37482,15 @@ extend<const B: usize> Prover<B> {
         // A reference the callee returns refers to a value that left a body: it satisfies its invariant. Its
         // blocks are its holder's, which may be a value the call lent: none the body may take.
         if t.dests_len == 1 && !self.ghost_fn {
-            let dty = b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty;
+            let dty = b.place(b.dest_arg(t.dests_start as usize)).ty;
             let y = *self.ast_of(b.module).type_at(dty);
+            if y.kind == TypeKind::TYPE_REFERENCE && y.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 && r != NONE && (self.tm.at(
+                r,
+            ).op == T_VAR || self.tm.at(r).op == T_CALL) && !self.sref.contains(&r) {
+                self.sref.push(r);
+            }
             if y.kind == TypeKind::TYPE_REFERENCE && self.inv_here(b.module, y.as_data.elem) {
-                let rv = self.read_place(b, b.module, &mut path.state, b.dest_pool[t.dests_start as usize], false);
+                let rv = self.read_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), false);
                 let v = self.deref(&path.state, rv, b.module, y.as_data.elem);
                 let ov0 = replace(&mut self.ov, OV_VALUE);
                 let f = self.inv_of(b.module, y.as_data.elem, v, &path.state);
@@ -36934,20 +37505,20 @@ extend<const B: usize> Prover<B> {
         // An atomic operation on a counter field (`ctr_tmp`): the counter's step.
         if !self.ghost_fn && t.args_len != 0 && self.ctr_tmp.len() != 0 {
             let aop = self.atomic_op(t.callee);
-            let op0 = *b.operands.at(b.oper_pool[t.args_start as usize] as usize);
-            if aop != 255 && aop != 9 && op0.kind != ir::OP_CONST && b.places.at(op0.data as usize).proj_len == 0 {
-                if let Some(cpl) = self.ctr_tmp.get(&b.places.at(op0.data as usize).base) {
+            let op0 = b.operand(b.oper_arg(t.args_start as usize));
+            if aop != 255 && aop != 9 && op0.kind != ir::OP_CONST && b.place(op0.data).proj_len == 0 {
+                if let Some(cpl) = self.ctr_tmp.get(&b.place(op0.data).base) {
                     let cpi = *cpl;
-                    let cplace = *b.places.at(cpi as usize);
+                    let cplace = b.place(cpi);
                     let (cty, cfi) = self.counter_place(b, b.module, &cplace, false);
                     let cp = self.read_prefix(b, b.module, &mut path.state, &cplace, cplace.proj_len - 2, false);
                     let arg1 = if t.args_len > 1 {
-                        self.operand(b, b.module, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false)
+                        self.operand(b, b.module, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false)
                     } else {
                         NONE
                     };
                     let arg2 = if t.args_len > 2 {
-                        self.operand(b, b.module, &mut path.state, b.oper_pool[(t.args_start + 2) as usize], false)
+                        self.operand(b, b.module, &mut path.state, b.oper_arg((t.args_start + 2) as usize), false)
                     } else {
                         NONE
                     };
@@ -36984,17 +37555,12 @@ extend<const B: usize> Prover<B> {
         // reads it. Its invariant names `owns`: a type that holds a block is no `Copy` type.
         if self.inv_locs.len() != 0 && !ghost_callee {
             for j in 0..t.args_len {
-                let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
-                if op.kind == ir::OP_CONST || b.places.at(op.data as usize).proj_len != 0 || self.autoref(
-                    b,
-                    b.module,
-                    t,
-                    j,
-                ) {
+                let op = b.operand(b.oper_arg((t.args_start + j) as usize));
+                if op.kind == ir::OP_CONST || b.place(op.data).proj_len != 0 || self.autoref(b, b.module, t, j) {
                     continue;
                 }
-                let l = b.places.at(op.data as usize).base;
-                let lt = b.locals.at(l as usize).ty;
+                let l = b.place(op.data).base;
+                let lt = b.local(l).ty;
                 if self.inv_locs.contains(&l) && self.ast_of(b.module).type_at(lt).kind != TypeKind::TYPE_REFERENCE && self.inv_owns(
                     b.module,
                     lt,
@@ -37080,18 +37646,21 @@ extend<const B: usize> Prover<B> {
         let defs = replace(&mut self.pdef, Vector::<u64>::new());
         let (e0, a0) = ((self.pdef_esc >> 32) as usize, (self.pdef_esc & 0xFFFFFFFFu64) as usize);
         let g = (defs[0] >> 32) as u32;
-        let dest = b.dest_pool[t.dests_start as usize];
+        let dest = b.dest_arg(t.dests_start as usize);
         for side in 0..2 {
             if side == 1 && self.tm.is_true(g) {
                 break;
             }
             let c = pick(side == 0, g, self.tm.not(g));
             let nc = self.tm.not(c);
-            if self.tm.is_false(c) || path.pc.contains(&nc) || !self.tm.is_true(g) && self.holds_within(
-                &path.pc,
-                nc,
-                SPLIT_STEPS,
-            ) {
+            let refute = if self.tm.is_true(g) {
+                false
+            } else if self.facts_only {
+                self.fact_holds(&path.pc, nc, SPLIT_STEPS, false)
+            } else {
+                self.holds_within(&path.pc, nc, SPLIT_STEPS)
+            };
+            if self.tm.is_false(c) || path.pc.contains(&nc) || refute {
                 continue;
             }
             let mut q = path.copy();
@@ -37142,7 +37711,7 @@ extend<const B: usize> Prover<B> {
     // borrow nowhere: its effect on the borrowed local is the call's own (`call_event`, `param_writes`).
     fn borrow_ends(self: &Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
         for j in t.dests_start..t.dests_start + t.dests_len {
-            if !self.frozen(b.module, b.places.at(b.dest_pool[j as usize] as usize).ty) && !self.result_frees(t) {
+            if !self.frozen(b.module, b.place(b.dest_arg(j as usize)).ty) && !self.result_frees(t) {
                 return false;
             }
         }
@@ -37170,18 +37739,18 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         let cb = unsafe &*cbp;
-        return cb.returns == 1 && cb.locals.len() != 0 && self.frozen_d(cb.module, cb.locals.at(0).ty, 0, FZ_NO_BORROW);
+        return cb.returns == 1 && cb.locals_len() != 0 && self.frozen_d(cb.module, cb.local(0).ty, 0, FZ_NO_BORROW);
     }
 
     // Whether `v`, an argument of call `t`, refers to the referent of a `&mut` parameter of body `b` and
     // the call's results hold no reference. The parameter is live while the body runs, and no other path
     // may reach its referent while it is: no pointer the callee keeps reaches it after the call.
     fn param_reborrow(self: &Self, b: &ir::CoreBody, t: &ir::Terminator, v: u32) bool {
-        if v == NONE || self.tm.at(v).op != T_MREF && self.tm.at(v).op != T_PREF || self.ref_target(v) as usize < b.locals.len() {
+        if v == NONE || self.tm.at(v).op != T_MREF && self.tm.at(v).op != T_PREF || self.ref_target(v) as usize < b.locals_len() {
             return false;
         }
         for j in t.dests_start..t.dests_start + t.dests_len {
-            if !self.holds_no_borrow(b.module, b.places.at(b.dest_pool[j as usize] as usize).ty) {
+            if !self.holds_no_borrow(b.module, b.place(b.dest_arg(j as usize)).ty) {
                 return false;
             }
         }
@@ -37193,7 +37762,7 @@ extend<const B: usize> Prover<B> {
     fn one_borrow(self: &Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
         let mut muts: u32 = 0;
         for j in 0..t.args_len {
-            let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+            let op = b.operand(b.oper_arg((t.args_start + j) as usize));
             if op.kind == ir::OP_CONST || op.ty == TYPE_NONE || self.frozen(b.module, op.ty) {
                 continue;
             }
@@ -37472,11 +38041,11 @@ extend<const B: usize> Prover<B> {
             if j as usize >= xs.len() || self.ast_of(dm).attr_of(f, AttrKind::ATTR_OWNED) == null {
                 continue;
             }
-            let o = cb.oper_pool[(rv.a + j) as usize];
+            let o = cb.oper_arg((rv.a + j) as usize);
             if o == ir::IR_NONE {
                 continue;
             }
-            let pt = *self.ast_of(cm).type_at(cb.operands.at(o as usize).ty);
+            let pt = *self.ast_of(cm).type_at(cb.operand(o).ty);
             let et = pick(pt.kind == TypeKind::TYPE_POINTER, pt.as_data.elem, TYPE_NONE);
             let k = self.tm.int(wide::<B>(j) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false);
             // A pointer read from an `@owned` field of a local struct that keeps it: that field's block.
@@ -37510,10 +38079,10 @@ extend<const B: usize> Prover<B> {
             if v == NONE {
                 continue;
             }
-            let ty = if l < b.locals.len() {
-                b.locals.at(l).ty
+            let ty = if l < b.locals_len() {
+                b.local(l as u32).ty
             } else {
-                self.slot_ty[l - b.locals.len()]
+                self.slot_ty[l - b.locals_len()]
             };
             let (dm, dn) = self.struct_decl_of(b.module, ty);
             if dn == NODE_NONE {
@@ -37562,10 +38131,10 @@ extend<const B: usize> Prover<B> {
             if v == NONE {
                 continue;
             }
-            let ty = if l < b.locals.len() {
-                b.locals.at(l).ty
+            let ty = if l < b.locals_len() {
+                b.local(l as u32).ty
             } else {
-                self.slot_ty[l - b.locals.len()]
+                self.slot_ty[l - b.locals_len()]
             };
             keys.clear_copy();
             tys.clear();
@@ -37693,10 +38262,10 @@ extend<const B: usize> Prover<B> {
                 if v == NONE {
                     continue;
                 }
-                let ty = if l < b.locals.len() {
-                    b.locals.at(l).ty
+                let ty = if l < b.locals_len() {
+                    b.local(l as u32).ty
                 } else {
-                    self.slot_ty[l - b.locals.len()]
+                    self.slot_ty[l - b.locals_len()]
                 };
                 keys.clear_copy();
                 tys.clear();
@@ -37917,10 +38486,10 @@ extend<const B: usize> Prover<B> {
             if state[l] == NONE {
                 continue;
             }
-            let lt = if l < b.locals.len() {
-                b.locals.at(l).ty
+            let lt = if l < b.locals_len() {
+                b.local(l as u32).ty
             } else {
-                self.slot_ty[l - b.locals.len()]
+                self.slot_ty[l - b.locals_len()]
             };
             // A view the local holds, or one a shared reference local refers to (`self: &str`).
             let ly = *self.ast_of(b.module).type_at(lt);
@@ -38003,12 +38572,12 @@ extend<const B: usize> Prover<B> {
         if t.dests_len != 1 || t.args_len != 1 || self.unal_kind(t.callee) != 1 {
             return NONE;
         }
-        let (w, sg) = self.ty_of(cm, cb.places.at(cb.dest_pool[t.dests_start as usize] as usize).ty);
+        let (w, sg) = self.ty_of(cm, cb.place(cb.dest_arg(t.dests_start as usize)).ty);
         if w != 8 && w != 16 && w != 32 && w != 64 {
             return NONE;
         }
         let one = self.tm.int(Num::<B>::one(), self.pw, false);
-        let pv = self.operand(cb, cm, state, cb.oper_pool[t.args_start as usize], all);
+        let pv = self.operand(cb, cm, state, cb.oper_arg(t.args_start as usize), all);
         let (ss, si) = self.src_bytes(cb, state, pv, one);
         let wi = if ss == NONE {
             NONE
@@ -38057,13 +38626,13 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         let cm = b.module;
-        let vid = b.oper_pool[(t.args_start + 1) as usize];
-        let (w, _sg) = self.ty_of(cm, b.operands.at(vid as usize).ty);
+        let vid = b.oper_arg((t.args_start + 1) as usize);
+        let (w, _sg) = self.ty_of(cm, b.operand(vid).ty);
         if w != 8 && w != 16 && w != 32 && w != 64 {
             return false;
         }
         let one = self.tm.int(Num::<B>::one(), self.pw, false);
-        let pv = self.operand(b, cm, &mut path.state, b.oper_pool[t.args_start as usize], false);
+        let pv = self.operand(b, cm, &mut path.state, b.oper_arg(t.args_start as usize), false);
         let (sx, sty, si) = self.ptr_member(b, &path.state, pv, one);
         if sx == NONE || self.mut_view_ty(cm, sty) != 1 {
             return false;
@@ -38156,9 +38725,9 @@ extend<const B: usize> Prover<B> {
         }
         let cm = b.module;
         let one = self.tm.int(Num::<B>::one(), self.pw, false);
-        let pa = self.operand(b, cm, &mut path.state, b.oper_pool[t.args_start as usize], false);
-        let pb = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false);
-        let n0 = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 2) as usize], false);
+        let pa = self.operand(b, cm, &mut path.state, b.oper_arg(t.args_start as usize), false);
+        let pb = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
+        let n0 = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 2) as usize), false);
         let (sa0, ia0) = self.src_bytes(b, &path.state, pa, one);
         let (sb0, ib0) = self.src_bytes(b, &path.state, pb, one);
         // Else two slices' elements of a type `T`, `n` the bytes of `cnt` of them (`cnt * sizeof(T)`): equal
@@ -38228,8 +38797,8 @@ extend<const B: usize> Prover<B> {
             String::from_str("both operands must hold the bytes it names"),
         );
         path.pc.push(g);
-        let dp = b.dest_pool[t.dests_start as usize];
-        let (w, sg) = self.ty_of(cm, b.places.at(dp as usize).ty);
+        let dp = b.dest_arg(t.dests_start as usize);
+        let (w, sg) = self.ty_of(cm, b.place(dp).ty);
         let r = self.tm.var(w, sg);
         let z = self.tm.int(Num::<B>::zero(), w, sg);
         let rz = self.tm.cmp(T_EQ, r, z);
@@ -38400,7 +38969,7 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         let cm = b.module;
-        let src = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false);
+        let src = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
         let (da, di, dty, dm) = self.member_elem(dst);
         let (sa, si, sty, sm) = self.member_elem(src);
         if da == NONE || sa == NONE {
@@ -38428,7 +38997,7 @@ extend<const B: usize> Prover<B> {
         self.subst = dsub.clone();
         let es = self.size_term(r1, dy.as_data.arr.elem);
         self.subst = walk.clone();
-        let n0 = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 2) as usize], false);
+        let n0 = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 2) as usize), false);
         let cnt = self.div_size(n0, es, 0);
         if cnt == NONE {
             return false;
@@ -38482,7 +39051,7 @@ extend<const B: usize> Prover<B> {
             self.mi_forward(&path.state, ep0);
         }
         if t.dests_len == 1 {
-            self.write_place(b, cm, &mut path.state, b.dest_pool[t.dests_start as usize], dst, false);
+            self.write_place(b, cm, &mut path.state, b.dest_arg(t.dests_start as usize), dst, false);
         }
         return true;
     }
@@ -38512,7 +39081,7 @@ extend<const B: usize> Prover<B> {
         if dsx == NONE {
             return false;
         }
-        let n0 = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 2) as usize], false);
+        let n0 = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 2) as usize), false);
         let cnt = self.div_size(n0, es, 0);
         if cnt == NONE {
             return false;
@@ -38526,7 +39095,7 @@ extend<const B: usize> Prover<B> {
         let ep0 = path.state[path.state.len() - 1];
         let ds = self.view_s(dsx, ep0);
         let dn = self.seq_len(ds);
-        let src = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false);
+        let src = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
         let (ss, si) = self.src_bytes(b, &path.state, src, es);
         let z = self.tm.int(Num::<B>::zero(), W_INT, true);
         let hi = self.tm.arith(T_ADD, wdi, wn, W_INT, true);
@@ -38577,7 +39146,7 @@ extend<const B: usize> Prover<B> {
             self.mi_forward(&path.state, ep0);
         }
         if t.dests_len == 1 {
-            self.write_place(b, cm, &mut path.state, b.dest_pool[t.dests_start as usize], dst, false);
+            self.write_place(b, cm, &mut path.state, b.dest_arg(t.dests_start as usize), dst, false);
         }
         return true;
     }
@@ -38593,8 +39162,8 @@ extend<const B: usize> Prover<B> {
         }
         let cm = b.module;
         let one = self.tm.int(Num::<B>::one(), self.pw, false);
-        let dst = self.operand(b, cm, &mut path.state, b.oper_pool[t.args_start as usize], false);
-        let n0 = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 2) as usize], false);
+        let dst = self.operand(b, cm, &mut path.state, b.oper_arg(t.args_start as usize), false);
+        let n0 = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 2) as usize), false);
         let mut es = one;
         let mut n_raw = n0;
         let (mut r0, mut idx0, mut blk0, mut old0) = self.ptr_target(b, &path.state, dst, one);
@@ -38645,7 +39214,7 @@ extend<const B: usize> Prover<B> {
         let (r, idx, blk, old) = if r0 != NONE {
             (r0, idx0, blk0, old0)
         } else {
-            let dty = b.operands.at(b.oper_pool[t.args_start as usize] as usize).ty;
+            let dty = b.operand(b.oper_arg(t.args_start as usize)).ty;
             let (rm, rt) = self.resolve(cm, dty);
             let dy = *self.ast_of(rm).type_at(rt);
             let et = pick(dy.kind == TypeKind::TYPE_POINTER, dy.as_data.elem, TYPE_NONE);
@@ -38661,7 +39230,7 @@ extend<const B: usize> Prover<B> {
         let src = if t.intr == ir::CI_MEMSET {
             NONE
         } else {
-            self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false)
+            self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false)
         };
         let n = self.index_key(n_raw);
         let (ss, si) = if src == NONE {
@@ -38700,7 +39269,7 @@ extend<const B: usize> Prover<B> {
         path.pc.push(g);
         if t.intr == ir::CI_MEMSET {
             let mut xs = Vector::<u32>::new();
-            xs.push(self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false));
+            xs.push(self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false));
             xs.push(wn);
             part = self.seq_make(SQ_FILL, &xs);
         }
@@ -38730,7 +39299,7 @@ extend<const B: usize> Prover<B> {
             self.ref_set(b, &mut path.state, r, nv);
         }
         if t.dests_len == 1 {
-            self.write_place(b, cm, &mut path.state, b.dest_pool[t.dests_start as usize], dst, false);
+            self.write_place(b, cm, &mut path.state, b.dest_arg(t.dests_start as usize), dst, false);
         }
         return true;
     }
@@ -38892,7 +39461,7 @@ extend<const B: usize> Prover<B> {
         self.skip_recv = false;
         self.keep_own = false;
         if recv != NONE {
-            let v = self.fresh(b.module, b.places.at(recv as usize).ty);
+            let v = self.fresh(b.module, b.place(recv).ty);
             self.write_place(b, b.module, &mut path.state, recv, v, false);
         }
         self.st_carry(b.module, &path.state, &sv);
@@ -38905,11 +39474,11 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         for k in 0..n {
-            let pj = *b.projections.at((pl.proj_start + k) as usize);
+            let pj = b.proj(pl.proj_start + k);
             if pj.kind == ir::PJ_FIELD && pj.data != ir::PJ_UNION_FIELD {
                 continue;
             }
-            let y = *self.ast_of(b.module).type_at(b.locals.at(pl.base as usize).ty);
+            let y = *self.ast_of(b.module).type_at(b.local(pl.base).ty);
             if pj.kind == ir::PJ_DEREF && k == 0 && pl.base >= b.returns && pl.base < b.returns + b.args && y.kind == TypeKind::TYPE_REFERENCE && y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
                 continue;
             }
@@ -38924,8 +39493,9 @@ extend<const B: usize> Prover<B> {
         if t.kind != ir::TM_CALL || t.args_len == 0 || !self.autoref(b, b.module, t, 0) {
             return false;
         }
-        let op0 = *b.operands.at(b.oper_pool[t.args_start as usize] as usize);
-        return self.owned_elem(b, b.places.at(op0.data as usize)) && self.borrow_ends(b, t);
+        let op0 = b.operand(b.oper_arg(t.args_start as usize));
+        let opl = b.place(op0.data);
+        return self.owned_elem(b, &opl) && self.borrow_ends(b, t);
     }
 
     // Whether place `pl` of body `b` is an element of the block of an `@owned` field, through a path of
@@ -38941,9 +39511,9 @@ extend<const B: usize> Prover<B> {
     // The elements of the block that owned element `pl` (`owned_elem`) is in, forgotten (its length kept,
     // `own_forget`): a loop's code may change any of them.
     fn forget_elems(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, pid: u32) {
-        let pl = b.places.at(pid as usize);
+        let pl = b.place(pid);
         // The struct that holds the field: the base local, or the target of the `&mut` parameter.
-        let deref = b.projections.at(pl.proj_start as usize).kind == ir::PJ_DEREF;
+        let deref = b.proj(pl.proj_start).kind == ir::PJ_DEREF;
         let l = if deref {
             let r = state[pl.base as usize];
             if r == NONE || self.tm.at(r).op != T_MREF && self.tm.at(r).op != T_PREF {
@@ -38956,11 +39526,11 @@ extend<const B: usize> Prover<B> {
         };
         // An element of a block of the struct's own fields or of its members' (`self.tab.keys[i]`, fields
         // all the way): that block's elements, its length kept; another path forgets the struct.
-        if !self.owned_elem(b, pl) {
+        if !self.owned_elem(b, &pl) {
             self.forget(b, b.module, state, l);
             return;
         }
-        let p = *pl;
+        let p = pl;
         let v = state[l as usize];
         let nv = self.forget_block(b, state, &p, pick(deref, 1u32, 0u32), v);
         state.set(l as usize, nv);
@@ -38970,12 +39540,12 @@ extend<const B: usize> Prover<B> {
     // field, then an index) with that element of the field's block unknown: the call receives it alone, and
     // under the field's promise no other pointer reaches the block.
     fn forget_block(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, p: &ir::Place, j: u32, v: u32) u32 {
-        let pj = *b.projections.at((p.proj_start + j) as usize);
+        let pj = b.proj(p.proj_start + j);
         let bty = self.proj_base_ty(b, p, j);
         if j + 2 == p.proj_len {
             let k = self.own_key(b.module, bty, &pj);
             let old = self.sel(v, k, W_OTHER, false);
-            let ix = *b.projections.at((p.proj_start + j + 1) as usize);
+            let ix = b.proj(p.proj_start + j + 1);
             let i = if ix.kind == ir::PJ_INDEX_OP {
                 self.operand(b, b.module, state, ix.data, false)
             } else {
@@ -39011,7 +39581,7 @@ extend<const B: usize> Prover<B> {
         }
         let mut at = NONE;
         for j in 0..t.args_len {
-            let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+            let op = b.operand(b.oper_arg((t.args_start + j) as usize));
             if op.kind == ir::OP_CONST || op.ty == TYPE_NONE || self.arg_shared(b, t, j) || self.shared_read(b, t, j) {
                 continue;
             }
@@ -39036,12 +39606,12 @@ extend<const B: usize> Prover<B> {
         if at == NONE {
             return false;
         }
-        let oid = b.oper_pool[(t.args_start + at) as usize];
-        let op = *b.operands.at(oid as usize);
+        let oid = b.oper_arg((t.args_start + at) as usize);
+        let op = b.operand(oid);
         let (rm, rt) = self.resolve(b.module, op.ty);
         let y = *self.ast_of(rm).type_at(rt);
         let (addr, ty) = if self.autoref(b, b.module, t, at) {
-            let p = *b.places.at(op.data as usize);
+            let p = b.place(op.data);
             (self.place_ref(b, b.module, &mut path.state, &p), op.ty)
         } else if y.kind == TypeKind::TYPE_REFERENCE && y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
             (self.operand(b, b.module, &mut path.state, oid, false), y.as_data.elem)
@@ -39066,7 +39636,7 @@ extend<const B: usize> Prover<B> {
         let mut vx = Vector::<u32>::new();
         let ak = pick(t.callee.node != NODE_NONE, self.alloc_call(t.callee), AK_NONE);
         for j in 0..t.args_len {
-            let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+            let op = b.operand(b.oper_arg((t.args_start + j) as usize));
             if op.kind == ir::OP_CONST || j == 0 && self.skip_recv || self.shared_read(b, t, j) || self.cell_read(
                 b,
                 t,
@@ -39076,7 +39646,7 @@ extend<const B: usize> Prover<B> {
             }
             // An allocator's `alloc` writes no caller `[]mut` slice; its `dealloc` writes only the
             // allocator and the freed block, which reaches no caller `[]mut` slice when freshly allocated.
-            let pl = b.places.at(op.data as usize);
+            let pl = b.place(op.data);
             if ak == AK_ALLOC || ak == AK_DEALLOC && (j == 0 || j == 1 && pl.proj_len == 0 && self.mi_fresh.contains(
                 &path.state[pl.base as usize],
             )) {
@@ -39085,7 +39655,7 @@ extend<const B: usize> Prover<B> {
             // An automatic borrow of a local of an owning type reaches that local alone, as `&mut v` does.
             if pl.proj_len == 0 && param_bit(b, pl.base) == 0 && self.autoref(b, b.module, t, j) && self.owns(
                 b.module,
-                b.locals.at(pl.base as usize).ty,
+                b.local(pl.base).ty,
             ) {
                 continue;
             }
@@ -39103,7 +39673,7 @@ extend<const B: usize> Prover<B> {
         self.keep_param_views(b, b.module, &path.state, ep0, passed);
         for j in 0..t.args_len {
             if !(j == 0 && self.skip_recv) && self.cell_read(b, t, j) {
-                let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+                let op = b.operand(b.oper_arg((t.args_start + j) as usize));
                 self.cell_refresh_arg(b, &mut path.state, op.data);
             }
         }
@@ -39114,9 +39684,9 @@ extend<const B: usize> Prover<B> {
     // parameter's that one, another's all.
     fn loop_reach(self: &Self, b: &ir::CoreBody, ldef: &Map<u32, u32>, t: &ir::Terminator) u64 {
         if t.kind == ir::TM_DROP {
-            let pl = *b.places.at(t.a as usize);
+            let pl = b.place(t.a);
             return pick(
-                pl.proj_len == 0 && self.owns(b.module, b.locals.at(pl.base as usize).ty) || self.owned_elem(b, &pl),
+                pl.proj_len == 0 && self.owns(b.module, b.local(pl.base).ty) || self.owned_elem(b, &pl),
                 0u64,
                 ~0u64,
             );
@@ -39126,17 +39696,17 @@ extend<const B: usize> Prover<B> {
         }
         let mut m: u64 = 0;
         for j in 0..t.args_len {
-            let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+            let op = b.operand(b.oper_arg((t.args_start + j) as usize));
             if op.kind == ir::OP_CONST || self.frozen(b.module, op.ty) {
                 continue;
             }
-            if b.places.at(op.data as usize).proj_len != 0 {
+            if b.place(op.data).proj_len != 0 {
                 return ~0u64;
             }
-            let o = ref_origin(b, ldef, b.places.at(op.data as usize).base);
+            let o = ref_origin(b, ldef, b.place(op.data).base);
             if param_bit(b, o) != 0 {
                 m |= param_bit(b, o);
-            } else if o as usize >= b.locals.len() || !self.owns(b.module, b.locals.at(o as usize).ty) {
+            } else if o as usize >= b.locals_len() || !self.owns(b.module, b.local(o).ty) {
                 return ~0u64;
             }
         }
@@ -39202,10 +39772,10 @@ extend<const B: usize> Prover<B> {
             if xb != 0 {
                 return xb;
             }
-            let xt = if x as usize >= b.locals.len() {
-                self.slot_ty[x as usize - b.locals.len()]
+            let xt = if x as usize >= b.locals_len() {
+                self.slot_ty[x as usize - b.locals_len()]
             } else {
-                b.locals.at(x as usize).ty
+                b.local(x).ty
             };
             return pick(self.owns(b.module, xt), 0u64, ~0u64);
         }
@@ -39218,9 +39788,9 @@ extend<const B: usize> Prover<B> {
         // A view a local vector of values lent (`escape_as`) reaches that vector only.
         for q in 0..self.views.len() {
             let x = (self.views[q] >> 32) as u32;
-            if self.views[q] as u32 == v && x as usize < b.locals.len() && param_bit(b, x) == 0 && self.owns(
+            if self.views[q] as u32 == v && x as usize < b.locals_len() && param_bit(b, x) == 0 && self.owns(
                 b.module,
-                b.locals.at(x as usize).ty,
+                b.local(x).ty,
             ) {
                 vx.push(v);
                 return m;
@@ -39233,7 +39803,7 @@ extend<const B: usize> Prover<B> {
     // the shared parameter takes as a `&`) of a place whose type holds no `UnsafeCell` (`no_cell`): the
     // callee changes neither its value nor the blocks of its `@owned` fields.
     fn shared_read(self: &Self, b: &ir::CoreBody, t: &ir::Terminator, j: u32) bool {
-        let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+        let op = b.operand(b.oper_arg((t.args_start + j) as usize));
         if op.kind == ir::OP_CONST || op.ty == TYPE_NONE || !self.shared_param(t, j) {
             return false;
         }
@@ -39258,17 +39828,17 @@ extend<const B: usize> Prover<B> {
     // inside the value holds, and keeps no way to write it later. The members that may hold a cell take new
     // values (`cell_refresh`); the others keep theirs.
     fn cell_read(self: &Self, b: &ir::CoreBody, t: &ir::Terminator, j: u32) bool {
-        let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+        let op = b.operand(b.oper_arg((t.args_start + j) as usize));
         if op.kind == ir::OP_CONST || self.shared_read(b, t, j) {
             return false;
         }
-        let pl0 = *b.places.at(op.data as usize);
+        let pl0 = b.place(op.data);
         if pl0.proj_len == 0 && pl0.base as usize < self.cell_tmp.len() && self.cell_tmp[pl0.base as usize] {
             return true;
         }
         // A reference local passed on as a shared reference (a `&mut` too).
-        if pl0.proj_len == 0 && self.ast_of(b.module).type_at(b.locals.at(pl0.base as usize).ty).kind == TypeKind::TYPE_REFERENCE {
-            let ry = *self.ast_of(b.module).type_at(b.locals.at(pl0.base as usize).ty);
+        if pl0.proj_len == 0 && self.ast_of(b.module).type_at(b.local(pl0.base).ty).kind == TypeKind::TYPE_REFERENCE {
+            let ry = *self.ast_of(b.module).type_at(b.local(pl0.base).ty);
             return self.shared_param(t, j) && self.ref_free_results(b, t) && self.plain_struct_ref(
                 b.module,
                 ry.as_data.elem,
@@ -39277,7 +39847,7 @@ extend<const B: usize> Prover<B> {
         if !self.autoref(b, b.module, t, j) || !self.shared_param(t, j) {
             return false;
         }
-        if pl0.proj_len > 1 || pl0.proj_len == 1 && b.projections.at(pl0.proj_start as usize).kind != ir::PJ_DEREF {
+        if pl0.proj_len > 1 || pl0.proj_len == 1 && b.proj(pl0.proj_start).kind != ir::PJ_DEREF {
             return false;
         }
         if !self.ref_free_results(b, t) {
@@ -39298,7 +39868,7 @@ extend<const B: usize> Prover<B> {
     // Whether the results of call `t` are builtin values (no reference, no pointer).
     fn ref_free_results(self: &Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
         for q in t.dests_start..t.dests_start + t.dests_len {
-            if !self.holds_no_ref(b.module, b.places.at(b.dest_pool[q as usize] as usize).ty, 0) {
+            if !self.holds_no_ref(b.module, b.place(b.dest_arg(q as usize)).ty, 0) {
                 return false;
             }
         }
@@ -39385,8 +39955,8 @@ extend<const B: usize> Prover<B> {
         if !self.mut_param(t, j) {
             return MA_NONE;
         }
-        let oid = cb.oper_pool[(t.args_start + j) as usize];
-        let op = *cb.operands.at(oid as usize);
+        let oid = cb.oper_arg((t.args_start + j) as usize);
+        let op = cb.operand(oid);
         if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
             return MA_UNKNOWN;
         }
@@ -39420,11 +39990,11 @@ extend<const B: usize> Prover<B> {
 
     // The value the place of `cell_read` argument `pl` names, with its cells' members new (`cell_refresh`).
     fn cell_refresh_arg(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, pl: u32) {
-        let p = *b.places.at(pl as usize);
-        if p.proj_len == 0 && self.ast_of(b.module).type_at(b.locals.at(p.base as usize).ty).kind == TypeKind::TYPE_REFERENCE {
+        let p = b.place(pl);
+        if p.proj_len == 0 && self.ast_of(b.module).type_at(b.local(p.base).ty).kind == TypeKind::TYPE_REFERENCE {
             // A reference local (a borrow temporary): what it refers to.
             let r = state[p.base as usize];
-            let ry = *self.ast_of(b.module).type_at(b.locals.at(p.base as usize).ty);
+            let ry = *self.ast_of(b.module).type_at(b.local(p.base).ty);
             if r == NONE || self.tm.at(r).op != T_MREF || ry.kind != TypeKind::TYPE_REFERENCE {
                 return;
             }
@@ -39444,9 +40014,9 @@ extend<const B: usize> Prover<B> {
             self.ref_target(r) as usize
         };
         let ty = if p.proj_len == 0 {
-            b.locals.at(p.base as usize).ty
+            b.local(p.base).ty
         } else {
-            b.projections.at(p.proj_start as usize).ty
+            b.proj(p.proj_start).ty
         };
         if at < state.len() && state[at] != NONE {
             state.set(at, self.cell_refresh(b.module, ty, state[at]));
@@ -39537,15 +40107,15 @@ extend<const B: usize> Prover<B> {
     // storage alone (what a pointer reaches is memory, or a local made memory where its address was
     // taken).
     fn no_cell_in(self: &Self, m: ModuleId, ty: TypeId, depth: u32, gm: ModuleId, gd: NodeId, through: bool) bool {
-        if ty == TYPE_NONE || depth > 6 {
+        if ty == TYPE_NONE || depth > 10 {
             return false;
         }
         let (rm, rt) = self.resolve(m, ty);
         let y = *self.ast_of(rm).type_at(rt);
-        if y.kind == TypeKind::TYPE_BUILTIN || y.kind == TypeKind::TYPE_CONST || y.kind == TypeKind::TYPE_CONST_EXPR {
+        if y.kind == TypeKind::TYPE_BUILTIN || y.kind == TypeKind::TYPE_CONST || y.kind == TypeKind::TYPE_CONST_EXPR || y.kind == TypeKind::TYPE_FUNCTION || y.kind == TypeKind::TYPE_NEVER || y.kind == TypeKind::TYPE_SIMD || y.kind == TypeKind::TYPE_MASK {
             return true;
         }
-        if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
+        if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE {
             return !through || self.no_cell_in(rm, y.as_data.elem, depth + 1, gm, gd, through);
         }
         // An array's length, symbolic or not, holds no cell.
@@ -39693,12 +40263,12 @@ extend<const B: usize> Prover<B> {
     // The locals call `t` was lent (`scoped`): the callee may have changed them.
     fn lent(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, t: &ir::Terminator) {
         for j in 0..t.args_len {
-            let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+            let op = b.operand(b.oper_arg((t.args_start + j) as usize));
             // A shared read (`shared_read`) changes nothing it was lent.
             if op.kind == ir::OP_CONST || self.shared_read(b, t, j) {
                 continue;
             }
-            let p = *b.places.at(op.data as usize);
+            let p = b.place(op.data);
             // An automatic borrow of a local or of its member that the callee may change, where the local
             // is no memory (the borrow ends with the call, `is_mem`): the local takes a new value. A
             // raw-pointer index (`mem_from`) borrows memory through the pointer, not the pointer local.
@@ -39716,18 +40286,31 @@ extend<const B: usize> Prover<B> {
                 self.forget(b, b.module, state, l);
                 continue;
             }
-            if p.proj_len != 0 || !self.scoped[p.base as usize] || state[p.base as usize] == NONE {
+            if p.proj_len != 0 || state[p.base as usize] == NONE {
                 continue;
             }
             let r = state[p.base as usize];
             let v = self.tm.at(r);
-            if v.op == T_MREF && v.a as usize != p.base as usize {
-                self.forget(b, b.module, state, v.a);
-            } else if v.op == T_PREF {
-                // The member the callee was lent: only it may hold another value.
-                let (rm, rty) = self.ref_ty(b, r);
-                let f = self.fresh(rm, rty);
-                self.ref_set(b, state, r, f);
+            if self.scoped[p.base as usize] {
+                if v.op == T_MREF && v.a as usize != p.base as usize {
+                    self.forget(b, b.module, state, v.a);
+                } else if v.op == T_PREF {
+                    // The member the callee was lent: only it may hold another value.
+                    let (rm, rty) = self.ref_ty(b, r);
+                    let f = self.fresh(rm, rty);
+                    self.ref_set(b, state, r, f);
+                }
+            } else if v.op == T_PREF && !self.esc.contains(&self.ref_target(r)) {
+                // When a call takes multiple `&mut` field borrows (e.g. `(&mut s.a, &mut s.b)`),
+                // `scoped[p.base]` is false and `leak` puts the field in `aesc` rather than `esc`;
+                // refresh the lent `&mut` field here.
+                let (om, ot) = self.resolve(b.module, op.ty);
+                let oy = *self.ast_of(om).type_at(ot);
+                if oy.kind == TypeKind::TYPE_REFERENCE && oy.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
+                    let (rm, rty) = self.ref_ty(b, r);
+                    let f = self.fresh_in(rm, rty, self.pref_union(r));
+                    self.ref_set(b, state, r, f);
+                }
             }
         }
     }
@@ -39742,7 +40325,7 @@ extend<const B: usize> Prover<B> {
             if k >= 64 || (wm >> k as u64 & 1) != 0 || state[l as usize] == NONE {
                 continue;
             }
-            let (dm, dd) = self.decl_of(cm, cb.locals.at(l as usize).ty);
+            let (dm, dd) = self.decl_of(cm, cb.local(l).ty);
             if dd == NODE_NONE || dm != self.smut.mid || dd != self.smut.node {
                 continue;
             }
@@ -39755,9 +40338,9 @@ extend<const B: usize> Prover<B> {
     // Whether place `pl` of `cb` (module `m`) is memory a reference or a pointer of its local reaches:
     // a dereference, or an index of a raw pointer (`d.ptr[i]`).
     fn through_ptr(self: &Self, m: ModuleId, cb: &ir::CoreBody, pl: u32) bool {
-        let p = *cb.places.at(pl as usize);
+        let p = cb.place(pl);
         for j in 0..p.proj_len {
-            let k = cb.projections.at((p.proj_start + j) as usize).kind;
+            let k = cb.proj(p.proj_start + j).kind;
             if k == ir::PJ_DEREF || (k == ir::PJ_INDEX_OP || k == ir::PJ_INDEX_CONST) && self.ast_of(m).type_at(
                 self.proj_base_ty(cb, &p, j),
             ).kind == TypeKind::TYPE_POINTER {
@@ -39777,29 +40360,29 @@ extend<const B: usize> Prover<B> {
         }
         let mut m: u64 = 0;
         let ptr_cast = self.has_ptr_cast(d.module, cb);
-        for sid in 0..cb.statements.len() {
-            let s = *cb.statements.at(sid);
+        for sid in 0..cb.stmts_len() {
+            let s = cb.stmt(sid as u32);
             if s.kind != ir::ST_ASSIGN {
                 continue;
             }
             // A write or a borrow through the parameter's reference or pointer leaves the parameter as it is.
             if !self.through_ptr(d.module, cb, s.place) {
-                m |= param_bit(cb, cb.places.at(s.place as usize).base);
+                m |= param_bit(cb, cb.place(s.place).base);
             }
-            let rv = *cb.rvalues.at(s.rvalue as usize);
+            let rv = cb.rvalue(s.rvalue);
             if (rv.kind == ir::RV_ADDR || rv.kind == ir::RV_REF && (rv.b != 0 || ptr_cast) || rv.kind == ir::RV_SLICE) && !self.through_ptr(
                 d.module,
                 cb,
                 rv.a,
             ) {
-                m |= param_bit(cb, cb.places.at(rv.a as usize).base);
+                m |= param_bit(cb, cb.place(rv.a).base);
             }
         }
-        for bi in 0..cb.blocks.len() {
-            let t = cb.blocks.at(bi).term;
+        for bi in 0..cb.blocks_len() {
+            let t = cb.block(bi as u32).term;
             if t.kind == ir::TM_CALL {
                 for j in t.dests_start..t.dests_start + t.dests_len {
-                    m |= param_bit(cb, cb.places.at(cb.dest_pool[j as usize] as usize).base);
+                    m |= param_bit(cb, cb.place(cb.dest_arg(j as usize)).base);
                 }
             }
         }
@@ -39821,14 +40404,14 @@ const fn has_sites(b: &ir::CoreBody) bool {
 // Whether places `p` and `q` of `b` may share storage: one base, and the projections of one a prefix of the
 // other's, a field the same field, an index any index.
 const fn overlaps(b: &ir::CoreBody, p: u32, q: u32) bool {
-    let x = b.places.at(p as usize);
-    let y = b.places.at(q as usize);
+    let x = b.place(p);
+    let y = b.place(q);
     if x.base != y.base {
         return false;
     }
     for j in 0..x.proj_len.min(y.proj_len) {
-        let a = b.projections.at((x.proj_start + j) as usize);
-        let c = b.projections.at((y.proj_start + j) as usize);
+        let a = b.proj(x.proj_start + j);
+        let c = b.proj(y.proj_start + j);
         let ai = a.kind == ir::PJ_INDEX_OP || a.kind == ir::PJ_INDEX_CONST;
         let ci = c.kind == ir::PJ_INDEX_OP || c.kind == ir::PJ_INDEX_CONST;
         if ai && ci {
@@ -39843,17 +40426,15 @@ const fn overlaps(b: &ir::CoreBody, p: u32, q: u32) bool {
 
 // Whether place `pl` of `b` is a member of a referent (`(*self).data`): a dereference, then a field.
 const fn member_of_ref(b: &ir::CoreBody, pl: u32) bool {
-    let p = b.places.at(pl as usize);
-    return p.proj_len >= 2 && b.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF && b.projections.at(
-        (p.proj_start + 1) as usize,
-    ).kind == ir::PJ_FIELD;
+    let p = b.place(pl);
+    return p.proj_len >= 2 && b.proj(p.proj_start).kind == ir::PJ_DEREF && b.proj(p.proj_start + 1).kind == ir::PJ_FIELD;
 }
 
 // Whether place `p` of `cb` is a local or a member a `T_MREF` or `T_PREF` can name (`place_ref`): no
 // dereference but a first one, no variant, no union member.
 const fn member_place(cb: &ir::CoreBody, p: &ir::Place) bool {
     for j in 0..p.proj_len {
-        let pj = cb.projections.at((p.proj_start + j) as usize);
+        let pj = cb.proj(p.proj_start + j);
         if pj.kind == ir::PJ_DEREF && j != 0 || pj.kind == ir::PJ_DOWNCAST || pj.kind == ir::PJ_FIELD && pj.data == ir::PJ_UNION_FIELD {
             return false;
         }
@@ -39870,19 +40451,19 @@ fn ref_origin(cb: &ir::CoreBody, ldef: &Map<u32, u32>, l: u32) u32 {
             return x;
         }
         let rid = *ldef.get(&x).unwrap();
-        let rv = *cb.rvalues.at(rid as usize);
+        let rv = cb.rvalue(rid);
         if rv.kind == ir::RV_USE && rv.b == 0 {
-            let op = *cb.operands.at(rv.a as usize);
-            if op.kind == ir::OP_CONST || cb.places.at(op.data as usize).proj_len != 0 {
+            let op = cb.operand(rv.a);
+            if op.kind == ir::OP_CONST || cb.place(op.data).proj_len != 0 {
                 return x;
             }
-            x = cb.places.at(op.data as usize).base;
+            x = cb.place(op.data).base;
         } else if rv.kind == ir::RV_REF {
-            let p = *cb.places.at(rv.a as usize);
+            let p = cb.place(rv.a);
             if p.proj_len == 0 {
                 return p.base;
             }
-            if p.proj_len != 1 || cb.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF {
+            if p.proj_len != 1 || cb.proj(p.proj_start).kind != ir::PJ_DEREF {
                 return x;
             }
             x = p.base;
@@ -39992,7 +40573,7 @@ fn describe_input<const B: usize>(p: &loader::Package, b: &ir::CoreBody, job: &P
         if j != 0 {
             out.push_str(", ");
         }
-        let nm = b.locals.at(d.l as usize).name();
+        let nm = b.local(d.l).name();
         out.push_str(src.slice(nm.start as usize, nm.end as usize));
         out.push_str(" = ");
         if d.kind == PD_BOOL {
@@ -40169,7 +40750,7 @@ fn prove_exhaustive(
     let mut jobs = Vector::<PJob<NUM_NARROW>>::new();
     for k in 0..keep.kept.len() {
         let kb = keep.kept.at(k);
-        if kb.body.blocks.len() != 0 && !skip[kb.body.module as usize] && pv.exhaustive(kb.body.owner) {
+        if kb.body.blocks_len() != 0 && !skip[kb.body.module as usize] && pv.exhaustive(kb.body.owner) {
             let job = pv.exhaustive_job(k);
             let rd = pv.take_reads();
             if reads.len() != 0 {
@@ -40283,6 +40864,8 @@ pub(package) fn check_module(
 ) bool {
     let mut deps = Map::<u64, Vector<u64>>::new();
     let impure = impure_consts(p, keep, &mut deps);
+    let mut caps = cap::CaptureStore::new();
+    caps.build(p, keep);
     let mut sh = Shared {
         shells: Vector::<ir::CoreBody>::new(),
         shell_ix: Map::<u64, u32>::new(),
@@ -40290,6 +40873,7 @@ pub(package) fn check_module(
         impure: impure,
         deps: deps,
         omi: null,
+        caps: caps,
     };
     let mut pv = Prover::<NUM_NARROW>::new(p, keep, p.prelude_lookup("Slice", true));
     pv.lower_shells(&mut sh, mods);
@@ -40305,7 +40889,7 @@ pub(package) fn check_module(
     while *next < keep.kept.len() {
         let k = *next;
         let kb = keep.kept.at(k);
-        if kb.body.blocks.len() != 0 && kb.body.module as usize == m {
+        if kb.body.blocks_len() != 0 && kb.body.module as usize == m {
             if stop(sctx, true) {
                 errs.append(pv.errs.index_mut(m));
                 return false;
@@ -40397,6 +40981,22 @@ pub(package) fn check_kept(
     warned: &mut u32,
     lint: &mut loader::ProofLint,
 ) bool {
+    let mut any_mod = false;
+    for m in 0..p.modules.len() {
+        if !skip[m] {
+            any_mod = true;
+            break;
+        }
+    }
+    if !any_mod {
+        reads.clear();
+        for m in 0..p.modules.len() {
+            reads.push(Vector::<u64>::new());
+            held.set(m, true);
+        }
+        facts.clear();
+        return true;
+    }
     let mut deps = Map::<u64, Vector<u64>>::new();
     let impure = impure_consts(p, keep, &mut deps);
     let omi_local = if omi_in == null {
@@ -40404,6 +41004,8 @@ pub(package) fn check_kept(
     } else {
         Map::<u64, bool>::new()
     };
+    let mut caps = cap::CaptureStore::new();
+    caps.build(p, keep);
     let mut sh = Shared {
         shells: Vector::<ir::CoreBody>::new(),
         shell_ix: Map::<u64, u32>::new(),
@@ -40415,6 +41017,7 @@ pub(package) fn check_kept(
         } else {
             &omi_local
         },
+        caps: caps,
     };
     let mut pv = Prover::<NUM_NARROW>::new(p, keep, p.prelude_lookup("Slice", true));
     pv.rd_on = true;
@@ -40434,7 +41037,7 @@ pub(package) fn check_kept(
     let mut out = Vector::<bool>::with_capacity(n);
     for k in 0..n {
         let kb = keep.kept.at(k);
-        let mut o = kb.body.blocks.len() == 0 || skip[kb.body.module as usize];
+        let mut o = kb.body.blocks_len() == 0 || skip[kb.body.module as usize];
         if !o && p.proof_only.len() != 0 {
             let d = kb.body.owner;
             o = true;
@@ -40494,7 +41097,7 @@ pub(package) fn check_kept(
         let mut order = Vector::<u64>::with_capacity(n);
         for k in 0..n {
             let kb = &keep.kept.at(k).body;
-            let raw = kb.contract_stmts as u64 * 8 + kb.blocks.len() as u64;
+            let raw = kb.contract_stmts as u64 * 8 + kb.blocks_len() as u64;
             let cost = if wide[k] {
                 raw * 4 + 32
             } else {

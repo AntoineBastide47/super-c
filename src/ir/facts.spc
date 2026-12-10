@@ -72,22 +72,22 @@ pub(package) fn stmt_effect(b: &ir::CoreBody, s: &ir::Statement) Effect {
     if s.kind != ir::ST_ASSIGN {
         return effect(EF_NONE, ir::IR_NONE);
     }
-    let rv = b.rvalues.at(s.rvalue as usize);
+    let rv = b.rvalue(s.rvalue);
     if rv.kind == ir::RV_SIMD {
         assert(rv.c as usize < ir::SIMD_CODES, "an RV_SIMD code without a table row");
         if ir::simd_writes(rv.c) {
-            return effect(EF_PTR, b.oper_pool[rv.a as usize]);
+            return effect(EF_PTR, b.oper_arg(rv.a as usize));
         }
     }
     if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_VOLATILE_STORE {
-        return effect(EF_PTR, b.oper_pool[rv.a as usize]);
+        return effect(EF_PTR, b.oper_arg(rv.a as usize));
     }
     if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_ASM {
         let mut e = effect(EF_ASM, s.place);
         let nout = b.asms.at(rv.item.node as usize).nout;
         for i in 0..nout {
-            let op = *b.operands.at(b.oper_pool[(rv.a + i) as usize] as usize);
-            push_root(&mut e, b.places.at(op.data as usize).base);
+            let op = b.operand(b.oper_arg((rv.a + i) as usize));
+            push_root(&mut e, b.place(op.data).base);
         }
         return e;
     }
@@ -96,11 +96,11 @@ pub(package) fn stmt_effect(b: &ir::CoreBody, s: &ir::Statement) Effect {
 
 // A constant memory-order operand naming Relaxed (0): the atomic orders nothing.
 const fn relaxed(b: &ir::CoreBody, opid: u32) bool {
-    let op = *b.operands.at(opid as usize);
+    let op = b.operand(opid);
     if op.kind != ir::OP_CONST {
         return false;
     }
-    let c = *b.constants.at(op.data as usize);
+    let c = b.constant(op.data);
     return c.kind == ir::CK_INT && c.val == 0;
 }
 
@@ -119,7 +119,7 @@ pub(package) const fn is_prelude_len_call(pkg: *const loader::Package, b: &ir::C
     if nd.kind != NodeKind::NODE_FUNCTION {
         return false;
     }
-    if b.operands.at(b.oper_pool[t.args_start as usize] as usize).kind == ir::OP_CONST {
+    if b.operand(b.oper_arg(t.args_start as usize)).kind == ir::OP_CONST {
         return false;
     }
     let ns = da.at_const(da.ext_name(t.callee.node)).as_data.name.text;
@@ -130,7 +130,7 @@ pub(package) const fn is_prelude_len_call(pkg: *const loader::Package, b: &ir::C
 /// Whether argument `i` of call `t` is an elided automatic borrow that the callee changes: a place of
 /// the value's type (`v` of `v.pop()`) for a parameter the callee declares `&mut`.
 pub(package) const fn elided_mut(pkg: *const loader::Package, b: &ir::CoreBody, t: &ir::Terminator, i: u32) bool {
-    let op = *b.operands.at(b.oper_pool[(t.args_start + i) as usize] as usize);
+    let op = b.operand(b.oper_arg((t.args_start + i) as usize));
     if op.kind == ir::OP_CONST || op.ty == TYPE_NONE || t.callee.node == NODE_NONE || Ast::in_body(t.callee.node) {
         return false;
     }
@@ -158,7 +158,7 @@ pub(package) const fn elided_mut(pkg: *const loader::Package, b: &ir::CoreBody, 
 /// The effect of terminator `t`. A call's destinations are written after its effect.
 pub(package) fn term_effect(pkg: *const loader::Package, b: &ir::CoreBody, t: &ir::Terminator) Effect {
     if t.kind == ir::TM_DROP {
-        let k = (unsafe &*(&*pkg).module_ast_const(b.module)).type_at(b.places.at(t.a as usize).ty).kind;
+        let k = (unsafe &*(&*pkg).module_ast_const(b.module)).type_at(b.place(t.a).ty).kind;
         if k == TypeKind::TYPE_BUILTIN || k == TypeKind::TYPE_POINTER || k == TypeKind::TYPE_REFERENCE {
             return effect(EF_NONE, ir::IR_NONE); // no drop glue runs
         }
@@ -169,7 +169,7 @@ pub(package) fn term_effect(pkg: *const loader::Package, b: &ir::CoreBody, t: &i
     }
     let k = t.intr;
     if k != ir::CI_NONE {
-        let a0 = b.oper_pool[t.args_start as usize];
+        let a0 = b.oper_arg(t.args_start as usize);
         if k == ir::CI_FENCE {
             if relaxed(b, a0) {
                 return effect(EF_NONE, ir::IR_NONE);
@@ -177,7 +177,7 @@ pub(package) fn term_effect(pkg: *const loader::Package, b: &ir::CoreBody, t: &i
             return effect(EF_SYNC, ir::IR_NONE);
         }
         if k == ir::CI_ATOMIC_LOAD {
-            if relaxed(b, b.oper_pool[(t.args_start + 1) as usize]) {
+            if relaxed(b, b.oper_arg((t.args_start + 1) as usize)) {
                 return effect(EF_NONE, ir::IR_NONE);
             }
             return effect(EF_SYNC, ir::IR_NONE);
@@ -198,7 +198,7 @@ pub(package) fn term_effect(pkg: *const loader::Package, b: &ir::CoreBody, t: &i
     let mut e = effect(EF_CALL, ir::IR_NONE);
     let da = unsafe &*(&*pkg).module_ast_const(b.module);
     for i in 0..t.args_len {
-        let op = *b.operands.at(b.oper_pool[(t.args_start + i) as usize] as usize);
+        let op = b.operand(b.oper_arg((t.args_start + i) as usize));
         if op.kind == ir::OP_CONST {
             continue;
         }
@@ -209,7 +209,7 @@ pub(package) fn term_effect(pkg: *const loader::Package, b: &ir::CoreBody, t: &i
             t,
             i,
         )) && !b.place_has_deref(op.data) {
-            push_root(&mut e, b.places.at(op.data as usize).base);
+            push_root(&mut e, b.place(op.data).base);
         }
     }
     return e;
@@ -259,7 +259,7 @@ pub(package) fn call_access(pkg: *const loader::Package, b: &ir::CoreBody, t: &i
             return ma;
         }
         ma.kind = pick(k == AttrKind::ATTR_C_READS, MA_READ, MA_WRITE);
-        ma.arg = b.oper_pool[(t.args_start + v.v as u32) as usize];
+        ma.arg = b.oper_arg((t.args_start + v.v as u32) as usize);
         ma.bytes = v.w[0];
         if v.w[1] != 0 {
             let es = a.at_const(unsafe (*at).arg).as_data.array_literal.elements;
@@ -889,7 +889,7 @@ extend Facts {
     // The successors of block `blk`'s terminator: switch targets first, then the shared t0 edge; a
     // switch on a literal has its live edge only (`ir::const_switch_edge`).
     const fn succ_count(self: &Self, b: &ir::CoreBody, blk: usize) u32 {
-        let t = &b.blocks.at(blk).term;
+        let t = &b.block_ref(blk as u32).term;
         let mut n: u32 = 0;
         if t.kind == ir::TM_SWITCH {
             if ir::const_switch_edge(b, blk as u32) != ir::IR_NONE {
@@ -904,7 +904,7 @@ extend Facts {
     }
 
     const fn succ_at(self: &Self, b: &ir::CoreBody, blk: usize, i: u32) u32 {
-        let t = &b.blocks.at(blk).term;
+        let t = &b.block_ref(blk as u32).term;
         let mut k = i;
         if t.kind == ir::TM_SWITCH {
             let ce = ir::const_switch_edge(b, blk as u32);
@@ -913,7 +913,7 @@ extend Facts {
             }
         }
         if t.kind == ir::TM_SWITCH && k < t.sw_len {
-            return (b.switch_pool[(t.sw_start + k) as usize] & 0xFFFFFFFFu64) as u32;
+            return (b.switch_pair((t.sw_start + k) as usize) & 0xFFFFFFFFu64) as u32;
         }
         return t.t0;
     }
@@ -926,8 +926,8 @@ extend Facts {
         self.cs_next = 0;
         self.pkg = pkg;
         self.pw = lay::target_for(unsafe (&*pkg).arch).ptr as u32 * 8;
-        let nl = b.locals.len();
-        let nb = b.blocks.len();
+        let nl = b.locals_len();
+        let nb = b.blocks_len();
         self.build_cfg(b);
         // Versions, generations, write sequence numbers and bindings carry over from the previous
         // body: the clock continues and the floor rises past every earlier value, so nothing stale
@@ -977,7 +977,7 @@ extend Facts {
         self.lsum_n.resize_default(nb);
         self.lsum_f.clear();
         self.lsum_f.resize_default(nb);
-        self.scan_left = 8 * b.statements.len() as i64 + 4096;
+        self.scan_left = 8 * b.stmts_len() as i64 + 4096;
         self.escall = false;
         self.escroot.clear();
         self.escroot.resize_default(nl);
@@ -990,7 +990,7 @@ extend Facts {
 
     // Reverse postorder, predecessor lists, forward predecessor counts, immediate dominators.
     fn build_cfg(self: &mut Self, b: &ir::CoreBody) {
-        let nb = b.blocks.len();
+        let nb = b.blocks_len();
         self.rpo.clear();
         self.seen.clear();
         self.seen.resize_default(nb);
@@ -1132,7 +1132,7 @@ extend Facts {
             return;
         }
         self.dom_built = true;
-        let nb = b.blocks.len();
+        let nb = b.blocks_len();
         let e = self.rpo[0];
         self.dhead.clear();
         self.dnext.clear();
@@ -1211,7 +1211,7 @@ extend Facts {
     // return no reference; `holds`: locals that may hold a borrow of a local's storage; `bufexp`:
     // locals a slice views).
     fn scan_defs(self: &mut Self, b: &ir::CoreBody) {
-        let nl = b.locals.len();
+        let nl = b.locals_len();
         self.def1.clear();
         self.ndef.clear();
         self.ndef.resize_default(nl);
@@ -1228,7 +1228,7 @@ extend Facts {
         self.expover = false;
         for i in 0..nl {
             self.def1.push(ir::IR_NONE);
-            let ld = b.locals.at(i);
+            let ld = b.local(i as u32);
             if ld.storage == ir::LS_STATIC_REF && self.item_mutable(ld.item) {
                 self.statics.push(i as u32);
                 self.expose(da, b, i as u32);
@@ -1241,18 +1241,18 @@ extend Facts {
         self.grem = false;
         self.gstamp += 1;
         self.gcount = 0;
-        while self.gmark.len() < b.locals.len() {
+        while self.gmark.len() < b.locals_len() {
             self.gmark.push(0);
         }
         for bi in 0..self.rpo.len() {
-            let bb = *b.blocks.at(self.rpo[bi] as usize);
+            let bb = b.block_ref(self.rpo[bi]);
             for si in 0..bb.stmt_len {
                 let sid = bb.stmt_start + si;
-                let s = *b.statements.at(sid as usize);
+                let s = b.stmt_ref(sid);
                 if s.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let p = *b.places.at(s.place as usize);
+                let p = b.place(s.place);
                 let d = pick(p.proj_len == 0, p.base, ir::IR_NONE);
                 if d != ir::IR_NONE {
                     let n = self.ndef[d as usize];
@@ -1264,7 +1264,7 @@ extend Facts {
                         self.def1.set(d as usize, ir::IR_NONE); // a second definition
                     }
                 }
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let rv = b.rvalue_ref(s.rvalue);
                 if rv.kind == ir::RV_ADDR || rv.kind == ir::RV_REF && rv.b == 1 || rv.kind == ir::RV_CLOSURE || rv.kind == ir::RV_CAST && da.type_at(
                     rv.target,
                 ).kind == TypeKind::TYPE_POINTER {
@@ -1284,22 +1284,22 @@ extend Facts {
                     }
                 }
                 if rv.kind == ir::RV_USE {
-                    let op = *b.operands.at(rv.a as usize);
+                    let op = b.operand(rv.a);
                     if op.kind != ir::OP_CONST && rv.b != 0 && !b.place_has_deref(op.data) {
-                        self.bufexp.set(b.places.at(op.data as usize).base as usize, true); // an array's view
+                        self.bufexp.set(b.place(op.data).base as usize, true); // an array's view
                     }
                     let src = if op.kind == ir::OP_CONST {
                         ir::IR_NONE
                     } else {
                         self.whole_local(b, op.data)
                     };
-                    if src != ir::IR_NONE && d != ir::IR_NONE && b.locals.at(d as usize).storage != ir::LS_RET {
+                    if src != ir::IR_NONE && d != ir::IR_NONE && b.local(d).storage != ir::LS_RET {
                         self.stack.push(d as u64 << 32 | src as u64);
                     } else {
                         self.esc_op(b, rv.a);
                     }
                 } else if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
-                    let rp = *b.places.at(rv.a as usize);
+                    let rp = b.place(rv.a);
                     let deref = b.place_has_deref(rv.a);
                     if (rv.kind == ir::RV_ADDR || rv.b == 1) && !deref {
                         self.expose(da, b, rp.base);
@@ -1310,7 +1310,7 @@ extend Facts {
                     if !deref && d != ir::IR_NONE {
                         self.holds.set(d as usize, true);
                     }
-                } else if rv.kind == ir::RV_CAST && self.ptr_derive(b, da, d, rv.a, &rv) {
+                } else if rv.kind == ir::RV_CAST && self.ptr_derive(b, da, d, rv.a, rv) {
                     // a raw pointer cast to a pointer: the same address, a copy for the escape walk
                     self.stack.push(d as u64 << 32 | self.op_local(b, rv.a) as u64);
                 } else if rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_DYN {
@@ -1322,7 +1322,7 @@ extend Facts {
                     da,
                     d,
                     rv.a,
-                    &rv,
+                    rv,
                 ) {
                     // `p + k`, `p - k`: an address derived from `p`, a copy for the escape walk
                     self.stack.push(d as u64 << 32 | self.op_local(b, rv.a) as u64);
@@ -1334,19 +1334,19 @@ extend Facts {
                     // A capture is the captured place, which the environment may borrow mutably (the
                     // emitter takes its address): as a mutable borrow stored in the closure value.
                     for i in 0..rv.b {
-                        let opid = b.oper_pool[(rv.a + i) as usize];
+                        let opid = b.oper_arg((rv.a + i) as usize);
                         self.esc_op(b, opid);
-                        let op = *b.operands.at(opid as usize);
+                        let op = b.operand(opid);
                         if op.kind != ir::OP_CONST && !b.place_has_deref(op.data) {
-                            self.expose(da, b, b.places.at(op.data as usize).base);
+                            self.expose(da, b, b.place(op.data).base);
                             if d != ir::IR_NONE {
                                 self.holds.set(d as usize, true);
                             }
                         }
                     }
-                } else if ir::has_op_range(&rv) {
+                } else if ir::has_op_range(rv) {
                     for i in 0..rv.b {
-                        self.esc_op(b, b.oper_pool[(rv.a + i) as usize]);
+                        self.esc_op(b, b.oper_arg((rv.a + i) as usize));
                     }
                 } else if rv.kind == ir::RV_SLICE {
                     self.esc_use.set(rp_base(b, rv.a) as usize, true);
@@ -1366,7 +1366,7 @@ extend Facts {
                 // nothing of.
                 let sd = self.scalar_dests(b, &t);
                 for i in 0..t.args_len {
-                    let opid = b.oper_pool[(t.args_start + i) as usize];
+                    let opid = b.oper_arg((t.args_start + i) as usize);
                     let mr = self.mut_ref_op(b, opid) || self.raw_ptr_op(b, opid);
                     if !sd && !(mr && self.callee_keeps(&t, i) && self.callee_returns_none(&t, i)) || sd && mr && !self.callee_keeps(
                         &t,
@@ -1376,7 +1376,7 @@ extend Facts {
                     }
                 }
                 for i in 0..t.dests_len {
-                    let p = *b.places.at(b.dest_pool[(t.dests_start + i) as usize] as usize);
+                    let p = b.place(b.dest_arg((t.dests_start + i) as usize));
                     if p.proj_len == 0 {
                         self.ndef.set(p.base as usize, 2);
                         self.def1.set(p.base as usize, ir::IR_NONE);
@@ -1415,31 +1415,31 @@ extend Facts {
         // every path; an unresolved one disables transparency.
         for ci in 0..self.ecand.len() {
             {
-                let s = *b.statements.at(self.ecand[ci] as usize);
-                let rv = *b.rvalues.at(s.rvalue as usize);
+                let s = b.stmt(self.ecand[ci]);
+                let rv = b.rvalue(s.rvalue);
                 let d = self.whole_local(b, s.place);
                 if rv.kind == ir::RV_ADDR || rv.kind == ir::RV_REF && rv.b == 1 && (d == ir::IR_NONE || self.esc_use[d as usize]) {
                     self.escape_place(b, rv.a);
                 } else if rv.kind == ir::RV_CLOSURE {
                     for i in 0..rv.b {
-                        let op = *b.operands.at(b.oper_pool[(rv.a + i) as usize] as usize);
+                        let op = b.operand(b.oper_arg((rv.a + i) as usize));
                         if op.kind != ir::OP_CONST {
                             self.escape_place(b, op.data);
                         }
                     }
                 } else if rv.kind == ir::RV_CAST && self.is_ref_to_ptr_cast(b, &rv) {
                     // the BORROWED storage escapes, not the reference
-                    self.escape_target(b, self.whole_local(b, b.operands.at(rv.a as usize).data));
+                    self.escape_target(b, self.whole_local(b, b.operand(rv.a).data));
                 }
             }
         }
         // A `&mut` or a raw pointer whose value is stored or handed on (an aggregate's field, a call
         // that returns more than scalars): the holder's drop glue or callee can write its target.
         for i in 0..nl {
-            if !self.esc_use[i] || b.locals.at(i).storage == ir::LS_STATIC_REF {
+            if !self.esc_use[i] || b.local(i as u32).storage == ir::LS_STATIC_REF {
                 continue;
             }
-            let y = *da.type_at(b.locals.at(i).ty);
+            let y = *da.type_at(b.local(i as u32).ty);
             if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE && y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
                 self.escape_target(b, i as u32);
             }
@@ -1456,10 +1456,10 @@ extend Facts {
         };
         if r == ir::IR_NONE {
             self.escall = true;
-        } else if self.def1[r as usize] != ir::IR_NONE && (b.rvalues.at(
-            b.statements.at(self.def1[r as usize] as usize).rvalue as usize,
-        ).kind == ir::RV_REF || b.rvalues.at(b.statements.at(self.def1[r as usize] as usize).rvalue as usize).kind == ir::RV_ADDR) {
-            self.escape_place(b, b.rvalues.at(b.statements.at(self.def1[r as usize] as usize).rvalue as usize).a);
+        } else if self.def1[r as usize] != ir::IR_NONE && (b.rvalue(b.stmt(self.def1[r as usize]).rvalue).kind == ir::RV_REF || b.rvalue(
+            b.stmt(self.def1[r as usize]).rvalue,
+        ).kind == ir::RV_ADDR) {
+            self.escape_place(b, b.rvalue(b.stmt(self.def1[r as usize]).rvalue).a);
         } else if self.holds[r as usize] {
             self.escall = true;
         } else {
@@ -1475,10 +1475,10 @@ extend Facts {
         }
         let mut pl = pl0;
         for _g in 0..3 {
-            let p = *b.places.at(pl as usize);
+            let p = b.place(pl);
             let mut deref = false;
             for i in 0..p.proj_len {
-                if b.projections.at((p.proj_start + i) as usize).kind == ir::PJ_DEREF {
+                if b.proj(p.proj_start + i).kind == ir::PJ_DEREF {
                     if i != 0 {
                         self.escall = true;
                         return;
@@ -1496,8 +1496,8 @@ extend Facts {
                 return;
             }
             let d = self.def1[r as usize];
-            if d != ir::IR_NONE && b.rvalues.at(b.statements.at(d as usize).rvalue as usize).kind == ir::RV_REF {
-                pl = b.rvalues.at(b.statements.at(d as usize).rvalue as usize).a;
+            if d != ir::IR_NONE && b.rvalue(b.stmt(d).rvalue).kind == ir::RV_REF {
+                pl = b.rvalue(b.stmt(d).rvalue).a;
                 continue;
             }
             if self.holds[r as usize] {
@@ -1529,7 +1529,7 @@ extend Facts {
         if self.exposed[l as usize] {
             return;
         }
-        let k = da.type_at(b.locals.at(l as usize).ty).kind;
+        let k = da.type_at(b.local(l).ty).kind;
         if k != TypeKind::TYPE_BUILTIN && k != TypeKind::TYPE_POINTER && k != TypeKind::TYPE_REFERENCE {
             return; // an aggregate's facts are keyed by generations, which a heap write bumps
         }
@@ -1581,14 +1581,14 @@ extend Facts {
         if (p1 & SYNTH_PL) != 0 || (p2 & SYNTH_PL) != 0 {
             return false;
         }
-        let a = *b.places.at(p1 as usize);
-        let c = *b.places.at(p2 as usize);
+        let a = b.place(p1);
+        let c = b.place(p2);
         if a.base != c.base || a.proj_len != c.proj_len {
             return false;
         }
         for i in 0..a.proj_len {
-            let x = *b.projections.at((a.proj_start + i) as usize);
-            let y = *b.projections.at((c.proj_start + i) as usize);
+            let x = b.proj(a.proj_start + i);
+            let y = b.proj(c.proj_start + i);
             if x.kind != y.kind || x.sub != y.sub {
                 return false;
             }
@@ -1607,7 +1607,7 @@ extend Facts {
 
     // The whole local index operand `opid` copies, or IR_NONE.
     const fn index_local(self: &Self, b: &ir::CoreBody, opid: u32) u32 {
-        let o = *b.operands.at(opid as usize);
+        let o = b.operand(opid);
         if o.kind != ir::OP_COPY && o.kind != ir::OP_MOVE {
             return ir::IR_NONE;
         }
@@ -1620,10 +1620,10 @@ extend Facts {
         if (pl & SYNTH_PL) != 0 {
             return ir::IR_NONE;
         }
-        let p = *b.places.at(pl as usize);
+        let p = b.place(pl);
         let mut x = ir::IR_NONE;
         for i in 0..p.proj_len {
-            let pj = *b.projections.at((p.proj_start + i) as usize);
+            let pj = b.proj(p.proj_start + i);
             if pj.kind == ir::PJ_INDEX_OP {
                 if x != ir::IR_NONE {
                     return ir::IR_NONE;
@@ -1642,7 +1642,7 @@ extend Facts {
 
     /// A whole-local place (no projections), or IR_NONE.
     pub(package) const fn whole_local(self: &Self, b: &ir::CoreBody, pl: u32) u32 {
-        let p = *b.places.at(pl as usize);
+        let p = b.place(pl);
         if p.proj_len != 0 {
             return ir::IR_NONE;
         }
@@ -1658,9 +1658,9 @@ extend Facts {
     /// With `clean`, a step through a local marked in `cw` at `cstamp` (its binds describe an old value)
     /// is refused.
     pub(package) const fn vkey_w(self: &Self, b: &ir::CoreBody, opid: u32, cw: &Vector<u32>, cstamp: u32, clean: bool) VKey {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
-            let cn = *b.constants.at(op.data as usize);
+            let cn = b.constant(op.data);
             if cn.kind == ir::CK_INT {
                 return VKey { is_const: true, c: cn.val, is_local: false, l: 0, v: 0, off: 0 };
             }
@@ -1718,7 +1718,7 @@ extend Facts {
 
     /// Is place `pl` of an integer type?
     const fn int_place(self: &Self, b: &ir::CoreBody, pl: u32) bool {
-        let t = b.places.at(pl as usize).ty;
+        let t = b.place(pl).ty;
         if t == TYPE_NONE {
             return false;
         }
@@ -1729,7 +1729,7 @@ extend Facts {
     /// `dest = copy pl` (written through `dpl`) of an integer field: a copy of an earlier read of the
     /// same place at the same generations, if that local still holds it; recorded for later reads.
     fn read_copy(self: &mut Self, b: &ir::CoreBody, pl: u32, dest: u32, dpl: u32) {
-        let base = b.places.at(pl as usize).base;
+        let base = b.place(pl).base;
         let e = ReadEnt {
             pl: pl,
             l: dest,
@@ -1881,23 +1881,23 @@ extend Facts {
     /// Does place `pl` reach into a prelude view's element buffer (its `ptr` field, then an index or
     /// a deref)?
     pub(package) fn buf_place(self: &Self, b: &ir::CoreBody, pl: u32) bool {
-        let p = *b.places.at(pl as usize);
+        let p = b.place(pl);
         if p.proj_len < 2 {
             return false;
         }
         for i in 0..p.proj_len - 1 {
-            let x = *b.projections.at((p.proj_start + i) as usize);
+            let x = b.proj(p.proj_start + i);
             if x.kind != ir::PJ_FIELD || x.data == ir::PJ_UNION_FIELD {
                 continue;
             }
-            let nk = b.projections.at((p.proj_start + i + 1) as usize).kind;
+            let nk = b.proj(p.proj_start + i + 1).kind;
             if nk != ir::PJ_INDEX_OP && nk != ir::PJ_INDEX_CONST && nk != ir::PJ_DEREF {
                 continue;
             }
             let parent = if i == 0 {
-                b.locals.at(p.base as usize).ty
+                b.local(p.base).ty
             } else {
-                b.projections.at((p.proj_start + i - 1) as usize).ty
+                b.proj(p.proj_start + i - 1).ty
             };
             if self.is_prelude_field(b, parent, x.sub, "ptr") {
                 return true;
@@ -1911,12 +1911,12 @@ extend Facts {
         if (pl & SYNTH_PL) != 0 {
             return false;
         }
-        let p = *b.places.at(pl as usize);
+        let p = b.place(pl);
         if self.bufexp[p.base as usize] {
             return true;
         }
         for i in 1..p.proj_len {
-            if b.projections.at((p.proj_start + i) as usize).kind == ir::PJ_DEREF {
+            if b.proj(p.proj_start + i).kind == ir::PJ_DEREF {
                 return true;
             }
         }
@@ -1925,7 +1925,7 @@ extend Facts {
 
     /// Apply the write of place `pl`.
     pub(package) fn write_place(self: &mut Self, b: &ir::CoreBody, pl: u32) {
-        let p = *b.places.at(pl as usize);
+        let p = b.place(pl);
         if p.proj_len == 0 {
             // A new value: the lengths of places rooted at it change too.
             self.kill_root(p.base);
@@ -1959,8 +1959,8 @@ extend Facts {
             self.kill_path(b, base, path);
             return;
         }
-        let p = *b.places.at(pl as usize);
-        if b.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF {
+        let p = b.place(pl);
+        if b.proj(p.proj_start).kind == ir::PJ_DEREF {
             // through a current borrow of a buffer element
             if self.holds[p.base as usize] {
                 self.kill_all(); // it may point at any local's storage
@@ -1971,17 +1971,17 @@ extend Facts {
     }
 
     fn leading_deref_base(self: &Self, b: &ir::CoreBody, pl: u32, allow_ptr: bool) u32 {
-        let p = *b.places.at(pl as usize);
-        if p.proj_len == 0 || b.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF {
+        let p = b.place(pl);
+        if p.proj_len == 0 || b.proj(p.proj_start).kind != ir::PJ_DEREF {
             return ir::IR_NONE;
         }
         for i in 1..p.proj_len {
-            if b.projections.at((p.proj_start + i) as usize).kind == ir::PJ_DEREF {
+            if b.proj(p.proj_start + i).kind == ir::PJ_DEREF {
                 return ir::IR_NONE;
             }
         }
         let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
-        let bk = da.type_at(b.locals.at(p.base as usize).ty).kind;
+        let bk = da.type_at(b.local(p.base).ty).kind;
         if bk != TypeKind::TYPE_REFERENCE && (!allow_ptr || bk != TypeKind::TYPE_POINTER) {
             return ir::IR_NONE;
         }
@@ -1997,10 +1997,10 @@ extend Facts {
         let r = self.copy_root(pbase);
         let rb = *self.refof.at(r as usize);
         if rb.ok && rb.my_v == self.ver(r) && (rb.pl & SYNTH_PL) == 0 {
-            if b.place_has_deref(rb.pl) && !self.arg_deref(b, rb.pl, self.copy_root(b.places.at(rb.pl as usize).base)) {
+            if b.place_has_deref(rb.pl) && !self.arg_deref(b, rb.pl, self.copy_root(b.place(rb.pl).base)) {
                 return false;
             }
-            *base = b.places.at(rb.pl as usize).base;
+            *base = b.place(rb.pl).base;
             *path = rb.pl;
             return true;
         }
@@ -2015,16 +2015,16 @@ extend Facts {
     // Place `pl` reaches through one leading deref of a reference parameter `root` (its base or a copy
     // of it) that no write or binding redirects.
     fn arg_deref(self: &Self, b: &ir::CoreBody, pl: u32, root: u32) bool {
-        let p = *b.places.at(pl as usize);
-        if p.proj_len == 0 || b.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF {
+        let p = b.place(pl);
+        if p.proj_len == 0 || b.proj(p.proj_start).kind != ir::PJ_DEREF {
             return false;
         }
         for i in 1..p.proj_len {
-            if b.projections.at((p.proj_start + i) as usize).kind == ir::PJ_DEREF {
+            if b.proj(p.proj_start + i).kind == ir::PJ_DEREF {
                 return false;
             }
         }
-        let ld = b.locals.at(root as usize);
+        let ld = b.local(root);
         let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
         if ld.storage != ir::LS_ARG || da.type_at(ld.ty).kind != TypeKind::TYPE_REFERENCE || self.ndef[root as usize] != 0 {
             return false;
@@ -2035,7 +2035,7 @@ extend Facts {
 
     /// A write into the subtree of place `pl` of base local `base`.
     pub(package) fn kill_path(self: &mut Self, b: &ir::CoreBody, base: u32, pl: u32) {
-        if b.places.at(pl as usize).proj_len == 0 || self.pkills.len() >= PKILL_MAX {
+        if b.place(pl).proj_len == 0 || self.pkills.len() >= PKILL_MAX {
             self.kill_root(base);
             return;
         }
@@ -2052,7 +2052,7 @@ extend Facts {
         }
         let lo = from.min(to);
         let hi = from.max(to);
-        let base = b.places.at(pl as usize).base;
+        let base = b.place(pl).base;
         for i in 0..self.pkills.len() {
             let k = self.pkills[i];
             if k.base == base && k.pg > lo && k.pg <= hi && places_overlap(b, k.pl, pl) {
@@ -2148,10 +2148,10 @@ extend Facts {
                 }
                 return l;
             }
-            let s = *b.statements.at(d as usize);
-            let rv = *b.rvalues.at(s.rvalue as usize);
+            let s = b.stmt(d);
+            let rv = b.rvalue(s.rvalue);
             if rv.kind == ir::RV_USE {
-                let op = *b.operands.at(rv.a as usize);
+                let op = b.operand(rv.a);
                 if op.kind == ir::OP_CONST {
                     return l;
                 }
@@ -2165,10 +2165,10 @@ extend Facts {
             if rv.kind != ir::RV_REF && rv.kind != ir::RV_ADDR {
                 return l;
             }
-            let p = *b.places.at(rv.a as usize);
+            let p = b.place(rv.a);
             let mut deref = false;
             for i in 0..p.proj_len {
-                if b.projections.at((p.proj_start + i) as usize).kind == ir::PJ_DEREF {
+                if b.proj(p.proj_start + i).kind == ir::PJ_DEREF {
                     if i != 0 {
                         return ir::IR_NONE;
                     }
@@ -2261,11 +2261,11 @@ extend Facts {
     }
 
     fn lsum_one(self: &mut Self, b: &ir::CoreBody, blk: usize) {
-        let bb = *b.blocks.at(blk);
+        let bb = b.block(blk as u32);
         let pkg = self.pkg;
         let da = unsafe &*(&*pkg).module_ast_const(b.module);
         for si in 0..bb.stmt_len {
-            let s = *b.statements.at((bb.stmt_start + si) as usize);
+            let s = b.stmt(bb.stmt_start + si);
             if s.kind == ir::ST_STORAGE_DEAD {
                 self.lop(0, s.a, 0);
                 continue;
@@ -2296,7 +2296,7 @@ extend Facts {
                 if !ok {
                     break;
                 }
-                let op = *b.operands.at(b.oper_pool[(t.args_start + k) as usize] as usize);
+                let op = b.operand(b.oper_arg((t.args_start + k) as usize));
                 if op.kind == ir::OP_CONST {
                     continue;
                 }
@@ -2308,7 +2308,7 @@ extend Facts {
                     if b.place_has_deref(op.data) {
                         ok = false;
                     } else {
-                        self.lop(2, b.places.at(op.data as usize).base, op.data);
+                        self.lop(2, b.place(op.data).base, op.data);
                     }
                 } else if y.kind == TypeKind::TYPE_REFERENCE {
                     if y.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 {
@@ -2319,7 +2319,7 @@ extend Facts {
                         if self.sbuf(b, op.data) {
                             self.lfl |= 2;
                         } else if !b.place_has_deref(op.data) {
-                            self.lop(2, b.places.at(op.data as usize).base, op.data);
+                            self.lop(2, b.place(op.data).base, op.data);
                         }
                         continue;
                     }
@@ -2346,7 +2346,7 @@ extend Facts {
                     if b.place_has_deref(op.data) {
                         ok = false;
                     } else {
-                        self.lop(2, b.places.at(op.data as usize).base, op.data);
+                        self.lop(2, b.place(op.data).base, op.data);
                     }
                 }
             }
@@ -2370,7 +2370,7 @@ extend Facts {
                 }
             }
         } else if e.kind == EF_DROP {
-            let p = *b.places.at(t.a as usize);
+            let p = b.place(t.a);
             let mut pb: u32 = 0;
             let mut pp: u32 = 0;
             let ok = !self.off_sig && !self.escall;
@@ -2400,7 +2400,7 @@ extend Facts {
         }
         if t.kind == ir::TM_CALL {
             for k in 0..t.dests_len {
-                self.lwrite(b, b.dest_pool[(t.dests_start + k) as usize]);
+                self.lwrite(b, b.dest_arg((t.dests_start + k) as usize));
             }
         }
     }
@@ -2421,7 +2421,7 @@ extend Facts {
     }
 
     fn lwrite(self: &mut Self, b: &ir::CoreBody, pl: u32) {
-        let p = *b.places.at(pl as usize);
+        let p = b.place(pl);
         if p.proj_len == 0 {
             self.lop(1, p.base, 0);
         } else if b.place_has_deref(pl) {
@@ -2449,7 +2449,7 @@ extend Facts {
         if l == ir::IR_NONE || self.def1[l as usize] == ir::IR_NONE {
             return false;
         }
-        *out = *b.rvalues.at(b.statements.at(self.def1[l as usize] as usize).rvalue as usize);
+        *out = b.rvalue(b.stmt(self.def1[l as usize]).rvalue);
         return true;
     }
 
@@ -2469,8 +2469,8 @@ extend Facts {
             if self.buf_place(b, pl) {
                 return true;
             }
-            let p = *b.places.at(pl as usize);
-            if p.proj_len == 0 || b.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF {
+            let p = b.place(pl);
+            if p.proj_len == 0 || b.proj(p.proj_start).kind != ir::PJ_DEREF {
                 return false;
             }
             if from_def1 {
@@ -2498,7 +2498,7 @@ extend Facts {
 
     // One loop-scan write into the subtree `pl` of base `base`.
     fn lpath(self: &mut Self, b: &ir::CoreBody, base: u32, pl: u32) {
-        if b.places.at(pl as usize).proj_len == 0 {
+        if b.place(pl).proj_len == 0 {
             self.lbump(base, true);
             return;
         }
@@ -2515,11 +2515,11 @@ extend Facts {
             if d == ir::IR_NONE {
                 return l;
             }
-            let rv = *b.rvalues.at(b.statements.at(d as usize).rvalue as usize);
+            let rv = b.rvalue(b.stmt(d).rvalue);
             if rv.kind != ir::RV_USE && !self.addr_cast(b, &rv) {
                 return l;
             }
-            let op = *b.operands.at(rv.a as usize);
+            let op = b.operand(rv.a);
             if op.kind == ir::OP_CONST || self.whole_local(b, op.data) == ir::IR_NONE {
                 return l;
             }
@@ -2535,7 +2535,7 @@ extend Facts {
             return false;
         }
         if !b.place_has_deref(rv.a) {
-            *base = b.places.at(rv.a as usize).base;
+            *base = b.place(rv.a).base;
             *path = rv.a;
             return true;
         }
@@ -2561,15 +2561,15 @@ extend Facts {
             }
             return false;
         }
-        let rv = *b.rvalues.at(b.statements.at(d as usize).rvalue as usize);
+        let rv = b.rvalue(b.stmt(d).rvalue);
         if rv.kind != ir::RV_REF || b.place_has_deref(rv.a) && !self.arg_deref(
             b,
             rv.a,
-            self.def_src(b, b.places.at(rv.a as usize).base),
+            self.def_src(b, b.place(rv.a).base),
         ) {
             return false;
         }
-        *base = b.places.at(rv.a as usize).base;
+        *base = b.place(rv.a).base;
         *path = rv.a;
         return true;
     }
@@ -2584,10 +2584,10 @@ extend Facts {
         let mut guard = 0;
         while guard < 3 {
             guard += 1;
-            let p = *b.places.at(pl as usize);
+            let p = b.place(pl);
             let mut deref = false;
             for i in 0..p.proj_len {
-                if b.projections.at((p.proj_start + i) as usize).kind == ir::PJ_DEREF {
+                if b.proj(p.proj_start + i).kind == ir::PJ_DEREF {
                     if i != 0 {
                         return false;
                     }
@@ -2632,7 +2632,7 @@ extend Facts {
     const fn scalar_dests(self: &Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
         let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
         for i in 0..t.dests_len {
-            let ty = b.places.at(b.dest_pool[(t.dests_start + i) as usize] as usize).ty;
+            let ty = b.place(b.dest_arg((t.dests_start + i) as usize)).ty;
             if ty != TYPE_NONE && da.type_at(ty).kind != TypeKind::TYPE_BUILTIN {
                 return false;
             }
@@ -2645,7 +2645,7 @@ extend Facts {
         if opid == ir::IR_NONE {
             return;
         }
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
             return;
         }
@@ -2674,7 +2674,7 @@ extend Facts {
         if opid == ir::IR_NONE {
             return false;
         }
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_CONST || self.whole_local(b, op.data) == ir::IR_NONE {
             return false;
         }
@@ -2685,9 +2685,9 @@ extend Facts {
     // Is `d = rv` (operand `src` first) an address derived from raw pointer local `src` into a pointer
     // local `d` that is not the result: a cast, `src + k` or `src - k`?
     const fn ptr_derive(self: &Self, b: &ir::CoreBody, da: &Ast, d: u32, src: u32, rv: &ir::Rvalue) bool {
-        return d != ir::IR_NONE && b.locals.at(d as usize).storage != ir::LS_RET && self.raw_ptr_op(b, src) && da.type_at(
-            rv.target,
-        ).kind == TypeKind::TYPE_POINTER && da.type_at(b.locals.at(d as usize).ty).kind == TypeKind::TYPE_POINTER;
+        return d != ir::IR_NONE && b.local(d).storage != ir::LS_RET && self.raw_ptr_op(b, src) && da.type_at(rv.target).kind == TypeKind::TYPE_POINTER && da.type_at(
+            b.local(d).ty,
+        ).kind == TypeKind::TYPE_POINTER;
     }
 
     // Is operand `opid` a mutable reference?
@@ -2695,7 +2695,7 @@ extend Facts {
         if opid == ir::IR_NONE {
             return false;
         }
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
             return false;
         }
@@ -2720,7 +2720,7 @@ extend Facts {
 
     /// `rv` casts a reference to a raw pointer: its target leaves the borrow discipline.
     pub(package) const fn is_ref_to_ptr_cast(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
-        let op = *b.operands.at(rv.a as usize);
+        let op = b.operand(rv.a);
         if op.kind == ir::OP_CONST {
             return false;
         }
@@ -2748,7 +2748,7 @@ extend Facts {
         let mut nk: usize = 0;
         let mut bufk = false; // an argument borrows a view buffer's element
         for i in 0..t.args_len {
-            let op = *b.operands.at(b.oper_pool[(t.args_start + i) as usize] as usize);
+            let op = b.operand(b.oper_arg((t.args_start + i) as usize));
             if op.kind == ir::OP_CONST {
                 continue;
             }
@@ -2765,7 +2765,7 @@ extend Facts {
                 if b.place_has_deref(op.data) {
                     return false;
                 }
-                victim = b.places.at(op.data as usize).base;
+                victim = b.place(op.data).base;
                 vpl = op.data;
             } else if y.kind == TypeKind::TYPE_REFERENCE {
                 if y.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 {
@@ -2778,7 +2778,7 @@ extend Facts {
                     if self.in_buffer(b, op.data) {
                         bufk = true;
                     } else if !b.place_has_deref(op.data) {
-                        victim = b.places.at(op.data as usize).base;
+                        victim = b.place(op.data).base;
                         vpl = op.data;
                     }
                 } else {
@@ -2807,7 +2807,7 @@ extend Facts {
                         // an elided autoref (the local IS the collection), a &mut parameter, or an
                         // expired binding: kill both ends of the value chain
                         if self.holds[l as usize] && y.kind == TypeKind::TYPE_REFERENCE && da.type_at(
-                            b.places.at(op.data as usize).ty,
+                            b.place(op.data).ty,
                         ).kind == TypeKind::TYPE_REFERENCE {
                             return false; // an unresolved borrow of some local's storage
                         }
@@ -2820,7 +2820,7 @@ extend Facts {
                 if b.place_has_deref(op.data) {
                     return false;
                 }
-                victim = b.places.at(op.data as usize).base;
+                victim = b.place(op.data).base;
                 vpl = op.data;
             }
             if victim != ir::IR_NONE {
@@ -2854,7 +2854,7 @@ extend Facts {
     // with a known target (see deref_write).
     fn borrow_path(self: &Self, b: &ir::CoreBody, pl: u32, base: &mut u32, path: &mut u32) bool {
         if !b.place_has_deref(pl) {
-            *base = b.places.at(pl as usize).base;
+            *base = b.place(pl).base;
             *path = pl;
             return true;
         }
@@ -2888,7 +2888,7 @@ extend Facts {
             return false;
         }
         let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
-        return da.type_at(b.locals.at(r as usize).ty).kind == TypeKind::TYPE_POINTER;
+        return da.type_at(b.local(r).ty).kind == TypeKind::TYPE_POINTER;
     }
 
     /// Apply terminator `t`'s effect and its destination writes to the versions. Returns true when a
@@ -2900,7 +2900,7 @@ extend Facts {
         if t.kind == ir::TM_CALL && t.intr == ir::CI_NONE && (pure || self.call_transparent(b, t)) {
             // the prelude length getter writes nothing; a transparent call killed its roots
             for i in 0..t.dests_len {
-                self.write_place(b, b.dest_pool[(t.dests_start + i) as usize]);
+                self.write_place(b, b.dest_arg((t.dests_start + i) as usize));
             }
             self.bind_view_len(b, t, &vk);
             return !pure;
@@ -2922,7 +2922,7 @@ extend Facts {
         }
         if t.kind == ir::TM_CALL {
             for i in 0..t.dests_len {
-                self.write_place(b, b.dest_pool[(t.dests_start + i) as usize]);
+                self.write_place(b, b.dest_arg((t.dests_start + i) as usize));
             }
             self.bind_view_len(b, t, &vk);
         }
@@ -2940,7 +2940,7 @@ extend Facts {
         if j >= t.args_len {
             return vkey_none();
         }
-        let k = self.vkey(b, b.oper_pool[(t.args_start + j) as usize]);
+        let k = self.vkey(b, b.oper_arg((t.args_start + j) as usize));
         return pick(k.is_local && k.off == 0, k, vkey_none());
     }
 
@@ -2951,7 +2951,7 @@ extend Facts {
         if !k.is_local || self.ver(k.l) != k.v {
             return;
         }
-        let dest = self.whole_local(b, b.dest_pool[t.dests_start as usize]);
+        let dest = self.whole_local(b, b.dest_arg(t.dests_start as usize));
         if dest != ir::IR_NONE {
             self.lenval.set(dest as usize, CopyBind { src: k.l, src_v: k.v, my_v: self.ver(dest), ok: true });
             self.views = true;
@@ -2986,8 +2986,8 @@ extend Facts {
         if self.escall || (pl & SYNTH_PL) != 0 || b.place_has_deref(pl) {
             return true;
         }
-        let base = b.places.at(pl as usize).base;
-        return self.escroot[base as usize] || self.bufexp[base as usize] || b.locals.at(base as usize).storage == ir::LS_STATIC_REF;
+        let base = b.place(pl).base;
+        return self.escroot[base as usize] || self.bufexp[base as usize] || b.local(base).storage == ir::LS_STATIC_REF;
     }
 
     /// Apply statement `s`'s generic effect: escape notes, the write, and copy, affine and reference
@@ -3001,7 +3001,7 @@ extend Facts {
         if s.kind != ir::ST_ASSIGN {
             return;
         }
-        let rv = *b.rvalues.at(s.rvalue as usize);
+        let rv = b.rvalue(s.rvalue);
         let dest = self.whole_local(b, s.place);
         let e = stmt_effect(b, s);
         if e.kind == EF_ASM || e.kind == EF_PTR {
@@ -3042,9 +3042,9 @@ extend Facts {
                 return;
             }
             if rv.kind == ir::RV_USE {
-                let op = *b.operands.at(rv.a as usize);
-                if op.kind == ir::OP_CONST && b.constants.at(op.data as usize).kind == ir::CK_INT {
-                    let c = b.constants.at(op.data as usize).val;
+                let op = b.operand(rv.a);
+                if op.kind == ir::OP_CONST && b.constant(op.data).kind == ir::CK_INT {
+                    let c = b.constant(op.data).val;
                     self.write_place(b, s.place);
                     if c > 0 - 1099511627776 && c < 1099511627776 {
                         self.constof.set(
@@ -3054,7 +3054,7 @@ extend Facts {
                     }
                     return;
                 }
-                if op.kind == ir::OP_COPY && b.places.at(op.data as usize).proj_len != 0 && self.int_place(b, op.data) {
+                if op.kind == ir::OP_COPY && b.place(op.data).proj_len != 0 && self.int_place(b, op.data) {
                     self.read_copy(b, op.data, dest, s.place);
                     return;
                 }
@@ -3096,7 +3096,7 @@ extend Facts {
                 // a check returns its index (a range check: its end) unchanged: a copy of an index of
                 // its own type (a signed one converts)
                 let at = pick(rv.c == ir::IN_RANGE_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS_PROVEN, 1u32, 0u32);
-                let op = *b.operands.at(b.oper_pool[(rv.a + at) as usize] as usize);
+                let op = b.operand(b.oper_arg((rv.a + at) as usize));
                 let srcl = if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && op.ty == rv.target {
                     self.whole_local(b, op.data)
                 } else {
@@ -3110,8 +3110,8 @@ extend Facts {
                 self.write_place(b, s.place);
                 if srcl != ir::IR_NONE {
                     self.copyof.set(dest as usize, CopyBind { src: srcl, src_v: sv, my_v: self.ver(dest), ok: true });
-                } else if op.kind == ir::OP_CONST && b.constants.at(op.data as usize).kind == ir::CK_INT {
-                    let c = b.constants.at(op.data as usize).val;
+                } else if op.kind == ir::OP_CONST && b.constant(op.data).kind == ir::CK_INT {
+                    let c = b.constant(op.data).val;
                     if c >= 0 && c < 1099511627776 {
                         self.constof.set(
                             dest as usize,
@@ -3162,7 +3162,7 @@ extend Facts {
         if dest != ir::IR_NONE && (self.addr_cast(b, &rv) || self.widen_cast(b, &rv)) {
             // the cast keeps the address (a deref through the pointer reaches the same place) or the
             // value (an unsigned value into an unsigned type at least as wide)
-            let src = self.whole_local(b, b.operands.at(rv.a as usize).data);
+            let src = self.whole_local(b, b.operand(rv.a).data);
             self.copyof.set(dest as usize, CopyBind { src: src, src_v: self.ver(src), my_v: self.ver(dest), ok: true });
         }
     }
@@ -3196,7 +3196,7 @@ extend Facts {
         if rv.kind != ir::RV_CAST || rv.b != ir::CAST_NUMERIC as u32 {
             return false;
         }
-        let op = *b.operands.at(rv.a as usize);
+        let op = b.operand(rv.a);
         if op.kind == ir::OP_CONST || self.whole_local(b, op.data) == ir::IR_NONE || op.ty == TYPE_NONE || rv.target == TYPE_NONE {
             return false;
         }
@@ -3217,7 +3217,7 @@ extend Facts {
         if rv.kind != ir::RV_CAST || rv.b != ir::CAST_NUMERIC as u32 {
             return false;
         }
-        let op = *b.operands.at(rv.a as usize);
+        let op = b.operand(rv.a);
         if op.kind == ir::OP_CONST || self.whole_local(b, op.data) == ir::IR_NONE {
             return false;
         }
@@ -3236,7 +3236,7 @@ extend Facts {
     /// The fact of operand `opid` at the evaluation point (unknown at the operand's width, or a
     /// zero-width unknown for a non-integer operand). `w`/`sg` receive the operand's kind.
     pub(package) fn ival(self: &Self, b: &ir::CoreBody, opid: u32, w: &mut u32, sg: &mut bool) IFact {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
         if !self.int_kind(da, op.ty, w, sg) {
             *w = 0;
@@ -3246,7 +3246,7 @@ extend Facts {
             return itop(*w, *sg);
         }
         if op.kind == ir::OP_CONST {
-            let c = *b.constants.at(op.data as usize);
+            let c = b.constant(op.data);
             if c.kind != ir::CK_INT {
                 return itop(*w, *sg);
             }
@@ -3315,7 +3315,7 @@ extend Facts {
     }
 
     const fn op_local(self: &Self, b: &ir::CoreBody, opid: u32) u32 {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
             return ir::IR_NONE;
         }
@@ -3373,14 +3373,16 @@ extend Facts {
             return true;
         }
         for ci in 0..self.gcand.len() {
-            let rv = *b.rvalues.at(b.statements.at(self.gcand[ci] as usize).rvalue as usize);
+            let rv = b.rvalue(b.stmt(self.gcand[ci]).rvalue);
             if rv.kind == ir::RV_INTRINSIC {
                 // A fixed array's length, or a constant one (a vector's lane count).
-                let lop = b.oper_pool[(rv.a + if rv.c == ir::IN_BOUNDS_GROUP || rv.c == ir::IN_BOUNDS_GROUP_PROVEN {
-                    1
-                } else {
-                    rv.b - 1
-                }) as usize];
+                let lop = b.oper_arg(
+                    (rv.a + if rv.c == ir::IN_BOUNDS_GROUP || rv.c == ir::IN_BOUNDS_GROUP_PROVEN {
+                        1
+                    } else {
+                        rv.b - 1
+                    }) as usize,
+                );
                 if self.fixed_len(b, lop) || self.const_ge2(b, lop) {
                     return true;
                 }
@@ -3397,8 +3399,8 @@ extend Facts {
     /// The scratch at statement `sid` of block `blk` (just solved mid-walk): the block's entry
     /// state, then the transfers of the statements before `sid`.
     pub(package) fn ireplay(self: &mut Self, b: &ir::CoreBody, blk: u32, sid: u32) {
-        self.iload(b.locals.len(), blk);
-        for k in b.blocks.at(blk as usize).stmt_start..sid {
+        self.iload(b.locals_len(), blk);
+        for k in b.block(blk).stmt_start..sid {
             self.istep(b, k as usize);
         }
     }
@@ -3406,7 +3408,7 @@ extend Facts {
     /// Enter block `blk` in the walk: its solved entry state, or nothing when unsolved.
     pub(package) fn ienter(self: &mut Self, b: &ir::CoreBody, blk: u32) {
         if self.ion {
-            self.iload(b.locals.len(), blk);
+            self.iload(b.locals_len(), blk);
         }
     }
 
@@ -3415,7 +3417,7 @@ extend Facts {
         if !self.ion || !self.srel[sid] {
             return;
         }
-        let s = b.statements.at(sid);
+        let s = b.stmt(sid as u32);
         if s.kind == ir::ST_STORAGE_DEAD {
             self.itop_local(s.a);
             self.iwrote(s.a);
@@ -3424,14 +3426,14 @@ extend Facts {
         if s.kind != ir::ST_ASSIGN {
             return;
         }
-        let rv = *b.rvalues.at(s.rvalue as usize);
-        let e = stmt_effect(b, s);
+        let rv = b.rvalue(s.rvalue);
+        let e = stmt_effect(b, &s);
         if e.kind == EF_ASM || e.kind == EF_PTR {
             self.itop_exposed();
             self.ikill_roots(&e);
             return;
         }
-        let p = *b.places.at(s.place as usize);
+        let p = b.place(s.place);
         if p.proj_len != 0 {
             if b.place_has_deref(s.place) {
                 self.itop_exposed();
@@ -3476,16 +3478,16 @@ extend Facts {
     // results, comparisons, assembly, and deref writes when an exposed local is tracked. False when
     // nothing is tracked.
     fn islice(self: &mut Self, b: &ir::CoreBody) bool {
-        let nl = b.locals.len();
+        let nl = b.locals_len();
         let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
         self.cmpt.clear();
         self.cmpt.resize_default(nl);
         self.irel.clear();
         self.irel.resize_default(nl);
-        for i in 0..b.statements.len() {
-            let st = *b.statements.at(i);
-            if st.kind == ir::ST_ASSIGN && b.rvalues.at(st.rvalue as usize).kind == ir::RV_BINARY {
-                let op = norm_op(b.rvalues.at(st.rvalue as usize).c);
+        for i in 0..b.stmts_len() {
+            let st = b.stmt(i as u32);
+            if st.kind == ir::ST_ASSIGN && b.rvalue(st.rvalue).kind == ir::RV_BINARY {
+                let op = norm_op(b.rvalue(st.rvalue).c);
                 let d = self.whole_local(b, st.place);
                 if op >= tt::TokenType::EqualEqual as u8 && op <= tt::TokenType::GreaterThanEqual as u8 && d != ir::IR_NONE {
                     self.cmpt.set(d as usize, true);
@@ -3497,7 +3499,7 @@ extend Facts {
         for i in 0..nl {
             let mut w: u32 = 0;
             let mut sg = false;
-            let ld = b.locals.at(i);
+            let ld = b.local(i as u32);
             if ld.storage != ir::LS_STATIC_REF {
                 let _ = self.int_kind(da, ld.ty, &mut w, &mut sg);
             }
@@ -3505,15 +3507,15 @@ extend Facts {
             self.isg.push(sg);
         }
         // seeds: the checks' operands and results
-        for i in 0..b.statements.len() {
-            let st = *b.statements.at(i);
+        for i in 0..b.stmts_len() {
+            let st = b.stmt(i as u32);
             if st.kind != ir::ST_ASSIGN {
                 continue;
             }
-            let rv = *b.rvalues.at(st.rvalue as usize);
+            let rv = b.rvalue(st.rvalue);
             if rv.kind == ir::RV_INTRINSIC && ir::is_check(rv.c) {
                 for k in 0..rv.b {
-                    let _ = self.irel_op(b, b.oper_pool[(rv.a + k) as usize]);
+                    let _ = self.irel_op(b, b.oper_arg((rv.a + k) as usize));
                 }
                 let d = self.whole_local(b, st.place);
                 if d != ir::IR_NONE && self.iw[d as usize] != 0 {
@@ -3547,10 +3549,10 @@ extend Facts {
         while changed && rounds < 4 {
             changed = false;
             rounds += 1;
-            let mut i = b.statements.len();
+            let mut i = b.stmts_len();
             while i > 0 {
                 i -= 1;
-                let st = *b.statements.at(i);
+                let st = b.stmt(i as u32);
                 if st.kind != ir::ST_ASSIGN {
                     continue;
                 }
@@ -3558,7 +3560,7 @@ extend Facts {
                 if d == ir::IR_NONE {
                     continue;
                 }
-                let rv = *b.rvalues.at(st.rvalue as usize);
+                let rv = b.rvalue(st.rvalue);
                 if self.cmpt[d as usize] && rv.kind == ir::RV_BINARY {
                     // a comparison bounds a tracked side by the other
                     let la = self.op_local(b, rv.a);
@@ -3579,7 +3581,7 @@ extend Facts {
                     changed = self.irel_op(b, rv.b) || changed;
                 } else if rv.kind == ir::RV_INTRINSIC && (ir::is_check(rv.c) || rv.c == ir::IN_CHUNK) {
                     for k in 0..rv.b {
-                        changed = self.irel_op(b, b.oper_pool[(rv.a + k) as usize]) || changed;
+                        changed = self.irel_op(b, b.oper_arg((rv.a + k) as usize)) || changed;
                     }
                 }
             }
@@ -3599,15 +3601,15 @@ extend Facts {
         }
         // relevant statements
         self.srel.clear();
-        self.srel.resize_default(b.statements.len());
-        for i in 0..b.statements.len() {
-            let st = *b.statements.at(i);
+        self.srel.resize_default(b.stmts_len());
+        for i in 0..b.stmts_len() {
+            let st = b.stmt(i as u32);
             let mut r = false;
             if st.kind == ir::ST_STORAGE_DEAD {
                 r = self.iw[st.a as usize] != 0 || self.cmpt[st.a as usize];
             } else if st.kind == ir::ST_ASSIGN {
-                let rv = *b.rvalues.at(st.rvalue as usize);
-                let p = *b.places.at(st.place as usize);
+                let rv = b.rvalue(st.rvalue);
+                let p = b.place(st.place);
                 if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_ASM {
                     r = true;
                 } else if p.proj_len == 0 {
@@ -3621,12 +3623,12 @@ extend Facts {
         // terminator kills
         self.tk_start.clear();
         self.tkill.clear();
-        for blk in 0..b.blocks.len() {
+        for blk in 0..b.blocks_len() {
             self.tk_start.push(self.tkill.len() as u32);
             if self.seen[blk] == 0 {
                 continue;
             }
-            let t = b.blocks.at(blk).term;
+            let t = b.block(blk as u32).term;
             if t.kind != ir::TM_CALL && t.kind != ir::TM_DROP {
                 continue;
             }
@@ -3640,10 +3642,10 @@ extend Facts {
             if t.kind == ir::TM_CALL && t.intr == ir::CI_NONE {
                 // a tracked local handed by mutable reference
                 for k in 0..t.args_len {
-                    let opid = b.oper_pool[(t.args_start + k) as usize];
+                    let opid = b.oper_arg((t.args_start + k) as usize);
                     let l = self.op_local(b, opid);
                     if l != ir::IR_NONE && self.iw[l as usize] != 0 {
-                        let y = da.type_at(b.operands.at(opid as usize).ty);
+                        let y = da.type_at(b.operand(opid).ty);
                         if y.kind == TypeKind::TYPE_REFERENCE && y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
                             self.tkill.push(l);
                         }
@@ -3652,7 +3654,7 @@ extend Facts {
             }
             if t.kind == ir::TM_CALL {
                 for k in 0..t.dests_len {
-                    let p = *b.places.at(b.dest_pool[(t.dests_start + k) as usize] as usize);
+                    let p = b.place(b.dest_arg((t.dests_start + k) as usize));
                     if p.proj_len == 0 && self.iw[p.base as usize] != 0 {
                         self.tkill.push(p.base);
                     }
@@ -3665,11 +3667,11 @@ extend Facts {
 
     // Is operand `opid` an integer constant of 2 or more?
     pub(package) const fn const_ge2(self: &Self, b: &ir::CoreBody, opid: u32) bool {
-        let op = *b.operands.at(opid as usize);
+        let op = b.operand(opid);
         if op.kind != ir::OP_CONST {
             return false;
         }
-        let c = *b.constants.at(op.data as usize);
+        let c = b.constant(op.data);
         if c.kind != ir::CK_INT {
             return false;
         }
@@ -3685,7 +3687,7 @@ extend Facts {
         if l0 == ir::IR_NONE || !self.def1_rv(b, l0, &mut rv) || rv.kind != ir::RV_LEN {
             return false;
         }
-        let ty = b.places.at(rv.a as usize).ty;
+        let ty = b.place(rv.a).ty;
         if ty == TYPE_NONE {
             return false;
         }
@@ -3730,7 +3732,7 @@ extend Facts {
                 return f;
             }
             // a literal keeps its own type (`k = 15` into an `i64`): its value is what lands
-            if aw != 0 && b.operands.at(rv.a as usize).kind == ir::OP_CONST && iexact(&f) {
+            if aw != 0 && b.operand(rv.a).kind == ir::OP_CONST && iexact(&f) {
                 return icast(&f, aw, w, sg);
             }
             return top;
@@ -3748,7 +3750,7 @@ extend Facts {
         if rv.kind == ir::RV_LEN {
             // a raw array's fixed extent
             let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
-            let ty = b.places.at(rv.a as usize).ty;
+            let ty = b.place(rv.a).ty;
             if ty != TYPE_NONE {
                 let y = *da.type_at(ty);
                 if y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() && y.as_data.arr.len >= 0 {
@@ -3769,11 +3771,11 @@ extend Facts {
         }
         if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_BOUNDS || rv.c == ir::IN_BOUNDS_PROVEN || rv.c == ir::IN_BOUNDS_GROUP || rv.c == ir::IN_BOUNDS_GROUP_PROVEN) {
             // the checked index: below the length (minus the group's width) once the check passed
-            let iop = b.oper_pool[rv.a as usize];
+            let iop = b.oper_arg(rv.a as usize);
             let mut f = self.ival(b, iop, &mut aw, &mut asg);
             let mut lw: u32 = 0;
             let mut lsg = false;
-            let lf = self.ival(b, b.oper_pool[(rv.a + 1) as usize], &mut lw, &mut lsg);
+            let lf = self.ival(b, b.oper_arg((rv.a + 1) as usize), &mut lw, &mut lsg);
             if aw != w || asg || lw == 0 {
                 return top;
             }
@@ -3782,7 +3784,7 @@ extend Facts {
             if rv.c == ir::IN_BOUNDS_GROUP || rv.c == ir::IN_BOUNDS_GROUP_PROVEN {
                 let mut gw: u32 = 0;
                 let mut gsg = false;
-                let gf = self.ival(b, b.oper_pool[(rv.a + 2) as usize], &mut gw, &mut gsg);
+                let gf = self.ival(b, b.oper_arg((rv.a + 2) as usize), &mut gw, &mut gsg);
                 cap = zadd(cap, zneg(flo(&gf)), &mut ok);
             }
             cap = zadd(cap, zk(1, true), &mut ok);
@@ -3800,10 +3802,10 @@ extend Facts {
         }
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_CHUNK {
             // i < lim <= end
-            let f = self.ival(b, b.oper_pool[rv.a as usize], &mut aw, &mut asg);
+            let f = self.ival(b, b.oper_arg(rv.a as usize), &mut aw, &mut asg);
             let mut ew: u32 = 0;
             let mut esg = false;
-            let ef = self.ival(b, b.oper_pool[(rv.a + 1) as usize], &mut ew, &mut esg);
+            let ef = self.ival(b, b.oper_arg((rv.a + 1) as usize), &mut ew, &mut esg);
             if aw != w || ew != w {
                 return top;
             }
@@ -3823,7 +3825,7 @@ extend Facts {
     /// Solve the integer facts of body `b` (after `begin`): block-entry states to a fixed point with
     /// widening at loop headers, then one narrowing pass.
     pub(package) fn solve(self: &mut Self, b: &ir::CoreBody) {
-        let nb = b.blocks.len();
+        let nb = b.blocks_len();
         let sl = self.rpo.len() != 0 && self.islice(b);
         if !sl {
             return; // nothing tracked: every fact is unknown, no solver state
@@ -3900,8 +3902,8 @@ extend Facts {
     // Evaluate block `blk` from its entry state and join its exits into its successors (`narrow`:
     // into the narrowing accumulators, without widening).
     fn visit(self: &mut Self, b: &ir::CoreBody, blk: u32, narrow: bool) {
-        self.iload(b.locals.len(), blk);
-        let bb = *b.blocks.at(blk as usize);
+        self.iload(b.locals_len(), blk);
+        let bb = b.block(blk);
         for si in 0..bb.stmt_len {
             self.istep(b, (bb.stmt_start + si) as usize);
         }
@@ -3936,7 +3938,7 @@ extend Facts {
                 }
             }
             if t.kind == ir::TM_SWITCH {
-                tval = b.switch_pool[t.sw_start as usize] >> 32;
+                tval = b.switch_pair(t.sw_start as usize) >> 32;
             }
         }
         for i in 0..self.succ_count(b, blk as usize) {
@@ -4195,12 +4197,12 @@ extend Facts {
 /// root (the bases are that root, or copies of a reference parameter). Two field paths that
 /// diverge at different fields of a struct, or two different constant indexes, are disjoint.
 pub(package) const fn places_overlap(b: &ir::CoreBody, p1: u32, p2: u32) bool {
-    let a = *b.places.at(p1 as usize);
-    let c = *b.places.at(p2 as usize);
+    let a = b.place(p1);
+    let c = b.place(p2);
     let n = a.proj_len.min(c.proj_len);
     for i in 0..n {
-        let x = *b.projections.at((a.proj_start + i) as usize);
-        let y = *b.projections.at((c.proj_start + i) as usize);
+        let x = b.proj(a.proj_start + i);
+        let y = b.proj(c.proj_start + i);
         if x.kind != y.kind {
             return true;
         }
@@ -4219,17 +4221,17 @@ pub(package) const fn places_overlap(b: &ir::CoreBody, p1: u32, p2: u32) bool {
 
 // The base local of place `pl`.
 const fn rp_base(b: &ir::CoreBody, pl: u32) u32 {
-    return b.places.at(pl as usize).base;
+    return b.place(pl).base;
 }
 
 // Does operand `opid` read a field in place (a length, as `s.len`)?
 const fn field_read(b: &ir::CoreBody, opid: u32) bool {
-    let op = *b.operands.at(opid as usize);
+    let op = b.operand(opid);
     if op.kind == ir::OP_CONST {
         return false;
     }
-    let p = *b.places.at(op.data as usize);
-    return p.proj_len != 0 && b.projections.at((p.proj_start + p.proj_len - 1) as usize).kind == ir::PJ_FIELD;
+    let p = b.place(op.data);
+    return p.proj_len != 0 && b.proj(p.proj_start + p.proj_len - 1).kind == ir::PJ_FIELD;
 }
 
 // A compound-assignment operator as its plain operator.

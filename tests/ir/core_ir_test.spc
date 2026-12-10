@@ -442,23 +442,29 @@ fn intrinsic_calls_are_tagged_and_verified() {
     let tp = unsafe (&*p.module_ast_const(u)).type_bound();
     assert_eq(irv::verify(&lw.body, tp, &p), "");
     let mut bi: usize = 0;
-    while lw.body.blocks.at(bi).term.intr != ir::CI_MEMCPY {
+    while lw.body.block(bi as u32).term.intr != ir::CI_MEMCPY {
         bi += 1;
     }
     // Another arity.
-    lw.body.blocks[bi].term.args_len = 2;
+    let mut tm = lw.body.block(bi as u32).term;
+    tm.args_len = 2;
+    lw.body.set_term(bi as u32, tm);
     assert_eq(irv::verify(&lw.body, tp, &p), "intrinsic-arity");
-    lw.body.blocks[bi].term.args_len = 3;
+    tm.args_len = 3;
     // An unresolved call.
-    let callee = lw.body.blocks.at(bi).term.callee;
-    lw.body.blocks[bi].term.callee = DefId { module: 0, node: NODE_NONE };
-    lw.body.blocks[bi].term.a = lw.body.oper_pool[lw.body.blocks.at(bi).term.args_start as usize];
+    let callee = tm.callee;
+    tm.callee = DefId { module: 0, node: NODE_NONE };
+    tm.a = lw.body.oper_arg(tm.args_start as usize);
+    lw.body.set_term(bi as u32, tm);
     assert_eq(irv::verify(&lw.body, tp, &p), "intrinsic-unresolved");
-    lw.body.blocks[bi].term.callee = callee;
-    lw.body.blocks[bi].term.a = ir::IR_NONE;
+    tm.callee = callee;
+    tm.a = ir::IR_NONE;
+    lw.body.set_term(bi as u32, tm);
     // A tag on another terminator kind.
-    let last = lw.body.blocks.len() - 1;
-    lw.body.blocks[last].term.intr = ir::CI_FENCE;
+    let last = lw.body.blocks_len() - 1;
+    let mut lt = lw.body.block(last as u32).term;
+    lt.intr = ir::CI_FENCE;
+    lw.body.set_term(last as u32, lt);
     assert_eq(irv::verify(&lw.body, tp, &p), "intrinsic-not-call");
 }
 
@@ -468,17 +474,19 @@ fn minimal_body(ut: TypeId) ir::CoreBody {
     let sp = tok::Span { start: 0, end: 0 };
     let none = DefId { module: 0, node: NODE_NONE };
     let mut b = ir::CoreBody::new(DefId { module: 0, node: 0 }, 0);
-    let _ = b.add_local(ir::LocalDecl::anon(ut, ir::LS_RET, sp));
+    let mut bt = b.unseal();
+    let _ = bt.add_local(ir::LocalDecl::anon(ut, ir::LS_RET, sp));
     b.returns = 1;
-    b.places.push(ir::Place { base: 0, proj_start: 0, proj_len: 0, ty: ut });
-    b.constants.push(ir::Constant { kind: ir::CK_INT, ty: ut, val: 0, raw: sp, item: none });
-    b.operands.push(ir::Operand { kind: ir::OP_CONST, data: 0, ty: ut });
-    b.rvalues.push(ir::Rvalue { kind: ir::RV_USE, a: 0, b: 0, c: 0, target: ut, item: none });
-    b.statements.push(ir::Statement { kind: ir::ST_ASSIGN, place: 0, rvalue: 0, a: 0, span: sp });
-    let blk = b.add_block();
-    b.blocks[blk as usize].stmt_len = 1;
-    b.blocks[blk as usize].term.kind = ir::TM_RETURN;
-    b.blocks[blk as usize].sealed = true;
+    bt.places.push(ir::Place { base: 0, proj_start: 0, proj_len: 0, ty: ut });
+    bt.constants.push(ir::Constant { kind: ir::CK_INT, ty: ut, val: 0, raw: sp, item: none });
+    bt.operands.push(ir::Operand { kind: ir::OP_CONST, data: 0, ty: ut });
+    bt.rvalues.push(ir::Rvalue { kind: ir::RV_USE, a: 0, b: 0, c: 0, target: ut, item: none });
+    bt.statements.push(ir::Statement { kind: ir::ST_ASSIGN, place: 0, rvalue: 0, a: 0, span: sp });
+    let blk = bt.add_block();
+    bt.blocks[blk as usize].stmt_len = 1;
+    bt.blocks[blk as usize].term.kind = ir::TM_RETURN;
+    bt.blocks[blk as usize].sealed = true;
+    b.seal(bt);
     return b;
 }
 
@@ -501,115 +509,137 @@ fn verifier_rejects_structural_violations() {
     assert_eq(irv::verify(&b, tp, null), "entry-out-of-range");
     b.entry = 0;
 
-    b.locals[0].ty = tp as TypeId;
+    // Semantic violations checked on sealed CoreBody by `irv::verify`.
+    let mut bt = b.unseal();
+    bt.locals[0].ty = tp as TypeId;
+    b.seal(bt);
     assert_eq(irv::verify(&b, tp, null), "local-type-out-of-range");
-    b.locals[0].ty = ut;
+    bt = b.unseal();
+    bt.locals[0].ty = ut;
 
-    b.places[0].base = 9;
-    assert_eq(irv::verify(&b, tp, null), "place-base-out-of-range");
-    b.places[0].base = 0;
+    // Structural index violations checked on unsealed CoreTables by `irv::verify_tables` (and enforced by `CoreArena::seal`).
+    bt.places[0].base = 9;
+    assert_eq(irv::verify_tables(&bt), "place-base-out-of-range");
+    bt.places[0].base = 0;
 
-    b.places[0].proj_len = 1;
-    assert_eq(irv::verify(&b, tp, null), "place-proj-out-of-range");
-    b.places[0].proj_len = 0;
+    bt.places[0].proj_len = 1;
+    assert_eq(irv::verify_tables(&bt), "place-proj-out-of-range");
+    bt.places[0].proj_len = 0;
 
-    b.projections.push(ir::Projection { kind: ir::PJ_INDEX_OP, data: 9, ty: ut });
-    assert_eq(irv::verify(&b, tp, null), "proj-index-operand");
-    b.projections[0].data = 0;
-    b.projections[0].ty = tp as TypeId;
+    bt.projections.push(ir::Projection { kind: ir::PJ_INDEX_OP, data: 9, ty: ut });
+    assert_eq(irv::verify_tables(&bt), "proj-index-operand");
+    bt.projections[0].data = 0;
+    bt.projections[0].ty = tp as TypeId;
+    b.seal(bt);
     assert_eq(irv::verify(&b, tp, null), "proj-type-out-of-range");
-    b.projections.clear();
+    bt = b.unseal();
+    bt.projections.clear();
 
-    b.operands[0].kind = ir::OP_COPY;
-    b.operands[0].data = 9;
-    assert_eq(irv::verify(&b, tp, null), "operand-place-out-of-range");
-    b.operands[0].kind = ir::OP_CONST;
-    assert_eq(irv::verify(&b, tp, null), "operand-const-out-of-range");
-    b.operands[0].data = 0;
+    bt.operands[0].kind = ir::OP_COPY;
+    bt.operands[0].data = 9;
+    assert_eq(irv::verify_tables(&bt), "operand-place-out-of-range");
+    bt.operands[0].kind = ir::OP_CONST;
+    assert_eq(irv::verify_tables(&bt), "operand-const-out-of-range");
+    bt.operands[0].data = 0;
 
-    b.rvalues[0].a = 9;
-    assert_eq(irv::verify(&b, tp, null), "rvalue-operand-out-of-range");
-    b.rvalues[0].a = 0;
-    b.rvalues[0].kind = ir::RV_CAST;
-    b.rvalues[0].b = ir::CAST_UNCHECKED + 1;
+    bt.rvalues[0].a = 9;
+    assert_eq(irv::verify_tables(&bt), "rvalue-operand-out-of-range");
+    bt.rvalues[0].a = 0;
+    bt.rvalues[0].kind = ir::RV_CAST;
+    bt.rvalues[0].b = ir::CAST_UNCHECKED + 1;
+    b.seal(bt);
     assert_eq(irv::verify(&b, tp, null), "cast-kind");
-    b.rvalues[0].b = 0;
-    b.rvalues[0].kind = ir::RV_REF;
-    b.rvalues[0].a = 9;
-    assert_eq(irv::verify(&b, tp, null), "rvalue-place-out-of-range");
-    b.rvalues[0].a = 0;
-    b.rvalues[0].kind = 250;
+    bt = b.unseal();
+    bt.rvalues[0].b = 0;
+    bt.rvalues[0].kind = ir::RV_REF;
+    bt.rvalues[0].a = 9;
+    assert_eq(irv::verify_tables(&bt), "rvalue-place-out-of-range");
+    bt.rvalues[0].a = 0;
+    bt.rvalues[0].kind = 250;
+    b.seal(bt);
     assert_eq(irv::verify(&b, tp, null), "rvalue-kind");
-    b.rvalues[0].kind = ir::RV_USE;
-    b.rvalues[0].target = tp as TypeId;
+    bt = b.unseal();
+    bt.rvalues[0].kind = ir::RV_USE;
+    bt.rvalues[0].target = tp as TypeId;
+    b.seal(bt);
     assert_eq(irv::verify(&b, tp, null), "rvalue-type-out-of-range");
-    b.rvalues[0].target = ut;
+    bt = b.unseal();
+    bt.rvalues[0].target = ut;
 
-    b.statements[0].place = 9;
-    assert_eq(irv::verify(&b, tp, null), "stmt-place-out-of-range");
-    b.statements[0].place = 0;
-    b.statements[0].rvalue = 9;
-    assert_eq(irv::verify(&b, tp, null), "stmt-rvalue-out-of-range");
-    b.statements[0].rvalue = 0;
-    b.statements.push(ir::Statement { kind: ir::ST_STORAGE_LIVE, place: 0, rvalue: 0, a: 9, span: sp });
-    assert_eq(irv::verify(&b, tp, null), "storage-local-out-of-range");
-    let _ = b.statements.pop();
+    bt.statements[0].place = 9;
+    assert_eq(irv::verify_tables(&bt), "stmt-place-out-of-range");
+    bt.statements[0].place = 0;
+    bt.statements[0].rvalue = 9;
+    assert_eq(irv::verify_tables(&bt), "stmt-rvalue-out-of-range");
+    bt.statements[0].rvalue = 0;
+    bt.statements.push(ir::Statement { kind: ir::ST_STORAGE_LIVE, place: 0, rvalue: 0, a: 9, span: sp });
+    assert_eq(irv::verify_tables(&bt), "storage-local-out-of-range");
+    let _ = bt.statements.pop();
 
-    b.blocks[0].sealed = false;
+    bt.blocks[0].sealed = false;
+    b.seal(bt);
     assert_eq(irv::verify(&b, tp, null), "unsealed-block");
-    b.blocks[0].sealed = true;
+    bt = b.unseal();
+    bt.blocks[0].sealed = true;
 
-    b.blocks[0].stmt_len = 9;
-    assert_eq(irv::verify(&b, tp, null), "block-stmts-out-of-range");
-    b.blocks[0].stmt_len = 1;
+    bt.blocks[0].stmt_len = 9;
+    assert_eq(irv::verify_tables(&bt), "block-stmts-out-of-range");
+    bt.blocks[0].stmt_len = 1;
 
-    b.blocks[0].term.kind = ir::TM_GOTO;
-    b.blocks[0].term.t0 = 9;
-    assert_eq(irv::verify(&b, tp, null), "successor-out-of-range");
+    bt.blocks[0].term.kind = ir::TM_GOTO;
+    bt.blocks[0].term.t0 = 9;
+    assert_eq(irv::verify_tables(&bt), "successor-out-of-range");
 
-    b.blocks[0].term.kind = ir::TM_SWITCH;
-    b.blocks[0].term.a = 9;
-    b.blocks[0].term.t0 = 0;
-    assert_eq(irv::verify(&b, tp, null), "switch-operand");
-    b.blocks[0].term.a = 0;
-    b.blocks[0].term.t0 = 9;
-    assert_eq(irv::verify(&b, tp, null), "switch-otherwise");
-    b.blocks[0].term.t0 = 0;
-    b.switch_pool.push(9u64);
-    b.blocks[0].term.sw_start = 0;
-    b.blocks[0].term.sw_len = 1;
-    assert_eq(irv::verify(&b, tp, null), "switch-target");
-    b.blocks[0].term.sw_len = 0;
-    b.switch_pool.clear();
+    bt.blocks[0].term.kind = ir::TM_SWITCH;
+    bt.blocks[0].term.a = 9;
+    bt.blocks[0].term.t0 = 0;
+    assert_eq(irv::verify_tables(&bt), "switch-operand");
+    bt.blocks[0].term.a = 0;
+    bt.blocks[0].term.t0 = 9;
+    assert_eq(irv::verify_tables(&bt), "switch-otherwise");
+    bt.blocks[0].term.t0 = 0;
+    bt.switch_pool.push(9u64);
+    bt.blocks[0].term.sw_start = 0;
+    bt.blocks[0].term.sw_len = 1;
+    assert_eq(irv::verify_tables(&bt), "switch-target");
+    bt.blocks[0].term.sw_len = 0;
+    bt.switch_pool.clear();
 
-    b.blocks[0].term.kind = ir::TM_CALL;
-    b.blocks[0].term.t0 = 9;
-    b.blocks[0].term.callee = none;
-    b.blocks[0].term.a = ir::IR_NONE;
-    assert_eq(irv::verify(&b, tp, null), "call-successor");
-    b.blocks[0].term.t0 = 0;
+    bt.blocks[0].term.kind = ir::TM_CALL;
+    bt.blocks[0].term.t0 = 9;
+    bt.blocks[0].term.callee = none;
+    bt.blocks[0].term.a = ir::IR_NONE;
+    assert_eq(irv::verify_tables(&bt), "call-successor");
+    bt.blocks[0].term.t0 = 0;
+    b.seal(bt);
     assert_eq(irv::verify(&b, tp, null), "call-unresolved");
-    b.blocks[0].term.a = 9;
-    assert_eq(irv::verify(&b, tp, null), "call-callee-operand");
-    b.blocks[0].term.a = 0;
-    b.blocks[0].term.args_len = 2;
-    assert_eq(irv::verify(&b, tp, null), "call-args-out-of-range");
-    b.blocks[0].term.args_len = 0;
-    b.blocks[0].term.dests_len = 2;
-    assert_eq(irv::verify(&b, tp, null), "call-dests-out-of-range");
-    b.dest_pool.push(9);
-    b.blocks[0].term.dests_len = 1;
-    assert_eq(irv::verify(&b, tp, null), "call-dest-place");
-    b.blocks[0].term.dests_len = 0;
-    b.dest_pool.clear();
+    bt = b.unseal();
+    bt.blocks[0].term.a = 9;
+    assert_eq(irv::verify_tables(&bt), "call-callee-operand");
+    bt.blocks[0].term.a = 0;
+    bt.blocks[0].term.args_len = 2;
+    assert_eq(irv::verify_tables(&bt), "call-args-out-of-range");
+    bt.blocks[0].term.args_len = 0;
+    bt.blocks[0].term.dests_len = 2;
+    assert_eq(irv::verify_tables(&bt), "call-dests-out-of-range");
+    bt.dest_pool.push(9);
+    bt.blocks[0].term.dests_len = 1;
+    assert_eq(irv::verify_tables(&bt), "call-dest-place");
+    bt.blocks[0].term.dests_len = 0;
+    bt.dest_pool.clear();
 
-    b.blocks[0].term.kind = 250;
+    bt.blocks[0].term.kind = 250;
+    b.seal(bt);
     assert_eq(irv::verify(&b, tp, null), "terminator-kind");
-    b.blocks[0].term.kind = ir::TM_RETURN;
+    bt = b.unseal();
+    bt.blocks[0].term.kind = ir::TM_RETURN;
 
-    b.locals[0].storage = ir::LS_TEMP;
+    bt.locals[0].storage = ir::LS_TEMP;
+    b.seal(bt);
     assert_eq(irv::verify(&b, tp, null), "return-slot-layout");
-    b.locals[0].storage = ir::LS_RET;
+    bt = b.unseal();
+    bt.locals[0].storage = ir::LS_RET;
+    b.seal(bt);
     assert_eq(irv::verify(&b, tp, null), "");
 }
 
@@ -620,18 +650,20 @@ fn printer_shows_omitted_aggregate_members() {
     let sp = tok::Span { start: 0, end: 0 };
     let none = DefId { module: 0, node: NODE_NONE };
     let mut b = ir::CoreBody::new(DefId { module: 0, node: 0 }, 0);
-    let l = b.add_local(ir::LocalDecl::anon(ut, ir::LS_TEMP, sp));
-    b.places.push(ir::Place { base: l, proj_start: 0, proj_len: 0, ty: ut });
-    b.constants.push(ir::Constant { kind: ir::CK_INT, ty: ut, val: 7, raw: sp, item: none });
-    b.operands.push(ir::Operand { kind: ir::OP_CONST, data: 0, ty: ut });
-    b.oper_pool.push(0);
-    b.oper_pool.push(ir::IR_NONE);
-    b.rvalues.push(ir::Rvalue { kind: ir::RV_AGGREGATE, a: 0, b: 2, c: ir::AGG_ARRAY, target: ut, item: none });
-    b.statements.push(ir::Statement { kind: ir::ST_ASSIGN, place: 0, rvalue: 0, a: 0, span: sp });
-    let blk = b.add_block();
-    b.blocks[blk as usize].stmt_len = 1;
-    b.blocks[blk as usize].term.kind = ir::TM_RETURN;
-    b.blocks[blk as usize].sealed = true;
+    let mut bt = b.unseal();
+    let l = bt.add_local(ir::LocalDecl::anon(ut, ir::LS_TEMP, sp));
+    bt.places.push(ir::Place { base: l, proj_start: 0, proj_len: 0, ty: ut });
+    bt.constants.push(ir::Constant { kind: ir::CK_INT, ty: ut, val: 7, raw: sp, item: none });
+    bt.operands.push(ir::Operand { kind: ir::OP_CONST, data: 0, ty: ut });
+    bt.oper_pool.push(0);
+    bt.oper_pool.push(ir::IR_NONE);
+    bt.rvalues.push(ir::Rvalue { kind: ir::RV_AGGREGATE, a: 0, b: 2, c: ir::AGG_ARRAY, target: ut, item: none });
+    bt.statements.push(ir::Statement { kind: ir::ST_ASSIGN, place: 0, rvalue: 0, a: 0, span: sp });
+    let blk = bt.add_block();
+    bt.blocks[blk as usize].stmt_len = 1;
+    bt.blocks[blk as usize].term.kind = ir::TM_RETURN;
+    bt.blocks[blk as usize].sealed = true;
+    b.seal(bt);
     let out = irp::print_body(&b);
     assert(has(&out, "[const 7, _]"), "an omitted member prints as `_`");
 }
@@ -686,9 +718,9 @@ const SIMD_SRC: str = "fn f(s: []i32, d: []mut i32, p: *mut i32) Simd<i32, 4> {\
 // The statements of `b` whose rvalue is an RV_SIMD, in order.
 fn simd_stmts(b: &ir::CoreBody) Vector<usize> {
     let mut v = Vector::<usize>::new();
-    for i in 0..b.statements.len() {
-        let st = b.statements.at(i);
-        if st.kind == ir::ST_ASSIGN && b.rvalues.at(st.rvalue as usize).kind == ir::RV_SIMD {
+    for i in 0..b.stmts_len() {
+        let st = b.stmt(i as u32);
+        if st.kind == ir::ST_ASSIGN && b.rvalue(st.rvalue).kind == ir::RV_SIMD {
             v.push(i);
         }
     }
@@ -709,12 +741,12 @@ fn vector_memory_codes_effects_and_verifier() {
     let mut seen: u32 = 0;
     let ss = simd_stmts(b);
     for k in 0..ss.len() {
-        let st = *b.statements.at(ss[k]);
-        let rv = *b.rvalues.at(st.rvalue as usize);
+        let st = b.stmt(ss[k] as u32);
+        let rv = b.rvalue(st.rvalue);
         let e = fx::stmt_effect(b, &st);
         if rv.c == ir::SIMD_STORE || rv.c == ir::SIMD_STORE_RAW {
             // A store writes through its slice or pointer, operand 0.
-            assert(e.kind == fx::EF_PTR && e.a == b.oper_pool[rv.a as usize], "a store writes through operand 0");
+            assert(e.kind == fx::EF_PTR && e.a == b.oper_arg(rv.a as usize), "a store writes through operand 0");
             seen += 1;
         } else {
             // A load, like every other code, only writes its result.
@@ -731,8 +763,8 @@ fn vector_memory_codes_effects_and_verifier() {
     let mut min: usize = 0;
     let mut rawl: usize = 0;
     for k in 0..ss.len() {
-        let r = lw.body.statements.at(ss[k]).rvalue as usize;
-        let c = lw.body.rvalues.at(r).c;
+        let r = lw.body.stmt(ss[k] as u32).rvalue as usize;
+        let c = lw.body.rvalue(r as u32).c;
         if c == ir::SIMD_CMP_LT {
             cmp = r;
         } else if c == ir::SIMD_LOAD {
@@ -743,44 +775,58 @@ fn vector_memory_codes_effects_and_verifier() {
             rawl = r;
         }
     }
-    let good = *lw.body.rvalues.at(cmp);
+    let good = lw.body.rvalue(cmp as u32);
     // An unknown code, and another operand count.
-    lw.body.rvalues[cmp].c = ir::SIMD_CODES as u8;
+    lw.body.set_rv_c(cmp as u32, ir::SIMD_CODES as u8);
     assert_eq(irv::verify(&lw.body, tp, &p), "simd-code-or-arity");
-    lw.body.rvalues[cmp].c = ir::SIMD_IS_NAN;
+    lw.body.set_rv_c(cmp as u32, ir::SIMD_IS_NAN);
     assert_eq(irv::verify(&lw.body, tp, &p), "simd-code-or-arity");
     // A float-only code on integer lanes.
-    lw.body.rvalues[cmp].c = ir::SIMD_COPYSIGN;
+    lw.body.set_rv_c(cmp as u32, ir::SIMD_COPYSIGN);
     assert_eq(irv::verify(&lw.body, tp, &p), "simd-lane-class");
     // A comparison whose result is not the mask of its lanes.
-    lw.body.rvalues[cmp] = good;
-    lw.body.rvalues[cmp].target = lw.body.operands.at(lw.body.oper_pool[good.a as usize] as usize).ty;
+    let mut bad_cmp = good;
+    bad_cmp.target = lw.body.operand(lw.body.oper_arg(good.a as usize)).ty;
+    lw.body.set_rv(cmp as u32, bad_cmp);
     assert_eq(irv::verify(&lw.body, tp, &p), "simd-operand-types");
-    lw.body.rvalues[cmp] = good;
+    lw.body.set_rv(cmp as u32, good);
     // A slice load whose start skipped its group check.
-    let lv = *lw.body.rvalues.at(load);
-    let start = lw.body.oper_pool[(lv.a + 1) as usize];
-    let raw = lw.body.oper_pool[lv.a as usize];
-    lw.body.oper_pool[(lv.a + 1) as usize] = raw;
+    let lv = lw.body.rvalue(load as u32);
+    let start = lw.body.oper_arg((lv.a + 1) as usize);
+    let raw = lw.body.oper_arg(lv.a as usize);
+    let mut bt = lw.body.unseal();
+    bt.oper_pool[(lv.a + 1) as usize] = raw;
+    lw.body.seal(bt);
     assert_eq(irv::verify(&lw.body, tp, &p), "vector-access-not-checked");
-    lw.body.oper_pool[(lv.a + 1) as usize] = start;
+    bt = lw.body.unseal();
+    bt.oper_pool[(lv.a + 1) as usize] = start;
+    lw.body.seal(bt);
     assert_eq(irv::verify(&lw.body, tp, &p), "");
     // A start checked by a plain element check, not the access's group check.
-    for i in 0..lw.body.rvalues.len() {
-        let r = *lw.body.rvalues.at(i);
+    for i in 0..lw.body.rvalues_len() {
+        let mut r = lw.body.rvalue(i as u32);
         if r.kind == ir::RV_INTRINSIC && r.c == ir::IN_BOUNDS_GROUP && r.item.node == ir::CHECK_VEC {
-            lw.body.rvalues[i].item.node = 0;
+            r.item.node = 0;
+            lw.body.set_rv(i as u32, r);
             assert_eq(irv::verify(&lw.body, tp, &p), "vector-access-not-checked");
-            lw.body.rvalues[i].item.node = ir::CHECK_VEC;
+            r.item.node = ir::CHECK_VEC;
+            lw.body.set_rv(i as u32, r);
         }
     }
     // A slice load of a raw pointer.
-    lw.body.oper_pool[lv.a as usize] = lw.body.oper_pool[lw.body.rvalues.at(rawl).a as usize];
+    let raw_op = lw.body.oper_arg(lw.body.rvalue(rawl as u32).a as usize);
+    bt = lw.body.unseal();
+    bt.oper_pool[lv.a as usize] = raw_op;
+    lw.body.seal(bt);
     assert_eq(irv::verify(&lw.body, tp, &p), "simd-operand-types");
-    lw.body.oper_pool[lv.a as usize] = raw;
+    bt = lw.body.unseal();
+    bt.oper_pool[lv.a as usize] = raw;
+    lw.body.seal(bt);
     // A low half with as many lanes as its operand.
-    lw.body.rvalues[min].c = ir::SIMD_LOW_HALF;
-    lw.body.rvalues[min].b = 1;
+    let mut mr = lw.body.rvalue(min as u32);
+    mr.c = ir::SIMD_LOW_HALF;
+    mr.b = 1;
+    lw.body.set_rv(min as u32, mr);
     assert_eq(irv::verify(&lw.body, tp, &p), "simd-operand-types");
 }
 
@@ -832,12 +878,12 @@ fn masked_memory_codes_effects_and_index_lists() {
         let b = &lw.body;
         let ss = simd_stmts(b);
         for k in 0..ss.len() {
-            let st = *b.statements.at(ss[k]);
-            let rv = *b.rvalues.at(st.rvalue as usize);
+            let st = b.stmt(ss[k] as u32);
+            let rv = b.rvalue(st.rvalue);
             let e = fx::stmt_effect(b, &st);
             let fx9 = ir::simd_op(rv.c).effect;
             if ir::simd_writes(rv.c) {
-                assert(e.kind == fx::EF_PTR && e.a == b.oper_pool[rv.a as usize], "a store writes through operand 0");
+                assert(e.kind == fx::EF_PTR && e.a == b.oper_arg(rv.a as usize), "a store writes through operand 0");
                 assert(fx9 == ir::SM_WRITE_LANES, "a masked store writes per lane");
                 seen += 1;
             } else {
@@ -859,8 +905,8 @@ fn masked_memory_codes_effects_and_index_lists() {
     assert_eq(irv::verify(&lw.body, tp, &p), "");
     let ss = simd_stmts(&lw.body);
     for k in 0..ss.len() {
-        let r = lw.body.statements.at(ss[k]).rvalue as usize;
-        let rv = *lw.body.rvalues.at(r);
+        let r = lw.body.stmt(ss[k] as u32).rvalue as usize;
+        let mut rv = lw.body.rvalue(r as u32);
         if rv.c != ir::SIMD_SWIZZLE && rv.c != ir::SIMD_SHUFFLE {
             continue;
         }
@@ -875,9 +921,11 @@ fn masked_memory_codes_effects_and_index_lists() {
         assert_eq(irv::verify(&lw.body, tp, &p), "simd-operand-types");
         lw.body.simd_aux[at] = lw.body.simd_aux[at] - 1;
         // No list in a body that does not re-lower per instance.
-        lw.body.rvalues[r].item.node = ir::IR_NONE;
+        rv.item.node = ir::IR_NONE;
+        lw.body.set_rv(r as u32, rv);
         assert_eq(irv::verify(&lw.body, tp, &p), "simd-operand-types");
-        lw.body.rvalues[r].item.node = at as u32;
+        rv.item.node = at as u32;
+        lw.body.set_rv(r as u32, rv);
     }
     assert_eq(irv::verify(&lw.body, tp, &p), "");
 }
@@ -896,8 +944,8 @@ fn memory_annotations_reach_the_effect_query() {
     assert(lw.lower_fn(node), "body lowers");
     let b = &lw.body;
     let mut kinds = Vector::<u8>::new();
-    for i in 0..b.blocks.len() {
-        let t = b.blocks.at(i).term;
+    for i in 0..b.blocks_len() {
+        let t = b.block(i as u32).term;
         if t.kind != ir::TM_CALL {
             continue;
         }
@@ -906,7 +954,7 @@ fn memory_annotations_reach_the_effect_query() {
         kinds.push(ma.kind);
         if ma.kind == fx::MA_READ {
             assert(
-                ma.arg == b.oper_pool[t.args_start as usize] && ma.bytes == 16 && ma.bytes_node == NODE_NONE,
+                ma.arg == b.oper_arg(t.args_start as usize) && ma.bytes == 16 && ma.bytes_node == NODE_NONE,
                 "16 bytes from src",
             );
             assert(e.kind == fx::EF_NONE, "a read writes nothing");
@@ -915,7 +963,7 @@ fn memory_annotations_reach_the_effect_query() {
             // write through the first states the effect.
             let k: u32 = pick(kinds.len() == 2, 1u32, 0u32);
             assert(
-                ma.arg == b.oper_pool[(t.args_start + k) as usize] && (k == 0 || ma.bytes_node != NODE_NONE),
+                ma.arg == b.oper_arg((t.args_start + k) as usize) && (k == 0 || ma.bytes_node != NODE_NONE),
                 "the written range",
             );
             assert(e.kind == fx::EF_PTR && e.a == ma.arg, "a write through dst");
@@ -946,15 +994,15 @@ fn self_tail_calls_become_parameter_stores_and_a_jump() {
     let node = find_fn(&p, "sw");
     let mut lw = irl::Lowerer::new(&p, u, node);
     assert(lw.lower_fn(node), "body lowers");
-    let nl = lw.body.locals.len();
+    let nl = lw.body.locals_len();
     assert_eq(irt::convert(&mut lw.body, &mut ow, &mut misses), 1);
     assert_eq(misses.len(), 0);
     assert(irv::verify(&lw.body, tp, &p).len() == 0, "the converted body verifies");
-    for b in 0..lw.body.blocks.len() {
-        assert(lw.body.blocks.at(b).term.kind != ir::TM_CALL, "no call is left");
+    for b in 0..lw.body.blocks_len() {
+        assert(lw.body.block(b as u32).term.kind != ir::TM_CALL, "no call is left");
     }
     // `a` is read for `b` after the store into `a`: one copy.
-    assert_eq(lw.body.locals.len(), nl + 1);
+    assert_eq(lw.body.locals_len(), nl + 1);
     let node2 = find_fn(&p, "add");
     let mut lw2 = irl::Lowerer::new(&p, u, node2);
     assert(lw2.lower_fn(node2), "body lowers");

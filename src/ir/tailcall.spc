@@ -59,8 +59,8 @@ struct Taint {
 /// calls that never run (an argument diverges).
 pub(package) fn convert(b: &mut ir::CoreBody, ow: &mut bfx::Owner, misses: &mut Vector<TailMiss>) u32 {
     let mut sites = Vector::<u32>::new();
-    for bi in 0..b.blocks.len() {
-        let t = b.blocks.at(bi).term;
+    for bi in 0..b.blocks_len() {
+        let t = b.block(bi as u32).term;
         if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE && t.callee.node == b.owner.node && t.callee.module == b.owner.module {
             sites.push(bi as u32);
         }
@@ -101,10 +101,10 @@ fn candidate(p: &loader::Package, b: &ir::CoreBody) bool {
 
 // The reason call block `bi` stays a call, or a miss with reason 0.
 fn check_site(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &Taint, bi: u32) TailMiss {
-    let t = b.blocks.at(bi as usize).term;
+    let t = b.block(bi).term;
     let mut m = TailMiss { span: t.span, at: t.span, local: LOCAL_UNKNOWN, arg: 0, reason: 0 };
     for k in 0..t.args_len {
-        let ty = b.operands.at(b.oper_pool[(t.args_start + k) as usize] as usize).ty;
+        let ty = b.operand(b.oper_arg((t.args_start + k) as usize)).ty;
         if ow.ast_of(b.module).type_at(ty).kind == TypeKind::TYPE_NEVER {
             m.reason = TR_DEAD;
             return m;
@@ -123,9 +123,9 @@ fn check_site(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &Taint, bi: u32) TailMi
         return m;
     }
     for k in 0..t.args_len {
-        let oi = b.oper_pool[(t.args_start + k) as usize];
-        let o = *b.operands.at(oi as usize);
-        let pt = b.locals.at((b.returns + k) as usize).ty;
+        let oi = b.oper_arg((t.args_start + k) as usize);
+        let o = b.operand(oi);
+        let pt = b.local(b.returns + k).ty;
         m.arg = k;
         let ak = arg_kind(ow, b, &o, pt);
         if ak == AK_NONE {
@@ -199,7 +199,7 @@ fn has_receiver(a: &Ast, b: &ir::CoreBody) bool {
     let ext = a.container_of(b.owner.node);
     let tgt = a.type_of(a.ext(ext).extend_def.target_type);
     for k in 0..b.args {
-        let mut ty = b.locals.at((b.returns + k) as usize).ty;
+        let mut ty = b.local(b.returns + k).ty;
         let y = *a.type_at(ty);
         if y.kind == TypeKind::TYPE_REFERENCE {
             ty = y.as_data.elem;
@@ -303,14 +303,14 @@ const fn rebuilds(
         return false;
     }
     for i in 0..rv.b {
-        let o = *b.operands.at(b.oper_pool[(rv.a + i) as usize] as usize);
+        let o = b.operand(b.oper_arg((rv.a + i) as usize));
         if o.kind == ir::OP_CONST {
             return false;
         }
-        let sp = *b.places.at(o.data as usize);
+        let sp = b.place(o.data);
         let mut k: u32 = ir::IR_NONE;
         if sp.proj_len == 1 && whole.contains(&sp.base) {
-            k = member_of(b, fields, *b.projections.at(sp.proj_start as usize));
+            k = member_of(b, fields, b.proj(sp.proj_start));
         } else if sp.proj_len == 0 {
             for j in 0..mem_l.len() {
                 if mem_l[j] == sp.base {
@@ -340,7 +340,7 @@ fn path_after(
     deads: *mut Vector<ir::Statement>,
     blocks: *mut Vector<u32>,
 ) {
-    let dp = *b.places.at(b.dest_pool[t.dests_start as usize] as usize);
+    let dp = b.place(b.dest_arg(t.dests_start as usize));
     if dp.proj_len != 0 || b.returns > 64 {
         m.reason = TR_NOT_TAIL;
         return;
@@ -356,15 +356,15 @@ fn path_after(
     let mut done: u64 = 0;
     let mut cur = t.t0;
     // A path visits each block at most once on its way to the return.
-    for _ in 0..b.blocks.len() + 1 {
-        let blk = *b.blocks.at(cur as usize);
+    for _ in 0..b.blocks_len() + 1 {
+        let blk = b.block(cur);
         if blocks != null {
             unsafe (*blocks).push(cur);
         }
         for si in 0..blk.stmt_len {
-            let st = *b.statements.at((blk.stmt_start + si) as usize);
+            let st = b.stmt(blk.stmt_start + si);
             if st.kind == ir::ST_STORAGE_DEAD {
-                let sk = b.locals.at(st.a as usize).storage;
+                let sk = b.local(st.a).storage;
                 if deads != null && sk != ir::LS_ARG && sk != ir::LS_RET {
                     unsafe (*deads).push(st);
                 }
@@ -373,16 +373,16 @@ fn path_after(
             if st.kind != ir::ST_ASSIGN {
                 continue;
             }
-            let d = *b.places.at(st.place as usize);
-            let rv = *b.rvalues.at(st.rvalue as usize);
+            let d = b.place(st.place);
+            let rv = b.rvalue(st.rvalue);
             let to_ret = d.base < b.returns;
-            if d.proj_len == 0 && rv.kind == ir::RV_USE && b.operands.at(rv.a as usize).kind != ir::OP_CONST {
-                let sp = *b.places.at(b.operands.at(rv.a as usize).data as usize);
+            if d.proj_len == 0 && rv.kind == ir::RV_USE && b.operand(rv.a).kind != ir::OP_CONST {
+                let sp = b.place(b.operand(rv.a).data);
                 let same = d.ty == sp.ty;
                 // The member `k` the read takes: a whole holder's field, or a member holder.
                 let mut k: u32 = ir::IR_NONE;
                 if sp.proj_len == 1 && whole.contains(&sp.base) {
-                    k = member_of(b, &fields, *b.projections.at(sp.proj_start as usize));
+                    k = member_of(b, &fields, b.proj(sp.proj_start));
                 } else if sp.proj_len == 0 {
                     for i in 0..mem_l.len() {
                         if mem_l[i] == sp.base {
@@ -419,9 +419,9 @@ fn path_after(
                 done = 1;
                 continue;
             }
-            let ds = b.locals.at(d.base as usize).storage;
+            let ds = b.local(d.base).storage;
             let held = whole.contains(&d.base) || mem_l.contains(&d.base);
-            if d.proj_len == 0 && rv.kind == ir::RV_USE && b.operands.at(rv.a as usize).kind == ir::OP_CONST && ds != ir::LS_RET && ds != ir::LS_STATIC_REF && !held {
+            if d.proj_len == 0 && rv.kind == ir::RV_USE && b.operand(rv.a).kind == ir::OP_CONST && ds != ir::LS_RET && ds != ir::LS_STATIC_REF && !held {
                 // A constant into the frame (a drop flag): nothing reads the frame after the return.
                 continue;
             }
@@ -455,7 +455,7 @@ fn path_after(
         }
         if tm.kind == ir::TM_DROP {
             m.reason = TR_DROP;
-            m.local = b.places.at(tm.a as usize).base;
+            m.local = b.place(tm.a).base;
             m.at = tm.span;
             return;
         }
@@ -493,24 +493,14 @@ fn reads_any(b: &ir::CoreBody, rv: &ir::Rvalue, ls: &Vector<u32>) bool {
     return false;
 }
 
-// Is operand `o` a read of the whole local `l`?
-const fn whole_read(b: &ir::CoreBody, o: u32, l: u32) bool {
-    let op = *b.operands.at(o as usize);
-    if op.kind == ir::OP_CONST {
-        return false;
-    }
-    let pl = *b.places.at(op.data as usize);
-    return pl.base == l && pl.proj_len == 0;
-}
-
 // Does place `pl` read local `l` (as its base or in an index)?
 fn place_reads(b: &ir::CoreBody, pl: u32, l: u32) bool {
-    let p = *b.places.at(pl as usize);
+    let p = b.place(pl);
     if p.base == l {
         return true;
     }
     for i in 0..p.proj_len {
-        let pj = *b.projections.at((p.proj_start + i) as usize);
+        let pj = b.proj(p.proj_start + i);
         if pj.kind == ir::PJ_INDEX_OP && op_reads(b, pj.data, l) {
             return true;
         }
@@ -519,7 +509,7 @@ fn place_reads(b: &ir::CoreBody, pl: u32, l: u32) bool {
 }
 
 fn op_reads(b: &ir::CoreBody, o: u32, l: u32) bool {
-    let op = *b.operands.at(o as usize);
+    let op = b.operand(o);
     return op.kind != ir::OP_CONST && place_reads(b, op.data, l);
 }
 
@@ -540,7 +530,7 @@ pub(package) fn rv_operands(b: &ir::CoreBody, rv: &ir::Rvalue, out: &mut Vector<
         }
     } else if ir::has_op_range(rv) {
         for i in 0..rv.b {
-            let e = b.oper_pool[(rv.a + i) as usize];
+            let e = b.oper_arg((rv.a + i) as usize);
             if e != ir::IR_NONE {
                 out.push(e);
             }
@@ -576,7 +566,7 @@ fn term_reads(b: &ir::CoreBody, t: &ir::Terminator, l: u32) bool {
             return true;
         }
         for k in 0..t.args_len {
-            if op_reads(b, b.oper_pool[(t.args_start + k) as usize], l) {
+            if op_reads(b, b.oper_arg((t.args_start + k) as usize), l) {
                 return true;
             }
         }
@@ -588,8 +578,8 @@ fn term_reads(b: &ir::CoreBody, t: &ir::Terminator, l: u32) bool {
 // cannot name, or IR_NONE outside the frame (a static, or behind a reference that holds no borrow
 // of the frame).
 const fn place_root(b: &ir::CoreBody, tn: &Taint, pl: u32) u32 {
-    let p = *b.places.at(pl as usize);
-    if b.locals.at(p.base as usize).storage == ir::LS_STATIC_REF {
+    let p = b.place(pl);
+    if b.local(p.base).storage == ir::LS_STATIC_REF {
         return ir::IR_NONE;
     }
     if !b.place_has_deref(pl) {
@@ -603,7 +593,7 @@ const fn place_root(b: &ir::CoreBody, tn: &Taint, pl: u32) u32 {
 
 // The frame local operand `o` may carry a borrow of (LOCAL_UNKNOWN when unnamed), or IR_NONE.
 fn operand_taint(b: &ir::CoreBody, tn: &Taint, o: u32) u32 {
-    let op = *b.operands.at(o as usize);
+    let op = b.operand(o);
     if op.kind == ir::OP_CONST {
         return ir::IR_NONE;
     }
@@ -611,12 +601,12 @@ fn operand_taint(b: &ir::CoreBody, tn: &Taint, o: u32) u32 {
 }
 
 fn place_taint(b: &ir::CoreBody, tn: &Taint, pl: u32) u32 {
-    let p = *b.places.at(pl as usize);
+    let p = b.place(pl);
     if tn.on[p.base as usize] {
         return tn.src[p.base as usize];
     }
     for i in 0..p.proj_len {
-        let pj = *b.projections.at((p.proj_start + i) as usize);
+        let pj = b.proj(p.proj_start + i);
         if pj.kind == ir::PJ_INDEX_OP {
             let s = operand_taint(b, tn, pj.data);
             if s != ir::IR_NONE {
@@ -629,10 +619,7 @@ fn place_taint(b: &ir::CoreBody, tn: &Taint, pl: u32) u32 {
 
 // Mark local `l` as holding a borrow of `src` when its type can hold one. True when that is new.
 fn mark(tn: &mut Taint, ow: &mut bfx::Owner, b: &ir::CoreBody, l: u32, src: u32) bool {
-    if tn.on[l as usize] || b.locals.at(l as usize).storage == ir::LS_STATIC_REF || !ow.carries(
-        b.module,
-        b.locals.at(l as usize).ty,
-    ) {
+    if tn.on[l as usize] || b.local(l).storage == ir::LS_STATIC_REF || !ow.carries(b.module, b.local(l).ty) {
         return false;
     }
     tn.on.set(l as usize, true);
@@ -644,7 +631,7 @@ fn mark(tn: &mut Taint, ow: &mut bfx::Owner, b: &ir::CoreBody, l: u32, src: u32)
 // borrowed and whose type can hold a borrow may now hold one.
 fn mark_borrowed(tn: &mut Taint, ow: &mut bfx::Owner, b: &ir::CoreBody) bool {
     let mut grew = false;
-    for l in 0..b.locals.len() {
+    for l in 0..b.locals_len() {
         if tn.addr[l] && mark(tn, ow, b, l as u32, LOCAL_UNKNOWN) {
             grew = true;
         }
@@ -655,7 +642,7 @@ fn mark_borrowed(tn: &mut Taint, ow: &mut bfx::Owner, b: &ir::CoreBody) bool {
 // Solve the frame taint of `b` to its fixed point: each round sets a bit or ends, so at most one
 // round per local and two more run.
 fn taint(b: &ir::CoreBody, ow: &mut bfx::Owner) Taint {
-    let n = b.locals.len();
+    let n = b.locals_len();
     let mut tn = Taint {
         on: Vector::<bool>::new(),
         src: Vector::<u32>::new(),
@@ -670,21 +657,21 @@ fn taint(b: &ir::CoreBody, ow: &mut bfx::Owner) Taint {
     let mut ops = Vector::<u32>::new();
     for _ in 0..n + 2 {
         let mut grew = false;
-        for si in 0..b.statements.len() {
-            let st = *b.statements.at(si);
+        for si in 0..b.stmts_len() {
+            let st = b.stmt(si as u32);
             if st.kind != ir::ST_ASSIGN {
                 continue;
             }
-            let rv = *b.rvalues.at(st.rvalue as usize);
-            let d = *b.places.at(st.place as usize);
+            let rv = b.rvalue(st.rvalue);
+            let d = b.place(st.place);
             // The frame local the value may borrow, or IR_NONE. A slice of a fixed array views the
             // array's storage; a slice of any other value (a view, a vector, a string) views the
             // buffer it refers to, as a dereference does.
             let mut src = ir::IR_NONE;
-            let viewed = rv.kind == ir::RV_SLICE && ow.ast_of(b.module).type_at(b.places.at(rv.a as usize).ty).kind != TypeKind::TYPE_ARRAY;
+            let viewed = rv.kind == ir::RV_SLICE && ow.ast_of(b.module).type_at(b.place(rv.a).ty).kind != TypeKind::TYPE_ARRAY;
             if !viewed && (rv.kind == ir::RV_REF || rv.kind == ir::RV_SLICE || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_USE && rv.b != 0) {
                 let pl = if rv.kind == ir::RV_USE {
-                    b.operands.at(rv.a as usize).data
+                    b.operand(rv.a).data
                 } else {
                     rv.a
                 };
@@ -702,7 +689,7 @@ fn taint(b: &ir::CoreBody, ow: &mut bfx::Owner) Taint {
                 // A capture may be taken by reference.
                 rv_operands(b, &rv, &mut ops);
                 for i in 0..ops.len() {
-                    let op = *b.operands.at(ops[i] as usize);
+                    let op = b.operand(ops[i]);
                     if op.kind == ir::OP_CONST {
                         continue;
                     }
@@ -743,7 +730,7 @@ fn taint(b: &ir::CoreBody, ow: &mut bfx::Owner) Taint {
                 tn.raw = src;
                 grew = true;
             }
-            if b.locals.at(d.base as usize).storage == ir::LS_STATIC_REF && tn.raw == ir::IR_NONE {
+            if b.local(d.base).storage == ir::LS_STATIC_REF && tn.raw == ir::IR_NONE {
                 tn.raw = src;
                 grew = true;
             }
@@ -757,8 +744,8 @@ fn taint(b: &ir::CoreBody, ow: &mut bfx::Owner) Taint {
                 grew = true;
             }
         }
-        for bi in 0..b.blocks.len() {
-            let t = b.blocks.at(bi).term;
+        for bi in 0..b.blocks_len() {
+            let t = b.block(bi as u32).term;
             if t.kind == ir::TM_CALL && call_taint(b, ow, &mut tn, &t) {
                 grew = true;
             }
@@ -800,8 +787,8 @@ fn call_taint(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &mut Taint, t: &ir::Ter
         }
     }
     for k in 0..t.args_len {
-        let o = b.oper_pool[(t.args_start + k) as usize];
-        let op = *b.operands.at(o as usize);
+        let o = b.oper_arg((t.args_start + k) as usize);
+        let op = b.operand(o);
         let mut s = operand_taint(b, tn, o);
         // The declared parameter kind: an implicit borrow of a value, or a raw pointer.
         let mut pk = TypeKind::TYPE_ERROR;
@@ -847,7 +834,7 @@ fn call_taint(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &mut Taint, t: &ir::Ter
         return grew;
     }
     for k in 0..t.dests_len {
-        let dp = *b.places.at(b.dest_pool[(t.dests_start + k) as usize] as usize);
+        let dp = b.place(b.dest_arg((t.dests_start + k) as usize));
         if rsrc != ir::IR_NONE && mark(tn, ow, b, dp.base, rsrc) {
             grew = true;
         }
@@ -955,15 +942,16 @@ fn node_has_lt(ow: &bfx::Owner, m: ModuleId, tn: NodeId, tk: u64, depth: i32) bo
 // emptied, and the operands of their moves made constants, so no read of the call's result is
 // left behind. The statement pool is rebuilt in block order.
 fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32>) {
+    let mut bt = b.unseal();
     let head = b.entry;
-    let sp0 = b.blocks.at(head as usize).term.span;
-    let e = b.add_block();
-    b.blocks[e as usize].term = ir::goto_term(head, sp0);
-    b.blocks[e as usize].sealed = true;
+    let sp0 = bt.blocks.at(head as usize).term.span;
+    let e = bt.add_block();
+    bt.blocks[e as usize].term = ir::goto_term(head, sp0);
+    bt.blocks[e as usize].sealed = true;
     b.entry = e;
     // Per block: IR_NONE, or the index of its extra statements in `extra_at`.
     let mut slot = Vector::<u32>::new();
-    for _ in 0..b.blocks.len() {
+    for _ in 0..bt.blocks.len() {
         slot.push(ir::IR_NONE);
     }
     let mut extra = Vector::<ir::Statement>::new();
@@ -973,7 +961,7 @@ fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32
     let mut paths = Vector::<u32>::new();
     for s in 0..sites.len() {
         let bi = sites[s];
-        let t = b.blocks.at(bi as usize).term;
+        let t = bt.blocks.at(bi as usize).term;
         slot.set(bi as usize, extra_at.len() as u32);
         extra_at.push(extra.len() as u32);
         rvs.truncate(0);
@@ -981,25 +969,25 @@ fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32
         let n = t.args_len;
         // The value of each argument: its operand, or the implicit borrow of its place.
         for k in 0..n {
-            let o = b.oper_pool[(t.args_start + k) as usize];
-            let op = *b.operands.at(o as usize);
-            let pt = b.locals.at((b.returns + k) as usize).ty;
-            let ak = arg_kind(ow, b, &op, pt);
+            let o = bt.oper_pool[(t.args_start + k) as usize];
+            let op = *bt.operands.at(o as usize);
+            let pt = bt.locals.at((b.returns + k) as usize).ty;
+            let ak = arg_kind_t(ow, b.module, &op, pt);
             if ak == AK_REF {
                 let y = *ow.ast_of(b.module).type_at(pt);
                 let mt = (y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8) as u32;
                 rvs.push(ir::rv(ir::RV_REF, op.data, mt, 0, pt));
             } else if ak == AK_DEREF {
                 // A copy of the referent: the argument's place, then a dereference.
-                let src = *b.places.at(op.data as usize);
-                let ps = b.projections.len() as u32;
+                let src = *bt.places.at(op.data as usize);
+                let ps = bt.projections.len() as u32;
                 for i in 0..src.proj_len {
-                    b.projections.push(*b.projections.at((src.proj_start + i) as usize));
+                    bt.projections.push(*bt.projections.at((src.proj_start + i) as usize));
                 }
-                b.projections.push(ir::Projection { kind: ir::PJ_DEREF, data: 0, sub: 0, ty: pt });
-                b.places.push(ir::Place { base: src.base, proj_start: ps, proj_len: src.proj_len + 1, ty: pt });
-                b.operands.push(ir::Operand { kind: ir::OP_COPY, data: b.places.len() as u32 - 1, ty: pt });
-                rvs.push(ir::rv(ir::RV_USE, b.operands.len() as u32 - 1, 0, 0, pt));
+                bt.projections.push(ir::Projection { kind: ir::PJ_DEREF, data: 0, sub: 0, ty: pt });
+                bt.places.push(ir::Place { base: src.base, proj_start: ps, proj_len: src.proj_len + 1, ty: pt });
+                bt.operands.push(ir::Operand { kind: ir::OP_COPY, data: bt.places.len() as u32 - 1, ty: pt });
+                rvs.push(ir::rv(ir::RV_USE, bt.operands.len() as u32 - 1, 0, 0, pt));
             } else if ak == AK_CAST {
                 rvs.push(ir::rv(ir::RV_CAST, o, ir::CAST_NUMERIC, 0, pt));
             } else {
@@ -1010,43 +998,47 @@ fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32
         // Copies first: every read of a parameter happens before the first store into one.
         for k in 0..n {
             let rv = rvs[k as usize];
-            if identity(b, &rv, b.returns + k) || !needs_copy(b, tn, &rv, k) {
+            if identity_t(&bt, &rv, b.returns + k) || !needs_copy_t(&bt, b.returns, tn, &rv, k) {
                 continue;
             }
-            let tl = b.add_local(ir::LocalDecl::anon(rv.target, ir::LS_TEMP, t.span));
+            let tl = bt.add_local(ir::LocalDecl::anon(rv.target, ir::LS_TEMP, t.span));
             tmps.set(k as usize, tl);
-            extra.push(store(b, tl, rv, t.span));
+            extra.push(store(&mut bt, tl, rv, t.span));
         }
         for k in 0..n {
             let mut rv = rvs[k as usize];
             let pl = b.returns + k;
-            if identity(b, &rv, pl) {
+            if identity_t(&bt, &rv, pl) {
                 continue;
             }
             let tl = tmps[k as usize];
             if tl != ir::IR_NONE {
-                b.places.push(ir::Place { base: tl, proj_start: 0, proj_len: 0, ty: rv.target });
-                b.operands.push(ir::Operand { kind: ir::OP_MOVE, data: b.places.len() as u32 - 1, ty: rv.target });
-                rv = ir::rv(ir::RV_USE, b.operands.len() as u32 - 1, 0, 0, rv.target);
+                bt.places.push(ir::Place { base: tl, proj_start: 0, proj_len: 0, ty: rv.target });
+                bt.operands.push(ir::Operand { kind: ir::OP_MOVE, data: bt.places.len() as u32 - 1, ty: rv.target });
+                rv = ir::rv(ir::RV_USE, bt.operands.len() as u32 - 1, 0, 0, rv.target);
             }
             // The parameter is written now: a `&mut` one is not `restrict` (`CEmit`).
-            b.locals.index_mut(pl as usize).is_mutable = true;
-            extra.push(store(b, pl, rv, t.span));
+            bt.locals.index_mut(pl as usize).is_mutable = true;
+            extra.push(store(&mut bt, pl, rv, t.span));
         }
         let mut m = TailMiss { span: t.span, at: t.span, local: LOCAL_UNKNOWN, arg: 0, reason: 0 };
         let mut deads = Vector::<ir::Statement>::new();
+        b.seal(bt);
         path_after(unsafe &*ow.pkg, b, &t, &mut m, &mut deads, &mut paths);
+        bt = b.unseal();
         assert(m.reason == 0 && tn.raw == ir::IR_NONE, "a converted call passed its checks");
         for i in 0..deads.len() {
             extra.push(deads[i]);
         }
-        b.blocks[bi as usize].term = ir::goto_term(head, t.span);
+        bt.blocks[bi as usize].term = ir::goto_term(head, t.span);
         b.tail_jumps.push(bi);
     }
     extra_at.push(extra.len() as u32);
     let mut reach = Vector::<bool>::new();
+    b.seal(bt);
     reachable(b, &mut reach);
-    b.constants.push(
+    bt = b.unseal();
+    bt.constants.push(
         ir::Constant {
             kind: ir::CK_UNIT,
             ty: Ast::builtin(BuiltinType::BT_VOID),
@@ -1055,31 +1047,31 @@ fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32
             item: DefId { module: 0, node: NODE_NONE },
         },
     );
-    let unit = b.constants.len() as u32 - 1;
+    let unit = bt.constants.len() as u32 - 1;
     for i in 0..paths.len() {
         let p = paths[i] as usize;
         if reach[p] {
             continue;
         }
-        let blk = *b.blocks.at(p);
+        let blk = *bt.blocks.at(p);
         for si in 0..blk.stmt_len {
-            let st = *b.statements.at((blk.stmt_start + si) as usize);
-            if st.kind == ir::ST_ASSIGN && b.rvalues.at(st.rvalue as usize).kind == ir::RV_USE {
-                let o = b.operands.index_mut(b.rvalues.at(st.rvalue as usize).a as usize);
+            let st = *bt.statements.at((blk.stmt_start + si) as usize);
+            if st.kind == ir::ST_ASSIGN && bt.rvalues.at(st.rvalue as usize).kind == ir::RV_USE {
+                let o = bt.operands.index_mut(bt.rvalues.at(st.rvalue as usize).a as usize);
                 o.kind = ir::OP_CONST;
                 o.data = unit;
                 o.ty = Ast::builtin(BuiltinType::BT_VOID);
             }
         }
-        b.blocks[p].stmt_len = 0;
-        b.blocks[p].term = ir::term0(ir::TM_UNREACHABLE, blk.term.span);
+        bt.blocks[p].stmt_len = 0;
+        bt.blocks[p].term = ir::term0(ir::TM_UNREACHABLE, blk.term.span);
     }
-    let mut ns = Vector::<ir::Statement>::with_capacity(b.statements.len() + extra.len());
-    for bi in 0..b.blocks.len() {
-        let blk = *b.blocks.at(bi);
+    let mut ns = Vector::<ir::Statement>::with_capacity(bt.statements.len() + extra.len());
+    for bi in 0..bt.blocks.len() {
+        let blk = *bt.blocks.at(bi);
         let s0 = ns.len() as u32;
         for i in 0..blk.stmt_len {
-            ns.push(*b.statements.at((blk.stmt_start + i) as usize));
+            ns.push(*bt.statements.at((blk.stmt_start + i) as usize));
         }
         let x = slot[bi];
         if x != ir::IR_NONE {
@@ -1087,28 +1079,29 @@ fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32
                 ns.push(extra[i as usize]);
             }
         }
-        b.blocks[bi].stmt_start = s0;
-        b.blocks[bi].stmt_len = ns.len() as u32 - s0;
+        bt.blocks[bi].stmt_start = s0;
+        bt.blocks[bi].stmt_len = ns.len() as u32 - s0;
     }
-    b.statements = ns;
+    bt.statements = ns;
+    b.seal(bt);
 }
 
 // `out[k]`: block `k` of `b` is reachable from the entry.
 fn reachable(b: &ir::CoreBody, out: &mut Vector<bool>) {
     out.clear();
-    out.resize_default(b.blocks.len());
+    out.resize_default(b.blocks_len());
     let mut stack = Vector::<u32>::new();
     let mut next = Vector::<u32>::new();
     stack.push(b.entry);
     out.set(b.entry as usize, true);
     // Each block is pushed once.
     while stack.len() != 0 {
-        let t = b.blocks.at(stack[stack.len() - 1] as usize).term;
+        let t = b.block(stack[stack.len() - 1]).term;
         stack.truncate(stack.len() - 1);
         next.truncate(0);
         if t.kind == ir::TM_SWITCH {
             for k in 0..t.sw_len {
-                next.push((b.switch_pool[(t.sw_start + k) as usize] & 0xFFFFFFFFu64) as u32);
+                next.push((b.switch_pair((t.sw_start + k) as usize) & 0xFFFFFFFFu64) as u32);
             }
         }
         if t.kind != ir::TM_RETURN && t.kind != ir::TM_UNREACHABLE && t.t0 != ir::IR_NONE {
@@ -1123,37 +1116,85 @@ fn reachable(b: &ir::CoreBody, out: &mut Vector<bool>) {
     }
 }
 
-// Is `rv` a read of the whole local `l` (a store into `l` that changes nothing)?
-const fn identity(b: &ir::CoreBody, rv: &ir::Rvalue, l: u32) bool {
-    return rv.kind == ir::RV_USE && whole_read(b, rv.a, l);
+fn arg_kind_t(ow: &bfx::Owner, m: ModuleId, op: &ir::Operand, pt: TypeId) u8 {
+    if op.kind == ir::OP_CONST {
+        return AK_SAME;
+    }
+    let a = ow.ast_of(m);
+    let yt = *a.type_at(pt);
+    let yo = *a.type_at(op.ty);
+    if yt.kind == TypeKind::TYPE_REFERENCE && yo.kind != TypeKind::TYPE_REFERENCE {
+        return AK_REF;
+    }
+    if yt.kind != TypeKind::TYPE_REFERENCE && yo.kind == TypeKind::TYPE_REFERENCE {
+        return AK_DEREF;
+    }
+    if op.ty != pt {
+        return AK_CAST;
+    }
+    return AK_SAME;
 }
 
-// Must argument `k`'s value `rv` be copied before the parameter stores? When it reads a parameter
-// the stores before `k` overwrite, or a part of parameter `k` itself (C leaves a store from an
-// overlapping object undefined), or reads through a reference that may point into the frame.
-fn needs_copy(b: &ir::CoreBody, tn: &Taint, rv: &ir::Rvalue, k: u32) bool {
-    let pl = if rv.kind == ir::RV_REF {
-        rv.a
-    } else {
-        let op = *b.operands.at(rv.a as usize);
-        if op.kind == ir::OP_CONST {
-            return false;
+const fn identity_t(bt: &ir::CoreTables, rv: &ir::Rvalue, l: u32) bool {
+    if rv.kind != ir::RV_USE {
+        return false;
+    }
+    let op = *bt.operands.at(rv.a as usize);
+    if op.kind == ir::OP_CONST {
+        return false;
+    }
+    let pl = *bt.places.at(op.data as usize);
+    return pl.base == l && pl.proj_len == 0;
+}
+
+const fn place_reads_t(bt: &ir::CoreTables, pl: ir::PlaceId, l: u32) bool {
+    let p = *bt.places.at(pl as usize);
+    if p.base == l {
+        return true;
+    }
+    for i in 0..p.proj_len {
+        let pj = *bt.projections.at((p.proj_start + i) as usize);
+        if pj.kind == ir::PJ_INDEX_OP {
+            let op = *bt.operands.at(pj.data as usize);
+            if op.kind != ir::OP_CONST && bt.places.at(op.data as usize).base == l {
+                return true;
+            }
         }
-        if b.place_has_deref(op.data) && tn.on[b.places.at(op.data as usize).base as usize] {
-            return true;
-        }
-        op.data
-    };
-    for j in 0..k + 1 {
-        if place_reads(b, pl, b.returns + j) {
+    }
+    return false;
+}
+
+const fn place_has_deref_t(bt: &ir::CoreTables, pl: ir::PlaceId) bool {
+    let p = *bt.places.at(pl as usize);
+    for i in 0..p.proj_len {
+        if bt.projections.at((p.proj_start + i) as usize).kind == ir::PJ_DEREF {
             return true;
         }
     }
     return false;
 }
 
-// The statement `l = rv`, its place and rvalue appended to the pools.
-fn store(b: &mut ir::CoreBody, l: u32, rv: ir::Rvalue, sp: tok::Span) ir::Statement {
+const fn needs_copy_t(bt: &ir::CoreTables, returns: u32, tn: &Taint, rv: &ir::Rvalue, k: u32) bool {
+    let pl = if rv.kind == ir::RV_REF {
+        rv.a
+    } else {
+        let op = *bt.operands.at(rv.a as usize);
+        if op.kind == ir::OP_CONST {
+            return false;
+        }
+        if place_has_deref_t(bt, op.data) && tn.on[bt.places.at(op.data as usize).base as usize] {
+            return true;
+        }
+        op.data
+    };
+    for j in 0..k + 1 {
+        if place_reads_t(bt, pl, returns + j) {
+            return true;
+        }
+    }
+    return false;
+}
+fn store(b: &mut ir::CoreTables, l: u32, rv: ir::Rvalue, sp: tok::Span) ir::Statement {
     b.places.push(ir::Place { base: l, proj_start: 0, proj_len: 0, ty: b.locals.at(l as usize).ty });
     b.rvalues.push(rv);
     return ir::Statement {

@@ -367,7 +367,7 @@ pub(package) struct Package {
     /// locks it took (`wl_got`) with the engine lock (`wl_eng_end`).
     pub(package) wl_on: bool,
     pub(package) wl_eng: UnsafeCell<usize>,
-    pub(package) wl_got: UnsafeCell<Vector<u32>>,
+    pub(package) wl_got: UnsafeCell<Vector<u8>>,
     /// The emission's inline-candidate store (`ir::inline::InlineStore`), set for the emission's
     /// lifetime by `cemit_package`; null outside it.
     pub(package) inl_store: *const void,
@@ -4357,7 +4357,7 @@ extend Package {
             index: UnsafeCell::<PkgIndex>::new(PkgIndex {}),
             clo_lists: UnsafeCell::<Vector<Vector<ModuleId>>>::new(Vector::<Vector<ModuleId>>::new()),
             clo_built: UnsafeCell::<Vector<bool>>::new(Vector::<bool>::new()),
-            wl_got: UnsafeCell::<Vector<u32>>::new(Vector::<u32>::new()),
+            wl_got: UnsafeCell::<Vector<u8>>::new(Vector::<u8>::new()),
             arch: if unsafe G_ARCH < 0 {
                 unsafe shim::sc_host_arch()
             } else {
@@ -5545,31 +5545,42 @@ extend Package {
     /// `module_ast_const` for a change: the tree lives in a cell (`Module.ast`), which the parallel stages
     /// change under the module's write lock.
     pub(package) const fn module_ast_ptr(self: &Self, mid: ModuleId) *mut Ast {
+        let ap = self.modules[mid as usize].ast.get();
         if self.wl_on {
-            self.wl_take(mid);
+            self.wl_take_ast(mid, ap);
         }
-        return self.modules[mid as usize].ast.get();
+        return ap;
     }
 
     /// Module `mid`'s syntax and resolutions without its write lock (`module_ast_const`): what a scan
     /// over every module reads before it picks a candidate; both are frozen in a parallel stage.
-    pub(package) const fn module_syntax(self: &Self, mid: ModuleId) *const Ast {
+    pub(package) const fn module_syntax(self: &Self, mid: ModuleId) *const Ast
+        panics if mid as int >= self.modules.view().len()
+    {
         return self.modules[mid as usize].ast.get();
+    }
+
+    pub(package) fn wl_init(self: &mut Self) {
+        self.wl_got.get_mut().assign_fill(self.modules.len(), 0);
+        self.wl_on = true;
     }
 
     // Take module `mid`'s write lock when the running task holds the engine lock and not yet the
     // module's lock.
-    fn wl_take(self: &Self, mid: ModuleId) {
+    fn wl_take_ast(self: &Self, mid: ModuleId, ap: *mut Ast) {
         let eng = unsafe atomic::load_usize(self.wl_eng.get(), 0);
         if eng == 0 || eng != Ast::itok() {
             return;
         }
-        let a = unsafe &mut *self.modules[mid as usize].ast.get();
+        let a = unsafe &mut *ap;
         if a.wl_held() {
             return;
         }
         a.wl_wait();
-        unsafe (*self.wl_got.get()).push(mid);
+        let got = unsafe &mut *self.wl_got.get();
+        if mid as usize < got.len() {
+            got.set(mid as usize, 1);
+        }
     }
 
     /// Before the running task waits for the engine lock: release the module write lock it holds
@@ -5595,10 +5606,13 @@ extend Package {
     pub(package) fn wl_eng_end(self: &Self) {
         unsafe atomic::store_usize(self.wl_eng.get(), 0, 0);
         let got = unsafe &mut *self.wl_got.get();
-        for i in 0..got.len() {
-            unsafe (*self.modules[got[i] as usize].ast.get()).wl_leave();
+        let n = got.len().min(self.modules.len());
+        for i in 0..n {
+            if got[i] != 0 {
+                got.set(i, 0);
+                unsafe (*self.modules[i].ast.get()).wl_leave();
+            }
         }
-        got.clear();
     }
 
     /// Whether interface method `f`'s first parameter is of type `Self` (behind references or

@@ -2453,14 +2453,14 @@ fn prove_reach(
     for _ in 0..nitems + 1 {
         for i in scanned..keep.kept.len() {
             let b = &keep.kept.at(i).body;
-            for k in 0..b.blocks.len() {
-                let t = &b.blocks.at(k).term;
+            for k in 0..b.blocks_len() {
+                let t = &b.block(k as u32).term;
                 if t.kind == core::TM_CALL && t.callee.module as usize < n {
                     prove_queue(p, keep, &mut queued, &mut round, t.callee.module, t.callee.node);
                 }
             }
-            for k in 0..b.constants.len() {
-                let c = b.constants.at(k);
+            for k in 0..b.consts_len() {
+                let c = b.constant(k as u32);
                 if c.kind == core::CK_ITEM && c.item.module as usize < n {
                     prove_queue(p, keep, &mut queued, &mut round, c.item.module, c.item.node);
                 }
