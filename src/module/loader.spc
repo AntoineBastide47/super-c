@@ -39,6 +39,9 @@ pub(package) struct Module {
     pub(package) path: String, // "std::string"; the root module is its file stem (owned)
     pub(package) file: String, // filesystem path the source was read from (owned)
     pub(package) source: String, // file contents (owned; span offsets index into it)
+    /// Byte length of the original file in `source` before `gen_struct::append_src` appended
+    /// synthetic spans; `0xFFFFFFFF` when `source` has no synthetic suffix.
+    pub(package) orig_src_len: u32,
     /// `str_id(source)`: the content this build read, what the emit stamp, the prelude image and the
     /// per-TU cache record for the module.
     pub(package) src_id: u64,
@@ -65,12 +68,30 @@ pub(package) struct Module {
     pub(package) implicit_index: bool,
 }
 
+extend Module {
+    /// Original file source bytes, excluding any synthetic suffix appended by `gen_struct`.
+    pub(package) const fn orig_source(self: &Self) str {
+        if self.orig_src_len == 0xFFFFFFFF || self.orig_src_len as usize >= self.source.len() {
+            return self.source.as_str();
+        }
+        return self.source.as_str().slice(0, self.orig_src_len as usize);
+    }
+}
+
 /// `Module.pkg` values: std (the prelude, the runtime and `std::`), the `ffi/` bindings, the project (its
 /// root, `src/`, `tests/`, `bench/`), then one per `vendor/<name>`.
 pub(package) const PKG_STD: u16 = 0;
 pub(package) const PKG_FFI: u16 = 1;
 pub(package) const PKG_PROJECT: u16 = 2;
 pub(package) const PKG_VENDOR: u16 = 3;
+
+/// `Package::soa_kind` return tags for `std::collections::soa` container types.
+pub(package) const SOA_NONE: u8 = 0;
+pub(package) const SOA_DYN: u8 = 1;
+pub(package) const SOA_SLICE: u8 = 2;
+pub(package) const SOA_SLICE_MUT: u8 = 3;
+pub(package) const SOA_ARRAY: u8 = 4;
+pub(package) const SOA_AOSOA: u8 = 5;
 
 /// `lookup`'s asking module for a lookup the compiler makes itself: every exported item answers.
 pub(package) const FROM_ANY: u32 = 0xFFFFFFFF;
@@ -5963,6 +5984,7 @@ extend Package {
                 path: path,
                 file: file,
                 source: source,
+                orig_src_len: 0xFFFFFFFF,
                 src_id: src_id,
                 mtime: mtime,
                 ast: UnsafeCell::<Ast>::new(ast),
@@ -8806,5 +8828,90 @@ extend Package {
 
     fn is_gen_synth_slow(self: &Self, m: ModuleId, node: NodeId) bool {
         return self.gen_synth_items.len() != 0 && self.gen_synth_items.contains(&(m as u64 << 32 | node as u64));
+    }
+
+    /// Recognizes `std::collections::soa` container declarations (`PKG_STD` only); zero-cost when
+    /// no generative syntax is loaded.
+    @always_inline
+    pub(package) fn soa_kind(self: &Self, dm: ModuleId, dn: NodeId) u8 {
+        if !self.has_gen_syntax {
+            return SOA_NONE;
+        }
+        return self.soa_kind_slow(dm, dn);
+    }
+
+    fn soa_kind_slow(self: &Self, dm: ModuleId, dn: NodeId) u8 {
+        if dn == NODE_NONE || dm as usize >= self.modules.len() {
+            return SOA_NONE;
+        }
+        let mo = self.modules.at(dm as usize);
+        if mo.pkg != PKG_STD || !mo.has_ast || mo.path.as_str() != "std::collections::soa" {
+            return SOA_NONE;
+        }
+        let a = mo.ast.get_ref();
+        if a.at_const(dn).kind != NodeKind::NODE_STRUCT {
+            return SOA_NONE;
+        }
+        let nm = a.ext_name(dn);
+        if nm == NODE_NONE {
+            return SOA_NONE;
+        }
+        let sp = a.at_const(nm).as_data.name.text;
+        let s = mo.source.as_str().slice(sp.start as usize, sp.end as usize);
+        if s == "SoA" {
+            return SOA_DYN;
+        }
+        if s == "SoASlice" {
+            return SOA_SLICE;
+        }
+        if s == "SoASliceMut" {
+            return SOA_SLICE_MUT;
+        }
+        if s == "SoAArray" {
+            return SOA_ARRAY;
+        }
+        if s == "AoSoA" {
+            return SOA_AOSOA;
+        }
+        return SOA_NONE;
+    }
+
+    /// ModuleId of `std::collections::soa` when loaded, else `0xFFFF`.
+    pub(package) const fn soa_mod(self: &Self) ModuleId {
+        if !self.has_gen_syntax {
+            return 0xFFFF;
+        }
+        for m in 0..self.modules.len() {
+            let mo = self.modules.at(m);
+            if mo.pkg == PKG_STD && mo.has_ast && mo.path.as_str() == "std::collections::soa" {
+                return m as ModuleId;
+            }
+        }
+        return 0xFFFF;
+    }
+
+    /// Resolves a top-level helper function in `std::collections::soa` by name, or `NODE_NONE`.
+    pub(package) fn soa_helper(self: &Self, helper_name: str) DefId {
+        let sm = self.soa_mod();
+        if sm == 0xFFFF {
+            return DefId { module: 0, node: NODE_NONE };
+        }
+        let mo = self.modules.at(sm as usize);
+        let a = mo.ast.get_ref();
+        let src = mo.source.as_str();
+        let items = a.at_const(a.root).as_data.program.items;
+        for i in 0..items.len {
+            let it = unsafe a.list(items)[i as usize];
+            if a.at_const(it).kind == NodeKind::NODE_FUNCTION {
+                let nm = a.ext_name(it);
+                if nm != NODE_NONE {
+                    let sp = a.at_const(nm).as_data.name.text;
+                    if src.slice(sp.start as usize, sp.end as usize) == helper_name {
+                        return DefId { module: sm, node: it };
+                    }
+                }
+            }
+        }
+        return DefId { module: 0, node: NODE_NONE };
     }
 }

@@ -44,11 +44,14 @@ in place by move. Downstream stages never see sugar nodes.
   and constant attribute args. Rejected nodes carry `TYPE_ERROR` (suppressed downstream;
   `assert_no_error_type` rejects any surviving `TYPE_ERROR`).
 - `gen_struct::desugar_package` (`src/typechecker/gen_struct.spc`) runs right after typecheck
-  (instant no-op when `!Package::has_generative_structs()`): expands concrete generative structs
+  (instant no-op when `!Package::has_generative_structs()`): discovers generative instances
+  transitively across `mono`, `call_info`, and `Free::free`, expands concrete generative structs
   and struct-literal `inline for` blocks to plain concrete structs and methods in deterministic
-  order, remaps concrete uses across user modules, and populates `Package.gen_ty_map` /
-  `Package.gen_fn_map` (bridged by `InstGraph`, `Mangler`, `Lowerer`, `Interp`, `cemit`, and
-  `borrowck/facts.spc` for generic functions).
+  order, lowers first-class `std::collections::soa` syntax (recognized by `PKG_STD` declaration
+  identity via `Package::soa_kind`, with no user attribute) into disjoint `Slice`/`SliceMut`
+  column operations and tiled loops before borrowck/Core IR/LIR, remaps concrete uses across user
+  modules, and populates `Package.gen_ty_map` / `Package.gen_fn_map` (bridged by `InstGraph`,
+  `Mangler`, `Lowerer`, `Interp`, `cemit`, and `borrowck/facts.spc` for generic functions).
 - `discharge_obligations` verifies deferred reflection-bound obligations (`fields`/`variants`/
   `payloads`) across modules and generic interface defaults.
 - **Freeze point:** all semantic decision tables become read-only at typecheck completion; only

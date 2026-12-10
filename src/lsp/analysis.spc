@@ -150,7 +150,7 @@ fn drain_errors(e: &diag::Errors, m: u32, phase: u8, diags: &mut Vector<DiagRec>
 // the lexer + parser over its held source (cheap: only broken files) and harvest them.
 fn harvest_parse_errors(p: &loader::Package, i: usize, diags: &mut Vector<DiagRec>) {
     let m = p.modules.at(i);
-    let mut vsrc = m.source.clone();
+    let mut vsrc = String::from_str(m.orig_source());
     let mut lx = lex::Lexer::new(&mut vsrc, &m.file);
     lx.scan_tokens();
     if lx.has_errors() {
@@ -1059,7 +1059,7 @@ pub(package) fn recompile(
     // 1) the changed set: modules whose overlay text differs from the analyzed source.
     let mut changed = Vector::<usize>::new();
     for i in 0..n {
-        if ovk[i] >= 0 && ov_texts[ovk[i] as usize] != p.modules[i].source.as_str() {
+        if ovk[i] >= 0 && ov_texts[ovk[i] as usize] != p.modules[i].orig_source() {
             changed.push(i);
         }
     }
@@ -1134,7 +1134,7 @@ pub(package) fn recompile(
         let mut we: u32 = 0;
         let mut delta: i64 = 0;
         {
-            let os = p.modules[i].source.as_str();
+            let os = p.modules[i].orig_source();
             let nv = ov_texts[k];
             let mut p0: usize = 0;
             let maxp = if os.len() < nv.len() {
@@ -1182,6 +1182,7 @@ pub(package) fn recompile(
         p.modules[i].src_id = dutil::str_id(&ns9);
         p.modules[i].mtime = 0;
         p.modules[i].source = ns9;
+        p.modules[i].orig_src_len = 0xFFFFFFFF;
         p.platform_filter_module(i, target);
         stamp_shape(p.modules[i].ast.get_mut());
         let new_a = p.modules[i].ast.get_ref();
@@ -1754,14 +1755,26 @@ fn dep_visit(p: &mut loader::Package, set: &Vector<bool>, seen: &mut Vector<bool
 // analysis tables are empty until the module resolves and typechecks again.
 fn reparse_bodies(p: &mut loader::Package, i: usize) {
     let file = p.modules[i].file.clone();
-    let mut lx = lex::Lexer::new(&mut p.modules[i].source, &file);
-    lx.scan_tokens();
-    assert(!lx.has_errors(), "a parsed module lexes again");
-    let toks = lx.take_tokens();
-    let mut ps = par::Parser::new(toks, &p.modules[i].source, &file);
-    ps.build_ast();
-    assert(!ps.has_errors(), "a parsed module parses again");
-    let mut na = ps.take_ast();
+    let mut na = if p.modules[i].orig_src_len != 0xFFFFFFFF {
+        let mut rsrc = String::from_str(p.modules[i].orig_source());
+        let mut lx = lex::Lexer::new(&mut rsrc, &file);
+        lx.scan_tokens();
+        assert(!lx.has_errors(), "a parsed module lexes again");
+        let toks = lx.take_tokens();
+        let mut ps = par::Parser::new(toks, &rsrc, &file);
+        ps.build_ast();
+        assert(!ps.has_errors(), "a parsed module parses again");
+        ps.take_ast()
+    } else {
+        let mut lx = lex::Lexer::new(&mut p.modules[i].source, &file);
+        lx.scan_tokens();
+        assert(!lx.has_errors(), "a parsed module lexes again");
+        let toks = lx.take_tokens();
+        let mut ps = par::Parser::new(toks, &p.modules[i].source, &file);
+        ps.build_ast();
+        assert(!ps.has_errors(), "a parsed module parses again");
+        ps.take_ast()
+    };
     let _ = replace(&mut p.modules[i].ast.get_mut().b, replace(&mut na.b, BodyArena::new()));
     p.prune_build_sites(i);
 }
@@ -2779,6 +2792,7 @@ pub(package) struct ProbeSave {
     pub(package) ok: bool,
     pub(package) ast: Ast,
     pub(package) source: String,
+    pub(package) orig_src_len: u32,
     pub(package) src_id: u64,
     pub(package) mtime: i64,
 }
@@ -2787,7 +2801,14 @@ pub(package) struct ProbeSave {
 /// Leaves all other modules, package/item indexes, unused-item state, and body arenas untouched.
 /// When `ok` is true, the caller MUST call `probe_end` to restore the original module in O(1).
 pub(package) fn probe_begin(p: &mut loader::Package, target: i32, mi: usize, synth: str) ProbeSave {
-    let mut sv = ProbeSave { ok: false, ast: Ast::new(0), source: String::new(), src_id: 0, mtime: 0 };
+    let mut sv = ProbeSave {
+        ok: false,
+        ast: Ast::new(0),
+        source: String::new(),
+        orig_src_len: 0xFFFFFFFF,
+        src_id: 0,
+        mtime: 0,
+    };
     if mi >= p.modules.len() || !p.modules[mi].has_ast || p.modules[mi].prelude {
         return sv;
     }
@@ -2820,6 +2841,8 @@ pub(package) fn probe_begin(p: &mut loader::Package, target: i32, mi: usize, syn
     sv.ast = replace(p.modules[mi].ast.get_mut(), na);
     p.refresh_gen_syntax();
     sv.source = replace(&mut p.modules[mi].source, ns);
+    sv.orig_src_len = p.modules[mi].orig_src_len;
+    p.modules[mi].orig_src_len = 0xFFFFFFFF;
     sv.src_id = p.modules[mi].src_id;
     sv.mtime = p.modules[mi].mtime;
     p.modules[mi].ast.get_mut().module = mi as ModuleId;
@@ -2829,6 +2852,7 @@ pub(package) fn probe_begin(p: &mut loader::Package, target: i32, mi: usize, syn
     if old_sn == 0 || old_sh != new_a.shape_hash || old_sn != new_a.shape_nodes || old_sc != new_a.shape_children {
         let _ = replace(p.modules[mi].ast.get_mut(), replace(&mut sv.ast, Ast::new(0)));
         p.modules[mi].source = replace(&mut sv.source, String::new());
+        p.modules[mi].orig_src_len = sv.orig_src_len;
         p.refresh_gen_syntax();
         return sv;
     }
@@ -2836,6 +2860,7 @@ pub(package) fn probe_begin(p: &mut loader::Package, target: i32, mi: usize, syn
     if !lsp_resolve_module(p, mi, false, &mut scratch) {
         let _ = replace(p.modules[mi].ast.get_mut(), replace(&mut sv.ast, Ast::new(0)));
         p.modules[mi].source = replace(&mut sv.source, String::new());
+        p.modules[mi].orig_src_len = sv.orig_src_len;
         p.refresh_gen_syntax();
         return sv;
     }
@@ -2855,6 +2880,7 @@ pub(package) fn probe_end(p: &mut loader::Package, mi: usize, mut sv: ProbeSave)
     }
     let _ = replace(p.modules[mi].ast.get_mut(), replace(&mut sv.ast, Ast::new(0)));
     p.modules[mi].source = replace(&mut sv.source, String::new());
+    p.modules[mi].orig_src_len = sv.orig_src_len;
     p.modules[mi].src_id = sv.src_id;
     p.modules[mi].mtime = sv.mtime;
     p.set_module_states(mi, loader::IS_CHECKED);

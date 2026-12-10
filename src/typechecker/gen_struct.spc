@@ -30,7 +30,11 @@ fn sync_publish(p: &mut loader::Package) {
 }
 
 fn append_src(p: &mut loader::Package, m: ModuleId, text: str) tok::Span {
-    let s = &mut p.modules[m as usize].source;
+    let mo = &mut p.modules[m as usize];
+    if mo.orig_src_len == 0xFFFFFFFF {
+        mo.orig_src_len = mo.source.len() as u32;
+    }
+    let s = &mut mo.source;
     if s.len() == 0 || s.as_str()[s.len() - 1] != b'\n' {
         s.push_str("\n");
     }
@@ -514,6 +518,12 @@ extend GenCloner {
         );
         let ok = checker.tc_gen_src_fields(ty0, tok::Span::empty(), false, out);
         sync_publish(p);
+        if hm as usize < p.pub_map.len() && p.pub_map.at(hm as usize).len() != 0 {
+            let pm = p.pub_map.at(hm as usize);
+            for i in 0..out.len() {
+                out.index_mut(i).ty = pub_map1(pm, out.at(i).ty);
+            }
+        }
         return ok;
     }
 
@@ -601,8 +611,11 @@ extend GenCloner {
             unsafe str::from_raw(hsrc.ptr(), hsrc.len()),
             self.p,
         );
-        let lt = checker.lower_type_in(self.src_mod, tn);
+        let mut lt = checker.lower_type_in(self.src_mod, tn);
         sync_publish(p);
+        if hm as usize < p.pub_map.len() && p.pub_map.at(hm as usize).len() != 0 {
+            lt = pub_map1(p.pub_map.at(hm as usize), lt);
+        }
         return subst_pub_ty(p, lt, &self.gp[0], &self.ga[0], self.gn);
     }
 
@@ -1500,7 +1513,11 @@ fn subst_pub_ty(p: &mut loader::Package, t: TypeId, gp: *const DefId, ga: *const
     }
     if y.arr_like() {
         let ne = subst_pub_ty(p, y.as_data.arr.elem, gp, ga, gn);
-        let nl = pick(y.arr_sym(), subst_pub_ty(p, y.as_data.arr.len, gp, ga, gn), y.as_data.arr.len);
+        let nl = if y.arr_sym() {
+            subst_pub_ty(p, y.as_data.arr.len, gp, ga, gn)
+        } else {
+            y.as_data.arr.len
+        };
         if ne == y.as_data.arr.elem && nl == y.as_data.arr.len {
             return t;
         }
@@ -1551,16 +1568,23 @@ fn subst_pub_ty(p: &mut loader::Package, t: TypeId, gp: *const DefId, ga: *const
     return t;
 }
 
-fn deep_remap_ty(p: &mut loader::Package, t: TypeId, memo: &mut Map<TypeId, TypeId>) TypeId {
+fn deep_remap_ty(p: &mut loader::Package, t: TypeId, memo: &mut Vector<TypeId>) TypeId {
     if t == TYPE_NONE || t == TYPE_ERROR {
         return t;
     }
-    if let Some(v) = memo.get(&t) {
-        return *v;
+    let ti = t as usize;
+    if ti < memo.len() {
+        let cached = memo[ti];
+        if cached != TYPE_NONE {
+            return cached;
+        }
     }
     let direct = p.gen_ty_of(t);
     if direct != TYPE_NONE {
-        memo.insert(t, direct);
+        if ti >= memo.len() {
+            memo.resize_default(p.tt.deref().get_ref().len().max(ti + 1));
+        }
+        memo[ti] = direct;
         return direct;
     }
     let y = tt_get(p, t);
@@ -1574,7 +1598,11 @@ fn deep_remap_ty(p: &mut loader::Package, t: TypeId, memo: &mut Map<TypeId, Type
         }
     } else if y.arr_like() {
         let ne = deep_remap_ty(p, y.as_data.arr.elem, memo);
-        let nl = pick(y.arr_sym(), deep_remap_ty(p, y.as_data.arr.len, memo), y.as_data.arr.len);
+        let nl = if y.arr_sym() {
+            deep_remap_ty(p, y.as_data.arr.len, memo)
+        } else {
+            y.as_data.arr.len
+        };
         if ne != y.as_data.arr.elem || nl != y.as_data.arr.len {
             if y.arr_sym() {
                 res = p.tt.deref_mut().get_mut().intern_array_g(y.kind, ne, nl);
@@ -1628,7 +1656,10 @@ fn deep_remap_ty(p: &mut loader::Package, t: TypeId, memo: &mut Map<TypeId, Type
             res = p.tt.deref_mut().get_mut().intern_g(ny);
         }
     }
-    memo.insert(t, res);
+    if ti >= memo.len() {
+        memo.resize_default(p.tt.deref().get_ref().len().max(ti + 1));
+    }
+    memo[ti] = res;
     return res;
 }
 
@@ -1769,11 +1800,427 @@ const fn clear_mono_slot(a: &mut Ast, node: NodeId) {
     }
 }
 
-fn discover_transitive(p: &mut loader::Package, visited_mono: &mut Set<u64>) {
+fn call_info_mono_use(
+    p: &loader::Package,
+    a: &Ast,
+    call_node: NodeId,
+    ci_v: u64,
+    out_def: &mut DefId,
+    out_mu: &mut MonoUse,
+) bool {
+    let tgt = DefId { module: (ci_v >> 40) as ModuleId, node: (ci_v >> 8 & 0xFFFFFFFFu64) as NodeId };
+    if tgt.node == NODE_NONE || tgt.module as usize >= p.modules.len() || !p.modules[tgt.module as usize].has_ast {
+        return false;
+    }
+    let cn = a.at_const(call_node);
+    if cn.kind != NodeKind::NODE_CALL {
+        return false;
+    }
+    let callee_id = cn.as_data.call.callee;
+    if callee_id == NODE_NONE || a.at_const(callee_id).kind != NodeKind::NODE_MEMBER {
+        return false;
+    }
+    let mut rty = a.type_of(a.at_const(callee_id).as_data.member.object);
+    if rty == TYPE_NONE {
+        return false;
+    }
+    let mut ry = tt_get(p, rty);
+    if ry.kind == TypeKind::TYPE_REFERENCE || ry.kind == TypeKind::TYPE_POINTER {
+        rty = ry.as_data.elem;
+        if rty == TYPE_NONE {
+            return false;
+        }
+        ry = tt_get(p, rty);
+    }
+    if ry.kind != TypeKind::TYPE_INSTANCE {
+        return false;
+    }
+    let it = tt_inst(p, ry.as_data.inst);
+    let mut u = MonoUse { node: call_node, args: [TYPE_NONE; 8], n: 0 };
+    for k in 0..it.n {
+        if u.n < 8 {
+            unsafe u.args[u.n as usize] = unsafe it.args[k as usize];
+            u.n += 1;
+        }
+    }
+    let ms = a.mono_slot(call_node);
+    if ms != 0 {
+        let own = *a.mono.at((ms - 1) as usize);
+        let mut gp_tmp: [NodeId; 8] = [NODE_NONE; 8];
+        let ng_tot = p.modules[tgt.module as usize].ast.get_ref().fn_enclosing_generics(tgt.node, &mut gp_tmp[0]);
+        if u.n as u32 + own.n as u32 == ng_tot {
+            for k in 0..own.n {
+                if u.n < 8 {
+                    unsafe u.args[u.n as usize] = unsafe own.args[k as usize];
+                    u.n += 1;
+                }
+            }
+        }
+    }
+    if u.n == 0 {
+        return false;
+    }
+    *out_def = tgt;
+    *out_mu = u;
+    return true;
+}
+
+struct FnSpanEntry {
+    start: u32,
+    end: u32,
+    node: NodeId,
+}
+
+struct ModDiscCache {
+    gen_tys_ready: bool,
+    gen_tys: Vector<TypeId>,
+    free_ready: bool,
+    free_by_decl: Map<NodeId, Vector<NodeId>>,
+    calls_ready: bool,
+    calls_by_fn: Map<NodeId, Vector<u32>>,
+    call_defs: Vector<DefId>,
+    call_mus: Vector<MonoUse>,
+}
+
+extend ModDiscCache {
+    fn new() ModDiscCache {
+        return ModDiscCache {
+            gen_tys_ready: false,
+            gen_tys: Vector::<TypeId>::new(),
+            free_ready: false,
+            free_by_decl: Map::<NodeId, Vector<NodeId>>::new(),
+            calls_ready: false,
+            calls_by_fn: Map::<NodeId, Vector<u32>>::new(),
+            call_defs: Vector::<DefId>::new(),
+            call_mus: Vector::<MonoUse>::new(),
+        };
+    }
+}
+
+fn decl_mentions_gen(
+    p: &loader::Package,
+    dm: ModuleId,
+    dn: NodeId,
+    ty_cache: &mut Vector<u8>,
+    decl_cache: &mut Map<u64, u8>,
+) bool {
+    if dn == NODE_NONE || dm as usize >= p.modules.len() || !p.modules[dm as usize].has_ast {
+        return false;
+    }
+    let key = dm as u64 << 32 | dn as u64;
+    if let Some(v) = decl_cache.get(&key) {
+        return *v == 2;
+    }
+    decl_cache.insert(key, 1);
+    let da = p.modules[dm as usize].ast.get_ref();
+    if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
+        return false;
+    }
+    let agg = unsafe da.ext(dn).aggregate;
+    if agg.is_generative {
+        decl_cache.insert(key, 2);
+        return true;
+    }
+    for fi in 0..agg.members.len {
+        let fid = unsafe da.list(agg.members)[fi as usize];
+        if da.at_const(fid).kind == NodeKind::NODE_FIELD {
+            let ft = da.type_of(fid);
+            if ty_mentions_gen(p, ft, ty_cache, decl_cache) {
+                decl_cache.insert(key, 2);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn ty_mentions_gen(p: &loader::Package, t: TypeId, ty_cache: &mut Vector<u8>, decl_cache: &mut Map<u64, u8>) bool {
+    if t == TYPE_NONE || t == TYPE_ERROR {
+        return false;
+    }
+    let g_len = p.tt.deref().get_ref().len();
+    if t as usize >= g_len {
+        return false;
+    }
+    if ty_cache.len() < g_len {
+        ty_cache.resize_default(g_len);
+    }
+    let c = ty_cache[t as usize];
+    if c != 0 {
+        return c == 2;
+    }
+    ty_cache[t as usize] = 1;
+    let y = tt_get(p, t);
+    let mut res = false;
+    if y.kind == TypeKind::TYPE_STRUCT {
+        res = decl_mentions_gen(p, y.module, y.as_data.decl, ty_cache, decl_cache);
+    } else if y.kind == TypeKind::TYPE_INSTANCE || y.kind == TypeKind::TYPE_DYN || y.kind == TypeKind::TYPE_ASSOC {
+        let it = tt_inst(p, y.as_data.inst);
+        if y.kind == TypeKind::TYPE_INSTANCE && decl_mentions_gen(p, it.module, it.decl, ty_cache, decl_cache) {
+            res = true;
+        } else {
+            for k in 0..it.n {
+                if ty_mentions_gen(p, unsafe it.args[k as usize], ty_cache, decl_cache) {
+                    res = true;
+                    break;
+                }
+            }
+        }
+    } else if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE {
+        res = ty_mentions_gen(p, y.as_data.elem, ty_cache, decl_cache);
+    } else if y.arr_like() {
+        res = ty_mentions_gen(p, y.as_data.arr.elem, ty_cache, decl_cache);
+    } else if y.kind == TypeKind::TYPE_FUNCTION && y.fn_sig() {
+        let it = tt_inst(p, y.as_data.inst);
+        for k in 0..it.n {
+            if ty_mentions_gen(p, unsafe it.args[k as usize], ty_cache, decl_cache) {
+                res = true;
+                break;
+            }
+        }
+    }
+    ty_cache[t as usize] = if res {
+        2
+    } else {
+        1
+    };
+    return res;
+}
+
+fn disc_fn_span(ca: &Ast, fid: NodeId) FnSpanEntry {
+    let mut sp = ca.at_const(fid).span;
+    if ca.at_const(fid).kind == NodeKind::NODE_FUNCTION {
+        let bnode = ca.ext(fid).function.body;
+        if bnode != NODE_NONE && bnode != NODE_BODY_MASK {
+            let bsp = ca.at_const(bnode).span;
+            if bsp.end > sp.end {
+                sp.end = bsp.end;
+            }
+        }
+    }
+    return FnSpanEntry { start: sp.start, end: sp.end, node: fid };
+}
+
+const fn disc_find_enclosing_fn(spans: &Vector<FnSpanEntry>, ns: tok::Span) NodeId {
+    if spans.len() == 0 {
+        return NODE_NONE;
+    }
+    let mut lo: usize = 0;
+    let mut hi: usize = spans.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if spans.at(mid).start <= ns.start {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return NODE_NONE;
+    }
+    let e = spans.at(lo - 1);
+    if ns.start >= e.start && ns.end <= e.end {
+        return e.node;
+    }
+    return NODE_NONE;
+}
+
+fn ensure_mod_free_fns(p: &loader::Package, dm: ModuleId, mc: &mut ModDiscCache) {
+    if mc.free_ready {
+        return;
+    }
+    mc.free_ready = true;
+    let da = p.modules[dm as usize].ast.get_ref();
+    let items = da.at_const(da.root).as_data.program.items;
+    let src = p.modules[dm as usize].source.as_str();
+    for item_i in 0..items.len {
+        let eid = unsafe da.list(items)[item_i as usize];
+        if da.at_const(eid).kind != NodeKind::NODE_EXTEND {
+            continue;
+        }
+        let ed = unsafe da.ext(eid).extend_def;
+        if ed.interface_type == NODE_NONE {
+            continue;
+        }
+        let td = da.resolution_def(ed.target_type);
+        if td.module != dm || td.node == NODE_NONE {
+            continue;
+        }
+        for mi in 0..ed.items.len {
+            let mid = unsafe da.list(ed.items)[mi as usize];
+            if da.at_const(mid).kind != NodeKind::NODE_FUNCTION {
+                continue;
+            }
+            let mn = da.ext_name(mid);
+            let ms = da.at_const(mn).as_data.name.text;
+            if src.slice(ms.start as usize, ms.end as usize) == "free" {
+                if let Some(v) = mc.free_by_decl.get_mut(&td.node) {
+                    v.push(mid);
+                } else {
+                    let mut v = Vector::<NodeId>::new();
+                    v.push(mid);
+                    mc.free_by_decl.insert(td.node, v);
+                }
+            }
+        }
+    }
+}
+
+fn ensure_mod_gen_tys(
+    p: &loader::Package,
+    m: ModuleId,
+    mc: &mut ModDiscCache,
+    ty_cache: &mut Vector<u8>,
+    decl_cache: &mut Map<u64, u8>,
+) {
+    if mc.gen_tys_ready {
+        return;
+    }
+    mc.gen_tys_ready = true;
+    let ca = p.modules[m as usize].ast.get_ref();
+    let mut seen = Set::<TypeId>::new();
+    for i in 0..ca.types.len() {
+        let t = *ca.types.at(i);
+        if t != TYPE_NONE && !seen.contains(&t) {
+            seen.insert(t);
+            if !tt_get(p, t).concrete && ty_mentions_gen(p, t, ty_cache, decl_cache) {
+                mc.gen_tys.push(t);
+            }
+        }
+    }
+    for i in 0..ca.b.types.len() {
+        let t = *ca.b.types.at(i);
+        if t != TYPE_NONE && !seen.contains(&t) {
+            seen.insert(t);
+            if !tt_get(p, t).concrete && ty_mentions_gen(p, t, ty_cache, decl_cache) {
+                mc.gen_tys.push(t);
+            }
+        }
+    }
+}
+
+fn ensure_mod_calls(p: &loader::Package, m: ModuleId, mc: &mut ModDiscCache) {
+    if mc.calls_ready {
+        return;
+    }
+    mc.calls_ready = true;
+    let ca = p.modules[m as usize].ast.get_ref();
+    let items = ca.at_const(ca.root).as_data.program.items;
+    let mut spans = Vector::<FnSpanEntry>::new();
+    for item_i in 0..items.len {
+        let id = unsafe ca.list(items)[item_i as usize];
+        let k = ca.at_const(id).kind;
+        if k == NodeKind::NODE_FUNCTION {
+            let e = disc_fn_span(ca, id);
+            if e.end > e.start {
+                spans.push(e);
+            }
+        } else if k == NodeKind::NODE_EXTEND {
+            let ed = unsafe ca.ext(id).extend_def;
+            for mi in 0..ed.items.len {
+                let mid = unsafe ca.list(ed.items)[mi as usize];
+                if ca.at_const(mid).kind == NodeKind::NODE_FUNCTION {
+                    let e = disc_fn_span(ca, mid);
+                    if e.end > e.start {
+                        spans.push(e);
+                    }
+                }
+            }
+        } else if k == NodeKind::NODE_INTERFACE {
+            let idf = ca.ext(id).interface_def;
+            for mi in 0..idf.items.len {
+                let mid = unsafe ca.list(idf.items)[mi as usize];
+                if ca.at_const(mid).kind == NodeKind::NODE_FUNCTION {
+                    let e = disc_fn_span(ca, mid);
+                    if e.end > e.start {
+                        spans.push(e);
+                    }
+                }
+            }
+        }
+    }
+    // Insertion sort by `start` (items are already in source order except rare appends).
+    for i in 1..spans.len() {
+        let key = *spans.at(i);
+        let mut j = i;
+        while j > 0 && spans.at(j - 1).start > key.start {
+            spans.set(j, *spans.at(j - 1));
+            j -= 1;
+        }
+        spans.set(j, key);
+    }
+    if spans.len() == 0 {
+        return;
+    }
+    for i in 0..ca.mono.len() {
+        let u2 = *ca.mono.at(i);
+        if u2.n == 0 {
+            continue;
+        }
+        let fn_id = disc_find_enclosing_fn(&spans, ca.at_const(u2.node).span);
+        if fn_id == NODE_NONE {
+            continue;
+        }
+        let tgt2 = mono_target_def(ca, u2.node);
+        if tgt2.node == NODE_NONE {
+            continue;
+        }
+        let cidx = mc.call_defs.len() as u32;
+        mc.call_defs.push(tgt2);
+        mc.call_mus.push(u2);
+        if let Some(v) = mc.calls_by_fn.get_mut(&fn_id) {
+            v.push(cidx);
+        } else {
+            let mut v = Vector::<u32>::new();
+            v.push(cidx);
+            mc.calls_by_fn.insert(fn_id, v);
+        }
+    }
+    for ck in ca.call_info.keys() {
+        let cid = *ck;
+        let fn_id = disc_find_enclosing_fn(&spans, ca.at_const(cid).span);
+        if fn_id == NODE_NONE {
+            continue;
+        }
+        if let Some(vp) = ca.call_info.get(ck) {
+            let mut tgt2 = DefId { module: 0, node: NODE_NONE };
+            let mut u2 = MonoUse { node: NODE_NONE, args: [TYPE_NONE; 8], n: 0 };
+            if call_info_mono_use(p, ca, cid, *vp, &mut tgt2, &mut u2) {
+                let cidx = mc.call_defs.len() as u32;
+                mc.call_defs.push(tgt2);
+                mc.call_mus.push(u2);
+                if let Some(v) = mc.calls_by_fn.get_mut(&fn_id) {
+                    v.push(cidx);
+                } else {
+                    let mut v = Vector::<u32>::new();
+                    v.push(cidx);
+                    mc.calls_by_fn.insert(fn_id, v);
+                }
+            }
+        }
+    }
+}
+
+fn discover_transitive(
+    p: &mut loader::Package,
+    visited_mono: &mut Set<u64>,
+    round: u32,
+    modified_mods: &Set<ModuleId>,
+    prev_tt_len: &mut usize,
+) {
+    let mut ty_cache = Vector::<u8>::new();
+    let mut decl_cache = Map::<u64, u8>::new();
+    let mut mod_caches = Vector::<ModDiscCache>::with_capacity(p.modules.len());
+    for _ in 0..p.modules.len() {
+        mod_caches.push(ModDiscCache::new());
+    }
     let mut work_def = Vector::<DefId>::new();
     let mut work_mu = Vector::<MonoUse>::new();
     for m in 0..p.modules.len() {
         if !is_user_mod(p, m as ModuleId) {
+            continue;
+        }
+        if round > 0 && !modified_mods.contains(&(m as ModuleId)) {
             continue;
         }
         let a = p.modules[m].ast.get_ref();
@@ -1802,10 +2249,126 @@ fn discover_transitive(p: &mut loader::Package, visited_mono: &mut Set<u64>) {
                 work_mu.push(u);
             }
         }
+        for ck in a.call_info.keys() {
+            if let Some(vp) = a.call_info.get(ck) {
+                let ci_v = *vp;
+                let mut tgt = DefId { module: 0, node: NODE_NONE };
+                let mut u = MonoUse { node: NODE_NONE, args: [TYPE_NONE; 8], n: 0 };
+                if !call_info_mono_use(p, a, *ck, ci_v, &mut tgt, &mut u) {
+                    continue;
+                }
+                let mut concrete = true;
+                let mut h: u64 = (tgt.module as u64).wrapping_mul(1099511628211u64) ^ tgt.node as u64;
+                for k in 0..u.n {
+                    let arg = unsafe u.args[k as usize];
+                    if arg == TYPE_NONE || !tt_get(p, arg).concrete {
+                        concrete = false;
+                        break;
+                    }
+                    h = (h ^ arg as u64).wrapping_mul(1099511628211u64);
+                }
+                if concrete && !visited_mono.contains(&h) {
+                    visited_mono.insert(h);
+                    work_def.push(tgt);
+                    work_mu.push(u);
+                }
+            }
+        }
     }
-    for wi in 0..work_mu.len() {
+    // Also discover generative struct types nested inside concrete `TYPE_INSTANCE` structs
+    // (e.g. `SoA<Particle>` -> `SoAPtrs<Particle>`, `AoSoA<Particle, 8>` -> `AoSoATile<Particle, 8>`),
+    // and enqueue their `Free::free` methods (invoked implicitly by drop glue, not in user `mono`).
+    let mut inst_tys = Vector::<TypeId>::new();
+    {
+        let g = p.tt.deref().get_ref();
+        let tid_start = if *prev_tt_len > 1 {
+            *prev_tt_len
+        } else {
+            1
+        };
+        for tid in tid_start..g.len() {
+            let y = *g.at(tid);
+            if y.kind == TypeKind::TYPE_INSTANCE && y.concrete {
+                inst_tys.push(tid as TypeId);
+            }
+        }
+        *prev_tt_len = g.len();
+    }
+    for ii in 0..inst_tys.len() {
+        let t = inst_tys[ii];
+        let y = tt_get(p, t);
+        let it = tt_inst(p, y.as_data.inst);
+        let dm = it.module;
+        let dn = it.decl;
+        if dm as usize >= p.modules.len() || !p.modules[dm as usize].has_ast {
+            continue;
+        }
+        let h: u64 = 0x9E3779B97F4A7C15u64 ^ (t as u64).wrapping_mul(1099511628211u64);
+        if visited_mono.contains(&h) {
+            continue;
+        }
+        visited_mono.insert(h);
+        if !decl_mentions_gen(p, dm, dn, &mut ty_cache, &mut decl_cache) {
+            continue;
+        }
+        let mut gp = [DefId { module: 0, node: NODE_NONE }; 8];
+        let mut ga = [TYPE_NONE; 8];
+        let mut gn: i32 = 0;
+        let mut ftys = Vector::<TypeId>::new();
+        {
+            let da = p.modules[dm as usize].ast.get_ref();
+            if da.at_const(dn).kind != NodeKind::NODE_STRUCT || unsafe da.ext(dn).aggregate.is_generative {
+                continue;
+            }
+            let agg = unsafe da.ext(dn).aggregate;
+            while gn < agg.generics.len as i32 && gn < it.n as i32 && gn < 8 {
+                gp[gn as usize] = DefId { module: dm, node: unsafe da.list(agg.generics)[gn as usize] };
+                ga[gn as usize] = unsafe it.args[gn as usize];
+                gn += 1;
+            }
+            for fi in 0..agg.members.len {
+                let fid = unsafe da.list(agg.members)[fi as usize];
+                if da.at_const(fid).kind == NodeKind::NODE_FIELD {
+                    let ft = da.type_of(fid);
+                    if ft != TYPE_NONE && !tt_get(p, ft).concrete && ty_mentions_gen(
+                        p,
+                        ft,
+                        &mut ty_cache,
+                        &mut decl_cache,
+                    ) {
+                        ftys.push(ft);
+                    }
+                }
+            }
+        }
+        for fi in 0..ftys.len() {
+            let _ = subst_pub_ty(p, ftys[fi], &gp[0], &ga[0], gn);
+        }
+        ensure_mod_free_fns(p, dm, mod_caches.index_mut(dm as usize));
+        if let Some(free_fns) = mod_caches.at(dm as usize).free_by_decl.get(&dn) {
+            for fi in 0..free_fns.len() {
+                let mid = *free_fns.at(fi);
+                let tgt_f = DefId { module: dm, node: mid };
+                let mut hf: u64 = (tgt_f.module as u64).wrapping_mul(1099511628211u64) ^ tgt_f.node as u64;
+                let mut u_f = MonoUse { node: mid, args: [TYPE_NONE; 8], n: it.n };
+                for k in 0..it.n {
+                    let a_k = unsafe it.args[k as usize];
+                    unsafe u_f.args[k as usize] = a_k;
+                    hf = (hf ^ a_k as u64).wrapping_mul(1099511628211u64);
+                }
+                if !visited_mono.contains(&hf) {
+                    visited_mono.insert(hf);
+                    work_def.push(tgt_f);
+                    work_mu.push(u_f);
+                }
+            }
+        }
+    }
+    let mut wi: usize = 0;
+    while wi < work_mu.len() && wi < 8192 {
         let tgt = *work_def.at(wi);
         let u = *work_mu.at(wi);
+        wi += 1;
         if tgt.module as usize >= p.modules.len() || !p.modules[tgt.module as usize].has_ast {
             continue;
         }
@@ -1822,24 +2385,43 @@ fn discover_transitive(p: &mut loader::Package, visited_mono: &mut Set<u64>) {
             ga[gn as usize] = unsafe u.args[gn as usize];
             gn += 1;
         }
-        let mut tys = Vector::<TypeId>::new();
-        {
-            let ca = p.modules[tgt.module as usize].ast.get_ref();
-            for i in 0..ca.types.len() {
-                let t = *ca.types.at(i);
-                if t != TYPE_NONE && !tt_get(p, t).concrete {
-                    tys.push(t);
-                }
-            }
-            for i in 0..ca.b.types.len() {
-                let t = *ca.b.types.at(i);
-                if t != TYPE_NONE && !tt_get(p, t).concrete {
-                    tys.push(t);
-                }
-            }
+        let tm = tgt.module as usize;
+        ensure_mod_gen_tys(p, tgt.module, mod_caches.index_mut(tm), &mut ty_cache, &mut decl_cache);
+        ensure_mod_calls(p, tgt.module, mod_caches.index_mut(tm));
+        let ngt = mod_caches.at(tm).gen_tys.len();
+        for i in 0..ngt {
+            let gt = mod_caches.at(tm).gen_tys[i];
+            let _ = subst_pub_ty(p, gt, &gp[0], &ga[0], gn);
         }
-        for i in 0..tys.len() {
-            let _ = subst_pub_ty(p, tys[i], &gp[0], &ga[0], gn);
+        if let Some(cidxs) = mod_caches.at(tm).calls_by_fn.get(&tgt.node) {
+            let nc = cidxs.len();
+            for i in 0..nc {
+                let cidx = (*cidxs.at(i)) as usize;
+                let tgt2 = *mod_caches.at(tm).call_defs.at(cidx);
+                let u2 = *mod_caches.at(tm).call_mus.at(cidx);
+                let mut su = MonoUse { node: u2.node, args: [TYPE_NONE; 8], n: u2.n };
+                let mut concrete = true;
+                let mut h2: u64 = (tgt2.module as u64).wrapping_mul(1099511628211u64) ^ tgt2.node as u64;
+                for k in 0..u2.n {
+                    let raw_a = unsafe u2.args[k as usize];
+                    let sa = if raw_a != TYPE_NONE {
+                        subst_pub_ty(p, raw_a, &gp[0], &ga[0], gn)
+                    } else {
+                        TYPE_NONE
+                    };
+                    if sa == TYPE_NONE || !tt_get(p, sa).concrete {
+                        concrete = false;
+                        break;
+                    }
+                    unsafe su.args[k as usize] = sa;
+                    h2 = (h2 ^ sa as u64).wrapping_mul(1099511628211u64);
+                }
+                if concrete && !visited_mono.contains(&h2) {
+                    visited_mono.insert(h2);
+                    work_def.push(tgt2);
+                    work_mu.push(su);
+                }
+            }
         }
     }
 }
@@ -2051,7 +2633,8 @@ fn gen_ty_if_known(p: &loader::Package, raw: TypeId) TypeId {
 }
 
 fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<DefId>>) {
-    let mut ty_memo = Map::<TypeId, TypeId>::new();
+    let mut ty_memo = Vector::<TypeId>::new();
+    ty_memo.resize_default(p.tt.deref().get_ref().len());
     for m in 0..p.modules.len() {
         if !is_user_mod(p, m as ModuleId) {
             continue;
@@ -2062,103 +2645,132 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
         let mut call_fixes = Vector::<(NodeId, DefId, u8)>::new();
         let mut op_fixes = Vector::<(NodeId, DefId)>::new();
         let mut redir_mono = Map::<NodeId, DefId>::new();
-        for k in 0..n_ci_nodes {
-            let nid = Ast::nth_id_n(nb, k);
+        let mut cand_calls = Vector::<(NodeId, ModuleId, NodeId, u8, NodeId)>::new();
+        {
             let ast_r = p.modules[m].ast.get_ref();
-            let nk = ast_r.at_const(nid).kind;
-            if let Some(ov) = ast_r.op_method.get(&nid) {
-                let fmod = (*ov >> 32) as ModuleId;
-                let fdecl = (*ov & 0xFFFFFFFFu64) as NodeId;
-                let ext = unsafe (*p.module_ast_const(fmod)).container_of(fdecl);
-                if ext != NODE_NONE && p.is_gen_tmpl_ext(fmod, ext) {
-                    let sub = if nk == NodeKind::NODE_BINARY {
-                        ast_r.at_const(nid).as_data.binary.left
-                    } else if nk == NodeKind::NODE_UNARY {
-                        ast_r.at_const(nid).as_data.unary.operand
-                    } else if nk == NodeKind::NODE_INDEX {
-                        ast_r.at_const(nid).as_data.index.object
-                    } else {
-                        NODE_NONE
-                    };
-                    let oty = pick(sub != NODE_NONE, strip_ref_ptr(p, ast_r.type_of(sub)), TYPE_NONE);
-                    if oty != TYPE_NONE {
-                        let sfn = p.gen_fn_of(fmod, fdecl, oty);
-                        if sfn.node != NODE_NONE {
-                            op_fixes.push((nid, sfn));
-                            redir_mono.insert(nid, sfn);
+            for ok_k in ast_r.op_method.keys() {
+                let nid = *ok_k;
+                if let Some(ov) = ast_r.op_method.get(ok_k) {
+                    let fmod = (*ov >> 32) as ModuleId;
+                    let fdecl = (*ov & 0xFFFFFFFFu64) as NodeId;
+                    let ext = unsafe (*p.module_ast_const(fmod)).container_of(fdecl);
+                    if ext != NODE_NONE && p.is_gen_tmpl_ext(fmod, ext) {
+                        let nk = ast_r.at_const(nid).kind;
+                        let sub = if nk == NodeKind::NODE_BINARY {
+                            ast_r.at_const(nid).as_data.binary.left
+                        } else if nk == NodeKind::NODE_UNARY {
+                            ast_r.at_const(nid).as_data.unary.operand
+                        } else if nk == NodeKind::NODE_INDEX {
+                            ast_r.at_const(nid).as_data.index.object
+                        } else {
+                            NODE_NONE
+                        };
+                        let oty = if sub != NODE_NONE {
+                            strip_ref_ptr(p, ast_r.type_of(sub))
+                        } else {
+                            TYPE_NONE
+                        };
+                        if oty != TYPE_NONE {
+                            let sfn = p.gen_fn_of(fmod, fdecl, oty);
+                            if sfn.node != NODE_NONE {
+                                op_fixes.push((nid, sfn));
+                                redir_mono.insert(nid, sfn);
+                            }
                         }
                     }
                 }
             }
-            if nk != NodeKind::NODE_CALL {
-                continue;
-            }
-            if let Some(ci_v) = ast_r.call_info.get(&nid) {
-                let fmod = (*ci_v >> 40) as ModuleId;
-                let fdecl = (*ci_v >> 8 & 0xFFFFFFFFu64) as NodeId;
-                let skip = (*ci_v & 0xFFu64) as u8;
-                let fa = p.module_ast_const(fmod);
-                let ext = unsafe (*fa).container_of(fdecl);
-                if ext == NODE_NONE || !p.is_gen_tmpl_ext(fmod, ext) {
+            for ck in ast_r.call_info.keys() {
+                let nid = *ck;
+                if ast_r.at_const(nid).kind != NodeKind::NODE_CALL {
                     continue;
                 }
-                let td = unsafe (*fa).resolution_def((*fa).ext(ext).extend_def.target_type);
-                let callee = ast_r.at_const(nid).as_data.call.callee;
-                let cn = *ast_r.at_const(callee);
-                let mut orig_ty = orig_ty_from_mu(p, td, ast_r.type_args(nid));
-                if orig_ty == TYPE_NONE {
-                    orig_ty = orig_ty_from_mu(p, td, ast_r.type_args(callee));
-                }
-                if orig_ty == TYPE_NONE && cn.kind == NodeKind::NODE_MEMBER {
-                    let ob = cn.as_data.member.object;
-                    if unsafe cn.as_data.member.path {
-                        orig_ty = orig_ty_from_mu(p, td, ast_r.type_args(ob));
-                        if orig_ty == TYPE_NONE {
-                            let mut rq = ob;
-                            if ast_r.at_const(rq).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
-                                orig_ty = gen_ty_if_known(p, ast_r.type_of(rq));
-                                rq = ast_r.at_const(rq).as_data.specialization.expression;
-                            }
-                            if orig_ty == TYPE_NONE {
-                                orig_ty = gen_ty_if_known(p, ast_r.type_of(rq));
-                            }
-                        }
-                    } else {
-                        orig_ty = gen_ty_if_known(p, ast_r.type_of(ob));
+                if let Some(ci_v) = ast_r.call_info.get(ck) {
+                    let fmod = (*ci_v >> 40) as ModuleId;
+                    let fdecl = (*ci_v >> 8 & 0xFFFFFFFFu64) as NodeId;
+                    let skip = (*ci_v & 0xFFu64) as u8;
+                    let fa = p.module_ast_const(fmod);
+                    let ext = unsafe (*fa).container_of(fdecl);
+                    if ext != NODE_NONE && p.is_gen_tmpl_ext(fmod, ext) {
+                        cand_calls.push((nid, fmod, fdecl, skip, ext));
                     }
                 }
-                if orig_ty == TYPE_NONE && cn.kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
-                    let inner = cn.as_data.specialization.expression;
-                    orig_ty = orig_ty_from_mu(p, td, ast_r.type_args(inner));
-                    if orig_ty == TYPE_NONE && ast_r.at_const(inner).kind == NodeKind::NODE_MEMBER {
+            }
+        }
+        for cci in 0..cand_calls.len() {
+            let (nid, fmod, fdecl, skip, ext) = *cand_calls.at(cci);
+            let td = unsafe (*p.module_ast_const(fmod)).resolution_def(
+                (*p.module_ast_const(fmod)).ext(ext).extend_def.target_type,
+            );
+            let (callee, cn) = {
+                let ast_r = p.modules[m].ast.get_ref();
+                let c = ast_r.at_const(nid).as_data.call.callee;
+                (c, *ast_r.at_const(c))
+            };
+            let mut orig_ty = {
+                let mu = p.modules[m].ast.get_ref().type_args(nid);
+                orig_ty_from_mu(p, td, mu)
+            };
+            if orig_ty == TYPE_NONE {
+                let mu = p.modules[m].ast.get_ref().type_args(callee);
+                orig_ty = orig_ty_from_mu(p, td, mu);
+            }
+            if orig_ty == TYPE_NONE && cn.kind == NodeKind::NODE_MEMBER {
+                let ob = cn.as_data.member.object;
+                if unsafe cn.as_data.member.path {
+                    let mu = p.modules[m].ast.get_ref().type_args(ob);
+                    orig_ty = orig_ty_from_mu(p, td, mu);
+                    if orig_ty == TYPE_NONE {
+                        let ast_r = p.modules[m].ast.get_ref();
+                        let mut rq = ob;
+                        if ast_r.at_const(rq).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
+                            orig_ty = gen_ty_if_known(p, ast_r.type_of(rq));
+                            rq = ast_r.at_const(rq).as_data.specialization.expression;
+                        }
+                        if orig_ty == TYPE_NONE {
+                            orig_ty = gen_ty_if_known(p, ast_r.type_of(rq));
+                        }
+                    }
+                } else {
+                    orig_ty = gen_ty_if_known(p, p.modules[m].ast.get_ref().type_of(ob));
+                }
+            }
+            if orig_ty == TYPE_NONE && cn.kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
+                let inner = cn.as_data.specialization.expression;
+                let mu = p.modules[m].ast.get_ref().type_args(inner);
+                orig_ty = orig_ty_from_mu(p, td, mu);
+                if orig_ty == TYPE_NONE {
+                    let ast_r = p.modules[m].ast.get_ref();
+                    if ast_r.at_const(inner).kind == NodeKind::NODE_MEMBER {
                         orig_ty = gen_ty_if_known(p, ast_r.type_of(ast_r.at_const(inner).as_data.member.object));
                     }
                 }
-                if orig_ty == TYPE_NONE && td.node != NODE_NONE && unsafe (*p.module_ast_const(td.module)).ext(td.node).aggregate.generics.len == 0 {
-                    orig_ty = p.tt.deref_mut().get_mut().intern_g(
-                        Ty {
-                            kind: TYPE_STRUCT,
-                            qualifier: 0,
-                            concrete: true,
-                            module: td.module,
-                            as_data: TyAs { decl: td.node },
-                        },
-                    );
-                }
-                if orig_ty != TYPE_NONE {
-                    let sfn = p.gen_fn_of(fmod, fdecl, orig_ty);
-                    if sfn.node != NODE_NONE {
-                        call_fixes.push((nid, sfn, skip));
-                        redir_mono.insert(nid, sfn);
-                        redir_mono.insert(callee, sfn);
-                        if cn.kind == NodeKind::NODE_MEMBER && unsafe cn.as_data.member.path {
-                            redir_mono.insert(cn.as_data.member.object, sfn);
-                        } else if cn.kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
-                            let inner = cn.as_data.specialization.expression;
-                            redir_mono.insert(inner, sfn);
-                            if ast_r.at_const(inner).kind == NodeKind::NODE_MEMBER && unsafe ast_r.at_const(inner).as_data.member.path {
-                                redir_mono.insert(ast_r.at_const(inner).as_data.member.object, sfn);
-                            }
+            }
+            if orig_ty == TYPE_NONE && td.node != NODE_NONE && unsafe (*p.module_ast_const(td.module)).ext(td.node).aggregate.generics.len == 0 {
+                orig_ty = p.tt.deref_mut().get_mut().intern_g(
+                    Ty {
+                        kind: TYPE_STRUCT,
+                        qualifier: 0,
+                        concrete: true,
+                        module: td.module,
+                        as_data: TyAs { decl: td.node },
+                    },
+                );
+            }
+            if orig_ty != TYPE_NONE {
+                let sfn = p.gen_fn_of(fmod, fdecl, orig_ty);
+                if sfn.node != NODE_NONE {
+                    call_fixes.push((nid, sfn, skip));
+                    redir_mono.insert(nid, sfn);
+                    redir_mono.insert(callee, sfn);
+                    if cn.kind == NodeKind::NODE_MEMBER && unsafe cn.as_data.member.path {
+                        redir_mono.insert(cn.as_data.member.object, sfn);
+                    } else if cn.kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
+                        let inner = cn.as_data.specialization.expression;
+                        redir_mono.insert(inner, sfn);
+                        let ast_r = p.modules[m].ast.get_ref();
+                        if ast_r.at_const(inner).kind == NodeKind::NODE_MEMBER && unsafe ast_r.at_const(inner).as_data.member.path {
+                            redir_mono.insert(ast_r.at_const(inner).as_data.member.object, sfn);
                         }
                     }
                 }
@@ -2191,21 +2803,34 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
             }
         }
         // 2. Deep-remap `Ast.types` and `Ast.b.types`.
-        for i in 0..p.modules[m].ast.get_ref().types.len() {
+        let mut any_ty_remapped = false;
+        let nt = p.modules[m].ast.get_ref().types.len();
+        for i in 0..nt {
             let t0 = *p.modules[m].ast.get_ref().types.at(i);
             if t0 != TYPE_NONE {
-                let t1 = deep_remap_ty(p, t0, &mut ty_memo);
+                let t1 = if t0 as usize < ty_memo.len() && ty_memo[t0 as usize] != TYPE_NONE {
+                    ty_memo[t0 as usize]
+                } else {
+                    deep_remap_ty(p, t0, &mut ty_memo)
+                };
                 if t1 != t0 {
                     p.modules[m].ast.get_mut().types.set(i, t1);
+                    any_ty_remapped = true;
                 }
             }
         }
-        for i in 0..p.modules[m].ast.get_ref().b.types.len() {
+        let nbt = p.modules[m].ast.get_ref().b.types.len();
+        for i in 0..nbt {
             let t0 = *p.modules[m].ast.get_ref().b.types.at(i);
             if t0 != TYPE_NONE {
-                let t1 = deep_remap_ty(p, t0, &mut ty_memo);
+                let t1 = if t0 as usize < ty_memo.len() && ty_memo[t0 as usize] != TYPE_NONE {
+                    ty_memo[t0 as usize]
+                } else {
+                    deep_remap_ty(p, t0, &mut ty_memo)
+                };
                 if t1 != t0 {
                     p.modules[m].ast.get_mut().b.types.set(i, t1);
+                    any_ty_remapped = true;
                 }
             }
         }
@@ -2219,34 +2844,36 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
             }
         }
         p.modules[m].ast.get_mut().gen_field_refs.clear();
-        for k in 0..n_ci_nodes {
-            let nid = Ast::nth_id_n(nb, k);
-            let ast_r = p.modules[m].ast.get_ref();
-            let nk = ast_r.at_const(nid).kind;
-            let tgt_node = if nk == NodeKind::NODE_STRUCT_INITIALIZER {
-                ast_r.at_const(nid).as_data.struct_initializer.ty
-            } else if nk == NodeKind::NODE_PATTERN_STRUCT {
-                ast_r.at_const(nid).as_data.pattern.name
-            } else {
-                NODE_NONE
-            };
-            if tgt_node == NODE_NONE {
-                continue;
-            }
-            let cur = ast_r.resolution_def(tgt_node);
-            if cur.node == NODE_NONE {
-                continue;
-            }
-            let ca = p.module_ast_const(cur.module);
-            if unsafe (*ca).at_const(cur.node).kind == NodeKind::NODE_STRUCT && unsafe (*ca).ext(cur.node).aggregate.is_generative {
-                let sty = ast_r.type_of(nid);
-                if sty != TYPE_NONE {
-                    let y = tt_get(p, sty);
-                    if y.kind == TypeKind::TYPE_STRUCT {
-                        p.modules[m].ast.get_mut().set_resolution_def(
-                            tgt_node,
-                            DefId { module: y.module, node: y.as_data.decl },
-                        );
+        if any_ty_remapped {
+            for k in 0..n_ci_nodes {
+                let nid = Ast::nth_id_n(nb, k);
+                let ast_r = p.modules[m].ast.get_ref();
+                let nk = ast_r.at_const(nid).kind;
+                let tgt_node = if nk == NodeKind::NODE_STRUCT_INITIALIZER {
+                    ast_r.at_const(nid).as_data.struct_initializer.ty
+                } else if nk == NodeKind::NODE_PATTERN_STRUCT {
+                    ast_r.at_const(nid).as_data.pattern.name
+                } else {
+                    NODE_NONE
+                };
+                if tgt_node == NODE_NONE {
+                    continue;
+                }
+                let cur = ast_r.resolution_def(tgt_node);
+                if cur.node == NODE_NONE {
+                    continue;
+                }
+                let ca = p.module_ast_const(cur.module);
+                if unsafe (*ca).at_const(cur.node).kind == NodeKind::NODE_STRUCT && unsafe (*ca).ext(cur.node).aggregate.is_generative {
+                    let sty = ast_r.type_of(nid);
+                    if sty != TYPE_NONE {
+                        let y = tt_get(p, sty);
+                        if y.kind == TypeKind::TYPE_STRUCT {
+                            p.modules[m].ast.get_mut().set_resolution_def(
+                                tgt_node,
+                                DefId { module: y.module, node: y.as_data.decl },
+                            );
+                        }
                     }
                 }
             }
@@ -2269,11 +2896,11 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
                 let fa = p.module_ast_const(tgt.module);
                 let ext = unsafe (*fa).container_of(tgt.node);
                 if ext != NODE_NONE && p.is_gen_synth(tgt.module, ext) {
-                    let fg = pick(
-                        unsafe (*fa).at_const(tgt.node).kind == NodeKind::NODE_FUNCTION,
-                        (unsafe (*fa).ext(tgt.node).function.generics.len) as u8,
-                        0u8,
-                    );
+                    let fg = if unsafe (*fa).at_const(tgt.node).kind == NodeKind::NODE_FUNCTION {
+                        (unsafe (*fa).ext(tgt.node).function.generics.len) as u8
+                    } else {
+                        0u8
+                    };
                     if fg == 0 {
                         u.n = 0;
                         p.modules[m].ast.get_mut().mono.set(i, u);
@@ -2361,26 +2988,33 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
                 unsafe p.modules[m].ast.get_mut().deref_uses.index_mut(i).recv[k as usize] = r1;
             }
         }
+        let mut used_changed = false;
         for i in 0..p.modules[m].ast.get_ref().used.len() {
             let u0 = p.modules[m].ast.get_ref().used[i];
-            p.modules[m].ast.get_mut().used[i] = deep_remap_ty(p, u0, &mut ty_memo);
-        }
-        // Rebuild `used_bits`.
-        let ast = p.modules[m].ast.get_mut();
-        ast.used_bits.clear();
-        if ast.used.len() != 0 {
-            let mut max_w: usize = 0;
-            for i in 0..ast.used.len() {
-                let w = (ast.used[i] >> 6) as usize;
-                if w > max_w {
-                    max_w = w;
-                }
+            let u1 = deep_remap_ty(p, u0, &mut ty_memo);
+            if u1 != u0 {
+                p.modules[m].ast.get_mut().used[i] = u1;
+                used_changed = true;
             }
-            ast.used_bits.resize_default(max_w + 1);
-            for i in 0..ast.used.len() {
-                let id = ast.used[i];
-                let w = (id >> 6) as usize;
-                ast.used_bits[w] = ast.used_bits[w] | 1u64 << (id & 63) as u64;
+        }
+        if used_changed {
+            // Rebuild `used_bits`.
+            let ast = p.modules[m].ast.get_mut();
+            ast.used_bits.clear();
+            if ast.used.len() != 0 {
+                let mut max_w: usize = 0;
+                for i in 0..ast.used.len() {
+                    let w = (ast.used[i] >> 6) as usize;
+                    if w > max_w {
+                        max_w = w;
+                    }
+                }
+                ast.used_bits.resize_default(max_w + 1);
+                for i in 0..ast.used.len() {
+                    let id = ast.used[i];
+                    let w = (id >> 6) as usize;
+                    ast.used_bits[w] = ast.used_bits[w] | 1u64 << (id & 63) as u64;
+                }
             }
         }
     }
@@ -2403,8 +3037,9 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
     let mut name_seq: u32 = 0;
     let mut ok = true;
 
+    let mut prev_tt_len: usize = 1;
     for _round in 0..64 {
-        discover_transitive(p, &mut visited_mono);
+        discover_transitive(p, &mut visited_mono, _round as u32, &modified_mods, &mut prev_tt_len);
         let new_tys = discover_new_gen_tys(p);
         let mut pending = Vector::<PendingCheck>::new();
 
@@ -2471,6 +3106,13 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
                 }
             }
             sync_publish(p);
+            if tmpl_mod as usize < p.pub_map.len() && p.pub_map.at(tmpl_mod as usize).len() != 0 {
+                let pm = p.pub_map.at(tmpl_mod as usize);
+                for fi in 0..fields_copy.len() {
+                    fields_copy.index_mut(fi).ty = pub_map1(pm, fields_copy.at(fi).ty);
+                    fields_copy.index_mut(fi).src_ty = pub_map1(pm, fields_copy.at(fi).src_ty);
+                }
+            }
             if !exp_ok {
                 continue;
             }
@@ -2698,7 +3340,14 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
 
         // 3. Unroll concrete user struct literals containing `NODE_FIELD_FOR`/`NODE_FIELD_IF`.
         let did_unroll = unroll_user_struct_lits(p, &mut unrolled_lits, &mut modified_mods, &mut pending);
-        if pending.len() == 0 && !did_unroll {
+        // 3.5. Lower first-class SoA/AoSoA syntax (`s.x`, `s[i].x`, `s[i]`, `s[i] = v`, `for p in s`)
+        // once all generative structs are synthesized or alongside user unrolls.
+        let did_soa = if pending.len() == 0 && !did_unroll {
+            desugar_soa_syntax(p, &mut modified_mods, &mut pending)
+        } else {
+            false
+        };
+        if pending.len() == 0 && !did_unroll && !did_soa {
             break;
         }
 
@@ -2744,13 +3393,1545 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
         }
     }
     p.build_index();
-    gitems::build_serial(p);
-    let sps = gitems::spans_all(p);
-    let mut tedges = Vector::<u64>::new();
-    for m in 0..n {
-        gitems::module_edges(p, m, &sps, &mut tedges, gitems::BODY_EDGE);
+    if modified_mods.len() != 0 {
+        gitems::open(p);
+        let sps = gitems::spans_all(p);
+        let mut tedges = Vector::<u64>::new();
+        let mut pre_edges = Vector::<u64>::new();
+        for m in 0..n {
+            let e0 = tedges.len();
+            gitems::module_edges(p, m, &sps, &mut tedges, gitems::BODY_EDGE);
+            if m >= p.root_module as usize {
+                for ei in e0..tedges.len() {
+                    pre_edges.push(tedges[ei] & ~gitems::BODY_EDGE);
+                }
+                gitems::builtin_edges(p, m, &sps, &mut pre_edges);
+            }
+        }
+        gitems::build(p, &pre_edges);
+        gitems::build_final(p, &tedges);
     }
-    gitems::build_final(p, &tedges);
     sync_publish(p);
     return true;
+}
+
+// --- First-class SoA / AoSoA AST desugaring (`std::collections::soa`) ---
+
+fn soa_is_pure_place(ast: &Ast, id0: NodeId) bool {
+    let mut id = ast.peel(id0, false);
+    for _d in 0..16 {
+        let nd = *ast.at_const(id);
+        if nd.kind == NodeKind::NODE_IDENTIFIER {
+            return true;
+        }
+        if nd.kind == NodeKind::NODE_MEMBER && !unsafe nd.as_data.member.path {
+            id = ast.peel(nd.as_data.member.object, false);
+            continue;
+        }
+        if nd.kind == NodeKind::NODE_UNARY && unsafe nd.as_data.unary.op == tt::TokenType::Star {
+            id = ast.peel(nd.as_data.unary.operand, false);
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn soa_is_tuple_struct(p: &loader::Package, elem_ty: TypeId) bool {
+    if elem_ty == TYPE_NONE || elem_ty == TYPE_ERROR {
+        return false;
+    }
+    let y = tt_get(p, elem_ty);
+    let mut dm: ModuleId = 0;
+    let mut dn = NODE_NONE;
+    if y.kind == TypeKind::TYPE_STRUCT {
+        dm = y.module;
+        dn = y.as_data.decl;
+    } else if y.kind == TypeKind::TYPE_INSTANCE {
+        let it = tt_inst(p, y.as_data.inst);
+        dm = it.module;
+        dn = it.decl;
+    } else {
+        return false;
+    }
+    let a = p.module_ast_const(dm);
+    return unsafe (*a).at_const(dn).kind == NodeKind::NODE_STRUCT && unsafe (*a).ext(dn).aggregate.is_tuple;
+}
+
+fn soa_is_fn_def(p: &loader::Package, d: DefId) bool {
+    if d.node == NODE_NONE || d.module as usize >= p.modules.len() || !p.modules[d.module as usize].has_ast {
+        return false;
+    }
+    return unsafe (*p.module_ast_const(d.module)).at_const(d.node).kind == NodeKind::NODE_FUNCTION;
+}
+
+fn soa_field_name(p: &loader::Package, m: ModuleId, mname: NodeId, is_tup: bool) String {
+    let sp = p.modules[m as usize].ast.get_ref().at_const(mname).as_data.name.text;
+    let raw = p.modules[m as usize].source.as_str().slice(sp.start as usize, sp.end as usize);
+    if is_tup {
+        return format("_{}", raw);
+    }
+    return String::from(raw);
+}
+
+fn soa_mk_ref_ident(p: &mut loader::Package, m: ModuleId, name: str, target: DefId) NodeId {
+    let id = mk_ident(p, m, name);
+    let ast = p.modules[m as usize].ast.get_mut();
+    ast.grow_sidetables();
+    ast.set_resolution_def(id, target);
+    return id;
+}
+
+fn soa_mk_usize_lit(p: &mut loader::Package, m: ModuleId, val: i64) NodeId {
+    let s = format("{}usize", val);
+    return mk_lit(p, m, &s, tt::TokenType::IntegerLiteral);
+}
+
+fn soa_mk_const_expr(p: &mut loader::Package, m: ModuleId, w_ty: TypeId) NodeId {
+    let y = tt_get(p, w_ty);
+    if y.kind == TypeKind::TYPE_CONST {
+        return soa_mk_usize_lit(p, m, y.as_data.value);
+    }
+    if y.kind == TypeKind::TYPE_GENERIC {
+        let nm = def_name_str(p, y.module, y.as_data.decl);
+        return soa_mk_ref_ident(p, m, &nm, DefId { module: y.module, node: y.as_data.decl });
+    }
+    return soa_mk_usize_lit(p, m, 0);
+}
+
+fn soa_mk_member(p: &mut loader::Package, m: ModuleId, obj: NodeId, field: str, sp: tok::Span) NodeId {
+    let mem = mk_ident(p, m, field);
+    return p.modules[m as usize].ast.get_mut().add(
+        Node {
+            kind: NODE_MEMBER,
+            span: sp,
+            as_data: NodeAs {
+                member: MemberData { object: obj, member: mem, path: false, targs: NodeList { start: 0, len: 0 } },
+            },
+        },
+    );
+}
+
+fn soa_mk_addr(p: &mut loader::Package, m: ModuleId, opnd: NodeId, is_mut: bool, sp: tok::Span) NodeId {
+    let q = pick(is_mut, TypeQualifier::TYPE_QUAL_MUT, TypeQualifier::TYPE_QUAL_NONE);
+    return p.modules[m as usize].ast.get_mut().add(
+        Node {
+            kind: NODE_UNARY,
+            span: sp,
+            as_data: NodeAs { unary: UnaryData { op: tt::TokenType::Ampersand, operand: opnd, qualifier: q } },
+        },
+    );
+}
+
+fn soa_mk_deref(p: &mut loader::Package, m: ModuleId, opnd: NodeId, sp: tok::Span) NodeId {
+    return p.modules[m as usize].ast.get_mut().add(
+        Node {
+            kind: NODE_UNARY,
+            span: sp,
+            as_data: NodeAs { unary: UnaryData { op: tt::TokenType::Star, operand: opnd, qualifier: TYPE_QUAL_NONE } },
+        },
+    );
+}
+
+fn soa_mk_bin(p: &mut loader::Package, m: ModuleId, op: tt::TokenType, l: NodeId, r: NodeId, sp: tok::Span) NodeId {
+    return p.modules[m as usize].ast.get_mut().add(
+        Node { kind: NODE_BINARY, span: sp, as_data: NodeAs { binary: BinaryData { op: op, left: l, right: r } } },
+    );
+}
+
+fn soa_mk_index(p: &mut loader::Package, m: ModuleId, obj: NodeId, idx: NodeId, sp: tok::Span) NodeId {
+    return p.modules[m as usize].ast.get_mut().add(
+        Node { kind: NODE_INDEX, span: sp, as_data: NodeAs { index: IndexData { object: obj, index: idx } } },
+    );
+}
+
+fn soa_mk_call(p: &mut loader::Package, m: ModuleId, callee: NodeId, args: &Vector<NodeId>, sp: tok::Span) NodeId {
+    let ast = p.modules[m as usize].ast.get_mut();
+    let al = commit_vec(ast, args);
+    return ast.add(Node { kind: NODE_CALL, span: sp, as_data: NodeAs { call: CallData { callee: callee, args: al } } });
+}
+
+fn soa_mk_helper_call(p: &mut loader::Package, m: ModuleId, hname: str, args: &Vector<NodeId>, sp: tok::Span) NodeId {
+    let hdef = p.soa_helper(hname);
+    let callee = soa_mk_ref_ident(p, m, hname, hdef);
+    return soa_mk_call(p, m, callee, args, sp);
+}
+
+fn soa_mk_method_call(
+    p: &mut loader::Package,
+    m: ModuleId,
+    obj: NodeId,
+    mname: str,
+    args: &Vector<NodeId>,
+    sp: tok::Span,
+) NodeId {
+    let callee = soa_mk_member(p, m, obj, mname, sp);
+    return soa_mk_call(p, m, callee, args, sp);
+}
+
+fn soa_mk_let(p: &mut loader::Package, m: ModuleId, name: str, val: NodeId, is_mut: bool, sp: tok::Span) NodeId {
+    let nm = mk_ident(p, m, name);
+    let ast = p.modules[m as usize].ast.get_mut();
+    let ln = ast.add(
+        Node {
+            kind: NODE_LET,
+            span: sp,
+            as_data: NodeAs { let_stmt: LetData { name: nm, ty: NODE_NONE, value: val, is_mutable: is_mut } },
+        },
+    );
+    ast.grow_sidetables();
+    return ln;
+}
+
+fn soa_mk_expr_stmt(p: &mut loader::Package, m: ModuleId, val: NodeId, semi: bool, sp: tok::Span) NodeId {
+    return p.modules[m as usize].ast.get_mut().add(
+        Node {
+            kind: NODE_EXPRESSION_STATEMENT,
+            span: sp,
+            as_data: NodeAs { single: SingleData { value: val, semi: semi } },
+        },
+    );
+}
+
+fn soa_mk_block(p: &mut loader::Package, m: ModuleId, stmts: &Vector<NodeId>, sp: tok::Span) NodeId {
+    let ast = p.modules[m as usize].ast.get_mut();
+    let sl = commit_vec(ast, stmts);
+    return ast.add(Node { kind: NODE_BLOCK, span: sp, as_data: NodeAs { block: BlockData { statements: sl } } });
+}
+
+fn soa_mk_range(p: &mut loader::Package, m: ModuleId, start: NodeId, end: NodeId, sp: tok::Span) NodeId {
+    return p.modules[m as usize].ast.get_mut().add(
+        Node {
+            kind: NODE_RANGE,
+            span: sp,
+            as_data: NodeAs { pattern_range: PatternRangeData { start: start, end: end, inclusive: false } },
+        },
+    );
+}
+
+fn soa_mk_for(
+    p: &mut loader::Package,
+    m: ModuleId,
+    var_name: str,
+    iter: NodeId,
+    body: NodeId,
+    label: tok::Span,
+    sp: tok::Span,
+) NodeId {
+    let bn = mk_ident(p, m, var_name);
+    let ast = p.modules[m as usize].ast.get_mut();
+    let fn_id = ast.add_ext(
+        NodeKind::NODE_FOR,
+        sp,
+        NodeExt { for_stmt: ForData { binding: bn, iterable: iter, body: body, label: label, consumes: false } },
+    );
+    ast.grow_sidetables();
+    return fn_id;
+}
+
+/// Builds a column-slice expression (`[]F` or `[]mut F`) for `s_expr.<fname>` on `SoA` / `SoASlice` / `SoASliceMut`.
+fn soa_build_col_slice(
+    p: &mut loader::Package,
+    m: ModuleId,
+    s_expr: NodeId,
+    kind: u8,
+    is_mut: bool,
+    fname: str,
+    sp: tok::Span,
+) NodeId {
+    let pure = soa_is_pure_place(p.modules[m as usize].ast.get_ref(), s_expr);
+    if pure {
+        let p_ptr = p as *mut loader::Package;
+        let mut cloner = GenCloner::new(p_ptr, m, m);
+        let s2 = cloner.clone_node(s_expr);
+        p.modules[m as usize].ast.get_mut().grow_sidetables();
+        let cols_n = soa_mk_member(p, m, s_expr, "cols", sp);
+        let col_f = soa_mk_member(p, m, cols_n, fname, sp);
+        let arg0 = soa_mk_addr(p, m, col_f, is_mut && kind != loader::SOA_SLICE, sp);
+        let arg1 = soa_mk_member(p, m, s2, "len", sp);
+        let hname = if kind == loader::SOA_SLICE {
+            "_soa_const_col_slice"
+        } else if is_mut {
+            "_soa_col_slice_mut"
+        } else {
+            "_soa_col_slice"
+        };
+        let mut args = Vector::<NodeId>::with_capacity(2);
+        args.push(arg0);
+        args.push(arg1);
+        return soa_mk_helper_call(p, m, hname, &args, sp);
+    }
+    let s_ty = p.modules[m as usize].ast.get_ref().type_of(s_expr);
+    let is_ref = s_ty != TYPE_NONE && tt_get(p, s_ty).kind == TypeKind::TYPE_REFERENCE;
+    if !is_ref && (kind == loader::SOA_SLICE || kind == loader::SOA_SLICE_MUT) {
+        // Non-place `SoASlice` / `SoASliceMut` (e.g. `s[lo..hi].x`): preserve `'a` through helper.
+        // Wrap a mutable range sub-slice in `&mut <s_expr>` so re-checking selects `index_range_mut`.
+        let s_val = if is_mut && kind == loader::SOA_SLICE_MUT && p.modules[m as usize].ast.get_ref().at_const(
+            p.modules[m as usize].ast.get_ref().peel(s_expr, false),
+        ).kind == NodeKind::NODE_INDEX {
+            soa_mk_addr(p, m, s_expr, true, sp)
+        } else {
+            s_expr
+        };
+        let s_let = soa_mk_let(p, m, "__soa_s", s_val, false, sp);
+        let s_def = DefId { module: m, node: s_let };
+        let r1 = soa_mk_ref_ident(p, m, "__soa_s", s_def);
+        let c1 = soa_mk_member(p, m, r1, "cols", sp);
+        let f1 = soa_mk_member(p, m, c1, fname, sp);
+        let p_let = soa_mk_let(p, m, "__soa_p", f1, false, sp);
+        let r2 = soa_mk_ref_ident(p, m, "__soa_s", s_def);
+        let l1 = soa_mk_member(p, m, r2, "len", sp);
+        let l_let = soa_mk_let(p, m, "__soa_l", l1, false, sp);
+        let hname = if kind == loader::SOA_SLICE {
+            "_soa_slice_col"
+        } else if is_mut {
+            "_soa_slice_col_mut"
+        } else {
+            "_soa_slice_mut_col"
+        };
+        let mut args = Vector::<NodeId>::with_capacity(3);
+        args.push(soa_mk_ref_ident(p, m, "__soa_s", s_def));
+        args.push(soa_mk_ref_ident(p, m, "__soa_p", DefId { module: m, node: p_let }));
+        args.push(soa_mk_ref_ident(p, m, "__soa_l", DefId { module: m, node: l_let }));
+        let call = soa_mk_helper_call(p, m, hname, &args, sp);
+        let mut stmts = Vector::<NodeId>::with_capacity(4);
+        stmts.push(s_let);
+        stmts.push(p_let);
+        stmts.push(l_let);
+        stmts.push(soa_mk_expr_stmt(p, m, call, false, sp));
+        return soa_mk_block(p, m, &stmts, sp);
+    }
+    // Reference expression (`get_soa().x`) or temporary owned `SoA`: bind once in a block.
+    let s_let = soa_mk_let(p, m, "__soa_s", s_expr, !is_ref && is_mut, sp);
+    let s_def = DefId { module: m, node: s_let };
+    let r1 = soa_mk_ref_ident(p, m, "__soa_s", s_def);
+    let b1 = if is_ref {
+        soa_mk_deref(p, m, r1, sp)
+    } else {
+        r1
+    };
+    let c1 = soa_mk_member(p, m, b1, "cols", sp);
+    let f1 = soa_mk_member(p, m, c1, fname, sp);
+    let arg0 = soa_mk_addr(p, m, f1, is_mut && kind != loader::SOA_SLICE, sp);
+    let r2 = soa_mk_ref_ident(p, m, "__soa_s", s_def);
+    let b2 = if is_ref {
+        soa_mk_deref(p, m, r2, sp)
+    } else {
+        r2
+    };
+    let arg1 = soa_mk_member(p, m, b2, "len", sp);
+    let hname = if kind == loader::SOA_SLICE {
+        "_soa_const_col_slice"
+    } else if is_mut {
+        "_soa_col_slice_mut"
+    } else {
+        "_soa_col_slice"
+    };
+    let mut args = Vector::<NodeId>::with_capacity(2);
+    args.push(arg0);
+    args.push(arg1);
+    let call = soa_mk_helper_call(p, m, hname, &args, sp);
+    let mut stmts = Vector::<NodeId>::with_capacity(2);
+    stmts.push(s_let);
+    stmts.push(soa_mk_expr_stmt(p, m, call, false, sp));
+    return soa_mk_block(p, m, &stmts, sp);
+}
+
+struct SoaForScan {
+    fields: Vector<String>,
+    uses_whole: bool,
+    breaks_this: bool,
+    continues_this: bool,
+}
+
+const fn soa_label_eq(src: str, a: tok::Span, b: tok::Span) bool {
+    if a.end <= a.start || b.end <= b.start {
+        return false;
+    }
+    return src.slice(a.start as usize, a.end as usize) == src.slice(b.start as usize, b.end as usize);
+}
+
+fn soa_push_unique_field(fs: &mut Vector<String>, name: str) {
+    for i in 0..fs.len() {
+        if fs.at(i).as_str() == name {
+            return;
+        }
+    }
+    fs.push(String::from(name));
+}
+
+fn soa_scan_for_node(
+    p: &loader::Package,
+    m: ModuleId,
+    nid: NodeId,
+    for_node: NodeId,
+    for_label: tok::Span,
+    is_tup: bool,
+    loop_depth: u32,
+    out: &mut SoaForScan,
+) {
+    if nid == NODE_NONE {
+        return;
+    }
+    let ast = p.modules[m as usize].ast.get_ref();
+    if !ast.valid(nid) {
+        return;
+    }
+    let nd = *ast.at_const(nid);
+    let src = p.modules[m as usize].source.as_str();
+    switch nd.kind {
+        NODE_IDENTIFIER => {
+            let d = ast.resolution_def(nid);
+            if d.module == m && d.node == for_node {
+                out.uses_whole = true;
+            }
+        },
+        NODE_MEMBER => {
+            let md = unsafe nd.as_data.member;
+            if !md.path && md.targs.len == 0 {
+                let obj = ast.peel(md.object, false);
+                let od = ast.resolution_def(obj);
+                if ast.at_const(obj).kind == NodeKind::NODE_IDENTIFIER && od.module == m && od.node == for_node {
+                    let rd = ast.resolution_def(md.member);
+                    if !soa_is_fn_def(p, rd) {
+                        let fnm = soa_field_name(p, m, md.member, is_tup);
+                        soa_push_unique_field(&mut out.fields, &fnm);
+                        return;
+                    }
+                    out.uses_whole = true;
+                    return;
+                }
+            }
+            if !md.path {
+                soa_scan_for_node(p, m, md.object, for_node, for_label, is_tup, loop_depth, out);
+            }
+        },
+        NODE_BREAK => {
+            let fl = nd.as_data.flow;
+            if fl.label.end > fl.label.start {
+                if soa_label_eq(src, fl.label, for_label) {
+                    out.breaks_this = true;
+                }
+            } else if loop_depth == 0 {
+                out.breaks_this = true;
+            }
+            soa_scan_for_node(p, m, fl.value, for_node, for_label, is_tup, loop_depth, out);
+        },
+        NODE_CONTINUE => {
+            let fl = nd.as_data.flow;
+            if fl.label.end > fl.label.start {
+                if soa_label_eq(src, fl.label, for_label) {
+                    out.continues_this = true;
+                }
+            } else if loop_depth == 0 {
+                out.continues_this = true;
+            }
+        },
+        NODE_BLOCK => {
+            let st = nd.as_data.block.statements;
+            for i in 0..st.len {
+                soa_scan_for_node(p, m, unsafe ast.list(st)[i as usize], for_node, for_label, is_tup, loop_depth, out);
+            }
+        },
+        NODE_LET => {
+            soa_scan_for_node(p, m, nd.as_data.let_stmt.value, for_node, for_label, is_tup, loop_depth, out);
+        },
+        NODE_EXPRESSION_STATEMENT | NODE_RETURN | NODE_DEFER => {
+            soa_scan_for_node(p, m, nd.as_data.single.value, for_node, for_label, is_tup, loop_depth, out);
+        },
+        NODE_UNARY => {
+            soa_scan_for_node(p, m, nd.as_data.unary.operand, for_node, for_label, is_tup, loop_depth, out);
+        },
+        NODE_BINARY | NODE_ASSIGNMENT => {
+            soa_scan_for_node(p, m, nd.as_data.binary.left, for_node, for_label, is_tup, loop_depth, out);
+            soa_scan_for_node(p, m, nd.as_data.binary.right, for_node, for_label, is_tup, loop_depth, out);
+        },
+        NODE_CALL => {
+            soa_scan_for_node(p, m, nd.as_data.call.callee, for_node, for_label, is_tup, loop_depth, out);
+            let al = nd.as_data.call.args;
+            for i in 0..al.len {
+                soa_scan_for_node(p, m, unsafe ast.list(al)[i as usize], for_node, for_label, is_tup, loop_depth, out);
+            }
+        },
+        NODE_INDEX => {
+            soa_scan_for_node(p, m, nd.as_data.index.object, for_node, for_label, is_tup, loop_depth, out);
+            soa_scan_for_node(p, m, nd.as_data.index.index, for_node, for_label, is_tup, loop_depth, out);
+        },
+        NODE_CAST => {
+            soa_scan_for_node(p, m, nd.as_data.cast.expression, for_node, for_label, is_tup, loop_depth, out);
+        },
+        NODE_IF => {
+            soa_scan_for_node(p, m, nd.as_data.if_stmt.condition, for_node, for_label, is_tup, loop_depth, out);
+            soa_scan_for_node(p, m, nd.as_data.if_stmt.then_branch, for_node, for_label, is_tup, loop_depth, out);
+            soa_scan_for_node(p, m, nd.as_data.if_stmt.else_branch, for_node, for_label, is_tup, loop_depth, out);
+        },
+        NODE_WHILE => {
+            soa_scan_for_node(p, m, nd.as_data.while_stmt.condition, for_node, for_label, is_tup, loop_depth, out);
+            soa_scan_for_node(p, m, nd.as_data.while_stmt.body, for_node, for_label, is_tup, loop_depth + 1, out);
+        },
+        NODE_FOR | NODE_INLINE_FOR | NODE_PARALLEL_FOR => {
+            let fd = unsafe ast.ext(nid).for_stmt;
+            soa_scan_for_node(p, m, fd.iterable, for_node, for_label, is_tup, loop_depth, out);
+            soa_scan_for_node(p, m, fd.body, for_node, for_label, is_tup, loop_depth + 1, out);
+        },
+        NODE_MATCH => {
+            soa_scan_for_node(p, m, nd.as_data.match_expr.value, for_node, for_label, is_tup, loop_depth, out);
+            let arms = nd.as_data.match_expr.arms;
+            for i in 0..arms.len {
+                let arm = unsafe ast.list(arms)[i as usize];
+                let ad = ast.at_const(arm).as_data.match_arm;
+                soa_scan_for_node(p, m, ad.guard, for_node, for_label, is_tup, loop_depth, out);
+                soa_scan_for_node(p, m, ad.body, for_node, for_label, is_tup, loop_depth, out);
+            }
+        },
+        NODE_ARRAY_LITERAL | NODE_TUPLE | NODE_INTERP => {
+            let el = nd.as_data.array_literal.elements;
+            for i in 0..el.len {
+                soa_scan_for_node(p, m, unsafe ast.list(el)[i as usize], for_node, for_label, is_tup, loop_depth, out);
+            }
+        },
+        NODE_STRUCT_INITIALIZER => {
+            let fs = nd.as_data.struct_initializer.fields;
+            for i in 0..fs.len {
+                let fi = unsafe ast.list(fs)[i as usize];
+                let fk = ast.at_const(fi).kind;
+                if fk == NodeKind::NODE_FIELD_INITIALIZER {
+                    soa_scan_for_node(
+                        p,
+                        m,
+                        ast.at_const(fi).as_data.field_initializer.value,
+                        for_node,
+                        for_label,
+                        is_tup,
+                        loop_depth,
+                        out,
+                    );
+                } else {
+                    soa_scan_for_node(p, m, fi, for_node, for_label, is_tup, loop_depth, out);
+                }
+            }
+        },
+        NODE_RANGE => {
+            soa_scan_for_node(p, m, nd.as_data.pattern_range.start, for_node, for_label, is_tup, loop_depth, out);
+            soa_scan_for_node(p, m, nd.as_data.pattern_range.end, for_node, for_label, is_tup, loop_depth, out);
+        },
+        NODE_CLOSURE => {
+            soa_scan_for_node(p, m, ast.ext(nid).closure.body, for_node, for_label, is_tup, loop_depth + 1, out);
+        },
+        NODE_GENERIC_SPECIALIZATION => {
+            soa_scan_for_node(p, m, nd.as_data.specialization.expression, for_node, for_label, is_tup, loop_depth, out);
+        },
+        NODE_LAUNCH => {
+            soa_scan_for_node(p, m, nd.as_data.single.value, for_node, for_label, is_tup, loop_depth + 1, out);
+        },
+        _ => {},
+    }
+}
+
+/// Rewrites `p.<f>` (and optionally `break`/`continue` for AoSoA 2-level loops, or whole `p` / `p = val`)
+/// inside a `for p in s` body.
+struct SoaBodyRewriter {
+    m: ModuleId,
+    for_node: NodeId,
+    for_label: tok::Span,
+    is_tup: bool,
+    // Mode: 0 = flat hoisted columns, 1 = AoSoA tile (`__tile.<f>[__l]`), 2 = whole-element fallback.
+    mode: u8,
+    kind: u8,
+    is_mut: bool,
+    w_ty: TypeId,
+    idx_for: NodeId,
+    soa_let: NodeId,
+    tile_let: NodeId,
+    col_names: Vector<String>,
+    col_lets: Vector<NodeId>,
+    // For AoSoA full-tile inner loop `break`/`continue` lowering:
+    rewrite_ctrl: bool,
+    broke_let: NodeId,
+    outer_label: tok::Span,
+}
+
+fn soa_rewrite_body(p: &mut loader::Package, rw: &SoaBodyRewriter, nid: NodeId, loop_depth: u32) {
+    if nid == NODE_NONE {
+        return;
+    }
+    let m = rw.m;
+    if !p.modules[m as usize].ast.get_ref().valid(nid) {
+        return;
+    }
+    let nd = *p.modules[m as usize].ast.get_ref().at_const(nid);
+    let sp = nd.span;
+    switch nd.kind {
+        NODE_ASSIGNMENT => {
+            let bd = unsafe nd.as_data.binary;
+            if rw.mode == 2 && bd.op == tt::TokenType::Equal {
+                let lhs = p.modules[m as usize].ast.get_ref().peel(bd.left, false);
+                let ld = p.modules[m as usize].ast.get_ref().resolution_def(lhs);
+                if p.modules[m as usize].ast.get_ref().at_const(lhs).kind == NodeKind::NODE_IDENTIFIER && ld.module == m && ld.node == rw.for_node {
+                    soa_rewrite_body(p, rw, bd.right, loop_depth);
+                    let sref = soa_mk_ref_ident(p, m, "__soa", DefId { module: m, node: rw.soa_let });
+                    let iref = soa_mk_ref_ident(p, m, "__soa_i", DefId { module: m, node: rw.idx_for });
+                    let mut args = Vector::<NodeId>::with_capacity(2);
+                    args.push(iref);
+                    args.push(bd.right);
+                    let callee = soa_mk_member(p, m, sref, "set", sp);
+                    let ast = p.modules[m as usize].ast.get_mut();
+                    let al = commit_vec(ast, &args);
+                    *ast.at(nid) = Node {
+                        kind: NODE_CALL,
+                        span: sp,
+                        as_data: NodeAs { call: CallData { callee: callee, args: al } },
+                    };
+                    return;
+                }
+            }
+            soa_rewrite_body(p, rw, bd.left, loop_depth);
+            soa_rewrite_body(p, rw, bd.right, loop_depth);
+        },
+        NODE_MEMBER => {
+            let md = unsafe nd.as_data.member;
+            if !md.path && md.targs.len == 0 {
+                let obj = p.modules[m as usize].ast.get_ref().peel(md.object, false);
+                let od = p.modules[m as usize].ast.get_ref().resolution_def(obj);
+                if p.modules[m as usize].ast.get_ref().at_const(obj).kind == NodeKind::NODE_IDENTIFIER && od.module == m && od.node == rw.for_node {
+                    let rd = p.modules[m as usize].ast.get_ref().resolution_def(md.member);
+                    if !soa_is_fn_def(p, rd) {
+                        let fnm = soa_field_name(p, m, md.member, rw.is_tup);
+                        let iref = soa_mk_ref_ident(p, m, "__soa_i", DefId { module: m, node: rw.idx_for });
+                        if rw.mode == 0 {
+                            let mut clet = NODE_NONE;
+                            for ci in 0..rw.col_names.len() {
+                                if rw.col_names.at(ci).as_str() == fnm.as_str() {
+                                    clet = rw.col_lets[ci];
+                                    break;
+                                }
+                            }
+                            let cref = soa_mk_ref_ident(p, m, "__col", DefId { module: m, node: clet });
+                            *p.modules[m as usize].ast.get_mut().at(nid) = Node {
+                                kind: NODE_INDEX,
+                                span: sp,
+                                as_data: NodeAs { index: IndexData { object: cref, index: iref } },
+                            };
+                            return;
+                        } else if rw.mode == 1 {
+                            let tref = soa_mk_ref_ident(p, m, "__tile", DefId { module: m, node: rw.tile_let });
+                            let tf = soa_mk_member(p, m, tref, &fnm, sp);
+                            *p.modules[m as usize].ast.get_mut().at(nid) = Node {
+                                kind: NODE_INDEX,
+                                span: sp,
+                                as_data: NodeAs { index: IndexData { object: tf, index: iref } },
+                            };
+                            return;
+                        } else {
+                            // Mode 2 (whole-element loop): direct column/tile field access on `__soa`.
+                            let sref = soa_mk_ref_ident(p, m, "__soa", DefId { module: m, node: rw.soa_let });
+                            if rw.kind == loader::SOA_ARRAY {
+                                let sf = soa_mk_member(p, m, sref, &fnm, sp);
+                                *p.modules[m as usize].ast.get_mut().at(nid) = Node {
+                                    kind: NODE_INDEX,
+                                    span: sp,
+                                    as_data: NodeAs { index: IndexData { object: sf, index: iref } },
+                                };
+                                return;
+                            }
+                            if rw.kind == loader::SOA_AOSOA {
+                                let w_expr1 = soa_mk_const_expr(p, m, rw.w_ty);
+                                let w_expr2 = soa_mk_const_expr(p, m, rw.w_ty);
+                                let one = soa_mk_usize_lit(p, m, 1);
+                                let mask = soa_mk_bin(p, m, tt::TokenType::Minus, w_expr2, one, sp);
+                                let iref2 = soa_mk_ref_ident(p, m, "__soa_i", DefId { module: m, node: rw.idx_for });
+                                let tidx = soa_mk_bin(p, m, tt::TokenType::Slash, iref, w_expr1, sp);
+                                let lidx = soa_mk_bin(p, m, tt::TokenType::Ampersand, iref2, mask, sp);
+                                let tiles_f = soa_mk_member(p, m, sref, "tiles", sp);
+                                let tiles_a = soa_mk_addr(p, m, tiles_f, rw.is_mut, sp);
+                                let mut targs = Vector::<NodeId>::with_capacity(2);
+                                targs.push(tiles_a);
+                                targs.push(tidx);
+                                let th = pick(rw.is_mut, "_aosoa_tile_mut", "_aosoa_tile_ref");
+                                let tcall = soa_mk_helper_call(p, m, th, &targs, sp);
+                                let tf = soa_mk_member(p, m, tcall, &fnm, sp);
+                                *p.modules[m as usize].ast.get_mut().at(nid) = Node {
+                                    kind: NODE_INDEX,
+                                    span: sp,
+                                    as_data: NodeAs { index: IndexData { object: tf, index: lidx } },
+                                };
+                                return;
+                            }
+                            let cslice = soa_build_col_slice(p, m, sref, rw.kind, rw.is_mut, &fnm, sp);
+                            *p.modules[m as usize].ast.get_mut().at(nid) = Node {
+                                kind: NODE_INDEX,
+                                span: sp,
+                                as_data: NodeAs { index: IndexData { object: cslice, index: iref } },
+                            };
+                            return;
+                        }
+                    }
+                }
+            }
+            if !md.path {
+                soa_rewrite_body(p, rw, md.object, loop_depth);
+            }
+        },
+        NODE_IDENTIFIER => {
+            if rw.mode == 2 {
+                let d = p.modules[m as usize].ast.get_ref().resolution_def(nid);
+                if d.module == m && d.node == rw.for_node {
+                    let sref = soa_mk_ref_ident(p, m, "__soa", DefId { module: m, node: rw.soa_let });
+                    let iref = soa_mk_ref_ident(p, m, "__soa_i", DefId { module: m, node: rw.idx_for });
+                    let mut args = Vector::<NodeId>::with_capacity(1);
+                    args.push(iref);
+                    let callee = soa_mk_member(p, m, sref, "get", sp);
+                    let ast = p.modules[m as usize].ast.get_mut();
+                    let al = commit_vec(ast, &args);
+                    *ast.at(nid) = Node {
+                        kind: NODE_CALL,
+                        span: sp,
+                        as_data: NodeAs { call: CallData { callee: callee, args: al } },
+                    };
+                }
+            }
+        },
+        NODE_BREAK => {
+            let fl = nd.as_data.flow;
+            soa_rewrite_body(p, rw, fl.value, loop_depth);
+            if rw.rewrite_ctrl {
+                let src = p.modules[m as usize].source.as_str();
+                let hits = if fl.label.end > fl.label.start {
+                    soa_label_eq(src, fl.label, rw.for_label)
+                } else {
+                    loop_depth == 0
+                };
+                if hits {
+                    let bref = soa_mk_ref_ident(p, m, "__soa_broke", DefId { module: m, node: rw.broke_let });
+                    let tlit = mk_bool_lit(p, m, true);
+                    let set_b = p.modules[m as usize].ast.get_mut().add(
+                        Node {
+                            kind: NODE_ASSIGNMENT,
+                            span: sp,
+                            as_data: NodeAs { binary: BinaryData { op: tt::TokenType::Equal, left: bref, right: tlit } },
+                        },
+                    );
+                    let set_st = soa_mk_expr_stmt(p, m, set_b, true, sp);
+                    let brk = p.modules[m as usize].ast.get_mut().add(
+                        Node {
+                            kind: NODE_BREAK,
+                            span: sp,
+                            as_data: NodeAs { flow: FlowData { value: fl.value, label: rw.outer_label } },
+                        },
+                    );
+                    let mut stmts = Vector::<NodeId>::with_capacity(2);
+                    stmts.push(set_st);
+                    stmts.push(brk);
+                    let ast = p.modules[m as usize].ast.get_mut();
+                    let sl = commit_vec(ast, &stmts);
+                    *ast.at(nid) = Node {
+                        kind: NODE_BLOCK,
+                        span: sp,
+                        as_data: NodeAs { block: BlockData { statements: sl } },
+                    };
+                }
+            }
+        },
+        NODE_CONTINUE => {
+            let fl = nd.as_data.flow;
+            if rw.rewrite_ctrl && fl.label.end > fl.label.start {
+                let src = p.modules[m as usize].source.as_str();
+                if soa_label_eq(src, fl.label, rw.for_label) {
+                    // Labeled `continue 'outer` inside full-tile inner loop advances the lane (`continue;`),
+                    // NOT the outer tile loop.
+                    p.modules[m as usize].ast.get_mut().at(nid).as_data.flow.label = tok::Span::empty();
+                }
+            }
+        },
+        NODE_BLOCK => {
+            let st = nd.as_data.block.statements;
+            let mut ids = Vector::<NodeId>::with_capacity(st.len as usize);
+            for i in 0..st.len {
+                ids.push(unsafe p.modules[m as usize].ast.get_ref().list(st)[i as usize]);
+            }
+            for i in 0..ids.len() {
+                soa_rewrite_body(p, rw, ids[i], loop_depth);
+            }
+        },
+        NODE_LET => {
+            soa_rewrite_body(p, rw, nd.as_data.let_stmt.value, loop_depth);
+        },
+        NODE_EXPRESSION_STATEMENT | NODE_RETURN | NODE_DEFER => {
+            soa_rewrite_body(p, rw, nd.as_data.single.value, loop_depth);
+        },
+        NODE_UNARY => {
+            soa_rewrite_body(p, rw, nd.as_data.unary.operand, loop_depth);
+        },
+        NODE_BINARY => {
+            soa_rewrite_body(p, rw, nd.as_data.binary.left, loop_depth);
+            soa_rewrite_body(p, rw, nd.as_data.binary.right, loop_depth);
+        },
+        NODE_CALL => {
+            soa_rewrite_body(p, rw, nd.as_data.call.callee, loop_depth);
+            let al = nd.as_data.call.args;
+            let mut ids = Vector::<NodeId>::with_capacity(al.len as usize);
+            for i in 0..al.len {
+                ids.push(unsafe p.modules[m as usize].ast.get_ref().list(al)[i as usize]);
+            }
+            for i in 0..ids.len() {
+                soa_rewrite_body(p, rw, ids[i], loop_depth);
+            }
+        },
+        NODE_INDEX => {
+            soa_rewrite_body(p, rw, nd.as_data.index.object, loop_depth);
+            soa_rewrite_body(p, rw, nd.as_data.index.index, loop_depth);
+        },
+        NODE_CAST => {
+            soa_rewrite_body(p, rw, nd.as_data.cast.expression, loop_depth);
+        },
+        NODE_IF => {
+            soa_rewrite_body(p, rw, nd.as_data.if_stmt.condition, loop_depth);
+            soa_rewrite_body(p, rw, nd.as_data.if_stmt.then_branch, loop_depth);
+            soa_rewrite_body(p, rw, nd.as_data.if_stmt.else_branch, loop_depth);
+        },
+        NODE_WHILE => {
+            soa_rewrite_body(p, rw, nd.as_data.while_stmt.condition, loop_depth);
+            soa_rewrite_body(p, rw, nd.as_data.while_stmt.body, loop_depth + 1);
+        },
+        NODE_FOR | NODE_INLINE_FOR | NODE_PARALLEL_FOR => {
+            let fd = unsafe p.modules[m as usize].ast.get_ref().ext(nid).for_stmt;
+            soa_rewrite_body(p, rw, fd.iterable, loop_depth);
+            soa_rewrite_body(p, rw, fd.body, loop_depth + 1);
+        },
+        NODE_MATCH => {
+            soa_rewrite_body(p, rw, nd.as_data.match_expr.value, loop_depth);
+            let arms = nd.as_data.match_expr.arms;
+            let mut ids = Vector::<NodeId>::with_capacity(arms.len as usize);
+            for i in 0..arms.len {
+                ids.push(unsafe p.modules[m as usize].ast.get_ref().list(arms)[i as usize]);
+            }
+            for i in 0..ids.len() {
+                let ad = p.modules[m as usize].ast.get_ref().at_const(ids[i]).as_data.match_arm;
+                soa_rewrite_body(p, rw, ad.guard, loop_depth);
+                soa_rewrite_body(p, rw, ad.body, loop_depth);
+            }
+        },
+        NODE_ARRAY_LITERAL | NODE_TUPLE | NODE_INTERP => {
+            let el = nd.as_data.array_literal.elements;
+            let mut ids = Vector::<NodeId>::with_capacity(el.len as usize);
+            for i in 0..el.len {
+                ids.push(unsafe p.modules[m as usize].ast.get_ref().list(el)[i as usize]);
+            }
+            for i in 0..ids.len() {
+                soa_rewrite_body(p, rw, ids[i], loop_depth);
+            }
+        },
+        NODE_STRUCT_INITIALIZER => {
+            let fs = nd.as_data.struct_initializer.fields;
+            let mut ids = Vector::<NodeId>::with_capacity(fs.len as usize);
+            for i in 0..fs.len {
+                ids.push(unsafe p.modules[m as usize].ast.get_ref().list(fs)[i as usize]);
+            }
+            for i in 0..ids.len() {
+                let fk = p.modules[m as usize].ast.get_ref().at_const(ids[i]).kind;
+                if fk == NodeKind::NODE_FIELD_INITIALIZER {
+                    let fv = p.modules[m as usize].ast.get_ref().at_const(ids[i]).as_data.field_initializer.value;
+                    soa_rewrite_body(p, rw, fv, loop_depth);
+                } else {
+                    soa_rewrite_body(p, rw, ids[i], loop_depth);
+                }
+            }
+        },
+        NODE_RANGE => {
+            soa_rewrite_body(p, rw, nd.as_data.pattern_range.start, loop_depth);
+            soa_rewrite_body(p, rw, nd.as_data.pattern_range.end, loop_depth);
+        },
+        NODE_CLOSURE => {
+            let cb = p.modules[m as usize].ast.get_ref().ext(nid).closure.body;
+            soa_rewrite_body(p, rw, cb, loop_depth + 1);
+        },
+        NODE_GENERIC_SPECIALIZATION => {
+            soa_rewrite_body(p, rw, nd.as_data.specialization.expression, loop_depth);
+        },
+        NODE_LAUNCH => {
+            soa_rewrite_body(p, rw, nd.as_data.single.value, loop_depth + 1);
+        },
+        _ => {},
+    }
+}
+
+fn soa_span_len(ast: &Ast, nid: NodeId) u32 {
+    let sp = ast.at_const(nid).span;
+    return if sp.end >= sp.start {
+        sp.end - sp.start
+    } else {
+        0
+    };
+}
+
+fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, label_seq: &mut u32) {
+    let for_node = sf.node;
+    let fd = unsafe p.modules[m as usize].ast.get_ref().ext(for_node).for_stmt;
+    let sp = p.modules[m as usize].ast.get_ref().at_const(for_node).span;
+    let saved_sink = p.modules[m as usize].ast.get_ref().sink_body;
+    p.modules[m as usize].ast.get_mut().sink_body = Ast::in_body(for_node);
+    let is_tup = soa_is_tuple_struct(p, sf.elem_ty);
+    let bind_is_ident = p.modules[m as usize].ast.get_ref().at_const(fd.binding).kind == NodeKind::NODE_IDENTIFIER;
+
+    let mut scan = SoaForScan {
+        fields: Vector::<String>::new(),
+        uses_whole: !bind_is_ident,
+        breaks_this: false,
+        continues_this: false,
+    };
+    if bind_is_ident {
+        soa_scan_for_node(p, m, fd.body, for_node, fd.label, is_tup, 0, &mut scan);
+    }
+
+    // Bind `__soa`: borrow owned places so `for p in s` does not move `s`.
+    let iter_pure = soa_is_pure_place(p.modules[m as usize].ast.get_ref(), fd.iterable);
+    let need_borrow = !sf.by_ref && (sf.kind == loader::SOA_DYN || sf.kind == loader::SOA_ARRAY || sf.kind == loader::SOA_AOSOA) && iter_pure;
+    let soa_init = if need_borrow {
+        soa_mk_addr(p, m, fd.iterable, false, sp)
+    } else {
+        fd.iterable
+    };
+    let soa_mut_local = !sf.by_ref && sf.kind == loader::SOA_SLICE_MUT;
+    let soa_let = soa_mk_let(p, m, "__soa", soa_init, soa_mut_local, sp);
+    let soa_def = DefId { module: m, node: soa_let };
+
+    let w_is_const = sf.w_ty != TYPE_NONE && tt_get(p, sf.w_ty).kind == TypeKind::TYPE_CONST;
+    let mut top_stmts = Vector::<NodeId>::new();
+    top_stmts.push(soa_let);
+
+    if sf.kind == loader::SOA_AOSOA && !scan.uses_whole && w_is_const {
+        // Path 2: AoSoA 2-level full-tile loop `0..__full` x `0..W` + tail `0..__rem`.
+        let w_val = tt_get(p, sf.w_ty).as_data.value;
+        let len_e = soa_mk_member(p, m, soa_mk_ref_ident(p, m, "__soa", soa_def), "len", sp);
+        let len_let = soa_mk_let(p, m, "__soa_len", len_e, false, sp);
+        let len_def = DefId { module: m, node: len_let };
+        let full_e = soa_mk_bin(
+            p,
+            m,
+            tt::TokenType::Slash,
+            soa_mk_ref_ident(p, m, "__soa_len", len_def),
+            soa_mk_usize_lit(p, m, w_val),
+            sp,
+        );
+        let full_let = soa_mk_let(p, m, "__soa_full", full_e, false, sp);
+        let full_def = DefId { module: m, node: full_let };
+        let rem_e = soa_mk_bin(
+            p,
+            m,
+            tt::TokenType::Ampersand,
+            soa_mk_ref_ident(p, m, "__soa_len", len_def),
+            soa_mk_usize_lit(p, m, w_val - 1),
+            sp,
+        );
+        let rem_let = soa_mk_let(p, m, "__soa_rem", rem_e, false, sp);
+        let rem_def = DefId { module: m, node: rem_let };
+        top_stmts.push(len_let);
+        top_stmts.push(full_let);
+        top_stmts.push(rem_let);
+
+        // Clone `fd.body` before rewriting so the tail loop gets its own independent local bindings.
+        let body_tail = {
+            let p_ptr = p as *mut loader::Package;
+            let mut cloner = GenCloner::new(p_ptr, m, m);
+            let bt = cloner.clone_node(fd.body);
+            p.modules[m as usize].ast.get_mut().grow_sidetables();
+            bt
+        };
+
+        let mut broke_let = NODE_NONE;
+        let mut outer_label = fd.label;
+        if scan.breaks_this {
+            broke_let = soa_mk_let(p, m, "__soa_broke", mk_bool_lit(p, m, false), true, sp);
+            top_stmts.push(broke_let);
+            if outer_label.end <= outer_label.start {
+                *label_seq += 1;
+                let lname = format("'__soa_t_{}", *label_seq);
+                outer_label = append_src(p, m, &lname);
+            }
+        }
+
+        // Full-tile loop: `for __t in 0usize..__full { let __tile = _aosoa_tile_[ref|mut](&[mut] __soa.tiles, __t); for __l in 0usize..W { ... } }`
+        let outer_rng = soa_mk_range(
+            p,
+            m,
+            soa_mk_usize_lit(p, m, 0),
+            soa_mk_ref_ident(p, m, "__soa_full", full_def),
+            sp,
+        );
+        let empty_v = Vector::<NodeId>::new();
+        let outer_body_placeholder = soa_mk_block(p, m, &empty_v, sp);
+        let outer_for = soa_mk_for(p, m, "__soa_t", outer_rng, outer_body_placeholder, outer_label, sp);
+        let t_def = DefId { module: m, node: outer_for };
+
+        let tiles_f = soa_mk_member(p, m, soa_mk_ref_ident(p, m, "__soa", soa_def), "tiles", sp);
+        let mut targs = Vector::<NodeId>::with_capacity(2);
+        targs.push(soa_mk_addr(p, m, tiles_f, sf.is_mut, sp));
+        targs.push(soa_mk_ref_ident(p, m, "__soa_t", t_def));
+        let th = pick(sf.is_mut, "_aosoa_tile_mut", "_aosoa_tile_ref");
+        let tile_let = soa_mk_let(p, m, "__tile", soa_mk_helper_call(p, m, th, &targs, sp), false, sp);
+
+        let inner_rng = soa_mk_range(p, m, soa_mk_usize_lit(p, m, 0), soa_mk_usize_lit(p, m, w_val), sp);
+        let inner_for = soa_mk_for(p, m, "__soa_i", inner_rng, fd.body, tok::Span::empty(), sp);
+        let rw_full = SoaBodyRewriter {
+            m: m,
+            for_node: for_node,
+            for_label: fd.label,
+            is_tup: is_tup,
+            mode: 1,
+            kind: sf.kind,
+            is_mut: sf.is_mut,
+            w_ty: sf.w_ty,
+            idx_for: inner_for,
+            soa_let: soa_let,
+            tile_let: tile_let,
+            col_names: Vector::<String>::new(),
+            col_lets: Vector::<NodeId>::new(),
+            rewrite_ctrl: scan.breaks_this || scan.continues_this,
+            broke_let: broke_let,
+            outer_label: outer_label,
+        };
+        soa_rewrite_body(p, &rw_full, fd.body, 0);
+
+        let mut ob_stmts = Vector::<NodeId>::with_capacity(2);
+        ob_stmts.push(tile_let);
+        ob_stmts.push(inner_for);
+        let ob_list = commit_vec(p.modules[m as usize].ast.get_mut(), &ob_stmts);
+        p.modules[m as usize].ast.get_mut().at(outer_body_placeholder).as_data.block.statements = ob_list;
+        top_stmts.push(outer_for);
+
+        // Tail loop: `if [!__broke &&] __rem != 0usize && __rem < W { let __tile = ...; for __l in 0usize..__rem { ... } }`
+        let rem_nz = soa_mk_bin(
+            p,
+            m,
+            tt::TokenType::BangEqual,
+            soa_mk_ref_ident(p, m, "__soa_rem", rem_def),
+            soa_mk_usize_lit(p, m, 0),
+            sp,
+        );
+        let rem_lt = soa_mk_bin(
+            p,
+            m,
+            tt::TokenType::LessThan,
+            soa_mk_ref_ident(p, m, "__soa_rem", rem_def),
+            soa_mk_usize_lit(p, m, w_val),
+            sp,
+        );
+        let mut cond = soa_mk_bin(p, m, tt::TokenType::AmpersandAmpersand, rem_nz, rem_lt, sp);
+        if scan.breaks_this {
+            let nb = p.modules[m as usize].ast.get_mut().add(
+                Node {
+                    kind: NODE_UNARY,
+                    span: sp,
+                    as_data: NodeAs {
+                        unary: UnaryData {
+                            op: tt::TokenType::Bang,
+                            operand: soa_mk_ref_ident(p, m, "__soa_broke", DefId { module: m, node: broke_let }),
+                            qualifier: TYPE_QUAL_NONE,
+                        },
+                    },
+                },
+            );
+            cond = soa_mk_bin(p, m, tt::TokenType::AmpersandAmpersand, nb, cond, sp);
+        }
+        let tiles_f2 = soa_mk_member(p, m, soa_mk_ref_ident(p, m, "__soa", soa_def), "tiles", sp);
+        let mut targs2 = Vector::<NodeId>::with_capacity(2);
+        targs2.push(soa_mk_addr(p, m, tiles_f2, sf.is_mut, sp));
+        targs2.push(soa_mk_ref_ident(p, m, "__soa_full", full_def));
+        let tile_rem = soa_mk_let(p, m, "__tile", soa_mk_helper_call(p, m, th, &targs2, sp), false, sp);
+        let tail_rng = soa_mk_range(p, m, soa_mk_usize_lit(p, m, 0), soa_mk_ref_ident(p, m, "__soa_rem", rem_def), sp);
+        let tail_for = soa_mk_for(p, m, "__soa_i", tail_rng, body_tail, fd.label, sp);
+        let rw_tail = SoaBodyRewriter {
+            m: m,
+            for_node: for_node,
+            for_label: fd.label,
+            is_tup: is_tup,
+            mode: 1,
+            kind: sf.kind,
+            is_mut: sf.is_mut,
+            w_ty: sf.w_ty,
+            idx_for: tail_for,
+            soa_let: soa_let,
+            tile_let: tile_rem,
+            col_names: Vector::<String>::new(),
+            col_lets: Vector::<NodeId>::new(),
+            rewrite_ctrl: false,
+            broke_let: NODE_NONE,
+            outer_label: tok::Span::empty(),
+        };
+        soa_rewrite_body(p, &rw_tail, body_tail, 0);
+        let mut tb_stmts = Vector::<NodeId>::with_capacity(2);
+        tb_stmts.push(tile_rem);
+        tb_stmts.push(tail_for);
+        let tail_blk = soa_mk_block(p, m, &tb_stmts, sp);
+        let tail_if = p.modules[m as usize].ast.get_mut().add(
+            Node {
+                kind: NODE_IF,
+                span: sp,
+                as_data: NodeAs { if_stmt: IfData { condition: cond, then_branch: tail_blk, else_branch: NODE_NONE } },
+            },
+        );
+        top_stmts.push(tail_if);
+    } else if !scan.uses_whole && sf.kind != loader::SOA_AOSOA {
+        // Path 1: Flat SoA hoisted touched-column slices + `0usize..__len` loop.
+        let len_e = if sf.kind == loader::SOA_ARRAY {
+            soa_mk_const_expr(p, m, sf.w_ty)
+        } else {
+            soa_mk_member(p, m, soa_mk_ref_ident(p, m, "__soa", soa_def), "len", sp)
+        };
+        let len_let = soa_mk_let(p, m, "__soa_len", len_e, false, sp);
+        let len_def = DefId { module: m, node: len_let };
+        top_stmts.push(len_let);
+
+        let mut col_lets = Vector::<NodeId>::with_capacity(scan.fields.len());
+        for fi in 0..scan.fields.len() {
+            let fnm = scan.fields.at(fi).as_str();
+            let sref = soa_mk_ref_ident(p, m, "__soa", soa_def);
+            let col_init = if sf.kind == loader::SOA_ARRAY {
+                soa_mk_addr(p, m, soa_mk_member(p, m, sref, fnm, sp), sf.is_mut, sp)
+            } else {
+                let cols_n = soa_mk_member(p, m, sref, "cols", sp);
+                let col_f = soa_mk_member(p, m, cols_n, fnm, sp);
+                let a0 = soa_mk_addr(p, m, col_f, sf.is_mut && sf.kind != loader::SOA_SLICE, sp);
+                let a1 = soa_mk_ref_ident(p, m, "__soa_len", len_def);
+                let hname = if sf.kind == loader::SOA_SLICE {
+                    "_soa_const_col_slice"
+                } else if sf.is_mut {
+                    "_soa_col_slice_mut"
+                } else {
+                    "_soa_col_slice"
+                };
+                let mut hargs = Vector::<NodeId>::with_capacity(2);
+                hargs.push(a0);
+                hargs.push(a1);
+                soa_mk_helper_call(p, m, hname, &hargs, sp)
+            };
+            let cname = format("__col_{}", fnm);
+            let clet = soa_mk_let(p, m, &cname, col_init, false, sp);
+            top_stmts.push(clet);
+            col_lets.push(clet);
+        }
+        let rng = soa_mk_range(p, m, soa_mk_usize_lit(p, m, 0), soa_mk_ref_ident(p, m, "__soa_len", len_def), sp);
+        let idx_for = soa_mk_for(p, m, "__soa_i", rng, fd.body, fd.label, sp);
+        let rw_flat = SoaBodyRewriter {
+            m: m,
+            for_node: for_node,
+            for_label: fd.label,
+            is_tup: is_tup,
+            mode: 0,
+            kind: sf.kind,
+            is_mut: sf.is_mut,
+            w_ty: sf.w_ty,
+            idx_for: idx_for,
+            soa_let: soa_let,
+            tile_let: NODE_NONE,
+            col_names: replace(&mut scan.fields, Vector::<String>::new()),
+            col_lets: col_lets,
+            rewrite_ctrl: false,
+            broke_let: NODE_NONE,
+            outer_label: tok::Span::empty(),
+        };
+        soa_rewrite_body(p, &rw_flat, fd.body, 0);
+        top_stmts.push(idx_for);
+    } else {
+        // Path 3: Whole-element fallback (handles `p`, `p = val`, destructuring patterns, and generic `W`).
+        let empty_args = Vector::<NodeId>::new();
+        let len_e = soa_mk_method_call(p, m, soa_mk_ref_ident(p, m, "__soa", soa_def), "len", &empty_args, sp);
+        let len_let = soa_mk_let(p, m, "__soa_len", len_e, false, sp);
+        let len_def = DefId { module: m, node: len_let };
+        top_stmts.push(len_let);
+        let rng = soa_mk_range(p, m, soa_mk_usize_lit(p, m, 0), soa_mk_ref_ident(p, m, "__soa_len", len_def), sp);
+        let idx_for = soa_mk_for(p, m, "__soa_i", rng, fd.body, fd.label, sp);
+        if !bind_is_ident {
+            // Destructuring pattern: prepend `let <pat> = __soa.get(__soa_i);` to `fd.body`.
+            let mut gargs = Vector::<NodeId>::with_capacity(1);
+            gargs.push(soa_mk_ref_ident(p, m, "__soa_i", DefId { module: m, node: idx_for }));
+            let gcall = soa_mk_method_call(p, m, soa_mk_ref_ident(p, m, "__soa", soa_def), "get", &gargs, sp);
+            let bind_let = p.modules[m as usize].ast.get_mut().add(
+                Node {
+                    kind: NODE_LET,
+                    span: sp,
+                    as_data: NodeAs {
+                        let_stmt: LetData { name: fd.binding, ty: NODE_NONE, value: gcall, is_mutable: false },
+                    },
+                },
+            );
+            let old_st = p.modules[m as usize].ast.get_ref().at_const(fd.body).as_data.block.statements;
+            let mut nst = Vector::<NodeId>::with_capacity(old_st.len as usize + 1);
+            nst.push(bind_let);
+            for i in 0..old_st.len {
+                nst.push(unsafe p.modules[m as usize].ast.get_ref().list(old_st)[i as usize]);
+            }
+            let nl = commit_vec(p.modules[m as usize].ast.get_mut(), &nst);
+            p.modules[m as usize].ast.get_mut().at(fd.body).as_data.block.statements = nl;
+        } else {
+            let rw_whole = SoaBodyRewriter {
+                m: m,
+                for_node: for_node,
+                for_label: fd.label,
+                is_tup: is_tup,
+                mode: 2,
+                kind: sf.kind,
+                is_mut: sf.is_mut,
+                w_ty: sf.w_ty,
+                idx_for: idx_for,
+                soa_let: soa_let,
+                tile_let: NODE_NONE,
+                col_names: Vector::<String>::new(),
+                col_lets: Vector::<NodeId>::new(),
+                rewrite_ctrl: false,
+                broke_let: NODE_NONE,
+                outer_label: tok::Span::empty(),
+            };
+            soa_rewrite_body(p, &rw_whole, fd.body, 0);
+        }
+        top_stmts.push(idx_for);
+    }
+
+    let ast = p.modules[m as usize].ast.get_mut();
+    let sl = commit_vec(ast, &top_stmts);
+    *ast.at(for_node) = Node { kind: NODE_BLOCK, span: sp, as_data: NodeAs { block: BlockData { statements: sl } } };
+    ast.sink_body = saved_sink;
+    ast.grow_sidetables();
+}
+
+/// Lowers all recorded `SoaColProj`, `SoaElemUse`, and `SoaForLoop` syntax in user modules into plain
+/// Super-C AST calling `std::collections::soa` helpers and re-checks the affected top-level items.
+fn desugar_soa_syntax(
+    p: &mut loader::Package,
+    modified_mods: &mut Set<ModuleId>,
+    recheck_items: &mut Vector<PendingCheck>,
+) bool {
+    let sm = p.soa_mod();
+    if sm == 0xFFFF {
+        return false;
+    }
+    let mut any = false;
+    let mut label_seq: u32 = 0;
+    for mi in 0..p.modules.len() {
+        let m = mi as ModuleId;
+        if !p.modules[mi].has_ast || m == sm || !p.modules[mi].ast.get_ref().has_soa_syntax() {
+            continue;
+        }
+        any = true;
+        modified_mods.insert(m);
+
+        // Snapshot side tables and collect enclosing top-level items to recheck.
+        let mut cols = Vector::<SoaColProj>::new();
+        let mut elems = Vector::<SoaElemUse>::new();
+        let mut fors = Vector::<SoaForLoop>::new();
+        let mut unary_of_col = Map::<NodeId, NodeId>::new();
+        let mut member_of_elem = Map::<NodeId, NodeId>::new();
+        let mut assign_of_elem = Map::<NodeId, NodeId>::new();
+        let mut touch_spans = Vector::<tok::Span>::new();
+        {
+            let a = p.modules[mi].ast.get_ref();
+            for i in 0..a.soa_col_projs.len() {
+                let c = a.soa_col_projs[i];
+                cols.push(c);
+                touch_spans.push(a.at_const(c.node).span);
+            }
+            for i in 0..a.soa_elems.len() {
+                let e = a.soa_elems[i];
+                elems.push(e);
+                touch_spans.push(a.at_const(e.node).span);
+            }
+            for i in 0..a.soa_fors.len() {
+                let f = a.soa_fors[i];
+                fors.push(f);
+                touch_spans.push(a.at_const(f.node).span);
+            }
+            // Scan AST once to find enclosing `&s.x`, `s[i].x`, and `s[i] = val` parents.
+            let nb = a.nodes.len();
+            let nn = a.nnodes();
+            for k in 0..nn {
+                let nid = Ast::nth_id_n(nb, k);
+                let nd = *a.at_const(nid);
+                if nd.kind == NodeKind::NODE_UNARY && unsafe nd.as_data.unary.op == tt::TokenType::Ampersand {
+                    let opw = a.peel(nd.as_data.unary.operand, false);
+                    if a.soa_col_proj_idx(opw) >= 0 {
+                        unary_of_col.insert(opw, nid);
+                    }
+                } else if nd.kind == NodeKind::NODE_MEMBER && !unsafe nd.as_data.member.path && nd.as_data.member.targs.len == 0 {
+                    let objw = a.peel(nd.as_data.member.object, false);
+                    if a.soa_elem_idx(objw) >= 0 && !soa_is_fn_def(p, a.resolution_def(nd.as_data.member.member)) {
+                        member_of_elem.insert(objw, nid);
+                    }
+                } else if nd.kind == NodeKind::NODE_ASSIGNMENT && unsafe nd.as_data.binary.op == tt::TokenType::Equal {
+                    let lw = a.peel(nd.as_data.binary.left, false);
+                    if a.soa_elem_idx(lw) >= 0 {
+                        assign_of_elem.insert(lw, nid);
+                    }
+                }
+            }
+            // Find every enclosing top-level item whose span covers any touched SoA node.
+            let top = a.at_const(a.root).as_data.program.items;
+            let mut seen_top = Set::<NodeId>::new();
+            for i in 0..top.len {
+                let it = unsafe a.list(top)[i as usize];
+                let ik = a.at_const(it).kind;
+                if ik != NodeKind::NODE_FUNCTION && ik != NodeKind::NODE_EXTEND && ik != NodeKind::NODE_CONST {
+                    continue;
+                }
+                if ik == NodeKind::NODE_EXTEND && p.is_gen_tmpl_ext(m, it) {
+                    continue;
+                }
+                let isp = a.at_const(it).span;
+                for ti in 0..touch_spans.len() {
+                    let tsp = touch_spans[ti];
+                    if tsp.start >= isp.start && tsp.end <= isp.end && !seen_top.contains(&it) {
+                        seen_top.insert(it);
+                        recheck_items.push(
+                            PendingCheck { home_mod: m, node: it, origin_mod: sm, inst_label: String::new() },
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Clear side tables before rewriting so re-check starts clean.
+        {
+            let am = p.modules[mi].ast.get_mut();
+            am.soa_col_projs.clear();
+            am.soa_elems.clear();
+            am.soa_fors.clear();
+        }
+
+        // Sort each list innermost-first (ascending span length) so nested expressions lower before enclosing ones.
+        for i in 1..cols.len() {
+            let mut j = i;
+            while j > 0 && soa_span_len(p.modules[mi].ast.get_ref(), cols[j].node) < soa_span_len(
+                p.modules[mi].ast.get_ref(),
+                cols[j - 1].node,
+            ) {
+                let tmp = cols[j];
+                cols[j] = cols[j - 1];
+                cols[j - 1] = tmp;
+                j -= 1;
+            }
+        }
+        for i in 1..elems.len() {
+            let mut j = i;
+            while j > 0 && soa_span_len(p.modules[mi].ast.get_ref(), elems[j].node) < soa_span_len(
+                p.modules[mi].ast.get_ref(),
+                elems[j - 1].node,
+            ) {
+                let tmp = elems[j];
+                elems[j] = elems[j - 1];
+                elems[j - 1] = tmp;
+                j -= 1;
+            }
+        }
+        for i in 1..fors.len() {
+            let mut j = i;
+            while j > 0 && soa_span_len(p.modules[mi].ast.get_ref(), fors[j].node) < soa_span_len(
+                p.modules[mi].ast.get_ref(),
+                fors[j - 1].node,
+            ) {
+                let tmp = fors[j];
+                fors[j] = fors[j - 1];
+                fors[j - 1] = tmp;
+                j -= 1;
+            }
+        }
+
+        // Pass 1: Rewrite `s.x` / `&s.x` / `&mut s.x` (`SoaColProj`).
+        for ci in 0..cols.len() {
+            let cp = cols[ci];
+            let nid = cp.node;
+            let md = unsafe p.modules[mi].ast.get_ref().at_const(nid).as_data.member;
+            let sp = p.modules[mi].ast.get_ref().at_const(nid).span;
+            let target = switch unary_of_col.get(&nid) {
+                Some(u) => *u,
+                None => nid,
+            };
+            let fname = soa_field_name(p, m, md.member, cp.is_tuple);
+            let saved_sink = p.modules[mi].ast.get_ref().sink_body;
+            p.modules[mi].ast.get_mut().sink_body = Ast::in_body(target);
+            let repl = soa_build_col_slice(p, m, md.object, cp.kind, cp.is_mut, &fname, sp);
+            let rnode = *p.modules[mi].ast.get_ref().at_const(repl);
+            let ast = p.modules[mi].ast.get_mut();
+            *ast.at(target) = rnode;
+            ast.sink_body = saved_sink;
+            ast.grow_sidetables();
+        }
+
+        // Pass 2: Rewrite `s[i].x`, `s[i] = val`, and standalone `s[i]` (`SoaElemUse`).
+        for ei in 0..elems.len() {
+            let eu = elems[ei];
+            let nid = eu.node;
+            let idata = p.modules[mi].ast.get_ref().at_const(nid).as_data.index;
+            let sp = p.modules[mi].ast.get_ref().at_const(nid).span;
+            if let Some(mem_p) = member_of_elem.get(&nid) {
+                let mem_node = *mem_p;
+                let md = unsafe p.modules[mi].ast.get_ref().at_const(mem_node).as_data.member;
+                let msp = p.modules[mi].ast.get_ref().at_const(mem_node).span;
+                let is_tup = soa_is_tuple_struct(p, eu.elem_ty);
+                let fname = soa_field_name(p, m, md.member, is_tup);
+                let saved_sink = p.modules[mi].ast.get_ref().sink_body;
+                p.modules[mi].ast.get_mut().sink_body = Ast::in_body(mem_node);
+                if eu.kind == loader::SOA_ARRAY {
+                    let sf = soa_mk_member(p, m, idata.object, &fname, msp);
+                    let ast = p.modules[mi].ast.get_mut();
+                    *ast.at(mem_node) = Node {
+                        kind: NODE_INDEX,
+                        span: msp,
+                        as_data: NodeAs { index: IndexData { object: sf, index: idata.index } },
+                    };
+                    ast.sink_body = saved_sink;
+                    ast.grow_sidetables();
+                } else if eu.kind == loader::SOA_AOSOA {
+                    // `(*{ let __idx: usize = i; _aosoa_check_bounds(__idx, a.len); &[mut] _aosoa_tile_[ref|mut](&[mut] a.tiles, __idx / W).<f>[__idx & (W - 1)] })`
+                    let pure = soa_is_pure_place(p.modules[mi].ast.get_ref(), idata.object);
+                    let s_ty = p.modules[mi].ast.get_ref().type_of(idata.object);
+                    let is_ref = s_ty != TYPE_NONE && tt_get(p, s_ty).kind == TypeKind::TYPE_REFERENCE;
+                    let mut stmts = Vector::<NodeId>::with_capacity(4);
+                    let s_for_len: NodeId;
+                    let s_for_tiles: NodeId;
+                    if pure {
+                        let p_ptr = p as *mut loader::Package;
+                        let mut cloner = GenCloner::new(p_ptr, m, m);
+                        s_for_len = cloner.clone_node(idata.object);
+                        p.modules[mi].ast.get_mut().grow_sidetables();
+                        s_for_tiles = idata.object;
+                    } else {
+                        let s_let = soa_mk_let(p, m, "__aosoa_s", idata.object, !is_ref && eu.is_mut, msp);
+                        stmts.push(s_let);
+                        let sdef = DefId { module: m, node: s_let };
+                        let r1 = soa_mk_ref_ident(p, m, "__aosoa_s", sdef);
+                        let r2 = soa_mk_ref_ident(p, m, "__aosoa_s", sdef);
+                        s_for_len = if is_ref {
+                            soa_mk_deref(p, m, r1, msp)
+                        } else {
+                            r1
+                        };
+                        s_for_tiles = if is_ref {
+                            soa_mk_deref(p, m, r2, msp)
+                        } else {
+                            r2
+                        };
+                    }
+                    let usize_ty = build_type_ast(p, m, Ast::builtin(BuiltinType::BT_USIZE), 0);
+                    let idx_nm = mk_ident(p, m, "__aosoa_i");
+                    let idx_let = {
+                        let ast = p.modules[mi].ast.get_mut();
+                        let ln = ast.add(
+                            Node {
+                                kind: NODE_LET,
+                                span: msp,
+                                as_data: NodeAs {
+                                    let_stmt: LetData {
+                                        name: idx_nm,
+                                        ty: usize_ty,
+                                        value: idata.index,
+                                        is_mutable: false,
+                                    },
+                                },
+                            },
+                        );
+                        ast.grow_sidetables();
+                        ln
+                    };
+                    let idef = DefId { module: m, node: idx_let };
+                    stmts.push(idx_let);
+                    let mut bargs = Vector::<NodeId>::with_capacity(2);
+                    bargs.push(soa_mk_ref_ident(p, m, "__aosoa_i", idef));
+                    bargs.push(soa_mk_member(p, m, s_for_len, "len", msp));
+                    let bcall = soa_mk_helper_call(p, m, "_aosoa_check_bounds", &bargs, msp);
+                    stmts.push(soa_mk_expr_stmt(p, m, bcall, true, msp));
+                    let w1 = soa_mk_const_expr(p, m, eu.w_ty);
+                    let w2 = soa_mk_const_expr(p, m, eu.w_ty);
+                    let mask = soa_mk_bin(p, m, tt::TokenType::Minus, w2, soa_mk_usize_lit(p, m, 1), msp);
+                    let tidx = soa_mk_bin(
+                        p,
+                        m,
+                        tt::TokenType::Slash,
+                        soa_mk_ref_ident(p, m, "__aosoa_i", idef),
+                        w1,
+                        msp,
+                    );
+                    let lidx = soa_mk_bin(
+                        p,
+                        m,
+                        tt::TokenType::Ampersand,
+                        soa_mk_ref_ident(p, m, "__aosoa_i", idef),
+                        mask,
+                        msp,
+                    );
+                    let tiles_f = soa_mk_member(p, m, s_for_tiles, "tiles", msp);
+                    let mut targs = Vector::<NodeId>::with_capacity(2);
+                    targs.push(soa_mk_addr(p, m, tiles_f, eu.is_mut, msp));
+                    targs.push(tidx);
+                    let th = pick(eu.is_mut, "_aosoa_tile_mut", "_aosoa_tile_ref");
+                    let tcall = soa_mk_helper_call(p, m, th, &targs, msp);
+                    let tf = soa_mk_member(p, m, tcall, &fname, msp);
+                    let lane_idx = soa_mk_index(p, m, tf, lidx, msp);
+                    let lane_ref = soa_mk_addr(p, m, lane_idx, eu.is_mut, msp);
+                    stmts.push(soa_mk_expr_stmt(p, m, lane_ref, false, msp));
+                    let blk = soa_mk_block(p, m, &stmts, msp);
+                    let ast = p.modules[mi].ast.get_mut();
+                    *ast.at(mem_node) = Node {
+                        kind: NODE_UNARY,
+                        span: msp,
+                        as_data: NodeAs {
+                            unary: UnaryData { op: tt::TokenType::Star, operand: blk, qualifier: TYPE_QUAL_NONE },
+                        },
+                    };
+                    ast.sink_body = saved_sink;
+                    ast.grow_sidetables();
+                } else {
+                    let cslice = soa_build_col_slice(p, m, idata.object, eu.kind, eu.is_mut, &fname, msp);
+                    let ast = p.modules[mi].ast.get_mut();
+                    *ast.at(mem_node) = Node {
+                        kind: NODE_INDEX,
+                        span: msp,
+                        as_data: NodeAs { index: IndexData { object: cslice, index: idata.index } },
+                    };
+                    ast.sink_body = saved_sink;
+                    ast.grow_sidetables();
+                }
+            } else if let Some(asgn_p) = assign_of_elem.get(&nid) {
+                let asgn_node = *asgn_p;
+                let rhs = p.modules[mi].ast.get_ref().at_const(asgn_node).as_data.binary.right;
+                let asp = p.modules[mi].ast.get_ref().at_const(asgn_node).span;
+                let saved_sink = p.modules[mi].ast.get_ref().sink_body;
+                p.modules[mi].ast.get_mut().sink_body = Ast::in_body(asgn_node);
+                let callee = soa_mk_member(p, m, idata.object, "set", asp);
+                let mut args = Vector::<NodeId>::with_capacity(2);
+                args.push(idata.index);
+                args.push(rhs);
+                let ast = p.modules[mi].ast.get_mut();
+                let al = commit_vec(ast, &args);
+                *ast.at(asgn_node) = Node {
+                    kind: NODE_CALL,
+                    span: asp,
+                    as_data: NodeAs { call: CallData { callee: callee, args: al } },
+                };
+                ast.sink_body = saved_sink;
+                ast.grow_sidetables();
+            } else {
+                // Standalone `s[i]` gather (`T: Copy`): `s.get(i)`.
+                let saved_sink = p.modules[mi].ast.get_ref().sink_body;
+                p.modules[mi].ast.get_mut().sink_body = Ast::in_body(nid);
+                let callee = soa_mk_member(p, m, idata.object, "get", sp);
+                let mut args = Vector::<NodeId>::with_capacity(1);
+                args.push(idata.index);
+                let ast = p.modules[mi].ast.get_mut();
+                let al = commit_vec(ast, &args);
+                *ast.at(nid) = Node {
+                    kind: NODE_CALL,
+                    span: sp,
+                    as_data: NodeAs { call: CallData { callee: callee, args: al } },
+                };
+                ast.sink_body = saved_sink;
+                ast.grow_sidetables();
+            }
+        }
+
+        // Pass 3: Rewrite `for p in s` / `&s` / `&mut s` (`SoaForLoop`).
+        for fi in 0..fors.len() {
+            soa_desugar_for_one(p, m, fors[fi], &mut label_seq);
+        }
+    }
+    return any;
 }

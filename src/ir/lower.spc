@@ -2563,6 +2563,61 @@ extend Lowerer {
         return false;
     }
 
+    // Substitute active `self.env` generic bindings into `t` (SELF pool), and remap any
+    // concrete generative struct instance through `pkg.gen_ty_of`.
+    fn env_subst_ty(self: &mut Self, t: TypeId) TypeId {
+        if t == TYPE_NONE || t == TYPE_ERROR {
+            return t;
+        }
+        let y = *self.f.ty(t);
+        if y.kind == TypeKind::TYPE_GENERIC {
+            let mut rm = self.module;
+            let mut rt = t;
+            if self.env_resolve(t, &mut rm, &mut rt) {
+                let r = self.reintern_ty(rm, rt);
+                if unsafe (&*self.pkg).has_gen_syntax {
+                    let gm = unsafe (&*self.pkg).gen_ty_of(r);
+                    if gm != TYPE_NONE {
+                        return gm;
+                    }
+                }
+                return r;
+            }
+            return t;
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let src = *self.f.instance(y.as_data.inst);
+            let mut na = src;
+            let mut changed = false;
+            for i in 0..src.n {
+                unsafe na.args[i as usize] = self.env_subst_ty(unsafe src.args[i as usize]);
+                if unsafe na.args[i as usize] != unsafe src.args[i as usize] {
+                    changed = true;
+                }
+            }
+            let res = if changed {
+                let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+                sa.intern_instance(src.module, src.decl, &na.args[0], src.n)
+            } else {
+                t
+            };
+            if unsafe (&*self.pkg).has_gen_syntax {
+                let gm = unsafe (&*self.pkg).gen_ty_of(res);
+                if gm != TYPE_NONE {
+                    return gm;
+                }
+            }
+            return res;
+        }
+        if unsafe (&*self.pkg).has_gen_syntax {
+            let gm = unsafe (&*self.pkg).gen_ty_of(t);
+            if gm != TYPE_NONE {
+                return gm;
+            }
+        }
+        return t;
+    }
+
     // Reintern a foreign-pool type into THIS module's pool (identity when already local).
     fn reintern_ty(self: &mut Self, rm: ModuleId, rt: TypeId) TypeId {
         if rm == self.module || rt == TYPE_NONE {
@@ -3656,13 +3711,23 @@ extend Lowerer {
         if !self.env_resolve(self.f.ty(pt).as_data.proj.owner, &mut orm, &mut ort) {
             return false;
         }
-        let owner = self.reintern_ty(orm, ort);
+        let mut owner = self.reintern_ty(orm, ort);
+        if self.env.len() != 0 || unsafe (&*self.pkg).has_gen_syntax {
+            owner = self.env_subst_ty(owner);
+        }
         let mut dm0: ModuleId = 0;
-        if self.proj_owner_decl(owner, &mut dm0) == NODE_NONE {
+        let od0 = self.proj_owner_decl(owner, &mut dm0);
+        if od0 == NODE_NONE {
             // A concrete owner without a declaration (a builtin, a pointer, an array) has no fields
             // or variants: zero copies, as an enum's fields loop has. An owner still symbolic keeps
             // the placeholder for the per-instance re-lowering.
             return concrete_kind(self.f.ty(owner).kind);
+        }
+        if unsafe (&*self.pkg).has_gen_syntax {
+            let da0 = unsafe &*(&*self.pkg).module_ast_const(dm0);
+            if da0.at_const(od0).kind == NodeKind::NODE_STRUCT && unsafe da0.ext(od0).aggregate.is_generative {
+                return false;
+            }
         }
         let mut sub0 = ir::IR_NONE;
         let mut sub1 = ir::IR_NONE;

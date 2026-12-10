@@ -26,8 +26,9 @@ typecheck, per item       -- type inference, obligations, instance recording; it
   |                          in order
 gen_struct::desugar       -- post-typecheck fixpoint AST desugar (`src/typechecker/gen_struct.spc`;
   |                          no-op unless `Package::has_generative_structs()`): synthesizes plain
-  |                          concrete structs and unrolled `extend` methods, remaps concrete uses,
-  |                          and records `Package.gen_ty_map` / `Package.gen_fn_map` before freeze
+  |                          concrete structs and unrolled `extend` methods, lowers first-class
+  |                          `std::collections::soa` syntax (`Package::soa_kind`), remaps concrete
+  |                          uses, and records `Package.gen_ty_map` / `Package.gen_fn_map` before freeze
 discharge_obligations     -- cross-module reflection-bound obligations, once all modules typed
   |
 borrowck_all              -- lowers every body to Core IR (kept in irl::Keep, viewed by the
@@ -106,8 +107,8 @@ Order facts that surprise people:
   `src/driver/emit.spc`).
 - There is **no `src/desugar/`**: `src/hir/lower.spc` is the pre-typecheck sugar desugar
   (`launch`, `select`, `parallel for`), and `src/typechecker/gen_struct.spc` is the post-typecheck
-  generative-struct desugar (skipped when no generative syntax exists). The parser is
-  `src/ast/parser.spc` (no `src/parser/` either).
+  generative-struct and `std::collections::soa` syntax desugar (skipped when no generative syntax
+  exists). The parser is `src/ast/parser.spc` (no `src/parser/` either).
 - Core IR lowering happens **inside borrowck** (and again on demand during emission for
   instances); `core_ir_pass`, `layout_pass`, `cemit_pass` in the driver are env-gated
   verification reruns, not production stages.

@@ -550,6 +550,10 @@ fn golden_newer_forms() {
         "enum E {\n    A,\n    B,\n}\nfn f(e: E) (i32, i32) {\n    let v = if true {\n        1\n    } else {\n        2\n    };\n    switch e {\n        A => {\n            v;\n        },\n        B => {},\n    }\n    let k = {\n        let q = 3;\n        q\n    };\n    if v > k {\n        return v, k;\n    }\n    return (v, k);\n}\n",
     );
     expect_fmt("// a\n\n// b\n", "// a\n\n// b\n");
+    expect_fmt(
+        "pub struct Ptrs<T> {\n    inline for f in Reflect::fields_of::<T>() {\n        // col ptr\n        @owned\n        pub f.name: *mut f.type,\n    }\n}\n",
+        "pub struct Ptrs<T> {\n    inline for f in Reflect::fields_of::<T>() {\n        // col ptr\n        @owned\n        pub f.name: *mut f.type,\n    }\n}\n",
+    );
 }
 
 // `fmt -s` removes the turbofish lists and `let` annotations a body does not need, and keeps each one

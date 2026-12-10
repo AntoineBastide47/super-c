@@ -2004,6 +2004,54 @@ fn comp_gen_fields(p: &loader::Package, req_mod: usize, a: *const Ast, ty: TypeI
     }
 }
 
+fn comp_soa_fields(p: &loader::Package, req_mod: usize, a: *const Ast, elem_ty: TypeId, out: &mut Vector<CompItem>) {
+    if elem_ty == TYPE_NONE {
+        return;
+    }
+    let ey = *unsafe (*a).type_at(elem_ty);
+    let mut dm: usize = 0;
+    let mut dn = NODE_NONE;
+    if ey.kind == TypeKind::TYPE_STRUCT {
+        dm = ey.module as usize;
+        dn = ey.as_data.decl;
+    } else if ey.kind == TypeKind::TYPE_INSTANCE {
+        let it = *unsafe (*a).instance(ey.as_data.inst);
+        dm = it.module as usize;
+        dn = it.decl;
+    } else {
+        return;
+    }
+    let da = mod_ast(p, dm);
+    if unsafe (*da).at_const(dn).kind != NodeKind::NODE_STRUCT || unsafe (*da).ext(dn).aggregate.is_union {
+        return;
+    }
+    let src = p.modules.at(dm).source.as_str();
+    let members = unsafe (*da).ext(dn).aggregate.members;
+    for i in 0..members.len {
+        let mid = unsafe (*da).list(members)[i as usize];
+        if unsafe (*da).at_const(mid).kind != NodeKind::NODE_FIELD {
+            continue;
+        }
+        let fd = unsafe (*da).at_const(mid).as_data.field;
+        if !seen(p, req_mod, dm, fd.vis) {
+            continue;
+        }
+        let fsp = unsafe (*da).at_const(fd.name).as_data.name.text;
+        let nm = String::from_str(src.slice(fsp.start as usize, fsp.end as usize));
+        let mut tbuf = String::new();
+        let ft = unsafe (*da).type_of(mid);
+        if ft != TYPE_NONE {
+            rnd::render_type_str(p, da, src, ft, &mut tbuf);
+        }
+        let detail = if tbuf.len() != 0 {
+            format("{}: []{}", nm.as_str(), tbuf.as_str())
+        } else {
+            format("{}: []_", nm.as_str())
+        };
+        comp_push(out, &nm, 5, detail);
+    }
+}
+
 fn comp_aggregate(p: &loader::Package, dm: usize, dn: NodeId, req_mod: usize, out: &mut Vector<CompItem>) {
     let da = mod_ast(p, dm);
     let n = unsafe (*da).at_const(dn);
@@ -2230,6 +2278,10 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
                 it.module as usize,
             )).ext(it.decl).aggregate.is_generative {
                 comp_gen_fields(p, mi, a, t, &mut out);
+            }
+            let sk = p.soa_kind(it.module, it.decl);
+            if (sk == loader::SOA_DYN || sk == loader::SOA_SLICE || sk == loader::SOA_SLICE_MUT) && it.n >= 1 {
+                comp_soa_fields(p, mi, a, it.args[0], &mut out);
             }
             comp_aggregate(p, it.module as usize, it.decl, mi, &mut out);
         }

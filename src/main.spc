@@ -550,16 +550,17 @@ fn lint_pass(
         if rc != 0 || !apply {
             break;
         }
+        let orig = p.modules[m].orig_source();
         let mut mf = Vector::<diag::LintFix>::new();
         for k in 0..fixes.len() {
-            if fixes[k].module as usize == m {
+            if fixes[k].module as usize == m && fixes[k].start as usize <= orig.len() && fixes[k].end as usize <= orig.len() {
                 mf.push(fixes[k]);
             }
         }
         if mf.len() == 0 {
             continue;
         }
-        let out = apply_lint_fixes(&p.modules[m].source, &mut mf, &ftexts);
+        let out = apply_lint_fixes(orig, &mut mf, &ftexts);
         if write_source(&p.modules[m].file, &out) {
             fmt_one(&p.modules[m].file, false, true, false);
             written = true;
@@ -1028,7 +1029,7 @@ fn proof_hints(
         }
         let m = hs.at(k).module as usize;
         let f = p.modules[m].file.as_str();
-        let src = p.modules[m].source.as_str();
+        let src = p.modules[m].orig_source();
         let mut one = Vector::<String>::new();
         one.push(String::from_str(f));
         let mut none = Vector::<u64>::new();
@@ -1719,7 +1720,7 @@ fn simp_probe(
         mods.push(
             SimpMod {
                 file: p.modules[m].file.clone(),
-                src: p.modules[m].source.clone(),
+                src: String::from_str(p.modules[m].orig_source()),
                 cands: cs,
                 cfn: cfn,
                 fns: fns,

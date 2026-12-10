@@ -66,6 +66,41 @@ pub(package) struct GenFieldRef {
     pub(package) field_idx: u32,
 }
 
+/// One `s.field` column slice projection on `SoA` / `SoASlice` / `SoASliceMut` outside `std::collections::soa`.
+@derive(Copy, Persist)
+pub(package) struct SoaColProj {
+    pub(package) node: NodeId,
+    pub(package) kind: u8,
+    pub(package) is_mut: bool,
+    pub(package) is_tuple: bool,
+    pub(package) field_idx: u32,
+    pub(package) elem_ty: TypeId,
+    pub(package) field_ty: TypeId,
+}
+
+/// One `s[i]` virtual element index on an `SoA` / `SoASlice` / `SoASliceMut` / `SoAArray` / `AoSoA`.
+@derive(Copy, Persist)
+pub(package) struct SoaElemUse {
+    pub(package) node: NodeId,
+    pub(package) kind: u8,
+    pub(package) is_mut: bool,
+    pub(package) elem_ty: TypeId,
+    pub(package) w_ty: TypeId,
+    pub(package) recv_ty: TypeId,
+}
+
+/// One `for p in s` / `&s` / `&mut s` virtual element loop over an SoA/AoSoA container.
+@derive(Copy, Persist)
+pub(package) struct SoaForLoop {
+    pub(package) node: NodeId,
+    pub(package) kind: u8,
+    pub(package) is_mut: bool,
+    pub(package) by_ref: bool,
+    pub(package) elem_ty: TypeId,
+    pub(package) w_ty: TypeId,
+    pub(package) recv_ty: TypeId,
+}
+
 // The `@derive(Copy)` tags of this file restate the derivation for the bootstrap compiler, which checks a
 // `Copy` bound against written conformances only.
 @derive(Copy)
@@ -4017,6 +4052,12 @@ pub(package) struct Ast {
     /// generative struct instance during typecheck; rewritten to real synthesized `NODE_FIELD` DefIds
     /// by `gen_struct::desugar_package` before borrowck.
     pub(package) gen_field_refs: Vector<GenFieldRef>,
+    /// `s.field` column slice projections recorded during typecheck and lowered by `gen_struct::desugar_package`.
+    pub(package) soa_col_projs: Vector<SoaColProj>,
+    /// `s[i]` virtual element index uses recorded during typecheck and lowered by `gen_struct::desugar_package`.
+    pub(package) soa_elems: Vector<SoaElemUse>,
+    /// `for p in s` virtual element loops recorded during typecheck and lowered by `gen_struct::desugar_package`.
+    pub(package) soa_fors: Vector<SoaForLoop>,
     /// The tables freed at their last reader in a batch build: the body-arena entries of
     /// `call_info` and `mono` with the bodies (`release_body_facts`), `method_refs` and `seeds`
     /// after the checks (`release_checked_tables`).
@@ -5295,6 +5336,23 @@ extend Ast {
         for i in 0..self.gen_field_refs.len() {
             let g = self.gen_field_refs.index_mut(i);
             g.inst_ty = pub_map1(map, g.inst_ty);
+        }
+        for i in 0..self.soa_col_projs.len() {
+            let s = self.soa_col_projs.index_mut(i);
+            s.elem_ty = pub_map1(map, s.elem_ty);
+            s.field_ty = pub_map1(map, s.field_ty);
+        }
+        for i in 0..self.soa_elems.len() {
+            let e = self.soa_elems.index_mut(i);
+            e.elem_ty = pub_map1(map, e.elem_ty);
+            e.w_ty = pub_map1(map, e.w_ty);
+            e.recv_ty = pub_map1(map, e.recv_ty);
+        }
+        for i in 0..self.soa_fors.len() {
+            let f = self.soa_fors.index_mut(i);
+            f.elem_ty = pub_map1(map, f.elem_ty);
+            f.w_ty = pub_map1(map, f.w_ty);
+            f.recv_ty = pub_map1(map, f.recv_ty);
         }
         for i in 0..self.used_inst.len() {
             let ii = self.used_inst[i];
@@ -6609,6 +6667,48 @@ extend Ast {
                 }
             }
         }
+    }
+
+    /// True if this module recorded any SoA/AoSoA sugar nodes needing desugaring.
+    @always_inline
+    pub(package) const fn has_soa_syntax(self: &Self) bool {
+        return self.soa_col_projs.len() != 0 || self.soa_elems.len() != 0 || self.soa_fors.len() != 0;
+    }
+
+    /// Index into `soa_col_projs` for `node`, or `-1`.
+    pub(package) const fn soa_col_proj_idx(self: &Self, node: NodeId) i32 {
+        let mut i = self.soa_col_projs.len();
+        while i > 0 {
+            i -= 1;
+            if self.soa_col_projs[i].node == node {
+                return i as i32;
+            }
+        }
+        return -1;
+    }
+
+    /// Index into `soa_elems` for `node`, or `-1`.
+    pub(package) const fn soa_elem_idx(self: &Self, node: NodeId) i32 {
+        let mut i = self.soa_elems.len();
+        while i > 0 {
+            i -= 1;
+            if self.soa_elems[i].node == node {
+                return i as i32;
+            }
+        }
+        return -1;
+    }
+
+    /// Index into `soa_fors` for `NODE_FOR` `node`, or `-1`.
+    pub(package) const fn soa_for_idx(self: &Self, node: NodeId) i32 {
+        let mut i = self.soa_fors.len();
+        while i > 0 {
+            i -= 1;
+            if self.soa_fors[i].node == node {
+                return i as i32;
+            }
+        }
+        return -1;
     }
 }
 

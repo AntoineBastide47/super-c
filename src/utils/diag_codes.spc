@@ -571,9 +571,13 @@ pub(package) const COUNTER_STEP: u16 = 564;
 pub(package) const PROOF_PATHS: u16 = 565;
 pub(package) const PROOF_COST: u16 = 566;
 pub(package) const HASH_HOLDS_CELL: u16 = 567;
+pub(package) const SOA_ADDRESS_OF_VIRTUAL_ELEMENT: u16 = 568;
+pub(package) const SOA_AOSOA_NO_FLAT_SLICE: u16 = 569;
+pub(package) const SOA_NON_COPY_ELEMENT_READ: u16 = 570;
+pub(package) const SOA_AOSOA_WIDTH_NOT_POWER_OF_TWO: u16 = 571;
 
 /// The number of codes, `NONE` included.
-pub(package) const COUNT: u16 = 568;
+pub(package) const COUNT: u16 = 572;
 
 /// The stable name of `code` (`mismatched_types_expected_found`), empty for `NONE` or an unknown code.
 pub(package) const fn name(code: u16) str<'static> {
@@ -1144,6 +1148,10 @@ pub(package) const fn name(code: u16) str<'static> {
         565 => "proof_paths",
         566 => "proof_cost",
         567 => "hash_holds_cell",
+        568 => "soa_address_of_virtual_element",
+        569 => "soa_aosoa_no_flat_slice",
+        570 => "soa_non_copy_element_read",
+        571 => "soa_aosoa_width_not_power_of_two",
         _ => "",
     };
 }

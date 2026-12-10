@@ -22,7 +22,7 @@ import driver::util as *;
 import utils::persist as *;
 
 /// The image format; a change to any saved type's layout bumps it.
-const IMAGE_VER: u64 = 12;
+const IMAGE_VER: u64 = 13;
 
 /// How long before the load a std file's modification time must lie for that time to vouch for its
 /// content: a file system with a coarse clock (two seconds on FAT) gives an edit made just after the load

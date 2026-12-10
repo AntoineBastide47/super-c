@@ -1033,3 +1033,24 @@ fn shorter_form_lints_and_fixes() {
     assert(fixed.as_str().contains("count(format(\"{}\", Dot).as_str())"));
     assert(p.compile("main.spc").ok());
 }
+
+// `lint --const --fix` on a module that instantiates generative structs (`SoA<T>`) writes only the
+// original file bytes with the fix applied, never the synthetic suffix `gen_struct` appends.
+@test
+fn lint_const_fix_preserves_soa_module_source() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        "import std::collections::soa as *;\n\nstruct Pt {\n    x: f32,\n    y: f32,\n}\n\nfn sum_xy(sl: SoASlice<Pt>) f32 {\n    let mut acc: f32 = 0.0;\n    for q in sl {\n        acc += q.x + q.y;\n    }\n    return acc;\n}\n\nfn main() i32 {\n    let mut s = SoA::<Pt>::new();\n    s.push(Pt { x: 1.0, y: 2.0 });\n    return (sum_xy(s.as_slice()) - 3.0) as i32;\n}\n",
+    );
+    let mut mp = String::from_str(p.dir());
+    mp.push_str("/main.spc");
+    let mut fargs = String::from_str("lint --const --fix \"");
+    fargs.push_str(&mp);
+    fargs.push_str("\"");
+    assert(p.run_raw(&fargs).ok());
+    let fixed = loader::read_file(&mp).unwrap();
+    assert(fixed.as_str().contains("const fn sum_xy(sl: SoASlice<Pt>) f32"));
+    assert(!fixed.as_str().contains("__gen_"));
+    assert(p.compile("main.spc").ok());
+}

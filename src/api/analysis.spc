@@ -331,7 +331,7 @@ extend Runner {
             if md.pkg == loader::PKG_STD || md.pkg == loader::PKG_FFI || md.file.len() == 0 || !md.has_ast {
                 continue;
             }
-            let tree = syn::SyntaxTree::parse(&md.file, &md.source);
+            let tree = syn::SyntaxTree::parse(&md.file, md.orig_source());
             for oi in 0..self.order.len() {
                 if let Some(e) = stopped(opts) {
                     return Err(e);

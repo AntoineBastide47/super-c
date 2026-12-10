@@ -1553,6 +1553,19 @@ extend Mangler {
             *env = lim;
             return true;
         }
+        if self.p().has_gen_syntax && y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *unsafe (*self.p().module_ast_const(pm)).instance(y.as_data.inst);
+            let da = self.p().module_ast_const(it.module);
+            if unsafe (*da).at_const(it.decl).kind == NodeKind::NODE_STRUCT && unsafe (*da).ext(it.decl).aggregate.is_generative {
+                let mut g = TYPE_NONE;
+                if self.ground_l(pm, t, pm, lim, &mut g, 0) && g != t {
+                    *rm = pm;
+                    *rt = g;
+                    *env = lim;
+                    return true;
+                }
+            }
+        }
         if y.kind != TypeKind::TYPE_GENERIC {
             *rm = pm;
             *rt = t;
@@ -4938,6 +4951,32 @@ extend Mangler {
     }
 
     fn inst_name_i(self: &mut Self, pm: ModuleId, it: &TyInstance, out: &mut String) bool {
+        if self.p().has_gen_syntax {
+            let da = self.p().module_ast_const(it.module);
+            if unsafe (*da).at_const(it.decl).kind == NodeKind::NODE_STRUCT && unsafe (*da).ext(it.decl).aggregate.is_generative {
+                let mut ga: [TypeId; 8] = [TYPE_NONE; 8];
+                let mut all_ok = true;
+                for k in 0..it.n {
+                    let mut g = TYPE_NONE;
+                    if !self.ground_l(pm, unsafe it.args[k as usize], pm, self.subs.len(), &mut g, 0) {
+                        all_ok = false;
+                        break;
+                    }
+                    ga[k as usize] = g;
+                }
+                if all_ok {
+                    let pa = self.p().module_ast_ptr(pm);
+                    let raw = unsafe (*pa).intern_instance(it.module, it.decl, &ga[0], it.n);
+                    let gm = self.p().gen_ty_of(raw);
+                    if gm != TYPE_NONE {
+                        let gy = *unsafe (*pa).type_at(gm);
+                        let gnm = unsafe (*self.p().module_ast_const(gy.module)).ext_name(gy.as_data.decl);
+                        self.qualified(gy.module, gnm, out);
+                        return true;
+                    }
+                }
+            }
+        }
         let base9 = out.len();
         let nm = unsafe (*self.p().module_ast_const(it.module)).ext_name(it.decl);
         self.qualified(it.module, nm, out);

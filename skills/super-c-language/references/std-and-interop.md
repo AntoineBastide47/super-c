@@ -32,7 +32,7 @@
 | `TryFrom<T>` / `TryInto<T>` | Fallible conversion with an associated `type Error`; `x.try_into()` returns `Result<U, U::Error>` |
 | `std::time`, `std::net` | Durations, deadlines and task-aware `sleep`; task-aware TCP and UDP |
 | `std::text::utf16` | `encode`, `encode_into`, `decode` between UTF-8 and UTF-16 code units, with the offset of ill-formed input |
-| `std::collections` | `deque::Deque`, `deque::RingBuffer`, `heap::BinaryHeap` with `heap::Reverse`, `btree::BTreeMap` and `BTreeSet`, `hive::Hive` (stable addresses through `HiveHandle`), `bits::BitSet`, `BitVec` and `BitField`, `mdspan::MdSpan` and `MdSpanMut`, `packed::PackedEnums` (enum values stored at the size of their own variant, read in order); each module's header states its complexity, invalidation and allocator use |
+| `std::collections` | `deque::Deque`, `deque::RingBuffer`, `heap::BinaryHeap` with `heap::Reverse`, `btree::BTreeMap` and `BTreeSet`, `hive::Hive` (stable addresses through `HiveHandle`), `bits::BitSet`, `BitVec` and `BitField`, `mdspan::MdSpan` and `MdSpanMut`, `packed::PackedEnums` (enum values stored at the size of their own variant, read in order), `soa::SoA`, `SoASlice`, `SoASliceMut`, `SoAArray`, `AoSoA` (columnar and tiled layouts over a struct `T`); each module's header states its complexity, invalidation and allocator use |
 | `std::alloc` | `Arena`, `Pool` and `NoAlloc` (C++ `<memory_resource>`): an owning resource and a `Copy` handle that implements `Allocator`; `Stack`, a zero-sized allocator like `Global` over a region of the running task, neither `Send` nor `Sync` (`Vector::<T, Stack>::new()`); `std::parallel::pool::SyncPool` is the shared pool. `Global::trim()` gives the C heap's free pages back to the system (glibc's `malloc_trim`; nothing elsewhere). `Allocator::alloc` and `realloc` require a size of at most `isize::MAX` and ensure a result that is not null: an allocator that cannot serve a request aborts or panics (`Global` aborts, and takes 1 byte for a request of 0). The prelude's `array_bytes::<T>(n)` and `alloc_size(n)` give a size that meets the requirement, or panic |
 | `std::mem` | `layout::Layout`, `ptr` (unaligned and raw copies, `bit_cast`), `endian` (byte-order reads and writes), `cell::Cell`, `RefCell`, `OnceCell`, `rc::Rc` and `rc::Weak`, `volatile` (volatile access and zeroization) |
 | `std::crypto::secret` | `Secret<T>`, a value constant-time code computes on without revealing it by its timing, and its branch-free operations; the processor's SHA-256, SHA-512 and SHA-3 instructions over secret words, `@trusted` with the vendor's pseudocode (basics.md, Constant-Time Code) |
@@ -47,3 +47,29 @@ Every std package declares its tier and target support in `std/packages.toml` (0
 operating system; 2 allocating; 3 operating system, I/O and concurrency; 4 encodings and protocols; 5 tooling).
 A module imports no module of a higher tier and joins no import cycle across packages; platform FFI stays in
 `std::platform` and the substrate modules the file exempts (`ci/gate.sh` checks it with `tools/std_packages`).
+
+## SoA and AoSoA First-Class Syntax (`std::collections::soa`)
+
+`std::collections::soa` (Tier 2, not in the prelude) defines `SoA<T, A = Global>` (single heap slab with
+64-byte-aligned non-ZST columns), `SoASlice<'a, T>`, `SoASliceMut<'a, T>`, `SoAArray<T, const N: usize>`,
+and `AoSoA<T, const W: usize = 8, A = Global>` (tiles of `W` elements per column; `W` must be a non-zero
+power of two). Tuple structs expose fields as `_0`, `_1`, ...; zero-sized fields occupy no column storage.
+
+The compiler recognizes these `std::collections::soa` types directly (no user attribute):
+
+- **Column slice projection (`s.x`):** on `SoA`, `SoASlice`, `SoASliceMut`, and `SoAArray`, `s.x` yields a
+  `[]FieldTy` or `[]mut FieldTy` (chosen by mutability/context) borrowing only column `x`, so disjoint
+  columns (`s.x`, `s.y`) can be borrowed mutably at the same time. `AoSoA` rejects `s.x` because its
+  columns are tiled rather than contiguous.
+- **Element-field access (`s[i].x`):** reads, writes, compound-assigns, or takes `&s[i].x` / `&mut s[i].x`
+  directly in column `x` (or tile `i / W`, lane `i & (W - 1)` for `AoSoA`) without gathering other fields.
+- **Gather and scatter (`s[i]`, `s[i] = val`):** `s[i]` gathers a full `T` value (requires `T: Copy`);
+  `s[i] = val` scatters every field into the columns/tile. Taking `&s[i]` or `&mut s[i]` is a compile error
+  because elements are not contiguous in memory.
+- **Sub-slicing (`s[lo..hi]`):** on `SoA`, `SoASlice`, `SoASliceMut`, and `SoAArray`, yields `SoASlice` or
+  `SoASliceMut`.
+- **Element loops (`for p in s`, `&s`, `&mut s`):** binds a virtual element `p` whose field accesses (`p.x`)
+  lower to direct hoisted column indexing on flat containers and a two-level full-tile (`0..W`) plus tail
+  (`0..rem`) loop on `AoSoA`, supporting `break`, `continue`, loop labels, and whole-element reads (`T: Copy`).
+- **Visibility:** field access through `s.x`, `s[i].x`, and `p.x` enforces `T`'s field visibility across
+  modules; LSP completion lists `T`'s accessible fields.

@@ -137,3 +137,5 @@ signatures for less visible types (`check_leaks`) and the typechecker field and 
   and the driver renames it `__sc_user_main` under the C `main` wrapper. Every other `main` (another
   module's, a method) is an ordinary function: prefixed, unchecked against the entry signatures,
   linted. An extern function IS its C symbol: never prefixed, never suffixed.
+- Generative `TYPE_INSTANCE` types remap through `Package::gen_ty_of` in `Mangler` so C
+  declarations and references render the synthesized concrete struct name.

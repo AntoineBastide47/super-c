@@ -759,7 +759,7 @@ extend<'s> Module<'s> {
 
     /// Its analyzed text.
     pub const fn text(self: &Self) str<'s> {
-        return self.s.pkg.modules[self.i as usize].source.as_str();
+        return self.s.pkg.modules[self.i as usize].orig_source();
     }
 
     /// Whether std's prelude loads it into every program.

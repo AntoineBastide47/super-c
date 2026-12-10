@@ -2518,7 +2518,7 @@ extend Server {
             return;
         }
         // Range request: keep only tokens intersecting the requested window.
-        let src_len = self.roots.at(h.r).pkg.modules.at(h.m).source.len();
+        let src_len = self.roots.at(h.r).pkg.modules.at(h.m).orig_source().len();
         let mut w_start: u32 = 0;
         let mut w_end = src_len as u32;
         if ranged {
@@ -2545,7 +2545,7 @@ extend Server {
             respond_null(f, req);
             return;
         }
-        let src_len = self.roots.at(h.r).pkg.modules.at(h.m).source.len();
+        let src_len = self.roots.at(h.r).pkg.modules.at(h.m).orig_source().len();
         let data = self.token_data(h.r, h.m, 0, src_len as u32);
         // The cached previous result for this URI, when its id matches the request: taken out of
         // the cache, which this response's result replaces.

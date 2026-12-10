@@ -11620,6 +11620,7 @@ extend<'a> TypeChecker<'a> {
             );
             if m == self.cur_module() {
                 self.tc_no_reg(aid, unsafe ta[tn as usize]);
+                self.tc_check_aosoa_width(d, tn, unsafe ta[tn as usize], m, aid);
             }
             tn = tn + 1;
         }
@@ -18703,7 +18704,7 @@ extend<'a> TypeChecker<'a> {
         if self.tc_is_gen_struct(om, od) {
             let gi = self.tc_gen_expand(ty, tok::Span::empty(), false);
             if gi < 0 {
-                return false;
+                return self.tc_gen_tmpl_always_copy(om, od);
             }
             let nf = self.gen_infos[gi as usize].fields.len();
             for i in 0..nf {
@@ -18715,6 +18716,79 @@ extend<'a> TypeChecker<'a> {
             return true;
         }
         return self.tc_agg_members_marker(om, od, &gp[0], &ga[0], gn, true, false, depth);
+    }
+
+    // Whether every template field in generative struct `(om, od)` is guaranteed `Copy` and non-owning
+    // for every instantiation (e.g. raw pointers without `@owned` like `SoAConstPtrs<T>`).
+    fn tc_gen_tmpl_always_copy(self: &Self, om: ModuleId, od: NodeId) bool {
+        let a = self.mod_ast(om);
+        return self.tc_gen_list_always_copy(om, unsafe (*a).ext(od).aggregate.members, 0);
+    }
+
+    fn tc_gen_list_always_copy(self: &Self, om: ModuleId, list: NodeList, depth: u32) bool {
+        if depth > 16 {
+            return false;
+        }
+        let a = self.mod_ast(om);
+        for i in 0..list.len {
+            let mid = unsafe (*a).list(list)[i as usize];
+            let mn = *unsafe (*a).at_const(mid);
+            if mn.kind == NodeKind::NODE_FIELD {
+                if self.tc_attr(om, mid, AttrKind::ATTR_OWNED) != null {
+                    return false;
+                }
+                let ftn = mn.as_data.field.ty;
+                if ftn == NODE_NONE || unsafe (*a).at_const(ftn).kind != NodeKind::NODE_POINTER_TYPE {
+                    return false;
+                }
+            } else if mn.kind == NodeKind::NODE_FIELD_FOR {
+                let b = unsafe (*a).ext(mid).for_stmt.body;
+                if b != NODE_NONE && !self.tc_gen_list_always_copy(
+                    om,
+                    unsafe (*a).at_const(b).as_data.block.statements,
+                    depth + 1,
+                ) {
+                    return false;
+                }
+            } else if mn.kind == NodeKind::NODE_FIELD_IF {
+                let ifs = mn.as_data.if_stmt;
+                if ifs.then_branch != NODE_NONE && !self.tc_gen_list_always_copy(
+                    om,
+                    unsafe (*a).at_const(ifs.then_branch).as_data.block.statements,
+                    depth + 1,
+                ) {
+                    return false;
+                }
+                if ifs.else_branch != NODE_NONE {
+                    if unsafe (*a).at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
+                        let sub = NodeList { start: 0, len: 0 };
+                        let _ = sub;
+                        let eif = unsafe (*a).at_const(ifs.else_branch).as_data.if_stmt;
+                        if eif.then_branch != NODE_NONE && !self.tc_gen_list_always_copy(
+                            om,
+                            unsafe (*a).at_const(eif.then_branch).as_data.block.statements,
+                            depth + 1,
+                        ) {
+                            return false;
+                        }
+                        if eif.else_branch != NODE_NONE && unsafe (*a).at_const(eif.else_branch).kind == NodeKind::NODE_BLOCK && !self.tc_gen_list_always_copy(
+                            om,
+                            unsafe (*a).at_const(eif.else_branch).as_data.block.statements,
+                            depth + 1,
+                        ) {
+                            return false;
+                        }
+                    } else if !self.tc_gen_list_always_copy(
+                        om,
+                        unsafe (*a).at_const(ifs.else_branch).as_data.block.statements,
+                        depth + 1,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
     // True while checking a method of the prelude `UnsafeCell`: the one place `&T as *mut T` is allowed
     // (its `get` is the sanctioned interior-mutability hole).
@@ -19670,7 +19744,7 @@ extend<'a> TypeChecker<'a> {
             if self.tc_is_gen_struct(om, od) {
                 let gi = self.tc_gen_expand(self.strip(ty), tok::Span::empty(), false);
                 if gi < 0 {
-                    return true; // symbolic generative instance: conservatively owning
+                    return !self.tc_gen_tmpl_always_copy(om, od);
                 }
                 let nf = self.gen_infos[gi as usize].fields.len();
                 for i in 0..nf {
@@ -20911,6 +20985,29 @@ extend<'a> TypeChecker<'a> {
                 // A read-only object keeps its read-only view: the mismatch names it.
                 unsafe (*self.cur_ast()).set_type(pn, actual);
             }
+            if self.has_gen_syntax {
+                // `s.x` where `[]mut F` is expected upgrades `SoaColProj` from `[]F` to `[]mut F`.
+                if pd.kind == NodeKind::NODE_MEMBER && unsafe (*self.cur_ast()).soa_col_proj_idx(pn) >= 0 && self.slice_kind(
+                    actual,
+                    &mut se,
+                ) == 1 && self.slice_kind(expected, &mut me) == 2 && se == me {
+                    if probe || self.is_assignable(pn) {
+                        return true;
+                    }
+                    unsafe (*self.cur_ast()).set_type(pn, actual);
+                }
+                // `s[a..b]` where `SoASliceMut<T>` is expected upgrades `index_range` to `index_range_mut`.
+                if pd.kind == NodeKind::NODE_INDEX && unsafe (*self.cur_ast()).at_const(pd.as_data.index.index).kind == NodeKind::NODE_RANGE && self.tc_soa_of(
+                    actual,
+                    &mut se,
+                    null,
+                ) == loader::SOA_SLICE && self.tc_soa_of(expected, &mut me, null) == loader::SOA_SLICE_MUT && se == me {
+                    if probe || self.is_assignable(pn) {
+                        return true;
+                    }
+                    unsafe (*self.cur_ast()).set_type(pn, actual);
+                }
+            }
         }
         if ac.kind == TypeKind::TYPE_ARRAY {
             let mut selem: TypeId = TYPE_NONE;
@@ -21502,6 +21599,15 @@ extend<'a> TypeChecker<'a> {
                 }
                 return false;
             }
+            if dn.kind == NodeKind::NODE_FOR {
+                if self.has_gen_syntax {
+                    let fi = unsafe (*a).soa_for_idx(d);
+                    if fi >= 0 {
+                        return unsafe (*a).soa_fors[fi as usize].is_mut;
+                    }
+                }
+                return false;
+            }
             return false;
         }
         if nk == NodeKind::NODE_UNARY {
@@ -21544,6 +21650,45 @@ extend<'a> TypeChecker<'a> {
             }
             let mut via_ref = false;
             let mut ref_mut = false;
+            if nk == NodeKind::NODE_MEMBER && self.has_gen_syntax {
+                let ci = unsafe (*a).soa_col_proj_idx(node);
+                if ci >= 0 {
+                    let mut y = *self.type_at(oty);
+                    while y.kind == TypeKind::TYPE_REFERENCE {
+                        via_ref = true;
+                        ref_mut = y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8;
+                        oty = y.as_data.elem;
+                        y = *self.type_at(oty);
+                    }
+                    let mut sk = unsafe (*a).soa_col_projs[ci as usize].kind;
+                    if sk == loader::SOA_SLICE {
+                        let obp = unsafe (*a).peel(obj, false);
+                        if unsafe (*a).at_const(obp).kind == NodeKind::NODE_INDEX && unsafe (*a).at_const(
+                            unsafe (*a).at_const(obp).as_data.index.index,
+                        ).kind == NodeKind::NODE_RANGE && self.is_assignable(obp) {
+                            unsafe (*a).soa_col_projs.index_mut(ci as usize).kind = loader::SOA_SLICE_MUT;
+                            sk = loader::SOA_SLICE_MUT;
+                        } else {
+                            return false;
+                        }
+                    }
+                    let ok = if sk == loader::SOA_SLICE_MUT {
+                        true
+                    } else if via_ref {
+                        ref_mut
+                    } else {
+                        self.is_assignable(obj)
+                    };
+                    if ok {
+                        let fty = unsafe (*a).soa_col_projs[ci as usize].field_ty;
+                        unsafe (*a).soa_col_projs.index_mut(ci as usize).is_mut = true;
+                        let mt = self.prelude_slice_type(fty, true);
+                        unsafe (*self.cur_ast()).set_type(node, mt);
+                        return true;
+                    }
+                    return false;
+                }
+            }
             if nk == NodeKind::NODE_INDEX {
                 let mut y = *self.type_at(oty);
                 while y.kind == TypeKind::TYPE_REFERENCE {
@@ -21552,10 +21697,52 @@ extend<'a> TypeChecker<'a> {
                     oty = y.as_data.elem;
                     y = *self.type_at(oty);
                 }
+                if self.has_gen_syntax {
+                    // `s.x[i] = v` or `s.x[a..b]` mutated: upgrade `s.x` from `[]F` to `[]mut F`.
+                    let obp = unsafe (*a).peel(obj, false);
+                    if unsafe (*a).soa_col_proj_idx(obp) >= 0 && self.slice_kind(oty, null) == 1 {
+                        if !self.is_assignable(obp) {
+                            return false;
+                        }
+                        oty = unsafe (*a).type_of(obp);
+                    }
+                    // `s[i]` virtual SoA element mutated (`s[i] = v`, `s[i].x = v`, `&mut s[i].x`, etc.).
+                    let ei = unsafe (*a).soa_elem_idx(node);
+                    if ei >= 0 {
+                        let mut sk = unsafe (*a).soa_elems[ei as usize].kind;
+                        if sk == loader::SOA_SLICE {
+                            if unsafe (*a).at_const(obp).kind == NodeKind::NODE_INDEX && unsafe (*a).at_const(
+                                unsafe (*a).at_const(obp).as_data.index.index,
+                            ).kind == NodeKind::NODE_RANGE && self.is_assignable(obp) {
+                                unsafe (*a).soa_elems.index_mut(ei as usize).kind = loader::SOA_SLICE_MUT;
+                                unsafe (*a).soa_elems.index_mut(ei as usize).recv_ty = unsafe (*a).type_of(obp);
+                                sk = loader::SOA_SLICE_MUT;
+                            } else {
+                                return false;
+                            }
+                        }
+                        let ok = if sk == loader::SOA_SLICE_MUT {
+                            true
+                        } else if via_ref {
+                            ref_mut
+                        } else {
+                            self.is_assignable(obj)
+                        };
+                        if ok {
+                            unsafe (*a).soa_elems.index_mut(ei as usize).is_mut = true;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
             }
-            // A `SliceMut` writes through its pointer, as a `&mut` does: its element is writable
-            // through any binding of it (the `index_mut` call reborrows the view).
-            if nk == NodeKind::NODE_INDEX && self.slice_kind(oty, null) == 2 {
+            // A `SliceMut` or `SoASliceMut` writes through its pointer, as a `&mut` does: its element is
+            // writable through any binding of it (the `index_mut`/`index_range_mut` call reborrows the view).
+            if nk == NodeKind::NODE_INDEX && (self.slice_kind(oty, null) == 2 || self.has_gen_syntax && self.tc_soa_of(
+                oty,
+                null,
+                null,
+            ) == loader::SOA_SLICE_MUT) {
                 via_ref = true;
                 ref_mut = true;
             }
@@ -24296,6 +24483,17 @@ extend TypeChecker {
             }
             let opw = unsafe (*a).peel(operand, false);
             let onk = unsafe (*a).at_const(opw).kind;
+            if self.has_gen_syntax && self.tc_is_soa_virtual(opw) {
+                let osp = unsafe (*a).at_const(opw).span;
+                self.errors.emit_span(
+                    dc::SOA_ADDRESS_OF_VIRTUAL_ELEMENT,
+                    osp,
+                    format(
+                        "cannot take a reference to a virtual SoA element; take a reference to a field (e.g. '&s[i].field') instead",
+                    ),
+                );
+                return TYPE_ERROR;
+            }
             if mut2 && self.is_place(operand) && !self.is_assignable(operand) {
                 let osp = unsafe (*a).at_const(operand).span;
                 self.errors.emit_span(
@@ -24312,6 +24510,12 @@ extend TypeChecker {
             if onk == NodeKind::NODE_INDEX && !untyped(opnd) && unsafe (*a).at_const(
                 unsafe (*a).at_const(opw).as_data.index.index,
             ).kind == NodeKind::NODE_RANGE {
+                return unsafe (*a).type_of(opw);
+            }
+            // `&s.x` / `&mut s.x` on a `SoaColProj` produces `[]F` / `[]mut F` directly, matching `&v[a..b]`.
+            if self.has_gen_syntax && onk == NodeKind::NODE_MEMBER && !untyped(opnd) && unsafe (*a).soa_col_proj_idx(
+                opw,
+            ) >= 0 {
                 return unsafe (*a).type_of(opw);
             }
             if !self.is_place(opw) && !untyped(opnd) && self.type_at(opnd).kind != TypeKind::TYPE_BUILTIN && (onk == NodeKind::NODE_CALL || onk == NodeKind::NODE_IF || onk == NodeKind::NODE_MATCH || onk == NodeKind::NODE_BLOCK || onk == NodeKind::NODE_BINARY || onk == NodeKind::NODE_ASSIGNMENT || onk == NodeKind::NODE_CAST) {
@@ -31070,6 +31274,22 @@ extend TypeChecker {
         let w0 = self.errors.warns.len();
         let f0 = self.errors.fixes.len();
         let t = self.check_member_of(id, obj_node, obj, prefer_method, want, crossed);
+        if prefer_method && self.has_gen_syntax && self.tc_is_soa_virtual(
+            unsafe (*self.cur_ast()).peel(obj_node, false),
+        ) {
+            let mhit = unsafe (*self.cur_ast()).resolution_def(
+                unsafe (*self.cur_ast()).at_const(id).as_data.member.member,
+            );
+            if mhit.node != NODE_NONE && self.tc_method_takes_mut_self(mhit) {
+                self.errors.emit_span(
+                    dc::SOA_ADDRESS_OF_VIRTUAL_ELEMENT,
+                    unsafe (*self.cur_ast()).at_const(id).span,
+                    format(
+                        "cannot call '&mut self' method on a virtual SoA element; mutate individual fields or write 's[i] = ...'",
+                    ),
+                );
+            }
+        }
         if !self.through_raw_pointer(obj) {
             return t;
         }
@@ -31096,10 +31316,15 @@ extend TypeChecker {
         let pn = unsafe (*a).peel(obj_node, false);
         let pd = unsafe (*a).at_const(pn);
         let mut se: TypeId = TYPE_NONE;
-        if pd.kind != NodeKind::NODE_INDEX || unsafe (*a).at_const(pd.as_data.index.index).kind != NodeKind::NODE_RANGE || self.slice_kind(
-            obj,
-            &mut se,
-        ) != 1 {
+        let is_range = pd.kind == NodeKind::NODE_INDEX && unsafe (*a).at_const(pd.as_data.index.index).kind == NodeKind::NODE_RANGE;
+        let is_soa_col = self.has_gen_syntax && pd.kind == NodeKind::NODE_MEMBER && unsafe (*a).soa_col_proj_idx(pn) >= 0;
+        let mut mt = TYPE_NONE;
+        if (is_range || is_soa_col) && self.slice_kind(obj, &mut se) == 1 {
+            mt = self.prelude_slice_type(se, true);
+        } else if self.has_gen_syntax && is_range && self.tc_soa_of(obj, &mut se, null) == loader::SOA_SLICE {
+            mt = self.tc_soa_slice_mut_type(se);
+        }
+        if mt == TYPE_NONE {
             return obj;
         }
         let name = self.name_span(unsafe (*a).at_const(id).as_data.member.member);
@@ -31108,7 +31333,6 @@ extend TypeChecker {
         if !self.aggregate_decl(self.strip(obj), &mut om, &mut od) || self.find_method(om, od, name).node != NODE_NONE {
             return obj;
         }
-        let mt = self.prelude_slice_type(se, true);
         if !self.aggregate_decl(mt, &mut om, &mut od) || self.find_method(om, od, name).node == NODE_NONE {
             return obj;
         }
@@ -31335,6 +31559,42 @@ extend TypeChecker {
             return TYPE_NONE;
         }
         if self.aggregate_of(base, &mut bmod, &mut bdecl, &mut gp, &mut ga, &mut gn) {
+            if self.has_gen_syntax && self.cur_module() != bmod && self.gen_origin_mod != bmod && !prefer_method && gn >= 1 {
+                let sk = unsafe (*self.package).soa_kind(bmod, bdecl);
+                if sk == loader::SOA_DYN || sk == loader::SOA_SLICE || sk == loader::SOA_SLICE_MUT || sk == loader::SOA_AOSOA {
+                    let elem_ty = ga[0];
+                    let mut fty = TYPE_NONE;
+                    let mut fidx: u32 = 0;
+                    let mut is_tup = false;
+                    if self.tc_soa_find_elem_field(elem_ty, name, &mut fty, &mut fidx, &mut is_tup) {
+                        if sk == loader::SOA_AOSOA {
+                            let ms = self.source.slice(name.start as usize, name.end as usize);
+                            self.errors.emit_span(
+                                dc::SOA_AOSOA_NO_FLAT_SLICE,
+                                name,
+                                format(
+                                    "cannot project flat column slice '.{}' from 'AoSoA' (fields are stored per tile); use 'a[i].{}', 'for p in &a', or 'a.full_tiles()'",
+                                    ms,
+                                    ms,
+                                ),
+                            );
+                            return TYPE_ERROR;
+                        }
+                        self.tc_soa_record_col(
+                            SoaColProj {
+                                node: id,
+                                kind: sk,
+                                is_mut: false,
+                                is_tuple: is_tup,
+                                field_idx: fidx,
+                                elem_ty: elem_ty,
+                                field_ty: fty,
+                            },
+                        );
+                        return self.prelude_slice_type(fty, false);
+                    }
+                }
+            }
             if self.tc_is_gen_struct(bmod, bdecl) {
                 let mut mhit_g = DefId { module: 0, node: NODE_NONE };
                 let mut dconf_g = TYPE_NONE;
@@ -31882,6 +32142,7 @@ extend TypeChecker {
                 );
                 let et = self.tc_const_enum_arg(ct, self.cur_module(), tid, sd.module, gid);
                 unsafe (*self.cur_ast()).set_type(tid, et);
+                self.tc_check_aosoa_width(sd, si, et, self.cur_module(), tid);
             } else {
                 let rt = self.tc_arg_type(self.cur_module(), tid, slot, si);
                 let ct = self.tc_const_enum_arg(
@@ -33577,6 +33838,41 @@ extend TypeChecker {
         let mut imd = DefId { module: 0, node: NODE_NONE };
         let mut want = TYPE_NONE;
         if !untyped(obj) && (ot.kind == TypeKind::TYPE_STRUCT || ot.kind == TypeKind::TYPE_INSTANCE) {
+            if self.has_gen_syntax {
+                let mut selem: TypeId = TYPE_NONE;
+                let mut sw: TypeId = TYPE_NONE;
+                let sk = self.tc_soa_of(self.strip(obj), &mut selem, &mut sw);
+                if sk != loader::SOA_NONE && selem != TYPE_NONE {
+                    let ut = Ast::builtin(BuiltinType::BT_USIZE);
+                    let _ = self.check_expr_w(index_n, ut);
+                    if !self.operand_fits_param(ut, index_n) {
+                        self.err_mismatch(index_n, ut);
+                    }
+                    self.tc_soa_record_elem(
+                        SoaElemUse {
+                            node: id,
+                            kind: sk,
+                            is_mut: false,
+                            elem_ty: selem,
+                            w_ty: sw,
+                            recv_ty: self.strip(obj),
+                        },
+                    );
+                    let place_ok = addr_ctx || unsafe (*a).peel(self.icx.member_obj, false) == id || self.icx.store_node == id;
+                    if !place_ok && !self.tc_copy_marker(selem, 0) {
+                        let ty = self.type_str(selem);
+                        self.errors.emit_span(
+                            dc::SOA_NON_COPY_ELEMENT_READ,
+                            unsafe (*a).at_const(id).span,
+                            format(
+                                "cannot read non-Copy element '{}' by value from SoA container; access individual fields (e.g. 's[i].field') or use 'pop()' / 'swap_remove()'",
+                                ty.as_str(),
+                            ),
+                        );
+                    }
+                    return selem;
+                }
+            }
             let mut om: ModuleId = 0;
             let mut od = NODE_NONE;
             let sp = unsafe (*a).at_const(obj_n).span;
@@ -34148,6 +34444,26 @@ extend TypeChecker {
                 self.tc_local_const_env(id, d, result);
                 self.tc_static_mut_use(id, d);
                 self.tc_fn_value_use(id, d);
+                if self.has_gen_syntax && d.node != NODE_NONE && d.module == self.cur_module() && unsafe (*a).at_const(
+                    d.node,
+                ).kind == NodeKind::NODE_FOR {
+                    let fi = unsafe (*a).soa_for_idx(d.node);
+                    if fi >= 0 {
+                        let selem = unsafe (*a).soa_fors[fi as usize].elem_ty;
+                        let place_ok = addr_ctx || unsafe (*a).peel(self.icx.member_obj, false) == id || self.icx.store_node == id;
+                        if !place_ok && !self.tc_copy_marker(selem, 0) {
+                            let ty = self.type_str(selem);
+                            self.errors.emit_span(
+                                dc::SOA_NON_COPY_ELEMENT_READ,
+                                unsafe (*a).at_const(id).span,
+                                format(
+                                    "cannot read non-Copy element '{}' by value in SoA loop; access individual fields (e.g. 'p.field')",
+                                    ty.as_str(),
+                                ),
+                            );
+                        }
+                    }
+                }
             },
             NODE_UNARY => {
                 // `-(2 * 3)` and `-5` are literal-only arithmetic; a negative literal expecting Int<N>, `int` or
@@ -37636,7 +37952,55 @@ extend TypeChecker {
             } else if self.slice_kind(it, &mut selem) != 0 {
                 elem = selem;
             } else {
-                elem = self.range_instance_elem(it);
+                let mut soa_handled = false;
+                if self.has_gen_syntax && it != TYPE_NONE && it != TYPE_ERROR {
+                    let by_ref = ity.kind == TypeKind::TYPE_REFERENCE;
+                    let ref_mut = by_ref && ity.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8;
+                    let rty = self.strip(it);
+                    let mut soa_elem: TypeId = TYPE_NONE;
+                    let mut soa_w: TypeId = TYPE_NONE;
+                    let sk = self.tc_soa_of(rty, &mut soa_elem, &mut soa_w);
+                    if sk != loader::SOA_NONE && soa_elem != TYPE_NONE {
+                        let is_mut = if sk == loader::SOA_SLICE {
+                            false
+                        } else if sk == loader::SOA_SLICE_MUT {
+                            !by_ref || ref_mut
+                        } else {
+                            ref_mut
+                        };
+                        self.tc_soa_record_for(
+                            SoaForLoop {
+                                node: id,
+                                kind: sk,
+                                is_mut: is_mut,
+                                by_ref: by_ref,
+                                elem_ty: soa_elem,
+                                w_ty: soa_w,
+                                recv_ty: rty,
+                            },
+                        );
+                        elem = soa_elem;
+                        soa_handled = true;
+                        let pat = unsafe (*self.cur_ast()).ext(id).for_stmt.binding;
+                        if unsafe (*self.cur_ast()).at_const(pat).kind != NodeKind::NODE_IDENTIFIER && !self.tc_copy_marker(
+                            soa_elem,
+                            0,
+                        ) {
+                            let ty = self.type_str(soa_elem);
+                            self.errors.emit_span(
+                                dc::SOA_NON_COPY_ELEMENT_READ,
+                                unsafe (*self.cur_ast()).at_const(pat).span,
+                                format(
+                                    "cannot destructure non-Copy element '{}' by value in SoA loop; bind 'for p in ...' and access fields",
+                                    ty.as_str(),
+                                ),
+                            );
+                        }
+                    }
+                }
+                if !soa_handled {
+                    elem = self.range_instance_elem(it);
+                }
             }
             if it == TYPE_ERROR {
                 elem = TYPE_ERROR;
@@ -39621,6 +39985,20 @@ extend TypeChecker {
                 marked.set(unsafe (*a).dense(self.mut_used[i]), true);
             }
         }
+        let mut gen_ext_spans = Vector::<Span>::new();
+        if unsafe (*self.package).has_gen_syntax {
+            let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+            for ei in 0..items.len {
+                let it = unsafe (*a).list(items)[ei as usize];
+                if unsafe (*a).at_const(it).kind == NodeKind::NODE_EXTEND {
+                    let tgt = unsafe (*a).ext(it).extend_def.target_type;
+                    let td = unsafe (*a).resolution_def(tgt);
+                    if td.node != NODE_NONE && self.tc_is_gen_struct(td.module, td.node) {
+                        gen_ext_spans.push(unsafe (*a).at_const(it).span);
+                    }
+                }
+            }
+        }
         for k9 in 1..n {
             if !used[k9] || marked[k9] {
                 continue;
@@ -39641,8 +40019,16 @@ extend TypeChecker {
             }
             if nn != NODE_NONE {
                 let sp = unsafe (*a).at_const(nn).as_data.name.text;
+                let mut in_gen_ext = false;
+                for gi in 0..gen_ext_spans.len() {
+                    let gs = gen_ext_spans[gi];
+                    if sp.start >= gs.start && sp.end <= gs.end {
+                        in_gen_ext = true;
+                        break;
+                    }
+                }
                 // Code the platform filter removed may hold the only write.
-                if sp.end > sp.start && self.source[sp.start as usize] != b'_' && !unsafe (*a).bc_removed_name(
+                if !in_gen_ext && sp.end > sp.start && self.source[sp.start as usize] != b'_' && !unsafe (*a).bc_removed_name(
                     self.source.slice(sp.start as usize, sp.end as usize),
                 ) {
                     self.errors.warn_span(
@@ -39910,6 +40296,260 @@ extend TypeChecker {
     /// Print the accumulated diagnostics to stderr.
     pub(package) fn log_errors(self: &Self) {
         self.errors.log();
+    }
+
+    // --- First-class SoA / AoSoA recognition (`std::collections::soa`, Option 1) ---
+
+    /// Recognizes a stripped `std::collections::soa` container instance type; returns `SOA_NONE`
+    /// immediately when no generative syntax is present in the package.
+    fn tc_soa_of(self: &Self, ty: TypeId, elem_ty: *mut TypeId, w_ty: *mut TypeId) u8 {
+        if !self.has_gen_syntax || ty == TYPE_NONE || ty == TYPE_ERROR {
+            return loader::SOA_NONE;
+        }
+        let t = self.type_at(ty);
+        if t.kind != TypeKind::TYPE_INSTANCE {
+            return loader::SOA_NONE;
+        }
+        let ti = unsafe (*self.cur_ast()).instance(t.as_data.inst);
+        let sk = unsafe (*self.package).soa_kind(t.module, ti.decl);
+        if sk == loader::SOA_NONE || ti.n == 0 {
+            return loader::SOA_NONE;
+        }
+        if elem_ty != null {
+            unsafe *elem_ty = ti.args[0];
+        }
+        if w_ty != null {
+            if (sk == loader::SOA_AOSOA || sk == loader::SOA_ARRAY) && ti.n >= 2 {
+                unsafe *w_ty = ti.args[1];
+            } else {
+                unsafe *w_ty = TYPE_NONE;
+            }
+        }
+        return sk;
+    }
+
+    /// Interns `SoASliceMut<elem>` when `std::collections::soa` is loaded, else `TYPE_NONE`.
+    fn tc_soa_slice_mut_type(self: &mut Self, elem: TypeId) TypeId {
+        let sm = unsafe (*self.package).soa_mod();
+        if sm == 0xFFFF || elem == TYPE_NONE {
+            return TYPE_NONE;
+        }
+        let sa = self.mod_ast(sm);
+        let src = self.mod_src(sm);
+        let items = unsafe (*sa).at_const((*sa).root).as_data.program.items;
+        for i in 0..items.len {
+            let it = unsafe (*sa).list(items)[i as usize];
+            if unsafe (*sa).at_const(it).kind == NodeKind::NODE_STRUCT {
+                let nm = unsafe (*sa).ext_name(it);
+                if nm != NODE_NONE {
+                    let sp = unsafe (*sa).at_const(nm).as_data.name.text;
+                    if src.slice(sp.start as usize, sp.end as usize) == "SoASliceMut" {
+                        let mut ta = Tys8 {};
+                        ta[0] = elem;
+                        return unsafe (*self.cur_ast()).intern_instance(sm, it, &ta[0], 1);
+                    }
+                }
+            }
+        }
+        return TYPE_NONE;
+    }
+
+    /// Validates that `AoSoA<T, W>` has a concrete power-of-two tile width `W > 0`.
+    fn tc_check_aosoa_width(self: &mut Self, d: DefId, arg_idx: u32, ty: TypeId, m: ModuleId, aid: NodeId) {
+        if arg_idx != 1 || !self.has_gen_syntax || ty == TYPE_NONE || ty == TYPE_ERROR {
+            return;
+        }
+        if unsafe (*self.package).soa_kind(d.module, d.node) != loader::SOA_AOSOA {
+            return;
+        }
+        let t = self.type_at(ty);
+        if t.kind != TypeKind::TYPE_CONST {
+            return;
+        }
+        let w = t.as_data.value;
+        if w > 0 && (w & w - 1) == 0 {
+            return;
+        }
+        let rkey = m as u64 << 32 | aid as u64;
+        if self.reported.contains(&rkey) {
+            return;
+        }
+        self.reported.insert(rkey);
+        let sp = unsafe (*self.mod_ast(m)).at_const(aid).span;
+        self.errors.emit_span(
+            dc::SOA_AOSOA_WIDTH_NOT_POWER_OF_TWO,
+            sp,
+            format("AoSoA tile width 'W' must be a non-zero power of two (got {})", w),
+        );
+    }
+
+    /// True if `node` (peeled) is a virtual SoA element (`s[i]` or `for p in s` binder).
+    fn tc_is_soa_virtual(self: &Self, node: NodeId) bool {
+        let a = self.cur_ast();
+        if unsafe (*a).soa_elem_idx(node) >= 0 {
+            return true;
+        }
+        if unsafe (*a).at_const(node).kind == NodeKind::NODE_IDENTIFIER {
+            let d = unsafe (*a).resolution_def(node);
+            if d.node != NODE_NONE && d.module == self.cur_module() && unsafe (*a).at_const(d.node).kind == NodeKind::NODE_FOR {
+                return unsafe (*a).soa_for_idx(d.node) >= 0;
+            }
+        }
+        return false;
+    }
+
+    /// True when method `mhit` takes `&mut self` as its first parameter.
+    fn tc_method_takes_mut_self(self: &mut Self, mhit: DefId) bool {
+        let ma = self.mod_ast(mhit.module);
+        if unsafe (*ma).at_const(mhit.node).kind != NodeKind::NODE_FUNCTION {
+            return false;
+        }
+        let ps = unsafe (*ma).ext(mhit.node).function.params;
+        if ps.len == 0 {
+            return false;
+        }
+        let p0 = unsafe (*ma).list(ps)[0];
+        let pt = self.decl_type_in(mhit.module, p0);
+        if pt == TYPE_NONE {
+            return false;
+        }
+        let py = self.type_at(pt);
+        return py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8;
+    }
+
+    /// Looks up field `name` on SoA element struct `elem_ty` (named, tuple, or generative struct),
+    /// enforcing field visibility; writes field type, 0-based index, and tuple flag.
+    fn tc_soa_find_elem_field(
+        self: &mut Self,
+        elem_ty: TypeId,
+        name: Span,
+        out_fty: &mut TypeId,
+        out_idx: &mut u32,
+        out_tup: &mut bool,
+    ) bool {
+        let mut emod: ModuleId = 0;
+        let mut edecl = NODE_NONE;
+        let mut egp = Defs8 {};
+        let mut ega = Tys8 {};
+        let mut egn: i32 = 0;
+        if !self.aggregate_of(elem_ty, &mut emod, &mut edecl, &mut egp, &mut ega, &mut egn) {
+            return false;
+        }
+        let ea = self.mod_ast(emod);
+        if unsafe (*ea).at_const(edecl).kind != NodeKind::NODE_STRUCT || unsafe (*ea).ext(edecl).aggregate.is_union {
+            return false;
+        }
+        if self.tc_is_gen_struct(emod, edecl) {
+            let gi = self.tc_gen_expand(elem_ty, name, true);
+            if gi < 0 {
+                return false;
+            }
+            let ms = self.source.slice(name.start as usize, name.end as usize);
+            let nf = self.gen_infos[gi as usize].fields.len();
+            for k in 0..nf {
+                let gf = self.gen_infos[gi as usize].fields.at(k);
+                if gf.name.as_str() == ms {
+                    if !self.vis_seen(gf.tmpl_mod, gf.tmpl_vis) || !self.vis_seen(gf.src_mod, gf.src_vis) {
+                        let evis = gf.vis;
+                        self.errors.emit_span(
+                            dc::INACCESSIBLE_FIELD,
+                            name,
+                            format(
+                                "field '{}' is {}",
+                                ms,
+                                if evis == VIS_PRIVATE {
+                                    "private"
+                                } else {
+                                    "not visible here"
+                                },
+                            ),
+                        );
+                    }
+                    *out_fty = gf.ty;
+                    *out_idx = gf.index;
+                    *out_tup = false;
+                    return true;
+                }
+            }
+            return false;
+        }
+        let members = unsafe (*ea).ext(edecl).aggregate.members;
+        if unsafe (*ea).ext(edecl).aggregate.is_tuple {
+            let mut digits = name.end > name.start && name.end - name.start <= 2;
+            let mut di = name.start;
+            while di < name.end && digits {
+                if self.source[di as usize] < b'0' || self.source[di as usize] > b'9' {
+                    digits = false;
+                }
+                di += 1;
+            }
+            if !digits {
+                return false;
+            }
+            let mut idx: u32 = 0;
+            let mut k = name.start;
+            while k < name.end {
+                idx = idx * 10 + (self.source[k as usize] - b'0') as u32;
+                k += 1;
+            }
+            if idx >= members.len {
+                return false;
+            }
+            let tnode = unsafe (*ea).list(members)[idx as usize];
+            *out_fty = self.subst_type(self.node_type_in(emod, tnode), &egp[0], &ega[0], egn);
+            *out_idx = idx;
+            *out_tup = true;
+            return true;
+        }
+        let ms = self.source.slice(name.start as usize, name.end as usize);
+        let esrc = self.mod_src(emod);
+        let mut fi: u32 = 0;
+        for i in 0..members.len {
+            let fn_id = unsafe (*ea).list(members)[i as usize];
+            if unsafe (*ea).at_const(fn_id).kind != NodeKind::NODE_FIELD {
+                continue;
+            }
+            let fsp = unsafe (*ea).at_const(unsafe (*ea).at_const(fn_id).as_data.field.name).as_data.name.text;
+            if esrc.slice(fsp.start as usize, fsp.end as usize) == ms {
+                self.check_field_visibility(emod, fn_id, name);
+                *out_fty = self.subst_type(self.decl_type_in(emod, fn_id), &egp[0], &ega[0], egn);
+                *out_idx = fi;
+                *out_tup = false;
+                return true;
+            }
+            fi += 1;
+        }
+        return false;
+    }
+
+    fn tc_soa_record_col(self: &mut Self, p: SoaColProj) {
+        let a = self.cur_ast();
+        let i = unsafe (*a).soa_col_proj_idx(p.node);
+        if i >= 0 {
+            unsafe (*a).soa_col_projs[i as usize] = p;
+        } else {
+            unsafe (*a).soa_col_projs.push(p);
+        }
+    }
+
+    fn tc_soa_record_elem(self: &mut Self, e: SoaElemUse) {
+        let a = self.cur_ast();
+        let i = unsafe (*a).soa_elem_idx(e.node);
+        if i >= 0 {
+            unsafe (*a).soa_elems[i as usize] = e;
+        } else {
+            unsafe (*a).soa_elems.push(e);
+        }
+    }
+
+    fn tc_soa_record_for(self: &mut Self, f: SoaForLoop) {
+        let a = self.cur_ast();
+        let i = unsafe (*a).soa_for_idx(f.node);
+        if i >= 0 {
+            unsafe (*a).soa_fors[i as usize] = f;
+        } else {
+            unsafe (*a).soa_fors.push(f);
+        }
     }
 }
 

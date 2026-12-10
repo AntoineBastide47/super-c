@@ -490,7 +490,7 @@ extend ChangeSignature as Refactoring {
             }
             if ti == tree_of.len() {
                 let md = &s.package().modules[rm as usize];
-                trees.push(syn::SyntaxTree::parse(&md.file, &md.source));
+                trees.push(syn::SyntaxTree::parse(&md.file, md.orig_source()));
                 tree_of.push(rm);
             }
             let t = &trees[ti];

@@ -2346,6 +2346,7 @@ extend Builder {
 
     fn b_field_block(self: &mut Self, blk: NodeId, is_init: bool) d::DocId {
         let v = self.st.len();
+        let outer = self.nd(blk).span;
         let stmts = self.nd(blk).as_data.block.statements;
         if stmts.len == 0 {
             self.st.push(self.p.txt("{}"));
@@ -2353,9 +2354,17 @@ extend Builder {
         }
         self.st.push(self.p.txt("{"));
         let inner = self.st.len();
+        let mut prev_end = 0u32;
         for i in 0..stmts.len {
             let sid = self.list_at(stmts, i);
-            self.st.push(self.p.hardline());
+            let sp = self.nd(sid).span;
+            if i == 0 {
+                self.st.push(self.p.hardline());
+                let floor = self.item_gap_floor(outer.start, sp.start);
+                self.emit_lead_list(floor, sp.start);
+            } else {
+                self.emit_gap_vertical(prev_end, sp.start);
+            }
             let sk = self.nd(sid).kind;
             if is_init {
                 self.st.push(self.b_expr(sid));
@@ -2368,6 +2377,10 @@ extend Builder {
                     self.st.push(self.p.txt(","));
                 }
             }
+            prev_end = sp.end;
+        }
+        if outer.end > 0 {
+            self.emit_tail_list(prev_end, outer.end - 1);
         }
         let ic = self.cat(inner);
         self.st.push(self.p.indent(ic));
