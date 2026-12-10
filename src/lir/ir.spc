@@ -1395,9 +1395,11 @@ pub(package) const SYS_CTXENTRY: u16 = 11;
 /// i8: 1 where the processor has SVE, else 0: the byte `__sc_sve` the start-up sets (`Package.sve_byte`),
 /// which the vectorizer's masked last iterations test (`lir::loops` `masked_last`).
 pub(package) const SYS_SVE: u16 = 12;
-pub(package) const SYS_COUNT: u16 = 13;
+/// i64: the EL0 read-only thread pointer register `tpidrro_el0` (arm64).
+pub(package) const SYS_TPIDRRO: u16 = 13;
+pub(package) const SYS_COUNT: u16 = 14;
 
-const SYS_NAMES: [(str<'static>, u8); 13] = [
+const SYS_NAMES: [(str<'static>, u8); 14] = [
     ("spin", 0),
     ("barrier", 0),
     ("keep", 1),
@@ -1411,6 +1413,7 @@ const SYS_NAMES: [(str<'static>, u8); 13] = [
     ("ctxswap", 2),
     ("ctxentry", 0),
     ("sve", 0),
+    ("tpidrro", 0),
 ];
 
 /// The text of `O_SYS` operation `s`.

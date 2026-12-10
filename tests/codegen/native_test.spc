@@ -22347,12 +22347,11 @@ data @t size 8 align 3
         object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj),
         "the x86-64 object",
     );
-    // mov r64, fs:[0]: the segment prefix, REX.W, the load, a ModRM of an absolute address, the SIB of none.
-    // The address is rematerialized at each use (the load and the store after the loop): no register or
-    // slot holds it across the loop.
+    // Direct `fs:[t@tpoff]` load (`0x8B`) and store (`0x89`): segment prefix, REX.W, opcode, ModRM of
+    // disp32, SIB of none. Rematerialized at each use with no `fs:[0]`/`lea` and no register held across the loop.
     let mut fs0: u32 = 0;
     for i in 0..obj.len() - 4 {
-        fs0 += (obj[i] == 0x64 && (obj[i + 1] & 0xFB) == 0x48 && obj[i + 2] == 0x8B && (obj[i + 3] & 0xC7) == 0x04 && obj[i + 4] == 0x25) as u32;
+        fs0 += (obj[i] == 0x64 && (obj[i + 1] & 0xFB) == 0x48 && (obj[i + 2] == 0x8B || obj[i + 2] == 0x89) && (obj[i + 3] & 0xC7) == 0x04 && obj[i + 4] == 0x25) as u32;
     }
     assert(
         fs0 == 2 && !unsafe str::from_raw(obj.as_ptr(), obj.len()).contains("__tls_get_addr"),

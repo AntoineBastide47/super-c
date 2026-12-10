@@ -11,14 +11,20 @@ The operating system enters through std, gated by `@platform(...)` on the `OSES`
 | Compiler routines | `std/rt/builtins.spc` | 128-bit division, conversions and multiplication where the C library lacks them |
 | SIMD | `std/simd/backend/` | the vector operations of an instruction set (`Isa.simd_backend` names the file) |
 
-The runtime keeps a per-thread cache of freed blocks up to 4096 bytes (`lk_cache_give`, `lk_cache_take`
-in `std/rt/base.spc`, whose comment holds the size classes and bounds). Only std's `Global::dealloc`
-feeds it, through `sc_lk_free_sized` (the block's size is known there); a C `free` never does. A cached
-block carries a mark in its second word, so a free of a block already in a cache stops the program with
-a double-free report; every path out of a cache (a take, the thread's exit through a pthread key or an
-FLS callback) clears the mark first, since the C allocator may hand the address out again with that
-word untouched (the Windows heap does). `sc_lk_cache_hold` turns the cache off while
-`std::testing::bench_sys` counts allocations; wasm has none.
+The runtime embeds a per-thread 64 KiB slab allocator (`std/rt/base.spc`, backed by 4 MiB arenas on
+macOS, Linux, and Windows; wasm stays on `c_malloc`/`c_free`). Every `sc_lk_*` allocation entry routes
+requests up to 16,384 bytes (40 size classes, direct table lookup up to 1,024 bytes, alignments up to
+4,096 bytes) through regular slabs, requests from 16,385 to 65,536 bytes (alignments up to 65,536 bytes)
+through a 64 KiB whole-slab medium tier, and larger or foreign blocks through the C allocator. A 4-slot
+per-thread arena MRU cache ahead of a 2-level radix bitmap separates slab pointers from foreign C
+pointers on free and realloc. Remote frees batch up to 32 blocks per slab client-side before one atomic
+CAS push; macOS arm64 reads its thread heap from `tpidrro_el0` after self-verifying the `pthread_key_create`
+offset. A freed block carries a mark in its second word so a double free aborts with a report, and thread
+exit (pthread key or FLS callback) flushes pending remote batches, retires empty slabs, and hands live
+slabs off for adoption. Excess empty slabs and `sc_lk_trim` (`Global::trim`) decommit pages back to the
+OS (`MADV_FREE_REUSABLE` on macOS, `MADV_DONTNEED` on Linux, `VirtualFree(MEM_DECOMMIT)` on Windows).
+`sc_lk_cache_hold` holds new slab allocations onto the C allocator while `std::testing::bench_sys`
+counts allocations.
 
 ## Porting std to a new OS
 

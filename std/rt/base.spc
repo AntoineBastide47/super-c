@@ -37,6 +37,7 @@ extern "C" {
 const RELAXED: i32 = 0;
 const ACQUIRE: i32 = 1;
 const RELEASE: i32 = 2;
+const ACQ_REL: i32 = 3;
 
 // The C allocator and the process calls, under their C names.
 extern "C" "stdlib.h" {
@@ -100,6 +101,8 @@ extern "C" "io.h" {
 extern "C" "string.h" {
     @import("memcpy")
     fn c_memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
+    @import("memset")
+    fn c_memset(dst: *mut void, c: i32, n: usize) *mut void;
     @import("strlen")
     fn c_strlen(s: *const char) usize;
 }
@@ -1218,19 +1221,32 @@ const fn addr_mut<T>(a: usize) *mut T {
     let u = AddrPtr::<T> { a: a };
     return u.p;
 }
-static mut LK_STATE: i32 = 0; // 0 unprobed, 1 off, 2 report, 3 fatal; any thread probes it
+// Lower two bits: tracker mode (0 unprobed, 1 off, 2 report, 3 fatal); bit 2 (`LK_HELD_BIT`): cache held
+// while allocation accounting counts every request (`sc_lk_cache_hold`). `LK_STATE == 1` is the single
+// check for the unmonitored fast path: probed, tracking off, and cache active.
+const LK_MODE_MASK: i32 = 3;
+const LK_HELD_BIT: i32 = 4;
+static mut LK_STATE: i32 = 0;
 static mut LK_EPOCH: u32 = 0; // the tag of every allocation recorded from now on (`sc_lk_epoch_set`)
 // Per-thread site-suppression depth for coroutine and fiber stacks.
 @thread_local
 static mut LK_BT_OFF: i32 = 0;
 
 // Release block `e` with the call matching its allocation.
-@platform(!windows)
 fn lk_release_block(e: &LkEnt) {
+    if slab_is_ours(e.ptr) {
+        slab_free(e.ptr);
+        return;
+    }
+    lk_release_c_block(e);
+}
+
+@platform(!windows)
+fn lk_release_c_block(e: &LkEnt) {
     unsafe c_free(e.ptr);
 }
 @platform(windows)
-fn lk_release_block(e: &LkEnt) {
+fn lk_release_c_block(e: &LkEnt) {
     if e.aligned != 0 {
         unsafe _aligned_free(e.ptr);
     } else {
@@ -1287,16 +1303,53 @@ extern "C" "windows.h" {
     fn VirtualFree(addr: *mut void, size: usize, kind: u32) i32;
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
+    const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
     const PAGE_READWRITE: u32 = 4;
 }
 
-fn lk_get() i32 {
+@platform(macos | ios)
+const MADV_FREE_REUSABLE: i32 = 7;
+@platform(macos | ios)
+const MADV_FREE_REUSE: i32 = 8;
+@platform(linux | android)
+const MADV_DONTNEED: i32 = 4;
+
+// Declared by the headers only above the build's strict POSIX level, so madvise carries its own prototype.
+@platform(macos | ios | linux | android)
+extern "C" {
+    fn madvise(addr: *mut void, len: usize, advice: i32) i32;
+}
+
+@always_inline
+fn lk_raw() i32 {
     return unsafe atomic_load_i32(&mut LK_STATE, RELAXED);
 }
 
+@always_inline
+fn lk_get() i32 {
+    return lk_raw() & LK_MODE_MASK;
+}
+
+@always_inline
+fn lk_fast() bool {
+    return lk_raw() == 1;
+}
+
+@always_inline
+fn lk_held() bool {
+    return (lk_raw() & LK_HELD_BIT) != 0;
+}
+
 fn lk_set(st: i32) {
-    unsafe atomic_store_i32(&mut LK_STATE, st, RELAXED);
+    let mut cur = lk_raw();
+    for _ in 0..1024usize {
+        let next = cur & LK_HELD_BIT | st & LK_MODE_MASK;
+        if cur == next || unsafe atomic_cas_i32(&mut LK_STATE, cur, next, false, RELAXED, RELAXED) {
+            return;
+        }
+        cur = lk_raw();
+    }
 }
 
 // xorshift of the address: shifts drop the bits they push out, so no step overflows.
@@ -1460,11 +1513,9 @@ fn lk_remember_free(s: *mut LkShard, entry: LkEnt, site: *mut void) {
     unsafe {
         if (*s).freed_count == LK_FREED_HISTORY {
             // The oldest freed block leaves the history: no double free of it is reported from here on, so
-            // the cache of freed blocks may hand it out again.
+            // the allocator may hand it out again.
             let old = (*s).freed[(*s).freed_next];
-            if old.aligned != 0 || !lk_cache_give(old.ptr, old.size) {
-                lk_release_block(&old);
-            }
+            lk_release_block(&old);
         }
         let mut freed = entry;
         freed.site = if LK_BT_OFF == 0 {
@@ -1715,11 +1766,19 @@ fn lk_init() i32 {
         st = 1; // no memory for the table: no tracking
     }
     // One probe wins the move out of the unprobed state, so the exit report is registered once.
-    if unsafe atomic_cas_i32(&mut LK_STATE, 0, st, false, RELAXED, RELAXED) {
-        if st >= 2 {
-            unsafe c_atexit(lk_report);
+    let mut cur = lk_raw();
+    for _ in 0..1024usize {
+        if (cur & LK_MODE_MASK) != 0 {
+            return cur & LK_MODE_MASK;
         }
-        return st;
+        let next = cur & LK_HELD_BIT | st;
+        if unsafe atomic_cas_i32(&mut LK_STATE, cur, next, false, RELAXED, RELAXED) {
+            if st >= 2 {
+                unsafe c_atexit(lk_report);
+            }
+            return st;
+        }
+        cur = lk_raw();
     }
     return lk_get();
 }
@@ -1738,6 +1797,7 @@ fn lk_on() bool {
 // Forget every record in a forked child, whose parent's other threads may have held a shard lock.
 @export("sc_lk_fork_child_reset")
 fn lk_fork_child_reset() {
+    slab_fork_child_reset();
     if !lk_on() {
         return;
     }
@@ -1762,7 +1822,17 @@ fn lk_report_now() {
 fn lk_stats_enable() i32 {
     lk_on();
     if lk_made() {
-        unsafe atomic_cas_i32(&mut LK_STATE, 1, 2, false, RELAXED, RELAXED);
+        let mut cur = lk_raw();
+        for _ in 0..1024usize {
+            if (cur & LK_MODE_MASK) != 1 {
+                break;
+            }
+            let next = cur & LK_HELD_BIT | 2;
+            if unsafe atomic_cas_i32(&mut LK_STATE, cur, next, false, RELAXED, RELAXED) {
+                break;
+            }
+            cur = lk_raw();
+        }
     }
     return 1;
 }
@@ -1867,28 +1937,72 @@ fn lk_track(p: *mut void, n: usize, site: *mut void, aligned: u32) {
 // the address is in its caller in every profile.
 @intrinsic("frame.return_address")
 const fn return_address() *mut void;
+@intrinsic("hint.likely")
+const fn likely(c: bool) bool;
+@intrinsic("hint.unlikely")
+const fn unlikely(c: bool) bool;
 
-@export("sc_lk_malloc")
 @noinline
-unsafe fn lk_malloc(n: usize) *mut void {
-    let site = return_address();
-    let q = lk_cache_take(n);
-    if q != null {
-        if lk_on() {
-            lk_track(q, n, site, 0);
-        }
-        return q;
-    }
-    let p = unsafe c_malloc(n);
-    if lk_on() {
+@cold
+unsafe fn lk_malloc_slow(n: usize, site: *mut void) *mut void {
+    let track = lk_on();
+    let p = if !lk_held() && n <= SLAB_MAX_BLOCK {
+        slab_alloc_or_c(n)
+    } else if !lk_held() && n <= MED_MAX_BLOCK {
+        slab_med_alloc_or_c(n, 16)
+    } else {
+        unsafe c_malloc(n)
+    };
+    if track {
         lk_track(p, n, site, 0);
     }
     return p;
 }
 
+@export("sc_lk_malloc")
+@noinline
+unsafe fn lk_malloc(n: usize) *mut void {
+    if likely(lk_fast()) {
+        if likely(n <= SLAB_DIRECT_MAX) {
+            return slab_alloc_direct_fast(n);
+        }
+        if n <= SLAB_MAX_BLOCK {
+            return slab_alloc_large_fast(n);
+        }
+        if n <= MED_MAX_BLOCK {
+            return slab_med_alloc(n, 16);
+        }
+        return unsafe c_malloc(n);
+    }
+    return unsafe lk_malloc_slow(n, return_address());
+}
+
 @export("sc_lk_calloc")
 @noinline
 unsafe fn lk_calloc(count: usize, n: usize) *mut void {
+    if likely(lk_fast()) {
+        if count <= MED_MAX_BLOCK && n <= MED_MAX_BLOCK {
+            let total = count * n;
+            if total <= SLAB_MAX_BLOCK {
+                let p = slab_alloc_fast(total);
+                if p != null && total != 0 {
+                    unsafe c_memset(p, 0, total);
+                }
+                return p;
+            }
+            if total <= MED_MAX_BLOCK {
+                let p = slab_med_alloc(total, 16);
+                if p != null {
+                    unsafe c_memset(p, 0, total);
+                }
+                return p;
+            }
+        }
+        return unsafe c_calloc(count, n);
+    }
+    if lk_get() == 1 {
+        return unsafe c_calloc(count, n);
+    }
     let site = return_address();
     let p = unsafe c_calloc(count, n);
     if p != null {
@@ -1897,14 +2011,37 @@ unsafe fn lk_calloc(count: usize, n: usize) *mut void {
     return p;
 }
 
+@noinline
+@cold
+unsafe fn lk_aligned_alloc_slow(n: usize, align: usize, site: *mut void) *mut void {
+    let track = lk_on();
+    let p = if !lk_held() && align <= SLAB_MAX_ALIGN && n <= SLAB_MAX_BLOCK {
+        slab_alloc_aligned_or_c(n, align)
+    } else if !lk_held() && align <= SLAB_SIZE && n <= MED_MAX_BLOCK {
+        slab_med_alloc_or_c(n, align)
+    } else {
+        aligned_block(n, align)
+    };
+    if track {
+        lk_track(p, n, site, 1);
+    }
+    return p;
+}
+
 // An over-aligned block (std's Global allocator): `align` is a power of two, at least `sizeof(usize)`.
 @export("sc_lk_aligned_alloc")
 @noinline
 unsafe fn lk_aligned_alloc(n: usize, align: usize) *mut void {
-    let site = return_address();
-    let p = aligned_block(n, align);
-    lk_track(p, n, site, 1);
-    return p;
+    if likely(lk_fast()) {
+        if likely(align <= SLAB_MAX_ALIGN && n <= SLAB_MAX_BLOCK) {
+            return slab_alloc_aligned_fast(n, align);
+        }
+        if align <= SLAB_SIZE && n <= MED_MAX_BLOCK {
+            return slab_med_alloc(n, align);
+        }
+        return aligned_block(n, align);
+    }
+    return unsafe lk_aligned_alloc_slow(n, align, return_address());
 }
 
 @platform(windows)
@@ -1925,17 +2062,24 @@ fn aligned_block(n: usize, align: usize) *mut void {
 // through realloc: it is copied into a new block and the freed history keeps the old one allocated, so no
 // other thread can receive its address before the bookkeeping is done. Only untracked blocks go through
 // realloc.
-@export("sc_lk_realloc")
 @noinline
-unsafe fn lk_realloc(p: *mut void, n: usize) *mut void {
-    let site = return_address();
+@cold
+unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
     let track = lk_on();
+    let use_slab = !lk_held() && n <= SLAB_MAX_BLOCK;
+    let use_med = !lk_held() && n > SLAB_MAX_BLOCK && n <= MED_MAX_BLOCK;
     if p == null {
-        let q = lk_cache_take(n);
-        if q != null {
+        let q = if use_slab {
+            slab_alloc_or_c(n)
+        } else if use_med {
+            slab_med_alloc_or_c(n, 16)
+        } else {
+            unsafe c_malloc(n)
+        };
+        if track {
             lk_track(q, n, site, 0);
-            return q;
         }
+        return q;
     }
     let mut held: *mut LkShard = null;
     let mut old: *mut LkEnt = null;
@@ -1980,7 +2124,13 @@ unsafe fn lk_realloc(p: *mut void, n: usize) *mut void {
     }
     let q = if old != null {
         // A tracked block moves, and the old one goes to the freed history, which keeps it allocated.
-        let fresh = unsafe c_malloc(n);
+        let fresh = if use_slab {
+            slab_alloc_or_c(n)
+        } else if use_med {
+            slab_med_alloc_or_c(n, 16)
+        } else {
+            unsafe c_malloc(n)
+        };
         let osz = unsafe (*old).size;
         if fresh != null {
             unsafe c_memcpy(
@@ -1994,6 +2144,26 @@ unsafe fn lk_realloc(p: *mut void, n: usize) *mut void {
             );
         }
         fresh
+    } else if slab_is_ours(p) {
+        if lk_held() {
+            let osz = slab_block_size_of(p);
+            let fresh = unsafe c_malloc(n);
+            if fresh != null {
+                unsafe c_memcpy(
+                    fresh,
+                    p,
+                    if osz < n {
+                        osz
+                    } else {
+                        n
+                    },
+                );
+                slab_free(p);
+            }
+            fresh
+        } else {
+            slab_realloc(p, n)
+        }
     } else {
         unsafe c_realloc(p, n)
     };
@@ -2025,6 +2195,27 @@ unsafe fn lk_realloc(p: *mut void, n: usize) *mut void {
         lk_release(held);
     }
     return q;
+}
+
+@export("sc_lk_realloc")
+@noinline
+unsafe fn lk_realloc(p: *mut void, n: usize) *mut void {
+    if likely(lk_fast()) {
+        if p == null {
+            if n <= SLAB_MAX_BLOCK {
+                return slab_alloc_fast(n);
+            }
+            if n <= MED_MAX_BLOCK {
+                return slab_med_alloc(n, 16);
+            }
+            return unsafe c_malloc(n);
+        }
+        if slab_is_ours_fast(p) {
+            return slab_realloc(p, n);
+        }
+        return unsafe c_realloc(p, n);
+    }
+    return unsafe lk_realloc_slow(p, n, return_address());
 }
 
 // Unrecord block `p` freed at `site`, reporting a double free. True when the caller must not release the
@@ -2068,8 +2259,15 @@ fn lk_untrack(p: *mut void, site: *mut void) bool {
 @export("sc_lk_free")
 @noinline
 unsafe fn lk_free(p: *mut void) {
+    if unlikely(p == null) {
+        return;
+    }
+    if likely(lk_get() == 1) {
+        slab_free_fast_or_c(p, false);
+        return;
+    }
     if !lk_untrack(p, return_address()) {
-        unsafe c_free(p);
+        slab_free_fast_or_c(p, false);
     }
 }
 
@@ -2077,10 +2275,17 @@ unsafe fn lk_free(p: *mut void) {
 @export("sc_lk_aligned_free")
 @noinline
 unsafe fn lk_aligned_free(p: *mut void) {
+    if unlikely(p == null) {
+        return;
+    }
+    if likely(lk_get() == 1) {
+        slab_free_fast_or_c(p, true);
+        return;
+    }
     if lk_untrack(p, return_address()) {
         return;
     }
-    aligned_release(p);
+    slab_free_fast_or_c(p, true);
 }
 
 @platform(windows)
@@ -2092,26 +2297,45 @@ fn aligned_release(p: *mut void) {
     unsafe c_free(p);
 }
 
-// A block of `n` bytes, as its owner sized it (std's `Global::dealloc`), freed: kept in this thread's
-// cache for its next allocation (`lk_cache_give`). While the tracker tracks, it first checks that the
-// owner's size is not larger than the size recorded for the block (the size a block the cache hands out
-// must hold), and a block it tracks goes to its freed history, which gives it to the cache when it leaves.
-@export("sc_lk_free_sized")
 @noinline
-unsafe fn lk_free_sized(p: *mut void, n: usize) {
-    let site = return_address();
-    if p == null {
-        return;
-    }
+@cold
+unsafe fn lk_free_sized_slow(p: *mut void, n: usize, site: *mut void) {
     if lk_on() {
         lk_size_check(p, n, site);
         if lk_untrack(p, site) {
             return;
         }
     }
-    if !lk_cache_give(p, n) {
+    if slab_is_ours(p) {
+        slab_free(p);
+    } else {
         unsafe c_free(p);
     }
+}
+
+// A block of `n` bytes, as its owner sized it (std's `Global::dealloc`), freed: returned to its native slab
+// (or to the C allocator when larger than `MED_MAX_BLOCK` or allocated while held). Under the tracker it
+// first checks that the owner's size is not larger than recorded for the block, and a tracked block enters
+// the freed history before returning to its slab.
+@export("sc_lk_free_sized")
+@noinline
+unsafe fn lk_free_sized(p: *mut void, n: usize) {
+    if unlikely(p == null) {
+        return;
+    }
+    if likely(lk_fast()) {
+        if likely(n <= SLAB_MAX_BLOCK) {
+            slab_free_small_fast(p);
+            return;
+        }
+        if n <= MED_MAX_BLOCK {
+            slab_med_free_or_c(p, false);
+            return;
+        }
+        unsafe c_free(p);
+        return;
+    }
+    unsafe lk_free_sized_slow(p, n, return_address());
 }
 
 // Report a free of tracked block `p` whose owner sizes it `n` bytes, more than recorded for it.
@@ -2142,203 +2366,2078 @@ fn lk_size_check(p: *mut void, n: usize, site: *mut void) {
     }
 }
 
-// ---- freed-block reuse ----------------------------------------------------------------------------------
-// A block std's allocator frees with its size (`sc_lk_free_sized`) stays in a cache of the freeing thread:
-// one list per size class, linked through the blocks themselves (a block's first word links the next).
-// The classes step by 16 bytes up to 1024, then four per power of two up to LK_CACHE_MAX. A free of `n`
-// bytes enters the largest class not above `n`; the thread's next `sc_lk_malloc` or `sc_lk_realloc` of null
-// for `n` bytes takes from the smallest class not below `n`, instead of the C allocator. A thread holds at
-// most LK_CACHE_N blocks (LK_CACHE_N * LK_CACHE_MAX = 4 MiB); a full cache frees the block. The thread's exit
-// frees its cache: a pthread key's destructor, or an FLS slot's callback on Windows. Under the tracker a
-// freed block enters the cache only when it leaves the freed history (`lk_remember_free`), so the history's
-// double-free reports keep their window, and a block the cache hands out is tracked at its new site. No
-// cache while `sc_lk_cache_hold` holds it (allocation accounting counts each request:
-// std::testing::bench_sys), nor on wasm.
-const LK_CACHE_N: usize = 1024;
-const LK_CACHE_MAX: usize = 4096;
-// A cached block's second word: its address mixed with this constant. A free of a block that holds the mark
-// is a free of a block already in a cache (of any thread): a double free, which the runtime reports and
-// stops at. A block leaves a cache with the mark cleared.
+// ---- native slab allocator ------------------------------------------------------------------------------
+// Per-thread 64 KiB slab allocator serving small requests up to `SLAB_MAX_BLOCK` (16384 bytes), medium
+// whole-slab requests up to `MED_MAX_BLOCK` (65536 bytes), and alignments up to `SLAB_MAX_ALIGN` (4096 bytes;
+// up to 65536 bytes in the medium tier) on macOS, Linux, and Windows (wasm stays on `c_malloc`/`c_free`).
+//
+// - 40 size classes: step 16 up to 256, then 4 per power of two up to 16384. `n <= 1024` indexes a 65-entry
+//   direct table (`ScHeap.direct[(n + 15) >> 4]`) pre-filled with `&EMPTY_SLAB` so the fast path skips both
+//   size-class bit scans and null-slab checks.
+// - Hot paths take no locks and no atomics: local alloc pops `slab.local_free` or bumps `slab.bump_cur`;
+//   local free pushes `slab.local_free` and checks/writes `LK_CACHE_MARK` in word 1 for double-free detection.
+// - Cross-thread frees batch up to `REMOTE_BATCH_MAX` (32) blocks per slab in the freeing thread's heap and
+//   flush the entire batch with one atomic CAS onto `slab.remote_free` (or `owner.delayed_free` when full).
+// - Arenas hold 64 slabs (4 MiB) with a 4-slot MRU arena cache per thread (16 MiB) before `SLAB_RADIX`.
+// - Empty slabs stay warm up to `HEAP_EMPTY_MAX` (1 MiB) per thread (plus `HEAP_MED_MAX` = 1 MiB medium
+//   spans) and `GLOBAL_WARM_MAX` (8 MiB) globally; excess empty slabs and `sc_lk_trim` decommit immediately.
+const SLAB_SHIFT: usize = 16;
+const SLAB_SIZE: usize = 65536;
+const SLAB_MASK: usize = 65535;
+const SLAB_HDR_SIZE: usize = 256;
+const SLAB_DIRECT_MAX: usize = 1024;
+const SLAB_DIRECT_LEN: usize = 65;
+const SLAB_MAX_BLOCK: usize = 16384;
+const MED_MAX_BLOCK: usize = 65536;
+const SLAB_MAX_ALIGN: usize = 4096;
+const SLAB_CLASSES: usize = 40;
 const LK_CACHE_MARK: usize = 0x5ca1ab1e;
-const LK_BINS: usize = 72;
-static_assert(LK_BINS == lk_class_up(LK_CACHE_MAX) + 1, "a class for each size up to LK_CACHE_MAX");
+const USIZE_TOP_BIT: usize = sizeof(usize) * 8 - 1;
 
-struct LkCache {
-    pub n: usize,
-    pub head: [*mut void; 72],
-}
+@platform(macos | ios | linux | android | windows)
+const ARENA_SLABS: usize = 64;
+@platform(macos | ios | linux | android | windows)
+const ARENA_SIZE: usize = 4194304; // 64 * 64 KiB = 4 MiB
+@platform(macos | ios | linux | android | windows)
+const ARENA_SENTINEL: usize = 0usize.wrapping_sub(ARENA_SIZE);
+@platform(macos | ios | linux | android | windows)
+const SLAB_FULL_FLAG: u32 = 0x80000000;
+@platform(macos | ios | linux | android | windows)
+const HEAP_EMPTY_MAX: usize = 16; // 1 MiB warm empty slabs per thread
+@platform(macos | ios | linux | android | windows)
+const HEAP_MED_MAX: usize = 16; // 1 MiB warm medium 64 KiB spans per thread
+@platform(macos | ios | linux | android | windows)
+const GLOBAL_WARM_MAX: usize = 128; // 8 MiB warm empty slabs process-wide
+@platform(macos | ios | linux | android | windows)
+const SLAB_TRANSFER_BATCH: usize = 8; // slabs moved per global warm lock acquisition
+@platform(macos | ios | linux | android | windows)
+const REMOTE_BATCH_MAX: u32 = 32;
+@platform(macos | ios | linux | android | windows)
+const SLAB_RADIX_TOP: usize = 65536; // 48-bit VA: 16-bit top + 16-bit leaf + 16-bit slab offset
+@platform(macos | ios | linux | android | windows)
+const SLAB_RADIX_LEAF_BYTES: usize = 8192; // 1024 * 8 bytes = 65536 bits = 4 GiB VA
 
-// This thread's cache, null before its first cached free.
-@thread_local
-static mut LK_CACHE: *mut LkCache = null;
-// Nonzero while the cache is held: no block enters or leaves it (atomic).
-static mut LK_CACHE_HELD: i32 = 0;
+// Slab list state (owner-thread field `ScSlab.state`).
+@platform(macos | ios | linux | android | windows)
+const SLAB_ACTIVE: u8 = 0;
+@platform(macos | ios | linux | android | windows)
+const SLAB_FULL: u8 = 1;
+@platform(macos | ios | linux | android | windows)
+const SLAB_ABANDONED: u8 = 2;
+@platform(macos | ios | linux | android | windows)
+const SLAB_EMPTY: u8 = 3;
 
-// Hold the cache (`on` nonzero) or release it: while held, each allocation and free reaches the C allocator.
+// Low-2-bit state encoded in `ScSlab.remote_free` (block pointers are >= 16-byte aligned).
+@platform(macos | ios | linux | android | windows)
+const RS_NORMAL: usize = 0;
+@platform(macos | ios | linux | android | windows)
+const RS_DELAYED: usize = 1;
+@platform(macos | ios | linux | android | windows)
+const RS_ABANDONED: usize = 2;
+@platform(macos | ios | linux | android | windows)
+const RS_MASK: usize = 3;
+
+static_assert(SLAB_MAX_BLOCK == 16384, "size-class formulas assume a 16384-byte ceiling");
+static_assert(SLAB_CLASSES == slab_class(SLAB_MAX_BLOCK) + 1, "one class per size up to SLAB_MAX_BLOCK");
+static_assert(slab_class(0) == 0 && slab_class(16) == 0 && slab_class(17) == 1 && slab_class(256) == 15, "small class boundaries");
+static_assert(slab_class(257) == 16 && slab_class(320) == 16 && slab_class(321) == 17 && slab_class(512) == 19, "mid class boundaries");
+static_assert(slab_class(1024) == 23 && slab_class(2048) == 27 && slab_class(4096) == 31 && slab_class(8192) == 35 && slab_class(
+    16384,
+) == 39, "large class boundaries");
+static_assert(slab_class_size(0) == 16 && slab_class_size(3) == 64 && slab_class_size(15) == 256, "small classes");
+static_assert(slab_class_size(31) == 4096 && slab_class_size(35) == 8192 && slab_class_size(39) == 16384, "large slab classes");
+
+// Hold the native allocator (`on` nonzero) or release it: while held, allocations go to the C allocator so
+// allocation accounting (`std::testing::bench_sys`) counts each request.
 @export("sc_lk_cache_hold")
 fn lk_cache_hold(on: i32) {
-    unsafe atomic_store_i32(&mut LK_CACHE_HELD, (on != 0) as i32, RELAXED);
+    let mut cur = lk_raw();
+    for _ in 0..1024usize {
+        let next = if on != 0 {
+            cur | LK_HELD_BIT
+        } else {
+            cur & ~LK_HELD_BIT
+        };
+        if cur == next || unsafe atomic_cas_i32(&mut LK_STATE, cur, next, false, RELAXED, RELAXED) {
+            return;
+        }
+        cur = lk_raw();
+    }
 }
-// The exit hook's key: 0 none, 1 being made, 2 made, 3 none to be had (atomic).
+
+// Release warm idle slabs back to the OS (`Global::trim`).
+@export("sc_lk_trim")
+fn lk_trim() {
+    slab_trim();
+}
+
+// Size class index `0..SLAB_CLASSES` for `n0 <= SLAB_MAX_BLOCK` (`0` takes class `0`).
+const fn slab_class(n0: usize) usize {
+    if n0 <= 256 {
+        return if n0 == 0 {
+            0
+        } else {
+            n0.wrapping_sub(1) >> 4
+        };
+    }
+    let x = n0.wrapping_sub(1);
+    let b = USIZE_TOP_BIT.wrapping_sub(x.leading_zeros());
+    return (b.wrapping_sub(5) << 2).wrapping_add(x >> b.wrapping_sub(2));
+}
+
+// Block size in bytes for class `k` (`0..SLAB_CLASSES`).
+const fn slab_class_size(k: usize) usize {
+    if k < 16 {
+        return k + 1 << 4;
+    }
+    let grp = k - 16 >> 2;
+    let sub = (k - 16 & 3) + 1;
+    return (256usize << grp) + (sub << 6 + grp);
+}
+
+// Power-of-two class index for over-aligned request (`align > 16`, `align <= 4096`, `n <= 16384`).
 @platform(macos | ios | linux | android | windows)
-static mut LK_KEY_STATE: i32 = 0;
-
-// The smallest class whose size is at least `n0` (at most LK_CACHE_MAX; 0 takes 1).
-const fn lk_class_up(n0: usize) usize {
-    let n = if n0 == 0 {
-        1
+const fn slab_class_aligned(n: usize, align: usize) usize {
+    let m = if n > align {
+        n
     } else {
-        n0
+        align
     };
-    if n <= 1024 {
-        return (n + 15) / 16 - 1;
+    if m <= 32 {
+        return 1;
     }
-    let e = 8 * sizeof(usize) - 1 - (n - 1).leading_zeros();
-    let q = 1usize << e - 2;
-    return 64 + (e - 10) * 4 + (n - (1usize << e) + q - 1 >> e - 2) - 1;
+    if m <= 64 {
+        return 3;
+    }
+    if m <= 128 {
+        return 7;
+    }
+    if m <= 256 {
+        return 15;
+    }
+    if m <= 512 {
+        return 19;
+    }
+    if m <= 1024 {
+        return 23;
+    }
+    if m <= 2048 {
+        return 27;
+    }
+    if m <= 4096 {
+        return 31;
+    }
+    if m <= 8192 {
+        return 35;
+    }
+    return 39;
 }
 
-// The largest class whose size is at most `s` (16 to LK_CACHE_MAX).
-const fn lk_class_down(s: usize) usize {
-    if s <= 1024 {
-        return s / 16 - 1;
+// First block byte offset inside a 64 KiB slab for block size `bs`. Power-of-two classes align naturally.
+@platform(macos | ios | linux | android | windows)
+const fn slab_block_start(bs: usize) usize {
+    if (bs & bs - 1) == 0 && bs > SLAB_HDR_SIZE {
+        return bs;
     }
-    let e = 8 * sizeof(usize) - 1 - s.leading_zeros();
-    let idx = s - (1usize << e) >> e - 2;
-    if idx == 0 {
-        // 2^e itself: the last class of the power below.
-        return (e - 10) * 4 + 63;
-    }
-    return 64 + (e - 10) * 4 + idx - 1;
+    return SLAB_HDR_SIZE;
 }
 
+@platform(macos | ios | linux | android | windows)
 @noinline
+@cold
 fn lk_cache_double_free(p: *mut void, n: usize) {
     put("== super-c double free: ");
     put_hex(p as u64);
     put(" (");
     put_dec(n as u64);
     put(" byte(s)) is already free ==\n");
-    unsafe c_abort();
+    die();
 }
 
-// A cached block for a request of `n` bytes, removed from the cache; null for none.
+@platform(macos | ios | linux | android | windows)
+struct ScArena {
+    pub base: *mut u8,
+    pub next: *mut ScArena,
+    pub free_mask: u64,
+    pub committed_mask: u64,
+    pub ever_used_mask: u64,
+}
+
+// 256-byte header at offset 0 of every 64 KiB slab. Bytes 0..63 hold owner-only fields (including read-mostly
+// `owner_raw`); `remote_free` starts at byte 128 to prevent false sharing on both 128-byte Apple Silicon
+// cache lines and 64-byte x86-64 spatial-prefetcher line pairs.
+@platform(macos | ios | linux | android | windows)
+@ordered
+struct ScSlab {
+    pub local_free: *mut void,
+    pub bump_cur: *mut u8,
+    pub bump_end: *mut u8,
+    pub owner_raw: usize,
+    pub used: u32,
+    pub block_size: u16,
+    pub capacity: u16,
+    pub class_idx: u16,
+    pub arena_idx: u8,
+    pub state: u8,
+    pub pad0: u32,
+    pub next: *mut ScSlab,
+    pub prev: *mut ScSlab,
+    pub pad_cl0: [u64; 8],
+    pub remote_free: usize,
+    pub arena: *mut ScArena,
+    pub pad_cl1: [u64; 14],
+}
+
+@platform(macos | ios | linux | android | windows)
+static_assert(sizeof(ScSlab) == SLAB_HDR_SIZE, "ScSlab header must occupy exactly 256 bytes");
+
+// Per-thread heap record allocated from permanent metadata pages (never unmapped, recycled across threads)
+// so a remote thread pushing to `owner.delayed_free` is always memory-safe.
+// `arena_bases[0]` sits at offset 0 and `direct[0..12]` shares the first 128-byte cache line with it;
+// `delayed_free` sits at offset 1280 (10 * 128) to isolate remote writes from owner-only hot fields.
+@platform(macos | ios | linux | android | windows)
+@ordered
+struct ScHeap {
+    pub arena_bases: [usize; 4],
+    pub direct: [*mut ScSlab; 65],
+    pub remote_slab: *mut ScSlab,
+    pub remote_head: *mut void,
+    pub remote_tail: *mut void,
+    pub remote_cnt: u32,
+    pub pad_rem: u32,
+    pub med_head: *mut void,
+    pub med_n: usize,
+    pub empty_head: *mut ScSlab,
+    pub empty_n: usize,
+    pub next_retired: *mut ScHeap,
+    pub pad_mid: u64,
+    pub active: [*mut ScSlab; 40],
+    pub full: [*mut ScSlab; 40],
+    pub pad_line: u64,
+    pub delayed_free: usize,
+    pub pad_tail: [u64; 15],
+}
+
+@platform(macos | ios | linux | android | windows)
+static_assert(sizeof(ScHeap) == 1408, "ScHeap must align delayed_free on a 128-byte boundary");
+
+// Permanent empty slab sentinel stored in `ScHeap.direct[i]` whenever class `k` has no active slab:
+// `local_free == null` and `bump_cur == bump_end == null` funnel straight into `slab_alloc_class_slow`
+// without a null-slab check on the hot path.
+@platform(macos | ios | linux | android | windows)
+static mut EMPTY_SLAB: ScSlab = ScSlab {
+    local_free: null,
+    bump_cur: null,
+    bump_end: null,
+    owner_raw: 0,
+    used: 0,
+    block_size: 0,
+    capacity: 0,
+    class_idx: 0,
+    arena_idx: 0,
+    state: SLAB_EMPTY,
+    pad0: 0,
+    next: null,
+    prev: null,
+    pad_cl0: [0u64; 8],
+    remote_free: 0,
+    arena: null,
+    pad_cl1: [0u64; 14],
+};
+
+@platform(macos | ios | linux | android | windows)
+@thread_local
+static mut SLAB_HEAP: *mut ScHeap = null;
+@platform(macos | ios | linux | android | windows)
+@thread_local
+static mut SLAB_EXITING: bool = false;
+
+// macOS ARM64 fast TLS: `tpidrro_el0 & ~7` points to the pthread TSD array, where slot `LK_KEY` holds this
+// thread's `*mut ScHeap`. `slab_tsd_probe` self-verifies the slot offset at first init before publishing a
+// nonzero `SLAB_TSD_OFS`; while `SLAB_TSD_OFS == 0`, `slab_heap_get` returns `null` so hot paths stay
+// frameless leaf functions and slow paths fall back to `@thread_local SLAB_HEAP`.
+@platform(macos)
+@arch(aarch64)
+static mut SLAB_TSD_OFS: usize = 0;
+
+@platform(macos)
+@arch(aarch64)
 @always_inline
-fn lk_cache_take(n: usize) *mut void {
-    let c = unsafe LK_CACHE;
-    if c == null || n > LK_CACHE_MAX || unsafe atomic_load_i32(&LK_CACHE_HELD, RELAXED) != 0 {
+fn slab_heap_get() *mut ScHeap {
+    let ofs = unsafe atomic_load_usize(&SLAB_TSD_OFS, RELAXED);
+    if likely(ofs != 0) {
+        let mut raw: usize = 0;
+        unsafe {
+            asm("mrs %0, tpidrro_el0" : "=r"(raw));
+        }
+        let base = raw & ~7usize;
+        return unsafe *(base.wrapping_add(ofs) as *const *mut ScHeap);
+    }
+    return null;
+}
+
+@platform(macos)
+@arch(!aarch64)
+@always_inline
+fn slab_heap_get() *mut ScHeap {
+    return unsafe SLAB_HEAP;
+}
+
+@platform(ios | linux | android | windows)
+@always_inline
+fn slab_heap_get() *mut ScHeap {
+    return unsafe SLAB_HEAP;
+}
+
+@platform(macos)
+@arch(aarch64)
+@noinline
+fn slab_tsd_probe(h: *mut ScHeap) {
+    if unsafe atomic_load_usize(&SLAB_TSD_OFS, RELAXED) != 0 {
+        return;
+    }
+    let key = unsafe LK_KEY;
+    let ofs = key * sizeof(usize);
+    if ofs == 0 {
+        return;
+    }
+    let mut raw: usize = 0;
+    unsafe {
+        asm("mrs %0, tpidrro_el0" : "=r"(raw));
+    }
+    let base = raw & ~7usize;
+    if base == 0 {
+        return;
+    }
+    let slot = (base + ofs) as *const usize;
+    if unsafe *slot != h as usize {
+        return;
+    }
+    let probe = h as usize ^ 8usize;
+    if unsafe pthread_setspecific(key, addr_mut::<void>(probe)) != 0 {
+        let _ = unsafe pthread_setspecific(key, h);
+        return;
+    }
+    let ok = unsafe *slot == probe;
+    let _ = unsafe pthread_setspecific(key, h);
+    if ok && unsafe *slot == h as usize {
+        unsafe atomic_store_usize(&mut SLAB_TSD_OFS, ofs, RELEASE);
+    }
+}
+
+@platform(macos)
+@arch(!aarch64)
+fn slab_tsd_probe(_h: *mut ScHeap) {}
+
+@platform(ios | linux | android | windows)
+fn slab_tsd_probe(_h: *mut ScHeap) {}
+
+// Global allocator state. The four spinlocks never nest.
+@platform(macos | ios | linux | android | windows)
+static mut SLAB_RADIX: usize = 0; // *mut usize (SLAB_RADIX_TOP entries), lazily mapped
+@platform(macos | ios | linux | android | windows)
+static mut SLAB_RADIX_LOCK: i32 = 0;
+
+@platform(macos | ios | linux | android | windows)
+static mut SLAB_ARENA_LOCK: i32 = 0;
+@platform(macos | ios | linux | android | windows)
+static mut SLAB_ARENAS: usize = 0; // *mut ScArena, prepend-only (atomic RELEASE/ACQUIRE)
+@platform(macos | ios | linux | android | windows)
+static mut SLAB_WARM_HEAD: *mut ScSlab = null;
+@platform(macos | ios | linux | android | windows)
+static mut SLAB_WARM_N: usize = 0;
+
+@platform(macos | ios | linux | android | windows)
+static mut SLAB_ABANDONED_LOCK: i32 = 0;
+@platform(macos | ios | linux | android | windows)
+static mut SLAB_ABANDONED_LIST: [*mut ScSlab; 40] = [null as *mut ScSlab; 40];
+
+@platform(macos | ios | linux | android | windows)
+static mut SLAB_HEAP_LOCK: i32 = 0;
+@platform(macos | ios | linux | android | windows)
+static mut SLAB_RETIRED_HEAPS: *mut ScHeap = null;
+@platform(macos | ios | linux | android | windows)
+static mut SLAB_META_CUR: *mut u8 = null;
+@platform(macos | ios | linux | android | windows)
+static mut SLAB_META_END: *mut u8 = null;
+
+// The exit hook's key: 0 none, 1 being made, 2 made, 3 none to be had (atomic).
+@platform(macos | ios | linux | android | windows)
+static mut LK_KEY_STATE: i32 = 0;
+
+@platform(macos | ios | linux | android | windows)
+fn slab_lock(l: *mut i32) {
+    while unsafe atomic_swap_i32(l, 1, ACQUIRE) != 0 {}
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_unlock(l: *mut i32) {
+    unsafe atomic_store_i32(l, 0, RELEASE);
+}
+
+// Allocate `sz` bytes (128-byte aligned) from permanent OS pages for `ScHeap`/`ScArena` metadata.
+@platform(macos | ios | linux | android | windows)
+fn slab_meta_alloc(sz: usize) *mut void {
+    let aligned = sz + 127 & ~127usize;
+    slab_lock(unsafe &mut SLAB_HEAP_LOCK);
+    let mut cur = unsafe SLAB_META_CUR;
+    let mut end = unsafe SLAB_META_END;
+    if cur == null || end as usize - cur as usize < aligned {
+        let page = lk_table_new(SLAB_SIZE) as *mut u8;
+        if page == null {
+            slab_unlock(unsafe &mut SLAB_HEAP_LOCK);
+            return null;
+        }
+        cur = page;
+        end = unsafe (page + SLAB_SIZE);
+        unsafe SLAB_META_END = end;
+    }
+    unsafe SLAB_META_CUR = unsafe (cur + aligned);
+    slab_unlock(unsafe &mut SLAB_HEAP_LOCK);
+    return cur;
+}
+
+// ---- OS virtual memory for 4 MiB arenas and 64 KiB slabs ----
+
+@platform(macos | ios | linux | android)
+fn slab_os_reserve_arena() *mut u8 {
+    let raw = unsafe mmap(null, ARENA_SIZE + SLAB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if raw as isize == -1 {
         return null;
     }
-    let k = lk_class_up(n);
-    let p = unsafe (*c).head[k];
+    let addr = raw as usize;
+    let base = addr + SLAB_MASK & ~SLAB_MASK;
+    let head = base - addr;
+    if head != 0 {
+        unsafe munmap(raw, head);
+    }
+    let tail = SLAB_SIZE - head;
+    if tail != 0 {
+        unsafe munmap(addr_mut::<void>(base + ARENA_SIZE), tail);
+    }
+    return addr_mut::<u8>(base);
+}
+
+@platform(windows)
+fn slab_os_reserve_arena() *mut u8 {
+    return (unsafe VirtualAlloc(null, ARENA_SIZE, MEM_RESERVE, PAGE_READWRITE)) as *mut u8;
+}
+
+@platform(macos | ios | linux | android)
+fn slab_os_release_arena(base: *mut u8) {
+    unsafe munmap(base, ARENA_SIZE);
+}
+
+@platform(windows)
+fn slab_os_release_arena(base: *mut u8) {
+    let _ = unsafe VirtualFree(base, 0, MEM_RELEASE);
+}
+
+@platform(macos | ios)
+fn slab_os_commit(slab: *mut u8, ever_used: bool) bool {
+    if ever_used {
+        unsafe madvise(slab, SLAB_SIZE, MADV_FREE_REUSE);
+    }
+    return true;
+}
+
+@platform(linux | android)
+fn slab_os_commit(_slab: *mut u8, _ever_used: bool) bool {
+    return true;
+}
+
+@platform(windows)
+fn slab_os_commit(slab: *mut u8, _ever_used: bool) bool {
+    return unsafe VirtualAlloc(slab, SLAB_SIZE, MEM_COMMIT, PAGE_READWRITE) != null;
+}
+
+@platform(macos | ios)
+fn slab_os_decommit(slab: *mut u8) {
+    unsafe madvise(slab, SLAB_SIZE, MADV_FREE_REUSABLE);
+}
+
+@platform(linux | android)
+fn slab_os_decommit(slab: *mut u8) {
+    unsafe madvise(slab, SLAB_SIZE, MADV_DONTNEED);
+}
+
+@platform(windows)
+fn slab_os_decommit(slab: *mut u8) {
+    let _ = unsafe VirtualFree(slab, SLAB_SIZE, MEM_DECOMMIT);
+}
+
+// ---- lock-free 2-level radix membership bitmap ----
+
+@platform(macos | ios | linux | android | windows)
+@always_inline
+fn slab_is_ours(p: *const void) bool {
+    let top_raw = unsafe atomic_load_usize(&SLAB_RADIX, ACQUIRE);
+    if top_raw == 0 {
+        return false;
+    }
+    let id = p as usize >> SLAB_SHIFT;
+    let hi = id >> 16;
+    if hi >= SLAB_RADIX_TOP {
+        return false;
+    }
+    let top = top_raw as *const usize;
+    let leaf_raw = unsafe atomic_load_usize(top + hi, ACQUIRE);
+    if leaf_raw == 0 {
+        return false;
+    }
+    let lo = id & 65535;
+    let leaf = leaf_raw as *const usize;
+    let word = unsafe atomic_load_usize(leaf + (lo >> 6), RELAXED);
+    return (word & 1usize << (lo & 63)) != 0;
+}
+
+@platform(wasm)
+@always_inline
+fn slab_is_ours(_p: *const void) bool {
+    return false;
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_radix_set(slab: *mut u8) bool {
+    let id = slab as usize >> SLAB_SHIFT;
+    let hi = id >> 16;
+    if hi >= SLAB_RADIX_TOP {
+        return false;
+    }
+    let mut top_raw = unsafe atomic_load_usize(&SLAB_RADIX, ACQUIRE);
+    if top_raw == 0 {
+        slab_lock(unsafe &mut SLAB_RADIX_LOCK);
+        top_raw = unsafe atomic_load_usize(&SLAB_RADIX, RELAXED);
+        if top_raw == 0 {
+            let mem = lk_table_new(SLAB_RADIX_TOP * sizeof(usize));
+            if mem == null {
+                slab_unlock(unsafe &mut SLAB_RADIX_LOCK);
+                return false;
+            }
+            top_raw = mem as usize;
+            unsafe atomic_store_usize(&mut SLAB_RADIX, top_raw, RELEASE);
+        }
+        slab_unlock(unsafe &mut SLAB_RADIX_LOCK);
+    }
+    let top = addr_mut::<usize>(top_raw);
+    let mut leaf_raw = unsafe atomic_load_usize(top + hi, ACQUIRE);
+    if leaf_raw == 0 {
+        slab_lock(unsafe &mut SLAB_RADIX_LOCK);
+        leaf_raw = unsafe atomic_load_usize(top + hi, RELAXED);
+        if leaf_raw == 0 {
+            let mem = lk_table_new(SLAB_RADIX_LEAF_BYTES);
+            if mem == null {
+                slab_unlock(unsafe &mut SLAB_RADIX_LOCK);
+                return false;
+            }
+            leaf_raw = mem as usize;
+            unsafe atomic_store_usize(top + hi, leaf_raw, RELEASE);
+        }
+        slab_unlock(unsafe &mut SLAB_RADIX_LOCK);
+    }
+    let lo = id & 65535;
+    let slot = unsafe (addr_mut::<usize>(leaf_raw) + (lo >> 6));
+    let bit = 1usize << (lo & 63);
+    let mut cur = unsafe atomic_load_usize(slot, RELAXED);
+    for _ in 0..1024usize {
+        if (cur & bit) != 0 {
+            return true;
+        }
+        if unsafe atomic_cas_usize(slot, cur, cur | bit, false, RELEASE, RELAXED) {
+            return true;
+        }
+        cur = unsafe atomic_load_usize(slot, RELAXED);
+    }
+    return true;
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_radix_clear(slab: *mut u8) {
+    let top_raw = unsafe atomic_load_usize(&SLAB_RADIX, ACQUIRE);
+    if top_raw == 0 {
+        return;
+    }
+    let id = slab as usize >> SLAB_SHIFT;
+    let hi = id >> 16;
+    if hi >= SLAB_RADIX_TOP {
+        return;
+    }
+    let leaf_raw = unsafe atomic_load_usize(top_raw as *const usize + hi, ACQUIRE);
+    if leaf_raw == 0 {
+        return;
+    }
+    let lo = id & 65535;
+    let slot = unsafe (addr_mut::<usize>(leaf_raw) + (lo >> 6));
+    let bit = 1usize << (lo & 63);
+    let mut cur = unsafe atomic_load_usize(slot, RELAXED);
+    for _ in 0..1024usize {
+        if (cur & bit) == 0 {
+            return;
+        }
+        if unsafe atomic_cas_usize(slot, cur, cur & ~bit, false, RELEASE, RELAXED) {
+            return;
+        }
+        cur = unsafe atomic_load_usize(slot, RELAXED);
+    }
+}
+
+// ---- doubly-linked intrusive slab lists & direct-table / arena-cache helpers ----
+
+@platform(macos | ios | linux | android | windows)
+fn slab_list_push(head: *mut *mut ScSlab, s: *mut ScSlab) {
+    let h = unsafe *head;
+    unsafe (*s).prev = null;
+    unsafe (*s).next = h;
+    if h != null {
+        unsafe (*h).prev = s;
+    }
+    unsafe *head = s;
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_list_remove(head: *mut *mut ScSlab, s: *mut ScSlab) {
+    let p = unsafe (*s).prev;
+    let n = unsafe (*s).next;
+    if p != null {
+        unsafe (*p).next = n;
+    } else {
+        unsafe *head = n;
+    }
+    if n != null {
+        unsafe (*n).prev = p;
+    }
+    unsafe (*s).prev = null;
+    unsafe (*s).next = null;
+}
+
+// Record `base` at slot 0 of `heap.arena_bases` (4-slot MRU cache covering 16 MiB).
+@platform(macos | ios | linux | android | windows)
+fn slab_arena_cache_add(heap: *mut ScHeap, base: usize) {
+    if unsafe (*heap).arena_bases[0] == base {
+        return;
+    }
+    if unsafe (*heap).arena_bases[1] == base {
+        unsafe (*heap).arena_bases[1] = unsafe (*heap).arena_bases[0];
+        unsafe (*heap).arena_bases[0] = base;
+        return;
+    }
+    if unsafe (*heap).arena_bases[2] == base {
+        unsafe (*heap).arena_bases[2] = unsafe (*heap).arena_bases[1];
+        unsafe (*heap).arena_bases[1] = unsafe (*heap).arena_bases[0];
+        unsafe (*heap).arena_bases[0] = base;
+        return;
+    }
+    unsafe (*heap).arena_bases[3] = unsafe (*heap).arena_bases[2];
+    unsafe (*heap).arena_bases[2] = unsafe (*heap).arena_bases[1];
+    unsafe (*heap).arena_bases[1] = unsafe (*heap).arena_bases[0];
+    unsafe (*heap).arena_bases[0] = base;
+}
+
+// Mirror `heap.active[k]` into `heap.direct[..]` for direct classes `k < 24` (`n <= 1024`).
+@platform(macos | ios | linux | android | windows)
+fn slab_sync_direct(heap: *mut ScHeap, k: usize) {
+    if k >= 24 {
+        return;
+    }
+    let h = unsafe (*heap).active[k];
+    let target: *mut ScSlab = if h != null {
+        h
+    } else {
+        unsafe &mut EMPTY_SLAB
+    };
+    if k == 0 {
+        unsafe (*heap).direct[0] = target;
+        unsafe (*heap).direct[1] = target;
+        return;
+    }
+    if k < 16 {
+        unsafe (*heap).direct[k + 1] = target;
+        return;
+    }
+    let lo = (slab_class_size(k - 1) >> 4) + 1;
+    let hi = slab_class_size(k) >> 4;
+    for i in lo..=hi {
+        unsafe (*heap).direct[i] = target;
+    }
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_active_push(heap: *mut ScHeap, k: usize, s: *mut ScSlab) {
+    slab_list_push(unsafe &mut (*heap).active[k], s);
+    slab_sync_direct(heap, k);
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_active_remove(heap: *mut ScHeap, k: usize, s: *mut ScSlab) {
+    slab_list_remove(unsafe &mut (*heap).active[k], s);
+    slab_sync_direct(heap, k);
+}
+
+// ---- arena slab acquisition & decommit ----
+
+@platform(macos | ios | linux | android | windows)
+fn slab_arena_acquire(heap: *mut ScHeap, for_med: bool) *mut ScSlab {
+    slab_lock(unsafe &mut SLAB_ARENA_LOCK);
+    let warm = unsafe SLAB_WARM_HEAD;
+    if warm != null {
+        let mut cur = unsafe (*warm).next;
+        let mut wn = unsafe SLAB_WARM_N - 1;
+        unsafe (*warm).next = null;
+        let mut extra: *mut ScSlab = null;
+        if heap != null {
+            let mut take: usize = 1;
+            while cur != null && take < SLAB_TRANSFER_BATCH {
+                let nxt = unsafe (*cur).next;
+                unsafe (*cur).next = extra;
+                extra = cur;
+                cur = nxt;
+                wn -= 1;
+                take += 1;
+            }
+        }
+        unsafe SLAB_WARM_HEAD = cur;
+        unsafe SLAB_WARM_N = wn;
+        slab_unlock(unsafe &mut SLAB_ARENA_LOCK);
+        while extra != null {
+            let nxt = unsafe (*extra).next;
+            if for_med {
+                slab_arena_cache_add(heap, (unsafe (*(*extra).arena).base) as usize);
+                let mp = extra as *mut void;
+                unsafe *(mp as *mut *mut void) = unsafe (*heap).med_head;
+                unsafe *(mp as *mut usize + 1) = mp as usize ^ LK_CACHE_MARK;
+                unsafe (*heap).med_head = mp;
+                unsafe (*heap).med_n += 1;
+            } else {
+                unsafe (*extra).state = SLAB_EMPTY;
+                unsafe (*extra).next = unsafe (*heap).empty_head;
+                unsafe (*extra).prev = null;
+                unsafe (*heap).empty_head = extra;
+                unsafe (*heap).empty_n += 1;
+            }
+            extra = nxt;
+        }
+        return warm;
+    }
+    let mut a = addr_mut::<ScArena>(unsafe atomic_load_usize(&SLAB_ARENAS, RELAXED));
+    while a != null {
+        let fm = unsafe (*a).free_mask;
+        if fm != 0 {
+            let idx = fm.trailing_zeros();
+            let bit = 1u64 << idx as u64;
+            unsafe (*a).free_mask = fm & ~bit;
+            let was_committed = (unsafe (*a).committed_mask & bit) != 0;
+            let was_ever = (unsafe (*a).ever_used_mask & bit) != 0;
+            unsafe (*a).committed_mask |= bit;
+            unsafe (*a).ever_used_mask |= bit;
+            let base = unsafe ((*a).base + idx * SLAB_SIZE);
+            slab_unlock(unsafe &mut SLAB_ARENA_LOCK);
+            if !was_committed && !slab_os_commit(base, was_ever) {
+                slab_lock(unsafe &mut SLAB_ARENA_LOCK);
+                unsafe (*a).committed_mask &= ~bit;
+                unsafe (*a).free_mask |= bit;
+                slab_unlock(unsafe &mut SLAB_ARENA_LOCK);
+                return null;
+            }
+            if !slab_radix_set(base) {
+                slab_os_decommit(base);
+                slab_lock(unsafe &mut SLAB_ARENA_LOCK);
+                unsafe (*a).committed_mask &= ~bit;
+                unsafe (*a).free_mask |= bit;
+                slab_unlock(unsafe &mut SLAB_ARENA_LOCK);
+                return null;
+            }
+            let s = base as *mut ScSlab;
+            unsafe (*s).arena = a;
+            unsafe (*s).arena_idx = idx as u8;
+            return s;
+        }
+        a = unsafe (*a).next;
+    }
+    slab_unlock(unsafe &mut SLAB_ARENA_LOCK);
+    // Reserve a fresh 4 MiB arena outside the lock.
+    let mem = slab_os_reserve_arena();
+    if mem == null {
+        return null;
+    }
+    let hi0 = mem as usize >> SLAB_SHIFT + 16;
+    let hi1 = mem as usize + ARENA_SIZE - 1 >> SLAB_SHIFT + 16;
+    if hi0 >= SLAB_RADIX_TOP || hi1 >= SLAB_RADIX_TOP {
+        slab_os_release_arena(mem);
+        return null;
+    }
+    if !slab_os_commit(mem, false) {
+        slab_os_release_arena(mem);
+        return null;
+    }
+    if !slab_radix_set(mem) {
+        slab_os_release_arena(mem);
+        return null;
+    }
+    let na = slab_meta_alloc(sizeof(ScArena)) as *mut ScArena;
+    if na == null {
+        slab_radix_clear(mem);
+        slab_os_release_arena(mem);
+        return null;
+    }
+    unsafe {
+        (*na).base = mem;
+        (*na).free_mask = ~1u64;
+        (*na).committed_mask = 1u64;
+        (*na).ever_used_mask = 1u64;
+    }
+    slab_lock(unsafe &mut SLAB_ARENA_LOCK);
+    unsafe (*na).next = addr_mut::<ScArena>(unsafe atomic_load_usize(&SLAB_ARENAS, RELAXED));
+    unsafe atomic_store_usize(&mut SLAB_ARENAS, na as usize, RELEASE);
+    slab_unlock(unsafe &mut SLAB_ARENA_LOCK);
+    let s = mem as *mut ScSlab;
+    unsafe (*s).arena = na;
+    unsafe (*s).arena_idx = 0;
+    return s;
+}
+
+// Decommit empty slab `s` immediately and return its slot to its parent arena.
+@platform(macos | ios | linux | android | windows)
+fn slab_decommit_now(s: *mut ScSlab) {
+    let a = unsafe (*s).arena;
+    let idx = unsafe (*s).arena_idx;
+    slab_radix_clear(s as *mut u8);
+    slab_os_decommit(s as *mut u8);
+    let bit = 1u64 << idx as u64;
+    slab_lock(unsafe &mut SLAB_ARENA_LOCK);
+    unsafe (*a).committed_mask &= ~bit;
+    unsafe (*a).free_mask |= bit;
+    slab_unlock(unsafe &mut SLAB_ARENA_LOCK);
+}
+
+// Return a `next`-linked batch of empty slabs to the global warm cache under one lock acquisition,
+// then decommit any excess outside the lock.
+@platform(macos | ios | linux | android | windows)
+fn slab_return_global_batch(mut cur: *mut ScSlab) {
+    let mut decommit: *mut ScSlab = null;
+    slab_lock(unsafe &mut SLAB_ARENA_LOCK);
+    let mut wn = unsafe SLAB_WARM_N;
+    let mut wh = unsafe SLAB_WARM_HEAD;
+    while cur != null {
+        let nxt = unsafe (*cur).next;
+        if wn < GLOBAL_WARM_MAX {
+            unsafe (*cur).next = wh;
+            unsafe (*cur).prev = null;
+            unsafe (*cur).state = SLAB_EMPTY;
+            wh = cur;
+            wn += 1;
+        } else {
+            unsafe (*cur).next = decommit;
+            decommit = cur;
+        }
+        cur = nxt;
+    }
+    unsafe SLAB_WARM_HEAD = wh;
+    unsafe SLAB_WARM_N = wn;
+    slab_unlock(unsafe &mut SLAB_ARENA_LOCK);
+    while decommit != null {
+        let nxt = unsafe (*decommit).next;
+        slab_decommit_now(decommit);
+        decommit = nxt;
+    }
+}
+
+// Return empty slab `s` to the global warm cache, or decommit it when the warm cache is full.
+@platform(macos | ios | linux | android | windows)
+fn slab_return_global(s: *mut ScSlab) {
+    unsafe (*s).next = null;
+    slab_return_global_batch(s);
+}
+
+// Restore `arena`/`arena_idx` on a linked list of 64 KiB medium spans lock-free (since `SLAB_ARENAS`
+// is prepend-only), then batch-cache them in `SLAB_WARM_HEAD` (`warm_ok`) or decommit them.
+@platform(macos | ios | linux | android | windows)
+@noinline
+@cold
+fn slab_med_release_batch(mut cur: *mut void, warm_ok: bool) {
+    let arenas = addr_mut::<ScArena>(unsafe atomic_load_usize(&SLAB_ARENAS, ACQUIRE));
+    let mut prepared: *mut ScSlab = null;
+    while cur != null {
+        let nxt = unsafe *(cur as *mut *mut void);
+        let pa = cur as usize;
+        let mut a = arenas;
+        let mut found: *mut ScArena = null;
+        let mut idx: usize = 0;
+        while a != null {
+            let base = (unsafe (*a).base) as usize;
+            if pa.wrapping_sub(base) < ARENA_SIZE {
+                found = a;
+                idx = pa - base >> SLAB_SHIFT;
+                break;
+            }
+            a = unsafe (*a).next;
+        }
+        if found != null {
+            let s = cur as *mut ScSlab;
+            unsafe (*s).arena = found;
+            unsafe (*s).arena_idx = idx as u8;
+            unsafe (*s).next = prepared;
+            prepared = s;
+        }
+        cur = nxt;
+    }
+    if warm_ok {
+        slab_return_global_batch(prepared);
+        return;
+    }
+    while prepared != null {
+        let nxt = unsafe (*prepared).next;
+        slab_decommit_now(prepared);
+        prepared = nxt;
+    }
+}
+
+@platform(macos | ios | linux | android | windows)
+@noinline
+@cold
+fn slab_med_release_global(p: *mut void, warm_ok: bool) {
+    unsafe *(p as *mut *mut void) = null;
+    slab_med_release_batch(p, warm_ok);
+}
+
+// Initialize a freshly acquired or warm empty slab `s` for size class `k` owned by `heap`.
+@platform(macos | ios | linux | android | windows)
+fn slab_init_class(s: *mut ScSlab, heap: *mut ScHeap, k: usize) {
+    let bs = slab_class_size(k);
+    let start = slab_block_start(bs);
+    let cap = (SLAB_SIZE - start) / bs;
+    let base = s as *mut u8;
+    unsafe {
+        (*s).local_free = null;
+        (*s).bump_cur = base + start;
+        (*s).bump_end = base + start + cap * bs;
+        (*s).next = null;
+        (*s).prev = null;
+        (*s).used = 0;
+        (*s).capacity = cap as u16;
+        (*s).block_size = bs as u16;
+        (*s).class_idx = k as u16;
+        (*s).state = SLAB_ACTIVE;
+        atomic_store_usize(&mut (*s).remote_free, RS_NORMAL, RELEASE);
+        atomic_store_usize(&mut (*s).owner_raw, heap as usize, RELEASE);
+    }
+    slab_arena_cache_add(heap, (unsafe (*(*s).arena).base) as usize);
+}
+
+// ---- remote-free batching, draining, delayed frees, and abandoned slabs ----
+
+// Drain `s.remote_free` into `s.local_free` and clear `RS_DELAYED` (called only by `s`'s live owner).
+@platform(macos | ios | linux | android | windows)
+fn slab_drain_remote(s: *mut ScSlab) u32 {
+    let raw = unsafe atomic_swap_usize(&mut (*s).remote_free, RS_NORMAL, ACQUIRE);
+    let p = addr_mut::<void>(raw & ~RS_MASK);
     if p == null {
+        return 0;
+    }
+    let head = p;
+    let mut cnt: u32 = 1;
+    let mut tail = p;
+    loop {
+        let next = unsafe *(tail as *mut *mut void);
+        if next == null {
+            break;
+        }
+        tail = next;
+        cnt += 1;
+    }
+    unsafe *(tail as *mut *mut void) = unsafe (*s).local_free;
+    unsafe (*s).local_free = head;
+    unsafe (*s).used = (unsafe (*s).used).wrapping_sub(cnt);
+    return cnt;
+}
+
+// Push a singly-linked batch `head..=tail` of `cnt` blocks (whose marks are already set) onto slab `s`
+// owned by another thread or an exited thread, using one atomic CAS.
+@platform(macos | ios | linux | android | windows)
+@noinline
+fn slab_remote_free_batch(s: *mut ScSlab, head: *mut void, tail: *mut void, cnt: u32) {
+    loop {
+        let old = unsafe atomic_load_usize(&(*s).remote_free, RELAXED);
+        let st = old & RS_MASK;
+        if likely(st == RS_NORMAL) {
+            unsafe *(tail as *mut usize) = old;
+            if likely(unsafe atomic_cas_usize(&mut (*s).remote_free, old, head as usize, false, RELEASE, RELAXED)) {
+                return;
+            }
+            continue;
+        }
+        if st == RS_DELAYED {
+            let owner_raw = unsafe atomic_load_usize(&(*s).owner_raw, ACQUIRE);
+            if owner_raw == 0 {
+                continue;
+            }
+            // Clear RS_DELAYED -> RS_NORMAL, claiming the one-time wakeup push to `owner.delayed_free`.
+            if unsafe atomic_cas_usize(&mut (*s).remote_free, old, old & ~RS_MASK, false, ACQ_REL, RELAXED) {
+                let owner = addr_mut::<ScHeap>(owner_raw);
+                loop {
+                    let dh = unsafe atomic_load_usize(&(*owner).delayed_free, RELAXED);
+                    unsafe *(tail as *mut usize) = dh;
+                    if unsafe atomic_cas_usize(&mut (*owner).delayed_free, dh, head as usize, false, RELEASE, RELAXED) {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+        // RS_ABANDONED: owner thread exited; guard slab mutation and retirement with SLAB_ABANDONED_LOCK.
+        slab_lock(unsafe &mut SLAB_ABANDONED_LOCK);
+        let cur = unsafe atomic_load_usize(&(*s).remote_free, ACQUIRE);
+        if (cur & RS_MASK) != RS_ABANDONED {
+            slab_unlock(unsafe &mut SLAB_ABANDONED_LOCK);
+            continue;
+        }
+        unsafe *(tail as *mut *mut void) = unsafe (*s).local_free;
+        unsafe (*s).local_free = head;
+        let u = (unsafe (*s).used).wrapping_sub(cnt);
+        unsafe (*s).used = u;
+        if u == 0 {
+            let k = (unsafe (*s).class_idx) as usize;
+            slab_list_remove(unsafe &mut SLAB_ABANDONED_LIST[k], s);
+            slab_unlock(unsafe &mut SLAB_ABANDONED_LOCK);
+            slab_return_global(s);
+            return;
+        }
+        slab_unlock(unsafe &mut SLAB_ABANDONED_LOCK);
+        return;
+    }
+}
+
+// Flush any pending client-side remote-free batch held in `heap`.
+@platform(macos | ios | linux | android | windows)
+fn slab_remote_flush(heap: *mut ScHeap) {
+    let s = unsafe (*heap).remote_slab;
+    if s == null {
+        return;
+    }
+    let head = unsafe (*heap).remote_head;
+    let tail = unsafe (*heap).remote_tail;
+    let cnt = unsafe (*heap).remote_cnt;
+    unsafe {
+        (*heap).remote_slab = null;
+        (*heap).remote_head = null;
+        (*heap).remote_tail = null;
+        (*heap).remote_cnt = 0;
+    }
+    slab_remote_free_batch(s, head, tail, cnt);
+}
+
+// Buffer a remote free of `p` (mark already set) in `heap`'s per-slab batch; flush on slab switch or full batch.
+@platform(macos | ios | linux | android | windows)
+@noinline
+fn slab_remote_enqueue(heap: *mut ScHeap, s: *mut ScSlab, p: *mut void) {
+    let cur_s = unsafe (*heap).remote_slab;
+    if likely(cur_s == s) {
+        let head = unsafe (*heap).remote_head;
+        let cnt = (unsafe (*heap).remote_cnt).wrapping_add(1);
+        unsafe *(p as *mut *mut void) = head;
+        if likely(cnt < REMOTE_BATCH_MAX) {
+            unsafe (*heap).remote_head = p;
+            unsafe (*heap).remote_cnt = cnt;
+            return;
+        }
+        let tail = unsafe (*heap).remote_tail;
+        unsafe {
+            (*heap).remote_slab = null;
+            (*heap).remote_head = null;
+            (*heap).remote_tail = null;
+            (*heap).remote_cnt = 0;
+        }
+        slab_remote_free_batch(s, p, tail, cnt);
+        return;
+    }
+    if cur_s != null {
+        let old_head = unsafe (*heap).remote_head;
+        let old_tail = unsafe (*heap).remote_tail;
+        let old_cnt = unsafe (*heap).remote_cnt;
+        unsafe *(p as *mut *mut void) = null;
+        unsafe {
+            (*heap).remote_slab = s;
+            (*heap).remote_head = p;
+            (*heap).remote_tail = p;
+            (*heap).remote_cnt = 1;
+        }
+        slab_remote_free_batch(cur_s, old_head, old_tail, old_cnt);
+        return;
+    }
+    unsafe *(p as *mut *mut void) = null;
+    unsafe {
+        (*heap).remote_slab = s;
+        (*heap).remote_head = p;
+        (*heap).remote_tail = p;
+        (*heap).remote_cnt = 1;
+    }
+}
+
+// Handle local-free edge transitions: slab became empty (`u == 0`) or moved out of `SLAB_FULL`.
+@platform(macos | ios | linux | android | windows)
+@noinline
+@cold
+fn slab_local_free_cold(heap: *mut ScHeap, s: *mut ScSlab, u0: u32) {
+    let k = (unsafe (*s).class_idx) as usize;
+    let mut u = u0;
+    if (u0 & SLAB_FULL_FLAG) != 0 {
+        slab_list_remove(unsafe &mut (*heap).full[k], s);
+        unsafe (*s).used = u0 & ~SLAB_FULL_FLAG;
+        let _ = slab_drain_remote(s);
+        u = unsafe (*s).used;
+        if u != 0 {
+            unsafe (*s).state = SLAB_ACTIVE;
+            slab_active_push(heap, k, s);
+            return;
+        }
+    } else if u == 0 {
+        slab_active_remove(heap, k, s);
+    } else {
+        return;
+    }
+    // `u == 0`: zero live blocks and zero in-flight remote frees exist in `s`.
+    unsafe atomic_store_usize(&mut (*s).owner_raw, 0, RELEASE);
+    unsafe (*s).state = SLAB_EMPTY;
+    unsafe (*s).next = unsafe (*heap).empty_head;
+    unsafe (*s).prev = null;
+    unsafe (*heap).empty_head = s;
+    let en = unsafe (*heap).empty_n + 1;
+    if likely(en <= HEAP_EMPTY_MAX) {
+        unsafe (*heap).empty_n = en;
+        return;
+    }
+    let mut batch: *mut ScSlab = null;
+    let mut head = unsafe (*heap).empty_head;
+    for _ in 0..SLAB_TRANSFER_BATCH {
+        if head == null {
+            break;
+        }
+        let nxt = unsafe (*head).next;
+        unsafe (*head).next = batch;
+        batch = head;
+        head = nxt;
+    }
+    unsafe (*heap).empty_head = head;
+    unsafe (*heap).empty_n = en - SLAB_TRANSFER_BATCH;
+    slab_return_global_batch(batch);
+}
+
+// Drain `heap.delayed_free`, returning remote-freed blocks to their slabs.
+@platform(macos | ios | linux | android | windows)
+fn slab_drain_delayed(heap: *mut ScHeap) {
+    let mut p = addr_mut::<void>(unsafe atomic_swap_usize(&mut (*heap).delayed_free, 0, ACQUIRE));
+    while p != null {
+        let next = unsafe *(p as *mut *mut void);
+        let s = addr_mut::<ScSlab>(p as usize & ~SLAB_MASK);
+        if unsafe atomic_load_usize(&(*s).owner_raw, RELAXED) == heap as usize {
+            unsafe *(p as *mut *mut void) = unsafe (*s).local_free;
+            unsafe (*s).local_free = p;
+            let u = (unsafe (*s).used).wrapping_sub(1);
+            unsafe (*s).used = u;
+            if u as i32 <= 0 {
+                slab_local_free_cold(heap, s, u);
+            }
+        } else {
+            slab_remote_free_batch(s, p, p, 1);
+        }
+        p = next;
+    }
+}
+
+// Drain any late `delayed_free` blocks posted to retired heaps after their threads exited.
+@platform(macos | ios | linux | android | windows)
+fn slab_drain_retired() {
+    slab_lock(unsafe &mut SLAB_HEAP_LOCK);
+    let mut h = unsafe SLAB_RETIRED_HEAPS;
+    let mut pending: *mut void = null;
+    while h != null {
+        let mut p = addr_mut::<void>(unsafe atomic_swap_usize(&mut (*h).delayed_free, 0, ACQUIRE));
+        while p != null {
+            let next = unsafe *(p as *mut *mut void);
+            unsafe *(p as *mut *mut void) = pending;
+            pending = p;
+            p = next;
+        }
+        h = unsafe (*h).next_retired;
+    }
+    slab_unlock(unsafe &mut SLAB_HEAP_LOCK);
+    let mut p = pending;
+    while p != null {
+        let next = unsafe *(p as *mut *mut void);
+        let s = addr_mut::<ScSlab>(p as usize & ~SLAB_MASK);
+        slab_remote_free_batch(s, p, p, 1);
+        p = next;
+    }
+}
+
+// ---- per-thread heap lifecycle ----
+
+@platform(macos | ios | linux | android | windows)
+fn lk_key_ready() bool {
+    let mut st = unsafe atomic_load_i32(&LK_KEY_STATE, ACQUIRE);
+    if st == 2 {
+        return true;
+    }
+    if st == 0 && unsafe atomic_cas_i32(&mut LK_KEY_STATE, 0, 1, false, ACQUIRE, RELAXED) {
+        let ok = lk_key_make();
+        let done = if ok {
+            2
+        } else {
+            3
+        };
+        unsafe atomic_store_i32(&mut LK_KEY_STATE, done, RELEASE);
+        return ok;
+    }
+    for _ in 0..1024usize {
+        st = unsafe atomic_load_i32(&LK_KEY_STATE, ACQUIRE);
+        if st != 1 {
+            return st == 2;
+        }
+    }
+    return false;
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_heap_init() *mut ScHeap {
+    if unsafe SLAB_EXITING || !lk_key_ready() {
         return null;
     }
-    unsafe (*c).head[k] = unsafe *(p as *mut *mut void);
-    unsafe (*c).n -= 1;
+    // Reuse a retired heap record when one exists so memory stays bounded across thread churn.
+    slab_lock(unsafe &mut SLAB_HEAP_LOCK);
+    let mut h = unsafe SLAB_RETIRED_HEAPS;
+    if h != null {
+        unsafe SLAB_RETIRED_HEAPS = unsafe (*h).next_retired;
+        unsafe (*h).next_retired = null;
+    }
+    slab_unlock(unsafe &mut SLAB_HEAP_LOCK);
+    if h == null {
+        h = slab_meta_alloc(sizeof(ScHeap)) as *mut ScHeap;
+        if h == null {
+            return null;
+        }
+    }
+    for i in 0..4usize {
+        unsafe (*h).arena_bases[i] = ARENA_SENTINEL;
+    }
+    let es: *mut ScSlab = unsafe &mut EMPTY_SLAB;
+    for i in 0..SLAB_DIRECT_LEN {
+        unsafe (*h).direct[i] = es;
+    }
+    for k in 0..SLAB_CLASSES {
+        unsafe (*h).active[k] = null;
+        unsafe (*h).full[k] = null;
+    }
+    unsafe {
+        (*h).remote_slab = null;
+        (*h).remote_head = null;
+        (*h).remote_tail = null;
+        (*h).remote_cnt = 0;
+        (*h).med_head = null;
+        (*h).med_n = 0;
+        (*h).empty_head = null;
+        (*h).empty_n = 0;
+    }
+    if !lk_key_set(h) {
+        slab_lock(unsafe &mut SLAB_HEAP_LOCK);
+        unsafe (*h).next_retired = unsafe SLAB_RETIRED_HEAPS;
+        unsafe SLAB_RETIRED_HEAPS = h;
+        slab_unlock(unsafe &mut SLAB_HEAP_LOCK);
+        return null;
+    }
+    unsafe SLAB_HEAP = h;
+    slab_tsd_probe(h);
+    // Drain any late remote frees that arrived while `h` sat on the retired list.
+    if unsafe atomic_load_usize(&(*h).delayed_free, RELAXED) != 0 {
+        slab_drain_delayed(h);
+    }
+    return h;
+}
+
+// Abandon one slab list of an exiting thread: reclaim empty slabs, move live ones to `SLAB_ABANDONED`.
+@platform(macos | ios | linux | android | windows)
+fn slab_abandon_list(head: *mut ScSlab, k: usize) {
+    let mut s = head;
+    while s != null {
+        let next = unsafe (*s).next;
+        unsafe (*s).next = null;
+        unsafe (*s).prev = null;
+        unsafe (*s).used &= ~SLAB_FULL_FLAG;
+        let _ = slab_drain_remote(s);
+        if unsafe (*s).used == 0 {
+            unsafe atomic_store_usize(&mut (*s).owner_raw, 0, RELEASE);
+            slab_return_global(s);
+        } else {
+            slab_lock(unsafe &mut SLAB_ABANDONED_LOCK);
+            unsafe atomic_store_usize(&mut (*s).owner_raw, 0, RELEASE);
+            let raw = unsafe atomic_swap_usize(&mut (*s).remote_free, RS_ABANDONED, ACQ_REL);
+            let mut p = addr_mut::<void>(raw & ~RS_MASK);
+            let mut cnt: u32 = 0;
+            while p != null {
+                let q = unsafe *(p as *mut *mut void);
+                unsafe *(p as *mut *mut void) = unsafe (*s).local_free;
+                unsafe (*s).local_free = p;
+                cnt += 1;
+                p = q;
+            }
+            let u = (unsafe (*s).used).wrapping_sub(cnt);
+            unsafe (*s).used = u;
+            if u == 0 {
+                slab_unlock(unsafe &mut SLAB_ABANDONED_LOCK);
+                slab_return_global(s);
+            } else {
+                unsafe (*s).state = SLAB_ABANDONED;
+                slab_list_push(unsafe &mut SLAB_ABANDONED_LIST[k], s);
+                slab_unlock(unsafe &mut SLAB_ABANDONED_LOCK);
+            }
+        }
+        s = next;
+    }
+}
+
+// Thread-exit destructor (pthread key / Windows FLS): flush remote batch, retire empty/medium slabs, and
+// abandon live slabs.
+@platform(macos | ios | linux | android | windows)
+fn slab_heap_exit(v: *mut void) {
+    let h = v as *mut ScHeap;
+    if h == null {
+        return;
+    }
+    unsafe SLAB_EXITING = true;
+    unsafe SLAB_HEAP = null;
+    slab_remote_flush(h);
+    slab_drain_delayed(h);
+    let es: *mut ScSlab = unsafe &mut EMPTY_SLAB;
+    for i in 0..SLAB_DIRECT_LEN {
+        unsafe (*h).direct[i] = es;
+    }
+    for k in 0..SLAB_CLASSES {
+        let a = unsafe (*h).active[k];
+        let f = unsafe (*h).full[k];
+        unsafe (*h).active[k] = null;
+        unsafe (*h).full[k] = null;
+        if a != null {
+            slab_abandon_list(a, k);
+        }
+        if f != null {
+            slab_abandon_list(f, k);
+        }
+    }
+    for i in 0..4usize {
+        unsafe (*h).arena_bases[i] = ARENA_SENTINEL;
+    }
+    let m = unsafe (*h).med_head;
+    unsafe (*h).med_head = null;
+    unsafe (*h).med_n = 0;
+    if m != null {
+        slab_med_release_batch(m, true);
+    }
+    let e = unsafe (*h).empty_head;
+    unsafe (*h).empty_head = null;
+    unsafe (*h).empty_n = 0;
+    if e != null {
+        slab_return_global_batch(e);
+    }
+    slab_lock(unsafe &mut SLAB_HEAP_LOCK);
+    unsafe (*h).next_retired = unsafe SLAB_RETIRED_HEAPS;
+    unsafe SLAB_RETIRED_HEAPS = h;
+    slab_unlock(unsafe &mut SLAB_HEAP_LOCK);
+}
+
+// ---- medium 64 KiB whole-slab tier (16385..=65536 bytes) ----
+
+@platform(macos | ios | linux | android | windows)
+@noinline
+@cold
+fn slab_med_alloc_slow(mut heap: *mut ScHeap, n: usize, align: usize) *mut void {
+    if heap == null {
+        heap = unsafe SLAB_HEAP;
+    }
+    if heap == null {
+        heap = slab_heap_init();
+    }
+    if heap != null {
+        let e = unsafe (*heap).empty_head;
+        if e != null {
+            unsafe (*heap).empty_head = unsafe (*e).next;
+            unsafe (*heap).empty_n -= 1;
+            let p = e as *mut void;
+            unsafe *(p as *mut usize + 1) = 0;
+            return p;
+        }
+    }
+    let s = slab_arena_acquire(heap, true);
+    if s == null {
+        return if align > 16 {
+            aligned_block(n, align)
+        } else {
+            unsafe c_malloc(n)
+        };
+    }
+    if heap != null {
+        slab_arena_cache_add(heap, (unsafe (*(*s).arena).base) as usize);
+    }
+    let p = s as *mut void;
     unsafe *(p as *mut usize + 1) = 0;
     return p;
 }
 
-// Keep block `p` of `n` bytes in this thread's cache. False when the block is outside the classes, the
-// cache is full or held, or the thread has no cache.
-@always_inline
-fn lk_cache_give(p: *mut void, n: usize) bool {
-    if n < 16 || n > LK_CACHE_MAX || unsafe atomic_load_i32(&LK_CACHE_HELD, RELAXED) != 0 {
-        return false;
-    }
-    let mark = p as usize ^ LK_CACHE_MARK;
-    if unsafe *(p as *mut usize + 1) == mark {
-        lk_cache_double_free(p, n);
-    }
-    let mut c = unsafe LK_CACHE;
-    if c == null {
-        c = lk_cache_new();
-        if c == null {
-            return false;
+@platform(macos | ios | linux | android | windows)
+@noinline
+fn slab_med_alloc(n: usize, align: usize) *mut void {
+    let heap = slab_heap_get();
+    if likely(heap != null) {
+        let p = unsafe (*heap).med_head;
+        if likely(p != null) {
+            unsafe (*heap).med_head = unsafe *(p as *mut *mut void);
+            unsafe (*heap).med_n -= 1;
+            unsafe *(p as *mut usize + 1) = 0;
+            return p;
         }
     }
-    if unsafe (*c).n == LK_CACHE_N {
-        return false;
-    }
-    let k = lk_class_down(n);
-    unsafe *(p as *mut *mut void) = unsafe (*c).head[k];
-    unsafe *(p as *mut usize + 1) = mark;
-    unsafe (*c).head[k] = p;
-    unsafe (*c).n += 1;
-    return true;
+    return slab_med_alloc_slow(heap, n, align);
 }
 
-// The exit hook: free the cache `v` of the exiting thread and its blocks.
+@platform(wasm)
+fn slab_med_alloc(n: usize, align: usize) *mut void {
+    return if align > 16 {
+        aligned_block(n, align)
+    } else {
+        unsafe c_malloc(n)
+    };
+}
+
 @platform(macos | ios | linux | android | windows)
-fn lk_cache_exit(v: *mut void) {
-    let c = v as *mut LkCache;
-    if c == null {
+fn slab_med_alloc_or_c(n: usize, align: usize) *mut void {
+    return slab_med_alloc(n, align);
+}
+
+@platform(wasm)
+fn slab_med_alloc_or_c(n: usize, align: usize) *mut void {
+    return slab_med_alloc(n, align);
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_med_free(p: *mut void, heap: *mut ScHeap) {
+    let mark = p as usize ^ LK_CACHE_MARK;
+    if unlikely(unsafe *(p as *mut usize + 1) == mark) {
+        lk_cache_double_free(p, SLAB_SIZE);
         return;
     }
-    unsafe LK_CACHE = null;
-    for k in 0..LK_BINS {
-        let mut p = unsafe (*c).head[k];
-        while p != null {
-            let q = unsafe *(p as *mut *mut void);
-            // The block goes back to the C allocator, which may hand its address out again with this word
-            // untouched: no mark stays on it.
-            unsafe *(p as *mut usize + 1) = 0;
-            unsafe c_free(p);
-            p = q;
-        }
-    }
-    unsafe c_free(c);
-}
-
-// Whether the exit hook's key is made, making it on the first call. A thread that loses the race to make it
-// gets no cache this time.
-@platform(macos | ios | linux | android | windows)
-fn lk_key_ready() bool {
-    let st = unsafe atomic_load_i32(&LK_KEY_STATE, ACQUIRE);
-    if st == 2 {
-        return true;
-    }
-    if st != 0 || !unsafe atomic_cas_i32(&mut LK_KEY_STATE, 0, 1, false, ACQUIRE, RELAXED) {
-        return false;
-    }
-    let ok = lk_key_make();
-    let done = if ok {
-        2
+    unsafe *(p as *mut usize + 1) = mark;
+    let h = if heap != null {
+        heap
     } else {
-        3
+        unsafe SLAB_HEAP
     };
-    unsafe atomic_store_i32(&mut LK_KEY_STATE, done, RELEASE);
-    return ok;
+    if likely(h != null) {
+        unsafe *(p as *mut *mut void) = unsafe (*h).med_head;
+        unsafe (*h).med_head = p;
+        let mn = unsafe (*h).med_n + 1;
+        if likely(mn <= HEAP_MED_MAX) {
+            unsafe (*h).med_n = mn;
+            return;
+        }
+        let mut batch: *mut void = null;
+        let mut head = unsafe (*h).med_head;
+        for _ in 0..SLAB_TRANSFER_BATCH {
+            if head == null {
+                break;
+            }
+            let nxt = unsafe *(head as *mut *mut void);
+            unsafe *(head as *mut *mut void) = batch;
+            batch = head;
+            head = nxt;
+        }
+        unsafe (*h).med_head = head;
+        unsafe (*h).med_n = mn - SLAB_TRANSFER_BATCH;
+        slab_med_release_batch(batch, true);
+        return;
+    }
+    slab_med_release_global(p, true);
 }
 
-// A new empty cache for this thread, its exit hook set; null when no hook can be had.
 @platform(macos | ios | linux | android | windows)
-fn lk_cache_new() *mut LkCache {
-    if !lk_key_ready() {
-        return null;
+@noinline
+fn slab_med_free_or_c(p: *mut void, aligned: bool) {
+    let heap = slab_heap_get();
+    if likely(
+        (p as usize & SLAB_MASK) == 0 && (heap != null && (p as usize).wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE || slab_is_ours(
+            p,
+        )),
+    ) {
+        slab_med_free(p, heap);
+        return;
     }
-    let c = (unsafe c_malloc(sizeof(LkCache))) as *mut LkCache;
-    if c == null {
-        return null;
+    if aligned {
+        aligned_release(p);
+    } else {
+        unsafe c_free(p);
     }
-    unsafe (*c).n = 0;
-    for k in 0..LK_BINS {
-        unsafe (*c).head[k] = null;
-    }
-    if !lk_key_set(c) {
-        unsafe c_free(c);
-        return null;
-    }
-    unsafe LK_CACHE = c;
-    return c;
 }
+
 @platform(wasm)
-fn lk_cache_new() *mut LkCache {
+fn slab_med_free_or_c(p: *mut void, aligned: bool) {
+    if aligned {
+        aligned_release(p);
+    } else {
+        unsafe c_free(p);
+    }
+}
+
+// ---- core slab alloc, free, realloc, trim, and fork reset ----
+
+// Pop or bump one block from slab `s`, or return null when `s` is full.
+@platform(macos | ios | linux | android | windows)
+@always_inline
+fn slab_take_from(s: *mut ScSlab) *mut void {
+    let p = unsafe (*s).local_free;
+    if p != null {
+        unsafe (*s).local_free = unsafe *(p as *mut *mut void);
+        unsafe (*s).used = (unsafe (*s).used).wrapping_add(1);
+        unsafe *(p as *mut usize + 1) = 0;
+        return p;
+    }
+    let cur = unsafe (*s).bump_cur;
+    if cur < unsafe (*s).bump_end {
+        unsafe (*s).bump_cur = unsafe (cur + (*s).block_size as usize);
+        unsafe (*s).used = (unsafe (*s).used).wrapping_add(1);
+        unsafe *(cur as *mut usize + 1) = 0;
+        return cur;
+    }
     return null;
 }
 
-// The pthread key whose destructor runs `lk_cache_exit`, in `pthread_key_t`'s own integer type: `unsigned
+@platform(macos | ios | linux | android | windows)
+@noinline
+@cold
+fn slab_alloc_class_slow(k: usize, n: usize, align: usize) *mut void {
+    let mut heap = unsafe SLAB_HEAP;
+    if heap == null {
+        heap = slab_heap_init();
+        if heap == null {
+            return if align > 16 {
+                aligned_block(n, align)
+            } else {
+                unsafe c_malloc(n)
+            };
+        }
+    }
+    // 1. Drain any remote-free wakeups posted to this heap.
+    if unsafe atomic_load_usize(&(*heap).delayed_free, RELAXED) != 0 {
+        slab_drain_delayed(heap);
+    }
+    // 2. Scan active slabs of class `k`, draining remote frees and retiring truly full slabs to `full[k]`.
+    while unsafe (*heap).active[k] != null {
+        let s = unsafe (*heap).active[k];
+        let p = slab_take_from(s);
+        if p != null {
+            return p;
+        }
+        if slab_drain_remote(s) != 0 {
+            let q = slab_take_from(s);
+            if q != null {
+                return q;
+            }
+        }
+        // Truly full: unlink from `active[k]`, link to `full[k]`, and arm `RS_DELAYED`.
+        slab_active_remove(heap, k, s);
+        unsafe (*s).state = SLAB_FULL;
+        unsafe (*s).used |= SLAB_FULL_FLAG;
+        slab_list_push(unsafe &mut (*heap).full[k], s);
+        if !unsafe atomic_cas_usize(&mut (*s).remote_free, RS_NORMAL, RS_DELAYED, false, ACQ_REL, RELAXED) {
+            // A remote free raced in before `RS_DELAYED` armed: pull `s` back to `active[k]`.
+            slab_list_remove(unsafe &mut (*heap).full[k], s);
+            unsafe (*s).used &= ~SLAB_FULL_FLAG;
+            let _ = slab_drain_remote(s);
+            unsafe (*s).state = SLAB_ACTIVE;
+            slab_active_push(heap, k, s);
+            let q = slab_take_from(s);
+            if q != null {
+                return q;
+            }
+        }
+    }
+    // 3. Reuse a local warm empty slab.
+    let mut s = unsafe (*heap).empty_head;
+    if s != null {
+        unsafe (*heap).empty_head = unsafe (*s).next;
+        unsafe (*heap).empty_n -= 1;
+        slab_init_class(s, heap, k);
+        slab_active_push(heap, k, s);
+        return slab_take_from(s);
+    }
+    // 4. Adopt an abandoned slab of class `k` that has free blocks.
+    slab_lock(unsafe &mut SLAB_ABANDONED_LOCK);
+    let mut ab = unsafe SLAB_ABANDONED_LIST[k];
+    while ab != null {
+        if unsafe (*ab).local_free != null || unsafe (*ab).bump_cur < unsafe (*ab).bump_end {
+            slab_list_remove(unsafe &mut SLAB_ABANDONED_LIST[k], ab);
+            unsafe atomic_store_usize(&mut (*ab).owner_raw, heap as usize, RELEASE);
+            unsafe atomic_store_usize(&mut (*ab).remote_free, RS_NORMAL, RELEASE);
+            unsafe (*ab).state = SLAB_ACTIVE;
+            slab_unlock(unsafe &mut SLAB_ABANDONED_LOCK);
+            slab_arena_cache_add(heap, (unsafe (*(*ab).arena).base) as usize);
+            slab_active_push(heap, k, ab);
+            return slab_take_from(ab);
+        }
+        ab = unsafe (*ab).next;
+    }
+    slab_unlock(unsafe &mut SLAB_ABANDONED_LOCK);
+    // 5. Acquire a global warm slab or commit one from an arena.
+    s = slab_arena_acquire(heap, false);
+    if s == null {
+        return if align > 16 {
+            aligned_block(n, align)
+        } else {
+            unsafe c_malloc(n)
+        };
+    }
+    slab_init_class(s, heap, k);
+    slab_active_push(heap, k, s);
+    return slab_take_from(s);
+}
+
+@platform(macos | ios | linux | android | windows)
+@noinline
+@cold
+fn slab_alloc_direct_slow(n: usize) *mut void {
+    return slab_alloc_class_slow(slab_class(n), n, 16);
+}
+
+// Fast path for `n <= 1024`: direct 65-entry table lookup (`(n + 15) >> 4`), no `n == 0` check, no `bsr`/`clz`,
+// and no null-slab check (`EMPTY_SLAB` sentinel falls straight through to `slab_alloc_direct_slow`).
+@platform(macos | ios | linux | android | windows)
+@always_inline
+fn slab_alloc_direct_fast(n: usize) *mut void {
+    let heap = slab_heap_get();
+    if likely(heap != null) {
+        let s = unsafe (*heap).direct[n.wrapping_add(15) >> 4];
+        let p = unsafe (*s).local_free;
+        if likely(p != null) {
+            unsafe (*s).local_free = unsafe *(p as *mut *mut void);
+            unsafe (*s).used = (unsafe (*s).used).wrapping_add(1);
+            unsafe *(p as *mut usize + 1) = 0;
+            return p;
+        }
+        let cur = unsafe (*s).bump_cur;
+        if likely(cur < unsafe (*s).bump_end) {
+            unsafe (*s).bump_cur = unsafe (cur + (*s).block_size as usize);
+            unsafe (*s).used = (unsafe (*s).used).wrapping_add(1);
+            unsafe *(cur as *mut usize + 1) = 0;
+            return cur;
+        }
+    }
+    return slab_alloc_direct_slow(n);
+}
+
+@platform(wasm)
+@always_inline
+fn slab_alloc_direct_fast(n: usize) *mut void {
+    return unsafe c_malloc(n);
+}
+
+@platform(macos | ios | linux | android | windows)
+@noinline
+fn slab_alloc_large_fast(n: usize) *mut void {
+    let k = slab_class(n);
+    let heap = slab_heap_get();
+    if likely(heap != null) {
+        let s = unsafe (*heap).active[k];
+        if likely(s != null) {
+            let p = unsafe (*s).local_free;
+            if likely(p != null) {
+                unsafe (*s).local_free = unsafe *(p as *mut *mut void);
+                unsafe (*s).used = (unsafe (*s).used).wrapping_add(1);
+                unsafe *(p as *mut usize + 1) = 0;
+                return p;
+            }
+            let cur = unsafe (*s).bump_cur;
+            if likely(cur < unsafe (*s).bump_end) {
+                unsafe (*s).bump_cur = unsafe (cur + (*s).block_size as usize);
+                unsafe (*s).used = (unsafe (*s).used).wrapping_add(1);
+                unsafe *(cur as *mut usize + 1) = 0;
+                return cur;
+            }
+        }
+    }
+    return slab_alloc_class_slow(k, n, 16);
+}
+
+@platform(wasm)
+fn slab_alloc_large_fast(n: usize) *mut void {
+    return unsafe c_malloc(n);
+}
+
+@platform(macos | ios | linux | android | windows)
+@always_inline
+fn slab_alloc_fast(n: usize) *mut void {
+    if likely(n <= SLAB_DIRECT_MAX) {
+        return slab_alloc_direct_fast(n);
+    }
+    return slab_alloc_large_fast(n);
+}
+
+@platform(wasm)
+@always_inline
+fn slab_alloc_fast(n: usize) *mut void {
+    return unsafe c_malloc(n);
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_alloc_or_c(n: usize) *mut void {
+    return slab_alloc_fast(n);
+}
+
+@platform(wasm)
+fn slab_alloc_or_c(n: usize) *mut void {
+    return unsafe c_malloc(n);
+}
+
+@platform(macos | ios | linux | android | windows)
+@always_inline
+fn slab_alloc_aligned_fast(n: usize, align: usize) *mut void {
+    let k = slab_class_aligned(n, align);
+    let heap = slab_heap_get();
+    if likely(heap != null) {
+        let s = unsafe (*heap).active[k];
+        if likely(s != null) {
+            let p = unsafe (*s).local_free;
+            if likely(p != null) {
+                unsafe (*s).local_free = unsafe *(p as *mut *mut void);
+                unsafe (*s).used = (unsafe (*s).used).wrapping_add(1);
+                unsafe *(p as *mut usize + 1) = 0;
+                return p;
+            }
+            let cur = unsafe (*s).bump_cur;
+            if likely(cur < unsafe (*s).bump_end) {
+                unsafe (*s).bump_cur = unsafe (cur + (*s).block_size as usize);
+                unsafe (*s).used = (unsafe (*s).used).wrapping_add(1);
+                unsafe *(cur as *mut usize + 1) = 0;
+                return cur;
+            }
+        }
+    }
+    return slab_alloc_class_slow(k, n, align);
+}
+
+@platform(wasm)
+@always_inline
+fn slab_alloc_aligned_fast(n: usize, align: usize) *mut void {
+    return aligned_block(n, align);
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_alloc_aligned_or_c(n: usize, align: usize) *mut void {
+    return slab_alloc_aligned_fast(n, align);
+}
+
+@platform(wasm)
+fn slab_alloc_aligned_or_c(n: usize, align: usize) *mut void {
+    return aligned_block(n, align);
+}
+
+@platform(macos | ios | linux | android | windows)
+@always_inline
+fn slab_is_ours_fast(p: *const void) bool {
+    let heap = slab_heap_get();
+    if likely(heap != null && (p as usize).wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE) {
+        return true;
+    }
+    return slab_is_ours(p);
+}
+
+@platform(wasm)
+@always_inline
+fn slab_is_ours_fast(_p: *const void) bool {
+    return false;
+}
+
+@platform(macos | ios | linux | android | windows)
+@noinline
+@cold
+fn slab_free_or_c_slow(p: *mut void, mut heap: *mut ScHeap, aligned: bool) {
+    if heap == null {
+        heap = unsafe SLAB_HEAP;
+    }
+    let mut ours = false;
+    if heap != null {
+        let pa = p as usize;
+        if pa.wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE {
+            ours = true;
+        } else if pa.wrapping_sub(unsafe (*heap).arena_bases[1]) < ARENA_SIZE {
+            let b = unsafe (*heap).arena_bases[1];
+            unsafe (*heap).arena_bases[1] = unsafe (*heap).arena_bases[0];
+            unsafe (*heap).arena_bases[0] = b;
+            ours = true;
+        } else if pa.wrapping_sub(unsafe (*heap).arena_bases[2]) < ARENA_SIZE {
+            let b = unsafe (*heap).arena_bases[2];
+            unsafe (*heap).arena_bases[2] = unsafe (*heap).arena_bases[1];
+            unsafe (*heap).arena_bases[1] = unsafe (*heap).arena_bases[0];
+            unsafe (*heap).arena_bases[0] = b;
+            ours = true;
+        } else if pa.wrapping_sub(unsafe (*heap).arena_bases[3]) < ARENA_SIZE {
+            let b = unsafe (*heap).arena_bases[3];
+            unsafe (*heap).arena_bases[3] = unsafe (*heap).arena_bases[2];
+            unsafe (*heap).arena_bases[2] = unsafe (*heap).arena_bases[1];
+            unsafe (*heap).arena_bases[1] = unsafe (*heap).arena_bases[0];
+            unsafe (*heap).arena_bases[0] = b;
+            ours = true;
+        }
+    }
+    if !ours && !slab_is_ours(p) {
+        if aligned {
+            aligned_release(p);
+        } else {
+            unsafe c_free(p);
+        }
+        return;
+    }
+    if (p as usize & SLAB_MASK) == 0 {
+        slab_med_free(p, heap);
+        return;
+    }
+    let s = addr_mut::<ScSlab>(p as usize & ~SLAB_MASK);
+    let mark = p as usize ^ LK_CACHE_MARK;
+    if unlikely(unsafe *(p as *mut usize + 1) == mark) {
+        lk_cache_double_free(p, (unsafe (*s).block_size) as usize);
+        return;
+    }
+    unsafe *(p as *mut usize + 1) = mark;
+    if heap == null {
+        heap = slab_heap_init();
+    }
+    if heap != null {
+        slab_arena_cache_add(heap, (unsafe (*(*s).arena).base) as usize);
+        if unsafe atomic_load_usize(&(*s).owner_raw, RELAXED) == heap as usize {
+            unsafe *(p as *mut *mut void) = unsafe (*s).local_free;
+            unsafe (*s).local_free = p;
+            let u = (unsafe (*s).used).wrapping_sub(1);
+            unsafe (*s).used = u;
+            if unlikely(u as i32 <= 0) {
+                slab_local_free_cold(heap, s, u);
+            }
+            return;
+        }
+        slab_remote_enqueue(heap, s, p);
+        return;
+    }
+    slab_remote_free_batch(s, p, p, 1);
+}
+
+// Fast path for sized small free (`n <= SLAB_MAX_BLOCK`): any pointer in `arena_bases[0]` is a regular slab
+// block (medium spans are 64 KiB-aligned and only reached via `n > SLAB_MAX_BLOCK` or unsized `lk_free`).
+@platform(macos | ios | linux | android | windows)
+@always_inline
+fn slab_free_small_fast(p: *mut void) {
+    let heap = slab_heap_get();
+    if likely(heap != null && (p as usize).wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE) {
+        let s = addr_mut::<ScSlab>(p as usize & ~SLAB_MASK);
+        let mark = p as usize ^ LK_CACHE_MARK;
+        if unlikely(unsafe *(p as *mut usize + 1) == mark) {
+            lk_cache_double_free(p, (unsafe (*s).block_size) as usize);
+            return;
+        }
+        unsafe *(p as *mut usize + 1) = mark;
+        if likely(unsafe atomic_load_usize(&(*s).owner_raw, RELAXED) == heap as usize) {
+            unsafe *(p as *mut *mut void) = unsafe (*s).local_free;
+            unsafe (*s).local_free = p;
+            let u = (unsafe (*s).used).wrapping_sub(1);
+            unsafe (*s).used = u;
+            if unlikely(u as i32 <= 0) {
+                slab_local_free_cold(heap, s, u);
+            }
+            return;
+        }
+        slab_remote_enqueue(heap, s, p);
+        return;
+    }
+    slab_free_or_c_slow(p, heap, false);
+}
+
+@platform(wasm)
+@always_inline
+fn slab_free_small_fast(p: *mut void) {
+    unsafe c_free(p);
+}
+
+@platform(macos | ios | linux | android | windows)
+@always_inline
+fn slab_free_fast_or_c(p: *mut void, aligned: bool) {
+    let heap = slab_heap_get();
+    if likely(
+        heap != null && (p as usize & SLAB_MASK) != 0 && (p as usize).wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE,
+    ) {
+        let s = addr_mut::<ScSlab>(p as usize & ~SLAB_MASK);
+        let mark = p as usize ^ LK_CACHE_MARK;
+        if unlikely(unsafe *(p as *mut usize + 1) == mark) {
+            lk_cache_double_free(p, (unsafe (*s).block_size) as usize);
+            return;
+        }
+        unsafe *(p as *mut usize + 1) = mark;
+        if likely(unsafe atomic_load_usize(&(*s).owner_raw, RELAXED) == heap as usize) {
+            unsafe *(p as *mut *mut void) = unsafe (*s).local_free;
+            unsafe (*s).local_free = p;
+            let u = (unsafe (*s).used).wrapping_sub(1);
+            unsafe (*s).used = u;
+            if unlikely(u as i32 <= 0) {
+                slab_local_free_cold(heap, s, u);
+            }
+            return;
+        }
+        slab_remote_enqueue(heap, s, p);
+        return;
+    }
+    slab_free_or_c_slow(p, heap, aligned);
+}
+
+@platform(wasm)
+@always_inline
+fn slab_free_fast_or_c(p: *mut void, aligned: bool) {
+    if aligned {
+        aligned_release(p);
+    } else {
+        unsafe c_free(p);
+    }
+}
+
+@platform(macos | ios | linux | android | windows)
+@always_inline
+fn slab_free(p: *mut void) {
+    let heap = slab_heap_get();
+    if unlikely((p as usize & SLAB_MASK) == 0) {
+        slab_med_free(p, heap);
+        return;
+    }
+    let s = addr_mut::<ScSlab>(p as usize & ~SLAB_MASK);
+    let mark = p as usize ^ LK_CACHE_MARK;
+    if unlikely(unsafe *(p as *mut usize + 1) == mark) {
+        lk_cache_double_free(p, (unsafe (*s).block_size) as usize);
+        return;
+    }
+    unsafe *(p as *mut usize + 1) = mark;
+    if likely(heap != null && unsafe atomic_load_usize(&(*s).owner_raw, RELAXED) == heap as usize) {
+        unsafe *(p as *mut *mut void) = unsafe (*s).local_free;
+        unsafe (*s).local_free = p;
+        let u = (unsafe (*s).used).wrapping_sub(1);
+        unsafe (*s).used = u;
+        if unlikely(u as i32 <= 0) {
+            slab_local_free_cold(heap, s, u);
+        }
+        return;
+    }
+    if heap != null {
+        slab_remote_enqueue(heap, s, p);
+        return;
+    }
+    slab_remote_free_batch(s, p, p, 1);
+}
+
+@platform(wasm)
+fn slab_free(_p: *mut void) {}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_block_size_of(p: *const void) usize {
+    if (p as usize & SLAB_MASK) == 0 {
+        return SLAB_SIZE;
+    }
+    let s = (p as usize & ~SLAB_MASK) as *const ScSlab;
+    return (unsafe (*s).block_size) as usize;
+}
+
+@platform(wasm)
+fn slab_block_size_of(_p: *const void) usize {
+    return 0;
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_realloc(p: *mut void, n: usize) *mut void {
+    let osz = slab_block_size_of(p);
+    if n <= osz && (n >= osz >> 1 || osz <= 64) {
+        return p;
+    }
+    let q = if n <= SLAB_MAX_BLOCK {
+        slab_alloc_fast(n)
+    } else if n <= MED_MAX_BLOCK {
+        slab_med_alloc(n, 16)
+    } else {
+        unsafe c_malloc(n)
+    };
+    if q == null {
+        return null;
+    }
+    unsafe c_memcpy(
+        q,
+        p,
+        if osz < n {
+            osz
+        } else {
+            n
+        },
+    );
+    slab_free(p);
+    return q;
+}
+
+@platform(wasm)
+fn slab_realloc(p: *mut void, n: usize) *mut void {
+    return unsafe c_realloc(p, n);
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_trim() {
+    let heap = unsafe SLAB_HEAP;
+    if heap != null {
+        slab_remote_flush(heap);
+        slab_drain_delayed(heap);
+        let m = unsafe (*heap).med_head;
+        unsafe (*heap).med_head = null;
+        unsafe (*heap).med_n = 0;
+        if m != null {
+            slab_med_release_batch(m, false);
+        }
+        let mut e = unsafe (*heap).empty_head;
+        unsafe (*heap).empty_head = null;
+        unsafe (*heap).empty_n = 0;
+        while e != null {
+            let next = unsafe (*e).next;
+            slab_decommit_now(e);
+            e = next;
+        }
+    }
+    slab_drain_retired();
+    slab_lock(unsafe &mut SLAB_ARENA_LOCK);
+    let mut w = unsafe SLAB_WARM_HEAD;
+    unsafe SLAB_WARM_HEAD = null;
+    unsafe SLAB_WARM_N = 0;
+    slab_unlock(unsafe &mut SLAB_ARENA_LOCK);
+    while w != null {
+        let next = unsafe (*w).next;
+        slab_decommit_now(w);
+        w = next;
+    }
+}
+
+@platform(wasm)
+fn slab_trim() {}
+
+// Reset global spinlocks and discard potentially torn global idle lists in a forked child.
+@platform(macos | ios | linux | android | windows)
+fn slab_fork_child_reset() {
+    unsafe SLAB_RADIX_LOCK = 0;
+    unsafe SLAB_ARENA_LOCK = 0;
+    unsafe SLAB_ABANDONED_LOCK = 0;
+    unsafe SLAB_HEAP_LOCK = 0;
+    unsafe SLAB_WARM_HEAD = null;
+    unsafe SLAB_WARM_N = 0;
+    unsafe SLAB_RETIRED_HEAPS = null;
+    for k in 0..SLAB_CLASSES {
+        unsafe SLAB_ABANDONED_LIST[k] = null;
+    }
+}
+
+@platform(wasm)
+fn slab_fork_child_reset() {}
+
+// The pthread key whose destructor runs `slab_heap_exit`, in `pthread_key_t`'s own integer type: `unsigned
 // long` on Darwin, `unsigned int` on Linux.
 @platform(macos | ios)
 static mut LK_KEY: usize = 0;
@@ -2359,7 +4458,7 @@ extern "C" "pthread.h" {
 
 @platform(macos | ios | linux | android)
 fn lk_key_make() bool {
-    return unsafe pthread_key_create(unsafe &mut LK_KEY, lk_cache_exit) == 0;
+    return unsafe pthread_key_create(unsafe &mut LK_KEY, slab_heap_exit) == 0;
 }
 @platform(macos | ios | linux | android)
 fn lk_key_set(v: *mut void) bool {
@@ -2378,7 +4477,7 @@ extern "C" "windows.h" {
 
 @platform(windows)
 fn lk_key_make() bool {
-    let i = unsafe FlsAlloc(lk_cache_exit);
+    let i = unsafe FlsAlloc(slab_heap_exit);
     unsafe LK_KEY = i;
     return i != FLS_OUT_OF_INDEXES;
 }

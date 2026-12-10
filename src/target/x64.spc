@@ -119,6 +119,16 @@ pub(package) const fn rip() Mem {
     return Mem { base: RIP, index: NOREG, scale: 0, disp: 0 };
 }
 
+/// Absolute 32-bit displacement (`[disp32]` via SIB base=5, index=none), 0 for a relocation (e.g. `fs:[TPOFF32]`).
+pub(package) const fn abs32() Mem {
+    return Mem { base: NOREG, index: NOREG, scale: 0, disp: 0 };
+}
+
+/// `base` + forced 32-bit displacement 0 for a relocation (e.g. `[base + SECREL]`).
+pub(package) const fn at_rel(base: u8) Mem {
+    return Mem { base: base, index: NOREG, scale: 4, disp: 0 };
+}
+
 /// `Code::relax`'s position of no inserted bytes.
 pub(package) const NO_INS: u32 = 0xFFFFFFFF;
 
@@ -551,13 +561,24 @@ extend Code {
         }
         if m.base == NOREG {
             // No base: a SIB byte with base 101 under mod 00, then a 32-bit displacement.
+            let idx = if m.index == NOREG {
+                4u32
+            } else {
+                m.index as u32 & 7
+            };
             self.byte(rg | 4);
-            self.byte(m.scale as u32 << 6 | (m.index as u32 & 7) << 3 | 5);
+            self.byte(m.scale as u32 << 6 | idx << 3 | 5);
+            self.rip_at = self.len();
             self.d32(m.disp as u32);
             return;
         }
         let base = m.base as u32 & 7;
-        let md = disp_mod(m.disp, base, n8);
+        let rel32 = m.index == NOREG && m.scale == 4;
+        let md = if rel32 {
+            2u32
+        } else {
+            disp_mod(m.disp, base, n8)
+        };
         if m.index == NOREG && base != 4 {
             self.byte(md << 6 | rg | base);
         } else {
@@ -573,6 +594,9 @@ extend Code {
         if md == 1 {
             self.byte((m.disp / n8) as u32);
         } else if md == 2 {
+            if rel32 {
+                self.rip_at = self.len();
+            }
             self.d32(m.disp as u32);
         }
     }

@@ -10,8 +10,8 @@ SC_LEAK_CHECK=fatal ./app       # report + exit 23 on leaks (CI gate)
 The emitter routes extern `malloc`/`calloc`/`realloc`/`free` through `sc_lk_*`
 (`Mangler::tracked_alloc`), and `Global` calls `sc_lk_free_sized` (verifying that a free names
 no more bytes than the block holds) plus `sc_lk_aligned_alloc`/`sc_lk_aligned_free` for
-over-aligned blocks. The per-thread freed-block cache stays on under the tracker, and a block
-enters it only when it leaves the freed history. It detects:
+over-aligned blocks. The native slab allocator stays on under the tracker, and a tracked block
+returns to its slab only when it leaves the freed history. It detects:
 - Allocations surviving to exit.
 - **Double frees** with both allocation and free stacks (bounded retired-address history).
 - **Use-after-free** on `realloc` of a freed pointer.

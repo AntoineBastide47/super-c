@@ -385,7 +385,7 @@ const fn op_flags_table() [u32; 256] {
         if op == O_STORE || op == O_MEMSET || op == O_ICMP || op == O_SELECT || op == O_LOAD || op == O_RET || op == O_BR || op == O_CALL || op == O_CALLIND {
             f |= OF_WALK_POST;
         }
-        if op == O_VEXTRACT || op == O_VOP || op == O_POPCNT || op == O_FADD || op == O_FCMP || op == O_ICMP || op == O_AND || op == O_MUL || op == O_UDIV || op == O_SDIV || op == O_LOAD || op == O_STORE || op == O_PTRADD || op == O_MEMCPY || op == O_MEMSET || op == O_CALL || op == O_CALLIND {
+        if op == O_VEXTRACT || op == O_VOP || op == O_POPCNT || op == O_FADD || op == O_FCMP || op == O_ICMP || op == O_AND || op == O_MUL || op == O_UDIV || op == O_SDIV || op == O_LOAD || op == O_STORE || op == O_PTRADD || op == O_ALOAD || op == O_ASTORE || op == O_ARMW || op == O_MEMCPY || op == O_MEMSET || op == O_CALL || op == O_CALLIND {
             f |= OF_VISIT_PRE;
         }
         if op == O_ICMP || op == O_SUB || op >= O_SDIV && op <= O_AND || op == O_LSHR || op == O_ASHR || op == O_SEXT {
@@ -17964,6 +17964,16 @@ extend Opt {
                     }
                     b.insts[i as usize] = t;
                 },
+                ir::O_ALOAD | ir::O_ASTORE | ir::O_ARMW => {
+                    if (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b == VNONE {
+                        let off = (t.c as i32) as i64 + (b.insts[t.a as usize].c as i32) as i64;
+                        if off >= -0x80000000 && off <= 0x7FFFFFFF {
+                            t.a = b.insts[t.a as usize].a;
+                            t.c = off as u32;
+                        }
+                    }
+                    b.insts[i as usize] = t;
+                },
                 ir::O_ICMP => {
                     // A reference or prover-assumed non-null pointer is never null (`nonnull` / `NONNULL_KEY`).
                     if t.aux == C_EQ || t.aux == C_NE {
@@ -33592,7 +33602,7 @@ fn writes_homes(pk: &Package, b: &Body) bool {
             for q in 0..copies.len() {
                 call = call && !(op == O_CALL && bk.len == 2 && copies[q] as u32 == t.a);
             }
-            if call && !(i + 1 == end && b.insts[end as usize].op == O_UNREACHABLE) || op == O_SYS || op == O_VASTART || op == O_VAARG || tls_addr(
+            if call && !(i + 1 == end && b.insts[end as usize].op == O_UNREACHABLE) || op == O_SYS && t.aux != SYS_TPIDRRO || op == O_VASTART || op == O_VAARG || tls_addr(
                 pk,
                 b,
                 t,

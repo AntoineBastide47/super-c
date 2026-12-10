@@ -618,3 +618,97 @@ fn arena_with_buffer_random_sequence() {
     let a = alloc::Arena::<Global>::with_buffer(buf);
     random_sequence(a.allocator(), 3);
 }
+
+@test
+fn global_direct_large_slab_and_medium_tiers() {
+    let mut g = Global {};
+    let sizes: [usize; 17] = [
+        0,
+        1,
+        16,
+        17,
+        256,
+        257,
+        512,
+        1024,
+        1025,
+        10240,
+        12288,
+        14336,
+        16384,
+        16385,
+        32768,
+        49152,
+        65536,
+    ];
+    let mut live = Vector::<Block<Global>>::with_capacity(64);
+    let mut tag: u8 = 11;
+    for i in 0usize..17 {
+        let b = take(&mut g, sizes[i], 8, tag);
+        assert(b.ptr != null, "every tier returns non-null");
+        assert(disjoint(&live, &b), "blocks across tiers do not overlap");
+        fill(&b);
+        live.push(b);
+        tag = tag.wrapping_add(1);
+    }
+    // Over-aligned medium requests (4 KiB and 64 KiB alignment) and batch overflow (> HEAP_MED_MAX = 16).
+    for i in 0usize..24 {
+        let align = if i % 2 == 0 {
+            4096usize
+        } else {
+            65536usize
+        };
+        let b = take(&mut g, 32768, align, tag);
+        assert_eq(b.ptr as usize % align, 0);
+        assert(disjoint(&live, &b), "medium blocks do not overlap");
+        fill(&b);
+        live.push(b);
+        tag = tag.wrapping_add(1);
+    }
+    while let Some(b) = live.pop() {
+        assert(intact(b.ptr, b.size, b.tag), "tier block kept its bytes until free");
+        give(&mut g, b);
+    }
+    // Realloc across all tiers: direct -> large slab -> medium -> C large -> medium -> direct.
+    let chain: [usize; 7] = [64, 12288, 32768, 65536, 80000, 20000, 128];
+    let mut cur = take(&mut g, chain[0], 16, 77);
+    fill(&cur);
+    for i in 1usize..7 {
+        let old_size = cur.size;
+        let old_tag = cur.tag;
+        let next_tag = old_tag.wrapping_add(13);
+        cur = resize(&mut g, cur, chain[i], next_tag);
+        let kept = if cur.size < old_size {
+            cur.size
+        } else {
+            old_size
+        };
+        assert(intact(cur.ptr, kept, old_tag), "cross-tier realloc keeps prefix bytes");
+        fill(&cur);
+    }
+    give(&mut g, cur);
+    Global::trim();
+}
+
+@test
+fn global_multi_arena_working_set() {
+    let mut g = Global {};
+    // 1280 * 16 KiB = 20 MiB (> 4 * 4 MiB MRU arena cache), exercising both MRU hits and radix lookup.
+    let count: usize = 1280;
+    let mut blocks = Vector::<Block<Global>>::with_capacity(count);
+    for i in 0..count {
+        let b = take(&mut g, 16384, 16, (i & 0xFF) as u8);
+        assert(b.ptr != null, "multi-arena 16 KiB alloc succeeds");
+        unsafe *(b.ptr as *mut u64) = i as u64 ^ 0x5A5A5A5A12345678;
+        unsafe *(b.ptr as *mut u8 + 16383) = (i & 0xFF) as u8;
+        blocks.push(b);
+    }
+    let mut i = count;
+    while let Some(b) = blocks.pop() {
+        i -= 1;
+        assert_eq(unsafe *(b.ptr as *mut u64), i as u64 ^ 0x5A5A5A5A12345678);
+        assert_eq(unsafe *(b.ptr as *mut u8 + 16383), (i & 0xFF) as u8);
+        give(&mut g, b);
+    }
+    Global::trim();
+}

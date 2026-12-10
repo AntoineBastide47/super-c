@@ -480,6 +480,7 @@ b0(v0: ptr, v1: i64):
   v17 = sys.svl.i64
   v18 = load.v16i8 v0 align 4 block
   v19 = sys.sve.i8
+  v20 = sys.tpidrro.i64
   ret
 fn @bare
   naked

@@ -444,6 +444,11 @@ pub(package) const fn mrs_tp(rt: u32) u32 {
     return 0xD53BD040 | rt;
 }
 
+/// MRS of TPIDRRO_EL0, the EL0 read-only thread pointer, into `rt`.
+pub(package) const fn mrs_tpidrro(rt: u32) u32 {
+    return 0xD53BD060 | rt;
+}
+
 pub(package) const RET: u32 = 0xD65F03C0;
 pub(package) const NOP: u32 = 0xD503201F;
 pub(package) const DMB_ISH: u32 = 0xD5033BBF;

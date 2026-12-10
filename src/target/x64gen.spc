@@ -2636,13 +2636,16 @@ extend Gen {
             ) && (op == O_MULHU || op == O_MULHS || op >= O_SDIV && op <= O_UREM) || op >= O_ADDO && op <= O_MULO && (t.aux == OV_SIGNED || type_bits(
                 t.ty,
                 8,
-            ) < 32) || op >= O_ALOAD && op <= O_FENCE || self.tls_call(t) || shift && is_vec(t.ty) && self.cr.lv.vshimm(
-                b,
-                t,
-            ) == NONE {
+            ) < 32) || self.tls_call(t) || shift && is_vec(t.ty) && self.cr.lv.vshimm(b, t) == NONE {
                 return 0;
             }
-            if op == O_MULHU && type_bits(t.ty, 8) == 64 && self.cpu.bmi2 && self.twin_product(i as u32, t, false) == NONE {
+            if op == O_ACAS || op == O_ARMW && (t.aux >> 4 == RMW_AND || t.aux >> 4 == RMW_OR || t.aux >> 4 == RMW_XOR) {
+                free &= ~bit(x::RAX);
+            } else if op == O_MULHU && type_bits(t.ty, 8) == 64 && self.cpu.bmi2 && self.twin_product(
+                i as u32,
+                t,
+                false,
+            ) == NONE {
                 // MULX (`mulx_high`), but for the high half of an earlier product's `mul` (below).
                 free &= ~bit(x::RDX);
             } else if op == O_MUL && t.ty == T_I64 && !self.cr.lv.pfold[i] && self.twin_product(i as u32, t, true) != NONE {
@@ -2780,10 +2783,8 @@ extend Gen {
         return k;
     }
 
-    // `r` (not S0) = the address of thread-local variable `os` plus `addend` on Windows (native TLS, as
-    // clang emits it): the thread's block from the TEB's TLS array at the module's `_tls_index`, then
-    // the variable's offset in `.tls`. S0 is the scratch.
-    fn win_tls_addr(self: &mut Self, r: u8, os: u32, addend: i64) {
+    // `r` (not S0) = the base of the thread's `.tls` block on Windows; marks `os` as TLS. S0 is the scratch.
+    fn win_tls_base(self: &mut Self, r: u8, os: u32) {
         self.cr.obj().syms.index_mut(os as usize).flags |= ob::SF_TLS;
         let ti = self.cr.obj().sym("_tls_index");
         self.c.rm(0, 0x8B, false, S0, x::rip(), false);
@@ -2796,6 +2797,13 @@ extend Gen {
         self.c.byte(0x25);
         self.c.d32(0x58);
         self.c.rm(0, 0x8B, true, r, x::ix(r, S0, 3, 0), false);
+    }
+
+    // `r` (not S0) = the address of thread-local variable `os` plus `addend` on Windows (native TLS, as
+    // clang emits it): the thread's block from the TEB's TLS array at the module's `_tls_index`, then
+    // the variable's offset in `.tls`. S0 is the scratch.
+    fn win_tls_addr(self: &mut Self, r: u8, os: u32, addend: i64) {
+        self.win_tls_base(r, os);
         // The displacement: the variable's section offset.
         self.lea_rel(r, x::R_SECREL, os, addend);
     }
@@ -3513,7 +3521,9 @@ extend Gen as gc::NativeGen {
             return false;
         }
         let t = self.cr.b().insts[v as usize];
-        return t.op == O_SYMADDR && self.cr.tls_sym(t.a) && !self.win && self.tls_local(t.a);
+        return t.op == O_SYMADDR && self.cr.tls_sym(t.a) && (self.win && v as usize < self.cr.lv.count.len() && self.cr.lv.count[v as usize] <= 1 || !self.win && self.tls_local(
+            t.a,
+        ));
     }
 
     fn keeps_saved(self: &mut Self, i: u32) bool {
@@ -4812,6 +4822,34 @@ extend Gen {
         }
         let (base, o) = self.addr(v, off);
         return x::at(base, o as i32);
+    }
+
+    // Whether a scalar access at `v` + `off` folds directly into a thread-local operand:
+    // 1 = Linux local-exec `fs:[TPOFF32]`, 2 = Windows `[S1 + SECREL]`, 0 = none.
+    fn tls_mem(self: &mut Self, v: Value, off: i64, rs: &mut u32, radd: &mut i64) u8 {
+        if (v & (VPARAM | VFLAG)) != 0 || self.cr.va[v as usize].home != H_REMAT || self.cr.va[v as usize].reg != NOREG {
+            return 0;
+        }
+        let it = self.cr.b().insts[v as usize];
+        if it.op != O_SYMADDR {
+            return 0;
+        }
+        let p = unsafe &*self.cr.pkg;
+        let ps = p.syms[self.cr.b().syms[it.a as usize] as usize];
+        if ps.kind != SK_TLS {
+            return 0;
+        }
+        if !self.win && self.tls_local(it.a) {
+            *rs = self.cr.osym_of(it.a);
+            *radd = (it.b as i32) as i64 + off;
+            return 1;
+        }
+        if self.win {
+            *rs = self.cr.osym_of(it.a);
+            *radd = (it.b as i32) as i64 + off;
+            return 2;
+        }
+        return 0;
     }
 
     // The relocation a RIP-relative access (`mem_at`) needs, once its instruction is written.
@@ -6675,6 +6713,24 @@ extend Gen {
             self.copy_mem(x::RSP, d, base, off, type_bytes(ty, self.cr.ptr));
             return true;
         }
+        if !in_mem(ty) && !is_v(ty) {
+            let tk = self.tls_mem(t.a, t.c as i32, &mut rs, &mut radd);
+            if tk != 0 {
+                let rd = self.def(i);
+                if tk == 1 {
+                    self.cr.obj().syms.index_mut(rs as usize).flags |= ob::SF_TLS;
+                    self.c.byte(0x64);
+                    self.ld(ty, rd, x::abs32());
+                    self.cr.rels.push(CRel { at: self.c.rip_at, kind: x::R_TPOFF32, sym: rs, addend: radd });
+                } else {
+                    self.win_tls_base(S1, rs);
+                    self.ld(ty, rd, x::at_rel(S1));
+                    self.cr.rels.push(CRel { at: self.c.rip_at, kind: x::R_SECREL, sym: rs, addend: radd });
+                }
+                self.cr.va.index_mut(i as usize).clean = type_bits(ty, self.cr.ptr) < 64;
+                return true;
+            }
+        }
         // The register the next instruction takes the value in stays out of the address's temporaries.
         let nr = if self.in_reg(ty) {
             NOREG
@@ -6913,12 +6969,42 @@ extend Gen {
             if n == 8 && k == 0 && (t.aux & MEM_VOLATILE) == 0 && self.zero_run(t) {
                 return true;
             }
+            let tk = self.tls_mem(t.a, t.c as i32, &mut rs, &mut radd);
+            if tk == 1 {
+                self.cr.obj().syms.index_mut(rs as usize).flags |= ob::SF_TLS;
+                self.c.byte(0x64);
+                self.c.store_i(n, k, x::abs32());
+                self.cr.rels.push(CRel { at: self.c.rip_at, kind: x::R_TPOFF32, sym: rs, addend: radd });
+                return true;
+            }
+            if tk == 2 {
+                self.win_tls_base(S1, rs);
+                self.c.store_i(n, k, x::at_rel(S1));
+                self.cr.rels.push(CRel { at: self.c.rip_at, kind: x::R_SECREL, sym: rs, addend: radd });
+                return true;
+            }
             let m = self.mem_at(t.a, t.c as i32, &mut rs, &mut radd);
             self.c.store_i(n, k, m);
             self.mem_rel(rs, radd);
             return true;
         }
         let r = self.reg(t.b);
+        if !is_v(ty) {
+            let tk = self.tls_mem(t.a, t.c as i32, &mut rs, &mut radd);
+            if tk == 1 {
+                self.cr.obj().syms.index_mut(rs as usize).flags |= ob::SF_TLS;
+                self.c.byte(0x64);
+                self.st(ty, r, x::abs32());
+                self.cr.rels.push(CRel { at: self.c.rip_at, kind: x::R_TPOFF32, sym: rs, addend: radd });
+                return true;
+            }
+            if tk == 2 {
+                self.win_tls_base(S1, rs);
+                self.st(ty, r, x::at_rel(S1));
+                self.cr.rels.push(CRel { at: self.c.rip_at, kind: x::R_SECREL, sym: rs, addend: radd });
+                return true;
+            }
+        }
         let m = self.mem_at(t.a, t.c as i32, &mut rs, &mut radd);
         self.st(ty, r, m);
         self.mem_rel(rs, radd);
@@ -7486,21 +7572,36 @@ extend Gen {
         let sz = type_bytes(ty, self.cr.ptr);
         let ord = t.aux & 7;
         let rmw_or = op == O_ARMW && (t.aux >> 4 == RMW_AND || t.aux >> 4 == RMW_OR || t.aux >> 4 == RMW_XOR);
-        if op == O_ACAS || rmw_or {
+        let cas_in_rax = op == O_ACAS && (self.cr.pin & bit(x::RAX)) == 0 && {
+            let bx = self.cr.vx(t.b);
+            self.cr.owner[x::RAX as usize] == bx && !self.cr.live_on(bx) && self.cr.vx(t.a) != bx && self.cr.vx(t.c) != bx
+        };
+        if cas_in_rax {
+            self.cr.lock |= bit(x::RAX);
+        } else if op == O_ACAS || rmw_or {
             self.vacate(x::RAX);
         }
-        let (base, off) = self.addr(
-            t.a,
-            if op == O_ACAS {
-                0
-            } else {
-                t.c as i32
-            },
-        );
-        let m = x::at(base, off as i32);
+        let mut rs: u32 = NONE;
+        let mut radd: i64 = 0;
+        let m = if rmw_or {
+            let (base, off) = self.addr(t.a, t.c as i32);
+            x::at(base, off as i32)
+        } else {
+            self.mem_at(
+                t.a,
+                if op == O_ACAS {
+                    0
+                } else {
+                    t.c as i32
+                },
+                &mut rs,
+                &mut radd,
+            )
+        };
         if op == O_ALOAD {
             let rd = self.def(i);
             self.c.load(sz, false, rd, m);
+            self.mem_rel(rs, radd);
             self.cr.va.index_mut(i as usize).clean = sz < 8;
             return true;
         }
@@ -7512,6 +7613,7 @@ extend Gen {
             } else {
                 self.c.store(sz, rv, m);
             }
+            self.mem_rel(rs, radd);
             return true;
         }
         if op == O_ARMW {
@@ -7535,6 +7637,7 @@ extend Gen {
                     self.c.byte(0xF0);
                     self.c.alu_mr(alu, sz, m, rv);
                 }
+                self.mem_rel(rs, radd);
                 return true;
             }
             let rv = self.reg(t.b);
@@ -7549,6 +7652,7 @@ extend Gen {
                     }
                     self.c.lock_xadd(sz, rd, m);
                 }
+                self.mem_rel(rs, radd);
                 return true;
             }
             // and, or, xor: a compare-and-swap loop from the current value.
@@ -7573,10 +7677,20 @@ extend Gen {
             return true;
         }
         // Compare and swap: rax takes the expected value; ZF tells the success.
-        let re = self.reg(t.b);
         let rn = self.reg(t.c);
-        self.c.mov_rr(8, x::RAX, re);
+        if cas_in_rax {
+            let bx = self.cr.vx(t.b);
+            self.cr.va.index_mut(bx as usize).reg = NOREG;
+            self.cr.va.index_mut(bx as usize).dirty = false;
+            self.cr.set_owner(x::RAX, NONE);
+        } else {
+            let re = self.reg(t.b);
+            if re != x::RAX {
+                self.c.mov_rr(8, x::RAX, re);
+            }
+        }
         self.c.lock_cmpxchg(sz, rn, m);
+        self.mem_rel(rs, radd);
         // The value rax got back is no result: the flag may take rax.
         self.cr.lock &= ~bit(x::RAX);
         self.cond_value(i, x::CC_E, NONE, false);

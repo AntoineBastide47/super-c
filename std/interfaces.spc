@@ -634,8 +634,10 @@ extern "C" {
         requires size != 0 && align >= sizeof(usize) && (align & align - 1) == 0
         ensures |r| r == null || (r as usize & align - 1) == 0;
     fn sc_lk_aligned_free(ptr: *mut void) void;
-    // A `malloc` block of `size` bytes freed into the thread's cache of blocks for reuse (std/rt/base.spc).
+    // A `malloc` block of `size` bytes freed into the runtime allocator (std/rt/base.spc).
     fn sc_lk_free_sized(ptr: *mut void, size: usize) void;
+    // Decommit warm idle slabs back to the OS (`Global::trim`).
+    fn sc_lk_trim() void;
 }
 
 // The alignment every `malloc` result has on the supported targets: 16 bytes on 64-bit ones. On wasm32 it
@@ -735,10 +737,16 @@ extern "C" "malloc.h" {
 
 @platform(linux)
 fn heap_trim() {
+    unsafe sc_lk_trim();
     let _ = unsafe malloc_trim(0);
 }
 
-@platform(macos | ios | windows | android | wasm)
+@platform(macos | ios | windows | android)
+fn heap_trim() {
+    unsafe sc_lk_trim();
+}
+
+@platform(wasm)
 fn heap_trim() {}
 
 // `Global` is constructible from nothing, so containers' no-argument constructors (`Vector::new()`, ...)

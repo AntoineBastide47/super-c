@@ -4,7 +4,9 @@ import std::parallel::pool;
 import std::parallel::data as parallel;
 import std::parallel::runtime as rt;
 import std::parallel::arc;
+import std::parallel::channel;
 import std::parallel::sync;
+import std::parallel::thread;
 
 const fn shared<X: Send + Sync>(_x: X) bool {
     return true;
@@ -99,4 +101,56 @@ fn release_returns_every_chunk() {
     p.release();
     assert_eq(p.bytes_reserved(), 0);
     assert_eq(p.bytes_unpooled(), 0);
+}
+
+@test
+fn global_cross_thread_remote_batch_and_exit_flush() {
+    // Allocate 400 blocks across small, direct, large-slab, and medium tiers on one thread and drop them
+    // on a dedicated consumer thread so >12 full remote batches (32 each) and the partial tail flush on exit.
+    let ch = channel::Channel::<Vector<Vector<u8>>>::bounded(4);
+    let rx = ch.receiver();
+    let cons = thread::spawn(
+        fn() u64 {
+            let mut ok: u64 = 0;
+            while let Some(mut batch) = rx.recv() {
+                while let Some(blk) = batch.pop() {
+                    let last = blk.len() - 1;
+                    if blk[0] == blk.len() as u8 && blk[last] == (blk.len() >> 4) as u8 {
+                        ok += 1;
+                    }
+                }
+            }
+            return ok;
+        },
+    );
+    {
+        let tx = ch.sender();
+        let sizes: [usize; 4] = [64, 512, 12288, 32768];
+        for round in 0usize..4 {
+            let mut batch = Vector::<Vector<u8>>::with_capacity(100);
+            for i in 0usize..100 {
+                let sz = sizes[round + i & 3];
+                let mut blk = Vector::<u8>::with_capacity(sz);
+                for _ in 0..sz {
+                    blk.push(0);
+                }
+                blk[0] = sz as u8;
+                blk[sz - 1] = (sz >> 4) as u8;
+                batch.push(blk);
+            }
+            let _ = tx.send(batch);
+        }
+    }
+    assert_eq(cons.join(), 400);
+    // Reallocate on the producer thread to verify reclaimed remote-freed slabs stay clean.
+    {
+        let mut check = Vector::<Vector<u8>>::with_capacity(128);
+        for i in 0usize..128 {
+            let mut blk = Vector::<u8>::with_capacity(64);
+            blk.push(i as u8);
+            check.push(blk);
+        }
+        assert_eq(check.len(), 128);
+    }
+    Global::trim();
 }

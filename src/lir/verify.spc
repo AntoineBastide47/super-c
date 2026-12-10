@@ -349,7 +349,11 @@ extend Verifier {
         let res = if s == SYS_SVE {
             T_I8
         } else {
-            ast::pick(s == SYS_CYCLES || s == SYS_GSLOAD || s == SYS_XGETBV || s == SYS_SVL, T_I64, T_NONE)
+            ast::pick(
+                s == SYS_CYCLES || s == SYS_GSLOAD || s == SYS_XGETBV || s == SYS_SVL || s == SYS_TPIDRRO,
+                T_I64,
+                T_NONE,
+            )
         };
         let ok = if s == SYS_FPSAVE {
             ta == T_PTR

@@ -43,8 +43,8 @@ do not use for timing runs).
 
 Bench `Kalloc` and `MiB` count every `malloc`/`calloc`/`realloc` call at its new size via
 `std/testing/bench_sys.spc` (all compiler allocations route through `sc_lk_*` in
-`std/rt/base.spc`); the interposer disables the per-thread freed-block cache so every request
-still counts. Compare `--jobs=1` against `--jobs=N` per stack to isolate parallel
+`std/rt/base.spc`); the interposer holds new slab allocations onto the C allocator (`sc_lk_cache_hold`)
+so every request still counts. Compare `--jobs=1` against `--jobs=N` per stack to isolate parallel
 duplication.
 
 ## Build Memory

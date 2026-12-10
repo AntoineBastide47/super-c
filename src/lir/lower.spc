@@ -1946,15 +1946,30 @@ extend Lower {
     // Inline assembly (`O_ASM`): each output goes through its place's address, or a temporary slot
     // for a value local (written back after); each input is its value. The texts become messages.
     fn asm_stmt(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rv: irc::Rvalue) bool {
-        // Assembly may read any memory and pass it on (`DYN_OUT`).
-        self.dyn_use(DYN_OUT);
         let src = Lower::p(c).modules.at(rv.item.module as usize).source.as_str();
         let d = b.asms[rv.item.node as usize];
-        let rec = self.b.pool.len() as u32;
         let mut t = String::new();
         if d.template.end > d.template.start {
             cbe::asm_bytes(src.slice(d.template.start as usize, d.template.end as usize), &mut t);
         }
+        // Pure `mrs %0, tpidrro_el0` with a single 64-bit `=r` output and no clobbers lowers to `O_SYS`
+        // `SYS_TPIDRRO`, keeping the enclosing function leaf and shrink-wrappable on arm64.
+        if d.nout == 1 && d.nin == 0 && d.nclob == 0 && t.as_str() == "mrs %0, tpidrro_el0" {
+            let cs = b.asm_spans[d.cons as usize];
+            let mut s = String::new();
+            cbe::asm_bytes(src.slice(cs.start as usize, cs.end as usize), &mut s);
+            let op = b.operand(b.oper_arg(rv.a as usize));
+            if s.as_str() == "=r" && (op.kind == irc::OP_COPY || op.kind == irc::OP_MOVE) {
+                let mut p = PlaceRef { kind: 0 };
+                if self.place(c, b, op.data, &mut p) && p.kind != PR_ZST && p.ti.cls == VC_SCALAR && p.ti.mty == T_I64 {
+                    let v = self.inst(O_SYS, T_I64, SYS_TPIDRRO, VNONE, VNONE, VNONE);
+                    return self.write(c, p, v);
+                }
+            }
+        }
+        // Assembly may read any memory and pass it on (`DYN_OUT`).
+        self.dyn_use(DYN_OUT);
+        let rec = self.b.pool.len() as u32;
         let tm = self.b.ref_msg(self.pkg.add_message(&t));
         self.b.pool.push(tm);
         self.b.pool.push(d.nout);
@@ -9751,13 +9766,14 @@ extend Lower {
             "svl" => SYS_SVL,
             "ctx_swap" => SYS_CTXSWAP,
             "ctx_entry" => SYS_CTXENTRY,
+            "tpidrro" => SYS_TPIDRRO,
             _ => SYS_COUNT,
         };
         if code == SYS_COUNT || a.len() != sys_arity(code) as usize {
             return false;
         }
         let ty = ast::pick(
-            code == SYS_CYCLES || code == SYS_GSLOAD || code == SYS_XGETBV || code == SYS_SVL,
+            code == SYS_CYCLES || code == SYS_GSLOAD || code == SYS_XGETBV || code == SYS_SVL || code == SYS_TPIDRRO,
             T_I64,
             T_NONE,
         );

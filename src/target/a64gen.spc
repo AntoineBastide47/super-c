@@ -1711,7 +1711,7 @@ extend Gen {
         for x in 0..ni {
             let t = b.insts[x];
             let calls = self.cr.cret[x];
-            let other = t.op == O_SYS || t.op == O_VASTART || t.op == O_VAARG;
+            let other = t.op == O_SYS && t.aux != SYS_TPIDRRO || t.op == O_VASTART || t.op == O_VAARG;
             let getter = t.op == O_SYMADDR && !self.remat_inst(x as u32);
             leaf = leaf && !calls && !other && !getter;
             rare = rare && !(calls && !self.cr.rarec[x] && !(tail && self.cr.call_tail_shape(x as u32, t))) && !other;
@@ -1964,7 +1964,7 @@ extend Gen {
     // but one saved around (`rarec`), a system operation, a variadic access, a thread-local getter.
     const fn wide(self: &Self, i: u32) bool {
         let t = self.cr.b().insts[i as usize];
-        return self.cr.cret[i as usize] && !self.cr.rarec[i as usize] || t.op == O_SYS || t.op == O_VASTART || t.op == O_VAARG || t.op == O_SYMADDR && !self.remat_inst(
+        return self.cr.cret[i as usize] && !self.cr.rarec[i as usize] || t.op == O_SYS && t.aux != SYS_TPIDRRO || t.op == O_VASTART || t.op == O_VAARG || t.op == O_SYMADDR && !self.remat_inst(
             i,
         );
     }
@@ -2141,7 +2141,7 @@ extend Gen {
             // scratch home.
             let t = b.insts[i];
             let cl = Gen::clobbers(b, t);
-            self.hpre[i + 1] = (cl || t.op == O_PANIC || t.op == O_SYS || t.op == O_VASTART || t.op == O_VAARG || t.op == O_SYMADDR && !self.remat_inst(
+            self.hpre[i + 1] = (cl || t.op == O_PANIC || t.op == O_SYS && t.aux != SYS_TPIDRRO || t.op == O_VASTART || t.op == O_VAARG || t.op == O_SYMADDR && !self.remat_inst(
                 i as u32,
             )) as u32;
             if !cl {
@@ -2259,6 +2259,9 @@ extend Gen {
     fn own_need(self: &mut Self, i: u32) u32 {
         let b = self.cr.b();
         let t = b.insts[i as usize];
+        if t.op == O_SYS && t.aux == SYS_TPIDRRO {
+            return 1;
+        }
         if self.mem_val(i) || t.op == O_ASM || t.op == O_SYS {
             return 8;
         }
@@ -2964,7 +2967,7 @@ extend Gen as gc::NativeGen {
             // At function entry before any call/link in an entry block with no loop back-edges,
             // `x30` already holds the return address — avoid the store-to-load forwarding stall
             // on `[x29, #8]` right after `stp x29, x30`.
-            if self.cr.lv.def_blk[i as usize] == 0 && self.cr.lv.npred[0] == 0 && (self.cr.opf & lv::OP_ASM) == 0 && !self.calls_before(
+            if (self.cr.lv.def_blk[i as usize] == 0 && self.cr.lv.npred[0] == 0 || self.scr == XSCR_LEAF && !self.links()) && (self.cr.opf & lv::OP_ASM) == 0 && !self.calls_before(
                 self.code.len() as u32,
             ) {
                 let rd = self.def(i);
@@ -7778,6 +7781,33 @@ extend Gen {
         let ord = t.aux & 7;
         let acq = ord == MO_ACQUIRE || ord == MO_ACQ_REL || ord == MO_SEQ_CST;
         let rel = ord == MO_RELEASE || ord == MO_ACQ_REL || ord == MO_SEQ_CST;
+        // Relaxed loads and stores use normal addressing modes (`[base, #off]` or `adrp` + `pageoff`).
+        if op == O_ALOAD && !acq {
+            let mut s: u32 = 0;
+            let mut add: i64 = 0;
+            if self.sym_mem(t.a, t.c as i32, 1u32 << size, &mut s, &mut add) {
+                let rd = self.def(i);
+                self.mem_sym(size_kind(1u32 << size), true, rd, s, add);
+            } else {
+                let (base, off) = self.addr(t.a, t.c as i32);
+                let rd = self.def_step(i);
+                self.mem(size_kind(1u32 << size), true, rd, base, off);
+            }
+            self.cr.va.index_mut(i as usize).clean = size < 3;
+            return true;
+        }
+        if op == O_ASTORE && !rel {
+            let mut s: u32 = 0;
+            let mut add: i64 = 0;
+            let rv = self.reg(t.b);
+            if self.sym_mem(t.a, t.c as i32, 1u32 << size, &mut s, &mut add) {
+                self.mem_sym(size_kind(1u32 << size), false, rv, s, add);
+            } else {
+                let (base, off) = self.addr(t.a, t.c as i32);
+                self.mem(size_kind(1u32 << size), false, rv, base, off);
+            }
+            return true;
+        }
         // The address in a register.
         let (base, off) = self.addr(
             t.a,
@@ -7797,21 +7827,15 @@ extend Gen {
             let rd = self.def_step(i) as u32;
             if ord == MO_ACQUIRE && self.cpu().rcpc {
                 self.emit(a::ldapr(size, rd, rp));
-            } else if acq {
-                self.emit(a::ldar(size, true, rd, rp));
             } else {
-                self.emit(a::ldst_uimm(size_kind(1u32 << size), true, rd, rp, 0));
+                self.emit(a::ldar(size, true, rd, rp));
             }
             self.cr.va.index_mut(i as usize).clean = size < 3;
             return true;
         }
         if op == O_ASTORE {
             let rv = self.reg(t.b) as u32;
-            if rel {
-                self.emit(a::ldar(size, false, rv, rp));
-            } else {
-                self.emit(a::ldst_uimm(size_kind(1u32 << size), false, rv, rp, 0));
-            }
+            self.emit(a::ldar(size, false, rv, rp));
             return true;
         }
         if op == O_ARMW {
@@ -7853,16 +7877,6 @@ extend Gen {
         let rel2 = rel || fo == MO_SEQ_CST;
         let re = self.reg(t.b) as u32;
         let rn = self.reg(t.c) as u32;
-        // Written by the last instruction, after every read: a dying operand's register may take it.
-        let rd = if self.takes(i, t.a, rp as u8) {
-            rp
-        } else if self.takes(i, t.b, re as u8) {
-            re
-        } else if self.takes(i, t.c, rn as u8) {
-            rn
-        } else {
-            self.def(i) as u32
-        };
         if self.cpu().lse {
             self.emit(a::mov_reg(true, a::IP0, re));
             self.emit(a::cas(size, acq2, rel2, a::IP0, rn, rp));
@@ -7880,7 +7894,24 @@ extend Gen {
             self.emit(a::cbz(false, true, s, (top as i32 - self.code.len() as i32) * 4));
             self.here(ne);
         }
+        if self.cr.fusable(i, i) {
+            self.cr.cond = Cond { inst: self.cr.vx(i), cc: a::EQ };
+            return true;
+        }
+        // Written by the last instruction, after every read: a dying operand's register may take it.
+        let rd = if self.takes(i, t.a, rp as u8) {
+            rp
+        } else if self.takes(i, t.b, re as u8) {
+            re
+        } else if self.takes(i, t.c, rn as u8) {
+            rn
+        } else {
+            self.def(i) as u32
+        };
         self.emit(a::cset(false, rd, a::EQ));
+        if self.cr.next_reads(i, i) {
+            self.cr.cond = Cond { inst: self.cr.vx(i), cc: a::EQ };
+        }
         self.cr.va.index_mut(i as usize).clean = true;
         return true;
     }
@@ -14331,13 +14362,15 @@ extend Gen {
             self.cr.va.index_mut(i as usize).clean = true;
             return true;
         }
-        if s == SYS_CYCLES || s == SYS_SVL {
+        if s == SYS_CYCLES || s == SYS_SVL || s == SYS_TPIDRRO {
             let rd = self.def(i);
             self.emit(
                 if s == SYS_CYCLES {
                     a::mrs_cntvct(rd)
-                } else {
+                } else if s == SYS_SVL {
                     a::rdsvl1(rd)
+                } else {
+                    a::mrs_tpidrro(rd)
                 },
             );
             return true;
