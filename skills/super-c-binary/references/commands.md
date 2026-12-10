@@ -44,7 +44,7 @@ and reads `.emit_rewritten` for changed files. Used by the wasm self-host fixpoi
 ```sh
 super-c test --quiet [--filter=S] [--test-shard=K/N] [--test-durations=F] [--test-record-durations[=F]]
 super-c test --quiet [--test-jobs=N] [--test-timeout=S] [--test-no-fork] [app.spc]
-super-c bench [--no-run] [--filter=S]     # SC_BENCH_OUT=<file> writes JSON v3 report
+super-c bench [--no-run] [--filter=S]     # SC_BENCH_OUT=<file> JSON v3; SC_BENCH_JOBS/ROUNDS/NO_WARMUP/NO_FRESH (environment.md)
 super-c command gate                      # runs ci/gate.sh (settings in ci/contract.sh; runs tools/std_packages first)
 ```
 

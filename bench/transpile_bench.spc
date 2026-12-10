@@ -3,9 +3,11 @@
 // link: emit-stamp check, load, resolve, typecheck, borrowck, checks, prepare, plan, render and publish of
 // src/main.spc's closure into a fresh scratch tree, serial), which writes the program's C (`--emit-c`).
 // `self_compile`: each round runs a whole native build through the real engine (`bsys::manifest_build`,
-// every cache off, a fresh scratch tree), COMPILE_ITERS rounds with one job, then COMPILE_ITERS with one
-// job per core, each reported in its own table: the same front end, then the backend's phases, LIR
-// lowering, LIR optimization, native code generation, publication, sync and the own linker's link.
+// every cache off, a fresh scratch tree), COMPILE_SERIAL_ITERS rounds with one job, then COMPILE_ITERS
+// with one job per core, each reported in its own table: the same front end, then the backend's phases,
+// LIR lowering, LIR optimization, native code generation, publication, sync and the own linker's link.
+// Override defaults via `SC_BENCH_ROUNDS=<N>`, `SC_BENCH_JOBS=max|<N>`, `SC_BENCH_NO_WARMUP=1`, and
+// `SC_BENCH_NO_FRESH=1`.
 // Both sample CPU time, cycles and allocations at the build's own phase boundaries through
 // `bst::set_hook` (the backend's sub-boundaries through `bst::mark_sub`), so the lanes time the build's
 // own phases. A benchmark runs the code a build runs only when built alone (`super-c bench
@@ -36,8 +38,9 @@ const ROOT: str = "src/main.spc";
 const STD_DIR: str = "std";
 // The profile every round and the real build use: the shipping one, whose LIR optimizer runs.
 const BUILD_PROFILE: str = "release";
-const ITERS: i32 = 100;
-const COMPILE_ITERS: i32 = 25; // per job count
+const ITERS: i32 = 3;
+const COMPILE_ITERS: i32 = 3; // parallel job count
+const COMPILE_SERIAL_ITERS: i32 = 1; // jobs=1
 
 // The phases a lane can have, the boundaries it samples and the hook's boundary indexes: past the build's
 // B_COUNT boundaries, the backend's two sub-boundaries.
@@ -245,6 +248,7 @@ const fn avg(s: &PhaseSum, rounds: f64) PhaseAvg {
 // own (`fresh_peak`), in bytes, -1 when none ran or the platform does not report it.
 struct Mode {
     pub jobs: u32,
+    pub rounds: usize,
     pub sums: Vector<PhaseSum>,
     pub lex: PhaseSum,
     pub heap: i64,
@@ -261,6 +265,7 @@ fn mode_new(jobs: u32, phases: usize, rounds: usize) Mode {
     }
     return Mode {
         jobs: jobs,
+        rounds: rounds,
         sums: sums,
         lex: phase_sum_new(),
         heap: 0,
@@ -322,6 +327,72 @@ fn print_dist(name: str, s: &bench::Summary) {
 
 fn set_env(name: str, value: str) {
     let _ = unsafe penv::set(name, value);
+}
+
+fn env_flag(name: str) bool {
+    let p = stdlib::getenv(name);
+    if p == null {
+        return false;
+    }
+    let s = unsafe str::from_cstr(p);
+    return s.len() > 0 && s != "0";
+}
+
+fn env_pos_u32(name: str) u32 {
+    let p = stdlib::getenv(name);
+    if p == null {
+        return 0;
+    }
+    let v = unsafe str::from_cstr(p).parse_u64();
+    if v.is_none() {
+        return 0;
+    }
+    let n = v.unwrap();
+    if n == 0 || n > 100000 {
+        return 0;
+    }
+    return n as u32;
+}
+
+fn build_modes(lane: &Lane, nph: usize) Vector<Mode> {
+    let cpus = bsys::cpu_count();
+    let ovr = env_pos_u32("SC_BENCH_ROUNDS") as usize;
+    let par_r = if ovr != 0 {
+        ovr
+    } else {
+        lane.rounds as usize
+    };
+    let ser_r = if ovr != 0 {
+        ovr
+    } else if lane.native {
+        COMPILE_SERIAL_ITERS as usize
+    } else {
+        lane.rounds as usize
+    };
+    let mut modes = Vector::<Mode>::with_capacity(2);
+    let jp = stdlib::getenv("SC_BENCH_JOBS");
+    if jp != null {
+        let s = unsafe str::from_cstr(jp);
+        if s == "max" || s == "parallel" {
+            modes.push(mode_new(cpus, nph, par_r));
+            return modes;
+        }
+        let j = env_pos_u32("SC_BENCH_JOBS");
+        if j != 0 {
+            let r = if j == 1 {
+                ser_r
+            } else {
+                par_r
+            };
+            modes.push(mode_new(j, nph, r));
+            return modes;
+        }
+    }
+    modes.push(mode_new(1, nph, ser_r));
+    if lane.native && cpus > 1 {
+        modes.push(mode_new(cpus, nph, par_r));
+    }
+    return modes;
 }
 
 // Milliseconds between two boundaries of a build record.
@@ -431,8 +502,7 @@ pub fn self_transpile(b: &mut bench::Bencher) {
 }
 
 @bench(log_results = false)
-/// Benchmark lane: the compiler builds its own source natively, COMPILE_ITERS timed rounds of a whole
-/// cold build (front end, LIR lowering and optimization, code generation, publication and link) with one
+/// Benchmark lane: the compiler builds its own source natively, COMPILE_SERIAL_ITERS timed rounds with one
 /// job, then COMPILE_ITERS with one job per core.
 pub fn self_compile(b: &mut bench::Bencher) {
     let mut lane = Lane {
@@ -461,27 +531,84 @@ const fn phase_name(lane: &Lane, k: usize) str<'static> {
     };
 }
 
-// The job counts `lane` runs its rounds with, in order: one, and for a native build one per core too.
-const fn modes_of(lane: &Lane) usize {
-    return if lane.native {
-        2
-    } else {
-        1
-    };
-}
-
 fn run_lane(b: &mut bench::Bencher, lane: &Lane) {
     // The warm-up round below is untimed; every round the Bencher runs is a sample. The lane reads the
     // allocation counters at every phase boundary of every round, so accounting stays on throughout and
     // the Bencher runs no diagnostic rounds of its own: the reported figures are instrumented ones, the
     // same protocol the accepted-work ledger measured.
-    b.set_rounds(lane.rounds * modes_of(lane) as i32);
     b.set_warmup(0);
     b.set_diag_rounds(0);
     unsafe sys::sc_bs_alloc_enable(1);
     if !run_report(b, lane) {
         bench::fail(lane.name);
     }
+}
+
+fn print_banner(
+    lane: &Lane,
+    n: usize,
+    decls: usize,
+    src_lines: usize,
+    tokens: usize,
+    src_bytes: usize,
+    out_bytes: usize,
+    bin_bytes: usize,
+    nodes: usize,
+    cpu: &Array<char, 256>,
+    bid: &mut String,
+    total_rounds: usize,
+) {
+    if lane.native {
+        unsafe stdio::printf("\ncompiling the super-c compiler: %s\n".ptr() as *const char, ROOT.ptr() as *const char);
+        unsafe stdio::printf(
+            "  %zu modules, %zu decls, %zu lines, %zu tokens, %.1f KiB source -> %.1f KiB objects, %.1f KiB binary\n".ptr() as *const char,
+            n,
+            decls,
+            src_lines,
+            tokens,
+            src_bytes as f64 / 1024.0,
+            out_bytes as f64 / 1024.0,
+            bin_bytes as f64 / 1024.0,
+        );
+    } else {
+        unsafe stdio::printf("\ntranspiling the super-c compiler: %s\n".ptr() as *const char, ROOT.ptr() as *const char);
+        unsafe stdio::printf(
+            "  %zu modules, %zu decls, %zu lines, %zu tokens, %.1f KiB source -> %.1f KiB C\n".ptr() as *const char,
+            n,
+            decls,
+            src_lines,
+            tokens,
+            src_bytes as f64 / 1024.0,
+            out_bytes as f64 / 1024.0,
+        );
+    }
+    unsafe stdio::printf(
+        "  %zu AST nodes;  %s;  build %s;  %zu timed rounds of %s (%s profile)\n".ptr() as *const char,
+        nodes,
+        (&(*cpu)[0]) as *const char,
+        bid.cstr(),
+        total_rounds,
+        if lane.native {
+            "a whole native build, cold".ptr()
+        } else {
+            "the build's transpile step".ptr()
+        } as *const char,
+        BUILD_PROFILE.ptr() as *const char,
+    );
+    let _ = unsafe stdio::fflush(stdio::stdout());
+}
+
+fn measure_out(lane: &Lane, dir: &mut String, pdir: &mut String, bin: &String) (usize, usize) {
+    if lane.native {
+        let out_bytes = tree_bytes(dir, ".o");
+        let bin_bytes = fs::stat(bin.as_str()).map(
+            fn(md: fs::Metadata) usize {
+                return md.size as usize;
+            },
+        ).unwrap_or(0);
+        return out_bytes, bin_bytes;
+    }
+    return tree_bytes(pdir, ".c") + tree_bytes(pdir, ".h"), 0;
 }
 
 fn run_report(b: &mut bench::Bencher, lane: &Lane) bool {
@@ -518,7 +645,8 @@ fn run_report(b: &mut bench::Bencher, lane: &Lane) bool {
     }
     let n = srcs.len();
     let nph = lane.n;
-    let per = lane.rounds as usize;
+    let no_warmup = env_flag("SC_BENCH_NO_WARMUP");
+    let no_fresh = env_flag("SC_BENCH_NO_FRESH");
 
     let m0 = mf::load("build.toml", false);
     if m0.is_none() {
@@ -538,13 +666,14 @@ fn run_report(b: &mut bench::Bencher, lane: &Lane) bool {
     let mut pdir = loader::join2(&dir, BUILD_PROFILE);
     let mut bin = dir.clone();
     bin.push_str("/super-c");
-    let mut modes = Vector::<Mode>::with_capacity(modes_of(lane));
-    modes.push(mode_new(1, nph, per));
-    if modes_of(lane) == 2 {
-        modes.push(mode_new(bsys::cpu_count(), nph, per));
+    let mut modes = build_modes(lane, nph);
+    let mut total_rounds: usize = 0;
+    for q in 0..modes.len() {
+        total_rounds += modes.at(q).rounds;
     }
+    b.set_rounds(total_rounds as i32);
     let mut cx = bsys::BuildCtx {
-        jobs: 1,
+        jobs: bsys::cpu_count(),
         std_dir: STD_DIR,
         ce_steps: 0,
         ce_mem: 0,
@@ -568,85 +697,65 @@ fn run_report(b: &mut bench::Bencher, lane: &Lane) bool {
     for k in 0..nph {
         mk.slot[lane.ends[k]] = k + 1;
     }
-    // Warm-up: warms the caches and measures what a round writes: the C, or the objects and the binary.
-    if !round(lane, &m, &cx, &mut pdir, &bin, &mut mk) {
-        unsafe stdio::fprintf(
-            stdio::stderr(),
-            "transpile-bench: failed to build %s (run from the repo root)\n".ptr() as *const char,
-            ROOT.ptr() as *const char,
-        );
-        return false;
-    }
-    let mut out_bytes: usize = 0;
-    let mut bin_bytes: usize = 0;
-    if lane.native {
-        out_bytes = tree_bytes(&mut dir, ".o");
-        bin_bytes = fs::stat(&bin).map(
-            fn(md: fs::Metadata) usize {
-                return md.size as usize;
-            },
-        ).unwrap_or(0);
-    } else {
-        out_bytes = tree_bytes(&mut pdir, ".c") + tree_bytes(&mut pdir, ".h");
-    }
-    if out_bytes == 0 {
-        eprintln("bench: the warm-up round wrote nothing under {}", dir.as_str());
-        return false;
-    }
     let mut tokens: usize = 0;
     for i in 0..n {
         let mut lx = lexer::Lexer::new(srcs.index_mut(i), "");
         lx.scan_tokens();
         tokens += lx.tokens.len();
     }
-    if lane.native {
-        unsafe stdio::printf("\ncompiling the super-c compiler: %s\n".ptr() as *const char, ROOT.ptr() as *const char);
-        unsafe stdio::printf(
-            "  %zu modules, %zu decls, %zu lines, %zu tokens, %.1f KiB source -> %.1f KiB objects, %.1f KiB binary\n".ptr() as *const char,
-            n,
-            decls,
-            src_lines,
-            tokens,
-            src_bytes as f64 / 1024.0,
-            out_bytes as f64 / 1024.0,
-            bin_bytes as f64 / 1024.0,
-        );
-    } else {
-        unsafe stdio::printf("\ntranspiling the super-c compiler: %s\n".ptr() as *const char, ROOT.ptr() as *const char);
-        unsafe stdio::printf(
-            "  %zu modules, %zu decls, %zu lines, %zu tokens, %.1f KiB source -> %.1f KiB C\n".ptr() as *const char,
-            n,
-            decls,
-            src_lines,
-            tokens,
-            src_bytes as f64 / 1024.0,
-            out_bytes as f64 / 1024.0,
-        );
-    }
     let mut cpu = Array::<char, 256>::new();
     if unsafe sys::sc_bs_cpu_model(&mut cpu[0], 256) != 0 {
         unsafe stdio::snprintf(&mut cpu[0], 256, "%s".ptr() as *const char, "unknown CPU".ptr() as *const char);
     }
     let mut bid = String::from_str(bench::build_id());
-    unsafe stdio::printf(
-        "  %zu AST nodes;  %s;  build %s;  %d rounds per job count of %s (%s profile)\n".ptr() as *const char,
-        nodes,
-        (&cpu[0]) as *const char,
-        bid.cstr(),
-        lane.rounds,
-        if lane.native {
-            "a whole native build, cold".ptr()
-        } else {
-            "the build's transpile step".ptr()
-        } as *const char,
-        BUILD_PROFILE.ptr() as *const char,
-    );
+    let mut out_bytes: usize = 0;
+    let mut bin_bytes: usize = 0;
+    // Warm-up on every core: warms the caches quickly and writes the first artifacts so the banner prints early.
+    if !no_warmup {
+        if !round(lane, &m, &cx, &mut pdir, &bin, &mut mk) {
+            unsafe stdio::fprintf(
+                stdio::stderr(),
+                "transpile-bench: failed to build %s (run from the repo root)\n".ptr() as *const char,
+                ROOT.ptr() as *const char,
+            );
+            return false;
+        }
+        let (ob, bb) = measure_out(lane, &mut dir, &mut pdir, &bin);
+        out_bytes = ob;
+        bin_bytes = bb;
+        if out_bytes == 0 {
+            eprintln("bench: the warm-up round wrote nothing under {}", dir.as_str());
+            return false;
+        }
+        print_banner(
+            lane,
+            n,
+            decls,
+            src_lines,
+            tokens,
+            src_bytes,
+            out_bytes,
+            bin_bytes,
+            nodes,
+            &cpu,
+            &mut bid,
+            total_rounds,
+        );
+    }
 
     let mut ok = true;
-    let mut r: usize = 0;
+    let mut mi: usize = 0;
+    let mut mr: usize = 0;
     while b.running() {
-        let md = modes.index_mut(r / per);
-        r += 1;
+        if mi >= modes.len() {
+            break;
+        }
+        let md = modes.index_mut(mi);
+        mr += 1;
+        if mr == md.rounds {
+            mi += 1;
+            mr = 0;
+        }
         cx.jobs = md.jobs;
         if !round(lane, &m, &cx, &mut pdir, &bin, &mut mk) {
             eprintln("bench: a round failed");
@@ -687,9 +796,18 @@ fn run_report(b: &mut bench::Bencher, lane: &Lane) bool {
             unsafe sys::sc_bs_alloc_bytes() - yl0,
         );
     }
+    if ok && no_warmup {
+        let (ob, bb) = measure_out(lane, &mut dir, &mut pdir, &bin);
+        out_bytes = ob;
+        bin_bytes = bb;
+        if out_bytes == 0 {
+            eprintln("bench: the build wrote nothing under {}", dir.as_str());
+            ok = false;
+        }
+    }
     // A native lane's peak memory per build: this process's peak also holds what the allocator kept from
     // earlier rounds.
-    if ok && lane.native {
+    if ok && lane.native && !no_fresh {
         for q in 0..modes.len() {
             let md = modes.index_mut(q);
             if !fresh_peak(&bin, &dir, md.jobs, &mut md.fresh) {
@@ -701,6 +819,22 @@ fn run_report(b: &mut bench::Bencher, lane: &Lane) bool {
     let _ = fs::remove_all(&dir);
     if !ok {
         return false;
+    }
+    if no_warmup {
+        print_banner(
+            lane,
+            n,
+            decls,
+            src_lines,
+            tokens,
+            src_bytes,
+            out_bytes,
+            bin_bytes,
+            nodes,
+            &cpu,
+            &mut bid,
+            total_rounds,
+        );
     }
     let srcf = src_bytes as f64;
     let linesf = src_lines as f64;
@@ -739,7 +873,7 @@ fn run_report(b: &mut bench::Bencher, lane: &Lane) bool {
     }
     js.push_str("},\"modes\":[");
     for q in 0..modes.len() {
-        if modes.at(q).wall.len() != per {
+        if modes.at(q).wall.len() != modes.at(q).rounds {
             return false;
         }
         if q != 0 {
@@ -959,6 +1093,7 @@ fn report_mode(lane: &Lane, md: &mut Mode, srcf: f64, linesf: f64, out_bytes: us
             md.fresh as f64 / (1024.0 * 1024.0),
         );
     }
+    let _ = unsafe stdio::fflush(stdio::stdout());
 
     js.push_str("{\"jobs\":");
     js.push_u64(md.jobs);

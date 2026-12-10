@@ -79,3 +79,8 @@
 | `SC_TEST_SUPERC` | Path of compiler under test (wasm lane wrapper) |
 | `SC_CTARGET_CLANG` | Oracle clang binary for `tests/codegen/ctarget_test.spc` |
 | `SC_CTARGET_REQUIRE` | Non-empty: fail `ctarget_test.spc` if oracle clang is missing |
+| `SC_BENCH_OUT` | Path: write JSON v3 report from `bench/transpile_bench.spc` |
+| `SC_BENCH_JOBS` | `transpile_bench`: `max`/`parallel` or `<N>` to run only that job count |
+| `SC_BENCH_ROUNDS` | `transpile_bench`: override timed rounds per selected mode |
+| `SC_BENCH_NO_WARMUP` | Non-`0`: skip the untimed warm-up round in `transpile_bench` |
+| `SC_BENCH_NO_FRESH` | Non-`0`: skip the separate-process peak-RSS build in `self_compile` |
