@@ -2037,7 +2037,7 @@ extend Gen {
         // temporary while holding both base pointers: up to 2 + popcount(n & 15) <= 6 GP registers.
         if t.op == O_MEMCPY && t.aux == MEM_OVERLAP {
             let mut n: u64 = 0;
-            if self.cr.const_of(t.c, &mut n) && n <= MEM_INLINE && !(n <= 16 && (n & n - 1) == 0) {
+            if self.cr.const_of(t.c, &mut n) && n <= MEM_INLINE && !(n <= 16 && (n == 0 || (n & n - 1) == 0)) {
                 let tail = (n & 15).count_ones() as u32;
                 if tail >= 3 {
                     return 2 + tail;

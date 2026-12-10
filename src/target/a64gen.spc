@@ -65,7 +65,7 @@ const fn a64_inline_mem(b: &Body, t: Inst) bool {
     if t.op == O_MEMSET || t.aux != MEM_OVERLAP {
         return n <= A64_MEM_INLINE;
     }
-    return n <= 16 && (n & n - 1) == 0;
+    return n <= 16 && (n == 0 || (n & n - 1) == 0);
 }
 
 // The register number of part `pa`.

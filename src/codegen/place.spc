@@ -33,7 +33,7 @@ pub(package) const fn inline_mem(b: &Body, t: Inst) bool {
     if t.op != O_MEMCPY && t.op != O_MEMSET || !lv::const_of(b, t.c, &mut n) || n > MEM_INLINE {
         return false;
     }
-    return t.op == O_MEMSET || t.aux != MEM_OVERLAP || n <= 16 && (n & n - 1) == 0;
+    return t.op == O_MEMSET || t.aux != MEM_OVERLAP || n <= 16 && (n == 0 || (n & n - 1) == 0);
 }
 pub(package) const H_REMAT: u8 = 4; // a constant or an address, recomputed at each use
 pub(package) const H_SPADDR: u8 = 5; // the address stack pointer + off

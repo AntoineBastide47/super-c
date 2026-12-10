@@ -24742,7 +24742,15 @@ int main(void) {
 // shows). The functions give the C results on the host.
 @test
 fn an_overlapping_copy_of_100_bytes_is_inline() {
-    let head = "lir ptr 8\nsym @assign fn global\nsym @far fn global\n";
+    let head = "lir ptr 8\nsym @assign fn global\nsym @far fn global\nsym @zero fn global\n";
+    let zero = M"(fn @zero
+  sig (ptr, ptr, i64) -> i64
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 0
+  v4 = add.i64 v2, v3
+  memcpy.overlap v0, v1, v3
+  ret v4
+)";
     let far = M"(fn @far
   sig (ptr, ptr) -> void
   slot s0 size 928 align 4
@@ -24767,11 +24775,20 @@ b0(v0: ptr, v1: ptr):
     let name: [u8; 7] = [b'm', b'e', b'm', b'm', b'o', b'v', b'e'];
     for isa in [tgt::axis_index("aarch64", true), tgt::axis_index("x86_64", true)] {
         let mut o = Vector::<u8>::new();
-        assert(object_of(format("{}{}{}", head, assign, far).as_str(), linux, isa, 0, &mut o), "the object of the copy");
+        assert(
+            object_of(format("{}{}{}{}", head, assign, far, zero).as_str(), linux, isa, 0, &mut o),
+            "the object of the copy",
+        );
         assert(!holds(&o, name[0..7]), "the copy calls no routine");
+        let mut o2 = Vector::<u8>::new();
+        assert(
+            object_of(format("{}{}{}{}", head, assign, far, zero).as_str(), linux, isa, 2, &mut o2),
+            "the opt object of the copy",
+        );
+        assert(!holds(&o2, name[0..7]), "the opt copy calls no routine");
         let mut g = Vector::<u8>::new();
         assert(
-            object_of(format("{}{}{}", head, long, far).as_str(), linux, isa, 0, &mut g),
+            object_of(format("{}{}{}{}", head, long, far, zero).as_str(), linux, isa, 0, &mut g),
             "the object of the long copy",
         );
         assert(holds(&g, name[0..7]), "the long copy calls memmove");
@@ -24783,10 +24800,12 @@ b0(v0: ptr, v1: ptr):
 #include <string.h>
 void assign(void *, void *);
 void far(void *, void *);
+int64_t zero(void *, void *, int64_t);
 int main(void) {
   unsigned char a[228], b[100], c[228];
   unsigned char f[128], g[160];
   for (int i = 0; i < 128; i++) f[i] = (unsigned char)(i * 11 + 5);
+  if (zero(g, f, 42) != 42) return 7;
   far(g, f);
   if (memcmp(g, f + 96, 32) != 0) return 5;
   if (memcmp(g + 32, f, 96) != 0 || memcmp(g + 128, f, 32) != 0) return 6;
@@ -24803,7 +24822,7 @@ int main(void) {
   return 0;
 }
 )";
-    assert_eq(run_native(format("{}{}{}", head, assign, far).as_str(), drv), 0);
+    assert_eq(run_native(format("{}{}{}{}", head, assign, far, zero).as_str(), drv), 0);
 }
 
 // A loop's accumulators that step through intrinsics keep their registers. arm64: a `vbslq` whose mask

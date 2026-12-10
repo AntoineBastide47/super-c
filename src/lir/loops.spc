@@ -4522,19 +4522,21 @@ extend LoopOpt {
         if self.vsz == 0 {
             return self.no("it computes no lane value", 0);
         }
-        // A store of a branch's side: its condition one comparison of lane values (`store_masked_ptr`).
+        // A store of a branch's side: contiguous through `base + i * size`, its condition one comparison of
+        // lane values (`store_masked_ptr`).
         for x in 0..self.lcs.len() {
             let s = self.lcs[x];
             if s < ub.start || s >= ub.start + ub.len {
                 continue;
             }
+            let t = b.insts[s as usize];
             let c = self.lcc[x];
             let c2 = self.lcc2[x];
             if one || !self.in_body(b, u, c) || self.kind(b, u, c) != VK_MASK || c2 != VNONE && (!self.in_body(b, u, c2) || self.kind(
                 b,
                 u,
                 c2,
-            ) != VK_MASK) {
+            ) != VK_MASK) || self.kind(b, u, t.a) != VK_ADDR || self.stride(b, t.a) != type_bytes(b.type_of(t.b), ptr) {
                 return self.no("a store of a branch's side has no lane condition", O_STORE);
             }
         }
@@ -4551,7 +4553,7 @@ extend LoopOpt {
                 b,
                 u,
                 t.a,
-            ) != VK_ADDR || scale_of(b.insts[t.a as usize]) != type_bytes(t.ty, ptr) || (t.aux & MEM_VOLATILE) != 0 {
+            ) != VK_ADDR || self.stride(b, t.a) != type_bytes(t.ty, ptr) || (t.aux & MEM_VOLATILE) != 0 {
                 return self.no("a load of a branch's side may read where the loop does not", O_LOAD);
             }
         }
@@ -9120,7 +9122,13 @@ extend LoopOpt {
                             Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: self.vval(b, u, c, t.a), b: VNONE, c: nt.c },
                             l,
                         );
-                        let sv = [pa, m, self.vval(b, u, c, t.b)];
+                        let mut val = self.vval(b, u, c, t.b);
+                        if self.kind(b, u, t.b) == VK_MASK {
+                            let vt = self.lane_ty(T_I8);
+                            let vm = self.vmask(b, val, mask_type(vt), l);
+                            val = self.vi(b, Inst { op: O_NEG, ty: vt, aux: 0, a: vm, b: VNONE, c: VNONE }, l);
+                        }
+                        let sv = [pa, m, val];
                         let at3 = b.pool_list(sv[0..3]);
                         let code = (core::OP_SIMD + core::SIMD_STORE_MASKED_PTR as u32) as u16;
                         self.vmap[at] = self.vi(b, Inst { op: O_VOP, ty: T_NONE, aux: code, a: at3, b: 3, c: VNONE }, l);

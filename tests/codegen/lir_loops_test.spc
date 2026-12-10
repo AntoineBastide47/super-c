@@ -22050,3 +22050,143 @@ b3:
         same_as(&b, &a, "drive", args);
     }
 }
+
+// Conditional strided stores (a 16-byte struct cleared by two 8-byte stores inside a branch) must not
+// drop their guard into an unconditional interleaved store group, and a conditional store of a
+// comparison mask must store 0 or 1 bytes instead of raw mask lanes.
+@test
+fn conditional_strided_and_mask_stores_stay_sound() {
+    let src = M"(lir ptr 8
+sym @strip_strided fn global noinline
+sym @cond_bool fn global noinline
+sym @drive fn global
+fn @strip_strided
+  sig (ptr, i64) -> void
+  ref p0 0 noalias
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i8 1
+  v5 = iconst.i8 2
+  v6 = iconst.i64 0
+  jmp b1(v2)
+b1(v7: i64):
+  v8 = icmp.ult v7, v1
+  br v8, b3, b2
+b2:
+  ret
+b3:
+  v9 = ptradd v0, v7 * 16 inbounds
+  v10 = load.i8 v9 align 0
+  v11 = icmp.eq v10, v4
+  v12 = icmp.eq v10, v5
+  v13 = or.i8 v11, v12
+  br v13, b4, b5
+b4:
+  store v6, v9 align 3
+  store v6, v9+8 align 3
+  jmp b5
+b5:
+  v14 = add.i64 v7, v3
+  jmp b1(v14)
+fn @cond_bool
+  sig (ptr, ptr, ptr, i64) -> void
+  ref p0 0 noalias
+  ref p1 0 noalias
+  ref p2 0 noalias
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i64):
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i8 0
+  v7 = iconst.i8 5
+  jmp b1(v4)
+b1(v8: i64):
+  v9 = icmp.ult v8, v3
+  br v9, b3, b2
+b2:
+  ret
+b3:
+  v10 = ptradd v0, v8 * 1 inbounds
+  v11 = load.i8 v10 align 0
+  v12 = icmp.sgt v11, v6
+  br v12, b4, b5
+b4:
+  v13 = ptradd v1, v8 * 1 inbounds
+  v14 = load.i8 v13 align 0
+  v15 = icmp.eq v14, v7
+  v16 = ptradd v2, v8 * 1 inbounds
+  store v15, v16 align 0
+  jmp b5
+b5:
+  v17 = add.i64 v8, v5
+  jmp b1(v17)
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 1024 align 3
+  slot s1 size 64 align 0
+  slot s2 size 64 align 0
+  slot s3 size 64 align 0
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = slotaddr s2
+  v4 = slotaddr s3
+  v5 = iconst.i64 0
+  v6 = iconst.i64 1
+  v7 = iconst.i64 64
+  v8 = iconst.i64 7
+  v9 = iconst.i64 3
+  v10 = iconst.i8 9
+  v11 = iconst.i64 100
+  jmp b1(v5)
+b1(v12: i64):
+  v13 = icmp.ult v12, v7
+  br v13, b2, b3
+b2:
+  v14 = urem.i64 v12, v8
+  v15 = add.i64 v14, v11
+  v16 = shl.i64 v15, v9
+  v17 = or.i64 v16, v14
+  v18 = ptradd v1, v12 * 16
+  store v17, v18 align 3
+  store v15, v18+8 align 3
+  v19 = trunc.i8 v14
+  v20 = sub.i8 v19, v10
+  v21 = xor.i8 v19, v10
+  v22 = ptradd v2, v12 * 1
+  store v20, v22 align 0
+  v23 = ptradd v3, v12 * 1
+  store v19, v23 align 0
+  v24 = ptradd v4, v12 * 1
+  store v21, v24 align 0
+  v25 = add.i64 v12, v6
+  jmp b1(v25)
+b3:
+  call @strip_strided(v1, v0) : (ptr, i64) -> void
+  call @cond_bool(v2, v3, v4, v0) : (ptr, ptr, ptr, i64) -> void
+  jmp b4(v5, v5)
+b4(v26: i64, v27: i64):
+  v28 = icmp.ult v26, v7
+  br v28, b5, b6
+b5:
+  v29 = ptradd v1, v26 * 16
+  v30 = load.i64 v29 align 3
+  v31 = load.i64 v29+8 align 3
+  v32 = ptradd v4, v26 * 1
+  v33 = load.i8 v32 align 0
+  v34 = zext.i64 v33
+  v35 = xor.i64 v30, v31
+  v36 = add.i64 v27, v35
+  v37 = shl.i64 v36, v6
+  v38 = xor.i64 v37, v34
+  v39 = add.i64 v26, v6
+  jmp b4(v39, v38)
+b6:
+  ret v27
+)";
+    let (b, a) = optimized_with(src, VECTOR, 16, VOPS_ALL, 4, false);
+    for n in [0u64, 1, 7, 16, 20, 32, 48, 52] {
+        let args: []u64 = [n];
+        same_as(&b, &a, "drive", args);
+    }
+}
