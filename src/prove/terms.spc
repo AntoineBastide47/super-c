@@ -469,16 +469,20 @@ extend<const B: usize> Terms<B> {
         };
     }
 
-    pub(package) const fn clear(self: &mut Self) {
-        self.ts.clear_copy();
-        if self.nums.len() > 4096 {
+    pub(package) fn clear(self: &mut Self) {
+        if self.ts.capacity() > 65536 {
+            self.ts = Vector::<Term>::new();
+        } else {
+            self.ts.clear_copy();
+        }
+        if self.nums.capacity() > 16384 {
             self.nums = Vector::<Num<B>>::new();
             self.nums.push(Num::<B>::zero());
             self.nums.push(Num::<B>::one());
         } else {
             self.nums.truncate_copy(2);
         }
-        if self.ix_ctrl.len() > 4096 {
+        if self.ix_ctrl.len() > 131072 {
             self.ix_ctrl.clear_copy();
             self.ix_vals.clear_copy();
             self.ix_ctrl = Vector::<u8>::new();
@@ -489,13 +493,39 @@ extend<const B: usize> Terms<B> {
         self.ix_len = 0;
         self.true_id = NONE;
         self.false_id = NONE;
-        self.args.clear_copy();
+        if self.args.capacity() > 131072 {
+            self.args = Vector::<u32>::new();
+        } else {
+            self.args.clear_copy();
+        }
         self.nvars = 0;
-        self.bitty.clear_copy();
-        self.choices.clear();
-        self.shapes.clear();
-        self.lf.clear_copy();
-        self.forms.clear_copy();
+        if self.bitty.capacity() > 65536 {
+            self.bitty = Vector::<bool>::new();
+        } else {
+            self.bitty.clear_copy();
+        }
+        if self.choices.len() > 256 {
+            self.choices = Map::<u32, (u32, u32, u32)>::new();
+        } else {
+            self.choices.clear();
+        }
+        self.shapes.clear_keeping(65536);
+        if self.lf.capacity() > 65536 {
+            self.lf = Vector::<u64>::new();
+        } else {
+            self.lf.clear_copy();
+        }
+        if self.forms.capacity() > 16384 {
+            self.forms = Vector::<LinTerm<B>>::new();
+        } else {
+            self.forms.clear_copy();
+        }
+        if self.fa.capacity() > 2048 {
+            self.fa = Vector::<LinTerm<B>>::new();
+        }
+        if self.fb.capacity() > 2048 {
+            self.fb = Vector::<LinTerm<B>>::new();
+        }
     }
 
     @always_inline
@@ -1830,28 +1860,40 @@ extend<const B: usize> Terms<B> {
 
     // A `const fn` call of the callee keyed `key` over the arguments `xs`, of type (`w`, `sg`).
     pub(package) fn call(self: &mut Self, key: u64, xs: &Vector<u32>, w: u16, sg: bool) u32 {
+        return self.call_s(key, xs.as_slice(), w, sg);
+    }
+
+    pub(package) fn call_s(self: &mut Self, key: u64, xs: []u32, w: u16, sg: bool) u32 {
         let a = self.args.len() as u32;
-        for j in 0..xs.len() {
+        for j in 0..xs.len {
             self.args.push(xs[j]);
         }
-        return self.make_k(T_CALL, a, xs.len() as u32, w, sg, u64_val::<B>(key));
+        return self.make_k(T_CALL, a, xs.len as u32, w, sg, u64_val::<B>(key));
     }
 
     // A function term of key `k` (a key no callee's `u64` key reaches: the prover's own functions).
     pub(package) fn call_k(self: &mut Self, k: Num<B>, xs: &Vector<u32>, w: u16, sg: bool) u32 {
+        return self.call_ks(k, xs.as_slice(), w, sg);
+    }
+
+    pub(package) fn call_ks(self: &mut Self, k: Num<B>, xs: []u32, w: u16, sg: bool) u32 {
         let a = self.args.len() as u32;
-        for j in 0..xs.len() {
+        for j in 0..xs.len {
             self.args.push(xs[j]);
         }
-        return self.make_k(T_CALL, a, xs.len() as u32, w, sg, k);
+        return self.make_k(T_CALL, a, xs.len as u32, w, sg, k);
     }
 
     pub(package) fn pool(self: &mut Self, op: u8, xs: &Vector<u32>, k: Num<B>) u32 {
+        return self.pool_s(op, xs.as_slice(), k);
+    }
+
+    pub(package) fn pool_s(self: &mut Self, op: u8, xs: []u32, k: Num<B>) u32 {
         let a = self.args.len() as u32;
-        for j in 0..xs.len() {
+        for j in 0..xs.len {
             self.args.push(xs[j]);
         }
-        return self.make_k(op, a, xs.len() as u32, W_OTHER, false, k);
+        return self.make_k(op, a, xs.len as u32, W_OTHER, false, k);
     }
 
     // `v` with member `key` replaced by `x`.
@@ -2202,6 +2244,16 @@ extend DenseU32 {
         }
     }
 
+    pub(package) fn clear_keeping(self: &mut Self, max_cap: usize) {
+        self.len = 0;
+        if self.slots.len() > max_cap {
+            self.slots = Vector::<DenseSlot>::new();
+            self.now = 1;
+            return;
+        }
+        self.clear();
+    }
+
     pub(package) fn ensure_len(self: &mut Self, n: usize) {
         if unlikely(n > self.slots.len()) {
             let nl = n.max(self.slots.len() * 2);
@@ -2266,20 +2318,16 @@ extend DenseU32 as Default {
     }
 }
 
-// 4-byte-per-key generation-stamped dense set for small dense `u32` ids (e.g. term indices).
+// 2-byte-per-key generation-stamped dense set for small dense `u32` ids (e.g. term indices).
 pub(package) struct DenseSet {
-    stamps: Vector<u32>,
+    stamps: Vector<u16>,
     len: usize,
-    now: u32,
+    now: u16,
 }
 
 extend DenseSet {
     pub(package) const fn new() DenseSet {
-        return DenseSet { stamps: Vector::<u32>::new(), len: 0, now: 1 };
-    }
-
-    pub(package) const fn len(self: &Self) usize {
-        return self.len;
+        return DenseSet { stamps: Vector::<u16>::new(), len: 0, now: 1 };
     }
 
     pub(package) const fn clear(self: &mut Self) {
@@ -2292,6 +2340,16 @@ extend DenseSet {
             self.stamps.as_mut_slice().fill(0);
             self.now = 1;
         }
+    }
+
+    pub(package) fn clear_keeping(self: &mut Self, max_cap: usize) {
+        self.len = 0;
+        if self.stamps.len() > max_cap {
+            self.stamps = Vector::<u16>::new();
+            self.now = 1;
+            return;
+        }
+        self.clear();
     }
 
     @always_inline

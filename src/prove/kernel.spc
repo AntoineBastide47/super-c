@@ -177,6 +177,52 @@ extend<const B: usize> Proof<B> {
         self.p = NONE;
         self.q = NONE;
     }
+
+    pub(package) fn shrink(self: &mut Self) {
+        if self.facts.capacity() > 8192 {
+            self.facts = Vector::<Fact>::new();
+        } else {
+            self.facts.clear_copy();
+        }
+        if self.cargs.capacity() > 16384 {
+            self.cargs = Vector::<u32>::new();
+        } else {
+            self.cargs.clear_copy();
+        }
+        if self.nodes.capacity() > 8192 {
+            self.nodes = Vector::<TreeNode<B>>::new();
+        } else {
+            self.nodes.clear_copy();
+        }
+        if self.mults.capacity() > 8192 {
+            self.mults = Vector::<Mult<B>>::new();
+        } else {
+            self.mults.clear_copy();
+        }
+        if self.trees.capacity() > 8192 {
+            self.trees = Vector::<Tree>::new();
+        } else {
+            self.trees.clear_copy();
+        }
+        if self.cuts.capacity() > 8192 {
+            self.cuts = Vector::<Cut>::new();
+        } else {
+            self.cuts.clear_copy();
+        }
+        if self.prods.capacity() > 8192 {
+            self.prods = Vector::<Prod>::new();
+        } else {
+            self.prods.clear_copy();
+        }
+        if self.monos.capacity() > 16384 {
+            self.monos = Vector::<u32>::new();
+        } else {
+            self.monos.clear_copy();
+        }
+        self.end = X_LA;
+        self.p = NONE;
+        self.q = NONE;
+    }
 }
 
 // What a branch states: its rows (terms in `pool`), its equalities and disequalities (`a << 32 | b`),
@@ -201,6 +247,48 @@ extend<const B: usize> Stated<B> {
             lits: Vector::<u64>::new(),
             ends: Vector::<u32>::new(),
         };
+    }
+
+    pub(package) const fn clear(self: &mut Self) {
+        self.rows.clear_copy();
+        self.pool.clear_copy();
+        self.eqs.clear_copy();
+        self.neqs.clear_copy();
+        self.lits.clear_copy();
+        self.ends.clear_copy();
+    }
+
+    pub(package) fn shrink(self: &mut Self) {
+        if self.rows.capacity() > 4096 {
+            self.rows = Vector::<Row<B>>::new();
+        } else {
+            self.rows.clear_copy();
+        }
+        if self.pool.capacity() > 16384 {
+            self.pool = Vector::<LinTerm<B>>::new();
+        } else {
+            self.pool.clear_copy();
+        }
+        if self.eqs.capacity() > 16384 {
+            self.eqs = Vector::<u64>::new();
+        } else {
+            self.eqs.clear_copy();
+        }
+        if self.neqs.capacity() > 16384 {
+            self.neqs = Vector::<u64>::new();
+        } else {
+            self.neqs.clear_copy();
+        }
+        if self.lits.capacity() > 16384 {
+            self.lits = Vector::<u64>::new();
+        } else {
+            self.lits.clear_copy();
+        }
+        if self.ends.capacity() > 32768 {
+            self.ends = Vector::<u32>::new();
+        } else {
+            self.ends.clear_copy();
+        }
     }
 }
 
@@ -299,6 +387,15 @@ pub(package) struct Built<const B: usize> {
 }
 
 extend<const B: usize> Built<B> {
+    fn new() Built<B> {
+        return Built::<B> { st: Stated::<B>::new(), lits: Vector::<u64>::new() };
+    }
+
+    const fn clear(self: &mut Self) {
+        self.st.clear();
+        self.lits.clear_copy();
+    }
+
     pub(package) const fn get(self: &Self) &Stated<B> {
         return &self.st;
     }
@@ -364,6 +461,22 @@ extend Lrat {
         };
     }
 
+    pub(package) fn shrink(self: &mut Self, tight: bool) {
+        let cap: usize = pick(tight, 65536, 1048576);
+        if self.spans.capacity() > cap {
+            self.spans = Vector::<u64>::new();
+        } else {
+            self.spans.clear_copy();
+        }
+        if self.val.len() > cap {
+            self.val = Vector::<u8>::new();
+        }
+        if self.touched.len() > 16384 {
+            self.touched = Vector::<u32>::new();
+            self.touched_len = 0;
+        }
+    }
+
     // Whether `proof` (steps `id, n, n literals, m, m hints`) derives the empty clause from `cnf`. The
     // clauses of `cnf` have ids 1 to its count; each step adds the next id. A step holds when its hints,
     // each an earlier clause, become unit in turn and then empty under the negation of its literals.
@@ -375,7 +488,6 @@ extend Lrat {
         let nl32 = nl as u32;
         if self.val.len() < nl {
             self.val.resize_default(nl);
-            self.touched.resize_default(nv);
         }
         let cnf_lp = cnf.p_lits;
         let cnf_ep = cnf.p_ends;
@@ -383,7 +495,7 @@ extend Lrat {
         let pf_len = proof.len();
         let pf_p = proof.as_ptr();
         let vp = self.val.as_mut_ptr();
-        let tp = self.touched.as_mut_ptr();
+        let mut tp = self.touched.as_mut_ptr();
         let mut p: usize = 0;
         for _s in 0..pf_len {
             if p + 2 > pf_len {
@@ -401,6 +513,11 @@ extend Lrat {
                 return false;
             }
             p = hs + nh;
+            let step_need = n + nh;
+            if unlikely(step_need > self.touched.len()) {
+                self.touched.resize_default(step_need.max(self.touched.len() * 2).max(64));
+                tp = self.touched.as_mut_ptr();
+            }
             self.touched_len = 0;
             let mut holds = false;
             for j in ls..ls + n {
@@ -507,16 +624,17 @@ pub(package) struct Kernel<const B: usize> {
     lend: Vector<u32>,
     lmask: Vector<u64>,
     have: Vector<u64>,
-    sub_stamp: Vector<u32>,
+    sub_stamp: Vector<u16>,
     sub_bits: Vector<u8>,
-    sub_now: u32,
-    // The lemmas by their least literal (`subsumed`); the first lemma of the current refutation, and the
-    // earlier ones it used (`seal`).
-    lwatch: Map<u64, Vector<u32>>,
+    sub_now: u16,
+    // The lemmas by their least literal (`subsumed`, intrusive list); the first lemma of the current
+    // refutation, and the earlier ones it used (`seal`).
+    lwatch_head: HashU64U32,
+    lwatch_next: Vector<u32>,
     call0: u32,
     lused: Vector<u32>,
-    lused_stamp: Vector<u32>,
-    lused_now: u32,
+    lused_stamp: Vector<u16>,
+    lused_now: u16,
     // What the skeleton holds of the current refutation (`seal`): its formulas, the lemmas before
     // `sk_lems`, and the earlier refutations' lemmas `lused` names before `sk_used`.
     sk_on: bool,
@@ -532,6 +650,10 @@ pub(package) struct Kernel<const B: usize> {
     // The stated entries the last `check` read (`U_ROW`, `U_EQ`, `U_NEQ`, `U_LIT` << 32 | index): the
     // literals that made them are the lemma (`core`).
     used: Vector<u64>,
+    // Reusable scratch for `state`/`lemma`, `core`, and `seal`.
+    st_scratch: Built<B>,
+    core_mark: Vector<bool>,
+    seal_c: Vector<u64>,
 }
 
 // A node of a tree to check: the length of the path above its parent, and its parent's side
@@ -667,7 +789,8 @@ extend<const B: usize> Kernel<B> {
             cacc: Vector::<LinTerm<B>>::new(),
             lems: Vector::<u64>::new(),
             lend: Vector::<u32>::new(),
-            lwatch: Map::<u64, Vector<u32>>::new(),
+            lwatch_head: HashU64U32::new(),
+            lwatch_next: Vector::<u32>::new(),
             call0: 0,
             lused: Vector::<u32>::new(),
             sk_on: false,
@@ -680,6 +803,9 @@ extend<const B: usize> Kernel<B> {
             blits: Vector::<u64>::new(),
             lr: Lrat::new(),
             used: Vector::<u64>::new(),
+            st_scratch: Built::<B>::new(),
+            core_mark: Vector::<bool>::new(),
+            seal_c: Vector::<u64>::new(),
         };
     }
 
@@ -720,29 +846,120 @@ extend<const B: usize> Kernel<B> {
         return self.lend[id - 1] as usize;
     }
 
-    /// Drop every lemma: their terms are gone.
+    /// Drop every lemma: their terms are gone (or the lemma table hit its cap mid-body).
     pub(package) fn forget(self: &mut Self) {
+        self.sk_on = false;
+        self.sk_lems = 0;
+        self.sk_used = 0;
+        self.call0 = 0;
         self.lems.clear_copy();
         self.lend.clear_copy();
         self.lmask.clear_copy();
-        self.lwatch.clear();
+        self.have.clear_copy();
+        self.lused.clear_copy();
+        self.sk_hyps.clear_copy();
+        self.blits.clear_copy();
+        self.used.clear_copy();
+        self.core_mark.clear_copy();
+        self.seal_c.clear_copy();
+        self.lwatch_head.clear();
+        self.lwatch_next.clear_copy();
     }
 
-    // The literals of `b` that made an entry the last `check` read: the proof refutes them alone. All of
-    // them when it read none.
-    fn core(self: &Self, b: &Built<B>) Vector<u64> {
+    /// Drop every lemma and release genuinely oversized buffers between bodies.
+    pub(package) fn shrink(self: &mut Self) {
+        let tight = B <= 256;
+        self.forget();
+        self.lwatch_head.clear_keeping(16384);
+        if self.lwatch_next.capacity() > 16384 {
+            self.lwatch_next = Vector::<u32>::new();
+        }
+        self.sk.shrink(tight);
+        self.bl.shrink(tight);
+        self.lr.shrink(tight);
+        self.st_scratch.st.shrink();
+        if self.st_scratch.lits.capacity() > 16384 {
+            self.st_scratch.lits = Vector::<u64>::new();
+        } else {
+            self.st_scratch.lits.clear_copy();
+        }
+        if self.lems.capacity() > 32768 {
+            self.lems = Vector::<u64>::new();
+        }
+        if self.lend.capacity() > 16384 {
+            self.lend = Vector::<u32>::new();
+        }
+        if self.lmask.capacity() > 16384 {
+            self.lmask = Vector::<u64>::new();
+        }
+        if self.have.capacity() > 16384 {
+            self.have = Vector::<u64>::new();
+        }
+        if self.sub_stamp.len() > 32768 {
+            self.sub_stamp = Vector::<u16>::new();
+            self.sub_bits = Vector::<u8>::new();
+            self.sub_now = 0;
+        }
+        if self.lused.capacity() > 16384 {
+            self.lused = Vector::<u32>::new();
+        }
+        if self.lused_stamp.len() > 16384 {
+            self.lused_stamp = Vector::<u16>::new();
+            self.lused_now = 0;
+        }
+        if self.sk_hyps.capacity() > 16384 {
+            self.sk_hyps = Vector::<u32>::new();
+        }
+        if self.blits.capacity() > 16384 {
+            self.blits = Vector::<u64>::new();
+        }
+        if self.used.capacity() > 16384 {
+            self.used = Vector::<u64>::new();
+        }
+        if self.core_mark.capacity() > 32768 {
+            self.core_mark = Vector::<bool>::new();
+        }
+        if self.seal_c.capacity() > 16384 {
+            self.seal_c = Vector::<u64>::new();
+        }
+        if self.cut_ok.capacity() > 8192 {
+            self.cut_ok = Vector::<bool>::new();
+        }
+        if self.cut_rows.capacity() > 4096 {
+            self.cut_rows = Vector::<Row<B>>::new();
+        }
+        if self.cut_pool.capacity() > 16384 {
+            self.cut_pool = Vector::<LinTerm<B>>::new();
+        }
+        if self.cacc.capacity() > 2048 {
+            self.cacc = Vector::<LinTerm<B>>::new();
+        }
+        if self.acc.capacity() > 2048 {
+            self.acc = Vector::<LinTerm<B>>::new();
+        }
+        if self.row.capacity() > 2048 {
+            self.row = Vector::<LinTerm<B>>::new();
+        }
+        if self.stack.capacity() > 2048 {
+            self.stack = Vector::<LinTerm<B>>::new();
+        }
+    }
+
+    // The literals of `b` that made an entry the last `check` read, into `self.have`: the proof
+    // refutes them alone. All of them when it read none.
+    fn core_into_have(self: &mut Self, b: &Built<B>) {
         let n = [b.st.rows.len(), b.st.eqs.len(), b.st.neqs.len(), b.st.lits.len()];
-        let mut mark = Vector::<bool>::new();
-        mark.resize_default(n[0] + n[1] + n[2] + n[3]);
+        let total = n[0] + n[1] + n[2] + n[3];
+        self.core_mark.assign_fill(total, false);
         for j in 0..self.used.len() {
             let (kind, i) = ((self.used[j] >> 32) as usize, (self.used[j] & 0xFFFFFFFFu64) as usize);
             let mut at = i;
             for q in 0..kind {
                 at += n[q];
             }
-            mark.set(at, true);
+            self.core_mark.set(at, true);
         }
-        let mut out = Vector::<u64>::new();
+        self.have.clear_copy();
         let mut from = [0usize, 0, 0, 0];
         for j in 0..b.lits.len() {
             let mut hit = false;
@@ -750,24 +967,21 @@ extend<const B: usize> Kernel<B> {
             for q in 0..4usize {
                 let e = b.st.ends[4 * j + q] as usize;
                 for i in from[q]..e {
-                    hit = hit || mark[base + i];
+                    hit = hit || self.core_mark[base + i];
                 }
                 from[q] = e;
                 base += n[q];
             }
             if hit {
-                out.push(b.lits[j]);
+                self.have.push(b.lits[j]);
             }
         }
-        if out.len() == 0 {
-            return b.lits.clone();
+        if self.have.len() == 0 {
+            self.have.extend_copy(&b.lits);
         }
-        return out;
     }
 
-    fn accept(self: &mut Self, lits: &Vector<u64>) {
-        self.have.clear_copy();
-        self.have.extend_copy(lits);
+    fn accept_have(self: &mut Self) {
         self.have.sort();
         let id = self.lend.len() as u32;
         let mut mask: u64 = 0;
@@ -778,13 +992,16 @@ extend<const B: usize> Kernel<B> {
         self.lems.extend_copy(&self.have);
         self.lend.push(self.lems.len() as u32);
         self.lmask.push(mask);
+        let mut prev = NONE;
         if self.have.len() != 0 {
             let k0 = self.have[0];
-            if !self.lwatch.contains_key(&k0) {
-                self.lwatch.insert(k0, Vector::<u32>::new());
-            }
-            self.lwatch.get_mut(&k0).unwrap().push(id);
+            prev = (switch self.lwatch_head.get(&k0) {
+                Some(v) => *v,
+                None => NONE,
+            });
+            self.lwatch_head.insert(k0, id);
         }
+        self.lwatch_next.push(prev);
     }
 
     /// Whether literals `lits` hold every literal of a lemma: they cannot all hold. Every lemma of an
@@ -800,18 +1017,23 @@ extend<const B: usize> Kernel<B> {
         }
         let n = lits.len();
         let mut indexed = false;
-        let mut now: u32 = 0;
+        let mut now: u16 = 0;
         let mut found = false;
+        let nlem = self.lend.len();
         for i in 0..n {
             let l0 = lits[i];
-            let ids = switch self.lwatch.get(&l0) {
-                Some(v) => v,
+            let mut cur = switch self.lwatch_head.get(&l0) {
+                Some(v) => *v,
                 None => {
                     continue;
                 },
             };
-            for x in 0..ids.len() {
-                let id = ids[x] as usize;
+            for _w in 0..nlem {
+                if cur == NONE {
+                    break;
+                }
+                let id = cur as usize;
+                cur = self.lwatch_next[id];
                 let s = self.lemma_start(id);
                 let e = self.lend[id] as usize;
                 if e - s > n || (self.lmask[id] & ~hmask) != 0 {
@@ -887,28 +1109,37 @@ extend<const B: usize> Kernel<B> {
 
     // What the theory literals `lits` state (`state_lit`), None when a row does not fit.
     pub(package) fn state(self: &mut Self, tm: &Terms<B>, lits: &Vector<u64>) Option<Built<B>> {
-        let mut st = Stated::<B>::new();
-        st.ends.reserve(4 * lits.len());
+        let mut b = replace(&mut self.st_scratch, Built::<B>::new());
+        b.clear();
+        b.st.ends.reserve(4 * lits.len());
         for j in 0..lits.len() {
-            if !state_lit(tm, &mut st, lits[j], &mut self.row, &mut self.stack) {
+            if !state_lit(tm, &mut b.st, lits[j], &mut self.row, &mut self.stack) {
+                self.st_scratch = b;
                 return None;
             }
-            st.ends.push(st.rows.len() as u32);
-            st.ends.push(st.eqs.len() as u32);
-            st.ends.push(st.neqs.len() as u32);
-            st.ends.push(st.lits.len() as u32);
+            b.st.ends.push(b.st.rows.len() as u32);
+            b.st.ends.push(b.st.eqs.len() as u32);
+            b.st.ends.push(b.st.neqs.len() as u32);
+            b.st.ends.push(b.st.lits.len() as u32);
         }
-        return Some(Built::<B> { st: st, lits: lits.clone() });
+        b.lits.extend_copy(lits);
+        return Some(b);
+    }
+
+    // Return an unaccepted `Built<B>`'s buffers to the scratch slot for reuse.
+    pub(package) fn recycle(self: &mut Self, b: Built<B>) {
+        self.st_scratch = b;
     }
 
     // Whether `pf` refutes what `b` states; then its literals are a lemma.
     pub(package) fn lemma(self: &mut Self, tm: &Terms<B>, b: Built<B>, pf: &Proof<B>) bool {
-        if !self.check(tm, &b.st, pf) {
-            return false;
+        let ok = self.check(tm, &b.st, pf);
+        if ok {
+            self.core_into_have(&b);
+            self.accept_have();
         }
-        let core = self.core(&b);
-        self.accept(&core);
-        return true;
+        self.st_scratch = b;
+        return ok;
     }
 
     // The skeleton of `hyps` and the negation of `goal`, and the negation of each lemma, as clauses
@@ -936,7 +1167,6 @@ extend<const B: usize> Kernel<B> {
             self.sk_lems = self.call0;
             self.sk_used = 0;
         }
-        let mut c = Vector::<u64>::new();
         let n = self.lend.len() as u32 - self.sk_lems;
         for j in 0..n + self.lused.len() as u32 - self.sk_used {
             let id = if j < n {
@@ -944,11 +1174,11 @@ extend<const B: usize> Kernel<B> {
             } else {
                 self.lused[(self.sk_used + j - n) as usize] as usize
             };
-            c.clear_copy();
+            self.seal_c.clear_copy();
             for q in self.lemma_start(id)..self.lend[id] as usize {
-                c.push(self.lems[q]);
+                self.seal_c.push(self.lems[q]);
             }
-            if !self.sk.negation(tm, &c) {
+            if !self.sk.negation(tm, &self.seal_c) {
                 self.sk_on = false;
                 return false;
             }
@@ -997,8 +1227,9 @@ extend<const B: usize> Kernel<B> {
         if !self.lr.check(&self.bl.cnf, proof) {
             return false;
         }
-        let ls = self.blits.clone();
-        self.accept(&ls);
+        self.have.clear_copy();
+        self.have.extend_copy(&self.blits);
+        self.accept_have();
         return true;
     }
 

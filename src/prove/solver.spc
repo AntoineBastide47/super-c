@@ -392,6 +392,67 @@ extend<const B: usize> Lp<B> {
         return Lp::<B> { ix: DenseU32::new() };
     }
 
+    fn shrink(self: &mut Self) {
+        self.na = 0;
+        self.nv = 0;
+        self.nr = 0;
+        self.col_stride = 0;
+        self.ix.clear_keeping(65536);
+        if self.rows.len() > 512 {
+            self.rows = Vector::<Vector<Cell<B>>>::new();
+        } else {
+            for r in 0..self.rows.len() {
+                if self.rows.at(r).capacity() > 512 {
+                    *self.rows.index_mut(r) = Vector::<Cell<B>>::new();
+                } else {
+                    self.rows.index_mut(r).clear_copy();
+                }
+            }
+        }
+        if self.atom.capacity() > 8192 {
+            self.atom = Vector::<u32>::new();
+        }
+        if self.lo.capacity() > 2048 {
+            self.lo = Vector::<Num<B>>::new();
+        }
+        if self.hi.capacity() > 2048 {
+            self.hi = Vector::<Num<B>>::new();
+        }
+        if self.has_lo.capacity() > 8192 {
+            self.has_lo = Vector::<bool>::new();
+        }
+        if self.has_hi.capacity() > 8192 {
+            self.has_hi = Vector::<bool>::new();
+        }
+        if self.lo_r.capacity() > 8192 {
+            self.lo_r = Vector::<RowRef>::new();
+        }
+        if self.hi_r.capacity() > 8192 {
+            self.hi_r = Vector::<RowRef>::new();
+        }
+        if self.val.capacity() > 2048 {
+            self.val = Vector::<Q<B>>::new();
+        }
+        if self.row_of.capacity() > 8192 {
+            self.row_of = Vector::<u32>::new();
+        }
+        if self.var_of.capacity() > 8192 {
+            self.var_of = Vector::<u32>::new();
+        }
+        if self.scratch.capacity() > 2048 {
+            self.scratch = Vector::<Cell<B>>::new();
+        }
+        if self.acc.capacity() > 2048 {
+            self.acc = Vector::<Q<B>>::new();
+        }
+        if self.col_bits.capacity() > 16384 {
+            self.col_bits = Vector::<u64>::new();
+        }
+        if self.expl.capacity() > 2048 {
+            self.expl = Vector::<QMult<B>>::new();
+        }
+    }
+
     // Set up the rows `rows` (terms in `pool`), each atom as near 0 as its bounds allow, or with
     // `from_warm` at its value in `warm` within them (an earlier integer model: the rows it held hold
     // again, and only the others take pivots). False when the tableau is over its bound.
@@ -949,7 +1010,7 @@ extend KeyFind {
     }
 
     fn reset(self: &mut Self, dense_n: usize) {
-        self.ix.clear_keeping(1024);
+        self.ix.clear();
         self.up.clear_copy();
         self.up.reserve(dense_n);
         for i in 0..dense_n {
@@ -1079,16 +1140,16 @@ pub(package) struct Solver<const B: usize> {
     kn: Kernel<B>,
     sat: Sat,
     // Generation-stamped term visit table for `leaves_of`, `unknowns`, `names_exact`.
-    bv_stamp: Vector<u32>,
-    bv_now: u32,
+    bv_stamp: Vector<u16>,
+    bv_now: u16,
     // Reusable scratch for `ring_refute`.
     ring_lstart: Vector<u32>,
     ring_lpool: Vector<u32>,
     ring_taken: Vector<bool>,
     ring_add: Vector<u32>,
     ring_sub: Vector<u64>,
-    ring_stamp: Vector<u32>,
-    ring_now: u32,
+    ring_stamp: Vector<u16>,
+    ring_now: u16,
     uf: DenseU32, // the sets of unknowns of `cone`, each one's parent
     ufirst: Vector<u32>,
     // The closure: its terms, each one's class (`rep`) and the next member of that class (a cycle),
@@ -1119,14 +1180,14 @@ pub(package) struct Solver<const B: usize> {
     eq_seen: HashU64U32,
     opp_seen: HashU64U32,
     cc_tmp: Vector<u32>,
-    seen: Vector<u32>, // the explanation search: each term's edge to its parent, stamped by `now`
+    seen: Vector<u16>, // the explanation search: each term's edge to its parent, stamped by `now`
     sedge: Vector<u32>,
-    now: u32,
+    now: u16,
     queue: Vector<u32>,
     members: Vector<u32>,
     // Generation-stamped term set of atoms of the branch's rows (`refute` / `eq_rows`).
-    ratom_stamp: Vector<u32>,
-    ratom_now: u32,
+    ratom_stamp: Vector<u16>,
+    ratom_now: u16,
     // The elimination: its equalities, and the cuts it made for the current rows (`cut_for`: the
     // equality facts they read, NONE when none were made), as simplex rows.
     erows: Vector<ERow<B>>,
@@ -1135,21 +1196,22 @@ pub(package) struct Solver<const B: usize> {
     crows: Vector<LRow<B>>,
     cpool: Vector<LinTerm<B>>,
     // Reusable scratch for `model_lits`/`model_val`/`model_level`, `refuted`, `cc_build`, `suggest`.
-    m_now: u32,
-    mv_stamp: Vector<u32>,
+    m_now: u16,
+    mv_stamp: Vector<u16>,
     mv_val: Vector<u8>,
-    ml_stamp: Vector<u32>,
+    ml_stamp: Vector<u16>,
     ml_val: Vector<u32>,
     ml_todo: Vector<u64>,
     ml_split_g: Vector<u64>,
     ml_split_h: Vector<u64>,
-    lit_now: u32,
+    lit_now: u16,
     lit_indexed: usize,
-    lit_stamp: Vector<u32>,
+    lit_stamp: Vector<u16>,
     lit_bits: Vector<u8>,
-    eqc_stamp: Vector<u32>,
-    eqc_lit: Vector<u64>,
-    eqc_lit2: Vector<u64>,
+    eqc_map: HashU64U32, // non-const term `v` -> index into `eqc_pair` (`t1 | (t2 << 32)`)
+    eqc_pair: Vector<u64>,
+    eqm_head: HashU64U32, // reusable hash chain for `eq_row_mask`
+    eqm_prev: Vector<u32>,
     cc_lend: Vector<u32>,
     cc_fillp: Vector<u32>,
     kuf: KeyFind,
@@ -1161,8 +1223,8 @@ pub(package) struct Solver<const B: usize> {
     s_used: Vector<bool>,
     s_named: Vector<bool>,
     kl_first: Vector<u32>,
-    op_seen_stamp: Vector<u32>,
-    op_seen_now: u32,
+    op_seen_stamp: Vector<u16>,
+    op_seen_now: u16,
     // Whether the simplex's values are an integer model of the rows of `refute`'s round (its search, or a
     // test of `implied` that failed, ended at one).
     wit: bool,
@@ -1197,6 +1259,26 @@ pub(package) struct Solver<const B: usize> {
     sim_active: bool,
     sim_model: Vector<bool>,
     sim_val: Vector<u64x2>,
+    // Reusable scratch for `implies`, `minimize`, `lemma_found`, `bits_refute`, `refute`, `explain`.
+    s_imp_lits: Vector<u64>,
+    s_imp_cuts: Vector<u32>,
+    s_imp_part: Vector<u64>,
+    s_min_cur: Vector<u64>,
+    s_min_at: HashU64U32,
+    s_min_ch: Vector<u64>,
+    s_min_first: Vector<u64>,
+    s_min_trial: Vector<u64>,
+    s_min_model: Vector<u32>,
+    s_min_mval: Vector<Num<B>>,
+    s_bits_sub: Vector<u64>,
+    s_bits_in: Vector<bool>,
+    s_bits_rest: Vector<u64>,
+    s_ref_iseq: Vector<bool>,
+    s_ref_cands: Vector<u64>,
+    s_ref_sure: Vector<bool>,
+    s_exp_path: Vector<u32>,
+    s_exp_args: Vector<u32>,
+    s_two: Vector<u64>,
 }
 
 extend<const B: usize> Solver<B> {
@@ -1223,10 +1305,13 @@ extend<const B: usize> Solver<B> {
             opp_seen: HashU64U32::new(),
             ag_byv: HashU64U32::new(),
             ag_sig: HashU64U32::new(),
+            eqc_map: HashU64U32::new(),
+            eqm_head: HashU64U32::new(),
             cut_for: NONE,
             kuf: KeyFind::new(),
             br_ix: DenseU32::new(),
             sel_views: DenseU32::new(),
+            s_min_at: HashU64U32::new(),
         };
     }
 
@@ -1481,28 +1566,30 @@ extend<const B: usize> Solver<B> {
             return false;
         }
         self.kn.begin();
-        let mut lits = Vector::<u64>::new();
-        let mut cuts = Vector::<u32>::new();
-        let mut part = Vector::<u64>::new();
+        let mut lits = replace(&mut self.s_imp_lits, Vector::<u64>::new());
+        let mut cuts = replace(&mut self.s_imp_cuts, Vector::<u32>::new());
+        let mut part = replace(&mut self.s_imp_part, Vector::<u64>::new());
+        let mut out = false;
         for _r in 0..SPLITS_MAX + 1 {
             if !self.kn.seal(tm, hyps, goal) {
-                return false;
+                break;
             }
             let r = self.sat.solve_in(self.kn.skeleton(), self.sat_budget(SAT_STEPS), false);
             if !self.spend(self.sat.steps / SAT_STEP_COST) {
-                return false;
+                break;
             }
             if r == SAT_REFUTED {
-                return self.kn.covered(&self.sat.proof);
+                out = self.kn.covered(&self.sat.proof);
+                break;
             }
             if r != SAT_MODEL {
-                return false;
+                break;
             }
             let mut root = NONE_LIT;
-            lits.clear();
+            lits.clear_copy();
             cuts.clear_copy();
             if !self.model_lits(tm, hyps, goal, &mut lits, &mut cuts, &mut root) {
-                return false;
+                break;
             }
             // The literals before a choice (`model_lits`), at the first, second, fourth.. choice: fewer
             // literals give the theories fewer rows, and a lemma of fewer choices excludes more models.
@@ -1518,7 +1605,7 @@ extend<const B: usize> Solver<B> {
                     continue;
                 }
                 prev = n;
-                part.clear();
+                part.clear_copy();
                 for i in 0..n {
                     part.push(lits[i]);
                 }
@@ -1532,12 +1619,15 @@ extend<const B: usize> Solver<B> {
             if !done {
                 let s0 = self.steps;
                 if !self.lemma_with(tm, &lits, root, bits, true) {
-                    return false;
+                    break;
                 }
                 self.minimize(tm, &lits, &cuts, root, bits, true, n0, self.steps - s0);
             }
         }
-        return false;
+        self.s_imp_lits = lits;
+        self.s_imp_cuts = cuts;
+        self.s_imp_part = part;
+        return out;
     }
 
     // Drop the choices (`model_lits`: the literals of `lits` past the first cut, `cuts[0]`) of the last
@@ -1561,29 +1651,40 @@ extend<const B: usize> Solver<B> {
         if cuts.len() == 0 || self.kn.lemma_count() == n0 {
             return;
         }
-        let mut cur = Vector::<u64>::new();
+        let mut cur = replace(&mut self.s_min_cur, Vector::<u64>::new());
         self.kn.last_lemma(&mut cur);
         // The choices of the lemma by their place in `lits`, the latest first.
-        let mut at = Map::<u64, u32>::new();
+        self.s_min_at.clear();
         for j in cuts[0] as usize..lits.len() {
-            if !at.contains_key(&lits[j]) {
-                at.insert(lits[j], j as u32);
+            let lj = lits[j];
+            if !self.s_min_at.contains_key(&lj) {
+                self.s_min_at.insert(lj, j as u32);
             }
         }
-        let mut ch = Vector::<u64>::new();
+        let mut ch = replace(&mut self.s_min_ch, Vector::<u64>::new());
+        ch.clear_copy();
         for j in 0..cur.len() {
-            if let Some(p) = at.get(&cur[j]) {
+            if let Some(p) = self.s_min_at.get(&cur[j]) {
                 ch.push((*p) as u64 << 32 | j as u64);
             }
         }
         if ch.len() == 0 {
+            self.s_min_cur = cur;
+            self.s_min_ch = ch;
             return;
         }
-        let first = cur.clone();
+        let mut first = replace(&mut self.s_min_first, Vector::<u64>::new());
+        first.clear_copy();
+        first.extend_copy(&cur);
         ch.sort();
         // The model of the last failed check stays the search's (`model`, the instantiation's).
-        let (m0, v0) = (self.model.clone(), self.mval.clone());
-        let mut trial = Vector::<u64>::with_capacity(cur.len());
+        let mut m0 = replace(&mut self.s_min_model, Vector::<u32>::new());
+        let mut v0 = replace(&mut self.s_min_mval, Vector::<Num<B>>::new());
+        m0.clear_copy();
+        m0.extend_copy(&self.model);
+        v0.clear_copy();
+        v0.extend_copy(&self.mval);
+        let mut trial = replace(&mut self.s_min_trial, Vector::<u64>::new());
         let mut tries: u32 = 0;
         let mut k = ch.len();
         while k > 0 && tries < MIN_TRIES {
@@ -1592,7 +1693,7 @@ extend<const B: usize> Solver<B> {
             if !cur.contains(&lit) {
                 continue;
             }
-            trial.clear();
+            trial.clear_copy();
             for j in 0..cur.len() {
                 if cur[j] != lit {
                     trial.push(cur[j]);
@@ -1614,8 +1715,12 @@ extend<const B: usize> Solver<B> {
                 }
             }
         }
-        self.model = m0;
-        self.mval = v0;
+        self.s_min_model = replace(&mut self.model, m0);
+        self.s_min_mval = replace(&mut self.mval, v0);
+        self.s_min_cur = cur;
+        self.s_min_ch = ch;
+        self.s_min_first = first;
+        self.s_min_trial = trial;
     }
 
     // Whether the SAT model fixes the case of split formula `t` at decision level 0: the order of an
@@ -1744,9 +1849,10 @@ extend<const B: usize> Solver<B> {
         self.lit_now = self.lit_now.wrapping_add(1);
         if self.lit_now == 0 {
             self.lit_stamp.as_mut_slice().fill(0);
-            self.eqc_stamp.as_mut_slice().fill(0);
             self.lit_now = 1;
         }
+        self.eqc_map.clear();
+        self.eqc_pair.clear_copy();
         self.lit_indexed = 0;
         // Entries: term << 2 | 2 for the goal's | 1 for positive.
         self.ml_todo.clear_copy();
@@ -1853,9 +1959,6 @@ extend<const B: usize> Solver<B> {
         if self.lit_stamp.len() < nt {
             self.lit_stamp.resize_default(nt);
             self.lit_bits.resize_default(nt);
-            self.eqc_stamp.resize_default(nt);
-            self.eqc_lit.resize_default(nt);
-            self.eqc_lit2.resize_default(nt);
         }
         let now = self.lit_now;
         for j in self.lit_indexed..lits.len() {
@@ -1873,18 +1976,25 @@ extend<const B: usize> Solver<B> {
                 if (y.op == T_EQ || y.op == T_NE) && y.op == T_EQ == ((l & 1) == 1) {
                     let (k2, v2) = pick(tm.ref_at(y.b).op == T_INT, (y.b, y.a), (y.a, y.b));
                     if tm.ref_at(k2).op == T_INT && tm.ref_at(v2).op != T_INT {
-                        let vi = v2 as usize;
-                        if self.eqc_stamp[vi] != now {
-                            self.eqc_stamp.set(vi, now);
-                            self.eqc_lit.set(vi, l);
-                            self.eqc_lit2.set(vi, NONE_LIT);
-                        } else if self.eqc_lit2[vi] == NONE_LIT {
-                            let l1 = self.eqc_lit[vi];
-                            let y1 = tm.ref_at((l1 >> 3) as u32);
-                            let k1 = pick(tm.ref_at(y1.b).op == T_INT, y1.b, y1.a);
-                            if tm.ref_at(k1).k_ix != tm.ref_at(k2).k_ix && tm.num_at(k1) != tm.num_at(k2) {
-                                self.eqc_lit2.set(vi, l);
-                            }
+                        let vk = v2 as u64;
+                        switch self.eqc_map.get(&vk) {
+                            None => {
+                                let idx = self.eqc_pair.len() as u32;
+                                self.eqc_pair.push(ti as u64 | NONE as u64 << 32);
+                                self.eqc_map.insert(vk, idx);
+                            },
+                            Some(idxp) => {
+                                let idx = (*idxp) as usize;
+                                let pair = self.eqc_pair[idx];
+                                if (pair >> 32) as u32 == NONE {
+                                    let t1 = (pair & 0xFFFFFFFFu64) as u32;
+                                    let y1 = tm.ref_at(t1);
+                                    let k1 = pick(tm.ref_at(y1.b).op == T_INT, y1.b, y1.a);
+                                    if tm.ref_at(k1).k_ix != tm.ref_at(k2).k_ix && tm.num_at(k1) != tm.num_at(k2) {
+                                        self.eqc_pair.set(idx, t1 as u64 | ti as u64 << 32);
+                                    }
+                                }
+                            },
                         }
                     }
                 }
@@ -1902,49 +2012,239 @@ extend<const B: usize> Solver<B> {
     /// Drop the lemmas: the terms they name are gone.
     pub(package) fn forget(self: &mut Self) {
         self.cc_valid = false;
-        self.fails.clear_keeping(4096);
-        self.fatom.clear_copy();
-        self.fval.clear_copy();
-        self.fstart.truncate_copy(1);
-        self.warm.clear();
-        self.kn.forget();
-        if self.mv_stamp.len() > 8192 {
-            self.mv_stamp = Vector::<u32>::new();
+        self.fails.clear_keeping(16384);
+        if self.fatom.capacity() > 65536 {
+            self.fatom = Vector::<u32>::new();
+        } else {
+            self.fatom.clear_copy();
+        }
+        if self.fval.capacity() > 65536 {
+            self.fval = Vector::<Num<B>>::new();
+        } else {
+            self.fval.clear_copy();
+        }
+        if self.fstart.capacity() > 16384 {
+            self.fstart = Vector::<u32>::new();
+            self.fstart.push(0);
+        } else {
+            self.fstart.truncate_copy(1);
+        }
+        if self.warm.len() > 256 {
+            self.warm = Map::<u32, Num<B>>::new();
+        } else {
+            self.warm.clear();
+        }
+        self.kn.shrink();
+        self.sat.shrink(B <= 256);
+        self.lp.shrink();
+        self.pf.shrink();
+        if self.model.capacity() > 8192 {
+            self.model = Vector::<u32>::new();
+        } else {
+            self.model.clear_copy();
+        }
+        if self.mval.capacity() > 4096 {
+            self.mval = Vector::<Num<B>>::new();
+        } else {
+            self.mval.clear_copy();
+        }
+        if self.lin.capacity() > 2048 {
+            self.lin = Vector::<LinTerm<B>>::new();
+        }
+        if self.stack.capacity() > 2048 {
+            self.stack = Vector::<LinTerm<B>>::new();
+        }
+        if self.lrows.capacity() > 4096 {
+            self.lrows = Vector::<LRow<B>>::new();
+        }
+        if self.lpool.capacity() > 8192 {
+            self.lpool = Vector::<LinTerm<B>>::new();
+        }
+        if self.erows.capacity() > 4096 {
+            self.erows = Vector::<ERow<B>>::new();
+        }
+        if self.epool.capacity() > 8192 {
+            self.epool = Vector::<LinTerm<B>>::new();
+        }
+        if self.crows.capacity() > 4096 {
+            self.crows = Vector::<LRow<B>>::new();
+        }
+        if self.cpool.capacity() > 8192 {
+            self.cpool = Vector::<LinTerm<B>>::new();
+        }
+        if self.frames.capacity() > 1024 {
+            self.frames = Vector::<Frame<B>>::new();
+        }
+        if self.fixes.capacity() > 1024 {
+            self.fixes = Vector::<Fix<B>>::new();
+        }
+        if self.gden.capacity() > 2048 {
+            self.gden = Vector::<Num<B>>::new();
+        }
+        if self.mv_stamp.len() > 65536 {
+            self.mv_stamp = Vector::<u16>::new();
             self.mv_val = Vector::<u8>::new();
-            self.ml_stamp = Vector::<u32>::new();
+            self.ml_stamp = Vector::<u16>::new();
             self.ml_val = Vector::<u32>::new();
             self.m_now = 0;
         }
-        if self.lit_stamp.len() > 8192 {
-            self.lit_stamp = Vector::<u32>::new();
+        if self.lit_stamp.len() > 65536 {
+            self.lit_stamp = Vector::<u16>::new();
             self.lit_bits = Vector::<u8>::new();
-            self.eqc_stamp = Vector::<u32>::new();
-            self.eqc_lit = Vector::<u64>::new();
-            self.eqc_lit2 = Vector::<u64>::new();
             self.lit_now = 0;
         }
-        if self.bv_stamp.len() > 8192 {
-            self.bv_stamp = Vector::<u32>::new();
+        self.eqc_map.clear_keeping(4096);
+        if self.eqc_pair.capacity() > 4096 {
+            self.eqc_pair = Vector::<u64>::new();
+        } else {
+            self.eqc_pair.clear_copy();
+        }
+        self.eqm_head.clear_keeping(4096);
+        if self.eqm_prev.capacity() > 4096 {
+            self.eqm_prev = Vector::<u32>::new();
+        } else {
+            self.eqm_prev.clear_copy();
+        }
+        if self.bv_stamp.len() > 32768 {
+            self.bv_stamp = Vector::<u16>::new();
             self.bv_now = 0;
         }
-        if self.ring_stamp.len() > 8192 {
-            self.ring_stamp = Vector::<u32>::new();
+        if self.ring_stamp.len() > 32768 {
+            self.ring_stamp = Vector::<u16>::new();
             self.ring_now = 0;
         }
-        if self.ratom_stamp.len() > 8192 {
-            self.ratom_stamp = Vector::<u32>::new();
+        if self.ratom_stamp.len() > 32768 {
+            self.ratom_stamp = Vector::<u16>::new();
             self.ratom_now = 0;
         }
-        self.eqk.clear_keeping(1024);
-        self.tested.clear_keeping(1024);
-        self.stated_eqs.clear_keeping(1024);
-        self.eq_seen.clear_keeping(1024);
-        self.opp_seen.clear_keeping(1024);
-        if self.lp.col_bits.capacity() > 4096 {
-            self.lp.col_bits = Vector::<u64>::new();
+        if self.op_seen_stamp.len() > 32768 {
+            self.op_seen_stamp = Vector::<u16>::new();
+            self.op_seen_now = 0;
         }
-        if self.lp.acc.capacity() > 1024 {
-            self.lp.acc = Vector::<Q<B>>::new();
+        if self.seen.len() > 32768 {
+            self.seen = Vector::<u16>::new();
+            self.sedge = Vector::<u32>::new();
+            self.now = 0;
+        }
+        if self.cc_roots.capacity() > 16384 {
+            self.cc_roots = Vector::<u32>::new();
+        }
+        if self.cc_term.capacity() > 16384 {
+            self.cc_term = Vector::<u32>::new();
+            self.rep = Vector::<u32>::new();
+            self.next = Vector::<u32>::new();
+            self.size = Vector::<u32>::new();
+            self.ostart = Vector::<u32>::new();
+            self.olist = Vector::<u32>::new();
+            self.ustart = Vector::<u32>::new();
+            self.ulist = Vector::<u32>::new();
+            self.ehead = Vector::<u32>::new();
+            self.cc_lend = Vector::<u32>::new();
+            self.cc_fillp = Vector::<u32>::new();
+        }
+        if self.edges.capacity() > 16384 {
+            self.edges = Vector::<Edge>::new();
+            self.enext = Vector::<u32>::new();
+        }
+        if self.pend.capacity() > 16384 {
+            self.pend = Vector::<Edge>::new();
+        }
+        self.uf.clear_keeping(32768);
+        self.cc_ix.clear_keeping(32768);
+        self.sig.clear_keeping(8192);
+        self.memo.clear_keeping(8192);
+        self.eqk.clear_keeping(8192);
+        self.tested.clear_keeping(8192);
+        self.stated_eqs.clear_keeping(8192);
+        self.eq_seen.clear_keeping(8192);
+        self.opp_seen.clear_keeping(8192);
+        self.ag_byv.clear_keeping(8192);
+        self.ag_sig.clear_keeping(8192);
+        self.br_ix.clear_keeping(32768);
+        self.sel_views.clear_keeping(32768);
+        self.kuf.ix.clear_keeping(8192);
+        self.s_min_at.clear_keeping(8192);
+        if self.ag_val.capacity() > 4096 {
+            self.ag_val = Vector::<Num<B>>::new();
+            self.ag_has = Vector::<bool>::new();
+            self.ag_held = Vector::<bool>::new();
+            self.ag_size = Vector::<u32>::new();
+            self.ag_next = Vector::<u32>::new();
+            self.ag_pos = Vector::<u32>::new();
+            self.ag_neg = Vector::<u32>::new();
+            self.jroot = Vector::<u32>::new();
+        }
+        if self.br_lo.capacity() > 4096 {
+            self.br_atoms = Vector::<u32>::new();
+            self.br_ea = Vector::<u32>::new();
+            self.br_eb = Vector::<u32>::new();
+            self.br_ek = Vector::<Num<B>>::new();
+            self.br_er = Vector::<RowRef>::new();
+            self.br_has_lo = Vector::<bool>::new();
+            self.br_has_hi = Vector::<bool>::new();
+            self.br_lo = Vector::<Num<B>>::new();
+            self.br_hi = Vector::<Num<B>>::new();
+            self.br_lo_id = Vector::<u32>::new();
+            self.br_hi_id = Vector::<u32>::new();
+            self.br_lo_d = Vector::<u8>::new();
+            self.br_hi_d = Vector::<u8>::new();
+            self.br_log_prev = Vector::<u32>::new();
+            self.br_log_r = Vector::<RowRef>::new();
+        }
+        if self.sim_val.capacity() > 8192 {
+            self.sim_val = Vector::<u64x2>::new();
+            self.sim_model = Vector::<bool>::new();
+        }
+        if self.s_imp_lits.capacity() > 8192 {
+            self.s_imp_lits = Vector::<u64>::new();
+        }
+        if self.s_imp_cuts.capacity() > 8192 {
+            self.s_imp_cuts = Vector::<u32>::new();
+        }
+        if self.s_imp_part.capacity() > 8192 {
+            self.s_imp_part = Vector::<u64>::new();
+        }
+        if self.s_min_cur.capacity() > 8192 {
+            self.s_min_cur = Vector::<u64>::new();
+        }
+        if self.s_min_ch.capacity() > 8192 {
+            self.s_min_ch = Vector::<u64>::new();
+        }
+        if self.s_min_first.capacity() > 8192 {
+            self.s_min_first = Vector::<u64>::new();
+        }
+        if self.s_min_trial.capacity() > 8192 {
+            self.s_min_trial = Vector::<u64>::new();
+        }
+        if self.s_min_model.capacity() > 8192 {
+            self.s_min_model = Vector::<u32>::new();
+        }
+        if self.s_min_mval.capacity() > 4096 {
+            self.s_min_mval = Vector::<Num<B>>::new();
+        }
+        if self.s_bits_sub.capacity() > 8192 {
+            self.s_bits_sub = Vector::<u64>::new();
+        }
+        if self.s_bits_in.capacity() > 8192 {
+            self.s_bits_in = Vector::<bool>::new();
+        }
+        if self.s_bits_rest.capacity() > 8192 {
+            self.s_bits_rest = Vector::<u64>::new();
+        }
+        if self.s_ref_iseq.capacity() > 8192 {
+            self.s_ref_iseq = Vector::<bool>::new();
+        }
+        if self.s_ref_cands.capacity() > 8192 {
+            self.s_ref_cands = Vector::<u64>::new();
+        }
+        if self.s_ref_sure.capacity() > 8192 {
+            self.s_ref_sure = Vector::<bool>::new();
+        }
+        if self.s_exp_path.capacity() > 8192 {
+            self.s_exp_path = Vector::<u32>::new();
+        }
+        if self.s_exp_args.capacity() > 8192 {
+            self.s_exp_args = Vector::<u32>::new();
         }
     }
 
@@ -1998,8 +2298,12 @@ extend<const B: usize> Solver<B> {
         self.cc_big = false;
         self.lp.big = false;
         if let Some(built) = self.kn.state(tm, lits) {
-            if self.refute(tm, built.get(), guess) && self.kn.lemma(tm, built, &self.pf) {
-                return true;
+            if self.refute(tm, built.get(), guess) {
+                if self.kn.lemma(tm, built, &self.pf) {
+                    return true;
+                }
+            } else {
+                self.kn.recycle(built);
             }
         }
         // Past the closure's or the tableau's bound the theories decide nothing: at the last check of a
@@ -2011,9 +2315,12 @@ extend<const B: usize> Solver<B> {
         // No bits hold an exact integer at first (`Blaster::run`): such a literal stays out, and the others
         // refute alone; with the goal's own literal out, no SAT search. Then, where that left out a literal
         // whose exact integers the bits bound (`names_exact`), once more with those literals in.
+        let mut sub = replace(&mut self.s_bits_sub, Vector::<u64>::new());
+        let mut in_sub = replace(&mut self.s_bits_in, Vector::<bool>::new());
+        let mut res = false;
         for pass in 0..2u32 {
-            let mut sub = Vector::<u64>::new();
-            let mut in_sub = Vector::<bool>::new();
+            sub.clear_copy();
+            in_sub.clear_copy();
             let mut bounded = false;
             if bits && Solver::<B>::has_bits(tm, lits) {
                 self.cone(tm, lits, root, &mut in_sub);
@@ -2026,7 +2333,7 @@ extend<const B: usize> Solver<B> {
                         bounded = bounded || pass == 0 && !self.names_exact(tm, t, false);
                         in_sub.set(j, false);
                         if lits[j] == root {
-                            sub.clear();
+                            sub.clear_copy();
                             break;
                         }
                     } else {
@@ -2035,13 +2342,16 @@ extend<const B: usize> Solver<B> {
                 }
             }
             if self.bits_refute(tm, lits, &sub, &in_sub, guess, pass == 0) {
-                return true;
+                res = true;
+                break;
             }
             if !bounded {
                 break;
             }
         }
-        return false;
+        self.s_bits_sub = sub;
+        self.s_bits_in = in_sub;
+        return res;
     }
 
     // The SAT search of `lemma_found` over literals `sub` (from `lits`), with exact integers left out
@@ -2085,21 +2395,25 @@ extend<const B: usize> Solver<B> {
             }
             // The others can still contradict each other: the skeleton takes a side of a hypothesis's
             // disjunction (a comparison of a NaN) that the theories refute apart from the goal.
-            let mut rest = Vector::<u64>::new();
+            let mut rest = replace(&mut self.s_bits_rest, Vector::<u64>::new());
+            rest.clear_copy();
             for j in 0..lits.len() {
                 if !in_sub[j] && !self.names_exact(tm, (lits[j] >> 3) as u32, strict) {
                     rest.push(lits[j]);
                 }
             }
+            let mut ok2 = false;
             if Solver::<B>::has_bits(tm, &rest) && self.kn.blast(tm, &rest) {
                 if !self.kn.bits().simulate(&mut self.sim_val, &mut self.sim_model) {
                     let r2 = self.sat.solve(&self.kn.bits().cnf, self.sat_budget(cap));
                     let _ = self.spend(self.sat.steps / SAT_STEP_COST);
                     if r2 == SAT_REFUTED {
-                        return self.kn.blast_lemma(&self.sat.proof);
+                        ok2 = self.kn.blast_lemma(&self.sat.proof);
                     }
                 }
             }
+            self.s_bits_rest = rest;
+            return ok2;
         }
         return false;
     }
@@ -2142,25 +2456,30 @@ extend<const B: usize> Solver<B> {
             return self.has_lit(tlit(t, SEL_ATOM, !pos));
         }
         // `v == k` is false where the literals state `v == k2` for another constant `k2`.
-        if (op == T_EQ || op == T_NE) && op == T_EQ == pos && tm.is_int(xa) {
+        if self.eqc_pair.len() != 0 && (op == T_EQ || op == T_NE) && op == T_EQ == pos && tm.is_int(xa) {
             let (k, v) = pick(tm.ref_at(xb).op == T_INT, (xb, xa), (xa, xb));
             if tm.ref_at(k).op == T_INT && tm.ref_at(v).op != T_INT {
-                let vi = v as usize;
-                if vi < self.eqc_stamp.len() && self.eqc_stamp[vi] == self.lit_now {
-                    let l1 = self.eqc_lit[vi];
-                    let y1 = tm.ref_at((l1 >> 3) as u32);
+                let vk = v as u64;
+                if let Some(idxp) = self.eqc_map.get(&vk) {
+                    let pair = self.eqc_pair[(*idxp) as usize];
+                    let t1 = (pair & 0xFFFFFFFFu64) as u32;
+                    let y1 = tm.ref_at(t1);
                     let k1 = pick(tm.ref_at(y1.b).op == T_INT, y1.b, y1.a);
-                    let conflict_lit = if tm.ref_at(k1).k_ix != tm.ref_at(k).k_ix && tm.num_at(k1) != tm.num_at(k) {
-                        l1
+                    let conflict_t = if tm.ref_at(k1).k_ix != tm.ref_at(k).k_ix && tm.num_at(k1) != tm.num_at(k) {
+                        t1
                     } else {
-                        self.eqc_lit2[vi]
+                        (pair >> 32) as u32
                     };
-                    if conflict_lit != NONE_LIT {
+                    if conflict_t != NONE {
+                        let conflict_lit = tlit(conflict_t, SEL_ATOM, tm.ref_at(conflict_t).op == T_EQ);
                         // A lemma the kernel accepts, for the skeleton (`covered`).
-                        let mut two = Vector::<u64>::with_capacity(2);
+                        let mut two = replace(&mut self.s_two, Vector::<u64>::new());
+                        two.clear_copy();
                         two.push(conflict_lit);
                         two.push(tlit(t, SEL_ATOM, pos));
-                        return self.lemma_with(tm, &two, NONE_LIT, false, false);
+                        let ok = self.lemma_with(tm, &two, NONE_LIT, false, false);
+                        self.s_two = two;
+                        return ok;
                     }
                 }
             }
@@ -2217,7 +2536,7 @@ extend<const B: usize> Solver<B> {
 
     // Advance the term-visit stamp (`bv_stamp`), ensuring `nt` slots exist.
     @inline
-    fn bv_reset(self: &mut Self, nt: usize) u32 {
+    fn bv_reset(self: &mut Self, nt: usize) u16 {
         if unlikely(self.bv_stamp.len() < nt) {
             let nl = nt.max(self.bv_stamp.len() * 2);
             self.bv_stamp.resize_default(nl);
@@ -2321,7 +2640,11 @@ extend<const B: usize> Solver<B> {
                 self.limit = lim.min(self.steps.saturating_add(RING_STEPS));
                 let mut ok = false;
                 if let Some(built) = self.kn.state(tm, &sub) {
-                    ok = self.refute(tm, built.get(), guess) && self.kn.lemma(tm, built, &self.pf);
+                    if self.refute(tm, built.get(), guess) {
+                        ok = self.kn.lemma(tm, built, &self.pf);
+                    } else {
+                        self.kn.recycle(built);
+                    }
                 }
                 self.limit = lim;
                 if ok {
@@ -2544,7 +2867,8 @@ extend<const B: usize> Solver<B> {
         self.model.clear_copy();
         self.mval.clear_copy();
         let bl = self.kn.bits();
-        let mut v = Vector::<u32>::new();
+        let mut v = replace(&mut self.s_exp_args, Vector::<u32>::new());
+        v.clear_copy();
         for j in 0..bl.leaves.len() {
             let t = bl.leaves[j];
             bl.leaf_bits(t, &mut v);
@@ -2559,6 +2883,7 @@ extend<const B: usize> Solver<B> {
             self.model.push(t);
             self.mval.push(x);
         }
+        self.s_exp_args = v;
     }
 
     // Whether literal `l` holds in the SAT model.
@@ -2698,11 +3023,15 @@ extend<const B: usize> Solver<B> {
             }
         }
         let mut tests: u32 = 0;
-        let mut is_eq = Vector::<bool>::new();
+        let mut is_eq = replace(&mut self.s_ref_iseq, Vector::<bool>::new());
+        let mut cands = replace(&mut self.s_ref_cands, Vector::<u64>::new());
+        let mut sure = replace(&mut self.s_ref_sure, Vector::<bool>::new());
+        is_eq.clear_copy();
         let mut has_is_eq = false;
+        let mut res = false;
         for _round in 0..ROUNDS_MAX {
             if self.cc_on && !self.eq_rows(tm) {
-                return false;
+                break;
             }
             self.rows_of(tm, st, NONE, NONE);
             let upto = self.pf.facts.len() as u32;
@@ -2724,32 +3053,34 @@ extend<const B: usize> Solver<B> {
                 // Operands with one linear form (`a + (b - 1)` and `(a + b) - 1`) need no simplex model:
                 // merge them before giving up so congruence closure can still refute the branch.
                 if self.same_form_refute(tm, st) {
-                    return true;
+                    res = true;
+                    break;
                 }
                 self.gave_up = self.gave_up || Solver::<B>::stops_on_ovf(tm) && self.lp.ovf;
-                return false;
+                break;
             }
             if r == L_CONFLICT {
                 self.pf.trees.push(Tree { root: root, ha: NONE, hb: NONE, upto: upto });
                 self.pf.end = X_LA;
                 self.pf.p = (self.pf.trees.len() - 1) as u32;
-                return true;
+                res = true;
+                break;
             }
             self.keep_model();
             self.wit = true;
             // An integer model: try the equalities it suggests between the operands of applications.
             if !self.cc_on {
                 if !self.cc_build(tm, st) {
-                    return false;
+                    break;
                 }
                 self.opp_row_edges(tm, st);
             }
             // The congruences the build found merge too.
             let mut merged = self.pend.len() != 0;
-            let mut cands = Vector::<u64>::new();
-            let mut sure = Vector::<bool>::new();
+            cands.clear_copy();
+            sure.clear_copy();
             if !self.suggest(tm, st, true, &mut cands, &mut sure) {
-                return false;
+                break;
             }
             // The pairs of one linear form first, then those implied by equalities alone (tiny tableau),
             // and only when neither merges anything, the model's guesses against the full tableau.
@@ -2767,7 +3098,7 @@ extend<const B: usize> Solver<B> {
                         break;
                     }
                     if open && !has_is_eq && st.rows.len() + self.eqf.len() * 2 >= 8 {
-                        Solver::<B>::eq_row_mask(st, &mut is_eq);
+                        self.eq_row_mask(st, &mut is_eq);
                         has_is_eq = true;
                     }
                     if !open || !has_is_eq {
@@ -2850,20 +3181,25 @@ extend<const B: usize> Solver<B> {
                 }
             }
             if !merged {
-                return self.nla_attempt(tm, st);
+                res = self.nla_attempt(tm, st);
+                break;
             }
             switch self.cc_run(tm, st) {
                 Some(c) => {
                     if c {
-                        return true;
+                        res = true;
+                        break;
                     }
                 },
                 None => {
-                    return false;
+                    break;
                 },
             }
         }
-        return false;
+        self.s_ref_iseq = is_eq;
+        self.s_ref_cands = cands;
+        self.s_ref_sure = sure;
+        return res;
     }
 
     // Whether a row of `st` over atoms of one class, whose coefficients cancel and whose constant is
@@ -3055,25 +3391,30 @@ extend<const B: usize> Solver<B> {
     }
 
     // Marks each row of `st` that has an opposite partner (so the pair states a linear equality).
-    fn eq_row_mask(st: &Stated<B>, out: &mut Vector<bool>) {
+    fn eq_row_mask(self: &mut Self, st: &Stated<B>, out: &mut Vector<bool>) {
         let n = st.rows.len();
         out.clear();
         out.resize_default(n);
         let mut i: usize = 0;
+        let mut rem: usize = 0;
         while i + 1 < n {
             if Solver::<B>::row_eq_opp(st, i, i + 1) {
                 out.set(i, true);
                 out.set(i + 1, true);
                 i += 2;
             } else {
+                rem += (st.rows[i].len != 0) as usize;
                 i += 1;
             }
         }
-        let mut head = Map::<u64, u32>::new();
-        let mut prev = Vector::<u32>::with_capacity(n);
-        for r in 0..n {
-            prev.push(NONE);
+        if i < n && st.rows[i].len != 0 {
+            rem += 1;
         }
+        if rem < 2 {
+            return;
+        }
+        self.eqm_head.clear();
+        self.eqm_prev.assign_fill(n, NONE);
         for r in 0..n {
             if out[r] || st.rows[r].len == 0 {
                 continue;
@@ -3084,7 +3425,7 @@ extend<const B: usize> Solver<B> {
                 h = hmix(h, st.pool[(x.start + q) as usize].atom);
             }
             let mut hprev = NONE;
-            if let Some(p) = head.get(&h) {
+            if let Some(p) = self.eqm_head.get(&h) {
                 hprev = *p;
                 let mut cur = hprev;
                 for _s in 0..n {
@@ -3096,12 +3437,12 @@ extend<const B: usize> Solver<B> {
                         out.set(r, true);
                         break;
                     }
-                    cur = prev[cur as usize];
+                    cur = self.eqm_prev[cur as usize];
                 }
             }
             if !out[r] {
-                prev.set(r, hprev);
-                head.insert(h, r as u32);
+                self.eqm_prev.set(r, hprev);
+                self.eqm_head.insert(h, r as u32);
             }
         }
     }
@@ -4630,7 +4971,7 @@ extend<const B: usize> Solver<B> {
             }
         }
         // Every two integer classes of one value (bucket-chained to handle hash collisions safely).
-        self.ag_byv.clear_keeping(512);
+        self.ag_byv.clear();
         self.ag_next.assign_fill(n, NONE);
         for i in 0..n {
             if !ok {
@@ -4670,7 +5011,7 @@ extend<const B: usize> Solver<B> {
                 ok = false;
                 break;
             }
-            self.ag_sig.clear_keeping(512);
+            self.ag_sig.clear();
             self.ag_next.assign_fill(n, NONE);
             let mut joined = false;
             for i in 0..n {
@@ -5867,25 +6208,26 @@ extend<const B: usize> Solver<B> {
         if self.seen[v as usize] != self.now {
             return NONE;
         }
-        let mut path = Vector::<u32>::new(); // edge halves from `v` back to `u`
+        let path_start = self.s_exp_path.len();
         let mut x = v;
         for _s in 0..self.cc_term.len() + 1 {
             if x == u {
                 break;
             }
             let h = self.sedge[x as usize];
-            path.push(h);
+            self.s_exp_path.push(h);
             let ed = self.edges[(h / 2) as usize];
             x = pick((h & 1) == 0, ed.u, ed.v);
         }
         // Walk it from `u`: each edge's fact, chained by transitivity.
         let mut cur = NONE;
-        let mut j = path.len();
-        while j > 0 {
+        let mut j = self.s_exp_path.len();
+        while j > path_start {
             j -= 1;
-            let h = path[j];
+            let h = self.s_exp_path[j];
             let g = self.edge_fact(h / 2, depth);
             if g == NONE {
+                self.s_exp_path.truncate_copy(path_start);
                 return NONE;
             }
             if cur == NONE {
@@ -5898,9 +6240,11 @@ extend<const B: usize> Solver<B> {
                 Fact { a: self.cc_term[u as usize], b: self.cc_term[far as usize], p: cur, q: g, kind: F_TRANS },
             );
             if cur == NONE {
+                self.s_exp_path.truncate_copy(path_start);
                 return NONE;
             }
         }
+        self.s_exp_path.truncate_copy(path_start);
         self.memo.insert(key, cur);
         return cur;
     }
@@ -5945,22 +6289,26 @@ extend<const B: usize> Solver<B> {
         }
         let n = self.ostart[ed.u as usize + 1] - self.ostart[ed.u as usize];
         let swap = !self.paired(ed.u, ed.v, false);
-        let mut args = Vector::<u32>::with_capacity(n as usize);
+        let args_start = self.s_exp_args.len();
         for j in 0..n {
             let x = self.olist[(self.ostart[ed.u as usize] + j) as usize];
             let y = self.olist[(self.ostart[ed.v as usize] + pick(swap, n - 1 - j, j)) as usize];
             if x == y {
-                args.push(NONE);
+                self.s_exp_args.push(NONE);
                 continue;
             }
             let f = self.explain(x, y, depth + 1);
             if f == NONE {
+                self.s_exp_args.truncate_copy(args_start);
                 return NONE;
             }
-            args.push(f);
+            self.s_exp_args.push(f);
         }
         let p = self.pf.cargs.len() as u32;
-        self.pf.cargs.extend_copy(&args);
+        for j in args_start..args_start + n as usize {
+            self.pf.cargs.push(self.s_exp_args[j]);
+        }
+        self.s_exp_args.truncate_copy(args_start);
         return self.add_fact(Fact { a: a, b: b, p: p, q: n, kind: F_CONG });
     }
 

@@ -140,46 +140,54 @@ pub(package) struct Sat {
     bumped: Vector<u32>,
     p_bumped: *mut u32,
     bumped_len: usize,
+    bumped_cap: usize,
     inc: u64,
     // The decision order: the variables of activity above 0 in a max-heap (`DecVar.hpos`: a variable's
     // place, NONE outside), the others by index from `cursor` on; every unassigned variable is in one.
     heap: Vector<u32>,
     p_heap: *mut u32,
     heap_len: usize,
+    heap_cap: usize,
     cursor: u32,
     // Literal `l` is in the clause `load` reads when `lmark[l] == lstamp`.
-    lmark: Vector<u32>,
-    p_lmark: *mut u32,
-    lstamp: u32,
+    lmark: Vector<u16>,
+    p_lmark: *mut u16,
+    lstamp: u16,
     trail: Vector<u32>,
     p_trail: *mut u32,
     trail_len: usize,
     lims: Vector<u32>,
     p_lims: *mut u32,
     lims_len: usize,
+    lims_cap: usize,
     qhead: usize,
     learnt: Vector<u32>,
     p_learnt: *mut u32,
     learnt_len: usize,
+    learnt_cap: usize,
     hints: Vector<u64>, // trail position << 32 | clause id
     p_hints: *mut u64,
     hints_len: usize,
+    hints_cap: usize,
     units: Vector<u32>,
     p_units: *mut u32,
     units_len: usize,
+    units_cap: usize,
     touched: Vector<u32>,
     p_touched: *mut u32,
     touched_len: usize,
+    touched_cap: usize,
     mstack: Vector<u32>,
     p_mstack: *mut u32,
-    lv_mark: Vector<u32>,
-    p_lv_mark: *mut u32,
-    lv_stamp: u32,
+    mstack_cap: usize,
+    lv_mark: Vector<u16>,
+    p_lv_mark: *mut u16,
+    lv_stamp: u16,
     reduce_cands: Vector<u64>,
     probe_deg: Vector<u32>,
-    probe_skip: Vector<u32>,
-    p_probe_skip: *mut u32,
-    probe_stamp: u32,
+    probe_skip: Vector<u16>,
+    p_probe_skip: *mut u16,
+    probe_stamp: u16,
     conflicts: u32,
     next_reduce: u32,
     reduce_inc: u32,
@@ -194,6 +202,197 @@ pub(package) struct Sat {
 extend Sat {
     pub(package) const fn new() Sat {
         return Sat { inc: 1, next_id: 1, phase_epoch: 1, next_reduce: REDUCE_INIT, reduce_inc: REDUCE_INIT };
+    }
+
+    // Release oversized working buffers between bodies so one large SAT instance does not pin heap.
+    pub(package) fn shrink(self: &mut Self, tight: bool) {
+        let cap_pool: usize = pick(tight, 262144, 4194304);
+        let cap_cl: usize = pick(tight, 65536, 1048576);
+        let cap_aux: usize = pick(tight, 32768, 524288);
+        let cap_var: usize = pick(tight, 32768, 262144);
+        let cap_lit: usize = cap_var * 2;
+        if self.pool_cap > cap_pool {
+            self.pool = Vector::<u32>::new();
+            self.pool_cap = 0;
+            self.pool_len = 0;
+            self.p_pool = null;
+        }
+        if self.proof.capacity() > cap_pool {
+            self.proof = Vector::<u32>::new();
+            self.proof_cap = 0;
+            self.proof_len = 0;
+            self.p_proof = null;
+        }
+        if self.cl_cap > cap_cl {
+            self.wlink = Vector::<WLink>::new();
+            self.cref_of = Vector::<u32>::new();
+            self.cl_cap = 0;
+            self.p_wlink = null;
+            self.p_cref_of = null;
+        }
+        if self.learnt_crefs.capacity() > cap_aux {
+            self.learnt_crefs = Vector::<u32>::new();
+        }
+        if self.orig_bins.capacity() > cap_aux {
+            self.orig_bins = Vector::<u64>::new();
+        }
+        if self.reduce_cands.capacity() > cap_aux {
+            self.reduce_cands = Vector::<u64>::new();
+        }
+        if self.lims_cap > cap_aux {
+            self.lims = Vector::<u32>::new();
+            self.p_lims = null;
+            self.lims_len = 0;
+            self.lims_cap = 0;
+        }
+        if self.learnt_cap > cap_aux {
+            self.learnt = Vector::<u32>::new();
+            self.p_learnt = null;
+            self.learnt_len = 0;
+            self.learnt_cap = 0;
+        }
+        if self.hints_cap > cap_aux {
+            self.hints = Vector::<u64>::new();
+            self.p_hints = null;
+            self.hints_len = 0;
+            self.hints_cap = 0;
+        }
+        if self.units_cap > cap_aux {
+            self.units = Vector::<u32>::new();
+            self.p_units = null;
+            self.units_len = 0;
+            self.units_cap = 0;
+        }
+        if self.touched_cap > cap_aux {
+            self.touched = Vector::<u32>::new();
+            self.p_touched = null;
+            self.touched_len = 0;
+            self.touched_cap = 0;
+        }
+        if self.mstack_cap > cap_aux {
+            self.mstack = Vector::<u32>::new();
+            self.p_mstack = null;
+            self.mstack_cap = 0;
+        }
+        if self.lv_mark.len() > cap_aux {
+            self.lv_mark = Vector::<u16>::new();
+            self.p_lv_mark = null;
+            self.lv_stamp = 0;
+        }
+        if self.lmark.len() > cap_lit {
+            self.lmark = Vector::<u16>::new();
+            self.p_lmark = null;
+            self.lstamp = 0;
+        }
+        if self.probe_skip.len() > cap_lit {
+            self.probe_skip = Vector::<u16>::new();
+            self.p_probe_skip = null;
+            self.probe_stamp = 0;
+        }
+        if self.probe_deg.capacity() > cap_lit {
+            self.probe_deg = Vector::<u32>::new();
+        }
+        if self.vdata.len() > cap_var {
+            self.whead = Vector::<u32>::new();
+            self.p_whead = null;
+            self.val = Vector::<u8>::new();
+            self.p_val = null;
+            self.vdata = Vector::<VarData>::new();
+            self.p_vdata = null;
+            self.dec = Vector::<DecVar>::new();
+            self.p_dec = null;
+            self.bumped = Vector::<u32>::new();
+            self.p_bumped = null;
+            self.bumped_len = 0;
+            self.bumped_cap = 0;
+            self.heap = Vector::<u32>::new();
+            self.p_heap = null;
+            self.heap_len = 0;
+            self.heap_cap = 0;
+            self.trail = Vector::<u32>::new();
+            self.p_trail = null;
+            self.trail_len = 0;
+            self.phase_epoch = 1;
+            self.phase_dirty = false;
+            self.nl = 0;
+        }
+    }
+
+    @cold
+    fn grow_units(self: &mut Self, need: usize) *mut u32 {
+        let mut nc = self.units_cap * 2;
+        if nc < 64 {
+            nc = 64;
+        }
+        if nc < need {
+            nc = need;
+        }
+        self.units.resize_default(nc);
+        self.units_cap = nc;
+        self.p_units = self.units.as_mut_ptr();
+        return self.p_units;
+    }
+
+    // Allocate decision/heap buffers once on entry to the search loop (skipped by root-only calls).
+    @cold
+    fn ensure_search_bufs(self: &mut Self, nv: usize) {
+        let need = (nv + 1).max(64);
+        if self.lims_cap < need {
+            self.lims.resize_default(need);
+            self.lims_cap = need;
+            self.p_lims = self.lims.as_mut_ptr();
+        }
+        if self.heap_cap < need {
+            self.heap.resize_default(need);
+            self.heap_cap = need;
+            self.p_heap = self.heap.as_mut_ptr();
+        }
+        if self.bumped_cap < need {
+            self.bumped.resize_default(need);
+            self.bumped_cap = need;
+            self.p_bumped = self.bumped.as_mut_ptr();
+        }
+    }
+
+    // Allocate conflict-analysis buffers once on the first conflict (zero inner-loop capacity checks).
+    @cold
+    fn ensure_analyze_bufs(self: &mut Self, nv: usize) {
+        let need = (nv + 1).max(64);
+        if self.touched_cap < need {
+            self.touched.resize_default(need);
+            self.touched_cap = need;
+            self.p_touched = self.touched.as_mut_ptr();
+        }
+        if self.learnt_cap < need {
+            self.learnt.resize_default(need);
+            self.learnt_cap = need;
+            self.p_learnt = self.learnt.as_mut_ptr();
+        }
+        if self.hints_cap < need {
+            self.hints.resize_default(need);
+            self.hints_cap = need;
+            self.p_hints = self.hints.as_mut_ptr();
+        }
+        if self.units_cap < need {
+            self.units.resize_default(need);
+            self.units_cap = need;
+            self.p_units = self.units.as_mut_ptr();
+        }
+        if self.mstack_cap < need {
+            self.mstack.resize_default(need);
+            self.mstack_cap = need;
+            self.p_mstack = self.mstack.as_mut_ptr();
+        }
+        if self.bumped_cap < need {
+            self.bumped.resize_default(need);
+            self.bumped_cap = need;
+            self.p_bumped = self.bumped.as_mut_ptr();
+        }
+        if self.heap_cap < need {
+            self.heap.resize_default(need);
+            self.heap_cap = need;
+            self.p_heap = self.heap.as_mut_ptr();
+        }
     }
 
     @cold
@@ -212,12 +411,18 @@ extend Sat {
 
     @cold
     fn grow_proof(self: &mut Self, need: usize) {
+        let cap = self.proof.capacity();
         let mut nc = self.proof_cap * 2;
         if nc < 256 {
             nc = 256;
         }
         if nc < need {
             nc = need;
+        }
+        if need <= cap && nc > cap {
+            nc = cap;
+        } else if need > cap && nc < cap * 2 {
+            nc = cap * 2;
         }
         self.proof.resize_default(nc);
         self.proof_cap = nc;
@@ -285,11 +490,14 @@ extend Sat {
     pub(package) fn solve_prior(self: &mut Self, cnf: &Cnf, budget: u32, do_probe: bool, prior: &Vector<u32>) u8 {
         self.reset(cnf.nv);
         let nc = cnf.ends_len;
-        // Each long clause (len >= 3) uses `len + HDR_WORDS <= 2 * len` pool words; binary clauses use 0.
-        let need_pool = cnf.lits_len * 2;
+        let need_pool = cnf.pool_words;
         if unlikely(need_pool > self.pool_cap) {
             self.grow_pool(need_pool);
         }
+        if unlikely(nc > self.cl_cap) {
+            self.grow_clauses(nc);
+        }
+        let want_bins = do_probe && nc >= PROBE_MIN_CLAUSES;
         self.steps = 0;
         let mut s: u32 = 0;
         self.next_id = nc as u32 + 1;
@@ -297,7 +505,7 @@ extend Sat {
         let clits = cnf.p_lits;
         for j in 0..nc {
             let e = unsafe ep[j];
-            if !self.load(clits, s, e, j as u32 + 1) {
+            if !self.load(clits, s, e, j as u32 + 1, want_bins) {
                 return SAT_REFUTED;
             }
             s = e;
@@ -319,6 +527,10 @@ extend Sat {
             if pr != PROBE_CONT {
                 return pr;
             }
+        }
+        let nv = cnf.nv as usize;
+        if unlikely(self.lims_cap <= nv || self.heap_cap <= nv || self.bumped_cap <= nv) {
+            self.ensure_search_bufs(nv);
         }
         if prior.len() != 0 {
             let np = prior.len();
@@ -415,18 +627,6 @@ extend Sat {
         if self.vdata.len() < n {
             self.vdata.resize_default(n);
             self.trail.resize_default(n);
-            self.lims.resize_default(n);
-            self.heap.resize_default(n);
-            self.touched.resize_default(n);
-            self.mstack.resize_default(n);
-        }
-        if self.bumped.len() <= n {
-            self.bumped.resize_default(n + 1);
-        }
-        if self.learnt.len() < n + 2 {
-            self.learnt.resize_default(n + 2);
-            self.hints.resize_default(n + 2);
-            self.units.resize_default(n + 2);
         }
         let hpp = self.heap.as_ptr();
         let dp = self.dec.as_mut_ptr();
@@ -454,30 +654,10 @@ extend Sat {
             }
             self.phase_dirty = false;
         }
-        if self.lmark.len() < nl {
-            self.lmark.resize_default(nl);
-        }
-        if self.lv_mark.len() <= n {
-            self.lv_mark.resize_default(n + 1);
-        }
-        if self.probe_skip.len() < nl {
-            self.probe_skip.resize_default(nl);
-        }
         self.p_val = self.val.as_mut_ptr();
         self.p_vdata = self.vdata.as_mut_ptr();
         self.p_dec = self.dec.as_mut_ptr();
-        self.p_bumped = self.bumped.as_mut_ptr();
-        self.p_heap = self.heap.as_mut_ptr();
-        self.p_lmark = self.lmark.as_mut_ptr();
         self.p_trail = self.trail.as_mut_ptr();
-        self.p_lims = self.lims.as_mut_ptr();
-        self.p_learnt = self.learnt.as_mut_ptr();
-        self.p_hints = self.hints.as_mut_ptr();
-        self.p_units = self.units.as_mut_ptr();
-        self.p_touched = self.touched.as_mut_ptr();
-        self.p_mstack = self.mstack.as_mut_ptr();
-        self.p_lv_mark = self.lv_mark.as_mut_ptr();
-        self.p_probe_skip = self.probe_skip.as_mut_ptr();
         self.p_proof = self.proof.as_mut_ptr();
         self.proof_cap = self.proof.len();
         self.proof_len = 0;
@@ -503,6 +683,9 @@ extend Sat {
             return true;
         }
         if lv == V_FALSE {
+            if unlikely(self.units_cap < 2) {
+                let _ = self.grow_units(2);
+            }
             unsafe self.p_units[0] = unsafe self.p_vdata[(l >> 1) as usize].aux;
             unsafe self.p_units[1] = id;
             self.units_len = 2;
@@ -517,7 +700,7 @@ extend Sat {
     // Clause [s, e) of `clits` with proof id `id`: dropped when it holds both a literal and its negation,
     // assigned at level 0 when it is a unit. False when it refutes the clauses loaded before (the
     // proof then ends with the empty clause).
-    fn load(self: &mut Self, clits: *const u32, s: u32, e: u32, id: u32) bool {
+    fn load(self: &mut Self, clits: *const u32, s: u32, e: u32, id: u32, want_bins: bool) bool {
         let raw = e - s;
         if raw == 2 {
             let l0 = unsafe clits[s as usize];
@@ -527,7 +710,9 @@ extend Sat {
             }
             if l0 != l1 {
                 let _ = self.add_binary(l0, l1, id);
-                self.orig_bins.push(l0 as u64 << 32 | l1 as u64);
+                if want_bins {
+                    self.orig_bins.push(l0 as u64 << 32 | l1 as u64);
+                }
                 return true;
             }
             return self.load_unit(l0, id);
@@ -553,6 +738,10 @@ extend Sat {
         }
         if raw == 1 {
             return self.load_unit(unsafe clits[s as usize], id);
+        }
+        if unlikely(self.lmark.len() < self.nl) {
+            self.lmark.resize_default(self.nl);
+            self.p_lmark = self.lmark.as_mut_ptr();
         }
         self.lstamp = self.lstamp.wrapping_add(1);
         if unlikely(self.lstamp == 0) {
@@ -586,7 +775,9 @@ extend Sat {
             let l0 = unsafe pp[lbase];
             let l1 = unsafe pp[lbase + 1];
             let _ = self.add_binary(l0, l1, id);
-            self.orig_bins.push(l0 as u64 << 32 | l1 as u64);
+            if want_bins {
+                self.orig_bins.push(l0 as u64 << 32 | l1 as u64);
+            }
             return true;
         }
         self.pool_len = p;
@@ -596,6 +787,9 @@ extend Sat {
 
     // The proof step that derives the empty clause from the hint `id`, itself empty.
     fn step0(self: &mut Self, id: u32) {
+        if unlikely(self.units_cap < 1) {
+            let _ = self.grow_units(1);
+        }
         unsafe self.p_units[0] = id;
         self.units_len = 1;
         self.empty_step();
@@ -891,8 +1085,11 @@ extend Sat {
     // The empty clause from conflict `c` at level 0: the units of its literals, then `c`.
     fn refute_at_root(self: &mut Self, c: u32) {
         let vd = self.p_vdata;
-        let uout = self.p_units;
         if c == BIN_CONFLICT {
+            if unlikely(self.units_cap < 3) {
+                let _ = self.grow_units(3);
+            }
+            let uout = self.p_units;
             unsafe uout[0] = unsafe vd[(self.conflict_l0 >> 1) as usize].aux;
             unsafe uout[1] = unsafe vd[(self.conflict_l1 >> 1) as usize].aux;
             unsafe uout[2] = self.conflict_cid;
@@ -903,6 +1100,10 @@ extend Sat {
         let pp = self.p_pool;
         let s = c as usize + HDR_WORDS;
         let n = (unsafe pp[c as usize + HDR_LEN]) as usize;
+        if unlikely(self.units_cap <= n) {
+            let _ = self.grow_units(n + 1);
+        }
+        let uout = self.p_units;
         for j in 0..n {
             unsafe uout[j] = unsafe vd[(unsafe pp[s + j] >> 1) as usize].aux;
         }
@@ -914,9 +1115,16 @@ extend Sat {
     // First-UIP learning from conflict `c0`: the learned clause, its proof step, the backjump and the
     // assignment it asserts. Returns the learned clause's LBD.
     fn analyze(self: &mut Self, c0: u32) u16 {
+        let nv = self.nl >> 1;
+        if unlikely(
+            self.touched_cap <= nv || self.learnt_cap <= nv || self.hints_cap <= nv || self.units_cap <= nv || self.mstack_cap <= nv || self.bumped_cap <= nv || self.heap_cap <= nv,
+        ) {
+            self.ensure_analyze_bufs(nv);
+        }
         let lp = self.p_learnt;
         let hp = self.p_hints;
         let uout = self.p_units;
+        let tchm = self.p_touched;
         unsafe lp[0] = NONE;
         let mut learnt_len: usize = 1;
         let mut hints_len: usize = 0;
@@ -930,7 +1138,6 @@ extend Sat {
         let pp = self.p_pool;
         let vd = self.p_vdata;
         let tp = self.p_trail;
-        let tchm = self.p_touched;
         let c0_cid = if c0 == BIN_CONFLICT {
             let bin_lits: [u32; 2] = [self.conflict_l0, self.conflict_l1];
             for j in 0..2 {
@@ -1202,6 +1409,11 @@ extend Sat {
         let mut count: u32 = 1;
         let ll = self.learnt_len;
         if ll > 1 {
+            let need = self.lims_len + 1;
+            if unlikely(self.lv_mark.len() < need) {
+                self.lv_mark.resize_default(need);
+                self.p_lv_mark = self.lv_mark.as_mut_ptr();
+            }
             self.lv_stamp = self.lv_stamp.wrapping_add(1);
             if unlikely(self.lv_stamp == 0) {
                 self.lv_mark.as_mut_slice().fill(0);
@@ -1318,7 +1530,7 @@ extend Sat {
     }
 
     // Advance the generation stamp used by root-level probing to skip already-covered literals.
-    fn next_probe_stamp(self: &mut Self) u32 {
+    fn next_probe_stamp(self: &mut Self) u16 {
         self.probe_stamp = self.probe_stamp.wrapping_add(1);
         if unlikely(self.probe_stamp == 0) {
             self.probe_skip.as_mut_slice().fill(0);
@@ -1404,6 +1616,10 @@ extend Sat {
             return PROBE_CONT;
         }
         sort_u64(&mut self.reduce_cands);
+        if unlikely(self.probe_skip.len() < nl) {
+            self.probe_skip.resize_default(nl);
+            self.p_probe_skip = self.probe_skip.as_mut_ptr();
+        }
         let rcp = self.reduce_cands.as_ptr();
         let mut skip_stamp = self.next_probe_stamp();
         let mut dry: u32 = 0;
@@ -1421,6 +1637,9 @@ extend Sat {
             }
             let s0 = self.steps;
             let base = self.trail_len;
+            if unlikely(self.lims_cap == 0) {
+                self.ensure_search_bufs(self.nl >> 1);
+            }
             unsafe self.p_lims[self.lims_len] = base as u32;
             self.lims_len += 1;
             self.assign(l, NONE);
@@ -1457,7 +1676,7 @@ extend Sat {
     // Whether variable `v` of the learned clause follows from the others: every literal of its reason
     // is in the clause, at level 0, or follows the same way. Uses MiniSat's `abstractLevel` bitmask and
     // per-conflict failed-variable marking (`seen == 2`) to prune unreachable levels in O(1).
-    const fn redundant(self: &mut Self, v0: u32, abs_lv: u64) bool {
+    fn redundant(self: &mut Self, v0: u32, abs_lv: u64) bool {
         let top = self.touched_len;
         let mut touched_len = top;
         let mut hints_len = self.hints_len;
@@ -1589,7 +1808,7 @@ extend Sat {
     }
 
     @always_inline
-    const fn unwind_trail(self: &mut Self, keep: usize, lims_len: usize, save_phase: bool) {
+    fn unwind_trail(self: &mut Self, keep: usize, lims_len: usize, save_phase: bool) {
         let tn = self.trail_len;
         if tn > keep {
             if save_phase {
@@ -1625,7 +1844,7 @@ extend Sat {
         self.qhead = keep;
     }
 
-    const fn backtrack(self: &mut Self, lv: u32) {
+    fn backtrack(self: &mut Self, lv: u32) {
         if self.lims_len as u32 <= lv {
             return;
         }
@@ -1663,7 +1882,7 @@ extend Sat {
 
     // Raise the activity of assigned variable `v` during conflict analysis.
     @always_inline
-    const fn bump(self: &mut Self, v: u32) {
+    fn bump(self: &mut Self, v: u32) {
         let vi = v as usize;
         let dp = self.p_dec;
         let old = unsafe dp[vi].act;
@@ -1742,7 +1961,7 @@ extend Sat {
     }
 
     @always_inline
-    const fn heap_push(self: &mut Self, v: u32) {
+    fn heap_push(self: &mut Self, v: u32) {
         let p = self.heap_len as u32;
         unsafe self.p_heap[self.heap_len] = v;
         self.heap_len += 1;
