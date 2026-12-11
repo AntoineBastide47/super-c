@@ -258,3 +258,94 @@ b3:
     sh.idom[hi_b] = saved_hi;
     assert_eq(sh.verify_shape(b, &live), "");
 }
+
+@test
+fn live_in_pos_matches_exact_cfg_liveness_across_sibling_branches() {
+    let src = M"(lir ptr 8
+sym @sib fn global
+fn @sib
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = add.i64 v0, v1
+  v3 = iconst.i64 0
+  v4 = icmp.eq v0, v3
+  br v4, b1, b2
+b1:
+  v5 = iconst.i64 7
+  ret v5
+b2:
+  v6 = mul.i64 v2, v1
+  ret v6
+)";
+    let (p, idx) = parsed_body(src, "sib");
+    let b = &p.bodies[idx];
+    let mut live = lv::Live::new();
+    live.run(b);
+    let mut want = Vector::<u8>::new();
+    want.resize_default(live.end.len());
+    want[0] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    let mut arr = Vector::<u64>::new();
+    arr.resize_default(b.blocks[0].param_len as usize + 1);
+    let sets = lv::Sets { xc: 1u64 << 19, xs: 1u64 << 9, xw: 0, vc: 0, vs: 0, xa: 0, vu: 0, first: 0, pair: 0 };
+    live.assign(b, &want, lv::Caps { xc: 1, xs: 1, xj: 2, vc: 0, vs: 0, vj: 0, vu: 0 }, sets, &arr, 0);
+    // `v2` (index 0) is live into `b2` and dead into sibling `b1`.
+    let p1 = live.pos[1];
+    let p2 = live.pos[2];
+    assert(!live.live_in_pos(0, p1), "v2 is dead in sibling branch b1");
+    assert(live.live_in_pos(0, p2), "v2 is live in reading branch b2");
+    assert_eq(live.live_in_pos(0, p1), live.live_in(b, 0, 1));
+    assert_eq(live.live_in_pos(0, p2), live.live_in(b, 0, 2));
+}
+
+@test
+fn plan_seg_sink_sinks_cold_exit_store_and_passes_verifier() {
+    let src = M"(lir ptr 8
+sym @cold_callee fn global ext
+sym @sink_fn fn global
+fn @sink_fn
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = add.i64 v0, v1
+  v3 = iconst.i64 0
+  v4 = icmp.eq v0, v3
+  br v4, b3, b1(v3, v0)
+b1(v5: i64, v6: i64):
+  v7 = add.i64 v5, v2
+  v8 = iconst.i64 1
+  v9 = sub.i64 v6, v8
+  v10 = icmp.ugt v9, v3
+  br v10, b1(v7, v9), b2(v7)
+b2(v11: i64):
+  ret v11
+b3: cold
+  call @cold_callee() : () -> void
+  v12 = add.i64 v2, v0
+  ret v12
+)";
+    let (p, idx) = parsed_body(src, "sink_fn");
+    let b = &p.bodies[idx];
+    let mut live = lv::Live::new();
+    live.run(b);
+    let np = live.order.len();
+    live.cfirst.resize_default(np);
+    live.clast.resize_default(np);
+    for q in 0..np {
+        live.cfirst[q] = lv::NONE;
+        live.clast[q] = lv::NONE;
+    }
+    let pb3 = live.pos[3] as usize;
+    live.cfirst[pb3] = b.blocks[3].start;
+    live.clast[pb3] = b.blocks[3].start;
+    let mut want = Vector::<u8>::new();
+    want.resize_default(live.end.len());
+    want[0] = lv::WANT_SCRATCH;
+    let mut arr = Vector::<u64>::new();
+    arr.resize_default(b.blocks[0].param_len as usize + 1);
+    let sets = lv::Sets { xc: 0, xs: 1u64 << 9, xw: 0, vc: 0, vs: 0, xa: 0, vu: 0, first: 0, pair: 0 };
+    live.assign(b, &want, lv::Caps { xc: 0, xs: 1, xj: 1, vc: 0, vs: 0, vj: 0, vu: 0 }, sets, &arr, 0);
+    assert(live.seg_val(0), "v2 gets a partial scratch segment over b0 and b1 loop");
+    assert(live.seg_mem[0], "v2 needs a stack home for the cold call block b3");
+    assert(live.seg_sink_at(0), "v2 sinks its stack store onto the cold b0->b3 exit edge");
+    assert(live.sunk_s.len() > 0, "cold exit edge carries sunk store");
+    assert_eq(cgv::verify_reg_plan(b, &live, sets), "");
+}

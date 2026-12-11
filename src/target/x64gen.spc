@@ -1573,7 +1573,18 @@ extend Gen {
         }
         let ni = self.cr.b().insts.len();
         for i in 0..ni {
-            if self.cr.lv.pfold[i] || self.upper_op(i as u32) {
+            if self.cr.lv.pfold[i] {
+                let ti = self.cr.b().insts[i];
+                if ti.op == O_VOP {
+                    let v = self.cr.b().pool[ti.a as usize];
+                    let x = self.cr.vx(v);
+                    if x != NONE {
+                        self.vlow[x as usize] = true;
+                    }
+                }
+                continue;
+            }
+            if self.upper_op(i as u32) {
                 continue;
             }
             self.vlow[i] = true;
@@ -1823,7 +1834,14 @@ extend Gen {
             (0u32, self.vscr.count_ones() as u32)
         };
         let vu: u32 = ast::pick(self.z512, 16, 0);
-        self.cr.plan_rhint(V0);
+        let arg_gp_sysv: [u8; 6] = [x::RDI, x::RSI, x::RDX, x::RCX, x::R8, x::R9];
+        let arg_gp_win: [u8; 4] = [x::RCX, x::RDX, x::R8, x::R9];
+        let arg_fp: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+        if self.win {
+            self.cr.plan_rhint(V0, arg_gp_win[0..4], arg_fp[0..4], true);
+        } else {
+            self.cr.plan_rhint(V0, arg_gp_sysv[0..6], arg_fp[0..8], false);
+        }
         let _ = gc::plan_homes_params(self, Gen::clobbers, false, self.arg(0));
         gc::plan_cover(self, false);
         let sets = lv::Sets {
@@ -2950,8 +2968,10 @@ extend Gen as RegGen {
             return;
         }
         if dst >= V0 && type_bytes(t, self.cr.ptr) == 64 {
+            assert(src >= V0, "x64gen: a move between register files");
             self.c.evex_rr(0x66, 1, 0x6F, true, dst - V0, 0, src - V0);
         } else if dst >= V0 && type_bytes(t, self.cr.ptr) == 32 {
+            assert(src >= V0, "x64gen: a move between register files");
             self.c.vex_rr(0, 1, 0x28, false, true, dst - V0, 0, src - V0);
         } else if dst >= V0 {
             assert(src >= V0, "x64gen: a move between register files");
@@ -3049,6 +3069,19 @@ extend Gen as RegGen {
         let at = self.c.jmp32();
         self.cr.fix.push(at as u64 << 32 | k as u64);
         self.last_goto = self.c.len();
+    }
+
+    fn free_temp_reg(self: &mut Self, vreg: bool, forbid: u64) u8 {
+        let set = ast::pick(vreg, self.valloc, self.xalloc);
+        let open = set & ~(self.cr.held | self.cr.lock | self.cr.tmps | self.cr.fixed_busy | self.resv | forbid) & 0xFFFFFFFFu64;
+        let high = open & ~(0xFFu64 << V0 as u64);
+        if vreg && !self.win && high != 0 {
+            return high.trailing_zeros() as u8;
+        }
+        if open != 0 {
+            return self.taken(open.trailing_zeros() as u8);
+        }
+        return NOREG;
     }
 }
 
@@ -3564,11 +3597,15 @@ extend Gen as gc::NativeGen {
             self.scratch_reg(r, off, n, true);
             self.csoff.push(off);
         }
-        return self.cr.csave.len();
+        return self.cr.csave.len() + self.cr.crel_r.len();
     }
 
     fn restore_scratch(self: &mut Self, n: usize) {
-        for k in 0..n {
+        if n == 0 {
+            return;
+        }
+        let ns = self.cr.csave.len();
+        for k in 0..ns {
             let r = self.cr.csave[k];
             let x = self.cr.csown[k];
             let off = self.csoff[k];
@@ -3581,6 +3618,7 @@ extend Gen as gc::NativeGen {
         self.cr.csave.truncate(0);
         self.cr.csown.truncate(0);
         self.csoff.truncate(0);
+        gc::restore_reloaded(self);
     }
 
     fn cold_text(self: &Self) str<'static> {

@@ -386,7 +386,7 @@ extend Slp {
                     Inst { op: rop, ty: t.ty, aux: 0, a: red, b: self.rterm[q as usize], c: VNONE },
                     k,
                     r,
-                    true,
+                    false,
                 );
             }
             let c = self.make(b, Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 1, b: 0, c: VNONE }, k, r, false);

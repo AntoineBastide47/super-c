@@ -526,11 +526,16 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
     let vv = in_vreg(tyv);
     let fv = tyv == T_F32 || tyv == T_F64 || vv;
     let ext = zext_returned(b, bk, v);
-    if v + 1 >= bk.start + bk.len || g.cr_ref().lv.uses[v as usize] != 1 + st as u32 || g.cr_ref().lv.end[v as usize] != g.cr_ref().pos || !is_int(
+    let single_use = g.cr_ref().lv.uses[v as usize] == 1 + st as u32;
+    if v + 1 >= bk.start + bk.len || g.cr_ref().lv.uses[v as usize] == 0 || g.cr_ref().lv.end[v as usize] != g.cr_ref().pos || !is_int(
         tyv,
-    ) && tyv != T_PTR && !fv || bits < 32 && !flag && !ext && !ret_narrow && !chain || bits > 64 && !vv || g.cr_ref().va[v as usize].home != H_NONE {
+    ) && tyv != T_PTR && !fv || bits > 64 && !vv || g.cr_ref().va[v as usize].home != H_NONE {
         return NOREG;
     }
+    if !single_use && (ext || st || chain) {
+        return NOREG;
+    }
+    let narrow_no_ret = bits < 32 && !flag && !ext && !ret_narrow && !chain;
     let end = bk.start + bk.len;
     let mut j0 = v + 1 + ext as u32 + st as u32;
     if !ext && !st {
@@ -544,7 +549,7 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
     let t = b.insts[j0 as usize];
     let w = j0;
     let keeps = t.op == O_ZEXT || t.op == O_SEXT || t.op == O_TRUNC || t.op == O_PTRTOINT || t.op == O_INTTOPTR || t.op == O_BITCAST || t.op == O_PTRADD && t.b == VNONE && t.c == 0;
-    if !ext && !st && !chain && keeps && t.a == v && !fv && (is_int(t.ty) || t.ty == T_PTR) && type_bits(
+    if single_use && !narrow_no_ret && !ext && !st && !chain && keeps && t.a == v && !fv && (is_int(t.ty) || t.ty == T_PTR) && type_bits(
         t.ty,
         g.cr_ref().ptr,
     ) <= 64 && g.cr_ref().homed(w) {
@@ -559,7 +564,9 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
         let cr = g.cr_ref();
         return ast::pick(r != NOREG && ((cr.lock | cr.tmps) & bit(r)) == 0, r, NOREG);
     }
-    if !ext && !st && !chain && !fv && ws != NONE && (g.cr_ref().va[ws as usize].home == H_FIXED || g.cr_ref().homed(ws)) {
+    if single_use && !narrow_no_ret && !ext && !st && !chain && !fv && ws != NONE && (g.cr_ref().va[ws as usize].home == H_FIXED || g.cr_ref().homed(
+        ws,
+    )) {
         let wa = g.cr_ref().va[ws as usize];
         let r = if wa.home == H_FIXED {
             wa.reg
@@ -571,7 +578,7 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
     }
     let mut r = NOREG;
     if t.op == O_RET || chain {
-        if t.a == v + ext as u32 || chain {
+        if !narrow_no_ret && (t.a == v + ext as u32 || chain) {
             r = place::next_ret_reg(g.cr_ref(), v, fv, vv, v0);
         }
     } else if t.op == O_CALL && g.cr_ref().intrinsic(t.a).len() == 0 || t.op == O_CALLIND && t.a != v {
@@ -586,7 +593,7 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
         } else if t.c == v {
             r = g.gp_arg_x(2);
         }
-    } else if t.op == O_JMP {
+    } else if t.op == O_JMP && single_use {
         let tg = b.edge_target(t.a);
         if g.cr_ref().lv.pos[tg as usize] != NONE && g.cr_ref().lv.pos[tg as usize] > g.cr_ref().pos {
             let tb = b.blocks[tg as usize];
@@ -598,9 +605,16 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
         }
         return g.cr_ref().jump_reg(b, t, v);
     } else if !ext && !st && !chain {
-        let lim = (j0 + 4).min(end);
+        let two = g.cr_ref().lv.two;
+        let lim = (j0 + 32).min(end);
         for j in j0..lim {
             let u = b.insts[j as usize];
+            if u.op == O_RET {
+                if !narrow_no_ret && u.a == v {
+                    r = place::next_ret_reg(g.cr_ref(), v, fv, vv, v0);
+                }
+                break;
+            }
             if u.op == O_CALL && g.cr_ref().intrinsic(u.a).len() == 0 || u.op == O_CALLIND && u.a != v {
                 let li = g.lay_index(u);
                 let cr = g.cr_ref();
@@ -617,7 +631,47 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
                 }
                 break;
             }
-            if is_terminator(u.op) || u.op == O_CALL || u.op == O_CALLIND || u.op == O_ASM || u.op == O_SYS || u.op == O_MEMSET || u.op == O_MEMCPY || u.op >= O_SDIV && u.op <= O_UREM || u.op >= O_SHL && u.op <= O_ASHR {
+            if u.op == O_JMP {
+                let tg = b.edge_target(u.a);
+                if single_use && g.cr_ref().lv.pos[tg as usize] != NONE && g.cr_ref().lv.pos[tg as usize] > g.cr_ref().pos {
+                    let tb = b.blocks[tg as usize];
+                    for q in 0..b.edge_nargs(u.a) {
+                        if b.edge_arg(u.a, q) == v {
+                            place::param_home(g, b.insts.len() as u32 + tb.param_start + q);
+                        }
+                    }
+                }
+                r = g.cr_ref().jump_reg(b, u, v);
+                break;
+            }
+            if u.op == O_BR || u.op == O_SWITCH {
+                let cr = g.cr_ref();
+                let mut br_r = NOREG;
+                let ne = edge_count(u);
+                for ei in 0..ne {
+                    let ed = edge_of(b, u, ei);
+                    let tg = b.edge_target(ed);
+                    if cr.lv.pos[tg as usize] == NONE {
+                        continue;
+                    }
+                    let tb = b.blocks[tg as usize];
+                    for q in 0..b.edge_nargs(ed) {
+                        if b.edge_arg(ed, q) == v {
+                            let pva = cr.pva(b.insts.len() as u32 + tb.param_start + q);
+                            if pva.home == H_FIXED && (alloc_mask & bit(pva.reg)) != 0 {
+                                br_r = pva.reg;
+                                break;
+                            }
+                        }
+                    }
+                    if br_r != NOREG {
+                        break;
+                    }
+                }
+                r = br_r;
+                break;
+            }
+            if is_terminator(u.op) || u.op == O_CALL || u.op == O_CALLIND || u.op == O_ASM || u.op == O_SYS || u.op == O_MEMSET || u.op == O_MEMCPY || two && (u.op >= O_SDIV && u.op <= O_UREM || u.op >= O_SHL && u.op <= O_ASHR) {
                 break;
             }
         }
@@ -718,7 +772,7 @@ pub(package) fn materialize_ext<G: RegGen + NativeGen>(
     let clean = va.reg != NOREG && va.clean && !g.cr_ref().narrow(v) || va.reg == NOREG && (va.home == H_SLOT || va.home == H_ARG) || g.cr_ref().lv.zero_param(
         g.cr_ref().b(),
         v,
-    ) || arrived_clean;
+    ) || arrived_clean || g.cr_ref().is_clean_z(v, false);
     if va.reg != NOREG && va.reg < g.vreg0() && (signed || !clean) {
         g.ext_reg_x(signed, bits, r, va.reg);
         return;
@@ -984,6 +1038,11 @@ pub(package) fn keeps_saved(cr: &mut Core, i: u32, m0: u64, wide_mask: u64, wide
                 return false;
             }
         }
+        for k in 0..cr.crel_x.len() {
+            if cr.crel_x[k] == x {
+                return false;
+            }
+        }
     }
     let b = cr.b();
     let mut m = m0;
@@ -998,6 +1057,9 @@ pub(package) fn keeps_saved(cr: &mut Core, i: u32, m0: u64, wide_mask: u64, wide
         let mut found = false;
         for k in 0..cr.csave.len() {
             found = found || cr.csave[k] == r && cr.csown[k] == x;
+        }
+        for k in 0..cr.crel_r.len() {
+            found = found || cr.crel_r[k] == r && cr.crel_x[k] == x;
         }
         if !found {
             return false;
@@ -1105,6 +1167,13 @@ pub(package) fn branch2<G: RegGen + Mover + NativeGen>(g: &mut G, test: BTest, e
     let b = g.cr_ref().b();
     let st = stub_of(g, et);
     let sf = stub_of(g, ef);
+    let cur_blk = g.cr_ref().lv.order[g.cr_ref().pos as usize];
+    if st != NONE && g.cr_ref().lv.late_index(cur_blk, et) != NONE {
+        g.cr_mut().join_note(b.edge_target(et));
+    }
+    if sf != NONE && g.cr_ref().lv.late_index(cur_blk, ef) != NONE {
+        g.cr_mut().join_note(b.edge_target(ef));
+    }
     let mt = st == NONE && g.cr_ref().moves_needed(et);
     let mf = sf == NONE && g.cr_ref().moves_needed(ef);
     let tt = ast::pick(st != NONE, st, b.edge_target(et));
@@ -1199,6 +1268,10 @@ pub(package) fn terminator<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, t: 
         place::spill_live_out(g);
         let st = stub_of(g, t.a);
         if st != NONE {
+            let cur_blk = g.cr_ref().lv.order[g.cr_ref().pos as usize];
+            if g.cr_ref().lv.late_index(cur_blk, t.a) != NONE {
+                g.cr_mut().join_note(b.edge_target(t.a));
+            }
             g.goto(st, true);
             return true;
         }
@@ -1846,7 +1919,7 @@ pub(package) fn call_reg_moves<G: RegGen + Mover + NativeGen>(
         let clean = !ren && (va.reg != NOREG && va.clean && !g.cr_ref().narrow(v) || va.reg == NOREG && (va.home == H_SLOT || va.home == H_ARG) || g.cr_ref().lv.zero_param(
             b,
             v,
-        ) || g.cr_ref().arrived_ext(v, false));
+        ) || g.cr_ref().arrived_ext(v, false) || g.cr_ref().is_clean_z(v, false));
         g.cr_mut().push_call_flags(mv || ren, clean, false);
         if !mv || ren {
             continue;
@@ -2700,6 +2773,141 @@ pub(package) fn rt_call128<G: RegGen + Mover + NativeGen>(
     return true;
 }
 
+/// Collect frequency-weighted ABI call-argument, call-return, memset/memcpy, and return hints
+/// into `cr.lv.ch_at`/`cr.lv.ch_val` using exact cached `CallLayout`s (`g.lay_index`), covering
+/// loops, multi-use values, block/entry params, aggregate-bearing calls, and indirect calls.
+pub(package) fn plan_call_hints<G: RegGen + NativeGen>(g: &mut G) {
+    let b = g.cr_ref().b();
+    let ni = b.insts.len();
+    let nv = ni + b.params.len();
+    let v0 = g.vreg0();
+    let mut pairs = Vector::<u64>::new();
+    let mut freqs = Vector::<u64>::new();
+    for i in 0..ni {
+        let db = g.cr_ref().lv.def_blk[i];
+        if db == NONE || g.cr_ref().lv.pos[db as usize] == NONE {
+            continue;
+        }
+        let t = b.insts[i];
+        let f = g.cr_ref().lv.freq[db as usize].max(1).min(lv::SEG_WT);
+        if t.op == O_MEMSET || t.op == O_MEMCPY {
+            let args: [Value; 3] = [t.a, t.b, t.c];
+            for k in 0..3u32 {
+                let v = args[k as usize];
+                if v == VNONE || (v & VFLAG) != 0 {
+                    continue;
+                }
+                let ax = g.cr_ref().vx(v) as usize;
+                if ax < nv && !in_mem(g.cr_ref().vt(v)) {
+                    let r = g.gp_arg_x(k);
+                    pairs.push(ax as u64 << 8 | r as u64);
+                    freqs.push(f);
+                }
+            }
+            continue;
+        }
+        if t.op != O_CALL && t.op != O_CALLIND {
+            continue;
+        }
+        if t.op == O_CALL && g.cr_ref().intrinsic(t.a).len() != 0 {
+            continue;
+        }
+        let li = g.lay_index(t);
+        let cr = g.cr_ref();
+        let lay = &cr.lays[li];
+        if lay.ret.kind == ab::L_REG && lay.ret.n == 1 && t.ty != T_NONE && t.ty != T_I128 && !in_mem(t.ty) {
+            let pa = lay.parts[lay.ret.p0 as usize];
+            if is_v(t.ty) == pa.v {
+                let r = pa.reg + ast::pick(pa.v, v0, 0);
+                pairs.push(i as u64 << 8 | r as u64);
+                freqs.push(f);
+            }
+        }
+        let np = b.pool[t.b as usize] as usize;
+        for k in 0..np.min(lay.locs.len()) {
+            let loc = lay.locs[k];
+            if loc.kind != ab::L_REG && loc.kind != ab::L_REF_REG || loc.n != 1 {
+                continue;
+            }
+            let v = b.pool[t.c as usize + k];
+            if v == VNONE || (v & VFLAG) != 0 {
+                continue;
+            }
+            let ax = cr.vx(v) as usize;
+            if ax >= nv {
+                continue;
+            }
+            let ty = cr.vt(v);
+            if loc.kind == ab::L_REG && (in_mem(ty) || ty == T_I128) {
+                continue;
+            }
+            let pa = lay.parts[loc.p0 as usize];
+            if loc.kind == ab::L_REG && is_v(ty) != pa.v {
+                continue;
+            }
+            let r = pa.reg + ast::pick(pa.v, v0, 0);
+            pairs.push(ax as u64 << 8 | r as u64);
+            freqs.push(f);
+        }
+    }
+    let cr = g.cr_mut();
+    cr.lv.ch_at.truncate(0);
+    cr.lv.ch_val.truncate(0);
+    if pairs.len() == 0 {
+        return;
+    }
+    let mut cnt = Vector::<u32>::new();
+    fill(&mut cnt, nv, 0);
+    for p in 0..pairs.len() {
+        cnt[(pairs[p] >> 8) as usize] += 1;
+    }
+    cr.lv.ch_at.reserve(nv + 1);
+    let mut tot: u32 = 0;
+    for x in 0..nv {
+        cr.lv.ch_at.push(tot);
+        tot += cnt[x];
+    }
+    cr.lv.ch_at.push(tot);
+    cr.lv.ch_val.resize_default(tot as usize);
+    let mut cur = Vector::<u32>::with_capacity(nv);
+    for x in 0..nv {
+        cur.push(cr.lv.ch_at[x]);
+    }
+    for p in 0..pairs.len() {
+        let ax = (pairs[p] >> 8) as usize;
+        let reg = pairs[p] & 0xFF;
+        let f = freqs[p];
+        let a = cr.lv.ch_at[ax] as usize;
+        let e = cur[ax] as usize;
+        let mut merged = false;
+        for q in a..e {
+            if (cr.lv.ch_val[q] & 0xFF) == reg {
+                let w = ((cr.lv.ch_val[q] >> 8) + f).min(lv::SEG_WT);
+                cr.lv.ch_val[q] = w << 8 | reg;
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            cr.lv.ch_val[e] = f << 8 | reg;
+            cur[ax] += 1;
+        }
+    }
+    // Compact out any slots left empty by merging duplicate `(val, reg)` hints.
+    let mut w: usize = 0;
+    for x in 0..nv {
+        let a = cr.lv.ch_at[x] as usize;
+        let e = cur[x] as usize;
+        cr.lv.ch_at[x] = w as u32;
+        for q in a..e {
+            cr.lv.ch_val[w] = cr.lv.ch_val[q];
+            w += 1;
+        }
+    }
+    cr.lv.ch_at[nv] = w as u32;
+    cr.lv.ch_val.truncate(w);
+}
+
 /// Shared per-block call and register-capacity summary loop of `plan_homes`.
 pub(package) fn plan_block_calls<G: RegGen + NativeGen>(
     g: &mut G,
@@ -2816,11 +3024,43 @@ pub(package) fn save_scratch_collect<G: RegGen + NativeGen>(g: &mut G, i: u32, m
         if !lives || (wide & bit(r)) != 0 && type_bytes(cr.xty(x), cr.ptr) <= 16 {
             continue;
         }
+        if cr.can_reload_scratch(x) {
+            cr.crel_r.push(r);
+            cr.crel_x.push(x);
+            continue;
+        }
         cr.csave.push(r);
         cr.csown.push(x);
         nx += (r < v0) as u32;
     }
     return nx;
+}
+
+/// Reload caller-saved segment homes that skipped pre-call stores (`crel_r`/`crel_x`) directly
+/// from their rematerializable expression or clean stack home (`H_ARG` / written `H_SLOT`).
+pub(package) fn restore_reloaded<G: RegGen + NativeGen>(g: &mut G) {
+    let nr = g.cr_ref().crel_r.len();
+    for k in 0..nr {
+        let r = g.cr_ref().crel_r[k];
+        let x = g.cr_ref().crel_x[k];
+        if g.cr_ref().owner[r as usize] != x || g.cr_ref().va[g.cr_ref().cur as usize].reg == r {
+            continue;
+        }
+        let h = g.cr_ref().sv_home[x as usize];
+        if h == H_REMAT {
+            let was = g.cr_ref().va[x as usize];
+            let v = g.cr_ref().xval(x);
+            g.cr_mut().va.set(x as usize, Va { reg: NOREG, home: H_REMAT, dirty: false, clean: false, off: 0 });
+            g.materialize(v, r);
+            g.cr_mut().va.set(x as usize, was);
+        } else {
+            let ty = g.cr_ref().xty(x);
+            let off = g.cr_ref().sv_off[x as usize];
+            g.ld_frame_x(ty, r, h == H_ARG, off);
+        }
+    }
+    g.cr_mut().crel_r.truncate(0);
+    g.cr_mut().crel_x.truncate(0);
 }
 
 /// Shared body reset + `H_REMAT` marking phase of `func_once` / `func_body`.

@@ -450,6 +450,11 @@ fn main() i32 {
     let heap = format("lint {}/sc/std/collections/heap.spc", root);
     let l = cli::superc_env_in(root, "SC_CACHE_DIR", &env, &heap);
     assert(l.exit == 0 && !l.out_has("cannot find"), "a std file lints as std");
+    // Cross-target single-file std lint honors `--target`/`--arch` (`loader::set_load_target`), not the host arch.
+    p.mkfile("sc/std/zz/arch32.spc", "static_assert(sizeof(usize) == 4, \"wasm32\");\n");
+    let a32 = format("lint --target=wasm --arch=wasm32 {}/sc/std/zz/arch32.spc", root);
+    let lw = cli::superc_env_in(root, "SC_CACHE_DIR", &env, &a32);
+    assert(lw.exit == 0, "a std file lints with the requested target arch");
 }
 
 // Unbounded recursion is an ERROR on every build (ir/recursion.spc): a function or method no path of

@@ -2006,7 +2006,8 @@ extend Opt {
             let r = changed && self.thread_rounds(pk, b) || changed;
             let w = self.rewalk(pk, b);
             let s = self.settle(pk, b);
-            return self.dedup_tails(pk, b) || s || w || r;
+            let d = self.dse_slots(pk, b);
+            return self.dedup_tails(pk, b) || d || s || w || r;
         }
         let nb = replace(&mut self.pbody, Body::empty());
         self.pbody = replace(b, nb);
@@ -2022,6 +2023,7 @@ extend Opt {
         let _ = self.thread_rounds(pk, b);
         let _ = self.rewalk(pk, b);
         let _ = self.settle(pk, b);
+        let _ = self.dse_slots(pk, b);
         let _ = self.dedup_tails(pk, b);
         return true;
     }
@@ -2083,6 +2085,7 @@ extend Opt {
                 let _ = self.thread_rounds(pk, b);
                 let _ = self.rewalk(pk, b);
                 let _ = self.settle(pk, b);
+                let _ = self.dse_slots(pk, b);
                 let _ = self.dedup_tails(pk, b);
                 return true;
             }
@@ -3555,6 +3558,294 @@ extend Opt {
 
     // Deduplicate identical closed single-entry acyclic tail/cold regions (e.g. duplicate cancel-tick
     // cleanup diamonds, error returns, and panic/stub blocks). Whether any region merged.
+    // Dead-store elimination on non-leaking local stack slots (`!self.pleak[q]`, up to 64 slots):
+    // 1. Backward CFG whole-slot liveness eliminates dead trailing stores/memsets (such as inlined
+    //    `Vector::drop` / `String::drop` zeroing right before function return or panic).
+    // 2. Per-block backward field-offset tracking eliminates overwritten non-volatile stores to the
+    //    same slot span with no intervening read of the slot.
+    fn dse_slots(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if b.naked || b.slots.len() == 0 {
+            return false;
+        }
+        self.tables(pk, b, K_SLOTS);
+        if self.pder.len() == 0 {
+            return false;
+        }
+        let nsl_all = b.slots.len();
+        let mut sbit = Vector::<u8>::new();
+        fill(&mut sbit, nsl_all, 255u8);
+        let mut nc: u32 = 0;
+        let mut cand: u64 = 0;
+        for q in 0..nsl_all {
+            if !self.pleak[q] && nc < 64 {
+                sbit[q] = nc as u8;
+                cand |= 1u64 << nc as u64;
+                nc += 1;
+            }
+        }
+        if cand == 0 {
+            return false;
+        }
+        let nb = b.blocks.len();
+        let ni32 = b.insts.len() as u32;
+        let n_ord = self.order.len();
+        let mut live_in = Vector::<u64>::new();
+        let mut live_out = Vector::<u64>::new();
+        fill(&mut live_in, nb, 0);
+        fill(&mut live_out, nb, 0);
+        let mut converged = false;
+        for _ in 0..nb + 8 {
+            let mut any = false;
+            let mut oi = n_ord;
+            while oi > 0 {
+                oi -= 1;
+                let k = self.order[oi] as usize;
+                let mut out_m: u64 = 0;
+                for x in self.succ_at[k]..self.succ_at[k + 1] {
+                    out_m |= live_in[self.succs[x as usize] as usize];
+                }
+                let mut cur = out_m;
+                let bk = b.blocks[k];
+                let mut i = bk.start + bk.len;
+                while i > bk.start {
+                    i -= 1;
+                    let t = b.insts[i as usize];
+                    if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 {
+                        if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 && b.insts[t.a as usize].op == O_SLOTADDR && t.c == 0 {
+                            let qa = b.insts[t.a as usize].a as usize;
+                            if qa < nsl_all && sbit[qa] < 64 && type_bytes(b.type_of(t.b), pk.ptr_bytes) >= b.slots[qa].size {
+                                cur &= ~(1u64 << sbit[qa] as u64);
+                            }
+                        }
+                        if (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 {
+                            let qb = self.pder[t.b as usize] as usize;
+                            if qb < nsl_all && sbit[qb] < 64 {
+                                cur |= 1u64 << sbit[qb] as u64;
+                            }
+                        }
+                        continue;
+                    }
+                    if t.op == O_MEMSET && (t.aux & MEM_VOLATILE) == 0 {
+                        if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 && b.insts[t.a as usize].op == O_SLOTADDR {
+                            let qa = b.insts[t.a as usize].a as usize;
+                            if qa < nsl_all && sbit[qa] < 64 {
+                                if let Some(sz) = int_bits(b, t.c) {
+                                    if sz >= b.slots[qa].size as u64 {
+                                        cur &= ~(1u64 << sbit[qa] as u64);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if t.op == O_PTRADD {
+                        continue;
+                    }
+                    if t.op == O_MEMCPY && (t.aux & MEM_VOLATILE) == 0 {
+                        if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 && b.insts[t.a as usize].op == O_SLOTADDR {
+                            let qa = b.insts[t.a as usize].a as usize;
+                            if qa < nsl_all && sbit[qa] < 64 {
+                                if let Some(sz) = int_bits(b, t.c) {
+                                    if sz >= b.slots[qa].size as u64 {
+                                        cur &= ~(1u64 << sbit[qa] as u64);
+                                    }
+                                }
+                            }
+                        }
+                        if (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 {
+                            let qb = self.pder[t.b as usize] as usize;
+                            if qb < nsl_all && sbit[qb] < 64 {
+                                cur |= 1u64 << sbit[qb] as u64;
+                            }
+                        }
+                        continue;
+                    }
+                    let u0 = self.ops_at[i as usize];
+                    let u1 = self.ops_at[i as usize + 1];
+                    for u in u0..u1 {
+                        let v = self.ops[u as usize];
+                        if (v & (VPARAM | VFLAG)) == 0 && v < ni32 {
+                            let q = self.pder[v as usize] as usize;
+                            if q < nsl_all && sbit[q] < 64 {
+                                cur |= 1u64 << sbit[q] as u64;
+                            }
+                        }
+                    }
+                }
+                if out_m != live_out[k] || cur != live_in[k] {
+                    live_out[k] = out_m;
+                    live_in[k] = cur;
+                    any = true;
+                }
+            }
+            if !any {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return false;
+        }
+        let mut killed = false;
+        let dead_inst = Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 0, b: 0, c: VNONE };
+        let mut w_slot: [u32; 16] = [0; 16];
+        let mut w_lo: [i64; 16] = [0; 16];
+        let mut w_hi: [i64; 16] = [0; 16];
+        for oi in 0..n_ord {
+            let k = self.order[oi] as usize;
+            let mut cur = live_out[k];
+            let mut nw: usize = 0;
+            let bk = b.blocks[k];
+            let mut i = bk.start + bk.len;
+            while i > bk.start {
+                i -= 1;
+                let t = b.insts[i as usize];
+                if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 {
+                    if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 {
+                        let qa = self.pder[t.a as usize];
+                        if qa as usize < nsl_all && sbit[qa as usize] < 64 {
+                            let sb = sbit[qa as usize] as u64;
+                            if (cur >> sb & 1) == 0 {
+                                b.insts[i as usize] = dead_inst;
+                                killed = true;
+                                continue;
+                            }
+                            let (base, boff) = address_of(b, t.a);
+                            if (base & (VPARAM | VFLAG)) == 0 && base < ni32 && b.insts[base as usize].op == O_SLOTADDR && b.insts[base as usize].a == qa {
+                                let lo = boff + (t.c as i32) as i64;
+                                let hi = lo + type_bytes(b.type_of(t.b), pk.ptr_bytes) as i64;
+                                let mut covered = false;
+                                for w in 0..nw {
+                                    if w_slot[w] == qa && w_lo[w] <= lo && w_hi[w] >= hi {
+                                        covered = true;
+                                        break;
+                                    }
+                                }
+                                if covered {
+                                    b.insts[i as usize] = dead_inst;
+                                    killed = true;
+                                    continue;
+                                }
+                                if nw < 16 {
+                                    w_slot[nw] = qa;
+                                    w_lo[nw] = lo;
+                                    w_hi[nw] = hi;
+                                    nw += 1;
+                                }
+                                if lo == 0 && hi >= b.slots[qa as usize].size as i64 {
+                                    cur &= ~(1u64 << sb);
+                                }
+                            }
+                        }
+                    }
+                    if (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 {
+                        let qb = self.pder[t.b as usize] as usize;
+                        if qb < nsl_all && sbit[qb] < 64 {
+                            cur |= 1u64 << sbit[qb] as u64;
+                        }
+                    }
+                    continue;
+                }
+                if t.op == O_MEMSET && (t.aux & MEM_VOLATILE) == 0 {
+                    if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 {
+                        let qa = self.pder[t.a as usize];
+                        if qa as usize < nsl_all && sbit[qa as usize] < 64 {
+                            let sb = sbit[qa as usize] as u64;
+                            if (cur >> sb & 1) == 0 {
+                                b.insts[i as usize] = dead_inst;
+                                killed = true;
+                                continue;
+                            }
+                            if b.insts[t.a as usize].op == O_SLOTADDR {
+                                if let Some(sz) = int_bits(b, t.c) {
+                                    if sz >= b.slots[qa as usize].size as u64 {
+                                        cur &= ~(1u64 << sb);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if t.op == O_PTRADD {
+                    continue;
+                }
+                if t.op == O_MEMCPY && (t.aux & MEM_VOLATILE) == 0 {
+                    if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 {
+                        let qa = self.pder[t.a as usize];
+                        if qa as usize < nsl_all && sbit[qa as usize] < 64 {
+                            let sb = sbit[qa as usize] as u64;
+                            if (cur >> sb & 1) == 0 {
+                                let src_local = (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 && self.pder[t.b as usize] != NONE;
+                                let zero_len = int_bits(b, t.c) == Some(0);
+                                if src_local || zero_len {
+                                    b.insts[i as usize] = dead_inst;
+                                    killed = true;
+                                    continue;
+                                }
+                            }
+                            if b.insts[t.a as usize].op == O_SLOTADDR {
+                                if let Some(sz) = int_bits(b, t.c) {
+                                    if sz >= b.slots[qa as usize].size as u64 {
+                                        cur &= ~(1u64 << sb);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 {
+                        let qb = self.pder[t.b as usize];
+                        if qb as usize < nsl_all && sbit[qb as usize] < 64 {
+                            cur |= 1u64 << sbit[qb as usize] as u64;
+                            let mut dst_w: usize = 0;
+                            for w in 0..nw {
+                                if w_slot[w] != qb {
+                                    w_slot[dst_w] = w_slot[w];
+                                    w_lo[dst_w] = w_lo[w];
+                                    w_hi[dst_w] = w_hi[w];
+                                    dst_w += 1;
+                                }
+                            }
+                            nw = dst_w;
+                        }
+                    }
+                    continue;
+                }
+                let u0 = self.ops_at[i as usize];
+                let u1 = self.ops_at[i as usize + 1];
+                let mut touched: u64 = 0;
+                for u in u0..u1 {
+                    let v = self.ops[u as usize];
+                    if (v & (VPARAM | VFLAG)) == 0 && v < ni32 {
+                        let q = self.pder[v as usize];
+                        if q as usize < nsl_all && sbit[q as usize] < 64 {
+                            let sb = sbit[q as usize] as u64;
+                            cur |= 1u64 << sb;
+                            touched |= 1u64 << sb;
+                        }
+                    }
+                }
+                if touched != 0 && nw != 0 {
+                    let mut dst_w: usize = 0;
+                    for w in 0..nw {
+                        if (touched >> sbit[w_slot[w] as usize] as u64 & 1) == 0 {
+                            w_slot[dst_w] = w_slot[w];
+                            w_lo[dst_w] = w_lo[w];
+                            w_hi[dst_w] = w_hi[w];
+                            dst_w += 1;
+                        }
+                    }
+                    nw = dst_w;
+                }
+            }
+        }
+        if !killed {
+            return false;
+        }
+        self.renumber(pk, b);
+        return true;
+    }
+
     fn dedup_tails(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked || b.blocks.len() < 3 {
             return false;
@@ -11714,6 +12005,34 @@ extend Opt {
             }
             if r.is_some() {
                 b.insts[i as usize] = iconst(t.ty, r.unwrap());
+                return VNONE;
+            }
+            // Canonicalize comparisons against 1 (or 0-ordering) on a proven 0/1 value (`hi == 1`)
+            // to equality against 0 so backends emit single-instruction `cbz`/`cbnz`.
+            if x == Some(1u64) && at != T_I128 {
+                let mut ncond: u16 = 0xFFFF;
+                if (c == C_EQ || c == C_NE) && kv == 1 {
+                    ncond = ast::pick(c == C_EQ, C_NE, C_EQ);
+                } else if (c == C_ULT || c == C_UGE) && kv == 1 {
+                    ncond = ast::pick(c == C_ULT, C_EQ, C_NE);
+                } else if (c == C_ULE || c == C_UGT) && kv == 0 {
+                    ncond = ast::pick(c == C_ULE, C_EQ, C_NE);
+                }
+                if ncond != 0xFFFF {
+                    let b0 = b.blocks[0];
+                    let lim0 = (b0.start + b0.len).min(b.insts.len() as u32);
+                    let mut z = VNONE;
+                    for q in b0.start..lim0 {
+                        let qi = b.insts[q as usize];
+                        if qi.op == O_ICONST && qi.ty == at && qi.a == 0 && qi.b == 0 {
+                            z = q;
+                            break;
+                        }
+                    }
+                    if z != VNONE {
+                        b.insts[i as usize] = Inst { op: O_ICMP, ty: t.ty, aux: ncond, a: t.a, b: z, c: VNONE };
+                    }
+                }
             }
         }
         return VNONE;

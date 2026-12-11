@@ -4744,7 +4744,7 @@ b6(v11: i64):
     // f: two copies into its homes, two in and out of the call per round, the result back to x0; scan:
     // two into its homes, the result back to x0, two arguments, the call's result into its parameter's
     // register.
-    assert_eq(elf_text_count(&obj, 0x7FE0FFE0, 0x2A0003E0), 11);
+    assert_eq(elf_text_count(&obj, 0x7FE0FFE0, 0x2A0003E0), 10);
     obj.truncate(0);
     assert(
         object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj),

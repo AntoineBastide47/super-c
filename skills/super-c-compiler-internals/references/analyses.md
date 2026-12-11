@@ -83,7 +83,8 @@ unchanged):
 | Register plan segments, per-block `bmask`/`solo`, rare-call saves, `dead_past` | `Live::assign`, `Live::pasts` | `Live` (`seg_*`, `sin*`, `bmask`, `solo`, `past_*`) | next plan or layout change |
 | Frame slot live spans and shared offsets | `Live::place_slots` | `Live.spans`, generator `slot_off` | body |
 | Join-block inherited register state and active segment state | `place::Core::join_tables`, `seg_reset` | `Core` | each body compilation |
-| Call tables (returning, clobbering, rare, register-preserving tick thunks), per-block register caps (`jcap`/`scap`/`tcap`), intrinsic register overrides | generator `call_tables`, `needs`/`plan_homes`, `call_over` | `Gen` / `Live` (`cfirst`/`clast`, `jcap`/`scap`, `cover`) | body / plan |
+| Call tables (returning, clobbering, rare, register-preserving tick thunks), call-arg register hints, per-block register caps (`jcap`/`scap`/`tcap`), intrinsic register overrides | generator `call_tables`, `gc::plan_call_hints` (`src/codegen/gen_core.spc`), `needs`/`plan_homes`, `call_over` | `Gen` / `Live` (`cfirst`/`clast`, `ch_at`/`ch_val`, `jcap`/`scap`, `cover`) | body / plan |
+| Narrow zero-extension CFG fixpoint (`clean_z`) | `place::Core::plan_clean_z` (`src/codegen/place.spc`) | `Core.clean_z` | body |
 | Special op flags, stack canary, ABI call layouts, intrinsic templates, object symbols | `lv::op_flags`, `lver::protected`, `cc::classify`, `intrin::of_symbols`, `osym_of` | `Gen` (`place::Osyms` pooled per object) | body / object |
 | Wasm structured control flow (idom, loop headers, forward edges) | `codegen::structure::Shape::run` | `Shape` | body |
 

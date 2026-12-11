@@ -249,6 +249,7 @@ pub(package) struct Lower {
     lays: Map<u64, u32>, // the body's layout records by content hash
     var_ty: Vector<u8>,
     spc: u32, // the safepoint counter's variable, NONE without one
+    tick_val: Value, // last `tick(true)` result (proven 0 or 1), VNONE when none
     defs: Map<u64, Value>,
     cv: Vector<u64>, // per variable: view << 32 | its value at the current point, valid in view `view`
     view: u32, // the run of blocks lowered last, each the one predecessor of the next
@@ -309,6 +310,7 @@ extend Lower {
             tg_env: NONE,
             ind_t: TYPE_NONE,
             spc: NONE,
+            tick_val: VNONE,
             loc_line: NONE,
             ret_ptr: VNONE,
             env: VNONE,
@@ -2461,6 +2463,7 @@ extend Lower {
         self.li.truncate(0);
         self.var_ty.truncate(0);
         self.spc = NONE;
+        self.tick_val = VNONE;
         self.defs.clear_keeping(KEEP_SLOTS);
         self.phis.truncate(0);
         self.phi_ops.truncate(0);
@@ -8393,7 +8396,9 @@ extend Lower {
         if !cancel {
             return z;
         }
-        return self.load(T_I32, r, 0, false);
+        let rv = self.load(T_I32, r, 0, false);
+        self.tick_val = rv;
+        return rv;
     }
 }
 
@@ -8551,7 +8556,11 @@ extend Lower {
             let to = pr as u32;
             let ec = self.edge(self.lblk[to as usize], self.cur, to);
             let ed = self.edge(self.lblk[t.t0 as usize], self.cur, t.t0);
-            let eq = self.icmp(C_EQ, v, self.iconst(self.vty(v), cv as u64));
+            let eq = if cv == 1 && v == self.tick_val {
+                self.icmp(C_NE, v, self.iconst(self.vty(v), 0))
+            } else {
+                self.icmp(C_EQ, v, self.iconst(self.vty(v), cv as u64))
+            };
             let _ = self.inst(O_BR, T_NONE, 0, eq, ec, ed);
             return true;
         }

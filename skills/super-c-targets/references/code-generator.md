@@ -21,7 +21,8 @@ set.
      rare/late-frame blocks last) and records folded use lists (`uses_of`) and next-use cursors
      (`Live::advance` after each instruction; eviction prefers clean registers, then farthest next use).
 2. **Frame layout (`Live::place_slots`)**:
-   - Outgoing stack arguments, LIR slots (non-escaping slots with disjoint single-block or
+   - Outgoing stack arguments, LIR slots (small slots `<= 64` B placed before large slots so small
+     locals stay in short `[sp, #imm]` range; non-escaping slots with disjoint single-block or
      multi-block CFG live ranges share bytes), spill slots, then callee-saved registers and
      frame pointer.
 3. **Register plan (`Live::assign`)**:
@@ -97,11 +98,15 @@ function. Never emit wrong machine code.
 
 - A comparison moves down next to its branch.
 - **arm64:** `tst` for power-of-two bounds, `eor` for the top bit, zero-register stores,
-  per-physical-register clean-bit tracking (`RegTrack.zbits[32]`) to skip redundant zero
-  extensions, bottom-up IPRA across module SCCs and same-part pieces (`src/driver/emit.spc`,
-  `a64gen.spc`), and at `opt >= 2` a release-only flat-array MIR optimizer (`src/target/a64mir.spc`:
-  copy/zero prop, dead-write elim, flag/branch fusion, store-to-load fwd/CSE, `ldp`/`stp` pairing,
-  pre/post-index folding, local list scheduling, per-CSR shrink-wrap, cold-only outlining).
+  per-physical-register clean-bit tracking (`RegTrack.zbits[32]`) plus CFG-wide narrow
+  zero-extension analysis (`Core::plan_clean_z` in `src/codegen/place.spc`) to skip redundant
+  zero extensions and narrow masks, post-RA block layout (`reorder_blocks`), branch cleanup with
+  conditional epilogue branches (`cleanup_branches`), within-function tail merging (`merge_tails`),
+  bottom-up IPRA across module SCCs and same-part pieces (`src/driver/emit.spc`, `a64gen.spc`),
+  and at `opt >= 2` a release-only flat-array MIR optimizer (`src/target/a64mir.spc`: copy/zero
+  prop, CFG branch-narrowed `zbits`, dead-write elim, flag/branch/`ccmp` fusion, store-to-load
+  fwd/CSE, `ldp`/`stp` pairing including `[x29, #-off]` OOB stack pairing/folding, pre/post-index
+  folding, local list scheduling, per-CSR shrink-wrap, cold-only outlining).
 - **x86-64:** `btc` for the top bit; rewind emitted code only through `cut`.
 - **Both:** redundant copy-backs are skipped.
 

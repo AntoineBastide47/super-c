@@ -2757,8 +2757,13 @@ pub(package) fn batch_mod_path(file: str, root: str, alt: str) String {
 /// Like package_load, but the root module is an in-memory source STRING (path "main"), with no user-import
 /// recursion. The source lexes first, as a real build loads its root before the prelude, so whether it
 /// names a vector decides the vector backend; the module is appended LAST, after the prelude: the user
-/// module is always `p.modules.len() - 1`. Used by tests.
+/// module is always `p.modules.len() - 1`. Honors `set_load_target` when set, else the host arch.
 pub(package) fn package_from_source(src: str, std_dir: str, target: i32) Package {
+    if unsafe G_ARCH >= 0 {
+        let mut p = prelude_package_for(std_dir, target, unsafe G_ARCH, unsafe G_FEATURES, source_names_vectors(src));
+        p.add_source_module(src, target);
+        return p;
+    }
     return package_from_source_arch(src, std_dir, target, unsafe shim::sc_host_arch());
 }
 
@@ -2782,9 +2787,13 @@ pub(package) fn source_names_vectors(src: str) bool {
 /// `target` and instruction set `arch`, with the vector backend when `vectors` (the source names a
 /// vector). `Package::add_source_module` appends the source.
 pub(package) fn prelude_package_arch(std_dir: str, target: i32, arch: i32, vectors: bool) Package {
+    return prelude_package_for(std_dir, target, arch, tgt::baseline(target, arch), vectors);
+}
+
+fn prelude_package_for(std_dir: str, target: i32, arch: i32, features: cf::CpuFeatureSet, vectors: bool) Package {
     let mut p = package_base(".", "", std_dir, Vector::<String>::new(), Vector::<String>::new());
     p.arch = arch;
-    p.features = tgt::baseline(target, arch);
+    p.features = features;
     p.load_prelude(std_dir, target, vectors);
     p.seed_core();
     p.bind_types();

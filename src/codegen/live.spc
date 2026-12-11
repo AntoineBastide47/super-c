@@ -457,7 +457,7 @@ pub(package) struct Live {
     // value its range's first and last ordinals, its weight and its uses by instructions and edges; the
     // candidates by start, the values holding a register, and the count per file and home.
     pub(package) base: Vector<u32>,
-    freq: Vector<u64>, // per block, `frequencies`
+    pub(package) freq: Vector<u64>, // per block, `frequencies`
     // `frequencies`: per block, what its entering edges bring; per reverse postorder number, its block; a
     // terminator's edges.
     fmass: Vector<u64>,
@@ -484,6 +484,14 @@ pub(package) struct Live {
     pub(package) segd: Vector<bool>,
     pub(package) seg_mem: Vector<bool>,
     pub(package) seg_past: Vector<bool>,
+    /// Per value (empty: none), whether its partial-segment stack home is sunk from its definition
+    /// onto segment-exit edges (`sunk_at` / `sunk_s`) instead of stored at definition.
+    pub(package) seg_sink: Vector<bool>,
+    /// Per layout position (`0..=order.len()`), the `(edge, seg)` entries in `sunk_ed`/`sunk_s`
+    /// whose partial-segment values store to their stack home on that outgoing edge (empty: none).
+    pub(package) sunk_at: Vector<u32>,
+    pub(package) sunk_ed: Vector<u32>,
+    pub(package) sunk_s: Vector<u32>,
     /// Per segment its register (the generator's number), and per layout position the registers that hold
     /// a value of the plan somewhere in its block.
     pub(package) seg_r: Vector<u8>,
@@ -497,6 +505,10 @@ pub(package) struct Live {
     /// (the result's register for a returned value), REG_NONE for none: the plan gives it that one when it
     /// can.
     pub(package) rhint: Vector<u8>,
+    /// Frequency-weighted call-argument, call-return, and return hints per value (`ch_at[x]..ch_at[x+1]`
+    /// into `ch_val`, each `(weight << 8) | reg`), built by the generator before `assign`.
+    pub(package) ch_at: Vector<u32>,
+    pub(package) ch_val: Vector<u64>,
     /// Per instruction (the generator's, before `assign`; empty: none), the argument a call writes its
     /// result over (an intrinsic's template that writes the register both arrive in, which the generator
     /// renames when the argument ends there: `over`), COVER_ALL for a call the generator makes (it reads
@@ -527,6 +539,8 @@ pub(package) struct Live {
     pub(package) vseg: Vector<u32>,
     pub(package) vnext: Vector<u32>,
     sgen: u32,
+    lgen: u32,
+    lcache_x: u32,
     // What a callee-saved register the body does not save yet costs the value that takes it (`assign`):
     // SAVE_COST, less in a body that sets its frame up on the edges into the blocks of `after` alone.
     save: u64,
@@ -665,7 +679,7 @@ pub(package) struct Live {
 
 extend Live {
     pub(package) const fn new() Live {
-        return Live { ret_regs: NONE, save: SAVE_COST, ep_head: NONE };
+        return Live { ret_regs: NONE, save: SAVE_COST, ep_head: NONE, lcache_x: NONE };
     }
 
     /// The value index of `v`.
@@ -3715,18 +3729,24 @@ extend Live {
                 }
             }
         }
-        // The slots of their own bytes, then the others by block and first access.
+        // Small dedicated slots (<= 64 B) first so scalars and small structs sit in low `[sp, #0..#504]`
+        // pairable range, then single-block shared slots, then large dedicated slots (> 64 B).
         let mut end = at;
         sp.order.truncate(0);
+        let mut has_large_ded = false;
         for k in 0..ns {
             let al = self.slot_al[k];
             if al == 0 {
                 continue;
             }
             if !share || sp.own[k] || sp.blk[k] == NONE || sp.blk[k] == SPAN_BLOCKS {
-                end = end + al - 1 & ~(al - 1);
-                off[k] = end;
-                end += b.slots[k].size;
+                if b.slots[k].size <= 64 {
+                    end = end + al - 1 & ~(al - 1);
+                    off[k] = end;
+                    end += b.slots[k].size;
+                } else {
+                    has_large_ded = true;
+                }
             } else {
                 sp.order.push(sp.first[k] as u64 << 32 | k as u64);
             }
@@ -3774,6 +3794,19 @@ extend Live {
             sp.live.push(sp.last[k] as u64 << 32 | k as u64);
             self.slot_end.set(k, sp.last[k]);
         }
+        if has_large_ded {
+            for k in 0..ns {
+                let al = self.slot_al[k];
+                if al == 0 || b.slots[k].size <= 64 {
+                    continue;
+                }
+                if !share || sp.own[k] || sp.blk[k] == NONE || sp.blk[k] == SPAN_BLOCKS {
+                    top = top + al - 1 & ~(al - 1);
+                    off[k] = top;
+                    top += b.slots[k].size;
+                }
+            }
+        }
         return top;
     }
 
@@ -3784,19 +3817,24 @@ extend Live {
         let nb = b.blocks.len();
         let sp = &mut self.spans;
         sp.multi_colored = true;
-        // Dedicated bytes for escaped or unaccessed live slots, and dense id `0..m` for colorable ones.
+        // Small dedicated slots (<= 64 B) first, dense id `0..m` for colorable ones, large dedicated (> 64 B) last.
         let mut end = at;
         fill(&mut sp.c_id, ns, NONE);
         sp.c_slot.truncate(0);
+        let mut has_large_ded = false;
         for k in 0..ns {
             let al = self.slot_al[k];
             if al == 0 {
                 continue;
             }
             if sp.esc[k] || sp.blk[k] == NONE {
-                end = end + al - 1 & ~(al - 1);
-                off[k] = end;
-                end += b.slots[k].size;
+                if b.slots[k].size <= 64 {
+                    end = end + al - 1 & ~(al - 1);
+                    off[k] = end;
+                    end += b.slots[k].size;
+                } else {
+                    has_large_ded = true;
+                }
             } else {
                 sp.c_id[k] = sp.c_slot.len() as u32;
                 sp.c_slot.push(k as u32);
@@ -4138,13 +4176,19 @@ extend Live {
             }
         }
 
-        // Greedy packing in descending `(size, align)` order at lowest non-overlapping aligned offset >= `base`.
+        // Greedy packing: small slots (<= 64 B) before large slots (> 64 B) so small locals sit in
+        // `[sp, #0..#504]` pairable range; within each bucket descending `(size, align)` keeps packing tight.
         sp.order.truncate(0);
         for ci in 0..m {
             let s = sp.c_slot[ci] as usize;
-            let sz_inv = (~b.slots[s].size & 0xFFFFFFFF) as u64;
+            let big: u64 = if b.slots[s].size > 64 {
+                1u64 << 63
+            } else {
+                0u64
+            };
+            let sz_inv = (~b.slots[s].size & 0x7FFFFFFF) as u64;
             let al_inv = (~self.slot_al[s] & 0xFFFF) as u64;
-            sp.order.push(sz_inv << 32 | al_inv << 16 | ci as u64);
+            sp.order.push(big | sz_inv << 32 | al_inv << 16 | ci as u64);
         }
         sp.order.sort();
         sp.placed.truncate(0);
@@ -4177,6 +4221,19 @@ extend Live {
             off[s] = o;
             top = top.max(o + size);
             sp.placed.push(ci as u32);
+        }
+        if has_large_ded {
+            for k in 0..ns {
+                let al = self.slot_al[k];
+                if al == 0 || b.slots[k].size <= 64 {
+                    continue;
+                }
+                if sp.esc[k] || sp.blk[k] == NONE {
+                    top = top + al - 1 & ~(al - 1);
+                    off[k] = top;
+                    top += b.slots[k].size;
+                }
+            }
         }
         return top;
     }
@@ -5727,6 +5784,10 @@ extend Live {
         return self.held(x, q);
     }
 
+    pub(package) const fn seg_sink_at(self: &Self, x: u32) bool {
+        return x as usize < self.seg_sink.len() && self.seg_sink[x as usize];
+    }
+
     /// Whether `plan` gave no register to a used value that `want` asked one for, in a block the layout
     /// does not put last (`after`).
     pub(package) const fn homeless(self: &Self, want: &Vector<u8>) bool {
@@ -6540,7 +6601,7 @@ extend Live {
 }
 
 // The most a candidate's weight counts in `Live::assign`'s order.
-const SEG_WT: u64 = (1u64 << 40) - 1;
+pub(package) const SEG_WT: u64 = (1u64 << 40) - 1;
 // What a load on one of a terminator's several edges weighs against a load in a block (`Live::edge_load`),
 // unless the edge enters the block the layout puts next: the edge takes a block of its own, with a jump,
 // that the layout puts out of line. Measured on the compiler's build of itself: 2, 3, 5 and 8 each ran
@@ -6678,6 +6739,11 @@ extend Live {
         self.segd.truncate(0);
         self.seg_mem.truncate(0);
         self.seg_past.truncate(0);
+        self.seg_sink.truncate(0);
+        self.sunk_at.truncate(0);
+        self.sunk_ed.truncate(0);
+        self.sunk_s.truncate(0);
+        self.lcache_x = NONE;
         fill(&mut self.bmask, np, 0);
         fill(&mut self.solo, np, 0);
         fill(&mut self.base, np + 1, 0);
@@ -6766,7 +6832,9 @@ extend Live {
                                     continue;
                                 }
                             }
-                            self.kw[y] = self.kw[y].max(self.kw[a as usize]);
+                            if h == NONE || same_loop {
+                                self.kw[y] = self.kw[y].max(self.kw[a as usize]);
+                            }
                         } else if same_loop {
                             let ax = ni + (a & ~VPARAM) as usize;
                             if ax != y && self.kw[ax] > self.wt[ax] && self.kw[ax] > self.kw[y] + 1 {
@@ -7043,7 +7111,7 @@ extend Live {
             // those other blocks (`quiet_out`).
             let bound = self.after.len() != 0 && !self.after[self.def_blk[x] as usize];
             let stay = if bound && entry && x - ni - e0 < 64 && (self.quiet_out >> (x - ni - e0) as u64 & 1) != 0 && (own & own - 1) == 0 {
-                own & sets.xa
+                own & (sets.xa | sets.xw)
             } else {
                 0
             };
@@ -7125,7 +7193,11 @@ extend Live {
                 // unplaced back-edge step's loop range (preserving cost tier) so the step can coalesce.
                 let mut pick_all = all;
                 if self.greedy && (all & all - 1) != 0 {
-                    let bb = self.back_busy(b, x as u32, dp, all);
+                    let mut hmask: u64 = 0;
+                    for hi in 0..self.hq.len() {
+                        hmask |= 1u64 << (self.hq[hi] & 0xFF);
+                    }
+                    let bb = self.back_busy(b, x as u32, dp, all) & ~hmask;
                     let compat = all & ~bb;
                     if compat != 0 {
                         let keep_tier = if (all & ~cs) != 0 {
@@ -7150,9 +7222,10 @@ extend Live {
                         }
                     }
                 }
-                // In call-bearing bodies, avoid spending scarce callee-saved registers for truly cold
-                // rare-block calls when a caller-saved register is available for the whole live range.
-                let cold_only = self.kc[np] != 0 && (pick_all & (sets.xs | sets.xw)) != 0 && rare < FREQ_ENTRY / 4;
+                // In call-bearing bodies, avoid spending a *fresh* callee-saved register for truly cold
+                // rare-block calls when a caller-saved register is available for the whole live range;
+                // an already-saved CSR (`cused`) costs nothing and saves `save_scratch` spills.
+                let cold_only = self.kc[np] != 0 && (pick_all & (sets.xs | sets.xw)) != 0 && (pick_all & sets.xc & cused) == 0 && rare < FREQ_ENTRY / 4;
                 let r = if rare != 0 && !cold_only {
                     self.pick_kept(pick_all, sets, cused, rare, bare >= self.save, pinm)
                 } else {
@@ -7185,7 +7258,12 @@ extend Live {
             if bound && self.frame_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stay, whole, &mut cused) || whole {
                 continue;
             }
-            let (br, gain) = self.pick_span(b, dp, st, any, sets, cused, pinm);
+            let span_any = any & ~(sets.xa & 0xFFFFFFFFu64);
+            let (br, gain) = if span_any != 0 {
+                self.pick_span(b, dp, st, span_any, sets, cused, pinm)
+            } else {
+                (REG_NONE, 0u64)
+            };
             // A register over all of its blocks, from a holder idle there, when that gains more.
             if bare >= 2 * FREQ_ENTRY || in_loop_rd {
                 let r = self.evict(b, want, caps, sets, x as u32, dp, st, own, pinm, keep, bare, gain);
@@ -7499,9 +7577,14 @@ extend Live {
             self.segd.truncate(0);
             self.seg_mem.truncate(0);
             self.seg_past.truncate(0);
+            self.lgen = st;
+            self.lcache_x = NONE;
             return;
         }
+        self.lgen = st;
         self.seg_lists(b);
+        self.plan_seg_sink(b, want);
+        self.lcache_x = NONE;
     }
 
     // Spill weight of one memory access in block `k` for collective callee-saved pair opening: rare and
@@ -7539,7 +7622,9 @@ extend Live {
         for i in 0..self.lblk.len() {
             let q = self.lblk[i];
             let (first, last) = self.crossed(b, q, self.llo[i], self.lhi[i]);
-            cost += (self.ccount[last as usize] - self.ccount[first as usize]) as u64 * 2 * self.freq[self.order[q as usize] as usize];
+            cost += (self.ccount[last as usize] - self.ccount[first as usize]) as u64 * 2 * self.freq[self.order[q as usize] as usize].max(
+                1,
+            );
         }
         return cost;
     }
@@ -7579,11 +7664,24 @@ extend Live {
         }
         let nl = self.lblk.len();
         let mut mem = ast::pick(stored, self.freq[self.def_blk[x as usize] as usize], 0u64);
+        let mut stat_mem: u32 = ast::pick(stored, 1u32, 0u32);
+        let mut stat_saves: u32 = 0;
+        let mut in_loop = false;
         for i in 0..nl {
-            mem += self.lnow[i];
+            let q = self.lblk[i];
+            let bk = self.order[q as usize];
+            if self.lnow[i] != 0 {
+                mem += self.lnow[i];
+                stat_mem += 1;
+                if self.inner[bk as usize] != NONE && !self.rare[bk as usize] {
+                    in_loop = true;
+                }
+            }
+            let (first, last) = self.crossed(b, q, self.llo[i], self.lhi[i]);
+            stat_saves += (self.ccount[last as usize] - self.ccount[first as usize]) * 2;
         }
         let cost = self.saves_cost(b);
-        if cost >= mem || mem - cost <= min_gain {
+        if cost >= mem || mem - cost <= min_gain || !in_loop && stat_saves > stat_mem {
             return false;
         }
         let m = self.across(b, w, sets, x, dp, st, own, pinm, keep);
@@ -7661,7 +7759,11 @@ extend Live {
         };
         let fresh = split && (1u64 << rin as u64 & (sets.xc | sets.vc) & ~*cused) != 0;
         // A parameter that takes another register than the one it arrives in moves at the entry.
-        let moved = ast::pick(split && (out & stay) != 0, self.freq[self.def_blk[x as usize] as usize], 0u64);
+        let moved = ast::pick(
+            split && (out & stay) != 0 && (m & stay) == 0,
+            self.freq[self.def_blk[x as usize] as usize],
+            0u64,
+        );
         if m != 0 && (!split || self.saves_cost(b) + moved <= moves + ast::pick(fresh, self.save, 0u64)) {
             let r = self.pick(m, sets, *cused, false, pinm);
             fill(&mut self.lbest, nl, true);
@@ -7750,6 +7852,190 @@ extend Live {
             self.sin_at[q + 1] = self.sin_at[q];
         }
         self.sin_at[0] = 0;
+    }
+
+    // For each non-`seg_past` partial-segment value (`seg_mem`) held in a register at its definition block:
+    // if every live-in non-segment block is entered along at most one forward cold or single-exit segment-exit
+    // edge (not late, not crossing shrink-wrap), sink its stack store from definition onto that edge
+    // (`seg_sink`, `sunk_at`, `sunk_s`). If no live-in block lies outside its segments, mark `seg_sink` so no
+    // stack store is emitted.
+    fn plan_seg_sink(self: &mut Self, b: &Body, want: &Vector<u8>) {
+        let n = self.seg_mem.len();
+        let mut any = false;
+        for x in 0..n {
+            if self.segd[x] && self.seg_mem[x] && (want[x] & WANT_REMAT) == 0 {
+                any = true;
+                break;
+            }
+        }
+        if !any {
+            return;
+        }
+        let ni = b.insts.len();
+        let nv = ni + b.params.len();
+        let e0 = b.blocks[0].param_start as usize;
+        let np = self.order.len();
+        let mut pairs_q = Vector::<u32>::new();
+        let mut pairs_e = Vector::<u32>::new();
+        let mut pairs_s = Vector::<u32>::new();
+        let mut tmp_e = Vector::<u32>::new();
+        let mut tmp_s = Vector::<u32>::new();
+        let mut tmp_q = Vector::<u32>::new();
+        for x in 0..n {
+            if !self.segd[x] || !self.seg_mem[x] || (want[x] & WANT_REMAT) != 0 || x < self.seg_past.len() && self.seg_past[x] {
+                continue;
+            }
+            let d = self.def_blk[x];
+            if d == NONE || self.pos[d as usize] == NONE {
+                continue;
+            }
+            let dp = self.pos[d as usize];
+            if self.held(x as u32, dp) == NONE {
+                continue;
+            }
+            if x >= ni && x < nv && d == 0 && x - ni - e0 < self.arr_of.len() && self.arr_of[x - ni - e0] == 0 {
+                continue;
+            }
+            if x >= self.scand.len() || !self.scand[x] || self.su_at.len() <= x + 1 {
+                continue;
+            }
+            if self.lgen == 0xFFFFFFFFu32 {
+                fill(&mut self.lin, np, 0);
+                self.lgen = 0;
+            }
+            self.lgen += 1;
+            let st = self.lgen;
+            self.stack.truncate(0);
+            for k in self.su_at[x]..self.su_at[x + 1] {
+                let q = self.su[k as usize];
+                if q != dp && self.lin[q as usize] != st {
+                    self.lin[q as usize] = st;
+                    self.stack.push(q);
+                }
+            }
+            // Each reachable block enters the stack at most once.
+            while self.stack.len() != 0 {
+                let last = self.stack.len() - 1;
+                let q = self.stack[last];
+                self.stack.truncate(last);
+                let bk = self.order[q as usize];
+                for i in self.pat[bk as usize]..self.pat[bk as usize + 1] {
+                    let pp = self.pos[self.preds[i as usize] as usize];
+                    if pp != NONE && pp != dp && self.lin[pp as usize] != st {
+                        self.lin[pp as usize] = st;
+                        self.stack.push(pp);
+                    }
+                }
+            }
+            tmp_e.truncate(0);
+            tmp_s.truncate(0);
+            tmp_q.truncate(0);
+            let mut ok = true;
+            let mut exit_freq: u64 = 0;
+            let mut s = self.vseg[x];
+            while s != NONE && ok {
+                let a = self.seg_a[s as usize];
+                let end_b = self.seg_b[s as usize];
+                let base = self.seg_at[s as usize];
+                for q in a..end_b + 1 {
+                    if !self.gpool[(base + q - a) as usize] {
+                        continue;
+                    }
+                    let kb = self.order[q as usize];
+                    let t = term(b, kb);
+                    for ei in 0..edge_count(t) {
+                        let ed = edge_of(b, t, ei);
+                        let tk = b.edge_target(ed);
+                        let tq = self.pos[tk as usize];
+                        if tq == NONE || tq == dp || self.lin[tq as usize] != st {
+                            continue;
+                        }
+                        if self.held(x as u32, tq) != NONE {
+                            continue;
+                        }
+                        let mut dup = false;
+                        for j in 0..tmp_e.len() {
+                            if tmp_q[j] == q && tmp_e[j] == ed && tmp_s[j] == s {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if dup {
+                            continue;
+                        }
+                        if tq <= q || self.late_index(kb, ed) != NONE || self.after.len() != 0 && self.after[kb as usize] != self.after[tk as usize] || tmp_e.len() >= 1 {
+                            ok = false;
+                            break;
+                        }
+                        exit_freq += self.edge_freq(b, kb, tk);
+                        tmp_e.push(ed);
+                        tmp_s.push(s);
+                        tmp_q.push(q);
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                s = self.vnext[s as usize];
+            }
+            if !ok {
+                continue;
+            }
+            if tmp_e.len() == 0 {
+                if self.seg_sink.len() == 0 {
+                    fill(&mut self.seg_sink, n, false);
+                }
+                self.seg_sink[x] = true;
+                continue;
+            }
+            let ek = self.order[tmp_q[0] as usize];
+            let etk = b.edge_target(tmp_e[0]);
+            let cold_or_jmp = edge_count(term(b, ek)) == 1 || self.rare[etk as usize] || exit_freq * 4 <= self.freq[d as usize];
+            if exit_freq >= self.freq[d as usize] || !cold_or_jmp {
+                continue;
+            }
+            if self.seg_sink.len() == 0 {
+                fill(&mut self.seg_sink, n, false);
+            }
+            self.seg_sink[x] = true;
+            for j in 0..tmp_e.len() {
+                let ed = tmp_e[j];
+                let seg = tmp_s[j];
+                let q = tmp_q[j];
+                self.solo[q as usize] &= ~(1u64 << self.seg_r[seg as usize] as u64);
+                pairs_q.push(q);
+                pairs_e.push(ed);
+                pairs_s.push(seg);
+            }
+        }
+        if pairs_e.len() == 0 {
+            return;
+        }
+        fill(&mut self.sunk_at, np + 1, 0);
+        for j in 0..pairs_q.len() {
+            self.sunk_at[pairs_q[j] as usize] += 1;
+        }
+        let mut acc: u32 = 0;
+        for q in 0..np {
+            let c = self.sunk_at[q];
+            self.sunk_at[q] = acc;
+            acc += c;
+        }
+        self.sunk_at[np] = acc;
+        fill(&mut self.sunk_ed, acc as usize, 0);
+        fill(&mut self.sunk_s, acc as usize, 0);
+        for j in 0..pairs_q.len() {
+            let q = pairs_q[j] as usize;
+            let at = self.sunk_at[q] as usize;
+            self.sunk_ed[at] = pairs_e[j];
+            self.sunk_s[at] = pairs_s[j];
+            self.sunk_at[q] += 1;
+        }
+        for q0 in 0..np {
+            let q = np - 1 - q0;
+            self.sunk_at[q + 1] = self.sunk_at[q];
+        }
+        self.sunk_at[0] = 0;
     }
 
     // `su`, `sul`: per value of `scand` (of `n`), the layout positions of the blocks that read it, in order,
@@ -7884,6 +8170,56 @@ extend Live {
             return self.sul[lo];
         }
         return NONE;
+    }
+
+    /// Whether value `x` is live into the block at layout position `sp`: exact predecessor BFS over
+    /// `su`/`pat`/`preds` (reusing `lin`/`sgen`/`stack` with a one-value cache) for `scand` values,
+    /// falling back conservatively to the layout interval `(dp, end]` otherwise.
+    pub(package) fn live_in_pos(self: &mut Self, x: u32, sp: u32) bool {
+        let d = self.def_blk[x as usize];
+        if d == NONE || self.pos[d as usize] == NONE {
+            return false;
+        }
+        let dp = self.pos[d as usize];
+        if sp <= dp || sp > self.end[x as usize] {
+            return false;
+        }
+        let np = self.order.len();
+        if x as usize >= self.scand.len() || !self.scand[x as usize] || self.su_at.len() <= x as usize + 1 || self.lin.len() < np {
+            return true;
+        }
+        if self.lcache_x != x {
+            if self.lgen == 0xFFFFFFFFu32 {
+                fill(&mut self.lin, np, 0);
+                self.lgen = 0;
+            }
+            self.lgen += 1;
+            let st = self.lgen;
+            self.stack.truncate(0);
+            for k in self.su_at[x as usize]..self.su_at[x as usize + 1] {
+                let q = self.su[k as usize];
+                if q != dp && self.lin[q as usize] != st {
+                    self.lin[q as usize] = st;
+                    self.stack.push(q);
+                }
+            }
+            // Each reachable block enters the stack at most once.
+            while self.stack.len() != 0 {
+                let last = self.stack.len() - 1;
+                let q = self.stack[last];
+                self.stack.truncate(last);
+                let bk = self.order[q as usize];
+                for i in self.pat[bk as usize]..self.pat[bk as usize + 1] {
+                    let pp = self.pos[self.preds[i as usize] as usize];
+                    if pp != NONE && pp != dp && self.lin[pp as usize] != st {
+                        self.lin[pp as usize] = st;
+                        self.stack.push(pp);
+                    }
+                }
+            }
+            self.lcache_x = x;
+        }
+        return self.lin[sp as usize] == self.lgen;
     }
 
     /// The value of value index `x` of `b`; VNONE when out of range.
@@ -8212,12 +8548,26 @@ extend Live {
             } else if self.clob_at.len() == self.order.len() + 1 {
                 m |= s & ~self.clob_in(b, q, lo, hi, false);
             }
+            let has_rare = self.rat.len() == self.order.len() + 1 && self.rat[q as usize] != self.rat[q as usize + 1] && self.rare_cost(
+                b,
+                q,
+                lo,
+                hi,
+            ) != 0;
             if wd != 0 {
                 if self.calm(b, q, lo, hi, true, false) || past && self.calls_alone(b, q, lo, hi) {
-                    m |= wd;
+                    if !past && has_rare && self.clob_at.len() == self.order.len() + 1 {
+                        m |= wd & ~self.clob_in(b, q, lo, hi, true);
+                    } else {
+                        m |= wd;
+                    }
                 } else if self.clob_at.len() == self.order.len() + 1 {
                     m |= wd & ~self.clob_in(b, q, lo, hi, true);
                 }
+            }
+            let wa_gp = sets.xa & 0xFFFFFFFFu64;
+            if wa_gp != 0 && !past && !vf && self.calm(b, q, lo, hi, true, false) && !has_rare {
+                m |= wa_gp;
             }
         }
         if vf && (w & WANT_UPPER) != 0 {
@@ -8308,7 +8658,10 @@ extend Live {
             // arguments of the terminator, which its moves read.
             let mut mine = epm;
             let mut others: u64 = 0;
-            for e in 0..edge_count(t) {
+            let mut my_val: Value = VNONE;
+            let mut my_same = true;
+            let ne = edge_count(t);
+            for e in 0..ne {
                 let ed = edge_of(b, t, e);
                 for ja in 0..b.edge_nargs(ed) {
                     let a = self.arg(b, ed, ja);
@@ -8330,10 +8683,48 @@ extend Live {
                     }
                     if b.edge_target(ed) == k && ja == j {
                         mine |= r;
+                        if my_val == VNONE {
+                            my_val = a;
+                        } else if my_val != a {
+                            my_same = false;
+                        }
                     } else {
                         others |= r;
                     }
                 }
+            }
+            // When another edge of the same terminator already passes the exact same value `my_val`
+            // into a placed parameter `y2` (whose register sits in `part[d]`), sharing that register
+            // lets both edges use the same target register without conflict.
+            if my_same && my_val != VNONE && ne > 1 {
+                let mut cand_same: u64 = 0;
+                let mut cand_diff: u64 = 0;
+                for e in 0..ne {
+                    let ed = edge_of(b, t, e);
+                    let tk2 = b.edge_target(ed);
+                    let pt2 = self.pos[tk2 as usize];
+                    if pt2 == NONE {
+                        continue;
+                    }
+                    let ps2 = b.blocks[tk2 as usize].param_start;
+                    for ja in 0..b.edge_nargs(ed) {
+                        if tk2 == k && ja == j {
+                            continue;
+                        }
+                        let y2 = ni + ps2 + ja;
+                        let s2 = self.held(y2, pt2);
+                        if s2 == NONE {
+                            continue;
+                        }
+                        let r2 = 1u64 << self.seg_r[s2 as usize] as u64;
+                        if self.arg(b, ed, ja) == my_val {
+                            cand_same |= r2;
+                        } else {
+                            cand_diff |= r2;
+                        }
+                    }
+                }
+                mine |= cand_same & ~cand_diff & ~self.thru[pp as usize] & ~others;
             }
             // A parameter of the signature that holds its arrival register past the terminator's reads.
             let mut pins: u64 = 0;
@@ -8544,14 +8935,44 @@ extend Live {
                     let s = self.held(ax, pp);
                     if s != NONE {
                         self.hint(self.seg_r[s as usize], f);
-                        continue;
-                    }
-                    // A parameter of the signature, or a part of one, the plan has not placed: the register
-                    // it arrives in.
-                    if self.vseg[ax as usize] == NONE {
+                    } else if self.vseg[ax as usize] == NONE {
+                        // A parameter of the signature, or a part of one, the plan has not placed: the register
+                        // it arrives in.
                         let m = self.arrival(b, ax);
                         if m != 0 && (m & m - 1) == 0 {
                             self.hint(m.trailing_zeros() as u8, f);
+                        }
+                        if ax as usize + 1 < self.ch_at.len() {
+                            for ci in self.ch_at[ax as usize]..self.ch_at[ax as usize + 1] {
+                                let e = self.ch_val[ci as usize];
+                                let hw = (e >> 8).min(f / 2 + 1);
+                                self.hint((e & 0xFF) as u8, hw);
+                            }
+                        }
+                    }
+                    // Sibling edge of `t` passing the exact same value to an already-placed parameter.
+                    let av = self.arg(b, ed, j);
+                    let ne2 = edge_count(t);
+                    if ne2 > 1 {
+                        for e2 in 0..ne2 {
+                            let ed2 = edge_of(b, t, e2);
+                            let tk2 = b.edge_target(ed2);
+                            let pt2 = self.pos[tk2 as usize];
+                            if pt2 == NONE {
+                                continue;
+                            }
+                            let ps2 = b.blocks[tk2 as usize].param_start;
+                            for j2 in 0..b.edge_nargs(ed2) {
+                                if tk2 == k && j2 == j {
+                                    continue;
+                                }
+                                if self.arg(b, ed2, j2) == av {
+                                    let s2 = self.held(ni + ps2 + j2, pt2);
+                                    if s2 != NONE && (s == NONE || self.seg_r[s2 as usize] != self.seg_r[s as usize]) {
+                                        self.hint(self.seg_r[s2 as usize], f);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -8600,10 +9021,18 @@ extend Live {
                             self.hint(self.seg_r[s as usize], f);
                         } else if self.vseg[y as usize] == NONE {
                             // That parameter has no register yet: the one a parameter of the signature that
-                            // another edge passes it arrives in (the least reason).
+                            // another edge passes it arrives in (the least reason), or its call/return hint.
                             let c = self.arrives(b, tk, j);
                             if c != REG_NONE {
                                 self.hint(c, 1);
+                            }
+                            if y as usize + 1 < self.ch_at.len() {
+                                let ef = self.edge_freq(b, k, tk).min(self.freq[tk as usize]);
+                                for ci in self.ch_at[y as usize]..self.ch_at[y as usize + 1] {
+                                    let e = self.ch_val[ci as usize];
+                                    let hw = (e >> 8).min(ef / 2 + 1);
+                                    self.hint((e & 0xFF) as u8, hw);
+                                }
                             }
                         }
                     }
@@ -8625,6 +9054,12 @@ extend Live {
                 self.freq[self.order[dp as usize] as usize] + 1 + floor
             };
             self.hint(self.rhint[x as usize], rw);
+        }
+        if x as usize + 1 < self.ch_at.len() {
+            for ci in self.ch_at[x as usize]..self.ch_at[x as usize + 1] {
+                let e = self.ch_val[ci as usize];
+                self.hint((e & 0xFF) as u8, (e >> 8) + floor);
+            }
         }
     }
 
@@ -8665,6 +9100,10 @@ extend Live {
             return (c & cused).trailing_zeros() as u8;
         }
         if c == 0 || !pay {
+            let wa = mask & (sets.xa & 0xFFFFFFFFu64);
+            if wa != 0 {
+                return ast::pick((wa & ~pinm) != 0, (wa & ~pinm).trailing_zeros() as u8, wa.trailing_zeros() as u8);
+            }
             return REG_NONE;
         }
         return ast::pick((c & sets.first) != 0, (c & sets.first).trailing_zeros() as u8, c.trailing_zeros() as u8);
@@ -8699,7 +9138,13 @@ extend Live {
         } else {
             self.save
         };
-        if k == 0 || cost + (best >> 8) >= rare {
+        let hint_w = best >> 8;
+        let prefer_caller = if u != 0 {
+            hint_w >= 4 * rare
+        } else {
+            cost + hint_w / 2 >= rare
+        };
+        if k == 0 || prefer_caller {
             return self.pick(mask, sets, cused, pay, pinm);
         }
         return ast::pick((k & sets.first) != 0, (k & sets.first).trailing_zeros() as u8, k.trailing_zeros() as u8);
@@ -11623,7 +12068,7 @@ pub(package) fn is_sum_or(b: &Body, t: Inst) bool {
 
 // The bits value `v` of `b` (`bits` wide) may have set, through at most `depth` instructions: a
 // constant's, an `and`'s with a constant, a shift's by a constant, a zero extension's; else all.
-fn ones_of(b: &Body, v: Value, bits: u32, depth: u32) u64 {
+pub(package) fn ones_of(b: &Body, v: Value, bits: u32, depth: u32) u64 {
     let all = if bits >= 64 {
         u64::MAX
     } else {
