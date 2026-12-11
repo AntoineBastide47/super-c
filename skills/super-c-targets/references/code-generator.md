@@ -4,8 +4,11 @@ A native backend turns verified, optimized LIR (`src/lir/ir.spc`, `src/lir/verif
 `codegen::obj::Obj` (`src/codegen/obj.spc`). Register backends (`src/target/a64gen.spc`,
 `src/target/x64gen.spc`) follow TPDE: one analysis pass (`src/codegen/live.spc`), then one code
 pass per body sharing `src/codegen/place.spc`. `src/target/wasmgen.spc` maps values to wasm
-locals and structures control flow (`src/codegen/structure.spc`). Read the header comment of
-the nearest backend before implementing a new instruction set.
+locals and structures control flow (`src/codegen/structure.spc`). Under `SC_CG_VERIFY`,
+`src/codegen/verify.spc` validates register live-range non-interference, cross-block continuity,
+and stack-slot alignment/non-overlap after allocation, and `Shape::verify_shape` validates wasm
+CFG shapes. Read the header comment of the nearest backend before implementing a new instruction
+set.
 
 ## Per-Body Pipeline
 

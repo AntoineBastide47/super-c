@@ -33,7 +33,9 @@ fn safe_views(pk: &loader::Package) SafeViews {
     };
 }
 
-const fn same_def(a: DefId, node: NodeId, m: ModuleId) bool {
+const fn same_def(a: DefId, node: NodeId, m: ModuleId) bool
+    ensures |r| r == (a.node != NODE_NONE && a.node == node && a.module == m)
+{
     return a.node != NODE_NONE && a.node == node && a.module == m;
 }
 
@@ -96,6 +98,24 @@ fn is_sliceable(da: &Ast, sv: &SafeViews, ty0: TypeId) bool {
     return same_def(sv.s_array, it.decl, it.module);
 }
 
+// Pure mark classifier for an operand with kind `kind`, projection length `proj_len`, and base
+// local's mark `local_mark`: returns `local_mark` only for a whole-local copy or move, else 3 (poisoned).
+const fn op_mark_of(kind: u8, proj_len: u32, local_mark: u8) u8
+    ensures |r| r == if (kind == ir::OP_COPY || kind == ir::OP_MOVE) && proj_len == 0 {
+        local_mark
+    } else {
+        3u8
+    }
+{
+    if kind != ir::OP_COPY && kind != ir::OP_MOVE {
+        return 3;
+    }
+    if proj_len != 0 {
+        return 3;
+    }
+    return local_mark;
+}
+
 // The def-chain mark of operand `opid` when it copies a whole local; 3 (poisoned) otherwise.
 const fn op_mark(b: &ir::CoreBody, marks: &Vector<u8>, opid: u32) u8 {
     let o = b.operand(opid);
@@ -103,11 +123,24 @@ const fn op_mark(b: &ir::CoreBody, marks: &Vector<u8>, opid: u32) u8 {
         return 3;
     }
     let p = b.place(o.data);
-    if p.proj_len != 0 {
-        return 3;
-    }
-    return marks[p.base as usize];
+    return op_mark_of(o.kind, p.proj_len, marks[p.base as usize]);
 }
+
+// Def-chain mark soundness: constants and projected places are always poisoned (mark 3) and can
+// never satisfy a checked element (1), range (2), or vector-group (4) bounds-check requirement.
+lemma def_chain_mark_sound(kind: u8, proj_len: u32, local_mark: u8)
+    ensures !(kind != ir::OP_COPY && kind != ir::OP_MOVE) || op_mark_of(kind, proj_len, local_mark) == 3
+    ensures !(proj_len != 0) || op_mark_of(kind, proj_len, local_mark) == 3
+    ensures !(op_mark_of(kind, proj_len, local_mark) == 1 || op_mark_of(kind, proj_len, local_mark) == 2 || op_mark_of(
+        kind,
+        proj_len,
+        local_mark,
+    ) == 4) || (kind == ir::OP_COPY || kind == ir::OP_MOVE) && proj_len == 0 && local_mark == op_mark_of(
+        kind,
+        proj_len,
+        local_mark,
+    )
+{}
 
 // The width in bits of a vector type's lanes, 0 when symbolic.
 const fn lane_bits(da: &Ast, y: &Ty) u64 {
@@ -366,6 +399,9 @@ pub(package) const fn verify_tables(t: &ir::CoreTables) str<'static> {
     }
     for i in 0..t.operands.len() {
         let o = t.operands[i];
+        if o.kind > ir::OP_CONST {
+            return "operand-kind";
+        }
         if o.kind == ir::OP_COPY || o.kind == ir::OP_MOVE {
             if o.data as usize >= t.places.len() {
                 return "operand-place-out-of-range";
@@ -376,7 +412,7 @@ pub(package) const fn verify_tables(t: &ir::CoreTables) str<'static> {
     }
     for i in 0..t.rvalues.len() {
         let r = t.rvalues[i];
-        if r.kind == ir::RV_USE || r.kind == ir::RV_UNARY || r.kind == ir::RV_CAST {
+        if r.kind == ir::RV_USE || r.kind == ir::RV_UNARY || r.kind == ir::RV_CAST || r.kind == ir::RV_DYN {
             if r.a as usize >= t.operands.len() {
                 return "rvalue-operand-out-of-range";
             }
@@ -401,10 +437,25 @@ pub(package) const fn verify_tables(t: &ir::CoreTables) str<'static> {
                     return "check-operand-out-of-range";
                 }
             }
+        } else if r.kind == ir::RV_AGGREGATE || r.kind == ir::RV_CLOSURE || r.kind == ir::RV_INTRINSIC && !ir::type_payload(
+            r.c,
+        ) {
+            if r.b != 0 && (r.a + r.b) as usize > t.oper_pool.len() {
+                return "rvalue-range-out-of-range";
+            }
+            for k in 0..r.b {
+                let oi = t.oper_pool[(r.a + k) as usize];
+                if oi != ir::IR_NONE && oi as usize >= t.operands.len() || oi == ir::IR_NONE && r.kind != ir::RV_AGGREGATE {
+                    return "rvalue-pool-operand";
+                }
+            }
         }
     }
     for i in 0..t.statements.len() {
         let s = t.statements[i];
+        if s.kind > ir::ST_STORAGE_DEAD {
+            return "stmt-kind";
+        }
         if s.kind == ir::ST_ASSIGN {
             if s.place as usize >= t.places.len() {
                 return "stmt-place-out-of-range";
@@ -428,12 +479,21 @@ pub(package) const fn verify_tables(t: &ir::CoreTables) str<'static> {
             if tm.t0 as usize >= t.blocks.len() {
                 return "successor-out-of-range";
             }
+            if tm.kind == ir::TM_DROP && tm.a as usize >= t.places.len() {
+                return "drop-place-out-of-range";
+            }
+            if tm.kind == ir::TM_ASSERT && tm.a as usize >= t.operands.len() {
+                return "assert-operand";
+            }
         } else if tm.kind == ir::TM_SWITCH {
             if tm.a as usize >= t.operands.len() {
                 return "switch-operand";
             }
             if tm.t0 as usize >= t.blocks.len() {
                 return "switch-otherwise";
+            }
+            if tm.sw_len != 0 && (tm.sw_start + tm.sw_len) as usize > t.switch_pool.len() {
+                return "switch-range-out-of-range";
             }
             for k in 0..tm.sw_len {
                 let pair = t.switch_pool[(tm.sw_start + k) as usize];
@@ -450,6 +510,11 @@ pub(package) const fn verify_tables(t: &ir::CoreTables) str<'static> {
             }
             if tm.args_len != 0 && (tm.args_start + tm.args_len) as usize > t.oper_pool.len() {
                 return "call-args-out-of-range";
+            }
+            for k in 0..tm.args_len {
+                if t.oper_pool[(tm.args_start + k) as usize] as usize >= t.operands.len() {
+                    return "call-arg-operand";
+                }
             }
             if tm.dests_len != 0 && (tm.dests_start + tm.dests_len) as usize > t.dest_pool.len() {
                 return "call-dests-out-of-range";
@@ -496,6 +561,9 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
     }
     for i in 0..b.operands_len() {
         let o = b.operand(i as u32);
+        if o.kind > ir::OP_CONST {
+            return "operand-kind";
+        }
         if o.kind == ir::OP_COPY || o.kind == ir::OP_MOVE {
             if o.data as usize >= b.places_len() {
                 return "operand-place-out-of-range";
@@ -503,15 +571,21 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
         } else if o.data as usize >= b.consts_len() {
             return "operand-const-out-of-range";
         }
+        if o.ty as usize >= type_bound {
+            return "operand-type-out-of-range";
+        }
     }
     for i in 0..b.rvalues_len() {
         let r = b.rvalue(i as u32);
-        if r.kind == ir::RV_USE || r.kind == ir::RV_UNARY || r.kind == ir::RV_CAST {
+        if r.kind == ir::RV_USE || r.kind == ir::RV_UNARY || r.kind == ir::RV_CAST || r.kind == ir::RV_DYN {
             if r.a as usize >= b.operands_len() {
                 return "rvalue-operand-out-of-range";
             }
             if r.kind == ir::RV_CAST && r.b > ir::CAST_UNCHECKED {
                 return "cast-kind";
+            }
+            if r.kind == ir::RV_DYN && r.b as usize >= type_bound {
+                return "rvalue-type-out-of-range";
             }
         } else if r.kind == ir::RV_BINARY || r.kind == ir::RV_REPEAT {
             if r.a as usize >= b.operands_len() || r.b as usize >= b.operands_len() {
@@ -562,6 +636,12 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
             if r.b != 0 && (r.a + r.b) as usize > b.oper_pool_len() {
                 return "rvalue-range-out-of-range";
             }
+            for k in 0..r.b {
+                let oi = b.oper_arg((r.a + k) as usize);
+                if oi != ir::IR_NONE && oi as usize >= b.operands_len() || oi == ir::IR_NONE && r.kind != ir::RV_AGGREGATE {
+                    return "rvalue-pool-operand";
+                }
+            }
         } else if r.kind > ir::RV_SIMD {
             return "rvalue-kind";
         }
@@ -571,6 +651,9 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
     }
     for i in 0..b.stmts_len() {
         let s = b.stmt(i as u32);
+        if s.kind > ir::ST_STORAGE_DEAD {
+            return "stmt-kind";
+        }
         if s.kind == ir::ST_ASSIGN {
             if s.place as usize >= b.places_len() {
                 return "stmt-place-out-of-range";
@@ -605,12 +688,21 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
             if t.t0 as usize >= b.blocks_len() {
                 return "successor-out-of-range";
             }
+            if t.kind == ir::TM_DROP && t.a as usize >= b.places_len() {
+                return "drop-place-out-of-range";
+            }
+            if t.kind == ir::TM_ASSERT && t.a as usize >= b.operands_len() {
+                return "assert-operand";
+            }
         } else if t.kind == ir::TM_SWITCH {
             if t.a as usize >= b.operands_len() {
                 return "switch-operand";
             }
             if t.t0 as usize >= b.blocks_len() {
                 return "switch-otherwise";
+            }
+            if t.sw_len != 0 && (t.sw_start + t.sw_len) as usize > b.switch_pool_len() {
+                return "switch-range-out-of-range";
             }
             for k in 0..t.sw_len {
                 let pair = b.switch_pair((t.sw_start + k) as usize);
@@ -630,6 +722,11 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
             }
             if t.args_len != 0 && (t.args_start + t.args_len) as usize > b.oper_pool_len() {
                 return "call-args-out-of-range";
+            }
+            for k in 0..t.args_len {
+                if b.oper_arg((t.args_start + k) as usize) as usize >= b.operands_len() {
+                    return "call-arg-operand";
+                }
             }
             if t.dests_len != 0 && (t.dests_start + t.dests_len) as usize > b.dest_pool_len() {
                 return "call-dests-out-of-range";

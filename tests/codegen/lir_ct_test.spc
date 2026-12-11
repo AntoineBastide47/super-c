@@ -335,3 +335,59 @@ b2:
     );
     assert_eq(got.as_str(), want.as_str());
 }
+
+// Float vector compares, varargs pointer ops, inline assembly, and lane-masked panics reject
+// secret operands while public twins (and integer vector compares on secrets) pass.
+@test
+fn float_vcmp_varargs_asm_and_panic_check_secret_taint() {
+    let src = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64, ptr, v4f32, v4i32) -> void
+  ct
+b0(v0: i64, v1: ptr, v2: v4f32, v3: v4i32):
+  v4 = secret.i64 v0
+  v5 = public.i64 v4
+  v6 = secret.v4f32 v2
+  v7 = secret.v4i32 v3
+  v8 = vcmp.olt.v4i32 v6, v2
+  v9 = vcmp.olt.v4i32 v2, v2
+  v10 = vcmp.eq.v4i32 v7, v3
+  v11 = inttoptr.ptr v4
+  vastart v11
+  v12 = vaarg.i32 v11
+  vaend v11
+  vastart v1
+  v13 = vaarg.i32 v1
+  vaend v1
+  asm "nop" out[] in["r"] clobber[] (v4)
+  asm "nop" out[] in["r"] clobber[] (v5)
+  v14 = icmp.eq v5, v5
+  br v14, b1, b2
+b1:
+  panic "lane fault" lane v4
+b2:
+  panic "lane fault" lane v5
+)";
+    let p = parsed(src);
+    let k = p.syms[p.find_symbol("f") as usize].def;
+    let mut c = lct::Check::new();
+    let mut found = Vector::<u64>::new();
+    c.violations(&p, k, &mut found);
+    let b = &p.bodies[k as usize];
+    let mut got = String::new();
+    for q in 0..found.len() {
+        let t = b.insts[(found[q] >> 8) as usize];
+        got.format_into("{}:{} ", OPS[t.op as usize].name, found[q] & 0xFF);
+    }
+    let want = format(
+        "vcmp:{} vastart:{} vaarg:{} vaend:{} asm:{} panic:{} ",
+        lct::R_FLOAT,
+        lct::R_ADDR,
+        lct::R_ADDR,
+        lct::R_ADDR,
+        lct::R_ASM,
+        lct::R_CALL,
+    );
+    assert_eq(got.as_str(), want.as_str());
+}

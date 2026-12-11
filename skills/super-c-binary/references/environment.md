@@ -58,6 +58,7 @@
 | `SC_LIR_DUMP` | With `SC_LIR`: print Core IR of matching refused or verifier-failing bodies |
 | `SC_LIR_RUN` | With `SC_LIR`: execute named zero-arg symbol in LIR evaluator |
 | `SC_LIR_TRACE` | With `SC_LIR`: trace LIR evaluator calls and return words |
+| `SC_CG_VERIFY` | Run post-pass codegen verification of register plans, stack-slot layouts, and wasm CFG shapes (`src/codegen/verify.spc`, `Shape::verify_shape`) |
 | `SC_ITEM_STATS` | Print item schedule index stats and digest (`src/graph/items.spc`) |
 
 ## LSP

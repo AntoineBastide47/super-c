@@ -19,6 +19,7 @@
 import lir::ir as *;
 import lir::ir as ir;
 import codegen::live as lv;
+import codegen::verify as cgv;
 import lir::switches as sws;
 import lir::inline as inl;
 import codegen::place;
@@ -1856,6 +1857,10 @@ extend Gen {
             &self.cr.arrm,
             0,
         );
+        if self.cr.cg_verify {
+            let err = cgv::verify_reg_plan_with(b, &self.cr.lv, sets, &mut self.cr.vscratch);
+            assert(err.len() == 0, err);
+        }
         self.cr.plan_finish_assign(
             self.xfix | ast::pick(self.win, VSAVE_WIN, 0u64),
             "x64gen: a callee-saved home in a block without the frame",

@@ -639,6 +639,32 @@ fn verifier_rejects_structural_violations() {
     assert_eq(irv::verify(&b, tp, null), "return-slot-layout");
     bt = b.unseal();
     bt.locals[0].storage = ir::LS_RET;
+
+    // Strengthened checks: operand/statement kind, drop place, assert operand, call arg operand.
+    bt.operands[0].kind = 99;
+    assert_eq(irv::verify_tables(&bt), "operand-kind");
+    bt.operands[0].kind = ir::OP_CONST;
+    bt.statements[0].kind = 99;
+    assert_eq(irv::verify_tables(&bt), "stmt-kind");
+    bt.statements[0].kind = ir::ST_ASSIGN;
+    bt.blocks[0].term.kind = ir::TM_DROP;
+    bt.blocks[0].term.t0 = 0;
+    bt.blocks[0].term.a = 9;
+    assert_eq(irv::verify_tables(&bt), "drop-place-out-of-range");
+    bt.blocks[0].term.kind = ir::TM_ASSERT;
+    bt.blocks[0].term.a = 9;
+    assert_eq(irv::verify_tables(&bt), "assert-operand");
+    bt.blocks[0].term.kind = ir::TM_CALL;
+    bt.blocks[0].term.t0 = 0;
+    bt.blocks[0].term.a = 0;
+    bt.oper_pool.push(9);
+    bt.blocks[0].term.args_start = 0;
+    bt.blocks[0].term.args_len = 1;
+    assert_eq(irv::verify_tables(&bt), "call-arg-operand");
+    bt.blocks[0].term.args_len = 0;
+    bt.oper_pool.clear();
+    bt.blocks[0].term.kind = ir::TM_RETURN;
+
     b.seal(bt);
     assert_eq(irv::verify(&b, tp, null), "");
 }

@@ -16,6 +16,7 @@
 import lir::ir as *;
 import lir::verify as lver;
 import codegen::live as lv;
+import codegen::verify as cgv;
 import codegen::place as pl;
 import codegen::structure as st;
 import target::wasm as w;
@@ -163,6 +164,8 @@ pub(package) struct Gen {
     sw_tab: Vector<u32>, // a `br_table` switch's entries: per value less the lowest case, its case (n: the default)
     sw_blk: Vector<u32>, // per case and the default, its block (NONE: an enclosing label)
     sw_case: Vector<u32>, // per block, its case
+    cg_verify: bool,
+    vscratch: cgv::Scratch,
 }
 
 const fn bref(p: *const Body) &'static Body {
@@ -231,6 +234,8 @@ extend Gen {
             canary: NONE,
             sp_sym: NONE,
             table_sym: NONE,
+            cg_verify: cgv::enabled(),
+            vscratch: cgv::Scratch::new(),
         };
     }
 
@@ -420,6 +425,10 @@ extend Gen {
         self.lv.in_place = true;
         self.lv.run(b);
         self.sh.run(b, &self.lv);
+        if self.cg_verify {
+            let err = self.sh.verify_shape(b, &self.lv);
+            assert(err.len() == 0, err);
+        }
         wa::classify(b, b.sig, self.vregs, &mut self.me);
         if self.me.unknown {
             return self.refuse("the signature passes an aggregate whose C class is unknown");
@@ -924,7 +933,12 @@ extend Gen {
             self.falign = self.falign.max(al);
             self.lv.slot_al.set(k, al);
         }
-        let mut at = self.lv.place_slots(self.p(), b, area + 15 & ~15u32, &mut self.slot_off);
+        let slot_base = area + 15 & ~15u32;
+        let mut at = self.lv.place_slots(self.p(), b, slot_base, &mut self.slot_off);
+        if self.cg_verify {
+            let err = cgv::verify_slot_layout_with(b, &self.lv, slot_base, at, &self.slot_off, &mut self.vscratch);
+            assert(err.len() == 0, err);
+        }
         // The canary between the slots and the frame memory above them.
         self.canary = NONE;
         if lver::protected(self.p().protect, b) {

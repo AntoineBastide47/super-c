@@ -4,6 +4,7 @@
 // symbols of a body's package symbols.
 import lir::ir as *;
 import codegen::live as lv;
+import codegen::verify as cgv;
 import lir::verify as lver;
 import codegen::abi as ab;
 import codegen::obj as ob;
@@ -302,30 +303,73 @@ pub(package) fn resolve_moves<G: RegGen + Mover>(g: &mut G) {
     assert(left == 0, "a parallel move did not finish");
 }
 
+// Whether writing `dst` (`dst_bytes`) overwrites `src` (`src_bytes`): either `dst` is a register
+// read by `src` (directly or as a memory base), or both are memory with the same base register and
+// overlapping byte intervals.
+pub(package) const fn moves_conflict(dst: Lc, dst_bytes: u32, src: Lc, src_bytes: u32) bool
+    ensures |r| !(src.kind != LC_VAL && dst.kind == LC_REG && src.reg == dst.reg) || r
+    ensures |r| !(src.kind == LC_MEM && dst.kind == LC_MEM && src.reg == dst.reg && dst.off as i64 < src.off as i64 + src_bytes as i64 && src.off as i64 < dst.off as i64 + dst_bytes as i64) || r
+{
+    if src.kind != LC_VAL && dst.kind == LC_REG && src.reg == dst.reg {
+        return true;
+    }
+    if src.kind == LC_MEM && dst.kind == LC_MEM && src.reg == dst.reg {
+        let a0 = dst.off as i64;
+        let a1 = a0 + dst_bytes as i64;
+        let b0 = src.off as i64;
+        let b1 = b0 + src_bytes as i64;
+        return a0 < b1 && b0 < a1;
+    }
+    return false;
+}
+
 // Whether move `i` of `mv` writes another pending move's source.
-const fn blocked(mv: &Vector<Mv>, i: usize) bool {
+const fn blocked(mv: &Vector<Mv>, i: usize) bool
+    ensures |r| !(i as int < mv.view().len()) || r == exists j in 0..mv.view().len() {
+        j != i as int && !mv.view()[j].done && moves_conflict(
+            mv.view()[i as int].dst,
+            mv.view()[i as int].bytes,
+            mv.view()[j].src,
+            mv.view()[j].bytes,
+        )
+    }
+{
+    let n = mv.len();
+    if i >= n {
+        return false;
+    }
     let d = mv[i].dst;
-    for j in 0..mv.len() {
+    let db = mv[i].bytes;
+    for j in 0..n
+        invariant !exists k in 0..j as int {
+            k != i as int && !mv.view()[k].done && moves_conflict(d, db, mv.view()[k].src, mv.view()[k].bytes)
+        }
+    {
         if j == i || mv[j].done {
             continue;
         }
-        let s = mv[j].src;
-        // A register move's source, or a memory source's base register (an aggregate's address).
-        if s.kind != LC_VAL && d.kind == LC_REG && s.reg == d.reg {
+        if moves_conflict(d, db, mv[j].src, mv[j].bytes) {
             return true;
-        }
-        if s.kind == LC_MEM && d.kind == LC_MEM && s.reg == d.reg {
-            let a0 = d.off as i64;
-            let a1 = a0 + mv[i].bytes as i64;
-            let b0 = s.off as i64;
-            let b1 = b0 + mv[j].bytes as i64;
-            if a0 < b1 && b0 < a1 {
-                return true;
-            }
         }
     }
     return false;
 }
+
+// Non-overwrite soundness of `moves_conflict`: when two memory moves on the same base do not
+// conflict, no stack byte offset `x` lies in both the written range and the read range.
+lemma moves_conflict_mem_disjoint(dst: Lc, dst_bytes: u32, src: Lc, src_bytes: u32, x: i64)
+    requires dst.kind == LC_MEM && src.kind == LC_MEM && dst.reg == src.reg
+    requires !moves_conflict(dst, dst_bytes, src, src_bytes)
+    ensures !(dst.off as i64 <= x && x < dst.off as i64 + dst_bytes as i64 && src.off as i64 <= x && x < src.off as i64 + src_bytes as i64)
+{}
+
+// Parallel-move termination bound (`resolve_moves`): `n` pending moves take at most `n` progress
+// rounds and at most `n` cycle-breaking rounds, so `2 * n` rounds always drain `left` to 0.
+lemma resolve_moves_rounds_bound(n: nat, done_rounds: nat, break_rounds: nat)
+    requires done_rounds <= n && break_rounds <= n
+    ensures done_rounds + break_rounds <= 2 * n
+    ensures done_rounds + break_rounds < 2 * n + 1
+{}
 
 /// The header parameter whose home block parameter `x` (a value index of `b`, homes `va`) may share: the
 /// one its block's jump back passes it to alone, of a home of its own of the same type, when nothing in
@@ -1141,6 +1185,8 @@ pub(package) struct Core {
     pub(package) remat: Vector<u64>,
     pub(package) kcon: Vector<(u32, u32, u32)>,
     pub(package) kwords: Vector<u64>,
+    pub(package) cg_verify: bool,
+    pub(package) vscratch: cgv::Scratch,
 }
 
 extend Core {
@@ -1174,6 +1220,8 @@ extend Core {
             tail_ret: NONE,
             osym: Osyms::new(),
             cs: ob::CStrs::new(),
+            cg_verify: cgv::enabled(),
+            vscratch: cgv::Scratch::new(),
         };
     }
 
@@ -3793,7 +3841,12 @@ pub(package) fn slot_layout(cr: &mut Core, out: u32, a16: []bool) u32 {
         }
         cr.lv.slot_al.set(k, al);
     }
-    return cr.lv.place_slots(cr.p(), cr.b(), out, &mut cr.slot_off);
+    let top = cr.lv.place_slots(cr.p(), cr.b(), out, &mut cr.slot_off);
+    if cr.cg_verify {
+        let err = cgv::verify_slot_layout_with(cr.b(), &cr.lv, out, top, &cr.slot_off, &mut cr.vscratch);
+        assert(err.len() == 0, err);
+    }
+    return top;
 }
 
 /// Record uses of instruction `i` and (for terminators) its edge parameters on `cr`.

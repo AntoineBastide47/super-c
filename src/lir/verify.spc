@@ -93,7 +93,7 @@ extend Verifier {
             return false;
         }
         self.dominators(b);
-        return self.cfg_ok(name, b) && self.uses_ok(name, b);
+        return self.idom_ok(name, b) && self.cfg_ok(name, b) && self.uses_ok(name, b);
     }
 
     @cold
@@ -450,7 +450,7 @@ extend Verifier {
                 let off = ((base as u32) as i32) as i64 + (t.c as i32) as i64;
                 let al = (t.aux & 15) as u64;
                 let sal = b.slots[((base >> 32) - 1) as usize].align_log2 as u64;
-                if (op != O_LOAD || (t.aux & MEM_BLOCK) == 0) && (al > sal || (off as u64 & (1u64 << al) - 1) != 0) {
+                if (op != O_LOAD || (t.aux & MEM_BLOCK) == 0) && !slot_align_valid(off, al, sal) {
                     return self.fail_at(name, b, i, "an access aligned as its slot and offset allow");
                 }
                 return self.slot_access(name, b, i, base >> 32, off, type_bytes(vt, p.ptr_bytes));
@@ -691,7 +691,7 @@ extend Verifier {
     // An access of `size` bytes at byte `off` of slot `s1 - 1` stays inside the slot.
     fn slot_access(self: &mut Self, name: str, b: &Body, i: u32, s1: u64, off: i64, size: u32) bool {
         let sz = b.slots[(s1 - 1) as usize].size as i64;
-        return self.need(name, b, i, off >= 0 && off + size as i64 <= sz, "an access inside its slot");
+        return self.need(name, b, i, slot_access_in_bounds(off, size, sz), "an access inside its slot");
     }
 
     // An asm's record lies in the pool, each text is a body message, an output has an address and a
@@ -956,6 +956,33 @@ extend Verifier {
         return false;
     }
 
+    // Verify the computed immediate-dominator tree independently: block 0 is root, every other block's
+    // immediate dominator has strictly smaller RPO number (guaranteeing acyclicity and depth < nb),
+    // and every edge `p -> s` (s != 0) has `idom[s]` dominating `p`.
+    fn idom_ok(self: &mut Self, name: str, b: &Body) bool {
+        let nb = b.blocks.len();
+        if self.idom.len() != nb || self.order.len() != nb || self.idom[0] != 0 || self.order[0] != 0 {
+            return self.fail_body(name, "the dominator tree root is invalid");
+        }
+        for k in 1..nb {
+            let d = self.idom[k];
+            if d as usize >= nb || !idom_parent_valid(nb, d, self.order[k], self.order[d as usize]) {
+                return self.fail_body(name, "the dominator tree is not acyclic in RPO");
+            }
+        }
+        for k in 0..nb {
+            let tm = b.insts[(b.blocks[k].start + b.blocks[k].len - 1) as usize];
+            b.succ_edges(tm, &mut self.succ);
+            for e in 0..self.succ.len() {
+                let s = b.edge_target(self.succ[e]);
+                if s != 0 && !self.dominates(self.idom[s as usize], k as u32) {
+                    return self.fail_body(name, "an immediate dominator does not dominate a predecessor");
+                }
+            }
+        }
+        return true;
+    }
+
     // Reducibility: an edge to a block at or before its source in reverse postorder (a retreating edge)
     // must target a block that dominates the source.
     fn cfg_ok(self: &mut Self, name: str, b: &Body) bool {
@@ -1006,10 +1033,7 @@ extend Verifier {
         }
         let d = v & ~VFLAG;
         let db = self.def_block[d as usize];
-        if db == blk {
-            return d < i;
-        }
-        return self.dominates(db, blk);
+        return use_dom_valid(db == blk, d, i, db != blk && self.dominates(db, blk));
     }
 
     // The values of a call's argument list, a vector operation's operands and each edge's arguments: an
@@ -1488,7 +1512,12 @@ const fn atomic_type(t: u8) bool {
 }
 
 // Whether `o` is a memory order a load (`load`), a store (`store`), or both (a read-modify-write) takes.
-const fn order_ok(o: u16, load: bool, store: bool) bool {
+const fn order_ok(o: u16, load: bool, store: bool) bool
+    ensures |r| !(o > MO_SEQ_CST) || !r
+    ensures |r| !(load && !store && o == MO_RELEASE) || !r
+    ensures |r| !(!load && store && o == MO_ACQUIRE) || !r
+    ensures |r| !(load && store && o <= MO_SEQ_CST) || r
+{
     if o > MO_SEQ_CST {
         return false;
     }
@@ -1623,4 +1652,103 @@ fn push_sig_type(b: &Body, t: u32, out: &mut String) {
             ),
         );
     }
+}
+
+// --- Verifier core predicates and proofs ---
+
+/// Whether accessing `size` bytes at byte offset `off` stays inside a slot of `sz` bytes.
+pub(package) const fn slot_access_in_bounds(off: i64, size: u32, sz: i64) bool
+    ensures |r| r == (sz >= 0 && off >= 0 && off <= sz && size as i64 <= sz - off)
+{
+    return sz >= 0 && off >= 0 && off <= sz && size as i64 <= sz - off;
+}
+
+/// Whether log2 access alignment `al` at byte offset `off` is permitted by slot alignment `sal`.
+pub(package) const fn slot_align_valid(off: i64, al: u64, sal: u64) bool
+    ensures |r| !r || al <= sal && al <= 15 && (off as u64 & (1u64 << al) - 1) == 0
+{
+    return al <= sal && al <= 15 && (off as u64 & (1u64 << al) - 1) == 0;
+}
+
+/// Whether immediate dominator `d` of a non-entry block with RPO number `ok` is in bounds and
+/// strictly precedes `ok` in RPO (`od < ok`).
+pub(package) const fn idom_parent_valid(nb: usize, d: u32, ok: u32, od: u32) bool
+    ensures |r| r == (d as usize < nb && od < ok)
+{
+    return d as usize < nb && od < ok;
+}
+
+/// SSA use-dominance rule (`Verifier::use_ok`): either the definition strictly precedes the use
+/// in the same block, or it lies in a strictly dominating block.
+const fn use_dom_valid(same_blk: bool, d: u32, i: u32, dom: bool) bool
+    ensures |r| r == (same_blk && d < i || !same_blk && dom)
+{
+    if same_blk {
+        return d < i;
+    }
+    return dom;
+}
+
+// Every byte `x` in `[off, off + size)` of a valid slot access stays inside `[0, sz)`.
+lemma slot_access_byte_in_bounds(off: i64, size: u32, sz: i64, x: i64)
+    requires sz >= 0 && slot_access_in_bounds(off, size, sz)
+    requires off <= x && x < off + size as i64
+    ensures 0 <= x && x < sz
+{}
+
+// A valid log2 slot alignment implies exact shift-aligned offset (`(off >> al) << al == off`,
+// i.e. low `al` bits zero so `off` is a multiple of `2^al`).
+lemma slot_align_divides(off: u64, al: u64, sal: u64)
+    requires off <= 0x7FFFFFFFFFFFFFFFu64
+    requires slot_align_valid(off as i64, al, sal)
+    ensures off >> al << al == off
+{}
+
+// Strict RPO descent along `idom` guarantees acyclicity (`od != ok`) and finite walk depth.
+lemma dom_tree_strict_descent(nb: usize, d: u32, ok: u32, od: u32)
+    requires idom_parent_valid(nb, d, ok, od)
+    ensures od < ok && ok - od >= 1
+    ensures ok != od
+{}
+
+// SSA use-dominance rejects self-use (`d == i`), forward same-block use (`d > i`), and
+// cross-block use without dominance.
+lemma use_dom_sound(same_blk: bool, d: u32, i: u32, dom: bool)
+    ensures !(same_blk && d >= i) || !use_dom_valid(same_blk, d, i, dom)
+    ensures !(!same_blk && !dom) || !use_dom_valid(same_blk, d, i, dom)
+{}
+
+// Conversion soundness over all scalar machine types and pointer widths: `T_NONE` is rejected,
+// `O_BITCAST` rejects pointers and preserves byte width, `sext`/`zext` strictly widen, and `trunc`
+// strictly narrows.
+@prove_exhaustive
+lemma conv_ok_rules(op: u8, from: u8, to: u8, ptr64: bool)
+    requires op >= O_SEXT && op <= O_INTTOPTR && from <= T_PTR && to <= T_PTR
+    ensures conv_ok_check(
+        op,
+        from,
+        to,
+        if ptr64 {
+            8u32
+        } else {
+            4u32
+        },
+    )
+{}
+
+const fn conv_ok_check(op: u8, from: u8, to: u8, ptr: u32) bool {
+    let ok = conv_ok(op, from, to, ptr);
+    if from == T_NONE || to == T_NONE {
+        return !ok;
+    }
+    if op == O_BITCAST {
+        return !ok || from != T_PTR && to != T_PTR && type_bytes(from, ptr) == type_bytes(to, ptr);
+    }
+    if op == O_SEXT || op == O_ZEXT {
+        return !ok || from < to;
+    }
+    if op == O_TRUNC {
+        return !ok || to < from;
+    }
+    return true;
 }

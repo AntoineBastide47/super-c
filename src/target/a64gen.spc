@@ -17,6 +17,7 @@
 import lir::ir as *;
 import lir::ir as ir;
 import codegen::live as lv;
+import codegen::verify as cgv;
 import lir::switches as sws;
 import codegen::place;
 import codegen::place as *;
@@ -1854,6 +1855,10 @@ extend Gen {
             &self.cr.arrm,
             quiet,
         );
+        if self.cr.cg_verify {
+            let err = cgv::verify_reg_plan_with(b, &self.cr.lv, sets, &mut self.cr.vscratch);
+            assert(err.len() == 0, err);
+        }
         self.cr.plan_finish_assign(XFIX | vfix(), "a64gen: a callee-saved home in a block without the frame");
         // Rematerialize spilled `ptradd(base, #imm)` whose base lives exclusively in a fixed entry CSR:
         // avoids a stack slot + spill store + reload, and folds directly into `[br, #off]` in `addr()`.

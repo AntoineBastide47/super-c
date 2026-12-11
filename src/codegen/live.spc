@@ -418,7 +418,7 @@ pub(package) struct Live {
     /// and it shares bytes (`place_slots`): no read of it follows in its block before the block runs again;
     /// NONE else.
     pub(package) slot_end: Vector<u32>,
-    spans: Spans,
+    pub(package) spans: Spans,
     /// Per instruction, the first of its entries in `relayed`, NONE for none (empty without any): a call's
     /// entries are adjacent (`relayed_of`).
     pub(package) relay_lo: Vector<u32>,
@@ -456,7 +456,7 @@ pub(package) struct Live {
     // `plan`'s scratch: per layout position its first instruction's ordinal; per block its frequency; per
     // value its range's first and last ordinals, its weight and its uses by instructions and edges; the
     // candidates by start, the values holding a register, and the count per file and home.
-    base: Vector<u32>,
+    pub(package) base: Vector<u32>,
     freq: Vector<u64>, // per block, `frequencies`
     // `frequencies`: per block, what its entering edges bring; per reverse postorder number, its block; a
     // terminator's edges.
@@ -640,8 +640,8 @@ pub(package) struct Live {
     smark: Vector<u32>,
     su_at: Vector<u32>,
     su: Vector<u32>,
-    gpool: Vector<bool>,
-    seg_at: Vector<u32>,
+    pub(package) gpool: Vector<bool>,
+    pub(package) seg_at: Vector<u32>,
     kept: Vector<bool>, // per value, whether a loop keeps it past its last use (`run`)
     /// Per layout position, the general registers `assign` may give out at once in that block (`Caps.xj`
     /// everywhere when empty).
@@ -3558,6 +3558,7 @@ extend Live {
         let ni = b.insts.len();
         fill(&mut self.slot_end, ns, NONE);
         let sp = &mut self.spans;
+        sp.multi_colored = false;
         fill(off, ns, 0);
         // One slot or none shares no bytes.
         let share = ns > 1;
@@ -3782,6 +3783,7 @@ extend Live {
         let ns = b.slots.len();
         let nb = b.blocks.len();
         let sp = &mut self.spans;
+        sp.multi_colored = true;
         // Dedicated bytes for escaped or unaccessed live slots, and dense id `0..m` for colorable ones.
         let mut end = at;
         fill(&mut sp.c_id, ns, NONE);
@@ -7906,7 +7908,7 @@ extend Live {
     // alone; on a target that reads them all before (`three`), any operand of a `three_op`; on one that
     // writes over an operand (`two`), an operand a `two_op` may be written over; a call's argument the
     // generator writes its result over (`cover`), any of a call the generator makes.
-    const fn over(self: &Self, b: &Body, x: u32, l: u32) bool {
+    pub(package) const fn over(self: &Self, b: &Body, x: u32, l: u32) bool {
         let v = self.val_of(b, x);
         if v == VNONE {
             return false;
@@ -10574,41 +10576,42 @@ const BACK_SCAN: u32 = 32;
 const READERS: u32 = 0xFFFFFFFE;
 
 // `Spans.blk`: the slot's accesses are in two blocks or more.
-const SPAN_BLOCKS: u32 = 0xFFFFFFFE;
+pub(package) const SPAN_BLOCKS: u32 = 0xFFFFFFFE;
 
 // `Live::place_slots`' scratch, reused from body to body.
-struct Spans {
-    of: Vector<u32>, // per instruction, the slot whose address it is (a `slotaddr`, `ptradd`s from one), else NONE
-    pos: Vector<u32>, // per instruction, where it runs: a folded or sunk one where its reader does
-    blk: Vector<u32>, // per slot, the block of its accesses (NONE: none, SPAN_BLOCKS: two or more)
-    first: Vector<u32>, // per slot, where its first access runs
-    last: Vector<u32>, // per slot, where its last access runs
-    own: Vector<bool>, // per slot, whether it takes bytes of its own: its address goes elsewhere, or a read is first
-    esc: Vector<bool>, // per slot, whether its address escapes (cannot share bytes across blocks)
+pub(package) struct Spans {
+    pub(package) multi_colored: bool,
+    pub(package) of: Vector<u32>, // per instruction, the slot whose address it is (a `slotaddr`, `ptradd`s from one), else NONE
+    pub(package) pos: Vector<u32>, // per instruction, where it runs: a folded or sunk one where its reader does
+    pub(package) blk: Vector<u32>, // per slot, the block of its accesses (NONE: none, SPAN_BLOCKS: two or more)
+    pub(package) first: Vector<u32>, // per slot, where its first access runs
+    pub(package) last: Vector<u32>, // per slot, where its last access runs
+    pub(package) own: Vector<bool>, // per slot, whether it takes bytes of its own: its address goes elsewhere, or a read is first
+    pub(package) esc: Vector<bool>, // per slot, whether its address escapes (cannot share bytes across blocks)
     order: Vector<u64>, // the slots that share: sort key | slot
     live: Vector<u64>, // the spans placed in the current block that may still hold a value: last << 32 | slot
     us: Vector<Value>,
     // Persistent scratch for multi-block slot coloring (`color_multi_slots`, zero per-function allocations).
-    c_id: Vector<u32>,
-    c_slot: Vector<u32>,
-    rpo_blk: Vector<u32>,
-    has_write: Vector<u64>,
-    up_read: Vector<u64>,
-    kill: Vector<u64>,
-    born_in: Vector<u64>,
-    born_out: Vector<u64>,
-    need_in: Vector<u64>,
-    need_out: Vector<u64>,
-    interf: Vector<u64>,
+    pub(package) c_id: Vector<u32>,
+    pub(package) c_slot: Vector<u32>,
+    pub(package) rpo_blk: Vector<u32>,
+    pub(package) has_write: Vector<u64>,
+    pub(package) up_read: Vector<u64>,
+    pub(package) kill: Vector<u64>,
+    pub(package) born_in: Vector<u64>,
+    pub(package) born_out: Vector<u64>,
+    pub(package) need_in: Vector<u64>,
+    pub(package) need_out: Vector<u64>,
+    pub(package) interf: Vector<u64>,
     placed: Vector<u32>,
     t_seen: Vector<u32>,
     t_lo: Vector<u32>,
     t_hi: Vector<u32>,
     touched: Vector<u32>,
-    blk_at: Vector<u32>,
-    blk_s: Vector<u32>,
-    blk_lo: Vector<u32>,
-    blk_hi: Vector<u32>,
+    pub(package) blk_at: Vector<u32>,
+    pub(package) blk_s: Vector<u32>,
+    pub(package) blk_lo: Vector<u32>,
+    pub(package) blk_hi: Vector<u32>,
     es: Vector<u32>,
 }
 

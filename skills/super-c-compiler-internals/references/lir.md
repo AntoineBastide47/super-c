@@ -60,6 +60,6 @@ cache records every cross-body dependency.
 
 Runs after optimization when `std::crypto::secret` is loaded:
 - Propagates `O_SECRET` taint to a fixpoint across block parameters (cleared only by `O_PUBLIC` / `declassify`).
-- Reports error 558 on any secret-dependent branch/switch, memory address/size, division/remainder, float op, atomic, non-plain vector op, syscall, indirect call, wide select, call to an unverified callee or non-DIT intrinsic, or secret returned outside `Secret` memory.
+- Reports error 558 on any secret-dependent branch/switch, memory address/size (including `O_VASTART`/`O_VAARG`/`O_VAEND`), division/remainder, float op (including float-lane `O_VCMP`), atomic, non-plain vector op, syscall, inline assembly (`O_ASM`), indirect call, wide select, secret-mask `O_PANIC`, call to an unverified callee or non-DIT intrinsic, or secret returned outside `Secret` memory.
 - Rejects secret reads outside `@constant_time` bodies and any call/address of a C function taking a `Secret` (`Sym.sec`).
 - Strips all `O_SECRET`/`O_PUBLIC` markers before codegen.

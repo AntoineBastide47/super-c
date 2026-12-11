@@ -33,9 +33,11 @@ pub(package) const R_CALL: u8 = 9;
 pub(package) const R_CALL_SEC: u8 = 10;
 pub(package) const R_RET: u8 = 11;
 pub(package) const R_OUTSIDE: u8 = 12;
+pub(package) const R_ASM: u8 = 13;
+pub(package) const RULE_COUNT: u8 = 14;
 
 // Per rule, its message (`message`).
-const MESSAGES: [str<'static>; 13] = [
+const MESSAGES: [str<'static>; 14] = [
     "a branch depends on a secret value",
     "a memory address depends on a secret value",
     "a division or remainder of a secret value: its time depends on the operands",
@@ -49,6 +51,7 @@ const MESSAGES: [str<'static>; 13] = [
     "a call or the address of a C function that takes a 'Secret'",
     "a function returns a secret value: a secret leaves a function only inside a 'Secret'",
     "a secret is read outside a '@constant_time' function",
+    "inline assembly with a secret value",
 ];
 
 /// The message of rule `r`.
@@ -232,8 +235,9 @@ extend Check {
     // secret.
     fn settle(self: &mut Self, b: &Body, mask: u64) {
         let n = b.insts.len();
-        fill(&mut self.taint, n + b.params.len(), false);
-        fill(&mut self.own, n + b.params.len(), false);
+        let total = n + b.params.len();
+        fill(&mut self.taint, total, false);
+        fill(&mut self.own, total, false);
         let e = b.blocks[0];
         for q in 0..(e.param_len as u32).min(64) {
             self.taint[n + (e.param_start + q) as usize] = (mask >> q as u64 & 1) != 0;
@@ -242,26 +246,29 @@ extend Check {
         let mut changed = true;
         let mut sweeps: usize = 0;
         while changed {
-            assert(sweeps <= 2 * (n + b.params.len()) + 1, "ct: the secret values do not settle");
+            assert(sweeps <= 2 * total + 1, "ct: the secret values do not settle");
             sweeps += 1;
             changed = false;
             for i in 0..n {
                 let t = b.insts[i];
-                if !self.taint[i] {
-                    let s = if t.op == O_SECRET {
-                        true
-                    } else if t.op == O_PUBLIC {
-                        false
-                    } else {
-                        self.any_secret(b, n, t)
-                    };
-                    if s {
-                        self.taint[i] = true;
-                        changed = true;
-                    }
+                let any_s = if !self.taint[i] && t.op != O_SECRET && t.op != O_PUBLIC {
+                    self.any_secret(b, n, t)
+                } else {
+                    false
+                };
+                let nt = inst_taint_next(t.op, self.taint[i], any_s);
+                if nt != self.taint[i] {
+                    self.taint[i] = nt;
+                    changed = true;
                 }
-                if !self.own[i] && t.op != O_PUBLIC && (t.op == O_SECRET || self.any_owned(b, n, t)) {
-                    self.own[i] = true;
+                let any_o = if !self.own[i] && t.op != O_SECRET && t.op != O_PUBLIC {
+                    self.any_owned(b, n, t)
+                } else {
+                    false
+                };
+                let no = inst_own_next(t.op, self.own[i], any_o);
+                if no != self.own[i] {
+                    self.own[i] = no;
                     changed = true;
                 }
                 for e2 in 0..edge_count(t) {
@@ -269,12 +276,15 @@ extend Check {
                     let to = b.blocks[b.edge_target(ed) as usize].param_start as usize;
                     for x in 0..b.edge_nargs(ed) {
                         let a = b.edge_arg(ed, x);
-                        if !self.taint[n + to + x as usize] && self.secret(n, a) {
-                            self.taint[n + to + x as usize] = true;
+                        let pidx = n + to + x as usize;
+                        let pt = edge_taint_next(self.taint[pidx], self.secret(n, a));
+                        if pt != self.taint[pidx] {
+                            self.taint[pidx] = pt;
                             changed = true;
                         }
-                        if !self.own[n + to + x as usize] && self.owned(n, a) {
-                            self.own[n + to + x as usize] = true;
+                        let po = edge_taint_next(self.own[pidx], self.owned(n, a));
+                        if po != self.own[pidx] {
+                            self.own[pidx] = po;
                             changed = true;
                         }
                     }
@@ -310,61 +320,28 @@ extend Check {
     // The rule instruction `t` of `b` breaks, NONE for none.
     fn rule(self: &mut Self, pk: &Package, b: &Body, n: usize, t: Inst) u32 {
         let op = t.op;
-        if op == O_BR || op == O_SWITCH {
-            return ast::pick(self.secret(n, t.a), R_BRANCH, NONE);
-        }
-        if op == O_LOAD || op == O_STORE {
-            return ast::pick(self.secret(n, t.a), R_ADDR, NONE);
-        }
-        if op == O_MEMCPY || op == O_MEMSET {
-            let s = self.secret(n, t.a) || self.secret(n, t.c) || op == O_MEMCPY && self.secret(n, t.b);
-            return ast::pick(s, R_ADDR, NONE);
-        }
-        // The generators lower a lane select (`O_VSEL`) to bitwise operations, and a select of an integer
-        // of up to 64 bits or of a pointer to a conditional move; another select may branch.
-        if op == O_SELECT {
-            let narrow = is_int(t.ty) && t.ty != T_I128 || t.ty == T_PTR;
-            return ast::pick(self.secret(n, t.a) && !narrow, R_SELECT, NONE);
-        }
-        if op == O_SECRET && !b.ct {
-            return R_OUTSIDE;
-        }
-        // A secret argument goes to a body (checked with that parameter secret; past the 64th, untracked)
-        // or to an intrinsic of data-independent instructions, whose result is secret.
-        if op == O_CALL && self.any_secret(b, n, t) && !self.tracked(pk, b, n, t) && !intrin::constant_time(
+        let f = op_form(op);
+        let sec_a = lv::operand_a(f) && self.secret(n, t.a);
+        let sec_b = lv::operand_b(f) && self.secret(n, t.b);
+        let sec_c = lv::operand_c(f) && self.secret(n, t.c);
+        let own_a = op == O_RET && self.owned(n, t.a);
+        let takes_sec = takes_secret(pk, b, t);
+        let any_sec = if op == O_CALL || op == O_CALLIND || op == O_VOP || op == O_ASM || op == O_SYS || op >= O_SDIV && op <= O_UREM || op == O_FCMP || op >= O_FADD && op <= O_FDIV || op >= O_FPEXT && op <= O_UITOFP || op == O_FMA || op == O_HTOF || op == O_FTOH || op == O_FSQRT || op == O_VCMP || op >= O_ALOAD && op <= O_ACAS {
+            self.any_secret(b, n, t)
+        } else {
+            sec_a || sec_b || sec_c
+        };
+        let tracked = op == O_CALL && any_sec && self.tracked(pk, b, n, t);
+        let intrin_ct = op == O_CALL && any_sec && !tracked && intrin::constant_time(
             pk.isa,
             tgt::isa(tgt::axis_index(pk.isa, true)).const_time,
             pk.spell(pk.syms[b.syms[t.a as usize] as usize].name),
-        ) {
-            return R_CALL;
-        }
-        if takes_secret(pk, b, t) {
-            return R_CALL_SEC;
-        }
-        if op == O_CALL {
-            return NONE;
-        }
-        // A secret of a parameter returns to the caller, which passed it; one the body read itself would
-        // leave it outside a `Secret`.
-        if op == O_RET {
-            return ast::pick(self.owned(n, t.a), R_RET, NONE);
-        }
-        let r = if op >= O_SDIV && op <= O_UREM {
-            R_DIV
-        } else if op == O_FCMP || op >= O_FADD && op <= O_FDIV || op >= O_FPEXT && op <= O_UITOFP || op == O_FMA || op == O_HTOF || op == O_FTOH || op == O_FSQRT {
-            R_FLOAT
-        } else if op >= O_ALOAD && op <= O_ACAS {
-            R_ATOMIC
-        } else if op == O_VOP && !self.plain_vop(b, n, t) {
-            R_VOP
-        } else if op == O_SYS {
-            R_SYS
-        } else if op == O_CALLIND {
-            R_INDIRECT
-        } else {
-            return NONE;
-        };
-        return ast::pick(self.any_secret(b, n, t), r, NONE);
+        );
+        let pvop = op == O_VOP && self.plain_vop(b, n, t);
+        let vcmp_fl = op == O_VCMP && is_vec(b.type_of(t.a)) && is_float(lane_type(b.type_of(t.a)));
+        let call_ok = tracked || intrin_ct;
+        let narrow = is_int(t.ty) && t.ty != T_I128 || t.ty == T_PTR;
+        return op_rule(op, narrow, b.ct, sec_a, sec_b, sec_c, any_sec, own_a, takes_sec, call_ok, pvop, vcmp_fl);
     }
 
     // Whether call `t` of `b` calls a body and passes a secret in none of its arguments past the 64th.
@@ -563,11 +540,7 @@ extend Check {
         for x in 0..b.scopes.len() {
             b.scopes.index_mut(x).root = self.re(b.scopes[x].root);
         }
-        for i in 0..n {
-            if b.insts[i].op == O_SECRET || b.insts[i].op == O_PUBLIC {
-                b.insts[i] = iconst(T_I8, 0);
-            }
-        }
+        clear_marks(&mut b.insts);
     }
 
     // The value that replaces value `v` (`strip`).
@@ -581,3 +554,355 @@ extend Check {
         return self.rep[v as usize];
     }
 }
+
+// Replace every remaining `O_SECRET` and `O_PUBLIC` instruction with a dead `iconst.i8 0`.
+const fn clear_marks(insts: &mut Vector<Inst>)
+    ensures insts.view().len() == old(insts.view()).len()
+    ensures forall i in 0..insts.view().len() { insts.view()[i].op != O_SECRET && insts.view()[i].op != O_PUBLIC }
+    ensures forall i in 0..insts.view().len() {
+        old(insts.view())[i].op == O_SECRET || old(insts.view())[i].op == O_PUBLIC || insts.view()[i].op == old(insts.view())[i].op
+    }
+{
+    let n = insts.len();
+    for i in 0..n
+        invariant insts.view().len() == n as int
+        invariant forall j in 0..i as int { insts.view()[j].op != O_SECRET && insts.view()[j].op != O_PUBLIC }
+        invariant forall j in 0..i as int {
+            old(insts.view())[j].op == O_SECRET || old(insts.view())[j].op == O_PUBLIC || insts.view()[j].op == old(insts.view())[j].op
+        }
+        invariant forall j in i as int..n as int { insts.view()[j].op == old(insts.view())[j].op }
+    {
+        if insts[i].op == O_SECRET || insts[i].op == O_PUBLIC {
+            insts[i] = Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 0, b: 0, c: 0 };
+        }
+    }
+}
+
+// Per-instruction taint transfer in `settle`: `O_SECRET` introduces taint, `O_PUBLIC` introduces none,
+// and every other op propagates taint from any secret operand.
+const fn inst_taint_next(op: u8, prev: bool, any_u: bool) bool {
+    if prev {
+        return true;
+    }
+    if op == O_SECRET {
+        return true;
+    }
+    if op == O_PUBLIC {
+        return false;
+    }
+    return any_u;
+}
+
+// Per-instruction body-owned secret transfer in `settle`.
+const fn inst_own_next(op: u8, prev: bool, any_u: bool) bool {
+    if prev {
+        return true;
+    }
+    if op == O_PUBLIC {
+        return false;
+    }
+    return op == O_SECRET || any_u;
+}
+
+// Per-edge-argument taint transfer into a block parameter.
+const fn edge_taint_next(prev: bool, arg_sec: bool) bool {
+    return prev || arg_sec;
+}
+
+// Pure constant-time rule decision for one instruction (`Check::rule`).
+// Exhaustively proved across all LIR opcodes and flag combinations by `op_rule_any_sec_complete`
+// and `op_rule_operand_positions` below.
+const fn op_rule(
+    op: u8,
+    narrow: bool,
+    ct: bool,
+    sec_a: bool,
+    sec_b: bool,
+    sec_c: bool,
+    any_sec: bool,
+    own_a: bool,
+    takes_sec: bool,
+    call_ok: bool,
+    plain_vop: bool,
+    vcmp_fl: bool,
+) u32 {
+    if op == O_BR || op == O_SWITCH {
+        return if sec_a {
+            R_BRANCH
+        } else {
+            NONE
+        };
+    }
+    if op == O_LOAD || op == O_STORE || op == O_VASTART || op == O_VAARG || op == O_VAEND {
+        return if sec_a {
+            R_ADDR
+        } else {
+            NONE
+        };
+    }
+    if op == O_MEMCPY || op == O_MEMSET {
+        let s = sec_a || sec_c || op == O_MEMCPY && sec_b;
+        return if s {
+            R_ADDR
+        } else {
+            NONE
+        };
+    }
+    // The generators lower a lane select (`O_VSEL`) to bitwise operations, and a select of an integer
+    // of up to 64 bits or of a pointer to a conditional move; another select may branch.
+    if op == O_SELECT {
+        return if sec_a && !narrow {
+            R_SELECT
+        } else {
+            NONE
+        };
+    }
+    if op == O_SECRET && !ct {
+        return R_OUTSIDE;
+    }
+    // A secret argument goes to a body (checked with that parameter secret; past the 64th, untracked)
+    // or to an intrinsic of data-independent instructions, whose result is secret.
+    if op == O_CALL && any_sec && !call_ok {
+        return R_CALL;
+    }
+    if takes_sec {
+        return R_CALL_SEC;
+    }
+    if op == O_CALL {
+        return NONE;
+    }
+    // A secret of a parameter returns to the caller, which passed it; one the body read itself would
+    // leave it outside a `Secret`.
+    if op == O_RET {
+        return if own_a {
+            R_RET
+        } else {
+            NONE
+        };
+    }
+    if op == O_PANIC {
+        return if sec_b {
+            R_CALL
+        } else {
+            NONE
+        };
+    }
+    let r = if op >= O_SDIV && op <= O_UREM {
+        R_DIV as u32
+    } else if op == O_FCMP || op >= O_FADD && op <= O_FDIV || op >= O_FPEXT && op <= O_UITOFP || op == O_FMA || op == O_HTOF || op == O_FTOH || op == O_FSQRT || vcmp_fl && op == O_VCMP {
+        R_FLOAT as u32
+    } else if op >= O_ALOAD && op <= O_ACAS {
+        R_ATOMIC as u32
+    } else if op == O_VOP && !plain_vop {
+        R_VOP as u32
+    } else if op == O_SYS {
+        R_SYS as u32
+    } else if op == O_CALLIND {
+        R_INDIRECT as u32
+    } else if op == O_ASM {
+        R_ASM as u32
+    } else {
+        return NONE;
+    };
+    return if any_sec {
+        r
+    } else {
+        NONE
+    };
+}
+
+// --- Taint-propagation lattice specifications and proofs ---
+
+spec fn taint_le(a: bool, b: bool) bool {
+    return !a || b;
+}
+
+spec fn taint_join(a: bool, b: bool) bool {
+    return a || b;
+}
+
+spec fn mask_le(a: u64, b: u64) bool {
+    return (a & ~b) == 0;
+}
+
+spec fn mask_join(a: u64, b: u64) u64 {
+    return a | b;
+}
+
+// Pure integer/bitwise/vector-lane ops that are always data-independent on secret operands.
+const fn ct_pure_op(op: u8, vcmp_fl: bool) bool {
+    return op >= O_ADD && op <= O_MUL || op >= O_AND && op <= O_ICMP || op >= O_FNEG && op <= O_TRUNC || op >= O_BITCAST && op <= O_PTRADD || op >= O_CLZ && op <= O_POPCNT || op >= O_MULHU && op <= O_VUNZIP && !(op == O_VCMP && vcmp_fl) || op >= O_VZIPLO && op <= O_VMULW || op >= O_PUBLIC && op <= O_ASSUME;
+}
+
+// Exhaustive rule soundness and completeness across all 93 LIR opcodes and flag combinations.
+@prove_exhaustive
+lemma op_rule_any_sec_complete(
+    op: u8,
+    narrow: bool,
+    ct: bool,
+    own_a: bool,
+    takes_sec: bool,
+    call_ok: bool,
+    plain_vop: bool,
+    vcmp_fl: bool,
+)
+    requires op >= 1 && op < OP_COUNT
+    requires !takes_sec || op == O_CALL || op == O_SYMADDR
+    ensures op_rule_check_all(op, narrow, ct, own_a, takes_sec, call_ok, plain_vop, vcmp_fl)
+{}
+
+const fn op_rule_check_all(
+    op: u8,
+    narrow: bool,
+    ct: bool,
+    own_a: bool,
+    takes_sec: bool,
+    call_ok: bool,
+    plain_vop: bool,
+    vcmp_fl: bool,
+) bool {
+    let sec_a = op == O_BR || op == O_SWITCH || op == O_LOAD || op == O_VASTART || op == O_VAARG || op == O_VAEND || op == O_MEMCPY || op == O_MEMSET || op == O_SELECT;
+    let sec_b = op == O_PANIC;
+    let r = op_rule(op, narrow, ct, sec_a, sec_b, false, true, own_a, takes_sec, call_ok, plain_vop, vcmp_fl);
+    let mut ok = r == NONE || r < RULE_COUNT as u32;
+    if op == O_BR || op == O_SWITCH {
+        ok = ok && r == R_BRANCH as u32;
+    }
+    if op == O_LOAD || op == O_VASTART || op == O_VAARG || op == O_VAEND || op == O_MEMCPY || op == O_MEMSET {
+        ok = ok && r == R_ADDR as u32;
+    }
+    if op == O_SELECT && !narrow {
+        ok = ok && r == R_SELECT as u32;
+    }
+    if op == O_SECRET && !ct {
+        ok = ok && r == R_OUTSIDE as u32;
+    }
+    if op == O_CALL && !call_ok {
+        ok = ok && r == R_CALL as u32;
+    }
+    if op == O_RET && own_a {
+        ok = ok && r == R_RET as u32;
+    }
+    if op == O_PANIC {
+        ok = ok && r == R_CALL as u32;
+    }
+    if op >= O_SDIV && op <= O_UREM {
+        ok = ok && r == R_DIV as u32;
+    }
+    if op == O_FCMP || op >= O_FADD && op <= O_FDIV || op >= O_FPEXT && op <= O_UITOFP || op == O_FMA || op == O_HTOF || op == O_FTOH || op == O_FSQRT || op == O_VCMP && vcmp_fl {
+        ok = ok && r == R_FLOAT as u32;
+    }
+    if op >= O_ALOAD && op <= O_ACAS {
+        ok = ok && r == R_ATOMIC as u32;
+    }
+    if op == O_VOP && !plain_vop {
+        ok = ok && r == R_VOP as u32;
+    }
+    if op == O_SYS {
+        ok = ok && r == R_SYS as u32;
+    }
+    if op == O_CALLIND {
+        ok = ok && r == R_INDIRECT as u32;
+    }
+    if op == O_ASM {
+        ok = ok && r == R_ASM as u32;
+    }
+    let no_val_op = op <= O_SLOTADDR || op == O_FENCE || op == O_RETADDR || op == O_JMP || op == O_UNREACHABLE;
+    let cond_ok = op == O_SECRET && ct || op == O_STORE || op == O_SELECT && narrow || op == O_CALL && !takes_sec && call_ok || op == O_RET && !own_a || op == O_VOP && plain_vop;
+    if r == NONE && !no_val_op {
+        ok = ok && (ct_pure_op(op, vcmp_fl) || cond_ok);
+    }
+    return ok;
+}
+
+// Exhaustive operand-position check for branch, memory, select, and panic rules over all `(sec_a, sec_b, sec_c)`.
+@prove_exhaustive
+lemma op_rule_operand_positions(op: u8, narrow: bool, sec_a: bool, sec_b: bool, sec_c: bool)
+    requires op == O_LOAD || op == O_STORE || op == O_MEMCPY || op == O_MEMSET || op == O_SELECT || op == O_VASTART || op == O_VAARG || op == O_VAEND || op == O_BR || op == O_SWITCH || op == O_PANIC
+    ensures op_rule_check_pos(op, narrow, sec_a, sec_b, sec_c)
+{}
+
+const fn op_rule_check_pos(op: u8, narrow: bool, sec_a: bool, sec_b: bool, sec_c: bool) bool {
+    let any_sec = sec_a || sec_b || sec_c;
+    let r = op_rule(op, narrow, true, sec_a, sec_b, sec_c, any_sec, false, false, true, true, false);
+    let mut ok = r == NONE || r < RULE_COUNT as u32;
+    if (op == O_BR || op == O_SWITCH) && sec_a {
+        ok = ok && r == R_BRANCH as u32;
+    }
+    if (op == O_LOAD || op == O_STORE || op == O_VASTART || op == O_VAARG || op == O_VAEND) && sec_a {
+        ok = ok && r == R_ADDR as u32;
+    }
+    if op == O_MEMCPY && (sec_a || sec_b || sec_c) {
+        ok = ok && r == R_ADDR as u32;
+    }
+    if op == O_MEMSET && (sec_a || sec_c) {
+        ok = ok && r == R_ADDR as u32;
+    }
+    if op == O_SELECT && sec_a && !narrow {
+        ok = ok && r == R_SELECT as u32;
+    }
+    if op == O_PANIC && sec_b {
+        ok = ok && r == R_CALL as u32;
+    }
+    return ok;
+}
+
+// The boolean taint lattice is a bounded join-semilattice with monotone join.
+lemma taint_lattice_laws(a: bool, b: bool, c: bool, d: bool)
+    ensures taint_le(a, a)
+    ensures !(taint_le(a, b) && taint_le(b, a)) || a == b
+    ensures !(taint_le(a, b) && taint_le(b, c)) || taint_le(a, c)
+    ensures taint_le(false, a) && taint_le(a, true)
+    ensures taint_le(a, taint_join(a, b)) && taint_le(b, taint_join(a, b))
+    ensures !(taint_le(a, c) && taint_le(b, c)) || taint_le(taint_join(a, b), c)
+    ensures taint_join(a, a) == a
+    ensures taint_join(a, b) == taint_join(b, a)
+    ensures taint_join(taint_join(a, b), c) == taint_join(a, taint_join(b, c))
+    ensures !(taint_le(a, b) && taint_le(c, d)) || taint_le(taint_join(a, c), taint_join(b, d))
+{}
+
+// The 64-bit interprocedural parameter-mask lattice (`Check.sp`) is a bounded join-semilattice,
+// and setting any tracked parameter bit `q < 64` is inflationary and sets that bit.
+lemma mask_lattice_laws(a: u64, b: u64, c: u64, q: u64)
+    requires q < 64
+    ensures mask_le(a, a)
+    ensures !(mask_le(a, b) && mask_le(b, a)) || a == b
+    ensures !(mask_le(a, b) && mask_le(b, c)) || mask_le(a, c)
+    ensures mask_le(0, a) && mask_le(a, 0xFFFFFFFFFFFFFFFF)
+    ensures mask_le(a, mask_join(a, b)) && mask_le(b, mask_join(a, b))
+    ensures mask_join(a, a) == a && mask_join(a, b) == mask_join(b, a)
+    ensures mask_le(a, mask_join(a, 1u64 << q))
+    ensures (mask_join(a, 1u64 << q) >> q & 1) == 1
+{}
+
+// Per-instruction and per-edge transfer soundness: monotone, inflationary, preserves `own <= taint`,
+// taints `O_SECRET`, propagates across edges, and keeps every non-`O_PUBLIC` op tainted whenever
+// any operand is tainted.
+lemma inst_taint_transfer_laws(op: u8, t0: bool, t1: bool, u0: bool, u1: bool, o0: bool, ou0: bool)
+    ensures taint_le(t0, inst_taint_next(op, t0, u0))
+    ensures taint_le(o0, inst_own_next(op, o0, ou0))
+    ensures taint_le(t0, edge_taint_next(t0, u0))
+    ensures !u0 || edge_taint_next(t0, u0)
+    ensures !(taint_le(t0, t1) && taint_le(u0, u1)) || taint_le(
+        inst_taint_next(op, t0, u0),
+        inst_taint_next(op, t1, u1),
+    )
+    ensures !(taint_le(t0, t1) && taint_le(u0, u1)) || taint_le(edge_taint_next(t0, u0), edge_taint_next(t1, u1))
+    ensures !(taint_le(o0, t0) && taint_le(ou0, u0)) || taint_le(
+        inst_own_next(op, o0, ou0),
+        inst_taint_next(op, t0, u0),
+    )
+    ensures !(taint_le(o0, t0) && taint_le(ou0, u0)) || taint_le(edge_taint_next(o0, ou0), edge_taint_next(t0, u0))
+    ensures op != O_SECRET || inst_taint_next(op, t0, u0) && inst_own_next(op, o0, ou0)
+    ensures op == O_PUBLIC || !u0 || inst_taint_next(op, t0, u0)
+    ensures op == O_PUBLIC || !ou0 || inst_own_next(op, o0, ou0)
+    ensures op != O_PUBLIC || inst_taint_next(op, false, u0) == false && inst_own_next(op, false, ou0) == false
+{}
+
+// Fixpoint termination bound: on a finite lattice of height `cap`, if each changing sweep increases
+// the rank by at least 1, at most `cap` changing sweeps occur before a final unchanged sweep.
+lemma fixpoint_sweep_bound(sweeps: nat, rank: nat, cap: nat)
+    requires rank <= cap && sweeps <= rank
+    ensures sweeps <= cap
+    ensures sweeps + 1 <= cap + 1
+{}
