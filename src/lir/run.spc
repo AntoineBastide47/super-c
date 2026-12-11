@@ -125,7 +125,7 @@ extend Run {
         // The jobs hold the bodies for the whole phase: in a table of about their count (the merges reserve
         // it, `lir_reserve`), not one that grew by doubling.
         let mut bodies = replace(&mut pk.bodies, Vector::<Body>::new());
-        if bodies.capacity() - bodies.len() > bodies.len() / 8 {
+        if bodies.capacity() - bodies.len() > bodies.len() / 2 {
             let mut fit = Vector::<Body>::with_capacity(bodies.len());
             while let Some(b) = bodies.pop() {
                 fit.push(b);
@@ -835,6 +835,8 @@ extend Run {
             }
             if straight {
                 pre = form;
+            } else if let Some(s) = form {
+                recycle(&mut sc, s);
             }
         }
         if rep_on {
@@ -954,25 +956,30 @@ extend Run {
         if let Some(w) = wpre {
             form = Some(w);
         }
-        if let Some(s) = form {
-            let fin = replace(b, s);
-            b.compact_pool(&mut sc.o.cps);
-            unsafe *((*r.finals.get()).as_mut_ptr() + j as usize) = Some(Box::new(fin.compact()));
-            recycle(&mut sc, fin);
-        }
+        // Check inlinability on the pre-loop/pre-split form BEFORE compacting/boxing `fin`, so non-inlinable
+        // bodies discard `form` directly with zero `fin.compact()` or `Box::new` overhead.
+        let check_b = switch &form {
+            Some(s) => s,
+            None => &*b,
+        };
         // An `@always_inline` body inlines whatever its size, as does one whose call is its only reference.
-        let pgo_fit = r.pgo_hot != 0 && il::bounded_pgo(b, r.cf.inline);
-        let facts = if fits && (il::bounded(b, r.cf.inline) || pgo_fit || r.always[j as usize] || r.sole[j as usize]) {
-            il::facts(b, r.cf.inline) | r.sole[j as usize] as u8 * il::IL_SOLE
+        let pgo_fit = r.pgo_hot != 0 && il::bounded_pgo(check_b, r.cf.inline);
+        let facts = if fits && (il::bounded(check_b, r.cf.inline) || pgo_fit || r.always[j as usize] || r.sole[j as usize]) {
+            il::facts(check_b, r.cf.inline) | r.sole[j as usize] as u8 * il::IL_SOLE
         } else {
             0u8
         };
         let inlinable = (facts & il::IL_OK) != 0;
         let fslot = unsafe &mut *((*r.finals.get()).as_mut_ptr() + j as usize);
-        if !inlinable && fslot.is_some() {
-            // Non-inlinable body: discard the unused pre-loop/pre-split copy so only the final form lives.
-            let mut bx = replace(fslot, Option::<Box<Body>>::None).unwrap();
-            *b = bx.replace(Body::empty());
+        if let Some(s) = form {
+            if inlinable {
+                let mut fin = replace(b, s);
+                b.compact_pool(&mut sc.o.cps);
+                *fslot = Some(Box::new(fin.take_compact()));
+                recycle(&mut sc, fin);
+            } else {
+                recycle(&mut sc, s);
+            }
         }
         if r.oc.on && !r.keep_meta {
             strip_post_opt(b, r.lines, inlinable);
@@ -987,10 +994,10 @@ extend Run {
         recycle(&mut sc, wb);
         unsafe *((*r.ok.get()).as_mut_ptr() + j as usize) = facts;
         unsafe *((*r.sums.get()).as_mut_ptr() + j as usize) = sum;
-        r.give(sc);
         if r.oc.on {
-            r.record(p, j, key, &ins, &rd, facts, sum);
+            r.record(p, j, key, &ins, &rd, facts, sum, &mut sc.rec);
         }
+        r.give(sc);
         if let Some(c) = expect {
             r.check(p, j, &c, facts, sum);
         }
@@ -1200,35 +1207,45 @@ extend Run {
     // what its job read: the symbols of its body before the passes (`ins`) and of the copies it inlined
     // (`rd`), with the read-only data their relocations reach, from which the walk folds loads
     // (`fold_ptr`, `fold_data`); and the calls the inliner looked at.
-    fn record(self: &Self, p: &Package, j: u32, key: u128, ins: &Vector<u32>, rd: &oc::Reads, ok: u8, sum: BodySum) {
+    fn record(
+        self: &Self,
+        p: &Package,
+        j: u32,
+        key: u128,
+        ins: &Vector<u32>,
+        rd: &oc::Reads,
+        ok: u8,
+        sum: BodySum,
+        rc: &mut RecScratch,
+    ) {
         let base = unsafe (*self.bodies.get()).as_mut_ptr();
-        let mut syms = Vector::<u32>::with_capacity(ins.len());
-        let mut seen = Set::<u32>::new();
+        rc.syms.truncate(0);
+        rc.seen.clear();
         for q in 0..ins.len() {
-            if !seen.contains(&ins[q]) {
-                seen.insert(ins[q]);
-                syms.push(ins[q]);
+            if !rc.seen.contains(&ins[q]) {
+                rc.seen.insert(ins[q]);
+                rc.syms.push(ins[q]);
             }
         }
-        let mut took = Set::<u32>::new();
+        rc.took.clear();
         let copies = rd.took();
         for q in 0..copies.len() {
-            if took.contains(&copies[q]) {
+            if rc.took.contains(&copies[q]) {
                 continue;
             }
-            took.insert(copies[q]);
+            rc.took.insert(copies[q]);
             let c = rd.body(copies[q]);
             for i in 0..c.syms.len() {
-                if !seen.contains(&c.syms[i]) {
-                    seen.insert(c.syms[i]);
-                    syms.push(c.syms[i]);
+                if !rc.seen.contains(&c.syms[i]) {
+                    rc.seen.insert(c.syms[i]);
+                    rc.syms.push(c.syms[i]);
                 }
             }
         }
         // Each symbol once: the list grows as the relocations reach new ones.
         let mut k: usize = 0;
-        while k < syms.len() {
-            let y = p.syms[syms[k] as usize];
+        while k < rc.syms.len() {
+            let y = p.syms[rc.syms[k] as usize];
             k += 1;
             if y.kind == SK_FUNC || y.def == NONE || !p.data[y.def as usize].readonly {
                 continue;
@@ -1236,46 +1253,46 @@ extend Run {
             let d = p.data[y.def as usize];
             for r in d.relocs..d.relocs + d.nrelocs {
                 let t = p.relocs[r as usize].sym;
-                if !seen.contains(&t) {
-                    seen.insert(t);
-                    syms.push(t);
+                if !rc.seen.contains(&t) {
+                    rc.seen.insert(t);
+                    rc.syms.push(t);
                 }
             }
         }
         let cl = rd.calls();
-        let mut calls = Vector::<u32>::with_capacity(cl.len());
-        let mut cseen = Set::<u32>::new();
+        rc.calls.truncate(0);
+        rc.cseen.clear();
         for q in 0..cl.len() {
-            if !cseen.contains(&cl[q]) {
-                cseen.insert(cl[q]);
-                calls.push(cl[q]);
+            if !rc.cseen.contains(&cl[q]) {
+                rc.cseen.insert(cl[q]);
+                rc.calls.push(cl[q]);
             }
         }
         // The functions whose results the job read, by their symbols; none without one.
         let rl = rd.read();
-        let mut reads = Vector::<u32>::new();
-        let mut rseen = Set::<u32>::new();
+        rc.reads.truncate(0);
+        rc.rseen.clear();
         for q in 0..rl.len() {
-            if rseen.contains(&rl[q]) {
+            if rc.rseen.contains(&rl[q]) {
                 continue;
             }
-            rseen.insert(rl[q]);
+            rc.rseen.insert(rl[q]);
             let s = self.bsym[rl[q] as usize];
             if s == NONE {
                 return;
             }
-            reads.push(s);
+            rc.reads.push(s);
         }
         let mut h = ch::Hash128 { a: (key >> 64) as u64, b: key as u64 };
-        self.read_hash(&mut h, p, j, &syms, &calls, &reads, false);
+        self.read_hash(&mut h, p, j, &rc.syms, &rc.calls, &rc.reads, false);
         let main = unsafe &mut *(base + j as usize);
-        let out = out_hash(p, main, ok, sum, self.lines);
+        let out = out_hash_with(p, main, ok, sum, self.lines, &mut rc.hash_refs, &mut rc.sig_buf, &mut rc.sig_map);
         self.oc.set_out(j, out);
         let fin = switch unsafe &mut *((*self.finals.get()).as_mut_ptr() + j as usize) {
             Some(f) => Option::<&mut Body>::Some(f.deref_mut()),
             None => Option::<&mut Body>::None,
         };
-        self.oc.put(p, j, key, h.key(), out, ok, sum, &syms, &calls, &reads, main, fin);
+        self.oc.put(p, j, key, h.key(), out, ok, sum, &rc.syms, &rc.calls, &rc.reads, main, fin, &mut rc.put);
     }
 
     // Scratch `sc` set for body `j`: no analyses of another body, `param_slots` still to look at the body
@@ -1330,8 +1347,8 @@ extend Run {
         let n = b.syms.len();
         o.has_csum.truncate(0);
         o.csums.truncate(0);
-        o.has_csum.reserve_exact(n);
-        o.csums.reserve_exact(n);
+        o.has_csum.reserve(n);
+        o.csums.reserve(n);
         let lj = self.level[j as usize];
         let zero = BodySum { fx: 0, ret_flags: 0, ret_rel: 0, wargs: 0, esc: 0, ret_lo: 0, ret_hi: 0 };
         for ls in 0..n {
@@ -1433,7 +1450,7 @@ extend Run {
             },
             None => {},
         }
-        return Box::new(Scratch { il: il::Inliner::new(), o: Opt::new() });
+        return Box::new(Scratch { il: il::Inliner::new(), o: Opt::new(), rec: RecScratch::new() });
     }
 
     fn give(self: &Self, sc: Box<Scratch>) {
@@ -1694,18 +1711,34 @@ fn prune_owned(b: &mut Body) {
 // they inline, `b`; of a body they may not inline, its signature and reference facts alone
 // (`Body::signature_only`), which is all a replayed unit's record holds of it (`lir::hold`).
 fn out_hash(p: &Package, b: &Body, ok: u8, sum: BodySum, lines: bool) u128 {
+    let mut refs = Vector::<u32>::new();
+    let mut sig = Body::empty();
+    let mut map = Vector::<u64>::new();
+    return out_hash_with(p, b, ok, sum, lines, &mut refs, &mut sig, &mut map);
+}
+
+fn out_hash_with(
+    p: &Package,
+    b: &Body,
+    ok: u8,
+    sum: BodySum,
+    lines: bool,
+    refs: &mut Vector<u32>,
+    sig: &mut Body,
+    map: &mut Vector<u64>,
+) u128 {
     let mut h = ch::Hash128 { a: 0x9FB21C651E98DF25u64, b: ok };
     h.w(sum.fx as u64 | sum.ret_flags as u64 << 8 | sum.ret_rel as u64 << 16);
     h.w(sum.wargs);
     h.w(sum.esc);
     h.w(sum.ret_lo as u64);
     h.w(sum.ret_hi as u64);
-    let mut refs = Vector::<u32>::new();
+    refs.truncate(0);
     if (ok & il::IL_OK) == 0 {
-        let sig = b.signature_only();
-        ch::body_hash(&mut h, p, &sig, false, lines, &mut refs);
+        b.signature_only_into(sig, map);
+        ch::body_hash(&mut h, p, sig, false, lines, refs);
     } else {
-        ch::body_hash(&mut h, p, b, false, lines, &mut refs);
+        ch::body_hash(&mut h, p, b, false, lines, refs);
     }
     return h.key();
 }

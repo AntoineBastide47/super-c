@@ -67,8 +67,8 @@ pub(package) struct RowRef {
     pub(package) kind: u8,
 }
 
-pub(package) struct Mult<const B: usize> {
-    pub(package) m: Num<B>,
+pub(package) struct Mult {
+    pub(package) m: Num,
     pub(package) r: RowRef,
 }
 
@@ -76,8 +76,8 @@ pub(package) struct Mult<const B: usize> {
 pub(package) const N_LEAF: u8 = 0;
 pub(package) const N_SPLIT: u8 = 1;
 
-pub(package) struct TreeNode<const B: usize> {
-    pub(package) v: Num<B>,
+pub(package) struct TreeNode {
+    pub(package) v: Num,
     pub(package) atom: u32,
     pub(package) left: u32,
     pub(package) right: u32,
@@ -133,11 +133,11 @@ pub(package) const X_NEQ: u8 = 1; // fact `p` is the branch's disequality `q`
 pub(package) const X_LITS: u8 = 2; // fact `p` joins a positive and a negative literal of the branch
 pub(package) const X_CONST: u8 = 3; // fact `p` joins two different constants
 
-pub(package) struct Proof<const B: usize> {
+pub(package) struct Proof {
     pub(package) facts: Vector<Fact>,
     pub(package) cargs: Vector<u32>,
-    pub(package) nodes: Vector<TreeNode<B>>,
-    pub(package) mults: Vector<Mult<B>>,
+    pub(package) nodes: Vector<TreeNode>,
+    pub(package) mults: Vector<Mult>,
     pub(package) trees: Vector<Tree>,
     pub(package) cuts: Vector<Cut>,
     pub(package) prods: Vector<Prod>,
@@ -147,13 +147,13 @@ pub(package) struct Proof<const B: usize> {
     pub(package) q: u32,
 }
 
-extend<const B: usize> Proof<B> {
-    pub(package) fn new() Proof<B> {
-        return Proof::<B> {
+extend Proof {
+    pub(package) fn new() Proof {
+        return Proof {
             facts: Vector::<Fact>::new(),
             cargs: Vector::<u32>::new(),
-            nodes: Vector::<TreeNode<B>>::new(),
-            mults: Vector::<Mult<B>>::new(),
+            nodes: Vector::<TreeNode>::new(),
+            mults: Vector::<Mult>::new(),
             trees: Vector::<Tree>::new(),
             cuts: Vector::<Cut>::new(),
             prods: Vector::<Prod>::new(),
@@ -179,46 +179,16 @@ extend<const B: usize> Proof<B> {
     }
 
     pub(package) fn shrink(self: &mut Self) {
-        if self.facts.capacity() > 8192 {
-            self.facts = Vector::<Fact>::new();
-        } else {
-            self.facts.clear_copy();
-        }
-        if self.cargs.capacity() > 16384 {
-            self.cargs = Vector::<u32>::new();
-        } else {
-            self.cargs.clear_copy();
-        }
-        if self.nodes.capacity() > 8192 {
-            self.nodes = Vector::<TreeNode<B>>::new();
-        } else {
-            self.nodes.clear_copy();
-        }
-        if self.mults.capacity() > 8192 {
-            self.mults = Vector::<Mult<B>>::new();
-        } else {
-            self.mults.clear_copy();
-        }
-        if self.trees.capacity() > 8192 {
-            self.trees = Vector::<Tree>::new();
-        } else {
-            self.trees.clear_copy();
-        }
-        if self.cuts.capacity() > 8192 {
-            self.cuts = Vector::<Cut>::new();
-        } else {
-            self.cuts.clear_copy();
-        }
-        if self.prods.capacity() > 8192 {
-            self.prods = Vector::<Prod>::new();
-        } else {
-            self.prods.clear_copy();
-        }
-        if self.monos.capacity() > 16384 {
-            self.monos = Vector::<u32>::new();
-        } else {
-            self.monos.clear_copy();
-        }
+        const KEEP: usize = 65536;
+        const VA_CAP: usize = 8 * 1024 * 1024;
+        vec_decommit_keep(&mut self.facts, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cargs, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.nodes, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.mults, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.trees, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cuts, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.prods, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.monos, KEEP, VA_CAP);
         self.end = X_LA;
         self.p = NONE;
         self.q = NONE;
@@ -228,20 +198,20 @@ extend<const B: usize> Proof<B> {
 // What a branch states: its rows (terms in `pool`), its equalities and disequalities (`a << 32 | b`),
 // and its literals (`term << 1 | polarity`); per theory literal, the counts of rows, equalities,
 // disequalities and literals after it (`ends`).
-pub(package) struct Stated<const B: usize> {
-    pub(package) rows: Vector<Row<B>>,
-    pub(package) pool: Vector<LinTerm<B>>,
+pub(package) struct Stated {
+    pub(package) rows: Vector<Row>,
+    pub(package) pool: Vector<LinTerm>,
     pub(package) eqs: Vector<u64>,
     pub(package) neqs: Vector<u64>,
     pub(package) lits: Vector<u64>,
     pub(package) ends: Vector<u32>,
 }
 
-extend<const B: usize> Stated<B> {
-    pub(package) fn new() Stated<B> {
-        return Stated::<B> {
-            rows: Vector::<Row<B>>::new(),
-            pool: Vector::<LinTerm<B>>::new(),
+extend Stated {
+    pub(package) fn new() Stated {
+        return Stated {
+            rows: Vector::<Row>::new(),
+            pool: Vector::<LinTerm>::new(),
             eqs: Vector::<u64>::new(),
             neqs: Vector::<u64>::new(),
             lits: Vector::<u64>::new(),
@@ -259,52 +229,22 @@ extend<const B: usize> Stated<B> {
     }
 
     pub(package) fn shrink(self: &mut Self) {
-        if self.rows.capacity() > 4096 {
-            self.rows = Vector::<Row<B>>::new();
-        } else {
-            self.rows.clear_copy();
-        }
-        if self.pool.capacity() > 16384 {
-            self.pool = Vector::<LinTerm<B>>::new();
-        } else {
-            self.pool.clear_copy();
-        }
-        if self.eqs.capacity() > 16384 {
-            self.eqs = Vector::<u64>::new();
-        } else {
-            self.eqs.clear_copy();
-        }
-        if self.neqs.capacity() > 16384 {
-            self.neqs = Vector::<u64>::new();
-        } else {
-            self.neqs.clear_copy();
-        }
-        if self.lits.capacity() > 16384 {
-            self.lits = Vector::<u64>::new();
-        } else {
-            self.lits.clear_copy();
-        }
-        if self.ends.capacity() > 32768 {
-            self.ends = Vector::<u32>::new();
-        } else {
-            self.ends.clear_copy();
-        }
+        const KEEP: usize = 65536;
+        const VA_CAP: usize = 8 * 1024 * 1024;
+        vec_decommit_keep(&mut self.rows, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.pool, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.eqs, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.neqs, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.lits, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.ends, KEEP, VA_CAP);
     }
 }
 
 // The row `a - b + off <= 0` into `st`. False when the form does not fit.
-fn add_le<const B: usize>(
-    tm: &Terms<B>,
-    st: &mut Stated<B>,
-    a: u32,
-    b: u32,
-    off: i64,
-    lin: &mut Vector<LinTerm<B>>,
-    stack: &mut Vector<LinTerm<B>>,
-) bool {
+fn add_le(tm: &Terms, st: &mut Stated, a: u32, b: u32, off: i64, lin: &mut Vector<LinTerm>, stack: &mut Vector<LinTerm>) bool {
     lin.clear_copy();
-    let mut k = wide::<B>(off);
-    if !lin_form(tm, a, Num::<B>::one(), &mut k, lin, stack) || !lin_form(tm, b, wide::<B>(-1), &mut k, lin, stack) {
+    let mut k = wide(off);
+    if !lin_form(tm, a, Num::one(), &mut k, lin, stack) || !lin_form(tm, b, wide(-1), &mut k, lin, stack) {
         return false;
     }
     let n = lin.len();
@@ -318,7 +258,7 @@ fn add_le<const B: usize>(
     for j in 0..e {
         st.pool.push(lin[j]);
     }
-    st.rows.push(Row::<B> { k: k, start: start, len: e as u32 });
+    st.rows.push(Row { k: k, start: start, len: e as u32 });
     return true;
 }
 
@@ -326,13 +266,7 @@ fn add_le<const B: usize>(
 // equality of integers two rows and an equality, its orders (SEL_LT, SEL_GT) a row each; an equality
 // of other values an equality or a disequality; every other atom a literal. False when a row does not
 // fit. `lin` and `stack` are scratch.
-pub(package) fn state_lit<const B: usize>(
-    tm: &Terms<B>,
-    st: &mut Stated<B>,
-    l: u64,
-    lin: &mut Vector<LinTerm<B>>,
-    stack: &mut Vector<LinTerm<B>>,
-) bool {
+pub(package) fn state_lit(tm: &Terms, st: &mut Stated, l: u64, lin: &mut Vector<LinTerm>, stack: &mut Vector<LinTerm>) bool {
     let t = (l >> 3) as u32;
     let sel = l >> 1 & 3;
     let pos = (l & 1) != 0;
@@ -381,14 +315,14 @@ pub(package) fn state_lit<const B: usize>(
 
 // What theory literals state, built by the kernel only (`Kernel::state`): the solvers read it (`get`)
 // and hand it back with their proof (`Kernel::lemma`), so the rows the kernel checks are the literals'.
-pub(package) struct Built<const B: usize> {
-    st: Stated<B>,
+pub(package) struct Built {
+    st: Stated,
     lits: Vector<u64>,
 }
 
-extend<const B: usize> Built<B> {
-    fn new() Built<B> {
-        return Built::<B> { st: Stated::<B>::new(), lits: Vector::<u64>::new() };
+extend Built {
+    fn new() Built {
+        return Built { st: Stated::new(), lits: Vector::<u64>::new() };
     }
 
     const fn clear(self: &mut Self) {
@@ -396,7 +330,7 @@ extend<const B: usize> Built<B> {
         self.lits.clear_copy();
     }
 
-    pub(package) const fn get(self: &Self) &Stated<B> {
+    pub(package) const fn get(self: &Self) &Stated {
         return &self.st;
     }
 }
@@ -443,44 +377,261 @@ const fn scan_hint(lp: *const u32, cs: usize, ce: usize, vp: *const u8, nl: u32)
     return pick(nfree > 1, HINT_SAT, free);
 }
 
-// The LRAT checker's clauses (spans into `proof`, zero copy) and grow-only 3-state assignment.
+// The LRAT checker's clauses (batch: spans into `proof`; online: unified spans over `cnf` and
+// `cl_lits`, storing only derived clause literals and zero hints) and grow-only 3-state assignment.
 pub(package) struct Lrat {
-    spans: Vector<u64>, // ls << 32 | (ls + n)
+    spans: Vector<u64>, // batch: ls << 32 | (ls + n); online: bit63=0 -> orig idx, bit63=1 -> derived (start<<31|len)
+    cl_lits: Vector<u32>,
     val: Vector<u8>, // 0 unset, 1 true, 2 false (always all-0 between steps)
     touched: Vector<u32>,
     touched_len: usize,
+    pub(package) cnf: *const Cnf,
+    orig_n: u32,
+    ok: bool,
+    derived_empty: bool,
+    step_holds: bool,
 }
 
 extend Lrat {
     pub(package) fn new() Lrat {
         return Lrat {
             spans: Vector::<u64>::new(),
+            cl_lits: Vector::<u32>::new(),
             val: Vector::<u8>::new(),
             touched: Vector::<u32>::new(),
             touched_len: 0,
+            cnf: null,
+            orig_n: 0,
+            ok: false,
+            derived_empty: false,
+            step_holds: false,
         };
     }
 
+    // Whether any buffer dirtied enough physical pages to warrant tail decommit on pool return.
+    pub(package) const fn needs_shrink(self: &Self) bool {
+        return self.cl_lits.len() > 131072 || self.spans.len() > 65536 || self.val.len() > 131072;
+    }
+
     pub(package) fn shrink(self: &mut Self, tight: bool) {
-        let cap: usize = pick(tight, 65536, 1048576);
-        if self.spans.capacity() > cap {
-            self.spans = Vector::<u64>::new();
+        const KEEP: usize = 65536;
+        let va_cap: usize = pick(tight, 32 * 1024 * 1024, 32 * 1024 * 1024);
+        let va_lits: usize = pick(tight, 64 * 1024 * 1024, 64 * 1024 * 1024);
+        vec_decommit_keep(&mut self.spans, KEEP, va_cap);
+        vec_decommit_keep(&mut self.cl_lits, KEEP, va_lits);
+        vec_decommit_keep(&mut self.val, KEEP, va_cap);
+        vec_decommit_keep(&mut self.touched, KEEP, 8 * 1024 * 1024);
+        self.touched_len = 0;
+        self.cnf = null;
+        self.orig_n = 0;
+        self.ok = false;
+        self.derived_empty = false;
+        self.step_holds = false;
+    }
+
+    // Bind `cnf` lazily for hybrid LRAT verification: allocates nothing until a proof spills or refutes.
+    pub(package) const fn begin(self: &mut Self, cnf: &Cnf) {
+        self.cnf = cnf;
+        self.orig_n = cnf.ends_len as u32;
+        self.ok = false;
+        self.derived_empty = false;
+        self.step_holds = false;
+    }
+
+    // Begin verifying derived clause `id` with literals `lits[0..nlits]` in online mode: negates them into `val`.
+    pub(package) fn step_begin(self: &mut Self, id: u32, lits: *const u32, nlits: usize) bool {
+        if unlikely(!self.ok || self.cnf == null || id != self.orig_n + self.spans.len() as u32 + 1) {
+            self.ok = false;
+            return false;
+        }
+        let nl = 2 * (unsafe (*self.cnf).nv) as usize;
+        let nl32 = nl as u32;
+        if unlikely(self.val.len() < nl) {
+            self.val.resize_default(nl);
+        }
+        if unlikely(nlits > self.touched.len()) {
+            self.touched.resize_default(nlits.max(self.touched.len() * 2).max(64));
+        }
+        let vp = self.val.as_mut_ptr();
+        let tp = self.touched.as_mut_ptr();
+        self.touched_len = 0;
+        let mut holds = false;
+        for j in 0..nlits {
+            let l = unsafe lits[j];
+            if unlikely(l >= nl32) {
+                self.undo();
+                self.ok = false;
+                return false;
+            }
+            if unsafe vp[l as usize] == 1 {
+                holds = true;
+            }
+            let nl_l = (l ^ 1) as usize;
+            if unsafe vp[nl_l] == 0 {
+                unsafe vp[nl_l] = 1;
+                unsafe vp[l as usize] = 2;
+                unsafe tp[self.touched_len] = l ^ 1;
+                self.touched_len += 1;
+            }
+        }
+        self.step_holds = holds;
+        return true;
+    }
+
+    // Apply one LRAT hint `h` to the active online step `id`.
+    @always_inline
+    pub(package) fn step_hint(self: &mut Self, h: u32, id: u32) {
+        if !self.ok || self.step_holds {
+            return;
+        }
+        if unlikely(h == 0 || h >= id) {
+            self.ok = false;
+            return;
+        }
+        let cnf = unsafe &*self.cnf;
+        let nl32 = cnf.nv * 2;
+        let vp = self.val.as_mut_ptr();
+        let m = self.orig_n;
+        let res = if h <= m {
+            let cs = if h == 1 {
+                0usize
+            } else {
+                (unsafe cnf.p_ends[(h - 2) as usize]) as usize
+            };
+            let ce = (unsafe cnf.p_ends[(h - 1) as usize]) as usize;
+            if unlikely(cs > ce || ce > cnf.lits_len) {
+                HINT_SAT
+            } else {
+                scan_hint(cnf.p_lits, cs, ce, vp, nl32)
+            }
         } else {
-            self.spans.clear_copy();
+            let sp = unsafe self.spans.as_ptr()[(h - m - 1) as usize];
+            let cs = (sp >> 32) as usize;
+            let clen = (sp & 0xFFFFFFFFu64) as usize;
+            scan_hint(self.cl_lits.as_ptr(), cs, cs + clen, vp, nl32)
+        };
+        if unlikely(res == HINT_SAT) {
+            self.ok = false;
+            return;
         }
-        if self.val.len() > cap {
-            self.val = Vector::<u8>::new();
+        if unlikely(res == NONE) {
+            self.step_holds = true;
+            return;
         }
-        if self.touched.len() > 16384 {
-            self.touched = Vector::<u32>::new();
-            self.touched_len = 0;
+        let rl = res as usize;
+        if unsafe vp[rl] == 0 {
+            if unlikely(self.touched_len >= self.touched.len()) {
+                self.touched.resize_default((self.touched.len() * 2).max(64));
+            }
+            unsafe vp[rl] = 1;
+            unsafe vp[rl ^ 1] = 2;
+            unsafe self.touched.as_mut_ptr()[self.touched_len] = res;
+            self.touched_len += 1;
         }
+    }
+
+    // Finish the active online step: restore `val`, verify RUP, and record derived clause literals (zero hints).
+    pub(package) fn step_end(self: &mut Self, lits: *const u32, nlits: usize) bool {
+        self.undo();
+        if unlikely(!self.ok || !self.step_holds) {
+            self.ok = false;
+            return false;
+        }
+        if nlits == 0 {
+            self.derived_empty = true;
+            self.spans.push(0);
+            return true;
+        }
+        let start = self.cl_lits.len();
+        if unlikely(start > 0xFFFFFFFFusize || nlits > 0xFFFFFFFFusize) {
+            self.ok = false;
+            return false;
+        }
+        self.cl_lits.reserve(nlits);
+        for j in 0..nlits {
+            self.cl_lits.push(unsafe lits[j]);
+        }
+        self.spans.push(start as u64 << 32 | nlits as u64);
+        return true;
+    }
+
+    // Initialize online mode on proof spill and replay the buffered prefix `buf[0..len]`.
+    pub(package) fn replay_buf(self: &mut Self, buf: *const u32, len: usize) bool {
+        if unlikely(self.cnf == null) {
+            self.ok = false;
+            return false;
+        }
+        self.spans.clear_copy();
+        self.cl_lits.clear_copy();
+        self.ok = true;
+        self.derived_empty = false;
+        self.step_holds = false;
+        let nl = 2 * (unsafe (*self.cnf).nv) as usize;
+        if self.val.len() < nl {
+            self.val.resize_default(nl);
+        }
+        let mut p: usize = 0;
+        for _s in 0..len {
+            if p >= len {
+                break;
+            }
+            if unlikely(p + 2 > len) {
+                self.ok = false;
+                return false;
+            }
+            let id = unsafe buf[p];
+            let n = (unsafe buf[p + 1]) as usize;
+            let ls = p + 2;
+            if unlikely(ls + n + 1 > len) {
+                self.ok = false;
+                return false;
+            }
+            let nh = (unsafe buf[ls + n]) as usize;
+            let hs = ls + n + 1;
+            if unlikely(hs + nh > len) {
+                self.ok = false;
+                return false;
+            }
+            p = hs + nh;
+            if !self.step_begin(id, unsafe (buf + ls), n) {
+                return false;
+            }
+            for j in hs..hs + nh {
+                self.step_hint(unsafe buf[j], id);
+            }
+            if !self.step_end(unsafe (buf + ls), n) {
+                return false;
+            }
+        }
+        return self.ok;
+    }
+
+    // Fast verification for a complete non-spilled buffered proof (zero `cl_lits` copy).
+    pub(package) fn check_buf(self: &mut Self, buf: *const u32, len: usize) bool {
+        if unlikely(self.cnf == null) {
+            self.ok = false;
+            self.derived_empty = false;
+            return false;
+        }
+        let ok = self.check_raw(unsafe &*self.cnf, buf, len);
+        self.ok = ok;
+        self.derived_empty = ok;
+        return ok;
+    }
+
+    // Whether hybrid verification succeeded and derived the empty clause.
+    pub(package) const fn proved(self: &Self) bool {
+        return self.ok && self.derived_empty;
     }
 
     // Whether `proof` (steps `id, n, n literals, m, m hints`) derives the empty clause from `cnf`. The
     // clauses of `cnf` have ids 1 to its count; each step adds the next id. A step holds when its hints,
     // each an earlier clause, become unit in turn and then empty under the negation of its literals.
     pub(package) fn check(self: &mut Self, cnf: &Cnf, proof: &Vector<u32>) bool {
+        return self.check_raw(cnf, proof.as_ptr(), proof.len());
+    }
+
+    fn check_raw(self: &mut Self, cnf: &Cnf, pf_p: *const u32, pf_len: usize) bool {
         let m = cnf.ends_len as u32;
         self.spans.clear_copy();
         let nv = cnf.nv as usize;
@@ -492,8 +643,6 @@ extend Lrat {
         let cnf_lp = cnf.p_lits;
         let cnf_ep = cnf.p_ends;
         let cnf_lits_len = cnf.lits_len;
-        let pf_len = proof.len();
-        let pf_p = proof.as_ptr();
         let vp = self.val.as_mut_ptr();
         let mut tp = self.touched.as_mut_ptr();
         let mut p: usize = 0;
@@ -604,10 +753,10 @@ extend Lrat {
 }
 
 // The checker's scratch.
-pub(package) struct Kernel<const B: usize> {
-    acc: Vector<LinTerm<B>>,
-    row: Vector<LinTerm<B>>,
-    stack: Vector<LinTerm<B>>,
+pub(package) struct Kernel {
+    acc: Vector<LinTerm>,
+    row: Vector<LinTerm>,
+    stack: Vector<LinTerm>,
     ops_a: Vector<u32>,
     ops_b: Vector<u32>,
     path: Vector<u64>, // the split sides above a node: node << 1 | right
@@ -615,9 +764,9 @@ pub(package) struct Kernel<const B: usize> {
     // The cuts built so far, in order: [0, ncut) of `Proof.cuts`, each one's row or its failure.
     ncut: u32,
     cut_ok: Vector<bool>,
-    cut_rows: Vector<Row<B>>,
-    cut_pool: Vector<LinTerm<B>>,
-    cacc: Vector<LinTerm<B>>,
+    cut_rows: Vector<Row>,
+    cut_pool: Vector<LinTerm>,
+    cacc: Vector<LinTerm>,
     // The lemmas accepted (`lems`, each one's literals sorted, ending at `lend`), the skeleton with their
     // clauses (`seal`), the bits of the last literals blasted (`blits`), the LRAT scratch.
     lems: Vector<u64>,
@@ -643,15 +792,15 @@ pub(package) struct Kernel<const B: usize> {
     // The formulas the first call of the refutation encoded: a later call with others is refused.
     sk_hyps: Vector<u32>,
     sk_goal: u32,
-    sk: Blaster<B>,
-    bl: Blaster<B>,
+    sk: Blaster,
+    pub(package) bl: Blaster,
     blits: Vector<u64>,
-    lr: Lrat,
+    pub(package) lr: Lrat,
     // The stated entries the last `check` read (`U_ROW`, `U_EQ`, `U_NEQ`, `U_LIT` << 32 | index): the
     // literals that made them are the lemma (`core`).
     used: Vector<u64>,
     // Reusable scratch for `state`/`lemma`, `core`, and `seal`.
-    st_scratch: Built<B>,
+    st_scratch: Built,
     core_mark: Vector<bool>,
     seal_c: Vector<u64>,
 }
@@ -679,13 +828,13 @@ const U_LIT: u64 = 3;
 // Walk past `T_UPD` entries at constant keys different from `k`. Returns `(hit, base)`: `(v, NONE)` on
 // a matching `T_UPD` key or in-bounds `T_AGG` element, `(NONE, base)` on reaching a non-`T_UPD`,
 // non-`T_AGG` term, or `(NONE, NONE)` when blocked on a non-constant key or step bound.
-const fn sel_walk<const B: usize>(tm: &Terms<B>, u0: u32, k: u32) (u32, u32) {
+const fn sel_walk(tm: &Terms, u0: u32, k: u32) (u32, u32) {
     let kx = tm.ref_at(k);
     let mut u = u0;
     for _s in 0..LIN_MAX {
         let x = tm.ref_at(u);
         if x.op == T_AGG {
-            let v = if kx.op == T_INT && !tm.num_ref(kx).is_negative() && *tm.num_ref(kx) < wide::<B>(x.b) {
+            let v = if kx.op == T_INT && !tm.num_ref(kx).is_negative() && *tm.num_ref(kx) < wide(x.b) {
                 tm.args[(x.a + tm.num_ref(kx).to_i64() as u32) as usize]
             } else {
                 NONE
@@ -710,7 +859,7 @@ const fn sel_walk<const B: usize>(tm: &Terms<B>, u0: u32, k: u32) (u32, u32) {
 
 // Member `k` of aggregate or update `u`: an aggregate's member at a constant index, an update's value at
 // its own key, past the updates at other constant keys; NONE for another term.
-pub(package) const fn sel_fold<const B: usize>(tm: &Terms<B>, u0: u32, k: u32) u32 {
+pub(package) const fn sel_fold(tm: &Terms, u0: u32, k: u32) u32 {
     let (v, _) = sel_walk(tm, u0, k);
     return v;
 }
@@ -718,7 +867,7 @@ pub(package) const fn sel_fold<const B: usize>(tm: &Terms<B>, u0: u32, k: u32) u
 // `sel_fold` for member read `s` (`sel(t, k)`, `k` a constant) of update `u0`: past the updates at other
 // constant keys to an operand neither an aggregate nor an update, that operand's member `k` where the
 // table holds it (`Terms::find_sel`), else NONE.
-pub(package) const fn sel_fold_read<const B: usize>(tm: &Terms<B>, u0: u32, s: u32) u32 {
+pub(package) const fn sel_fold_read(tm: &Terms, u0: u32, s: u32) u32 {
     let x = tm.ref_at(s);
     let (v, base) = sel_walk(tm, u0, x.b);
     if v != NONE || base == NONE || base == u0 || tm.ref_at(x.b).op != T_INT {
@@ -734,19 +883,19 @@ pub(package) const SEQ_AT: u64 = 3;
 pub(package) const SEQ_VIEWA: u64 = 10;
 
 // Whether term `t` applies sequence function `op` (`Prover::sq_of`).
-pub(package) const fn seq_term<const B: usize>(tm: &Terms<B>, t: u32, op: u64) bool {
+pub(package) const fn seq_term(tm: &Terms, t: u32, op: u64) bool {
     let x = tm.ref_at(t);
     if x.op != T_CALL {
         return false;
     }
     let xk = tm.num_ref(x);
-    return xk.limb(0) == op && xk.limb(1) == 256 && *xk == Num::<B>::one().shl(72) + u64_val::<B>(op);
+    return xk.limb(0) == op && xk.limb(1) == 256 && *xk == Num::one().shl(72) + u64_val(op);
 }
 
 // Whether `b` is the member that element read `a` (`SEQ_AT` of index `i`) names in view `v` of array `x`
 // (`SEQ_VIEWA`): `sel(x, k)` with `k` the index itself or a constant of its value, or for an aggregate or
 // an update `x` its member at `i` (`sel_fold`).
-pub(package) const fn seq_fold<const B: usize>(tm: &Terms<B>, a: u32, v: u32, b: u32) bool {
+pub(package) const fn seq_fold(tm: &Terms, a: u32, v: u32, b: u32) bool {
     if !seq_term(tm, v, SEQ_VIEWA) {
         return false;
     }
@@ -772,21 +921,21 @@ const fn same_pair(x: u64, a: u32, b: u32) bool {
     return x == pair(a, b) || x == pair(b, a);
 }
 
-extend<const B: usize> Kernel<B> {
-    pub(package) fn new() Kernel<B> {
-        return Kernel::<B> {
-            acc: Vector::<LinTerm<B>>::new(),
-            row: Vector::<LinTerm<B>>::new(),
-            stack: Vector::<LinTerm<B>>::new(),
+extend Kernel {
+    pub(package) fn new() Kernel {
+        return Kernel {
+            acc: Vector::<LinTerm>::new(),
+            row: Vector::<LinTerm>::new(),
+            stack: Vector::<LinTerm>::new(),
             ops_a: Vector::<u32>::new(),
             ops_b: Vector::<u32>::new(),
             path: Vector::<u64>::new(),
             todo: Vector::<Visit>::new(),
             ncut: 0,
             cut_ok: Vector::<bool>::new(),
-            cut_rows: Vector::<Row<B>>::new(),
-            cut_pool: Vector::<LinTerm<B>>::new(),
-            cacc: Vector::<LinTerm<B>>::new(),
+            cut_rows: Vector::<Row>::new(),
+            cut_pool: Vector::<LinTerm>::new(),
+            cacc: Vector::<LinTerm>::new(),
             lems: Vector::<u64>::new(),
             lend: Vector::<u32>::new(),
             lwatch_head: HashU64U32::new(),
@@ -798,12 +947,12 @@ extend<const B: usize> Kernel<B> {
             sk_used: 0,
             sk_hyps: Vector::<u32>::new(),
             sk_goal: NONE,
-            sk: Blaster::<B>::new(),
-            bl: Blaster::<B>::new(),
+            sk: Blaster::new(),
+            bl: Blaster::new(),
             blits: Vector::<u64>::new(),
             lr: Lrat::new(),
             used: Vector::<u64>::new(),
-            st_scratch: Built::<B>::new(),
+            st_scratch: Built::new(),
             core_mark: Vector::<bool>::new(),
             seal_c: Vector::<u64>::new(),
         };
@@ -847,7 +996,7 @@ extend<const B: usize> Kernel<B> {
     }
 
     /// Drop every lemma: their terms are gone (or the lemma table hit its cap mid-body).
-    pub(package) fn forget(self: &mut Self) {
+    pub(package) const fn forget(self: &mut Self) {
         self.sk_on = false;
         self.sk_lems = 0;
         self.sk_used = 0;
@@ -868,86 +1017,44 @@ extend<const B: usize> Kernel<B> {
 
     /// Drop every lemma and release genuinely oversized buffers between bodies.
     pub(package) fn shrink(self: &mut Self) {
-        let tight = B <= 256;
+        const KEEP: usize = 65536;
+        const VA_CAP: usize = 8 * 1024 * 1024;
+        let tight = true;
         self.forget();
         self.lwatch_head.clear_keeping(16384);
-        if self.lwatch_next.capacity() > 16384 {
-            self.lwatch_next = Vector::<u32>::new();
-        }
+        vec_decommit_keep(&mut self.lwatch_next, KEEP, VA_CAP);
         self.sk.shrink(tight);
         self.bl.shrink(tight);
         self.lr.shrink(tight);
         self.st_scratch.st.shrink();
-        if self.st_scratch.lits.capacity() > 16384 {
-            self.st_scratch.lits = Vector::<u64>::new();
-        } else {
-            self.st_scratch.lits.clear_copy();
-        }
-        if self.lems.capacity() > 32768 {
-            self.lems = Vector::<u64>::new();
-        }
-        if self.lend.capacity() > 16384 {
-            self.lend = Vector::<u32>::new();
-        }
-        if self.lmask.capacity() > 16384 {
-            self.lmask = Vector::<u64>::new();
-        }
-        if self.have.capacity() > 16384 {
-            self.have = Vector::<u64>::new();
-        }
-        if self.sub_stamp.len() > 32768 {
-            self.sub_stamp = Vector::<u16>::new();
-            self.sub_bits = Vector::<u8>::new();
-            self.sub_now = 0;
-        }
-        if self.lused.capacity() > 16384 {
-            self.lused = Vector::<u32>::new();
-        }
-        if self.lused_stamp.len() > 16384 {
-            self.lused_stamp = Vector::<u16>::new();
-            self.lused_now = 0;
-        }
-        if self.sk_hyps.capacity() > 16384 {
-            self.sk_hyps = Vector::<u32>::new();
-        }
-        if self.blits.capacity() > 16384 {
-            self.blits = Vector::<u64>::new();
-        }
-        if self.used.capacity() > 16384 {
-            self.used = Vector::<u64>::new();
-        }
-        if self.core_mark.capacity() > 32768 {
-            self.core_mark = Vector::<bool>::new();
-        }
-        if self.seal_c.capacity() > 16384 {
-            self.seal_c = Vector::<u64>::new();
-        }
-        if self.cut_ok.capacity() > 8192 {
-            self.cut_ok = Vector::<bool>::new();
-        }
-        if self.cut_rows.capacity() > 4096 {
-            self.cut_rows = Vector::<Row<B>>::new();
-        }
-        if self.cut_pool.capacity() > 16384 {
-            self.cut_pool = Vector::<LinTerm<B>>::new();
-        }
-        if self.cacc.capacity() > 2048 {
-            self.cacc = Vector::<LinTerm<B>>::new();
-        }
-        if self.acc.capacity() > 2048 {
-            self.acc = Vector::<LinTerm<B>>::new();
-        }
-        if self.row.capacity() > 2048 {
-            self.row = Vector::<LinTerm<B>>::new();
-        }
-        if self.stack.capacity() > 2048 {
-            self.stack = Vector::<LinTerm<B>>::new();
-        }
+        vec_decommit_keep(&mut self.st_scratch.lits, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.lems, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.lend, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.lmask, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.have, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.sub_stamp, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.sub_bits, KEEP, VA_CAP);
+        self.sub_now = 0;
+        vec_decommit_keep(&mut self.lused, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.lused_stamp, KEEP, VA_CAP);
+        self.lused_now = 0;
+        vec_decommit_keep(&mut self.sk_hyps, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.blits, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.used, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.core_mark, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.seal_c, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cut_ok, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cut_rows, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cut_pool, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cacc, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.acc, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.row, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.stack, KEEP, VA_CAP);
     }
 
     // The literals of `b` that made an entry the last `check` read, into `self.have`: the proof
     // refutes them alone. All of them when it read none.
-    fn core_into_have(self: &mut Self, b: &Built<B>) {
+    fn core_into_have(self: &mut Self, b: &Built) {
         let n = [b.st.rows.len(), b.st.eqs.len(), b.st.neqs.len(), b.st.lits.len()];
         let total = n[0] + n[1] + n[2] + n[3];
         self.core_mark.assign_fill(total, false);
@@ -1108,8 +1215,8 @@ extend<const B: usize> Kernel<B> {
     }
 
     // What the theory literals `lits` state (`state_lit`), None when a row does not fit.
-    pub(package) fn state(self: &mut Self, tm: &Terms<B>, lits: &Vector<u64>) Option<Built<B>> {
-        let mut b = replace(&mut self.st_scratch, Built::<B>::new());
+    pub(package) fn state(self: &mut Self, tm: &Terms, lits: &Vector<u64>) Option<Built> {
+        let mut b = replace(&mut self.st_scratch, Built::new());
         b.clear();
         b.st.ends.reserve(4 * lits.len());
         for j in 0..lits.len() {
@@ -1126,13 +1233,13 @@ extend<const B: usize> Kernel<B> {
         return Some(b);
     }
 
-    // Return an unaccepted `Built<B>`'s buffers to the scratch slot for reuse.
-    pub(package) fn recycle(self: &mut Self, b: Built<B>) {
+    // Return an unaccepted `Built`'s buffers to the scratch slot for reuse.
+    pub(package) const fn recycle(self: &mut Self, b: Built) {
         self.st_scratch = b;
     }
 
     // Whether `pf` refutes what `b` states; then its literals are a lemma.
-    pub(package) fn lemma(self: &mut Self, tm: &Terms<B>, b: Built<B>, pf: &Proof<B>) bool {
+    pub(package) fn lemma(self: &mut Self, tm: &Terms, b: Built, pf: &Proof) bool {
         let ok = self.check(tm, &b.st, pf);
         if ok {
             self.core_into_have(&b);
@@ -1146,7 +1253,7 @@ extend<const B: usize> Kernel<B> {
     // (`skeleton`) for `covered`. The refutation's first call encodes the formulas; each call adds the
     // lemmas found and used since the one before, and must name the same formulas. False past a bound
     // and for other formulas.
-    pub(package) fn seal(self: &mut Self, tm: &Terms<B>, hyps: &Vector<u32>, goal: u32) bool {
+    pub(package) fn seal(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32) bool {
         if self.sk_on && (goal != self.sk_goal || hyps.as_slice() != self.sk_hyps.as_slice()) {
             return false;
         }
@@ -1189,16 +1296,27 @@ extend<const B: usize> Kernel<B> {
     }
 
     // The bits of the theory literals `lits`, as clauses (`bits`), for a SAT refutation.
-    pub(package) fn blast(self: &mut Self, tm: &Terms<B>, lits: &Vector<u64>) bool {
+    pub(package) fn blast(self: &mut Self, tm: &Terms, lits: &Vector<u64>) bool {
         self.bl.reset(true);
         self.blits.clear_copy();
         self.blits.extend_copy(lits);
         return self.bl.assert_tlits(tm, lits);
     }
 
-    // Encode all hypotheses `hyps` and negated `goal` directly into one bit-blasted CNF.
-    pub(package) fn blast_all(self: &mut Self, tm: &Terms<B>, hyps: &Vector<u32>, goal: u32) bool {
+    // Like `blast`, enabling in-place CEGAR abstraction for heavy nonlinear ops (`div`/`rem`).
+    pub(package) fn blast_cegar(self: &mut Self, tm: &Terms, lits: &Vector<u64>) bool {
         self.bl.reset(true);
+        self.bl.abst_on = true;
+        self.blits.clear_copy();
+        self.blits.extend_copy(lits);
+        return self.bl.assert_tlits(tm, lits);
+    }
+
+    // Encode all hypotheses `hyps` and negated `goal` into one bit-blasted CNF with in-place CEGAR
+    // abstraction for heavy nonlinear ops (`div`/`rem`).
+    pub(package) fn blast_all_cegar(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32) bool {
+        self.bl.reset(true);
+        self.bl.abst_on = true;
         for j in 0..hyps.len() {
             if !self.bl.assert(tm, hyps[j], true) {
                 return false;
@@ -1217,9 +1335,37 @@ extend<const B: usize> Kernel<B> {
         self.bl.cnf.pop_unit();
     }
 
-    // Whether `proof` refutes the clauses of `blast_all` (LRAT-checked).
-    pub(package) fn blast_covered(self: &mut Self, proof: &Vector<u32>) bool {
-        return self.lr.check(&self.bl.cnf, proof);
+    // Begin online LRAT verification on `bits().cnf`.
+    pub(package) const fn blast_begin_lr(self: &mut Self) &mut Lrat {
+        self.lr.begin(&self.bl.cnf);
+        return &mut self.lr;
+    }
+
+    // Whether online LRAT refuted `blast_all`.
+    pub(package) const fn blast_covered_lr(self: &Self) bool {
+        return self.lr.proved() && self.lr.cnf == (&self.bl.cnf) as *const Cnf;
+    }
+
+    // Whether online LRAT refuted `blast`; then their literals are a lemma.
+    pub(package) fn blast_lemma_lr(self: &mut Self) bool {
+        if !self.lr.proved() || self.lr.cnf != (&self.bl.cnf) as *const Cnf {
+            return false;
+        }
+        self.have.clear_copy();
+        self.have.extend_copy(&self.blits);
+        self.accept_have();
+        return true;
+    }
+
+    // Begin online LRAT verification on `skeleton()`.
+    pub(package) const fn sk_lr_begin(self: &mut Self) &mut Lrat {
+        self.lr.begin(&self.sk.cnf);
+        return &mut self.lr;
+    }
+
+    // Whether online LRAT refuted `seal`: then the hypotheses imply the goal.
+    pub(package) const fn covered_lr(self: &Self) bool {
+        return self.lr.proved() && self.lr.cnf == (&self.sk.cnf) as *const Cnf;
     }
 
     // Whether `proof` refutes the clauses of `blast`; then their literals are a lemma.
@@ -1243,16 +1389,20 @@ extend<const B: usize> Kernel<B> {
     }
 
     // The encoder of the skeleton (`seal`): its atoms' variables.
-    pub(package) const fn skel(self: &Self) &Blaster<B> {
+    pub(package) const fn skel(self: &Self) &Blaster {
         return &self.sk;
     }
 
-    pub(package) const fn bits(self: &Self) &Blaster<B> {
+    pub(package) const fn bits(self: &Self) &Blaster {
         return &self.bl;
     }
 
+    pub(package) const fn bits_mut(self: &mut Self) &mut Blaster {
+        return &mut self.bl;
+    }
+
     // Whether proof `pf` refutes the branch `st`: every fact and every tree it uses is valid.
-    pub(package) fn check(self: &mut Self, tm: &Terms<B>, st: &Stated<B>, pf: &Proof<B>) bool {
+    pub(package) fn check(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof) bool {
         self.used.clear_copy();
         self.ncut = 0;
         self.cut_ok.clear_copy();
@@ -1307,7 +1457,7 @@ extend<const B: usize> Kernel<B> {
     }
 
     // Whether fact `i` follows from the branch and the facts before it.
-    fn fact(self: &mut Self, tm: &Terms<B>, st: &Stated<B>, pf: &Proof<B>, i: u32) bool {
+    fn fact(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof, i: u32) bool {
         let f = pf.facts[i as usize];
         let n = tm.ts.len() as u32;
         if f.a >= n || f.b >= n {
@@ -1393,7 +1543,7 @@ extend<const B: usize> Kernel<B> {
             // Of a downcast `down(y, v)`, the literal of variant `v` joined with `y`.
             let bx = tm.at(x.a);
             let qx = tm.at(f.q);
-            let base = if bx.op == T_DOWN && qx.op == T_AGG && *tm.num_ref(&qx) == tm.num(&bx) + Num::<B>::one() {
+            let base = if bx.op == T_DOWN && qx.op == T_AGG && *tm.num_ref(&qx) == tm.num(&bx) + Num::one() {
                 bx.a
             } else {
                 x.a
@@ -1432,7 +1582,7 @@ extend<const B: usize> Kernel<B> {
     }
 
     // Whether tree `ti` refutes the rows: every leaf's combination is a constant above 0.
-    fn tree(self: &mut Self, tm: &Terms<B>, st: &Stated<B>, pf: &Proof<B>, ti: u32) bool {
+    fn tree(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof, ti: u32) bool {
         let t = pf.trees[ti as usize];
         if t.root as usize >= pf.nodes.len() {
             return false;
@@ -1470,25 +1620,25 @@ extend<const B: usize> Kernel<B> {
     }
 
     // Whether leaf `nd`, below the splits [0, depth) of the path, sums to a constant above 0.
-    fn leaf(self: &mut Self, tm: &Terms<B>, st: &Stated<B>, pf: &Proof<B>, t: &Tree, nd: &TreeNode<B>, depth: usize) bool {
+    fn leaf(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof, t: &Tree, nd: &TreeNode, depth: usize) bool {
         if nd.ms as usize + nd.mn as usize > pf.mults.len() || nd.mn == 0 {
             return false;
         }
         self.acc.clear_copy();
-        let mut total = Num::<B>::zero();
+        let mut total = Num::zero();
         for j in nd.ms..nd.ms + nd.mn {
             let m = pf.mults[j as usize];
-            if !(Num::<B>::zero() < m.m) {
+            if !(Num::zero() < m.m) {
                 return false;
             }
-            let mut k = Num::<B>::zero();
+            let mut k = Num::zero();
             if !self.row_of(tm, st, pf, t, m.r, depth, &mut k) || !tighten(&mut self.row, &mut k) {
                 return false;
             }
             for q in 0..self.row.len() {
                 let x = self.row[q];
                 switch ck(x.c.checked_mul(&m.m)) {
-                    Some(v) => self.acc.push(LinTerm::<B> { c: v, atom: x.atom }),
+                    Some(v) => self.acc.push(LinTerm { c: v, atom: x.atom }),
                     None => {
                         return false;
                     },
@@ -1511,20 +1661,11 @@ extend<const B: usize> Kernel<B> {
         if !sum_up(&mut self.acc) {
             return false;
         }
-        return self.acc.len() == 0 && Num::<B>::zero() < total;
+        return self.acc.len() == 0 && Num::zero() < total;
     }
 
     // Row `r` into `row` and `k`, as a leaf below the splits [0, depth) of the path sees it.
-    fn row_of(
-        self: &mut Self,
-        tm: &Terms<B>,
-        st: &Stated<B>,
-        pf: &Proof<B>,
-        t: &Tree,
-        r: RowRef,
-        depth: usize,
-        k: &mut Num<B>,
-    ) bool {
+    fn row_of(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof, t: &Tree, r: RowRef, depth: usize, k: &mut Num) bool {
         self.row.clear_copy();
         if r.kind == RW_IN {
             if r.i as usize >= st.rows.len() {
@@ -1550,11 +1691,11 @@ extend<const B: usize> Kernel<B> {
             switch b {
                 Some(v) => {
                     if r.kind == RW_LO {
-                        self.row.push(LinTerm::<B> { c: wide::<B>(-1), atom: r.i });
+                        self.row.push(LinTerm { c: wide(-1), atom: r.i });
                         *k = v;
                     } else {
-                        self.row.push(LinTerm::<B> { c: Num::<B>::one(), atom: r.i });
-                        *k = Num::<B>::zero() - v;
+                        self.row.push(LinTerm { c: Num::one(), atom: r.i });
+                        *k = Num::zero() - v;
                     }
                     return true;
                 },
@@ -1571,17 +1712,17 @@ extend<const B: usize> Kernel<B> {
             if !prod_base(x.a.kind) || !prod_base(x.b.kind) || x.ms as usize + x.mn as usize > pf.monos.len() {
                 return false;
             }
-            let mut ka = Num::<B>::zero();
+            let mut ka = Num::zero();
             if !self.row_of(tm, st, pf, t, x.a, depth, &mut ka) {
                 return false;
             }
-            let mut ra = Vector::<LinTerm<B>>::with_capacity(self.row.len());
+            let mut ra = Vector::<LinTerm>::with_capacity(self.row.len());
             ra.extend_copy(&self.row);
-            let mut kb = Num::<B>::zero();
+            let mut kb = Num::zero();
             if !self.row_of(tm, st, pf, t, x.b, depth, &mut kb) {
                 return false;
             }
-            let mut rb = Vector::<LinTerm<B>>::with_capacity(self.row.len());
+            let mut rb = Vector::<LinTerm>::with_capacity(self.row.len());
             rb.extend_copy(&self.row);
             self.row.clear_copy();
             return product_row(tm, &ra, ka, &rb, kb, &pf.monos, x.ms, x.mn, &mut self.row, k);
@@ -1609,8 +1750,8 @@ extend<const B: usize> Kernel<B> {
             }
             let nd = pf.nodes[r.i as usize];
             if r.kind == RW_SPLIT_LO {
-                self.row.push(LinTerm::<B> { c: Num::<B>::one(), atom: nd.atom });
-                switch ck(Num::<B>::zero().checked_sub(&nd.v)) {
+                self.row.push(LinTerm { c: Num::one(), atom: nd.atom });
+                switch ck(Num::zero().checked_sub(&nd.v)) {
                     Some(v) => *k = v,
                     None => {
                         return false;
@@ -1618,8 +1759,8 @@ extend<const B: usize> Kernel<B> {
                 }
                 return true;
             }
-            self.row.push(LinTerm::<B> { c: wide::<B>(-1), atom: nd.atom });
-            let one = Num::<B>::one();
+            self.row.push(LinTerm { c: wide(-1), atom: nd.atom });
+            let one = Num::one();
             switch ck(nd.v.checked_add(&one)) {
                 Some(v) => *k = v,
                 None => {
@@ -1649,11 +1790,11 @@ extend<const B: usize> Kernel<B> {
                 },
             };
             let le = r.kind == RW_FIX_LE;
-            *k = Num::<B>::zero();
-            return lin_form(tm, p, pick(le, Num::<B>::one(), wide::<B>(-1)), k, &mut self.row, &mut self.stack) && lin_form(
+            *k = Num::zero();
+            return lin_form(tm, p, pick(le, Num::one(), wide(-1)), k, &mut self.row, &mut self.stack) && lin_form(
                 tm,
                 o,
-                pick(le, Num::<B>::zero() - c, c),
+                pick(le, Num::zero() - c, c),
                 k,
                 &mut self.row,
                 &mut self.stack,
@@ -1677,11 +1818,11 @@ extend<const B: usize> Kernel<B> {
         if !tm.is_int(a) || !tm.is_int(b) {
             return false;
         }
-        *k = wide::<B>(off);
-        if !lin_form(tm, a, Num::<B>::one(), k, &mut self.row, &mut self.stack) || !lin_form(
+        *k = wide(off);
+        if !lin_form(tm, a, Num::one(), k, &mut self.row, &mut self.stack) || !lin_form(
             tm,
             b,
-            wide::<B>(-1),
+            wide(-1),
             k,
             &mut self.row,
             &mut self.stack,
@@ -1692,12 +1833,12 @@ extend<const B: usize> Kernel<B> {
     }
 }
 
-extend<const B: usize> Kernel<B> {
+extend Kernel {
     // The value of integer `y` when its bounds and the splits [0, depth) of the path leave it one;
     // None else.
-    fn fixed(self: &Self, tm: &Terms<B>, pf: &Proof<B>, y: u32, depth: usize) Option<Num<B>> {
-        let mut lo = Num::<B>::zero();
-        let mut hi = Num::<B>::zero();
+    fn fixed(self: &Self, tm: &Terms, pf: &Proof, y: u32, depth: usize) Option<Num> {
+        let mut lo = Num::zero();
+        let mut hi = Num::zero();
         let mut hl = false;
         let mut hh = false;
         if let Some(l) = tm.low(y) {
@@ -1721,7 +1862,7 @@ extend<const B: usize> Kernel<B> {
                 }
                 continue;
             }
-            let one = Num::<B>::one();
+            let one = Num::one();
             let v1 = switch ck(nd.v.checked_add(&one)) {
                 Some(v) => v,
                 None => {
@@ -1740,20 +1881,20 @@ extend<const B: usize> Kernel<B> {
     }
 
     // Build the cuts up to `c`, in order; whether cut `c` is valid.
-    fn cuts_to(self: &mut Self, tm: &Terms<B>, st: &Stated<B>, pf: &Proof<B>, c: u32) bool {
+    fn cuts_to(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof, c: u32) bool {
         for x in self.ncut..c + 1 {
             let cut = pf.cuts[x as usize];
             // Its own rows see no split and no hypothesis: a tree of no node, over the facts it may use.
             let t = Tree { root: NONE, ha: NONE, hb: NONE, upto: cut.upto };
             let mut ok = cut.mn != 0 && cut.ms as usize + cut.mn as usize <= pf.mults.len();
             self.cacc.clear_copy();
-            let mut total = Num::<B>::zero();
+            let mut total = Num::zero();
             if ok {
                 for j in cut.ms..cut.ms + cut.mn {
                     let m = pf.mults[j as usize];
-                    let mut k = Num::<B>::zero();
+                    let mut k = Num::zero();
                     // A cut names only earlier cuts.
-                    if !(Num::<B>::zero() < m.m) || m.r.kind == RW_CUT && m.r.i >= x || !self.row_of(
+                    if !(Num::zero() < m.m) || m.r.kind == RW_CUT && m.r.i >= x || !self.row_of(
                         tm,
                         st,
                         pf,
@@ -1768,7 +1909,7 @@ extend<const B: usize> Kernel<B> {
                     for q in 0..self.row.len() {
                         let e = self.row[q];
                         switch ck(e.c.checked_mul(&m.m)) {
-                            Some(v) => self.cacc.push(LinTerm::<B> { c: v, atom: e.atom }),
+                            Some(v) => self.cacc.push(LinTerm { c: v, atom: e.atom }),
                             None => {
                                 ok = false;
                             },
@@ -1797,7 +1938,7 @@ extend<const B: usize> Kernel<B> {
             if ok {
                 self.cut_pool.extend_copy(&self.cacc);
             }
-            self.cut_rows.push(Row::<B> { k: total, start: start, len: self.cut_pool.len() as u32 - start });
+            self.cut_rows.push(Row { k: total, start: start, len: self.cut_pool.len() as u32 - start });
             self.cut_ok.push(ok);
             self.ncut = x + 1;
         }
@@ -1814,17 +1955,17 @@ const fn prod_base(k: u8) bool {
 // The product row of `a + ka <= 0` and `b + kb <= 0`: `-(a + ka) * (b + kb) <= 0` (the product of two
 // values at most 0 is at least 0), into `out` and `k`. Each product of two atoms is a product atom of
 // `monos[ms, ms + mn)` (`x * y` or `y * x`); false when one is not, or a value leaves B bits.
-pub(package) fn product_row<const B: usize>(
-    tm: &Terms<B>,
-    a: &Vector<LinTerm<B>>,
-    ka: Num<B>,
-    b: &Vector<LinTerm<B>>,
-    kb: Num<B>,
+pub(package) fn product_row(
+    tm: &Terms,
+    a: &Vector<LinTerm>,
+    ka: Num,
+    b: &Vector<LinTerm>,
+    kb: Num,
     monos: &Vector<u32>,
     ms: u32,
     mn: u32,
-    out: &mut Vector<LinTerm<B>>,
-    k: &mut Num<B>,
+    out: &mut Vector<LinTerm>,
+    k: &mut Num,
 ) bool {
     out.clear_copy();
     for i in 0..a.len() {
@@ -1842,7 +1983,7 @@ pub(package) fn product_row<const B: usize>(
                 return false;
             }
             switch ck(a[i].c.checked_mul(&b[j].c)) {
-                Some(v) => out.push(LinTerm::<B> { c: Num::<B>::zero() - v, atom: p }),
+                Some(v) => out.push(LinTerm { c: Num::zero() - v, atom: p }),
                 None => {
                     return false;
                 },
@@ -1851,7 +1992,7 @@ pub(package) fn product_row<const B: usize>(
     }
     for i in 0..a.len() {
         switch ck(a[i].c.checked_mul(&kb)) {
-            Some(v) => out.push(LinTerm::<B> { c: Num::<B>::zero() - v, atom: a[i].atom }),
+            Some(v) => out.push(LinTerm { c: Num::zero() - v, atom: a[i].atom }),
             None => {
                 return false;
             },
@@ -1859,14 +2000,14 @@ pub(package) fn product_row<const B: usize>(
     }
     for j in 0..b.len() {
         switch ck(b[j].c.checked_mul(&ka)) {
-            Some(v) => out.push(LinTerm::<B> { c: Num::<B>::zero() - v, atom: b[j].atom }),
+            Some(v) => out.push(LinTerm { c: Num::zero() - v, atom: b[j].atom }),
             None => {
                 return false;
             },
         }
     }
     switch ck(ka.checked_mul(&kb)) {
-        Some(v) => *k = Num::<B>::zero() - v,
+        Some(v) => *k = Num::zero() - v,
         None => {
             return false;
         },
@@ -1875,7 +2016,7 @@ pub(package) fn product_row<const B: usize>(
 }
 
 // Order `v` by atom, add the terms of one atom and drop zeros; false when a value leaves B bits.
-pub(package) fn sum_up<const B: usize>(v: &mut Vector<LinTerm<B>>) bool {
+pub(package) fn sum_up(v: &mut Vector<LinTerm>) bool {
     let n = v.len();
     for j in 1..n {
         let x = v[j];
@@ -1911,7 +2052,7 @@ pub(package) fn sum_up<const B: usize>(v: &mut Vector<LinTerm<B>>) bool {
 
 // Divide row `v + k <= 0` by the gcd of its coefficients, its constant rounded up: an integer point
 // satisfies the row exactly when it satisfies the result. False when a value leaves B bits.
-fn tighten<const B: usize>(v: &mut Vector<LinTerm<B>>, k: &mut Num<B>) bool {
+fn tighten(v: &mut Vector<LinTerm>, k: &mut Num) bool {
     if !sum_up(v) {
         return false;
     }
@@ -1921,15 +2062,15 @@ fn tighten<const B: usize>(v: &mut Vector<LinTerm<B>>, k: &mut Num<B>) bool {
             return false;
         },
     };
-    if g.is_zero() || g == Num::<B>::one() {
+    if g.is_zero() || g == Num::one() {
         return true;
     }
     for j in 0..v.len() {
         let x = v[j];
-        v.set(j, LinTerm::<B> { c: x.c.div_euclid(&g), atom: x.atom });
+        v.set(j, LinTerm { c: x.c.div_euclid(&g), atom: x.atom });
     }
     // ceil(k / g) = -floor(-k / g)
-    *k = Num::<B>::zero() - (Num::<B>::zero() - *k).div_euclid(&g);
+    *k = Num::zero() - (Num::zero() - *k).div_euclid(&g);
     return true;
 }
 

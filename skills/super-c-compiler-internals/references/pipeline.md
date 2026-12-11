@@ -55,8 +55,9 @@ lint + recursion + flush  -- lint_unused_items, check_recursion (ir::recursion: 
   |                          then cir.flush_asserts, flush_inst_asserts, cir.flush_consts
   |                          (deferred static_asserts, per-instance asserts of generic functions,
   |                          and consts a check could not fold; before proofs so proof keys see
-  |                          deterministic CTFE records), prove_cached (`src/prove/`, skipped by
-  |                          `-fno-prove`), and check_always_panics (an error, every build; one
+  |                          deterministic CTFE records), `Package::release_bodies_early` +
+  |                          `Global::trim()` (non-lazy body arenas freed before proofs),
+  |                          prove_cached (`src/prove/`, skipped by `-fno-prove`), and check_always_panics (an error, every build; one
   |                          job per linted module, a private engine per worker); the interpreter
   |                          reads kept bodies through a read-only Keep view here (see Core IR)
 runtime + external C      -- write super_rt.h (the runtime itself is std/rt/base.spc, a module);
@@ -72,8 +73,8 @@ cemit_package             -- InstGraph.collect() over the kept Core IR bodies of
   |                          the bodies the borrow pass kept, and a reference lowers any other
   |                          one, `body_idx`), graph_inst_asserts
   |                          (the static_asserts of every demanded generic instance), then
-  |                          Package::release_bodies frees the body syntax (a lazy module keeps
-  |                          its arena: emission lowers its unlowered bodies); then per-module
+  |                          Package::release_bodies frees remaining body syntax (a lazy module
+  |                          keeps its arena: emission lowers its unlowered bodies); then per-module
   |                          TU emission (emit/tu.spc); per body: drop elaboration only for
   |                          a body emission lowered itself, the inliner, bounds-check
   |                          elimination (DropCtx::apply_drops); parallel frontier under --jobs;

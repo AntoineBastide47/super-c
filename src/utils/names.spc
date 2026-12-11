@@ -46,6 +46,16 @@ extend Names {
         return self.offsets.len() - 1;
     }
 
+    /// Remove all interned names, keeping allocated buffers for reuse.
+    pub(package) fn clear(self: &mut Names) {
+        self.strs.clear();
+        self.offsets.truncate(1);
+        self.offsets.set(0, 0);
+        for i in 0..self.table.len() {
+            self.table.set(i, 0);
+        }
+    }
+
     /// The concatenated spelling bytes (`offsets` slices into it).
     pub(package) const fn raw_bytes(self: &Names) str {
         return self.strs.as_str();

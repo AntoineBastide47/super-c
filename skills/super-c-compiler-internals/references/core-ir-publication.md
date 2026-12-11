@@ -1,7 +1,8 @@
 # Core IR Publication and Syntax Release
 
-Core IR bodies publish at the end of each module's borrow pass, and body syntax releases at one
-batch checkpoint after instance discovery.
+Core IR bodies publish at the end of each module's borrow pass. Body syntax releases as soon as
+consumers finish with it: streamed per non-`std` module during `borrowck_all`, flushed across
+remaining non-lazy modules before `checks`, and finalized after instance discovery.
 
 ## Publication Point
 
@@ -16,18 +17,26 @@ cross-module obligations plus checkpoint-1 type publication follow the frontier.
 
 ## Syntax Release Points
 
-1. **Body syntax (`Package::release_bodies`)**: runs once in `cemit_package` right after
-   `InstGraph::collect` and `graph_inst_asserts`, freeing every module's body arena (`Ast.b`)
-   and body-arena `call_info`/`mono` entries. `graph_inst_asserts` runs before the release so
-   per-instance `static_assert`s can lower non-generic callees from syntax. Any `NODE_BODY` read
-   after release aborts on bounds in `Vector::at`.
-2. **All remaining frontend data (`syntax_done`)**: runs between `cemit_package` and
+1. **Streaming body release (`bc_run_job`)**: when `stream_release` is active (non-test batch
+   build with no pending non-`std` constant/assert evaluations, `SC_LIR_EVAL`, or
+   `SC_FACTS_CHECK`), each non-`std` module that satisfies `module_can_release_early` frees its
+   body arena (`Ast.b`) as soon as its borrow job deposits Core IR into `irl::Keep`. `std` modules
+   keep `Ast.b` through `flush_asserts`/`flush_consts`.
+2. **Pre-`checks` body release (`Package::release_bodies_early`)**: runs after
+   `flush_asserts`/`flush_inst_asserts`/`flush_consts` and before `prove_cached` (unless
+   `SC_LIR_EVAL` is set), freeing remaining releasable non-lazy body arenas and calling
+   `Global::trim`.
+3. **Final body release (`Package::release_bodies`)**: runs in `cemit_package` right after
+   `InstGraph::collect` and `graph_inst_asserts`, freeing any remaining releasable body arenas
+   and body-arena `call_info`/`mono` entries. Any `NODE_BODY` read after release aborts on bounds
+   in `Vector::at`.
+4. **All remaining frontend data (`syntax_done`)**: runs between `cemit_package` and
    `lir_stage`, freeing line tables (kept if `std::crypto::secret` is loaded for error 558
    locations), module arenas and source text (`Package::release_syntax`), package index, item
    schedule, and evaluator (`p.cir`), unless a later consumer needs them (failed emission
    diagnostics, library exports, test runner, LIR check, dumps, reused package). Module-level
-   assembly is copied out first (`CemitOut.asm_text`). `Global::trim` returns freed pages to
-   glibc arenas.
+   assembly is copied out first (`CemitOut.asm_text`). `Global::trim` returns freed pages to the
+   OS (and glibc arenas on Linux).
 
 ## Persistent Records Replacing Body-Arena Reads
 

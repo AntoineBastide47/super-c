@@ -675,6 +675,18 @@ pub(package) struct Live {
     keys: Vector<u64>,
     rd: Vector<Value>, // `reads_after`'s scratch
     ru: Vector<Value>, // `ranges`' scratch
+    // Reused per-body scratch for `set_after`, `reverse_postorder`, `loops`, `layout`, `early_returns`.
+    tmp_seen: Vector<bool>,
+    tmp_b1: Vector<bool>,
+    tmp_b2: Vector<bool>,
+    tmp_u32a: Vector<u32>,
+    tmp_u32b: Vector<u32>,
+    tmp_u32c: Vector<u32>,
+    tmp_u64: Vector<u64>,
+    tmp_out: Vector<u32>,
+    tmp_es: Vector<u32>,
+    rare_best: Vector<u32>,
+    rare_sp: Vector<u32>,
 }
 
 extend Live {
@@ -3108,11 +3120,25 @@ extend Live {
     pub(package) fn set_after(self: &mut Self, b: &Body, framed: &Vector<bool>) {
         // Per block, its component's root (union by index, paths halved: each step shortens a path).
         let nb = b.blocks.len();
-        let mut root = Vector::<u32>::with_capacity(nb);
+        let mut root = replace(&mut self.tmp_u32a, Vector::<u32>::new());
+        let mut es = replace(&mut self.tmp_es, Vector::<u32>::new());
+        let mut fr = replace(&mut self.tmp_b1, Vector::<bool>::new());
+        let mut looped = replace(&mut self.tmp_b2, Vector::<bool>::new());
+        let mut seen = replace(&mut self.tmp_seen, Vector::<bool>::new());
+        let mut work = replace(&mut self.tmp_u32b, Vector::<u32>::new());
+        defer {
+            self.tmp_u32a = root;
+            self.tmp_es = es;
+            self.tmp_b1 = fr;
+            self.tmp_b2 = looped;
+            self.tmp_seen = seen;
+            self.tmp_u32b = work;
+        }
+        root.truncate(0);
         for k in 0..nb {
             root.push(k as u32);
         }
-        let mut es = Vector::<u32>::new();
+        es.truncate(0);
         for k in 0..nb {
             if !self.rare[k] {
                 continue;
@@ -3130,16 +3156,14 @@ extend Live {
                 }
             }
         }
-        let mut fr = Vector::<bool>::new();
-        fr.resize_default(nb);
+        fill(&mut fr, nb, false);
         for k in 0..nb {
             if framed[k] {
                 fr[find_root(&mut root, k as u32) as usize] = true;
             }
         }
         // Per loop header, whether its loop is the outermost one of a block of `framed` that is not rare.
-        let mut looped = Vector::<bool>::new();
-        looped.resize_default(nb);
+        fill(&mut looped, nb, false);
         for k in 0..nb {
             if framed[k] && !self.rare[k] && self.inner[k] != NONE {
                 looped[self.outermost(k as u32) as usize] = true;
@@ -3154,9 +3178,8 @@ extend Live {
             );
         }
         // The blocks the entry reaches through the others alone (each pushed once).
-        let mut seen = Vector::<bool>::new();
-        seen.resize_default(nb);
-        let mut work = Vector::<u32>::new();
+        fill(&mut seen, nb, false);
+        work.truncate(0);
         if nb != 0 && !self.after[0] {
             seen[0] = true;
             work.push(0);
@@ -4640,8 +4663,11 @@ extend Live {
     // per edge into it. The successor visited last follows its block in `layout`.
     fn reverse_postorder(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
-        let mut seen = Vector::<bool>::new();
-        seen.resize_default(nb);
+        let mut seen = replace(&mut self.tmp_seen, Vector::<bool>::new());
+        defer {
+            self.tmp_seen = seen;
+        }
+        fill(&mut seen, nb, false);
         self.work.truncate(0); // postorder
         self.stack.truncate(0);
         self.stack.push(0);
@@ -4693,11 +4719,19 @@ extend Live {
             acc += self.npred[k];
         }
         start.push(acc);
-        let mut fillp = Vector::<u32>::with_capacity(nb);
+        let mut fillp = replace(&mut self.tmp_u32a, Vector::<u32>::new());
+        let mut hdrs = replace(&mut self.tmp_u64, Vector::<u64>::new());
+        let mut mark = replace(&mut self.tmp_u32b, Vector::<u32>::new());
+        defer {
+            self.tmp_u32a = fillp;
+            self.tmp_u64 = hdrs;
+            self.tmp_u32b = mark;
+        }
+        fillp.truncate(0);
         fillp.extend_copy(&start);
         let mut preds = replace(&mut self.preds, Vector::<u32>::new());
         fill(&mut preds, acc as usize, 0);
-        let mut hdrs = Vector::<u64>::new();
+        hdrs.truncate(0);
         for k in 0..nb {
             if self.rpo[k] == NONE {
                 continue;
@@ -4715,7 +4749,6 @@ extend Live {
         }
         hdrs.sort();
         hdrs.dedup();
-        let mut mark = Vector::<u32>::new();
         fill(&mut mark, nb, NONE);
         let mut i = hdrs.len();
         while i > 0 {
@@ -4906,8 +4939,11 @@ extend Live {
         }
         let warm_n = self.keys.len();
         self.order.truncate(0);
-        let mut placed = Vector::<bool>::new();
-        placed.resize_default(nb);
+        let mut placed = replace(&mut self.tmp_seen, Vector::<bool>::new());
+        defer {
+            self.tmp_seen = placed;
+        }
+        fill(&mut placed, nb, false);
         let pgo_trace = b.counts.len() == nb && nb != 0 && b.counts[0] != 0;
         let mut pgo_shift: u32 = 0;
         if pgo_trace {
@@ -4941,7 +4977,11 @@ extend Live {
                 }
             }
             fill(&mut self.lay_slot, nb, NONE);
-            let mut scopes = Vector::<u32>::new();
+            let mut scopes = replace(&mut self.tmp_u32a, Vector::<u32>::new());
+            defer {
+                self.tmp_u32a = scopes;
+            }
+            scopes.truncate(0);
             scopes.push(NONE);
             if self.lay_heaps.len() == 0 {
                 self.lay_heaps.push(Vector::<u64>::new());
@@ -5141,7 +5181,13 @@ extend Live {
             }
         }
         self.keys.sort();
-        let mut tail = Vector::<u64>::new();
+        let mut tail = replace(&mut self.tmp_u64, Vector::<u64>::new());
+        let mut out = replace(&mut self.tmp_out, Vector::<u32>::new());
+        defer {
+            self.tmp_u64 = tail;
+            self.tmp_out = out;
+        }
+        tail.truncate(0);
         for j in 0..self.keys.len() {
             let h = self.warm_loop(self.keys[j] as u32);
             if h != NONE {
@@ -5150,7 +5196,7 @@ extend Live {
         }
         tail.sort();
         let warm = self.order.len();
-        let mut out = Vector::<u32>::with_capacity(warm + self.keys.len());
+        out.truncate(0);
         let mut t: usize = 0;
         for i in 0..warm {
             out.push(self.order[i]);
@@ -5166,20 +5212,24 @@ extend Live {
         }
         // The blocks the generator puts last (`after`), in order.
         if self.after.len() == nb {
-            let mut tail = Vector::<u32>::new();
+            let mut atail = replace(&mut self.tmp_u32b, Vector::<u32>::new());
+            defer {
+                self.tmp_u32b = atail;
+            }
+            atail.truncate(0);
             let mut j: usize = 0;
             for i in 0..out.len() {
                 if self.after[out[i] as usize] {
-                    tail.push(out[i]);
+                    atail.push(out[i]);
                 } else {
                     out[j] = out[i];
                     j += 1;
                 }
             }
             out.truncate(j);
-            out.extend_copy(&tail);
+            out.extend_copy(&atail);
         }
-        self.order = out;
+        out = replace(&mut self.order, out);
         for i in 0..self.order.len() {
             self.pos[self.order[i] as usize] = i as u32;
         }
@@ -5197,8 +5247,13 @@ extend Live {
             self.pos[self.order[i] as usize] = i as u32;
         }
         // Per position, the position of the first outermost loop header at or after it (n when none).
-        let mut next = Vector::<u32>::with_capacity(n + 1);
-        next.resize_default(n + 1);
+        let mut next = replace(&mut self.tmp_u32b, Vector::<u32>::new());
+        let mut mv = replace(&mut self.tmp_u64, Vector::<u64>::new());
+        defer {
+            self.tmp_u32b = next;
+            self.tmp_u64 = mv;
+        }
+        fill(&mut next, n + 1, 0);
         next[n] = n as u32;
         for r in 0..n {
             let i = n - 1 - r;
@@ -5210,7 +5265,7 @@ extend Live {
             };
         }
         // The blocks that move: the position they go before (their last predecessor's next) << 32 | their own.
-        let mut mv = Vector::<u64>::new();
+        mv.truncate(0);
         for j in 0..n {
             let k = self.order[j];
             if self.inner[k as usize] != NONE || term(b, k).op != O_RET || self.pat[k as usize] + 1 != self.pat[k as usize + 1] || !self.enters_with(
@@ -5242,10 +5297,15 @@ extend Live {
             return;
         }
         mv.sort();
-        let mut out = Vector::<u32>::with_capacity(n);
+        let mut out = replace(&mut self.tmp_out, Vector::<u32>::new());
+        let mut gone = replace(&mut self.tmp_b1, Vector::<bool>::new());
+        defer {
+            self.tmp_out = out;
+            self.tmp_b1 = gone;
+        }
+        out.truncate(0);
         let mut m: usize = 0;
-        let mut gone = Vector::<bool>::new();
-        gone.resize_default(n);
+        fill(&mut gone, n, false);
         for q in 0..mv.len() {
             gone[(mv[q] as u32) as usize] = true;
         }
@@ -5258,14 +5318,17 @@ extend Live {
                 out.push(self.order[i]);
             }
         }
-        self.order = out;
+        out = replace(&mut self.order, out);
     }
 
     // Whether the one predecessor of block `k` passes a value that `k` reads into a loop's header, and no
     // constant (which that edge would make, a jump then passing `k`).
     fn enters_with(self: &mut Self, b: &Body, k: u32) bool {
         let p = self.preds[self.pat[k as usize] as usize];
-        let mut es = Vector::<u32>::new();
+        let mut es = replace(&mut self.tmp_es, Vector::<u32>::new());
+        defer {
+            self.tmp_es = es;
+        }
         b.succ_edges(term(b, p), &mut es);
         let bk = b.blocks[k as usize];
         for e in 0..es.len() {
@@ -6532,7 +6595,7 @@ extend Live {
     // extension of each value.
     fn rare_entries(self: &mut Self, b: &Body, kept: &mut Vector<bool>) {
         let np = self.order.len();
-        let mut best = Vector::<u32>::new();
+        let mut best = replace(&mut self.rare_best, Vector::<u32>::new());
         fill(&mut best, np, 0);
         let mut any = false;
         for p in 0..np {
@@ -6547,6 +6610,7 @@ extend Live {
             }
         }
         if !any {
+            self.rare_best = best;
             return;
         }
         // Level j holds the maxima of the 2^j positions from each position.
@@ -6554,8 +6618,11 @@ extend Live {
         while 1usize << levels <= np {
             levels += 1;
         }
-        let mut sp = Vector::<u32>::with_capacity(levels * np);
+        let mut sp = replace(&mut self.rare_sp, Vector::<u32>::new());
+        sp.truncate(0);
+        sp.reserve(levels * np);
         sp.extend_copy(&best);
+        self.rare_best = best;
         for j in 1..levels {
             let h = 1usize << j - 1;
             for i in 0..np {
@@ -6597,6 +6664,7 @@ extend Live {
                 self.end[x] = e;
             }
         }
+        self.rare_sp = sp;
     }
 }
 
@@ -7875,12 +7943,23 @@ extend Live {
         let nv = ni + b.params.len();
         let e0 = b.blocks[0].param_start as usize;
         let np = self.order.len();
-        let mut pairs_q = Vector::<u32>::new();
-        let mut pairs_e = Vector::<u32>::new();
-        let mut pairs_s = Vector::<u32>::new();
-        let mut tmp_e = Vector::<u32>::new();
-        let mut tmp_s = Vector::<u32>::new();
-        let mut tmp_q = Vector::<u32>::new();
+        let mut pairs_q = replace(&mut self.tmp_u32a, Vector::<u32>::new());
+        let mut pairs_e = replace(&mut self.tmp_u32b, Vector::<u32>::new());
+        let mut pairs_s = replace(&mut self.tmp_u32c, Vector::<u32>::new());
+        let mut tmp_e = replace(&mut self.tmp_out, Vector::<u32>::new());
+        let mut tmp_s = replace(&mut self.tmp_es, Vector::<u32>::new());
+        let mut tmp_q = replace(&mut self.rare_best, Vector::<u32>::new());
+        defer {
+            self.tmp_u32a = pairs_q;
+            self.tmp_u32b = pairs_e;
+            self.tmp_u32c = pairs_s;
+            self.tmp_out = tmp_e;
+            self.tmp_es = tmp_s;
+            self.rare_best = tmp_q;
+        }
+        pairs_q.truncate(0);
+        pairs_e.truncate(0);
+        pairs_s.truncate(0);
         for x in 0..n {
             if !self.segd[x] || !self.seg_mem[x] || (want[x] & WANT_REMAT) != 0 || x < self.seg_past.len() && self.seg_past[x] {
                 continue;

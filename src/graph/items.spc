@@ -341,12 +341,16 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
 
 // Lay `edges` out as CSR ranges over `n` owners, targets deduplicated in first-edge order.
 fn csr(n: usize, edges: &Vector<u64>, off: &mut Vector<u32>, tgt: &mut Vector<u32>) {
+    csr_masked(n, edges, ~0u64, off, tgt);
+}
+
+fn csr_masked(n: usize, edges: &Vector<u64>, mask: u64, off: &mut Vector<u32>, tgt: &mut Vector<u32>) {
     // A counting layout by owner (edge order within a row), then a stamp array over the targets
     // drops the repeats of each row in place: linear in the edges, no sort.
     off.clear();
     off.resize_default(n + 1);
     for i in 0..edges.len() {
-        let a = (edges[i] >> 32) as usize;
+        let a = ((edges[i] & mask) >> 32) as usize;
         off.set(a + 1, off[a + 1] + 1);
     }
     for i in 0..n {
@@ -357,8 +361,9 @@ fn csr(n: usize, edges: &Vector<u64>, off: &mut Vector<u32>, tgt: &mut Vector<u3
     let mut fill = Vector::<u32>::new();
     fill.resize_default(n);
     for i in 0..edges.len() {
-        let a = (edges[i] >> 32) as usize;
-        tgt.set((off[a] + fill[a]) as usize, (edges[i] & 0xFFFFFFFFu64) as u32);
+        let e = edges[i] & mask;
+        let a = (e >> 32) as usize;
+        tgt.set((off[a] + fill[a]) as usize, (e & 0xFFFFFFFFu64) as u32);
         fill.set(a, fill[a] + 1);
     }
     // Dedupe: `seen[t]` holds the owner whose row last kept target `t`, plus one (0 = none).
@@ -631,7 +636,15 @@ pub(package) fn build(p: &mut loader::Package, edges: &Vector<u64>) {
     let mut xoff = Vector::<u32>::new();
     let mut xtgt = Vector::<u32>::new();
     csr(n, &xe, &mut xoff, &mut xtgt);
-    let mut all = Vector::<u64>::with_capacity(edges.len() + n);
+    let mut extra: usize = 0;
+    for i in 0..edges.len() {
+        let e = edges[i];
+        let t = (e & 0xFFFFFFFFu64) as usize;
+        if self_t[(e >> 32) as usize] != t as u32 {
+            extra += (xoff[t + 1] - xoff[t]) as usize;
+        }
+    }
+    let mut all = Vector::<u64>::with_capacity(edges.len() + extra + 2 * n);
     for i in 0..edges.len() {
         let e = edges[i];
         all.push(e);
@@ -1204,14 +1217,23 @@ pub(package) fn spans_all(p: &loader::Package) Vector<Spans> {
 /// cache sections' (`driver::tuc::method_surface`); an interface's conformance reads them all.
 pub(package) fn build_final(p: &mut loader::Package, edges: &Vector<u64>) {
     let n = p.idx().items.len();
-    let mut all = Vector::<u64>::with_capacity(edges.len());
-    let mut shp = Vector::<u64>::new();
+    let mut shp_n: usize = 0;
     for i in 0..edges.len() {
-        let e = edges[i] & ~BODY_EDGE;
-        all.push(e);
         if (edges[i] & BODY_EDGE) != 0 {
             continue;
         }
+        shp_n += 1;
+        let t = (edges[i] & 0xFFFFFFFFu64) as usize;
+        if t + 1 < p.sched.xoff.len() {
+            shp_n += (p.sched.xoff[t + 1] - p.sched.xoff[t]) as usize;
+        }
+    }
+    let mut shp = Vector::<u64>::with_capacity(shp_n + 2 * n);
+    for i in 0..edges.len() {
+        if (edges[i] & BODY_EDGE) != 0 {
+            continue;
+        }
+        let e = edges[i];
         shp.push(e);
         let t = (e & 0xFFFFFFFFu64) as usize;
         if t + 1 < p.sched.xoff.len() {
@@ -1234,7 +1256,7 @@ pub(package) fn build_final(p: &mut loader::Package, edges: &Vector<u64>) {
     }
     let mut off = Vector::<u32>::new();
     let mut tgt = Vector::<u32>::new();
-    csr(n, &all, &mut off, &mut tgt);
+    csr_masked(n, edges, ~BODY_EDGE, &mut off, &mut tgt);
     p.sched.fin_off = off;
     p.sched.fin_edges = tgt;
     let mut so = Vector::<u32>::new();

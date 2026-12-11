@@ -1,229 +1,92 @@
 # Working Rules
 
-This file has two parts:
-
-- [Part 1: General Rules](#part-1-general-rules) apply to every project. Copy Part 1 unchanged to reuse it.
-- [Part 2: Project Rules](#part-2-project-rules-super-c) apply only to Super-C. They add to Part 1. Where a Part 2 rule is more specific than a Part 1 rule, follow Part 2.
-
-Follow these rules for all tasks unless the current user message gives a more specific instruction.
+- [Part 1](#part-1-general-rules) applies to every project (copy unchanged to reuse).
+- [Part 2](#part-2-project-rules-super-c) adds Super-C rules and overrides Part 1 where more specific. Current user message overrides both.
 
 ---
 
 # Part 1: General Rules
 
-## 1. Priorities
+## 1. Priorities and Scope
 
-- Optimize for correctness, then performance, then developer experience, in that order.
-- Treat readability as a tool for correctness and maintenance, not as an end by itself.
-- Prefer simple designs that satisfy all three priorities.
-- Spend design effort before implementation when it can prevent complexity or production cost.
-- Do not accept known technical debt in changed code.
-- Do not ship undefined behavior, unsound ownership or borrow rules, or avoidable exponential work.
+- Order: correctness, performance, developer experience (readability serves correctness and maintenance). No technical debt in changed code; no UB, unsound ownership/borrow rules, or avoidable exponential work.
+- Pure question: answer only, do not edit code.
+- Finish the full task without stopping mid-task for progress updates unless blocked on user input. Never defer a sub-item silently; list unfinished items with reasons.
+- Multi-step task: keep done and open items in a checklist file updated after each item so a new session can resume without history.
+- Plan gate conflicts with request: finish independent work, then ask one question with a current, after, and delta table.
+- Change only necessary files and code; preserve existing behavior unless asked.
 
-## 2. Scope of the Task
+## 2. Design, Correctness, and Performance
 
-- When the user asks a question, answer it. Do not change code unless asked.
-- Complete the full requested task.
-- Do not stop mid-task to report progress. Continue until the task is complete or blocked on input only the user can provide.
-- Do not defer a sub-item silently. List anything not done, with the reason.
-- For a task with several steps, keep its done and open items in a checklist file and update the file after each item, so that a new session can continue from the file without the old conversation.
-- When a plan's gate conflicts with the request, finish the independent work, then ask one question with a current, after, and delta table.
-- Change only the files and code that are necessary for the task.
-- Preserve existing behavior unless the task requires a behavior change.
+- Make the smallest correct change without sacrificing correctness or readability. Avoid speculative abstractions (YAGNI) and defensive checks for contract-impossible states. Delete dead code made unused by your change.
+- Explicit control flow: bound every loop and queue; assert intended non-termination on forever loops.
+- Handle operating errors. Assertion failures are programmer errors; corrupt state is fatal; warnings at the strictest setting are errors.
+- Fix root causes, never workarounds. A recurring symptom means the fix was wrong: trace to origin.
+- Host-specific output differences are defects where bytes are produced; never normalize them in tests.
+- Optimize hottest/slowest paths first; prefer flat predictable data, amortized allocations, and geometric container growth.
 
-## 3. Design and Code Changes
+## 3. Tools and Dependencies
 
-- Do not overengineer. Follow YAGNI principles.
-- Prefer the smallest correct change. Prefer one-liner solutions.
-- Minimize added code, complexity, maintenance cost, latency, allocations, and unnecessary work.
-- Do not trade correctness or readability for meaningless code-size reduction.
-- Prefer existing abstractions when they are suitable.
-- Add an abstraction only when it makes the domain clearer or removes real duplication.
-- Do not add abstractions for hypothetical future use.
-- Do not add defensive code for conditions that cannot occur under the existing contract.
-- Check related code and behavior when needed to make the requested change correct.
-- Remove dead code that becomes unnecessary because of the requested change when removal is safe and directly related to the task.
+- Prefer existing project tools; minimize dependencies (each adds supply-chain, build, and maintenance risk).
+- Keep tool output small: search before reading, read bounded line ranges around hits, filter long output, and search saved output files with `grep -n` instead of reading whole.
+- Wait for long work (CI, remote/long local jobs) with a blocking command in the background or a monitor while doing other work. Never use `sleep`, sleep loops, scheduled wake-ups, or ending the turn.
 
-## 4. Correctness
+## 4. Defects, Verification, and Completion
 
-- Use simple, explicit control flow.
-- Give every loop and queue a fixed upper bound.
-- Assert the intended non-termination of loops that are designed to run forever.
-- Handle every operating error.
-- Treat assertion failures as programmer errors and corrupt state as fatal.
-- Treat all compiler warnings at the strictest supported setting as errors.
-- Fix root causes. Do not hide defects with workarounds. A symptom that recurs after your fix means the fix was wrong: trace to the origin.
-- A host-specific output difference is a defect where the bytes are produced. Never normalize it in tests.
+- Verify checkable facts (git state, API signatures, numbers, environment) before stating them.
+- Fix every defect found (including minor and non-CI ones) unless the user decides to leave it. Never suggest, create, or request smoke tests.
+- Run heavy verification once at the end (coordinator runs it; Part 2 defines it). Never pipe a gate into `tail` or filters (hides exit status).
+- Never run parallel thread- or process-spawning stress loops on the developer's machine; use CI or a container with `--pids-limit`.
+- Before claiming done, verify every sub-item against files, builds, and tests, not memory.
+- Controlled tool/compiler/dependency defect blocking natural code: treat as part of the task, fix the root cause when clear and scoped, keep natural code; stop and ask before adding a large or unclear workaround.
 
-## 5. Performance
+## 5. Subagents
 
-- Consider performance during design, not only after implementation.
-- Estimate network, disk, memory, and CPU costs when they can affect the design.
-- Consider both bandwidth and latency.
-- Optimize the slowest or most frequently used resources first.
-- Keep performance-sensitive paths efficient.
-- Prefer flat data and predictable access over unnecessary pointer chasing.
-- Amortize allocation cost.
-- Grow dynamic containers geometrically instead of one element at a time.
+- Never spawn subagents unless asked; when asked, spawn the exact number requested.
+- State in every brief that the coordinator runs heavy verification at the end. Send back "too large" or shortcut results for full implementation; never offer shortcuts to the user.
 
-## 6. Tools and Dependencies
+## 6. Communication
 
-- Prefer existing project tools before adding new tools.
-- Do not add a tool when the existing project tool can solve the problem well.
-- Keep dependencies minimal.
-- Treat every new dependency as a supply-chain, versioning, build, and maintenance cost and risk.
-- Keep tool output small at the source: search before you read, read a line range around the hit, and filter long command output to the lines you need.
-- When a tool saves a large output to a file, search that file with `grep -n`. Never read it whole.
-- To replace an existing scratch file, read it first or write a file with a new name: a write over a file you did not read fails.
-- Wait for long work (CI runs, remote jobs, long local runs) with a command that blocks until the work ends, started in the background or in a monitor, and continue other work meanwhile. Never wait with `sleep`, a loop of sleeps, a scheduled wake-up, or by ending the turn.
+- Concise ASD-STE100 Simplified Technical English: direct active voice, short precise words (technical terms when sharper), no filler, metaphors, idioms, or unnecessary explanation.
 
-## 7. Defects, Verification, and Completion
+## 7. Git
 
-- Verify a checkable fact (git state, API signature, numbers, environment) before you state it.
-- Fix every defect you find, also minor ones and ones CI does not hit. Leave a found defect unfixed only when the user decides so.
-- Do not suggest, create, or request smoke tests.
-- Run heavy verification once, at the end. The coordinator runs it. Part 2 lists the project's heavy verification.
-- Never pipe a gate into `tail` or another filter: the pipeline returns the last command's status.
-- Never run parallel stress loops of thread- or process-spawning programs on the developer's machine. Use CI or a container with `--pids-limit`.
-- Before reporting completion, verify every sub-item against the files, builds, and tests, not against your recollection.
+- **Permission:** Never run `git commit`, `git push`, open a PR, dispatch a workflow, or cut a release unless explicitly asked in the current user message ("fix it"/"fix CI" is not permission; does not carry over). One commit unless asked for more.
+- **Safety:** Run `git status` before `checkout`, `restore`, `reset`, or `clean`; never revert paths you did not create. Verify git actions with `git status` or `git log` before reporting. Never bypass hooks (`--no-verify`, `-n`); fix the cause.
+- **Commit messages:** One short subject line under ~72 characters, clear in `git blame`, unless a body is requested. No `--` or em dashes; no session-local IDs (phase/bug/increment) unless real project IDs; no test, check, or benchmark results; no AI/assistant mention; no `Co-authored-by:`.
 
-### Defects in a Tool, Compiler, or Dependency That We Control
+## 8. Web Search
 
-If natural and correct code fails because of such a defect:
-
-1. Treat that defect as part of the task.
-2. Fix the root cause when the fix is clear and reasonably scoped.
-3. Keep the natural code instead of adding a workaround.
-4. If the root-cause fix is unclear, unsafe, or too large, or if a correct solution requires a large or unclear workaround, stop and ask before you add the workaround.
-
-## 8. Subagents
-
-- State in every agent brief that the coordinator runs heavy verification at the end.
-- Send a subagent's "too large" or shortcut result back for the full implementation. Never present the shortcut to the user as an option.
-- Never spawn subagents unless the user asks for it.
-- Always spawn the exact number of subagents the user asks for, no more and no less
-
-## 9. Communication
-
-- Use concise ASD-STE100 Simplified Technical English.
-- Use direct statements.
-- Prefer short, common words when they are precise.
-- Remove every word that does not add useful information.
-- Prefer active voice.
-- Avoid metaphors, idioms, figures of speech, and unnecessary jargon.
-- Use technical terms when they are more precise than common words.
-- Do not add unnecessary explanation.
-
-## 10. Git
-
-### Permission
-
-- Never run `git commit` unless the current user message explicitly asks for a commit.
-- Never run `git push` unless the current user message explicitly asks for a push.
-- "Fix it" or "fix CI" is not permission to commit, push, dispatch a workflow, or cut a release. Every remote action needs an explicit ask.
-- Do not open a pull request unless asked.
-- Permission to commit or push applies only to the current user message. It does not carry to later messages.
-- If asked to commit, create exactly one commit unless the user asks for more.
-
-### Safety
-
-- Run `git status` before any `checkout`, `restore`, `reset`, or `clean`. Never revert paths you did not create.
-- After any git action, verify with `git status` or `git log` that it happened before reporting it.
-- Never use `git commit --no-verify`, `git commit -n`, or any method that disables or skips hooks.
-- If a Git hook fails, fix the cause. Do not bypass the hook.
-
-### Commit Messages
-
-- Use only a short subject line unless the user explicitly asks for a body.
-- Write the subject as one clause under about 72 characters that names the main change.
-- Make the subject describe the change clearly enough to remain useful in `git blame`.
-- Do not use `--` punctuation or em dashes.
-- Do not mention session-local identifiers such as phase numbers, bug numbers, or increment numbers unless they are real project identifiers required by the user.
-- Do not mention tests, checks, benchmarks, or validation results.
-- Do not mention yourself, the assistant, or AI.
-- Do not add `Co-authored-by:` lines.
-
-## 11. Web Search
-
-- Use web search when the task needs current external facts, a referenced page or paper, precise quotations, external recommendations, or information that is uncertain or likely to change.
-- Do not use web search for repository facts that source inspection can answer.
-- For technical claims, use primary sources such as official documentation, standards, source repositories, or research papers.
-- Compare publication or update dates when recency matters.
-- Cite every web-derived claim with a direct Markdown link.
-- State when the conclusion is an inference.
-- Search may support design work for algorithms, implementations, performance data, and similar systems. It does not replace local benchmarks, source review, tests, or the project checks in Part 2.
-- Do not add external dependencies based only on a search result. Review license, maintenance, and supply-chain impact first.
+- Only for current external facts, papers, or standards, never repo-inspectable facts. Prefer primary sources, compare dates when recency matters, cite with Markdown links, and mark inferences. Never replaces local tests, benchmarks, or Part 2 checks; review license, maintenance, and supply-chain risk before adding dependencies.
 
 ---
 
 # Part 2: Project Rules (Super-C)
 
-## 1. Rules That Bind Every Task
+## 1. Binding Task Rules
 
-1. Every compiler change must preserve the byte-identical two-generation fixpoint documented in `super-c-self-hosting`.
-2. Before reporting any task complete, apply the completion contract in `super-c-task-discipline`: every sub-item verified against reality, nothing silently deferred, every found defect fixed.
-3. After you complete a change to the compiler, language, build system, or standard library, apply `super-c-skill-maintenance`: tell the user which skills the change made stale and why, or state that none did.
+1. Compiler changes must preserve the byte-identical two-generation fixpoint (`super-c-self-hosting`).
+2. Apply `super-c-task-discipline` before claiming done.
+3. After compiler, language, build-system, or `std` changes, apply `super-c-skill-maintenance` (report stale skills or state none).
 
 ## 2. Skills
 
-The `skills/` directory is the project's reference documentation, packaged as agent skills. Read [skills/README.md](skills/README.md) for precedence, validation, and maintenance rules. Before working in an area, load the matching skill: Claude Code lists them through the links in `.claude/skills/`, so use the Skill tool, or read the `SKILL.md`. Each `SKILL.md` holds the checklist and hard rules and ends with an index of its reference files: read only the reference files the task needs. The skills are authoritative for their areas. This file keeps only the working rules no skill covers.
+- `skills/` is authoritative for its areas ([skills/README.md](skills/README.md) for precedence and validation). Load the matching skill before working in an area; read only needed reference files.
 
-| Area | Skill |
-|------|-------|
-| Start of every task and before reporting done: failure-mode checklists | `super-c-task-discipline` |
-| End of every change task: report stale skills | `super-c-skill-maintenance` |
-| Any compiler change: fixpoint contract, bootstrap, porting patterns | `super-c-self-hosting` |
-| Invoking the compiler, build.toml, flags, environment variables | `super-c-binary` |
-| Writing or reviewing `.spc` code, naming, style, file organization | `super-c-language` |
-| Optimizing the compiler (profiling, benchmarks, fixpoint gate) | `super-c-compiler-optimization` |
-| Modifying compiler passes, pipeline order, Core IR, HIR | `super-c-compiler-internals` |
-| Writing or running tests, fixtures, leak gates | `super-c-testing` |
-| Designing tests: oracle choice, batching, cache and energy cost | `super-c-test-design` |
-| C interop, extern bindings, link flags | `super-c-ffi` |
-| Concurrent code: launch, channels, data parallelism | `super-c-concurrency` |
-| Targets: platforms, instruction sets, object formats, linkers | `super-c-targets` |
-| Comments and documentation rules | `super-c-documentation` |
+## 3. Verification and CI
 
-## 3. Verification
+- Heavy verification: full suite, fixpoint, `ci/gate.sh`, release bootstrap (once at the end).
+- Confirm `./super-c` before test, fixpoint, or commit claims: `cmp super-c build/debug/super-c` after a plain build; `cmp super-c build/bootstrap/test/super-c` after `check.sh`.
+- Watch every started or user-asked CI run until it ends: run `sh ci/wait-run.sh` (pass `[run-id]` only for non-`release.yml` runs) directly in the background without `gh run list` or `git log` first. Read logs only via `ci/wait-run.sh` or filtered `gh run view <id> --log-failed | grep` (workflow-ID lookup in `super-c-testing`).
 
-- Heavy verification is: full suite, fixpoint, `ci/gate.sh`, release bootstrap. Run it once, at the end (Part 1, section 7).
-- Web search does not replace the self-hosting fixpoint check.
-- Before any test, fixpoint, or commit claim, confirm which binary is at `./super-c`:
-  - After a plain build: run `cmp super-c build/debug/super-c`.
-  - After `check.sh`: run `cmp super-c build/bootstrap/test/super-c`.
+## 4. Code, Tooling, and Dependencies
 
-### Monitoring CI
+- An unsatisfied interface bound in your snippet means the snippet is wrong; never add `std` conformances unasked.
+- Use Super-C's compiler, formatter, test runner, build system, LSP, and benchmark harness when they fit.
+- `src/*.spc` files often exceed 10,000 lines; never read them whole. Search with `git grep -c`/`-n -- src std` first, then read at most ~200 lines around literal hits (do not compute ranges in shell variables).
+- Compiler depends only on `libc` (no third-party libraries, build generators, or parser generators); use direct POSIX and Win32 integration in `std`.
 
-- Watch every CI run you start, and every run the user asks about, until it ends. For the latest `release.yml` run, call `sh ci/wait-run.sh` directly in the background without running `gh run list` or `git log` first. Pass `[run-id]` only when watching a specific or non-`release.yml` run. The script returns when the run ends and prints the conclusion, the failed jobs, and only their failure reports. Read its result as soon as the notification arrives, and act on it.
-- Only when you need the id of another workflow or a run you just dispatched, get it with `gh run list --workflow=<file> --branch=<branch> --limit=1 --json databaseId,createdAt` and check that `createdAt` is after the dispatch.
-- Never guess when a run ends. Do not `sleep` before a check, do not loop over sleeps, do not use ScheduleWakeup, CronCreate or `/loop`, and do not end the turn to wait. Each sleep costs a turn and its full context and gives no signal when the run fails early; the blocked wait reports the end and the failures at once.
-- Read CI logs only through the output of `ci/wait-run.sh`, or `gh run view <id> --log-failed` filtered with `grep`. Never print a whole job log.
+## 5. Git
 
-## 4. Code
-
-- An unsatisfied interface bound in your own snippet means the snippet is wrong. Do not add std conformances unasked.
-
-## 5. Tooling
-
-- Use Super-C's own compiler, formatter, test runner, build system, LSP server, and benchmark harness when they fit the task.
-
-### Code Search
-
-Many files under `src/` have more than 10,000 lines (`git ls-files 'src/*.spc' | xargs wc -l | sort -n | tail` lists the largest). Never read or `cat` such a file whole. Find the lines first, then read only them:
-
-- Search tracked files with `git grep`, not `grep -r`: it skips `build/` and ignored files. Always name the paths: `git grep -n -w name -- src std`.
-- Count before you list: `git grep -c -w name -- src` prints the hits per file. Then search one file, or cap the hits per file with `-m`: `git grep -n -m 5 -w name -- src`.
-- Find a definition: `git grep -n -E '^ *[a-z ]*fn name[(<]' -- src std`.
-- Print one function: `sed -n -E '/^[a-z ]*fn name[(<]/,/^}/p' file` at the top level, `sed -n -E '/^    [a-z ]*fn name[(<]/,/^    }/p' file` for a method in an `extend` block.
-- Read around a hit with the Read tool (`offset` and `limit`) or `sed -n 'A,Bp' file`, at most about 200 lines. Write the line numbers that `grep -n` printed. Do not compute a range in a shell variable (`n=$(grep ...); sed -n "$n,..."`).
-
-## 6. Dependencies
-
-- Keep compiler dependencies minimal. The compiler may depend on libc and no third-party library unless the project policy changes explicitly.
-- Do not add build-system generators, parser generators, or third-party compiler code.
-- Prefer direct POSIX and Win32 integration through the standard library.
-
-## 7. Git
-
-- Commit on `main`. Create a branch only to fix CI.
-- After the co-author check in the commit hook, the local commit-msg hook runs the full `check.sh`. `check.sh` moves the release binary onto `./super-c` and ends with its own rebuild there (`build/bootstrap/test/super-c`). See section 3 for the `cmp` check.
+- Commit on `main`; create a branch only to fix CI.
+- Local `commit-msg` hook runs `check.sh`, replacing `./super-c` with `build/bootstrap/test/super-c`.

@@ -583,6 +583,7 @@ pub(package) struct Place {
 struct Pack {
     len: u64,
     buf: Vector<u8>,
+    spare: Vector<u8>,
 }
 
 // The pack's file (None when it does not open) and whether a write failed.
@@ -754,6 +755,79 @@ extend View {
     }
 }
 
+// Reusable per-worker scratch for `Cache::put`, avoiding per-body vector and `Writer` allocations.
+pub(package) struct PutScratch {
+    ss: Vector<u32>,
+    cs: Vector<u32>,
+    rs: Vector<u32>,
+    om_syms: Vector<u32>,
+    om_msgs: Vector<u32>,
+    om_files: Vector<u32>,
+    of_syms: Vector<u32>,
+    of_msgs: Vector<u32>,
+    of_files: Vector<u32>,
+    w: Writer,
+}
+
+extend PutScratch {
+    pub(package) fn new() PutScratch {
+        return PutScratch {
+            ss: Vector::<u32>::new(),
+            cs: Vector::<u32>::new(),
+            rs: Vector::<u32>::new(),
+            om_syms: Vector::<u32>::new(),
+            om_msgs: Vector::<u32>::new(),
+            om_files: Vector::<u32>::new(),
+            of_syms: Vector::<u32>::new(),
+            of_msgs: Vector::<u32>::new(),
+            of_files: Vector::<u32>::new(),
+            w: Writer::new(),
+        };
+    }
+}
+
+fn pool_ids_into(
+    pk: &Package,
+    b: &mut Body,
+    pk_to_pool: &Vector<u32>,
+    syms: &mut Vector<u32>,
+    msgs: &mut Vector<u32>,
+    files: &mut Vector<u32>,
+) {
+    syms.clear_copy();
+    syms.reserve(b.syms.len());
+    for i in 0..b.syms.len() {
+        syms.push(pk_to_pool[pk.syms[b.syms[i] as usize].name as usize]);
+    }
+    msgs.clear_copy();
+    msgs.reserve(b.msgs.len());
+    for i in 0..b.msgs.len() {
+        msgs.push(pk_to_pool[pk.msgs[b.msgs[i] as usize] as usize]);
+    }
+    files.clear_copy();
+    files.reserve(b.lines.len());
+    for i in 0..b.lines.len() {
+        files.push(b.lines[i].file);
+        if i != 0 {
+            b.lines.index_mut(i).file = pk_to_pool[pk.files[b.lines[i].file as usize] as usize];
+        }
+    }
+    let tmp_s = replace(&mut b.syms, replace(syms, Vector::<u32>::new()));
+    *syms = tmp_s;
+    let tmp_m = replace(&mut b.msgs, replace(msgs, Vector::<u32>::new()));
+    *msgs = tmp_m;
+}
+
+fn unspell_from(b: &mut Body, syms: &mut Vector<u32>, msgs: &mut Vector<u32>, files: &Vector<u32>) {
+    let tmp_s = replace(&mut b.syms, replace(syms, Vector::<u32>::new()));
+    *syms = tmp_s;
+    let tmp_m = replace(&mut b.msgs, replace(msgs, Vector::<u32>::new()));
+    *msgs = tmp_m;
+    for i in 0..b.lines.len() {
+        b.lines.index_mut(i).file = files[i];
+    }
+}
+
 extend Cache {
     pub(package) fn off() Cache {
         return Cache {
@@ -770,7 +844,7 @@ extend Cache {
             pool_to_file: Vector::<u32>::new(),
             nonce: 0,
             old: UnsafeCell::<Option<fs::File>>::new(None),
-            next: UnsafeCell::<Pack>::new(Pack { len: 0, buf: Vector::<u8>::new() }),
+            next: UnsafeCell::<Pack>::new(Pack { len: 0, buf: Vector::<u8>::new(), spare: Vector::<u8>::new() }),
             file: UnsafeCell::<Out>::new(Out { f: None, failed: true }),
             oldl: UnsafeCell::<i32>::new(0),
             nextl: UnsafeCell::<i32>::new(0),
@@ -1053,7 +1127,12 @@ extend Cache {
         let full = pk.buf.len() >= FLUSH;
         let mut out = Vector::<u8>::new();
         if full {
-            out = replace(&mut pk.buf, Vector::<u8>::with_capacity(FLUSH + FLUSH / 8));
+            let fresh = if pk.spare.capacity() != 0 {
+                replace(&mut pk.spare, Vector::<u8>::new())
+            } else {
+                Vector::<u8>::with_capacity(FLUSH + FLUSH / 8)
+            };
+            out = replace(&mut pk.buf, fresh);
             unsafe sc_runtime::sc_rt_spin_lock(self.outl.get());
         }
         unsafe sc_runtime::sc_rt_spin_unlock(self.nextl.get());
@@ -1066,6 +1145,15 @@ extend Cache {
         if full {
             self.write_out(&out);
             unsafe sc_runtime::sc_rt_spin_unlock(self.outl.get());
+            out.clear_copy();
+            if out.capacity() <= FLUSH * 2 {
+                unsafe sc_runtime::sc_rt_spin_lock(self.nextl.get());
+                let pk2 = unsafe &mut *self.next.get();
+                if pk2.spare.capacity() == 0 {
+                    pk2.spare = out;
+                }
+                unsafe sc_runtime::sc_rt_spin_unlock(self.nextl.get());
+            }
         }
     }
 
@@ -1095,50 +1183,55 @@ extend Cache {
         reads: &Vector<u32>,
         main: &mut Body,
         fin: Option<&mut Body>,
+        sc: &mut PutScratch,
     ) {
-        let mut ss = Vector::<u32>::with_capacity(syms.len());
+        sc.ss.clear_copy();
+        sc.ss.reserve(syms.len());
         for q in 0..syms.len() {
-            ss.push(self.pk_to_pool[pk.syms[syms[q] as usize].name as usize]);
+            sc.ss.push(self.pk_to_pool[pk.syms[syms[q] as usize].name as usize]);
         }
-        let mut cs = Vector::<u32>::with_capacity(calls.len());
+        sc.cs.clear_copy();
+        sc.cs.reserve(calls.len());
         for q in 0..calls.len() {
-            cs.push(self.pk_to_pool[pk.syms[calls[q] as usize].name as usize]);
+            sc.cs.push(self.pk_to_pool[pk.syms[calls[q] as usize].name as usize]);
         }
-        let mut rs = Vector::<u32>::with_capacity(reads.len());
+        sc.rs.clear_copy();
+        sc.rs.reserve(reads.len());
         for q in 0..reads.len() {
-            rs.push(self.pk_to_pool[pk.syms[reads[q] as usize].name as usize]);
+            sc.rs.push(self.pk_to_pool[pk.syms[reads[q] as usize].name as usize]);
         }
         let fp: *mut Body = switch fin {
             Some(f) => f,
             None => null,
         };
-        let om = pool_ids(pk, main, &self.pk_to_pool);
-        let of = if fp != null {
-            pool_ids(pk, unsafe &mut *fp, &self.pk_to_pool)
-        } else {
-            Lent { syms: Vector::<u32>::new(), msgs: Vector::<u32>::new(), files: Vector::<u32>::new() }
-        };
-        let mut w = Writer::new();
-        ((key >> 64) as u64).save(&mut w);
-        (key as u64).save(&mut w);
-        ((dig >> 64) as u64).save(&mut w);
-        (dig as u64).save(&mut w);
-        ((out >> 64) as u64).save(&mut w);
-        (out as u64).save(&mut w);
-        ok.save(&mut w);
-        sum.save(&mut w);
-        save_pvec(&ss, &mut w);
-        save_pvec(&cs, &mut w);
-        save_pvec(&rs, &mut w);
-        main.save(&mut w);
-        let hf = (fp != null) as u8;
-        hf.save(&mut w);
+        pool_ids_into(pk, main, &self.pk_to_pool, &mut sc.om_syms, &mut sc.om_msgs, &mut sc.om_files);
         if fp != null {
-            (unsafe &*fp).save(&mut w);
-            unspell(unsafe &mut *fp, of);
+            pool_ids_into(pk, unsafe &mut *fp, &self.pk_to_pool, &mut sc.of_syms, &mut sc.of_msgs, &mut sc.of_files);
         }
-        unspell(main, om);
-        self.append(j, key, w.buf.as_str().ptr(), w.buf.len());
+        sc.w.buf.clear();
+        ((key >> 64) as u64).save(&mut sc.w);
+        (key as u64).save(&mut sc.w);
+        ((dig >> 64) as u64).save(&mut sc.w);
+        (dig as u64).save(&mut sc.w);
+        ((out >> 64) as u64).save(&mut sc.w);
+        (out as u64).save(&mut sc.w);
+        ok.save(&mut sc.w);
+        sum.save(&mut sc.w);
+        save_pvec(&sc.ss, &mut sc.w);
+        save_pvec(&sc.cs, &mut sc.w);
+        save_pvec(&sc.rs, &mut sc.w);
+        main.save(&mut sc.w);
+        let hf = (fp != null) as u8;
+        hf.save(&mut sc.w);
+        if fp != null {
+            (unsafe &*fp).save(&mut sc.w);
+            unspell_from(unsafe &mut *fp, &mut sc.of_syms, &mut sc.of_msgs, &sc.of_files);
+        }
+        unspell_from(main, &mut sc.om_syms, &mut sc.om_msgs, &sc.om_files);
+        self.append(j, key, sc.w.buf.as_str().ptr(), sc.w.buf.len());
+        if sc.w.buf.capacity() > 524288 {
+            sc.w.buf = String::new();
+        }
     }
 
     /// The index of the entries the bodies keep, each key once, with the shared string pool, in place of
@@ -1339,43 +1432,6 @@ fn remove_files(dir: str, suffix: str) {
     }
     for q in 0..names.len() {
         let _ = fs::unlink(&names[q]);
-    }
-}
-
-// A body's own symbols, messages and line files while it holds shared pool ids (`pool_ids`).
-struct Lent {
-    syms: Vector<u32>,
-    msgs: Vector<u32>,
-    files: Vector<u32>,
-}
-
-// Body `b` of `pk` with its symbols, messages and line files mapped to shared string pool ids (`pk_to_pool`).
-fn pool_ids(pk: &Package, b: &mut Body, pk_to_pool: &Vector<u32>) Lent {
-    let mut syms = Vector::<u32>::with_capacity(b.syms.len());
-    for i in 0..b.syms.len() {
-        syms.push(pk_to_pool[pk.syms[b.syms[i] as usize].name as usize]);
-    }
-    let mut msgs = Vector::<u32>::with_capacity(b.msgs.len());
-    for i in 0..b.msgs.len() {
-        msgs.push(pk_to_pool[pk.msgs[b.msgs[i] as usize] as usize]);
-    }
-    let mut files = Vector::<u32>::with_capacity(b.lines.len());
-    for i in 0..b.lines.len() {
-        files.push(b.lines[i].file);
-        if i != 0 {
-            b.lines.index_mut(i).file = pk_to_pool[pk.files[b.lines[i].file as usize] as usize];
-        }
-    }
-    return Lent { syms: replace(&mut b.syms, syms), msgs: replace(&mut b.msgs, msgs), files: files };
-}
-
-// Body `b` with its own symbols, messages and line files `l` back (`pool_ids`).
-fn unspell(b: &mut Body, l: Lent) {
-    let mut x = l;
-    b.syms = replace(&mut x.syms, Vector::<u32>::new());
-    b.msgs = replace(&mut x.msgs, Vector::<u32>::new());
-    for i in 0..b.lines.len() {
-        b.lines.index_mut(i).file = x.files[i];
     }
 }
 

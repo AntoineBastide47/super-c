@@ -638,6 +638,8 @@ extern "C" {
     fn sc_lk_free_sized(ptr: *mut void, size: usize) void;
     // Decommit warm idle slabs back to the OS (`Global::trim`).
     fn sc_lk_trim() void;
+    // Decommit unused tail pages `[keep_bytes .. cap_bytes)` of a large allocation without freeing it.
+    fn sc_lk_decommit_tail(ptr: *mut void, keep_bytes: usize, cap_bytes: usize) void;
 }
 
 // The alignment every `malloc` result has on the supported targets: 16 bytes on 64-bit ones. On wasm32 it
@@ -727,6 +729,14 @@ extend Global {
     /// take them again.
     pub fn trim() {
         heap_trim();
+    }
+
+    /// Release physical pages in the unused tail `[keep_bytes .. cap_bytes)` of a `Global`-allocated
+    /// buffer back to the OS without freeing its virtual memory. Safe no-op for blocks `<= 64 KiB`
+    /// or when `keep_bytes >= cap_bytes`. Caller must not read bytes in `[keep_bytes .. cap_bytes)`
+    /// until overwritten.
+    pub fn decommit_tail(ptr: *mut void, keep_bytes: usize, cap_bytes: usize) {
+        unsafe sc_lk_decommit_tail(ptr, keep_bytes, cap_bytes);
     }
 }
 

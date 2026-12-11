@@ -703,6 +703,13 @@ extend CEmit {
         return c;
     }
 
+    /// A lightweight unused shard placeholder that skips allocating `Lower` and cloning `backends`.
+    pub(package) fn new_empty(proto: &CEmit) CEmit {
+        let mut c = CEmit::make(proto.pkg, mbe::Mangler::new_like(&proto.mg), Vector::<u8>::new(), proto.vec_prog);
+        c.base = pick::<*const CEmit>(proto.shared, proto, proto.base);
+        return c;
+    }
+
     /// Whether the C header of an extern block declares item key `k` (`ext_backed`: the master's, for a
     /// shard that reads its tables).
     const fn ext_backs(self: &Self, k: &u64) bool {
@@ -710,6 +717,15 @@ extend CEmit {
             return unsafe (*self.base).ext_backed.contains(k);
         }
         return self.ext_backed.contains(k);
+    }
+
+    /// Whether closure environment hash `eh` is already defined (`env_skip`: checks the master's
+    /// frozen table as well as any local additions on a shard).
+    const fn env_skipped(self: &Self, eh: &u64) bool {
+        if self.base != null && unsafe (*self.base).env_skip.contains_key(eh) {
+            return true;
+        }
+        return self.env_skip.contains_key(eh);
     }
 
     /// Whether this emitter reads its master's package tables (`base`).
@@ -2149,11 +2165,11 @@ extend CEmit {
         return 0;
     }
 
-    /// Room in this emitter's LIR for exactly `n` more bodies, the `lir_bodies` of the shards it absorbs:
-    /// the absorbs then grow no table step by step, and the optimizer keeps the table (`Run::new`).
+    /// Room in this emitter's LIR for at least `n` more bodies, the `lir_bodies` of the shards it absorbs:
+    /// geometric growth (`reserve`) avoids reallocating the whole body vector on every drain wave.
     pub(package) fn lir_reserve(self: &mut Self, n: usize) {
         if let Some(l) = &mut self.lir {
-            l.pkg.bodies.reserve_exact(n);
+            l.pkg.bodies.reserve(n);
         }
     }
 
@@ -8083,7 +8099,7 @@ extend CEmit {
             let mut enm = String::from_str(sym);
             enm.push_str("_env");
             let eh = fnv(&enm);
-            env_pre = self.env_skip.contains_key(&eh);
+            env_pre = self.env_skipped(&eh);
             if !env_pre {
                 // A closure can emit more than once (seed + drained instances): one env only.
                 self.env_skip.insert(eh, 1);

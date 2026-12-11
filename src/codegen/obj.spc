@@ -65,6 +65,12 @@ extend CStrs {
         return CStrs { syms: Map::<String, u32>::new(), key: String::new(), n: 0 };
     }
 
+    pub(package) fn clear(self: &mut Self) {
+        self.syms.clear();
+        self.key.clear();
+        self.n = 0;
+    }
+
     /// The symbol of C string `text` in object `o`, defined at its first use.
     pub(package) fn sym(self: &mut Self, o: &mut Obj, text: str) u32 {
         // The key in a reused buffer: a text seen before allocates nothing.
@@ -228,6 +234,29 @@ extend Obj {
             );
         }
         return o;
+    }
+
+    /// Empty all sections, symbols, relocations, and debug tables while retaining buffer capacity.
+    pub(package) fn clear(self: &mut Self) {
+        self.secs.truncate(S_COUNT as usize);
+        for k in 0..S_COUNT as usize {
+            let s = self.secs.index_mut(k);
+            s.bytes.truncate(0);
+            s.size = 0;
+            s.align_log2 = 0;
+            s.name.clear();
+            s.code = false;
+        }
+        self.syms.truncate(0);
+        self.rels.truncate(0);
+        self.frames.truncate(0);
+        self.cfi.truncate(0);
+        self.lines.truncate(0);
+        self.funcs.truncate(0);
+        self.calls.truncate(0);
+        self.names.clear();
+        self.sym_of.truncate(0);
+        self.code_fill = 0;
     }
 
     /// The named section `spec` (its format's spelling), added when new; holding `code` when a function

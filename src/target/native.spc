@@ -198,6 +198,21 @@ pub(package) fn object_with(
     return object_with_ipra(p, os, isa, funcs, datas, text, out, err, syms, ip, il, NONE, 0);
 }
 
+/// Per-worker reusable object and register-generator scratch for `object_with_scratch`, avoiding
+/// reconstructing `Obj` and the ~160 scratch vectors of `a64gen::Gen` / `x64gen::Gen` per object piece.
+pub(package) struct ObjScratch {
+    obj: ob::Obj,
+    a64: Option<Box<gen::Gen>>,
+    x64: Option<Box<xgen::Gen>>,
+    macho: mo::MachoScratch,
+}
+
+extend ObjScratch {
+    pub(package) fn new() ObjScratch {
+        return ObjScratch { obj: ob::Obj::new(), a64: None, x64: None, macho: mo::MachoScratch::new() };
+    }
+}
+
 /// `object_with` with optional bottom-up IPRA clobber table `ipra_ptr[0..ipra_len]` and piece/SCC ids
 /// (`piece == NONE` enables standalone intra-object bottom-up IPRA).
 pub(package) fn object_with_ipra(
@@ -210,6 +225,32 @@ pub(package) fn object_with_ipra(
     out: &mut Vector<u8>,
     err: &mut String,
     syms: &mut pl::Osyms,
+    ipra_ptr: *mut u64,
+    ipra_len: usize,
+    piece: u32,
+    my_scc: u32,
+) bool {
+    let mut sc = ObjScratch::new();
+    let ok = object_with_scratch(p, os, isa, funcs, datas, text, out, err, &mut sc, ipra_ptr, ipra_len, piece, my_scc);
+    if let Some(gx) = &mut sc.x64 {
+        *syms = gx.take_osyms();
+    } else if let Some(ga) = &mut sc.a64 {
+        *syms = ga.take_osyms();
+    }
+    return ok;
+}
+
+/// `object_with_ipra`, reusing `sc`'s `Obj` and target generator buffers across object pieces.
+pub(package) fn object_with_scratch(
+    p: &Package,
+    os: i32,
+    isa: i32,
+    funcs: []u32,
+    datas: []u32,
+    text: str,
+    out: &mut Vector<u8>,
+    err: &mut String,
+    sc: &mut ObjScratch,
     ipra_ptr: *mut u64,
     ipra_len: usize,
     piece: u32,
@@ -229,9 +270,10 @@ pub(package) fn object_with_ipra(
         err.push_str("no native backend for this target");
         return false;
     }
-    let mut o = ob::Obj::new();
+    sc.obj.clear();
+    let op: *mut ob::Obj = &mut sc.obj;
     if x64 {
-        o.code_fill = 0xCC;
+        unsafe (*op).code_fill = 0xCC;
     }
     let fmt = if apple {
         asmr::FMT_MACHO
@@ -244,36 +286,46 @@ pub(package) fn object_with_ipra(
     // module-level assembly, as the runtime held them.
     let mut all = String::from_str(text);
     if x64 {
-        let mut gx = xgen::Gen::new(p, &mut o, win);
-        gx.use_osyms(replace(syms, pl::Osyms::new()));
-        let mut g = Backend { a: null, x: &mut gx, x64: true };
-        if !emit_items(p, &o, &mut g, funcs, datas, isa, fmt, &mut all, err, null, 0, NONE) {
+        if sc.x64.is_none() {
+            sc.x64 = Some(Box::new(xgen::Gen::new(p, unsafe &mut *op, win)));
+        } else {
+            sc.x64.as_mut().unwrap().rebind(p, unsafe &mut *op, win);
+        }
+        let gx = sc.x64.as_mut().unwrap();
+        let mut g = Backend { a: null, x: gx.deref_mut(), x64: true };
+        let ok = emit_items(p, unsafe &*op, &mut g, funcs, datas, isa, fmt, &mut all, err, null, 0, NONE);
+        gx.unbind();
+        if !ok {
             return false;
         }
-        *syms = gx.take_osyms();
     } else {
-        let mut ga = gen::Gen::new(p, &mut o, apple, !apple);
-        ga.use_osyms(replace(syms, pl::Osyms::new()));
+        if sc.a64.is_none() {
+            sc.a64 = Some(Box::new(gen::Gen::new(p, unsafe &mut *op, apple, !apple)));
+        } else {
+            sc.a64.as_mut().unwrap().rebind(p, unsafe &mut *op, apple, !apple);
+        }
+        let ga = sc.a64.as_mut().unwrap();
         if ipra_ptr != null {
             let ow = ast::pick(p.ipra_owner.len() != 0, p.ipra_owner.as_ptr(), null);
-            let sc = ast::pick(p.ipra_scc.len() != 0, p.ipra_scc.as_ptr(), null);
-            ga.set_ipra(ipra_ptr, ipra_len, ow, sc, p.ipra_scc.len(), piece, my_scc);
+            let sc_p = ast::pick(p.ipra_scc.len() != 0, p.ipra_scc.as_ptr(), null);
+            ga.set_ipra(ipra_ptr, ipra_len, ow, sc_p, p.ipra_scc.len(), piece, my_scc);
         }
-        let mut g = Backend { a: &mut ga, x: null, x64: false };
-        if !emit_items(p, &o, &mut g, funcs, datas, isa, fmt, &mut all, err, ipra_ptr, ipra_len, piece) {
+        let mut g = Backend { a: ga.deref_mut(), x: null, x64: false };
+        let ok = emit_items(p, unsafe &*op, &mut g, funcs, datas, isa, fmt, &mut all, err, ipra_ptr, ipra_len, piece);
+        ga.unbind();
+        if !ok {
             return false;
         }
-        *syms = ga.take_osyms();
     }
     if all.len() != 0 {
         let mut asr = asmr::Asm::new(ast::pick(x64, asmr::ISA_X64, asmr::ISA_A64), fmt);
-        if !asr.module(&mut o, &all) {
+        if !asr.module(unsafe &mut *op, &all) {
             err.format_into("module-level assembly: {}", asr.err.as_str());
             return false;
         }
     }
-    if p.debug && o.funcs.len() != 0 {
-        let d = dw::Dwarf::of_obj(&o, p, &p.comp_dir, p.ptr_bytes);
+    if p.debug && (unsafe &*op).funcs.len() != 0 {
+        let d = dw::Dwarf::of_obj(unsafe &*op, p, &p.comp_dir, p.ptr_bytes);
         let fmt = if apple {
             dw::F_MACHO
         } else if win {
@@ -281,26 +333,29 @@ pub(package) fn object_with_ipra(
         } else {
             dw::F_ELF
         };
-        dw::attach(&mut o, &d, fmt, ast::pick(x64, x::R_ABS64, a::R_ABS64));
+        dw::attach(unsafe &mut *op, &d, fmt, ast::pick(x64, x::R_ABS64, a::R_ABS64));
     }
     if win {
-        coff::write(&o, p.split, out);
+        coff::write(unsafe &*op, p.split, out);
         return true;
     }
     if !apple {
-        elf::write(&o, !x64, p.split, out);
+        elf::write(unsafe &*op, !x64, p.split, out);
         return true;
     }
     // A named section the format does not know is an error.
-    for k in ob::S_COUNT as usize..o.secs.len() {
+    for k in ob::S_COUNT as usize..(unsafe &*op).secs.len() {
         let mut sect: str = "";
         let mut seg: str = "";
-        if mo::named_flags(&o.secs[k].name, o.secs[k].code, &mut sect, &mut seg) == mo::NONE32 {
-            err.format_into("the section '{}' is not a Mach-O section this backend writes", o.secs[k].name.as_str());
+        if mo::named_flags(&(unsafe &*op).secs[k].name, (unsafe &*op).secs[k].code, &mut sect, &mut seg) == mo::NONE32 {
+            err.format_into(
+                "the section '{}' is not a Mach-O section this backend writes",
+                (unsafe &*op).secs[k].name.as_str(),
+            );
             return false;
         }
     }
-    mo::write(&mut o, out);
+    mo::write_with(unsafe &mut *op, out, &mut sc.macho);
     return true;
 }
 

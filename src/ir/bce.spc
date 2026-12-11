@@ -79,14 +79,14 @@ pub(package) struct Fact {
     pub(package) lp_pg: u32,
     pub(package) lp_fg: u32,
     pub(package) lp_xv: u32,
+    // an index side read in place (no local holds it): its identity in `pvals`, IR_NONE else; `il`
+    // is IR_NONE then, and a later read of the place takes the fact on (`place_read`)
+    pub(package) ip: u32,
     pub(package) kind: u8,
     pub(package) iconst: bool,
     pub(package) ln_ok: bool,
     pub(package) lp_ok: bool,
     pub(package) lconst: bool,
-    // an index side read in place (no local holds it): its identity in `pvals`, IR_NONE else; `il`
-    // is IR_NONE then, and a later read of the place takes the fact on (`place_read`)
-    pub(package) ip: u32,
 }
 
 const MAX_EDGE_FACTS: usize = 96;
@@ -4640,13 +4640,20 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: *const loader::Package, z: &mut B
         let blk = z.fx.rpo[bi] as usize;
         z.facts.clear();
         let mut jphi = ir::IR_NONE; // a join's immediate dominator
+        let mut cur_start: u32 = 0;
+        let mut cur_len: u32 = 0;
+        let mut has_slice = true;
         if z.in_set[blk] {
-            let s0 = z.in_start[blk] as usize;
-            z.facts.extend_from_slice(z.in_facts.as_slice()[s0..s0 + z.in_len[blk] as usize]);
+            cur_start = z.in_start[blk];
+            cur_len = z.in_len[blk];
+            let s0 = cur_start as usize;
+            z.facts.extend_from_slice(z.in_facts.as_slice()[s0..s0 + cur_len as usize]);
         } else if z.fx.fwd[blk] >= 2 && z.fx.idom[blk] != ir::IR_NONE && z.out_set[z.fx.idom[blk] as usize] {
             let d = z.fx.idom[blk] as usize;
-            let s0 = z.out_start[d] as usize;
-            z.facts.extend_from_slice(z.in_facts.as_slice()[s0..s0 + z.out_len[d] as usize]);
+            cur_start = z.out_start[d];
+            cur_len = z.out_len[d];
+            let s0 = cur_start as usize;
+            z.facts.extend_from_slice(z.in_facts.as_slice()[s0..s0 + cur_len as usize]);
             jphi = d as u32;
         }
         z.fx.enter_block(blk as u32);
@@ -4783,10 +4790,18 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: *const loader::Package, z: &mut B
             }
         }
         z.fx.leave_block(blk as u32);
+        if z.facts.len() as u32 != cur_len {
+            has_slice = false;
+        }
         if z.jdom[blk] {
-            z.out_start.set(blk, z.in_facts.len() as u32);
-            z.in_facts.extend_copy(&z.facts);
-            z.out_len.set(blk, z.facts.len() as u32);
+            if !has_slice {
+                cur_start = z.in_facts.len() as u32;
+                z.in_facts.extend_copy(&z.facts);
+                cur_len = z.facts.len() as u32;
+                has_slice = true;
+            }
+            z.out_start.set(blk, cur_start);
+            z.out_len.set(blk, cur_len);
             z.out_set.set(blk, true);
         }
         // facts flow along the edge into a block with one forward predecessor (a switch on a literal
@@ -4815,16 +4830,39 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: *const loader::Package, z: &mut B
             }
         }
         if succ0 != ir::IR_NONE && (ce == ir::IR_NONE || ce == succ0) && z.flows(blk as u32, succ0) {
-            let st0 = z.in_facts.len();
-            z.in_facts.extend_copy(&z.facts);
-            // a branch condition on its false edge, an assertion's on success
-            if succ_true != ir::IR_NONE {
-                z.cond_facts(b, t.a, false, st0, 0);
-            } else if t.kind == ir::TM_ASSERT && !z.no_eq {
-                z.cond_facts(b, t.a, true, st0, 0);
+            if succ_true != ir::IR_NONE || t.kind == ir::TM_ASSERT && !z.no_eq {
+                let st0 = z.in_facts.len();
+                z.in_facts.extend_copy(&z.facts);
+                // a branch condition on its false edge, an assertion's on success
+                if succ_true != ir::IR_NONE {
+                    z.cond_facts(b, t.a, false, st0, 0);
+                } else {
+                    z.cond_facts(b, t.a, true, st0, 0);
+                }
+                if z.in_facts.len() == st0 + z.facts.len() {
+                    if has_slice {
+                        z.in_facts.truncate_copy(st0);
+                    } else {
+                        cur_start = st0 as u32;
+                        cur_len = z.facts.len() as u32;
+                        has_slice = true;
+                    }
+                    z.in_start.set(succ0 as usize, cur_start);
+                    z.in_len.set(succ0 as usize, cur_len);
+                } else {
+                    z.in_start.set(succ0 as usize, st0 as u32);
+                    z.in_len.set(succ0 as usize, (z.in_facts.len() - st0) as u32);
+                }
+            } else {
+                if !has_slice {
+                    cur_start = z.in_facts.len() as u32;
+                    z.in_facts.extend_copy(&z.facts);
+                    cur_len = z.facts.len() as u32;
+                    has_slice = true;
+                }
+                z.in_start.set(succ0 as usize, cur_start);
+                z.in_len.set(succ0 as usize, cur_len);
             }
-            z.in_start.set(succ0 as usize, st0 as u32);
-            z.in_len.set(succ0 as usize, (z.in_facts.len() - st0) as u32);
             z.in_set.set(succ0 as usize, true);
         }
         if succ_true != ir::IR_NONE && (ce == ir::IR_NONE || ce == succ_true) && z.flows(blk as u32, succ_true) {
@@ -4833,8 +4871,20 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: *const loader::Package, z: &mut B
             let st_i = succ_true as usize;
             // the branch condition itself, on its true edge
             z.cond_facts(b, t.a, true, st0, 0);
-            z.in_start.set(st_i, st0 as u32);
-            z.in_len.set(st_i, (z.in_facts.len() - st0) as u32);
+            if z.in_facts.len() == st0 + z.facts.len() {
+                if has_slice {
+                    z.in_facts.truncate_copy(st0);
+                } else {
+                    cur_start = st0 as u32;
+                    cur_len = z.facts.len() as u32;
+                    has_slice = true;
+                }
+                z.in_start.set(st_i, cur_start);
+                z.in_len.set(st_i, cur_len);
+            } else {
+                z.in_start.set(st_i, st0 as u32);
+                z.in_len.set(st_i, (z.in_facts.len() - st0) as u32);
+            }
             z.in_set.set(st_i, true);
         }
         // `a && b`: the join's true edge is reachable with a true condition from this block only
@@ -4856,8 +4906,20 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: *const loader::Package, z: &mut B
             let tr = z.fx.copy_root(tl);
             let ck = fx::VKey { is_const: false, c: 0, is_local: true, l: tr, v: z.fx.ver(tr), off: 0 };
             z.cond_key_facts(b, &ck, pol, st0, 0);
-            z.in_start.set(tj as usize, st0 as u32);
-            z.in_len.set(tj as usize, (z.in_facts.len() - st0) as u32);
+            if z.in_facts.len() == st0 + z.facts.len() {
+                if has_slice {
+                    z.in_facts.truncate_copy(st0);
+                } else {
+                    cur_start = st0 as u32;
+                    cur_len = z.facts.len() as u32;
+                    has_slice = true;
+                }
+                z.in_start.set(tj as usize, cur_start);
+                z.in_len.set(tj as usize, cur_len);
+            } else {
+                z.in_start.set(tj as usize, st0 as u32);
+                z.in_len.set(tj as usize, (z.in_facts.len() - st0) as u32);
+            }
             z.in_set.set(tj as usize, true);
         }
     }

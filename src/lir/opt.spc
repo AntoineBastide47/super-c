@@ -29,6 +29,7 @@ import lir::eval as le;
 import lir::verify as lv;
 import sc_runtime;
 import lir::inline as il;
+import lir::ocache as oc;
 import lir::promote as pr;
 import lir::loops as lu;
 import lir::slp as sl;
@@ -915,6 +916,67 @@ pub(package) struct Opt {
     sc_unext: Vector<u32>,
     sc_uk: Vector<u32>,
     sc_uj: Vector<u32>,
+    // Reused scratch for `Opt::dedup_tails`, `split_exits`, `param_slots`, `unused_call`, `clone_checks`.
+    dedup: DedupScratch,
+    // Reused scratch for `lu::pointer_ivs` and `lu::down_counts`.
+    ll: lu::LoopLatches,
+    ll_cnt: Vector<u32>,
+}
+
+struct DedupScratch {
+    rpos: Vector<u32>,
+    dead: Vector<bool>,
+    blks: Vector<u32>,
+    boff: Vector<u32>,
+    insts: Vector<u32>,
+    reg_b0: Vector<u32>,
+    reg_b1: Vector<u32>,
+    reg_o0: Vector<u32>,
+    reg_next: Vector<u32>,
+    hmap: Map<u64, u32>,
+    merges: Vector<(u32, u32)>,
+    hoisted_reg: Vector<bool>,
+    reg_edge: Vector<u32>,
+    const_map: Map<u32, u32>,
+    tramp_blk: Vector<u32>,
+    tramp_edge: Vector<u32>,
+    tramp_map: Map<u64, u32>,
+    tramp_next: Vector<u32>,
+    ps_fwd: Vector<Value>,
+    ps_pder: Vector<u32>,
+    ps_poff: Vector<i64>,
+    uc_used: Vector<bool>,
+    cc_done: Vector<bool>,
+}
+
+extend DedupScratch {
+    fn new() DedupScratch {
+        return DedupScratch {
+            rpos: Vector::<u32>::new(),
+            dead: Vector::<bool>::new(),
+            blks: Vector::<u32>::new(),
+            boff: Vector::<u32>::new(),
+            insts: Vector::<u32>::new(),
+            reg_b0: Vector::<u32>::new(),
+            reg_b1: Vector::<u32>::new(),
+            reg_o0: Vector::<u32>::new(),
+            reg_next: Vector::<u32>::new(),
+            hmap: Map::<u64, u32>::new(),
+            merges: Vector::<(u32, u32)>::new(),
+            hoisted_reg: Vector::<bool>::new(),
+            reg_edge: Vector::<u32>::new(),
+            const_map: Map::<u32, u32>::new(),
+            tramp_blk: Vector::<u32>::new(),
+            tramp_edge: Vector::<u32>::new(),
+            tramp_map: Map::<u64, u32>::new(),
+            tramp_next: Vector::<u32>::new(),
+            ps_fwd: Vector::<Value>::new(),
+            ps_pder: Vector::<u32>::new(),
+            ps_poff: Vector::<i64>::new(),
+            uc_used: Vector::<bool>::new(),
+            cc_done: Vector::<bool>::new(),
+        };
+    }
 }
 
 /// What `optimize` does: the inline budget, and the loop transforms' budgets.
@@ -1031,6 +1093,9 @@ extend Opt {
             rel: ScopedMap::default(),
             eqs: ScopedMap::default(),
             ub: ScopedMap::default(),
+            dedup: DedupScratch::new(),
+            ll: lu::LoopLatches::new(),
+            ll_cnt: Vector::<u32>::new(),
         };
     }
 
@@ -1538,7 +1603,7 @@ extend Opt {
         if self.lbs.len() == 0 {
             return false;
         }
-        if !lu::pointer_ivs(b, &self.inner, &self.lparent, &mut self.mark) {
+        if !lu::pointer_ivs(b, &self.inner, &self.lparent, &mut self.mark, &mut self.ll, &mut self.ll_cnt) {
             return false;
         }
         self.renumber(pk, b);
@@ -1570,8 +1635,11 @@ extend Opt {
         }
         self.tables(pk, b, K_GRAPH);
         let nb = b.blocks.len();
-        let mut done = Vector::<bool>::new();
-        done.resize_default(nb);
+        let mut done = replace(&mut self.dedup.cc_done, Vector::<bool>::new());
+        defer {
+            self.dedup.cc_done = done;
+        }
+        fill(&mut done, nb, false);
         let mut any = false;
         for k0 in 0..nb as u32 {
             if done[k0 as usize] {
@@ -1814,7 +1882,7 @@ extend Opt {
         if self.lbs.len() == 0 {
             return false;
         }
-        if !lu::wide_ivs(b, &self.inner, &self.lparent, &mut self.mark) {
+        if !lu::wide_ivs(b, &self.inner, &self.lparent, &mut self.mark, &mut self.ll) {
             return false;
         }
         self.renumber(pk, b);
@@ -1831,7 +1899,7 @@ extend Opt {
         if self.lbs.len() == 0 {
             return false;
         }
-        if !lu::down_counts(b, &self.inner, &self.lparent) {
+        if !lu::down_counts(b, &self.inner, &self.lparent, &mut self.ll, &mut self.ll_cnt) {
             return false;
         }
         self.renumber(pk, b);
@@ -2815,10 +2883,20 @@ extend Opt {
         let have_counts = b.counts.len() == nb;
         let mut any = false;
         // Deduplicate created exit trampolines that jump to the same target with the same dominating args.
-        let mut tramp_blk = Vector::<u32>::new();
-        let mut tramp_edge = Vector::<u32>::new();
-        let mut tramp_map = Map::<u64, u32>::new();
-        let mut tramp_next = Vector::<u32>::new();
+        let mut tramp_blk = replace(&mut self.dedup.tramp_blk, Vector::<u32>::new());
+        let mut tramp_edge = replace(&mut self.dedup.tramp_edge, Vector::<u32>::new());
+        let mut tramp_map = replace(&mut self.dedup.tramp_map, Map::<u64, u32>::new());
+        let mut tramp_next = replace(&mut self.dedup.tramp_next, Vector::<u32>::new());
+        defer {
+            self.dedup.tramp_blk = tramp_blk;
+            self.dedup.tramp_edge = tramp_edge;
+            self.dedup.tramp_map = tramp_map;
+            self.dedup.tramp_next = tramp_next;
+        }
+        tramp_blk.truncate(0);
+        tramp_edge.truncate(0);
+        tramp_map.clear_keeping(KEEP_SLOTS);
+        tramp_next.truncate(0);
         for k in 0..nb {
             let h = self.inner[k];
             let i = (b.blocks[k].start + b.blocks[k].len - 1) as usize;
@@ -3852,21 +3930,43 @@ extend Opt {
         }
         self.tables(pk, b, K_NEST);
         let nb = b.blocks.len();
-        let mut rpos = Vector::<u32>::new();
+        let mut rpos = replace(&mut self.dedup.rpos, Vector::<u32>::new());
+        let mut dead = replace(&mut self.dedup.dead, Vector::<bool>::new());
+        let mut blks = replace(&mut self.dedup.blks, Vector::<u32>::new());
+        let mut boff = replace(&mut self.dedup.boff, Vector::<u32>::new());
+        let mut insts = replace(&mut self.dedup.insts, Vector::<u32>::new());
+        let mut reg_b0 = replace(&mut self.dedup.reg_b0, Vector::<u32>::new());
+        let mut reg_b1 = replace(&mut self.dedup.reg_b1, Vector::<u32>::new());
+        let mut reg_o0 = replace(&mut self.dedup.reg_o0, Vector::<u32>::new());
+        let mut reg_next = replace(&mut self.dedup.reg_next, Vector::<u32>::new());
+        let mut hmap = replace(&mut self.dedup.hmap, Map::<u64, u32>::new());
+        let mut merges = replace(&mut self.dedup.merges, Vector::<(u32, u32)>::new());
+        defer {
+            self.dedup.rpos = rpos;
+            self.dedup.dead = dead;
+            self.dedup.blks = blks;
+            self.dedup.boff = boff;
+            self.dedup.insts = insts;
+            self.dedup.reg_b0 = reg_b0;
+            self.dedup.reg_b1 = reg_b1;
+            self.dedup.reg_o0 = reg_o0;
+            self.dedup.reg_next = reg_next;
+            self.dedup.hmap = hmap;
+            self.dedup.merges = merges;
+        }
         fill(&mut rpos, nb, NONE);
-        let mut dead = Vector::<bool>::new();
         fill(&mut dead, nb, false);
         // Arena of canonical regions: block list, per-block inst offsets, inst indices, and per-region ranges.
-        let mut blks = Vector::<u32>::new();
-        let mut boff = Vector::<u32>::new();
-        let mut insts = Vector::<u32>::new();
-        let mut reg_b0 = Vector::<u32>::new();
-        let mut reg_b1 = Vector::<u32>::new();
-        let mut reg_o0 = Vector::<u32>::new();
-        let mut reg_next = Vector::<u32>::new();
-        let mut hmap = Map::<u64, u32>::new();
+        blks.truncate(0);
+        boff.truncate(0);
+        insts.truncate(0);
+        reg_b0.truncate(0);
+        reg_b1.truncate(0);
+        reg_o0.truncate(0);
+        reg_next.truncate(0);
+        hmap.clear_keeping(KEEP_SLOTS);
         // Recorded merges: `(e2_src, canonical_reg_idx)`.
-        let mut merges = Vector::<(u32, u32)>::new();
+        merges.truncate(0);
         let n_ord = self.order.len();
         for q in 0..n_ord {
             let e = self.order[q];
@@ -3956,11 +4056,17 @@ extend Opt {
         }
         self.tables(pk, b, K_MEM);
         self.fresh(b);
-        let mut hoisted_reg = Vector::<bool>::new();
+        let mut hoisted_reg = replace(&mut self.dedup.hoisted_reg, Vector::<bool>::new());
+        let mut reg_edge = replace(&mut self.dedup.reg_edge, Vector::<u32>::new());
+        let mut const_map = replace(&mut self.dedup.const_map, Map::<u32, u32>::new());
+        defer {
+            self.dedup.hoisted_reg = hoisted_reg;
+            self.dedup.reg_edge = reg_edge;
+            self.dedup.const_map = const_map;
+        }
         fill(&mut hoisted_reg, reg_b0.len(), false);
-        let mut reg_edge = Vector::<u32>::new();
         fill(&mut reg_edge, reg_b0.len(), NONE);
-        let mut const_map = Map::<u32, u32>::new();
+        const_map.clear_keeping(KEEP_SLOTS);
         let noargs: []Value = [];
         let have_counts = b.counts.len() == b.blocks.len();
         for m in 0..merges.len() {
@@ -7471,8 +7577,11 @@ extend Opt {
             return false;
         }
         let ni = b.insts.len();
-        let mut used = Vector::<bool>::new();
-        used.resize_default(ni);
+        let mut used = replace(&mut self.dedup.uc_used, Vector::<bool>::new());
+        defer {
+            self.dedup.uc_used = used;
+        }
+        fill(&mut used, ni, false);
         for i in 0..ni {
             let t = b.insts[i];
             self.uses.truncate(0);
@@ -7547,7 +7656,10 @@ extend Opt {
         }
         // The jump that ends the entry when it enters a block no other edge enters: its parameters that
         // receive entry parameters (`fwd`: per entry parameter, that block parameter or VNONE).
-        let mut fwd = Vector::<Value>::new();
+        let mut fwd = replace(&mut self.dedup.ps_fwd, Vector::<Value>::new());
+        defer {
+            self.dedup.ps_fwd = fwd;
+        }
         fill(&mut fwd, np as usize, VNONE);
         let tm = b.insts[(e.start + e.len - 1) as usize];
         let mut fj = NONE;
@@ -7582,8 +7694,12 @@ extend Opt {
         // promotes conditional/diamond writes as well as looped writes into SSA registers).
         self.tables(pk, b, K_NEST);
         let ni = b.insts.len();
-        let mut pder = Vector::<u32>::new();
-        let mut poff = Vector::<i64>::new();
+        let mut pder = replace(&mut self.dedup.ps_pder, Vector::<u32>::new());
+        let mut poff = replace(&mut self.dedup.ps_poff, Vector::<i64>::new());
+        defer {
+            self.dedup.ps_pder = pder;
+            self.dedup.ps_poff = poff;
+        }
         fill(&mut pder, ni, NONE);
         fill(&mut poff, ni, 0i64);
         let mut looped: u64 = 0;
@@ -8276,17 +8392,17 @@ extend Opt {
             self.repl[(r >> 32) as usize] = r as u32;
         }
         self.trepl.truncate(0);
-        self.pure.clear_keeping(KEEP_SLOTS);
-        self.mem.clear_keeping(KEEP_SLOTS);
-        self.cond.clear_keeping(KEEP_SLOTS);
-        self.rel.clear_keeping(KEEP_SLOTS);
-        self.ub.clear_keeping(KEEP_SLOTS);
+        self.pure.clear_keeping(16384);
+        self.mem.clear_keeping(16384);
+        self.cond.clear_keeping(16384);
+        self.rel.clear_keeping(16384);
+        self.ub.clear_keeping(16384);
         self.nsigned = 0;
         self.ub_tags = 0;
         self.ub_bloom = 0;
         self.lb_bloom = 0;
         self.sr_bloom = 0;
-        self.eqs.clear_keeping(KEEP_SLOTS);
+        self.eqs.clear_keeping(16384);
         self.log.truncate(0);
         self.seed_entry_facts(pk, b);
         self.entry_loads.truncate(0);
@@ -27825,9 +27941,42 @@ pub(package) const fn recycle(sc: &mut Box<Scratch>, done: Body) {
     }
 }
 
+pub(package) struct RecScratch {
+    pub(package) syms: Vector<u32>,
+    pub(package) seen: Set<u32>,
+    pub(package) took: Set<u32>,
+    pub(package) calls: Vector<u32>,
+    pub(package) cseen: Set<u32>,
+    pub(package) reads: Vector<u32>,
+    pub(package) rseen: Set<u32>,
+    pub(package) hash_refs: Vector<u32>,
+    pub(package) sig_buf: Body,
+    pub(package) sig_map: Vector<u64>,
+    pub(package) put: oc::PutScratch,
+}
+
+extend RecScratch {
+    pub(package) fn new() RecScratch {
+        return RecScratch {
+            syms: Vector::<u32>::new(),
+            seen: Set::<u32>::new(),
+            took: Set::<u32>::new(),
+            calls: Vector::<u32>::new(),
+            cseen: Set::<u32>::new(),
+            reads: Vector::<u32>::new(),
+            rseen: Set::<u32>::new(),
+            hash_refs: Vector::<u32>::new(),
+            sig_buf: Body::empty(),
+            sig_map: Vector::<u64>::new(),
+            put: oc::PutScratch::new(),
+        };
+    }
+}
+
 pub(package) struct Scratch {
     pub(package) il: il::Inliner,
     pub(package) o: Opt,
+    pub(package) rec: RecScratch,
 }
 
 // Whether `b` holds a vector value or stores one.
@@ -28521,6 +28670,14 @@ fn call_chunk(ctx: *mut void, ci: usize) {
     let bodies = unsafe &*x.bodies;
     let ch = unsafe &mut *(x.chunks + ci);
     let cs = &mut ch.c;
+    let nb = ch.hi - ch.lo;
+    cs.at.reserve(nb + 1);
+    ch.aat.reserve(nb + 1);
+    cs.callee.reserve(nb * 4);
+    cs.live.reserve(nb * 4);
+    cs.arg_at.reserve(nb * 4);
+    cs.arg.reserve(nb * 4);
+    cs.bits.reserve(nb * 4);
     let mut ends = Vector::<bool>::new();
     for k in ch.lo..ch.hi {
         cs.at.push(cs.callee.len() as u32);
@@ -29073,6 +29230,12 @@ fn fx_chunk(ctx: *mut void, c: usize) {
     let p = unsafe &*x.p;
     let bodies = unsafe &*x.bodies;
     let ch = unsafe &mut *(x.chunks + c);
+    let nb = ch.hi - ch.lo;
+    ch.sp_at.reserve(nb + 1);
+    ch.fx.reserve(nb);
+    ch.w.reserve(nb);
+    ch.at.reserve(nb + 1);
+    ch.esc.reserve(nb);
     let mut fs = FxScratch::new();
     for k in ch.lo..ch.hi {
         ch.sp_at.push(ch.sp.len() as u32);
@@ -35972,6 +36135,7 @@ pub(package) fn outline_cold(pk: &mut Package) {
     }
     let mut o = Opt::new();
     let mut rg = ColdRegion::new();
+    let mut added = Vector::<Body>::new();
     for j in 0..nb {
         let s = fn_of[j];
         if s == NONE || pk.syms[s as usize].cold || pk.bodies[j].naked || pk.bodies[j].ct {
@@ -35979,26 +36143,37 @@ pub(package) fn outline_cold(pk: &mut Package) {
         }
         // Each step moves one region or ends: at most OUTLINE_MAX.
         for k in 0..OUTLINE_MAX {
-            let name = format("{}.cold{}", pk.spell(pk.syms[s as usize].name), k);
             let mut b = replace(pk.bodies.index_mut(j), Body::empty());
-            let moved = o.cold_region(&b, &mut rg) && pk.find_symbol(&name) == NONE;
-            if moved {
-                let cs = pk.add_symbol(&name, SK_FUNC, SL_LOCAL);
-                let c = o.cold_body(pk, &b, &rg);
-                o.cold_call(pk, &mut b, &rg, cs);
-                let _ = pk.define(cs, &c);
-                let y = pk.syms[s as usize];
-                let z = pk.syms.index_mut(cs as usize);
-                z.unit = y.unit;
-                z.own = y.own;
-                z.cold = true;
-                z.noinline = true;
-                z.internal = true;
+            let mut moved = false;
+            if o.cold_region(&b, &mut rg) {
+                let name = format("{}.cold{}", pk.spell(pk.syms[s as usize].name), k);
+                if pk.find_symbol(&name) == NONE {
+                    moved = true;
+                    let cs = pk.add_symbol(&name, SK_FUNC, SL_LOCAL);
+                    let mut c = o.cold_body(pk, &b, &rg);
+                    o.cold_call(pk, &mut b, &rg, cs);
+                    pk.syms.index_mut(cs as usize).def = (nb + added.len()) as u32;
+                    added.push(c.take_compact());
+                    let y = pk.syms[s as usize];
+                    let z = pk.syms.index_mut(cs as usize);
+                    z.unit = y.unit;
+                    z.own = y.own;
+                    z.cold = true;
+                    z.noinline = true;
+                    z.internal = true;
+                }
             }
             pk.bodies.set(j, b);
             if !moved {
                 break;
             }
+        }
+    }
+    if added.len() != 0 {
+        pk.bodies.reserve_exact(added.len());
+        added.reverse();
+        while let Some(cb) = added.pop() {
+            pk.bodies.push(cb);
         }
     }
 }

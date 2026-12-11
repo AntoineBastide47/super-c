@@ -3320,13 +3320,10 @@ extend<T: Copy> SplitVec<T> {
     }
 
     /// Pin the base allocation at its CURRENT capacity and route later growth to stable chunks.
-    pub(package) fn freeze(self: &mut Self) {
+    pub(package) const fn freeze(self: &mut Self) {
         // Re-pinning a frozen array would move the split under the entries already spilled past it.
         if self.split != SV_UNFROZEN {
             panic("SplitVec::freeze: the array is frozen already");
-        }
-        if self.base.capacity() == self.base.len() {
-            self.base.reserve(self.base.len() / 8 + 64); // headroom so small growth stays flat
         }
         self.split = self.base.capacity();
         self.blen = self.base.len();
@@ -3339,6 +3336,9 @@ extend<T: Copy> SplitVec<T> {
             return;
         }
         // the frozen push path filled base exactly to the pin before spilling
+        if self.ovf.len() != 0 {
+            self.base.reserve_exact(self.ovf.len());
+        }
         for i in 0..self.ovf.len() {
             self.base.push(*self.ovf.at(i));
         }
@@ -4068,6 +4068,9 @@ pub(package) struct Ast {
     /// The distinct type arguments of the body-arena `mono` entries `release_body_facts` freed:
     /// what the emission liveness reads of them.
     pub(package) mono_live: Vector<TypeId>,
+    /// Saved `(start << 32 | end)` spans of released body-arena nodes needed after `release_bodies()`
+    /// (`function.body` for `tuc::shapes`, `contracts` expr/owner spans, closure owner spans).
+    pub(package) body_spans: Map<u32, u64>,
     /// What the emitter reads of a closure after its body syntax is released: recorded by the
     /// checker (`record_closure`), the mutable-capture mask finalized by the borrow checker.
     pub(package) closure_facts: Vector<ClosureFact>,
@@ -4202,6 +4205,7 @@ extend Ast as Free {
         self.bc_cuts.free();
         self.bc_dead.free();
         self.bc_names.free();
+        self.body_spans.free();
         self.csteps.free();
     }
 }
@@ -4267,11 +4271,10 @@ extend Ast {
             types: SplitVec::<u32>::new(),
             pool: TypePool::new(),
         };
-        // nodes/tokens sits at ~0.78 across real corpora; keeping node reserves at the measured
-        // ceiling prevents large modules (typechecker, prove) from doubling past it, while tighter
-        // children reserves save unused list capacity.
-        a.nodes.reserve(token_count / 8);
-        a.b.nodes.reserve(token_count - token_count * 7 / 32);
+        // Keep node reserves near the upper end of real corpora so large modules (prove, opt,
+        // typechecker) avoid multi-megabyte doubling reallocations in `Ast::add`.
+        a.nodes.reserve(token_count * 3 / 16);
+        a.b.nodes.reserve(token_count * 3 / 4);
         a.children.reserve(token_count / 12);
         a.b.children.reserve(token_count / 6);
         a.nodes.push(Node { kind: NODE_NONE_KIND });
@@ -4379,7 +4382,7 @@ extend Ast {
     }
 
     /// Pin both arenas' allocations before a parallel stage appends (see SplitVec::freeze).
-    pub(package) fn freeze_nodes(self: &mut Self) {
+    pub(package) const fn freeze_nodes(self: &mut Self) {
         self.nodes.freeze();
         self.ext.freeze();
         self.children.freeze();
@@ -4395,7 +4398,7 @@ extend Ast {
         self.b.ext.thaw();
         self.b.children.thaw();
     }
-    pub(package) fn freeze_resolutions(self: &mut Self) {
+    pub(package) const fn freeze_resolutions(self: &mut Self) {
         self.resolutions.freeze();
         self.b.resolutions.freeze();
         self.types.freeze();
@@ -4411,7 +4414,48 @@ extend Ast {
     /// Free the body arena: the checked release point of body syntax. Every later read of a
     /// NODE_BODY id aborts on bounds. The seeds aimed at body nodes go with it: a parse-back
     /// (`lsp::analysis`) lowers and checks those bodies again, which seeds them again.
+    /// Return the source span of `id`, falling back to `body_spans` after `release_bodies()`.
+    pub(package) fn span_of_node(self: &Self, id: NodeId) tok::Span {
+        if self.valid(id) {
+            return self.at_const(id).span;
+        }
+        if let Some(sp) = self.body_spans.get(&id) {
+            return tok::Span::new((*sp >> 32) as u32, (*sp & 0xFFFFFFFFu64) as u32);
+        }
+        return tok::Span::new(0, 0);
+    }
+
     pub(package) fn release_bodies(self: &mut Self) {
+        if !self.b.released && self.b.nodes.len() != 0 {
+            let nb = pick(self.decl_end != 0, self.decl_end as usize, self.nodes.len());
+            for id in 0..nb {
+                if self.at_const(id as NodeId).kind == NodeKind::NODE_FUNCTION {
+                    let b = self.ext(id as NodeId).function.body;
+                    if b != NODE_NONE && Ast::in_body(b) && self.valid(b) {
+                        let bs = self.at_const(b).span;
+                        self.body_spans.insert(b, bs.start as u64 << 32 | bs.end as u64);
+                    }
+                }
+            }
+            for i in 0..self.contracts.len() {
+                let c = *self.contracts.at(i);
+                if c.expr != NODE_NONE && Ast::in_body(c.expr) && self.valid(c.expr) {
+                    let sp = self.at_const(c.expr).span;
+                    self.body_spans.insert(c.expr, sp.start as u64 << 32 | sp.end as u64);
+                }
+                if c.owner != NODE_NONE && Ast::in_body(c.owner) && self.valid(c.owner) {
+                    let sp = self.at_const(c.owner).span;
+                    self.body_spans.insert(c.owner, sp.start as u64 << 32 | sp.end as u64);
+                }
+            }
+            for i in 0..self.closure_facts.len() {
+                let cid = self.closure_facts.at(i).node;
+                if cid != NODE_NONE && Ast::in_body(cid) && self.valid(cid) {
+                    let sp = self.at_const(cid).span;
+                    self.body_spans.insert(cid, sp.start as u64 << 32 | sp.end as u64);
+                }
+            }
+        }
         self.b.free();
         self.b = BodyArena::new();
         self.b.released = true;
@@ -4539,14 +4583,37 @@ extend Ast {
         self.mono = kept;
     }
 
-    /// Free `method_refs` (read by the unused-item lint) and `seeds` (read by a re-resolve, which
-    /// a batch build never runs after its type check) once the batch driver's checks are done.
+    /// Free `method_refs` (read by the unused-item lint), `seeds` (read by a re-resolve, which a
+    /// batch build never runs after its type check), and all typecheck/borrowck/lint-only transient
+    /// tables once the batch driver's checks are done, then trim SplitVec arena slack.
     pub(package) fn release_checked_tables(self: &mut Self) {
         assert(!self.method_refs_rel.on && !self.seeds_rel.on, "the checked tables release once");
         self.method_refs_rel = Released { on: true, pre: self.method_refs.len() as u32, post: 0 };
         self.method_refs = Vector::<MethodRef>::new();
         self.seeds_rel = Released { on: true, pre: self.seeds.len() as u32, post: 0 };
         self.seeds = Vector::<Seed>::new();
+        self.scratch = Vector::<u32>::new();
+        self.tlog = Vector::<u64>::new();
+        self.simp_cands = Vector::<SimpCand>::new();
+        self.simp_errs = Vector::<u32>::new();
+        self.last_use = Vector::<NodeId>::new();
+        self.checked_index = Set::<u32>::new();
+        self.bare_taken = Set::<u32>::new();
+        self.feature_calls = Vector::<FeatureCall>::new();
+        self.feature_rows = Vector::<FeatureRow>::new();
+        self.unsafe_lints = Vector::<UnsafeLint>::new();
+        self.proj_obs = Vector::<ProjOb>::new();
+        self.ob_seen = Map::<u32, u32>::new();
+        self.frame_uses = Vector::<FrameUse>::new();
+        self.frame_at = Map::<u32, u32>::new();
+        self.dmd_uses = Vector::<ProjOb>::new();
+        self.ob_guards = Vector::<GuardEnt>::new();
+        self.call_lts = Vector::<u64>::new();
+        self.call_lt_at = Map::<u64, u32>::new();
+        self.bc_sites = Vector::<NodeId>::new();
+        self.bc_errs = Vector::<BcErr>::new();
+        self.bc_cuts = Vector::<BcCut>::new();
+        self.bc_names = Vector::<u64>::new();
     }
 
     /// The call target the type checker recorded at call node `n` ((fmod << 40 | fdecl << 8 | skip)).
@@ -6740,9 +6807,13 @@ const fn slot_of(v: &Vector<u32>, vb: &Vector<u32>, node: NodeId) u32 {
 
 fn ensure_u32_len(v: &mut Vector<u32>, nodes_len: usize, need: usize) {
     let want = need.max(nodes_len);
-    if v.len() < want {
-        v.resize_default(want);
+    if v.len() >= want {
+        return;
     }
+    if v.len() == 0 {
+        v.reserve_exact(want + 64);
+    }
+    v.resize_default(want);
 }
 
 fn remap_types_vec(sv: &mut SplitVec<TypeId>, map: &Vector<TypeId>) {

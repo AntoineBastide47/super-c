@@ -2486,6 +2486,7 @@ extend PUnits {
 struct PDone {
     pub(package) m: psy::Mutex<Vector<u32>>,
     pub(package) cv: psy::Condvar,
+    pub(package) toks: psy::Mutex<Vector<Vector<tok::Token>>>,
 }
 
 // One module on the serial loader's depth-first stack: its unloaded imports and the next to load.
@@ -2559,7 +2560,19 @@ fn par_parse_one(t: PParse) {
             return;
         },
     }
-    let mut parsed = parse_source_q(&mut u.source, &u.file, t.tags, Vector::<tok::Token>::new(), true);
+    let d = unsafe &*t.done;
+    let mut recycled = {
+        let mut g = d.toks.lock();
+        g.get_mut().pop().unwrap_or(Vector::<tok::Token>::new())
+    };
+    recycled.clear();
+    let mut parsed = parse_source_q(&mut u.source, &u.file, t.tags, recycled, true);
+    let mut ret_toks = replace(&mut parsed.tokens, Vector::<tok::Token>::new());
+    ret_toks.clear();
+    {
+        let mut g = d.toks.lock();
+        g.get_mut().push(ret_toks);
+    }
     if !parsed.ok {
         u.ok = false;
         return;
@@ -4533,15 +4546,15 @@ extend Package {
         let nn9 = a.nnodes();
         s.nb = nb9 as u32;
         s.nn = nn9 as u32;
-        let mut dm_span = Vector::<u64>::new();
-        let mut dm_node = Vector::<u32>::new();
+        let mut dm_span = Vector::<u64>::with_capacity(nn9 / 64 + 8);
+        let mut dm_node = Vector::<u32>::with_capacity(nn9 / 64 + 8);
         let mut callee = Vector::<u64>::new(); // bit set over dense nodes: nodes in callee position
         callee.resize_default(nn9 / 64 + 1);
         // The nodes the records come from: calls, `for` loops, `?` conversions, and the nodes of
         // function type that can name a function as a value (outside std::parallel).
-        let mut sites = Vector::<u32>::new();
+        let mut sites = Vector::<u32>::with_capacity(nn9 / 12 + 8);
         // Per site: 1 when it may name a function as a value, 2 for an operator `agg_op_name` names.
-        let mut site_named = Vector::<u8>::new();
+        let mut site_named = Vector::<u8>::with_capacity(nn9 / 12 + 8);
         for k in 0..nn9 {
             let ni = Ast::nth_id_n(nb9, k);
             let n = a.at_const(ni);
@@ -4618,6 +4631,15 @@ extend Package {
             open = x as u32;
         }
         s.s_prop.push(0);
+        let nsi = sites.len();
+        s.r_decl.reserve(nsi);
+        s.r_tgt.reserve(nsi);
+        s.r_site.reserve(nsi);
+        s.r_chk.reserve(nsi);
+        if cancel {
+            s.c_span.reserve(nsi);
+            s.c_tgt.reserve(nsi);
+        }
         let mut hint = CO_NONE; // the previous site's declaration
         for si in 0..sites.len() {
             let ni = sites[si];
@@ -4989,13 +5011,27 @@ extend Package {
         }
         // One slot per node of every scanned module.
         let mut total: usize = 0;
+        let mut total_decls: usize = 0;
+        let mut total_recs: usize = 0;
+        g.ix_start.reserve(nm + 1);
+        g.nb.reserve(nm);
         for m in 0..nm {
             g.ix_start.push(total);
             g.nb.push(scans.at(m).nb as usize);
             total += scans.at(m).nn as usize;
+            total_decls += scans.at(m).d_span.len();
+            total_recs += scans.at(m).r_decl.len();
         }
         g.ix_start.push(total);
         g.ix.resize_default(total);
+        g.start.reserve(nm + 1);
+        g.span.reserve(total_decls);
+        g.parent.reserve(total_decls);
+        g.lim.reserve(total_decls);
+        g.dmod.reserve(total_decls);
+        g.node.reserve(total_decls);
+        g.closure.reserve(total_decls);
+        g.need.reserve(total_decls);
         for m in 0..nm {
             let sc = scans.at(m);
             let base = g.span.len() as u32;
@@ -5047,14 +5083,34 @@ extend Package {
         // `ifm` sorted: the methods of one name are one run, in `ifm` order (the index ascends).
         let mut ifs = ifm.clone();
         ifs.sort();
+        // Pre-count dispatch (CHA) edges so record tables allocate once without geometric doubling.
+        let mut cha_n: usize = 0;
+        for i in 0..ifm.len() {
+            let h = ifm[i] >> 32;
+            let mut l: usize = 0;
+            let mut hi = imp.len();
+            while l < hi {
+                let mid = (l + hi) / 2;
+                if imp[mid] >> 32 < h {
+                    l = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            while l < imp.len() && imp[l] >> 32 == h {
+                cha_n += 1;
+                l += 1;
+            }
+        }
         // Records, attached to their innermost decl: the target decl (or CO_ESC), the call site whose
         // arguments a need of the target checks (module << 32 | its index in that module's scan;
         // CO_NO_SITE: none), and whether the entry is checked (a call site, or a conformance reached
         // through its interface method's call sites).
-        let mut r_decl = Vector::<u32>::new();
-        let mut r_tgt = Vector::<u32>::new();
-        let mut r_site = Vector::<u64>::new();
-        let mut r_chk = Vector::<u8>::new();
+        let rec_cap = total_recs + cha_n;
+        let mut r_decl = Vector::<u32>::with_capacity(rec_cap);
+        let mut r_tgt = Vector::<u32>::with_capacity(rec_cap);
+        let mut r_site = Vector::<u64>::with_capacity(rec_cap);
+        let mut r_chk = Vector::<u8>::with_capacity(rec_cap);
         let mut seeds = Vector::<u32>::new();
         let mut seed_esc = false;
         for m in 0..nm {
@@ -5192,7 +5248,7 @@ extend Package {
         }
         let mut t_ix = Vector::<u32>::new();
         t_ix.resize_default(t_start[nd] as usize);
-        let mut cur = Vector::<u32>::new();
+        let mut cur = Vector::<u32>::with_capacity(nd);
         for d in 0..nd {
             cur.push(t_start[d]);
         }
@@ -5319,7 +5375,9 @@ extend Package {
         for d in 0..nd {
             r_start.set(d + 1, r_start[d + 1] + r_start[d]);
         }
-        let mut r_ix = Vector::<u32>::new();
+        // Reuse `t_ix` buffer for `r_ix` (`t_ix` is unused past the need/ureach worklists).
+        let mut r_ix = t_ix;
+        r_ix.truncate(0);
         r_ix.resize_default(nr);
         cur.truncate(0);
         for d in 0..nd {
@@ -5412,9 +5470,13 @@ extend Package {
         }
         // The call records of every module, then the dispatch ones: a conformance method that reaches
         // acceptance marks each interface method of its name, as a call from that method's own span.
-        let mut rec_m = Vector::<u32>::new();
-        let mut rec_span = Vector::<u64>::new();
-        let mut rec_t = Vector::<u64>::new();
+        let mut c_cap: usize = cha_n;
+        for m in 0..nm {
+            c_cap += scans.at(m).c_span.len();
+        }
+        let mut rec_m = Vector::<u32>::with_capacity(c_cap);
+        let mut rec_span = Vector::<u64>::with_capacity(c_cap);
+        let mut rec_t = Vector::<u64>::with_capacity(c_cap);
         for m in 0..nm {
             let sc = scans.at(m);
             self.cancel_used = self.cancel_used || sc.c_used;
@@ -5854,13 +5916,73 @@ extend Package {
         }
     }
 
+    /// Whether early body release (during/after `borrowck` and before `checks`) is safe package-wide:
+    /// skip only if a non-`std` module holds generic `static_assert` functions (`Ast.assert_fns`),
+    /// whose `graph_inst_asserts` evaluation may lower arbitrary cross-module callees from syntax.
+    /// `std/` generic `static_assert`s (`std/simd*`) check only `sizeof`/`alignof`/`type_info`, so
+    /// keeping those `std/` modules themselves suffices.
+    pub(package) const fn can_release_bodies_early(self: &Self) bool {
+        for i in 0..self.modules.len() {
+            if self.modules[i].has_ast && !self.bc_lazy(i) && !self.in_std(i) && self.modules[i].ast.get_ref().assert_fns.len() != 0 {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Whether module `i`'s body arena has no reader left after its `borrowck` job completes:
+    /// skips lazy modules, modules with `assert_fns`, and modules with bodyless contract shells
+    /// (`Prover::lower_shells`).
+    pub(package) fn module_can_release_early(self: &Self, i: usize) bool {
+        if !self.modules[i].has_ast || self.bc_lazy(i) {
+            return false;
+        }
+        let a = self.modules[i].ast.get_ref();
+        if a.b.released || a.assert_fns.len() != 0 {
+            return false;
+        }
+        for j in 0..a.contracts.len() {
+            let o = a.contracts.at(j).owner;
+            if (o & NODE_BODY) == 0 && a.at_const(o).kind == NodeKind::NODE_FUNCTION && a.ext(o).function.body == NODE_NONE {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Free releasable module body arenas and body facts before `checks` (`prove_cached`), skipping
+    /// modules whose body syntax still has a reader before `cemit_package`'s full `release_bodies()`.
+    pub(package) fn release_bodies_early(self: &mut Self) {
+        if !self.can_release_bodies_early() {
+            return;
+        }
+        for i in 0..self.modules.len() {
+            if !self.modules[i].has_ast || self.bc_lazy(i) {
+                continue;
+            }
+            if self.modules[i].ast.get_ref().b.released {
+                if !self.modules[i].ast.get_ref().call_info_rel.on {
+                    self.modules[i].ast.get_mut().release_body_facts();
+                }
+                continue;
+            }
+            if !self.module_can_release_early(i) {
+                continue;
+            }
+            self.modules[i].ast.get_mut().release_bodies();
+            if !self.modules[i].ast.get_ref().call_info_rel.on {
+                self.modules[i].ast.get_mut().release_body_facts();
+            }
+        }
+    }
+
     /// Free every module's body arena: the checked release point of releasable body syntax, once
     /// the last consumer of it (the instance graph's static_assert check) has run. Every retained record a later stage
     /// reads (kept Core IR, closure and asm facts) was copied out before. A lazy module (`bc_lazy`) keeps
     /// its arena: emission lowers the bodies of it no earlier stage lowered.
     pub(package) fn release_bodies(self: &mut Self) {
         for i in 0..self.modules.len() {
-            if self.modules[i].has_ast && !self.bc_lazy(i) {
+            if self.modules[i].has_ast && !self.bc_lazy(i) && !self.modules[i].ast.get_ref().b.released {
                 self.modules[i].ast.get_mut().release_bodies();
                 if !self.modules[i].ast.get_ref().call_info_rel.on {
                     self.modules[i].ast.get_mut().release_body_facts();
@@ -6413,7 +6535,11 @@ extend Package {
     // replay's serial loads use the dir cache again: it is out of `self` until then.
     fn par_discover(self: &mut Self, us: &mut PUnits, bootstrap_tags: bool, target: i32) {
         let mut dc = replace(&mut self.dir_cache, DirCache {});
-        let done = PDone { m: psy::Mutex::<Vector<u32>>::new(Vector::<u32>::new()), cv: psy::Condvar::new() };
+        let done = PDone {
+            m: psy::Mutex::<Vector<u32>>::new(Vector::<u32>::new()),
+            cv: psy::Condvar::new(),
+            toks: psy::Mutex::<Vector<Vector<tok::Token>>>::new(Vector::<Vector<tok::Token>>::new()),
+        };
         let wg = psy::WaitGroup::new();
         let mut started: usize = 0; // the units before it are parsing or parsed
         let mut busy: usize = 0; // the tasks not reported yet

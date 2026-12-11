@@ -40,11 +40,15 @@ Rules for scans and per-node tables:
 
 ## Batch Release Contract
 
-A batch build frees all body arenas once via `Package::release_bodies` in `cemit_package`,
-after `InstGraph::collect` and `graph_inst_asserts`, together with body-arena `call_info` and
-`mono` entries (`Ast::release_body_facts`; distinct body type arguments survive in
-`Ast.mono_live` for emission liveness). See [core-ir-publication.md](core-ir-publication.md)
-for the persistent records replacing post-release reads.
+A batch build releases releasable body arenas in three steps: non-`std` modules stream-release
+`Ast.b` as each `borrowck_all` job finishes (when `stream_release` is active),
+`Package::release_bodies_early` frees remaining non-lazy body arenas after
+`flush_asserts`/`flush_consts` and before `checks`, and `Package::release_bodies` in
+`cemit_package` frees any remaining releasable arenas after `InstGraph::collect` and
+`graph_inst_asserts`, together with body-arena `call_info` and `mono` entries
+(`Ast::release_body_facts`; distinct body type arguments survive in `Ast.mono_live` for emission
+liveness). See [core-ir-publication.md](core-ir-publication.md) for the persistent records
+replacing post-release reads.
 
 `SC_FACTS_CHECK` snapshots module and body arena counts separately and enforces the release
 contract ([ir-layers.md](ir-layers.md), The Freeze Contract). `super-c lint` never reaches

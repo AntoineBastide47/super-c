@@ -9,8 +9,6 @@ import prove::sat as *;
 import prove::kernel as *;
 import prove::solver as sv0;
 
-const B: usize = NUM_NARROW;
-
 // Variable `v`'s literal, negated when `neg`.
 const fn lit(v: u32, neg: bool) u32 {
     return v << 1 | neg as u32;
@@ -136,8 +134,8 @@ fn sat_answers_with_checked_proofs() {
 
 // Whether the literals `lits` have a model in their bits (0), none by a proof the kernel accepts (1),
 // or neither (2).
-fn bits_answer(tm: &Terms<B>, lits: &Vector<u64>) u32 {
-    let mut kn = Kernel::<B>::new();
+fn bits_answer(tm: &Terms, lits: &Vector<u64>) u32 {
+    let mut kn = Kernel::new();
     let mut s = Sat::new();
     if !kn.blast(tm, lits) {
         return 2;
@@ -153,9 +151,9 @@ fn bits_answer(tm: &Terms<B>, lits: &Vector<u64>) u32 {
 }
 
 // `t == v` has a model and `t != v` none: the bits give `t` the value `v` (of `t`'s type).
-fn value_is(tm: &mut Terms<B>, t: u32, v: i64) bool {
+fn value_is(tm: &mut Terms, t: u32, v: i64) bool {
     let x = tm.at(t);
-    let c = tm.int(wide::<B>(v), x.w, x.sg);
+    let c = tm.int(wide(v), x.w, x.sg);
     let e = tm.cmp(T_EQ, t, c);
     let mut yes = Vector::<u64>::new();
     yes.push(tlit(e, SEL_ATOM, true));
@@ -165,9 +163,9 @@ fn value_is(tm: &mut Terms<B>, t: u32, v: i64) bool {
 }
 
 // `t == 0` and `t != 0` both have models: the bits leave `t` free.
-fn free(tm: &mut Terms<B>, t: u32) bool {
+fn free(tm: &mut Terms, t: u32) bool {
     let x = tm.at(t);
-    let z = tm.int(Num::<B>::zero(), x.w, x.sg);
+    let z = tm.int(Num::zero(), x.w, x.sg);
     let e = tm.cmp(T_EQ, t, z);
     let mut yes = Vector::<u64>::new();
     yes.push(tlit(e, SEL_ATOM, true));
@@ -178,9 +176,9 @@ fn free(tm: &mut Terms<B>, t: u32) bool {
 
 // Whether `a op b` of type (`w`, `sg`) has the value `v` in its bits (`free`: no value).
 fn binary_is(op: u8, a: i64, b: i64, w: u16, sg: bool, v: i64) bool {
-    let mut tm = Terms::<B>::new();
-    let x = tm.int(wide::<B>(a), w, sg);
-    let y = tm.int(wide::<B>(b), w, sg);
+    let mut tm = Terms::new();
+    let x = tm.int(wide(a), w, sg);
+    let y = tm.int(wide(b), w, sg);
     let t = if op == T_ORD {
         tm.ord(x, y, w, sg)
     } else {
@@ -190,17 +188,17 @@ fn binary_is(op: u8, a: i64, b: i64, w: u16, sg: bool, v: i64) bool {
 }
 
 fn binary_free(op: u8, a: i64, b: i64, w: u16, sg: bool) bool {
-    let mut tm = Terms::<B>::new();
-    let x = tm.int(wide::<B>(a), w, sg);
-    let y = tm.int(wide::<B>(b), w, sg);
+    let mut tm = Terms::new();
+    let x = tm.int(wide(a), w, sg);
+    let y = tm.int(wide(b), w, sg);
     let t = tm.arith(op, x, y, w, sg);
     return free(&mut tm, t);
 }
 
 // Whether `op a` of type (`w`, `sg`), `a` of type (`aw`, `asg`), has the value `v`.
 fn unary_is(op: u8, a: i64, aw: u16, asg: bool, w: u16, sg: bool, v: i64) bool {
-    let mut tm = Terms::<B>::new();
-    let x = tm.int(wide::<B>(a), aw, asg);
+    let mut tm = Terms::new();
+    let x = tm.int(wide(a), aw, asg);
     let t = tm.unary(op, x, w, sg);
     return value_is(&mut tm, t, v);
 }
@@ -223,11 +221,11 @@ fn bits_of_operations() {
     assert(binary_free(T_DIV, 5, 0, 32, false), "a division by zero is not defined");
     assert(binary_free(T_DIV, -2147483648, -1, 32, true), "a quotient outside its type is not defined");
     // A product of unknowns is exact: `x * y` of two `u32` passes 2^32.
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(32, false);
     let y = tm.var(32, false);
     let p = tm.arith(T_MUL, x, y, 32, false);
-    let big = tm.int(wide::<B>(4294967296), 32, false);
+    let big = tm.int(wide(4294967296), 32, false);
     let lt = tm.cmp(T_LT, big, p);
     let mut ls = Vector::<u64>::new();
     ls.push(tlit(lt, SEL_ATOM, true));
@@ -236,14 +234,14 @@ fn bits_of_operations() {
 
 @test
 fn bit_lemmas_and_the_case_split() {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(32, false);
     let y = tm.var(32, false);
     let xy = tm.arith(T_BXOR, x, y, 32, false);
     let back = tm.arith(T_BXOR, xy, y, 32, false);
     let goal = tm.cmp(T_EQ, back, x);
     let none = Vector::<u32>::new();
-    let mut kn = Kernel::<B>::new();
+    let mut kn = Kernel::new();
     let mut s = Sat::new();
     kn.begin();
     assert(kn.seal(&tm, &none, goal), "the skeleton of `not (x ^ y ^ y == x)`");
@@ -283,12 +281,10 @@ fn bit_lemmas_and_the_case_split() {
     let mut ls = Vector::<u64>::new();
     ls.push(tlit(lt, SEL_ATOM, true));
     ls.push(tlit(le, SEL_ATOM, false));
-    let mut pf = Proof::<B>::new();
-    pf.mults.push(Mult::<B> { m: Num::<B>::one(), r: RowRef { i: 0, kind: RW_IN } });
-    pf.mults.push(Mult::<B> { m: Num::<B>::one(), r: RowRef { i: 1, kind: RW_IN } });
-    pf.nodes.push(
-        TreeNode::<B> { v: Num::<B>::zero(), atom: NONE, left: NONE, right: NONE, ms: 0, mn: 2, kind: N_LEAF },
-    );
+    let mut pf = Proof::new();
+    pf.mults.push(Mult { m: Num::one(), r: RowRef { i: 0, kind: RW_IN } });
+    pf.mults.push(Mult { m: Num::one(), r: RowRef { i: 1, kind: RW_IN } });
+    pf.nodes.push(TreeNode { v: Num::zero(), atom: NONE, left: NONE, right: NONE, ms: 0, mn: 2, kind: N_LEAF });
     pf.trees.push(Tree { root: 0, ha: NONE, hb: NONE, upto: 0 });
     pf.end = X_LA;
     pf.p = 0;
@@ -381,12 +377,12 @@ const fn is_nan_bits(v: u64, w: u16) bool {
 
 // Whether the bits give term `t` (an integer of type (w, sg), or a float of width w when `fl`) the value
 // `v` (two's complement), or any NaN where `v` is a float's NaN: the bits refute every other value.
-fn bits_give(tm: &mut Terms<B>, t: u32, w: u16, sg: bool, fl: bool, v: u64) bool {
+fn bits_give(tm: &mut Terms, t: u32, w: u16, sg: bool, fl: bool, v: u64) bool {
     let e = if fl && is_nan_bits(v, w) {
         let (em, fm) = fmask(w);
-        let ek = tm.int(u64_val::<B>(em), w, false);
-        let fk = tm.int(u64_val::<B>(fm), w, false);
-        let z = tm.int(Num::<B>::zero(), w, false);
+        let ek = tm.int(u64_val(em), w, false);
+        let fk = tm.int(u64_val(fm), w, false);
+        let z = tm.int(Num::zero(), w, false);
         let te = tm.arith(T_BAND, t, ek, w, false);
         let tf = tm.arith(T_BAND, t, fk, w, false);
         let c1 = tm.cmp(T_EQ, te, ek);
@@ -394,9 +390,9 @@ fn bits_give(tm: &mut Terms<B>, t: u32, w: u16, sg: bool, fl: bool, v: u64) bool
         tm.and(c1, c2)
     } else {
         let k = if sg {
-            wide::<B>(v as i64)
+            wide(v as i64)
         } else {
-            u64_val::<B>(v)
+            u64_val(v)
         };
         let c = tm.int(k, w, sg);
         tm.cmp(T_EQ, t, c)
@@ -410,27 +406,27 @@ fn bits_give(tm: &mut Terms<B>, t: u32, w: u16, sg: bool, fl: bool, v: u64) bool
 
 // Operation `op` of floats of width `w` over constant encodings `xs`, made past the folding so the
 // circuit computes it; into integer type (`rw`, `rsg`) for T_FTOI, width `rw` for T_FCVT.
-fn fterm(tm: &mut Terms<B>, op: u8, w: u16, xs: []u64, rw: u16, rsg: bool) u32 {
+fn fterm(tm: &mut Terms, op: u8, w: u16, xs: []u64, rw: u16, rsg: bool) u32 {
     let mut ks = Vector::<u32>::new();
     for j in 0..xs.len() {
-        ks.push(tm.int(u64_val::<B>(xs[j]), w, false));
+        ks.push(tm.int(u64_val(xs[j]), w, false));
     }
     let fd = hfd(w);
     if op == T_FFMA {
         let a = tm.args.len() as u32;
         tm.args.extend_copy(&ks);
-        return tm.make_k(op, a, 3, w, false, u64_val::<B>(fd));
+        return tm.make_k(op, a, 3, w, false, u64_val(fd));
     }
     if op == T_FTOI {
-        return tm.make_k(op, ks[0], 0, rw, rsg, u64_val::<B>(fd));
+        return tm.make_k(op, ks[0], 0, rw, rsg, u64_val(fd));
     }
     if op == T_FCVT {
-        return tm.make_k(op, ks[0], 0, rw, rsg, u64_val::<B>(hfd(rw) | fd << 32));
+        return tm.make_k(op, ks[0], 0, rw, rsg, u64_val(hfd(rw) | fd << 32));
     }
     if op == T_FSQRT {
-        return tm.make_k(op, ks[0], 0, w, false, u64_val::<B>(fd));
+        return tm.make_k(op, ks[0], 0, w, false, u64_val(fd));
     }
-    return tm.make_k(op, ks[0], ks[1], w, false, u64_val::<B>(fd));
+    return tm.make_k(op, ks[0], ks[1], w, false, u64_val(fd));
 }
 
 // The format code of the built-in float of width `w`.
@@ -480,7 +476,7 @@ const fn host(op: u8, w: u16, xs: []u64) u64 {
 
 // Operation `op` of width `w` over `xs` gives the host's result; a failure names the operands.
 fn check_op(op: u8, w: u16, xs: []u64) {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let t = fterm(&mut tm, op, w, xs, w, false);
     let v = host(op, w, xs);
     if !bits_give(&mut tm, t, w, false, true, v) {
@@ -622,14 +618,14 @@ fn float_conversions_and_comparisons_match_the_host() {
                 pick_value(&mut r, w, 0)
             };
             for j in 0..5 {
-                let mut tm = Terms::<B>::new();
+                let mut tm = Terms::new();
                 let t = fterm(&mut tm, T_FTOI, w, [a], tws[j], tsgs[j]);
                 let v = host_ftoi(w, a, tws[j], tsgs[j]);
                 if !bits_give(&mut tm, t, tws[j], tsgs[j], false, v) {
                     assert(false, format("{:x} of width {} as ({}, {}): host {:x}", a, w, tws[j], tsgs[j], v).as_str());
                 }
             }
-            let mut tm = Terms::<B>::new();
+            let mut tm = Terms::new();
             let ow: u16 = 96 - w;
             let t = fterm(&mut tm, T_FCVT, w, [a], ow, false);
             let v: u64 = if w == 32 {
@@ -643,10 +639,10 @@ fn float_conversions_and_comparisons_match_the_host() {
             for j in 0..n {
                 let b = edge(w, j);
                 for op in T_FLT..T_FEQ + 1 {
-                    let mut tc = Terms::<B>::new();
-                    let x = tc.int(u64_val::<B>(a), w, false);
-                    let y = tc.int(u64_val::<B>(b), w, false);
-                    let c = tc.make_k(op, x, y, W_BOOL, false, u64_val::<B>(hfd(w)));
+                    let mut tc = Terms::new();
+                    let x = tc.int(u64_val(a), w, false);
+                    let y = tc.int(u64_val(b), w, false);
+                    let c = tc.make_k(op, x, y, W_BOOL, false, u64_val(hfd(w)));
                     let want = host_cmp(op, w, a, b);
                     let mut ls = Vector::<u64>::new();
                     ls.push(tlit(c, SEL_ATOM, !want));
@@ -659,9 +655,9 @@ fn float_conversions_and_comparisons_match_the_host() {
             }
             // Rounding to integral values, by each mode.
             for md in 0..5u16 {
-                let mut tr = Terms::<B>::new();
-                let x = tr.int(u64_val::<B>(a), w, false);
-                let t = tr.make_k(T_FRINT, x, 0, w, false, u64_val::<B>(hfd(w) | md as u64 << 32));
+                let mut tr = Terms::new();
+                let x = tr.int(u64_val(a), w, false);
+                let t = tr.make_k(T_FRINT, x, 0, w, false, u64_val(hfd(w) | md as u64 << 32));
                 let f = pick(w == 32, f32::from_bits(a as u32), f64::from_bits(a));
                 let g = if md == FR_ROUND {
                     f.round()
@@ -685,9 +681,9 @@ fn float_conversions_and_comparisons_match_the_host() {
             let v = (k as f64 - 32.0) * 0.25 + pick(k % 5 == 0, 1e-9, 0.0);
             for md in 0..5u16 {
                 let a = pick(w == 32, (v as f32).to_bits(), v.to_bits());
-                let mut tr = Terms::<B>::new();
-                let x = tr.int(u64_val::<B>(a), w, false);
-                let t = tr.make_k(T_FRINT, x, 0, w, false, u64_val::<B>(hfd(w) | md as u64 << 32));
+                let mut tr = Terms::new();
+                let x = tr.int(u64_val(a), w, false);
+                let t = tr.make_k(T_FRINT, x, 0, w, false, u64_val(hfd(w) | md as u64 << 32));
                 let f = pick(w == 32, f32::from_bits(a as u32), f64::from_bits(a));
                 let g = if md == FR_ROUND {
                     f.round()
@@ -714,14 +710,14 @@ fn float_conversions_and_comparisons_match_the_host() {
             let isgs: [bool; 3] = [true, true, false];
             for j in 0..3 {
                 let x = pick(iws[j] == 32, v & 0xFFFFFFFF, v);
-                let mut tm = Terms::<B>::new();
+                let mut tm = Terms::new();
                 let kx = if isgs[j] {
-                    wide::<B>(pick(iws[j] == 32, (x as u32) as i32, x as i64))
+                    wide(pick(iws[j] == 32, (x as u32) as i32, x as i64))
                 } else {
-                    u64_val::<B>(x)
+                    u64_val(x)
                 };
                 let it = tm.int(kx, iws[j], isgs[j]);
-                let t = tm.make_k(T_ITOF, it, 0, w, false, u64_val::<B>(hfd(w)));
+                let t = tm.make_k(T_ITOF, it, 0, w, false, u64_val(hfd(w)));
                 let hv = host_itof(x, iws[j], isgs[j], w);
                 if !bits_give(&mut tm, t, w, false, true, hv) {
                     assert(false, format("{:x} of ({}, {}) as width {}: host {:x}", x, iws[j], isgs[j], w, hv).as_str());
@@ -749,13 +745,13 @@ fn float_circuits_over_unknowns() {
     for i in 0..9 {
         let (op, w, a, b, c) = cases[i];
         let xs: [u64; 3] = [a, b, c];
-        let mut tm = Terms::<B>::new();
+        let mut tm = Terms::new();
         let mut ls = Vector::<u64>::new();
         let mut vs = Vector::<u32>::new();
         let n = pick(op == T_FSQRT, 1usize, pick(op == T_FFMA, 3usize, 2usize));
         for j in 0..n {
             let x = tm.var(w, false);
-            let k = tm.int(u64_val::<B>(xs[j]), w, false);
+            let k = tm.int(u64_val(xs[j]), w, false);
             let e = tm.cmp(T_EQ, x, k);
             ls.push(tlit(e, SEL_ATOM, true));
             vs.push(x);
@@ -768,7 +764,7 @@ fn float_circuits_over_unknowns() {
             tm.farith(op, vs[0], vs[1], w, hfd(w))
         };
         let v = host(op, w, [a, b, c]);
-        let k = tm.int(u64_val::<B>(v), w, false);
+        let k = tm.int(u64_val(v), w, false);
         let e = tm.cmp(T_EQ, t, k);
         ls.push(tlit(e, SEL_ATOM, false));
         assert_eq(bits_answer(&tm, &ls), 1);
@@ -797,7 +793,7 @@ const fn soft_nan(v: u64, w: u16, fd: u64) bool {
 
 // Whether the bits give float term `t` (width `w`, format `fd`) the encoding `v`, or any NaN for a NaN `v`:
 // they refute every other value, and the facts of the operations (`Blaster::float_lemmas`) leave it.
-fn soft_give(tm: &mut Terms<B>, t: u32, w: u16, fd: u64, v: u64) bool {
+fn soft_give(tm: &mut Terms, t: u32, w: u16, fd: u64, v: u64) bool {
     let e = soft_is(tm, t, w, fd, v);
     let mut ls = Vector::<u64>::new();
     ls.push(tlit(e, SEL_ATOM, false));
@@ -807,21 +803,21 @@ fn soft_give(tm: &mut Terms<B>, t: u32, w: u16, fd: u64, v: u64) bool {
 }
 
 // The formula that float term `t` (width `w`, format `fd`) is `v`, or a NaN for a NaN `v`.
-fn soft_is(tm: &mut Terms<B>, t: u32, w: u16, fd: u64, v: u64) u32 {
+fn soft_is(tm: &mut Terms, t: u32, w: u16, fd: u64, v: u64) u32 {
     let e = if soft_nan(v, w, fd) {
         let m = fd & 0xFFFF;
         let mg = (1u64 << (w - 1) as u64) - 1;
         let ef = mg >> m << m;
-        let mk = tm.int(u64_val::<B>(mg), w, false);
+        let mk = tm.int(u64_val(mg), w, false);
         let a = tm.arith(T_BAND, t, mk, w, false);
         if (fd & FD_FINITE) != 0 {
             tm.cmp(T_EQ, a, mk)
         } else {
-            let ek = tm.int(u64_val::<B>(ef), w, false);
+            let ek = tm.int(u64_val(ef), w, false);
             tm.cmp(T_LT, ek, a)
         }
     } else {
-        let c = tm.int(u64_val::<B>(v), w, false);
+        let c = tm.int(u64_val(v), w, false);
         tm.cmp(T_EQ, t, c)
     };
     return e;
@@ -829,12 +825,12 @@ fn soft_is(tm: &mut Terms<B>, t: u32, w: u16, fd: u64, v: u64) u32 {
 
 // Float operation `op` of format (`w`, `fd`) over constant encodings `xs`, past the folding; `md` the
 // rounding mode of T_FRINT.
-fn soft_term(tm: &mut Terms<B>, op: u8, w: u16, fd: u64, xs: []u64, md: u16) u32 {
+fn soft_term(tm: &mut Terms, op: u8, w: u16, fd: u64, xs: []u64, md: u16) u32 {
     let mut ks = Vector::<u32>::new();
     for j in 0..xs.len() {
-        ks.push(tm.int(u64_val::<B>(xs[j]), w, false));
+        ks.push(tm.int(u64_val(xs[j]), w, false));
     }
-    let k = u64_val::<B>(fd | pick(op == T_FRINT, md as u64 << 32, 0u64));
+    let k = u64_val(fd | pick(op == T_FRINT, md as u64 << 32, 0u64));
     if op == T_FFMA {
         let a = tm.args.len() as u32;
         tm.args.extend_copy(&ks);
@@ -895,7 +891,7 @@ fn soft_host<const E: usize, const F: usize, const FAM: FloatFamily>(op: u8, xs:
 fn soft_case<const E: usize, const F: usize, const FAM: FloatFamily>(fo: bool, op: u8, xs: []u64, md: u16) {
     let w = (1 + E + F) as u16;
     let fd = soft_fd(F, fo);
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let t = soft_term(&mut tm, op, w, fd, xs, md);
     let v = soft_host::<E, F, FAM>(op, xs, md);
     let ok = if op >= T_FLT && op <= T_FEQ {
@@ -1020,14 +1016,14 @@ fn soft_cvt<
     ];
     for i in 0..4 {
         let (op, sw, sfd, rw, rfd, src, want, int) = cases[i];
-        let mut tm = Terms::<B>::new();
+        let mut tm = Terms::new();
         let s = if int {
-            tm.int(wide::<B>(src as i64), sw, true)
+            tm.int(wide(src as i64), sw, true)
         } else {
-            tm.int(u64_val::<B>(src), sw, false)
+            tm.int(u64_val(src), sw, false)
         };
         let k = pick(op == T_FCVT, rfd | sfd << 32, rfd);
-        let t = tm.make_k(op, s, 0, rw, false, u64_val::<B>(k));
+        let t = tm.make_k(op, s, 0, rw, false, u64_val(k));
         if !soft_give(&mut tm, t, rw, rfd, want) {
             assert(
                 false,
@@ -1072,18 +1068,18 @@ fn soft_float_conversions_match_std() {
 fn soft_pair<const E: usize, const F: usize, const FAM: FloatFamily>(fo: bool, op: u8, md: u16, xs: []u64, ys: []u64) {
     let w = (1 + E + F) as u16;
     let fd = soft_fd(F, fo);
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let mut ls = Vector::<u64>::new();
     for (vs, j) in [(xs, 0u32), (ys, 1u32)] {
         let (t, rw, v) = if op == T_FKEY {
-            let k = tm.int(u64_val::<B>(vs[0]), w, false);
-            let t = tm.make_k(op, k, 0, w, false, u64_val::<B>(fd));
-            (t, w, Terms::<B>::key_of(u64_val::<B>(vs[0]), w).limb(0))
+            let k = tm.int(u64_val(vs[0]), w, false);
+            let t = tm.make_k(op, k, 0, w, false, u64_val(fd));
+            (t, w, Terms::key_of(u64_val(vs[0]), w).limb(0))
         } else {
             (soft_term(&mut tm, op, w, fd, vs, md), w, soft_host::<E, F, FAM>(op, vs, md))
         };
         let e = if op == T_FKEY {
-            let c = tm.int(u64_val::<B>(v), rw, false);
+            let c = tm.int(u64_val(v), rw, false);
             tm.cmp(T_EQ, t, c)
         } else {
             soft_is(&mut tm, t, rw, fd, v)
@@ -1145,7 +1141,7 @@ fn float_facts_keep_the_true_values() {
     // Positive UNSAT refutations proving `Blaster::pair_lemmas` actually enforce monotonicity:
     // if `pair_lemmas` emitted no clauses, these symbolic assertions would stay SAT and fail.
     let fd = hfd(32);
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let a = tm.var(32, false);
     let b = tm.var(32, false);
     let c = tm.var(32, false);
@@ -1163,7 +1159,7 @@ fn float_facts_keep_the_true_values() {
     ls.set(4, tlit(tu_le, SEL_ATOM, true));
     assert_eq(bits_answer(&tm, &ls), 0);
 
-    let mut ts = Terms::<B>::new();
+    let mut ts = Terms::new();
     let sx = ts.var(32, false);
     let sy = ts.var(32, false);
     let st = ts.fconv(T_FSQRT, sx, 32, false, fd);
@@ -1183,14 +1179,14 @@ fn float_facts_keep_the_true_values() {
 // result (`Blaster::box_lemmas`) leave its true value.
 fn box_case(w: u16, op: u8, lo: [u64; 2], hi: [u64; 2], pt: [u64; 2]) {
     let fd = hfd(w);
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let mut ls = Vector::<u64>::new();
     let mut vs = Vector::<u32>::new();
     for j in 0..2 {
         let v = tm.var(w, false);
-        let l = tm.int(u64_val::<B>(lo[j]), w, false);
-        let h = tm.int(u64_val::<B>(hi[j]), w, false);
-        let p = tm.int(u64_val::<B>(pt[j]), w, false);
+        let l = tm.int(u64_val(lo[j]), w, false);
+        let h = tm.int(u64_val(hi[j]), w, false);
+        let p = tm.int(u64_val(pt[j]), w, false);
         ls.push(tlit(tm.fcmp(T_FLE, l, v, fd), SEL_ATOM, true));
         ls.push(tlit(tm.fcmp(T_FLE, v, h, fd), SEL_ATOM, true));
         ls.push(tlit(tm.cmp(T_EQ, v, p), SEL_ATOM, true));
@@ -1269,14 +1265,14 @@ fn float_bounds_keep_the_true_values() {
     // Positive UNSAT refutations proving `Blaster::box_lemmas` actually bound symbolic results:
     // if `box_lemmas` emitted no clauses, out-of-box claims would stay SAT and fail.
     let fd = hfd(32);
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(32, false);
     let y = tm.var(32, false);
-    let k1 = tm.int(u64_val::<B>(0x3F800000), 32, false); // 1.0
-    let k2 = tm.int(u64_val::<B>(0x40000000), 32, false); // 2.0
-    let k3 = tm.int(u64_val::<B>(0x40400000), 32, false); // 3.0
-    let k4 = tm.int(u64_val::<B>(0x40800000), 32, false); // 4.0
-    let k6 = tm.int(u64_val::<B>(0x40C00000), 32, false); // 6.0
+    let k1 = tm.int(u64_val(0x3F800000), 32, false); // 1.0
+    let k2 = tm.int(u64_val(0x40000000), 32, false); // 2.0
+    let k3 = tm.int(u64_val(0x40400000), 32, false); // 3.0
+    let k4 = tm.int(u64_val(0x40800000), 32, false); // 4.0
+    let k6 = tm.int(u64_val(0x40C00000), 32, false); // 6.0
     let sum = tm.farith(T_FADD, x, y, 32, fd);
     let mut ls = Vector::<u64>::new();
     ls.push(tlit(tm.fcmp(T_FLE, k1, x, fd), SEL_ATOM, true));
@@ -1291,12 +1287,12 @@ fn float_bounds_keep_the_true_values() {
     ls.push(tlit(tm.cmp(T_EQ, y, k3), SEL_ATOM, true));
     assert_eq(bits_answer(&tm, &ls), 0);
 
-    let mut ts = Terms::<B>::new();
+    let mut ts = Terms::new();
     let z = ts.var(32, false);
-    let s2 = ts.int(u64_val::<B>(0x40000000), 32, false); // 2.0
-    let s3 = ts.int(u64_val::<B>(0x40400000), 32, false); // 3.0
-    let s4 = ts.int(u64_val::<B>(0x40800000), 32, false); // 4.0
-    let s9 = ts.int(u64_val::<B>(0x41100000), 32, false); // 9.0
+    let s2 = ts.int(u64_val(0x40000000), 32, false); // 2.0
+    let s3 = ts.int(u64_val(0x40400000), 32, false); // 3.0
+    let s4 = ts.int(u64_val(0x40800000), 32, false); // 4.0
+    let s9 = ts.int(u64_val(0x41100000), 32, false); // 9.0
     let sq = ts.fconv(T_FSQRT, z, 32, false, fd);
     let mut sls = Vector::<u64>::new();
     sls.push(tlit(ts.fcmp(T_FLE, s4, z, fd), SEL_ATOM, true));
@@ -1313,7 +1309,7 @@ fn float_bounds_keep_the_true_values() {
 }
 
 // `c` where `ok` holds, else an unknown boolean: `(ok && c) || (!ok && u)`.
-fn known_if(tm: &mut Terms<B>, ok: u32, c: u32) u32 {
+fn known_if(tm: &mut Terms, ok: u32, c: u32) u32 {
     let u = tm.var(W_BOOL, false);
     let k = tm.and(ok, c);
     let nok = tm.not(ok);
@@ -1322,7 +1318,7 @@ fn known_if(tm: &mut Terms<B>, ok: u32, c: u32) u32 {
 }
 
 // An `f32` comparison `op` of `a` and `b` that is unknown where one is NaN.
-fn ordered(tm: &mut Terms<B>, op: u8, a: u32, b: u32) u32 {
+fn ordered(tm: &mut Terms, op: u8, a: u32, b: u32) u32 {
     let fd = hfd(32);
     let c = tm.fcmp(op, a, b, fd);
     let na = tm.fcmp(T_FEQ, a, a, fd);
@@ -1336,13 +1332,13 @@ fn ordered(tm: &mut Terms<B>, op: u8, a: u32, b: u32) u32 {
 // is 1 where it holds.
 @test
 fn choices_compare_by_their_values() {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let fd = hfd(32);
     let x = tm.var(32, false);
-    let zero = tm.int(u64_val::<B>(0), 32, false);
-    let one = tm.int(u64_val::<B>(0x3F800000), 32, false);
-    let half = tm.int(u64_val::<B>(0x3F000000), 32, false);
-    let two = tm.int(u64_val::<B>(0x40000000), 32, false);
+    let zero = tm.int(u64_val(0), 32, false);
+    let one = tm.int(u64_val(0x3F800000), 32, false);
+    let half = tm.int(u64_val(0x3F000000), 32, false);
+    let two = tm.int(u64_val(0x40000000), 32, false);
     let mut hy = Vector::<u32>::new();
     hy.push(tm.fcmp(T_FLE, zero, x, fd));
     hy.push(tm.fcmp(T_FLE, x, one, fd));
@@ -1354,12 +1350,12 @@ fn choices_compare_by_their_values() {
     let num = tm.fcmp(T_FEQ, r, r, fd);
     let more = tm.fcmp(T_FLT, half, r, fd);
     for (g, holds) in [(le, true), (num, true), (more, false)] {
-        let mut sv = sv0::Solver::<B>::new();
+        let mut sv = sv0::Solver::new();
         assert(sv.implies(&tm, &hy, g, true) == holds, "a comparison of a choice");
     }
     let lt = tm.fcmp(T_FLT, x, half, fd);
     let c1 = tm.unary(T_CAST, lt, 32, false);
-    let k1 = tm.int(u64_val::<B>(1), 32, false);
+    let k1 = tm.int(u64_val(1), 32, false);
     let is1 = tm.cmp(T_EQ, c1, k1);
     let mut ls = Vector::<u64>::new();
     ls.push(tlit(lt, SEL_ATOM, true));
@@ -1374,9 +1370,9 @@ fn choices_compare_by_their_values() {
 // be longer than the term table.
 @test
 fn boolean_calls_are_atoms_to_the_theories() {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(32, false);
-    let k = tm.int(u64_val::<B>(7), 32, false);
+    let k = tm.int(u64_val(7), 32, false);
     let lt = tm.cmp(T_LT, x, k);
     let mut xs = Vector::<u32>::new();
     for _i in 0..256 {
@@ -1390,11 +1386,11 @@ fn boolean_calls_are_atoms_to_the_theories() {
     let g = tm.or(c, lt);
     let mut hy = Vector::<u32>::new();
     hy.push(tm.not(c));
-    let mut sv = sv0::Solver::<B>::new();
+    let mut sv = sv0::Solver::new();
     assert(!sv.implies(&tm, &hy, g, true), "x < 7 does not follow");
-    let k3 = tm.int(u64_val::<B>(3), 32, false);
+    let k3 = tm.int(u64_val(3), 32, false);
     hy.push(tm.cmp(T_LT, x, k3));
-    let mut sv2 = sv0::Solver::<B>::new();
+    let mut sv2 = sv0::Solver::new();
     assert(sv2.implies(&tm, &hy, g, true), "x < 3 gives x < 7");
 }
 
@@ -1403,15 +1399,15 @@ fn boolean_calls_are_atoms_to_the_theories() {
 // with `top` below 1000 then fits a `u32`.
 @test
 fn literals_apart_from_the_goal_refute_a_side() {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let fd = hfd(32);
     let r = tm.var(32, false);
     let top = tm.var(32, false);
-    let zero = tm.int(u64_val::<B>(0), 32, false);
-    let k1000 = tm.int(u64_val::<B>(0x447A0000), 32, false);
-    let inf = tm.int(u64_val::<B>(0x7F800000), 32, false);
-    let p32 = tm.int(u64_val::<B>(0x4F800000), 32, false);
-    let m1 = tm.int(u64_val::<B>(0xBF800000), 32, false);
+    let zero = tm.int(u64_val(0), 32, false);
+    let k1000 = tm.int(u64_val(0x447A0000), 32, false);
+    let inf = tm.int(u64_val(0x7F800000), 32, false);
+    let p32 = tm.int(u64_val(0x4F800000), 32, false);
+    let m1 = tm.int(u64_val(0xBF800000), 32, false);
     let mut hy = Vector::<u32>::new();
     let mag = tm.fabs(top, 32);
     hy.push(tm.fcmp(T_FLT, mag, inf, fd));
@@ -1426,11 +1422,11 @@ fn literals_apart_from_the_goal_refute_a_side() {
     let above = tm.fcmp(T_FLT, m1, r, fd);
     let g0 = tm.and(nn, below);
     let g = tm.and(g0, above);
-    let mut sv = sv0::Solver::<B>::new();
+    let mut sv = sv0::Solver::new();
     assert(sv.implies(&tm, &hy, g, true), "r fits");
-    let k100 = tm.int(u64_val::<B>(0x42C80000), 32, false);
+    let k100 = tm.int(u64_val(0x42C80000), 32, false);
     let small = tm.fcmp(T_FLT, r, k100, fd);
-    let mut sv2 = sv0::Solver::<B>::new();
+    let mut sv2 = sv0::Solver::new();
     assert(!sv2.implies(&tm, &hy, small, true), "r may be 100 or more");
 }
 
@@ -1503,7 +1499,7 @@ fn midpoint_sums_bound_every_rounding() {
             }
         }
     }
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     for p in 0..64u64 {
         if small_val(p) == i64::MAX {
             continue;
@@ -1513,10 +1509,10 @@ fn midpoint_sums_bound_every_rounding() {
                 continue;
             }
             let k = (p * 64 + o) as usize;
-            let kp = tm.int(u64_val::<B>(p), w, false);
-            let ko = tm.int(u64_val::<B>(o), w, false);
+            let kp = tm.int(u64_val(p), w, false);
+            let ko = tm.int(u64_val(o), w, false);
             for up in [false, true] {
-                let t = tm.make_k(T_FMID, kp, ko, w, false, u64_val::<B>(fd | up as u64 << 32));
+                let t = tm.make_k(T_FMID, kp, ko, w, false, u64_val(fd | up as u64 << 32));
                 let want = pick(up, hi[k], lo[k]);
                 // The rounded value: an infinity past the largest finite value.
                 let wc = if want == i64::MAX - 1 {
@@ -1526,7 +1522,7 @@ fn midpoint_sums_bound_every_rounding() {
                 } else {
                     small_round(want)
                 };
-                let wk = tm.int(u64_val::<B>(wc), w, false);
+                let wk = tm.int(u64_val(wc), w, false);
                 let eq = tm.fcmp(T_FEQ, t, wk, fd);
                 let mut ls = Vector::<u64>::new();
                 ls.push(tlit(eq, SEL_ATOM, false));
@@ -1702,18 +1698,18 @@ fn sat_watch_compaction_and_long_clauses() {
 fn top_level_eq_and_ne_encoding() {
     // Leaf fixed to constant folds downstream arithmetic with zero fresh variables.
     {
-        let mut tm = Terms::<B>::new();
+        let mut tm = Terms::new();
         let x = tm.var(32, false);
-        let k5 = tm.int(wide::<B>(5), 32, false);
-        let k7 = tm.int(wide::<B>(7), 32, false);
-        let k35 = tm.int(wide::<B>(35), 32, false);
+        let k5 = tm.int(wide(5), 32, false);
+        let k7 = tm.int(wide(7), 32, false);
+        let k35 = tm.int(wide(35), 32, false);
         let eq_x = tm.cmp(T_EQ, x, k5);
         let prod = tm.arith(T_MUL, x, k7, 32, false);
         let eq_p = tm.cmp(T_EQ, prod, k35);
         let mut ls = Vector::<u64>::new();
         ls.push(tlit(eq_x, SEL_ATOM, true));
         ls.push(tlit(eq_p, SEL_ATOM, true));
-        let mut kn = Kernel::<B>::new();
+        let mut kn = Kernel::new();
         assert(kn.blast(&tm, &ls), "blast x == 5 && x * 7 == 35");
         assert_eq(kn.bits().cnf.nv, 1u32);
         let mut s = Sat::new();
@@ -1731,22 +1727,22 @@ fn top_level_eq_and_ne_encoding() {
     }
     // Boundary values fit; out-of-range constants and conflicting equalities refute in 0 steps.
     {
-        let mut tm = Terms::<B>::new();
+        let mut tm = Terms::new();
         let u = tm.var(8, false);
         let i = tm.var(8, true);
-        let u255 = tm.int(wide::<B>(255), 32, false);
-        let u300 = tm.int(wide::<B>(300), 32, false);
-        let m1 = tm.int(wide::<B>(-1), 32, true);
-        let m128 = tm.int(wide::<B>(-128), 32, true);
-        let m129 = tm.int(wide::<B>(-129), 32, true);
-        let p128 = tm.int(wide::<B>(128), 32, true);
-        let k1 = tm.int(wide::<B>(1), 8, false);
-        let k2 = tm.int(wide::<B>(2), 8, false);
+        let u255 = tm.int(wide(255), 32, false);
+        let u300 = tm.int(wide(300), 32, false);
+        let m1 = tm.int(wide(-1), 32, true);
+        let m128 = tm.int(wide(-128), 32, true);
+        let m129 = tm.int(wide(-129), 32, true);
+        let p128 = tm.int(wide(128), 32, true);
+        let k1 = tm.int(wide(1), 8, false);
+        let k2 = tm.int(wide(2), 8, false);
         // Valid boundaries: u8 == 255 and i8 == -128.
         for eq_ok in [tm.cmp(T_EQ, u, u255), tm.cmp(T_EQ, i, m128)] {
             let mut ls = Vector::<u64>::new();
             ls.push(tlit(eq_ok, SEL_ATOM, true));
-            let mut kn = Kernel::<B>::new();
+            let mut kn = Kernel::new();
             assert(kn.blast(&tm, &ls), "in-range constant equality");
             assert_eq(kn.bits().cnf.nv, 1u32);
             let mut s = Sat::new();
@@ -1756,7 +1752,7 @@ fn top_level_eq_and_ne_encoding() {
         for eq_bad in [tm.cmp(T_EQ, u, u300), tm.cmp(T_EQ, u, m1), tm.cmp(T_EQ, i, p128), tm.cmp(T_EQ, i, m129)] {
             let mut ls = Vector::<u64>::new();
             ls.push(tlit(eq_bad, SEL_ATOM, true));
-            let mut kn = Kernel::<B>::new();
+            let mut kn = Kernel::new();
             assert(kn.blast(&tm, &ls), "out-of-range constant equality");
             let mut s = Sat::new();
             assert_eq(s.solve(&kn.bits().cnf, 1000), SAT_REFUTED);
@@ -1768,7 +1764,7 @@ fn top_level_eq_and_ne_encoding() {
         let mut conf = Vector::<u64>::new();
         conf.push(tlit(tm.cmp(T_EQ, u, k1), SEL_ATOM, true));
         conf.push(tlit(tm.cmp(T_EQ, u, k2), SEL_ATOM, true));
-        let mut kn = Kernel::<B>::new();
+        let mut kn = Kernel::new();
         assert(kn.blast(&tm, &conf), "conflicting equalities");
         let mut s = Sat::new();
         assert_eq(s.solve(&kn.bits().cnf, 1000), SAT_REFUTED);
@@ -1797,13 +1793,13 @@ fn top_level_eq_and_ne_encoding() {
     }
     // Direct single-clause inequality `x != c` on 64-bit unsigned: 0 auxiliary vars, 1 clause.
     {
-        let mut tm = Terms::<B>::new();
+        let mut tm = Terms::new();
         let x = tm.var(64, false);
         let y = tm.var(64, false);
-        let kc = tm.int(u64_val::<B>(0x0123456789ABCDEF), 64, false);
+        let kc = tm.int(u64_val(0x0123456789ABCDEF), 64, false);
         let mut ls = Vector::<u64>::new();
         ls.push(tlit(tm.cmp(T_NE, x, kc), SEL_ATOM, true));
-        let mut kn = Kernel::<B>::new();
+        let mut kn = Kernel::new();
         assert(kn.blast(&tm, &ls), "64-bit x != c");
         // 1 constant var + 64 leaf vars, 2 clauses: [L_TRUE] and the single 64-lit inequality clause.
         assert_eq(kn.bits().cnf.nv, 65u32);
@@ -1823,12 +1819,12 @@ fn top_level_eq_and_ne_encoding() {
     }
     // Non-leaf equality `(x ^ y) == c` emits direct unit clauses instead of an `eqv` chain.
     {
-        let mut tm = Terms::<B>::new();
+        let mut tm = Terms::new();
         let x = tm.var(16, false);
         let y = tm.var(16, false);
         let xy = tm.arith(T_BXOR, x, y, 16, false);
-        let k1 = tm.int(wide::<B>(0x5A5A), 16, false);
-        let k2 = tm.int(wide::<B>(0x5A5B), 16, false);
+        let k1 = tm.int(wide(0x5A5A), 16, false);
+        let k2 = tm.int(wide(0x5A5B), 16, false);
         let mut ls = Vector::<u64>::new();
         ls.push(tlit(tm.cmp(T_EQ, xy, k1), SEL_ATOM, true));
         assert_eq(bits_answer(&tm, &ls), 0u32);
@@ -1841,15 +1837,15 @@ fn top_level_eq_and_ne_encoding() {
 fn simd_simulation_finds_models_in_zero_steps() {
     // Direct Blaster::simulate finds SAT models for bitwise/arithmetic circuits and rejects UNSAT.
     {
-        let mut tm = Terms::<B>::new();
+        let mut tm = Terms::new();
         let x = tm.var(32, false);
         let y = tm.var(32, false);
         let p = tm.arith(T_MUL, x, y, 32, false);
-        let k1000 = tm.int(wide::<B>(1000), 32, false);
+        let k1000 = tm.int(wide(1000), 32, false);
         let gt = tm.cmp(T_LT, k1000, p);
         let mut ls = Vector::<u64>::new();
         ls.push(tlit(gt, SEL_ATOM, true));
-        let mut kn = Kernel::<B>::new();
+        let mut kn = Kernel::new();
         assert(kn.blast(&tm, &ls), "blast x * y > 1000");
         let mut val = Vector::<u64x2>::new();
         let mut model = Vector::<bool>::new();
@@ -1883,20 +1879,20 @@ fn simd_simulation_finds_models_in_zero_steps() {
     }
     // End-to-end Solver::implies: counterexample found with 0 CDCL steps and exact model extracted.
     {
-        let mut tm = Terms::<B>::new();
+        let mut tm = Terms::new();
         let x = tm.var(32, false);
         let y = tm.var(32, false);
-        let k42 = tm.int(wide::<B>(42), 32, false);
-        let k1000 = tm.int(wide::<B>(1000), 32, false);
+        let k42 = tm.int(wide(42), 32, false);
+        let k1000 = tm.int(wide(1000), 32, false);
         let p = tm.arith(T_MUL, x, y, 32, false);
         let mut hy = Vector::<u32>::new();
         hy.push(tm.cmp(T_EQ, x, k42));
         let goal = tm.cmp(T_LE, p, k1000);
-        let mut sv = sv0::Solver::<B>::new();
+        let mut sv = sv0::Solver::new();
         assert(!sv.implies(&tm, &hy, goal, true), "42 * y <= 1000 is falsifiable");
         let mut got_x = false;
-        let mut xv = Num::<B>::zero();
-        let mut yv = Num::<B>::zero();
+        let mut xv = Num::zero();
+        let mut yv = Num::zero();
         let mut got_y = false;
         for j in 0..sv.model.len() {
             if sv.model[j] == x {
@@ -1908,24 +1904,24 @@ fn simd_simulation_finds_models_in_zero_steps() {
                 yv = sv.mval[j];
             }
         }
-        assert(got_x && xv == wide::<B>(42), "fixed leaf x = 42 preserved in model");
-        assert(got_y && xv * yv > wide::<B>(1000), "counterexample y satisfies 42 * y > 1000");
+        assert(got_x && xv == wide(42), "fixed leaf x = 42 preserved in model");
+        assert(got_y && xv * yv > wide(1000), "counterexample y satisfies 42 * y > 1000");
     }
     // Float simulation: `y >= 0 && finite(x) && finite(y) && !(x + y > x)` finds a model in 0 steps.
     {
-        let mut tm = Terms::<B>::new();
+        let mut tm = Terms::new();
         let fd = hfd(32);
         let x = tm.var(32, false);
         let y = tm.var(32, false);
-        let zero = tm.int(u64_val::<B>(0), 32, false);
-        let inf = tm.int(u64_val::<B>(0x7F800000), 32, false);
+        let zero = tm.int(u64_val(0), 32, false);
+        let inf = tm.int(u64_val(0x7F800000), 32, false);
         let sum = tm.farith(T_FADD, x, y, 32, fd);
         let mut ls = Vector::<u64>::new();
         ls.push(tlit(tm.fcmp(T_FLE, zero, y, fd), SEL_ATOM, true));
         ls.push(tlit(tm.fcmp(T_FLT, tm.fabs(x, 32), inf, fd), SEL_ATOM, true));
         ls.push(tlit(tm.fcmp(T_FLT, tm.fabs(y, 32), inf, fd), SEL_ATOM, true));
         ls.push(tlit(tm.fcmp(T_FLT, x, sum, fd), SEL_ATOM, false));
-        let mut kn = Kernel::<B>::new();
+        let mut kn = Kernel::new();
         assert(kn.blast(&tm, &ls), "blast f32 add counterexample");
         let mut val = Vector::<u64x2>::new();
         let mut model = Vector::<bool>::new();
@@ -2029,7 +2025,7 @@ fn sat_lbd_reduce_db_preserves_lrat_and_models() {
 
     // Bit-blasted identity `(x & y) + (x | y) == x + y` at 32 and 64 bits (triggers reduce_db).
     for w in [32u16, 64u16] {
-        let mut tm = Terms::<B>::new();
+        let mut tm = Terms::new();
         let x = tm.var(w, false);
         let y = tm.var(w, false);
         let a = tm.arith(T_BAND, x, y, w, false);
@@ -2039,7 +2035,7 @@ fn sat_lbd_reduce_db_preserves_lrat_and_models() {
         let eq = tm.cmp(T_EQ, lhs, rhs);
         let mut ls = Vector::<u64>::new();
         ls.push(tlit(eq, SEL_ATOM, false));
-        let mut kn = Kernel::<B>::new();
+        let mut kn = Kernel::new();
         assert(kn.blast(&tm, &ls), "blast (x & y) + (x | y) != x + y");
         assert_eq(s.solve(&kn.bits().cnf, 10000000), SAT_REFUTED);
         assert(kn.blast_lemma(&s.proof), "kernel accepts LRAT proof after clause reduction");
@@ -2085,4 +2081,95 @@ fn sat_root_probing_derives_checked_proofs() {
         assert(!s.holds(x) && s.level_of(x) == 0, "failed literal is false at level 0");
         assert(s.holds(y) && s.level_of(y) == 0, "consequence of failed literal is true at level 0");
     }
+}
+
+@test
+fn sat_hybrid_lrat_and_online_replay() {
+    let mut s = Sat::new();
+    let mut lr = Lrat::new();
+
+    // Buffered path (`<= PROOF_SPILL`): UNSAT and SAT via `solve_checked`.
+    let php6 = pigeons(6, 5);
+    lr.begin(&php6);
+    assert_eq(s.solve_checked(&mut lr, 1000000, true), SAT_REFUTED);
+    assert(lr.proved(), "hybrid buffered LRAT proves PHP(6,5)");
+
+    let ts_s = tseitin_prism(24, false);
+    lr.begin(&ts_s);
+    assert_eq(s.solve_checked(&mut lr, 1000000, true), SAT_MODEL);
+    assert(!lr.proved(), "SAT result does not mark LRAT proved");
+    assert(check_sat_model(&ts_s, &s), "solve_checked preserves SAT model");
+
+    // Online replay path (exact spill mechanism): solve into `s.proof`, then replay via `replay_buf`.
+    let php8 = pigeons(8, 7);
+    assert_eq(s.solve(&php8, 10000000), SAT_REFUTED);
+    lr.begin(&php8);
+    assert(lr.replay_buf(s.proof.as_ptr(), s.proof.len()), "online replay_buf verifies PHP(8,7)");
+    assert(lr.proved(), "online replay_buf derives empty clause");
+}
+
+@test
+fn blast_divide_fast_paths_and_width_trim() {
+    // Power-of-2 constant unsigned division/remainder: `x / 8 == x >> 3` and `x % 8 == x & 7` at 64 bits.
+    for sh in [0u64, 1u64, 3u64, 7u64, 16u64] {
+        let d = 1u64 << sh;
+        let mut tm = Terms::new();
+        let x = tm.var(64, false);
+        let dk = tm.int(u64_val(d), 64, false);
+        let sk = tm.int(u64_val(sh), 64, false);
+        let mk = tm.int(u64_val(d - 1), 64, false);
+        let q = tm.arith(T_DIV, x, dk, 64, false);
+        let r = tm.arith(T_REM, x, dk, 64, false);
+        let qs = tm.arith(T_SHR, x, sk, 64, false);
+        let rm = tm.arith(T_BAND, x, mk, 64, false);
+        let eq_q = tm.cmp(T_EQ, q, qs);
+        let eq_r = tm.cmp(T_EQ, r, rm);
+        let mut ls_q = Vector::<u64>::new();
+        ls_q.push(tlit(eq_q, SEL_ATOM, false));
+        assert_eq(bits_answer(&tm, &ls_q), 1);
+        let mut ls_r = Vector::<u64>::new();
+        ls_r.push(tlit(eq_r, SEL_ATOM, false));
+        assert_eq(bits_answer(&tm, &ls_r), 1);
+    }
+
+    // Narrow-width operands inside 64-bit unsigned division: `(x & 0xFF) / ((y & 7) | 1)` matches exact
+    // values and preserves `q * d + r == a` and `r < d`.
+    let mut tm = Terms::new();
+    let x = tm.var(64, false);
+    let y = tm.var(64, false);
+    let a = tm.arith(T_BAND, x, tm.int(u64_val(0xFF), 64, false), 64, false);
+    let b0 = tm.arith(T_BAND, y, tm.int(u64_val(7), 64, false), 64, false);
+    let b = tm.arith(T_BOR, b0, tm.int(u64_val(1), 64, false), 64, false);
+    let q = tm.arith(T_DIV, a, b, 64, false);
+    let r = tm.arith(T_REM, a, b, 64, false);
+    let qb = tm.arith(T_MUL, q, b, 64, false);
+    let recon = tm.arith(T_ADD, qb, r, 64, false);
+    let eq = tm.cmp(T_EQ, recon, a);
+    let lt = tm.cmp(T_LT, r, b);
+    let mut ls1 = Vector::<u64>::new();
+    ls1.push(tlit(eq, SEL_ATOM, false));
+    assert_eq(bits_answer(&tm, &ls1), 1);
+    let mut ls2 = Vector::<u64>::new();
+    ls2.push(tlit(lt, SEL_ATOM, false));
+    assert_eq(bits_answer(&tm, &ls2), 1);
+
+    // Signed division by power-of-2 constant (including negative dividend truncation toward zero).
+    let mut ts = Terms::new();
+    let sx = ts.var(32, true);
+    let s8 = ts.int(wide(8), 32, true);
+    let sq = ts.arith(T_DIV, sx, s8, 32, true);
+    let sr = ts.arith(T_REM, sx, s8, 32, true);
+    let neg7 = ts.int(wide(-7), 32, true);
+    let zero = ts.int(wide(0), 32, true);
+    let eq_x = ts.cmp(T_EQ, sx, neg7);
+    let eq_q = ts.cmp(T_EQ, sq, zero);
+    let eq_r = ts.cmp(T_EQ, sr, neg7);
+    let mut lss1 = Vector::<u64>::new();
+    lss1.push(tlit(eq_x, SEL_ATOM, true));
+    lss1.push(tlit(eq_q, SEL_ATOM, false));
+    assert_eq(bits_answer(&ts, &lss1), 1);
+    let mut lss2 = Vector::<u64>::new();
+    lss2.push(tlit(eq_x, SEL_ATOM, true));
+    lss2.push(tlit(eq_r, SEL_ATOM, false));
+    assert_eq(bits_answer(&ts, &lss2), 1);
 }

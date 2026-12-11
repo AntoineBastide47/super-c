@@ -1238,6 +1238,9 @@ fn lk_release_block(e: &LkEnt) {
         slab_free(e.ptr);
         return;
     }
+    if large_free_if_ours(e.ptr) {
+        return;
+    }
     lk_release_c_block(e);
 }
 
@@ -1950,6 +1953,8 @@ unsafe fn lk_malloc_slow(n: usize, site: *mut void) *mut void {
         slab_alloc_or_c(n)
     } else if !lk_held() && n <= MED_MAX_BLOCK {
         slab_med_alloc_or_c(n, 16)
+    } else if !lk_held() {
+        large_alloc(n, 16)
     } else {
         unsafe c_malloc(n)
     };
@@ -1972,7 +1977,7 @@ unsafe fn lk_malloc(n: usize) *mut void {
         if n <= MED_MAX_BLOCK {
             return slab_med_alloc(n, 16);
         }
-        return unsafe c_malloc(n);
+        return large_alloc(n, 16);
     }
     return unsafe lk_malloc_slow(n, return_address());
 }
@@ -1997,6 +2002,10 @@ unsafe fn lk_calloc(count: usize, n: usize) *mut void {
                 }
                 return p;
             }
+            return large_alloc(total, 16);
+        }
+        if count != 0 && n <= ~0usize / count {
+            return large_alloc(count * n, 16);
         }
         return unsafe c_calloc(count, n);
     }
@@ -2004,7 +2013,11 @@ unsafe fn lk_calloc(count: usize, n: usize) *mut void {
         return unsafe c_calloc(count, n);
     }
     let site = return_address();
-    let p = unsafe c_calloc(count, n);
+    let p = if !lk_held() && count != 0 && n != 0 && n <= ~0usize / count && count * n > MED_MAX_BLOCK {
+        large_alloc(count * n, 16)
+    } else {
+        unsafe c_calloc(count, n)
+    };
     if p != null {
         lk_track(p, count * n, site, 0); // calloc fails on an overflowing product
     }
@@ -2019,6 +2032,8 @@ unsafe fn lk_aligned_alloc_slow(n: usize, align: usize, site: *mut void) *mut vo
         slab_alloc_aligned_or_c(n, align)
     } else if !lk_held() && align <= SLAB_SIZE && n <= MED_MAX_BLOCK {
         slab_med_alloc_or_c(n, align)
+    } else if !lk_held() {
+        large_alloc(n, align)
     } else {
         aligned_block(n, align)
     };
@@ -2039,7 +2054,7 @@ unsafe fn lk_aligned_alloc(n: usize, align: usize) *mut void {
         if align <= SLAB_SIZE && n <= MED_MAX_BLOCK {
             return slab_med_alloc(n, align);
         }
-        return aligned_block(n, align);
+        return large_alloc(n, align);
     }
     return unsafe lk_aligned_alloc_slow(n, align, return_address());
 }
@@ -2068,11 +2083,14 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
     let track = lk_on();
     let use_slab = !lk_held() && n <= SLAB_MAX_BLOCK;
     let use_med = !lk_held() && n > SLAB_MAX_BLOCK && n <= MED_MAX_BLOCK;
+    let use_large = !lk_held() && n > MED_MAX_BLOCK;
     if p == null {
         let q = if use_slab {
             slab_alloc_or_c(n)
         } else if use_med {
             slab_med_alloc_or_c(n, 16)
+        } else if use_large {
+            large_alloc(n, 16)
         } else {
             unsafe c_malloc(n)
         };
@@ -2128,6 +2146,8 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
             slab_alloc_or_c(n)
         } else if use_med {
             slab_med_alloc_or_c(n, 16)
+        } else if use_large {
+            large_alloc(n, 16)
         } else {
             unsafe c_malloc(n)
         };
@@ -2165,7 +2185,12 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
             slab_realloc(p, n)
         }
     } else {
-        unsafe c_realloc(p, n)
+        let mut lq: *mut void = null;
+        if large_realloc_if_ours(p, n, lk_held(), &mut lq) {
+            lq
+        } else {
+            unsafe c_realloc(p, n)
+        }
     };
     if q != null && track && lk_get() >= 2 {
         let e = lk_capture(q, n, site);
@@ -2208,10 +2233,14 @@ unsafe fn lk_realloc(p: *mut void, n: usize) *mut void {
             if n <= MED_MAX_BLOCK {
                 return slab_med_alloc(n, 16);
             }
-            return unsafe c_malloc(n);
+            return large_alloc(n, 16);
         }
         if slab_is_ours_fast(p) {
             return slab_realloc(p, n);
+        }
+        let mut lq: *mut void = null;
+        if large_realloc_if_ours(p, n, false, &mut lq) {
+            return lq;
         }
         return unsafe c_realloc(p, n);
     }
@@ -2309,14 +2338,14 @@ unsafe fn lk_free_sized_slow(p: *mut void, n: usize, site: *mut void) {
     if slab_is_ours(p) {
         slab_free(p);
     } else {
-        unsafe c_free(p);
+        large_free_or_c(p, false);
     }
 }
 
 // A block of `n` bytes, as its owner sized it (std's `Global::dealloc`), freed: returned to its native slab
-// (or to the C allocator when larger than `MED_MAX_BLOCK` or allocated while held). Under the tracker it
-// first checks that the owner's size is not larger than recorded for the block, and a tracked block enters
-// the freed history before returning to its slab.
+// (or to the OS large-block tier when larger than `MED_MAX_BLOCK`, or to the C allocator when allocated
+// while held). Under the tracker it first checks that the owner's size is not larger than recorded for the
+// block, and a tracked block enters the freed history before returning to its slab.
 @export("sc_lk_free_sized")
 @noinline
 unsafe fn lk_free_sized(p: *mut void, n: usize) {
@@ -2332,7 +2361,7 @@ unsafe fn lk_free_sized(p: *mut void, n: usize) {
             slab_med_free_or_c(p, false);
             return;
         }
-        unsafe c_free(p);
+        large_free_or_c(p, false);
         return;
     }
     unsafe lk_free_sized_slow(p, n, return_address());
@@ -2469,6 +2498,14 @@ fn lk_cache_hold(on: i32) {
 @export("sc_lk_trim")
 fn lk_trim() {
     slab_trim();
+}
+
+// Release physical pages in the unused tail `[keep_bytes .. cap_bytes)` of a large OS allocation
+// without freeing its virtual range so reusable worker buffers stop free+regrow churn without
+// pinning RSS.
+@export("sc_lk_decommit_tail")
+fn lk_decommit_tail(p: *mut void, keep_bytes: usize, cap_bytes: usize) {
+    large_decommit_tail(p, keep_bytes, cap_bytes);
 }
 
 // Size class index `0..SLAB_CLASSES` for `n0 <= SLAB_MAX_BLOCK` (`0` takes class `0`).
@@ -4184,11 +4221,7 @@ fn slab_free_or_c_slow(p: *mut void, mut heap: *mut ScHeap, aligned: bool) {
         }
     }
     if !ours && !slab_is_ours(p) {
-        if aligned {
-            aligned_release(p);
-        } else {
-            unsafe c_free(p);
-        }
+        large_free_or_c(p, aligned);
         return;
     }
     if (p as usize & SLAB_MASK) == 0 {
@@ -4359,7 +4392,7 @@ fn slab_realloc(p: *mut void, n: usize) *mut void {
     } else if n <= MED_MAX_BLOCK {
         slab_med_alloc(n, 16)
     } else {
-        unsafe c_malloc(n)
+        large_alloc(n, 16)
     };
     if q == null {
         return null;
@@ -4419,6 +4452,364 @@ fn slab_trim() {
 @platform(wasm)
 fn slab_trim() {}
 
+// ---- direct OS large-block allocator (> MED_MAX_BLOCK = 65536 bytes) ----
+// Serves allocations larger than 64 KiB directly from OS virtual memory (`mmap`/`munmap` on POSIX,
+// `VirtualAlloc`/`VirtualFree` on Windows) so freed large buffers drop from process physical footprint
+// immediately instead of accumulating in C malloc empty magazines.
+
+@platform(macos | ios)
+const LARGE_PAGE: usize = 16384;
+@platform(linux | android | windows)
+const LARGE_PAGE: usize = 4096;
+
+@platform(macos | ios | linux | android | windows)
+struct LargeEnt {
+    ptr: *mut void,
+    map_len: usize,
+    req_len: usize,
+}
+
+@platform(macos | ios | linux | android | windows)
+static mut LARGE_LOCK: i32 = 0;
+@platform(macos | ios | linux | android | windows)
+static mut LARGE_LIVE: usize = 0;
+@platform(macos | ios | linux | android | windows)
+static mut LARGE_TAB: *mut LargeEnt = null;
+@platform(macos | ios | linux | android | windows)
+static mut LARGE_CAP: usize = 0;
+@platform(macos | ios | linux | android | windows)
+static mut LARGE_LEN: usize = 0;
+@platform(macos | ios | linux | android | windows)
+static mut LARGE_TOMB: usize = 0;
+
+@platform(macos | ios | linux | android)
+fn large_os_alloc(map_len: usize, align: usize) *mut void {
+    if align <= LARGE_PAGE {
+        let raw = unsafe mmap(null, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if raw as isize == -1 {
+            return null;
+        }
+        return raw;
+    }
+    if map_len > ~0usize - align {
+        return null;
+    }
+    let raw = unsafe mmap(null, map_len + align, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if raw as isize == -1 {
+        return null;
+    }
+    let addr = raw as usize;
+    let mask = align - 1;
+    let base = addr + mask & ~mask;
+    let head = base - addr;
+    if head != 0 {
+        unsafe munmap(raw, head);
+    }
+    let tail = align - head;
+    if tail != 0 {
+        unsafe munmap(addr_mut::<void>(base + map_len), tail);
+    }
+    return addr_mut::<void>(base);
+}
+
+@platform(windows)
+fn large_os_alloc(map_len: usize, align: usize) *mut void {
+    if align > 65536 {
+        return null;
+    }
+    return unsafe VirtualAlloc(null, map_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+
+@platform(macos | ios | linux | android)
+fn large_os_free(p: *mut void, map_len: usize) {
+    unsafe munmap(p, map_len);
+}
+
+@platform(windows)
+fn large_os_free(p: *mut void, _map_len: usize) {
+    let _ = unsafe VirtualFree(p, 0, MEM_RELEASE);
+}
+
+@platform(macos | ios)
+fn large_os_decommit_range(p: *mut void, len: usize) {
+    unsafe madvise(p, len, MADV_FREE_REUSABLE);
+}
+
+@platform(linux | android)
+fn large_os_decommit_range(p: *mut void, len: usize) {
+    unsafe madvise(p, len, MADV_DONTNEED);
+}
+
+@platform(windows)
+fn large_os_decommit_range(p: *mut void, len: usize) {
+    let _ = unsafe VirtualAlloc(p, len, 0x00080000u32, PAGE_READWRITE); // MEM_RESET
+}
+
+@platform(macos | ios | linux | android | windows)
+fn large_decommit_tail(p: *mut void, keep_bytes: usize, cap_bytes: usize) {
+    if p == null || lk_held() || cap_bytes <= MED_MAX_BLOCK || keep_bytes >= cap_bytes {
+        return;
+    }
+    let mask = LARGE_PAGE - 1;
+    if (p as usize & mask) != 0 {
+        return;
+    }
+    let start_off = keep_bytes + mask & ~mask;
+    let end_off = cap_bytes & ~mask;
+    if end_off <= start_off {
+        return;
+    }
+    large_os_decommit_range(addr_mut::<void>(p as usize + start_off), end_off - start_off);
+}
+
+@platform(wasm)
+fn large_decommit_tail(_p: *mut void, _keep_bytes: usize, _cap_bytes: usize) {}
+
+@platform(macos | ios | linux | android | windows)
+fn large_rehash() bool {
+    let old_tab = unsafe LARGE_TAB;
+    let old_cap = unsafe LARGE_CAP;
+    let new_cap = if old_cap == 0 {
+        512usize
+    } else if unsafe LARGE_LEN * 2 >= old_cap {
+        old_cap * 2
+    } else {
+        old_cap
+    };
+    let raw = lk_table_new(new_cap * sizeof(LargeEnt));
+    if raw == null {
+        return false;
+    }
+    let new_tab = raw as *mut LargeEnt;
+    let mask = new_cap - 1;
+    let tomb = addr_mut::<void>(1);
+    for i in 0..old_cap {
+        let e = unsafe *(old_tab + i);
+        if e.ptr != null && e.ptr != tomb {
+            let mut idx = lk_hash(e.ptr) & mask;
+            for _ in 0..new_cap {
+                let dst = unsafe {
+                    new_tab + idx
+                };
+                if unsafe (*dst).ptr == null {
+                    unsafe *dst = e;
+                    break;
+                }
+                idx = idx + 1 & mask;
+            }
+        }
+    }
+    unsafe {
+        LARGE_TAB = new_tab;
+        LARGE_CAP = new_cap;
+        LARGE_TOMB = 0;
+    }
+    if old_tab != null {
+        lk_table_free(old_tab, old_cap * sizeof(LargeEnt));
+    }
+    return true;
+}
+
+@platform(macos | ios | linux | android | windows)
+fn large_find_slot(p: *const void) *mut LargeEnt {
+    let cap = unsafe LARGE_CAP;
+    if cap == 0 {
+        return null;
+    }
+    let tab = unsafe LARGE_TAB;
+    let mask = cap - 1;
+    let mut idx = lk_hash(p) & mask;
+    for _ in 0..cap {
+        let s = unsafe {
+            tab + idx
+        };
+        let sp = unsafe (*s).ptr;
+        if sp == null {
+            return null;
+        }
+        if sp == p {
+            return s;
+        }
+        idx = idx + 1 & mask;
+    }
+    return null;
+}
+
+@platform(macos | ios | linux | android | windows)
+@noinline
+fn large_alloc(n: usize, align: usize) *mut void {
+    let a = if align < 16 {
+        16usize
+    } else {
+        align
+    };
+    if n > ~0usize - LARGE_PAGE {
+        return null;
+    }
+    let map_len = n + (LARGE_PAGE - 1) & ~(LARGE_PAGE - 1);
+    let p = large_os_alloc(map_len, a);
+    if p == null {
+        if a > 65536 {
+            return aligned_block(n, a);
+        }
+        return null;
+    }
+    slab_lock(unsafe &mut LARGE_LOCK);
+    let cap = unsafe LARGE_CAP;
+    if cap == 0 || (unsafe LARGE_LEN + unsafe LARGE_TOMB + 1) * 10 >= cap * 7 {
+        if !large_rehash() {
+            slab_unlock(unsafe &mut LARGE_LOCK);
+            large_os_free(p, map_len);
+            return null;
+        }
+    }
+    let tab = unsafe LARGE_TAB;
+    let cap2 = unsafe LARGE_CAP;
+    let mask = cap2 - 1;
+    let tomb = addr_mut::<void>(1);
+    let mut idx = lk_hash(p) & mask;
+    let mut first_tomb: *mut LargeEnt = null;
+    for _ in 0..cap2 {
+        let s = unsafe {
+            tab + idx
+        };
+        let sp = unsafe (*s).ptr;
+        if sp == null {
+            let dst = if first_tomb != null {
+                unsafe LARGE_TOMB -= 1;
+                first_tomb
+            } else {
+                s
+            };
+            unsafe *dst = LargeEnt { ptr: p, map_len: map_len, req_len: n };
+            unsafe LARGE_LEN += 1;
+            unsafe atomic_store_usize(&mut LARGE_LIVE, unsafe LARGE_LEN, RELEASE);
+            slab_unlock(unsafe &mut LARGE_LOCK);
+            return p;
+        }
+        if sp == tomb && first_tomb == null {
+            first_tomb = s;
+        }
+        idx = idx + 1 & mask;
+    }
+    slab_unlock(unsafe &mut LARGE_LOCK);
+    large_os_free(p, map_len);
+    return null;
+}
+
+@platform(wasm)
+fn large_alloc(n: usize, align: usize) *mut void {
+    return if align > 16 {
+        aligned_block(n, align)
+    } else {
+        unsafe c_malloc(n)
+    };
+}
+
+@platform(macos | ios | linux | android | windows)
+fn large_free_if_ours(p: *mut void) bool {
+    if (p as usize & 4095) != 0 || unsafe atomic_load_usize(&LARGE_LIVE, ACQUIRE) == 0 {
+        return false;
+    }
+    slab_lock(unsafe &mut LARGE_LOCK);
+    let s = large_find_slot(p);
+    if s == null {
+        slab_unlock(unsafe &mut LARGE_LOCK);
+        return false;
+    }
+    let map_len = unsafe (*s).map_len;
+    unsafe {
+        (*s).ptr = addr_mut::<void>(1);
+        (*s).map_len = 0;
+        (*s).req_len = 0;
+        LARGE_LEN -= 1;
+        LARGE_TOMB += 1;
+        atomic_store_usize(&mut LARGE_LIVE, LARGE_LEN, RELEASE);
+    }
+    slab_unlock(unsafe &mut LARGE_LOCK);
+    large_os_free(p, map_len);
+    return true;
+}
+
+@platform(wasm)
+fn large_free_if_ours(_p: *mut void) bool {
+    return false;
+}
+
+@platform(macos | ios | linux | android | windows)
+@noinline
+fn large_free_or_c(p: *mut void, aligned: bool) {
+    if large_free_if_ours(p) {
+        return;
+    }
+    if aligned {
+        aligned_release(p);
+    } else {
+        unsafe c_free(p);
+    }
+}
+
+@platform(wasm)
+fn large_free_or_c(p: *mut void, aligned: bool) {
+    if aligned {
+        aligned_release(p);
+    } else {
+        unsafe c_free(p);
+    }
+}
+
+@platform(macos | ios | linux | android | windows)
+@noinline
+fn large_realloc_if_ours(p: *mut void, n: usize, held: bool, out: *mut *mut void) bool {
+    if (p as usize & 4095) != 0 || unsafe atomic_load_usize(&LARGE_LIVE, ACQUIRE) == 0 {
+        return false;
+    }
+    slab_lock(unsafe &mut LARGE_LOCK);
+    let s = large_find_slot(p);
+    if s == null {
+        slab_unlock(unsafe &mut LARGE_LOCK);
+        return false;
+    }
+    let old_map = unsafe (*s).map_len;
+    let old_req = unsafe (*s).req_len;
+    if !held && n > MED_MAX_BLOCK && n <= old_map && n >= old_map >> 1 {
+        unsafe (*s).req_len = n;
+        slab_unlock(unsafe &mut LARGE_LOCK);
+        unsafe *out = p;
+        return true;
+    }
+    slab_unlock(unsafe &mut LARGE_LOCK);
+    let q = if held {
+        unsafe c_malloc(n)
+    } else if n <= SLAB_MAX_BLOCK {
+        slab_alloc_fast(n)
+    } else if n <= MED_MAX_BLOCK {
+        slab_med_alloc(n, 16)
+    } else {
+        large_alloc(n, 16)
+    };
+    if q == null {
+        unsafe *out = null;
+        return true;
+    }
+    let copy_n = if old_req < n {
+        old_req
+    } else {
+        n
+    };
+    if copy_n != 0 {
+        unsafe c_memcpy(q, p, copy_n);
+    }
+    let _ = large_free_if_ours(p);
+    unsafe *out = q;
+    return true;
+}
+
+@platform(wasm)
+fn large_realloc_if_ours(_p: *mut void, _n: usize, _held: bool, _out: *mut *mut void) bool {
+    return false;
+}
+
 // Reset global spinlocks and discard potentially torn global idle lists in a forked child.
 @platform(macos | ios | linux | android | windows)
 fn slab_fork_child_reset() {
@@ -4426,6 +4817,7 @@ fn slab_fork_child_reset() {
     unsafe SLAB_ARENA_LOCK = 0;
     unsafe SLAB_ABANDONED_LOCK = 0;
     unsafe SLAB_HEAP_LOCK = 0;
+    unsafe LARGE_LOCK = 0;
     unsafe SLAB_WARM_HEAD = null;
     unsafe SLAB_WARM_N = 0;
     unsafe SLAB_RETIRED_HEAPS = null;

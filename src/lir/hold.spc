@@ -214,6 +214,10 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
     let mut sigs = Map::<u32, u32>::new();
     // The package's bodies the record holds, with their own symbols, messages and line files.
     let mut lent = Vector::<Lent>::new();
+    let mut sig_map = Vector::<u64>::new();
+    let mut seen_emit = Set::<u32>::new();
+    let mut seen_pm = Set::<u32>::new();
+    let mut addr = Vector::<bool>::new();
     for q in 0..us.fs.at(u).len() {
         let s = us.fs.at(u)[q];
         let sy = pk.syms[s as usize];
@@ -254,15 +258,14 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
             pm_calls: Vector::<u32>::new(),
             emit_refs: Vector::<u32>::new(),
             // An inlinable function's is its body (`take_inlined`).
-            body: if ok {
-                Body::empty()
-            } else {
-                pk.bodies[k as usize].signature_only()
-            },
+            body: Body::empty(),
             refs: Vector::<HRef>::new(),
             ka: (key >> 64) as u64,
             kb: key as u64,
         };
+        if !ok {
+            pk.bodies[k as usize].signature_only_into(&mut f.body, &mut sig_map);
+        }
         if sy.span != NONE {
             let n = pk.spans[sy.span as usize] as usize;
             f.spans.extend_from_slice(pk.spans[sy.span as usize + 1..sy.span as usize + 1 + n]);
@@ -276,8 +279,8 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
         // Record the exact post-optimization function references emitted in this body's object file:
         // `pm_calls` for `preserve_most` calls (`Sym.rare_callee`), `emit_refs` for normal calls,
         // `O_SYMADDR`, and `O_ASM` symbols, so incremental replay matches a clean build byte-for-byte.
-        let mut seen_emit = Set::<u32>::new();
-        let mut seen_pm = Set::<u32>::new();
+        seen_emit.clear();
+        seen_pm.clear();
         let pb = &pk.bodies[k as usize];
         let mut has_asm = false;
         for i in 0..pb.insts.len() {
@@ -319,7 +322,6 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
         }
         if ok {
             let (b, of_pk) = r.take_inlined(pk, k);
-            let mut addr = Vector::<bool>::new();
             fill(&mut addr, b.syms.len(), false);
             for i in 0..b.insts.len() {
                 if b.insts[i].op == O_SYMADDR {

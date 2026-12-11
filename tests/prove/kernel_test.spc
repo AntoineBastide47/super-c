@@ -4,73 +4,62 @@ import ast::ast as *;
 import prove::terms as *;
 import prove::kernel as *;
 
-// The checker at the narrow numbers' width.
-const B: usize = NUM_NARROW;
-
 // The builders' `which` for the valid proof; another value changes one part of it.
 const VALID: u32 = 0;
 
-fn row(st: &mut Stated<B>, terms: &Vector<LinTerm<B>>, k: i64) {
+fn row(st: &mut Stated, terms: &Vector<LinTerm>, k: i64) {
     let start = st.pool.len() as u32;
     st.pool.extend_copy(terms);
-    st.rows.push(Row::<B> { k: wide::<B>(k), start: start, len: terms.len() as u32 });
+    st.rows.push(Row { k: wide(k), start: start, len: terms.len() as u32 });
 }
 
 // The row `c * x + k <= 0`.
-fn row1(st: &mut Stated<B>, c: i64, x: u32, k: i64) {
-    let mut v = Vector::<LinTerm<B>>::new();
-    v.push(LinTerm::<B> { c: wide::<B>(c), atom: x });
+fn row1(st: &mut Stated, c: i64, x: u32, k: i64) {
+    let mut v = Vector::<LinTerm>::new();
+    v.push(LinTerm { c: wide(c), atom: x });
     row(st, &v, k);
 }
 
-const fn mult(m: i64, i: u32, kind: u8) Mult<B> {
-    return Mult::<B> { m: wide::<B>(m), r: RowRef { i: i, kind: kind } };
+fn mult(m: i64, i: u32, kind: u8) Mult {
+    return Mult { m: wide(m), r: RowRef { i: i, kind: kind } };
 }
 
-fn leaf(pf: &mut Proof<B>, ms: &Vector<Mult<B>>) u32 {
+fn leaf(pf: &mut Proof, ms: &Vector<Mult>) u32 {
     let start = pf.mults.len() as u32;
     pf.mults.extend_copy(ms);
     pf.nodes.push(
-        TreeNode::<B> {
-            v: i128::zero(),
-            atom: NONE,
-            left: NONE,
-            right: NONE,
-            ms: start,
-            mn: ms.len() as u32,
-            kind: N_LEAF,
-        },
+        TreeNode { v: Num::zero(), atom: NONE, left: NONE, right: NONE, ms: start, mn: ms.len() as u32, kind: N_LEAF },
     );
     return (pf.nodes.len() - 1) as u32;
 }
 
-fn leaf2(pf: &mut Proof<B>, a: Mult<B>, b: Mult<B>) u32 {
-    let mut ms = Vector::<Mult<B>>::new();
+fn leaf2(pf: &mut Proof, a: Mult, b: Mult) u32 {
+    let mut ms = Vector::<Mult>::new();
     ms.push(a);
     ms.push(b);
     return leaf(pf, &ms);
 }
 
 // End the proof with a tree over the facts [0, upto).
-fn end_tree(pf: &mut Proof<B>, root: u32, upto: u32) {
+fn end_tree(pf: &mut Proof, root: u32, upto: u32) {
     pf.trees.push(Tree { root: root, ha: NONE, hb: NONE, upto: upto });
     pf.end = X_LA;
     pf.p = (pf.trees.len() - 1) as u32;
 }
 
-fn accepts(tm: &Terms<B>, st: &Stated<B>, pf: &Proof<B>) bool {
-    let mut k = Kernel::<B>::new();
+fn accepts(tm: &Terms, st: &Stated, pf: &Proof) bool {
+    let mut k = Kernel::new();
     return k.check(tm, st, pf);
 }
 
 // `x <= 1` and `x >= 2`: their sum is `1 <= 0`.
 fn farkas(which: u32) bool {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(32, false);
-    let mut st = Stated::<B>::new();
+    let mut st = Stated::new();
     row1(&mut st, 1, x, -1);
     row1(&mut st, -1, x, 2);
-    let mut pf = Proof::<B>::new();
+    let mut pf = Proof::new();
     let n = leaf2(
         &mut pf,
         mult(pick(which == 1, 2i64, 1), pick(which == 2, 5u32, 0), RW_IN),
@@ -99,23 +88,15 @@ fn farkas_leaves() {
 
 // The rows of `farkas`, refuted below a split of `x` at 1: each leaf takes its own side's bound.
 fn split(which: u32) bool {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(8, false);
     let flag = tm.var(W_BOOL, false);
-    let mut st = Stated::<B>::new();
+    let mut st = Stated::new();
     row1(&mut st, 1, x, -1);
     row1(&mut st, -1, x, 2);
-    let mut pf = Proof::<B>::new();
+    let mut pf = Proof::new();
     pf.nodes.push(
-        TreeNode::<B> {
-            v: wide::<B>(1),
-            atom: pick(which == 3, flag, x),
-            left: 1,
-            right: 2,
-            ms: 0,
-            mn: 0,
-            kind: N_SPLIT,
-        },
+        TreeNode { v: wide(1), atom: pick(which == 3, flag, x), left: 1, right: 2, ms: 0, mn: 0, kind: N_SPLIT },
     );
     // Left, `x <= 1`, with `x >= 2`; right, `x >= 2`, with `x <= 1`.
     let _ = leaf2(&mut pf, mult(1, 0, RW_SPLIT_LO), mult(1, 1, RW_IN));
@@ -150,33 +131,25 @@ fn split_trees() {
 // `y >= 3`, `y <= 3` and `x * y >= 3 * x + 1`: splits of `y` at 2 and 3 leave the middle leaf `y` 3 only,
 // where the product is `3 * x` (`RW_FIX_LE`) and the last row sums with it to `1 <= 0`.
 fn fixed_product(which: u32) bool {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(8, false);
     let y = tm.var(8, false);
     let p = tm.arith(T_MUL, x, y, 16, false);
     let o = pick(tm.at(p).b == y, 1u32, 0);
-    let mut st = Stated::<B>::new();
+    let mut st = Stated::new();
     row1(&mut st, -1, y, 3);
     row1(&mut st, 1, y, -3);
-    let mut v = Vector::<LinTerm<B>>::new();
+    let mut v = Vector::<LinTerm>::new();
     let ge = which == 4 || which == 5;
-    v.push(LinTerm::<B> { c: wide::<B>(pick(ge, 1i64, -1)), atom: p });
-    v.push(LinTerm::<B> { c: wide::<B>(pick(ge, -3i64, 3)), atom: x });
+    v.push(LinTerm { c: wide(pick(ge, 1i64, -1)), atom: p });
+    v.push(LinTerm { c: wide(pick(ge, -3i64, 3)), atom: x });
     row(&mut st, &v, 1);
-    let mut pf = Proof::<B>::new();
-    pf.nodes.push(TreeNode::<B> { v: wide::<B>(2), atom: y, left: 1, right: 2, ms: 0, mn: 0, kind: N_SPLIT });
+    let mut pf = Proof::new();
+    pf.nodes.push(TreeNode { v: wide(2), atom: y, left: 1, right: 2, ms: 0, mn: 0, kind: N_SPLIT });
     let _ = leaf2(&mut pf, mult(1, 0, RW_SPLIT_LO), mult(1, 0, RW_IN));
     // At 4 the left side leaves `y` 3 or 4.
     pf.nodes.push(
-        TreeNode::<B> {
-            v: wide::<B>(pick(which == 1, 4i64, 3)),
-            atom: y,
-            left: 3,
-            right: 4,
-            ms: 0,
-            mn: 0,
-            kind: N_SPLIT,
-        },
+        TreeNode { v: wide(pick(which == 1, 4i64, 3)), atom: y, left: 3, right: 4, ms: 0, mn: 0, kind: N_SPLIT },
     );
     let fi = if which == 2 {
         p << 1 | 1 - o
@@ -209,23 +182,23 @@ fn products_of_fixed_operands() {
 // `a <= c`, `b >= 0` and `a * b >= c * b + 1`: the product of the first two rows is `a * b - c * b <= 0`
 // (`RW_PROD`), which sums with the last to `1 <= 0`.
 fn row_product(which: u32) bool {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let a = tm.var(8, false);
     let b = tm.var(8, false);
     let c = tm.var(8, false);
     let p1 = tm.arith(T_MUL, a, b, 16, false);
     let p2 = tm.arith(T_MUL, c, b, 16, false);
-    let mut st = Stated::<B>::new();
-    let mut v = Vector::<LinTerm<B>>::new();
-    v.push(LinTerm::<B> { c: wide::<B>(1), atom: a });
-    v.push(LinTerm::<B> { c: wide::<B>(-1), atom: c });
+    let mut st = Stated::new();
+    let mut v = Vector::<LinTerm>::new();
+    v.push(LinTerm { c: wide(1), atom: a });
+    v.push(LinTerm { c: wide(-1), atom: c });
     row(&mut st, &v, 0);
     row1(&mut st, -1, b, 0);
     v.clear();
-    v.push(LinTerm::<B> { c: wide::<B>(-1), atom: p1 });
-    v.push(LinTerm::<B> { c: wide::<B>(1), atom: p2 });
+    v.push(LinTerm { c: wide(-1), atom: p1 });
+    v.push(LinTerm { c: wide(1), atom: p2 });
     row(&mut st, &v, 1);
-    let mut pf = Proof::<B>::new();
+    let mut pf = Proof::new();
     pf.monos.push(p1);
     if which != 1 {
         pf.monos.push(p2);
@@ -247,7 +220,7 @@ fn products_of_rows() {
 
 // `x == y` and `f(x) < f(y)`: the congruence `f(x) == f(y)` as rows refutes the branch.
 fn congruence(which: u32) bool {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(32, false);
     let y = tm.var(32, false);
     let z = tm.var(32, false);
@@ -257,14 +230,14 @@ fn congruence(which: u32) bool {
     xs.clear();
     xs.push(y);
     let fy = tm.call(pick(which == 1, 8u64, 7), &xs, 32, false);
-    let mut st = Stated::<B>::new();
+    let mut st = Stated::new();
     st.eqs.push(pick(which == 2, z, x) as u64 << 32 | y as u64);
     // f(x) - f(y) + 1 <= 0
-    let mut v = Vector::<LinTerm<B>>::new();
-    v.push(LinTerm::<B> { c: i128::one(), atom: fx });
-    v.push(LinTerm::<B> { c: wide::<B>(-1), atom: fy });
+    let mut v = Vector::<LinTerm>::new();
+    v.push(LinTerm { c: Num::one(), atom: fx });
+    v.push(LinTerm { c: wide(-1), atom: fy });
     row(&mut st, &v, 1);
-    let mut pf = Proof::<B>::new();
+    let mut pf = Proof::new();
     pf.facts.push(Fact { a: x, b: y, p: 0, q: NONE, kind: F_IN });
     pf.cargs.push(0);
     pf.facts.push(Fact { a: fx, b: fy, p: 0, q: 1, kind: F_CONG });
@@ -278,7 +251,7 @@ fn congruence(which: u32) bool {
 // the other order of a commuting operation (4: `x == w`, `y == z`), or with no fact (5, and 6 for a
 // quotient, which does not commute), against `x * y < z * w`.
 fn commuted(which: u32) bool {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(32, false);
     let y = tm.var(32, false);
     let z = tm.var(32, false);
@@ -286,18 +259,18 @@ fn commuted(which: u32) bool {
     let op = pick(which == 6, T_DIV, T_MUL);
     let m1 = tm.arith(op, x, y, 64, false);
     let m2 = tm.arith(op, z, w, 64, false);
-    let mut st = Stated::<B>::new();
+    let mut st = Stated::new();
     let joined = which == VALID || which == 4;
     if joined {
         st.eqs.push(x as u64 << 32 | pick(which == 4, w, z) as u64);
         st.eqs.push(y as u64 << 32 | pick(which == 4, z, w) as u64);
     }
     // m1 - m2 + 1 <= 0
-    let mut v = Vector::<LinTerm<B>>::new();
-    v.push(LinTerm::<B> { c: i128::one(), atom: m1 });
-    v.push(LinTerm::<B> { c: wide::<B>(-1), atom: m2 });
+    let mut v = Vector::<LinTerm>::new();
+    v.push(LinTerm { c: Num::one(), atom: m1 });
+    v.push(LinTerm { c: wide(-1), atom: m2 });
     row(&mut st, &v, 1);
-    let mut pf = Proof::<B>::new();
+    let mut pf = Proof::new();
     if joined {
         pf.facts.push(Fact { a: x, b: pick(which == 4, w, z), p: 0, q: NONE, kind: F_IN });
         pf.facts.push(Fact { a: y, b: pick(which == 4, z, w), p: 1, q: NONE, kind: F_IN });
@@ -329,7 +302,7 @@ fn congruence_facts() {
 // `x <= y` and `y <= x` imply `x == y` (two trees, one per direction), so `f(x) == f(y)`, against
 // `f(x) < f(y)`.
 fn implied(which: u32) bool {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(32, false);
     let y = tm.var(32, false);
     let mut xs = Vector::<u32>::new();
@@ -338,20 +311,20 @@ fn implied(which: u32) bool {
     xs.clear();
     xs.push(y);
     let fy = tm.call(7, &xs, 32, false);
-    let mut st = Stated::<B>::new();
-    let mut v = Vector::<LinTerm<B>>::new();
-    v.push(LinTerm::<B> { c: i128::one(), atom: x });
-    v.push(LinTerm::<B> { c: wide::<B>(-1), atom: y });
+    let mut st = Stated::new();
+    let mut v = Vector::<LinTerm>::new();
+    v.push(LinTerm { c: Num::one(), atom: x });
+    v.push(LinTerm { c: wide(-1), atom: y });
     row(&mut st, &v, 0); // x - y <= 0
     v.clear();
-    v.push(LinTerm::<B> { c: wide::<B>(-1), atom: x });
-    v.push(LinTerm::<B> { c: i128::one(), atom: y });
+    v.push(LinTerm { c: wide(-1), atom: x });
+    v.push(LinTerm { c: Num::one(), atom: y });
     row(&mut st, &v, 0); // y - x <= 0
     v.clear();
-    v.push(LinTerm::<B> { c: i128::one(), atom: fx });
-    v.push(LinTerm::<B> { c: wide::<B>(-1), atom: fy });
+    v.push(LinTerm { c: Num::one(), atom: fx });
+    v.push(LinTerm { c: wide(-1), atom: fy });
     row(&mut st, &v, 1); // f(x) - f(y) + 1 <= 0
-    let mut pf = Proof::<B>::new();
+    let mut pf = Proof::new();
     // x < y, x - y + 1 <= 0, with y - x <= 0; y < x with x - y <= 0.
     let n1 = leaf2(&mut pf, mult(1, NONE, RW_HYP), mult(1, 1, RW_IN));
     pf.trees.push(Tree { root: n1, ha: x, hb: y, upto: 0 });
@@ -374,28 +347,28 @@ fn implied_equalities() {
 // `x == 2 * y + 1` and `x == 2 * z`: each cut, the sum of one row of each equality divided by 2, and
 // the two cuts sum to `1 <= 0`.
 fn cuts(which: u32) bool {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(32, false);
     let y = tm.var(32, false);
     let z = tm.var(32, false);
-    let mut st = Stated::<B>::new();
-    let mut v = Vector::<LinTerm<B>>::new();
-    v.push(LinTerm::<B> { c: i128::one(), atom: x });
-    v.push(LinTerm::<B> { c: wide::<B>(-2), atom: y });
+    let mut st = Stated::new();
+    let mut v = Vector::<LinTerm>::new();
+    v.push(LinTerm { c: Num::one(), atom: x });
+    v.push(LinTerm { c: wide(-2), atom: y });
     row(&mut st, &v, -1); // x - 2y - 1 <= 0
     v.clear();
-    v.push(LinTerm::<B> { c: wide::<B>(-1), atom: x });
-    v.push(LinTerm::<B> { c: wide::<B>(2), atom: y });
+    v.push(LinTerm { c: wide(-1), atom: x });
+    v.push(LinTerm { c: wide(2), atom: y });
     row(&mut st, &v, 1); // -x + 2y + 1 <= 0
     v.clear();
-    v.push(LinTerm::<B> { c: i128::one(), atom: x });
-    v.push(LinTerm::<B> { c: wide::<B>(-2), atom: z });
+    v.push(LinTerm { c: Num::one(), atom: x });
+    v.push(LinTerm { c: wide(-2), atom: z });
     row(&mut st, &v, 0); // x - 2z <= 0
     v.clear();
-    v.push(LinTerm::<B> { c: wide::<B>(-1), atom: x });
-    v.push(LinTerm::<B> { c: wide::<B>(2), atom: z });
+    v.push(LinTerm { c: wide(-1), atom: x });
+    v.push(LinTerm { c: wide(2), atom: z });
     row(&mut st, &v, 0); // -x + 2z <= 0
-    let mut pf = Proof::<B>::new();
+    let mut pf = Proof::new();
     // 2y - 2z + 1 <= 0, so y - z + 1 <= 0; -2y + 2z - 1 <= 0, so -y + z <= 0.
     pf.mults.push(mult(1, 2, RW_IN));
     pf.mults.push(mult(pick(which == 1, -1i64, 1), 1, RW_IN));
@@ -417,21 +390,21 @@ fn chvatal_gomory_cuts() {
 
 // Ends on an equality the branch states false: a disequality, opposite literals, two constants.
 fn ends(which: u32) bool {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let p = tm.var(W_OTHER, false);
     let q = tm.var(W_OTHER, false);
     let b1 = tm.var(W_BOOL, false);
     let b2 = tm.var(W_BOOL, false);
-    let one = tm.int(wide::<B>(1), 32, false);
-    let two = tm.int(wide::<B>(pick(which == 4, 1i64, 2)), 32, false);
-    let mut st = Stated::<B>::new();
+    let one = tm.int(wide(1), 32, false);
+    let two = tm.int(wide(pick(which == 4, 1i64, 2)), 32, false);
+    let mut st = Stated::new();
     st.eqs.push(p as u64 << 32 | q as u64);
     st.eqs.push(b1 as u64 << 32 | b2 as u64);
     st.eqs.push(one as u64 << 32 | two as u64);
     st.neqs.push(q as u64 << 32 | p as u64);
     st.lits.push(b1 as u64 << 1 | 1);
     st.lits.push(b2 as u64 << 1 | pick(which == 5, 1u64, 0));
-    let mut pf = Proof::<B>::new();
+    let mut pf = Proof::new();
     let k = if which <= 1 {
         0u32
     } else if which <= 2 || which == 5 {
@@ -473,13 +446,13 @@ fn conflict_ends() {
 // and a new refutation (`begin`) takes them.
 @test
 fn seal_keeps_its_formulas() {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let p = tm.var(W_BOOL, false);
     let q = tm.var(W_BOOL, false);
     let mut hs = Vector::<u32>::new();
     hs.push(p);
     let none = Vector::<u32>::new();
-    let mut kn = Kernel::<B>::new();
+    let mut kn = Kernel::new();
     kn.begin();
     assert(kn.seal(&tm, &hs, p), "the first call");
     assert(kn.seal(&tm, &hs, p), "a call with the same formulas");
@@ -490,10 +463,10 @@ fn seal_keeps_its_formulas() {
 
 // `RW_LO` (`lo - x <= 0`) and `RW_HI` (`x - hi <= 0`) for an unsigned 8-bit atom (`0 <= x <= 255`).
 fn type_bound(which: u32) bool {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(8, false);
     let flag = tm.var(W_BOOL, false);
-    let mut st = Stated::<B>::new();
+    let mut st = Stated::new();
     let hi = which == 1 || which == 3;
     if hi {
         // `x >= 256` (`-x + 256 <= 0`), refuted by `RW_HI` (`x - 255 <= 0`).
@@ -502,7 +475,7 @@ fn type_bound(which: u32) bool {
         // `x <= -1` (`x + 1 <= 0`), refuted by `RW_LO` (`-x <= 0`).
         row1(&mut st, 1, x, 1);
     }
-    let mut pf = Proof::<B>::new();
+    let mut pf = Proof::new();
     let atom = pick(which == 2, flag, x);
     let kind = if hi {
         RW_HI
@@ -524,16 +497,16 @@ fn atom_type_bounds() {
 
 // `RW_EQ_LE` (`a - b <= 0` from fact `a == b`) refutes `a >= b + 1` (`-a + b + 1 <= 0`).
 fn eq_le_row(which: u32) bool {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(32, false);
     let y = tm.var(32, false);
-    let mut st = Stated::<B>::new();
+    let mut st = Stated::new();
     st.eqs.push(x as u64 << 32 | y as u64);
-    let mut v = Vector::<LinTerm<B>>::new();
-    v.push(LinTerm::<B> { c: wide::<B>(-1), atom: x });
-    v.push(LinTerm::<B> { c: i128::one(), atom: y });
+    let mut v = Vector::<LinTerm>::new();
+    v.push(LinTerm { c: wide(-1), atom: x });
+    v.push(LinTerm { c: Num::one(), atom: y });
     row(&mut st, &v, 1);
-    let mut pf = Proof::<B>::new();
+    let mut pf = Proof::new();
     pf.facts.push(Fact { a: x, b: y, p: 0, q: NONE, kind: F_IN });
     let kind = if which == 1 {
         RW_EQ_GE
@@ -547,16 +520,16 @@ fn eq_le_row(which: u32) bool {
 
 // `F_TRANS` joins `x == y` and `y == z` into `x == z`, refuted against `z != x`.
 fn trans_fact(which: u32) bool {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let x = tm.var(W_OTHER, false);
     let y = tm.var(W_OTHER, false);
     let z = tm.var(W_OTHER, false);
     let w = tm.var(W_OTHER, false);
-    let mut st = Stated::<B>::new();
+    let mut st = Stated::new();
     st.eqs.push(x as u64 << 32 | y as u64);
     st.eqs.push(pick(which == 1, w, y) as u64 << 32 | z as u64);
     st.neqs.push(z as u64 << 32 | x as u64);
-    let mut pf = Proof::<B>::new();
+    let mut pf = Proof::new();
     pf.facts.push(Fact { a: x, b: y, p: 0, q: NONE, kind: F_IN });
     pf.facts.push(Fact { a: pick(which == 1, w, y), b: z, p: 1, q: NONE, kind: F_IN });
     pf.facts.push(Fact { a: x, b: z, p: pick(which == 2, 2u32, 0), q: 1, kind: F_TRANS });
@@ -569,16 +542,16 @@ fn trans_fact(which: u32) bool {
 // `F_LIT` turns a stated boolean literal into `b == true` / `b == false`; joined with `b1 == b2` by
 // `F_TRANS` it yields `true == false` (`X_CONST`).
 fn lit_fact(which: u32) bool {
-    let mut tm = Terms::<B>::new();
+    let mut tm = Terms::new();
     let b1 = tm.var(W_BOOL, false);
     let b2 = tm.var(W_BOOL, false);
     let t = tm.boolean(true);
     let f = tm.boolean(false);
-    let mut st = Stated::<B>::new();
+    let mut st = Stated::new();
     st.eqs.push(b1 as u64 << 32 | b2 as u64);
     st.lits.push(b1 as u64 << 1 | 1);
     st.lits.push(b2 as u64 << 1 | 0);
-    let mut pf = Proof::<B>::new();
+    let mut pf = Proof::new();
     pf.facts.push(Fact { a: b1, b: pick(which == 1, f, t), p: pick(which == 2, 5u32, 0), q: NONE, kind: F_LIT });
     pf.facts.push(Fact { a: b2, b: f, p: 1, q: NONE, kind: F_LIT });
     pf.facts.push(Fact { a: b1, b: b2, p: 0, q: NONE, kind: F_IN });

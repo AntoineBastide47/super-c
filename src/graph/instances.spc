@@ -3656,9 +3656,10 @@ extend InstGraph {
     /// alike in any build (`units` gives the keys).
     pub(package) fn reach_hashes(self: &Self, content: &Vector<u64>) Vector<u64> {
         let n = self.unit_key.len();
-        // The references by unit (a counting sort), and the implicit ones.
-        let mut src = self.esrc.clone();
-        let mut dst = self.edst.clone();
+        // The references by unit (a counting sort), and the implicit ones (kept separately to avoid
+        // cloning `self.esrc`/`self.edst`).
+        let mut xsrc = Vector::<u32>::new();
+        let mut xdst = Vector::<u32>::new();
         let mut tmp = Vector::<u64>::new();
         for u in 0..n {
             let k = self.unit_key[u];
@@ -3670,39 +3671,47 @@ extend InstGraph {
             }
             for j in 0..tmp.len() {
                 if let Some(v) = self.unit_ix.get(&tmp[j]) {
-                    src.push(u as u32);
-                    dst.push(*v);
+                    xsrc.push(u as u32);
+                    xdst.push(*v);
                 }
             }
         }
         let mut off = Vector::<u32>::new();
         off.resize_default(n + 1);
-        for i in 0..src.len() {
-            off.set(src[i] as usize + 1, off[src[i] as usize + 1] + 1);
+        for i in 0..self.esrc.len() {
+            let s = self.esrc[i] as usize + 1;
+            off.set(s, off[s] + 1);
+        }
+        for i in 0..xsrc.len() {
+            let s = xsrc[i] as usize + 1;
+            off.set(s, off[s] + 1);
         }
         for i in 0..n {
             off.set(i + 1, off[i + 1] + off[i]);
         }
         let mut adj = Vector::<u32>::new();
-        adj.resize_default(dst.len());
+        adj.resize_default(self.edst.len() + xdst.len());
         let mut fill = off.clone();
-        for i in 0..src.len() {
-            let s = src[i] as usize;
-            adj.set(fill[s] as usize, dst[i]);
+        for i in 0..self.esrc.len() {
+            let s = self.esrc[i] as usize;
+            adj.set(fill[s] as usize, self.edst[i]);
+            fill.set(s, fill[s] + 1);
+        }
+        for i in 0..xsrc.len() {
+            let s = xsrc[i] as usize;
+            adj.set(fill[s] as usize, xdst[i]);
             fill.set(s, fill[s] + 1);
         }
         // Tarjan's components, iteratively: each finishes after the ones it reaches.
         let none = 0xFFFFFFFFu32;
         let mut index = Vector::<u32>::new();
+        index.assign_fill(n, none);
         let mut low = Vector::<u32>::new();
+        low.resize_default(n);
         let mut comp = Vector::<u32>::new();
+        comp.assign_fill(n, none);
         let mut on = Vector::<bool>::new();
-        for _ in 0..n {
-            index.push(none);
-            low.push(0);
-            comp.push(none);
-            on.push(false);
-        }
+        on.resize_default(n);
         let mut stack = Vector::<u32>::new();
         let mut call = Vector::<u64>::new(); // unit << 32 | next edge
         let mut next: u32 = 0;

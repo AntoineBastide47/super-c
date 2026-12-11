@@ -3390,17 +3390,22 @@ extend SeedShard {
         ctx: i64,
         pred: *const Set<u64>,
     ) SeedShard {
-        let mut sh = SeedShard { cem: cbe::CEmit::new_like(proto), acc: SeedAcc::new(ch), used: used };
+        let cem = if used {
+            cbe::CEmit::new_like(proto)
+        } else {
+            cbe::CEmit::new_empty(proto)
+        };
+        let mut sh = SeedShard { cem: cem, acc: SeedAcc::new(ch), used: used };
         sh.cem.mg.fn_pred = pred;
         if used {
             sh.cem.collect_demand = true;
             sh.cem.mg.agg_on = true;
-            sh.cem.env_skip.reserve(env_defined.len());
-            for ei in 0..env_defined.len() {
-                sh.cem.env_skip.insert(env_defined[ei], 1);
-            }
-            // A shard of a prepared master reads its set (`cbe::CEmit::ext_backs`).
+            // A shard of a prepared master reads its frozen `env_skip` and `ext_backed` directly.
             if !sh.cem.shares() {
+                sh.cem.env_skip.reserve(env_defined.len());
+                for ei in 0..env_defined.len() {
+                    sh.cem.env_skip.insert(env_defined[ei], 1);
+                }
                 for k in 0..ext_keys.len() {
                     sh.cem.ext_backed.insert(ext_keys[k]);
                 }
@@ -3463,10 +3468,13 @@ fn cemit_seed_task(t: SeedTask) {
     let p = unsafe &mut *t.p;
     let o = unsafe &mut *t.out;
     let g9 = t.g;
-    let mut cl_cache = Map::<u64, u64>::new();
-    let mut clws = Vector::<irl::Lowerer>::new();
+    let mut cl_cache = replace(&mut dow.cl_cache, Map::<u64, u64>::new());
+    let mut clws = replace(&mut dow.clws, Vector::<irl::Lowerer>::new());
+    cl_cache.clear();
+    clws.clear();
     o.cem.swap_caches(&mut dow.lc);
     o.cem.mg.swap_escapes(&mut dow.esc);
+    o.cem.mg.swap_layout(&mut dow.lay);
     dow.deps_on(o.cem.mg.rec_on);
     cemit_seed_module(
         p,
@@ -3487,6 +3495,11 @@ fn cemit_seed_task(t: SeedTask) {
     }
     o.cem.swap_caches(&mut dow.lc);
     o.cem.mg.swap_escapes(&mut dow.esc);
+    o.cem.mg.swap_layout(&mut dow.lay);
+    cl_cache.clear();
+    clws.clear();
+    dow.cl_cache = cl_cache;
+    dow.clws = clws;
     dctx_put(dow);
     prt::preempt_mask_exit();
 }
@@ -3907,6 +3920,7 @@ fn cemit_drain_task(t: DrainTask) {
     let clws0 = unsafe &*t.clw;
     o.cem.swap_caches(&mut dow.lc);
     o.cem.mg.swap_escapes(&mut dow.esc);
+    o.cem.mg.swap_layout(&mut dow.lay);
     for w in t.lo..t.hi {
         let di = (unsafe t.widx[w as usize]) as usize;
         let li = unsafe t.wli[w as usize];
@@ -3915,6 +3929,7 @@ fn cemit_drain_task(t: DrainTask) {
     }
     o.cem.swap_caches(&mut dow.lc);
     o.cem.mg.swap_escapes(&mut dow.esc);
+    o.cem.mg.swap_layout(&mut dow.lay);
     dctx_put(dow);
     prt::preempt_mask_exit();
 }
@@ -4763,13 +4778,19 @@ pub(package) fn cemit_package(
     let mut inls = inl::InlineStore::new();
     let ti9 = ticks_ms();
     // The parameters a call may let outlive it come from the same lowerings (`ir::facts` reads them).
+    // Reuse the capture summary built before `prove_cached` when present.
     let mut caps = cap::CaptureStore::new();
+    let own_caps = p.cap_store == null;
     if irkeep != null {
         inls.build(p, unsafe &*irkeep);
-        caps.build(p, unsafe &*irkeep);
+        if own_caps {
+            caps.build(p, unsafe &*irkeep);
+        }
     }
     p.inl_store = &inls;
-    p.cap_store = &caps;
+    if own_caps {
+        p.cap_store = &caps;
+    }
     if verbose {
         eprint(
             "cemit-stage publish: {} ms, sigs: {} ms, inline-store build: {} ms\n",
@@ -4877,6 +4898,7 @@ pub(package) fn cemit_package(
     // Every body is lowered and kept, every constant and static_assert is evaluated, and the live
     // set and the emit order have read their last reference: the body syntax has no reader left.
     p.release_bodies();
+    Global::trim();
     syntax_stats_report(p, "release");
     let mut em = tbe::TuEmit::new(p);
     em.mg.agg_on = true;
@@ -5357,13 +5379,9 @@ pub(package) fn cemit_package(
                 wkey = k2;
             }
             // Phase E: contiguous demand slices, each emitting into one private shard.
-            let mut envh9 = Vector::<u64>::new();
-            for ei in 0..cem.env_hashes.len() {
-                envh9.push(*cem.env_hashes.at(ei));
-            }
             let mut nsl9: usize = 1;
             if p.jobs >= 2 && widx.len() > 1 {
-                nsl9 = 2 * p.jobs as usize;
+                nsl9 = p.jobs as usize;
                 if nsl9 > widx.len() {
                     nsl9 = widx.len();
                 }
@@ -5377,10 +5395,6 @@ pub(package) fn cemit_package(
             for _i in 0..nsl9 {
                 let mut sh = SeedShard::new(&cem, TuBufs::new(0), true, &em.env_defined, &ext_keys, -1, predp);
                 sh.cem.mg.share_short(&mut em.mg);
-                sh.cem.env_skip.reserve(envh9.len());
-                for ei in 0..envh9.len() {
-                    sh.cem.env_skip.insert(envh9[ei], 1);
-                }
                 dsh.push(sh);
             }
             dtasks += widx.len() as u64;
@@ -6365,7 +6379,9 @@ pub(package) fn cemit_package(
     o.tuc = Some(tuc);
     o.held = held;
     p.inl_store = null;
-    p.cap_store = null;
+    if own_caps {
+        p.cap_store = null;
+    }
     bst::relower(prd.c[prb::C_RELOWER_REFLECT], prd.c[prb::C_RELOWER_ZST]);
     o.pr = prd;
 }
@@ -8632,7 +8648,7 @@ fn dctx_take(p: *const loader::Package) DropCtx {
     if unsafe G_DSEM == null {
         let mut g9 = Global {};
         let ps = (unsafe g9.alloc(sizeof(psync::Semaphore), alignof(psync::Semaphore))) as *mut psync::Semaphore;
-        let n9 = (unsafe (*p).jobs.max(1)) as i64;
+        let n9 = (unsafe (*p).jobs.min(8).max(1)) as i64;
         unsafe ps[0] = psync::Semaphore::new(n9);
         unsafe G_DSEM = ps;
     }
@@ -8718,6 +8734,11 @@ struct DropCtx {
     pub(package) lc: lw::LCaches,
     /// The same for the shard's identifier escape cache (`mbe::Mangler::swap_escapes`).
     pub(package) esc: Vector<u64>,
+    /// The same for the shard's type layout service (`mbe::Mangler::swap_layout`).
+    pub(package) lay: lay::Svc,
+    /// Per-seed-module closure lowering cache, reused across modules handled by this context.
+    pub(package) cl_cache: Map<u64, u64>,
+    pub(package) clws: Vector<irl::Lowerer>,
     /// While a module's section records (`deps_on`): the functions its bodies call, before and after the
     /// inliner, as `module << 32 | node` (`tuc::dep_hash`).
     pub(package) deps: Vector<u64>,
@@ -8742,6 +8763,7 @@ extend DropCtx {
             validate: stdlib::getenv("SC_BC_VALIDATE") != null,
             proved: (unsafe (&*p).cg & bman::CG_NO_PROVE) == 0,
             pr: prb::Probe::new(stdlib::getenv("SC_CEMIT_STATS") != null, stdlib::getenv("SC_BUILD_MEM") != null),
+            lay: lay::Svc::new(p),
             lc: lw::LCaches::new(),
             esc: Vector::<u64>::new(),
             deps: Vector::<u64>::new(),
@@ -13499,7 +13521,7 @@ unsafe extend NatTask as Send {}
 // serves one task after another. Under a spin lock: a task that waited on a lock while it holds a table
 // would let its worker start a task that makes another.
 struct NatSyms {
-    pub(package) free: UnsafeCell<Vector<cpl::Osyms>>,
+    pub(package) free: UnsafeCell<Vector<nat::ObjScratch>>,
     pub(package) lock: UnsafeCell<i32>,
 }
 
@@ -13524,9 +13546,9 @@ fn nat_task(t: NatTask) {
         }
     }
     unsafe sc_runtime::sc_rt_spin_lock(ns.lock.get());
-    let mut tab = unsafe (*ns.free.get()).pop().unwrap_or(cpl::Osyms::new());
+    let mut sc = unsafe (*ns.free.get()).pop().unwrap_or(nat::ObjScratch::new());
     unsafe sc_runtime::sc_rt_spin_unlock(ns.lock.get());
-    unsafe *t.ok = nat::object_with_ipra(
+    unsafe *t.ok = nat::object_with_scratch(
         unsafe &*t.pk,
         t.os,
         t.isa,
@@ -13535,14 +13557,14 @@ fn nat_task(t: NatTask) {
         unsafe (*t.text).as_str(),
         unsafe &mut *t.bytes,
         unsafe &mut *t.why,
-        &mut tab,
+        &mut sc,
         t.ipra_ptr,
         t.ipra_len,
         t.piece,
         t.my_scc,
     );
     unsafe sc_runtime::sc_rt_spin_lock(ns.lock.get());
-    unsafe (*ns.free.get()).push(tab);
+    unsafe (*ns.free.get()).push(sc);
     unsafe sc_runtime::sc_rt_spin_unlock(ns.lock.get());
     unsafe *t.chash = nat_bytes_hash(unsafe &*t.bytes);
     prt::preempt_mask_exit();
@@ -14368,7 +14390,7 @@ fn native_plan(
     };
     let ipra_len = l.pkg.ipra_clob.len();
     let syms = NatSyms {
-        free: UnsafeCell::<Vector<cpl::Osyms>>::new(Vector::<cpl::Osyms>::new()),
+        free: UnsafeCell::<Vector<nat::ObjScratch>>::new(Vector::<nat::ObjScratch>::new()),
         lock: UnsafeCell::<i32>::new(0),
     };
     if use_ipra {
@@ -14699,6 +14721,14 @@ struct BcJob {
 struct BcSlot {
     pub(package) ow: bfx::Owner,
     pub(package) ctx: bfi::BorrowCtx,
+    pub(package) type_free_memo: Vector<u64>,
+    pub(package) carries_borrow_memo: Vector<u64>,
+    pub(package) free_ext_memo: Map<u64, u64>,
+    pub(package) free_derive_memo: Map<u64, u64>,
+    pub(package) carries_memo: Map<u64, u8>,
+    pub(package) variance_of: Map<u64, u64>,
+    pub(package) bodies: Vector<irl::Lowerer>,
+    pub(package) keep: irl::Keep,
 }
 
 unsafe extend BcSlot as Send {}
@@ -14725,11 +14755,12 @@ struct BcStage {
     pub(package) master: *mut irl::Keep, // null = discard the lowerings
     pub(package) nbodies: *const usize, // per module, its function and closure bodies (`module_bodies`)
     pub(package) validate: bool,
+    pub(package) stream_release: bool, // release each module's body arena as soon as its borrow job finishes
     pub(package) memos: *const bfx::SharedMemos, // the jobs' shared memos, null on the serial path
 }
 
 fn bc_slot_new(p: *const loader::Package) BcSlot {
-    let mut s = BcSlot { ow: bfx::Owner::new(p), ctx: bfi::BorrowCtx::new() };
+    let mut s = BcSlot { ow: bfx::Owner::new(p), ctx: bfi::BorrowCtx::new(), keep: irl::Keep::new() };
     s.ctx.st = bc_stats_new();
     return s;
 }
@@ -14776,9 +14807,16 @@ fn bc_job(ctx: *mut void, j: u32) {
     let src = mm.source.as_str().ptr() as *const char;
     let len = mm.source.len();
     let mut tck = tc::TypeChecker::new(mm.ast.get_mut(), unsafe str::from_raw(src as *const u8, len), pkg);
-    // The serial path lowers straight into the package keep; a parallel job keeps its own and
-    // publishes it under the evaluator's lock (its lookups read the index).
-    let mut keep = irl::Keep::new();
+    tck.type_free_memo = replace(&mut slot.type_free_memo, Vector::<u64>::new());
+    tck.carries_borrow_memo = replace(&mut slot.carries_borrow_memo, Vector::<u64>::new());
+    tck.free_ext_memo = replace(&mut slot.free_ext_memo, Map::<u64, u64>::new());
+    tck.free_derive_memo = replace(&mut slot.free_derive_memo, Map::<u64, u64>::new());
+    tck.carries_memo = replace(&mut slot.carries_memo, Map::<u64, u8>::new());
+    tck.variance_of = replace(&mut slot.variance_of, Map::<u64, u64>::new());
+    // The serial path lowers straight into the package keep; a parallel job reuses its slot's keep
+    // and publishes it under the evaluator's lock (its lookups read the index).
+    let mut keep = replace(&mut slot.keep, irl::Keep::new());
+    keep.clear();
     if st.master != null {
         slot.ctx.keep = if p.jobs == 1 {
             st.master
@@ -14789,9 +14827,9 @@ fn bc_job(ctx: *mut void, j: u32) {
     }
     slot.ctx.validate = st.validate;
     slot.ow.shared = st.memos;
-    // The lowered bodies of the function under analysis: one vector for the job, emptied after
-    // every function (a per-function vector reserves eight Lowerer slots on its first push).
-    let mut bodies = Vector::<irl::Lowerer>::new();
+    // The lowered bodies of the function under analysis: reused from the pooled slot across jobs.
+    let mut bodies = replace(&mut slot.bodies, Vector::<irl::Lowerer>::new());
+    bodies.truncate(0);
     slot.ctx.st.pr.stop(bfi::BP_SETUP, ts);
     for k in job.lo as usize..job.hi as usize {
         let it = p.sched.by_node[k] as usize;
@@ -14815,6 +14853,13 @@ fn bc_job(ctx: *mut void, j: u32) {
         tck.bc_item(meta.node, &mut slot.ow, &mut slot.ctx, &mut bodies);
         *unsafe &mut *(st.outs + it) = take_errs(&mut tck.errors);
     }
+    slot.type_free_memo = replace(&mut tck.type_free_memo, Vector::<u64>::new());
+    slot.carries_borrow_memo = replace(&mut tck.carries_borrow_memo, Vector::<u64>::new());
+    slot.free_ext_memo = replace(&mut tck.free_ext_memo, Map::<u64, u64>::new());
+    slot.free_derive_memo = replace(&mut tck.free_derive_memo, Map::<u64, u64>::new());
+    slot.carries_memo = replace(&mut tck.carries_memo, Map::<u64, u8>::new());
+    slot.variance_of = replace(&mut tck.variance_of, Map::<u64, u64>::new());
+    slot.bodies = bodies;
     slot.ctx.keep = null;
     let ce = p.cir as *mut iri::Interp;
     if st.master != null && p.jobs != 1 {
@@ -14828,6 +14873,8 @@ fn bc_job(ctx: *mut void, j: u32) {
         }
         slot.ctx.st.pr.stop(bfi::BP_KEEP, tk);
     }
+    keep.clear();
+    slot.keep = keep;
     bc_slot_give(unsafe &*st.slots, unsafe &*st.freed, slot);
     prt::preempt_mask_exit();
     // The module's Core IR is ready. Its body syntax stays until the instance graph has evaluated
@@ -14835,6 +14882,13 @@ fn bc_job(ctx: *mut void, j: u32) {
     p.set_module_states(m, loader::IS_IR_READY);
     // The shared last-use table served the type check and this pass.
     let _ = replace(&mut p.modules[m].ast.get_mut().last_use, Vector::<NodeId>::new());
+    // Stream-release non-`std` modules' body arenas once their Core IR is in `st.master` so `Ast.b`
+    // frees as `irkeep` grows rather than stacking both at peak RSS. `std` modules keep `Ast.b`
+    // until `release_bodies_early()` after `flush_asserts`/`flush_consts` so deferred `std`
+    // assertions/constants can still read `std` syntax.
+    if st.stream_release && !p.in_std(m) && p.module_can_release_early(m) {
+        p.modules[m].ast.get_mut().release_bodies();
+    }
 }
 
 /// The borrow jobs: one per module with syntax, its items in source order. A lazy module's bodies
@@ -14945,7 +14999,8 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
     slot.ctx.keep = st.master;
     slot.ctx.validate = st.validate;
     slot.ow.shared = st.memos;
-    let mut bodies = Vector::<irl::Lowerer>::new();
+    let mut bodies = replace(&mut slot.bodies, Vector::<irl::Lowerer>::new());
+    bodies.truncate(0);
     let mut scanned: usize = 0;
     let mut bt = BcTouch {
         p: st.p,
@@ -15049,15 +15104,34 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
             let src = mm.source.as_str().ptr() as *const char;
             let len = mm.source.len();
             let mut tck = tc::TypeChecker::new(mm.ast.get_mut(), unsafe str::from_raw(src as *const u8, len), st.p);
+            tck.type_free_memo = replace(&mut slot.type_free_memo, Vector::<u64>::new());
+            tck.carries_borrow_memo = replace(&mut slot.carries_borrow_memo, Vector::<u64>::new());
+            tck.free_ext_memo = replace(&mut slot.free_ext_memo, Map::<u64, u64>::new());
+            tck.free_derive_memo = replace(&mut slot.free_derive_memo, Map::<u64, u64>::new());
+            tck.carries_memo = replace(&mut slot.carries_memo, Map::<u64, u8>::new());
+            tck.variance_of = replace(&mut slot.variance_of, Map::<u64, u64>::new());
+            tck.type_free_memo.clear_copy();
+            tck.carries_borrow_memo.clear_copy();
+            tck.free_ext_memo.clear();
+            tck.free_derive_memo.clear();
+            tck.carries_memo.clear();
+            tck.variance_of.clear();
             while i < bt.round.len() && p.idx().items.at(bt.round[i] as usize).module as usize == m {
                 let it = bt.round[i] as usize;
                 tck.bc_item(p.idx().items.at(it).node, &mut slot.ow, &mut slot.ctx, &mut bodies);
                 *unsafe &mut *(st.outs + it) = take_errs(&mut tck.errors);
                 i += 1;
             }
+            slot.type_free_memo = replace(&mut tck.type_free_memo, Vector::<u64>::new());
+            slot.carries_borrow_memo = replace(&mut tck.carries_borrow_memo, Vector::<u64>::new());
+            slot.free_ext_memo = replace(&mut tck.free_ext_memo, Map::<u64, u64>::new());
+            slot.free_derive_memo = replace(&mut tck.free_derive_memo, Map::<u64, u64>::new());
+            slot.carries_memo = replace(&mut tck.carries_memo, Map::<u64, u8>::new());
+            slot.variance_of = replace(&mut tck.variance_of, Map::<u64, u64>::new());
         }
         bt.round.truncate(0);
     }
+    slot.bodies = bodies;
     slot.ctx.keep = null;
     bc_slot_give(unsafe &*st.slots, unsafe &*st.freed, slot);
 }
@@ -15261,7 +15335,7 @@ fn bc_pre_job(ctx: *mut void, j: u32) {
 /// collects every lowered body for the backend. Under `Package::lazy_std` a lazy module's bodies lower
 /// where the build reaches them (`bc_std_closure`; `testing`: a test build, whose tests are roots).
 /// False when any module reported an error.
-pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, testing: bool) bool {
+pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, testing: bool, allow_early_release: bool) bool {
     // The stage's own regions (the slots' probes hold the per-body ones).
     let mut st0 = bc_stats_new();
     let tp = st0.pr.start();
@@ -15308,6 +15382,7 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
     if reach {
         p.reach_solve(&scans);
     }
+    scans = Vector::<loader::ReachScan>::new();
     st0.pr.stop(bfi::BP_REACH, tr);
     // The keep holds every body from here on, and the evaluator views it while the stage runs
     // so a fold executes the kept bodies in place; the reserve keeps every slot in place under
@@ -15344,7 +15419,7 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
             unleased: jobs.len() + (p.lazy_std && keep != null) as usize,
             reported: p.icost_on || stdlib::getenv("SC_BORROW_STATS") != null,
             live: 0,
-            cap: p.jobs.max(1) as usize,
+            cap: (p.jobs as usize).min(8).max(1),
         },
     );
     let freed = psync::Condvar::new();
@@ -15354,6 +15429,28 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
     } else {
         Option::<bfx::SharedMemos>::None
     };
+    let cir_p = p.cir as *const iri::Interp;
+    let mut has_pending_eval = false;
+    if cir_p != null {
+        let c = unsafe &*cir_p;
+        for k in 0..c.pending.len() {
+            if !p.in_std(c.pending_module(k) as usize) {
+                has_pending_eval = true;
+                break;
+            }
+        }
+        if !has_pending_eval {
+            for k in 0..c.pending_consts.len() {
+                if !p.in_std((c.pending_consts[k] >> 32) as usize) {
+                    has_pending_eval = true;
+                    break;
+                }
+            }
+        }
+    }
+    let stream_release = allow_early_release && keep != null && !testing && !has_pending_eval && stdlib::getenv(
+        "SC_LIR_EVAL",
+    ) == null && stdlib::getenv("SC_FACTS_CHECK") == null && p.can_release_bodies_early();
     let mut st = BcStage {
         p: p,
         jobs: &jobs,
@@ -15363,6 +15460,7 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
         master: keep,
         nbodies: bodies.as_ptr(),
         validate: stdlib::getenv("SC_BC_VALIDATE") != null,
+        stream_release: stream_release,
         memos: switch &memos {
             Some(x) => x,
             None => null,
@@ -17442,7 +17540,13 @@ fn prove_cached(
         eprint("prove: {} to prove, {} from the proof record, {} workers\n", n - nh as usize, nh, p.jobs);
     }
     if cache {
-        let mut out = String::new();
+        let mut est_out: usize = n * 48 + (facts.len() + fresh.len()) * 96;
+        for m in 0..n {
+            if held[m] {
+                est_out += reads[m].len() * 80;
+            }
+        }
+        let mut out = String::with_capacity(est_out);
         // Order modules by canonical name so `__sc_prove` does not depend on `ModuleId` numbering.
         let mut mord = Vector::<usize>::with_capacity(n);
         for m in 0..n {
@@ -18142,10 +18246,11 @@ pub(package) fn lint_package(
     facts_snapshot(p, &mut wms);
     // Kept so the report-only passes execute the checked bodies instead of lowering their own.
     let mut lkeep = irl::Keep::new();
-    p.ok = borrowck_all(p, &mut lkeep, false) && p.ok;
+    p.ok = borrowck_all(p, &mut lkeep, false, false) && p.ok;
     if p.jobs != 1 {
         prt::shutdown();
     }
+    Global::trim();
     if !p.ok {
         return 1;
     }
@@ -18775,13 +18880,14 @@ pub(package) fn run_package(
     // The build reads only the std bodies it reaches: the instance graph seeds those the borrow pass
     // kept, and lowers any other one it needs.
     p.lazy_std = true;
-    p.ok = borrowck_all(p, &mut irkeep, testing) && p.ok;
+    p.ok = borrowck_all(p, &mut irkeep, testing, true) && p.ok;
     // Release the pool as soon as the one parallel stage is done: the test runner FORKS after
     // this, and a forked child inherits the pool's state but none of its worker threads. (Also
     // what keeps the leak gate green.)
     if p.jobs != 1 {
         prt::shutdown();
     }
+    Global::trim();
     if !p.ok {
         return 1;
     }
@@ -18841,6 +18947,22 @@ pub(package) fn run_package(
         unsafe (*cirf).flush_asserts(flush_assert_err, pv);
         flush_inst_asserts(p);
         unsafe (*cirf).flush_consts(flush_const_err, pv);
+    }
+    // Every non-lazy module's releasable bodies are already lowered into `irkeep`, and deferred
+    // constants/asserts are flushed: drop non-lazy body arenas and body facts before `checks` so
+    // prover workers do not peak on top of ~200 MiB of dead body syntax.
+    if irkeep.kept.len() != 0 && stdlib::getenv("SC_LIR_EVAL") == null {
+        p.release_bodies_early();
+    }
+    Global::trim();
+    // Build the parameter capture summary once so both `prove_cached` and `emit_c_ir` share it.
+    let mut shared_caps = cap::CaptureStore::new();
+    if irkeep.kept.len() != 0 {
+        shared_caps.build(p, &irkeep);
+        p.cap_store = &shared_caps;
+    }
+    defer {
+        p.cap_store = null;
     }
     // An ERROR on every build, over every module: a contract the prover cannot prove (`-fno-prove` skips it).
     if (p.cg & bman::CG_NO_PROVE) == 0 {
@@ -19046,6 +19168,7 @@ pub(package) fn run_package(
         if p.jobs != 1 {
             prt::shutdown();
         }
+        Global::trim();
         stage_ms(tstat, &mut tp0, "phase prove");
     }
     skip_kept_contracts(p, &mut irkeep, p.pat_checks_run());

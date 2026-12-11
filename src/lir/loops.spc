@@ -599,6 +599,9 @@ pub(package) struct LoopOpt {
     lclc: Vector<Value>,
     lclw: Vector<bool>,
     lorig: Vector<u32>,
+    // Reused scratch for `close_index` (avoids per-body pair/pred heap allocations).
+    ci_pairs: Vector<(u32, u32)>,
+    ci_preds: Vector<(u32, u32)>,
     // Final values (`final_values`): the header; its counted test (the tested value, the counter, the
     // bound, the step's size and direction, whether the test lets the bound through, tests inequality,
     // compares signed, the counter's bits, needs a guard that the bound is at most or at least `cf_limit`);
@@ -1299,8 +1302,8 @@ extend LoopOpt {
             self.xdom[x as usize] = self.xs.len() != 0;
         }
         self.xs.truncate(0);
-        let mut pairs = Vector::<(u32, u32)>::new();
-        let mut preds = Vector::<(u32, u32)>::new();
+        self.ci_pairs.truncate(0);
+        self.ci_preds.truncate(0);
         for k in 0..nb {
             let bk = b.blocks[k];
             let start = ast::pick(self.xdom[k], bk.start, bk.start + bk.len);
@@ -1334,7 +1337,7 @@ extend LoopOpt {
                             }
                             self.tgt_of[l as usize] = k as u32;
                             self.xs_at[l as usize + 1] += 1;
-                            pairs.push((l, k as u32));
+                            self.ci_pairs.push((l, k as u32));
                         }
                         if !all_loops {
                             break;
@@ -1349,7 +1352,7 @@ extend LoopOpt {
                 if !self.tused[s] {
                     self.tused[s] = true;
                     self.ps_at[s + 1] += 1;
-                    preds.push((s as u32, k as u32));
+                    self.ci_preds.push((s as u32, k as u32));
                 }
             }
             for e in 0..self.edges.len() {
@@ -1360,18 +1363,18 @@ extend LoopOpt {
             self.xs_at[k + 1] += self.xs_at[k];
             self.ps_at[k + 1] += self.ps_at[k];
         }
-        self.ps.resize_default(preds.len());
+        self.ps.resize_default(self.ci_preds.len());
         fill(&mut self.tgt_of, nb, 0);
-        for q in 0..preds.len() {
-            let (s, k) = preds[q];
+        for q in 0..self.ci_preds.len() {
+            let (s, k) = self.ci_preds[q];
             self.ps[(self.ps_at[s as usize] + self.tgt_of[s as usize]) as usize] = k;
             self.tgt_of[s as usize] += 1;
         }
-        self.xs.resize_default(pairs.len());
+        self.xs.resize_default(self.ci_pairs.len());
         // Each header's blocks in order: `tgt_of` counts the ones placed.
         fill(&mut self.tgt_of, nb, 0);
-        for q in 0..pairs.len() {
-            let (l, k) = pairs[q];
+        for q in 0..self.ci_pairs.len() {
+            let (l, k) = self.ci_pairs[q];
             self.xs[(self.xs_at[l as usize] + self.tgt_of[l as usize]) as usize] = k;
             self.tgt_of[l as usize] += 1;
         }
@@ -19617,13 +19620,11 @@ fn piv_retarget_entry(b: &mut Body, e: u32, te: Inst, ee: u32, pre: u32) {
     }
 }
 
-fn piv_count_all(b: &Body, ni: usize, npar: usize, es: &mut Vector<u32>) Vector<u32> {
-    let mut cnt = Vector::<u32>::new();
-    cnt.resize_default(ni + npar);
+fn piv_count_into(b: &Body, ni: usize, npar: usize, es: &mut Vector<u32>, cnt: &mut Vector<u32>) {
+    fill(cnt, ni + npar, 0);
     for k in 0..b.blocks.len() {
-        piv_count(b, k as u32, &mut cnt, ni, npar, true, es);
+        piv_count(b, k as u32, cnt, ni, npar, true, es);
     }
-    return cnt;
 }
 
 const fn loop_lt_cmp(ci: Inst, in_taken: bool, ne: bool, pa: bool) (Value, Value, u16) {
@@ -19665,34 +19666,39 @@ const fn back_edge(b: &Body, h: u32, u: u32) u32 {
     return NONE;
 }
 
-struct LoopLatches {
+pub(package) struct LoopLatches {
     into: Vector<u32>,
     psum: Vector<u32>,
     latch: Vector<u32>,
     es: Vector<u32>,
+    pblk: Vector<u32>,
+    read: Vector<bool>,
     has_loops: bool,
 }
 
 extend LoopLatches {
-    fn build(b: &Body, inner: []u32, lparent: []u32) Self {
+    pub(package) const fn new() Self {
+        return LoopLatches {};
+    }
+
+    fn build_into(self: &mut Self, b: &Body, inner: []u32, lparent: []u32) {
         let nb = b.blocks.len();
-        let mut r = LoopLatches {};
-        r.into.resize_default(nb);
-        r.psum.resize_default(nb);
-        fill(&mut r.latch, nb, NONE);
+        self.has_loops = false;
+        fill(&mut self.into, nb, 0);
+        fill(&mut self.psum, nb, 0);
+        fill(&mut self.latch, nb, NONE);
         for k in 0..nb {
-            b.succ_edges(term(b, k as u32), &mut r.es);
-            for e in 0..r.es.len() {
-                let tg = b.edge_target(r.es[e]) as usize;
-                r.into[tg] += 1;
-                r.psum[tg] = r.psum[tg].wrapping_add(k as u32);
+            b.succ_edges(term(b, k as u32), &mut self.es);
+            for e in 0..self.es.len() {
+                let tg = b.edge_target(self.es[e]) as usize;
+                self.into[tg] += 1;
+                self.psum[tg] = self.psum[tg].wrapping_add(k as u32);
                 if tg == k || piv_within(inner, lparent, tg as u32, k as u32) {
-                    r.latch[tg] = ast::pick(r.latch[tg] == NONE, k as u32, PIV_MANY);
-                    r.has_loops = true;
+                    self.latch[tg] = ast::pick(self.latch[tg] == NONE, k as u32, PIV_MANY);
+                    self.has_loops = true;
                 }
             }
         }
-        return r;
     }
 }
 
@@ -19708,16 +19714,23 @@ fn piv_apply_map(b: &mut Body, map: &Vector<Value>, ni: usize, npar: usize, skip
     }
 }
 
-pub(package) fn pointer_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut Vector<Value>) bool {
+pub(package) fn pointer_ivs(
+    b: &mut Body,
+    inner: []u32,
+    lparent: []u32,
+    map: &mut Vector<Value>,
+    ll: &mut LoopLatches,
+    cnt: &mut Vector<u32>,
+) bool {
     let nb = b.blocks.len();
-    let mut ll = LoopLatches::build(b, inner, lparent);
+    ll.build_into(b, inner, lparent);
     if !ll.has_loops {
         return false;
     }
     let ni = b.insts.len();
     let npar = b.params.len();
     fill(map, ni + npar, NONE);
-    let mut cnt = piv_count_all(b, ni, npar, &mut ll.es);
+    piv_count_into(b, ni, npar, &mut ll.es, cnt);
     let mut any = false;
     for h in 0..nb as u32 {
         let u = ll.latch[h as usize];
@@ -19729,7 +19742,7 @@ pub(package) fn pointer_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mu
             map,
             ni,
             npar,
-            &mut cnt,
+            cnt,
         ) {
             any = true;
         }
@@ -19747,22 +19760,22 @@ pub(package) fn pointer_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mu
 /// live in the loop and the step sets the flags its test reads. The loop is entered only where `i0 < n`
 /// (the rotated loop's guard, or constants), so it runs `n - i0` times in both forms. Whether it changed a
 /// loop; the caller's rebuild renumbers the body (`opt::Opt::down_counts`).
-pub(package) fn down_counts(b: &mut Body, inner: []u32, lparent: []u32) bool {
+pub(package) fn down_counts(b: &mut Body, inner: []u32, lparent: []u32, ll: &mut LoopLatches, cnt: &mut Vector<u32>) bool {
     let nb = b.blocks.len();
-    let mut ll = LoopLatches::build(b, inner, lparent);
+    ll.build_into(b, inner, lparent);
     if !ll.has_loops {
         return false;
     }
     let ni = b.insts.len();
     let npar = b.params.len();
-    let cnt = piv_count_all(b, ni, npar, &mut ll.es);
+    piv_count_into(b, ni, npar, &mut ll.es, cnt);
     let mut any = false;
     for h in 0..nb as u32 {
         let u = ll.latch[h as usize];
         if ll.into[h as usize] == 2 && u != NONE && u != PIV_MANY {
             let e = ll.psum[h as usize].wrapping_sub(u);
             let g = ast::pick(ll.into[e as usize] == 1, ll.psum[e as usize], NONE);
-            if e != u && down_loop(b, h, e, g, u, &cnt, ni) {
+            if e != u && down_loop(b, h, e, g, u, cnt, ni) {
                 any = true;
             }
         }
@@ -19934,26 +19947,24 @@ const fn entry_below(b: &Body, cd: u16, i0: Value, n: Value, cd0: u16, l: Value,
 /// as it is (`lv::FOLD_ZX32`). The counter's arithmetic stays 32-bit, so no wrap changes. At most
 /// WIDE_MAX counters per loop; a loop whose blocks another one changed waits. Whether it changed a loop;
 /// the caller's rebuild drops the extensions and renumbers the body (`opt::Opt::wide_ivs`).
-pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut Vector<Value>) bool {
+pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut Vector<Value>, ll: &mut LoopLatches) bool {
     let nb = b.blocks.len();
-    let mut ll = LoopLatches::build(b, inner, lparent);
+    ll.build_into(b, inner, lparent);
     if !ll.has_loops {
         return false;
     }
     let ni = b.insts.len();
     let npar = b.params.len();
     // Per parameter, its block (`pblk`), so the scan below is O(1) per zext instead of O(nb).
-    let mut pblk = Vector::<u32>::new();
-    fill(&mut pblk, npar, NONE);
+    fill(&mut ll.pblk, npar, NONE);
     for h in 0..nb {
         let hb = b.blocks[h];
         for q in hb.param_start..hb.param_start + hb.param_len as u32 {
-            pblk[q as usize] = h as u32;
+            ll.pblk[q as usize] = h as u32;
         }
     }
     // Per parameter, whether an extension in a loop it heads reads it.
-    let mut read = Vector::<bool>::new();
-    read.resize_default(npar);
+    fill(&mut ll.read, npar, false);
     let mut any_read = false;
     for k in 0..nb {
         let bk = b.blocks[k];
@@ -19963,10 +19974,10 @@ pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut V
                 continue;
             }
             let q = t.a & ~VPARAM;
-            let h = pblk[q as usize];
+            let h = ll.pblk[q as usize];
             // The parameter's block heads a loop that holds the extension.
             if h != NONE && (h == k as u32 || piv_within(inner, lparent, h, k as u32)) {
-                read[q as usize] = true;
+                ll.read[q as usize] = true;
                 any_read = true;
             }
         }
@@ -19988,7 +19999,7 @@ pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut V
         if e == u || touched[h as usize] || touched[u as usize] || touched[e as usize] {
             continue;
         }
-        if wide_loop(b, h, e, u, &read, map, ni, &mut skip) {
+        if wide_loop(b, h, e, u, &ll.read, map, ni, &mut skip) {
             touched[h as usize] = true;
             touched[u as usize] = true;
             touched[e as usize] = true;

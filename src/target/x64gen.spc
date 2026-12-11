@@ -890,9 +890,63 @@ extend Gen {
         };
     }
 
-    /// Use `t`, a cleared table, as the object symbols of the package symbols (`place::Osyms`).
-    pub(package) const fn use_osyms(self: &mut Self, t: place::Osyms) {
-        self.cr.osym = t;
+    /// Rebind this pooled generator to a new package and object while keeping allocated buffers.
+    pub(package) fn rebind(self: &mut Self, pkg: &Package, o: &mut ob::Obj, win: bool) {
+        self.cr.rebind(pkg, o);
+        self.win = win;
+        self.cpu = pkg.cpu;
+        self.avx = pkg.cpu.vector >= 32;
+        self.z512 = pkg.cpu.vector == 64;
+        self.xalloc = ast::pick(win, XALLOC_WIN, XALLOC_SYSV);
+        self.xfix = ast::pick(win, XFIX_WIN, XFIX_SYSV);
+        self.valloc = ast::pick(win, VALLOC_WIN, VALLOC_SYSV);
+        self.xscr = ast::pick(win, XSCR_WIN, XSCR_SYSV);
+        self.xscr_cap = ast::pick(win, 1, 2);
+        self.vscr = ast::pick(win, 0, VSCR_SYSV);
+        self.vfix = ast::pick(win, 0xFF000000, 0);
+        self.vs0 = ast::pick(win, V0 + 4, V0 + 14);
+        self.vs1 = ast::pick(win, V0 + 5, V0 + 15);
+        self.over_x = NONE;
+        self.c.clear();
+        self.passed = NONE;
+        self.fused = NONE;
+        self.chain_x = NONE;
+        self.chain_r = NOREG;
+        self.cmp_at = NONE;
+        self.held_a = VNONE;
+        self.held_b = VNONE;
+        self.held_end = NONE;
+        self.last_goto = NONE;
+        self.mv_end = NONE;
+        self.zeroed = NOREG;
+        self.ec.clear();
+        self.disp.truncate(0);
+        self.disp_os.truncate(0);
+        self.disp_lv = 0;
+        self.base = false;
+        self.copies.truncate(0);
+        self.keep_flags = false;
+        self.zf = Zf { reg: NOREG, sz: 0, at: NONE, pos: NONE };
+        self.out_size = 0;
+        self.fb = x::RBP;
+        self.sret_keep = false;
+        self.sret_lost = false;
+        self.no_keep = false;
+        self.resv = 0;
+        self.save_off = -1;
+        self.jt.truncate(0);
+        self.stop = NONE;
+        self.pro.clear();
+        self.div_pair = NONE;
+        self.div_mul = NONE;
+        self.mul_twin = NONE;
+        self.zero_from = 0;
+        self.zero_end = 0;
+        self.pm = false;
+    }
+
+    pub(package) fn unbind(self: &mut Self) {
+        self.cr.unbind();
     }
 
     /// The table of object symbols, cleared for the next object's generator.

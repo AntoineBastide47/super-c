@@ -295,6 +295,13 @@ pub(package) struct Lower {
     lent: bool, // it holds a cache set `swap_caches` gave it, to give back at the next call
     rep_fn: String, // current function symbol name for `--opt-report`
     rep_batch: Vector<optr::Entry>,
+    // Reused scratch for `ref_sig` (avoids per-symbol Body/Map/Vector allocations).
+    rs_pts: Vector<TypeId>,
+    rs_rts: Vector<TypeId>,
+    rs_ptys: Vector<u32>,
+    rs_body: Body,
+    rs_lays: Map<u64, u32>,
+    rs_offs: Vector<u32>,
 }
 
 extend Lower {
@@ -316,6 +323,7 @@ extend Lower {
             env: VNONE,
             fresh: NONE,
             hint: TyI { cls: VC_ZST, mty: T_NONE, size: 0, align: 1 },
+            rs_body: Body::new(),
         };
     }
 
@@ -806,11 +814,17 @@ extend Lower {
         }
         let a = Lower::ast(c, m);
         let fd = a.ext(f).function;
-        let mut pts = Vector::<TypeId>::with_capacity(fd.params.len as usize);
+        let mut pts = replace(&mut self.rs_pts, Vector::<TypeId>::new());
+        let mut rts = replace(&mut self.rs_rts, Vector::<TypeId>::new());
+        let mut ptys = replace(&mut self.rs_ptys, Vector::<u32>::new());
+        let mut rbody = replace(&mut self.rs_body, Body::empty());
+        let mut rlays = replace(&mut self.rs_lays, Map::<u64, u32>::new());
+        let mut roffs = replace(&mut self.rs_offs, Vector::<u32>::new());
+        pts.truncate(0);
         for i in 0..fd.params.len {
             pts.push(a.type_of(unsafe a.list(fd.params)[i as usize]));
         }
-        let mut rts = Vector::<TypeId>::with_capacity(fd.returns.len as usize);
+        rts.truncate(0);
         for i in 0..fd.returns.len {
             let rn = unsafe a.list(fd.returns)[i as usize];
             let n = a.at_const(rn);
@@ -819,10 +833,13 @@ extend Lower {
         let variadic = fd.is_variadic();
         // A body of its own: the layouts go to its pool, and `pack` leaves the current body's result
         // offsets.
-        let cur = replace(&mut self.b, Body::new());
-        let lays = replace(&mut self.lays, Map::<u64, u32>::new());
-        let offs = replace(&mut self.ret_off, Vector::<u32>::new());
-        let mut ptys = Vector::<u32>::with_capacity(pts.len());
+        rbody.clear();
+        rlays.clear_keeping(KEEP_SLOTS);
+        roffs.truncate(0);
+        let cur = replace(&mut self.b, rbody);
+        let lays = replace(&mut self.lays, rlays);
+        let offs = replace(&mut self.ret_off, roffs);
+        ptys.truncate(0);
         let mut ok = true;
         for i in 0..pts.len() {
             let mut ti = TyI { cls: 0 };
@@ -840,12 +857,17 @@ extend Lower {
             self.b.sig = self.b.signature(ptys[0..ptys.len()], ptys.len() as u32, variadic, ret);
         }
         let d = replace(&mut self.b, cur);
-        self.lays = lays;
-        self.ret_off = offs;
+        self.rs_lays = replace(&mut self.lays, lays);
+        self.rs_offs = replace(&mut self.ret_off, offs);
+        self.rs_pts = pts;
+        self.rs_rts = rts;
+        self.rs_ptys = ptys;
         if ret == NONE {
+            self.rs_body = d;
             return false;
         }
         self.pkg.decls.push(d.compact());
+        self.rs_body = d;
         self.pkg.syms.index_mut(k as usize).sig = self.pkg.decls.len() as u32 - 1;
         return true;
     }

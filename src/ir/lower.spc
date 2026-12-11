@@ -326,6 +326,12 @@ extend Keep {
         self.ix.reserve(n);
     }
 
+    /// Empty `kept` and `ix` while retaining allocated buffers for reuse across borrow jobs.
+    pub(package) fn clear(self: &mut Self) {
+        self.kept.clear();
+        self.ix.clear_keeping(4096);
+    }
+
     /// The `kept` slot of the non-generic body `(module, node)`, or -1. Never a generic body: a
     /// caller without a substitution env cannot execute one.
     pub(package) fn view(self: &Self, module: ModuleId, node: NodeId) i64 {

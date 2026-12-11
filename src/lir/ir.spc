@@ -2010,10 +2010,10 @@ extend PoolScratch {
     }
 }
 
-// `v` itself when its spare capacity is at most an eighth of its length (`v` left empty), else an exact
-// copy of it.
+// `v` itself when its spare capacity is modest (`<= 50%` of length or `<= 512 B`), else an exact copy.
 fn settle<T: Copy>(v: &mut Vector<T>) Vector<T> {
-    if v.capacity() - v.len() <= v.len() >> 3 {
+    let spare = v.capacity() - v.len();
+    if spare <= v.len() >> 1 || spare * sizeof(T) <= 512 {
         return replace(v, Vector::<T>::new());
     }
     return exact(v);
@@ -2358,14 +2358,21 @@ extend Body {
     /// or a replayed unit's record's.
     pub(package) fn signature_only(self: &Self) Body {
         let mut d = Body::new();
+        let mut map = Vector::<u64>::new();
+        self.signature_only_into(&mut d, &mut map);
+        return d;
+    }
+
+    /// Populate `d` in place as `signature_only` using caller-owned `map` scratch (zero per-body allocations).
+    pub(package) fn signature_only_into(self: &Self, d: &mut Body, map: &mut Vector<u64>) {
+        d.clear();
         if self.sig != NONE {
-            let mut map = Vector::<u64>::new();
+            map.truncate(0);
             map.resize_default(self.pool.len());
-            d.sig = self.move_sig(self.sig, &mut map, &mut d.pool);
+            d.sig = self.move_sig(self.sig, map, &mut d.pool);
         }
         d.refs.extend_copy(&self.refs);
         d.naked = self.naked;
-        return d;
     }
 
     // `compact_pool`'s copy of signature `s`, its aggregates' layouts copied too.

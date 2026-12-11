@@ -9183,6 +9183,23 @@ extend Outliner {
         };
     }
 
+    pub(package) fn clear(self: &mut Self) {
+        self.pool.truncate(0);
+        self.starts.truncate(0);
+        self.lens.truncate(0);
+        self.syms.truncate(0);
+        self.clobs.truncate(0);
+        self.kinds.truncate(0);
+        self.seen.clear();
+        self.outlined_epilogues = 0;
+        self.epi_stubs = 0;
+        self.outlined_seqs = 0;
+        self.seq_stubs = 0;
+        self.words_saved = 0;
+        self.per_csr_funcs = 0;
+        self.per_csr_pairs = 0;
+    }
+
     pub(package) const fn clob_of(self: &Self, stub_id: u32) u64 {
         if stub_id as usize < self.clobs.len() {
             return self.clobs[stub_id as usize];

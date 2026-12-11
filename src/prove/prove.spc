@@ -80,21 +80,21 @@ const CANDIDATES_MAX: usize = 8;
 
 // The values of terms under one assignment of the unknowns (the leaves): `val` for each term whose
 // `stamp` is the current one, `ok` false where the value is not defined (an operation that traps).
-struct Eval<const B: usize> {
-    val: Vector<Num<B>>,
+struct Eval {
+    val: Vector<Num>,
     stamp: Vector<u32>,
     ok: Vector<bool>,
     now: u32,
     stack: Vector<u32>,
     leaves: Vector<u32>,
-    lo: Vector<Num<B>>,
-    hi: Vector<Num<B>>,
+    lo: Vector<Num>,
+    hi: Vector<Num>,
     seen: Vector<u32>,
 }
 
-extend<const B: usize> Eval<B> {
-    const fn new() Eval<B> {
-        return Eval::<B> {};
+extend Eval {
+    const fn new() Eval {
+        return Eval {};
     }
 
     // Size the tables for `n` terms and start a new assignment.
@@ -108,7 +108,7 @@ extend<const B: usize> Eval<B> {
         self.now += 1;
     }
 
-    const fn set(self: &mut Self, t: u32, v: Num<B>) {
+    const fn set(self: &mut Self, t: u32, v: Num) {
         self.val.set(t as usize, v);
         self.ok.set(t as usize, true);
         self.stamp.set(t as usize, self.now);
@@ -122,20 +122,20 @@ extend<const B: usize> Eval<B> {
         return self.leaves[j];
     }
 
-    const fn lo_at(self: &Self, j: usize) Num<B> {
+    const fn lo_at(self: &Self, j: usize) Num {
         return self.lo[j];
     }
 
-    const fn hi_at(self: &Self, j: usize) Num<B> {
+    const fn hi_at(self: &Self, j: usize) Num {
         return self.hi[j];
     }
 
-    const fn val_at(self: &Self, t: u32) Num<B> {
+    const fn val_at(self: &Self, t: u32) Num {
         return self.val[t as usize];
     }
 
     // Whether term `t` is a leaf of evaluation: an unknown, or a value the walk does not take apart.
-    const fn leaf(tm: &Terms<B>, t: u32) bool {
+    const fn leaf(tm: &Terms, t: u32) bool {
         let x = tm.at(t);
         if x.op == T_INT || x.op == T_BOOL {
             return false;
@@ -143,13 +143,14 @@ extend<const B: usize> Eval<B> {
         if x.op >= T_LT && x.op <= T_NE {
             return !(tm.is_int(x.a) && tm.is_int(x.b) || tm.is_bool(x.a) && tm.is_bool(x.b));
         }
-        return x.op == T_VAR || x.op == T_CALL || x.op >= T_AGG && x.op != T_ORD && x.op != T_CLZ && (!float_op(x.op) || x.op == T_FFMA || x.op == T_FMID || !Eval::<
-            B
-        >::host_op(tm, &x)) || x.op == T_REF;
+        return x.op == T_VAR || x.op == T_CALL || x.op >= T_AGG && x.op != T_ORD && x.op != T_CLZ && (!float_op(x.op) || x.op == T_FFMA || x.op == T_FMID || !Eval::host_op(
+            tm,
+            &x,
+        )) || x.op == T_REF;
     }
 
     // Whether float operation `x` reads and makes only `f32` and `f64` values, which the host computes.
-    const fn host_op(tm: &Terms<B>, x: &Term) bool {
+    const fn host_op(tm: &Terms, x: &Term) bool {
         let fd = tm.k0(x) & 0xFFFFFFFF;
         if x.op == T_FKEY {
             return true;
@@ -165,7 +166,7 @@ extend<const B: usize> Eval<B> {
     }
 
     // The leaves under `roots`, in first-seen order, with their domains.
-    fn collect(self: &mut Self, tm: &Terms<B>, roots: &Vector<u32>) bool {
+    fn collect(self: &mut Self, tm: &Terms, roots: &Vector<u32>) bool {
         self.leaves.clear_copy();
         self.lo.clear();
         self.hi.clear();
@@ -184,14 +185,14 @@ extend<const B: usize> Eval<B> {
             }
             self.seen.set(t as usize, self.now);
             let x = tm.at(t);
-            if Eval::<B>::leaf(tm, t) {
+            if Eval::leaf(tm, t) {
                 if x.w == W_OTHER {
                     return false;
                 }
                 self.leaves.push(t);
                 if x.w == W_BOOL {
-                    self.lo.push(Num::<B>::zero());
-                    self.hi.push(Num::<B>::one());
+                    self.lo.push(Num::zero());
+                    self.hi.push(Num::one());
                 } else {
                     switch tm.bounds(t) {
                         Some((l, h)) => {
@@ -218,7 +219,7 @@ extend<const B: usize> Eval<B> {
 
     // The value of `t` under the current assignment of the leaves; None where an operation is not
     // defined (it traps) or leaves B bits.
-    fn value(self: &mut Self, tm: &Terms<B>, t: u32) Option<Num<B>> {
+    fn value(self: &mut Self, tm: &Terms, t: u32) Option<Num> {
         self.stack.clear_copy();
         self.stack.push(t);
         for _s in 0..LIN_MAX * 16 {
@@ -253,7 +254,7 @@ extend<const B: usize> Eval<B> {
             let r = if okv {
                 self.apply(tm, &x)
             } else {
-                Option::<Num<B>>::None
+                Option::<Num>::None
             };
             switch r {
                 Some(v) => self.set(u, v),
@@ -269,18 +270,18 @@ extend<const B: usize> Eval<B> {
         return Some(self.val[t as usize]);
     }
 
-    fn apply(self: &Self, tm: &Terms<B>, x: &Term) Option<Num<B>> {
+    fn apply(self: &Self, tm: &Terms, x: &Term) Option<Num> {
         let a = self.val[x.a as usize];
         let b = self.val[x.b as usize];
         // A float operation by the host's arithmetic; a NaN result has no one value.
         // (`leaf` keeps the other formats' operations.)
         let fd = tm.k0(x) & 0xFFFFFFFF;
         if x.op == T_FKEY {
-            return Some(Terms::<B>::key_of(a, x.w));
+            return Some(Terms::key_of(a, x.w));
         }
         if x.op == T_FLT || x.op == T_FLE || x.op == T_FEQ {
             return switch fold_fcmp(x.op, pick(fd == FD32, 32u16, 64u16), fd, a.limb(0), b.limb(0)) {
-                Some(v) => Some(wide::<B>(v as i64)),
+                Some(v) => Some(wide(v as i64)),
                 None => None,
             };
         }
@@ -292,8 +293,8 @@ extend<const B: usize> Eval<B> {
             };
             return pick(
                 r.is_nan(),
-                Option::<Num<B>>::None,
-                Some(u64_val::<B>(pick(x.w == 32, (r as f32).to_bits(), r.to_bits()))),
+                Option::<Num>::None,
+                Some(u64_val(pick(x.w == 32, (r as f32).to_bits(), r.to_bits()))),
             );
         }
         if x.op == T_FRINT {
@@ -314,16 +315,16 @@ extend<const B: usize> Eval<B> {
             };
             return pick(
                 r.is_nan(),
-                Option::<Num<B>>::None,
-                Some(u64_val::<B>(pick(x.w == 32, (r as f32).to_bits(), r.to_bits()))),
+                Option::<Num>::None,
+                Some(u64_val(pick(x.w == 32, (r as f32).to_bits(), r.to_bits()))),
             );
         }
         if float_op(x.op) {
             let sf = pick(x.op == T_FCVT, tm.k0(x) >> 32, fd);
             return fold_float(x.op, x.w, x.sg, tm.k0(x), pick(sf == FD32, 32u16, 64u16), a, b);
         }
-        let one = Num::<B>::one();
-        let z = Num::<B>::zero();
+        let one = Num::one();
+        let z = Num::zero();
         if x.op == T_ADD {
             return ck(a.checked_add(&b));
         }
@@ -349,7 +350,7 @@ extend<const B: usize> Eval<B> {
                 q0
             };
             if !exact_w(x.w) {
-                let (lo, hi) = Terms::<B>::range(x.w, x.sg);
+                let (lo, hi) = Terms::range(x.w, x.sg);
                 if q < lo || hi < q {
                     return None;
                 }
@@ -359,7 +360,7 @@ extend<const B: usize> Eval<B> {
             } else {
                 switch ck(b.checked_mul(&q)) {
                     Some(bq) => ck(a.checked_sub(&bq)),
-                    None => Option::<Num<B>>::None,
+                    None => Option::<Num>::None,
                 }
             };
         }
@@ -376,7 +377,7 @@ extend<const B: usize> Eval<B> {
             } else {
                 p ^ q
             };
-            return Some(val_of::<B>(r, x.w, x.sg));
+            return Some(val_of(r, x.w, x.sg));
         }
         if x.op == T_CLZ {
             let aw = tm.at(x.a).w as usize;
@@ -401,30 +402,30 @@ extend<const B: usize> Eval<B> {
             } else {
                 pick(top < 0, aw as i64, aw as i64 - 1 - top)
             };
-            return Some(wide::<B>(res));
+            return Some(wide(res));
         }
         if x.op == T_BNOT {
-            return Some(val_of::<B>(bits_of(a, x.w) ^ bits_of(Num::<B>::zero() - one, x.w), x.w, x.sg));
+            return Some(val_of(bits_of(a, x.w) ^ bits_of(Num::zero() - one, x.w), x.w, x.sg));
         }
         if x.op == T_SHL || x.op == T_SHR {
-            if x.k_ix != 0 && !b.is_negative() && wide::<B>(x.w) <= b {
+            if x.k_ix != 0 && !b.is_negative() && wide(x.w) <= b {
                 // A wide shift past the width: 0, or -1 for a negative value shifted right.
-                return Some(pick(x.op == T_SHR && x.sg && a.is_negative(), wide::<B>(-1), Num::<B>::zero()));
+                return Some(pick(x.op == T_SHR && x.sg && a.is_negative(), wide(-1), Num::zero()));
             }
-            if b.is_negative() || wide::<B>(x.w) <= b {
+            if b.is_negative() || wide(x.w) <= b {
                 return None;
             }
             let c = b.to_i64() as u64;
             let p = bits_of(a, x.w);
             if x.op == T_SHL {
-                return Some(val_of::<B>(bits_of(u64_val::<B>(p << c), x.w), x.w, x.sg));
+                return Some(val_of(bits_of(u64_val(p << c), x.w), x.w, x.sg));
             }
             if x.sg && a.is_negative() {
                 // An arithmetic shift: floor division by 2^c.
                 let d = one.shl(c as usize);
                 return Some(a.div_euclid(&d));
             }
-            return Some(val_of::<B>(p >> c, x.w, x.sg));
+            return Some(val_of(p >> c, x.w, x.sg));
         }
         if x.op == T_CAST {
             // Into an exact integer every value is itself; into a type wider than 64 bits, its bits there.
@@ -432,41 +433,41 @@ extend<const B: usize> Eval<B> {
                 return Some(a);
             }
             if x.w > 64 {
-                return Some(Terms::<B>::wrap(a, x.w, x.sg));
+                return Some(Terms::wrap(a, x.w, x.sg));
             }
-            return Some(val_of::<B>(bits_of(a, x.w), x.w, x.sg));
+            return Some(val_of(bits_of(a, x.w), x.w, x.sg));
         }
         if x.op == T_ORD {
-            return Some(wide::<B>(pick(a < b, -1i64, pick(a == b, 0i64, 1))));
+            return Some(wide(pick(a < b, -1i64, pick(a == b, 0i64, 1))));
         }
         if x.op == T_LT {
-            return Some(wide::<B>((a < b) as i64));
+            return Some(wide((a < b) as i64));
         }
         if x.op == T_LE {
-            return Some(wide::<B>((a <= b) as i64));
+            return Some(wide((a <= b) as i64));
         }
         if x.op == T_EQ {
-            return Some(wide::<B>((a == b) as i64));
+            return Some(wide((a == b) as i64));
         }
         if x.op == T_NE {
-            return Some(wide::<B>((a != b) as i64));
+            return Some(wide((a != b) as i64));
         }
         if x.op == T_NOT {
-            return Some(wide::<B>(a.is_zero() as i64));
+            return Some(wide(a.is_zero() as i64));
         }
         if x.op == T_AND {
-            return Some(wide::<B>((!a.is_zero() && !b.is_zero()) as i64));
+            return Some(wide((!a.is_zero() && !b.is_zero()) as i64));
         }
         if x.op == T_OR {
-            return Some(wide::<B>((!a.is_zero() || !b.is_zero()) as i64));
+            return Some(wide((!a.is_zero() || !b.is_zero()) as i64));
         }
         return None;
     }
 
     // A bit operation or shift of `x`, wider than 64 bits, on the values `a` and `b`: on the
     // two's-complement patterns of `x.w` bits.
-    fn apply_wide(self: &Self, x: &Term, a: Num<B>, b: Num<B>) Option<Num<B>> {
-        let m = Num::<B>::one().shl(x.w as usize);
+    fn apply_wide(self: &Self, x: &Term, a: Num, b: Num) Option<Num> {
+        let m = Num::one().shl(x.w as usize);
         let p = a.rem_euclid(&m);
         let q = b.rem_euclid(&m);
         let r = if x.op == T_BAND {
@@ -476,34 +477,34 @@ extend<const B: usize> Eval<B> {
         } else if x.op == T_BXOR {
             p ^ q
         } else if x.op == T_BNOT {
-            m - Num::<B>::one() - p
+            m - Num::one() - p
         } else {
             if b.is_negative() {
                 return None;
             }
-            if wide::<B>(x.w) <= b {
+            if wide(x.w) <= b {
                 if x.k_ix == 0 {
                     return None;
                 }
-                return Some(pick(x.op == T_SHR && x.sg && a.is_negative(), wide::<B>(-1), Num::<B>::zero()));
+                return Some(pick(x.op == T_SHR && x.sg && a.is_negative(), wide(-1), Num::zero()));
             }
             let c = b.to_i64() as usize;
             if x.op == T_SHL {
                 p.shl(c).rem_euclid(&m)
             } else if x.sg && a.is_negative() {
                 // An arithmetic shift: floor division by 2^c.
-                let d = Num::<B>::one().shl(c);
+                let d = Num::one().shl(c);
                 return Some(a.div_euclid(&d));
             } else {
                 p.shr(c)
             }
         };
-        return Some(Terms::<B>::wrap(r, x.w, x.sg));
+        return Some(Terms::wrap(r, x.w, x.sg));
     }
 
     // Under the current assignment: 1 when every hypothesis holds and the goal does not (a
     // counterexample), 0 when the assignment satisfies the implication, 2 when a value is undefined.
-    fn check(self: &mut Self, tm: &Terms<B>, hyps: &Vector<u32>, goal: u32) u8 {
+    fn check(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32) u8 {
         for j in 0..hyps.len() {
             switch self.value(tm, hyps[j]) {
                 Some(v) => {
@@ -530,13 +531,13 @@ extend<const B: usize> Eval<B> {
 
     // Assign the leaves the `k`-th combination of their candidate values (`cands`, `cstart` per
     // leaf; or with `cands` empty every value of their domains). False when `k` is past the end.
-    const fn assign(self: &mut Self, k0: u64, cands: &Vector<Num<B>>, cstart: &Vector<u32>) bool {
+    const fn assign(self: &mut Self, k0: u64, cands: &Vector<Num>, cstart: &Vector<u32>) bool {
         self.now += 1;
         let mut k = k0;
         for j in 0..self.leaves.len() {
             if cands.len() == 0 {
                 let span = (self.hi[j] - self.lo[j]).to_i64() as u64 + 1;
-                let v = self.lo[j] + u64_val::<B>(k % span);
+                let v = self.lo[j] + u64_val(k % span);
                 k = k / span;
                 self.set(self.leaves[j], v);
             } else {
@@ -751,8 +752,8 @@ extend Path {
 // the parts `stated` reaches, and per boolean term the other sides of the equalities of booleans among the
 // facts' conjuncts that name it.
 struct StatedIx {
-    parts: DenseSet,
-    eq_head: DenseU32,
+    parts: HashU32Set,
+    eq_head: HashU32U32,
     eq_val: Vector<u32>,
     eq_next: Vector<u32>,
     stack: Vector<u64>,
@@ -762,8 +763,8 @@ struct StatedIx {
 extend StatedIx {
     const fn new() StatedIx {
         return StatedIx {
-            parts: DenseSet::new(),
-            eq_head: DenseU32::new(),
+            parts: HashU32Set::new(),
+            eq_head: HashU32U32::new(),
             eq_val: Vector::<u32>::new(),
             eq_next: Vector::<u32>::new(),
             stack: Vector::<u64>::new(),
@@ -771,7 +772,7 @@ extend StatedIx {
         };
     }
 
-    fn clear(self: &mut Self) {
+    const fn clear(self: &mut Self) {
         self.parts.clear();
         self.eq_head.clear();
         self.eq_val.clear_copy();
@@ -781,25 +782,14 @@ extend StatedIx {
     }
 
     fn shrink(self: &mut Self) {
+        const KEEP: usize = 262144;
+        const VA_CAP: usize = 16 * 1024 * 1024;
         self.parts.clear_keeping(65536);
         self.eq_head.clear_keeping(65536);
-        if self.eq_val.capacity() > 16384 {
-            self.eq_val = Vector::<u32>::new();
-            self.eq_next = Vector::<u32>::new();
-        } else {
-            self.eq_val.clear_copy();
-            self.eq_next.clear_copy();
-        }
-        if self.stack.capacity() > 16384 {
-            self.stack = Vector::<u64>::new();
-        } else {
-            self.stack.clear_copy();
-        }
-        if self.cs.capacity() > 16384 {
-            self.cs = Vector::<u32>::new();
-        } else {
-            self.cs.clear_copy();
-        }
+        vec_decommit_keep(&mut self.eq_val, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.eq_next, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.stack, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cs, KEEP, VA_CAP);
     }
 }
 
@@ -1020,7 +1010,7 @@ fn push_uniq<T: Eq>(v: &mut Vector<T>, x: T) {
 // Clear a Map, dropping its backing table when the body that just finished filled it past `max_len`.
 // (`Map::clear` retains large tables whenever `cap <= 8 * len` at clear time.)
 fn reset_map<K: Hash + Eq, V>(m: &mut Map<K, V>, max_len: usize) {
-    if m.len() > max_len {
+    if m.len() > max_len * 4 {
         *m = Map::<K, V>::new();
     } else {
         m.clear();
@@ -1070,8 +1060,8 @@ extend TermMark {
     }
 
     fn reset_epoch(self: &mut Self, nt: usize) {
-        if self.stamp.len() > 16384 && nt <= 16384 {
-            self.stamp = Vector::<u16>::new();
+        if self.stamp.len() > 131072 && nt <= 32768 {
+            vec_decommit_keep(&mut self.stamp, 262144, 16 * 1024 * 1024);
             self.cur = 0;
         }
         if self.stamp.len() < nt {
@@ -1121,7 +1111,7 @@ extend TermMark {
     }
 
     @inline
-    fn push_ops<const B: usize>(self: &mut Self, tm: &Terms<B>, t: u32) {
+    fn push_ops(self: &mut Self, tm: &Terms, t: u32) {
         tm.push_ops(t, &mut self.stack);
     }
 }
@@ -1160,11 +1150,15 @@ struct ProverScratch {
     na_lits_stamp: Vector<u16>,
     na_lits_val: Vector<u32>,
     na_lits_now: u16,
+    s_u64_a: Vector<u64>,
+    s_u64_b: Vector<u64>,
+    gs_eq: HashU32U32,
+    gs_seen: HashU32Set,
 }
 
 extend ProverScratch {
     const fn new() ProverScratch {
-        return ProverScratch {};
+        return ProverScratch { gs_eq: HashU32U32::new(), gs_seen: HashU32Set::new() };
     }
 
     fn tw_reset(self: &mut Self, nt: usize) {
@@ -1204,74 +1198,62 @@ extend ProverScratch {
     }
 
     fn shrink(self: &mut Self) {
-        if self.nt_stamp.len() > 65536 {
-            self.nt_stamp = Vector::<u16>::new();
-            self.nt_bits = Vector::<u8>::new();
+        const KEEP: usize = 262144;
+        const VA_CAP: usize = 16 * 1024 * 1024;
+        if self.nt_stamp.len() > 131072 {
+            vec_decommit_keep(&mut self.nt_stamp, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.nt_bits, KEEP, VA_CAP);
             self.nt_now = 0;
         }
-        if self.cone_pool.capacity() > 65536 {
-            self.cone_pool = Vector::<u32>::new();
-        }
-        if self.cone_end.capacity() > 65536 {
-            self.cone_end = Vector::<u32>::new();
-        }
-        if self.cone_stamp.len() > 65536 {
-            self.cone_stamp = Vector::<u16>::new();
+        vec_decommit_keep(&mut self.cone_pool, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cone_end, KEEP, VA_CAP);
+        if self.cone_stamp.len() > 131072 {
+            vec_decommit_keep(&mut self.cone_stamp, KEEP, VA_CAP);
             self.cone_now = 0;
         }
-        if self.cone_keep.capacity() > 65536 {
-            self.cone_keep = Vector::<bool>::new();
-        }
-        if self.inst_stamp.len() > 65536 {
-            self.inst_stamp = Vector::<u16>::new();
-            self.inst_pol = Vector::<u8>::new();
+        vec_decommit_keep(&mut self.cone_keep, KEEP, VA_CAP);
+        if self.inst_stamp.len() > 131072 {
+            vec_decommit_keep(&mut self.inst_stamp, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.inst_pol, KEEP, VA_CAP);
             self.inst_now = 0;
         }
-        if self.inst_done.len() > 65536 {
-            self.inst_done = Vector::<u16>::new();
+        if self.inst_done.len() > 131072 {
+            vec_decommit_keep(&mut self.inst_done, KEEP, VA_CAP);
             self.inst_dnow = 0;
         }
-        if self.sure_stamp.len() > 65536 {
-            self.sure_stamp = Vector::<u16>::new();
-            self.sure_val = Vector::<u8>::new();
+        if self.sure_stamp.len() > 131072 {
+            vec_decommit_keep(&mut self.sure_stamp, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.sure_val, KEEP, VA_CAP);
             self.sure_now = 0;
         }
-        if self.sure_list.capacity() > 16384 {
-            self.sure_list = Vector::<u32>::new();
-        }
-        if self.sure_stack.capacity() > 16384 {
-            self.sure_stack = Vector::<u64>::new();
-        }
-        if self.held_stamp.len() > 65536 {
-            self.held_stamp = Vector::<u16>::new();
+        vec_decommit_keep(&mut self.sure_list, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.sure_stack, KEEP, VA_CAP);
+        if self.held_stamp.len() > 131072 {
+            vec_decommit_keep(&mut self.held_stamp, KEEP, VA_CAP);
             self.held_now = 0;
         }
-        if self.held_stack.capacity() > 16384 {
-            self.held_stack = Vector::<u32>::new();
-        }
-        if self.sf_stamp.len() > 65536 {
-            self.sf_stamp = Vector::<u16>::new();
-            self.sf_val = Vector::<u32>::new();
+        vec_decommit_keep(&mut self.held_stack, KEEP, VA_CAP);
+        if self.sf_stamp.len() > 131072 {
+            vec_decommit_keep(&mut self.sf_stamp, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.sf_val, KEEP, VA_CAP);
             self.sf_now = 0;
         }
-        if self.tw_stamp.len() > 65536 {
-            self.tw_stamp = Vector::<u16>::new();
+        if self.tw_stamp.len() > 131072 {
+            vec_decommit_keep(&mut self.tw_stamp, KEEP, VA_CAP);
             self.tw_now = 0;
         }
-        if self.tw_stack.capacity() > 16384 {
-            self.tw_stack = Vector::<u32>::new();
-        }
-        if self.na_ors.capacity() > 16384 {
-            self.na_ors = Vector::<u32>::new();
-        }
-        if self.na_stack.capacity() > 16384 {
-            self.na_stack = Vector::<u32>::new();
-        }
-        if self.na_lits_stamp.len() > 65536 {
-            self.na_lits_stamp = Vector::<u16>::new();
-            self.na_lits_val = Vector::<u32>::new();
+        vec_decommit_keep(&mut self.tw_stack, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.na_ors, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.na_stack, KEEP, VA_CAP);
+        if self.na_lits_stamp.len() > 131072 {
+            vec_decommit_keep(&mut self.na_lits_stamp, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.na_lits_val, KEEP, VA_CAP);
             self.na_lits_now = 0;
         }
+        vec_decommit_keep(&mut self.s_u64_a, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.s_u64_b, KEEP, VA_CAP);
+        self.gs_eq.clear_keeping(4096);
+        self.gs_seen.clear_keeping(4096);
     }
 }
 
@@ -1300,7 +1282,7 @@ extend AndWalk {
         }
     }
 
-    fn step<const B: usize>(self: &mut Self, tm: &Terms<B>) bool {
+    fn step(self: &mut Self, tm: &Terms) bool {
         while self.left != 0 && (self.stack.len() != 0 || self.inl_len != 0) {
             self.left -= 1;
             let t = if self.stack.len() != 0 {
@@ -1728,7 +1710,7 @@ const FIX_DEPTH: u32 = 64;
 // The rounds `with_fixed` takes the rewritten facts' constants in.
 const FIX_ROUNDS: u32 = 8;
 // The definition `defs` anchors on term `t` (`def_of`), NONE for none.
-const fn match_def(def_of: &DenseU32, defs: &Vector<u32>, t: u32) u32 {
+const fn match_def(def_of: &HashU32U32, defs: &Vector<u32>, t: u32) u32 {
     return switch def_of.get(&t) {
         Some(i) => defs[(*i) as usize],
         None => NONE,
@@ -1794,13 +1776,13 @@ const PD_ENUM: u8 = 2;
 // from `lo`, `false` then `true`, or the variants `vars` of enum `decl` of module `em` (discriminants
 // `tags`). Its value has type `ty` of module `tm`; `by_ref`: the function takes it by a shared
 // reference.
-struct PDim<const B: usize> {
+struct PDim {
     l: u32,
     kind: u8,
     by_ref: bool,
-    lo: Num<B>,
+    lo: BigInt,
     n: u64,
-    count: Num<B>, // `n`, exact: `n` stops at NO_INPUT
+    count: BigInt, // `n`, exact: `n` stops at NO_INPUT
     w: u16,
     sg: bool,
     tm: ModuleId,
@@ -1814,9 +1796,9 @@ struct PDim<const B: usize> {
 // The inputs of kept body `k`, a `@prove_exhaustive` function's: one value of each parameter, `inputs`
 // in all. Input `x` takes value `x / (n of the later parameters) % n` of each. `first`: the least
 // input whose run failed so far, which the parts of the inputs after it read to stop.
-struct PJob<const B: usize> {
+struct PJob {
     k: usize,
-    dims: Vector<PDim<B>>,
+    dims: Vector<PDim>,
     inputs: u64,
     first: u64,
 }
@@ -1838,7 +1820,7 @@ struct PRes {
 }
 
 // The steps each run of `job` may take.
-const fn share<const B: usize>(job: &PJob<B>) u64 {
+const fn share(job: &PJob) u64 {
     return PE_STEPS / job.inputs;
 }
 
@@ -1858,7 +1840,7 @@ struct MiWrite {
 }
 
 // The body under proof (`b`, its module `m`) and what its walk reads.
-struct Prover<const B: usize> {
+struct Prover {
     p: *const loader::Package,
     keep: *const irl::Keep,
     slice: loader::LookupHit, // the prelude's `Slice`
@@ -1985,10 +1967,10 @@ struct Prover<const B: usize> {
     nsh_wait: Vector<u32>,
     line_mod: u32, // the module whose line starts `line_starts` holds (`source_line`), NONE before one
     line_starts: Vector<u32>,
-    tm: Terms<B>,
+    tm: Terms,
     term_flags: Vector<u32>, // 20 per-term boolean sets packed as TF_* bitflags
     has_inv_term: bool,
-    sv: Solver<B>,
+    sv: Solver,
     // The facts the walk derives for a division or a shift by a constant (`quotient`, `shifted`),
     // which `holds` adds to a goal's facts only when it fails without them.
     // Per unsigned term `x` split at bit `c` (`split_of`): `c`, `x >> c`, `x & (2^c - 1)`, at `3 * i`.
@@ -2090,7 +2072,7 @@ struct Prover<const B: usize> {
     // (`IN_CHUNK`) and enters it; NONE for another block (`enter`).
     chunk_of: Vector<u32>,
     // The keys of the calls of `T::equiv` at a type parameter, and each one's `uenc` term (`ueq_fact`).
-    ueq_k: Vector<Num<B>>,
+    ueq_k: Vector<Num>,
     ueq_u: Vector<u32>,
     // Each address of an array's element behind a shared reference (`shared_elem_addr`): the array's value,
     // the element's index key, and the array's type (`module << 32 | type`).
@@ -2185,11 +2167,11 @@ struct Prover<const B: usize> {
     // The definitions of the spec function calls the body's walk made (`define`), facts of every
     // obligation; the calls defined; the depth of definition walks, whose calls stay opaque.
     defs: Vector<u32>,
-    def_of: DenseU32, // a defined call -> its index in `defs`
+    def_of: HashU32U32, // a defined call -> its index in `defs`
     // Per call defined without a proof of its own that it never panics: where a walked path of its body
     // returns (`define`).
     def_dom: Map<u32, u32>,
-    call_bounds: Map<u32, (Num<B>, Num<B>)>, // union of leaf `lin_bounds` for total unfolded calls (`define`)
+    call_bounds: Map<u32, (Num, Num)>, // union of leaf `lin_bounds` for total unfolded calls (`define`)
     call_dom: u32, // `def_dom` of the call `call_in` defines at the top level, NONE for none
     // A pointer read from an `@owned` field of a local struct: local << 32 | the field's block at the read,
     // and the block's member key (`own_src_block`).
@@ -2214,9 +2196,14 @@ struct Prover<const B: usize> {
     // Reusable scratch for `oblige` sorted `pc` and `late_facts` goal terms.
     sorted_pc: Vector<u32>,
     lf_gterms: Vector<u32>,
-    lf_eqs: Map<u32, u32>,
-    lf_eq_fact: Map<u32, u32>,
+    lf_eqs: HashU32U32,
+    lf_eq_fact: HashU32U32,
     lf_cs: Vector<u32>,
+    s_sm: Vector<u32>,
+    s_sv: Vector<Num>,
+    s_lin: UnsafeCell<Vector<LinTerm>>,
+    s_lin_st: UnsafeCell<Vector<LinTerm>>,
+    s_mv: Map<u32, Num>,
     // Flat arena for `factor_or`/`factor_parts` and scratch pools for `chain_walk`/`stated_congruence`.
     fac_pool: Vector<u32>,
     fac_spans: Vector<u64>,
@@ -2229,9 +2216,17 @@ struct Prover<const B: usize> {
     sc_fseen: HashU64U32,
     sc_seen: HashU64U32,
     sc_proved: HashU64U32,
-    pp_known: DenseSet,
-    pp_def_seen: DenseSet,
+    pp_known: HashU32Set,
+    pp_def_seen: HashU32Set,
     pp_list: Vector<u32>,
+    op_cbound: HashU32U32,
+    op_cupper_ix: HashU32U32,
+    op_cupper_vals: Vector<Num>,
+    op_ceq_ix: HashU32U32,
+    op_ceq_vals: Vector<u32>,
+    op_peers_ix: HashU64U32,
+    op_peers_vals: Vector<u32>,
+    op_const_pool: Vector<Vector<(Num, u32)>>,
     seqeqs: Vector<u32>, // each equality of sequences `seq_ext` made: the equality, then its two sides
     seqwit: Map<u32, u32>, // each equality of sequences no goal named yet: its witness (`goal_witnesses`)
     seq_inst: bool, // `instantiate` adds the elements' equalities of the equalities of sequences (`holds_in`)
@@ -2532,10 +2527,6 @@ struct Prover<const B: usize> {
     ovf: u8,
     steps: u32,
     over: bool, // the body spent its budget
-    // In `prove_fits`'s walk: an unfolding of a body that holds wide integers (`holds_wide`) ends it
-    // (`narrow_out`), and the wide numbers prove the body.
-    narrow_try: bool,
-    narrow_out: bool,
     ob_sp: tok::Span, // the span of the obligation the solver is on, for the budget report; empty for none
     ob_msg: String, // its message
     over_at: String, // the obligation the prover was on when it spent the budget, for the report
@@ -2554,7 +2545,7 @@ struct Prover<const B: usize> {
     merging: bool, // the walk after the exact one spent its budget: it merges paths (`push_path`)
     walk_cap: u32, // the walk steps of a walk for facts or a merged walk (`spend_walk`): FACTS_WALK, or MERGED_PER_BLOCK per block
     walk_steps: u32, // body block steps of the current walk (`spend_walk`)
-    ev: Eval<B>,
+    ev: Eval,
     vname: Map<u32, u32>, // a parameter's unknown -> the parameter's local, for counterexamples
     // `lint --proofs` (`Package.lint_proofs`): the obligations of the body under proof, three entries each
     // (its span's start and end, the solver steps its proof took), for `cost_warnings`.
@@ -2612,7 +2603,9 @@ struct Shared {
     // shared across all workers when non-null.
     omi: *const Map<u64, bool>,
     // Interprocedural parameter capture summaries over the kept bodies (`ir::capture::CaptureStore`).
-    caps: cap::CaptureStore,
+    caps: *const cap::CaptureStore,
+    // Shared LIFO pool of heavy bit-blasting `(Blaster, Sat, Lrat)` contexts across parallel workers.
+    bits_pool: BitsPool,
 }
 
 // The kept `const fn` and spec function bodies that read a `static mut`, and the ones that call such a
@@ -2844,7 +2837,7 @@ const KNOWN_DEPTH: u32 = 8;
 // unfolded: recursion unfolds once).
 const NEST_MAX: u32 = 8;
 
-extend<const B: usize> Prover<B> {
+extend Prover {
     @always_inline
     const fn tflag(self: &Self, t: u32, bit: u32) bool {
         let i = t as usize;
@@ -2874,7 +2867,7 @@ extend<const B: usize> Prover<B> {
         }
     }
 
-    fn new(p: &loader::Package, keep: &irl::Keep, slice: loader::LookupHit) Prover<B> {
+    fn new(p: &loader::Package, keep: &irl::Keep, slice: loader::LookupHit) Prover {
         let mut errs = Vector::<diag::Errors>::with_capacity(p.modules.len());
         for _m in 0..p.modules.len() {
             errs.push(diag::Errors::new());
@@ -2883,7 +2876,7 @@ extend<const B: usize> Prover<B> {
         let seqm = p.find("std::spec::seq");
         let trigm = p.find("std::spec::quant");
         let secm = p.find("std::crypto::secret");
-        return Prover::<B> {
+        return Prover {
             p: p,
             keep: keep,
             slice: slice,
@@ -2963,8 +2956,8 @@ extend<const B: usize> Prover<B> {
             wpre: p.prelude_lookup("pre_of", false),
             wpre_any: p.prelude_lookup("pre_any", false),
             line_mod: NONE,
-            tm: Terms::<B>::new(),
-            sv: Solver::<B>::new(),
+            tm: Terms::new(),
+            sv: Solver::new(),
             fx: fx::Facts::new(false),
             pw: lay::target_for(p.arch).ptr as u16 * 8,
             big: p.bc_value(BC_ENDIAN) == 1,
@@ -2979,12 +2972,25 @@ extend<const B: usize> Prover<B> {
             tw1: UnsafeCell::<TermMark>::new(TermMark::new()),
             tw2: UnsafeCell::<TermMark>::new(TermMark::new()),
             ps: UnsafeCell::<ProverScratch>::new(ProverScratch::new()),
+            s_lin: UnsafeCell::<Vector<LinTerm>>::new(Vector::<LinTerm>::new()),
+            s_lin_st: UnsafeCell::<Vector<LinTerm>>::new(Vector::<LinTerm>::new()),
+            s_mv: Map::<u32, Num>::new(),
             sc_fseen: HashU64U32::new(),
             sc_seen: HashU64U32::new(),
             sc_proved: HashU64U32::new(),
-            pp_known: DenseSet::new(),
-            pp_def_seen: DenseSet::new(),
+            lf_eqs: HashU32U32::new(),
+            lf_eq_fact: HashU32U32::new(),
+            pp_known: HashU32Set::new(),
+            pp_def_seen: HashU32Set::new(),
             pp_list: Vector::<u32>::new(),
+            op_cbound: HashU32U32::new(),
+            op_cupper_ix: HashU32U32::new(),
+            op_cupper_vals: Vector::<Num>::new(),
+            op_ceq_ix: HashU32U32::new(),
+            op_ceq_vals: Vector::<u32>::new(),
+            op_peers_ix: HashU64U32::new(),
+            op_peers_vals: Vector::<u32>::new(),
+            op_const_pool: Vector::<Vector<(Num, u32)>>::new(),
             dest_tmp: NONE,
             me: NONE,
             owner: DefId { module: 0, node: NODE_NONE },
@@ -2997,7 +3003,7 @@ extend<const B: usize> Prover<B> {
             out_param: NONE,
             call_wrote: true,
             call_via: DefId { module: 0, node: NODE_NONE },
-            call_bounds: Map::<u32, (Num<B>, Num<B>)>::new(),
+            call_bounds: Map::<u32, (Num, Num)>::new(),
             call_dom: NONE,
             cur_ci: NONE,
             al_pend: NONE,
@@ -3041,11 +3047,11 @@ extend<const B: usize> Prover<B> {
             ovf: OVF_KEEP,
             work_q: hp::BinaryHeap::<u64>::new(),
             walk_cap: FACTS_WALK,
-            ev: Eval::<B>::new(),
+            ev: Eval::new(),
             cost_on: p.lint_proofs,
             cap: p.proof_cap,
             budget: STEP_BUDGET,
-            def_of: DenseU32::new(),
+            def_of: HashU32U32::new(),
             six: StatedIx::new(),
         };
     }
@@ -3110,6 +3116,30 @@ extend<const B: usize> Prover<B> {
     /// of `ends`, `mentions_owns`, `reads_only`, `may_panic_fn`, `unwind_free` and `reads_raw` end with
     /// them: a later job's memo hit would read their bodies again without a note, and a memo of a
     /// recursion's callee does not hold what its caller read.
+    pub(package) fn take_reads_into(self: &mut Self, dst: &mut Vector<u64>) {
+        self.ends_memo.clear();
+        self.owns_m.clear();
+        self.ro_memo.clear();
+        self.mp_memo.clear();
+        self.mp_why.clear();
+        self.uw_memo.clear();
+        self.raw_m.clear();
+        self.fp_memo.clear();
+        self.rp_memo.clear();
+        self.ao_memo.clear();
+        self.dp_memo.clear();
+        let v = self.rd.get_mut();
+        if v.len() != 0 {
+            dst.extend_copy(v);
+            if v.capacity() > 4096 {
+                *v = Vector::<u64>::new();
+            } else {
+                v.clear_copy();
+            }
+        }
+        self.rd_seen.get_mut().clear_keeping(256);
+    }
+
     pub(package) fn take_reads(self: &mut Self) Vector<u64> {
         self.ends_memo.clear();
         self.owns_m.clear();
@@ -3277,23 +3307,6 @@ extend<const B: usize> Prover<B> {
         return nv, !wu;
     }
 
-    // Whether kept body `k` has a local of an integer type of at least B/2 bits (`holds_wide`).
-    fn needs_wide(self: &Self, k: usize) bool {
-        return self.holds_wide(unsafe &(&*self.keep).kept.at(k).body);
-    }
-
-    // Whether body `b` has a local of an integer type of at least B/2 bits: a product of two leaves the
-    // numbers, and a proof over them restarts with the wide ones (`prove_fits`), so it starts there.
-    fn holds_wide(self: &Self, b: &ir::CoreBody) bool {
-        for l in 0..b.locals_len() {
-            let (n, _sg) = self.wide_bits(b.module, b.local(l as u32).ty);
-            if 2 * n >= B as i64 {
-                return true;
-            }
-        }
-        return false;
-    }
-
     // The (width, signed) of type `ty0` in module `m0`: W_BOOL, an integer's width, or W_OTHER.
     fn ty_of(self: &Self, m0: ModuleId, ty0: TypeId) (u16, bool) {
         if ty0 == TYPE_NONE {
@@ -3303,10 +3316,10 @@ extend<const B: usize> Prover<B> {
         let a = self.ast_of(m);
         let y = a.type_at(ty);
         if y.kind == TypeKind::TYPE_INSTANCE {
-            // `UInt<N>` and `Int<N>` up to `int_limit` bits (`u128`, `i128`, `UInt<256>`) are integers of
+            // `UInt<N>` and `Int<N>` up to `INT_LIMIT` bits (`u128`, `i128`, `UInt<256>`) are integers of
             // N bits; of one bit, no integer here, as width 1 is the booleans' (`Int<1>` is -1 or 0).
             let (n, sg) = self.wide_bits(m, ty);
-            if n > 1 && n <= int_limit(B) {
+            if n > 1 && n <= INT_LIMIT {
                 return n as u16, sg;
             }
             // `Float<E, F, FAMILY>` is the integer of its encoding, as a built-in float.
@@ -3366,7 +3379,7 @@ extend<const B: usize> Prover<B> {
             v[j as usize] = cv;
         }
         let w = 1 + v[0] + v[1];
-        if v[0] < 2 || v[0] > 30 || v[1] < 1 || w > int_limit(B) {
+        if v[0] < 2 || v[0] > 30 || v[1] < 1 || w > INT_LIMIT {
             return 0, 0;
         }
         return w as u16, v[1] as u64 | pick(v[2] != 0, FD_FINITE, 0u64);
@@ -4608,9 +4621,12 @@ extend<const B: usize> Prover<B> {
         if self.tm.is_true(side) || self.apart_holds(ctx, side) {
             return true;
         }
-        let mut all = pc.clone();
+        let mut all = self.take_u32();
+        all.extend_copy(pc);
         all.extend_copy(ctx);
-        return self.apart_holds(&all, side);
+        let ok = self.apart_holds(&all, side);
+        self.put_u32(all);
+        return ok;
     }
 
     // Held atom `h`'s block in the earliest version its definitions reach (`held_def`), where path `pc`
@@ -4819,12 +4835,15 @@ extend<const B: usize> Prover<B> {
                 return false;
             }
             let inr = self.quant_range(ci, k);
-            let mut pc1 = pc.clone();
+            let mut pc1 = self.take_u32();
+            pc1.extend_copy(pc);
             pc1.push(inr);
             let e = self.body_at(ci, k, &pc1);
-            return e != NONE && self.apart_goal(&pc1, e, depth + 1);
+            let ok = e != NONE && self.apart_goal(&pc1, e, depth + 1);
+            self.put_u32(pc1);
+            return ok;
         }
-        let mut pairs = Vector::<u32>::new();
+        let mut pairs = self.take_u32();
         self.ne_pairs(goal, &mut pairs, 0);
         // Only a comparison with a block a call gave.
         let mut gifted = false;
@@ -4836,6 +4855,7 @@ extend<const B: usize> Prover<B> {
             }
         }
         if !gifted {
+            self.put_u32(pairs);
             return false;
         }
         // A compared element of a sequence (`s[i]`): the path's `forall` facts at `i`, which may claim its
@@ -5102,18 +5122,25 @@ extend<const B: usize> Prover<B> {
         if self.struct_inv_here(m, ty) {
             return true;
         }
-        let mut es = Vector::<u64>::new();
+        let ps = unsafe &mut *self.ps.get();
+        let mut es = replace(&mut ps.s_u64_a, Vector::<u64>::new());
+        es.clear_copy();
         self.enum_invs(m, ty, &mut es);
         let mut q: usize = 2;
         while q < es.len() {
             if es[q] != 0 {
+                ps.s_u64_a = es;
                 return true;
             }
             q += 3;
         }
-        let mut fs = Vector::<u64>::new();
+        ps.s_u64_a = es;
+        let mut fs = replace(&mut ps.s_u64_b, Vector::<u64>::new());
+        fs.clear_copy();
         self.struct_field_invs(m, ty, &mut fs);
-        return fs.len() != 0;
+        let found = fs.len() != 0;
+        ps.s_u64_b = fs;
+        return found;
     }
 
     // Whether struct type `ty` (module `m`) has an invariant this file proves.
@@ -5157,9 +5184,10 @@ extend<const B: usize> Prover<B> {
         if !self.inv_here(m, ty) {
             return NONE;
         }
-        let mut es = Vector::<u64>::new();
+        let mut es = self.take_u64();
         self.enum_invs(m, ty, &mut es);
         if es.len() == 0 {
+            self.put_u64(es);
             return NONE;
         }
         // A variant literal: its variant's alone. Another value: the tag is one of the variants'.
@@ -5174,21 +5202,21 @@ extend<const B: usize> Prover<B> {
             let tag = es[q + 1];
             let (pm, pt) = ((es[q + 2] >> 32) as ModuleId, (es[q + 2] & 0xFFFFFFFFu64) as TypeId);
             q += 3;
-            let kt0 = self.tm.int(wide::<B>(tag as i64), 32, false);
+            let kt0 = self.tm.int(wide(tag as i64), 32, false);
             let is0 = self.tm.cmp(T_EQ, t, kt0);
             some = self.tm.or(some, is0);
-            if es[q - 1] == 0 || lit && self.tm.num(&vx0) != wide::<B>(ord as i64 + 1) {
+            if es[q - 1] == 0 || lit && self.tm.num(&vx0) != wide(ord as i64 + 1) {
                 continue;
             }
             let vx = self.tm.at(v);
-            let dv = if vx.op == T_AGG && self.tm.num(&vx) == wide::<B>(ord as i64 + 1) {
+            let dv = if vx.op == T_AGG && self.tm.num(&vx) == wide(ord as i64 + 1) {
                 let mut ms = Vector::<u32>::new();
                 self.tm.operands(v, &mut ms);
-                self.tm.pool(T_AGG, &ms, Num::<B>::zero())
+                self.tm.pool(T_AGG, &ms, Num::zero())
             } else {
-                self.tm.make_k(T_DOWN, v, 0, W_OTHER, false, wide::<B>(ord as i64))
+                self.tm.make_k(T_DOWN, v, 0, W_OTHER, false, wide(ord as i64))
             };
-            let key = self.tm.int(Num::<B>::zero(), 64, false);
+            let key = self.tm.int(Num::zero(), 64, false);
             let (w, sg) = self.ty_of(pm, pt);
             let x0 = self.sel(dv, key, w, sg);
             let x = if w == W_OTHER {
@@ -5208,6 +5236,7 @@ extend<const B: usize> Prover<B> {
                 f = self.tm.and(f, c);
             }
         }
+        self.put_u64(es);
         return if lit {
             f
         } else {
@@ -5284,7 +5313,7 @@ extend<const B: usize> Prover<B> {
             let fidx = fs[q];
             let (pm, pt) = ((fs[q + 1] >> 32) as ModuleId, (fs[q + 1] & 0xFFFFFFFFu64) as TypeId);
             q += 2;
-            let key = self.tm.int(wide::<B>(fidx as i64), 64, false);
+            let key = self.tm.int(wide(fidx as i64), 64, false);
             let (w, sg) = self.ty_of(pm, pt);
             let x0 = self.sel(v, key, w, sg);
             let x = if w == W_OTHER {
@@ -5636,7 +5665,7 @@ extend<const B: usize> Prover<B> {
             return self.tm.not(fits);
         }
         if (op == tt::TokenType::Slash as u8 || op == tt::TokenType::Percent as u8) && !xt.sg {
-            let z = self.tm.int(Num::<B>::zero(), xt.w, false);
+            let z = self.tm.int(Num::zero(), xt.w, false);
             return self.tm.cmp(T_EQ, y, z);
         }
         return NONE;
@@ -7954,15 +7983,15 @@ extend<const B: usize> Prover<B> {
             return;
         }
         self.tflag_set(n, TF_CAPD);
-        let imax = self.tm.int(wide::<B>(((1u64 << self.pw - 1) - 1) as i64), self.pw, false);
+        let imax = self.tm.int(wide(((1u64 << self.pw - 1) - 1) as i64), self.pw, false);
         let f = if l.ok {
-            let cap = self.tm.int(wide::<B>((((1u64 << self.pw - 1) - 1) / l.size) as i64), self.pw, false);
+            let cap = self.tm.int(wide((((1u64 << self.pw - 1) - 1) / l.size) as i64), self.pw, false);
             self.tm.cmp(T_LE, n, cap)
         } else {
             // A size known per instance: `isize::MAX / sizeof(T)` where the size is not 0, as
             // `Vector::max_len` spells it.
             let sz = self.size_term(m1, et);
-            let z = self.tm.int(Num::<B>::zero(), self.pw, false);
+            let z = self.tm.int(Num::zero(), self.pw, false);
             let zs = self.tm.cmp(T_EQ, sz, z);
             let cap = self.tm.arith(T_DIV, imax, sz, self.pw, false);
             let le = self.tm.cmp(T_LE, n, cap);
@@ -8063,7 +8092,7 @@ extend<const B: usize> Prover<B> {
             return self.tm.boolean(false);
         }
         if w > W_BOOL {
-            return self.tm.int(Num::<B>::zero(), w, sg);
+            return self.tm.int(Num::zero(), w, sg);
         }
         let mut xs = Vector::<u32>::new();
         if y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() && y.as_data.arr.len as u64 <= ETA_MAX {
@@ -8074,7 +8103,7 @@ extend<const B: usize> Prover<B> {
             for _k in 0..y.as_data.arr.len {
                 xs.push(z);
             }
-            return self.tm.pool(T_AGG, &xs, Num::<B>::zero());
+            return self.tm.pool(T_AGG, &xs, Num::zero());
         }
         let mut mtys = Vector::<u64>::new();
         self.member_types(m1, t1, &mut mtys);
@@ -8088,7 +8117,7 @@ extend<const B: usize> Prover<B> {
             }
             xs.push(z);
         }
-        return self.tm.pool(T_AGG, &xs, Num::<B>::zero());
+        return self.tm.pool(T_AGG, &xs, Num::zero());
     }
 
     // `zeroed::<T>()` of type `ty` (module `m`): its zero value (`zero_value`), or a struct of the zero values
@@ -8117,7 +8146,7 @@ extend<const B: usize> Prover<B> {
                 },
             );
         }
-        return self.tm.pool(T_AGG, &xs, Num::<B>::zero());
+        return self.tm.pool(T_AGG, &xs, Num::zero());
     }
 
     // Whether type `ty` (module `m`) is a tuple (`TupleN` of the compiler's tuple module).
@@ -8137,7 +8166,7 @@ extend<const B: usize> Prover<B> {
         let vx = self.tm.at(v);
         if depth >= ETA_DEPTH || ty == TYPE_NONE || vx.op == T_AGG || vx.w != W_OTHER || vx.op == T_CALL && self.tm.num(
             &vx,
-        ) == u64_val::<B>(skey_mix(19, 0)) || vx.op == T_CALL && self.tm.num(&vx) == u64_val::<B>(ARR_OF_KEY) {
+        ) == u64_val(skey_mix(19, 0)) || vx.op == T_CALL && self.tm.num(&vx) == u64_val(ARR_OF_KEY) {
             return v;
         }
         // A tuple of type parameters' values (`(K, V)`) is its members too: it holds no borrow of its own.
@@ -8239,17 +8268,17 @@ extend<const B: usize> Prover<B> {
             // A member of a type parameter's type is the unfolding's argument (`subst`).
             let (em, et) = self.resolve((tys[j] >> 32) as ModuleId, (tys[j] & 0xFFFFFFFFu64) as TypeId);
             let (ew, esg) = self.ty_of(em, et);
-            let key = self.tm.int(wide::<B>(j as i64), 64, false);
+            let key = self.tm.int(wide(j as i64), 64, false);
             if alen[j] != 0 {
                 let e = self.tm.sel(v, key, W_OTHER, false);
                 let mut es: [u32; 32] = [0; 32];
                 let en = alen[j] as usize;
                 for k in 0..en {
-                    let kk = self.tm.int(wide::<B>(k as i64), 64, false);
+                    let kk = self.tm.int(wide(k as i64), 64, false);
                     let x = self.tm.sel(e, kk, ew, esg);
                     es[k] = self.eta(em, et, x, depth + 2);
                 }
-                let ea = self.tm.pool_s(T_AGG, es[0..en], Num::<B>::zero());
+                let ea = self.tm.pool_s(T_AGG, es[0..en], Num::zero());
                 self.eta_src.insert(ea, e);
                 xs[j] = ea;
                 continue;
@@ -8257,7 +8286,7 @@ extend<const B: usize> Prover<B> {
             let e = self.tm.sel(v, key, ew, esg);
             xs[j] = self.eta(em, et, e, depth + 1);
         }
-        let agg = self.tm.pool_s(T_AGG, xs[0..tn], Num::<B>::zero());
+        let agg = self.tm.pool_s(T_AGG, xs[0..tn], Num::zero());
         self.eta_src.insert(agg, v);
         return agg;
     }
@@ -8286,13 +8315,13 @@ extend<const B: usize> Prover<B> {
         if ok {
             let (w, sg) = self.ty_of(m, ty);
             if w != W_OTHER {
-                return self.tm.int(wide::<B>(cv), w, sg);
+                return self.tm.int(wide(cv), w, sg);
             }
             // A unit enum const generic (e.g. `FloatFamily`): variant literal with tag `cv + 1`.
             let (rm, rt) = self.resolve(m, ty);
             if self.ast_of(rm).type_at(rt).kind == TypeKind::TYPE_ENUM {
                 let empty: []u32 = [];
-                return self.tm.pool_s(T_AGG, empty, wide::<B>(cv + 1));
+                return self.tm.pool_s(T_AGG, empty, wide(cv + 1));
             }
         }
         let key = d.module as u64 << 32 | d.node as u64;
@@ -8309,11 +8338,9 @@ extend<const B: usize> Prover<B> {
                     return NONE;
                 }
                 let c = y.cval();
-                let mut n = Num::<B>::zero();
-                n.set_limb(0, c.limb(0));
-                n.set_limb(1, c.limb(1));
+                let n = Num::from_u128_limbs(c.limb(0), c.limb(1));
                 let (w, sg) = self.ty_of(m, ty);
-                return self.tm.int(Terms::<B>::wrap(n, 128, true), w, sg);
+                return self.tm.int(Terms::wrap(n, 128, true), w, sg);
             }
             j += 2;
         }
@@ -8363,7 +8390,7 @@ extend<const B: usize> Prover<B> {
                 return;
             }
             let t = self.tm.make0(T_TAG, v, 0, 32, neg);
-            let kt = self.tm.int(wide::<B>(k), 32, neg);
+            let kt = self.tm.int(wide(k), 32, neg);
             f = self.tm.cmp(T_EQ, t, kt);
         } else {
             if !self.tm.is_int(v) {
@@ -8379,10 +8406,8 @@ extend<const B: usize> Prover<B> {
                 let by = *self.ast_of(m).type_at(bt);
                 let bv = if by.kind == TypeKind::TYPE_CONST {
                     let c = by.cval();
-                    let mut n = Num::<B>::zero();
-                    n.set_limb(0, c.limb(0));
-                    n.set_limb(1, c.limb(1));
-                    self.tm.int(Terms::<B>::wrap(n, 128, true), xw, xsg)
+                    let n = Num::from_u128_limbs(c.limb(0), c.limb(1));
+                    self.tm.int(Terms::wrap(n, 128, true), xw, xsg)
                 } else if by.kind == TypeKind::TYPE_GENERIC {
                     self.param_var(DefId { module: by.module, node: by.as_data.decl }, m, base)
                 } else {
@@ -8486,7 +8511,7 @@ extend<const B: usize> Prover<B> {
         let mut domain: u64 = 1;
         for j in 0..n {
             let span = self.ev.hi_at(j) - self.ev.lo_at(j);
-            if span.is_negative() || wide::<B>(ENUM_MAX as i64) <= span {
+            if span.is_negative() || wide(ENUM_MAX as i64) <= span {
                 domain = ENUM_MAX + 1;
                 break;
             }
@@ -8495,7 +8520,7 @@ extend<const B: usize> Prover<B> {
                 break;
             }
         }
-        let no_cands = Vector::<Num<B>>::new();
+        let no_cands = Vector::<Num>::new();
         let no_starts = Vector::<u32>::new();
         if domain <= ENUM_MAX {
             let mut complete = true;
@@ -8517,7 +8542,7 @@ extend<const B: usize> Prover<B> {
         }
         // A few values of each unknown: its value in the solver's model, its ends, zero and its
         // neighbors.
-        let mut cands = Vector::<Num<B>>::new();
+        let mut cands = Vector::<Num>::new();
         let mut starts = Vector::<u32>::new();
         let mut combos: u64 = 1;
         for j in 0..n {
@@ -8531,15 +8556,15 @@ extend<const B: usize> Prover<B> {
                     mv = self.sv.mval[q];
                 }
             }
-            let picks: [Num<B>; 8] = [
+            let picks: [Num; 8] = [
                 mv,
                 lo,
                 hi,
-                Num::<B>::zero(),
-                Num::<B>::one(),
-                Num::<B>::zero() - Num::<B>::one(),
-                lo + Num::<B>::one(),
-                hi - Num::<B>::one(),
+                Num::zero(),
+                Num::one(),
+                Num::zero() - Num::one(),
+                lo + Num::one(),
+                hi - Num::one(),
             ];
             let c0 = cands.len();
             for q in 0..8 {
@@ -8680,7 +8705,7 @@ extend<const B: usize> Prover<B> {
         out.push(f);
     }
 
-    fn def_body(self: &Self, t: u32) u32 {
+    const fn def_body(self: &Self, t: u32) u32 {
         let d = switch self.def_of.get(&t) {
             Some(d) => self.defs[(*d) as usize],
             None => {
@@ -9189,7 +9214,7 @@ extend<const B: usize> Prover<B> {
                 continue;
             }
             // The constants it is compared with, FIX_BOUNDS at most, ascending.
-            let mut ks = Vector::<Num<B>>::new();
+            let mut ks = Vector::<Num>::new();
             let w = unsafe &mut *self.tw1.get();
             w.reset_epoch(self.tm.ts.len());
             w.stack.extend_copy(&hyps);
@@ -9245,7 +9270,7 @@ extend<const B: usize> Prover<B> {
                     break;
                 }
             }
-            if hj == NONE || !(ks[hj as usize] - ks[li as usize] < wide::<B>(FIX_CASES)) {
+            if hj == NONE || !(ks[hj as usize] - ks[li as usize] < wide(FIX_CASES)) {
                 continue;
             }
             let lo = ks[li as usize];
@@ -9259,7 +9284,7 @@ extend<const B: usize> Prover<B> {
                 let ct = self.tm.int(c, vx.w, vx.sg);
                 fix.insert(v, ct);
                 all = self.with_fixed(&hyps, goal, &fix);
-                c = c + Num::<B>::one();
+                c = c + Num::one();
             }
             let _ = fix.remove(&v);
             if all {
@@ -9452,17 +9477,24 @@ extend<const B: usize> Prover<B> {
             let t = self.tm.var(lx.w, lx.sg);
             let f = self.instance(goal, ci, t);
             let e = *self.qinst_e.get(&(goal as u64 << 32 | t as u64)).unwrap();
-            let mut k2 = known.clone();
+            let mut k2 = self.take_u32();
+            k2.extend_copy(known);
             k2.push(self.quant_range(ci, t));
             k2.push(f);
-            return self.held_goal_in(pc, e, &k2);
+            let ok = self.held_goal_in(pc, e, &k2);
+            self.put_u32(k2);
+            return ok;
         }
-        let mut extra = known.clone();
+        let mut extra = self.take_u32();
+        extra.extend_copy(known);
         let mut g = goal;
-        let mut parts = Vector::<u32>::new();
+        let mut parts = self.take_u32();
         if self.tm.at(goal).op == T_OR {
-            let mut ors = Vector::<u32>::new();
+            let mut ors = self.take_u32();
             if !self.held_ors(goal, &mut ors) {
+                self.put_u32(ors);
+                self.put_u32(parts);
+                self.put_u32(extra);
                 return false;
             }
             g = NONE;
@@ -9471,6 +9503,9 @@ extend<const B: usize> Prover<B> {
                 self.held_parts(ors[j], &mut parts, 0);
                 if self.any_held(&parts) {
                     if g != NONE {
+                        self.put_u32(ors);
+                        self.put_u32(parts);
+                        self.put_u32(extra);
                         return false;
                     }
                     g = ors[j];
@@ -9478,13 +9513,16 @@ extend<const B: usize> Prover<B> {
                     extra.push(self.tm.not(ors[j]));
                 }
             }
+            self.put_u32(ors);
             if g == NONE {
+                self.put_u32(parts);
+                self.put_u32(extra);
                 return false;
             }
         }
         parts.clear_copy();
         self.held_parts(g, &mut parts, 0);
-        let mut atoms = Vector::<u32>::new();
+        let mut atoms = self.take_u32();
         for j in 0..parts.len() {
             atoms.push(self.held_of(parts[j]));
         }
@@ -9493,9 +9531,13 @@ extend<const B: usize> Prover<B> {
             any = any || atoms[j] != NONE;
         }
         if !any {
+            self.put_u32(atoms);
+            self.put_u32(parts);
+            self.put_u32(extra);
             return false;
         }
-        let mut pc2 = pc.clone();
+        let mut pc2 = self.take_u32();
+        pc2.extend_copy(pc);
         pc2.extend_copy(&extra);
         // The held atoms first: each a capped attempt, which a failure ends early.
         self.held_depth += 1;
@@ -9512,6 +9554,10 @@ extend<const B: usize> Prover<B> {
             }
         }
         self.held_depth -= 1;
+        self.put_u32(pc2);
+        self.put_u32(atoms);
+        self.put_u32(parts);
+        self.put_u32(extra);
         return ok;
     }
 
@@ -9852,7 +9898,7 @@ extend<const B: usize> Prover<B> {
         let (w, sg) = (self.qclo[cg as usize].w, self.qclo[cg as usize].sg);
         for j in 0..ext.len() {
             let (lo, hg, hs) = (self.qclo[cg as usize].lo, self.qclo[cg as usize].hi, self.qclo[ext[j] as usize].hi);
-            let one = self.tm.int(Num::<B>::one(), w, sg);
+            let one = self.tm.int(Num::one(), w, sg);
             let top = self.tm.arith(T_ADD, hs, one, w, sg);
             let eq = self.tm.cmp(T_EQ, hg, top);
             if hg == top || self.bool_stated(pc, eq, 0) {
@@ -10337,7 +10383,9 @@ extend<const B: usize> Prover<B> {
         if !self.has_seq_term {
             return;
         }
-        let mut seq_eq = Map::<u32, u32>::new();
+        let ps = unsafe &mut *self.ps.get();
+        let mut seq_eq = replace(&mut ps.gs_eq, HashU32U32::new());
+        seq_eq.clear();
         let mut parts = self.take_u32();
         for j in 0..pc.len() {
             parts.clear_copy();
@@ -10360,9 +10408,11 @@ extend<const B: usize> Prover<B> {
         }
         self.put_u32(parts);
         if seq_eq.len() == 0 {
+            ps.gs_eq = seq_eq;
             return;
         }
-        let mut seen = Set::<u32>::new();
+        let mut seen = replace(&mut ps.gs_seen, HashU32Set::new());
+        seen.clear();
         let mut stack = self.take_u32();
         let mut ops = self.take_u32();
         stack.push(goal);
@@ -10371,10 +10421,10 @@ extend<const B: usize> Prover<B> {
                 break;
             }
             let t = stack.pop().unwrap();
-            if seen.contains(&t) {
+            if seen.contains_key(&t) {
                 continue;
             }
-            seen.insert(t);
+            seen.insert(t, true);
             let x = self.tm.at(t);
             let k = self.sq_of(t);
             if k == SQ_LEN {
@@ -10448,6 +10498,8 @@ extend<const B: usize> Prover<B> {
         }
         self.put_u32(ops);
         self.put_u32(stack);
+        ps.gs_seen = seen;
+        ps.gs_eq = seq_eq;
     }
 
     fn holds_at(self: &mut Self, pc_in: &Vector<u32>, goal: u32) bool {
@@ -10782,7 +10834,7 @@ extend<const B: usize> Prover<B> {
                     continue;
                 }
                 let e = self.seq_at(s2, k, x.w, x.sg);
-                let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+                let z = self.tm.int(Num::zero(), W_INT, true);
                 let inr = self.tm.and(self.tm.cmp(T_LE, z, k), self.tm.cmp(T_LT, k, n));
                 let g = self.tm.and(self.tm.cmp(T_EQ, via[j], s2), inr);
                 out.push(self.imp(g, self.tm.cmp(T_EQ, t, e)));
@@ -11176,7 +11228,7 @@ extend<const B: usize> Prover<B> {
     }
 
     // Whether `a` and `b` are one `Eq::equiv` call (`eqv`) with its two arguments swapped.
-    fn eqv_pair(self: &Self, a: u32, b: u32) bool {
+    const fn eqv_pair(self: &Self, a: u32, b: u32) bool {
         if !self.tflag(a, TF_EQV) || !self.tflag(b, TF_EQV) {
             return false;
         }
@@ -11583,17 +11635,23 @@ extend<const B: usize> Prover<B> {
             }
             let mut inst0_done = false;
             if more0 {
-                let sm = self.sv.model.clone();
-                let sv = self.sv.mval.clone();
+                let mut sm = replace(&mut self.s_sm, Vector::<u32>::new());
+                let mut sv = replace(&mut self.s_sv, Vector::<Num>::new());
+                sm.clear_copy();
+                sm.extend_copy(&self.sv.model);
+                sv.clear_copy();
+                sv.extend_copy(&self.sv.mval);
                 let s0 = self.sv.steps;
                 if self.capped_at(&inst0, goal, STAGE_STEPS * 2) {
+                    self.s_sm = sm;
+                    self.s_sv = sv;
                     self.put_u32(c0);
                     self.put_u32(inst0);
                     return true;
                 }
                 inst0_done = self.sv.steps - s0 < STAGE_STEPS * 2;
-                self.sv.model = sm;
-                self.sv.mval = sv;
+                self.s_sm = replace(&mut self.sv.model, sm);
+                self.s_sv = replace(&mut self.sv.mval, sv);
             }
             // The terms the model of that check puts in range, before every integer term.
             if self.model_instances(goal, pc0) {
@@ -11898,8 +11956,8 @@ extend<const B: usize> Prover<B> {
         let cd = replace(&mut self.chain_depth, 0);
         let lo = replace(&mut self.late_on, true);
         let gterms = replace(&mut self.lf_gterms, Vector::<u32>::new());
-        let eqs = replace(&mut self.lf_eqs, Map::<u32, u32>::new());
-        let eq_fact = replace(&mut self.lf_eq_fact, Map::<u32, u32>::new());
+        let eqs = replace(&mut self.lf_eqs, HashU32U32::new());
+        let eq_fact = replace(&mut self.lf_eq_fact, HashU32U32::new());
         for gi in 0..gterms.len() {
             let u = gterms[gi];
             let op = self.tm.ref_at(u).op;
@@ -12188,7 +12246,7 @@ extend<const B: usize> Prover<B> {
         let mut adrs = self.take_u32();
         let w = unsafe &mut *self.tw1.get();
         w.begin_one(self.tm.ts.len(), t);
-        let (k17, k18) = (u64_val::<B>(skey_mix(17, 0)), u64_val::<B>(skey_mix(18, 0)));
+        let (k17, k18) = (u64_val(skey_mix(17, 0)), u64_val(skey_mix(18, 0)));
         let mut next = pc.len();
         let mut left = (LIN_MAX * 16) as usize;
         for _s in 0..LIN_MAX * 16 {
@@ -12337,7 +12395,8 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         let wide = mode != QI_TRIG;
-        let mut mv = Map::<u32, Num<B>>::new();
+        let mut mv = replace(&mut self.s_mv, Map::<u32, Num>::new());
+        mv.clear();
         if mode == QI_MODEL {
             for j in 0..self.sv.model.len() {
                 mv.insert(self.sv.model[j], self.sv.mval[j]);
@@ -12578,6 +12637,8 @@ extend<const B: usize> Prover<B> {
                 self.put_u32(qs);
                 self.put_u32(sfacts);
                 self.put_u32(cands);
+                mv.clear();
+                self.s_mv = mv;
                 return added;
             }
             for j in 0..qs.len() {
@@ -12624,13 +12685,13 @@ extend<const B: usize> Prover<B> {
                     }
                 }
                 let mut n: usize = 0;
-                let mut vals = Vector::<Num<B>>::new();
-                let lo_v: Option<Num<B>> = if mode == QI_MODEL {
+                let mut vals = Vector::<Num>::new();
+                let lo_v: Option<Num> = if mode == QI_MODEL {
                     self.model_value(&mv, self.qclo[ci as usize].lo)
                 } else {
                     None
                 };
-                let hi_v: Option<Num<B>> = if mode == QI_MODEL {
+                let hi_v: Option<Num> = if mode == QI_MODEL {
                     self.model_value(&mv, self.qclo[ci as usize].hi)
                 } else {
                     None
@@ -12655,7 +12716,7 @@ extend<const B: usize> Prover<B> {
                     let tt = self.tm.at(t);
                     // A constant of another integer type is the binding's constant of its value.
                     if tt.op == T_INT && (tt.w != w || tt.sg != sg) && w > W_BOOL {
-                        let (lo, hi) = Terms::<B>::range(w, sg);
+                        let (lo, hi) = Terms::range(w, sg);
                         if !exact_w(w) && (self.tm.num(&tt) < lo || hi < self.tm.num(&tt)) || w == W_NAT && self.tm.num(
                             &tt,
                         ).is_negative() {
@@ -12669,7 +12730,7 @@ extend<const B: usize> Prover<B> {
                         let (base, c) = self.tm.off_split(t, tt.w, tt.sg);
                         if base != t && base != NONE && self.tm.at(base).w == w && self.tm.at(base).sg == sg {
                             let neg = c.is_negative();
-                            let k = self.tm.int(pick(neg, Num::<B>::zero() - c, c), w, sg);
+                            let k = self.tm.int(pick(neg, Num::zero() - c, c), w, sg);
                             t = self.tm.arith(pick(neg, T_SUB, T_ADD), base, k, w, sg);
                         }
                     }
@@ -12721,6 +12782,8 @@ extend<const B: usize> Prover<B> {
         self.put_u32(qs);
         self.put_u32(sfacts);
         self.put_u32(cands);
+        mv.clear();
+        self.s_mv = mv;
         return added;
     }
 
@@ -12825,32 +12888,36 @@ extend<const B: usize> Prover<B> {
     // the check that just failed, then each round's, at most MODEL_ROUNDS: whether `pc0` and they imply
     // `goal`. None where the wide stage takes every integer term (`instantiate`).
     fn model_instances(self: &mut Self, goal: u32, pc0: &Vector<u32>) bool {
-        let mut inst = Vector::<u32>::new();
+        let mut inst = self.take_u32();
         inst.extend_copy(pc0);
         self.add_defs(goal, &mut inst);
+        let mut ok = false;
         for _r in 0..MODEL_ROUNDS {
             if self.sv.model.len() == 0 || !self.instantiate(goal, &mut inst, QI_MODEL) {
-                return false;
+                break;
             }
             if self.sv.implies(&self.tm, &inst, goal, false) {
-                return true;
+                ok = true;
+                break;
             }
         }
-        return false;
+        self.put_u32(inst);
+        return ok;
     }
 
     // The value of integer term `t` in model `mv` (atom to value), None when an atom of it has none.
-    fn model_value(self: &Self, mv: &Map<u32, Num<B>>, t: u32) Option<Num<B>> {
+    fn model_value(self: &Self, mv: &Map<u32, Num>, t: u32) Option<Num> {
         if mv.len() == 0 {
             return None;
         }
         if let Some(v) = mv.get(&t) {
             return Some(*v);
         }
-        let mut lin = Vector::<LinTerm<B>>::new();
-        let mut stack = Vector::<LinTerm<B>>::new();
-        let mut k = Num::<B>::zero();
-        if !self.tm.is_int(t) || !lin_form(&self.tm, t, Num::<B>::one(), &mut k, &mut lin, &mut stack) {
+        let lin = unsafe &mut *self.s_lin.get();
+        let stack = unsafe &mut *self.s_lin_st.get();
+        lin.clear_copy();
+        let mut k = Num::zero();
+        if !self.tm.is_int(t) || !lin_form(&self.tm, t, Num::one(), &mut k, lin, stack) {
             return None;
         }
         let mut s = k;
@@ -13202,7 +13269,7 @@ extend<const B: usize> Prover<B> {
         let none = tok::Span { start: 0, end: 0 };
         let mut no = self.take_u64();
         let ow = cb.owner;
-        let qk = pick(self.is_inv_method(ow), Prover::<B>::q_key(ow, self.qclo[ci as usize].qi), 0u64);
+        let qk = pick(self.is_inv_method(ow), Prover::q_key(ow, self.qclo[ci as usize].qi), 0u64);
         let oq = replace(&mut self.cur_q, qk);
         let oci = replace(&mut self.cur_ci, ci);
         let (f, _v) = self.chain_in(cb, cm, site, &st, pc, all, none, &mut no);
@@ -13241,18 +13308,21 @@ extend<const B: usize> Prover<B> {
             return q;
         }
         let has_mem = self.mem != null;
-        let mem = if has_mem {
-            (unsafe &*self.mem).clone()
-        } else {
-            Vector::<u32>::new()
-        };
+        let mut mem = self.take_u32();
+        if has_mem {
+            mem.extend_copy(unsafe &*self.mem);
+        }
+        let mut qstate = self.take_u32();
+        qstate.extend_copy(state);
+        let mut qsubst = self.take_u64();
+        qsubst.extend_copy(&self.subst);
         let ci = self.qclo.len() as u32;
         self.qclo.push(
             QClo {
                 cb: cb,
                 cm: cm,
                 qi: qi,
-                state: state.clone(),
+                state: qstate,
                 mem: mem,
                 has_mem: has_mem,
                 all: all,
@@ -13262,7 +13332,7 @@ extend<const B: usize> Prover<B> {
                 trig: Vector::<u32>::new(),
                 w: w,
                 sg: sg,
-                subst: self.subst.clone(),
+                subst: qsubst,
                 ov: self.ov,
                 gift: pick(self.ov_col != NONE && self.ov == self.ov_col, self.ov_col, NONE),
             },
@@ -13271,11 +13341,14 @@ extend<const B: usize> Prover<B> {
         let k = self.tm.var(w, sg);
         self.qclo.index_mut(ci as usize).k = k;
         let inr = self.quant_range(ci, k);
-        let mut pck = pc.clone();
+        let mut pck = self.take_u32();
+        pck.extend_copy(pc);
         pck.push(inr);
-        let ou = replace(&mut self.utrig, Vector::<u32>::new());
+        let tmp_ut = self.take_u32();
+        let ou = replace(&mut self.utrig, tmp_ut);
         let oo = replace(&mut self.utrig_on, true);
         let e = self.quant_body(ci, k, &pck);
+        self.put_u32(pck);
         let mine = replace(&mut self.utrig, ou);
         self.utrig_on = oo;
         let f = if (qs.flags & ir::QF_EXISTS) != 0 {
@@ -13290,13 +13363,15 @@ extend<const B: usize> Prover<B> {
         self.tflag_set(f, TF_QDEF);
         self.anchor(q, f);
         // The user's triggers that hold the binding, else the body's own.
-        let mut tr = Vector::<u32>::new();
+        let mut tr = self.take_u32();
         for j in 0..mine.len() {
             if mine[j] != k && self.mentions(mine[j], k) {
                 tr.push(mine[j]);
             }
         }
+        self.put_u32(mine);
         if tr.len() == 0 {
+            self.put_u32(tr);
             tr = self.triggers(e, k);
         }
         self.qclo.index_mut(ci as usize).trig = tr;
@@ -13312,7 +13387,7 @@ extend<const B: usize> Prover<B> {
     // In the own walk of an invariant method, quantifier `ci` (reached under `pc`): two instances at two
     // indexes in its range hold apart blocks, so no apartness check pairs its atoms (`same_q`).
     fn qclaims_apart(self: &mut Self, cb: &ir::CoreBody, ci: u32, pc: &Vector<u32>) {
-        let qk = Prover::<B>::q_key(cb.owner, self.qclo[ci as usize].qi);
+        let qk = Prover::q_key(cb.owner, self.qclo[ci as usize].qi);
         if !self.ghost_fn || self.owner.module != cb.owner.module || self.owner.node != cb.owner.node || !self.is_inv_method(
             cb.owner,
         ) || self.qap_done.contains_key(&qk) || self.facts_only {
@@ -13349,7 +13424,7 @@ extend<const B: usize> Prover<B> {
         if self.tm.is_true(g) {
             return;
         }
-        let sp = self.ast_of(cb.module).at_const(cb.owner.node).span;
+        let sp = self.ast_of(cb.module).span_of_node(cb.owner.node);
         self.oblige(
             &pc1,
             g,
@@ -13413,7 +13488,7 @@ extend<const B: usize> Prover<B> {
     }
 
     fn put_u32(self: &mut Self, v: Vector<u32>) {
-        if v.capacity() != 0 && self.u32_pool.len() < 64 && v.capacity() <= 4096 {
+        if v.capacity() != 0 && self.u32_pool.len() < 64 && v.capacity() <= 32768 {
             self.u32_pool.push(v);
         }
     }
@@ -13427,7 +13502,7 @@ extend<const B: usize> Prover<B> {
     }
 
     fn put_u64(self: &mut Self, v: Vector<u64>) {
-        if v.capacity() != 0 && self.u64_pool.len() < 32 && v.capacity() <= 2048 {
+        if v.capacity() != 0 && self.u64_pool.len() < 32 && v.capacity() <= 16384 {
             self.u64_pool.push(v);
         }
     }
@@ -14167,12 +14242,6 @@ extend<const B: usize> Prover<B> {
         } else {
             goal0
         };
-        // A constant of half the narrow width sends the body to the wide prover at once: products of such
-        // constants leave the narrow numbers, and a walk that met one would mostly be proved again.
-        if B == NUM_NARROW && self.tm.big_seen {
-            self.over = true;
-            return Some(String::new());
-        }
         if self.tm.is_true(goal) || self.tm.sums_equal(goal) {
             return None;
         }
@@ -14339,10 +14408,10 @@ extend<const B: usize> Prover<B> {
         }
         let b = unsafe &*self.b;
         let a = self.ast_of(self.m);
-        let sp = if a.at_const(b.owner.node).kind == NodeKind::NODE_FUNCTION {
+        let sp = if !Ast::in_body(b.owner.node) && a.at_const(b.owner.node).kind == NodeKind::NODE_FUNCTION {
             a.at_const(a.ext_name(b.owner.node)).span
         } else {
-            a.at_const(b.owner.node).span
+            a.span_of_node(b.owner.node)
         };
         // The obligation it was on: a goal that does not hold also spends the budget.
         if self.ob_sp.end > self.ob_sp.start {
@@ -14427,9 +14496,9 @@ extend<const B: usize> Prover<B> {
                 };
                 if cv.kind == iri::IV_INT && w > W_BOOL {
                     let k = if !sg && cv.i < 0 {
-                        u64_val::<B>(cv.i as u64)
+                        u64_val(cv.i as u64)
                     } else {
-                        wide::<B>(cv.i)
+                        wide(cv.i)
                     };
                     self.tm.int(k, w, sg)
                 } else if cv.kind == iri::IV_BOOL && w == W_BOOL {
@@ -14591,13 +14660,13 @@ extend<const B: usize> Prover<B> {
                 };
             } else if pj.kind == ir::PJ_DOWNCAST {
                 let vx = self.tm.at(v);
-                v = if vx.op == T_AGG && self.tm.num(&vx) == wide::<B>(pj.data as i64 + 1) {
+                v = if vx.op == T_AGG && self.tm.num(&vx) == wide(pj.data as i64 + 1) {
                     // A literal of that variant: its members.
                     let mut ms = Vector::<u32>::new();
                     self.tm.operands(v, &mut ms);
-                    self.tm.pool(T_AGG, &ms, Num::<B>::zero())
+                    self.tm.pool(T_AGG, &ms, Num::zero())
                 } else {
-                    let dv = self.tm.make_k(T_DOWN, v, 0, W_OTHER, false, wide::<B>(pj.data));
+                    let dv = self.tm.make_k(T_DOWN, v, 0, W_OTHER, false, wide(pj.data));
                     if self.vleaf.contains_key(&v) {
                         self.variant_facts(v, dv, dv, pj.data, 0, NODE_NONE);
                     }
@@ -14825,7 +14894,7 @@ extend<const B: usize> Prover<B> {
             (self.view_s(sx, ep), self.slice_field(sx, true))
         };
         let ki = self.index_key(k);
-        let z = self.tm.int(Num::<B>::zero(), 64, false);
+        let z = self.tm.int(Num::zero(), 64, false);
         let lo = self.tm.cmp(T_LE, z, ki);
         let hi = self.tm.cmp(T_LT, ki, n);
         self.rd_conds.push(self.tm.and(lo, hi));
@@ -14913,7 +14982,7 @@ extend<const B: usize> Prover<B> {
             let hi = self.tm.cmp(T_LT, num, self.tm.arith(T_ADD, dn, d, W_INT, true));
             // `num` is at least 0: the length of a type that exists. And `num - (d - 1) <= d * n` (`N <= 64 * n`
             // of `(N + 63) / 64`), the bound an index below `N` needs.
-            let d1 = self.tm.arith(T_SUB, d, self.tm.int(Num::<B>::one(), W_INT, true), W_INT, true);
+            let d1 = self.tm.arith(T_SUB, d, self.tm.int(Num::one(), W_INT, true), W_INT, true);
             let top = self.tm.cmp(T_LE, self.tm.arith(T_SUB, num, d1, W_INT, true), dn);
             e3 = self.tm.and(e3, self.tm.and(lo, self.tm.and(hi, top)));
         }
@@ -14986,17 +15055,15 @@ extend<const B: usize> Prover<B> {
             return NONE;
         }
         if !y.arr_sym() {
-            return self.tm.int(wide::<B>(y.as_data.arr.len), self.pw, false);
+            return self.tm.int(wide(y.as_data.arr.len), self.pw, false);
         }
         let us = Ast::builtin(BuiltinType::BT_USIZE);
         let (lm, lt) = self.resolve(rm, y.as_data.arr.len as TypeId);
         let ly = *self.ast_of(lm).type_at(lt);
         if ly.kind == TypeKind::TYPE_CONST {
             let c = ly.cval();
-            let mut k = Num::<B>::zero();
-            k.set_limb(0, c.limb(0));
-            k.set_limb(1, c.limb(1));
-            return self.tm.int(Terms::<B>::wrap(k, 128, true), self.pw, false);
+            let k = Num::from_u128_limbs(c.limb(0), c.limb(1));
+            return self.tm.int(Terms::wrap(k, 128, true), self.pw, false);
         }
         if ly.kind == TypeKind::TYPE_GENERIC {
             let d = DefId { module: ly.module, node: ly.as_data.decl };
@@ -15024,10 +15091,8 @@ extend<const B: usize> Prover<B> {
             let t = if ci == i128::one() {
                 pi
             } else {
-                let mut cn = Num::<B>::zero();
-                cn.set_limb(0, ci.limb(0));
-                cn.set_limb(1, ci.limb(1));
-                let ct = self.tm.int(Terms::<B>::wrap(cn, 128, true), W_INT, true);
+                let cn = Num::from_u128_limbs(ci.limb(0), ci.limb(1));
+                let ct = self.tm.int(Terms::wrap(cn, 128, true), W_INT, true);
                 self.tm.arith(T_MUL, ct, pi, W_INT, true)
             };
             sum = if sum == NONE {
@@ -15036,10 +15101,8 @@ extend<const B: usize> Prover<B> {
                 self.tm.arith(T_ADD, sum, t, W_INT, true)
             };
         }
-        let mut kk = Num::<B>::zero();
-        kk.set_limb(0, lin.k.limb(0));
-        kk.set_limb(1, lin.k.limb(1));
-        let kt = self.tm.int(Terms::<B>::wrap(kk, 128, true), W_INT, true);
+        let kk = Num::from_u128_limbs(lin.k.limb(0), lin.k.limb(1));
+        let kt = self.tm.int(Terms::wrap(kk, 128, true), W_INT, true);
         if sum == NONE {
             sum = kt;
         } else if !lin.k.is_zero() {
@@ -15047,10 +15110,8 @@ extend<const B: usize> Prover<B> {
         }
         let dv = lin.div_of();
         if dv != i128::one() {
-            let mut dn = Num::<B>::zero();
-            dn.set_limb(0, dv.limb(0));
-            dn.set_limb(1, dv.limb(1));
-            sum = self.tm.arith(T_DIV, sum, self.tm.int(Terms::<B>::wrap(dn, 128, true), W_INT, true), W_INT, true);
+            let dn = Num::from_u128_limbs(dv.limb(0), dv.limb(1));
+            sum = self.tm.arith(T_DIV, sum, self.tm.int(Terms::wrap(dn, 128, true), W_INT, true), W_INT, true);
         }
         // The length of a type that exists fits `usize`: the cast keeps the value.
         let c = self.tm.unary(T_CAST, sum, self.pw, false);
@@ -15076,17 +15137,17 @@ extend<const B: usize> Prover<B> {
         let x = self.tm.at(v);
         if x.op == T_AGG && x.b == 2 && !self.tflag(n, TF_PTRD) {
             self.tflag_set(n, TF_PTRD);
-            let m1 = self.sel(v, self.tm.int(Num::<B>::one(), 64, false), self.pw, false);
+            let m1 = self.sel(v, self.tm.int(Num::one(), 64, false), self.pw, false);
             let e = self.tm.cmp(T_EQ, n, m1);
             self.anchor(n, e);
         }
         if len {
             return n;
         }
-        let p = self.sel(v, self.tm.int(Num::<B>::zero(), 64, false), W_OTHER, false);
+        let p = self.sel(v, self.tm.int(Num::zero(), 64, false), W_OTHER, false);
         if !self.tflag(p, TF_PTRD) {
             self.tflag_set(p, TF_PTRD);
-            let z = self.tm.int(Num::<B>::zero(), self.pw, false);
+            let z = self.tm.int(Num::zero(), self.pw, false);
             let e = self.tm.cmp(T_EQ, n, z);
             let nl = self.null_ptr();
             let nn = self.tm.cmp(T_NE, p, nl);
@@ -15103,7 +15164,7 @@ extend<const B: usize> Prover<B> {
     fn sel(self: &mut Self, v: u32, key: u32, w: u16, sg: bool) u32 {
         // An array made of a sequence (`arr_of`): the sequence's element.
         let ao = self.tm.at(v);
-        if ao.op == T_CALL && ao.b == 1 && self.tm.num(&ao) == u64_val::<B>(ARR_OF_KEY) {
+        if ao.op == T_CALL && ao.b == 1 && self.tm.num(&ao) == u64_val(ARR_OF_KEY) {
             return self.seq_at(self.tm.args[ao.a as usize], key, w, sg);
         }
         if self.tm.at(key).op != T_INT {
@@ -15120,7 +15181,7 @@ extend<const B: usize> Prover<B> {
         // An element of an array a copy wrote (`mem_copy`): the source's within the copied range, else the
         // old array's.
         let ex = self.tm.at(v);
-        if ex.op == T_CALL && ex.b == 4 && self.tm.num(&ex) == u64_val::<B>(skey_mix(19, 0)) {
+        if ex.op == T_CALL && ex.b == 4 && self.tm.num(&ex) == u64_val(skey_mix(19, 0)) {
             let old = self.tm.args[ex.a as usize];
             let at = self.key_int(self.tm.args[(ex.a + 1) as usize]);
             let part = self.tm.args[(ex.a + 2) as usize];
@@ -15169,14 +15230,14 @@ extend<const B: usize> Prover<B> {
             let ax = self.tm.at(ex.a);
             let k = ex.b;
             let (kw, ksg) = (self.tm.at(k).w, self.tm.at(k).sg);
-            let z = self.tm.int(Num::<B>::zero(), kw, ksg);
-            let n = self.tm.int(wide::<B>(ax.b), kw, ksg);
+            let z = self.tm.int(Num::zero(), kw, ksg);
+            let n = self.tm.int(wide(ax.b), kw, ksg);
             let c1 = self.tm.cmp(T_LE, z, k);
             let c2 = self.tm.cmp(T_LT, k, n);
             let inr = self.tm.and(c1, c2);
             let mut f = self.tm.not(inr);
             for j in 0..ax.b {
-                let kj = self.tm.int(wide::<B>(j), kw, ksg);
+                let kj = self.tm.int(wide(j), kw, ksg);
                 let at = self.tm.cmp(T_EQ, k, kj);
                 let mj = self.sel(self.tm.args[(ax.a + j) as usize], key, w, sg);
                 let e = self.tm.cmp(T_EQ, r, mj);
@@ -15208,14 +15269,14 @@ extend<const B: usize> Prover<B> {
             self.table_bounds(r, key, kw, ksg);
         }
         if vx.op == T_AGG && vx.b <= SEL_CASES {
-            let z = self.tm.int(Num::<B>::zero(), kw, ksg);
-            let n = self.tm.int(wide::<B>(vx.b), kw, ksg);
+            let z = self.tm.int(Num::zero(), kw, ksg);
+            let n = self.tm.int(wide(vx.b), kw, ksg);
             let c1 = self.tm.cmp(T_LE, z, key);
             let c2 = self.tm.cmp(T_LT, key, n);
             let inr = self.tm.and(c1, c2);
             let mut f = self.tm.not(inr);
             for j in 0..vx.b {
-                let kj = self.tm.int(wide::<B>(j), kw, ksg);
+                let kj = self.tm.int(wide(j), kw, ksg);
                 let at = self.tm.cmp(T_EQ, key, kj);
                 let e = self.tm.cmp(T_EQ, r, self.tm.args[(vx.a + j) as usize]);
                 let one = self.tm.and(at, e);
@@ -15244,8 +15305,8 @@ extend<const B: usize> Prover<B> {
             hi = pick(hi < self.tm.num(&m), self.tm.num(&m), hi);
         }
         let (w, sg) = (self.tm.at(r).w, self.tm.at(r).sg);
-        let z = self.tm.int(Num::<B>::zero(), kw, ksg);
-        let n = self.tm.int(wide::<B>(vx.b), kw, ksg);
+        let z = self.tm.int(Num::zero(), kw, ksg);
+        let n = self.tm.int(wide(vx.b), kw, ksg);
         let c1 = self.tm.cmp(T_LE, z, key);
         let c2 = self.tm.cmp(T_LT, key, n);
         let inr = self.tm.and(c1, c2);
@@ -15279,11 +15340,11 @@ extend<const B: usize> Prover<B> {
         if pj.kind == ir::PJ_FIELD && (pj.data == ir::IR_NONE || pj.data == ir::PJ_UNION_FIELD) {
             let ix = self.field_index(cm, base, pj.sub);
             if ix >= 0 {
-                return self.tm.int(wide::<B>(ix), 64, false);
+                return self.tm.int(wide(ix), 64, false);
             }
-            return self.tm.int(wide::<B>(pj.sub) + Num::<B>::one().shl(GHOST_KEY_SHIFT), 64, false);
+            return self.tm.int(wide(pj.sub) + Num::one().shl(GHOST_KEY_SHIFT), 64, false);
         }
-        return self.tm.int(wide::<B>(pj.data), 64, false);
+        return self.tm.int(wide(pj.data), 64, false);
     }
 
     // Index `x` as a member key: a 64-bit unsigned integer, as the constant indexes are (the check
@@ -15307,7 +15368,7 @@ extend<const B: usize> Prover<B> {
             let nn = self.nonneg(x);
             let mut out = self.tm.not(nn);
             if t.w > 64 {
-                let top = self.tm.int(Num::<B>::one().shl(64), t.w, t.sg);
+                let top = self.tm.int(Num::one().shl(64), t.w, t.sg);
                 out = self.tm.or(out, self.tm.cmp(T_LE, top, x));
             }
             let eq = self.tm.cmp(T_EQ, c, x);
@@ -15606,7 +15667,7 @@ extend<const B: usize> Prover<B> {
                 let q = n - 1 - q0;
                 let (cm, cty) = self.pref_cty(e, q);
                 let kx = self.tm.at(self.pref_key[(a0 + q) as usize]);
-                blk = blk || kx.op == T_INT && self.tm.num(&kx).shr(OWN_KEY_SHIFT) == Num::<B>::one();
+                blk = blk || kx.op == T_INT && self.tm.num(&kx).shr(OWN_KEY_SHIFT) == Num::one();
                 if self.is_union_ty(cm, cty) && !blk {
                     let fr = self.tm.var(W_OTHER, false);
                     cur = self.tm.upd(fr, self.pref_key[(a0 + q) as usize], cur);
@@ -15671,7 +15732,7 @@ extend<const B: usize> Prover<B> {
             return (NONE, NONE, NONE);
         }
         let kt = self.tm.at(bx.b);
-        if kt.op != T_INT || self.tm.num(&kt).shr(OWN_KEY_SHIFT) == Num::<B>::zero() {
+        if kt.op != T_INT || self.tm.num(&kt).shr(OWN_KEY_SHIFT) == Num::zero() {
             return (NONE, NONE, NONE);
         }
         let obj = bx.a;
@@ -15714,10 +15775,13 @@ extend<const B: usize> Prover<B> {
                 let lt = (unsafe &*bp).local(l as u32).ty;
                 let ly = *self.ast_of(bm).type_at(lt);
                 if ly.kind == TypeKind::TYPE_REFERENCE {
-                    let mut st = ms.clone();
+                    let mut st = self.take_u32();
+                    st.extend_copy(ms);
                     // Use the active epoch (`state`) so callee postconditions match caller postconditions.
                     st.set(ms.len() - 1, state[state.len() - 1]);
-                    let obj = self.deref(&st, st[l], bm, ly.as_data.elem);
+                    let sl = st[l];
+                    let obj = self.deref(&st, sl, bm, ly.as_data.elem);
+                    self.put_u32(st);
                     let blk = self.sel(obj, ok, W_OTHER, false);
                     let (w, sg) = self.ty_of(cm, ty);
                     let mut v = self.seq_at(blk, idx, w, sg);
@@ -15741,11 +15805,12 @@ extend<const B: usize> Prover<B> {
         if let Some(pl) = self.ref_place.get(&r) {
             let pl0 = (*pl >> 32) as u32;
             let at = (*pl & 0xFFFFFFFFu64) as usize;
-            let mut st = if self.mem != null {
-                (unsafe &*self.mem).clone()
+            let mut st = self.take_u32();
+            if self.mem != null {
+                st.extend_copy(unsafe &*self.mem);
             } else {
-                state.clone()
-            };
+                st.extend_copy(state);
+            }
             let bp = self.b;
             let n = self.ref_locals[at] as usize;
             let mut ok = true;
@@ -15760,8 +15825,10 @@ extend<const B: usize> Prover<B> {
                 self.ref_reading.push(r);
                 let v = self.read_place(unsafe &*bp, (unsafe &*bp).module, &mut st, pl0, false);
                 let _ = self.ref_reading.pop();
+                self.put_u32(st);
                 return v;
             }
+            self.put_u32(st);
         }
         // A reference to an element of a container: the element of its view.
         let sk = self.sq_of(r);
@@ -16195,7 +16262,7 @@ extend<const B: usize> Prover<B> {
         }
         let first = cb.returns as usize;
         let past = (cb.returns + cb.args) as usize;
-        Prover::<B>::local_def_counts_into(cb, defs);
+        Prover::local_def_counts_into(cb, defs);
         for l in first..past {
             if defs[l] != 0 {
                 pdp.set(l, PD_UNKNOWN);
@@ -16806,7 +16873,7 @@ extend<const B: usize> Prover<B> {
                             return false;
                         }
                         let (ew, esg) = self.ty_of(nm, nt);
-                        v = self.tm.sel(v, self.tm.int(wide::<B>(keys[k]), 64, false), ew, esg);
+                        v = self.tm.sel(v, self.tm.int(wide(keys[k]), 64, false), ew, esg);
                         vm = nm;
                         vt = nt;
                     }
@@ -17232,7 +17299,7 @@ extend<const B: usize> Prover<B> {
                 let g = self.live_at(p, k, v, fp[j + 3] as u32);
                 let mut a = self.freed_apart(ai, p, g);
                 if q != NONE {
-                    let one = self.tm.int(Num::<B>::one(), self.pw, false);
+                    let one = self.tm.int(Num::one(), self.pw, false);
                     let lq = self.live_at(q, k, v, one);
                     a = self.tm.and(a, self.tm.and(self.tm.cmp(T_NE, p, q), lq));
                 }
@@ -17386,7 +17453,7 @@ extend<const B: usize> Prover<B> {
                 if mty == TYPE_NONE {
                     continue;
                 }
-                let key = self.tm.int(wide::<B>(k), 64, false);
+                let key = self.tm.int(wide(k), 64, false);
                 let (ew, esg) = self.ty_of(am, mty);
                 let e = self.tm.cmp(T_EQ, self.tm.sel(now, key, ew, esg), self.tm.sel(old, key, ew, esg));
                 f = self.tm.and(f, self.imp(free, e));
@@ -17407,7 +17474,7 @@ extend<const B: usize> Prover<B> {
                     if mty == TYPE_NONE {
                         continue;
                     }
-                    let key = self.tm.int(wide::<B>(gf) + Num::<B>::one().shl(GHOST_KEY_SHIFT), 64, false);
+                    let key = self.tm.int(wide(gf) + Num::one().shl(GHOST_KEY_SHIFT), 64, false);
                     let (ew, esg) = self.ty_of(am, mty);
                     let e = self.tm.cmp(T_EQ, self.tm.sel(now, key, ew, esg), self.tm.sel(old, key, ew, esg));
                     f = self.tm.and(f, self.imp(free, e));
@@ -17484,7 +17551,7 @@ extend<const B: usize> Prover<B> {
             ) || at != TYPE_NONE && my.kind == TypeKind::TYPE_GENERIC && self.cell_free_of(am, at, NODE_NONE) {
                 continue;
             }
-            let key = self.tm.int(wide::<B>(j), 64, false);
+            let key = self.tm.int(wide(j), 64, false);
             let (ew, esg) = self.ty_of(am, at);
             let e = self.tm.sel(now, key, ew, esg);
             // A container member's own length field is never inside an UnsafeCell (even when its
@@ -17689,7 +17756,7 @@ extend<const B: usize> Prover<B> {
         if t.callee.node != NODE_NONE && (t.callee.node & NODE_BODY) == 0 {
             self.note_read(t.callee);
         }
-        return self.shared().caps.may_keep(self.p, t, j);
+        return unsafe (*self.shared().caps).may_keep(self.p, t, j);
     }
 
     // Whether parameter `j` of call `t`'s callee is a reference of an elided lifetime: a region of its own,
@@ -17795,9 +17862,9 @@ extend<const B: usize> Prover<B> {
                 // A field's index, or its declaration (bit 40, `proj_key`) for one that is no member of the
                 // layout (a ghost field): on one struct type the two name distinct fields. An `@owned`
                 // block's key sets bit 41.
-                if x.op != T_INT || y.op != T_INT || self.tm.num(&x).shr(OWN_KEY_SHIFT) != Num::<B>::zero() || self.tm.num(
+                if x.op != T_INT || y.op != T_INT || self.tm.num(&x).shr(OWN_KEY_SHIFT) != Num::zero() || self.tm.num(
                     &y,
-                ).shr(OWN_KEY_SHIFT) != Num::<B>::zero() {
+                ).shr(OWN_KEY_SHIFT) != Num::zero() {
                     break;
                 }
                 if self.tm.num(&x) != self.tm.num(&y) {
@@ -17879,7 +17946,7 @@ extend<const B: usize> Prover<B> {
         } else {
             return self.tm.var(fw, false);
         };
-        return self.tm.int(u64_val::<B>(bits), fw, false);
+        return self.tm.int(u64_val(bits), fw, false);
     }
 
     fn constant(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, cid: u32, ty: TypeId) u32 {
@@ -17916,9 +17983,9 @@ extend<const B: usize> Prover<B> {
                     c.raw.start as usize,
                 ) >= 48 && src.byte_at(c.raw.start as usize) <= 57;
                 let k = if (!sg || exact_w(w) && spelled) && v < 0 {
-                    u64_val::<B>(v as u64)
+                    u64_val(v as u64)
                 } else {
-                    wide::<B>(v)
+                    wide(v)
                 };
                 return self.tm.int(k, w, sg);
             }
@@ -17941,7 +18008,7 @@ extend<const B: usize> Prover<B> {
                     for j in 0..bs.len() {
                         let mut xs = Vector::<u32>::new();
                         xs.push(seq);
-                        xs.push(self.tm.int(wide::<B>(bs.byte_at(j)), 8, false));
+                        xs.push(self.tm.int(wide(bs.byte_at(j)), 8, false));
                         seq = self.seq_make(SQ_PUSH, &xs);
                     }
                     let v = self.sq1(SQ_STRV, seq, W_OTHER, false);
@@ -17958,7 +18025,7 @@ extend<const B: usize> Prover<B> {
                 for j in 0..n {
                     let mut xs = Vector::<u32>::new();
                     xs.push(seq);
-                    xs.push(self.tm.int(wide::<B>(cb.bytes[off + j]), 8, false));
+                    xs.push(self.tm.int(wide(cb.bytes[off + j]), 8, false));
                     seq = self.seq_make(SQ_PUSH, &xs);
                 }
                 let v = self.sq1(SQ_STRV, seq, W_OTHER, false);
@@ -17976,17 +18043,16 @@ extend<const B: usize> Prover<B> {
             let lits = &self.ast_of(sm).wide_lits;
             if c.val >= 0 && c.val as usize < lits.len() {
                 let wl = *lits.at(c.val as usize);
-                let mut k = Num::<B>::zero();
+                let mut kb = BigInt::zero();
                 for j in 0..(w as usize + 63) / 64 {
-                    k.set_limb(j, wl.limbs[j]);
+                    kb.set_limb(j, wl.limbs[j]);
                 }
-                k = Terms::<B>::wrap(k, w, sg);
+                let k = Num::from_big(wrap_w::<NUM_BITS>(kb, w, sg));
                 return self.tm.int(k, w, sg);
             }
         }
         // An `int` or `nat` literal past 64 bits: its limbs, two's complement in 1024 bits, when the value
-        // fits the prover's numbers (every limb past them repeats the sign); else an unknown value, and
-        // the proof runs again with wider numbers.
+        // fits the prover's numbers (every limb past them repeats the sign); else an unknown value.
         if c.kind == ir::CK_WIDE && exact_w(w) {
             let sm = if c.item.node != NODE_NONE {
                 c.item.module
@@ -17996,7 +18062,7 @@ extend<const B: usize> Prover<B> {
             let lits = &self.ast_of(sm).wide_lits;
             if c.val >= 0 && c.val as usize < lits.len() {
                 let wl = *lits.at(c.val as usize);
-                let n = B / 64;
+                let n = NUM_LIMBS;
                 let fill = if wl.limbs[n - 1] >> 63 != 0 {
                     ~0u64
                 } else {
@@ -18007,11 +18073,11 @@ extend<const B: usize> Prover<B> {
                     fits = fits && wl.limbs[j] == fill;
                 }
                 if fits {
-                    let mut k = Num::<B>::zero();
+                    let mut kb = BigInt::zero();
                     for j in 0..n {
-                        k.set_limb(j, wl.limbs[j]);
+                        kb.set_limb(j, wl.limbs[j]);
                     }
-                    return self.tm.int(k, w, sg);
+                    return self.tm.int(Num::from_big(kb), w, sg);
                 }
                 self.sv.note_overflow();
             }
@@ -18096,7 +18162,7 @@ extend<const B: usize> Prover<B> {
     // at alignment `a` for the walked body. Its version's definition is anchored on it (`held_def`).
     fn held_atom(self: &mut Self, k: u64, p: u32, n: u32, a: u32) u32 {
         let v = self.ov;
-        let vt = self.tm.int(wide::<B>(v), 32, false);
+        let vt = self.tm.int(wide(v), 32, false);
         let mut xs = Vector::<u32>::with_capacity(4);
         xs.push(p);
         xs.push(n);
@@ -18617,8 +18683,8 @@ extend<const B: usize> Prover<B> {
 
     // `n` units of counter `k` of block `p` (`share_atom`), in the walk's version.
     fn unit_atom(self: &mut Self, p: u32, k: u32, n: i64) u32 {
-        let kt = self.tm.int(wide::<B>(k), W_INT, true);
-        let nt = self.tm.int(wide::<B>(n), W_INT, true);
+        let kt = self.tm.int(wide(k), W_INT, true);
+        let nt = self.tm.int(wide(n), W_INT, true);
         return self.share_atom(p, kt, nt);
     }
 
@@ -18628,7 +18694,7 @@ extend<const B: usize> Prover<B> {
         if !lock {
             return ge;
         }
-        let one = self.tm.int(Num::<B>::one(), W_INT, true);
+        let one = self.tm.int(Num::one(), W_INT, true);
         let isl = self.tm.cmp(T_EQ, x, a1);
         let nl = self.tm.not(isl);
         let a = self.tm.or(isl, ge);
@@ -18669,14 +18735,14 @@ extend<const B: usize> Prover<B> {
         self.member_types(cm, ty, &mut mts);
         let (w, sg) = self.ty_of((mts[fi as usize] >> 32) as ModuleId, (mts[fi as usize] & 0xFFFFFFFFu64) as TypeId);
         let a1 = if sg {
-            self.tm.int(wide::<B>(-1), w, sg)
+            self.tm.int(wide(-1), w, sg)
         } else {
-            let (_lo, hi) = Terms::<B>::range(w, sg);
+            let (_lo, hi) = Terms::range(w, sg);
             self.tm.int(hi, w, sg)
         };
-        let one = self.tm.int(Num::<B>::one(), w, sg);
-        let one_i = self.tm.int(Num::<B>::one(), W_INT, true);
-        let zero_i = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let one = self.tm.int(Num::one(), w, sg);
+        let one_i = self.tm.int(Num::one(), W_INT, true);
+        let zero_i = self.tm.int(Num::zero(), W_INT, true);
         let v = self.ov;
         let mut fs = Vector::<u32>::new();
         self.counters_of(cm, ty, &mut fs);
@@ -18691,11 +18757,11 @@ extend<const B: usize> Prover<B> {
         // (the guard of a live counter is the counter's).
         let mut lc = Vector::<u32>::new();
         self.lent_claims(cb, state, pc, &mut lc);
-        let kt = self.tm.int(wide::<B>(k), W_INT, true);
+        let kt = self.tm.int(wide(k), W_INT, true);
         let nk = self.nsh(p, kt, v);
         let mut alive = self.tm.boolean(false);
         for j in 0..fs.len() {
-            let jt = self.tm.int(wide::<B>(j as i64), W_INT, true);
+            let jt = self.tm.int(wide(j as i64), W_INT, true);
             let nj = self.nsh(p, jt, v);
             alive = self.tm.or(alive, self.tm.cmp(T_LE, one_i, nj));
             if oi == NONE || j as u32 == k {
@@ -18706,7 +18772,7 @@ extend<const B: usize> Prover<B> {
             let mk = self.guard_units(gt, p, k);
             if mk > 0 {
                 let live = self.tm.cmp(T_LE, one_i, nj);
-                let s0 = self.tm.arith(T_ADD, nk, self.tm.int(wide::<B>(mk), W_INT, true), W_INT, true);
+                let s0 = self.tm.arith(T_ADD, nk, self.tm.int(wide(mk), W_INT, true), W_INT, true);
                 let f = self.tm.or(self.tm.not(live), self.count_ge(o, oi, lock, a1, s0));
                 pc.push(self.tm.or(self.tm.not(g), f));
             }
@@ -18914,7 +18980,7 @@ extend<const B: usize> Prover<B> {
             return self.tm.var(W_BOOL, false);
         }
         let v = self.ov;
-        let vt = self.tm.int(wide::<B>(v), 32, false);
+        let vt = self.tm.int(wide(v), 32, false);
         let mut xs = Vector::<u32>::with_capacity(4);
         xs.push(p);
         xs.push(kc);
@@ -18941,7 +19007,7 @@ extend<const B: usize> Prover<B> {
     // (`nsh_def`); in a version still collecting what it gives, once it is known (`nsh_wait`: count,
     // block, counter, version).
     fn nsh(self: &mut Self, p: u32, k: u32, v: u32) u32 {
-        let vt = self.tm.int(wide::<B>(v), 32, false);
+        let vt = self.tm.int(wide(v), 32, false);
         let mut xs = Vector::<u32>::with_capacity(3);
         xs.push(p);
         xs.push(k);
@@ -18951,7 +19017,7 @@ extend<const B: usize> Prover<B> {
             return c;
         }
         self.tflag_set(c, TF_OV_DEFD);
-        let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let z = self.tm.int(Num::zero(), W_INT, true);
         let f = self.tm.cmp(T_LE, z, c);
         self.anchor(c, f);
         if v as usize >= self.ov_kind.len() || self.ov_kind[v as usize] == OV_BASE {
@@ -18982,7 +19048,7 @@ extend<const B: usize> Prover<B> {
             push_uniq(&mut cs, pk);
         }
         cs.sort();
-        let one = self.tm.int(Num::<B>::one(), W_INT, true);
+        let one = self.tm.int(Num::one(), W_INT, true);
         for j in 0..cs.len() {
             let (p, k) = ((cs[j] >> 32) as u32, cs[j] as u32);
             let c = self.nsh(p, k, self.ov_pre);
@@ -19011,7 +19077,7 @@ extend<const B: usize> Prover<B> {
                 None => Vector::<u32>::new(),
             }
         };
-        let mut sum = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let mut sum = self.tm.int(Num::zero(), W_INT, true);
         let z = sum;
         let mut j: usize = 0;
         while j < es.len() {
@@ -19031,8 +19097,8 @@ extend<const B: usize> Prover<B> {
             let mut ys = Vector::<u32>::with_capacity(4);
             ys.push(p);
             ys.push(k);
-            ys.push(self.tm.int(wide::<B>(v), 32, false));
-            ys.push(self.tm.int(wide::<B>(j as i64), 32, false));
+            ys.push(self.tm.int(wide(v), 32, false));
+            ys.push(self.tm.int(wide(j as i64), 32, false));
             let d = self.tm.call(DSH_KEY, &ys, W_INT, true);
             let same = self.tm.cmp(T_EQ, p, pj);
             let on = self.tm.and(g, same);
@@ -19100,7 +19166,7 @@ extend<const B: usize> Prover<B> {
         cs.extend_copy(ls);
         let nown = cs0.len();
         let mut g = self.tm.boolean(true);
-        let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let z = self.tm.int(Num::zero(), W_INT, true);
         let f0 = self.tm.boolean(false);
         let mut i: usize = 0;
         while i < cs.len() {
@@ -19145,7 +19211,7 @@ extend<const B: usize> Prover<B> {
                 j += 2;
             }
             if lmax != 0 {
-                let nl = self.tm.int(wide::<B>(lmax), W_INT, true);
+                let nl = self.tm.int(wide(lmax), W_INT, true);
                 let mut ys = Vector::<u32>::with_capacity(2);
                 ys.push(lany);
                 ys.push(nl);
@@ -19586,7 +19652,7 @@ extend<const B: usize> Prover<B> {
     // The body of definition `d` of term `t` and the condition it holds under: `t == body` (NONE), or
     // `!req || t == body`, the definition of a call of a function with `requires` (`req`); a conjunct of `d`.
     // NONE for none.
-    fn def_req_body(self: &Self, d: u32, t: u32) (u32, u32) {
+    const fn def_req_body(self: &Self, d: u32, t: u32) (u32, u32) {
         let mut stack: [u32; 65] = [0; 65];
         let mut sp: usize = 1;
         stack[0] = d;
@@ -19620,7 +19686,7 @@ extend<const B: usize> Prover<B> {
     }
 
     // The body of definition `d` of term `t` (`t == body`, a conjunct of `d`), NONE for none.
-    fn def_body_of(self: &Self, d: u32, t: u32) u32 {
+    const fn def_body_of(self: &Self, d: u32, t: u32) u32 {
         let mut stack: [u32; 65] = [0; 65];
         let mut sp: usize = 1;
         stack[0] = d;
@@ -20339,24 +20405,28 @@ extend<const B: usize> Prover<B> {
         let d = self.inv_method_of(m, ty);
         if d.node == NODE_NONE {
             // An enum: a variant's payload's (`enum_invs`).
-            let mut es = Vector::<u64>::new();
+            let mut es = self.take_u64();
             self.enum_invs(m, ty, &mut es);
             let mut q: usize = 2;
             while q < es.len() {
                 if es[q] != 0 && self.inv_owns((es[q] >> 32) as ModuleId, (es[q] & 0xFFFFFFFFu64) as TypeId) {
+                    self.put_u64(es);
                     return true;
                 }
                 q += 3;
             }
-            let mut fs = Vector::<u64>::new();
+            self.put_u64(es);
+            let mut fs = self.take_u64();
             self.struct_field_invs(m, ty, &mut fs);
             let mut k: usize = 1;
             while k < fs.len() {
                 if self.inv_owns((fs[k] >> 32) as ModuleId, (fs[k] & 0xFFFFFFFFu64) as TypeId) {
+                    self.put_u64(fs);
                     return true;
                 }
                 k += 2;
             }
+            self.put_u64(fs);
             return false;
         }
         return d.module == self.m && self.mentions_owns(d);
@@ -20605,7 +20675,7 @@ extend<const B: usize> Prover<B> {
                 },
             };
             let (wm, wt) = ((t >> 32) as ModuleId, (t & 0xFFFFFFFFu64) as TypeId);
-            let k0 = self.tm.int(Num::<B>::zero(), 64, false);
+            let k0 = self.tm.int(Num::zero(), 64, false);
             if self.first_key(wm, wt) == tk {
                 let (w, sg) = self.ty_of(cm, ty);
                 return self.sel(v, k0, w, sg);
@@ -20637,7 +20707,7 @@ extend<const B: usize> Prover<B> {
             Some(v) => v,
             None => Vector::<u64>::new(),
         };
-        let k0 = self.tm.int(Num::<B>::zero(), 64, false);
+        let k0 = self.tm.int(Num::zero(), 64, false);
         let mut seen = false;
         for q in 0..l.len() / 3 {
             let ld = l[3 * q] as u32;
@@ -20990,7 +21060,7 @@ extend<const B: usize> Prover<B> {
         let n = cb.locals_len();
         let first = cb.returns as usize;
         let past = (cb.returns + cb.args) as usize;
-        Prover::<B>::local_def_counts_into(cb, defs);
+        Prover::local_def_counts_into(cb, defs);
         // The allocator parameter: a parameter, or a local defined once as its reborrow (`&mut *a`).
         apar.reserve(n);
         fresh.resize_default(n);
@@ -21313,7 +21383,7 @@ extend<const B: usize> Prover<B> {
         }
         g = self.freed_apart(ai, r, g);
         if q != NONE {
-            let one = self.tm.int(Num::<B>::one(), self.pw, false);
+            let one = self.tm.int(Num::one(), self.pw, false);
             let lq = self.live_at(q, k, v, one);
             g = self.tm.and(g, self.tm.and(self.tm.cmp(T_NE, r, q), lq));
         }
@@ -22196,7 +22266,7 @@ extend<const B: usize> Prover<B> {
     // member that holds the elements the field points to, apart from the pointer's own value.
     fn own_key(self: &mut Self, cm: ModuleId, bty: TypeId, pj: &ir::Projection) u32 {
         let ix = self.field_index(cm, bty, pj.sub);
-        return self.tm.int(wide::<B>(pick(ix >= 0, ix, pj.sub)) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false);
+        return self.tm.int(wide(pick(ix >= 0, ix, pj.sub)) + Num::one().shl(OWN_KEY_SHIFT), 64, false);
     }
 
     // The name of method `d` when it is a method of interface `hit` or of a conformance to it, else "".
@@ -22430,7 +22500,7 @@ extend<const B: usize> Prover<B> {
             let mt = self.ast_of(sm).member_ty(unsafe self.ast_of(sm).list(ag.members)[k as usize]);
             let (mw, msg) = self.ty_of(sm, mt);
             let mk = self.ast_of(sm).type_at(mt).kind;
-            let key = self.tm.int(wide::<B>(k), 64, false);
+            let key = self.tm.int(wide(k), 64, false);
             let a = self.sel(x, key, mw, msg);
             let b = self.sel(y, key, mw, msg);
             let e = if mw != W_OTHER && (mk == TypeKind::TYPE_BUILTIN || mk == TypeKind::TYPE_INSTANCE) {
@@ -22483,7 +22553,7 @@ extend<const B: usize> Prover<B> {
             if mw == W_OTHER || !int_like && self.wide_bits(sm, mt).0 == 0 {
                 return NONE;
             }
-            let key = self.tm.int(wide::<B>(k), 64, false);
+            let key = self.tm.int(wide(k), 64, false);
             let a = self.sel(x, key, mw, msg);
             let b = self.sel(y, key, mw, msg);
             let lt = if bt == BuiltinType::BT_BOOL {
@@ -22959,11 +23029,11 @@ extend<const B: usize> Prover<B> {
             return t;
         }
         let (w, sg) = self.ty_of(dy.module, kty);
-        let key = self.tm.int(wide::<B>(ki), 64, false);
+        let key = self.tm.int(wide(ki), 64, false);
         let k = self.tm.sel(t, key, w, sg);
         let u = self.uenc(rm, rt);
         for q in 0..ords.len() {
-            let c = self.tm.pool(T_AGG, &none, wide::<B>(ords[q]));
+            let c = self.tm.pool(T_AGG, &none, wide(ords[q]));
             let e = self.tm.cmp(T_EQ, k, c);
             let f = self.imp(e, u);
             self.anchor(t, f);
@@ -23194,7 +23264,7 @@ extend<const B: usize> Prover<B> {
         let (rm, rt) = self.resolve(m, ty);
         let l = self.lsv.layout(rm, rt);
         if l.ok {
-            return self.tm.int(wide::<B>(l.size as i64), self.pw, false);
+            return self.tm.int(wide(l.size as i64), self.pw, false);
         }
         // One term per layout (`layout_key`): two instances that differ only in type arguments no byte
         // depends on (`Internal<K, V, A>`, `Internal<K, V, Global>`) have one size.
@@ -23204,7 +23274,7 @@ extend<const B: usize> Prover<B> {
         // No type is larger than `isize::MAX` bytes, and a struct is no smaller than any of its members.
         if !self.tflag(t, TF_SELD) {
             self.tflag_set(t, TF_SELD);
-            let imax = self.tm.int(wide::<B>(((1u64 << self.pw - 1) - 1) as i64), self.pw, false);
+            let imax = self.tm.int(wide(((1u64 << self.pw - 1) - 1) as i64), self.pw, false);
             let f = self.tm.cmp(T_LE, t, imax);
             self.anchor(t, f);
             self.member_sizes(rm, rt, t);
@@ -23218,7 +23288,7 @@ extend<const B: usize> Prover<B> {
         let (rm, rt) = self.resolve(m, ty);
         let l = self.lsv.layout(rm, rt);
         if l.ok {
-            return self.tm.int(wide::<B>(l.align as i64), self.pw, false);
+            return self.tm.int(wide(l.align as i64), self.pw, false);
         }
         let none = Vector::<u32>::new();
         let key = skey_mix(15, self.layout_key(rm, rt, 0));
@@ -23235,7 +23305,7 @@ extend<const B: usize> Prover<B> {
                     lo = ml.align;
                 }
             }
-            let lo_t = self.tm.int(wide::<B>(lo as i64), self.pw, false);
+            let lo_t = self.tm.int(wide(lo as i64), self.pw, false);
             let mut f = self.tm.cmp(T_LE, lo_t, t);
             // In the program's arithmetic and in a clause's exact one.
             for wi in 0..2 {
@@ -23244,10 +23314,10 @@ extend<const B: usize> Prover<B> {
                 } else {
                     (W_INT, true)
                 };
-                let one_w = self.tm.int(Num::<B>::one(), w, sg);
+                let one_w = self.tm.int(Num::one(), w, sg);
                 let t1 = self.tm.arith(T_SUB, t, one_w, w, sg);
                 let low = self.tm.arith(T_BAND, t, t1, w, sg);
-                let z = self.tm.int(Num::<B>::zero(), w, sg);
+                let z = self.tm.int(Num::zero(), w, sg);
                 f = self.tm.and(f, self.tm.cmp(T_EQ, low, z));
             }
             self.anchor(t, f);
@@ -23264,13 +23334,13 @@ extend<const B: usize> Prover<B> {
             self.tflag_set(r, TF_PTRD);
             let nl = self.null_ptr();
             let isn = self.tm.cmp(T_EQ, p, nl);
-            let z = self.tm.int(Num::<B>::zero(), self.pw, false);
+            let z = self.tm.int(Num::zero(), self.pw, false);
             let az = self.tm.cmp(T_EQ, r, z);
             let mut f = self.tm.cmp(T_EQ, isn, az);
             // A pointer is its address: the pointer at this address (`ptr_at`) is `p`, so a pointer at an
             // address equal to this one is `p` too. The term is made here, as `ptr_at` folds it to `p`.
             let px = self.tm.at(p);
-            if px.op != T_CALL || px.b != 1 || self.tm.num(&px) != u64_val::<B>(skey_mix(17, 0)) {
+            if px.op != T_CALL || px.b != 1 || self.tm.num(&px) != u64_val(skey_mix(17, 0)) {
                 let mut ys = Vector::<u32>::new();
                 ys.push(r);
                 let back = self.tm.call(skey_mix(17, 0), &ys, W_OTHER, false);
@@ -23329,7 +23399,7 @@ extend<const B: usize> Prover<B> {
     // address comes from.
     fn ptr_at(self: &mut Self, a: u32) u32 {
         let x = self.tm.at(a);
-        if x.op == T_CALL && x.b == 1 && self.tm.num(&x) == u64_val::<B>(skey_mix(18, 0)) {
+        if x.op == T_CALL && x.b == 1 && self.tm.num(&x) == u64_val(skey_mix(18, 0)) {
             return self.tm.args[x.a as usize];
         }
         let mut xs = Vector::<u32>::new();
@@ -23458,7 +23528,7 @@ extend<const B: usize> Prover<B> {
     // The address of member `key` (of type `mty`) of the value of type `bty` (module `m`) that pointer
     // `base` points to (`SQ_MADDR`).
     fn maddr(self: &mut Self, base: u32, key: u32, m: ModuleId, bty: TypeId, mty: TypeId) u32 {
-        let tk = self.tm.int(u64_val::<B>(self.layout_key(m, bty, 0)), 64, false);
+        let tk = self.tm.int(u64_val(self.layout_key(m, bty, 0)), 64, false);
         let mut xs = Vector::<u32>::with_capacity(3);
         xs.push(base);
         xs.push(key);
@@ -23476,10 +23546,10 @@ extend<const B: usize> Prover<B> {
             if n > 0 {
                 let s = self.size_term(rm, y.as_data.arr.elem);
                 if self.tm.at(s).op != T_INT {
-                    let imax = self.tm.int(wide::<B>(((1u64 << self.pw - 1) - 1) as i64), W_INT, true);
+                    let imax = self.tm.int(wide(((1u64 << self.pw - 1) - 1) as i64), W_INT, true);
                     let ws = self.widened(s, W_INT, true);
                     if ws != NONE {
-                        let c = self.tm.int(wide::<B>(n), W_INT, true);
+                        let c = self.tm.int(wide(n), W_INT, true);
                         let f = self.tm.cmp(T_LE, self.tm.arith(T_MUL, c, ws, W_INT, true), imax);
                         self.anchor(s, f);
                     }
@@ -23540,10 +23610,10 @@ extend<const B: usize> Prover<B> {
         tys: &mut Vector<TypeId>,
         sub: &mut Vector<u64>,
     ) (u32, u64) {
-        let ek = u64_val::<B>(skey_mix(7, 0));
-        let ak = u64_val::<B>(skey_mix(16, T_ADD));
+        let ek = u64_val(skey_mix(7, 0));
+        let ak = u64_val(skey_mix(16, T_ADD));
         let mut a = a0;
-        let mut extra = self.tm.int(Num::<B>::zero(), 64, false);
+        let mut extra = self.tm.int(Num::zero(), 64, false);
         let mut es = NONE;
         let mut elem = false;
         for _d in 0..PTR_DEPTH {
@@ -23615,7 +23685,7 @@ extend<const B: usize> Prover<B> {
             }
             if first && inner {
                 // The first member of the member: key 0, of the access's type.
-                ks.push(self.tm.int(Num::<B>::zero(), 64, false));
+                ks.push(self.tm.int(Num::zero(), 64, false));
                 ts.push(ty);
             }
             first = false;
@@ -23639,7 +23709,7 @@ extend<const B: usize> Prover<B> {
     // (`type_key`) in the term, so that one address read as two types is two values.
     fn load_of(self: &mut Self, r: u32, ep: u32, m: ModuleId, ty: TypeId) u32 {
         let (w, sg) = self.ty_of(m, ty);
-        let k = u64_val::<B>(self.layout_key(m, ty, 0));
+        let k = u64_val(self.layout_key(m, ty, 0));
         return self.tm.make_k(T_LOAD, r, ep, w, sg, k);
     }
 
@@ -23796,7 +23866,7 @@ extend<const B: usize> Prover<B> {
         let blk = if kind == AK_REALLOC && old != NONE && dir == 1 {
             self.cat_seq(old, s)
         } else if kind == AK_REALLOC && old != NONE && dir == 2 {
-            let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+            let z = self.tm.int(Num::zero(), W_INT, true);
             let n0 = self.tm.var(W_NAT, false);
             let nb = self.tm.arith(T_MUL, n0, k, W_INT, true);
             let f0 = self.tm.cmp(T_EQ, nb, sz);
@@ -23811,7 +23881,7 @@ extend<const B: usize> Prover<B> {
         let st = self.tm.at(size);
         let et_size = self.size_term(m, et);
         let f = if size == et_size {
-            let one = self.tm.int(Num::<B>::one(), W_INT, true);
+            let one = self.tm.int(Num::one(), W_INT, true);
             self.tm.cmp(T_EQ, n, one)
         } else if st.op == T_MUL && (st.b == et_size || st.a == et_size) {
             let x = self.widened(pick(st.b == et_size, st.a, st.b), W_INT, true);
@@ -23891,9 +23961,9 @@ extend<const B: usize> Prover<B> {
             return s;
         }
         let es = self.size_term(m, et);
-        let z = self.tm.int(Num::<B>::zero(), self.tm.at(es).w, false);
+        let z = self.tm.int(Num::zero(), self.tm.at(es).w, false);
         let nz = self.tm.cmp(T_NE, es, z);
-        let (_lo, hi) = Terms::<B>::range(self.pw, false);
+        let (_lo, hi) = Terms::range(self.pw, false);
         let mx = self.tm.int(hi, W_INT, true);
         let n = self.seq_len(s);
         let full = self.tm.cmp(T_EQ, n, mx);
@@ -23914,12 +23984,12 @@ extend<const B: usize> Prover<B> {
         while j + 2 < self.own_chk.len() {
             let i = self.sq_index(self.own_chk[j]);
             let n = self.seq_len(self.own_chk[j + 1]);
-            let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+            let z = self.tm.int(Num::zero(), W_INT, true);
             let lo = self.tm.cmp(T_LE, z, i);
             let hi = self.tm.cmp(T_LT, i, n);
             // An element of no bytes occupies no memory: any index of it is inside the block.
             let es = self.own_chk[j + 2];
-            let zs = self.tm.int(Num::<B>::zero(), self.tm.at(es).w, false);
+            let zs = self.tm.int(Num::zero(), self.tm.at(es).w, false);
             let none = self.tm.cmp(T_EQ, es, zs);
             let inb = self.tm.and(lo, hi);
             let g = self.tm.or(inb, none);
@@ -24082,7 +24152,7 @@ extend<const B: usize> Prover<B> {
                 }
                 // A write through a copy of the field changes the elements; only an allocator, whose calls
                 // keep the blocks, changes the length.
-                let k = self.tm.int(wide::<B>(j) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false);
+                let k = self.tm.int(wide(j) + Num::one().shl(OWN_KEY_SHIFT), 64, false);
                 let old = self.sel(out, k, W_OTHER, false);
                 out = self.tm.upd(out, k, self.same_len(old));
             } else if j as usize < mts.len() && self.holds_owned(
@@ -24093,7 +24163,7 @@ extend<const B: usize> Prover<B> {
                 // A member that holds such a field (`String`'s union): its blocks too, which are no bytes of a
                 // union (its other members stay).
                 let (fm, ft) = ((mts[j as usize] >> 32) as ModuleId, (mts[j as usize] & 0xFFFFFFFFu64) as TypeId);
-                let fk = self.tm.int(wide::<B>(j), 64, false);
+                let fk = self.tm.int(wide(j), 64, false);
                 let sub = self.sel(out, fk, W_OTHER, false);
                 let ns = self.own_forget(fm, ft, sub, depth + 1, cells);
                 out = self.tm.upd(out, fk, ns);
@@ -24395,7 +24465,7 @@ extend<const B: usize> Prover<B> {
             if mty == TYPE_NONE {
                 continue;
             }
-            let key = self.tm.int(wide::<B>(gf) + Num::<B>::one().shl(GHOST_KEY_SHIFT), 64, false);
+            let key = self.tm.int(wide(gf) + Num::one().shl(GHOST_KEY_SHIFT), 64, false);
             let (ew, esg) = self.ty_of(am, mty);
             v = self.tm.upd(v, key, self.tm.sel(old, key, ew, esg));
         }
@@ -24422,7 +24492,7 @@ extend<const B: usize> Prover<B> {
         }
         let e = x.a as usize;
         let (a0, n) = (self.pref_at[e], self.pref_n[e]);
-        let ob = Num::<B>::one().shl(OWN_KEY_SHIFT);
+        let ob = Num::one().shl(OWN_KEY_SHIFT);
         for q in a0..a0 + n {
             let k = self.tm.at(self.pref_key[q as usize]);
             if k.op == T_INT && !(self.tm.num(&k) < ob) {
@@ -24635,12 +24705,12 @@ extend<const B: usize> Prover<B> {
         if (self.fmath() & bman::CG_NO_SIGNED_ZEROS) == 0 {
             return x;
         }
-        let zero = self.tm.int(Num::<B>::zero(), fw, false);
+        let zero = self.tm.int(Num::zero(), fw, false);
         let zx = self.tm.fcmp(T_FEQ, x, zero, fd);
         if self.tm.is_false(zx) {
             return x;
         }
-        let (sb, _mg) = Terms::<B>::fsign_num(fw);
+        let (sb, _mg) = Terms::fsign_num(fw);
         let u = self.tm.var(fw, false);
         let m = self.tm.int(sb, fw, false);
         let z = self.tm.arith(T_BAND, u, m, fw, false);
@@ -24653,7 +24723,7 @@ extend<const B: usize> Prover<B> {
         let e = self.tm.farith(T_FDIV, x, y, fw, fd);
         let mut r = e;
         if (self.fmath() & bman::CG_RECIP_MATH) != 0 {
-            let one = self.tm.int(u64_val::<B>(pick(fw == 32, 1.0f32.to_bits(), 1.0f64.to_bits())), fw, false);
+            let one = self.tm.int(u64_val(pick(fw == 32, 1.0f32.to_bits(), 1.0f64.to_bits())), fw, false);
             let rc = self.tm.farith(T_FDIV, one, y, fw, fd);
             let alt = self.tm.farith(T_FMUL, x, rc, fw, fd);
             let b = self.tm.var(W_BOOL, false);
@@ -24741,7 +24811,7 @@ extend<const B: usize> Prover<B> {
     // keeps them; a NaN `o` constrains nothing.
     fn chained(self: &mut Self, op: u8, p: u32, o: u32, fw: u16, fd: u64) u32 {
         let e = self.tm.farith(op, p, o, fw, fd);
-        let zero = self.tm.int(Num::<B>::zero(), fw, false);
+        let zero = self.tm.int(Num::zero(), fw, false);
         let u = self.tm.var(fw, false);
         let mut ok = if op == T_FADD {
             self.sum_kept(p, o, fw, fd)
@@ -24766,7 +24836,7 @@ extend<const B: usize> Prover<B> {
             let pz = self.float_class(FC_ZERO, p, fw, fd);
             let npz = self.tm.not(pz);
             ok = self.tm.and(ok, npz);
-            let one = self.tm.int(u64_val::<B>(pick(fw == 32, 1.0f32.to_bits(), 1.0f64.to_bits())), fw, false);
+            let one = self.tm.int(u64_val(pick(fw == 32, 1.0f32.to_bits(), 1.0f64.to_bits())), fw, false);
             let ma = self.tm.fabs(o, fw);
             let mp = self.tm.fabs(p, fw);
             let mu = self.tm.fabs(u, fw);
@@ -24795,10 +24865,10 @@ extend<const B: usize> Prover<B> {
     // of `p` and `o`: `p` is no NaN, and no infinity against an `o` of the other sign, where that real
     // plus `o` may be anything.
     fn sum_kept(self: &mut Self, p: u32, o: u32, fw: u16, fd: u64) u32 {
-        let zero = self.tm.int(Num::<B>::zero(), fw, false);
+        let zero = self.tm.int(Num::zero(), fw, false);
         let inf = pick(fw == 32, 0x7F800000u64, 0x7FF0000000000000u64);
-        let pinf = self.tm.int(u64_val::<B>(inf), fw, false);
-        let ninf = self.tm.int(u64_val::<B>(inf | fsign(fw)), fw, false);
+        let pinf = self.tm.int(u64_val(inf), fw, false);
+        let ninf = self.tm.int(u64_val(inf | fsign(fw)), fw, false);
         let ip = self.tm.cmp(T_EQ, p, pinf);
         let in0 = self.tm.cmp(T_EQ, p, ninf);
         let olt = self.tm.fcmp(T_FLT, o, zero, fd);
@@ -24936,7 +25006,7 @@ extend<const B: usize> Prover<B> {
             0u64
         };
         let bits = (k + bias) as u64 << m as u64 | frac | pick(neg, fsign(fw), 0u64);
-        return self.tm.int(u64_val::<B>(bits), fw, false);
+        return self.tm.int(u64_val(bits), fw, false);
     }
 
     // A checked operation's value `exact` (of a type that fits it only if it does not overflow): with
@@ -24946,7 +25016,7 @@ extend<const B: usize> Prover<B> {
         let ex0 = self.tm.at(exact);
         if !exact_w(ex0.w) && ex0.w > W_BOOL {
             if let Some((elo, ehi)) = self.lin_bounds(exact) {
-                let (rlo, rhi) = Terms::<B>::range(ex0.w, ex0.sg);
+                let (rlo, rhi) = Terms::range(ex0.w, ex0.sg);
                 if rlo <= elo && ehi <= rhi {
                     return exact;
                 }
@@ -25040,7 +25110,7 @@ extend<const B: usize> Prover<B> {
             let xt = self.tm.at(x);
             if xt.op == T_AGG && xt.k_ix != 0 {
                 let (dm, dn) = self.decl_of(cm, cb.place(rv.a).ty);
-                let vi = (self.tm.num(&xt) - Num::<B>::one()).to_i64();
+                let vi = (self.tm.num(&xt) - Num::one()).to_i64();
                 let mut tag = vi;
                 let mut neg = false;
                 if dn != NODE_NONE && (!self.ast_of(dm).enum_explicit(dn) || lay::variant_tag(
@@ -25051,7 +25121,7 @@ extend<const B: usize> Prover<B> {
                     &mut tag,
                     &mut neg,
                 )) {
-                    return self.tm.int(wide::<B>(tag), w, sg);
+                    return self.tm.int(wide(tag), w, sg);
                 }
             }
             // The variant of a value a shared reference the body was passed refers to: no write changes it
@@ -25073,8 +25143,8 @@ extend<const B: usize> Prover<B> {
                 dm,
             ).enum_explicit(dn) {
                 let n = self.ast_of(dm).ext(dn).aggregate.members.len;
-                let z = self.tm.int(Num::<B>::zero(), w, sg);
-                let hi = self.tm.int(wide::<B>(n), w, sg);
+                let z = self.tm.int(Num::zero(), w, sg);
+                let hi = self.tm.int(wide(n), w, sg);
                 let lo = self.tm.cmp(T_LE, z, t);
                 let up = self.tm.cmp(T_LT, t, hi);
                 let f = self.tm.and(lo, up);
@@ -25093,7 +25163,7 @@ extend<const B: usize> Prover<B> {
             // An array's view (`b` 1 or 2) has the array's length.
             let n = self.array_len(cm, op.ty);
             if rv.b == 1 && n >= 0 {
-                return self.tm.make_k(T_VIEW, x, 0, W_OTHER, false, wide::<B>(n));
+                return self.tm.make_k(T_VIEW, x, 0, W_OTHER, false, wide(n));
             }
             if rv.b != 0 {
                 let l = if op.kind == ir::OP_CONST {
@@ -25342,7 +25412,7 @@ extend<const B: usize> Prover<B> {
                         },
                     );
                 }
-                return self.tm.pool(T_AGG, &xs, wide::<B>(vi + 1));
+                return self.tm.pool(T_AGG, &xs, wide(vi + 1));
             }
         }
         // A struct literal the lowering made (a range `lo..hi`) names no declaration: a value of its members
@@ -25392,7 +25462,7 @@ extend<const B: usize> Prover<B> {
             if rv.c == ir::AGG_STRUCT && xs.len() == 1 && self.soft_fmt(cm, rv.target).0 != 0 {
                 return xs[0];
             }
-            let agg = self.tm.pool(T_AGG, &xs, Num::<B>::zero());
+            let agg = self.tm.pool(T_AGG, &xs, Num::zero());
             if un {
                 self.union_coherence(cm, rv.target, agg);
             }
@@ -25407,7 +25477,7 @@ extend<const B: usize> Prover<B> {
             }
             if (e & 0xFF) as u8 == RK_STR {
                 let sx = (e >> 8 & 0xFFFFFFFFu64) as u32;
-                let one = self.tm.int(Num::<B>::one(), 64, false);
+                let one = self.tm.int(Num::one(), 64, false);
                 if xs[1] == self.sel(sx, one, self.pw, false) {
                     let ep = self.slice_ep(cm, rv.target, state);
                     let vv = self.view_v(sx);
@@ -25456,7 +25526,7 @@ extend<const B: usize> Prover<B> {
             let at = cb.place(rv.a).ty;
             let n = self.array_len(cm, at);
             if n >= 0 && w > W_BOOL {
-                return self.tm.int(wide::<B>(n), w, sg);
+                return self.tm.int(wide(n), w, sg);
             }
             // `[T; N]`: the length is const parameter N, the one unknown each read of N is; `[T; (N + 63) / 64]`
             // that expression of it (`arr_len_term`).
@@ -25548,15 +25618,15 @@ extend<const B: usize> Prover<B> {
                 }
                 if op == tt::TokenType::Slash as u8 || op == tt::TokenType::Percent as u8 {
                     // A zero divisor traps in every profile: past the operation it is not zero.
-                    let z = self.tm.int(Num::<B>::zero(), self.tm.at(y).w, self.tm.at(y).sg);
+                    let z = self.tm.int(Num::zero(), self.tm.at(y).w, self.tm.at(y).sg);
                     let nz = self.tm.cmp(T_NE, y, z);
                     if self.bin_facts && !exact_w(w) && cb.operand(rv.b).kind != ir::OP_CONST {
                         let safe = if sg {
-                            let (lo, _hi) = Terms::<B>::range(w, sg);
+                            let (lo, _hi) = Terms::range(w, sg);
                             let xx = self.tm.at(x);
                             let yx = self.tm.at(y);
                             let mn = self.tm.int(lo, xx.w, xx.sg);
-                            let m1 = self.tm.int(wide::<B>(-1), yx.w, yx.sg);
+                            let m1 = self.tm.int(wide(-1), yx.w, yx.sg);
                             let a = self.tm.cmp(T_NE, x, mn);
                             let b = self.tm.cmp(T_NE, y, m1);
                             let no_ovf = self.tm.or(a, b);
@@ -25603,8 +25673,8 @@ extend<const B: usize> Prover<B> {
                 if bo == T_SHL || bo == T_SHR {
                     // A count below 0 or of the width or more traps in every profile.
                     let yx = self.tm.at(y);
-                    let z = self.tm.int(Num::<B>::zero(), yx.w, yx.sg);
-                    let wv = self.tm.int(wide::<B>(bw), yx.w, yx.sg);
+                    let z = self.tm.int(Num::zero(), yx.w, yx.sg);
+                    let wv = self.tm.int(wide(bw), yx.w, yx.sg);
                     let c1 = self.tm.cmp(T_LE, z, y);
                     let c2 = self.tm.cmp(T_LT, y, wv);
                     if self.bin_facts && !exact_w(bw) && cb.operand(rv.b).kind != ir::OP_CONST {
@@ -25759,8 +25829,8 @@ extend<const B: usize> Prover<B> {
             // A boolean as an integer: 1 where it holds, else 0.
             if self.tm.is_bool(x) && w > W_BOOL && w != W_OTHER {
                 let c = self.tm.unary(T_CAST, x, w, sg);
-                let one = self.tm.int(Num::<B>::one(), w, sg);
-                let zero = self.tm.int(Num::<B>::zero(), w, sg);
+                let one = self.tm.int(Num::one(), w, sg);
+                let zero = self.tm.int(Num::zero(), w, sg);
                 let e1 = self.tm.cmp(T_EQ, c, one);
                 let e0 = self.tm.cmp(T_EQ, c, zero);
                 let a1 = self.tm.and(x, e1);
@@ -25779,7 +25849,7 @@ extend<const B: usize> Prover<B> {
                     return v;
                 }
                 if w == W_NAT {
-                    let z = self.tm.int(Num::<B>::zero(), xs.w, xs.sg);
+                    let z = self.tm.int(Num::zero(), xs.w, xs.sg);
                     let fits = self.tm.cmp(T_LE, z, x);
                     if ovf == OVF_PROVE {
                         self.oblige(
@@ -25794,7 +25864,7 @@ extend<const B: usize> Prover<B> {
                     pc.push(fits);
                     return x;
                 }
-                let (lo1, hi1) = Terms::<B>::range(w, sg);
+                let (lo1, hi1) = Terms::range(w, sg);
                 // A value the target type holds keeps its value.
                 let c = self.tm.unary(T_CAST, x, w, sg);
                 let l = self.tm.int(lo1, xs.w, xs.sg);
@@ -25852,7 +25922,7 @@ extend<const B: usize> Prover<B> {
         // A safepoint's report: 0, the path that goes on. Its cancellation, 1, unwinds as a panic does, which
         // the check at the safepoint covers (`statement`).
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_SAFEPOINT_C && w > W_BOOL {
-            return self.tm.int(Num::<B>::zero(), w, sg);
+            return self.tm.int(Num::zero(), w, sg);
         }
         // A strip-mined loop's chunk end (`IN_CHUNK(i, end)`): where `i < end`, a value above `i` and at most
         // `end`.
@@ -25943,7 +26013,7 @@ extend<const B: usize> Prover<B> {
         if !t.sg {
             return self.tm.boolean(true);
         }
-        let z = self.tm.int(Num::<B>::zero(), t.w, t.sg);
+        let z = self.tm.int(Num::zero(), t.w, t.sg);
         return self.tm.cmp(T_LE, z, x);
     }
 
@@ -25956,8 +26026,8 @@ extend<const B: usize> Prover<B> {
         if n >= 0 {
             let mut xs = Vector::<u32>::new();
             xs.push(v);
-            xs.push(self.tm.int(wide::<B>(n), W_NAT, false));
-            return self.tm.int(wide::<B>(n), self.pw, false), self.seq_make(SQ_VIEWA, &xs);
+            xs.push(self.tm.int(wide(n), W_NAT, false));
+            return self.tm.int(wide(n), self.pw, false), self.seq_make(SQ_VIEWA, &xs);
         }
         let (dm, dd) = self.decl_of(cm, ty);
         if dd == NODE_NONE {
@@ -25996,7 +26066,7 @@ extend<const B: usize> Prover<B> {
         let lo = if rv.b != ir::IR_NONE {
             self.operand(cb, cm, state, rv.b, false)
         } else {
-            self.tm.int(Num::<B>::zero(), self.pw, false)
+            self.tm.int(Num::zero(), self.pw, false)
         };
         let mut hi = if rv.item.node != ir::IR_NONE {
             self.operand(cb, cm, state, rv.item.node, false)
@@ -26007,7 +26077,7 @@ extend<const B: usize> Prover<B> {
             return s;
         }
         if (rv.c & 1) != 0 && rv.item.node != ir::IR_NONE {
-            let one = self.tm.int(Num::<B>::one(), W_INT, true);
+            let one = self.tm.int(Num::one(), W_INT, true);
             hi = self.tm.arith(T_ADD, hi, one, W_INT, true);
         }
         let l = self.sq1(SQ_SLEN, s, self.pw, false);
@@ -26293,9 +26363,9 @@ extend<const B: usize> Prover<B> {
                 }
             } else if dx.w > W_BOOL {
                 let k = if dx.sg {
-                    wide::<B>(val as i32)
+                    wide(val as i32)
                 } else {
-                    wide::<B>(val)
+                    wide(val)
                 };
                 let kv = self.tm.int(k, dx.w, dx.sg);
                 self.tm.cmp(T_EQ, d, kv)
@@ -26374,11 +26444,6 @@ extend<const B: usize> Prover<B> {
             return;
         }
         let cb = unsafe &*cbp;
-        if self.narrow_try && self.holds_wide(cb) {
-            self.narrow_out = true;
-            self.over = true;
-            return;
-        }
         let mut frame = self.take_u32();
         fill(&mut frame, cb.locals_len() + 1);
         frame.set(cb.locals_len(), state[state.len() - 1]);
@@ -26542,8 +26607,8 @@ extend<const B: usize> Prover<B> {
             cover,
         )) && !self.has_clause(d, CT_DECREASES) {
             let mut okb = true;
-            let mut blo = Num::<B>::zero();
-            let mut bhi = Num::<B>::zero();
+            let mut blo = Num::zero();
+            let mut bhi = Num::zero();
             for j in 0..leaves.len() {
                 let v = (leaves[j] & 0xFFFFFFFFu64) as u32;
                 if v == NONE {
@@ -26787,7 +26852,7 @@ extend<const B: usize> Prover<B> {
         for q in (e >> 32) as u32..((e >> 32) + (e & 0xFFFFFFFFu64)) as u32 {
             let path = (self.vleaf_pool[q as usize] >> 32) as u32;
             let v = (self.vleaf_pool[q as usize] & 0xFFFFFFFFu64) as u32;
-            let k = (self.tm.num_at(v) - Num::<B>::one()).to_i64();
+            let k = (self.tm.num_at(v) - Num::one()).to_i64();
             let mut one = NONE;
             if d == NONE {
                 let mut tag = k;
@@ -26803,14 +26868,14 @@ extend<const B: usize> Prover<B> {
                     return;
                 }
                 let tt = self.tm.at(t);
-                one = self.tm.cmp(T_EQ, t, self.tm.int(wide::<B>(tag), tt.w, tt.sg));
+                one = self.tm.cmp(T_EQ, t, self.tm.int(wide(tag), tt.w, tt.sg));
             } else if k == vi {
                 let mut ms = Vector::<u32>::new();
                 self.tm.operands(v, &mut ms);
                 one = self.tm.boolean(true);
                 for j in 0..ms.len() {
                     let mx = self.tm.at(ms[j]);
-                    let key = self.tm.int(wide::<B>(j as i64), 64, false);
+                    let key = self.tm.int(wide(j as i64), 64, false);
                     let mj = self.sel(d, key, mx.w, mx.sg);
                     one = self.tm.and(one, self.tm.cmp(T_EQ, mj, ms[j]));
                 }
@@ -27040,7 +27105,7 @@ extend<const B: usize> Prover<B> {
             full.extend_copy(&sb.conds);
             self.fp_pc = &full;
             // A quantifier: its atom, past its loop.
-            let qi = Prover::<B>::quant_at(cb, sb.blk);
+            let qi = Prover::quant_at(cb, sb.blk);
             if qi != NONE {
                 let qs = cb.quants[qi as usize];
                 let q = self.quantifier(cb, cm, qi, &mut sb.state, &full, all);
@@ -27659,7 +27724,7 @@ extend<const B: usize> Prover<B> {
                 } else {
                     let lo = ix as usize * 64;
                     let hi = (lo + 64).min(sw as usize);
-                    let one = Num::<B>::one();
+                    let one = Num::one();
                     let lm = (one << hi - lo) - one << lo;
                     let all_ones = (one << sw as usize) - one;
                     let clr_mask = self.tm.int(all_ones ^ lm, sw, false);
@@ -27669,7 +27734,7 @@ extend<const B: usize> Prover<B> {
                     let placed = if lo == 0 {
                         self.tm.arith(T_BAND, vwide, keep_mask, sw, false)
                     } else {
-                        let sh = self.tm.int(wide::<B>(lo as i64), self.pw, false);
+                        let sh = self.tm.int(wide(lo as i64), self.pw, false);
                         let sl = self.tm.make_kix(T_SHL, vwide, sh, sw, false, 1);
                         self.tm.arith(T_BAND, sl, keep_mask, sw, false)
                     };
@@ -27718,7 +27783,7 @@ extend<const B: usize> Prover<B> {
             xs[j as usize] = x;
         }
         let (a, b) = (xs[0], xs[1]);
-        let z = self.tm.int(Num::<B>::zero(), self.tm.at(b).w, self.tm.at(b).sg);
+        let z = self.tm.int(Num::zero(), self.tm.at(b).w, self.tm.at(b).sg);
         let nz = self.tm.cmp(T_NE, b, z);
         self.check_fact(pc, nz, key, sp);
         let q = self.divided(pc, true, a, b, w, sg);
@@ -27769,15 +27834,15 @@ extend<const B: usize> Prover<B> {
             if w <= W_BOOL || exact_w(w) {
                 return NONE;
             }
-            let one = Num::<B>::one();
+            let one = Num::one();
             let v = if k == WK_ZERO || k == WK_MIN && !sg {
-                Num::<B>::zero()
+                Num::zero()
             } else if k == WK_ONE {
                 one
             } else if k == WK_MAX {
                 pick(sg, (one << w as usize - 1) - one, (one << w as usize) - one)
             } else {
-                Num::<B>::zero() - (one << w as usize - 1)
+                Num::zero() - (one << w as usize - 1)
             };
             return self.tm.int(v, w, sg);
         }
@@ -27813,7 +27878,7 @@ extend<const B: usize> Prover<B> {
             if at.w <= W_BOOL || exact_w(at.w) {
                 return NONE;
             }
-            let z = self.tm.int(Num::<B>::zero(), at.w, at.sg);
+            let z = self.tm.int(Num::zero(), at.w, at.sg);
             return pick(k == WK_IS_ZERO, self.tm.cmp(T_EQ, a, z), self.tm.cmp(T_LT, a, z));
         }
         if k == WK_BIT {
@@ -27823,8 +27888,8 @@ extend<const B: usize> Prover<B> {
             }
             let u = pick(at.sg, self.tm.unary(T_CAST, a, at.w, false), a);
             let sh = self.tm.make_kix(T_SHR, u, b, at.w, false, 1);
-            let one = self.tm.int(Num::<B>::one(), at.w, false);
-            let z = self.tm.int(Num::<B>::zero(), at.w, false);
+            let one = self.tm.int(Num::one(), at.w, false);
+            let z = self.tm.int(Num::zero(), at.w, false);
             let bit = self.tm.arith(T_BAND, sh, one, at.w, false);
             return self.tm.cmp(T_NE, bit, z);
         }
@@ -27846,12 +27911,12 @@ extend<const B: usize> Prover<B> {
             if bt.op == T_INT {
                 let ix = self.tm.num(&bt).to_i64();
                 if ix < 0 || ix * 64 >= at.w as i64 {
-                    return self.tm.int(Num::<B>::zero(), 64, false);
+                    return self.tm.int(Num::zero(), 64, false);
                 }
                 if ix == 0 {
                     return self.wide_cast(pc, u, 64, false);
                 }
-                let sh = self.tm.int(wide::<B>(ix * 64), self.pw, false);
+                let sh = self.tm.int(wide(ix * 64), self.pw, false);
                 let sr = self.tm.make_kix(T_SHR, u, sh, at.w, false, 1);
                 return self.wide_cast(pc, sr, 64, false);
             }
@@ -27901,7 +27966,7 @@ extend<const B: usize> Prover<B> {
         }
         if k == WK_DIV || k == WK_REM {
             // A zero divisor traps: past the operation it is not zero.
-            let z = self.tm.int(Num::<B>::zero(), self.tm.at(b).w, self.tm.at(b).sg);
+            let z = self.tm.int(Num::zero(), self.tm.at(b).w, self.tm.at(b).sg);
             let nz = self.tm.cmp(T_NE, b, z);
             self.check_fact(pc, nz, key, sp);
             return self.divided(pc, k == WK_DIV, a, b, w, sg);
@@ -27916,14 +27981,14 @@ extend<const B: usize> Prover<B> {
                 if bt.k_ix == 0 || at.k_ix == 0 {
                     return a;
                 }
-                if self.tm.num(&bt).is_negative() || self.tm.num(&bt) >= wide::<B>(w) {
-                    let v = pick(k == WK_SHR && sg && self.tm.num(&at).is_negative(), wide::<B>(-1), Num::<B>::zero());
+                if self.tm.num(&bt).is_negative() || self.tm.num(&bt) >= wide(w) {
+                    let v = pick(k == WK_SHR && sg && self.tm.num(&at).is_negative(), wide(-1), Num::zero());
                     return self.tm.int(v, w, sg);
                 }
-                if w as usize < B {
+                if w as usize < NUM_BITS {
                     let c = self.tm.num(&bt).to_i64() as usize;
-                    let base = Num::<B>::one().shl(w as usize);
-                    let mask = base - Num::<B>::one();
+                    let base = Num::one().shl(w as usize);
+                    let mask = base - Num::one();
                     let raw = if self.tm.num(&at).is_negative() {
                         self.tm.num(&at) + base
                     } else {
@@ -27937,7 +28002,7 @@ extend<const B: usize> Prover<B> {
                             u
                         }
                     } else if sg && self.tm.num(&at).is_negative() {
-                        let d = Num::<B>::one().shl(c);
+                        let d = Num::one().shl(c);
                         self.tm.num(&at).div_euclid(&d)
                     } else {
                         raw.shr(c)
@@ -28108,7 +28173,7 @@ extend<const B: usize> Prover<B> {
         } else if name == "copysign" {
             self.tm.fcopysign(xs[0], xs[1], fw)
         } else if name == "recip" {
-            let one = self.tm.int(u64_val::<B>(pick(fw == 32, 1.0f32.to_bits(), 1.0f64.to_bits())), fw, false);
+            let one = self.tm.int(u64_val(pick(fw == 32, 1.0f32.to_bits(), 1.0f64.to_bits())), fw, false);
             let r = self.fquot(one, xs[0], fw, fd);
             let e = self.tm.farith(T_FDIV, one, xs[0], fw, fd);
             self.tm.set_shape(r, e);
@@ -28332,8 +28397,8 @@ extend<const B: usize> Prover<B> {
         let m = (fd & 0xFFFF) as usize;
         let e = w as usize - 1 - m;
         let fo = (fd & FD_FINITE) != 0;
-        let (sb, mg) = Terms::<B>::fsign_num(w);
-        let one = Num::<B>::one();
+        let (sb, mg) = Terms::fsign_num(w);
+        let one = Num::one();
         let ef = (one << e) - one << m;
         let mut neg = false;
         let mut neg_sym = NONE;
@@ -28350,7 +28415,7 @@ extend<const B: usize> Prover<B> {
             return NONE;
         }
         let v = if k == SK_ZERO {
-            Num::<B>::zero()
+            Num::zero()
         } else if k == SK_NEG_ZERO {
             sb
         } else if k == SK_ONE {
@@ -28370,7 +28435,7 @@ extend<const B: usize> Prover<B> {
         if neg_sym != NONE {
             let base = self.tm.int(v, w, false);
             let bit = self.tm.unary(T_CAST, neg_sym, w, false);
-            let sh = self.tm.int(wide::<B>(w as i64 - 1), self.pw, false);
+            let sh = self.tm.int(wide(w as i64 - 1), self.pw, false);
             let sbit = self.tm.make_kix(T_SHL, bit, sh, w, false, 1);
             return self.tm.arith(T_BOR, base, sbit, w, false);
         }
@@ -28383,14 +28448,14 @@ extend<const B: usize> Prover<B> {
         let m = (fd & 0xFFFF) as usize;
         let e = w as usize - 1 - m;
         let fo = (fd & FD_FINITE) != 0;
-        let (sb, _mg) = Terms::<B>::fsign_num(w);
+        let (sb, _mg) = Terms::fsign_num(w);
         if c == FC_NEG || c == FC_POS {
             let s = self.tm.int(sb, w, false);
             return pick(c == FC_NEG, self.tm.cmp(T_LE, s, x), self.tm.cmp(T_LT, x, s));
         }
-        let one = Num::<B>::one();
+        let one = Num::one();
         let mag = self.tm.fabs(x, w);
-        let zero = self.tm.int(Num::<B>::zero(), w, false);
+        let zero = self.tm.int(Num::zero(), w, false);
         let inf = self.tm.int((one << e) - one << m, w, false);
         let norm = self.tm.int(one << m, w, false);
         let num = self.tm.fcmp(T_FEQ, x, x, fd);
@@ -28453,7 +28518,7 @@ extend<const B: usize> Prover<B> {
             }
             let (ew, _esg) = self.secret_elem(cm, oty);
             if ew != W_OTHER {
-                let k0 = self.tm.int(Num::<B>::zero(), 64, false);
+                let k0 = self.tm.int(Num::zero(), 64, false);
                 x = self.sel(x, k0, ew, false);
             }
             xs[j as usize] = x;
@@ -28537,7 +28602,7 @@ extend<const B: usize> Prover<B> {
             self.tm.unary(T_BNOT, x, w, false)
         } else if (name == "shl" || name == "shr") && n == 2 && self.tm.is_int(y) {
             let yx = self.tm.at(y);
-            let wv = self.tm.int(wide::<B>(w), yx.w, yx.sg);
+            let wv = self.tm.int(wide(w), yx.w, yx.sg);
             let c = self.tm.cmp(T_LT, y, wv);
             self.check_fact(pc, c, (cm as u64 & 0xFFFF) << 40 | 1 << 38 | t.span.start as u64, t.span);
             let r = self.tm.arith(pick(name == "shl", T_SHL, T_SHR), x, y, w, false);
@@ -28548,7 +28613,7 @@ extend<const B: usize> Prover<B> {
         };
         let mut one = Vector::<u32>::with_capacity(1);
         one.push(v);
-        return self.tm.pool(T_AGG, &one, Num::<B>::zero());
+        return self.tm.pool(T_AGG, &one, Num::zero());
     }
 
     // The count of `x`'s leading (`lead`) or trailing zero bits, of type (`w`, `sg`): a function of `x`
@@ -28579,7 +28644,7 @@ extend<const B: usize> Prover<B> {
                 -1
             };
             if n >= 0 {
-                return self.tm.int(wide::<B>(n), w, sg);
+                return self.tm.int(wide(n), w, sg);
             }
         }
         // Native bit-blasted `T_CLZ` for small widths and soft-float equivalence walks; 64-bit
@@ -28589,11 +28654,11 @@ extend<const B: usize> Prover<B> {
         } else {
             let mut xs = Vector::<u32>::with_capacity(1);
             xs.push(u);
-            self.tm.call_k(count_key::<B>(pick(lead, 1i64, 2)), &xs, w, sg)
+            self.tm.call_k(count_key(pick(lead, 1i64, 2)), &xs, w, sg)
         };
-        let z = self.tm.int(Num::<B>::zero(), xw, false);
-        let one = self.tm.int(Num::<B>::one(), xw, false);
-        let wv = self.tm.int(wide::<B>(xw), w, sg);
+        let z = self.tm.int(Num::zero(), xw, false);
+        let one = self.tm.int(Num::one(), xw, false);
+        let wv = self.tm.int(wide(xw), w, sg);
         let is0 = self.tm.cmp(T_EQ, u, z);
         let rw = self.tm.cmp(T_EQ, r, wv);
         let at0 = self.tm.and(is0, rw);
@@ -28601,7 +28666,7 @@ extend<const B: usize> Prover<B> {
         let below = self.tm.cmp(T_LT, r, wv);
         let mut set = self.tm.and(n0, below);
         if lead {
-            let top = self.tm.int(wide::<B>(xw as i64 - 1), w, sg);
+            let top = self.tm.int(wide(xw as i64 - 1), w, sg);
             let cnt = self.tm.arith(T_SUB, top, r, w, sg);
             let sh = self.tm.arith(T_SHR, u, cnt, xw, false);
             let e = self.tm.cmp(T_EQ, sh, one);
@@ -28654,7 +28719,7 @@ extend<const B: usize> Prover<B> {
         }
         if (x.op == T_SHL || x.op == T_SHR && !x.sg) && self.tm.at(x.b).op == T_INT {
             let c = self.tm.num_at(x.b);
-            if c.is_negative() || wide::<B>(x.w) <= c {
+            if c.is_negative() || wide(x.w) <= c {
                 return 0, 0;
             }
             let n = c.to_i64() as u64;
@@ -28695,28 +28760,28 @@ extend<const B: usize> Prover<B> {
         if xw > W_BOOL && xw <= 64 {
             let (kz, ko) = self.known_bits(u, 0);
             if (kz | ko) == width_mask(xw) {
-                return self.tm.int(wide::<B>(ko.count_ones() as i64), w, sg);
+                return self.tm.int(wide(ko.count_ones() as i64), w, sg);
             }
         }
         let mut xs = Vector::<u32>::with_capacity(1);
         xs.push(u);
-        let r = self.tm.call_k(count_key::<B>(3), &xs, w, sg);
+        let r = self.tm.call_k(count_key(3), &xs, w, sg);
         // The complement's count is the width less the count: one fact, where the sums of both would leave
         // the bit solver two adder chains to match.
         let ut = self.tm.at(u);
         if ut.op == T_BNOT && ut.w == xw && !ut.sg {
             let c = self.ones(pc, ut.a, w, sg);
-            let wv = self.tm.int(wide::<B>(xw), w, sg);
+            let wv = self.tm.int(wide(xw), w, sg);
             let d = self.tm.arith(T_SUB, wv, c, w, sg);
             let f = self.tm.cmp(T_EQ, r, d);
             self.derive(pc, f, r);
             return r;
         }
         // The sum in 8 bits, which hold every count up to 255: a narrow adder per bit.
-        let one = self.tm.int(Num::<B>::one(), xw, false);
-        let mut sum = self.tm.int(Num::<B>::zero(), 8, false);
+        let one = self.tm.int(Num::one(), xw, false);
+        let mut sum = self.tm.int(Num::zero(), 8, false);
         for i in 0..xw as i64 {
-            let c = self.tm.int(wide::<B>(i), xw, false);
+            let c = self.tm.int(wide(i), xw, false);
             let sh = self.tm.arith(T_SHR, u, c, xw, false);
             let bit = self.tm.arith(T_BAND, sh, one, xw, false);
             let b8 = self.tm.unary(T_CAST, bit, 8, false);
@@ -28738,8 +28803,8 @@ extend<const B: usize> Prover<B> {
             x
         };
         let nt = self.tm.at(n);
-        let mask = self.tm.int(wide::<B>(w as i64 - 1), nt.w, nt.sg);
-        let wv = wide::<B>(w);
+        let mask = self.tm.int(wide(w as i64 - 1), nt.w, nt.sg);
+        let wv = wide(w);
         let width = self.tm.int(wv, nt.w, nt.sg);
         let k = if nt.op == T_INT {
             self.tm.int(self.tm.num(&nt).rem_euclid(&wv), nt.w, nt.sg)
@@ -28774,13 +28839,13 @@ extend<const B: usize> Prover<B> {
         if self.exact_body && !exact_w(w) && self.tm.is_int(x) && self.tm.is_int(y) {
             let e = self.tm.arith(pick(div, T_DIV, T_REM), x, y, W_INT, true);
             let yx = self.tm.at(y);
-            let z = self.tm.int(Num::<B>::zero(), yx.w, yx.sg);
+            let z = self.tm.int(Num::zero(), yx.w, yx.sg);
             let mut undef = self.tm.cmp(T_EQ, y, z);
             if sg {
-                let (lo, _hi) = Terms::<B>::range(w, sg);
+                let (lo, _hi) = Terms::range(w, sg);
                 let xx = self.tm.at(x);
                 let mn = self.tm.int(lo, xx.w, xx.sg);
-                let m1 = self.tm.int(wide::<B>(-1), yx.w, yx.sg);
+                let m1 = self.tm.int(wide(-1), yx.w, yx.sg);
                 let a = self.tm.cmp(T_EQ, x, mn);
                 let b = self.tm.cmp(T_EQ, y, m1);
                 let ov = self.tm.and(a, b);
@@ -28799,7 +28864,7 @@ extend<const B: usize> Prover<B> {
         } else {
             self.tm.arith(T_DIV, x, y, w, sg)
         };
-        if yt.op == T_INT && Num::<B>::zero() < self.tm.num(&yt) {
+        if yt.op == T_INT && Num::zero() < self.tm.num(&yt) {
             self.quotient(pc, x, q, self.tm.num(&yt), w, sg, false);
         } else {
             self.quotient_by(pc, x, q, y, w, sg);
@@ -28816,13 +28881,13 @@ extend<const B: usize> Prover<B> {
     // The facts of quotient `q` of `x` by the positive constant `c`: `x - c * q` in [0, c - 1] (`floor`,
     // or an `x` of an unsigned type), else in [0, c - 1] for `x >= 0` and [-(c - 1), 0] for `x < 0`
     // (truncation toward zero).
-    fn quotient(self: &mut Self, pc: &mut Vector<u32>, x: u32, q: u32, c: Num<B>, w: u16, sg: bool, floor: bool) {
+    fn quotient(self: &mut Self, pc: &mut Vector<u32>, x: u32, q: u32, c: Num, w: u16, sg: bool, floor: bool) {
         let cv = self.tm.int(c, w, sg);
         let cq = self.tm.arith(T_MUL, q, cv, w, sg);
         let d = self.tm.arith(T_SUB, x, cq, w, sg);
-        let zero = self.tm.int(Num::<B>::zero(), w, sg);
-        let top = self.tm.int(c - Num::<B>::one(), w, sg);
-        let bot = self.tm.int(Num::<B>::one() - c, w, sg);
+        let zero = self.tm.int(Num::zero(), w, sg);
+        let top = self.tm.int(c - Num::one(), w, sg);
+        let bot = self.tm.int(Num::one() - c, w, sg);
         let d0 = self.tm.cmp(T_LE, zero, d);
         let dt = self.tm.cmp(T_LE, d, top);
         let pos = self.tm.and(d0, dt);
@@ -28846,10 +28911,10 @@ extend<const B: usize> Prover<B> {
     // a magnitude below `|y|`; the product `q * y` an atom.
     fn quotient_by(self: &mut Self, pc: &mut Vector<u32>, x: u32, q: u32, y: u32, w: u16, sg: bool) {
         let yx = self.tm.at(y);
-        let one = self.tm.int(Num::<B>::one(), yx.w, yx.sg);
+        let one = self.tm.int(Num::one(), yx.w, yx.sg);
         let qy = self.tm.arith(T_MUL, q, y, w, sg);
         let d = self.tm.arith(T_SUB, x, qy, w, sg);
-        let yz = self.tm.int(Num::<B>::zero(), yx.w, yx.sg);
+        let yz = self.tm.int(Num::zero(), yx.w, yx.sg);
         // `y > 0`: the remainder in [-(y - 1), y - 1].
         let top = self.tm.arith(T_SUB, y, one, yx.w, yx.sg);
         let ny = self.tm.neg(y, yx.w, true);
@@ -28875,14 +28940,14 @@ extend<const B: usize> Prover<B> {
 
     // A truncated remainder `d` of `x` in [0, top] where `x >= 0`, in [bot, 0] where `x < 0`.
     fn remainder_bounds(self: &mut Self, x: u32, d: u32, top: u32, bot: u32, w: u16, sg: bool) u32 {
-        let zero = self.tm.int(Num::<B>::zero(), w, sg);
+        let zero = self.tm.int(Num::zero(), w, sg);
         let d0 = self.tm.cmp(T_LE, zero, d);
         let dt = self.tm.cmp(T_LE, d, top);
         let pos = self.tm.and(d0, dt);
         let db = self.tm.cmp(T_LE, bot, d);
         let d1 = self.tm.cmp(T_LE, d, zero);
         let neg = self.tm.and(db, d1);
-        let z = self.tm.int(Num::<B>::zero(), self.tm.at(x).w, self.tm.at(x).sg);
+        let z = self.tm.int(Num::zero(), self.tm.at(x).w, self.tm.at(x).sg);
         let xneg = self.tm.cmp(T_LT, x, z);
         let xpos = self.tm.not(xneg);
         let f1 = self.tm.or(xneg, pos);
@@ -28983,13 +29048,15 @@ extend<const B: usize> Prover<B> {
         }
         // The comparisons of a term with a constant (`x <= 7`, `3 < x`) anywhere in the facts: each bounds a
         // product the term is a factor of by a linear form, under that comparison as a condition.
-        let mut cbound = Map::<u32, u32>::new();
+        self.op_cbound.clear();
         // The least constant each term is at most (`x < 13` gives 12): a left shift by the term is at most the
         // shift by it.
-        let mut cupper = Map::<u32, Num<B>>::new();
+        self.op_cupper_ix.clear();
+        self.op_cupper_vals.clear_copy();
         // The equalities of a term with a constant: an operation's operand that one makes a constant gets the
         // facts of that constant, under the equality.
-        let mut ceq = Map::<u32, Vector<u32>>::new();
+        self.op_ceq_ix.clear();
+        self.op_ceq_vals.clear_copy();
         let mut cstack = self.take_u32();
         for j in 0..hyps.len() {
             cstack.push(hyps[j]);
@@ -29010,41 +29077,63 @@ extend<const B: usize> Prover<B> {
             ).op == T_INT != (self.tm.ref_at(x.b).op == T_INT) {
                 let v = pick(self.tm.ref_at(x.a).op == T_INT, x.b, x.a);
                 if x.op == T_EQ {
-                    if !ceq.contains_key(&v) {
-                        ceq.insert(v, Vector::<u32>::new());
-                    }
-                    let l = ceq.get_mut(&v).unwrap();
-                    if l.len() < CONST_EQS && !l.contains(&h) {
-                        l.push(h);
+                    if let Some(base) = self.op_ceq_ix.get(&v) {
+                        let b = (*base) as usize;
+                        let n = self.op_ceq_vals[b] as usize;
+                        if n < CONST_EQS {
+                            let mut dup = false;
+                            for ci in 0..n {
+                                if self.op_ceq_vals[b + 1 + ci] == h {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if !dup {
+                                self.op_ceq_vals.set(b + 1 + n, h);
+                                self.op_ceq_vals.set(b, (n + 1) as u32);
+                            }
+                        }
+                    } else {
+                        let b = self.op_ceq_vals.len();
+                        self.op_ceq_vals.push(1);
+                        self.op_ceq_vals.push(h);
+                        for _ in 1..CONST_EQS {
+                            self.op_ceq_vals.push(0);
+                        }
+                        self.op_ceq_ix.insert(v, b as u32);
                     }
                 } else {
-                    if !cbound.contains_key(&v) {
-                        cbound.insert(v, h);
+                    if !self.op_cbound.contains_key(&v) {
+                        self.op_cbound.insert(v, h);
                     }
                     if v == x.a {
-                        let one = Num::<B>::one();
+                        let one = Num::one();
                         let kt = self.tm.num_at(x.b);
                         let k = pick(x.op == T_LT, ck(kt.checked_sub(&one)), Some(kt));
                         if let Some(k) = k {
-                            let tighter = switch cupper.get(&v) {
-                                Some(o) => k < *o,
-                                None => true,
-                            };
-                            if tighter {
-                                cupper.insert(v, k);
+                            if let Some(ix) = self.op_cupper_ix.get(&v) {
+                                let p = (*ix) as usize;
+                                if k < self.op_cupper_vals[p] {
+                                    self.op_cupper_vals.set(p, k);
+                                }
+                            } else {
+                                let p = self.op_cupper_vals.len() as u32;
+                                self.op_cupper_vals.push(k);
+                                self.op_cupper_ix.insert(v, p);
                             }
                         }
                     }
                 }
             }
         }
-        let mut peers = Map::<u64, Vector<u32>>::new();
+        self.op_peers_ix.clear();
+        self.op_peers_vals.clear_copy();
         // A left shift adds its bound (`lim`) to `found`: the walk reads the new ends too.
         let mut f: usize = 0;
         while f < found.len() && f < 2 * OP_TERMS {
             let r = found[f];
             f += 1;
-            self.op_bounds(r, hyps, &cbound, &cupper, &ceq, deep);
+            self.op_bounds(r, hyps, deep);
             let t = self.tm.at(r);
             if !(t.op == T_SHR || t.op == T_SHL || t.op == T_DIV || t.op == T_MUL) {
                 continue;
@@ -29054,14 +29143,14 @@ extend<const B: usize> Prover<B> {
             } else {
                 hmix(hmix(t.op as u64 << 32 | t.w as u64 << 1 | t.sg as u64, self.tm.k0(&t)), t.b)
             };
-            let nlist = switch peers.get(&key) {
-                Some(v) => v.len().min(PEERS_MAX),
-                None => 0usize,
+            let (pbase, nlist) = switch self.op_peers_ix.get(&key) {
+                Some(b) => ((*b) as usize, self.op_peers_vals[(*b) as usize] as usize),
+                None => (0usize, 0usize),
             };
             // A left shift keeps no order past `max >> b`: that bound is a right shift by `b` too, ordered
             // against the right shifts by `b`.
             let lim = if t.op == T_SHL {
-                let (_lo, hi) = Terms::<B>::range(t.w, t.sg);
+                let (_lo, hi) = Terms::range(t.w, t.sg);
                 let mx = self.tm.int(hi, t.w, t.sg);
                 let l = self.tm.arith(T_SHR, mx, t.b, t.w, t.sg);
                 if !found.contains(&l) {
@@ -29073,7 +29162,7 @@ extend<const B: usize> Prover<B> {
             };
             let pb = self.at_least(t.b, 1);
             for j in 0..nlist {
-                let q = peers.get(&key).unwrap()[j];
+                let q = self.op_peers_vals[pbase + 1 + j];
                 for dir in 0..2u32 {
                     let (u, v) = pick(dir == 0, (r, q), (q, r));
                     let (ut, vt) = (self.tm.at(u), self.tm.at(v));
@@ -29117,38 +29206,40 @@ extend<const B: usize> Prover<B> {
                     }
                 }
             }
-            if let Some(v) = peers.get_mut(&key) {
-                v.push(r);
+            if let Some(b) = self.op_peers_ix.get(&key) {
+                let pb0 = (*b) as usize;
+                let pn = self.op_peers_vals[pb0] as usize;
+                if pn < PEERS_MAX {
+                    self.op_peers_vals.set(pb0 + 1 + pn, r);
+                    self.op_peers_vals.set(pb0, (pn + 1) as u32);
+                }
             } else {
-                let mut v = Vector::<u32>::new();
-                v.push(r);
-                peers.insert(key, v);
+                let pb0 = self.op_peers_vals.len();
+                self.op_peers_vals.push(1);
+                self.op_peers_vals.push(r);
+                for _ in 1..PEERS_MAX {
+                    self.op_peers_vals.push(0);
+                }
+                self.op_peers_ix.insert(key, pb0 as u32);
             }
         }
         self.put_u32(cstack);
         self.put_u32(found);
     }
 
-    // The bounds `op_facts` states of term `r` by its operands, into `hyps`; `cbound`: per term, a fact that
-    // bounds it by a constant; `ceq`: one that makes it a constant.
-    fn op_bounds(
-        self: &mut Self,
-        r: u32,
-        hyps: &mut Vector<u32>,
-        cbound: &Map<u32, u32>,
-        cupper: &Map<u32, Num<B>>,
-        ceq: &Map<u32, Vector<u32>>,
-        deep: bool,
-    ) {
+    // The bounds `op_facts` states of term `r` by its operands, into `hyps`; `op_cbound`: per term, a fact that
+    // bounds it by a constant; `op_ceq_*`: one that makes it a constant.
+    fn op_bounds(self: &mut Self, r: u32, hyps: &mut Vector<u32>, deep: bool) {
         let t = self.tm.at(r);
-        let mut fs = Vector::<u32>::new();
+        let mut fs = self.take_u32();
         if t.op == T_CAST {
             let e = t.a;
             let et = self.tm.at(e);
             if !self.tm.is_int(e) || et.op == T_INT {
+                self.put_u32(fs);
                 return;
             }
-            let (lo, hi) = Terms::<B>::range(t.w, t.sg);
+            let (lo, hi) = Terms::range(t.w, t.sg);
             let l = self.tm.int(lo, et.w, et.sg);
             let h = self.tm.int(hi, et.w, et.sg);
             let c1 = self.tm.cmp(T_LE, l, e);
@@ -29163,13 +29254,13 @@ extend<const B: usize> Prover<B> {
             let na = self.at_least(a, 0);
             let nb = self.at_least(b, 0);
             let both = self.tm.and(na, nb);
-            let z = self.tm.int(Num::<B>::zero(), t.w, t.sg);
+            let z = self.tm.int(Num::zero(), t.w, t.sg);
             let p0 = self.tm.cmp(T_LE, z, r);
             fs.push(self.imp(both, p0));
             // A factor at most 0 times one at least 0 is at most 0.
             for side in 0..2u32 {
                 let (u, v) = pick(side == 0, (a, b), (b, a));
-                let za = self.tm.int(Num::<B>::zero(), self.tm.at(u).w, self.tm.at(u).sg);
+                let za = self.tm.int(Num::zero(), self.tm.at(u).w, self.tm.at(u).sg);
                 let up = self.tm.cmp(T_LE, u, za);
                 let nv = self.at_least(v, 0);
                 let c = self.tm.and(up, nv);
@@ -29184,24 +29275,25 @@ extend<const B: usize> Prover<B> {
                 let ge = self.tm.cmp(T_LE, v, r);
                 fs.push(self.imp(c, ge));
                 // A factor `u` at most (at least) a constant `k`: the product is at most (at least) `k * v`.
-                if let Some(h) = cbound.get(&u) {
-                    let hx = self.tm.at(*h);
+                if let Some(hp) = self.op_cbound.get(&u) {
+                    let h = *hp;
+                    let hx = self.tm.at(h);
                     let upper = self.tm.at(hx.b).op == T_INT;
                     let kt = self.tm.at(pick(upper, hx.b, hx.a));
                     // A step past a constant at the end of the range leaves the bound out.
-                    let one = Num::<B>::one();
+                    let one = Num::one();
                     let k = if hx.op != T_LT {
                         Some(self.tm.num(&kt))
                     } else if upper {
                         ck(self.tm.num(&kt).checked_sub(&one))
                     } else {
                         ck(self.tm.num(&kt).checked_add(&one))
-                    }.unwrap_or(wide::<B>(-1));
+                    }.unwrap_or(wide(-1));
                     if !k.is_negative() {
                         let kv = self.tm.int(k, t.w, t.sg);
                         let kp = self.tm.arith(T_MUL, kv, v, t.w, t.sg);
                         let ord = pick(upper, self.tm.cmp(T_LE, r, kp), self.tm.cmp(T_LE, kp, r));
-                        let cond = self.tm.and(both, *h);
+                        let cond = self.tm.and(both, h);
                         fs.push(self.imp(cond, ord));
                     }
                 }
@@ -29210,12 +29302,13 @@ extend<const B: usize> Prover<B> {
             // A constant `c` at least 0 shifted by a count at most a constant `k`, where `c << k` fits the
             // type: at most `c << k` (`1 << i` with `i < 13` is at most 4096).
             let at = self.tm.at(t.a);
-            if let Some(k) = cupper.get(&t.b) {
-                let (_lo, hi) = Terms::<B>::range(t.w, t.sg);
-                if at.op == T_INT && !self.tm.num(&at).is_negative() && !k.is_negative() && *k < wide::<B>(t.w) && self.tm.num(
+            if let Some(ix) = self.op_cupper_ix.get(&t.b) {
+                let k = self.op_cupper_vals[(*ix) as usize];
+                let (_lo, hi) = Terms::range(t.w, t.sg);
+                if at.op == T_INT && !self.tm.num(&at).is_negative() && !k.is_negative() && k < wide(t.w) && self.tm.num(
                     &at,
                 ) <= hi.shr(k.limb(0) as usize) {
-                    let kv = self.tm.int(*k, self.tm.at(t.b).w, self.tm.at(t.b).sg);
+                    let kv = self.tm.int(k, self.tm.at(t.b).w, self.tm.at(t.b).sg);
                     let within = self.tm.cmp(T_LE, t.b, kv);
                     let bge0 = self.at_least(t.b, 0);
                     let lim = self.tm.int(self.tm.num(&at).shl(k.limb(0) as usize), t.w, t.sg);
@@ -29257,7 +29350,7 @@ extend<const B: usize> Prover<B> {
                     let g2 = self.tm.and(ga, gb);
                     f = self.tm.and(f, g2);
                 } else {
-                    let z = self.tm.int(Num::<B>::zero(), t.w, t.sg);
+                    let z = self.tm.int(Num::zero(), t.w, t.sg);
                     let g0 = self.tm.cmp(T_LE, z, r);
                     f = self.tm.and(f, g0);
                 }
@@ -29271,7 +29364,7 @@ extend<const B: usize> Prover<B> {
                 fs.push(self.imp(cond, le_a));
                 // A quotient or remainder of a value at least 0 by one at least 1 is at least 0.
                 if t.op != T_SHR {
-                    let z = self.tm.int(Num::<B>::zero(), t.w, t.sg);
+                    let z = self.tm.int(Num::zero(), t.w, t.sg);
                     let ge0 = self.tm.cmp(T_LE, z, r);
                     fs.push(self.imp(cond, ge0));
                 }
@@ -29287,8 +29380,8 @@ extend<const B: usize> Prover<B> {
         // and lies strictly between the divisor's magnitude and its negation.
         if t.op == T_REM && self.tm.at(t.b).op != T_INT && self.tm.is_int(t.b) {
             let (a, b) = (t.a, t.b);
-            let z = self.tm.int(Num::<B>::zero(), t.w, t.sg);
-            let zi = self.tm.int(Num::<B>::zero(), W_INT, true);
+            let z = self.tm.int(Num::zero(), t.w, t.sg);
+            let zi = self.tm.int(Num::zero(), W_INT, true);
             let nbx = self.tm.arith(T_SUB, zi, b, W_INT, true);
             let bpos = self.tm.cmp(T_LT, z, b);
             let below = self.tm.cmp(T_LT, r, b);
@@ -29329,7 +29422,7 @@ extend<const B: usize> Prover<B> {
         // 1, the count below the width on the path): `a >> b` is `t` with `t * p <= a <= t * p + p - 1`; `a << b`
         // is `a * p` where no bit leaves the type (`a` at most `max >> b`).
         if deep && (t.op == T_SHR || t.op == T_SHL) && !t.sg && self.tm.at(t.b).op != T_INT && self.tm.is_int(t.b) {
-            let one = self.tm.int(Num::<B>::one(), t.w, false);
+            let one = self.tm.int(Num::one(), t.w, false);
             let p = self.tm.arith(T_SHL, one, t.b, t.w, false);
             let p1 = self.tm.cmp(T_LE, one, p);
             fs.push(p1);
@@ -29340,7 +29433,7 @@ extend<const B: usize> Prover<B> {
                 let hi = self.tm.cmp(T_LT, t.a, top);
                 fs.push(self.tm.and(lo, hi));
             } else {
-                let (_l, h) = Terms::<B>::range(t.w, false);
+                let (_l, h) = Terms::range(t.w, false);
                 let mx = self.tm.int(h, t.w, false);
                 let lim = self.tm.arith(T_SHR, mx, t.b, t.w, false);
                 let fit = self.tm.cmp(T_LE, t.a, lim);
@@ -29350,40 +29443,57 @@ extend<const B: usize> Prover<B> {
             }
         }
         if deep {
-            self.const_facts(r, ceq, &mut fs);
+            self.const_facts(r, &mut fs);
         }
         for j in 0..fs.len() {
             if !self.tm.is_true(fs[j]) && !hyps.contains(&fs[j]) {
                 hyps.push(fs[j]);
             }
         }
+        self.put_u32(fs);
     }
 
-    // The facts of term `r` whose second operand (an `and`'s either one) the equalities `ceq` make a constant
+    fn take_const(self: &mut Self) Vector<(Num, u32)> {
+        if let Some(mut v) = self.op_const_pool.pop() {
+            v.clear_copy();
+            return v;
+        }
+        return Vector::<(Num, u32)>::new();
+    }
+
+    fn put_const(self: &mut Self, v: Vector<(Num, u32)>) {
+        if self.op_const_pool.len() < 8 && v.capacity() <= 32 {
+            self.op_const_pool.push(v);
+        }
+    }
+
+    // The facts of term `r` whose second operand (an `and`'s either one) the equalities `op_ceq_*` make a constant
     // `c`, under them, into `fs`: an `and` with a low mask `c` over a value from 0 to `c` is that value; a
     // quotient and a remainder by `c` above 0 of a value at least 0, and a shift by `c` below the width, have
     // the facts of `c` itself (`quotient`, `shifted`).
-    fn const_facts(self: &mut Self, r: u32, ceq: &Map<u32, Vector<u32>>, fs: &mut Vector<u32>) {
+    fn const_facts(self: &mut Self, r: u32, fs: &mut Vector<u32>) {
         let t = self.tm.at(r);
-        if !(t.op == T_BAND || t.op == T_DIV || t.op == T_REM || t.op == T_SHR || t.op == T_SHL) || ceq.len() == 0 {
+        if !(t.op == T_BAND || t.op == T_DIV || t.op == T_REM || t.op == T_SHR || t.op == T_SHL) || self.op_ceq_ix.len() == 0 {
             return;
         }
+        let mut cases = self.take_const();
         for side in 0..pick(t.op == T_BAND, 2u32, 1u32) {
             let (y, x) = pick(side == 0, (t.b, t.a), (t.a, t.b));
             if self.tm.at(y).op == T_INT {
                 continue;
             }
-            let mut cases = Vector::<(Num<B>, u32)>::new();
-            self.const_of(y, ceq, 3, &mut cases);
+            cases.clear_copy();
+            self.const_of(y, 3, &mut cases);
             for ci in 0..cases.len() {
                 let (c, cond0) = cases[ci];
                 self.const_fact(r, t, x, y, c, cond0, fs);
             }
         }
+        self.put_const(cases);
     }
 
     // `const_facts` for one constant `c` of operand `y` (the other `x`) under formula `cond0`.
-    fn const_fact(self: &mut Self, r: u32, t: Term, x: u32, y: u32, c: Num<B>, cond0: u32, fs: &mut Vector<u32>) {
+    fn const_fact(self: &mut Self, r: u32, t: Term, x: u32, y: u32, c: Num, cond0: u32, fs: &mut Vector<u32>) {
         let nx = self.at_least(x, 0);
         let cond = self.tm.and(cond0, nx);
         if t.op == T_BAND {
@@ -29398,20 +29508,16 @@ extend<const B: usize> Prover<B> {
         }
         let w = t.w;
         let shift = t.op == T_SHR || t.op == T_SHL;
-        if shift && (exact_w(w) || c.is_negative() || !(c < wide::<B>(w))) || !shift && !(Num::<B>::zero() < c) {
+        if shift && (exact_w(w) || c.is_negative() || !(c < wide(w))) || !shift && !(Num::zero() < c) {
             return;
         }
-        let d = pick(shift, Num::<B>::one().shl(c.to_i64() as usize), c);
+        let d = pick(shift, Num::one().shl(c.to_i64() as usize), c);
         let dv = self.tm.int(d, W_INT, true);
         if t.op == T_SHL {
             if t.sg {
                 return;
             }
-            let lim = self.tm.int(
-                Num::<B>::one().shl(w as usize - c.to_i64() as usize),
-                self.tm.at(x).w,
-                self.tm.at(x).sg,
-            );
+            let lim = self.tm.int(Num::one().shl(w as usize - c.to_i64() as usize), self.tm.at(x).w, self.tm.at(x).sg);
             let fit = self.tm.cmp(T_LT, x, lim);
             let g = self.tm.and(cond0, fit);
             let m = self.tm.arith(T_MUL, x, dv, W_INT, true);
@@ -29428,8 +29534,8 @@ extend<const B: usize> Prover<B> {
         };
         let dq = self.tm.arith(T_MUL, dv, q, W_INT, true);
         let rest = self.tm.arith(T_SUB, x, dq, W_INT, true);
-        let zero = self.tm.int(Num::<B>::zero(), W_INT, true);
-        let top = self.tm.int(d - Num::<B>::one(), W_INT, true);
+        let zero = self.tm.int(Num::zero(), W_INT, true);
+        let top = self.tm.int(d - Num::one(), W_INT, true);
         let lo = self.tm.cmp(T_LE, zero, rest);
         let hi = self.tm.cmp(T_LE, rest, top);
         let mut f = self.tm.and(lo, hi);
@@ -29440,30 +29546,37 @@ extend<const B: usize> Prover<B> {
         fs.push(self.imp(pick(t.op == T_SHR, cond0, cond), f));
     }
 
-    // The constants integer `t` is where equalities of `ceq` hold, each with the formula of those it needs, into
-    // `out`: a constant's value; each of a term's equalities; a sum or difference of such (CONST_EQS at most);
+    // The constants integer `t` is where equalities of `op_ceq_*` hold, each with the formula of those it needs,
+    // into `out`: a constant's value; each of a term's equalities; a sum or difference of such (CONST_EQS at most);
     // `depth` levels deep.
-    fn const_of(self: &mut Self, t: u32, ceq: &Map<u32, Vector<u32>>, depth: u32, out: &mut Vector<(Num<B>, u32)>) {
+    fn const_of(self: &mut Self, t: u32, depth: u32, out: &mut Vector<(Num, u32)>) {
         let x = self.tm.at(t);
         if x.op == T_INT {
             out.push((self.tm.num(&x), self.tm.boolean(true)));
             return;
         }
-        if let Some(hs) = ceq.get(&t) {
-            for j in 0..hs.len() {
-                let hx = self.tm.at(hs[j]);
+        if let Some(base) = self.op_ceq_ix.get(&t) {
+            let b = (*base) as usize;
+            let n = self.op_ceq_vals[b] as usize;
+            for j in 0..n {
+                let h = self.op_ceq_vals[b + 1 + j];
+                let hx = self.tm.at(h);
                 let k = pick(self.tm.at(hx.a).op == T_INT, self.tm.num_at(hx.a), self.tm.num_at(hx.b));
-                out.push((k, hs[j]));
+                out.push((k, h));
             }
             return;
         }
         if depth == 0 || x.op != T_ADD && x.op != T_SUB {
             return;
         }
-        let mut av = Vector::<(Num<B>, u32)>::new();
-        let mut bv = Vector::<(Num<B>, u32)>::new();
-        self.const_of(x.a, ceq, depth - 1, &mut av);
-        self.const_of(x.b, ceq, depth - 1, &mut bv);
+        let mut av = self.take_const();
+        self.const_of(x.a, depth - 1, &mut av);
+        if av.len() == 0 {
+            self.put_const(av);
+            return;
+        }
+        let mut bv = self.take_const();
+        self.const_of(x.b, depth - 1, &mut bv);
         for i in 0..av.len() {
             for j in 0..bv.len() {
                 if out.len() < CONST_EQS {
@@ -29478,6 +29591,8 @@ extend<const B: usize> Prover<B> {
                 }
             }
         }
+        self.put_const(bv);
+        self.put_const(av);
     }
 
     // `c ==> f`: `f` when `c` is true.
@@ -29494,10 +29609,10 @@ extend<const B: usize> Prover<B> {
         let xt = self.tm.at(x);
         if k == 0 && (xt.w == W_NAT && (xt.op == T_VAR || xt.op == T_LOAD || xt.op == T_SEL || xt.op == T_CALL) || !xt.sg && bounded_atom(
             &xt,
-        )) || xt.op == T_INT && !(self.tm.num(&xt) < wide::<B>(k)) {
+        )) || xt.op == T_INT && !(self.tm.num(&xt) < wide(k)) {
             return self.tm.boolean(true);
         }
-        let c = self.tm.int(wide::<B>(k), xt.w, xt.sg);
+        let c = self.tm.int(wide(k), xt.w, xt.sg);
         return self.tm.cmp(T_LE, c, x);
     }
 
@@ -29509,13 +29624,11 @@ extend<const B: usize> Prover<B> {
         self.shift_chain(pc, r);
         self.spread_facts(pc, r);
         let ct = self.tm.at(t.b);
-        if ct.op != T_INT || self.tm.num(&ct).is_negative() || !(self.tm.num(&ct) < wide::<B>(t.w)) || !self.tm.is_int(
-            t.a,
-        ) {
+        if ct.op != T_INT || self.tm.num(&ct).is_negative() || !(self.tm.num(&ct) < wide(t.w)) || !self.tm.is_int(t.a) {
             return;
         }
         let c = self.tm.num(&ct).to_i64() as usize;
-        let p = Num::<B>::one().shl(c);
+        let p = Num::one().shl(c);
         if t.op == T_SHR {
             self.quotient(pc, t.a, r, p, t.w, t.sg, true);
             return;
@@ -29523,7 +29636,7 @@ extend<const B: usize> Prover<B> {
         if t.op != T_SHL || self.tm.at(t.a).sg {
             return;
         }
-        let lim = self.tm.int(Num::<B>::one().shl(t.w as usize - c), t.w, false);
+        let lim = self.tm.int(Num::one().shl(t.w as usize - c), t.w, false);
         let big = self.tm.cmp(T_LE, lim, t.a);
         let pv = self.tm.int(p, t.w, false);
         let m = self.tm.arith(T_MUL, t.a, pv, t.w, false);
@@ -29585,11 +29698,11 @@ extend<const B: usize> Prover<B> {
         let fits = !exact_w(ct.w) && (ct.w >= 32 || ct.w >= 8 && 1u64 << (ct.w - ct.sg as u16) as u64 > 2 * t.w as u64);
         let (cw, csg) = pick(ct.op == T_INT || !fits, (64u16, false), (ct.w, ct.sg));
         let sum = self.tm.arith(T_ADD, i.b, t.b, cw, csg);
-        let wv = self.tm.int(wide::<B>(t.w), cw, csg);
+        let wv = self.tm.int(wide(t.w), cw, csg);
         let mut lt = self.tm.cmp(T_LT, sum, wv);
         if t.k_ix != 0 {
-            let wa = self.tm.int(wide::<B>(t.w), self.tm.at(i.b).w, self.tm.at(i.b).sg);
-            let wb = self.tm.int(wide::<B>(t.w), ct.w, ct.sg);
+            let wa = self.tm.int(wide(t.w), self.tm.at(i.b).w, self.tm.at(i.b).sg);
+            let wb = self.tm.int(wide(t.w), ct.w, ct.sg);
             let la = self.tm.cmp(T_LT, i.b, wa);
             let lb = self.tm.cmp(T_LT, t.b, wb);
             let both = self.tm.and(la, lb);
@@ -29601,10 +29714,10 @@ extend<const B: usize> Prover<B> {
         let f1 = self.tm.or(nlt, e1);
         self.derive(pc, f1, r);
         let past = if t.op == T_SHR && t.sg {
-            let top = self.tm.int(wide::<B>(t.w as i64 - 1), 64, false);
+            let top = self.tm.int(wide(t.w as i64 - 1), 64, false);
             self.tm.arith(T_SHR, i.a, top, t.w, t.sg)
         } else {
-            self.tm.int(Num::<B>::zero(), t.w, t.sg)
+            self.tm.int(Num::zero(), t.w, t.sg)
         };
         let e2 = self.tm.cmp(T_EQ, r, past);
         let f2 = self.tm.or(lt, e2);
@@ -29622,10 +29735,10 @@ extend<const B: usize> Prover<B> {
         ) {
             return NONE;
         }
-        let p = Num::<B>::one().shl(c);
-        let cv = self.tm.int(wide::<B>(c as i64), 64, false);
+        let p = Num::one().shl(c);
+        let cv = self.tm.int(wide(c as i64), 64, false);
         let hi = self.tm.arith(T_SHR, x, cv, xt.w, false);
-        let mv = self.tm.int(p - Num::<B>::one(), xt.w, false);
+        let mv = self.tm.int(p - Num::one(), xt.w, false);
         let lo = self.tm.arith(T_BAND, x, mv, xt.w, false);
         let o = replace(&mut self.late_on, true);
         self.shifted(pc, hi);
@@ -29676,11 +29789,11 @@ extend<const B: usize> Prover<B> {
                 continue;
             }
             let d = self.tm.num_at(qt.b);
-            if d.is_negative() || !(d < wide::<B>(t.w)) {
+            if d.is_negative() || !(d < wide(t.w)) {
                 continue;
             }
             if let Some(u) = self.sup(x, 0) {
-                if u < Num::<B>::one().shl(d.to_i64() as usize) {
+                if u < Num::one().shl(d.to_i64() as usize) {
                     let sum = self.tm.arith(T_ADD, x, q, W_INT, true);
                     let e = self.tm.cmp(T_EQ, r, sum);
                     self.derive_late(pc, e, r);
@@ -29693,18 +29806,18 @@ extend<const B: usize> Prover<B> {
     // A constant upper bound of integer `t` at least 0 by its form, None for none: a constant, a mask, a
     // shift right by a constant, a sum or product of such terms, a cast of one, or its unsigned type's
     // greatest value.
-    fn sup(self: &Self, t: u32, depth: u32) Option<Num<B>> {
+    fn sup(self: &Self, t: u32, depth: u32) Option<Num> {
         let x = self.tm.at(t);
         if x.op == T_INT {
-            return pick(self.tm.num(&x).is_negative(), Option::<Num<B>>::None, Some(self.tm.num(&x)));
+            return pick(self.tm.num(&x).is_negative(), Option::<Num>::None, Some(self.tm.num(&x)));
         }
         if !self.tm.is_int(t) || x.sg && x.op != T_CAST || depth > 6 {
             return None;
         }
         let ty = if exact_w(x.w) || x.sg {
-            Option::<Num<B>>::None
+            Option::<Num>::None
         } else {
-            Some(Terms::<B>::range(x.w, false).1)
+            Some(Terms::range(x.w, false).1)
         };
         let own = if x.op == T_BAND {
             let a = self.sup(x.a, depth + 1);
@@ -29713,22 +29826,22 @@ extend<const B: usize> Prover<B> {
                 (Some(u), Some(v)) => Some(pick(u < v, u, v)),
                 (Some(u), None) => Some(u),
                 (None, Some(v)) => Some(v),
-                _ => Option::<Num<B>>::None,
+                _ => Option::<Num>::None,
             }
         } else if x.op == T_SHR && self.tm.at(x.b).op == T_INT && !self.tm.num_at(x.b).is_negative() && !x.sg {
             switch self.sup(x.a, depth + 1) {
                 Some(u) => Some(u.shr(self.tm.num_at(x.b).to_i64() as usize)),
-                None => Option::<Num<B>>::None,
+                None => Option::<Num>::None,
             }
         } else if x.op == T_ADD || x.op == T_MUL {
             switch (self.sup(x.a, depth + 1), self.sup(x.b, depth + 1)) {
                 (Some(u), Some(v)) => ck(pick(x.op == T_ADD, u.checked_add(&v), u.checked_mul(&v))),
-                _ => Option::<Num<B>>::None,
+                _ => Option::<Num>::None,
             }
         } else if x.op == T_CAST && !self.tm.at(x.a).sg {
             self.sup(x.a, depth + 1)
         } else {
-            Option::<Num<B>>::None
+            Option::<Num>::None
         };
         return switch (own, ty) {
             (Some(u), Some(v)) => Some(pick(u < v, u, v)),
@@ -29781,19 +29894,25 @@ extend<const B: usize> Prover<B> {
         let eq = self.tm.cmp(T_EQ, r, e);
         self.derive_late(pc, eq, r);
         // The products of the parts are values of the products the walk made of them.
-        let mut lin = Vector::<LinTerm<B>>::new();
-        let mut st = Vector::<LinTerm<B>>::new();
-        let mut k0 = Num::<B>::zero();
-        if !lin_form(&self.tm, e, Num::<B>::one(), &mut k0, &mut lin, &mut st) {
+        let lin = unsafe &mut *self.s_lin.get();
+        let st = unsafe &mut *self.s_lin_st.get();
+        lin.clear_copy();
+        let mut k0 = Num::zero();
+        if !lin_form(&self.tm, e, Num::one(), &mut k0, lin, st) {
             return;
         }
+        let mut ms = self.take_u32();
         for j in 0..lin.len() {
             let m = lin[j].atom;
             let mt = self.tm.at(m);
             if mt.op == T_MUL && self.tm.at(mt.a).op != T_INT && self.tm.at(mt.b).op != T_INT {
-                self.product_facts(pc, m);
+                ms.push(m);
             }
         }
+        for j in 0..ms.len() {
+            self.product_facts(pc, ms[j]);
+        }
+        self.put_u32(ms);
     }
 
     // Integer `x` (of a fixed width) as `w` bits of signedness `sg`, a wide integer's `as`: itself where the
@@ -29818,15 +29937,15 @@ extend<const B: usize> Prover<B> {
     fn wrap_facts(self: &mut Self, pc: &mut Vector<u32>, r: u32) u32 {
         let t = self.tm.at(r);
         // A wide integer's cast too, up to half the numbers' bits: its quotient times 2^w stays within them.
-        if t.op != T_CAST || !self.tm.is_int(t.a) || exact_w(t.w) || t.w as usize * 2 > B || t.w <= W_BOOL {
+        if t.op != T_CAST || !self.tm.is_int(t.a) || exact_w(t.w) || t.w as usize * 2 > NUM_BITS || t.w <= W_BOOL {
             return NONE;
         }
         let e = t.a;
         if self.tm.at(e).op == T_INT {
             return NONE;
         }
-        let p = Num::<B>::one().shl(t.w as usize);
-        let h = pick(t.sg, Num::<B>::one().shl(t.w as usize - 1), Num::<B>::zero());
+        let p = Num::one().shl(t.w as usize);
+        let h = pick(t.sg, Num::one().shl(t.w as usize - 1), Num::zero());
         let (elo, ehi) = switch self.lin_bounds(e) {
             Some(b) => b,
             None => {
@@ -29840,7 +29959,7 @@ extend<const B: usize> Prover<B> {
                 return NONE;
             },
         };
-        let k = pick(lo.is_negative(), (Num::<B>::zero() - lo + p - Num::<B>::one()).div_euclid(&p), Num::<B>::zero());
+        let k = pick(lo.is_negative(), (Num::zero() - lo + p - Num::one()).div_euclid(&p), Num::zero());
         let base = switch ck(k.checked_mul(&p)) {
             Some(x) => x,
             None => {
@@ -29880,7 +29999,7 @@ extend<const B: usize> Prover<B> {
 
     // Bounds of integer term `t` using `call_bounds` for unfolded calls and propagating through
     // casts, shifts, masks, and bit-length ops.
-    fn atom_bounds(self: &Self, t: u32, depth: u32) Option<(Num<B>, Num<B>)> {
+    fn atom_bounds(self: &Self, t: u32, depth: u32) Option<(Num, Num)> {
         if depth > 6 {
             return None;
         }
@@ -29912,10 +30031,7 @@ extend<const B: usize> Prover<B> {
         }
         if x.op == T_NEG {
             if let Some((al, ah)) = self.atom_bounds(x.a, depth + 1) {
-                if let (Some(l), Some(h)) = (
-                    ck(Num::<B>::zero().checked_sub(&ah)),
-                    ck(Num::<B>::zero().checked_sub(&al))
-                ) {
+                if let (Some(l), Some(h)) = (ck(Num::zero().checked_sub(&ah)), ck(Num::zero().checked_sub(&al))) {
                     return Some((l, h));
                 }
             }
@@ -29937,7 +30053,7 @@ extend<const B: usize> Prover<B> {
         if x.op == T_BAND && !x.sg && !exact_w(x.w) {
             let p = self.tm.at(x.a);
             let q = self.tm.at(x.b);
-            let mut hi = Num::<B>::zero();
+            let mut hi = Num::zero();
             let mut has = false;
             if p.op == T_INT && !self.tm.num(&p).is_negative() {
                 hi = self.tm.num(&p);
@@ -29948,20 +30064,20 @@ extend<const B: usize> Prover<B> {
                 has = true;
             }
             if has {
-                return Some((Num::<B>::zero(), hi));
+                return Some((Num::zero(), hi));
             }
         }
         if x.op == T_CAST && !exact_w(x.w) {
             let p = self.tm.at(x.a);
             if p.w > W_BOOL && !exact_w(p.w) {
                 if let Some((lo, hi)) = self.atom_bounds(x.a, depth + 1) {
-                    let (rlo, rhi) = Terms::<B>::range(x.w, x.sg);
+                    let (rlo, rhi) = Terms::range(x.w, x.sg);
                     if rlo <= lo && hi <= rhi {
                         return Some((lo, hi));
                     }
                 }
             }
-            return Some(Terms::<B>::range(x.w, x.sg));
+            return Some(Terms::range(x.w, x.sg));
         }
         if x.op == T_SHR && !x.sg && !exact_w(x.w) {
             let q = self.tm.at(x.b);
@@ -29970,7 +30086,7 @@ extend<const B: usize> Prover<B> {
                     if !lo.is_negative() {
                         let sh = self.tm.num(&q).to_i64();
                         if sh >= x.w as i64 {
-                            return Some((Num::<B>::zero(), Num::<B>::zero()));
+                            return Some((Num::zero(), Num::zero()));
                         }
                         return Some((lo.shr(sh as usize), hi.shr(sh as usize)));
                     }
@@ -29981,7 +30097,7 @@ extend<const B: usize> Prover<B> {
             let aw = self.tm.at(x.a).w;
             if aw > W_BOOL && !exact_w(aw) {
                 let mut hi = aw as i64;
-                if self.tm.num(&x) == Num::<B>::one() {
+                if self.tm.num(&x) == Num::one() {
                     if let Some((lo, ah)) = self.atom_bounds(x.a, depth + 1) {
                         if !lo.is_negative() {
                             let mut top: i64 = 0;
@@ -29996,7 +30112,7 @@ extend<const B: usize> Prover<B> {
                         }
                     }
                 }
-                return Some((Num::<B>::zero(), wide::<B>(hi)));
+                return Some((Num::zero(), wide(hi)));
             }
             return None;
         }
@@ -30005,11 +30121,12 @@ extend<const B: usize> Prover<B> {
 
     // The least and the greatest value of integer `t` from the bounds of the atoms of its linear form
     // (`Terms::bounds`): None where an atom has none or a value leaves B bits.
-    fn lin_bounds(self: &Self, t: u32) Option<(Num<B>, Num<B>)> {
-        let mut lin = Vector::<LinTerm<B>>::new();
-        let mut stack = Vector::<LinTerm<B>>::new();
-        let mut k = Num::<B>::zero();
-        if !lin_form(&self.tm, t, Num::<B>::one(), &mut k, &mut lin, &mut stack) {
+    fn lin_bounds(self: &Self, t: u32) Option<(Num, Num)> {
+        let lin = unsafe &mut *self.s_lin.get();
+        let stack = unsafe &mut *self.s_lin_st.get();
+        lin.clear_copy();
+        let mut k = Num::zero();
+        if !lin_form(&self.tm, t, Num::one(), &mut k, lin, stack) {
             return None;
         }
         let (mut lo, mut hi) = (k, k);
@@ -30048,27 +30165,27 @@ extend<const B: usize> Prover<B> {
     fn multiple_facts(self: &mut Self, pc: &mut Vector<u32>, r: u32) {
         let t = self.tm.at(r);
         let ct = self.tm.at(t.b);
-        if t.op != T_REM || ct.op != T_INT || !(Num::<B>::zero() < self.tm.num(&ct)) || !self.tm.is_int(t.a) {
+        if t.op != T_REM || ct.op != T_INT || !(Num::zero() < self.tm.num(&ct)) || !self.tm.is_int(t.a) {
             return;
         }
         let c = self.tm.num(&ct);
         let mut e = t.a;
-        let mut lin = Vector::<LinTerm<B>>::new();
-        let mut st = Vector::<LinTerm<B>>::new();
+        let mut lin = replace(unsafe &mut *self.s_lin.get(), Vector::<LinTerm>::new());
+        let mut st = replace(unsafe &mut *self.s_lin_st.get(), Vector::<LinTerm>::new());
         for _round in 0..MULTIPLE_ROUNDS {
-            lin.clear();
-            let mut k = Num::<B>::zero();
-            if !lin_form(&self.tm, e, Num::<B>::one(), &mut k, &mut lin, &mut st) {
-                return;
+            lin.clear_copy();
+            let mut k = Num::zero();
+            if !lin_form(&self.tm, e, Num::one(), &mut k, &mut lin, &mut st) {
+                break;
             }
             let n = switch merge_terms(&mut lin, 0, lin.len()) {
                 Some(v) => v,
                 None => {
-                    return;
+                    break;
                 },
             };
-            lin.truncate(n);
-            let mut all = !(k.rem_euclid(&c) != Num::<B>::zero());
+            lin.truncate_copy(n);
+            let mut all = !(k.rem_euclid(&c) != Num::zero());
             let mut changed = false;
             let mut next = self.tm.int(k, W_INT, true);
             for j in 0..lin.len() {
@@ -30082,22 +30199,24 @@ extend<const B: usize> Prover<B> {
                     self.split_view(pc, a)
                 };
                 changed = changed || v != a;
-                all = all && lin[j].c.rem_euclid(&c) == Num::<B>::zero();
+                all = all && lin[j].c.rem_euclid(&c) == Num::zero();
                 let cv = self.tm.int(lin[j].c, W_INT, true);
                 let term = self.tm.arith(T_MUL, cv, v, W_INT, true);
                 next = self.tm.arith(T_ADD, next, term, W_INT, true);
             }
             if all {
-                let z = self.tm.int(Num::<B>::zero(), t.w, t.sg);
+                let z = self.tm.int(Num::zero(), t.w, t.sg);
                 let f = self.tm.cmp(T_EQ, r, z);
                 self.derive_late(pc, f, r);
-                return;
+                break;
             }
             if !changed {
-                return;
+                break;
             }
             e = next;
         }
+        *self.s_lin.get_mut() = lin;
+        *self.s_lin_st.get_mut() = st;
     }
 
     // `x` (through widening casts of unsigned values) as the sum of its parts where it is split
@@ -30116,7 +30235,7 @@ extend<const B: usize> Prover<B> {
         if xt.op == T_CAST && self.tm.is_int(xt.a) && !exact_w(xt.w) && xt.w <= 64 && self.tm.at(xt.a).op != T_INT {
             let q = self.wrap_facts(pc, x);
             if q != NONE {
-                let pv = self.tm.int(Num::<B>::one().shl(xt.w as usize), W_INT, true);
+                let pv = self.tm.int(Num::one().shl(xt.w as usize), W_INT, true);
                 let qp = self.tm.arith(T_MUL, q, pv, W_INT, true);
                 return self.tm.arith(T_SUB, xt.a, qp, W_INT, true);
             }
@@ -30128,7 +30247,7 @@ extend<const B: usize> Prover<B> {
             },
         };
         let c = self.split_parts[i] as usize;
-        let pi = self.tm.int(Num::<B>::one().shl(c), W_INT, true);
+        let pi = self.tm.int(Num::one().shl(c), W_INT, true);
         let hp = self.tm.arith(T_MUL, self.split_parts[i + 1], pi, W_INT, true);
         return self.tm.arith(T_ADD, hp, self.split_parts[i + 2], W_INT, true);
     }
@@ -30147,7 +30266,7 @@ extend<const B: usize> Prover<B> {
             let (base, c) = self.tm.off_split(x, xt.w, xt.sg);
             if base != x && base != NONE {
                 let neg = c.is_negative();
-                let k = self.tm.int(pick(neg, Num::<B>::zero() - c, c), W_INT, true);
+                let k = self.tm.int(pick(neg, Num::zero() - c, c), W_INT, true);
                 return self.tm.arith(pick(neg, T_SUB, T_ADD), base, k, W_INT, true);
             }
         }
@@ -30158,8 +30277,8 @@ extend<const B: usize> Prover<B> {
         if exact_w(w) || exact_w(xt.w) {
             return pick(w == W_INT || w == W_NAT && (xt.w == W_NAT || !exact_w(xt.w) && !xt.sg), x, NONE);
         }
-        let (lo0, hi0) = Terms::<B>::range(xt.w, xt.sg);
-        let (lo1, hi1) = Terms::<B>::range(w, sg);
+        let (lo0, hi0) = Terms::range(xt.w, xt.sg);
+        let (lo1, hi1) = Terms::range(w, sg);
         return pick(lo1 <= lo0 && hi0 <= hi1, x, NONE);
     }
 
@@ -31111,27 +31230,27 @@ extend<const B: usize> Prover<B> {
     // ---- sequences (`std::spec::seq`) ---------------------------------------------------------------
 
     // The key of the prover's own function `op` (SQ_*): past every callee's `u64` key.
-    const fn sqk(op: u64) Num<B> {
-        return Num::<B>::one().shl(SEQ_TAG_SHIFT) + u64_val::<B>(op);
+    const fn sqk(op: u64) Num {
+        return Num::one().shl(SEQ_TAG_SHIFT) + u64_val(op);
     }
 
     // The SQ_* function term `t` applies, 0 for another term.
     const fn sq_of(self: &Self, t: u32) u64 {
         let x = self.tm.at(t);
-        if x.op != T_CALL || self.tm.num(&x) < Num::<B>::one().shl(SEQ_TAG_SHIFT) {
+        if x.op != T_CALL || self.tm.num(&x) < Num::one().shl(SEQ_TAG_SHIFT) {
             return 0;
         }
-        return (self.tm.num(&x) - Num::<B>::one().shl(SEQ_TAG_SHIFT)).to_i64() as u64;
+        return (self.tm.num(&x) - Num::one().shl(SEQ_TAG_SHIFT)).to_i64() as u64;
     }
 
     fn sq(self: &mut Self, op: u64, xs: &Vector<u32>, w: u16, sg: bool) u32 {
         self.has_seq_term = true;
-        return self.tm.call_k(Prover::<B>::sqk(op), xs, w, sg);
+        return self.tm.call_k(Prover::sqk(op), xs, w, sg);
     }
 
     fn sq_s(self: &mut Self, op: u64, xs: []u32, w: u16, sg: bool) u32 {
         self.has_seq_term = true;
-        return self.tm.call_ks(Prover::<B>::sqk(op), xs, w, sg);
+        return self.tm.call_ks(Prover::sqk(op), xs, w, sg);
     }
 
     fn sq1(self: &mut Self, op: u64, a: u32, w: u16, sg: bool) u32 {
@@ -31160,7 +31279,7 @@ extend<const B: usize> Prover<B> {
         }
         let b = self.sq_index(base);
         let neg = c.is_negative();
-        let k = self.tm.int(pick(neg, Num::<B>::zero() - c, c), W_INT, true);
+        let k = self.tm.int(pick(neg, Num::zero() - c, c), W_INT, true);
         return self.tm.arith(pick(neg, T_SUB, T_ADD), b, k, W_INT, true);
     }
 
@@ -31198,7 +31317,7 @@ extend<const B: usize> Prover<B> {
     fn seq_len(self: &mut Self, s: u32) u32 {
         let op = self.sq_of(s);
         if op == SQ_EMPTY {
-            return self.tm.int(Num::<B>::zero(), W_NAT, false);
+            return self.tm.int(Num::zero(), W_NAT, false);
         }
         if op == SQ_UPD {
             return self.seq_len(self.tm.args[self.tm.at(s).a as usize]);
@@ -31232,7 +31351,7 @@ extend<const B: usize> Prover<B> {
             let x = self.tm.at(s);
             let n0 = self.seq_len(self.tm.args[x.a as usize]);
             let n1 = if op == SQ_PUSH {
-                self.tm.int(Num::<B>::one(), W_NAT, false)
+                self.tm.int(Num::one(), W_NAT, false)
             } else {
                 self.seq_len(self.tm.args[(x.a + 1) as usize])
             };
@@ -31274,7 +31393,7 @@ extend<const B: usize> Prover<B> {
         self.tflag_set(r, TF_SELD);
         let op = self.sq_of(s);
         let sx = self.tm.at(s);
-        let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let z = self.tm.int(Num::zero(), W_INT, true);
         let c0 = self.tm.cmp(T_LE, z, i);
         let f = if op == SQ_PUSH {
             let s0 = self.tm.args[sx.a as usize];
@@ -31407,7 +31526,7 @@ extend<const B: usize> Prover<B> {
 
     // `0 <= lo <= hi <= len(s)`.
     fn sub_ok(self: &mut Self, s: u32, lo: u32, hi: u32) u32 {
-        let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let z = self.tm.int(Num::zero(), W_INT, true);
         let n = self.seq_len(s);
         let a = self.tm.cmp(T_LE, z, lo);
         let b = self.tm.cmp(T_LE, lo, hi);
@@ -31493,16 +31612,16 @@ extend<const B: usize> Prover<B> {
         self.tflag_set(c, TF_SELD);
         let n = self.seq_len(c);
         let f = if op == SQ_EMPTY {
-            let z = self.tm.int(Num::<B>::zero(), W_NAT, false);
+            let z = self.tm.int(Num::zero(), W_NAT, false);
             self.tm.cmp(T_EQ, n, z)
         } else if op == SQ_PUSH {
             let n0 = self.seq_len(xs[0]);
-            let one = self.tm.int(Num::<B>::one(), W_NAT, false);
+            let one = self.tm.int(Num::one(), W_NAT, false);
             let m = self.tm.arith(T_ADD, n0, one, W_NAT, false);
             self.tm.cmp(T_EQ, n, m)
         } else if op == SQ_SUB {
             // `hi - lo` between bounds `0 <= lo <= hi`, also past the sequence's end (`seq_len`).
-            let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+            let z = self.tm.int(Num::zero(), W_INT, true);
             let g0 = self.tm.cmp(T_LE, z, xs[1]);
             let g1 = self.tm.cmp(T_LE, xs[1], xs[2]);
             let g = self.tm.and(g0, g1);
@@ -31558,7 +31677,7 @@ extend<const B: usize> Prover<B> {
         let ny = self.seq_len(y);
         let ne = self.tm.cmp(T_NE, nx, ny);
         let k = self.tm.var(W_INT, true);
-        let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let z = self.tm.int(Num::zero(), W_INT, true);
         let a = self.tm.cmp(T_LE, z, k);
         let b = self.tm.cmp(T_LT, k, nx);
         let ax = self.seq_at(x, k, w, sg);
@@ -31665,7 +31784,7 @@ extend<const B: usize> Prover<B> {
         }
         self.tflag_set(r, TF_CAPD);
         let n = self.dict_len(km, kt, d);
-        let one = self.tm.int(Num::<B>::one(), W_INT, true);
+        let one = self.tm.int(Num::one(), W_INT, true);
         let ge = self.tm.cmp(T_LE, one, n);
         let f = self.imp(r, ge);
         self.anchor(r, f);
@@ -31701,7 +31820,7 @@ extend<const B: usize> Prover<B> {
         self.tflag_set(r, TF_SELD);
         let op = self.sq_of(d);
         let dx = self.tm.at(d);
-        let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let z = self.tm.int(Num::zero(), W_INT, true);
         let mut f = self.tm.cmp(T_LE, z, r);
         if op == SQ_DEMPTY {
             f = self.tm.cmp(T_EQ, r, z);
@@ -31710,7 +31829,7 @@ extend<const B: usize> Prover<B> {
             let k0 = self.tm.args[(dx.a + 1) as usize];
             let n0 = self.dict_len(km, kt, d0);
             let h0 = self.dict_has0(km, kt, d0, k0);
-            let one = self.tm.int(Num::<B>::one(), W_INT, true);
+            let one = self.tm.int(Num::one(), W_INT, true);
             let moved = if op == SQ_DINS {
                 self.tm.arith(T_ADD, n0, one, W_INT, true)
             } else {
@@ -31998,14 +32117,14 @@ extend<const B: usize> Prover<B> {
         if dn == NODE_NONE {
             return NONE;
         }
-        let vi = (self.tm.num(&vx) - Num::<B>::one()).to_i64();
+        let vi = (self.tm.num(&vx) - Num::one()).to_i64();
         let mut tag = vi;
         let mut neg = false;
         if self.ast_of(dm).enum_explicit(dn) && !lay::variant_tag(self.pkg(), dm, dn, vi, &mut tag, &mut neg) {
             return NONE;
         }
         let t = self.tm.make0(T_TAG, r, 0, 32, neg);
-        let kt = self.tm.int(wide::<B>(tag), 32, neg);
+        let kt = self.tm.int(wide(tag), 32, neg);
         return self.tm.cmp(T_EQ, t, kt);
     }
 
@@ -32017,12 +32136,12 @@ extend<const B: usize> Prover<B> {
             return NONE;
         }
         let vx = self.tm.at(v);
-        let vi = (self.tm.num(&vx) - Num::<B>::one()).to_i64();
-        let down = self.tm.make_k(T_DOWN, r, 0, W_OTHER, false, wide::<B>(vi));
+        let vi = (self.tm.num(&vx) - Num::one()).to_i64();
+        let down = self.tm.make_k(T_DOWN, r, 0, W_OTHER, false, wide(vi));
         for j in 0..vx.b {
             let mv = self.tm.args[(vx.a + j) as usize];
             let mt = self.tm.at(mv);
-            let key = self.tm.int(wide::<B>(j), 64, false);
+            let key = self.tm.int(wide(j), 64, false);
             let s = self.sel(down, key, mt.w, mt.sg);
             let e = self.tm.cmp(T_EQ, s, mv);
             f = self.tm.and(f, e);
@@ -32352,10 +32471,8 @@ extend<const B: usize> Prover<B> {
         let ly = *self.ast_of(lm).type_at(lt);
         if ly.kind == TypeKind::TYPE_CONST {
             let c = ly.cval();
-            let mut k = Num::<B>::zero();
-            k.set_limb(0, c.limb(0));
-            k.set_limb(1, c.limb(1));
-            return self.tm.int(Terms::<B>::wrap(k, 128, true), self.pw, false);
+            let k = Num::from_u128_limbs(c.limb(0), c.limb(1));
+            return self.tm.int(Terms::wrap(k, 128, true), self.pw, false);
         }
         if ly.kind == TypeKind::TYPE_GENERIC {
             let d = DefId { module: ly.module, node: ly.as_data.decl };
@@ -32415,13 +32532,13 @@ extend<const B: usize> Prover<B> {
         if ip < 0 || il < 0 {
             return;
         }
-        let ok = self.tm.int(wide::<B>(ip) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false);
+        let ok = self.tm.int(wide(ip) + Num::one().shl(OWN_KEY_SHIFT), 64, false);
         let blk = self.tm.sel(v, ok, W_OTHER, false);
-        let lk = self.tm.int(wide::<B>(il), 64, false);
+        let lk = self.tm.int(wide(il), 64, false);
         let n = self.tm.sel(v, lk, self.pw, false);
         let mut xs = Vector::<u32>::new();
         xs.push(blk);
-        xs.push(self.tm.int(Num::<B>::zero(), W_INT, true));
+        xs.push(self.tm.int(Num::zero(), W_INT, true));
         xs.push(n);
         let view = self.seq_make(SQ_SUB, &xs);
         self.vdef.insert(v, view);
@@ -32468,7 +32585,7 @@ extend<const B: usize> Prover<B> {
             let h1 = self.tm.cmp(T_LE, hi, n);
             let ex = self.tm.and(l1, h1);
             let h2 = self.tm.cmp(T_LT, hi, n);
-            let one = self.tm.int(Num::<B>::one(), W_INT, true);
+            let one = self.tm.int(Num::one(), W_INT, true);
             let hi1 = self.tm.arith(T_ADD, hi, one, W_INT, true);
             let l2 = self.tm.cmp(T_LE, lo, hi1);
             let incl = self.tm.and(h2, l2);
@@ -32506,9 +32623,9 @@ extend<const B: usize> Prover<B> {
         if r == NONE || self.tm.at(r).w != W_OTHER {
             return NONE, NONE, NONE;
         }
-        let k0 = self.tm.int(Num::<B>::zero(), 64, false);
-        let k1 = self.tm.int(Num::<B>::one(), 64, false);
-        let k2 = self.tm.int(wide::<B>(2), 64, false);
+        let k0 = self.tm.int(Num::zero(), 64, false);
+        let k1 = self.tm.int(Num::one(), 64, false);
+        let k2 = self.tm.int(wide(2), 64, false);
         let lo = self.sel(r, k0, self.pw, false);
         let hi = self.sel(r, k1, self.pw, false);
         let inc = self.sel(r, k2, W_BOOL, false);
@@ -32653,7 +32770,7 @@ extend<const B: usize> Prover<B> {
             let ni = self.sq_index(n);
             xs.push(sv);
             if k == SQ_TAKE {
-                xs.push(self.tm.int(Num::<B>::zero(), W_INT, true));
+                xs.push(self.tm.int(Num::zero(), W_INT, true));
                 xs.push(ni);
             } else {
                 xs.push(ni);
@@ -32684,7 +32801,7 @@ extend<const B: usize> Prover<B> {
             return self.vlen(v, w, sg);
         }
         if k == VK_SPTR {
-            return self.sel(v, self.tm.int(Num::<B>::zero(), 64, false), W_OTHER, false);
+            return self.sel(v, self.tm.int(Num::zero(), 64, false), W_OTHER, false);
         }
         if k == VK_SLEN || k == VK_SINDEX {
             let vx = self.tm.at(v);
@@ -32893,7 +33010,7 @@ extend<const B: usize> Prover<B> {
             let (lo, hi0, inc) = self.range_parts(r);
             if n != NONE && lo != NONE && (self.tm.is_false(inc) || self.tm.is_true(inc)) {
                 let hi = if self.tm.is_true(inc) {
-                    let one = self.tm.int(Num::<B>::one(), W_INT, true);
+                    let one = self.tm.int(Num::one(), W_INT, true);
                     self.tm.arith(T_ADD, hi0, one, W_INT, true)
                 } else {
                     hi0
@@ -33755,7 +33872,7 @@ extend<const B: usize> Prover<B> {
             return unsafe (*self.b).block(s.check).term.span;
         }
         let a = self.ast_of(cm);
-        return a.at_const(a.contracts.at(s.clause as usize).expr).span;
+        return a.span_of_node(a.contracts.at(s.clause as usize).expr);
     }
 
     // The source site `s` of body `b` covers, which its own locals lie in: the clause's condition; an
@@ -33770,7 +33887,7 @@ extend<const B: usize> Prover<B> {
         }
         let a = self.ast_of(b.module);
         let c = *a.contracts.at(s.clause as usize);
-        return tok::Span { start: c.at, end: a.at_const(c.owner).span.end.max(sp.end) };
+        return tok::Span { start: c.at, end: a.span_of_node(c.owner).end.max(sp.end) };
     }
 
     const fn clear_ov_take(self: &mut Self) {
@@ -33795,14 +33912,15 @@ extend<const B: usize> Prover<B> {
     // A new term table, and no fact over the old one's terms.
     fn clear_terms(self: &mut Self) {
         let nt_clear = self.tm.ts.len();
-        if self.term_flags.len() > 32768 {
-            self.term_flags = Vector::<u32>::new();
+        if self.term_flags.len() > 65536 {
+            vec_decommit_keep(&mut self.term_flags, 262144, 16 * 1024 * 1024);
         } else if nt_clear != 0 && self.term_flags.len() != 0 {
             let zn = nt_clear.min(self.term_flags.len());
             self.term_flags.as_mut_slice()[0..zn].fill(0);
         }
         self.has_inv_term = false;
         self.has_seq_term = false;
+        self.sv.forget();
         self.tm.clear();
         reset_map(&mut self.fr_of, 4096);
         reset_map(&mut self.fp_of, 4096);
@@ -33824,7 +33942,6 @@ extend<const B: usize> Prover<B> {
         self.fr_ok.clear_copy();
         // Checks of a walk that ended before its statement's `own_check` name terms of that body.
         self.own_chk.clear_copy();
-        self.sv.forget();
         self.proved.clear();
         reset_map(&mut self.fcond, 4096);
         self.fc_fail.clear();
@@ -33838,14 +33955,25 @@ extend<const B: usize> Prover<B> {
         self.def_of.clear_keeping(65536);
         self.six.shrink();
         self.ps.get_mut().shrink();
-        self.lf_eqs.clear_keeping(65536);
-        self.lf_eq_fact.clear_keeping(65536);
+        vec_decommit_keep(&mut self.s_sm, 262144, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.s_sv, 262144, 4 * 1024 * 1024);
+        vec_decommit_keep(self.s_lin.get_mut(), 65536, 4 * 1024 * 1024);
+        vec_decommit_keep(self.s_lin_st.get_mut(), 65536, 4 * 1024 * 1024);
+        reset_map(&mut self.s_mv, 4096);
+        self.lf_eqs.clear_keeping(4096);
+        self.lf_eq_fact.clear_keeping(4096);
         reset_map(&mut self.def_dom, 4096);
         reset_map(&mut self.call_bounds, 4096);
         self.call_dom = NONE;
         reset_map(&mut self.own_src, 4096);
         reset_map(&mut self.own_srck, 4096);
-        self.qclo.clear();
+        while self.qclo.len() != 0 {
+            let mut qc = self.qclo.pop().unwrap();
+            self.put_u32(replace(&mut qc.state, Vector::<u32>::new()));
+            self.put_u32(replace(&mut qc.mem, Vector::<u32>::new()));
+            self.put_u32(replace(&mut qc.trig, Vector::<u32>::new()));
+            self.put_u64(replace(&mut qc.subst, Vector::<u64>::new()));
+        }
         reset_map(&mut self.qof, 4096);
         reset_map(&mut self.qinst, 4096);
         reset_map(&mut self.qinst_e, 4096);
@@ -33998,11 +34126,7 @@ extend<const B: usize> Prover<B> {
         reset_map(&mut self.ptr_apart, 4096);
         reset_map(&mut self.held_by_ptr, 4096);
         reset_map(&mut self.claims_span, 4096);
-        if self.claims_pool.capacity() > 65536 {
-            self.claims_pool = Vector::<u32>::new();
-        } else {
-            self.claims_pool.clear_copy();
-        }
+        vec_decommit_keep(&mut self.claims_pool, 262144, 4 * 1024 * 1024);
         self.ov_src = 0;
         // Version 0: the body's entry.
         self.ov = self.ov_new(OV_BASE, NONE);
@@ -34015,16 +34139,18 @@ extend<const B: usize> Prover<B> {
         self.sc_proved.clear_keeping(8192);
         self.pp_known.clear_keeping(65536);
         self.pp_def_seen.clear_keeping(65536);
-        if self.pp_list.capacity() > 8192 {
-            self.pp_list = Vector::<u32>::new();
-        } else {
-            self.pp_list.clear_copy();
+        self.op_cbound.clear_keeping(4096);
+        self.op_cupper_ix.clear_keeping(4096);
+        vec_decommit_keep(&mut self.op_cupper_vals, 262144, 4 * 1024 * 1024);
+        self.op_ceq_ix.clear_keeping(4096);
+        vec_decommit_keep(&mut self.op_ceq_vals, 262144, 4 * 1024 * 1024);
+        self.op_peers_ix.clear_keeping(4096);
+        vec_decommit_keep(&mut self.op_peers_vals, 262144, 4 * 1024 * 1024);
+        if self.op_const_pool.len() > 8 {
+            self.op_const_pool.truncate(8);
         }
-        if self.fac_pool.capacity() > 32768 {
-            self.fac_pool = Vector::<u32>::new();
-        } else {
-            self.fac_pool.clear_copy();
-        }
+        vec_decommit_keep(&mut self.pp_list, 262144, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.fac_pool, 262144, 4 * 1024 * 1024);
         if self.fac_spans.capacity() > 8192 {
             self.fac_spans = Vector::<u64>::new();
         } else {
@@ -34394,11 +34520,16 @@ extend<const B: usize> Prover<B> {
         let (cs, ce) = a.contracts_of(d.node);
         for j in cs..ce {
             let k = a.contracts.at(j as usize);
-            if k.kind == CT_PANICS && !(a.at_const(k.expr).kind == NodeKind::NODE_LITERAL && self.text(
-                d.module,
-                a.at_const(k.expr).span,
-            ) == "false") {
-                return true;
+            if k.kind == CT_PANICS {
+                let sp = a.span_of_node(k.expr);
+                let is_false = if a.valid(k.expr) {
+                    a.at_const(k.expr).kind == NodeKind::NODE_LITERAL && self.text(d.module, sp) == "false"
+                } else {
+                    sp.end > sp.start && self.text(d.module, sp) == "false"
+                };
+                if !is_false {
+                    return true;
+                }
             }
         }
         return false;
@@ -34497,19 +34628,20 @@ extend<const B: usize> Prover<B> {
         if x.ty == TYPE_NONE || w == W_OTHER {
             return false;
         }
-        let mut es = Vector::<u64>::new();
+        let ps = unsafe &mut *self.ps.get();
+        let mut es = replace(&mut ps.s_u64_a, Vector::<u64>::new());
+        es.clear_copy();
         self.enum_invs(m, x.ty, &mut es);
-        if es.len() == 0 {
-            return false;
-        }
+        let mut ok = es.len() != 0;
         let mut q: usize = 0;
-        while q < es.len() {
+        while ok && q < es.len() {
             if es[q + 1] >= w as u64 {
-                return false;
+                ok = false;
             }
             q += 3;
         }
-        return true;
+        ps.s_u64_a = es;
+        return ok;
     }
 
     // Whether assignment `st` of kept body `cb` is a counted loop's own step or element check (`ir::RangeLoop`):
@@ -34638,10 +34770,10 @@ extend<const B: usize> Prover<B> {
         self.note_check(true, tag | ir::FF_NONNAN << 24 | idx, pc, nonnan);
         let finite = self.float_class(FC_FINITE, x, fw, fd);
         self.note_check(true, tag | ir::FF_FINITE << 24 | idx, pc, finite);
-        let zero = self.tm.int(Num::<B>::zero(), fw, false);
+        let zero = self.tm.int(Num::zero(), fw, false);
         let nonneg = self.tm.fcmp(T_FLE, zero, x, fd);
         self.note_check(true, tag | ir::FF_NONNEG << 24 | idx, pc, nonneg);
-        let (sb, _mg) = Terms::<B>::fsign_num(fw);
+        let (sb, _mg) = Terms::fsign_num(fw);
         let neg0 = self.tm.int(sb, fw, false);
         let no_neg0 = self.tm.cmp(T_NE, x, neg0);
         self.note_check(true, tag | ir::FF_NONEG0 << 24 | idx, pc, no_neg0);
@@ -34897,34 +35029,6 @@ extend<const B: usize> Prover<B> {
 
     // Both walks of kept body `k`: its own obligations, then for a conformance's method the
     // refinement of its interface's contracts.
-    // Prove kept body `k`; false, its reports and facts dropped, when a proof failed where a simplex ran
-    // out of the numbers' bits or after a constant of half their width (`oblige`): the wide numbers then
-    // prove it.
-    fn prove_fits(self: &mut Self, k: usize) bool {
-        let m = (unsafe (&*self.keep).kept.at(k).body.module) as usize;
-        let held = replace(self.errs.index_mut(m), diag::Errors::new());
-        let nf = self.facts.len();
-        // A walk the wide numbers redo leaves no `lint --proofs` record.
-        let (ns, nl, nh) = (self.spent, self.live, self.hints.len());
-        self.sv.clear_overflow();
-        self.tm.big_seen = false;
-        self.narrow_try = true;
-        self.narrow_out = false;
-        self.prove_kept(k);
-        self.narrow_try = false;
-        let fits = !self.narrow_out && (self.errs.at(m).errors.len() == 0 || !self.sv.overflowed() && !self.tm.big_seen);
-        let mut e = replace(self.errs.index_mut(m), held);
-        if fits {
-            self.errs.index_mut(m).append(&mut e);
-        } else {
-            self.facts.truncate_copy(nf);
-            self.spent = ns;
-            self.live = nl;
-            self.hints.truncate(nh);
-        }
-        return fits;
-    }
-
     fn prove_kept(self: &mut Self, k: usize) {
         let kb = unsafe (&*self.keep).kept.at(k);
         self.me = k as u32;
@@ -35464,7 +35568,7 @@ extend<const B: usize> Prover<B> {
     // why they cannot run: a generic function, a `decreases` clause, a parameter without a small set of
     // values, or too many inputs. Each integer parameter takes the values its type and the bounds
     // that the `requires` clauses imply allow.
-    fn exhaustive_job(self: &mut Self, k: usize) Option<PJob<B>> {
+    fn exhaustive_job(self: &mut Self, k: usize) Option<PJob> {
         let bp = (&unsafe (&*self.keep).kept.at(k).body) as *const ir::CoreBody;
         let b = unsafe &*bp;
         self.m = b.module;
@@ -35522,7 +35626,7 @@ extend<const B: usize> Prover<B> {
                 pc.push(c);
             }
         }
-        let mut dims = Vector::<PDim<B>>::with_capacity(b.args as usize);
+        let mut dims = Vector::<PDim>::with_capacity(b.args as usize);
         for l in b.returns..b.returns + b.args {
             switch self.pdim(b, l, &st, &pc) {
                 Some(d) => dims.push(d),
@@ -35570,13 +35674,13 @@ extend<const B: usize> Prover<B> {
             );
             return None;
         }
-        return Some(PJob::<B> { k: k, dims: dims, inputs: inputs, first: NO_INPUT });
+        return Some(PJob { k: k, dims: dims, inputs: inputs, first: NO_INPUT });
     }
 
     // Parameter `l` of body `b` as an input dimension (`PDim`), None when it has no small set of
     // values; an integer's range is narrowed to the bounds the conditions `pc` imply of its unknown in
     // `st`.
-    fn pdim(self: &mut Self, b: &ir::CoreBody, l: u32, st: &Vector<u32>, pc: &Vector<u32>) Option<PDim<B>> {
+    fn pdim(self: &mut Self, b: &ir::CoreBody, l: u32, st: &Vector<u32>, pc: &Vector<u32>) Option<PDim> {
         let a = self.ast_of(b.module);
         let mut ty = b.local(l).ty;
         if ty == TYPE_NONE {
@@ -35588,12 +35692,12 @@ extend<const B: usize> Prover<B> {
             by_ref = true;
             ty = y0.as_data.elem;
         }
-        let mut d = PDim::<B> {
+        let mut d = PDim {
             l: l,
             kind: PD_INT,
             by_ref: by_ref,
-            lo: Num::<B>::zero(),
-            count: Num::<B>::zero(),
+            lo: BigInt::zero(),
+            count: BigInt::zero(),
             tm: b.module,
             ty: ty,
             decl: NODE_NONE,
@@ -35609,6 +35713,7 @@ extend<const B: usize> Prover<B> {
             d.em = y.module;
             d.decl = decl;
             let mut e = iri::interp_new(self.p);
+            e.keep_view = ptr::cast_mut(self.keep);
             let ms = ea.ext(decl).aggregate.members;
             let mut cur: i64 = 0 - 1;
             for j in 0..ms.len {
@@ -35620,14 +35725,14 @@ extend<const B: usize> Prover<B> {
                 d.vars.push(vid);
             }
             d.n = d.tags.len() as u64;
-            d.count = u64_val::<B>(d.n);
+            d.count = u64_val_w::<NUM_BITS>(d.n);
             return Some(d);
         }
         let (w, sg) = self.ty_of(b.module, ty);
         if w == W_BOOL {
             d.kind = PD_BOOL;
             d.n = 2;
-            d.count = u64_val::<B>(2);
+            d.count = u64_val_w::<NUM_BITS>(2);
             return Some(d);
         }
         // A wide integer (`UInt<N>`, `Int<N>`) is a struct to the evaluator: no domain.
@@ -35639,7 +35744,7 @@ extend<const B: usize> Prover<B> {
         }
         d.w = w;
         d.sg = sg;
-        let (lo0, hi0) = Terms::<B>::range(w, sg);
+        let (lo0, hi0) = Terms::range(w, sg);
         let mut lo = lo0;
         let mut hi = hi0;
         let x = st[l as usize];
@@ -35658,7 +35763,7 @@ extend<const B: usize> Prover<B> {
                 if self.holds(pc, goal) {
                     hi = mid;
                 } else {
-                    a = mid + Num::<B>::one();
+                    a = mid + Num::one();
                 }
             }
             let mut z = hi;
@@ -35673,17 +35778,17 @@ extend<const B: usize> Prover<B> {
                 if self.holds(pc, goal) {
                     lo = mid;
                 } else {
-                    z = mid - Num::<B>::one();
+                    z = mid - Num::one();
                 }
             }
         }
-        d.lo = lo;
-        d.count = if hi < lo {
-            Num::<B>::zero()
+        d.lo = lo.to_big();
+        d.count = if hi.lt(lo) {
+            BigInt::zero()
         } else {
-            hi - lo + Num::<B>::one()
+            (hi - lo + Num::one()).to_big()
         };
-        d.n = if wide::<B>(iri::I64_MAX) < d.count {
+        d.n = if wide_w::<NUM_BITS>(iri::I64_MAX) < d.count {
             NO_INPUT
         } else {
             d.count.to_i64() as u64
@@ -35692,7 +35797,7 @@ extend<const B: usize> Prover<B> {
     }
 
     // Report the first failed run of `job`, from part `r`, which holds the least failed input.
-    fn report_part(self: &mut Self, job: &PJob<B>, r: &PRes) {
+    fn report_part(self: &mut Self, job: &PJob, r: &PRes) {
         let b = unsafe &(&*self.keep).kept.at(job.k).body;
         self.m = b.module;
         let key = OB_EVAL << 56 | job.k as u64 << 8 | 4;
@@ -36722,7 +36827,7 @@ extend<const B: usize> Prover<B> {
     // Enter block `to` from block `from` on `path`: a contract chain is evaluated in place, a loop
     // header cuts the loop at its invariants.
     fn enter(self: &mut Self, b: &ir::CoreBody, mut path: Path, from: u32, to: u32) {
-        let qi = Prover::<B>::quant_at(b, to);
+        let qi = Prover::quant_at(b, to);
         if qi != NONE {
             let qs = b.quants[qi as usize];
             let q = self.quantifier(b, b.module, qi, &mut path.state, &path.pc, false);
@@ -36883,7 +36988,7 @@ extend<const B: usize> Prover<B> {
             return self.tm.boolean(false);
         }
         let vx = self.tm.at(v);
-        let z = self.tm.int(Num::<B>::zero(), vx.w, vx.sg);
+        let z = self.tm.int(Num::zero(), vx.w, vx.sg);
         let c1 = self.tm.cmp(T_LE, z, v);
         let c2 = self.tm.cmp(T_LT, v, m);
         return self.tm.and(c1, c2);
@@ -37787,7 +37892,7 @@ extend<const B: usize> Prover<B> {
     }
 
     // Add conjuncts of `t` into `known` and `list`, normalizing `x == true/false`.
-    fn prop_add(self: &mut Self, known: &mut DenseSet, list: &mut Vector<u32>, t: u32, depth: u32) {
+    fn prop_add(self: &mut Self, known: &mut HashU32Set, list: &mut Vector<u32>, t: u32, depth: u32) {
         if depth > 8 || list.len() >= 512 || self.tm.is_true(t) {
             return;
         }
@@ -37809,7 +37914,7 @@ extend<const B: usize> Prover<B> {
     }
 
     // Whether `t` is falsified by `known` (pure propositional check, bounded depth).
-    fn prop_false(self: &mut Self, known: &DenseSet, t: u32, depth: u32) bool {
+    fn prop_false(self: &mut Self, known: &HashU32Set, t: u32, depth: u32) bool {
         if depth > 6 {
             return false;
         }
@@ -37836,9 +37941,9 @@ extend<const B: usize> Prover<B> {
 
     // Keep only edges of `edges` not refuted by `pc` and non-invariant call definitions via unit propagation.
     fn prop_prune(self: &mut Self, pc: &Vector<u32>, edges: &Vector<u64>, live: &mut Vector<u64>) {
-        let mut known = replace(&mut self.pp_known, DenseSet::new());
+        let mut known = replace(&mut self.pp_known, HashU32Set::new());
         let mut list = replace(&mut self.pp_list, Vector::<u32>::new());
-        let mut def_seen = replace(&mut self.pp_def_seen, DenseSet::new());
+        let mut def_seen = replace(&mut self.pp_def_seen, HashU32Set::new());
         known.clear();
         list.clear_copy();
         def_seen.clear();
@@ -37994,7 +38099,7 @@ extend<const B: usize> Prover<B> {
                 let ey = *self.ast_of(rm).type_at(et);
                 // A `*void` names its first byte.
                 let void = ey.kind == TypeKind::TYPE_BUILTIN && !ey.has_pat() && unsafe ey.as_data.builtin == BuiltinType::BT_VOID;
-                let sz = pick(void, self.tm.int(Num::<B>::one(), self.pw, false), self.size_term(rm, et));
+                let sz = pick(void, self.tm.int(Num::one(), self.pw, false), self.size_term(rm, et));
                 let g = self.own_cover_sz(pv, sz);
                 self.oblige(
                     &path.pc,
@@ -38181,10 +38286,6 @@ extend<const B: usize> Prover<B> {
         }
         let esc0 = self.esc.len();
         let aesc0 = self.aesc.len();
-        // The `&mut` parameters' targets the call borrows (`param_reborrow`).
-        let mut prb = Vector::<u32>::new();
-        // Those it borrows as shared references, with their values before the call (`keep_ghosts`).
-        let mut shg = Vector::<u32>::new();
         // An allocator's call: its size, and the block it moves (`own_after`).
         let ak = self.alloc_call(t.callee);
         let mut asize = NONE;
@@ -38282,6 +38383,10 @@ extend<const B: usize> Prover<B> {
             self.write_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), tv, false);
             return;
         }
+        // The `&mut` parameters' targets the call borrows (`param_reborrow`).
+        let mut prb = self.take_u32();
+        // Those it borrows as shared references, with their values before the call (`keep_ghosts`).
+        let mut shg = self.take_u32();
         // Ghost code never runs: a panic in it is a check that fails. A body with contracts reaches none.
         if self.in_ghost && self.panics(d) {
             let f = self.tm.boolean(false);
@@ -38712,6 +38817,8 @@ extend<const B: usize> Prover<B> {
             self.forget_all(b, &mut path.state, &prb);
             self.ghosts_back(b, &mut path.state, &shg);
         }
+        self.put_u32(prb);
+        self.put_u32(shg);
         if self.ov_col == NONE && !ghost_callee {
             self.ov_apart(&path.pc, t.span);
             let tk = self.ov_take.clone();
@@ -39131,7 +39238,7 @@ extend<const B: usize> Prover<B> {
                 return;
             }
             for k in 0..n {
-                keys.push(self.tm.int(wide::<B>(k), 64, false));
+                keys.push(self.tm.int(wide(k), 64, false));
                 self.union_leaves(rm, y.as_data.arr.elem, off + k * el.size as i64, keys, pool, out, depth + 1);
                 let _ = keys.pop();
             }
@@ -39153,7 +39260,7 @@ extend<const B: usize> Prover<B> {
             if fo < 0 {
                 continue;
             }
-            keys.push(self.tm.int(wide::<B>(j), 64, false));
+            keys.push(self.tm.int(wide(j), 64, false));
             let mt = mtys[j as usize];
             self.union_leaves(
                 (mt >> 32) as ModuleId,
@@ -39197,7 +39304,7 @@ extend<const B: usize> Prover<B> {
         let mut starts = Vector::<u32>::new();
         for j in 0..nm {
             starts.push(leaves.len() as u32);
-            keys.push(self.tm.int(wide::<B>(j), 64, false));
+            keys.push(self.tm.int(wide(j), 64, false));
             let mt = mtys[j as usize];
             self.union_leaves(
                 (mt >> 32) as ModuleId,
@@ -39249,7 +39356,7 @@ extend<const B: usize> Prover<B> {
                         let shifted = if at == x.off {
                             xt
                         } else {
-                            let sh = self.tm.int(wide::<B>(8 * (at - x.off)), x.w, false);
+                            let sh = self.tm.int(wide(8 * (at - x.off)), x.w, false);
                             self.tm.arith(T_SHR, xt, sh, x.w, false)
                         };
                         let byte = if x.w == 8 {
@@ -39265,7 +39372,7 @@ extend<const B: usize> Prover<B> {
                         let piece = if b == 0 {
                             wide_b
                         } else {
-                            let k = self.tm.int(wide::<B>(8 * b), l.w, false);
+                            let k = self.tm.int(wide(8 * b), l.w, false);
                             self.tm.arith(T_SHL, wide_b, k, l.w, false)
                         };
                         acc = if acc == NONE {
@@ -39315,7 +39422,7 @@ extend<const B: usize> Prover<B> {
             }
             let pt = *self.ast_of(cm).type_at(cb.operand(o).ty);
             let et = pick(pt.kind == TypeKind::TYPE_POINTER, pt.as_data.elem, TYPE_NONE);
-            let k = self.tm.int(wide::<B>(j) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false);
+            let k = self.tm.int(wide(j) + Num::one().shl(OWN_KEY_SHIFT), 64, false);
             // A pointer read from an `@owned` field of a local struct that keeps it: that field's block.
             let sb = self.own_src_block(cb, cm, state, xs[j as usize]);
             let no = if sb != NONE {
@@ -39326,7 +39433,7 @@ extend<const B: usize> Prover<B> {
             // The block's first element is the memory the pointer reaches now: a write through it before
             // the field held it (`p[0] = value`).
             if sb == NONE && et != TYPE_NONE && xs[j as usize] != self.null_ptr() {
-                let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+                let z = self.tm.int(Num::zero(), W_INT, true);
                 let (w, sg) = self.ty_of(cm, et);
                 let e0 = self.seq_at(no, z, w, sg);
                 let addr = self.elem_addr(xs[j as usize], z);
@@ -39363,7 +39470,7 @@ extend<const B: usize> Prover<B> {
                 if self.ast_of(dm).attr_of(f, AttrKind::ATTR_OWNED) == null {
                     continue;
                 }
-                let fk = self.tm.int(wide::<B>(j), 64, false);
+                let fk = self.tm.int(wide(j), 64, false);
                 if self.tm.sel(v, fk, W_OTHER, false) == pv {
                     let ft = self.ast_of(dm).type_of(f);
                     let fy = *self.ast_of(dm).type_at(ft);
@@ -39385,7 +39492,7 @@ extend<const B: usize> Prover<B> {
                             *et = e;
                         }
                     }
-                    let ok = self.tm.int(wide::<B>(j) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false);
+                    let ok = self.tm.int(wide(j) + Num::one().shl(OWN_KEY_SHIFT), 64, false);
                     return self.sel(v, ok, W_OTHER, false);
                 }
             }
@@ -39466,7 +39573,7 @@ extend<const B: usize> Prover<B> {
             }
             let f = unsafe self.ast_of(dm).list(ms)[j as usize];
             let (fm, ft) = ((mts[j as usize] >> 32) as ModuleId, (mts[j as usize] & 0xFFFFFFFFu64) as TypeId);
-            let key = self.tm.int(wide::<B>(j), 64, false);
+            let key = self.tm.int(wide(j), 64, false);
             let (w, sg) = self.ty_of(fm, ft);
             let mv = self.tm.sel(v, key, w, sg);
             if self.ast_of(dm).attr_of(f, AttrKind::ATTR_OWNED) != null {
@@ -39475,7 +39582,7 @@ extend<const B: usize> Prover<B> {
                 if mv == pv && fy.kind == TypeKind::TYPE_POINTER {
                     let (em, et) = self.arg_of(m, ty, rm, fy.as_data.elem);
                     if es == NONE || self.size_term(em, et) == es {
-                        keys.push(self.tm.int(wide::<B>(j) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false));
+                        keys.push(self.tm.int(wide(j) + Num::one().shl(OWN_KEY_SHIFT), 64, false));
                         tys.push(ft);
                         kms.push(fm);
                         hit = true;
@@ -39511,7 +39618,7 @@ extend<const B: usize> Prover<B> {
         let x = self.tm.at(p);
         let mut r = NONE;
         let mut val = NONE;
-        let mut idx = self.tm.int(Num::<B>::zero(), 64, false);
+        let mut idx = self.tm.int(Num::zero(), 64, false);
         let mut blk = false;
         if x.op == T_PREF {
             let e = x.a as usize;
@@ -39592,7 +39699,7 @@ extend<const B: usize> Prover<B> {
     // Pointer `pv` without its offsets (`ptr_offset`) in elements of `es` bytes (NONE: any), which go on
     // `offs`.
     fn ptr_base(self: &Self, pv: u32, es: u32, offs: &mut Vector<u32>) u32 {
-        let add = u64_val::<B>(skey_mix(16, T_ADD));
+        let add = u64_val(skey_mix(16, T_ADD));
         let mut p = pv;
         for _d in 0..PTR_DEPTH {
             let x = self.tm.at(p);
@@ -39641,7 +39748,7 @@ extend<const B: usize> Prover<B> {
         if !self.tflag(k, TF_SELD) {
             self.tflag_set(k, TF_SELD);
             if wk != NONE {
-                let top = self.tm.int(Num::<B>::one().shl(x.w as usize), W_INT, true);
+                let top = self.tm.int(Num::one().shl(x.w as usize), W_INT, true);
                 let big = self.tm.cmp(T_LE, top, s);
                 let e = self.tm.cmp(T_EQ, wk, s);
                 let f = self.tm.or(big, e);
@@ -39671,7 +39778,7 @@ extend<const B: usize> Prover<B> {
         ptr: u32,
         len: u32,
     ) {
-        let es = self.tm.int(Num::<B>::one(), self.pw, false);
+        let es = self.tm.int(Num::one(), self.pw, false);
         let e = switch self.ptr_slice.get(&ptr) {
             Some(ep0) => *ep0,
             None => 0u64,
@@ -39720,7 +39827,7 @@ extend<const B: usize> Prover<B> {
                     let ln = if y.arr_sym() {
                         self.arr_len_term(am, at)
                     } else {
-                        self.tm.int(wide::<B>(self.array_len(am, at)), W_NAT, false)
+                        self.tm.int(wide(self.array_len(am, at)), W_NAT, false)
                     };
                     let mut xs = Vector::<u32>::new();
                     xs.push(av);
@@ -39791,7 +39898,7 @@ extend<const B: usize> Prover<B> {
                 state[l]
             };
             if v == x.a {
-                let z = self.tm.int(Num::<B>::zero(), 64, false);
+                let z = self.tm.int(Num::zero(), 64, false);
                 return x.a, ty, self.add_offs(z, &offs);
             }
         }
@@ -39824,7 +39931,7 @@ extend<const B: usize> Prover<B> {
         if j == 0 {
             return at;
         }
-        let jt = self.tm.int(wide::<B>(j), 64, false);
+        let jt = self.tm.int(wide(j), 64, false);
         return self.tm.arith(T_ADD, at, jt, 64, false);
     }
 
@@ -39848,7 +39955,7 @@ extend<const B: usize> Prover<B> {
         if w != 8 && w != 16 && w != 32 && w != 64 {
             return NONE;
         }
-        let one = self.tm.int(Num::<B>::one(), self.pw, false);
+        let one = self.tm.int(Num::one(), self.pw, false);
         let pv = self.operand(cb, cm, state, cb.oper_arg(t.args_start as usize), all);
         let (ss, si) = self.src_bytes(cb, state, pv, one);
         let wi = if ss == NONE {
@@ -39860,7 +39967,7 @@ extend<const B: usize> Prover<B> {
             return NONE;
         }
         let n = w as u32 / 8;
-        let nt = self.tm.int(wide::<B>(n), W_INT, true);
+        let nt = self.tm.int(wide(n), W_INT, true);
         let hi = self.tm.arith(T_ADD, wi, nt, W_INT, true);
         let inside = self.tm.cmp(T_LE, hi, self.seq_len(ss));
         if self.def_walk {
@@ -39875,7 +39982,7 @@ extend<const B: usize> Prover<B> {
             let part = if k == 0 {
                 c
             } else {
-                self.tm.arith(T_SHL, c, self.tm.int(wide::<B>(8 * k), w, false), w, false)
+                self.tm.arith(T_SHL, c, self.tm.int(wide(8 * k), w, false), w, false)
             };
             v = if v == NONE {
                 part
@@ -39903,7 +40010,7 @@ extend<const B: usize> Prover<B> {
         if w != 8 && w != 16 && w != 32 && w != 64 {
             return false;
         }
-        let one = self.tm.int(Num::<B>::one(), self.pw, false);
+        let one = self.tm.int(Num::one(), self.pw, false);
         let pv = self.operand(b, cm, &mut path.state, b.oper_arg(t.args_start as usize), false);
         let (sx, sty, si) = self.ptr_member(b, &path.state, pv, one);
         if sx == NONE || self.mut_view_ty(cm, sty) != 1 {
@@ -39916,7 +40023,7 @@ extend<const B: usize> Prover<B> {
         let n = w as u32 / 8;
         let ep0 = path.state[path.state.len() - 1];
         let view0 = self.view_s(sx, ep0);
-        let nt = self.tm.int(wide::<B>(n), W_INT, true);
+        let nt = self.tm.int(wide(n), W_INT, true);
         let hi = self.tm.arith(T_ADD, wi, nt, W_INT, true);
         let inside = self.tm.cmp(T_LE, hi, self.seq_len(view0));
         if !self.holds_within(&path.pc, inside, FACT_STEPS) {
@@ -39929,7 +40036,7 @@ extend<const B: usize> Prover<B> {
             let sh = if k == 0 {
                 x
             } else {
-                self.tm.arith(T_SHR, x, self.tm.int(wide::<B>(8 * k), w, false), w, false)
+                self.tm.arith(T_SHR, x, self.tm.int(wide(8 * k), w, false), w, false)
             };
             let mut xs = Vector::<u32>::new();
             xs.push(nview);
@@ -39976,7 +40083,7 @@ extend<const B: usize> Prover<B> {
     // of type `et` (module `m`, of one byte): its pointer and block (`own_after` the first time); NONE,
     // NONE for another pointer.
     fn pend_target(self: &mut Self, m: ModuleId, et: TypeId, pv: u32, offs: &mut Vector<u32>) (u32, u32) {
-        let one = self.tm.int(Num::<B>::one(), self.pw, false);
+        let one = self.tm.int(Num::one(), self.pw, false);
         let p = self.ptr_base(pv, one, offs);
         if !self.alloc_of.contains_key(&p) || et == TYPE_NONE || self.size_term(m, et) != one {
             return NONE, NONE;
@@ -39996,7 +40103,7 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         let cm = b.module;
-        let one = self.tm.int(Num::<B>::one(), self.pw, false);
+        let one = self.tm.int(Num::one(), self.pw, false);
         let pa = self.operand(b, cm, &mut path.state, b.oper_arg(t.args_start as usize), false);
         let pb = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
         let n0 = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 2) as usize), false);
@@ -40072,10 +40179,10 @@ extend<const B: usize> Prover<B> {
         let dp = b.dest_arg(t.dests_start as usize);
         let (w, sg) = self.ty_of(cm, b.place(dp).ty);
         let r = self.tm.var(w, sg);
-        let z = self.tm.int(Num::<B>::zero(), w, sg);
+        let z = self.tm.int(Num::zero(), w, sg);
         let rz = self.tm.cmp(T_EQ, r, z);
         // A comparison of whole sequences compares them, not their subranges.
-        let za = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let za = self.tm.int(Num::zero(), W_INT, true);
         let fa = self.tm.cmp(T_EQ, wa, za);
         let fla = self.tm.cmp(T_EQ, ha, la);
         let fb = self.tm.cmp(T_EQ, wb, za);
@@ -40134,10 +40241,10 @@ extend<const B: usize> Prover<B> {
     // element offsets): (the array's member address, the index, the array's type, its module), NONE when
     // `p` is no such pointer.
     fn member_elem(self: &mut Self, p: u32) (u32, u32, TypeId, ModuleId) {
-        let ek = u64_val::<B>(skey_mix(7, 0));
-        let ak = u64_val::<B>(skey_mix(16, T_ADD));
+        let ek = u64_val(skey_mix(7, 0));
+        let ak = u64_val(skey_mix(16, T_ADD));
         let mut a = p;
-        let mut extra = self.tm.int(Num::<B>::zero(), 64, false);
+        let mut extra = self.tm.int(Num::zero(), 64, false);
         let mut es = NONE;
         for _d in 0..PTR_DEPTH {
             if let Some(e) = self.ma_res.get(&a) {
@@ -40198,7 +40305,7 @@ extend<const B: usize> Prover<B> {
             return t;
         }
         if t == es {
-            return self.tm.int(Num::<B>::one(), x.w, x.sg);
+            return self.tm.int(Num::one(), x.w, x.sg);
         }
         if x.op == T_INT && ex.op == T_INT && ex.k_ix != 0 && (self.tm.num(&x) % self.tm.num(&ex)).is_zero() {
             return self.tm.int(self.tm.num(&x) / self.tm.num(&ex), x.w, x.sg);
@@ -40285,9 +40392,9 @@ extend<const B: usize> Prover<B> {
         }
         let dhi = self.tm.arith(T_ADD, wdi, wn, W_INT, true);
         let shi = self.tm.arith(T_ADD, wsi, wn, W_INT, true);
-        let dl = self.tm.int(wide::<B>(dn), W_INT, true);
-        let sl = self.tm.int(wide::<B>(sn), W_INT, true);
-        let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let dl = self.tm.int(wide(dn), W_INT, true);
+        let sl = self.tm.int(wide(sn), W_INT, true);
+        let z = self.tm.int(Num::zero(), W_INT, true);
         let g = self.tm.and(
             self.tm.and(self.tm.cmp(T_LE, z, wdi), self.tm.cmp(T_LE, dhi, dl)),
             self.tm.and(self.tm.cmp(T_LE, z, wsi), self.tm.cmp(T_LE, shi, sl)),
@@ -40308,7 +40415,7 @@ extend<const B: usize> Prover<B> {
         self.subst = dsub;
         let mut xs = Vector::<u32>::new();
         xs.push(sv);
-        xs.push(self.tm.int(wide::<B>(sn), W_NAT, false));
+        xs.push(self.tm.int(wide(sn), W_NAT, false));
         let sview = self.seq_make(SQ_VIEWA, &xs);
         let part = self.sub_seq(sview, wsi, shi);
         let mut ys = Vector::<u32>::new();
@@ -40371,7 +40478,7 @@ extend<const B: usize> Prover<B> {
         let dn = self.seq_len(ds);
         let src = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
         let (ss, si) = self.src_bytes(b, &path.state, src, es);
-        let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let z = self.tm.int(Num::zero(), W_INT, true);
         let hi = self.tm.arith(T_ADD, wdi, wn, W_INT, true);
         let mut g = self.tm.and(self.tm.cmp(T_LE, z, wdi), self.tm.cmp(T_LE, hi, dn));
         let mut part = NONE;
@@ -40435,7 +40542,7 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         let cm = b.module;
-        let one = self.tm.int(Num::<B>::one(), self.pw, false);
+        let one = self.tm.int(Num::one(), self.pw, false);
         let dst = self.operand(b, cm, &mut path.state, b.oper_arg(t.args_start as usize), false);
         let n0 = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 2) as usize), false);
         let mut es = one;
@@ -40498,7 +40605,7 @@ extend<const B: usize> Prover<B> {
                 return self.mem_copy_member(b, path, t, dst) || self.mem_copy_slice(b, path, t, dst);
             }
             pp = p;
-            let z = self.tm.int(Num::<B>::zero(), 64, false);
+            let z = self.tm.int(Num::zero(), 64, false);
             (NONE, self.add_offs(z, &offs), true, pb)
         };
         let src = if t.intr == ir::CI_MEMSET {
@@ -40554,7 +40661,7 @@ extend<const B: usize> Prover<B> {
             self.anchor(part, f);
         }
         let nv = if blk {
-            let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+            let z = self.tm.int(Num::zero(), W_INT, true);
             let head = self.sub_seq(ds, z, wi);
             let tail = self.sub_seq(ds, hi, dn);
             let hp = self.cat_seq(head, part);
@@ -40595,7 +40702,7 @@ extend<const B: usize> Prover<B> {
         } else {
             NONE
         };
-        xs.push(pick(ln != NONE, ln, self.tm.int(wide::<B>(self.array_len(m1, t1)), W_NAT, false)));
+        xs.push(pick(ln != NONE, ln, self.tm.int(wide(self.array_len(m1, t1)), W_NAT, false)));
         return self.seq_make(SQ_VIEWA, &xs);
     }
 
@@ -40823,7 +40930,7 @@ extend<const B: usize> Prover<B> {
             let i = if ix.kind == ir::PJ_INDEX_OP {
                 self.operand(b, b.module, state, ix.data, false)
             } else {
-                self.tm.int(wide::<B>(ix.data), W_INT, true)
+                self.tm.int(wide(ix.data), W_INT, true)
             };
             let et = self.ast_of(b.module).type_at(pj.ty).as_data.elem;
             let fx = self.fresh(b.module, et);
@@ -41338,7 +41445,7 @@ extend<const B: usize> Prover<B> {
                 free = self.no_cell_in(dm, mt, 0, 0, NODE_NONE, false);
             }
             if !free {
-                let k = self.tm.int(wide::<B>(j), 64, false);
+                let k = self.tm.int(wide(j), 64, false);
                 let nv = if ft == TYPE_NONE {
                     self.tm.var(W_OTHER, false)
                 } else {
@@ -41800,7 +41907,7 @@ fn any_exhaustive_in(p: &loader::Package, m: usize) bool {
 }
 
 // The position of input `x`'s value of parameter `j` of `job` among the parameter's values.
-const fn input_index<const B: usize>(job: &PJob<B>, x: u64, j: usize) u64 {
+const fn input_index(job: &PJob, x: u64, j: usize) u64 {
     let mut q = x;
     let mut i = job.dims.len();
     for _k in 0..job.dims.len() {
@@ -41814,7 +41921,7 @@ const fn input_index<const B: usize>(job: &PJob<B>, x: u64, j: usize) u64 {
 }
 
 // The arguments of input `x` of `job`, as evaluator values.
-fn input_args<const B: usize>(job: &PJob<B>, x: u64, out: &mut Vector<iri::IVal>) {
+fn input_args(job: &PJob, x: u64, out: &mut Vector<iri::IVal>) {
     out.clear();
     for j in 0..job.dims.len() {
         let d = &job.dims[j];
@@ -41824,7 +41931,7 @@ fn input_args<const B: usize>(job: &PJob<B>, x: u64, out: &mut Vector<iri::IVal>
         } else if d.kind == PD_ENUM {
             iri::IVal { kind: iri::IV_INT, tm: d.tm, ty: d.ty, i: d.tags[i as usize], f: 0.0 }
         } else {
-            let bits = bits_of(d.lo + u64_val::<B>(i), d.w);
+            let bits = bits_of_w::<NUM_BITS>(d.lo + u64_val_w::<NUM_BITS>(i), d.w);
             let sh = 64 - d.w as u64;
             let iv = if d.sg {
                 (bits << sh) as i64 >> sh as i64
@@ -41838,7 +41945,7 @@ fn input_args<const B: usize>(job: &PJob<B>, x: u64, out: &mut Vector<iri::IVal>
 }
 
 // Input `x` of `job` by the parameters of body `b`: `for example: x = 3, c = Color::Red`.
-fn describe_input<const B: usize>(p: &loader::Package, b: &ir::CoreBody, job: &PJob<B>, x: u64, out: &mut String) {
+fn describe_input(p: &loader::Package, b: &ir::CoreBody, job: &PJob, x: u64, out: &mut String) {
     let src = p.modules.at(b.module as usize).source.as_str();
     out.push_str("for example: ");
     for j in 0..job.dims.len() {
@@ -41861,7 +41968,7 @@ fn describe_input<const B: usize>(p: &loader::Package, b: &ir::CoreBody, job: &P
             let vn = ea.at_const(ea.at_const(d.vars[i as usize]).as_data.variant.name).span;
             out.push_str(es.slice(vn.start as usize, vn.end as usize));
         } else {
-            out.push_str((d.lo + u64_val::<B>(i)).to_string().as_str());
+            out.push_str((d.lo + u64_val_w::<NUM_BITS>(i)).to_string().as_str());
         }
     }
 }
@@ -41886,13 +41993,20 @@ fn fn_name(p: &loader::Package, d: DefId) str {
 
 // Run inputs [`r.from`, `r.to`) of `job` in order, to the first that fails (`PRes`), or to one after a
 // failed input another part found: an input whose own `requires` fails is skipped.
-fn run_inputs<const B: usize>(p: &loader::Package, keep: &irl::Keep, job: &PJob<B>, r: &mut PRes) {
+fn run_inputs(
+    p: &loader::Package,
+    keep: &irl::Keep,
+    job: &PJob,
+    r: &mut PRes,
+    e: &mut iri::Interp,
+    args: &mut Vector<iri::IVal>,
+) {
     let b = &keep.kept.at(job.k).body;
     // The parts of the job share `first` through atomic operations only.
     let first = ptr::cast_mut(&job.first);
-    let mut e = engine(p);
+    e.keep_view = ptr::cast_mut(keep);
     e.reads = &mut r.reads;
-    let mut args = Vector::<iri::IVal>::with_capacity(job.dims.len());
+    args.clear();
     let mut refs: u64 = 0;
     for j in 0..job.dims.len() {
         if job.dims[j].by_ref && j < 64 {
@@ -41903,8 +42017,8 @@ fn run_inputs<const B: usize>(p: &loader::Package, keep: &irl::Keep, job: &PJob<
         if unsafe atomic::load_u64(first, 0) < x {
             return;
         }
-        input_args(job, x, &mut args);
-        let k = e.prove_run(b, &args, refs, share(job) as u32);
+        input_args(job, x, args);
+        let k = e.prove_run(b, args, refs, share(job) as u32);
         if k == iri::PR_OK || k == iri::PR_ASSERT && e.pa_depth == 1 && e.pa_kind == CT_REQUIRES {
             continue;
         }
@@ -41914,7 +42028,7 @@ fn run_inputs<const B: usize>(p: &loader::Package, keep: &irl::Keep, job: &PJob<
             describe_input(p, b, job, x, &mut r.note);
         }
         if !r.cut {
-            fail_report(p, b, &mut e, k, r);
+            fail_report(p, b, e, k, r);
         } else {
             let a = unsafe &*p.module_ast_const(b.module);
             r.sp = a.at_const(a.ext_name(b.owner.node)).span;
@@ -41937,7 +42051,7 @@ fn fail_report(p: &loader::Package, b: &ir::CoreBody, e: &mut iri::Interp, k: u8
         let owner = String::from_str(fn_name(p, e.pa_owner));
         let ca = unsafe &*p.module_ast_const(e.pa_owner.module);
         let clause = if e.pa_kind != iri::PA_PLAIN {
-            let sp = ca.at_const(ca.contracts.at(e.pa_clause as usize).expr).span;
+            let sp = ca.span_of_node(ca.contracts.at(e.pa_clause as usize).expr);
             String::from_str(
                 p.modules.at(e.pa_owner.module as usize).source.as_str().slice(sp.start as usize, sp.end as usize),
             )
@@ -41946,7 +42060,7 @@ fn fail_report(p: &loader::Package, b: &ir::CoreBody, e: &mut iri::Interp, k: u8
         };
         if e.pa_depth == 1 {
             r.sp = if e.pa_kind != iri::PA_PLAIN {
-                ca.at_const(ca.contracts.at(e.pa_clause as usize).expr).span
+                ca.span_of_node(ca.contracts.at(e.pa_clause as usize).expr)
             } else {
                 e.pa_span
             };
@@ -42015,13 +42129,13 @@ fn fail_report(p: &loader::Package, b: &ir::CoreBody, e: &mut iri::Interp, k: u8
 // bounds and its runs read.
 // The exhaustive proofs take built-in integers only: narrow numbers.
 fn prove_exhaustive(
-    pv: &mut Prover<NUM_NARROW>,
+    pv: &mut Prover,
     p: &loader::Package,
     keep: &irl::Keep,
     skip: &Vector<bool>,
     reads: &mut Vector<Vector<u64>>,
 ) {
-    let mut jobs = Vector::<PJob<NUM_NARROW>>::new();
+    let mut jobs = Vector::<PJob>::new();
     for k in 0..keep.kept.len() {
         let kb = keep.kept.at(k);
         if kb.body.blocks_len() != 0 && !skip[kb.body.module as usize] && pv.exhaustive(kb.body.owner) {
@@ -42065,24 +42179,38 @@ fn prove_exhaustive(
         return;
     }
     if workers == 1 || parts.len() < 2 {
+        let mut e = engine(p);
+        let mut args = Vector::<iri::IVal>::new();
         for c in 0..parts.len() {
-            run_inputs(p, keep, &jobs[parts[c].job as usize], parts.index_mut(c));
+            run_inputs(p, keep, &jobs[parts[c].job as usize], parts.index_mut(c), &mut e, &mut args);
         }
     } else {
         let pa = (p as *const loader::Package) as usize;
         let ka = (keep as *const irl::Keep) as usize;
         let ja = jobs.as_ptr() as usize;
         let ra = parts.as_mut_ptr() as usize;
-        // A part's cost is its function's: each worker claims one part at a time.
+        let nparts = parts.len();
+        let nworkers = (workers as usize).min(nparts);
+        let mut next_part: u64 = 0;
+        let npa = ((&mut next_part) as *mut u64) as usize;
+        // One reusable `Interp` per worker thread, dynamically claiming parts.
         dpar::range_with(
-            0..parts.len(),
+            0..nworkers,
             dpar::Options { schedule: dpar::Schedule::Dynamic, grain_size: 1 },
-            |c: usize| {
+            |_w: usize| {
                 let pk = unsafe &*ptr::from_addr_mut::<loader::Package>(pa);
                 let kp = unsafe &*ptr::from_addr_mut::<irl::Keep>(ka);
-                let r = unsafe &mut *(ptr::from_addr_mut::<PRes>(ra) + c);
-                let job = unsafe &*(ptr::from_addr_mut::<PJob<NUM_NARROW>>(ja) + r.job as usize);
-                run_inputs(pk, kp, job, r);
+                let mut e = engine(pk);
+                let mut args = Vector::<iri::IVal>::new();
+                for _i in 0..nparts {
+                    let c = (unsafe atomic::add_u64(ptr::from_addr_mut::<u64>(npa), 1, 0)) as usize;
+                    if c >= nparts {
+                        break;
+                    }
+                    let r = unsafe &mut *(ptr::from_addr_mut::<PRes>(ra) + c);
+                    let job = unsafe &*(ptr::from_addr_mut::<PJob>(ja) + r.job as usize);
+                    run_inputs(pk, kp, job, r, &mut e, &mut args);
+                }
             },
         );
     }
@@ -42106,19 +42234,6 @@ fn prove_exhaustive(
     }
 }
 
-// Prove kept body `k` with the narrow numbers (`prove_fits`), else, or when `wide`, with the wide ones
-// (`pw`): its reports go to `pv.errs`, its facts to `pv.facts`.
-fn prove_one(pv: &mut Prover<NUM_NARROW>, pw: &mut Prover<NUM_WIDE>, k: usize, wide: bool) {
-    if !wide && pv.prove_fits(k) {
-        return;
-    }
-    pw.prove_kept(k);
-    let m = (unsafe (&*pv.keep).kept.at(k).body.module) as usize;
-    pv.errs.index_mut(m).append(pw.errs.index_mut(m));
-    pv.facts.extend_copy(&pw.facts);
-    pw.facts.clear_copy();
-}
-
 /// The language server's proofs of the kept bodies of module `m` (`check_kept`, serial) from kept slot
 /// `*next` on, their reports appended to `errs`: true when they ended, false when `stop(sctx, true)`,
 /// polled before each body and inside it (`Solver::set_poll`), asked to stop (a request stops them too),
@@ -42138,8 +42253,13 @@ pub(package) fn check_module(
 ) bool {
     let mut deps = Map::<u64, Vector<u64>>::new();
     let impure = impure_consts(p, keep, &mut deps);
-    let mut caps = cap::CaptureStore::new();
-    caps.build(p, keep);
+    let mut caps_local = cap::CaptureStore::new();
+    let caps_ptr: *const cap::CaptureStore = if p.cap_store != null {
+        p.cap_store as *const cap::CaptureStore
+    } else {
+        caps_local.build(p, keep);
+        &caps_local
+    };
     let mut sh = Shared {
         shells: Vector::<ir::CoreBody>::new(),
         shell_ix: Map::<u64, u32>::new(),
@@ -42147,19 +42267,17 @@ pub(package) fn check_module(
         impure: impure,
         deps: deps,
         omi: null,
-        caps: caps,
+        caps: caps_ptr,
+        bits_pool: BitsPool::new(2, ((p.jobs as usize + 2) / 3).min(4).max(1)),
     };
-    let mut pv = Prover::<NUM_NARROW>::new(p, keep, p.prelude_lookup("Slice", true));
+    let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
     pv.lower_shells(&mut sh, mods);
     if *next != 0 {
         // The first run reported the shells.
         let _ = replace(pv.errs.index_mut(m), diag::Errors::new());
     }
     pv.sh = &sh;
-    let mut pw = Prover::<NUM_WIDE>::new(p, keep, pv.slice);
-    pw.sh = &sh;
     pv.sv.set_poll(stop, sctx);
-    pw.sv.set_poll(stop, sctx);
     while *next < keep.kept.len() {
         let k = *next;
         let kb = keep.kept.at(k);
@@ -42169,11 +42287,10 @@ pub(package) fn check_module(
                 return false;
             }
             let held = replace(pv.errs.index_mut(m), diag::Errors::new());
-            let wide = pv.needs_wide(k);
-            prove_one(&mut pv, &mut pw, k, wide);
+            pv.prove_kept(k);
             // A stop in the body: its answer is none, and it runs again when the proofs resume.
             let mut e = replace(pv.errs.index_mut(m), held);
-            if pv.sv.halted || pw.sv.halted {
+            if pv.sv.halted {
                 errs.append(pv.errs.index_mut(m));
                 return false;
             }
@@ -42233,7 +42350,7 @@ pub(package) fn omi_set_of(p: &loader::Package, keep: &irl::Keep) Map<u64, bool>
     if !any_inv {
         return Map::<u64, bool>::new();
     }
-    let mut pv = Prover::<NUM_NARROW>::new(p, keep, p.prelude_lookup("Slice", true));
+    let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
     pv.omi_set();
     return replace(&mut pv.omi, Map::<u64, bool>::new());
 }
@@ -42278,8 +42395,13 @@ pub(package) fn check_kept(
     } else {
         Map::<u64, bool>::new()
     };
-    let mut caps = cap::CaptureStore::new();
-    caps.build(p, keep);
+    let mut caps_local = cap::CaptureStore::new();
+    let caps_ptr: *const cap::CaptureStore = if p.cap_store != null {
+        p.cap_store as *const cap::CaptureStore
+    } else {
+        caps_local.build(p, keep);
+        &caps_local
+    };
     let mut sh = Shared {
         shells: Vector::<ir::CoreBody>::new(),
         shell_ix: Map::<u64, u32>::new(),
@@ -42291,9 +42413,10 @@ pub(package) fn check_kept(
         } else {
             &omi_local
         },
-        caps: caps,
+        caps: caps_ptr,
+        bits_pool: BitsPool::new(2, ((p.jobs as usize + 2) / 3).min(4).max(1)),
     };
-    let mut pv = Prover::<NUM_NARROW>::new(p, keep, p.prelude_lookup("Slice", true));
+    let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
     pv.rd_on = true;
     let mut all = Vector::<bool>::with_capacity(p.modules.len());
     for _m in 0..p.modules.len() {
@@ -42326,50 +42449,16 @@ pub(package) fn check_kept(
         }
         out.push(o);
     }
-    // A body with an integer wider than the narrow numbers hold proves with the wide ones.
-    let mut wide = Vector::<bool>::with_capacity(n);
-    for k in 0..n {
-        wide.push(!out[k] && pv.needs_wide(k));
-    }
-    let _ = pv.take_reads();
     if p.jobs == 1 || n < 2 {
-        let mut need_wide = Vector::<bool>::new();
-        need_wide.resize_default(n);
-        let mut any_wide = false;
         for k in 0..n {
             if !out[k] {
-                if wide[k] {
-                    any_wide = true;
-                } else {
-                    if !pv.prove_fits(k) {
-                        need_wide.set(k, true);
-                        any_wide = true;
-                    }
-                    let m = keep.kept.at(k).body.module as usize;
-                    let r1 = pv.take_reads();
-                    reads.index_mut(m).extend_copy(&r1);
-                }
+                pv.prove_kept(k);
+                let m = keep.kept.at(k).body.module as usize;
+                let r1 = pv.take_reads();
+                reads.index_mut(m).extend_copy(&r1);
             }
         }
         pv.clear_terms();
-        if any_wide {
-            let mut pw = Prover::<NUM_WIDE>::new(p, keep, pv.slice);
-            pw.rd_on = true;
-            pw.sh = &sh;
-            for k in 0..n {
-                if !out[k] && (wide[k] || need_wide[k]) {
-                    pw.prove_kept(k);
-                    let m = keep.kept.at(k).body.module as usize;
-                    pv.errs.index_mut(m).append(pw.errs.index_mut(m));
-                    pv.facts.extend_copy(&pw.facts);
-                    pw.facts.clear_copy();
-                    let r2 = pw.take_reads();
-                    reads.index_mut(m).extend_copy(&r2);
-                }
-            }
-            lint.spent += pw.spent;
-            move_hints(&mut lint.hints, &mut pw.hints);
-        }
         for m in 0..p.modules.len() {
             if pv.errs.at(m).errors.len() > 1 {
                 pv.errs.index_mut(m).errors.sort_stable_in_place_by(cmp_diag_start);
@@ -42379,247 +42468,121 @@ pub(package) fn check_kept(
             }
         }
     } else {
-        // Dual-queue LPT scheduling with live overflow handoff: about one-third of workers start on
-        // wide bodies (`Prover<NUM_WIDE>`) and drain both `wide_order` and any narrow bodies that
-        // overflow into `ovf_buf`; the rest run `nar_order` (`Prover<NUM_NARROW>`). Workers drop their
-        // prover before switching queues, and at most half the workers ever instantiate `Prover<NUM_WIDE>`,
-        // keeping all cores busy without a mid-pass barrier or a wide-prover concurrency spike.
+        // Unified two-ended LPT scheduling: each worker creates one `Prover` once and drains `order`
+        // without phase switches or narrow-to-wide restarts. A bounded subset of workers pulls heavy
+        // outliers from the head while the rest pull light bodies from the tail to avoid stacking
+        // peak memory spikes at t = 0.
         let mut outs = Vector::<diag::Errors>::with_capacity(n);
         let mut fouts = Vector::<Vector<u64>>::with_capacity(n);
-        let mut routs = Vector::<Vector<u64>>::with_capacity(n);
         let mut souts = Vector::<u64>::new();
         let mut houts = Vector::<Vector<loader::ProofHint>>::with_capacity(n);
         for _k in 0..n {
             outs.push(diag::Errors::new());
             fouts.push(Vector::<u64>::new());
-            routs.push(Vector::<u64>::new());
             houts.push(Vector::<loader::ProofHint>::new());
         }
         souts.resize_default(n);
-        let mut wide_order = Vector::<u64>::new();
-        let mut nar_order = Vector::<u64>::new();
+        let mut order = Vector::<u64>::new();
         for k in 0..n {
             if !out[k] {
                 let kb = &keep.kept.at(k).body;
                 let cost = (kb.contract_stmts as u64 * 8 + kb.blocks_len() as u64).min(0xFFFFFFFEu64);
                 let key = 0xFFFFFFFFu64 - cost << 32 | k as u64;
-                if wide[k] {
-                    wide_order.push(key);
-                } else {
-                    nar_order.push(key);
-                }
+                order.push(key);
             }
         }
-        wide_order.sort();
-        nar_order.sort();
-        let nw = wide_order.len();
-        let nn = nar_order.len();
-        let mut ovf_buf = Vector::<u64>::with_capacity(nn);
-        for _i in 0..nn {
-            ovf_buf.push(u64::MAX);
-        }
-        let mut ovf_push: u64 = 0;
-        let mut ovf_pop: u64 = 0;
+        order.sort();
+        let nq = order.len();
         let pa = (p as *const loader::Package) as usize;
         let ka = (keep as *const irl::Keep) as usize;
         let ha = ((&sh) as *const Shared) as usize;
         let oa = outs.as_mut_ptr() as usize;
         let fa = fouts.as_mut_ptr() as usize;
-        let ra = routs.as_mut_ptr() as usize;
         let ca = souts.as_mut_ptr() as usize;
         let ga = houts.as_mut_ptr() as usize;
-        let oba = ovf_buf.as_mut_ptr() as usize;
-        let opa = ((&mut ovf_push) as *mut u64) as usize;
-        let oqa = ((&mut ovf_pop) as *mut u64) as usize;
         let slice = pv.slice;
-        let nq = nw + nn;
-        let wide_cap = ((p.jobs as usize + 3) / 4).max(1);
+        let nworkers = (p.jobs as usize).min(10).min(nq);
+        let nmods = p.modules.len();
+        let mut wreads = Vector::<Vector<Vector<u64>>>::with_capacity(nworkers);
+        for _c in 0..nworkers {
+            let mut wr = Vector::<Vector<u64>>::with_capacity(nmods);
+            for _m in 0..nmods {
+                wr.push(Vector::<u64>::new());
+            }
+            wreads.push(wr);
+        }
+        let wra = wreads.as_mut_ptr() as usize;
         if nq != 0 {
-            let mut next_w: u64 = 0;
-            let mut next_n: u64 = 0;
-            let qwa = ((&mut next_w) as *mut u64) as usize;
-            let qna = ((&mut next_n) as *mut u64) as usize;
-            let dwa = ((&wide_order) as *const Vector<u64>) as usize;
-            let dna = ((&nar_order) as *const Vector<u64>) as usize;
-            let nworkers = (p.jobs as usize).min(nq);
-            let wide_first = ((nworkers + 2) / 3).min(wide_cap);
+            let mut span: u64 = nq as u64 << 32;
+            let qsa = ((&mut span) as *mut u64) as usize;
+            let doa = ((&order) as *const Vector<u64>) as usize;
+            let heavy_end = ((nworkers + 1) / 2 + 2).min(8).max(1);
+            const LIGHT_MAX_COST: u64 = 256;
             dpar::range_with(
                 0..nworkers,
                 dpar::Options { schedule: dpar::Schedule::Dynamic, grain_size: 1 },
                 |c: usize| {
                     let pk = unsafe &*ptr::from_addr_mut::<loader::Package>(pa);
                     let kp = unsafe &*ptr::from_addr_mut::<irl::Keep>(ka);
-                    let wod = unsafe &*ptr::from_addr_mut::<Vector<u64>>(dwa);
-                    let nod = unsafe &*ptr::from_addr_mut::<Vector<u64>>(dna);
-                    let mut w2_opt: Option<Box<Prover<NUM_WIDE>>> = None;
-                    let mut w_opt: Option<Box<Prover<NUM_NARROW>>> = None;
-                    let start_wide = c < wide_first;
-                    let allow_wide = c < wide_cap;
-                    for phase in 0..2usize {
-                        let do_wide = phase == 0 == start_wide;
-                        if do_wide {
-                            if !allow_wide {
-                                continue;
+                    let od = unsafe &*ptr::from_addr_mut::<Vector<u64>>(doa);
+                    let wr_c = unsafe &mut *(ptr::from_addr_mut::<Vector<Vector<u64>>>(wra) + c);
+                    let mut w = Prover::new(pk, kp, slice);
+                    w.rd_on = true;
+                    w.sh = ptr::from_addr_mut::<Shared>(ha);
+                    if nworkers > 1 {
+                        w.sv.bits_pool = unsafe &(*w.sh).bits_pool;
+                    }
+                    let _ = w.take_reads();
+                    let take_heavy = c < heavy_end;
+                    for _i in 0..nq {
+                        let mut q = nq;
+                        for _try in 0..nq + 1 {
+                            let sp = unsafe atomic::load_u64(ptr::from_addr_mut::<u64>(qsa), 0);
+                            let h = (sp & 0xFFFFFFFFu64) as usize;
+                            let t = (sp >> 32) as usize;
+                            if h >= t {
+                                break;
                             }
-                            if w_opt.is_some() {
-                                w_opt = None;
+                            if !take_heavy && 0xFFFFFFFFu64 - (od[t - 1] >> 32) > LIGHT_MAX_COST {
+                                break;
                             }
-                            for _i in 0..nw + nn {
-                                let mut k = usize::MAX;
-                                let mut from_ovf = false;
-                                let q = (unsafe atomic::add_u64(ptr::from_addr_mut::<u64>(qwa), 1, 0)) as usize;
-                                if q < nw {
-                                    k = (wod[q] & 0xFFFFFFFFu64) as usize;
-                                } else {
-                                    // Claim a published narrow-overflow body without spinning on in-flight pushes.
-                                    for _t in 0..nn + 1 {
-                                        let tail = unsafe atomic::load_u64(ptr::from_addr_mut::<u64>(opa), 1);
-                                        let head = unsafe atomic::load_u64(ptr::from_addr_mut::<u64>(oqa), 1);
-                                        if head >= tail {
-                                            break;
-                                        }
-                                        let kv = unsafe atomic::load_u64(
-                                            ptr::from_addr_mut::<u64>(oba) + head as usize,
-                                            1,
-                                        );
-                                        if kv == u64::MAX {
-                                            break;
-                                        }
-                                        if unsafe atomic::cas_u64(
-                                            ptr::from_addr_mut::<u64>(oqa),
-                                            head,
-                                            head + 1,
-                                            false,
-                                            3,
-                                            0,
-                                        ) {
-                                            k = kv as usize;
-                                            from_ovf = true;
-                                            break;
-                                        }
-                                    }
-                                    if k == usize::MAX {
-                                        break;
-                                    }
-                                }
-                                let m = kp.kept.at(k).body.module as usize;
-                                if w2_opt.is_none() {
-                                    let mut wp = Prover::<NUM_WIDE>::new(pk, kp, slice);
-                                    wp.rd_on = true;
-                                    wp.sh = ptr::from_addr_mut::<Shared>(ha);
-                                    let _ = wp.take_reads();
-                                    w2_opt = Some(Box::new(wp));
-                                }
-                                let w2 = w2_opt.as_mut().unwrap();
-                                let s0 = w2.spent;
-                                w2.prove_kept(k);
-                                unsafe *(ptr::from_addr_mut::<diag::Errors>(oa) + k) = replace(
-                                    w2.errs.index_mut(m),
-                                    diag::Errors::new(),
-                                );
-                                unsafe *(ptr::from_addr_mut::<Vector<u64>>(fa) + k) = replace(
-                                    &mut w2.facts,
-                                    Vector::<u64>::new(),
-                                );
-                                let r2 = w2.take_reads();
-                                if from_ovf {
-                                    unsafe (*(ptr::from_addr_mut::<Vector<u64>>(ra) + k)).extend_copy(&r2);
-                                } else {
-                                    unsafe *(ptr::from_addr_mut::<Vector<u64>>(ra) + k) = r2;
-                                }
-                                unsafe *(ptr::from_addr_mut::<u64>(ca) + k) = w2.spent - s0;
-                                unsafe *(ptr::from_addr_mut::<Vector<loader::ProofHint>>(ga) + k) = replace(
-                                    &mut w2.hints,
-                                    Vector::<loader::ProofHint>::new(),
-                                );
-                            }
-                        } else {
-                            if w2_opt.is_some() {
-                                w2_opt = None;
-                            }
-                            for _i in 0..nn {
-                                let q = (unsafe atomic::add_u64(ptr::from_addr_mut::<u64>(qna), 1, 0)) as usize;
-                                if q >= nn {
-                                    break;
-                                }
-                                let k = (nod[q] & 0xFFFFFFFFu64) as usize;
-                                let m = kp.kept.at(k).body.module as usize;
-                                if w_opt.is_none() {
-                                    let mut wp = Prover::<NUM_NARROW>::new(pk, kp, slice);
-                                    wp.rd_on = true;
-                                    wp.sh = ptr::from_addr_mut::<Shared>(ha);
-                                    let _ = wp.take_reads();
-                                    w_opt = Some(Box::new(wp));
-                                }
-                                let w = w_opt.as_mut().unwrap();
-                                let s0 = w.spent;
-                                if w.prove_fits(k) {
-                                    unsafe *(ptr::from_addr_mut::<diag::Errors>(oa) + k) = replace(
-                                        w.errs.index_mut(m),
-                                        diag::Errors::new(),
-                                    );
-                                    unsafe *(ptr::from_addr_mut::<Vector<u64>>(fa) + k) = replace(
-                                        &mut w.facts,
-                                        Vector::<u64>::new(),
-                                    );
-                                    unsafe *(ptr::from_addr_mut::<u64>(ca) + k) = w.spent - s0;
-                                    unsafe *(ptr::from_addr_mut::<Vector<loader::ProofHint>>(ga) + k) = replace(
-                                        &mut w.hints,
-                                        Vector::<loader::ProofHint>::new(),
-                                    );
-                                    unsafe *(ptr::from_addr_mut::<Vector<u64>>(ra) + k) = w.take_reads();
-                                } else {
-                                    unsafe *(ptr::from_addr_mut::<Vector<u64>>(ra) + k) = w.take_reads();
-                                    let slot = (unsafe atomic::add_u64(ptr::from_addr_mut::<u64>(opa), 1, 0)) as usize;
-                                    unsafe atomic::store_u64(ptr::from_addr_mut::<u64>(oba) + slot, k as u64, 2);
-                                }
+                            let (next_sp, pick_q) = if take_heavy {
+                                (t as u64 << 32 | (h + 1) as u64, h)
+                            } else {
+                                ((t - 1) as u64 << 32 | h as u64, t - 1)
+                            };
+                            if unsafe atomic::cas_u64(ptr::from_addr_mut::<u64>(qsa), sp, next_sp, false, 0, 0) {
+                                q = pick_q;
+                                break;
                             }
                         }
-                    }
-                },
-            );
-        }
-        // Any narrow-overflow body pushed after wide workers exited: finish with bounded wide workers.
-        let rem_ovf = if ovf_push > ovf_pop {
-            (ovf_push - ovf_pop) as usize
-        } else {
-            0
-        };
-        if rem_ovf != 0 {
-            dpar::range_with(
-                0..wide_cap.min(rem_ovf),
-                dpar::Options { schedule: dpar::Schedule::Dynamic, grain_size: 1 },
-                |_c: usize| {
-                    let pk = unsafe &*ptr::from_addr_mut::<loader::Package>(pa);
-                    let kp = unsafe &*ptr::from_addr_mut::<irl::Keep>(ka);
-                    let mut w2 = Prover::<NUM_WIDE>::new(pk, kp, slice);
-                    w2.rd_on = true;
-                    w2.sh = ptr::from_addr_mut::<Shared>(ha);
-                    let _ = w2.take_reads();
-                    for _i in 0..rem_ovf {
-                        let q = (unsafe atomic::add_u64(ptr::from_addr_mut::<u64>(oqa), 1, 0)) as usize;
-                        if q >= ovf_push as usize {
+                        if q >= nq {
                             break;
                         }
-                        let k = (unsafe *(ptr::from_addr_mut::<u64>(oba) + q)) as usize;
+                        let k = (od[q] & 0xFFFFFFFFu64) as usize;
                         let m = kp.kept.at(k).body.module as usize;
-                        let s0 = w2.spent;
-                        w2.prove_kept(k);
-                        unsafe *(ptr::from_addr_mut::<diag::Errors>(oa) + k) = replace(
-                            w2.errs.index_mut(m),
-                            diag::Errors::new(),
-                        );
-                        unsafe *(ptr::from_addr_mut::<Vector<u64>>(fa) + k) = replace(
-                            &mut w2.facts,
-                            Vector::<u64>::new(),
-                        );
-                        let r2 = w2.take_reads();
-                        unsafe (*(ptr::from_addr_mut::<Vector<u64>>(ra) + k)).extend_copy(&r2);
-                        unsafe *(ptr::from_addr_mut::<u64>(ca) + k) = w2.spent - s0;
-                        unsafe *(ptr::from_addr_mut::<Vector<loader::ProofHint>>(ga) + k) = replace(
-                            &mut w2.hints,
-                            Vector::<loader::ProofHint>::new(),
-                        );
+                        let s0 = w.spent;
+                        w.prove_kept(k);
+                        if w.errs.at(m).errors.len() != 0 || w.errs.at(m).warns.len() != 0 {
+                            unsafe *(ptr::from_addr_mut::<diag::Errors>(oa) + k) = replace(
+                                w.errs.index_mut(m),
+                                diag::Errors::new(),
+                            );
+                        }
+                        if w.facts.len() != 0 {
+                            unsafe *(ptr::from_addr_mut::<Vector<u64>>(fa) + k) = replace(
+                                &mut w.facts,
+                                Vector::<u64>::new(),
+                            );
+                        }
+                        unsafe *(ptr::from_addr_mut::<u64>(ca) + k) = w.spent - s0;
+                        if w.hints.len() != 0 {
+                            unsafe *(ptr::from_addr_mut::<Vector<loader::ProofHint>>(ga) + k) = replace(
+                                &mut w.hints,
+                                Vector::<loader::ProofHint>::new(),
+                            );
+                        }
+                        w.take_reads_into(wr_c.index_mut(m));
                     }
                 },
             );
@@ -42629,8 +42592,16 @@ pub(package) fn check_kept(
             if outs.at(k).errors.len() != 0 || outs.at(k).warns.len() != 0 {
                 pv.errs.index_mut(m).append(outs.index_mut(k));
             }
-            pv.facts.extend_copy(fouts.at(k));
-            reads.index_mut(m).extend_copy(routs.at(k));
+            if fouts.at(k).len() != 0 {
+                pv.facts.extend_copy(fouts.at(k));
+            }
+        }
+        for c in 0..nworkers {
+            for m in 0..nmods {
+                if wreads.at(c).at(m).len() != 0 {
+                    reads.index_mut(m).extend_copy(wreads.at(c).at(m));
+                }
+            }
         }
         for k in 0..n {
             lint.spent += souts[k];
@@ -42731,17 +42702,25 @@ const fn names_word(text: str, w: str) bool {
 }
 
 // The `j` of a low mask `c = 2^j - 1`, -1 for another constant.
-const fn mask_bits<const B: usize>(c: Num<B>) i64 {
+fn mask_bits(c: Num) i64 {
     if c.is_negative() {
         return -1;
     }
-    let n = c + Num::<B>::one();
-    let mut p = Num::<B>::one();
-    for j in 0..B {
+    if c.is_inline() {
+        let v = c.to_i64_inline() as u64;
+        let n = v + 1;
+        if (n & n - 1) == 0 {
+            return n.trailing_zeros() as i64;
+        }
+        return -1;
+    }
+    let n = c + Num::one();
+    let mut p = Num::one();
+    for j in 0..NUM_BITS {
         if p == n {
             return j as i64;
         }
-        if n < p {
+        if n.lt(p) {
             return -1;
         }
         p = p.shl(1);
@@ -42750,17 +42729,6 @@ const fn mask_bits<const B: usize>(c: Num<B>) i64 {
 }
 
 // Whether `c` (at least 0) is `2^j - 1` for some `j`: `c + 1` a power of two.
-const fn low_mask<const B: usize>(c: Num<B>) bool {
-    let n = c + Num::<B>::one();
-    let mut p = Num::<B>::one();
-    for _j in 0..B {
-        if p == n {
-            return true;
-        }
-        if n < p {
-            return false;
-        }
-        p = p.shl(1);
-    }
-    return false;
+fn low_mask(c: Num) bool {
+    return mask_bits(c) >= 0;
 }

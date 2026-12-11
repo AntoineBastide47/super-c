@@ -1108,6 +1108,31 @@ pub(package) struct Gen {
     p_src: Vector<u32>,
     p_ibr: Vector<(u32, i64)>,
     p_iadr: Vector<(u32, i64, i32)>,
+    // Reused per-function scratch for cold-tick sinking and back-edge alignment passes.
+    tk_b0: Vector<bool>,
+    tk_b1: Vector<bool>,
+    tk_b2: Vector<bool>,
+    tk_b3: Vector<bool>,
+    tk_b4: Vector<bool>,
+    tk_b5: Vector<bool>,
+    tk_b6: Vector<bool>,
+    tk_b7: Vector<bool>,
+    tk_b8: Vector<bool>,
+    tk_b9: Vector<bool>,
+    tk_u0: Vector<u32>,
+    tk_u1: Vector<u32>,
+    tk_u2: Vector<u32>,
+    tk_u3: Vector<u32>,
+    tk_u4: Vector<u32>,
+    tk_u5: Vector<u32>,
+    tk_u6: Vector<u32>,
+    tk_u7: Vector<u32>,
+    tk_u8: Vector<u32>,
+    tk_u8_0: Vector<u8>,
+    tk_u64_0: Vector<u64>,
+    tk_u64_1: Vector<u64>,
+    tk_mt_buckets: Map<u64, u32>,
+    tk_rl_cands: Vector<(u32, u32, u32, bool, bool)>,
     // Release-only flat-array MIR scratch and per-object cross-function machine outliner.
     mir_buf: mir::MirBuf,
     outliner: mir::Outliner,
@@ -1216,9 +1241,73 @@ extend Gen {
         };
     }
 
-    /// Use `t`, a cleared table, as the object symbols of the package symbols (`place::Osyms`).
-    pub(package) const fn use_osyms(self: &mut Self, t: place::Osyms) {
-        self.cr.osym = t;
+    /// Rebind this pooled generator to a new package and object while keeping allocated buffers.
+    pub(package) fn rebind(self: &mut Self, pkg: &Package, o: &mut ob::Obj, apple: bool, elf: bool) {
+        self.cr.rebind(pkg, o);
+        self.apple = apple;
+        self.elf = elf;
+        self.vcs_tmp = 0;
+        self.rparts = 0;
+        self.paired = NONE;
+        self.landed = NONE;
+        self.last_goto = NONE;
+        self.btest_at = 0;
+        self.btest_w = 0;
+        self.ec_save = (0, NONE, NONE);
+        self.llock = 0;
+        self.lreg = 0;
+        self.csoff = 0;
+        self.cssize = 0;
+        self.scr = XSCR;
+        self.arr = 0;
+        self.frameless = false;
+        self.used_fp_retaddr = false;
+        self.outlined_lo = NONE;
+        self.dit = -1;
+        self.va_save = NONE;
+        self.zreg = NOREG;
+        self.zwide = false;
+        self.zat = 0;
+        self.pv = VNONE;
+        self.psz = 0;
+        self.pat = 0;
+        self.pc = C_COUNT;
+        self.pa = VNONE;
+        self.pb = VNONE;
+        self.track_len = 0;
+        self.track_pos = NONE;
+        self.outliner.clear();
+        self.mem_stubs = [0; 4];
+        self.far = false;
+        self.laid = false;
+        self.sp_args = false;
+        self.no_sp_args = false;
+        self.stub = false;
+        self.cold_fn = false;
+        self.stub_levels.truncate(0);
+        self.pm = false;
+        self.sc_wide_self = false;
+        self.warm_sp = false;
+        self.shrink_preset = false;
+        self.shrink_tries = 0;
+        self.ipra_clob = null;
+        self.ipra_len = 0;
+        self.ipra_owner = null;
+        self.ipra_scc = null;
+        self.ipra_nmods = 0;
+        self.ipra_piece = NONE;
+        self.ipra_my_scc = 0;
+        self.self_sym = NONE;
+        self.last_ipra = ~0u64;
+    }
+
+    pub(package) fn unbind(self: &mut Self) {
+        self.cr.unbind();
+        self.ipra_clob = null;
+        self.ipra_len = 0;
+        self.ipra_owner = null;
+        self.ipra_scc = null;
+        self.ipra_nmods = 0;
     }
 
     /// The table of object symbols, cleared for the next object's generator.
@@ -1954,7 +2043,7 @@ extend Gen {
                 if self.cr.lv.inner[db as usize] != NONE && !(db == d && self.cr.lv.end[x] <= self.cr.lv.pos[d as usize]) {
                     continue;
                 }
-                if (base_v & VPARAM) == 0 && (self.cr.lv.seen(bx) != bx || self.cr.lv.pfold[bx as usize] || self.cr.va[bx as usize].home != H_NONE) {
+                if (base_v & VPARAM) == 0 && (self.cr.lv.seen(base_v) != base_v || self.cr.lv.pfold[bx as usize] || self.cr.va[bx as usize].home != H_NONE) {
                     continue;
                 }
                 let seg = self.cr.lv.vseg[bx as usize];
@@ -2111,7 +2200,8 @@ extend Gen {
         }
         // Each value's uses: `Live::folds`' counts.
         let nuse = &self.cr.lv.count;
-        let mut ops = Vector::<u32>::new();
+        let mut ops = replace(&mut self.tk_u3, Vector::<u32>::new());
+        ops.truncate(0);
         for i in 0..ni {
             let t = b.insts[i];
             if t.op == O_FTOH && (t.a & (VPARAM | VFLAG)) == 0 {
@@ -2121,6 +2211,10 @@ extend Gen {
                 }
             }
         }
+        if ops.len() == 0 {
+            self.tk_u3 = ops;
+            return;
+        }
         for q in 0..ops.len() {
             let r = b.insts[ops[q] as usize].a as usize;
             if nuse[r] == 1 {
@@ -2128,7 +2222,7 @@ extend Gen {
                 self.hform[ops[q] as usize] = true;
             }
         }
-        let mut uses = Vector::<u32>::new();
+        let mut uses = replace(&mut self.tk_u4, Vector::<u32>::new());
         for _ in 0..ni + 1 {
             // Each conversion is binary16 when the marked operations are all its uses.
             uses.truncate(0);
@@ -2156,9 +2250,13 @@ extend Gen {
                 }
             }
             if !changed {
+                self.tk_u3 = ops;
+                self.tk_u4 = uses;
                 return;
             }
         }
+        self.tk_u3 = ops;
+        self.tk_u4 = uses;
         assert(false, "a64gen: the binary16 forms do not settle");
     }
 
@@ -10258,16 +10356,25 @@ extend Gen {
             return;
         }
         self.rebuild_mir_meta(n);
-        let mut is_tk = Vector::<bool>::new();
-        let mut has_rel = Vector::<bool>::new();
-        let mut has_tail = Vector::<bool>::new();
-        let mut is_jt = Vector::<bool>::new();
-        let mut has_tbz_in = Vector::<bool>::new();
-        is_tk.resize_default(n);
-        has_rel.resize_default(n);
-        has_tail.resize_default(n);
-        is_jt.resize_default(n);
-        has_tbz_in.resize_default(n);
+        let mut is_tk = replace(&mut self.tk_b0, Vector::<bool>::new());
+        let mut has_rel = replace(&mut self.tk_b1, Vector::<bool>::new());
+        let mut has_tail = replace(&mut self.tk_b2, Vector::<bool>::new());
+        let mut is_jt = replace(&mut self.tk_b3, Vector::<bool>::new());
+        let mut has_tbz_in = replace(&mut self.tk_b4, Vector::<bool>::new());
+        let mut moved = replace(&mut self.tk_b5, Vector::<bool>::new());
+        defer {
+            self.tk_b0 = is_tk;
+            self.tk_b1 = has_rel;
+            self.tk_b2 = has_tail;
+            self.tk_b3 = is_jt;
+            self.tk_b4 = has_tbz_in;
+            self.tk_b5 = moved;
+        }
+        fill(&mut is_tk, n, false);
+        fill(&mut has_rel, n, false);
+        fill(&mut has_tail, n, false);
+        fill(&mut is_jt, n, false);
+        fill(&mut has_tbz_in, n, false);
         for q in 0..self.cr.rels.len() {
             let r = self.cr.rels[q];
             let at = r.at as usize;
@@ -10318,8 +10425,7 @@ extend Gen {
             }
         }
 
-        let mut moved = Vector::<bool>::new();
-        moved.resize_default(n);
+        fill(&mut moved, n, false);
         let mut any_moved = false;
         let mut i: usize = min_i;
         while i + 2 < n {
@@ -10397,14 +10503,44 @@ extend Gen {
             return false;
         }
         self.rebuild_mir_meta(n);
-        let mut has_rel = Vector::<bool>::new();
-        let mut has_tail = Vector::<bool>::new();
-        let mut is_epi = Vector::<bool>::new();
-        let mut in_jt = Vector::<bool>::new();
-        has_rel.resize_default(n);
-        has_tail.resize_default(n);
-        is_epi.resize_default(n);
-        in_jt.resize_default(n);
+        let mut has_rel = replace(&mut self.tk_b0, Vector::<bool>::new());
+        let mut has_tail = replace(&mut self.tk_b1, Vector::<bool>::new());
+        let mut is_epi = replace(&mut self.tk_b2, Vector::<bool>::new());
+        let mut in_jt = replace(&mut self.tk_b3, Vector::<bool>::new());
+        let mut has_pred2 = replace(&mut self.tk_b4, Vector::<bool>::new());
+        let mut placed = replace(&mut self.tk_b5, Vector::<bool>::new());
+        let mut br_tgt = replace(&mut self.tk_u0, Vector::<u32>::new());
+        let mut c_lo = replace(&mut self.tk_u1, Vector::<u32>::new());
+        let mut c_hi = replace(&mut self.tk_u2, Vector::<u32>::new());
+        let mut word_chain = replace(&mut self.tk_u3, Vector::<u32>::new());
+        let mut succ1 = replace(&mut self.tk_u4, Vector::<u32>::new());
+        let mut succ2 = replace(&mut self.tk_u5, Vector::<u32>::new());
+        let mut in_deg0 = replace(&mut self.tk_u6, Vector::<u32>::new());
+        let mut in_deg = replace(&mut self.tk_u7, Vector::<u32>::new());
+        let mut order = replace(&mut self.tk_u8, Vector::<u32>::new());
+        let mut c_zone = replace(&mut self.tk_u8_0, Vector::<u8>::new());
+        defer {
+            self.tk_b0 = has_rel;
+            self.tk_b1 = has_tail;
+            self.tk_b2 = is_epi;
+            self.tk_b3 = in_jt;
+            self.tk_b4 = has_pred2;
+            self.tk_b5 = placed;
+            self.tk_u0 = br_tgt;
+            self.tk_u1 = c_lo;
+            self.tk_u2 = c_hi;
+            self.tk_u3 = word_chain;
+            self.tk_u4 = succ1;
+            self.tk_u5 = succ2;
+            self.tk_u6 = in_deg0;
+            self.tk_u7 = in_deg;
+            self.tk_u8 = order;
+            self.tk_u8_0 = c_zone;
+        }
+        fill(&mut has_rel, n, false);
+        fill(&mut has_tail, n, false);
+        fill(&mut is_epi, n, false);
+        fill(&mut in_jt, n, false);
         for q in 0..self.cr.rels.len() {
             let at = self.cr.rels[q].at as usize;
             if at < n {
@@ -10433,7 +10569,6 @@ extend Gen {
                 }
             }
         }
-        let mut br_tgt = Vector::<u32>::new();
         fill(&mut br_tgt, n, NONE);
         for q in 0..self.cr.fix.len() {
             let w = (self.cr.fix[q] >> 32) as usize;
@@ -10462,9 +10597,8 @@ extend Gen {
         }
         // Partition `0..n` into maximal fallthrough chains split after unconditional terminators
         // (keeping contiguous jump-table `b` vectors inside a single chain).
-        let mut c_lo = Vector::<u32>::new();
-        let mut c_hi = Vector::<u32>::new();
-        let mut word_chain = Vector::<u32>::new();
+        c_lo.truncate(0);
+        c_hi.truncate(0);
         fill(&mut word_chain, n, NONE);
         let mut start: usize = 0;
         for i in 0..n {
@@ -10484,7 +10618,8 @@ extend Gen {
         if nc < 3 {
             return false;
         }
-        let mut c_zone = Vector::<u8>::with_capacity(nc);
+        c_zone.truncate(0);
+        c_zone.reserve(nc);
         for c in 0..nc {
             let lo = c_lo[c] as usize;
             let hi = c_hi[c] as usize;
@@ -10523,14 +10658,10 @@ extend Gen {
             NONE
         };
         // Precompute preferred (`succ1`) and alternate (`succ2`, via `b.cc T1; b T2`) same-zone targets.
-        let mut succ1 = Vector::<u32>::new();
-        let mut succ2 = Vector::<u32>::new();
-        let mut in_deg0 = Vector::<u32>::new();
-        let mut has_pred2 = Vector::<bool>::new();
         fill(&mut succ1, nc, NONE);
         fill(&mut succ2, nc, NONE);
         fill(&mut in_deg0, nc, 0);
-        has_pred2.resize_default(nc);
+        fill(&mut has_pred2, nc, false);
         let allow_cond_epi = !self.cr.shrink && !self.pm && fat == 0;
         for c in 0..nc {
             let lo = c_lo[c] as usize;
@@ -10568,9 +10699,7 @@ extend Gen {
         }
         // Build order zone-by-zone (`0, 1, 2`), starting new traces from `in_deg == 0` heads first.
         // If a large function exceeds `tbz` reach on the unbounded greedy layout, retry with bounded chain jumps.
-        let mut placed = Vector::<bool>::new();
-        let mut in_deg = Vector::<u32>::new();
-        let mut order = Vector::<u32>::with_capacity(nc);
+        order.reserve(nc);
         for attempt in 0..2u32 {
             if attempt == 1 && n <= 7000 {
                 return false;
@@ -10580,8 +10709,7 @@ extend Gen {
             } else {
                 3500
             };
-            placed.truncate(0);
-            placed.resize_default(nc);
+            fill(&mut placed, nc, false);
             in_deg.truncate(0);
             in_deg.extend_copy(&in_deg0);
             order.truncate(0);
@@ -10806,18 +10934,26 @@ extend Gen {
             return false;
         }
         self.rebuild_mir_meta(n);
-        let mut fix_at = Vector::<u32>::new();
-        let mut epi_at = Vector::<u32>::new();
-        let mut ibr_at = Vector::<u32>::new();
-        let mut has_rel = Vector::<bool>::new();
-        let mut has_tail = Vector::<bool>::new();
-        let mut is_jt = Vector::<bool>::new();
+        let mut fix_at = replace(&mut self.tk_u0, Vector::<u32>::new());
+        let mut epi_at = replace(&mut self.tk_u1, Vector::<u32>::new());
+        let mut ibr_at = replace(&mut self.tk_u2, Vector::<u32>::new());
+        let mut has_rel = replace(&mut self.tk_b1, Vector::<bool>::new());
+        let mut has_tail = replace(&mut self.tk_b2, Vector::<bool>::new());
+        let mut is_jt = replace(&mut self.tk_b3, Vector::<bool>::new());
+        defer {
+            self.tk_u0 = fix_at;
+            self.tk_u1 = epi_at;
+            self.tk_u2 = ibr_at;
+            self.tk_b1 = has_rel;
+            self.tk_b2 = has_tail;
+            self.tk_b3 = is_jt;
+        }
         fill(&mut fix_at, n, NONE);
         fill(&mut epi_at, n, NONE);
         fill(&mut ibr_at, n, NONE);
-        has_rel.resize_default(n);
-        has_tail.resize_default(n);
-        is_jt.resize_default(n);
+        fill(&mut has_rel, n, false);
+        fill(&mut has_tail, n, false);
+        fill(&mut is_jt, n, false);
 
         for q in 0..self.cr.rels.len() {
             let at = self.cr.rels[q].at as usize;
@@ -10864,7 +11000,24 @@ extend Gen {
         }
 
         // Precompute branch target for every word (`NONE` if not an internal branch).
-        let mut br_tgt = Vector::<u32>::new();
+        let mut br_tgt = replace(&mut self.tk_u3, Vector::<u32>::new());
+        let mut rot_at_h = replace(&mut self.tk_u4, Vector::<u32>::new());
+        let mut ft_at_ls = replace(&mut self.tk_u5, Vector::<u32>::new());
+        let mut in_latch = replace(&mut self.tk_b4, Vector::<bool>::new());
+        let mut used = replace(&mut self.tk_b5, Vector::<bool>::new());
+        let mut fix_dead = replace(&mut self.tk_b6, Vector::<bool>::new());
+        let mut ibr_dead = replace(&mut self.tk_b7, Vector::<bool>::new());
+        let mut cands = replace(&mut self.tk_rl_cands, Vector::<(u32, u32, u32, bool, bool)>::new());
+        defer {
+            self.tk_u3 = br_tgt;
+            self.tk_u4 = rot_at_h;
+            self.tk_u5 = ft_at_ls;
+            self.tk_b4 = in_latch;
+            self.tk_b5 = used;
+            self.tk_b6 = fix_dead;
+            self.tk_b7 = ibr_dead;
+            self.tk_rl_cands = cands;
+        }
         fill(&mut br_tgt, n, NONE);
         for q in 0..self.cr.fix.len() {
             let w = (self.cr.fix[q] >> 32) as usize;
@@ -10880,14 +11033,11 @@ extend Gen {
         }
 
         // Candidate arrays indexed by word: `rot_at_h[h]` = cand idx, `in_latch[k]` = true, `ft_at_ls[ls]` = cand idx.
-        let mut rot_at_h = Vector::<u32>::new();
         fill(&mut rot_at_h, n, NONE);
-        let mut in_latch = Vector::<bool>::new();
-        in_latch.resize_default(n);
-        let mut used = Vector::<bool>::new();
-        used.resize_default(n);
+        fill(&mut in_latch, n, false);
+        fill(&mut used, n, false);
         // Each candidate: `(h_start, l_start, l_end, need_pre_b, need_ft_b)`.
-        let mut cands = Vector::<(u32, u32, u32, bool, bool)>::new();
+        cands.clear();
 
         for l_end in 2..n - 1 {
             if used[l_end] || is_jt[l_end] || has_rel[l_end] || has_tail[l_end] || epi_at[l_end] != NONE {
@@ -10967,12 +11117,9 @@ extend Gen {
         }
 
         // Map `l_start` -> candidate idx for inserting `b latch` on fallthrough.
-        let mut ft_at_ls = Vector::<u32>::new();
         fill(&mut ft_at_ls, n, NONE);
-        let mut fix_dead = Vector::<bool>::new();
-        fix_dead.resize_default(self.cr.fix.len());
-        let mut ibr_dead = Vector::<bool>::new();
-        ibr_dead.resize_default(self.p_ibr.len());
+        fill(&mut fix_dead, self.cr.fix.len(), false);
+        fill(&mut ibr_dead, self.p_ibr.len(), false);
         for c in 0..cands.len() {
             let (_, ls, le, _, need_ft_b) = cands[c];
             if need_ft_b {
@@ -11055,30 +11202,33 @@ extend Gen {
     // Post-MIR branch cleanup: thread branch-to-branch trampolines, invert `b.cc/cbz/tbz +8; b T`
     // when `T` fits range, delete fallthrough `b next_insn`, and remove unreachable `b` after `b`/`ret`/`br`.
     fn cleanup_branches(self: &mut Self) {
+        let mut fix_at = replace(&mut self.tk_u3, Vector::<u32>::new());
+        let mut epi_at = replace(&mut self.tk_u4, Vector::<u32>::new());
+        let mut ibr_at = replace(&mut self.tk_u5, Vector::<u32>::new());
+        let mut epi_dead = replace(&mut self.tk_b3, Vector::<bool>::new());
+        let mut has_rel = replace(&mut self.tk_b4, Vector::<bool>::new());
+        let mut has_tail = replace(&mut self.tk_b5, Vector::<bool>::new());
+        let mut in_vol = replace(&mut self.tk_b6, Vector::<bool>::new());
+        let mut is_jt = replace(&mut self.tk_b7, Vector::<bool>::new());
+        let mut fix_dead = replace(&mut self.tk_b8, Vector::<bool>::new());
+        let mut ibr_dead = replace(&mut self.tk_b9, Vector::<bool>::new());
         for _ in 0..2u32 {
             let n = self.code.len();
             if n < 2 {
-                return;
+                break;
             }
             self.rebuild_mir_meta(n);
             if self.cr.fix.len() + self.p_ibr.len() == 0 {
-                return;
+                break;
             }
             let ra = self.cr.fat;
-            let mut fix_at = Vector::<u32>::new();
-            let mut epi_at = Vector::<u32>::new();
-            let mut ibr_at = Vector::<u32>::new();
-            let mut has_rel = Vector::<bool>::new();
-            let mut has_tail = Vector::<bool>::new();
-            let mut in_vol = Vector::<bool>::new();
-            let mut is_jt = Vector::<bool>::new();
             fill(&mut fix_at, n, NONE);
             fill(&mut epi_at, n, NONE);
             fill(&mut ibr_at, n, NONE);
-            has_rel.resize_default(n);
-            has_tail.resize_default(n);
-            in_vol.resize_default(n);
-            is_jt.resize_default(n);
+            fill(&mut has_rel, n, false);
+            fill(&mut has_tail, n, false);
+            fill(&mut in_vol, n, false);
+            fill(&mut is_jt, n, false);
 
             for q in 0..self.cr.rels.len() {
                 let at = self.cr.rels[q].at as usize;
@@ -11134,12 +11284,9 @@ extend Gen {
                 }
             }
 
-            let mut fix_dead = Vector::<bool>::new();
-            fix_dead.resize_default(self.cr.fix.len());
-            let mut ibr_dead = Vector::<bool>::new();
-            ibr_dead.resize_default(self.p_ibr.len());
-            let mut epi_dead = Vector::<bool>::new();
-            epi_dead.resize_default(self.cr.epi.len());
+            fill(&mut fix_dead, self.cr.fix.len(), false);
+            fill(&mut ibr_dead, self.p_ibr.len(), false);
+            fill(&mut epi_dead, self.cr.epi.len(), false);
             let allow_cond_epi = !self.cr.shrink && !self.pm && ra == NONE;
             let mut pass_changed = false;
             let mut any_dead = false;
@@ -11425,7 +11572,7 @@ extend Gen {
             }
 
             if !pass_changed {
-                return;
+                break;
             }
             // Compact tombstoned `cr.fix` and `p_ibr` entries.
             let mut nf: usize = 0;
@@ -11465,6 +11612,16 @@ extend Gen {
                 self.apply_code_remap(n);
             }
         }
+        self.tk_u3 = fix_at;
+        self.tk_u4 = epi_at;
+        self.tk_u5 = ibr_at;
+        self.tk_b3 = epi_dead;
+        self.tk_b4 = has_rel;
+        self.tk_b5 = has_tail;
+        self.tk_b6 = in_vol;
+        self.tk_b7 = is_jt;
+        self.tk_b8 = fix_dead;
+        self.tk_b9 = ibr_dead;
     }
 
     // Helper for `merge_tails`: count matching position-independent instructions walking backward from `i` and `bend`.
@@ -11544,7 +11701,28 @@ extend Gen {
             n
         };
         // `kind` bits: 0=`is_jt`, 1=`is_noret`, 2=`locked`, 3=`has_br_rec`, 4..5=`zone`, 6..7=`rec_type` (0=fix,1=ibr,2=epi,3=tail).
-        let mut kind = Vector::<u8>::with_capacity(n);
+        let mut kind = replace(&mut self.tk_u8_0, Vector::<u8>::new());
+        let mut rec = replace(&mut self.tk_u0, Vector::<u32>::new());
+        let mut rel_at = replace(&mut self.tk_u1, Vector::<u32>::new());
+        let mut br_tgt = replace(&mut self.tk_u2, Vector::<u32>::new());
+        let mut rel_remap = replace(&mut self.tk_u3, Vector::<u32>::new());
+        let mut c_info = replace(&mut self.tk_u64_0, Vector::<u64>::new());
+        let mut c_tkey = replace(&mut self.tk_u64_1, Vector::<u64>::new());
+        let mut buckets = replace(&mut self.tk_mt_buckets, Map::<u64, u32>::new());
+        let mut rel_dead = replace(&mut self.tk_b0, Vector::<bool>::new());
+        defer {
+            self.tk_u8_0 = kind;
+            self.tk_u0 = rec;
+            self.tk_u1 = rel_at;
+            self.tk_u2 = br_tgt;
+            self.tk_u3 = rel_remap;
+            self.tk_u64_0 = c_info;
+            self.tk_u64_1 = c_tkey;
+            self.tk_mt_buckets = buckets;
+            self.tk_b0 = rel_dead;
+        }
+        kind.truncate(0);
+        kind.reserve(n);
         for i in 0..n {
             let z: u8 = if ra != NONE && i < ra as usize {
                 0
@@ -11555,9 +11733,6 @@ extend Gen {
             };
             kind.push(z << 4 | ast::pick((self.p_flags[i] & PF_NORET) != 0, 2u8, 0u8));
         }
-        let mut rec = Vector::<u32>::new();
-        let mut rel_at = Vector::<u32>::new();
-        let mut br_tgt = Vector::<u32>::new();
         fill(&mut rec, n, NONE);
         fill(&mut rel_at, n, NONE);
         fill(&mut br_tgt, n, NONE);
@@ -11631,9 +11806,9 @@ extend Gen {
         }
 
         // Candidate list: `c_info` packs `(end << 32) | (is_fall << 31) | next_idx (30b; 0x3FFFFFFF = end)`.
-        let mut c_info = Vector::<u64>::new();
-        let mut c_tkey = Vector::<u64>::new();
-        let mut buckets = Map::<u64, u32>::new();
+        c_info.truncate(0);
+        c_tkey.truncate(0);
+        buckets.clear();
         // Insert fallthrough predecessors of branch targets and epilogue first.
         for t in 1..n + 1 {
             if t < n && (self.p_flags[t] & PF_TARGET) == 0 {
@@ -11671,7 +11846,7 @@ extend Gen {
             buckets.insert(bkey, id);
         }
 
-        let mut rel_dead = Vector::<bool>::new();
+        rel_dead.truncate(0);
         let mut any_rel_dead = false;
         let mut changed = false;
 
@@ -11758,7 +11933,7 @@ extend Gen {
                 for k in a_start..i + 1 {
                     if rel_at[k] != NONE && rel_at[k] != multi_rel {
                         if rel_dead.len() == 0 {
-                            rel_dead.resize_default(self.cr.rels.len());
+                            fill(&mut rel_dead, self.cr.rels.len(), false);
                         }
                         rel_dead[rel_at[k] as usize] = true;
                         rel_at[k] = NONE;
@@ -11835,7 +12010,6 @@ extend Gen {
         }
         self.cr.tails.truncate(nt);
         if any_rel_dead {
-            let mut rel_remap = Vector::<u32>::new();
             fill(&mut rel_remap, self.cr.rels.len(), NONE);
             let mut nrel: usize = 0;
             for q in 0..self.cr.rels.len() {

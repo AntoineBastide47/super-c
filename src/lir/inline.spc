@@ -1329,20 +1329,20 @@ extend Inliner {
             msgs += e.msgs.len();
         }
         let ni = grown(self.ni);
-        o.insts.reserve_exact(ni);
-        o.locs.reserve_exact(ni);
-        o.inl.reserve_exact(ni);
-        o.blocks.reserve_exact(grown(self.nb));
+        o.insts.reserve(ni);
+        o.locs.reserve(ni);
+        o.inl.reserve(ni);
+        o.blocks.reserve(grown(self.nb));
         if c.counts.len() == c.blocks.len() && c.counts.len() != 0 {
-            o.counts.reserve_exact(grown(self.nb));
+            o.counts.reserve(grown(self.nb));
         }
-        o.params.reserve_exact(grown(self.np));
-        o.pool.reserve_exact(grown(pool as u32));
-        o.words.reserve_exact(words);
-        o.slots.reserve_exact(slots);
-        o.lines.reserve_exact(lines);
-        o.syms.reserve_exact(syms);
-        o.msgs.reserve_exact(msgs);
+        o.params.reserve(grown(self.np));
+        o.pool.reserve(grown(pool as u32));
+        o.words.reserve(words);
+        o.slots.reserve(slots);
+        o.lines.reserve(lines);
+        o.syms.reserve(syms);
+        o.msgs.reserve(msgs);
     }
 
     // The new value of caller value `v`.

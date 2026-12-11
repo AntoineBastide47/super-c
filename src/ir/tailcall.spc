@@ -547,11 +547,24 @@ fn rv_reads(b: &ir::CoreBody, rv: &ir::Rvalue, l: u32) bool {
     if rv_place(rv) && place_reads(b, rv.a, l) {
         return true;
     }
-    let mut ops = Vector::<u32>::new();
-    rv_operands(b, rv, &mut ops);
-    for i in 0..ops.len() {
-        if op_reads(b, ops[i], l) {
+    if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_DYN {
+        return op_reads(b, rv.a, l);
+    }
+    if rv.kind == ir::RV_BINARY || rv.kind == ir::RV_REPEAT {
+        return op_reads(b, rv.a, l) || op_reads(b, rv.b, l);
+    }
+    if rv.kind == ir::RV_SLICE {
+        if rv.b != ir::IR_NONE && op_reads(b, rv.b, l) {
             return true;
+        }
+        return rv.item.node != ir::IR_NONE && op_reads(b, rv.item.node, l);
+    }
+    if ir::has_op_range(rv) {
+        for i in 0..rv.b {
+            let e = b.oper_arg((rv.a + i) as usize);
+            if e != ir::IR_NONE && op_reads(b, e, l) {
+                return true;
+            }
         }
     }
     return false;

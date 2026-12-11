@@ -15,16 +15,21 @@ The runtime embeds a per-thread 64 KiB slab allocator (`std/rt/base.spc`, backed
 macOS, Linux, and Windows; wasm stays on `c_malloc`/`c_free`). Every `sc_lk_*` allocation entry routes
 requests up to 16,384 bytes (40 size classes, direct table lookup up to 1,024 bytes, alignments up to
 4,096 bytes) through regular slabs, requests from 16,385 to 65,536 bytes (alignments up to 65,536 bytes)
-through a 64 KiB whole-slab medium tier, and larger or foreign blocks through the C allocator. A 4-slot
-per-thread arena MRU cache ahead of a 2-level radix bitmap separates slab pointers from foreign C
-pointers on free and realloc. Remote frees batch up to 32 blocks per slab client-side before one atomic
-CAS push; macOS arm64 reads its thread heap from `tpidrro_el0` after self-verifying the `pthread_key_create`
-offset. A freed block carries a mark in its second word so a double free aborts with a report, and thread
-exit (pthread key or FLS callback) flushes pending remote batches, retires empty slabs, and hands live
-slabs off for adoption. Excess empty slabs and `sc_lk_trim` (`Global::trim`) decommit pages back to the
-OS (`MADV_FREE_REUSABLE` on macOS, `MADV_DONTNEED` on Linux, `VirtualFree(MEM_DECOMMIT)` on Windows).
-`sc_lk_cache_hold` holds new slab allocations onto the C allocator while `std::testing::bench_sys`
-counts allocations.
+through a 64 KiB whole-slab medium tier, requests above 65,536 bytes through direct OS mappings
+(`mmap`/`munmap` on POSIX, `VirtualAlloc`/`VirtualFree` on Windows), and foreign blocks through the C
+allocator. A 4-slot per-thread arena MRU cache ahead of a 2-level radix bitmap separates slab pointers
+from large OS and foreign C pointers on free and realloc. Remote frees batch up to 32 blocks per slab
+client-side before one atomic CAS push; macOS arm64 reads its thread heap from `tpidrro_el0` after
+self-verifying the `pthread_key_create` offset. A freed block carries a mark in its second word so a
+double free aborts with a report, and thread exit (pthread key or FLS callback) flushes pending remote
+batches, retires empty slabs, and hands live slabs off for adoption. Excess empty slabs and
+`sc_lk_trim` (`Global::trim`) decommit pages back to the OS (`MADV_FREE_REUSABLE` on macOS,
+`MADV_DONTNEED` on Linux, `VirtualFree(MEM_DECOMMIT)` on Windows); `sc_lk_decommit_tail`
+(`Global::decommit_tail`) decommits unused page-aligned tails of large `> 64 KiB` allocations without
+freeing their virtual range (`MADV_FREE_REUSABLE` on macOS/iOS, `MADV_DONTNEED` on Linux/Android,
+`VirtualAlloc(MEM_RESET)` on Windows; no-op on wasm and blocks `<= 64 KiB`). `sc_lk_cache_hold` holds
+new slab and large-tier allocations onto the C allocator while `std::testing::bench_sys` counts
+allocations.
 
 ## Porting std to a new OS
 

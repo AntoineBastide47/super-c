@@ -761,6 +761,13 @@ extend Mangler {
         self.esc_seen = replace(v, mine);
     }
 
+    /// Exchange the type layout cache (`lay`) with `s`: a pooled one serves the shards in turn, its
+    /// layout results depending on the package alone.
+    pub(package) fn swap_layout(self: &mut Self, s: &mut lay::Svc) {
+        let mine = replace(&mut self.lay, lay::Svc::new(self.pkg));
+        self.lay = replace(s, mine);
+    }
+
     /// Build the package tables (`own_idx`, the extend rows) whole, for the manglers `new_like` makes of
     /// this one to read (`base`) instead of each building its own: every one depends on the package alone.
     pub(package) fn prepare_shared(self: &mut Self) {

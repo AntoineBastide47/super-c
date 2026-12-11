@@ -119,7 +119,7 @@ Kahn topo-sort with lowest-ID tiebreak.
   from concrete roots to discover instantiations (`has_reflect`/`has_zst_cond`/`has_lists`
   re-lower per instance; [instance-specialization.md](instance-specialization.md)).
 - `graph_inst_asserts` checks demanded generic `static_assert`s; then `Package::release_bodies`
-  frees every module's body arena ([syntax-ownership.md](syntax-ownership.md)).
+  frees any remaining releasable body arenas ([syntax-ownership.md](syntax-ownership.md)).
 - `TuEmit` (`src/emit/tu.spc`) renders TUs in parallel under `--jobs` (gated by
   `SC_BUILD_MEM_BUDGET`) directly into `CemitOut` buffers ([emission.md](emission.md)).
 - `DropCtx::apply_drops` prepares each body (elaborate re-lowered bodies -> Core IR inline ->

@@ -612,14 +612,26 @@ pub(package) fn arg_relays<G: RegGen>(g: &mut G) {
     l0.relay.truncate(0);
     l0.relayed.truncate(0);
     l0.relay_lo.truncate(0);
-    let mut us = Vector::<Value>::new();
-    let mut stores = Vector::<u32>::new();
+    let mut us = replace(&mut g.cr_mut().ar_us, Vector::<Value>::new());
+    let mut stores = replace(&mut g.cr_mut().ar_stores, Vector::<u32>::new());
     // The groups: per argument, its slot << 32 | its call; per store, its group << 32 | the store
     // (bit 31: a part's value). `covered`: per slot, the uses its groups account for.
-    let mut groups = Vector::<u64>::new();
-    let mut gst = Vector::<u64>::new();
-    let mut covered = Vector::<u32>::new();
-    covered.resize_default(b.slots.len());
+    let mut groups = replace(&mut g.cr_mut().ar_groups, Vector::<u64>::new());
+    let mut gst = replace(&mut g.cr_mut().ar_gst, Vector::<u64>::new());
+    let mut covered = replace(&mut g.cr_mut().ar_cov, Vector::<u32>::new());
+    defer {
+        let cr = g.cr_mut();
+        cr.ar_us = us;
+        cr.ar_stores = stores;
+        cr.ar_groups = groups;
+        cr.ar_gst = gst;
+        cr.ar_cov = covered;
+    }
+    us.truncate(0);
+    stores.truncate(0);
+    groups.truncate(0);
+    gst.truncate(0);
+    fill(&mut covered, b.slots.len(), 0);
     for k in 0..b.blocks.len() {
         let bk = b.blocks[k];
         for c in bk.start..bk.start + bk.len {
@@ -686,8 +698,11 @@ pub(package) fn arg_relays<G: RegGen>(g: &mut G) {
         return;
     }
     // Each slot's address uses: operands, call arguments and edge arguments.
-    let mut uses = Vector::<u32>::new();
-    uses.resize_default(b.slots.len());
+    let mut uses = replace(&mut g.cr_mut().ar_uses, Vector::<u32>::new());
+    defer {
+        g.cr_mut().ar_uses = uses;
+    }
+    fill(&mut uses, b.slots.len(), 0);
     for i in 0..ni {
         lv::each_use(b, b.insts[i], &mut us);
         for q in 0..us.len() {
@@ -1192,6 +1207,13 @@ pub(package) struct Core {
     pub(package) kwords: Vector<u64>,
     pub(package) cg_verify: bool,
     pub(package) vscratch: cgv::Scratch,
+    // Reused per-body scratch for `arg_relays`.
+    pub(package) ar_us: Vector<Value>,
+    pub(package) ar_stores: Vector<u32>,
+    pub(package) ar_groups: Vector<u64>,
+    pub(package) ar_gst: Vector<u64>,
+    pub(package) ar_cov: Vector<u32>,
+    pub(package) ar_uses: Vector<u32>,
 }
 
 extend Core {
@@ -1228,6 +1250,75 @@ extend Core {
             cg_verify: cgv::enabled(),
             vscratch: cgv::Scratch::new(),
         };
+    }
+
+    /// Rebind this pooled generator core to a new package and object, clearing all object-scoped state
+    /// while retaining per-body scratch vector capacities.
+    pub(package) fn rebind(self: &mut Self, pkg: &Package, o: &mut ob::Obj) {
+        self.err.clear();
+        self.o = o;
+        self.pkg = pkg;
+        self.ptr = pkg.ptr_bytes;
+        self.bp = null;
+        for i in 0..self.owner.len() {
+            self.owner[i] = NONE;
+        }
+        self.held = 0;
+        self.lock = 0;
+        self.tmps = 0;
+        self.fixed_busy = 0;
+        self.pos = 0;
+        self.spill_base = 0;
+        self.spill_top = 0;
+        self.free_slots.truncate(0);
+        self.tail_ok = false;
+        self.stubbing = false;
+        self.vregs = pkg.vec_regs;
+        self.stepping = false;
+        self.clob = ~0u64;
+        self.pin = 0;
+        self.csr = 0;
+        self.cur = 0;
+        self.btest_x = NONE;
+        self.btest_cc = 0;
+        self.tks = tick_syms(pkg);
+        self.cond = Cond { inst: NONE, cc: 0 };
+        self.pend = Cond { inst: NONE, cc: 0 };
+        self.into_store = NONE;
+        self.ret_load = NONE;
+        self.ist = 0;
+        self.max_align = 16;
+        self.sret_off = -1;
+        self.arr_at = NONE;
+        self.arr_blk = 0;
+        self.canary = -1;
+        self.stubs_out = false;
+        self.shrink = false;
+        self.shrink_bad = false;
+        self.no_shrink = false;
+        self.framing = false;
+        self.fat = NONE;
+        self.again = false;
+        self.prot = false;
+        self.opf = 0;
+        self.tail_ret = NONE;
+        self.osym.clear();
+        self.nlay = 0;
+        self.local = false;
+        self.copy_k = 0;
+        self.cs.clear();
+        self.kcon.truncate(0);
+        self.kwords.truncate(0);
+        self.cg_verify = cgv::enabled();
+    }
+
+    /// Clear transient pointers and object symbol maps before returning this core to a pool.
+    pub(package) fn unbind(self: &mut Self) {
+        self.o = null;
+        self.pkg = null;
+        self.bp = null;
+        self.osym.clear();
+        self.cs.clear();
     }
 
     pub(package) const fn p(self: &Self) &'static Package {

@@ -1119,7 +1119,7 @@ extend Pp {
             names: names_new(),
             hides: Hides::new(),
             macro_table: tab,
-            toks: Vector::<Tok>::with_capacity(1 << 16),
+            toks: Vector::<Tok>::with_capacity(2048),
             file_index: NONE,
             dir: NONE,
             found_dir: NONE,

@@ -145,6 +145,7 @@ struct ISec {
     pub(package) p0: u32,
     pub(package) pn: u32,
     pub(package) live: bool,
+    pub(package) split_rel: bool,
     pub(package) fold: u32,
 }
 
@@ -289,7 +290,16 @@ struct L {
     pub(package) tlv_start: u64, // the thread-local template's image offset
     pub(package) tlv: bool,
     pub(package) seq: Vector<u32>, // the input sections in the order the layout places them (`code_order`)
+    pub(package) split_rels: Vector<u8>, // relocations written by `split_sections`, separate from `blob` so `blob` never doubles
     pub(package) err: String,
+}
+
+@always_inline
+const fn rel_r32(l: &L, b: []u8, sc: ISec, off: usize) u32 {
+    if sc.split_rel {
+        return lu::r32(&l.split_rels, off);
+    }
+    return lu::r32(b, off);
 }
 
 /// Link `o`. False with the reason in `err` when it fails.
@@ -338,7 +348,7 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
         return false;
     }
     if o.dead_strip {
-        split_sections(l, blob);
+        split_sections(l, blob.as_slice());
     }
     let b = blob.as_slice();
     if !load_libraries(l, o, &kinds, &found) || !finish_symbols(l) {
@@ -442,6 +452,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                         p0: lu::NONE,
                         pn: 0,
                         live: true,
+                        split_rel: false,
                         fold: lu::NONE,
                     },
                 );
@@ -866,7 +877,7 @@ fn scan_relocations(l: &mut L, b: []u8) bool {
         }
         let f = l.files[sc.file as usize];
         for r in 0..sc.nreloc as usize {
-            let w1 = lu::r32(b, sc.reloff + 8 * r + 4);
+            let w1 = rel_r32(l, b, sc, sc.reloff + 8 * r + 4);
             let ty = w1 >> 28;
             if (w1 >> 27 & 1) == 0 || ty == R_ADDEND {
                 continue;
@@ -936,7 +947,23 @@ const fn splittable(l: &L, sc: ISec) bool {
 // (`N_ALT_ENTRY`), and reaches the next one. Each part becomes an input section after the existing ones,
 // its relocations copied to the end of `blob` with addresses from its own start; the split section keeps
 // its range of parts.
-fn split_sections(l: &mut L, blob: &mut Vector<u8>) {
+fn split_sections(l: &mut L, b: []u8) {
+    let mut est_rels: usize = 0;
+    for fi in 0..l.files.len() {
+        let f = l.files[fi];
+        if !f.subs {
+            continue;
+        }
+        for s in f.sec0..f.sec0 + f.nsec {
+            let sc = l.secs[s as usize];
+            if splittable(l, sc) {
+                est_rels += sc.nreloc as usize;
+            }
+        }
+    }
+    if est_rels != 0 {
+        l.split_rels.reserve_exact(8 * est_rels);
+    }
     let mut cuts = Vector::<u64>::new();
     let mut pidx = Vector::<u32>::new();
     let mut at = Vector::<u32>::new();
@@ -995,7 +1022,7 @@ fn split_sections(l: &mut L, blob: &mut Vector<u8>) {
             at.resize_default(np + 1);
             pidx.truncate(0);
             for r in 0..nrel {
-                let a = sc.addr + lu::r32(blob.as_slice(), sc.reloff + 8 * r) as u64;
+                let a = sc.addr + lu::r32(b, sc.reloff + 8 * r) as u64;
                 let mut q = lu::NONE;
                 if a >= cuts[0] && a < sc.addr + sc.size {
                     let lo = lu::bsearch(1, np, |m: usize| cuts[m] <= a) - 1;
@@ -1007,8 +1034,8 @@ fn split_sections(l: &mut L, blob: &mut Vector<u8>) {
             for i in 0..np {
                 at[i + 1] += at[i];
             }
-            let rel = blob.len();
-            blob.resize_default(rel + 8 * at[np] as usize);
+            let rel = l.split_rels.len();
+            l.split_rels.resize_default(rel + 8 * at[np] as usize);
             put.truncate(0);
             for i in 0..np {
                 put.push(at[i]);
@@ -1018,11 +1045,11 @@ fn split_sections(l: &mut L, blob: &mut Vector<u8>) {
                 if q == lu::NONE {
                     continue;
                 }
-                let w0 = lu::r32(blob.as_slice(), sc.reloff + 8 * r);
-                let w1 = lu::r32(blob.as_slice(), sc.reloff + 8 * r + 4);
+                let w0 = lu::r32(b, sc.reloff + 8 * r);
+                let w1 = lu::r32(b, sc.reloff + 8 * r + 4);
                 let dst = rel + 8 * put[q as usize] as usize;
-                lu::p32(blob, dst, w0 - (cuts[q as usize] - sc.addr) as u32);
-                lu::p32(blob, dst + 4, w1);
+                lu::p32(&mut l.split_rels, dst, w0 - (cuts[q as usize] - sc.addr) as u32);
+                lu::p32(&mut l.split_rels, dst + 4, w1);
                 put[q as usize] += 1;
             }
             let p0 = l.secs.len() as u32;
@@ -1039,6 +1066,7 @@ fn split_sections(l: &mut L, blob: &mut Vector<u8>) {
                 pc.off = sc.off + (lo - sc.addr) as usize;
                 pc.reloff = rel + 8 * at[i] as usize;
                 pc.nreloc = at[i + 1] - at[i];
+                pc.split_rel = true;
                 l.secs.push(pc);
             }
             let c = l.secs.index_mut(s as usize);
@@ -1072,8 +1100,8 @@ extend L as lu::GcHost {
         let sc = self.secs[s as usize];
         let f = self.files[sc.file as usize];
         for r in 0..sc.nreloc as usize {
-            let w0 = lu::r32(b, sc.reloff + 8 * r);
-            let w1 = lu::r32(b, sc.reloff + 8 * r + 4);
+            let w0 = rel_r32(self, b, sc, sc.reloff + 8 * r);
+            let w1 = rel_r32(self, b, sc, sc.reloff + 8 * r + 4);
             let ty = w1 >> 28;
             if ty == R_ADDEND {
                 continue;
@@ -1165,8 +1193,8 @@ extend<'a> MachoFold<'a> as lu::FoldHost {
         let sc = self.l.secs[s as usize];
         let f = self.l.files[sc.file as usize];
         for r in 0..sc.nreloc as usize {
-            let w0 = lu::r32(b, sc.reloff + 8 * r);
-            let w1 = lu::r32(b, sc.reloff + 8 * r + 4);
+            let w0 = rel_r32(self.l, b, sc, sc.reloff + 8 * r);
+            let w1 = rel_r32(self.l, b, sc, sc.reloff + 8 * r + 4);
             let mut fr = lu::FoldRel { off: w0, kind: w1 & 0xFF000000, part: lu::FOLD_NONE, tgt: 0, val: 0 };
             if w1 >> 28 == R_ADDEND {
                 fr.kind = w1;
@@ -1231,8 +1259,8 @@ fn fold_code(l: &mut L, b: []u8, jobs: u32, taken: &Vector<u8>) {
         }
         let f = l.files[sc.file as usize];
         for r in 0..sc.nreloc as usize {
-            let w0 = lu::r32(b, sc.reloff + 8 * r);
-            let w1 = lu::r32(b, sc.reloff + 8 * r + 4);
+            let w0 = rel_r32(l, b, sc, sc.reloff + 8 * r);
+            let w1 = rel_r32(l, b, sc, sc.reloff + 8 * r + 4);
             if w0 % 32 != 0 {
                 continue;
             }
@@ -1815,8 +1843,8 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err:
     let mut sub: u64 = 0;
     let mut has_sub = false;
     for r in 0..sc.nreloc as usize {
-        let w0 = lu::r32(b, sc.reloff + 8 * r);
-        let w1 = lu::r32(b, sc.reloff + 8 * r + 4);
+        let w0 = rel_r32(l, b, sc, sc.reloff + 8 * r);
+        let w1 = rel_r32(l, b, sc, sc.reloff + 8 * r + 4);
         let off = w0 as u64;
         let symnum = w1 & 0xFFFFFF;
         let pcrel = (w1 >> 24 & 1) != 0;
@@ -2031,8 +2059,8 @@ fn collect_unwind(l: &mut L, b: []u8) bool {
         }
         let f = l.files[sc.file as usize];
         for r in 0..sc.nreloc as usize {
-            let w0 = lu::r32(b, sc.reloff + 8 * r);
-            let w1 = lu::r32(b, sc.reloff + 8 * r + 4);
+            let w0 = rel_r32(l, b, sc, sc.reloff + 8 * r);
+            let w1 = rel_r32(l, b, sc, sc.reloff + 8 * r + 4);
             let off = w0 as usize;
             if off % 32 != 0 {
                 l.err.format_into(

@@ -66,3 +66,15 @@ aborts. `--quiet` drops per-test `ok`/`skipped` lines while keeping failures and
   (`.github/actions/test-durations*`), alongside `ci/gate.sh --core`, x86-64 SIMD level jobs,
   and the Linux clang `compare` job. Only Release runs on `main` merge object-cache deltas
   (`.github/actions/cache-save/delta.py`).
+
+## Monitoring CI
+
+- For the latest `release.yml` run, start `sh ci/wait-run.sh` directly in the background without
+  running `gh run list` or `git log` first. Pass `[run-id]` only for a specific or
+  non-`release.yml` run. It returns when the run ends with conclusion, failed jobs, and failure
+  reports.
+- To find the ID of another workflow or a just-dispatched run, query
+  `gh run list --workflow=<file> --branch=<branch> --limit=1 --json databaseId,createdAt` and
+  confirm `createdAt` is after the dispatch.
+- Read CI logs only through `ci/wait-run.sh` output or `gh run view <id> --log-failed` filtered
+  with `grep`; never print a whole job log.

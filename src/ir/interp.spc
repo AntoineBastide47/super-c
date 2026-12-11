@@ -1140,6 +1140,7 @@ pub(package) struct Interp {
     pub(package) pa_top: tok::Span,
     // The objects a prove run made for its by-reference arguments (`prove_run`).
     pa_refs: Vector<u32>,
+    pa_args: Vector<IVal>,
 }
 
 pub(package) fn interp_new(pkg: *const loader::Package) Interp {
@@ -1790,6 +1791,7 @@ extend Interp {
         self.live_slots += adopt;
         if len > cur {
             let c0 = unsafe (*o).slots.capacity();
+            unsafe (*o).slots.reserve_exact((len - cur) as usize);
             let mut i = cur;
             while i < len {
                 unsafe (*o).slots.push(none());
@@ -10648,7 +10650,8 @@ extend Interp {
         self.pa_on = true;
         self.max_steps = steps;
         self.pa_refs.clear();
-        let mut av = Vector::<IVal>::with_capacity(args.len());
+        let mut av = replace(&mut self.pa_args, Vector::<IVal>::new());
+        av.clear();
         for i in 0..args.len() {
             let v = *args.at(i);
             if i < 64 && (refs >> i as u64 & 1) != 0 {
@@ -10678,6 +10681,7 @@ extend Interp {
                 PR_REFUSED
             };
         }
+        self.pa_args = av;
         self.pa_on = false;
         self.failed = false;
         self.eng_leave();

@@ -134,7 +134,14 @@ extend CaptureStore {
 
     /// The parameters of every kept function body of `keep` that may escape.
     pub(package) fn build(self: &mut Self, pkg: *const loader::Package, keep: &irl::Keep) {
-        for i in 0..keep.kept.len() {
+        let nk = keep.kept.len();
+        self.ix.reserve(nk);
+        self.esc.reserve(nk);
+        self.ret.reserve(nk);
+        self.rlen.reserve(nk);
+        self.grp.reserve(nk);
+        self.src.reserve(nk);
+        for i in 0..nk {
             let b = &keep.kept.at(i).body;
             if b.owner.node == NODE_NONE || Ast::in_body(b.owner.node) {
                 continue;
@@ -160,10 +167,18 @@ extend CaptureStore {
         // `first`). Past the bound on rescans, every result may point into every parameter. Then one scan
         // per body finds its escapes and call edges under the final results.
         let n = self.esc.len();
-        let mut pairs = Vector::<u64>::new(); // entry << 32 | calling body
+        let mut total_blks: usize = 0;
+        for x in 0..n {
+            if self.src[x] != ir::IR_NONE {
+                total_blks += keep.kept.at(self.src[x] as usize).body.blocks_len();
+            }
+        }
+        self.blk.reserve(n);
+        self.tgt.reserve(total_blks);
+        let mut pairs = Vector::<u64>::with_capacity(n * 2 + 16); // entry << 32 | calling body
         let mut queued = Vector::<bool>::new();
         queued.resize_default(n);
-        let mut rescan = Vector::<u32>::new();
+        let mut rescan = Vector::<u32>::with_capacity(n);
         let mut views = Vector::<u32>::new(); // the entries whose body returns a prelude view
         for x in 0..n {
             self.blk.push(self.tgt.len() as u32);
@@ -203,7 +218,7 @@ extend CaptureStore {
         for e in 0..n {
             first.set(e + 1, first[e + 1] + first[e]);
         }
-        let mut edges = Vector::<Edge>::new();
+        let mut edges = Vector::<Edge>::with_capacity(n * 4 + 16);
         let mut held = Vector::<u64>::new();
         let mut budget = RET_SCANS * n;
         while rescan.len() != 0 {
@@ -275,7 +290,7 @@ extend CaptureStore {
             }
         }
         // The edges by the entry they run (`into`, from `efirst`), for the worklist.
-        let mut into = Vector::<u64>::new(); // entry << 32 | edge
+        let mut into = Vector::<u64>::with_capacity(edges.len()); // entry << 32 | edge
         for e in 0..edges.len() {
             into.push(edges[e].to as u64 << 32 | e as u64);
         }
@@ -314,6 +329,11 @@ extend CaptureStore {
                 }
             }
         }
+        // Build-only indices have no reader once `esc`, `ret`, and `rlen` are finalized.
+        self.grp = Vector::<u32>::new();
+        self.src = Vector::<u32>::new();
+        self.blk = Vector::<u32>::new();
+        self.tgt = Vector::<u32>::new();
     }
 
     // A new entry for kept body `src` (IR_NONE: a group): nothing escapes or returns yet.

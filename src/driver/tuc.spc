@@ -32,6 +32,7 @@ import stdlib;
 import build_system::ext as ext;
 import lir::ct as lct;
 import lexer::lexer as lex;
+import lexer::token as tok;
 import graph::instances as ig;
 import graph::items as gitems;
 import lir::ocache as oc;
@@ -286,10 +287,17 @@ pub(package) fn shapes(p: &loader::Package, gen_root: str) Shapes {
                 continue;
             }
             let b = a.ext(id as NodeId).function.body;
-            if b != NODE_NONE && (Ast::in_body(b) || a.past_decls(b)) && a.valid(b) {
-                let bs = a.at_const(b).span;
-                s.fns.push(m as u64 << 32 | id as u64);
-                s.blk.push(bs.start as u64 << 32 | bs.end as u64);
+            if b != NODE_NONE && (Ast::in_body(b) || a.past_decls(b)) {
+                if a.valid(b) {
+                    let bs = a.at_const(b).span;
+                    s.fns.push(m as u64 << 32 | id as u64);
+                    s.blk.push(bs.start as u64 << 32 | bs.end as u64);
+                } else if Ast::in_body(b) {
+                    if let Some(sp) = a.body_spans.get(&b) {
+                        s.fns.push(m as u64 << 32 | id as u64);
+                        s.blk.push(*sp);
+                    }
+                }
             }
         }
         s.kh.set(m, h);
@@ -415,6 +423,7 @@ fn shapes_finish(p: &loader::Package, s: &mut Shapes, oraw: &Vector<u64>, otok: 
     s.tok.resize_default(n);
     let mut sp = Vector::<u64>::new();
     let mut text = String::new();
+    let mut toks = Vector::<tok::Token>::new();
     for m in 0..n {
         if !p.modules[m].has_ast {
             continue;
@@ -435,7 +444,7 @@ fn shapes_finish(p: &loader::Package, s: &mut Shapes, oraw: &Vector<u64>, otok: 
                     text.push_str(" {} ");
                 },
             );
-            th = token_hash(FNV_BASIS, &mut text);
+            th = token_hash(FNV_BASIS, &mut text, &mut toks);
         }
         s.tok.set(m, th);
         s.mh.set(m, fnv_mix(s.kh[m], th));
@@ -467,6 +476,7 @@ fn item_toks(
     let mut pm = Vector::<u64>::new();
     let mut ord = Vector::<u64>::new();
     let mut hs = Vector::<u64>::new();
+    let mut toks = Vector::<tok::Token>::new();
     for m in 0..n {
         if !p.modules[m].has_ast {
             continue;
@@ -525,6 +535,8 @@ fn item_toks(
         }
         ord.sort();
         let mut lx = lex::Lexer::new(&mut text, "");
+        toks.clear();
+        lx.tokens = replace(&mut toks, Vector::<tok::Token>::new());
         lx.scan_tokens();
         let b = lx.bytes;
         let mut h = FNV_BASIS;
@@ -574,6 +586,7 @@ fn item_toks(
                 r -= 1;
             }
         }
+        toks = lx.take_tokens();
         let th = if same {
             otok[m]
         } else {
@@ -606,8 +619,10 @@ fn tok_owner(p: &loader::Package, a: &Ast, src: str, c: usize, o: usize) loader:
 
 // `h` continued over the tokens of `text` (their kinds and spellings): a comment or a change of spacing
 // leaves it as it is.
-fn token_hash(h0: u64, text: &mut String) u64 {
+fn token_hash(h0: u64, text: &mut String, toks: &mut Vector<tok::Token>) u64 {
     let mut lx = lex::Lexer::new(text, "");
+    toks.clear();
+    lx.tokens = replace(toks, Vector::<tok::Token>::new());
     lx.scan_tokens();
     let mut h = h0;
     let b = lx.bytes;
@@ -615,6 +630,7 @@ fn token_hash(h0: u64, text: &mut String) u64 {
         let t = lx.tokens[i];
         h = fnv_cont(fnv_mix(h, t.kind() as u64), b.slice(t.start() as usize, t.end() as usize));
     }
+    *toks = lx.take_tokens();
     return h;
 }
 

@@ -180,14 +180,45 @@ fn sec_names<'a>(o: &'a ob::Obj, k: u8, sect: &mut str<'a>, seg: &mut str<'a>) u
     return S_THREAD_LOCAL_VARIABLES;
 }
 
-/// Write object `o` as a Mach-O arm64 object into `out`.
-pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
+/// Reusable scratch buffers for `write_with`, avoiding 18 per-object vector allocations.
+pub(package) struct MachoScratch {
+    e: Vector<u8>,
+    z: Vector<u8>,
+    tv: Vector<u8>,
+    tv_rel: Vector<ob::ORel>,
+    zf: Vector<bool>,
+    kinds: Vector<u8>,
+    secno: Vector<u8>,
+    addr: Vector<u64>,
+    foff: Vector<u32>,
+    dbg: Vector<bool>,
+    rat: Vector<u32>,
+    rix: Vector<u32>,
+    rfill: Vector<u32>,
+    rel_off: Vector<u32>,
+    rel_n: Vector<u32>,
+    relbytes: Vector<u8>,
+    order: Vector<u32>,
+    symix: Vector<u32>,
+    strs: Vector<u8>,
+    nl: Vector<u8>,
+}
+
+extend MachoScratch {
+    pub(package) const fn new() MachoScratch {
+        return MachoScratch {};
+    }
+}
+
+/// Write object `o` as a Mach-O arm64 object into `out`, reusing `sc`'s buffers across objects.
+pub(package) fn write_with(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch) {
     // The functions' compact unwind entries, which the linker turns into `__unwind_info`: each one's
     // address, size and encoding, no personality and no language data.
     if o.frames.len() != 0 {
         let cu = o.own_section("__LD,__compact_unwind,regular,debug");
         let _ = o.align(cu, 3);
-        let mut e = Vector::<u8>::with_capacity(32);
+        let e = &mut sc.e;
+        e.reserve(32);
         for f in 0..o.frames.len() {
             let fr = o.frames[f];
             if fr.compact == 0 {
@@ -195,12 +226,12 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
             }
             let at = o.secs[cu as usize].bytes.len() as u32;
             e.truncate(0);
-            ob::w64(&mut e, 0);
-            ob::w32(&mut e, fr.size);
-            ob::w32(&mut e, fr.compact);
-            ob::w64(&mut e, 0);
-            ob::w64(&mut e, 0);
-            o.put(cu, &e);
+            ob::w64(e, 0);
+            ob::w32(e, fr.size);
+            ob::w32(e, fr.compact);
+            ob::w64(e, 0);
+            ob::w64(e, 0);
+            o.put(cu, e.as_slice());
             o.reloc(cu, a::R_ABS64, at, fr.sym, fr.off);
         }
     }
@@ -210,14 +241,15 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
     if o.calls.len() != 0 {
         cg = o.own_section(format("__DWARF,{},regular,debug", ob::CALLS_MACHO).as_str());
         let _ = o.align(cg, 2);
-        let mut z = Vector::<u8>::new();
-        z.resize_default(12 * o.calls.len());
-        o.put(cg, &z);
+        sc.z.assign_fill(12 * o.calls.len(), 0);
+        o.put(cg, &sc.z);
     }
     // Thread-local variables: the descriptors section, the variable symbols moved onto it, their values
     // under new local symbols.
-    let mut tv = Vector::<u8>::new();
-    let mut tv_rel = Vector::<ob::ORel>::new();
+    let tv = &mut sc.tv;
+    tv.clear_copy();
+    let tv_rel = &mut sc.tv_rel;
+    tv_rel.clear_copy();
     let ns0 = o.syms.len();
     let mut boot = NONE32;
     for k in 0..ns0 {
@@ -248,11 +280,14 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
     // The sections present, in kind order; the descriptors after the initialized ones, the zero-filled
     // ones (from `nfile` on) last.
     let ns = o.secs.len();
-    let mut zf = Vector::<bool>::with_capacity(ns);
+    let zf = &mut sc.zf;
+    zf.clear_copy();
+    zf.reserve(ns);
     for k in 0..ns {
         zf.push(zerofill(o, k as u8));
     }
-    let mut kinds = Vector::<u8>::new();
+    let kinds = &mut sc.kinds;
+    kinds.clear_copy();
     for k in 0..ns {
         if o.secs[k].size != 0 && !zf[k] {
             kinds.push(k as u8);
@@ -269,8 +304,8 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
     }
     let nsect = kinds.len() as u32;
     // Section number (1-based) of each kind.
-    let mut secno = Vector::<u8>::new();
-    secno.resize_default(secno.len() + 256);
+    let secno = &mut sc.secno;
+    secno.assign_fill(256, 0);
     for i in 0..kinds.len() {
         secno[kinds[i] as usize] = (i + 1) as u8;
     }
@@ -280,13 +315,15 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
     let cmds: u32 = seg_sz + 24 + 24 + 80;
     // A section's file offset is the segment's plus its address, so the segment starts at the largest
     // alignment of a section with bytes.
-    let mut addr = Vector::<u64>::new();
-    let mut foff = Vector::<u32>::new();
+    let addr = &mut sc.addr;
+    addr.clear_copy();
+    let foff = &mut sc.foff;
+    foff.clear_copy();
     let mut va: u64 = 0;
     let mut fal: u64 = 1;
     for i in 0..kinds.len() {
         let k = kinds[i];
-        let (size, al) = sec_size(o, &tv, k);
+        let (size, al) = sec_size(o, tv, k);
         let a = 1u64 << al as u64;
         va = va + a - 1 & ~(a - 1);
         addr.push(va);
@@ -299,13 +336,13 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
     // An absolute pointer's addend is the bytes it relocates. An address in a debug section holds the
     // object's own address of its target and relocates against the target's section, as `dsymutil` maps
     // it. One pass also lists each section's relocations in order (`rat`, `rix`).
-    let mut dbg = Vector::<bool>::new();
-    dbg.resize_default(ns);
+    let dbg = &mut sc.dbg;
+    dbg.assign_fill(ns, false);
     for k in ob::S_COUNT as usize..ns {
         dbg[k] = o.secs[k].name.as_str().starts_with("__DWARF,");
     }
-    let mut rat = Vector::<u32>::new();
-    rat.resize_default(ns + 1);
+    let rat = &mut sc.rat;
+    rat.assign_fill(ns + 1, 0);
     for r in 0..o.rels.len() {
         let x = o.rels[r];
         rat[x.sec as usize + 1] += 1;
@@ -326,9 +363,12 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
     for k in 0..ns {
         rat[k + 1] += rat[k];
     }
-    let mut rix = Vector::<u32>::new();
+    let rix = &mut sc.rix;
+    rix.clear_copy();
     rix.resize_default(o.rels.len());
-    let mut rfill = rat.clone();
+    let rfill = &mut sc.rfill;
+    rfill.clear_copy();
+    rfill.extend_copy(rat);
     for r in 0..o.rels.len() {
         let s = o.rels[r].sec as usize;
         rix[rfill[s] as usize] = r as u32;
@@ -340,17 +380,22 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
         if i >= nfile {
             foff.push(0);
         } else {
-            let (size, _al) = sec_size(o, &tv, k);
+            let (size, _al) = sec_size(o, tv, k);
             foff.push((data_start + addr[i]) as u32);
             filesz = addr[i] + size;
         }
     }
     // Relocations per section, then the symbol table and the strings.
-    let mut rel_off = Vector::<u32>::new();
-    let mut rel_n = Vector::<u32>::new();
-    let mut relbytes = Vector::<u8>::new();
+    let rel_off = &mut sc.rel_off;
+    rel_off.clear_copy();
+    let rel_n = &mut sc.rel_n;
+    rel_n.clear_copy();
+    let relbytes = &mut sc.relbytes;
+    relbytes.clear_copy();
     // Symbol order: locals, defined globals, undefined; each group in symbol order.
-    let mut order = Vector::<u32>::new();
+    let order = &mut sc.order;
+    order.clear_copy();
+    order.reserve(o.syms.len());
     let mut nloc: u32 = 0;
     let mut next: u32 = 0;
     for pass in 0..3 {
@@ -373,7 +418,8 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
             }
         }
     }
-    let mut symix = Vector::<u32>::new();
+    let symix = &mut sc.symix;
+    symix.clear_copy();
     symix.resize_default(o.syms.len());
     for i in 0..order.len() {
         symix[order[i] as usize] = i as u32;
@@ -381,30 +427,33 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
     if cg != ob::NOSEC {
         let cb = o.secs.index_mut(cg as usize);
         cb.bytes.truncate(0);
-        ob::put_calls(&mut cb.bytes, &o.calls, &symix);
+        ob::put_calls(&mut cb.bytes, &o.calls, symix);
     }
     let reloc_start = data_start + filesz + 7 & ~7u64;
-    relbytes.reserve_exact(8 * (o.rels.len() + tv_rel.len()));
+    let need_rel = 8 * (o.rels.len() + tv_rel.len());
+    if relbytes.capacity() < need_rel {
+        relbytes.reserve_exact(need_rel - relbytes.len());
+    }
     for i in 0..kinds.len() {
         let k = kinds[i];
         rel_off.push((reloc_start + relbytes.len() as u64) as u32);
         let n0 = relbytes.len();
         if k == TV {
             for r in 0..tv_rel.len() {
-                put_rel(&mut relbytes, tv_rel[r], &symix);
+                put_rel(relbytes, tv_rel[r], symix);
             }
         } else {
             for q in rat[k as usize]..rat[k as usize + 1] {
                 let x = o.rels[rix[q as usize] as usize];
                 if dbg[k as usize] {
                     // Against the section: its number, not extern.
-                    ob::w32(&mut relbytes, x.off);
+                    ob::w32(relbytes, x.off);
                     ob::w32(
-                        &mut relbytes,
+                        relbytes,
                         secno[o.syms[x.sym as usize].sec as usize] as u32 | 3u32 << 25 | RT_UNSIGNED << 28,
                     );
                 } else {
-                    put_rel(&mut relbytes, x, &symix);
+                    put_rel(relbytes, x, symix);
                 }
             }
         }
@@ -416,14 +465,18 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
     for i in 0..order.len() {
         nstr += o.name_of(order[i]).len() + 2;
     }
-    let mut strs = Vector::<u8>::with_capacity(nstr);
+    let strs = &mut sc.strs;
+    strs.clear_copy();
+    strs.reserve(nstr);
     strs.push(b' ');
     strs.push(0);
-    let mut nl = Vector::<u8>::with_capacity(16 * order.len());
+    let nl = &mut sc.nl;
+    nl.clear_copy();
+    nl.reserve(16 * order.len());
     for i in 0..order.len() {
         let k = order[i];
         let y = o.syms[k as usize];
-        ob::w32(&mut nl, strs.len() as u32);
+        ob::w32(nl, strs.len() as u32);
         strs.push(b'_');
         let s = o.name_of(k);
         for j in 0..s.len() {
@@ -433,8 +486,8 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
         if y.sec == ob::NOSEC {
             nl.push(N_EXT);
             nl.push(0);
-            ob::w16(&mut nl, 0);
-            ob::w64(&mut nl, 0);
+            ob::w16(nl, 0);
+            ob::w64(nl, 0);
         } else {
             let si = secno[y.sec as usize];
             nl.push(
@@ -446,14 +499,14 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
             );
             nl.push(si);
             ob::w16(
-                &mut nl,
+                nl,
                 ast::pick((y.flags & ob::SF_USED) != 0, N_NO_DEAD_STRIP, 0) | ast::pick(
                     (y.flags & ob::SF_WEAK) != 0,
                     N_WEAK_DEF,
                     0,
                 ) | ast::pick((y.flags & ob::SF_ALT) != 0, N_ALT_ENTRY, 0),
             );
-            ob::w64(&mut nl, addr[(si - 1) as usize] + y.off);
+            ob::w64(nl, addr[(si - 1) as usize] + y.off);
         }
     }
     while strs.len() % 8 != 0 {
@@ -462,7 +515,7 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
     let stroff = symoff + nl.len() as u64;
     // The header and load commands.
     out.truncate(0);
-    out.reserve((stroff + strs.len() as u64) as usize);
+    out.reserve_exact((stroff + strs.len() as u64) as usize);
     ob::w32(out, MH_MAGIC_64);
     ob::w32(out, CPU_TYPE_ARM64);
     ob::w32(out, 0);
@@ -487,7 +540,7 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
         let mut sect: str = "";
         let mut seg: str = "";
         let fl = sec_names(o, k, &mut sect, &mut seg);
-        let (size, al) = sec_size(o, &tv, k);
+        let (size, al) = sec_size(o, tv, k);
         ob::put_padded(out, sect, 16);
         ob::put_padded(out, seg, 16);
         ob::w64(out, addr[i]);
@@ -539,16 +592,16 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
         }
         ob::pad(out, foff[i]);
         if k == TV {
-            out.extend_from_slice(&tv);
+            out.extend_from_slice(tv.as_slice());
         } else {
             let b = &o.secs[k as usize].bytes;
             out.extend_from_slice(b.as_slice());
         }
     }
     ob::pad(out, reloc_start);
-    out.extend_from_slice(&relbytes);
-    out.extend_from_slice(&nl);
-    out.extend_from_slice(&strs);
+    out.extend_from_slice(relbytes.as_slice());
+    out.extend_from_slice(nl.as_slice());
+    out.extend_from_slice(strs.as_slice());
 }
 
 // Whether section `k` of `o` is zero-filled: no bytes in the file.

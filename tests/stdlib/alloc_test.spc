@@ -712,3 +712,58 @@ fn global_multi_arena_working_set() {
     }
     Global::trim();
 }
+
+@test
+fn global_large_os_tier() {
+    let mut g = Global {};
+    let mut live = Vector::<Block<Global>>::new();
+    let sizes: [usize; 6] = [65537, 98304, 131072, 262144, 1048576, 4194304];
+    for i in 0usize..6 {
+        let tag = (i * 29 + 7) as u8;
+        let b = take(&mut g, sizes[i], 16, tag);
+        assert(b.ptr != null, "large OS tier alloc succeeds");
+        assert(disjoint(&live, &b), "large blocks do not overlap");
+        unsafe *(b.ptr as *mut u64) = 0xCAFEBABE00000000u64 | i as u64;
+        unsafe *(b.ptr as *mut u8 + sizes[i] - 1) = tag;
+        live.push(b);
+    }
+    let aligned = take(&mut g, 131072, 65536, 91);
+    assert(aligned.ptr != null, "64 KiB aligned large alloc succeeds");
+    assert_eq(aligned.ptr as usize % 65536, 0);
+    unsafe *(aligned.ptr as *mut u8) = 91;
+    unsafe *(aligned.ptr as *mut u8 + 131071) = 92;
+    give(&mut g, aligned);
+    // Realloc large -> same-page grow -> larger mapping -> medium -> slab.
+    let mut cur = take(&mut g, 100000, 16, 42);
+    fill(&cur);
+    cur = resize(&mut g, cur, 102000, 43);
+    assert(intact(cur.ptr, 100000, 42), "same-page large grow keeps bytes");
+    fill(&cur);
+    cur = resize(&mut g, cur, 300000, 44);
+    assert(intact(cur.ptr, 102000, 43), "cross-mapping large grow keeps bytes");
+    fill(&cur);
+    cur = resize(&mut g, cur, 32768, 45);
+    assert(intact(cur.ptr, 32768, 44), "large to medium shrink keeps bytes");
+    cur = resize(&mut g, cur, 256, 46);
+    assert(intact(cur.ptr, 256, 44), "medium to slab shrink keeps bytes");
+    give(&mut g, cur);
+    while let Some(b) = live.pop() {
+        let tag = b.tag;
+        assert_eq(unsafe *(b.ptr as *mut u8 + b.size - 1), tag);
+        give(&mut g, b);
+    }
+    // Exercise LARGE_TAB rehash and tombstone reclamation (> 512 * 0.7 = 358 slots).
+    let mut churn = Vector::<Block<Global>>::with_capacity(420);
+    for i in 0usize..420 {
+        let b = take(&mut g, 70000, 16, (i & 0xFF) as u8);
+        unsafe *(b.ptr as *mut u64) = i as u64 ^ 0x13579BDF2468ACE0;
+        churn.push(b);
+    }
+    let mut idx = churn.len();
+    while let Some(b) = churn.pop() {
+        idx -= 1;
+        assert_eq(unsafe *(b.ptr as *mut u64), idx as u64 ^ 0x13579BDF2468ACE0);
+        give(&mut g, b);
+    }
+    Global::trim();
+}

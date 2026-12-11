@@ -106,13 +106,27 @@ extend GateTable {
     }
 
     fn shrink(self: &mut Self, max_cap: usize) {
+        let old_len = self.len;
         self.len = 0;
         if self.cap > max_cap {
-            self.buf = Vector::<GateSlot>::new();
-            self.ptr = null;
-            self.cap = 0;
-            self.now = 1;
-            self.shift = 64;
+            const VA_CAP: usize = 64 * 1024 * 1024;
+            let cap_bytes = self.buf.capacity() * sizeof(GateSlot);
+            if cap_bytes > VA_CAP {
+                self.buf = Vector::<GateSlot>::new();
+                self.ptr = null;
+                self.cap = 0;
+                self.now = 1;
+                self.shift = 64;
+                return;
+            }
+            // Decommit physical tail pages past 256 KiB while keeping `self.cap` intact: `MADV_FREE_REUSABLE`
+            // either keeps stale `stamp < self.now` or zeroes `stamp == 0 != self.now`, so every slot stays empty.
+            self.clear();
+            let used_bytes = self.cap * sizeof(GateSlot);
+            if old_len > 4096 && used_bytes > 262144 {
+                let dirty_end = (used_bytes + 65535 & ~65535usize).min(cap_bytes);
+                Global::decommit_tail(self.buf.as_mut_ptr(), 262144, dirty_end);
+            }
             return;
         }
         self.clear();
@@ -288,12 +302,29 @@ extend Cnf {
     @noinline
     fn grow_lits(self: &mut Self, extra: usize) {
         let need = self.lits_len + extra;
+        let cap = self.lits.capacity();
         let mut nc = self.lits_cap * 2;
-        if nc < 256 {
-            nc = 256;
+        if nc < 2048 {
+            nc = 2048;
         }
         if nc < need {
             nc = need;
+        }
+        let soft_max = CNF_MAX + 65536;
+        if need <= soft_max && nc > soft_max {
+            nc = soft_max;
+        }
+        if need > cap {
+            let mut alloc = cap * 2;
+            if alloc < nc {
+                alloc = nc;
+            }
+            if need <= soft_max && alloc > soft_max {
+                alloc = soft_max;
+            }
+            self.lits.reserve_exact(alloc - self.lits.len());
+        } else if nc > cap {
+            nc = cap;
         }
         self.lits.resize_default(nc);
         self.lits_cap = nc;
@@ -303,12 +334,29 @@ extend Cnf {
     @noinline
     fn grow_ends(self: &mut Self, extra: usize) {
         let need = self.ends_len + extra;
+        let cap = self.ends.capacity();
         let mut nc = self.ends_cap * 2;
-        if nc < 128 {
-            nc = 128;
+        if nc < 512 {
+            nc = 512;
         }
         if nc < need {
             nc = need;
+        }
+        let soft_max = (CNF_MAX >> 1) + 16384;
+        if need <= soft_max && nc > soft_max {
+            nc = soft_max;
+        }
+        if need > cap {
+            let mut alloc = cap * 2;
+            if alloc < nc {
+                alloc = nc;
+            }
+            if need <= soft_max && alloc > soft_max {
+                alloc = soft_max;
+            }
+            self.ends.reserve_exact(alloc - self.ends.len());
+        } else if nc > cap {
+            nc = cap;
         }
         self.ends.resize_default(nc);
         self.ends_cap = nc;
@@ -335,26 +383,19 @@ extend Cnf {
     }
 
     pub(package) fn shrink(self: &mut Self, tight: bool) {
-        let cap_lits: usize = pick(tight, 262144, 2097152);
-        let cap_ends: usize = pick(tight, 65536, 524288);
-        let cap_units: usize = pick(tight, 16384, 65536);
-        if self.lits_cap > cap_lits {
-            self.lits = Vector::<u32>::new();
-            self.lits_cap = 0;
-            self.lits_len = 0;
-            self.p_lits = null;
-        }
-        if self.ends_cap > cap_ends {
-            self.ends = Vector::<u32>::new();
-            self.ends_cap = 0;
-            self.ends_len = 0;
-            self.p_ends = null;
-        }
-        if self.units.capacity() > cap_units {
-            self.units = Vector::<u64>::new();
-        } else {
-            self.units.clear_copy();
-        }
+        const KEEP_BYTES: usize = 262144;
+        let va_lits: usize = pick(tight, 64 * 1024 * 1024, 64 * 1024 * 1024);
+        let va_ends: usize = pick(tight, 32 * 1024 * 1024, 32 * 1024 * 1024);
+        let va_units: usize = 8 * 1024 * 1024;
+        vec_decommit_keep(&mut self.lits, KEEP_BYTES, va_lits);
+        self.lits_cap = 0;
+        self.lits_len = 0;
+        self.p_lits = null;
+        vec_decommit_keep(&mut self.ends, KEEP_BYTES, va_ends);
+        self.ends_cap = 0;
+        self.ends_len = 0;
+        self.p_ends = null;
+        vec_decommit_keep(&mut self.units, KEEP_BYTES, va_units);
     }
 
     @always_inline
@@ -612,19 +653,30 @@ extend Cnf {
     }
 }
 
-pub(package) struct Blaster<const B: usize> {
+@derive(Copy)
+pub(package) struct AbstEntry {
+    pub(package) t: u32,
+    pub(package) kk: u32,
+    pub(package) start: u32,
+    pub(package) refined: bool,
+}
+
+pub(package) struct Blaster {
     // Hot circuit-building fields packed contiguously at the start of `Blaster`.
     pub(package) cnf: Cnf,
     pub(package) ok: bool,
     bits: bool,
+    pub(package) abst_on: bool,
     dag: Vector<Gate>, // gates built in topological order (`simulate`)
+    var_and: Vector<u64>, // `(a << 32 | b)` for each AND gate output variable, 0 otherwise
+    pub(package) abst: Vector<AbstEntry>, // abstracted nonlinear ops awaiting CEGAR refinement
     gates: GateTable, // and2 and xor2 by their inputs
-    muxes: GateTable, // mux by its inputs, each below 2^21
+    muxes: GateTable, // mux (bit 63 = 0) and maj (bit 63 = 1) by their inputs, each below 2^21
     atoms: GateTable, // `term << 2 | sel`: an atom's variable
     vk: GateTable, // `term << 16 | width`: the start of its bits in `vecs`
-    vecs: Vector<u32>,
-    fm: DenseU32, // a formula's literal
-    nat: DenseU32,
+    pub(package) vecs: Vector<u32>,
+    fm: HashU32U32, // a formula's literal
+    nat: HashU32U32,
     pub(package) leaves: Vector<u32>, // the integer terms the bits leave free, in order
     work: Vector<u64>,
     dep: Vector<u64>,
@@ -637,7 +689,7 @@ pub(package) struct Blaster<const B: usize> {
     nan_c: u32, // where the float operation being built is NaN (`nan_if`)
     cands_made: bool,
     fterms: Vector<u32>, // the float operations built, in order (`float_lemmas`)
-    nan_of: DenseU32, // per float operation built, `nan_c`
+    nan_of: HashU32U32, // per float operation built, `nan_c`
     cands: Map<u32, Vector<u64>>, // the constants a float term is compared with (`cands_of`)
     boxes: Map<u32, Vector<u64>>, // the bounds of a float operation built (`box_lemmas`)
     // Reusable scratch bit-vectors for `build`, `assert_*`, `formula`, `mul`, `barrel`, `neg_if`.
@@ -651,20 +703,23 @@ pub(package) struct Blaster<const B: usize> {
     vpool: Vector<Vector<u32>>,
 }
 
-extend<const B: usize> Blaster<B> {
-    pub(package) fn new() Blaster<B> {
-        return Blaster::<B> {
+extend Blaster {
+    pub(package) fn new() Blaster {
+        return Blaster {
             cnf: Cnf::new(),
             ok: true,
             bits: false,
+            abst_on: false,
             dag: Vector::<Gate>::new(),
+            var_and: Vector::<u64>::new(),
+            abst: Vector::<AbstEntry>::new(),
             gates: GateTable::new(),
             muxes: GateTable::new(),
             atoms: GateTable::new(),
             vk: GateTable::new(),
             vecs: Vector::<u32>::new(),
-            fm: DenseU32::new(),
-            nat: DenseU32::new(),
+            fm: HashU32U32::new(),
+            nat: HashU32U32::new(),
             leaves: Vector::<u32>::new(),
             work: Vector::<u64>::new(),
             dep: Vector::<u64>::new(),
@@ -675,7 +730,7 @@ extend<const B: usize> Blaster<B> {
             nan_c: L_FALSE,
             cands_made: false,
             fterms: Vector::<u32>::new(),
-            nan_of: DenseU32::new(),
+            nan_of: HashU32U32::new(),
             cands: Map::<u32, Vector<u64>>::new(),
             boxes: Map::<u32, Vector<u64>>::new(),
             s_r: Vector::<u32>::new(),
@@ -717,6 +772,7 @@ extend<const B: usize> Blaster<B> {
         self.cnf.clear();
         self.ok = true;
         self.bits = bits;
+        self.abst_on = false;
         self.gates.clear();
         self.muxes.clear();
         self.fm.clear();
@@ -731,13 +787,27 @@ extend<const B: usize> Blaster<B> {
         self.cands_made = false;
         self.boxes.clear();
         self.dag.clear_copy();
+        self.var_and.clear_copy();
+        self.abst.clear_copy();
     }
 
-    // Release oversized working buffers between bodies.
+    // Estimated retained VA footprint of this blaster, used by `BitsPool::take` to prefer warm slots.
+    pub(package) const fn footprint(self: &Self) usize {
+        return self.cnf.lits.capacity() + self.dag.capacity();
+    }
+
+    // Whether any buffer dirtied enough physical pages to warrant tail decommit on pool return.
+    pub(package) const fn needs_shrink(self: &Self) bool {
+        return self.cnf.lits.len() > 524288 || self.cnf.ends.len() > 524288 || self.dag.len() > 131072 || self.gates.len > 16384;
+    }
+
+    // Release oversized working buffers between bodies (decommit physical tails, retain VA for reuse).
     pub(package) fn shrink(self: &mut Self, tight: bool) {
+        const KEEP_BYTES: usize = 262144;
+        const VA_CAP: usize = 32 * 1024 * 1024;
+        const VA_SMALL: usize = 8 * 1024 * 1024;
         let cap_g: usize = pick(tight, 32768, 262144);
         let cap_m: usize = pick(tight, 32768, 131072);
-        let cap_v: usize = pick(tight, 65536, 524288);
         let cap_d: usize = pick(tight, 65536, 131072);
         self.cnf.shrink(tight);
         self.gates.shrink(cap_g);
@@ -747,76 +817,36 @@ extend<const B: usize> Blaster<B> {
         self.fm.clear_keeping(cap_d);
         self.nat.clear_keeping(cap_d);
         self.nan_of.clear_keeping(cap_d);
-        if self.dag.capacity() > cap_g {
-            self.dag = Vector::<Gate>::new();
-        } else {
-            self.dag.clear_copy();
-        }
-        if self.vecs.capacity() > cap_v {
-            self.vecs = Vector::<u32>::new();
-        } else {
-            self.vecs.clear_copy();
-        }
-        if self.leaves.capacity() > 16384 {
-            self.leaves = Vector::<u32>::new();
-        } else {
-            self.leaves.clear_copy();
-        }
-        if self.work.capacity() > 16384 {
-            self.work = Vector::<u64>::new();
-        } else {
-            self.work.clear_copy();
-        }
-        if self.dep.capacity() > 16384 {
-            self.dep = Vector::<u64>::new();
-        } else {
-            self.dep.clear_copy();
-        }
-        if self.nstack.capacity() > 16384 {
-            self.nstack = Vector::<u32>::new();
-        } else {
-            self.nstack.clear_copy();
-        }
-        if self.fterms.capacity() > 8192 {
-            self.fterms = Vector::<u32>::new();
-        } else {
-            self.fterms.clear_copy();
-        }
+        vec_decommit_keep(&mut self.dag, KEEP_BYTES, VA_CAP);
+        vec_decommit_keep(&mut self.var_and, KEEP_BYTES, VA_CAP);
+        vec_decommit_keep(&mut self.abst, KEEP_BYTES, VA_SMALL);
+        vec_decommit_keep(&mut self.vecs, KEEP_BYTES, VA_CAP);
+        vec_decommit_keep(&mut self.leaves, KEEP_BYTES, VA_SMALL);
+        vec_decommit_keep(&mut self.work, KEEP_BYTES, VA_SMALL);
+        vec_decommit_keep(&mut self.dep, KEEP_BYTES, VA_SMALL);
+        vec_decommit_keep(&mut self.nstack, KEEP_BYTES, VA_SMALL);
+        vec_decommit_keep(&mut self.fterms, KEEP_BYTES, VA_SMALL);
         self.cands.clear();
         self.cands_made = false;
         self.boxes.clear();
-        if self.s_r.capacity() > 4096 {
-            self.s_r = Vector::<u32>::new();
-        }
-        if self.s_p.capacity() > 4096 {
-            self.s_p = Vector::<u32>::new();
-        }
-        if self.s_q.capacity() > 4096 {
-            self.s_q = Vector::<u32>::new();
-        }
-        if self.s_c.capacity() > 4096 {
-            self.s_c = Vector::<u32>::new();
-        }
-        if self.s_pp.capacity() > 4096 {
-            self.s_pp = Vector::<u32>::new();
-        }
-        if self.s_acc.capacity() > 4096 {
-            self.s_acc = Vector::<u32>::new();
-        }
-        if self.s_sum.capacity() > 4096 {
-            self.s_sum = Vector::<u32>::new();
-        }
+        vec_decommit_keep(&mut self.s_r, KEEP_BYTES, VA_SMALL);
+        vec_decommit_keep(&mut self.s_p, KEEP_BYTES, VA_SMALL);
+        vec_decommit_keep(&mut self.s_q, KEEP_BYTES, VA_SMALL);
+        vec_decommit_keep(&mut self.s_c, KEEP_BYTES, VA_SMALL);
+        vec_decommit_keep(&mut self.s_pp, KEEP_BYTES, VA_SMALL);
+        vec_decommit_keep(&mut self.s_acc, KEEP_BYTES, VA_SMALL);
+        vec_decommit_keep(&mut self.s_sum, KEEP_BYTES, VA_SMALL);
         if self.vpool.len() > 16 {
             self.vpool.truncate(16);
         }
     }
 
     // Assert formula `t` (`pos`) or its negation.
-    pub(package) fn assert(self: &mut Self, tm: &Terms<B>, t: u32, pos: bool) bool {
+    pub(package) fn assert(self: &mut Self, tm: &Terms, t: u32, pos: bool) bool {
         if self.bits {
-            let (t1, p1) = Blaster::<B>::peel_not(tm, t, pos);
+            let (t1, p1) = Blaster::peel_not(tm, t, pos);
             let x = tm.at(t1);
-            if Blaster::<B>::is_cmp(tm, &x) && (x.op == T_EQ || x.op == T_NE) {
+            if Blaster::is_cmp(tm, &x) && (x.op == T_EQ || x.op == T_NE) {
                 let is_eq = x.op == T_EQ && p1 || x.op == T_NE && !p1;
                 return if is_eq {
                     self.assert_eq_int(tm, x.a, x.b)
@@ -836,20 +866,20 @@ extend<const B: usize> Blaster<B> {
     // Assert all theory literals `lits` in bit-blasting mode: first fix top-level integer leaves
     // equated to constants so downstream gates fold away, then encode top-level integer equalities
     // and disequalities directly without an `eqv` gate chain.
-    pub(package) fn assert_tlits(self: &mut Self, tm: &Terms<B>, lits: &Vector<u64>) bool {
+    pub(package) fn assert_tlits(self: &mut Self, tm: &Terms, lits: &Vector<u64>) bool {
         if self.bits {
-            let mut kv = Vector::<u32>::new();
+            let mut kv = self.take_v();
             let max_passes = lits.len().min(16);
             let mut unsat = false;
             for _pass in 0..max_passes {
                 let mut changed = false;
                 for j in 0..lits.len() {
-                    let (a, b, is_eq) = Blaster::<B>::decode_int_eq(tm, lits[j]);
+                    let (a, b, is_eq) = Blaster::decode_int_eq(tm, lits[j]);
                     if a == NONE || !is_eq {
                         continue;
                     }
-                    let la = Blaster::<B>::is_leaf(tm.at(a).op);
-                    let lb = Blaster::<B>::is_leaf(tm.at(b).op);
+                    let la = Blaster::is_leaf(tm.at(a).op);
+                    let lb = Blaster::is_leaf(tm.at(b).op);
                     let mut st: u8 = 0;
                     if la && self.const_bits(tm, b, &mut kv) {
                         st = self.fix_leaf(tm, a, &kv);
@@ -862,6 +892,7 @@ extend<const B: usize> Blaster<B> {
                         }
                     }
                     if !self.ok || st == 3 {
+                        self.put_v(kv);
                         return false;
                     }
                     if st == 2 {
@@ -876,6 +907,7 @@ extend<const B: usize> Blaster<B> {
                     break;
                 }
             }
+            self.put_v(kv);
             if unsat {
                 return self.ok;
             }
@@ -883,13 +915,13 @@ extend<const B: usize> Blaster<B> {
             // whose range fits losslessly in the wider leaf, e.g. `u32` widened to `u64`) so both share
             // one set of bit variables with zero equality clauses.
             for j in 0..lits.len() {
-                let (a, b, is_eq) = Blaster::<B>::decode_int_eq(tm, lits[j]);
+                let (a, b, is_eq) = Blaster::decode_int_eq(tm, lits[j]);
                 if a == NONE || !is_eq || a == b {
                     continue;
                 }
                 let xa = tm.at(a);
                 let xb = tm.at(b);
-                if !Blaster::<B>::is_leaf(xa.op) || !Blaster::<B>::is_leaf(xb.op) {
+                if !Blaster::is_leaf(xa.op) || !Blaster::is_leaf(xb.op) {
                     continue;
                 }
                 if exact_w(xa.w) || exact_w(xb.w) {
@@ -912,10 +944,11 @@ extend<const B: usize> Blaster<B> {
                         None => NONE,
                     };
                     if sa == NONE && sb == NONE {
-                        let mut r = Vector::<u32>::with_capacity(n as usize);
+                        let mut r = self.take_v();
                         self.fresh_of(xa.w, xa.sg, &mut r);
                         self.keep(a, &r);
                         self.keep(b, &r);
+                        self.put_v(r);
                         self.leaves.push(a);
                     } else if sa != NONE && sb == NONE {
                         self.alias_leaf(b, sa, n);
@@ -947,24 +980,26 @@ extend<const B: usize> Blaster<B> {
                     Some(v) => *v,
                     None => {
                         let start = self.vecs.len() as u32;
-                        let mut rn = Vector::<u32>::with_capacity(nn as usize);
+                        let mut rn = self.take_v();
                         self.fresh_of(xn.w, xn.sg, &mut rn);
                         self.keep(nar_t, &rn);
+                        self.put_v(rn);
                         self.leaves.push(nar_t);
                         start
                     },
                 };
-                let mut rw = Vector::<u32>::with_capacity(nw as usize);
+                let mut rw = self.take_v();
                 for i in 0..nw {
                     rw.push(self.vecs[(s0 + i.min(nn - 1)) as usize]);
                 }
                 self.keep(wide_t, &rw);
+                self.put_v(rw);
             }
         }
         for j in 0..lits.len() {
             let l = lits[j];
             if self.bits {
-                let (a, b, is_eq) = Blaster::<B>::decode_int_eq(tm, l);
+                let (a, b, is_eq) = Blaster::decode_int_eq(tm, l);
                 if a != NONE {
                     let ok = if is_eq {
                         self.assert_eq_int(tm, a, b)
@@ -987,27 +1022,28 @@ extend<const B: usize> Blaster<B> {
     }
 
     // Decode a top-level integer equality or disequality literal into `(a, b, is_eq)`, or `(NONE, NONE, false)`.
-    const fn decode_int_eq(tm: &Terms<B>, l: u64) (u32, u32, bool) {
+    const fn decode_int_eq(tm: &Terms, l: u64) (u32, u32, bool) {
         if (l >> 1 & 3) != SEL_ATOM {
             return NONE, NONE, false;
         }
-        let (t, pos) = Blaster::<B>::peel_not(tm, (l >> 3) as u32, (l & 1) != 0);
+        let (t, pos) = Blaster::peel_not(tm, (l >> 3) as u32, (l & 1) != 0);
         let x = tm.at(t);
-        if !Blaster::<B>::is_cmp(tm, &x) || x.op != T_EQ && x.op != T_NE {
+        if !Blaster::is_cmp(tm, &x) || x.op != T_EQ && x.op != T_NE {
             return NONE, NONE, false;
         }
         return x.a, x.b, x.op == T_EQ && pos || x.op == T_NE && !pos;
     }
 
     fn alias_leaf(self: &mut Self, dst: u32, src_start: u32, n: u32) {
-        let mut r = Vector::<u32>::with_capacity(n as usize);
+        let mut r = self.take_v();
         for i in 0..n {
             r.push(self.vecs[(src_start + i) as usize]);
         }
         self.keep(dst, &r);
+        self.put_v(r);
     }
 
-    const fn peel_not(tm: &Terms<B>, t0: u32, pos0: bool) (u32, bool) {
+    const fn peel_not(tm: &Terms, t0: u32, pos0: bool) (u32, bool) {
         let mut t = t0;
         let mut pos = pos0;
         for _ in 0..WORK_MAX {
@@ -1036,7 +1072,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // If `t` is an integer constant or a leaf already fixed to constant bits, copy its bits into `out`.
-    fn const_bits(self: &mut Self, tm: &Terms<B>, t: u32, out: &mut Vector<u32>) bool {
+    fn const_bits(self: &mut Self, tm: &Terms, t: u32, out: &mut Vector<u32>) bool {
         let x = tm.at(t);
         if x.op == T_INT {
             let n = self.nat_of(tm, t);
@@ -1052,7 +1088,7 @@ extend<const B: usize> Blaster<B> {
         if exact_w(x.w) {
             return false;
         }
-        if !Blaster::<B>::is_leaf(x.op) {
+        if !Blaster::is_leaf(x.op) {
             return false;
         }
         if let Some(n0) = self.nat.get(&t) {
@@ -1076,7 +1112,7 @@ extend<const B: usize> Blaster<B> {
 
     // Fix integer leaf `leaf` to the two's-complement constant bits `kv`.
     // Returns 0 (unchanged), 1 (newly fixed), 2 (contradiction; emitted L_FALSE), 3 (not ok).
-    fn fix_leaf(self: &mut Self, tm: &Terms<B>, leaf: u32, kv: &Vector<u32>) u8 {
+    fn fix_leaf(self: &mut Self, tm: &Terms, leaf: u32, kv: &Vector<u32>) u8 {
         let x = tm.at(leaf);
         if exact_w(x.w) {
             self.ok = false;
@@ -1112,17 +1148,18 @@ extend<const B: usize> Blaster<B> {
             }
             return 0;
         }
-        let mut r = Vector::<u32>::with_capacity(nl as usize);
+        let mut r = self.take_v();
         for i in 0..nl {
             r.push(kv[i.min(nr - 1) as usize]);
         }
         self.keep(leaf, &r);
+        self.put_v(r);
         self.leaves.push(leaf);
         return 1;
     }
 
     // Assert integer `a == b` directly as unit / binary bitwise clauses.
-    fn assert_eq_int(self: &mut Self, tm: &Terms<B>, a: u32, b: u32) bool {
+    fn assert_eq_int(self: &mut Self, tm: &Terms, a: u32, b: u32) bool {
         let n = self.nat_of(tm, a).max(self.nat_of(tm, b));
         if !self.ok || !self.run(tm, a as u64 << 16 | n as u64) || !self.run(tm, b as u64 << 16 | n as u64) {
             return false;
@@ -1165,7 +1202,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // Assert integer `a != b` directly as one clause `[d_0, ..., d_{n-1}]` where `d_i = p[i] ^ q[i]`.
-    fn assert_ne_int(self: &mut Self, tm: &Terms<B>, a: u32, b: u32) bool {
+    fn assert_ne_int(self: &mut Self, tm: &Terms, a: u32, b: u32) bool {
         let n = self.nat_of(tm, a).max(self.nat_of(tm, b));
         if !self.ok || !self.run(tm, a as u64 << 16 | n as u64) || !self.run(tm, b as u64 << 16 | n as u64) {
             return false;
@@ -1216,7 +1253,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The clause of the negations of theory literals `lits`; false when one has no variable.
-    pub(package) fn negation(self: &mut Self, tm: &Terms<B>, lits: &Vector<u64>) bool {
+    pub(package) fn negation(self: &mut Self, tm: &Terms, lits: &Vector<u64>) bool {
         let mut c = replace(&mut self.s_c, Vector::<u32>::new());
         c.clear_copy();
         let mut ok = true;
@@ -1237,7 +1274,7 @@ extend<const B: usize> Blaster<B> {
 
     // The SAT literal of theory literal `l`, NONE when it has none. In the skeleton an atom's
     // variables exist once the formula that holds it is encoded.
-    pub(package) fn lit_for(self: &mut Self, tm: &Terms<B>, l: u64) u32 {
+    pub(package) fn lit_for(self: &mut Self, tm: &Terms, l: u64) u32 {
         let t = (l >> 3) as u32;
         let sel = l >> 1 & 3;
         let neg = (l & 1) == 0;
@@ -1263,7 +1300,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The literal of formula `t`, NONE past a bound.
-    fn form(self: &mut Self, tm: &Terms<B>, t: u32) u32 {
+    fn form(self: &mut Self, tm: &Terms, t: u32) u32 {
         if !self.run(tm, t as u64 << 16 | KB as u64) {
             return NONE;
         }
@@ -1271,7 +1308,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // `p < q` for integers, as a comparator of their bits.
-    fn less(self: &mut Self, tm: &Terms<B>, p: u32, q: u32) u32 {
+    fn less(self: &mut Self, tm: &Terms, p: u32, q: u32) u32 {
         let n = self.nat_of(tm, p).max(self.nat_of(tm, q));
         if !self.run(tm, p as u64 << 16 | n as u64) || !self.run(tm, q as u64 << 16 | n as u64) {
             return NONE;
@@ -1622,7 +1659,7 @@ extend<const B: usize> Blaster<B> {
                 for v in 0..nv {
                     model.push(((unsafe vp[v * 2])[word] >> bit & 1) != 0);
                 }
-                if Blaster::<B>::verify_model(&self.cnf, model) {
+                if Blaster::verify_model(&self.cnf, model) {
                     return true;
                 }
             }
@@ -1634,7 +1671,7 @@ extend<const B: usize> Blaster<B> {
                 for v in 0..nv {
                     model.push(((unsafe vp[v * 2 + 1])[word] >> bit & 1) != 0);
                 }
-                if Blaster::<B>::verify_model(&self.cnf, model) {
+                if Blaster::verify_model(&self.cnf, model) {
                     return true;
                 }
             }
@@ -1840,7 +1877,7 @@ extend<const B: usize> Blaster<B> {
             for v in 0..nv {
                 model.push(((unsafe vp[v])[word] >> bit & 1) != 0);
             }
-            if Blaster::<B>::verify_model(&self.cnf, model) {
+            if Blaster::verify_model(&self.cnf, model) {
                 return true;
             }
         }
@@ -1849,7 +1886,7 @@ extend<const B: usize> Blaster<B> {
 
     // ---- the work list: each demand after the ones it reads -----------------------------------
 
-    fn run(self: &mut Self, tm: &Terms<B>, d0: u64) bool {
+    fn run(self: &mut Self, tm: &Terms, d0: u64) bool {
         self.work.clear_copy();
         self.work.push(d0);
         for _s in 0..WORK_MAX {
@@ -1899,16 +1936,16 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The width the bits of `t` are kept at when `k` are asked.
-    fn width(self: &mut Self, tm: &Terms<B>, t: u32, k: u32) u32 {
+    fn width(self: &mut Self, tm: &Terms, t: u32, k: u32) u32 {
         let n = self.nat_of(tm, t);
-        return if Blaster::<B>::cut(tm.at(t).op) {
+        return if Blaster::cut(tm.at(t).op) {
             n.min(k)
         } else {
             n
         };
     }
 
-    fn done(self: &mut Self, tm: &Terms<B>, d: u64) bool {
+    fn done(self: &mut Self, tm: &Terms, d: u64) bool {
         let t = (d >> 16) as u32;
         let k = (d & 0xFFFF) as u32;
         if k == KB {
@@ -1922,11 +1959,141 @@ extend<const B: usize> Blaster<B> {
         self.dep.push(t as u64 << 16 | k as u64);
     }
 
-    const fn is_cmp(tm: &Terms<B>, x: &Term) bool {
+    const fn is_cmp(tm: &Terms, x: &Term) bool {
         return (x.op == T_LT || x.op == T_LE || x.op == T_EQ || x.op == T_NE) && tm.is_int(x.a) && tm.is_int(x.b);
     }
 
-    fn deps(self: &mut Self, tm: &Terms<B>, d: u64) {
+    fn is_pow2_const(tm: &Terms, t: u32) bool {
+        let x = tm.ref_at(t);
+        if x.op != T_INT {
+            return false;
+        }
+        let k = tm.num(x);
+        if k.is_zero() {
+            return true;
+        }
+        if !fits_i64(&k) {
+            return false;
+        }
+        let v = k.to_i64();
+        let av = if v < 0 {
+            v.wrapping_neg() as u64
+        } else {
+            v as u64
+        };
+        return (av & av - 1) == 0;
+    }
+
+    const fn is_refined(self: &Self, t: u32, kk: u32) bool {
+        for i in 0..self.abst.len() {
+            let e = self.abst[i];
+            if e.t == t && e.kk == kk {
+                return e.refined;
+            }
+        }
+        return false;
+    }
+
+    fn should_abstract(self: &Self, tm: &Terms, t: u32, x: &Term, kk: u32) bool {
+        if !self.bits || !self.abst_on {
+            return false;
+        }
+        if x.op == T_DIV || x.op == T_REM {
+            return (x.w >= 12 || exact_w(x.w)) && !Blaster::is_pow2_const(tm, x.b) && !self.is_refined(t, kk);
+        }
+        return false;
+    }
+
+    pub(package) const fn has_unrefined(self: &Self) bool {
+        for i in 0..self.abst.len() {
+            if !self.abst[i].refined {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Lookup the stored bit-vector slice start and width for term `t`, or `(0, 0)` if not yet blasted.
+    pub(package) fn term_bits(self: &mut Self, tm: &Terms, t: u32, k: u32, out: &mut Vector<u32>) bool {
+        out.clear_copy();
+        let kk = self.width(tm, t, k);
+        if let Some(s) = self.vk.get(&(t as u64 << 16 | kk as u64)) {
+            let start = (*s) as usize;
+            for i in 0..k {
+                out.push(self.vecs[start + i.min(kk - 1) as usize]);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // Refine abstracted entry `idx` in-place: blast its real circuit and bind its bits to the fresh output.
+    pub(package) fn refine_one(self: &mut Self, tm: &Terms, idx: usize) bool {
+        if idx >= self.abst.len() || self.abst[idx].refined {
+            return self.ok;
+        }
+        self.abst.index_mut(idx).refined = true;
+        let e = self.abst[idx];
+        let x = tm.at(e.t);
+        if x.op == T_MUL {
+            if !self.run(tm, x.a as u64 << 16 | e.kk as u64) || !self.run(tm, x.b as u64 << 16 | e.kk as u64) {
+                return false;
+            }
+        } else {
+            let n = self.nat_of(tm, x.a).max(self.nat_of(tm, x.b));
+            if !self.run(tm, x.a as u64 << 16 | n as u64) || !self.run(tm, x.b as u64 << 16 | n as u64) {
+                return false;
+            }
+        }
+        let mut exact_r = self.take_v();
+        if x.op == T_MUL {
+            let mut p = self.take_v();
+            let mut q = self.take_v();
+            self.get(tm, x.a, e.kk, &mut p);
+            self.get(tm, x.b, e.kk, &mut q);
+            self.mul(&p, &q, &mut exact_r);
+            self.put_v(q);
+            self.put_v(p);
+        } else {
+            self.divide(tm, &x, &mut exact_r);
+        }
+        if !self.ok || exact_r.len() < e.kk as usize {
+            self.put_v(exact_r);
+            return false;
+        }
+        let start = e.start as usize;
+        for bi in 0..e.kk as usize {
+            let a_lit = self.vecs[start + bi];
+            let b_lit = exact_r[bi];
+            if a_lit != b_lit {
+                self.cnf.push_clause(a_lit ^ 1, b_lit, NONE);
+                self.cnf.push_clause(a_lit, b_lit ^ 1, NONE);
+            }
+        }
+        self.put_v(exact_r);
+        if self.cnf.lits_len > CNF_MAX {
+            self.ok = false;
+        }
+        return self.ok;
+    }
+
+    // Refine every unrefined abstracted nonlinear op (disabling further abstraction so nested ops blast directly).
+    pub(package) fn refine_all_abst(self: &mut Self, tm: &Terms) bool {
+        let prev = self.abst_on;
+        self.abst_on = false;
+        let mut i: usize = 0;
+        while i < self.abst.len() {
+            if !self.abst[i].refined && !self.refine_one(tm, i) {
+                self.abst_on = prev;
+                return false;
+            }
+            i += 1;
+        }
+        self.abst_on = prev;
+        return self.ok;
+    }
+
+    fn deps(self: &mut Self, tm: &Terms, d: u64) {
         let t = (d >> 16) as u32;
         let k = (d & 0xFFFF) as u32;
         let x = tm.at(t);
@@ -1938,7 +2105,7 @@ extend<const B: usize> Blaster<B> {
             ) {
                 self.need(x.a, KB);
                 self.need(x.b, KB);
-            } else if self.bits && Blaster::<B>::is_cmp(tm, &x) {
+            } else if self.bits && Blaster::is_cmp(tm, &x) {
                 let n = self.nat_of(tm, x.a).max(self.nat_of(tm, x.b));
                 self.need(x.a, n);
                 self.need(x.b, n);
@@ -1952,6 +2119,9 @@ extend<const B: usize> Blaster<B> {
         let w = x.w as u32;
         if x.op == T_ADD || x.op == T_SUB || x.op == T_MUL {
             let kk = self.width(tm, t, k);
+            if x.op == T_MUL && self.should_abstract(tm, t, &x, kk) {
+                return;
+            }
             self.need(x.a, kk);
             self.need(x.b, kk);
         } else if x.op == T_NEG {
@@ -1976,6 +2146,9 @@ extend<const B: usize> Blaster<B> {
                 self.need(x.a, na.max(w));
             }
         } else if x.op == T_DIV || x.op == T_REM || x.op == T_ORD {
+            if (x.op == T_DIV || x.op == T_REM) && self.should_abstract(tm, t, &x, self.width(tm, t, k)) {
+                return;
+            }
             let n = self.nat_of(tm, x.a).max(self.nat_of(tm, x.b));
             self.need(x.a, n);
             self.need(x.b, n);
@@ -2002,7 +2175,7 @@ extend<const B: usize> Blaster<B> {
 
     // The bits of `t`'s exact value as a signed number: every value it can take fits. Past NAT_MAX
     // the encoding stops (`ok`).
-    fn nat_of(self: &mut Self, tm: &Terms<B>, t0: u32) u32 {
+    fn nat_of(self: &mut Self, tm: &Terms, t0: u32) u32 {
         if let Some(n) = self.nat.get(&t0) {
             return *n;
         }
@@ -2100,7 +2273,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The low `k` bits of `t` into `out`, sign-extended past the width they are kept at.
-    fn get(self: &mut Self, tm: &Terms<B>, t: u32, k: u32, out: &mut Vector<u32>) {
+    fn get(self: &mut Self, tm: &Terms, t: u32, k: u32, out: &mut Vector<u32>) {
         out.clear_copy();
         let kk = self.width(tm, t, k);
         let s = *self.vk.get(&(t as u64 << 16 | kk as u64)).unwrap();
@@ -2116,7 +2289,7 @@ extend<const B: usize> Blaster<B> {
 
     // ---- building one demand ----------------------------------------------------------------------
 
-    fn build(self: &mut Self, tm: &Terms<B>, d: u64) {
+    fn build(self: &mut Self, tm: &Terms, d: u64) {
         let t = (d >> 16) as u32;
         let k = (d & 0xFFFF) as u32;
         let x = tm.at(t);
@@ -2154,9 +2327,16 @@ extend<const B: usize> Blaster<B> {
             }
             self.add(&p, &q, L_TRUE, &mut r);
         } else if x.op == T_MUL {
-            self.get(tm, x.a, kk, &mut p);
-            self.get(tm, x.b, kk, &mut q);
-            self.mul(&p, &q, &mut r);
+            if self.should_abstract(tm, t, &x, kk) {
+                for _i in 0..kk {
+                    r.push(self.fresh());
+                }
+                self.abst.push(AbstEntry { t: t, kk: kk, start: self.vecs.len() as u32, refined: false });
+            } else {
+                self.get(tm, x.a, kk, &mut p);
+                self.get(tm, x.b, kk, &mut q);
+                self.mul(&p, &q, &mut r);
+            }
         } else if x.op == T_BAND || x.op == T_BOR || x.op == T_BXOR {
             self.get(tm, x.a, w, &mut p);
             self.get(tm, x.b, w, &mut q);
@@ -2198,7 +2378,18 @@ extend<const B: usize> Blaster<B> {
         } else if x.op == T_SHL || x.op == T_SHR {
             self.shift(tm, &x, &mut r);
         } else if x.op == T_DIV || x.op == T_REM {
-            self.divide(tm, &x, &mut r);
+            if self.should_abstract(tm, t, &x, kk) {
+                if x.op == T_DIV && !exact_w(x.w) {
+                    self.fresh_of(w, x.sg, &mut r);
+                } else {
+                    for _i in 0..kk {
+                        r.push(self.fresh());
+                    }
+                }
+                self.abst.push(AbstEntry { t: t, kk: kk, start: self.vecs.len() as u32, refined: false });
+            } else {
+                self.divide(tm, &x, &mut r);
+            }
         } else if x.op == T_CLZ {
             let aw = tm.at(x.a).w as usize;
             let mode = tm.num_ref(&x).to_i64();
@@ -2207,15 +2398,15 @@ extend<const B: usize> Blaster<B> {
             while bw < 16 && 1usize << bw <= aw {
                 bw += 1;
             }
-            let mut acc = Vector::<u32>::new();
-            Blaster::<B>::kbits(pick(mode == 1, 0i64, aw as i64), bw as u32, &mut acc);
-            let mut kv = Vector::<u32>::new();
-            let mut nxt = Vector::<u32>::new();
+            let mut acc = self.take_v();
+            Blaster::kbits(pick(mode == 1, 0i64, aw as i64), bw as u32, &mut acc);
+            let mut kv = self.take_v();
+            let mut nxt = self.take_v();
             if mode == 2 {
                 let mut i = aw;
                 while i > 0 {
                     i -= 1;
-                    Blaster::<B>::kbits(i as i64, bw as u32, &mut kv);
+                    Blaster::kbits(i as i64, bw as u32, &mut kv);
                     self.mux_vec(p[i], &kv, &acc, &mut nxt);
                     acc.clear_copy();
                     acc.extend_copy(&nxt);
@@ -2223,7 +2414,7 @@ extend<const B: usize> Blaster<B> {
             } else {
                 for i in 0..aw {
                     let v = pick(mode == 1, i as i64 + 1, aw as i64 - 1 - i as i64);
-                    Blaster::<B>::kbits(v, bw as u32, &mut kv);
+                    Blaster::kbits(v, bw as u32, &mut kv);
                     self.mux_vec(p[i], &kv, &acc, &mut nxt);
                     acc.clear_copy();
                     acc.extend_copy(&nxt);
@@ -2232,6 +2423,9 @@ extend<const B: usize> Blaster<B> {
             for i in 0..bw {
                 r.push(acc[i]);
             }
+            self.put_v(acc);
+            self.put_v(kv);
+            self.put_v(nxt);
             r.push(L_FALSE);
         } else if float_op(x.op) {
             self.float_value(tm, &x, &mut r);
@@ -2260,7 +2454,7 @@ extend<const B: usize> Blaster<B> {
         self.s_q = q;
     }
 
-    fn formula(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term) u32 {
+    fn formula(self: &mut Self, tm: &Terms, t: u32, x: &Term) u32 {
         if x.op == T_BOOL {
             return pick(x.k_ix == 0, L_FALSE, L_TRUE);
         }
@@ -2282,7 +2476,7 @@ extend<const B: usize> Blaster<B> {
                 }
             }
         }
-        if self.bits && Blaster::<B>::is_cmp(tm, x) {
+        if self.bits && Blaster::is_cmp(tm, x) {
             let n = self.nat_of(tm, x.a).max(self.nat_of(tm, x.b));
             let mut p = replace(&mut self.s_p, Vector::<u32>::new());
             let mut q = replace(&mut self.s_q, Vector::<u32>::new());
@@ -2304,7 +2498,7 @@ extend<const B: usize> Blaster<B> {
         }
         // An atom; an integer equality also has its two orders, one of which holds when it does not.
         let v = self.atom(t, SEL_ATOM);
-        if !self.bits && Blaster::<B>::is_cmp(tm, x) && (x.op == T_EQ || x.op == T_NE) {
+        if !self.bits && Blaster::is_cmp(tm, x) && (x.op == T_EQ || x.op == T_NE) {
             let lt = self.atom(t, SEL_LT);
             let gt = self.atom(t, SEL_GT);
             self.cnf.push_clause(v ^ (x.op == T_NE) as u32, lt, gt);
@@ -2349,6 +2543,24 @@ extend<const B: usize> Blaster<B> {
         sign_of(out, sg);
     }
 
+    @always_inline
+    const fn and_of(self: &Self, lit: u32) u64 {
+        let vi = (lit >> 1) as usize;
+        return if vi < self.var_and.len() {
+            unsafe self.var_and.as_ptr()[vi]
+        } else {
+            0
+        };
+    }
+
+    fn set_and(self: &mut Self, v: u32, a: u32, b: u32) {
+        let vi = (v >> 1) as usize;
+        if self.var_and.len() <= vi {
+            self.var_and.resize_default(vi + 1);
+        }
+        unsafe self.var_and.as_mut_ptr()[vi] = a as u64 << 32 | b as u64;
+    }
+
     fn and2(self: &mut Self, a: u32, b: u32) u32 {
         if a == L_FALSE || b == L_FALSE || a == (b ^ 1) {
             return L_FALSE;
@@ -2359,6 +2571,53 @@ extend<const B: usize> Blaster<B> {
         if b == L_TRUE {
             return a;
         }
+        // 2-level AIG local rewriting (idempotence, contradiction, absorption, De Morgan dual).
+        let pa = self.and_of(a);
+        if pa != 0 {
+            let ax = (pa >> 32) as u32;
+            let ay = (pa & 0xFFFFFFFFu64) as u32;
+            if (a & 1) == 0 {
+                if b == ax || b == ay {
+                    return a;
+                }
+                if b == (ax ^ 1) || b == (ay ^ 1) {
+                    return L_FALSE;
+                }
+            } else if b == (ax ^ 1) || b == (ay ^ 1) {
+                return b;
+            }
+        }
+        let pb = self.and_of(b);
+        if pb != 0 {
+            let bx = (pb >> 32) as u32;
+            let by = (pb & 0xFFFFFFFFu64) as u32;
+            if (b & 1) == 0 {
+                if a == bx || a == by {
+                    return b;
+                }
+                if a == (bx ^ 1) || a == (by ^ 1) {
+                    return L_FALSE;
+                }
+            } else if a == (bx ^ 1) || a == (by ^ 1) {
+                return a;
+            }
+            if pa != 0 {
+                let ax = (pa >> 32) as u32;
+                let ay = (pa & 0xFFFFFFFFu64) as u32;
+                if (a & 1) == 0 && (b & 1) == 0 {
+                    if ax == (bx ^ 1) || ax == (by ^ 1) || ay == (bx ^ 1) || ay == (by ^ 1) {
+                        return L_FALSE;
+                    }
+                } else if (a & 1) != 0 && (b & 1) != 0 {
+                    if ax == bx && ay == (by ^ 1) || ax == by && ay == (bx ^ 1) {
+                        return ax ^ 1;
+                    }
+                    if ay == bx && ax == (by ^ 1) || ay == by && ax == (bx ^ 1) {
+                        return ay ^ 1;
+                    }
+                }
+            }
+        }
         let key = 1u64 << 62 | a.min(b) as u64 << 31 | a.max(b) as u64;
         let (hit, sv) = self.gates.probe_or_slot(key);
         if hit {
@@ -2367,6 +2626,7 @@ extend<const B: usize> Blaster<B> {
         let v = self.fresh();
         self.gates.put_at(sv, key, v);
         self.cnf.push_and2(v, a, b);
+        self.set_and(v, a, b);
         if self.bits {
             self.dag.push(make_gate(v, a, b, 0, GATE_AND));
         }
@@ -2484,7 +2744,39 @@ extend<const B: usize> Blaster<B> {
             let ne = (k == L_TRUE) as u32;
             return self.and2(x ^ ne, y ^ ne) ^ ne;
         }
+        // Structural hashing of `maj(a, b, c)` in `self.muxes` with bit-63 tag (preserving output polarity).
+        let mut mx = a;
+        let mut my = b;
+        let mut mz = c;
+        if mx > my {
+            let t = mx;
+            mx = my;
+            my = t;
+        }
+        if my > mz {
+            let t = my;
+            my = mz;
+            mz = t;
+            if mx > my {
+                let t2 = mx;
+                mx = my;
+                my = t2;
+            }
+        }
+        let small = (mx | my | mz) < 1u32 << 21;
+        let key = 1u64 << 63 | mx as u64 << 42 | my as u64 << 21 | mz as u64;
+        let mut slot: u32 = 0;
+        if small {
+            let (hit, sv) = self.muxes.probe_or_slot(key);
+            if hit {
+                return sv;
+            }
+            slot = sv;
+        }
         let v = self.fresh();
+        if small {
+            self.muxes.put_at(slot, key, v);
+        }
         self.cnf.push_maj(a, b, c, v);
         if self.bits {
             self.dag.push(make_gate(v, a, b, c, GATE_MAJ));
@@ -2508,17 +2800,138 @@ extend<const B: usize> Blaster<B> {
         }
     }
 
-    // `x * y` modulo 2^n: a row of partial products per bit of the operand with fewer unknown bits.
+    // `x * y` modulo 2^n: 3:2 Wallace carry-save adder tree (O(log n) depth) for `n <= 256`,
+    // falling back to ripple-carry for wider exact products.
     fn mul(self: &mut Self, x0: &Vector<u32>, y0: &Vector<u32>, out: &mut Vector<u32>) {
         let n = x0.len();
         let mut free_x: usize = 0;
         let mut free_y: usize = 0;
         for i in 0..n {
-            free_x += (x0[i] > L_FALSE) as usize;
-            free_y += (y0[i] > L_FALSE) as usize;
+            free_x += (x0[i] != L_FALSE) as usize;
+            free_y += (y0[i] != L_FALSE) as usize;
         }
         let (x, y) = pick(free_y <= free_x, (x0, y0), (y0, x0));
         out.clear_copy();
+        if n == 0 || free_x == 0 || free_y == 0 {
+            for _i in 0..n {
+                out.push(L_FALSE);
+            }
+            return;
+        }
+        if n <= 256 {
+            let mut head: [u32; 257] = [NONE; 257];
+            let mut cnt: [u32; 257] = [0; 257];
+            let mut lits = replace(&mut self.s_pp, Vector::<u32>::new());
+            let mut next = replace(&mut self.s_acc, Vector::<u32>::new());
+            lits.clear_copy();
+            next.clear_copy();
+            for i in 0..n {
+                if y[i] == L_FALSE || !self.ok {
+                    continue;
+                }
+                for j in i..n {
+                    let p = self.and2(x[j - i], y[i]);
+                    if p != L_FALSE {
+                        let id = lits.len() as u32;
+                        lits.push(p);
+                        next.push(head[j]);
+                        head[j] = id;
+                        cnt[j] += 1;
+                    }
+                }
+            }
+            let mut nhead: [u32; 257] = [NONE; 257];
+            let mut ncnt: [u32; 257] = [0; 257];
+            for _round in 0..32 {
+                if !self.ok {
+                    break;
+                }
+                let mut need_more = false;
+                for j in 0..n {
+                    if cnt[j] >= 3 {
+                        need_more = true;
+                        break;
+                    }
+                }
+                if !need_more {
+                    break;
+                }
+                for j in 0..n {
+                    nhead[j] = NONE;
+                    ncnt[j] = 0;
+                }
+                for j in 0..n {
+                    let mut h = head[j];
+                    let mut c = cnt[j];
+                    while c >= 3 && self.ok {
+                        let a = lits[h as usize];
+                        h = next[h as usize];
+                        let b = lits[h as usize];
+                        h = next[h as usize];
+                        let d = lits[h as usize];
+                        h = next[h as usize];
+                        c -= 3;
+                        let s1 = self.xor2(a, b);
+                        let s = self.xor2(s1, d);
+                        if s != L_FALSE {
+                            let id = lits.len() as u32;
+                            lits.push(s);
+                            next.push(nhead[j]);
+                            nhead[j] = id;
+                            ncnt[j] += 1;
+                        }
+                        if j + 1 < n {
+                            let cy = self.maj(a, b, d);
+                            if cy != L_FALSE {
+                                let id = lits.len() as u32;
+                                lits.push(cy);
+                                next.push(nhead[j + 1]);
+                                nhead[j + 1] = id;
+                                ncnt[j + 1] += 1;
+                            }
+                        }
+                    }
+                    while h != NONE {
+                        let nh = next[h as usize];
+                        next.set(h as usize, nhead[j]);
+                        nhead[j] = h;
+                        ncnt[j] += 1;
+                        h = nh;
+                    }
+                }
+                for j in 0..n {
+                    head[j] = nhead[j];
+                    cnt[j] = ncnt[j];
+                }
+            }
+            let mut r0 = self.take_v();
+            let mut r1 = self.take_v();
+            r0.reserve(n);
+            r1.reserve(n);
+            for j in 0..n {
+                let h = head[j];
+                if h == NONE {
+                    r0.push(L_FALSE);
+                    r1.push(L_FALSE);
+                } else {
+                    r0.push(lits[h as usize]);
+                    let h2 = next[h as usize];
+                    r1.push(
+                        if h2 == NONE {
+                            L_FALSE
+                        } else {
+                            lits[h2 as usize]
+                        },
+                    );
+                }
+            }
+            self.s_pp = lits;
+            self.s_acc = next;
+            self.add(&r0, &r1, L_FALSE, out);
+            self.put_v(r1);
+            self.put_v(r0);
+            return;
+        }
         for _i in 0..n {
             out.push(L_FALSE);
         }
@@ -2604,7 +3017,7 @@ extend<const B: usize> Blaster<B> {
     // `>>` of a negative `a` is the floor of `a / 2^b` over `a`'s exact value. A count below 0 or of the
     // width or more is not defined (any value of the type), but a wide shift (`k` 1) of a count past
     // the width gives 0, or -1 for a negative `a` shifted right.
-    fn shift(self: &mut Self, tm: &Terms<B>, x: &Term, r: &mut Vector<u32>) {
+    fn shift(self: &mut Self, tm: &Terms, x: &Term, r: &mut Vector<u32>) {
         let w = x.w as u32;
         let left = x.op == T_SHL;
         let arith = !left && x.sg;
@@ -2614,7 +3027,7 @@ extend<const B: usize> Blaster<B> {
         let nb = self.nat_of(tm, x.b);
         self.get(tm, x.b, nb, &mut cb);
         // 0 <= b < w, and b >= w.
-        let nw = nb.max(min_bits(wide::<B>(w)));
+        let nw = nb.max(min_bits(wide(w)));
         let mut bw = self.take_v();
         let mut wv = self.take_v();
         for i in 0..nw {
@@ -2723,7 +3136,7 @@ extend<const B: usize> Blaster<B> {
     // `a / b` or `a % b` of type (w, sg), truncated toward zero, the remainder with `a`'s sign: the
     // magnitudes by restoring division, the signs after. A zero divisor or a quotient outside the type
     // is not defined (any value).
-    fn divide(self: &mut Self, tm: &Terms<B>, x: &Term, r: &mut Vector<u32>) {
+    fn divide(self: &mut Self, tm: &Terms, x: &Term, r: &mut Vector<u32>) {
         let w = x.w as u32;
         let n = self.nat_of(tm, x.a).max(self.nat_of(tm, x.b));
         let mut av = self.take_v();
@@ -2737,8 +3150,8 @@ extend<const B: usize> Blaster<B> {
         self.neg_if(sa, &av, &mut ua);
         self.neg_if(sb, &bv, &mut ub);
         self.put_v(av);
-        // Restoring division of n-bit magnitudes: each step compares the remainder with `ub` over n + 2
-        // bits.
+        // Width-minimized restoring division of n-bit magnitudes: fast paths for zero/power-of-2
+        // divisors and trimmed active operand widths (`a_bits`, `b_bits`, known high `1` bit `b_hi_true`).
         let mut q0 = self.take_v();
         let mut rem = self.take_v();
         q0.reserve(n as usize);
@@ -2747,51 +3160,104 @@ extend<const B: usize> Blaster<B> {
             q0.push(L_FALSE);
             rem.push(L_FALSE);
         }
-        let mut wide_r = self.take_v();
-        let mut negb = self.take_v();
-        let mut diff = self.take_v();
-        let mut pick_r = self.take_v();
+        let mut a_bits: usize = 0;
+        let mut b_bits: usize = 0;
+        let mut b_const = true;
+        let mut b_ones: usize = 0;
+        let mut b_first_one: usize = 0;
+        let mut b_hi_true: usize = n as usize;
         for j in 0..n as usize {
-            negb.push(ub[j] ^ 1);
-        }
-        self.put_v(ub);
-        negb.push(L_TRUE);
-        negb.push(L_TRUE);
-        for s in 0..n {
-            if !self.ok {
-                self.put_v(pick_r);
-                self.put_v(diff);
-                self.put_v(negb);
-                self.put_v(wide_r);
-                self.put_v(rem);
-                self.put_v(q0);
-                self.put_v(ua);
-                self.put_v(bv);
-                return;
+            if ua[j] != L_FALSE {
+                a_bits = j + 1;
             }
-            let i = (n - 1 - s) as usize;
-            wide_r.clear_copy();
-            wide_r.push(ua[i]);
-            for j in 0..n as usize {
-                wide_r.push(rem[j]);
-            }
-            wide_r.push(L_FALSE);
-            self.add(&wide_r, &negb, L_TRUE, &mut diff);
-            let ge = diff[(n + 1) as usize] ^ 1;
-            q0.set(i, ge);
-            self.mux_vec(ge, &diff, &wide_r, &mut pick_r);
-            for j in 0..n as usize {
-                rem.set(j, pick_r[j]);
+            let bj = ub[j];
+            if bj != L_FALSE {
+                b_bits = j + 1;
+                if bj == L_TRUE {
+                    if b_ones == 0 {
+                        b_first_one = j;
+                    }
+                    b_ones += 1;
+                    b_hi_true = j;
+                } else {
+                    b_const = false;
+                }
             }
         }
-        self.put_v(pick_r);
-        self.put_v(diff);
-        self.put_v(negb);
-        self.put_v(wide_r);
-        self.put_v(ua);
-        let mut nz = L_FALSE;
-        for j in 0..n as usize {
-            nz = self.and2(nz ^ 1, bv[j] ^ 1) ^ 1;
+        if b_bits == 0 || a_bits == 0 {
+            self.put_v(ub);
+            self.put_v(ua);
+        } else if b_const && b_ones == 1 {
+            let k = b_first_one;
+            for j in 0..n as usize {
+                if j + k < n as usize {
+                    q0.set(j, ua[j + k]);
+                }
+            }
+            for j in 0..k {
+                rem.set(j, ua[j]);
+            }
+            self.put_v(ub);
+            self.put_v(ua);
+        } else {
+            let mut wide_r = self.take_v();
+            let mut negb = self.take_v();
+            let mut diff = self.take_v();
+            for j in 0..b_bits {
+                negb.push(ub[j] ^ 1);
+            }
+            self.put_v(ub);
+            negb.push(L_TRUE);
+            negb.push(L_TRUE);
+            for s in 0..a_bits {
+                if !self.ok {
+                    self.put_v(diff);
+                    self.put_v(negb);
+                    self.put_v(wide_r);
+                    self.put_v(rem);
+                    self.put_v(q0);
+                    self.put_v(ua);
+                    self.put_v(bv);
+                    return;
+                }
+                let i = a_bits - 1 - s;
+                // When `ub` has a known 1-bit at `b_hi_true`, `wide_r < 2^(s+1) <= ub` for `s < b_hi_true`.
+                if b_hi_true < n as usize && s < b_hi_true {
+                    let mut j = s;
+                    while j > 0 {
+                        rem.set(j, rem[j - 1]);
+                        j -= 1;
+                    }
+                    rem.set(0, ua[i]);
+                    continue;
+                }
+                wide_r.clear_copy();
+                wide_r.push(ua[i]);
+                for j in 0..b_bits {
+                    wide_r.push(rem[j]);
+                }
+                wide_r.push(L_FALSE);
+                self.add(&wide_r, &negb, L_TRUE, &mut diff);
+                let ge = diff[b_bits + 1] ^ 1;
+                q0.set(i, ge);
+                for j in 0..b_bits {
+                    rem.set(j, self.mux(ge, diff[j], wide_r[j]));
+                }
+            }
+            self.put_v(diff);
+            self.put_v(negb);
+            self.put_v(wide_r);
+            self.put_v(ua);
+        }
+        let mut nz = if b_hi_true < n as usize {
+            L_TRUE
+        } else {
+            L_FALSE
+        };
+        if nz == L_FALSE && b_bits != 0 {
+            for j in 0..n as usize {
+                nz = self.and2(nz ^ 1, bv[j] ^ 1) ^ 1;
+            }
         }
         self.put_v(bv);
         let mut q = self.take_v();
@@ -2845,7 +3311,7 @@ extend<const B: usize> Blaster<B> {
             }
         }
         self.put_v(rem);
-        let (lo, hi) = Terms::<B>::range(x.w, x.sg);
+        let (lo, hi) = Terms::range(x.w, x.sg);
         let m = (n + 1).max(w + 1);
         let mut qm = self.take_v();
         let mut lv = self.take_v();
@@ -2934,7 +3400,7 @@ extend<const B: usize> Blaster<B> {
     // `x - k` of a signed exponent.
     fn sub_k(self: &mut Self, x: &Vector<u32>, k: i64, out: &mut Vector<u32>) {
         let mut kv = Vector::<u32>::new();
-        Blaster::<B>::kbits(k, x.len() as u32, &mut kv);
+        Blaster::kbits(k, x.len() as u32, &mut kv);
         self.sub(x, &kv, out);
     }
 
@@ -2947,13 +3413,13 @@ extend<const B: usize> Blaster<B> {
     // The width of signed exponents that holds every exponent an operation on format (`w`, `fd`) computes:
     // the sum of two biased exponents, less twice the bias and the fraction bits.
     const fn fx_of(w: u32, fd: u64) u32 {
-        let (e, _m, _fo) = Blaster::<B>::fmt(w, fd);
+        let (e, _m, _fo) = Blaster::fmt(w, fd);
         return (e + 4).max(16);
     }
 
     // The fields of encoding `x` of width `w`, format `fd`.
     fn unpack(self: &mut Self, x: &Vector<u32>, w: u32, fd: u64) Fp {
-        let (e, m, fo) = Blaster::<B>::fmt(w, fd);
+        let (e, m, fo) = Blaster::fmt(w, fd);
         let en = self.any(x, m as usize, (m + e) as usize);
         let eall = self.all(x, m as usize, (m + e) as usize);
         let fnz = self.any(x, 0, m as usize);
@@ -3068,7 +3534,7 @@ extend<const B: usize> Blaster<B> {
         norm: bool,
         out: &mut Vector<u32>,
     ) {
-        let (e, m, fo) = Blaster::<B>::fmt(w, fd);
+        let (e, m, fo) = Blaster::fmt(w, fd);
         let fx = self.fx;
         let bias = (1i64 << (e - 1) as i64) - 1;
         let mut x = Vector::<u32>::new();
@@ -3088,22 +3554,22 @@ extend<const B: usize> Blaster<B> {
             self.normalize(&x, &mut xn, &mut lz);
         } else {
             xn.extend_copy(&x);
-            Blaster::<B>::kbits(0, fx, &mut lz);
+            Blaster::kbits(0, fx, &mut lz);
         }
         // The biased exponent of the top bit: z + n - 1 + bias - lz.
         let mut t = Vector::<u32>::new();
         let mut be = Vector::<u32>::new();
         let mut kv = Vector::<u32>::new();
-        Blaster::<B>::kbits(n as i64 - 1 + bias, fx, &mut kv);
+        Blaster::kbits(n as i64 - 1 + bias, fx, &mut kv);
         self.add(&z, &kv, L_FALSE, &mut t);
         self.sub(&t, &lz, &mut be);
         // A biased exponent below 1 is a subnormal: shifted right by 1 - be, at exponent field 0.
-        Blaster::<B>::kbits(1, fx, &mut kv);
+        Blaster::kbits(1, fx, &mut kv);
         let tiny = self.slt(&be, &kv);
         let mut d = Vector::<u32>::new();
         self.sub(&kv, &be, &mut d);
         let mut zero = Vector::<u32>::new();
-        Blaster::<B>::kbits(0, fx, &mut zero);
+        Blaster::kbits(0, fx, &mut zero);
         let mut sh = Vector::<u32>::new();
         self.mux_vec(tiny, &d, &zero, &mut sh);
         let mut y = Vector::<u32>::new();
@@ -3139,15 +3605,15 @@ extend<const B: usize> Blaster<B> {
         // Past the largest exponent field (or, without infinities, on the NaN encoding): the largest
         // finite value (all ones but the last fraction bit), or infinity (an all-ones exponent).
         let ovf = if fo {
-            Blaster::<B>::kbits(1i64 << e as i64, fx, &mut kv);
+            Blaster::kbits(1i64 << e as i64, fx, &mut kv);
             let past = self.ult(&phi, &kv) ^ 1;
-            Blaster::<B>::kbits((1i64 << e as i64) - 1, fx, &mut kv);
+            Blaster::kbits((1i64 << e as i64) - 1, fx, &mut kv);
             let top_e = self.eqv(&phi, &kv);
             let fall = self.all(&p, 0, m as usize);
             let slot = self.and2(top_e, fall);
             self.or2(past, slot)
         } else {
-            Blaster::<B>::kbits((1i64 << e as i64) - 1, fx, &mut kv);
+            Blaster::kbits((1i64 << e as i64) - 1, fx, &mut kv);
             self.ult(&phi, &kv) ^ 1
         };
         out.clear_copy();
@@ -3161,7 +3627,7 @@ extend<const B: usize> Blaster<B> {
 
     // A NaN of width `w`, format `fd`: any sign and payload (without infinities, the one payload).
     fn fnan(self: &mut Self, w: u32, fd: u64, out: &mut Vector<u32>) {
-        let (e, m, fo) = Blaster::<B>::fmt(w, fd);
+        let (e, m, fo) = Blaster::fmt(w, fd);
         out.clear_copy();
         if fo {
             for _i in 0..m {
@@ -3182,7 +3648,7 @@ extend<const B: usize> Blaster<B> {
     // The infinity (without infinities, the largest finite value), or (`inf` false) the zero, of width `w`,
     // format `fd` and sign `s`.
     fn fspecial(inf: bool, s: u32, w: u32, fd: u64, out: &mut Vector<u32>) {
-        let (_e, m, fo) = Blaster::<B>::fmt(w, fd);
+        let (_e, m, fo) = Blaster::fmt(w, fd);
         out.clear_copy();
         for i in 0..w - 1 {
             out.push(pick(inf && (i >= m || fo && i > 0), L_TRUE, L_FALSE));
@@ -3216,7 +3682,7 @@ extend<const B: usize> Blaster<B> {
     fn exp_of(self: &mut Self, ee: &Vector<u32>, lz: &Vector<u32>, k: i64, out: &mut Vector<u32>) {
         let mut kv = Vector::<u32>::new();
         let mut t = Vector::<u32>::new();
-        Blaster::<B>::kbits(k, self.fx, &mut kv);
+        Blaster::kbits(k, self.fx, &mut kv);
         self.add(ee, &kv, L_FALSE, &mut t);
         if lz.len() == 0 {
             out.clear_copy();
@@ -3262,7 +3728,7 @@ extend<const B: usize> Blaster<B> {
 
     // The value of float operation `x` (`Terms::farith`, `fconv`, `frint`, `ffma`) into `r`: its encoding or
     // its integer, then the zero sign bit of an unsigned value.
-    fn float_value(self: &mut Self, tm: &Terms<B>, x: &Term, r: &mut Vector<u32>) {
+    fn float_value(self: &mut Self, tm: &Terms, x: &Term, r: &mut Vector<u32>) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
         let hi = tm.k0(x) >> 32;
@@ -3276,23 +3742,23 @@ extend<const B: usize> Blaster<B> {
             self.float_to_int(tm, x, r);
             return;
         }
-        self.fx = Blaster::<B>::fx_of(w, fd);
+        self.fx = Blaster::fx_of(w, fd);
         if x.op == T_ITOF {
             let n = self.nat_of(tm, x.a);
             self.get(tm, x.a, n, &mut a);
             let s = a[(n - 1) as usize];
             self.neg_if(s, &a, &mut b);
             let mut z = Vector::<u32>::new();
-            Blaster::<B>::kbits(0, self.fx, &mut z);
+            Blaster::kbits(0, self.fx, &mut z);
             self.round_pack(s, &b, &z, L_FALSE, w, fd, true, &mut v);
         } else if x.op == T_FCVT || x.op == T_FSQRT {
             let k = tm.at(x.a).w as u32;
             let sfd = pick(x.op == T_FCVT, hi, fd);
-            self.fx = self.fx.max(Blaster::<B>::fx_of(k, sfd));
+            self.fx = self.fx.max(Blaster::fx_of(k, sfd));
             self.get(tm, x.a, k, &mut a);
             let fa = self.unpack(&a, k, sfd);
-            let (e, m, _fo) = Blaster::<B>::fmt(k, sfd);
-            let (e2, m2, _fo2) = Blaster::<B>::fmt(w, fd);
+            let (e, m, _fo) = Blaster::fmt(k, sfd);
+            let (e2, m2, _fo2) = Blaster::fmt(w, fd);
             let bias = (1i64 << (e - 1) as i64) - 1;
             if x.op == T_FSQRT {
                 self.fsqrt(&a, &fa, bias + m as i64, w, fd, &mut v);
@@ -3321,9 +3787,9 @@ extend<const B: usize> Blaster<B> {
                     self.exp_of(&fa.ee, &none, -bias - m as i64, &mut z);
                     self.round_pack(fa.s, &fa.sig, &z, fa.s, w, fd, !low, &mut v);
                 }
-                Blaster::<B>::fspecial(false, fa.s, w, fd, &mut sp);
+                Blaster::fspecial(false, fa.s, w, fd, &mut sp);
                 self.take_if(fa.zero, &sp, &mut v);
-                Blaster::<B>::fspecial(true, fa.s, w, fd, &mut sp);
+                Blaster::fspecial(true, fa.s, w, fd, &mut sp);
                 self.take_if(fa.inf, &sp, &mut v);
                 self.nan_if(fa.nan, w, fd, &mut v);
             }
@@ -3352,7 +3818,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // `a + b`, `a * b` or `a / b` (`Terms::farith`) into `v`.
-    fn float_arith(self: &mut Self, tm: &Terms<B>, x: &Term, v: &mut Vector<u32>) {
+    fn float_arith(self: &mut Self, tm: &Terms, x: &Term, v: &mut Vector<u32>) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
         let mut a = Vector::<u32>::new();
@@ -3362,7 +3828,7 @@ extend<const B: usize> Blaster<B> {
         self.get(tm, x.b, w, &mut b);
         let fa = self.unpack(&a, w, fd);
         let fb = self.unpack(&b, w, fd);
-        let (e, m, fo) = Blaster::<B>::fmt(w, fd);
+        let (e, m, fo) = Blaster::fmt(w, fd);
         let bias = (1i64 << (e - 1) as i64) - 1;
         let s = self.xor2(fa.s, fb.s);
         if x.op == T_FADD {
@@ -3414,7 +3880,7 @@ extend<const B: usize> Blaster<B> {
             self.sub_k(&z0, 2 * bias + 2 * m as i64, &mut z);
             self.round_pack(s, &xv, &z, s, w, fd, true, v);
             let inf = self.or2(fa.inf, fb.inf);
-            Blaster::<B>::fspecial(true, s, w, fd, &mut sp);
+            Blaster::fspecial(true, s, w, fd, &mut sp);
             self.take_if(inf, &sp, v);
             let n0 = self.or2(fa.nan, fb.nan);
             let i0 = self.and2(fa.inf, fb.zero);
@@ -3453,11 +3919,11 @@ extend<const B: usize> Blaster<B> {
             self.sub_k(&d, k as i64 + 1, &mut z);
             self.round_pack(s, &xv, &z, s, w, fd, true, v);
             let zero = self.or2(fa.zero, fb.inf);
-            Blaster::<B>::fspecial(false, s, w, fd, &mut sp);
+            Blaster::fspecial(false, s, w, fd, &mut sp);
             self.take_if(zero, &sp, v);
             // A finite value over zero: infinity, or NaN without infinities.
             let inf = pick(fo, fa.inf, self.or2(fa.inf, fb.zero));
-            Blaster::<B>::fspecial(true, s, w, fd, &mut sp);
+            Blaster::fspecial(true, s, w, fd, &mut sp);
             self.take_if(inf, &sp, v);
             let n0 = self.or2(fa.nan, fb.nan);
             let z2 = pick(fo, fb.zero, self.and2(fa.zero, fb.zero));
@@ -3473,7 +3939,7 @@ extend<const B: usize> Blaster<B> {
     // `a`, `4 sig + 2` away from zero and `4 sig - 2` toward it (`4 sig - 1` below a normal power of two,
     // whose lower gap is half; 0 for a zero, whose sign they keep). A bound is one of them when `a` is
     // even, the ties' choice; else a tie of the sum rounds toward `a`. Infinities and NaN as `a + b`.
-    fn fmid(self: &mut Self, tm: &Terms<B>, x: &Term, up: bool, v: &mut Vector<u32>) {
+    fn fmid(self: &mut Self, tm: &Terms, x: &Term, up: bool, v: &mut Vector<u32>) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
         let mut a = Vector::<u32>::new();
@@ -3482,7 +3948,7 @@ extend<const B: usize> Blaster<B> {
         self.get(tm, x.b, w, &mut b);
         let fa = self.unpack(&a, w, fd);
         let fb = self.unpack(&b, w, fd);
-        let (_e, m, _fo) = Blaster::<B>::fmt(w, fd);
+        let (_e, m, _fo) = Blaster::fmt(w, fd);
         let bias = (1i64 << (_e - 1) as i64) - 1;
         let mut sm1 = Vector::<u32>::new();
         self.sub_k(&fa.sig, 1, &mut sm1);
@@ -3499,7 +3965,7 @@ extend<const B: usize> Blaster<B> {
         quarter.push(L_TRUE);
         quarter.extend_copy(&sm1);
         let mut k1 = Vector::<u32>::new();
-        Blaster::<B>::kbits(1, self.fx, &mut k1);
+        Blaster::kbits(1, self.fx, &mut k1);
         let low = self.any(&fa.sig, 0, m as usize);
         let p2 = self.and2(fa.sig[m as usize], low ^ 1);
         let e1 = self.eqv(&fa.ee, &k1);
@@ -3562,10 +4028,10 @@ extend<const B: usize> Blaster<B> {
     // the difference of their exponents, by one doubling and subtraction per unit of d, exact, at `b`'s
     // exponent and with `a`'s sign. Where those steps would pass FREM_CELLS, the result is a value that
     // keeps what fmod keeps: below `|b|`, at most `|a|`, of `a`'s sign, not NaN.
-    fn frem(self: &mut Self, tm: &Terms<B>, x: &Term, v: &mut Vector<u32>) {
+    fn frem(self: &mut Self, tm: &Terms, x: &Term, v: &mut Vector<u32>) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
-        let (e, m, _fo) = Blaster::<B>::fmt(w, fd);
+        let (e, m, _fo) = Blaster::fmt(w, fd);
         let bias = (1i64 << (e - 1) as i64) - 1;
         let mut a = Vector::<u32>::new();
         let mut b = Vector::<u32>::new();
@@ -3624,7 +4090,7 @@ extend<const B: usize> Blaster<B> {
                     return;
                 }
                 // Step i runs where d >= i.
-                Blaster::<B>::kbits(i, self.fx, &mut kv);
+                Blaster::kbits(i, self.fx, &mut kv);
                 let on = self.slt(&d, &kv) ^ 1;
                 sh.clear_copy();
                 sh.push(L_FALSE);
@@ -3756,7 +4222,7 @@ extend<const B: usize> Blaster<B> {
 
     // The square root of `a` (fields `fa`, `sb` its bias plus M), width `w`, format `fd`, into `v`.
     fn fsqrt(self: &mut Self, a: &Vector<u32>, fa: &Fp, sb: i64, w: u32, fd: u64, v: &mut Vector<u32>) {
-        let (_e, m, _fo) = Blaster::<B>::fmt(w, fd);
+        let (_e, m, _fo) = Blaster::fmt(w, fd);
         let fx = self.fx;
         // value = mn * 2^ex; an odd exponent moves one bit into the significand.
         let mut mn = Vector::<u32>::new();
@@ -3805,11 +4271,11 @@ extend<const B: usize> Blaster<B> {
     // the next binade leaves less than the mask past it, so the mask gives that binade's first value, the
     // right result. Halves to even add one less than the half, and one more where the integral part is
     // odd.
-    fn frint(self: &mut Self, tm: &Terms<B>, x: &Term, v: &mut Vector<u32>) {
+    fn frint(self: &mut Self, tm: &Terms, x: &Term, v: &mut Vector<u32>) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
         let md = (tm.k0(x) >> 32) as u16;
-        let (e, m, _fo) = Blaster::<B>::fmt(w, fd);
+        let (e, m, _fo) = Blaster::fmt(w, fd);
         let fx = self.fx;
         let bias = (1i64 << (e - 1) as i64) - 1;
         let n = e + m;
@@ -3823,7 +4289,7 @@ extend<const B: usize> Blaster<B> {
         let mut u = Vector::<u32>::new();
         self.sub_k(&fa.ee, bias, &mut u);
         let mut kv = Vector::<u32>::new();
-        Blaster::<B>::kbits(m, fx, &mut kv);
+        Blaster::kbits(m, fx, &mut kv);
         let big = self.slt(&u, &kv) ^ 1;
         let small = u[(fx - 1) as usize];
         // fb = M - u fraction bits: nm = ~0 << fb, half = 1 << (fb - 1).
@@ -3882,8 +4348,8 @@ extend<const B: usize> Blaster<B> {
         // Below 1: 0, or 1 where round meets at least a half (halves to even: past a half), or ceil and
         // floor move a nonzero away from 0.
         let mut onev = Vector::<u32>::new();
-        Blaster::<B>::kbits(bias << m as i64, n, &mut onev);
-        Blaster::<B>::kbits(-1, fx, &mut kv);
+        Blaster::kbits(bias << m as i64, n, &mut onev);
+        Blaster::kbits(-1, fx, &mut kv);
         let to_one = if md == FR_ROUND {
             self.eqv(&u, &kv)
         } else if md == FR_EVEN {
@@ -3910,10 +4376,10 @@ extend<const B: usize> Blaster<B> {
     }
 
     // `x * y + z` rounded once (`Terms::ffma`) into `v`.
-    fn ffma(self: &mut Self, tm: &Terms<B>, x: &Term, v: &mut Vector<u32>) {
+    fn ffma(self: &mut Self, tm: &Terms, x: &Term, v: &mut Vector<u32>) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
-        let (e, m, _fo) = Blaster::<B>::fmt(w, fd);
+        let (e, m, _fo) = Blaster::fmt(w, fd);
         let bias = (1i64 << (e - 1) as i64) - 1;
         let mut xa = Vector::<u32>::new();
         let mut ya = Vector::<u32>::new();
@@ -3980,13 +4446,13 @@ extend<const B: usize> Blaster<B> {
         self.take_if(fz.zero, &alt, v);
         let zz = self.and2(sp, fz.s);
         let mut sp0 = Vector::<u32>::new();
-        Blaster::<B>::fspecial(false, zz, w, fd, &mut sp0);
+        Blaster::fspecial(false, zz, w, fd, &mut sp0);
         let mut pzv = za.clone();
         self.take_if(fz.zero, &sp0, &mut pzv);
         self.take_if(pz, &pzv, v);
         self.take_if(fz.inf, &za, v);
         let pinf = self.or2(fx.inf, fy.inf);
-        Blaster::<B>::fspecial(true, sp, w, fd, &mut sp0);
+        Blaster::fspecial(true, sp, w, fd, &mut sp0);
         self.take_if(pinf, &sp0, v);
         let n0 = self.or2(fx.nan, fy.nan);
         let n1 = self.or2(n0, fz.nan);
@@ -4002,12 +4468,12 @@ extend<const B: usize> Blaster<B> {
 
     // `a as` integer type (w, sg) of float `a` (`Terms::fconv`, its format `k`): truncated toward zero,
     // saturated at the type's ends, NaN 0; its exact value into `r`.
-    fn float_to_int(self: &mut Self, tm: &Terms<B>, x: &Term, r: &mut Vector<u32>) {
+    fn float_to_int(self: &mut Self, tm: &Terms, x: &Term, r: &mut Vector<u32>) {
         let k = tm.at(x.a).w as u32;
         let sfd = tm.k0(x) & 0xFFFFFFFF;
-        self.fx = Blaster::<B>::fx_of(k, sfd);
+        self.fx = Blaster::fx_of(k, sfd);
         let fxw = self.fx;
-        let (e, m, _fo) = Blaster::<B>::fmt(k, sfd);
+        let (e, m, _fo) = Blaster::fmt(k, sfd);
         let bias = (1i64 << (e - 1) as i64) - 1;
         let mut a = Vector::<u32>::new();
         self.get(tm, x.a, k, &mut a);
@@ -4017,7 +4483,7 @@ extend<const B: usize> Blaster<B> {
         self.sub_k(&fa.ee, bias, &mut u);
         let below = u[(fxw - 1) as usize];
         let mut kv = Vector::<u32>::new();
-        Blaster::<B>::kbits(67, fxw, &mut kv);
+        Blaster::kbits(67, fxw, &mut kv);
         let big = self.slt(&u, &kv) ^ 1;
         let wt = m + 1 + 67;
         let mut mw = Vector::<u32>::new();
@@ -4040,7 +4506,7 @@ extend<const B: usize> Blaster<B> {
         }
         let mut sv = Vector::<u32>::new();
         self.neg_if(fa.s, &mag, &mut sv);
-        let (lo, hi) = Terms::<B>::range(x.w, x.sg);
+        let (lo, hi) = Terms::range(x.w, x.sg);
         let mut lv = Vector::<u32>::new();
         let mut hv = Vector::<u32>::new();
         for i in 0..nb {
@@ -4061,10 +4527,10 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The IEEE comparison `x` (T_FLT, T_FLE, T_FEQ) of two floats, as a literal.
-    fn float_cmp(self: &mut Self, tm: &Terms<B>, x: &Term) u32 {
+    fn float_cmp(self: &mut Self, tm: &Terms, x: &Term) u32 {
         let w = tm.at(x.a).w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
-        self.fx = Blaster::<B>::fx_of(w, fd);
+        self.fx = Blaster::fx_of(w, fd);
         let mut a = Vector::<u32>::new();
         let mut b = Vector::<u32>::new();
         self.get(tm, x.a, w, &mut a);
@@ -4105,7 +4571,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The low `w` bits of float `t`.
-    fn fbits(self: &mut Self, tm: &Terms<B>, t: u32, w: u32) Vector<u32> {
+    fn fbits(self: &mut Self, tm: &Terms, t: u32, w: u32) Vector<u32> {
         let mut v = Vector::<u32>::new();
         self.get(tm, t, w, &mut v);
         return v;
@@ -4113,7 +4579,7 @@ extend<const B: usize> Blaster<B> {
 
     // The encoding of `k` times 2^`p` (`k` of up to 2 bits) of width `w`, format `fd`: 0 or 1.
     fn fconst(w: u32, fd: u64, one: bool) Vector<u32> {
-        let (e, m, _fo) = Blaster::<B>::fmt(w, fd);
+        let (e, m, _fo) = Blaster::fmt(w, fd);
         let mut v = Vector::<u32>::new();
         for i in 0..w {
             v.push(pick(one && i >= m && i < m + e - 1, L_TRUE, L_FALSE));
@@ -4122,7 +4588,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The facts of float operation `t` (`x`), built.
-    fn float_lemmas(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term) {
+    fn float_lemmas(self: &mut Self, tm: &Terms, t: u32, x: &Term) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
         let nc = self.nan_c;
@@ -4130,7 +4596,7 @@ extend<const B: usize> Blaster<B> {
         let mut c = Vector::<u32>::new();
         if x.op != T_FTOI && x.op != T_FKEY {
             // A result is NaN only where its operation makes one: every other value it takes is not.
-            self.fx = Blaster::<B>::fx_of(w, fd);
+            self.fx = Blaster::fx_of(w, fd);
             let r = self.fbits(tm, t, w);
             let fr = self.unpack(&r, w, fd);
             c.push(fr.nan);
@@ -4139,11 +4605,11 @@ extend<const B: usize> Blaster<B> {
         if x.op == T_FMID {
             // Either bound of `p + o` is at least `p` where `o >= 0` and at most where `o <= 0`, and at least
             // `o` where `p`'s sign is clear (the reals that round to it are not negative), at most where set.
-            self.fx = Blaster::<B>::fx_of(w, fd);
+            self.fx = Blaster::fx_of(w, fd);
             let r = self.fbits(tm, t, w);
             let p = self.fbits(tm, x.a, w);
             let o = self.fbits(tm, x.b, w);
-            let zero = Blaster::<B>::fconst(w, fd, false);
+            let zero = Blaster::fconst(w, fd, false);
             let o0 = self.fcmp_bits(T_FLE, &zero, &o, w, fd);
             let o1 = self.fcmp_bits(T_FLE, &o, &zero, w, fd);
             let rp = self.fcmp_bits(T_FLE, &p, &r, w, fd);
@@ -4163,12 +4629,12 @@ extend<const B: usize> Blaster<B> {
         if x.op == T_FFMA {
             // `fma(a, b, c)` is at least `c` where `a * b >= 0`, at most where `a * b <= 0`: the exact sum
             // moves `c` that way, and rounding keeps the order.
-            self.fx = Blaster::<B>::fx_of(w, fd);
+            self.fx = Blaster::fx_of(w, fd);
             let r = self.fbits(tm, t, w);
             let a = self.fbits(tm, tm.args[x.a as usize], w);
             let b = self.fbits(tm, tm.args[x.a as usize + 1], w);
             let cc = self.fbits(tm, tm.args[x.a as usize + 2], w);
-            let zero = Blaster::<B>::fconst(w, fd, false);
+            let zero = Blaster::fconst(w, fd, false);
             let a0 = self.fcmp_bits(T_FLE, &zero, &a, w, fd);
             let a1 = self.fcmp_bits(T_FLE, &a, &zero, w, fd);
             let b0 = self.fcmp_bits(T_FLE, &zero, &b, w, fd);
@@ -4197,11 +4663,11 @@ extend<const B: usize> Blaster<B> {
             self.pair_lemmas(tm, t, x);
             return;
         }
-        self.fx = Blaster::<B>::fx_of(w, fd);
+        self.fx = Blaster::fx_of(w, fd);
         let r = self.fbits(tm, t, w);
         let a = self.fbits(tm, x.a, w);
-        let zero = Blaster::<B>::fconst(w, fd, false);
-        let one = Blaster::<B>::fconst(w, fd, true);
+        let zero = Blaster::fconst(w, fd, false);
+        let one = Blaster::fconst(w, fd, true);
         let ok = nc ^ 1;
         let a0 = self.fcmp_bits(T_FLE, &zero, &a, w, fd);
         let a1 = self.fcmp_bits(T_FLE, &a, &zero, w, fd);
@@ -4309,7 +4775,7 @@ extend<const B: usize> Blaster<B> {
             self.imply(&c, r_hi);
             // Finite positive normal `a` gives finite positive normal `sqrt(a)` with biased exponent
             // `floor((Ea + bias) / 2)` (even unbiased exponent) or that plus 1 (odd).
-            let (e, m, fo) = Blaster::<B>::fmt(w, fd);
+            let (e, m, fo) = Blaster::fmt(w, fd);
             if !fo && e >= 2 && m >= 1 {
                 let fa = self.unpack(&a, w, fd);
                 let fr = self.unpack(&r, w, fd);
@@ -4331,7 +4797,7 @@ extend<const B: usize> Blaster<B> {
                 }
                 ea.push(L_FALSE);
                 let mut bv = Vector::<u32>::new();
-                Blaster::<B>::kbits(bias, e + 1, &mut bv);
+                Blaster::kbits(bias, e + 1, &mut bv);
                 let mut sum = Vector::<u32>::new();
                 self.add(&ea, &bv, L_FALSE, &mut sum);
                 let mut h = Vector::<u32>::with_capacity(e as usize);
@@ -4340,7 +4806,7 @@ extend<const B: usize> Blaster<B> {
                 }
                 let mut h1 = Vector::<u32>::new();
                 let mut zv = Vector::<u32>::new();
-                Blaster::<B>::kbits(0, e, &mut zv);
+                Blaster::kbits(0, e, &mut zv);
                 self.add(&h, &zv, L_TRUE, &mut h1);
                 let eq_h = self.eqv(&er, &h);
                 let eq_h1 = self.eqv(&er, &h1);
@@ -4378,7 +4844,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The facts of float operation `t` (`x`) against the earlier operations of its kind and format.
-    fn pair_lemmas(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term) {
+    fn pair_lemmas(self: &mut Self, tm: &Terms, t: u32, x: &Term) {
         let mut seen: u32 = 0;
         let mut j = self.fterms.len();
         for _k in 0..self.fterms.len() {
@@ -4429,7 +4895,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // Whether two integer terms `a` and `b` hold the same exact signed value.
-    fn int_eq_term(self: &mut Self, tm: &Terms<B>, a: u32, b: u32) u32 {
+    fn int_eq_term(self: &mut Self, tm: &Terms, a: u32, b: u32) u32 {
         if a == b {
             return L_TRUE;
         }
@@ -4444,7 +4910,7 @@ extend<const B: usize> Blaster<B> {
     // Duality between `sq_t = T_FSQRT(b)` and `mul_t = T_FMUL(a, a)` in one format (`m >= 3`):
     // where `p = a * a` is finite normal (or `a == 0`), `p <= b ==> |a| <= sqrt(b)` and
     // `0 <= b <= p ==> sqrt(b) <= |a|`.
-    fn sqrt_mul_pair(self: &mut Self, tm: &Terms<B>, sq_t: u32, mul_t: u32) {
+    fn sqrt_mul_pair(self: &mut Self, tm: &Terms, sq_t: u32, mul_t: u32) {
         let sx = tm.at(sq_t);
         let mx = tm.at(mul_t);
         let w = sx.w as u32;
@@ -4452,11 +4918,11 @@ extend<const B: usize> Blaster<B> {
         if mx.w as u32 != w || (tm.k0(&mx) & 0xFFFFFFFF) != fd || mx.a != mx.b {
             return;
         }
-        let (_e, m, _fo) = Blaster::<B>::fmt(w, fd);
+        let (_e, m, _fo) = Blaster::fmt(w, fd);
         if m < 3 {
             return;
         }
-        self.fx = Blaster::<B>::fx_of(w, fd);
+        self.fx = Blaster::fx_of(w, fd);
         let r = self.fbits(tm, sq_t, w);
         let b = self.fbits(tm, sx.a, w);
         let p = self.fbits(tm, mul_t, w);
@@ -4472,7 +4938,7 @@ extend<const B: usize> Blaster<B> {
         let mut ok = self.and2(fr.nan ^ 1, fp.nan ^ 1);
         ok = self.and2(ok, fa.nan ^ 1);
         ok = self.and2(ok, p_ok);
-        let zero = Blaster::<B>::fconst(w, fd, false);
+        let zero = Blaster::fconst(w, fd, false);
         let p_le_b = self.fcmp_bits(T_FLE, &p, &b, w, fd);
         let b_le_p = self.fcmp_bits(T_FLE, &b, &p, w, fd);
         let b_nn = self.fcmp_bits(T_FLE, &zero, &b, w, fd);
@@ -4492,7 +4958,7 @@ extend<const B: usize> Blaster<B> {
     // Exact-integer bridge between `itof_t = T_ITOF(n)` and `ftoi_t = T_FTOI(y)` in one IEEE format:
     // where `n` is exact in `(w, fd)` and fits `ftoi_t`'s integer type, truncation toward zero keeps
     // `n <= y ==> n <= trunc(y)` and `0 <= y < n ==> trunc(y) < n` (and the signed mirror for `n <= 0`).
-    fn itof_ftoi_pair(self: &mut Self, tm: &Terms<B>, itof_t: u32, ftoi_t: u32) {
+    fn itof_ftoi_pair(self: &mut Self, tm: &Terms, itof_t: u32, ftoi_t: u32) {
         let ix = tm.at(itof_t);
         let fx = tm.at(ftoi_t);
         let fw = ix.w as u32;
@@ -4500,12 +4966,12 @@ extend<const B: usize> Blaster<B> {
         if tm.at(fx.a).w as u32 != fw || (tm.k0(&fx) & 0xFFFFFFFF) != fd {
             return;
         }
-        let (e, m, fo) = Blaster::<B>::fmt(fw, fd);
+        let (e, m, fo) = Blaster::fmt(fw, fd);
         let bias = (1i64 << (e - 1) as i64) - 1;
         if fo || bias < m as i64 + 1 {
             return;
         }
-        self.fx = Blaster::<B>::fx_of(fw, fd);
+        self.fx = Blaster::fx_of(fw, fd);
         let u = self.fbits(tm, itof_t, fw);
         let y = self.fbits(tm, fx.a, fw);
         let nn = self.nat_of(tm, ix.a);
@@ -4518,7 +4984,7 @@ extend<const B: usize> Blaster<B> {
         let n_exact = self.fits_signed(&nb, m + 2);
         let n_fits = self.fits_int_ty(&nb, fx.w, fx.sg);
         let base = self.and2(n_exact, n_fits);
-        let zero = Blaster::<B>::fconst(fw, fd, false);
+        let zero = Blaster::fconst(fw, fd, false);
         let n_nn = nb[(k - 1) as usize] ^ 1;
         let u_le_y = self.fcmp_bits(T_FLE, &u, &y, fw, fd);
         let y_lt_u = self.fcmp_bits(T_FLT, &y, &u, fw, fd);
@@ -4537,7 +5003,7 @@ extend<const B: usize> Blaster<B> {
         self.imply(&c, v_lt_n);
         if fx.sg {
             let mut iz = Vector::<u32>::new();
-            Blaster::<B>::kbits(0, k, &mut iz);
+            Blaster::kbits(0, k, &mut iz);
             let n_np = self.slt(&iz, &nb) ^ 1;
             let y_le_u = self.fcmp_bits(T_FLE, &y, &u, fw, fd);
             let u_lt_y = self.fcmp_bits(T_FLT, &u, &y, fw, fd);
@@ -4559,7 +5025,7 @@ extend<const B: usize> Blaster<B> {
 
     // Exact-factor integer bridge: `fl(a) * fl(b) == fl(a * b)` and `fl(a) + fl(b) == fl(a + b)` where
     // both integer operands are exact in `(w, fd)` and the integer operation does not wrap.
-    fn itof_arith_pair(self: &mut Self, tm: &Terms<B>, op_t: u32, itof_t: u32) {
+    fn itof_arith_pair(self: &mut Self, tm: &Terms, op_t: u32, itof_t: u32) {
         let ox = tm.at(op_t);
         let ix = tm.at(itof_t);
         let fw = ox.w as u32;
@@ -4567,7 +5033,7 @@ extend<const B: usize> Blaster<B> {
         if ix.w as u32 != fw || (tm.k0(&ix) & 0xFFFFFFFF) != fd {
             return;
         }
-        let (_e, m, fo) = Blaster::<B>::fmt(fw, fd);
+        let (_e, m, fo) = Blaster::fmt(fw, fd);
         if fo {
             return;
         }
@@ -4624,7 +5090,7 @@ extend<const B: usize> Blaster<B> {
             let no_wrap = self.fits_int_ty(&vp, cw, csg);
             cond = self.and2(cond, no_wrap);
         }
-        self.fx = Blaster::<B>::fx_of(fw, fd);
+        self.fx = Blaster::fx_of(fw, fd);
         let fr = self.fbits(tm, op_t, fw);
         let fi = self.fbits(tm, itof_t, fw);
         let eq_f = self.fcmp_bits(T_FEQ, &fr, &fi, fw, fd);
@@ -4638,15 +5104,15 @@ extend<const B: usize> Blaster<B> {
     // - `sqrt(b)` vs `a * a` duality;
     // - `T_ITOF` vs `T_FTOI` exact-integer truncation;
     // - `T_FMUL`/`T_FADD` of exact `T_ITOF`s against `T_ITOF` of the integer product/sum.
-    fn cross_float_lemmas(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term) {
+    fn cross_float_lemmas(self: &mut Self, tm: &Terms, t: u32, x: &Term) {
         // 1-ULP round-trip for `q = sqrt(b) * sqrt(b)` on finite positive normal `b`.
         if x.op == T_FMUL && x.a == x.b {
             let rx = tm.at(x.a);
             let w = x.w as u32;
             let fd = tm.k0(x) & 0xFFFFFFFF;
-            let (_e, m, fo) = Blaster::<B>::fmt(w, fd);
+            let (_e, m, fo) = Blaster::fmt(w, fd);
             if rx.op == T_FSQRT && rx.w as u32 == w && (tm.k0(&rx) & 0xFFFFFFFF) == fd && !fo && m >= 3 {
-                self.fx = Blaster::<B>::fx_of(w, fd);
+                self.fx = Blaster::fx_of(w, fd);
                 let b = self.fbits(tm, rx.a, w);
                 let q = self.fbits(tm, t, w);
                 let fb = self.unpack(&b, w, fd);
@@ -4663,7 +5129,7 @@ extend<const B: usize> Blaster<B> {
                     qm.push(q[i as usize]);
                 }
                 let mut one_m = Vector::<u32>::new();
-                Blaster::<B>::kbits(1, mw, &mut one_m);
+                Blaster::kbits(1, mw, &mut one_m);
                 let mut bm_lo = Vector::<u32>::new();
                 let mut bm_hi = Vector::<u32>::new();
                 self.sub(&bm, &one_m, &mut bm_lo);
@@ -4713,7 +5179,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The facts of two operations `t` (`x`) and `u` (`y`) of one kind and format.
-    fn pair(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term, u: u32, y: &Term) {
+    fn pair(self: &mut Self, tm: &Terms, t: u32, x: &Term, u: u32, y: &Term) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
         let mut c = Vector::<u32>::new();
@@ -4733,11 +5199,11 @@ extend<const B: usize> Blaster<B> {
                 self.get(tm, y.a, n, &mut q);
                 (p, q)
             } else {
-                self.fx = Blaster::<B>::fx_of(sw, sfd);
+                self.fx = Blaster::fx_of(sw, sfd);
                 (self.fbits(tm, x.a, sw), self.fbits(tm, y.a, sw))
             };
             let (tr, ur) = if fl {
-                self.fx = Blaster::<B>::fx_of(w, sfd);
+                self.fx = Blaster::fx_of(w, sfd);
                 (self.fbits(tm, t, w), self.fbits(tm, u, w))
             } else {
                 let mut p = Vector::<u32>::new();
@@ -4766,7 +5232,7 @@ extend<const B: usize> Blaster<B> {
         }
         if x.op == T_FKEY {
             // Of values not NaN, the keys' order is the IEEE order but for -0 below +0.
-            self.fx = Blaster::<B>::fx_of(w, fd);
+            self.fx = Blaster::fx_of(w, fd);
             let xa = self.fbits(tm, x.a, w);
             let ya = self.fbits(tm, y.a, w);
             let kx = self.fbits(tm, t, w);
@@ -4795,7 +5261,7 @@ extend<const B: usize> Blaster<B> {
         }
         let sw = tm.at(x.a).w as u32;
         let sfd = pick(x.op == T_FCVT, tm.k0(x) >> 32, fd);
-        self.fx = Blaster::<B>::fx_of(w, fd).max(Blaster::<B>::fx_of(sw, sfd));
+        self.fx = Blaster::fx_of(w, fd).max(Blaster::fx_of(sw, sfd));
         let tr = self.fbits(tm, t, w);
         let ur = self.fbits(tm, u, w);
         let nt = *self.nan_of.get(&t).unwrap();
@@ -4819,7 +5285,7 @@ extend<const B: usize> Blaster<B> {
         let yb = self.fbits(tm, y.b, w);
         let le_b = self.fcmp_bits(T_FLE, &xb, &yb, w, fd);
         let ge_b = self.fcmp_bits(T_FLE, &yb, &xb, w, fd);
-        let zero = Blaster::<B>::fconst(w, fd, false);
+        let zero = Blaster::fconst(w, fd, false);
         if x.op == T_FADD || x.op == T_FMUL {
             // Either pairing of the operands; products only of nonnegative ones.
             let le_ab = self.fcmp_bits(T_FLE, &xa, &yb, w, fd);
@@ -4906,7 +5372,7 @@ extend<const B: usize> Blaster<B> {
     // results' bounds where the operands' hold. Only the host's formats: it computes their corners.
 
     // The constants term `t` is compared with, which bound it (`cands`, made once per encoding).
-    fn cands_of(self: &mut Self, tm: &Terms<B>, t: u32) Vector<u64> {
+    fn cands_of(self: &mut Self, tm: &Terms, t: u32) Vector<u64> {
         if !self.cands_made {
             self.cands_made = true;
             for u in 0..tm.ts.len() {
@@ -4942,7 +5408,7 @@ extend<const B: usize> Blaster<B> {
     // The bounds (lo, hi pairs, encodings) known of float `t` of the host's width `w`: a constant's, a
     // negation's and a magnitude's from their operand's, an operation's (`boxes`), and pairs of the
     // constants `t` is compared with, each alone with an infinity on its other side.
-    fn bounds_of(self: &mut Self, tm: &Terms<B>, t: u32, w: u16) Vector<u64> {
+    fn bounds_of(self: &mut Self, tm: &Terms, t: u32, w: u16) Vector<u64> {
         let x = tm.at(t);
         let mut out = Vector::<u64>::new();
         let (sb, mg) = (fsign(w), fsign(w) - 1);
@@ -5022,7 +5488,7 @@ extend<const B: usize> Blaster<B> {
     // pair of their boxes whose corners the host computes without NaN, the clause that the operands in
     // their box put `t` in the corners' hull, and against each constant `t` is compared with that the
     // hull decides; the hull is one of `t`'s boxes.
-    fn box_lemmas(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term, nc: u32) {
+    fn box_lemmas(self: &mut Self, tm: &Terms, t: u32, x: &Term, nc: u32) {
         let w = x.w;
         let fd = tm.k0(x) & 0xFFFFFFFF;
         let unary = x.op == T_FSQRT || x.op == T_FRINT || x.op == T_FCVT;
@@ -5197,28 +5663,33 @@ fn sign_of(v: &mut Vector<u32>, sg: bool) {
 }
 
 // Bit `i` of `k`'s two's complement.
-const fn num_bit<const B: usize>(k: Num<B>, i: u32) bool {
-    if i as usize >= B {
+@inline
+fn num_bit(k: Num, i: u32) bool {
+    if k.is_inline() {
+        let v = k.to_i64_inline();
+        if i >= 64 {
+            return v < 0;
+        }
+        return (v as u64 >> i as u64 & 1) != 0;
+    }
+    if i as usize >= NUM_BITS {
         return k.is_negative();
     }
     return (k.limb((i / 64) as usize) >> (i % 64) as u64 & 1) != 0;
 }
 
 // The fewest bits that hold `k` as a signed number.
-const fn min_bits<const B: usize>(k: Num<B>) u32 {
-    let m = if k.is_negative() {
-        Num::<B>::zero() - k - Num::<B>::one()
-    } else {
-        k
-    };
-    let mut n: u32 = 0;
-    for i in 0..(B / 64) as u32 {
-        let l = m.limb(i as usize);
-        if l != 0 {
-            n = i * 64 + 64 - l.leading_zeros() as u32;
+@inline
+fn min_bits(k: Num) u32 {
+    if k.is_inline() {
+        let v = k.to_i64_inline();
+        let m: u64 = pick(v < 0, (~v) as u64, v as u64);
+        if m == 0 {
+            return 1;
         }
+        return 65 - m.leading_zeros() as u32;
     }
-    return n + 1;
+    return min_bits_w::<NUM_BITS>(k.to_big());
 }
 
 // The most constants of one term (`Blaster::cands_of`) and boxes of one term (`bounds_of`, `box_lemmas`).
@@ -5305,10 +5776,7 @@ const fn host_fma(a: u64, b: u64, c: u64, w: u16) u64 {
 // of the host's results at the corners (`a * b + c` is linear in each operand, and rounding keeps the
 // order); (NONE64, NONE64) where a NaN may lie inside (a corner's, an infinity against a zero factor or
 // another infinity, a divisor's zero).
-fn match_hull<const B: usize>(tm: &Terms<B>, x: &Term, la: u64, ha: u64, lb: u64, hb: u64, lc: u64, hc: u64, sw: u16) (
-    u64,
-    u64
-) {
+fn match_hull(tm: &Terms, x: &Term, la: u64, ha: u64, lb: u64, hb: u64, lc: u64, hc: u64, sw: u16) (u64, u64) {
     let _ = tm;
     let w = x.w;
     let none = (NONE64, NONE64);
@@ -5322,7 +5790,7 @@ fn match_hull<const B: usize>(tm: &Terms<B>, x: &Term, la: u64, ha: u64, lb: u64
     } else if x.op == T_FCVT {
         for v in [la, ha] {
             cs.push(
-                switch fold_float(T_FCVT, w, false, tm.k0(x), sw, u64_val::<B>(v), Num::<B>::zero()) {
+                switch fold_float(T_FCVT, w, false, tm.k0(x), sw, u64_val(v), Num::zero()) {
                     Some(r) => r.limb(0),
                     None => NONE64,
                 },
@@ -5350,7 +5818,7 @@ fn match_hull<const B: usize>(tm: &Terms<B>, x: &Term, la: u64, ha: u64, lb: u64
             for (p, q) in [(la, lb), (la, hb), (ha, lb), (ha, hb)] {
                 for v in [p, host_next(p, up, w)] {
                     cs.push(
-                        switch fold_float(T_FADD, w, false, fd, w, u64_val::<B>(v), u64_val::<B>(q)) {
+                        switch fold_float(T_FADD, w, false, fd, w, u64_val(v), u64_val(q)) {
                             Some(r) => r.limb(0),
                             None => NONE64,
                         },
@@ -5363,7 +5831,7 @@ fn match_hull<const B: usize>(tm: &Terms<B>, x: &Term, la: u64, ha: u64, lb: u64
                 break;
             }
             cs.push(
-                switch fold_float(x.op, w, false, tm.k0(x), w, u64_val::<B>(p), u64_val::<B>(q)) {
+                switch fold_float(x.op, w, false, tm.k0(x), w, u64_val(p), u64_val(q)) {
                     Some(r) => r.limb(0),
                     None => NONE64,
                 },
@@ -5411,28 +5879,51 @@ lemma blast_lit_polarity_involution(l: u32)
     ensures (L_FALSE ^ 1) == L_TRUE
 {}
 
+const fn num_bit_w<const B: usize>(k: Int<B>, i: u32) bool {
+    if i as usize >= B {
+        return k.is_negative();
+    }
+    return (k.limb((i / 64) as usize) >> (i % 64) as u64 & 1) != 0;
+}
+
+const fn min_bits_w<const B: usize>(k: Int<B>) u32 {
+    let m = if k.is_negative() {
+        Int::<B>::zero() - k - Int::<B>::one()
+    } else {
+        k
+    };
+    let mut n: u32 = 0;
+    for i in 0..(B / 64) as u32 {
+        let l = m.limb(i as usize);
+        if l != 0 {
+            n = i * 64 + 64 - l.leading_zeros() as u32;
+        }
+    }
+    return n + 1;
+}
+
 lemma fmt_layout_and_fx_of(w: u32, fd: u64)
     requires w >= 3 && w <= 64
     requires (fd & 0xFFFF) as u32 + 2 <= w
-    ensures Blaster::<NUM_NARROW>::fx_of(w, fd) >= 16
-    ensures Blaster::<NUM_NARROW>::fx_of(w, fd) >= w - 1 - (fd & 0xFFFF) as u32 + 4
-    ensures Blaster::<NUM_NARROW>::fx_of(w, fd) <= 67
+    ensures Blaster::fx_of(w, fd) >= 16
+    ensures Blaster::fx_of(w, fd) >= w - 1 - (fd & 0xFFFF) as u32 + 4
+    ensures Blaster::fx_of(w, fd) <= 67
 {}
 
 lemma fmt_ieee_standard()
-    ensures Blaster::<NUM_NARROW>::fx_of(32, FD32) == 16
-    ensures Blaster::<NUM_NARROW>::fx_of(64, FD64) == 16
+    ensures Blaster::fx_of(32, FD32) == 16
+    ensures Blaster::fx_of(64, FD64) == 16
 {}
 
-lemma limb_congruence(x: &Num<NUM_NARROW>, a: usize, b: usize)
+lemma limb_congruence(x: &Int<NUM_NARROW>, a: usize, b: usize)
     requires a == b
     ensures x.limb(a) == x.limb(b)
 {}
 
-lemma num_bit_u64_exact(v: u64, x: Num<NUM_NARROW>, i: u32)
-    requires x == u64_val::<NUM_NARROW>(v)
-    ensures i < 64 ==> num_bit::<NUM_NARROW>(x, i) == ((v >> i as u64 & 1) != 0)
-    ensures i >= 64 ==> !num_bit::<NUM_NARROW>(x, i)
+lemma num_bit_u64_exact(v: u64, x: Int<NUM_NARROW>, i: u32)
+    requires x == u64_val_w::<NUM_NARROW>(v)
+    ensures i < 64 ==> num_bit_w::<NUM_NARROW>(x, i) == ((v >> i as u64 & 1) != 0)
+    ensures i >= 64 ==> !num_bit_w::<NUM_NARROW>(x, i)
 {
     assert x.limb(0) == v && x.limb(1) == 0 && x.limb(2) == 0 && x.limb(3) == 0 by {};
     assert !x.is_negative() by {};
@@ -5461,12 +5952,12 @@ lemma kbits_bit_matches_twos_complement(v: i64, i: u32)
 {}
 
 lemma min_bits_u64_bounds(v: u64)
-    ensures min_bits::<NUM_NARROW>(u64_val::<NUM_NARROW>(v)) >= 1
-    ensures min_bits::<NUM_NARROW>(u64_val::<NUM_NARROW>(v)) <= 65
-    ensures v == 0 ==> min_bits::<NUM_NARROW>(u64_val::<NUM_NARROW>(v)) == 1
-    ensures v == 1 ==> min_bits::<NUM_NARROW>(u64_val::<NUM_NARROW>(v)) == 2
+    ensures min_bits_w::<NUM_NARROW>(u64_val_w::<NUM_NARROW>(v)) >= 1
+    ensures min_bits_w::<NUM_NARROW>(u64_val_w::<NUM_NARROW>(v)) <= 65
+    ensures v == 0 ==> min_bits_w::<NUM_NARROW>(u64_val_w::<NUM_NARROW>(v)) == 1
+    ensures v == 1 ==> min_bits_w::<NUM_NARROW>(u64_val_w::<NUM_NARROW>(v)) == 2
 {
-    let x = u64_val::<NUM_NARROW>(v);
+    let x = u64_val_w::<NUM_NARROW>(v);
     assert !x.is_negative() && x.limb(0) == v && x.limb(1) == 0 && x.limb(2) == 0 && x.limb(3) == 0 by {};
     if v != 0 {
         assert v.leading_zeros() <= 63 by {};
