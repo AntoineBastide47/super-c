@@ -10,6 +10,7 @@
 | `SC_STD_DIR` | Override `std/` path (`ffi/` resolves beside it; `exe_std_dir` in `src/main.spc`) |
 | `SC_CACHE_DIR` | Override build cache base (prelude images under `.prelude/`, shared proofs under `.prove/`) |
 | `SC_NO_CACHE` | Disable prelude image and shared proof caches |
+| `SC_NO_UPDATE_CHECK` | Disable automatic 24h release update checks (`src/build_system/update.spc`) |
 | `SC_TEST_CACHE_DIR` | Persistent cache base for `super-c test` subprocesses (default `<out-dir>/test/cache`) |
 | `SC_NO_EMIT_CACHE` | Disable the `.emit_stamp` fast path |
 | `SC_NO_TU_CACHE` | Disable and remove per-TU cache (`.tu_cache`) and optimizer cache (`.opt_cache/`) |

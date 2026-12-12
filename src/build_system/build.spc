@@ -2382,7 +2382,7 @@ const COPY_TREE_DEPTH: u32 = 64;
 // the project's own history, and a nested repository (the dependency's, or a submodule's) would be
 // invisible to (and shadow files from) the repository the project lives in. Directory links are
 // followed, so `depth` bounds a link cycle.
-fn copy_tree(srcd: str, dstd: str, depth: u32) bool {
+pub(package) fn copy_tree(srcd: str, dstd: str, depth: u32) bool {
     if depth == COPY_TREE_DEPTH {
         eprintln("vendor: '{}' nests deeper than {} directories (a directory link cycle?)", srcd, COPY_TREE_DEPTH);
         return false;

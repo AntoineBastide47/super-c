@@ -586,7 +586,7 @@ fn norm_conv_dir(dir: &mut String, key: str, errs: &mut diag::Errors) {
     }
 }
 
-const COMMANDS: [str<'static>; 15] = [
+const COMMANDS: [str<'static>; 16] = [
     "build",
     "release",
     "fmt",
@@ -602,6 +602,7 @@ const COMMANDS: [str<'static>; 15] = [
     "vendor",
     "bindgen",
     "tool-server",
+    "update",
 ];
 
 /// The position of subcommand `name` in `Mode` declaration order after MODE_DEFAULT (main dispatches

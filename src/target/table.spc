@@ -330,6 +330,8 @@ pub(package) struct Target {
     pub(package) mcpu: str<'static>,
     pub(package) apple_sdk: str<'static>, // the Apple SDK platform name of a `SYSROOT_APPLE` system
     pub(package) cenv: u8, // its C environment row (`bindgen::ctarget_data::ROWS`)
+    /// Release archive filename published on GitHub Releases; empty when no native release ships.
+    pub(package) release_asset: str<'static>,
 }
 
 pub(package) const SDK_NONE: u8 = 0;
@@ -722,6 +724,7 @@ const fn row(isa: u8, cc: u8, obj: u8, os: u8, triple: str<'static>, cenv: u8) T
         mcpu: "",
         apple_sdk: "",
         cenv: cenv,
+        release_asset: "",
     };
 }
 
@@ -767,6 +770,7 @@ const fn targets() [Target; 11] {
     );
     mac_a64.mcpu = "apple-m1";
     mac_a64.dit = DIT_ALWAYS;
+    mac_a64.release_asset = "super-c-macos-arm64.tar.gz";
     let ios_x86 = apple(
         x86(
             row(ISA_X86, CC_SYSV, OBJ_MACHO, OS_IOS, "x86_64-apple-ios13.0-simulator", 2),
@@ -778,7 +782,10 @@ const fn targets() [Target; 11] {
         a64(row(ISA_A64, CC_APPLE, OBJ_MACHO, OS_IOS, "arm64-apple-ios13.0", 3), "neon aes pmull sha2"),
         "iPhoneOS",
     );
+    let mut linux_x86 = x86(row(ISA_X86, CC_SYSV, OBJ_ELF, OS_LINUX, "x86_64-unknown-linux-gnu", 4), "sse2");
+    linux_x86.release_asset = "super-c-linux-x86_64.tar.gz";
     let mut linux_a64 = a64(row(ISA_A64, CC_AAPCS, OBJ_ELF, OS_LINUX, "aarch64-unknown-linux-gnu", 5), "neon");
+    linux_a64.release_asset = "super-c-linux-aarch64.tar.gz";
     linux_a64.run_time = "+lse,+rcpc;+lse,+rcpc,+cssc";
     // The kernel's HWCAP_ATOMICS, HWCAP_LRCPC and HWCAP2_CSSC (arch/arm64/include/uapi/asm/hwcap.h).
     linux_a64.run_time_hwcap = [1u64 << 8 | 1u64 << 15, 0, 1u64 << 8 | 1u64 << 15, 1u64 << 34];
@@ -793,6 +800,7 @@ const fn targets() [Target; 11] {
     let mut win_x86 = x86(row(ISA_X86, CC_WIN64, OBJ_COFF, OS_WINDOWS, "x86_64-w64-mingw32", 8), "sse2");
     win_x86.long_bytes = 4;
     win_x86.red_zone = 0;
+    win_x86.release_asset = "super-c-windows-x86_64.zip";
     let mut win_a64 = a64(row(ISA_A64, CC_WIN_A64, OBJ_COFF, OS_WINDOWS, "aarch64-w64-mingw32", 9), "neon");
     win_a64.long_bytes = 4;
     win_a64.long_double_bits = 64;
@@ -801,6 +809,7 @@ const fn targets() [Target; 11] {
     wasm.features = feats("simd128", ISA_WASM);
     wasm.long_bytes = 4;
     wasm.page_bytes = 65536;
+    wasm.release_asset = "super-c-wasm32-wasip1.tar.gz";
     return [
         apple(
             x86(
@@ -812,7 +821,7 @@ const fn targets() [Target; 11] {
         mac_a64,
         ios_x86,
         ios_a64,
-        x86(row(ISA_X86, CC_SYSV, OBJ_ELF, OS_LINUX, "x86_64-unknown-linux-gnu", 4), "sse2"),
+        linux_x86,
         linux_a64,
         android_x86,
         android_a64,

@@ -303,6 +303,7 @@ jobs:
           target: linux
           sha: ${{ needs.resolve.outputs.sha }}
           counts: true
+          tag: ${{ github.event.inputs.tag }}
 
   # --- Linux (arm64) ----------------------------------------------------------------------------------
   # The x86-64 runner cross-builds the arm64 compiler with the x86-64 release's, so no arm64 release
@@ -371,6 +372,7 @@ jobs:
         with:
           target: linux_arm64
           platform: linux
+          tag: ${{ github.event.inputs.tag }}
 
   # --- Windows (x86-64) -------------------------------------------------------------------------------
   windows-compile:
@@ -452,6 +454,7 @@ jobs:
           target: windows
           sha: ${{ needs.resolve.outputs.sha }}
           counts: true
+          tag: ${{ github.event.inputs.tag }}
 
   # --- macOS (arm64) ----------------------------------------------------------------------------------
   macos-compile:
@@ -517,6 +520,7 @@ jobs:
           target: macos
           sha: ${{ needs.resolve.outputs.sha }}
           counts: true
+          tag: ${{ github.event.inputs.tag }}
 
   # --- wasm ------------------------------------------------------------------------------------------
   # The compiler cross-built to wasm32-wasip1 and put through the SAME suite: every transpile-class

@@ -20,7 +20,7 @@ C11 instead. For bootstrap/fixpoint, see `super-c-self-hosting`.
 
 Read only the file the task needs:
 
-- [commands.md](references/commands.md): compile, build/run/clean, running copied/older binaries, `--transpiler`, test, bench, gates, fmt, lint, LSP, init, custom commands, bindgen, vendor.
+- [commands.md](references/commands.md): compile, build/run/clean, running copied/older binaries, `--transpiler`, test, bench, gates, fmt, lint, LSP, init, custom commands, bindgen, vendor, update.
 - [build-toml.md](references/build-toml.md): manifest keys, built-in profiles, opt levels, build cache, wasm libc, CPU features, common flags.
 - [environment.md](references/environment.md): build/cache, validation, LSP, and runtime env vars.
 - [generated-output.md](references/generated-output.md): output tree layout, tree locking, `--emit-c` C build flags.

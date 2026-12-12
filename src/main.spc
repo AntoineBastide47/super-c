@@ -21,6 +21,7 @@ import driver::test as *;
 import driver::emit as *;
 import build_system::manifest as bman;
 import build_system::build as bsys;
+import build_system::update as bupd;
 import build_system::objcache as ocache;
 import lsp::server as lsp_srv;
 import bindgen::bindgen as bindgen;
@@ -1906,6 +1907,7 @@ enum Mode {
     MODE_VENDOR, // `super-c vendor <git-url|dir> [name]`: copy a dependency into vendor/
     MODE_BINDGEN, // `super-c bindgen <header.h>`: C header -> an `extern "C"` module
     MODE_TOOL_SERVER, // `super-c tool-server --stdio|--socket=P`: the compiler API's process protocol
+    MODE_UPDATE, // `super-c update`: download the latest release for this host and replace the binary
 }
 
 const fn subcommand(arg: str) Mode {
@@ -2113,6 +2115,7 @@ COMMANDS:
     vendor <src> [name]    copy a git repository or a local folder into vendor/<name>
     bindgen <path>...      generate extern "C" modules from C headers (a directory recurses)
     tool-server            serve the compiler API to tools over --stdio or --socket=PATH
+    update [--check]       download the latest release for this platform and replace this binary
 
 OPTIONS:
     -h, --help             print this usage and exit
@@ -2154,7 +2157,7 @@ OPTIONS:
     --const-eval-steps=N   compile-time evaluation step budget
     --const-eval-memory=B  compile-time evaluation memory budget (B, or NK/NM/NG)
     --no-lint              disable the on-by-default lints during a build
-    --check                fmt: report unformatted files, write nothing
+    --check                fmt: report unformatted files, write nothing; update: check for a newer release without installing
     -s, --simplify         fmt: first remove the turbofish lists and `let` annotations a body does
                            not need (checked: every expression keeps its type)
     --fix                  lint: apply machine-applicable fixes and re-lint
@@ -2187,7 +2190,22 @@ OPTIONS:
 pub(package) type LintTools = fn(str) i32;
 
 fn main(argv: Vector<str>) i32 {
-    return run(argv, Option::<LintTools>::None);
+    let mut notify = false;
+    if argv.len() >= 2 {
+        let m = subcommand(argv[1]);
+        notify = m != Mode::MODE_DEFAULT && m != Mode::MODE_LSP && m != Mode::MODE_TOOL_SERVER && m != Mode::MODE_UPDATE && m != Mode::MODE_FMT;
+        for k in 1..argv.len() {
+            if argv[k] == "--help" || argv[k] == "-h" {
+                notify = false;
+                break;
+            }
+        }
+    }
+    let rc = run(argv, Option::<LintTools>::None);
+    if rc == 0 && notify {
+        bupd::maybe_notify_update();
+    }
+    return rc;
 }
 
 /// The compiler's command line `argv`, with the analyzers `tools` a project's tool compiler adds.
@@ -2218,6 +2236,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut vendor_dir = "."; // vendor: --dir=, the project root vendored into
     let mut vendor_ref = ""; // vendor: --ref=, the branch, tag or commit pinned for a git source
     let mut vendor_force = false; // vendor: --force, replace an existing vendor/<name>
+    let mut update_check = false; // update: --check, check latest release tag without replacing binary
     let mut clean_full = false; // clean: --full, remove the out-dir and emitted trees instead of sweeping
     let mut transpiler = ""; // build/release: --transpiler=CMD, the command that runs the transpile step
     let mut emit_c = false; // build/release: --emit-c, write the program's C and nothing more
@@ -2480,6 +2499,17 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 co.reject(argv[i]);
             }
         },
+        MODE_UPDATE => {
+            while i < argc {
+                let arg = argv[i];
+                if arg == "--check" {
+                    update_check = true;
+                } else {
+                    co.reject(arg);
+                }
+                i = i + 1;
+            }
+        },
         MODE_VENDOR => {
             while i < argc {
                 let arg = argv[i];
@@ -2715,6 +2745,12 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     if mode == Mode::MODE_INIT {
         let cwd = canon_cwd();
         return bsys::scaffold_project(".", loader::basename_of(&cwd));
+    }
+    if mode == Mode::MODE_UPDATE {
+        if update_check {
+            return bupd::run_check();
+        }
+        return bupd::run_update();
     }
     let arg0: *const char = if argc > 0 {
         argv[0].ptr() as *const char

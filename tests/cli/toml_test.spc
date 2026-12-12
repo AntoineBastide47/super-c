@@ -217,6 +217,11 @@ fn manifest_validation_messages() {
         "bin = \"a\"\nroot = \"m.spc\"\n[command.bindgen]\nrun = [\"x\"]\n",
         "'bindgen' is a built-in subcommand and cannot be overridden; pick another command name",
     );
+    manifest_err(
+        "update is built in",
+        "bin = \"a\"\nroot = \"m.spc\"\n[command.update]\nrun = [\"x\"]\n",
+        "'update' is a built-in subcommand and cannot be overridden; pick another command name",
+    );
     manifest_err("unknown key", "bin = \"a\"\nroot = \"m.spc\"\nvendor-dir = \"v\"\n", "unknown key 'vendor-dir'");
 }
 

@@ -86,11 +86,15 @@ Stdio JSON-RPC server (`src/lsp/server.spc`, VS Code extension in `editors/vscod
   `@tail_recurse` and cross-module recursion checks), yielding to incoming edits/requests.
 - Benchmark with `super-c bench --filter=lsp_` (`lsp_session`, `lsp_reuse`; `SC_LSP_STATS`).
 
-## Scaffolding, Custom Commands, Bindgen, and Vendor
+## Scaffolding, Custom Commands, Bindgen, Vendor, and Update
 
 ```sh
 super-c new <dir> | super-c init
 super-c command <name>                    # runs [command.<name>] from build.toml (built-ins reserved)
 super-c bindgen header.h -o out.spc       # flags: --link=, --header=, -I, --from=, --cflag=, --sysroot=
 super-c vendor <source>                   # copies into vendor/<name> (--dir=, --ref=, --force); strips .git, writes .vendor
+super-c update [--check]                  # download latest host release and replace binary (+ std and ffi in installs)
 ```
+
+- `update` resolves the host archive from `TARGETS.release_asset` (`src/target/table.spc`), stages beside the running binary, and replaces via `fs::rename` (preserving `std/` and `ffi/` in source checkouts).
+- `update --check` queries `HEAD /releases/latest` and refreshes `<cache_base>/update-check` (24h TTL). Interactive release binaries (`src/build_system/version.spc`, stamped by `.github/actions/release-package`) read that cache on exit and spawn a detached background refresh when expired; local builds, source checkouts, CI, non-TTY stderr, WASI, and `SC_NO_UPDATE_CHECK` stay silent.

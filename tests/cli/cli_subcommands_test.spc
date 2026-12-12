@@ -3,10 +3,13 @@
 // inside scratch directories.
 import tests::cli_harness as cli;
 import stdio;
+import build_system::build as bsys;
+import build_system::update as bupd;
 import driver::util as du;
 import module::loader as loader;
 import std::platform::env as penv;
 import std::platform::fs;
+import target::table as tgt;
 
 @test
 fn new_scaffolds_and_runs() {
@@ -362,4 +365,245 @@ fn manifest_profile_is_a_build_constant() {
     raw.push_str("/out/fast/raw");
     assert_eq(cli::dir_count_suffix(&raw, "main.o"), 1);
     assert_eq(cli::superc_in(root, "run").exit, 1);
+}
+
+fn update_test_pack(pkg_dir: str, stem: str, archive: str) bool {
+    let mut args = Vector::<String>::new();
+    if archive.ends_with(".zip") {
+        let sys_tar = "C:/Windows/System32/tar.exe";
+        if fs::stat(sys_tar).is_ok() {
+            du::push_arg(&mut args, sys_tar);
+            du::push_arg(&mut args, "-C");
+            du::push_arg(&mut args, pkg_dir);
+            du::push_arg(&mut args, "-acf");
+            du::push_arg(&mut args, archive);
+            du::push_arg(&mut args, stem);
+            return du::exec_at(sys_tar, &args, "") == 0;
+        }
+        let src = loader::join2(pkg_dir, stem);
+        let cmd = format("Compress-Archive -Force -LiteralPath '{}' -DestinationPath '{}'", src.as_str(), archive);
+        du::push_arg(&mut args, "powershell");
+        du::push_arg(&mut args, "-NoProfile");
+        du::push_arg(&mut args, "-NonInteractive");
+        du::push_arg(&mut args, "-Command");
+        args.push(cmd);
+        return du::exec_args(&args, "") == 0;
+    }
+    du::push_arg(&mut args, "tar");
+    du::push_arg(&mut args, "-C");
+    du::push_arg(&mut args, pkg_dir);
+    du::push_arg(&mut args, "-czf");
+    du::push_arg(&mut args, archive);
+    du::push_arg(&mut args, stem);
+    return du::exec_args(&args, "") == 0;
+}
+
+fn file_url_of(dir: str) String {
+    if dir.starts_with("/") {
+        return format("file://{}", dir);
+    }
+    return format("file:///{}", dir);
+}
+
+fn run_exe_plain(exe: str, root: str, args: str) cli::CliResult {
+    let mut cmd = if args.len() != 0 {
+        format("\"{}\" {}", exe, args)
+    } else {
+        format("\"{}\"", exe)
+    };
+    let mut op = format("{}/.updout", root);
+    return cli::exec_env(cmd.cstr(), op.cstr(), "");
+}
+
+@test
+fn update_replaces_binary_and_respects_checkout_layout() {
+    if cli::on_wasm() {
+        return;
+    }
+    let os = tgt::host_os();
+    let trow = tgt::target_of(os, tgt::host_isa());
+    if trow.is_none() {
+        return;
+    }
+    let asset = trow.unwrap().release_asset;
+    if asset.len() == 0 {
+        return;
+    }
+    let stem = if asset.ends_with(".tar.gz") {
+        asset.slice(0, asset.len() - 7)
+    } else {
+        asset.slice(0, asset.len() - 4)
+    };
+    let bin_name = bsys::exe_name("super-c", os);
+    let p = cli::proj_new();
+    let root = p.dir();
+
+    // Build a tiny real executable to serve as the "new" release binary.
+    p.mkfile("next.spc", "fn main() i32 {\n    println(\"updated-ok\");\n    return 0;\n}\n");
+    let next_bin = loader::join2(root, &bin_name);
+    let bargs = format("build next.spc -o \"{}\"", next_bin.as_str());
+    assert(cli::superc_in(root, &bargs).ok(), "build replacement binary");
+
+    // Package mirror/<asset> with the new binary + std/ + ffi/.
+    let pkg_dir = loader::join2(root, "pkg");
+    let pkg_root = loader::join2(&pkg_dir, stem);
+    du::mkdir_p(&pkg_root);
+    let pkg_bin = loader::join2(&pkg_root, &bin_name);
+    assert(du::copy_file(&next_bin, &pkg_bin), "stage replacement binary");
+    let _ = fs::set_permissions(&pkg_bin, 0o755);
+    p.mkfile(format("pkg/{}/std/fresh.txt", stem).as_str(), "fresh-std\n");
+    p.mkfile(format("pkg/{}/ffi/fresh.txt", stem).as_str(), "fresh-ffi\n");
+    let mirror = loader::join2(root, "mirror");
+    du::mkdir_p(&mirror);
+    let archive = loader::join2(&mirror, asset);
+    assert(update_test_pack(&pkg_dir, stem, &archive), "pack release archive");
+    let mirror_url = file_url_of(&mirror);
+
+    // 1. Installed layout (`install.sh`: <prefix>/bin/super-c + <prefix>/std + <prefix>/ffi).
+    let inst_bin_dir = loader::join2(root, "inst/bin");
+    du::mkdir_p(&inst_bin_dir);
+    let inst_exe = loader::join2(&inst_bin_dir, &bin_name);
+    assert(du::copy_file(cli::superc_path(), &inst_exe), "copy compiler into installed layout");
+    let _ = fs::set_permissions(&inst_exe, 0o755);
+    p.mkfile("inst/std/stale.txt", "stale\n");
+    p.mkfile("inst/ffi/stale.txt", "stale\n");
+
+    assert_eq(bupd::update_from(&mirror_url, &inst_exe), 0);
+    let run1 = run_exe_plain(&inst_exe, root, "");
+    assert(run1.ok() && run1.out_has("updated-ok"), "replaced binary executes");
+    assert_eq(cli::read_text(format("{}/inst/std/fresh.txt", root).as_str()).as_str(), "fresh-std\n");
+    assert_eq(cli::read_text(format("{}/inst/ffi/fresh.txt", root).as_str()).as_str(), "fresh-ffi\n");
+    assert(fs::stat(format("{}/inst/std/stale.txt", root).as_str()).is_err(), "stale std removed");
+    assert(fs::stat(format("{}/inst/ffi/stale.txt", root).as_str()).is_err(), "stale ffi removed");
+
+    // 2. Source checkout layout (.git present): binary replaced, tracked std/ untouched.
+    let repo_dir = loader::join2(root, "repo");
+    du::mkdir_p(&repo_dir);
+    let repo_exe = loader::join2(&repo_dir, &bin_name);
+    assert(du::copy_file(cli::superc_path(), &repo_exe), "copy compiler into repo layout");
+    let _ = fs::set_permissions(&repo_exe, 0o755);
+    p.mkfile("repo/.git/HEAD", "ref: refs/heads/main\n");
+    p.mkfile("repo/std/mine.txt", "keep-me\n");
+
+    assert_eq(bupd::update_from(&mirror_url, &repo_exe), 0);
+    let run2 = run_exe_plain(&repo_exe, root, "");
+    assert(run2.ok() && run2.out_has("updated-ok"), "checkout binary replaced");
+    assert_eq(cli::read_text(format("{}/repo/std/mine.txt", root).as_str()).as_str(), "keep-me\n");
+
+    // 3. Already up to date when the archive carries the same binary bytes.
+    let same_pkg = loader::join2(root, "same_pkg");
+    let same_root = loader::join2(&same_pkg, stem);
+    du::mkdir_p(&same_root);
+    let same_pkg_bin = loader::join2(&same_root, &bin_name);
+    assert(du::copy_file(cli::superc_path(), &same_pkg_bin), "stage identical binary");
+    let _ = fs::set_permissions(&same_pkg_bin, 0o755);
+    let same_mirror = loader::join2(root, "same_mirror");
+    du::mkdir_p(&same_mirror);
+    let same_archive = loader::join2(&same_mirror, asset);
+    assert(update_test_pack(&same_pkg, stem, &same_archive), "pack identical archive");
+    let same_dir = loader::join2(root, "same");
+    du::mkdir_p(&same_dir);
+    let same_exe = loader::join2(&same_dir, &bin_name);
+    assert(du::copy_file(cli::superc_path(), &same_exe), "copy compiler for up-to-date check");
+    let _ = fs::set_permissions(&same_exe, 0o755);
+    let same_url = file_url_of(&same_mirror);
+    let before = fs::stat(&same_exe).unwrap();
+    assert_eq(bupd::update_from(&same_url, &same_exe), 0);
+    let after = fs::stat(&same_exe).unwrap();
+    assert_eq(before.modified_ns, after.modified_ns);
+    assert_eq(before.ino, after.ino);
+
+    // 4. Failed download leaves existing binary intact; unexpected arguments are rejected.
+    let miss_url = file_url_of(format("{}/missing", root).as_str());
+    assert_eq(bupd::update_from(&miss_url, &same_exe), 1);
+    assert(run_exe_plain(&same_exe, root, "--help").ok(), "binary intact after failed update");
+    let r5 = cli::superc_in(root, "update --bogus");
+    assert_eq(r5.exit, 1);
+    assert(r5.out_has("unexpected argument"), "unexpected flag rejected");
+}
+
+@test
+fn update_check_tag_parsing_and_ttl_cache() {
+    // Semver parsing and comparison.
+    let v = bupd::parse_tag("v0.17.58").unwrap();
+    assert_eq(v.major, 0u64);
+    assert_eq(v.minor, 17u64);
+    assert_eq(v.patch, 58u64);
+    assert(bupd::parse_tag("1.2.3").is_some(), "leading v is optional");
+    assert(bupd::parse_tag("v0.17").is_none(), "two-part version rejected");
+    assert(bupd::parse_tag("v0.17.58-rc1").is_none(), "suffix rejected");
+    assert(bupd::parse_tag("").is_none(), "empty tag rejected");
+
+    assert(bupd::is_newer_tag("v0.17.58", "v0.17.59"), "patch bump");
+    assert(bupd::is_newer_tag("v0.17.58", "v0.18.0"), "minor bump");
+    assert(bupd::is_newer_tag("v0.17.58", "v1.0.0"), "major bump");
+    assert(!bupd::is_newer_tag("v0.17.58", "v0.17.58"), "equal tag is not newer");
+    assert(!bupd::is_newer_tag("v0.17.59", "v0.17.58"), "older tag is not newer");
+    assert(!bupd::is_newer_tag("", "v0.17.59"), "dev build has no tag comparison");
+
+    // HTTP HEAD Location header extraction.
+    let h1 = "HTTP/2 302 \r\nlocation: https://github.com/AntoineBastide47/super-c/releases/tag/v0.17.59\r\ncontent-length: 0\r\n\r\n";
+    assert_eq(bupd::parse_location_tag(h1), "v0.17.59");
+    let h2 = "HTTP/1.1 302 Found\nLocation: https://github.com/AntoineBastide47/super-c/releases/tag/v1.0.0?foo=1\n";
+    assert_eq(bupd::parse_location_tag(h2), "v1.0.0");
+    let h3 = "HTTP/2 404\r\nlocation: https://github.com/AntoineBastide47/super-c/releases\r\n";
+    assert_eq(bupd::parse_location_tag(h3), "");
+
+    // Cache file parsing.
+    let (ts, tag) = bupd::parse_cache_entry("1700000000\tv0.17.59\n").unwrap();
+    assert_eq(ts, 1700000000);
+    assert_eq(tag, "v0.17.59");
+    let (ts2, tag2) = bupd::parse_cache_entry("1700000000\t\r\n").unwrap();
+    assert_eq(ts2, 1700000000);
+    assert_eq(tag2, "");
+    assert(bupd::parse_cache_entry("corrupt").is_none(), "missing tab rejected");
+
+    // TTL cache behavior and dev/checkout suppression.
+    let p = cli::proj_new();
+    let root = p.dir();
+    let cache = loader::join2(root, "cache/update-check");
+    p.mkfile("inst/bin/super-c", "");
+    let inst_exe = loader::join2(root, "inst/bin/super-c");
+    p.mkfile("repo/.git/HEAD", "ref: refs/heads/main\n");
+    p.mkfile("repo/super-c", "");
+    let repo_exe = loader::join2(root, "repo/super-c");
+
+    // 1. Local dev build (empty tag): completely silent, no cache touched.
+    let (n_dev, r_dev) = bupd::check_notice("", &inst_exe, &cache, 100000);
+    assert_eq(n_dev.len(), 0);
+    assert(!r_dev, "dev build never refreshes");
+    assert(fs::stat(&cache).is_err(), "dev build does not create cache file");
+
+    // 2. Tagged release binary inside a compiler checkout: completely silent.
+    let (n_repo, r_repo) = bupd::check_notice("v0.17.58", &repo_exe, &cache, 100000);
+    assert_eq(n_repo.len(), 0);
+    assert(!r_repo, "checkout binary never refreshes");
+    assert(fs::stat(&cache).is_err(), "checkout binary does not create cache file");
+
+    // 3. First run on an installed release binary: misses cache, stamps now, requests one refresh.
+    let (n1, r1) = bupd::check_notice("v0.17.58", &inst_exe, &cache, 100000);
+    assert_eq(n1.len(), 0);
+    assert(r1, "cold cache requests background refresh");
+    let (n1b, r1b) = bupd::check_notice("v0.17.58", &inst_exe, &cache, 100005);
+    assert_eq(n1b.len(), 0);
+    assert(!r1b, "stamped cache suppresses duplicate refresh within TTL");
+
+    // 4. Fresh cache with a newer tag: prints notice with zero refresh.
+    assert(du::write_file(&cache, "100000\tv0.17.59\n"), "seed fresh cache");
+    let (n2, r2) = bupd::check_notice("v0.17.58", &inst_exe, &cache, 150000);
+    assert(n2.as_str().find("v0.17.58 -> v0.17.59") >= 0, "notice names current and latest tags");
+    assert(!r2, "fresh cache does not spawn refresh");
+
+    // 5. Fresh cache with equal tag: quiet and no refresh.
+    let (n3, r3) = bupd::check_notice("v0.17.59", &inst_exe, &cache, 150000);
+    assert_eq(n3.len(), 0);
+    assert(!r3, "up-to-date fresh cache does not refresh");
+
+    // 6. Expired cache (>= 24h): shows cached notice, requests refresh once, stamps timestamp.
+    let (n4, r4) = bupd::check_notice("v0.17.58", &inst_exe, &cache, 200000);
+    assert(n4.as_str().find("v0.17.58 -> v0.17.59") >= 0, "expired cache still shows known newer tag");
+    assert(r4, "expired cache requests background refresh");
+    let (n5, r5) = bupd::check_notice("v0.17.58", &inst_exe, &cache, 200001);
+    assert(n5.as_str().find("v0.17.58 -> v0.17.59") >= 0, "cached tag preserved while refreshing");
+    assert(!r5, "re-stamped cache prevents concurrent refresh storm");
 }

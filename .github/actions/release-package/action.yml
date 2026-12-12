@@ -18,6 +18,10 @@ inputs:
     description: "true to also measure native build work counts in the same job"
     required: false
     default: "false"
+  tag:
+    description: "release tag to stamp into the packaged binary (e.g. v0.17.59)"
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
@@ -31,11 +35,22 @@ runs:
 
     - name: Build the release binary
       shell: bash
+      env:
+        RELEASE_TAG: ${{ inputs.tag }}
       run: |
         set -eu
         bin="super-c${BINEXT:-}"
         chmod +x "./$bin"
+        if [ -n "$RELEASE_TAG" ]; then
+          case "$RELEASE_TAG" in
+            *[!A-Za-z0-9._+-]*) echo "invalid release tag: $RELEASE_TAG" >&2; exit 1 ;;
+          esac
+          printf '// Stamped by release-package.\npub(package) const RELEASE_TAG: str<'\''static> = "%s";\n' "$RELEASE_TAG" > src/build_system/version.spc
+        fi
         SC_LEAK_CHECK=fatal "./$bin" release
+        if [ -n "$RELEASE_TAG" ]; then
+          git checkout -- src/build_system/version.spc
+        fi
         test -x "./$bin"
         if [ "${{ runner.os }}" != Windows ]; then file "./$bin"; fi
 

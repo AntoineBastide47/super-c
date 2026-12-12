@@ -13,8 +13,8 @@ composed from five part tables (read `src/target/table.spc` for individual field
 
 Each `Target` row adds C data model (`long_bytes`, `long_double_bits`, `big_endian`), red zone,
 page size, baseline/impossible CPU features, clang `-target` triple, `cenv` index, run-time
-feature copy levels (`run_time`, `run_time_hwcap`), arm64 `dit` / `sve_hwcap` flags, and
-`outline_atomics`.
+feature copy levels (`run_time`, `run_time_hwcap`), arm64 `dit` / `sve_hwcap` flags,
+`outline_atomics`, and `release_asset`.
 
 ## Adding a Row
 
