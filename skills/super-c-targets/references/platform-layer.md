@@ -4,7 +4,7 @@ The operating system enters through std, gated by `@platform(...)` on the `OSES`
 
 | Part | Files | Holds |
 |---|---|---|
-| OS services | `std/platform/` (`fs`, `process`, `thread`, `clock`, `env`, `socket`, `signal`, `vm`, `dylib`, `entropy`, `cpu`, `path`, `error`) | POSIX through libc, Windows through Win32, WASI through `std::rt::libc` |
+| OS services | `std/platform/` (`fs`, `dircap`, `process`, `thread`, `clock`, `env`, `socket`, `signal`, `vm`, `dylib`, `entropy`, `cpu`, `numa`, `path`, `error`) | POSIX through libc (`openat`+`O_NOFOLLOW` in `dircap`, direct Linux syscalls + sysfs in `numa`), Windows through Win32, WASI through `std::rt::libc` |
 | Runtime substrate | `ffi/sc_runtime.spc` | threads, synchronization and the coroutine context the concurrency runtime uses |
 | Runtime | `std/rt/base.spc` | traps, the scheduler hooks, the allocation tracker, crash reports |
 | Own C library | `std/rt/libc.spc`, `std/rt/libm.spc` | a target with `own_libc` (wasm32) links these in place of a system C library |

@@ -200,6 +200,8 @@ pub(package) struct Lower {
     /// Each body counts the executions of each of its Core IR blocks (`-fblock-counts`): `ctr`,
     /// `count_block`.
     pub(package) counts: bool,
+    /// Upgrade Relaxed atomic loads (and CAS failure loads) to Acquire (`-frelaxed-acquire` / `-fno-weak-relaxed-atomics`).
+    pub(package) relaxed_acquire: bool,
     /// Module id of `std::rt::counts` (-1 when absent): skipped by `count_block` so the runtime never counts itself.
     pub(package) rt_counts_mod: i32,
     /// The training runs' block counts by function (`SC_PROFILE_USE`, `profile_parse`): a block they never
@@ -893,7 +895,7 @@ extend Lower {
     }
 
     // The layout record of aggregate `(m, t)`. The calling conventions classify one of at most 64 bytes by
-    // its leaves: one whose leaves are unknown (an opaque type that is no scalar, nesting past 8) keeps
+    // its leaves: one whose leaves are unknown (an opaque type that is no scalar, nesting past 32) keeps
     // none, which `abi::unknown_class` reads.
     fn layout_of(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId, ti: TyI) u32 {
         // Taken from `lo_leaves` and given back: a nested call finds it empty and makes its own.
@@ -983,7 +985,7 @@ extend Lower {
 
     // The scalar leaves of `(m, t)` at byte `off` into `out` (struct fields, array elements, every
     // variant of an enum and member of a union, deduplicated by `(off, mty)`); false when unknown or
-    // nesting past 8.
+    // nesting past 32.
     fn leaves(
         self: &mut Self,
         c: &mut cbe::CEmit,
@@ -993,7 +995,7 @@ extend Lower {
         out: &mut Vector<(u32, u8)>,
         depth: u32,
     ) bool {
-        if depth > 8 {
+        if depth > 32 {
             return false;
         }
         let mut ti = TyI { cls: 0 };
@@ -10548,7 +10550,12 @@ extend Lower {
         if k == irc::CI_FENCE {
             let _ = self.inst(O_FENCE, T_NONE, o, VNONE, VNONE, VNONE);
         } else if k == irc::CI_ATOMIC_LOAD {
-            r = self.inst(O_ALOAD, rty, o, v[0], VNONE, 0);
+            let ld_o = if self.relaxed_acquire && o == 0 {
+                1u16
+            } else {
+                o
+            };
+            r = self.inst(O_ALOAD, rty, ld_o, v[0], VNONE, 0);
         } else if k == irc::CI_ATOMIC_STORE {
             let _ = self.inst(O_ASTORE, T_NONE, o, v[0], v[1], 0);
         } else if k == irc::CI_ATOMIC_RMW {
@@ -10572,7 +10579,17 @@ extend Lower {
         } else {
             let mut wk: i64 = 0;
             let weak = self.const_int(c, b, b.oper_arg((t.args_start + 3) as usize), &mut wk) && wk != 0;
-            r = self.inst(O_ACAS, T_I8, o | fo as u16 << 3 | ast::pick(weak, ACAS_WEAK, 0), v[0], v[1], v[2]);
+            let mut cas_so = o;
+            let mut cas_fo = fo as u16;
+            if self.relaxed_acquire && cas_fo == 0 {
+                cas_fo = 1;
+                if cas_so == 0 {
+                    cas_so = 1;
+                } else if cas_so == 2 {
+                    cas_so = 3;
+                }
+            }
+            r = self.inst(O_ACAS, T_I8, cas_so | cas_fo << 3 | ast::pick(weak, ACAS_WEAK, 0), v[0], v[1], v[2]);
         }
         if rslot != VNONE && r != VNONE {
             self.store(r, rslot, 0, false);

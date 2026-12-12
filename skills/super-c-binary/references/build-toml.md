@@ -13,6 +13,8 @@ simd-width = 256                 # preferred AVX-512 width: 256 | 512
 simd-dispatch = "x86-64-v3"      # x86_64 runtime copy levels | "off"
 std_internals = true             # allow std pub(package) items
 prove-steps = 8000000            # per-function prover step cap outside std (default 4000000)
+no-trusted-code = ["vendor_pkg"] # ban unsafe/extern/@trusted/@unsafe/asm in listed packages ("*" = all vendor)
+forbid-capabilities = ["*=all"]  # or [forbid-capabilities] table: ban fs/net/process/env/dylib/vm/signal/numa/platform/ffi/all per pkg
 
 [lib]                            # optional; root defaults to src/lib.spc
 type = ["static", "shared"]      # default: ["static"]
@@ -33,6 +35,7 @@ link-args = ["-z,stack-size=16777216"] # -Wl,<entry> to own linker
 strip = true                     # omit symtab + debug sections
 overflow-checks = false          # default: true at all opt-levels (set false to wrap)
 lockdep = true                   # compile LOCKDEP checks (report via SC_LOCK_ORDER)
+relaxed-acquire = true           # harden Relaxed atomic loads and CAS failure orders to Acquire
 target-features = ["+simd128"]   # replaces top-level list for this profile
 
 [shards]                         # override C module shard count (default: ~1 / 256 KiB, sticky via __sc_shards)
@@ -72,6 +75,7 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` ali
 | `prove` | 0..z | Static contract/pattern-type prover (`-fno-prove` skips proofs and checks pattern types at runtime) |
 | `contract-checks` | off | Emit runtime assertions for program-module contracts (off = zero codegen impact) |
 | `block-counts` | off | Native block execution counters written to `$SC_BLOCK_COUNTS` / `$SC_BLOCK_PROFILE` (for `SC_PROFILE_USE`) |
+| `relaxed-acquire` | off | Upgrade `MemoryOrder::Relaxed` loads and CAS failure orders to `Acquire` (C header + LIR); alias `-fno-weak-relaxed-atomics` |
 
 ## Build Cache, Proofs, and Wasm C Library
 
@@ -120,4 +124,7 @@ build-level) -> `--target-feature=L` (`+name`/`-name`) -> implication closure.
 | `--simd-width=256\|512`, `--simd-dispatch=L\|off` | AVX-512 width / runtime vector+scalar dispatch levels |
 | `--bootstrap-tags` | Accept unknown attributes, std `@intrinsic`s, and `build.toml` keys (older compiler building newer source) |
 | `--no-lint` | Disable lint pass |
+| `--no-trusted-code=PKG` | Ban trusted code (`unsafe`/`extern`/`@trusted`/`@unsafe`/`asm`) in `PKG` (`*` = all vendor packages) |
+| `--forbid-capabilities=PKG=CAPS` | Ban comma-separated OS capabilities (`fs`, `net`, `process`, `env`, `dylib`, `vm`, `signal`, `numa`, `platform`, `ffi`, `all`) in `PKG` |
+| `--diagnostics-json[=PATH]` | Emit deterministic JSON diagnostics (with `code`, `severity`, `message`, `span`, `notes`, `suggestions`) to `PATH` or stderr |
 | `--const-eval-steps=N`, `--const-eval-memory=SIZE` | CTFE limits (~2M steps, ~96 MiB default) |

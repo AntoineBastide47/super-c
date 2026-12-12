@@ -589,6 +589,8 @@ fn stamp_opt_line(
     root_dir: str,
     std_dir: str,
     cg: (i32, u64),
+    ntc: &Vector<String>,
+    fcap: &Vector<String>,
 ) {
     out.push_str("opt\t");
     out.push_u64(target as u64);
@@ -614,7 +616,22 @@ fn stamp_opt_line(
     stamp_push_env(out, "SC_UNITY_MAX");
     out.format_into("\tO{} {}", cg.0, cg.1);
     // The steps and hooks: a stamp of other extensions must not skip their stages.
-    out.format_into("\text {}\n", ext::id());
+    out.format_into("\text {}", ext::id());
+    if ntc.len() != 0 {
+        out.push_str("\tntc");
+        for i in 0..ntc.len() {
+            out.push_byte(b',');
+            out.push_str(ntc.at(i).as_str());
+        }
+    }
+    if fcap.len() != 0 {
+        out.push_str("\tfcap");
+        for i in 0..fcap.len() {
+            out.push_byte(b';');
+            out.push_str(fcap.at(i).as_str());
+        }
+    }
+    out.push_byte(b'\n');
 }
 
 fn stamp_push_env(out: &mut String, name: str) {
@@ -662,6 +679,8 @@ fn stamp_write(
         root_dir,
         std_dir,
         profile_codegen(m, prof_name),
+        &m.no_trusted_code,
+        &m.forbid_capabilities,
     );
     // The manifest is loaded from the working directory (main.spc): its shard policy and flags shape
     // the emitted tree.
@@ -726,6 +745,8 @@ fn stamp_fresh(
     lint: bool,
     gen: str,
     cid: u64,
+    ntc: &Vector<String>,
+    fcap: &Vector<String>,
     rels: &mut Vector<String>,
 ) bool {
     if cid == 0 {
@@ -777,7 +798,22 @@ fn stamp_fresh(
             // Every field but the unit count must match this build's options.
             ccount = stamp_u64(line, 6);
             let mut want = String::new();
-            stamp_opt_line(&mut want, target, arch, feats, width, disp, bootstrap, lint, ccount, root_dir, std_dir, cg);
+            stamp_opt_line(
+                &mut want,
+                target,
+                arch,
+                feats,
+                width,
+                disp,
+                bootstrap,
+                lint,
+                ccount,
+                root_dir,
+                std_dir,
+                cg,
+                ntc,
+                fcap,
+            );
             if want.as_str().slice(0, want.len() - 1) != line {
                 return false;
             }
@@ -996,6 +1032,12 @@ fn emit_closure(
         p.load_user(root, cx.std_dir, cx.target);
     }
     p.opt_report = String::from_str(cx.opt_report);
+    for k in 0..m.no_trusted_code.len() {
+        p.no_trusted_code.push(m.no_trusted_code.at(k).clone());
+    }
+    for k in 0..m.forbid_capabilities.len() {
+        p.forbid_capabilities.push(m.forbid_capabilities.at(k).clone());
+    }
     p.prove_dir = prove_dir();
     bst::mark(bst::B_LOAD);
     if stdlib::getenv("SC_CEMIT_STATS") != null {
@@ -1362,6 +1404,8 @@ pub(package) fn transpile_step(
         cx.lint,
         &srcgen,
         cid,
+        &m.no_trusted_code,
+        &m.forbid_capabilities,
         &mut gen_files,
     );
     bst::mark(bst::B_STAMP);

@@ -638,7 +638,7 @@ const KEYWORD_DOCS: [AttrDoc; 50] = [
     },
 ];
 
-const ATTR_DOCS: [AttrDoc; 43] = [
+const ATTR_DOCS: [AttrDoc; 44] = [
     AttrDoc {
         name: "emit_macro",
         sig: "@emit_macro",
@@ -801,6 +801,11 @@ const ATTR_DOCS: [AttrDoc; 43] = [
         name: "lane_access",
         sig: "@lane_access",
         doc: "The extern function accesses memory lane by lane, at addresses that depend on the lane.",
+    },
+    AttrDoc {
+        name: "caller_location",
+        sig: "@caller_location",
+        doc: "Marks a trailing `Caller` parameter so the compiler supplies the call site's file, line, and column when omitted.",
     },
 ];
 

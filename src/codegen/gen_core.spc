@@ -1580,6 +1580,17 @@ pub(package) fn call_vrename<G: RegGen + NativeGen>(
     let v0 = g.vreg0();
     let tx = text.as_str();
     fill(&mut g.cr_mut().cren, np as usize, false);
+    if tpl.len() == 0 {
+        if !a64 {
+            for k in 0..np {
+                let loc = g.cr_ref().lay.locs[k as usize];
+                if g.cr_ref().lay.imm_arg(loc, g.cr_ref().clob) {
+                    g.cr_mut().cren[k as usize] = true;
+                }
+            }
+        }
+        return (NOREG, NONE, NONE, false, 0);
+    }
     let mut wait = Vector::<bool>::new();
     fill(&mut wait, np as usize, false);
     let mut from = Vector::<u32>::new();
@@ -2781,8 +2792,10 @@ pub(package) fn plan_call_hints<G: RegGen + NativeGen>(g: &mut G) {
     let ni = b.insts.len();
     let nv = ni + b.params.len();
     let v0 = g.vreg0();
-    let mut pairs = Vector::<u64>::new();
-    let mut freqs = Vector::<u64>::new();
+    let mut pairs = replace(&mut g.cr_mut().lv.ch_pairs, Vector::<u64>::new());
+    let mut freqs = replace(&mut g.cr_mut().lv.ch_freqs, Vector::<u64>::new());
+    pairs.truncate(0);
+    freqs.truncate(0);
     for i in 0..ni {
         let db = g.cr_ref().lv.def_blk[i];
         if db == NONE || g.cr_ref().lv.pos[db as usize] == NONE {
@@ -2854,31 +2867,33 @@ pub(package) fn plan_call_hints<G: RegGen + NativeGen>(g: &mut G) {
     cr.lv.ch_at.truncate(0);
     cr.lv.ch_val.truncate(0);
     if pairs.len() == 0 {
+        cr.lv.ch_pairs = pairs;
+        cr.lv.ch_freqs = freqs;
         return;
     }
-    let mut cnt = Vector::<u32>::new();
-    fill(&mut cnt, nv, 0);
+    fill(&mut cr.lv.ch_cnt, nv, 0);
     for p in 0..pairs.len() {
-        cnt[(pairs[p] >> 8) as usize] += 1;
+        cr.lv.ch_cnt[(pairs[p] >> 8) as usize] += 1;
     }
     cr.lv.ch_at.reserve(nv + 1);
     let mut tot: u32 = 0;
     for x in 0..nv {
         cr.lv.ch_at.push(tot);
-        tot += cnt[x];
+        tot += cr.lv.ch_cnt[x];
     }
     cr.lv.ch_at.push(tot);
     cr.lv.ch_val.resize_default(tot as usize);
-    let mut cur = Vector::<u32>::with_capacity(nv);
+    cr.lv.ch_cur.truncate(0);
+    cr.lv.ch_cur.reserve(nv);
     for x in 0..nv {
-        cur.push(cr.lv.ch_at[x]);
+        cr.lv.ch_cur.push(cr.lv.ch_at[x]);
     }
     for p in 0..pairs.len() {
         let ax = (pairs[p] >> 8) as usize;
         let reg = pairs[p] & 0xFF;
         let f = freqs[p];
         let a = cr.lv.ch_at[ax] as usize;
-        let e = cur[ax] as usize;
+        let e = cr.lv.ch_cur[ax] as usize;
         let mut merged = false;
         for q in a..e {
             if (cr.lv.ch_val[q] & 0xFF) == reg {
@@ -2890,14 +2905,14 @@ pub(package) fn plan_call_hints<G: RegGen + NativeGen>(g: &mut G) {
         }
         if !merged {
             cr.lv.ch_val[e] = f << 8 | reg;
-            cur[ax] += 1;
+            cr.lv.ch_cur[ax] += 1;
         }
     }
     // Compact out any slots left empty by merging duplicate `(val, reg)` hints.
     let mut w: usize = 0;
     for x in 0..nv {
         let a = cr.lv.ch_at[x] as usize;
-        let e = cur[x] as usize;
+        let e = cr.lv.ch_cur[x] as usize;
         cr.lv.ch_at[x] = w as u32;
         for q in a..e {
             cr.lv.ch_val[w] = cr.lv.ch_val[q];
@@ -2906,6 +2921,8 @@ pub(package) fn plan_call_hints<G: RegGen + NativeGen>(g: &mut G) {
     }
     cr.lv.ch_at[nv] = w as u32;
     cr.lv.ch_val.truncate(w);
+    cr.lv.ch_pairs = pairs;
+    cr.lv.ch_freqs = freqs;
 }
 
 /// Shared per-block call and register-capacity summary loop of `plan_homes`.

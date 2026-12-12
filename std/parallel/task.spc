@@ -32,6 +32,7 @@ import std::parallel::arc as arc;
 import std::parallel::sync as sync;
 import std::parallel::atomics as atomics;
 import std::parallel::runtime as runtime;
+import std::time;
 
 // The state one source and its tokens share. `head` is the doubly linked member list, guarded by `spin`;
 // `flag` and `reason` are written once, under the same lock, and read lock-free by tokens.
@@ -459,4 +460,21 @@ extend TaskGroup as Free {
         self.counts.free();
         self.wg.free();
     }
+}
+
+/// Run `body` under a task-scoped deadline of `limit`. Nested `within` calls enforce the earlier
+/// deadline; waits (`channel::recv`/`send`, `Condvar::wait`, `time::sleep`) stop when the deadline
+/// expires; and child tasks spawned inside `body` inherit the deadline.
+pub fn within<T, F: fn() T>(limit: time::Duration, body: F) T {
+    let dl = time::deadline_in(limit);
+    let prev = runtime::scope_deadline_enter(dl);
+    defer {
+        runtime::scope_deadline_exit(prev);
+    }
+    return body();
+}
+
+/// True when an enclosing `within` deadline has already expired.
+pub fn deadline_expired() bool {
+    return runtime::deadline_expired();
 }

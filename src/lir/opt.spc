@@ -916,6 +916,14 @@ pub(package) struct Opt {
     sc_unext: Vector<u32>,
     sc_uk: Vector<u32>,
     sc_uj: Vector<u32>,
+    sc_cs: Vector<u32>,
+    sc_ci: Vector<u32>,
+    sc_cb: Vector<u32>,
+    sc_sz: Vector<i64>,
+    // Reused scratch for `Opt::dse_slots`.
+    dse_sbit: Vector<u8>,
+    dse_in: Vector<u64>,
+    dse_out: Vector<u64>,
     // Reused scratch for `Opt::dedup_tails`, `split_exits`, `param_slots`, `unused_call`, `clone_checks`.
     dedup: DedupScratch,
     // Reused scratch for `lu::pointer_ivs` and `lu::down_counts`.
@@ -3650,13 +3658,12 @@ extend Opt {
             return false;
         }
         let nsl_all = b.slots.len();
-        let mut sbit = Vector::<u8>::new();
-        fill(&mut sbit, nsl_all, 255u8);
+        fill(&mut self.dse_sbit, nsl_all, 255u8);
         let mut nc: u32 = 0;
         let mut cand: u64 = 0;
         for q in 0..nsl_all {
             if !self.pleak[q] && nc < 64 {
-                sbit[q] = nc as u8;
+                self.dse_sbit[q] = nc as u8;
                 cand |= 1u64 << nc as u64;
                 nc += 1;
             }
@@ -3667,10 +3674,8 @@ extend Opt {
         let nb = b.blocks.len();
         let ni32 = b.insts.len() as u32;
         let n_ord = self.order.len();
-        let mut live_in = Vector::<u64>::new();
-        let mut live_out = Vector::<u64>::new();
-        fill(&mut live_in, nb, 0);
-        fill(&mut live_out, nb, 0);
+        fill(&mut self.dse_in, nb, 0);
+        fill(&mut self.dse_out, nb, 0);
         let mut converged = false;
         for _ in 0..nb + 8 {
             let mut any = false;
@@ -3680,7 +3685,7 @@ extend Opt {
                 let k = self.order[oi] as usize;
                 let mut out_m: u64 = 0;
                 for x in self.succ_at[k]..self.succ_at[k + 1] {
-                    out_m |= live_in[self.succs[x as usize] as usize];
+                    out_m |= self.dse_in[self.succs[x as usize] as usize];
                 }
                 let mut cur = out_m;
                 let bk = b.blocks[k];
@@ -3691,14 +3696,14 @@ extend Opt {
                     if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 {
                         if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 && b.insts[t.a as usize].op == O_SLOTADDR && t.c == 0 {
                             let qa = b.insts[t.a as usize].a as usize;
-                            if qa < nsl_all && sbit[qa] < 64 && type_bytes(b.type_of(t.b), pk.ptr_bytes) >= b.slots[qa].size {
-                                cur &= ~(1u64 << sbit[qa] as u64);
+                            if qa < nsl_all && self.dse_sbit[qa] < 64 && type_bytes(b.type_of(t.b), pk.ptr_bytes) >= b.slots[qa].size {
+                                cur &= ~(1u64 << self.dse_sbit[qa] as u64);
                             }
                         }
                         if (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 {
                             let qb = self.pder[t.b as usize] as usize;
-                            if qb < nsl_all && sbit[qb] < 64 {
-                                cur |= 1u64 << sbit[qb] as u64;
+                            if qb < nsl_all && self.dse_sbit[qb] < 64 {
+                                cur |= 1u64 << self.dse_sbit[qb] as u64;
                             }
                         }
                         continue;
@@ -3706,10 +3711,10 @@ extend Opt {
                     if t.op == O_MEMSET && (t.aux & MEM_VOLATILE) == 0 {
                         if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 && b.insts[t.a as usize].op == O_SLOTADDR {
                             let qa = b.insts[t.a as usize].a as usize;
-                            if qa < nsl_all && sbit[qa] < 64 {
+                            if qa < nsl_all && self.dse_sbit[qa] < 64 {
                                 if let Some(sz) = int_bits(b, t.c) {
                                     if sz >= b.slots[qa].size as u64 {
-                                        cur &= ~(1u64 << sbit[qa] as u64);
+                                        cur &= ~(1u64 << self.dse_sbit[qa] as u64);
                                     }
                                 }
                             }
@@ -3722,18 +3727,18 @@ extend Opt {
                     if t.op == O_MEMCPY && (t.aux & MEM_VOLATILE) == 0 {
                         if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 && b.insts[t.a as usize].op == O_SLOTADDR {
                             let qa = b.insts[t.a as usize].a as usize;
-                            if qa < nsl_all && sbit[qa] < 64 {
+                            if qa < nsl_all && self.dse_sbit[qa] < 64 {
                                 if let Some(sz) = int_bits(b, t.c) {
                                     if sz >= b.slots[qa].size as u64 {
-                                        cur &= ~(1u64 << sbit[qa] as u64);
+                                        cur &= ~(1u64 << self.dse_sbit[qa] as u64);
                                     }
                                 }
                             }
                         }
                         if (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 {
                             let qb = self.pder[t.b as usize] as usize;
-                            if qb < nsl_all && sbit[qb] < 64 {
-                                cur |= 1u64 << sbit[qb] as u64;
+                            if qb < nsl_all && self.dse_sbit[qb] < 64 {
+                                cur |= 1u64 << self.dse_sbit[qb] as u64;
                             }
                         }
                         continue;
@@ -3744,15 +3749,15 @@ extend Opt {
                         let v = self.ops[u as usize];
                         if (v & (VPARAM | VFLAG)) == 0 && v < ni32 {
                             let q = self.pder[v as usize] as usize;
-                            if q < nsl_all && sbit[q] < 64 {
-                                cur |= 1u64 << sbit[q] as u64;
+                            if q < nsl_all && self.dse_sbit[q] < 64 {
+                                cur |= 1u64 << self.dse_sbit[q] as u64;
                             }
                         }
                     }
                 }
-                if out_m != live_out[k] || cur != live_in[k] {
-                    live_out[k] = out_m;
-                    live_in[k] = cur;
+                if out_m != self.dse_out[k] || cur != self.dse_in[k] {
+                    self.dse_out[k] = out_m;
+                    self.dse_in[k] = cur;
                     any = true;
                 }
             }
@@ -3771,7 +3776,7 @@ extend Opt {
         let mut w_hi: [i64; 16] = [0; 16];
         for oi in 0..n_ord {
             let k = self.order[oi] as usize;
-            let mut cur = live_out[k];
+            let mut cur = self.dse_out[k];
             let mut nw: usize = 0;
             let bk = b.blocks[k];
             let mut i = bk.start + bk.len;
@@ -3781,8 +3786,8 @@ extend Opt {
                 if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 {
                     if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 {
                         let qa = self.pder[t.a as usize];
-                        if qa as usize < nsl_all && sbit[qa as usize] < 64 {
-                            let sb = sbit[qa as usize] as u64;
+                        if qa as usize < nsl_all && self.dse_sbit[qa as usize] < 64 {
+                            let sb = self.dse_sbit[qa as usize] as u64;
                             if (cur >> sb & 1) == 0 {
                                 b.insts[i as usize] = dead_inst;
                                 killed = true;
@@ -3818,8 +3823,8 @@ extend Opt {
                     }
                     if (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 {
                         let qb = self.pder[t.b as usize] as usize;
-                        if qb < nsl_all && sbit[qb] < 64 {
-                            cur |= 1u64 << sbit[qb] as u64;
+                        if qb < nsl_all && self.dse_sbit[qb] < 64 {
+                            cur |= 1u64 << self.dse_sbit[qb] as u64;
                         }
                     }
                     continue;
@@ -3827,8 +3832,8 @@ extend Opt {
                 if t.op == O_MEMSET && (t.aux & MEM_VOLATILE) == 0 {
                     if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 {
                         let qa = self.pder[t.a as usize];
-                        if qa as usize < nsl_all && sbit[qa as usize] < 64 {
-                            let sb = sbit[qa as usize] as u64;
+                        if qa as usize < nsl_all && self.dse_sbit[qa as usize] < 64 {
+                            let sb = self.dse_sbit[qa as usize] as u64;
                             if (cur >> sb & 1) == 0 {
                                 b.insts[i as usize] = dead_inst;
                                 killed = true;
@@ -3851,8 +3856,8 @@ extend Opt {
                 if t.op == O_MEMCPY && (t.aux & MEM_VOLATILE) == 0 {
                     if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 {
                         let qa = self.pder[t.a as usize];
-                        if qa as usize < nsl_all && sbit[qa as usize] < 64 {
-                            let sb = sbit[qa as usize] as u64;
+                        if qa as usize < nsl_all && self.dse_sbit[qa as usize] < 64 {
+                            let sb = self.dse_sbit[qa as usize] as u64;
                             if (cur >> sb & 1) == 0 {
                                 let src_local = (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 && self.pder[t.b as usize] != NONE;
                                 let zero_len = int_bits(b, t.c) == Some(0);
@@ -3873,8 +3878,8 @@ extend Opt {
                     }
                     if (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 {
                         let qb = self.pder[t.b as usize];
-                        if qb as usize < nsl_all && sbit[qb as usize] < 64 {
-                            cur |= 1u64 << sbit[qb as usize] as u64;
+                        if qb as usize < nsl_all && self.dse_sbit[qb as usize] < 64 {
+                            cur |= 1u64 << self.dse_sbit[qb as usize] as u64;
                             let mut dst_w: usize = 0;
                             for w in 0..nw {
                                 if w_slot[w] != qb {
@@ -3896,8 +3901,8 @@ extend Opt {
                     let v = self.ops[u as usize];
                     if (v & (VPARAM | VFLAG)) == 0 && v < ni32 {
                         let q = self.pder[v as usize];
-                        if q as usize < nsl_all && sbit[q as usize] < 64 {
-                            let sb = sbit[q as usize] as u64;
+                        if q as usize < nsl_all && self.dse_sbit[q as usize] < 64 {
+                            let sb = self.dse_sbit[q as usize] as u64;
                             cur |= 1u64 << sb;
                             touched |= 1u64 << sb;
                         }
@@ -3906,7 +3911,7 @@ extend Opt {
                 if touched != 0 && nw != 0 {
                     let mut dst_w: usize = 0;
                     for w in 0..nw {
-                        if (touched >> sbit[w_slot[w] as usize] as u64 & 1) == 0 {
+                        if (touched >> self.dse_sbit[w_slot[w] as usize] as u64 & 1) == 0 {
                             w_slot[dst_w] = w_slot[w];
                             w_lo[dst_w] = w_lo[w];
                             w_hi[dst_w] = w_hi[w];
@@ -5598,11 +5603,21 @@ extend Opt {
         if b.edge_target(e) != h {
             return e;
         }
-        let mut args = Vector::<Value>::with_capacity(b.edge_nargs(e) as usize);
-        if !bare {
-            for q in 0..b.edge_nargs(e) {
-                args.push(b.edge_arg(e, q));
+        let na = b.edge_nargs(e);
+        if bare || na == 0 {
+            let empty: [Value; 0] = [];
+            return b.edge(x, empty[0..0]);
+        }
+        if na <= 16 {
+            let mut buf: [Value; 16] = [VNONE; 16];
+            for q in 0..na {
+                buf[q as usize] = b.edge_arg(e, q);
             }
+            return b.edge(x, buf[0..na as usize]);
+        }
+        let mut args = Vector::<Value>::with_capacity(na as usize);
+        for q in 0..na {
+            args.push(b.edge_arg(e, q));
         }
         return b.edge(x, &args);
     }
@@ -25863,10 +25878,10 @@ extend Opt {
         let ns = b.slots.len();
         let nb = b.blocks.len();
         // Candidate slots: slot index, copy inst, copy block, size.
-        let mut cs = Vector::<u32>::new();
-        let mut cci = Vector::<u32>::new();
-        let mut ccb = Vector::<u32>::new();
-        let mut csz = Vector::<i64>::new();
+        self.sc_cs.truncate(0);
+        self.sc_ci.truncate(0);
+        self.sc_cb.truncate(0);
+        self.sc_sz.truncate(0);
         for s in 0..ns {
             if self.sesc[s] || self.wat[s + 1] - self.wat[s] != 1 {
                 continue;
@@ -25887,18 +25902,18 @@ extend Opt {
             if self.base(b, c.a) != s as u32 || self.base(b, c.b) == s as u32 || self.val(c.a) != c.a || self.val(c.b) == VNONE {
                 continue;
             }
-            cs.push(s as u32);
-            cci.push(ci);
-            ccb.push(w.blk);
-            csz.push(sz.unwrap() as i64);
+            self.sc_cs.push(s as u32);
+            self.sc_ci.push(ci);
+            self.sc_cb.push(w.blk);
+            self.sc_sz.push(sz.unwrap() as i64);
         }
-        if cs.len() == 0 {
+        if self.sc_cs.len() == 0 {
             return false;
         }
-        let nc = cs.len();
+        let nc = self.sc_cs.len();
         fill(&mut self.sc_slot_to_c, ns, NONE);
         for q in 0..nc {
-            self.sc_slot_to_c[cs[q] as usize] = q as u32;
+            self.sc_slot_to_c[self.sc_cs[q] as usize] = q as u32;
         }
         fill(&mut self.sc_lca, nc, NONE);
         fill(&mut self.sc_first, nc, NONE);
@@ -25951,15 +25966,15 @@ extend Opt {
                         continue;
                     }
                     let ci_idx = self.sc_slot_to_c[s as usize];
-                    if ci_idx == NONE || self.sc_bad[ci_idx as usize] || j == cci[ci_idx as usize] {
+                    if ci_idx == NONE || self.sc_bad[ci_idx as usize] || j == self.sc_ci[ci_idx as usize] {
                         continue;
                     }
                     let idx = ci_idx as usize;
-                    if !self.dominates(ccb[idx], k as u32) {
+                    if !self.dominates(self.sc_cb[idx], k as u32) {
                         self.sc_bad[idx] = true;
                         continue;
                     }
-                    if csz[idx] <= 128 {
+                    if self.sc_sz[idx] <= 128 {
                         let ui = self.sc_uk.len() as u32;
                         self.sc_uk.push(k as u32);
                         self.sc_uj.push(j);
@@ -25995,8 +26010,8 @@ extend Opt {
                 continue;
             }
             let tgt = self.sc_lca[q];
-            let cb = ccb[q];
-            let ci = cci[q];
+            let cb = self.sc_cb[q];
+            let ci = self.sc_ci[q];
             let c = b.insts[ci as usize];
             let src = self.val(c.b);
             // Do not sink a copy whose source is another candidate slot we also sink.
@@ -26006,7 +26021,7 @@ extend Opt {
             }
             // When no use lies in `tgt` itself and the copy is small enough (`<= 128` bytes), partition all
             // uses under `tgt`'s immediate dominator children in O(deg(q)) via `sc_uhead`/`sc_unext`.
-            if self.sc_first[q] == NONE && csz[q] <= 128 {
+            if self.sc_first[q] == NONE && self.sc_sz[q] <= 128 {
                 let mut c1 = NONE;
                 let mut s1 = NONE;
                 let mut f1 = NONE;
@@ -26099,9 +26114,9 @@ extend Opt {
                         let bt2 = b.blocks[s2 as usize];
                         let term2 = bt2.start + bt2.len - 1;
                         let ins2 = ast::pick(f2 != NONE, f2, term2);
-                        let ok1 = self.copy_src_clean(pk, b, ci, cb, s1, ins1, src, csz[q], false);
+                        let ok1 = self.copy_src_clean(pk, b, ci, cb, s1, ins1, src, self.sc_sz[q], false);
                         let disj1 = ok1 && self.cmark[s2 as usize] != self.cmark_id;
-                        let ok2 = disj1 && self.copy_src_clean(pk, b, ci, cb, s2, ins2, src, csz[q], false);
+                        let ok2 = disj1 && self.copy_src_clean(pk, b, ci, cb, s2, ins2, src, self.sc_sz[q], false);
                         let disj2 = ok2 && self.cmark[s1 as usize] != self.cmark_id;
                         if disj2 {
                             self.moved[ci as usize] = true;
@@ -26145,7 +26160,7 @@ extend Opt {
                         cb,
                         cur_t,
                         false,
-                    ) && self.copy_src_clean(pk, b, ci, cb, cur_t, cur_ins, src, csz[q], false) {
+                    ) && self.copy_src_clean(pk, b, ci, cb, cur_t, cur_ins, src, self.sc_sz[q], false) {
                         found = true;
                         break;
                     }

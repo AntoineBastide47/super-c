@@ -40,6 +40,8 @@ pub(package) struct ScriptOpts<'a> {
     pub(package) cg_off: u64,
     pub(package) lir_out: *mut String,
     pub(package) opt_report: str<'a>,
+    pub(package) no_trusted_code: *const Vector<String>,
+    pub(package) forbid_capabilities: *const Vector<String>,
 }
 
 /// Compile and link (or run, under `topts.enabled`) a standalone `.spc` file without a `build.toml`.
@@ -93,6 +95,18 @@ pub(package) fn run_script(o: &ScriptOpts) i32 {
         p.load_user(path, std_dir, target);
     }
     p.opt_report = String::from_str(opt_report);
+    if o.no_trusted_code != null {
+        let ntc = unsafe &*o.no_trusted_code;
+        for k in 0..ntc.len() {
+            p.no_trusted_code.push(ntc.at(k).clone());
+        }
+    }
+    if o.forbid_capabilities != null {
+        let fcap = unsafe &*o.forbid_capabilities;
+        for k in 0..fcap.len() {
+            p.forbid_capabilities.push(fcap.at(k).clone());
+        }
+    }
     p.prove_dir = ocache::prove_dir();
     if stdlib::getenv("SC_CEMIT_STATS") != null {
         eprintln("phase load: {} ms", ticks_ms() - tl0);

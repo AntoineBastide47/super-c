@@ -19,6 +19,8 @@ import driver::util as *;
 import driver::extc as *;
 import driver::test as *;
 import driver::emit as *;
+import driver::audit as audit;
+import driver::api_diff as apidiff;
 import build_system::manifest as bman;
 import build_system::build as bsys;
 import build_system::update as bupd;
@@ -233,6 +235,12 @@ fn lint_project(
         man.target = co.target;
         if co.target_cpu.len() != 0 {
             man.target_cpu = co.target_cpu.clone();
+        }
+        for k in 0..co.no_trusted_code.len() {
+            man.no_trusted_code.push(co.no_trusted_code.at(k).clone());
+        }
+        for k in 0..co.forbid_capabilities.len() {
+            man.forbid_capabilities.push(co.forbid_capabilities.at(k).clone());
         }
         if !bsys::check_features(&man, &co.target_features) {
             return 1;
@@ -496,6 +504,20 @@ fn lint_alt() str<'static> {
 // manifest's, else the built-ins), `std_internals` and `prove-steps`.
 fn lint_settings(p: &mut loader::Package) {
     p.lint_proofs = unsafe LINT_PROOFS;
+    let lntc = unsafe LINT_NTC;
+    if lntc != null {
+        let v = unsafe &*lntc;
+        for k in 0..v.len() {
+            p.no_trusted_code.push(v.at(k).clone());
+        }
+    }
+    let lfcap = unsafe LINT_FCAP;
+    if lfcap != null {
+        let v = unsafe &*lfcap;
+        for k in 0..v.len() {
+            p.forbid_capabilities.push(v.at(k).clone());
+        }
+    }
     let manf = stdio::fopen("build.toml", "rb");
     if manf != null {
         unsafe stdio::fclose(manf);
@@ -505,6 +527,12 @@ fn lint_settings(p: &mut loader::Package) {
             p.profiles = bsys::profile_names(&man);
             p.std_internals = man.std_internals;
             p.prove_steps = man.prove_steps;
+            for k in 0..man.no_trusted_code.len() {
+                p.no_trusted_code.push(man.no_trusted_code.at(k).clone());
+            }
+            for k in 0..man.forbid_capabilities.len() {
+                p.forbid_capabilities.push(man.forbid_capabilities.at(k).clone());
+            }
             return;
         }
     }
@@ -854,6 +882,8 @@ static mut FMT_SIMPLIFY: bool = false;
 
 /// `lint --proofs`: each lint pass proves its modules' contracts (`Package.lint_proofs`).
 static mut LINT_PROOFS: bool = false;
+static mut LINT_NTC: *const Vector<String> = null;
+static mut LINT_FCAP: *const Vector<String> = null;
 
 /// `lint --proofs --fix` tries the ghost statements of a file whose proofs take this many solver steps or
 /// more (`proof_fix`).
@@ -1887,6 +1917,294 @@ fn fmt_one(path: str, is_stdin: bool, write: bool, check: bool) i32 {
     return rc;
 }
 
+// Audit the project (or listed paths) and print every trusted-code site in deterministic order.
+fn audit_run(
+    paths: &Vector<String>,
+    whole: bool,
+    co: &CommonOpts,
+    bo: &BuildOpts,
+    cpu_set: cf::CpuFeatureSet,
+    std_dir: str,
+    include_std: bool,
+    json: bool,
+) i32 {
+    let mut lf = cpu_set;
+    let mut lerr = String::new();
+    let mut ntc = Vector::<String>::new();
+    let mut fcap = Vector::<String>::new();
+    let mut man_roots = Vector::<String>::new();
+    let mut has_man = false;
+    if has_manifest(".") {
+        let mo = bman::load("build.toml", co.bootstrap_tags);
+        if mo.is_none() {
+            return 1;
+        }
+        has_man = true;
+        let mut man = mo.unwrap();
+        man.arch = co.arch;
+        man.target = co.target;
+        if co.target_cpu.len() != 0 {
+            man.target_cpu = co.target_cpu.clone();
+        }
+        if !bsys::check_features(&man, &co.target_features) {
+            return 1;
+        }
+        lf = bsys::features_for(&man, bo.profile, &co.target_features);
+        for k in 0..man.no_trusted_code.len() {
+            ntc.push(man.no_trusted_code.at(k).clone());
+        }
+        for k in 0..man.forbid_capabilities.len() {
+            fcap.push(man.forbid_capabilities.at(k).clone());
+        }
+        if man.root.len() != 0 {
+            man_roots.push(man.root.clone());
+        }
+        for k in 0..man.bins.len() {
+            if man.bins.at(k).root.len() != 0 {
+                man_roots.push(man.bins.at(k).root.clone());
+            }
+        }
+        if man.lib_root.len() != 0 {
+            man_roots.push(man.lib_root.clone());
+        }
+    } else if !cf::apply(&co.target_features, co.target, co.arch, true, &mut lf, &mut lerr) {
+        eprintln("error: {}", lerr.as_str());
+        return 1;
+    }
+    for k in 0..co.no_trusted_code.len() {
+        ntc.push(co.no_trusted_code.at(k).clone());
+    }
+    for k in 0..co.forbid_capabilities.len() {
+        fcap.push(co.forbid_capabilities.at(k).clone());
+    }
+    loader::set_load_target(co.arch, cf::close(lf));
+    let mut files = Vector::<String>::new();
+    let mut nested = Vector::<String>::new();
+    if whole && has_man {
+        for k in 0..man_roots.len() {
+            files.push(man_roots.at(k).clone());
+        }
+        if files.len() == 0 {
+            let pp = project_paths();
+            for k in 0..pp.len() {
+                let pa = pp.at(k).as_str();
+                if is_dir(pa) {
+                    let _ = spc_collect_in(pa, "audit", &mut files, &mut nested);
+                } else {
+                    files.push(String::from_str(pa));
+                }
+            }
+        }
+    } else {
+        for k in 0..paths.len() {
+            let pa = paths.at(k).as_str();
+            if is_dir(pa) {
+                if spc_collect_in(pa, "audit", &mut files, &mut nested) != 0 {
+                    return 1;
+                }
+            } else {
+                files.push(String::from_str(pa));
+            }
+        }
+    }
+    if files.len() == 0 {
+        eprintln("audit: no source files found");
+        return 1;
+    }
+    let alt = lint_alt();
+    let mut p = if files.len() == 1 && !has_man && alt.len() == 0 {
+        let f = files.at(0).as_str();
+        let mut pk = loader::package_load_prelude(
+            loader::dirname_of(f),
+            "",
+            std_dir,
+            co.target,
+            Vector::<String>::new(),
+            Vector::<String>::new(),
+        );
+        pk.arch = co.arch;
+        pk.features = cf::close(lf);
+        pk.bootstrap = co.bootstrap_tags;
+        pk.load_user(f, std_dir, co.target);
+        pk
+    } else {
+        let mut pk = lint_load_over(
+            &files,
+            ".",
+            alt,
+            std_dir,
+            co.target,
+            false,
+            Vector::<String>::new(),
+            Vector::<String>::new(),
+        );
+        pk.arch = co.arch;
+        pk.features = cf::close(lf);
+        pk.bootstrap = co.bootstrap_tags;
+        pk
+    };
+    if !p.ok {
+        return 1;
+    }
+    p.platform_filter(co.target);
+    for k in 0..ntc.len() {
+        p.no_trusted_code.push(ntc.at(k).clone());
+    }
+    for k in 0..fcap.len() {
+        p.forbid_capabilities.push(fcap.at(k).clone());
+    }
+    let entries = audit::collect_package(&p);
+    audit::print_report(&entries, include_std, json);
+    if !audit::check_no_trusted_code(&mut p) || !audit::check_forbid_capabilities(&mut p) {
+        return 1;
+    }
+    return 0;
+}
+
+fn api_load_snapshot(target_path: str, co: &CommonOpts, cpu_set: cf::CpuFeatureSet, std_dir: &String) Option<
+    apidiff::ApiSnapshot
+> {
+    if target_path.ends_with(".json") {
+        if let Some(txt) = apidiff::read_text_file(target_path) {
+            return apidiff::snapshot_from_json(&txt);
+        }
+        eprintln("api: cannot read snapshot '{}'", target_path);
+        return None;
+    }
+    let mut lf = cpu_set;
+    let mut lerr = String::new();
+    let _ = cf::apply(&co.target_features, co.target, co.arch, true, &mut lf, &mut lerr);
+    loader::set_load_target(co.arch, cf::close(lf));
+    let mut files = Vector::<String>::new();
+    let mut nested = Vector::<String>::new();
+    let mut root_dir = String::from_str(".");
+    if is_dir(target_path) {
+        root_dir = String::from_str(target_path);
+        let mut btoml = String::from_str(target_path);
+        btoml.push_str("/build.toml");
+        if has_manifest(target_path) {
+            if let Some(man) = bman::load(&btoml, co.bootstrap_tags) {
+                if man.lib_root.len() != 0 {
+                    let mut p2 = String::from_str(target_path);
+                    p2.push_byte(b'/');
+                    p2.push_string(&man.lib_root);
+                    files.push(p2);
+                } else if man.root.len() != 0 {
+                    let mut p2 = String::from_str(target_path);
+                    p2.push_byte(b'/');
+                    p2.push_string(&man.root);
+                    files.push(p2);
+                }
+            }
+        }
+        if files.len() == 0 {
+            let _ = spc_collect_in(target_path, "api", &mut files, &mut nested);
+        }
+    } else {
+        files.push(String::from_str(target_path));
+        root_dir = String::from_str(loader::dirname_of(target_path));
+    }
+    if files.len() == 0 {
+        eprintln("api: no source files found in '{}'", target_path);
+        return None;
+    }
+    let mut p = if files.len() == 1 && !is_dir(target_path) {
+        let f = files.at(0).as_str();
+        let mut pk = loader::package_load_prelude(
+            loader::dirname_of(f),
+            "",
+            std_dir.as_str(),
+            co.target,
+            Vector::<String>::new(),
+            Vector::<String>::new(),
+        );
+        pk.arch = co.arch;
+        pk.features = cf::close(lf);
+        pk.bootstrap = co.bootstrap_tags;
+        pk.load_user(f, std_dir.as_str(), co.target);
+        pk
+    } else {
+        let mut pk = lint_load_over(
+            &files,
+            &root_dir,
+            "",
+            std_dir.as_str(),
+            co.target,
+            false,
+            Vector::<String>::new(),
+            Vector::<String>::new(),
+        );
+        pk.arch = co.arch;
+        pk.features = cf::close(lf);
+        pk.bootstrap = co.bootstrap_tags;
+        pk
+    };
+    if !p.ok {
+        return None;
+    }
+    p.platform_filter(co.target);
+    return Some(apidiff::extract_package(&p));
+}
+
+fn api_run(
+    sub: str,
+    arg1: str,
+    arg2: str,
+    out_file: str,
+    json: bool,
+    fail_on_breaking: bool,
+    co: &CommonOpts,
+    cpu_set: cf::CpuFeatureSet,
+    std_dir: &String,
+) i32 {
+    if sub == "dump" {
+        let src = if arg1.len() == 0 {
+            "."
+        } else {
+            arg1
+        };
+        let so = api_load_snapshot(src, co, cpu_set, std_dir);
+        if so.is_none() {
+            return 1;
+        }
+        let snap = so.unwrap();
+        let js = apidiff::snapshot_to_json(&snap);
+        if out_file.len() != 0 {
+            if !apidiff::write_text_file(out_file, &js) {
+                eprintln("api: cannot write '{}'", out_file);
+                return 1;
+            }
+        } else {
+            print("{}", js.as_str());
+        }
+        return 0;
+    }
+    if sub == "diff" {
+        if arg1.len() == 0 || arg2.len() == 0 {
+            eprintln("usage: super-c api diff <old> <new> [--json] [--fail-on-breaking]");
+            return 1;
+        }
+        let old_o = api_load_snapshot(arg1, co, cpu_set, std_dir);
+        if old_o.is_none() {
+            return 1;
+        }
+        let new_o = api_load_snapshot(arg2, co, cpu_set, std_dir);
+        if new_o.is_none() {
+            return 1;
+        }
+        let old_s = old_o.unwrap();
+        let new_s = new_o.unwrap();
+        let rep = apidiff::diff_snapshots(&old_s, &new_s);
+        apidiff::print_diff(&rep, json);
+        if fail_on_breaking && rep.bump == apidiff::BUMP_MAJOR {
+            return 1;
+        }
+        return 0;
+    }
+    eprintln("usage: super-c api <dump [<path>] [-o <file>] | diff <old> <new> [--json] [--fail-on-breaking]>");
+    return 1;
+}
+
 // CLI mode: `super-c <subcommand> <flags|args...>`; the subcommand is always the first argument;
 // a non-keyword first argument means MODE_DEFAULT (the transpile form).
 // Declaration order is bman::subcommand_index order, shifted by one for MODE_DEFAULT.
@@ -1908,6 +2226,8 @@ enum Mode {
     MODE_BINDGEN, // `super-c bindgen <header.h>`: C header -> an `extern "C"` module
     MODE_TOOL_SERVER, // `super-c tool-server --stdio|--socket=P`: the compiler API's process protocol
     MODE_UPDATE, // `super-c update`: download the latest release for this host and replace the binary
+    MODE_AUDIT, // `super-c audit [--std] [--json] [<path>...]`: TCB audit report
+    MODE_API, // `super-c api dump|diff ...`: public API snapshot and contract-aware semver diff
 }
 
 const fn subcommand(arg: str) Mode {
@@ -1931,6 +2251,10 @@ struct CommonOpts {
     pub(package) opt: i32, // -O0..-O3, -Os, -Oz over the profile's opt-level (OPT_NONE: the profile's)
     pub(package) cg_on: u64, // -f<flag>: the code-generation flags (bman::CG_*) set over the profile's
     pub(package) cg_off: u64, // -fno-<flag>: the ones cleared
+    pub(package) no_trusted_code: Vector<String>, // --no-trusted-code=<pkg> (repeatable)
+    pub(package) forbid_capabilities: Vector<String>, // --forbid-capabilities=<pkg>=cap1,cap2 (repeatable)
+    pub(package) diag_json: bool, // --diagnostics-json[=PATH]
+    pub(package) diag_json_path: String, // empty = stderr, else file path
 }
 
 extend CommonOpts {
@@ -2004,6 +2328,31 @@ extend CommonOpts {
             self.bootstrap_tags = true;
         } else if arg == "--no-lint" {
             self.lint = false;
+        } else if arg.starts_with("--no-trusted-code=") {
+            let pkg = arg[18..];
+            if pkg.len() == 0 {
+                self.bad = true;
+            } else {
+                self.no_trusted_code.push(String::from_str(pkg));
+            }
+        } else if arg.starts_with("--forbid-capabilities=") {
+            let rule = arg[22..];
+            if rule.len() == 0 || !rule.contains("=") {
+                self.bad = true;
+            } else {
+                self.forbid_capabilities.push(String::from_str(rule));
+            }
+        } else if arg == "--diagnostics-json" {
+            self.diag_json = true;
+            self.diag_json_path = String::new();
+        } else if arg.starts_with("--diagnostics-json=") {
+            self.diag_json = true;
+            let p = arg[19..];
+            if p == "-" {
+                self.diag_json_path = String::new();
+            } else {
+                self.diag_json_path = String::from_str(p);
+            }
         } else if bman::opt_flag(arg) != bman::OPT_NONE {
             self.opt = bman::opt_flag(arg);
         } else if !bman::cg_flag(arg, &mut self.cg_on, &mut self.cg_off) {
@@ -2116,6 +2465,8 @@ COMMANDS:
     bindgen <path>...      generate extern "C" modules from C headers (a directory recurses)
     tool-server            serve the compiler API to tools over --stdio or --socket=PATH
     update [--check]       download the latest release for this platform and replace this binary
+    audit [<path>...]      list every trusted-code site (unsafe, extern, @trusted, asm, static mut)
+    api dump|diff ...      dump public API snapshot or diff two snapshots/sources with semver rules
 
 OPTIONS:
     -h, --help             print this usage and exit
@@ -2157,6 +2508,11 @@ OPTIONS:
     --const-eval-steps=N   compile-time evaluation step budget
     --const-eval-memory=B  compile-time evaluation memory budget (B, or NK/NM/NG)
     --no-lint              disable the on-by-default lints during a build
+    --no-trusted-code=PKG  forbid trusted code inside vendored package PKG (or `*` / `project`, repeatable)
+    --forbid-capabilities=PKG=CAPS  forbid OS/FFI capabilities (fs,net,process,env,dylib,vm,signal,numa,platform,ffi,all) in PKG
+    --diagnostics-json[=F] emit diagnostics as JSONL (to stderr, or to file F)
+    --std                  audit: include std and ffi trusted sites in the listing
+    --json                 audit: emit structured JSON output
     --check                fmt: report unformatted files, write nothing; update: check for a newer release without installing
     -s, --simplify         fmt: first remove the turbofish lists and `let` annotations a body does
                            not need (checked: every expression keeps its type)
@@ -2254,6 +2610,14 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut lint_fix = false; // lint --fix: apply machine fixes, re-lint to fixpoint
     let mut lint_sc = false; // lint --const: warn on functions the deep CTFE scan proves always evaluable
     let mut lint_proofs = false; // lint --proofs: prove the contracts and warn on the costly proofs
+    let mut audit_std = false; // audit --std: include std and ffi entries in listing
+    let mut audit_json = false; // audit --json: structured JSON output
+    let mut api_sub: str = ""; // api dump | diff
+    let mut api_arg1: str = "";
+    let mut api_arg2: str = "";
+    let mut api_out: str = "";
+    let mut api_json = false;
+    let mut api_fail_breaking = false;
     let mut bench_norun = false; // bench --no-run: build the bench binary only
     let mut bench_filter: str = ""; // bench --filter=S: build and run only benchmarks whose name contains S
     let mut extra = Vector::<usize>::new(); // argv indices of extra `fmt`/`lint` paths
@@ -2614,6 +2978,50 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 co.bad = true;
             }
         },
+        MODE_AUDIT => {
+            while i < argc {
+                let arg = argv[i];
+                if co.common_flag(arg) {} else if arg == "--std" {
+                    audit_std = true;
+                } else if arg == "--json" {
+                    audit_json = true;
+                } else if arg.starts_with("--") {
+                    co.reject(arg);
+                } else if file.len() == 0 {
+                    file = arg;
+                } else {
+                    extra.push(i);
+                }
+                i = i + 1;
+            }
+        },
+        MODE_API => {
+            while i < argc {
+                let arg = argv[i];
+                if co.common_flag(arg) {} else if arg == "--json" {
+                    api_json = true;
+                } else if arg == "--fail-on-breaking" {
+                    api_fail_breaking = true;
+                } else if arg == "-o" && i + 1 < argc {
+                    i = i + 1;
+                    api_out = argv[i];
+                } else if arg.starts_with("--") {
+                    co.reject(arg);
+                } else if api_sub.len() == 0 {
+                    api_sub = arg;
+                } else if api_arg1.len() == 0 {
+                    api_arg1 = arg;
+                } else if api_arg2.len() == 0 {
+                    api_arg2 = arg;
+                } else {
+                    co.reject(arg);
+                }
+                i = i + 1;
+            }
+            if api_sub.len() == 0 {
+                co.bad = true;
+            }
+        },
     }
     if !topts.enabled && (topts.jobs != 0 || topts.no_fork || topts.filter != null || topts.shards != 0 || topts.durations != null || topts.record) {
         co.bad = true;
@@ -2640,6 +3048,15 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         opt_report_abs.push_byte(b'/');
         opt_report_abs.push_str(opt_report);
         opt_report = opt_report_abs.as_str();
+    }
+    if co.diag_json {
+        if co.diag_json_path.len() != 0 && !path::is_absolute(&co.diag_json_path) {
+            let mut abs = canon_cwd();
+            abs.push_byte(b'/');
+            abs.push_string(&co.diag_json_path);
+            co.diag_json_path = abs;
+        }
+        diag::enable_json(&co.diag_json_path);
     }
     // `build <dir>` and `release <dir>`: the project of that directory, as from inside it; a relative -o
     // still names a path from here.
@@ -2697,7 +3114,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let jobs = (unsafe shim::sc_jobserver_claim(jobs_wanted as i32)) as u32;
     // Fmt/lint take any number of paths; with none, the project discovers itself.
     let mut paths = Vector::<String>::new();
-    if mode == Mode::MODE_FMT || mode == Mode::MODE_LINT {
+    if mode == Mode::MODE_FMT || mode == Mode::MODE_LINT || mode == Mode::MODE_AUDIT {
         if file.len() == 0 {
             paths = project_paths();
         } else {
@@ -2823,7 +3240,11 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             }
         }
         unsafe LINT_PROOFS = lint_proofs;
+        unsafe LINT_NTC = &co.no_trusted_code;
+        unsafe LINT_FCAP = &co.forbid_capabilities;
         let rc = lint_project(&paths, whole, &co, &bo, cpu_set, &std_dir, lint_fix, lint_sc);
+        unsafe LINT_NTC = null;
+        unsafe LINT_FCAP = null;
         if whole {
             if let Some(t) = tools {
                 let tr = t(std_dir.as_str());
@@ -2833,6 +3254,12 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             }
         }
         return rc;
+    }
+    if mode == Mode::MODE_AUDIT {
+        return audit_run(&paths, file.len() == 0, &co, &bo, cpu_set, &std_dir, audit_std, audit_json);
+    }
+    if mode == Mode::MODE_API {
+        return api_run(api_sub, api_arg1, api_arg2, api_out, api_json, api_fail_breaking, &co, cpu_set, &std_dir);
     }
     if emit_sub.len() != 0 {
         // The transpile form works from the project directory, as the engine that runs it does.
@@ -2852,6 +3279,12 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         man.override_profiles(co.opt, co.cg_on, co.cg_off);
         if co.target_cpu.len() != 0 {
             man.target_cpu = co.target_cpu.clone();
+        }
+        for k in 0..co.no_trusted_code.len() {
+            man.no_trusted_code.push(co.no_trusted_code.at(k).clone());
+        }
+        for k in 0..co.forbid_capabilities.len() {
+            man.forbid_capabilities.push(co.forbid_capabilities.at(k).clone());
         }
         if !bsys::check_features(&man, &co.target_features) {
             return 1;
@@ -2919,6 +3352,12 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             man.override_profiles(co.opt, co.cg_on, co.cg_off);
             if co.target_cpu.len() != 0 {
                 man.target_cpu = co.target_cpu.clone();
+            }
+            for k in 0..co.no_trusted_code.len() {
+                man.no_trusted_code.push(co.no_trusted_code.at(k).clone());
+            }
+            for k in 0..co.forbid_capabilities.len() {
+                man.forbid_capabilities.push(co.forbid_capabilities.at(k).clone());
             }
             if !bsys::check_features(&man, &co.target_features) {
                 return 1;
@@ -3016,6 +3455,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         cg_off: co.cg_off,
         lir_out: null,
         opt_report: opt_report,
+        no_trusted_code: &co.no_trusted_code,
+        forbid_capabilities: &co.forbid_capabilities,
     };
     let rc = script::run_script(&so);
     return rc;

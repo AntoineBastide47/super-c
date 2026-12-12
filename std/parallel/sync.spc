@@ -324,11 +324,17 @@ pub unsafe fn commit_raw_unlock(p: *mut void) {
 pub unsafe fn raw_mutex_lock(m: *mut RawMutex) {
     if likely(unsafe atomic::cas_i32(&mut unsafe (*m).locked, 0, 1, false, 1, 0)) {
         unsafe sc_runtime::sc_rt_lockdep_acquire(&mut unsafe (*m).id);
+        if unlikely(runtime::deadlock_detect_on()) {
+            runtime::lock_note_acquire(m as usize);
+        }
         // Uncontended: one CAS.
         return;
     }
     let _ = raw_mutex_lock_slow(m, false);
     unsafe sc_runtime::sc_rt_lockdep_acquire(&mut unsafe (*m).id);
+    if unlikely(runtime::deadlock_detect_on()) {
+        runtime::lock_note_acquire(m as usize);
+    }
 }
 
 /// `raw_mutex_lock`, but the park is a cancellation point: a `false` return means the wait was cancelled,
@@ -338,6 +344,9 @@ pub unsafe fn raw_mutex_lock(m: *mut RawMutex) {
 pub unsafe fn raw_mutex_lock_c(m: *mut RawMutex) bool {
     if likely(unsafe atomic::cas_i32(&mut unsafe (*m).locked, 0, 1, false, 1, 0)) {
         unsafe sc_runtime::sc_rt_lockdep_acquire(&mut unsafe (*m).id);
+        if unlikely(runtime::deadlock_detect_on()) {
+            runtime::lock_note_acquire(m as usize);
+        }
         return true;
     }
     if !raw_mutex_lock_slow(m, true) {
@@ -345,6 +354,9 @@ pub unsafe fn raw_mutex_lock_c(m: *mut RawMutex) bool {
         return false;
     }
     unsafe sc_runtime::sc_rt_lockdep_acquire(&mut unsafe (*m).id);
+    if unlikely(runtime::deadlock_detect_on()) {
+        runtime::lock_note_acquire(m as usize);
+    }
     return true;
 }
 
@@ -464,9 +476,11 @@ fn raw_mutex_lock_slow(m: *mut RawMutex, cancellable: bool) bool {
             lot_push(b, &mut n);
             unsafe sc_runtime::sc_rt_spin_unlock(&mut (*b).lock);
             runtime::replay_release(); // about to block: in replay mode the pool runs while we do not
+            runtime::ext_wait_enter();
             while unsafe atomic::load_i32(&mut n.oswake, 1) == 0 {
                 unsafe sc_runtime::sc_rt_park(&mut n.oswake, 0, -1);
             }
+            runtime::ext_wait_leave();
         }
         // Woken because the lock was free a moment ago: a fresh episode, and a fresh budget for it.
         spins = 0;
@@ -489,6 +503,9 @@ pub unsafe fn raw_mutex_try_lock(m: *mut RawMutex) bool {
             return false;
         }
         if unsafe atomic::cas_i32(w, c, c | 1, false, 1, 0) {
+            if unlikely(runtime::deadlock_detect_on()) {
+                runtime::lock_note_acquire(m as usize);
+            }
             return true;
         }
         tries = tries + 1;
@@ -499,6 +516,9 @@ pub unsafe fn raw_mutex_try_lock(m: *mut RawMutex) bool {
 /// Release the lock and wake the longest-parked waiter, if any. `pub` for linkage.
 pub unsafe fn raw_mutex_unlock(m: *mut RawMutex) {
     // BEFORE the release: once published, another thread may take and even free this lock.
+    if unlikely(runtime::deadlock_detect_on()) {
+        runtime::lock_note_release(m as usize);
+    }
     unsafe sc_runtime::sc_rt_lockdep_release(&mut unsafe (*m).id);
     if likely(unsafe atomic::cas_i32(&mut unsafe (*m).locked, 1, 0, false, 2, 0)) {
         // Nobody parked: one CAS, and the lock is never touched again.
@@ -783,6 +803,9 @@ extend<T> RwLock<T> {
         }
         let s = g.get_mut();
         s.readers = s.readers + 1;
+        if unlikely(runtime::deadlock_detect_on()) {
+            runtime::lock_note_acquire((self as *const RwLock<T>) as usize);
+        }
         return RwLockReadGuard::<T>::hold(self);
     }
     /// `read`, but the wait is a cancellation point: `None` means cancelled, no read lock is held, and the
@@ -798,7 +821,16 @@ extend<T> RwLock<T> {
             if ready {
                 break;
             }
-            let r = unsafe self.cv.wait_raw(g.lock_handle(), 0, true, runtime::WK_RWLOCK);
+            let r = unsafe self.cv.wait_raw_ex(
+                g.lock_handle(),
+                0,
+                true,
+                runtime::WK_RWLOCK,
+                (self as *const RwLock<T>) as usize,
+                0,
+                0,
+                0,
+            );
             if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
                 let _ = runtime::cancel_after_wait(true);
                 // Cancelled: reader count untouched.
@@ -807,6 +839,9 @@ extend<T> RwLock<T> {
         }
         let s = g.get_mut();
         s.readers = s.readers + 1;
+        if unlikely(runtime::deadlock_detect_on()) {
+            runtime::lock_note_acquire((self as *const RwLock<T>) as usize);
+        }
         return Some(RwLockReadGuard::<T>::hold(self));
     }
     /// Wait for exclusive write access.
@@ -826,11 +861,23 @@ extend<T> RwLock<T> {
                 break;
             }
             // A plain acquisition cannot unwind: never cancelled here.
-            self.cv.wait_masked(&g);
+            let _ = unsafe self.cv.wait_raw_ex(
+                g.lock_handle(),
+                0,
+                false,
+                runtime::WK_RWLOCK,
+                (self as *const RwLock<T>) as usize,
+                0,
+                0,
+                0,
+            );
         }
         let s = g.get_mut();
         s.waiting_writers = s.waiting_writers - 1;
         s.writer = true;
+        if unlikely(runtime::deadlock_detect_on()) {
+            runtime::lock_note_acquire((self as *const RwLock<T>) as usize);
+        }
         return RwLockWriteGuard::<T>::hold(self);
     }
     /// `write`, but the wait is a cancellation point: `None` means cancelled. The queued-writer count is
@@ -850,7 +897,16 @@ extend<T> RwLock<T> {
             if ready {
                 break;
             }
-            let r = unsafe self.cv.wait_raw(g.lock_handle(), 0, true, runtime::WK_RWLOCK);
+            let r = unsafe self.cv.wait_raw_ex(
+                g.lock_handle(),
+                0,
+                true,
+                runtime::WK_RWLOCK,
+                (self as *const RwLock<T>) as usize,
+                0,
+                0,
+                0,
+            );
             if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
                 let s = g.get_mut();
                 s.waiting_writers = s.waiting_writers - 1;
@@ -865,6 +921,9 @@ extend<T> RwLock<T> {
         let s = g.get_mut();
         s.waiting_writers = s.waiting_writers - 1;
         s.writer = true;
+        if unlikely(runtime::deadlock_detect_on()) {
+            runtime::lock_note_acquire((self as *const RwLock<T>) as usize);
+        }
         return Some(RwLockWriteGuard::<T>::hold(self));
     }
     /// Take shared read access only if it is free right now; `None` if a writer holds or wants the lock.
@@ -880,6 +939,9 @@ extend<T> RwLock<T> {
         }
         let s = g.get_mut();
         s.readers = s.readers + 1;
+        if unlikely(runtime::deadlock_detect_on()) {
+            runtime::lock_note_acquire((self as *const RwLock<T>) as usize);
+        }
         return Some(RwLockReadGuard::<T>::hold(self));
     }
     /// Take exclusive write access only if the lock is completely free; `None` otherwise.
@@ -895,6 +957,9 @@ extend<T> RwLock<T> {
         }
         let s = g.get_mut();
         s.writer = true;
+        if unlikely(runtime::deadlock_detect_on()) {
+            runtime::lock_note_acquire((self as *const RwLock<T>) as usize);
+        }
         return Some(RwLockWriteGuard::<T>::hold(self));
     }
     /// Direct `&mut` when owned uniquely (`&mut self`): no locking.
@@ -903,6 +968,9 @@ extend<T> RwLock<T> {
     }
     // Release shared access; the last reader out lets a waiting writer in.
     fn unlock_read(self: &RwLock<T>) {
+        if unlikely(runtime::deadlock_detect_on()) {
+            runtime::lock_note_release((self as *const RwLock<T>) as usize);
+        }
         let mut g = self.state.lock();
         let mut last = false;
         {
@@ -917,6 +985,9 @@ extend<T> RwLock<T> {
     }
     // Release exclusive access.
     fn unlock_write(self: &RwLock<T>) {
+        if unlikely(runtime::deadlock_detect_on()) {
+            runtime::lock_note_release((self as *const RwLock<T>) as usize);
+        }
         let mut g = self.state.lock();
         {
             let s = g.get_mut();
@@ -1124,44 +1195,51 @@ extend Condvar {
     /// reason (plain threads always report a notify). `kind` is the wait-kind diagnostic the primitives
     /// above this condvar record (`WK_CONDVAR` for a bare wait). `pub` for linkage.
     pub unsafe fn wait_raw(self: &Condvar, m: *mut RawMutex, deadline: u64, cancellable: bool, kind: i32) u32 {
+        return unsafe self.wait_raw_ex(m, deadline, cancellable, kind, self.wq.get() as usize, 0, 0, 0);
+    }
+    /// Like `wait_raw`, with explicit wait object address, optional holder task ID, and auxiliary diagnostic counts.
+    pub unsafe fn wait_raw_ex(
+        self: &Condvar,
+        m: *mut RawMutex,
+        deadline: u64,
+        cancellable: bool,
+        kind: i32,
+        wobj: usize,
+        holder: u64,
+        aux_a: u64,
+        aux_b: u64,
+    ) u32 {
         let co = runtime::current();
+        let mut eff_dl = deadline;
+        if cancellable {
+            let sd = if co != null {
+                unsafe (*co).scope_deadline
+            } else {
+                runtime::current_deadline()
+            };
+            if sd != 0 && (eff_dl == 0 || sd < eff_dl) {
+                eff_dl = sd;
+            }
+        }
         if co != null {
-            // Queue up under the held lock, then park; the runtime releases the lock once our context is
-            // saved. On resume, take it again: exactly the pthread_cond_wait contract. Re-taking the lock
-            // may park us a second time while this node is still queued (when a deadline, not a notify, woke
-            // us): harmless, because the node's token is spent and no notify can act on it.
             if sync_stats_on() {
                 stat_add(&mut unsafe G_SYNC.cv_waits);
             }
-            runtime::wait_note(kind, self.wq.get() as usize);
+            unsafe runtime::wait_note_ex_co(co, kind, wobj, holder, aux_a, aux_b);
             let token = runtime::park_begin(co);
             let mut w = Waiter { co: co, token: token, arm: 0, next: null, claim: null, os: null };
             let wp = &mut w;
             self.register(wp);
-            let reason = runtime::park_timed(token, deadline, commit_raw_unlock, m, cancellable);
-            // Disarm BEFORE re-taking the lock, not after. Re-taking it may park us a second time, and a
-            // park rewrites this coroutine's `deadline` and `tm_token`: while a stale timer entry still
-            // points at us, and a worker walking that list under the scheduler lock is reading the very
-            // fields being rewritten. TSan reports it; the damage is a timer acting on a coroutine that has
-            // since parked on something else.
-            if deadline != 0 {
+            let reason = runtime::park_timed(token, eff_dl, commit_raw_unlock, m, cancellable);
+            if eff_dl != 0 || unsafe (*co).cmask > 0 {
                 runtime::cancel_timer(co);
             }
-            // On cancellation too, the paired mutex is REACQUIRED before the node is unlinked (the queue
-            // is guarded by it) and before anything propagates: the caller's guard must own the mutex
-            // again so its destructor can release it. The reacquire itself never cancels.
             raw_mutex_lock(m);
-            // Still queued if the deadline or a cancellation is what woke us.
             self.unlink(wp);
-            runtime::wait_clear();
+            unsafe runtime::wait_clear_co(co);
             runtime::park_done(co);
             return reason;
         }
-        // No coroutine to park: queue a node whose wake word is in this frame, drop the lock and sleep on
-        // the word. A notify claims the word under the paired mutex, while the node is still queued, and
-        // only then unparks the address, so a notify in the window before the sleep cannot be missed and a
-        // wake is never spent on a wait that has given up. The mutex is re-taken before the node is
-        // unlinked, so nothing points into this frame once it is gone. A plain thread has no task to cancel.
         if sync_stats_on() {
             stat_add(&mut unsafe G_SYNC.cv_blocks);
         }
@@ -1171,7 +1249,9 @@ extend Condvar {
         self.register(wp);
         raw_mutex_unlock(m);
         runtime::replay_release(); // about to block: in replay mode the pool runs while we do not
-        let reason = os_wait(&mut word, deadline);
+        runtime::ext_wait_enter();
+        let reason = os_wait(&mut word, eff_dl);
+        runtime::ext_wait_leave();
         raw_mutex_lock(m);
         self.unlink(wp);
         return reason;

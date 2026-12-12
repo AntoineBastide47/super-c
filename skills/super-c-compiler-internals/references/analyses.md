@@ -7,6 +7,15 @@ table, or pass (`super-c-task-discipline`,
 and update it when adding, moving, or removing one; inspect the `.spc` files for local
 single-call helpers.
 
+## frontend / driver / lint (before or outside `cemit_package`)
+
+| Fact | Producer | Stored in | Valid until |
+|---|---|---|---|
+| `parallel for` disjoint-write proofs (`affine`/`tiled`/`distinct`/`ranges`) | `lower_parfor_disjoint` (`src/hir/lower.spc`) | rewritten HIR `DisjointWrite<T>` bindings | end of HIR lowering |
+| TCB audit inventory (`unsafe`, `extern`, `@trusted`, `@unsafe`, `asm`, volatile) and package capability/trusted-code checks | `audit::run_audit`, `check_no_trusted_code`, `check_forbid_capabilities` (`src/driver/audit.spc`) | `AuditReport` / compile diagnostics | end of check or `audit` command |
+| Concurrency lint checks (unbounded `Free::free` waits, cancel/close spin loops) | `lint_conc::check_module` (`src/driver/lint_conc.spc`) | module `Errors` warnings | end of `lint_package` |
+| Contract-aware public API snapshot and semver diff | `api_diff::dump`, `api_diff::diff` (`src/driver/api_diff.spc`) | JSON API dump / `DiffReport` | end of `api` command |
+
 ## borrow (`borrowck_all`, before `cemit_package`)
 
 | Fact | Producer | Stored in | Valid until |

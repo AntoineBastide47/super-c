@@ -2235,6 +2235,9 @@ extend Builder {
                 if itf.vis != VIS_PRIVATE {
                     self.st.push(self.p.txt(vis_text(itf.vis)));
                 }
+                if itf.is_sealed != 0 {
+                    self.st.push(self.p.txt("sealed "));
+                }
                 self.st.push(self.p.txt("interface "));
                 self.st.push(self.node_text(itf.name));
                 self.b_generics_lt(unsafe (*self.ast).lifetimes_of(id), itf.generics);

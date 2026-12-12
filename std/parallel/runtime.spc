@@ -117,6 +117,10 @@ pub const WK_WAIT_GROUP: i32 = 9;
 pub const WK_SEMAPHORE: i32 = 10;
 pub const WK_BARRIER: i32 = 11;
 pub const WK_RWLOCK: i32 = 12;
+pub const WK_TASK_JOIN: i32 = 13;
+
+/// Maximum simultaneously held locks tracked per task for deadlock cycle detection.
+pub const HELD_LOCKS_MAX: usize = 16;
 
 // A job or a plain thread holds no registry slot.
 const SLOT_NONE: u32 = 4294967295;
@@ -187,6 +191,12 @@ pub struct Coroutine {
     pub env_mem: Array<u64, 6>, // the inline closure (`ENV_INLINE` bytes, 8-aligned)
     pub memb: Membership, // cancellation-source memberships, unlinked at completion: see `Membership`
     pub stk: *mut void, // the task's std::alloc::stack region, or null: current while it runs, released at completion
+    pub scope_deadline: u64, // task-scoped `within` monotonic deadline in ns (0 = none); inherited by children
+    pub wait_holder: u64, // atomic: task ID known to own/unblock the wait target (0 if unknown)
+    pub wait_aux_a: u64, // atomic: diagnostic count (e.g. active channel senders)
+    pub wait_aux_b: u64, // atomic: diagnostic count (e.g. active channel receivers)
+    pub held_len: u32, // atomic: number of valid entries in `held_locks`
+    pub held_locks: Array<usize, 16>, // lock addresses currently held by this task (written only by owner)
 }
 
 /// The task's cancellation-source memberships. The runtime knows nothing of sources: it keeps the list
@@ -222,6 +232,11 @@ pub struct TaskInfo {
     pub masked: bool, // parked non-cancellably, or running with the cancel mask held
     pub done: bool, // the body has returned: the task is in, or waiting for, its completion
     pub handoff: i32, // park hand-off tails still running on the block: what a completion waits for
+    pub wait_holder: u64,
+    pub wait_aux_a: u64,
+    pub wait_aux_b: u64,
+    pub held_locks: Array<usize, 16>,
+    pub held_len: u32,
 }
 
 // One registry slot. `gen` bumps once per task assigned to the slot and once per retirement, so a key
@@ -606,11 +621,18 @@ static mut G_CANCELLED_BASE: u64 = 0; // atomic: accepted cancellations, likewis
 static mut G_CLOSED: i32 = 0; // atomic: shutdown has stopped accepting new tasks
 
 static mut G_TRACE: i32 = 0; // 0 unknown / 1 off / 2 on
+static mut G_DEADLOCK_DETECT: i32 = 0; // 0 unknown / 1 off / 2 on
+static mut G_EXT_WAITERS: i32 = 0; // atomic: plain (non-coroutine) threads blocked in sync primitives
+static mut G_DROP_WAIT_MS: i64 = -1; // atomic: -1 unknown, 0 disabled, >0 max ms for masked destructor waits
+
+@thread_local
+static mut TL_SCOPE_DEADLINE: u64 = 0;
 
 // Deterministic-replay mode: 0 = off, anything else is the seed. Resolved once, before the first worker
 // exists, and never written again, so no reader needs to synchronize with it. `G_DET` is the generator the
 // safepoint draws from; only the single deterministic worker ever touches it (see `preempt_yield`).
 static mut G_SEED: u64 = 0;
+static mut G_SHUFFLE_READY: bool = false;
 static mut G_DET: u64 = 0;
 // Replay mode only. `G_GATE` is a GENERATION, not a flag: a plain thread bumps it when it blocks, and the
 // worker runs exactly until it has consumed that release. A flag loses a release that arrives while the
@@ -639,6 +661,133 @@ pub fn tracing() bool {
         unsafe atomic::store_i32(p, t, 0);
     }
     return t == 2;
+}
+
+/// Enable or disable runtime deadlock cycle abort detection (`SC_DEADLOCK_DETECT=1`).
+pub fn set_deadlock_detect(on: bool) {
+    unsafe atomic::store_i32(
+        &mut unsafe G_DEADLOCK_DETECT,
+        if on {
+            2
+        } else {
+            1
+        },
+        0,
+    );
+}
+
+fn deadlock_detect_init() bool {
+    let p = &mut unsafe G_DEADLOCK_DETECT;
+    let e = stdlib::getenv("SC_DEADLOCK_DETECT");
+    let t = if e != null && unsafe *e != 0 as char && unsafe *e != '0' {
+        2
+    } else {
+        1
+    };
+    unsafe atomic::store_i32(p, t, 0);
+    return t == 2;
+}
+
+/// Whether automatic runtime deadlock detection is active (`SC_DEADLOCK_DETECT=1` or `set_deadlock_detect(true)`).
+pub fn deadlock_detect_on() bool {
+    let t = unsafe atomic::load_i32(&mut unsafe G_DEADLOCK_DETECT, 0);
+    if likely(t != 0) {
+        return t == 2;
+    }
+    return deadlock_detect_init();
+}
+
+/// Mark that a plain (non-coroutine) thread is entering/leaving a blocking sync wait.
+/// Only read by the deadlock detector, so skipped when `SC_DEADLOCK_DETECT` is off.
+pub fn ext_wait_enter() {
+    if unlikely(deadlock_detect_on()) {
+        let _ = unsafe atomic::add_i32(&mut unsafe G_EXT_WAITERS, 1, 4);
+    }
+}
+
+pub fn ext_wait_leave() {
+    if unlikely(deadlock_detect_on()) {
+        let _ = unsafe atomic::add_i32(&mut unsafe G_EXT_WAITERS, -1, 4);
+    }
+}
+
+/// Configured destructor wait limit in milliseconds (`SC_DROP_WAIT_MS`), or 0 when unbounded.
+pub fn drop_wait_ms() u64 {
+    let p = &mut unsafe G_DROP_WAIT_MS;
+    let mut v = unsafe atomic::load_i64(p, 0);
+    if v < 0 {
+        let e = stdlib::get_env("SC_DROP_WAIT_MS");
+        v = if e.is_some() {
+            switch e.unwrap().as_str().parse_u64() {
+                Some(ms) => ms as i64,
+                None => 0i64,
+            }
+        } else {
+            0i64
+        };
+        unsafe atomic::store_i64(p, v, 0);
+    }
+    return if v > 0 {
+        v as u64
+    } else {
+        0u64
+    };
+}
+
+/// Active task-scoped `within(...)` deadline in monotonic nanoseconds, or 0 when none is set.
+pub fn current_deadline() u64 {
+    let co = current();
+    if co != null {
+        return unsafe (*co).scope_deadline;
+    }
+    return unsafe TL_SCOPE_DEADLINE;
+}
+
+/// True if an active `within(...)` scoped deadline has elapsed.
+pub fn deadline_expired() bool {
+    let d = current_deadline();
+    return d != 0 && platform::now_ns() >= d;
+}
+
+/// Enter a task-scoped deadline; nested scopes keep the earlier deadline. Returns the previous deadline
+/// to pass to `scope_deadline_exit`.
+pub fn scope_deadline_enter(deadline: u64) u64 {
+    let co = current();
+    if co != null {
+        let prev = unsafe (*co).scope_deadline;
+        if prev == 0 || deadline != 0 && deadline < prev {
+            unsafe (*co).scope_deadline = deadline;
+        }
+        return prev;
+    }
+    let prev = unsafe TL_SCOPE_DEADLINE;
+    if prev == 0 || deadline != 0 && deadline < prev {
+        unsafe TL_SCOPE_DEADLINE = deadline;
+    }
+    return prev;
+}
+
+/// Restore the scoped deadline saved by `scope_deadline_enter`.
+pub fn scope_deadline_exit(prev: u64) {
+    let co = current();
+    if co != null {
+        unsafe (*co).scope_deadline = prev;
+        return;
+    }
+    unsafe TL_SCOPE_DEADLINE = prev;
+}
+
+// Deterministic xorshift64* step. Only called on the single worker when G_SEED != 0.
+fn det_next() u64 {
+    let mut x = unsafe G_DET;
+    if x == 0 {
+        x = 0x9e3779b97f4a7c15u64;
+    }
+    x = x ^ x >> 12;
+    x = x ^ x << 25;
+    x = x ^ x >> 27;
+    unsafe G_DET = x;
+    return x.wrapping_mul(0x2545F4914F6CDD1Du64);
 }
 
 /// One trace line: what happened, and to which task. Check `tracing()` first on a hot path.
@@ -853,6 +1002,14 @@ fn reg_read(sl: *mut TaskSlot, idx: usize, out: &mut TaskInfo) bool {
     }
     let ph = unsafe atomic::load_u32(&mut unsafe (*co).park_phase, 1);
     let parked_masked = (ph & WR_MASK) == PH_PARKED && unsafe atomic::load_i32(&mut unsafe (*co).park_cancellable, 1) == 0;
+    let mut hlen = unsafe atomic::load_u32(&mut unsafe (*co).held_len, 1);
+    if hlen as usize > HELD_LOCKS_MAX {
+        hlen = HELD_LOCKS_MAX as u32;
+    }
+    let mut hl = Array::<usize, 16> {};
+    for k in 0..hlen as usize {
+        hl[k] = unsafe atomic::load_usize(&mut unsafe (*co).held_locks[k], 0);
+    }
     *out = TaskInfo {
         key: TaskKey { slot: idx as u32, gen: unsafe atomic::load_u32(&mut unsafe (*sl).gen, 1) },
         id: unsafe atomic::load_u64(&mut unsafe (*co).run.id, 1),
@@ -865,6 +1022,11 @@ fn reg_read(sl: *mut TaskSlot, idx: usize, out: &mut TaskInfo) bool {
         masked: parked_masked,
         done: unsafe atomic::load_i32(&mut unsafe (*co).done, 1) != 0,
         handoff: unsafe atomic::load_i32(&mut unsafe (*co).handoff, 1),
+        wait_holder: unsafe atomic::load_u64(&mut unsafe (*co).wait_holder, 1),
+        wait_aux_a: unsafe atomic::load_u64(&mut unsafe (*co).wait_aux_a, 1),
+        wait_aux_b: unsafe atomic::load_u64(&mut unsafe (*co).wait_aux_b, 1),
+        held_locks: hl,
+        held_len: hlen,
     };
     unsafe sc_runtime::sc_rt_spin_unlock(&mut (*sl).spin);
     return true;
@@ -893,6 +1055,11 @@ pub fn task_snapshot(out: &mut Vector<TaskInfo>) {
             masked: false,
             done: false,
             handoff: 0,
+            wait_holder: 0,
+            wait_aux_a: 0,
+            wait_aux_b: 0,
+            held_locks: Array::<usize, 16> {},
+            held_len: 0,
         };
         if reg_read(sl, idx, &mut info) {
             out.push(info);
@@ -1625,6 +1792,44 @@ fn all_deques_empty(s: *mut Scheduler) bool {
 // single submitter into a fourteen-way collision, so only the spinner (and a worker on its first look
 // after running something) goes near it. Everyone else finds work by stealing, which needs no lock.
 fn find_work(s: *mut Scheduler, w: *mut Worker, me: usize, shared: bool, sweep: bool) *mut Runnable {
+    // Seeded ready-queue exploration (`SC_TASK_SEED`): single worker, gather all ready tasks into
+    // the deque and pick uniformly via the seeded PRNG so every seed explores a reproducible interleaving.
+    if unsafe G_SHUFFLE_READY {
+        while unsafe (*w).ylen > 0 {
+            let y = yq_pop(w);
+            if y == null {
+                break;
+            }
+            if !dq_push(w, y) {
+                return y;
+            }
+        }
+        if shared {
+            let mut inj = take_injection(s, w);
+            while inj != null {
+                if !dq_push(w, inj) {
+                    return inj;
+                }
+                inj = take_injection(s, w);
+            }
+        }
+        let h = unsafe atomic::load_usize(dq_head(w), 1);
+        let t = unsafe atomic::load_usize(dq_tail(w), 1);
+        if h < t {
+            let avail = t - h;
+            if avail > 1 {
+                let pick_off = det_next() as usize % avail;
+                if pick_off != 0 {
+                    let a = slot_load(w, h);
+                    let b = slot_load(w, h + pick_off);
+                    slot_store(w, h, b);
+                    slot_store(w, h + pick_off, a);
+                }
+            }
+            return dq_pop(w);
+        }
+        return null;
+    }
     // Every so often, look at the other queues FIRST: a worker whose ring never runs dry (a recursive
     // producer keeps it full from one level to the next) would otherwise never come back to a task that
     // yielded, nor to anything submitted from off the pool. Bounded service, not priority: one look in
@@ -1791,6 +1996,9 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
                 // guards the timer heap.
                 replay_deadline = timer_top(s);
                 unsafe sc_runtime::sc_rt_mutex_unlock((*s).lock);
+                if replay_deadline == 0 && deadlock_detect_on() {
+                    deadlock_check_and_abort(s);
+                }
                 unsafe G_ACTIVE = 0;
                 spins = 0;
                 continue;
@@ -1800,6 +2008,15 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
             // a submitter waking us never has to queue behind the rest of the pool.
             dl = timer_top(s);
             unsafe sc_runtime::sc_rt_mutex_unlock((*s).lock);
+        }
+        if dl == 0 && deadlock_detect_on() && all_other_idle(s, me) && unsafe atomic::load_i32(
+            &mut unsafe (*s).shutting_down,
+            1,
+        ) == 0 && unsafe atomic::load_i32(&mut unsafe (*s).timer_len, 1) == 0 && unsafe atomic::load_i32(
+            &mut unsafe (*s).inj_len,
+            1,
+        ) == 0 && all_deques_empty(s) {
+            deadlock_check_and_abort(s);
         }
         // Idle: give the OS the pages of a few cached stacks before sleeping. Bounded per park, and only
         // here, so a busy pool never pays for it and an idle one trims a little on every park.
@@ -2759,6 +2976,13 @@ pub unsafe fn spawn_coroutine_env(entry: fn(*mut void) void, env: *mut void, inl
     unsafe (*co).unwound = 0;
     unsafe (*co).memb.head = null;
     unsafe (*co).stk = null;
+    unsafe (*co).scope_deadline = current_deadline();
+    if fresh || unlikely(deadlock_detect_on()) {
+        unsafe (*co).wait_holder = 0;
+        unsafe (*co).wait_aux_a = 0;
+        unsafe (*co).wait_aux_b = 0;
+        unsafe (*co).held_len = 0;
+    }
     if fresh {
         if !reg_assign(co) {
             // Nothing is published yet: release the block, then stop.
@@ -2939,9 +3163,27 @@ pub unsafe fn park_timed(token: u32, deadline: u64, commit: fn(*mut void) void, 
         },
         2,
     );
+    let mut eff_dl = deadline;
+    let mut drop_capped = false;
+    if cancellable && unsafe (*co).cmask == 0 {
+        let sd = unsafe (*co).scope_deadline;
+        if sd != 0 && (eff_dl == 0 || sd < eff_dl) {
+            eff_dl = sd;
+        }
+    }
+    if unsafe (*co).cmask > 0 {
+        let dms = drop_wait_ms();
+        if dms > 0 {
+            let cap_dl = deadline_after(dms.saturating_mul(1000000u64));
+            if eff_dl == 0 || cap_dl < eff_dl {
+                eff_dl = cap_dl;
+                drop_capped = true;
+            }
+        }
+    }
     unsafe (*co).commit_fn = commit;
     unsafe (*co).commit_arg = arg;
-    unsafe (*co).deadline = deadline;
+    unsafe (*co).deadline = eff_dl;
     unsafe (*co).tm_token = token;
     unsafe atomic::store_u32(&mut unsafe (*co).park_phase, token | PH_SWITCHING, 2);
     unsafe sc_runtime::sc_rt_ctx_switch((*co).ctx, (*co).sched_ctx);
@@ -2950,6 +3192,14 @@ pub unsafe fn park_timed(token: u32, deadline: u64, commit: fn(*mut void) void, 
     let reason = unsafe atomic::load_u32(&mut unsafe (*co).park_state, 1) & WR_MASK;
     unsafe atomic::store_u32(&mut unsafe (*co).park_phase, token | PH_RESUMING, 0);
     unsafe atomic::store_i32(&mut unsafe (*co).park_cancellable, 0, 0);
+    if drop_capped && reason == WR_TIMEOUT {
+        eprintln(
+            "super-c: task {} destructor wait exceeded SC_DROP_WAIT_MS ({} ms)",
+            unsafe (*co).run.id,
+            drop_wait_ms(),
+        );
+        stdlib::abort();
+    }
     return reason;
 }
 
@@ -3298,14 +3548,95 @@ pub fn preempt_mask_exit() {
     unsafe (*co).pmask = unsafe (*co).pmask - 1;
 }
 
+/// Current task's stable ID, or 0 when called off a coroutine (plain thread or job).
+pub fn current_task_id() u64 {
+    let co = current();
+    if co == null {
+        return 0;
+    }
+    return unsafe (*co).run.id;
+}
+
+/// Record a lock acquired by the current coroutine for deadlock cycle attribution.
+pub fn lock_note_acquire(addr: usize) {
+    let co = current();
+    if co == null || addr == 0 {
+        return;
+    }
+    let n = (unsafe (*co).held_len) as usize;
+    if n < HELD_LOCKS_MAX {
+        unsafe atomic::store_usize(&mut unsafe (*co).held_locks[n], addr, 0);
+        unsafe atomic::store_u32(&mut unsafe (*co).held_len, (n + 1) as u32, 2);
+    }
+}
+
+/// Remove a lock released by the current coroutine.
+pub fn lock_note_release(addr: usize) {
+    let co = current();
+    if co == null || addr == 0 {
+        return;
+    }
+    let n = (unsafe (*co).held_len) as usize;
+    let mut k = n;
+    while k > 0 {
+        k -= 1;
+        if unsafe (*co).held_locks[k] == addr {
+            let mut j = k;
+            while j + 1 < n {
+                let nxt = unsafe (*co).held_locks[j + 1];
+                unsafe atomic::store_usize(&mut unsafe (*co).held_locks[j], nxt, 0);
+                j += 1;
+            }
+            unsafe atomic::store_u32(&mut unsafe (*co).held_len, (n - 1) as u32, 2);
+            return;
+        }
+    }
+}
+
+/// Record what `co` is about to wait on, for diagnostics and deadlock detection.
+pub unsafe fn wait_note_co(co: *mut Coroutine, kind: i32, obj: usize) {
+    unsafe atomic::store_usize(&mut unsafe (*co).wait_obj, obj, 0);
+    unsafe atomic::store_i32(&mut unsafe (*co).wait_kind, kind, 2);
+}
+
+/// Record wait metadata plus optional owning task ID and resource counts on a known `co`.
+pub unsafe fn wait_note_ex_co(co: *mut Coroutine, kind: i32, obj: usize, holder: u64, aux_a: u64, aux_b: u64) {
+    if unlikely(deadlock_detect_on() || holder != 0 || aux_a != 0 || aux_b != 0) {
+        unsafe atomic::store_u64(&mut unsafe (*co).wait_holder, holder, 0);
+        unsafe atomic::store_u64(&mut unsafe (*co).wait_aux_a, aux_a, 0);
+        unsafe atomic::store_u64(&mut unsafe (*co).wait_aux_b, aux_b, 0);
+    }
+    unsafe atomic::store_usize(&mut unsafe (*co).wait_obj, obj, 0);
+    unsafe atomic::store_i32(&mut unsafe (*co).wait_kind, kind, 2);
+}
+
+/// Clear `co`'s wait record.
+pub unsafe fn wait_clear_co(co: *mut Coroutine) {
+    unsafe atomic::store_i32(&mut unsafe (*co).wait_kind, WK_NONE, 0);
+    unsafe atomic::store_usize(&mut unsafe (*co).wait_obj, 0, 0);
+    if unlikely(deadlock_detect_on()) {
+        unsafe atomic::store_u64(&mut unsafe (*co).wait_holder, 0, 0);
+        unsafe atomic::store_u64(&mut unsafe (*co).wait_aux_a, 0, 0);
+        unsafe atomic::store_u64(&mut unsafe (*co).wait_aux_b, 0, 0);
+    }
+}
+
 /// Record what the current task is about to wait on, for diagnostics and shutdown reports.
 pub fn wait_note(kind: i32, obj: usize) {
     let co = current();
     if co == null {
         return;
     }
-    unsafe atomic::store_i32(&mut unsafe (*co).wait_kind, kind, 0);
-    unsafe atomic::store_usize(&mut unsafe (*co).wait_obj, obj, 0);
+    unsafe wait_note_co(co, kind, obj);
+}
+
+/// Record wait metadata plus optional owning task ID and resource counts (e.g. channel senders/receivers).
+pub fn wait_note_ex(kind: i32, obj: usize, holder: u64, aux_a: u64, aux_b: u64) {
+    let co = current();
+    if co == null {
+        return;
+    }
+    unsafe wait_note_ex_co(co, kind, obj, holder, aux_a, aux_b);
 }
 
 /// Clear the current task's wait record (step 6 of the wait cleanup contract: metadata is cleared before
@@ -3315,8 +3646,7 @@ pub fn wait_clear() {
     if co == null {
         return;
     }
-    unsafe atomic::store_i32(&mut unsafe (*co).wait_kind, WK_NONE, 0);
-    unsafe atomic::store_usize(&mut unsafe (*co).wait_obj, 0, 0);
+    unsafe wait_clear_co(co);
 }
 
 /// Completions that were accepted cancellations (the task was reclaimed rather than finishing normally).
@@ -3344,18 +3674,33 @@ pub fn sleep_ns(ns: i64) {
     if ns <= 0 {
         return;
     }
+    let mut dl = deadline_after(ns as u64);
+    let sd = current_deadline();
+    if sd != 0 && sd < dl {
+        dl = sd;
+    }
+    let now = platform::now_ns();
+    if dl <= now {
+        return;
+    }
     let co = current();
     if co == null {
         // A plain thread about to stop making progress is exactly when replay mode must hand the pool the
         // CPU: without this the gate stays shut, whatever the sleeper waits for never runs, and a timed
         // wait times out: a program that behaves differently under replay, which defeats the point.
         replay_release();
-        sc_runtime::sc_rt_sleep_ns(ns);
+        let rem = dl - now;
+        let clamped = if rem > 9223372036854775807u64 {
+            9223372036854775807i64
+        } else {
+            rem as i64
+        };
+        sc_runtime::sc_rt_sleep_ns(clamped);
         return;
     }
     wait_note(WK_SLEEP, 0);
     let token = unsafe park_begin(co); // on no wait queue: the timer and a cancel are the only wakers
-    let _ = unsafe park_timed(token, deadline_after(ns as u64), commit_nop, null, true);
+    let _ = unsafe park_timed(token, dl, commit_nop, null, true);
     unsafe cancel_timer(co);
     wait_clear();
     unsafe park_done(co);
@@ -3559,11 +3904,23 @@ pub fn deterministic_seed() u64 {
     return unsafe G_SEED;
 }
 
-// The seed the pool will run with. `SC_SCHED_SEED` is read only when the program set none itself, which is
-// what lets a race found in a shipped binary be replayed without rebuilding it.
+// The seed the pool will run with. `SC_TASK_SEED` (or `SC_SCHED_SEED`) is read only when the program set
+// none itself, which is what lets a race found in a shipped binary be replayed without rebuilding it.
 fn resolve_seed() u64 {
+    unsafe G_SHUFFLE_READY = false;
     if unsafe G_SEED != 0 {
         return unsafe G_SEED;
+    }
+    let pt = stdlib::get_env("SC_TASK_SEED");
+    if pt.is_some() {
+        let v = switch pt.unwrap().as_str().parse_u64() {
+            Some(x) => x,
+            None => 0u64,
+        };
+        if v != 0 {
+            unsafe G_SHUFFLE_READY = true;
+        }
+        return v;
     }
     let p = stdlib::get_env("SC_SCHED_SEED");
     if p.is_none() {
@@ -3708,11 +4065,182 @@ const fn wk_name(kind: i32) str<'static> {
     if kind == WK_RWLOCK {
         return "rwlock";
     }
+    if kind == WK_TASK_JOIN {
+        return "task join";
+    }
     return "none";
+}
+
+// True when every worker except `me` has its idle bit set.
+fn all_other_idle(s: *mut Scheduler, me: usize) bool {
+    let nw = unsafe (*s).nw;
+    for i in 0..nw {
+        if i == me {
+            continue;
+        }
+        let word = unsafe atomic::load_u64(unsafe ((*s).idle.as_ptr() + i / 64), 1);
+        if (word & 1u64 << (i % 64) as u64) == 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Analyze `tasks` (sorted by ID) for a directed wait-for cycle, or (when `allow_quiescent`) an
+// all-parked quiescent deadlock with no external wake source.
+fn find_deadlock_in(tasks: &mut Vector<TaskInfo>, allow_quiescent: bool) Option<String> {
+    let n = tasks.len();
+    if n == 0 {
+        return None;
+    }
+    tasks.sort_by_key(|t: &TaskInfo| t.id);
+    // Build wait-for edges: `edge[i]` is the index in `tasks` that task `i` waits on, or -1.
+    let mut edge = Vector::<i64>::with_capacity(n);
+    for _ in 0..n {
+        edge.push(-1);
+    }
+    for i in 0..n {
+        let ti = tasks.at(i);
+        if ti.phase != PH_PARKED || ti.done {
+            continue;
+        }
+        if ti.wait_holder != 0 {
+            for j in 0..n {
+                if j != i && tasks.at(j).id == ti.wait_holder {
+                    edge.set(i, j as i64);
+                    break;
+                }
+            }
+        }
+        if edge[i] < 0 && (ti.wait_kind == WK_MUTEX || ti.wait_kind == WK_RWLOCK) && ti.wait_obj != 0 {
+            for j in 0..n {
+                if j == i {
+                    continue;
+                }
+                let tj = tasks.at(j);
+                let hlen = tj.held_len as usize;
+                let mut holds = false;
+                for k in 0..hlen {
+                    if tj.held_locks[k] == ti.wait_obj {
+                        holds = true;
+                        break;
+                    }
+                }
+                if holds {
+                    edge.set(i, j as i64);
+                    break;
+                }
+            }
+        }
+    }
+    // 3-color DFS (0 = unvisited, 1 = on path, 2 = done) for a directed cycle.
+    let mut color = Vector::<u8>::new();
+    color.resize_default(n);
+    let mut path = Vector::<usize>::new();
+    for start in 0..n {
+        if color[start] != 0 {
+            continue;
+        }
+        path.clear();
+        let mut cur: i64 = start as i64;
+        while cur >= 0 {
+            let u = cur as usize;
+            if color[u] == 1 {
+                let mut cstart: usize = 0;
+                while cstart < path.len() && path[cstart] != u {
+                    cstart += 1;
+                }
+                let clen = path.len() - cstart;
+                let mut out = format("super-c: deadlock detected (cycle of {} task(s)):\n", clen);
+                for k in cstart..path.len() {
+                    let a = tasks.at(path[k]);
+                    let b = tasks.at(
+                        path[if k + 1 < path.len() {
+                            k + 1
+                        } else {
+                            cstart
+                        }],
+                    );
+                    out.format_into(
+                        "  task {} waiting on {} (0x{:x}) held by task {}\n",
+                        a.id,
+                        wk_name(a.wait_kind),
+                        a.wait_obj,
+                        b.id,
+                    );
+                }
+                return Some(out);
+            }
+            if color[u] == 2 {
+                break;
+            }
+            color.set(u, 1);
+            path.push(u);
+            cur = edge[u];
+        }
+        for k in 0..path.len() {
+            color.set(path[k], 2);
+        }
+    }
+    if !allow_quiescent {
+        return None;
+    }
+    for i in 0..n {
+        let t = tasks.at(i);
+        if t.phase != PH_PARKED || t.done || t.handoff != 0 {
+            return None;
+        }
+        if t.wait_kind == WK_NONE || t.wait_kind == WK_IO || t.wait_kind == WK_BLOCKING || t.wait_kind == WK_SLEEP {
+            return None;
+        }
+    }
+    let mut out = format("super-c: deadlock detected ({} task(s) parked, none runnable):\n", n);
+    for i in 0..n {
+        let t = tasks.at(i);
+        if t.wait_kind == WK_CHANNEL_RECV || t.wait_kind == WK_CHANNEL_SEND {
+            out.format_into(
+                "  task {} waiting on {} (0x{:x}, senders={}, receivers={})\n",
+                t.id,
+                wk_name(t.wait_kind),
+                t.wait_obj,
+                t.wait_aux_a,
+                t.wait_aux_b,
+            );
+        } else {
+            out.format_into("  task {} waiting on {} (0x{:x})\n", t.id, wk_name(t.wait_kind), t.wait_obj);
+        }
+    }
+    return Some(out);
+}
+
+/// Inspect live tasks and return a formatted deadlock report if a wait cycle exists or every live task is
+/// parked with zero armed timers and no external wake source.
+pub fn deadlock_report() Option<String> {
+    let s = running();
+    let mut tasks = Vector::<TaskInfo>::new();
+    task_snapshot(&mut tasks);
+    let no_timers = s == null || unsafe atomic::load_i32(&mut unsafe (*s).timer_len, 1) == 0;
+    return find_deadlock_in(&mut tasks, no_timers);
+}
+
+fn deadlock_check_and_abort(s: *mut Scheduler) {
+    if unsafe atomic::load_i32(&mut unsafe (*s).timer_len, 1) != 0 {
+        return;
+    }
+    let mut tasks = Vector::<TaskInfo>::new();
+    task_snapshot(&mut tasks);
+    let ext = unsafe atomic::load_i32(&mut unsafe G_EXT_WAITERS, 1) > 0;
+    if let Some(msg) = find_deadlock_in(&mut tasks, ext) {
+        eprint("{}", &msg);
+        stdlib::abort();
+    }
 }
 
 // One stable line per unresponsive task, in ascending task-ID order (never worker completion order).
 fn report_unresponsive(tasks: &mut Vector<TaskInfo>) {
+    if let Some(msg) = find_deadlock_in(tasks, false) {
+        eprint("{}", &msg);
+    }
     // By task ID, in O(n log n): the report can hold every registry slot. IDs are unique, so an unstable
     // sort gives the one stable order.
     tasks.sort_by_key(|t: &TaskInfo| t.id);

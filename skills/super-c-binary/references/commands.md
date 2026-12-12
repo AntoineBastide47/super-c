@@ -66,8 +66,10 @@ super-c lint [--fix] [--const] [--proofs] [--target=T --arch=A --target-cpu=C]
 - `lint` checks unused imports/members/labels/`pub` (only in non-`[lib]` projects with `src/` or
   standalone scripts), unnecessary `mut`/`unsafe`/casts, unreachable code, constant conditions
   (skips build constants and `do { } while false`), dead stores, discarded pure results,
-  `missing-free` (error), bare variant/slice-arg simplifications, and redundant `@target_feature`
-  `unsafe`. Nested subdirectories with `build.toml` lint as nested projects.
+  `missing-free` (error), bare variant/slice-arg simplifications, redundant `@target_feature`
+  `unsafe`, and concurrency hazards (unbounded blocking waits in `Free::free`, loop arms matching
+  close/cancel outcomes without exiting or mutating the loop condition; `src/driver/lint_conc.spc`).
+  Nested subdirectories with `build.toml` lint as nested projects.
 - `--const` suggests `const fn` (skips `@no_const` and `@platform`/`@arch`/`@when`-gated items).
 - `--proofs` flags costly `assert`s with proved lemma rewrites (`--fix` trims unneeded proof steps).
 
@@ -86,9 +88,12 @@ Stdio JSON-RPC server (`src/lsp/server.spc`, VS Code extension in `editors/vscod
   `@tail_recurse` and cross-module recursion checks), yielding to incoming edits/requests.
 - Benchmark with `super-c bench --filter=lsp_` (`lsp_session`, `lsp_reuse`; `SC_LSP_STATS`).
 
-## Scaffolding, Custom Commands, Bindgen, Vendor, and Update
+## Auditing, API Diff, Scaffolding, Custom Commands, Bindgen, Vendor, and Update
 
 ```sh
+super-c audit [--std] [--json]            # TCB inventory (unsafe, extern, @trusted, @unsafe, asm, volatile) per package
+super-c api dump [path] [-o out.json]     # contract-aware public API snapshot (types, fields, sealed, contracts)
+super-c api diff old.json new.json [--json] # semver diff (BREAKING/MINOR/PATCH; exit 1 on breaking)
 super-c new <dir> | super-c init
 super-c command <name>                    # runs [command.<name>] from build.toml (built-ins reserved)
 super-c bindgen header.h -o out.spc       # flags: --link=, --header=, -I, --from=, --cflag=, --sysroot=

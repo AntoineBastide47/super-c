@@ -733,9 +733,12 @@ fn prune_dir(dir: &mut String, keep: &Set<str>) {
 /// The C backend's runtime header shared by every generated file (`emit::rt_h`), published with
 /// `publish_file`: -1, after a message, when it cannot be written in full; else 1 when this build rewrote
 /// it, 0 when it was current.
-pub(package) fn write_super_rt(gen_dir: str) i32 {
+pub(package) fn write_super_rt(gen_dir: str, relaxed_acquire: bool) i32 {
     let mut path = build_out_path(gen_dir, "super_rt", ".h");
     let mut h = String::from_str("#ifndef SUPER_RT_H\n#define SUPER_RT_H\n");
+    if relaxed_acquire {
+        h.push_str("#define SC_RELAXED_ACQUIRE 1\n");
+    }
     h.push_str(rth::super_rt_h());
     h.push_str("#endif\n");
     let hr = publish_file(&path, &h);

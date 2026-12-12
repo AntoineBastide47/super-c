@@ -209,6 +209,8 @@ extend Parser {
             v = VIS_MODULE;
         } else if self.text_is(t, "package") {
             v = VIS_PACKAGE;
+        } else if self.text_is(t, "read") {
+            v = VIS_PUB_READ;
         } else {
             return VIS_PUB;
         }
@@ -2596,79 +2598,89 @@ extend Parser {
         let saved_derives = replace(&mut self.derive_ifaces, Vector::<NodeId>::new());
         let saved_dstart = self.derive_start;
         let saved_dend = self.derive_end;
-        if vis != VIS_PRIVATE && !self.check(TokenType::Fn) && !self.check(TokenType::Struct) && !self.check(
+        let at_sealed = self.check(TokenType::Identifier) && self.text_is(self.raw_peek(), "sealed") && self.current + 1 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::Interface;
+        if vis == VIS_PUB_READ {
+            self.error_here("'pub(read)' may only be applied to a struct field");
+        } else if vis != VIS_PRIVATE && !self.check(TokenType::Fn) && !self.check(TokenType::Struct) && !self.check(
             TokenType::Union,
         ) && !self.check(TokenType::Enum) && !self.check(TokenType::Const) && !self.check(TokenType::Type) && !self.check(
             TokenType::Interface,
-        ) && !self.check(TokenType::Unsafe) && !self.at_ghost_fn() {
+        ) && !at_sealed && !self.check(TokenType::Unsafe) && !self.at_ghost_fn() {
             self.error_here(
                 "'pub' may only be applied to a struct, union, enum, function, const, static, interface, or type",
             );
         }
         let mut id = NODE_NONE;
-        switch self.peek_type() {
-            Fn => {
-                id = self.parse_function(true, false);
-                self.ast.ext_mut(id).function.vis = vis;
-            },
-            Unsafe => {
-                id = self.parse_unsafe_fn();
-                if id != NODE_NONE {
+        if at_sealed {
+            self.advance();
+            id = self.parse_interface();
+            self.ast.ext_mut(id).interface_def.vis = vis;
+            self.ast.ext_mut(id).interface_def.is_sealed = 1;
+        } else {
+            switch self.peek_type() {
+                Fn => {
+                    id = self.parse_function(true, false);
                     self.ast.ext_mut(id).function.vis = vis;
-                }
-            },
-            Struct => {
-                id = self.parse_struct();
-                self.ast.ext_mut(id).aggregate.vis = vis;
-            },
-            Union => {
-                id = self.parse_struct();
-                self.ast.ext_mut(id).aggregate.vis = vis;
-                self.ast.ext_mut(id).aggregate.is_union = true;
-            },
-            Enum => {
-                id = self.parse_enum();
-                self.ast.ext_mut(id).aggregate.vis = vis;
-            },
-            Interface => {
-                id = self.parse_interface();
-                self.ast.ext_mut(id).interface_def.vis = vis;
-            },
-            Extend => {
-                id = self.parse_extend();
-            },
-            Type => {
-                id = self.parse_type_alias(false);
-                self.ast.at(id).as_data.type_alias.vis = vis;
-            },
-            Const => {
-                id = self.parse_const_or_fn();
-                if id != NODE_NONE {
-                    if self.ast.at_const(id).kind == NodeKind::NODE_FUNCTION {
+                },
+                Unsafe => {
+                    id = self.parse_unsafe_fn();
+                    if id != NODE_NONE {
                         self.ast.ext_mut(id).function.vis = vis;
-                    } else {
-                        self.ast.at(id).as_data.const_def.vis = vis;
                     }
-                }
-            },
-            Extern => {
-                id = self.parse_extern();
-            },
-            Import => {
-                id = self.parse_import();
-            },
-            _ => {
-                if !self.at_ghost_fn() {
-                    self.error_here("expected top-level item");
-                    while !self.at_end() && !self.check(TokenType::Semicolon) {
-                        self.advance();
+                },
+                Struct => {
+                    id = self.parse_struct();
+                    self.ast.ext_mut(id).aggregate.vis = vis;
+                },
+                Union => {
+                    id = self.parse_struct();
+                    self.ast.ext_mut(id).aggregate.vis = vis;
+                    self.ast.ext_mut(id).aggregate.is_union = true;
+                },
+                Enum => {
+                    id = self.parse_enum();
+                    self.ast.ext_mut(id).aggregate.vis = vis;
+                },
+                Interface => {
+                    id = self.parse_interface();
+                    self.ast.ext_mut(id).interface_def.vis = vis;
+                },
+                Extend => {
+                    id = self.parse_extend();
+                },
+                Type => {
+                    id = self.parse_type_alias(false);
+                    self.ast.at(id).as_data.type_alias.vis = vis;
+                },
+                Const => {
+                    id = self.parse_const_or_fn();
+                    if id != NODE_NONE {
+                        if self.ast.at_const(id).kind == NodeKind::NODE_FUNCTION {
+                            self.ast.ext_mut(id).function.vis = vis;
+                        } else {
+                            self.ast.at(id).as_data.const_def.vis = vis;
+                        }
                     }
-                    self.match(TokenType::Semicolon);
-                    return NODE_NONE;
-                }
-                id = self.parse_ghost_fn();
-                self.ast.ext_mut(id).function.vis = vis;
-            },
+                },
+                Extern => {
+                    id = self.parse_extern();
+                },
+                Import => {
+                    id = self.parse_import();
+                },
+                _ => {
+                    if !self.at_ghost_fn() {
+                        self.error_here("expected top-level item");
+                        while !self.at_end() && !self.check(TokenType::Semicolon) {
+                            self.advance();
+                        }
+                        self.match(TokenType::Semicolon);
+                        return NODE_NONE;
+                    }
+                    id = self.parse_ghost_fn();
+                    self.ast.ext_mut(id).function.vis = vis;
+                },
+            }
         }
         self.pending_metas = saved_metas;
         self.derive_ifaces = saved_derives;
@@ -5854,7 +5866,7 @@ extend Parser {
                 self.ast.has_c_value = true;
             }
             let place = switch attr.kind as AttrKind {
-                AttrKind::ATTR_TARGET_FEATURE | AttrKind::ATTR_SIMD_IMPL | AttrKind::ATTR_TRUSTED => pick(
+                AttrKind::ATTR_TARGET_FEATURE | AttrKind::ATTR_SIMD_IMPL | AttrKind::ATTR_TRUSTED | AttrKind::ATTR_CALLER_LOCATION => pick(
                     fnk,
                     "",
                     "may only be applied to a function",
@@ -6316,8 +6328,8 @@ fn known_attr_name(kind: u8, out: &mut String) {
     }
 }
 
-const FLAG_ATTR_COUNT: usize = 13;
-const NAMED_ATTRS: [(str<'static>, AttrKind); 17] = [
+const FLAG_ATTR_COUNT: usize = 14;
+const NAMED_ATTRS: [(str<'static>, AttrKind); 18] = [
     ("emit_macro", AttrKind::ATTR_EMIT_MACRO),
     ("blocking", AttrKind::ATTR_BLOCKING),
     ("no_const", AttrKind::ATTR_NO_CONST),
@@ -6331,6 +6343,7 @@ const NAMED_ATTRS: [(str<'static>, AttrKind); 17] = [
     ("constant_time", AttrKind::ATTR_CONSTANT_TIME),
     ("counter_lock", AttrKind::ATTR_COUNTER_LOCK),
     ("opaque", AttrKind::ATTR_OPAQUE),
+    ("caller_location", AttrKind::ATTR_CALLER_LOCATION),
     ("target_feature", AttrKind::ATTR_TARGET_FEATURE),
     ("simd_impl", AttrKind::ATTR_SIMD_IMPL),
     ("counter", AttrKind::ATTR_COUNTER),
@@ -6338,7 +6351,7 @@ const NAMED_ATTRS: [(str<'static>, AttrKind); 17] = [
 ];
 
 // The attributes that are not C-facing, as `known_attributes` gives them.
-const ATTR_NAMES: [str<'static>; 31] = [
+const ATTR_NAMES: [str<'static>; 32] = [
     "emit_macro",
     "bench",
     "test",
@@ -6370,6 +6383,7 @@ const ATTR_NAMES: [str<'static>; 31] = [
     "trusted",
     "constant_time",
     "opaque",
+    "caller_location",
 ];
 
 // The C-facing attributes (`@inline`) and their kinds. The first eight take no argument,

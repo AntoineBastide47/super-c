@@ -294,6 +294,8 @@ pub fn of_program(path: str, std_dir: str) Result<Program, ApiError> {
         cg_off: 0,
         lir_out: &mut text,
         opt_report: "",
+        no_trusted_code: null,
+        forbid_capabilities: null,
     };
     let rc = script::run_script(&so);
     let _ = fs::remove_all(&out_dir);

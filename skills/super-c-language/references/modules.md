@@ -35,10 +35,11 @@ always names the module.
 | none | its file | its file |
 | `pub(module)` | the files whose path is the declaring file's path minus its last segment, or starts with it and `::` (a directory index's whole path; a root-level file's: its package) | the same |
 | `pub(package)` | the files of its package: the project (root, `src/`, `tests/`, `bench/`), std, `ffi/`, or one `vendor/<name>` | the same |
+| `pub(read)` | n/a (fields only) | readable from every file; writable, `&mut`-borrowable, and constructible only in its declaring file |
 | `pub` | every file | every file |
 
 The modifier applies to structs, unions, enums, functions, methods, constants, statics, type aliases, interfaces and
-fields. A project whose `build.toml` sets `std_internals = true` sees std's `pub(package)` items (unstable
+fields (`pub(read)` applies to struct/union fields only; struct invariants may read `pub(read)` fields). A project whose `build.toml` sets `std_internals = true` sees std's `pub(package)` items (unstable
 internals such as `std::platform`); without it naming one is an error whose note names the key. Enum variants and
 interface members take the visibility of their declaration; a conformance (`extend T as I`) has none. A method or
 associated constant is at most as visible as its type. A signature, field type, alias target or bound of an item

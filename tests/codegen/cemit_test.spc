@@ -126,7 +126,7 @@ fn compile_run(em: &cb::CEmit, main_body: str) i32 {
     p.mkfile("probe.c", &src);
     // The runtime header the emitted code includes (arithmetic helpers, the traps' prototypes).
     let rt = format("{}/rt", root);
-    assert(dutil::write_super_rt(&rt) >= 0, "runtime header written");
+    assert(dutil::write_super_rt(&rt, false) >= 0, "runtime header written");
     // -pedantic-errors: the emitted output is portable C11, no GNU extensions (ZST storage is
     // elided, so even zero-sized types spell portably).
     let mut cmd = format(

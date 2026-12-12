@@ -203,3 +203,35 @@ extend IoError {
         return self.kind;
     }
 }
+
+/// Source location of a call site, supplied implicitly for a trailing `Caller` parameter on a
+/// function annotated with `@caller_location`.
+@derive(Copy, Eq)
+pub struct Caller {
+    pub file: str<'static>,
+    pub line: u32,
+    pub col: u32,
+}
+
+extend Caller as Clone {
+    pub const fn clone(self: &Caller) Caller {
+        return *self;
+    }
+}
+
+extend Caller {
+    pub const fn new(file: str<'static>, line: u32, col: u32) Caller {
+        return Caller { file: file, line: line, col: col };
+    }
+}
+
+extend Caller as Format {
+    pub fn fmt(self: &Caller) String {
+        let mut out = String::from_str(self.file);
+        out.push_byte(b':');
+        out.push_u64(self.line);
+        out.push_byte(b':');
+        out.push_u64(self.col);
+        return out;
+    }
+}

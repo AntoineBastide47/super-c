@@ -768,6 +768,7 @@ extend CEmit {
             l.pkg.tail = (pk.cg & bman::CG_SIBLING_CALLS) != 0;
             l.strict = (pk.cg & bman::CG_STRICT_ALIASING) != 0;
             l.counts = (pk.cg & bman::CG_BLOCK_COUNTS) != 0;
+            l.relaxed_acquire = (pk.cg & bman::CG_RELAXED_ACQUIRE) != 0;
             l.rt_counts_mod = pk.rt_counts;
             // A training run's counts guide the build (`lir::ir::profile_parse`).
             if let Some(path) = stdlib::get_env("SC_PROFILE_USE") {
@@ -17418,7 +17419,8 @@ extend CEmit {
         if self.snap_out != null {
             // The bindings the callee's instance reads (`callee_binds`).
             self.snap_took = !dest_inst;
-            *unsafe &mut *self.snap_out = self.callee_snap(
+            let dst_snap = self.snap_out;
+            self.callee_snap_into(
                 b,
                 callee,
                 rpm,
@@ -17428,6 +17430,7 @@ extend CEmit {
                 recv_targs,
                 targs_start,
                 targs_len,
+                unsafe &mut *dst_snap,
             );
         }
         // A generic call's symbol is a pure function of the callee, the receiver instance, the
@@ -17556,7 +17559,7 @@ extend CEmit {
 
     // The bindings of a generic call's callee instance: the active env, then the receiver instance's
     // arguments for a generic extend's method, a keyed extend's arguments, and the callee's own.
-    fn callee_snap(
+    fn callee_snap_into(
         self: &mut Self,
         b: &ir::CoreBody,
         callee: DefId,
@@ -17567,20 +17570,25 @@ extend CEmit {
         recv_targs: bool,
         targs_start: u32,
         targs_len: u32,
-    ) Vector<mbe::MSub> {
+        snap: &mut Vector<mbe::MSub>,
+    ) {
         let ca = self.p().module_ast_const(callee.module);
-        let mut snap = mbe::subs_copy(&self.mg.subs);
+        snap.clear();
+        snap.reserve(self.mg.subs.len() + 8);
+        for i in 0..self.mg.subs.len() {
+            snap.push(*self.mg.subs.at(i));
+        }
         let g0 = snap.len() as u32;
         if is_minst {
             let ext = self.mg.extend_of(callee.module, callee.node);
-            self.bind_recv(&mut snap, callee.module, ext, rpm, rit);
+            self.bind_recv(snap, callee.module, ext, rpm, rit);
         }
         let mut gskip: u32 = 0;
         if keyed {
             let xg = unsafe (*ca).ext(self.mg.extend_of(callee.module, callee.node)).extend_def.generics;
             while gskip < xg.len && gskip < targs_len {
                 self.push_bind(
-                    &mut snap,
+                    snap,
                     callee.module,
                     unsafe (*ca).list(xg)[gskip as usize],
                     b.module,
@@ -17594,7 +17602,7 @@ extend CEmit {
         let mut gi2: u32 = 0;
         while !recv_targs && gi2 < gens.len && gskip + gi2 < targs_len {
             self.push_bind(
-                &mut snap,
+                snap,
                 callee.module,
                 unsafe (*ca).list(gens)[gi2 as usize],
                 b.module,
@@ -17603,6 +17611,22 @@ extend CEmit {
             );
             gi2 += 1;
         }
+    }
+
+    fn callee_snap(
+        self: &mut Self,
+        b: &ir::CoreBody,
+        callee: DefId,
+        rpm: ModuleId,
+        rit: &TyInstance,
+        is_minst: bool,
+        keyed: bool,
+        recv_targs: bool,
+        targs_start: u32,
+        targs_len: u32,
+    ) Vector<mbe::MSub> {
+        let mut snap = Vector::<mbe::MSub>::new();
+        self.callee_snap_into(b, callee, rpm, rit, is_minst, keyed, recv_targs, targs_start, targs_len, &mut snap);
         return snap;
     }
 
@@ -17610,10 +17634,11 @@ extend CEmit {
     /// concrete callee) into `out`, after the active env's: what its parameter and result types read.
     pub(package) fn callee_binds(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator, out: &mut Vector<mbe::MSub>) {
         out.clear();
-        let mut s = String::new();
+        let mut s = self.sget();
         self.snap_out = out;
         let _ = self.term_callee_sym(b, t, false, &mut s);
         self.snap_out = null;
+        self.sput(s);
     }
 
     /// `term_callee_sym` of call `t` of body `b` with its destination type, putting the callee's bindings

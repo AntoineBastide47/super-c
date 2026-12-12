@@ -87,8 +87,8 @@ Valid only in ghost code (error 551):
 
 ## Struct Invariants and `@owned` Blocks
 
-- `invariant E` clauses sit between a struct header and `{ ... }`, reading only private
-  non-`UnsafeCell` fields. Compiled as spec method `invariant(self: &S) bool`. A struct without its
+- `invariant E` clauses sit between a struct header and `{ ... }`, reading only private or
+  `pub(read)` non-`UnsafeCell` fields. Compiled as spec method `invariant(self: &S) bool`. A struct without its
   own `invariant` in the same file as an invariant-bearing field inherits the conjunction of those
   fields' invariants; an autoref `&mut` call to a sole invariant-bearing field relies on the callee's
   unwind checks.

@@ -575,9 +575,17 @@ pub(package) const SOA_ADDRESS_OF_VIRTUAL_ELEMENT: u16 = 568;
 pub(package) const SOA_AOSOA_NO_FLAT_SLICE: u16 = 569;
 pub(package) const SOA_NON_COPY_ELEMENT_READ: u16 = 570;
 pub(package) const SOA_AOSOA_WIDTH_NOT_POWER_OF_TWO: u16 = 571;
+pub(package) const FORBIDDEN_TRUSTED_CODE: u16 = 572;
+pub(package) const FREE_UNBOUNDED_WAIT: u16 = 573;
+pub(package) const CANCEL_LOOP_NO_EXIT: u16 = 574;
+pub(package) const CALLER_LOCATION_NEEDS_CALLER_PARAM: u16 = 575;
+pub(package) const PUB_READ_FIELD_CONSTRUCT: u16 = 576;
+pub(package) const PUB_READ_FIELD_MOVE: u16 = 577;
+pub(package) const SEALED_INTERFACE_EXTEND: u16 = 578;
+pub(package) const FORBIDDEN_CAPABILITY: u16 = 579;
 
 /// The number of codes, `NONE` included.
-pub(package) const COUNT: u16 = 572;
+pub(package) const COUNT: u16 = 580;
 
 /// The stable name of `code` (`mismatched_types_expected_found`), empty for `NONE` or an unknown code.
 pub(package) const fn name(code: u16) str<'static> {
@@ -1152,6 +1160,14 @@ pub(package) const fn name(code: u16) str<'static> {
         569 => "soa_aosoa_no_flat_slice",
         570 => "soa_non_copy_element_read",
         571 => "soa_aosoa_width_not_power_of_two",
+        572 => "forbidden_trusted_code",
+        573 => "free_unbounded_wait",
+        574 => "cancel_loop_no_exit",
+        575 => "caller_location_needs_caller_param",
+        576 => "pub_read_field_construct",
+        577 => "pub_read_field_move",
+        578 => "sealed_interface_extend",
+        579 => "forbidden_capability",
         _ => "",
     };
 }

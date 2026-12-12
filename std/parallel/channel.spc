@@ -49,6 +49,8 @@ pub struct ChannelState<T>
     pub count: usize, // number of buffered items
     pub senders: i64,
     pub receivers: i64,
+    pub sole_sender: u64,
+    pub sole_receiver: u64,
     pub closed: bool,
     pub unbounded: bool, // grow the ring instead of making a sender wait
     heap_ring: bool, // `slots` is its own heap block (an unbounded channel that outgrew the inline ring)
@@ -208,6 +210,27 @@ spec fn chan_guard<T>(p: *mut ChannelInner<T>) bool {
     return Global::owns(p, unsafe (*p).bytes, block_align::<T>());
 }
 
+const MULTI_OWNER: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+fn note_chan_owner(slot: &mut u64) {
+    let tid = runtime::current_task_id();
+    if tid == 0 {
+        return;
+    }
+    if *slot == 0 {
+        *slot = tid;
+    } else if *slot != tid {
+        *slot = MULTI_OWNER;
+    }
+}
+
+const fn single_owner(slot: u64, handles: i64) u64 {
+    if handles == 1 && slot != 0 && slot != MULTI_OWNER {
+        return slot;
+    }
+    return 0;
+}
+
 /// Allocate and initialise a block with a `cap`-slot inline ring and a count of one. `pub` for linkage.
 pub fn new_block<T>(cap: usize, unbounded: bool) *mut ChannelInner<T>
     panics if sizeof(T) != 0 && ring_offset::<T>() as int + cap as int * sizeof(T) as int > isize::MAX as int
@@ -241,6 +264,8 @@ pub fn new_block<T>(cap: usize, unbounded: bool) *mut ChannelInner<T>
         count: 0,
         senders: 0,
         receivers: 0,
+        sole_sender: 0,
+        sole_receiver: 0,
         closed: false,
         unbounded: unbounded,
         heap_ring: false,
@@ -359,14 +384,25 @@ extend<T> Sender<T> {
     pub fn send_deadline(self: &Sender<T>, value: T, deadline: u64) SendResult<T> {
         let inner = self.get();
         let mut g = inner.state.lock();
+        if unlikely(runtime::deadlock_detect_on()) {
+            note_chan_owner(&mut g.get_mut().sole_sender);
+        }
         loop {
             let mut ready = false;
+            let mut snd: i64 = 0;
+            let mut rcv: i64 = 0;
+            let mut holder: u64 = 0;
             {
                 let s = g.get();
                 if s.closed || s.receivers == 0 {
                     return Rejected(value);
                 }
                 ready = s.count < s.cap || s.unbounded;
+                if !ready {
+                    snd = s.senders;
+                    rcv = s.receivers;
+                    holder = single_owner(s.sole_receiver, rcv);
+                }
             }
             if ready {
                 break;
@@ -374,14 +410,31 @@ extend<T> Sender<T> {
             if runtime::tracing() {
                 runtime::trace("channel: send blocks (full)", runtime::current_id());
             }
-            if deadline != 0 && time::remaining_ns(deadline) == 0 {
+            let mut eff_dl = deadline;
+            let sd = runtime::current_deadline();
+            if sd != 0 && (eff_dl == 0 || sd < eff_dl) {
+                eff_dl = sd;
+            }
+            if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
                 return Rejected(value);
             }
-            let r = unsafe inner.not_full.wait_raw(g.lock_handle(), deadline, true, runtime::WK_CHANNEL_SEND);
+            let r = unsafe inner.not_full.wait_raw_ex(
+                g.lock_handle(),
+                eff_dl,
+                true,
+                runtime::WK_CHANNEL_SEND,
+                0,
+                holder,
+                snd as u64,
+                rcv as u64,
+            );
             if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
                 // Cancelled: the send wait is removed and the unsent payload is handed back, so the
                 // caller's cancellation cleanup frees it exactly once.
                 let _ = runtime::cancel_after_wait(true);
+                return Rejected(value);
+            }
+            if r == runtime::WR_TIMEOUT {
                 return Rejected(value);
             }
         }
@@ -393,6 +446,9 @@ extend<T> Sender<T> {
     pub fn try_send(self: &Sender<T>, value: T) SendResult<T> {
         let inner = self.get();
         let mut g = inner.state.lock();
+        if unlikely(runtime::deadlock_detect_on()) {
+            note_chan_owner(&mut g.get_mut().sole_sender);
+        }
         {
             let s = g.get();
             if s.closed || s.receivers == 0 || s.count >= s.cap && !s.unbounded {
@@ -423,12 +479,23 @@ extend<T> Sender<T> {
         let mut cancelled = false;
         while open && !cancelled && !items.is_empty() {
             let mut g = inner.state.lock();
+            if unlikely(runtime::deadlock_detect_on()) {
+                note_chan_owner(&mut g.get_mut().sole_sender);
+            }
             loop {
                 let mut ready = false;
+                let mut snd: i64 = 0;
+                let mut rcv: i64 = 0;
+                let mut holder: u64 = 0;
                 {
                     let s = g.get();
                     open = !s.closed && s.receivers != 0;
                     ready = s.count < s.cap || s.unbounded;
+                    if !ready && open {
+                        snd = s.senders;
+                        rcv = s.receivers;
+                        holder = single_owner(s.sole_receiver, rcv);
+                    }
                 }
                 if ready || !open {
                     break;
@@ -436,10 +503,28 @@ extend<T> Sender<T> {
                 if runtime::tracing() {
                     runtime::trace("channel: send_batch blocks (full)", runtime::current_id());
                 }
-                let r = unsafe inner.not_full.wait_raw(g.lock_handle(), 0, true, runtime::WK_CHANNEL_SEND);
+                let sd = runtime::current_deadline();
+                if sd != 0 && time::remaining_ns(sd) == 0 {
+                    cancelled = true;
+                    break;
+                }
+                let r = unsafe inner.not_full.wait_raw_ex(
+                    g.lock_handle(),
+                    sd,
+                    true,
+                    runtime::WK_CHANNEL_SEND,
+                    0,
+                    holder,
+                    snd as u64,
+                    rcv as u64,
+                );
                 if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
                     let _ = runtime::cancel_after_wait(true);
                     // The unsent remainder stays in `items`, in order.
+                    cancelled = true;
+                    break;
+                }
+                if r == runtime::WR_TIMEOUT {
                     cancelled = true;
                     break;
                 }
@@ -520,13 +605,24 @@ extend<T> Receiver<T> {
     pub fn recv_deadline(self: &Receiver<T>, deadline: u64) Option<T> {
         let inner = self.get();
         let mut g = inner.state.lock();
+        if unlikely(runtime::deadlock_detect_on()) {
+            note_chan_owner(&mut g.get_mut().sole_receiver);
+        }
         loop {
             let mut ready = false;
             let mut done = false;
+            let mut snd: i64 = 0;
+            let mut rcv: i64 = 0;
+            let mut holder: u64 = 0;
             {
                 let s = g.get();
                 ready = s.count > 0;
                 done = !ready && (s.closed || s.senders == 0);
+                if !ready && !done {
+                    snd = s.senders;
+                    rcv = s.receivers;
+                    holder = single_owner(s.sole_sender, snd);
+                }
             }
             if ready {
                 break;
@@ -537,13 +633,30 @@ extend<T> Receiver<T> {
             if runtime::tracing() {
                 runtime::trace("channel: recv blocks (empty)", runtime::current_id());
             }
-            if deadline != 0 && time::remaining_ns(deadline) == 0 {
+            let mut eff_dl = deadline;
+            let sd = runtime::current_deadline();
+            if sd != 0 && (eff_dl == 0 || sd < eff_dl) {
+                eff_dl = sd;
+            }
+            if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
                 return None;
             }
-            let r = unsafe inner.not_empty.wait_raw(g.lock_handle(), deadline, true, runtime::WK_CHANNEL_RECV);
+            let r = unsafe inner.not_empty.wait_raw_ex(
+                g.lock_handle(),
+                eff_dl,
+                true,
+                runtime::WK_CHANNEL_RECV,
+                0,
+                holder,
+                snd as u64,
+                rcv as u64,
+            );
             if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
                 let _ = runtime::cancel_after_wait(true);
                 // Cancelled: the receive wait is removed and no value is taken.
+                return None;
+            }
+            if r == runtime::WR_TIMEOUT {
                 return None;
             }
         }
@@ -555,6 +668,9 @@ extend<T> Receiver<T> {
     pub fn try_recv(self: &Receiver<T>) Option<T> {
         let inner = self.get();
         let mut g = inner.state.lock();
+        if unlikely(runtime::deadlock_detect_on()) {
+            note_chan_owner(&mut g.get_mut().sole_receiver);
+        }
         {
             let s = g.get();
             if s.count == 0 {
@@ -580,13 +696,24 @@ extend<T> Receiver<T> {
         }
         let inner = self.get();
         let mut g = inner.state.lock();
+        if unlikely(runtime::deadlock_detect_on()) {
+            note_chan_owner(&mut g.get_mut().sole_receiver);
+        }
         loop {
             let mut ready = false;
             let mut done = false;
+            let mut snd: i64 = 0;
+            let mut rcv: i64 = 0;
+            let mut holder: u64 = 0;
             {
                 let s = g.get();
                 ready = s.count > 0;
                 done = !ready && (s.closed || s.senders == 0);
+                if !ready && !done {
+                    snd = s.senders;
+                    rcv = s.receivers;
+                    holder = single_owner(s.sole_sender, snd);
+                }
             }
             if ready {
                 break;
@@ -597,10 +724,26 @@ extend<T> Receiver<T> {
             if runtime::tracing() {
                 runtime::trace("channel: recv_batch blocks (empty)", runtime::current_id());
             }
-            let r = unsafe inner.not_empty.wait_raw(g.lock_handle(), 0, true, runtime::WK_CHANNEL_RECV);
+            let sd = runtime::current_deadline();
+            if sd != 0 && time::remaining_ns(sd) == 0 {
+                return 0;
+            }
+            let r = unsafe inner.not_empty.wait_raw_ex(
+                g.lock_handle(),
+                sd,
+                true,
+                runtime::WK_CHANNEL_RECV,
+                0,
+                holder,
+                snd as u64,
+                rcv as u64,
+            );
             if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
                 let _ = runtime::cancel_after_wait(true);
                 // Cancelled: nothing taken.
+                return 0;
+            }
+            if r == runtime::WR_TIMEOUT {
                 return 0;
             }
         }

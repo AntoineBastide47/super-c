@@ -181,6 +181,10 @@ pub(package) enum AttrKind {
     // `@opaque` on a spec function with a body: its body is its meaning only in the proof of a lemma whose
     // `requires` or `ensures` call it; elsewhere a call is the same value for the same arguments.
     ATTR_OPAQUE,
+    // `@caller_location` on a function whose last parameter is `Caller`: callers may omit the trailing
+    // `Caller` argument and receive the call site's file, line, and column (or propagate an enclosing
+    // `@caller_location` parameter).
+    ATTR_CALLER_LOCATION,
 }
 
 /// `@unsafe` claims (`Attr.arg` bits): `safe` makes an extern function callable without `unsafe`;
@@ -196,6 +200,15 @@ pub(package) const UNSAFE_LINK_SECTION: u32 = 8;
 pub(package) const SUGAR_LAUNCH: u32 = 1;
 pub(package) const SUGAR_SELECT: u32 = 2;
 pub(package) const SUGAR_PARFOR: u32 = 4;
+
+/// A call to a `@caller_location` function with an omitted trailing `Caller` argument, materialized
+/// post-typecheck by `gen_struct::materialize_caller_locations`.
+@derive(Persist)
+pub(package) struct CallerLocCall {
+    pub(package) call_id: NodeId,
+    pub(package) enclosing_fn: NodeId,
+    pub(package) caller_ty: TypeId,
+}
 
 // A decl's lifetime generic params (`fn f<'a>`, `struct S<'a>`). Held in an Ast SIDE TABLE rather
 // than inline on the decl data, so `Node` keeps its tuned size: lifetimes are erased, rare, and only
@@ -677,6 +690,7 @@ pub(package) const VIS_PRIVATE: u8 = 0;
 pub(package) const VIS_MODULE: u8 = 2; // `pub(module)`: the files of the declaring file's directory and its subdirectories
 pub(package) const VIS_PACKAGE: u8 = 3; // `pub(package)`: the files of the declaring package
 pub(package) const VIS_PUB: u8 = 4; // `pub`
+pub(package) const VIS_PUB_READ: u8 = 5; // `pub(read)`: readable anywhere, writable/constructible only in declaring file
 
 /// Whether an item of visibility `vis` is visible outside its file (C linkage, cross-module lookup).
 pub(package) const fn vis_exported(vis: u8) bool {
@@ -700,6 +714,8 @@ pub(package) const fn node_vis(a: &Ast, id: NodeId) u8 {
 pub(package) const fn vis_text(vis: u8) str<'static> {
     return if vis == VIS_PUB {
         "pub "
+    } else if vis == VIS_PUB_READ {
+        "pub(read) "
     } else if vis == VIS_PACKAGE {
         "pub(package) "
     } else if vis == VIS_MODULE {
@@ -889,6 +905,7 @@ pub(package) struct InterfaceData {
     pub(package) bounds: NodeList,
     pub(package) items: NodeList,
     pub(package) vis: u8,
+    pub(package) is_sealed: u8,
 }
 pub(package) struct ExtendData {
     pub(package) generics: NodeList,
@@ -4060,6 +4077,8 @@ pub(package) struct Ast {
     pub(package) soa_elems: Vector<SoaElemUse>,
     /// `for p in s` virtual element loops recorded during typecheck and lowered by `gen_struct::desugar_package`.
     pub(package) soa_fors: Vector<SoaForLoop>,
+    /// Calls to `@caller_location` functions omitting the trailing `Caller` arg; materialized post-typecheck.
+    pub(package) caller_loc_calls: Vector<CallerLocCall>,
     /// The tables freed at their last reader in a batch build: the body-arena entries of
     /// `call_info` and `mono` with the bodies (`release_body_facts`), `method_refs` and `seeds`
     /// after the checks (`release_checked_tables`).

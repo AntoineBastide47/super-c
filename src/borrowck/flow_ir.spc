@@ -1647,6 +1647,54 @@ extend tc::TypeChecker {
                 ),
             );
         }
+        if !in_unsafe && !exempt {
+            let mut cur_ty = base_ty;
+            for pi in 0..pl.proj_len {
+                let pr = body.proj(pl.proj_start + pi);
+                if pr.kind == ir::PJ_FIELD && cur_ty != TYPE_NONE {
+                    let cy = *self.type_at(cur_ty);
+                    let mut sm: ModuleId = 0;
+                    let mut sd = NODE_NONE;
+                    if cy.kind == TypeKind::TYPE_STRUCT {
+                        sm = cy.module;
+                        sd = cy.as_data.decl;
+                    } else if cy.kind == TypeKind::TYPE_INSTANCE {
+                        let inst = *unsafe (*self.cur_ast()).instance(cy.as_data.inst);
+                        sm = inst.module;
+                        sd = inst.decl;
+                    }
+                    if sd != NODE_NONE && sm != self.cur_module() {
+                        let ma = self.mod_ast(sm);
+                        if unsafe (*ma).at_const(sd).kind == NodeKind::NODE_STRUCT {
+                            let ms = unsafe (*ma).ext(sd).aggregate.members;
+                            let mut fi_idx: u32 = 0;
+                            for j in 0..ms.len {
+                                let fid = unsafe (*ma).list(ms)[j as usize];
+                                let fn4 = unsafe (*ma).at_const(fid);
+                                if fn4.kind == NodeKind::NODE_FIELD {
+                                    if fi_idx == pr.data {
+                                        if fn4.as_data.field.vis == VIS_PUB_READ {
+                                            self.bc_ir_push(
+                                                out,
+                                                seen,
+                                                CAT_F_WHOLE,
+                                                sp,
+                                                format(
+                                                    "cannot move out of 'pub(read)' field outside its declaring file",
+                                                ),
+                                            );
+                                        }
+                                        break;
+                                    }
+                                    fi_idx += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                cur_ty = pr.ty;
+            }
+        }
     }
 
     fn bc_ir_push(

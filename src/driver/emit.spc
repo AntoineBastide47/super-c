@@ -12,6 +12,8 @@ import std::platform::fs;
 import std::platform::process;
 import graph::items as gitems;
 import driver::stats as bst;
+import driver::audit as audit;
+import driver::lint_conc as lconc;
 import lexer::token as tok;
 import ast::ast as *;
 import ast::facts as facts;
@@ -16531,6 +16533,17 @@ fn dp_check_stmt(p: &loader::Package, errs: &mut diag::Errors, a: *const Ast, m:
     );
 }
 
+fn lint_concurrency(p: &mut loader::Package, only_mod: i32) {
+    for m in 0..p.modules.len() {
+        if !p.modules[m].has_ast || p.modules[m].prelude || !lint_reported(p, m, only_mod) {
+            continue;
+        }
+        let mut errs = diag::Errors::new();
+        lconc::check_module(p, m, &mut errs);
+        lint_flush(p, m, &mut errs, null);
+    }
+}
+
 fn lint_discarded_results(p: &mut loader::Package, only_mod: i32) {
     if p.cir == null {
         return;
@@ -17967,6 +17980,9 @@ pub(package) fn check_package(p: &mut loader::Package, target: i32) bool {
         }
     }
     p.platform_filter(target);
+    if !audit::check_no_trusted_code(p) || !audit::check_forbid_capabilities(p) {
+        return false;
+    }
     let n = p.modules.len();
     for i in 0..n {
         p.ok = resolve_module(p, i, false, null) && p.ok;
@@ -17978,6 +17994,9 @@ pub(package) fn check_package(p: &mut loader::Package, target: i32) bool {
     let mut want = Vector::<bool>::new();
     want.resize_default(n);
     p.ok = typecheck_stage(p, &want, null, null) && p.ok;
+    if p.ok {
+        gs::materialize_caller_locations(p);
+    }
     if p.ok && p.has_generative_structs() {
         p.ok = gs::desugar_package(p, null) && p.ok;
     }
@@ -18053,6 +18072,9 @@ pub(package) fn lint_package(
         }
     }
     p.platform_filter(target);
+    if !audit::check_no_trusted_code(p) || !audit::check_forbid_capabilities(p) {
+        return 1;
+    }
     let n = p.modules.len();
     for i in 0..n {
         let sel = lint_reported(p, i, lint_mod as i32);
@@ -18071,6 +18093,9 @@ pub(package) fn lint_package(
         }
         // Fixes are collected only for the selected modules: the others lint nothing.
         p.ok = typecheck_stage(p, &want, fixes, ftexts) && p.ok;
+    }
+    if p.ok {
+        gs::materialize_caller_locations(p);
     }
     if p.ok && p.has_generative_structs() {
         p.ok = gs::desugar_package(p, null) && p.ok;
@@ -18112,6 +18137,7 @@ pub(package) fn lint_package(
         let mut comp = Vector::<u32>::new();
         p.ok = check_recursion(p, &lkeep, lint_mod as i32, &mut comp) && p.ok;
         lint_discarded_results(p, lint_mod as i32);
+        lint_concurrency(p, lint_mod as i32);
         lint_unused_members(p, lint_mod as i32);
         if p.lint_proofs && p.ok {
             lint_proofs(p, &lkeep, &comp, lint_mod as i32);
@@ -18652,6 +18678,9 @@ pub(package) fn run_package(
     p.cg = bman::cg_effective(p.opt, p.cg_on, p.cg_off);
     syntax_stats_report(p, "parse");
     p.platform_filter(target);
+    if !audit::check_no_trusted_code(p) || !audit::check_forbid_capabilities(p) {
+        return 1;
+    }
     // No module parses after the load: the token recycling buffer has no next user.
     p.tok_scratch = Vector::<tok::Token>::new();
     // The prelude stage's index holds its modules: append the rest, as filtered.
@@ -18674,6 +18703,9 @@ pub(package) fn run_package(
             want.push(lint && lint_reported(p, i, -1));
         }
         p.ok = typecheck_stage(p, &want, null, null) && p.ok;
+    }
+    if p.ok {
+        gs::materialize_caller_locations(p);
     }
     if p.ok && p.has_generative_structs() {
         p.ok = gs::desugar_package(p, null) && p.ok;
@@ -19076,7 +19108,7 @@ pub(package) fn run_package(
         // The tree's directory, which the runtime header creates where C is written.
         mkdir_p(root);
     } else {
-        let rt9 = write_super_rt(&gr9);
+        let rt9 = write_super_rt(&gr9, (p.cg & bman::CG_RELAXED_ACQUIRE) != 0);
         err = rt9 < 0;
         keep.push(build_out_path(root, "super_rt", ".h"));
         if !err {

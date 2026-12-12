@@ -76,7 +76,11 @@
 |---|---|
 | `SC_LEAK_CHECK` | Non-`0`: report leaks/double-frees at exit; `f`/`F` prefix (e.g. `fatal`) exits 23 |
 | `SC_TASK_TRACE` | Non-`0`: trace coroutine scheduler decisions |
-| `SC_SCHED_SEED` | Deterministic scheduler seed (when program sets none) |
+| `SC_SCHED_SEED` | Deterministic FIFO replay seed (when program sets none) |
+| `SC_TASK_SEED` | Deterministic seeded ready-queue permutation seed for schedule exploration |
+| `SC_DEADLOCK_DETECT` | Non-`0`: detect coroutine mutex/channel/join deadlock cycles and abort with wait-graph report |
+| `SC_DROP_WAIT_MS` | Hard millisecond wait cap for masked waits inside `Free::free` destructors (`0` = unbounded) |
+| `SC_NUMA_NO_AFFINITY` | Non-`0`: disable `std::numa::pin_thread_to_node` thread pinning |
 | `SC_LOCK_ORDER` | Under `lockdep = true` profile: non-`0` reports lock-order inversions; `f`/`F` aborts |
 | `SC_TEST_SUPERC` | Path of compiler under test (wasm lane wrapper) |
 | `SC_CTARGET_CLANG` | Oracle clang binary for `tests/codegen/ctarget_test.spc` |

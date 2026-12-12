@@ -122,8 +122,11 @@ pub(package) struct MirBuf {
     pub(package) z_bhi: Vector<u32>,
     pub(package) z_iblk: Vector<u32>,
     pub(package) z_in: Vector<u8>,
+    pub(package) z_dirty: Vector<bool>,
     pub(package) l_in: Vector<u64>,
     pub(package) l_out: Vector<u64>,
+    pub(package) l_gen: Vector<u64>,
+    pub(package) l_pass: Vector<u64>,
     pub(package) call_rd: Vector<u32>,
     pub(package) call_clob: Vector<u32>,
     pub(package) spill_lo: i32,
@@ -7198,13 +7201,13 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
     if nb <= 1 {
         return;
     }
-    let mut dirty = Vector::<bool>::new();
-    dirty.resize_default(nb);
+    buf.z_dirty.truncate(0);
+    buf.z_dirty.resize_default(nb);
     for b in 0..nb {
         let lo = buf.z_blo[b] as usize;
         let is_entry = b == 0 || has_ind && (flags[lo] & 1) != 0;
         let init: u8 = ast::pick(is_entry, 0u8, 255u8);
-        dirty[b] = is_entry;
+        buf.z_dirty[b] = is_entry;
         let base = b * 32;
         for r in 0..32usize {
             buf.z_in[base + r] = init;
@@ -7215,10 +7218,10 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
     for _ in 0..32u32 {
         let mut any = false;
         for b in 0..nb {
-            if !dirty[b] {
+            if !buf.z_dirty[b] {
                 continue;
             }
-            dirty[b] = false;
+            buf.z_dirty[b] = false;
             let base = b * 32;
             if buf.z_in[base] == 255 {
                 continue;
@@ -7246,7 +7249,7 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
                     if tgt < n {
                         let tb = buf.z_iblk[tgt] as usize;
                         if zbits_meet_into(&mut buf.z_in, tb, &z) {
-                            dirty[tb] = true;
+                            buf.z_dirty[tb] = true;
                             any = true;
                         }
                     }
@@ -7312,7 +7315,7 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
                 }
                 if b + 1 < nb {
                     if zbits_meet_into(&mut buf.z_in, b + 1, &z_fall) {
-                        dirty[b + 1] = true;
+                        buf.z_dirty[b + 1] = true;
                         any = true;
                     }
                 }
@@ -7320,13 +7323,13 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
                 if tgt < n {
                     let tb = buf.z_iblk[tgt] as usize;
                     if zbits_meet_into(&mut buf.z_in, tb, &z_taken) {
-                        dirty[tb] = true;
+                        buf.z_dirty[tb] = true;
                         any = true;
                     }
                 }
             } else if b + 1 < nb {
                 if zbits_meet_into(&mut buf.z_in, b + 1, &z) {
-                    dirty[b + 1] = true;
+                    buf.z_dirty[b + 1] = true;
                     any = true;
                 }
             }
@@ -7388,10 +7391,12 @@ fn compute_cfg_liveness(buf: &mut MirBuf, flags: []u8) {
     buf.l_in.resize_default(nb);
     buf.l_out.resize_default(nb);
     let ret_live = ~buf.dead_at_ret & 0xFFFFFFFFu64;
-    // Precompute per-block affine transfer `(b_gen[b], b_pass[b])` once so the fixpoint loop
-    // evaluates `l_in[b] = b_gen[b] | (out_l & b_pass[b])` in O(1) per block.
-    let mut b_gen = Vector::<u64>::with_capacity(nb);
-    let mut b_pass = Vector::<u64>::with_capacity(nb);
+    // Precompute per-block affine transfer `(l_gen[b], l_pass[b])` once so the fixpoint loop
+    // evaluates `l_in[b] = l_gen[b] | (out_l & l_pass[b])` in O(1) per block.
+    buf.l_gen.truncate(0);
+    buf.l_pass.truncate(0);
+    buf.l_gen.reserve(nb);
+    buf.l_pass.reserve(nb);
     for b in 0..nb {
         let lo = buf.z_blo[b] as usize;
         let hi = buf.z_bhi[b] as usize;
@@ -7416,8 +7421,8 @@ fn compute_cfg_liveness(buf: &mut MirBuf, flags: []u8) {
             gen = g0 | gen & kp;
             pass &= kp;
         }
-        b_gen.push(gen);
-        b_pass.push(pass);
+        buf.l_gen.push(gen);
+        buf.l_pass.push(pass);
     }
     let mut converged = false;
     for _ in 0..64u32 {
@@ -7495,7 +7500,7 @@ fn compute_cfg_liveness(buf: &mut MirBuf, flags: []u8) {
                     out_l = ret_live;
                 }
             }
-            let cur = b_gen[b] | out_l & b_pass[b];
+            let cur = buf.l_gen[b] | out_l & buf.l_pass[b];
             if out_l != buf.l_out[b] || cur != buf.l_in[b] {
                 buf.l_out[b] = out_l;
                 buf.l_in[b] = cur;

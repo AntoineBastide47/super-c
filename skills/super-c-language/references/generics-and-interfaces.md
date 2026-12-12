@@ -68,6 +68,8 @@ extend Circle as Shape {
 }
 ```
 
+- `sealed interface` (e.g. `pub sealed interface I { .. }`) restricts `extend T as I` conformances to
+  the defining file; other files may still use `I` in bounds and `dyn I`.
 - Conformance blocks define only that interface's members (put superinterface methods in their
   own conformance block and helpers in a plain `extend`).
 - `@derive(I, J)` on structs/enums expands to empty conformances carrying generic/lifetime bounds

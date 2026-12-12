@@ -509,6 +509,10 @@ pub(package) struct Live {
     /// into `ch_val`, each `(weight << 8) | reg`), built by the generator before `assign`.
     pub(package) ch_at: Vector<u32>,
     pub(package) ch_val: Vector<u64>,
+    pub(package) ch_pairs: Vector<u64>,
+    pub(package) ch_freqs: Vector<u64>,
+    pub(package) ch_cnt: Vector<u32>,
+    pub(package) ch_cur: Vector<u32>,
     /// Per instruction (the generator's, before `assign`; empty: none), the argument a call writes its
     /// result over (an intrinsic's template that writes the register both arrive in, which the generator
     /// renames when the argument ends there: `over`), COVER_ALL for a call the generator makes (it reads

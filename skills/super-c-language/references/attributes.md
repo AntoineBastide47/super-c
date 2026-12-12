@@ -28,6 +28,7 @@
 | `@counter_lock` | On an `@counter` field: its all-ones value locks the counter, and counts as one (`Arc`'s weak count) |
 | `@reads(p, bytes)` / `@writes(p, bytes)` / `@lane_access` | The memory an extern function reads or writes through pointer parameter `p` (see `super-c-ffi`) |
 | `@test` / `@test_init` / `@test_free` | Test harness; `@test(should_panic, timeout = N)` takes either argument or both |
+| `@caller_location` | On a trailing `Caller` parameter (`std/error.spc`): omitted calls receive the call site's `Caller { file, line, col }`; nested `@caller_location` callers forward their own parameter |
 | `@blocking` | Run extern on blocking pool |
 | `@tail_recurse` | Every call of the function to itself must become a jump (see Functions); a function with a body only |
 | `@opaque` | A `spec fn` with a body is an unknown function of its arguments in proofs, but in the proof of a lemma whose `requires` or `ensures` call it; it may not name blocks (`owns`) (contracts-and-specs.md) |

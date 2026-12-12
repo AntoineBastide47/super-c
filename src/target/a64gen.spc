@@ -1133,6 +1133,21 @@ pub(package) struct Gen {
     tk_u64_1: Vector<u64>,
     tk_mt_buckets: Map<u64, u32>,
     tk_rl_cands: Vector<(u32, u32, u32, bool, bool)>,
+    // Reused per-function scratch for `finish` (zero per-function heap allocations).
+    fin_pro: Vector<u32>,
+    fin_xs: Vector<u32>,
+    fin_vs: Vector<u32>,
+    fin_pro_w: Vector<u32>,
+    fin_epi_w: Vector<u32>,
+    fin_pro_c: Vector<u32>,
+    fin_epi: Vector<u32>,
+    fin_stubs: Vector<u32>,
+    fin_thru: Map<u32, u32>,
+    fin_enter: Map<u32, u32>,
+    fin_leave: Map<u32, u32>,
+    fin_tsk: Vector<u8>,
+    fin_tsos: Vector<u32>,
+    fin_tsat: Vector<u32>,
     // Release-only flat-array MIR scratch and per-object cross-function machine outliner.
     mir_buf: mir::MirBuf,
     outliner: mir::Outliner,
@@ -12806,6 +12821,86 @@ extend Gen {
     }
 
     fn finish(self: &mut Self, s: u32) bool {
+        let mut pro = replace(&mut self.fin_pro, Vector::<u32>::new());
+        let mut xs = replace(&mut self.fin_xs, Vector::<u32>::new());
+        let mut vs = replace(&mut self.fin_vs, Vector::<u32>::new());
+        let mut pro_warm = replace(&mut self.fin_pro_w, Vector::<u32>::new());
+        let mut epi_warm = replace(&mut self.fin_epi_w, Vector::<u32>::new());
+        let mut pro_csr = replace(&mut self.fin_pro_c, Vector::<u32>::new());
+        let mut epi = replace(&mut self.fin_epi, Vector::<u32>::new());
+        let mut stubs = replace(&mut self.fin_stubs, Vector::<u32>::new());
+        let mut thru = replace(&mut self.fin_thru, Map::<u32, u32>::new());
+        let mut enter = replace(&mut self.fin_enter, Map::<u32, u32>::new());
+        let mut leave = replace(&mut self.fin_leave, Map::<u32, u32>::new());
+        let mut tail_stub_k = replace(&mut self.fin_tsk, Vector::<u8>::new());
+        let mut tail_stub_os = replace(&mut self.fin_tsos, Vector::<u32>::new());
+        let mut tail_stub_at = replace(&mut self.fin_tsat, Vector::<u32>::new());
+        pro.truncate(0);
+        xs.truncate(0);
+        vs.truncate(0);
+        pro_warm.truncate(0);
+        epi_warm.truncate(0);
+        pro_csr.truncate(0);
+        epi.truncate(0);
+        stubs.truncate(0);
+        thru.clear();
+        enter.clear();
+        leave.clear();
+        tail_stub_k.truncate(0);
+        tail_stub_os.truncate(0);
+        tail_stub_at.truncate(0);
+        let ok = self.finish_in(
+            s,
+            &mut pro,
+            &mut xs,
+            &mut vs,
+            &mut pro_warm,
+            &mut epi_warm,
+            &mut pro_csr,
+            &mut epi,
+            &mut stubs,
+            &mut thru,
+            &mut enter,
+            &mut leave,
+            &mut tail_stub_k,
+            &mut tail_stub_os,
+            &mut tail_stub_at,
+        );
+        self.fin_pro = pro;
+        self.fin_xs = xs;
+        self.fin_vs = vs;
+        self.fin_pro_w = pro_warm;
+        self.fin_epi_w = epi_warm;
+        self.fin_pro_c = pro_csr;
+        self.fin_epi = epi;
+        self.fin_stubs = stubs;
+        self.fin_thru = thru;
+        self.fin_enter = enter;
+        self.fin_leave = leave;
+        self.fin_tsk = tail_stub_k;
+        self.fin_tsos = tail_stub_os;
+        self.fin_tsat = tail_stub_at;
+        return ok;
+    }
+
+    fn finish_in(
+        self: &mut Self,
+        s: u32,
+        pro: &mut Vector<u32>,
+        xs: &mut Vector<u32>,
+        vs: &mut Vector<u32>,
+        pro_warm: &mut Vector<u32>,
+        epi_warm: &mut Vector<u32>,
+        pro_csr: &mut Vector<u32>,
+        epi: &mut Vector<u32>,
+        stubs: &mut Vector<u32>,
+        thru: &mut Map<u32, u32>,
+        enter: &mut Map<u32, u32>,
+        leave: &mut Map<u32, u32>,
+        tail_stub_k: &mut Vector<u8>,
+        tail_stub_os: &mut Vector<u32>,
+        tail_stub_at: &mut Vector<u32>,
+    ) bool {
         // A last branch to the epilogue falls through instead, and so does the one before it when the
         // block between held only that branch: one step per branch.
         if self.cr.epi.len() > 1 {
@@ -12821,7 +12916,6 @@ extend Gen {
         if self.cr.max_align > 16 {
             local = local + self.cr.max_align - 1 & ~(self.cr.max_align - 1);
         }
-        let mut pro = Vector::<u32>::new();
         let sw = self.cr.shrink;
         let csr_sw = sw && self.warm_sp;
         // A leaf body keeps its return address in x30: no frame record, and its frame from sp. The
@@ -12833,8 +12927,6 @@ extend Gen {
         // d14/d15), both of a pair when the body uses one: each pair below the last, its lower register 8
         // bytes higher (x19 at x29 - 8), as libunwind reads a frame. `xs` and `vs` hold each pair's lower
         // register.
-        let mut xs = Vector::<u32>::new();
-        let mut vs = Vector::<u32>::new();
         let mut enc: u32 = ast::pick(leaf, 0x02000000, 0x04000000);
         for q in 0..5u32 {
             if (self.cr.csr >> (19 + 2 * q) as u64 & 3) != 0 {
@@ -12860,7 +12952,7 @@ extend Gen {
         let mut j = np;
         while j > 0 {
             j -= 1;
-            let (m, r) = pair_at(&xs, &vs, j);
+            let (m, r) = pair_at(xs, vs, j);
             let (mode, off) = if j + 1 == np {
                 (3u32, -(top as i32))
             } else {
@@ -12905,9 +12997,6 @@ extend Gen {
         // `ret` alone. Under CSR-only shrink-wrap (`csr_sw`), entry allocates `total = local + top` on `sp`,
         // warm returns deallocate `total` and `ret`, and `after` edges save/restore CSRs + x29/x30 in place.
         let total = local + top;
-        let mut pro_warm = Vector::<u32>::new();
-        let mut epi_warm = Vector::<u32>::new();
-        let mut pro_csr = Vector::<u32>::new();
         if csr_sw {
             let mut wleft = total;
             while wleft >= 4096 {
@@ -12942,7 +13031,7 @@ extend Gen {
             let mut j2 = np;
             while j2 > 0 {
                 j2 -= 1;
-                let (m, r) = pair_at(&xs, &vs, j2);
+                let (m, r) = pair_at(xs, vs, j2);
                 pro_csr.push(a::ldstp(m, false, 2, r + 1, r, base, (boff + csr_bytes - 16 * (j2 + 1)) as i32));
             }
             pro_csr.push(a::ldstp(a::M_X, false, 2, a::FP, a::LR, base, (boff + csr_bytes) as i32));
@@ -12981,7 +13070,6 @@ extend Gen {
             self.emit(a::bl(0));
         }
         // The epilogue.
-        let mut epi = Vector::<u32>::new();
         if self.pm {
             epi.push(a::sub_imm(true, a::SP, a::FP, csr_bytes + PM_BYTES));
             for q in 0..7u32 {
@@ -13008,7 +13096,7 @@ extend Gen {
             epi.push(a::ldstp(a::M_X, true, 2, a::FP, a::LR, a::SP, csr_bytes as i32));
         }
         for j in 0..np {
-            let (m, r) = pair_at(&xs, &vs, j);
+            let (m, r) = pair_at(xs, vs, j);
             let (mode, off) = if j + 1 == np {
                 (1u32, top as i32)
             } else {
@@ -13019,7 +13107,6 @@ extend Gen {
         epi.push(a::RET);
         // Branches: through a block that is one `b` alone, to that branch's target (at most 8 steps; one
         // to the epilogue's start).
-        let mut thru = Map::<u32, u32>::new();
         for q in 0..self.cr.fix.len() {
             let w = (self.cr.fix[q] >> 32) as u32;
             if (self.code[w as usize] & 0xFC000000) == 0x14000000 {
@@ -13047,7 +13134,7 @@ extend Gen {
         let mut per_csr_sw = false;
         let mut per_csr_plan = mir::analyze_per_csr_shrink(self.code[0..0], 0, 0);
         if p_fin.tail && !sw && !leaf && !self.pm && np >= 2 && self.cr.canary < 0 && self.dit < 0 && self.cr.max_align <= 16 && (self.cr.opf & (lv::OP_RETADDR | lv::OP_VASTART | lv::OP_ASM)) == 0 && !self.stub && self.cr.copy_k == 0 && self.cr.tails.len() == 0 && self.code.len() as u32 == body_n {
-            let (ok_p, split_ra, plan_p) = self.choose_per_csr_split(body_n, &thru);
+            let (ok_p, split_ra, plan_p) = self.choose_per_csr_split(body_n, thru);
             if ok_p {
                 per_csr_sw = true;
                 per_csr_plan = plan_p;
@@ -13057,7 +13144,7 @@ extend Gen {
                 pro.push(a::sub_imm(true, a::SP, a::SP, top));
                 pro.push(a::ldstp(a::M_X, false, 2, a::FP, a::LR, a::SP, csr_bytes as i32));
                 pro.push(a::add_imm(true, a::FP, a::SP, csr_bytes));
-                per_csr_plan.emit_fp_warm_save(&mut pro);
+                per_csr_plan.emit_fp_warm_save(pro);
                 let mut left2 = local;
                 while left2 >= 4096 {
                     pro.push(a::sub_imm(true, a::SP, a::SP, 4095));
@@ -13071,13 +13158,13 @@ extend Gen {
                 pl = pro.len() as u32;
                 // Warm epilogue restores ONLY warm CSR pairs + `fp`/`lr` (`sp = fp` pops `local + csr_bytes`).
                 epi_warm.truncate(0);
-                per_csr_plan.emit_fp_warm_restore(&mut epi_warm);
+                per_csr_plan.emit_fp_warm_restore(epi_warm);
                 epi_warm.push(a::mov_sp(a::SP, a::FP));
                 epi_warm.push(a::ldstp(a::M_X, true, 1, a::FP, a::LR, a::SP, 16));
                 epi_warm.push(a::RET);
                 // Warm->cold entry stub saves ONLY the cold CSR suffix at `[fp, #-16*(w+j+1)]`.
                 pro_csr.truncate(0);
-                per_csr_plan.emit_fp_cold_save(&mut pro_csr);
+                per_csr_plan.emit_fp_cold_save(pro_csr);
             }
         }
         if self.cold_fn && p_fin.tail && !p_fin.debug && used && !sw && !per_csr_sw && !self.pm && !self.stub && self.cr.copy_k == 0 && self.cr.tails.len() == 0 && self.code.len() as u32 == body_n {
@@ -13095,7 +13182,7 @@ extend Gen {
                         let enm = format("__sc_out.epi.{}", hit.stub_id);
                         esym = o_e.sym(&enm);
                         let _ = o_e.define(esym, esec, 2, (epi.len() * 4) as u32, ob::SF_FUNC);
-                        o_e.put_words(esec, &epi);
+                        o_e.put_words(esec, epi[0..epi.len()]);
                         self.outliner.bind_sym(hit.stub_id, esym);
                     }
                 }
@@ -13233,11 +13320,8 @@ extend Gen {
         } else {
             0u32
         };
-        let mut stubs = Vector::<u32>::new();
         // Shrink-wrapped: per target word, its entry or exit stub (NONE: none yet); the warm code's `ret`, and
         // the framed code's copy of the epilogue when the code holds none.
-        let mut enter = Map::<u32, u32>::new();
-        let mut leave = Map::<u32, u32>::new();
         let mut wret = NONE;
         let mut fret = NONE;
         for q in 0..self.cr.fix.len() {
@@ -13274,7 +13358,7 @@ extend Gen {
                     if wret == NONE {
                         wret = base + stubs.len() as u32;
                         if csr_sw || per_csr_sw {
-                            stubs.extend_copy(&epi_warm);
+                            stubs.extend_copy(epi_warm);
                         } else {
                             stubs.push(a::RET);
                         }
@@ -13288,9 +13372,9 @@ extend Gen {
                         None => {
                             let at = base + stubs.len() as u32;
                             if csr_sw || per_csr_sw {
-                                stubs.extend_copy(&pro_csr);
+                                stubs.extend_copy(pro_csr);
                             } else {
-                                stubs.extend_copy(&pro);
+                                stubs.extend_copy(pro);
                             }
                             let bw = base + stubs.len() as u32;
                             stubs.push(a::b(((to as i64 - bw as i64) * 4) as i32));
@@ -13303,7 +13387,7 @@ extend Gen {
                 // From the framed code to the epilogue, which is not in the code: a copy of it.
                 if fret == NONE {
                     fret = body_n + elen + stubs.len() as u32;
-                    stubs.extend_copy(&epi);
+                    stubs.extend_copy(epi);
                 }
                 to = fret;
             } else if (sw || per_csr_sw) && w >= ra && to < ra {
@@ -13315,10 +13399,10 @@ extend Gen {
                     None => {
                         let at = base + stubs.len() as u32;
                         if per_csr_sw {
-                            per_csr_plan.emit_fp_cold_restore(&mut stubs);
+                            per_csr_plan.emit_fp_cold_restore(stubs);
                         } else if csr_sw {
                             for j2 in 0..np {
-                                let (m, r) = pair_at(&xs, &vs, j2);
+                                let (m, r) = pair_at(xs, vs, j2);
                                 stubs.push(a::ldstp(m, true, 2, r + 1, r, a::FP, -(16 * (j2 + 1) as i32)));
                             }
                             stubs.push(a::ldstp(a::M_X, true, 2, a::FP, a::LR, a::FP, 0));
@@ -13347,7 +13431,7 @@ extend Gen {
             if (csr_sw || per_csr_sw) && w < ra {
                 if wret == NONE {
                     wret = body_n + elen + stubs.len() as u32;
-                    stubs.extend_copy(&epi_warm);
+                    stubs.extend_copy(epi_warm);
                 }
                 let off = (wret as i64 - w as i64) * 4;
                 if !a::reaches(self.code[w as usize], off) {
@@ -13404,9 +13488,6 @@ extend Gen {
         }
         // Deduplicate tail-call epilogue stubs within the function by `(kind, os)`:
         // `kind = 0` uses `epi`, `kind = 1` uses `epi_warm` (CSR shrink-wrap).
-        let mut tail_stub_k = Vector::<u8>::new();
-        let mut tail_stub_os = Vector::<u32>::new();
-        let mut tail_stub_at = Vector::<u32>::new();
         if epi_tail_os != NONE && epi.len() > 1 {
             tail_stub_k.push(0);
             tail_stub_os.push(epi_tail_os);
@@ -13484,15 +13565,15 @@ extend Gen {
         }
         let at = o.define(k2, sec, 2, size, fl);
         if !sw {
-            o.put_words(sec, &pro);
+            o.put_words(sec, pro[0..pro.len()]);
         } else if csr_sw {
-            o.put_words(sec, &pro_warm);
+            o.put_words(sec, pro_warm[0..pro_warm.len()]);
         }
         o.put_words(sec, &self.code);
         if used {
-            o.put_words(sec, &epi);
+            o.put_words(sec, epi[0..epi.len()]);
         }
-        o.put_words(sec, &stubs);
+        o.put_words(sec, stubs[0..stubs.len()]);
         for q in 0..self.cr.rels.len() {
             let r = self.cr.rels[q];
             o.reloc(sec, r.kind, at as u32 + (pl + r.at) * 4, r.sym, r.addend);
@@ -13513,7 +13594,7 @@ extend Gen {
             );
         }
         if sw && self.elf {
-            shrink_rules(o, k2, size, pl, ra, ast::pick(csr_sw, total, 0u32), &xs, &vs);
+            shrink_rules(o, k2, size, pl, ra, ast::pick(csr_sw, total, 0u32), xs, vs);
         } else if sw {
             // The warm code: frameless (no frame, or `total`-byte stack frame under `csr_sw`), RA in x30.
             // The rest: the frame record at x29 with callee-saved pairs.
@@ -13534,7 +13615,7 @@ extend Gen {
                 },
             );
         } else if per_csr_sw && self.elf {
-            per_csr_rules(o, k2, size, pl, ra, top, &xs, &vs, per_csr_plan.warm_pairs());
+            per_csr_rules(o, k2, size, pl, ra, top, xs, vs, per_csr_plan.warm_pairs());
         } else if per_csr_sw {
             o.frames.push(
                 ob::OFrame {
@@ -13557,9 +13638,9 @@ extend Gen {
                 },
             );
         } else if self.elf && leaf {
-            leaf_rules(o, k2, size, &xs, &vs, pl, local);
+            leaf_rules(o, k2, size, xs, vs, pl, local);
         } else if self.elf {
-            frame_rules(o, k2, size, &xs, &vs);
+            frame_rules(o, k2, size, xs, vs);
         } else {
             o.frames.push(ob::OFrame { sym: k2, size: size, cfi_at: 0, cfi_len: 0, compact: enc, off: 0 });
         }

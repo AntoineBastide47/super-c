@@ -161,9 +161,14 @@ FILE *sc_stdio_stream(int32_t __fd);
 _Noreturn void __sc_trap_order(void);
 #define SC_MO_BAD (__sc_trap_order(), __ATOMIC_SEQ_CST)
 #define SC_MO_RMW(mo) ((mo)==0?__ATOMIC_RELAXED:(mo)==1?__ATOMIC_ACQUIRE:(mo)==2?__ATOMIC_RELEASE:(mo)==3?__ATOMIC_ACQ_REL:(mo)==4?__ATOMIC_SEQ_CST:SC_MO_BAD)
+#ifdef SC_RELAXED_ACQUIRE
+#define SC_MO_LD(mo) ((mo)==0?__ATOMIC_ACQUIRE:(mo)==1?__ATOMIC_ACQUIRE:(mo)==4?__ATOMIC_SEQ_CST:SC_MO_BAD)
+#define SC_MO_CAS(so,fo) ((unsigned)(so)>4u?SC_MO_BAD:SC_MO_RMW((fo)==4?4:((fo)==0||(fo)==1)&&(so)==0?1:((fo)==0||(fo)==1)&&(so)==2?3:(so)))
+#else
 #define SC_MO_LD(mo) ((mo)==0?__ATOMIC_RELAXED:(mo)==1?__ATOMIC_ACQUIRE:(mo)==4?__ATOMIC_SEQ_CST:SC_MO_BAD)
-#define SC_MO_ST(mo) ((mo)==0?__ATOMIC_RELAXED:(mo)==2?__ATOMIC_RELEASE:(mo)==4?__ATOMIC_SEQ_CST:SC_MO_BAD)
 #define SC_MO_CAS(so,fo) ((unsigned)(so)>4u?SC_MO_BAD:SC_MO_RMW((fo)==4?4:(fo)==1&&(so)==0?1:(fo)==1&&(so)==2?3:(so)))
+#endif
+#define SC_MO_ST(mo) ((mo)==0?__ATOMIC_RELAXED:(mo)==2?__ATOMIC_RELEASE:(mo)==4?__ATOMIC_SEQ_CST:SC_MO_BAD)
 /* The aarch64 `target` attribute of a function's features: clang adds extensions (`+dotprod`); GCC
    names the architecture level too (`arch=armv8.2-a+dotprod`), since binutils assembles an extension's
    instructions only at its level. */

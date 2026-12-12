@@ -21628,6 +21628,15 @@ extend<'a> TypeChecker<'a> {
             if nk == NodeKind::NODE_MEMBER && unsafe (*a).at_const(node).as_data.member.path {
                 return self.tc_path_static_mut(node);
             }
+            if nk == NodeKind::NODE_MEMBER {
+                let fdef = unsafe (*a).resolution_def(unsafe (*a).at_const(node).as_data.member.member);
+                if fdef.node != NODE_NONE && fdef.module != self.cur_module() {
+                    let fn2 = unsafe (*self.mod_ast(fdef.module)).at_const(fdef.node);
+                    if fn2.kind == NodeKind::NODE_FIELD && fn2.as_data.field.vis == VIS_PUB_READ {
+                        return false;
+                    }
+                }
+            }
             // A member reached through an auto-deref chain mutates only through `deref_mut`; every
             // caller is a genuine mutation requirement, so the hops are patched here.
             if nk == NodeKind::NODE_MEMBER && self.tc_deref_hops_mut(unsafe (*a).at_const(node).as_data.member.member) != TYPE_NONE {
@@ -23873,6 +23882,20 @@ extend<'a> TypeChecker<'a> {
         let iface = unsafe (*self.cur_ast()).resolution_def(itype);
         if iface.node == NODE_NONE {
             return;
+        }
+        if unsafe (*self.mod_ast(iface.module)).at_const(iface.node).kind == NodeKind::NODE_INTERFACE && unsafe (*self.mod_ast(
+            iface.module,
+        )).ext(iface.node).interface_def.is_sealed != 0 {
+            let cm_pkg = unsafe (*self.package).modules.at(self.cur_module() as usize).pkg;
+            let im_pkg = unsafe (*self.package).modules.at(iface.module as usize).pkg;
+            if cm_pkg != im_pkg {
+                let sp = unsafe (*self.cur_ast()).at_const(itype).span;
+                self.errors.emit_span(
+                    dc::SEALED_INTERFACE_EXTEND,
+                    sp,
+                    format("cannot implement sealed interface outside its declaring package"),
+                );
+            }
         }
         self.check_marker_is_unsafe(id, iface);
         let mut subp = Defs8 {};
@@ -27587,12 +27610,12 @@ extend TypeChecker {
             }
             return;
         }
-        if fd.vis != VIS_PRIVATE {
+        if fd.vis != VIS_PRIVATE && fd.vis != VIS_PUB_READ {
             self.errors.emit_span(
                 dc::INVARIANT_FIELD,
                 at,
                 format(
-                    "an invariant reads only fields private to its file: code in another file can write '{}'",
+                    "an invariant reads only fields private to its file: code in another file can write '{}' (make it private or 'pub(read)')",
                     diag::span_str(self.source, at.start, at.end),
                 ),
             );
@@ -29020,6 +29043,28 @@ extend TypeChecker {
         return checked;
     }
 
+    /// True when `ty` is the prelude `Caller` struct (`std/error.spc`).
+    fn tc_is_caller_type(self: &Self, ty: TypeId) bool {
+        if ty == TYPE_NONE {
+            return false;
+        }
+        let y = *self.type_at(ty);
+        if y.kind != TypeKind::TYPE_STRUCT {
+            return false;
+        }
+        let m = unsafe (*self.package).modules.at(y.module as usize);
+        if m.pkg != loader::PKG_STD {
+            return false;
+        }
+        let ma = self.mod_ast(y.module);
+        let nid = unsafe (*ma).ext_name(y.as_data.decl);
+        if nid == NODE_NONE {
+            return false;
+        }
+        let sp = unsafe (*ma).at_const(nid).as_data.name.text;
+        return m.source.as_str()[sp.start as usize..sp.end as usize] == "Caller";
+    }
+
     fn check_call_finish(
         self: &mut Self,
         id: NodeId,
@@ -29387,6 +29432,23 @@ extend TypeChecker {
             );
             return TYPE_ERROR;
         }
+        // Implicit trailing `Caller` argument for `@caller_location` functions.
+        let mut implicit_caller_ty = TYPE_NONE;
+        if named && fdecl != NODE_NONE && params.len > skip && args.len + 1 == params.len - skip && unsafe (*fa).attr_of(
+            fdecl,
+            AttrKind::ATTR_CALLER_LOCATION,
+        ) != null {
+            let last_pid = unsafe (*fa).list(params)[(params.len - 1) as usize];
+            let last_ty = self.decl_type_in(fmod, last_pid);
+            if self.tc_is_caller_type(last_ty) {
+                implicit_caller_ty = last_ty;
+            }
+        }
+        let eff_params_len = if implicit_caller_ty != TYPE_NONE {
+            params.len - 1
+        } else {
+            params.len
+        };
         if tas.len != 0 && !self.tc_targ_arity_ok(DefId { module: fmod, node: fdecl }, tas) {
             return TYPE_ERROR;
         }
@@ -29439,7 +29501,7 @@ extend TypeChecker {
                 }
                 nexplicit = nexplicit + 1;
             }
-            if (nexplicit < g || wild) && args.len == params.len - skip {
+            if (nexplicit < g || wild) && args.len == eff_params_len - skip {
                 for i in 0..args.len {
                     let pid = unsafe (*fa).list(params)[(i + skip) as usize];
                     let arg9 = unsafe (*a).list(args)[i as usize];
@@ -29588,7 +29650,7 @@ extend TypeChecker {
         // fill any that remain with the extend's declared defaults (e.g. `A = Global`). Result and
         // parameter types below are substituted through rsubp/rsuba, so `T` resolves to the argument's
         // concrete type and `Box<T>` coerces to `Box<dyn I>` at the use site: no turbofish needed.
-        if nrsub == 0 && kn < 0 && named && fdecl != NODE_NONE && args.len == params.len - skip {
+        if nrsub == 0 && kn < 0 && named && fdecl != NODE_NONE && args.len == eff_params_len - skip {
             let extnode = self.enclosing(fmod, fdecl, NodeKind::NODE_EXTEND);
             if extnode != NODE_NONE {
                 let ig = unsafe (*fa).ext(extnode).extend_def.generics;
@@ -29709,7 +29771,12 @@ extend TypeChecker {
         }
         // Arity + arg compatibility.
         let variadic = named && unsafe (*fa).ext(fdecl).function.is_variadic();
-        let expected = params.len - skip;
+        let expected = eff_params_len - skip;
+        if implicit_caller_ty != TYPE_NONE && !variadic {
+            unsafe (*self.cur_ast()).caller_loc_calls.push(
+                CallerLocCall { call_id: id, enclosing_fn: self.icx.current_fn, caller_ty: implicit_caller_ty },
+            );
+        }
         let bad = if variadic {
             args.len < expected
         } else {
@@ -32780,6 +32847,19 @@ extend TypeChecker {
             unsafe (*self.cur_ast()).set_resolution_def(fnn, DefId { module: smod, node: field });
             if variant == NODE_NONE {
                 self.check_field_visibility(smod, field, fname);
+                if smod != self.cur_module() {
+                    let fn3 = unsafe (*self.mod_ast(smod)).at_const(field);
+                    if fn3.kind == NodeKind::NODE_FIELD && fn3.as_data.field.vis == VIS_PUB_READ {
+                        self.errors.emit_span(
+                            dc::PUB_READ_FIELD_CONSTRUCT,
+                            fname,
+                            format(
+                                "cannot initialize 'pub(read)' field '{}' outside its declaring file",
+                                diag::span_str(self.source, fname.start, fname.end),
+                            ),
+                        );
+                    }
+                }
             }
             if !self.compatible(ft, fval) {
                 self.err_mismatch_ann(fval, ft, smod, unsafe (*self.mod_ast(smod)).member_type_node(field, false));
@@ -32835,7 +32915,11 @@ extend TypeChecker {
                 continue;
             }
             let ft = self.subst_type(self.decl_type_in(m, mid), gp, ga, gn);
-            if (self.vis_seen(m, mn.as_data.field.vis) || zeroable || variant != NODE_NONE) && self.tc_zero_ok(ft, 0) {
+            let writable = m == self.cur_module() || mn.as_data.field.vis != VIS_PUB_READ && self.vis_seen(
+                m,
+                mn.as_data.field.vis,
+            );
+            if (writable || zeroable || variant != NODE_NONE) && self.tc_zero_ok(ft, 0) {
                 continue;
             }
             let nm = unsafe (*da).at_const(mn.as_data.field.name).as_data.name.text;
@@ -32927,7 +33011,11 @@ extend TypeChecker {
             if mn.kind != NodeKind::NODE_FIELD {
                 continue;
             }
-            if !zeroable && !self.vis_seen(m, mn.as_data.field.vis) {
+            let fw = m == self.cur_module() || mn.as_data.field.vis != VIS_PUB_READ && self.vis_seen(
+                m,
+                mn.as_data.field.vis,
+            );
+            if !zeroable && !fw {
                 return false;
             }
             if !self.tc_zero_ok(self.subst_type(self.decl_type_in(m, mid), &gp[0], &ga[0], gn), depth + 1) {
@@ -39136,6 +39224,21 @@ extend TypeChecker {
                         sp,
                         format("a variadic function needs at least one fixed parameter before '...'"),
                     );
+                }
+                if self.tc_attr(self.cur_module(), id, AttrKind::ATTR_CALLER_LOCATION) != null {
+                    let ok = !fnd.is_variadic() && params.len != 0 && self.tc_is_caller_type(
+                        self.decl_type(unsafe (*self.cur_ast()).list(params)[(params.len - 1) as usize]),
+                    );
+                    if !ok {
+                        let sp = self.name_span(fnd.name);
+                        self.errors.emit_span(
+                            dc::CALLER_LOCATION_NEEDS_CALLER_PARAM,
+                            sp,
+                            format(
+                                "'@caller_location' requires a non-variadic function whose last parameter has type 'Caller'",
+                            ),
+                        );
+                    }
                 }
                 if fnd.is_extern() && self.tc_unsafe_claim(self.cur_module(), id, UNSAFE_SAFE) {
                     self.tc_check_safe_extern(fnd);

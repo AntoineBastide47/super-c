@@ -3022,6 +3022,231 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
 
 /// Desugar all generative structs and struct-literal `inline for` blocks across `p` into plain
 /// concrete structs and methods before `check_package_wide` and `borrowck_all`.
+fn escape_c_str_lit(raw: str) String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    out.push_byte(b'"');
+    for i in 0..raw.len() {
+        let b = raw[i];
+        if b == b'\\' {
+            out.push_str("\\\\");
+        } else if b == b'"' {
+            out.push_str("\\\"");
+        } else if b == b'\n' {
+            out.push_str("\\n");
+        } else if b == b'\r' {
+            out.push_str("\\r");
+        } else {
+            out.push_byte(b);
+        }
+    }
+    out.push_byte(b'"');
+    return out;
+}
+
+const fn line_col_of(starts: &Vector<u32>, off: u32) (u32, u32) {
+    let mut lo: usize = 0;
+    let mut hi = starts.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if starts[mid] <= off {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let li = if lo == 0 {
+        0
+    } else {
+        lo - 1
+    };
+    let line = li as u32 + 1;
+    let col = off - starts[li] + 1;
+    return (line, col);
+}
+
+pub(package) fn materialize_caller_locations(p: &mut loader::Package) {
+    let mut any = false;
+    for mi in 0..p.modules.len() {
+        if p.modules[mi].ast.get_ref().caller_loc_calls.len() != 0 {
+            any = true;
+            break;
+        }
+    }
+    if !any {
+        return;
+    }
+    sync_publish(p);
+    let u32_ty = Ast::builtin(BuiltinType::BT_U32);
+    for mi in 0..p.modules.len() {
+        let ncalls = p.modules[mi].ast.get_ref().caller_loc_calls.len();
+        if ncalls == 0 {
+            continue;
+        }
+        let m = mi as ModuleId;
+        let orig_len = if p.modules[mi].orig_src_len == 0xFFFFFFFF {
+            p.modules[mi].source.len()
+        } else {
+            p.modules[mi].orig_src_len as usize
+        };
+        let starts = diag::line_starts_of(p.modules[mi].source.as_str()[0..orig_len]);
+        let file_path = p.modules[mi].file.clone();
+        let mut calls = Vector::<CallerLocCall>::with_capacity(ncalls);
+        for k in 0..ncalls {
+            calls.push(*p.modules[mi].ast.get_ref().caller_loc_calls.at(k));
+        }
+        p.modules[mi].ast.get_mut().caller_loc_calls.clear();
+        for k in 0..calls.len() {
+            let cl = calls[k];
+            let call_sp = p.modules[mi].ast.get_ref().at_const(cl.call_id).span;
+            let orig_args = p.modules[mi].ast.get_ref().at_const(cl.call_id).as_data.call.args;
+            let mut new_args = Vector::<NodeId>::with_capacity(orig_args.len as usize + 1);
+            for ai in 0..orig_args.len {
+                new_args.push(unsafe p.modules[mi].ast.get_ref().list(orig_args)[ai as usize]);
+            }
+            let saved_sink = p.modules[mi].ast.get_ref().sink_body;
+            p.modules[mi].ast.get_mut().sink_body = Ast::in_body(cl.call_id);
+
+            // Propagate an enclosing `@caller_location` function's trailing `Caller` parameter when present.
+            let mut forwarded_param = NODE_NONE;
+            if cl.enclosing_fn != NODE_NONE && p.modules[mi].ast.get_ref().attr_of(
+                cl.enclosing_fn,
+                AttrKind::ATTR_CALLER_LOCATION,
+            ) != null {
+                let ep = p.modules[mi].ast.get_ref().ext(cl.enclosing_fn).function.params;
+                if ep.len != 0 {
+                    forwarded_param = unsafe p.modules[mi].ast.get_ref().list(ep)[(ep.len - 1) as usize];
+                }
+            }
+
+            let arg_id: NodeId;
+            if forwarded_param != NODE_NONE {
+                let pnm = p.modules[mi].ast.get_ref().at_const(forwarded_param).as_data.parameter.name;
+                let psp = p.modules[mi].ast.get_ref().at_const(pnm).as_data.name.text;
+                let pname = String::from_str(p.modules[mi].source.as_str()[psp.start as usize..psp.end as usize]);
+                let id_sp = append_src(p, m, &pname);
+                let ast = p.modules[mi].ast.get_mut();
+                arg_id = ast.add(
+                    Node { kind: NODE_IDENTIFIER, span: call_sp, as_data: NodeAs { name: NameData { text: id_sp } } },
+                );
+                ast.grow_sidetables();
+                ast.set_resolution_def(arg_id, DefId { module: m, node: forwarded_param });
+                ast.set_type(arg_id, cl.caller_ty);
+            } else {
+                let cy = tt_get(p, cl.caller_ty);
+                let cdef = DefId { module: cy.module, node: cy.as_data.decl };
+                let cmembers = p.modules[cdef.module as usize].ast.get_ref().ext(cdef.node).aggregate.members;
+                let file_field = unsafe p.modules[cdef.module as usize].ast.get_ref().list(cmembers)[0];
+                let mut file_ty = p.modules[cdef.module as usize].ast.get_ref().type_of(file_field);
+                if file_ty == TYPE_NONE {
+                    let ft_node = p.modules[cdef.module as usize].ast.get_ref().at_const(file_field).as_data.field.ty;
+                    file_ty = p.modules[cdef.module as usize].ast.get_ref().type_of(ft_node);
+                }
+                let (line, col) = line_col_of(&starts, call_sp.start);
+
+                let qfile = escape_c_str_lit(&file_path);
+                let file_lit_sp = append_src(p, m, &qfile);
+                let line_txt = format("{}", line);
+                let line_lit_sp = append_src(p, m, &line_txt);
+                let col_txt = format("{}", col);
+                let col_lit_sp = append_src(p, m, &col_txt);
+                let ty_sp = append_src(p, m, "Caller");
+                let f_sp = append_src(p, m, "file");
+                let l_sp = append_src(p, m, "line");
+                let c_sp = append_src(p, m, "col");
+
+                let ast = p.modules[mi].ast.get_mut();
+                let ty_id = ast.add(
+                    Node { kind: NODE_IDENTIFIER, span: call_sp, as_data: NodeAs { name: NameData { text: ty_sp } } },
+                );
+                let f_name = ast.add(
+                    Node { kind: NODE_IDENTIFIER, span: call_sp, as_data: NodeAs { name: NameData { text: f_sp } } },
+                );
+                let f_val = ast.add(
+                    Node {
+                        kind: NODE_LITERAL,
+                        span: call_sp,
+                        as_data: NodeAs {
+                            literal: LiteralData { token_type: tt::TokenType::StringLiteral, raw: file_lit_sp },
+                        },
+                    },
+                );
+                let fi_file = ast.add(
+                    Node {
+                        kind: NODE_FIELD_INITIALIZER,
+                        span: call_sp,
+                        as_data: NodeAs { field_initializer: FieldInitializerData { name: f_name, value: f_val } },
+                    },
+                );
+                let l_name = ast.add(
+                    Node { kind: NODE_IDENTIFIER, span: call_sp, as_data: NodeAs { name: NameData { text: l_sp } } },
+                );
+                let l_val = ast.add(
+                    Node {
+                        kind: NODE_LITERAL,
+                        span: call_sp,
+                        as_data: NodeAs {
+                            literal: LiteralData { token_type: tt::TokenType::IntegerLiteral, raw: line_lit_sp },
+                        },
+                    },
+                );
+                let fi_line = ast.add(
+                    Node {
+                        kind: NODE_FIELD_INITIALIZER,
+                        span: call_sp,
+                        as_data: NodeAs { field_initializer: FieldInitializerData { name: l_name, value: l_val } },
+                    },
+                );
+                let c_name = ast.add(
+                    Node { kind: NODE_IDENTIFIER, span: call_sp, as_data: NodeAs { name: NameData { text: c_sp } } },
+                );
+                let c_val = ast.add(
+                    Node {
+                        kind: NODE_LITERAL,
+                        span: call_sp,
+                        as_data: NodeAs {
+                            literal: LiteralData { token_type: tt::TokenType::IntegerLiteral, raw: col_lit_sp },
+                        },
+                    },
+                );
+                let fi_col = ast.add(
+                    Node {
+                        kind: NODE_FIELD_INITIALIZER,
+                        span: call_sp,
+                        as_data: NodeAs { field_initializer: FieldInitializerData { name: c_name, value: c_val } },
+                    },
+                );
+                let mut fvec = Vector::<NodeId>::with_capacity(3);
+                fvec.push(fi_file);
+                fvec.push(fi_line);
+                fvec.push(fi_col);
+                let flist = commit_vec(ast, &fvec);
+                arg_id = ast.add(
+                    Node {
+                        kind: NODE_STRUCT_INITIALIZER,
+                        span: call_sp,
+                        as_data: NodeAs { struct_initializer: StructInitializerData { ty: ty_id, fields: flist } },
+                    },
+                );
+                ast.grow_sidetables();
+                ast.set_resolution_def(ty_id, cdef);
+                ast.set_type(ty_id, cl.caller_ty);
+                ast.set_type(f_val, file_ty);
+                ast.set_type(l_val, u32_ty);
+                ast.set_type(c_val, u32_ty);
+                ast.set_resolution_def(arg_id, cdef);
+                ast.set_type(arg_id, cl.caller_ty);
+            }
+
+            new_args.push(arg_id);
+            let ast = p.modules[mi].ast.get_mut();
+            let nl = commit_vec(ast, &new_args);
+            ast.at(cl.call_id).as_data.call.args = nl;
+            ast.sink_body = saved_sink;
+            ast.grow_sidetables();
+        }
+    }
+}
+
 pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String) bool {
     if !p.has_generative_structs() {
         return true;

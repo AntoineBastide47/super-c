@@ -11,6 +11,8 @@
 | `runtime::live_tasks()` | Count of tasks still alive |
 | Shutdown report | Lists unfinished tasks (`state`, `phase`, `done`, `handoff`) |
 | `lockdep = true` + `SC_LOCK_ORDER=1` | Lock-order inversion reports (`ffi/sc_runtime.spc`); `f`/`F` aborts on first |
+| `SC_DEADLOCK_DETECT=1` / `runtime::set_deadlock_detect(true)` / `runtime::deadlock_report()` | Runtime wait-graph cycle and quiescent channel/join deadlock detection (aborts with cycle/handle report; ignores armed timers and active external threads; mutex/rwlock holder tracking is gated on the flag so uncontended locks stay zero-overhead when off) |
+| `SC_TASK_SEED=N` / `SC_SCHED_SEED=N` | Deterministic single-worker schedule replay (`SC_SCHED_SEED` preserves FIFO arm order; `SC_TASK_SEED` permutes the ready queue via xorshift64\* to explore interleavings) |
 
 **Stack overflow report.** `std/rt/base.spc` arms the main thread and every std-spawned thread
 (`sc_rt_stack_guard_install`). POSIX detects guard-page faults via an alternate signal stack
@@ -68,6 +70,9 @@ cancellation point, as a negative-test defect window, or as a bounded poll inter
   twice each under `lockdep = true` and `SC_LOCK_ORDER=fatal`.
 - `Condvar::unlink` is O(n) per waiter; spread timed waiters across multiple condvars in
   benchmarks.
+- **Formal verification (`formal/`):**
+  - `python3 formal/runtime/run_tlc.py` checks `formal/runtime/WaitWake.tla` (`SingleWakePerPark`, `NoStaleWake`, `NoLostWake`, liveness) and 3 mutation configs (uses TLC when installed, else its exhaustive BFS mirror).
+  - `python3 formal/genmc/run_genmc.py --superc ./super-c` runs the 4 atomic litmus programs (`mutex_three_tasks`, `semaphore_three_tasks`, `channel_fifo`, `arc_two_holders`) under `--emit-c`, `-frelaxed-acquire`, native execution, and GenMC when installed.
 
 ## Measuring the Runtime
 

@@ -103,6 +103,9 @@ pub(package) const CG_BLOCK_COUNTS: u64 = 4194304;
 /// The link keeps one copy of identical functions whose address nothing takes (`-ffold-functions`, `link_fold`:
 /// LLD's `--icf=safe`), with the sections that make functions its parts.
 pub(package) const CG_FOLD_FUNCTIONS: u64 = 8388608;
+/// Upgrade Relaxed atomic loads (and CAS failure loads) to Acquire (`-frelaxed-acquire`,
+/// `-fno-weak-relaxed-atomics`, or `relaxed-acquire = true` in a profile) to harden weak-memory architectures.
+pub(package) const CG_RELAXED_ACQUIRE: u64 = 16777216;
 // Whether flag `b` (`CG_NAMES`) is set by its `no` form.
 const fn negated(b: u64) bool {
     return b == CG_NO_SIGNED_ZEROS || b == CG_NO_PLT || b == CG_NO_PROVE;
@@ -110,7 +113,7 @@ const fn negated(b: u64) bool {
 
 // The flags by name: `-f<name>` sets the bits, `-fno-<name>` clears them; the reverse for
 // `signed-zeros` and `plt` (`negated`).
-const CG_NAMES: [(str<'static>, u64); 25] = [
+const CG_NAMES: [(str<'static>, u64); 26] = [
     ("omit-frame-pointer", CG_OMIT_FRAME_POINTER),
     ("inline", CG_INLINE),
     ("inline-functions", CG_INLINE_FUNCTIONS),
@@ -136,6 +139,7 @@ const CG_NAMES: [(str<'static>, u64); 25] = [
     ("prove", CG_NO_PROVE),
     ("block-counts", CG_BLOCK_COUNTS),
     ("fold-functions", CG_FOLD_FUNCTIONS),
+    ("relaxed-acquire", CG_RELAXED_ACQUIRE),
 ];
 
 // The bits flag `name` names: 0 for none.
@@ -171,6 +175,14 @@ const fn cg_put(b: u64, set: bool, on: &mut u64, off: &mut u64) {
 pub(package) const fn cg_flag(arg: str, on: &mut u64, off: &mut u64) bool {
     if arg == "-ffp-contract=off" {
         cg_put(CG_FP_CONTRACT, false, on, off);
+        return true;
+    }
+    if arg == "-fno-weak-relaxed-atomics" {
+        cg_put(CG_RELAXED_ACQUIRE, true, on, off);
+        return true;
+    }
+    if arg == "-fweak-relaxed-atomics" {
+        cg_put(CG_RELAXED_ACQUIRE, false, on, off);
         return true;
     }
     let neg = arg.starts_with("-fno-");
@@ -391,6 +403,9 @@ pub(package) struct Manifest<'a> {
     /// `lint-exclude`: project directories the whole-project lint skips (projects that build only once a
     /// client vendors their dependencies, such as documentation examples).
     pub(package) lint_exclude: Vector<String>,
+    /// `no-trusted-code`: vendored package names (or `"*"` / `"project"`) forbidden from containing trusted code.
+    pub(package) no_trusted_code: Vector<String>,
+    pub(package) forbid_capabilities: Vector<String>,
     /// `str_id` of the text `load` read, and the file's mtime from the stat before the read (as
     /// `loader::read_file_mt` gives them): the emit stamp's record of the manifest. Both 0 for a manifest
     /// not read from a file.
@@ -425,6 +440,8 @@ extend Manifest as Free {
         self.hooks.free();
         self.steps.free();
         self.lint_exclude.free();
+        self.no_trusted_code.free();
+        self.forbid_capabilities.free();
     }
 }
 
@@ -586,7 +603,7 @@ fn norm_conv_dir(dir: &mut String, key: str, errs: &mut diag::Errors) {
     }
 }
 
-const COMMANDS: [str<'static>; 16] = [
+const COMMANDS: [str<'static>; 18] = [
     "build",
     "release",
     "fmt",
@@ -603,6 +620,8 @@ const COMMANDS: [str<'static>; 16] = [
     "bindgen",
     "tool-server",
     "update",
+    "audit",
+    "api",
 ];
 
 /// The position of subcommand `name` in `Mode` declaration order after MODE_DEFAULT (main dispatches
@@ -763,6 +782,10 @@ pub(package) fn parse_check<'a>(src: str, file: str, bootstrap: bool) (Option<Ma
                         );
                     }
                 }
+            } else if key == "no-trusted-code" {
+                take_arr(it, &mut errs, &mut m.no_trusted_code);
+            } else if key == "forbid-capabilities" {
+                take_arr(it, &mut errs, &mut m.forbid_capabilities);
             } else if key == "default-profile" {
                 set_str(it, &mut errs, &mut m.default_profile);
             } else if key == "target-features" {
@@ -981,6 +1004,20 @@ pub(package) fn parse_check<'a>(src: str, file: str, bootstrap: bool) (Option<Ma
                 }
             } else {
                 unknown(&mut errs, bootstrap, it.at, key.len() as u32, format("unknown [lib] key '{}'", key));
+            }
+        } else if sec == "forbid-capabilities" {
+            let mut caps = Vector::<String>::new();
+            take_arr(it, &mut errs, &mut caps);
+            if caps.len() != 0 {
+                let mut rule = String::from_str(key);
+                rule.push_byte(b'=');
+                for ci in 0..caps.len() {
+                    if ci != 0 {
+                        rule.push_byte(b',');
+                    }
+                    rule.push_str(caps.at(ci).as_str());
+                }
+                m.forbid_capabilities.push(rule);
             }
         } else if sec == "tools" {
             if key == "analyzers" {

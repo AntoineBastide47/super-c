@@ -337,6 +337,10 @@ pub(package) struct Package {
     pub(package) vendors: Vector<String>,
     /// Per vendored package, its own `build.toml` sets `std_internals = true`.
     pub(package) vendor_std: Vector<bool>,
+    /// Packages forbidden from containing trusted code (`no-trusted-code` in build.toml / `--no-trusted-code`).
+    pub(package) no_trusted_code: Vector<String>,
+    /// Per-package forbidden OS/FFI capabilities (`<pkg>=cap1,cap2,...`).
+    pub(package) forbid_capabilities: Vector<String>,
     pub(package) alt_root: String, // optional search root between the project root and std (manifest src/ dir)
     pub(package) ok: bool, // false if any read/parse/cycle error was reported during loading
     /// The load errors, as diagnostics of the modules that import (`LoadError`).
@@ -772,6 +776,10 @@ pub(package) enum SugarItem {
     SI_CANCEL_LEND, // ladder close: hand the edge to the caller
     SI_CANCEL_MENTER, // a destructor's masked region: open
     SI_CANCEL_MEXIT, // a destructor's masked region: close
+    SI_DISJOINT_WRITE, // `parallel for` disjoint-write buffer wrap
+    SI_DISJOINT_PTR_AT, // `parallel for` bounds-checked disjoint element ptr
+    SI_DISTINCT_AT, // `parallel for` `Distinct<usize>` index check
+    SI_DISJOINT_RANGE_AT, // `parallel for` `DisjointRanges<usize>` range check
     SI_COUNT,
 }
 
@@ -795,6 +803,10 @@ const SI_MODULES: [str<'static>; SI_COUNT_N] = [
     "std::parallel::runtime",
     "std::parallel::runtime",
     "std::parallel::runtime",
+    "std::parallel::disjoint",
+    "std::parallel::disjoint",
+    "std::parallel::disjoint",
+    "std::parallel::disjoint",
 ];
 const SI_NAMES: [str<'static>; SI_COUNT_N] = [
     "submit",
@@ -813,6 +825,10 @@ const SI_NAMES: [str<'static>; SI_COUNT_N] = [
     "cancel_ladder_end",
     "cancel_mask_enter",
     "cancel_mask_exit",
+    "sugar_write_buf",
+    "sugar_ptr_at",
+    "sugar_distinct_at",
+    "sugar_range_at",
 ];
 
 /// The package declaration index: the immutable package interface built once after every module has
@@ -6207,7 +6223,7 @@ extend Package {
     /// visibility `vis` (`VIS_*`, `VIS_MODULE` or wider). A module outside the package (the standalone test
     /// Ast) is a project file at the root.
     pub(package) const fn vis_ok(self: &Self, from: u32, owner: ModuleId, vis: u8) bool {
-        if vis == VIS_PUB || from == owner as u32 || from == FROM_ANY {
+        if vis == VIS_PUB || vis == VIS_PUB_READ || from == owner as u32 || from == FROM_ANY {
             return true;
         }
         let o = self.modules.at(owner as usize);
@@ -6476,12 +6492,18 @@ extend Package {
                 child_files.push(sf);
                 child_offs.push(IMPORT_OFF_NONE);
             }
-            // Same for `parallel for`, which lowers to std::parallel::data's `range`.
+            // Same for `parallel for`, which lowers to std::parallel::data's `range`
+            // (and std::parallel::disjoint's shims for provably disjoint buffer writes).
             if (a.sugar_marks & SUGAR_PARFOR) != 0 {
                 let mut df = String::from_str(std_root);
                 df.push_str("/std/parallel/data.spc");
                 child_paths.push(String::from_str("std::parallel::data"));
                 child_files.push(df);
+                child_offs.push(IMPORT_OFF_NONE);
+                let mut djf = String::from_str(std_root);
+                djf.push_str("/std/parallel/disjoint.spc");
+                child_paths.push(String::from_str("std::parallel::disjoint"));
+                child_files.push(djf);
                 child_offs.push(IMPORT_OFF_NONE);
             }
             // Same bargain for `@blocking`: a call to one of those functions is emitted as a wrapper

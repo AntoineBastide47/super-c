@@ -91,6 +91,12 @@ function. Never emit wrong machine code.
   `memset`/`memcpy` call per-object shared NEON leaf stubs in warm `S_TEXT` (`__sc_out.mset0`,
   `__sc_out.mset`, `__sc_out.mcpy`, `__sc_out.mmov`) up to 2048 bytes (`memset`), 512 bytes
   (`memcpy`), and 64 bytes overlap-safe (`memcpy.overlap`), tail-branching to libc above that limit.
+- **Hardened atomics (`CG_RELAXED_ACQUIRE`):** when `-frelaxed-acquire` / `-fno-weak-relaxed-atomics`
+  or profile `relaxed-acquire = true` is active, LIR lowering (`Lower.relaxed_acquire` in
+  `src/lir/lower.spc`) upgrades `O_ALOAD` (`MO_RELAXED` -> `MO_ACQUIRE`) and `O_ACAS` failure
+  ordering (`0` -> `1`, keeping `so >= fo`) before target emission so all native backends emit
+  acquire-ordered loads without per-backend special cases (`super_rt.h` applies the same rule for
+  `--emit-c` via `SC_RELAXED_ACQUIRE`).
 - **Memory values without copies:** a slot's load keeps the slot's bytes, a last-use argument
   passes its own bytes, and a parameter or result can stay in the caller's memory.
 

@@ -82,6 +82,17 @@ are made runnable in bounded batches per lock hold, as one chain on the injectio
 and the promoting worker wakes one idle worker for each promoted task past the first. A deadline that would wrap the clock
 saturates (`runtime::deadline_after`, used by `time::deadline_in`).
 
+## Scoped Deadlines (`task::within`) and Destructor Wait Cap
+
+- `task::within(duration, || { ... })` (`std::parallel::task`) sets a monotonic task-scoped
+  deadline inherited by spawned children (nested scopes keep the earlier deadline). Cancellable
+  waits (`Condvar`, `Channel`, `Oneshot`, `Watch`, `Broadcast`, `time::sleep`, `Semaphore`,
+  `WaitGroup`) cap their effective deadline to the active scope deadline automatically.
+- `SC_DROP_WAIT_MS` imposes a hard millisecond wait limit on masked waits inside `Free::free`
+  destructors so a stuck cleanup wait cannot hang shutdown. `super-c lint` (`src/driver/lint_conc.spc`)
+  warns on unbounded blocking waits inside `Free::free` and on loop arms that match terminal
+  close/cancel outcomes without exiting or mutating the loop condition.
+
 ## Shutdown
 
 ```superc

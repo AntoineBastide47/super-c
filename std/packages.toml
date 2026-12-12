@@ -152,6 +152,16 @@ blocking = "Never blocks."
 errors = "No errors: a feature the operating system does not report reads as absent."
 platform_ffi = ["detect"]
 
+[package.fs]
+tier = 3
+targets = { macos = "full", ios = "full", linux = "full", android = "full", windows = "full", wasm = "full" }
+capabilities = ["directory-relative file calls (`openat`, `mkdirat`, `unlinkat`, `fstatat`) or canonicalized Win32 paths (through std::platform::dircap)"]
+accelerations = []
+allocator = "Path components convert to native strings per call; `read_to_bytes` and `read_to_string` allocate from `Global`."
+thread_safety = "`DirCap` holds an OS directory handle (or canonical root string) and is safe to share for concurrent relative opens."
+blocking = "Blocking: filesystem operations block the calling OS thread."
+errors = "Fallible operations return `Result<T, IoError>`; path traversal (`..`), absolute paths, NUL bytes, and symlinks return `InvalidInput`."
+
 [package.net]
 tier = 3
 targets = { macos = "full", ios = "full", linux = "full", android = "full", windows = "full", wasm = "unavailable" }
@@ -162,6 +172,17 @@ allocator = "A host name is copied into a C string per call; reads and writes us
 thread_safety = "Sockets are `Send`, not `Sync`: one task uses a socket at a time."
 blocking = "Task-aware: a coroutine parks on the reactor while its socket is not ready, and a plain thread blocks; name resolution (`getaddrinfo`) blocks the calling thread."
 errors = "Fallible operations return `Result<T, IoError>` with the native error number; no panic."
+
+[package.numa]
+tier = 3
+targets = { macos = "reduced", ios = "reduced", linux = "full", android = "reduced", windows = "reduced", wasm = "reduced" }
+limits = "Non-Linux targets report a single NUMA node (node 0) and allocate through `Global`."
+capabilities = ["Linux `mbind`, `get_mempolicy`, `sched_setaffinity` syscalls and `/sys/devices/system/node` (through std::platform::numa)"]
+accelerations = ["parallel page-aligned first-touch copy and fill through `std::parallel::data`"]
+allocator = "`alloc_on_node` and `NumaBuffer` allocate page-mapped memory on Linux for page-sized allocations and from `Global` otherwise."
+thread_safety = "Topology queries and parallel copy/fill are thread-safe; `pin_thread_to_node` affects only the calling OS thread."
+blocking = "`copy_parallel` and `fill_parallel` wait for worker chunks to finish; topology and placement calls do not block."
+errors = "`alloc_on_node` returns null on failure; `NumaBuffer::new_zeroed` panics on allocation failure; `copy_parallel` panics on length mismatch."
 
 [package.parallel]
 tier = 3

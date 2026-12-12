@@ -6,12 +6,46 @@
 // LintFix rows are the structured suggestion store: machine-applicable repairs for `lint --fix`, each
 // attached to the warning it repairs (kind 4 carries generated text via `fix_texts`).
 import lexer::token as tok;
+import utils::diag_codes as dc;
+import std::platform::fs as pfs;
 
 /// Per-category cap on recorded diagnostics; emit/warn silently drop rows past it.
 pub(package) const ERRORS_MAX: usize = 256;
 
 /// `fmt -s` confirms its removals with a check of the edited program: `log` prints nothing meanwhile.
 pub(package) static mut SILENT: bool = false;
+
+/// Structured JSONL diagnostic mode (`--diagnostics-json[=PATH]`).
+pub(package) static mut JSON_MODE: bool = false;
+static mut JSON_PATH_BUF: [u8; 4096] = [0; 4096];
+static mut JSON_PATH_LEN: usize = 0;
+
+/// Enable JSONL diagnostic output. Empty `path` writes to stderr; non-empty truncates and appends to `path`.
+pub(package) fn enable_json(path: str) {
+    unsafe JSON_MODE = true;
+    if path.len() != 0 {
+        let mut n = path.len();
+        if n > 4096 {
+            n = 4096;
+        }
+        for i in 0..n {
+            unsafe JSON_PATH_BUF[i] = path[i];
+        }
+        unsafe JSON_PATH_LEN = n;
+        let opts = pfs::OpenOptions {
+            read: false,
+            write: true,
+            append: false,
+            truncate: true,
+            create: true,
+            create_new: false,
+            mode: 0o644,
+        };
+        let _ = pfs::open(path, opts);
+    } else {
+        unsafe JSON_PATH_LEN = 0;
+    }
+}
 
 /// Empty note-chain link (note indexes are dense u32s into Errors.note_pool).
 pub(package) const NOTE_NONE: u32 = 0xFFFFFFFF;
@@ -348,14 +382,27 @@ extend Errors {
         }
         self.errors = uniq;
         let line_starts = line_starts_of(source);
+        let json_on = unsafe JSON_MODE;
         let mut re = Vector::<String>::new();
         for k in 0..self.errors.len() {
-            re.push(render(self.errors.at(k), source, &line_starts, file, &self.note_pool, "error"));
+            re.push(
+                if json_on {
+                    render_json(self.errors.at(k), source, &line_starts, file, &self.note_pool, "error")
+                } else {
+                    render(self.errors.at(k), source, &line_starts, file, &self.note_pool, "error")
+                },
+            );
         }
         self.rendered_errors = re;
         let mut rw = Vector::<String>::new();
         for k in 0..self.warns.len() {
-            rw.push(render(self.warns.at(k), source, &line_starts, file, &self.note_pool, "warning"));
+            rw.push(
+                if json_on {
+                    render_json(self.warns.at(k), source, &line_starts, file, &self.note_pool, "warning")
+                } else {
+                    render(self.warns.at(k), source, &line_starts, file, &self.note_pool, "warning")
+                },
+            );
         }
         self.rendered_warns = rw;
     }
@@ -365,6 +412,35 @@ extend Errors {
     @cold
     pub(package) fn log(self: &Self) {
         if unsafe SILENT {
+            return;
+        }
+        if unsafe JSON_MODE && unsafe JSON_PATH_LEN != 0 {
+            let mut buf = String::new();
+            if self.rendered_warns.len() == self.warns.len() && self.rendered_errors.len() == self.errors.len() {
+                for i in 0..self.rendered_warns.len() {
+                    buf.push_string(&self.rendered_warns[i]);
+                    buf.push_byte(10);
+                }
+                for i in 0..self.rendered_errors.len() {
+                    buf.push_string(&self.rendered_errors[i]);
+                    buf.push_byte(10);
+                }
+            }
+            if buf.len() != 0 {
+                let p = unsafe str::from_raw(&unsafe JSON_PATH_BUF[0], JSON_PATH_LEN);
+                let opts = pfs::OpenOptions {
+                    read: false,
+                    write: true,
+                    append: true,
+                    truncate: false,
+                    create: true,
+                    create_new: false,
+                    mode: 0o644,
+                };
+                if let Ok(mut f) = pfs::open(p, opts) {
+                    let _ = f.write_all(unsafe Slice::<u8> { ptr: buf.as_str().ptr(), len: buf.len() });
+                }
+            }
             return;
         }
         if self.rendered_warns.len() == self.warns.len() && self.rendered_errors.len() == self.errors.len() {
@@ -541,6 +617,97 @@ fn render(d: &Diagnostic, source: str, line_starts: &Vector<u32>, file: str, poo
         out.push_string(&pool[n as usize].text);
         n = pool[n as usize].next;
     }
+    return out;
+}
+
+@cold
+fn push_json_str(out: &mut String, s: str) {
+    out.push_byte(b'"');
+    for i in 0..s.len() {
+        let b = s[i];
+        if b == b'"' {
+            out.push_str("\\\"");
+        } else if b == b'\\' {
+            out.push_str("\\\\");
+        } else if b == b'\n' {
+            out.push_str("\\n");
+        } else if b == b'\r' {
+            out.push_str("\\r");
+        } else if b == b'\t' {
+            out.push_str("\\t");
+        } else if b < 0x20 {
+            out.push_str("\\u00");
+            const HEX: str<'static> = "0123456789abcdef";
+            out.push_byte(HEX[(b >> 4) as usize]);
+            out.push_byte(HEX[(b & 0xF) as usize]);
+        } else {
+            out.push_byte(b);
+        }
+    }
+    out.push_byte(b'"');
+}
+
+@cold
+fn render_json(d: &Diagnostic, source: str, line_starts: &Vector<u32>, file: str, pool: &Vector<Note>, kind: str) String {
+    let src_len = source.len() as u32;
+    let start_off = if d.start > src_len {
+        src_len
+    } else {
+        d.start
+    };
+    let end_off = if start_off + d.len > src_len {
+        src_len
+    } else {
+        start_off + d.len
+    };
+    let sl = line_index(line_starts, start_off);
+    let el = line_index(line_starts, end_off);
+    let sline = sl + 1;
+    let scol = (start_off - line_starts[sl]) as usize + 1;
+    let eline = el + 1;
+    let ecol = (end_off - line_starts[el]) as usize + 1;
+    let mut out = String::new();
+    out.push_str("{\"schema_version\":1,\"severity\":");
+    push_json_str(&mut out, kind);
+    out.push_str(",\"code\":");
+    out.push_u64(d.code);
+    out.push_str(",\"code_name\":");
+    push_json_str(&mut out, dc::name(d.code));
+    out.push_str(",\"file\":");
+    push_json_str(&mut out, file);
+    out.push_str(",\"line\":");
+    out.push_u64(sline as u64);
+    out.push_str(",\"col\":");
+    out.push_u64(scol as u64);
+    out.push_str(",\"end_line\":");
+    out.push_u64(eline as u64);
+    out.push_str(",\"end_col\":");
+    out.push_u64(ecol as u64);
+    out.push_str(",\"message\":");
+    push_json_str(&mut out, &d.msg);
+    out.push_str(",\"notes\":[");
+    let mut n = d.note_head;
+    let mut first = true;
+    while n != NOTE_NONE {
+        if !first {
+            out.push_byte(b',');
+        }
+        first = false;
+        out.push_str("{\"kind\":");
+        push_json_str(
+            &mut out,
+            if pool[n as usize].help {
+                "help"
+            } else {
+                "note"
+            },
+        );
+        out.push_str(",\"text\":");
+        push_json_str(&mut out, &pool[n as usize].text);
+        out.push_byte(b'}');
+        n = pool[n as usize].next;
+    }
+    out.push_str("]}");
     return out;
 }
 
