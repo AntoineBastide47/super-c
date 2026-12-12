@@ -76,22 +76,51 @@ static mut TLS_BIG_CACHE: [BigCacheEntry; 128] = [BigCacheEntry { epoch: 0, id: 
 
 @inline
 const fn big_hash(x: &BigInt) u64 {
-    let mut h = 0xCBF29CE484222325u64;
-    for i in 0..NUM_LIMBS {
-        h = hmix(h, x.limb(i));
-    }
+    static_assert(sizeof(BigInt) == NUM_LIMBS * sizeof(u64), "BigInt layout");
+    let p32 = (x as *const BigInt) as *const u32;
+    let v0 = unsafe simd::load_unaligned::<u32, 4>(p32);
+    let v1 = unsafe simd::load_unaligned::<u32, 4>(p32 + 4);
+    let v2 = unsafe simd::load_unaligned::<u32, 4>(p32 + 8);
+    let v3 = unsafe simd::load_unaligned::<u32, 4>(p32 + 12);
+    let k0 = Simd::<u32, 4>::splat(0x9E3779B1u32);
+    let k1 = Simd::<u32, 4>::splat(0x85EBCA77u32);
+    let a = v0.wrapping_mul(k0) ^ v1.wrapping_mul(k1);
+    let b = v2.wrapping_mul(k1) ^ v3.wrapping_mul(k0);
+    let m = (a ^ simd::rotate_lanes_left::<1>(a)).wrapping_mul(k0).wrapping_add(b);
+    let m64 = m.bitcast::<u64, 2>();
+    let tail = unsafe *((x as *const BigInt) as *const u64 + 8);
+    let mut h = m64[0] ^ m64[1].wrapping_mul(0x9E3779B97F4A7C15u64) ^ tail;
     h = (h ^ h >> 30).wrapping_mul(0xBF58476D1CE4E5B9u64);
     return h ^ h >> 27;
 }
 
 @always_inline
-fn big_get(idx: usize) BigInt {
+const fn big_eq_ref(a: &BigInt, b: &BigInt) bool {
+    static_assert(sizeof(BigInt) == NUM_LIMBS * sizeof(u64), "BigInt layout");
+    let pa = (a as *const BigInt) as *const u64;
+    let pb = (b as *const BigInt) as *const u64;
+    let d0 = unsafe simd::load_unaligned::<u64, 2>(pa) ^ unsafe simd::load_unaligned::<u64, 2>(pb);
+    let d1 = unsafe simd::load_unaligned::<u64, 2>(pa + 2) ^ unsafe simd::load_unaligned::<u64, 2>(pb + 2);
+    let d2 = unsafe simd::load_unaligned::<u64, 2>(pa + 4) ^ unsafe simd::load_unaligned::<u64, 2>(pb + 4);
+    let d3 = unsafe simd::load_unaligned::<u64, 2>(pa + 6) ^ unsafe simd::load_unaligned::<u64, 2>(pb + 6);
+    let d = d0 | d1 | (d2 | d3);
+    let tail = unsafe pa[8] ^ unsafe pb[8];
+    return (simd::reduce_or(d) | tail) == 0;
+}
+
+@always_inline
+fn big_ptr(idx: usize) *const BigInt {
     let s = idx >> 24;
     let local = idx & 0xFFFFFFusize;
     let cp = ptr::from_addr_mut::<BigInt>(
         unsafe G_BIG_CHUNKS[s * BIG_MAX_CHUNKS_PER_SHARD + (local >> BIG_CHUNK_SHIFT)],
     );
-    return unsafe cp[local & BIG_CHUNK_MASK];
+    return unsafe (cp + (local & BIG_CHUNK_MASK));
+}
+
+@always_inline
+fn big_get(idx: usize) BigInt {
+    return unsafe *big_ptr(idx);
 }
 
 fn big_rehash_shard(s: usize, nc: usize) {
@@ -142,7 +171,7 @@ fn big_intern(x: BigInt) u32 {
     let ep = unsafe atomic::load_u64(&G_BIG_EPOCH, 0);
     let cslot = (h >> 6) as usize & BIG_CACHE_MASK;
     let ce = unsafe TLS_BIG_CACHE[cslot];
-    if ce.epoch == ep && big_get(ce.id as usize) == x {
+    if ce.epoch == ep && big_eq_ref(unsafe &*big_ptr(ce.id as usize), &x) {
         return ce.id;
     }
     let s = h as usize & BIG_SHARD_MASK;
@@ -174,7 +203,7 @@ fn big_intern(x: BigInt) u32 {
         }
         let li = (e - 1) as usize;
         let cp = ptr::from_addr_mut::<BigInt>(unsafe G_BIG_CHUNKS[cbase + (li >> BIG_CHUNK_SHIFT)]);
-        if unsafe cp[li & BIG_CHUNK_MASK] == x {
+        if big_eq_ref(unsafe &*(cp + (li & BIG_CHUNK_MASK)), &x) {
             local = e - 1;
             found = true;
             break;
@@ -215,9 +244,7 @@ fn big_clear_all() {
             unsafe G_BIG_SHARDS[s].cap = 0;
         } else if ta != 0 {
             let tp = ptr::from_addr_mut::<u32>(ta);
-            for i in 0..cap {
-                unsafe tp[i] = 0;
-            }
+            simd_fill_u32(tp, cap, 0);
         }
         unsafe sc_runtime::sc_rt_spin_unlock(&mut G_BIG_SHARDS[s].lock);
     }
@@ -1443,11 +1470,11 @@ extend Terms {
             old_cap * 2
         };
         if new_cap <= self.ix_ctrl.capacity() && new_cap <= self.ix_vals.capacity() {
-            self.ix_ctrl.assign_fill(new_cap, CTRL_EMPTY);
+            vec_simd_fill_u8(&mut self.ix_ctrl, new_cap, CTRL_EMPTY);
             self.ix_vals.resize_default(new_cap);
         } else {
             let mut nc = Vector::<u8>::new();
-            nc.assign_fill(new_cap, CTRL_EMPTY);
+            vec_simd_fill_u8(&mut nc, new_cap, CTRL_EMPTY);
             let mut nv = Vector::<u32>::new();
             nv.resize_default(new_cap);
             self.ix_ctrl = nc;
@@ -3025,6 +3052,262 @@ extend Terms {
     }
 }
 
+// Portable 128-bit SIMD bulk memory fill and copy helpers used across the prover modules.
+@inline
+pub(package) const fn simd_fill_u8(p: *mut u8, n: usize, val: u8) {
+    let v = Simd::<u8, 16>::splat(val);
+    let mut i: usize = 0;
+    while n - i >= 64 {
+        unsafe simd::store_unaligned::<u8, 16>(p + i, v);
+        unsafe simd::store_unaligned::<u8, 16>(p + i + 16, v);
+        unsafe simd::store_unaligned::<u8, 16>(p + i + 32, v);
+        unsafe simd::store_unaligned::<u8, 16>(p + i + 48, v);
+        i += 64;
+    }
+    while n - i >= 16 {
+        unsafe simd::store_unaligned::<u8, 16>(p + i, v);
+        i += 16;
+    }
+    while i < n {
+        unsafe p[i] = val;
+        i += 1;
+    }
+}
+
+@inline
+pub(package) const fn simd_fill_u32(p: *mut u32, n: usize, val: u32) {
+    let v = Simd::<u32, 4>::splat(val);
+    let mut i: usize = 0;
+    while n - i >= 16 {
+        unsafe simd::store_unaligned::<u32, 4>(p + i, v);
+        unsafe simd::store_unaligned::<u32, 4>(p + i + 4, v);
+        unsafe simd::store_unaligned::<u32, 4>(p + i + 8, v);
+        unsafe simd::store_unaligned::<u32, 4>(p + i + 12, v);
+        i += 16;
+    }
+    while n - i >= 4 {
+        unsafe simd::store_unaligned::<u32, 4>(p + i, v);
+        i += 4;
+    }
+    while i < n {
+        unsafe p[i] = val;
+        i += 1;
+    }
+}
+
+@inline
+pub(package) const fn simd_fill_u64(p: *mut u64, n: usize, val: u64) {
+    let v = Simd::<u64, 2>::splat(val);
+    let mut i: usize = 0;
+    while n - i >= 8 {
+        unsafe simd::store_unaligned::<u64, 2>(p + i, v);
+        unsafe simd::store_unaligned::<u64, 2>(p + i + 2, v);
+        unsafe simd::store_unaligned::<u64, 2>(p + i + 4, v);
+        unsafe simd::store_unaligned::<u64, 2>(p + i + 6, v);
+        i += 8;
+    }
+    while n - i >= 2 {
+        unsafe simd::store_unaligned::<u64, 2>(p + i, v);
+        i += 2;
+    }
+    if i < n {
+        unsafe p[i] = val;
+    }
+}
+
+@inline
+pub(package) const fn simd_copy_u32(dst: *mut u32, src: *const u32, n: usize) {
+    let mut i: usize = 0;
+    while i + 8 <= n {
+        let v0 = unsafe simd::load_unaligned::<u32, 4>(src + i);
+        let v1 = unsafe simd::load_unaligned::<u32, 4>(src + i + 4);
+        unsafe simd::store_unaligned::<u32, 4>(dst + i, v0);
+        unsafe simd::store_unaligned::<u32, 4>(dst + i + 4, v1);
+        i += 8;
+    }
+    while i + 4 <= n {
+        let v = unsafe simd::load_unaligned::<u32, 4>(src + i);
+        unsafe simd::store_unaligned::<u32, 4>(dst + i, v);
+        i += 4;
+    }
+    while i < n {
+        unsafe dst[i] = unsafe src[i];
+        i += 1;
+    }
+}
+
+@inline
+pub(package) const fn simd_copy_u64(dst: *mut u64, src: *const u64, n: usize) {
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        let v0 = unsafe simd::load_unaligned::<u64, 2>(src + i);
+        let v1 = unsafe simd::load_unaligned::<u64, 2>(src + i + 2);
+        unsafe simd::store_unaligned::<u64, 2>(dst + i, v0);
+        unsafe simd::store_unaligned::<u64, 2>(dst + i + 2, v1);
+        i += 4;
+    }
+    while i + 2 <= n {
+        let v = unsafe simd::load_unaligned::<u64, 2>(src + i);
+        unsafe simd::store_unaligned::<u64, 2>(dst + i, v);
+        i += 2;
+    }
+    if i < n {
+        unsafe dst[i] = unsafe src[i];
+    }
+}
+
+// Ensure `v` has length `n` without copying dead elements on growth or zeroing already-live slots.
+@inline
+pub(package) fn vec_prep_u32(v: &mut Vector<u32>, n: usize) {
+    if v.len() < n {
+        if v.capacity() < n {
+            v.clear_copy();
+        }
+        v.resize_default(n);
+    } else {
+        v.truncate_copy(n);
+    }
+}
+
+@inline
+pub(package) fn vec_simd_fill_u8(v: &mut Vector<u8>, n: usize, val: u8) {
+    let old = v.len();
+    if old < n {
+        if val == 0 {
+            if v.capacity() < n {
+                v.clear_copy();
+                v.resize_default(n);
+                return;
+            }
+            v.resize_default(n);
+            if old != 0 {
+                simd_fill_u8(v.as_mut_ptr(), old, 0);
+            }
+            return;
+        }
+        v.assign_fill(n, val);
+        return;
+    }
+    v.truncate_copy(n);
+    simd_fill_u8(v.as_mut_ptr(), n, val);
+}
+
+@inline
+pub(package) fn vec_simd_fill_u32(v: &mut Vector<u32>, n: usize, val: u32) {
+    let old = v.len();
+    if old < n {
+        if val == 0 {
+            if v.capacity() < n {
+                v.clear_copy();
+                v.resize_default(n);
+                return;
+            }
+            v.resize_default(n);
+            if old != 0 {
+                simd_fill_u32(v.as_mut_ptr(), old, 0);
+            }
+            return;
+        }
+        if v.capacity() < n {
+            v.clear_copy();
+        }
+        v.resize_default(n);
+        simd_fill_u32(v.as_mut_ptr(), n, val);
+        return;
+    }
+    v.truncate_copy(n);
+    simd_fill_u32(v.as_mut_ptr(), n, val);
+}
+
+@inline
+pub(package) fn vec_simd_fill_u64(v: &mut Vector<u64>, n: usize, val: u64) {
+    let old = v.len();
+    if old < n {
+        if val == 0 {
+            if v.capacity() < n {
+                v.clear_copy();
+                v.resize_default(n);
+                return;
+            }
+            v.resize_default(n);
+            if old != 0 {
+                simd_fill_u64(v.as_mut_ptr(), old, 0);
+            }
+            return;
+        }
+        if v.capacity() < n {
+            v.clear_copy();
+        }
+        v.resize_default(n);
+        simd_fill_u64(v.as_mut_ptr(), n, val);
+        return;
+    }
+    v.truncate_copy(n);
+    simd_fill_u64(v.as_mut_ptr(), n, val);
+}
+
+@inline
+pub(package) fn vec_simd_fill_bool(v: &mut Vector<bool>, n: usize, val: bool) {
+    static_assert(sizeof(bool) == 1, "bool size");
+    let old = v.len();
+    if old < n {
+        if !val {
+            if v.capacity() < n {
+                v.clear_copy();
+                v.resize_default(n);
+                return;
+            }
+            v.resize_default(n);
+            if old != 0 {
+                simd_fill_u8(v.as_mut_ptr() as *mut u8, old, 0);
+            }
+            return;
+        }
+        v.assign_fill(n, val);
+        return;
+    }
+    v.truncate_copy(n);
+    simd_fill_u8(v.as_mut_ptr() as *mut u8, n, val as u8);
+}
+
+@inline
+pub(package) fn vec_simd_fill_num_zero(v: &mut Vector<Num>, n: usize) {
+    static_assert(sizeof(Num) == 8, "Num size");
+    let old = v.len();
+    if old < n {
+        if v.capacity() < n {
+            v.clear_copy();
+            v.resize_default(n);
+            return;
+        }
+        v.resize_default(n);
+        if old != 0 {
+            simd_fill_u64(v.as_mut_ptr() as *mut u64, old, 0u64);
+        }
+        return;
+    }
+    v.truncate_copy(n);
+    simd_fill_u64(v.as_mut_ptr() as *mut u64, n, 0u64);
+}
+
+@inline
+pub(package) fn vec_simd_iota_u32(v: &mut Vector<u32>, n: usize) {
+    vec_prep_u32(v, n);
+    let p = v.as_mut_ptr();
+    let mut iv = Simd::<u32, 4>::from_array([0u32, 1u32, 2u32, 3u32]);
+    let step4 = Simd::<u32, 4>::splat(4u32);
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        unsafe simd::store_unaligned::<u32, 4>(p + i, iv);
+        iv = iv.wrapping_add(step4);
+        i += 4;
+    }
+    while i < n {
+        unsafe p[i] = i as u32;
+        i += 1;
+    }
+}
+
 struct HashU32Slot {
     key: u32,
     val: u32,
@@ -4038,14 +4321,33 @@ const fn sort_u64_small(p: *mut u64, n: usize) {
     }
 }
 
-// 8-bit LSD radix sort using a stack scratch buffer of `CAP` elements (`n <= CAP`), skipping every
-// byte position where `diff` has no varying bits.
+// 4-lane `u32x4` SIMD Hillis-Steele exclusive prefix sum over a 256-entry radix histogram.
+@inline
+const fn simd_prefix_sum_256_u32(p: *mut u32) {
+    let z4 = Simd::<u32, 4>::splat(0u32);
+    let mut carry = z4;
+    let mut k: usize = 0;
+    while k < 256 {
+        let v = unsafe simd::load_unaligned::<u32, 4>(p + k);
+        let s1 = simd::shuffle(z4, v, [0, 4, 5, 6]);
+        let t1 = v.wrapping_add(s1);
+        let s2 = simd::shuffle(z4, t1, [0, 1, 4, 5]);
+        let t2 = t1.wrapping_add(s2);
+        let excl = t2.wrapping_sub(v).wrapping_add(carry);
+        unsafe simd::store_unaligned::<u32, 4>(p + k, excl);
+        carry = carry.wrapping_add(simd::swizzle(t2, [3, 3, 3, 3]));
+        k += 4;
+    }
+}
+
+// 8-bit LSD radix sort using caller-owned persistent `buf` (zero stack `memset` for `buf`),
+// L1-resident `cnt[256]`, SIMD `u32x4` zeroing + prefix sums, and SIMD `u64x2` copy-back.
 @noinline
-const fn radix_sort_u64_buf<const CAP: usize>(p: *mut u64, n: usize, diff: u64) {
-    let mut buf: [u64; CAP] = [0; CAP];
+const fn radix_sort_u64_into(p: *mut u64, n: usize, diff: u64, buf: *mut u64) {
     let mut cnt: [u32; 256] = [0; 256];
+    let c: *mut u32 = &mut cnt[0];
     let mut src: *mut u64 = p;
-    let mut dst: *mut u64 = &mut buf[0];
+    let mut dst: *mut u64 = buf;
     let mut first_pass = true;
     for b in 0..8usize {
         let sh = (b * 8) as u64;
@@ -4053,26 +4355,45 @@ const fn radix_sort_u64_buf<const CAP: usize>(p: *mut u64, n: usize, diff: u64) 
             continue;
         }
         if !first_pass {
-            for k in 0..256usize {
-                cnt[k] = 0;
-            }
+            simd_fill_u32(c, 256, 0);
         }
         first_pass = false;
-        for i in 0..n {
-            let d = (unsafe src[i] >> sh & 0xFF) as usize;
-            cnt[d] += 1;
+        let mut i: usize = 0;
+        while i + 4 <= n {
+            let v0 = unsafe src[i];
+            let v1 = unsafe src[i + 1];
+            let v2 = unsafe src[i + 2];
+            let v3 = unsafe src[i + 3];
+            unsafe c[(v0 >> sh & 0xFF) as usize] += 1;
+            unsafe c[(v1 >> sh & 0xFF) as usize] += 1;
+            unsafe c[(v2 >> sh & 0xFF) as usize] += 1;
+            unsafe c[(v3 >> sh & 0xFF) as usize] += 1;
+            i += 4;
         }
-        let mut sum: u32 = 0;
-        for k in 0..256usize {
-            let c = cnt[k];
-            cnt[k] = sum;
-            sum += c;
+        while i < n {
+            unsafe c[(unsafe src[i] >> sh & 0xFF) as usize] += 1;
+            i += 1;
         }
-        for i in 0..n {
+        simd_prefix_sum_256_u32(c);
+        i = 0;
+        while i + 2 <= n {
+            let v0 = unsafe src[i];
+            let v1 = unsafe src[i + 1];
+            let d0 = (v0 >> sh & 0xFF) as usize;
+            let pos0 = (unsafe c[d0]) as usize;
+            unsafe c[d0] = (pos0 + 1) as u32;
+            unsafe dst[pos0] = v0;
+            let d1 = (v1 >> sh & 0xFF) as usize;
+            let pos1 = (unsafe c[d1]) as usize;
+            unsafe c[d1] = (pos1 + 1) as u32;
+            unsafe dst[pos1] = v1;
+            i += 2;
+        }
+        if i < n {
             let v = unsafe src[i];
             let d = (v >> sh & 0xFF) as usize;
-            let pos = cnt[d] as usize;
-            cnt[d] = (pos + 1) as u32;
+            let pos = (unsafe c[d]) as usize;
+            unsafe c[d] = (pos + 1) as u32;
             unsafe dst[pos] = v;
         }
         let tmp = src;
@@ -4080,10 +4401,72 @@ const fn radix_sort_u64_buf<const CAP: usize>(p: *mut u64, n: usize, diff: u64) 
         dst = tmp;
     }
     if src != p {
-        for i in 0..n {
-            unsafe p[i] = unsafe src[i];
-        }
+        simd_copy_u64(p, src, n);
     }
+}
+
+// 8-bit LSD radix sort using a stack scratch buffer of `CAP` elements (`n <= CAP`), skipping every
+// byte position where `diff` has no varying bits.
+@noinline
+const fn radix_sort_u64_buf<const CAP: usize>(p: *mut u64, n: usize, diff: u64) {
+    let mut buf: [u64; CAP] = [0; CAP];
+    radix_sort_u64_into(p, n, diff, &mut buf[0]);
+}
+
+// Fast 4-wide unrolled scan returning `(diff, out_of_order)` over `p[0..n]` (`n >= 2`).
+@inline
+const fn scan_diff_ooo_u64(p: *const u64, n: usize) (u64, bool) {
+    let first = unsafe p[0];
+    let mut prev = first;
+    let mut diff: u64 = 0;
+    let mut ooo: u64 = 0;
+    let mut i: usize = 1;
+    while i + 4 <= n {
+        let c0 = unsafe p[i];
+        let c1 = unsafe p[i + 1];
+        let c2 = unsafe p[i + 2];
+        let c3 = unsafe p[i + 3];
+        diff |= c0 ^ first | c1 ^ first | c2 ^ first | c3 ^ first;
+        ooo |= (prev > c0) as u64 | (c0 > c1) as u64 | (c1 > c2) as u64 | (c2 > c3) as u64;
+        prev = c3;
+        i += 4;
+    }
+    while i < n {
+        let cur = unsafe p[i];
+        diff |= cur ^ first;
+        ooo |= (prev > cur) as u64;
+        prev = cur;
+        i += 1;
+    }
+    return diff, ooo != 0;
+}
+
+// Fast radix sort: zero-heap stack buffer for `n <= 1024`, caller-owned reusable scratch for larger `n`.
+pub(package) fn sort_u64_scratch(p: *mut u64, n: usize, buf: &mut Vector<u64>) {
+    if n <= 48 {
+        sort_u64_small(p, n);
+        return;
+    }
+    let (diff, ooo) = scan_diff_ooo_u64(p, n);
+    if diff == 0 || !ooo {
+        return;
+    }
+    if n <= 256 {
+        radix_sort_u64_buf::<256>(p, n, diff);
+        return;
+    }
+    if n <= 1024 {
+        radix_sort_u64_buf::<1024>(p, n, diff);
+        return;
+    }
+    if unlikely(buf.len() < n) {
+        if buf.capacity() < n {
+            buf.clear_copy();
+            buf.reserve_exact(n);
+        }
+        buf.resize_default(n);
+    }
+    radix_sort_u64_into(p, n, diff, buf.as_mut_ptr());
 }
 
 // Heapsort fallback for worst-case depth on huge (`n > 4096`) arrays.
@@ -4161,17 +4544,8 @@ const fn sort_u64_upto_4096(p: *mut u64, n: usize) {
         sort_u64_small(p, n);
         return;
     }
-    let first = unsafe p[0];
-    let mut prev = first;
-    let mut diff: u64 = 0;
-    let mut out_of_order: u64 = 0;
-    for i in 1..n {
-        let cur = unsafe p[i];
-        diff |= cur ^ first;
-        out_of_order |= (prev > cur) as u64;
-        prev = cur;
-    }
-    if diff == 0 || out_of_order == 0 {
+    let (diff, ooo) = scan_diff_ooo_u64(p, n);
+    if diff == 0 || !ooo {
         return;
     }
     if n <= 256 {
@@ -4211,6 +4585,7 @@ const fn block_partition_u64(p: *mut u64, lo: usize, hi: usize) usize {
     let mut num_l: usize = 0;
     let mut start_r: usize = 0;
     let mut num_r: usize = 0;
+    let pivot2 = Simd::<u64, 2>::splat(pivot);
     let mut l = lo;
     let mut r = hi;
     for _blk in 0..len {
@@ -4219,16 +4594,28 @@ const fn block_partition_u64(p: *mut u64, lo: usize, hi: usize) usize {
         }
         if num_l == 0 {
             start_l = 0;
-            for k in 0..64usize {
+            let mut k: usize = 0;
+            while k < 64 {
+                let v = unsafe simd::load_unaligned::<u64, 2>(p + l + k);
+                let m = v.greater_equal(pivot2).to_bits() as usize;
                 off_l[num_l] = k as u8;
-                num_l += (unsafe p[l + k] >= pivot) as usize;
+                num_l += m & 1;
+                off_l[num_l] = (k + 1) as u8;
+                num_l += m >> 1 & 1;
+                k += 2;
             }
         }
         if num_r == 0 {
             start_r = 0;
-            for k in 0..64usize {
+            let mut k: usize = 0;
+            while k < 64 {
+                let v = unsafe simd::load_unaligned::<u64, 2>(p + r - 2 - k);
+                let m = v.less_equal(pivot2).to_bits() as usize;
                 off_r[num_r] = k as u8;
-                num_r += (unsafe p[r - 1 - k] <= pivot) as usize;
+                num_r += m >> 1 & 1;
+                off_r[num_r] = (k + 1) as u8;
+                num_r += m & 1;
+                k += 2;
             }
         }
         let num = num_l.min(num_r);

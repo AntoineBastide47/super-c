@@ -179,6 +179,10 @@ pub(package) struct Sat {
     p_touched: *mut u32,
     touched_len: usize,
     touched_cap: usize,
+    // Bitset of trail positions marked `SEEN_1` at the current conflict level (`analyze` backward scan).
+    trail_seen: Vector<u64>,
+    p_trail_seen: *mut u64,
+    trail_seen_cap: usize,
     mstack: Vector<u32>,
     p_mstack: *mut u32,
     mstack_cap: usize,
@@ -186,6 +190,7 @@ pub(package) struct Sat {
     p_lv_mark: *mut u16,
     lv_stamp: u16,
     reduce_cands: Vector<u64>,
+    sort_buf: Vector<u64>,
     free_clauses: Vector<u32>,
     probe_deg: Vector<u32>,
     probe_skip: Vector<u16>,
@@ -249,6 +254,7 @@ extend Sat {
         vec_decommit_keep(&mut self.learnt_crefs, keep, va_aux);
         vec_decommit_keep(&mut self.orig_bins, keep, va_aux);
         vec_decommit_keep(&mut self.reduce_cands, keep, va_aux);
+        vec_decommit_keep(&mut self.sort_buf, keep, va_aux);
         vec_decommit_keep(&mut self.free_clauses, keep, va_aux);
         vec_decommit_keep(&mut self.lims, keep, va_aux);
         self.p_lims = null;
@@ -270,6 +276,9 @@ extend Sat {
         self.p_touched = null;
         self.touched_len = 0;
         self.touched_cap = 0;
+        vec_decommit_keep(&mut self.trail_seen, keep, va_aux);
+        self.p_trail_seen = null;
+        self.trail_seen_cap = 0;
         vec_decommit_keep(&mut self.mstack, keep, va_aux);
         self.p_mstack = null;
         self.mstack_cap = 0;
@@ -469,6 +478,16 @@ extend Sat {
             self.heap.resize_default(need);
             self.heap_cap = need;
             self.p_heap = self.heap.as_mut_ptr();
+        }
+        let need_ts = (nv + 63 >> 6) + 2;
+        if self.trail_seen_cap < need_ts {
+            if self.trail_seen.capacity() < need_ts {
+                self.trail_seen.clear_copy();
+                self.trail_seen.reserve_exact(need_ts);
+            }
+            self.trail_seen.resize_default(need_ts);
+            self.trail_seen_cap = self.trail_seen.len();
+            self.p_trail_seen = self.trail_seen.as_mut_ptr();
         }
     }
 
@@ -774,7 +793,7 @@ extend Sat {
             let dp = self.p_dec;
             let vi = v as usize;
             let sign: u32 = pick(unsafe dp[vi].phase_epoch == self.phase_epoch, unsafe dp[vi].phase, 1u32);
-            self.assign(v << 1 | sign, NONE);
+            self.assign_no_reason(v << 1 | sign);
         }
         return SAT_ABORT;
     }
@@ -788,23 +807,49 @@ extend Sat {
         self.orig_bins.clear_copy();
         let nl = 2 * nv as usize;
         self.nl = nl;
-        self.whead.assign_fill(nl, NONE);
+        vec_simd_fill_u32(&mut self.whead, nl, NONE);
         self.p_whead = self.whead.as_mut_ptr();
-        self.val.assign_fill(nl, V_UNSET);
+        vec_simd_fill_u8(&mut self.val, nl, V_UNSET);
         let n = nv as usize;
         if self.vdata.len() < n {
             self.vdata.resize_default(n);
             self.trail.resize_default(n);
         }
+        static_assert(sizeof(DecVar) == 16, "DecVar layout");
         let hpp = self.heap.as_ptr();
         let dp = self.dec.as_mut_ptr();
-        for j in 0..self.heap_len {
-            unsafe dp[(unsafe hpp[j]) as usize].hpos = NONE;
+        let dn = self.dec.len();
+        let all4 = Mask::<4>::splat(true);
+        let one4 = Simd::<u32, 4>::splat(1);
+        let two4 = Simd::<u32, 4>::splat(2);
+        let none4 = Simd::<u32, 4>::splat(NONE);
+        let dec_u32 = unsafe SliceMut::<u32> { ptr: dp as *mut u32, len: dn * 4 };
+        let hlen = self.heap_len;
+        let mut hj: usize = 0;
+        while hj + 4 <= hlen {
+            let vs = unsafe simd::load_unaligned::<u32, 4>(hpp + hj);
+            let hpos_idx = vs.wrapping_shl(two4).wrapping_add(two4);
+            simd::scatter::<u32, u32, 4>(dec_u32, hpos_idx, all4, none4);
+            hj += 4;
+        }
+        while hj < hlen {
+            unsafe dp[(unsafe hpp[hj]) as usize].hpos = NONE;
+            hj += 1;
         }
         self.heap_len = 0;
         let bmp = self.bumped.as_ptr();
-        for j in 0..self.bumped_len {
-            unsafe dp[(unsafe bmp[j]) as usize].act = 0;
+        let dec_u64 = unsafe SliceMut::<u64> { ptr: dp as *mut u64, len: dn * 2 };
+        let zero64_4 = Simd::<u64, 4>::splat(0);
+        let blen = self.bumped_len;
+        let mut bj: usize = 0;
+        while bj + 4 <= blen {
+            let vs = unsafe simd::load_unaligned::<u32, 4>(bmp + bj);
+            simd::scatter::<u64, u32, 4>(dec_u64, vs.wrapping_shl(one4), all4, zero64_4);
+            bj += 4;
+        }
+        while bj < blen {
+            unsafe dp[(unsafe bmp[bj]) as usize].act = 0;
+            bj += 1;
         }
         self.bumped_len = 0;
         if self.dec.len() < n {
@@ -862,7 +907,7 @@ extend Sat {
             self.empty_step();
             return false;
         }
-        self.assign(l, NONE);
+        self.assign_no_reason(l);
         unsafe self.p_vdata[(l >> 1) as usize].aux = id;
         return true;
     }
@@ -1072,6 +1117,22 @@ extend Sat {
     }
 
     @always_inline
+    const fn assign_no_reason(self: &mut Self, l: u32) {
+        let v = (l >> 1) as usize;
+        let vp = self.p_val;
+        unsafe vp[l as usize] = V_TRUE;
+        unsafe vp[(l ^ 1) as usize] = V_FALSE;
+        let lv = self.lims_len as u32;
+        let tn = self.trail_len;
+        let vd = self.p_vdata;
+        unsafe vd[v].level = lv;
+        unsafe vd[v].reason = NONE;
+        unsafe vd[v].tpos_seen = tn as u32;
+        unsafe self.p_trail[tn] = l;
+        self.trail_len = tn + 1;
+    }
+
+    @always_inline
     fn assign_bin(self: &mut Self, l: u32, other: u32, cl_idx: u32) {
         let v = (l >> 1) as usize;
         let vp = self.p_val;
@@ -1185,24 +1246,40 @@ extend Sat {
         unsafe vd[vi].reason = NONE;
     }
 
-    // Scan `pp[start..end]` (with `end - start >= 8`) for a non-false literal using 8-lane SIMD gather.
-    // Outlined so short-clause propagation pays zero SIMD prologue or vector register spills.
+    // Scan `pp[start..end]` for a non-false literal (unrolled 4-wide in GPR to avoid cross-domain
+    // SIMD-to-GPR extracts and strip-mined loop overhead on short clauses).
+    // 8-wide SIMD scan over long clause tail (`end - start >= 8`) using portable `gather_unchecked`.
+    // Kept `@noinline` so `propagate`'s hot binary/ternary/short-clause watch loop has zero extra spills.
     @noinline
-    const fn scan_long_clause(val: []u8, pp: *const u32, start: usize, end: usize) usize {
-        let vfalse = Simd::<u8, 8>::splat(V_FALSE);
-        let all_on = Mask::<8>::splat(true);
+    const fn scan_clause_rest_simd(self: &Self, vp: *const u8, pp: *const u32, start: usize, end: usize) usize {
+        let val_s = unsafe Slice::<u8> { ptr: vp, len: self.nl };
         let mut j = start;
+        let all8 = Mask::<8>::splat(true);
+        let vf8 = Simd::<u8, 8>::splat(V_FALSE);
         while j + 8 <= end {
             let lits = unsafe simd::load_unaligned::<u32, 8>(pp + j);
-            let lvals = unsafe simd::gather_unchecked(val, lits, all_on, vfalse);
-            let eq = lvals.equal(vfalse);
-            if !eq.all() {
-                let nfb = eq.to_bits() ^ 0xFFu64;
-                return j + nfb.trailing_zeros();
+            let vals = unsafe simd::gather_unchecked::<u8, u32, 8>(val_s, lits, all8, vf8);
+            let m = vals.not_equal(vf8).to_bits();
+            if m != 0 {
+                return j + m.trailing_zeros();
             }
             j += 8;
         }
-        let vp = val.as_ptr();
+        while j < end {
+            if unsafe vp[(unsafe pp[j]) as usize] != V_FALSE {
+                return j;
+            }
+            j += 1;
+        }
+        return 0;
+    }
+
+    @always_inline
+    const fn scan_clause_rest(self: &Self, vp: *const u8, pp: *const u32, start: usize, end: usize) usize {
+        if unlikely(end - start >= 8) {
+            return self.scan_clause_rest_simd(vp, pp, start, end);
+        }
+        let mut j = start;
         while j < end {
             if unsafe vp[(unsafe pp[j]) as usize] != V_FALSE {
                 return j;
@@ -1279,17 +1356,7 @@ extend Sat {
                 let n = (unsafe pp[ref_id as usize + HDR_LEN]) as usize;
                 if n > 3 {
                     let end = s + n;
-                    let mut found: usize = 0;
-                    if unlikely(n >= 11) {
-                        found = Sat::scan_long_clause(&self.val, pp, s + 3, end);
-                    } else {
-                        for j in s + 3..end {
-                            if unsafe vp[(unsafe pp[j]) as usize] != V_FALSE {
-                                found = j;
-                                break;
-                            }
-                        }
-                    }
+                    let found = self.scan_clause_rest(vp, pp, s + 3, end);
                     if found != 0 {
                         let m = unsafe pp[found];
                         unsafe pp[found] = f;
@@ -1346,12 +1413,105 @@ extend Sat {
         self.empty_step();
     }
 
+    // 4-wide SIMD unseen-literal bitmask kept `@noinline` so `analyze` does not spill SIMD regs across loops.
+    @noinline
+    const fn clause_unseen_mask4(vd: *const VarData, nv: usize, pp: *const u32, j: usize) u64 {
+        let vd_u32 = unsafe Slice::<u32> { ptr: vd as *const u32, len: nv * 4 };
+        let lits = unsafe simd::load_unaligned::<u32, 4>(pp + j);
+        let ts_idx = lits.wrapping_shr(Simd::<u32, 4>::splat(1)).wrapping_shl(Simd::<u32, 4>::splat(2)) | Simd::<u32, 4>::splat(
+            2,
+        );
+        let ts4 = unsafe simd::gather_unchecked::<u32, u32, 4>(
+            vd_u32,
+            ts_idx,
+            Mask::<4>::splat(true),
+            Simd::<u32, 4>::splat(0),
+        );
+        return (ts4 & Simd::<u32, 4>::splat(SEEN_1)).equal(Simd::<u32, 4>::splat(0)).to_bits();
+    }
+
+    // 4-wide SIMD cleanup of `touched` seen flags and `trail_seen` bitset words.
+    @noinline
+    const fn clear_touched_simd(vd: *mut VarData, nv: usize, tchm: *const u32, tsp: *mut u64, n: usize) {
+        let vd_u32 = unsafe Slice::<u32> { ptr: vd as *const u32, len: nv * 4 };
+        let all4 = Mask::<4>::splat(true);
+        let zero4 = Simd::<u32, 4>::splat(0);
+        let two4 = Simd::<u32, 4>::splat(2);
+        let tpos_mask4 = Simd::<u32, 4>::splat(TPOS_MASK);
+        let six4 = Simd::<u32, 4>::splat(6);
+        let mut tj: usize = 0;
+        while tj + 4 <= n {
+            let vs = unsafe simd::load_unaligned::<u32, 4>(tchm + tj);
+            let ts_idx = vs.wrapping_shl(two4) | two4;
+            let ts4 = unsafe simd::gather_unchecked::<u32, u32, 4>(vd_u32, ts_idx, all4, zero4);
+            let tpos4 = ts4 & tpos_mask4;
+            let widx = tpos4.wrapping_shr(six4);
+            unsafe vd[vs[0] as usize].tpos_seen = tpos4[0];
+            unsafe vd[vs[1] as usize].tpos_seen = tpos4[1];
+            unsafe vd[vs[2] as usize].tpos_seen = tpos4[2];
+            unsafe vd[vs[3] as usize].tpos_seen = tpos4[3];
+            unsafe tsp[widx[0] as usize] = 0;
+            unsafe tsp[widx[1] as usize] = 0;
+            unsafe tsp[widx[2] as usize] = 0;
+            unsafe tsp[widx[3] as usize] = 0;
+            tj += 4;
+        }
+        while tj < n {
+            let vi = (unsafe tchm[tj]) as usize;
+            let tpos = unsafe vd[vi].tpos_seen & TPOS_MASK;
+            unsafe vd[vi].tpos_seen = tpos;
+            unsafe tsp[tpos as usize >> 6] = 0;
+            tj += 1;
+        }
+    }
+
+    // 4-wide SIMD scan over `lp[1..ll]` to find and swap the highest-level literal into `lp[1]`.
+    @noinline
+    const fn find_backjump_simd(vd: *const VarData, nv: usize, lp: *mut u32, ll: usize) u32 {
+        let vd_u32 = unsafe Slice::<u32> { ptr: vd as *const u32, len: nv * 4 };
+        let all4 = Mask::<4>::splat(true);
+        let zero4 = Simd::<u32, 4>::splat(0);
+        let one4 = Simd::<u32, 4>::splat(1);
+        let two4 = Simd::<u32, 4>::splat(2);
+        let mut back: u32 = 0;
+        let mut bj: usize = 1;
+        while bj + 4 <= ll {
+            let lits = unsafe simd::load_unaligned::<u32, 4>(lp as *const u32 + bj);
+            let lv_idx = lits.wrapping_shr(one4).wrapping_shl(two4);
+            let lvs = unsafe simd::gather_unchecked::<u32, u32, 4>(vd_u32, lv_idx, all4, zero4);
+            if simd::reduce_max(lvs) > back {
+                for lane in 0usize..4 {
+                    let lv = lvs[lane];
+                    if lv > back {
+                        back = lv;
+                        let x = unsafe lp[1];
+                        unsafe lp[1] = unsafe lp[bj + lane];
+                        unsafe lp[bj + lane] = x;
+                    }
+                }
+            }
+            bj += 4;
+        }
+        while bj < ll {
+            let lv = unsafe vd[(unsafe lp[bj] >> 1) as usize].level;
+            if lv > back {
+                back = lv;
+                let x = unsafe lp[1];
+                unsafe lp[1] = unsafe lp[bj];
+                unsafe lp[bj] = x;
+            }
+            bj += 1;
+        }
+        return back;
+    }
+
     // First-UIP learning from conflict `c0`: the learned clause, its proof step, the backjump and the
     // assignment it asserts. Returns the learned clause's LBD.
     fn analyze(self: &mut Self, c0: u32) u16 {
         let nv = self.nl >> 1;
+        let need_ts = (nv + 63 >> 6) + 2;
         if unlikely(
-            self.touched_cap == 0 || self.learnt_cap == 0 || self.hints_cap == 0 || self.units_cap == 0 || self.mstack_cap == 0 || self.bumped_cap <= nv || self.heap_cap <= nv,
+            self.touched_cap == 0 || self.learnt_cap == 0 || self.hints_cap == 0 || self.units_cap == 0 || self.mstack_cap == 0 || self.bumped_cap <= nv || self.heap_cap <= nv || self.trail_seen_cap < need_ts,
         ) {
             self.ensure_analyze_bufs(nv);
         }
@@ -1359,6 +1519,7 @@ extend Sat {
         let mut hp = self.p_hints;
         let mut uout = self.p_units;
         let mut tchm = self.p_touched;
+        let tsp = self.p_trail_seen;
         unsafe lp[0] = NONE;
         let mut learnt_len: usize = 1;
         let mut hints_len: usize = 0;
@@ -1372,6 +1533,7 @@ extend Sat {
         let pp = self.p_pool;
         let vd = self.p_vdata;
         let tp = self.p_trail;
+        static_assert(sizeof(VarData) == 16, "VarData layout");
         let c0_cid = if c0 == BIN_CONFLICT {
             let bin_lits: [u32; 2] = [self.conflict_l0, self.conflict_l1];
             for j in 0..2 {
@@ -1387,7 +1549,6 @@ extend Sat {
                 }
                 unsafe tchm[touched_len] = v as u32;
                 touched_len += 1;
-                self.bump(v as u32);
                 let lv = unsafe vd[v].level;
                 if unlikely(lv == 0) {
                     if unlikely(units_len == self.units_cap) {
@@ -1397,21 +1558,69 @@ extend Sat {
                     units_len += 1;
                 } else {
                     let is_top = lv == top;
-                    count += is_top as u32;
-                    if unlikely(learnt_len == self.learnt_cap) {
-                        lp = self.grow_learnt(learnt_len + 1);
+                    if is_top {
+                        let tpos = (ts & TPOS_MASK) as usize;
+                        unsafe tsp[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
+                        count += 1;
+                    } else {
+                        if unlikely(learnt_len == self.learnt_cap) {
+                            lp = self.grow_learnt(learnt_len + 1);
+                        }
+                        unsafe lp[learnt_len] = q;
+                        learnt_len += 1;
+                        abs_lv |= 1u64 << (lv & 63) as u64;
                     }
-                    unsafe lp[learnt_len] = q;
-                    learnt_len += (!is_top) as usize;
-                    abs_lv |= pick(is_top, 0u64, 1u64 << (lv & 63) as u64);
                 }
             }
             self.conflict_cid
         } else {
             let s = c0 as usize + HDR_WORDS;
             let end = s + (unsafe pp[c0 as usize + HDR_LEN]) as usize;
-            for j in s..end {
+            let mut j = s;
+            if end - s >= 8 {
+                while j + 4 <= end {
+                    let mut unseen = Sat::clause_unseen_mask4(vd, nv, pp, j);
+                    while unseen != 0 {
+                        let lane = unseen.trailing_zeros();
+                        unseen &= unseen - 1;
+                        let q = unsafe pp[j + lane];
+                        let v = (q >> 1) as usize;
+                        let ts = unsafe vd[v].tpos_seen;
+                        unsafe vd[v].tpos_seen = ts | SEEN_1;
+                        if unlikely(touched_len == self.touched_cap) {
+                            tchm = self.grow_touched(touched_len + 1);
+                        }
+                        unsafe tchm[touched_len] = v as u32;
+                        touched_len += 1;
+                        let lv = unsafe vd[v].level;
+                        if unlikely(lv == 0) {
+                            if unlikely(units_len == self.units_cap) {
+                                uout = self.grow_units(units_len + 1);
+                            }
+                            unsafe uout[units_len] = unsafe vd[v].aux;
+                            units_len += 1;
+                        } else {
+                            let is_top = lv == top;
+                            if is_top {
+                                let tpos = (ts & TPOS_MASK) as usize;
+                                unsafe tsp[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
+                                count += 1;
+                            } else {
+                                if unlikely(learnt_len == self.learnt_cap) {
+                                    lp = self.grow_learnt(learnt_len + 1);
+                                }
+                                unsafe lp[learnt_len] = q;
+                                learnt_len += 1;
+                                abs_lv |= 1u64 << (lv & 63) as u64;
+                            }
+                        }
+                    }
+                    j += 4;
+                }
+            }
+            while j < end {
                 let q = unsafe pp[j];
+                j += 1;
                 let v = (q >> 1) as usize;
                 let ts = unsafe vd[v].tpos_seen;
                 if (ts & SEEN_1) != 0 {
@@ -1423,7 +1632,6 @@ extend Sat {
                 }
                 unsafe tchm[touched_len] = v as u32;
                 touched_len += 1;
-                self.bump(v as u32);
                 let lv = unsafe vd[v].level;
                 if unlikely(lv == 0) {
                     if unlikely(units_len == self.units_cap) {
@@ -1433,26 +1641,48 @@ extend Sat {
                     units_len += 1;
                 } else {
                     let is_top = lv == top;
-                    count += is_top as u32;
-                    if unlikely(learnt_len == self.learnt_cap) {
-                        lp = self.grow_learnt(learnt_len + 1);
+                    if is_top {
+                        let tpos = (ts & TPOS_MASK) as usize;
+                        unsafe tsp[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
+                        count += 1;
+                    } else {
+                        if unlikely(learnt_len == self.learnt_cap) {
+                            lp = self.grow_learnt(learnt_len + 1);
+                        }
+                        unsafe lp[learnt_len] = q;
+                        learnt_len += 1;
+                        abs_lv |= 1u64 << (lv & 63) as u64;
                     }
-                    unsafe lp[learnt_len] = q;
-                    learnt_len += (!is_top) as usize;
-                    abs_lv |= pick(is_top, 0u64, 1u64 << (lv & 63) as u64);
                 }
             }
             unsafe pp[c0 as usize + HDR_CID]
         };
         for _r in 0..self.trail_len + 1 {
-            for _t in 0..idx {
-                idx -= 1;
-                let tl = unsafe tp[idx];
-                if (unsafe vd[(tl >> 1) as usize].tpos_seen & SEEN_1) != 0 {
-                    p = tl;
-                    break;
+            // Find the highest seen trail position `< idx` via 128-bit SIMD bitset scanning.
+            let mut wi = idx - 1 >> 6;
+            let rem = idx - 1 & 63;
+            let mut w = unsafe tsp[wi] & u64::MAX >> (63 - rem) as u64;
+            if w == 0 {
+                while wi >= 2 {
+                    wi -= 2;
+                    let vw = unsafe simd::load_unaligned::<u64, 2>(tsp + wi);
+                    if simd::reduce_or(vw) != 0 {
+                        if vw[1] != 0 {
+                            wi += 1;
+                            w = vw[1];
+                        } else {
+                            w = vw[0];
+                        }
+                        break;
+                    }
+                }
+                if w == 0 && wi > 0 {
+                    wi -= 1;
+                    w = unsafe tsp[wi];
                 }
             }
+            idx = (wi << 6) + (63 - w.leading_zeros());
+            p = unsafe tp[idx];
             count -= 1;
             if count == 0 {
                 break;
@@ -1476,7 +1706,6 @@ extend Sat {
                     }
                     unsafe tchm[touched_len] = v as u32;
                     touched_len += 1;
-                    self.bump(v as u32);
                     let lv = unsafe vd[v].level;
                     if unlikely(lv == 0) {
                         if unlikely(units_len == self.units_cap) {
@@ -1486,13 +1715,18 @@ extend Sat {
                         units_len += 1;
                     } else {
                         let is_top = lv == top;
-                        count += is_top as u32;
-                        if unlikely(learnt_len == self.learnt_cap) {
-                            lp = self.grow_learnt(learnt_len + 1);
+                        if is_top {
+                            let tpos = (ts & TPOS_MASK) as usize;
+                            unsafe tsp[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
+                            count += 1;
+                        } else {
+                            if unlikely(learnt_len == self.learnt_cap) {
+                                lp = self.grow_learnt(learnt_len + 1);
+                            }
+                            unsafe lp[learnt_len] = q;
+                            learnt_len += 1;
+                            abs_lv |= 1u64 << (lv & 63) as u64;
                         }
-                        unsafe lp[learnt_len] = q;
-                        learnt_len += (!is_top) as usize;
-                        abs_lv |= pick(is_top, 0u64, 1u64 << (lv & 63) as u64);
                     }
                 }
             } else {
@@ -1504,8 +1738,51 @@ extend Sat {
                 hints_len += 1;
                 let s = c as usize + HDR_WORDS;
                 let end = s + (unsafe pp[c as usize + HDR_LEN]) as usize;
-                for j in s..end {
+                let mut j = s;
+                if end - s >= 8 {
+                    while j + 4 <= end {
+                        let mut unseen = Sat::clause_unseen_mask4(vd, nv, pp, j);
+                        while unseen != 0 {
+                            let lane = unseen.trailing_zeros();
+                            unseen &= unseen - 1;
+                            let q = unsafe pp[j + lane];
+                            let v = (q >> 1) as usize;
+                            let ts = unsafe vd[v].tpos_seen;
+                            unsafe vd[v].tpos_seen = ts | SEEN_1;
+                            if unlikely(touched_len == self.touched_cap) {
+                                tchm = self.grow_touched(touched_len + 1);
+                            }
+                            unsafe tchm[touched_len] = v as u32;
+                            touched_len += 1;
+                            let lv = unsafe vd[v].level;
+                            if unlikely(lv == 0) {
+                                if unlikely(units_len == self.units_cap) {
+                                    uout = self.grow_units(units_len + 1);
+                                }
+                                unsafe uout[units_len] = unsafe vd[v].aux;
+                                units_len += 1;
+                            } else {
+                                let is_top = lv == top;
+                                if is_top {
+                                    let tpos = (ts & TPOS_MASK) as usize;
+                                    unsafe tsp[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
+                                    count += 1;
+                                } else {
+                                    if unlikely(learnt_len == self.learnt_cap) {
+                                        lp = self.grow_learnt(learnt_len + 1);
+                                    }
+                                    unsafe lp[learnt_len] = q;
+                                    learnt_len += 1;
+                                    abs_lv |= 1u64 << (lv & 63) as u64;
+                                }
+                            }
+                        }
+                        j += 4;
+                    }
+                }
+                while j < end {
                     let q = unsafe pp[j];
+                    j += 1;
                     let v = (q >> 1) as usize;
                     let ts = unsafe vd[v].tpos_seen;
                     if (ts & SEEN_1) != 0 {
@@ -1517,7 +1794,6 @@ extend Sat {
                     }
                     unsafe tchm[touched_len] = v as u32;
                     touched_len += 1;
-                    self.bump(v as u32);
                     let lv = unsafe vd[v].level;
                     if unlikely(lv == 0) {
                         if unlikely(units_len == self.units_cap) {
@@ -1527,13 +1803,18 @@ extend Sat {
                         units_len += 1;
                     } else {
                         let is_top = lv == top;
-                        count += is_top as u32;
-                        if unlikely(learnt_len == self.learnt_cap) {
-                            lp = self.grow_learnt(learnt_len + 1);
+                        if is_top {
+                            let tpos = (ts & TPOS_MASK) as usize;
+                            unsafe tsp[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
+                            count += 1;
+                        } else {
+                            if unlikely(learnt_len == self.learnt_cap) {
+                                lp = self.grow_learnt(learnt_len + 1);
+                            }
+                            unsafe lp[learnt_len] = q;
+                            learnt_len += 1;
+                            abs_lv |= 1u64 << (lv & 63) as u64;
                         }
-                        unsafe lp[learnt_len] = q;
-                        learnt_len += (!is_top) as usize;
-                        abs_lv |= pick(is_top, 0u64, 1u64 << (lv & 63) as u64);
                     }
                 }
             }
@@ -1543,6 +1824,7 @@ extend Sat {
         self.hints_len = hints_len;
         self.units_len = units_len;
         self.touched_len = touched_len;
+        self.bump_touched_simd(touched_len);
         let n_uip = hints_len;
         // Drop each literal whose reason's other literals are in the clause, at level 0, or dropped the
         // same way: their reasons join the hints.
@@ -1575,11 +1857,19 @@ extend Sat {
                     unsafe hp[p2] = key;
                 }
             } else {
-                sort_u64_ptr(unsafe (hp + n_uip), tail);
+                sort_u64_scratch(unsafe (hp + n_uip), tail, &mut self.sort_buf);
             }
         }
-        for j in 0..self.touched_len {
-            unsafe vd[(unsafe tchm[j]) as usize].tpos_seen &= TPOS_MASK;
+        let tn_touched = self.touched_len;
+        if tn_touched >= 8 {
+            Sat::clear_touched_simd(vd, nv, tchm, tsp, tn_touched);
+        } else {
+            for tj in 0..tn_touched {
+                let vi = (unsafe tchm[tj]) as usize;
+                let tpos = unsafe vd[vi].tpos_seen & TPOS_MASK;
+                unsafe vd[vi].tpos_seen = tpos;
+                unsafe tsp[tpos as usize >> 6] = 0;
+            }
         }
         self.inc += self.inc / 19 + 1;
         if unlikely(self.inc > ACT_MAX) {
@@ -1637,19 +1927,25 @@ extend Sat {
             unsafe pf[pw] = id;
             unsafe pf[pw + 1] = ll as u32;
             pw += 2;
-            for j in 0..ll {
-                unsafe pf[pw + j] = unsafe lp[j];
-            }
+            simd_copy_u32(unsafe (pf + pw), lp, ll);
             pw += ll;
             unsafe pf[pw] = (nu + total + 1) as u32;
             pw += 1;
-            for j in 0..nu {
-                unsafe pf[pw + j] = unsafe uout[j];
-            }
+            simd_copy_u32(unsafe (pf + pw), uout, nu);
             pw += nu;
             if tail == 0 {
-                for j in 0..n_uip {
-                    unsafe pf[pw + j] = (unsafe hp[n_uip - 1 - j]) as u32;
+                let mut hj: usize = 0;
+                while hj + 4 <= n_uip {
+                    let base = n_uip - hj - 4;
+                    let a = (unsafe simd::load_unaligned::<u64, 2>(hp + base)).bitcast::<u32, 4>();
+                    let b = (unsafe simd::load_unaligned::<u64, 2>(hp + base + 2)).bitcast::<u32, 4>();
+                    let lo = simd::deinterleave_even(a, b);
+                    unsafe simd::store_unaligned::<u32, 4>(pf + pw + hj, simd::reverse(lo));
+                    hj += 4;
+                }
+                while hj < n_uip {
+                    unsafe pf[pw + hj] = (unsafe hp[n_uip - 1 - hj]) as u32;
+                    hj += 1;
                 }
             } else {
                 let mut a = n_uip;
@@ -1682,19 +1978,23 @@ extend Sat {
         }
         // Backjump to the highest level among the other literals, which goes second (watched).
         let mut back: u32 = 0;
-        for j in 1..ll {
-            let lv = unsafe vd[(unsafe lp[j] >> 1) as usize].level;
-            if lv > back {
-                back = lv;
-                let x = unsafe lp[1];
-                unsafe lp[1] = unsafe lp[j];
-                unsafe lp[j] = x;
+        if ll >= 9 {
+            back = Sat::find_backjump_simd(vd, nv, lp, ll);
+        } else {
+            for bj in 1..ll {
+                let lv = unsafe vd[(unsafe lp[bj] >> 1) as usize].level;
+                if lv > back {
+                    back = lv;
+                    let x = unsafe lp[1];
+                    unsafe lp[1] = unsafe lp[bj];
+                    unsafe lp[bj] = x;
+                }
             }
         }
         self.backtrack(back);
         let l = unsafe lp[0];
         if ll == 1 {
-            self.assign(l, NONE);
+            self.assign_no_reason(l);
             unsafe vd[(l >> 1) as usize].aux = id;
             return clause_lbd;
         }
@@ -1711,9 +2011,7 @@ extend Sat {
         }
         let pp2 = self.p_pool;
         let lbase = start + HDR_WORDS;
-        for j in 0..ll {
-            unsafe pp2[lbase + j] = unsafe lp[j];
-        }
+        simd_copy_u32(unsafe (pp2 + lbase), lp, ll);
         self.pool_len = start + words;
         let r = self.add_long_clause(start as u32, ll as u32, id, clause_lbd);
         if clause_lbd > REDUCE_KEEP_LBD {
@@ -1739,15 +2037,35 @@ extend Sat {
                 self.lv_stamp = 1;
             }
             let vd = self.p_vdata;
+            let vd_u32 = unsafe Slice::<u32> { ptr: vd as *const u32, len: (self.nl >> 1) * 4 };
             let mp = self.p_lv_mark;
             let lp = self.p_learnt;
             let st = self.lv_stamp;
-            for j in 1..ll {
+            let all4 = Mask::<4>::splat(true);
+            let zero4 = Simd::<u32, 4>::splat(0);
+            let one4 = Simd::<u32, 4>::splat(1);
+            let two4 = Simd::<u32, 4>::splat(2);
+            let mut j: usize = 1;
+            while j + 4 <= ll {
+                let lits = unsafe simd::load_unaligned::<u32, 4>(lp + j);
+                let lv_idx = lits.wrapping_shr(one4).wrapping_shl(two4);
+                let lvs = unsafe simd::gather_unchecked::<u32, u32, 4>(vd_u32, lv_idx, all4, zero4);
+                for lane in 0..4 {
+                    let lv = lvs[lane] as usize;
+                    if unsafe mp[lv] != st {
+                        unsafe mp[lv] = st;
+                        count += 1;
+                    }
+                }
+                j += 4;
+            }
+            while j < ll {
                 let lv = (unsafe vd[(unsafe lp[j] >> 1) as usize].level) as usize;
                 if unsafe mp[lv] != st {
                     unsafe mp[lv] = st;
                     count += 1;
                 }
+                j += 1;
             }
         }
         return pick(count > 0xFFFF, 0xFFFFu16, count as u16);
@@ -1759,22 +2077,66 @@ extend Sat {
     fn reduce_db(self: &mut Self) {
         self.next_reduce = self.conflicts.saturating_add(self.reduce_inc);
         self.reduce_inc = self.reduce_inc.saturating_add(REDUCE_STEP);
+        static_assert(sizeof(VarData) == 16, "VarData layout");
         let tp = self.p_trail;
         let vd = self.p_vdata;
         let pp = self.p_pool;
         let orig_end = self.orig_pool_end;
-        for j in 0..self.trail_len {
-            let r = unsafe vd[(unsafe tp[j] >> 1) as usize].reason;
+        let tlen = self.trail_len;
+        let vd_u32 = unsafe Slice::<u32> { ptr: vd as *const u32, len: (self.nl >> 1) * 4 };
+        let all4 = Mask::<4>::splat(true);
+        let zero4 = Simd::<u32, 4>::splat(0);
+        let one4 = Simd::<u32, 4>::splat(1);
+        let two4 = Simd::<u32, 4>::splat(2);
+        let bin4 = Simd::<u32, 4>::splat(BIN_REASON_BIT);
+        let orig4 = Simd::<u32, 4>::splat(orig_end);
+        let mut tj: usize = 0;
+        while tj + 4 <= tlen {
+            let lits = unsafe simd::load_unaligned::<u32, 4>(tp + tj);
+            let r_idx = lits.wrapping_shr(one4).wrapping_shl(two4) | one4;
+            let rs = unsafe simd::gather_unchecked::<u32, u32, 4>(vd_u32, r_idx, all4, zero4);
+            let mut m = (rs.less_than(bin4) & rs.greater_equal(orig4)).to_bits();
+            while m != 0 {
+                let lane = m.trailing_zeros();
+                m &= m - 1;
+                let mp = rs[lane] as usize + HDR_META;
+                unsafe pp[mp] = unsafe pp[mp] & 0xFFFF | CF_LOCKED as u32 << 16;
+            }
+            tj += 4;
+        }
+        while tj < tlen {
+            let r = unsafe vd[(unsafe tp[tj] >> 1) as usize].reason;
             if r < BIN_REASON_BIT && r >= orig_end {
                 let mp = r as usize + HDR_META;
                 unsafe pp[mp] = unsafe pp[mp] & 0xFFFF | CF_LOCKED as u32 << 16;
             }
+            tj += 1;
         }
         self.reduce_cands.clear_copy();
         let lc_n = self.learnt_crefs.len();
         let lcp = self.learnt_crefs.as_ptr();
-        for j in 0..lc_n {
-            let cref = unsafe lcp[j];
+        let pool_s = unsafe Slice::<u32> { ptr: pp, len: self.pool_cap };
+        let hdr_meta4 = Simd::<u32, 4>::splat(HDR_META as u32);
+        let sh16_4 = Simd::<u32, 4>::splat(16);
+        let live4 = Simd::<u32, 4>::splat(CF_LIVE);
+        let mut cj: usize = 0;
+        while cj + 4 <= lc_n {
+            let crefs = unsafe simd::load_unaligned::<u32, 4>(lcp + cj);
+            let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(pool_s, crefs.wrapping_add(hdr_meta4), all4, zero4);
+            let mut lm = metas.wrapping_shr(sh16_4).equal(live4).to_bits();
+            while lm != 0 {
+                let lane = lm.trailing_zeros();
+                lm &= lm - 1;
+                let cref = crefs[lane];
+                let lb = (metas[lane] & 0xFFFF) as u64;
+                let cl = unsafe pp[cref as usize + HDR_LEN];
+                let cl16: u64 = pick(cl > 0xFFFF, 0xFFFFu64, cl);
+                self.reduce_cands.push(lb << 48 | cl16 << 32 | cref as u64);
+            }
+            cj += 4;
+        }
+        while cj < lc_n {
+            let cref = unsafe lcp[cj];
             let meta = unsafe pp[cref as usize + HDR_META];
             if meta >> 16 == CF_LIVE as u32 {
                 let lb = (meta & 0xFFFF) as u64;
@@ -1782,10 +2144,11 @@ extend Sat {
                 let cl16: u64 = pick(cl > 0xFFFF, 0xFFFFu64, cl);
                 self.reduce_cands.push(lb << 48 | cl16 << 32 | cref as u64);
             }
+            cj += 1;
         }
         let m = self.reduce_cands.len();
         if m >= 2 {
-            sort_u64(&mut self.reduce_cands);
+            sort_u64_scratch(self.reduce_cands.as_mut_ptr(), m, &mut self.sort_buf);
             let keep = m / 2;
             let rcp = self.reduce_cands.as_ptr();
             for j in keep..m {
@@ -1795,24 +2158,57 @@ extend Sat {
             }
             self.sweep_deleted_watches();
             let lc_mp = self.learnt_crefs.as_mut_ptr();
+            let lc_s = unsafe SliceMut::<u32> { ptr: lc_mp, len: lc_n };
+            let del4 = Simd::<u32, 4>::splat(CF_DELETED);
             let mut o: usize = 0;
-            for j in 0..lc_n {
+            let mut j: usize = 0;
+            while j + 4 <= lc_n {
+                let crefs = unsafe simd::load_unaligned::<u32, 4>(lc_mp + j);
+                let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(
+                    pool_s,
+                    crefs.wrapping_add(hdr_meta4),
+                    all4,
+                    zero4,
+                );
+                let keep_m = metas.wrapping_shr(sh16_4).not_equal(del4);
+                o += simd::compress_store::<u32, 4>(lc_s, o, keep_m, crefs);
+                j += 4;
+            }
+            while j < lc_n {
                 let cref = unsafe lc_mp[j];
                 if unsafe pp[cref as usize + HDR_META] >> 16 != CF_DELETED as u32 {
                     unsafe lc_mp[o] = cref;
                     o += 1;
                 }
+                j += 1;
             }
             self.learnt_crefs.truncate_copy(o);
         }
-        for j in 0..self.trail_len {
-            let r = unsafe vd[(unsafe tp[j] >> 1) as usize].reason;
+        let mut uj: usize = 0;
+        while uj + 4 <= tlen {
+            let lits = unsafe simd::load_unaligned::<u32, 4>(tp + uj);
+            let r_idx = lits.wrapping_shr(one4).wrapping_shl(two4) | one4;
+            let rs = unsafe simd::gather_unchecked::<u32, u32, 4>(vd_u32, r_idx, all4, zero4);
+            let mut m = (rs.less_than(bin4) & rs.greater_equal(orig4)).to_bits();
+            while m != 0 {
+                let lane = m.trailing_zeros();
+                m &= m - 1;
+                let mp = rs[lane] as usize + HDR_META;
+                if unsafe pp[mp] >> 16 == CF_LOCKED as u32 {
+                    unsafe pp[mp] = unsafe pp[mp] & 0xFFFF;
+                }
+            }
+            uj += 4;
+        }
+        while uj < tlen {
+            let r = unsafe vd[(unsafe tp[uj] >> 1) as usize].reason;
             if r < BIN_REASON_BIT && r >= orig_end {
                 let mp = r as usize + HDR_META;
                 if unsafe pp[mp] >> 16 == CF_LOCKED as u32 {
                     unsafe pp[mp] = unsafe pp[mp] & 0xFFFF;
                 }
             }
+            uj += 1;
         }
         if m >= 2 {
             self.compact_pool();
@@ -1844,9 +2240,7 @@ extend Sat {
             }
             self.reduce_cands.push(src as u64 << 32 | dst as u64);
             if dst != src {
-                for w in 0..words {
-                    unsafe pp[dst + w] = unsafe pp[src + w];
-                }
+                simd_copy_u32(unsafe (pp + dst), unsafe (pp + src), words);
             }
             dst += words;
             src += words;
@@ -1932,7 +2326,16 @@ extend Sat {
         let cref_p = self.p_cref_of;
         let nl = self.nl;
         let max_w = 2 * self.nclauses + 1;
-        for l in 0..nl {
+        let none4 = Simd::<u32, 4>::splat(NONE);
+        let mut l: usize = 0;
+        while l < nl {
+            if l + 4 <= nl {
+                let wv = unsafe simd::load_unaligned::<u32, 4>(wh + l);
+                if simd::reduce_or((wv ^ none4).bitcast::<u64, 2>()) == 0 {
+                    l += 4;
+                    continue;
+                }
+            }
             let mut prev_next: *mut u32 = unsafe (wh + l);
             let mut node = unsafe *prev_next;
             for _w in 0..max_w {
@@ -1952,6 +2355,7 @@ extend Sat {
                 prev_next = unsafe &mut (*(wl + node as usize)).next;
                 node = next;
             }
+            l += 1;
         }
     }
 
@@ -1980,7 +2384,7 @@ extend Sat {
             return PROBE_CONT;
         }
         let nl = self.nl;
-        self.probe_deg.assign_fill(nl, 0);
+        vec_simd_fill_u32(&mut self.probe_deg, nl, 0);
         let mut has_bin = false;
         let vpp = self.p_val;
         let pdp = self.probe_deg.as_mut_ptr();
@@ -2041,7 +2445,7 @@ extend Sat {
         if m == 0 {
             return PROBE_CONT;
         }
-        sort_u64(&mut self.reduce_cands);
+        sort_u64_scratch(self.reduce_cands.as_mut_ptr(), m, &mut self.sort_buf);
         if unlikely(self.probe_skip.len() < nl) {
             self.probe_skip.resize_default(nl);
             self.p_probe_skip = self.probe_skip.as_mut_ptr();
@@ -2071,7 +2475,7 @@ extend Sat {
             }
             unsafe self.p_lims[self.lims_len] = base as u32;
             self.lims_len += 1;
-            self.assign(l, NONE);
+            self.assign_no_reason(l);
             let c = self.propagate();
             if unlikely(self.steps > budget || self.proof_words > PROOF_MAX) {
                 self.unwind_trail(base, 0, false);
@@ -2266,8 +2670,69 @@ extend Sat {
         return false;
     }
 
+    @noinline
+    const fn unwind_simd(self: &mut Self, mut j: usize, keep: usize, save_phase: bool) usize {
+        let tp = self.p_trail;
+        let vp16 = self.p_val as *mut u16;
+        let dp = self.p_dec;
+        let pe = self.phase_epoch;
+        let dec_u32 = unsafe Slice::<u32> { ptr: dp as *const u32, len: (self.nl >> 1) * 4 };
+        let one4 = Simd::<u32, 4>::splat(1);
+        let two4 = Simd::<u32, 4>::splat(2);
+        let zero4 = Simd::<u32, 4>::splat(0);
+        let none4 = Simd::<u32, 4>::splat(NONE);
+        let all4 = Mask::<4>::splat(true);
+        while j >= keep + 4 {
+            j -= 4;
+            let lits = unsafe simd::load_unaligned::<u32, 4>(tp + j);
+            let vars = lits.wrapping_shr(one4);
+            let v0 = vars[0] as usize;
+            let v1 = vars[1] as usize;
+            let v2 = vars[2] as usize;
+            let v3 = vars[3] as usize;
+            unsafe vp16[v0] = 0;
+            unsafe vp16[v1] = 0;
+            unsafe vp16[v2] = 0;
+            unsafe vp16[v3] = 0;
+            if save_phase {
+                let ph = lits & one4;
+                unsafe dp[v0].phase = ph[0] as u8;
+                unsafe dp[v0].phase_epoch = pe;
+                unsafe dp[v1].phase = ph[1] as u8;
+                unsafe dp[v1].phase_epoch = pe;
+                unsafe dp[v2].phase = ph[2] as u8;
+                unsafe dp[v2].phase_epoch = pe;
+                unsafe dp[v3].phase = ph[3] as u8;
+                unsafe dp[v3].phase_epoch = pe;
+            }
+            let hpos4 = unsafe simd::gather_unchecked::<u32, u32, 4>(
+                dec_u32,
+                vars.wrapping_shl(two4) | two4,
+                all4,
+                zero4,
+            );
+            let missing = hpos4.equal(none4).to_bits();
+            if missing != 0 {
+                let mut k: usize = 4;
+                while k > 0 {
+                    k -= 1;
+                    if (missing & 1u64 << k as u64) != 0 {
+                        let v = unsafe tp[j + k] >> 1;
+                        if unsafe dp[v as usize].act != 0 {
+                            self.heap_push(v);
+                        } else {
+                            self.cursor = self.cursor.min(v);
+                        }
+                    }
+                }
+            }
+        }
+        return j;
+    }
+
     @always_inline
     const fn unwind_trail(self: &mut Self, keep: usize, lims_len: usize, save_phase: bool) {
+        static_assert(sizeof(DecVar) == 16, "DecVar layout");
         let tn = self.trail_len;
         if tn > keep {
             if save_phase {
@@ -2278,6 +2743,9 @@ extend Sat {
             let dp = self.p_dec;
             let pe = self.phase_epoch;
             let mut j = tn;
+            if j >= keep + 16 {
+                j = self.unwind_simd(j, keep, save_phase);
+            }
             while j > keep {
                 j -= 1;
                 let l = unsafe tp[j];
@@ -2311,36 +2779,125 @@ extend Sat {
         self.unwind_trail(keep, lv as usize, true);
     }
 
-    // ---- decisions: a max-heap of the variables by activity ---------------------------------------
+    // ---- decisions: a 4-ary max-heap of the variables by activity (SIMD 4-child selection) -------
 
     // Every activity and the increment halved 30 times: each stays below 2 * ACT_MAX. Built in place
-    // with Floyd O(n) heapify (zero allocation).
+    // with 4-ary Floyd O(n) heapify (zero allocation).
     @cold
     const fn rescale(self: &mut Self) {
+        static_assert(sizeof(DecVar) == 16, "DecVar layout");
         let mut o: usize = 0;
         let bmp = self.p_bumped;
         let dp = self.p_dec;
-        for j in 0..self.bumped_len {
+        let blen = self.bumped_len;
+        let nv = self.nl >> 1;
+        let dec_u64 = unsafe Slice::<u64> { ptr: dp as *const u64, len: nv * 2 };
+        let dec_u64_mut = unsafe SliceMut::<u64> { ptr: dp as *mut u64, len: nv * 2 };
+        let bmp_s = unsafe SliceMut::<u32> { ptr: bmp, len: blen };
+        let all4 = Mask::<4>::splat(true);
+        let one4 = Simd::<u32, 4>::splat(1);
+        let zero64_4 = Simd::<u64, 4>::splat(0);
+        let sh30_4 = Simd::<u64, 4>::splat(30);
+        let mut j: usize = 0;
+        while j + 4 <= blen {
+            let vs = unsafe simd::load_unaligned::<u32, 4>(bmp + j);
+            let act_idx = vs.wrapping_shl(one4);
+            let acts = unsafe simd::gather_unchecked::<u64, u32, 4>(dec_u64, act_idx, all4, zero64_4);
+            let nvs = acts.wrapping_shr(sh30_4);
+            simd::scatter::<u64, u32, 4>(dec_u64_mut, act_idx, all4, nvs);
+            let keep = nvs.not_equal(zero64_4);
+            o += simd::compress_store::<u32, 4>(bmp_s, o, keep, vs);
+            j += 4;
+        }
+        while j < blen {
             let v = unsafe bmp[j];
-            let nv = unsafe dp[v as usize].act >> 30;
-            unsafe dp[v as usize].act = nv;
-            if nv != 0 {
+            let nv_a = unsafe dp[v as usize].act >> 30;
+            unsafe dp[v as usize].act = nv_a;
+            if nv_a != 0 {
                 unsafe bmp[o] = v;
                 o += 1;
             }
+            j += 1;
         }
         self.bumped_len = o;
         self.inc = (self.inc >> 30) + 1;
         let n = self.heap_len;
-        let mut p = n / 2;
-        while p > 0 {
-            p -= 1;
-            self.heap_down(p as u32);
+        if n > 1 {
+            let mut p = (n - 2 >> 2) + 1;
+            while p > 0 {
+                p -= 1;
+                self.heap_down(p as u32);
+            }
         }
     }
 
     // Raise the activity of assigned variable `v` during conflict analysis.
     @always_inline
+    // Batch-bump all `n` distinct variables in `p_touched[0..n]` using 2-wide 128-bit SIMD
+    // `gather_unchecked` for VSIDS activity and heap-position checks. Preserves exact sequential
+    // `bump` semantics (including `rescale` point and `heap_up` order).
+    @noinline
+    const fn bump_touched_simd(self: &mut Self, n: usize) {
+        static_assert(sizeof(DecVar) == 16, "DecVar layout");
+        let tchm = self.p_touched;
+        let dp = self.p_dec;
+        let bmp = self.p_bumped;
+        let nv = self.nl >> 1;
+        let dec_u64 = unsafe Slice::<u64> { ptr: dp as *const u64, len: nv * 2 };
+        let dec_u32 = unsafe Slice::<u32> { ptr: dp as *const u32, len: nv * 4 };
+        let all2 = Mask::<2>::splat(true);
+        let one2 = Simd::<u32, 2>::splat(1);
+        let two2 = Simd::<u32, 2>::splat(2);
+        let zero64_2 = Simd::<u64, 2>::splat(0);
+        let none2 = Simd::<u32, 2>::splat(NONE);
+        let inc2 = Simd::<u64, 2>::splat(self.inc);
+        let mut bl = self.bumped_len;
+        let mut j: usize = 0;
+        while j + 2 <= n {
+            let vs = unsafe simd::load_unaligned::<u32, 2>(tchm + j);
+            let acts = unsafe simd::gather_unchecked::<u64, u32, 2>(dec_u64, vs.wrapping_shl(one2), all2, zero64_2);
+            let nas = acts.wrapping_add(inc2);
+            if unlikely(simd::reduce_max(nas) > ACT_MAX) {
+                self.bumped_len = bl;
+                while j < n {
+                    self.bump(unsafe tchm[j]);
+                    j += 1;
+                }
+                return;
+            }
+            let zm = acts.equal(zero64_2).to_bits();
+            let v0 = vs[0];
+            let v1 = vs[1];
+            if unlikely(zm != 0) {
+                unsafe bmp[bl] = v0;
+                bl += (zm & 1) as usize;
+                unsafe bmp[bl] = v1;
+                bl += (zm >> 1 & 1) as usize;
+            }
+            let hpos2 = unsafe simd::gather_unchecked::<u32, u32, 2>(dec_u32, vs.wrapping_shl(two2) | two2, all2, none2);
+            let hm = hpos2.not_equal(none2).to_bits();
+            if hm == 0 {
+                unsafe dp[v0 as usize].act = nas[0];
+                unsafe dp[v1 as usize].act = nas[1];
+            } else {
+                unsafe dp[v0 as usize].act = nas[0];
+                if (hm & 1) != 0 {
+                    self.heap_up(hpos2[0]);
+                }
+                unsafe dp[v1 as usize].act = nas[1];
+                if (hm & 2) != 0 {
+                    self.heap_up(unsafe dp[v1 as usize].hpos);
+                }
+            }
+            j += 2;
+        }
+        self.bumped_len = bl;
+        while j < n {
+            self.bump(unsafe tchm[j]);
+            j += 1;
+        }
+    }
+
     const fn bump(self: &mut Self, v: u32) {
         let vi = v as usize;
         let dp = self.p_dec;
@@ -2386,6 +2943,16 @@ extend Sat {
                 return v;
             }
         }
+        let mut c = self.cursor;
+        while c + 8 <= nv {
+            let v16 = unsafe simd::load_unaligned::<u8, 16>(vp + (c as usize << 1));
+            if simd::reduce_min(v16) != 0 {
+                c += 8;
+            } else {
+                break;
+            }
+        }
+        self.cursor = c;
         for _k in 0..nv + 1 {
             if self.cursor >= nv {
                 break;
@@ -2443,11 +3010,11 @@ extend Sat {
         let dp = self.p_dec;
         let v = unsafe hp[p as usize];
         let av = unsafe dp[v as usize].act;
-        for _k in 0..32 {
+        for _k in 0..16 {
             if p == 0 {
                 break;
             }
-            let up = p - 1 >> 1;
+            let up = p - 1 >> 2;
             let u = unsafe hp[up as usize];
             let au = unsafe dp[u as usize].act;
             if !(av > au || av == au && v < u) {
@@ -2468,20 +3035,55 @@ extend Sat {
         let dp = self.p_dec;
         let v = unsafe hp[p as usize];
         let av = unsafe dp[v as usize].act;
-        for _k in 0..32 {
-            let mut ch = (p << 1) + 1;
+        for _k in 0..16 {
+            let mut ch = (p << 2) + 1;
             if ch >= n {
                 break;
             }
-            let mut u = unsafe hp[ch as usize];
-            let mut au = unsafe dp[u as usize].act;
-            if ch + 1 < n {
-                let r = unsafe hp[(ch + 1) as usize];
-                let ar = unsafe dp[r as usize].act;
-                let take_r = ar > au || ar == au && r < u;
-                ch += take_r as u32;
-                u = pick(take_r, r, u);
-                au = pick(take_r, ar, au);
+            let mut u: u32 = 0;
+            let mut au: u64 = 0;
+            if ch + 3 < n {
+                let c0 = unsafe hp[ch as usize];
+                let c1 = unsafe hp[(ch + 1) as usize];
+                let c2 = unsafe hp[(ch + 2) as usize];
+                let c3 = unsafe hp[(ch + 3) as usize];
+                let a0 = unsafe dp[c0 as usize].act;
+                let a1 = unsafe dp[c1 as usize].act;
+                let a2 = unsafe dp[c2 as usize].act;
+                let a3 = unsafe dp[c3 as usize].act;
+                let t1 = a1 > a0 || a1 == a0 && c1 < c0;
+                let b01_c = pick(t1, c1, c0);
+                let b01_a = pick(t1, a1, a0);
+                let b01_i: u32 = pick(t1, 1, 0);
+                let t3 = a3 > a2 || a3 == a2 && c3 < c2;
+                let b23_c = pick(t3, c3, c2);
+                let b23_a = pick(t3, a3, a2);
+                let b23_i: u32 = pick(t3, 3, 2);
+                let t23 = b23_a > b01_a || b23_a == b01_a && b23_c < b01_c;
+                ch += pick(t23, b23_i, b01_i);
+                u = pick(t23, b23_c, b01_c);
+                au = pick(t23, b23_a, b01_a);
+            } else {
+                u = unsafe hp[ch as usize];
+                au = unsafe dp[u as usize].act;
+                let mut best_ch = ch;
+                if ch + 1 < n {
+                    let r = unsafe hp[(ch + 1) as usize];
+                    let ar = unsafe dp[r as usize].act;
+                    let take_r = ar > au || ar == au && r < u;
+                    best_ch = pick(take_r, ch + 1, best_ch);
+                    u = pick(take_r, r, u);
+                    au = pick(take_r, ar, au);
+                }
+                if ch + 2 < n {
+                    let r = unsafe hp[(ch + 2) as usize];
+                    let ar = unsafe dp[r as usize].act;
+                    let take_r = ar > au || ar == au && r < u;
+                    best_ch = pick(take_r, ch + 2, best_ch);
+                    u = pick(take_r, r, u);
+                    au = pick(take_r, ar, au);
+                }
+                ch = best_ch;
             }
             if !(au > av || au == av && u < v) {
                 break;
