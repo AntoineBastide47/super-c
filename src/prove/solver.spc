@@ -27,6 +27,7 @@ import prove::sat as *;
 import sc_runtime;
 import std::mem::ptr;
 import std::parallel::sync;
+import std::simd;
 
 const fn swap_vals<T>(a: &mut T, b: &mut T) {
     unsafe ptr::swap(a, b);
@@ -746,7 +747,7 @@ extend Lp {
         if self.col_stride == 0 {
             self.col_stride = 1;
         }
-        self.col_bits.assign_fill(self.nv * self.col_stride, 0);
+        vec_simd_fill_u64(&mut self.col_bits, self.nv * self.col_stride, 0);
         for j in 0..self.na {
             let t = self.atom[j];
             let (lo, hi) = tm.atom_bounds(t);
@@ -814,7 +815,7 @@ extend Lp {
     fn grow_col_stride(self: &mut Self, new_stride: usize) {
         let old_stride = self.col_stride;
         let mut nb = Vector::<u64>::new();
-        nb.assign_fill(self.nv * new_stride, 0);
+        vec_simd_fill_u64(&mut nb, self.nv * new_stride, 0);
         for j in 0..self.nv {
             for w in 0..old_stride {
                 nb.set(j * new_stride + w, self.col_bits[j * old_stride + w]);
@@ -880,6 +881,109 @@ extend Lp {
         return self.has_hi[j] && int_lt_q(self.hi[j], self.val[j], &mut self.ovf);
     }
 
+    // Slow fallback for checking a pair of non-inline/rational rows in `find_violated`.
+    @noinline
+    fn check_pair_slow(self: &mut Self, v0: u32, v1: u32, mut b: u32, mut low: bool) (u32, bool) {
+        if v0 < b {
+            if self.below(v0 as usize) {
+                b = v0;
+                low = true;
+            } else if self.above(v0 as usize) {
+                b = v0;
+                low = false;
+            }
+        }
+        if v1 < b {
+            if self.below(v1 as usize) {
+                b = v1;
+                low = true;
+            } else if self.above(v1 as usize) {
+                b = v1;
+                low = false;
+            }
+        }
+        return (b, low);
+    }
+
+    // Bland's rule scan: find the smallest basic variable out of its bounds via 2-wide SIMD `gather_unchecked`.
+    @noinline
+    fn find_violated(self: &mut Self) (u32, bool) {
+        static_assert(sizeof(Q) == 16, "Q layout");
+        static_assert(sizeof(Num) == 8, "Num layout");
+        let all2 = Mask::<2>::splat(true);
+        let one32_2 = Simd::<u32, 2>::splat(1);
+        let zero64_2 = Simd::<u64, 2>::splat(0);
+        let one64_2 = Simd::<u64, 2>::splat(1);
+        let two64_2 = Simd::<u64, 2>::splat(2);
+        let mut b = NONE;
+        let mut low = false;
+        let nr = self.nr;
+        let nv = self.nv;
+        let vop = self.var_of.as_ptr();
+        let val_u64 = unsafe Slice::<u64> { ptr: self.val.as_ptr() as *const u64, len: nv * 2 };
+        let lo_u64 = unsafe Slice::<u64> { ptr: self.lo.as_ptr() as *const u64, len: nv };
+        let hi_u64 = unsafe Slice::<u64> { ptr: self.hi.as_ptr() as *const u64, len: nv };
+        let hlo_p = self.has_lo.as_ptr();
+        let hhi_p = self.has_hi.as_ptr();
+        let mut ri: usize = 0;
+        while ri + 2 <= nr {
+            let vs = unsafe simd::load_unaligned::<u32, 2>(vop + ri);
+            let v0 = vs[0];
+            let v1 = vs[1];
+            if v0 < b || v1 < b {
+                let vn_idx = vs.wrapping_shl(one32_2);
+                let vn = unsafe simd::gather_unchecked::<u64, u32, 2>(val_u64, vn_idx, all2, zero64_2);
+                let vd = unsafe simd::gather_unchecked::<u64, u32, 2>(val_u64, vn_idx | one32_2, all2, two64_2);
+                let lo2 = unsafe simd::gather_unchecked::<u64, u32, 2>(lo_u64, vs, all2, zero64_2);
+                let hi2 = unsafe simd::gather_unchecked::<u64, u32, 2>(hi_u64, vs, all2, zero64_2);
+                if likely(simd::reduce_or(vd ^ two64_2 | (vn | lo2 | hi2) & one64_2) == 0) {
+                    let vni = vn.bitcast::<i64, 2>();
+                    let bel_m = vni.less_than(lo2.bitcast::<i64, 2>()).to_bits();
+                    let abv_m = hi2.bitcast::<i64, 2>().less_than(vni).to_bits();
+                    if (bel_m | abv_m) != 0 {
+                        if v0 < b {
+                            if (bel_m & 1) != 0 && unsafe hlo_p[v0 as usize] {
+                                b = v0;
+                                low = true;
+                            } else if (abv_m & 1) != 0 && unsafe hhi_p[v0 as usize] {
+                                b = v0;
+                                low = false;
+                            }
+                        }
+                        if v1 < b {
+                            if (bel_m & 2) != 0 && unsafe hlo_p[v1 as usize] {
+                                b = v1;
+                                low = true;
+                            } else if (abv_m & 2) != 0 && unsafe hhi_p[v1 as usize] {
+                                b = v1;
+                                low = false;
+                            }
+                        }
+                    }
+                } else {
+                    let (nb, nlow) = self.check_pair_slow(v0, v1, b, low);
+                    b = nb;
+                    low = nlow;
+                }
+            }
+            ri += 2;
+        }
+        while ri < nr {
+            let v = unsafe vop[ri];
+            if v < b {
+                if self.below(v as usize) {
+                    b = v;
+                    low = true;
+                } else if self.above(v as usize) {
+                    b = v;
+                    low = false;
+                }
+            }
+            ri += 1;
+        }
+        return (b, low);
+    }
+
     // Pivot until every basic variable is within its bounds (L_FEAS), a row shows that one cannot be
     // (L_CONFLICT, its rows in `expl`), or `budget` pivots or B bits run out (L_ABORT).
     fn check(self: &mut Self, budget: u32) u8 {
@@ -887,21 +991,7 @@ extend Lp {
             if unlikely(self.ovf.hit) {
                 return L_ABORT;
             }
-            // Bland's rule: the smallest variable out of its bounds, then the smallest one that can move.
-            let mut b = NONE;
-            let mut low = false;
-            for r in 0..self.nr {
-                let v = self.var_of[r];
-                if v < b {
-                    if self.below(v as usize) {
-                        b = v;
-                        low = true;
-                    } else if self.above(v as usize) {
-                        b = v;
-                        low = false;
-                    }
-                }
-            }
+            let (b, low) = self.find_violated();
             if b == NONE {
                 return pick(self.ovf.hit, L_ABORT, L_FEAS);
             }
@@ -983,22 +1073,55 @@ extend Lp {
         }
     }
 
-    // Set basic variable of row `r` to `v` through nonbasic `j`, then swap them.
-    fn pivot_to(self: &mut Self, r: usize, j: usize, v: Q) {
-        let b = self.var_of[r] as usize;
-        let a = self.at(r, j);
-        let theta = q_div(q_sub(v, self.val[b], &mut self.ovf), a, &mut self.ovf);
-        self.val.set(b, v);
-        self.val.set(j, q_add(self.val[j], theta, &mut self.ovf));
-        // b = a * x_j + sum c_k x_k, so x_j = b / a - sum (c_k / a) x_k.
-        let inv = q_inv(a, &mut self.ovf);
-        self.col_clear(r, j);
-        self.col_set(r, b);
-        let mut old = replace(self.rows.index_mut(r), Vector::<Cell>::new());
+    // 2-wide SIMD scaling of pivot row `old` by `-inv` into `self.scratch`, inserting `b: inv`.
+    @noinline
+    fn scale_pivot_row(self: &mut Self, r: usize, j: usize, b: usize, inv: Q, old: &Vector<Cell>) {
         self.scratch.clear_copy();
         let mut put_b = false;
-        for k in 0..old.len() {
+        let inv_inline_unit = inv.d.raw == 2 && (inv.n.raw & 1) == 0 && inv.n.raw != 1u64 << 63;
+        let neg_inv2 = Simd::<i64, 2>::splat(pick(inv_inline_unit, -inv.n.to_i64_inline(), 0i64));
+        let one64_2 = Simd::<u64, 2>::splat(1);
+        let two64_2 = Simd::<u64, 2>::splat(2);
+        let old_len = old.len();
+        let mut k: usize = 0;
+        while k < old_len {
+            if inv_inline_unit && k + 2 <= old_len {
+                let c0 = old[k];
+                let c1 = old[k + 1];
+                if c0.j as usize != j && c1.j as usize != j && !c0.q.n.is_zero() && !c1.q.n.is_zero() {
+                    let ns = Simd::<u64, 2>::from_array([c0.q.n.raw, c1.q.n.raw]);
+                    let ds = Simd::<u64, 2>::from_array([c0.q.d.raw, c1.q.d.raw]);
+                    if simd::reduce_or(ds ^ two64_2 | ns & one64_2) == 0 {
+                        let (prod, ovf_m) = ns.bitcast::<i64, 2>().checked_mul(neg_inv2);
+                        if ovf_m.to_bits() == 0 {
+                            if !put_b && c0.j as usize > b {
+                                self.scratch.push(Cell { j: b as u32, q: inv });
+                                put_b = true;
+                            }
+                            let p0 = prod[0] as u64;
+                            if p0 != 0 {
+                                self.scratch.push(Cell { j: c0.j, q: Q { n: Num { raw: p0 }, d: Num::one() } });
+                            } else {
+                                self.col_clear(r, c0.j as usize);
+                            }
+                            if !put_b && c1.j as usize > b {
+                                self.scratch.push(Cell { j: b as u32, q: inv });
+                                put_b = true;
+                            }
+                            let p1 = prod[1] as u64;
+                            if p1 != 0 {
+                                self.scratch.push(Cell { j: c1.j, q: Q { n: Num { raw: p1 }, d: Num::one() } });
+                            } else {
+                                self.col_clear(r, c1.j as usize);
+                            }
+                            k += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
             let c = old[k];
+            k += 1;
             if c.j as usize == j || c.q.n.is_zero() {
                 continue;
             }
@@ -1016,12 +1139,36 @@ extend Lp {
         if !put_b {
             self.scratch.push(Cell { j: b as u32, q: inv });
         }
+    }
+
+    // Set basic variable of row `r` to `v` through nonbasic `j`, then swap them.
+    fn pivot_to(self: &mut Self, r: usize, j: usize, v: Q) {
+        let b = self.var_of[r] as usize;
+        let a = self.at(r, j);
+        let theta = q_div(q_sub(v, self.val[b], &mut self.ovf), a, &mut self.ovf);
+        self.val.set(b, v);
+        self.val.set(j, q_add(self.val[j], theta, &mut self.ovf));
+        // b = a * x_j + sum c_k x_k, so x_j = b / a - sum (c_k / a) x_k.
+        let inv = q_inv(a, &mut self.ovf);
+        self.col_clear(r, j);
+        self.col_set(r, b);
+        let mut old = replace(self.rows.index_mut(r), Vector::<Cell>::new());
+        self.scale_pivot_row(r, j, b, inv, &old);
         old.clear_copy();
         old.extend_copy(&self.scratch);
         let pr = old;
         // Single pass over column `j`'s occurrence bitmatrix: update `val` and eliminate `j` together.
         let base = j * self.col_stride;
-        for w in 0..self.col_stride {
+        let stride = self.col_stride;
+        let mut w: usize = 0;
+        while w < stride {
+            if w + 2 <= stride {
+                let cbp = self.col_bits.as_ptr();
+                if simd::reduce_or(unsafe simd::load_unaligned::<u64, 2>(cbp + base + w)) == 0 {
+                    w += 2;
+                    continue;
+                }
+            }
             let mut bits = self.col_bits[base + w];
             for _b in 0..64 {
                 if bits == 0 {
@@ -1083,6 +1230,7 @@ extend Lp {
                 cur.extend_copy(&self.scratch);
                 let _ = replace(self.rows.index_mut(r2), cur);
             }
+            w += 1;
         }
         let _ = replace(self.rows.index_mut(r), pr);
         self.var_of.set(r, j as u32);
@@ -1090,11 +1238,115 @@ extend Lp {
         self.row_of.set(b, NONE);
     }
 
+    // Slow rational/BigInt fallback for one basic-variable update in `shift_inline`.
+    @noinline
+    fn shift_one_slow(self: &mut Self, vwi: usize, c: Q, d: Q) {
+        self.val.set(vwi, q_add(self.val[vwi], q_mul(c, d, &mut self.ovf), &mut self.ovf));
+    }
+
+    // Leaf 2-wide SIMD update of a pair of inline-integer basic variables (`val += c * di`).
+    // Kept separate so no SIMD registers live across `self.at(r, j)` calls in `shift_inline`.
+    @noinline
+    fn shift_pair_simd(self: &mut Self, vw0: u32, vw1: u32, cn0: u64, cn1: u64, di: i64, d: Q) {
+        let all2 = Mask::<2>::splat(true);
+        let one32_2 = Simd::<u32, 2>::splat(1);
+        let zero64_2 = Simd::<u64, 2>::splat(0);
+        let one64_2 = Simd::<u64, 2>::splat(1);
+        let two64_2 = Simd::<u64, 2>::splat(2);
+        let vws = Simd::<u32, 2>::from_array([vw0, vw1]);
+        let val_u64 = unsafe Slice::<u64> { ptr: self.val.as_ptr() as *const u64, len: self.nv * 2 };
+        let vn_idx = vws.wrapping_shl(one32_2);
+        let vn = unsafe simd::gather_unchecked::<u64, u32, 2>(val_u64, vn_idx, all2, zero64_2);
+        let vd = unsafe simd::gather_unchecked::<u64, u32, 2>(val_u64, vn_idx | one32_2, all2, two64_2);
+        let cn = Simd::<u64, 2>::from_array([cn0, cn1]);
+        if likely(simd::reduce_or(vd ^ two64_2 | vn & one64_2) == 0) {
+            let (prod, ovf_m) = cn.bitcast::<i64, 2>().checked_mul(Simd::<i64, 2>::splat(di));
+            if likely(ovf_m.to_bits() == 0) {
+                let (sum, ovf_a) = vn.bitcast::<i64, 2>().checked_add(prod);
+                if likely(ovf_a.to_bits() == 0) {
+                    self.val.set(vw0 as usize, Q { n: Num { raw: sum[0] as u64 }, d: Num::one() });
+                    self.val.set(vw1 as usize, Q { n: Num { raw: sum[1] as u64 }, d: Num::one() });
+                    return;
+                }
+            }
+        }
+        self.shift_one_slow(vw0 as usize, Q { n: Num { raw: cn0 }, d: Num::one() }, d);
+        self.shift_one_slow(vw1 as usize, Q { n: Num { raw: cn1 }, d: Num::one() }, d);
+    }
+
+    // 2-wide SIMD inline-integer fast path for `Lp::shift`: batches pairs of basic variables
+    // into `shift_pair_simd` (`gather_unchecked` + `Simd<i64, 2>::checked_mul`/`checked_add`).
+    @noinline
+    fn shift_inline(self: &mut Self, j: usize, d: Q, di: i64) {
+        let base = j * self.col_stride;
+        let stride = self.col_stride;
+        let mut w: usize = 0;
+        while w < stride {
+            if w + 2 <= stride {
+                let cbp = self.col_bits.as_ptr();
+                if simd::reduce_or(unsafe simd::load_unaligned::<u64, 2>(cbp + base + w)) == 0 {
+                    w += 2;
+                    continue;
+                }
+            }
+            let mut bits = self.col_bits[base + w];
+            let mut has0 = false;
+            let mut vw0: u32 = 0;
+            let mut cn0: u64 = 0;
+            for _b in 0..64 {
+                if bits == 0 {
+                    break;
+                }
+                let tz = bits.trailing_zeros();
+                bits &= bits - 1;
+                let r = (w << 6) + tz;
+                if r >= self.nr {
+                    continue;
+                }
+                let c = self.at(r, j);
+                if c.n.is_zero() {
+                    continue;
+                }
+                let vw = self.var_of[r];
+                if c.d.raw == 2 && (c.n.raw & 1) == 0 {
+                    if !has0 {
+                        vw0 = vw;
+                        cn0 = c.n.raw;
+                        has0 = true;
+                    } else {
+                        self.shift_pair_simd(vw0, vw, cn0, c.n.raw, di, d);
+                        has0 = false;
+                    }
+                } else {
+                    self.shift_one_slow(vw as usize, c, d);
+                }
+            }
+            if has0 {
+                self.shift_one_slow(vw0 as usize, Q { n: Num { raw: cn0 }, d: Num::one() }, d);
+            }
+            w += 1;
+        }
+    }
+
     // Move nonbasic `j` to `v`, and the basic variables with it.
     fn shift(self: &mut Self, j: usize, v: Q) {
         let d = q_sub(v, self.val[j], &mut self.ovf);
+        if likely(d.d.raw == 2 && (d.n.raw & 1) == 0) {
+            self.shift_inline(j, d, d.n.to_i64_inline());
+            self.val.set(j, v);
+            return;
+        }
         let base = j * self.col_stride;
-        for w in 0..self.col_stride {
+        let stride = self.col_stride;
+        let mut w: usize = 0;
+        while w < stride {
+            if w + 2 <= stride {
+                let cbp = self.col_bits.as_ptr();
+                if simd::reduce_or(unsafe simd::load_unaligned::<u64, 2>(cbp + base + w)) == 0 {
+                    w += 2;
+                    continue;
+                }
+            }
             let mut bits = self.col_bits[base + w];
             for _b in 0..64 {
                 if bits == 0 {
@@ -1107,11 +1359,13 @@ extend Lp {
                     continue;
                 }
                 let c = self.at(r, j);
-                if !c.n.is_zero() {
-                    let vw = self.var_of[r] as usize;
-                    self.val.set(vw, q_add(self.val[vw], q_mul(c, d, &mut self.ovf), &mut self.ovf));
+                if c.n.is_zero() {
+                    continue;
                 }
+                let vw = self.var_of[r] as usize;
+                self.val.set(vw, q_add(self.val[vw], q_mul(c, d, &mut self.ovf), &mut self.ovf));
             }
+            w += 1;
         }
         self.val.set(j, v);
     }
@@ -1147,7 +1401,27 @@ extend Lp {
             }
         }
         let z = q_int(Num::zero());
-        self.acc.assign_fill(nv0, z);
+        if self.acc.len() >= nv0 {
+            self.acc.truncate_copy(nv0);
+            static_assert(sizeof(Q) == 16, "Q layout");
+            let zq = u64x2::from_array([0u64, 2u64]);
+            let ap64 = self.acc.as_mut_ptr() as *mut u64;
+            let mut k: usize = 0;
+            while k + 4 <= nv0 {
+                let off = k << 1;
+                unsafe simd::store_unaligned::<u64, 2>(ap64 + off, zq);
+                unsafe simd::store_unaligned::<u64, 2>(ap64 + off + 2, zq);
+                unsafe simd::store_unaligned::<u64, 2>(ap64 + off + 4, zq);
+                unsafe simd::store_unaligned::<u64, 2>(ap64 + off + 6, zq);
+                k += 4;
+            }
+            while k < nv0 {
+                unsafe simd::store_unaligned::<u64, 2>(ap64 + (k << 1), zq);
+                k += 1;
+            }
+        } else {
+            self.acc.assign_fill(nv0, z);
+        }
         // Over the nonbasic variables: a basic atom contributes its tableau row.
         let mut s = z;
         for j in 0..n {
@@ -1178,12 +1452,34 @@ extend Lp {
             self.col_bits.push(0);
         }
         self.spare_row(nr0);
-        for k in 0..nv0 {
-            let ak = self.acc[k];
+        let acc_p = self.acc.as_ptr();
+        let acc_u64 = unsafe Slice::<u64> { ptr: acc_p as *const u64, len: nv0 * 2 };
+        let all4 = Mask::<4>::splat(true);
+        let zero64_4 = Simd::<u64, 4>::splat(0);
+        let mut idx4 = Simd::<u32, 4>::from_array([0u32, 2u32, 4u32, 6u32]);
+        let step8 = Simd::<u32, 4>::splat(8u32);
+        let mut k: usize = 0;
+        while k + 4 <= nv0 {
+            let ns = unsafe simd::gather_unchecked::<u64, u32, 4>(acc_u64, idx4, all4, zero64_4);
+            let mut nz = ns.not_equal(zero64_4).to_bits();
+            while nz != 0 {
+                let lane = nz.trailing_zeros();
+                nz &= nz - 1;
+                let j = k + lane;
+                let ak = unsafe acc_p[j];
+                self.rows.index_mut(nr0).push(Cell { j: j as u32, q: ak });
+                self.col_set(nr0, j);
+            }
+            idx4 = idx4.wrapping_add(step8);
+            k += 4;
+        }
+        while k < nv0 {
+            let ak = unsafe acc_p[k];
             if !ak.n.is_zero() {
                 self.rows.index_mut(nr0).push(Cell { j: k as u32, q: ak });
                 self.col_set(nr0, k);
             }
+            k += 1;
         }
         self.nv = nv0 + 1;
         self.nr += 1;
@@ -1261,11 +1557,7 @@ extend KeyFind {
 
     fn reset(self: &mut Self, dense_n: usize) {
         self.ix.clear();
-        self.up.clear_copy();
-        self.up.reserve(dense_n);
-        for i in 0..dense_n {
-            self.up.push(i as u32);
-        }
+        vec_simd_iota_u32(&mut self.up, dense_n);
     }
 
     fn node(self: &mut Self, key: u64) u32 {
@@ -1396,6 +1688,7 @@ pub(package) struct Solver {
     // Reusable scratch for `ring_refute`.
     ring_lstart: Vector<u32>,
     ring_lpool: Vector<u32>,
+    ring_bloom: Vector<u64x2>,
     ring_taken: Vector<bool>,
     ring_add: Vector<u32>,
     ring_sub: Vector<u64>,
@@ -1469,6 +1762,7 @@ pub(package) struct Solver {
     s_apps: Vector<u32>,
     s_keyed: Vector<u64>,
     s_pairs: Vector<u64>,
+    sort_buf: Vector<u64>,
     s_cand: Vector<u64>,
     s_sure: Vector<bool>,
     s_used: Vector<bool>,
@@ -2366,6 +2660,8 @@ extend Solver {
         vec_decommit_keep(&mut self.bv_stamp, KEEP, VA_CAP);
         self.bv_now = 0;
         vec_decommit_keep(&mut self.ring_stamp, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.ring_bloom, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.sort_buf, KEEP, VA_CAP);
         self.ring_now = 0;
         vec_decommit_keep(&mut self.ratom_stamp, KEEP, VA_CAP);
         self.ratom_now = 0;
@@ -2975,7 +3271,8 @@ extend Solver {
     }
 
     // Try refuting the literals of `lits` within 1 and 2 steps of `root` (sharing a term from
-    // `leaves_of`), flattening all literal leaf lists into one CSR and expanding depth 1 -> 2.
+    // `leaves_of`), flattening all literal leaf lists into one CSR with 128-bit `u64x2` SIMD bloom
+    // pre-filtering and expanding depth 1 -> 2.
     fn ring_refute(self: &mut Self, tm: &Terms, lits: &Vector<u64>, root: u64, guess: bool) bool {
         let n = lits.len();
         let nt = tm.ts.len();
@@ -2994,6 +3291,17 @@ extend Solver {
         let mut taken = replace(&mut self.ring_taken, Vector::<bool>::new());
         let mut add = replace(&mut self.ring_add, Vector::<u32>::new());
         let mut sub = replace(&mut self.ring_sub, Vector::<u64>::new());
+        const RING_BLOOM_STACK: usize = 256;
+        let mut sbloom: [u64x2; 256] = [u64x2::splat(0u64); 256];
+        let use_heap_bloom = n > RING_BLOOM_STACK;
+        let mut bloom = if use_heap_bloom {
+            let mut b = replace(&mut self.ring_bloom, Vector::<u64x2>::new());
+            b.clear_copy();
+            b.reserve(n);
+            b
+        } else {
+            Vector::<u64x2>::new()
+        };
         lstart.clear_copy();
         lpool.clear_copy();
         taken.clear_copy();
@@ -3001,14 +3309,52 @@ extend Solver {
         taken.reserve(n);
         lstart.push(0);
         let lp_ptr = lits.as_ptr();
+        let mut cur_bloom = u64x2::splat(0u64);
+        let mut prev_t: u32 = NONE;
+        let mut prev_s0: usize = 0;
+        let mut prev_s1: usize = 0;
+        let mut prev_bm = u64x2::splat(0u64);
         for j in 0..n {
             let lit = unsafe lp_ptr[j];
+            let t = (lit >> 3) as u32;
             let s0 = lpool.len();
-            self.leaves_of(tm, (lit >> 3) as u32, &mut lpool);
+            let bm = if t == prev_t {
+                let dlen = prev_s1 - prev_s0;
+                if dlen != 0 {
+                    lpool.resize_default(s0 + dlen);
+                    simd_copy_u32(unsafe (lpool.as_mut_ptr() + s0), unsafe (lpool.as_ptr() + prev_s0), dlen);
+                }
+                prev_bm
+            } else {
+                self.leaves_of(tm, t, &mut lpool);
+                let s1_tmp = lpool.len();
+                let pp = lpool.as_ptr();
+                let mut m0: u64 = 0;
+                let mut m1: u64 = 0;
+                for q in s0..s1_tmp {
+                    let h = ((unsafe pp[q]) as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
+                    let bit = 1u64 << (h >> 58);
+                    let hi = h >> 57 & 1;
+                    m0 |= bit & hi.wrapping_sub(1);
+                    m1 |= bit & 0u64.wrapping_sub(hi);
+                }
+                let v = u64x2::from_array([m0, m1]);
+                prev_t = t;
+                prev_s0 = s0;
+                prev_s1 = s1_tmp;
+                prev_bm = v;
+                v
+            };
             let s1 = lpool.len();
             lstart.push(s1 as u32);
+            if use_heap_bloom {
+                bloom.push(bm);
+            } else {
+                sbloom[j] = bm;
+            }
             let is_root = lit == root;
             if is_root {
+                cur_bloom = cur_bloom | bm;
                 let rnp = self.ring_stamp.as_mut_ptr();
                 let pp = lpool.as_ptr();
                 for q in s0..s1 {
@@ -3019,14 +3365,24 @@ extend Solver {
         }
         let mut prev: usize = 0;
         let mut refuted = false;
+        let bp: *const u64x2 = if use_heap_bloom {
+            bloom.as_ptr()
+        } else {
+            &sbloom[0]
+        };
         for depth in 0..2u32 {
             add.clear_copy();
             let ls_p = lstart.as_ptr();
             let pp = lpool.as_ptr();
             let rnp = self.ring_stamp.as_mut_ptr();
             let tkp = taken.as_mut_ptr();
+            let mut next_bloom = cur_bloom;
             for j in 0..n {
                 if unsafe tkp[j] {
+                    continue;
+                }
+                let bm = unsafe bp[j];
+                if simd::reduce_or(bm & cur_bloom) == 0 {
                     continue;
                 }
                 let s0 = (unsafe ls_p[j]) as usize;
@@ -3041,6 +3397,7 @@ extend Solver {
                 if hit {
                     unsafe tkp[j] = true;
                     if depth == 0 {
+                        next_bloom = next_bloom | bm;
                         for q in s0..s1 {
                             add.push(unsafe pp[q]);
                         }
@@ -3048,6 +3405,7 @@ extend Solver {
                 }
             }
             if depth == 0 {
+                cur_bloom = next_bloom;
                 let ap = add.as_ptr();
                 for q in 0..add.len() {
                     unsafe rnp[(unsafe ap[q]) as usize] = rnow;
@@ -3083,6 +3441,9 @@ extend Solver {
         }
         self.ring_lstart = lstart;
         self.ring_lpool = lpool;
+        if use_heap_bloom {
+            self.ring_bloom = bloom;
+        }
         self.ring_taken = taken;
         self.ring_add = add;
         self.ring_sub = sub;
@@ -3093,19 +3454,26 @@ extend Solver {
     // the connectives, each other term, and the operands of an application but a member's base (a
     // congruence relates applications through their operands).
     fn leaves_of(self: &mut Self, tm: &Terms, t: u32, out: &mut Vector<u32>) {
+        let x0 = tm.ref_at(t);
+        let op0 = x0.op;
+        if op0 == T_INT || op0 == T_BOOL {
+            return;
+        }
+        if op0 == T_VAR || op0 == T_SEL {
+            out.push(t);
+            return;
+        }
         let now = self.bv_reset(tm.ts.len());
         let bvp = self.bv_stamp.as_mut_ptr();
+        unsafe bvp[t as usize] = now;
         self.queue.clear_copy();
         self.queue.push(t);
+        let ap = tm.args.as_ptr();
         for _s in 0..LIN_MAX * 16 {
             if self.queue.len() == 0 {
                 break;
             }
             let u = self.queue.pop().unwrap();
-            if unsafe bvp[u as usize] == now {
-                continue;
-            }
-            unsafe bvp[u as usize] = now;
             let x = tm.ref_at(u);
             let op = x.op;
             if op == T_INT || op == T_BOOL {
@@ -3117,21 +3485,51 @@ extend Solver {
             }
             if arith || op != T_SEL && op != T_VAR {
                 if pooled(op) {
-                    let ap = tm.args.as_ptr();
-                    for j in x.a..x.a + x.b {
-                        let c = unsafe ap[j as usize];
+                    let start = x.a as usize;
+                    let end = start + x.b as usize;
+                    self.queue.reserve(x.b as usize);
+                    let mut j = start;
+                    while j + 4 <= end {
+                        let c0 = unsafe ap[j];
+                        let c1 = unsafe ap[j + 1];
+                        let c2 = unsafe ap[j + 2];
+                        let c3 = unsafe ap[j + 3];
+                        if unsafe bvp[c0 as usize] != now {
+                            unsafe bvp[c0 as usize] = now;
+                            self.queue.push(c0);
+                        }
+                        if unsafe bvp[c1 as usize] != now {
+                            unsafe bvp[c1 as usize] = now;
+                            self.queue.push(c1);
+                        }
+                        if unsafe bvp[c2 as usize] != now {
+                            unsafe bvp[c2 as usize] = now;
+                            self.queue.push(c2);
+                        }
+                        if unsafe bvp[c3 as usize] != now {
+                            unsafe bvp[c3 as usize] = now;
+                            self.queue.push(c3);
+                        }
+                        j += 4;
+                    }
+                    while j < end {
+                        let c = unsafe ap[j];
                         if unsafe bvp[c as usize] != now {
+                            unsafe bvp[c as usize] = now;
                             self.queue.push(c);
                         }
+                        j += 1;
                     }
                 } else if (NO_OPND_MASK >> op as u64 & 1u64) == 0 {
                     let ca = x.a;
                     if unsafe bvp[ca as usize] != now {
+                        unsafe bvp[ca as usize] = now;
                         self.queue.push(ca);
                     }
                     if !unary_op(op) {
                         let cb = x.b;
                         if unsafe bvp[cb as usize] != now {
+                            unsafe bvp[cb as usize] = now;
                             self.queue.push(cb);
                         }
                     }
@@ -3876,7 +4274,7 @@ extend Solver {
             return;
         }
         self.eqm_head.clear();
-        self.eqm_prev.assign_fill(n, NONE);
+        vec_simd_fill_u32(&mut self.eqm_prev, n, NONE);
         for r in 0..n {
             if out[r] || st.rows[r].len == 0 {
                 continue;
@@ -4467,27 +4865,54 @@ extend Solver {
         self.erows.clear();
         self.epool.clear();
         let n = self.lrows.len();
-        if n > ELIM_ROWS_MAX {
+        if n > ELIM_ROWS_MAX || n < 2 {
             return;
         }
+        let lrp = self.lrows.as_ptr();
+        let lpp = self.lpool.as_ptr();
+        let mut rtag: [u32; 128] = [0xFFFFFFFFu32; 128];
+        for i in 0..n {
+            let x = unsafe lrp[i];
+            if x.len != 0 {
+                let a0 = (unsafe lpp[x.start as usize]).atom;
+                rtag[i] = x.len << 16 | (a0 ^ a0 >> 16) & 0xFFFF;
+            }
+        }
+        let rtp: *const u32 = &rtag[0];
+        let mut emask: [u64x2; 32] = [u64x2::splat(0u64); 32];
         for i in 0..n {
             if self.erows.len() >= ELIM_EQS_MAX {
                 break;
             }
-            let x = self.lrows[i];
-            if x.len == 0 {
+            let ti = rtag[i];
+            if ti == 0xFFFFFFFFu32 {
                 continue;
             }
-            let x0 = self.lpool[x.start as usize].atom;
-            for j in i + 1..n {
-                let y = self.lrows[j];
-                if y.len != x.len || self.lpool[y.start as usize].atom != x0 || !opposite(x.k, y.k) {
+            let x = unsafe lrp[i];
+            let x0 = (unsafe lpp[x.start as usize]).atom;
+            let tv = Simd::<u32, 4>::splat(ti);
+            let mut j = i + 1;
+            while j < n {
+                if j + 4 <= n {
+                    let v = unsafe simd::load_unaligned::<u32, 4>(rtp + j);
+                    if simd::reduce_min(v ^ tv) != 0 {
+                        j += 4;
+                        continue;
+                    }
+                }
+                if unsafe rtp[j] != ti {
+                    j += 1;
+                    continue;
+                }
+                let y = unsafe lrp[j];
+                if y.len != x.len || (unsafe lpp[y.start as usize]).atom != x0 || !opposite(x.k, y.k) {
+                    j += 1;
                     continue;
                 }
                 let mut opp = true;
                 for q in 0..x.len {
-                    let a = self.lpool[(x.start + q) as usize];
-                    let b = self.lpool[(y.start + q) as usize];
+                    let a = unsafe lpp[(x.start + q) as usize];
+                    let b = unsafe lpp[(y.start + q) as usize];
                     if a.atom != b.atom || !opposite(a.c, b.c) {
                         opp = false;
                         break;
@@ -4495,12 +4920,22 @@ extend Solver {
                 }
                 if opp {
                     let start = self.epool.len() as u32;
+                    let mut m0: u64 = 0;
+                    let mut m1: u64 = 0;
                     for q in x.start..x.start + x.len {
-                        self.epool.push(self.lpool[q as usize]);
+                        let lt = unsafe lpp[q as usize];
+                        let h = (lt.atom as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
+                        let bit = 1u64 << (h >> 58);
+                        let hi = h >> 57 & 1;
+                        m0 |= bit & hi.wrapping_sub(1);
+                        m1 |= bit & 0u64.wrapping_sub(hi);
+                        self.epool.push(lt);
                     }
+                    emask[self.erows.len()] = u64x2::from_array([m0, m1]);
                     self.erows.push(ERow { k: x.k, start: start, len: x.len, pos: x.r, neg: y.r });
                     break;
                 }
+                j += 1;
             }
         }
         let ne = self.erows.len();
@@ -4522,8 +4957,12 @@ extend Solver {
             if piv == NONE {
                 continue;
             }
+            let ph = (piv as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
+            let pbit = 1u64 << (ph >> 58);
+            let phi = ph >> 57 & 1;
+            let piv_mask = u64x2::from_array([pbit & phi.wrapping_sub(1), pbit & 0u64.wrapping_sub(phi)]);
             for f in 0..ne {
-                if f == e {
+                if f == e || simd::reduce_or(emask[f] & piv_mask) == 0 {
                     continue;
                 }
                 let fx = self.erows[f];
@@ -4619,6 +5058,17 @@ extend Solver {
                     k = k.div_euclid(&g);
                 }
                 let start = self.epool.len() as u32;
+                let mut nm0: u64 = 0;
+                let mut nm1: u64 = 0;
+                let linp = self.lin.as_ptr();
+                for q in 0..len {
+                    let h = ((unsafe linp[q]).atom as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
+                    let bit = 1u64 << (h >> 58);
+                    let hi = h >> 57 & 1;
+                    nm0 |= bit & hi.wrapping_sub(1);
+                    nm1 |= bit & 0u64.wrapping_sub(hi);
+                }
+                emask[f] = u64x2::from_array([nm0, nm1]);
                 self.epool.extend_copy(&self.lin);
                 self.erows.set(
                     f,
@@ -4880,16 +5330,34 @@ extend Solver {
                 continue;
             }
             // Feasible: split on the smallest atom with a fractional value; at an integer model, make a
-            // product linear (`fix`) or stop.
+            // product linear (`fix`) or stop. Scan 4 `Q` values at once via `u64x2` `deinterleave_odd`.
             let mut j = NONE;
             let mut v = Num::zero();
-            for a in 0..self.lp.na {
+            let na = self.lp.na;
+            let q64p = self.lp.val.as_ptr() as *const u64;
+            let two64_2 = Simd::<u64, 2>::splat(2);
+            let mut a: usize = 0;
+            while a + 4 <= na {
+                let q0 = unsafe simd::load_unaligned::<u64, 2>(q64p + (a << 1));
+                let q1 = unsafe simd::load_unaligned::<u64, 2>(q64p + (a << 1) + 2);
+                let q2 = unsafe simd::load_unaligned::<u64, 2>(q64p + (a << 1) + 4);
+                let q3 = unsafe simd::load_unaligned::<u64, 2>(q64p + (a << 1) + 6);
+                let d01 = simd::deinterleave_odd(q0, q1);
+                let d23 = simd::deinterleave_odd(q2, q3);
+                if simd::reduce_or(d01 ^ two64_2 | d23 ^ two64_2) == 0 {
+                    a += 4;
+                    continue;
+                }
+                break;
+            }
+            while a < na {
                 let x = self.lp.val[a];
                 if x.d != Num::one() {
                     j = a as u32;
                     v = x.n.div_euclid(&x.d);
                     break;
                 }
+                a += 1;
             }
             // At the root, cut the fractional point off first: a split of one atom cannot end a slab
             // of rational points with no integer one (`1 <= 7 * (x - y) <= 6`), a cut does.
@@ -5414,15 +5882,11 @@ extend Solver {
     fn agreed(self: &mut Self, tm: &Terms, st: &Stated) bool {
         let n = self.cc_term.len();
         // Each class's value (where `ag_has`), its size, and whether no join may reach it (`ag_held`).
-        self.ag_has.assign_fill(n, false);
-        self.ag_held.assign_fill(n, false);
-        self.ag_val.assign_fill(n, Num::zero());
-        self.ag_size.assign_fill(n, 1);
-        self.jroot.clear_copy();
-        self.jroot.reserve(n);
-        for i in 0..n {
-            self.jroot.push(i as u32);
-        }
+        vec_simd_fill_bool(&mut self.ag_has, n, false);
+        vec_simd_fill_bool(&mut self.ag_held, n, false);
+        vec_simd_fill_num_zero(&mut self.ag_val, n);
+        vec_simd_fill_u32(&mut self.ag_size, n, 1);
+        vec_simd_iota_u32(&mut self.jroot, n);
         let mut ok = self.spend(n as u32);
         for i in 0..n {
             if !ok {
@@ -5462,7 +5926,7 @@ extend Solver {
         }
         // Every two integer classes of one value (bucket-chained to handle hash collisions safely).
         self.ag_byv.clear();
-        self.ag_next.assign_fill(n, NONE);
+        vec_simd_fill_u32(&mut self.ag_next, n, NONE);
         for i in 0..n {
             if !ok {
                 break;
@@ -5499,7 +5963,7 @@ extend Solver {
                 break;
             }
             self.ag_sig.clear();
-            self.ag_next.assign_fill(n, NONE);
+            vec_simd_fill_u32(&mut self.ag_next, n, NONE);
             let mut joined = false;
             for i in 0..n {
                 if !ok {
@@ -5551,8 +6015,8 @@ extend Solver {
         }
         if ok && st.lits.len() != 0 {
             const MULTI: u32 = NONE - 1;
-            self.ag_pos.assign_fill(n, NONE);
-            self.ag_neg.assign_fill(n, NONE);
+            vec_simd_fill_u32(&mut self.ag_pos, n, NONE);
+            vec_simd_fill_u32(&mut self.ag_neg, n, NONE);
             for i in 0..st.lits.len() {
                 let l = st.lits[i];
                 let u = *self.cc_ix.get(&((l >> 1) as u32)).unwrap();
@@ -5673,11 +6137,28 @@ extend Solver {
         // The last build's roots, ending at a literal of these, start these: its terms stay.
         let old = self.cc_roots.len();
         let mut keep = self.cc_valid && old <= self.queue.len() && (old == 0 || self.cc_lend.contains(&(old as u32)));
-        for j in 0..old {
-            if !keep {
-                break;
+        if keep {
+            let qp = self.queue.as_ptr();
+            let rp0 = self.cc_roots.as_ptr();
+            let mut j: usize = 0;
+            while j + 4 <= old {
+                let vq = unsafe simd::load_unaligned::<u32, 4>(qp + j);
+                let vr = unsafe simd::load_unaligned::<u32, 4>(rp0 + j);
+                if simd::reduce_or((vq ^ vr).bitcast::<u64, 2>()) != 0 {
+                    keep = false;
+                    break;
+                }
+                j += 4;
             }
-            keep = self.queue[j] == self.cc_roots[j];
+            if keep {
+                while j < old {
+                    if unsafe qp[j] != unsafe rp0[j] {
+                        keep = false;
+                        break;
+                    }
+                    j += 1;
+                }
+            }
         }
         if !keep {
             self.cc_term.clear_copy();
@@ -5771,11 +6252,25 @@ extend Solver {
         let np = self.next.as_mut_ptr();
         let sp = self.size.as_mut_ptr();
         let ep = self.ehead.as_mut_ptr();
-        for i in 0..n {
+        let mut iv = Simd::<u32, 4>::from_array([0u32, 1u32, 2u32, 3u32]);
+        let step4 = Simd::<u32, 4>::splat(4u32);
+        let one4 = Simd::<u32, 4>::splat(1u32);
+        let none4 = Simd::<u32, 4>::splat(NONE);
+        let mut i: usize = 0;
+        while i + 4 <= n {
+            unsafe simd::store_unaligned::<u32, 4>(rp + i, iv);
+            unsafe simd::store_unaligned::<u32, 4>(np + i, iv);
+            unsafe simd::store_unaligned::<u32, 4>(sp + i, one4);
+            unsafe simd::store_unaligned::<u32, 4>(ep + i, none4);
+            iv = iv.wrapping_add(step4);
+            i += 4;
+        }
+        while i < n {
             unsafe rp[i] = i as u32;
             unsafe np[i] = i as u32;
             unsafe sp[i] = 1;
             unsafe ep[i] = NONE;
+            i += 1;
         }
         if unlikely(self.seen.len() < n) {
             let nl = n.max(self.seen.len() * 2);
@@ -5784,7 +6279,7 @@ extend Solver {
         }
         // The users of each term: rebuild CSR only when new terms were added or table reset.
         if !keep || n != n0 || self.ustart.len() != n + 1 {
-            self.ustart.assign_fill(n + 1, 0);
+            vec_simd_fill_u32(&mut self.ustart, n + 1, 0);
             let olen = self.olist.len();
             let olp = self.olist.as_ptr();
             let usp = self.ustart.as_mut_ptr();
@@ -5792,8 +6287,28 @@ extend Solver {
                 let o = (unsafe olp[j]) as usize;
                 unsafe usp[o + 1] += 1;
             }
-            for i in 0..n {
-                unsafe usp[i + 1] += unsafe usp[i];
+            let z4 = Simd::<u32, 4>::splat(0u32);
+            let mut carry = z4;
+            let n1 = n + 1;
+            let mut pi: usize = 0;
+            while pi + 4 <= n1 {
+                let v = unsafe simd::load_unaligned::<u32, 4>(usp + pi);
+                let t1 = v.wrapping_add(simd::shuffle(z4, v, [0, 4, 5, 6]));
+                let t2 = t1.wrapping_add(simd::shuffle(z4, t1, [0, 1, 4, 5]));
+                let incl = t2.wrapping_add(carry);
+                unsafe simd::store_unaligned::<u32, 4>(usp + pi, incl);
+                carry = simd::swizzle(incl, [3, 3, 3, 3]);
+                pi += 4;
+            }
+            let mut ps = if pi > 0 {
+                unsafe usp[pi - 1]
+            } else {
+                0u32
+            };
+            while pi < n1 {
+                ps += unsafe usp[pi];
+                unsafe usp[pi] = ps;
+                pi += 1;
             }
             if self.ulist.len() < olen {
                 self.ulist.resize_default(olen);
@@ -5900,8 +6415,22 @@ extend Solver {
             let q = self.cls(unsafe olp[(s + 1) as usize]);
             return hmix(hmix(h, p.min(q)), p.max(q));
         }
-        for j in s..s + n {
-            h = hmix(h, self.cls(unsafe olp[j as usize]));
+        let mut j = s as usize;
+        let end = (s + n) as usize;
+        if self.jroot.len() == 0 && n >= 4 {
+            let rep_s = self.rep.as_slice();
+            let all4 = Mask::<4>::splat(true);
+            let zero4 = Simd::<u32, 4>::splat(0);
+            while j + 4 <= end {
+                let ops = unsafe simd::load_unaligned::<u32, 4>(olp + j);
+                let rs = unsafe simd::gather_unchecked::<u32, u32, 4>(rep_s, ops, all4, zero4);
+                h = hmix(hmix(hmix(hmix(h, rs[0]), rs[1]), rs[2]), rs[3]);
+                j += 4;
+            }
+        }
+        while j < end {
+            h = hmix(h, self.cls(unsafe olp[j]));
+            j += 1;
         }
         return h;
     }
@@ -5938,13 +6467,33 @@ extend Solver {
     // Whether each operand of application `u` is in the class of `v`'s at its place, or with `swap` at
     // the other place of two.
     const fn paired(self: &Self, u: u32, v: u32, swap: bool) bool {
-        let nu = self.ostart[u as usize + 1] - self.ostart[u as usize];
-        for j in 0..nu {
-            let a = self.olist[(self.ostart[u as usize] + j) as usize];
-            let b = self.olist[(self.ostart[v as usize] + pick(swap, nu - 1 - j, j)) as usize];
+        let su = self.ostart[u as usize] as usize;
+        let sv = self.ostart[v as usize] as usize;
+        let nu = self.ostart[u as usize + 1] as usize - su;
+        let olp = self.olist.as_ptr();
+        let mut j: usize = 0;
+        if !swap && self.jroot.len() == 0 && nu >= 4 {
+            let rep_s = self.rep.as_slice();
+            let all4 = Mask::<4>::splat(true);
+            let zero4 = Simd::<u32, 4>::splat(0);
+            while j + 4 <= nu {
+                let oa = unsafe simd::load_unaligned::<u32, 4>(olp + su + j);
+                let ob = unsafe simd::load_unaligned::<u32, 4>(olp + sv + j);
+                let ra = unsafe simd::gather_unchecked::<u32, u32, 4>(rep_s, oa, all4, zero4);
+                let rb = unsafe simd::gather_unchecked::<u32, u32, 4>(rep_s, ob, all4, zero4);
+                if simd::reduce_or((ra ^ rb).bitcast::<u64, 2>()) != 0 {
+                    return false;
+                }
+                j += 4;
+            }
+        }
+        while j < nu {
+            let a = unsafe olp[su + j];
+            let b = unsafe olp[sv + pick(swap, nu - 1 - j, j)];
             if self.cls(a) != self.cls(b) {
                 return false;
             }
+            j += 1;
         }
         return true;
     }
@@ -5953,12 +6502,44 @@ extend Solver {
     // (`true` for a literal, `false` for a negated one), where the closure holds that constant: an
     // application of a bool argument is then one with the constant (`f(x)` and `f(true)` under `x`).
     fn lit_edges(self: &mut Self, tm: &Terms, st: &Stated) {
+        static_assert(sizeof(Term) == 16, "Term layout");
         let mut kc: [u32; 2] = [NONE, NONE];
-        for i in 0..self.cc_term.len() {
-            let x = tm.ref_at(self.cc_term[i]);
+        let n = self.cc_term.len();
+        let ctp = self.cc_term.as_ptr();
+        let ts_u32 = unsafe Slice::<u32> { ptr: tm.ts.as_ptr() as *const u32, len: tm.ts.len() * 4 };
+        let all4 = Mask::<4>::splat(true);
+        let zero4 = Simd::<u32, 4>::splat(0);
+        let two4 = Simd::<u32, 4>::splat(2);
+        let three4 = Simd::<u32, 4>::splat(3);
+        let sh16_4 = Simd::<u32, 4>::splat(16);
+        let ff4 = Simd::<u32, 4>::splat(0xFF);
+        let t_bool4 = Simd::<u32, 4>::splat(T_BOOL);
+        let mut i: usize = 0;
+        while i + 4 <= n {
+            let tids = unsafe simd::load_unaligned::<u32, 4>(ctp + i);
+            let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(
+                ts_u32,
+                tids.wrapping_shl(two4) | three4,
+                all4,
+                zero4,
+            );
+            let mut hits = (metas.wrapping_shr(sh16_4) & ff4).equal(t_bool4).to_bits();
+            while hits != 0 {
+                let lane = hits.trailing_zeros();
+                hits &= hits - 1;
+                let x = tm.ref_at(tids[lane]);
+                if x.k_ix < 2 && kc[x.k_ix as usize] == NONE {
+                    kc[x.k_ix as usize] = (i + lane) as u32;
+                }
+            }
+            i += 4;
+        }
+        while i < n {
+            let x = tm.ref_at(unsafe ctp[i]);
             if x.op == T_BOOL && x.k_ix < 2 && kc[x.k_ix as usize] == NONE {
                 kc[x.k_ix as usize] = i as u32;
             }
+            i += 1;
         }
         if kc[0] == NONE && kc[1] == NONE {
             return;
@@ -6134,14 +6715,14 @@ extend Solver {
         if na == 0 || !self.spend(1) {
             return NONE;
         }
-        self.br_has_lo.assign_fill(na, false);
-        self.br_has_hi.assign_fill(na, false);
-        self.br_lo.assign_fill(na, zero);
-        self.br_hi.assign_fill(na, zero);
-        self.br_lo_id.assign_fill(na, NONE);
-        self.br_hi_id.assign_fill(na, NONE);
-        self.br_lo_d.assign_fill(na, 0);
-        self.br_hi_d.assign_fill(na, 0);
+        vec_simd_fill_bool(&mut self.br_has_lo, na, false);
+        vec_simd_fill_bool(&mut self.br_has_hi, na, false);
+        vec_simd_fill_num_zero(&mut self.br_lo, na);
+        vec_simd_fill_num_zero(&mut self.br_hi, na);
+        vec_simd_fill_u32(&mut self.br_lo_id, na, NONE);
+        vec_simd_fill_u32(&mut self.br_hi_id, na, NONE);
+        vec_simd_fill_u8(&mut self.br_lo_d, na, 0);
+        vec_simd_fill_u8(&mut self.br_hi_d, na, 0);
         self.br_log_prev.clear_copy();
         self.br_log_r.clear();
         for u in 0..na {
@@ -6389,186 +6970,262 @@ extend Solver {
         let n = self.cc_term.len();
         let mut any = false;
         // Element reads of sequences a class equates with an array's view: the array's member, where the
-        // closure holds it (`seq_fold`).
-        for i in 0..n {
-            let is_len = seq_term(tm, self.cc_term[i], SEQ_LEN);
-            if !is_len && !seq_term(tm, self.cc_term[i], SEQ_AT) {
-                continue;
-            }
-            let s = tm.args[tm.ref_at(self.cc_term[i]).a as usize];
-            let si = switch self.cc_ix.get(&s) {
-                Some(v) => *v,
-                None => {
-                    continue;
-                },
+        // closure holds it (`seq_fold`). Filter `T_CALL` terms 4-wide via SIMD `gather_unchecked`.
+        static_assert(sizeof(Term) == 16, "Term layout");
+        let ctp = self.cc_term.as_ptr();
+        let ts_u32 = unsafe Slice::<u32> { ptr: tm.ts.as_ptr() as *const u32, len: tm.ts.len() * 4 };
+        let all4 = Mask::<4>::splat(true);
+        let zero4 = Simd::<u32, 4>::splat(0);
+        let two4 = Simd::<u32, 4>::splat(2);
+        let three4 = Simd::<u32, 4>::splat(3);
+        let sh16_4 = Simd::<u32, 4>::splat(16);
+        let ff4 = Simd::<u32, 4>::splat(0xFF);
+        let t_call4 = Simd::<u32, 4>::splat(T_CALL);
+        let t_sel4 = Simd::<u32, 4>::splat(T_SEL);
+        let mut i_blk: usize = 0;
+        while i_blk < n {
+            let mut hits: u64 = 0;
+            let step: usize = if i_blk + 4 <= n {
+                let tids = unsafe simd::load_unaligned::<u32, 4>(ctp + i_blk);
+                let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(
+                    ts_u32,
+                    tids.wrapping_shl(two4) | three4,
+                    all4,
+                    zero4,
+                );
+                hits = (metas.wrapping_shr(sh16_4) & ff4).equal(t_call4).to_bits();
+                4
+            } else {
+                hits = (tm.ref_at(unsafe ctp[i_blk]).op == T_CALL) as u64;
+                1
             };
-            let mut m = si;
-            for _k in 0..n {
-                let mt = self.cc_term[m as usize];
-                let mtx = tm.ref_at(mt);
-                if m != si && mtx.op == T_CALL && tm.num_ref(mtx).shr(72) == Num::one() && !seq_term(tm, mt, SEQ_AT) {
-                    self.push_want(self.cc_term[i], mt, NONE);
+            while hits != 0 {
+                let lane = hits.trailing_zeros();
+                hits &= hits - 1;
+                let i = i_blk + lane;
+                let is_len = seq_term(tm, self.cc_term[i], SEQ_LEN);
+                if !is_len && !seq_term(tm, self.cc_term[i], SEQ_AT) {
+                    continue;
                 }
-                if !is_len && seq_term(tm, mt, SEQ_VIEWA) {
-                    let x = tm.args[mtx.a as usize];
-                    let xx = tm.ref_at(x);
-                    if xx.op == T_AGG || xx.op == T_UPD {
-                        let w = sel_fold(tm, x, tm.args[(tm.ref_at(self.cc_term[i]).a + 1) as usize]);
-                        if w != NONE {
-                            if let Some(wi) = self.cc_ix.get(&w) {
-                                if self.rep[(*wi) as usize] != self.rep[i] {
-                                    self.pend.push(Edge { u: i as u32, v: *wi, p: si, q: m, kind: E_SEQ });
+                let s = tm.args[tm.ref_at(self.cc_term[i]).a as usize];
+                let si = switch self.cc_ix.get(&s) {
+                    Some(v) => *v,
+                    None => {
+                        continue;
+                    },
+                };
+                let mut m = si;
+                for _k in 0..n {
+                    let mt = self.cc_term[m as usize];
+                    let mtx = tm.ref_at(mt);
+                    if m != si && mtx.op == T_CALL && tm.num_ref(mtx).shr(72) == Num::one() && !seq_term(tm, mt, SEQ_AT) {
+                        self.push_want(self.cc_term[i], mt, NONE);
+                    }
+                    if !is_len && seq_term(tm, mt, SEQ_VIEWA) {
+                        let x = tm.args[mtx.a as usize];
+                        let xx = tm.ref_at(x);
+                        if xx.op == T_AGG || xx.op == T_UPD {
+                            let w = sel_fold(tm, x, tm.args[(tm.ref_at(self.cc_term[i]).a + 1) as usize]);
+                            if w != NONE {
+                                if let Some(wi) = self.cc_ix.get(&w) {
+                                    if self.rep[(*wi) as usize] != self.rep[i] {
+                                        self.pend.push(Edge { u: i as u32, v: *wi, p: si, q: m, kind: E_SEQ });
+                                        any = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if let Some(xi0) = self.cc_ix.get(&x) {
+                            let xi = (*xi0) as usize;
+                            for q in self.ustart[xi]..self.ustart[xi + 1] {
+                                let j = self.ulist[q as usize] as usize;
+                                let t = self.cc_term[j];
+                                let tx = tm.ref_at(t);
+                                if tx.op == T_SEL && tx.a == x && self.rep[j] != self.rep[i] && seq_fold(
+                                    tm,
+                                    self.cc_term[i],
+                                    mt,
+                                    t,
+                                ) {
+                                    self.pend.push(Edge { u: i as u32, v: j as u32, p: si, q: m, kind: E_SEQ });
                                     any = true;
                                     break;
                                 }
                             }
                         }
-                    } else if let Some(xi0) = self.cc_ix.get(&x) {
-                        let xi = (*xi0) as usize;
-                        for q in self.ustart[xi]..self.ustart[xi + 1] {
-                            let j = self.ulist[q as usize] as usize;
-                            let t = self.cc_term[j];
-                            let tx = tm.ref_at(t);
-                            if tx.op == T_SEL && tx.a == x && self.rep[j] != self.rep[i] && seq_fold(
-                                tm,
-                                self.cc_term[i],
-                                mt,
-                                t,
-                            ) {
-                                self.pend.push(Edge { u: i as u32, v: j as u32, p: si, q: m, kind: E_SEQ });
-                                any = true;
-                                break;
-                            }
-                        }
+                    }
+                    m = self.next[m as usize];
+                    if m == si {
+                        break;
                     }
                 }
-                m = self.next[m as usize];
-                if m == si {
-                    break;
-                }
             }
+            i_blk += step;
         }
         // Member reads of arrays whose views the closure holds: the view's class may hold another sequence, a
         // term of a sequence function (the view of another array among them) or a variable.
         // A small array is the aggregate of its members' reads (`Prover::eta`): its view is also the view of
         // the array they read.
         let mut has_views = false;
-        for i in 0..n {
-            if seq_term(tm, self.cc_term[i], SEQ_VIEWA) {
-                if !has_views {
-                    self.sel_views.clear();
-                    has_views = true;
-                }
-                let a0 = tm.args[tm.ref_at(self.cc_term[i]).a as usize];
-                self.sel_views.insert(a0, i as u32);
-                let ax = tm.ref_at(a0);
-                if ax.op == T_AGG && ax.b != 0 && tm.ref_at(tm.args[ax.a as usize]).op == T_SEL {
-                    let base = tm.ref_at(tm.args[ax.a as usize]).a;
-                    let mut whole = true;
-                    for j in 0..ax.b {
-                        let ej = tm.ref_at(tm.args[(ax.a + j) as usize]);
-                        let kj = tm.ref_at(ej.b);
-                        whole = whole && ej.op == T_SEL && ej.a == base && kj.op == T_INT && *tm.num_ref(kj) == wide(j);
+        let mut vi_blk: usize = 0;
+        while vi_blk < n {
+            let mut hits: u64 = 0;
+            let step: usize = if vi_blk + 4 <= n {
+                let tids = unsafe simd::load_unaligned::<u32, 4>(ctp + vi_blk);
+                let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(
+                    ts_u32,
+                    tids.wrapping_shl(two4) | three4,
+                    all4,
+                    zero4,
+                );
+                hits = (metas.wrapping_shr(sh16_4) & ff4).equal(t_call4).to_bits();
+                4
+            } else {
+                hits = (tm.ref_at(unsafe ctp[vi_blk]).op == T_CALL) as u64;
+                1
+            };
+            while hits != 0 {
+                let lane = hits.trailing_zeros();
+                hits &= hits - 1;
+                let i = vi_blk + lane;
+                if seq_term(tm, self.cc_term[i], SEQ_VIEWA) {
+                    if !has_views {
+                        self.sel_views.clear();
+                        has_views = true;
                     }
-                    if whole {
-                        self.sel_views.insert(base, i as u32);
+                    let a0 = tm.args[tm.ref_at(self.cc_term[i]).a as usize];
+                    self.sel_views.insert(a0, i as u32);
+                    let ax = tm.ref_at(a0);
+                    if ax.op == T_AGG && ax.b != 0 && tm.ref_at(tm.args[ax.a as usize]).op == T_SEL {
+                        let base = tm.ref_at(tm.args[ax.a as usize]).a;
+                        let mut whole = true;
+                        for j in 0..ax.b {
+                            let ej = tm.ref_at(tm.args[(ax.a + j) as usize]);
+                            let kj = tm.ref_at(ej.b);
+                            whole = whole && ej.op == T_SEL && ej.a == base && kj.op == T_INT && *tm.num_ref(kj) == wide(
+                                j,
+                            );
+                        }
+                        if whole {
+                            self.sel_views.insert(base, i as u32);
+                        }
                     }
                 }
             }
+            vi_blk += step;
         }
-        for i in 0..n {
-            let x = tm.ref_at(self.cc_term[i]);
-            if x.op != T_SEL {
-                continue;
-            }
-            let (xa, xb) = (x.a, x.b);
-            if has_views {
-                if let Some(vi0) = self.sel_views.get(&xa) {
-                    let vi = *vi0;
-                    let mut m = vi;
-                    for _k in 0..n {
-                        let mt = self.cc_term[m as usize];
-                        let mtx = tm.ref_at(mt);
-                        let sq = mtx.op == T_VAR || mtx.op == T_CALL && tm.num_ref(mtx).shr(72) == Num::one();
-                        if m != vi && sq {
-                            self.push_want(self.cc_term[i], mt, self.cc_term[vi as usize]);
-                        }
-                        m = self.next[m as usize];
-                        if m == vi {
-                            break;
+        let mut si_blk: usize = 0;
+        while si_blk < n {
+            let mut hits: u64 = 0;
+            let step: usize = if si_blk + 4 <= n {
+                let tids = unsafe simd::load_unaligned::<u32, 4>(ctp + si_blk);
+                let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(
+                    ts_u32,
+                    tids.wrapping_shl(two4) | three4,
+                    all4,
+                    zero4,
+                );
+                hits = (metas.wrapping_shr(sh16_4) & ff4).equal(t_sel4).to_bits();
+                4
+            } else {
+                hits = (tm.ref_at(unsafe ctp[si_blk]).op == T_SEL) as u64;
+                1
+            };
+            while hits != 0 {
+                let lane = hits.trailing_zeros();
+                hits &= hits - 1;
+                let i = si_blk + lane;
+                let x = tm.ref_at(self.cc_term[i]);
+                let (xa, xb) = (x.a, x.b);
+                if has_views {
+                    if let Some(vi0) = self.sel_views.get(&xa) {
+                        let vi = *vi0;
+                        let mut m = vi;
+                        for _k in 0..n {
+                            let mt = self.cc_term[m as usize];
+                            let mtx = tm.ref_at(mt);
+                            let sq = mtx.op == T_VAR || mtx.op == T_CALL && tm.num_ref(mtx).shr(72) == Num::one();
+                            if m != vi && sq {
+                                self.push_want(self.cc_term[i], mt, self.cc_term[vi as usize]);
+                            }
+                            m = self.next[m as usize];
+                            if m == vi {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            // A member of a downcast `down(y, v)` (`T_DOWN`): where `y`'s class holds a literal of variant `v`
-            // (`T_AGG` marked `v + 1`), that literal's member.
-            let bx = tm.ref_at(xa);
-            if bx.op == T_DOWN {
-                let (bxa, bxk) = (bx.a, tm.num(bx));
-                if let Some(yi) = self.cc_ix.get(&bxa) {
-                    let yi = *yi;
-                    let mut m = yi;
-                    for _k in 0..n {
-                        let mt = self.cc_term[m as usize];
-                        let mx = tm.ref_at(mt);
-                        if mx.op == T_AGG && *tm.num_ref(mx) == bxk + Num::one() {
-                            let w = sel_fold(tm, mt, xb);
-                            if w != NONE {
-                                if let Some(wi) = self.cc_ix.get(&w) {
-                                    if self.rep[(*wi) as usize] != self.rep[i] {
-                                        self.pend.push(Edge { u: i as u32, v: *wi, p: yi, q: m, kind: E_SEL });
-                                        any = true;
-                                        break;
+                // A member of a downcast `down(y, v)` (`T_DOWN`): where `y`'s class holds a literal of variant `v`
+                // (`T_AGG` marked `v + 1`), that literal's member.
+                let bx = tm.ref_at(xa);
+                if bx.op == T_DOWN {
+                    let (bxa, bxk) = (bx.a, tm.num(bx));
+                    if let Some(yi) = self.cc_ix.get(&bxa) {
+                        let yi = *yi;
+                        let mut m = yi;
+                        for _k in 0..n {
+                            let mt = self.cc_term[m as usize];
+                            let mx = tm.ref_at(mt);
+                            if mx.op == T_AGG && *tm.num_ref(mx) == bxk + Num::one() {
+                                let w = sel_fold(tm, mt, xb);
+                                if w != NONE {
+                                    if let Some(wi) = self.cc_ix.get(&w) {
+                                        if self.rep[(*wi) as usize] != self.rep[i] {
+                                            self.pend.push(Edge { u: i as u32, v: *wi, p: yi, q: m, kind: E_SEL });
+                                            any = true;
+                                            break;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        m = self.next[m as usize];
-                        if m == yi {
-                            break;
+                            m = self.next[m as usize];
+                            if m == yi {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            let ti = switch self.cc_ix.get(&xa) {
-                Some(v) => *v,
-                None => {
-                    continue;
-                },
-            };
-            let mut m = ti;
-            for _k in 0..n {
-                let mx = tm.ref_at(self.cc_term[m as usize]);
-                // An array a copy wrote (four operands, `Prover::mem_copy`): its members by cases, which
-                // the prover makes.
-                if mx.op == T_CALL && mx.b == 4 && tm.num_ref(mx).shr(72).is_zero() && m != ti {
-                    self.push_want(self.cc_term[i], self.cc_term[m as usize], NONE);
-                }
-                if mx.op == T_AGG || mx.op == T_UPD {
-                    let w = sel_fold_read(tm, self.cc_term[m as usize], self.cc_term[i]);
-                    let wi = if w != NONE {
-                        switch self.cc_ix.get(&w) {
-                            Some(v) => *v,
-                            None => NONE,
-                        }
-                    } else {
-                        NONE
-                    };
-                    if wi != NONE {
-                        if self.rep[wi as usize] != self.rep[i] {
-                            self.pend.push(Edge { u: i as u32, v: wi, p: ti, q: m, kind: E_SEL });
-                            any = true;
-                            break;
-                        }
-                    } else if m != ti {
+                let ti = switch self.cc_ix.get(&xa) {
+                    Some(v) => *v,
+                    None => {
+                        continue;
+                    },
+                };
+                let mut m = ti;
+                for _k in 0..n {
+                    let mx = tm.ref_at(self.cc_term[m as usize]);
+                    // An array a copy wrote (four operands, `Prover::mem_copy`): its members by cases, which
+                    // the prover makes.
+                    if mx.op == T_CALL && mx.b == 4 && tm.num_ref(mx).shr(72).is_zero() && m != ti {
                         self.push_want(self.cc_term[i], self.cc_term[m as usize], NONE);
                     }
-                }
-                m = self.next[m as usize];
-                if m == ti {
-                    break;
+                    if mx.op == T_AGG || mx.op == T_UPD {
+                        let w = sel_fold_read(tm, self.cc_term[m as usize], self.cc_term[i]);
+                        let wi = if w != NONE {
+                            switch self.cc_ix.get(&w) {
+                                Some(v) => *v,
+                                None => NONE,
+                            }
+                        } else {
+                            NONE
+                        };
+                        if wi != NONE {
+                            if self.rep[wi as usize] != self.rep[i] {
+                                self.pend.push(Edge { u: i as u32, v: wi, p: ti, q: m, kind: E_SEL });
+                                any = true;
+                                break;
+                            }
+                        } else if m != ti {
+                            self.push_want(self.cc_term[i], self.cc_term[m as usize], NONE);
+                        }
+                    }
+                    m = self.next[m as usize];
+                    if m == ti {
+                        break;
+                    }
                 }
             }
+            si_blk += step;
         }
         return any;
     }
@@ -6576,27 +7233,58 @@ extend Solver {
     // A merged pair the branch states unequal, opposite literals in one class, or two different
     // constants in one class: Some(true) with the proof's end set.
     fn conflict(self: &mut Self, tm: &Terms) Option<bool> {
+        static_assert(sizeof(Term) == 16, "Term layout");
         // The constants of each class, by their first member.
         let n = self.cc_term.len();
-        self.cc_tmp.assign_fill(n, NONE);
+        vec_simd_fill_u32(&mut self.cc_tmp, n, NONE);
         let kp = self.cc_tmp.as_mut_ptr();
         let rp = self.rep.as_ptr();
         let ctp = self.cc_term.as_ptr();
-        for i in 0..n {
-            let x = tm.ref_at(unsafe ctp[i]);
-            if x.op != T_INT && x.op != T_BOOL {
-                continue;
-            }
-            let r = (unsafe rp[i]) as usize;
-            let c = unsafe kp[r];
-            if c == NONE {
-                unsafe kp[r] = i as u32;
+        let ts_u32 = unsafe Slice::<u32> { ptr: tm.ts.as_ptr() as *const u32, len: tm.ts.len() * 4 };
+        let all4 = Mask::<4>::splat(true);
+        let zero4 = Simd::<u32, 4>::splat(0);
+        let two4 = Simd::<u32, 4>::splat(2);
+        let three4 = Simd::<u32, 4>::splat(3);
+        let sh16_4 = Simd::<u32, 4>::splat(16);
+        let ff4 = Simd::<u32, 4>::splat(0xFF);
+        let t_int4 = Simd::<u32, 4>::splat(T_INT);
+        let t_bool4 = Simd::<u32, 4>::splat(T_BOOL);
+        let mut i_blk: usize = 0;
+        while i_blk < n {
+            let mut hits: u64 = 0;
+            let step: usize = if i_blk + 4 <= n {
+                let tids = unsafe simd::load_unaligned::<u32, 4>(ctp + i_blk);
+                let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(
+                    ts_u32,
+                    tids.wrapping_shl(two4) | three4,
+                    all4,
+                    zero4,
+                );
+                let ops = metas.wrapping_shr(sh16_4) & ff4;
+                hits = (ops.equal(t_int4) | ops.equal(t_bool4)).to_bits();
+                4
             } else {
-                let cx = tm.ref_at(unsafe ctp[c as usize]);
-                if cx.k_ix != x.k_ix && *tm.num_ref(cx) != *tm.num_ref(x) {
-                    return self.end_with(X_CONST, c, i as u32, NONE);
+                let op = tm.ref_at(unsafe ctp[i_blk]).op;
+                hits = (op == T_INT || op == T_BOOL) as u64;
+                1
+            };
+            while hits != 0 {
+                let lane = hits.trailing_zeros();
+                hits &= hits - 1;
+                let i = i_blk + lane;
+                let x = tm.ref_at(unsafe ctp[i]);
+                let r = (unsafe rp[i]) as usize;
+                let c = unsafe kp[r];
+                if c == NONE {
+                    unsafe kp[r] = i as u32;
+                } else {
+                    let cx = tm.ref_at(unsafe ctp[c as usize]);
+                    if cx.k_ix != x.k_ix && *tm.num_ref(cx) != *tm.num_ref(x) {
+                        return self.end_with(X_CONST, c, i as u32, NONE);
+                    }
                 }
             }
+            i_blk += step;
         }
         return Some(false);
     }
@@ -6804,7 +7492,7 @@ extend Solver {
     // member that is an atom of the rows or a constant, joined to each later one. False past a bound.
     fn eq_rows(self: &mut Self, tm: &Terms) bool {
         let n = self.cc_term.len();
-        self.cc_tmp.assign_fill(n, NONE);
+        vec_simd_fill_u32(&mut self.cc_tmp, n, NONE);
         let ranow = self.ratom_now;
         let ralen = self.ratom_stamp.len();
         for i in 0..n {
@@ -6848,10 +7536,51 @@ extend Solver {
     ) bool {
         cand.clear_copy();
         sure.clear_copy();
-        let n = self.ostart[u as usize + 1] - self.ostart[u as usize];
-        for j in 0..n {
-            let a = self.olist[(self.ostart[u as usize] + j) as usize];
-            let b = self.olist[(self.ostart[v as usize] + pick(swap, n - 1 - j, j)) as usize];
+        let su = self.ostart[u as usize] as usize;
+        let sv = self.ostart[v as usize] as usize;
+        let n = self.ostart[u as usize + 1] as usize - su;
+        let olp = self.olist.as_ptr();
+        let mut j: usize = 0;
+        while j < n {
+            if !swap && j + 4 <= n {
+                let rep_s = self.rep.as_slice();
+                let all4 = Mask::<4>::splat(true);
+                let zero4 = Simd::<u32, 4>::splat(0);
+                let oa = unsafe simd::load_unaligned::<u32, 4>(olp + su + j);
+                let ob = unsafe simd::load_unaligned::<u32, 4>(olp + sv + j);
+                let ra = unsafe simd::gather_unchecked::<u32, u32, 4>(rep_s, oa, all4, zero4);
+                let rb = unsafe simd::gather_unchecked::<u32, u32, 4>(rep_s, ob, all4, zero4);
+                let mut diff = ra.not_equal(rb).to_bits();
+                while diff != 0 {
+                    let lane = diff.trailing_zeros();
+                    diff &= diff - 1;
+                    let a = oa[lane];
+                    let b = ob[lane];
+                    let ta = self.cc_term[a as usize];
+                    let tb = self.cc_term[b as usize];
+                    if !tm.is_int(ta) || !tm.is_int(tb) {
+                        return false;
+                    }
+                    let same = self.same_form(tm, ta, tb);
+                    if !same {
+                        if !use_model {
+                            return false;
+                        }
+                        let va = self.model_value(tm, ta);
+                        let vb = self.model_value(tm, tb);
+                        if va.is_none() || vb.is_none() || va.unwrap() != vb.unwrap() {
+                            return false;
+                        }
+                    }
+                    cand.push(pair(pick(a < b, a, b), pick(a < b, b, a)));
+                    sure.push(same);
+                }
+                j += 4;
+                continue;
+            }
+            let a = unsafe olp[su + j];
+            let b = unsafe olp[sv + pick(swap, n - 1 - j, j)];
+            j += 1;
             if self.rep[a as usize] == self.rep[b as usize] {
                 continue;
             }
@@ -6913,21 +7642,67 @@ extend Solver {
     ) bool {
         let nc = self.cc_term.len();
         self.s_apps.clear_copy();
-        for i in 0..nc {
-            if self.ostart[i] != self.ostart[i + 1] {
-                self.s_apps.push(i as u32);
+        let osp = self.ostart.as_ptr();
+        let mut oi: usize = 0;
+        while oi + 4 <= nc {
+            let v0 = unsafe simd::load_unaligned::<u32, 4>(osp + oi);
+            let v1 = unsafe simd::load_unaligned::<u32, 4>(osp + oi + 1);
+            if simd::reduce_or((v0 ^ v1).bitcast::<u64, 2>()) != 0 {
+                if unsafe osp[oi] != unsafe osp[oi + 1] {
+                    self.s_apps.push(oi as u32);
+                }
+                if unsafe osp[oi + 1] != unsafe osp[oi + 2] {
+                    self.s_apps.push((oi + 1) as u32);
+                }
+                if unsafe osp[oi + 2] != unsafe osp[oi + 3] {
+                    self.s_apps.push((oi + 2) as u32);
+                }
+                if unsafe osp[oi + 3] != unsafe osp[oi + 4] {
+                    self.s_apps.push((oi + 3) as u32);
+                }
             }
+            oi += 4;
+        }
+        while oi < nc {
+            if unsafe osp[oi] != unsafe osp[oi + 1] {
+                self.s_apps.push(oi as u32);
+            }
+            oi += 1;
         }
         if self.s_apps.len() > APPS_MAX {
             return true;
         }
         // The classes with users, and the classes a disequality or a literal of the branch names.
-        self.s_used.assign_fill(nc, false);
-        self.s_named.assign_fill(nc, false);
-        for i in 0..nc {
-            if self.ustart[i] != self.ustart[i + 1] {
-                self.s_used.set(self.rep[i] as usize, true);
+        vec_simd_fill_bool(&mut self.s_used, nc, false);
+        vec_simd_fill_bool(&mut self.s_named, nc, false);
+        let usp = self.ustart.as_ptr();
+        let rp = self.rep.as_ptr();
+        let sup = self.s_used.as_mut_ptr();
+        let mut ui: usize = 0;
+        while ui + 4 <= nc {
+            let v0 = unsafe simd::load_unaligned::<u32, 4>(usp + ui);
+            let v1 = unsafe simd::load_unaligned::<u32, 4>(usp + ui + 1);
+            if simd::reduce_or((v0 ^ v1).bitcast::<u64, 2>()) != 0 {
+                if unsafe usp[ui] != unsafe usp[ui + 1] {
+                    unsafe sup[(unsafe rp[ui]) as usize] = true;
+                }
+                if unsafe usp[ui + 1] != unsafe usp[ui + 2] {
+                    unsafe sup[(unsafe rp[ui + 1]) as usize] = true;
+                }
+                if unsafe usp[ui + 2] != unsafe usp[ui + 3] {
+                    unsafe sup[(unsafe rp[ui + 2]) as usize] = true;
+                }
+                if unsafe usp[ui + 3] != unsafe usp[ui + 4] {
+                    unsafe sup[(unsafe rp[ui + 3]) as usize] = true;
+                }
             }
+            ui += 4;
+        }
+        while ui < nc {
+            if unsafe usp[ui] != unsafe usp[ui + 1] {
+                unsafe sup[(unsafe rp[ui]) as usize] = true;
+            }
+            ui += 1;
         }
         for j in 0..st.neqs.len() {
             for t in [(st.neqs[j] >> 32) as u32, st.neqs[j] as u32] {
@@ -6967,7 +7742,7 @@ extend Solver {
             self.s_keyed.push(k & 0xFFFFFFFF00000000 | x as u64);
         }
         self.kuf = uf;
-        sort_u64(&mut self.s_keyed);
+        sort_u64_scratch(self.s_keyed.as_mut_ptr(), self.s_keyed.len(), &mut self.sort_buf);
         // The pairs of each bucket [g, e), as `s_apps` indices `x << 32 | y`, x before y.
         self.s_pairs.clear_copy();
         let mut g: usize = 0;
@@ -6991,7 +7766,7 @@ extend Solver {
             g = e;
         }
         if !pairs_sorted {
-            sort_u64(&mut self.s_pairs);
+            sort_u64_scratch(self.s_pairs.as_mut_ptr(), self.s_pairs.len(), &mut self.sort_buf);
         }
         let mut cand = replace(&mut self.s_cand, Vector::<u64>::new());
         let mut sure = replace(&mut self.s_sure, Vector::<bool>::new());

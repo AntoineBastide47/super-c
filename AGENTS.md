@@ -88,5 +88,6 @@
 
 ## 5. Git
 
-- Commit on `main`; create a branch only to fix CI.
-- Local `commit-msg` hook runs `check.sh`, replacing `./super-c` with `build/bootstrap/test/super-c`.
+- Commit on `main`; create a branch only to fix CI or run a `debug.yml` probe (`probe/*`, in an isolated worktree off `HEAD` so `main` stays untouched).
+- `debug.yml` is a scratch file CI you are free to rewrite and use as you seem fit.
+- Local `commit-msg` hook runs `check.sh`, replacing `./super-c` with `build/bootstrap/test/super-c`. On `probe/*` branches only, `git commit -n` may be used to skip the hook; never use `-n` or `--no-verify` on `main` or any other branch.

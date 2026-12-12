@@ -32,6 +32,7 @@ import ir::interp as iri;
 import atomic;
 import std::parallel::data as dpar;
 import std::mem::ptr;
+import std::simd;
 import std::collections::heap as hp;
 import ir::facts as fx;
 import ir::capture as cap;
@@ -62,11 +63,76 @@ const fn drv_bit(j: usize) u64 {
 }
 
 // `v` as `n` entries of NONE.
-fn fill(v: &mut Vector<u32>, n: usize)
-    panics if n as int > Vector::<u32, Global>::max_len()
-    ensures v.view().len() == n as int
-{
-    v.assign_fill(n, NONE);
+fn fill(v: &mut Vector<u32>, n: usize) {
+    vec_simd_fill_u32(v, n, NONE);
+}
+
+// 4-wide SIMD linear search for `target` in `p[0..n]`.
+@always_inline
+const fn simd_contains_u32(p: *const u32, n: usize, target: u32) bool {
+    let mut i: usize = 0;
+    if n >= 4 {
+        let tv = Simd::<u32, 4>::splat(target);
+        while i + 4 <= n {
+            let v = unsafe simd::load_unaligned::<u32, 4>(p + i);
+            if simd::reduce_min(v ^ tv) == 0 {
+                return true;
+            }
+            i += 4;
+        }
+    }
+    while i < n {
+        if unsafe p[i] == target {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// 2-wide SIMD linear search for `target` in `p[0..n]`.
+@always_inline
+const fn simd_contains_u64(p: *const u64, n: usize, target: u64) bool {
+    let mut i: usize = 0;
+    if n >= 2 {
+        let tv = Simd::<u64, 2>::splat(target);
+        while i + 2 <= n {
+            let v = unsafe simd::load_unaligned::<u64, 2>(p + i);
+            if v.equal(tv).any() {
+                return true;
+            }
+            i += 2;
+        }
+    }
+    while i < n {
+        if unsafe p[i] == target {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Length of the common prefix of `a[0..n]` and `b[0..n]` using 4-wide SIMD comparisons.
+@always_inline
+const fn simd_prefix_eq_u32(a: *const u32, b: *const u32, n: usize) usize {
+    let mut k: usize = 0;
+    if n >= 4 {
+        while k + 4 <= n {
+            let va = unsafe simd::load_unaligned::<u32, 4>(a + k);
+            let vb = unsafe simd::load_unaligned::<u32, 4>(b + k);
+            if simd::reduce_or((va ^ vb).bitcast::<u64, 2>()) != 0 {
+                break;
+            }
+            k += 4;
+        }
+    }
+    while k < n && unsafe {
+        a[k] == b[k]
+    } {
+        k += 1;
+    }
+    return k;
 }
 
 // ---- exact evaluation --------------------------------------------------------------------------
@@ -8898,10 +8964,8 @@ extend Prover {
 
     fn stated(self: &Self, pc: &Vector<u32>, goal: u32) bool {
         let n = pc.len();
-        for j in 0..n {
-            if pc[j] == goal {
-                return true;
-            }
+        if simd_contains_u32(pc.as_ptr(), n, goal) {
+            return true;
         }
         let mut gs = Vector::<u32>::new();
         if self.tm.ref_at(goal).op == T_OR {
@@ -11107,7 +11171,7 @@ extend Prover {
         let mut keys = self.take_u32();
         let mut sel = self.take_u32();
         for i in 0..calls.len() {
-            if stated.contains(&calls[i]) {
+            if simd_contains_u32(stated.as_ptr(), stated.len(), calls[i]) {
                 continue;
             }
             for j in 0..stated.len() {
@@ -11117,16 +11181,41 @@ extend Prover {
                 }
                 self.tm.operands(calls[i], &mut xa);
                 self.tm.operands(stated[j], &mut xb);
-                if xa.len() != xb.len() {
+                let xlen = xa.len();
+                if xlen != xb.len() {
                     continue;
                 }
                 // One operand apart: the others are the same terms.
                 let mut diff = NONE;
                 let mut ndiff: u32 = 0;
-                for q in 0..xa.len() {
-                    if xa[q] != xb[q] {
-                        diff = q as u32;
-                        ndiff += 1;
+                let mut q: usize = 0;
+                if xlen >= 4 {
+                    let xap = xa.as_ptr();
+                    let xbp = xb.as_ptr();
+                    let zero4 = Simd::<u32, 4>::splat(0);
+                    while q + 4 <= xlen {
+                        let va = unsafe simd::load_unaligned::<u32, 4>(xap + q);
+                        let vb = unsafe simd::load_unaligned::<u32, 4>(xbp + q);
+                        let mut m = (va ^ vb).not_equal(zero4).to_bits();
+                        while m != 0 {
+                            let lane = m.trailing_zeros();
+                            diff = (q + lane) as u32;
+                            ndiff += 1;
+                            m &= m - 1;
+                        }
+                        if ndiff > 1 {
+                            break;
+                        }
+                        q += 4;
+                    }
+                }
+                if ndiff <= 1 {
+                    while q < xlen {
+                        if xa[q] != xb[q] {
+                            diff = q as u32;
+                            ndiff += 1;
+                        }
+                        q += 1;
                     }
                 }
                 if ndiff != 1 {
@@ -12348,7 +12437,7 @@ extend Prover {
         for j in 0..ps.cone_end[0] as usize {
             ps.cone_stamp.set(ps.cone_pool[j] as usize, now);
         }
-        ps.cone_keep.assign_fill(nh, false);
+        vec_simd_fill_bool(&mut ps.cone_keep, nh, false);
         for _round in 0..nh + 1 {
             let mut changed = false;
             for k in 0..nh {
@@ -12558,8 +12647,89 @@ extend Prover {
                 // An array view's element is read as the array's member (`seq_at`): its index.
                 let xa = self.view_arr(x);
                 let ya = self.view_arr(y);
-                for r in 0..reach.len() {
+                static_assert(sizeof(Term) == 16, "Term layout");
+                let rlen = reach.len();
+                let rp = reach.as_ptr();
+                let all4 = Mask::<4>::splat(true);
+                let zero4 = Simd::<u32, 4>::splat(0);
+                let two4 = Simd::<u32, 4>::splat(2);
+                let three4 = Simd::<u32, 4>::splat(3);
+                let sh16 = Simd::<u32, 4>::splat(16);
+                let ff4 = Simd::<u32, 4>::splat(0xFF);
+                let tsel4 = Simd::<u32, 4>::splat(T_SEL);
+                let tcall4 = Simd::<u32, 4>::splat(T_CALL);
+                let mut r: usize = 0;
+                while r < rlen {
+                    if r + 4 <= rlen {
+                        let ts_u32 = unsafe Slice::<u32> {
+                            ptr: self.tm.ts.as_ptr() as *const u32,
+                            len: self.tm.ts.len() * 4,
+                        };
+                        let rxs = unsafe simd::load_unaligned::<u32, 4>(rp + r);
+                        let idx = rxs.wrapping_shl(two4) | three4;
+                        let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(ts_u32, idx, all4, zero4);
+                        let ops = metas.wrapping_shr(sh16) & ff4;
+                        let mut m = (ops.equal(tsel4) | ops.equal(tcall4)).to_bits();
+                        while m != 0 {
+                            let lane = m.trailing_zeros();
+                            m &= m - 1;
+                            let t = reach[r + lane];
+                            let tx = self.tm.at(t);
+                            if tx.op == T_SEL && tx.a != NONE && (tx.a == xa || tx.a == ya) {
+                                let kx = self.tm.at(tx.b);
+                                let i = pick(kx.op == T_CAST, kx.a, tx.b);
+                                let ax = self.seq_at(x, i, tx.w, tx.sg);
+                                let ay = self.seq_at(y, i, tx.w, tx.sg);
+                                let eq = self.tm.cmp(T_EQ, ax, ay);
+                                let f = self.imp(e, eq);
+                                if !self.tm.is_true(f) && !simd_contains_u32(hyps.as_ptr(), hyps.len(), f) && !simd_contains_u32(
+                                    sfacts.as_ptr(),
+                                    sfacts.len(),
+                                    f,
+                                ) {
+                                    sfacts.push(f);
+                                    seqadd = true;
+                                }
+                                continue;
+                            }
+                            let tk = self.sq_of(t);
+                            if tk != SQ_AT && tk != SQ_DHAS && tk != SQ_DGET {
+                                continue;
+                            }
+                            let sq = self.tm.args[tx.a as usize];
+                            if sq != x && sq != y {
+                                continue;
+                            }
+                            let i = self.tm.args[(tx.a + 1) as usize];
+                            let kk = if let Some(v) = self.dictk.get(&e) {
+                                *v
+                            } else {
+                                TYPE_NONE as u64
+                            };
+                            let (km, kt) = ((kk >> 32) as ModuleId, (kk & 0xFFFFFFFFu64) as TypeId);
+                            let (ax, ay) = if tk == SQ_DHAS {
+                                (self.dict_has(km, kt, x, i), self.dict_has(km, kt, y, i))
+                            } else if tk == SQ_DGET {
+                                (self.dict_get(km, kt, x, i, tx.w, tx.sg), self.dict_get(km, kt, y, i, tx.w, tx.sg))
+                            } else {
+                                (self.seq_at(x, i, tx.w, tx.sg), self.seq_at(y, i, tx.w, tx.sg))
+                            };
+                            let eq = self.tm.cmp(T_EQ, ax, ay);
+                            let f = self.imp(e, eq);
+                            if !self.tm.is_true(f) && !simd_contains_u32(hyps.as_ptr(), hyps.len(), f) && !simd_contains_u32(
+                                sfacts.as_ptr(),
+                                sfacts.len(),
+                                f,
+                            ) {
+                                sfacts.push(f);
+                                seqadd = true;
+                            }
+                        }
+                        r += 4;
+                        continue;
+                    }
                     let t = reach[r];
+                    r += 1;
                     let tx = self.tm.at(t);
                     if tx.op == T_SEL && tx.a != NONE && (tx.a == xa || tx.a == ya) {
                         let kx = self.tm.at(tx.b);
@@ -12568,7 +12738,11 @@ extend Prover {
                         let ay = self.seq_at(y, i, tx.w, tx.sg);
                         let eq = self.tm.cmp(T_EQ, ax, ay);
                         let f = self.imp(e, eq);
-                        if !self.tm.is_true(f) && !hyps.contains(&f) && !sfacts.contains(&f) {
+                        if !self.tm.is_true(f) && !simd_contains_u32(hyps.as_ptr(), hyps.len(), f) && !simd_contains_u32(
+                            sfacts.as_ptr(),
+                            sfacts.len(),
+                            f,
+                        ) {
                             sfacts.push(f);
                             seqadd = true;
                         }
@@ -12598,7 +12772,11 @@ extend Prover {
                     };
                     let eq = self.tm.cmp(T_EQ, ax, ay);
                     let f = self.imp(e, eq);
-                    if !self.tm.is_true(f) && !hyps.contains(&f) && !sfacts.contains(&f) {
+                    if !self.tm.is_true(f) && !simd_contains_u32(hyps.as_ptr(), hyps.len(), f) && !simd_contains_u32(
+                        sfacts.as_ptr(),
+                        sfacts.len(),
+                        f,
+                    ) {
                         sfacts.push(f);
                         seqadd = true;
                     }
@@ -12663,7 +12841,18 @@ extend Prover {
                         cands.extend_copy(&ints);
                     }
                 } else {
+                    static_assert(sizeof(Term) == 16, "Term layout");
                     let ntrig = self.qclo[ci as usize].trig.len();
+                    let rlen = reach.len();
+                    let rp = reach.as_ptr();
+                    let ts_u32 = unsafe Slice::<u32> {
+                        ptr: self.tm.ts.as_ptr() as *const u32,
+                        len: self.tm.ts.len() * 4,
+                    };
+                    let all4 = Mask::<4>::splat(true);
+                    let zero4 = Simd::<u32, 4>::splat(0);
+                    let two4 = Simd::<u32, 4>::splat(2);
+                    let three4 = Simd::<u32, 4>::splat(3);
                     for g in 0..ntrig {
                         let tg = self.qclo[ci as usize].trig[g];
                         let tgx = self.tm.ref_at(tg);
@@ -12671,17 +12860,49 @@ extend Prover {
                         let tgw = tgx.w;
                         let tgsg = tgx.sg;
                         let is_k = tg == own;
-                        for x in 0..reach.len() {
-                            let rx = reach[x];
-                            if !is_k {
-                                let ux = self.tm.ref_at(rx);
-                                if ux.op != tgop || ux.w != tgw || ux.sg != tgsg {
-                                    continue;
+                        if !is_k && rlen >= 4 {
+                            let tmeta = tgw as u32 | tgop as u32 << 16 | tgsg as u32 << 24;
+                            let tmeta4 = Simd::<u32, 4>::splat(tmeta);
+                            let mut x: usize = 0;
+                            while x + 4 <= rlen {
+                                let rxs = unsafe simd::load_unaligned::<u32, 4>(rp + x);
+                                let idx = rxs.wrapping_shl(two4) | three4;
+                                let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(ts_u32, idx, all4, zero4);
+                                let mut m = metas.equal(tmeta4).to_bits();
+                                while m != 0 {
+                                    let lane = m.trailing_zeros();
+                                    m &= m - 1;
+                                    let t = self.matched(tg, own, unsafe rp[x + lane]);
+                                    if t != NONE && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                        cands.push(t);
+                                    }
                                 }
+                                x += 4;
                             }
-                            let t = self.matched(tg, own, rx);
-                            if t != NONE && !cands.contains(&t) {
-                                cands.push(t);
+                            while x < rlen {
+                                let rx = reach[x];
+                                let ux = self.tm.ref_at(rx);
+                                if ux.op == tgop && ux.w == tgw && ux.sg == tgsg {
+                                    let t = self.matched(tg, own, rx);
+                                    if t != NONE && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                        cands.push(t);
+                                    }
+                                }
+                                x += 1;
+                            }
+                        } else {
+                            for x in 0..rlen {
+                                let rx = reach[x];
+                                if !is_k {
+                                    let ux = self.tm.ref_at(rx);
+                                    if ux.op != tgop || ux.w != tgw || ux.sg != tgsg {
+                                        continue;
+                                    }
+                                }
+                                let t = self.matched(tg, own, rx);
+                                if t != NONE && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                    cands.push(t);
+                                }
                             }
                         }
                     }
@@ -13586,12 +13807,13 @@ extend Prover {
     }
 
     const fn fac_has(self: &Self, s: usize, l: usize, x: u32) bool {
-        for i in s..s + l {
-            if self.fac_pool[i] == x {
-                return true;
-            }
-        }
-        return false;
+        return simd_contains_u32(
+            unsafe {
+                self.fac_pool.as_ptr() + s
+            },
+            l,
+            x,
+        );
     }
 
     fn conjuncts_pool(self: &mut Self, f: u32, start: usize, depth: u32) {
@@ -13602,14 +13824,14 @@ extend Prover {
             self.conjuncts_pool(xa, start, depth + 1);
             self.conjuncts_pool(xb, start, depth + 1);
         } else if !self.tm.is_true(f) {
-            let mut has = false;
-            for i in start..self.fac_pool.len() {
-                if self.fac_pool[i] == f {
-                    has = true;
-                    break;
-                }
-            }
-            if !has {
+            let ln = self.fac_pool.len() - start;
+            if !simd_contains_u32(
+                unsafe {
+                    self.fac_pool.as_ptr() + start
+                },
+                ln,
+                f,
+            ) {
                 self.fac_pool.push(f);
             }
         }
@@ -26956,24 +27178,48 @@ extend Prover {
             return false;
         }
         let mut diff = self.take_u32();
-        for i in 0..n - 1 {
+        let m = n - 1;
+        let mut i: usize = 0;
+        let none4 = Simd::<u32, 4>::splat(NONE);
+        if m >= 4 {
+            let ap = a.state.as_ptr();
+            let bp = b.state.as_ptr();
+            while i + 4 <= m {
+                let va = unsafe simd::load_unaligned::<u32, 4>(ap + i);
+                let vb = unsafe simd::load_unaligned::<u32, 4>(bp + i);
+                let skip = va.equal(vb) | va.equal(none4) | vb.equal(none4);
+                let mut dm = (!skip).to_bits() & 0xFu64;
+                while dm != 0 {
+                    let lane = dm.trailing_zeros();
+                    dm &= dm - 1;
+                    let idx = i + lane;
+                    let ta = self.tm.at(unsafe ap[idx]);
+                    let tb = self.tm.at(unsafe bp[idx]);
+                    if ta.w == W_OTHER || ta.w != tb.w || ta.sg != tb.sg {
+                        self.put_u32(diff);
+                        return false;
+                    }
+                    diff.push(idx as u32);
+                }
+                i += 4;
+            }
+        }
+        while i < m {
             let va = a.state[i];
             let vb = b.state[i];
-            if va == vb || va == NONE || vb == NONE {
-                continue;
+            if va != vb && va != NONE && vb != NONE {
+                let ta = self.tm.at(va);
+                let tb = self.tm.at(vb);
+                if ta.w == W_OTHER || ta.w != tb.w || ta.sg != tb.sg {
+                    self.put_u32(diff);
+                    return false;
+                }
+                diff.push(i as u32);
             }
-            let ta = self.tm.at(va);
-            let tb = self.tm.at(vb);
-            if ta.w == W_OTHER || ta.w != tb.w || ta.sg != tb.sg {
-                self.put_u32(diff);
-                return false;
-            }
-            diff.push(i as u32);
+            i += 1;
         }
-        let mut k: usize = 0;
-        while k < a.conds.len() && k < b.conds.len() && a.conds[k] == b.conds[k] {
-            k += 1;
-        }
+        let min_c = a.conds.len().min(b.conds.len());
+        let k = simd_prefix_eq_u32(a.conds.as_ptr(), b.conds.as_ptr(), min_c);
         let nt = self.tm.ts.len();
         let ps = unsafe &mut *self.ps.get();
         if ps.na_lits_stamp.len() < nt {
@@ -27004,16 +27250,54 @@ extend Prover {
             }
         }
         let mut cb = self.tm.boolean(true);
-        for j in k..b.conds.len() {
+        let mut j = k;
+        let bclen = b.conds.len();
+        if bclen - k >= 4 {
+            let bcp = b.conds.as_ptr();
+            let st_s = ps.na_lits_stamp.as_slice();
+            let vl_s = ps.na_lits_val.as_slice();
+            let all4 = Mask::<4>::splat(true);
+            let zero16_4 = Simd::<u16, 4>::splat(0);
+            let zero4 = Simd::<u32, 4>::splat(0);
+            let mnow4 = Simd::<u16, 4>::splat(mnow);
+            let two4 = Simd::<u32, 4>::splat(2);
+            while j + 4 <= bclen {
+                let fs = unsafe simd::load_unaligned::<u32, 4>(bcp + j);
+                let sts = unsafe simd::gather_unchecked::<u16, u32, 4>(st_s, fs, all4, zero16_4);
+                let vls = unsafe simd::gather_unchecked::<u32, u32, 4>(vl_s, fs, all4, zero4);
+                let mut cm = (sts.not_equal(mnow4) | vls.not_equal(two4)).to_bits();
+                while cm != 0 {
+                    let lane = cm.trailing_zeros();
+                    cm &= cm - 1;
+                    cb = self.tm.and(cb, unsafe bcp[j + lane]);
+                }
+                j += 4;
+            }
+        }
+        while j < bclen {
             let fi = b.conds[j] as usize;
             if ps.na_lits_stamp[fi] != mnow || ps.na_lits_val[fi] != 2 {
                 cb = self.tm.and(cb, b.conds[j]);
             }
+            j += 1;
         }
-        for i in 0..n - 1 {
-            if a.state[i] == NONE || b.state[i] == NONE {
-                a.state.set(i, NONE);
+        let mut si: usize = 0;
+        if m >= 4 {
+            let ap = a.state.as_mut_ptr();
+            let bp = b.state.as_ptr();
+            while si + 4 <= m {
+                let va = unsafe simd::load_unaligned::<u32, 4>(ap as *const u32 + si);
+                let vb = unsafe simd::load_unaligned::<u32, 4>(bp + si);
+                let res = simd::choose(va.equal(none4) | vb.equal(none4), none4, va);
+                unsafe simd::store_unaligned::<u32, 4>(ap + si, res);
+                si += 4;
             }
+        }
+        while si < m {
+            if a.state[si] == NONE || b.state[si] == NONE {
+                a.state.set(si, NONE);
+            }
+            si += 1;
         }
         for q in 0..diff.len() {
             let i = diff[q] as usize;
@@ -36763,56 +37047,99 @@ extend Prover {
             a.ens.clear_copy();
         }
         let mut diff = self.take_u32();
-        for i in 0..a.state.len() {
-            let (x, y) = (a.state[i], b.state[i]);
-            if x == y || x == NONE || y == NONE {
-                continue;
-            }
-            let (tx, ty) = (self.tm.at(x), self.tm.at(y));
-            if ty.w != tx.w || ty.sg != tx.sg {
-                if self.facts_only {
-                    a.state.set(i, NONE);
-                    continue;
+        let slen = a.state.len();
+        let none4 = Simd::<u32, 4>::splat(NONE);
+        let mut i: usize = 0;
+        if slen >= 4 {
+            let ap = a.state.as_mut_ptr();
+            let bp = b.state.as_ptr();
+            while i + 4 <= slen {
+                let va = unsafe simd::load_unaligned::<u32, 4>(ap as *const u32 + i);
+                let vb = unsafe simd::load_unaligned::<u32, 4>(bp + i);
+                let skip = va.equal(vb) | va.equal(none4) | vb.equal(none4);
+                let mut dm = (!skip).to_bits() & 0xFu64;
+                while dm != 0 {
+                    let lane = dm.trailing_zeros();
+                    dm &= dm - 1;
+                    let idx = i + lane;
+                    let (tx, ty) = (self.tm.at(unsafe ap[idx]), self.tm.at(unsafe bp[idx]));
+                    if ty.w != tx.w || ty.sg != tx.sg {
+                        if self.facts_only {
+                            unsafe {
+                                ap[idx] = NONE;
+                            }
+                            continue;
+                        }
+                        self.put_u32(diff);
+                        return false;
+                    }
+                    diff.push(idx as u32);
                 }
-                self.put_u32(diff);
-                return false;
+                i += 4;
             }
-            diff.push(i as u32);
         }
-        for i in 0..a.state.len() {
-            if b.state[i] == NONE {
-                a.state.set(i, NONE);
+        while i < slen {
+            let (x, y) = (a.state[i], b.state[i]);
+            if x != y && x != NONE && y != NONE {
+                let (tx, ty) = (self.tm.at(x), self.tm.at(y));
+                if ty.w != tx.w || ty.sg != tx.sg {
+                    if self.facts_only {
+                        a.state.set(i, NONE);
+                        i += 1;
+                        continue;
+                    }
+                    self.put_u32(diff);
+                    return false;
+                }
+                diff.push(i as u32);
             }
+            i += 1;
+        }
+        let mut si: usize = 0;
+        if slen >= 4 {
+            let ap = a.state.as_mut_ptr();
+            let bp = b.state.as_ptr();
+            while si + 4 <= slen {
+                let va = unsafe simd::load_unaligned::<u32, 4>(ap as *const u32 + si);
+                let vb = unsafe simd::load_unaligned::<u32, 4>(bp + si);
+                let res = simd::choose(vb.equal(none4), none4, va);
+                unsafe simd::store_unaligned::<u32, 4>(ap + si, res);
+                si += 4;
+            }
+        }
+        while si < slen {
+            if b.state[si] == NONE {
+                a.state.set(si, NONE);
+            }
+            si += 1;
         }
         for j in 0..b.esc.len() {
-            if !a.esc.contains(&b.esc[j]) {
+            if !simd_contains_u32(a.esc.as_ptr(), a.esc.len(), b.esc[j]) {
                 a.esc.push(b.esc[j]);
             }
         }
         for j in 0..b.aesc.len() {
-            if !a.aesc.contains(&b.aesc[j]) {
+            if !simd_contains_u32(a.aesc.as_ptr(), a.aesc.len(), b.aesc[j]) {
                 a.aesc.push(b.aesc[j]);
             }
         }
         for j in 0..b.copen.len() {
-            if !a.copen.contains(&b.copen[j]) {
+            if !simd_contains_u64(a.copen.as_ptr(), a.copen.len(), b.copen[j]) {
                 a.copen.push(b.copen[j]);
             }
         }
         for j in 0..b.links.len() {
-            if !a.links.contains(&b.links[j]) {
+            if !simd_contains_u64(a.links.as_ptr(), a.links.len(), b.links[j]) {
                 a.links.push(b.links[j]);
             }
         }
         for j in 0..b.views.len() {
-            if !a.views.contains(&b.views[j]) {
+            if !simd_contains_u64(a.views.as_ptr(), a.views.len(), b.views[j]) {
                 a.views.push(b.views[j]);
             }
         }
-        let mut k: usize = 0;
-        while k < a.pc.len() && k < b.pc.len() && a.pc[k] == b.pc[k] {
-            k += 1;
-        }
+        let min_pc = a.pc.len().min(b.pc.len());
+        let k = simd_prefix_eq_u32(a.pc.as_ptr(), b.pc.as_ptr(), min_pc);
         let nt = self.tm.ts.len();
         let ps = unsafe &mut *self.ps.get();
         if ps.na_lits_stamp.len() < nt {
@@ -36843,11 +37170,36 @@ extend Prover {
             }
         }
         let mut cb = self.tm.boolean(true);
-        for j in k..b.pc.len() {
+        let mut j = k;
+        let bplen = b.pc.len();
+        if bplen - k >= 4 {
+            let bpp = b.pc.as_ptr();
+            let st_s = ps.na_lits_stamp.as_slice();
+            let vl_s = ps.na_lits_val.as_slice();
+            let all4 = Mask::<4>::splat(true);
+            let zero16_4 = Simd::<u16, 4>::splat(0);
+            let zero4 = Simd::<u32, 4>::splat(0);
+            let mnow4 = Simd::<u16, 4>::splat(mnow);
+            let two4 = Simd::<u32, 4>::splat(2);
+            while j + 4 <= bplen {
+                let fs = unsafe simd::load_unaligned::<u32, 4>(bpp + j);
+                let sts = unsafe simd::gather_unchecked::<u16, u32, 4>(st_s, fs, all4, zero16_4);
+                let vls = unsafe simd::gather_unchecked::<u32, u32, 4>(vl_s, fs, all4, zero4);
+                let mut cm = (sts.not_equal(mnow4) | vls.not_equal(two4)).to_bits();
+                while cm != 0 {
+                    let lane = cm.trailing_zeros();
+                    cm &= cm - 1;
+                    cb = self.tm.and(cb, unsafe bpp[j + lane]);
+                }
+                j += 4;
+            }
+        }
+        while j < bplen {
             let fi = b.pc[j] as usize;
             if ps.na_lits_stamp[fi] != mnow || ps.na_lits_val[fi] != 2 {
                 cb = self.tm.and(cb, b.pc[j]);
             }
+            j += 1;
         }
         let drop_or = self.facts_only && (k + kept.len() > 48 || diff.len() > 6);
         for q in 0..diff.len() {

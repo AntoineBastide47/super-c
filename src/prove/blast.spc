@@ -16,6 +16,7 @@
 //
 // A literal is `var << 1 | negated`; variable 0 is true (a unit clause).
 import prove::terms as *;
+import std::simd;
 
 pub(package) const L_TRUE: u32 = 0;
 pub(package) const L_FALSE: u32 = 1;
@@ -69,7 +70,7 @@ const fn make_gate(v: u32, a: u32, b: u32, c: u32, op: u8) Gate {
 
 // Single-array 16-byte slot (8 slots per 128 B cache line) for O(1)-clear generation-stamped
 // u64 -> u32 hash tables (`gates`, `muxes`, `atoms`, `vk`).
-@derive(Copy)
+@derive(Copy, Default)
 struct GateSlot {
     key: u64,
     val: u32,
@@ -185,7 +186,7 @@ extend GateTable {
         };
         let mask = new_cap - 1;
         let mut nbuf = Vector::<GateSlot>::with_capacity(new_cap);
-        nbuf.assign_fill(new_cap, GateSlot { key: 0, val: 0, stamp: 0 });
+        nbuf.resize_default(new_cap);
         let nsp = nbuf.as_mut_ptr();
         let osp = self.ptr;
         let now = self.now;
@@ -446,6 +447,25 @@ extend Cnf {
         }
         self.units.push(en as u64 << 32 | l as u64);
         unsafe self.p_ends[en] = n1 as u32;
+        self.ends_len = en + 1;
+    }
+
+    @always_inline
+    pub(package) fn push_binary(self: &mut Self, a: u32, b: u32) {
+        let n = self.lits_len;
+        if unlikely(n + 2 > self.lits_cap) {
+            self.grow_lits(2);
+        }
+        let lp = self.p_lits;
+        unsafe lp[n] = a;
+        unsafe lp[n + 1] = b;
+        let n2 = n + 2;
+        self.lits_len = n2;
+        let en = self.ends_len;
+        if unlikely(en == self.ends_cap) {
+            self.grow_ends(1);
+        }
+        unsafe self.p_ends[en] = n2 as u32;
         self.ends_len = en + 1;
     }
 
@@ -1101,16 +1121,24 @@ extend Blaster {
         if let Some(n0) = self.nat.get(&t) {
             let n = *n0;
             if let Some(s0) = self.vk.get(&(t as u64 << 16 | n as u64)) {
-                let s = *s0;
-                for i in 0..n {
-                    if self.vecs[(s + i) as usize] > L_FALSE {
+                let s = (*s0) as usize;
+                let n_u = n as usize;
+                let vp = self.vecs.as_ptr();
+                let mut i: usize = 0;
+                while i + 4 <= n_u {
+                    if simd::reduce_max(unsafe simd::load_unaligned::<u32, 4>(vp + s + i)) > L_FALSE {
                         return false;
                     }
+                    i += 4;
                 }
-                out.clear_copy();
-                for i in 0..n {
-                    out.push(self.vecs[(s + i) as usize]);
+                while i < n_u {
+                    if unsafe vp[s + i] > L_FALSE {
+                        return false;
+                    }
+                    i += 1;
                 }
+                vec_prep_u32(out, n_u);
+                simd_copy_u32(out.as_mut_ptr(), unsafe (vp + s), n_u);
                 return true;
             }
         }
@@ -1176,9 +1204,53 @@ extend Blaster {
         self.get(tm, a, n, &mut p);
         self.get(tm, b, n, &mut q);
         let mut clash = false;
-        for i in 0..n as usize {
-            let pi = p[i];
-            let qi = q[i];
+        let nu = n as usize;
+        let pp = p.as_ptr();
+        let qp = q.as_ptr();
+        let zero4 = Simd::<u32, 4>::splat(0);
+        let mut i: usize = 0;
+        while i < nu {
+            if i + 4 <= nu {
+                let vp = unsafe simd::load_unaligned::<u32, 4>(pp + i);
+                let vq = unsafe simd::load_unaligned::<u32, 4>(qp + i);
+                let diff = vp ^ vq;
+                if simd::reduce_or(diff.bitcast::<u64, 2>()) == 0 {
+                    i += 4;
+                    continue;
+                }
+                let mut ne = diff.not_equal(zero4).to_bits();
+                while ne != 0 {
+                    let lane = ne.trailing_zeros();
+                    ne &= ne - 1;
+                    let pi = vp[lane];
+                    let qi = vq[lane];
+                    if pi == (qi ^ 1) {
+                        self.unit(L_FALSE);
+                        clash = true;
+                        break;
+                    }
+                    if qi == L_TRUE {
+                        self.unit(pi);
+                    } else if qi == L_FALSE {
+                        self.unit(pi ^ 1);
+                    } else if pi == L_TRUE {
+                        self.unit(qi);
+                    } else if pi == L_FALSE {
+                        self.unit(qi ^ 1);
+                    } else {
+                        self.cnf.push_binary(pi ^ 1, qi);
+                        self.cnf.push_binary(pi, qi ^ 1);
+                    }
+                }
+                if clash {
+                    break;
+                }
+                i += 4;
+                continue;
+            }
+            let pi = unsafe pp[i];
+            let qi = unsafe qp[i];
+            i += 1;
             if pi == qi {
                 continue;
             }
@@ -1196,8 +1268,8 @@ extend Blaster {
             } else if pi == L_FALSE {
                 self.unit(qi ^ 1);
             } else {
-                self.clause(pi ^ 1, qi, NONE);
-                self.clause(pi, qi ^ 1, NONE);
+                self.cnf.push_binary(pi ^ 1, qi);
+                self.cnf.push_binary(pi, qi ^ 1);
             }
         }
         self.s_p = p;
@@ -1222,8 +1294,47 @@ extend Blaster {
         c.clear_copy();
         let mut done = false;
         let mut res = false;
-        for i in 0..n as usize {
-            let d = self.xor2(p[i], q[i]);
+        let nu = n as usize;
+        let pp = p.as_ptr();
+        let qp = q.as_ptr();
+        let zero4 = Simd::<u32, 4>::splat(0);
+        let mut i: usize = 0;
+        while i < nu {
+            if i + 4 <= nu {
+                let vp = unsafe simd::load_unaligned::<u32, 4>(pp + i);
+                let vq = unsafe simd::load_unaligned::<u32, 4>(qp + i);
+                let diff = vp ^ vq;
+                if simd::reduce_or(diff.bitcast::<u64, 2>()) == 0 {
+                    i += 4;
+                    continue;
+                }
+                let mut ne = diff.not_equal(zero4).to_bits();
+                while ne != 0 {
+                    let lane = ne.trailing_zeros();
+                    ne &= ne - 1;
+                    let d = self.xor2(vp[lane], vq[lane]);
+                    if !self.ok {
+                        done = true;
+                        res = false;
+                        break;
+                    }
+                    if d == L_TRUE {
+                        done = true;
+                        res = true;
+                        break;
+                    }
+                    if d != L_FALSE {
+                        c.push(d);
+                    }
+                }
+                if done {
+                    break;
+                }
+                i += 4;
+                continue;
+            }
+            let d = self.xor2(unsafe pp[i], unsafe qp[i]);
+            i += 1;
             if !self.ok {
                 done = true;
                 res = false;
@@ -1332,12 +1443,10 @@ extend Blaster {
 
     // The bits of leaf `t` (its type's width and a sign) into `out`.
     pub(package) fn leaf_bits(self: &Self, t: u32, out: &mut Vector<u32>) {
-        out.clear_copy();
-        let n = *self.nat.get(&t).unwrap();
-        let s = *self.vk.get(&(t as u64 << 16 | n as u64)).unwrap();
-        for i in 0..n {
-            out.push(self.vecs[(s + i) as usize]);
-        }
+        let n = (*self.nat.get(&t).unwrap()) as usize;
+        let s = (*self.vk.get(&(t as u64 << 16 | n as u64)).unwrap()) as usize;
+        vec_prep_u32(out, n);
+        simd_copy_u32(out.as_mut_ptr(), unsafe (self.vecs.as_ptr() + s), n);
     }
 
     // Verify that `model` satisfies every clause of `cnf` and keeps variable 0 true.
@@ -1348,15 +1457,37 @@ extend Blaster {
         let ep = cnf.p_ends;
         let lp = cnf.p_lits;
         let mp = model.as_ptr();
+        let mod_u8 = unsafe Slice::<u8> { ptr: mp as *const u8, len: model.len() };
+        let all8 = Mask::<8>::splat(true);
+        let one32_8 = Simd::<u32, 8>::splat(1);
+        let zero8 = Simd::<u8, 8>::splat(0);
+        let one8 = Simd::<u8, 8>::splat(1);
         let mut s: u32 = 0;
         for ci in 0..cnf.ends_len {
             let e = unsafe ep[ci];
             let mut ok = false;
-            for j in s..e {
-                let l = unsafe lp[j as usize];
-                if unsafe mp[(l >> 1) as usize] == ((l & 1) == 0) {
+            let mut j = s as usize;
+            let end = e as usize;
+            while j + 8 <= end {
+                let lits = unsafe simd::load_unaligned::<u32, 8>(lp + j);
+                let vars = lits.wrapping_shr(one32_8);
+                let mv = unsafe simd::gather_unchecked::<u8, u32, 8>(mod_u8, vars, all8, zero8);
+                let neg = (lits & one32_8).cast::<u8>();
+                // Satisfied when `mv != neg` (since `mv` is 0/1 and `neg` is 0/1: `(mv ^ neg) == 1`).
+                if simd::reduce_or(mv ^ neg ^ one8) != 0 {
                     ok = true;
                     break;
+                }
+                j += 8;
+            }
+            if !ok {
+                while j < end {
+                    let l = unsafe lp[j];
+                    if unsafe mp[(l >> 1) as usize] == ((l & 1) == 0) {
+                        ok = true;
+                        break;
+                    }
+                    j += 1;
                 }
             }
             if !ok {
@@ -1386,8 +1517,15 @@ extend Blaster {
         let units_len = self.cnf.units.len();
         let up = self.cnf.units.as_ptr();
         let bseed0 = (nv as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
+        let pol: [u64x2; 2] = [zeros, ones];
         if two_batches {
-            val.assign_fill(nv * 2, zeros);
+            let need = nv * 2;
+            if val.len() < need {
+                val.assign_fill(need, zeros);
+            } else {
+                val.truncate_copy(need);
+                simd_fill_u64(val.as_mut_ptr() as *mut u64, need * 2, 0u64);
+            }
             let vp = val.as_mut_ptr();
             unsafe vp[0] = ones;
             unsafe vp[1] = ones;
@@ -1604,8 +1742,8 @@ extend Blaster {
                 let g = unsafe dp[gi];
                 let ai = (g.a & ~1u32) as usize;
                 let bi = (g.b & ~1u32) as usize;
-                let ma = u64x2::splat(0u64.wrapping_sub(g.a & 1));
-                let mb = u64x2::splat(0u64.wrapping_sub(g.b & 1));
+                let ma = pol[(g.a & 1) as usize];
+                let mb = pol[(g.b & 1) as usize];
                 let va0 = unsafe vp[ai] ^ ma;
                 let va1 = unsafe vp[ai + 1] ^ ma;
                 let vb0 = unsafe vp[bi] ^ mb;
@@ -1620,12 +1758,12 @@ extend Blaster {
                     unsafe vp[oi + 1] = va1 ^ vb1;
                 } else {
                     let ci_ix = (g.c & ~1u32) as usize;
-                    let mc = u64x2::splat(0u64.wrapping_sub(g.c & 1));
+                    let mc = pol[(g.c & 1) as usize];
                     let vc0 = unsafe vp[ci_ix] ^ mc;
                     let vc1 = unsafe vp[ci_ix + 1] ^ mc;
                     if op == GATE_MUX {
-                        unsafe vp[oi] = va0 & vb0 | ~va0 & vc0;
-                        unsafe vp[oi + 1] = va1 & vb1 | ~va1 & vc1;
+                        unsafe vp[oi] = vc0 ^ va0 & (vb0 ^ vc0);
+                        unsafe vp[oi + 1] = vc1 ^ va1 & (vb1 ^ vc1);
                     } else {
                         unsafe vp[oi] = va0 & vb0 | vc0 & (va0 | vb0);
                         unsafe vp[oi + 1] = va1 & vb1 | vc1 & (va1 | vb1);
@@ -1643,18 +1781,42 @@ extend Blaster {
                     unsafe ep[ci - 1]
                 };
                 let e = unsafe ep[ci];
-                let mut sat0 = zeros;
-                let mut sat1 = zeros;
-                for j in s..e {
-                    let l = unsafe lp[j as usize];
-                    let li = (l & ~1u32) as usize;
-                    let ml = u64x2::splat(0u64.wrapping_sub(l & 1));
-                    sat0 = sat0 | unsafe vp[li] ^ ml;
-                    sat1 = sat1 | unsafe vp[li + 1] ^ ml;
+                let clen = e - s;
+                if clen == 3 {
+                    let l0 = unsafe lp[s as usize];
+                    let l1 = unsafe lp[(s + 1) as usize];
+                    let l2 = unsafe lp[(s + 2) as usize];
+                    let i0 = (l0 & ~1u32) as usize;
+                    let i1 = (l1 & ~1u32) as usize;
+                    let i2 = (l2 & ~1u32) as usize;
+                    let m0 = pol[(l0 & 1) as usize];
+                    let m1 = pol[(l1 & 1) as usize];
+                    let m2 = pol[(l2 & 1) as usize];
+                    alive0 = alive0 & (unsafe vp[i0] ^ m0 | unsafe vp[i1] ^ m1 | unsafe vp[i2] ^ m2);
+                    alive1 = alive1 & (unsafe vp[i0 + 1] ^ m0 | unsafe vp[i1 + 1] ^ m1 | unsafe vp[i2 + 1] ^ m2);
+                } else if clen == 2 {
+                    let l0 = unsafe lp[s as usize];
+                    let l1 = unsafe lp[(s + 1) as usize];
+                    let i0 = (l0 & ~1u32) as usize;
+                    let i1 = (l1 & ~1u32) as usize;
+                    let m0 = pol[(l0 & 1) as usize];
+                    let m1 = pol[(l1 & 1) as usize];
+                    alive0 = alive0 & (unsafe vp[i0] ^ m0 | unsafe vp[i1] ^ m1);
+                    alive1 = alive1 & (unsafe vp[i0 + 1] ^ m0 | unsafe vp[i1 + 1] ^ m1);
+                } else {
+                    let mut sat0 = zeros;
+                    let mut sat1 = zeros;
+                    for j in s..e {
+                        let l = unsafe lp[j as usize];
+                        let li = (l & ~1u32) as usize;
+                        let ml = pol[(l & 1) as usize];
+                        sat0 = sat0 | unsafe vp[li] ^ ml;
+                        sat1 = sat1 | unsafe vp[li + 1] ^ ml;
+                    }
+                    alive0 = alive0 & sat0;
+                    alive1 = alive1 & sat1;
                 }
-                alive0 = alive0 & sat0;
-                alive1 = alive1 & sat1;
-                if (alive0[0] | alive0[1] | alive1[0] | alive1[1]) == 0 {
+                if simd::reduce_or(alive0 | alive1) == 0 {
                     break;
                 }
             }
@@ -1684,7 +1846,12 @@ extend Blaster {
             }
             return false;
         }
-        val.assign_fill(nv, zeros);
+        if val.len() < nv {
+            val.assign_fill(nv, zeros);
+        } else {
+            val.truncate_copy(nv);
+            simd_fill_u64(val.as_mut_ptr() as *mut u64, nv * 2, 0u64);
+        }
         let vp = val.as_mut_ptr();
         unsafe vp[0] = ones;
         for gi in 0..dag_len {
@@ -1838,17 +2005,17 @@ extend Blaster {
         }
         for gi in 0..dag_len {
             let g = unsafe dp[gi];
-            let va = unsafe vp[(g.a >> 1) as usize] ^ u64x2::splat(0u64.wrapping_sub(g.a & 1));
-            let vb = unsafe vp[(g.b >> 1) as usize] ^ u64x2::splat(0u64.wrapping_sub(g.b & 1));
+            let va = unsafe vp[(g.a >> 1) as usize] ^ pol[(g.a & 1) as usize];
+            let vb = unsafe vp[(g.b >> 1) as usize] ^ pol[(g.b & 1) as usize];
             let op = (g.out_op >> 30) as u8;
             let out = if op == GATE_AND {
                 va & vb
             } else if op == GATE_XOR {
                 va ^ vb
             } else {
-                let vc = unsafe vp[(g.c >> 1) as usize] ^ u64x2::splat(0u64.wrapping_sub(g.c & 1));
+                let vc = unsafe vp[(g.c >> 1) as usize] ^ pol[(g.c & 1) as usize];
                 if op == GATE_MUX {
-                    va & vb | ~va & vc
+                    vc ^ va & (vb ^ vc)
                 } else {
                     va & vb | vc & (va | vb)
                 }
@@ -1865,14 +2032,26 @@ extend Blaster {
                 unsafe ep[ci - 1]
             };
             let e = unsafe ep[ci];
-            let mut sat = zeros;
-            for j in s..e {
-                let l = unsafe lp[j as usize];
-                let v = unsafe vp[(l >> 1) as usize] ^ u64x2::splat(0u64.wrapping_sub(l & 1));
-                sat = sat | v;
+            let clen = e - s;
+            if clen == 3 {
+                let l0 = unsafe lp[s as usize];
+                let l1 = unsafe lp[(s + 1) as usize];
+                let l2 = unsafe lp[(s + 2) as usize];
+                alive = alive & (unsafe vp[(l0 >> 1) as usize] ^ pol[(l0 & 1) as usize] | unsafe vp[(l1 >> 1) as usize] ^ pol[(l1 & 1) as usize] | unsafe vp[(l2 >> 1) as usize] ^ pol[(l2 & 1) as usize]);
+            } else if clen == 2 {
+                let l0 = unsafe lp[s as usize];
+                let l1 = unsafe lp[(s + 1) as usize];
+                alive = alive & (unsafe vp[(l0 >> 1) as usize] ^ pol[(l0 & 1) as usize] | unsafe vp[(l1 >> 1) as usize] ^ pol[(l1 & 1) as usize]);
+            } else {
+                let mut sat = zeros;
+                for j in s..e {
+                    let l = unsafe lp[j as usize];
+                    let v = unsafe vp[(l >> 1) as usize] ^ pol[(l & 1) as usize];
+                    sat = sat | v;
+                }
+                alive = alive & sat;
             }
-            alive = alive & sat;
-            if alive[0] == 0 && alive[1] == 0 {
+            if simd::reduce_or(alive) == 0 {
                 break;
             }
         }
@@ -2073,8 +2252,8 @@ extend Blaster {
             let a_lit = self.vecs[start + bi];
             let b_lit = exact_r[bi];
             if a_lit != b_lit {
-                self.cnf.push_clause(a_lit ^ 1, b_lit, NONE);
-                self.cnf.push_clause(a_lit, b_lit ^ 1, NONE);
+                self.cnf.push_binary(a_lit ^ 1, b_lit);
+                self.cnf.push_binary(a_lit, b_lit ^ 1);
             }
         }
         self.put_v(exact_r);
@@ -2281,11 +2460,18 @@ extend Blaster {
 
     // The low `k` bits of `t` into `out`, sign-extended past the width they are kept at.
     fn get(self: &mut Self, tm: &Terms, t: u32, k: u32, out: &mut Vector<u32>) {
-        out.clear_copy();
         let kk = self.width(tm, t, k);
-        let s = *self.vk.get(&(t as u64 << 16 | kk as u64)).unwrap();
-        for i in 0..k {
-            out.push(self.vecs[(s + i.min(kk - 1)) as usize]);
+        let s = (*self.vk.get(&(t as u64 << 16 | kk as u64)).unwrap()) as usize;
+        let ku = k as usize;
+        let kku = kk as usize;
+        vec_prep_u32(out, ku);
+        let op = out.as_mut_ptr();
+        let vp = self.vecs.as_ptr();
+        let copy_n = ku.min(kku);
+        simd_copy_u32(op, unsafe (vp + s), copy_n);
+        if ku > copy_n {
+            let sign = unsafe vp[s + kku - 1];
+            simd_fill_u32(unsafe (op + copy_n), ku - copy_n, sign);
         }
     }
 
@@ -2314,23 +2500,48 @@ extend Blaster {
         p.clear_copy();
         q.clear_copy();
         if x.op == T_INT {
-            for i in 0..kk {
-                r.push(pick(num_bit(tm.num(&x), i), L_TRUE, L_FALSE));
+            let xv = tm.num(&x);
+            if xv.is_inline() {
+                Blaster::kbits(xv.to_i64_inline(), kk, &mut r);
+            } else {
+                for i in 0..kk {
+                    r.push(pick(num_bit(xv, i), L_TRUE, L_FALSE));
+                }
             }
         } else if x.op == T_ADD || x.op == T_SUB {
             self.get(tm, x.a, kk, &mut p);
             self.get(tm, x.b, kk, &mut q);
             if x.op == T_SUB {
-                for i in 0..kk {
-                    q.set(i as usize, q[i as usize] ^ 1);
+                let qp = q.as_mut_ptr();
+                let kku = kk as usize;
+                let ones4 = Simd::<u32, 4>::splat(1);
+                let mut i: usize = 0;
+                while i + 4 <= kku {
+                    let v = unsafe simd::load_unaligned::<u32, 4>(qp + i);
+                    unsafe simd::store_unaligned::<u32, 4>(qp + i, v ^ ones4);
+                    i += 4;
+                }
+                while i < kku {
+                    unsafe qp[i] = unsafe qp[i] ^ 1;
+                    i += 1;
                 }
             }
             self.add(&p, &q, pick(x.op == T_SUB, L_TRUE, L_FALSE), &mut r);
         } else if x.op == T_NEG {
             self.get(tm, x.a, kk, &mut q);
-            for i in 0..kk {
-                p.push(L_FALSE);
-                q.set(i as usize, q[i as usize] ^ 1);
+            let kku = kk as usize;
+            vec_simd_fill_u32(&mut p, kku, L_FALSE);
+            let qp = q.as_mut_ptr();
+            let ones4 = Simd::<u32, 4>::splat(1);
+            let mut i: usize = 0;
+            while i + 4 <= kku {
+                let v = unsafe simd::load_unaligned::<u32, 4>(qp + i);
+                unsafe simd::store_unaligned::<u32, 4>(qp + i, v ^ ones4);
+                i += 4;
+            }
+            while i < kku {
+                unsafe qp[i] = unsafe qp[i] ^ 1;
+                i += 1;
             }
             self.add(&p, &q, L_TRUE, &mut r);
         } else if x.op == T_MUL {
@@ -2347,28 +2558,66 @@ extend Blaster {
         } else if x.op == T_BAND || x.op == T_BOR || x.op == T_BXOR {
             self.get(tm, x.a, w, &mut p);
             self.get(tm, x.b, w, &mut q);
-            for i in 0..w as usize {
-                r.push(
-                    if x.op == T_BAND {
-                        self.and2(p[i], q[i])
+            let wu = w as usize;
+            vec_prep_u32(&mut r, wu);
+            let rp = r.as_mut_ptr();
+            let pp = p.as_ptr();
+            let qp = q.as_ptr();
+            let ones4 = Simd::<u32, 4>::splat(1);
+            let mut i: usize = 0;
+            while i + 4 <= wu {
+                let vp = unsafe simd::load_unaligned::<u32, 4>(pp + i);
+                let vq = unsafe simd::load_unaligned::<u32, 4>(qp + i);
+                // Fast-path 4 constant bits at once (L_TRUE = 0, L_FALSE = 1): AND=|, OR=&, XOR=(^)^1.
+                if simd::reduce_max(vp | vq) <= L_FALSE {
+                    let res = if x.op == T_BAND {
+                        vp | vq
                     } else if x.op == T_BOR {
-                        self.and2(p[i] ^ 1, q[i] ^ 1) ^ 1
+                        vp & vq
                     } else {
-                        self.xor2(p[i], q[i])
-                    },
-                );
+                        vp ^ vq ^ ones4
+                    };
+                    unsafe simd::store_unaligned::<u32, 4>(rp + i, res);
+                } else {
+                    for lane in 0usize..4 {
+                        let a = vp[lane];
+                        let b = vq[lane];
+                        unsafe rp[i + lane] = if x.op == T_BAND {
+                            self.and2(a, b)
+                        } else if x.op == T_BOR {
+                            self.and2(a ^ 1, b ^ 1) ^ 1
+                        } else {
+                            self.xor2(a, b)
+                        };
+                    }
+                }
+                i += 4;
+            }
+            while i < wu {
+                let a = unsafe pp[i];
+                let b = unsafe qp[i];
+                unsafe rp[i] = if x.op == T_BAND {
+                    self.and2(a, b)
+                } else if x.op == T_BOR {
+                    self.and2(a ^ 1, b ^ 1) ^ 1
+                } else {
+                    self.xor2(a, b)
+                };
+                i += 1;
             }
             sign_of(&mut r, x.sg);
         } else if x.op == T_CAST && tm.is_bool(x.a) {
             // A boolean as an integer: 1 where it holds, else 0.
-            r.push(*self.fm.get(&x.a).unwrap());
             let n = if exact_w(x.w) {
                 kk
             } else {
                 w
-            };
-            for _i in 1..n {
-                r.push(L_FALSE);
+            } as usize;
+            vec_prep_u32(&mut r, n);
+            let rp = r.as_mut_ptr();
+            unsafe rp[0] = *self.fm.get(&x.a).unwrap();
+            if n > 1 {
+                simd_fill_u32(unsafe (rp + 1), n - 1, L_FALSE);
             }
             if !exact_w(x.w) {
                 sign_of(&mut r, x.sg);
@@ -2378,8 +2627,24 @@ extend Blaster {
             self.get(tm, x.a, kk, &mut r);
         } else if x.op == T_BNOT || x.op == T_CAST {
             self.get(tm, x.a, w, &mut p);
-            for i in 0..w as usize {
-                r.push(p[i] ^ (x.op == T_BNOT) as u32);
+            let wu = w as usize;
+            vec_prep_u32(&mut r, wu);
+            let rp = r.as_mut_ptr();
+            let pp = p.as_ptr();
+            if x.op == T_BNOT {
+                let ones4 = Simd::<u32, 4>::splat(1);
+                let mut i: usize = 0;
+                while i + 4 <= wu {
+                    let v = unsafe simd::load_unaligned::<u32, 4>(pp + i);
+                    unsafe simd::store_unaligned::<u32, 4>(rp + i, v ^ ones4);
+                    i += 4;
+                }
+                while i < wu {
+                    unsafe rp[i] = unsafe pp[i] ^ 1;
+                    i += 1;
+                }
+            } else {
+                simd_copy_u32(rp, pp, wu);
             }
             sign_of(&mut r, x.sg);
         } else if x.op == T_SHL || x.op == T_SHR {
@@ -2534,11 +2799,6 @@ extend Blaster {
             self.ok = false;
         }
         return v << 1;
-    }
-
-    @always_inline
-    fn clause(self: &mut Self, a: u32, b: u32, c: u32) {
-        self.cnf.push_clause(a, b, c);
     }
 
     // An unknown of type (`w`, `sg`): `w` fresh bits, and a zero sign when unsigned.
@@ -2813,18 +3073,26 @@ extend Blaster {
         let n = x0.len();
         let mut free_x: usize = 0;
         let mut free_y: usize = 0;
-        for i in 0..n {
-            free_x += (x0[i] != L_FALSE) as usize;
-            free_y += (y0[i] != L_FALSE) as usize;
+        let x0p = x0.as_ptr();
+        let y0p = y0.as_ptr();
+        let lf4 = Simd::<u32, 4>::splat(L_FALSE);
+        let mut fi: usize = 0;
+        while fi + 4 <= n {
+            free_x += (unsafe simd::load_unaligned::<u32, 4>(x0p + fi)).not_equal(lf4).to_bits().count_ones();
+            free_y += (unsafe simd::load_unaligned::<u32, 4>(y0p + fi)).not_equal(lf4).to_bits().count_ones();
+            fi += 4;
+        }
+        while fi < n {
+            free_x += (unsafe x0p[fi] != L_FALSE) as usize;
+            free_y += (unsafe y0p[fi] != L_FALSE) as usize;
+            fi += 1;
         }
         let (x, y) = pick(free_y <= free_x, (x0, y0), (y0, x0));
-        out.clear_copy();
         if n == 0 || free_x == 0 || free_y == 0 {
-            for _i in 0..n {
-                out.push(L_FALSE);
-            }
+            vec_simd_fill_u32(out, n, L_FALSE);
             return;
         }
+        out.clear_copy();
         if n <= 256 {
             let mut head: [u32; 257] = [NONE; 257];
             let mut cnt: [u32; 257] = [0; 257];
@@ -2854,19 +3122,27 @@ extend Blaster {
                     break;
                 }
                 let mut need_more = false;
-                for j in 0..n {
-                    if cnt[j] >= 3 {
+                let mut cj: usize = 0;
+                let cntp = (&cnt[0]) as *const u32;
+                while cj + 4 <= n {
+                    if simd::reduce_max(unsafe simd::load_unaligned::<u32, 4>(cntp + cj)) >= 3 {
                         need_more = true;
                         break;
                     }
+                    cj += 4;
+                }
+                while !need_more && cj < n {
+                    if cnt[cj] >= 3 {
+                        need_more = true;
+                        break;
+                    }
+                    cj += 1;
                 }
                 if !need_more {
                     break;
                 }
-                for j in 0..n {
-                    nhead[j] = NONE;
-                    ncnt[j] = 0;
-                }
+                simd_fill_u32(&mut nhead[0], n, NONE);
+                simd_fill_u32(&mut ncnt[0], n, 0);
                 for j in 0..n {
                     let mut h = head[j];
                     let mut c = cnt[j];
@@ -2906,10 +3182,8 @@ extend Blaster {
                         h = nh;
                     }
                 }
-                for j in 0..n {
-                    head[j] = nhead[j];
-                    cnt[j] = ncnt[j];
-                }
+                simd_copy_u32(&mut head[0], &nhead[0], n);
+                simd_copy_u32(&mut cnt[0], &ncnt[0], n);
             }
             let mut r0 = self.take_v();
             let mut r1 = self.take_v();
@@ -2968,9 +3242,30 @@ extend Blaster {
     // `x < y` as unsigned numbers.
     fn ult(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>) u32 {
         let mut lt = L_FALSE;
-        for i in 0..x.len() {
-            let d = self.xor2(x[i], y[i]);
-            lt = self.mux(d, y[i], lt);
+        let n = x.len();
+        let xp = x.as_ptr();
+        let yp = y.as_ptr();
+        let zero4 = Simd::<u32, 4>::splat(0);
+        let mut i: usize = 0;
+        while i + 4 <= n {
+            let vx = unsafe simd::load_unaligned::<u32, 4>(xp + i);
+            let vy = unsafe simd::load_unaligned::<u32, 4>(yp + i);
+            let diff = vx ^ vy;
+            if simd::reduce_or(diff.bitcast::<u64, 2>()) != 0 {
+                let mut ne = diff.not_equal(zero4).to_bits();
+                while ne != 0 {
+                    let lane = ne.trailing_zeros();
+                    ne &= ne - 1;
+                    let d = self.xor2(vx[lane], vy[lane]);
+                    lt = self.mux(d, vy[lane], lt);
+                }
+            }
+            i += 4;
+        }
+        while i < n {
+            let d = self.xor2(unsafe xp[i], unsafe yp[i]);
+            lt = self.mux(d, unsafe yp[i], lt);
+            i += 1;
         }
         return lt;
     }
@@ -2978,33 +3273,95 @@ extend Blaster {
     // `x < y` as two's-complement numbers: the unsigned order with the sign bits flipped (zero clone).
     fn slt(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>) u32 {
         let n = x.len();
+        let m = n - 1;
         let mut lt = L_FALSE;
-        for i in 0..n - 1 {
-            let d = self.xor2(x[i], y[i]);
-            lt = self.mux(d, y[i], lt);
+        let xp = x.as_ptr();
+        let yp = y.as_ptr();
+        let zero4 = Simd::<u32, 4>::splat(0);
+        let mut i: usize = 0;
+        while i + 4 <= m {
+            let vx = unsafe simd::load_unaligned::<u32, 4>(xp + i);
+            let vy = unsafe simd::load_unaligned::<u32, 4>(yp + i);
+            let diff = vx ^ vy;
+            if simd::reduce_or(diff.bitcast::<u64, 2>()) != 0 {
+                let mut ne = diff.not_equal(zero4).to_bits();
+                while ne != 0 {
+                    let lane = ne.trailing_zeros();
+                    ne &= ne - 1;
+                    let d = self.xor2(vx[lane], vy[lane]);
+                    lt = self.mux(d, vy[lane], lt);
+                }
+            }
+            i += 4;
         }
-        let d = self.xor2(x[n - 1] ^ 1, y[n - 1] ^ 1);
-        return self.mux(d, y[n - 1] ^ 1, lt);
+        while i < m {
+            let d = self.xor2(unsafe xp[i], unsafe yp[i]);
+            lt = self.mux(d, unsafe yp[i], lt);
+            i += 1;
+        }
+        let d = self.xor2(unsafe xp[m] ^ 1, unsafe yp[m] ^ 1);
+        return self.mux(d, unsafe yp[m] ^ 1, lt);
     }
 
     fn eqv(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>) u32 {
         let mut e = L_TRUE;
-        for i in 0..x.len() {
-            let d = self.xor2(x[i], y[i]);
+        let n = x.len();
+        let xp = x.as_ptr();
+        let yp = y.as_ptr();
+        let zero4 = Simd::<u32, 4>::splat(0);
+        let mut i: usize = 0;
+        while i + 4 <= n {
+            let vx = unsafe simd::load_unaligned::<u32, 4>(xp + i);
+            let vy = unsafe simd::load_unaligned::<u32, 4>(yp + i);
+            let diff = vx ^ vy;
+            if simd::reduce_or(diff.bitcast::<u64, 2>()) != 0 {
+                let mut ne = diff.not_equal(zero4).to_bits();
+                while ne != 0 {
+                    let lane = ne.trailing_zeros();
+                    ne &= ne - 1;
+                    let d = self.xor2(vx[lane], vy[lane]);
+                    e = self.and2(e, d ^ 1);
+                }
+            }
+            i += 4;
+        }
+        while i < n {
+            let d = self.xor2(unsafe xp[i], unsafe yp[i]);
             e = self.and2(e, d ^ 1);
+            i += 1;
         }
         return e;
     }
 
     // `x` negated when `s` holds, modulo 2^n.
     fn neg_if(self: &mut Self, s: u32, x: &Vector<u32>, out: &mut Vector<u32>) {
+        let n = x.len();
+        if s == L_FALSE {
+            vec_prep_u32(out, n);
+            simd_copy_u32(out.as_mut_ptr(), x.as_ptr(), n);
+            return;
+        }
         let mut y = replace(&mut self.s_pp, Vector::<u32>::new());
         let mut z = replace(&mut self.s_acc, Vector::<u32>::new());
-        y.clear_copy();
-        z.clear_copy();
-        for i in 0..x.len() {
-            y.push(self.xor2(x[i], s));
-            z.push(L_FALSE);
+        vec_prep_u32(&mut y, n);
+        vec_simd_fill_u32(&mut z, n, L_FALSE);
+        let yp = y.as_mut_ptr();
+        let xp = x.as_ptr();
+        if s == L_TRUE {
+            let ones4 = Simd::<u32, 4>::splat(1);
+            let mut i: usize = 0;
+            while i + 4 <= n {
+                unsafe simd::store_unaligned::<u32, 4>(yp + i, unsafe simd::load_unaligned::<u32, 4>(xp + i) ^ ones4);
+                i += 4;
+            }
+            while i < n {
+                unsafe yp[i] = unsafe xp[i] ^ 1;
+                i += 1;
+            }
+        } else {
+            for i in 0..n {
+                unsafe yp[i] = self.xor2(unsafe xp[i], s);
+            }
         }
         self.add(&y, &z, s, out);
         self.s_pp = y;
@@ -3012,9 +3369,36 @@ extend Blaster {
     }
 
     fn mux_vec(self: &mut Self, s: u32, t: &Vector<u32>, e: &Vector<u32>, out: &mut Vector<u32>) {
-        out.clear_copy();
-        for i in 0..t.len() {
-            out.push(self.mux(s, t[i], e[i]));
+        let n = t.len();
+        vec_prep_u32(out, n);
+        let op = out.as_mut_ptr();
+        if s == L_TRUE {
+            simd_copy_u32(op, t.as_ptr(), n);
+            return;
+        }
+        if s == L_FALSE {
+            simd_copy_u32(op, e.as_ptr(), n);
+            return;
+        }
+        let tp = t.as_ptr();
+        let ep = e.as_ptr();
+        let mut i: usize = 0;
+        while i + 4 <= n {
+            let vt = unsafe simd::load_unaligned::<u32, 4>(tp + i);
+            let ve = unsafe simd::load_unaligned::<u32, 4>(ep + i);
+            if simd::reduce_or((vt ^ ve).bitcast::<u64, 2>()) == 0 {
+                unsafe simd::store_unaligned::<u32, 4>(op + i, vt);
+            } else {
+                unsafe op[i] = self.mux(s, vt[0], ve[0]);
+                unsafe op[i + 1] = self.mux(s, vt[1], ve[1]);
+                unsafe op[i + 2] = self.mux(s, vt[2], ve[2]);
+                unsafe op[i + 3] = self.mux(s, vt[3], ve[3]);
+            }
+            i += 4;
+        }
+        while i < n {
+            unsafe op[i] = self.mux(s, unsafe tp[i], unsafe ep[i]);
+            i += 1;
         }
     }
 
@@ -3115,7 +3499,41 @@ extend Blaster {
                 break;
             }
             let s = c[i.min(c.len() - 1)];
+            if s == L_FALSE {
+                i += 1;
+                continue;
+            }
             let d = 1usize << i;
+            if s == L_TRUE {
+                vec_prep_u32(&mut nxt, n);
+                let np = nxt.as_mut_ptr();
+                let cp = cur.as_ptr();
+                if left {
+                    let z = d.min(n);
+                    simd_fill_u32(np, z, L_FALSE);
+                    if n > z {
+                        simd_copy_u32(unsafe (np + z), cp, n - z);
+                    }
+                } else {
+                    let keep = if n > d {
+                        n - d
+                    } else {
+                        0
+                    };
+                    if keep > 0 {
+                        simd_copy_u32(np, unsafe (cp + d), keep);
+                    }
+                    let fv = pick(fill, unsafe cp[n - 1], L_FALSE);
+                    if n > keep {
+                        simd_fill_u32(unsafe (np + keep), n - keep, fv);
+                    }
+                }
+                let tmp = cur;
+                cur = nxt;
+                nxt = tmp;
+                i += 1;
+                continue;
+            }
             nxt.clear_copy();
             for j in 0..n {
                 let moved = if left && j >= d {
@@ -3362,22 +3780,50 @@ extend Blaster {
 
     // `v`'s low `n` bits as constants.
     fn kbits(v: i64, n: u32, out: &mut Vector<u32>) {
-        out.clear_copy();
-        for i in 0..n {
-            let b = if i < 63 {
-                (v >> i as i64 & 1) != 0
-            } else {
-                v < 0
-            };
-            out.push(pick(b, L_TRUE, L_FALSE));
+        let nu = n as usize;
+        vec_prep_u32(out, nu);
+        let op = out.as_mut_ptr();
+        let sh4 = Simd::<u32, 4>::from_array([0, 1, 2, 3]);
+        let one4 = Simd::<u32, 4>::splat(1);
+        let lim = nu.min(60);
+        let mut i: usize = 0;
+        while i + 4 <= lim {
+            let chunk = (v as u64 >> i as u64) as u32;
+            let bits = Simd::<u32, 4>::splat(chunk).wrapping_shr(sh4) & one4 ^ one4;
+            unsafe simd::store_unaligned::<u32, 4>(op + i, bits);
+            i += 4;
+        }
+        let lim63 = nu.min(63);
+        while i < lim63 {
+            unsafe op[i] = (v as u64 >> i as u64) as u32 & 1 ^ 1;
+            i += 1;
+        }
+        if i < nu {
+            simd_fill_u32(unsafe (op + i), nu - i, pick(v < 0, L_TRUE, L_FALSE));
         }
     }
 
     // Whether any of `v[from..to)` holds.
     fn any(self: &mut Self, v: &Vector<u32>, from: usize, to: usize) u32 {
         let mut r = L_FALSE;
-        for i in from..to {
-            r = self.and2(r ^ 1, v[i] ^ 1) ^ 1;
+        let vp = v.as_ptr();
+        let lf4 = Simd::<u32, 4>::splat(L_FALSE);
+        let mut i = from;
+        while i + 4 <= to {
+            let v4 = unsafe simd::load_unaligned::<u32, 4>(vp + i);
+            if simd::reduce_or((v4 ^ lf4).bitcast::<u64, 2>()) != 0 {
+                let mut ne = v4.not_equal(lf4).to_bits();
+                while ne != 0 {
+                    let lane = ne.trailing_zeros();
+                    ne &= ne - 1;
+                    r = self.and2(r ^ 1, v4[lane] ^ 1) ^ 1;
+                }
+            }
+            i += 4;
+        }
+        while i < to {
+            r = self.and2(r ^ 1, unsafe vp[i] ^ 1) ^ 1;
+            i += 1;
         }
         return r;
     }
@@ -3385,8 +3831,24 @@ extend Blaster {
     // Whether all of `v[from..to)` hold.
     fn all(self: &mut Self, v: &Vector<u32>, from: usize, to: usize) u32 {
         let mut r = L_TRUE;
-        for i in from..to {
-            r = self.and2(r, v[i]);
+        let vp = v.as_ptr();
+        let lt4 = Simd::<u32, 4>::splat(L_TRUE);
+        let mut i = from;
+        while i + 4 <= to {
+            let v4 = unsafe simd::load_unaligned::<u32, 4>(vp + i);
+            if simd::reduce_or(v4.bitcast::<u64, 2>()) != 0 {
+                let mut ne = v4.not_equal(lt4).to_bits();
+                while ne != 0 {
+                    let lane = ne.trailing_zeros();
+                    ne &= ne - 1;
+                    r = self.and2(r, v4[lane]);
+                }
+            }
+            i += 4;
+        }
+        while i < to {
+            r = self.and2(r, unsafe vp[i]);
+            i += 1;
         }
         return r;
     }

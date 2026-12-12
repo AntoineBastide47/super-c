@@ -34,6 +34,7 @@
 // the branch, so any leaf may use it.
 import prove::terms as *;
 import prove::blast as *;
+import std::simd;
 
 // The rows a leaf may name (`RowRef.kind`).
 pub(package) const RW_IN: u8 = 0; // `i`: the branch's row
@@ -341,7 +342,8 @@ const HINT_SAT: u32 = NONE - 1;
 // returns HINT_SAT if satisfied or >= 2 unset literals, NONE if all false (conflict), else the sole unset lit.
 @always_inline
 const fn scan_hint(lp: *const u32, cs: usize, ce: usize, vp: *const u8, nl: u32) u32 {
-    if ce - cs == 2 {
+    let clen = ce - cs;
+    if clen == 2 {
         let l0 = unsafe lp[cs];
         let l1 = unsafe lp[cs + 1];
         if unlikely(l0 >= nl || l1 >= nl) {
@@ -359,9 +361,62 @@ const fn scan_hint(lp: *const u32, cs: usize, ce: usize, vp: *const u8, nl: u32)
         }
         return pick(u0, l0, pick(u1, l1, NONE));
     }
+    if clen == 3 {
+        let l0 = unsafe lp[cs];
+        let l1 = unsafe lp[cs + 1];
+        let l2 = unsafe lp[cs + 2];
+        if unlikely(l0 >= nl || l1 >= nl || l2 >= nl) {
+            return HINT_SAT;
+        }
+        let v0 = unsafe vp[l0 as usize];
+        let v1 = unsafe vp[l1 as usize];
+        let v2 = unsafe vp[l2 as usize];
+        if unlikely(v0 == 1 || v1 == 1 || v2 == 1) {
+            return HINT_SAT;
+        }
+        let mut free = pick(v0 == 0, l0, NONE);
+        let mut nfree: u32 = (v0 == 0) as u32;
+        let u1 = v1 == 0 && l1 != free;
+        free = pick(u1, l1, free);
+        nfree += u1 as u32;
+        let u2 = v2 == 0 && l2 != free;
+        free = pick(u2, l2, free);
+        nfree += u2 as u32;
+        return pick(nfree > 1, HINT_SAT, free);
+    }
     let mut free = NONE;
     let mut nfree: u32 = 0;
-    for q in cs..ce {
+    let mut q = cs;
+    if ce - q >= 4 {
+        let val_s = unsafe Slice::<u8> { ptr: vp, len: nl as usize };
+        let all4 = Mask::<4>::splat(true);
+        let z8 = Simd::<u8, 4>::splat(0);
+        let one8 = Simd::<u8, 4>::splat(1);
+        while q + 4 <= ce {
+            let ls = unsafe simd::load_unaligned::<u32, 4>(lp + q);
+            if unlikely(simd::reduce_max(ls) >= nl) {
+                return HINT_SAT;
+            }
+            let vs = unsafe simd::gather_unchecked::<u8, u32, 4>(val_s, ls, all4, z8);
+            if unlikely(vs.equal(one8).any()) {
+                return HINT_SAT;
+            }
+            let mut um = vs.equal(z8).to_bits();
+            while um != 0 {
+                let lane = um.trailing_zeros();
+                um &= um - 1;
+                let l = ls[lane];
+                let is_u = l != free;
+                free = pick(is_u, l, free);
+                nfree += is_u as u32;
+            }
+            if unlikely(nfree > 1) {
+                return HINT_SAT;
+            }
+            q += 4;
+        }
+    }
+    while q < ce {
         let l = unsafe lp[q];
         if unlikely(l >= nl) {
             return HINT_SAT;
@@ -373,6 +428,7 @@ const fn scan_hint(lp: *const u32, cs: usize, ce: usize, vp: *const u8, nl: u32)
         let is_u = v == 0 && l != free;
         free = pick(is_u, l, free);
         nfree += is_u as u32;
+        q += 1;
     }
     return pick(nfree > 1, HINT_SAT, free);
 }
@@ -552,10 +608,8 @@ extend Lrat {
             self.ok = false;
             return false;
         }
-        self.cl_lits.reserve(nlits);
-        for j in 0..nlits {
-            self.cl_lits.push(unsafe lits[j]);
-        }
+        self.cl_lits.resize_default(start + nlits);
+        simd_copy_u32(unsafe (self.cl_lits.as_mut_ptr() + start), lits, nlits);
         self.spans.push(start as u64 << 32 | nlits as u64);
         return true;
     }
@@ -746,12 +800,22 @@ extend Lrat {
     }
 
     const fn undo(self: &mut Self) {
+        let n = self.touched_len;
         let tp = self.touched.as_ptr();
-        let vp = self.val.as_mut_ptr();
-        for j in 0..self.touched_len {
-            let l = (unsafe tp[j]) as usize;
-            unsafe vp[l] = 0;
-            unsafe vp[l ^ 1] = 0;
+        let vp16 = self.val.as_mut_ptr() as *mut u16;
+        let val_u16 = unsafe SliceMut::<u16> { ptr: vp16, len: self.val.len() >> 1 };
+        let all4 = Mask::<4>::splat(true);
+        let one4 = Simd::<u32, 4>::splat(1);
+        let z16 = Simd::<u16, 4>::splat(0);
+        let mut j: usize = 0;
+        while j + 4 <= n {
+            let ls = unsafe simd::load_unaligned::<u32, 4>(tp + j);
+            simd::scatter::<u16, u32, 4>(val_u16, ls.wrapping_shr(one4), all4, z16);
+            j += 4;
+        }
+        while j < n {
+            unsafe vp16[(unsafe tp[j] >> 1) as usize] = 0u16;
+            j += 1;
         }
         self.touched_len = 0;
     }
@@ -772,19 +836,17 @@ pub(package) struct Kernel {
     cut_rows: Vector<Row>,
     cut_pool: Vector<LinTerm>,
     cacc: Vector<LinTerm>,
-    // The lemmas accepted (`lems`, each one's literals sorted, ending at `lend`), the skeleton with their
-    // clauses (`seal`), the bits of the last literals blasted (`blits`), the LRAT scratch.
+    // The lemmas accepted (`lems`, each one's literals sorted, indexed by `lwatch`), the skeleton
+    // with their clauses (`seal`), the bits of the last literals blasted (`blits`), the LRAT scratch.
     lems: Vector<u64>,
-    lend: Vector<u32>,
-    lmask: Vector<u64>,
+    lwatch: Vector<LemmaWatch>,
     have: Vector<u64>,
     sub_stamp: Vector<u16>,
     sub_bits: Vector<u8>,
     sub_now: u16,
-    // The lemmas by their least literal (`subsumed`, intrusive list); the first lemma of the current
-    // refutation, and the earlier ones it used (`seal`).
+    // The lemmas by their least literal (`subsumed`, intrusive list in `lwatch`); the first lemma
+    // of the current refutation, and the earlier ones it used (`seal`).
     lwatch_head: HashU64U32,
-    lwatch_next: Vector<u32>,
     call0: u32,
     lused: Vector<u32>,
     lused_stamp: Vector<u16>,
@@ -808,6 +870,17 @@ pub(package) struct Kernel {
     st_scratch: Built,
     core_mark: Vector<bool>,
     seal_c: Vector<u64>,
+}
+
+// Packed 32-byte lemma watch header: intrusive next, `[start, end)` span in `lems`, and a 128-bit
+// `u64x2` bloom mask fetched in one cache line during `Kernel::subsumed`.
+@derive(Copy)
+struct LemmaWatch {
+    next: u32,
+    start: u32,
+    end: u32,
+    _pad: u32,
+    mask: u64x2,
 }
 
 // A node of a tree to check: the length of the path above its parent, and its parent's side
@@ -942,9 +1015,8 @@ extend Kernel {
             cut_pool: Vector::<LinTerm>::new(),
             cacc: Vector::<LinTerm>::new(),
             lems: Vector::<u64>::new(),
-            lend: Vector::<u32>::new(),
+            lwatch: Vector::<LemmaWatch>::new(),
             lwatch_head: HashU64U32::new(),
-            lwatch_next: Vector::<u32>::new(),
             call0: 0,
             lused: Vector::<u32>::new(),
             sk_on: false,
@@ -965,10 +1037,10 @@ extend Kernel {
 
     // Start a refutation. The lemmas of the earlier ones stay (`subsumed`), but past LEMMAS_KEPT.
     pub(package) fn begin(self: &mut Self) {
-        if self.lend.len() > LEMMAS_KEPT || self.lems.len() > LEMMA_LITS_KEPT {
+        if self.lwatch.len() > LEMMAS_KEPT || self.lems.len() > LEMMA_LITS_KEPT {
             self.forget();
         }
-        self.call0 = self.lend.len() as u32;
+        self.call0 = self.lwatch.len() as u32;
         self.lused.clear_copy();
         self.lused_now = self.lused_now.wrapping_add(1);
         if self.lused_now == 0 {
@@ -980,24 +1052,16 @@ extend Kernel {
 
     // The lemmas accepted so far.
     pub(package) const fn lemma_count(self: &Self) usize {
-        return self.lend.len();
+        return self.lwatch.len();
     }
 
     // The literals of the last lemma accepted, into `out`.
     pub(package) fn last_lemma(self: &Self, out: &mut Vector<u64>) {
         out.clear_copy();
-        let id = self.lend.len() - 1;
-        for q in self.lemma_start(id)..self.lend[id] as usize {
+        let lw = self.lwatch[self.lwatch.len() - 1];
+        for q in lw.start as usize..lw.end as usize {
             out.push(self.lems[q]);
         }
-    }
-
-    // The first literal of lemma `id` in `lems`.
-    const fn lemma_start(self: &Self, id: usize) usize {
-        if id == 0 {
-            return 0;
-        }
-        return self.lend[id - 1] as usize;
     }
 
     /// Drop every lemma: their terms are gone (or the lemma table hit its cap mid-body).
@@ -1007,8 +1071,7 @@ extend Kernel {
         self.sk_used = 0;
         self.call0 = 0;
         self.lems.clear_copy();
-        self.lend.clear_copy();
-        self.lmask.clear_copy();
+        self.lwatch.clear_copy();
         self.have.clear_copy();
         self.lused.clear_copy();
         self.sk_hyps.clear_copy();
@@ -1017,7 +1080,6 @@ extend Kernel {
         self.core_mark.clear_copy();
         self.seal_c.clear_copy();
         self.lwatch_head.clear();
-        self.lwatch_next.clear_copy();
     }
 
     /// Drop every lemma and release genuinely oversized buffers between bodies.
@@ -1027,15 +1089,13 @@ extend Kernel {
         let tight = true;
         self.forget();
         self.lwatch_head.clear_keeping(16384);
-        vec_decommit_keep(&mut self.lwatch_next, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.lwatch, KEEP, VA_CAP);
         self.sk.shrink(tight);
         self.bl.shrink(tight);
         self.lr.shrink(tight);
         self.st_scratch.st.shrink();
         vec_decommit_keep(&mut self.st_scratch.lits, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.lems, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.lend, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.lmask, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.have, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.sub_stamp, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.sub_bits, KEEP, VA_CAP);
@@ -1062,7 +1122,7 @@ extend Kernel {
     fn core_into_have(self: &mut Self, b: &Built) {
         let n = [b.st.rows.len(), b.st.eqs.len(), b.st.neqs.len(), b.st.lits.len()];
         let total = n[0] + n[1] + n[2] + n[3];
-        self.core_mark.assign_fill(total, false);
+        vec_simd_fill_bool(&mut self.core_mark, total, false);
         for j in 0..self.used.len() {
             let (kind, i) = ((self.used[j] >> 32) as usize, (self.used[j] & 0xFFFFFFFFu64) as usize);
             let mut at = i;
@@ -1094,46 +1154,102 @@ extend Kernel {
     }
 
     fn accept_have(self: &mut Self) {
-        self.have.sort();
-        let id = self.lend.len() as u32;
-        let mut mask: u64 = 0;
-        for q in 0..self.have.len() {
-            let x = self.have[q];
-            mask |= 1u64 << (x.wrapping_mul(0x9e3779b97f4a7c15) >> 58);
+        sort_u64(&mut self.have);
+        let id = self.lwatch.len() as u32;
+        let start = self.lems.len() as u32;
+        let mut m0: u64 = 0;
+        let mut m1: u64 = 0;
+        let hp = self.have.as_ptr();
+        let hlen = self.have.len();
+        let mul2 = Simd::<u64, 2>::splat(0x9e3779b97f4a7c15u64);
+        let mut q: usize = 0;
+        while q + 2 <= hlen {
+            let hs = (unsafe simd::load_unaligned::<u64, 2>(hp + q)).wrapping_mul(mul2);
+            let h0 = hs[0];
+            let b0 = 1u64 << (h0 >> 58);
+            let hi0 = h0 >> 57 & 1;
+            m0 |= b0 & hi0.wrapping_sub(1);
+            m1 |= b0 & 0u64.wrapping_sub(hi0);
+            let h1 = hs[1];
+            let b1 = 1u64 << (h1 >> 58);
+            let hi1 = h1 >> 57 & 1;
+            m0 |= b1 & hi1.wrapping_sub(1);
+            m1 |= b1 & 0u64.wrapping_sub(hi1);
+            q += 2;
+        }
+        if q < hlen {
+            let h = (unsafe hp[q]).wrapping_mul(0x9e3779b97f4a7c15u64);
+            let bit = 1u64 << (h >> 58);
+            let hi = h >> 57 & 1;
+            m0 |= bit & hi.wrapping_sub(1);
+            m1 |= bit & 0u64.wrapping_sub(hi);
         }
         self.lems.extend_copy(&self.have);
-        self.lend.push(self.lems.len() as u32);
-        self.lmask.push(mask);
+        let end = self.lems.len() as u32;
         let mut prev = NONE;
-        if self.have.len() != 0 {
-            let k0 = self.have[0];
+        if hlen != 0 {
+            let k0 = unsafe hp[0];
             prev = (switch self.lwatch_head.get(&k0) {
                 Some(v) => *v,
                 None => NONE,
             });
             self.lwatch_head.insert(k0, id);
         }
-        self.lwatch_next.push(prev);
+        self.lwatch.push(LemmaWatch { next: prev, start: start, end: end, _pad: 0, mask: u64x2::from_array([m0, m1]) });
     }
 
     /// Whether literals `lits` hold every literal of a lemma: they cannot all hold. Every lemma of an
     /// earlier refutation they hold joins this one's (`seal`), at once.
     pub(package) fn subsumed(self: &mut Self, lits: &Vector<u64>) bool {
-        if self.lend.len() == 0 || lits.len() == 0 {
+        let nlem = self.lwatch.len();
+        let n = lits.len();
+        if nlem == 0 || n == 0 {
             return false;
         }
-        let mut hmask: u64 = 0;
-        for i in 0..lits.len() {
-            let x = lits[i];
-            hmask |= 1u64 << (x.wrapping_mul(0x9e3779b97f4a7c15) >> 58);
+        let lp = lits.as_ptr();
+        let mut hm0: u64 = 0;
+        let mut hm1: u64 = 0;
+        let mut max_ti2 = Simd::<u64, 2>::splat(0);
+        let mul2 = Simd::<u64, 2>::splat(0x9e3779b97f4a7c15u64);
+        let sh3_2 = Simd::<u64, 2>::splat(3);
+        let mut i: usize = 0;
+        while i + 2 <= n {
+            let xs = unsafe simd::load_unaligned::<u64, 2>(lp + i);
+            max_ti2 = max_ti2.max(xs.wrapping_shr(sh3_2));
+            let hs = xs.wrapping_mul(mul2);
+            let h0 = hs[0];
+            let b0 = 1u64 << (h0 >> 58);
+            let hi0 = h0 >> 57 & 1;
+            hm0 |= b0 & hi0.wrapping_sub(1);
+            hm1 |= b0 & 0u64.wrapping_sub(hi0);
+            let h1 = hs[1];
+            let b1 = 1u64 << (h1 >> 58);
+            let hi1 = h1 >> 57 & 1;
+            hm0 |= b1 & hi1.wrapping_sub(1);
+            hm1 |= b1 & 0u64.wrapping_sub(hi1);
+            i += 2;
         }
-        let n = lits.len();
+        let mut max_ti: usize = simd::reduce_max(max_ti2) as usize;
+        if i < n {
+            let x = unsafe lp[i];
+            let ti = (x >> 3) as usize;
+            if ti > max_ti {
+                max_ti = ti;
+            }
+            let h = x.wrapping_mul(0x9e3779b97f4a7c15u64);
+            let bit = 1u64 << (h >> 58);
+            let hi = h >> 57 & 1;
+            hm0 |= bit & hi.wrapping_sub(1);
+            hm1 |= bit & 0u64.wrapping_sub(hi);
+        }
+        let not_hmask = u64x2::from_array([~hm0, ~hm1]);
+        let lwp = self.lwatch.as_ptr();
+        let lemp = self.lems.as_ptr();
         let mut indexed = false;
         let mut now: u16 = 0;
         let mut found = false;
-        let nlem = self.lend.len();
         for i in 0..n {
-            let l0 = lits[i];
+            let l0 = unsafe lp[i];
             let mut cur = switch self.lwatch_head.get(&l0) {
                 Some(v) => *v,
                 None => {
@@ -1145,10 +1261,11 @@ extend Kernel {
                     break;
                 }
                 let id = cur as usize;
-                cur = self.lwatch_next[id];
-                let s = self.lemma_start(id);
-                let e = self.lend[id] as usize;
-                if e - s > n || (self.lmask[id] & ~hmask) != 0 {
+                let lw = unsafe lwp[id];
+                cur = lw.next;
+                let s = lw.start as usize;
+                let e = lw.end as usize;
+                if e - s > n || simd::reduce_or(lw.mask & not_hmask) != 0 {
                     continue;
                 }
                 let mut all = true;
@@ -1160,20 +1277,12 @@ extend Kernel {
                             self.sub_now = 1;
                         }
                         now = self.sub_now;
-                        let mut max_ti: usize = 0;
-                        for j in 0..n {
-                            let ti = (lits[j] >> 3) as usize;
-                            if ti > max_ti {
-                                max_ti = ti;
-                            }
-                        }
                         if self.sub_stamp.len() <= max_ti {
                             self.sub_stamp.resize_default(max_ti + 1);
                             self.sub_bits.resize_default(max_ti + 1);
                         }
                         let stp = self.sub_stamp.as_mut_ptr();
                         let btp = self.sub_bits.as_mut_ptr();
-                        let lp = lits.as_ptr();
                         for j in 0..n {
                             let l = unsafe lp[j];
                             let ti = (l >> 3) as usize;
@@ -1190,13 +1299,54 @@ extend Kernel {
                     let slen = self.sub_stamp.len();
                     let stp = self.sub_stamp.as_ptr();
                     let btp = self.sub_bits.as_ptr();
-                    let lemp = self.lems.as_ptr();
-                    for q in s..e {
-                        let target = unsafe lemp[q];
-                        let ti = (target >> 3) as usize;
-                        if ti >= slen || unsafe stp[ti] != now || (unsafe btp[ti] & 1u8 << (target & 7) as u8) == 0 {
-                            all = false;
-                            break;
+                    let mut q = s;
+                    if e - q >= 4 {
+                        let st_s = unsafe Slice::<u16> { ptr: stp, len: slen };
+                        let bt_s = unsafe Slice::<u8> { ptr: btp, len: slen };
+                        let all4 = Mask::<4>::splat(true);
+                        let now4 = Simd::<u16, 4>::splat(now);
+                        let z16 = Simd::<u16, 4>::splat(0);
+                        let z8 = Simd::<u8, 4>::splat(0);
+                        let one8 = Simd::<u8, 4>::splat(1);
+                        let slen64 = slen as u64;
+                        while q + 4 <= e {
+                            let t01 = unsafe simd::load_unaligned::<u64, 2>(lemp + q);
+                            let t23 = unsafe simd::load_unaligned::<u64, 2>(lemp + q + 2);
+                            let ti01 = t01.wrapping_shr(sh3_2);
+                            let ti23 = t23.wrapping_shr(sh3_2);
+                            if simd::reduce_max(ti01.max(ti23)) >= slen64 {
+                                all = false;
+                                break;
+                            }
+                            let idx = Simd::<u32, 4>::from_array(
+                                [ti01[0] as u32, ti01[1] as u32, ti23[0] as u32, ti23[1] as u32],
+                            );
+                            let sts = unsafe simd::gather_unchecked::<u16, u32, 4>(st_s, idx, all4, z16);
+                            if !sts.equal(now4).all() {
+                                all = false;
+                                break;
+                            }
+                            let bts = unsafe simd::gather_unchecked::<u8, u32, 4>(bt_s, idx, all4, z8);
+                            let sh = Simd::<u8, 4>::from_array(
+                                [(t01[0] & 7) as u8, (t01[1] & 7) as u8, (t23[0] & 7) as u8, (t23[1] & 7) as u8],
+                            );
+                            let masks = one8.wrapping_shl(sh);
+                            if (bts & masks).equal(z8).any() {
+                                all = false;
+                                break;
+                            }
+                            q += 4;
+                        }
+                    }
+                    if all {
+                        while q < e {
+                            let target = unsafe lemp[q];
+                            let ti = (target >> 3) as usize;
+                            if ti >= slen || unsafe stp[ti] != now || (unsafe btp[ti] & 1u8 << (target & 7) as u8) == 0 {
+                                all = false;
+                                break;
+                            }
+                            q += 1;
                         }
                     }
                 }
@@ -1206,7 +1356,7 @@ extend Kernel {
                         return true;
                     }
                     if self.lused_stamp.len() <= id {
-                        self.lused_stamp.resize_default(self.lend.len());
+                        self.lused_stamp.resize_default(nlem);
                     }
                     if self.lused_stamp[id] != self.lused_now {
                         self.lused_stamp.set(id, self.lused_now);
@@ -1279,7 +1429,7 @@ extend Kernel {
             self.sk_lems = self.call0;
             self.sk_used = 0;
         }
-        let n = self.lend.len() as u32 - self.sk_lems;
+        let n = self.lwatch.len() as u32 - self.sk_lems;
         for j in 0..n + self.lused.len() as u32 - self.sk_used {
             let id = if j < n {
                 (self.sk_lems + j) as usize
@@ -1287,7 +1437,8 @@ extend Kernel {
                 self.lused[(self.sk_used + j - n) as usize] as usize
             };
             self.seal_c.clear_copy();
-            for q in self.lemma_start(id)..self.lend[id] as usize {
+            let lw = self.lwatch[id];
+            for q in lw.start as usize..lw.end as usize {
                 self.seal_c.push(self.lems[q]);
             }
             if !self.sk.negation(tm, &self.seal_c) {
@@ -1295,7 +1446,7 @@ extend Kernel {
                 return false;
             }
         }
-        self.sk_lems = self.lend.len() as u32;
+        self.sk_lems = self.lwatch.len() as u32;
         self.sk_used = self.lused.len() as u32;
         return true;
     }
