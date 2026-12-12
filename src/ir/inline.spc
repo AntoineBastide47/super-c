@@ -50,6 +50,8 @@ import ir::core as ir;
 import ir::facts as fx;
 import ir::lower as irl;
 import ir::cpu_features as cf;
+import utils::par as par;
+import atomic;
 import stdlib;
 
 // Rejection reasons (SC_INLINE_STATS report order).
@@ -1321,7 +1323,123 @@ extend InlineStore {
             None => null,
         };
     }
+}
 
+struct InlineCalledCtx {
+    pkg: *const loader::Package,
+    keep: *const irl::Keep,
+    base: *const Vector<usize>,
+    called: *mut u64,
+    nk: usize,
+    nchunks: usize,
+}
+
+fn inline_called_chunk(raw: *mut void, c: usize) {
+    let ctx = unsafe &*(raw as *const InlineCalledCtx);
+    let lo = ctx.nk * c / ctx.nchunks;
+    let hi = ctx.nk * (c + 1) / ctx.nchunks;
+    let p = unsafe &*ctx.pkg;
+    let keep = unsafe &*ctx.keep;
+    let base = unsafe &*ctx.base;
+    for i in lo..hi {
+        let b = &keep.kept.at(i).body;
+        for k in 0..b.blocks_len() {
+            let t = &b.block(k as u32).term;
+            if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE {
+                let at = called_bit(base, t.callee);
+                if at >= 0 {
+                    let wp = unsafe (ctx.called + at as usize / 64);
+                    let _ = unsafe atomic::or_u64(wp, 1u64 << at as u64 % 64, 0);
+                }
+            }
+        }
+        // A conformance's method: a call through its interface reaches it once an instance names
+        // the receiver (the emitter's bound variants).
+        let d = b.owner;
+        let at = called_bit(base, d);
+        if at >= 0 {
+            let a = unsafe &*p.module_ast_const(d.module);
+            let ext = extend_of(a, d.node);
+            if ext != NODE_NONE && a.ext(ext).extend_def.interface_type != NODE_NONE {
+                let wp = unsafe (ctx.called + at as usize / 64);
+                let _ = unsafe atomic::or_u64(wp, 1u64 << at as u64 % 64, 0);
+            }
+        }
+    }
+}
+
+struct InlineVetOut {
+    vec_k: Vector<u64>,
+    vec_b: Vector<ir::CoreBody>,
+    vet_k: Vector<u64>,
+    vet_r: Vector<u64>,
+    vet_info: Vector<Option<CalleeInfo>>,
+}
+
+struct InlineVetCtx {
+    pkg: *const loader::Package,
+    keep: *const irl::Keep,
+    base: *const Vector<usize>,
+    called: *const u64,
+    outs: *mut InlineVetOut,
+    nk: usize,
+    nchunks: usize,
+    vec_prog: bool,
+    lir_only_iface: bool,
+}
+
+fn inline_vet_chunk(raw: *mut void, c: usize) {
+    let ctx = unsafe &*(raw as *const InlineVetCtx);
+    let lo = ctx.nk * c / ctx.nchunks;
+    let hi = ctx.nk * (c + 1) / ctx.nchunks;
+    let p = unsafe &*ctx.pkg;
+    let keep = unsafe &*ctx.keep;
+    let base = unsafe &*ctx.base;
+    let out = unsafe &mut *(ctx.outs + c);
+    for i in lo..hi {
+        let lw = keep.kept.at(i);
+        let d = lw.body.owner;
+        // A closure of a releasable body: never a named callee, and its node may be released.
+        if Ast::in_body(d.node) {
+            continue;
+        }
+        let key = callee_key(d);
+        if ctx.vec_prog && lw.closures.len() == 0 && holds_vector(&lw.body, ctx.pkg) {
+            out.vec_k.push(key);
+            out.vec_b.push(ir::CoreBody::compact_from(&lw.body));
+        }
+        // When LIR inlines (`native && lir_opt`) and the program has no SIMD (`!vec_prog`), Core IR
+        // only queries `InlineStore` in `bound_calls` (for interface conformance methods).
+        if ctx.lir_only_iface {
+            let a = unsafe &*p.module_ast_const(d.module);
+            let ext = extend_of(a, d.node);
+            if ext == NODE_NONE || a.ext(ext).extend_def.interface_type == NODE_NONE {
+                continue;
+            }
+        }
+        let at = called_bit(base, d);
+        if at < 0 || (unsafe *(ctx.called + at as usize / 64) >> at as u64 % 64 & 1) == 0 {
+            continue;
+        }
+        let mut r: u64 = 0;
+        let mut info = Option::<CalleeInfo>::None;
+        if !lw.body.inline_size_ok && !param_switch(p, &lw.body) && !always_inline(p, d) {
+            r = REJ_BASE | IJ_TOO_BIG as u64;
+        } else {
+            let mut ext = NODE_NONE;
+            let mut demand = false;
+            r = vet_decl(ctx.pkg, d, &mut ext, &mut demand);
+            if r == 0 {
+                r = vet_body_ro(ctx.pkg, d, ext, &lw.body, lw.closures.len(), demand, ctx.vec_prog, &mut info);
+            }
+        }
+        out.vet_k.push(key);
+        out.vet_r.push(r);
+        out.vet_info.push(info);
+    }
+}
+
+extend InlineStore {
     /// Vet every kept env-free function lowering of `keep` (the borrow checker's product, the same
     /// lowering an on-demand vet would build) and copy the accepted callees.
     pub(package) fn build(self: &mut Self, pkg: *const loader::Package, keep: &irl::Keep) {
@@ -1341,70 +1459,79 @@ extend InlineStore {
         let mut called = Vector::<u64>::new();
         called.resize_default(words);
         let vec_prog = p.names_vectors();
-        for i in 0..keep.kept.len() {
-            let b = &keep.kept.at(i).body;
-            for k in 0..b.blocks_len() {
-                let t = &b.block(k as u32).term;
-                if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE {
-                    let at = called_bit(&base, t.callee);
-                    if at >= 0 {
-                        called[at as usize / 64] |= 1u64 << at as u64 % 64;
+        let nk = keep.kept.len();
+        let nchunks = if p.jobs == 1 || nk < 256 {
+            1
+        } else {
+            (p.jobs as usize * 4).min((nk + 63) / 64).max(1)
+        };
+        if nk != 0 && words != 0 {
+            let mut cctx = InlineCalledCtx {
+                pkg: pkg,
+                keep: keep,
+                base: &base,
+                called: called.as_mut_ptr(),
+                nk: nk,
+                nchunks: nchunks,
+            };
+            par::chunks(nchunks, p.jobs, inline_called_chunk, &mut cctx);
+        }
+        if nk != 0 {
+            let mut outs = Vector::<InlineVetOut>::with_capacity(nchunks);
+            for _ in 0..nchunks {
+                outs.push(
+                    InlineVetOut {
+                        vec_k: Vector::<u64>::new(),
+                        vec_b: Vector::<ir::CoreBody>::new(),
+                        vet_k: Vector::<u64>::new(),
+                        vet_r: Vector::<u64>::new(),
+                        vet_info: Vector::<Option<CalleeInfo>>::new(),
+                    },
+                );
+            }
+            let mut vctx = InlineVetCtx {
+                pkg: pkg,
+                keep: keep,
+                base: &base,
+                called: called.as_ptr(),
+                outs: outs.as_mut_ptr(),
+                nk: nk,
+                nchunks: nchunks,
+                vec_prog: vec_prog,
+                lir_only_iface: p.native && p.lir_opt && !vec_prog,
+            };
+            par::chunks(nchunks, p.jobs, inline_vet_chunk, &mut vctx);
+            for c in 0..nchunks {
+                let o = outs.index_mut(c);
+                for j in 0..o.vec_k.len() {
+                    let key = o.vec_k[j];
+                    if !self.vec_ix.contains_key(&key) {
+                        self.vec_ix.insert(key, self.vec_bodies.len() as u64);
+                        self.vec_bodies.push(
+                            replace(o.vec_b.index_mut(j), ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0)),
+                        );
+                    }
+                }
+                for j in 0..o.vet_k.len() {
+                    let key = o.vet_k[j];
+                    if self.keep_ix.contains_key(&key) {
+                        continue;
+                    }
+                    let r = o.vet_r[j];
+                    if r == 0 {
+                        switch replace(o.vet_info.index_mut(j), Option::<CalleeInfo>::None) {
+                            Some(ci) => {
+                                let slot = self.kept.len() as u64;
+                                self.kept.push(ci);
+                                self.keep_ix.insert(key, slot);
+                            },
+                            None => {},
+                        }
+                    } else {
+                        self.keep_ix.insert(key, r);
                     }
                 }
             }
-            // A conformance's method: a call through its interface reaches it once an instance names
-            // the receiver (the emitter's bound variants).
-            let d = b.owner;
-            let at = called_bit(&base, d);
-            if at >= 0 {
-                let a = unsafe &*p.module_ast_const(d.module);
-                let ext = extend_of(a, d.node);
-                if ext != NODE_NONE && a.ext(ext).extend_def.interface_type != NODE_NONE {
-                    called[at as usize / 64] |= 1u64 << at as u64 % 64;
-                }
-            }
-        }
-        for i in 0..keep.kept.len() {
-            let lw = keep.kept.at(i);
-            let d = lw.body.owner;
-            // A closure of a releasable body: never a named callee, and its node may be released.
-            if Ast::in_body(d.node) {
-                continue;
-            }
-            let key = callee_key(d);
-            if vec_prog && lw.closures.len() == 0 && !self.vec_ix.contains_key(&key) && holds_vector(&lw.body, pkg) {
-                self.vec_ix.insert(key, self.vec_bodies.len() as u64);
-                self.vec_bodies.push(ir::CoreBody::compact_from(&lw.body));
-            }
-            // When LIR inlines (`native && lir_opt`) and the program has no SIMD (`!vec_prog`), Core IR
-            // only queries `InlineStore` in `bound_calls` (for interface conformance methods).
-            if p.native && p.lir_opt && !vec_prog {
-                let a = unsafe &*p.module_ast_const(d.module);
-                let ext = extend_of(a, d.node);
-                if ext == NODE_NONE || a.ext(ext).extend_def.interface_type == NODE_NONE {
-                    continue;
-                }
-            }
-            // A body without a bit is no candidate: an absent entry reads as `vet_decl`'s rejection
-            // of a module without an Ast (`callee_slot`).
-            let at = called_bit(&base, d);
-            if self.keep_ix.contains_key(&key) || at < 0 || (called[at as usize / 64] >> at as u64 % 64 & 1) == 0 {
-                continue;
-            }
-            // The size gate first: it rejects most bodies at once, before the declaration checks
-            // walk the module's attributes. `@always_inline` asks past it.
-            let mut r: u64 = 0;
-            if !lw.body.inline_size_ok && !param_switch(p, &lw.body) && !always_inline(p, d) {
-                r = REJ_BASE | IJ_TOO_BIG as u64;
-            } else {
-                let mut ext = NODE_NONE;
-                let mut demand = false;
-                r = vet_decl(pkg, d, &mut ext, &mut demand);
-                if r == 0 {
-                    r = self.vet_body(pkg, d, ext, &lw.body, lw.closures.len(), demand, vec_prog);
-                }
-            }
-            self.keep_ix.insert(key, r);
         }
         // A body that calls, inside a loop, a vector body small enough to inline is vector code too: inlined
         // there, the callee's check of the CPU level would run at every call, where the caller's own runs
@@ -1457,143 +1584,143 @@ extend InlineStore {
         }
         return false;
     }
+}
 
-    // The body-level checks on the env-free lowering of `d` (in extend block `ext`, or NODE_NONE)
-    // with `nclosures` hoisted closures, after the size gate passed: the kept slot, or the rejection.
-    fn vet_body(
-        self: &mut Self,
-        pkg: *const loader::Package,
-        d: DefId,
-        ext: NodeId,
-        body: &ir::CoreBody,
-        nclosures: usize,
-        demand: bool,
-        vec_prog: bool,
-    ) u64 {
-        let p = unsafe &*pkg;
-        let a = unsafe &*p.module_ast_const(d.module);
-        let f = a.ext(d.node).function;
-        let shape = REJ_BASE | IJ_SHAPE as u64;
-        // A callee that reads a module's constant or static, or makes an inner call another function
-        // than a concrete public one or a non-variadic extern one names, inlines into vector code
-        // only: there each call spills the live vector registers, and kernel helpers read their
-        // tables; elsewhere the C compiler's own inlining serves, without the larger C.
-        let mut vec_only = false;
-        if body.has_reflect || body.has_zst_cond || nclosures != 0 {
-            return shape;
-        }
-        for i in 0..body.blocks_len() {
-            let tk = &body.block_ref(i as u32).term;
-            if tk.kind == ir::TM_RETURN && tk.args_len == ir::RET_CANCEL {
-                // A cancellation-edge return unwinds the CALLER too; rewiring it as a goto
-                // would read the poison value and resume normal flow.
-                return shape;
-            }
-            if tk.kind == ir::TM_ASSERT && tk.proved != ir::CP_ASSUME {
-                return shape; // the assert message renders from the callee module's source
-            }
-            // Inner calls splice into a FOREIGN TU: a function with a body or an interface method
-            // (`is_spelled_fn`; the splice translates its type arguments, receiver and interface
-            // into the caller's types, so the emitter spells and demands it there as the caller's
-            // own call), a call through a function value, a non-variadic extern function (its
-            // declaration is global, `is_global_extern_fn`) or a runtime atomic (a verified
-            // intrinsic call, `static inline` in every TU's runtime header).
-            vec_only = vec_only || tk.kind == ir::TM_CALL && tk.intr < ir::CI_ATOMIC_LOAD && (tk.targs_len != 0 || tk.callee.node == NODE_NONE || !is_concrete_pub_fn(
-                pkg,
-                tk.callee,
-            ) && !is_global_extern_fn(pkg, tk.callee));
-            if tk.kind == ir::TM_CALL && tk.intr < ir::CI_ATOMIC_LOAD && tk.callee.node != NODE_NONE && !is_spelled_fn(
-                pkg,
-                tk.callee,
-            ) && !is_global_extern_fn(pkg, tk.callee) {
-                return shape;
-            }
-            // An associated function of a generic extend whose call names its receiver by no type
-            // names it by the instance's own bindings, which the caller's do not hold.
-            if tk.kind == ir::TM_CALL && tk.callee.node != NODE_NONE && env_receiver(p, body, tk) {
-                return shape;
-            }
-        }
-        for i in 0..body.locals_len() {
-            // A value of a scoped extern header's type, or its static, would bring the header, and its
-            // macros, into the caller's unit (`Package::extern_header_scoped`).
-            if ty_scoped(p, body.module, body.local(i as u32).ty) || body.local(i as u32).storage == ir::LS_STATIC_REF && p.extern_item_scoped(
-                body.local(i as u32).item,
-            ) {
-                return shape;
-            }
-            // A const-generic parameter's value becomes a constant at the splice.
-            if body.local(i as u32).storage == ir::LS_STATIC_REF && !is_param(p, body.local(i as u32).item) && !is_plain_item(
-                p,
-                body.local(i as u32).item,
-            ) {
-                return shape;
-            }
-        }
-        for i in 0..body.rvalues_len() {
-            let rv = body.rvalue(i as u32);
-            let mut bad = rv.kind == ir::RV_CLOSURE;
-            if rv.kind == ir::RV_CAST && rv.b == ir::CAST_COERCE_FROM as u32 {
-                bad = true;
-            }
-            if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_VA_START || rv.c == ir::IN_VA_ARG || rv.c == ir::IN_VA_END || rv.c == ir::IN_ASM || rv.c == ir::IN_REFLECT) {
-                bad = true;
-            }
-            if rv.kind == ir::RV_REPEAT && body.is_generic && !const_or_param(p, body, rv.b) {
-                bad = true; // a symbolic repeat count must re-lower per instance
-            }
-            if bad {
-                return shape;
-            }
-        }
-        for i in 0..body.consts_len() {
-            let c9 = body.constant(i as u32);
-            if c9.kind == ir::CK_WIDE {
-                return shape; // wide-literal records index the callee module's Ast
-            }
-            if c9.kind == ir::CK_ITEM && !is_spelled_fn(pkg, c9.item) {
-                return shape; // fn-value symbols follow the inner-call rule
-            }
-            vec_only = vec_only || c9.kind == ir::CK_ITEM && (c9.targ_len() != 0 || !is_concrete_pub_fn(pkg, c9.item));
-        }
-        for i in 0..body.locals_len() {
-            vec_only = vec_only || body.local(i as u32).storage == ir::LS_STATIC_REF && !is_param(
-                p,
-                body.local(i as u32).item,
-            );
-        }
-        let always = always_native(pkg, d);
-        vec_only = vec_only && !always;
-        // A program without vectors has no caller for it.
-        if vec_only && !vec_prog {
-            return shape;
-        }
-        let kb = ir::CoreBody::compact_from(body);
-        let mut gp = Vector::<NodeId>::new();
-        if ext != NODE_NONE {
-            let xg = a.ext(ext).extend_def.generics;
-            for i in 0..xg.len {
-                gp.push(unsafe a.list(xg)[i as usize]);
-            }
-        }
-        let fgl = f.generics;
-        for i in 0..fgl.len {
-            gp.push(unsafe a.list(fgl)[i as usize]);
-        }
-        let slot = self.kept.len() as u64;
-        self.kept.push(
-            CalleeInfo {
-                body: kb,
-                gp: gp,
-                fg: fgl.len,
-                demand: demand,
-                big: !body.inline_size_ok && a.attr_of(d.node, AttrKind::ATTR_ALWAYS_INLINE) == null,
-                vec_only: vec_only,
-                always: always,
-            },
-        );
-        return slot;
+// The body-level checks on the env-free lowering of `d` (in extend block `ext`, or NODE_NONE)
+// with `nclosures` hoisted closures, after the size gate passed: returns 0 and sets `out_info`
+// when accepted, or returns the rejection code.
+fn vet_body_ro(
+    pkg: *const loader::Package,
+    d: DefId,
+    ext: NodeId,
+    body: &ir::CoreBody,
+    nclosures: usize,
+    demand: bool,
+    vec_prog: bool,
+    out_info: &mut Option<CalleeInfo>,
+) u64 {
+    let p = unsafe &*pkg;
+    let a = unsafe &*p.module_ast_const(d.module);
+    let f = a.ext(d.node).function;
+    let shape = REJ_BASE | IJ_SHAPE as u64;
+    // A callee that reads a module's constant or static, or makes an inner call another function
+    // than a concrete public one or a non-variadic extern one names, inlines into vector code
+    // only: there each call spills the live vector registers, and kernel helpers read their
+    // tables; elsewhere the C compiler's own inlining serves, without the larger C.
+    let mut vec_only = false;
+    if body.has_reflect || body.has_zst_cond || nclosures != 0 {
+        return shape;
     }
+    for i in 0..body.blocks_len() {
+        let tk = &body.block_ref(i as u32).term;
+        if tk.kind == ir::TM_RETURN && tk.args_len == ir::RET_CANCEL {
+            // A cancellation-edge return unwinds the CALLER too; rewiring it as a goto
+            // would read the poison value and resume normal flow.
+            return shape;
+        }
+        if tk.kind == ir::TM_ASSERT && tk.proved != ir::CP_ASSUME {
+            return shape; // the assert message renders from the callee module's source
+        }
+        // Inner calls splice into a FOREIGN TU: a function with a body or an interface method
+        // (`is_spelled_fn`; the splice translates its type arguments, receiver and interface
+        // into the caller's types, so the emitter spells and demands it there as the caller's
+        // own call), a call through a function value, a non-variadic extern function (its
+        // declaration is global, `is_global_extern_fn`) or a runtime atomic (a verified
+        // intrinsic call, `static inline` in every TU's runtime header).
+        vec_only = vec_only || tk.kind == ir::TM_CALL && tk.intr < ir::CI_ATOMIC_LOAD && (tk.targs_len != 0 || tk.callee.node == NODE_NONE || !is_concrete_pub_fn(
+            pkg,
+            tk.callee,
+        ) && !is_global_extern_fn(pkg, tk.callee));
+        if tk.kind == ir::TM_CALL && tk.intr < ir::CI_ATOMIC_LOAD && tk.callee.node != NODE_NONE && !is_spelled_fn(
+            pkg,
+            tk.callee,
+        ) && !is_global_extern_fn(pkg, tk.callee) {
+            return shape;
+        }
+        // An associated function of a generic extend whose call names its receiver by no type
+        // names it by the instance's own bindings, which the caller's do not hold.
+        if tk.kind == ir::TM_CALL && tk.callee.node != NODE_NONE && env_receiver(p, body, tk) {
+            return shape;
+        }
+    }
+    for i in 0..body.locals_len() {
+        // A value of a scoped extern header's type, or its static, would bring the header, and its
+        // macros, into the caller's unit (`Package::extern_header_scoped`).
+        if ty_scoped(p, body.module, body.local(i as u32).ty) || body.local(i as u32).storage == ir::LS_STATIC_REF && p.extern_item_scoped(
+            body.local(i as u32).item,
+        ) {
+            return shape;
+        }
+        // A const-generic parameter's value becomes a constant at the splice.
+        if body.local(i as u32).storage == ir::LS_STATIC_REF && !is_param(p, body.local(i as u32).item) && !is_plain_item(
+            p,
+            body.local(i as u32).item,
+        ) {
+            return shape;
+        }
+    }
+    for i in 0..body.rvalues_len() {
+        let rv = body.rvalue(i as u32);
+        let mut bad = rv.kind == ir::RV_CLOSURE;
+        if rv.kind == ir::RV_CAST && rv.b == ir::CAST_COERCE_FROM as u32 {
+            bad = true;
+        }
+        if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_VA_START || rv.c == ir::IN_VA_ARG || rv.c == ir::IN_VA_END || rv.c == ir::IN_ASM || rv.c == ir::IN_REFLECT) {
+            bad = true;
+        }
+        if rv.kind == ir::RV_REPEAT && body.is_generic && !const_or_param(p, body, rv.b) {
+            bad = true; // a symbolic repeat count must re-lower per instance
+        }
+        if bad {
+            return shape;
+        }
+    }
+    for i in 0..body.consts_len() {
+        let c9 = body.constant(i as u32);
+        if c9.kind == ir::CK_WIDE {
+            return shape; // wide-literal records index the callee module's Ast
+        }
+        if c9.kind == ir::CK_ITEM && !is_spelled_fn(pkg, c9.item) {
+            return shape; // fn-value symbols follow the inner-call rule
+        }
+        vec_only = vec_only || c9.kind == ir::CK_ITEM && (c9.targ_len() != 0 || !is_concrete_pub_fn(pkg, c9.item));
+    }
+    for i in 0..body.locals_len() {
+        vec_only = vec_only || body.local(i as u32).storage == ir::LS_STATIC_REF && !is_param(
+            p,
+            body.local(i as u32).item,
+        );
+    }
+    let always = always_native(pkg, d);
+    vec_only = vec_only && !always;
+    // A program without vectors has no caller for it.
+    if vec_only && !vec_prog {
+        return shape;
+    }
+    let kb = ir::CoreBody::compact_from(body);
+    let mut gp = Vector::<NodeId>::new();
+    if ext != NODE_NONE {
+        let xg = a.ext(ext).extend_def.generics;
+        for i in 0..xg.len {
+            gp.push(unsafe a.list(xg)[i as usize]);
+        }
+    }
+    let fgl = f.generics;
+    for i in 0..fgl.len {
+        gp.push(unsafe a.list(fgl)[i as usize]);
+    }
+    *out_info = Some(
+        CalleeInfo {
+            body: kb,
+            gp: gp,
+            fg: fgl.len,
+            demand: demand,
+            big: !body.inline_size_ok && a.attr_of(d.node, AttrKind::ATTR_ALWAYS_INLINE) == null,
+            vec_only: vec_only,
+            always: always,
+        },
+    );
+    return 0;
 }
 
 /// Statistics line, bce::stats_line style.

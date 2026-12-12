@@ -2363,4 +2363,48 @@ fn a64_mir_round7_peepholes() {
     assert(a64mir::optimize(&mut buf, c5[0..7], f5[0..7], &mut out, &mut remap), "zbits==1 cset+and+cbnz -> ccmp");
     assert_eq(out.len(), 6);
     assert_eq(out[1], a64::ccmp(false, false, true, 0, 0, 4, a64::HI));
+
+    // 6. Negative 2B8: `cset w2, eq; cmp w13, #1; csinc w9, w2, wzr, ne; strb w2, [sp, #0x30]; cbnz w9, +12`
+    // MUST NOT delete `cset w2, eq`, because `strb w2` between `csinc` and `cbnz` reads `w2`.
+    let c6: [u32; 9] = [
+        a64::cmp_imm(false, 13, 8),
+        a64::cset(false, 2, a64::EQ),
+        a64::cmp_imm(false, 13, 1),
+        a64::csel(false, 0, 1, 9, 2, a64::ZR, a64::NE),
+        0x3900C3E2u32, // strb w2, [sp, #0x30]
+        a64::cbz(false, true, 9, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        0xD4200020u32,
+    ];
+    let f6: [u8; 9] = [0, 0, 0, 0, 0, 2, 0, 2, 35];
+    remap.resize_default(10);
+    buf.fix_tgt.truncate(0);
+    let _ = a64mir::optimize(&mut buf, c6[0..9], f6[0..9], &mut out, &mut remap);
+    let mut has_cset_w2 = false;
+    for k in 0..out.len() {
+        if out[k] == a64::cset(false, 2, a64::EQ) {
+            has_cset_w2 = true;
+        }
+    }
+    assert(has_cset_w2, "2B8 must keep cset when r_arm is read before cbz/cbnz");
+
+    // 7. Positive 2B8 (non-w0 r_arm): without the read of `w2`, fuses to `cmp w13, #8; ccmp w13, #1, #4, ne; b.eq`.
+    let c7: [u32; 8] = [
+        a64::cmp_imm(false, 13, 8),
+        a64::cset(false, 2, a64::EQ),
+        a64::cmp_imm(false, 13, 1),
+        a64::csel(false, 0, 1, 9, 2, a64::ZR, a64::NE),
+        a64::cbz(false, true, 9, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        0xD4200020u32,
+    ];
+    let f7: [u8; 8] = [0, 0, 0, 0, 2, 0, 2, 35];
+    remap.resize_default(9);
+    buf.fix_tgt.truncate(0);
+    assert(a64mir::optimize(&mut buf, c7[0..8], f7[0..8], &mut out, &mut remap), "2B8 fuses dead non-w0 cset");
+    assert_eq(out.len(), 6);
+    assert_eq(out[1], a64::ccmp(false, false, true, 13, 1, 4, a64::NE));
+    assert_eq(out[2] & 0xFF00001F, 0x54000000); // b.eq
 }

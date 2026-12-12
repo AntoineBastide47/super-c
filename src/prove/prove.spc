@@ -2604,7 +2604,9 @@ struct Shared {
     omi: *const Map<u64, bool>,
     // Interprocedural parameter capture summaries over the kept bodies (`ir::capture::CaptureStore`).
     caps: *const cap::CaptureStore,
-    // Shared LIFO pool of heavy bit-blasting `(Blaster, Sat, Lrat)` contexts across parallel workers.
+    // Package-wide `extend ... as I` index shared read-only across parallel workers when non-null.
+    iface_extends: *const Map<u64, Vector<u64>>,
+    // Shared LIFO pool of bit-blasting `(Blaster, Sat, Lrat)` contexts across parallel workers.
     bits_pool: BitsPool,
 }
 
@@ -22395,6 +22397,9 @@ extend Prover {
 
     // Lazily index all `extend ... as I` blocks by `(I.module << 32 | I.node)`.
     fn ensure_iface_extends(self: &Self) &Map<u64, Vector<u64>> {
+        if self.sh != null && self.shared().iface_extends != null {
+            return unsafe &*self.shared().iface_extends;
+        }
         let ie = unsafe &mut *self.iface_extends.get();
         if !ie.built {
             let p = self.pkg();
@@ -35029,6 +35034,52 @@ extend Prover {
 
     // Both walks of kept body `k`: its own obligations, then for a conformance's method the
     // refinement of its interface's contracts.
+    // O(1) static LPT scheduling priority for a kept body: combines body size and contract weight
+    // with boosts for lemmas, methods of structs with invariants, soft-float checks, and quantifiers
+    // so heavy SMT work starts at the front on head workers while small bodies drain from the tail.
+    fn sched_cost(self: &Self, kb: &ir::CoreBody, inv_types: &Set<u64>) u64 {
+        let blks = kb.blocks_len() as u64;
+        let cs = kb.contract_stmts as u64;
+        let mut is_inv = false;
+        if inv_types.len() != 0 && kb.args != 0 {
+            let lt = kb.local(kb.returns).ty;
+            if lt != TYPE_NONE {
+                let a = self.ast_of(kb.module);
+                let y0 = *a.type_at(lt);
+                let ty = pick(y0.kind == TypeKind::TYPE_REFERENCE, y0.as_data.elem, lt);
+                if ty != TYPE_NONE {
+                    let y = *a.type_at(ty);
+                    is_inv = y.kind == TypeKind::TYPE_STRUCT && inv_types.contains(
+                        &(y.module as u64 << 32 | y.as_data.decl as u64),
+                    );
+                }
+            }
+        }
+        let is_g = self.is_ghost(kb.owner);
+        let is_soft = self.soft_kind(kb.owner) != 0;
+        let has_q = kb.quants.len() != 0;
+        let mut cost: u64 = if cs != 0 || is_inv || is_soft || has_q {
+            4096 + blks * 4 + cs * 64
+        } else if blks >= 400 {
+            16384 + blks * 16
+        } else {
+            blks.min(256)
+        };
+        if is_g && cs != 0 {
+            cost += 4096;
+        }
+        if is_inv {
+            cost += 4096;
+        }
+        if is_soft {
+            cost += 2048;
+        }
+        if has_q {
+            cost += 2048;
+        }
+        return cost.min(0xFFFFFFFEu64);
+    }
+
     fn prove_kept(self: &mut Self, k: usize) {
         let kb = unsafe (&*self.keep).kept.at(k);
         self.me = k as u32;
@@ -42268,7 +42319,8 @@ pub(package) fn check_module(
         deps: deps,
         omi: null,
         caps: caps_ptr,
-        bits_pool: BitsPool::new(2, ((p.jobs as usize + 2) / 3).min(4).max(1)),
+        iface_extends: null,
+        bits_pool: BitsPool::new((p.jobs as usize / 8).min(4).max(2), (p.jobs as usize).max(1)),
     };
     let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
     pv.lower_shells(&mut sh, mods);
@@ -42414,7 +42466,8 @@ pub(package) fn check_kept(
             &omi_local
         },
         caps: caps_ptr,
-        bits_pool: BitsPool::new(2, ((p.jobs as usize + 2) / 3).min(4).max(1)),
+        iface_extends: null,
+        bits_pool: BitsPool::new((p.jobs as usize / 8).min(4).max(2), (p.jobs as usize).max(1)),
     };
     let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
     pv.rd_on = true;
@@ -42468,10 +42521,29 @@ pub(package) fn check_kept(
             }
         }
     } else {
-        // Unified two-ended LPT scheduling: each worker creates one `Prover` once and drains `order`
-        // without phase switches or narrow-to-wide restarts. A bounded subset of workers pulls heavy
-        // outliers from the head while the rest pull light bodies from the tail to avoid stacking
-        // peak memory spikes at t = 0.
+        // Monotonic LPT scheduling: each worker creates one `Prover` once and dynamically claims
+        // bodies from `order` (heaviest proof/CFG bodies first, tiny facts-only bodies last as
+        // fine-grained tail filler so all workers finish together). Concurrent heavy bit-blasts
+        // remain bounded by `sh.bits_pool`.
+        sh.iface_extends = pv.ensure_iface_extends();
+        let mut inv_types = Set::<u64>::new();
+        for k in 0..n {
+            let kb = &keep.kept.at(k).body;
+            if kb.args != 0 && pv.is_inv_method(kb.owner) {
+                let lt = kb.local(kb.returns).ty;
+                if lt != TYPE_NONE {
+                    let a = pv.ast_of(kb.module);
+                    let y0 = *a.type_at(lt);
+                    let ty = pick(y0.kind == TypeKind::TYPE_REFERENCE, y0.as_data.elem, lt);
+                    if ty != TYPE_NONE {
+                        let y = *a.type_at(ty);
+                        if y.kind == TypeKind::TYPE_STRUCT {
+                            inv_types.insert(y.module as u64 << 32 | y.as_data.decl as u64);
+                        }
+                    }
+                }
+            }
+        }
         let mut outs = Vector::<diag::Errors>::with_capacity(n);
         let mut fouts = Vector::<Vector<u64>>::with_capacity(n);
         let mut souts = Vector::<u64>::new();
@@ -42486,7 +42558,7 @@ pub(package) fn check_kept(
         for k in 0..n {
             if !out[k] {
                 let kb = &keep.kept.at(k).body;
-                let cost = (kb.contract_stmts as u64 * 8 + kb.blocks_len() as u64).min(0xFFFFFFFEu64);
+                let cost = pv.sched_cost(kb, &inv_types);
                 let key = 0xFFFFFFFFu64 - cost << 32 | k as u64;
                 order.push(key);
             }
@@ -42501,7 +42573,7 @@ pub(package) fn check_kept(
         let ca = souts.as_mut_ptr() as usize;
         let ga = houts.as_mut_ptr() as usize;
         let slice = pv.slice;
-        let nworkers = (p.jobs as usize).min(10).min(nq);
+        let nworkers = (p.jobs as usize).min(nq);
         let nmods = p.modules.len();
         let mut wreads = Vector::<Vector<Vector<u64>>>::with_capacity(nworkers);
         for _c in 0..nworkers {
@@ -42513,11 +42585,9 @@ pub(package) fn check_kept(
         }
         let wra = wreads.as_mut_ptr() as usize;
         if nq != 0 {
-            let mut span: u64 = nq as u64 << 32;
-            let qsa = ((&mut span) as *mut u64) as usize;
+            let mut next_q: u64 = 0;
+            let qna = ((&mut next_q) as *mut u64) as usize;
             let doa = ((&order) as *const Vector<u64>) as usize;
-            let heavy_end = ((nworkers + 1) / 2 + 2).min(8).max(1);
-            const LIGHT_MAX_COST: u64 = 256;
             dpar::range_with(
                 0..nworkers,
                 dpar::Options { schedule: dpar::Schedule::Dynamic, grain_size: 1 },
@@ -42533,29 +42603,8 @@ pub(package) fn check_kept(
                         w.sv.bits_pool = unsafe &(*w.sh).bits_pool;
                     }
                     let _ = w.take_reads();
-                    let take_heavy = c < heavy_end;
                     for _i in 0..nq {
-                        let mut q = nq;
-                        for _try in 0..nq + 1 {
-                            let sp = unsafe atomic::load_u64(ptr::from_addr_mut::<u64>(qsa), 0);
-                            let h = (sp & 0xFFFFFFFFu64) as usize;
-                            let t = (sp >> 32) as usize;
-                            if h >= t {
-                                break;
-                            }
-                            if !take_heavy && 0xFFFFFFFFu64 - (od[t - 1] >> 32) > LIGHT_MAX_COST {
-                                break;
-                            }
-                            let (next_sp, pick_q) = if take_heavy {
-                                (t as u64 << 32 | (h + 1) as u64, h)
-                            } else {
-                                ((t - 1) as u64 << 32 | h as u64, t - 1)
-                            };
-                            if unsafe atomic::cas_u64(ptr::from_addr_mut::<u64>(qsa), sp, next_sp, false, 0, 0) {
-                                q = pick_q;
-                                break;
-                            }
-                        }
+                        let q = (unsafe atomic::add_u64(ptr::from_addr_mut::<u64>(qna), 1, 0)) as usize;
                         if q >= nq {
                             break;
                         }

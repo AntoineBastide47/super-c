@@ -1031,6 +1031,7 @@ pub(package) struct Interp {
     pub(package) cur_item: loader::ItemId,
     pub(package) reach: *mut gitems::Reach,
     pub(package) elock_sem: psy::Semaphore,
+    pub(package) elock_state: UnsafeCell<u64>,
     pub(package) elock_owner: usize,
     pub(package) elock_depth: u32,
     pub(package) wl_own: i64, // the module whose write lock the engine lock's holder released to wait (-1: none)
@@ -1156,7 +1157,8 @@ pub(package) fn interp_new(pkg: *const loader::Package) Interp {
         lsvc: lay::Svc::new(pkg),
         call_memo: CallMemo::new(),
         cur_item: loader::ITEM_NONE,
-        elock_sem: psy::Semaphore::new(1),
+        elock_sem: psy::Semaphore::new(0),
+        elock_state: UnsafeCell::<u64>::new(0),
         wl_own: -1,
         top_span: tok::Span { start: 0, end: 0 },
         trap_span: tok::Span { start: 0, end: 0 },
@@ -11489,6 +11491,41 @@ extend Interp {
         self.eng_leave();
     }
 
+    @noinline
+    fn elock_enter_slow(self: &mut Self) {
+        let state = self.elock_state.get();
+        loop {
+            let s = unsafe atomic::load_u64(state, 0);
+            if (s & 1) == 0 {
+                if unsafe atomic::cas_u64(state, s, s | 1, true, 1, 0) {
+                    return;
+                }
+                continue;
+            }
+            if unsafe atomic::cas_u64(state, s, s + 2, true, 0, 0) {
+                self.elock_sem.acquire_masked();
+            }
+        }
+    }
+
+    @noinline
+    fn elock_leave_slow(self: &mut Self) {
+        let state = self.elock_state.get();
+        loop {
+            let s = unsafe atomic::load_u64(state, 0);
+            if s == 1 {
+                if unsafe atomic::cas_u64(state, 1, 0, true, 2, 0) {
+                    return;
+                }
+                continue;
+            }
+            if unsafe atomic::cas_u64(state, s, s - 3, true, 2, 0) {
+                self.elock_sem.release();
+                return;
+            }
+        }
+    }
+
     fn eng_enter(self: &mut Self) {
         if !self.elock_on {
             return;
@@ -11505,7 +11542,9 @@ extend Interp {
         } else {
             -1
         };
-        self.elock_sem.acquire_masked();
+        if !unsafe atomic::cas_u64(self.elock_state.get(), 0, 1, false, 1, 0) {
+            self.elock_enter_slow();
+        }
         unsafe atomic::store_usize(&mut self.elock_owner, tok, 0);
         self.elock_depth = 1;
         self.wl_own = own;
@@ -11526,7 +11565,9 @@ extend Interp {
                 unsafe (*pm).wl_eng_end();
             }
             unsafe atomic::store_usize(&mut self.elock_owner, 0, 0);
-            self.elock_sem.release();
+            if !unsafe atomic::cas_u64(self.elock_state.get(), 1, 0, false, 2, 0) {
+                self.elock_leave_slow();
+            }
             if own >= 0 {
                 unsafe (*(*pm).modules[own as usize].ast.get()).wl_enter();
             }

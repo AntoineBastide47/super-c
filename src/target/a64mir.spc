@@ -4435,7 +4435,28 @@ fn pass2_segment(
                         if has_zr {
                             // Try 2B8 first: `cset r_arm, cc0; cmp a, b; csel/csinc hi_rt, r_arm, zr, eff_cc; cbz/cbnz hi_rt`
                             let mut did_2b8 = false;
-                            if !psf && (r_arm == hi_rt || (live_after_hi & gbit(r_arm, false)) == 0) {
+                            let mut r_arm_dead = r_arm == hi_rt;
+                            if !psf && !r_arm_dead && r_arm < 31 {
+                                let rbit = gbit(r_arm, false);
+                                let mut r_used = false;
+                                let mut r_ovw = false;
+                                for k in p + 1..hi {
+                                    let mk = insts[k];
+                                    if (mk.fl & MF_DEAD) != 0 {
+                                        continue;
+                                    }
+                                    if (mk.rd & rbit) != 0 {
+                                        r_used = true;
+                                        break;
+                                    }
+                                    if (mk.wr & rbit) != 0 {
+                                        r_ovw = true;
+                                        break;
+                                    }
+                                }
+                                r_arm_dead = !r_used && (r_ovw || (live_after_hi & rbit) == 0);
+                            }
+                            if !psf && r_arm_dead {
                                 let mut q = p;
                                 let mut found_q = false;
                                 while q > lo {
@@ -4459,7 +4480,7 @@ fn pass2_segment(
                                 if found_q && found_r0 && (insts[q].fl & MF_PIN) == 0 && (insts[r0].fl & MF_PIN) == 0 {
                                     let wq = insts[q].w;
                                     let wr0 = insts[r0].w;
-                                    let is_cset0 = (wr0 & 0x7FFF0FFF) == 0x1A9F07E0 && (wr0 & 31) == r_arm && (wr0 >> 12 & 15) < 14;
+                                    let is_cset0 = (wr0 & 0x7FFF0FE0) == 0x1A9F07E0 && (wr0 & 31) == r_arm && (wr0 >> 12 & 15) < 14;
                                     let q_creg = (wq & 0x7FE0FC1F) == 0x6B00001F;
                                     let q_cimm = (wq & 0x7FC0001F) == 0x7100001F && (wq >> 10 & 0xFFF) <= 31;
                                     if is_cset0 && (q_creg || q_cimm) && (insts[q].rd & gbit(r_arm, false)) == 0 {

@@ -25,9 +25,10 @@ Proven Super-C compiler patterns (fixpoint-verified) and measured rejected lever
     bloat or thrash every later clear.
   - Rebuild bodies into spare scratch bodies and write back once (`Body::take_compact`); never
     put exact-sized trimmed buffers back into the spare pool.
-  - Parallel stages pool scratch per worker (not per task), capping slots at worker count with
-    `preempt_mask_enter` or non-parking spin locks (`BcPool.cap`, `G_DSEM`, LIR opt pool). Put
-    large-body pass parts (`SHARE_MIN`) in a shared run pool; share pure memos (`SharedMemos`).
+  - Parallel stages pin scratch per fixed worker (`worker_id` in `driver::sched::run_jobs_workers`
+    for `BcSlot`, `Interp`, `DropCtx`, LIR `worker_sc`, and native `ObjScratch`) with
+    `preempt_mask_enter` and zero pool locks. Put large-body pass parts (`SHARE_MIN`) in a
+    lockless `SlotPool<T>` (`src/lir/opt.spc`); share pure memos (`SharedMemos`).
   - Pre-size vectors of large records (`Keep::reserve_bodies`, `InstGraph::collect`) to avoid
     large-allocator doubling chains (`MALLOC_LARGE (empty)` on macOS; inspect with `vmmap` /
     `MallocStackLogging=1`).

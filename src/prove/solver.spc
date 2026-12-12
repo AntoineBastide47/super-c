@@ -39,9 +39,8 @@ pub(package) struct BitsSlot {
 }
 
 // Two-tier bounded pool of bit-blasting `(Blaster, Sat, Lrat)` contexts shared across parallel prover
-// workers: a tiny heavy tier for nonlinear div/rem/mul/float blasts (which can grow >64 MiB) and a
-// wider light tier for ordinary bitwise/shift/cast blasts, preventing all slots from inflating to
-// heavy peak size while keeping normal bit-blasts parallel.
+// workers: a tiny heavy tier for float blasts and lazy CEGAR nonlinear refinements (which can grow
+// >64 MiB) and a wider light tier for ordinary bitwise/shift/cast and abstracted CEGAR blasts.
 @no_const
 pub(package) struct BitsPool {
     heavy_sem: sync::Semaphore,
@@ -62,6 +61,14 @@ extend BitsPool {
             light_lock: UnsafeCell::<i32>::new(0),
             light_slots: UnsafeCell::<Vector<Box<BitsSlot>>>::new(Vector::<Box<BitsSlot>>::new()),
         };
+    }
+
+    pub(package) fn acquire_heavy_permit(self: &Self) {
+        self.heavy_sem.acquire_masked();
+    }
+
+    pub(package) fn release_heavy_permit(self: &Self) {
+        self.heavy_sem.release();
     }
 
     pub(package) fn take(self: &Self, heavy: bool) Box<BitsSlot> {
@@ -98,11 +105,17 @@ extend BitsPool {
         };
     }
 
-    pub(package) fn give(self: &Self, mut s: Box<BitsSlot>, heavy: bool) {
-        if s.bl.needs_shrink() || s.sat.needs_shrink() || s.lr.needs_shrink() {
-            s.bl.shrink(false);
-            s.sat.shrink(false);
-            s.lr.shrink(false);
+    pub(package) fn give(self: &Self, mut s: Box<BitsSlot>, heavy: bool, force_shrink: bool) {
+        let need = if heavy {
+            force_shrink || s.bl.needs_shrink() || s.sat.needs_shrink() || s.lr.needs_shrink()
+        } else {
+            force_shrink || s.bl.needs_shrink_light() || s.sat.needs_shrink_light() || s.lr.needs_shrink_light()
+        };
+        if need {
+            let tight = !heavy || force_shrink;
+            s.bl.shrink(tight);
+            s.sat.shrink(tight);
+            s.lr.shrink(tight);
         }
         let (sem, lock, slots_cell) = if heavy {
             (&self.heavy_sem, &self.heavy_lock, &self.heavy_slots)
@@ -1530,6 +1543,7 @@ pub(package) struct Solver {
     s_nla_ra: Vector<LinTerm>,
     s_nla_rb: Vector<LinTerm>,
     pub(package) bits_pool: *const BitsPool,
+    heavy_held: bool,
 }
 
 extend Solver {
@@ -1635,13 +1649,19 @@ extend Solver {
             return 3;
         }
         if self.bits_pool != null {
-            let heavy = Solver::has_heavy_terms(tm, hyps, goal);
+            let heavy = Solver::has_float_terms(tm, hyps, goal);
             let bp = unsafe &*self.bits_pool;
             let mut slot = bp.take(heavy);
+            self.heavy_held = heavy;
             self.swap_bits_slot(slot.deref_mut());
             let r = self.implies_bits_inner(tm, hyps, goal, splits);
             self.swap_bits_slot(slot.deref_mut());
-            bp.give(slot, heavy);
+            let rel_extra = !heavy && self.heavy_held;
+            self.heavy_held = false;
+            bp.give(slot, heavy, rel_extra);
+            if rel_extra {
+                bp.release_heavy_permit();
+            }
             return r;
         }
         return self.implies_bits_inner(tm, hyps, goal, splits);
@@ -1664,8 +1684,11 @@ extend Solver {
         if self.steps > self.limit {
             return 3;
         }
-        if self.kn.bits().has_unrefined() && !self.kn.bits_mut().refine_all_abst(tm) {
-            return 3;
+        if self.kn.bits().has_unrefined() {
+            self.ensure_heavy_permit();
+            if !self.kn.bits_mut().refine_all_abst(tm) {
+                return 3;
+            }
         }
         // Resolve preferred split hints and fixed-width leaf variables only after the fast path aborts.
         let mut svars = replace(&mut self.s_imp_svars, Vector::<u32>::new());
@@ -2593,6 +2616,13 @@ extend Solver {
         return u as i64;
     }
 
+    fn ensure_heavy_permit(self: &mut Self) {
+        if self.bits_pool != null && !self.heavy_held {
+            unsafe (*self.bits_pool).acquire_heavy_permit();
+            self.heavy_held = true;
+        }
+    }
+
     // Solve `self.kn.bits()` with in-place CEGAR refinement for abstracted nonlinear ops (`mul`/`div`/`rem`).
     fn solve_bits_cegar(self: &mut Self, tm: &Terms, budget: u32, use_sim: bool) u8 {
         let mut rem_budget = budget;
@@ -2619,6 +2649,7 @@ extend Solver {
                 break;
             }
             if round >= 2 {
+                self.ensure_heavy_permit();
                 if !self.kn.bits_mut().refine_all_abst(tm) {
                     self.sim_active = false;
                     out_r = SAT_ABORT;
@@ -2698,6 +2729,7 @@ extend Solver {
                 out_r = SAT_MODEL;
                 break;
             }
+            self.ensure_heavy_permit();
             let mut failed_ref = false;
             for j in 0..refine_ids.len() {
                 if !self.kn.bits_mut().refine_one(tm, refine_ids[j] as usize) {
@@ -2740,13 +2772,19 @@ extend Solver {
             return false;
         }
         if self.bits_pool != null {
-            let heavy = Solver::has_heavy_lits(tm, sub);
+            let heavy = Solver::has_float_lits(tm, sub);
             let bp = unsafe &*self.bits_pool;
             let mut slot = bp.take(heavy);
+            self.heavy_held = heavy;
             self.swap_bits_slot(slot.deref_mut());
             let ok = self.bits_refute_inner(tm, lits, sub, in_sub, guess, strict);
             self.swap_bits_slot(slot.deref_mut());
-            bp.give(slot, heavy);
+            let rel_extra = !heavy && self.heavy_held;
+            self.heavy_held = false;
+            bp.give(slot, heavy, rel_extra);
+            if rel_extra {
+                bp.release_heavy_permit();
+            }
             return ok;
         }
         return self.bits_refute_inner(tm, lits, sub, in_sub, guess, strict);
@@ -3249,7 +3287,7 @@ extend Solver {
         return false;
     }
 
-    const fn has_heavy_lits(tm: &Terms, lits: &Vector<u64>) bool {
+    const fn has_float_lits(tm: &Terms, lits: &Vector<u64>) bool {
         for j in 0..lits.len() {
             if (tm.bitty[(lits[j] >> 3) as usize] & 2) != 0 {
                 return true;
@@ -3258,7 +3296,7 @@ extend Solver {
         return false;
     }
 
-    const fn has_heavy_terms(tm: &Terms, hyps: &Vector<u32>, goal: u32) bool {
+    const fn has_float_terms(tm: &Terms, hyps: &Vector<u32>, goal: u32) bool {
         if (tm.bitty[goal as usize] & 2) != 0 {
             return true;
         }

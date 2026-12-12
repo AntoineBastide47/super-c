@@ -35,8 +35,10 @@ pub(package) struct Run {
     pub(package) edges: Vector<u64>,
     /// The bodies by level: a serial order every edge runs forward in.
     pub(package) order: Vector<u32>,
-    /// Per body, whether its job finished (a held body's: from the start), and the waits for it.
-    fin: psync::Mutex<Vector<bool>>,
+    /// Per body, whether its job finished (`0` = pending, `1` = done; held bodies start at `1`).
+    fin: UnsafeCell<Vector<u8>>,
+    fin_waiters: UnsafeCell<u32>,
+    fin_mu: psync::Mutex<u32>,
     fin_cv: psync::Condvar,
     pk: *const Package,
     bodies: UnsafeCell<Vector<Body>>,
@@ -58,7 +60,7 @@ pub(package) struct Run {
     unit: Vector<u32>,
     bunit: Vector<u32>, // per body, its function's `Sym.unit` (NONE: none)
     bsym: Vector<u32>, // per body, its function's symbol (the last that names it; NONE: none)
-    level: Vector<u32>,
+    pub(package) level: Vector<u32>,
     // Per body, the body of its class it copies (`duplicates`), NONE for the one that runs the passes.
     dup: Vector<u32>,
     // Per body, whether a caller may inline it: written by the body's job, read by its callers' jobs.
@@ -84,6 +86,8 @@ pub(package) struct Run {
     shape_why: Vector<str<'static>>,
     // The scratch the jobs share (`opt::Pools`), the only part of the run a pass reaches.
     pools: Pools,
+    // One pinned scratch per fixed worker (`0..nworkers`), indexed by `worker_id` with zero locks.
+    worker_sc: UnsafeCell<Vector<Option<Box<Scratch>>>>,
     // The results of the earlier build's jobs, and this build's for the next (`use_cache`); the jobs that
     // took one.
     oc: oc::Cache,
@@ -313,7 +317,7 @@ extend Run {
         let _ = waits(n, &call_at, &calls, &level, &mut seen, &mut edges, true);
         // Each copy waits for its class's first body: an edge forward in `order`, which keeps the bodies
         // of a level by index.
-        let dup = duplicates(p, &bodies, held, &owner, &shape, &always, &sole, &bunit, &unit, &level);
+        let dup = duplicates(p, &bodies, held, &owner, &shape, &always, &sole, &bunit, &unit, &level, cf.jobs);
         let mut bsym = owner;
         for k in held as usize..n {
             bsym.push(hd.syms[k - held as usize]);
@@ -323,9 +327,14 @@ extend Run {
                 edges.push(dup[k] as u64 << 32 | k as u64);
             }
         }
-        let mut fin = Vector::<bool>::with_capacity(n);
+        let mut fin = Vector::<u8>::with_capacity(n);
         for k in 0..n {
-            fin.push(k as u32 >= held);
+            fin.push((k as u32 >= held) as u8);
+        }
+        let nworkers = cf.jobs.max(1) as usize;
+        let mut worker_sc = Vector::<Option<Box<Scratch>>>::with_capacity(nworkers);
+        for _ in 0..nworkers {
+            worker_sc.push(Option::<Box<Scratch>>::None);
         }
         let mut finals = Vector::<Option<Box<Body>>>::with_capacity(n);
         for _ in 0..n {
@@ -390,7 +399,9 @@ extend Run {
             ok: UnsafeCell::<Vector<u8>>::new(ok),
             sums: UnsafeCell::<Vector<BodySum>>::new(sums),
             seed_sums: seed_sums,
-            fin: psync::Mutex::<Vector<bool>>::new(fin),
+            fin: UnsafeCell::<Vector<u8>>::new(fin),
+            fin_waiters: UnsafeCell::<u32>::new(0u32),
+            fin_mu: psync::Mutex::<u32>::new(0),
             fin_cv: psync::Condvar::new(),
             // SC_LIR_INLINE=0 inlines nothing (a debugging aid).
             inline: !stdlib::env_is("SC_LIR_INLINE", "0"),
@@ -398,7 +409,8 @@ extend Run {
             print: print,
             report: report,
             opt_rep: null,
-            pools: Pools::new(),
+            pools: Pools::new(nworkers),
+            worker_sc: UnsafeCell::<Vector<Option<Box<Scratch>>>>::new(worker_sc),
             oc: oc::Cache::off(),
             reused: UnsafeCell::<u32>::new(0),
             verify: stdlib::env_is("SC_OPT_CACHE_VERIFY", "1"),
@@ -509,6 +521,11 @@ extend Run {
     /// Optimize body `j`, once every body `edges` makes it wait for is done. Jobs of one `Run` run in
     /// parallel: each writes its own body and `ok` entry, and reads its callees' ones.
     pub(package) fn job(self: &Self, j: u32) {
+        self.job_worker(j, 0xFFFFFFFFusize);
+    }
+
+    /// Worker-pinned variant of `job`: uses worker `wid`'s dedicated scratch slot with zero locks.
+    pub(package) fn job_worker(self: &Self, j: u32, wid: usize) {
         let r = self;
         if j >= r.held {
             return;
@@ -520,9 +537,6 @@ extend Run {
         let p = unsafe &*r.pk;
         // The jobs at one level write their own bodies, results and flags at once: through the cells.
         let base = unsafe (*r.bodies.get()).as_mut_ptr();
-        // A job preempted while it holds a scratch would make its worker's next job take another: one
-        // scratch per job in flight, not per worker. Its hashes too, which a preempted job would leave
-        // half done while its worker starts another (`lir::ocache`).
         prt::preempt_mask_enter();
         let pb = unsafe &mut *(base + j as usize);
         // The body's key and symbols before the passes; an earlier build's result for them when one serves.
@@ -547,7 +561,16 @@ extend Run {
         }
         // The other jobs' results, read only through `rd`, which notes each one (`lir::ocache`).
         let rd = oc::Reads::new(base, unsafe (*r.ok.get()).as_ptr(), unsafe (*r.sums.get()).as_ptr(), r.oc.on);
-        let mut sc = r.take();
+        let pinned = wid < unsafe (*r.worker_sc.get()).len();
+        let mut sc = if pinned {
+            let slot = unsafe &mut *((*r.worker_sc.get()).as_mut_ptr() + wid);
+            switch replace(slot, Option::<Box<Scratch>>::None) {
+                Some(s) => s,
+                None => Box::new(Scratch { il: il::Inliner::new(), o: Opt::new(), rec: RecScratch::new() }),
+            }
+        } else {
+            r.take()
+        };
         // The passes work on the body out of the package, which gets it back at the end at about its size
         // (`take_compact`): the rebuilds swap it with the scratch's spares, whose buffers it then keeps
         // (`recycle`).
@@ -562,10 +585,7 @@ extend Run {
         };
         r.ready(p, j, &mut sc, true, false);
         if !r.lower_syms_done(p, j, b) {
-            r.give(sc);
             r.await_lower_syms(p, j, b);
-            sc = r.take();
-            r.ready(p, j, &mut sc, true, false);
         }
         r.load_sums(p, j, b, &rd, &mut sc.o);
         // The inliner reads the rare blocks, the loop transforms and the code generators too: marked before
@@ -585,11 +605,7 @@ extend Run {
         }
         if inlined {
             if !r.lower_syms_done(p, j, b) {
-                let (pslots, deferred) = (sc.o.pslots, sc.o.deferred);
-                r.give(sc);
                 r.await_lower_syms(p, j, b);
-                sc = r.take();
-                r.ready(p, j, &mut sc, pslots, deferred);
             }
             r.load_sums(p, j, b, &rd, &mut sc.o);
         }
@@ -609,17 +625,8 @@ extend Run {
         // own did. Two runs: the first folds the copies' branches and merges their blocks, the second forwards
         // the memory across the merged blocks (an allocation's pointer stored in a slot, read back).
         let warm = r.inline && warm_copies(b, &mut sc.il.only);
-        let mut reloaded = false;
         if warm && !r.marked_done(p, j, b, &sc.il.only) {
-            // While the job waits, its scratch serves another job, and the job takes one back after.
-            let only = replace(&mut sc.il.only, Vector::<bool>::new());
-            let (pslots, deferred) = (sc.o.pslots, sc.o.deferred);
-            r.give(sc);
-            r.await_marked(p, j, b, &only);
-            sc = r.take();
-            r.ready(p, j, &mut sc, pslots, deferred);
-            sc.il.only = only;
-            reloaded = true;
+            r.await_marked(p, j, b, &sc.il.only);
         }
         if warm {
             sc.il.trace = rep_on;
@@ -637,18 +644,12 @@ extend Run {
             sc.il.only.truncate(0);
             if more {
                 if !r.lower_syms_done(p, j, b) {
-                    let (pslots, deferred) = (sc.o.pslots, sc.o.deferred);
-                    r.give(sc);
                     r.await_lower_syms(p, j, b);
-                    sc = r.take();
-                    r.ready(p, j, &mut sc, pslots, deferred);
                 }
                 r.load_sums(p, j, b, &rd, &mut sc.o);
                 sc.o.forget();
                 let _ = sc.o.run(p, b, true);
                 let _ = sc.o.run(p, b, false);
-            } else if reloaded {
-                r.load_sums(p, j, b, &rd, &mut sc.o);
             }
         }
         // The calls through a method of a constant table the walk read (`fold_ptr`, a known `&dyn`), or through
@@ -670,11 +671,7 @@ extend Run {
             }
             sc.il.only.truncate(0);
             if !r.lower_syms_done(p, j, b) {
-                let (pslots, deferred) = (sc.o.pslots, sc.o.deferred);
-                r.give(sc);
                 r.await_lower_syms(p, j, b);
-                sc = r.take();
-                r.ready(p, j, &mut sc, pslots, deferred);
             }
             r.load_sums(p, j, b, &rd, &mut sc.o);
             if more {
@@ -757,7 +754,7 @@ extend Run {
             Option::<Body>::None
         };
         let own_loops = if sc.o.shares(b) {
-            let x = pool_take(&r.pools.free_lock, &r.pools.loops).unwrap_or(
+            let x = r.pools.loops.take().unwrap_or(
                 LoopParts {
                     unr: lu::LoopOpt::new(),
                     saved: Vector::<Vector<u32>>::new(),
@@ -825,7 +822,7 @@ extend Run {
             drain_loops(p, fn_name, &sc.o.unr, &mut rep_batch);
         }
         if let Some(x) = own_loops {
-            pool_give(&r.pools.free_lock, &r.pools.loops, sc.o.swap_loops(x));
+            r.pools.loops.give(sc.o.swap_loops(x));
         }
         // Then the packing of straight-line values into vectors, on the loops' final shape.
         if bu.vector != 0 {
@@ -899,11 +896,7 @@ extend Run {
         }
         if sc.o.has_csum.len() != b.syms.len() {
             if !r.lower_syms_done(p, j, b) {
-                let (pslots, deferred) = (sc.o.pslots, sc.o.deferred);
-                r.give(sc);
                 r.await_lower_syms(p, j, b);
-                sc = r.take();
-                r.ready(p, j, &mut sc, pslots, deferred);
             }
             r.load_sums(p, j, b, &rd, &mut sc.o);
         }
@@ -920,7 +913,7 @@ extend Run {
         // Its callers copy its pool when they inline it, and the code generators read it: the passes'
         // dead records go.
         let own_cps = if sc.o.shares(b) {
-            Some(replace(&mut sc.o.cps, pool_take(&r.pools.free_lock, &r.pools.pools).unwrap_or(PoolScratch::new())))
+            Some(replace(&mut sc.o.cps, r.pools.pools.take().unwrap_or(PoolScratch::new())))
         } else {
             Option::<PoolScratch>::None
         };
@@ -988,7 +981,7 @@ extend Run {
             }
         }
         if let Some(x) = own_cps {
-            pool_give(&r.pools.free_lock, &r.pools.pools, replace(&mut sc.o.cps, x));
+            r.pools.pools.give(replace(&mut sc.o.cps, x));
         }
         *pb = b.take_compact();
         recycle(&mut sc, wb);
@@ -997,7 +990,11 @@ extend Run {
         if r.oc.on {
             r.record(p, j, key, &ins, &rd, facts, sum, &mut sc.rec);
         }
-        r.give(sc);
+        if pinned {
+            unsafe *((*r.worker_sc.get()).as_mut_ptr() + wid) = Some(sc);
+        } else {
+            r.give(sc);
+        }
         if let Some(c) = expect {
             r.check(p, j, &c, facts, sum);
         }
@@ -1005,20 +1002,33 @@ extend Run {
         r.done(j);
     }
 
+    // Lockless acquire load of whether body `c`'s job has finished.
+    @always_inline
+    fn is_done(self: &Self, c: u32) bool {
+        return unsafe atomic::load_u8(unsafe ((*self.fin.get()).as_ptr() + c as usize), 1) != 0;
+    }
+
     // Body `j`'s body, facts and final form are written: the bodies waiting to inline it go on.
     fn done(self: &Self, j: u32) {
-        let mut g = self.fin.lock();
-        g.get_mut()[j as usize] = true;
-        self.fin_cv.notify_all();
+        unsafe atomic::store_u8(unsafe ((*self.fin.get()).as_mut_ptr() + j as usize), 1u8, 4);
+        if unsafe atomic::load_u32(self.fin_waiters.get(), 4) != 0 {
+            let _g = self.fin_mu.lock();
+            self.fin_cv.notify_all();
+        }
     }
 
     // Wait until body `c`'s job has finished.
     fn await_done(self: &Self, c: u32) {
-        let g = self.fin.lock();
-        // Each wakeup follows a job's end; the job of `c` ends once.
-        while !g.get()[c as usize] {
+        if self.is_done(c) {
+            return;
+        }
+        let fp = unsafe ((*self.fin.get()).as_ptr() + c as usize);
+        let _ = unsafe atomic::add_u32(self.fin_waiters.get(), 1, 4);
+        let g = self.fin_mu.lock();
+        while unsafe atomic::load_u8(fp, 4) == 0 {
             self.fin_cv.wait_masked(&g);
         }
+        let _ = unsafe atomic::sub_u32(self.fin_waiters.get(), 1, 4);
     }
 
     // Body `j`'s key (`lir::ocache`): the settings, the facts the run holds of it and its body `b` before the
@@ -1312,15 +1322,10 @@ extend Run {
 
     // Whether every defined function symbol in `b.syms` of strictly lower level than `j` has finished.
     fn lower_syms_done(self: &Self, p: &Package, j: u32, b: &Body) bool {
-        let held = self.fin.try_lock();
-        if held.is_none() {
-            return false;
-        }
-        let g = held.unwrap();
         let lj = self.level[j as usize];
         for ls in 0..b.syms.len() {
             let sy = p.syms[b.syms[ls] as usize];
-            if sy.kind == SK_FUNC && sy.def != NONE && self.level[sy.def as usize] < lj && !g.get()[sy.def as usize] {
+            if sy.kind == SK_FUNC && sy.def != NONE && self.level[sy.def as usize] < lj && !self.is_done(sy.def) {
                 return false;
             }
         }
@@ -1329,14 +1334,11 @@ extend Run {
 
     // Wait until every defined function symbol in `b.syms` of strictly lower level than `j` has finished.
     fn await_lower_syms(self: &Self, p: &Package, j: u32, b: &Body) {
-        let g = self.fin.lock();
         let lj = self.level[j as usize];
         for ls in 0..b.syms.len() {
             let sy = p.syms[b.syms[ls] as usize];
             if sy.kind == SK_FUNC && sy.def != NONE && self.level[sy.def as usize] < lj {
-                while !g.get()[sy.def as usize] {
-                    self.fin_cv.wait_masked(&g);
-                }
+                self.await_done(sy.def);
             }
         }
     }
@@ -1385,17 +1387,11 @@ extend Run {
         return ast::pick(c == NONE || self.level[c as usize] >= self.level[j as usize], NONE, c);
     }
 
-    // Whether the job of each body `marked_callee` names has finished; false while another job holds the
-    // lock: the caller holds a scratch, and waits without it (`await_marked`).
+    // Whether the job of each body `marked_callee` names has finished.
     fn marked_done(self: &Self, p: &Package, j: u32, b: &Body, only: &Vector<bool>) bool {
-        let held = self.fin.try_lock();
-        if held.is_none() {
-            return false;
-        }
-        let g = held.unwrap();
         for i in 0..only.len() {
             let c = self.marked_callee(p, j, b, only, i);
-            if c != NONE && !g.get()[c as usize] {
+            if c != NONE && !self.is_done(c) {
                 return false;
             }
         }
@@ -1405,12 +1401,10 @@ extend Run {
     // Wait until the job of each body `marked_callee` names has finished. Such a body waits for bodies of
     // lower levels alone, so the wait ends.
     fn await_marked(self: &Self, p: &Package, j: u32, b: &Body, only: &Vector<bool>) {
-        let g = self.fin.lock();
         for i in 0..only.len() {
             let c = self.marked_callee(p, j, b, only, i);
-            // Each wakeup follows a job's end; the job of `c` ends once.
-            while c != NONE && !g.get()[c as usize] {
-                self.fin_cv.wait_masked(&g);
+            if c != NONE {
+                self.await_done(c);
             }
         }
     }
@@ -1441,10 +1435,9 @@ extend Run {
         }
     }
 
-    // A scratch from the free list, or a new one. The lock is held for this call only, never while a
-    // body is optimized.
+    // A scratch from the lockless free pool, or a new one.
     fn take(self: &Self) Box<Scratch> {
-        switch pool_take(&self.pools.free_lock, &self.pools.free) {
+        switch self.pools.free.take() {
             Some(sc) => {
                 return sc;
             },
@@ -1454,7 +1447,7 @@ extend Run {
     }
 
     fn give(self: &Self, sc: Box<Scratch>) {
-        pool_give(&self.pools.free_lock, &self.pools.free, sc);
+        self.pools.free.give(sc);
     }
 
     // Body `j` as its class's first body `d` left it (`duplicates`; `d`'s job is done: an edge makes `j`
@@ -1477,15 +1470,20 @@ extend Run {
             let fj = unsafe &mut *(fp + j as usize);
             *fj = Some(Box::new(f.compact()));
         }
-        let mut g = self.fin.lock();
-        g.get_mut()[j as usize] = true;
-        self.fin_cv.notify_all();
+        self.done(j);
     }
 
     /// Give the bodies back to `pk`, the package `new` took them from, in their final forms, their constant
     /// slots in read-only data (`const_slots`), their runs of stores of 0 as fills (`zero_fill_bodies`).
     pub(package) fn finish(self: &mut Self, pk: &mut Package) {
-        let mut sc = self.take();
+        let mut sc = {
+            let ws = self.worker_sc.get_mut();
+            if ws.len() > 0 && ws[0].is_some() {
+                replace(ws.index_mut(0), Option::<Box<Scratch>>::None).unwrap()
+            } else {
+                self.take()
+            }
+        };
         let finals = self.finals.get_mut();
         let bodies = self.bodies.get_mut();
         for j in 0..finals.len() {
@@ -1520,7 +1518,7 @@ extend Run {
         }
         const_slots(pk, finals, self.cf.jobs);
         symbol_tables(pk, finals);
-        zero_fill_bodies(pk, finals, &mut sc.o);
+        zero_fill_bodies(pk, finals, &mut sc.o, self.cf.jobs);
         // The calls through a method a constant table holds (`fold_ptr`): the jobs, which ran at once, did
         // not read another body's signature.
         direct_calls(pk);
@@ -1768,9 +1766,9 @@ fn warm_copies(b: &Body, only: &mut Vector<bool>) bool {
     return any;
 }
 
-/// `Run::job` for `driver::sched::run_jobs`: `ctx` is the `Run`.
-pub(package) fn job(ctx: *mut void, j: u32) {
-    (unsafe &*(ctx as *const Run)).job(j);
+/// Worker-pinned `Run::job_worker` for `driver::sched::run_jobs_workers`.
+pub(package) fn job_w(ctx: *mut void, j: u32, wid: usize) {
+    (unsafe &*(ctx as *const Run)).job_worker(j, wid);
 }
 
 /// The training runs' counts `prof` (`profile_parse`) guide `pk` (`SC_PROFILE_USE`): a function of a

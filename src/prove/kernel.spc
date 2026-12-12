@@ -413,14 +413,19 @@ extend Lrat {
         return self.cl_lits.len() > 131072 || self.spans.len() > 65536 || self.val.len() > 131072;
     }
 
+    // Tighter threshold for light-tier pool slots so wide light pools stay low-RSS between blasts.
+    pub(package) const fn needs_shrink_light(self: &Self) bool {
+        return self.cl_lits.len() > 65536 || self.spans.len() > 32768 || self.val.len() > 65536;
+    }
+
     pub(package) fn shrink(self: &mut Self, tight: bool) {
-        const KEEP: usize = 65536;
+        let keep: usize = pick(tight, 32768, 65536);
         let va_cap: usize = pick(tight, 32 * 1024 * 1024, 32 * 1024 * 1024);
         let va_lits: usize = pick(tight, 64 * 1024 * 1024, 64 * 1024 * 1024);
-        vec_decommit_keep(&mut self.spans, KEEP, va_cap);
-        vec_decommit_keep(&mut self.cl_lits, KEEP, va_lits);
-        vec_decommit_keep(&mut self.val, KEEP, va_cap);
-        vec_decommit_keep(&mut self.touched, KEEP, 8 * 1024 * 1024);
+        vec_decommit_keep(&mut self.spans, keep, va_cap);
+        vec_decommit_keep(&mut self.cl_lits, keep, va_lits);
+        vec_decommit_keep(&mut self.val, keep, va_cap);
+        vec_decommit_keep(&mut self.touched, keep, 8 * 1024 * 1024);
         self.touched_len = 0;
         self.cnf = null;
         self.orig_n = 0;

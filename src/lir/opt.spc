@@ -27,7 +27,7 @@ import lir::ir as ir;
 import ir::core as core;
 import lir::eval as le;
 import lir::verify as lv;
-import sc_runtime;
+import atomic;
 import lir::inline as il;
 import lir::ocache as oc;
 import lir::promote as pr;
@@ -2040,7 +2040,7 @@ extend Opt {
         self.tables(pk, b, K_DOM);
         let own = if self.shares(b) {
             let r = unsafe &*self.shared;
-            Some(replace(&mut self.prom, pool_take(&r.free_lock, &r.proms).unwrap_or(pr::Promoter::new())))
+            Some(replace(&mut self.prom, r.proms.take().unwrap_or(pr::Promoter::new())))
         } else {
             Option::<pr::Promoter>::None
         };
@@ -2068,7 +2068,7 @@ extend Opt {
         );
         if let Some(x) = own {
             let r = unsafe &*self.shared;
-            pool_give(&r.free_lock, &r.proms, replace(&mut self.prom, x));
+            r.proms.give(replace(&mut self.prom, x));
         }
         if !promoted {
             let r = changed && self.thread_rounds(pk, b) || changed;
@@ -2110,7 +2110,7 @@ extend Opt {
             self.tables(pk, b, K_DOM);
             let own = if self.shares(b) {
                 let r = unsafe &*self.shared;
-                Some(replace(&mut self.prom, pool_take(&r.free_lock, &r.proms).unwrap_or(pr::Promoter::new())))
+                Some(replace(&mut self.prom, r.proms.take().unwrap_or(pr::Promoter::new())))
             } else {
                 Option::<pr::Promoter>::None
             };
@@ -2138,7 +2138,7 @@ extend Opt {
             );
             if let Some(x) = own {
                 let r = unsafe &*self.shared;
-                pool_give(&r.free_lock, &r.proms, replace(&mut self.prom, x));
+                r.proms.give(replace(&mut self.prom, x));
             }
             if promoted {
                 let nb = replace(&mut self.pbody, Body::empty());
@@ -2298,7 +2298,7 @@ extend Opt {
         let before = self.weigh(pk, b);
         let own = if self.shares(b) {
             let r = unsafe &*self.shared;
-            Some(replace(&mut self.slp, pool_take(&r.free_lock, &r.slps).unwrap_or(sl::Slp::new())))
+            Some(replace(&mut self.slp, r.slps.take().unwrap_or(sl::Slp::new())))
         } else {
             Option::<sl::Slp>::None
         };
@@ -2377,7 +2377,7 @@ extend Opt {
     fn slp_done(self: &mut Self, own: Option<sl::Slp>) {
         if let Some(x) = own {
             let r = unsafe &*self.shared;
-            pool_give(&r.free_lock, &r.slps, replace(&mut self.slp, x));
+            r.slps.give(replace(&mut self.slp, x));
         }
     }
 
@@ -9463,11 +9463,6 @@ extend Opt {
         }
         let o = self.off_of(a) + at;
         return o < off + size && off < o + n;
-    }
-
-    /// Whether body `b` has a run of stores of 0 `zero_fills` makes one fill.
-    pub(package) fn zero_fill_any(self: &mut Self, pk: &Package, b: &Body) bool {
-        return has_zero_fill(pk, b, &mut self.zrun, &mut self.zsort, &mut self.zfill);
     }
 
     /// Each run of stores of 0 of body `b` (`fill_ranges`) as one fill in place of its first store, the others
@@ -27869,32 +27864,86 @@ extend Opt {
     }
 }
 
-/// The scratch parts the jobs of a run share (`lir::run::Run`): the scratches a job takes and gives back,
-/// which grow once per worker, not once per body, under a spin lock (`free_lock`: a job that parked on a
-/// lock while it holds a scratch would let its worker start a job that makes another); and the parts of a
-/// scratch a large body's job (`SHARE_MIN`) takes for one pass and gives back, under `free_lock`: a pass
-/// runs for a part of a job, so fewer of them than scratches grow to a large body's tables, and a small
-/// body's passes use the scratch's own. The promoters, the packings' scratch (`Opt::slp`), the loop
-/// transforms' (from the first round to the vectorizer's report, with the tables `save_tables` keeps) and
-/// the pool compactions' (`Body::compact_pool`). A pass reaches the run through these alone.
+/// Lockless bounded reuse pool backed by two 64-bit atomic occupancy masks (`ready`: idle values
+/// ready to take; `free`: empty slots ready to receive returned values). Zero spinlocks.
+pub(package) struct SlotPool<T> {
+    ready: UnsafeCell<u64>,
+    free: UnsafeCell<u64>,
+    slots: UnsafeCell<Vector<Option<T>>>,
+}
+
+extend<T> SlotPool<T> {
+    pub(package) fn new(cap: usize) SlotPool<T> {
+        let c = cap.min(64).max(1);
+        let mut slots = Vector::<Option<T>>::with_capacity(c);
+        for _ in 0..c {
+            slots.push(Option::<T>::None);
+        }
+        let mask = if c == 64 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            (1u64 << c as u64) - 1
+        };
+        return SlotPool {
+            ready: UnsafeCell::<u64>::new(0u64),
+            free: UnsafeCell::<u64>::new(mask),
+            slots: UnsafeCell::<Vector<Option<T>>>::new(slots),
+        };
+    }
+
+    pub(package) fn take(self: &Self) Option<T> {
+        let rp = self.ready.get();
+        let mut m = unsafe atomic::load_u64(rp, 1);
+        while m != 0 {
+            let bit = m & 0u64.wrapping_sub(m);
+            if unsafe atomic::cas_u64(rp, m, m ^ bit, true, 3, 1) {
+                let idx = bit.trailing_zeros();
+                let sp = unsafe (*self.slots.get()).as_mut_ptr();
+                let v = replace(unsafe &mut *(sp + idx), Option::<T>::None);
+                let _ = unsafe atomic::or_u64(self.free.get(), bit, 2);
+                return v;
+            }
+            m = unsafe atomic::load_u64(rp, 1);
+        }
+        return None;
+    }
+
+    pub(package) fn give(self: &Self, x: T) {
+        let fp = self.free.get();
+        let mut m = unsafe atomic::load_u64(fp, 1);
+        while m != 0 {
+            let bit = m & 0u64.wrapping_sub(m);
+            if unsafe atomic::cas_u64(fp, m, m ^ bit, true, 3, 1) {
+                let idx = bit.trailing_zeros();
+                let sp = unsafe (*self.slots.get()).as_mut_ptr();
+                unsafe *(sp + idx) = Some(x);
+                let _ = unsafe atomic::or_u64(self.ready.get(), bit, 2);
+                return;
+            }
+            m = unsafe atomic::load_u64(fp, 1);
+        }
+        // Pool full (only possible with >64 concurrent large bodies): drop `x`.
+    }
+}
+
+/// The scratch parts the jobs of a run share (`lir::run::Run`): the parts of a scratch a large
+/// body's job (`SHARE_MIN`) takes for one pass and gives back via lockless `SlotPool`s.
 pub(package) struct Pools {
-    pub(package) free: UnsafeCell<Vector<Box<Scratch>>>,
-    pub(package) free_lock: UnsafeCell<i32>,
-    pub(package) proms: UnsafeCell<Vector<pr::Promoter>>,
-    pub(package) slps: UnsafeCell<Vector<sl::Slp>>,
-    pub(package) loops: UnsafeCell<Vector<LoopParts>>,
-    pub(package) pools: UnsafeCell<Vector<PoolScratch>>,
+    pub(package) free: SlotPool<Box<Scratch>>,
+    pub(package) proms: SlotPool<pr::Promoter>,
+    pub(package) slps: SlotPool<sl::Slp>,
+    pub(package) loops: SlotPool<LoopParts>,
+    pub(package) pools: SlotPool<PoolScratch>,
 }
 
 extend Pools {
-    pub(package) fn new() Pools {
+    pub(package) fn new(cap: usize) Pools {
         return Pools {
-            free: UnsafeCell::<Vector<Box<Scratch>>>::new(Vector::<Box<Scratch>>::new()),
-            free_lock: UnsafeCell::<i32>::new(0),
-            proms: UnsafeCell::<Vector<pr::Promoter>>::new(Vector::<pr::Promoter>::new()),
-            slps: UnsafeCell::<Vector<sl::Slp>>::new(Vector::<sl::Slp>::new()),
-            loops: UnsafeCell::<Vector<LoopParts>>::new(Vector::<LoopParts>::new()),
-            pools: UnsafeCell::<Vector<PoolScratch>>::new(Vector::<PoolScratch>::new()),
+            free: SlotPool::<Box<Scratch>>::new(cap),
+            proms: SlotPool::<pr::Promoter>::new(cap),
+            slps: SlotPool::<sl::Slp>::new(cap),
+            loops: SlotPool::<LoopParts>::new(cap),
+            pools: SlotPool::<PoolScratch>::new(cap),
         };
     }
 }
@@ -27909,21 +27958,6 @@ pub(package) struct LoopParts {
 // The instructions of a body past which its passes take the run's shared parts (`Pools::proms`): the
 // scratches' own parts grow to smaller bodies' tables only, and a smaller body's pass takes no lock.
 const SHARE_MIN: usize = 512;
-
-// The last of pool `v` under spin lock `lock`, None when it is empty.
-pub(package) fn pool_take<T>(lock: &UnsafeCell<i32>, v: &UnsafeCell<Vector<T>>) Option<T> {
-    unsafe sc_runtime::sc_rt_spin_lock(lock.get());
-    let x = unsafe (*v.get()).pop();
-    unsafe sc_runtime::sc_rt_spin_unlock(lock.get());
-    return x;
-}
-
-// `x` back into pool `v` under spin lock `lock`.
-pub(package) fn pool_give<T>(lock: &UnsafeCell<i32>, v: &UnsafeCell<Vector<T>>, x: T) {
-    unsafe sc_runtime::sc_rt_spin_lock(lock.get());
-    unsafe (*v.get()).push(x);
-    unsafe sc_runtime::sc_rt_spin_unlock(lock.get());
-}
 
 // Keep the buffers of `x`, a body a job is done with, as the spare of a rebuild of `sc` whose own are
 // smaller (by instructions; the spare it takes the place of goes on to the next): the spares grow to the
@@ -28055,14 +28089,45 @@ pub(package) fn symbol_tables(pk: &mut Package, pre: &mut Vector<Option<Box<Body
     }
 }
 
+struct ZfCtx {
+    pk: *const Package,
+    owner: *const u32,
+    cand: *mut bool,
+    held: usize,
+}
+
+fn zf_chunk(raw: *mut void, c: usize) {
+    let cx = unsafe &*(raw as *const ZfCtx);
+    let pk = unsafe &*cx.pk;
+    let lo = c * CS_CHUNK;
+    let hi = (lo + CS_CHUNK).min(cx.held);
+    let mut zrun = Vector::<(u32, i64, i64, bool)>::new();
+    let mut zsort = Vector::<u64>::new();
+    let mut zfill = Vector::<(i64, i64, u32)>::new();
+    for j in lo..hi {
+        if unsafe *(cx.owner + j) != NONE && has_zero_fill(pk, &pk.bodies[j], &mut zrun, &mut zsort, &mut zfill) {
+            unsafe *(cx.cand + j) = true;
+        }
+    }
+}
+
 // Each run of stores of 0 of the optimized bodies as one fill (`Opt::zero_fills`, by `o`), after
 // `const_slots`, whose slots of constant stores then hold no fill. Its form before, the one its callers
 // inlined, stays in `pre` (`Run::take_inlined`) unless an earlier one does.
-pub(package) fn zero_fill_bodies(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>>, o: &mut Opt) {
+pub(package) fn zero_fill_bodies(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>>, o: &mut Opt, jobs: u32) {
     let held = pk.held_bodies();
     let owner = pk.body_owners();
+    let mut cand = Vector::<bool>::new();
+    fill(&mut cand, held, false);
+    if held != 0 {
+        let nc = (held + CS_CHUNK - 1) / CS_CHUNK;
+        let mut cx = ZfCtx { pk: pk, owner: owner.as_ptr(), cand: cand.as_mut_ptr(), held: held };
+        par::chunks(nc, jobs, zf_chunk, &mut cx);
+    }
+    o.has_csum.truncate(0);
+    o.csums.truncate(0);
     for j in 0..held {
-        if owner[j] == NONE || !o.zero_fill_any(pk, &pk.bodies[j]) {
+        if !cand[j] {
             continue;
         }
         if pre.at(j).is_none() {
@@ -36123,7 +36188,36 @@ const OUTLINE_MAX: u32 = 16;
 /// no slot: the function returns that value, which the entry returns or passes on. The body's code then
 /// holds its warm blocks alone, and each function keeps one unwind record. Once, on the optimized bodies of
 /// the units the build emits (`Package::drop_held` removed the others).
+struct OcScanCtx {
+    pk: *const Package,
+    fn_of: *const u32,
+    cand: *mut bool,
+    nb: usize,
+}
+
+fn oc_scan_chunk(raw: *mut void, c: usize) {
+    let cx = unsafe &*(raw as *const OcScanCtx);
+    let pk = unsafe &*cx.pk;
+    let lo = c * CS_CHUNK;
+    let hi = (lo + CS_CHUNK).min(cx.nb);
+    let mut o = Opt::new();
+    let mut rg = ColdRegion::new();
+    for j in lo..hi {
+        let s = unsafe *(cx.fn_of + j);
+        if s == NONE || pk.syms[s as usize].cold || pk.bodies[j].naked || pk.bodies[j].ct {
+            continue;
+        }
+        if o.cold_region(&pk.bodies[j], &mut rg) {
+            unsafe *(cx.cand + j) = true;
+        }
+    }
+}
+
 pub(package) fn outline_cold(pk: &mut Package) {
+    outline_cold_jobs(pk, 1);
+}
+
+pub(package) fn outline_cold_jobs(pk: &mut Package, jobs: u32) {
     let nb = pk.bodies.len();
     let mut fn_of = Vector::<u32>::new();
     fill(&mut fn_of, nb, NONE);
@@ -36133,14 +36227,21 @@ pub(package) fn outline_cold(pk: &mut Package) {
             fn_of[y.def as usize] = s as u32;
         }
     }
+    let mut cand = Vector::<bool>::new();
+    fill(&mut cand, nb, false);
+    if nb != 0 {
+        let nc = (nb + CS_CHUNK - 1) / CS_CHUNK;
+        let mut cx = OcScanCtx { pk: pk, fn_of: fn_of.as_ptr(), cand: cand.as_mut_ptr(), nb: nb };
+        par::chunks(nc, jobs, oc_scan_chunk, &mut cx);
+    }
     let mut o = Opt::new();
     let mut rg = ColdRegion::new();
     let mut added = Vector::<Body>::new();
     for j in 0..nb {
-        let s = fn_of[j];
-        if s == NONE || pk.syms[s as usize].cold || pk.bodies[j].naked || pk.bodies[j].ct {
+        if !cand[j] {
             continue;
         }
+        let s = fn_of[j];
         // Each step moves one region or ends: at most OUTLINE_MAX.
         for k in 0..OUTLINE_MAX {
             let mut b = replace(pk.bodies.index_mut(j), Body::empty());
@@ -37937,26 +38038,26 @@ const fn args_among(b: &Body, e: u32, o: u32) bool {
 // cached unit never reads the classes) at one level, with the same inliner shape, unit, function attributes
 // and whether a call is the only reference (`Run.sole`): the passes read nothing else of a body
 // (`Run::job`), so each gives them the same result and inliner facts.
-pub(package) fn duplicates(
-    p: &Package,
-    bodies: &Vector<Body>,
-    held: u32,
-    owner: &Vector<u32>,
-    shape: &Vector<bool>,
-    always: &Vector<bool>,
-    sole: &Vector<bool>,
-    bunit: &Vector<u32>,
-    unit: &Vector<u32>,
-    level: &Vector<u32>,
-) Vector<u32> {
-    let mut dup = Vector::<u32>::new();
-    fill(&mut dup, bodies.len(), NONE);
-    let mut keys = Vector::<u128>::new();
-    for k in 0..held as usize {
-        if owner[k] == NONE {
+struct DupHashCtx {
+    p: *const Package,
+    bodies: *const Vector<Body>,
+    owner: *const u32,
+    out: *mut u128,
+    held: usize,
+}
+
+const fn dup_hash_chunk(raw: *mut void, c: usize) {
+    let cx = unsafe &*(raw as *const DupHashCtx);
+    let p = unsafe &*cx.p;
+    let bodies = unsafe &*cx.bodies;
+    let lo = c * CS_CHUNK;
+    let hi = (lo + CS_CHUNK).min(cx.held);
+    for k in lo..hi {
+        let ow = unsafe *(cx.owner + k);
+        if ow == NONE {
             continue;
         }
-        let y = p.syms[owner[k] as usize];
+        let y = p.syms[ow as usize];
         let b = &bodies[k];
         if y.own || b.naked || b.insts.len() == 0 {
             continue;
@@ -37972,7 +38073,41 @@ pub(package) fn duplicates(
         for i in 0..b.syms.len() {
             h = mix(h, b.syms[i]);
         }
-        keys.push(h as u128 << 32 | k as u64);
+        // Store (k + 1) in low 32 bits so 0 unambiguously marks skipped bodies.
+        unsafe *(cx.out + k) = h as u128 << 32 | k as u64 + 1;
+    }
+}
+
+pub(package) fn duplicates(
+    p: &Package,
+    bodies: &Vector<Body>,
+    held: u32,
+    owner: &Vector<u32>,
+    shape: &Vector<bool>,
+    always: &Vector<bool>,
+    sole: &Vector<bool>,
+    bunit: &Vector<u32>,
+    unit: &Vector<u32>,
+    level: &Vector<u32>,
+    jobs: u32,
+) Vector<u32> {
+    let mut dup = Vector::<u32>::new();
+    fill(&mut dup, bodies.len(), NONE);
+    let mut keys = Vector::<u128>::new();
+    let nh = held as usize;
+    if nh != 0 {
+        let mut hashes = Vector::<u128>::new();
+        hashes.resize_default(nh);
+        let nc = (nh + CS_CHUNK - 1) / CS_CHUNK;
+        let mut cx = DupHashCtx { p: p, bodies: bodies, owner: owner.as_ptr(), out: hashes.as_mut_ptr(), held: nh };
+        par::chunks(nc, jobs, dup_hash_chunk, &mut cx);
+        keys.reserve(nh);
+        for k in 0..nh {
+            let v = hashes[k];
+            if v != 0 {
+                keys.push(v - 1);
+            }
+        }
     }
     keys.sort();
     // The first bodies of the classes of one hash, by index.

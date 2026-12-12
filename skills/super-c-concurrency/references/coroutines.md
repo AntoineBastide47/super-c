@@ -66,13 +66,12 @@ instance binding no user type), the chunk end is the loop's end. BCE reads `IN_C
 
 **Masked regions.** `runtime::preempt_mask_enter()` and `preempt_mask_exit()` bracket a region in
 which the safepoints never yield (a re-entrant per-coroutine depth, `Coroutine.pmask`); the task's
-own waits (a lock, a semaphore, a channel) still park it. A task that holds pooled memory for the
-whole region (the compiler's optimizer scratch, borrow slot or emission context) masks it, so a
-worker holds one such task's memory at a time, not one per task preempted mid-region. A task
-that parks while it holds the memory still lets its worker start another: the compiler's pools
-of that kind also cap their items at the worker count (`BcPool.cap`, `G_DSEM`) or take no parking
-lock while they hold one (the optimizer's scratch pool: a spin lock), and a capped pool's task that
-finds none waits before it takes anything.
+own waits (a lock, a semaphore, a channel) still park it. A task that holds per-worker scratch
+memory for the whole region (the compiler's optimizer scratch, borrow slot, lowering context, or
+native object scratch) masks it, so a worker holds one such task's memory at a time, not one per
+task preempted mid-region. Fixed-worker dispatch (`driver::sched::run_jobs_workers`) pins one
+scratch slot per worker with zero locks, and shared large-body pass parts use lockless
+`SlotPool<T>` (`src/lir/opt.spc`).
 
 Reachability (`Package::reach_solve`, over one scan per module, `Package::co_scan`) starts at
 the entry argument of every spawn API

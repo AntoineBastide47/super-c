@@ -14,6 +14,7 @@ import lexer::token_type as tt;
 import typechecker::typechecker as tc;
 import ir::inline as inl;
 import std::simd;
+import atomic;
 
 /// Record kinds.
 pub(package) const IG_AGG: u8 = 0; // generic struct/enum instantiation
@@ -203,6 +204,9 @@ pub(package) struct InstGraph {
     /// frame; only walking applies it). The emitter takes these bodies instead of re-lowering.
     /// `kept_ix` maps (module << 32 | node) to a slot (`kept_mut`); 0xFFFFFFFFFFFFFFFF = lowering failed.
     pub(package) kept_ix: Map<u64, u64>,
+    // Per-slot atomic claim flags (0 = unclaimed, 1 = taken), initialized after `collect()` so
+    // parallel lower workers claim disjoint `kept` slots locklessly while `kept_ix` stays read-only.
+    kept_taken: UnsafeCell<Vector<u32>>,
     // The bodies of the slots: `kept` holds the first ones and never grows past its reserve, then
     // `kept_box` the rest, so no body moves: a walk reads its body while the nested seeds it starts
     // add bodies.
@@ -301,6 +305,7 @@ extend InstGraph {
             cur_rec: IG_NONE,
             chk_decl: DefId { module: 0, node: NODE_NONE },
             cur_unit: UNIT_ROOT,
+            kept_taken: UnsafeCell::<Vector<u32>>::new(Vector::<u32>::new()),
         };
     }
 
@@ -3247,6 +3252,16 @@ extend InstGraph {
         };
     }
 
+    /// Atomically claim slot `ki` for exclusive destructive take. Returns true at most once per slot.
+    pub(package) fn try_claim_kept(self: &Self, ki: usize) bool {
+        let v = unsafe &mut *self.kept_taken.get();
+        if ki >= v.len() {
+            return false;
+        }
+        let ptr = unsafe (v.as_mut_ptr() + ki);
+        return unsafe atomic::cas_u32(ptr, 0, 1, false, 1, 0);
+    }
+
     /// The body of slot `ki` (a `kept_ix` value).
     pub(package) const fn kept_mut(self: &mut Self, ki: usize) &mut irl::KeptBody {
         if ki < self.kept.len() {
@@ -4079,6 +4094,13 @@ extend InstGraph {
             }
         }
         self.run();
+        let nk_tot = self.wcache.len();
+        let kt = unsafe &mut *self.kept_taken.get();
+        kt.clear();
+        kt.reserve(nk_tot);
+        for _ in 0..nk_tot {
+            kt.push(0);
+        }
     }
 
     // Whether the collection seeds function `node` of module `m`: every one but those of a lazy module

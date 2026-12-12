@@ -55,23 +55,25 @@ Anything else is invisible: CTFE refuses its body/types and defers to the post-t
 Each declaration's type slot has one writer (its owning item, `decl_is_own`); foreign readers
 lower privately and memoize without emitting duplicate diagnostics.
 
-Parallel memory safety uses per-module write locks (`Ast::wl_sem` when `Package.wl_on`): a
-checker releases its module lock before acquiring the engine lock (`Interp::eng_enter`/
-`eng_leave`) and yields on `Ast::wl_want` to prevent deadlock. Foreign checker reads use only
-frozen `SplitVec` arrays or copy out under the intern lock.
+Parallel memory safety uses per-module write locks (`Ast::wl_state` CAS fast path backed by
+`Ast::wl_sem` when `Package.wl_on`): a checker releases its module lock before acquiring the
+engine lock (`Interp::eng_enter`/`eng_leave`, `elock_state` CAS fast path) and yields on
+`Ast::wl_want` to prevent deadlock. Foreign checker reads use only frozen `SplitVec` arrays or
+copy out under the intern lock (`Ast::ilock_state` CAS fast path).
 
 ## Scheduler (`driver::sched::Jobs`)
 
-`run_jobs` runs jobs serially in stable order at `--jobs=1`, or on the coroutine runtime when
-parallel (bounded by `SC_BUILD_MEM_BUDGET`, staggered by `SC_TASK_DELAY`):
+`run_jobs` and `run_jobs_workers` run jobs serially in stable order at `--jobs=1`, or across a
+fixed worker pool on the coroutine runtime (lockless queues in independent, level-aware DAG, and
+grouped DAG modes; bounded by `SC_BUILD_MEM_BUDGET`, staggered by `SC_TASK_DELAY`):
 
-- **Type check (`typecheck_stage`)**: one job per SCC with a virtual gate after prelude
-  components; each item checks under its module's exclusive lease (`one checker per module`).
-  Diagnostics and method marks publish in declaration order after the stage.
-- **Borrow check (`borrowck_all`)**: one job per module (per-body splitting contended on the
-  module type-pool lock). Uses pooled `BorrowCtx` slots and merges private keeps under lock.
-- **Always-panics (`check_always_panics`)**: one job per linted module with a private engine
-  leased per worker; diagnostics publish in declaration order.
+- **Type check (`typecheck_stage`)**: one job per SCC in grouped DAG mode (module-grouped to
+  avoid per-module lease contention) with a virtual gate after prelude components. Diagnostics
+  and method marks publish in declaration order after the stage.
+- **Borrow check (`borrowck_all`)**: splits large modules into 64-item chunks using worker-pinned
+  `BcSlot`s (`run_jobs_workers`) with zero pool locks; merges private keeps after the stage.
+- **Always-panics (`check_always_panics`)**: one job per linted module using worker-pinned
+  `Interp` slots (`run_jobs_workers`); diagnostics publish in declaration order.
 
 ## Validation
 

@@ -2,13 +2,16 @@
 // credits are the requested --jobs worker count, bounded further by the process-tree jobserver.
 // Compute tasks and C-compiler processes never overlap, so no second in-process credit pool exists.
 import stdlib;
+import atomic;
 import std::parallel::sync as psy;
 
 /// Weighted memory gate: `acquire` parks the SUBMITTER until the live estimate fits the budget, so
 /// a frontier never puts more estimated bytes in flight than the build allows. A task larger than
 /// the whole budget runs alone (the gate admits it when nothing else is live). Budget 0 = off.
 pub(package) struct Ctl {
-    mu: psy::Mutex<u64>,
+    live: UnsafeCell<u64>,
+    waiters: UnsafeCell<u32>,
+    mu: psy::Mutex<u32>,
     cv: psy::Condvar,
     budget: u64,
 }
@@ -16,7 +19,13 @@ pub(package) struct Ctl {
 extend Ctl {
     /// A gate with `budget` bytes; 0 disables it.
     pub(package) fn new(budget: u64) Ctl {
-        return Ctl { mu: psy::Mutex::<u64>::new(0), cv: psy::Condvar::new(), budget: budget };
+        return Ctl {
+            live: UnsafeCell::new(0u64),
+            waiters: UnsafeCell::new(0u32),
+            mu: psy::Mutex::<u32>::new(0),
+            cv: psy::Condvar::new(),
+            budget: budget,
+        };
     }
 
     /// `bytes` is the task's estimated memory.
@@ -24,11 +33,28 @@ extend Ctl {
         if self.budget == 0 || bytes == 0 {
             return;
         }
-        let mut g = self.mu.lock();
-        while *g.get() != 0 && *g.get() + bytes > self.budget {
+        let lp = self.live.get();
+        let mut cur = unsafe atomic::load_u64(lp, 0);
+        while cur == 0 || bytes <= self.budget && cur <= self.budget - bytes {
+            if unsafe atomic::cas_u64(lp, cur, cur + bytes, true, 3, 0) {
+                return;
+            }
+            cur = unsafe atomic::load_u64(lp, 0);
+        }
+        let wp = self.waiters.get();
+        let _ = unsafe atomic::add_u32(wp, 1, 4);
+        let g = self.mu.lock();
+        loop {
+            let c = unsafe atomic::load_u64(lp, 4);
+            if c == 0 || bytes <= self.budget && c <= self.budget - bytes {
+                if unsafe atomic::cas_u64(lp, c, c + bytes, false, 4, 0) {
+                    break;
+                }
+                continue;
+            }
             self.cv.wait_masked(&g);
         }
-        *g.get_mut() += bytes;
+        let _ = unsafe atomic::sub_u32(wp, 1, 4);
     }
 
     /// Return `bytes` taken by `acquire` and wake parked submitters.
@@ -36,11 +62,11 @@ extend Ctl {
         if self.budget == 0 || bytes == 0 {
             return;
         }
-        {
-            let mut g = self.mu.lock();
-            *g.get_mut() -= bytes;
+        let _ = unsafe atomic::sub_u64(self.live.get(), bytes, 4);
+        if unsafe atomic::load_u32(self.waiters.get(), 4) != 0 {
+            let _g = self.mu.lock();
+            self.cv.notify_all();
         }
-        self.cv.notify_all();
     }
 }
 

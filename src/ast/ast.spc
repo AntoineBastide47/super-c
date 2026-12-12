@@ -3927,6 +3927,7 @@ pub(package) struct Ast {
     // through a shared `&` takes it too (`closure_env`): the owner and depth are cells.
     pub(package) ilock_on: bool,
     pub(package) ilock_sem: psy::Semaphore,
+    pub(package) ilock_state: UnsafeCell<u64>,
     pub(package) ilock_owner: UnsafeCell<usize>,
     pub(package) ilock_depth: cell::Cell<u32>,
     // The module's write lock in the parallel type check (not reentrant): the module's checker
@@ -3934,6 +3935,7 @@ pub(package) struct Ast {
     // before it reads the module (`Package::module_ast_const`), so no read meets a table that grows.
     // `wl_want` counts the engine's waits: the checker hands the lock over at its next statement.
     pub(package) wl_sem: psy::Semaphore,
+    pub(package) wl_state: UnsafeCell<u64>,
     pub(package) wl_owner: usize,
     pub(package) wl_want: i32,
     // NOTE: a node/module parallel-array split (6 B/entry vs padded 8) was tried and reverted:
@@ -4263,10 +4265,12 @@ extend Ast {
             ext: SplitVec::<NodeExt>::new(),
             children: SplitVec::<u32>::new(),
             b: BodyArena::new(),
-            ilock_sem: psy::Semaphore::new(1),
+            ilock_sem: psy::Semaphore::new(0),
+            ilock_state: UnsafeCell::<u64>::new(0),
             ilock_owner: UnsafeCell::<usize>::new(0),
             ilock_depth: cell::Cell::<u32>::new(0),
-            wl_sem: psy::Semaphore::new(1),
+            wl_sem: psy::Semaphore::new(0),
+            wl_state: UnsafeCell::<u64>::new(0),
             resolutions: SplitVec::<DefId>::new(),
             types: SplitVec::<u32>::new(),
             pool: TypePool::new(),
@@ -4776,6 +4780,41 @@ extend Ast {
         return c;
     }
 
+    @noinline
+    fn lock_state_enter_slow(state: *mut u64, sem: &psy::Semaphore) {
+        // State = (waiters << 1) | locked. Every waiter increment requires locked == 1,
+        // so some unlock observes waiters >= 1, decrements waiters, and posts once.
+        loop {
+            let s = unsafe atomic::load_u64(state, 0);
+            if (s & 1) == 0 {
+                if unsafe atomic::cas_u64(state, s, s | 1, true, 1, 0) {
+                    return;
+                }
+                continue;
+            }
+            if unsafe atomic::cas_u64(state, s, s + 2, true, 0, 0) {
+                sem.acquire_masked();
+            }
+        }
+    }
+
+    @noinline
+    fn lock_state_leave_slow(state: *mut u64, sem: &psy::Semaphore) {
+        loop {
+            let s = unsafe atomic::load_u64(state, 0);
+            if s == 1 {
+                if unsafe atomic::cas_u64(state, 1, 0, true, 2, 0) {
+                    return;
+                }
+                continue;
+            }
+            if unsafe atomic::cas_u64(state, s, s - 3, true, 2, 0) {
+                sem.release();
+                return;
+            }
+        }
+    }
+
     fn ilock_enter(self: &Self) {
         if !self.ilock_on {
             return;
@@ -4786,7 +4825,9 @@ extend Ast {
             self.ilock_depth.set(self.ilock_depth.get() + 1);
             return;
         }
-        self.ilock_sem.acquire_masked();
+        if !unsafe atomic::cas_u64(self.ilock_state.get(), 0, 1, false, 1, 0) {
+            Ast::lock_state_enter_slow(self.ilock_state.get(), &self.ilock_sem);
+        }
         unsafe atomic::store_usize(self.ilock_owner.get(), tok, 0);
         self.ilock_depth.set(1);
     }
@@ -4798,19 +4839,25 @@ extend Ast {
         self.ilock_depth.set(self.ilock_depth.get() - 1);
         if self.ilock_depth.get() == 0 {
             unsafe atomic::store_usize(self.ilock_owner.get(), 0, 0);
-            self.ilock_sem.release();
+            if !unsafe atomic::cas_u64(self.ilock_state.get(), 1, 0, false, 2, 0) {
+                Ast::lock_state_leave_slow(self.ilock_state.get(), &self.ilock_sem);
+            }
         }
     }
 
     /// Take the module's write lock (`wl_sem`) for the running task.
     pub(package) fn wl_enter(self: &mut Self) {
-        self.wl_sem.acquire_masked();
+        if !unsafe atomic::cas_u64(self.wl_state.get(), 0, 1, false, 1, 0) {
+            Ast::lock_state_enter_slow(self.wl_state.get(), &self.wl_sem);
+        }
         unsafe atomic::store_usize(&mut self.wl_owner, Ast::itok(), 0);
     }
 
     pub(package) fn wl_leave(self: &mut Self) {
         unsafe atomic::store_usize(&mut self.wl_owner, 0, 0);
-        self.wl_sem.release();
+        if !unsafe atomic::cas_u64(self.wl_state.get(), 1, 0, false, 2, 0) {
+            Ast::lock_state_leave_slow(self.wl_state.get(), &self.wl_sem);
+        }
     }
 
     /// The engine's take of the write lock: the checker that holds it hands it over (`wl_yield`).

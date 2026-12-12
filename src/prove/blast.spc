@@ -119,13 +119,15 @@ extend GateTable {
                 self.shift = 64;
                 return;
             }
-            // Decommit physical tail pages past 256 KiB while keeping `self.cap` intact: `MADV_FREE_REUSABLE`
+            // Decommit physical tail pages while keeping `self.cap` intact: `MADV_FREE_REUSABLE`
             // either keeps stale `stamp < self.now` or zeroes `stamp == 0 != self.now`, so every slot stays empty.
             self.clear();
             let used_bytes = self.cap * sizeof(GateSlot);
-            if old_len > 4096 && used_bytes > 262144 {
+            let keep: usize = pick(max_cap <= 8192, 65536, 262144);
+            let min_dirty: usize = pick(max_cap <= 8192, 1024, 4096);
+            if old_len > min_dirty && used_bytes > keep {
                 let dirty_end = (used_bytes + 65535 & ~65535usize).min(cap_bytes);
-                Global::decommit_tail(self.buf.as_mut_ptr(), 262144, dirty_end);
+                Global::decommit_tail(self.buf.as_mut_ptr(), keep, dirty_end);
             }
             return;
         }
@@ -383,19 +385,19 @@ extend Cnf {
     }
 
     pub(package) fn shrink(self: &mut Self, tight: bool) {
-        const KEEP_BYTES: usize = 262144;
+        let keep_bytes: usize = pick(tight, 32768, 262144);
         let va_lits: usize = pick(tight, 64 * 1024 * 1024, 64 * 1024 * 1024);
         let va_ends: usize = pick(tight, 32 * 1024 * 1024, 32 * 1024 * 1024);
         let va_units: usize = 8 * 1024 * 1024;
-        vec_decommit_keep(&mut self.lits, KEEP_BYTES, va_lits);
+        vec_decommit_keep(&mut self.lits, keep_bytes, va_lits);
         self.lits_cap = 0;
         self.lits_len = 0;
         self.p_lits = null;
-        vec_decommit_keep(&mut self.ends, KEEP_BYTES, va_ends);
+        vec_decommit_keep(&mut self.ends, keep_bytes, va_ends);
         self.ends_cap = 0;
         self.ends_len = 0;
         self.p_ends = null;
-        vec_decommit_keep(&mut self.units, KEEP_BYTES, va_units);
+        vec_decommit_keep(&mut self.units, keep_bytes, va_units);
     }
 
     @always_inline
@@ -801,14 +803,19 @@ extend Blaster {
         return self.cnf.lits.len() > 524288 || self.cnf.ends.len() > 524288 || self.dag.len() > 131072 || self.gates.len > 16384;
     }
 
+    // Tighter threshold for light-tier pool slots so wide light pools stay low-RSS between blasts.
+    pub(package) const fn needs_shrink_light(self: &Self) bool {
+        return self.cnf.lits.len() > 262144 || self.cnf.ends.len() > 262144 || self.dag.len() > 65536 || self.gates.len > 8192;
+    }
+
     // Release oversized working buffers between bodies (decommit physical tails, retain VA for reuse).
     pub(package) fn shrink(self: &mut Self, tight: bool) {
-        const KEEP_BYTES: usize = 262144;
+        let keep_bytes: usize = pick(tight, 32768, 262144);
         const VA_CAP: usize = 32 * 1024 * 1024;
         const VA_SMALL: usize = 8 * 1024 * 1024;
-        let cap_g: usize = pick(tight, 32768, 262144);
-        let cap_m: usize = pick(tight, 32768, 131072);
-        let cap_d: usize = pick(tight, 65536, 131072);
+        let cap_g: usize = pick(tight, 4096, 262144);
+        let cap_m: usize = pick(tight, 4096, 131072);
+        let cap_d: usize = pick(tight, 4096, 131072);
         self.cnf.shrink(tight);
         self.gates.shrink(cap_g);
         self.muxes.shrink(cap_m);
@@ -817,25 +824,25 @@ extend Blaster {
         self.fm.clear_keeping(cap_d);
         self.nat.clear_keeping(cap_d);
         self.nan_of.clear_keeping(cap_d);
-        vec_decommit_keep(&mut self.dag, KEEP_BYTES, VA_CAP);
-        vec_decommit_keep(&mut self.var_and, KEEP_BYTES, VA_CAP);
-        vec_decommit_keep(&mut self.abst, KEEP_BYTES, VA_SMALL);
-        vec_decommit_keep(&mut self.vecs, KEEP_BYTES, VA_CAP);
-        vec_decommit_keep(&mut self.leaves, KEEP_BYTES, VA_SMALL);
-        vec_decommit_keep(&mut self.work, KEEP_BYTES, VA_SMALL);
-        vec_decommit_keep(&mut self.dep, KEEP_BYTES, VA_SMALL);
-        vec_decommit_keep(&mut self.nstack, KEEP_BYTES, VA_SMALL);
-        vec_decommit_keep(&mut self.fterms, KEEP_BYTES, VA_SMALL);
+        vec_decommit_keep(&mut self.dag, keep_bytes, VA_CAP);
+        vec_decommit_keep(&mut self.var_and, keep_bytes, VA_CAP);
+        vec_decommit_keep(&mut self.abst, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.vecs, keep_bytes, VA_CAP);
+        vec_decommit_keep(&mut self.leaves, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.work, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.dep, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.nstack, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.fterms, keep_bytes, VA_SMALL);
         self.cands.clear();
         self.cands_made = false;
         self.boxes.clear();
-        vec_decommit_keep(&mut self.s_r, KEEP_BYTES, VA_SMALL);
-        vec_decommit_keep(&mut self.s_p, KEEP_BYTES, VA_SMALL);
-        vec_decommit_keep(&mut self.s_q, KEEP_BYTES, VA_SMALL);
-        vec_decommit_keep(&mut self.s_c, KEEP_BYTES, VA_SMALL);
-        vec_decommit_keep(&mut self.s_pp, KEEP_BYTES, VA_SMALL);
-        vec_decommit_keep(&mut self.s_acc, KEEP_BYTES, VA_SMALL);
-        vec_decommit_keep(&mut self.s_sum, KEEP_BYTES, VA_SMALL);
+        vec_decommit_keep(&mut self.s_r, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.s_p, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.s_q, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.s_c, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.s_pp, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.s_acc, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.s_sum, keep_bytes, VA_SMALL);
         if self.vpool.len() > 16 {
             self.vpool.truncate(16);
         }

@@ -279,16 +279,24 @@ fn mono_live_arg(p: &loader::Package, m: usize, t: TypeId, row: *mut u64) {
     }
 }
 
-// `p` and `tm` are opaque so the release bootstrap's borrow checker accepts the payload as 'static.
-struct LiveTask {
+struct LivePoolCtx {
     pub(package) p: *const void,
     pub(package) tm: *const void,
-    pub(package) row: *mut u64,
-    pub(package) m: u64,
+    pub(package) rows: *mut u64,
+    pub(package) mods: *const usize,
+    pub(package) w: usize,
 }
 
-// Tasks only read the frozen package and the filled type rows, and write disjoint rows.
-unsafe extend LiveTask as Send {}
+fn live_job(raw: *mut void, j: u32) {
+    let c = unsafe &*(raw as *const LivePoolCtx);
+    let m = unsafe c.mods[j as usize];
+    emit_live_row(
+        unsafe &*(c.p as *const loader::Package),
+        unsafe &*(c.tm as *const TypeMarks),
+        m,
+        unsafe (c.rows + m * c.w),
+    );
+}
 
 /// Whether module `m` holds a module-level `asm` the platform filter kept.
 fn module_has_asm(p: &loader::Package, m: usize) bool {
@@ -363,27 +371,27 @@ fn compute_emit_live(p: &loader::Package) Vector<bool> {
     let mut rows = Vector::<u64>::new();
     rows.resize_default(sz * w);
     if p.jobs != 1 && n > 1 {
-        let wg = psync::WaitGroup::new();
-        let pv = (p as *const loader::Package) as *const void;
-        let tv = ((&tm) as *const TypeMarks) as *const void;
+        let mut mods = Vector::<usize>::with_capacity(n);
         for m in 0..n {
-            if !p.modules[m].has_ast {
-                continue;
+            if p.modules[m].has_ast {
+                mods.push(m);
             }
-            wg.add(1);
-            let t = LiveTask { p: pv, tm: tv, row: unsafe (rows.as_mut_ptr() + m * w), m: m as u64 };
-            let wgc = wg.clone();
-            launch || {
-                emit_live_row(
-                    unsafe &*(t.p as *const loader::Package),
-                    unsafe &*(t.tm as *const TypeMarks),
-                    t.m as usize,
-                    t.row,
-                );
-                wgc.done();
-            };
         }
-        wg.wait_masked();
+        if mods.len() != 0 {
+            let mut g = sch::Jobs::independent(mods.len());
+            g.sort_cost = true;
+            for j in 0..mods.len() {
+                g.cost.set(j, p.modules[mods[j]].source.len() as u64);
+            }
+            let mut ctx = LivePoolCtx {
+                p: p as *const loader::Package,
+                tm: &tm,
+                rows: rows.as_mut_ptr(),
+                mods: mods.as_ptr(),
+                w: w,
+            };
+            sch::run_jobs(&mut g, p.jobs, live_job, &mut ctx, null);
+        }
     } else {
         for m in 0..n {
             if p.modules[m].has_ast {
@@ -549,20 +557,19 @@ struct RsOut {
     pub(package) edges: Vector<u64>, // the module's item dependency edges (graph::items)
 }
 
-struct RsTask {
+struct RsCtx {
     pub(package) p: *mut loader::Package,
     pub(package) outs: *mut RsOut,
-    pub(package) m: u64,
+    pub(package) from: usize,
     pub(package) lint: bool,
     pub(package) spans: *const Vector<gitems::Spans>, // every module's declaration spans, read-only
 }
 
-unsafe extend RsTask as Send {}
-
-fn rs_run_one(t: RsTask) {
+fn rs_job(raw: *mut void, j: u32) {
+    let t = unsafe &*(raw as *const RsCtx);
     let pkg = t.p as *const loader::Package;
     let p = unsafe &mut *t.p;
-    let i = t.m as usize;
+    let i = t.from + j as usize;
     let out = unsafe &mut *(t.outs + i);
     let m = &mut p.modules[i];
     let src = m.source.as_str().ptr() as *const char;
@@ -581,8 +588,8 @@ fn rs_run_one(t: RsTask) {
 
 // Resolution has no cross-module ordering: a module reads only parse-level foreign state through
 // the package index. Build the index and every import closure up front (the shared lazy caches),
-// pin the syntax arrays (prelude scans read foreign nodes while their owners append), run one task
-// per module, then replay diagnostics and counters in module order.
+// pin the syntax arrays (prelude scans read foreign nodes while their owners append), run LPT-sorted
+// jobs on a fixed worker pool, then replay diagnostics and counters in module order.
 fn resolve_all_par(p: &mut loader::Package, lint: bool) {
     let n = p.modules.len();
     p.ensure_index();
@@ -601,20 +608,16 @@ fn resolve_all_par(p: &mut loader::Package, lint: bool) {
     prt::set_stack_size(8usize << 20); // the resolver's expression recursion outgrows the default task stack
     gitems::open(p);
     let spans = gitems::spans_all(p);
-    let pp = p as *mut loader::Package;
-    let ob = outs.index_mut(0) as *mut RsOut;
-    let wg = psync::WaitGroup::new();
     let from = p.root_module as usize; // the prelude stage resolved the modules before it
-    for i in from..n {
-        wg.add(1);
-        let t = RsTask { p: pp, outs: ob, m: i as u64, lint: lint, spans: &spans };
-        let wgc = wg.clone();
-        launch || {
-            rs_run_one(t);
-            wgc.done();
-        };
+    if from < n {
+        let mut g = sch::Jobs::independent(n - from);
+        for j in 0..n - from {
+            g.cost.set(j, p.modules[from + j].source.len() as u64);
+        }
+        g.sort_cost = true;
+        let mut ctx = RsCtx { p: p, outs: outs.index_mut(0), from: from, lint: lint, spans: &spans };
+        sch::run_jobs(&mut g, p.jobs, rs_job, &mut ctx, null);
     }
-    wg.wait_masked();
     for i in 0..n {
         p.modules[i].ast.get_mut().thaw_nodes(); // all four arrays: a body arena a lowering spilled into included
     }
@@ -928,12 +931,33 @@ fn tc_jobs(p: &loader::Package) sch::Jobs {
         eprint("item-stats typecheck serial order: {} module checkers open at once at the peak\n", peak);
     }
     let mut g = sch::Jobs::from_edges(nc + 1, &edges, order);
+    // Assign each single-module component its module's rank (0 = largest module) so the grouped
+    // lockless scheduler runs the heaviest modules first and never stalls workers on `lease[m]`.
+    let mut mod_ord = Vector::<u64>::with_capacity(nm);
+    for m in 0..nm {
+        mod_ord.push(0xFFFFFFFFu64 - (p.modules.at(m).source.len() as u64).min(0xFFFFFFFFu64) << 32 | m as u64);
+    }
+    mod_ord.sort();
+    let mut mod_grp = Vector::<u32>::new();
+    mod_grp.resize_default(nm);
+    for r in 0..nm {
+        mod_grp.set((mod_ord[r] & 0xFFFFFFFFu64) as usize, r as u32);
+    }
+    g.group.reserve(nc + 1);
     // The memory gate's estimate and the work's: the component's module-arena nodes, its pinned bodies'
     // past the declarations included.
     for c in 0..nc {
         let mut nodes: u64 = 0;
+        let mut cm: u32 = sch::NO_GROUP;
+        let mut multi = false;
         for k in s.citem_off[c] as usize..s.citem_off[c + 1] as usize {
             let it = s.citem[k] as usize;
+            let im = p.idx().items.at(it).module as u32;
+            if cm == sch::NO_GROUP {
+                cm = im;
+            } else if cm != im {
+                multi = true;
+            }
             if p.idx().items.at(it).owner == loader::ITEM_NONE {
                 nodes += p.idx().items.at(it).node - s.top_lo[it];
             }
@@ -941,7 +965,16 @@ fn tc_jobs(p: &loader::Package) sch::Jobs {
         }
         g.est.set(c, nodes * 96);
         g.cost.set(c, nodes);
+        g.group.push(
+            if multi || cm == sch::NO_GROUP {
+                sch::NO_GROUP
+            } else {
+                mod_grp[cm as usize]
+            },
+        );
     }
+    g.group.push(sch::NO_GROUP); // prelude gate
+    g.sort_cost = true;
     return g;
 }
 
@@ -1176,27 +1209,26 @@ fn error_type_abort(p: &loader::Package, m: usize, n: NodeId) {
 // One module's cross-module duplicate-conformance sweep, run as a parallel level after every
 // module is typechecked (the check reads other modules' frozen syntax, so it is decidable only
 // then, and it writes nothing shared: errors buffer per module and log in module order).
-struct DupTask {
+struct DupPoolCtx {
     pub(package) p: *mut loader::Package,
-    pub(package) i: usize,
-    pub(package) out: *mut diag::Errors,
+    pub(package) outs: *mut diag::Errors,
     pub(package) idx: *const Map<tc::ConfKey, u64>,
 }
 
-unsafe extend DupTask as Send {}
-
-fn dup_run_one(t: DupTask) {
-    let pkg = t.p;
-    let p = unsafe &mut *t.p;
-    let m = &mut p.modules[t.i];
+fn dup_job(raw: *mut void, j: u32) {
+    let c = unsafe &*(raw as *const DupPoolCtx);
+    let i = j as usize;
+    let pkg = c.p;
+    let p = unsafe &mut *c.p;
+    let m = &mut p.modules[i];
     let src = m.source.as_str().ptr() as *const char;
     let len = m.source.len();
     let mut tck = tc::TypeChecker::new(m.ast.get_mut(), unsafe str::from_raw(src as *const u8, len), pkg);
-    tck.check_cross_module_dup_conformances(unsafe &*t.idx);
+    tck.check_cross_module_dup_conformances(unsafe &*c.idx);
     tck.check_cross_module_dup_items();
     if tck.has_errors() {
-        tck.errors.finalize(unsafe str::from_raw(src as *const u8, len), unsafe (&*t.p).modules[t.i].file.as_str());
-        let o = unsafe &mut *t.out;
+        tck.errors.finalize(unsafe str::from_raw(src as *const u8, len), unsafe (&*c.p).modules[i].file.as_str());
+        let o = unsafe &mut *(c.outs + i);
         *o = replace(&mut tck.errors, diag::Errors::new());
     }
 }
@@ -1527,19 +1559,14 @@ fn dup_conformances_par(p: &mut loader::Package, idx: &Map<tc::ConfKey, u64>) bo
     for _ in 0..n {
         douts.push(diag::Errors::new());
     }
-    let pp = p as *mut loader::Package;
-    {
-        let wgd = psync::WaitGroup::new();
+    if n != 0 {
+        let mut g = sch::Jobs::independent(n);
+        g.sort_cost = true;
         for i in 0..n {
-            wgd.add(1);
-            let t = DupTask { p: pp, i: i, out: douts.index_mut(i), idx: idx };
-            let wgc = wgd.clone();
-            launch || {
-                dup_run_one(t);
-                wgc.done();
-            };
+            g.cost.set(i, p.modules[i].source.len() as u64);
         }
-        wgd.wait();
+        let mut ctx = DupPoolCtx { p: p, outs: douts.index_mut(0), idx: idx };
+        sch::run_jobs(&mut g, p.jobs, dup_job, &mut ctx, null);
     }
     for i in 0..n {
         p.modules[i].ast.get_mut().thaw_nodes();
@@ -2785,9 +2812,8 @@ fn cemit_take_body(
         Some(v) => (*v) as i64,
         None => (-2) as i64,
     };
-    if ki >= 0 {
+    if ki >= 0 && g.try_claim_kept(ki as usize) {
         lw_out.take_kept_into(g.kept_mut(ki as usize));
-        let _ = g.kept_ix.remove(&key);
         pr.count(prb::C_TAKEN, 1);
         pr.stop(prb::P_ACQUIRE, am);
         return true;
@@ -2972,31 +2998,9 @@ fn cemit_tuc_replay(p: &mut loader::Package, cem: &mut cbe::CEmit, m: usize, t: 
     return 0;
 }
 
-// A destructive take from the shared keep, serialized when the frontier hands out `kl`.
-fn cemit_seed_take(
-    g: &mut ig::InstGraph,
-    p: &mut loader::Package,
-    m: ModuleId,
-    nid: NodeId,
-    lw: &mut irl::Lowerer,
-    kl: *const psync::Semaphore,
-    closure: bool,
-    pr: &mut prb::Probe,
-) bool {
-    if kl != null {
-        (unsafe &*kl).acquire_masked();
-    }
-    let r = cemit_take_body(&mut *g, p, m, nid, closure, lw, pr);
-    if kl != null {
-        (unsafe &*kl).release();
-    }
-    return r;
-}
-
 // One module's seed emission: candidates, bodies, free-glue wrappers, and the transitive closure
 // worklist, shared by the serial loop (tuc journaling hooks stay live through mg.rec_on) and
-// the parallel frontier (per-task CEmit shards; rec_on stays false there). `kl` (null =
-// uncontended) serializes the destructive takes from the shared InstGraph keep.
+// the parallel frontier (per-task CEmit shards; rec_on stays false there).
 fn cemit_seed_module(
     p: &mut loader::Package,
     cem: &mut cbe::CEmit,
@@ -3007,7 +3011,6 @@ fn cemit_seed_module(
     m: usize,
     testing: bool,
     verbose: bool,
-    kl: *const psync::Semaphore,
     acc: &mut SeedAcc,
 ) {
     let a = unsafe &*p.module_ast_const(m as ModuleId);
@@ -3035,7 +3038,7 @@ fn cemit_seed_module(
         if cem.mg.fn_pred != null && !unsafe (*cem.mg.fn_pred).contains(&(m as u64 << 32 | nid as u64)) {
             continue;
         }
-        cemit_seed_fn(p, cem, g, dow, cl_cache, clws, m, nid, testing, verbose, kl, acc);
+        cemit_seed_fn(p, cem, g, dow, cl_cache, clws, m, nid, testing, verbose, acc);
     }
 }
 
@@ -3075,7 +3078,6 @@ fn cemit_seed_fn(
     nid: NodeId,
     testing: bool,
     verbose: bool,
-    kl: *const psync::Semaphore,
     acc: &mut SeedAcc,
 ) {
     let a = unsafe &*p.module_ast_const(m as ModuleId);
@@ -3083,7 +3085,7 @@ fn cemit_seed_fn(
         return;
     }
     let mut lw = irl::Lowerer::new(p, m as ModuleId, nid);
-    if !cemit_seed_take(g, p, m as ModuleId, nid, &mut lw, kl, false, &mut dow.pr) {
+    if !cemit_take_body(g, p, m as ModuleId, nid, false, &mut lw, &mut dow.pr) {
         return;
     }
     // A function of the seed set (`fn_pred`) is of its module's own items, which a cached emission holds
@@ -3221,7 +3223,6 @@ fn cemit_seed_fn(
             dow,
             cl_cache,
             clws,
-            kl,
             m as ModuleId,
             m as u64,
             &lw.closures,
@@ -3248,7 +3249,6 @@ fn cemit_closure_queue(
     dow: &mut DropCtx,
     cl_cache: &mut Map<u64, u64>,
     clws: &mut Vector<irl::Lowerer>,
-    kl: *const psync::Semaphore,
     m: ModuleId,
     key: u64,
     roots: &Vector<NodeId>,
@@ -3267,7 +3267,7 @@ fn cemit_closure_queue(
             None => {
                 let mut cl = irl::Lowerer::new(p, m, cn);
                 let mut slot = 0xFFFFFFFFFFFFFFFFu64;
-                if cemit_seed_take(g, p, m, cn, &mut cl, kl, true, &mut dow.pr) {
+                if cemit_take_body(g, p, m, cn, true, &mut cl, &mut dow.pr) {
                     dow.apply_drops(&mut cl);
                     slot = clws.len() as u64;
                     clws.push(cl);
@@ -3446,28 +3446,23 @@ extend SeedShard {
     }
 }
 
-struct SeedTask {
+struct SeedPoolCtx {
     pub(package) p: *mut loader::Package,
-    pub(package) ctl: *const tctl::Ctl,
-    pub(package) est: u64,
     pub(package) g: *mut ig::InstGraph,
-    pub(package) out: *mut SeedShard,
-    pub(package) m: usize,
+    pub(package) shards: *mut SeedShard,
+    pub(package) mods: *const usize,
+    pub(package) dslots: *mut Vector<Option<DropCtx>>,
     pub(package) testing: bool,
     pub(package) verbose: bool,
-    pub(package) kl: *const psync::Semaphore,
 }
 
-unsafe extend SeedTask as Send {}
-
-fn cemit_seed_task(t: SeedTask) {
-    // A task preempted while it holds a pooled context would make its worker's next task take another,
-    // whose caches fill again: one context per task in flight, not per worker.
+fn cemit_seed_job_w(raw: *mut void, j: u32, wid: usize) {
+    let c = unsafe &*(raw as *const SeedPoolCtx);
     prt::preempt_mask_enter();
-    let mut dow = dctx_take(t.p);
-    let p = unsafe &mut *t.p;
-    let o = unsafe &mut *t.out;
-    let g9 = t.g;
+    let dow = unsafe &mut *dctx_worker(c.dslots, c.p, wid);
+    let p = unsafe &mut *c.p;
+    let m = unsafe c.mods[j as usize];
+    let o = unsafe &mut *(c.shards + m);
     let mut cl_cache = replace(&mut dow.cl_cache, Map::<u64, u64>::new());
     let mut clws = replace(&mut dow.clws, Vector::<irl::Lowerer>::new());
     cl_cache.clear();
@@ -3479,20 +3474,16 @@ fn cemit_seed_task(t: SeedTask) {
     cemit_seed_module(
         p,
         &mut o.cem,
-        unsafe &mut *g9,
-        &mut dow,
+        unsafe &mut *c.g,
+        dow,
         &mut cl_cache,
         &mut clws,
-        t.m,
-        t.testing,
-        t.verbose,
-        t.kl,
+        m,
+        c.testing,
+        c.verbose,
         &mut o.acc,
     );
     o.deps = dow.deps_off();
-    if t.ctl != null {
-        (unsafe &*t.ctl).release(t.est);
-    }
     o.cem.swap_caches(&mut dow.lc);
     o.cem.mg.swap_escapes(&mut dow.esc);
     o.cem.mg.swap_layout(&mut dow.lay);
@@ -3500,7 +3491,6 @@ fn cemit_seed_task(t: SeedTask) {
     clws.clear();
     dow.cl_cache = cl_cache;
     dow.clws = clws;
-    dctx_put(dow);
     prt::preempt_mask_exit();
 }
 
@@ -3847,7 +3837,6 @@ fn cemit_drain_demand(
             dow,
             cl_cache,
             clws,
-            null,
             d_def.module,
             65534,
             &lws.at(li2 as usize).closures,
@@ -3882,12 +3871,13 @@ fn cemit_drain_demand(
     }
 }
 
-// One demanded instance emitted into a private shard by the parallel instance frontier. Shared
-// caches are READ-ONLY during a wave (the master mutates them only at merge).
-struct DrainTask {
+// Shared context for parallel instance-frontier drain slices; each worker uses its own DropCtx.
+struct DrainPoolCtx {
     pub(package) p: *mut loader::Package,
     pub(package) g: *mut ig::InstGraph,
-    pub(package) out: *mut SeedShard,
+    pub(package) dsh: *mut SeedShard,
+    pub(package) sbounds: *const u64,
+    pub(package) dslots: *mut Vector<Option<DropCtx>>,
     pub(package) dem: *const Vector<cbe::Demand>, // frozen during the wave, like the five below
     pub(package) lws: *const Vector<irl::Lowerer>,
     pub(package) cfs: *const Vector<cfl::CFlow>,
@@ -3896,22 +3886,24 @@ struct DrainTask {
     pub(package) clw: *const Vector<irl::Lowerer>, // clws
     pub(package) widx: *const u64, // tasked demand indices, ascending
     pub(package) wli: *const u64, // their base lowering slots
-    pub(package) lo: u64, // this slice: widx[lo..hi)
-    pub(package) hi: u64,
-    pub(package) kl: *const psync::Semaphore,
     pub(package) verbose: bool,
 }
 
-unsafe extend DrainTask as Send {}
-
-fn cemit_drain_task(t: DrainTask) {
-    // One drop/inline context for the whole task: the inliner's vetted-callee cache is the
-    // expensive part (each miss lowers and copies the callee); per-demand contexts rebuilt it
-    // from nothing. One context per task in flight (`cemit_seed_task`).
+fn cemit_drain_job_w(raw: *mut void, j: u32, wid: usize) {
+    let t = unsafe &*(raw as *const DrainPoolCtx);
+    let lo = if j == 0 {
+        0u64
+    } else {
+        unsafe t.sbounds[(j - 1) as usize]
+    };
+    let hi = unsafe t.sbounds[j as usize];
+    if lo == hi {
+        return;
+    }
     prt::preempt_mask_enter();
-    let mut dow = dctx_take(t.p);
+    let dow = unsafe &mut *dctx_worker(t.dslots, t.p, wid);
     let p = unsafe &mut *t.p;
-    let o = unsafe &mut *t.out;
+    let o = unsafe &mut *(t.dsh + j as usize);
     let dem = unsafe &*t.dem;
     let lws = unsafe &*t.lws;
     let cfs = unsafe &*t.cfs;
@@ -3921,16 +3913,15 @@ fn cemit_drain_task(t: DrainTask) {
     o.cem.swap_caches(&mut dow.lc);
     o.cem.mg.swap_escapes(&mut dow.esc);
     o.cem.mg.swap_layout(&mut dow.lay);
-    for w in t.lo..t.hi {
+    for w in lo..hi {
         let di = (unsafe t.widx[w as usize]) as usize;
         let li = unsafe t.wli[w as usize];
-        cemit_drain_slice_one(p, t.g, o, dem, lws, cfs, lwc, clc, clws0, di, li, t.kl, t.verbose, &mut dow);
+        cemit_drain_slice_one(p, t.g, o, dem, lws, cfs, lwc, clc, clws0, di, li, t.verbose, dow);
         o.dmarks.push(o.cap_of());
     }
     o.cem.swap_caches(&mut dow.lc);
     o.cem.mg.swap_escapes(&mut dow.esc);
     o.cem.mg.swap_layout(&mut dow.lay);
-    dctx_put(dow);
     prt::preempt_mask_exit();
 }
 
@@ -3946,7 +3937,6 @@ fn cemit_drain_slice_one(
     clws0: &Vector<irl::Lowerer>,
     di: usize,
     li: u64,
-    kl: *const psync::Semaphore,
     verbose: bool,
     dow2: &mut DropCtx,
 ) {
@@ -4132,7 +4122,7 @@ fn cemit_drain_slice_one(
             }
             if !known {
                 let mut cl = irl::Lowerer::new(p, d_def.module, cn);
-                if cemit_seed_take(unsafe &mut *gv, p, d_def.module, cn, &mut cl, kl, true, &mut dow2.pr) {
+                if cemit_take_body(unsafe &mut *gv, p, d_def.module, cn, true, &mut cl, &mut dow2.pr) {
                     dow2.apply_drops(&mut cl);
                     own_ci = o.dclo.len() as u64;
                     o.dclo_keys.push(ckey);
@@ -4173,50 +4163,42 @@ fn cemit_drain_slice_one(
     sh.mg.clos_ids.truncate(0);
 }
 
-// One slice of a wave's unique base-definition lowerings; results land in disjoint slots.
-struct LowTask {
+// Parallel wave base-definition lowerings; results land in disjoint slots per item.
+struct LowPoolCtx {
     pub(package) p: *mut loader::Package,
     pub(package) g: *mut ig::InstGraph,
     pub(package) defs: *const u64, // packed module << 32 | node
     pub(package) res: *mut irl::Lowerer, // slot base (disjoint writes per index)
     pub(package) cfr: *mut cfl::CFlow, // slot base
     pub(package) oks: *mut bool,
-    pub(package) lo: u64,
-    pub(package) hi: u64,
-    pub(package) kl: *const psync::Semaphore,
+    pub(package) dslots: *mut Vector<Option<DropCtx>>,
 }
 
-unsafe extend LowTask as Send {}
-
-fn cemit_low_task(t: LowTask) {
-    // One context per task in flight (`cemit_seed_task`).
+fn cemit_low_job_w(raw: *mut void, j: u32, wid: usize) {
+    let t = unsafe &*(raw as *const LowPoolCtx);
     prt::preempt_mask_enter();
-    let mut dow2 = dctx_take(t.p);
+    let dow2 = unsafe &mut *dctx_worker(t.dslots, t.p, wid);
     let p = unsafe &mut *t.p;
-    let res = t.res;
-    let cfr = t.cfr;
-    for i in t.lo..t.hi {
-        let dv = unsafe t.defs[i as usize];
-        let m = (dv >> 32) as ModuleId;
-        let n = (dv & 0xFFFFFFFFu64) as NodeId;
-        let mut lw = irl::Lowerer::new(p, m, n);
-        let ok = cemit_seed_take(unsafe &mut *t.g, p, m, n, &mut lw, t.kl, false, &mut dow2.pr);
-        if ok {
-            if !relowered(&lw.body) {
-                dow2.apply_drops(&mut lw);
-            }
-            let mut cf = cfl::CFlow::new_empty();
-            if !p.native {
-                cf.build_into(&lw.body);
-            }
-            let rp = unsafe &mut *(res + i as usize);
-            *rp = lw;
-            let cp = unsafe &mut *(cfr + i as usize);
-            *cp = cf;
+    let i = j as usize;
+    let dv = unsafe t.defs[i];
+    let m = (dv >> 32) as ModuleId;
+    let n = (dv & 0xFFFFFFFFu64) as NodeId;
+    let mut lw = irl::Lowerer::new(p, m, n);
+    let ok = cemit_take_body(unsafe &mut *t.g, p, m, n, false, &mut lw, &mut dow2.pr);
+    if ok {
+        if !relowered(&lw.body) {
+            dow2.apply_drops(&mut lw);
         }
-        unsafe t.oks[i as usize] = ok;
+        let mut cf = cfl::CFlow::new_empty();
+        if !p.native {
+            cf.build_into(&lw.body);
+        }
+        let rp = unsafe &mut *(t.res + i);
+        *rp = lw;
+        let cp = unsafe &mut *(t.cfr + i);
+        *cp = cf;
     }
-    dctx_put(dow2);
+    unsafe t.oks[i] = ok;
     prt::preempt_mask_exit();
 }
 
@@ -4225,7 +4207,7 @@ fn cemit_low_task(t: LowTask) {
 fn cemit_low_launch(
     p: &mut loader::Package,
     g: &mut ig::InstGraph,
-    kl9: &mut psync::Semaphore,
+    dslots: *mut Vector<Option<DropCtx>>,
     defs: &Vector<u64>,
     res: &mut Vector<irl::Lowerer>,
     cfr: &mut Vector<cfl::CFlow>,
@@ -4233,53 +4215,26 @@ fn cemit_low_launch(
     jobs: u32,
 ) {
     let nd = defs.len();
-    let mut nsl: usize = 1;
-    if jobs >= 2 && nd > 1 {
-        nsl = if nd < jobs as usize {
-            nd
-        } else {
-            jobs as usize
-        };
+    if nd == 0 {
+        return;
     }
-    let wgl = psync::WaitGroup::new();
-    let resb = res.index_mut(0) as *mut irl::Lowerer;
-    let cfrb = cfr.index_mut(0) as *mut cfl::CFlow;
-    let oksb = oks.index_mut(0) as *mut bool;
-    let defb = defs.as_ptr();
-    let ppd = p as *mut loader::Package;
-    let ggd = g as *mut ig::InstGraph;
-    let klp9 = (kl9 as *mut psync::Semaphore) as *const psync::Semaphore;
-    for sI in 0..nsl {
-        let lo9 = nd * sI / nsl;
-        let hi9 = nd * (sI + 1) / nsl;
-        if lo9 == hi9 {
-            continue;
-        }
-        wgl.add(1);
-        let tl = LowTask {
-            p: ppd,
-            g: ggd,
-            defs: defb,
-            res: resb,
-            cfr: cfrb,
-            oks: oksb,
-            lo: lo9 as u64,
-            hi: hi9 as u64,
-            kl: klp9,
-        };
-        let wgc = wgl.clone();
-        launch || {
-            cemit_low_task(tl);
-            wgc.done();
-        };
-    }
-    wgl.wait_masked();
+    let mut ctx = LowPoolCtx {
+        p: p,
+        g: g,
+        defs: defs.as_ptr(),
+        res: res.index_mut(0),
+        cfr: cfr.index_mut(0),
+        oks: oks.index_mut(0),
+        dslots: dslots,
+    };
+    let mut gl = sch::Jobs::independent(nd);
+    sch::run_jobs_workers(&mut gl, jobs, cemit_low_job_w, &mut ctx, null);
 }
 
 fn cemit_drain_launch(
     p: &mut loader::Package,
     g: &mut ig::InstGraph,
-    kl9: &mut psync::Semaphore,
+    dslots: *mut Vector<Option<DropCtx>>,
     cem: &mut cbe::CEmit,
     lws: &Vector<irl::Lowerer>,
     cfs: &Vector<cfl::CFlow>,
@@ -4292,50 +4247,28 @@ fn cemit_drain_launch(
     wli: &Vector<u64>,
     verbose: bool,
 ) {
-    let wgd = psync::WaitGroup::new();
-    let ppd = p as *mut loader::Package;
-    let ggd = g as *mut ig::InstGraph;
-    let klp9 = (kl9 as *mut psync::Semaphore) as *const psync::Semaphore;
-    let demp = (&cem.demand) as *const Vector<cbe::Demand>;
-    let lwsp = lws as *const Vector<irl::Lowerer>;
-    let cfsp = cfs as *const Vector<cfl::CFlow>;
-    let lwcp = lw_cache as *const Map<u64, u64>;
-    let clcp = cl_cache as *const Map<u64, u64>;
-    let clwp = clws as *const Vector<irl::Lowerer>;
-    let wip = widx.as_ptr();
-    let wlp = wli.as_ptr();
-    let mut lo9: u64 = 0;
-    for i in 0..dsh.len() {
-        let hi9 = *sbounds.at(i);
-        if lo9 == hi9 {
-            continue;
-        }
-        wgd.add(1);
-        let td = DrainTask {
-            p: ppd,
-            g: ggd,
-            out: dsh.index_mut(i),
-            dem: demp,
-            lws: lwsp,
-            cfs: cfsp,
-            lwc: lwcp,
-            clc: clcp,
-            clw: clwp,
-            widx: wip,
-            wli: wlp,
-            lo: lo9,
-            hi: hi9,
-            kl: klp9,
-            verbose: verbose,
-        };
-        let wgc = wgd.clone();
-        launch || {
-            cemit_drain_task(td);
-            wgc.done();
-        };
-        lo9 = hi9;
+    let nsl = dsh.len();
+    if nsl == 0 {
+        return;
     }
-    wgd.wait_masked();
+    let mut ctx = DrainPoolCtx {
+        p: p,
+        g: g,
+        dsh: dsh.index_mut(0),
+        sbounds: sbounds.as_ptr(),
+        dslots: dslots,
+        dem: &cem.demand,
+        lws: lws,
+        cfs: cfs,
+        lwc: lw_cache,
+        clc: cl_cache,
+        clw: clws,
+        widx: widx.as_ptr(),
+        wli: wli.as_ptr(),
+        verbose: verbose,
+    };
+    let mut gd = sch::Jobs::independent(nsl);
+    sch::run_jobs_workers(&mut gd, p.jobs, cemit_drain_job_w, &mut ctx, null);
 }
 
 fn cemit_seed_merge_um(cem: &mut cbe::CEmit, o: &mut SeedShard) {
@@ -4409,7 +4342,7 @@ fn cemit_seed_master(
         0u64
     };
     dow.deps_on(rec);
-    cemit_seed_module(p, cem, g, dow, cl_cache, clws, m, testing, verbose, null, acc);
+    cemit_seed_module(p, cem, g, dow, cl_cache, clws, m, testing, verbose, acc);
     let mut deps = dow.deps_off();
     if p.icost_on {
         gitems::mod_cost(p, m, 0, std::parallel::platform::now_ns() - ts0);
@@ -5029,6 +4962,16 @@ pub(package) fn cemit_package(
     let mut held = Vector::<Option<lhold::Rec>>::new();
     nat_trust(p, &mut tuc, &mut held, &mut o.nat_rec);
     let par9 = p.jobs != 1 && p.modules.len() > 1;
+    let nworkers9 = if par9 {
+        p.jobs.max(1) as usize
+    } else {
+        1
+    };
+    // Worker-pinned DropCtx slots reused locklessly across seed, low, and drain waves.
+    let dslots = UnsafeCell::<Vector<Option<DropCtx>>>::new(Vector::<Option<DropCtx>>::with_capacity(nworkers9));
+    for _ in 0..nworkers9 {
+        unsafe (*dslots.get()).push(Option::<DropCtx>::None);
+    }
     if par9 {
         // Parallel seed frontier: one task per module with a private emitter shard; gated
         // first-claimant emissions replay into the master in module order afterwards, so the
@@ -5037,10 +4980,10 @@ pub(package) fn cemit_package(
         // missed shards journal under rec_on and their sections serialize at merge (the type
         // table makes sections pool-position-independent, so parallel intern order is harmless).
         set_stage_locks(p, true);
-        let mut kl = psync::Semaphore::new(1);
         // The shards read the master's package tables instead of each building its own.
         cem.prepare_shared();
         let mut shards = Vector::<SeedShard>::with_capacity(p.modules.len());
+        let mut active_mods = Vector::<usize>::new();
         for m in 0..p.modules.len() {
             let used = module_emits(p, live, m) && !(tuc.on && tuc.hit[m]);
             // A shard renders into the buffer reserved for its module above; a hit module keeps it.
@@ -5053,48 +4996,31 @@ pub(package) fn cemit_package(
             sh.cem.mg.share_short(&mut em.mg);
             sh.cem.mg.rec_on = used && tuc.on;
             shards.push(sh);
-        }
-        let wg = psync::WaitGroup::new();
-        let pp9 = p as *mut loader::Package;
-        let gg9 = (&mut g) as *mut ig::InstGraph;
-        let klp = ((&mut kl) as *mut psync::Semaphore) as *const psync::Semaphore;
-        // Longest-job-first submission (the runtime still executes in any order), gated by the
-        // build memory budget; the merge below stays in module order regardless.
-        let mctl = tctl::Ctl::new(tctl::budget_from_env());
-        let mut order9 = Vector::<u64>::new();
-        for m in 0..p.modules.len() {
-            if shards.at(m).used {
-                order9.push(0xFFFFFFFFFFFFFFFFu64 - p.modules[m].source.len() as u64 << 20 | m as u64);
+            if used {
+                active_mods.push(m);
             }
         }
-        order9.sort();
-        let mut launched9: i64 = 0;
-        for oi9 in 0..order9.len() {
-            let m = (order9[oi9] & 0xFFFFFu64) as usize;
-            let est9 = p.modules[m].source.len() as u64 * 12 + (1u64 << 20);
-            mctl.acquire(est9);
-            wg.add(1);
-            launched9 += 1;
-            let op9 = shards.index_mut(m) as *mut SeedShard;
-            let t = SeedTask {
-                p: pp9,
-                ctl: &mctl,
-                est: est9,
-                g: gg9,
-                out: op9,
-                m: m,
+        let launched9 = active_mods.len() as i64;
+        if active_mods.len() != 0 {
+            let mctl = tctl::Ctl::new(tctl::budget_from_env());
+            let mut gs = sch::Jobs::independent(active_mods.len());
+            gs.sort_cost = true;
+            for j in 0..active_mods.len() {
+                let m = active_mods[j];
+                let est9 = p.modules[m].source.len() as u64 * 12 + (1u64 << 20);
+                gs.cost[j] = est9;
+                gs.est[j] = est9;
+            }
+            let mut sctx = SeedPoolCtx {
+                p: p,
+                g: &mut g,
+                shards: shards.index_mut(0),
+                mods: active_mods.as_ptr(),
+                dslots: dslots.get(),
                 testing: testing,
                 verbose: verbose,
-                kl: klp,
             };
-            let wgc = wg.clone();
-            launch || {
-                cemit_seed_task(t);
-                wgc.done();
-            };
-        }
-        if launched9 != 0 {
-            wg.wait_masked();
+            sch::run_jobs_workers(&mut gs, p.jobs, cemit_seed_job_w, &mut sctx, &mctl);
         }
         if verbose {
             eprint("cemit-frontier seed: {} tasks\n", launched9);
@@ -5235,7 +5161,6 @@ pub(package) fn cemit_package(
     let mut rcounts = Vector::<u64>::new();
     // Instance-TU emission: every spelled module is link-reachable.
     cem.mg.mark_ctx = -1;
-    let mut kl9 = psync::Semaphore::new(1);
     if par9 {
         set_stage_locks(p, true);
     }
@@ -5334,7 +5259,7 @@ pub(package) fn cemit_package(
                     cfr9.push(cfl::CFlow::new_empty());
                     oks9.push(false);
                 }
-                cemit_low_launch(p, &mut g, &mut kl9, &newdefs, &mut res9, &mut cfr9, &mut oks9, p.jobs);
+                cemit_low_launch(p, &mut g, dslots.get(), &newdefs, &mut res9, &mut cfr9, &mut oks9, p.jobs);
                 for i in 0..nd {
                     let jkey = newdefs[i];
                     if oks9[i] {
@@ -5379,9 +5304,10 @@ pub(package) fn cemit_package(
                 wkey = k2;
             }
             // Phase E: contiguous demand slices, each emitting into one private shard.
+            // Over-partition 4x workers so uneven generic bodies dynamically load-balance.
             let mut nsl9: usize = 1;
             if p.jobs >= 2 && widx.len() > 1 {
-                nsl9 = p.jobs as usize;
+                nsl9 = p.jobs as usize * 4;
                 if nsl9 > widx.len() {
                     nsl9 = widx.len();
                 }
@@ -5402,7 +5328,7 @@ pub(package) fn cemit_package(
             cemit_drain_launch(
                 p,
                 &mut g,
-                &mut kl9,
+                dslots.get(),
                 &mut cem,
                 &lws,
                 &cfs,
@@ -5588,7 +5514,6 @@ pub(package) fn cemit_package(
                 d.node,
                 testing,
                 verbose,
-                null,
                 &mut acc,
             );
         }
@@ -5617,8 +5542,22 @@ pub(package) fn cemit_package(
         }
     }
     stage_ms(verbose, &mut tt0, "cemit-stage drain");
-    // Every task that takes a pooled DropCtx has joined: free the pool now, not after assembly.
-    dctx_drop(&mut prd);
+    // Every worker that used a DropCtx slot has joined: merge probe counts and free now, before assembly.
+    {
+        let dv = unsafe &mut *dslots.get();
+        for i in 0..dv.len() {
+            switch dv.index_mut(i) {
+                Some(d9) => {
+                    prd.merge(&d9.pr);
+                    if unsafe TS_ON {
+                        ts_add(TS_XM_BYTES, d9.inl.xm_bytes());
+                    }
+                },
+                None => {},
+            }
+        }
+        dv.clear();
+    }
     let mut si_names = Vector::<String>::new();
     let mut si_defs = Vector::<String>::new();
     let mut si_packs = Vector::<mbe::WrapReq>::new();
@@ -6572,12 +6511,16 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         if tuc.on {
             r.use_cache(&tuc.opt, ch::splitmix(nat_base(p) ^ compiler_id()));
         }
-        // Each body starts once the callees it may inline are done.
+        // Each body starts once the callees it may inline are done; level-bucketed LPT scheduling
+        // guarantees lower levels drain first so worker-pinned `await_*` never deadlocks.
         let mut g = sch::Jobs::from_edges(r.order.len(), &r.edges, replace(&mut r.order, Vector::<u32>::new()));
+        g.level.reserve(g.n);
         for j in 0..g.n {
             g.cost.set(j, r.cost(j as u32));
+            g.level.push(r.level[j]);
         }
-        sch::run_jobs(&mut g, p.jobs, lrun::job, &mut r, null);
+        g.sort_cost = true;
+        sch::run_jobs_workers(&mut g, p.jobs, lrun::job_w, &mut r, null);
         r.finish(pkg);
         if tuc.on && stdlib::getenv("SC_NATIVE_STATS") != null {
             let (nj, nr) = r.reuse();
@@ -6669,7 +6612,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             lopt::internalize_and_prune(pkg, &held_ref, cbe::lir_requested(p));
         }
         // Each body's cold regions to functions of their own, in the cold text (`outline_cold`).
-        lopt::outline_cold(pkg);
+        lopt::outline_cold_jobs(pkg, p.jobs);
         o.lir = Some(l);
     } else if o.lir.is_some() {
         // Strip `O_ASSUME` markers in unoptimized (`-O0`) builds so codegen emits 0 instructions.
@@ -8634,81 +8577,15 @@ const U_TU: u8 = 1;
 /// `CemitOut.unit`: the module's instance unit holds anything.
 const U_INST: u8 = 2;
 
-static mut G_DPOOL: *mut Vector<DropCtx> = null
-    invariant G_DPOOL == null || Global::owns(G_DPOOL, sizeof(Vector<DropCtx>), alignof(Vector<DropCtx>));
-static mut G_DPOOL_LOCK: i32 = 0;
-// One permit per worker: a task that waits on `kl` or the evaluator's lock holds its context, and the
-// task its worker runs meanwhile waits for a returned one instead of filling a new one's caches. A
-// waiting task holds no context and no lock; each holder runs on to its end and gives its context back.
-static mut G_DSEM: *mut psync::Semaphore = null
-    invariant G_DSEM == null || Global::owns(G_DSEM, sizeof(psync::Semaphore), alignof(psync::Semaphore));
-
-fn dctx_take(p: *const loader::Package) DropCtx {
-    unsafe sc_runtime::sc_rt_spin_lock(&mut G_DPOOL_LOCK);
-    if unsafe G_DSEM == null {
-        let mut g9 = Global {};
-        let ps = (unsafe g9.alloc(sizeof(psync::Semaphore), alignof(psync::Semaphore))) as *mut psync::Semaphore;
-        let n9 = (unsafe (*p).jobs.min(8).max(1)) as i64;
-        unsafe ps[0] = psync::Semaphore::new(n9);
-        unsafe G_DSEM = ps;
+fn dctx_worker(slots: *mut Vector<Option<DropCtx>>, p: *const loader::Package, wid: usize) *mut DropCtx {
+    let slot = unsafe (*slots).index_mut(wid);
+    if slot.is_none() {
+        *slot = Some(DropCtx::new(p));
     }
-    let sem = unsafe G_DSEM;
-    unsafe sc_runtime::sc_rt_spin_unlock(&mut G_DPOOL_LOCK);
-    (unsafe &*sem).acquire_masked();
-    unsafe sc_runtime::sc_rt_spin_lock(&mut G_DPOOL_LOCK);
-    if unsafe G_DPOOL != null {
-        switch (unsafe &mut *G_DPOOL).pop() {
-            Some(d9) => {
-                unsafe sc_runtime::sc_rt_spin_unlock(&mut G_DPOOL_LOCK);
-                return d9;
-            },
-            _ => {},
-        }
-    }
-    unsafe sc_runtime::sc_rt_spin_unlock(&mut G_DPOOL_LOCK);
-    return DropCtx::new(p);
-}
-
-fn dctx_put(d: DropCtx) {
-    unsafe sc_runtime::sc_rt_spin_lock(&mut G_DPOOL_LOCK);
-    if unsafe G_DPOOL == null {
-        let mut g9 = Global {};
-        let pv = (unsafe g9.alloc(sizeof(Vector<DropCtx>), alignof(Vector<DropCtx>))) as *mut Vector<DropCtx>;
-        unsafe pv[0] = Vector::<DropCtx>::new();
-        unsafe G_DPOOL = pv;
-    }
-    (unsafe &mut *G_DPOOL).push(d);
-    let sem = unsafe G_DSEM;
-    unsafe sc_runtime::sc_rt_spin_unlock(&mut G_DPOOL_LOCK);
-    (unsafe &*sem).release();
-}
-
-// End-of-phase teardown: the pooled contexts and the pool holder itself are released, so a compile
-// exits with no live pool allocation (the leak gate audits every process).
-fn dctx_drop(acc: &mut prb::Probe) {
-    unsafe sc_runtime::sc_rt_spin_lock(&mut G_DPOOL_LOCK);
-    if unsafe G_DPOOL != null {
-        let pv = unsafe G_DPOOL;
-        unsafe G_DPOOL = null;
-        for i in 0..(unsafe &*pv).len() {
-            let d9 = (unsafe &mut *pv).index_mut(i);
-            acc.merge(&d9.pr);
-            if unsafe TS_ON {
-                ts_add(TS_XM_BYTES, d9.inl.xm_bytes());
-            }
-        }
-        unsafe (*pv).free();
-        let mut g9 = Global {};
-        unsafe g9.dealloc(pv, sizeof(Vector<DropCtx>), alignof(Vector<DropCtx>));
-    }
-    if unsafe G_DSEM != null {
-        let ps = unsafe G_DSEM;
-        unsafe G_DSEM = null;
-        unsafe (*ps).free();
-        let mut g9 = Global {};
-        unsafe g9.dealloc(ps, sizeof(psync::Semaphore), alignof(psync::Semaphore));
-    }
-    unsafe sc_runtime::sc_rt_spin_unlock(&mut G_DPOOL_LOCK);
+    return switch slot {
+        Some(d) => d,
+        None => null,
+    };
 }
 
 struct DropCtx {
@@ -10465,10 +10342,6 @@ extend XDecls {
     }
 }
 
-/// The most workers `xd_rows` takes: the largest row (the compiler's type checker, a sixth of its C)
-/// bounds the time from about six on.
-const XD_WORKERS: usize = 8;
-
 /// One worker's share of `xd_rows`: the rows `rows[lo..hi]` of `n` modules.
 struct XdTask {
     pub(package) xd: *const XDecls,
@@ -10552,7 +10425,7 @@ fn xd_rows(
 ) {
     let n = tu.len();
     out.resize_default(2 * n);
-    let nw = pick(jobs == 1, 1, XD_WORKERS.min(jobs as usize));
+    let nw = pick(jobs == 1, 1, jobs.max(1) as usize);
     // Rows by bytes, largest first, dealt to the least loaded worker: `rows` holds each worker's
     // rows in turn, from `at[w]`.
     let mut size = Vector::<u64>::with_capacity(2 * n);
@@ -13495,7 +13368,6 @@ struct NatTask {
     pub(package) bytes: *mut Vector<u8>,
     pub(package) why: *mut String,
     pub(package) ok: *mut bool,
-    pub(package) syms: *const NatSyms,
     // The object's content key (`nat_piece_key`) and the key and content hash of the object an earlier
     // build left at its path `path` (`want` 0: none): the same key, with that object's bytes still of that
     // hash, reuses the object (`reuse`, its bytes into `bytes`) instead of compiling. `chash` takes the
@@ -13517,19 +13389,15 @@ struct NatTask {
 // Tasks read the finished LIR and their part's symbol lists, and write their own slots.
 unsafe extend NatTask as Send {}
 
-// The tasks' tables of object symbols (`nat::object_with`): a task takes one and gives it back, so a table
-// serves one task after another. Under a spin lock: a task that waited on a lock while it holds a table
-// would let its worker start a task that makes another.
+// Per-worker pinned object scratch tables (`nat::object_with_scratch`), indexed by `worker_id`
+// with zero locks.
 struct NatSyms {
-    pub(package) free: UnsafeCell<Vector<nat::ObjScratch>>,
-    pub(package) lock: UnsafeCell<i32>,
+    pub(package) slots: UnsafeCell<Vector<Option<nat::ObjScratch>>>,
 }
 
-fn nat_task(t: NatTask) {
+fn nat_task(t: NatTask, syms: &NatSyms, wid: usize) {
     let fs = unsafe &*t.fs;
     let ds = unsafe &*t.ds;
-    let ns = unsafe &*t.syms;
-    // A task preempted while it holds a table would make its worker's next task take another.
     prt::preempt_mask_enter();
     let key = nat_piece_key(unsafe &*t.pk, t.os, t.isa, fs, ds, unsafe (*t.text).as_str(), t.base, t.my_scc, t.my_part);
     unsafe *t.key = key;
@@ -13545,9 +13413,8 @@ fn nat_task(t: NatTask) {
             }
         }
     }
-    unsafe sc_runtime::sc_rt_spin_lock(ns.lock.get());
-    let mut sc = unsafe (*ns.free.get()).pop().unwrap_or(nat::ObjScratch::new());
-    unsafe sc_runtime::sc_rt_spin_unlock(ns.lock.get());
+    let slot = unsafe &mut *((*syms.slots.get()).as_mut_ptr() + wid);
+    let mut sc = replace(slot, Option::<nat::ObjScratch>::None).unwrap_or(nat::ObjScratch::new());
     unsafe *t.ok = nat::object_with_scratch(
         unsafe &*t.pk,
         t.os,
@@ -13563,9 +13430,7 @@ fn nat_task(t: NatTask) {
         t.piece,
         t.my_scc,
     );
-    unsafe sc_runtime::sc_rt_spin_lock(ns.lock.get());
-    unsafe (*ns.free.get()).push(sc);
-    unsafe sc_runtime::sc_rt_spin_unlock(ns.lock.get());
+    *slot = Some(sc);
     unsafe *t.chash = nat_bytes_hash(unsafe &*t.bytes);
     prt::preempt_mask_exit();
 }
@@ -13654,11 +13519,12 @@ fn nat_ipra_write(path: str, prev: &Map<String, u64>, pk: &lir_ir::Package) {
 
 struct NatJobCtx {
     pub(package) tasks: *const NatTask,
+    pub(package) syms: *const NatSyms,
 }
 
-fn nat_job(ctx: *mut void, q: u32) {
+fn nat_job_w(ctx: *mut void, q: u32, wid: usize) {
     let c = unsafe &*(ctx as *const NatJobCtx);
-    nat_task(unsafe c.tasks[q as usize]);
+    nat_task(unsafe c.tasks[q as usize], unsafe &*c.syms, wid);
 }
 
 // Signature `sig` of body `b` as `wasmabi::classify` reads it: its counts and each parameter's and the
@@ -14389,10 +14255,26 @@ fn native_plan(
         null
     };
     let ipra_len = l.pkg.ipra_clob.len();
-    let syms = NatSyms {
-        free: UnsafeCell::<Vector<nat::ObjScratch>>::new(Vector::<nat::ObjScratch>::new()),
-        lock: UnsafeCell::<i32>::new(0),
-    };
+    let nw_nat = p.jobs.max(1) as usize;
+    let mut nat_slots = Vector::<Option<nat::ObjScratch>>::with_capacity(nw_nat);
+    for _ in 0..nw_nat {
+        nat_slots.push(Option::<nat::ObjScratch>::None);
+    }
+    let syms = NatSyms { slots: UnsafeCell::<Vector<Option<nat::ObjScratch>>>::new(nat_slots) };
+    // Weight each piece by total LIR instruction count (falls back to symbol count for data-only pieces)
+    // so heavy functions start first instead of tail-straggling at the end of codegen.
+    let mut pcost = Vector::<u64>::with_capacity(np);
+    for q in 0..np {
+        let fs = pfs.at(q);
+        let mut ic: u64 = 0;
+        for i in 0..fs.len() {
+            let d = l.pkg.syms[fs[i] as usize].def;
+            if d != lir_ir::NONE {
+                ic += l.pkg.bodies[d as usize].insts.len() as u64;
+            }
+        }
+        pcost.push(ic + fs.len() as u64 + pds.at(q).len() as u64 + 1);
+    }
     if use_ipra {
         let mut tasks = Vector::<NatTask>::with_capacity(np);
         for q in 0..np {
@@ -14413,7 +14295,6 @@ fn native_plan(
                     bytes: bytes.index_mut(q),
                     why: pwhys.index_mut(q),
                     ok: oks.index_mut(q),
-                    syms: &syms,
                     base: base,
                     key: pkeys.index_mut(q),
                     want: want[q],
@@ -14429,11 +14310,11 @@ fn native_plan(
                 },
             );
         }
-        // Order pieces bottom-up by piece-level SCC (largest first within each SCC).
+        // Order pieces bottom-up by piece-level SCC (largest instruction count first within each SCC).
         let mut sk = Vector::<u128>::with_capacity(np);
         for q in 0..np {
             let sc = l.pkg.ipra_scc[n + q] as u128;
-            let sz = (0xFFFFFFFFu64 - pfs.at(q).len() as u64) as u128;
+            let sz = (0xFFFFFFFFu64 - pcost[q].min(0xFFFFFFFFu64)) as u128;
             sk.push(sc << 64 | sz << 32 | q as u64);
         }
         sk.sort();
@@ -14500,65 +14381,56 @@ fn native_plan(
         }
         let mut g = sch::Jobs::from_edges(np, &edges, order);
         for q in 0..np {
-            g.cost.set(q, pfs.at(q).len() as u64 + 1);
+            g.cost.set(q, pcost[q]);
         }
-        let mut ctx = NatJobCtx { tasks: tasks.as_ptr() };
-        sch::run_jobs(&mut g, p.jobs, nat_job, &mut ctx, null);
+        g.sort_cost = true;
+        let mut ctx = NatJobCtx { tasks: tasks.as_ptr(), syms: &syms };
+        sch::run_jobs_workers(&mut g, p.jobs, nat_job_w, &mut ctx, null);
         if tuc_on {
             nat_ipra_write(&ipra_path, &ipra_prev, &l.pkg);
         }
-    } else {
-        // Largest first, for the balance of the pool.
-        let mut todo = Vector::<u64>::with_capacity(np);
+    } else if np != 0 {
+        let mut tasks = Vector::<NatTask>::with_capacity(np);
         for q in 0..np {
-            todo.push(0xFFFFFFFFu64 - pfs.at(q).len() as u64 << 32 | q as u64);
-        }
-        todo.sort();
-        let wg = psync::WaitGroup::new();
-        for k in 0..todo.len() {
-            let q = (todo[k] & 0xFFFFFFFF) as usize;
             // The module-level assembly goes into its part's first object.
             let text: *const String = if pnum[q] == 0 {
                 texts.at(ppart[q] as usize)
             } else {
                 &none
             };
-            let t = NatTask {
-                pk: pk,
-                os: p.build_target,
-                isa: p.arch,
-                fs: pfs.at(q),
-                ds: pds.at(q),
-                text: text,
-                bytes: bytes.index_mut(q),
-                why: pwhys.index_mut(q),
-                ok: oks.index_mut(q),
-                syms: &syms,
-                base: base,
-                key: pkeys.index_mut(q),
-                want: want[q],
-                want_h: want_h[q],
-                path: paths.at(q),
-                chash: chash.index_mut(q),
-                reuse: reuse.index_mut(q),
-                ipra_ptr: null,
-                ipra_len: 0,
-                piece: lir_ir::NONE,
-                my_scc: 0,
-                my_part: lir_ir::NONE,
-            };
-            if p.jobs == 1 || todo.len() == 1 {
-                nat_task(t);
-                continue;
-            }
-            wg.add(1);
-            let wgc = wg.clone();
-            launch || {
-                nat_task(t);
-                wgc.done();
-            };
+            tasks.push(
+                NatTask {
+                    pk: pk,
+                    os: p.build_target,
+                    isa: p.arch,
+                    fs: pfs.at(q),
+                    ds: pds.at(q),
+                    text: text,
+                    bytes: bytes.index_mut(q),
+                    why: pwhys.index_mut(q),
+                    ok: oks.index_mut(q),
+                    base: base,
+                    key: pkeys.index_mut(q),
+                    want: want[q],
+                    want_h: want_h[q],
+                    path: paths.at(q),
+                    chash: chash.index_mut(q),
+                    reuse: reuse.index_mut(q),
+                    ipra_ptr: null,
+                    ipra_len: 0,
+                    piece: lir_ir::NONE,
+                    my_scc: 0,
+                    my_part: lir_ir::NONE,
+                },
+            );
         }
-        wg.wait_masked();
+        let mut g = sch::Jobs::independent(np);
+        for q in 0..np {
+            g.cost.set(q, pcost[q]);
+        }
+        g.sort_cost = true;
+        let mut ctx = NatJobCtx { tasks: tasks.as_ptr(), syms: &syms };
+        sch::run_jobs_workers(&mut g, p.jobs, nat_job_w, &mut ctx, null);
     }
     // Per part, its first piece (the pieces of a part are adjacent); a piece's reason it does not compile is
     // its part's.
@@ -14738,20 +14610,12 @@ unsafe extend BcSlot as Send {}
 /// the item measurement read every slot after the stage. At most `cap` slots exist (`live`), one per
 /// worker: a job that waits on the evaluator's lock holds its slot, and the job its worker runs
 /// meanwhile waits for a returned one (`freed`) instead of filling a new one's memos and scratch.
-struct BcPool {
-    pub(package) idle: Vector<BcSlot>,
-    pub(package) unleased: usize,
-    pub(package) reported: bool,
-    pub(package) live: usize,
-    pub(package) cap: usize,
-}
-
 struct BcStage {
     pub(package) p: *mut loader::Package,
     pub(package) jobs: *const Vector<BcJob>,
     pub(package) outs: *mut Option<Box<diag::Errors>>, // per item
-    pub(package) slots: *const psync::Mutex<BcPool>,
-    pub(package) freed: *const psync::Condvar, // a slot went back to `slots`
+    pub(package) slots: *const UnsafeCell<Vector<Option<BcSlot>>>, // one pinned slot per worker, zero locks
+    pub(package) mod_left: *mut u32, // per module: remaining borrow chunks (atomic; last releases)
     pub(package) master: *mut irl::Keep, // null = discard the lowerings
     pub(package) nbodies: *const usize, // per module, its function and closure bodies (`module_bodies`)
     pub(package) validate: bool,
@@ -14765,43 +14629,15 @@ fn bc_slot_new(p: *const loader::Package) BcSlot {
     return s;
 }
 
-// The guard lives exactly as long as these bodies: a job never holds the pool lock while it runs. A
-// waiting job holds no slot and no lock, and every slot's job runs on to its end and gives it back.
-fn bc_slot_take(pool: &psync::Mutex<BcPool>, freed: &psync::Condvar, p: *const loader::Package) BcSlot {
-    let mut g = pool.lock();
-    assert(g.unleased != 0, "each borrow job leases one slot");
-    while g.idle.len() == 0 && g.live == g.cap {
-        freed.wait_masked(&g);
-    }
-    g.unleased -= 1;
-    switch g.idle.pop() {
-        Some(s) => {
-            return s;
-        },
-        _ => {},
-    }
-    g.live += 1;
-    return bc_slot_new(p);
-}
-
-fn bc_slot_give(pool: &psync::Mutex<BcPool>, freed: &psync::Condvar, slot: BcSlot) {
-    let mut g = pool.lock();
-    if g.unleased != 0 || g.reported {
-        g.idle.push(slot);
-        freed.notify_one();
-    }
-}
-
-fn bc_job(ctx: *mut void, j: u32) {
+fn bc_job_w(ctx: *mut void, j: u32, wid: usize) {
     let st = unsafe &*(ctx as *const BcStage);
     let p = unsafe &mut *st.p;
     let job = *(unsafe &*st.jobs).at(j as usize);
     let m = job.m as usize;
     let pkg = st.p;
-    // One slot per job in flight (`cemit_seed_task`): a job preempted while it holds one would make its
-    // worker's next job lease another, whose memos and scratch fill again.
     prt::preempt_mask_enter();
-    let mut slot = bc_slot_take(unsafe &*st.slots, unsafe &*st.freed, st.p);
+    let slot_cell = unsafe &mut *((*(*st.slots).get()).as_mut_ptr() + wid);
+    let mut slot = replace(slot_cell, Option::<BcSlot>::None).unwrap_or(bc_slot_new(st.p));
     let ts = slot.ctx.st.pr.start();
     let mm = &mut p.modules[m];
     let src = mm.source.as_str().ptr() as *const char;
@@ -14821,7 +14657,9 @@ fn bc_job(ctx: *mut void, j: u32) {
         slot.ctx.keep = if p.jobs == 1 {
             st.master
         } else {
-            keep.reserve(unsafe st.nbodies[m]);
+            let chunk_n = (job.hi - job.lo) as usize;
+            let res_n = (unsafe st.nbodies[m]).min(chunk_n * 2 + 8);
+            keep.reserve(res_n);
             &mut keep
         };
     }
@@ -14875,8 +14713,12 @@ fn bc_job(ctx: *mut void, j: u32) {
     }
     keep.clear();
     slot.keep = keep;
-    bc_slot_give(unsafe &*st.slots, unsafe &*st.freed, slot);
+    *slot_cell = Some(slot);
     prt::preempt_mask_exit();
+    // Only the last finishing chunk of module `m` marks IR ready and releases its syntax arena.
+    if unsafe atomic::sub_u32(unsafe (st.mod_left + m), 1, 3) != 1 {
+        return;
+    }
     // The module's Core IR is ready. Its body syntax stays until the instance graph has evaluated
     // the per-instance static_asserts (`graph_inst_asserts`).
     p.set_module_states(m, loader::IS_IR_READY);
@@ -14891,14 +14733,29 @@ fn bc_job(ctx: *mut void, j: u32) {
     }
 }
 
-/// The borrow jobs: one per module with syntax, its items in source order. A lazy module's bodies
-/// lower in `bc_std_closure` instead.
+/// The borrow jobs: one per module with syntax, splitting large modules into ~64-item chunks when
+/// running in parallel so giant modules saturate all workers. A lazy module's bodies lower in
+/// `bc_std_closure` instead.
+const BC_CHUNK: u32 = 64;
+
 fn bc_jobs(p: &loader::Package, out: &mut Vector<BcJob>) {
+    let split = p.jobs != 1;
     for m in 0..p.modules.len() {
         if !p.modules.at(m).has_ast || p.bc_lazy(m) {
             continue;
         }
-        out.push(BcJob { m: m as u32, lo: p.idx().mod_items[m], hi: p.idx().mod_items[m + 1] });
+        let lo0 = p.idx().mod_items[m];
+        let hi0 = p.idx().mod_items[m + 1];
+        if !split || hi0 - lo0 <= BC_CHUNK + BC_CHUNK / 2 {
+            out.push(BcJob { m: m as u32, lo: lo0, hi: hi0 });
+            continue;
+        }
+        let mut lo = lo0;
+        while lo < hi0 {
+            let hi = (lo + BC_CHUNK).min(hi0);
+            out.push(BcJob { m: m as u32, lo: lo, hi: hi });
+            lo = hi;
+        }
     }
 }
 
@@ -14995,7 +14852,8 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
         }
     }
     let kp = unsafe &mut *st.master;
-    let mut slot = bc_slot_take(unsafe &*st.slots, unsafe &*st.freed, st.p);
+    let slot_cell = unsafe &mut *(*(*st.slots).get()).as_mut_ptr();
+    let mut slot = replace(slot_cell, Option::<BcSlot>::None).unwrap_or(bc_slot_new(st.p));
     slot.ctx.keep = st.master;
     slot.ctx.validate = st.validate;
     slot.ow.shared = st.memos;
@@ -15133,7 +14991,7 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
     }
     slot.bodies = bodies;
     slot.ctx.keep = null;
-    bc_slot_give(unsafe &*st.slots, unsafe &*st.freed, slot);
+    *slot_cell = Some(slot);
 }
 
 // The hash of the name function `node` of module `m` declares.
@@ -15375,6 +15233,7 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
     for m in 0..n {
         gp.cost.set(m, p.modules[m].source.len() as u64);
     }
+    gp.sort_cost = true;
     sch::run_jobs(&mut gp, p.jobs, bc_pre_job, &mut pre, null);
     p.mod_refs = refs;
     p.mod_refs_w = w;
@@ -15412,17 +15271,12 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
     for _ in 0..ni {
         outs.push(Option::<Box<diag::Errors>>::None);
     }
-    let slots = psync::Mutex::<BcPool>::new(
-        BcPool {
-            idle: Vector::<BcSlot>::new(),
-            // The lazy modules' closure leases one more (`bc_std_closure`).
-            unleased: jobs.len() + (p.lazy_std && keep != null) as usize,
-            reported: p.icost_on || stdlib::getenv("SC_BORROW_STATS") != null,
-            live: 0,
-            cap: (p.jobs as usize).min(8).max(1),
-        },
-    );
-    let freed = psync::Condvar::new();
+    let nw_bc = p.jobs.max(1) as usize;
+    let mut bc_slots_vec = Vector::<Option<BcSlot>>::with_capacity(nw_bc);
+    for _ in 0..nw_bc {
+        bc_slots_vec.push(Option::<BcSlot>::None);
+    }
+    let slots = UnsafeCell::<Vector<Option<BcSlot>>>::new(bc_slots_vec);
     // The memos the jobs share: built once the types the stage starts with are known.
     let memos = if par {
         Some(bfx::SharedMemos::new(p))
@@ -15451,12 +15305,18 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
     let stream_release = allow_early_release && keep != null && !testing && !has_pending_eval && stdlib::getenv(
         "SC_LIR_EVAL",
     ) == null && stdlib::getenv("SC_FACTS_CHECK") == null && p.can_release_bodies_early();
+    let mut mod_left = Vector::<u32>::new();
+    mod_left.resize_default(n);
+    for j in 0..jobs.len() {
+        let mj = jobs[j].m as usize;
+        mod_left.set(mj, mod_left[mj] + 1);
+    }
     let mut st = BcStage {
         p: p,
         jobs: &jobs,
         outs: outs.index_mut(0),
         slots: &slots,
-        freed: &freed,
+        mod_left: mod_left.as_mut_ptr(),
         master: keep,
         nbodies: bodies.as_ptr(),
         validate: stdlib::getenv("SC_BC_VALIDATE") != null,
@@ -15468,22 +15328,23 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
     };
     let mut g = sch::Jobs::independent(jobs.len());
     for j in 0..jobs.len() {
-        // The memory gate's estimate: the module's source bytes, several times over for its IR. The
-        // work's: the source bytes.
-        g.est.set(j, p.modules[jobs[j].m as usize].source.len() as u64 * 8);
-        g.cost.set(j, p.modules[jobs[j].m as usize].source.len() as u64);
+        let mj = jobs[j].m as usize;
+        let tot_it = (p.idx().mod_items[mj + 1] - p.idx().mod_items[mj]).max(1) as u64;
+        let ch_it = (jobs[j].hi - jobs[j].lo).max(1) as u64;
+        let share = (p.modules[mj].source.len() as u64 * ch_it + tot_it - 1) / tot_it;
+        g.est.set(j, share * 8);
+        g.cost.set(j, share);
     }
+    g.sort_cost = true;
     let ctl = tctl::Ctl::new(tctl::budget_from_env());
     // The serial path's slot records the measurement (SC_ITEM_STATS).
     if p.icost_on {
         let mut s0 = bc_slot_new(p);
         s0.ctx.st.all = true;
-        let mut g0 = slots.lock();
-        g0.idle.push(s0);
-        g0.live = 1;
+        unsafe (*slots.get()).set(0, Some(s0));
     }
     st0.pr.stop(bfi::BP_SETUP, ts);
-    sch::run_jobs(&mut g, p.jobs, bc_job, &mut st, &ctl);
+    sch::run_jobs_workers(&mut g, p.jobs, bc_job_w, &mut st, &ctl);
     let tf = st0.pr.start();
     if par {
         set_stage_locks(p, false);
@@ -15515,18 +15376,23 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
     }
     st0.pr.stop(bfi::BP_SETUP, tf);
     {
-        // Every slot's probe folds into one report; the retained-capacity line reads the first
-        // slot (the serial path's only one).
-        let mut pool = slots.lock();
-        let all = &mut pool.idle;
+        // Every worker slot's probe folds into one report; the retained-capacity line reads the
+        // first populated slot (the serial path's only one).
+        let all = unsafe &mut *slots.get();
         let mut st9 = st0;
+        let mut first: usize = all.len();
         for i in 0..all.len() {
-            st9.merge(&all.at(i).ctx.st);
+            if let Some(sl) = all.at(i) {
+                st9.merge(&sl.ctx.st);
+                if first == all.len() {
+                    first = i;
+                }
+            }
         }
-        if all.len() != 0 {
-            bc_stats_print(&st9, &all.at(0).ctx);
+        if first < all.len() {
+            let c0 = all.index_mut(first).as_mut().unwrap();
+            bc_stats_print(&st9, &c0.ctx);
             if p.icost_on {
-                let c0 = all.index_mut(0);
                 p.icost_bc = replace(&mut c0.ctx.st.body_ns, Vector::<u64>::new());
                 p.icost_lw = replace(&mut c0.ctx.st.lower_ns, Vector::<u64>::new());
             }
@@ -16827,24 +16693,11 @@ struct ApStage {
     pub(package) p: *mut loader::Package,
     pub(package) jobs: *const Vector<BcJob>,
     pub(package) outs: *mut Option<Box<diag::Errors>>, // per item
-    pub(package) engines: *mut Vector<Box<iri::Interp>>, // idle private engines, under `elock`
-    pub(package) unleased: *mut usize, // jobs that have not taken an engine yet, under `elock`
-    pub(package) elock: *mut i32,
+    pub(package) engines: *const UnsafeCell<Vector<Option<Box<iri::Interp>>>>, // one pinned engine per worker
     pub(package) ran0: *const Set<u64>, // the master's `ran0` as the stage starts, which the master grows during it
 }
 
-fn ap_engine_take(st: &ApStage) Box<iri::Interp> {
-    unsafe sc_runtime::sc_rt_spin_lock(st.elock);
-    assert(unsafe *st.unleased != 0, "each always-panics job takes one engine");
-    unsafe *st.unleased -= 1;
-    switch (unsafe &mut *st.engines).pop() {
-        Some(e) => {
-            unsafe sc_runtime::sc_rt_spin_unlock(st.elock);
-            return e;
-        },
-        _ => {},
-    }
-    unsafe sc_runtime::sc_rt_spin_unlock(st.elock);
+fn ap_engine_new(st: &ApStage) Box<iri::Interp> {
     let mut cev = iri::interp_new(st.p);
     let master = (unsafe (&*st.p).cir) as *mut iri::Interp;
     cev.all_typed = true;
@@ -16858,32 +16711,24 @@ fn ap_engine_take(st: &ApStage) Box<iri::Interp> {
     return Box::new(cev);
 }
 
-// An engine returned after every job has taken one has no next job: its counters and fold failures
-// join the master's and it is freed at once.
-fn ap_engine_give(st: &ApStage, e: Box<iri::Interp>) {
-    unsafe sc_runtime::sc_rt_spin_lock(st.elock);
-    if unsafe *st.unleased != 0 {
-        (unsafe &mut *st.engines).push(e);
-        unsafe sc_runtime::sc_rt_spin_unlock(st.elock);
-        return;
-    }
-    unsafe sc_runtime::sc_rt_spin_unlock(st.elock);
-    unsafe (*((unsafe (&*st.p).cir) as *mut iri::Interp)).st_absorb(e.get());
-}
-
-fn ap_job(ctx: *mut void, j: u32) {
+fn ap_job_w(ctx: *mut void, j: u32, wid: usize) {
     let st = unsafe &*(ctx as *const ApStage);
     let p = unsafe &mut *st.p;
     let job = *(unsafe &*st.jobs).at(j as usize);
     let m = job.m as usize;
     let a = p.module_ast_const(m as ModuleId);
     let serial = p.jobs == 1;
-    let mut own = Vector::<Box<iri::Interp>>::new();
     let cev: *mut iri::Interp = if serial {
         p.cir as *mut iri::Interp
     } else {
-        own.push(ap_engine_take(st));
-        own.index_mut(0).deref_mut()
+        let slot = unsafe (*(*st.engines).get()).index_mut(wid);
+        if slot.is_none() {
+            *slot = Some(ap_engine_new(st));
+        }
+        switch slot {
+            Some(e) => e.deref_mut(),
+            None => null,
+        }
     };
     for k in job.lo as usize..job.hi as usize {
         let it = p.sched.by_node[k] as usize;
@@ -16903,14 +16748,6 @@ fn ap_job(ctx: *mut void, j: u32) {
         }
         if errs.errors.len() != 0 {
             *unsafe &mut *(st.outs + it) = Some(Box::new(errs));
-        }
-    }
-    if !serial {
-        switch own.pop() {
-            Some(e) => {
-                ap_engine_give(st, e);
-            },
-            _ => {},
         }
     }
 }
@@ -18062,24 +17899,19 @@ fn check_always_panics(p: &mut loader::Package, only_mod: i32) {
         // and dedup canonically in report_fold_errs.
         set_stage_locks(p, true);
     }
-    let mut engines = Vector::<Box<iri::Interp>>::new();
-    let mut unleased = jobs.len();
-    let mut elock: i32 = 0;
+    let nw_ap = p.jobs.max(1) as usize;
+    let mut eng_vec = Vector::<Option<Box<iri::Interp>>>::with_capacity(nw_ap);
+    for _ in 0..nw_ap {
+        eng_vec.push(Option::<Box<iri::Interp>>::None);
+    }
+    let engines = UnsafeCell::<Vector<Option<Box<iri::Interp>>>>::new(eng_vec);
     let mut ran0 = Set::<u64>::new();
     if par {
         for k in unsafe (*cirp).ran0.iter() {
             ran0.insert(*k);
         }
     }
-    let mut st = ApStage {
-        p: p,
-        jobs: &jobs,
-        outs: outs.index_mut(0),
-        engines: &mut engines,
-        unleased: &mut unleased,
-        elock: &mut elock,
-        ran0: &ran0,
-    };
+    let mut st = ApStage { p: p, jobs: &jobs, outs: outs.index_mut(0), engines: &engines, ran0: &ran0 };
     // A probe is speculative: the types it touches are no use by the program, which emission reads
     // from the modules' `used` records.
     let mut marks = Vector::<u64>::with_capacity(n);
@@ -18088,17 +17920,24 @@ fn check_always_panics(p: &mut loader::Package, only_mod: i32) {
     }
     let mut g = sch::Jobs::independent(jobs.len());
     for j in 0..jobs.len() {
-        g.cost.set(j, p.modules[jobs[j].m as usize].source.len() as u64);
+        let mj = jobs[j].m as usize;
+        let tot_it = (p.idx().mod_items[mj + 1] - p.idx().mod_items[mj]).max(1) as u64;
+        let ch_it = (jobs[j].hi - jobs[j].lo).max(1) as u64;
+        g.cost.set(j, (p.modules[mj].source.len() as u64 * ch_it + tot_it - 1) / tot_it);
     }
-    sch::run_jobs(&mut g, p.jobs, ap_job, &mut st, null);
+    g.sort_cost = true;
+    sch::run_jobs_workers(&mut g, p.jobs, ap_job_w, &mut st, null);
     if par {
         set_stage_locks(p, false);
     }
     for m in 0..n {
         p.modules[m].ast.get_mut().used_rollback(marks[m]);
     }
-    for i in 0..engines.len() {
-        unsafe (*cirp).st_absorb(engines.at(i).get());
+    let ev = unsafe &*engines.get();
+    for i in 0..ev.len() {
+        if let Some(e) = ev.at(i) {
+            unsafe (*cirp).st_absorb(e.get());
+        }
     }
     for m in 0..n {
         let mut errs = diag::Errors::new();

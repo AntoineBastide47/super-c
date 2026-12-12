@@ -1141,7 +1141,7 @@ pub(package) const fn has_k(op: u8) bool {
 const CTRL_EMPTY: u8 = 0x80;
 const WIDE_K_MASK: u64 = 1u64 << T_INT as u64 | 1u64 << T_CALL as u64 | 1u64 << T_AGG as u64;
 const OWN_BITTY_MASK: u64 = 1u64 << T_DIV as u64 | 1u64 << T_REM as u64 | 1u64 << T_BAND as u64 | 1u64 << T_BOR as u64 | 1u64 << T_BXOR as u64 | 1u64 << T_SHL as u64 | 1u64 << T_SHR as u64 | 1u64 << T_BNOT as u64 | 1u64 << T_CAST as u64 | 1u64 << T_ORD as u64 | 1u64 << T_CLZ as u64 | (1u64 << (T_FMID - T_FADD + 1) as u64) - 1 << T_FADD as u64;
-const OWN_HEAVY_MASK: u64 = 1u64 << T_DIV as u64 | 1u64 << T_REM as u64 | (1u64 << (T_FMID - T_FADD + 1) as u64) - 1 << T_FADD as u64;
+const OWN_FLOAT_MASK: u64 = (1u64 << (T_FMID - T_FADD + 1) as u64) - 1 << T_FADD as u64;
 const UNDER_BITTY_MASK: u64 = 1u64 << T_ADD as u64 | 1u64 << T_SUB as u64 | 1u64 << T_MUL as u64 | 1u64 << T_NEG as u64 | 1u64 << T_LT as u64 | 1u64 << T_LE as u64 | 1u64 << T_EQ as u64 | 1u64 << T_NE as u64 | 1u64 << T_NOT as u64 | 1u64 << T_AND as u64 | 1u64 << T_OR as u64;
 const HEAVY_PROP_UN_MASK: u64 = 1u64 << T_NEG as u64 | 1u64 << T_NOT as u64 | 1u64 << T_BNOT as u64 | 1u64 << T_CAST as u64 | 1u64 << T_CLZ as u64;
 const HEAVY_PROP_BIN_MASK: u64 = 1u64 << T_ADD as u64 | 1u64 << T_SUB as u64 | 1u64 << T_MUL as u64 | 1u64 << T_BAND as u64 | 1u64 << T_BOR as u64 | 1u64 << T_BXOR as u64 | 1u64 << T_SHL as u64 | 1u64 << T_SHR as u64 | 1u64 << T_ORD as u64 | 1u64 << T_LT as u64 | 1u64 << T_LE as u64 | 1u64 << T_EQ as u64 | 1u64 << T_NE as u64 | 1u64 << T_AND as u64 | 1u64 << T_OR as u64;
@@ -1161,7 +1161,7 @@ pub(package) struct Terms {
     pub(package) args: Vector<u32>,
     pub(package) nvars: u32,
     // Per term bitflags: bit 0 = bitty (bit/shift/cast/div/rem/ord/float/nonlinear mul),
-    // bit 1 = heavy nonlinear (div/rem/float/nonlinear mul, routed to the bounded heavy BitsPool tier).
+    // bit 1 = float (eagerly blasted without CEGAR abstraction; routed to the heavy BitsPool tier up front).
     pub(package) bitty: Vector<u8>,
     // Whether a constant of at least 2^120 in magnitude or a >=128-bit variable was created since `clear`:
     // selects 576-bit simplex rationals immediately instead of capping at 256 bits.
@@ -1571,7 +1571,7 @@ extend Terms {
         let mul_const = op == T_MUL && (self.ref_at(a).op == T_INT || self.ref_at(b).op == T_INT);
         let opb = 1u64 << op as u64;
         let own = (OWN_BITTY_MASK & opb) != 0 || op == T_MUL && !mul_const;
-        let own_h = (OWN_HEAVY_MASK & opb) != 0 || op == T_MUL && !mul_const;
+        let own_f = (OWN_FLOAT_MASK & opb) != 0;
         let child_m: u8 = if (HEAVY_PROP_BIN_MASK & opb) != 0 {
             self.bitty[a as usize] | self.bitty[b as usize]
         } else if (HEAVY_PROP_UN_MASK & opb) != 0 {
@@ -1583,7 +1583,7 @@ extend Terms {
         if own || (UNDER_BITTY_MASK & opb) != 0 && (child_m & 1) != 0 {
             fl |= 1;
         }
-        if own_h || (child_m & 2) != 0 {
+        if own_f || (child_m & 2) != 0 {
             fl |= 2;
         }
         self.bitty.push(fl);
