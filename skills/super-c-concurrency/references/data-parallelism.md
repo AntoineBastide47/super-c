@@ -20,11 +20,26 @@ let total = parallel::reduce(v[0..n], fn() i64 { return 0; },
 parallel;`, `usize` index). The `fn(..) + Send + Sync` bound rejects data races because a
 mutated capture is `&mut`, which is not `Sync`.
 
+## Provably Disjoint Writes in `parallel for` (`std::parallel::disjoint`)
+
+`lower_parallel_for` (`src/hir/lower.spc`) proves disjoint element writes to captured mutable
+containers implementing `DisjointBuf` (`SliceMut<T>`, `Vector<T, A>`, `Array<T, N>`,
+`StaticVector<T, N>`) and lowers proven writes through a hoisted `DisjointWrite<T>` handle so
+borrowck accepts race-free parallel mutation while still rejecting aliasing borrows:
+
+- **Affine / strided:** `buf[a * i + b]` with loop-invariant `a > 0` and disjoint residues `b` (including reverse `n - 1 - i`).
+- **Tiled nested loops:** `for j in 0..W { buf[i * S + j] = ...; }` where `0 <= W <= S` (proven constant or identical invariant variable).
+- **Distinct witness (`Distinct<usize>`):** `buf[idx[i]]` where `idx` is a verified `Distinct<usize>` (`Distinct::check` validates uniqueness in O(n log n) while preserving input order).
+- **Disjoint ranges (`DisjointRanges<usize>`):** `let (lo, hi) = rs[i]; for j in lo..hi { buf[j] = ...; }` where `rs` is a verified `DisjointRanges<usize>`.
+- **Combinators:** `disjoint::scatter`, `disjoint::for_ranges`, and `disjoint::for_tiles` expose the same patterns as library helpers.
+
 Also available: `parallel::chunks_mut`, `parallel::sections` (fork-join via `Sections::add`),
-and `*_with` variants taking `Options` (`grain_size`, schedule). Calls split into at most 4
-chunks per worker and 1 chunk per 16 units (or per `grain_size` when non-zero; set
-`grain_size: 1` for a few heavy units). `chunks_mut` uses 1 window per grain; `sections`
-claims 1 section per chunk.
+and `*_with` variants taking `Options` (`grain_size`, schedule). `Static` splits into at most 4
+chunks per worker (`Dynamic` and `Guided` into at most 1 chunk per worker) and 1 chunk per 16
+units (or per `grain_size` when non-zero; set `grain_size: 1` for a few heavy units). Chunk 0
+runs inline on the caller while remaining chunks dispatch via a stack-allocated job buffer (up
+to 64 submitted jobs) and a lockless task-aware latch. `chunks_mut` uses 1 window per grain;
+`sections` claims 1 section per chunk.
 
 ## `inline for`
 

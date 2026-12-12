@@ -303,8 +303,9 @@ const fn addr_bucket(addr: *const void) usize {
     return (((addr as usize >> 4) as u64).wrapping_mul(0x9E3779B97F4A7C15u64) >> 64 - BUCKET_BITS) as usize;
 }
 
-// The layout std/parallel/sync.spc's `LotBucket` reads.
-@align(64)
+// The layout std/parallel/sync.spc's `LotBucket` reads. 128-byte aligned so adjacent buckets never
+// false-share on Apple Silicon's 128-byte cache lines.
+@align(128)
 @ordered
 struct MutexBucket {
     pub lock: i32,
@@ -520,6 +521,7 @@ extern "C" "sched.h" {
 extern "C" "errno.h" {
     const EINTR: i32 = 4;
     const ENOMEM: i32 = 12;
+    const EFAULT: i32 = 14;
     const EINVAL: i32 = 22;
     @platform(macos | ios)
     const ETIMEDOUT: i32 = 60;
@@ -751,51 +753,48 @@ pub fn sc_rt_thread_yield() {
     unsafe sched_yield();
 }
 
-// ---- POSIX parking lot ----------------------------------------------------------------------------
-// Every parked thread is a record in a static bucket (picked by the word's address) naming the word it
-// waits on and the thread's own RETAINED parker (a mutex and condvar in thread-local storage, built by the
-// thread's first park and never freed), so an unpark wakes exactly the threads waiting on that word.
-//
-// The record lives in the parking thread's frame. Anyone but its owner reads it only under the bucket's
-// spinlock, and only while linked: an unparker unlinks it under that lock, takes the parker pointer with
-// it, and signals the parker after the lock is released; the owner, once it has stopped sleeping,
-// re-takes the lock to unlink the record itself, and if it finds the record already unlinked it waits for
-// the signal that must be coming, so it never leaves the call (and its frame) while an unparker is still
-// about to signal it. `sc_rt_unpark_all` walks its private chain of unlinked records outside the lock,
-// reading each record before signalling its owner, sound for the same reason. A bounded wait that ends by
-// its deadline claims nothing: a wake sent to a word nobody waits on is dropped, as the futex contract
-// says, and the caller re-checks its own condition.
-// The C objects stay zero until the parker initializes them on its first park.
-@platform(macos | ios | linux | android)
-struct Parker {
-    pub m: pthread_mutex_t,
-    pub cv: pthread_cond_t,
-    pub signaled: i32, // under `m`: one pending wake, consumed by the sleep it ends
-    pub ready: i32, // owner-only: `m` and `cv` are initialized
+// ---- Native OS futex parking (macOS os_sync_wait_on_address, Linux SYS_futex) ----------------------
+// Direct kernel compare-and-wait on the 32-bit word: zero user-space locks, zero per-thread mutex/condvar
+// allocations, and zero syscalls when a wake lands before the wait enters the kernel.
+@platform(macos | ios)
+const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32;
+
+@platform(macos | ios)
+extern "C" {
+    fn os_sync_wait_on_address(addr: *mut void, value: u64, size: usize, flags: u32) i32;
+    fn os_sync_wait_on_address_with_timeout(
+        addr: *mut void,
+        value: u64,
+        size: usize,
+        flags: u32,
+        clockid: u32,
+        timeout_ns: u64,
+    ) i32;
+    fn os_sync_wake_by_address_any(addr: *mut void, size: usize, flags: u32) i32;
+    fn os_sync_wake_by_address_all(addr: *mut void, size: usize, flags: u32) i32;
 }
 
-@platform(macos | ios | linux | android)
-struct Pnode {
-    pub addr: *mut i32,
-    pub p: *mut Parker,
-    pub next: *mut Pnode,
-    pub linked: i32, // under the bucket lock: cleared by whoever unlinks the record
+@platform(linux | android)
+extern "C" {
+    fn syscall(number: isize, ...) isize;
 }
 
-@platform(macos | ios | linux | android)
-@align(64)
-struct ParkBucket {
-    pub lock: i32,
-    pub head: *mut Pnode,
-    pub tail: *mut Pnode,
-}
+@platform(linux | android)
+@arch(x86_64)
+const SYS_FUTEX: isize = 202;
+
+@platform(linux | android)
+@arch(aarch64)
+const SYS_FUTEX: isize = 98;
+
+@platform(linux | android)
+const FUTEX_WAIT_PRIVATE: isize = 128;
+
+@platform(linux | android)
+const FUTEX_WAKE_PRIVATE: isize = 129;
 
 @platform(macos | ios | linux | android)
-static mut PARK_LOT: [ParkBucket; 64] = [ParkBucket { lock: 0, head: null, tail: null }; 64];
-
-@platform(macos | ios | linux | android)
-@thread_local
-static mut PARKER: Parker = Parker { signaled: 0, ready: 0 };
+static mut G_PARKED: usize = 0;
 
 // Timed waits measure the monotonic clock, so a wall-clock step moves no timeout. Linux binds each
 // condvar to CLOCK_MONOTONIC; Darwin has no such attribute and waits a relative span instead.
@@ -840,181 +839,141 @@ fn cond_wait_until(c: *mut pthread_cond_t, m: *mut pthread_mutex_t, deadline: &t
     return unsafe pthread_cond_timedwait(c, m, deadline);
 }
 
-// Unlink `n` from bucket `b`; the caller holds the bucket lock and `n` is linked after `prev` (null: first).
-@platform(macos | ios | linux | android)
-fn lot_unlink(b: usize, prev: *mut Pnode, n: *mut Pnode) {
-    if prev != null {
-        unsafe (*prev).next = unsafe (*n).next;
-    } else {
-        unsafe PARK_LOT[b].head = unsafe (*n).next;
-    }
-    if unsafe PARK_LOT[b].tail == n {
-        unsafe PARK_LOT[b].tail = prev;
-    }
-    unsafe (*n).linked = 0;
-}
-
-// Sleep on the calling thread's parker until it is signalled; `deadline` (absolute, monotonic) bounds the
-// sleep. Reports whether a signal was consumed.
-@platform(macos | ios | linux | android)
-fn parker_sleep(p: *mut Parker, deadline: *const timespec) bool {
-    let m = unsafe &mut (*p).m;
-    let c = unsafe &mut (*p).cv;
-    unsafe pthread_mutex_lock(m);
-    while unsafe (*p).signaled == 0 {
-        if deadline != null {
-            if cond_wait_until(c, m, unsafe &*deadline) == ETIMEDOUT {
-                break;
-            }
-        } else {
-            unsafe pthread_cond_wait(c, m);
-        }
-    }
-    let got = unsafe (*p).signaled != 0;
-    unsafe (*p).signaled = 0;
-    unsafe pthread_mutex_unlock(m);
-    return got;
-}
-
-@platform(macos | ios | linux | android)
-fn parker_signal(p: *mut Parker) {
-    let m = unsafe &mut (*p).m;
-    unsafe pthread_mutex_lock(m);
-    unsafe (*p).signaled = 1;
-    unsafe pthread_cond_signal(unsafe &mut (*p).cv);
-    unsafe pthread_mutex_unlock(m);
-}
-
 /// Park while `*word == expected` until an unpark of `word` or, for `timeout_ns >= 0`, the deadline;
 /// `timeout_ns < 0` waits forever. Wakeups may be spurious: re-check the condition in a loop. The
 /// unparker publishes the new state to `*word` before unparking, and an unpark reads nothing through the
 /// address: the word may be in a frame the waiter has already left.
-@platform(macos | ios | linux | android)
+@platform(macos | ios)
 pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
     if unsafe atomic::load_i32(word, ACQUIRE) != expected {
         return;
     }
-    let me = (unsafe &mut PARKER) as *mut Parker;
-    if unsafe (*me).ready == 0 {
-        unsafe pthread_mutex_init(unsafe &mut (*me).m, null);
-        cond_init_mono(unsafe &mut (*me).cv);
-        unsafe (*me).ready = 1;
-    }
-    let b = addr_bucket(word);
-    let mut node = Pnode { addr: word, p: me, next: null, linked: 1 };
-    let n = (&mut node) as *mut Pnode;
-    let lock = (unsafe &mut PARK_LOT[b].lock) as *mut i32;
-    unsafe sc_rt_spin_lock(lock);
-    // Re-checked under the lock: an unparker publishes the new state before it takes this lock, so a
-    // change that raced the first load is seen here and a change after this point finds the record queued.
-    if unsafe atomic::load_i32(word, ACQUIRE) != expected {
-        unsafe sc_rt_spin_unlock(lock);
-        return;
-    }
-    if unsafe PARK_LOT[b].tail != null {
-        unsafe (*PARK_LOT[b].tail).next = n;
-    } else {
-        unsafe PARK_LOT[b].head = n;
-    }
-    unsafe PARK_LOT[b].tail = n;
-    unsafe sc_rt_spin_unlock(lock);
-    let mut ts = timespec { tv_sec: 0, tv_nsec: 0 };
-    let mut deadline: *const timespec = null;
-    if timeout_ns >= 0 {
-        ts = mono_deadline(timeout_ns);
-        deadline = &ts;
-    }
-    if parker_sleep(me, deadline) {
-        return; // the unparker unlinked the record before signalling
-    }
-    // Timed out (or woke without a signal). Take the record back, unless an unparker got to it first:
-    // then its signal is on the way, and this frame must stay until it lands.
-    unsafe sc_rt_spin_lock(lock);
-    if unsafe (*n).linked != 0 {
-        let mut prev: *mut Pnode = null;
-        let mut c = unsafe PARK_LOT[b].head;
-        while c != n {
-            prev = c;
-            c = unsafe (*c).next;
+    let val = (expected as u32) as u64;
+    let _ = unsafe atomic::add_usize(&mut G_PARKED, 1, RELAXED);
+    if timeout_ns < 0 {
+        loop {
+            let rc = unsafe os_sync_wait_on_address(word, val, 4, 0);
+            if rc >= 0 {
+                break;
+            }
+            let e = errno::errno();
+            if e != EINTR && e != EFAULT {
+                break;
+            }
+            if unsafe atomic::load_i32(word, ACQUIRE) != expected {
+                break;
+            }
         }
-        lot_unlink(b, prev, n);
-        unsafe sc_rt_spin_unlock(lock);
+    } else if timeout_ns > 0 {
+        let deadline = sc_rt_now_ns() + timeout_ns as u64;
+        loop {
+            let now = sc_rt_now_ns();
+            if now >= deadline {
+                break;
+            }
+            let rc = unsafe os_sync_wait_on_address_with_timeout(
+                word,
+                val,
+                4,
+                0,
+                OS_CLOCK_MACH_ABSOLUTE_TIME,
+                deadline - now,
+            );
+            if rc >= 0 {
+                break;
+            }
+            let e = errno::errno();
+            if e == ETIMEDOUT {
+                if sc_rt_now_ns() >= deadline {
+                    break;
+                }
+            } else if e != EINTR && e != EFAULT {
+                break;
+            }
+            if unsafe atomic::load_i32(word, ACQUIRE) != expected {
+                break;
+            }
+        }
+    }
+    let _ = unsafe atomic::sub_usize(&mut G_PARKED, 1, RELAXED);
+}
+
+/// Park while `*word == expected` until an unpark of `word` or, for `timeout_ns >= 0`, the deadline;
+/// `timeout_ns < 0` waits forever. Wakeups may be spurious: re-check the condition in a loop.
+@platform(linux | android)
+pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
+    if unsafe atomic::load_i32(word, ACQUIRE) != expected {
         return;
     }
-    unsafe sc_rt_spin_unlock(lock);
-    parker_sleep(me, null);
+    let _ = unsafe atomic::add_usize(&mut G_PARKED, 1, RELAXED);
+    if timeout_ns < 0 {
+        loop {
+            let rc = unsafe syscall(SYS_FUTEX, word, FUTEX_WAIT_PRIVATE, expected as isize, null, null, 0);
+            if rc == 0 || errno::errno() != EINTR {
+                break;
+            }
+            if unsafe atomic::load_i32(word, ACQUIRE) != expected {
+                break;
+            }
+        }
+    } else if timeout_ns > 0 {
+        let deadline = sc_rt_now_ns() + timeout_ns as u64;
+        loop {
+            let now = sc_rt_now_ns();
+            if now >= deadline {
+                break;
+            }
+            let rem = (deadline - now) as i64;
+            let ts = timespec { tv_sec: rem / 1000000000, tv_nsec: (rem % 1000000000) as isize };
+            let rc = unsafe syscall(SYS_FUTEX, word, FUTEX_WAIT_PRIVATE, expected as isize, &ts, null, 0);
+            if rc == 0 {
+                break;
+            }
+            let e = errno::errno();
+            if e == ETIMEDOUT {
+                if sc_rt_now_ns() >= deadline {
+                    break;
+                }
+            } else if e != EINTR {
+                break;
+            }
+            if unsafe atomic::load_i32(word, ACQUIRE) != expected {
+                break;
+            }
+        }
+    }
+    let _ = unsafe atomic::sub_usize(&mut G_PARKED, 1, RELAXED);
 }
 
 /// Wake one thread parked on `word`.
-@platform(macos | ios | linux | android)
+@platform(macos | ios)
 pub unsafe fn sc_rt_unpark_one(word: *mut i32) {
-    let b = addr_bucket(word);
-    let lock = (unsafe &mut PARK_LOT[b].lock) as *mut i32;
-    let mut p: *mut Parker = null;
-    unsafe sc_rt_spin_lock(lock);
-    let mut prev: *mut Pnode = null;
-    let mut c = unsafe PARK_LOT[b].head;
-    while c != null {
-        if unsafe (*c).addr == word {
-            p = unsafe (*c).p;
-            lot_unlink(b, prev, c);
-            break;
-        }
-        prev = c;
-        c = unsafe (*c).next;
-    }
-    unsafe sc_rt_spin_unlock(lock);
-    if p != null {
-        parker_signal(p);
-    }
+    let _ = unsafe os_sync_wake_by_address_any(word, 4, 0);
+}
+
+/// Wake one thread parked on `word`.
+@platform(linux | android)
+pub unsafe fn sc_rt_unpark_one(word: *mut i32) {
+    let _ = unsafe syscall(SYS_FUTEX, word, FUTEX_WAKE_PRIVATE, 1 as isize, null, null, 0);
 }
 
 /// Wake every thread parked on `word`.
-@platform(macos | ios | linux | android)
+@platform(macos | ios)
 pub unsafe fn sc_rt_unpark_all(word: *mut i32) {
-    let b = addr_bucket(word);
-    let lock = (unsafe &mut PARK_LOT[b].lock) as *mut i32;
-    let mut mine: *mut Pnode = null; // the unlinked records, chained through their own `next`
-    unsafe sc_rt_spin_lock(lock);
-    let mut prev: *mut Pnode = null;
-    let mut c = unsafe PARK_LOT[b].head;
-    while c != null {
-        let nx = unsafe (*c).next;
-        if unsafe (*c).addr == word {
-            lot_unlink(b, prev, c);
-            unsafe (*c).next = mine;
-            mine = c;
-        } else {
-            prev = c;
-        }
-        c = nx;
-    }
-    unsafe sc_rt_spin_unlock(lock);
-    while mine != null {
-        // Read before the signal: the owner leaves (and its frame with it) only once signalled.
-        let nx = unsafe (*mine).next;
-        let p = unsafe (*mine).p;
-        parker_signal(p);
-        mine = nx;
-    }
+    let _ = unsafe os_sync_wake_by_address_all(word, 4, 0);
 }
 
-/// Threads parked in the parking lot, each with a record an unpark of its word finds: for a test that
-/// must wait until its threads are asleep. Zero on a backend that keeps no records (Windows, wasm).
+/// Wake every thread parked on `word`.
+@platform(linux | android)
+pub unsafe fn sc_rt_unpark_all(word: *mut i32) {
+    let _ = unsafe syscall(SYS_FUTEX, word, FUTEX_WAKE_PRIVATE, 2147483647 as isize, null, null, 0);
+}
+
+/// Threads parked in the kernel wait: for a test that must wait until its threads are asleep.
+/// Zero on a backend that keeps no records (Windows, wasm).
 @platform(macos | ios | linux | android)
 pub fn sc_rt_parked() usize {
-    let mut n: usize = 0;
-    for b in 0..BUCKETS {
-        let lock = (unsafe &mut PARK_LOT[b].lock) as *mut i32;
-        unsafe sc_rt_spin_lock(lock);
-        let mut c = unsafe PARK_LOT[b].head;
-        while c != null {
-            n += 1;
-            c = unsafe (*c).next;
-        }
-        unsafe sc_rt_spin_unlock(lock);
-    }
-    return n;
+    return unsafe atomic::load_usize(&mut G_PARKED, RELAXED);
 }
 
 // ---- POSIX stacks -------------------------------------------------------------------------------

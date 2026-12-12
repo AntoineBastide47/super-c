@@ -10509,7 +10509,6 @@ fn xd_rows(
         };
     }
     wg.wait_masked();
-    prt::shutdown();
 }
 
 // The name declaration `dl` (one C declaration of a prototype header) declares: a typedef's last
@@ -18111,9 +18110,6 @@ pub(package) fn lint_package(
     // Kept so the report-only passes execute the checked bodies instead of lowering their own.
     let mut lkeep = irl::Keep::new();
     p.ok = borrowck_all(p, &mut lkeep, false, false) && p.ok;
-    if p.jobs != 1 {
-        prt::shutdown();
-    }
     Global::trim();
     if !p.ok {
         return 1;
@@ -18752,12 +18748,6 @@ pub(package) fn run_package(
     // kept, and lowers any other one it needs.
     p.lazy_std = true;
     p.ok = borrowck_all(p, &mut irkeep, testing, true) && p.ok;
-    // Release the pool as soon as the one parallel stage is done: the test runner FORKS after
-    // this, and a forked child inherits the pool's state but none of its worker threads. (Also
-    // what keeps the leak gate green.)
-    if p.jobs != 1 {
-        prt::shutdown();
-    }
     Global::trim();
     if !p.ok {
         return 1;
@@ -19035,10 +19025,6 @@ pub(package) fn run_package(
         if tstat {
             eprint("prove facts: {} bounds, {} binop, {} assert, {} switch\n", n_chk, n_bin, n_asrt, n_sw);
         }
-        // The proofs restart the pool; release it again before any test-runner fork.
-        if p.jobs != 1 {
-            prt::shutdown();
-        }
         Global::trim();
         stage_ms(tstat, &mut tp0, "phase prove");
     }
@@ -19202,10 +19188,6 @@ pub(package) fn run_package(
     p.opt_rep = null;
     if p.ok && orep.on && !orep.write(&p.opt_report) {
         p.ok = false;
-    }
-    // The emission frontier restarted the pool; release it again before any test-runner fork.
-    if p.jobs != 1 {
-        prt::shutdown();
     }
     report_fold_errs(p);
     if !p.ok {

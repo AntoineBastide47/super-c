@@ -37,71 +37,45 @@ IPv4 or IPv6, with every failure a `Result<T, IoError>`.
 Every platform: kqueue on macOS, epoll on Linux, select() on Windows (sockets only there,
 at most FD_SETSIZE parked at once).
 
-**Reactor contract** (`std/parallel/io.spc`). The reactor thread alone touches the
-per-descriptor records (a table indexed by descriptor number, never freed while the
-reactor runs) and the waiter lists; tasks reach it through a lock-free command list. A
-wait is a node in the waiting task's frame, published by the park hand-off, linked and
-unlinked by the reactor, and carrying the park token the reactor claims exactly like a
-timer or a cancellation does. The one-shot operating-system registration is idempotent
-and thread-safe, so the publishing worker registers the interest itself just before it
-publishes: the readiness event is what wakes the reactor, an arm costs no wake of its
-own, and an event that finds no waiter marks the record so the next arm in that
-direction registers again. That event can also be delivered and consumed BEFORE the
-arm's push lands (the reactor drains commands, then events, then sleeps), and the
-one-shot it consumed may have been the arm's own even when it woke other waiters: the
-reactor counts every event it delivers (`Reactor.events`, atomic) and stamps the
-descriptor's record with the count; the worker reads the count before registering and
-keeps it in the node, wakes a sleeping reactor when the count moved between its
-registration and its push (the sleep protocol's sequentially consistent order makes the
-two checks cover each other), and `do_arm` registers the direction again when the
-record's stamp is newer than the node's snapshot. Without this a lost arm sits until an
-unrelated wake: a 30 s timer in a test, never in a program with no timers, which is how
-the reactor echo programs hung on CI. Interests are never removed one by one. A wait that ends by
-any other reason (deadline, cancel, shutdown) parks once more until the reactor
-acknowledges the node's removal, so no reference to a frame outlives it and the
-operating system never holds a pointer. Read and write waits on one descriptor are two
-lists. A registration adds its direction on every backend: epoll keeps one mask per
-descriptor and a modification replaces it, so the poller registers the union of the bits
-registered since the descriptor's last event, and a registration never drops the other
-direction or its queued event. Several waiters in
-one direction are all woken by its event and each retries. Every `net` handle closes through
-`io::close`, which first excludes the close from every registration in flight (on macOS
-a `close` overlapping a `kevent` registration of the same socket wedges both threads in
-the kernel for good, and the process stays unkillable in state `?E` until a reboot, so do
-not run wedge experiments casually; registering threads count themselves into per-slot counters and
-back off while a close is pending), then reports the close to the reactor before the
-exclusion ends, so the first arm on a file that reuses the number follows the report (a
-report pushed after the exclusion once settled that arm as not ready): the record's
-generation moves on, every wait on the number settles as not ready at once, and an arm
-whose registration raced the close registers again and fails. The exclusion also holds
-while the reactor is stopping; once it has left, a close is a plain close. The leaving
-mark (`G_USERS`, a count of close calls and park hand-offs, at -1) is cleared by compare-and-swap in `shutdown` and in the next
-reactor's builder, never by a store: a closer counted in while no reactor runs keeps its
-count, where a store once let its count out leave -1 under a running reactor, whose stop
-then waited for good (`closes_racing_the_reactor_start_keep_their_count`). A descriptor closed with
-a raw `close(2)` instead gets none of this: its waiters run to their deadlines, and on
-macOS the close itself may wedge. Its next file is registered afresh by the next arm.
-`wait_until` reports `false` when the deadline passed, the wait was cancelled, the
-reactor is shutting down or the descriptor cannot be watched (a closed number, a number
-the reactor's own poller or wake pipe now holds, the Windows set limit); a descriptor the poller cannot watch at all (a regular file under
-epoll) reports ready.
-`io::shutdown()` settles every pending wait as not ready, keeps acknowledging until no
-admitted wait remains and every counted user has finished, then joins the thread; a later
-wait starts a fresh reactor. `commit_arm` and `commit_disarm` count in before publishing
-and count out after their last wake-pipe access. A resumed task can clear its wait before
-that publishing worker finishes, so wait records alone do not protect the poller.
-`io::pending_waits()` counts wait records, which exist before a wait is admitted and
-registered (zero when every task has left its wait), so a test must not treat a count
-as proof that the reactor registered the wait;
-`io_stats()` returns arm, disarm, registration, poll, event, wake and batch counters when
-`IO_STATS` in `io.spc` is true, and zeros otherwise.
+**Reactor contract** (`std/parallel/io.spc`, `ffi/sc_io.spc`). The reactor thread alone touches
+the per-descriptor records (a table indexed by descriptor number, never freed while the reactor
+runs) and the waiter lists; tasks reach it through a lock-free command list. A wait is a node in
+the waiting task's frame, published by the park hand-off, linked and unlinked by the reactor, and
+carrying the park token the reactor claims like a timer or cancellation does. `EV_MAX` is 256
+events per poll, and `Poller.wake_pending` coalesces concurrent `sc_io_wake` calls on POSIX so at
+most one write hits the wake pipe/eventfd per poll cycle.
 
-Measured reactor decisions: registration by the reactor per arm (a pipe wake per arm) cost
-6% of all-thread cycles on the echo lanes, so the worker registers. A global live-wait
-counter put cross-core line traffic on every wait and, kept in the reactor record, a
-use-after-free window, so the stopping reactor scans the task registry's wait records
-instead (`admit`). Plain echo lanes stay 1.4% to 2.2% above the earlier reactor in cycles
-at flat wall time; accepted.
+- **Registration paths by backend:** On macOS/iOS (`kqueue`), `commit_arm` pushes the command
+  lock-free with zero `kevent` syscalls and wakes the reactor if sleeping; `reactor_main` batches
+  up to `EV_MAX` one-shot `EV_ADD | EV_ONESHOT` entries into a single `sc_io_wait_batch` syscall
+  under `reg_enter`/`reg_leave` (flushing overflow batches into dedicated `fevs`/`fgens` buffers
+  so blocking-poll events are never clobbered), avoiding multi-worker contention on XNU's
+  `kqlock`. On Linux/Android (`epoll`) and Windows (`select`), `commit_arm` registers one-shot
+  interest directly before pushing the command (using `Reactor.events` stamps to catch events
+  that fire before the push lands and re-arming when stale); `epoll` tracks the union of bits
+  registered since the last event so neither direction drops the other.
+- **Close and lifetime exclusion:** Interests are never removed one by one. A wait ending by
+  deadline, cancel, or shutdown parks until the reactor acknowledges removal, so no reference to
+  a frame outlives it. Every `net` handle closes through `io::close`, which excludes the close
+  from in-flight registrations (`reg_enter`/`reg_leave`; on macOS an overlapping `close` and
+  `kevent` on the same socket wedges both threads in the kernel) and pushes the close report
+  before leaving exclusion, advancing the record's generation and settling pending waits as not
+  ready. The leaving mark (`G_USERS`, on a 128-byte aligned line `G_USERS_LINE`, set to `-1` at
+  shutdown) is cleared by CAS in `shutdown` and reactor startup, never by a store
+  (`closes_racing_the_reactor_start_keep_their_count`). A raw `close(2)` bypasses this exclusion.
+- **Return values and shutdown:** `wait_until` reports `false` on deadline, cancellation,
+  shutdown, or unwatchable descriptors (closed, internal poller/wake fds checked via
+  `sc_io_is_internal` or `sc_io_set`, Windows `FD_SETSIZE` limit); descriptors epoll cannot watch
+  (regular files) report ready. `io::shutdown()` settles all waits as not ready, drains until no
+  admitted wait or counted user remains, and joins the reactor thread. `io::pending_waits()`
+  counts wait records (not kernel registrations); `io_stats()` returns counters when `IO_STATS`
+  is true.
+
+Measured reactor decisions: batching kqueue one-shot registrations in `reactor_main` via
+`sc_io_wait_batch` eliminates XNU `kqlock` contention across worker threads under high fd
+concurrency, while epoll keeps direct worker registration to avoid a wake per arm. A global
+live-wait counter added cross-core traffic and a shutdown race, so stopping scans the task
+registry's wait records (`admit`).
 
 ## Blocking Calls
 
@@ -183,8 +157,10 @@ mixed compute-and-call load workers take one task per injection lock instead of 
 share; that is the queue's take policy, not the pool.
 
 Other measured pool decisions: an OS mutex for the queue spent fan-out in
-`__psynch_mutexwait`, so the queue keeps its spinlock. Shared parking-lot buckets per
-thread wake cost 7% of cycles on io_short; each thread keeps its own mutex and condvar.
+`__psynch_mutexwait`, so the queue keeps its spinlock. Each idle pool thread parks on its own
+inline 3-state futex word (`PThread.park`: `0` idle, `1` notified, `2` parked in kernel) via
+`sc_rt_park` / `sc_rt_unpark_one`, skipping the kernel unpark syscall when popped before
+entering the kernel wait and avoiding per-thread heap mutex/condvar allocation.
 The spinner's ceiling (`SPIN_MAX`): 8192 cost the mixed lane 12%, 128 made fan-out worse,
 no spinner made the round trip ten times slower, and an early yield of the pool lock cost
 the mixed lane 13%. The spinner covers one queued job: covering every job starved a burst

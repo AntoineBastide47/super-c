@@ -60,12 +60,14 @@ up there left every waiter queued behind it parked for good; the test
 worker. The arm64 spin hint is `isb` (`sc_rt_cpu_relax`); `Mutex<T>` keeps its lock word
 inline (no per-lock heap allocation).
 
-Parking an OS thread retains a little: on POSIX, one parker (a mutex, a condvar and a
-flag) per thread that has parked at least once, held for that thread's life so a waker
-can always reach it, plus a fixed bucket table. Windows parks through `WaitOnAddress`
-and retains nothing. Wait records themselves live in the parking frame and are not
-retained; `sc_rt_parked()` counts them, so a test can wait until its plain threads are
-asleep (zero on Windows, which keeps no records; pool workers sleep elsewhere).
+OS-thread parking uses native futex primitives directly on the waiter's 4-byte wake word
+(`os_sync_wait_on_address` / `os_sync_wake_by_address_*` on macOS/iOS, `SYS_futex`
+`FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE` on Linux/Android, `WaitOnAddress` /
+`WakeByAddress*` on Windows), retaining no per-thread heap parker. `MutexBucket` entries are
+128-byte aligned to avoid false sharing across hash buckets. Wait records live in the parking
+frame; `sc_rt_parked()` counts threads parked in kernel waits on POSIX (zero on Windows and
+wasm). `Condvar::wait_raw_ex_unlock` lets lock-free callers (such as bounded `Channel<T>`)
+skip mutex re-acquisition when a coroutine wake already unlinked its wait node (`WR_NOTIFY`).
 
 For `Mutex`, `RwLock`, `Channel`, `WaitGroup`, `Condvar`, and `Arc` API syntax, see
 [primitives.md](primitives.md).
@@ -76,12 +78,26 @@ For channel construction and method signatures, see [primitives.md](primitives.m
 contracts:
 - A borrow sent into a channel is stored in it: the channel, its senders, and its receivers
   hold it, so a `Channel<&i32>` cannot outlive what was sent (same for `Mutex<&T>`).
-- **One allocation:** handle count, state lock, ring state, wait queues, and inline ring live
-  in one block freed by the last handle; unbounded channels move to a doubling heap ring on
+- **One allocation and lock-free bounded MPMC ring:** bounded channels place handle counts,
+  cache-line-isolated Vyukov ring indices (`head`, `tail`) and inline `ChanSlot<T>` array (using
+  2-step turn numbers `2*pos` / `2*pos+1` / `2*(pos+cap)` for exact logical capacity down to
+  `cap == 1`), atomic `a_senders`/`a_receivers`/`a_closed`, and split cache-line-isolated
+  `send_lock`+`not_full` / `recv_lock`+`not_empty` wait queues in one block freed by the last
+  handle. Non-blocking sends and receives take no mutex; only slow-path parking/waking and
+  `select` touch the split side locks. Unbounded channels move to a doubling heap ring on
   growth and halve below 25% occupancy above 16 slots. ZST payloads use no ring.
-- **Batches wake what they can use:** `send_batch` and `recv_batch` acquire the lock once and
-  wake at most as many waiters as items delivered or slots freed; any remainder stays in order
-  in the caller's vector.
+- **Batches wake what they can use:** bounded `send_batch` and `recv_batch` claim slots with a
+  single CAS on the Vyukov ring, publish `seq` words in reverse (`fit-1` down to `0`) so peers
+  observe full batches together, and wake at most as many waiters as items delivered or slots freed
+  (unbounded channels take the state lock once); any remainder stays in order in the caller's vector.
+  Blocking lock-free sends/receives spin briefly (`LF_WAIT_SPINS`) when no waiters are queued before
+  locking the side wait mutex and parking; on AArch64, SeqCst `stlr`/`ldar` provides Dekker ordering
+  without a standalone `dmb ish` per item.
+- **Specialized channel patterns:**
+  - `std::parallel::oneshot`: single-delivery `Sender<T>` / `Receiver<T>` (`send`, `recv`, `recv_until`, `recv_timeout`, `try_recv`, `close`); dropping `Sender` wakes `Receiver` with `None`; dropping `Receiver` returns `Err(value)` to `send`.
+  - `std::parallel::watch`: latest-value coalescing `Sender<T>` / cloneable `Receiver<T>` (`send`, `get`, `get_and_update`, `has_changed`, `changed`, `changed_until`, `changed_timeout`, `subscribe`; requires `T: Send + Clone`).
+  - `std::parallel::broadcast`: bounded ring fan-out `Sender<T>` / `Receiver<T>` with backpressure (`send`, `send_until`, `send_timeout`, `try_send`, `recv`, `recv_until`, `recv_timeout`, `try_recv`, `subscribe`, `close`; dropping a lagging subscriber reclaims its slots and unblocks senders).
+  All three honor task cancellation and `task::within` scoped deadlines.
 
 ## select
 

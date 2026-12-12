@@ -303,19 +303,6 @@ fn task_stack_release_failure_is_fatal() {
 }
 
 @test(should_panic)
-fn scheduler_lock_allocation_failure_is_fatal() {
-    unsafe sc_runtime::sc_rt_fail_arm(sc_runtime::FAIL_ALLOC, 1); // the timer lock, first of all
-    launch || {};
-}
-
-@test(should_panic)
-fn scheduler_parker_allocation_failure_is_fatal() {
-    rt::set_worker_count(2);
-    unsafe sc_runtime::sc_rt_fail_arm(sc_runtime::FAIL_ALLOC, 4); // lock, parker 0 lock, cv; parker 1 lock
-    launch || {};
-}
-
-@test(should_panic)
 fn scheduler_without_any_worker_is_fatal() {
     rt::set_worker_count(1);
     unsafe sc_runtime::sc_rt_fail_arm(sc_runtime::FAIL_THREAD_CREATE, 1);
@@ -325,9 +312,9 @@ fn scheduler_without_any_worker_is_fatal() {
 @test(should_panic)
 fn worker_handle_allocation_failure_is_fatal() {
     rt::set_worker_count(1);
-    // The last allocation of a one-worker start-up: lock, parker lock, parker cv, then the worker's thread
-    // handle. (The worker's own context lives inline in its frame, so it is not an allocation here.)
-    unsafe sc_runtime::sc_rt_fail_arm(sc_runtime::FAIL_ALLOC, 4);
+    // The timer lock and futex parkers live inline (no heap allocation), so the first substrate allocation
+    // of a one-worker start-up is the worker's thread handle. Failing it leaves zero workers, which is fatal.
+    unsafe sc_runtime::sc_rt_fail_arm(sc_runtime::FAIL_ALLOC, 1);
     let wg = sync::WaitGroup::new();
     wg.add(1);
     let w = wg.clone();
@@ -335,6 +322,23 @@ fn worker_handle_allocation_failure_is_fatal() {
         w.done();
     };
     let _ = wg.wait_timeout(time::Duration::from_millis(500));
+}
+
+// Failing the second worker's thread-handle allocation leaves the first worker running cleanly.
+@test
+fn second_worker_handle_allocation_failure_keeps_first_worker() {
+    rt::set_worker_count(2);
+    unsafe sc_runtime::sc_rt_fail_arm(sc_runtime::FAIL_ALLOC, 2);
+    let wg = sync::WaitGroup::new();
+    wg.add(20);
+    for _i in 0..20 {
+        let w = wg.clone();
+        launch || {
+            w.done();
+        };
+    }
+    assert(wg.wait_timeout(time::Duration::from_secs(5)), "the surviving worker should drain the tasks");
+    rt::shutdown();
 }
 
 // A worker the OS refuses after others started: the pool runs on with the workers it has.

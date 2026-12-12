@@ -102,21 +102,19 @@ pub struct Admit {
 }
 
 // One pool thread. The creator publishes the handle into the record before the thread may take work;
-// an idle thread parks on `park` from the idle stack; retirement moves the record from `live` to
-// `retired`, whose handles a reap joins.
+// an idle thread parks on its futex word `park` (0 = empty, 1 = notified, 2 = parked) from the idle stack;
+// retirement moves the record from `live` to `retired`, whose handles a reap joins.
 @no_const
 pub struct PThread
     invariant self.next == null || Global::owns(self.next, sizeof(PThread), alignof(PThread))
 {
     pub handle: *mut void,
-    pub mtx: *mut void, // where this thread sleeps when idle: its own, so a wake is an uncontended
-    pub cv: *mut void, // lock and one signal that reaches exactly this thread
     next: *mut PThread, // the live list, then the retired list
     pub inext: *mut PThread, // the idle stack
     pub pool: *mut Pool,
     pub published: i32, // atomic: the handle is stored
-    pub park: i32, // atomic: 1 = popped from the idle stack with work to take
-    pub wakes: i32, // atomic: wakes a submitter still owes this thread (popped idle, signal not yet sent)
+    pub park: i32, // atomic: 0 = empty on idle stack, 1 = popped/notified, 2 = parked in kernel
+    pub wakes: i32, // atomic: wakes a submitter still owes this thread (popped while parked, unpark pending)
     pub covering: i32, // became the spinner when it released its last call (pool lock)
 }
 
@@ -365,14 +363,11 @@ fn reap(p: *mut Pool)
     unsafe (*p).reaped = unsafe (*p).reaped + n;
 }
 
-// Free thread record `t`, which no thread runs, with its lock and condition variable. Returns the next
-// record of its list.
+// Free thread record `t`, which no thread runs. Returns the next record of its list.
 fn free_thread(t: *mut PThread) *mut PThread
     requires Global::owns(t, sizeof(PThread), alignof(PThread))
     ensures |r| r == null || Global::owns(r, sizeof(PThread), alignof(PThread))
 {
-    unsafe sc_runtime::sc_rt_cond_free((*t).cv);
-    unsafe sc_runtime::sc_rt_mutex_free((*t).mtx);
     let nx = unsafe (*t).next;
     let mut g = Global {};
     unsafe g.dealloc(t, sizeof(PThread), alignof(PThread));
@@ -405,9 +400,12 @@ fn plan(p: *mut Pool) Post {
     if unsafe (*p).spinner != 0 && unsafe (*(*p).head).next == null {
         return post;
     }
-    let t = pop_idle(p);
+    let mut need_unpark = false;
+    let t = pop_idle(p, &mut need_unpark);
     if t != null {
-        post.wake = t;
+        if need_unpark {
+            post.wake = t;
+        }
         return post;
     }
     let n = unsafe (*p).live + unsafe (*p).starting;
@@ -422,29 +420,31 @@ fn plan(p: *mut Pool) Post {
     return post;
 }
 
-// Pop the most recently idle thread for a wake, or null. Caller holds the lock and owes the thread a
-// `wake_thread`. The signal may come only after the lock is released, from a worker the scheduler may
-// hold off for as long as it likes; meanwhile the thread may take work on its own timed wake, serve it,
-// and be retired and reaped. Every owed wake is counted, so the reap frees no record with one still due.
-fn pop_idle(p: *mut Pool) *mut PThread {
+// Pop the most recently idle thread for a wake, or null. Caller holds the lock. Swaps `park` to 1
+// (notified); sets `need_unpark = true` and increments `wakes` only if the thread had already entered
+// state 2 (parked in kernel), so an unpark syscall is skipped whenever the thread has not slept yet.
+fn pop_idle(p: *mut Pool, need_unpark: &mut bool) *mut PThread {
     let t = unsafe (*p).idle_head;
     if t == null {
+        *need_unpark = false;
         return null;
     }
     unsafe (*p).idle_head = unsafe (*t).inext;
     unsafe (*p).idle = unsafe (*p).idle - 1;
-    unsafe atomic::store_i32(&mut unsafe (*t).park, 1, 2);
-    let _ = unsafe atomic::add_i32(&mut unsafe (*t).wakes, 1, 2);
+    let was = unsafe atomic::swap_i32(&mut unsafe (*t).park, 1, 3);
+    if was == 2 {
+        let _ = unsafe atomic::add_i32(&mut unsafe (*t).wakes, 1, 2);
+        *need_unpark = true;
+    } else {
+        *need_unpark = false;
+    }
     return t;
 }
 
-// Wake a thread popped by `pop_idle` (`park` already set): the signal lands under its own lock, so a
-// thread between its check of `park` and its wait cannot miss it. The wake owed is paid off only once the
-// lock is released: until then the record must stay allocated, whatever the thread itself has done.
+// Wake a thread popped by `pop_idle` while parked in the kernel (`park` already set to 1). The owed wake
+// count keeps the record alive until `sc_rt_unpark_one` finishes.
 fn wake_thread(t: *mut PThread) {
-    unsafe sc_runtime::sc_rt_mutex_lock((*t).mtx);
-    unsafe sc_runtime::sc_rt_cond_signal((*t).cv);
-    unsafe sc_runtime::sc_rt_mutex_unlock((*t).mtx);
+    unsafe sc_runtime::sc_rt_unpark_one(&mut unsafe (*t).park);
     let _ = unsafe atomic::sub_i32(&mut unsafe (*t).wakes, 1, 3);
 }
 
@@ -464,12 +464,8 @@ fn post_run(p: *mut Pool, post: Post) {
 fn spawn_thread(p: *mut Pool) {
     let mut g = Global {};
     let t = (unsafe g.alloc(sizeof(PThread), alignof(PThread))) as *mut PThread;
-    let mtx = unsafe sc_runtime::sc_rt_mutex_new();
-    let cv = unsafe sc_runtime::sc_rt_cond_new();
     unsafe t[0] = PThread {
         handle: null,
-        mtx: mtx,
-        cv: cv,
         next: null,
         inext: null,
         pool: p,
@@ -479,10 +475,7 @@ fn spawn_thread(p: *mut Pool) {
         covering: 0,
     };
     let mut h: *mut void = null;
-    let mut rc: i32 = 12; // ENOMEM: a thread without its lock and condition variable is not started
-    if mtx != null && cv != null {
-        rc = unsafe sc_runtime::sc_rt_thread_create(&mut h, pool_main, t);
-    }
+    let rc = unsafe sc_runtime::sc_rt_thread_create(&mut h, pool_main, t);
     let delay = unsafe atomic::load_i64(&mut unsafe G_PUBLISH_DELAY_NS, 0);
     if rc == 0 && delay > 0 {
         sc_runtime::sc_rt_sleep_ns(delay);
@@ -566,23 +559,23 @@ fn admit_next(p: *mut Pool) {
 // Park this idle thread until it is handed work or the idle timeout passes. Caller holds the lock, which
 // is released across the park and held again on return; reports whether work was handed over.
 fn idle_park(p: *mut Pool, t: *mut PThread) bool {
-    unsafe atomic::store_i32(&mut unsafe (*t).park, 0, 0);
+    unsafe atomic::store_i32(&mut unsafe (*t).park, 0, 2);
     unsafe (*t).inext = unsafe (*p).idle_head;
     unsafe (*p).idle_head = t;
     unsafe (*p).idle = unsafe (*p).idle + 1;
     unlock(p);
     let deadline = runtime::deadline_after((unsafe atomic::load_i64(&mut unsafe G_IDLE_NS, 0)) as u64);
-    unsafe sc_runtime::sc_rt_mutex_lock((*t).mtx);
-    while unsafe atomic::load_i32(&mut unsafe (*t).park, 1) == 0 {
-        let now = platform::now_ns();
-        if now >= deadline {
-            break;
+    if unsafe atomic::cas_i32(&mut unsafe (*t).park, 0, 2, false, 4, 1) {
+        while unsafe atomic::load_i32(&mut unsafe (*t).park, 1) == 2 {
+            let now = platform::now_ns();
+            if now >= deadline {
+                break;
+            }
+            unsafe sc_runtime::sc_rt_park(&mut unsafe (*t).park, 2, (deadline - now) as i64);
         }
-        let _ = unsafe sc_runtime::sc_rt_cond_timedwait_ns((*t).cv, (*t).mtx, (deadline - now) as i64);
     }
-    unsafe sc_runtime::sc_rt_mutex_unlock((*t).mtx);
     lock(p);
-    if unsafe atomic::load_i32(&mut unsafe (*t).park, 1) != 0 {
+    if unsafe atomic::swap_i32(&mut unsafe (*t).park, 0, 1) == 1 {
         return true;
     }
     idle_unlink(p, t);
@@ -1388,8 +1381,11 @@ pub fn try_shutdown(grace_ns: u64) ShutdownReport {
         unsafe (*p).shutting = 1;
         // Idle threads: woken to find the pool closed and exit.
         while unsafe (*p).idle_head != null {
-            let t = pop_idle(p);
-            wake_thread(t);
+            let mut need_unpark = false;
+            let t = pop_idle(p, &mut need_unpark);
+            if need_unpark {
+                wake_thread(t);
+            }
         }
         // Admission waiters: woken to find the pool closed and run their calls themselves.
         let mut a = unsafe (*p).admit_head;

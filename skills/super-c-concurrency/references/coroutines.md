@@ -92,30 +92,42 @@ call into `std::parallel` from outside it must pass every argument that can hold
 parameter of its own function, else every fn value is reached. A closure built outside
 every task and handed to `data::range` from one is therefore reached.
 
-**Run queues.** Each worker owns a fixed ring (256 slots) that it appends to; the owner
-and thieves alike take from its head with a CAS, FIFO for everyone, and a thief takes half
-the ring in one claim. Every slot access is a relaxed atomic: a taker reads slots before
-its head CAS, a failed CAS discards them, and the atomic access is what keeps a delayed
-read of a refilled slot defined. Head-claim retries are bounded, after which the worker
-looks elsewhere. A full ring spills to the shared injection queue (a spinlock); yields go
-to a private per-worker queue. Every sixteenth dequeue serves the yield queue first and
-every sixty-first the injection queue, so a ring that never runs dry (a recursive producer)
-cannot starve either. One worker spins looking for work with a budget that doubles while
-spinning finds work and halves when it ends in a park (64 to 2048 iterations); the others
-give up after 512. A parked task's block carries a COUNT of park hand-off tails in flight,
-so a task that parks twice in a row (a wait, then a contended re-lock) is never recycled
-under the first tail. Completion, cancellation and spawn counts live per worker and fold
-into process-lifetime totals when a pool is destroyed. Scheduler counters (steals, failed
-probes, spills, wakes, parks, spin iterations, search cycles) compile in when `RT_STATS`
-in `std/parallel/runtime.spc` is true and read back through `runtime::sched_stats()`;
-they cost nothing otherwise. `RT_HOOKS` likewise compiles in `runtime::sched_hook_arm`,
-which delays whoever reaches a named point so a race window of nanoseconds becomes
-reproducible in a hunt (`ci/*_hunt.spc`). The scheduler's point is `HOOK_STEAL_READ`
-(between a thief's slot reads and its head claim); the lock's are `sync::HOOK_BEFORE_ENQUEUE`,
-`sync::HOOK_AFTER_POP` and `sync::HOOK_AFTER_RELEASE`, driven by `ci/mutex_hunt.spc`.
-A per-worker counter must fold into the process-lifetime total in `destroy_pool`; one that
-does not makes every runtime program abort at shutdown, the installed compiler included
-(recover with an older `super-c` binary).
+**Run queues.** Each worker owns a fixed ring (256 slots) plus an atomic stealable LIFO
+`runnext` slot on its first cache line. Hot spawn/wake chains land in `runnext` and run in
+L1 cache; displaced tasks enter the 256-slot ring, where the owner and thieves take from the
+head with an `AcqRel` CAS (FIFO, thieves taking half the ring in one claim, stealing `runnext`
+only when all FIFO rings are empty AND the victim's `tick` has stayed unchanged for
+`RN_STEAL_SPINS = 16` probes so active ping-pong/mutex handoffs stay L1-local). Every slot
+access is a relaxed atomic: a taker reads slots before its head CAS, a failed CAS discards
+them, and the atomic access keeps a delayed read of a refilled slot defined. Head-claim
+retries are bounded, after which the worker looks elsewhere. Off-pool submissions and
+full-ring spills go to a lock-free Vyukov bounded MPMC injection ring (`INJ_CAP = 16384`,
+separate 128-byte cache lines for `inj_tail` and `inj_head` + `inj_len`, overflowing to a
+locked list only above 16,384 queued tasks); yields go to a private per-worker queue. Every
+sixteenth dequeue serves the yield queue first and every sixty-first the injection queue, so
+a ring that never runs dry cannot starve either. `signal_work` checks a read-only `has_idle`
+mask before touching `s.spinning` (zero cache-line writes when all workers are active) and
+sets `SPIN_WAKING` into an inline 5-state futex `Parker` (`PK_WAKING`) to prevent
+thundering-herd wakes while allowing any already-awake worker entering `dequeue_runnable` to
+immediately upgrade `SPIN_WAKING -> SPIN_ACTIVE` without stalling behind kernel wake latency;
+`inject_chain` wakes up to `min(n, nw)` parked workers directly. One worker spins looking for
+work with an adaptive budget (64 to 2048 iterations); others stop after 512 (32 when freshly
+woken while another worker already covers). Free task-block recycling is sharded across 8
+cache-line-padded `PoolShard`s with thread-local task-ID batches, `TaskSlot.state` is a
+lock-free atomic word, and `timer_lock` is an inline 3-state futex lock (`0/1/2`, zero heap
+allocation) with `arm_timer` wakes and `promote_expired` publication issued outside the lock. A parked task's block carries a COUNT of park hand-off tails in flight,
+so a task that parks twice in a row (a wait, then a contended re-lock) is never recycled under
+the first tail. Completion, cancellation and spawn counts live per worker and fold into
+process-lifetime totals when a pool is destroyed. Scheduler counters (steals, failed probes,
+spills, wakes, parks, spin iterations, search cycles) compile in when `RT_STATS` in
+`std/parallel/runtime.spc` is true and read back through `runtime::sched_stats()`; they cost
+nothing otherwise. `RT_HOOKS` likewise compiles in `runtime::sched_hook_arm`, which delays
+whoever reaches a named point so a race window of nanoseconds becomes reproducible in a hunt
+(`ci/*_hunt.spc`). The scheduler's point is `HOOK_STEAL_READ` (between a thief's slot reads
+and its head claim); the lock's are `sync::HOOK_BEFORE_ENQUEUE`, `sync::HOOK_AFTER_POP` and
+`sync::HOOK_AFTER_RELEASE`, driven by `ci/mutex_hunt.spc`. A per-worker counter must fold into
+the process-lifetime total in `destroy_pool`; one that does not makes every runtime program
+abort at shutdown, the installed compiler included (recover with an older `super-c` binary).
 
 **Proved ownership.** The runtime's frees are proved (see the language skill's heap-proofs
 reference): the Scheduler's line-aligned worker and parker arrays through its invariant, the
@@ -128,17 +140,20 @@ finds the registry full (`REG_SEG_SIZE * REG_MAX_SEGS` live blocks) releases the
 the lists in this skill; measure again only with a new argument. Interleaved A/B results
 that set the current design:
 
-- Injection take (`take_injection`): a share proportional to the queue length over the
-  worker count, at most `BATCH_MAX`. A floor of three per lock cost 10% on
-  spawn_to_completion: the taker ran the extra tasks while other workers idled.
-- `Worker` keeps the ring, `head` and `tail` on its first line. `head` and `tail` on a line
-  of their own cost 12% (a push touches two lines); per-task counters on the ring's line
-  cost 10%. New counters go on the later lines.
-- `Scheduler` and task records are line-aligned (`CO_ALIGN`, `sched_alloc`, `co_alloc`, from
-  `Global` with that alignment). New `Scheduler` fields go last: a field inserted in the middle
-  moved the hot atomics and cost 37% on the spawn lane; `Scheduler.pad` keeps the offsets the
-  removed base pointers held, and the timer storage is a 16-byte `RawBuf` (pointer and count):
-  a 24-byte `Vector` there cost 1.5% on spawn_latency. Malloc-placed task records cost 5% to 40%.
+- Injection take (`take_injection`): takes `rem / nw` items (at most `BATCH_MAX`) with a single
+  CAS on the lock-free Vyukov ring `inj_head`, batch-publishing the excess into the local
+  deque with wake cascade when work remains. Keeping the share at `rem / nw` avoids regressing
+  static data parallelism and stack RSS; non-spinning workers do not poll `take_injection`
+  while spinning (`spins > 0`) so they do not contend on `inj_head`.
+- `Coroutine` keeps cold deadlock-diagnostic fields (`wait_holder`, `wait_aux_*`, `held_len`,
+  `held_locks`) at the end of the struct so normal spawns, switches, and parks stay on the hot
+  leading cache lines.
+- `Worker` keeps `runnext`, the ring pointer, `head` and `tail` on its first line; per-task
+  counters go on later lines.
+- `Scheduler` (`@ordered`) isolates hot atomics onto dedicated 128-byte cache lines (`inj_tail`,
+  `inj_head` + `inj_len`, `ovf_lock`, `spinning` + `shutting_down`, `timer_lock`), with inline
+  futex `Parker` records and 16-byte `RawBuf` timer storage. Keep new `Scheduler` fields off
+  the hot lines; task records are line-aligned (`CO_ALIGN`).
 - `STASH_MAX` is both the stash cap and the per-lock batch: a larger value halves pool
   lock traffic and doubles each worker's idle retention. Left at its value.
 - Idle-stack trim is rate-limited (`TRIM_INTERVAL_NS`): a trim on every park cost 22% on
