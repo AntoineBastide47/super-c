@@ -32,8 +32,9 @@
 // One wart: a range of two literals defaults to `Range<i32>`, so `0..1000` needs a `usize` bound;
 // `0..1000usize`, or the far more common `0..values.len()`.
 
+import atomic;
+import sc_runtime;
 import std::parallel::runtime as runtime;
-import std::parallel::sync as sync;
 import std::parallel::atomics as atomics;
 
 // Chunks per worker. More than one lets a worker that finishes early pick up another chunk, which is most of
@@ -43,6 +44,21 @@ const CHUNKS_PER_WORKER: usize = 4;
 // each chunk costs an enqueue, a wake and a job run whatever it holds, and sixteen trivial iterations do
 // not pay for that. Uneven work on a short range is what the Dynamic and Guided schedules are for.
 const MIN_UNITS_PER_CHUNK: usize = 16;
+// Stack-allocated ChunkJob buffer capacity: covers up to 65 chunks (chunk 0 runs inline on the caller) with
+// zero heap allocation on every call up to 16 workers at CHUNKS_PER_WORKER = 4.
+const STACK_JOBS: usize = 64;
+// Bounded spin iterations for an off-pool OS thread before blocking on the platform parker.
+const LATCH_OS_SPINS: i32 = 128;
+
+const LATCH_ACTIVE: i32 = 0;
+const LATCH_CORO: i32 = 1;
+const LATCH_OS: i32 = 2;
+const LATCH_DONE: i32 = 3;
+
+// Guards scoped `alloc::Stack` cleanup around an inline chunk on a plain thread that had no Stack region,
+// preventing nested `sc_rt_stk_enter` calls when a chunk invokes a nested `parallel::*`.
+@thread_local
+static mut TL_INLINE_STK: bool = false;
 
 /// How a parallel loop divides its index space.
 pub enum Schedule {
@@ -70,13 +86,17 @@ extend Options {
 // typed trampoline. `pub` on these types and functions is for linkage: those trampolines are
 // monomorphized in the caller's module. None of it is user-facing.
 
-/// The outstanding-chunk counter the caller waits on. Task-aware through `Condvar`: a calling coroutine
-/// parks, any other thread blocks. It lives in the caller's frame, which is sound because the caller does
-/// not return until the count reaches zero.
+/// Lockless outstanding-chunk counter the caller waits on. Task-aware: a calling coroutine parks directly
+/// through `runtime::park_current`, and a plain OS thread spins briefly then blocks via `sc_rt_park`.
+/// Lives in the caller's frame, which is sound because the caller does not return until the count reaches
+/// zero and the last chunk reads `co`/`token` (or `&oswake`) before waking.
 @no_const
 pub struct Latch {
-    pub left: sync::Mutex<i64>,
-    pub cv: sync::Condvar,
+    pub left: atomics::Atomic<i64>,
+    pub waiter: i32, // atomic: LATCH_ACTIVE / LATCH_CORO / LATCH_OS / LATCH_DONE
+    pub oswake: i32, // atomic: 0 parked, 1 woken (OS thread path)
+    pub co: *mut runtime::Coroutine,
+    pub token: u32,
 }
 
 /// One parallel call: where the work is, how it is claimed, and who to tell when a chunk ends.
@@ -172,19 +192,57 @@ pub unsafe fn finish(ce: *mut ChunkEnv) {
         // Ran inline: the caller is this thread.
         return;
     }
-    let lref = &unsafe (*l).left;
-    let mut g = lref.lock();
-    let mut zero = false;
-    {
-        let n = g.get_mut();
-        *n = *n - 1;
-        zero = *n == 0;
+    if likely(unsafe (*l).left.fetch_sub(1, atomics::MemoryOrder::AcqRel) != 1) {
+        return;
     }
-    if zero {
-        // Under the paired lock: it guards the condvar's wait queue.
-        let cvref = &unsafe (*l).cv;
-        cvref.notify_all();
+    let prev = unsafe atomic::swap_i32(&mut (*l).waiter, LATCH_DONE, 4);
+    if prev == LATCH_CORO {
+        let co = unsafe (*l).co;
+        let tok = unsafe (*l).token;
+        unsafe runtime::wake(co, tok);
+    } else if prev == LATCH_OS {
+        let word = &mut unsafe (*l).oswake;
+        unsafe atomic::store_i32(word, 1, 2);
+        unsafe sc_runtime::sc_rt_unpark_one(word);
     }
+}
+
+unsafe fn latch_commit_coro(arg: *mut void) {
+    let l = arg as *mut Latch;
+    if !unsafe atomic::cas_i32(&mut (*l).waiter, LATCH_ACTIVE, LATCH_CORO, false, 4, 1) {
+        let co = unsafe (*l).co;
+        let tok = unsafe (*l).token;
+        unsafe runtime::wake(co, tok);
+    }
+}
+
+unsafe fn latch_wait(l: *mut Latch) {
+    let co = runtime::current();
+    if co != null {
+        let tok = unsafe runtime::park_begin(co);
+        unsafe (*l).co = co;
+        unsafe (*l).token = tok;
+        // Masked (`cancellable = false`): chunks write into this frame, so the join must never unwind early.
+        let _ = unsafe runtime::park_current(tok, latch_commit_coro, l, false);
+        unsafe runtime::park_done(co);
+        return;
+    }
+    let mut spins: i32 = 0;
+    while spins < LATCH_OS_SPINS {
+        if unsafe atomic::load_i32(&mut (*l).waiter, 1) == LATCH_DONE {
+            return;
+        }
+        sc_runtime::sc_rt_cpu_relax();
+        spins = spins + 1;
+    }
+    runtime::ext_wait_enter();
+    runtime::replay_release();
+    if unsafe atomic::cas_i32(&mut (*l).waiter, LATCH_ACTIVE, LATCH_OS, false, 4, 1) {
+        while unsafe atomic::load_i32(&mut (*l).oswake, 1) == 0 {
+            unsafe sc_runtime::sc_rt_park(&mut (*l).oswake, 0, -1);
+        }
+    }
+    runtime::ext_wait_leave();
 }
 
 /// How many chunks a call over `total` units under `opts` will use: one is "run it inline on this
@@ -200,12 +258,21 @@ pub fn chunk_count(total: usize, opts: Options) usize {
     if runtime::in_job() {
         return 1;
     }
+    let nw = runtime::worker_count();
+    if nw <= 1 {
+        return 1;
+    }
     let per = if opts.grain_size == 0 {
         MIN_UNITS_PER_CHUNK
     } else {
         opts.grain_size
     };
-    let mut n = runtime::worker_count() * CHUNKS_PER_WORKER;
+    let per_worker = switch opts.schedule {
+        Static => CHUNKS_PER_WORKER,
+        Dynamic => 1usize,
+        Guided => 1usize,
+    };
+    let mut n = nw * per_worker;
     let by_units = (total + per - 1) / per;
     if n > by_units {
         n = by_units;
@@ -252,15 +319,22 @@ pub unsafe fn dispatch(total: usize, opts: Options, entry: fn(*mut void) void, s
         entry(&mut ce);
         return;
     }
+    let nw = runtime::worker_count();
     let mut grain = opts.grain_size;
     if grain == 0 {
-        // A few claims per chunk: responsive without thrashing the cursor.
-        grain = total / (nchunks * 2);
+        // A few claims per worker: responsive without thrashing the cursor.
+        grain = total / (nw * 8);
     }
     if grain == 0 {
         grain = 1;
     }
-    let mut latch = Latch { left: sync::Mutex::<i64>::new(nchunks as i64), cv: sync::Condvar::new() };
+    let mut latch = Latch {
+        left: atomics::Atomic::<i64>::new(nchunks as i64),
+        waiter: LATCH_ACTIVE,
+        oswake: 0,
+        co: null,
+        token: 0,
+    };
     let mut b = Batch {
         latch: &mut latch,
         shared: shared,
@@ -268,42 +342,62 @@ pub unsafe fn dispatch(total: usize, opts: Options, entry: fn(*mut void) void, s
         end: total,
         grain: grain,
         mode: mode,
-        nw: runtime::worker_count(),
+        nw: nw,
     };
     let bp = (&mut b) as *mut Batch;
-    // ONE allocation for every chunk: its job header and its descriptor side by side. The records are
-    // this frame's; the runtime reads a header only until the chunk's entry runs, and the join below
-    // outlives every chunk's last touch of the descriptor (`finish` is the last thing an entry does).
-    let mut g = Global {};
-    let jobs = (unsafe g.alloc(array_bytes::<ChunkJob>(nchunks), alignof(ChunkJob))) as *mut ChunkJob;
     let base = total / nchunks;
     let extra = total % nchunks;
-    let mut at: usize = 0;
-    for i in 0..nchunks {
+    let c0_n = if extra > 0 {
+        base + 1
+    } else {
+        base
+    };
+    let mut ce0 = ChunkEnv { batch: bp, lo: 0, hi: c0_n, idx: 0 };
+    let submit_n = nchunks - 1;
+    // Stack buffer for the common case (`submit_n <= STACK_JOBS`), heap fallback only for wide pools.
+    let mut stack_buf = Uninit::<Array<ChunkJob, STACK_JOBS>> { none: 0 };
+    let mut g = Global {};
+    let mut heap_jobs: *mut ChunkJob = null;
+    let jobs = if likely(submit_n <= STACK_JOBS) {
+        ((&mut stack_buf.value) as *mut Array<ChunkJob, STACK_JOBS>) as *mut ChunkJob
+    } else {
+        heap_jobs = (unsafe g.alloc(array_bytes::<ChunkJob>(submit_n), alignof(ChunkJob))) as *mut ChunkJob;
+        heap_jobs
+    };
+    let mut at: usize = c0_n;
+    for i in 1..nchunks {
         let mut n = base;
         if i < extra {
-            // Spread the remainder over the first chunks.
             n = n + 1;
         }
-        let j = unsafe (jobs + i);
+        let j = unsafe (jobs + (i - 1));
         unsafe (*j).env = ChunkEnv { batch: bp, lo: at, hi: at + n, idx: i };
         runtime::job_init(&mut unsafe (*j).run, entry, &mut unsafe (*j).env);
         at = at + n;
     }
-    runtime::submit_jobs(&mut unsafe jobs[0].run, sizeof(ChunkJob), nchunks);
-    {
-        let g2 = latch.left.lock();
-        while *g2.get() > 0 {
-            // Masked: the chunks write through pointers into this frame, so the join must never unwind
-            // early. A pending cancellation is observed after the last chunk lands.
-            latch.cv.wait_masked(&g2);
+    runtime::submit_jobs(&mut unsafe jobs[0].run, sizeof(ChunkJob), submit_n);
+    // Run chunk 0 inline on the caller while workers execute chunks `1..nchunks`. If a plain OS thread had
+    // no `alloc::Stack` region before this call, scope any temporary region chunk 0 creates so it is
+    // released when chunk 0 finishes rather than pinned to the caller thread until process exit.
+    let scoped_stk = runtime::current() == null && sc_runtime::sc_rt_stk_get() == null && !unsafe TL_INLINE_STK;
+    if scoped_stk {
+        unsafe TL_INLINE_STK = true;
+        unsafe sc_runtime::sc_rt_stk_enter(null);
+    }
+    entry(&mut ce0);
+    if scoped_stk {
+        let r = unsafe sc_runtime::sc_rt_stk_leave();
+        unsafe TL_INLINE_STK = false;
+        if r != null {
+            unsafe sc_runtime::sc_rt_stk_release(r);
         }
     }
-    unsafe g.dealloc(jobs, nchunks * sizeof(ChunkJob), alignof(ChunkJob));
-    // `latch` is auto-freed at scope exit (its mutex and condvar with it), which is safe only because no
-    // chunk touches it after the count reached zero, and once `raw_mutex_unlock` publishes the release it
-    // touches only memory that outlives the mutex (see `RawMutex`), so the last chunk's unlock cannot race
-    // this free.
+    if unsafe atomic::load_i32(&mut latch.waiter, 1) != LATCH_DONE {
+        unsafe latch_wait(&mut latch);
+    }
+    if unlikely(heap_jobs != null) {
+        unsafe g.dealloc(heap_jobs, submit_n * sizeof(ChunkJob), alignof(ChunkJob));
+    }
 }
 
 // Index-parallel loop.
@@ -568,6 +662,13 @@ pub fn reduce_with<T, A, MK: fn() A + Send + Sync, FOLD: fn(A, &T) A + Send + Sy
     if nslots == 0 {
         // Nothing to fold.
         return make();
+    }
+    if nslots == 1 {
+        let mut acc = make();
+        for i in 0..n {
+            acc = fold(acc, &unsafe items[i]);
+        }
+        return acc;
     }
     let mut g = Global {};
     let out = (unsafe g.alloc(array_bytes::<A>(nslots), alignof(A))) as *mut A;

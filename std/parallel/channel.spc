@@ -1,5 +1,6 @@
-// A multi-producer / multi-consumer channel: a ring buffer guarded by a mutex, with waiting `send`/`recv`,
-// deadline variants, and non-blocking `try_*`. Import with `import std::parallel::channel;`.
+// A multi-producer / multi-consumer channel: a lock-free Vyukov bounded MPMC ring for bounded channels
+// (with a mutex + dual-mode condvar slow path only when waiting or selecting) and a mutex-guarded growable
+// ring for unbounded / zero-sized channels. Import with `import std::parallel::channel;`.
 //
 // A `Channel<T>` vends cloneable `Sender<T>` and `Receiver<T>` handles; move them into tasks (`launch`) or
 // threads. A `bounded(n)` channel makes `send` wait while the buffer is full: that backpressure is the
@@ -11,13 +12,14 @@
 // Every wait is task-aware, because it goes through `sync::Condvar`: a coroutine parks and its worker moves
 // on to another task, so a program may have far more blocked senders and receivers than worker threads.
 //
-// A channel is ONE allocation: the handle count, the lock, the state, both wait queues and, for a bounded
-// channel, the ring itself share a block that lives until the last handle drops, so the header and the
-// first slots share cache lines and construction costs one `malloc`. An unbounded channel starts on the
-// same inline ring and moves to a heap ring when it outgrows it. A zero-sized payload has no ring at all.
-// Every wait node lives in the waiting task's frame, so an operation allocates nothing.
+// A channel is ONE allocation: the handle count, the lock-free Vyukov head/tail lines, the slow-path lock,
+// state, both wait queues and, for a bounded channel, the slot ring itself share a block that lives until
+// the last handle drops, so construction costs one `malloc`. An unbounded channel starts on an inline ring
+// and moves to a heap ring when it outgrows it. A zero-sized payload has no ring at all. Every wait node
+// lives in the waiting task's frame, so an operation allocates nothing.
 
 import atomic;
+import sc_runtime;
 import std::parallel::sync as sync;
 import std::parallel::atomics as atomics;
 import std::time;
@@ -31,10 +33,26 @@ pub enum SendResult<T> {
     Rejected(T),
 }
 
+// Outcome of one lock-free bounded push attempt: sent, ring full (payload returned), or closed/no receivers.
+enum LfPush<T> {
+    Pushed,
+    Full(T),
+    Closed(T),
+}
+
+// One slot in a bounded lock-free Vyukov MPMC ring. `seq` uses 2-step turn numbers (even = empty,
+// odd = full) so even `cap == 1` never aliases `full` with the next lap's `empty`:
+// empty at `pos` when `seq == 2*pos`, filled when `seq == 2*pos + 1`, recycled to `2*(pos + cap)` on pop.
+@no_const
+pub struct ChanSlot<T> {
+    pub seq: usize,
+    pub val: T,
+}
+
 // The slot count an unbounded channel starts with, on its inline ring.
 const UNBOUNDED_START: usize = 8;
 
-// The mutex-guarded state: a ring buffer of `cap` slots plus the live-handle counts and the closed flag.
+// The mutex-guarded state for unbounded/ZST channels and deadlock-detection metadata.
 @no_const
 pub struct ChannelState<T>
     invariant !self.heap_ring || self.cap as int * sizeof(T) as int <= isize::MAX as int && Global::owns(
@@ -47,9 +65,8 @@ pub struct ChannelState<T>
     cap: usize,
     pub head: usize, // index of the oldest buffered item
     pub count: usize, // number of buffered items
-    pub senders: i64,
-    pub receivers: i64,
-    pub closed: bool,
+    pub sole_sender: u64, // 0 = unknown, tid = single task using Sender, u64::MAX = multiple tasks
+    pub sole_receiver: u64, // 0 = unknown, tid = single task using Receiver, u64::MAX = multiple tasks
     pub unbounded: bool, // grow the ring instead of making a sender wait
     heap_ring: bool, // `slots` is its own heap block (an unbounded channel that outgrew the inline ring)
 }
@@ -74,7 +91,10 @@ extend<T> ChannelState<T> {
         let mut g = Global {};
         let ns = (unsafe g.alloc(array_bytes::<T>(ncap), alignof(T))) as *mut T;
         for i in 0..self.count {
-            let idx = (self.head + i) % self.cap;
+            let mut idx = self.head + i;
+            if idx >= self.cap {
+                idx = idx - self.cap;
+            }
             unsafe ns[i] = unsafe {
                 self.slots[idx]
             };
@@ -94,7 +114,10 @@ extend<T> ChannelState<T> {
             // Unbounded only: a bounded channel waited for room instead.
             self.grow();
         }
-        let idx = (self.head + self.count) % self.cap;
+        let mut idx = self.head + self.count;
+        if idx >= self.cap {
+            idx = idx - self.cap;
+        }
         unsafe self.slots[idx] = value;
         self.count = self.count + 1;
     }
@@ -106,7 +129,11 @@ extend<T> ChannelState<T> {
         let v = unsafe {
             self.slots[self.head]
         };
-        self.head = (self.head + 1) % self.cap;
+        let mut nh = self.head + 1;
+        if nh == self.cap {
+            nh = 0;
+        }
+        self.head = nh;
         self.count = self.count - 1;
         if self.heap_ring && self.cap > 2 * UNBOUNDED_START && self.count < self.cap / 4 {
             self.resize(self.cap / 2);
@@ -118,7 +145,7 @@ extend<T> ChannelState<T> {
 extend<T> ChannelState<T> as Free {
     pub fn free(self: &mut ChannelState<T>) {
         // Deep-free any items still buffered (no-op if T isn't Free), then release a heap ring. The inline
-        // ring goes with the block.
+        // ring goes with the block. For lock-free bounded channels `count == 0` and `release` frees slots.
         for i in 0..self.count {
             let idx = (self.head + i) % self.cap;
             let vp = (&mut unsafe self.slots[idx]) as *mut T;
@@ -132,21 +159,93 @@ extend<T> ChannelState<T> as Free {
     }
 }
 
-// The shared block: the handle count, one mutex over the state, a condvar for "space freed" and one for
-// "item ready", and (for a payload with a size) the inline ring right behind it. Freed by the handle that
-// drops the count to zero; freeing the mutex frees the state, and with it the buffered payloads.
+// Platform-sized uninitialized cache-line padding so hot wait locks and Vyukov cursors sit on
+// separate cache lines (128B on Apple Silicon, 64B elsewhere) without zeroing padding bytes in `new_block`.
+@platform(macos | ios)
+type WaitPad = Array<u64, 12>;
+
+@platform(linux | android | windows | wasm)
+type WaitPad = Array<u64, 4>;
+
+@platform(macos | ios)
+type CursorPad = Array<u64, 15>;
+
+@platform(linux | android | windows | wasm)
+type CursorPad = Array<u64, 7>;
+
+@arch(x86_64)
+fn select_ready_fence() {
+    // Caller already acquired `select_lock` via `lock cmpxchg` (full store-load barrier on x86_64).
+}
+
+@arch(!x86_64)
+fn select_ready_fence() {
+    atomic::fence(4);
+}
+
+// On AArch64, a SeqCst slot-turn store (`stlr`) followed by a SeqCst wait-lock load (`ldar`) is hardware
+// RCsc and satisfies C11 Dekker ordering against slow-path `raw_mutex_lock` + `atomic::fence(4)` without
+// an explicit `dmb ish` per send/recv. Other architectures keep Release slot stores plus a SeqCst fence.
+@arch(aarch64)
+const LF_PUB_ORDER: i32 = 4;
+
+@arch(!aarch64)
+const LF_PUB_ORDER: i32 = 2;
+
+@arch(aarch64)
+fn lf_wake_fence() {}
+
+@arch(!aarch64)
+fn lf_wake_fence() {
+    atomic::fence(4);
+}
+
+@arch(aarch64)
+unsafe fn lf_lock_is_locked(m: *mut sync::RawMutex) bool {
+    return unsafe atomic::load_i32(&mut unsafe (*m).locked, 4) != 0;
+}
+
+@arch(!aarch64)
+unsafe fn lf_lock_is_locked(m: *mut sync::RawMutex) bool {
+    return unsafe sync::raw_mutex_is_locked(m);
+}
+
+// The shared block: read-mostly control/wait metadata (128 bytes), then cache-line-isolated send/recv wait
+// groups and Vyukov producer (`lf_tail`) / consumer (`lf_head`) cursors, then the inline ring right behind
+// it. Freed by the handle that drops `strong` to zero.
 @no_const
+@ordered
 pub struct ChannelInner<T> {
     @counter("chan_guard")
     pub strong: usize, // atomic: live handles, the `Channel` value included, one unit each
-    pub state: sync::Mutex<ChannelState<T>>,
-    pub not_full: sync::Condvar,
-    pub not_empty: sync::Condvar,
     pub bytes: usize, // the whole block, for its release
+    pub lf_slots: *mut ChanSlot<T>, // inline Vyukov ring when `lf` is true
+    pub lf_cap: usize, // logical capacity (always >= 1 when `lf`)
+    pub lf_mask: usize, // `lf_cap - 1` when `lf_pow2`
+    pub a_senders: i64, // atomic: live Sender handles
+    pub a_receivers: i64, // atomic: live Receiver handles
+    pub a_closed: i32, // atomic: 0 open, 1 closed
+    pub lf: bool, // true: bounded channel with sizeof(T) > 0 uses lock-free Vyukov ring
+    pub lf_pow2: bool, // true: `lf_cap` is a power of two (bitmask instead of modulo)
+    pub state: sync::Mutex<ChannelState<T>>,
+    // Separate cache lines for send waiters (`send_lock`/`not_full`), recv waiters (`recv_lock`/`not_empty`),
+    // and Vyukov producer (`lf_tail`) / consumer (`lf_head`) cursors. `Uninit` leaves padding untouched at
+    // construction time so `new_block` writes only live fields.
+    pub send_lock: sync::RawMutex,
+    pub not_full: sync::Condvar,
+    pad_send: Uninit<WaitPad>,
+    pub recv_lock: sync::RawMutex,
+    pub not_empty: sync::Condvar,
+    pad_recv: Uninit<WaitPad>,
+    pub lf_tail: usize, // atomic: next producer sequence position
+    pad_tail: Uninit<CursorPad>,
+    pub lf_head: usize, // atomic: next consumer sequence position
+    pad_head: Uninit<CursorPad>,
 }
 
-/// A bounded MPMC channel. Create it with `Channel::<T>::bounded(n)`, then hand out `sender()` / `receiver()`
-/// handles. The `Channel` value is only a factory: dropping it does not close the channel (its handles do).
+/// A bounded or unbounded MPMC channel. Create it with `Channel::<T>::bounded(n)` or `unbounded()`, then
+/// hand out `sender()` / `receiver()` handles. The `Channel` value is only a factory: dropping it does not
+/// close the channel (its handles do).
 @no_const
 pub struct Channel<T>
     invariant rc_share(self.inner, 0, 1)
@@ -172,9 +271,7 @@ pub struct Receiver<T>
     inner: *mut ChannelInner<T>,
 }
 
-// The endpoints move a `Send` payload between threads, so they are Send + Sync when `T` is Send. Explicit
-// (unsafe) assertions: the raw block pointer would otherwise disqualify them structurally; the mutex makes
-// every access race-free and the atomic count makes the sharing itself race-free.
+// The endpoints move a `Send` payload between threads, so they are Send + Sync when `T` is Send.
 unsafe extend<T: Send> Channel<T> as Send {}
 
 unsafe extend<T: Send> Channel<T> as Sync {}
@@ -187,20 +284,30 @@ unsafe extend<T: Send> Receiver<T> as Send {}
 
 unsafe extend<T: Send> Receiver<T> as Sync {}
 
-// Where the inline ring starts: the header rounded up to the payload's alignment.
+// Where the inline ring starts for an unbounded channel (`T` slots).
 const fn ring_offset<T>() usize {
     let a = alignof(T);
     return (sizeof(ChannelInner<T>) + a - 1) / a * a;
 }
 
-// The block's alignment: the header's or the payload's, whichever is larger.
+// Where the inline Vyukov ring starts for a bounded channel (`ChanSlot<T>` slots).
+const fn lf_ring_offset<T>() usize {
+    let a = alignof(ChanSlot<T>);
+    return (sizeof(ChannelInner<T>) + a - 1) / a * a;
+}
+
+// The block's alignment: the largest of header, payload, and Vyukov slot alignments.
 const fn block_align<T>() usize
-    ensures |r| r == alignof(T) || r == alignof(ChannelInner<T>)
+    ensures |r| r == alignof(T) || r == alignof(ChannelInner<T>) || r == alignof(ChanSlot<T>)
 {
-    if alignof(T) > alignof(ChannelInner<T>) {
-        return alignof(T);
+    let mut a = alignof(ChannelInner<T>);
+    if alignof(T) > a {
+        a = alignof(T);
     }
-    return alignof(ChannelInner<T>);
+    if alignof(ChanSlot<T>) > a {
+        a = alignof(ChanSlot<T>);
+    }
+    return a;
 }
 
 // What the live count of block `p` holds: the block, of the size its `bytes` field records.
@@ -208,49 +315,106 @@ spec fn chan_guard<T>(p: *mut ChannelInner<T>) bool {
     return Global::owns(p, unsafe (*p).bytes, block_align::<T>());
 }
 
+const MULTI_OWNER: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+fn note_chan_owner(slot: &mut u64) {
+    let tid = runtime::current_task_id();
+    if tid == 0 {
+        return;
+    }
+    if *slot == 0 {
+        *slot = tid;
+    } else if *slot != tid {
+        *slot = MULTI_OWNER;
+    }
+}
+
+const fn single_owner(slot: u64, handles: i64) u64 {
+    if handles == 1 && slot != 0 && slot != MULTI_OWNER {
+        return slot;
+    }
+    return 0;
+}
+
 /// Allocate and initialise a block with a `cap`-slot inline ring and a count of one. `pub` for linkage.
 pub fn new_block<T>(cap: usize, unbounded: bool) *mut ChannelInner<T>
-    panics if sizeof(T) != 0 && ring_offset::<T>() as int + cap as int * sizeof(T) as int > isize::MAX as int
+    requires cap >= 1
+    panics if sizeof(T) != 0 && (unbounded && ring_offset::<T>() as int + cap as int * sizeof(T) as int > isize::MAX as int || !unbounded && lf_ring_offset::<
+        T
+    >() as int + cap as int * sizeof(ChanSlot<T>) as int > isize::MAX as int)
     ensures |r| rc_share(r, 0, 1)
 {
     let mut bytes = sizeof(ChannelInner<T>);
+    let use_lf = !unbounded && sizeof(T) != 0;
+    let ro = if unbounded {
+        ring_offset::<T>()
+    } else {
+        lf_ring_offset::<T>()
+    };
     if sizeof(T) != 0 {
+        let stride = if unbounded {
+            sizeof(T)
+        } else {
+            sizeof(ChanSlot<T>)
+        };
         // Past `isize::MAX` bytes the block cannot exist; a build that wraps would allocate a smaller one.
-        let ro = ring_offset::<T>();
-        if ro > isize::MAX as usize || cap > (isize::MAX as usize - ro) / sizeof(T) {
+        if ro > isize::MAX as usize || cap > (isize::MAX as usize - ro) / stride {
             if ro <= isize::MAX as usize {
-                arith::div_mod((isize::MAX as usize - ro) as int, sizeof(T) as int);
-                arith::mul_le(((isize::MAX as usize - ro) / sizeof(T)) as int + 1, cap as int, sizeof(T) as int);
+                arith::div_mod((isize::MAX as usize - ro) as int, stride as int);
+                arith::mul_le(((isize::MAX as usize - ro) / stride) as int + 1, cap as int, stride as int);
             }
             panic("channel: capacity overflow");
         }
-        arith::div_mod((isize::MAX as usize - ro) as int, sizeof(T) as int);
-        arith::mul_le(cap as int, ((isize::MAX as usize - ro) / sizeof(T)) as int, sizeof(T) as int);
-        bytes = ro + cap * sizeof(T);
+        arith::div_mod((isize::MAX as usize - ro) as int, stride as int);
+        arith::mul_le(cap as int, ((isize::MAX as usize - ro) / stride) as int, stride as int);
+        bytes = ro + cap * stride;
     }
     let mut g = Global {};
     let p = (unsafe g.alloc(alloc_size(bytes), block_align::<T>())) as *mut ChannelInner<T>;
     let mut slots = dangling::<T>();
+    let mut lf_slots = dangling::<ChanSlot<T>>();
     if sizeof(T) != 0 {
-        slots = (unsafe (p as *mut u8 + ring_offset::<T>())) as *mut T;
+        if use_lf {
+            lf_slots = (unsafe (p as *mut u8 + ro)) as *mut ChanSlot<T>;
+            for i in 0..cap {
+                unsafe (*(lf_slots + i)).seq = i << 1;
+            }
+        } else {
+            slots = (unsafe (p as *mut u8 + ro)) as *mut T;
+        }
     }
     let st = ChannelState::<T> {
         slots: slots,
         cap: cap,
         head: 0,
         count: 0,
-        senders: 0,
-        receivers: 0,
-        closed: false,
+        sole_sender: 0,
+        sole_receiver: 0,
         unbounded: unbounded,
         heap_ring: false,
     };
     unsafe *p = ChannelInner::<T> {
         strong: 1,
-        state: sync::Mutex::<ChannelState<T>>::new(st),
-        not_full: sync::Condvar::new(),
-        not_empty: sync::Condvar::new(),
         bytes: bytes,
+        lf_slots: lf_slots,
+        lf_cap: cap,
+        lf_mask: cap - 1,
+        a_senders: 0,
+        a_receivers: 0,
+        a_closed: 0,
+        lf: use_lf,
+        lf_pow2: (cap & cap - 1) == 0,
+        state: sync::Mutex::<ChannelState<T>>::new(st),
+        send_lock: sync::RawMutex { locked: 0, id: 0 },
+        not_full: sync::Condvar::new(),
+        pad_send: Uninit::<WaitPad> { none: 0 },
+        recv_lock: sync::RawMutex { locked: 0, id: 0 },
+        not_empty: sync::Condvar::new(),
+        pad_recv: Uninit::<WaitPad> { none: 0 },
+        lf_tail: 0,
+        pad_tail: Uninit::<CursorPad> { none: 0 },
+        lf_head: 0,
+        pad_head: Uninit::<CursorPad> { none: 0 },
     };
     return p;
 }
@@ -269,9 +433,40 @@ pub unsafe fn retain<T>(p: *mut ChannelInner<T>) *mut ChannelInner<T>
     return p;
 }
 
-/// Drop one handle; the one that observes the count fall to zero frees the state (buffered payloads and a
-/// heap ring included) and the block. AcqRel, as for an `Arc`: the decrement chain orders every handle's
-/// last touch before the free. `pub` for linkage.
+// Deep-free any items still buffered in a bounded lock-free ring on last handle drop.
+unsafe fn lf_drop_buffered<T>(p: *mut ChannelInner<T>)
+    ensures true
+{
+    if !unsafe (*p).lf {
+        return;
+    }
+    let mut pos = unsafe (*p).lf_head;
+    let tail = unsafe (*p).lf_tail;
+    let slots = unsafe (*p).lf_slots;
+    let cap = unsafe (*p).lf_cap;
+    let mask = unsafe (*p).lf_mask;
+    let pow2 = unsafe (*p).lf_pow2;
+    if cap == 0 {
+        return;
+    }
+    while pos != tail {
+        let idx = if pow2 {
+            pos & mask
+        } else {
+            pos % cap
+        };
+        let sl = unsafe (slots + idx);
+        if unsafe (*sl).seq == (pos << 1 | 1) {
+            let vp = (&mut unsafe (*sl).val) as *mut T;
+            vp.free();
+        }
+        pos = pos.wrapping_add(1);
+    }
+}
+
+/// Drop one handle; the one that observes the count fall to zero frees any buffered payloads, the state,
+/// and the block. AcqRel, as for an `Arc`: the decrement chain orders every handle's last touch before
+/// the free. `pub` for linkage.
 pub unsafe fn release<T>(p: *mut ChannelInner<T>)
     requires rc_share(p, 0, 1)
 {
@@ -280,11 +475,361 @@ pub unsafe fn release<T>(p: *mut ChannelInner<T>)
         return;
     }
     let bytes = unsafe (*p).bytes;
-    // Through a raw pointer, like Box::free: freeing the place directly would move out of a dereference.
+    unsafe lf_drop_buffered(p);
     let sp = (&mut unsafe (*p).state) as *mut sync::Mutex<ChannelState<T>>;
     unsafe (*sp).free();
     let mut g = Global {};
     unsafe g.dealloc(p, bytes, block_align::<T>());
+}
+
+// --- lock-free Vyukov bounded MPMC helpers -------------------------------------------------------------
+
+// Short spin before locking the slow-path wait mutex and parking a coroutine when the ring is
+// transiently full/empty and no waiters are queued yet (matches `RawMutex`'s spin-before-park so active
+// batch/ping-pong peers hand off in user space instead of paying a full coroutine park/unpark per batch).
+const LF_WAIT_SPINS: i32 = 32;
+
+// Attempt one lock-free push into a bounded Vyukov ring (`(*p).lf == true`).
+fn lf_try_push<T>(p: *mut ChannelInner<T>, value: T) LfPush<T> {
+    if unlikely(
+        unsafe atomic::load_i32(&mut (*p).a_closed, 1) != 0 || unsafe atomic::load_i64(&mut (*p).a_receivers, 1) == 0,
+    ) {
+        return Closed(value);
+    }
+    let slots = unsafe (*p).lf_slots;
+    let cap = unsafe (*p).lf_cap;
+    let mask = unsafe (*p).lf_mask;
+    let pow2 = unsafe (*p).lf_pow2;
+    let mut pos = unsafe atomic::load_usize(&mut (*p).lf_tail, 0);
+    let mut backoff: i32 = 1;
+    loop {
+        let idx = if pow2 {
+            pos & mask
+        } else {
+            pos % cap
+        };
+        let sl = unsafe (slots + idx);
+        let seq = unsafe atomic::load_usize(&mut unsafe (*sl).seq, 1);
+        let turn = pos << 1;
+        let dif = seq as isize - turn as isize;
+        if dif == 0 {
+            if unsafe atomic::cas_usize(&mut (*p).lf_tail, pos, pos + 1, false, 0, 0) {
+                unsafe (*sl).val = value;
+                unsafe atomic::store_usize(&mut unsafe (*sl).seq, turn | 1, LF_PUB_ORDER);
+                return Pushed;
+            }
+        } else if dif < 0 {
+            return Full(value);
+        }
+        for _ in 0..backoff {
+            sc_runtime::sc_rt_cpu_relax();
+        }
+        if backoff < 8 {
+            backoff = backoff << 1;
+        }
+        pos = unsafe atomic::load_usize(&mut (*p).lf_tail, 0);
+    }
+}
+
+// Attempt one lock-free pop from a bounded Vyukov ring (`(*p).lf == true`).
+fn lf_try_pop<T>(p: *mut ChannelInner<T>) Option<T> {
+    let slots = unsafe (*p).lf_slots;
+    let cap = unsafe (*p).lf_cap;
+    let mask = unsafe (*p).lf_mask;
+    let pow2 = unsafe (*p).lf_pow2;
+    let mut pos = unsafe atomic::load_usize(&mut (*p).lf_head, 0);
+    let mut backoff: i32 = 1;
+    loop {
+        let idx = if pow2 {
+            pos & mask
+        } else {
+            pos % cap
+        };
+        let sl = unsafe (slots + idx);
+        let seq = unsafe atomic::load_usize(&mut unsafe (*sl).seq, 1);
+        let want = pos << 1 | 1;
+        let dif = seq as isize - want as isize;
+        if dif == 0 {
+            if unsafe atomic::cas_usize(&mut (*p).lf_head, pos, pos + 1, false, 0, 0) {
+                let v = unsafe {
+                    (*sl).val
+                };
+                unsafe atomic::store_usize(&mut unsafe (*sl).seq, pos + cap << 1, LF_PUB_ORDER);
+                return Some(v);
+            }
+        } else if dif < 0 {
+            return None;
+        }
+        for _ in 0..backoff {
+            sc_runtime::sc_rt_cpu_relax();
+        }
+        if backoff < 8 {
+            backoff = backoff << 1;
+        }
+        pos = unsafe atomic::load_usize(&mut (*p).lf_head, 0);
+    }
+}
+
+// Lock-free batch push: claim up to `items.len()` ready slots in ONE `lf_tail` CAS.
+// Returns `>= 0` (number pushed; 0 means full), or `-1` if closed / no receivers.
+fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize {
+    if unlikely(
+        unsafe atomic::load_i32(&mut (*p).a_closed, 1) != 0 || unsafe atomic::load_i64(&mut (*p).a_receivers, 1) == 0,
+    ) {
+        return -1;
+    }
+    let want = items.len();
+    if want == 0 {
+        return 0;
+    }
+    let slots = unsafe (*p).lf_slots;
+    let cap = unsafe (*p).lf_cap;
+    let mask = unsafe (*p).lf_mask;
+    let pow2 = unsafe (*p).lf_pow2;
+    let limit = if want < cap {
+        want
+    } else {
+        cap
+    };
+    let mut pos = unsafe atomic::load_usize(&mut (*p).lf_tail, 0);
+    let mut backoff: i32 = 1;
+    loop {
+        let idx0 = if pow2 {
+            pos & mask
+        } else {
+            pos % cap
+        };
+        let sl0 = unsafe (slots + idx0);
+        // Relaxed loads in the probe loop paired with ONE Acquire fence after winning `lf_tail` CAS.
+        let seq0 = unsafe atomic::load_usize(&mut unsafe (*sl0).seq, 0);
+        let dif0 = seq0 as isize - (pos << 1) as isize;
+        if dif0 < 0 {
+            return 0;
+        }
+        if dif0 > 0 {
+            for _ in 0..backoff {
+                sc_runtime::sc_rt_cpu_relax();
+            }
+            if backoff < 8 {
+                backoff = backoff << 1;
+            }
+            pos = unsafe atomic::load_usize(&mut (*p).lf_tail, 0);
+            continue;
+        }
+        let mut fit: usize = 1;
+        if likely(pow2) {
+            while fit < limit {
+                let p_k = pos + fit;
+                let slk = unsafe (slots + (p_k & mask));
+                if unsafe atomic::load_usize(&mut unsafe (*slk).seq, 0) != p_k << 1 {
+                    break;
+                }
+                fit = fit + 1;
+            }
+        } else {
+            while fit < limit {
+                let p_k = pos + fit;
+                let slk = unsafe (slots + p_k % cap);
+                if unsafe atomic::load_usize(&mut unsafe (*slk).seq, 0) != p_k << 1 {
+                    break;
+                }
+                fit = fit + 1;
+            }
+        }
+        if unsafe atomic::cas_usize(&mut (*p).lf_tail, pos, pos + fit, false, 0, 0) {
+            atomic::fence(1);
+            // Write all payloads in FIFO order first, then publish `seq` in reverse (fit-1 down to 0) so
+            // slot 0 becomes visible LAST: a racing consumer sees the full batch ready at once instead of
+            // draining fragmented partial slices while the producer is still filling.
+            if likely(pow2) {
+                for k in 0..fit {
+                    let p_k = pos + k;
+                    let slk = unsafe (slots + (p_k & mask));
+                    switch items.pop() {
+                        Some(v) => {
+                            unsafe (*slk).val = v;
+                        },
+                        None => {},
+                    }
+                }
+                let mut k = fit;
+                while k > 1 {
+                    k = k - 1;
+                    let p_k = pos + k;
+                    let slk = unsafe (slots + (p_k & mask));
+                    unsafe atomic::store_usize(&mut unsafe (*slk).seq, p_k << 1 | 1, 2);
+                }
+            } else {
+                for k in 0..fit {
+                    let p_k = pos + k;
+                    let slk = unsafe (slots + p_k % cap);
+                    switch items.pop() {
+                        Some(v) => {
+                            unsafe (*slk).val = v;
+                        },
+                        None => {},
+                    }
+                }
+                let mut k = fit;
+                while k > 1 {
+                    k = k - 1;
+                    let p_k = pos + k;
+                    let slk = unsafe (slots + p_k % cap);
+                    unsafe atomic::store_usize(&mut unsafe (*slk).seq, p_k << 1 | 1, 2);
+                }
+            }
+            unsafe atomic::store_usize(&mut unsafe (*sl0).seq, pos << 1 | 1, LF_PUB_ORDER);
+            return fit as isize;
+        }
+        for _ in 0..backoff {
+            sc_runtime::sc_rt_cpu_relax();
+        }
+        if backoff < 8 {
+            backoff = backoff << 1;
+        }
+        pos = unsafe atomic::load_usize(&mut (*p).lf_tail, 0);
+    }
+}
+
+// Lock-free batch pop: claim up to `max` ready slots in ONE `lf_head` CAS and append to `out`.
+fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize) usize {
+    let slots = unsafe (*p).lf_slots;
+    let cap = unsafe (*p).lf_cap;
+    let mask = unsafe (*p).lf_mask;
+    let pow2 = unsafe (*p).lf_pow2;
+    let limit = if max < cap {
+        max
+    } else {
+        cap
+    };
+    let mut pos = unsafe atomic::load_usize(&mut (*p).lf_head, 0);
+    let mut backoff: i32 = 1;
+    loop {
+        let idx0 = if pow2 {
+            pos & mask
+        } else {
+            pos % cap
+        };
+        let sl0 = unsafe (slots + idx0);
+        // Relaxed loads in the probe loop paired with ONE Acquire fence after winning `lf_head` CAS.
+        let seq0 = unsafe atomic::load_usize(&mut unsafe (*sl0).seq, 0);
+        let dif0 = seq0 as isize - (pos << 1 | 1) as isize;
+        if dif0 < 0 {
+            return 0;
+        }
+        if dif0 > 0 {
+            for _ in 0..backoff {
+                sc_runtime::sc_rt_cpu_relax();
+            }
+            if backoff < 8 {
+                backoff = backoff << 1;
+            }
+            pos = unsafe atomic::load_usize(&mut (*p).lf_head, 0);
+            continue;
+        }
+        let mut fit: usize = 1;
+        if likely(pow2) {
+            while fit < limit {
+                let p_k = pos + fit;
+                let slk = unsafe (slots + (p_k & mask));
+                if unsafe atomic::load_usize(&mut unsafe (*slk).seq, 0) != (p_k << 1 | 1) {
+                    break;
+                }
+                fit = fit + 1;
+            }
+        } else {
+            while fit < limit {
+                let p_k = pos + fit;
+                let slk = unsafe (slots + p_k % cap);
+                if unsafe atomic::load_usize(&mut unsafe (*slk).seq, 0) != (p_k << 1 | 1) {
+                    break;
+                }
+                fit = fit + 1;
+            }
+        }
+        if unsafe atomic::cas_usize(&mut (*p).lf_head, pos, pos + fit, false, 0, 0) {
+            atomic::fence(1);
+            out.reserve(fit);
+            // Read all payloads in FIFO order first, then recycle `seq` in reverse (fit-1 down to 0) so
+            // slot 0 becomes free LAST and a racing batch producer sees all freed slots together.
+            if likely(pow2) {
+                for k in 0..fit {
+                    let p_k = pos + k;
+                    let slk = unsafe (slots + (p_k & mask));
+                    let v = unsafe {
+                        (*slk).val
+                    };
+                    out.push(v);
+                }
+                let mut k = fit;
+                while k > 1 {
+                    k = k - 1;
+                    let p_k = pos + k;
+                    let slk = unsafe (slots + (p_k & mask));
+                    unsafe atomic::store_usize(&mut unsafe (*slk).seq, p_k + cap << 1, 2);
+                }
+            } else {
+                for k in 0..fit {
+                    let p_k = pos + k;
+                    let slk = unsafe (slots + p_k % cap);
+                    let v = unsafe {
+                        (*slk).val
+                    };
+                    out.push(v);
+                }
+                let mut k = fit;
+                while k > 1 {
+                    k = k - 1;
+                    let p_k = pos + k;
+                    let slk = unsafe (slots + p_k % cap);
+                    unsafe atomic::store_usize(&mut unsafe (*slk).seq, p_k + cap << 1, 2);
+                }
+            }
+            unsafe atomic::store_usize(&mut unsafe (*sl0).seq, pos + cap << 1, LF_PUB_ORDER);
+            return fit;
+        }
+        for _ in 0..backoff {
+            sc_runtime::sc_rt_cpu_relax();
+        }
+        if backoff < 8 {
+            backoff = backoff << 1;
+        }
+        pos = unsafe atomic::load_usize(&mut (*p).lf_head, 0);
+    }
+}
+
+// Wake waiting receiver(s) after a lock-free push.
+// Dekker ordering (`lf_wake_fence` + `lf_lock_is_locked` before `not_empty.has_waiters()`) pairs with
+// slow-path receivers and `select` (which lock `recv_lock`, SeqCst fence, check ring, register on
+// `not_empty`, unlock).
+fn lf_wake_recv<T>(p: *mut ChannelInner<T>, n: usize) {
+    lf_wake_fence();
+    let inner = &unsafe p[0];
+    if unlikely(unsafe lf_lock_is_locked(&mut (*p).recv_lock) || inner.not_empty.has_waiters()) {
+        unsafe sync::raw_mutex_lock(&mut (*p).recv_lock);
+        if n == 1 {
+            inner.not_empty.notify_one();
+        } else {
+            inner.not_empty.notify_some(n);
+        }
+        unsafe sync::raw_mutex_unlock(&mut (*p).recv_lock);
+    }
+}
+
+// Wake waiting sender(s) after a lock-free pop. Symmetric to `lf_wake_recv`, using `send_lock` + `not_full`
+// so sender contention never interferes with receiver fast-path wakes.
+fn lf_wake_send<T>(p: *mut ChannelInner<T>, n: usize) {
+    lf_wake_fence();
+    let inner = &unsafe p[0];
+    if unlikely(unsafe lf_lock_is_locked(&mut (*p).send_lock) || inner.not_full.has_waiters()) {
+        unsafe sync::raw_mutex_lock(&mut (*p).send_lock);
+        if n == 1 {
+            inner.not_full.notify_one();
+        } else {
+            inner.not_full.notify_some(n);
+        }
+        unsafe sync::raw_mutex_unlock(&mut (*p).send_lock);
+    }
 }
 
 extend<T> Channel<T> {
@@ -309,18 +854,12 @@ extend<T> Channel<T> {
     }
     /// A new sending handle.
     pub fn sender(self: &Channel<T>) Sender<T> {
-        let inner = self.get();
-        let mut g = inner.state.lock();
-        let s = g.get_mut();
-        s.senders = s.senders + 1;
+        let _ = unsafe atomic::add_i64(&mut (*self.inner).a_senders, 1, 0);
         return Sender::<T> { inner: unsafe retain(self.inner) };
     }
     /// A new receiving handle.
     pub fn receiver(self: &Channel<T>) Receiver<T> {
-        let inner = self.get();
-        let mut g = inner.state.lock();
-        let s = g.get_mut();
-        s.receivers = s.receivers + 1;
+        let _ = unsafe atomic::add_i64(&mut (*self.inner).a_receivers, 1, 0);
         return Receiver::<T> { inner: unsafe retain(self.inner) };
     }
 }
@@ -338,10 +877,7 @@ extend<T> Sender<T> {
     }
     /// Another producer handle for the same channel.
     pub fn clone(self: &Sender<T>) Sender<T> {
-        let inner = self.get();
-        let mut g = inner.state.lock();
-        let s = g.get_mut();
-        s.senders = s.senders + 1;
+        let _ = unsafe atomic::add_i64(&mut (*self.inner).a_senders, 1, 0);
         return Sender::<T> { inner: unsafe retain(self.inner) };
     }
     /// Wait until there is room, then send `value`. Returns `Rejected(value)` if the channel is closed or has
@@ -358,29 +894,148 @@ extend<T> Sender<T> {
     /// operations is the honest way to bound a whole sequence.
     pub fn send_deadline(self: &Sender<T>, value: T, deadline: u64) SendResult<T> {
         let inner = self.get();
+        if likely(inner.lf) {
+            if unlikely(runtime::deadlock_detect_on()) {
+                let mut g = inner.state.lock();
+                note_chan_owner(&mut g.get_mut().sole_sender);
+            }
+            let mut val = value;
+            loop {
+                switch lf_try_push(self.inner, val) {
+                    Pushed => {
+                        lf_wake_recv(self.inner, 1);
+                        return Sent;
+                    },
+                    Closed(v) => {
+                        return Rejected(v);
+                    },
+                    Full(v) => {
+                        val = v;
+                    },
+                }
+                if !inner.not_full.has_waiters() && runtime::worker_count() > 1 {
+                    let mut spins: i32 = 0;
+                    while spins < LF_WAIT_SPINS {
+                        sc_runtime::sc_rt_cpu_relax();
+                        switch lf_try_push(self.inner, val) {
+                            Pushed => {
+                                lf_wake_recv(self.inner, 1);
+                                return Sent;
+                            },
+                            Closed(v) => {
+                                return Rejected(v);
+                            },
+                            Full(v) => {
+                                val = v;
+                            },
+                        }
+                        if inner.not_full.has_waiters() {
+                            break;
+                        }
+                        spins = spins + 1;
+                    }
+                }
+                // Slow path: ring was full; lock `send_lock`, fence, re-check, and wait on `not_full`.
+                let mut holder: u64 = 0;
+                if unlikely(runtime::deadlock_detect_on()) {
+                    let g = inner.state.lock();
+                    let n_rcv = unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1);
+                    holder = single_owner(g.get().sole_receiver, n_rcv);
+                }
+                unsafe sync::raw_mutex_lock(&mut (*self.inner).send_lock);
+                atomic::fence(4);
+                switch lf_try_push(self.inner, val) {
+                    Pushed => {
+                        unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+                        lf_wake_recv(self.inner, 1);
+                        return Sent;
+                    },
+                    Closed(v) => {
+                        unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+                        return Rejected(v);
+                    },
+                    Full(v) => {
+                        val = v;
+                    },
+                }
+                if runtime::tracing() {
+                    runtime::trace("channel: send blocks (full)", runtime::current_id());
+                }
+                let mut eff_dl = deadline;
+                let sd = runtime::current_deadline();
+                if sd != 0 && (eff_dl == 0 || sd < eff_dl) {
+                    eff_dl = sd;
+                }
+                if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+                    return Rejected(val);
+                }
+                let n_senders = (unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1)) as u64;
+                let n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
+                let r = unsafe inner.not_full.wait_raw_ex_unlock(
+                    &mut (*self.inner).send_lock,
+                    eff_dl,
+                    true,
+                    runtime::WK_CHANNEL_SEND,
+                    0,
+                    holder,
+                    n_senders,
+                    n_receivers,
+                );
+                if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
+                    let _ = runtime::cancel_after_wait(true);
+                    return Rejected(val);
+                }
+            }
+        }
         let mut g = inner.state.lock();
+        if unlikely(runtime::deadlock_detect_on()) {
+            note_chan_owner(&mut g.get_mut().sole_sender);
+        }
         loop {
             let mut ready = false;
+            let mut n_senders: u64 = 0;
+            let mut n_receivers: u64 = 0;
+            let mut holder: u64 = 0;
             {
                 let s = g.get();
-                if s.closed || s.receivers == 0 {
+                let closed = unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0;
+                let rcv = unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1);
+                if unlikely(closed || rcv == 0) {
                     return Rejected(value);
                 }
                 ready = s.count < s.cap || s.unbounded;
+                if !ready {
+                    n_senders = (unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1)) as u64;
+                    n_receivers = rcv as u64;
+                    holder = single_owner(s.sole_receiver, rcv);
+                }
             }
-            if ready {
+            if likely(ready) {
                 break;
             }
             if runtime::tracing() {
                 runtime::trace("channel: send blocks (full)", runtime::current_id());
             }
-            if deadline != 0 && time::remaining_ns(deadline) == 0 {
+            let mut eff_dl = deadline;
+            let sd = runtime::current_deadline();
+            if sd != 0 && (eff_dl == 0 || sd < eff_dl) {
+                eff_dl = sd;
+            }
+            if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
                 return Rejected(value);
             }
-            let r = unsafe inner.not_full.wait_raw(g.lock_handle(), deadline, true, runtime::WK_CHANNEL_SEND);
+            let r = unsafe inner.not_full.wait_raw_ex(
+                g.lock_handle(),
+                eff_dl,
+                true,
+                runtime::WK_CHANNEL_SEND,
+                0,
+                holder,
+                n_senders,
+                n_receivers,
+            );
             if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
-                // Cancelled: the send wait is removed and the unsent payload is handed back, so the
-                // caller's cancellation cleanup frees it exactly once.
                 let _ = runtime::cancel_after_wait(true);
                 return Rejected(value);
             }
@@ -392,10 +1047,33 @@ extend<T> Sender<T> {
     /// Send without waiting. Returns `Rejected(value)` if the buffer is full or the channel is closed.
     pub fn try_send(self: &Sender<T>, value: T) SendResult<T> {
         let inner = self.get();
+        if likely(inner.lf) {
+            if unlikely(runtime::deadlock_detect_on()) {
+                let mut g = inner.state.lock();
+                note_chan_owner(&mut g.get_mut().sole_sender);
+            }
+            switch lf_try_push(self.inner, value) {
+                Pushed => {
+                    lf_wake_recv(self.inner, 1);
+                    return Sent;
+                },
+                Closed(v) => {
+                    return Rejected(v);
+                },
+                Full(v) => {
+                    return Rejected(v);
+                },
+            }
+        }
         let mut g = inner.state.lock();
+        if unlikely(runtime::deadlock_detect_on()) {
+            note_chan_owner(&mut g.get_mut().sole_sender);
+        }
         {
             let s = g.get();
-            if s.closed || s.receivers == 0 || s.count >= s.cap && !s.unbounded {
+            let closed = unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0;
+            let rcv = unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1);
+            if closed || rcv == 0 || s.count >= s.cap && !s.unbounded {
                 return Rejected(value);
             }
         }
@@ -403,32 +1081,125 @@ extend<T> Sender<T> {
         inner.not_empty.notify_one();
         return Sent;
     }
-    /// Send every item in `items`, in order, taking the lock once per run of free slots instead of once per
-    /// item; returns how many were sent. `items` is left EMPTY when they all went; when the channel closes or
-    /// loses its last receiver part-way, the ones not sent stay in it, in order, so ownership is never lost.
-    /// A cancelled wait for room likewise leaves the remainder in `items`: the run before it was delivered.
-    ///
-    /// A `send` costs a lock, an unlock and a wake regardless of how big the payload is, so a producer that
-    /// already has several items in hand pays that three times over for nothing. Filling the ring under one
-    /// acquisition is the entire point of this method; with a batch of 64 it is what a single `send` costs.
-    /// A run of `n` items wakes at most `n` receivers, never every one queued.
+    /// Send every item in `items`, in order, amortizing synchronization per batch of free slots instead of
+    /// once per item; returns how many were sent. `items` is left EMPTY when they all went; when the channel
+    /// closes or loses its last receiver part-way, the ones not sent stay in it, in order, so ownership is
+    /// never lost. A cancelled wait for room likewise leaves the remainder in `items`.
     pub fn send_batch(self: &Sender<T>, items: &mut Vector<T>) usize {
-        // Reversed, so the next item to send is a `pop` (O(1)) rather than a front removal that shifts
-        // everything after it. Reversed back before returning, so a caller left holding a partial batch finds
-        // its remainder in the order it passed in.
         items.reverse();
         let inner = self.get();
         let mut sent: usize = 0;
         let mut open = true;
         let mut cancelled = false;
+        if likely(inner.lf) {
+            if unlikely(runtime::deadlock_detect_on()) {
+                let mut g = inner.state.lock();
+                note_chan_owner(&mut g.get_mut().sole_sender);
+            }
+            while open && !cancelled && !items.is_empty() {
+                let pushed = lf_try_push_batch(self.inner, items);
+                if pushed > 0 {
+                    sent = sent + pushed as usize;
+                    lf_wake_recv(self.inner, pushed as usize);
+                    continue;
+                }
+                if pushed < 0 {
+                    open = false;
+                    break;
+                }
+                if !inner.not_full.has_waiters() && runtime::worker_count() > 1 {
+                    let mut spins: i32 = 0;
+                    let mut got_batch: isize = 0;
+                    while spins < LF_WAIT_SPINS {
+                        sc_runtime::sc_rt_cpu_relax();
+                        got_batch = lf_try_push_batch(self.inner, items);
+                        if got_batch != 0 || inner.not_full.has_waiters() {
+                            break;
+                        }
+                        spins = spins + 1;
+                    }
+                    if got_batch > 0 {
+                        sent = sent + got_batch as usize;
+                        lf_wake_recv(self.inner, got_batch as usize);
+                        continue;
+                    }
+                    if got_batch < 0 {
+                        open = false;
+                        break;
+                    }
+                }
+                // Ring full: lock `send_lock`, fence, retry, and wait on `not_full`.
+                let mut holder: u64 = 0;
+                if unlikely(runtime::deadlock_detect_on()) {
+                    let g = inner.state.lock();
+                    let n_rcv = unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1);
+                    holder = single_owner(g.get().sole_receiver, n_rcv);
+                }
+                unsafe sync::raw_mutex_lock(&mut (*self.inner).send_lock);
+                atomic::fence(4);
+                let p2 = lf_try_push_batch(self.inner, items);
+                if p2 > 0 {
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+                    sent = sent + p2 as usize;
+                    lf_wake_recv(self.inner, p2 as usize);
+                    continue;
+                }
+                if p2 < 0 {
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+                    open = false;
+                    break;
+                }
+                if runtime::tracing() {
+                    runtime::trace("channel: send_batch blocks (full)", runtime::current_id());
+                }
+                let sd = runtime::current_deadline();
+                if sd != 0 && time::remaining_ns(sd) == 0 {
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+                    cancelled = true;
+                    break;
+                }
+                let n_senders = (unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1)) as u64;
+                let n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
+                let r = unsafe inner.not_full.wait_raw_ex_unlock(
+                    &mut (*self.inner).send_lock,
+                    sd,
+                    true,
+                    runtime::WK_CHANNEL_SEND,
+                    0,
+                    holder,
+                    n_senders,
+                    n_receivers,
+                );
+                if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
+                    let _ = runtime::cancel_after_wait(true);
+                    cancelled = true;
+                    break;
+                }
+            }
+            items.reverse();
+            return sent;
+        }
         while open && !cancelled && !items.is_empty() {
             let mut g = inner.state.lock();
+            if unlikely(runtime::deadlock_detect_on()) {
+                note_chan_owner(&mut g.get_mut().sole_sender);
+            }
             loop {
                 let mut ready = false;
+                let mut n_senders: u64 = 0;
+                let mut n_receivers: u64 = 0;
+                let mut holder: u64 = 0;
                 {
                     let s = g.get();
-                    open = !s.closed && s.receivers != 0;
+                    let closed = unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0;
+                    let rcv = unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1);
+                    open = !closed && rcv != 0;
                     ready = s.count < s.cap || s.unbounded;
+                    if !ready && open {
+                        n_senders = (unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1)) as u64;
+                        n_receivers = rcv as u64;
+                        holder = single_owner(s.sole_receiver, rcv);
+                    }
                 }
                 if ready || !open {
                     break;
@@ -436,10 +1207,23 @@ extend<T> Sender<T> {
                 if runtime::tracing() {
                     runtime::trace("channel: send_batch blocks (full)", runtime::current_id());
                 }
-                let r = unsafe inner.not_full.wait_raw(g.lock_handle(), 0, true, runtime::WK_CHANNEL_SEND);
+                let sd = runtime::current_deadline();
+                if sd != 0 && time::remaining_ns(sd) == 0 {
+                    cancelled = true;
+                    break;
+                }
+                let r = unsafe inner.not_full.wait_raw_ex(
+                    g.lock_handle(),
+                    sd,
+                    true,
+                    runtime::WK_CHANNEL_SEND,
+                    0,
+                    holder,
+                    n_senders,
+                    n_receivers,
+                );
                 if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
                     let _ = runtime::cancel_after_wait(true);
-                    // The unsent remainder stays in `items`, in order.
                     cancelled = true;
                     break;
                 }
@@ -457,7 +1241,6 @@ extend<T> Sender<T> {
                     }
                 }
                 sent = sent + n;
-                // Each item delivered can admit one receiver.
                 inner.not_empty.notify_some(n);
             }
         }
@@ -467,10 +1250,19 @@ extend<T> Sender<T> {
     /// Close the channel: no further sends succeed; buffered items stay readable until drained.
     pub fn close(self: &Sender<T>) {
         let inner = self.get();
-        // Notify UNDER the lock: the dual-mode condvar's wait queue is guarded by this mutex.
-        let mut g = inner.state.lock();
-        let s = g.get_mut();
-        s.closed = true;
+        if inner.lf {
+            unsafe atomic::store_i32(&mut (*self.inner).a_closed, 1, 2);
+            atomic::fence(4);
+            unsafe sync::raw_mutex_lock(&mut (*self.inner).recv_lock);
+            inner.not_empty.notify_all();
+            unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+            unsafe sync::raw_mutex_lock(&mut (*self.inner).send_lock);
+            inner.not_full.notify_all();
+            unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+            return;
+        }
+        let _g = inner.state.lock();
+        unsafe atomic::store_i32(&mut (*self.inner).a_closed, 1, 2);
         inner.not_empty.notify_all();
         inner.not_full.notify_all();
     }
@@ -479,13 +1271,15 @@ extend<T> Sender<T> {
 extend<T> Sender<T> as Free {
     pub fn free(self: &mut Sender<T>) {
         let inner = self.get();
-        {
-            let mut g = inner.state.lock();
-            let s = g.get_mut();
-            s.senders = s.senders - 1;
-            if s.senders == 0 {
-                // No producers left: wake blocked receivers (under the lock; it guards the wait queue) so
-                // they observe the closed-and-draining channel.
+        if unsafe atomic::sub_i64(&mut (*self.inner).a_senders, 1, 3) == 1 {
+            // No producers left: wake blocked receivers under the lock so they cannot miss the transition.
+            if inner.lf {
+                atomic::fence(4);
+                unsafe sync::raw_mutex_lock(&mut (*self.inner).recv_lock);
+                inner.not_empty.notify_all();
+                unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+            } else {
+                let _g = inner.state.lock();
                 inner.not_empty.notify_all();
             }
         }
@@ -500,10 +1294,7 @@ extend<T> Receiver<T> {
     }
     /// Another consumer handle for the same channel.
     pub fn clone(self: &Receiver<T>) Receiver<T> {
-        let inner = self.get();
-        let mut g = inner.state.lock();
-        let s = g.get_mut();
-        s.receivers = s.receivers + 1;
+        let _ = unsafe atomic::add_i64(&mut (*self.inner).a_receivers, 1, 0);
         return Receiver::<T> { inner: unsafe retain(self.inner) };
     }
     /// Wait for an item and take it, or return `None` once the channel is closed (or has no senders left)
@@ -519,16 +1310,127 @@ extend<T> Receiver<T> {
     /// body of `recv`/`recv_timeout`; also `pub` so one deadline can bound a whole sequence of operations.
     pub fn recv_deadline(self: &Receiver<T>, deadline: u64) Option<T> {
         let inner = self.get();
+        if likely(inner.lf) {
+            if unlikely(runtime::deadlock_detect_on()) {
+                let mut g = inner.state.lock();
+                note_chan_owner(&mut g.get_mut().sole_receiver);
+            }
+            loop {
+                switch lf_try_pop(self.inner) {
+                    Some(v) => {
+                        lf_wake_send(self.inner, 1);
+                        return Some(v);
+                    },
+                    None => {},
+                }
+                if !inner.not_empty.has_waiters() && runtime::worker_count() > 1 {
+                    let mut spins: i32 = 0;
+                    while spins < LF_WAIT_SPINS {
+                        if unlikely(
+                            unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0 || unsafe atomic::load_i64(
+                                &mut (*self.inner).a_senders,
+                                1,
+                            ) == 0,
+                        ) {
+                            break;
+                        }
+                        sc_runtime::sc_rt_cpu_relax();
+                        switch lf_try_pop(self.inner) {
+                            Some(v) => {
+                                lf_wake_send(self.inner, 1);
+                                return Some(v);
+                            },
+                            None => {},
+                        }
+                        if inner.not_empty.has_waiters() {
+                            break;
+                        }
+                        spins = spins + 1;
+                    }
+                }
+                // Slow path: ring was empty; lock `recv_lock`, fence, re-check, and wait on `not_empty`.
+                let mut holder: u64 = 0;
+                if unlikely(runtime::deadlock_detect_on()) {
+                    let g = inner.state.lock();
+                    let n_snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
+                    holder = single_owner(g.get().sole_sender, n_snd);
+                }
+                unsafe sync::raw_mutex_lock(&mut (*self.inner).recv_lock);
+                atomic::fence(4);
+                switch lf_try_pop(self.inner) {
+                    Some(v) => {
+                        unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+                        lf_wake_send(self.inner, 1);
+                        return Some(v);
+                    },
+                    None => {},
+                }
+                let closed = unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0;
+                let snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
+                if closed || snd == 0 {
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+                    // Drain any in-flight sender that claimed a slot before close() before reporting empty.
+                    if unsafe atomic::load_usize(&mut (*self.inner).lf_head, 1) != unsafe atomic::load_usize(
+                        &mut (*self.inner).lf_tail,
+                        1,
+                    ) {
+                        sc_runtime::sc_rt_cpu_relax();
+                        continue;
+                    }
+                    return None;
+                }
+                if runtime::tracing() {
+                    runtime::trace("channel: recv blocks (empty)", runtime::current_id());
+                }
+                let mut eff_dl = deadline;
+                let sd = runtime::current_deadline();
+                if sd != 0 && (eff_dl == 0 || sd < eff_dl) {
+                    eff_dl = sd;
+                }
+                if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+                    return None;
+                }
+                let n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
+                let r = unsafe inner.not_empty.wait_raw_ex_unlock(
+                    &mut (*self.inner).recv_lock,
+                    eff_dl,
+                    true,
+                    runtime::WK_CHANNEL_RECV,
+                    0,
+                    holder,
+                    snd as u64,
+                    n_receivers,
+                );
+                if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
+                    let _ = runtime::cancel_after_wait(true);
+                    return None;
+                }
+            }
+        }
         let mut g = inner.state.lock();
+        if unlikely(runtime::deadlock_detect_on()) {
+            note_chan_owner(&mut g.get_mut().sole_receiver);
+        }
         loop {
             let mut ready = false;
             let mut done = false;
+            let mut n_senders: u64 = 0;
+            let mut n_receivers: u64 = 0;
+            let mut holder: u64 = 0;
             {
-                let s = g.get();
-                ready = s.count > 0;
-                done = !ready && (s.closed || s.senders == 0);
+                let sm = g.get();
+                ready = sm.count > 0;
+                let closed = unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0;
+                let snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
+                done = !ready && (closed || snd == 0);
+                if !ready && !done {
+                    n_senders = snd as u64;
+                    n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
+                    holder = single_owner(sm.sole_sender, snd);
+                }
             }
-            if ready {
+            if likely(ready) {
                 break;
             }
             if done {
@@ -537,13 +1439,26 @@ extend<T> Receiver<T> {
             if runtime::tracing() {
                 runtime::trace("channel: recv blocks (empty)", runtime::current_id());
             }
-            if deadline != 0 && time::remaining_ns(deadline) == 0 {
+            let mut eff_dl = deadline;
+            let sd = runtime::current_deadline();
+            if sd != 0 && (eff_dl == 0 || sd < eff_dl) {
+                eff_dl = sd;
+            }
+            if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
                 return None;
             }
-            let r = unsafe inner.not_empty.wait_raw(g.lock_handle(), deadline, true, runtime::WK_CHANNEL_RECV);
+            let r = unsafe inner.not_empty.wait_raw_ex(
+                g.lock_handle(),
+                eff_dl,
+                true,
+                runtime::WK_CHANNEL_RECV,
+                0,
+                holder,
+                n_senders,
+                n_receivers,
+            );
             if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
                 let _ = runtime::cancel_after_wait(true);
-                // Cancelled: the receive wait is removed and no value is taken.
                 return None;
             }
         }
@@ -554,7 +1469,25 @@ extend<T> Receiver<T> {
     /// Take an item without blocking, or `None` if the buffer is empty (also `None` if closed and empty).
     pub fn try_recv(self: &Receiver<T>) Option<T> {
         let inner = self.get();
+        if likely(inner.lf) {
+            if unlikely(runtime::deadlock_detect_on()) {
+                let mut g = inner.state.lock();
+                note_chan_owner(&mut g.get_mut().sole_receiver);
+            }
+            switch lf_try_pop(self.inner) {
+                Some(v) => {
+                    lf_wake_send(self.inner, 1);
+                    return Some(v);
+                },
+                None => {
+                    return None;
+                },
+            }
+        }
         let mut g = inner.state.lock();
+        if unlikely(runtime::deadlock_detect_on()) {
+            note_chan_owner(&mut g.get_mut().sole_receiver);
+        }
         {
             let s = g.get();
             if s.count == 0 {
@@ -565,28 +1498,121 @@ extend<T> Receiver<T> {
         inner.not_full.notify_one();
         return Some(v);
     }
-    /// Take up to `max` buffered items in ONE lock acquisition, appending them to `out` in order; returns how
-    /// many were taken. Waits like `recv` until at least one is there, and returns 0 once the channel is
-    /// closed and drained (so a `while recv_batch(..) > 0` loop terminates). `max` of 0 takes nothing and
-    /// never waits. A cancelled wait takes nothing and reports 0.
-    ///
-    /// The consumer half of `send_batch`, and the same argument: `recv` in a loop pays a lock, an unlock and
-    /// a wake for every single item, while draining a run of them pays that once. Use it wherever the
-    /// consumer can work on several items at a time; `recv` remains right for one-at-a-time hand-off. A run
-    /// of `n` items wakes at most `n` senders, never every one queued.
+    /// Take up to `max` buffered items in one batch, appending them to `out` in order; returns how many
+    /// were taken. Waits like `recv` until at least one is there, and returns 0 once the channel is closed
+    /// and drained. `max` of 0 takes nothing and never waits. A cancelled wait takes nothing and reports 0.
     pub fn recv_batch(self: &Receiver<T>, out: &mut Vector<T>, max: usize) usize {
         if max == 0 {
             return 0;
         }
         let inner = self.get();
+        if likely(inner.lf) {
+            if unlikely(runtime::deadlock_detect_on()) {
+                let mut g = inner.state.lock();
+                note_chan_owner(&mut g.get_mut().sole_receiver);
+            }
+            loop {
+                let got = lf_try_pop_batch(self.inner, out, max);
+                if got > 0 {
+                    lf_wake_send(self.inner, got);
+                    return got;
+                }
+                if !inner.not_empty.has_waiters() && runtime::worker_count() > 1 {
+                    let mut spins: i32 = 0;
+                    while spins < LF_WAIT_SPINS {
+                        if unlikely(
+                            unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0 || unsafe atomic::load_i64(
+                                &mut (*self.inner).a_senders,
+                                1,
+                            ) == 0,
+                        ) {
+                            break;
+                        }
+                        sc_runtime::sc_rt_cpu_relax();
+                        let g_spin = lf_try_pop_batch(self.inner, out, max);
+                        if g_spin > 0 {
+                            lf_wake_send(self.inner, g_spin);
+                            return g_spin;
+                        }
+                        if inner.not_empty.has_waiters() {
+                            break;
+                        }
+                        spins = spins + 1;
+                    }
+                }
+                let mut holder: u64 = 0;
+                if unlikely(runtime::deadlock_detect_on()) {
+                    let g = inner.state.lock();
+                    let n_snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
+                    holder = single_owner(g.get().sole_sender, n_snd);
+                }
+                unsafe sync::raw_mutex_lock(&mut (*self.inner).recv_lock);
+                atomic::fence(4);
+                let g2 = lf_try_pop_batch(self.inner, out, max);
+                if g2 > 0 {
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+                    lf_wake_send(self.inner, g2);
+                    return g2;
+                }
+                let closed = unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0;
+                let snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
+                if closed || snd == 0 {
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+                    if unsafe atomic::load_usize(&mut (*self.inner).lf_head, 1) != unsafe atomic::load_usize(
+                        &mut (*self.inner).lf_tail,
+                        1,
+                    ) {
+                        sc_runtime::sc_rt_cpu_relax();
+                        continue;
+                    }
+                    return 0;
+                }
+                if runtime::tracing() {
+                    runtime::trace("channel: recv_batch blocks (empty)", runtime::current_id());
+                }
+                let sd = runtime::current_deadline();
+                if sd != 0 && time::remaining_ns(sd) == 0 {
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+                    return 0;
+                }
+                let n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
+                let r = unsafe inner.not_empty.wait_raw_ex_unlock(
+                    &mut (*self.inner).recv_lock,
+                    sd,
+                    true,
+                    runtime::WK_CHANNEL_RECV,
+                    0,
+                    holder,
+                    snd as u64,
+                    n_receivers,
+                );
+                if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
+                    let _ = runtime::cancel_after_wait(true);
+                    return 0;
+                }
+            }
+        }
         let mut g = inner.state.lock();
+        if unlikely(runtime::deadlock_detect_on()) {
+            note_chan_owner(&mut g.get_mut().sole_receiver);
+        }
         loop {
             let mut ready = false;
             let mut done = false;
+            let mut n_senders: u64 = 0;
+            let mut n_receivers: u64 = 0;
+            let mut holder: u64 = 0;
             {
                 let s = g.get();
                 ready = s.count > 0;
-                done = !ready && (s.closed || s.senders == 0);
+                let closed = unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0;
+                let snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
+                done = !ready && (closed || snd == 0);
+                if !ready && !done {
+                    n_senders = snd as u64;
+                    n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
+                    holder = single_owner(s.sole_sender, snd);
+                }
             }
             if ready {
                 break;
@@ -597,10 +1623,22 @@ extend<T> Receiver<T> {
             if runtime::tracing() {
                 runtime::trace("channel: recv_batch blocks (empty)", runtime::current_id());
             }
-            let r = unsafe inner.not_empty.wait_raw(g.lock_handle(), 0, true, runtime::WK_CHANNEL_RECV);
+            let sd = runtime::current_deadline();
+            if sd != 0 && time::remaining_ns(sd) == 0 {
+                return 0;
+            }
+            let r = unsafe inner.not_empty.wait_raw_ex(
+                g.lock_handle(),
+                sd,
+                true,
+                runtime::WK_CHANNEL_RECV,
+                0,
+                holder,
+                n_senders,
+                n_receivers,
+            );
             if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
                 let _ = runtime::cancel_after_wait(true);
-                // Cancelled: nothing taken.
                 return 0;
             }
         }
@@ -610,12 +1648,10 @@ extend<T> Receiver<T> {
         } else {
             sm.count
         };
-        // One growth for the batch, while the lock is held for as few instructions as possible.
         out.reserve(n);
         for _i in 0..n {
             out.push(sm.pop());
         }
-        // Each slot freed can admit one sender.
         inner.not_full.notify_some(n);
         return n;
     }
@@ -624,13 +1660,15 @@ extend<T> Receiver<T> {
 extend<T> Receiver<T> as Free {
     pub fn free(self: &mut Receiver<T>) {
         let inner = self.get();
-        {
-            let mut g = inner.state.lock();
-            let s = g.get_mut();
-            s.receivers = s.receivers - 1;
-            if s.receivers == 0 {
-                // No consumers left: wake blocked senders (under the lock; it guards the wait queue) so
-                // they observe the closed channel and give up.
+        if unsafe atomic::sub_i64(&mut (*self.inner).a_receivers, 1, 3) == 1 {
+            // No consumers left: wake blocked senders under the lock so they cannot miss the transition.
+            if inner.lf {
+                atomic::fence(4);
+                unsafe sync::raw_mutex_lock(&mut (*self.inner).send_lock);
+                inner.not_full.notify_all();
+                unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+            } else {
+                let _g = inner.state.lock();
                 inner.not_full.notify_all();
             }
         }
@@ -638,11 +1676,15 @@ extend<T> Receiver<T> as Free {
     }
 }
 
-// A channel endpoint is selectable: `select` waits on it through this and nothing else. Both halves point at
-// the SAME state lock and differ only in the queue they sit on and what counts as ready.
+// A channel endpoint is selectable: `select` waits on it through this and nothing else. Lock-free bounded
+// channels pair `not_full` with `send_lock` and `not_empty` with `recv_lock`; unbounded/ZST channels share
+// `state`.
 extend<T> Sender<T> as sync::Selectable {
-    /// The channel's state lock.
+    /// The channel's send-wait lock (`send_lock` for lock-free bounded, `state` otherwise).
     pub unsafe fn select_lock(self: &Sender<T>) *mut sync::RawMutex {
+        if self.get().lf {
+            return &mut unsafe (*self.inner).send_lock;
+        }
         return unsafe self.get().state.raw_handle();
     }
     /// The queue a blocked `send` waits on.
@@ -652,15 +1694,50 @@ extend<T> Sender<T> as sync::Selectable {
     /// Would `try_send` do something other than wait? A closed or receiver-less channel counts as ready:
     /// `try_send` hands the value straight back rather than blocking.
     pub unsafe fn select_ready(self: &Sender<T>) bool {
-        // The selector holds `select_lock` across this call: that is what makes the unlocked read sound.
-        let s = unsafe self.get().state.locked_ref();
-        return s.count < s.cap || s.unbounded || s.closed || s.receivers == 0;
+        // Store-load barrier after `select` acquired `select_lock` pairs with lock-free `lf_wake_send`.
+        select_ready_fence();
+        if unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0 || unsafe atomic::load_i64(
+            &mut (*self.inner).a_receivers,
+            1,
+        ) == 0 {
+            return true;
+        }
+        let inner = self.get();
+        if inner.lf {
+            let slots = inner.lf_slots;
+            let cap = inner.lf_cap;
+            let mask = inner.lf_mask;
+            let pow2 = inner.lf_pow2;
+            let mut pos = unsafe atomic::load_usize(&mut (*self.inner).lf_tail, 0);
+            loop {
+                let idx = if pow2 {
+                    pos & mask
+                } else {
+                    pos % cap
+                };
+                let sl = unsafe (slots + idx);
+                let seq = unsafe atomic::load_usize(&mut unsafe (*sl).seq, 1);
+                let dif = seq as isize - (pos << 1) as isize;
+                if dif == 0 {
+                    return true;
+                }
+                if dif < 0 {
+                    return false;
+                }
+                pos = unsafe atomic::load_usize(&mut (*self.inner).lf_tail, 0);
+            }
+        }
+        let s = unsafe inner.state.locked_ref();
+        return s.count < s.cap || s.unbounded;
     }
 }
 
 extend<T> Receiver<T> as sync::Selectable {
-    /// The channel's state lock.
+    /// The channel's recv-wait lock (`recv_lock` for lock-free bounded, `state` otherwise).
     pub unsafe fn select_lock(self: &Receiver<T>) *mut sync::RawMutex {
+        if self.get().lf {
+            return &mut unsafe (*self.inner).recv_lock;
+        }
         return unsafe self.get().state.raw_handle();
     }
     /// The queue a blocked `recv` waits on.
@@ -670,8 +1747,40 @@ extend<T> Receiver<T> as sync::Selectable {
     /// Would `try_recv` do something other than wait? A drained channel with no senders left counts as
     /// ready: `recv` returns `None` at once rather than blocking.
     pub unsafe fn select_ready(self: &Receiver<T>) bool {
-        // See `Sender::select_ready`: the selector holds the lock across this call.
-        let s = unsafe self.get().state.locked_ref();
-        return s.count > 0 || s.closed || s.senders == 0;
+        // Store-load barrier after `select` acquired `select_lock` pairs with lock-free `lf_wake_recv`.
+        select_ready_fence();
+        if unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0 || unsafe atomic::load_i64(
+            &mut (*self.inner).a_senders,
+            1,
+        ) == 0 {
+            return true;
+        }
+        let inner = self.get();
+        if inner.lf {
+            let slots = inner.lf_slots;
+            let cap = inner.lf_cap;
+            let mask = inner.lf_mask;
+            let pow2 = inner.lf_pow2;
+            let mut pos = unsafe atomic::load_usize(&mut (*self.inner).lf_head, 0);
+            loop {
+                let idx = if pow2 {
+                    pos & mask
+                } else {
+                    pos % cap
+                };
+                let sl = unsafe (slots + idx);
+                let seq = unsafe atomic::load_usize(&mut unsafe (*sl).seq, 1);
+                let dif = seq as isize - (pos << 1 | 1) as isize;
+                if dif == 0 {
+                    return true;
+                }
+                if dif < 0 {
+                    return false;
+                }
+                pos = unsafe atomic::load_usize(&mut (*self.inner).lf_head, 0);
+            }
+        }
+        let s = unsafe inner.state.locked_ref();
+        return s.count > 0;
     }
 }

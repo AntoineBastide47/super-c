@@ -18,8 +18,10 @@ import std::mem::ptr;
 /// Interest and readiness bits of the poller.
 pub const RD: i32 = 1;
 pub const WR: i32 = 2;
+/// Registration error reported back from a batched changelist poll (`sc_io_wait_batch`).
+pub const ERR: i32 = 4;
 /// Most events one `sc_io_wait` returns; each is three `i32` values in the output buffer.
-pub const EV_MAX: i32 = 64;
+pub const EV_MAX: i32 = 256;
 
 // Descriptor numbers the epoll interest table covers: the reactor's record bound (`REC_MAX` in
 // std/parallel/io.spc).
@@ -590,6 +592,9 @@ pub unsafe fn sc_io_write(fd: i32, buf: *const void, n: usize) isize {
 struct Poller {
     pub q: i32,
     pub wake: [i32; 2],
+    // Atomic 0/1: coalesces concurrent `sc_io_wake` calls so only one write hits the wake pipe/eventfd
+    // until `sc_io_wait` drains it.
+    pub wake_pending: i32,
     // Linux: per descriptor, the bits registered since its last delivered event. epoll keeps one mask per
     // descriptor and a modification replaces it, so each registration carries the union. Zero pages until
     // touched. Null on macOS.
@@ -740,6 +745,19 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, _known: i32) i32 {
 @platform(macos | ios)
 pub unsafe fn sc_io_forget(_ptr: *mut void, _fd: i32) {}
 
+/// Whether `fd` collides with the poller's own internal descriptors (the kqueue or wake pipe).
+@platform(macos | ios)
+pub unsafe fn sc_io_is_internal(ptr: *mut void, fd: i32) bool {
+    let p = unsafe *(ptr as *const Poller);
+    return fd == p.q || fd == p.wake[0] || fd == p.wake[1];
+}
+
+/// Non-kqueue backends check internal descriptors inside `sc_io_set`.
+@platform(linux | android | windows | wasm)
+pub unsafe fn sc_io_is_internal(_ptr: *mut void, _fd: i32) bool {
+    return false;
+}
+
 /// Add the ONE-SHOT `want` bits to the interest in `fd`; `known` says the backend still holds a
 /// registration for `fd` (epoll keeps a fired one, disabled). 0 on success, 1 when the descriptor cannot
 /// be polled and is always ready, -1 with errno on failure. Callable from any thread.
@@ -824,8 +842,11 @@ fn unwatchable_or_failed() i32 {
 /// Interrupt a concurrent sc_io_wait; null is ignored. Callable from any thread.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_io_wake(ptr: *mut void) {
-    let p = ptr as *const Poller;
+    let p = ptr as *mut Poller;
     if p == null {
+        return;
+    }
+    if !unsafe atomic::cas_i32(&mut (*p).wake_pending, 0, 1, false, 4, 0) {
         return;
     }
     // Eight bytes: an eventfd takes exactly a u64 counter increment, and a pipe takes any length. A failed
@@ -834,25 +855,61 @@ pub unsafe fn sc_io_wake(ptr: *mut void) {
     let _ = unsafe unistd::write((*p).wake[1], &one, 8);
 }
 
-/// Block up to `timeout_ms` (-1 = forever) and collect up to `max` events into `out`, three `i32` each:
-/// the descriptor, its ready bits (an error or hang-up sets both), and the interest bits the backend
-/// dropped by reporting it. The count, 0 on timeout, -1 on error. Wake events never appear in `out`.
+/// Submit up to `EV_MAX` one-shot registrations and block up to `timeout_ms` (-1 = forever) in one
+/// `kevent` syscall, collecting up to `max` events into `out` (three `i32` each). Registration errors are
+/// reported with `ERR` in `ready` and the failed direction bit in `dropped`.
 @platform(macos | ios)
-pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i32) i32 {
-    let p = unsafe *(ptr as *const Poller);
+pub unsafe fn sc_io_wait_batch(
+    ptr: *mut void,
+    ch_fds: *const i32,
+    ch_dirs: *const i32,
+    nch: i32,
+    out: *mut i32,
+    max: i32,
+    timeout_ms: i32,
+) i32 {
+    let pm = ptr as *mut Poller;
+    let p = unsafe *pm;
     let lim = if max > EV_MAX {
         EV_MAX
     } else {
         max
     };
-    let mut evs = unsafe zeroed::<[kevent; EV_MAX as usize]>();
+    let mut ch = Uninit::<[kevent; EV_MAX as usize]> { none: 0 };
+    let mut nchanges: i32 = 0;
+    if nch > 0 {
+        let mut i: usize = 0;
+        let limit = if nch > EV_MAX {
+            EV_MAX as usize
+        } else {
+            nch as usize
+        };
+        while i < limit {
+            let fd = unsafe ch_fds[i];
+            let dir = unsafe ch_dirs[i];
+            let filt = if dir == WR {
+                EVFILT_WRITE
+            } else {
+                EVFILT_READ
+            };
+            unsafe ch.value[i] = kevent { ident: fd as usize, filter: filt, flags: EV_ADD | EV_ONESHOT };
+            i = i + 1;
+        }
+        nchanges = limit as i32;
+    }
+    let mut evs = Uninit::<[kevent; EV_MAX as usize]> { none: 0 };
     let ts = timespec { tv_sec: timeout_ms / 1000, tv_nsec: (timeout_ms % 1000) as i64 * 1000000 };
     let tp: *const timespec = if timeout_ms >= 0 {
         &ts
     } else {
         null
     };
-    let n = unsafe kevent_call(p.q, null, 0, &mut evs[0], lim, tp);
+    let ch_ptr: *const kevent = if nchanges > 0 {
+        &ch.value[0]
+    } else {
+        null
+    };
+    let n = unsafe kevent_call(p.q, ch_ptr, nchanges, &mut evs.value[0], lim, tp);
     if n < 0 {
         return if errno::errno() == EINTR {
             0
@@ -862,19 +919,32 @@ pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i3
     }
     let mut k: usize = 0;
     for i in 0..n as usize {
-        let e = unsafe evs[i];
+        let e = unsafe evs.value[i];
         let fd = e.ident as i32;
         if fd == p.wake[0] {
             drain(fd);
+            unsafe atomic::store_i32(&mut (*pm).wake_pending, 0, 4);
             continue;
         }
-        let mut ready = if e.filter == EVFILT_WRITE {
+        let dropped = if e.filter == EVFILT_WRITE {
             WR
         } else {
             RD
         };
-        let dropped = ready;
-        if (e.flags & (EV_EOF | EV_ERROR)) != 0 {
+        if (e.flags & EV_ERROR) != 0 {
+            if e.data == 0 {
+                continue;
+            }
+            unsafe {
+                out[3 * k] = fd;
+                out[3 * k + 1] = ERR;
+                out[3 * k + 2] = dropped;
+            }
+            k = k + 1;
+            continue;
+        }
+        let mut ready = dropped;
+        if (e.flags & EV_EOF) != 0 {
             ready = RD | WR;
         }
         unsafe {
@@ -885,6 +955,28 @@ pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i3
         k = k + 1;
     }
     return k as i32;
+}
+
+/// Non-kqueue fallback for `sc_io_wait_batch`: delegates straight to `sc_io_wait`.
+@platform(linux | android | windows | wasm)
+pub unsafe fn sc_io_wait_batch(
+    ptr: *mut void,
+    _ch_fds: *const i32,
+    _ch_dirs: *const i32,
+    _nch: i32,
+    out: *mut i32,
+    max: i32,
+    timeout_ms: i32,
+) i32 {
+    return unsafe sc_io_wait(ptr, out, max, timeout_ms);
+}
+
+/// Block up to `timeout_ms` (-1 = forever) and collect up to `max` events into `out`, three `i32` each:
+/// the descriptor, its ready bits (an error or hang-up sets both), and the interest bits the backend
+/// dropped by reporting it. The count, 0 on timeout, -1 on error. Wake events never appear in `out`.
+@platform(macos | ios)
+pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i32) i32 {
+    return unsafe sc_io_wait_batch(ptr, null, null, 0, out, max, timeout_ms);
 }
 
 /// Block up to `timeout_ms` (-1 = forever) and collect up to `max` events into `out`, three `i32` each:
@@ -898,8 +990,8 @@ pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i3
     } else {
         max
     };
-    let mut evs = unsafe zeroed::<[epoll_event; EV_MAX as usize]>();
-    let n = unsafe epoll_wait(p.q, &mut evs[0], lim, timeout_ms);
+    let mut evs = Uninit::<[epoll_event; EV_MAX as usize]> { none: 0 };
+    let n = unsafe epoll_wait(p.q, &mut evs.value[0], lim, timeout_ms);
     if n < 0 {
         return if errno::errno() == EINTR {
             0
@@ -909,10 +1001,11 @@ pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i3
     }
     let mut k: usize = 0;
     for i in 0..n as usize {
-        let e = unsafe evs[i];
+        let e = unsafe evs.value[i];
         let fd = e.data.fd;
         if fd == p.wake[0] {
             drain(fd);
+            unsafe atomic::store_i32(&mut (*(ptr as *mut Poller)).wake_pending, 0, 4);
             continue;
         }
         // The one-shot fired and holds nothing now: the next registration starts a new union.

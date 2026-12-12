@@ -1,8 +1,5 @@
-# The permanent probe lane: whatever currently needs proving on a real runner lives here as the job
-# content, run on demand from the Actions tab. Edit the jobs for the next investigation; do not remove
-# the file. Current probe: multi-threaded allocator benchmarks on Linux, Windows, and macOS (local hot
-# cache, libc spill, per-thread Pool upper bound, over-aligned churn, cross-thread producer/consumer,
-# and multi-thread burst RSS retention), plus `alloc_bench` and the freed-block cache test.
+# Before vs After std::parallel lockless runtime probe on Linux x86_64, Linux arm64, Windows x86_64, and macOS arm64.
+# HEAD~1 = BEFORE (main 8b00bb65); HEAD = AFTER (lockless std::parallel + futex + batched kqueue/wake coalescing).
 name: Debug
 on:
   workflow_dispatch
@@ -12,445 +9,198 @@ concurrency:
   group: debug-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  alloc-mt-probe:
-    name: alloc-mt-probe (${{ matrix.target }})
+  parallel-before-after:
+    name: parallel-before-after (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: linux }
-          - { os: windows-latest, target: windows }
-          - { os: macos-latest, target: macos }
+          - { label: linux-x86_64, os: ubuntu-latest, toolchain: linux, boot: linux }
+          - { label: linux-arm64, os: ubuntu-26.04-arm, toolchain: linux_arm64, boot: linux }
+          - { label: windows-x86_64, os: windows-latest, toolchain: windows, boot: windows }
+          - { label: macos-arm64, os: macos-latest, toolchain: macos, boot: macos }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
 
       - uses: ./.github/actions/toolchain
         with:
-          target: ${{ matrix.target }}
+          target: ${{ matrix.toolchain }}
 
       - uses: ./.github/actions/bootstrap
         with:
-          target: ${{ matrix.target }}
+          target: ${{ matrix.boot }}
 
-      - name: Print runner CPU info
+      - name: Print runner info
         run: |
           uname -a || true
-          if [ "${{ matrix.target }}" = linux ]; then
+          if [ "${{ matrix.boot }}" = linux ]; then
             nproc
-            lscpu | grep -i -E 'model name|cpu\(s\)' || true
-            ldd --version | head -1 || true
-          elif [ "${{ matrix.target }}" = macos ]; then
+            lscpu | grep -i -E 'model name|architecture|cpu\(s\)' || true
+            ulimit -n || true
+          elif [ "${{ matrix.boot }}" = macos ]; then
             sysctl -n machdep.cpu.brand_string hw.ncpu || true
+            ulimit -n || true
           else
             pwsh -NoProfile -Command "(Get-CimInstance Win32_Processor).Name; [Environment]::ProcessorCount" || true
           fi
 
-      - name: Build release compiler (stage 0 -> stage 1)
+      - name: Prepare BEFORE tree (HEAD~1) and build BEFORE & AFTER compilers
         run: |
           set -eu
           ext="${BINEXT:-}"
-          SC_LEAK_CHECK=fatal "./super-c-boot${ext}" build --bootstrap-tags -fno-prove --out-dir=build/s0 -o "super-c-s0${ext}"
-          SC_LEAK_CHECK=fatal "./super-c-s0${ext}" build --profile=release --out-dir=build/rel -o "super-c${ext}"
+          rm -rf before
+          mkdir -p before
+          git archive HEAD~1 | tar -x -C before
+          cp "super-c-boot${ext}" "before/super-c-boot${ext}"
+          cp ci/scale_probe.spc before/ci/scale_probe.spc
+          echo "=== Building BEFORE compiler (HEAD~1) ==="
+          (cd before && SC_LEAK_CHECK=fatal "./super-c-boot${ext}" build --bootstrap-tags -fno-prove --out-dir=build/s0 -o "super-c${ext}")
+          test -x "before/super-c${ext}"
+          echo "=== Building AFTER compiler (HEAD) ==="
+          SC_LEAK_CHECK=fatal "./super-c-boot${ext}" build --bootstrap-tags -fno-prove --out-dir=build/s0 -o "super-c${ext}"
           test -x "./super-c${ext}"
 
-      - name: Verify allocator tests under leak check
+      - name: Verify AFTER concurrency tests and hunts under leak check
         run: |
           set -eu
           ext="${BINEXT:-}"
-          SC_TEST_SUPERC="$PWD/super-c${ext}" SC_LEAK_CHECK=fatal "./super-c${ext}" test --quiet --filter=freed_blocks_return_whole
-          SC_LEAK_CHECK=fatal "./super-c${ext}" test --quiet --filter=alloc_test
-          SC_LEAK_CHECK=fatal "./super-c${ext}" test --quiet --filter=alloc_parallel_test
-
-      - name: Run alloc_bench
-        run: |
-          set -eu
-          ext="${BINEXT:-}"
-          "./super-c${ext}" bench --filter=alloc_bench
-
-      - name: Build and run multi-threaded allocator probe
-        run: |
-          set -eu
-          ext="${BINEXT:-}"
-          mkdir -p probe_mt
-          cat > probe_mt/main.spc <<'SPC'
-          import std::alloc;
-          import std::parallel::channel;
-          import std::parallel::thread;
-          import std::platform::clock;
-          import std::platform::process;
-          @platform(linux | android)
-          import fcntl;
-          @platform(macos | ios | linux | android)
-          import unistd;
-          @platform(windows)
-          import stdlib;
-
-          const BATCH_HOT: usize = 512;
-          const BATCH_SPILL: usize = 4096;
-          const ALIGN_CACHELINE: usize = 64;
-
-          @platform(macos | ios)
-          extern "C" {
-              fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut *mut void) i32;
-          }
-
-          @platform(macos | ios)
-          fn rss_now() u64 {
-              let mut buf: [u64; 37] = [0; 37];
-              if unsafe proc_pid_rusage(unistd::getpid(), 4, ((&mut buf[0]) as *mut u64) as *mut *mut void) != 0 {
-                  return 0;
-              }
-              return buf[8];
-          }
-
-          @platform(linux | android)
-          fn rss_now() u64 {
-              let fd = unsafe fcntl::open("/proc/self/status".ptr() as *const char, fcntl::O_RDONLY);
-              if fd < 0 {
-                  return 0;
-              }
-              let mut buf: [char; 4096] = [0 as char; 4096];
-              let got = unsafe unistd::read(fd, (&mut buf[0]) as *mut char, 4095);
-              let _ = unsafe unistd::close(fd);
-              if got <= 0 {
-                  return 0;
-              }
-              let s = str::from_cbuf(buf);
-              let at = s.find("\nVmRSS:");
-              if at < 0 {
-                  return 0;
-              }
-              let rest = s.slice(at as usize + 7, s.len());
-              let end = rest.find(" kB");
-              if end < 0 {
-                  return 0;
-              }
-              return switch rest.slice(0, end as usize).trim().parse_u64() {
-                  Some(kib) => kib * 1024,
-                  None => 0,
-              };
-          }
-
-          @platform(windows)
-          extern "C" "windows.h" {
-              fn GetCurrentProcess() *mut void;
-          }
-
-          @platform(windows)
-          extern "C" "psapi.h" {
-              @import("PROCESS_MEMORY_COUNTERS")
-              struct ProcessMemoryCounters {
-                  pub cb: stdlib::c_ulong,
-                  @import("PageFaultCount")
-                  pub page_fault_count: stdlib::c_ulong,
-                  @import("PeakWorkingSetSize")
-                  pub peak_working_set_size: usize,
-                  @import("WorkingSetSize")
-                  pub working_set_size: usize,
-                  @import("QuotaPeakPagedPoolUsage")
-                  pub quota_peak_paged_pool_usage: usize,
-                  @import("QuotaPagedPoolUsage")
-                  pub quota_paged_pool_usage: usize,
-                  @import("QuotaPeakNonPagedPoolUsage")
-                  pub quota_peak_non_paged_pool_usage: usize,
-                  @import("QuotaNonPagedPoolUsage")
-                  pub quota_non_paged_pool_usage: usize,
-                  @import("PagefileUsage")
-                  pub pagefile_usage: usize,
-                  @import("PeakPagefileUsage")
-                  pub peak_pagefile_usage: usize,
-              }
-              fn K32GetProcessMemoryInfo(process: *mut void, counters: *mut ProcessMemoryCounters, cb: stdlib::c_ulong) i32;
-          }
-
-          @platform(windows)
-          fn rss_now() u64 {
-              let mut pmc = unsafe Reflect::zeroed::<ProcessMemoryCounters>();
-              if unsafe K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, sizeof(ProcessMemoryCounters) as stdlib::c_ulong) == 0 {
-                  return 0;
-              }
-              return pmc.working_set_size as u64;
-          }
-
-          @platform(wasm)
-          fn rss_now() u64 {
-              return 0;
-          }
-
-          struct Held<H: Allocator>
-              invariant H::owns(self.ptr, self.size, self.align)
-          {
-              ptr: *mut void,
-              size: usize,
-              align: usize,
-          }
-
-          @noinline
-          fn local_churn(size: usize, align: usize, batch: usize, rounds: usize) u64
-              requires size as int <= isize::MAX as int && align != 0 && (align & align - 1) == 0
-              panics if true
-          {
-              let mut g = Global {};
-              let mut ptrs = Vector::<Held<Global>>::with_capacity(batch);
-              let mut acc: u64 = 0;
-              for r in 0..rounds {
-                  for i in 0..batch {
-                      let p = unsafe g.alloc(size, align);
-                      unsafe *(p as *mut u8) = (i + r) as u8;
-                      ptrs.push(Held::<Global> { ptr: p, size: size, align: align });
-                  }
-                  while ptrs.len() > 0 {
-                      let b = ptrs.pop().unwrap();
-                      acc += unsafe *(b.ptr as *mut u8);
-                      unsafe g.dealloc(b.ptr, b.size, b.align);
-                  }
-              }
-              return acc;
-          }
-
-          @noinline
-          fn pool_churn(size: usize, align: usize, batch: usize, rounds: usize) u64
-              requires size as int <= isize::MAX as int && align != 0 && (align & align - 1) == 0
-              panics if true
-          {
-              let pool = alloc::Pool::<Global>::new();
-              let mut h = pool.allocator();
-              let mut ptrs = Vector::<Held<alloc::PoolAlloc<Global>>>::with_capacity(batch);
-              let mut acc: u64 = 0;
-              for r in 0..rounds {
-                  for i in 0..batch {
-                      let p = unsafe h.alloc(size, align);
-                      unsafe *(p as *mut u8) = (i + r) as u8;
-                      ptrs.push(Held::<alloc::PoolAlloc<Global>> { ptr: p, size: size, align: align });
-                  }
-                  while ptrs.len() > 0 {
-                      let b = ptrs.pop().unwrap();
-                      acc += unsafe *(b.ptr as *mut u8);
-                      unsafe h.dealloc(b.ptr, b.size, b.align);
-                  }
-              }
-              return acc;
-          }
-
-          fn run_mt_local(label: str, use_pool: bool, size: usize, align: usize, batch: usize, rounds: usize, nthreads: usize)
-              requires size as int <= isize::MAX as int && align != 0 && (align & align - 1) == 0
-              panics if true
-          {
-              let total_ops = nthreads * rounds * batch * 2;
-              let t0 = clock::monotonic_ns();
-              let mut handles = Vector::<thread::JoinHandle<u64>>::with_capacity(nthreads);
-              for _ in 0..nthreads {
-                  let h = thread::spawn(fn() u64 {
-                      if size > isize::MAX as usize || align == 0 || (align & align - 1) != 0 {
-                          return 0;
-                      }
-                      if use_pool {
-                          return pool_churn(size, align, batch, rounds);
-                      }
-                      return local_churn(size, align, batch, rounds);
-                  });
-                  handles.push(h);
-              }
-              let mut acc: u64 = 0;
-              while handles.len() > 0 {
-                  let h = handles.pop().unwrap();
-                  acc += h.join();
-              }
-              let dt = clock::monotonic_ns() - t0;
-              let ns_per_op_10 = dt * 10 / total_ops as u64;
-              let total_mops = total_ops as u64 * 1000 / if dt == 0 {
-                  1
-              } else {
-                  dt
-              };
-              println(
-                  "{} t={} : {}.{} ns/op (agg {} Mops/s, {} ms, acc={})",
-                  label,
-                  nthreads,
-                  ns_per_op_10 / 10,
-                  ns_per_op_10 % 10,
-                  total_mops,
-                  dt / 1000000,
-                  acc & 0xFF,
-              );
-          }
-
-          fn run_mt_xthread(label: str, size: usize, pairs: usize, batches_per_pair: usize, batch_len: usize) {
-              let total_ops = pairs * batches_per_pair * batch_len * 2;
-              let t0 = clock::monotonic_ns();
-              let mut handles = Vector::<thread::JoinHandle<u64>>::with_capacity(pairs * 2);
-              for _ in 0..pairs {
-                  let ch = channel::Channel::<Vector<Vector<u8>>>::bounded(8);
-                  let tx = ch.sender();
-                  let rx = ch.receiver();
-                  let prod = thread::spawn(fn() u64 {
-                      let mut produced: u64 = 0;
-                      for b in 0..batches_per_pair {
-                          let mut v = Vector::<Vector<u8>>::with_capacity(batch_len);
-                          for i in 0..batch_len {
-                              let mut blk = Vector::<u8>::with_capacity(size);
-                              blk.push((b + i) as u8);
-                              v.push(blk);
-                          }
-                          let _ = tx.send(v);
-                          produced += batch_len as u64;
-                      }
-                      return produced;
-                  });
-                  let cons = thread::spawn(fn() u64 {
-                      let mut acc: u64 = 0;
-                      while let Some(mut v) = rx.recv() {
-                          while v.len() > 0 {
-                              let blk = v.pop().unwrap();
-                              acc += blk[0];
-                          }
-                      }
-                      return acc;
-                  });
-                  handles.push(prod);
-                  handles.push(cons);
-              }
-              let mut acc: u64 = 0;
-              while handles.len() > 0 {
-                  let h = handles.pop().unwrap();
-                  acc += h.join();
-              }
-              let dt = clock::monotonic_ns() - t0;
-              let ns_per_op_10 = dt * 10 / total_ops as u64;
-              let total_mops = total_ops as u64 * 1000 / if dt == 0 {
-                  1
-              } else {
-                  dt
-              };
-              println(
-                  "{} pairs={} : {}.{} ns/op (agg {} Mops/s, {} ms, acc={})",
-                  label,
-                  pairs,
-                  ns_per_op_10 / 10,
-                  ns_per_op_10 % 10,
-                  total_mops,
-                  dt / 1000000,
-                  acc & 0xFF,
-              );
-          }
-
-          fn run_mt_burst_rss(nthreads: usize) {
-              let rss0 = rss_now();
-              let done_ch = channel::Channel::<u64>::bounded(nthreads);
-              let hold_ch = channel::Channel::<u64>::bounded(nthreads);
-              let done_rx = done_ch.receiver();
-              let hold_tx = hold_ch.sender();
-              let mut handles = Vector::<thread::JoinHandle<u64>>::with_capacity(nthreads);
-              let t0 = clock::monotonic_ns();
-              for tid in 0..nthreads {
-                  let dtx = done_ch.sender();
-                  let hrx = hold_ch.receiver();
-                  let h = thread::spawn(fn() u64 {
-                      let mut live = Vector::<Vector<u8>>::with_capacity(24576);
-                      let mut acc: u64 = 0;
-                      let mut h: u64 = (tid as u64 + 1).wrapping_mul(0x9E3779B97F4A7C15);
-                      for i in 0..24576usize {
-                          h = h.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                          let sz = 64 + ((h >> 33) as usize % 2048);
-                          let mut v = Vector::<u8>::with_capacity(sz);
-                          let mut k: usize = 0;
-                          while k < sz {
-                              v.push((i + k) as u8);
-                              k += 64;
-                          }
-                          acc += v[0];
-                          live.push(v);
-                      }
-                      live.clear();
-                      let _ = dtx.send(acc);
-                      let _ = hrx.recv();
-                      return acc;
-                  });
-                  handles.push(h);
-              }
-              let mut acc: u64 = 0;
-              for _ in 0..nthreads {
-                  acc += done_rx.recv().unwrap_or(0);
-              }
-              let dt = clock::monotonic_ns() - t0;
-              let rss_after_drop = rss_now();
-              let rss_peak = process::peak_rss().unwrap_or(0);
-              Global::trim();
-              let rss_after_trim = rss_now();
-              for _ in 0..nthreads {
-                  let _ = hold_tx.send(1);
-              }
-              while handles.len() > 0 {
-                  let h = handles.pop().unwrap();
-                  acc += h.join();
-              }
-              let rss_after_join = rss_now();
-              println(
-                  "mt_burst_rss t={} : {} ms | rss MiB: start={} peak={} after_drop={} after_trim={} after_join={} (acc={})",
-                  nthreads,
-                  dt / 1000000,
-                  rss0 / 1048576,
-                  rss_peak / 1048576,
-                  rss_after_drop / 1048576,
-                  rss_after_trim / 1048576,
-                  rss_after_join / 1048576,
-                  acc & 0xFF,
-              );
-          }
-
-          fn main() i32 {
-              let counts: [usize; 4] = [1, 2, 4, 8];
-              println("=== 1. Local churn inside LK_CACHE (batch=512, 64B, align=8) ===");
-              for i in 0..4usize {
-                  run_mt_local("global_hot_64  ", false, 64, 8, BATCH_HOT, 4000, counts[i]);
-              }
-              println("=== 2. Local churn spilling to OS libc (batch=4096, 64B, align=8) ===");
-              for i in 0..4usize {
-                  run_mt_local("global_spill_64", false, 64, 8, BATCH_SPILL, 500, counts[i]);
-              }
-              println("=== 3. Per-thread Pool baseline (batch=4096, 64B, align=8) ===");
-              for i in 0..4usize {
-                  run_mt_local("pool_64        ", true, 64, 8, BATCH_SPILL, 500, counts[i]);
-              }
-              println("=== 4. Local over-aligned churn (batch=1024, 64B, align=64) ===");
-              for i in 0..4usize {
-                  run_mt_local("global_aln64   ", false, 64, ALIGN_CACHELINE, 1024, 1000, counts[i]);
-              }
-              println("=== 5. Cross-thread producer/consumer (64B and 512B) ===");
-              let pair_counts: [usize; 3] = [1, 2, 4];
-              for i in 0..3usize {
-                  run_mt_xthread("xthread_64 ", 64, pair_counts[i], 2000, 256);
-              }
-              for i in 0..3usize {
-                  run_mt_xthread("xthread_512", 512, pair_counts[i], 1000, 256);
-              }
-              println("=== 6. Multi-thread burst RSS retention ===");
-              run_mt_burst_rss(4);
-              println("=== 7. Medium tier & large slab (16K / 32K / 64K) ===");
-              for i in 0..4usize {
-                  run_mt_local("global_16k     ", false, 16384, 8, 64, 500, counts[i]);
-              }
-              for i in 0..4usize {
-                  run_mt_local("global_32k     ", false, 32768, 8, 32, 500, counts[i]);
-              }
-              for i in 0..4usize {
-                  run_mt_local("global_64k     ", false, 65536, 8, 16, 500, counts[i]);
-              }
-              println("=== 8. Multi-arena working set (12 MiB per thread, 1024B) ===");
-              for i in 0..3usize {
-                  run_mt_local("global_12mb    ", false, 1024, 8, 12288, 25, counts[i]);
-              }
-              return 0;
-          }
-          SPC
-          "./super-c${ext}" build probe_mt/main.spc --profile=release -o "probe_mt/mt_probe${ext}"
-          echo "=== warmup ==="
-          "./probe_mt/mt_probe${ext}" >/dev/null
-          for r in 1 2; do
-            echo "=== round $r ==="
-            "./probe_mt/mt_probe${ext}"
+          SC_TEST_SUPERC="$PWD/super-c${ext}" SC_LEAK_CHECK=fatal "./super-c${ext}" test --quiet --filter=thread_test
+          SC_TEST_SUPERC="$PWD/super-c${ext}" SC_LEAK_CHECK=fatal "./super-c${ext}" test --quiet --filter=io_test
+          for h in queue_hunt race_hunt mutex_hunt cancel_hunt blocking_hunt io_hunt; do
+            echo "=== hunt: $h ==="
+            "./super-c${ext}" build "ci/${h}.spc" -o "build/${h}${ext}"
+            SC_LEAK_CHECK=fatal "./build/${h}${ext}"
           done
+
+      - name: Run micro_bench (BEFORE vs AFTER)
+        run: |
+          set -euo pipefail
+          ext="${BINEXT:-}"
+          echo "=== BEFORE micro_bench ==="
+          (cd before && "./super-c${ext}" bench --filter=micro_bench) | tee before_micro.txt
+          echo "=== AFTER micro_bench ==="
+          "./super-c${ext}" bench --filter=micro_bench | tee after_micro.txt
+
+      - name: Run workload_bench subset (BEFORE vs AFTER)
+        run: |
+          set -euo pipefail
+          ext="${BINEXT:-}"
+          lanes="burst_idle burst_nogap blocking_saturation parked_task_memory"
+          if [ "${{ matrix.boot }}" = linux ] || [ "${{ matrix.boot }}" = macos ]; then
+            lanes="$lanes socket_readiness socket_bidir socket_idle_many"
+          fi
+          : > before_workload.txt
+          : > after_workload.txt
+          for lane in $lanes; do
+            echo "=== BEFORE workload_bench::$lane ==="
+            (cd before && "./super-c${ext}" bench --filter="$lane") | tee -a before_workload.txt
+            echo "=== AFTER workload_bench::$lane ==="
+            "./super-c${ext}" bench --filter="$lane" | tee -a after_workload.txt
+          done
+
+      - name: Run scaling probe (BEFORE vs AFTER)
+        run: |
+          set -euo pipefail
+          ext="${BINEXT:-}"
+          if [ "${{ matrix.boot }}" = linux ] || [ "${{ matrix.boot }}" = macos ]; then
+            ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true
+            echo "ulimit -n: $(ulimit -n)"
+          fi
+          (cd before && "./super-c${ext}" build ci/scale_probe.spc --profile=release -o "build/scale_probe${ext}")
+          "./super-c${ext}" build ci/scale_probe.spc --profile=release -o "build/scale_probe${ext}"
+          echo "=== warmup ==="
+          "./before/build/scale_probe${ext}" >/dev/null
+          "./build/scale_probe${ext}" >/dev/null
+          : > before_scale.txt
+          : > after_scale.txt
+          for r in 1 2 3; do
+            echo "=== BEFORE scale round $r ==="
+            "./before/build/scale_probe${ext}" | tee -a before_scale.txt
+            echo "=== AFTER scale round $r ==="
+            "./build/scale_probe${ext}" | tee -a after_scale.txt
+          done
+
+      - name: Compare BEFORE vs AFTER summary
+        run: |
+          if python3 -c "import sys" >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" - <<'PY'
+          import re, statistics, sys, os
+
+          def parse_bench(path):
+              out = {}
+              cur = None
+              with open(path, encoding="utf-8", errors="replace") as f:
+                  for line in f:
+                      m = re.match(r"^(micro_bench|workload_bench)::(\S+)", line.strip())
+                      if m:
+                          cur = f"{m.group(1)}::{m.group(2)}"
+                          out[cur] = {}
+                          continue
+                      if not cur:
+                          continue
+                      m = re.match(r"^\s*per\s+\S+\s+([0-9.]+)\s+ns", line)
+                      if m:
+                          out[cur]["ns"] = float(m.group(1))
+                      m = re.match(r"^\s*cpu\s+([0-9.]+)\s+ms per round", line)
+                      if m:
+                          out[cur]["cpu_ms"] = float(m.group(1))
+                      m = re.search(r"([0-9.]+)\s+M cycles", line)
+                      if m:
+                          out[cur]["mcyc"] = float(m.group(1))
+                      m = re.match(r"^\s*time \(ms\)\s+median\s+([0-9.]+)", line)
+                      if m:
+                          out[cur]["ms"] = float(m.group(1))
+              return out
+
+          def parse_scale(path):
+              vals = {}
+              with open(path, encoding="utf-8", errors="replace") as f:
+                  for line in f:
+                      m = re.match(r"^SCALE\s+(\S+)\s+([0-9.]+)\s+ms", line.strip())
+                      if m:
+                          vals.setdefault(m.group(1), []).append(float(m.group(2)))
+              return {k: statistics.median(v) for k, v in vals.items()}
+
+          bm = parse_bench("before_micro.txt")
+          am = parse_bench("after_micro.txt")
+          bw = parse_bench("before_workload.txt")
+          aw = parse_bench("after_workload.txt")
+          bs = parse_scale("before_scale.txt")
+          as_ = parse_scale("after_scale.txt")
+
+          lines = []
+          lines.append(f"=== SUMMARY ({os.environ.get('LABEL', '')}) ===")
+          lines.append("--- micro_bench & workload_bench ---")
+          lines.append(f"{'Benchmark':40s} {'Before ns':>10s} {'After ns':>10s} {'Speedup':>8s} {'Bef cpu_ms':>11s} {'Aft cpu_ms':>11s}")
+          for src_b, src_a in [(bm, am), (bw, aw)]:
+              for k in src_b:
+                  if k in src_a and "ns" in src_b[k] and "ns" in src_a[k]:
+                      bns, ans = src_b[k]["ns"], src_a[k]["ns"]
+                      sp = bns / ans if ans > 0 else 0.0
+                      bcpu = src_b[k].get("cpu_ms", 0.0)
+                      acpu = src_a[k].get("cpu_ms", 0.0)
+                      lines.append(f"{k:40s} {bns:10.1f} {ans:10.1f} {sp:7.2f}x {bcpu:11.3f} {acpu:11.3f}")
+
+          lines.append("--- scale_probe (median of 3 rounds, ms) ---")
+          lines.append(f"{'Variant':32s} {'Before ms':>10s} {'After ms':>10s} {'Speedup':>8s}")
+          for k in bs:
+              if k in as_:
+                  bv, av = bs[k], as_[k]
+                  sp = bv / av if av > 0 else 0.0
+                  lines.append(f"{k:32s} {bv:10.2f} {av:10.2f} {sp:7.2f}x")
+
+          report = "\n".join(lines)
+          print(report)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("```\n" + report + "\n```\n")
+          PY
+        env:
+          LABEL: ${{ matrix.label }}
