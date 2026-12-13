@@ -7979,6 +7979,49 @@ fn main() i32 {
 )",
         42,
     );
+    b.add(
+        "const-expr generic arguments and wide integer returns in contracts",
+        M"(struct Buf<const N: usize> {
+    data: [u64; (N + 1) / 2],
+}
+extend<const N: usize> Buf<N> {
+    fn half_len(self: &Buf<N>) usize
+        requires N < usize::MAX
+        ensures |r| r == (N + 1) / 2
+    {
+        return (N + 1) / 2;
+    }
+}
+fn doubled_len<const M: usize>(x: &Buf<{M * 2}>) usize
+    requires M >= 1 && M <= 1024
+    ensures |r| r == M
+{
+    return x.half_len();
+}
+fn keep_slot0(v: u64, i: usize) u64
+    requires i >= 1 && i < 4
+    ensures |r| r == v
+{
+    let mut a: [u64; 4] = [0; 4];
+    a[0] = v;
+    a[i] = 99;
+    return a[0];
+}
+fn wide_roundtrip(v: i64) u64
+    ensures |r| r == v as u64
+{
+    let w = Int::<256>::from(v);
+    return w.limb(0);
+}
+fn main() i32 {
+    let b = Buf::<6> { data: [0; 3] };
+    let n = doubled_len::<3>(&b);
+    let u = wide_roundtrip(keep_slot0(39, 2) as i64);
+    return (n + u as usize) as i32;
+}
+)",
+        42,
+    );
 }
 
 @test
@@ -9429,6 +9472,29 @@ fn bad(xs: []i16, j: usize) i16x8
     return simd::load::<i16, 8>(xs, j);
 })",
         "cannot prove",
+    );
+    b.add(
+        "mutable field call returning pointer refreshes field state",
+        M"(struct It { idx: usize, cap: usize }
+extend It {
+    fn next1(self: &mut It) Option<*const i64>
+        ensures |r| old(self.idx) < self.cap ==> self.idx > old(self.idx)
+    {
+        if self.idx >= self.cap { return None; }
+        self.idx = self.idx + 1;
+        return Some(null);
+    }
+}
+struct Wrap { it: It }
+fn bad(w: &mut Wrap) Option<*const i64>
+    ensures true
+{
+    switch w.it.next1() {
+        Some(x) => { assert false by {}; return Some(x); },
+        None => { return None; },
+    }
+})",
+        "cannot prove this 'assert'",
     );
     h::expect_build_errs(b);
 }

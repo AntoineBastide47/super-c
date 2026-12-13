@@ -20,19 +20,28 @@ runs:
 
     - name: Clean release outputs
       shell: bash
-      run: rm -rf build src/build ci/build super-c super-c.exe* super-c-boot* smoke*
+      run: rm -rf build build-stage0 src/build ci/build super-c super-c.exe* super-c-boot* stage0-super-c* smoke*
 
     - uses: ./.github/actions/bootstrap
       with:
         target: ${{ inputs.platform || inputs.target }}
 
+    # Two-stage bootstrap matching check.sh: stage 0 is compiled by the previous release (`--bootstrap-tags`,
+    # `-fno-prove`), and stage 1 is compiled by stage 0 (`--profile=test`, all proofs checked) so the uploaded
+    # compiler reflects current codegen and proofs rather than any bug in the previous release.
     - name: Build the compiler
       shell: bash
       run: |
         set -eu
         bin="super-c${BINEXT:-}"
-        SC_LEAK_CHECK=fatal "./super-c-boot${BINEXT:-}" build --bootstrap-tags -fno-prove
-        test -x "./$bin"
+        s0="stage0-super-c${BINEXT:-}"
+        SC_LEAK_CHECK=fatal "./super-c-boot${BINEXT:-}" build --bootstrap-tags -fno-prove --out-dir=build-stage0 -o "$s0"
+        test -x "./$s0"
+        if [ "${{ inputs.target }}" != linux_arm64 ]; then
+          SC_LEAK_CHECK=fatal "./$s0" build --profile=test
+          rm -f "$s0"
+          test -x "./$bin"
+        fi
 
     # Against the arm64 C library (headers and libraries, no compiler); the test shards rebuild it on arm64.
     - name: Cross-build the arm64 compiler
@@ -42,7 +51,8 @@ runs:
         set -eu
         sudo apt-get update
         sudo apt-get install -y libc6-dev-arm64-cross
-        SC_LEAK_CHECK=fatal ./super-c build --target=linux --arch=aarch64 --sysroot=/usr/aarch64-linux-gnu --out-dir=build-a64 -o super-c-a64
+        SC_LEAK_CHECK=fatal ./stage0-super-c build --profile=test --target=linux --arch=aarch64 --sysroot=/usr/aarch64-linux-gnu --out-dir=build-a64 -o super-c-a64
+        rm -f stage0-super-c
         mv super-c-a64 super-c
 
     - uses: actions/upload-artifact@v7

@@ -109,6 +109,9 @@ fn global_cross_thread_remote_batch_and_exit_flush() {
     // on a dedicated consumer thread so >12 full remote batches (32 each) and the partial tail flush on exit.
     let ch = channel::Channel::<Vector<Vector<u8>>>::bounded(4);
     let rx = ch.receiver();
+    // Create the sender before spawning the consumer so `rx.recv()` cannot observe `a_senders == 0`
+    // and return `None` early.
+    let tx = ch.sender();
     let cons = thread::spawn(
         fn() u64 {
             let mut ok: u64 = 0;
@@ -124,7 +127,7 @@ fn global_cross_thread_remote_batch_and_exit_flush() {
         },
     );
     {
-        let tx = ch.sender();
+        let tx = tx;
         let sizes: [usize; 4] = [64, 512, 12288, 32768];
         for round in 0usize..4 {
             let mut batch = Vector::<Vector<u8>>::with_capacity(100);

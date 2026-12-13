@@ -53,7 +53,7 @@ const fn round_up(p: *mut u8, end: *mut u8, mask: usize) *mut u8
 // The bump state. `base` is never null, so a null pointer (an empty container's buffer) never ends at the
 // cursor.
 struct ArenaState<A: Allocator>
-    invariant self.base != null && self.base as usize <= self.cur as usize && self.cur as usize <= self.end as usize && (self.buf_len == 0 || self.buf != null) && self.next_size <= CHUNK_SIZE_GROWTH_MAX
+    invariant self.base != null && self.base as usize <= self.cur as usize && self.cur as usize <= self.end as usize && (self.buf_len == 0 || self.buf != null && (self.buf as usize) as int + self.buf_len as int <= usize::MAX as int) && self.next_size <= CHUNK_SIZE_GROWTH_MAX
 {
     cur: *mut u8, // next free byte of the current region
     end: *mut u8, // one past the current region
@@ -99,7 +99,7 @@ const fn grown(n: usize) usize
 
 extend<A: Allocator> ArenaState<A> {
     const fn new(buf: *mut u8, buf_len: usize, upstream: A) ArenaState<A>
-        requires buf_len == 0 || buf != null
+        requires buf_len == 0 || buf != null && (buf as usize) as int + buf_len as int <= usize::MAX as int
     {
         let mut next_size = grown(buf_len);
         if next_size < CHUNK_SIZE_INITIAL {
@@ -123,7 +123,10 @@ extend<A: Allocator> ArenaState<A> {
     }
 
     // Point the cursor at the start of the caller buffer, or at an empty region when there is none.
-    const fn restart(self: &mut Self) {
+    const fn restart(self: &mut Self)
+        ensures self.base == self.cur && self.cur as usize <= self.end as usize && self.used_closed == 0
+        ensures self.chunks.view().len() == old(self.chunks.view().len())
+    {
         let mut base = empty_region();
         let mut end = base;
         if self.buf_len != 0 {
@@ -229,7 +232,10 @@ extend<A: Allocator> ArenaState<A> {
     // The block of the current region that ends at the cursor gives its bytes back. Integer arithmetic:
     // `ptr` may be null with a zero size.
     @always_inline
-    unsafe const fn dealloc(self: &mut Self, ptr: *mut void, size: usize) {
+    unsafe const fn dealloc(self: &mut Self, ptr: *mut void, size: usize)
+        ensures self.base == old(self.base) && self.end == old(self.end)
+        ensures self.base as usize <= self.cur as usize && self.cur as usize <= old(self.cur as usize)
+    {
         let at = ptr as usize;
         if at <= self.cur as usize && self.cur as usize - at == size && at >= self.base as usize {
             self.cur = ptr as *mut u8;
@@ -260,7 +266,9 @@ extend<A: Allocator> ArenaState<A> {
     }
 
     // Keep the largest chunk as the spare, return the others upstream.
-    fn reset(self: &mut Self) {
+    fn reset(self: &mut Self)
+        ensures self.base == self.cur && self.used_closed == 0 && self.chunks.view().len() == 0
+    {
         let mut keep = self.spare.take();
         while let Some(c) = self.chunks.pop() {
             let larger = switch keep.as_ref() {
@@ -279,27 +287,43 @@ extend<A: Allocator> ArenaState<A> {
         self.restart();
     }
 
-    const fn bytes_used(self: &Self) usize {
-        return self.used_closed + (self.cur as usize - self.base as usize);
+    const fn bytes_used(self: &Self) usize
+        panics if self.used_closed as int + (self.cur as usize - self.base as usize) as int > usize::MAX as int
+        ensures |r| r as int == self.used_closed as int + ((self.cur as usize) as int - (self.base as usize) as int)
+    {
+        let cur_used = self.cur as usize - self.base as usize;
+        if self.used_closed > usize::MAX - cur_used {
+            panic("Arena: used byte count overflow");
+        }
+        return self.used_closed + cur_used;
     }
 }
 
 extend<'b, A: Allocator> Arena<'b, A> {
     /// An empty arena whose chunks come from `upstream`; it requests nothing before the first `alloc`.
-    pub const fn new_in(upstream: A) Arena<'b, A> {
+    pub const fn new_in(upstream: A) Arena<'b, A>
+        panics if false
+    {
         return Arena::<A> { state: UnsafeCell::<ArenaState<A>>::new(ArenaState::<A>::new(null, 0, upstream)) };
     }
 
     /// An arena that allocates from `buf` first and from chunks of `upstream` once `buf` is full. It
     /// borrows `buf` for `'b` and never frees it.
-    pub const fn with_buffer_in(buf: []'b mut u8, upstream: A) Arena<'b, A> {
+    pub const fn with_buffer_in(buf: []'b mut u8, upstream: A) Arena<'b, A>
+        panics if buf.len != 0 && (buf.ptr == null || (buf.ptr as usize) as int + buf.len as int > usize::MAX as int)
+    {
+        if buf.len != 0 && (buf.ptr == null || buf.ptr as usize > usize::MAX - buf.len) {
+            panic("Arena: invalid caller buffer");
+        }
         let st = ArenaState::<A>::new(buf.ptr, buf.len, upstream);
         return Arena::<A> { state: UnsafeCell::<ArenaState<A>>::new(st) };
     }
 
     /// The allocator handle for containers. Every copy borrows the arena: it cannot be reset, moved or
     /// freed while a handle is live.
-    pub const fn allocator(self: &Self) ArenaAlloc<A> {
+    pub const fn allocator(self: &Self) ArenaAlloc<A>
+        panics if false
+    {
         return ArenaAlloc::<A> { state: self.state.get() };
     }
 
@@ -311,12 +335,16 @@ extend<'b, A: Allocator> Arena<'b, A> {
 
     /// Bytes of the blocks handed out since construction or `reset`, with their alignment padding, minus
     /// the blocks rolled back by `dealloc` or a shrinking `realloc`.
-    pub const fn bytes_used(self: &Self) usize {
+    pub const fn bytes_used(self: &Self) usize
+        panics if true
+    {
         return self.state.get_ref().bytes_used();
     }
 
     /// Bytes the arena can hand out without new chunks: the caller buffer and every chunk it holds.
-    pub const fn bytes_reserved(self: &Self) usize {
+    pub const fn bytes_reserved(self: &Self) usize
+        panics if true
+    {
         let st = self.state.get_ref();
         return st.reserved + st.buf_len;
     }
@@ -324,13 +352,17 @@ extend<'b, A: Allocator> Arena<'b, A> {
 
 extend<'b, A: Allocator + Default> Arena<'b, A> {
     /// An empty arena over a default-constructed upstream allocator.
-    pub fn new() Arena<'b, A> {
+    pub fn new() Arena<'b, A>
+        panics if false
+    {
         return Arena::<A>::new_in(A::default());
     }
 
     /// `with_buffer_in` with a default-constructed upstream allocator. `Arena::<NoAlloc>::with_buffer`
     /// never touches the heap: a request past the buffer panics.
-    pub fn with_buffer(buf: []'b mut u8) Arena<'b, A> {
+    pub fn with_buffer(buf: []'b mut u8) Arena<'b, A>
+        panics if buf.len != 0 && (buf.ptr == null || (buf.ptr as usize) as int + buf.len as int > usize::MAX as int)
+    {
         return Arena::<A>::with_buffer_in(buf, A::default());
     }
 }

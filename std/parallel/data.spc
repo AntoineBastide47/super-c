@@ -36,6 +36,7 @@ import atomic;
 import sc_runtime;
 import std::parallel::runtime as runtime;
 import std::parallel::atomics as atomics;
+import std::spec::arith;
 
 // Chunks per worker. More than one lets a worker that finishes early pick up another chunk, which is most of
 // what dynamic scheduling buys, at no extra cost; many more would only add per-chunk overhead.
@@ -77,7 +78,9 @@ pub struct Options {
 
 extend Options {
     /// Static scheduling with an automatic grain: what the plain `range`/`each`/... forms use.
-    pub const fn default() Options {
+    pub const fn default() Options
+        ensures |r| r.grain_size == 0
+    {
         return Options { schedule: Static, grain_size: 0 };
     }
 }
@@ -102,22 +105,115 @@ pub struct Latch {
 /// One parallel call: where the work is, how it is claimed, and who to tell when a chunk ends.
 @no_const
 pub struct Batch {
-    pub latch: *mut Latch, // null: running inline on the calling thread, nothing to notify
+    latch: *mut Latch, // null: running inline on the calling thread, nothing to notify
     pub shared: *mut void, // the call's typed payload (the body closure)
-    pub cursor: atomics::Atomic<usize>, // Dynamic: next unclaimed index
-    pub end: usize,
-    pub grain: usize,
-    pub mode: i32, // 0 Static / 1 Dynamic / 2 Guided
-    pub nw: usize, // workers, which is what Guided divides the remaining work by
+    cursor: atomics::Atomic<usize>, // Dynamic: next unclaimed index
+    end: usize,
+    grain: usize,
+    mode: i32, // 0 Static / 1 Dynamic / 2 Guided
+    nw: usize, // workers, which is what Guided divides the remaining work by
 }
 
 /// A single chunk: its pre-assigned range (Static) and its ordinal, which `reduce` uses to pick a slot.
 @no_const
 pub struct ChunkEnv {
     pub batch: *mut Batch,
-    pub lo: usize,
-    pub hi: usize,
+    lo: usize,
+    hi: usize,
     pub idx: usize,
+}
+
+// Start offset of static chunk `i` when splitting `[0, total)` across `nchunks` chunks.
+spec fn partition_lo(total: usize, nchunks: usize, i: usize) int {
+    return if nchunks == 0 {
+        0
+    } else {
+        i as int * (total / nchunks) as int + if i < total % nchunks {
+            i
+        } else {
+            total % nchunks
+        } as int
+    };
+}
+
+lemma partition_step(total: usize, nchunks: usize, i: usize)
+    requires 1 <= nchunks && nchunks <= total && i < nchunks
+    ensures partition_lo(total, nchunks, i) < partition_lo(total, nchunks, i + 1)
+    ensures partition_lo(total, nchunks, i + 1) == partition_lo(total, nchunks, i) + (total / nchunks) as int + if i < total % nchunks {
+        1
+    } else {
+        0
+    }
+    ensures partition_lo(total, nchunks, i + 1) <= total as int
+{
+    let base = total / nchunks;
+    let extra = total % nchunks;
+    arith::div_mod(total as int, nchunks as int);
+    assert base >= 1 by {
+        if base == 0 {
+            assert total as int == extra as int && extra < nchunks by {};
+        }
+    };
+    assert (i as int + 1) * base as int == i as int * base as int + base as int by {};
+    arith::mul_le(i as int + 1, nchunks as int, base as int);
+}
+
+lemma partition_end(total: usize, nchunks: usize)
+    requires 1 <= nchunks && nchunks <= total
+    ensures partition_lo(total, nchunks, 0) == 0 && partition_lo(total, nchunks, nchunks) == total as int
+{
+    arith::div_mod(total as int, nchunks as int);
+}
+
+// Pairwise disjointness and exact `[0, total)` coverage of the static partition.
+lemma partition_disjoint(total: usize, nchunks: usize, i: usize, j: usize)
+    requires 1 <= nchunks && nchunks <= total && i < j && j < nchunks
+    ensures partition_lo(total, nchunks, i) < partition_lo(total, nchunks, i + 1)
+    ensures partition_lo(total, nchunks, i + 1) <= partition_lo(total, nchunks, j)
+    ensures partition_lo(total, nchunks, j) < partition_lo(total, nchunks, j + 1)
+    ensures partition_lo(total, nchunks, j + 1) <= total as int
+{
+    partition_step(total, nchunks, i);
+    partition_step(total, nchunks, j);
+    arith::mul_le(i as int + 1, j as int, (total / nchunks) as int);
+}
+
+lemma window_bounds(total: usize, size: usize, nc: usize, k: usize)
+    requires total > 0 && size > 0 && nc as int == (total as int + size as int - 1) / size as int && k < nc
+    ensures k as int * size as int < total as int
+    ensures k as int * size as int + if size > total - (k as int * size as int) as usize {
+        total - (k as int * size as int) as usize
+    } else {
+        size
+    } as int <= total as int
+{
+    let q0 = (total as int - 1) / size as int;
+    let q1 = (total as int + size as int - 1) / size as int;
+    arith::div_mod(total as int - 1, size as int);
+    arith::div_mod(total as int + size as int - 1, size as int);
+    assert nc as int == q0 + 1 && k as int <= q0 by {
+        assert (q0 + 1) * size as int == q0 * size as int + size as int by {};
+        if q1 > q0 + 1 {
+            assert (q0 + 2) * size as int == (q0 + 1) * size as int + size as int by {};
+            arith::mul_le(q0 + 2, q1, size as int);
+        }
+        if q1 < q0 + 1 {
+            assert (q1 + 1) * size as int == q1 * size as int + size as int by {};
+            arith::mul_le(q1 + 1, q0 + 1, size as int);
+        }
+    };
+    arith::mul_le(k as int, q0, size as int);
+}
+
+// Pairwise disjointness of `chunks_mut` windows `[k * size, min((k + 1) * size, total))`.
+lemma window_disjoint(total: usize, size: usize, nc: usize, k1: usize, k2: usize)
+    requires total > 0 && size > 0 && nc as int == (total as int + size as int - 1) / size as int && k1 < k2 && k2 < nc
+    ensures k1 as int * size as int + size as int <= k2 as int * size as int
+    ensures k2 as int * size as int < total as int
+{
+    window_bounds(total, size, nc, k2);
+    assert (k1 as int + 1) * size as int == k1 as int * size as int + size as int by {};
+    arith::mul_le(k1 as int + 1, k2 as int, size as int);
 }
 
 /// One chunk's job header and descriptor together: `dispatch` allocates the whole batch as one array in
@@ -133,7 +229,9 @@ pub struct ChunkJob {
 /// The next index range for this chunk, `[lo, hi)`; `false` once it has no more work. Static hands over the
 /// chunk's own range once; Dynamic claims `grain` indices at a time from the shared cursor, so a chunk that
 /// draws cheap indices comes back for more; Guided claims a share of what remains, shrinking to `grain`.
-pub unsafe fn next_range(ce: *mut ChunkEnv, lo: &mut usize, hi: &mut usize) bool {
+pub unsafe fn next_range(ce: *mut ChunkEnv, lo: &mut usize, hi: &mut usize) bool
+    ensures |ok| ok ==> *lo < *hi
+{
     let b = unsafe (*ce).batch;
     if unsafe (*b).mode == 0 {
         if unsafe (*ce).lo >= unsafe (*ce).hi {
@@ -148,18 +246,25 @@ pub unsafe fn next_range(ce: *mut ChunkEnv, lo: &mut usize, hi: &mut usize) bool
     let cur = &unsafe (*b).cursor;
     let grain = unsafe (*b).grain;
     let end = unsafe (*b).end;
+    if grain == 0 {
+        return false;
+    }
     if unsafe (*b).mode == 1 {
         let start = cur.fetch_add(grain, atomics::MemoryOrder::Relaxed);
         if start >= end {
             return false;
         }
-        let mut stop = start + grain;
+        let mut stop = start.saturating_add(grain);
         if stop > end {
             stop = end;
         }
         *lo = start;
         *hi = stop;
         return true;
+    }
+    let nw = unsafe (*b).nw;
+    if nw == 0 || nw > usize::MAX / 2 {
+        return false;
     }
     // Guided: take a share of what is LEFT rather than a fixed slice, so early claims are big (few trips to
     // the cursor) and late ones are small (nobody is left holding a long tail). `grain_size` is the floor.
@@ -170,7 +275,7 @@ pub unsafe fn next_range(ce: *mut ChunkEnv, lo: &mut usize, hi: &mut usize) bool
             return false;
         }
         let left = end - start;
-        let mut take = left / (unsafe (*b).nw * 2);
+        let mut take = left / (nw * 2);
         if take < grain {
             take = grain;
         }
@@ -186,7 +291,9 @@ pub unsafe fn next_range(ce: *mut ChunkEnv, lo: &mut usize, hi: &mut usize) bool
 }
 
 /// Report this chunk finished; the last one out wakes the caller.
-pub unsafe fn finish(ce: *mut ChunkEnv) {
+pub unsafe fn finish(ce: *mut ChunkEnv)
+    panics if true
+{
     let l = unsafe (*(*ce).batch).latch;
     if l == null {
         // Ran inline: the caller is this thread.
@@ -250,7 +357,9 @@ unsafe fn latch_wait(l: *mut Latch) {
 /// exactly what `dispatch` goes on to do. At most one chunk per `MIN_UNITS_PER_CHUNK` units, or per
 /// `grain_size` units when it is not 0, so a few heavy units (a section each, `sections`) still spread
 /// over the workers.
-pub fn chunk_count(total: usize, opts: Options) usize {
+pub fn chunk_count(total: usize, opts: Options) usize
+    ensures |r| total == 0 == (r == 0) && r <= total
+{
     if total == 0 {
         return 0;
     }
@@ -272,8 +381,8 @@ pub fn chunk_count(total: usize, opts: Options) usize {
         Dynamic => 1usize,
         Guided => 1usize,
     };
-    let mut n = nw * per_worker;
-    let by_units = (total + per - 1) / per;
+    let mut n = nw.saturating_mul(per_worker);
+    let by_units = total.div_ceil(per);
     if n > by_units {
         n = by_units;
     }
@@ -286,10 +395,145 @@ pub fn chunk_count(total: usize, opts: Options) usize {
     return n;
 }
 
+// Populate `nchunks - 1` contiguous, pairwise-disjoint job ranges covering `[partition_lo(total, nchunks, 1), total)`.
+unsafe fn init_partition_rest(
+    jobs: *mut ChunkJob,
+    bp: *mut Batch,
+    total: usize,
+    nchunks: usize,
+    c0_n: usize,
+    entry: fn(*mut void) void,
+)
+    requires 2 <= nchunks && nchunks <= total && c0_n as int == partition_lo(total, nchunks, 1) && c0_n <= total
+{
+    let base = total / nchunks;
+    let extra = total % nchunks;
+    let mut at: usize = c0_n;
+    partition_end(total, nchunks);
+    for i in 1..nchunks
+        invariant 1 <= i && i <= nchunks && at as int == partition_lo(total, nchunks, i) && at <= total
+    {
+        partition_step(total, nchunks, i);
+        let mut n = base;
+        if i < extra {
+            // Spread the remainder over the first chunks.
+            n = n + 1;
+        }
+        assert at as int + n as int == partition_lo(total, nchunks, i + 1) && n >= 1 && n <= total - at by {};
+        let hi = at + n;
+        assert at < hi && hi <= total by {};
+        let j = unsafe (jobs + (i - 1));
+        let env = ChunkEnv { batch: bp, lo: at, hi: hi, idx: i };
+        unsafe (*j).env = env;
+        runtime::job_init(&mut unsafe (*j).run, entry, &mut unsafe (*j).env);
+        at = hi;
+    }
+    assert at == total by {};
+}
+
+@inline
+unsafe fn run_chunk0_scoped(entry: fn(*mut void) void, ce0: *mut ChunkEnv)
+    panics if true
+{
+    // Run chunk 0 inline on the caller while workers execute chunks `1..nchunks`. If a plain OS thread had
+    // no `alloc::Stack` region before this call, scope any temporary region chunk 0 creates so it is
+    // released when chunk 0 finishes rather than pinned to the caller thread until process exit.
+    let scoped_stk = runtime::current() == null && sc_runtime::sc_rt_stk_get() == null && !unsafe TL_INLINE_STK;
+    if scoped_stk {
+        unsafe TL_INLINE_STK = true;
+        unsafe sc_runtime::sc_rt_stk_enter(null);
+    }
+    entry(ce0);
+    if scoped_stk {
+        let r = unsafe sc_runtime::sc_rt_stk_leave();
+        unsafe TL_INLINE_STK = false;
+        if r != null {
+            unsafe sc_runtime::sc_rt_stk_release(r);
+        }
+    }
+}
+
+@inline
+unsafe fn dispatch_multi(
+    total: usize,
+    nchunks: usize,
+    mode: i32,
+    opts: Options,
+    entry: fn(*mut void) void,
+    shared: *mut void,
+)
+    requires 2 <= nchunks && nchunks <= total
+    panics if true
+{
+    let mut nw = runtime::worker_count();
+    if nw == 0 {
+        nw = 1;
+    } else if nw > usize::MAX / 8 {
+        nw = usize::MAX / 8;
+    }
+    let mut grain = opts.grain_size;
+    if grain == 0 {
+        // A few claims per worker: responsive without thrashing the cursor.
+        grain = total / (nw * 8);
+    }
+    if grain == 0 {
+        grain = 1;
+    }
+    let mut latch = Latch {
+        left: atomics::Atomic::<i64>::new(nchunks as i64),
+        waiter: LATCH_ACTIVE,
+        oswake: 0,
+        co: null,
+        token: 0,
+    };
+    let mut b = Batch {
+        latch: &mut latch,
+        shared: shared,
+        cursor: atomics::Atomic::<usize>::new(0),
+        end: total,
+        grain: grain,
+        mode: mode,
+        nw: nw,
+    };
+    let bp = (&mut b) as *mut Batch;
+    let base = total / nchunks;
+    let extra = total % nchunks;
+    partition_step(total, nchunks, 0);
+    let c0_n = if extra > 0 {
+        base + 1
+    } else {
+        base
+    };
+    assert c0_n as int == partition_lo(total, nchunks, 1) && 1 <= c0_n && c0_n <= total by {};
+    let mut ce0 = ChunkEnv { batch: bp, lo: 0, hi: c0_n, idx: 0 };
+    let submit_n = nchunks - 1;
+    // Stack buffer for the common case (`submit_n <= STACK_JOBS`), heap fallback only for wide pools.
+    let mut stack_buf = Uninit::<Array<ChunkJob, STACK_JOBS>> { none: 0 };
+    let mut g = Global {};
+    let mut heap_jobs: *mut ChunkJob = null;
+    let jobs = if likely(submit_n <= STACK_JOBS) {
+        ((&mut stack_buf.value) as *mut Array<ChunkJob, STACK_JOBS>) as *mut ChunkJob
+    } else {
+        heap_jobs = (unsafe g.alloc(array_bytes::<ChunkJob>(submit_n), alignof(ChunkJob))) as *mut ChunkJob;
+        heap_jobs
+    };
+    unsafe init_partition_rest(jobs, bp, total, nchunks, c0_n, entry);
+    runtime::submit_jobs(&mut unsafe jobs[0].run, sizeof(ChunkJob), submit_n);
+    unsafe run_chunk0_scoped(entry, &mut ce0);
+    if unsafe atomic::load_i32(&mut latch.waiter, 1) != LATCH_DONE {
+        unsafe latch_wait(&mut latch);
+    }
+    if unlikely(heap_jobs != null) {
+        unsafe g.dealloc(heap_jobs, submit_n * sizeof(ChunkJob), alignof(ChunkJob));
+    }
+}
+
 /// Split `[0, total)` into chunks, run `entry` on each (inline when there is only one), and return once every
 /// chunk has finished. `shared` is the call's typed payload, handed to `entry` through the batch. `pub` for
 /// linkage: every entry point below is monomorphized in the caller's module and calls this.
-pub unsafe fn dispatch(total: usize, opts: Options, entry: fn(*mut void) void, shared: *mut void) {
+pub unsafe fn dispatch(total: usize, opts: Options, entry: fn(*mut void) void, shared: *mut void)
+    panics if true
+{
     let nchunks = chunk_count(total, opts);
     if nchunks == 0 {
         return;
@@ -319,85 +563,7 @@ pub unsafe fn dispatch(total: usize, opts: Options, entry: fn(*mut void) void, s
         entry(&mut ce);
         return;
     }
-    let nw = runtime::worker_count();
-    let mut grain = opts.grain_size;
-    if grain == 0 {
-        // A few claims per worker: responsive without thrashing the cursor.
-        grain = total / (nw * 8);
-    }
-    if grain == 0 {
-        grain = 1;
-    }
-    let mut latch = Latch {
-        left: atomics::Atomic::<i64>::new(nchunks as i64),
-        waiter: LATCH_ACTIVE,
-        oswake: 0,
-        co: null,
-        token: 0,
-    };
-    let mut b = Batch {
-        latch: &mut latch,
-        shared: shared,
-        cursor: atomics::Atomic::<usize>::new(0),
-        end: total,
-        grain: grain,
-        mode: mode,
-        nw: nw,
-    };
-    let bp = (&mut b) as *mut Batch;
-    let base = total / nchunks;
-    let extra = total % nchunks;
-    let c0_n = if extra > 0 {
-        base + 1
-    } else {
-        base
-    };
-    let mut ce0 = ChunkEnv { batch: bp, lo: 0, hi: c0_n, idx: 0 };
-    let submit_n = nchunks - 1;
-    // Stack buffer for the common case (`submit_n <= STACK_JOBS`), heap fallback only for wide pools.
-    let mut stack_buf = Uninit::<Array<ChunkJob, STACK_JOBS>> { none: 0 };
-    let mut g = Global {};
-    let mut heap_jobs: *mut ChunkJob = null;
-    let jobs = if likely(submit_n <= STACK_JOBS) {
-        ((&mut stack_buf.value) as *mut Array<ChunkJob, STACK_JOBS>) as *mut ChunkJob
-    } else {
-        heap_jobs = (unsafe g.alloc(array_bytes::<ChunkJob>(submit_n), alignof(ChunkJob))) as *mut ChunkJob;
-        heap_jobs
-    };
-    let mut at: usize = c0_n;
-    for i in 1..nchunks {
-        let mut n = base;
-        if i < extra {
-            n = n + 1;
-        }
-        let j = unsafe (jobs + (i - 1));
-        unsafe (*j).env = ChunkEnv { batch: bp, lo: at, hi: at + n, idx: i };
-        runtime::job_init(&mut unsafe (*j).run, entry, &mut unsafe (*j).env);
-        at = at + n;
-    }
-    runtime::submit_jobs(&mut unsafe jobs[0].run, sizeof(ChunkJob), submit_n);
-    // Run chunk 0 inline on the caller while workers execute chunks `1..nchunks`. If a plain OS thread had
-    // no `alloc::Stack` region before this call, scope any temporary region chunk 0 creates so it is
-    // released when chunk 0 finishes rather than pinned to the caller thread until process exit.
-    let scoped_stk = runtime::current() == null && sc_runtime::sc_rt_stk_get() == null && !unsafe TL_INLINE_STK;
-    if scoped_stk {
-        unsafe TL_INLINE_STK = true;
-        unsafe sc_runtime::sc_rt_stk_enter(null);
-    }
-    entry(&mut ce0);
-    if scoped_stk {
-        let r = unsafe sc_runtime::sc_rt_stk_leave();
-        unsafe TL_INLINE_STK = false;
-        if r != null {
-            unsafe sc_runtime::sc_rt_stk_release(r);
-        }
-    }
-    if unsafe atomic::load_i32(&mut latch.waiter, 1) != LATCH_DONE {
-        unsafe latch_wait(&mut latch);
-    }
-    if unlikely(heap_jobs != null) {
-        unsafe g.dealloc(heap_jobs, submit_n * sizeof(ChunkJob), alignof(ChunkJob));
-    }
+    unsafe dispatch_multi(total, nchunks, mode, opts, entry, shared);
 }
 
 // Index-parallel loop.
@@ -419,7 +585,7 @@ pub unsafe fn range_chunk<F: fn(usize) + Send + Sync>(e: *mut void) {
     let mut hi: usize = 0;
     while next_range(ce, &mut lo, &mut hi) {
         for i in lo..hi {
-            b(base + i);
+            b(base.wrapping_add(i));
         }
     }
     finish(ce);
@@ -427,22 +593,32 @@ pub unsafe fn range_chunk<F: fn(usize) + Send + Sync>(e: *mut void) {
 
 /// Run `body(i)` for every `i` in `r`, in parallel, and return once all of them have run. Replaces a `for`
 /// loop whose iterations are independent.
-pub fn range<F: fn(usize) + Send + Sync>(r: Range<usize>, body: F) {
+pub fn range<F: fn(usize) + Send + Sync>(r: Range<usize>, body: F)
+    panics if true
+{
     range_with(r, Options::default(), body);
 }
 
 /// `range` with an explicit schedule and grain.
-pub fn range_with<F: fn(usize) + Send + Sync>(r: Range<usize>, opts: Options, body: F) {
-    let end = if r.inclusive {
-        r.end + 1
+pub fn range_with<F: fn(usize) + Send + Sync>(r: Range<usize>, opts: Options, body: F)
+    panics if true
+{
+    let count = if r.inclusive {
+        if r.start > r.end {
+            return;
+        }
+        if r.start == 0 && r.end == usize::MAX {
+            panic("parallel::range: inclusive range 0..=usize::MAX exceeds usize");
+        }
+        r.end - r.start + 1
     } else {
-        r.end
+        if r.end <= r.start {
+            return;
+        }
+        r.end - r.start
     };
-    if end <= r.start {
-        return;
-    }
     let mut sh = RangeShared::<F> { body: body, start: r.start };
-    unsafe dispatch(end - r.start, opts, range_chunk::<F>, &mut sh);
+    unsafe dispatch(count, opts, range_chunk::<F>, &mut sh);
 }
 
 // Per-element, read-only.
@@ -456,7 +632,9 @@ pub struct EachShared<T, F> {
 }
 
 /// The `each` chunk trampoline. `pub` for linkage.
-pub unsafe fn each_chunk<T, F: fn(&T) + Send + Sync>(e: *mut void) {
+pub unsafe fn each_chunk<T, F: fn(&T) + Send + Sync>(e: *mut void)
+    panics if true
+{
     let ce = e as *mut ChunkEnv;
     let sh = (unsafe (*(*ce).batch).shared) as *mut EachShared<T, F>;
     let b = unsafe (*sh).body;
@@ -477,12 +655,16 @@ pub unsafe fn each_chunk<T, F: fn(&T) + Send + Sync>(e: *mut void) {
 }
 
 /// Run `body(&element)` for every element, in parallel.
-pub fn each<T, F: fn(&T) + Send + Sync>(items: []T, body: F) {
+pub fn each<T, F: fn(&T) + Send + Sync>(items: []T, body: F)
+    panics if true
+{
     each_with(items, Options::default(), body);
 }
 
 /// `each` with an explicit schedule and grain.
-pub fn each_with<T, F: fn(&T) + Send + Sync>(items: []T, opts: Options, body: F) {
+pub fn each_with<T, F: fn(&T) + Send + Sync>(items: []T, opts: Options, body: F)
+    panics if true
+{
     let n = items.len();
     if n == 0 {
         return;
@@ -502,7 +684,9 @@ pub struct EachMutShared<T, F> {
 }
 
 /// The `each_mut` chunk trampoline. `pub` for linkage.
-pub unsafe fn each_mut_chunk<T, F: fn(&mut T) + Send + Sync>(e: *mut void) {
+pub unsafe fn each_mut_chunk<T, F: fn(&mut T) + Send + Sync>(e: *mut void)
+    panics if true
+{
     let ce = e as *mut ChunkEnv;
     let sh = (unsafe (*(*ce).batch).shared) as *mut EachMutShared<T, F>;
     let b = unsafe (*sh).body;
@@ -524,12 +708,16 @@ pub unsafe fn each_mut_chunk<T, F: fn(&mut T) + Send + Sync>(e: *mut void) {
 /// Run `body(&mut element)` for every element, in parallel. Each element goes to exactly one worker, so the
 /// mutations cannot race: that partition is this module's one unsafe step, audited here instead of being
 /// a hole in the type system.
-pub fn each_mut<T, F: fn(&mut T) + Send + Sync>(items: []mut T, body: F) {
+pub fn each_mut<T, F: fn(&mut T) + Send + Sync>(items: []mut T, body: F)
+    panics if true
+{
     each_mut_with(items, Options::default(), body);
 }
 
 /// `each_mut` with an explicit schedule and grain.
-pub fn each_mut_with<T, F: fn(&mut T) + Send + Sync>(items: []mut T, opts: Options, body: F) {
+pub fn each_mut_with<T, F: fn(&mut T) + Send + Sync>(items: []mut T, opts: Options, body: F)
+    panics if true
+{
     let n = items.len();
     if n == 0 {
         return;
@@ -550,7 +738,9 @@ pub struct ChunksShared<T, F> {
 }
 
 /// The `chunks_mut` trampoline: the dispatched unit is a chunk index, not an element. `pub` for linkage.
-pub unsafe fn chunks_mut_chunk<T, F: fn([]mut T) + Send + Sync>(e: *mut void) {
+pub unsafe fn chunks_mut_chunk<T, F: fn([]mut T) + Send + Sync>(e: *mut void)
+    panics if true
+{
     let ce = e as *mut ChunkEnv;
     let sh = (unsafe (*(*ce).batch).shared) as *mut ChunksShared<T, F>;
     let b = unsafe (*sh).body;
@@ -560,10 +750,14 @@ pub unsafe fn chunks_mut_chunk<T, F: fn([]mut T) + Send + Sync>(e: *mut void) {
     let mut lo: usize = 0;
     let mut hi: usize = 0;
     while next_range(ce, &mut lo, &mut hi) {
+        assert(total > 0 && size > 0, "parallel::chunks_mut: empty total or zero chunk size");
+        let nc = total.div_ceil(size);
+        assert(hi <= nc, "parallel::chunks_mut: chunk range past the end of the slice");
         for k in lo..hi {
+            window_bounds(total, size, nc, k);
             let at = k * size;
             let mut n = size;
-            if at + n > total {
+            if n > total - at {
                 // The last chunk is short.
                 n = total - at;
             }
@@ -576,12 +770,16 @@ pub unsafe fn chunks_mut_chunk<T, F: fn([]mut T) + Send + Sync>(e: *mut void) {
 
 /// Hand each worker a whole `[]mut T` window of `size` elements (the last one may be shorter), in parallel.
 /// Use it when the work is per-window rather than per-element: a blocked matrix pass, a batched encode.
-pub fn chunks_mut<T, F: fn([]mut T) + Send + Sync>(items: []mut T, size: usize, body: F) {
+pub fn chunks_mut<T, F: fn([]mut T) + Send + Sync>(items: []mut T, size: usize, body: F)
+    panics if true
+{
     chunks_mut_with(items, size, Options::default(), body);
 }
 
 /// `chunks_mut` with an explicit schedule and grain.
-pub fn chunks_mut_with<T, F: fn([]mut T) + Send + Sync>(items: []mut T, size: usize, opts: Options, body: F) {
+pub fn chunks_mut_with<T, F: fn([]mut T) + Send + Sync>(items: []mut T, size: usize, opts: Options, body: F)
+    panics if true
+{
     let n = items.len();
     let step = if size == 0 {
         1usize
@@ -591,7 +789,7 @@ pub fn chunks_mut_with<T, F: fn([]mut T) + Send + Sync>(items: []mut T, size: us
     if n == 0 {
         return;
     }
-    let nchunks = (n + step - 1) / step;
+    let nchunks = n.div_ceil(step);
     let mut sh = ChunksShared::<T, F> { body: body, items: items.ptr, total: n, size: step };
     // A unit is a whole window the caller sized: the automatic grain is one window, not
     // MIN_UNITS_PER_CHUNK of them.
@@ -645,7 +843,9 @@ pub fn reduce<T, A, MK: fn() A + Send + Sync, FOLD: fn(A, &T) A + Send + Sync, C
     make: MK,
     fold: FOLD,
     combine: COMB,
-) A {
+) A
+    panics if true
+{
     return reduce_with::<T, A, MK, FOLD, COMB>(items, Options::default(), make, fold, combine);
 }
 
@@ -656,7 +856,9 @@ pub fn reduce_with<T, A, MK: fn() A + Send + Sync, FOLD: fn(A, &T) A + Send + Sy
     make: MK,
     fold: FOLD,
     combine: COMB,
-) A {
+) A
+    panics if true
+{
     let n = items.len();
     let nslots = chunk_count(n, opts);
     if nslots == 0 {
@@ -728,14 +930,19 @@ pub unsafe fn section_entry<F: fn() + Send + Sync>(env: *mut void)
 extend Sections {
     /// Register a section. Each `add` may take a different closure type: they are boxed and type-erased,
     /// so the sections need not be uniform.
-    pub fn add<F: fn() + Send + Sync>(self: &mut Sections, f: F) {
+    pub fn add<F: fn() + Send + Sync>(self: &mut Sections, f: F)
+        panics if true
+        ensures self.entries.len() == old(self.entries.len()) + 1
+    {
         let mut g = Global {};
         let slot = (unsafe g.alloc(sizeof(F), alignof(F))) as *mut F;
         unsafe slot[0] = f;
         self.entries.push(SectionJob::new(unsafe section_entry::<F>, slot));
     }
     /// How many sections are registered.
-    pub fn len(self: &Sections) usize {
+    pub fn len(self: &Sections) usize
+        ensures |r| r == self.entries.len()
+    {
         return self.entries.len();
     }
 }
@@ -771,7 +978,9 @@ pub unsafe fn sections_chunk(e: *mut void) {
 ///     });
 ///
 /// One section per claim, so a slow section never holds up the others.
-pub fn sections<F: fn(&mut Sections)>(build: F) {
+pub fn sections<F: fn(&mut Sections)>(build: F)
+    panics if true
+{
     let mut s = Sections { entries: Vector::<SectionJob>::new() };
     build(&mut s);
     let n = s.entries.len();

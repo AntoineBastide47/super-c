@@ -329,7 +329,7 @@ extend Cnf {
         } else if nc > cap {
             nc = cap;
         }
-        self.lits.resize_default(nc);
+        vec_grow_zero_u32(&mut self.lits, nc);
         self.lits_cap = nc;
         self.p_lits = self.lits.as_mut_ptr();
     }
@@ -361,7 +361,7 @@ extend Cnf {
         } else if nc > cap {
             nc = cap;
         }
-        self.ends.resize_default(nc);
+        vec_grow_zero_u32(&mut self.ends, nc);
         self.ends_cap = nc;
         self.p_ends = self.ends.as_mut_ptr();
     }
@@ -386,7 +386,7 @@ extend Cnf {
     }
 
     pub(package) fn shrink(self: &mut Self, tight: bool) {
-        let keep_bytes: usize = pick(tight, 32768, 262144);
+        let keep_bytes: usize = pick(tight, 32768, 65536);
         let va_lits: usize = pick(tight, 64 * 1024 * 1024, 64 * 1024 * 1024);
         let va_ends: usize = pick(tight, 32 * 1024 * 1024, 32 * 1024 * 1024);
         let va_units: usize = 8 * 1024 * 1024;
@@ -697,7 +697,7 @@ pub(package) struct Blaster {
     atoms: GateTable, // `term << 2 | sel`: an atom's variable
     vk: GateTable, // `term << 16 | width`: the start of its bits in `vecs`
     pub(package) vecs: Vector<u32>,
-    fm: HashU32U32, // a formula's literal
+    fm: HybridU32Map, // a formula's literal
     nat: HashU32U32,
     pub(package) leaves: Vector<u32>, // the integer terms the bits leave free, in order
     work: Vector<u64>,
@@ -740,7 +740,7 @@ extend Blaster {
             atoms: GateTable::new(),
             vk: GateTable::new(),
             vecs: Vector::<u32>::new(),
-            fm: HashU32U32::new(),
+            fm: HybridU32Map::new(),
             nat: HashU32U32::new(),
             leaves: Vector::<u32>::new(),
             work: Vector::<u64>::new(),
@@ -830,11 +830,11 @@ extend Blaster {
 
     // Release oversized working buffers between bodies (decommit physical tails, retain VA for reuse).
     pub(package) fn shrink(self: &mut Self, tight: bool) {
-        let keep_bytes: usize = pick(tight, 32768, 262144);
+        let keep_bytes: usize = pick(tight, 32768, 65536);
         const VA_CAP: usize = 32 * 1024 * 1024;
         const VA_SMALL: usize = 8 * 1024 * 1024;
-        let cap_g: usize = pick(tight, 4096, 262144);
-        let cap_m: usize = pick(tight, 4096, 131072);
+        let cap_g: usize = pick(tight, 4096, 65536);
+        let cap_m: usize = pick(tight, 4096, 32768);
         let cap_d: usize = pick(tight, 4096, 131072);
         self.cnf.shrink(tight);
         self.gates.shrink(cap_g);
@@ -1457,37 +1457,15 @@ extend Blaster {
         let ep = cnf.p_ends;
         let lp = cnf.p_lits;
         let mp = model.as_ptr();
-        let mod_u8 = unsafe Slice::<u8> { ptr: mp as *const u8, len: model.len() };
-        let all8 = Mask::<8>::splat(true);
-        let one32_8 = Simd::<u32, 8>::splat(1);
-        let zero8 = Simd::<u8, 8>::splat(0);
-        let one8 = Simd::<u8, 8>::splat(1);
         let mut s: u32 = 0;
         for ci in 0..cnf.ends_len {
             let e = unsafe ep[ci];
             let mut ok = false;
-            let mut j = s as usize;
-            let end = e as usize;
-            while j + 8 <= end {
-                let lits = unsafe simd::load_unaligned::<u32, 8>(lp + j);
-                let vars = lits.wrapping_shr(one32_8);
-                let mv = unsafe simd::gather_unchecked::<u8, u32, 8>(mod_u8, vars, all8, zero8);
-                let neg = (lits & one32_8).cast::<u8>();
-                // Satisfied when `mv != neg` (since `mv` is 0/1 and `neg` is 0/1: `(mv ^ neg) == 1`).
-                if simd::reduce_or(mv ^ neg ^ one8) != 0 {
+            for j in s as usize..e as usize {
+                let l = unsafe lp[j];
+                if unsafe mp[(l >> 1) as usize] == ((l & 1) == 0) {
                     ok = true;
                     break;
-                }
-                j += 8;
-            }
-            if !ok {
-                while j < end {
-                    let l = unsafe lp[j];
-                    if unsafe mp[(l >> 1) as usize] == ((l & 1) == 0) {
-                        ok = true;
-                        break;
-                    }
-                    j += 1;
                 }
             }
             if !ok {

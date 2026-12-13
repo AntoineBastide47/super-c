@@ -48,7 +48,7 @@ const O_NOFOLLOW: i32 = 0x20000;
 const O_DIRECTORY: i32 = 0x04000;
 @platform(linux | android)
 @arch(aarch64)
-const O_NOFOLLOW: i32 = 0x10000;
+const O_NOFOLLOW: i32 = 0x08000;
 @platform(linux | android)
 const AT_SYMLINK_NOFOLLOW: i32 = 0x0100;
 @platform(linux | android)

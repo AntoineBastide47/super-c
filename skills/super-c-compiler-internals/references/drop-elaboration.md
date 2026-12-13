@@ -50,7 +50,10 @@ package's `InlineStore` (`src/ir/inline.spc`): every kept env-free lowering is v
 at the start of `cemit_package` (the size gate reads `CoreBody.inline_size_ok`, recorded
 before the rewrite; an `@always_inline` callee passes it, as std's view `index_range` methods do so
 their guards fold against the caller's facts), and the accepted ones are copied compact; no task
-lowers a callee from syntax. The store also vets every conformance's method (a call through its interface
+lowers a callee from syntax. When `p.native && p.lir_opt`, `InlineStore::build` copies only bodies
+Core IR actually splices (conformance methods, `CP_NO_PANIC` callees, and transitive callees of
+`p.simd_table` entries) and records other small vetted candidates in `lir_small` for
+`InlineStore::reach_skips`. The store also vets every conformance's method (a call through its interface
 reaches it). A callee generic over a const parameter splices with each read of the parameter
 (and each `{N / 2}` form in its types) replaced by the bound value, or by a read of the caller's
 own parameter when the binding is that parameter; a switch on such a parameter then reads a

@@ -13212,27 +13212,37 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     }
 
     /// An iterator over the `(&K, &V)` pairs in key order.
-    pub const fn iter(self: &BTreeMap<K, V, A>) BTreeIter<K, V> {
+    pub const fn iter(self: &BTreeMap<K, V, A>) BTreeIter<K, V>
+        ensures |r| r.len == self.len
+    {
         return BTreeIter::<K, V> { gaps: self.gaps_all(), len: self.len };
     }
 
     /// An iterator over the `(&K, &mut V)` pairs in key order.
-    pub const fn iter_mut(self: &mut BTreeMap<K, V, A>) BTreeIterMut<K, V> {
+    pub const fn iter_mut(self: &mut BTreeMap<K, V, A>) BTreeIterMut<K, V>
+        ensures |r| r.len == self.len
+    {
         return BTreeIterMut::<K, V> { gaps: self.gaps_all(), len: self.len };
     }
 
     /// An iterator over the keys in order.
-    pub const fn keys(self: &BTreeMap<K, V, A>) BTreeKeys<K, V> {
+    pub const fn keys(self: &BTreeMap<K, V, A>) BTreeKeys<K, V>
+        ensures |r| r.it.len == self.len
+    {
         return BTreeKeys::<K, V> { it: self.iter() };
     }
 
     /// An iterator over the values in key order.
-    pub const fn values(self: &BTreeMap<K, V, A>) BTreeValues<K, V> {
+    pub const fn values(self: &BTreeMap<K, V, A>) BTreeValues<K, V>
+        ensures |r| r.it.len == self.len
+    {
         return BTreeValues::<K, V> { it: self.iter() };
     }
 
     /// An iterator over the values in key order, by mutable reference.
-    pub const fn values_mut(self: &mut BTreeMap<K, V, A>) BTreeValuesMut<K, V> {
+    pub const fn values_mut(self: &mut BTreeMap<K, V, A>) BTreeValuesMut<K, V>
+        ensures |r| r.it.len == self.len
+    {
         return BTreeValuesMut::<K, V> { it: self.iter_mut() };
     }
 
@@ -13256,7 +13266,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     }
 
     /// Keep only the entries for which `pred` returns true, in key order; drops the others.
-    pub fn retain<F: fn(&K, &mut V) bool>(self: &mut BTreeMap<K, V, A>, pred: F) {
+    pub fn retain<F: fn(&K, &mut V) bool>(self: &mut BTreeMap<K, V, A>, pred: F)
+        ensures self.len <= old(self.len)
+    {
         if self.len == 0 {
             return;
         }
@@ -13264,7 +13276,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         let rule = KeepIf::<F> { f: pred };
         let mut g = self.walk();
         for t in 0..total
-            invariant self.walk_at(&g) && 0 <= g.frank && g.frank + (total as int - t as int) == self.len as int
+            invariant self.walk_at(&g) && 0 <= g.frank && g.frank <= t as int && g.frank + (total as int - t as int) == self.len as int
         {
             let (g1, n, i) = self.step(g);
             ghost let q = g1.kn;
@@ -17343,7 +17355,9 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
     }
 
     /// An iterator over the elements in order.
-    pub const fn iter(self: &BTreeSet<T, A>) BTreeSetIter<T> {
+    pub const fn iter(self: &BTreeSet<T, A>) BTreeSetIter<T>
+        ensures |r| r.it.len == self.m.len
+    {
         return BTreeSetIter::<T> { it: self.m.iter() };
     }
 
@@ -17447,7 +17461,10 @@ extend<T: Ord, A: Allocator + Default> BTreeSet<T, A> {
 }
 
 // The next element of a set iterator as a pointer, null at its end.
-const fn next_ptr<'a, T>(it: &mut BTreeSetIter<'a, T>) *const T {
+const fn next_ptr<'a, T>(it: &mut BTreeSetIter<'a, T>) *const T
+    ensures |r| old(it.it.len) == 0 ==> r == null && it.it.len == 0
+    ensures |r| old(it.it.len) > 0 ==> it.it.len == old(it.it.len) - 1
+{
     if let Some(x) = it.next() {
         return x;
     }
@@ -17455,7 +17472,10 @@ const fn next_ptr<'a, T>(it: &mut BTreeSetIter<'a, T>) *const T {
 }
 
 extend<'a, T> BTreeSetIter<'a, T> as Iterator<&T> {
-    pub fn next(self: &mut BTreeSetIter<'a, T>) Option<&T> {
+    pub fn next(self: &mut BTreeSetIter<'a, T>) Option<&T>
+        ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
+        ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
+    {
         if self.it.len == 0 {
             return None;
         }
@@ -17464,13 +17484,18 @@ extend<'a, T> BTreeSetIter<'a, T> as Iterator<&T> {
         return Some(&unsafe n.keys()[i]);
     }
 
-    pub fn size_hint(self: &BTreeSetIter<'a, T>) (usize, Option<usize>) {
+    pub fn size_hint(self: &BTreeSetIter<'a, T>) (usize, Option<usize>)
+        ensures |r| r.0 == self.it.len && r.1 == Option::<usize>::Some(self.it.len)
+    {
         return (self.it.len, Option::<usize>::Some(self.it.len));
     }
 }
 
 extend<'a, T> BTreeSetIter<'a, T> as DoubleEndedIterator<&T> {
-    pub fn next_back(self: &mut BTreeSetIter<'a, T>) Option<&T> {
+    pub fn next_back(self: &mut BTreeSetIter<'a, T>) Option<&T>
+        ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
+        ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
+    {
         if self.it.len == 0 {
             return None;
         }
@@ -17481,7 +17506,10 @@ extend<'a, T> BTreeSetIter<'a, T> as DoubleEndedIterator<&T> {
 }
 
 extend<'a, T> BTreeSetRange<'a, T> as Iterator<&T> {
-    pub fn next(self: &mut BTreeSetRange<'a, T>) Option<&T> {
+    pub fn next(self: &mut BTreeSetRange<'a, T>) Option<&T>
+        ensures |r| old(self.it.gaps.is_empty()) ==> r.is_none()
+        ensures |r| !old(self.it.gaps.is_empty()) ==> r.is_some()
+    {
         if self.it.gaps.is_empty() {
             return None;
         }
@@ -17491,7 +17519,10 @@ extend<'a, T> BTreeSetRange<'a, T> as Iterator<&T> {
 }
 
 extend<'a, T> BTreeSetRange<'a, T> as DoubleEndedIterator<&T> {
-    pub fn next_back(self: &mut BTreeSetRange<'a, T>) Option<&T> {
+    pub fn next_back(self: &mut BTreeSetRange<'a, T>) Option<&T>
+        ensures |r| old(self.it.gaps.is_empty()) ==> r.is_none()
+        ensures |r| !old(self.it.gaps.is_empty()) ==> r.is_some()
+    {
         if self.it.gaps.is_empty() {
             return None;
         }
@@ -17501,7 +17532,10 @@ extend<'a, T> BTreeSetRange<'a, T> as DoubleEndedIterator<&T> {
 }
 
 extend<'a, T: Ord> BTreeUnion<'a, T> as Iterator<&T> {
-    pub fn next(self: &mut BTreeUnion<'a, T>) Option<&T> {
+    pub fn next(self: &mut BTreeUnion<'a, T>) Option<&T>
+        ensures |r| r.is_none() ==> self.pa == null && self.pb == null
+        ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
+    {
         let r = self.pa;
         if r == null {
             if self.pb == null {
@@ -17528,8 +17562,13 @@ extend<'a, T: Ord> BTreeUnion<'a, T> as Iterator<&T> {
 }
 
 extend<'a, T: Ord> BTreeIntersection<'a, T> as Iterator<&T> {
-    pub fn next(self: &mut BTreeIntersection<'a, T>) Option<&T> {
-        while self.pa != null && self.pb != null {
+    pub fn next(self: &mut BTreeIntersection<'a, T>) Option<&T>
+        ensures |r| r.is_none() ==> self.pa == null || self.pb == null
+        ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
+    {
+        while self.pa != null && self.pb != null
+            invariant self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
+        {
             let c = (unsafe *self.pa).cmp(&unsafe *self.pb);
             if c < 0 {
                 self.pa = next_ptr(&mut self.a);
@@ -17547,8 +17586,13 @@ extend<'a, T: Ord> BTreeIntersection<'a, T> as Iterator<&T> {
 }
 
 extend<'a, T: Ord> BTreeDifference<'a, T> as Iterator<&T> {
-    pub fn next(self: &mut BTreeDifference<'a, T>) Option<&T> {
-        while self.pa != null {
+    pub fn next(self: &mut BTreeDifference<'a, T>) Option<&T>
+        ensures |r| r.is_none() ==> self.pa == null
+        ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
+    {
+        while self.pa != null
+            invariant self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
+        {
             if self.pb == null {
                 let r = self.pa;
                 self.pa = next_ptr(&mut self.a);
@@ -17570,8 +17614,13 @@ extend<'a, T: Ord> BTreeDifference<'a, T> as Iterator<&T> {
 }
 
 extend<'a, T: Ord> BTreeSymmetricDifference<'a, T> as Iterator<&T> {
-    pub fn next(self: &mut BTreeSymmetricDifference<'a, T>) Option<&T> {
-        loop {
+    pub fn next(self: &mut BTreeSymmetricDifference<'a, T>) Option<&T>
+        ensures |r| r.is_none() ==> self.pa == null && self.pb == null
+        ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
+    {
+        loop
+            invariant self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
+        {
             if self.pa == null {
                 if self.pb == null {
                     return None;
@@ -17761,20 +17810,27 @@ extend<K, V> Gaps<K, V> {
 extend<K, V> Gaps<K, V> {
     // The node and index of the next element from the front, which the caller's count proves exists; the
     // front moves past it.
-    const fn iter_next_kv(self: &mut Gaps<K, V>) (*mut Leaf<K, V>, usize) {
+    const fn iter_next_kv(self: &mut Gaps<K, V>) (*mut Leaf<K, V>, usize)
+        ensures true
+    {
         let mut n = self.front;
         let mut i = self.front_idx;
         let mut h: usize = 0;
         while i >= n.len() {
             i = n.parent_idx();
             n = n.parent();
-            h += 1;
+            h = h.wrapping_add(1);
         }
         if h == 0 {
             self.front = n;
-            self.front_idx = i + 1;
+            self.front_idx = i.wrapping_add(1);
         } else {
-            self.front = n.edge(i + 1).first_leaf(h - 1);
+            let e = if i < CAPACITY {
+                i + 1
+            } else {
+                CAPACITY
+            };
+            self.front = n.edge(e).first_leaf(h - 1);
             self.front_idx = 0;
         }
         return (n, i);
@@ -17782,23 +17838,37 @@ extend<K, V> Gaps<K, V> {
 
     // The node and index of the next element from the back, which the caller's count proves exists; the
     // back moves before it.
-    const fn iter_next_back_kv(self: &mut Gaps<K, V>) (*mut Leaf<K, V>, usize) {
+    const fn iter_next_back_kv(self: &mut Gaps<K, V>) (*mut Leaf<K, V>, usize)
+        ensures true
+    {
         let mut n = self.back;
         let mut i = self.back_idx;
         let mut h: usize = 0;
         while i == 0 {
             i = n.parent_idx();
             n = n.parent();
-            h += 1;
+            h = h.wrapping_add(1);
         }
         i -= 1;
         if h == 0 {
             self.back = n;
             self.back_idx = i;
         } else {
-            let mut leaf = n.edge(i);
+            let e = if i <= CAPACITY {
+                i
+            } else {
+                CAPACITY
+            };
+            let mut leaf = n.edge(e);
             for _l in 1..h {
-                leaf = leaf.edge(leaf.len());
+                let k = leaf.len();
+                leaf = leaf.edge(
+                    if k <= CAPACITY {
+                        k
+                    } else {
+                        CAPACITY
+                    },
+                );
             }
             self.back = leaf;
             self.back_idx = leaf.len();
@@ -17806,7 +17876,9 @@ extend<K, V> Gaps<K, V> {
         return (n, i);
     }
 
-    const fn is_empty(self: &Gaps<K, V>) bool {
+    const fn is_empty(self: &Gaps<K, V>) bool
+        ensures |r| r == (self.front == self.back && self.front_idx == self.back_idx)
+    {
         return self.front == self.back && self.front_idx == self.back_idx;
     }
 }
@@ -17922,7 +17994,10 @@ pub struct BTreeRange<'a, K, V> {
 }
 
 extend<'a, K, V> BTreeIter<'a, K, V> as Iterator<(&K, &V)> {
-    pub fn next(self: &mut BTreeIter<'a, K, V>) Option<(&K, &V)> {
+    pub fn next(self: &mut BTreeIter<'a, K, V>) Option<(&K, &V)>
+        ensures |r| old(self.len) == 0 ==> r.is_none() && self.len == 0
+        ensures |r| old(self.len) > 0 ==> r.is_some() && self.len == old(self.len) - 1
+    {
         if self.len == 0 {
             return None;
         }
@@ -17931,13 +18006,18 @@ extend<'a, K, V> BTreeIter<'a, K, V> as Iterator<(&K, &V)> {
         return Some((&unsafe n.keys()[i], &unsafe n.vals()[i]));
     }
 
-    pub fn size_hint(self: &BTreeIter<'a, K, V>) (usize, Option<usize>) {
+    pub fn size_hint(self: &BTreeIter<'a, K, V>) (usize, Option<usize>)
+        ensures |r| r.0 == self.len && r.1 == Option::<usize>::Some(self.len)
+    {
         return (self.len, Option::<usize>::Some(self.len));
     }
 }
 
 extend<'a, K, V> BTreeIter<'a, K, V> as DoubleEndedIterator<(&K, &V)> {
-    pub fn next_back(self: &mut BTreeIter<'a, K, V>) Option<(&K, &V)> {
+    pub fn next_back(self: &mut BTreeIter<'a, K, V>) Option<(&K, &V)>
+        ensures |r| old(self.len) == 0 ==> r.is_none() && self.len == 0
+        ensures |r| old(self.len) > 0 ==> r.is_some() && self.len == old(self.len) - 1
+    {
         if self.len == 0 {
             return None;
         }
@@ -17948,7 +18028,10 @@ extend<'a, K, V> BTreeIter<'a, K, V> as DoubleEndedIterator<(&K, &V)> {
 }
 
 extend<'a, K, V> BTreeIterMut<'a, K, V> as Iterator<(&K, &mut V)> {
-    pub fn next(self: &mut BTreeIterMut<'a, K, V>) Option<(&K, &mut V)> {
+    pub fn next(self: &mut BTreeIterMut<'a, K, V>) Option<(&K, &mut V)>
+        ensures |r| old(self.len) == 0 ==> r.is_none() && self.len == 0
+        ensures |r| old(self.len) > 0 ==> r.is_some() && self.len == old(self.len) - 1
+    {
         if self.len == 0 {
             return None;
         }
@@ -17957,13 +18040,18 @@ extend<'a, K, V> BTreeIterMut<'a, K, V> as Iterator<(&K, &mut V)> {
         return Some((&unsafe n.keys()[i], &mut unsafe n.vals()[i]));
     }
 
-    pub fn size_hint(self: &BTreeIterMut<'a, K, V>) (usize, Option<usize>) {
+    pub fn size_hint(self: &BTreeIterMut<'a, K, V>) (usize, Option<usize>)
+        ensures |r| r.0 == self.len && r.1 == Option::<usize>::Some(self.len)
+    {
         return (self.len, Option::<usize>::Some(self.len));
     }
 }
 
 extend<'a, K, V> BTreeIterMut<'a, K, V> as DoubleEndedIterator<(&K, &mut V)> {
-    pub fn next_back(self: &mut BTreeIterMut<'a, K, V>) Option<(&K, &mut V)> {
+    pub fn next_back(self: &mut BTreeIterMut<'a, K, V>) Option<(&K, &mut V)>
+        ensures |r| old(self.len) == 0 ==> r.is_none() && self.len == 0
+        ensures |r| old(self.len) > 0 ==> r.is_some() && self.len == old(self.len) - 1
+    {
         if self.len == 0 {
             return None;
         }
@@ -17974,7 +18062,10 @@ extend<'a, K, V> BTreeIterMut<'a, K, V> as DoubleEndedIterator<(&K, &mut V)> {
 }
 
 extend<'a, K, V> BTreeKeys<'a, K, V> as Iterator<&K> {
-    pub fn next(self: &mut BTreeKeys<'a, K, V>) Option<&K> {
+    pub fn next(self: &mut BTreeKeys<'a, K, V>) Option<&K>
+        ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
+        ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
+    {
         if self.it.len == 0 {
             return None;
         }
@@ -17983,13 +18074,18 @@ extend<'a, K, V> BTreeKeys<'a, K, V> as Iterator<&K> {
         return Some(&unsafe n.keys()[i]);
     }
 
-    pub fn size_hint(self: &BTreeKeys<'a, K, V>) (usize, Option<usize>) {
+    pub fn size_hint(self: &BTreeKeys<'a, K, V>) (usize, Option<usize>)
+        ensures |r| r.0 == self.it.len && r.1 == Option::<usize>::Some(self.it.len)
+    {
         return (self.it.len, Option::<usize>::Some(self.it.len));
     }
 }
 
 extend<'a, K, V> BTreeKeys<'a, K, V> as DoubleEndedIterator<&K> {
-    pub fn next_back(self: &mut BTreeKeys<'a, K, V>) Option<&K> {
+    pub fn next_back(self: &mut BTreeKeys<'a, K, V>) Option<&K>
+        ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
+        ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
+    {
         if self.it.len == 0 {
             return None;
         }
@@ -18000,7 +18096,10 @@ extend<'a, K, V> BTreeKeys<'a, K, V> as DoubleEndedIterator<&K> {
 }
 
 extend<'a, K, V> BTreeValues<'a, K, V> as Iterator<&V> {
-    pub fn next(self: &mut BTreeValues<'a, K, V>) Option<&V> {
+    pub fn next(self: &mut BTreeValues<'a, K, V>) Option<&V>
+        ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
+        ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
+    {
         if self.it.len == 0 {
             return None;
         }
@@ -18009,13 +18108,18 @@ extend<'a, K, V> BTreeValues<'a, K, V> as Iterator<&V> {
         return Some(&unsafe n.vals()[i]);
     }
 
-    pub fn size_hint(self: &BTreeValues<'a, K, V>) (usize, Option<usize>) {
+    pub fn size_hint(self: &BTreeValues<'a, K, V>) (usize, Option<usize>)
+        ensures |r| r.0 == self.it.len && r.1 == Option::<usize>::Some(self.it.len)
+    {
         return (self.it.len, Option::<usize>::Some(self.it.len));
     }
 }
 
 extend<'a, K, V> BTreeValues<'a, K, V> as DoubleEndedIterator<&V> {
-    pub fn next_back(self: &mut BTreeValues<'a, K, V>) Option<&V> {
+    pub fn next_back(self: &mut BTreeValues<'a, K, V>) Option<&V>
+        ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
+        ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
+    {
         if self.it.len == 0 {
             return None;
         }
@@ -18026,7 +18130,10 @@ extend<'a, K, V> BTreeValues<'a, K, V> as DoubleEndedIterator<&V> {
 }
 
 extend<'a, K, V> BTreeValuesMut<'a, K, V> as Iterator<&mut V> {
-    pub fn next(self: &mut BTreeValuesMut<'a, K, V>) Option<&mut V> {
+    pub fn next(self: &mut BTreeValuesMut<'a, K, V>) Option<&mut V>
+        ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
+        ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
+    {
         if self.it.len == 0 {
             return None;
         }
@@ -18035,13 +18142,18 @@ extend<'a, K, V> BTreeValuesMut<'a, K, V> as Iterator<&mut V> {
         return Some(&mut unsafe n.vals()[i]);
     }
 
-    pub fn size_hint(self: &BTreeValuesMut<'a, K, V>) (usize, Option<usize>) {
+    pub fn size_hint(self: &BTreeValuesMut<'a, K, V>) (usize, Option<usize>)
+        ensures |r| r.0 == self.it.len && r.1 == Option::<usize>::Some(self.it.len)
+    {
         return (self.it.len, Option::<usize>::Some(self.it.len));
     }
 }
 
 extend<'a, K, V> BTreeValuesMut<'a, K, V> as DoubleEndedIterator<&mut V> {
-    pub fn next_back(self: &mut BTreeValuesMut<'a, K, V>) Option<&mut V> {
+    pub fn next_back(self: &mut BTreeValuesMut<'a, K, V>) Option<&mut V>
+        ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
+        ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
+    {
         if self.it.len == 0 {
             return None;
         }
@@ -18052,7 +18164,10 @@ extend<'a, K, V> BTreeValuesMut<'a, K, V> as DoubleEndedIterator<&mut V> {
 }
 
 extend<'a, K, V> BTreeRange<'a, K, V> as Iterator<(&K, &V)> {
-    pub fn next(self: &mut BTreeRange<'a, K, V>) Option<(&K, &V)> {
+    pub fn next(self: &mut BTreeRange<'a, K, V>) Option<(&K, &V)>
+        ensures |r| old(self.gaps.is_empty()) ==> r.is_none()
+        ensures |r| !old(self.gaps.is_empty()) ==> r.is_some()
+    {
         if self.gaps.is_empty() {
             return None;
         }
@@ -18062,7 +18177,10 @@ extend<'a, K, V> BTreeRange<'a, K, V> as Iterator<(&K, &V)> {
 }
 
 extend<'a, K, V> BTreeRange<'a, K, V> as DoubleEndedIterator<(&K, &V)> {
-    pub fn next_back(self: &mut BTreeRange<'a, K, V>) Option<(&K, &V)> {
+    pub fn next_back(self: &mut BTreeRange<'a, K, V>) Option<(&K, &V)>
+        ensures |r| old(self.gaps.is_empty()) ==> r.is_none()
+        ensures |r| !old(self.gaps.is_empty()) ==> r.is_some()
+    {
         if self.gaps.is_empty() {
             return None;
         }

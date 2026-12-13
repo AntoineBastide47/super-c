@@ -2690,7 +2690,17 @@ extend Live {
             return false;
         }
         let t = b.insts[v as usize];
-        if t.op == O_LOAD || t.op == O_ZEXT || t.op == O_ICMP || t.op == O_FCMP || self.xtrunc[v as usize] {
+        if t.op == O_LOAD {
+            // A narrow/32-bit load relayed from an aggregate register parameter (`reg_param`) or an
+            // aggregate call result register (`result_load`) skips `ldrb`/`ldrh`/`ldr w`, leaving
+            // adjacent field or padding bits above `t.ty` populated.
+            let bits = word_bits(t.ty);
+            if bits < 64 && (self.reg_param(b, t.a) || result_load(b, v, self.ret_regs)) {
+                return false;
+            }
+            return true;
+        }
+        if t.op == O_ZEXT || t.op == O_ICMP || t.op == O_FCMP || self.xtrunc[v as usize] {
             return true;
         }
         let bits = word_bits(t.ty);
@@ -11731,9 +11741,12 @@ const fn agg_param(b: &Body, v: Value) bool {
         return false;
     }
     let e = b.blocks[0];
+    if (v & ~VPARAM) < e.param_start {
+        return false;
+    }
     let q = (v & ~VPARAM) - e.param_start;
     let np = b.pool[b.sig as usize];
-    if (v & ~VPARAM) < e.param_start || q >= e.param_len as u32 {
+    if q >= e.param_len as u32 {
         return false;
     }
     return q < np && (b.pool[(b.sig + 3 + q) as usize] & AGG) != 0 || q == np && (b.pool[b.sig as usize + 2] & AGG) != 0;

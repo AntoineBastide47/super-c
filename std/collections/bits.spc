@@ -56,7 +56,9 @@ unsafe extend<A: Allocator + Sync> BitVec<A> as Sync {}
 
 /// The indices of the set bits of a `BitSet` or `BitVec`, in increasing order from `next` and in
 /// decreasing order from `next_back`. A clear word costs one test; a set bit costs one count-zeros.
-pub struct Ones<'a> {
+pub struct Ones<'a>
+    invariant self.front <= self.back && self.back <= usize::MAX / 64 && (self.front == self.back ==> self.back_bits == 0)
+{
     words: *const u64,
     front: usize, // the word `front_bits` comes from
     back: usize, // the word `back_bits` comes from; equal to `front` once the two ends meet
@@ -531,7 +533,10 @@ fn words_hash_into<H: Hasher>(w: []u64, nbits: usize, h: &mut H)
 }
 
 // `{i, j, ..}`: the set bits in increasing order.
-fn words_fmt(w: []u64) String {
+fn words_fmt(w: []u64) String
+    requires w.len <= usize::MAX / 64 + 1
+    panics if true
+{
     let mut s = String::from_str("{");
     let mut it = Ones::of(w);
     let mut first = true;
@@ -1238,7 +1243,10 @@ extend<const LO: u32, const WIDTH: u32> BitField<LO, WIDTH> {
 }
 
 extend Ones {
-    const fn of<'a>(w: []'a u64) Ones<'a> {
+    const fn of<'a>(w: []'a u64) Ones<'a>
+        requires w.len <= usize::MAX / 64 + 1
+        ensures |r| r.front == 0 && (w.len == 0 ==> r.back == 0 && r.front_bits == 0 && r.back_bits == 0)
+    {
         if w.len == 0 {
             return Ones { words: w.ptr, front: 0, back: 0, front_bits: 0, back_bits: 0 };
         }
@@ -1252,9 +1260,15 @@ extend Ones {
 }
 
 extend Ones as Iterator<usize> {
-    pub fn next(self: &mut Ones) Option<usize> {
+    pub fn next(self: &mut Ones) Option<usize>
+        ensures |r| self.front >= old(self.front) && self.back == old(self.back)
+        ensures |r| r.is_none() ==> self.front == self.back && self.front_bits == 0 && self.back_bits == 0
+    {
         // Each pass moves `front` one word toward `back`.
-        while self.front_bits == 0 {
+        while self.front_bits == 0
+            invariant self.front <= self.back && self.back <= usize::MAX / 64 && self.front >= old(self.front) && self.back == old(self.back)
+            invariant self.front == self.back ==> self.back_bits == 0
+        {
             if self.front == self.back {
                 return None;
             }
@@ -1267,40 +1281,57 @@ extend Ones as Iterator<usize> {
             }
         }
         let t = self.front_bits.trailing_zeros();
+        assert t < 64 by {};
         self.front_bits = self.front_bits & self.front_bits - 1;
         return Some(self.front * 64 + t);
     }
 
     /// Exact for the words already loaded; each word between the ends adds up to 64 to the upper bound.
-    pub fn size_hint(self: &Ones) (usize, Option<usize>) {
+    pub fn size_hint(self: &Ones) (usize, Option<usize>)
+        ensures |r| r.1.is_none() || r.0 <= r.1.unwrap()
+    {
         let known = self.front_bits.count_ones() + self.back_bits.count_ones();
-        let between = if self.back > self.front + 1 {
+        let between = if self.back - self.front > 1 {
             self.back - self.front - 1
         } else {
             0
         };
-        return (known, Option::<usize>::Some(known + between * 64));
+        if between <= (usize::MAX - known) / 64 {
+            return (known, Option::<usize>::Some(known + between * 64));
+        }
+        return (known, Option::<usize>::None);
     }
 }
 
 extend Ones as DoubleEndedIterator<usize> {
-    pub fn next_back(self: &mut Ones) Option<usize> {
+    pub fn next_back(self: &mut Ones) Option<usize>
+        ensures |r| self.back <= old(self.back) && self.front == old(self.front)
+        ensures |r| r.is_none() ==> self.front == self.back && self.front_bits == 0 && self.back_bits == 0
+    {
         // Each pass moves `back` one word toward `front`; once they meet, `front_bits` holds the word.
-        while self.front != self.back {
+        while self.front != self.back
+            invariant self.front <= self.back && self.back <= old(self.back) && self.front == old(self.front) && self.back <= usize::MAX / 64
+        {
             if self.back_bits != 0 {
-                let t = 63 - self.back_bits.leading_zeros();
+                let lz = self.back_bits.leading_zeros();
+                assert lz < 64 by {};
+                let t = 63 - lz;
                 self.back_bits = self.back_bits ^ 1u64 << t as u64;
                 return Some(self.back * 64 + t);
             }
             self.back -= 1;
-            if self.back != self.front {
+            if self.back == self.front {
+                self.back_bits = 0;
+            } else {
                 self.back_bits = unsafe self.words[self.back];
             }
         }
         if self.front_bits == 0 {
             return None;
         }
-        let t = 63 - self.front_bits.leading_zeros();
+        let lz = self.front_bits.leading_zeros();
+        assert lz < 64 by {};
+        let t = 63 - lz;
         self.front_bits = self.front_bits ^ 1u64 << t as u64;
         return Some(self.front * 64 + t);
     }

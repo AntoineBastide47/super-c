@@ -296,7 +296,9 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
     }
 
     /// A borrowing iterator over the elements in buffer order.
-    pub const fn iter(self: &BinaryHeap<T, A>) VecIter<T> {
+    pub const fn iter(self: &BinaryHeap<T, A>) VecIter<T>
+        ensures |r| r.idx == 0 && r.stop == self.len()
+    {
         return self.data.iter();
     }
 

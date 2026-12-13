@@ -3115,6 +3115,20 @@ extend Package {
         return pth.starts_with("std::") || pth.starts_with("__std::");
     }
 
+    /// File path of module `m` for runtime `assert` messages: strips `std_root` on `std` modules so
+    /// binaries do not embed the host checkout path.
+    pub(package) const fn assert_file(self: &Self, m: usize) str {
+        let f = self.modules.at(m).file.as_str();
+        let sr = self.std_root.as_str();
+        if self.in_std(m) && sr.len() != 0 && f.len() > sr.len() && f.starts_with(sr) {
+            let sep = f.byte_at(sr.len());
+            if sep == b'/' || sep == b'\\' {
+                return f.slice(sr.len() + 1, f.len());
+            }
+        }
+        return f;
+    }
+
     /// Whether module `m` is wasm's C library (`std::rt::libc` or `std::rt::libm`): its units compile
     /// alone, with `-fno-builtin` (the C tree's `__units_nobuiltin`, `driver::emit` `c_build_files`).
     pub(package) const fn is_libc(self: &Self, m: i32) bool {

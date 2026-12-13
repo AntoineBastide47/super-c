@@ -918,34 +918,52 @@ pub struct VecIter<'a, T> {
 
 extend<T, A: Allocator> Vector<T, A> {
     /// A by-reference iterator over the elements in order.
-    pub const fn iter(self: &Vector<T, A>) VecIter<T> {
-        return VecIter::<T> { data: self.as_ptr(), idx: 0, stop: self.len() };
+    pub const fn iter(self: &Vector<T, A>) VecIter<T>
+        ensures |r| r.idx == 0 && r.stop == self.len() && r.data == self.ptr
+    {
+        return VecIter::<T> { data: self.ptr, idx: 0, stop: self.len() };
     }
 }
 
 extend<'a, T> VecIter<'a, T> as Iterator<&'a T> {
-    pub const fn next(self: &mut VecIter<'a, T>) Option<&'a T> {
+    pub const fn next(self: &mut VecIter<'a, T>) Option<&'a T>
+        ensures |r| old(self.idx) >= old(self.stop) ==> r.is_none() && self.idx == old(self.idx) && self.stop == old(self.stop)
+        ensures |r| old(self.idx) < old(self.stop) ==> r.is_some() && self.idx == old(self.idx) + 1 && self.stop == old(self.stop)
+    {
         if self.idx >= self.stop {
-            return Option::<&'a T>::none();
+            return None;
         }
         let r = unsafe &*(self.data + self.idx);
         self.idx = self.idx + 1;
-        return Option::<&'a T>::some(r);
+        return Some(r);
     }
 
-    pub const fn size_hint(self: &VecIter<'a, T>) (usize, Option<usize>) {
-        let n = self.stop - self.idx;
+    pub const fn size_hint(self: &VecIter<'a, T>) (usize, Option<usize>)
+        ensures |r| r.0 == if self.idx <= self.stop {
+            self.stop - self.idx
+        } else {
+            0
+        } && r.1 == Option::<usize>::Some(r.0)
+    {
+        let n = if self.idx <= self.stop {
+            self.stop - self.idx
+        } else {
+            0
+        };
         return (n, Option::<usize>::Some(n));
     }
 }
 
 extend<'a, T> VecIter<'a, T> as DoubleEndedIterator<&'a T> {
-    pub const fn next_back(self: &mut VecIter<'a, T>) Option<&'a T> {
+    pub const fn next_back(self: &mut VecIter<'a, T>) Option<&'a T>
+        ensures |r| old(self.idx) >= old(self.stop) ==> r.is_none() && self.idx == old(self.idx) && self.stop == old(self.stop)
+        ensures |r| old(self.idx) < old(self.stop) ==> r.is_some() && self.idx == old(self.idx) && self.stop == old(self.stop) - 1
+    {
         if self.idx >= self.stop {
-            return Option::<&'a T>::none();
+            return None;
         }
         self.stop = self.stop - 1;
-        return Option::<&'a T>::some(unsafe &*(self.data + self.stop));
+        return Some(unsafe &*(self.data + self.stop));
     }
 }
 

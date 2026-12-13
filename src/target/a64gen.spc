@@ -1029,6 +1029,8 @@ pub(package) struct Gen {
     // instruction, and the condition on its flags.
     btest_at: u32,
     btest_w: u32,
+    btest_cmp: bool, // true only when `btest_w` is an un-mirrored `cmp`/`cmn` of `(prev.a, prev.b)`
+    cmp_direct: bool, // set by `compare` when it emitted such a `cmp`/`cmn`
     stepped: Vector<u32>, // accesses paired early and pointer steps taken as post-index updates
     ec_save: (u32, u32, u32), // saved `(zat, arr_at, landed)` across `entry_code`
     // The values a call reads from another place until its instruction (`late_away`), where each was, the
@@ -1268,6 +1270,8 @@ extend Gen {
         self.last_goto = NONE;
         self.btest_at = 0;
         self.btest_w = 0;
+        self.btest_cmp = false;
+        self.cmp_direct = false;
         self.ec_save = (0, NONE, NONE);
         self.llock = 0;
         self.lreg = 0;
@@ -5023,7 +5027,11 @@ extend Gen {
             return self.icmp128(i, t);
         }
         let c = self.compare(t);
+        let direct = self.cmp_direct;
         self.cond_value(i, c, NONE);
+        if self.cr.btest_x == self.cr.vx(i) {
+            self.btest_cmp = direct;
+        }
         return true;
     }
 
@@ -5040,7 +5048,7 @@ extend Gen {
         // Reuse hardware NZCV when an earlier `O_ICMP` already emitted `cmp` (SUBS XZR/WZR) on the
         // same SSA operands and nothing since wrote flags.
         let b = self.cr.b();
-        if self.cr.btest_x < b.insts.len() as u32 && self.cr.lv.conj[v as usize] == 0 && self.cr.lv.conj[self.cr.btest_x as usize] == 0 && self.flags_kept(
+        if self.btest_cmp && self.cr.btest_x < b.insts.len() as u32 && self.cr.lv.conj[v as usize] == 0 && self.cr.lv.conj[self.cr.btest_x as usize] == 0 && self.flags_kept(
             self.btest_at,
             self.btest_w,
         ) {
@@ -5059,12 +5067,14 @@ extend Gen {
                 }
             }
         }
-        let cc = if self.cr.lv.conj[v as usize] != 0 {
-            self.conj_flags(v)
+        let (cc, direct) = if self.cr.lv.conj[v as usize] != 0 {
+            (self.conj_flags(v), false)
         } else {
-            self.compare(self.cr.b().insts[v as usize])
+            let c = self.compare(self.cr.b().insts[v as usize]);
+            (c, self.cmp_direct)
         };
         self.tested(self.cr.vx(v), cc);
+        self.btest_cmp = direct;
         return cc;
     }
 
@@ -5074,6 +5084,7 @@ extend Gen {
         self.btest_at = self.code.len() as u32 - 1;
         self.btest_w = self.code[self.btest_at as usize];
         self.cr.btest_cc = cc;
+        self.btest_cmp = false;
     }
 
     // The flags of `and` or `or` `v` of flags folded into conditional comparisons (`lv::FOLD_CCMP`): its
@@ -5193,6 +5204,7 @@ extend Gen {
     // with 0 is a test (`lv::FOLD_TST`). A folded `or` of a 16-byte vector's lanes is 0 when no bit is
     // (`lv::FOLD_ANY_BITS`): UMAXP of its 32-bit pairs into v31 (v30), FMOV of those 8 bytes, `cmp` with 0.
     fn compare(self: &mut Self, t: Inst) u32 {
+        self.cmp_direct = false;
         if (t.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[t.a as usize] && self.cr.b().insts[t.a as usize].op == O_VOP {
             let n = self.cr.b().insts[t.a as usize];
             let v = self.cr.b().pool[n.a as usize];
@@ -5288,6 +5300,7 @@ extend Gen {
                     return fc;
                 }
                 self.emit_cmp(a::cmp_imm(false, r, 0));
+                self.cmp_direct = true;
                 return icond(c);
             }
             if bits == 8 && self.is_bool_val(t.a, ZO_DEPTH) {
@@ -5347,10 +5360,12 @@ extend Gen {
             }
             if kv >= 0 && kv < 4096 {
                 self.emit_cmp(a::cmp_imm(sf, ra, kv as u32));
+                self.cmp_direct = !sub_range_ok;
                 return icond(c);
             }
             if kv < 0 && kv > -4096 {
                 self.emit_cmp(a::cmn_imm(sf, ra, (-kv) as u32));
+                self.cmp_direct = !sub_range_ok;
                 return icond(c);
             }
             // An unsigned or equality constant of the register's width whose negation is small: `cmn` adds
@@ -5359,6 +5374,7 @@ extend Gen {
             let neg = 0u64.wrapping_sub(k) & mask_of(bits);
             if !signed && !small && neg != 0 && neg < 4096 {
                 self.emit_cmp(a::cmn_imm(sf, ra, neg as u32));
+                self.cmp_direct = true;
                 return icond(c);
             }
             // An unsigned bound at a power of two: `x > 2^j - 1` / `x >= 2^j` via `tst`.
@@ -5370,10 +5386,12 @@ extend Gen {
             }
             if kv > 0 && kv < 16777216 && (kv & 0xFFF) == 0 {
                 self.emit_cmp(a::addsub_imm(sf, 1, true, a::ZR, ra, (kv >> 12) as u32, true));
+                self.cmp_direct = !sub_range_ok;
                 return icond(c);
             }
             if kv < 0 && kv > -16777216 && (-kv & 0xFFF) == 0 {
                 self.emit_cmp(a::addsub_imm(sf, 0, true, a::ZR, ra, (-kv >> 12) as u32, true));
+                self.cmp_direct = !sub_range_ok;
                 return icond(c);
             }
         }
@@ -5383,6 +5401,7 @@ extend Gen {
                 let rb_raw = self.reg(self.cr.narrow_src(t.b));
                 let opt: u32 = ast::pick(signed, 4u32, 0u32) + (bits == 16) as u32;
                 self.emit_cmp(a::addsub_ext(false, 1, true, a::ZR, ra, rb_raw, opt, 0));
+                self.cmp_direct = true;
                 return icond(c);
             }
         }
@@ -5411,6 +5430,7 @@ extend Gen {
             }
         }
         self.emit_cmp(a::addsub_reg(sf, 1, true, a::ZR, ra, rb, 0, 0));
+        self.cmp_direct = !sub_range_ok;
         return icond(c);
     }
 

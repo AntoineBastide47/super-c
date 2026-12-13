@@ -114,17 +114,45 @@ extern "C" {
 // methods call no other runtime helper (`sc_bitrev64` has no model): a helper the interpreter or the
 // release's runtime header lacks would fail the constant or the bootstrap build.
 extern "C" {
-    fn sc_ctz64(x: u64) u32;
-    fn sc_clz64(x: u64) u32;
-    fn sc_popcount64(x: u64) u32;
-    fn sc_wadd64(a: u64, b: u64) u64;
-    fn sc_wsub64(a: u64, b: u64) u64;
-    fn sc_wmul64(a: u64, b: u64) u64;
-    fn sc_wshl64(a: u64, n: u32) u64;
-    fn sc_wshr64(a: u64, n: u32) u64;
-    fn sc_wsar64(a: i64, n: u32) i64;
-    fn sc_mulo_u64(a: u64, b: u64) bool;
-    fn sc_mulo_i64(a: i64, b: i64) bool;
+    @trusted
+    fn sc_ctz64(x: u64) u32
+        ensures |r| r <= 64 && x == 0 == (r == 64)
+        ensures |r| x != 0 ==> (x >> r as u64 & 1u64) == 1u64 && x >> r as u64 << r as u64 == x;
+    @trusted
+    fn sc_clz64(x: u64) u32
+        ensures |r| r <= 64 && x == 0 == (r == 64)
+        ensures |r| x != 0 ==> x << r as u64 >= 0x8000000000000000u64 && x << r as u64 >> r as u64 == x;
+    @trusted
+    fn sc_popcount64(x: u64) u32
+        ensures |r| r <= 64 && x == 0 == (r == 0) && x == 0xFFFFFFFFFFFFFFFFu64 == (r == 64)
+        ensures |r| 1 <= r && r <= 63 ==> x >= (1u64 << r as u64) - 1;
+    @trusted
+    fn sc_wadd64(a: u64, b: u64) u64
+        ensures |r| r == a.wrapping_add(b);
+    @trusted
+    fn sc_wsub64(a: u64, b: u64) u64
+        ensures |r| r == a.wrapping_sub(b);
+    @trusted
+    fn sc_wmul64(a: u64, b: u64) u64
+        ensures |r| r == a.wrapping_mul(b);
+    @trusted
+    fn sc_wshl64(a: u64, n: u32) u64
+        requires n < 64
+        ensures |r| r == a << n as u64;
+    @trusted
+    fn sc_wshr64(a: u64, n: u32) u64
+        requires n < 64
+        ensures |r| r == a >> n as u64;
+    @trusted
+    fn sc_wsar64(a: i64, n: u32) i64
+        requires n < 64
+        ensures |r| r == a.wrapping_shr(n);
+    @trusted
+    fn sc_mulo_u64(a: u64, b: u64) bool
+        ensures |r| r == a as int * b as int > u64::MAX as int;
+    @trusted
+    fn sc_mulo_i64(a: i64, b: i64) bool
+        ensures |r| r == (a as int * b as int < i64::MIN as int || a as int * b as int > i64::MAX as int);
 }
 
 /// Abort the program with a message on stderr. There is no unwinding: no cleanup runs, the process
@@ -150,44 +178,815 @@ pub fn panic_parts(head: str, tail: str) {
 }
 
 // Every power of ten a u64 holds, 10^0 to 10^19: the table of `ilog10_u64`.
-const POW10_U64: [u64; 20] = [
-    1,
-    10,
-    100,
-    1000,
-    10000,
-    100000,
-    1000000,
-    10000000,
-    100000000,
-    1000000000,
-    10000000000,
-    100000000000,
-    1000000000000,
-    10000000000000,
-    100000000000000,
-    1000000000000000,
-    10000000000000000,
-    100000000000000000,
-    1000000000000000000,
-    10000000000000000000,
-];
+const fn pow10_u64(t: u32) u64
+    requires t < 20
+    ensures |r| r as int == pow_int(10, t as int)
+{
+    let mut r: u64 = 1;
+    switch t {
+        0 => {
+            r = 1;
+        },
+        1 => {
+            r = 10;
+        },
+        2 => {
+            r = 100;
+        },
+        3 => {
+            r = 1000;
+        },
+        4 => {
+            r = 10000;
+        },
+        5 => {
+            r = 100000;
+        },
+        6 => {
+            r = 1000000;
+        },
+        7 => {
+            r = 10000000;
+        },
+        8 => {
+            r = 100000000;
+        },
+        9 => {
+            r = 1000000000;
+        },
+        10 => {
+            r = 10000000000;
+        },
+        11 => {
+            r = 100000000000;
+        },
+        12 => {
+            r = 1000000000000;
+        },
+        13 => {
+            r = 10000000000000;
+        },
+        14 => {
+            r = 100000000000000;
+        },
+        15 => {
+            r = 1000000000000000;
+        },
+        16 => {
+            r = 10000000000000000;
+        },
+        17 => {
+            r = 100000000000000000;
+        },
+        18 => {
+            r = 1000000000000000000;
+        },
+        _ => {
+            r = 10000000000000000000;
+        },
+    }
+    pow_int_10_vals();
+    pow_int_10_hi();
+    return r;
+}
+
+/// Exact integer power `b^e` for `e >= 0`.
+pub spec fn pow_int(b: int, e: int) int
+    requires e >= 0
+    decreases e
+{
+    if e == 0 {
+        return 1;
+    }
+    return b * pow_int(b, e - 1);
+}
+
+lemma mul_le_nonneg(a: int, b: int, c: int, d: int)
+    requires 0 <= a && a <= b && 0 <= c && c <= d
+    ensures a * c <= b * d
+{
+    assert a * c <= b * c by {};
+    assert b * c <= b * d by {};
+}
+
+lemma pow_int_nonneg(b: int, e: int)
+    requires b >= 0 && e >= 0
+    ensures pow_int(b, e) >= 0
+    decreases e
+{
+    if e > 0 {
+        pow_int_nonneg(b, e - 1);
+    }
+}
+
+lemma pow_int_pos(b: int, e: int)
+    requires b >= 1 && e >= 0
+    ensures pow_int(b, e) >= 1
+    decreases e
+{
+    if e > 0 {
+        pow_int_pos(b, e - 1);
+    }
+}
+
+lemma pow_int_add(b: int, a: int, c: int)
+    requires a >= 0 && c >= 0
+    ensures pow_int(b, a + c) == pow_int(b, a) * pow_int(b, c)
+    decreases a
+{
+    if a == 0 {
+        assert pow_int(b, 0) == 1 by {};
+        assert pow_int(b, 0 + c) == pow_int(b, c) by {};
+    } else {
+        let a1 = a - 1;
+        pow_int_add(b, a1, c);
+        let x = pow_int(b, a1);
+        let y = pow_int(b, c);
+        let z = pow_int(b, a1 + c);
+        assert z == x * y by {};
+        assert pow_int(b, a + c) == b * z by {};
+        assert pow_int(b, a) == b * x by {};
+        assert b * z == b * (x * y) by {};
+        assert b * (x * y) == b * x * y by {};
+        assert b * x * y == pow_int(b, a) * y by {};
+    }
+}
+
+lemma pow_int_mono_exp(b: int, a: int, c: int)
+    requires b >= 1 && 0 <= a && a <= c
+    ensures pow_int(b, a) <= pow_int(b, c)
+    decreases c - a
+{
+    if a < c {
+        pow_int_mono_exp(b, a, c - 1);
+        pow_int_pos(b, c - 1);
+        assert pow_int(b, c) == b * pow_int(b, c - 1) by {};
+    }
+}
+
+lemma pow_int_mono_base(a: int, b: int, e: int)
+    requires 0 <= a && a <= b && e >= 0
+    ensures pow_int(a, e) <= pow_int(b, e)
+    decreases e
+{
+    if e == 0 {
+        assert pow_int(a, 0) == 1 by {};
+        assert pow_int(b, 0) == 1 by {};
+    } else {
+        pow_int_mono_base(a, b, e - 1);
+        pow_int_nonneg(a, e - 1);
+        pow_int_nonneg(b, e - 1);
+        mul_le_nonneg(a, b, pow_int(a, e - 1), pow_int(b, e - 1));
+    }
+}
+
+lemma pow_int_2_gt(e: int, k: int)
+    requires 0 <= e && 0 <= k && pow_int(2, e) < pow_int(2, k)
+    ensures e < k
+{
+    if e >= k {
+        pow_int_mono_exp(2, k, e);
+    }
+}
+
+lemma pow_int_2_vals()
+    ensures pow_int(2, 3) == 8
+    ensures pow_int(2, 5) == 32
+    ensures pow_int(2, 6) == 64
+    ensures pow_int(2, 7) == 128
+    ensures pow_int(2, 8) == 256
+    ensures pow_int(2, 9) == 512
+    ensures pow_int(2, 10) == 1024
+{
+    assert pow_int(2, 1) == 2 by {};
+    assert pow_int(2, 2) == 4 by {};
+    assert pow_int(2, 3) == 8 by {};
+    assert pow_int(2, 4) == 16 by {};
+    assert pow_int(2, 5) == 32 by {};
+    assert pow_int(2, 6) == 64 by {};
+    assert pow_int(2, 7) == 128 by {};
+    assert pow_int(2, 8) == 256 by {};
+    assert pow_int(2, 9) == 512 by {};
+    assert pow_int(2, 10) == 1024 by {};
+}
+
+lemma mul_nz(a: int, b: int)
+    requires a != 0 && b != 0
+    ensures a * b != 0
+{
+    if a > 0 {
+        if b > 0 {
+            mul_le_nonneg(1, a, 1, b);
+        } else {
+            mul_le_nonneg(1, a, 1, -b);
+            assert a * -b == -(a * b) by {};
+        }
+    } else if b > 0 {
+        mul_le_nonneg(1, -a, 1, b);
+        assert -a * b == -(a * b) by {};
+    } else {
+        mul_le_nonneg(1, -a, 1, -b);
+        assert -a * -b == a * b by {};
+    }
+}
+
+lemma div_ceil_eq(x: int, d: int)
+    requires x >= 0 && d >= 1
+    ensures (x + d - 1) / d == if x % d > 0 {
+        x / d + 1
+    } else {
+        x / d
+    }
+{
+    let q = x / d;
+    let r = x % d;
+    assert x == q * d + r && 0 <= r && r < d by {};
+    if r == 0 {
+        assert x + d - 1 == q * d + (d - 1) by {};
+    } else {
+        assert x + d - 1 == (q + 1) * d + (r - 1) && 0 <= r - 1 && r - 1 < d by {};
+    }
+}
+
+lemma mul_eq_pair(a: int, va: int, b: int, vb: int)
+    requires a == va && b == vb
+    ensures a * b == va * vb
+{
+    assert a * b == va * b by {};
+    assert va * b == va * vb by {};
+}
+
+lemma pow_int_2_widths()
+    ensures pow_int(2, 7) == 128
+    ensures pow_int(2, 8) == 256
+    ensures pow_int(2, 15) == 32768
+    ensures pow_int(2, 16) == 65536
+    ensures pow_int(2, 31) == 2147483648
+    ensures pow_int(2, 32) == 4294967296
+    ensures pow_int(2, 63) == 9223372036854775808
+    ensures pow_int(2, 64) == 18446744073709551616
+{
+    pow_int_2_vals();
+    pow_int_add(2, 7, 8);
+    mul_eq_pair(pow_int(2, 7), 128, pow_int(2, 8), 256);
+    pow_int_add(2, 8, 8);
+    mul_eq_pair(pow_int(2, 8), 256, pow_int(2, 8), 256);
+    pow_int_add(2, 15, 16);
+    mul_eq_pair(pow_int(2, 15), 32768, pow_int(2, 16), 65536);
+    pow_int_add(2, 16, 16);
+    mul_eq_pair(pow_int(2, 16), 65536, pow_int(2, 16), 65536);
+    pow_int_add(2, 31, 32);
+    mul_eq_pair(pow_int(2, 31), 2147483648, pow_int(2, 32), 4294967296);
+    pow_int_add(2, 32, 32);
+    mul_eq_pair(pow_int(2, 32), 4294967296, pow_int(2, 32), 4294967296);
+}
+
+lemma pow_int_2_64()
+    ensures pow_int(2, 64) == 18446744073709551616
+{
+    pow_int_2_widths();
+}
+
+lemma pow_int_2_10q_ge(q: int)
+    requires q >= 0
+    ensures pow_int(10, 3 * q) <= pow_int(2, 10 * q)
+    decreases q
+{
+    if q == 0 {
+        assert pow_int(10, 0) == 1 by {};
+        assert pow_int(2, 0) == 1 by {};
+    } else {
+        pow_int_2_10q_ge(q - 1);
+        pow_int_add(10, 3, 3 * (q - 1));
+        pow_int_add(2, 10, 10 * (q - 1));
+        pow_int_2_vals();
+        assert pow_int(10, 1) == 10 by {};
+        assert pow_int(10, 2) == 100 by {};
+        assert pow_int(10, 3) == 1000 by {};
+        pow_int_pos(10, 3 * (q - 1));
+        pow_int_pos(2, 10 * (q - 1));
+        mul_le_nonneg(pow_int(10, 3), pow_int(2, 10), pow_int(10, 3 * (q - 1)), pow_int(2, 10 * (q - 1)));
+    }
+}
+
+lemma pow_int_10_vals()
+    ensures pow_int(10, 0) == 1
+    ensures pow_int(10, 1) == 10
+    ensures pow_int(10, 2) == 100
+    ensures pow_int(10, 3) == 1000
+    ensures pow_int(10, 4) == 10000
+    ensures pow_int(10, 5) == 100000
+    ensures pow_int(10, 6) == 1000000
+    ensures pow_int(10, 7) == 10000000
+    ensures pow_int(10, 8) == 100000000
+    ensures pow_int(10, 9) == 1000000000
+    ensures pow_int(10, 10) == 10000000000
+{
+    assert pow_int(10, 0) == 1 by {};
+    assert pow_int(10, 1) == 10 by {};
+    assert pow_int(10, 2) == 100 by {};
+    assert pow_int(10, 3) == 1000 by {};
+    assert pow_int(10, 4) == 10000 by {};
+    assert pow_int(10, 5) == 100000 by {};
+    assert pow_int(10, 6) == 1000000 by {};
+    assert pow_int(10, 7) == 10000000 by {};
+    assert pow_int(10, 8) == 100000000 by {};
+    assert pow_int(10, 9) == 1000000000 by {};
+    assert pow_int(10, 10) == 10000000000 by {};
+}
+
+lemma pow_int_10_hi()
+    ensures pow_int(10, 11) == 100000000000
+    ensures pow_int(10, 12) == 1000000000000
+    ensures pow_int(10, 13) == 10000000000000
+    ensures pow_int(10, 14) == 100000000000000
+    ensures pow_int(10, 15) == 1000000000000000
+    ensures pow_int(10, 16) == 10000000000000000
+    ensures pow_int(10, 17) == 100000000000000000
+    ensures pow_int(10, 18) == 1000000000000000000
+    ensures pow_int(10, 19) == 10000000000000000000
+{
+    pow_int_10_vals();
+    assert pow_int(10, 11) == 100000000000 by {};
+    assert pow_int(10, 12) == 1000000000000 by {};
+    assert pow_int(10, 13) == 10000000000000 by {};
+    assert pow_int(10, 14) == 100000000000000 by {};
+    assert pow_int(10, 15) == 1000000000000000 by {};
+    assert pow_int(10, 16) == 10000000000000000 by {};
+    assert pow_int(10, 17) == 100000000000000000 by {};
+    assert pow_int(10, 18) == 1000000000000000000 by {};
+    assert pow_int(10, 19) == 10000000000000000000 by {};
+}
+
+lemma pow_int_2_10q_slack(q: int)
+    requires 0 <= q && q <= 6
+    ensures pow_int(2, 10 * q) * (1000 - 30 * q) <= pow_int(10, 3 * q) * 1000
+    decreases q
+{
+    if q == 0 {
+        assert pow_int(10, 0) == 1 by {};
+        assert pow_int(2, 0) == 1 by {};
+    } else {
+        let q1 = q - 1;
+        pow_int_2_vals();
+        pow_int_10_vals();
+        pow_int_2_10q_slack(q1);
+        pow_int_add(10, 3, 3 * q1);
+        pow_int_add(2, 10, 10 * q1);
+        let p2 = pow_int(2, 10 * q1);
+        let p10 = pow_int(10, 3 * q1);
+        let c0 = 1000 - 30 * q1;
+        let c1 = 1000 - 30 * q;
+        pow_int_pos(2, 10 * q1);
+        assert 10 + 10 * q1 == 10 * q by {};
+        assert 3 + 3 * q1 == 3 * q by {};
+        assert pow_int(2, 10) * p2 == 1024 * p2 by {};
+        assert pow_int(10, 3) * p10 == 1000 * p10 by {};
+        assert pow_int(2, 10 * q) == 1024 * p2 by {};
+        assert pow_int(10, 3 * q) == 1000 * p10 by {};
+        assert 1024 * c1 <= 1000 * c0 by {};
+        mul_le_nonneg(p2, p2, 1024 * c1, 1000 * c0);
+        assert 1024 * p2 * c1 == p2 * (1024 * c1) by {};
+        assert p2 * (1000 * c0) == 1000 * (p2 * c0) by {};
+        assert 1000 * (p2 * c0) <= 1000 * (p10 * 1000) by {};
+        assert 1000 * p10 * 1000 == 1000 * (p10 * 1000) by {};
+        assert pow_int(2, 10 * q) * c1 == 1024 * p2 * c1 by {};
+        assert pow_int(10, 3 * q) * 1000 == 1000 * p10 * 1000 by {};
+    }
+}
+
+lemma ilog10_est_lo(k: int, t: int)
+    requires 1 <= k && k <= 64 && t == k * 1233 / 4096 && t > 0
+    ensures pow_int(10, t - 1) <= pow_int(2, k - 1)
+{
+    pow_int_2_vals();
+    pow_int_10_vals();
+    let m = t - 1;
+    let q = m / 3;
+    let r = m % 3;
+    pow_int_2_10q_ge(q);
+    pow_int_pos(10, 3 * q);
+    pow_int_pos(2, 10 * q);
+    let a10 = pow_int(10, 3 * q);
+    let a2 = pow_int(2, 10 * q);
+    if r == 0 {
+        assert m == 3 * q by {};
+        pow_int_mono_exp(2, 10 * q, k - 1);
+    } else if r == 1 {
+        pow_int_add(10, 3 * q, 1);
+        pow_int_add(2, 10 * q, 5);
+        assert 3 * q + 1 == m by {};
+        assert a10 * pow_int(10, 1) == a10 * 10 by {};
+        assert a2 * pow_int(2, 5) == a2 * 32 by {};
+        mul_le_nonneg(a10, a2, 10, 32);
+        pow_int_mono_exp(2, 10 * q + 5, k - 1);
+    } else {
+        pow_int_add(10, 3 * q, 2);
+        pow_int_add(2, 10 * q, 9);
+        assert 3 * q + 2 == m by {};
+        assert a10 * pow_int(10, 2) == a10 * 100 by {};
+        assert a2 * pow_int(2, 9) == a2 * 512 by {};
+        mul_le_nonneg(a10, a2, 100, 512);
+        pow_int_mono_exp(2, 10 * q + 9, k - 1);
+    }
+}
+
+lemma ilog10_est_hi(k: int, t: int)
+    requires 1 <= k && k <= 64 && t == k * 1233 / 4096
+    ensures 0 <= t && t <= 19
+    ensures pow_int(2, k) <= pow_int(10, t + 1)
+{
+    assert 0 <= t && t <= 19 by {};
+    pow_int_2_vals();
+    pow_int_10_vals();
+    let m = t + 1;
+    let q = (m - 1) / 3;
+    let r = m - 3 * q;
+    pow_int_2_10q_slack(q);
+    let p2 = pow_int(2, 10 * q);
+    let p10 = pow_int(10, 3 * q);
+    pow_int_pos(2, 10 * q);
+    mul_le_nonneg(p2, p2, 800, 1000 - 30 * q);
+    assert p2 * 8 <= p10 * 10 by {};
+    if r == 1 {
+        pow_int_add(2, 10 * q, 3);
+        pow_int_add(10, 3 * q, 1);
+        assert 3 * q + 1 == t + 1 by {};
+        assert p2 * pow_int(2, 3) == p2 * 8 by {};
+        assert p10 * pow_int(10, 1) == p10 * 10 by {};
+        assert k <= 10 * q + 3 by {};
+        pow_int_mono_exp(2, k, 10 * q + 3);
+    } else if r == 2 {
+        pow_int_add(2, 10 * q, 6);
+        pow_int_add(10, 3 * q, 2);
+        assert 3 * q + 2 == t + 1 by {};
+        assert p2 * pow_int(2, 6) == p2 * 64 by {};
+        assert p10 * pow_int(10, 2) == p10 * 100 by {};
+        assert p2 * 64 <= p10 * 100 by {};
+        assert k <= 10 * q + 6 by {};
+        pow_int_mono_exp(2, k, 10 * q + 6);
+    } else {
+        pow_int_add(2, 10 * q, 9);
+        pow_int_add(10, 3 * q, 3);
+        assert 3 * q + 3 == t + 1 by {};
+        assert p2 * pow_int(2, 9) == p2 * 512 by {};
+        assert p10 * pow_int(10, 3) == p10 * 1000 by {};
+        assert p2 * 512 <= p10 * 1000 by {};
+        assert k <= 10 * q + 9 by {};
+        pow_int_mono_exp(2, k, 10 * q + 9);
+    }
+}
+
+lemma shr_eq_one_pow2(x: u64, e: u32)
+    requires e < 64 && x >> e == 1
+    ensures pow_int(2, e as int) <= x as int && x as int < pow_int(2, e as int + 1)
+    decreases e
+{
+    if e == 0 {
+        assert pow_int(2, 0) == 1 by {};
+        assert pow_int(2, 1) == 2 by {};
+    } else {
+        assert x >> 1 >> e - 1 == x >> e by {};
+        shr_eq_one_pow2(x >> 1, e - 1);
+        assert (x >> 1) as int == x as int / 2 by {};
+        assert pow_int(2, e as int) == 2 * pow_int(2, e as int - 1) by {};
+        assert pow_int(2, e as int + 1) == 2 * pow_int(2, e as int) by {};
+    }
+}
+
+lemma all_ones_shr_pow2(s: u32)
+    requires 1 <= s && s <= 63
+    ensures (~0u64 >> s) as int == pow_int(2, 64 - s as int) - 1
+    ensures ((~0u64 >> s) + 1 & ~0u64 >> s) == 0
+    decreases 63 - s
+{
+    if s == 63 {
+        assert ~0u64 >> 63u32 == 1u64 by {};
+        assert pow_int(2, 1) == 2 by {};
+    } else {
+        all_ones_shr_pow2(s + 1);
+        let m = ~0u64 >> s;
+        let m1 = ~0u64 >> s + 1;
+        assert m >> 1 == m1 by {};
+        assert (m & 1) == 1 by {};
+        assert m == (m1 << 1 | 1) by {};
+        assert m as int == 2 * m1 as int + 1 by {};
+        assert pow_int(2, 64 - s as int) == 2 * pow_int(2, 64 - (s + 1) as int) by {};
+        assert m + 1 == m1 + 1 << 1 by {};
+        assert (m1 + 1 << 1 & (m1 << 1 | 1)) == (m1 + 1 & m1) << 1 by {};
+    }
+}
+
+lemma all_ones_shr_u8_ok(lz: u32)
+    requires 1 <= lz && lz <= 7
+    ensures (255u8 >> lz as u8) as int == pow_int(2, 8 - lz as int) - 1
+    ensures ((255u8 >> lz as u8) + 1).is_power_of_two()
+{
+    all_ones_shr_pow2(56 + lz);
+    let m = 255u8 >> lz as u8;
+    assert m as u64 == ~0u64 >> 56 + lz && (m + 1 & m) == 0 by {};
+}
+
+lemma all_ones_shr_u16_ok(lz: u32)
+    requires 1 <= lz && lz <= 15
+    ensures (65535u16 >> lz as u16) as int == pow_int(2, 16 - lz as int) - 1
+    ensures ((65535u16 >> lz as u16) + 1).is_power_of_two()
+{
+    all_ones_shr_pow2(48 + lz);
+    let m = 65535u16 >> lz as u16;
+    assert m as u64 == ~0u64 >> 48 + lz && (m + 1 & m) == 0 by {};
+}
+
+lemma all_ones_shr_u32_ok(lz: u32)
+    requires 1 <= lz && lz <= 31
+    ensures (~0u32 >> lz) as int == pow_int(2, 32 - lz as int) - 1
+    ensures ((~0u32 >> lz) + 1).is_power_of_two()
+{
+    all_ones_shr_pow2(32 + lz);
+    let m = ~0u32 >> lz;
+    assert m as u64 == ~0u64 >> 32 + lz && (m + 1 & m) == 0 by {};
+}
+
+lemma all_ones_shr_u64_ok(lz: u32)
+    requires 1 <= lz && lz <= 63
+    ensures (~0u64 >> lz as u64) as int == pow_int(2, 64 - lz as int) - 1
+    ensures ((~0u64 >> lz as u64) + 1).is_power_of_two()
+{
+    all_ones_shr_pow2(lz);
+    let m = ~0u64 >> lz as u64;
+    assert m == ~0u64 >> lz && (m + 1 & m) == 0 by {};
+}
+
+lemma all_ones_shr_usize_ok(lz: u32)
+    requires 1 <= lz && lz < usize::BITS
+    ensures (~0usize >> lz as usize) as int == pow_int(2, (usize::BITS - lz) as int) - 1
+    ensures ((~0usize >> lz as usize) + 1).is_power_of_two()
+{
+    all_ones_shr_pow2(64 - usize::BITS + lz);
+    let m = ~0usize >> lz as usize;
+    assert m as u64 == ~0u64 >> 64 - usize::BITS + lz && (m + 1 & m) == 0 by {};
+}
+
+lemma pow_int_even_pos(b: int, e: int)
+    requires e >= 0 && b != 0
+    ensures pow_int(b * b, e) >= 1
+    ensures pow_int(b, 2 * e) == pow_int(b * b, e)
+    decreases e
+{
+    if e == 0 {
+        assert pow_int(b * b, 0) == 1 by {};
+        assert pow_int(b, 0) == 1 by {};
+    } else {
+        pow_int_even_pos(b, e - 1);
+        let p = pow_int(b, 2 * (e - 1));
+        let q = pow_int(b, 2 * e - 1);
+        assert b * b >= 1 by {};
+        assert p == pow_int(b * b, e - 1) by {};
+        assert pow_int(b * b, e) == b * b * pow_int(b * b, e - 1) by {};
+        assert pow_int(b, 2 * e) == b * q by {};
+        assert q == b * p by {};
+        assert b * q == b * (b * p) by {};
+        assert b * (b * p) == b * b * p by {};
+        assert b * b * p == b * b * pow_int(b * b, e - 1) by {};
+        mul_le_nonneg(1, b * b, 1, p);
+    }
+}
+
+lemma mul_mod_zero(q: int, d: int)
+    requires q >= 0 && d > 0
+    ensures q * d % d == 0
+{
+    let k = q * d / d;
+    let m = q * d % d;
+    assert k * d + m == q * d && 0 <= m && m < d by {};
+    if k < q {
+        assert (k + 1) * d <= q * d by {};
+    }
+    if k > q {
+        assert k * d >= (q + 1) * d by {};
+    }
+}
+
+lemma not_square_min(x: int, k: int, m: int)
+    requires k >= 0 && k * k < m && m < (k + 1) * (k + 1)
+    ensures x * x != m
+{
+    let a = if x < 0 {
+        -x
+    } else {
+        x
+    };
+    assert a * a == x * x by {};
+    if a <= k {
+        mul_le_nonneg(a, k, a, k);
+    } else {
+        mul_le_nonneg(k + 1, a, k + 1, a);
+    }
+}
+
+lemma pow_int_sq_step(acc: int, base: int, e: int)
+    requires e >= 1
+    ensures e % 2 == 0 ==> acc * pow_int(base, e) == acc * pow_int(base * base, e / 2)
+    ensures e % 2 == 1 ==> acc * pow_int(base, e) == acc * base * pow_int(base * base, e / 2)
+{
+    let h = e / 2;
+    if base == 0 {
+        if e % 2 == 0 {
+            assert e >= 2 && h >= 1 by {};
+            assert pow_int(0, e) == 0 * pow_int(0, e - 1) by {};
+            assert pow_int(0, h) == 0 * pow_int(0, h - 1) by {};
+        } else {
+            assert pow_int(0, e) == 0 * pow_int(0, e - 1) by {};
+        }
+    } else {
+        pow_int_even_pos(base, h);
+        if e % 2 == 0 {
+            assert 2 * h == e by {};
+            assert pow_int(base, e) == pow_int(base * base, h) by {};
+            assert acc * pow_int(base, e) == acc * pow_int(base * base, h) by {};
+        } else {
+            assert e == 2 * h + 1 by {};
+            let p = pow_int(base, 2 * h);
+            assert pow_int(base, e) == base * p by {};
+            assert p == pow_int(base * base, h) by {};
+            assert acc * (base * p) == acc * base * p by {};
+            assert acc * base * p == acc * base * pow_int(base * base, h) by {};
+        }
+    }
+}
+
+lemma pow_int_sign(b: int, e: int)
+    requires e >= 0
+    ensures b >= 0 ==> pow_int(b, e) >= 0
+    ensures b < 0 && e % 2 == 0 ==> pow_int(b, e) >= 1
+    ensures b < 0 && e % 2 == 1 ==> pow_int(b, e) <= -1
+    decreases e
+{
+    if e == 0 {
+        assert pow_int(b, 0) == 1 by {};
+    } else {
+        pow_int_sign(b, e - 1);
+        let p = pow_int(b, e - 1);
+        assert pow_int(b, e) == b * p by {};
+        if b >= 0 {
+            mul_le_nonneg(0, b, 0, p);
+        } else if e % 2 == 0 {
+            assert (e - 1) % 2 == 1 && p <= -1 by {};
+            mul_le_nonneg(1, -b, 1, -p);
+            assert -b * -p == b * p by {};
+        } else {
+            assert (e - 1) % 2 == 0 && p >= 1 by {};
+            mul_le_nonneg(1, -b, 1, p);
+            assert -b * p == -(b * p) by {};
+        }
+    }
+}
+
+lemma pow_int_upow_ovf(acc: int, base: int, e: int, hi: int)
+    requires acc >= 1 && base >= 0 && e >= 2 && hi >= 1
+    requires e % 2 == 1 && acc * base > hi || base * base > hi
+    ensures acc * pow_int(base, e) > hi
+{
+    pow_int_sq_step(acc, base, e);
+    if e % 2 == 1 && acc * base > hi {
+        assert base >= 1 by {};
+        pow_int_pos(base * base, e / 2);
+        mul_le_nonneg(acc * base, acc * base, 1, pow_int(base * base, e / 2));
+    } else {
+        assert base * base > hi && base >= 1 && e / 2 >= 1 by {};
+        pow_int_pos(base * base, e / 2 - 1);
+        assert pow_int(base * base, e / 2) == base * base * pow_int(base * base, e / 2 - 1) by {};
+        mul_le_nonneg(base * base, base * base, 1, pow_int(base * base, e / 2 - 1));
+        if e % 2 == 0 {
+            mul_le_nonneg(1, acc, base * base, pow_int(base * base, e / 2));
+        } else {
+            mul_le_nonneg(1, acc * base, base * base, pow_int(base * base, e / 2));
+        }
+    }
+}
+
+lemma pow_int_spow_ovf(acc: int, base: int, e: int, lo: int, hi: int)
+    requires lo < 0 && hi == -lo - 1 && acc != 0 && e >= 2
+    requires e % 2 == 1 && (acc * base < lo || acc * base > hi) || base * base > hi
+    requires base * base != -lo
+    ensures acc * pow_int(base, e) < lo || acc * pow_int(base, e) > hi
+{
+    pow_int_sq_step(acc, base, e);
+    let aa = if acc < 0 {
+        -acc
+    } else {
+        acc
+    };
+    let ab = if base < 0 {
+        -base
+    } else {
+        base
+    };
+    assert aa >= 1 by {};
+    if e % 2 == 1 && (acc * base < lo || acc * base > hi) {
+        assert base != 0 && ab >= 1 by {};
+        pow_int_even_pos(base, e / 2);
+        let q = pow_int(base * base, e / 2);
+        let p = acc * base;
+        if p < lo {
+            mul_le_nonneg(-p, -p, 1, q);
+            assert -p * q == -(p * q) by {};
+        } else {
+            mul_le_nonneg(p, p, 1, q);
+        }
+    } else {
+        assert base * base > hi && base * base >= -lo + 1 && ab >= 1 && e / 2 >= 1 by {};
+        let sq = base * base;
+        pow_int_pos(sq, e / 2 - 1);
+        assert pow_int(sq, e / 2) == sq * pow_int(sq, e / 2 - 1) by {};
+        mul_le_nonneg(sq, sq, 1, pow_int(sq, e / 2 - 1));
+        let q = pow_int(sq, e / 2);
+        assert q >= -lo + 1 by {};
+        let k = if e % 2 == 0 {
+            acc
+        } else {
+            mul_nz(acc, base);
+            acc * base
+        };
+        let ak = if k < 0 {
+            -k
+        } else {
+            k
+        };
+        assert ak >= 1 by {};
+        mul_le_nonneg(1, ak, -lo + 1, q);
+        if k < 0 {
+            assert -k * q == -(k * q) by {};
+        }
+    }
+}
 
 // The floor of log10(x) for x > 0. The bit length times 1233 / 4096 (just below log10(2)) is the result
 // or one above it; one table compare decides. The estimate is at most 19, inside the table.
-const fn ilog10_u64(x: u64) u32 {
-    let t = (64 - x.leading_zeros() as u32) * 1233 >> 12;
-    return t - (x < unsafe POW10_U64[t as usize]) as u32;
+const fn ilog10_u64(x: u64) u32
+    requires x > 0
+    ensures |r| r <= 19 && pow_int(10, r as int) <= x as int && x as int < pow_int(10, r as int + 1)
+{
+    let lz = x.leading_zeros();
+    let k = (64 - lz) as u32;
+    shr_eq_one_pow2(x, k - 1);
+    let t = k * 1233 >> 12;
+    assert t as int == k as int * 1233 / 4096 by {};
+    ilog10_est_hi(k as int, t as int);
+    let p = pow10_u64(t);
+    assert pow_int(10, 0) == 1 by {};
+    if x < p {
+        ilog10_est_lo(k as int, t as int);
+        assert pow_int(10, (t - 1) as int) == pow_int(10, t as int - 1) by {};
+        assert pow_int(10, (t - 1) as int + 1) == pow_int(10, t as int) by {};
+        return t - 1;
+    }
+    return t;
+}
+
+lemma ilog_step(x: int, b: int, n: int, r: int)
+    requires 1 <= x && x <= 18446744073709551615 && b >= 2 && 0 <= n && r >= b
+    requires pow_int(b, n) * r <= x && x < pow_int(b, n) * (r + 1)
+    ensures n + 1 < 64 && 1 <= r / b && r / b < r
+    ensures pow_int(b, n + 1) * (r / b) <= x && x < pow_int(b, n + 1) * (r / b + 1)
+{
+    let q = r / b;
+    let p = pow_int(b, n);
+    let p1 = pow_int(b, n + 1);
+    pow_int_pos(b, n);
+    pow_int_pos(b, n + 1);
+    assert p1 == b * p by {};
+    assert q >= 1 && q < r && b * q <= r && r + 1 <= b * (q + 1) by {};
+    mul_le_nonneg(p, p, b * q, r);
+    mul_le_nonneg(p, p, r + 1, b * (q + 1));
+    assert p1 * q == p * (b * q) by {};
+    assert p1 * (q + 1) == p * (b * (q + 1)) by {};
+    pow_int_mono_base(2, b, n + 1);
+    pow_int_2_64();
+    mul_le_nonneg(p1, p1, 1, q);
+    pow_int_2_gt(n + 1, 64);
 }
 
 // The floor of log_b(x) for x > 0 and b >= 2: at most 63 divisions.
-const fn ilog_u64(x: u64, b: u64) u32 {
+const fn ilog_u64(x: u64, b: u64) u32
+    requires x > 0 && b >= 2
+    ensures |r| r < 64 && pow_int(b as int, r as int) <= x as int && x as int < pow_int(b as int, r as int + 1)
+{
     let mut n: u32 = 0;
     let mut r = x;
-    while r >= b {
+    while r >= b
+        invariant r >= 1
+        invariant n < 64
+        invariant pow_int(b as int, n as int) * r as int <= x as int
+        invariant x as int < pow_int(b as int, n as int) * (r as int + 1)
+        decreases r
+    {
+        ilog_step(x as int, b as int, n as int, r as int);
         r /= b;
         n += 1;
     }
+    pow_int_pos(b as int, n as int);
+    assert pow_int(b as int, n as int + 1) == b as int * pow_int(b as int, n as int) by {};
     return n;
 }
 
@@ -1136,23 +1935,40 @@ extend i8 {
         return (unsafe sc_wsar64(self, n & 7)) as i8;
     }
     /// The wrapped sum and whether `self + rhs` overflows.
-    pub const fn overflowing_add(self: i8, rhs: i8) (i8, bool) {
+    pub const fn overflowing_add(self: i8, rhs: i8) (i8, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs)
+        ensures |r| r.1 == (self as int + rhs as int < i8::MIN as int || self as int + rhs as int > i8::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let r = self.wrapping_add(rhs);
         return (r, ((self ^ r) & (rhs ^ r)) < 0);
     }
     /// The wrapped difference and whether `self - rhs` overflows.
-    pub const fn overflowing_sub(self: i8, rhs: i8) (i8, bool) {
+    pub const fn overflowing_sub(self: i8, rhs: i8) (i8, bool)
+        ensures |r| r.0 == self.wrapping_sub(rhs)
+        ensures |r| r.1 == (self as int - rhs as int < i8::MIN as int || self as int - rhs as int > i8::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int - rhs as int
+    {
         let r = self.wrapping_sub(rhs);
         return (r, ((self ^ rhs) & (self ^ r)) < 0);
     }
     /// The wrapped product and whether `self * rhs` overflows.
-    pub const fn overflowing_mul(self: i8, rhs: i8) (i8, bool) {
-        let p = (unsafe sc_wmul64(self as u64, rhs as u64)) as i64; // exact: the operands are narrow
+    pub const fn overflowing_mul(self: i8, rhs: i8) (i8, bool)
+        ensures |r| r.0 == self.wrapping_mul(rhs)
+        ensures |r| r.1 == (self as int * rhs as int < i8::MIN as int || self as int * rhs as int > i8::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int * rhs as int
+    {
+        let p = self as i64 * rhs as i64; // exact: the operands are narrow
         let r = p as i8;
         return (r, r as i64 != p);
     }
     /// `self + rhs`, or None when it overflows.
-    pub const fn checked_add(self: i8, rhs: i8) Option<i8> {
+    pub const fn checked_add(self: i8, rhs: i8) Option<i8>
+        ensures |r| switch r {
+            None => self as int + rhs as int < i8::MIN as int || self as int + rhs as int > i8::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
             return None;
@@ -1160,7 +1976,12 @@ extend i8 {
         return Some(r);
     }
     /// `self - rhs`, or None when it overflows.
-    pub const fn checked_sub(self: i8, rhs: i8) Option<i8> {
+    pub const fn checked_sub(self: i8, rhs: i8) Option<i8>
+        ensures |r| switch r {
+            None => self as int - rhs as int < i8::MIN as int || self as int - rhs as int > i8::MAX as int,
+            Some(v) => v as int == self as int - rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if o {
             return None;
@@ -1168,7 +1989,12 @@ extend i8 {
         return Some(r);
     }
     /// `self * rhs`, or None when it overflows.
-    pub const fn checked_mul(self: i8, rhs: i8) Option<i8> {
+    pub const fn checked_mul(self: i8, rhs: i8) Option<i8>
+        ensures |r| switch r {
+            None => self as int * rhs as int < i8::MIN as int || self as int * rhs as int > i8::MAX as int,
+            Some(v) => v as int == self as int * rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
             return None;
@@ -1176,72 +2002,109 @@ extend i8 {
         return Some(r);
     }
     /// `self / rhs`, or None for a zero divisor or MIN / -1.
-    pub const fn checked_div(self: i8, rhs: i8) Option<i8> {
-        if rhs == 0 || self == -128 && rhs == -1 {
+    pub const fn checked_div(self: i8, rhs: i8) Option<i8>
+        ensures |r| switch r {
+            None => rhs == 0 || self == i8::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == i8::MIN && rhs == -1) && v == self / rhs,
+        }
+    {
+        if rhs == 0 || self == i8::MIN && rhs == -1 {
             return None;
         }
         return Some(self / rhs);
     }
     /// `self % rhs`, or None for a zero divisor or MIN % -1.
-    pub const fn checked_rem(self: i8, rhs: i8) Option<i8> {
-        if rhs == 0 || self == -128 && rhs == -1 {
+    pub const fn checked_rem(self: i8, rhs: i8) Option<i8>
+        ensures |r| switch r {
+            None => rhs == 0 || self == i8::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == i8::MIN && rhs == -1) && v == self % rhs,
+        }
+    {
+        if rhs == 0 || self == i8::MIN && rhs == -1 {
             return None;
         }
         return Some(self % rhs);
     }
     /// `-self`, or None for MIN.
-    pub const fn checked_neg(self: i8) Option<i8> {
-        if self == -128 {
+    pub const fn checked_neg(self: i8) Option<i8>
+        ensures |r| switch r {
+            None => self == i8::MIN,
+            Some(v) => self != i8::MIN && v as int == -(self as int),
+        }
+    {
+        if self == i8::MIN {
             return None;
         }
         return Some(self.wrapping_neg());
     }
     /// `self << n`, or None when `n` is at least the width.
-    pub const fn checked_shl(self: i8, n: u32) Option<i8> {
+    pub const fn checked_shl(self: i8, n: u32) Option<i8>
+        ensures |r| switch r {
+            None => n >= 8,
+            Some(v) => n < 8 && v == self.wrapping_shl(n),
+        }
+    {
         if n >= 8 {
             return None;
         }
         return Some(self.wrapping_shl(n));
     }
     /// `self >> n`, or None when `n` is at least the width.
-    pub const fn checked_shr(self: i8, n: u32) Option<i8> {
+    pub const fn checked_shr(self: i8, n: u32) Option<i8>
+        ensures |r| switch r {
+            None => n >= 8,
+            Some(v) => n < 8 && v == self.wrapping_shr(n),
+        }
+    {
         if n >= 8 {
             return None;
         }
         return Some(self.wrapping_shr(n));
     }
     /// `self + rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_add(self: i8, rhs: i8) i8 {
+    pub const fn saturating_add(self: i8, rhs: i8) i8
+        ensures |r| self as int + rhs as int < i8::MIN as int ==> r == i8::MIN
+        ensures |r| self as int + rhs as int > i8::MAX as int ==> r == i8::MAX
+        ensures |r| i8::MIN as int <= self as int + rhs as int && self as int + rhs as int <= i8::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs);
         if !o {
             return r;
         }
         if rhs < 0 {
-            return -128;
+            return i8::MIN;
         }
-        return 127;
+        return i8::MAX;
     }
     /// `self - rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_sub(self: i8, rhs: i8) i8 {
+    pub const fn saturating_sub(self: i8, rhs: i8) i8
+        ensures |r| self as int - rhs as int < i8::MIN as int ==> r == i8::MIN
+        ensures |r| self as int - rhs as int > i8::MAX as int ==> r == i8::MAX
+        ensures |r| i8::MIN as int <= self as int - rhs as int && self as int - rhs as int <= i8::MAX as int ==> r as int == self as int - rhs as int
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if !o {
             return r;
         }
         if rhs > 0 {
-            return -128;
+            return i8::MIN;
         }
-        return 127;
+        return i8::MAX;
     }
     /// `self * rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_mul(self: i8, rhs: i8) i8 {
+    pub const fn saturating_mul(self: i8, rhs: i8) i8
+        ensures |r| self as int * rhs as int < i8::MIN as int ==> r == i8::MIN
+        ensures |r| self as int * rhs as int > i8::MAX as int ==> r == i8::MAX
+        ensures |r| i8::MIN as int <= self as int * rhs as int && self as int * rhs as int <= i8::MAX as int ==> r as int == self as int * rhs as int
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if !o {
             return r;
         }
-        if (self ^ rhs) < 0 {
-            return -128;
+        if self < 0 != rhs < 0 {
+            return i8::MIN;
         }
-        return 127;
+        return i8::MAX;
     }
     /// Number of clear bits in the two's complement pattern.
     pub const fn count_zeros(self: i8) usize {
@@ -1341,14 +2204,23 @@ extend i8 {
         return r as i8;
     }
     /// The floor of log2(self). Panics when `self` is not positive.
-    pub const fn ilog2(self: i8) u32 {
+    pub const fn ilog2(self: i8) u32
+        panics if self <= 0
+        ensures |r| r < 8 - 1 && pow_int(2, r as int) <= self as int && self as int < pow_int(2, r as int + 1)
+    {
         if self <= 0 {
             panic("argument of integer logarithm must be positive");
         }
-        return (self as u8).ilog2();
+        let r = (self as u8).ilog2();
+        pow_int_2_widths();
+        pow_int_2_gt(r as int, 8 - 1);
+        return r;
     }
     /// The floor of log10(self). Panics when `self` is not positive.
-    pub const fn ilog10(self: i8) u32 {
+    pub const fn ilog10(self: i8) u32
+        panics if self <= 0
+        ensures |r| pow_int(10, r as int) <= self as int && self as int < pow_int(10, r as int + 1)
+    {
         if self <= 0 {
             panic("argument of integer logarithm must be positive");
         }
@@ -1356,7 +2228,10 @@ extend i8 {
     }
     /// The floor of the logarithm of `self` in `base`. Panics when `base` is below 2 or `self` is not
     /// positive.
-    pub const fn ilog(self: i8, base: i8) u32 {
+    pub const fn ilog(self: i8, base: i8) u32
+        panics if base < 2 || self <= 0
+        ensures |r| pow_int(base as int, r as int) <= self as int && self as int < pow_int(base as int, r as int + 1)
+    {
         if base < 2 {
             panic("base of integer logarithm must be at least 2");
         }
@@ -1386,7 +2261,24 @@ extend i8 {
     }
     /// The Euclidean quotient: the `q` with `self == q * rhs + r` and `0 <= r < |rhs|`. Traps on a zero
     /// divisor and on MIN / -1.
-    pub const fn div_euclid(self: i8, rhs: i8) i8 {
+    pub const fn div_euclid(self: i8, rhs: i8) i8
+        panics if rhs == 0 || self == i8::MIN && rhs == -1
+        ensures |q| q as int == (self / rhs) as int + if self % rhs < 0 {
+            if rhs > 0 {
+                -1
+            } else {
+                1
+            }
+        } else {
+            0
+        }
+        ensures |q| self as int - q as int * rhs as int >= 0
+        ensures |q| self as int - q as int * rhs as int < if rhs > 0 {
+            rhs as int
+        } else {
+            -(rhs as int)
+        }
+    {
         let q = self / rhs;
         if self % rhs < 0 {
             if rhs > 0 {
@@ -1397,7 +2289,23 @@ extend i8 {
         return q;
     }
     /// The Euclidean remainder, in `[0, |rhs|)`. Traps on a zero divisor and on MIN % -1.
-    pub const fn rem_euclid(self: i8, rhs: i8) i8 {
+    pub const fn rem_euclid(self: i8, rhs: i8) i8
+        panics if rhs == 0 || self == i8::MIN && rhs == -1
+        ensures |r| r as int == (self % rhs) as int + if self % rhs < 0 {
+            if rhs > 0 {
+                rhs as int
+            } else {
+                -(rhs as int)
+            }
+        } else {
+            0
+        }
+        ensures |r| r >= 0 && r as int < if rhs > 0 {
+            rhs as int
+        } else {
+            -(rhs as int)
+        }
+    {
         let r = self % rhs;
         if r < 0 {
             return r.wrapping_add(rhs.wrapping_abs());
@@ -1437,7 +2345,14 @@ extend i8 {
         return self.rem_euclid(rhs);
     }
     /// `|self|` modulo 2^N (MIN stays MIN).
-    pub const fn wrapping_abs(self: i8) i8 {
+    pub const fn wrapping_abs(self: i8) i8
+        ensures |r| self == i8::MIN ==> r == i8::MIN
+        ensures |r| self != i8::MIN ==> r >= 0 && r as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
         if self < 0 {
             return self.wrapping_neg();
         }
@@ -1448,59 +2363,109 @@ extend i8 {
         return (self as u8).wrapping_pow(exp) as i8;
     }
     /// `-self` modulo 2^N and whether `self` is MIN.
-    pub const fn overflowing_neg(self: i8) (i8, bool) {
-        return (self.wrapping_neg(), self == -128);
+    pub const fn overflowing_neg(self: i8) (i8, bool)
+        ensures |r| r.0 == self.wrapping_neg() && r.1 == (self == i8::MIN)
+        ensures |r| !r.1 ==> r.0 as int == -(self as int)
+    {
+        return (self.wrapping_neg(), self == i8::MIN);
     }
     /// `self.wrapping_shl(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shl(self: i8, n: u32) (i8, bool) {
+    pub const fn overflowing_shl(self: i8, n: u32) (i8, bool)
+        ensures |r| r.0 == self.wrapping_shl(n) && r.1 == n >= 8
+    {
         return (self.wrapping_shl(n), n >= 8);
     }
     /// `self.wrapping_shr(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shr(self: i8, n: u32) (i8, bool) {
+    pub const fn overflowing_shr(self: i8, n: u32) (i8, bool)
+        ensures |r| r.0 == self.wrapping_shr(n) && r.1 == n >= 8
+    {
         return (self.wrapping_shr(n), n >= 8);
     }
     /// `self.wrapping_div(rhs)` and whether it is MIN / -1. Traps on a zero divisor.
-    pub const fn overflowing_div(self: i8, rhs: i8) (i8, bool) {
-        if self == -128 && rhs == -1 {
+    pub const fn overflowing_div(self: i8, rhs: i8) (i8, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i8::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == i8::MIN
+        ensures |r| !r.1 ==> r.0 == self / rhs
+    {
+        if self == i8::MIN && rhs == -1 {
             return (self, true);
         }
         return (self / rhs, false);
     }
     /// `self.wrapping_rem(rhs)` and whether it is MIN % -1. Traps on a zero divisor.
-    pub const fn overflowing_rem(self: i8, rhs: i8) (i8, bool) {
+    pub const fn overflowing_rem(self: i8, rhs: i8) (i8, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i8::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == 0
+        ensures |r| !r.1 ==> r.0 == self % rhs
+    {
         if rhs == -1 {
-            return (0, self == -128);
+            return (0, self == i8::MIN);
         }
         return (self % rhs, false);
     }
     /// `self.wrapping_div_euclid(rhs)` and whether it is MIN / -1. Traps on a zero divisor.
-    pub const fn overflowing_div_euclid(self: i8, rhs: i8) (i8, bool) {
-        if self == -128 && rhs == -1 {
+    pub const fn overflowing_div_euclid(self: i8, rhs: i8) (i8, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i8::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == i8::MIN
+        ensures |r| !r.1 ==> self as int - r.0 as int * rhs as int >= 0
+    {
+        if self == i8::MIN && rhs == -1 {
             return (self, true);
         }
         return (self.div_euclid(rhs), false);
     }
     /// `self.wrapping_rem_euclid(rhs)` and whether it is MIN % -1. Traps on a zero divisor.
-    pub const fn overflowing_rem_euclid(self: i8, rhs: i8) (i8, bool) {
+    pub const fn overflowing_rem_euclid(self: i8, rhs: i8) (i8, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i8::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == 0
+        ensures |r| !r.1 ==> r.0 >= 0
+    {
         if rhs == -1 {
-            return (0, self == -128);
+            return (0, self == i8::MIN);
         }
         return (self.rem_euclid(rhs), false);
     }
     /// `self.wrapping_abs()` and whether `self` is MIN.
-    pub const fn overflowing_abs(self: i8) (i8, bool) {
-        return (self.wrapping_abs(), self == -128);
+    pub const fn overflowing_abs(self: i8) (i8, bool)
+        ensures |r| r.1 == (self == i8::MIN)
+        ensures |r| r.1 ==> r.0 == i8::MIN
+        ensures |r| !r.1 ==> r.0 >= 0 && r.0 as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
+        return (self.wrapping_abs(), self == i8::MIN);
     }
     /// `self` raised to `exp` modulo 2^N and whether the exact power overflows.
-    pub const fn overflowing_pow(self: i8, exp: u32) (i8, bool) {
+    pub const fn overflowing_pow(self: i8, exp: u32) (i8, bool)
+        ensures |r| r.1 == (pow_int(self as int, exp as int) < i8::MIN as int || pow_int(self as int, exp as int) > i8::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == pow_int(self as int, exp as int)
+    {
         if exp == 0 {
+            assert pow_int(self as int, 0) == 1 by {};
             return (1, false);
         }
         let mut base = self;
         let mut acc: i8 = 1;
         let mut e = exp;
         let mut o = false;
-        while e > 1 {
+        while e > 1
+            invariant e >= 1
+            invariant !o ==> self != 0 ==> acc != 0 && base != 0
+            invariant !o ==> self == 0 ==> base == 0
+            invariant !o ==> acc as int * pow_int(base as int, e as int) == pow_int(self as int, exp as int)
+            invariant o ==> pow_int(self as int, exp as int) < i8::MIN as int || pow_int(self as int, exp as int) > i8::MAX as int
+            decreases e
+        {
+            let was_o = o;
+            let old_acc = acc;
+            let old_base = base;
+            let old_e = e;
             if (e & 1) == 1 {
                 let (r, ro) = acc.overflowing_mul(base);
                 acc = r;
@@ -1510,19 +2475,49 @@ extend i8 {
             let (sq, so) = base.overflowing_mul(base);
             base = sq;
             o = o || so;
+            if !was_o {
+                assert (old_e & 1) as int == old_e as int % 2 && e as int == old_e as int / 2 by {};
+                if o {
+                    not_square_min(old_base as int, 11, i8::MAX as int + 1);
+                    pow_int_spow_ovf(old_acc as int, old_base as int, old_e as int, i8::MIN as int, i8::MAX as int);
+                } else {
+                    pow_int_sq_step(old_acc as int, old_base as int, old_e as int);
+                    if self != 0 {
+                        assert old_acc != 0 && old_base != 0 by {};
+                        mul_nz(old_base as int, old_base as int);
+                        mul_nz(old_acc as int, old_base as int);
+                    }
+                }
+            }
         }
         let (r, ro) = acc.overflowing_mul(base);
+        assert pow_int(base as int, 0) == 1 && pow_int(base as int, 1) == base as int by {};
+        assert acc as int * pow_int(base as int, 1) == acc as int * base as int by {};
         return (r, o || ro);
     }
     /// `|self|`, or None for MIN.
-    pub const fn checked_abs(self: i8) Option<i8> {
-        if self == -128 {
+    pub const fn checked_abs(self: i8) Option<i8>
+        ensures |r| switch r {
+            None => self == i8::MIN,
+            Some(v) => self != i8::MIN && v >= 0 && v as int == if self < 0 {
+                -(self as int)
+            } else {
+                self as int
+            },
+        }
+    {
+        if self == i8::MIN {
             return None;
         }
         return Some(self.wrapping_abs());
     }
     /// `self` raised to `exp`, or None when it overflows.
-    pub const fn checked_pow(self: i8, exp: u32) Option<i8> {
+    pub const fn checked_pow(self: i8, exp: u32) Option<i8>
+        ensures |r| switch r {
+            None => pow_int(self as int, exp as int) < i8::MIN as int || pow_int(self as int, exp as int) > i8::MAX as int,
+            Some(v) => v as int == pow_int(self as int, exp as int),
+        }
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
             return None;
@@ -1545,14 +2540,29 @@ extend i8 {
         return Some(r as i8);
     }
     /// The floor of log2(self), or None when `self` is not positive.
-    pub const fn checked_ilog2(self: i8) Option<u32> {
+    pub const fn checked_ilog2(self: i8) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self <= 0,
+            Some(v) => self > 0 && v < 8 - 1 && pow_int(2, v as int) <= self as int && self as int < pow_int(
+                2,
+                v as int + 1,
+            ),
+        }
+    {
         if self <= 0 {
             return None;
         }
-        return Some((self as u8).ilog2());
+        return Some(self.ilog2());
     }
     /// The floor of log10(self), or None when `self` is not positive.
-    pub const fn checked_ilog10(self: i8) Option<u32> {
+    pub const fn checked_ilog10(self: i8) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self <= 0,
+            Some(v) => self > 0 && pow_int(10, v as int) <= self as int && self as int < pow_int(10, v as int + 1),
+        }
+    {
         if self <= 0 {
             return None;
         }
@@ -1560,57 +2570,105 @@ extend i8 {
     }
     /// The floor of the logarithm of `self` in `base`, or None when `base` is below 2 or `self` is not
     /// positive.
-    pub const fn checked_ilog(self: i8, base: i8) Option<u32> {
+    pub const fn checked_ilog(self: i8, base: i8) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => base < 2 || self <= 0,
+            Some(v) => base >= 2 && self > 0 && pow_int(base as int, v as int) <= self as int && self as int < pow_int(
+                base as int,
+                v as int + 1,
+            ),
+        }
+    {
         if base < 2 || self <= 0 {
             return None;
         }
         return Some(ilog_u64(self as u64, base as u64));
     }
     /// `self.div_euclid(rhs)`, or None for a zero divisor or MIN / -1.
-    pub const fn checked_div_euclid(self: i8, rhs: i8) Option<i8> {
-        if rhs == 0 || self == -128 && rhs == -1 {
+    pub const fn checked_div_euclid(self: i8, rhs: i8) Option<i8>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self == i8::MIN && rhs == -1,
+            Some(q) => rhs != 0 && !(self == i8::MIN && rhs == -1) && self as int - q as int * rhs as int >= 0,
+        }
+    {
+        if rhs == 0 || self == i8::MIN && rhs == -1 {
             return None;
         }
         return Some(self.div_euclid(rhs));
     }
     /// `self.rem_euclid(rhs)`, or None for a zero divisor or MIN % -1.
-    pub const fn checked_rem_euclid(self: i8, rhs: i8) Option<i8> {
-        if rhs == 0 || self == -128 && rhs == -1 {
+    pub const fn checked_rem_euclid(self: i8, rhs: i8) Option<i8>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self == i8::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == i8::MIN && rhs == -1) && v >= 0 && v as int < if rhs > 0 {
+                rhs as int
+            } else {
+                -(rhs as int)
+            },
+        }
+    {
+        if rhs == 0 || self == i8::MIN && rhs == -1 {
             return None;
         }
         return Some(self.rem_euclid(rhs));
     }
     /// `-self`, with MIN giving MAX.
-    pub const fn saturating_neg(self: i8) i8 {
-        if self == -128 {
-            return 127;
+    pub const fn saturating_neg(self: i8) i8
+        ensures |r| self == i8::MIN ==> r == i8::MAX
+        ensures |r| self != i8::MIN ==> r as int == -(self as int)
+    {
+        if self == i8::MIN {
+            return i8::MAX;
         }
         return -self;
     }
     /// `|self|`, with MIN giving MAX.
-    pub const fn saturating_abs(self: i8) i8 {
-        if self == -128 {
-            return 127;
+    pub const fn saturating_abs(self: i8) i8
+        ensures |r| self == i8::MIN ==> r == i8::MAX
+        ensures |r| self != i8::MIN ==> r >= 0 && r as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
+        if self == i8::MIN {
+            return i8::MAX;
         }
         return self.wrapping_abs();
     }
     /// `self / rhs`, with MIN / -1 giving MAX. Traps on a zero divisor.
-    pub const fn saturating_div(self: i8, rhs: i8) i8 {
-        if self == -128 && rhs == -1 {
-            return 127;
+    pub const fn saturating_div(self: i8, rhs: i8) i8
+        panics if rhs == 0
+        ensures |r| self == i8::MIN && rhs == -1 ==> r == i8::MAX
+        ensures |r| !(self == i8::MIN && rhs == -1) ==> r == self / rhs
+    {
+        if self == i8::MIN && rhs == -1 {
+            return i8::MAX;
         }
         return self / rhs;
     }
     /// `self` raised to `exp`, clamped to [MIN, MAX].
-    pub const fn saturating_pow(self: i8, exp: u32) i8 {
+    pub const fn saturating_pow(self: i8, exp: u32) i8
+        ensures |r| pow_int(self as int, exp as int) < i8::MIN as int ==> r == i8::MIN
+        ensures |r| pow_int(self as int, exp as int) > i8::MAX as int ==> r == i8::MAX
+        ensures |r| i8::MIN as int <= pow_int(self as int, exp as int) && pow_int(self as int, exp as int) <= i8::MAX as int ==> r as int == pow_int(
+            self as int,
+            exp as int,
+        )
+    {
         let (r, o) = self.overflowing_pow(exp);
         if !o {
             return r;
         }
+        pow_int_sign(self as int, exp as int);
+        assert (exp & 1) as int == exp as int % 2 by {};
         if self < 0 && (exp & 1) == 1 {
-            return -128;
+            return i8::MIN;
         }
-        return 127;
+        return i8::MAX;
     }
 }
 
@@ -1707,23 +2765,40 @@ extend i16 {
         return (unsafe sc_wsar64(self, n & 15)) as i16;
     }
     /// The wrapped sum and whether `self + rhs` overflows.
-    pub const fn overflowing_add(self: i16, rhs: i16) (i16, bool) {
+    pub const fn overflowing_add(self: i16, rhs: i16) (i16, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs)
+        ensures |r| r.1 == (self as int + rhs as int < i16::MIN as int || self as int + rhs as int > i16::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let r = self.wrapping_add(rhs);
         return (r, ((self ^ r) & (rhs ^ r)) < 0);
     }
     /// The wrapped difference and whether `self - rhs` overflows.
-    pub const fn overflowing_sub(self: i16, rhs: i16) (i16, bool) {
+    pub const fn overflowing_sub(self: i16, rhs: i16) (i16, bool)
+        ensures |r| r.0 == self.wrapping_sub(rhs)
+        ensures |r| r.1 == (self as int - rhs as int < i16::MIN as int || self as int - rhs as int > i16::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int - rhs as int
+    {
         let r = self.wrapping_sub(rhs);
         return (r, ((self ^ rhs) & (self ^ r)) < 0);
     }
     /// The wrapped product and whether `self * rhs` overflows.
-    pub const fn overflowing_mul(self: i16, rhs: i16) (i16, bool) {
-        let p = (unsafe sc_wmul64(self as u64, rhs as u64)) as i64; // exact: the operands are narrow
+    pub const fn overflowing_mul(self: i16, rhs: i16) (i16, bool)
+        ensures |r| r.0 == self.wrapping_mul(rhs)
+        ensures |r| r.1 == (self as int * rhs as int < i16::MIN as int || self as int * rhs as int > i16::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int * rhs as int
+    {
+        let p = self as i64 * rhs as i64; // exact: the operands are narrow
         let r = p as i16;
         return (r, r as i64 != p);
     }
     /// `self + rhs`, or None when it overflows.
-    pub const fn checked_add(self: i16, rhs: i16) Option<i16> {
+    pub const fn checked_add(self: i16, rhs: i16) Option<i16>
+        ensures |r| switch r {
+            None => self as int + rhs as int < i16::MIN as int || self as int + rhs as int > i16::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
             return None;
@@ -1731,7 +2806,12 @@ extend i16 {
         return Some(r);
     }
     /// `self - rhs`, or None when it overflows.
-    pub const fn checked_sub(self: i16, rhs: i16) Option<i16> {
+    pub const fn checked_sub(self: i16, rhs: i16) Option<i16>
+        ensures |r| switch r {
+            None => self as int - rhs as int < i16::MIN as int || self as int - rhs as int > i16::MAX as int,
+            Some(v) => v as int == self as int - rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if o {
             return None;
@@ -1739,7 +2819,12 @@ extend i16 {
         return Some(r);
     }
     /// `self * rhs`, or None when it overflows.
-    pub const fn checked_mul(self: i16, rhs: i16) Option<i16> {
+    pub const fn checked_mul(self: i16, rhs: i16) Option<i16>
+        ensures |r| switch r {
+            None => self as int * rhs as int < i16::MIN as int || self as int * rhs as int > i16::MAX as int,
+            Some(v) => v as int == self as int * rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
             return None;
@@ -1747,72 +2832,109 @@ extend i16 {
         return Some(r);
     }
     /// `self / rhs`, or None for a zero divisor or MIN / -1.
-    pub const fn checked_div(self: i16, rhs: i16) Option<i16> {
-        if rhs == 0 || self == -32768 && rhs == -1 {
+    pub const fn checked_div(self: i16, rhs: i16) Option<i16>
+        ensures |r| switch r {
+            None => rhs == 0 || self == i16::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == i16::MIN && rhs == -1) && v == self / rhs,
+        }
+    {
+        if rhs == 0 || self == i16::MIN && rhs == -1 {
             return None;
         }
         return Some(self / rhs);
     }
     /// `self % rhs`, or None for a zero divisor or MIN % -1.
-    pub const fn checked_rem(self: i16, rhs: i16) Option<i16> {
-        if rhs == 0 || self == -32768 && rhs == -1 {
+    pub const fn checked_rem(self: i16, rhs: i16) Option<i16>
+        ensures |r| switch r {
+            None => rhs == 0 || self == i16::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == i16::MIN && rhs == -1) && v == self % rhs,
+        }
+    {
+        if rhs == 0 || self == i16::MIN && rhs == -1 {
             return None;
         }
         return Some(self % rhs);
     }
     /// `-self`, or None for MIN.
-    pub const fn checked_neg(self: i16) Option<i16> {
-        if self == -32768 {
+    pub const fn checked_neg(self: i16) Option<i16>
+        ensures |r| switch r {
+            None => self == i16::MIN,
+            Some(v) => self != i16::MIN && v as int == -(self as int),
+        }
+    {
+        if self == i16::MIN {
             return None;
         }
         return Some(self.wrapping_neg());
     }
     /// `self << n`, or None when `n` is at least the width.
-    pub const fn checked_shl(self: i16, n: u32) Option<i16> {
+    pub const fn checked_shl(self: i16, n: u32) Option<i16>
+        ensures |r| switch r {
+            None => n >= 16,
+            Some(v) => n < 16 && v == self.wrapping_shl(n),
+        }
+    {
         if n >= 16 {
             return None;
         }
         return Some(self.wrapping_shl(n));
     }
     /// `self >> n`, or None when `n` is at least the width.
-    pub const fn checked_shr(self: i16, n: u32) Option<i16> {
+    pub const fn checked_shr(self: i16, n: u32) Option<i16>
+        ensures |r| switch r {
+            None => n >= 16,
+            Some(v) => n < 16 && v == self.wrapping_shr(n),
+        }
+    {
         if n >= 16 {
             return None;
         }
         return Some(self.wrapping_shr(n));
     }
     /// `self + rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_add(self: i16, rhs: i16) i16 {
+    pub const fn saturating_add(self: i16, rhs: i16) i16
+        ensures |r| self as int + rhs as int < i16::MIN as int ==> r == i16::MIN
+        ensures |r| self as int + rhs as int > i16::MAX as int ==> r == i16::MAX
+        ensures |r| i16::MIN as int <= self as int + rhs as int && self as int + rhs as int <= i16::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs);
         if !o {
             return r;
         }
         if rhs < 0 {
-            return -32768;
+            return i16::MIN;
         }
-        return 32767;
+        return i16::MAX;
     }
     /// `self - rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_sub(self: i16, rhs: i16) i16 {
+    pub const fn saturating_sub(self: i16, rhs: i16) i16
+        ensures |r| self as int - rhs as int < i16::MIN as int ==> r == i16::MIN
+        ensures |r| self as int - rhs as int > i16::MAX as int ==> r == i16::MAX
+        ensures |r| i16::MIN as int <= self as int - rhs as int && self as int - rhs as int <= i16::MAX as int ==> r as int == self as int - rhs as int
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if !o {
             return r;
         }
         if rhs > 0 {
-            return -32768;
+            return i16::MIN;
         }
-        return 32767;
+        return i16::MAX;
     }
     /// `self * rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_mul(self: i16, rhs: i16) i16 {
+    pub const fn saturating_mul(self: i16, rhs: i16) i16
+        ensures |r| self as int * rhs as int < i16::MIN as int ==> r == i16::MIN
+        ensures |r| self as int * rhs as int > i16::MAX as int ==> r == i16::MAX
+        ensures |r| i16::MIN as int <= self as int * rhs as int && self as int * rhs as int <= i16::MAX as int ==> r as int == self as int * rhs as int
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if !o {
             return r;
         }
-        if (self ^ rhs) < 0 {
-            return -32768;
+        if self < 0 != rhs < 0 {
+            return i16::MIN;
         }
-        return 32767;
+        return i16::MAX;
     }
     /// Number of clear bits in the two's complement pattern.
     pub const fn count_zeros(self: i16) usize {
@@ -1912,14 +3034,23 @@ extend i16 {
         return r as i16;
     }
     /// The floor of log2(self). Panics when `self` is not positive.
-    pub const fn ilog2(self: i16) u32 {
+    pub const fn ilog2(self: i16) u32
+        panics if self <= 0
+        ensures |r| r < 16 - 1 && pow_int(2, r as int) <= self as int && self as int < pow_int(2, r as int + 1)
+    {
         if self <= 0 {
             panic("argument of integer logarithm must be positive");
         }
-        return (self as u16).ilog2();
+        let r = (self as u16).ilog2();
+        pow_int_2_widths();
+        pow_int_2_gt(r as int, 16 - 1);
+        return r;
     }
     /// The floor of log10(self). Panics when `self` is not positive.
-    pub const fn ilog10(self: i16) u32 {
+    pub const fn ilog10(self: i16) u32
+        panics if self <= 0
+        ensures |r| pow_int(10, r as int) <= self as int && self as int < pow_int(10, r as int + 1)
+    {
         if self <= 0 {
             panic("argument of integer logarithm must be positive");
         }
@@ -1927,7 +3058,10 @@ extend i16 {
     }
     /// The floor of the logarithm of `self` in `base`. Panics when `base` is below 2 or `self` is not
     /// positive.
-    pub const fn ilog(self: i16, base: i16) u32 {
+    pub const fn ilog(self: i16, base: i16) u32
+        panics if base < 2 || self <= 0
+        ensures |r| pow_int(base as int, r as int) <= self as int && self as int < pow_int(base as int, r as int + 1)
+    {
         if base < 2 {
             panic("base of integer logarithm must be at least 2");
         }
@@ -1957,7 +3091,24 @@ extend i16 {
     }
     /// The Euclidean quotient: the `q` with `self == q * rhs + r` and `0 <= r < |rhs|`. Traps on a zero
     /// divisor and on MIN / -1.
-    pub const fn div_euclid(self: i16, rhs: i16) i16 {
+    pub const fn div_euclid(self: i16, rhs: i16) i16
+        panics if rhs == 0 || self == i16::MIN && rhs == -1
+        ensures |q| q as int == (self / rhs) as int + if self % rhs < 0 {
+            if rhs > 0 {
+                -1
+            } else {
+                1
+            }
+        } else {
+            0
+        }
+        ensures |q| self as int - q as int * rhs as int >= 0
+        ensures |q| self as int - q as int * rhs as int < if rhs > 0 {
+            rhs as int
+        } else {
+            -(rhs as int)
+        }
+    {
         let q = self / rhs;
         if self % rhs < 0 {
             if rhs > 0 {
@@ -1968,7 +3119,23 @@ extend i16 {
         return q;
     }
     /// The Euclidean remainder, in `[0, |rhs|)`. Traps on a zero divisor and on MIN % -1.
-    pub const fn rem_euclid(self: i16, rhs: i16) i16 {
+    pub const fn rem_euclid(self: i16, rhs: i16) i16
+        panics if rhs == 0 || self == i16::MIN && rhs == -1
+        ensures |r| r as int == (self % rhs) as int + if self % rhs < 0 {
+            if rhs > 0 {
+                rhs as int
+            } else {
+                -(rhs as int)
+            }
+        } else {
+            0
+        }
+        ensures |r| r >= 0 && r as int < if rhs > 0 {
+            rhs as int
+        } else {
+            -(rhs as int)
+        }
+    {
         let r = self % rhs;
         if r < 0 {
             return r.wrapping_add(rhs.wrapping_abs());
@@ -2008,7 +3175,14 @@ extend i16 {
         return self.rem_euclid(rhs);
     }
     /// `|self|` modulo 2^N (MIN stays MIN).
-    pub const fn wrapping_abs(self: i16) i16 {
+    pub const fn wrapping_abs(self: i16) i16
+        ensures |r| self == i16::MIN ==> r == i16::MIN
+        ensures |r| self != i16::MIN ==> r >= 0 && r as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
         if self < 0 {
             return self.wrapping_neg();
         }
@@ -2019,59 +3193,109 @@ extend i16 {
         return (self as u16).wrapping_pow(exp) as i16;
     }
     /// `-self` modulo 2^N and whether `self` is MIN.
-    pub const fn overflowing_neg(self: i16) (i16, bool) {
-        return (self.wrapping_neg(), self == -32768);
+    pub const fn overflowing_neg(self: i16) (i16, bool)
+        ensures |r| r.0 == self.wrapping_neg() && r.1 == (self == i16::MIN)
+        ensures |r| !r.1 ==> r.0 as int == -(self as int)
+    {
+        return (self.wrapping_neg(), self == i16::MIN);
     }
     /// `self.wrapping_shl(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shl(self: i16, n: u32) (i16, bool) {
+    pub const fn overflowing_shl(self: i16, n: u32) (i16, bool)
+        ensures |r| r.0 == self.wrapping_shl(n) && r.1 == n >= 16
+    {
         return (self.wrapping_shl(n), n >= 16);
     }
     /// `self.wrapping_shr(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shr(self: i16, n: u32) (i16, bool) {
+    pub const fn overflowing_shr(self: i16, n: u32) (i16, bool)
+        ensures |r| r.0 == self.wrapping_shr(n) && r.1 == n >= 16
+    {
         return (self.wrapping_shr(n), n >= 16);
     }
     /// `self.wrapping_div(rhs)` and whether it is MIN / -1. Traps on a zero divisor.
-    pub const fn overflowing_div(self: i16, rhs: i16) (i16, bool) {
-        if self == -32768 && rhs == -1 {
+    pub const fn overflowing_div(self: i16, rhs: i16) (i16, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i16::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == i16::MIN
+        ensures |r| !r.1 ==> r.0 == self / rhs
+    {
+        if self == i16::MIN && rhs == -1 {
             return (self, true);
         }
         return (self / rhs, false);
     }
     /// `self.wrapping_rem(rhs)` and whether it is MIN % -1. Traps on a zero divisor.
-    pub const fn overflowing_rem(self: i16, rhs: i16) (i16, bool) {
+    pub const fn overflowing_rem(self: i16, rhs: i16) (i16, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i16::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == 0
+        ensures |r| !r.1 ==> r.0 == self % rhs
+    {
         if rhs == -1 {
-            return (0, self == -32768);
+            return (0, self == i16::MIN);
         }
         return (self % rhs, false);
     }
     /// `self.wrapping_div_euclid(rhs)` and whether it is MIN / -1. Traps on a zero divisor.
-    pub const fn overflowing_div_euclid(self: i16, rhs: i16) (i16, bool) {
-        if self == -32768 && rhs == -1 {
+    pub const fn overflowing_div_euclid(self: i16, rhs: i16) (i16, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i16::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == i16::MIN
+        ensures |r| !r.1 ==> self as int - r.0 as int * rhs as int >= 0
+    {
+        if self == i16::MIN && rhs == -1 {
             return (self, true);
         }
         return (self.div_euclid(rhs), false);
     }
     /// `self.wrapping_rem_euclid(rhs)` and whether it is MIN % -1. Traps on a zero divisor.
-    pub const fn overflowing_rem_euclid(self: i16, rhs: i16) (i16, bool) {
+    pub const fn overflowing_rem_euclid(self: i16, rhs: i16) (i16, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i16::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == 0
+        ensures |r| !r.1 ==> r.0 >= 0
+    {
         if rhs == -1 {
-            return (0, self == -32768);
+            return (0, self == i16::MIN);
         }
         return (self.rem_euclid(rhs), false);
     }
     /// `self.wrapping_abs()` and whether `self` is MIN.
-    pub const fn overflowing_abs(self: i16) (i16, bool) {
-        return (self.wrapping_abs(), self == -32768);
+    pub const fn overflowing_abs(self: i16) (i16, bool)
+        ensures |r| r.1 == (self == i16::MIN)
+        ensures |r| r.1 ==> r.0 == i16::MIN
+        ensures |r| !r.1 ==> r.0 >= 0 && r.0 as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
+        return (self.wrapping_abs(), self == i16::MIN);
     }
     /// `self` raised to `exp` modulo 2^N and whether the exact power overflows.
-    pub const fn overflowing_pow(self: i16, exp: u32) (i16, bool) {
+    pub const fn overflowing_pow(self: i16, exp: u32) (i16, bool)
+        ensures |r| r.1 == (pow_int(self as int, exp as int) < i16::MIN as int || pow_int(self as int, exp as int) > i16::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == pow_int(self as int, exp as int)
+    {
         if exp == 0 {
+            assert pow_int(self as int, 0) == 1 by {};
             return (1, false);
         }
         let mut base = self;
         let mut acc: i16 = 1;
         let mut e = exp;
         let mut o = false;
-        while e > 1 {
+        while e > 1
+            invariant e >= 1
+            invariant !o ==> self != 0 ==> acc != 0 && base != 0
+            invariant !o ==> self == 0 ==> base == 0
+            invariant !o ==> acc as int * pow_int(base as int, e as int) == pow_int(self as int, exp as int)
+            invariant o ==> pow_int(self as int, exp as int) < i16::MIN as int || pow_int(self as int, exp as int) > i16::MAX as int
+            decreases e
+        {
+            let was_o = o;
+            let old_acc = acc;
+            let old_base = base;
+            let old_e = e;
             if (e & 1) == 1 {
                 let (r, ro) = acc.overflowing_mul(base);
                 acc = r;
@@ -2081,19 +3305,49 @@ extend i16 {
             let (sq, so) = base.overflowing_mul(base);
             base = sq;
             o = o || so;
+            if !was_o {
+                assert (old_e & 1) as int == old_e as int % 2 && e as int == old_e as int / 2 by {};
+                if o {
+                    not_square_min(old_base as int, 181, i16::MAX as int + 1);
+                    pow_int_spow_ovf(old_acc as int, old_base as int, old_e as int, i16::MIN as int, i16::MAX as int);
+                } else {
+                    pow_int_sq_step(old_acc as int, old_base as int, old_e as int);
+                    if self != 0 {
+                        assert old_acc != 0 && old_base != 0 by {};
+                        mul_nz(old_base as int, old_base as int);
+                        mul_nz(old_acc as int, old_base as int);
+                    }
+                }
+            }
         }
         let (r, ro) = acc.overflowing_mul(base);
+        assert pow_int(base as int, 0) == 1 && pow_int(base as int, 1) == base as int by {};
+        assert acc as int * pow_int(base as int, 1) == acc as int * base as int by {};
         return (r, o || ro);
     }
     /// `|self|`, or None for MIN.
-    pub const fn checked_abs(self: i16) Option<i16> {
-        if self == -32768 {
+    pub const fn checked_abs(self: i16) Option<i16>
+        ensures |r| switch r {
+            None => self == i16::MIN,
+            Some(v) => self != i16::MIN && v >= 0 && v as int == if self < 0 {
+                -(self as int)
+            } else {
+                self as int
+            },
+        }
+    {
+        if self == i16::MIN {
             return None;
         }
         return Some(self.wrapping_abs());
     }
     /// `self` raised to `exp`, or None when it overflows.
-    pub const fn checked_pow(self: i16, exp: u32) Option<i16> {
+    pub const fn checked_pow(self: i16, exp: u32) Option<i16>
+        ensures |r| switch r {
+            None => pow_int(self as int, exp as int) < i16::MIN as int || pow_int(self as int, exp as int) > i16::MAX as int,
+            Some(v) => v as int == pow_int(self as int, exp as int),
+        }
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
             return None;
@@ -2116,14 +3370,29 @@ extend i16 {
         return Some(r as i16);
     }
     /// The floor of log2(self), or None when `self` is not positive.
-    pub const fn checked_ilog2(self: i16) Option<u32> {
+    pub const fn checked_ilog2(self: i16) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self <= 0,
+            Some(v) => self > 0 && v < 16 - 1 && pow_int(2, v as int) <= self as int && self as int < pow_int(
+                2,
+                v as int + 1,
+            ),
+        }
+    {
         if self <= 0 {
             return None;
         }
-        return Some((self as u16).ilog2());
+        return Some(self.ilog2());
     }
     /// The floor of log10(self), or None when `self` is not positive.
-    pub const fn checked_ilog10(self: i16) Option<u32> {
+    pub const fn checked_ilog10(self: i16) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self <= 0,
+            Some(v) => self > 0 && pow_int(10, v as int) <= self as int && self as int < pow_int(10, v as int + 1),
+        }
+    {
         if self <= 0 {
             return None;
         }
@@ -2131,57 +3400,105 @@ extend i16 {
     }
     /// The floor of the logarithm of `self` in `base`, or None when `base` is below 2 or `self` is not
     /// positive.
-    pub const fn checked_ilog(self: i16, base: i16) Option<u32> {
+    pub const fn checked_ilog(self: i16, base: i16) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => base < 2 || self <= 0,
+            Some(v) => base >= 2 && self > 0 && pow_int(base as int, v as int) <= self as int && self as int < pow_int(
+                base as int,
+                v as int + 1,
+            ),
+        }
+    {
         if base < 2 || self <= 0 {
             return None;
         }
         return Some(ilog_u64(self as u64, base as u64));
     }
     /// `self.div_euclid(rhs)`, or None for a zero divisor or MIN / -1.
-    pub const fn checked_div_euclid(self: i16, rhs: i16) Option<i16> {
-        if rhs == 0 || self == -32768 && rhs == -1 {
+    pub const fn checked_div_euclid(self: i16, rhs: i16) Option<i16>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self == i16::MIN && rhs == -1,
+            Some(q) => rhs != 0 && !(self == i16::MIN && rhs == -1) && self as int - q as int * rhs as int >= 0,
+        }
+    {
+        if rhs == 0 || self == i16::MIN && rhs == -1 {
             return None;
         }
         return Some(self.div_euclid(rhs));
     }
     /// `self.rem_euclid(rhs)`, or None for a zero divisor or MIN % -1.
-    pub const fn checked_rem_euclid(self: i16, rhs: i16) Option<i16> {
-        if rhs == 0 || self == -32768 && rhs == -1 {
+    pub const fn checked_rem_euclid(self: i16, rhs: i16) Option<i16>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self == i16::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == i16::MIN && rhs == -1) && v >= 0 && v as int < if rhs > 0 {
+                rhs as int
+            } else {
+                -(rhs as int)
+            },
+        }
+    {
+        if rhs == 0 || self == i16::MIN && rhs == -1 {
             return None;
         }
         return Some(self.rem_euclid(rhs));
     }
     /// `-self`, with MIN giving MAX.
-    pub const fn saturating_neg(self: i16) i16 {
-        if self == -32768 {
-            return 32767;
+    pub const fn saturating_neg(self: i16) i16
+        ensures |r| self == i16::MIN ==> r == i16::MAX
+        ensures |r| self != i16::MIN ==> r as int == -(self as int)
+    {
+        if self == i16::MIN {
+            return i16::MAX;
         }
         return -self;
     }
     /// `|self|`, with MIN giving MAX.
-    pub const fn saturating_abs(self: i16) i16 {
-        if self == -32768 {
-            return 32767;
+    pub const fn saturating_abs(self: i16) i16
+        ensures |r| self == i16::MIN ==> r == i16::MAX
+        ensures |r| self != i16::MIN ==> r >= 0 && r as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
+        if self == i16::MIN {
+            return i16::MAX;
         }
         return self.wrapping_abs();
     }
     /// `self / rhs`, with MIN / -1 giving MAX. Traps on a zero divisor.
-    pub const fn saturating_div(self: i16, rhs: i16) i16 {
-        if self == -32768 && rhs == -1 {
-            return 32767;
+    pub const fn saturating_div(self: i16, rhs: i16) i16
+        panics if rhs == 0
+        ensures |r| self == i16::MIN && rhs == -1 ==> r == i16::MAX
+        ensures |r| !(self == i16::MIN && rhs == -1) ==> r == self / rhs
+    {
+        if self == i16::MIN && rhs == -1 {
+            return i16::MAX;
         }
         return self / rhs;
     }
     /// `self` raised to `exp`, clamped to [MIN, MAX].
-    pub const fn saturating_pow(self: i16, exp: u32) i16 {
+    pub const fn saturating_pow(self: i16, exp: u32) i16
+        ensures |r| pow_int(self as int, exp as int) < i16::MIN as int ==> r == i16::MIN
+        ensures |r| pow_int(self as int, exp as int) > i16::MAX as int ==> r == i16::MAX
+        ensures |r| i16::MIN as int <= pow_int(self as int, exp as int) && pow_int(self as int, exp as int) <= i16::MAX as int ==> r as int == pow_int(
+            self as int,
+            exp as int,
+        )
+    {
         let (r, o) = self.overflowing_pow(exp);
         if !o {
             return r;
         }
+        pow_int_sign(self as int, exp as int);
+        assert (exp & 1) as int == exp as int % 2 by {};
         if self < 0 && (exp & 1) == 1 {
-            return -32768;
+            return i16::MIN;
         }
-        return 32767;
+        return i16::MAX;
     }
 }
 
@@ -2278,23 +3595,40 @@ extend i32 {
         return (unsafe sc_wsar64(self, n & 31)) as i32;
     }
     /// The wrapped sum and whether `self + rhs` overflows.
-    pub const fn overflowing_add(self: i32, rhs: i32) (i32, bool) {
+    pub const fn overflowing_add(self: i32, rhs: i32) (i32, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs)
+        ensures |r| r.1 == (self as int + rhs as int < i32::MIN as int || self as int + rhs as int > i32::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let r = self.wrapping_add(rhs);
         return (r, ((self ^ r) & (rhs ^ r)) < 0);
     }
     /// The wrapped difference and whether `self - rhs` overflows.
-    pub const fn overflowing_sub(self: i32, rhs: i32) (i32, bool) {
+    pub const fn overflowing_sub(self: i32, rhs: i32) (i32, bool)
+        ensures |r| r.0 == self.wrapping_sub(rhs)
+        ensures |r| r.1 == (self as int - rhs as int < i32::MIN as int || self as int - rhs as int > i32::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int - rhs as int
+    {
         let r = self.wrapping_sub(rhs);
         return (r, ((self ^ rhs) & (self ^ r)) < 0);
     }
     /// The wrapped product and whether `self * rhs` overflows.
-    pub const fn overflowing_mul(self: i32, rhs: i32) (i32, bool) {
-        let p = (unsafe sc_wmul64(self as u64, rhs as u64)) as i64; // exact: the operands are narrow
+    pub const fn overflowing_mul(self: i32, rhs: i32) (i32, bool)
+        ensures |r| r.0 == self.wrapping_mul(rhs)
+        ensures |r| r.1 == (self as int * rhs as int < i32::MIN as int || self as int * rhs as int > i32::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int * rhs as int
+    {
+        let p = self as i64 * rhs as i64; // exact: the operands are narrow
         let r = p as i32;
         return (r, r as i64 != p);
     }
     /// `self + rhs`, or None when it overflows.
-    pub const fn checked_add(self: i32, rhs: i32) Option<i32> {
+    pub const fn checked_add(self: i32, rhs: i32) Option<i32>
+        ensures |r| switch r {
+            None => self as int + rhs as int < i32::MIN as int || self as int + rhs as int > i32::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
             return None;
@@ -2302,7 +3636,12 @@ extend i32 {
         return Some(r);
     }
     /// `self - rhs`, or None when it overflows.
-    pub const fn checked_sub(self: i32, rhs: i32) Option<i32> {
+    pub const fn checked_sub(self: i32, rhs: i32) Option<i32>
+        ensures |r| switch r {
+            None => self as int - rhs as int < i32::MIN as int || self as int - rhs as int > i32::MAX as int,
+            Some(v) => v as int == self as int - rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if o {
             return None;
@@ -2310,7 +3649,12 @@ extend i32 {
         return Some(r);
     }
     /// `self * rhs`, or None when it overflows.
-    pub const fn checked_mul(self: i32, rhs: i32) Option<i32> {
+    pub const fn checked_mul(self: i32, rhs: i32) Option<i32>
+        ensures |r| switch r {
+            None => self as int * rhs as int < i32::MIN as int || self as int * rhs as int > i32::MAX as int,
+            Some(v) => v as int == self as int * rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
             return None;
@@ -2318,72 +3662,109 @@ extend i32 {
         return Some(r);
     }
     /// `self / rhs`, or None for a zero divisor or MIN / -1.
-    pub const fn checked_div(self: i32, rhs: i32) Option<i32> {
-        if rhs == 0 || self == -2147483648 && rhs == -1 {
+    pub const fn checked_div(self: i32, rhs: i32) Option<i32>
+        ensures |r| switch r {
+            None => rhs == 0 || self == i32::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == i32::MIN && rhs == -1) && v == self / rhs,
+        }
+    {
+        if rhs == 0 || self == i32::MIN && rhs == -1 {
             return None;
         }
         return Some(self / rhs);
     }
     /// `self % rhs`, or None for a zero divisor or MIN % -1.
-    pub const fn checked_rem(self: i32, rhs: i32) Option<i32> {
-        if rhs == 0 || self == -2147483648 && rhs == -1 {
+    pub const fn checked_rem(self: i32, rhs: i32) Option<i32>
+        ensures |r| switch r {
+            None => rhs == 0 || self == i32::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == i32::MIN && rhs == -1) && v == self % rhs,
+        }
+    {
+        if rhs == 0 || self == i32::MIN && rhs == -1 {
             return None;
         }
         return Some(self % rhs);
     }
     /// `-self`, or None for MIN.
-    pub const fn checked_neg(self: i32) Option<i32> {
-        if self == -2147483648 {
+    pub const fn checked_neg(self: i32) Option<i32>
+        ensures |r| switch r {
+            None => self == i32::MIN,
+            Some(v) => self != i32::MIN && v as int == -(self as int),
+        }
+    {
+        if self == i32::MIN {
             return None;
         }
         return Some(self.wrapping_neg());
     }
     /// `self << n`, or None when `n` is at least the width.
-    pub const fn checked_shl(self: i32, n: u32) Option<i32> {
+    pub const fn checked_shl(self: i32, n: u32) Option<i32>
+        ensures |r| switch r {
+            None => n >= 32,
+            Some(v) => n < 32 && v == self.wrapping_shl(n),
+        }
+    {
         if n >= 32 {
             return None;
         }
         return Some(self.wrapping_shl(n));
     }
     /// `self >> n`, or None when `n` is at least the width.
-    pub const fn checked_shr(self: i32, n: u32) Option<i32> {
+    pub const fn checked_shr(self: i32, n: u32) Option<i32>
+        ensures |r| switch r {
+            None => n >= 32,
+            Some(v) => n < 32 && v == self.wrapping_shr(n),
+        }
+    {
         if n >= 32 {
             return None;
         }
         return Some(self.wrapping_shr(n));
     }
     /// `self + rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_add(self: i32, rhs: i32) i32 {
+    pub const fn saturating_add(self: i32, rhs: i32) i32
+        ensures |r| self as int + rhs as int < i32::MIN as int ==> r == i32::MIN
+        ensures |r| self as int + rhs as int > i32::MAX as int ==> r == i32::MAX
+        ensures |r| i32::MIN as int <= self as int + rhs as int && self as int + rhs as int <= i32::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs);
         if !o {
             return r;
         }
         if rhs < 0 {
-            return -2147483648;
+            return i32::MIN;
         }
-        return 2147483647;
+        return i32::MAX;
     }
     /// `self - rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_sub(self: i32, rhs: i32) i32 {
+    pub const fn saturating_sub(self: i32, rhs: i32) i32
+        ensures |r| self as int - rhs as int < i32::MIN as int ==> r == i32::MIN
+        ensures |r| self as int - rhs as int > i32::MAX as int ==> r == i32::MAX
+        ensures |r| i32::MIN as int <= self as int - rhs as int && self as int - rhs as int <= i32::MAX as int ==> r as int == self as int - rhs as int
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if !o {
             return r;
         }
         if rhs > 0 {
-            return -2147483648;
+            return i32::MIN;
         }
-        return 2147483647;
+        return i32::MAX;
     }
     /// `self * rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_mul(self: i32, rhs: i32) i32 {
+    pub const fn saturating_mul(self: i32, rhs: i32) i32
+        ensures |r| self as int * rhs as int < i32::MIN as int ==> r == i32::MIN
+        ensures |r| self as int * rhs as int > i32::MAX as int ==> r == i32::MAX
+        ensures |r| i32::MIN as int <= self as int * rhs as int && self as int * rhs as int <= i32::MAX as int ==> r as int == self as int * rhs as int
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if !o {
             return r;
         }
-        if (self ^ rhs) < 0 {
-            return -2147483648;
+        if self < 0 != rhs < 0 {
+            return i32::MIN;
         }
-        return 2147483647;
+        return i32::MAX;
     }
     /// Number of clear bits in the two's complement pattern.
     pub const fn count_zeros(self: i32) usize {
@@ -2483,14 +3864,23 @@ extend i32 {
         return r as i32;
     }
     /// The floor of log2(self). Panics when `self` is not positive.
-    pub const fn ilog2(self: i32) u32 {
+    pub const fn ilog2(self: i32) u32
+        panics if self <= 0
+        ensures |r| r < 32 - 1 && pow_int(2, r as int) <= self as int && self as int < pow_int(2, r as int + 1)
+    {
         if self <= 0 {
             panic("argument of integer logarithm must be positive");
         }
-        return (self as u32).ilog2();
+        let r = (self as u32).ilog2();
+        pow_int_2_widths();
+        pow_int_2_gt(r as int, 32 - 1);
+        return r;
     }
     /// The floor of log10(self). Panics when `self` is not positive.
-    pub const fn ilog10(self: i32) u32 {
+    pub const fn ilog10(self: i32) u32
+        panics if self <= 0
+        ensures |r| pow_int(10, r as int) <= self as int && self as int < pow_int(10, r as int + 1)
+    {
         if self <= 0 {
             panic("argument of integer logarithm must be positive");
         }
@@ -2498,7 +3888,10 @@ extend i32 {
     }
     /// The floor of the logarithm of `self` in `base`. Panics when `base` is below 2 or `self` is not
     /// positive.
-    pub const fn ilog(self: i32, base: i32) u32 {
+    pub const fn ilog(self: i32, base: i32) u32
+        panics if base < 2 || self <= 0
+        ensures |r| pow_int(base as int, r as int) <= self as int && self as int < pow_int(base as int, r as int + 1)
+    {
         if base < 2 {
             panic("base of integer logarithm must be at least 2");
         }
@@ -2528,7 +3921,24 @@ extend i32 {
     }
     /// The Euclidean quotient: the `q` with `self == q * rhs + r` and `0 <= r < |rhs|`. Traps on a zero
     /// divisor and on MIN / -1.
-    pub const fn div_euclid(self: i32, rhs: i32) i32 {
+    pub const fn div_euclid(self: i32, rhs: i32) i32
+        panics if rhs == 0 || self == i32::MIN && rhs == -1
+        ensures |q| q as int == (self / rhs) as int + if self % rhs < 0 {
+            if rhs > 0 {
+                -1
+            } else {
+                1
+            }
+        } else {
+            0
+        }
+        ensures |q| self as int - q as int * rhs as int >= 0
+        ensures |q| self as int - q as int * rhs as int < if rhs > 0 {
+            rhs as int
+        } else {
+            -(rhs as int)
+        }
+    {
         let q = self / rhs;
         if self % rhs < 0 {
             if rhs > 0 {
@@ -2539,7 +3949,23 @@ extend i32 {
         return q;
     }
     /// The Euclidean remainder, in `[0, |rhs|)`. Traps on a zero divisor and on MIN % -1.
-    pub const fn rem_euclid(self: i32, rhs: i32) i32 {
+    pub const fn rem_euclid(self: i32, rhs: i32) i32
+        panics if rhs == 0 || self == i32::MIN && rhs == -1
+        ensures |r| r as int == (self % rhs) as int + if self % rhs < 0 {
+            if rhs > 0 {
+                rhs as int
+            } else {
+                -(rhs as int)
+            }
+        } else {
+            0
+        }
+        ensures |r| r >= 0 && r as int < if rhs > 0 {
+            rhs as int
+        } else {
+            -(rhs as int)
+        }
+    {
         let r = self % rhs;
         if r < 0 {
             return r.wrapping_add(rhs.wrapping_abs());
@@ -2579,7 +4005,14 @@ extend i32 {
         return self.rem_euclid(rhs);
     }
     /// `|self|` modulo 2^N (MIN stays MIN).
-    pub const fn wrapping_abs(self: i32) i32 {
+    pub const fn wrapping_abs(self: i32) i32
+        ensures |r| self == i32::MIN ==> r == i32::MIN
+        ensures |r| self != i32::MIN ==> r >= 0 && r as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
         if self < 0 {
             return self.wrapping_neg();
         }
@@ -2590,59 +4023,109 @@ extend i32 {
         return (self as u32).wrapping_pow(exp) as i32;
     }
     /// `-self` modulo 2^N and whether `self` is MIN.
-    pub const fn overflowing_neg(self: i32) (i32, bool) {
-        return (self.wrapping_neg(), self == -2147483648);
+    pub const fn overflowing_neg(self: i32) (i32, bool)
+        ensures |r| r.0 == self.wrapping_neg() && r.1 == (self == i32::MIN)
+        ensures |r| !r.1 ==> r.0 as int == -(self as int)
+    {
+        return (self.wrapping_neg(), self == i32::MIN);
     }
     /// `self.wrapping_shl(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shl(self: i32, n: u32) (i32, bool) {
+    pub const fn overflowing_shl(self: i32, n: u32) (i32, bool)
+        ensures |r| r.0 == self.wrapping_shl(n) && r.1 == n >= 32
+    {
         return (self.wrapping_shl(n), n >= 32);
     }
     /// `self.wrapping_shr(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shr(self: i32, n: u32) (i32, bool) {
+    pub const fn overflowing_shr(self: i32, n: u32) (i32, bool)
+        ensures |r| r.0 == self.wrapping_shr(n) && r.1 == n >= 32
+    {
         return (self.wrapping_shr(n), n >= 32);
     }
     /// `self.wrapping_div(rhs)` and whether it is MIN / -1. Traps on a zero divisor.
-    pub const fn overflowing_div(self: i32, rhs: i32) (i32, bool) {
-        if self == -2147483648 && rhs == -1 {
+    pub const fn overflowing_div(self: i32, rhs: i32) (i32, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i32::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == i32::MIN
+        ensures |r| !r.1 ==> r.0 == self / rhs
+    {
+        if self == i32::MIN && rhs == -1 {
             return (self, true);
         }
         return (self / rhs, false);
     }
     /// `self.wrapping_rem(rhs)` and whether it is MIN % -1. Traps on a zero divisor.
-    pub const fn overflowing_rem(self: i32, rhs: i32) (i32, bool) {
+    pub const fn overflowing_rem(self: i32, rhs: i32) (i32, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i32::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == 0
+        ensures |r| !r.1 ==> r.0 == self % rhs
+    {
         if rhs == -1 {
-            return (0, self == -2147483648);
+            return (0, self == i32::MIN);
         }
         return (self % rhs, false);
     }
     /// `self.wrapping_div_euclid(rhs)` and whether it is MIN / -1. Traps on a zero divisor.
-    pub const fn overflowing_div_euclid(self: i32, rhs: i32) (i32, bool) {
-        if self == -2147483648 && rhs == -1 {
+    pub const fn overflowing_div_euclid(self: i32, rhs: i32) (i32, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i32::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == i32::MIN
+        ensures |r| !r.1 ==> self as int - r.0 as int * rhs as int >= 0
+    {
+        if self == i32::MIN && rhs == -1 {
             return (self, true);
         }
         return (self.div_euclid(rhs), false);
     }
     /// `self.wrapping_rem_euclid(rhs)` and whether it is MIN % -1. Traps on a zero divisor.
-    pub const fn overflowing_rem_euclid(self: i32, rhs: i32) (i32, bool) {
+    pub const fn overflowing_rem_euclid(self: i32, rhs: i32) (i32, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i32::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == 0
+        ensures |r| !r.1 ==> r.0 >= 0
+    {
         if rhs == -1 {
-            return (0, self == -2147483648);
+            return (0, self == i32::MIN);
         }
         return (self.rem_euclid(rhs), false);
     }
     /// `self.wrapping_abs()` and whether `self` is MIN.
-    pub const fn overflowing_abs(self: i32) (i32, bool) {
-        return (self.wrapping_abs(), self == -2147483648);
+    pub const fn overflowing_abs(self: i32) (i32, bool)
+        ensures |r| r.1 == (self == i32::MIN)
+        ensures |r| r.1 ==> r.0 == i32::MIN
+        ensures |r| !r.1 ==> r.0 >= 0 && r.0 as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
+        return (self.wrapping_abs(), self == i32::MIN);
     }
     /// `self` raised to `exp` modulo 2^N and whether the exact power overflows.
-    pub const fn overflowing_pow(self: i32, exp: u32) (i32, bool) {
+    pub const fn overflowing_pow(self: i32, exp: u32) (i32, bool)
+        ensures |r| r.1 == (pow_int(self as int, exp as int) < i32::MIN as int || pow_int(self as int, exp as int) > i32::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == pow_int(self as int, exp as int)
+    {
         if exp == 0 {
+            assert pow_int(self as int, 0) == 1 by {};
             return (1, false);
         }
         let mut base = self;
         let mut acc: i32 = 1;
         let mut e = exp;
         let mut o = false;
-        while e > 1 {
+        while e > 1
+            invariant e >= 1
+            invariant !o ==> self != 0 ==> acc != 0 && base != 0
+            invariant !o ==> self == 0 ==> base == 0
+            invariant !o ==> acc as int * pow_int(base as int, e as int) == pow_int(self as int, exp as int)
+            invariant o ==> pow_int(self as int, exp as int) < i32::MIN as int || pow_int(self as int, exp as int) > i32::MAX as int
+            decreases e
+        {
+            let was_o = o;
+            let old_acc = acc;
+            let old_base = base;
+            let old_e = e;
             if (e & 1) == 1 {
                 let (r, ro) = acc.overflowing_mul(base);
                 acc = r;
@@ -2652,19 +4135,49 @@ extend i32 {
             let (sq, so) = base.overflowing_mul(base);
             base = sq;
             o = o || so;
+            if !was_o {
+                assert (old_e & 1) as int == old_e as int % 2 && e as int == old_e as int / 2 by {};
+                if o {
+                    not_square_min(old_base as int, 46340, i32::MAX as int + 1);
+                    pow_int_spow_ovf(old_acc as int, old_base as int, old_e as int, i32::MIN as int, i32::MAX as int);
+                } else {
+                    pow_int_sq_step(old_acc as int, old_base as int, old_e as int);
+                    if self != 0 {
+                        assert old_acc != 0 && old_base != 0 by {};
+                        mul_nz(old_base as int, old_base as int);
+                        mul_nz(old_acc as int, old_base as int);
+                    }
+                }
+            }
         }
         let (r, ro) = acc.overflowing_mul(base);
+        assert pow_int(base as int, 0) == 1 && pow_int(base as int, 1) == base as int by {};
+        assert acc as int * pow_int(base as int, 1) == acc as int * base as int by {};
         return (r, o || ro);
     }
     /// `|self|`, or None for MIN.
-    pub const fn checked_abs(self: i32) Option<i32> {
-        if self == -2147483648 {
+    pub const fn checked_abs(self: i32) Option<i32>
+        ensures |r| switch r {
+            None => self == i32::MIN,
+            Some(v) => self != i32::MIN && v >= 0 && v as int == if self < 0 {
+                -(self as int)
+            } else {
+                self as int
+            },
+        }
+    {
+        if self == i32::MIN {
             return None;
         }
         return Some(self.wrapping_abs());
     }
     /// `self` raised to `exp`, or None when it overflows.
-    pub const fn checked_pow(self: i32, exp: u32) Option<i32> {
+    pub const fn checked_pow(self: i32, exp: u32) Option<i32>
+        ensures |r| switch r {
+            None => pow_int(self as int, exp as int) < i32::MIN as int || pow_int(self as int, exp as int) > i32::MAX as int,
+            Some(v) => v as int == pow_int(self as int, exp as int),
+        }
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
             return None;
@@ -2687,14 +4200,29 @@ extend i32 {
         return Some(r as i32);
     }
     /// The floor of log2(self), or None when `self` is not positive.
-    pub const fn checked_ilog2(self: i32) Option<u32> {
+    pub const fn checked_ilog2(self: i32) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self <= 0,
+            Some(v) => self > 0 && v < 32 - 1 && pow_int(2, v as int) <= self as int && self as int < pow_int(
+                2,
+                v as int + 1,
+            ),
+        }
+    {
         if self <= 0 {
             return None;
         }
-        return Some((self as u32).ilog2());
+        return Some(self.ilog2());
     }
     /// The floor of log10(self), or None when `self` is not positive.
-    pub const fn checked_ilog10(self: i32) Option<u32> {
+    pub const fn checked_ilog10(self: i32) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self <= 0,
+            Some(v) => self > 0 && pow_int(10, v as int) <= self as int && self as int < pow_int(10, v as int + 1),
+        }
+    {
         if self <= 0 {
             return None;
         }
@@ -2702,57 +4230,105 @@ extend i32 {
     }
     /// The floor of the logarithm of `self` in `base`, or None when `base` is below 2 or `self` is not
     /// positive.
-    pub const fn checked_ilog(self: i32, base: i32) Option<u32> {
+    pub const fn checked_ilog(self: i32, base: i32) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => base < 2 || self <= 0,
+            Some(v) => base >= 2 && self > 0 && pow_int(base as int, v as int) <= self as int && self as int < pow_int(
+                base as int,
+                v as int + 1,
+            ),
+        }
+    {
         if base < 2 || self <= 0 {
             return None;
         }
         return Some(ilog_u64(self as u64, base as u64));
     }
     /// `self.div_euclid(rhs)`, or None for a zero divisor or MIN / -1.
-    pub const fn checked_div_euclid(self: i32, rhs: i32) Option<i32> {
-        if rhs == 0 || self == -2147483648 && rhs == -1 {
+    pub const fn checked_div_euclid(self: i32, rhs: i32) Option<i32>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self == i32::MIN && rhs == -1,
+            Some(q) => rhs != 0 && !(self == i32::MIN && rhs == -1) && self as int - q as int * rhs as int >= 0,
+        }
+    {
+        if rhs == 0 || self == i32::MIN && rhs == -1 {
             return None;
         }
         return Some(self.div_euclid(rhs));
     }
     /// `self.rem_euclid(rhs)`, or None for a zero divisor or MIN % -1.
-    pub const fn checked_rem_euclid(self: i32, rhs: i32) Option<i32> {
-        if rhs == 0 || self == -2147483648 && rhs == -1 {
+    pub const fn checked_rem_euclid(self: i32, rhs: i32) Option<i32>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self == i32::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == i32::MIN && rhs == -1) && v >= 0 && v as int < if rhs > 0 {
+                rhs as int
+            } else {
+                -(rhs as int)
+            },
+        }
+    {
+        if rhs == 0 || self == i32::MIN && rhs == -1 {
             return None;
         }
         return Some(self.rem_euclid(rhs));
     }
     /// `-self`, with MIN giving MAX.
-    pub const fn saturating_neg(self: i32) i32 {
-        if self == -2147483648 {
-            return 2147483647;
+    pub const fn saturating_neg(self: i32) i32
+        ensures |r| self == i32::MIN ==> r == i32::MAX
+        ensures |r| self != i32::MIN ==> r as int == -(self as int)
+    {
+        if self == i32::MIN {
+            return i32::MAX;
         }
         return -self;
     }
     /// `|self|`, with MIN giving MAX.
-    pub const fn saturating_abs(self: i32) i32 {
-        if self == -2147483648 {
-            return 2147483647;
+    pub const fn saturating_abs(self: i32) i32
+        ensures |r| self == i32::MIN ==> r == i32::MAX
+        ensures |r| self != i32::MIN ==> r >= 0 && r as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
+        if self == i32::MIN {
+            return i32::MAX;
         }
         return self.wrapping_abs();
     }
     /// `self / rhs`, with MIN / -1 giving MAX. Traps on a zero divisor.
-    pub const fn saturating_div(self: i32, rhs: i32) i32 {
-        if self == -2147483648 && rhs == -1 {
-            return 2147483647;
+    pub const fn saturating_div(self: i32, rhs: i32) i32
+        panics if rhs == 0
+        ensures |r| self == i32::MIN && rhs == -1 ==> r == i32::MAX
+        ensures |r| !(self == i32::MIN && rhs == -1) ==> r == self / rhs
+    {
+        if self == i32::MIN && rhs == -1 {
+            return i32::MAX;
         }
         return self / rhs;
     }
     /// `self` raised to `exp`, clamped to [MIN, MAX].
-    pub const fn saturating_pow(self: i32, exp: u32) i32 {
+    pub const fn saturating_pow(self: i32, exp: u32) i32
+        ensures |r| pow_int(self as int, exp as int) < i32::MIN as int ==> r == i32::MIN
+        ensures |r| pow_int(self as int, exp as int) > i32::MAX as int ==> r == i32::MAX
+        ensures |r| i32::MIN as int <= pow_int(self as int, exp as int) && pow_int(self as int, exp as int) <= i32::MAX as int ==> r as int == pow_int(
+            self as int,
+            exp as int,
+        )
+    {
         let (r, o) = self.overflowing_pow(exp);
         if !o {
             return r;
         }
+        pow_int_sign(self as int, exp as int);
+        assert (exp & 1) as int == exp as int % 2 by {};
         if self < 0 && (exp & 1) == 1 {
-            return -2147483648;
+            return i32::MIN;
         }
-        return 2147483647;
+        return i32::MAX;
     }
 }
 
@@ -2849,21 +4425,38 @@ extend i64 {
         return unsafe sc_wsar64(self, n & 63);
     }
     /// The wrapped sum and whether `self + rhs` overflows.
-    pub const fn overflowing_add(self: i64, rhs: i64) (i64, bool) {
+    pub const fn overflowing_add(self: i64, rhs: i64) (i64, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs)
+        ensures |r| r.1 == (self as int + rhs as int < i64::MIN as int || self as int + rhs as int > i64::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let r = self.wrapping_add(rhs);
         return (r, ((self ^ r) & (rhs ^ r)) < 0);
     }
     /// The wrapped difference and whether `self - rhs` overflows.
-    pub const fn overflowing_sub(self: i64, rhs: i64) (i64, bool) {
+    pub const fn overflowing_sub(self: i64, rhs: i64) (i64, bool)
+        ensures |r| r.0 == self.wrapping_sub(rhs)
+        ensures |r| r.1 == (self as int - rhs as int < i64::MIN as int || self as int - rhs as int > i64::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int - rhs as int
+    {
         let r = self.wrapping_sub(rhs);
         return (r, ((self ^ rhs) & (self ^ r)) < 0);
     }
     /// The wrapped product and whether `self * rhs` overflows.
-    pub const fn overflowing_mul(self: i64, rhs: i64) (i64, bool) {
+    pub const fn overflowing_mul(self: i64, rhs: i64) (i64, bool)
+        ensures |r| r.0 == self.wrapping_mul(rhs)
+        ensures |r| r.1 == (self as int * rhs as int < i64::MIN as int || self as int * rhs as int > i64::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int * rhs as int
+    {
         return (self.wrapping_mul(rhs), unsafe sc_mulo_i64(self, rhs));
     }
     /// `self + rhs`, or None when it overflows.
-    pub const fn checked_add(self: i64, rhs: i64) Option<i64> {
+    pub const fn checked_add(self: i64, rhs: i64) Option<i64>
+        ensures |r| switch r {
+            None => self as int + rhs as int < i64::MIN as int || self as int + rhs as int > i64::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
             return None;
@@ -2871,7 +4464,12 @@ extend i64 {
         return Some(r);
     }
     /// `self - rhs`, or None when it overflows.
-    pub const fn checked_sub(self: i64, rhs: i64) Option<i64> {
+    pub const fn checked_sub(self: i64, rhs: i64) Option<i64>
+        ensures |r| switch r {
+            None => self as int - rhs as int < i64::MIN as int || self as int - rhs as int > i64::MAX as int,
+            Some(v) => v as int == self as int - rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if o {
             return None;
@@ -2879,7 +4477,12 @@ extend i64 {
         return Some(r);
     }
     /// `self * rhs`, or None when it overflows.
-    pub const fn checked_mul(self: i64, rhs: i64) Option<i64> {
+    pub const fn checked_mul(self: i64, rhs: i64) Option<i64>
+        ensures |r| switch r {
+            None => self as int * rhs as int < i64::MIN as int || self as int * rhs as int > i64::MAX as int,
+            Some(v) => v as int == self as int * rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
             return None;
@@ -2887,72 +4490,109 @@ extend i64 {
         return Some(r);
     }
     /// `self / rhs`, or None for a zero divisor or MIN / -1.
-    pub const fn checked_div(self: i64, rhs: i64) Option<i64> {
-        if rhs == 0 || self == -9223372036854775807 - 1 && rhs == -1 {
+    pub const fn checked_div(self: i64, rhs: i64) Option<i64>
+        ensures |r| switch r {
+            None => rhs == 0 || self == i64::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == i64::MIN && rhs == -1) && v == self / rhs,
+        }
+    {
+        if rhs == 0 || self == i64::MIN && rhs == -1 {
             return None;
         }
         return Some(self / rhs);
     }
     /// `self % rhs`, or None for a zero divisor or MIN % -1.
-    pub const fn checked_rem(self: i64, rhs: i64) Option<i64> {
-        if rhs == 0 || self == -9223372036854775807 - 1 && rhs == -1 {
+    pub const fn checked_rem(self: i64, rhs: i64) Option<i64>
+        ensures |r| switch r {
+            None => rhs == 0 || self == i64::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == i64::MIN && rhs == -1) && v == self % rhs,
+        }
+    {
+        if rhs == 0 || self == i64::MIN && rhs == -1 {
             return None;
         }
         return Some(self % rhs);
     }
     /// `-self`, or None for MIN.
-    pub const fn checked_neg(self: i64) Option<i64> {
-        if self == -9223372036854775807 - 1 {
+    pub const fn checked_neg(self: i64) Option<i64>
+        ensures |r| switch r {
+            None => self == i64::MIN,
+            Some(v) => self != i64::MIN && v as int == -(self as int),
+        }
+    {
+        if self == i64::MIN {
             return None;
         }
         return Some(self.wrapping_neg());
     }
     /// `self << n`, or None when `n` is at least the width.
-    pub const fn checked_shl(self: i64, n: u32) Option<i64> {
+    pub const fn checked_shl(self: i64, n: u32) Option<i64>
+        ensures |r| switch r {
+            None => n >= 64,
+            Some(v) => n < 64 && v == self.wrapping_shl(n),
+        }
+    {
         if n >= 64 {
             return None;
         }
         return Some(self.wrapping_shl(n));
     }
     /// `self >> n`, or None when `n` is at least the width.
-    pub const fn checked_shr(self: i64, n: u32) Option<i64> {
+    pub const fn checked_shr(self: i64, n: u32) Option<i64>
+        ensures |r| switch r {
+            None => n >= 64,
+            Some(v) => n < 64 && v == self.wrapping_shr(n),
+        }
+    {
         if n >= 64 {
             return None;
         }
         return Some(self.wrapping_shr(n));
     }
     /// `self + rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_add(self: i64, rhs: i64) i64 {
+    pub const fn saturating_add(self: i64, rhs: i64) i64
+        ensures |r| self as int + rhs as int < i64::MIN as int ==> r == i64::MIN
+        ensures |r| self as int + rhs as int > i64::MAX as int ==> r == i64::MAX
+        ensures |r| i64::MIN as int <= self as int + rhs as int && self as int + rhs as int <= i64::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs);
         if !o {
             return r;
         }
         if rhs < 0 {
-            return -9223372036854775807 - 1;
+            return i64::MIN;
         }
-        return 9223372036854775807;
+        return i64::MAX;
     }
     /// `self - rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_sub(self: i64, rhs: i64) i64 {
+    pub const fn saturating_sub(self: i64, rhs: i64) i64
+        ensures |r| self as int - rhs as int < i64::MIN as int ==> r == i64::MIN
+        ensures |r| self as int - rhs as int > i64::MAX as int ==> r == i64::MAX
+        ensures |r| i64::MIN as int <= self as int - rhs as int && self as int - rhs as int <= i64::MAX as int ==> r as int == self as int - rhs as int
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if !o {
             return r;
         }
         if rhs > 0 {
-            return -9223372036854775807 - 1;
+            return i64::MIN;
         }
-        return 9223372036854775807;
+        return i64::MAX;
     }
     /// `self * rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_mul(self: i64, rhs: i64) i64 {
+    pub const fn saturating_mul(self: i64, rhs: i64) i64
+        ensures |r| self as int * rhs as int < i64::MIN as int ==> r == i64::MIN
+        ensures |r| self as int * rhs as int > i64::MAX as int ==> r == i64::MAX
+        ensures |r| i64::MIN as int <= self as int * rhs as int && self as int * rhs as int <= i64::MAX as int ==> r as int == self as int * rhs as int
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if !o {
             return r;
         }
-        if (self ^ rhs) < 0 {
-            return -9223372036854775807 - 1;
+        if self < 0 != rhs < 0 {
+            return i64::MIN;
         }
-        return 9223372036854775807;
+        return i64::MAX;
     }
     /// Number of clear bits in the two's complement pattern.
     pub const fn count_zeros(self: i64) usize {
@@ -3052,14 +4692,23 @@ extend i64 {
         return r as i64;
     }
     /// The floor of log2(self). Panics when `self` is not positive.
-    pub const fn ilog2(self: i64) u32 {
+    pub const fn ilog2(self: i64) u32
+        panics if self <= 0
+        ensures |r| r < 64 - 1 && pow_int(2, r as int) <= self as int && self as int < pow_int(2, r as int + 1)
+    {
         if self <= 0 {
             panic("argument of integer logarithm must be positive");
         }
-        return (self as u64).ilog2();
+        let r = (self as u64).ilog2();
+        pow_int_2_widths();
+        pow_int_2_gt(r as int, 64 - 1);
+        return r;
     }
     /// The floor of log10(self). Panics when `self` is not positive.
-    pub const fn ilog10(self: i64) u32 {
+    pub const fn ilog10(self: i64) u32
+        panics if self <= 0
+        ensures |r| pow_int(10, r as int) <= self as int && self as int < pow_int(10, r as int + 1)
+    {
         if self <= 0 {
             panic("argument of integer logarithm must be positive");
         }
@@ -3067,7 +4716,10 @@ extend i64 {
     }
     /// The floor of the logarithm of `self` in `base`. Panics when `base` is below 2 or `self` is not
     /// positive.
-    pub const fn ilog(self: i64, base: i64) u32 {
+    pub const fn ilog(self: i64, base: i64) u32
+        panics if base < 2 || self <= 0
+        ensures |r| pow_int(base as int, r as int) <= self as int && self as int < pow_int(base as int, r as int + 1)
+    {
         if base < 2 {
             panic("base of integer logarithm must be at least 2");
         }
@@ -3097,7 +4749,24 @@ extend i64 {
     }
     /// The Euclidean quotient: the `q` with `self == q * rhs + r` and `0 <= r < |rhs|`. Traps on a zero
     /// divisor and on MIN / -1.
-    pub const fn div_euclid(self: i64, rhs: i64) i64 {
+    pub const fn div_euclid(self: i64, rhs: i64) i64
+        panics if rhs == 0 || self == i64::MIN && rhs == -1
+        ensures |q| q as int == (self / rhs) as int + if self % rhs < 0 {
+            if rhs > 0 {
+                -1
+            } else {
+                1
+            }
+        } else {
+            0
+        }
+        ensures |q| self as int - q as int * rhs as int >= 0
+        ensures |q| self as int - q as int * rhs as int < if rhs > 0 {
+            rhs as int
+        } else {
+            -(rhs as int)
+        }
+    {
         let q = self / rhs;
         if self % rhs < 0 {
             if rhs > 0 {
@@ -3108,7 +4777,23 @@ extend i64 {
         return q;
     }
     /// The Euclidean remainder, in `[0, |rhs|)`. Traps on a zero divisor and on MIN % -1.
-    pub const fn rem_euclid(self: i64, rhs: i64) i64 {
+    pub const fn rem_euclid(self: i64, rhs: i64) i64
+        panics if rhs == 0 || self == i64::MIN && rhs == -1
+        ensures |r| r as int == (self % rhs) as int + if self % rhs < 0 {
+            if rhs > 0 {
+                rhs as int
+            } else {
+                -(rhs as int)
+            }
+        } else {
+            0
+        }
+        ensures |r| r >= 0 && r as int < if rhs > 0 {
+            rhs as int
+        } else {
+            -(rhs as int)
+        }
+    {
         let r = self % rhs;
         if r < 0 {
             return r.wrapping_add(rhs.wrapping_abs());
@@ -3148,7 +4833,14 @@ extend i64 {
         return self.rem_euclid(rhs);
     }
     /// `|self|` modulo 2^N (MIN stays MIN).
-    pub const fn wrapping_abs(self: i64) i64 {
+    pub const fn wrapping_abs(self: i64) i64
+        ensures |r| self == i64::MIN ==> r == i64::MIN
+        ensures |r| self != i64::MIN ==> r >= 0 && r as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
         if self < 0 {
             return self.wrapping_neg();
         }
@@ -3159,59 +4851,109 @@ extend i64 {
         return (self as u64).wrapping_pow(exp) as i64;
     }
     /// `-self` modulo 2^N and whether `self` is MIN.
-    pub const fn overflowing_neg(self: i64) (i64, bool) {
-        return (self.wrapping_neg(), self == -9223372036854775807 - 1);
+    pub const fn overflowing_neg(self: i64) (i64, bool)
+        ensures |r| r.0 == self.wrapping_neg() && r.1 == (self == i64::MIN)
+        ensures |r| !r.1 ==> r.0 as int == -(self as int)
+    {
+        return (self.wrapping_neg(), self == i64::MIN);
     }
     /// `self.wrapping_shl(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shl(self: i64, n: u32) (i64, bool) {
+    pub const fn overflowing_shl(self: i64, n: u32) (i64, bool)
+        ensures |r| r.0 == self.wrapping_shl(n) && r.1 == n >= 64
+    {
         return (self.wrapping_shl(n), n >= 64);
     }
     /// `self.wrapping_shr(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shr(self: i64, n: u32) (i64, bool) {
+    pub const fn overflowing_shr(self: i64, n: u32) (i64, bool)
+        ensures |r| r.0 == self.wrapping_shr(n) && r.1 == n >= 64
+    {
         return (self.wrapping_shr(n), n >= 64);
     }
     /// `self.wrapping_div(rhs)` and whether it is MIN / -1. Traps on a zero divisor.
-    pub const fn overflowing_div(self: i64, rhs: i64) (i64, bool) {
-        if self == -9223372036854775807 - 1 && rhs == -1 {
+    pub const fn overflowing_div(self: i64, rhs: i64) (i64, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i64::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == i64::MIN
+        ensures |r| !r.1 ==> r.0 == self / rhs
+    {
+        if self == i64::MIN && rhs == -1 {
             return (self, true);
         }
         return (self / rhs, false);
     }
     /// `self.wrapping_rem(rhs)` and whether it is MIN % -1. Traps on a zero divisor.
-    pub const fn overflowing_rem(self: i64, rhs: i64) (i64, bool) {
+    pub const fn overflowing_rem(self: i64, rhs: i64) (i64, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i64::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == 0
+        ensures |r| !r.1 ==> r.0 == self % rhs
+    {
         if rhs == -1 {
-            return (0, self == -9223372036854775807 - 1);
+            return (0, self == i64::MIN);
         }
         return (self % rhs, false);
     }
     /// `self.wrapping_div_euclid(rhs)` and whether it is MIN / -1. Traps on a zero divisor.
-    pub const fn overflowing_div_euclid(self: i64, rhs: i64) (i64, bool) {
-        if self == -9223372036854775807 - 1 && rhs == -1 {
+    pub const fn overflowing_div_euclid(self: i64, rhs: i64) (i64, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i64::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == i64::MIN
+        ensures |r| !r.1 ==> self as int - r.0 as int * rhs as int >= 0
+    {
+        if self == i64::MIN && rhs == -1 {
             return (self, true);
         }
         return (self.div_euclid(rhs), false);
     }
     /// `self.wrapping_rem_euclid(rhs)` and whether it is MIN % -1. Traps on a zero divisor.
-    pub const fn overflowing_rem_euclid(self: i64, rhs: i64) (i64, bool) {
+    pub const fn overflowing_rem_euclid(self: i64, rhs: i64) (i64, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == i64::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == 0
+        ensures |r| !r.1 ==> r.0 >= 0
+    {
         if rhs == -1 {
-            return (0, self == -9223372036854775807 - 1);
+            return (0, self == i64::MIN);
         }
         return (self.rem_euclid(rhs), false);
     }
     /// `self.wrapping_abs()` and whether `self` is MIN.
-    pub const fn overflowing_abs(self: i64) (i64, bool) {
-        return (self.wrapping_abs(), self == -9223372036854775807 - 1);
+    pub const fn overflowing_abs(self: i64) (i64, bool)
+        ensures |r| r.1 == (self == i64::MIN)
+        ensures |r| r.1 ==> r.0 == i64::MIN
+        ensures |r| !r.1 ==> r.0 >= 0 && r.0 as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
+        return (self.wrapping_abs(), self == i64::MIN);
     }
     /// `self` raised to `exp` modulo 2^N and whether the exact power overflows.
-    pub const fn overflowing_pow(self: i64, exp: u32) (i64, bool) {
+    pub const fn overflowing_pow(self: i64, exp: u32) (i64, bool)
+        ensures |r| r.1 == (pow_int(self as int, exp as int) < i64::MIN as int || pow_int(self as int, exp as int) > i64::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == pow_int(self as int, exp as int)
+    {
         if exp == 0 {
+            assert pow_int(self as int, 0) == 1 by {};
             return (1, false);
         }
         let mut base = self;
         let mut acc: i64 = 1;
         let mut e = exp;
         let mut o = false;
-        while e > 1 {
+        while e > 1
+            invariant e >= 1
+            invariant !o ==> self != 0 ==> acc != 0 && base != 0
+            invariant !o ==> self == 0 ==> base == 0
+            invariant !o ==> acc as int * pow_int(base as int, e as int) == pow_int(self as int, exp as int)
+            invariant o ==> pow_int(self as int, exp as int) < i64::MIN as int || pow_int(self as int, exp as int) > i64::MAX as int
+            decreases e
+        {
+            let was_o = o;
+            let old_acc = acc;
+            let old_base = base;
+            let old_e = e;
             if (e & 1) == 1 {
                 let (r, ro) = acc.overflowing_mul(base);
                 acc = r;
@@ -3221,19 +4963,49 @@ extend i64 {
             let (sq, so) = base.overflowing_mul(base);
             base = sq;
             o = o || so;
+            if !was_o {
+                assert (old_e & 1) as int == old_e as int % 2 && e as int == old_e as int / 2 by {};
+                if o {
+                    not_square_min(old_base as int, 3037000499, i64::MAX as int + 1);
+                    pow_int_spow_ovf(old_acc as int, old_base as int, old_e as int, i64::MIN as int, i64::MAX as int);
+                } else {
+                    pow_int_sq_step(old_acc as int, old_base as int, old_e as int);
+                    if self != 0 {
+                        assert old_acc != 0 && old_base != 0 by {};
+                        mul_nz(old_base as int, old_base as int);
+                        mul_nz(old_acc as int, old_base as int);
+                    }
+                }
+            }
         }
         let (r, ro) = acc.overflowing_mul(base);
+        assert pow_int(base as int, 0) == 1 && pow_int(base as int, 1) == base as int by {};
+        assert acc as int * pow_int(base as int, 1) == acc as int * base as int by {};
         return (r, o || ro);
     }
     /// `|self|`, or None for MIN.
-    pub const fn checked_abs(self: i64) Option<i64> {
-        if self == -9223372036854775807 - 1 {
+    pub const fn checked_abs(self: i64) Option<i64>
+        ensures |r| switch r {
+            None => self == i64::MIN,
+            Some(v) => self != i64::MIN && v >= 0 && v as int == if self < 0 {
+                -(self as int)
+            } else {
+                self as int
+            },
+        }
+    {
+        if self == i64::MIN {
             return None;
         }
         return Some(self.wrapping_abs());
     }
     /// `self` raised to `exp`, or None when it overflows.
-    pub const fn checked_pow(self: i64, exp: u32) Option<i64> {
+    pub const fn checked_pow(self: i64, exp: u32) Option<i64>
+        ensures |r| switch r {
+            None => pow_int(self as int, exp as int) < i64::MIN as int || pow_int(self as int, exp as int) > i64::MAX as int,
+            Some(v) => v as int == pow_int(self as int, exp as int),
+        }
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
             return None;
@@ -3256,14 +5028,29 @@ extend i64 {
         return Some(r as i64);
     }
     /// The floor of log2(self), or None when `self` is not positive.
-    pub const fn checked_ilog2(self: i64) Option<u32> {
+    pub const fn checked_ilog2(self: i64) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self <= 0,
+            Some(v) => self > 0 && v < 64 - 1 && pow_int(2, v as int) <= self as int && self as int < pow_int(
+                2,
+                v as int + 1,
+            ),
+        }
+    {
         if self <= 0 {
             return None;
         }
-        return Some((self as u64).ilog2());
+        return Some(self.ilog2());
     }
     /// The floor of log10(self), or None when `self` is not positive.
-    pub const fn checked_ilog10(self: i64) Option<u32> {
+    pub const fn checked_ilog10(self: i64) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self <= 0,
+            Some(v) => self > 0 && pow_int(10, v as int) <= self as int && self as int < pow_int(10, v as int + 1),
+        }
+    {
         if self <= 0 {
             return None;
         }
@@ -3271,57 +5058,105 @@ extend i64 {
     }
     /// The floor of the logarithm of `self` in `base`, or None when `base` is below 2 or `self` is not
     /// positive.
-    pub const fn checked_ilog(self: i64, base: i64) Option<u32> {
+    pub const fn checked_ilog(self: i64, base: i64) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => base < 2 || self <= 0,
+            Some(v) => base >= 2 && self > 0 && pow_int(base as int, v as int) <= self as int && self as int < pow_int(
+                base as int,
+                v as int + 1,
+            ),
+        }
+    {
         if base < 2 || self <= 0 {
             return None;
         }
         return Some(ilog_u64(self as u64, base as u64));
     }
     /// `self.div_euclid(rhs)`, or None for a zero divisor or MIN / -1.
-    pub const fn checked_div_euclid(self: i64, rhs: i64) Option<i64> {
-        if rhs == 0 || self == -9223372036854775807 - 1 && rhs == -1 {
+    pub const fn checked_div_euclid(self: i64, rhs: i64) Option<i64>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self == i64::MIN && rhs == -1,
+            Some(q) => rhs != 0 && !(self == i64::MIN && rhs == -1) && self as int - q as int * rhs as int >= 0,
+        }
+    {
+        if rhs == 0 || self == i64::MIN && rhs == -1 {
             return None;
         }
         return Some(self.div_euclid(rhs));
     }
     /// `self.rem_euclid(rhs)`, or None for a zero divisor or MIN % -1.
-    pub const fn checked_rem_euclid(self: i64, rhs: i64) Option<i64> {
-        if rhs == 0 || self == -9223372036854775807 - 1 && rhs == -1 {
+    pub const fn checked_rem_euclid(self: i64, rhs: i64) Option<i64>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self == i64::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == i64::MIN && rhs == -1) && v >= 0 && v as int < if rhs > 0 {
+                rhs as int
+            } else {
+                -(rhs as int)
+            },
+        }
+    {
+        if rhs == 0 || self == i64::MIN && rhs == -1 {
             return None;
         }
         return Some(self.rem_euclid(rhs));
     }
     /// `-self`, with MIN giving MAX.
-    pub const fn saturating_neg(self: i64) i64 {
-        if self == -9223372036854775807 - 1 {
-            return 9223372036854775807;
+    pub const fn saturating_neg(self: i64) i64
+        ensures |r| self == i64::MIN ==> r == i64::MAX
+        ensures |r| self != i64::MIN ==> r as int == -(self as int)
+    {
+        if self == i64::MIN {
+            return i64::MAX;
         }
         return -self;
     }
     /// `|self|`, with MIN giving MAX.
-    pub const fn saturating_abs(self: i64) i64 {
-        if self == -9223372036854775807 - 1 {
-            return 9223372036854775807;
+    pub const fn saturating_abs(self: i64) i64
+        ensures |r| self == i64::MIN ==> r == i64::MAX
+        ensures |r| self != i64::MIN ==> r >= 0 && r as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
+        if self == i64::MIN {
+            return i64::MAX;
         }
         return self.wrapping_abs();
     }
     /// `self / rhs`, with MIN / -1 giving MAX. Traps on a zero divisor.
-    pub const fn saturating_div(self: i64, rhs: i64) i64 {
-        if self == -9223372036854775807 - 1 && rhs == -1 {
-            return 9223372036854775807;
+    pub const fn saturating_div(self: i64, rhs: i64) i64
+        panics if rhs == 0
+        ensures |r| self == i64::MIN && rhs == -1 ==> r == i64::MAX
+        ensures |r| !(self == i64::MIN && rhs == -1) ==> r == self / rhs
+    {
+        if self == i64::MIN && rhs == -1 {
+            return i64::MAX;
         }
         return self / rhs;
     }
     /// `self` raised to `exp`, clamped to [MIN, MAX].
-    pub const fn saturating_pow(self: i64, exp: u32) i64 {
+    pub const fn saturating_pow(self: i64, exp: u32) i64
+        ensures |r| pow_int(self as int, exp as int) < i64::MIN as int ==> r == i64::MIN
+        ensures |r| pow_int(self as int, exp as int) > i64::MAX as int ==> r == i64::MAX
+        ensures |r| i64::MIN as int <= pow_int(self as int, exp as int) && pow_int(self as int, exp as int) <= i64::MAX as int ==> r as int == pow_int(
+            self as int,
+            exp as int,
+        )
+    {
         let (r, o) = self.overflowing_pow(exp);
         if !o {
             return r;
         }
+        pow_int_sign(self as int, exp as int);
+        assert (exp & 1) as int == exp as int % 2 by {};
         if self < 0 && (exp & 1) == 1 {
-            return -9223372036854775807 - 1;
+            return i64::MIN;
         }
-        return 9223372036854775807;
+        return i64::MAX;
     }
 }
 
@@ -3410,31 +5245,52 @@ extend isize {
         return (unsafe sc_wsub64(0, self as u64)) as isize;
     }
     /// `self << (n % N)`: the count wraps at the width.
-    pub const fn wrapping_shl(self: isize, n: u32) isize {
+    pub const fn wrapping_shl(self: isize, n: u32) isize
+        panics if false
+    {
         return (unsafe sc_wshl64(self as u64, n & sizeof(isize) as u32 * 8 - 1)) as isize;
     }
     /// `self >> (n % N)`, arithmetic: the count wraps at the width.
-    pub const fn wrapping_shr(self: isize, n: u32) isize {
+    pub const fn wrapping_shr(self: isize, n: u32) isize
+        panics if false
+    {
         return (unsafe sc_wsar64(self as i64, n & sizeof(isize) as u32 * 8 - 1)) as isize;
     }
     /// The wrapped sum and whether `self + rhs` overflows.
-    pub const fn overflowing_add(self: isize, rhs: isize) (isize, bool) {
+    pub const fn overflowing_add(self: isize, rhs: isize) (isize, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs)
+        ensures |r| r.1 == (self as int + rhs as int < isize::MIN as int || self as int + rhs as int > isize::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let r = self.wrapping_add(rhs);
         return (r, ((self ^ r) & (rhs ^ r)) < 0);
     }
     /// The wrapped difference and whether `self - rhs` overflows.
-    pub const fn overflowing_sub(self: isize, rhs: isize) (isize, bool) {
+    pub const fn overflowing_sub(self: isize, rhs: isize) (isize, bool)
+        ensures |r| r.0 == self.wrapping_sub(rhs)
+        ensures |r| r.1 == (self as int - rhs as int < isize::MIN as int || self as int - rhs as int > isize::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int - rhs as int
+    {
         let r = self.wrapping_sub(rhs);
         return (r, ((self ^ rhs) & (self ^ r)) < 0);
     }
     /// The wrapped product and whether `self * rhs` overflows.
-    pub const fn overflowing_mul(self: isize, rhs: isize) (isize, bool) {
-        let p = (unsafe sc_wmul64(self as u64, rhs as u64)) as i64;
+    pub const fn overflowing_mul(self: isize, rhs: isize) (isize, bool)
+        ensures |r| r.0 == self.wrapping_mul(rhs)
+        ensures |r| r.1 == (self as int * rhs as int < isize::MIN as int || self as int * rhs as int > isize::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int * rhs as int
+    {
+        let (p, o64) = (self as i64).overflowing_mul(rhs as i64);
         let r = p as isize;
-        return (r, unsafe sc_mulo_i64(self as i64, rhs as i64) || r as i64 != p);
+        return (r, o64 || r as i64 != p);
     }
     /// `self + rhs`, or None when it overflows.
-    pub const fn checked_add(self: isize, rhs: isize) Option<isize> {
+    pub const fn checked_add(self: isize, rhs: isize) Option<isize>
+        ensures |r| switch r {
+            None => self as int + rhs as int < isize::MIN as int || self as int + rhs as int > isize::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
             return None;
@@ -3442,7 +5298,12 @@ extend isize {
         return Some(r);
     }
     /// `self - rhs`, or None when it overflows.
-    pub const fn checked_sub(self: isize, rhs: isize) Option<isize> {
+    pub const fn checked_sub(self: isize, rhs: isize) Option<isize>
+        ensures |r| switch r {
+            None => self as int - rhs as int < isize::MIN as int || self as int - rhs as int > isize::MAX as int,
+            Some(v) => v as int == self as int - rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if o {
             return None;
@@ -3450,7 +5311,12 @@ extend isize {
         return Some(r);
     }
     /// `self * rhs`, or None when it overflows.
-    pub const fn checked_mul(self: isize, rhs: isize) Option<isize> {
+    pub const fn checked_mul(self: isize, rhs: isize) Option<isize>
+        ensures |r| switch r {
+            None => self as int * rhs as int < isize::MIN as int || self as int * rhs as int > isize::MAX as int,
+            Some(v) => v as int == self as int * rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
             return None;
@@ -3458,72 +5324,109 @@ extend isize {
         return Some(r);
     }
     /// `self / rhs`, or None for a zero divisor or MIN / -1.
-    pub const fn checked_div(self: isize, rhs: isize) Option<isize> {
-        if rhs == 0 || self == -((~0usize >> 1) as isize) - 1 && rhs == -1 {
+    pub const fn checked_div(self: isize, rhs: isize) Option<isize>
+        ensures |r| switch r {
+            None => rhs == 0 || self == isize::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == isize::MIN && rhs == -1) && v == self / rhs,
+        }
+    {
+        if rhs == 0 || self == isize::MIN && rhs == -1 {
             return None;
         }
         return Some(self / rhs);
     }
     /// `self % rhs`, or None for a zero divisor or MIN % -1.
-    pub const fn checked_rem(self: isize, rhs: isize) Option<isize> {
-        if rhs == 0 || self == -((~0usize >> 1) as isize) - 1 && rhs == -1 {
+    pub const fn checked_rem(self: isize, rhs: isize) Option<isize>
+        ensures |r| switch r {
+            None => rhs == 0 || self == isize::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == isize::MIN && rhs == -1) && v == self % rhs,
+        }
+    {
+        if rhs == 0 || self == isize::MIN && rhs == -1 {
             return None;
         }
         return Some(self % rhs);
     }
     /// `-self`, or None for MIN.
-    pub const fn checked_neg(self: isize) Option<isize> {
-        if self == -((~0usize >> 1) as isize) - 1 {
+    pub const fn checked_neg(self: isize) Option<isize>
+        ensures |r| switch r {
+            None => self == isize::MIN,
+            Some(v) => self != isize::MIN && v as int == -(self as int),
+        }
+    {
+        if self == isize::MIN {
             return None;
         }
         return Some(self.wrapping_neg());
     }
     /// `self << n`, or None when `n` is at least the width.
-    pub const fn checked_shl(self: isize, n: u32) Option<isize> {
-        if n >= sizeof(isize) as u32 * 8 {
+    pub const fn checked_shl(self: isize, n: u32) Option<isize>
+        ensures |r| switch r {
+            None => n >= isize::BITS,
+            Some(v) => n < isize::BITS && v == self.wrapping_shl(n),
+        }
+    {
+        if n >= isize::BITS {
             return None;
         }
         return Some(self.wrapping_shl(n));
     }
     /// `self >> n`, or None when `n` is at least the width.
-    pub const fn checked_shr(self: isize, n: u32) Option<isize> {
-        if n >= sizeof(isize) as u32 * 8 {
+    pub const fn checked_shr(self: isize, n: u32) Option<isize>
+        ensures |r| switch r {
+            None => n >= isize::BITS,
+            Some(v) => n < isize::BITS && v == self.wrapping_shr(n),
+        }
+    {
+        if n >= isize::BITS {
             return None;
         }
         return Some(self.wrapping_shr(n));
     }
     /// `self + rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_add(self: isize, rhs: isize) isize {
+    pub const fn saturating_add(self: isize, rhs: isize) isize
+        ensures |r| self as int + rhs as int < isize::MIN as int ==> r == isize::MIN
+        ensures |r| self as int + rhs as int > isize::MAX as int ==> r == isize::MAX
+        ensures |r| isize::MIN as int <= self as int + rhs as int && self as int + rhs as int <= isize::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs);
         if !o {
             return r;
         }
         if rhs < 0 {
-            return -((~0usize >> 1) as isize) - 1;
+            return isize::MIN;
         }
-        return (~0usize >> 1) as isize;
+        return isize::MAX;
     }
     /// `self - rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_sub(self: isize, rhs: isize) isize {
+    pub const fn saturating_sub(self: isize, rhs: isize) isize
+        ensures |r| self as int - rhs as int < isize::MIN as int ==> r == isize::MIN
+        ensures |r| self as int - rhs as int > isize::MAX as int ==> r == isize::MAX
+        ensures |r| isize::MIN as int <= self as int - rhs as int && self as int - rhs as int <= isize::MAX as int ==> r as int == self as int - rhs as int
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if !o {
             return r;
         }
         if rhs > 0 {
-            return -((~0usize >> 1) as isize) - 1;
+            return isize::MIN;
         }
-        return (~0usize >> 1) as isize;
+        return isize::MAX;
     }
     /// `self * rhs`, clamped to [MIN, MAX].
-    pub const fn saturating_mul(self: isize, rhs: isize) isize {
+    pub const fn saturating_mul(self: isize, rhs: isize) isize
+        ensures |r| self as int * rhs as int < isize::MIN as int ==> r == isize::MIN
+        ensures |r| self as int * rhs as int > isize::MAX as int ==> r == isize::MAX
+        ensures |r| isize::MIN as int <= self as int * rhs as int && self as int * rhs as int <= isize::MAX as int ==> r as int == self as int * rhs as int
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if !o {
             return r;
         }
-        if (self ^ rhs) < 0 {
-            return -((~0usize >> 1) as isize) - 1;
+        if self < 0 != rhs < 0 {
+            return isize::MIN;
         }
-        return (~0usize >> 1) as isize;
+        return isize::MAX;
     }
     /// Number of clear bits in the two's complement pattern.
     pub const fn count_zeros(self: isize) usize {
@@ -3655,14 +5558,23 @@ extend isize {
         return r as isize;
     }
     /// The floor of log2(self). Panics when `self` is not positive.
-    pub const fn ilog2(self: isize) u32 {
+    pub const fn ilog2(self: isize) u32
+        panics if self <= 0
+        ensures |r| r < isize::BITS - 1 && pow_int(2, r as int) <= self as int && self as int < pow_int(2, r as int + 1)
+    {
         if self <= 0 {
             panic("argument of integer logarithm must be positive");
         }
-        return (self as usize).ilog2();
+        let r = (self as usize).ilog2();
+        pow_int_2_widths();
+        pow_int_2_gt(r as int, (isize::BITS - 1) as int);
+        return r;
     }
     /// The floor of log10(self). Panics when `self` is not positive.
-    pub const fn ilog10(self: isize) u32 {
+    pub const fn ilog10(self: isize) u32
+        panics if self <= 0
+        ensures |r| pow_int(10, r as int) <= self as int && self as int < pow_int(10, r as int + 1)
+    {
         if self <= 0 {
             panic("argument of integer logarithm must be positive");
         }
@@ -3670,7 +5582,10 @@ extend isize {
     }
     /// The floor of the logarithm of `self` in `base`. Panics when `base` is below 2 or `self` is not
     /// positive.
-    pub const fn ilog(self: isize, base: isize) u32 {
+    pub const fn ilog(self: isize, base: isize) u32
+        panics if base < 2 || self <= 0
+        ensures |r| pow_int(base as int, r as int) <= self as int && self as int < pow_int(base as int, r as int + 1)
+    {
         if base < 2 {
             panic("base of integer logarithm must be at least 2");
         }
@@ -3700,7 +5615,24 @@ extend isize {
     }
     /// The Euclidean quotient: the `q` with `self == q * rhs + r` and `0 <= r < |rhs|`. Traps on a zero
     /// divisor and on MIN / -1.
-    pub const fn div_euclid(self: isize, rhs: isize) isize {
+    pub const fn div_euclid(self: isize, rhs: isize) isize
+        panics if rhs == 0 || self == isize::MIN && rhs == -1
+        ensures |q| q as int == (self / rhs) as int + if self % rhs < 0 {
+            if rhs > 0 {
+                -1
+            } else {
+                1
+            }
+        } else {
+            0
+        }
+        ensures |q| self as int - q as int * rhs as int >= 0
+        ensures |q| self as int - q as int * rhs as int < if rhs > 0 {
+            rhs as int
+        } else {
+            -(rhs as int)
+        }
+    {
         let q = self / rhs;
         if self % rhs < 0 {
             if rhs > 0 {
@@ -3711,7 +5643,23 @@ extend isize {
         return q;
     }
     /// The Euclidean remainder, in `[0, |rhs|)`. Traps on a zero divisor and on MIN % -1.
-    pub const fn rem_euclid(self: isize, rhs: isize) isize {
+    pub const fn rem_euclid(self: isize, rhs: isize) isize
+        panics if rhs == 0 || self == isize::MIN && rhs == -1
+        ensures |r| r as int == (self % rhs) as int + if self % rhs < 0 {
+            if rhs > 0 {
+                rhs as int
+            } else {
+                -(rhs as int)
+            }
+        } else {
+            0
+        }
+        ensures |r| r >= 0 && r as int < if rhs > 0 {
+            rhs as int
+        } else {
+            -(rhs as int)
+        }
+    {
         let r = self % rhs;
         if r < 0 {
             return r.wrapping_add(rhs.wrapping_abs());
@@ -3751,7 +5699,14 @@ extend isize {
         return self.rem_euclid(rhs);
     }
     /// `|self|` modulo 2^N (MIN stays MIN).
-    pub const fn wrapping_abs(self: isize) isize {
+    pub const fn wrapping_abs(self: isize) isize
+        ensures |r| self == isize::MIN ==> r == isize::MIN
+        ensures |r| self != isize::MIN ==> r >= 0 && r as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
         if self < 0 {
             return self.wrapping_neg();
         }
@@ -3762,59 +5717,109 @@ extend isize {
         return (self as usize).wrapping_pow(exp) as isize;
     }
     /// `-self` modulo 2^N and whether `self` is MIN.
-    pub const fn overflowing_neg(self: isize) (isize, bool) {
-        return (self.wrapping_neg(), self == -((~0usize >> 1) as isize) - 1);
+    pub const fn overflowing_neg(self: isize) (isize, bool)
+        ensures |r| r.0 == self.wrapping_neg() && r.1 == (self == isize::MIN)
+        ensures |r| !r.1 ==> r.0 as int == -(self as int)
+    {
+        return (self.wrapping_neg(), self == isize::MIN);
     }
     /// `self.wrapping_shl(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shl(self: isize, n: u32) (isize, bool) {
-        return (self.wrapping_shl(n), n >= sizeof(usize) as u32 * 8);
+    pub const fn overflowing_shl(self: isize, n: u32) (isize, bool)
+        ensures |r| r.0 == self.wrapping_shl(n) && r.1 == n >= isize::BITS
+    {
+        return (self.wrapping_shl(n), n >= isize::BITS);
     }
     /// `self.wrapping_shr(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shr(self: isize, n: u32) (isize, bool) {
-        return (self.wrapping_shr(n), n >= sizeof(usize) as u32 * 8);
+    pub const fn overflowing_shr(self: isize, n: u32) (isize, bool)
+        ensures |r| r.0 == self.wrapping_shr(n) && r.1 == n >= isize::BITS
+    {
+        return (self.wrapping_shr(n), n >= isize::BITS);
     }
     /// `self.wrapping_div(rhs)` and whether it is MIN / -1. Traps on a zero divisor.
-    pub const fn overflowing_div(self: isize, rhs: isize) (isize, bool) {
-        if self == -((~0usize >> 1) as isize) - 1 && rhs == -1 {
+    pub const fn overflowing_div(self: isize, rhs: isize) (isize, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == isize::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == isize::MIN
+        ensures |r| !r.1 ==> r.0 == self / rhs
+    {
+        if self == isize::MIN && rhs == -1 {
             return (self, true);
         }
         return (self / rhs, false);
     }
     /// `self.wrapping_rem(rhs)` and whether it is MIN % -1. Traps on a zero divisor.
-    pub const fn overflowing_rem(self: isize, rhs: isize) (isize, bool) {
+    pub const fn overflowing_rem(self: isize, rhs: isize) (isize, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == isize::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == 0
+        ensures |r| !r.1 ==> r.0 == self % rhs
+    {
         if rhs == -1 {
-            return (0, self == -((~0usize >> 1) as isize) - 1);
+            return (0, self == isize::MIN);
         }
         return (self % rhs, false);
     }
     /// `self.wrapping_div_euclid(rhs)` and whether it is MIN / -1. Traps on a zero divisor.
-    pub const fn overflowing_div_euclid(self: isize, rhs: isize) (isize, bool) {
-        if self == -((~0usize >> 1) as isize) - 1 && rhs == -1 {
+    pub const fn overflowing_div_euclid(self: isize, rhs: isize) (isize, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == isize::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == isize::MIN
+        ensures |r| !r.1 ==> self as int - r.0 as int * rhs as int >= 0
+    {
+        if self == isize::MIN && rhs == -1 {
             return (self, true);
         }
         return (self.div_euclid(rhs), false);
     }
     /// `self.wrapping_rem_euclid(rhs)` and whether it is MIN % -1. Traps on a zero divisor.
-    pub const fn overflowing_rem_euclid(self: isize, rhs: isize) (isize, bool) {
+    pub const fn overflowing_rem_euclid(self: isize, rhs: isize) (isize, bool)
+        panics if rhs == 0
+        ensures |r| r.1 == (self == isize::MIN && rhs == -1)
+        ensures |r| r.1 ==> r.0 == 0
+        ensures |r| !r.1 ==> r.0 >= 0
+    {
         if rhs == -1 {
-            return (0, self == -((~0usize >> 1) as isize) - 1);
+            return (0, self == isize::MIN);
         }
         return (self.rem_euclid(rhs), false);
     }
     /// `self.wrapping_abs()` and whether `self` is MIN.
-    pub const fn overflowing_abs(self: isize) (isize, bool) {
-        return (self.wrapping_abs(), self == -((~0usize >> 1) as isize) - 1);
+    pub const fn overflowing_abs(self: isize) (isize, bool)
+        ensures |r| r.1 == (self == isize::MIN)
+        ensures |r| r.1 ==> r.0 == isize::MIN
+        ensures |r| !r.1 ==> r.0 >= 0 && r.0 as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
+        return (self.wrapping_abs(), self == isize::MIN);
     }
     /// `self` raised to `exp` modulo 2^N and whether the exact power overflows.
-    pub const fn overflowing_pow(self: isize, exp: u32) (isize, bool) {
+    pub const fn overflowing_pow(self: isize, exp: u32) (isize, bool)
+        ensures |r| r.1 == (pow_int(self as int, exp as int) < isize::MIN as int || pow_int(self as int, exp as int) > isize::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == pow_int(self as int, exp as int)
+    {
         if exp == 0 {
+            assert pow_int(self as int, 0) == 1 by {};
             return (1, false);
         }
         let mut base = self;
         let mut acc: isize = 1;
         let mut e = exp;
         let mut o = false;
-        while e > 1 {
+        while e > 1
+            invariant e >= 1
+            invariant !o ==> self != 0 ==> acc != 0 && base != 0
+            invariant !o ==> self == 0 ==> base == 0
+            invariant !o ==> acc as int * pow_int(base as int, e as int) == pow_int(self as int, exp as int)
+            invariant o ==> pow_int(self as int, exp as int) < isize::MIN as int || pow_int(self as int, exp as int) > isize::MAX as int
+            decreases e
+        {
+            let was_o = o;
+            let old_acc = acc;
+            let old_base = base;
+            let old_e = e;
             if (e & 1) == 1 {
                 let (r, ro) = acc.overflowing_mul(base);
                 acc = r;
@@ -3824,19 +5829,63 @@ extend isize {
             let (sq, so) = base.overflowing_mul(base);
             base = sq;
             o = o || so;
+            if !was_o {
+                assert (old_e & 1) as int == old_e as int % 2 && e as int == old_e as int / 2 by {};
+                if o {
+                    not_square_min(
+                        old_base as int,
+                        if POINTER_WIDTH == 64 {
+                            3037000499 as int
+                        } else {
+                            46340 as int
+                        },
+                        isize::MAX as int + 1,
+                    );
+                    pow_int_spow_ovf(
+                        old_acc as int,
+                        old_base as int,
+                        old_e as int,
+                        isize::MIN as int,
+                        isize::MAX as int,
+                    );
+                } else {
+                    pow_int_sq_step(old_acc as int, old_base as int, old_e as int);
+                    if self != 0 {
+                        assert old_acc != 0 && old_base != 0 by {};
+                        mul_nz(old_base as int, old_base as int);
+                        mul_nz(old_acc as int, old_base as int);
+                    }
+                }
+            }
         }
         let (r, ro) = acc.overflowing_mul(base);
+        assert pow_int(base as int, 0) == 1 && pow_int(base as int, 1) == base as int by {};
+        assert acc as int * pow_int(base as int, 1) == acc as int * base as int by {};
         return (r, o || ro);
     }
     /// `|self|`, or None for MIN.
-    pub const fn checked_abs(self: isize) Option<isize> {
-        if self == -((~0usize >> 1) as isize) - 1 {
+    pub const fn checked_abs(self: isize) Option<isize>
+        ensures |r| switch r {
+            None => self == isize::MIN,
+            Some(v) => self != isize::MIN && v >= 0 && v as int == if self < 0 {
+                -(self as int)
+            } else {
+                self as int
+            },
+        }
+    {
+        if self == isize::MIN {
             return None;
         }
         return Some(self.wrapping_abs());
     }
     /// `self` raised to `exp`, or None when it overflows.
-    pub const fn checked_pow(self: isize, exp: u32) Option<isize> {
+    pub const fn checked_pow(self: isize, exp: u32) Option<isize>
+        ensures |r| switch r {
+            None => pow_int(self as int, exp as int) < isize::MIN as int || pow_int(self as int, exp as int) > isize::MAX as int,
+            Some(v) => v as int == pow_int(self as int, exp as int),
+        }
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
             return None;
@@ -3867,14 +5916,29 @@ extend isize {
         return Some(r as isize);
     }
     /// The floor of log2(self), or None when `self` is not positive.
-    pub const fn checked_ilog2(self: isize) Option<u32> {
+    pub const fn checked_ilog2(self: isize) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self <= 0,
+            Some(v) => self > 0 && v < isize::BITS - 1 && pow_int(2, v as int) <= self as int && self as int < pow_int(
+                2,
+                v as int + 1,
+            ),
+        }
+    {
         if self <= 0 {
             return None;
         }
-        return Some((self as usize).ilog2());
+        return Some(self.ilog2());
     }
     /// The floor of log10(self), or None when `self` is not positive.
-    pub const fn checked_ilog10(self: isize) Option<u32> {
+    pub const fn checked_ilog10(self: isize) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self <= 0,
+            Some(v) => self > 0 && pow_int(10, v as int) <= self as int && self as int < pow_int(10, v as int + 1),
+        }
+    {
         if self <= 0 {
             return None;
         }
@@ -3882,57 +5946,105 @@ extend isize {
     }
     /// The floor of the logarithm of `self` in `base`, or None when `base` is below 2 or `self` is not
     /// positive.
-    pub const fn checked_ilog(self: isize, base: isize) Option<u32> {
+    pub const fn checked_ilog(self: isize, base: isize) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => base < 2 || self <= 0,
+            Some(v) => base >= 2 && self > 0 && pow_int(base as int, v as int) <= self as int && self as int < pow_int(
+                base as int,
+                v as int + 1,
+            ),
+        }
+    {
         if base < 2 || self <= 0 {
             return None;
         }
         return Some(ilog_u64(self as u64, base as u64));
     }
     /// `self.div_euclid(rhs)`, or None for a zero divisor or MIN / -1.
-    pub const fn checked_div_euclid(self: isize, rhs: isize) Option<isize> {
-        if rhs == 0 || self == -((~0usize >> 1) as isize) - 1 && rhs == -1 {
+    pub const fn checked_div_euclid(self: isize, rhs: isize) Option<isize>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self == isize::MIN && rhs == -1,
+            Some(q) => rhs != 0 && !(self == isize::MIN && rhs == -1) && self as int - q as int * rhs as int >= 0,
+        }
+    {
+        if rhs == 0 || self == isize::MIN && rhs == -1 {
             return None;
         }
         return Some(self.div_euclid(rhs));
     }
     /// `self.rem_euclid(rhs)`, or None for a zero divisor or MIN % -1.
-    pub const fn checked_rem_euclid(self: isize, rhs: isize) Option<isize> {
-        if rhs == 0 || self == -((~0usize >> 1) as isize) - 1 && rhs == -1 {
+    pub const fn checked_rem_euclid(self: isize, rhs: isize) Option<isize>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self == isize::MIN && rhs == -1,
+            Some(v) => rhs != 0 && !(self == isize::MIN && rhs == -1) && v >= 0 && v as int < if rhs > 0 {
+                rhs as int
+            } else {
+                -(rhs as int)
+            },
+        }
+    {
+        if rhs == 0 || self == isize::MIN && rhs == -1 {
             return None;
         }
         return Some(self.rem_euclid(rhs));
     }
     /// `-self`, with MIN giving MAX.
-    pub const fn saturating_neg(self: isize) isize {
-        if self == -((~0usize >> 1) as isize) - 1 {
-            return (~0usize >> 1) as isize;
+    pub const fn saturating_neg(self: isize) isize
+        ensures |r| self == isize::MIN ==> r == isize::MAX
+        ensures |r| self != isize::MIN ==> r as int == -(self as int)
+    {
+        if self == isize::MIN {
+            return isize::MAX;
         }
         return -self;
     }
     /// `|self|`, with MIN giving MAX.
-    pub const fn saturating_abs(self: isize) isize {
-        if self == -((~0usize >> 1) as isize) - 1 {
-            return (~0usize >> 1) as isize;
+    pub const fn saturating_abs(self: isize) isize
+        ensures |r| self == isize::MIN ==> r == isize::MAX
+        ensures |r| self != isize::MIN ==> r >= 0 && r as int == if self < 0 {
+            -(self as int)
+        } else {
+            self as int
+        }
+    {
+        if self == isize::MIN {
+            return isize::MAX;
         }
         return self.wrapping_abs();
     }
     /// `self / rhs`, with MIN / -1 giving MAX. Traps on a zero divisor.
-    pub const fn saturating_div(self: isize, rhs: isize) isize {
-        if self == -((~0usize >> 1) as isize) - 1 && rhs == -1 {
-            return (~0usize >> 1) as isize;
+    pub const fn saturating_div(self: isize, rhs: isize) isize
+        panics if rhs == 0
+        ensures |r| self == isize::MIN && rhs == -1 ==> r == isize::MAX
+        ensures |r| !(self == isize::MIN && rhs == -1) ==> r == self / rhs
+    {
+        if self == isize::MIN && rhs == -1 {
+            return isize::MAX;
         }
         return self / rhs;
     }
     /// `self` raised to `exp`, clamped to [MIN, MAX].
-    pub const fn saturating_pow(self: isize, exp: u32) isize {
+    pub const fn saturating_pow(self: isize, exp: u32) isize
+        ensures |r| pow_int(self as int, exp as int) < isize::MIN as int ==> r == isize::MIN
+        ensures |r| pow_int(self as int, exp as int) > isize::MAX as int ==> r == isize::MAX
+        ensures |r| isize::MIN as int <= pow_int(self as int, exp as int) && pow_int(self as int, exp as int) <= isize::MAX as int ==> r as int == pow_int(
+            self as int,
+            exp as int,
+        )
+    {
         let (r, o) = self.overflowing_pow(exp);
         if !o {
             return r;
         }
+        pow_int_sign(self as int, exp as int);
+        assert (exp & 1) as int == exp as int % 2 by {};
         if self < 0 && (exp & 1) == 1 {
-            return -((~0usize >> 1) as isize) - 1;
+            return isize::MIN;
         }
-        return (~0usize >> 1) as isize;
+        return isize::MAX;
     }
 }
 
@@ -3956,7 +6068,9 @@ extend u8 {
         return (unsafe sc_popcount64(self)) as usize;
     }
     /// True for exactly one set bit (0 is not a power of two).
-    pub const fn is_power_of_two(self: u8) bool {
+    pub const fn is_power_of_two(self: u8) bool
+        ensures |r| r == (self != 0 && (self & self - 1) == 0)
+    {
         return self != 0 && (self & self - 1) == 0;
     }
     /// The smaller of the two.
@@ -4008,21 +6122,35 @@ extend u8 {
         return (unsafe sc_wshr64(self, n & 7)) as u8;
     }
     /// The wrapped sum and whether `self + rhs` overflows.
-    pub const fn overflowing_add(self: u8, rhs: u8) (u8, bool) {
+    pub const fn overflowing_add(self: u8, rhs: u8) (u8, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs) && r.1 == self as int + rhs as int > u8::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let r = self.wrapping_add(rhs);
         return (r, r < self);
     }
     /// The wrapped difference and whether `self - rhs` overflows.
-    pub const fn overflowing_sub(self: u8, rhs: u8) (u8, bool) {
+    pub const fn overflowing_sub(self: u8, rhs: u8) (u8, bool)
+        ensures |r| r.0 == self.wrapping_sub(rhs) && r.1 == self < rhs
+        ensures |r| !r.1 ==> r.0 as int == self as int - rhs as int
+    {
         return (self.wrapping_sub(rhs), rhs > self);
     }
     /// The wrapped product and whether `self * rhs` overflows.
-    pub const fn overflowing_mul(self: u8, rhs: u8) (u8, bool) {
+    pub const fn overflowing_mul(self: u8, rhs: u8) (u8, bool)
+        ensures |r| r.0 == self.wrapping_mul(rhs) && r.1 == self as int * rhs as int > u8::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == self as int * rhs as int
+    {
         let p = unsafe sc_wmul64(self, rhs); // exact: the operands are narrow
-        return (p as u8, p > 255);
+        return (p as u8, p > u8::MAX as u64);
     }
     /// `self + rhs`, or None when it overflows.
-    pub const fn checked_add(self: u8, rhs: u8) Option<u8> {
+    pub const fn checked_add(self: u8, rhs: u8) Option<u8>
+        ensures |r| switch r {
+            None => self as int + rhs as int > u8::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
             return None;
@@ -4030,7 +6158,12 @@ extend u8 {
         return Some(r);
     }
     /// `self - rhs`, or None when it overflows.
-    pub const fn checked_sub(self: u8, rhs: u8) Option<u8> {
+    pub const fn checked_sub(self: u8, rhs: u8) Option<u8>
+        ensures |r| switch r {
+            None => self < rhs,
+            Some(v) => v as int == self as int - rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if o {
             return None;
@@ -4038,7 +6171,12 @@ extend u8 {
         return Some(r);
     }
     /// `self * rhs`, or None when it overflows.
-    pub const fn checked_mul(self: u8, rhs: u8) Option<u8> {
+    pub const fn checked_mul(self: u8, rhs: u8) Option<u8>
+        ensures |r| switch r {
+            None => self as int * rhs as int > u8::MAX as int,
+            Some(v) => v as int == self as int * rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
             return None;
@@ -4046,60 +6184,94 @@ extend u8 {
         return Some(r);
     }
     /// `self / rhs`, or None for a zero divisor.
-    pub const fn checked_div(self: u8, rhs: u8) Option<u8> {
+    pub const fn checked_div(self: u8, rhs: u8) Option<u8>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self / rhs,
+        }
+    {
         if rhs == 0 {
             return None;
         }
         return Some(self / rhs);
     }
     /// `self % rhs`, or None for a zero divisor.
-    pub const fn checked_rem(self: u8, rhs: u8) Option<u8> {
+    pub const fn checked_rem(self: u8, rhs: u8) Option<u8>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self % rhs,
+        }
+    {
         if rhs == 0 {
             return None;
         }
         return Some(self % rhs);
     }
     /// `-self`, or None unless `self` is 0.
-    pub const fn checked_neg(self: u8) Option<u8> {
+    pub const fn checked_neg(self: u8) Option<u8>
+        ensures |r| switch r {
+            None => self != 0,
+            Some(v) => self == 0 && v == 0,
+        }
+    {
         if self != 0 {
             return None;
         }
         return Some(0);
     }
     /// `self << n`, or None when `n` is at least the width.
-    pub const fn checked_shl(self: u8, n: u32) Option<u8> {
+    pub const fn checked_shl(self: u8, n: u32) Option<u8>
+        ensures |r| switch r {
+            None => n >= 8,
+            Some(v) => n < 8 && v == self.wrapping_shl(n),
+        }
+    {
         if n >= 8 {
             return None;
         }
         return Some(self.wrapping_shl(n));
     }
     /// `self >> n`, or None when `n` is at least the width.
-    pub const fn checked_shr(self: u8, n: u32) Option<u8> {
+    pub const fn checked_shr(self: u8, n: u32) Option<u8>
+        ensures |r| switch r {
+            None => n >= 8,
+            Some(v) => n < 8 && v == self.wrapping_shr(n),
+        }
+    {
         if n >= 8 {
             return None;
         }
         return Some(self.wrapping_shr(n));
     }
     /// `self + rhs`, clamped to MAX.
-    pub const fn saturating_add(self: u8, rhs: u8) u8 {
+    pub const fn saturating_add(self: u8, rhs: u8) u8
+        ensures |r| self as int + rhs as int > u8::MAX as int ==> r == u8::MAX
+        ensures |r| self as int + rhs as int <= u8::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
-            return 255;
+            return u8::MAX;
         }
         return r;
     }
     /// `self - rhs`, clamped to 0.
-    pub const fn saturating_sub(self: u8, rhs: u8) u8 {
+    pub const fn saturating_sub(self: u8, rhs: u8) u8
+        ensures |r| self < rhs ==> r == 0
+        ensures |r| self >= rhs ==> r as int == self as int - rhs as int
+    {
         if rhs > self {
             return 0;
         }
         return self.wrapping_sub(rhs);
     }
     /// `self * rhs`, clamped to MAX.
-    pub const fn saturating_mul(self: u8, rhs: u8) u8 {
+    pub const fn saturating_mul(self: u8, rhs: u8) u8
+        ensures |r| self as int * rhs as int > u8::MAX as int ==> r == u8::MAX
+        ensures |r| self as int * rhs as int <= u8::MAX as int ==> r as int == self as int * rhs as int
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
-            return 255;
+            return u8::MAX;
         }
         return r;
     }
@@ -4193,18 +6365,51 @@ extend u8 {
     }
     /// The smallest power of two not below `self` (1 for 0). Above the largest power of two it traps
     /// with overflow checks and gives 0 without.
-    pub const fn next_power_of_two(self: u8) u8 {
+    pub const fn next_power_of_two(self: u8) u8
+        panics if self > 128
+        ensures |r| self <= 128 ==> r.is_power_of_two() && r >= self && (self <= 1 ==> r == 1) && (self > 1 ==> r as int < 2 * self as int)
+    {
         if self <= 1 {
             return 1;
         }
-        return (255 >> (self - 1).leading_zeros() as u8) + 1;
+        let x = self - 1;
+        let lz = x.leading_zeros() as u32;
+        let e = 8 - 1 - lz;
+        shr_eq_one_pow2(x, e);
+        pow_int_2_widths();
+        let m = 255u8 >> lz as u8;
+        if lz > 0 {
+            all_ones_shr_u8_ok(lz);
+            assert pow_int(2, (8 - lz) as int) == 2 * pow_int(2, e as int) by {};
+            return m + 1;
+        }
+        assert pow_int(2, e as int) == 128 as int by {};
+        return m + 1;
     }
     /// The smallest power of two not below `self` (1 for 0), or None when it does not fit.
-    pub const fn checked_next_power_of_two(self: u8) Option<u8> {
+    pub const fn checked_next_power_of_two(self: u8) Option<u8>
+        panics if false
+        ensures |r| switch r {
+            None => self > 128,
+            Some(v) => self <= 128 && v.is_power_of_two() && v >= self && (self <= 1 ==> v == 1) && (self > 1 ==> v as int < 2 * self as int),
+        }
+    {
         if self <= 1 {
             return Some(1);
         }
-        return (255u8 >> (self - 1).leading_zeros() as u8).checked_add(1);
+        let x = self - 1;
+        let lz = x.leading_zeros() as u32;
+        let e = 8 - 1 - lz;
+        shr_eq_one_pow2(x, e);
+        pow_int_2_widths();
+        let m = 255u8 >> lz as u8;
+        if lz == 0 {
+            assert pow_int(2, e as int) == 128 as int by {};
+            return m.checked_add(1);
+        }
+        all_ones_shr_u8_ok(lz);
+        assert pow_int(2, (8 - lz) as int) == 2 * pow_int(2, e as int) by {};
+        return m.checked_add(1);
     }
     /// `self` raised to `exp` (1 for `exp` 0); overflow traps with overflow checks and wraps without.
     pub const fn pow(self: u8, exp: u32) u8 {
@@ -4233,21 +6438,32 @@ extend u8 {
         return r as u8;
     }
     /// The floor of log2(self). Panics when `self` is 0.
-    pub const fn ilog2(self: u8) u32 {
+    pub const fn ilog2(self: u8) u32
+        panics if self == 0
+        ensures |r| r < 8 && pow_int(2, r as int) <= self as int && self as int < pow_int(2, r as int + 1)
+    {
         if self == 0 {
             panic("argument of integer logarithm must be positive");
         }
-        return 7 - self.leading_zeros() as u32;
+        let r = 8 - 1 - self.leading_zeros() as u32;
+        shr_eq_one_pow2(self, r);
+        return r;
     }
     /// The floor of log10(self). Panics when `self` is 0.
-    pub const fn ilog10(self: u8) u32 {
+    pub const fn ilog10(self: u8) u32
+        panics if self == 0
+        ensures |r| pow_int(10, r as int) <= self as int && self as int < pow_int(10, r as int + 1)
+    {
         if self == 0 {
             panic("argument of integer logarithm must be positive");
         }
         return ilog10_u64(self);
     }
     /// The floor of the logarithm of `self` in `base`. Panics when `base` is below 2 or `self` is 0.
-    pub const fn ilog(self: u8, base: u8) u32 {
+    pub const fn ilog(self: u8, base: u8) u32
+        panics if base < 2 || self == 0
+        ensures |r| pow_int(base as int, r as int) <= self as int && self as int < pow_int(base as int, r as int + 1)
+    {
         if base < 2 {
             panic("base of integer logarithm must be at least 2");
         }
@@ -4268,8 +6484,12 @@ extend u8 {
         return (self & rhs) + ((self ^ rhs) >> 1);
     }
     /// `self / rhs` rounded up. Traps on a zero divisor.
-    pub const fn div_ceil(self: u8, rhs: u8) u8 {
+    pub const fn div_ceil(self: u8, rhs: u8) u8
+        panics if rhs == 0
+        ensures |r| r as int == (self as int + rhs as int - 1) / rhs as int
+    {
         let q = self / rhs;
+        div_ceil_eq(self as int, rhs as int);
         if self % rhs > 0 {
             return q + 1;
         }
@@ -4277,15 +6497,30 @@ extend u8 {
     }
     /// The smallest multiple of `rhs` not below `self`. Traps on a zero `rhs`; overflow traps with
     /// overflow checks and wraps without.
-    pub const fn next_multiple_of(self: u8, rhs: u8) u8 {
+    pub const fn next_multiple_of(self: u8, rhs: u8) u8
+        panics if rhs == 0 || self % rhs != 0 && self as int + (rhs - self % rhs) as int > u8::MAX as int
+        ensures |r| rhs != 0 && (self % rhs == 0 || self as int + (rhs - self % rhs) as int <= u8::MAX as int) ==> r >= self && r % rhs == 0 && r as int - self as int < rhs as int
+    {
         let r = self % rhs;
         if r == 0 {
             return self;
         }
-        return self + (rhs - r);
+        let d = rhs - r;
+        let res = self + d;
+        if self <= u8::MAX - d {
+            mul_mod_zero((self / rhs) as int + 1, rhs as int);
+            assert res as int == ((self / rhs) as int + 1) * rhs as int by {};
+        }
+        return res;
     }
     /// The smallest multiple of `rhs` not below `self`, or None for a zero `rhs` or on overflow.
-    pub const fn checked_next_multiple_of(self: u8, rhs: u8) Option<u8> {
+    pub const fn checked_next_multiple_of(self: u8, rhs: u8) Option<u8>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self % rhs != 0 && self as int + (rhs - self % rhs) as int > u8::MAX as int,
+            Some(v) => rhs != 0 && v >= self && v % rhs == 0 && v as int - self as int < rhs as int,
+        }
+    {
         if rhs == 0 {
             return None;
         }
@@ -4293,10 +6528,24 @@ extend u8 {
         if r == 0 {
             return Some(self);
         }
-        return self.checked_add(rhs - r);
+        let res = self.checked_add(rhs - r);
+        switch res {
+            Some(v) => {
+                mul_mod_zero((self / rhs) as int + 1, rhs as int);
+                assert v as int == ((self / rhs) as int + 1) * rhs as int by {};
+            },
+            None => {},
+        }
+        return res;
     }
     /// True when `self` is a multiple of `rhs`; for a zero `rhs`, only 0 is.
-    pub const fn is_multiple_of(self: u8, rhs: u8) bool {
+    pub const fn is_multiple_of(self: u8, rhs: u8) bool
+        ensures |r| r == if rhs == 0 {
+            self == 0
+        } else {
+            self % rhs == 0
+        }
+    {
         if rhs == 0 {
             return self == 0;
         }
@@ -4352,43 +6601,77 @@ extend u8 {
         return self.wrapping_add(rhs as u8);
     }
     /// `0 - self` modulo 2^N and whether `self` is nonzero.
-    pub const fn overflowing_neg(self: u8) (u8, bool) {
+    pub const fn overflowing_neg(self: u8) (u8, bool)
+        ensures |r| r.0 == self.wrapping_neg() && r.1 == (self != 0)
+        ensures |r| !r.1 ==> r.0 == 0
+    {
         return (self.wrapping_neg(), self != 0);
     }
     /// `self.wrapping_shl(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shl(self: u8, n: u32) (u8, bool) {
+    pub const fn overflowing_shl(self: u8, n: u32) (u8, bool)
+        ensures |r| r.0 == self.wrapping_shl(n) && r.1 == n >= 8
+    {
         return (self.wrapping_shl(n), n >= 8);
     }
     /// `self.wrapping_shr(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shr(self: u8, n: u32) (u8, bool) {
+    pub const fn overflowing_shr(self: u8, n: u32) (u8, bool)
+        ensures |r| r.0 == self.wrapping_shr(n) && r.1 == n >= 8
+    {
         return (self.wrapping_shr(n), n >= 8);
     }
     /// `self / rhs` and false: unsigned division never overflows. Traps on a zero divisor.
-    pub const fn overflowing_div(self: u8, rhs: u8) (u8, bool) {
+    pub const fn overflowing_div(self: u8, rhs: u8) (u8, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self / rhs && !r.1
+    {
         return (self / rhs, false);
     }
     /// `self % rhs` and false: unsigned remainder never overflows. Traps on a zero divisor.
-    pub const fn overflowing_rem(self: u8, rhs: u8) (u8, bool) {
+    pub const fn overflowing_rem(self: u8, rhs: u8) (u8, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self % rhs && !r.1
+    {
         return (self % rhs, false);
     }
     /// `self / rhs` and false. Traps on a zero divisor.
-    pub const fn overflowing_div_euclid(self: u8, rhs: u8) (u8, bool) {
+    pub const fn overflowing_div_euclid(self: u8, rhs: u8) (u8, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self / rhs && !r.1
+    {
         return (self / rhs, false);
     }
     /// `self % rhs` and false. Traps on a zero divisor.
-    pub const fn overflowing_rem_euclid(self: u8, rhs: u8) (u8, bool) {
+    pub const fn overflowing_rem_euclid(self: u8, rhs: u8) (u8, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self % rhs && !r.1
+    {
         return (self % rhs, false);
     }
     /// `self` raised to `exp` modulo 2^N and whether the exact power overflows.
-    pub const fn overflowing_pow(self: u8, exp: u32) (u8, bool) {
+    pub const fn overflowing_pow(self: u8, exp: u32) (u8, bool)
+        ensures |r| r.1 == pow_int(self as int, exp as int) > u8::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == pow_int(self as int, exp as int)
+    {
         if exp == 0 {
+            assert pow_int(self as int, 0) == 1 by {};
             return (1, false);
         }
         let mut base = self;
         let mut acc: u8 = 1;
         let mut e = exp;
         let mut o = false;
-        while e > 1 {
+        while e > 1
+            invariant e >= 1
+            invariant !o ==> self != 0 ==> acc >= 1 && base >= 1
+            invariant !o ==> self == 0 ==> base == 0
+            invariant !o ==> acc as int * pow_int(base as int, e as int) == pow_int(self as int, exp as int)
+            invariant o ==> pow_int(self as int, exp as int) > u8::MAX as int
+            decreases e
+        {
+            let was_o = o;
+            let old_acc = acc;
+            let old_base = base;
+            let old_e = e;
             if (e & 1) == 1 {
                 let (r, ro) = acc.overflowing_mul(base);
                 acc = r;
@@ -4398,17 +6681,41 @@ extend u8 {
             let (sq, so) = base.overflowing_mul(base);
             base = sq;
             o = o || so;
+            if !was_o {
+                assert (old_e & 1) as int == old_e as int % 2 && e as int == old_e as int / 2 by {};
+                if o {
+                    pow_int_upow_ovf(old_acc as int, old_base as int, old_e as int, u8::MAX as int);
+                } else {
+                    pow_int_sq_step(old_acc as int, old_base as int, old_e as int);
+                    if self != 0 {
+                        assert old_acc >= 1 && old_base >= 1 by {};
+                        assert old_base as int * old_base as int >= 1 by {};
+                        assert old_acc as int * old_base as int >= 1 by {};
+                    }
+                }
+            }
         }
         let (r, ro) = acc.overflowing_mul(base);
+        assert pow_int(base as int, 0) == 1 && pow_int(base as int, 1) == base as int by {};
+        assert acc as int * pow_int(base as int, 1) == acc as int * base as int by {};
         return (r, o || ro);
     }
     /// `self + rhs` modulo 2^N for a signed `rhs`, and whether the exact sum leaves [0, MAX].
-    pub const fn overflowing_add_signed(self: u8, rhs: i8) (u8, bool) {
+    pub const fn overflowing_add_signed(self: u8, rhs: i8) (u8, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs as u8)
+        ensures |r| r.1 == (self as int + rhs as int < 0 || self as int + rhs as int > u8::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs as u8);
         return (r, o != rhs < 0);
     }
     /// `self` raised to `exp`, or None when it overflows.
-    pub const fn checked_pow(self: u8, exp: u32) Option<u8> {
+    pub const fn checked_pow(self: u8, exp: u32) Option<u8>
+        ensures |r| switch r {
+            None => pow_int(self as int, exp as int) > u8::MAX as int,
+            Some(v) => v as int == pow_int(self as int, exp as int),
+        }
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
             return None;
@@ -4416,36 +6723,75 @@ extend u8 {
         return Some(r);
     }
     /// The floor of log2(self), or None for 0.
-    pub const fn checked_ilog2(self: u8) Option<u32> {
+    pub const fn checked_ilog2(self: u8) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self == 0,
+            Some(v) => self > 0 && v < 8 && pow_int(2, v as int) <= self as int && self as int < pow_int(
+                2,
+                v as int + 1,
+            ),
+        }
+    {
         if self == 0 {
             return None;
         }
         return Some(self.ilog2());
     }
     /// The floor of log10(self), or None for 0.
-    pub const fn checked_ilog10(self: u8) Option<u32> {
+    pub const fn checked_ilog10(self: u8) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self == 0,
+            Some(v) => self > 0 && pow_int(10, v as int) <= self as int && self as int < pow_int(10, v as int + 1),
+        }
+    {
         if self == 0 {
             return None;
         }
         return Some(ilog10_u64(self));
     }
     /// The floor of the logarithm of `self` in `base`, or None when `base` is below 2 or `self` is 0.
-    pub const fn checked_ilog(self: u8, base: u8) Option<u32> {
+    pub const fn checked_ilog(self: u8, base: u8) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => base < 2 || self == 0,
+            Some(v) => base >= 2 && self > 0 && pow_int(base as int, v as int) <= self as int && self as int < pow_int(
+                base as int,
+                v as int + 1,
+            ),
+        }
+    {
         if base < 2 || self == 0 {
             return None;
         }
         return Some(ilog_u64(self, base));
     }
     /// `self / rhs`, or None for a zero divisor.
-    pub const fn checked_div_euclid(self: u8, rhs: u8) Option<u8> {
+    pub const fn checked_div_euclid(self: u8, rhs: u8) Option<u8>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self / rhs,
+        }
+    {
         return self.checked_div(rhs);
     }
     /// `self % rhs`, or None for a zero divisor.
-    pub const fn checked_rem_euclid(self: u8, rhs: u8) Option<u8> {
+    pub const fn checked_rem_euclid(self: u8, rhs: u8) Option<u8>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self % rhs,
+        }
+    {
         return self.checked_rem(rhs);
     }
     /// `self + rhs` for a signed `rhs`, or None when the sum leaves [0, MAX].
-    pub const fn checked_add_signed(self: u8, rhs: i8) Option<u8> {
+    pub const fn checked_add_signed(self: u8, rhs: i8) Option<u8>
+        ensures |r| switch r {
+            None => self as int + rhs as int < 0 || self as int + rhs as int > u8::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add_signed(rhs);
         if o {
             return None;
@@ -4453,25 +6799,35 @@ extend u8 {
         return Some(r);
     }
     /// `self / rhs`: unsigned division never saturates. Traps on a zero divisor.
-    pub const fn saturating_div(self: u8, rhs: u8) u8 {
+    pub const fn saturating_div(self: u8, rhs: u8) u8
+        panics if rhs == 0
+        ensures |r| r == self / rhs
+    {
         return self / rhs;
     }
     /// `self` raised to `exp`, clamped to MAX.
-    pub const fn saturating_pow(self: u8, exp: u32) u8 {
+    pub const fn saturating_pow(self: u8, exp: u32) u8
+        ensures |r| pow_int(self as int, exp as int) > u8::MAX as int ==> r == u8::MAX
+        ensures |r| pow_int(self as int, exp as int) <= u8::MAX as int ==> r as int == pow_int(self as int, exp as int)
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
-            return 255;
+            return u8::MAX;
         }
         return r;
     }
     /// `self + rhs` for a signed `rhs`, clamped to [0, MAX].
-    pub const fn saturating_add_signed(self: u8, rhs: i8) u8 {
+    pub const fn saturating_add_signed(self: u8, rhs: i8) u8
+        ensures |r| self as int + rhs as int < 0 ==> r == 0
+        ensures |r| self as int + rhs as int > u8::MAX as int ==> r == u8::MAX
+        ensures |r| 0 <= self as int + rhs as int && self as int + rhs as int <= u8::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs as u8);
         if o == rhs < 0 {
             return r;
         }
         if o {
-            return 255;
+            return u8::MAX;
         }
         return 0;
     }
@@ -4554,7 +6910,9 @@ extend u16 {
         return (unsafe sc_popcount64(self)) as usize;
     }
     /// True for exactly one set bit (0 is not a power of two).
-    pub const fn is_power_of_two(self: u16) bool {
+    pub const fn is_power_of_two(self: u16) bool
+        ensures |r| r == (self != 0 && (self & self - 1) == 0)
+    {
         return self != 0 && (self & self - 1) == 0;
     }
     /// The smaller of the two.
@@ -4606,21 +6964,35 @@ extend u16 {
         return (unsafe sc_wshr64(self, n & 15)) as u16;
     }
     /// The wrapped sum and whether `self + rhs` overflows.
-    pub const fn overflowing_add(self: u16, rhs: u16) (u16, bool) {
+    pub const fn overflowing_add(self: u16, rhs: u16) (u16, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs) && r.1 == self as int + rhs as int > u16::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let r = self.wrapping_add(rhs);
         return (r, r < self);
     }
     /// The wrapped difference and whether `self - rhs` overflows.
-    pub const fn overflowing_sub(self: u16, rhs: u16) (u16, bool) {
+    pub const fn overflowing_sub(self: u16, rhs: u16) (u16, bool)
+        ensures |r| r.0 == self.wrapping_sub(rhs) && r.1 == self < rhs
+        ensures |r| !r.1 ==> r.0 as int == self as int - rhs as int
+    {
         return (self.wrapping_sub(rhs), rhs > self);
     }
     /// The wrapped product and whether `self * rhs` overflows.
-    pub const fn overflowing_mul(self: u16, rhs: u16) (u16, bool) {
+    pub const fn overflowing_mul(self: u16, rhs: u16) (u16, bool)
+        ensures |r| r.0 == self.wrapping_mul(rhs) && r.1 == self as int * rhs as int > u16::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == self as int * rhs as int
+    {
         let p = unsafe sc_wmul64(self, rhs); // exact: the operands are narrow
-        return (p as u16, p > 65535);
+        return (p as u16, p > u16::MAX as u64);
     }
     /// `self + rhs`, or None when it overflows.
-    pub const fn checked_add(self: u16, rhs: u16) Option<u16> {
+    pub const fn checked_add(self: u16, rhs: u16) Option<u16>
+        ensures |r| switch r {
+            None => self as int + rhs as int > u16::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
             return None;
@@ -4628,7 +7000,12 @@ extend u16 {
         return Some(r);
     }
     /// `self - rhs`, or None when it overflows.
-    pub const fn checked_sub(self: u16, rhs: u16) Option<u16> {
+    pub const fn checked_sub(self: u16, rhs: u16) Option<u16>
+        ensures |r| switch r {
+            None => self < rhs,
+            Some(v) => v as int == self as int - rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if o {
             return None;
@@ -4636,7 +7013,12 @@ extend u16 {
         return Some(r);
     }
     /// `self * rhs`, or None when it overflows.
-    pub const fn checked_mul(self: u16, rhs: u16) Option<u16> {
+    pub const fn checked_mul(self: u16, rhs: u16) Option<u16>
+        ensures |r| switch r {
+            None => self as int * rhs as int > u16::MAX as int,
+            Some(v) => v as int == self as int * rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
             return None;
@@ -4644,60 +7026,94 @@ extend u16 {
         return Some(r);
     }
     /// `self / rhs`, or None for a zero divisor.
-    pub const fn checked_div(self: u16, rhs: u16) Option<u16> {
+    pub const fn checked_div(self: u16, rhs: u16) Option<u16>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self / rhs,
+        }
+    {
         if rhs == 0 {
             return None;
         }
         return Some(self / rhs);
     }
     /// `self % rhs`, or None for a zero divisor.
-    pub const fn checked_rem(self: u16, rhs: u16) Option<u16> {
+    pub const fn checked_rem(self: u16, rhs: u16) Option<u16>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self % rhs,
+        }
+    {
         if rhs == 0 {
             return None;
         }
         return Some(self % rhs);
     }
     /// `-self`, or None unless `self` is 0.
-    pub const fn checked_neg(self: u16) Option<u16> {
+    pub const fn checked_neg(self: u16) Option<u16>
+        ensures |r| switch r {
+            None => self != 0,
+            Some(v) => self == 0 && v == 0,
+        }
+    {
         if self != 0 {
             return None;
         }
         return Some(0);
     }
     /// `self << n`, or None when `n` is at least the width.
-    pub const fn checked_shl(self: u16, n: u32) Option<u16> {
+    pub const fn checked_shl(self: u16, n: u32) Option<u16>
+        ensures |r| switch r {
+            None => n >= 16,
+            Some(v) => n < 16 && v == self.wrapping_shl(n),
+        }
+    {
         if n >= 16 {
             return None;
         }
         return Some(self.wrapping_shl(n));
     }
     /// `self >> n`, or None when `n` is at least the width.
-    pub const fn checked_shr(self: u16, n: u32) Option<u16> {
+    pub const fn checked_shr(self: u16, n: u32) Option<u16>
+        ensures |r| switch r {
+            None => n >= 16,
+            Some(v) => n < 16 && v == self.wrapping_shr(n),
+        }
+    {
         if n >= 16 {
             return None;
         }
         return Some(self.wrapping_shr(n));
     }
     /// `self + rhs`, clamped to MAX.
-    pub const fn saturating_add(self: u16, rhs: u16) u16 {
+    pub const fn saturating_add(self: u16, rhs: u16) u16
+        ensures |r| self as int + rhs as int > u16::MAX as int ==> r == u16::MAX
+        ensures |r| self as int + rhs as int <= u16::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
-            return 65535;
+            return u16::MAX;
         }
         return r;
     }
     /// `self - rhs`, clamped to 0.
-    pub const fn saturating_sub(self: u16, rhs: u16) u16 {
+    pub const fn saturating_sub(self: u16, rhs: u16) u16
+        ensures |r| self < rhs ==> r == 0
+        ensures |r| self >= rhs ==> r as int == self as int - rhs as int
+    {
         if rhs > self {
             return 0;
         }
         return self.wrapping_sub(rhs);
     }
     /// `self * rhs`, clamped to MAX.
-    pub const fn saturating_mul(self: u16, rhs: u16) u16 {
+    pub const fn saturating_mul(self: u16, rhs: u16) u16
+        ensures |r| self as int * rhs as int > u16::MAX as int ==> r == u16::MAX
+        ensures |r| self as int * rhs as int <= u16::MAX as int ==> r as int == self as int * rhs as int
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
-            return 65535;
+            return u16::MAX;
         }
         return r;
     }
@@ -4792,18 +7208,51 @@ extend u16 {
     }
     /// The smallest power of two not below `self` (1 for 0). Above the largest power of two it traps
     /// with overflow checks and gives 0 without.
-    pub const fn next_power_of_two(self: u16) u16 {
+    pub const fn next_power_of_two(self: u16) u16
+        panics if self > 32768
+        ensures |r| self <= 32768 ==> r.is_power_of_two() && r >= self && (self <= 1 ==> r == 1) && (self > 1 ==> r as int < 2 * self as int)
+    {
         if self <= 1 {
             return 1;
         }
-        return (65535 >> (self - 1).leading_zeros() as u16) + 1;
+        let x = self - 1;
+        let lz = x.leading_zeros() as u32;
+        let e = 16 - 1 - lz;
+        shr_eq_one_pow2(x, e);
+        pow_int_2_widths();
+        let m = 65535u16 >> lz as u16;
+        if lz > 0 {
+            all_ones_shr_u16_ok(lz);
+            assert pow_int(2, (16 - lz) as int) == 2 * pow_int(2, e as int) by {};
+            return m + 1;
+        }
+        assert pow_int(2, e as int) == 32768 as int by {};
+        return m + 1;
     }
     /// The smallest power of two not below `self` (1 for 0), or None when it does not fit.
-    pub const fn checked_next_power_of_two(self: u16) Option<u16> {
+    pub const fn checked_next_power_of_two(self: u16) Option<u16>
+        panics if false
+        ensures |r| switch r {
+            None => self > 32768,
+            Some(v) => self <= 32768 && v.is_power_of_two() && v >= self && (self <= 1 ==> v == 1) && (self > 1 ==> v as int < 2 * self as int),
+        }
+    {
         if self <= 1 {
             return Some(1);
         }
-        return (65535u16 >> (self - 1).leading_zeros() as u16).checked_add(1);
+        let x = self - 1;
+        let lz = x.leading_zeros() as u32;
+        let e = 16 - 1 - lz;
+        shr_eq_one_pow2(x, e);
+        pow_int_2_widths();
+        let m = 65535u16 >> lz as u16;
+        if lz == 0 {
+            assert pow_int(2, e as int) == 32768 as int by {};
+            return m.checked_add(1);
+        }
+        all_ones_shr_u16_ok(lz);
+        assert pow_int(2, (16 - lz) as int) == 2 * pow_int(2, e as int) by {};
+        return m.checked_add(1);
     }
     /// `self` raised to `exp` (1 for `exp` 0); overflow traps with overflow checks and wraps without.
     pub const fn pow(self: u16, exp: u32) u16 {
@@ -4832,21 +7281,32 @@ extend u16 {
         return r as u16;
     }
     /// The floor of log2(self). Panics when `self` is 0.
-    pub const fn ilog2(self: u16) u32 {
+    pub const fn ilog2(self: u16) u32
+        panics if self == 0
+        ensures |r| r < 16 && pow_int(2, r as int) <= self as int && self as int < pow_int(2, r as int + 1)
+    {
         if self == 0 {
             panic("argument of integer logarithm must be positive");
         }
-        return 15 - self.leading_zeros() as u32;
+        let r = 16 - 1 - self.leading_zeros() as u32;
+        shr_eq_one_pow2(self, r);
+        return r;
     }
     /// The floor of log10(self). Panics when `self` is 0.
-    pub const fn ilog10(self: u16) u32 {
+    pub const fn ilog10(self: u16) u32
+        panics if self == 0
+        ensures |r| pow_int(10, r as int) <= self as int && self as int < pow_int(10, r as int + 1)
+    {
         if self == 0 {
             panic("argument of integer logarithm must be positive");
         }
         return ilog10_u64(self);
     }
     /// The floor of the logarithm of `self` in `base`. Panics when `base` is below 2 or `self` is 0.
-    pub const fn ilog(self: u16, base: u16) u32 {
+    pub const fn ilog(self: u16, base: u16) u32
+        panics if base < 2 || self == 0
+        ensures |r| pow_int(base as int, r as int) <= self as int && self as int < pow_int(base as int, r as int + 1)
+    {
         if base < 2 {
             panic("base of integer logarithm must be at least 2");
         }
@@ -4867,7 +7327,10 @@ extend u16 {
         return (self & rhs) + ((self ^ rhs) >> 1);
     }
     /// `self / rhs` rounded up. Traps on a zero divisor.
-    pub const fn div_ceil(self: u16, rhs: u16) u16 {
+    pub const fn div_ceil(self: u16, rhs: u16) u16
+        panics if rhs == 0
+        ensures |r| r as int == (self as int + rhs as int - 1) / rhs as int
+    {
         let q = self / rhs;
         if self % rhs > 0 {
             return q + 1;
@@ -4876,15 +7339,30 @@ extend u16 {
     }
     /// The smallest multiple of `rhs` not below `self`. Traps on a zero `rhs`; overflow traps with
     /// overflow checks and wraps without.
-    pub const fn next_multiple_of(self: u16, rhs: u16) u16 {
+    pub const fn next_multiple_of(self: u16, rhs: u16) u16
+        panics if rhs == 0 || self % rhs != 0 && self as int + (rhs - self % rhs) as int > u16::MAX as int
+        ensures |r| rhs != 0 && (self % rhs == 0 || self as int + (rhs - self % rhs) as int <= u16::MAX as int) ==> r >= self && r % rhs == 0 && r as int - self as int < rhs as int
+    {
         let r = self % rhs;
         if r == 0 {
             return self;
         }
-        return self + (rhs - r);
+        let d = rhs - r;
+        let res = self + d;
+        if self <= u16::MAX - d {
+            mul_mod_zero((self / rhs) as int + 1, rhs as int);
+            assert res as int == ((self / rhs) as int + 1) * rhs as int by {};
+        }
+        return res;
     }
     /// The smallest multiple of `rhs` not below `self`, or None for a zero `rhs` or on overflow.
-    pub const fn checked_next_multiple_of(self: u16, rhs: u16) Option<u16> {
+    pub const fn checked_next_multiple_of(self: u16, rhs: u16) Option<u16>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self % rhs != 0 && self as int + (rhs - self % rhs) as int > u16::MAX as int,
+            Some(v) => rhs != 0 && v >= self && v % rhs == 0 && v as int - self as int < rhs as int,
+        }
+    {
         if rhs == 0 {
             return None;
         }
@@ -4892,10 +7370,24 @@ extend u16 {
         if r == 0 {
             return Some(self);
         }
-        return self.checked_add(rhs - r);
+        let res = self.checked_add(rhs - r);
+        switch res {
+            Some(v) => {
+                mul_mod_zero((self / rhs) as int + 1, rhs as int);
+                assert v as int == ((self / rhs) as int + 1) * rhs as int by {};
+            },
+            None => {},
+        }
+        return res;
     }
     /// True when `self` is a multiple of `rhs`; for a zero `rhs`, only 0 is.
-    pub const fn is_multiple_of(self: u16, rhs: u16) bool {
+    pub const fn is_multiple_of(self: u16, rhs: u16) bool
+        ensures |r| r == if rhs == 0 {
+            self == 0
+        } else {
+            self % rhs == 0
+        }
+    {
         if rhs == 0 {
             return self == 0;
         }
@@ -4951,43 +7443,77 @@ extend u16 {
         return self.wrapping_add(rhs as u16);
     }
     /// `0 - self` modulo 2^N and whether `self` is nonzero.
-    pub const fn overflowing_neg(self: u16) (u16, bool) {
+    pub const fn overflowing_neg(self: u16) (u16, bool)
+        ensures |r| r.0 == self.wrapping_neg() && r.1 == (self != 0)
+        ensures |r| !r.1 ==> r.0 == 0
+    {
         return (self.wrapping_neg(), self != 0);
     }
     /// `self.wrapping_shl(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shl(self: u16, n: u32) (u16, bool) {
+    pub const fn overflowing_shl(self: u16, n: u32) (u16, bool)
+        ensures |r| r.0 == self.wrapping_shl(n) && r.1 == n >= 16
+    {
         return (self.wrapping_shl(n), n >= 16);
     }
     /// `self.wrapping_shr(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shr(self: u16, n: u32) (u16, bool) {
+    pub const fn overflowing_shr(self: u16, n: u32) (u16, bool)
+        ensures |r| r.0 == self.wrapping_shr(n) && r.1 == n >= 16
+    {
         return (self.wrapping_shr(n), n >= 16);
     }
     /// `self / rhs` and false: unsigned division never overflows. Traps on a zero divisor.
-    pub const fn overflowing_div(self: u16, rhs: u16) (u16, bool) {
+    pub const fn overflowing_div(self: u16, rhs: u16) (u16, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self / rhs && !r.1
+    {
         return (self / rhs, false);
     }
     /// `self % rhs` and false: unsigned remainder never overflows. Traps on a zero divisor.
-    pub const fn overflowing_rem(self: u16, rhs: u16) (u16, bool) {
+    pub const fn overflowing_rem(self: u16, rhs: u16) (u16, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self % rhs && !r.1
+    {
         return (self % rhs, false);
     }
     /// `self / rhs` and false. Traps on a zero divisor.
-    pub const fn overflowing_div_euclid(self: u16, rhs: u16) (u16, bool) {
+    pub const fn overflowing_div_euclid(self: u16, rhs: u16) (u16, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self / rhs && !r.1
+    {
         return (self / rhs, false);
     }
     /// `self % rhs` and false. Traps on a zero divisor.
-    pub const fn overflowing_rem_euclid(self: u16, rhs: u16) (u16, bool) {
+    pub const fn overflowing_rem_euclid(self: u16, rhs: u16) (u16, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self % rhs && !r.1
+    {
         return (self % rhs, false);
     }
     /// `self` raised to `exp` modulo 2^N and whether the exact power overflows.
-    pub const fn overflowing_pow(self: u16, exp: u32) (u16, bool) {
+    pub const fn overflowing_pow(self: u16, exp: u32) (u16, bool)
+        ensures |r| r.1 == pow_int(self as int, exp as int) > u16::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == pow_int(self as int, exp as int)
+    {
         if exp == 0 {
+            assert pow_int(self as int, 0) == 1 by {};
             return (1, false);
         }
         let mut base = self;
         let mut acc: u16 = 1;
         let mut e = exp;
         let mut o = false;
-        while e > 1 {
+        while e > 1
+            invariant e >= 1
+            invariant !o ==> self != 0 ==> acc >= 1 && base >= 1
+            invariant !o ==> self == 0 ==> base == 0
+            invariant !o ==> acc as int * pow_int(base as int, e as int) == pow_int(self as int, exp as int)
+            invariant o ==> pow_int(self as int, exp as int) > u16::MAX as int
+            decreases e
+        {
+            let was_o = o;
+            let old_acc = acc;
+            let old_base = base;
+            let old_e = e;
             if (e & 1) == 1 {
                 let (r, ro) = acc.overflowing_mul(base);
                 acc = r;
@@ -4997,17 +7523,41 @@ extend u16 {
             let (sq, so) = base.overflowing_mul(base);
             base = sq;
             o = o || so;
+            if !was_o {
+                assert (old_e & 1) as int == old_e as int % 2 && e as int == old_e as int / 2 by {};
+                if o {
+                    pow_int_upow_ovf(old_acc as int, old_base as int, old_e as int, u16::MAX as int);
+                } else {
+                    pow_int_sq_step(old_acc as int, old_base as int, old_e as int);
+                    if self != 0 {
+                        assert old_acc >= 1 && old_base >= 1 by {};
+                        assert old_base as int * old_base as int >= 1 by {};
+                        assert old_acc as int * old_base as int >= 1 by {};
+                    }
+                }
+            }
         }
         let (r, ro) = acc.overflowing_mul(base);
+        assert pow_int(base as int, 0) == 1 && pow_int(base as int, 1) == base as int by {};
+        assert acc as int * pow_int(base as int, 1) == acc as int * base as int by {};
         return (r, o || ro);
     }
     /// `self + rhs` modulo 2^N for a signed `rhs`, and whether the exact sum leaves [0, MAX].
-    pub const fn overflowing_add_signed(self: u16, rhs: i16) (u16, bool) {
+    pub const fn overflowing_add_signed(self: u16, rhs: i16) (u16, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs as u16)
+        ensures |r| r.1 == (self as int + rhs as int < 0 || self as int + rhs as int > u16::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs as u16);
         return (r, o != rhs < 0);
     }
     /// `self` raised to `exp`, or None when it overflows.
-    pub const fn checked_pow(self: u16, exp: u32) Option<u16> {
+    pub const fn checked_pow(self: u16, exp: u32) Option<u16>
+        ensures |r| switch r {
+            None => pow_int(self as int, exp as int) > u16::MAX as int,
+            Some(v) => v as int == pow_int(self as int, exp as int),
+        }
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
             return None;
@@ -5015,36 +7565,75 @@ extend u16 {
         return Some(r);
     }
     /// The floor of log2(self), or None for 0.
-    pub const fn checked_ilog2(self: u16) Option<u32> {
+    pub const fn checked_ilog2(self: u16) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self == 0,
+            Some(v) => self > 0 && v < 16 && pow_int(2, v as int) <= self as int && self as int < pow_int(
+                2,
+                v as int + 1,
+            ),
+        }
+    {
         if self == 0 {
             return None;
         }
         return Some(self.ilog2());
     }
     /// The floor of log10(self), or None for 0.
-    pub const fn checked_ilog10(self: u16) Option<u32> {
+    pub const fn checked_ilog10(self: u16) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self == 0,
+            Some(v) => self > 0 && pow_int(10, v as int) <= self as int && self as int < pow_int(10, v as int + 1),
+        }
+    {
         if self == 0 {
             return None;
         }
         return Some(ilog10_u64(self));
     }
     /// The floor of the logarithm of `self` in `base`, or None when `base` is below 2 or `self` is 0.
-    pub const fn checked_ilog(self: u16, base: u16) Option<u32> {
+    pub const fn checked_ilog(self: u16, base: u16) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => base < 2 || self == 0,
+            Some(v) => base >= 2 && self > 0 && pow_int(base as int, v as int) <= self as int && self as int < pow_int(
+                base as int,
+                v as int + 1,
+            ),
+        }
+    {
         if base < 2 || self == 0 {
             return None;
         }
         return Some(ilog_u64(self, base));
     }
     /// `self / rhs`, or None for a zero divisor.
-    pub const fn checked_div_euclid(self: u16, rhs: u16) Option<u16> {
+    pub const fn checked_div_euclid(self: u16, rhs: u16) Option<u16>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self / rhs,
+        }
+    {
         return self.checked_div(rhs);
     }
     /// `self % rhs`, or None for a zero divisor.
-    pub const fn checked_rem_euclid(self: u16, rhs: u16) Option<u16> {
+    pub const fn checked_rem_euclid(self: u16, rhs: u16) Option<u16>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self % rhs,
+        }
+    {
         return self.checked_rem(rhs);
     }
     /// `self + rhs` for a signed `rhs`, or None when the sum leaves [0, MAX].
-    pub const fn checked_add_signed(self: u16, rhs: i16) Option<u16> {
+    pub const fn checked_add_signed(self: u16, rhs: i16) Option<u16>
+        ensures |r| switch r {
+            None => self as int + rhs as int < 0 || self as int + rhs as int > u16::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add_signed(rhs);
         if o {
             return None;
@@ -5052,25 +7641,35 @@ extend u16 {
         return Some(r);
     }
     /// `self / rhs`: unsigned division never saturates. Traps on a zero divisor.
-    pub const fn saturating_div(self: u16, rhs: u16) u16 {
+    pub const fn saturating_div(self: u16, rhs: u16) u16
+        panics if rhs == 0
+        ensures |r| r == self / rhs
+    {
         return self / rhs;
     }
     /// `self` raised to `exp`, clamped to MAX.
-    pub const fn saturating_pow(self: u16, exp: u32) u16 {
+    pub const fn saturating_pow(self: u16, exp: u32) u16
+        ensures |r| pow_int(self as int, exp as int) > u16::MAX as int ==> r == u16::MAX
+        ensures |r| pow_int(self as int, exp as int) <= u16::MAX as int ==> r as int == pow_int(self as int, exp as int)
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
-            return 65535;
+            return u16::MAX;
         }
         return r;
     }
     /// `self + rhs` for a signed `rhs`, clamped to [0, MAX].
-    pub const fn saturating_add_signed(self: u16, rhs: i16) u16 {
+    pub const fn saturating_add_signed(self: u16, rhs: i16) u16
+        ensures |r| self as int + rhs as int < 0 ==> r == 0
+        ensures |r| self as int + rhs as int > u16::MAX as int ==> r == u16::MAX
+        ensures |r| 0 <= self as int + rhs as int && self as int + rhs as int <= u16::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs as u16);
         if o == rhs < 0 {
             return r;
         }
         if o {
-            return 65535;
+            return u16::MAX;
         }
         return 0;
     }
@@ -5096,7 +7695,9 @@ extend u32 {
         return (unsafe sc_popcount64(self)) as usize;
     }
     /// True for exactly one set bit (0 is not a power of two).
-    pub const fn is_power_of_two(self: u32) bool {
+    pub const fn is_power_of_two(self: u32) bool
+        ensures |r| r == (self != 0 && (self & self - 1) == 0)
+    {
         return self != 0 && (self & self - 1) == 0;
     }
     /// The smaller of the two.
@@ -5148,21 +7749,35 @@ extend u32 {
         return (unsafe sc_wshr64(self, n & 31)) as u32;
     }
     /// The wrapped sum and whether `self + rhs` overflows.
-    pub const fn overflowing_add(self: u32, rhs: u32) (u32, bool) {
+    pub const fn overflowing_add(self: u32, rhs: u32) (u32, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs) && r.1 == self as int + rhs as int > u32::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let r = self.wrapping_add(rhs);
         return (r, r < self);
     }
     /// The wrapped difference and whether `self - rhs` overflows.
-    pub const fn overflowing_sub(self: u32, rhs: u32) (u32, bool) {
+    pub const fn overflowing_sub(self: u32, rhs: u32) (u32, bool)
+        ensures |r| r.0 == self.wrapping_sub(rhs) && r.1 == self < rhs
+        ensures |r| !r.1 ==> r.0 as int == self as int - rhs as int
+    {
         return (self.wrapping_sub(rhs), rhs > self);
     }
     /// The wrapped product and whether `self * rhs` overflows.
-    pub const fn overflowing_mul(self: u32, rhs: u32) (u32, bool) {
+    pub const fn overflowing_mul(self: u32, rhs: u32) (u32, bool)
+        ensures |r| r.0 == self.wrapping_mul(rhs) && r.1 == self as int * rhs as int > u32::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == self as int * rhs as int
+    {
         let p = unsafe sc_wmul64(self, rhs); // exact: the operands are narrow
-        return (p as u32, p > 4294967295);
+        return (p as u32, p > u32::MAX as u64);
     }
     /// `self + rhs`, or None when it overflows.
-    pub const fn checked_add(self: u32, rhs: u32) Option<u32> {
+    pub const fn checked_add(self: u32, rhs: u32) Option<u32>
+        ensures |r| switch r {
+            None => self as int + rhs as int > u32::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
             return None;
@@ -5170,7 +7785,12 @@ extend u32 {
         return Some(r);
     }
     /// `self - rhs`, or None when it overflows.
-    pub const fn checked_sub(self: u32, rhs: u32) Option<u32> {
+    pub const fn checked_sub(self: u32, rhs: u32) Option<u32>
+        ensures |r| switch r {
+            None => self < rhs,
+            Some(v) => v as int == self as int - rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if o {
             return None;
@@ -5178,7 +7798,12 @@ extend u32 {
         return Some(r);
     }
     /// `self * rhs`, or None when it overflows.
-    pub const fn checked_mul(self: u32, rhs: u32) Option<u32> {
+    pub const fn checked_mul(self: u32, rhs: u32) Option<u32>
+        ensures |r| switch r {
+            None => self as int * rhs as int > u32::MAX as int,
+            Some(v) => v as int == self as int * rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
             return None;
@@ -5186,60 +7811,94 @@ extend u32 {
         return Some(r);
     }
     /// `self / rhs`, or None for a zero divisor.
-    pub const fn checked_div(self: u32, rhs: u32) Option<u32> {
+    pub const fn checked_div(self: u32, rhs: u32) Option<u32>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self / rhs,
+        }
+    {
         if rhs == 0 {
             return None;
         }
         return Some(self / rhs);
     }
     /// `self % rhs`, or None for a zero divisor.
-    pub const fn checked_rem(self: u32, rhs: u32) Option<u32> {
+    pub const fn checked_rem(self: u32, rhs: u32) Option<u32>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self % rhs,
+        }
+    {
         if rhs == 0 {
             return None;
         }
         return Some(self % rhs);
     }
     /// `-self`, or None unless `self` is 0.
-    pub const fn checked_neg(self: u32) Option<u32> {
+    pub const fn checked_neg(self: u32) Option<u32>
+        ensures |r| switch r {
+            None => self != 0,
+            Some(v) => self == 0 && v == 0,
+        }
+    {
         if self != 0 {
             return None;
         }
         return Some(0);
     }
     /// `self << n`, or None when `n` is at least the width.
-    pub const fn checked_shl(self: u32, n: u32) Option<u32> {
+    pub const fn checked_shl(self: u32, n: u32) Option<u32>
+        ensures |r| switch r {
+            None => n >= 32,
+            Some(v) => n < 32 && v == self.wrapping_shl(n),
+        }
+    {
         if n >= 32 {
             return None;
         }
         return Some(self.wrapping_shl(n));
     }
     /// `self >> n`, or None when `n` is at least the width.
-    pub const fn checked_shr(self: u32, n: u32) Option<u32> {
+    pub const fn checked_shr(self: u32, n: u32) Option<u32>
+        ensures |r| switch r {
+            None => n >= 32,
+            Some(v) => n < 32 && v == self.wrapping_shr(n),
+        }
+    {
         if n >= 32 {
             return None;
         }
         return Some(self.wrapping_shr(n));
     }
     /// `self + rhs`, clamped to MAX.
-    pub const fn saturating_add(self: u32, rhs: u32) u32 {
+    pub const fn saturating_add(self: u32, rhs: u32) u32
+        ensures |r| self as int + rhs as int > u32::MAX as int ==> r == u32::MAX
+        ensures |r| self as int + rhs as int <= u32::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
-            return 4294967295;
+            return u32::MAX;
         }
         return r;
     }
     /// `self - rhs`, clamped to 0.
-    pub const fn saturating_sub(self: u32, rhs: u32) u32 {
+    pub const fn saturating_sub(self: u32, rhs: u32) u32
+        ensures |r| self < rhs ==> r == 0
+        ensures |r| self >= rhs ==> r as int == self as int - rhs as int
+    {
         if rhs > self {
             return 0;
         }
         return self.wrapping_sub(rhs);
     }
     /// `self * rhs`, clamped to MAX.
-    pub const fn saturating_mul(self: u32, rhs: u32) u32 {
+    pub const fn saturating_mul(self: u32, rhs: u32) u32
+        ensures |r| self as int * rhs as int > u32::MAX as int ==> r == u32::MAX
+        ensures |r| self as int * rhs as int <= u32::MAX as int ==> r as int == self as int * rhs as int
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
-            return 4294967295;
+            return u32::MAX;
         }
         return r;
     }
@@ -5335,18 +7994,51 @@ extend u32 {
     }
     /// The smallest power of two not below `self` (1 for 0). Above the largest power of two it traps
     /// with overflow checks and gives 0 without.
-    pub const fn next_power_of_two(self: u32) u32 {
+    pub const fn next_power_of_two(self: u32) u32
+        panics if self > 2147483648
+        ensures |r| self <= 2147483648 ==> r.is_power_of_two() && r >= self && (self <= 1 ==> r == 1) && (self > 1 ==> r as int < 2 * self as int)
+    {
         if self <= 1 {
             return 1;
         }
-        return (4294967295 >> (self - 1).leading_zeros() as u32) + 1;
+        let x = self - 1;
+        let lz = x.leading_zeros() as u32;
+        let e = 32 - 1 - lz;
+        shr_eq_one_pow2(x, e);
+        pow_int_2_widths();
+        let m = ~0u32 >> lz;
+        if lz > 0 {
+            all_ones_shr_u32_ok(lz);
+            assert pow_int(2, (32 - lz) as int) == 2 * pow_int(2, e as int) by {};
+            return m + 1;
+        }
+        assert pow_int(2, e as int) == 2147483648 as int by {};
+        return m + 1;
     }
     /// The smallest power of two not below `self` (1 for 0), or None when it does not fit.
-    pub const fn checked_next_power_of_two(self: u32) Option<u32> {
+    pub const fn checked_next_power_of_two(self: u32) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self > 2147483648,
+            Some(v) => self <= 2147483648 && v.is_power_of_two() && v >= self && (self <= 1 ==> v == 1) && (self > 1 ==> v as int < 2 * self as int),
+        }
+    {
         if self <= 1 {
             return Some(1);
         }
-        return (4294967295u32 >> (self - 1).leading_zeros() as u32).checked_add(1);
+        let x = self - 1;
+        let lz = x.leading_zeros() as u32;
+        let e = 32 - 1 - lz;
+        shr_eq_one_pow2(x, e);
+        pow_int_2_widths();
+        let m = 4294967295u32 >> lz;
+        if lz == 0 {
+            assert pow_int(2, e as int) == 2147483648 as int by {};
+            return m.checked_add(1);
+        }
+        all_ones_shr_u32_ok(lz);
+        assert pow_int(2, (32 - lz) as int) == 2 * pow_int(2, e as int) by {};
+        return m.checked_add(1);
     }
     /// `self` raised to `exp` (1 for `exp` 0); overflow traps with overflow checks and wraps without.
     pub const fn pow(self: u32, exp: u32) u32 {
@@ -5379,21 +8071,32 @@ extend u32 {
         return unsafe y.to_int_unchecked::<u32>();
     }
     /// The floor of log2(self). Panics when `self` is 0.
-    pub const fn ilog2(self: u32) u32 {
+    pub const fn ilog2(self: u32) u32
+        panics if self == 0
+        ensures |r| r < 32 && pow_int(2, r as int) <= self as int && self as int < pow_int(2, r as int + 1)
+    {
         if self == 0 {
             panic("argument of integer logarithm must be positive");
         }
-        return 31 - self.leading_zeros() as u32;
+        let r = 32 - 1 - self.leading_zeros() as u32;
+        shr_eq_one_pow2(self, r);
+        return r;
     }
     /// The floor of log10(self). Panics when `self` is 0.
-    pub const fn ilog10(self: u32) u32 {
+    pub const fn ilog10(self: u32) u32
+        panics if self == 0
+        ensures |r| pow_int(10, r as int) <= self as int && self as int < pow_int(10, r as int + 1)
+    {
         if self == 0 {
             panic("argument of integer logarithm must be positive");
         }
         return ilog10_u64(self);
     }
     /// The floor of the logarithm of `self` in `base`. Panics when `base` is below 2 or `self` is 0.
-    pub const fn ilog(self: u32, base: u32) u32 {
+    pub const fn ilog(self: u32, base: u32) u32
+        panics if base < 2 || self == 0
+        ensures |r| pow_int(base as int, r as int) <= self as int && self as int < pow_int(base as int, r as int + 1)
+    {
         if base < 2 {
             panic("base of integer logarithm must be at least 2");
         }
@@ -5414,7 +8117,10 @@ extend u32 {
         return (self & rhs) + ((self ^ rhs) >> 1);
     }
     /// `self / rhs` rounded up. Traps on a zero divisor.
-    pub const fn div_ceil(self: u32, rhs: u32) u32 {
+    pub const fn div_ceil(self: u32, rhs: u32) u32
+        panics if rhs == 0
+        ensures |r| r as int == (self as int + rhs as int - 1) / rhs as int
+    {
         let q = self / rhs;
         if self % rhs > 0 {
             return q + 1;
@@ -5423,15 +8129,30 @@ extend u32 {
     }
     /// The smallest multiple of `rhs` not below `self`. Traps on a zero `rhs`; overflow traps with
     /// overflow checks and wraps without.
-    pub const fn next_multiple_of(self: u32, rhs: u32) u32 {
+    pub const fn next_multiple_of(self: u32, rhs: u32) u32
+        panics if rhs == 0 || self % rhs != 0 && self as int + (rhs - self % rhs) as int > u32::MAX as int
+        ensures |r| rhs != 0 && (self % rhs == 0 || self as int + (rhs - self % rhs) as int <= u32::MAX as int) ==> r >= self && r % rhs == 0 && r as int - self as int < rhs as int
+    {
         let r = self % rhs;
         if r == 0 {
             return self;
         }
-        return self + (rhs - r);
+        let d = rhs - r;
+        let res = self + d;
+        if self <= u32::MAX - d {
+            mul_mod_zero((self / rhs) as int + 1, rhs as int);
+            assert res as int == ((self / rhs) as int + 1) * rhs as int by {};
+        }
+        return res;
     }
     /// The smallest multiple of `rhs` not below `self`, or None for a zero `rhs` or on overflow.
-    pub const fn checked_next_multiple_of(self: u32, rhs: u32) Option<u32> {
+    pub const fn checked_next_multiple_of(self: u32, rhs: u32) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self % rhs != 0 && self as int + (rhs - self % rhs) as int > u32::MAX as int,
+            Some(v) => rhs != 0 && v >= self && v % rhs == 0 && v as int - self as int < rhs as int,
+        }
+    {
         if rhs == 0 {
             return None;
         }
@@ -5439,10 +8160,24 @@ extend u32 {
         if r == 0 {
             return Some(self);
         }
-        return self.checked_add(rhs - r);
+        let res = self.checked_add(rhs - r);
+        switch res {
+            Some(v) => {
+                mul_mod_zero((self / rhs) as int + 1, rhs as int);
+                assert v as int == ((self / rhs) as int + 1) * rhs as int by {};
+            },
+            None => {},
+        }
+        return res;
     }
     /// True when `self` is a multiple of `rhs`; for a zero `rhs`, only 0 is.
-    pub const fn is_multiple_of(self: u32, rhs: u32) bool {
+    pub const fn is_multiple_of(self: u32, rhs: u32) bool
+        ensures |r| r == if rhs == 0 {
+            self == 0
+        } else {
+            self % rhs == 0
+        }
+    {
         if rhs == 0 {
             return self == 0;
         }
@@ -5498,43 +8233,77 @@ extend u32 {
         return self.wrapping_add(rhs as u32);
     }
     /// `0 - self` modulo 2^N and whether `self` is nonzero.
-    pub const fn overflowing_neg(self: u32) (u32, bool) {
+    pub const fn overflowing_neg(self: u32) (u32, bool)
+        ensures |r| r.0 == self.wrapping_neg() && r.1 == (self != 0)
+        ensures |r| !r.1 ==> r.0 == 0
+    {
         return (self.wrapping_neg(), self != 0);
     }
     /// `self.wrapping_shl(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shl(self: u32, n: u32) (u32, bool) {
+    pub const fn overflowing_shl(self: u32, n: u32) (u32, bool)
+        ensures |r| r.0 == self.wrapping_shl(n) && r.1 == n >= 32
+    {
         return (self.wrapping_shl(n), n >= 32);
     }
     /// `self.wrapping_shr(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shr(self: u32, n: u32) (u32, bool) {
+    pub const fn overflowing_shr(self: u32, n: u32) (u32, bool)
+        ensures |r| r.0 == self.wrapping_shr(n) && r.1 == n >= 32
+    {
         return (self.wrapping_shr(n), n >= 32);
     }
     /// `self / rhs` and false: unsigned division never overflows. Traps on a zero divisor.
-    pub const fn overflowing_div(self: u32, rhs: u32) (u32, bool) {
+    pub const fn overflowing_div(self: u32, rhs: u32) (u32, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self / rhs && !r.1
+    {
         return (self / rhs, false);
     }
     /// `self % rhs` and false: unsigned remainder never overflows. Traps on a zero divisor.
-    pub const fn overflowing_rem(self: u32, rhs: u32) (u32, bool) {
+    pub const fn overflowing_rem(self: u32, rhs: u32) (u32, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self % rhs && !r.1
+    {
         return (self % rhs, false);
     }
     /// `self / rhs` and false. Traps on a zero divisor.
-    pub const fn overflowing_div_euclid(self: u32, rhs: u32) (u32, bool) {
+    pub const fn overflowing_div_euclid(self: u32, rhs: u32) (u32, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self / rhs && !r.1
+    {
         return (self / rhs, false);
     }
     /// `self % rhs` and false. Traps on a zero divisor.
-    pub const fn overflowing_rem_euclid(self: u32, rhs: u32) (u32, bool) {
+    pub const fn overflowing_rem_euclid(self: u32, rhs: u32) (u32, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self % rhs && !r.1
+    {
         return (self % rhs, false);
     }
     /// `self` raised to `exp` modulo 2^N and whether the exact power overflows.
-    pub const fn overflowing_pow(self: u32, exp: u32) (u32, bool) {
+    pub const fn overflowing_pow(self: u32, exp: u32) (u32, bool)
+        ensures |r| r.1 == pow_int(self as int, exp as int) > u32::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == pow_int(self as int, exp as int)
+    {
         if exp == 0 {
+            assert pow_int(self as int, 0) == 1 by {};
             return (1, false);
         }
         let mut base = self;
         let mut acc: u32 = 1;
         let mut e = exp;
         let mut o = false;
-        while e > 1 {
+        while e > 1
+            invariant e >= 1
+            invariant !o ==> self != 0 ==> acc >= 1 && base >= 1
+            invariant !o ==> self == 0 ==> base == 0
+            invariant !o ==> acc as int * pow_int(base as int, e as int) == pow_int(self as int, exp as int)
+            invariant o ==> pow_int(self as int, exp as int) > u32::MAX as int
+            decreases e
+        {
+            let was_o = o;
+            let old_acc = acc;
+            let old_base = base;
+            let old_e = e;
             if (e & 1) == 1 {
                 let (r, ro) = acc.overflowing_mul(base);
                 acc = r;
@@ -5544,17 +8313,41 @@ extend u32 {
             let (sq, so) = base.overflowing_mul(base);
             base = sq;
             o = o || so;
+            if !was_o {
+                assert (old_e & 1) as int == old_e as int % 2 && e as int == old_e as int / 2 by {};
+                if o {
+                    pow_int_upow_ovf(old_acc as int, old_base as int, old_e as int, u32::MAX as int);
+                } else {
+                    pow_int_sq_step(old_acc as int, old_base as int, old_e as int);
+                    if self != 0 {
+                        assert old_acc >= 1 && old_base >= 1 by {};
+                        assert old_base as int * old_base as int >= 1 by {};
+                        assert old_acc as int * old_base as int >= 1 by {};
+                    }
+                }
+            }
         }
         let (r, ro) = acc.overflowing_mul(base);
+        assert pow_int(base as int, 0) == 1 && pow_int(base as int, 1) == base as int by {};
+        assert acc as int * pow_int(base as int, 1) == acc as int * base as int by {};
         return (r, o || ro);
     }
     /// `self + rhs` modulo 2^N for a signed `rhs`, and whether the exact sum leaves [0, MAX].
-    pub const fn overflowing_add_signed(self: u32, rhs: i32) (u32, bool) {
+    pub const fn overflowing_add_signed(self: u32, rhs: i32) (u32, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs as u32)
+        ensures |r| r.1 == (self as int + rhs as int < 0 || self as int + rhs as int > u32::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs as u32);
         return (r, o != rhs < 0);
     }
     /// `self` raised to `exp`, or None when it overflows.
-    pub const fn checked_pow(self: u32, exp: u32) Option<u32> {
+    pub const fn checked_pow(self: u32, exp: u32) Option<u32>
+        ensures |r| switch r {
+            None => pow_int(self as int, exp as int) > u32::MAX as int,
+            Some(v) => v as int == pow_int(self as int, exp as int),
+        }
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
             return None;
@@ -5562,36 +8355,75 @@ extend u32 {
         return Some(r);
     }
     /// The floor of log2(self), or None for 0.
-    pub const fn checked_ilog2(self: u32) Option<u32> {
+    pub const fn checked_ilog2(self: u32) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self == 0,
+            Some(v) => self > 0 && v < 32 && pow_int(2, v as int) <= self as int && self as int < pow_int(
+                2,
+                v as int + 1,
+            ),
+        }
+    {
         if self == 0 {
             return None;
         }
         return Some(self.ilog2());
     }
     /// The floor of log10(self), or None for 0.
-    pub const fn checked_ilog10(self: u32) Option<u32> {
+    pub const fn checked_ilog10(self: u32) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self == 0,
+            Some(v) => self > 0 && pow_int(10, v as int) <= self as int && self as int < pow_int(10, v as int + 1),
+        }
+    {
         if self == 0 {
             return None;
         }
         return Some(ilog10_u64(self));
     }
     /// The floor of the logarithm of `self` in `base`, or None when `base` is below 2 or `self` is 0.
-    pub const fn checked_ilog(self: u32, base: u32) Option<u32> {
+    pub const fn checked_ilog(self: u32, base: u32) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => base < 2 || self == 0,
+            Some(v) => base >= 2 && self > 0 && pow_int(base as int, v as int) <= self as int && self as int < pow_int(
+                base as int,
+                v as int + 1,
+            ),
+        }
+    {
         if base < 2 || self == 0 {
             return None;
         }
         return Some(ilog_u64(self, base));
     }
     /// `self / rhs`, or None for a zero divisor.
-    pub const fn checked_div_euclid(self: u32, rhs: u32) Option<u32> {
+    pub const fn checked_div_euclid(self: u32, rhs: u32) Option<u32>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self / rhs,
+        }
+    {
         return self.checked_div(rhs);
     }
     /// `self % rhs`, or None for a zero divisor.
-    pub const fn checked_rem_euclid(self: u32, rhs: u32) Option<u32> {
+    pub const fn checked_rem_euclid(self: u32, rhs: u32) Option<u32>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self % rhs,
+        }
+    {
         return self.checked_rem(rhs);
     }
     /// `self + rhs` for a signed `rhs`, or None when the sum leaves [0, MAX].
-    pub const fn checked_add_signed(self: u32, rhs: i32) Option<u32> {
+    pub const fn checked_add_signed(self: u32, rhs: i32) Option<u32>
+        ensures |r| switch r {
+            None => self as int + rhs as int < 0 || self as int + rhs as int > u32::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add_signed(rhs);
         if o {
             return None;
@@ -5599,25 +8431,35 @@ extend u32 {
         return Some(r);
     }
     /// `self / rhs`: unsigned division never saturates. Traps on a zero divisor.
-    pub const fn saturating_div(self: u32, rhs: u32) u32 {
+    pub const fn saturating_div(self: u32, rhs: u32) u32
+        panics if rhs == 0
+        ensures |r| r == self / rhs
+    {
         return self / rhs;
     }
     /// `self` raised to `exp`, clamped to MAX.
-    pub const fn saturating_pow(self: u32, exp: u32) u32 {
+    pub const fn saturating_pow(self: u32, exp: u32) u32
+        ensures |r| pow_int(self as int, exp as int) > u32::MAX as int ==> r == u32::MAX
+        ensures |r| pow_int(self as int, exp as int) <= u32::MAX as int ==> r as int == pow_int(self as int, exp as int)
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
-            return 4294967295;
+            return u32::MAX;
         }
         return r;
     }
     /// `self + rhs` for a signed `rhs`, clamped to [0, MAX].
-    pub const fn saturating_add_signed(self: u32, rhs: i32) u32 {
+    pub const fn saturating_add_signed(self: u32, rhs: i32) u32
+        ensures |r| self as int + rhs as int < 0 ==> r == 0
+        ensures |r| self as int + rhs as int > u32::MAX as int ==> r == u32::MAX
+        ensures |r| 0 <= self as int + rhs as int && self as int + rhs as int <= u32::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs as u32);
         if o == rhs < 0 {
             return r;
         }
         if o {
-            return 4294967295;
+            return u32::MAX;
         }
         return 0;
     }
@@ -5631,19 +8473,30 @@ extend u64 {
     /// The width in bits.
     pub const BITS: u32 = 64;
     /// Zero bits below the lowest set bit (64 for zero).
-    pub const fn trailing_zeros(self: u64) usize {
+    pub const fn trailing_zeros(self: u64) usize
+        ensures |r| r <= 64 && self == 0 == (r == 64)
+        ensures |r| self != 0 ==> (self >> r as u64 & 1u64) == 1u64 && self >> r as u64 << r as u64 == self
+    {
         return (unsafe sc_ctz64(self)) as usize;
     }
     /// Zero bits above the highest set bit (64 for zero).
-    pub const fn leading_zeros(self: u64) usize {
+    pub const fn leading_zeros(self: u64) usize
+        ensures |r| r <= 64 && self == 0 == (r == 64)
+        ensures |r| self != 0 ==> self << r as u64 >= 0x8000000000000000u64 && self << r as u64 >> r as u64 == self
+    {
         return (unsafe sc_clz64(self)) as usize;
     }
     /// Number of set bits.
-    pub const fn count_ones(self: u64) usize {
+    pub const fn count_ones(self: u64) usize
+        ensures |r| r <= 64 && self == 0 == (r == 0) && self == 0xFFFFFFFFFFFFFFFFu64 == (r == 64)
+        ensures |r| 1 <= r && r <= 63 ==> self >= (1u64 << r as u64) - 1
+    {
         return (unsafe sc_popcount64(self)) as usize;
     }
     /// True for exactly one set bit (0 is not a power of two).
-    pub const fn is_power_of_two(self: u64) bool {
+    pub const fn is_power_of_two(self: u64) bool
+        ensures |r| r == (self != 0 && (self & self - 1) == 0)
+    {
         return self != 0 && (self & self - 1) == 0;
     }
     /// The smaller of the two.
@@ -5687,28 +8540,46 @@ extend u64 {
         return unsafe sc_wsub64(0, self);
     }
     /// `self << (n % N)`: the count wraps at the width.
-    pub const fn wrapping_shl(self: u64, n: u32) u64 {
+    pub const fn wrapping_shl(self: u64, n: u32) u64
+        ensures |r| r == self << (n & 63) as u64
+    {
         return unsafe sc_wshl64(self, n & 63);
     }
     /// `self >> (n % N)`: the count wraps at the width.
-    pub const fn wrapping_shr(self: u64, n: u32) u64 {
+    pub const fn wrapping_shr(self: u64, n: u32) u64
+        ensures |r| r == self >> (n & 63) as u64
+    {
         return unsafe sc_wshr64(self, n & 63);
     }
     /// The wrapped sum and whether `self + rhs` overflows.
-    pub const fn overflowing_add(self: u64, rhs: u64) (u64, bool) {
+    pub const fn overflowing_add(self: u64, rhs: u64) (u64, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs) && r.1 == self as int + rhs as int > u64::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let r = self.wrapping_add(rhs);
         return (r, r < self);
     }
     /// The wrapped difference and whether `self - rhs` overflows.
-    pub const fn overflowing_sub(self: u64, rhs: u64) (u64, bool) {
+    pub const fn overflowing_sub(self: u64, rhs: u64) (u64, bool)
+        ensures |r| r.0 == self.wrapping_sub(rhs) && r.1 == self < rhs
+        ensures |r| !r.1 ==> r.0 as int == self as int - rhs as int
+    {
         return (self.wrapping_sub(rhs), rhs > self);
     }
     /// The wrapped product and whether `self * rhs` overflows.
-    pub const fn overflowing_mul(self: u64, rhs: u64) (u64, bool) {
+    pub const fn overflowing_mul(self: u64, rhs: u64) (u64, bool)
+        ensures |r| r.0 == self.wrapping_mul(rhs) && r.1 == self as int * rhs as int > u64::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == self as int * rhs as int
+    {
         return (self.wrapping_mul(rhs), unsafe sc_mulo_u64(self, rhs));
     }
     /// `self + rhs`, or None when it overflows.
-    pub const fn checked_add(self: u64, rhs: u64) Option<u64> {
+    pub const fn checked_add(self: u64, rhs: u64) Option<u64>
+        ensures |r| switch r {
+            None => self as int + rhs as int > u64::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
             return None;
@@ -5716,7 +8587,12 @@ extend u64 {
         return Some(r);
     }
     /// `self - rhs`, or None when it overflows.
-    pub const fn checked_sub(self: u64, rhs: u64) Option<u64> {
+    pub const fn checked_sub(self: u64, rhs: u64) Option<u64>
+        ensures |r| switch r {
+            None => self < rhs,
+            Some(v) => v as int == self as int - rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if o {
             return None;
@@ -5724,7 +8600,12 @@ extend u64 {
         return Some(r);
     }
     /// `self * rhs`, or None when it overflows.
-    pub const fn checked_mul(self: u64, rhs: u64) Option<u64> {
+    pub const fn checked_mul(self: u64, rhs: u64) Option<u64>
+        ensures |r| switch r {
+            None => self as int * rhs as int > u64::MAX as int,
+            Some(v) => v as int == self as int * rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
             return None;
@@ -5732,60 +8613,94 @@ extend u64 {
         return Some(r);
     }
     /// `self / rhs`, or None for a zero divisor.
-    pub const fn checked_div(self: u64, rhs: u64) Option<u64> {
+    pub const fn checked_div(self: u64, rhs: u64) Option<u64>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self / rhs,
+        }
+    {
         if rhs == 0 {
             return None;
         }
         return Some(self / rhs);
     }
     /// `self % rhs`, or None for a zero divisor.
-    pub const fn checked_rem(self: u64, rhs: u64) Option<u64> {
+    pub const fn checked_rem(self: u64, rhs: u64) Option<u64>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self % rhs,
+        }
+    {
         if rhs == 0 {
             return None;
         }
         return Some(self % rhs);
     }
     /// `-self`, or None unless `self` is 0.
-    pub const fn checked_neg(self: u64) Option<u64> {
+    pub const fn checked_neg(self: u64) Option<u64>
+        ensures |r| switch r {
+            None => self != 0,
+            Some(v) => self == 0 && v == 0,
+        }
+    {
         if self != 0 {
             return None;
         }
         return Some(0);
     }
     /// `self << n`, or None when `n` is at least the width.
-    pub const fn checked_shl(self: u64, n: u32) Option<u64> {
+    pub const fn checked_shl(self: u64, n: u32) Option<u64>
+        ensures |r| switch r {
+            None => n >= 64,
+            Some(v) => n < 64 && v == self.wrapping_shl(n),
+        }
+    {
         if n >= 64 {
             return None;
         }
         return Some(self.wrapping_shl(n));
     }
     /// `self >> n`, or None when `n` is at least the width.
-    pub const fn checked_shr(self: u64, n: u32) Option<u64> {
+    pub const fn checked_shr(self: u64, n: u32) Option<u64>
+        ensures |r| switch r {
+            None => n >= 64,
+            Some(v) => n < 64 && v == self.wrapping_shr(n),
+        }
+    {
         if n >= 64 {
             return None;
         }
         return Some(self.wrapping_shr(n));
     }
     /// `self + rhs`, clamped to MAX.
-    pub const fn saturating_add(self: u64, rhs: u64) u64 {
+    pub const fn saturating_add(self: u64, rhs: u64) u64
+        ensures |r| self as int + rhs as int > u64::MAX as int ==> r == u64::MAX
+        ensures |r| self as int + rhs as int <= u64::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
-            return 18446744073709551615;
+            return u64::MAX;
         }
         return r;
     }
     /// `self - rhs`, clamped to 0.
-    pub const fn saturating_sub(self: u64, rhs: u64) u64 {
+    pub const fn saturating_sub(self: u64, rhs: u64) u64
+        ensures |r| self < rhs ==> r == 0
+        ensures |r| self >= rhs ==> r as int == self as int - rhs as int
+    {
         if rhs > self {
             return 0;
         }
         return self.wrapping_sub(rhs);
     }
     /// `self * rhs`, clamped to MAX.
-    pub const fn saturating_mul(self: u64, rhs: u64) u64 {
+    pub const fn saturating_mul(self: u64, rhs: u64) u64
+        ensures |r| self as int * rhs as int > u64::MAX as int ==> r == u64::MAX
+        ensures |r| self as int * rhs as int <= u64::MAX as int ==> r as int == self as int * rhs as int
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
-            return 18446744073709551615;
+            return u64::MAX;
         }
         return r;
     }
@@ -5900,18 +8815,51 @@ extend u64 {
     }
     /// The smallest power of two not below `self` (1 for 0). Above the largest power of two it traps
     /// with overflow checks and gives 0 without.
-    pub const fn next_power_of_two(self: u64) u64 {
+    pub const fn next_power_of_two(self: u64) u64
+        panics if self > 9223372036854775808
+        ensures |r| self <= 9223372036854775808 ==> r.is_power_of_two() && r >= self && (self <= 1 ==> r == 1) && (self > 1 ==> r as int < 2 * self as int)
+    {
         if self <= 1 {
             return 1;
         }
-        return (18446744073709551615 >> (self - 1).leading_zeros() as u64) + 1;
+        let x = self - 1;
+        let lz = x.leading_zeros() as u32;
+        let e = 64 - 1 - lz;
+        shr_eq_one_pow2(x, e);
+        pow_int_2_widths();
+        let m = ~0u64 >> lz as u64;
+        if lz > 0 {
+            all_ones_shr_u64_ok(lz);
+            assert pow_int(2, (64 - lz) as int) == 2 * pow_int(2, e as int) by {};
+            return m + 1;
+        }
+        assert pow_int(2, e as int) == 9223372036854775808 as int by {};
+        return m + 1;
     }
     /// The smallest power of two not below `self` (1 for 0), or None when it does not fit.
-    pub const fn checked_next_power_of_two(self: u64) Option<u64> {
+    pub const fn checked_next_power_of_two(self: u64) Option<u64>
+        panics if false
+        ensures |r| switch r {
+            None => self > 9223372036854775808,
+            Some(v) => self <= 9223372036854775808 && v.is_power_of_two() && v >= self && (self <= 1 ==> v == 1) && (self > 1 ==> v as int < 2 * self as int),
+        }
+    {
         if self <= 1 {
             return Some(1);
         }
-        return (18446744073709551615u64 >> (self - 1).leading_zeros() as u64).checked_add(1);
+        let x = self - 1;
+        let lz = x.leading_zeros() as u32;
+        let e = 64 - 1 - lz;
+        shr_eq_one_pow2(x, e);
+        pow_int_2_widths();
+        let m = ~0u64 >> lz as u64;
+        if lz == 0 {
+            assert pow_int(2, e as int) == 9223372036854775808 as int by {};
+            return None;
+        }
+        all_ones_shr_u64_ok(lz);
+        assert pow_int(2, (64 - lz) as int) == 2 * pow_int(2, e as int) by {};
+        return Some(m + 1);
     }
     /// `self` raised to `exp` (1 for `exp` 0); overflow traps with overflow checks and wraps without.
     pub const fn pow(self: u64, exp: u32) u64 {
@@ -5959,21 +8907,32 @@ extend u64 {
         return r;
     }
     /// The floor of log2(self). Panics when `self` is 0.
-    pub const fn ilog2(self: u64) u32 {
+    pub const fn ilog2(self: u64) u32
+        panics if self == 0
+        ensures |r| r < 64 && pow_int(2, r as int) <= self as int && self as int < pow_int(2, r as int + 1)
+    {
         if self == 0 {
             panic("argument of integer logarithm must be positive");
         }
-        return 63 - self.leading_zeros() as u32;
+        let r = 64 - 1 - self.leading_zeros() as u32;
+        shr_eq_one_pow2(self, r);
+        return r;
     }
     /// The floor of log10(self). Panics when `self` is 0.
-    pub const fn ilog10(self: u64) u32 {
+    pub const fn ilog10(self: u64) u32
+        panics if self == 0
+        ensures |r| pow_int(10, r as int) <= self as int && self as int < pow_int(10, r as int + 1)
+    {
         if self == 0 {
             panic("argument of integer logarithm must be positive");
         }
         return ilog10_u64(self);
     }
     /// The floor of the logarithm of `self` in `base`. Panics when `base` is below 2 or `self` is 0.
-    pub const fn ilog(self: u64, base: u64) u32 {
+    pub const fn ilog(self: u64, base: u64) u32
+        panics if base < 2 || self == 0
+        ensures |r| pow_int(base as int, r as int) <= self as int && self as int < pow_int(base as int, r as int + 1)
+    {
         if base < 2 {
             panic("base of integer logarithm must be at least 2");
         }
@@ -5994,7 +8953,10 @@ extend u64 {
         return (self & rhs) + ((self ^ rhs) >> 1);
     }
     /// `self / rhs` rounded up. Traps on a zero divisor.
-    pub const fn div_ceil(self: u64, rhs: u64) u64 {
+    pub const fn div_ceil(self: u64, rhs: u64) u64
+        panics if rhs == 0
+        ensures |r| r as int == (self as int + rhs as int - 1) / rhs as int
+    {
         let q = self / rhs;
         if self % rhs > 0 {
             return q + 1;
@@ -6003,15 +8965,30 @@ extend u64 {
     }
     /// The smallest multiple of `rhs` not below `self`. Traps on a zero `rhs`; overflow traps with
     /// overflow checks and wraps without.
-    pub const fn next_multiple_of(self: u64, rhs: u64) u64 {
+    pub const fn next_multiple_of(self: u64, rhs: u64) u64
+        panics if rhs == 0 || self % rhs != 0 && self as int + (rhs - self % rhs) as int > u64::MAX as int
+        ensures |r| rhs != 0 && (self % rhs == 0 || self as int + (rhs - self % rhs) as int <= u64::MAX as int) ==> r >= self && r % rhs == 0 && r as int - self as int < rhs as int
+    {
         let r = self % rhs;
         if r == 0 {
             return self;
         }
-        return self + (rhs - r);
+        let d = rhs - r;
+        let res = self + d;
+        if self <= u64::MAX - d {
+            mul_mod_zero((self / rhs) as int + 1, rhs as int);
+            assert res as int == ((self / rhs) as int + 1) * rhs as int by {};
+        }
+        return res;
     }
     /// The smallest multiple of `rhs` not below `self`, or None for a zero `rhs` or on overflow.
-    pub const fn checked_next_multiple_of(self: u64, rhs: u64) Option<u64> {
+    pub const fn checked_next_multiple_of(self: u64, rhs: u64) Option<u64>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self % rhs != 0 && self as int + (rhs - self % rhs) as int > u64::MAX as int,
+            Some(v) => rhs != 0 && v >= self && v % rhs == 0 && v as int - self as int < rhs as int,
+        }
+    {
         if rhs == 0 {
             return None;
         }
@@ -6019,10 +8996,24 @@ extend u64 {
         if r == 0 {
             return Some(self);
         }
-        return self.checked_add(rhs - r);
+        let res = self.checked_add(rhs - r);
+        switch res {
+            Some(v) => {
+                mul_mod_zero((self / rhs) as int + 1, rhs as int);
+                assert v as int == ((self / rhs) as int + 1) * rhs as int by {};
+            },
+            None => {},
+        }
+        return res;
     }
     /// True when `self` is a multiple of `rhs`; for a zero `rhs`, only 0 is.
-    pub const fn is_multiple_of(self: u64, rhs: u64) bool {
+    pub const fn is_multiple_of(self: u64, rhs: u64) bool
+        ensures |r| r == if rhs == 0 {
+            self == 0
+        } else {
+            self % rhs == 0
+        }
+    {
         if rhs == 0 {
             return self == 0;
         }
@@ -6078,43 +9069,77 @@ extend u64 {
         return self.wrapping_add(rhs as u64);
     }
     /// `0 - self` modulo 2^N and whether `self` is nonzero.
-    pub const fn overflowing_neg(self: u64) (u64, bool) {
+    pub const fn overflowing_neg(self: u64) (u64, bool)
+        ensures |r| r.0 == self.wrapping_neg() && r.1 == (self != 0)
+        ensures |r| !r.1 ==> r.0 == 0
+    {
         return (self.wrapping_neg(), self != 0);
     }
     /// `self.wrapping_shl(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shl(self: u64, n: u32) (u64, bool) {
+    pub const fn overflowing_shl(self: u64, n: u32) (u64, bool)
+        ensures |r| r.0 == self.wrapping_shl(n) && r.1 == n >= 64
+    {
         return (self.wrapping_shl(n), n >= 64);
     }
     /// `self.wrapping_shr(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shr(self: u64, n: u32) (u64, bool) {
+    pub const fn overflowing_shr(self: u64, n: u32) (u64, bool)
+        ensures |r| r.0 == self.wrapping_shr(n) && r.1 == n >= 64
+    {
         return (self.wrapping_shr(n), n >= 64);
     }
     /// `self / rhs` and false: unsigned division never overflows. Traps on a zero divisor.
-    pub const fn overflowing_div(self: u64, rhs: u64) (u64, bool) {
+    pub const fn overflowing_div(self: u64, rhs: u64) (u64, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self / rhs && !r.1
+    {
         return (self / rhs, false);
     }
     /// `self % rhs` and false: unsigned remainder never overflows. Traps on a zero divisor.
-    pub const fn overflowing_rem(self: u64, rhs: u64) (u64, bool) {
+    pub const fn overflowing_rem(self: u64, rhs: u64) (u64, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self % rhs && !r.1
+    {
         return (self % rhs, false);
     }
     /// `self / rhs` and false. Traps on a zero divisor.
-    pub const fn overflowing_div_euclid(self: u64, rhs: u64) (u64, bool) {
+    pub const fn overflowing_div_euclid(self: u64, rhs: u64) (u64, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self / rhs && !r.1
+    {
         return (self / rhs, false);
     }
     /// `self % rhs` and false. Traps on a zero divisor.
-    pub const fn overflowing_rem_euclid(self: u64, rhs: u64) (u64, bool) {
+    pub const fn overflowing_rem_euclid(self: u64, rhs: u64) (u64, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self % rhs && !r.1
+    {
         return (self % rhs, false);
     }
     /// `self` raised to `exp` modulo 2^N and whether the exact power overflows.
-    pub const fn overflowing_pow(self: u64, exp: u32) (u64, bool) {
+    pub const fn overflowing_pow(self: u64, exp: u32) (u64, bool)
+        ensures |r| r.1 == pow_int(self as int, exp as int) > u64::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == pow_int(self as int, exp as int)
+    {
         if exp == 0 {
+            assert pow_int(self as int, 0) == 1 by {};
             return (1, false);
         }
         let mut base = self;
         let mut acc: u64 = 1;
         let mut e = exp;
         let mut o = false;
-        while e > 1 {
+        while e > 1
+            invariant e >= 1
+            invariant !o ==> self != 0 ==> acc >= 1 && base >= 1
+            invariant !o ==> self == 0 ==> base == 0
+            invariant !o ==> acc as int * pow_int(base as int, e as int) == pow_int(self as int, exp as int)
+            invariant o ==> pow_int(self as int, exp as int) > u64::MAX as int
+            decreases e
+        {
+            let was_o = o;
+            let old_acc = acc;
+            let old_base = base;
+            let old_e = e;
             if (e & 1) == 1 {
                 let (r, ro) = acc.overflowing_mul(base);
                 acc = r;
@@ -6124,17 +9149,41 @@ extend u64 {
             let (sq, so) = base.overflowing_mul(base);
             base = sq;
             o = o || so;
+            if !was_o {
+                assert (old_e & 1) as int == old_e as int % 2 && e as int == old_e as int / 2 by {};
+                if o {
+                    pow_int_upow_ovf(old_acc as int, old_base as int, old_e as int, u64::MAX as int);
+                } else {
+                    pow_int_sq_step(old_acc as int, old_base as int, old_e as int);
+                    if self != 0 {
+                        assert old_acc >= 1 && old_base >= 1 by {};
+                        assert old_base as int * old_base as int >= 1 by {};
+                        assert old_acc as int * old_base as int >= 1 by {};
+                    }
+                }
+            }
         }
         let (r, ro) = acc.overflowing_mul(base);
+        assert pow_int(base as int, 0) == 1 && pow_int(base as int, 1) == base as int by {};
+        assert acc as int * pow_int(base as int, 1) == acc as int * base as int by {};
         return (r, o || ro);
     }
     /// `self + rhs` modulo 2^N for a signed `rhs`, and whether the exact sum leaves [0, MAX].
-    pub const fn overflowing_add_signed(self: u64, rhs: i64) (u64, bool) {
+    pub const fn overflowing_add_signed(self: u64, rhs: i64) (u64, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs as u64)
+        ensures |r| r.1 == (self as int + rhs as int < 0 || self as int + rhs as int > u64::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs as u64);
         return (r, o != rhs < 0);
     }
     /// `self` raised to `exp`, or None when it overflows.
-    pub const fn checked_pow(self: u64, exp: u32) Option<u64> {
+    pub const fn checked_pow(self: u64, exp: u32) Option<u64>
+        ensures |r| switch r {
+            None => pow_int(self as int, exp as int) > u64::MAX as int,
+            Some(v) => v as int == pow_int(self as int, exp as int),
+        }
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
             return None;
@@ -6142,36 +9191,75 @@ extend u64 {
         return Some(r);
     }
     /// The floor of log2(self), or None for 0.
-    pub const fn checked_ilog2(self: u64) Option<u32> {
+    pub const fn checked_ilog2(self: u64) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self == 0,
+            Some(v) => self > 0 && v < 64 && pow_int(2, v as int) <= self as int && self as int < pow_int(
+                2,
+                v as int + 1,
+            ),
+        }
+    {
         if self == 0 {
             return None;
         }
         return Some(self.ilog2());
     }
     /// The floor of log10(self), or None for 0.
-    pub const fn checked_ilog10(self: u64) Option<u32> {
+    pub const fn checked_ilog10(self: u64) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self == 0,
+            Some(v) => self > 0 && pow_int(10, v as int) <= self as int && self as int < pow_int(10, v as int + 1),
+        }
+    {
         if self == 0 {
             return None;
         }
         return Some(ilog10_u64(self));
     }
     /// The floor of the logarithm of `self` in `base`, or None when `base` is below 2 or `self` is 0.
-    pub const fn checked_ilog(self: u64, base: u64) Option<u32> {
+    pub const fn checked_ilog(self: u64, base: u64) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => base < 2 || self == 0,
+            Some(v) => base >= 2 && self > 0 && pow_int(base as int, v as int) <= self as int && self as int < pow_int(
+                base as int,
+                v as int + 1,
+            ),
+        }
+    {
         if base < 2 || self == 0 {
             return None;
         }
         return Some(ilog_u64(self, base));
     }
     /// `self / rhs`, or None for a zero divisor.
-    pub const fn checked_div_euclid(self: u64, rhs: u64) Option<u64> {
+    pub const fn checked_div_euclid(self: u64, rhs: u64) Option<u64>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self / rhs,
+        }
+    {
         return self.checked_div(rhs);
     }
     /// `self % rhs`, or None for a zero divisor.
-    pub const fn checked_rem_euclid(self: u64, rhs: u64) Option<u64> {
+    pub const fn checked_rem_euclid(self: u64, rhs: u64) Option<u64>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self % rhs,
+        }
+    {
         return self.checked_rem(rhs);
     }
     /// `self + rhs` for a signed `rhs`, or None when the sum leaves [0, MAX].
-    pub const fn checked_add_signed(self: u64, rhs: i64) Option<u64> {
+    pub const fn checked_add_signed(self: u64, rhs: i64) Option<u64>
+        ensures |r| switch r {
+            None => self as int + rhs as int < 0 || self as int + rhs as int > u64::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add_signed(rhs);
         if o {
             return None;
@@ -6179,25 +9267,35 @@ extend u64 {
         return Some(r);
     }
     /// `self / rhs`: unsigned division never saturates. Traps on a zero divisor.
-    pub const fn saturating_div(self: u64, rhs: u64) u64 {
+    pub const fn saturating_div(self: u64, rhs: u64) u64
+        panics if rhs == 0
+        ensures |r| r == self / rhs
+    {
         return self / rhs;
     }
     /// `self` raised to `exp`, clamped to MAX.
-    pub const fn saturating_pow(self: u64, exp: u32) u64 {
+    pub const fn saturating_pow(self: u64, exp: u32) u64
+        ensures |r| pow_int(self as int, exp as int) > u64::MAX as int ==> r == u64::MAX
+        ensures |r| pow_int(self as int, exp as int) <= u64::MAX as int ==> r as int == pow_int(self as int, exp as int)
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
-            return 18446744073709551615;
+            return u64::MAX;
         }
         return r;
     }
     /// `self + rhs` for a signed `rhs`, clamped to [0, MAX].
-    pub const fn saturating_add_signed(self: u64, rhs: i64) u64 {
+    pub const fn saturating_add_signed(self: u64, rhs: i64) u64
+        ensures |r| self as int + rhs as int < 0 ==> r == 0
+        ensures |r| self as int + rhs as int > u64::MAX as int ==> r == u64::MAX
+        ensures |r| 0 <= self as int + rhs as int && self as int + rhs as int <= u64::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs as u64);
         if o == rhs < 0 {
             return r;
         }
         if o {
-            return 18446744073709551615;
+            return u64::MAX;
         }
         return 0;
     }
@@ -6282,29 +9380,51 @@ extend usize {
         return (unsafe sc_wsub64(0, self as u64)) as usize;
     }
     /// `self << (n % N)`: the count wraps at the width.
-    pub const fn wrapping_shl(self: usize, n: u32) usize {
+    pub const fn wrapping_shl(self: usize, n: u32) usize
+        panics if false
+    {
         return (unsafe sc_wshl64(self as u64, n & sizeof(usize) as u32 * 8 - 1)) as usize;
     }
     /// `self >> (n % N)`: the count wraps at the width.
-    pub const fn wrapping_shr(self: usize, n: u32) usize {
+    pub const fn wrapping_shr(self: usize, n: u32) usize
+        panics if false
+    {
         return (unsafe sc_wshr64(self as u64, n & sizeof(usize) as u32 * 8 - 1)) as usize;
     }
     /// The wrapped sum and whether `self + rhs` overflows.
-    pub const fn overflowing_add(self: usize, rhs: usize) (usize, bool) {
+    pub const fn overflowing_add(self: usize, rhs: usize) (usize, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs) && r.1 == self as int + rhs as int > usize::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let r = self.wrapping_add(rhs);
         return (r, r < self);
     }
     /// The wrapped difference and whether `self - rhs` overflows.
-    pub const fn overflowing_sub(self: usize, rhs: usize) (usize, bool) {
+    pub const fn overflowing_sub(self: usize, rhs: usize) (usize, bool)
+        ensures |r| r.0 == self.wrapping_sub(rhs) && r.1 == self < rhs
+        ensures |r| !r.1 ==> r.0 as int == self as int - rhs as int
+    {
         return (self.wrapping_sub(rhs), rhs > self);
     }
     /// The wrapped product and whether `self * rhs` overflows.
-    pub const fn overflowing_mul(self: usize, rhs: usize) (usize, bool) {
+    pub const fn overflowing_mul(self: usize, rhs: usize) (usize, bool)
+        ensures |r| r.0 == self.wrapping_mul(rhs) && r.1 == self as int * rhs as int > usize::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == self as int * rhs as int
+    {
         let p = unsafe sc_wmul64(self as u64, rhs as u64);
-        return (p as usize, unsafe sc_mulo_u64(self as u64, rhs as u64) || p > (~0usize) as u64);
+        let ov = unsafe sc_mulo_u64(self as u64, rhs as u64) || p > (~0usize) as u64;
+        if !ov {
+            assert p as int == self as int * rhs as int by {};
+        }
+        return (p as usize, ov);
     }
     /// `self + rhs`, or None when it overflows.
-    pub const fn checked_add(self: usize, rhs: usize) Option<usize> {
+    pub const fn checked_add(self: usize, rhs: usize) Option<usize>
+        ensures |r| switch r {
+            None => self as int + rhs as int > usize::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
             return None;
@@ -6312,7 +9432,12 @@ extend usize {
         return Some(r);
     }
     /// `self - rhs`, or None when it overflows.
-    pub const fn checked_sub(self: usize, rhs: usize) Option<usize> {
+    pub const fn checked_sub(self: usize, rhs: usize) Option<usize>
+        ensures |r| switch r {
+            None => self < rhs,
+            Some(v) => v as int == self as int - rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_sub(rhs);
         if o {
             return None;
@@ -6320,7 +9445,12 @@ extend usize {
         return Some(r);
     }
     /// `self * rhs`, or None when it overflows.
-    pub const fn checked_mul(self: usize, rhs: usize) Option<usize> {
+    pub const fn checked_mul(self: usize, rhs: usize) Option<usize>
+        ensures |r| switch r {
+            None => self as int * rhs as int > usize::MAX as int,
+            Some(v) => v as int == self as int * rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
             return None;
@@ -6328,60 +9458,94 @@ extend usize {
         return Some(r);
     }
     /// `self / rhs`, or None for a zero divisor.
-    pub const fn checked_div(self: usize, rhs: usize) Option<usize> {
+    pub const fn checked_div(self: usize, rhs: usize) Option<usize>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self / rhs,
+        }
+    {
         if rhs == 0 {
             return None;
         }
         return Some(self / rhs);
     }
     /// `self % rhs`, or None for a zero divisor.
-    pub const fn checked_rem(self: usize, rhs: usize) Option<usize> {
+    pub const fn checked_rem(self: usize, rhs: usize) Option<usize>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self % rhs,
+        }
+    {
         if rhs == 0 {
             return None;
         }
         return Some(self % rhs);
     }
     /// `-self`, or None unless `self` is 0.
-    pub const fn checked_neg(self: usize) Option<usize> {
+    pub const fn checked_neg(self: usize) Option<usize>
+        ensures |r| switch r {
+            None => self != 0,
+            Some(v) => self == 0 && v == 0,
+        }
+    {
         if self != 0 {
             return None;
         }
         return Some(0);
     }
     /// `self << n`, or None when `n` is at least the width.
-    pub const fn checked_shl(self: usize, n: u32) Option<usize> {
-        if n >= sizeof(usize) as u32 * 8 {
+    pub const fn checked_shl(self: usize, n: u32) Option<usize>
+        ensures |r| switch r {
+            None => n >= usize::BITS,
+            Some(v) => n < usize::BITS && v == self.wrapping_shl(n),
+        }
+    {
+        if n >= usize::BITS {
             return None;
         }
         return Some(self.wrapping_shl(n));
     }
     /// `self >> n`, or None when `n` is at least the width.
-    pub const fn checked_shr(self: usize, n: u32) Option<usize> {
-        if n >= sizeof(usize) as u32 * 8 {
+    pub const fn checked_shr(self: usize, n: u32) Option<usize>
+        ensures |r| switch r {
+            None => n >= usize::BITS,
+            Some(v) => n < usize::BITS && v == self.wrapping_shr(n),
+        }
+    {
+        if n >= usize::BITS {
             return None;
         }
         return Some(self.wrapping_shr(n));
     }
     /// `self + rhs`, clamped to MAX.
-    pub const fn saturating_add(self: usize, rhs: usize) usize {
+    pub const fn saturating_add(self: usize, rhs: usize) usize
+        ensures |r| self as int + rhs as int > usize::MAX as int ==> r == usize::MAX
+        ensures |r| self as int + rhs as int <= usize::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs);
         if o {
-            return ~0usize;
+            return usize::MAX;
         }
         return r;
     }
     /// `self - rhs`, clamped to 0.
-    pub const fn saturating_sub(self: usize, rhs: usize) usize {
+    pub const fn saturating_sub(self: usize, rhs: usize) usize
+        ensures |r| self < rhs ==> r == 0
+        ensures |r| self >= rhs ==> r as int == self as int - rhs as int
+    {
         if rhs > self {
             return 0;
         }
         return self.wrapping_sub(rhs);
     }
     /// `self * rhs`, clamped to MAX.
-    pub const fn saturating_mul(self: usize, rhs: usize) usize {
+    pub const fn saturating_mul(self: usize, rhs: usize) usize
+        ensures |r| self as int * rhs as int > usize::MAX as int ==> r == usize::MAX
+        ensures |r| self as int * rhs as int <= usize::MAX as int ==> r as int == self as int * rhs as int
+    {
         let (r, o) = self.overflowing_mul(rhs);
         if o {
-            return ~0usize;
+            return usize::MAX;
         }
         return r;
     }
@@ -6489,18 +9653,51 @@ extend usize {
     }
     /// The smallest power of two not below `self` (1 for 0). Above the largest power of two it traps
     /// with overflow checks and gives 0 without.
-    pub const fn next_power_of_two(self: usize) usize {
+    pub const fn next_power_of_two(self: usize) usize
+        panics if self > usize::MAX / 2 + 1
+        ensures |r| self <= usize::MAX / 2 + 1 ==> r.is_power_of_two() && r >= self && (self <= 1 ==> r == 1) && (self > 1 ==> r as int < 2 * self as int)
+    {
         if self <= 1 {
             return 1;
         }
-        return (~0usize >> (self - 1).leading_zeros()) + 1;
+        let x = self - 1;
+        let lz = x.leading_zeros() as u32;
+        let e = usize::BITS - 1 - lz;
+        shr_eq_one_pow2(x as u64, e);
+        pow_int_2_widths();
+        let m = ~0usize >> lz as usize;
+        if lz > 0 {
+            all_ones_shr_usize_ok(lz);
+            assert pow_int(2, (usize::BITS - lz) as int) == 2 * pow_int(2, e as int) by {};
+            return m + 1;
+        }
+        assert pow_int(2, e as int) == (usize::MAX / 2 + 1) as int by {};
+        return m + 1;
     }
     /// The smallest power of two not below `self` (1 for 0), or None when it does not fit.
-    pub const fn checked_next_power_of_two(self: usize) Option<usize> {
+    pub const fn checked_next_power_of_two(self: usize) Option<usize>
+        panics if false
+        ensures |r| switch r {
+            None => self > usize::MAX / 2 + 1,
+            Some(v) => self <= usize::MAX / 2 + 1 && v.is_power_of_two() && v >= self && (self <= 1 ==> v == 1) && (self > 1 ==> v as int < 2 * self as int),
+        }
+    {
         if self <= 1 {
             return Some(1);
         }
-        return (~0usize >> (self - 1).leading_zeros()).checked_add(1);
+        let x = self - 1;
+        let lz = x.leading_zeros() as u32;
+        let e = usize::BITS - 1 - lz;
+        shr_eq_one_pow2(x as u64, e);
+        pow_int_2_widths();
+        let m = ~0usize >> lz as usize;
+        if lz == 0 {
+            assert pow_int(2, e as int) == (usize::MAX / 2 + 1) as int by {};
+            return None;
+        }
+        all_ones_shr_usize_ok(lz);
+        assert pow_int(2, (usize::BITS - lz) as int) == 2 * pow_int(2, e as int) by {};
+        return Some(m + 1);
     }
     /// `self` raised to `exp` (1 for `exp` 0); overflow traps with overflow checks and wraps without.
     pub const fn pow(self: usize, exp: u32) usize {
@@ -6537,21 +9734,32 @@ extend usize {
         return r as usize;
     }
     /// The floor of log2(self). Panics when `self` is 0.
-    pub const fn ilog2(self: usize) u32 {
+    pub const fn ilog2(self: usize) u32
+        panics if self == 0
+        ensures |r| r < usize::BITS && pow_int(2, r as int) <= self as int && self as int < pow_int(2, r as int + 1)
+    {
         if self == 0 {
             panic("argument of integer logarithm must be positive");
         }
-        return sizeof(usize) as u32 * 8 - 1 - self.leading_zeros() as u32;
+        let r = usize::BITS - 1 - self.leading_zeros() as u32;
+        shr_eq_one_pow2(self as u64, r);
+        return r;
     }
     /// The floor of log10(self). Panics when `self` is 0.
-    pub const fn ilog10(self: usize) u32 {
+    pub const fn ilog10(self: usize) u32
+        panics if self == 0
+        ensures |r| pow_int(10, r as int) <= self as int && self as int < pow_int(10, r as int + 1)
+    {
         if self == 0 {
             panic("argument of integer logarithm must be positive");
         }
         return ilog10_u64(self as u64);
     }
     /// The floor of the logarithm of `self` in `base`. Panics when `base` is below 2 or `self` is 0.
-    pub const fn ilog(self: usize, base: usize) u32 {
+    pub const fn ilog(self: usize, base: usize) u32
+        panics if base < 2 || self == 0
+        ensures |r| pow_int(base as int, r as int) <= self as int && self as int < pow_int(base as int, r as int + 1)
+    {
         if base < 2 {
             panic("base of integer logarithm must be at least 2");
         }
@@ -6572,8 +9780,12 @@ extend usize {
         return (self & rhs) + ((self ^ rhs) >> 1);
     }
     /// `self / rhs` rounded up. Traps on a zero divisor.
-    pub const fn div_ceil(self: usize, rhs: usize) usize {
+    pub const fn div_ceil(self: usize, rhs: usize) usize
+        panics if rhs == 0
+        ensures |r| r as int == (self as int + rhs as int - 1) / rhs as int
+    {
         let q = self / rhs;
+        div_ceil_eq(self as int, rhs as int);
         if self % rhs > 0 {
             return q + 1;
         }
@@ -6581,15 +9793,30 @@ extend usize {
     }
     /// The smallest multiple of `rhs` not below `self`. Traps on a zero `rhs`; overflow traps with
     /// overflow checks and wraps without.
-    pub const fn next_multiple_of(self: usize, rhs: usize) usize {
+    pub const fn next_multiple_of(self: usize, rhs: usize) usize
+        panics if rhs == 0 || self % rhs != 0 && self as int + (rhs - self % rhs) as int > usize::MAX as int
+        ensures |r| rhs != 0 && (self % rhs == 0 || self as int + (rhs - self % rhs) as int <= usize::MAX as int) ==> r >= self && r % rhs == 0 && r as int - self as int < rhs as int
+    {
         let r = self % rhs;
         if r == 0 {
             return self;
         }
-        return self + (rhs - r);
+        let d = rhs - r;
+        let res = self + d;
+        if self <= usize::MAX - d {
+            mul_mod_zero((self / rhs) as int + 1, rhs as int);
+            assert res as int == ((self / rhs) as int + 1) * rhs as int by {};
+        }
+        return res;
     }
     /// The smallest multiple of `rhs` not below `self`, or None for a zero `rhs` or on overflow.
-    pub const fn checked_next_multiple_of(self: usize, rhs: usize) Option<usize> {
+    pub const fn checked_next_multiple_of(self: usize, rhs: usize) Option<usize>
+        panics if false
+        ensures |r| switch r {
+            None => rhs == 0 || self % rhs != 0 && self as int + (rhs - self % rhs) as int > usize::MAX as int,
+            Some(v) => rhs != 0 && v >= self && v % rhs == 0 && v as int - self as int < rhs as int,
+        }
+    {
         if rhs == 0 {
             return None;
         }
@@ -6597,10 +9824,24 @@ extend usize {
         if r == 0 {
             return Some(self);
         }
-        return self.checked_add(rhs - r);
+        let res = self.checked_add(rhs - r);
+        switch res {
+            Some(v) => {
+                mul_mod_zero((self / rhs) as int + 1, rhs as int);
+                assert v as int == ((self / rhs) as int + 1) * rhs as int by {};
+            },
+            None => {},
+        }
+        return res;
     }
     /// True when `self` is a multiple of `rhs`; for a zero `rhs`, only 0 is.
-    pub const fn is_multiple_of(self: usize, rhs: usize) bool {
+    pub const fn is_multiple_of(self: usize, rhs: usize) bool
+        ensures |r| r == if rhs == 0 {
+            self == 0
+        } else {
+            self % rhs == 0
+        }
+    {
         if rhs == 0 {
             return self == 0;
         }
@@ -6656,43 +9897,77 @@ extend usize {
         return self.wrapping_add(rhs as usize);
     }
     /// `0 - self` modulo 2^N and whether `self` is nonzero.
-    pub const fn overflowing_neg(self: usize) (usize, bool) {
+    pub const fn overflowing_neg(self: usize) (usize, bool)
+        ensures |r| r.0 == self.wrapping_neg() && r.1 == (self != 0)
+        ensures |r| !r.1 ==> r.0 == 0
+    {
         return (self.wrapping_neg(), self != 0);
     }
     /// `self.wrapping_shl(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shl(self: usize, n: u32) (usize, bool) {
-        return (self.wrapping_shl(n), n >= sizeof(usize) as u32 * 8);
+    pub const fn overflowing_shl(self: usize, n: u32) (usize, bool)
+        ensures |r| r.0 == self.wrapping_shl(n) && r.1 == n >= usize::BITS
+    {
+        return (self.wrapping_shl(n), n >= usize::BITS);
     }
     /// `self.wrapping_shr(n)` and whether `n` is at least the width.
-    pub const fn overflowing_shr(self: usize, n: u32) (usize, bool) {
-        return (self.wrapping_shr(n), n >= sizeof(usize) as u32 * 8);
+    pub const fn overflowing_shr(self: usize, n: u32) (usize, bool)
+        ensures |r| r.0 == self.wrapping_shr(n) && r.1 == n >= usize::BITS
+    {
+        return (self.wrapping_shr(n), n >= usize::BITS);
     }
     /// `self / rhs` and false: unsigned division never overflows. Traps on a zero divisor.
-    pub const fn overflowing_div(self: usize, rhs: usize) (usize, bool) {
+    pub const fn overflowing_div(self: usize, rhs: usize) (usize, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self / rhs && !r.1
+    {
         return (self / rhs, false);
     }
     /// `self % rhs` and false: unsigned remainder never overflows. Traps on a zero divisor.
-    pub const fn overflowing_rem(self: usize, rhs: usize) (usize, bool) {
+    pub const fn overflowing_rem(self: usize, rhs: usize) (usize, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self % rhs && !r.1
+    {
         return (self % rhs, false);
     }
     /// `self / rhs` and false. Traps on a zero divisor.
-    pub const fn overflowing_div_euclid(self: usize, rhs: usize) (usize, bool) {
+    pub const fn overflowing_div_euclid(self: usize, rhs: usize) (usize, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self / rhs && !r.1
+    {
         return (self / rhs, false);
     }
     /// `self % rhs` and false. Traps on a zero divisor.
-    pub const fn overflowing_rem_euclid(self: usize, rhs: usize) (usize, bool) {
+    pub const fn overflowing_rem_euclid(self: usize, rhs: usize) (usize, bool)
+        panics if rhs == 0
+        ensures |r| r.0 == self % rhs && !r.1
+    {
         return (self % rhs, false);
     }
     /// `self` raised to `exp` modulo 2^N and whether the exact power overflows.
-    pub const fn overflowing_pow(self: usize, exp: u32) (usize, bool) {
+    pub const fn overflowing_pow(self: usize, exp: u32) (usize, bool)
+        ensures |r| r.1 == pow_int(self as int, exp as int) > usize::MAX as int
+        ensures |r| !r.1 ==> r.0 as int == pow_int(self as int, exp as int)
+    {
         if exp == 0 {
+            assert pow_int(self as int, 0) == 1 by {};
             return (1, false);
         }
         let mut base = self;
         let mut acc: usize = 1;
         let mut e = exp;
         let mut o = false;
-        while e > 1 {
+        while e > 1
+            invariant e >= 1
+            invariant !o ==> self != 0 ==> acc >= 1 && base >= 1
+            invariant !o ==> self == 0 ==> base == 0
+            invariant !o ==> acc as int * pow_int(base as int, e as int) == pow_int(self as int, exp as int)
+            invariant o ==> pow_int(self as int, exp as int) > usize::MAX as int
+            decreases e
+        {
+            let was_o = o;
+            let old_acc = acc;
+            let old_base = base;
+            let old_e = e;
             if (e & 1) == 1 {
                 let (r, ro) = acc.overflowing_mul(base);
                 acc = r;
@@ -6702,17 +9977,41 @@ extend usize {
             let (sq, so) = base.overflowing_mul(base);
             base = sq;
             o = o || so;
+            if !was_o {
+                assert (old_e & 1) as int == old_e as int % 2 && e as int == old_e as int / 2 by {};
+                if o {
+                    pow_int_upow_ovf(old_acc as int, old_base as int, old_e as int, usize::MAX as int);
+                } else {
+                    pow_int_sq_step(old_acc as int, old_base as int, old_e as int);
+                    if self != 0 {
+                        assert old_acc >= 1 && old_base >= 1 by {};
+                        assert old_base as int * old_base as int >= 1 by {};
+                        assert old_acc as int * old_base as int >= 1 by {};
+                    }
+                }
+            }
         }
         let (r, ro) = acc.overflowing_mul(base);
+        assert pow_int(base as int, 0) == 1 && pow_int(base as int, 1) == base as int by {};
+        assert acc as int * pow_int(base as int, 1) == acc as int * base as int by {};
         return (r, o || ro);
     }
     /// `self + rhs` modulo 2^N for a signed `rhs`, and whether the exact sum leaves [0, MAX].
-    pub const fn overflowing_add_signed(self: usize, rhs: isize) (usize, bool) {
+    pub const fn overflowing_add_signed(self: usize, rhs: isize) (usize, bool)
+        ensures |r| r.0 == self.wrapping_add(rhs as usize)
+        ensures |r| r.1 == (self as int + rhs as int < 0 || self as int + rhs as int > usize::MAX as int)
+        ensures |r| !r.1 ==> r.0 as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs as usize);
         return (r, o != rhs < 0);
     }
     /// `self` raised to `exp`, or None when it overflows.
-    pub const fn checked_pow(self: usize, exp: u32) Option<usize> {
+    pub const fn checked_pow(self: usize, exp: u32) Option<usize>
+        ensures |r| switch r {
+            None => pow_int(self as int, exp as int) > usize::MAX as int,
+            Some(v) => v as int == pow_int(self as int, exp as int),
+        }
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
             return None;
@@ -6720,36 +10019,75 @@ extend usize {
         return Some(r);
     }
     /// The floor of log2(self), or None for 0.
-    pub const fn checked_ilog2(self: usize) Option<u32> {
+    pub const fn checked_ilog2(self: usize) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self == 0,
+            Some(v) => self > 0 && v < usize::BITS && pow_int(2, v as int) <= self as int && self as int < pow_int(
+                2,
+                v as int + 1,
+            ),
+        }
+    {
         if self == 0 {
             return None;
         }
         return Some(self.ilog2());
     }
     /// The floor of log10(self), or None for 0.
-    pub const fn checked_ilog10(self: usize) Option<u32> {
+    pub const fn checked_ilog10(self: usize) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => self == 0,
+            Some(v) => self > 0 && pow_int(10, v as int) <= self as int && self as int < pow_int(10, v as int + 1),
+        }
+    {
         if self == 0 {
             return None;
         }
         return Some(ilog10_u64(self as u64));
     }
     /// The floor of the logarithm of `self` in `base`, or None when `base` is below 2 or `self` is 0.
-    pub const fn checked_ilog(self: usize, base: usize) Option<u32> {
+    pub const fn checked_ilog(self: usize, base: usize) Option<u32>
+        panics if false
+        ensures |r| switch r {
+            None => base < 2 || self == 0,
+            Some(v) => base >= 2 && self > 0 && pow_int(base as int, v as int) <= self as int && self as int < pow_int(
+                base as int,
+                v as int + 1,
+            ),
+        }
+    {
         if base < 2 || self == 0 {
             return None;
         }
         return Some(ilog_u64(self as u64, base as u64));
     }
     /// `self / rhs`, or None for a zero divisor.
-    pub const fn checked_div_euclid(self: usize, rhs: usize) Option<usize> {
+    pub const fn checked_div_euclid(self: usize, rhs: usize) Option<usize>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self / rhs,
+        }
+    {
         return self.checked_div(rhs);
     }
     /// `self % rhs`, or None for a zero divisor.
-    pub const fn checked_rem_euclid(self: usize, rhs: usize) Option<usize> {
+    pub const fn checked_rem_euclid(self: usize, rhs: usize) Option<usize>
+        ensures |r| switch r {
+            None => rhs == 0,
+            Some(v) => rhs != 0 && v == self % rhs,
+        }
+    {
         return self.checked_rem(rhs);
     }
     /// `self + rhs` for a signed `rhs`, or None when the sum leaves [0, MAX].
-    pub const fn checked_add_signed(self: usize, rhs: isize) Option<usize> {
+    pub const fn checked_add_signed(self: usize, rhs: isize) Option<usize>
+        ensures |r| switch r {
+            None => self as int + rhs as int < 0 || self as int + rhs as int > usize::MAX as int,
+            Some(v) => v as int == self as int + rhs as int,
+        }
+    {
         let (r, o) = self.overflowing_add_signed(rhs);
         if o {
             return None;
@@ -6757,25 +10095,38 @@ extend usize {
         return Some(r);
     }
     /// `self / rhs`: unsigned division never saturates. Traps on a zero divisor.
-    pub const fn saturating_div(self: usize, rhs: usize) usize {
+    pub const fn saturating_div(self: usize, rhs: usize) usize
+        panics if rhs == 0
+        ensures |r| r == self / rhs
+    {
         return self / rhs;
     }
     /// `self` raised to `exp`, clamped to MAX.
-    pub const fn saturating_pow(self: usize, exp: u32) usize {
+    pub const fn saturating_pow(self: usize, exp: u32) usize
+        ensures |r| pow_int(self as int, exp as int) > usize::MAX as int ==> r == usize::MAX
+        ensures |r| pow_int(self as int, exp as int) <= usize::MAX as int ==> r as int == pow_int(
+            self as int,
+            exp as int,
+        )
+    {
         let (r, o) = self.overflowing_pow(exp);
         if o {
-            return ~0usize;
+            return usize::MAX;
         }
         return r;
     }
     /// `self + rhs` for a signed `rhs`, clamped to [0, MAX].
-    pub const fn saturating_add_signed(self: usize, rhs: isize) usize {
+    pub const fn saturating_add_signed(self: usize, rhs: isize) usize
+        ensures |r| self as int + rhs as int < 0 ==> r == 0
+        ensures |r| self as int + rhs as int > usize::MAX as int ==> r == usize::MAX
+        ensures |r| 0 <= self as int + rhs as int && self as int + rhs as int <= usize::MAX as int ==> r as int == self as int + rhs as int
+    {
         let (r, o) = self.overflowing_add(rhs as usize);
         if o == rhs < 0 {
             return r;
         }
         if o {
-            return ~0usize;
+            return usize::MAX;
         }
         return 0;
     }

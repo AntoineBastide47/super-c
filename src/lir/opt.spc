@@ -2757,8 +2757,18 @@ extend Opt {
         self.unr.vfloat = pk.vfloat;
         self.unr.vrnda = pk.vround_away;
         self.unr.vfn.truncate(0);
+        self.unr.preempt_sym = NONE;
+        self.unr.cancel_sym = NONE;
         for s in 0..b.syms.len() {
             let sy = pk.syms[b.syms[s] as usize];
+            if sy.kind == SK_FUNC {
+                let nm = pk.spell(sy.name);
+                if nm == "__sc_preempt_check" {
+                    self.unr.preempt_sym = s as u32;
+                } else if nm == "__sc_cancel_tick" {
+                    self.unr.cancel_sym = s as u32;
+                }
+            }
             let f = if pk.vfloat && sy.kind == SK_FUNC && sy.def == NONE {
                 lu::lane_fn(pk.spell(sy.name))
             } else {

@@ -28,12 +28,16 @@ struct FreeNode<const K: usize>
 
 extend<const K: usize> PoolClass<K> {
     // The class's chunks.
-    pub(package) const fn chunk_count(self: &Self) usize {
+    pub(package) const fn chunk_count(self: &Self) usize
+        ensures |r| r == self.chunk_count
+    {
         return self.chunk_count;
     }
 
     // The class with no block.
-    pub(package) const fn empty() PoolClass<K> {
+    pub(package) const fn empty() PoolClass<K>
+        ensures |r| r.free == null && r.cur == null && r.end == null && r.chunk_count == 0
+    {
         return PoolClass::<K> { free: null, cur: null, end: null, chunk_count: 0 };
     }
 

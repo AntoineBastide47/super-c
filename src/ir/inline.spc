@@ -284,6 +284,9 @@ pub(package) struct InlineStore {
     /// body itself moves to its own emission.
     pub(package) vec_ix: Map<u64, u64>,
     pub(package) vec_bodies: Vector<ir::CoreBody>,
+    /// Under `native && lir_opt`, small functions not copied into `kept` that LIR can inline:
+    /// `InstGraph::reach` skips emitting them as forced external seeds without cloning Core IR.
+    pub(package) lir_small: Set<u64>,
 }
 
 /// Per-DropCtx state: the type-translation caches over the shared store's slots, and the splice
@@ -1307,12 +1310,26 @@ extend InlineStore {
         };
     }
 
+    /// Whether `InstGraph::reach` may defer emitting `d` as a forced external seed (`keeps` or
+    /// small LIR-inlineable candidate under `native && lir_opt`).
+    pub(package) fn reach_skips(self: &Self, d: DefId) bool {
+        let k = callee_key(d);
+        if self.lir_small.len() != 0 && self.lir_small.contains(&k) {
+            return true;
+        }
+        return switch self.keep_ix.get(&k) {
+            Some(v) => *v < REJ_BASE,
+            None => false,
+        };
+    }
+
     pub(package) fn new() InlineStore {
         return InlineStore {
             keep_ix: Map::<u64, u64>::new(),
             kept: Vector::<CalleeInfo>::new(),
             vec_ix: Map::<u64, u64>::new(),
             vec_bodies: Vector::<ir::CoreBody>::new(),
+            lir_small: Set::<u64>::new(),
         };
     }
 
@@ -1332,6 +1349,7 @@ struct InlineCalledCtx {
     called: *mut u64,
     nk: usize,
     nchunks: usize,
+    lir_mode: bool,
 }
 
 fn inline_called_chunk(raw: *mut void, c: usize) {
@@ -1345,7 +1363,7 @@ fn inline_called_chunk(raw: *mut void, c: usize) {
         let b = &keep.kept.at(i).body;
         for k in 0..b.blocks_len() {
             let t = &b.block(k as u32).term;
-            if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE {
+            if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE && (!ctx.lir_mode || t.proved == ir::CP_NO_PANIC) {
                 let at = called_bit(base, t.callee);
                 if at >= 0 {
                     let wp = unsafe (ctx.called + at as usize / 64);
@@ -1374,6 +1392,7 @@ struct InlineVetOut {
     vet_k: Vector<u64>,
     vet_r: Vector<u64>,
     vet_info: Vector<Option<CalleeInfo>>,
+    lir_small: Vector<u64>,
 }
 
 struct InlineVetCtx {
@@ -1386,6 +1405,7 @@ struct InlineVetCtx {
     nchunks: usize,
     vec_prog: bool,
     lir_only_iface: bool,
+    lir_mode: bool,
 }
 
 fn inline_vet_chunk(raw: *mut void, c: usize) {
@@ -1419,6 +1439,13 @@ fn inline_vet_chunk(raw: *mut void, c: usize) {
         }
         let at = called_bit(base, d);
         if at < 0 || (unsafe *(ctx.called + at as usize / 64) >> at as u64 % 64 & 1) == 0 {
+            if ctx.lir_mode && (lw.body.inline_size_ok || always_inline(p, d)) {
+                let mut ext = NODE_NONE;
+                let mut demand = false;
+                if vet_decl(ctx.pkg, d, &mut ext, &mut demand) == 0 {
+                    out.lir_small.push(key);
+                }
+            }
             continue;
         }
         let mut r: u64 = 0;
@@ -1459,6 +1486,7 @@ extend InlineStore {
         let mut called = Vector::<u64>::new();
         called.resize_default(words);
         let vec_prog = p.names_vectors();
+        let lir_mode = p.native && p.lir_opt;
         let nk = keep.kept.len();
         let nchunks = if p.jobs == 1 || nk < 256 {
             1
@@ -1473,8 +1501,52 @@ extend InlineStore {
                 called: called.as_mut_ptr(),
                 nk: nk,
                 nchunks: nchunks,
+                lir_mode: lir_mode,
             };
             par::chunks(nchunks, p.jobs, inline_called_chunk, &mut cctx);
+            // Under LIR optimization (`native && lir_opt`), Core IR only splices interface methods,
+            // `CP_NO_PANIC` calls, and helpers reachable from `@simd_impl` entries (`cemit_simd_entries`).
+            if lir_mode && p.simd_table.len() != 0 {
+                let mut simd_set = Vector::<u64>::new();
+                simd_set.resize_default(words);
+                for e in 0..p.simd_table.len() {
+                    let en = *p.simd_table.at(e);
+                    let at = called_bit(&base, DefId { module: en.module, node: en.node });
+                    if at >= 0 {
+                        let w = at as usize / 64;
+                        let bit = 1u64 << at as u64 % 64;
+                        simd_set[w] |= bit;
+                    }
+                }
+                for _ in 0..MAX_DEPTH {
+                    let mut added = false;
+                    for i in 0..nk {
+                        let b = &keep.kept.at(i).body;
+                        let oat = called_bit(&base, b.owner);
+                        if oat < 0 || (simd_set[oat as usize / 64] >> oat as u64 % 64 & 1) == 0 {
+                            continue;
+                        }
+                        for k in 0..b.blocks_len() {
+                            let t = &b.block(k as u32).term;
+                            if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE {
+                                let at = called_bit(&base, t.callee);
+                                if at >= 0 {
+                                    let w = at as usize / 64;
+                                    let bit = 1u64 << at as u64 % 64;
+                                    called[w] |= bit;
+                                    if (simd_set[w] & bit) == 0 {
+                                        simd_set[w] |= bit;
+                                        added = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !added {
+                        break;
+                    }
+                }
+            }
         }
         if nk != 0 {
             let mut outs = Vector::<InlineVetOut>::with_capacity(nchunks);
@@ -1486,6 +1558,7 @@ extend InlineStore {
                         vet_k: Vector::<u64>::new(),
                         vet_r: Vector::<u64>::new(),
                         vet_info: Vector::<Option<CalleeInfo>>::new(),
+                        lir_small: Vector::<u64>::new(),
                     },
                 );
             }
@@ -1498,11 +1571,15 @@ extend InlineStore {
                 nk: nk,
                 nchunks: nchunks,
                 vec_prog: vec_prog,
-                lir_only_iface: p.native && p.lir_opt && !vec_prog,
+                lir_only_iface: false,
+                lir_mode: lir_mode,
             };
             par::chunks(nchunks, p.jobs, inline_vet_chunk, &mut vctx);
             for c in 0..nchunks {
                 let o = outs.index_mut(c);
+                for j in 0..o.lir_small.len() {
+                    self.lir_small.insert(o.lir_small[j]);
+                }
                 for j in 0..o.vec_k.len() {
                     let key = o.vec_k[j];
                     if !self.vec_ix.contains_key(&key) {

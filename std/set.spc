@@ -26,7 +26,9 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     }
 
     /// Number of elements.
-    pub const fn len(self: &Set<T, A, S>) usize {
+    pub const fn len(self: &Set<T, A, S>) usize
+        ensures |r| r == self.m.len()
+    {
         return self.m.len();
     }
 
@@ -96,12 +98,16 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     }
 
     /// Keep only the elements for which `keep` holds; the others are freed.
-    pub fn retain<F: fn(&T) bool>(self: &mut Set<T, A, S>, keep: F) {
+    pub fn retain<F: fn(&T) bool>(self: &mut Set<T, A, S>, keep: F)
+        ensures self.len() <= old(self.len())
+    {
         self.m.retain_with(KeyKeep::<F> { f: keep });
     }
 
     /// A borrowing cursor over the elements (`&T`); `for x in s.iter() { .. }`. Slot order.
-    pub const fn iter(self: &Set<T, A, S>) MapKeys<T> {
+    pub const fn iter(self: &Set<T, A, S>) MapKeys<T>
+        ensures |r| r.idx == 0
+    {
         return self.m.keys();
     }
 
@@ -279,8 +285,12 @@ pub struct SetSymmetricDifference<'b, T: Hash + Eq, A: Allocator, S: BuildHasher
 }
 
 extend<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> SetDifference<'b, T, A, S> as Iterator<&'b T> {
-    pub fn next(self: &mut SetDifference<'b, T, A, S>) Option<&'b T> {
-        loop {
+    pub fn next(self: &mut SetDifference<'b, T, A, S>) Option<&'b T>
+        ensures |r| self.it.idx >= old(self.it.idx)
+    {
+        loop
+            invariant self.it.idx >= old(self.it.idx)
+        {
             switch self.it.next() {
                 Some(x) => {
                     if !self.other.contains(x) {
@@ -294,15 +304,21 @@ extend<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> SetDifference<'b, T, A, S
         }
     }
 
-    pub fn size_hint(self: &SetDifference<'b, T, A, S>) (usize, Option<usize>) {
+    pub fn size_hint(self: &SetDifference<'b, T, A, S>) (usize, Option<usize>)
+        ensures |r| r.0 == 0
+    {
         let (_, hi) = self.it.size_hint();
         return (0, hi);
     }
 }
 
 extend<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> SetIntersection<'b, T, A, S> as Iterator<&'b T> {
-    pub fn next(self: &mut SetIntersection<'b, T, A, S>) Option<&'b T> {
-        loop {
+    pub fn next(self: &mut SetIntersection<'b, T, A, S>) Option<&'b T>
+        ensures |r| self.it.idx >= old(self.it.idx)
+    {
+        loop
+            invariant self.it.idx >= old(self.it.idx)
+        {
             switch self.it.next() {
                 Some(x) => {
                     if self.other.contains(x) {
@@ -316,14 +332,18 @@ extend<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> SetIntersection<'b, T, A,
         }
     }
 
-    pub fn size_hint(self: &SetIntersection<'b, T, A, S>) (usize, Option<usize>) {
+    pub fn size_hint(self: &SetIntersection<'b, T, A, S>) (usize, Option<usize>)
+        ensures |r| r.0 == 0
+    {
         let (_, hi) = self.it.size_hint();
         return (0, hi);
     }
 }
 
 extend<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> SetUnion<'b, T, A, S> as Iterator<&'b T> {
-    pub fn next(self: &mut SetUnion<'b, T, A, S>) Option<&'b T> {
+    pub fn next(self: &mut SetUnion<'b, T, A, S>) Option<&'b T>
+        ensures |r| self.first.idx >= old(self.first.idx) && self.rest.it.idx >= old(self.rest.it.idx)
+    {
         switch self.first.next() {
             Some(x) => {
                 return Some(x);
@@ -335,7 +355,9 @@ extend<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> SetUnion<'b, T, A, S> as 
 }
 
 extend<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> SetSymmetricDifference<'b, T, A, S> as Iterator<&'b T> {
-    pub fn next(self: &mut SetSymmetricDifference<'b, T, A, S>) Option<&'b T> {
+    pub fn next(self: &mut SetSymmetricDifference<'b, T, A, S>) Option<&'b T>
+        ensures |r| self.first.it.idx >= old(self.first.it.idx) && self.rest.it.idx >= old(self.rest.it.idx)
+    {
         switch self.first.next() {
             Some(x) => {
                 return Some(x);

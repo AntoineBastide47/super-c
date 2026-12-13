@@ -1921,7 +1921,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
 
     /// Number of entries.
     pub const fn len(self: &Map<K, V, A, S>) usize
-        ensures |r| r as int == self.view().len()
+        ensures |r| r == self.tab.len && r as int == self.view().len()
     {
         view_len(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap, self.tab.cap);
         return self.tab.len;
@@ -2598,12 +2598,16 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
 
     /// Keep only the entries for which `keep(key, value)` holds; the others are freed. `keep` runs once
     /// per entry and may change the value. O(capacity).
-    pub fn retain<F: fn(&K, &mut V) bool>(self: &mut Map<K, V, A, S>, keep: F) {
+    pub fn retain<F: fn(&K, &mut V) bool>(self: &mut Map<K, V, A, S>, keep: F)
+        ensures self.tab.len <= old(self.tab.len)
+    {
         self.retain_with(FnKeep::<F> { f: keep });
     }
 
     /// `retain` through a keep rule object; `Set::retain` passes one that reads the key only.
-    pub(package) fn retain_with<R: MapKeep<K, V>>(self: &mut Map<K, V, A, S>, rule: R) {
+    pub(package) fn retain_with<R: MapKeep<K, V>>(self: &mut Map<K, V, A, S>, rule: R)
+        ensures self.tab.len <= old(self.tab.len)
+    {
         if self.tab.len == 0 {
             return;
         }
@@ -2624,12 +2628,12 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         let c = self.tab.cap;
         let mask = c - 1;
         for k in 0..c
-            invariant self.tab.cap == c && e < c
+            invariant self.tab.cap == c && e < c && self.tab.len <= old(self.tab.len)
         {
-            let i = e + 1 + k & mask;
+            let i = e.wrapping_add(1).wrapping_add(k) & mask;
             // Each removal moves the next entry of the run, if any, to slot `i`: at most one per entry.
             for _r in 0..c
-                invariant self.tab.cap == c && i < c
+                invariant self.tab.cap == c && i < c && self.tab.len <= old(self.tab.len)
             {
                 if unsafe self.tab.used[i] == 0 || rule.keep(&unsafe self.tab.keys[i], &mut unsafe self.tab.vals[i]) {
                     break;
@@ -2700,7 +2704,9 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
 
     /// Move every entry out, leaving the map empty with its storage kept. The entries the iterator does
     /// not yield are freed when it is dropped.
-    pub const fn drain(self: &mut Map<K, V, A, S>) MapDrain<K, V, A, S> {
+    pub const fn drain(self: &mut Map<K, V, A, S>) MapDrain<K, V, A, S>
+        ensures |r| self.view() == Dict::<K, V>::empty() && r.tab.len == old(self.tab.len) && r.idx == 0
+    {
         // The map is empty while the drain lives, and gets its slots back, all empty, when it ends: a drain
         // that never ends leaves an empty map.
         let t = self.tab;
@@ -2708,6 +2714,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         none_used(block(self.tab.used), block(self.tab.keys), 0, &self.hasher);
         tagged_none(block(self.tab.used), block(self.tab.keys), 0, &self.hasher);
         count_none(block(self.tab.used));
+        view_zero(block(self.tab.used), block(self.tab.keys), block(self.tab.vals));
         return MapDrain::<K, V, A, S> { map: self, tab: t, idx: 0 };
     }
 }
@@ -3150,7 +3157,9 @@ pub struct MapValues<'a, V> {
 }
 
 /// Iterator over a map's values, writable, in slot order; borrows the map mutably.
-pub struct MapValuesMut<'a, V> {
+pub struct MapValuesMut<'a, V>
+    invariant self.idx <= self.cap
+{
     vals: *mut V,
     used: *const u8,
     idx: usize,
@@ -3159,7 +3168,9 @@ pub struct MapValuesMut<'a, V> {
 }
 
 /// Iterator over a map's `(key, value)` pairs in slot order; borrows the map.
-pub struct MapIter<'a, K, V> {
+pub struct MapIter<'a, K, V>
+    invariant self.idx <= self.cap
+{
     keys: *const K,
     vals: *const V,
     used: *const u8,
@@ -3169,7 +3180,9 @@ pub struct MapIter<'a, K, V> {
 }
 
 /// Iterator over a map's `(key, writable value)` pairs in slot order; borrows the map mutably.
-pub struct MapIterMut<'a, K, V> {
+pub struct MapIterMut<'a, K, V>
+    invariant self.idx <= self.cap
+{
     keys: *const K,
     vals: *mut V,
     used: *const u8,
@@ -3182,6 +3195,7 @@ pub struct MapIterMut<'a, K, V> {
 /// map empty.
 pub struct MapDrain<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher>
     invariant self.tab.well() && self.tab.len as int == used_count(block(self.tab.used), self.tab.cap)
+    invariant self.idx <= self.tab.cap
     invariant owns_array::<K, A>(self.tab.keys, self.tab.cap) && owns_array::<V, A>(self.tab.vals, self.tab.cap) && owns_array::<
         u8,
         A
@@ -3194,12 +3208,16 @@ pub struct MapDrain<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher>
 
 extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     /// A cursor over the keys (`&K`).
-    pub const fn keys(self: &Map<K, V, A, S>) MapKeys<K> {
+    pub const fn keys(self: &Map<K, V, A, S>) MapKeys<K>
+        ensures |r| r.idx == 0 && r.cap == self.tab.cap && r.left == self.tab.len
+    {
         return MapKeys::<K> { keys: self.tab.keys, used: self.tab.used, idx: 0, cap: self.tab.cap, left: self.tab.len };
     }
 
     /// A cursor over the values (`&V`).
-    pub const fn values(self: &Map<K, V, A, S>) MapValues<V> {
+    pub const fn values(self: &Map<K, V, A, S>) MapValues<V>
+        ensures |r| r.idx == 0 && r.cap == self.tab.cap && r.left == self.tab.len
+    {
         return MapValues::<V> {
             vals: self.tab.vals,
             used: self.tab.used,
@@ -3210,7 +3228,9 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     /// A cursor over the values, writable (`&mut V`).
-    pub const fn values_mut(self: &mut Map<K, V, A, S>) MapValuesMut<V> {
+    pub const fn values_mut(self: &mut Map<K, V, A, S>) MapValuesMut<V>
+        ensures |r| r.idx == 0 && r.cap == self.tab.cap && r.left == self.tab.len
+    {
         return MapValuesMut::<V> {
             vals: self.tab.vals,
             used: self.tab.used,
@@ -3221,7 +3241,9 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     /// A cursor over the `(&K, &V)` pairs.
-    pub const fn iter(self: &Map<K, V, A, S>) MapIter<K, V> {
+    pub const fn iter(self: &Map<K, V, A, S>) MapIter<K, V>
+        ensures |r| r.idx == 0 && r.cap == self.tab.cap && r.left == self.tab.len
+    {
         return MapIter::<K, V> {
             keys: self.tab.keys,
             vals: self.tab.vals,
@@ -3233,7 +3255,9 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     /// A cursor over the `(&K, &mut V)` pairs.
-    pub const fn iter_mut(self: &mut Map<K, V, A, S>) MapIterMut<K, V> {
+    pub const fn iter_mut(self: &mut Map<K, V, A, S>) MapIterMut<K, V>
+        ensures |r| r.idx == 0 && r.cap == self.tab.cap && r.left == self.tab.len
+    {
         return MapIterMut::<K, V> {
             keys: self.tab.keys,
             vals: self.tab.vals,
@@ -3246,8 +3270,17 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
 }
 
 // The cursor steps shared by the iterators: the next occupied slot from the front or the back.
-const fn map_step_front(used: *const u8, idx: &mut usize, cap: usize) Option<usize> {
-    while *idx < cap {
+const fn map_step_front(used: *const u8, idx: &mut usize, cap: usize) Option<usize>
+    ensures |r| old(*idx) >= cap ==> r.is_none() && *idx == old(*idx)
+    ensures |r| old(*idx) < cap ==> *idx > old(*idx) && *idx <= cap && (r.is_none() ==> *idx == cap)
+    ensures |r| switch r {
+        Some(i) => old(*idx) <= i && i < cap && *idx == i + 1,
+        None => true,
+    }
+{
+    while *idx < cap
+        invariant *idx >= old(*idx) && (*idx <= cap || *idx == old(*idx))
+    {
         let i = *idx;
         *idx = i + 1;
         if unsafe used[i] != 0 {
@@ -3257,8 +3290,17 @@ const fn map_step_front(used: *const u8, idx: &mut usize, cap: usize) Option<usi
     return None;
 }
 
-const fn map_step_back(used: *const u8, idx: usize, cap: &mut usize) Option<usize> {
-    while *cap > idx {
+const fn map_step_back(used: *const u8, idx: usize, cap: &mut usize) Option<usize>
+    ensures |r| old(*cap) <= idx ==> r.is_none() && *cap == old(*cap)
+    ensures |r| old(*cap) > idx ==> *cap < old(*cap) && *cap >= idx && (r.is_none() ==> *cap == idx)
+    ensures |r| switch r {
+        Some(i) => idx <= i && i < old(*cap) && *cap == i,
+        None => true,
+    }
+{
+    while *cap > idx
+        invariant *cap <= old(*cap) && (*cap >= idx || *cap == old(*cap))
+    {
         *cap = *cap - 1;
         if unsafe used[*cap] != 0 {
             return Some(*cap);
@@ -3268,26 +3310,38 @@ const fn map_step_back(used: *const u8, idx: usize, cap: &mut usize) Option<usiz
 }
 
 extend<'a, K> MapKeys<'a, K> as Iterator<&'a K> {
-    pub const fn next(self: &mut MapKeys<'a, K>) Option<&'a K> {
+    pub const fn next(self: &mut MapKeys<'a, K>) Option<&'a K>
+        ensures |r| old(self.idx) >= self.cap ==> r.is_none() && self.idx == old(self.idx)
+        ensures |r| old(self.idx) < self.cap ==> self.idx > old(self.idx) && self.idx <= self.cap && self.left <= old(self.left)
+    {
         return switch map_step_front(self.used, &mut self.idx, self.cap) {
             Some(i) => {
-                self.left = self.left - 1;
+                if self.left > 0 {
+                    self.left = self.left - 1;
+                }
                 Some(unsafe &*(self.keys + i))
             },
             None => Option::<&'a K>::None,
         };
     }
 
-    pub const fn size_hint(self: &MapKeys<'a, K>) (usize, Option<usize>) {
+    pub const fn size_hint(self: &MapKeys<'a, K>) (usize, Option<usize>)
+        ensures |r| r.0 == self.left && r.1 == Option::<usize>::Some(self.left)
+    {
         return (self.left, Option::<usize>::Some(self.left));
     }
 }
 
 extend<'a, K> MapKeys<'a, K> as DoubleEndedIterator<&'a K> {
-    pub const fn next_back(self: &mut MapKeys<'a, K>) Option<&'a K> {
+    pub const fn next_back(self: &mut MapKeys<'a, K>) Option<&'a K>
+        ensures |r| old(self.cap) <= self.idx ==> r.is_none() && self.cap == old(self.cap)
+        ensures |r| old(self.cap) > self.idx ==> self.cap < old(self.cap) && self.cap >= self.idx && self.left <= old(self.left)
+    {
         return switch map_step_back(self.used, self.idx, &mut self.cap) {
             Some(i) => {
-                self.left = self.left - 1;
+                if self.left > 0 {
+                    self.left = self.left - 1;
+                }
                 Some(unsafe &*(self.keys + i))
             },
             None => Option::<&'a K>::None,
@@ -3296,26 +3350,38 @@ extend<'a, K> MapKeys<'a, K> as DoubleEndedIterator<&'a K> {
 }
 
 extend<'a, V> MapValues<'a, V> as Iterator<&'a V> {
-    pub const fn next(self: &mut MapValues<'a, V>) Option<&'a V> {
+    pub const fn next(self: &mut MapValues<'a, V>) Option<&'a V>
+        ensures |r| old(self.idx) >= self.cap ==> r.is_none() && self.idx == old(self.idx)
+        ensures |r| old(self.idx) < self.cap ==> self.idx > old(self.idx) && self.idx <= self.cap && self.left <= old(self.left)
+    {
         return switch map_step_front(self.used, &mut self.idx, self.cap) {
             Some(i) => {
-                self.left = self.left - 1;
+                if self.left > 0 {
+                    self.left = self.left - 1;
+                }
                 Some(unsafe &*(self.vals + i))
             },
             None => Option::<&'a V>::None,
         };
     }
 
-    pub const fn size_hint(self: &MapValues<'a, V>) (usize, Option<usize>) {
+    pub const fn size_hint(self: &MapValues<'a, V>) (usize, Option<usize>)
+        ensures |r| r.0 == self.left && r.1 == Option::<usize>::Some(self.left)
+    {
         return (self.left, Option::<usize>::Some(self.left));
     }
 }
 
 extend<'a, V> MapValues<'a, V> as DoubleEndedIterator<&'a V> {
-    pub const fn next_back(self: &mut MapValues<'a, V>) Option<&'a V> {
+    pub const fn next_back(self: &mut MapValues<'a, V>) Option<&'a V>
+        ensures |r| old(self.cap) <= self.idx ==> r.is_none() && self.cap == old(self.cap)
+        ensures |r| old(self.cap) > self.idx ==> self.cap < old(self.cap) && self.cap >= self.idx && self.left <= old(self.left)
+    {
         return switch map_step_back(self.used, self.idx, &mut self.cap) {
             Some(i) => {
-                self.left = self.left - 1;
+                if self.left > 0 {
+                    self.left = self.left - 1;
+                }
                 Some(unsafe &*(self.vals + i))
             },
             None => Option::<&'a V>::None,
@@ -3324,26 +3390,38 @@ extend<'a, V> MapValues<'a, V> as DoubleEndedIterator<&'a V> {
 }
 
 extend<'a, V> MapValuesMut<'a, V> as Iterator<&'a mut V> {
-    pub fn next(self: &mut MapValuesMut<'a, V>) Option<&'a mut V> {
+    pub fn next(self: &mut MapValuesMut<'a, V>) Option<&'a mut V>
+        ensures |r| old(self.idx) >= self.cap ==> r.is_none() && self.idx == old(self.idx)
+        ensures |r| old(self.idx) < self.cap ==> self.idx > old(self.idx) && self.idx <= self.cap && self.left <= old(self.left)
+    {
         return switch map_step_front(self.used, &mut self.idx, self.cap) {
             Some(i) => {
-                self.left = self.left - 1;
+                if self.left > 0 {
+                    self.left = self.left - 1;
+                }
                 Some(unsafe &mut *(self.vals + i))
             },
             None => Option::<&'a mut V>::None,
         };
     }
 
-    pub fn size_hint(self: &MapValuesMut<'a, V>) (usize, Option<usize>) {
+    pub fn size_hint(self: &MapValuesMut<'a, V>) (usize, Option<usize>)
+        ensures |r| r.0 == self.left && r.1 == Option::<usize>::Some(self.left)
+    {
         return (self.left, Option::<usize>::Some(self.left));
     }
 }
 
 extend<'a, V> MapValuesMut<'a, V> as DoubleEndedIterator<&'a mut V> {
-    pub fn next_back(self: &mut MapValuesMut<'a, V>) Option<&'a mut V> {
+    pub fn next_back(self: &mut MapValuesMut<'a, V>) Option<&'a mut V>
+        ensures |r| old(self.cap) <= self.idx ==> r.is_none() && self.cap == old(self.cap)
+        ensures |r| old(self.cap) > self.idx ==> self.cap < old(self.cap) && self.cap >= self.idx && self.left <= old(self.left)
+    {
         return switch map_step_back(self.used, self.idx, &mut self.cap) {
             Some(i) => {
-                self.left = self.left - 1;
+                if self.left > 0 {
+                    self.left = self.left - 1;
+                }
                 Some(unsafe &mut *(self.vals + i))
             },
             None => Option::<&'a mut V>::None,
@@ -3352,26 +3430,38 @@ extend<'a, V> MapValuesMut<'a, V> as DoubleEndedIterator<&'a mut V> {
 }
 
 extend<'a, K, V> MapIter<'a, K, V> as Iterator<(&'a K, &'a V)> {
-    pub const fn next(self: &mut MapIter<'a, K, V>) Option<(&'a K, &'a V)> {
+    pub const fn next(self: &mut MapIter<'a, K, V>) Option<(&'a K, &'a V)>
+        ensures |r| old(self.idx) >= self.cap ==> r.is_none() && self.idx == old(self.idx)
+        ensures |r| old(self.idx) < self.cap ==> self.idx > old(self.idx) && self.idx <= self.cap && self.left <= old(self.left)
+    {
         return switch map_step_front(self.used, &mut self.idx, self.cap) {
             Some(i) => {
-                self.left = self.left - 1;
+                if self.left > 0 {
+                    self.left = self.left - 1;
+                }
                 Some((unsafe &*(self.keys + i), unsafe &*(self.vals + i)))
             },
             None => Option::<(&'a K, &'a V)>::None,
         };
     }
 
-    pub const fn size_hint(self: &MapIter<'a, K, V>) (usize, Option<usize>) {
+    pub const fn size_hint(self: &MapIter<'a, K, V>) (usize, Option<usize>)
+        ensures |r| r.0 == self.left && r.1 == Option::<usize>::Some(self.left)
+    {
         return (self.left, Option::<usize>::Some(self.left));
     }
 }
 
 extend<'a, K, V> MapIter<'a, K, V> as DoubleEndedIterator<(&'a K, &'a V)> {
-    pub const fn next_back(self: &mut MapIter<'a, K, V>) Option<(&'a K, &'a V)> {
+    pub const fn next_back(self: &mut MapIter<'a, K, V>) Option<(&'a K, &'a V)>
+        ensures |r| old(self.cap) <= self.idx ==> r.is_none() && self.cap == old(self.cap)
+        ensures |r| old(self.cap) > self.idx ==> self.cap < old(self.cap) && self.cap >= self.idx && self.left <= old(self.left)
+    {
         return switch map_step_back(self.used, self.idx, &mut self.cap) {
             Some(i) => {
-                self.left = self.left - 1;
+                if self.left > 0 {
+                    self.left = self.left - 1;
+                }
                 Some((unsafe &*(self.keys + i), unsafe &*(self.vals + i)))
             },
             None => Option::<(&'a K, &'a V)>::None,
@@ -3380,26 +3470,38 @@ extend<'a, K, V> MapIter<'a, K, V> as DoubleEndedIterator<(&'a K, &'a V)> {
 }
 
 extend<'a, K, V> MapIterMut<'a, K, V> as Iterator<(&'a K, &'a mut V)> {
-    pub fn next(self: &mut MapIterMut<'a, K, V>) Option<(&'a K, &'a mut V)> {
+    pub fn next(self: &mut MapIterMut<'a, K, V>) Option<(&'a K, &'a mut V)>
+        ensures |r| old(self.idx) >= self.cap ==> r.is_none() && self.idx == old(self.idx)
+        ensures |r| old(self.idx) < self.cap ==> self.idx > old(self.idx) && self.idx <= self.cap && self.left <= old(self.left)
+    {
         return switch map_step_front(self.used, &mut self.idx, self.cap) {
             Some(i) => {
-                self.left = self.left - 1;
+                if self.left > 0 {
+                    self.left = self.left - 1;
+                }
                 Some((unsafe &*(self.keys + i), unsafe &mut *(self.vals + i)))
             },
             None => Option::<(&'a K, &'a mut V)>::None,
         };
     }
 
-    pub fn size_hint(self: &MapIterMut<'a, K, V>) (usize, Option<usize>) {
+    pub fn size_hint(self: &MapIterMut<'a, K, V>) (usize, Option<usize>)
+        ensures |r| r.0 == self.left && r.1 == Option::<usize>::Some(self.left)
+    {
         return (self.left, Option::<usize>::Some(self.left));
     }
 }
 
 extend<'a, K, V> MapIterMut<'a, K, V> as DoubleEndedIterator<(&'a K, &'a mut V)> {
-    pub fn next_back(self: &mut MapIterMut<'a, K, V>) Option<(&'a K, &'a mut V)> {
+    pub fn next_back(self: &mut MapIterMut<'a, K, V>) Option<(&'a K, &'a mut V)>
+        ensures |r| old(self.cap) <= self.idx ==> r.is_none() && self.cap == old(self.cap)
+        ensures |r| old(self.cap) > self.idx ==> self.cap < old(self.cap) && self.cap >= self.idx && self.left <= old(self.left)
+    {
         return switch map_step_back(self.used, self.idx, &mut self.cap) {
             Some(i) => {
-                self.left = self.left - 1;
+                if self.left > 0 {
+                    self.left = self.left - 1;
+                }
                 Some((unsafe &*(self.keys + i), unsafe &mut *(self.vals + i)))
             },
             None => Option::<(&'a K, &'a mut V)>::None,
@@ -3408,7 +3510,10 @@ extend<'a, K, V> MapIterMut<'a, K, V> as DoubleEndedIterator<(&'a K, &'a mut V)>
 }
 
 extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> MapDrain<K, V, A, S> as Iterator<(K, V)> {
-    pub fn next(self: &mut MapDrain<K, V, A, S>) Option<(K, V)> {
+    pub fn next(self: &mut MapDrain<K, V, A, S>) Option<(K, V)>
+        ensures |r| r.is_none() ==> self.idx == self.tab.cap && self.tab.len == old(self.tab.len)
+        ensures |r| r.is_some() ==> self.idx > old(self.idx) && self.idx <= self.tab.cap && self.tab.len == old(self.tab.len) - 1
+    {
         for i in self.idx..self.tab.cap {
             if unsafe self.tab.used[i] != 0 {
                 self.idx = i + 1;
@@ -3423,13 +3528,17 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> MapDrain<K, V, A, S> as It
         return None;
     }
 
-    pub fn size_hint(self: &MapDrain<K, V, A, S>) (usize, Option<usize>) {
+    pub fn size_hint(self: &MapDrain<K, V, A, S>) (usize, Option<usize>)
+        ensures |r| r.0 == self.tab.len && r.1 == Option::<usize>::Some(self.tab.len)
+    {
         return (self.tab.len, Option::<usize>::Some(self.tab.len));
     }
 }
 
 extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> MapDrain<K, V, A, S> as Free {
-    pub fn free(self: &mut MapDrain<K, V, A, S>) {
+    pub fn free(self: &mut MapDrain<K, V, A, S>)
+        ensures self.tab.cap > 0 ==> self.map.view() == Dict::<K, V>::empty()
+    {
         // The entries not taken, then the slots back to the map, empty.
         let t = self.tab;
         drop_entries(&t);
@@ -3438,6 +3547,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> MapDrain<K, V, A, S> as Fr
             count_zero(block(self.map.tab.used), self.map.tab.cap);
             none_used(block(self.map.tab.used), block(self.map.tab.keys), self.map.tab.cap, &self.map.hasher);
             tagged_none(block(self.map.tab.used), block(self.map.tab.keys), self.map.tab.cap, &self.map.hasher);
+            view_none(block(self.map.tab.used), block(self.map.tab.keys), block(self.map.tab.vals), self.map.tab.cap);
         }
     }
 }

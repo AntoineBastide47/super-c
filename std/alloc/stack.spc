@@ -38,14 +38,18 @@ pub struct Stack {
 }
 
 extend Stack {
-    pub const fn new() Stack {
+    pub const fn new() Stack
+        panics if false
+    {
         return Stack { task_local: [] };
     }
 
     /// The bytes the current task (off the pool: the current thread) holds in its region, headers and
     /// alignment padding included; 0 when it has no region, and always on WebAssembly.
     @platform(!wasm)
-    pub fn used() usize {
+    pub fn used() usize
+        panics if true
+    {
         let r = sc_runtime::sc_rt_stk_get() as *mut Region;
         if r == null {
             return 0;
@@ -53,7 +57,9 @@ extend Stack {
         return unsafe (*r).top - (r as usize + sizeof(Region));
     }
     @platform(wasm)
-    pub fn used() usize {
+    pub fn used() usize
+        ensures |r| r == 0
+    {
         return 0;
     }
 }
@@ -66,9 +72,9 @@ extend Stack as Default {
 
 @platform(!wasm)
 extend Stack as Allocator {
-    // A block of a region: not null, aligned as asked.
+    // A block of a region: not null, aligned to at least 8 and the requested alignment, with room for its header.
     pub spec fn owns(ptr: *mut void, size: usize, align: usize) bool {
-        return ptr != null && align != 0 && (ptr as usize & align - 1) == 0;
+        return ptr != null && align != 0 && (ptr as usize & align - 1) == 0 && (ptr as usize & 7) == 0 && ptr as usize >= HDR;
     }
 
     @always_inline
@@ -134,7 +140,10 @@ struct Region {
 // The current region, made at the first use.
 @platform(!wasm)
 @always_inline
-fn region() *mut Region {
+fn region() *mut Region
+    panics if true
+    ensures |r| r != null
+{
     let r = sc_runtime::sc_rt_stk_get() as *mut Region;
     if likely(r != null) {
         return r;
@@ -144,7 +153,10 @@ fn region() *mut Region {
 
 @platform(!wasm)
 @noinline
-fn region_new() *mut Region {
+fn region_new() *mut Region
+    panics if true
+    ensures |r| r != null
+{
     let page = sc_runtime::sc_rt_page_size();
     let first = (FIRST_COMMIT + page - 1) / page * page;
     let p = unsafe sc_runtime::sc_rt_region_reserve(REGION_BYTES);
@@ -156,6 +168,9 @@ fn region_new() *mut Region {
     }
     let r = p as *mut Region;
     let base = p as usize;
+    if first < sizeof(Region) || base > usize::MAX - first {
+        panic("Stack: invalid region layout");
+    }
     unsafe *r = Region { len: REGION_BYTES, top: base + sizeof(Region), last: 0, commit: base + first };
     unsafe sc_runtime::sc_rt_stk_adopt(p);
     return r;
@@ -167,7 +182,7 @@ extend Region {
     unsafe fn alloc(self: &mut Region, size: usize, align: usize) *mut void
         requires align != 0 && (align & align - 1) == 0
         panics if true
-        ensures |r| r != null && (r as usize & align - 1) == 0
+        ensures |r| r != null && (r as usize & align - 1) == 0 && (r as usize & 7) == 0 && r as usize >= HDR
     {
         let a = align.max(8);
         let limit = self.limit();
@@ -193,7 +208,10 @@ extend Region {
     }
 
     @always_inline
-    unsafe fn dealloc(self: &mut Region, ptr: *mut void) {
+    unsafe fn dealloc(self: &mut Region, ptr: *mut void)
+        requires ptr == null || ptr as usize >= HDR && (ptr as usize & 7) == 0
+        panics if true
+    {
         // A null pointer (an empty container's) is no block, and `last` is 0 when the region holds none.
         let at = ptr as usize;
         if at == 0 {
@@ -207,16 +225,18 @@ extend Region {
     }
 
     unsafe fn realloc(self: &mut Region, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void
-        requires align != 0 && (align & align - 1) == 0 && (ptr as usize & align - 1) == 0
+        requires align != 0 && (align & align - 1) == 0
+        requires ptr == null || (ptr as usize & align - 1) == 0 && (ptr as usize & 7) == 0 && ptr as usize >= HDR
         panics if true
-        ensures |r| r != null && (r as usize & align - 1) == 0
+        ensures |r| r != null && (r as usize & align - 1) == 0 && (r as usize & 7) == 0 && r as usize >= HDR
     {
         let at = ptr as usize;
         if at == 0 {
             return unsafe self.alloc(new_size, align);
         }
         if at == self.last {
-            if new_size > self.limit() - at {
+            let lim = self.limit();
+            if at > lim || new_size > lim - at {
                 panic("Stack: the region is full");
             }
             let end = at + new_size;
@@ -239,16 +259,31 @@ extend Region {
     }
 
     // One past the last byte of the range.
-    const fn limit(self: &Region) usize {
-        return (self as *const Region) as usize + self.len;
+    const fn limit(self: &Region) usize
+        panics if (self as *const Region) as usize > usize::MAX - self.len
+        ensures |r| r as int == ((self as *const Region) as usize) as int + self.len as int
+    {
+        let base = (self as *const Region) as usize;
+        if base > usize::MAX - self.len {
+            panic("Stack: region address overflow");
+        }
+        return base + self.len;
     }
 
     // Remove the top block, then each freed block that comes on top after it.
-    fn pop(self: &mut Region) {
+    fn pop(self: &mut Region)
+        requires self.last != 0
+        panics if true
+    {
         loop {
             let h = (self.last - HDR) as *const usize;
-            self.top = unsafe *h;
-            self.last = unsafe *(h + 1) & ~FREED;
+            let prev_top = unsafe *h;
+            let prev_last = unsafe *(h + 1) & ~FREED;
+            if prev_top > self.commit || prev_last != 0 && ((prev_last & 7) != 0 || prev_last < HDR || prev_last > prev_top) {
+                panic("Stack: corrupt block header");
+            }
+            self.top = prev_top;
+            self.last = prev_last;
             if self.last == 0 || (unsafe *((self.last - HDR) as *const usize + 1) & FREED) == 0 {
                 self.shrunk();
                 return;
@@ -258,7 +293,9 @@ extend Region {
 
     // The top went down: give pages back when the committed bytes pass four times the used ones.
     @always_inline
-    fn shrunk(self: &mut Region) {
+    fn shrunk(self: &mut Region)
+        panics if true
+    {
         let base = (self as *mut Region) as usize;
         let used = (self.top - base).max(FIRST_COMMIT);
         if unlikely(self.commit - base > 4 * used) {
@@ -268,17 +305,25 @@ extend Region {
 
     // Keep twice `used` bytes committed, whole pages, and give the rest back.
     @noinline
-    fn trim(self: &mut Region, used: usize) {
+    fn trim(self: &mut Region, used: usize)
+        panics if true
+    {
         let base = (self as *mut Region) as usize;
         let page = sc_runtime::sc_rt_page_size();
         let keep = (2 * used + page - 1) / page * page;
+        if base > usize::MAX - keep || base + keep < self.top || base + keep > self.commit {
+            return;
+        }
         unsafe sc_runtime::sc_rt_region_decommit(ptr::from_addr_mut::<void>(base + keep), self.commit - base - keep);
         self.commit = base + keep;
     }
 
     // Commit the pages up to `end`, and at least double the committed bytes.
     @noinline
-    fn grow(self: &mut Region, end: usize) {
+    fn grow(self: &mut Region, end: usize)
+        panics if true
+        ensures self.commit >= end
+    {
         let base = (self as *mut Region) as usize;
         let page = sc_runtime::sc_rt_page_size();
         let have = self.commit - base;
@@ -289,6 +334,9 @@ extend Region {
         };
         if want < end - base {
             want = (end - base + page - 1) / page * page;
+        }
+        if base > usize::MAX - want || base + want < end {
+            panic("Stack: out of memory");
         }
         if !unsafe sc_runtime::sc_rt_region_commit(ptr::from_addr_mut::<void>(self.commit), want - have) {
             panic("Stack: out of memory");

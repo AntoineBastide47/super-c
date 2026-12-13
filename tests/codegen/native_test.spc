@@ -34008,14 +34008,170 @@ b5(v22: i32):
 void trap(void) { abort(); }
 uint32_t probe_and_ror(uint32_t, uint64_t, uint32_t);
 int main(void) {
-  uint32_t acc = 7u;
-  uint64_t r = 5u;
+  uint32_t acc = 8u;
+  uint64_t r = 3u;
   for (uint32_t i = 0; i < 4; i++) {
     acc += 305419896u;
     acc = (acc >> (uint32_t)r) | (acc << ((uint32_t)(-r) & 31u));
   }
-  return probe_and_ror(7u, 5u, 4u) == (acc ^ 7u) ? 0 : 1;
+  return probe_and_ror(8u, 3u, 4u) == (acc ^ 8u) ? 0 : 1;
 }
 )";
     assert_eq(run_native_with(lir, drv, 0), 0);
+}
+
+// A select on a materialized `icmp` result from an earlier block tests that bool against 0 (`cmp w_bool, #0`);
+// a subsequent folded `icmp` on the same SSA operands must not treat those flags as `cmp a, b`.
+@test
+fn a64_folded_cmp_does_not_reuse_materialized_bool_test() {
+    if !cli::has_cc() {
+        return;
+    }
+    let lir = M"(lir ptr 8
+sym @sign_hi fn global
+fn @sign_hi
+  sig (i32, ptr) -> void
+b0(v0: i32, v1: ptr):
+  v2 = iconst.i32 1
+  v3 = iconst.i32 2
+  v4 = iconst.i64 1
+  v5 = iconst.i64 -1
+  v6 = icmp.eq v0, v2
+  v7 = icmp.eq v0, v3
+  v8 = or.i8 v6, v7
+  br v8, b2, b1
+b1:
+  v9 = iconst.i64 0
+  store v9, v1 align 3
+  store v9, v1+8 align 3
+  ret
+b2:
+  v10 = select.i64 v6, v4, v5
+  v11 = iconst.i64 0
+  v12 = icmp.ne v0, v2
+  v13 = select.i64 v12, v5, v11
+  store v10, v1 align 3
+  store v13, v1+8 align 3
+  ret
+)";
+    let drv = M"(#include <stdint.h>
+void sign_hi(int32_t, int64_t *);
+int main(void) {
+  int64_t out[2] = {99, 99};
+  sign_hi(1, out);
+  if (out[0] != 1 || out[1] != 0) return 1;
+  sign_hi(2, out);
+  if (out[0] != -1 || out[1] != -1) return 2;
+  sign_hi(3, out);
+  if (out[0] != 0 || out[1] != 0) return 3;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// A narrow field loaded from an aggregate return register (`result_load`) or register-passed aggregate
+// parameter (`reg_param`) keeps the full 64-bit register without zero-extending above the field width.
+// `Live::zero_above` must return false so neither `zext` folding (`Live::fold_views`) nor block-param
+// boolean tests (`a64gen` `cbnz` vs `tst #0xff`) observe garbage in the upper bits.
+@test
+fn narrow_aggregate_return_and_param_clear_upper_bits() {
+    if !cli::has_cc() {
+        return;
+    }
+    let lir = M"(lir ptr 8
+sym @dirty_pair fn global
+sym @ret_branch fn global
+sym @ret_zext fn global
+sym @param_branch fn global
+sym @param_zext fn global
+fn @ret_branch
+  layout l0 size 16 align 3 [0 i64, 8 i8]
+  sig (i32) -> i32
+  slot s0 size 16 align 3
+b0(v0: i32):
+  v1 = slotaddr s0
+  v2 = iconst.i8 0
+  v3 = iconst.i32 0
+  v4 = icmp.ne v0, v3
+  br v4, b1, b2(v2)
+b1:
+  call @dirty_pair(v0, v1) : (i32) -> l0
+  v5 = load.i8 v1+8 align 0
+  jmp b2(v5)
+b2(v6: i8):
+  br v6, b3, b4
+b3:
+  v7 = iconst.i32 1
+  ret v7
+b4:
+  v8 = iconst.i32 0
+  ret v8
+fn @ret_zext
+  layout l0 size 16 align 3 [0 i64, 8 i8]
+  sig (i32) -> i64
+  slot s0 size 16 align 3
+b0(v0: i32):
+  v1 = slotaddr s0
+  call @dirty_pair(v0, v1) : (i32) -> l0
+  v2 = load.i8 v1+8 align 0
+  v3 = zext.i64 v2
+  ret v3
+fn @param_branch
+  layout l0 size 16 align 3 [0 i64, 8 i8]
+  sig (l0, i32) -> i32
+b0(v0: ptr, v1: i32):
+  v2 = iconst.i8 0
+  v3 = iconst.i32 0
+  v4 = icmp.ne v1, v3
+  br v4, b1, b2(v2)
+b1:
+  v5 = load.i8 v0+8 align 0
+  jmp b2(v5)
+b2(v6: i8):
+  br v6, b3, b4
+b3:
+  v7 = iconst.i32 1
+  ret v7
+b4:
+  v8 = iconst.i32 0
+  ret v8
+fn @param_zext
+  layout l0 size 16 align 3 [0 i64, 8 i8]
+  sig (l0) -> i64
+b0(v0: ptr):
+  v1 = load.i8 v0+8 align 0
+  v2 = zext.i64 v1
+  ret v2
+)";
+    let drv = M"(#include <stdint.h>
+struct Pair { uint64_t a; uint64_t b; };
+struct Pair dirty_pair(int32_t k) {
+  struct Pair p;
+  p.a = 42;
+  p.b = (k == 1) ? 0xdeadbeef00ULL : 0xdeadbeef01ULL;
+  return p;
+}
+int32_t ret_branch(int32_t);
+uint64_t ret_zext(int32_t);
+int32_t param_branch(struct Pair, int32_t);
+uint64_t param_zext(struct Pair);
+int main(void) {
+  if (ret_branch(1) != 0) return 1;
+  if (ret_branch(2) != 1) return 2;
+  if (ret_branch(0) != 0) return 3;
+  if (ret_zext(1) != 0) return 4;
+  if (ret_zext(2) != 1) return 5;
+  struct Pair p0 = { 7, 0x1234567800ULL };
+  struct Pair p1 = { 7, 0x1234567801ULL };
+  if (param_branch(p0, 1) != 0) return 6;
+  if (param_branch(p1, 1) != 1) return 7;
+  if (param_zext(p0) != 0) return 8;
+  if (param_zext(p1) != 1) return 9;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
 }

@@ -13291,7 +13291,9 @@ pub(package) fn heap_restore_top<T: Ord>(v: []mut T)
 
 extend<T> Slice<T> {
     /// A borrowing iterator over the elements in order, double-ended, with an exact size.
-    pub const fn iter(self: &Slice<T>) VecIter<T> {
+    pub const fn iter(self: &Slice<T>) VecIter<T>
+        ensures |r| r.idx == 0 && r.stop == self.len && r.data == self.ptr
+    {
         return VecIter::<T> { data: self.ptr, idx: 0, stop: self.len };
     }
 
@@ -13754,14 +13756,19 @@ extend<T: Format> Slice<T> as Format {
 
 /// A borrowing iterator over the elements of a `[]mut T`, yielding `&mut T` in order. Double-ended,
 /// with an exact size.
-pub struct SliceIterMut<'a, T> {
+pub struct SliceIterMut<'a, T>
+    invariant self.idx <= self.stop
+{
     data: *mut T,
     idx: usize,
     stop: usize,
 }
 
 extend<'a, T> SliceIterMut<'a, T> as Iterator<&'a mut T> {
-    pub const fn next(self: &mut SliceIterMut<'a, T>) Option<&'a mut T> {
+    pub const fn next(self: &mut SliceIterMut<'a, T>) Option<&'a mut T>
+        ensures |r| old(self.idx) >= old(self.stop) ==> r.is_none() && self.idx == old(self.idx) && self.stop == old(self.stop)
+        ensures |r| old(self.idx) < old(self.stop) ==> r.is_some() && self.idx == old(self.idx) + 1 && self.stop == old(self.stop)
+    {
         if self.idx >= self.stop {
             return None;
         }
@@ -13770,14 +13777,19 @@ extend<'a, T> SliceIterMut<'a, T> as Iterator<&'a mut T> {
         return Some(r);
     }
 
-    pub const fn size_hint(self: &SliceIterMut<'a, T>) (usize, Option<usize>) {
+    pub const fn size_hint(self: &SliceIterMut<'a, T>) (usize, Option<usize>)
+        ensures |r| r.0 == self.stop - self.idx && r.1 == Option::<usize>::Some(r.0)
+    {
         let n = self.stop - self.idx;
         return (n, Option::<usize>::Some(n));
     }
 }
 
 extend<'a, T> SliceIterMut<'a, T> as DoubleEndedIterator<&'a mut T> {
-    pub const fn next_back(self: &mut SliceIterMut<'a, T>) Option<&'a mut T> {
+    pub const fn next_back(self: &mut SliceIterMut<'a, T>) Option<&'a mut T>
+        ensures |r| old(self.idx) >= old(self.stop) ==> r.is_none() && self.idx == old(self.idx) && self.stop == old(self.stop)
+        ensures |r| old(self.idx) < old(self.stop) ==> r.is_some() && self.idx == old(self.idx) && self.stop == old(self.stop) - 1
+    {
         if self.idx >= self.stop {
             return None;
         }
@@ -13795,7 +13807,9 @@ extend<T> SliceMut<T> {
     }
 
     /// A borrowing iterator over the elements, yielding `&mut T`.
-    pub const fn iter_mut(self: SliceMut<T>) SliceIterMut<T> {
+    pub const fn iter_mut(self: SliceMut<T>) SliceIterMut<T>
+        ensures |r| r.idx == 0 && r.stop == self.len && r.data == self.ptr
+    {
         return SliceIterMut::<T> { data: self.ptr, idx: 0, stop: self.len };
     }
 

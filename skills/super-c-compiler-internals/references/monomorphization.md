@@ -32,8 +32,9 @@ Full monomorphization is the only generic backend.
   test items under `--test`, a `[lib]` build's exported functions, every project function of a
   build with no entry, `@export`/`@used`/link-section items, and the methods the emitter's fixed
   text calls (`Global::alloc`, `Global::dealloc`, `str::from_cstr`). The result predicts the seeds
-  (`Mangler.fn_pred`). A direct call of an inline candidate (`InlineStore::keeps`) reaches what the
-  callee references, not the callee, since the call splices its body. Every other concrete function
+  (`Mangler.fn_pred`). A direct call of an inline candidate (`InlineStore::reach_skips`, covering
+  both Core-IR spliced `keeps` bodies and native LIR-inlined `lir_small` candidates) reaches what
+  the callee references, not the callee, since the call splices its body. Every other concrete function
   the rendered text spells (`Mangler::fn_ref`, inside `fn_sym`; journaled as `RK_FNREF`), such as a
   candidate a call site does not splice (budget, depth, features), is rendered late, between full
   instance drains (`cemit_seed_fn`). A name spelled after the graph freed its bodies is an internal

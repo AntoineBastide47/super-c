@@ -46,9 +46,9 @@ spec fn rc_block_guard<T, A: Allocator>(p: *mut RcInner<T, A>) bool {
 /// A shared, reference-counted handle to a `T` in a block from allocator `A`. Not thread-safe.
 @no_const
 pub struct Rc<T, A: Allocator = Global>
-    invariant self.ptr == null || rc_share(self.ptr, 0, 1)
+    invariant self.ptr != null && rc_share(self.ptr, 0, 1)
 {
-    ptr: *mut RcInner<T, A>, // null only in an all-zero seed
+    ptr: *mut RcInner<T, A>,
     alloc: A,
 }
 
@@ -64,7 +64,9 @@ pub struct Weak<T, A: Allocator = Global>
 
 extend<T, A: Allocator> Rc<T, A> {
     /// A new block from `alloc` holding `value`, with one strong handle.
-    pub fn new_in(alloc: A, value: T) Rc<T, A> {
+    pub fn new_in(alloc: A, value: T) Rc<T, A>
+        ensures |r| r.ptr != null
+    {
         let mut a = alloc;
         let p = (unsafe a.alloc(sizeof(RcInner<T, A>), alignof(RcInner<T, A>))) as *mut RcInner<T, A>;
         unsafe *p = RcInner::<T, A> { strong: 1, weak: 1, value: value };
@@ -72,22 +74,39 @@ extend<T, A: Allocator> Rc<T, A> {
     }
 
     /// A shared borrow of the value, valid while this handle lives.
-    pub fn get(self: &Rc<T, A>) &T {
+    pub fn get(self: &Rc<T, A>) &T
+        ensures |r| *r == unsafe (*self.ptr).value
+    {
         return unsafe &(*self.ptr).value;
     }
 
     /// The number of strong handles, this one included.
-    pub fn strong_count(self: &Rc<T, A>) usize {
+    pub fn strong_count(self: &Rc<T, A>) usize
+        ensures |r| r == unsafe (*self.ptr).strong
+    {
         return unsafe (*self.ptr).strong;
     }
 
     /// The number of `Weak` handles.
-    pub fn weak_count(self: &Rc<T, A>) usize {
-        return unsafe (*self.ptr).weak - 1;
+    pub fn weak_count(self: &Rc<T, A>) usize
+        ensures |r| r as int == if unsafe (*self.ptr).weak == 0 {
+            0
+        } else {
+            (unsafe (*self.ptr).weak) as int - 1
+        }
+    {
+        let w = unsafe (*self.ptr).weak;
+        if w == 0 {
+            return 0;
+        }
+        return w - 1;
     }
 
     /// A new `Weak` handle to this block.
-    pub fn downgrade(self: &Rc<T, A>) Weak<T, A> {
+    pub fn downgrade(self: &Rc<T, A>) Weak<T, A>
+        panics if unsafe (*self.ptr).weak == usize::MAX
+        ensures |r| r.ptr == self.ptr && r.ptr != null
+    {
         let p = self.ptr;
         if unsafe (*p).weak == ~(0 as usize) {
             panic("Rc: reference count overflow");
@@ -97,7 +116,9 @@ extend<T, A: Allocator> Rc<T, A> {
     }
 
     /// A mutable borrow of the value when this is the only handle of either kind, else `None`.
-    pub fn get_mut(self: &mut Rc<T, A>) Option<&mut T> {
+    pub fn get_mut(self: &mut Rc<T, A>) Option<&mut T>
+        ensures |r| r.is_some() == (unsafe (*self.ptr).strong == 1 && unsafe (*self.ptr).weak == 1)
+    {
         if unsafe (*self.ptr).strong != 1 || unsafe (*self.ptr).weak != 1 {
             return None;
         }
@@ -106,7 +127,10 @@ extend<T, A: Allocator> Rc<T, A> {
 
     /// The value, when this is the only strong handle; else this handle back as `Err`. `Weak` handles
     /// do not prevent it: they fail to upgrade afterwards.
-    pub fn try_unwrap(self: Rc<T, A>) Result<T, Rc<T, A>> {
+    pub fn try_unwrap(self: Rc<T, A>) Result<T, Rc<T, A>>
+        panics if true
+        ensures |r| r.is_ok() == (old(unsafe (*self.ptr).strong) == 1)
+    {
         let p = self.ptr;
         if unsafe (*p).strong != 1 {
             return Err(self);
@@ -121,19 +145,27 @@ extend<T, A: Allocator> Rc<T, A> {
     }
 
     /// The value, when this is the only strong handle; else `None`, and this handle is dropped.
-    pub fn into_inner(self: Rc<T, A>) Option<T> {
-        return self.try_unwrap().get_ok();
+    pub fn into_inner(self: Rc<T, A>) Option<T>
+        panics if true
+        ensures |r| r.is_some() == (old(unsafe (*self.ptr).strong) == 1)
+    {
+        return switch self.try_unwrap() {
+            Ok(v) => Some(v),
+            Err(_rc) => None,
+        };
     }
 
     /// True when both handles point at the same block.
-    pub fn ptr_eq(self: &Rc<T, A>, other: &Rc<T, A>) bool {
+    pub fn ptr_eq(self: &Rc<T, A>, other: &Rc<T, A>) bool
+        ensures |r| r == (self.ptr == other.ptr)
+    {
         return self.ptr == other.ptr;
     }
 
     // A strong handle for block `p`, whose strong count already counts it.
     fn from_block(p: *mut RcInner<T, A>, alloc: A) Rc<T, A>
-        requires p == null || rc_share(p, 0, 1)
-        ensures |r| r.ptr == p
+        requires p != null && rc_share(p, 0, 1)
+        ensures |r| r.ptr == p && r.ptr != null
     {
         return Rc::<T, A> { ptr: p, alloc: alloc };
     }
@@ -141,7 +173,9 @@ extend<T, A: Allocator> Rc<T, A> {
 
 extend<T, A: Allocator + Default> Rc<T, A> {
     /// A new block from `A::default()` holding `value`, with one strong handle.
-    pub fn new(value: T) Rc<T, A> {
+    pub fn new(value: T) Rc<T, A>
+        ensures |r| r.ptr != null
+    {
         return Rc::<T, A>::new_in(A::default(), value);
     }
 }
@@ -150,7 +184,10 @@ extend<T: Clone, A: Allocator> Rc<T, A> {
     /// A mutable borrow of the value, cloned into a new block first when other strong handles share
     /// it (clone-on-write). When only `Weak` handles share it, the value moves to a new block without a
     /// clone and those handles no longer upgrade. A unique handle borrows in place.
-    pub fn make_mut(self: &mut Rc<T, A>) &mut T {
+    pub fn make_mut(self: &mut Rc<T, A>) &mut T
+        panics if true
+        ensures self.ptr != null
+    {
         if unsafe (*self.ptr).strong != 1 {
             // The value's own borrow, not `get`'s result: the proofs end it with the clone.
             let v = (unsafe &(*self.ptr).value).clone();
@@ -177,12 +214,17 @@ extend<T: Clone, A: Allocator> Rc<T, A> {
 
 extend<T, A: Allocator> Weak<T, A> {
     /// A handle to no block, through allocator `alloc`: `upgrade` returns `None`. Allocates nothing.
-    pub fn new_in(alloc: A) Weak<T, A> {
+    pub fn new_in(alloc: A) Weak<T, A>
+        ensures |r| r.ptr == null
+    {
         return Weak::<T, A> { ptr: null, alloc: alloc };
     }
 
     /// A new strong handle while the value lives, else `None`.
-    pub fn upgrade(self: &Weak<T, A>) Option<Rc<T, A>> {
+    pub fn upgrade(self: &Weak<T, A>) Option<Rc<T, A>>
+        panics if self.ptr != null && unsafe (*self.ptr).strong == usize::MAX
+        ensures |r| r.is_some() == (self.ptr != null && old(unsafe (*self.ptr).strong) != 0)
+    {
         let p = self.ptr;
         if p == null || unsafe (*p).strong == 0 {
             return None;
@@ -195,7 +237,13 @@ extend<T, A: Allocator> Weak<T, A> {
     }
 
     /// The number of strong handles: 0 once the value is freed, and for `Weak::new`.
-    pub fn strong_count(self: &Weak<T, A>) usize {
+    pub fn strong_count(self: &Weak<T, A>) usize
+        ensures |r| r == if self.ptr == null {
+            0usize
+        } else {
+            unsafe (*self.ptr).strong
+        }
+    {
         if self.ptr == null {
             return 0;
         }
@@ -203,16 +251,27 @@ extend<T, A: Allocator> Weak<T, A> {
     }
 
     /// The number of `Weak` handles, this one included: 0 once the value is freed, and for `Weak::new`.
-    pub fn weak_count(self: &Weak<T, A>) usize {
+    pub fn weak_count(self: &Weak<T, A>) usize
+        ensures |r| r as int == if self.ptr == null || unsafe (*self.ptr).strong == 0 || unsafe (*self.ptr).weak == 0 {
+            0
+        } else {
+            (unsafe (*self.ptr).weak) as int - 1
+        }
+    {
         if self.ptr == null || unsafe (*self.ptr).strong == 0 {
             return 0;
         }
-        return unsafe (*self.ptr).weak - 1;
+        let w = unsafe (*self.ptr).weak;
+        if w == 0 {
+            return 0;
+        }
+        return w - 1;
     }
 
     // A weak handle for block `p`, whose weak count already counts it.
     fn from_block(p: *mut RcInner<T, A>, alloc: A) Weak<T, A>
         requires p == null || rc_share(p, 1, 1)
+        ensures |r| r.ptr == p
     {
         return Weak::<T, A> { ptr: p, alloc: alloc };
     }
@@ -220,13 +279,17 @@ extend<T, A: Allocator> Weak<T, A> {
 
 extend<T, A: Allocator + Default> Weak<T, A> {
     /// A handle to no block: `upgrade` returns `None`. Allocates nothing.
-    pub fn new() Weak<T, A> {
+    pub fn new() Weak<T, A>
+        ensures |r| r.ptr == null
+    {
         return Weak::<T, A>::new_in(A::default());
     }
 }
 
 extend<T, A: Allocator> Rc<T, A> as Deref<T> {
-    pub fn deref(self: &Rc<T, A>) &T {
+    pub fn deref(self: &Rc<T, A>) &T
+        ensures |r| *r == unsafe (*self.ptr).value
+    {
         return unsafe &(*self.ptr).value;
     }
 }
@@ -258,8 +321,7 @@ extend<T, A: Allocator> Weak<T, A> as Clone {
 
 // The last strong drop frees the value, then releases the strong handles' weak reference; the block is
 // freed once the weak count reaches zero. A `Weak` the value's own `free` drops cannot reach zero first,
-// because that weak reference is still held. A null pointer is an all-zero seed (a derived `clone` or
-// `default` writes over one) and owns nothing.
+// because that weak reference is still held.
 extend<T, A: Allocator> Rc<T, A> as Free {
     pub fn free(self: &mut Rc<T, A>) {
         let p = self.ptr;
@@ -369,7 +431,9 @@ extend<T: Format, A: Allocator> Rc<T, A> as Format {
 }
 
 extend<T: Default, A: Allocator + Default> Rc<T, A> as Default {
-    pub fn default() Rc<T, A> {
+    pub fn default() Rc<T, A>
+        ensures |r| r.ptr != null
+    {
         return Rc::<T, A>::new(T::default());
     }
 }

@@ -167,9 +167,9 @@ extend Eval {
     fn begin(self: &mut Self, n: usize) {
         if self.val.len() < n {
             self.val.resize_default(n);
-            self.stamp.resize_default(n);
+            vec_grow_zero_u32(&mut self.stamp, n);
             self.ok.resize_default(n);
-            self.seen.resize_default(n);
+            vec_grow_zero_u32(&mut self.seen, n);
         }
         self.now += 1;
     }
@@ -619,16 +619,6 @@ extend Eval {
 
 // ---- the walk ------------------------------------------------------------------------------------
 
-// Whether every element of `a` is one of `b`: a set of facts that leaves none of `a` out.
-const fn within(a: &Vector<u32>, b: &Vector<u32>) bool {
-    for j in 0..a.len() {
-        if !b.contains(&a[j]) {
-            return false;
-        }
-    }
-    return true;
-}
-
 // Whether every element of sorted `pool[s..s+n]` is one of sorted `b`.
 const fn sorted_range_within(pool: &Vector<u32>, s: usize, n: usize, b: &Vector<u32>) bool {
     let mut k: usize = 0;
@@ -743,16 +733,16 @@ extend FactSets {
     fn clear(self: &mut Self) {
         reset_map(&mut self.head, 4096);
         if self.next.capacity() > 16384 {
-            self.next = Vector::<u32>::new();
-            self.off = Vector::<u32>::new();
-            self.len = Vector::<u32>::new();
+            vec_decommit_keep(&mut self.next, 65536, 4 * 1024 * 1024);
+            vec_decommit_keep(&mut self.off, 65536, 4 * 1024 * 1024);
+            vec_decommit_keep(&mut self.len, 65536, 4 * 1024 * 1024);
         } else {
             self.next.clear_copy();
             self.off.clear_copy();
             self.len.clear_copy();
         }
         if self.pool.capacity() > 65536 {
-            self.pool = Vector::<u32>::new();
+            vec_decommit_keep(&mut self.pool, 65536, 4 * 1024 * 1024);
         } else {
             self.pool.clear_copy();
         }
@@ -819,7 +809,7 @@ extend Path {
 // facts' conjuncts that name it.
 struct StatedIx {
     parts: HashU32Set,
-    eq_head: HashU32U32,
+    eq_head: HybridU32Map,
     eq_val: Vector<u32>,
     eq_next: Vector<u32>,
     stack: Vector<u64>,
@@ -830,7 +820,7 @@ extend StatedIx {
     const fn new() StatedIx {
         return StatedIx {
             parts: HashU32Set::new(),
-            eq_head: HashU32U32::new(),
+            eq_head: HybridU32Map::new(),
             eq_val: Vector::<u32>::new(),
             eq_next: Vector::<u32>::new(),
             stack: Vector::<u64>::new(),
@@ -848,10 +838,10 @@ extend StatedIx {
     }
 
     fn shrink(self: &mut Self) {
-        const KEEP: usize = 262144;
-        const VA_CAP: usize = 16 * 1024 * 1024;
-        self.parts.clear_keeping(65536);
-        self.eq_head.clear_keeping(65536);
+        const KEEP: usize = 65536;
+        const VA_CAP: usize = 8 * 1024 * 1024;
+        self.parts.clear_keeping(16384);
+        self.eq_head.clear_keeping(4096);
         vec_decommit_keep(&mut self.eq_val, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.eq_next, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.stack, KEEP, VA_CAP);
@@ -1131,11 +1121,11 @@ extend TermMark {
             self.cur = 0;
         }
         if self.stamp.len() < nt {
-            self.stamp.resize_default(nt);
+            vec_grow_zero_u16(&mut self.stamp, nt);
         }
         self.cur = self.cur.wrapping_add(1);
         if self.cur == 0 {
-            self.stamp.as_mut_slice().fill(0);
+            zero_vec(&mut self.stamp);
             self.cur = 1;
         }
         self.stack.clear_copy();
@@ -1216,6 +1206,8 @@ struct ProverScratch {
     na_lits_stamp: Vector<u16>,
     na_lits_val: Vector<u32>,
     na_lits_now: u16,
+    hyps_stamp: Vector<u16>,
+    hyps_now: u16,
     s_u64_a: Vector<u64>,
     s_u64_b: Vector<u64>,
     gs_eq: HashU32U32,
@@ -1227,13 +1219,40 @@ extend ProverScratch {
         return ProverScratch { gs_eq: HashU32U32::new(), gs_seen: HashU32Set::new() };
     }
 
+    fn hyps_begin(self: &mut Self, nt: usize) u16 {
+        if self.hyps_stamp.len() < nt {
+            vec_grow_zero_u16(&mut self.hyps_stamp, nt);
+        }
+        self.hyps_now = self.hyps_now.wrapping_add(1);
+        if unlikely(self.hyps_now == 0) {
+            zero_vec(&mut self.hyps_stamp);
+            self.hyps_now = 1;
+        }
+        return self.hyps_now;
+    }
+
+    @inline
+    const fn hyps_has(self: &Self, t: u32, now: u16) bool {
+        let i = t as usize;
+        return i < self.hyps_stamp.len() && self.hyps_stamp[i] == now;
+    }
+
+    @inline
+    fn hyps_add(self: &mut Self, t: u32, now: u16) {
+        let i = t as usize;
+        if i >= self.hyps_stamp.len() {
+            vec_grow_zero_u16(&mut self.hyps_stamp, i + 1);
+        }
+        self.hyps_stamp.set(i, now);
+    }
+
     fn tw_reset(self: &mut Self, nt: usize) {
         if self.tw_stamp.len() < nt {
-            self.tw_stamp.resize_default(nt);
+            vec_grow_zero_u16(&mut self.tw_stamp, nt);
         }
         self.tw_now = self.tw_now.wrapping_add(1);
         if unlikely(self.tw_now == 0) {
-            self.tw_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut self.tw_stamp);
             self.tw_now = 1;
         }
         self.tw_stack.clear_copy();
@@ -1264,57 +1283,61 @@ extend ProverScratch {
     }
 
     fn shrink(self: &mut Self) {
-        const KEEP: usize = 262144;
-        const VA_CAP: usize = 16 * 1024 * 1024;
-        if self.nt_stamp.len() > 131072 {
+        const KEEP: usize = 65536;
+        const VA_CAP: usize = 8 * 1024 * 1024;
+        if self.nt_stamp.len() > 32768 {
             vec_decommit_keep(&mut self.nt_stamp, KEEP, VA_CAP);
             vec_decommit_keep(&mut self.nt_bits, KEEP, VA_CAP);
             self.nt_now = 0;
         }
         vec_decommit_keep(&mut self.cone_pool, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.cone_end, KEEP, VA_CAP);
-        if self.cone_stamp.len() > 131072 {
+        if self.cone_stamp.len() > 32768 {
             vec_decommit_keep(&mut self.cone_stamp, KEEP, VA_CAP);
             self.cone_now = 0;
         }
         vec_decommit_keep(&mut self.cone_keep, KEEP, VA_CAP);
-        if self.inst_stamp.len() > 131072 {
+        if self.inst_stamp.len() > 32768 {
             vec_decommit_keep(&mut self.inst_stamp, KEEP, VA_CAP);
             vec_decommit_keep(&mut self.inst_pol, KEEP, VA_CAP);
             self.inst_now = 0;
         }
-        if self.inst_done.len() > 131072 {
+        if self.inst_done.len() > 32768 {
             vec_decommit_keep(&mut self.inst_done, KEEP, VA_CAP);
             self.inst_dnow = 0;
         }
-        if self.sure_stamp.len() > 131072 {
+        if self.sure_stamp.len() > 32768 {
             vec_decommit_keep(&mut self.sure_stamp, KEEP, VA_CAP);
             vec_decommit_keep(&mut self.sure_val, KEEP, VA_CAP);
             self.sure_now = 0;
         }
         vec_decommit_keep(&mut self.sure_list, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.sure_stack, KEEP, VA_CAP);
-        if self.held_stamp.len() > 131072 {
+        if self.held_stamp.len() > 32768 {
             vec_decommit_keep(&mut self.held_stamp, KEEP, VA_CAP);
             self.held_now = 0;
         }
         vec_decommit_keep(&mut self.held_stack, KEEP, VA_CAP);
-        if self.sf_stamp.len() > 131072 {
+        if self.sf_stamp.len() > 32768 {
             vec_decommit_keep(&mut self.sf_stamp, KEEP, VA_CAP);
             vec_decommit_keep(&mut self.sf_val, KEEP, VA_CAP);
             self.sf_now = 0;
         }
-        if self.tw_stamp.len() > 131072 {
+        if self.tw_stamp.len() > 32768 {
             vec_decommit_keep(&mut self.tw_stamp, KEEP, VA_CAP);
             self.tw_now = 0;
         }
         vec_decommit_keep(&mut self.tw_stack, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.na_ors, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.na_stack, KEEP, VA_CAP);
-        if self.na_lits_stamp.len() > 131072 {
+        if self.na_lits_stamp.len() > 32768 {
             vec_decommit_keep(&mut self.na_lits_stamp, KEEP, VA_CAP);
             vec_decommit_keep(&mut self.na_lits_val, KEEP, VA_CAP);
             self.na_lits_now = 0;
+        }
+        if self.hyps_stamp.len() > 32768 {
+            vec_decommit_keep(&mut self.hyps_stamp, KEEP, VA_CAP);
+            self.hyps_now = 0;
         }
         vec_decommit_keep(&mut self.s_u64_a, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.s_u64_b, KEEP, VA_CAP);
@@ -1776,7 +1799,7 @@ const FIX_DEPTH: u32 = 64;
 // The rounds `with_fixed` takes the rewritten facts' constants in.
 const FIX_ROUNDS: u32 = 8;
 // The definition `defs` anchors on term `t` (`def_of`), NONE for none.
-const fn match_def(def_of: &HashU32U32, defs: &Vector<u32>, t: u32) u32 {
+const fn match_def(def_of: &HybridU32Map, defs: &Vector<u32>, t: u32) u32 {
     return switch def_of.get(&t) {
         Some(i) => defs[(*i) as usize],
         None => NONE,
@@ -1954,11 +1977,16 @@ struct Prover {
     // (`fp_steps` from `fp_at`, `fp_n` of them): a member's index, or FP_DEREF to follow the pointer the
     // place holds; it names the place `(*param).steps`, and every byte in it.
     fp_memo: Map<u64, u64>,
+    fp_tmp: Map<u64, u64>,
     // Per function and type arguments, the parameter of the allocator it calls where it writes no memory but
     // the blocks that allocator gives it (`alloc_only`), NONE for none.
     ao_memo: Map<u64, u32>,
+    ao_tmp: Map<u64, u32>,
+    mp_tmp: Map<u64, u32>,
     fp_busy: Vector<u64>,
     ao_busy: Vector<u64>,
+    ao_open: bool,
+    fp_cut: bool,
     // Per `fp_busy` entry: whether a call of it under way was taken to write nothing (`foot_of`), and whether
     // its footprint rests on such a guess of an entry below it.
     fp_guess: Vector<bool>,
@@ -2237,7 +2265,7 @@ struct Prover {
     // The definitions of the spec function calls the body's walk made (`define`), facts of every
     // obligation; the calls defined; the depth of definition walks, whose calls stay opaque.
     defs: Vector<u32>,
-    def_of: HashU32U32, // a defined call -> its index in `defs`
+    def_of: HybridU32Map, // a defined call -> its index in `defs`
     // Per call defined without a proof of its own that it never panics: where a walked path of its body
     // returns (`define`).
     def_dom: Map<u32, u32>,
@@ -2598,7 +2626,8 @@ struct Prover {
     steps: u32,
     over: bool, // the body spent its budget
     ob_sp: tok::Span, // the span of the obligation the solver is on, for the budget report; empty for none
-    ob_msg: String, // its message
+    ob_msg_ptr: *const u8, // its message (borrowed while `oblige_core` runs)
+    ob_msg_len: usize,
     ob_proved: bool, // the latest `oblige_core` call proved its goal (not skipped, halted, or failed)
     over_at: String, // the obligation the prover was on when it spent the budget, for the report
     // The paths to walk (`push_path`, `pop_path`): the exact walk's stack (depth first); while `merging`,
@@ -2655,6 +2684,13 @@ struct Prover {
     own_iface: u64,
     refine: *const ir::CoreBody,
     sh: *const Shared, // the package's, which `check_kept` holds
+    // Reusable scratch for `scan_tracked` (avoids per-body Map/Vector allocations).
+    st_lit: HashU32U32,
+    st_whole: HashU32U32,
+    st_arg_of: HashU32U32,
+    st_varg0: HashU32U32,
+    st_bad_el: Vector<bool>,
+    st_bad: Vector<bool>,
 }
 
 // What every prover of a package reads: the contracts of the interfaces' methods without a body
@@ -2991,9 +3027,14 @@ extend Prover {
             clone_pre: NONE,
             site_kind: u32::MAX,
             fp_memo: Map::<u64, u64>::new(),
+            fp_tmp: Map::<u64, u64>::new(),
             ao_memo: Map::<u64, u32>::new(),
+            ao_tmp: Map::<u64, u32>::new(),
+            mp_tmp: Map::<u64, u32>::new(),
             fp_busy: Vector::<u64>::new(),
             ao_busy: Vector::<u64>::new(),
+            ao_open: false,
+            fp_cut: false,
             fp_guess: Vector::<bool>::new(),
             fp_rests: Vector::<bool>::new(),
             fp_par: Vector::<u32>::new(),
@@ -3126,7 +3167,11 @@ extend Prover {
             cost_on: p.lint_proofs,
             cap: p.proof_cap,
             budget: STEP_BUDGET,
-            def_of: HashU32U32::new(),
+            def_of: HybridU32Map::new(),
+            st_lit: HashU32U32::new(),
+            st_whole: HashU32U32::new(),
+            st_arg_of: HashU32U32::new(),
+            st_varg0: HashU32U32::new(),
             six: StatedIx::new(),
         };
     }
@@ -3203,6 +3248,12 @@ extend Prover {
         self.rp_memo.clear();
         self.ao_memo.clear();
         self.dp_memo.clear();
+        self.fp_par.clear_copy();
+        self.fp_at.clear_copy();
+        self.fp_n.clear_copy();
+        self.fp_steps.clear_copy();
+        self.fp_vty.clear_copy();
+        self.fp_vbind.clear();
         let v = self.rd.get_mut();
         if v.len() != 0 {
             dst.extend_copy(v);
@@ -3227,6 +3278,12 @@ extend Prover {
         self.rp_memo.clear();
         self.ao_memo.clear();
         self.dp_memo.clear();
+        self.fp_par.clear_copy();
+        self.fp_at.clear_copy();
+        self.fp_n.clear_copy();
+        self.fp_steps.clear_copy();
+        self.fp_vty.clear_copy();
+        self.fp_vbind.clear();
         let v = self.rd.get_mut();
         let out = if v.len() == 0 {
             Vector::<u64>::new()
@@ -3525,6 +3582,42 @@ extend Prover {
             }
         }
         return cm, ct;
+    }
+
+    // Like `resolve`, starting at `self.subst[subst_from..]` and returning the index past the last
+    // consumed binding so a resolved `TYPE_CONST_EXPR` does not re-apply the same frame's bindings.
+    fn resolve_at(self: &Self, m: ModuleId, ty: TypeId, subst_from: usize) (ModuleId, TypeId, usize) {
+        if self.subst.len() <= subst_from || ty == TYPE_NONE {
+            return m, ty, subst_from;
+        }
+        let (mut cm, mut ct, mut sf) = (m, ty, subst_from);
+        for _d in 0..8 {
+            let y = self.ast_of(cm).type_at(ct);
+            if y.kind != TypeKind::TYPE_GENERIC {
+                return cm, ct, sf;
+            }
+            let k = y.module as u64 << 32 | y.as_data.decl as u64;
+            let mut j = sf;
+            let mut hit = false;
+            while j < self.subst.len() {
+                if self.subst[j] == k {
+                    let (nm, nt) = (
+                        (self.subst[j + 1] >> 32) as ModuleId,
+                        (self.subst[j + 1] & 0xFFFFFFFFu64) as TypeId
+                    );
+                    cm = nm;
+                    ct = nt;
+                    sf = j + 2;
+                    hit = true;
+                    break;
+                }
+                j += 2;
+            }
+            if !hit {
+                return cm, ct, sf;
+            }
+        }
+        return cm, ct, sf;
     }
 
     // The types of call `t`'s arguments unified with the parameters' of function `d`'s contracts (`d`: the
@@ -4102,6 +4195,11 @@ extend Prover {
         if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast {
             return none;
         }
+        // Outside `std/int`, concrete `UInt<N>` / `Int<N>` (`N > 1`) are primitive N-bit integers (`ty_of`),
+        // not structs whose private fields a caller can inspect through an invariant.
+        if dm != self.m && self.wide_bits(rm, rt).0 > 1 {
+            return none;
+        }
         let a = self.ast_of(dm);
         let (cs, ce) = a.contracts_of(dn);
         if cs == ce || a.contracts.at(cs as usize).binder == NODE_NONE {
@@ -4144,6 +4242,11 @@ extend Prover {
         }
         let (dm, dn) = self.decl_of(rm, rt);
         if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast {
+            return none;
+        }
+        // Outside `std/int`, concrete `UInt<N>` / `Int<N>` (`N > 1`) are primitive N-bit integers (`ty_of`),
+        // not structs whose private fields a caller can inspect through an invariant.
+        if dm != self.m && self.wide_bits(rm, rt).0 > 1 {
             return none;
         }
         let a = self.ast_of(dm);
@@ -4935,8 +5038,9 @@ extend Prover {
         }
         // A compared element of a sequence (`s[i]`): the path's `forall` facts at `i`, which may claim its
         // block (their atoms are made here, so their kinds count below).
-        let mut hyps = pc.clone();
-        let mut qs = Vector::<u32>::new();
+        let mut hyps = self.take_u32();
+        hyps.extend_copy(pc);
+        let mut qs = self.take_u32();
         for j in 0..pc.len() {
             self.closures_of(pc[j], &mut qs, 0);
         }
@@ -4961,9 +5065,9 @@ extend Prover {
         }
         // The kinds of block the body holds: (implementor, size, alignment) of the atoms the instances name
         // through their definitions (a node of a size its height gives), then of its latest atoms.
-        let mut kinds = Vector::<u32>::new();
-        let mut kk = Vector::<u64>::new();
-        let mut cand = Vector::<u32>::new();
+        let mut kinds = self.take_u32();
+        let mut kk = self.take_u64();
+        let mut cand = self.take_u32();
         let n_inst = hyps.len();
         for r in pc.len()..n_inst {
             self.held_named(hyps[r], &mut cand, 0);
@@ -4992,6 +5096,7 @@ extend Prover {
                 kinds.push(a);
             }
         }
+        let mut gl = self.take_u32();
         let mut q: usize = 0;
         while q < pairs.len() {
             for side in 0..2usize {
@@ -5000,10 +5105,10 @@ extend Prover {
                 } else {
                     (pairs[q + 1], pairs[q])
                 };
-                let gl = switch self.held_by_ptr.get(&g) {
-                    Some(l) => l.clone(),
-                    None => Vector::<u32>::new(),
-                };
+                gl.clear_copy();
+                if let Some(l) = self.held_by_ptr.get(&g) {
+                    gl.extend_copy(l);
+                }
                 for i in 0..gl.len() {
                     if !self.gift.contains_key(&gl[i]) {
                         continue;
@@ -5019,7 +5124,15 @@ extend Prover {
             }
             q += 2;
         }
-        return self.apart_holds(&hyps, goal);
+        let res = self.apart_holds(&hyps, goal);
+        self.put_u32(gl);
+        self.put_u32(cand);
+        self.put_u64(kk);
+        self.put_u32(kinds);
+        self.put_u32(qs);
+        self.put_u32(hyps);
+        self.put_u32(pairs);
+        return res;
     }
 
     // Onto `hyps`, the definitions of the calls formula `f` names under connectives (a wrapper of a held
@@ -5501,20 +5614,28 @@ extend Prover {
             return f;
         }
         let ok0 = !self.over && !(self.refining && !self.refine_all);
-        let (dm, dn) = self.decl_of(b.module, ty);
-        let a = self.ast_of(dm);
-        let name = String::from_str(self.text(dm, a.at_const(a.ext_name(dn)).span));
         self.inv_goal = true;
-        self.oblige(
+        if let Some(example) = self.oblige_core(
             pc,
             f,
             OB_TYPE_INV << 56 | key,
             sp,
-            format("cannot prove the invariant of '{}' {}", name.as_str(), what),
-            String::from_str(
-                "the code of a struct's file proves its invariant wherever a value leaves a body, and where a panic may unwind past it",
-            ),
-        );
+            "cannot prove the invariant of this struct",
+        ) {
+            let (dm, dn) = self.decl_of(b.module, ty);
+            let a = self.ast_of(dm);
+            let name = self.text(dm, a.at_const(a.ext_name(dn)).span);
+            self.report2(
+                OB_TYPE_INV << 56 | key,
+                dc::CANNOT_PROVE_CONTRACT,
+                sp,
+                format("cannot prove the invariant of '{}' {}", name, what),
+                String::from_str(
+                    "the code of a struct's file proves its invariant wherever a value leaves a body, and where a panic may unwind past it",
+                ),
+                example,
+            );
+        }
         self.inv_goal = false;
         // Proved: a fact of the path from here (`inv_proved`).
         return pick(ok0 && !self.over && !self.failed.contains_key(&(OB_TYPE_INV << 56 | key)), f, NONE);
@@ -5559,14 +5680,19 @@ extend Prover {
         let own = sub == INV_SUB_ASSERT_UNWIND || sub == INV_SUB_STMT_UNWIND || sub == INV_SUB_SAFEPOINT_UNWIND;
         let cond = own && self.no_panic && self.pan_cond != NONE;
         if cond {
-            pcp = pc.clone();
+            pcp = self.take_u32();
+            pcp.extend_copy(pc);
             pcp.push(self.pan_cond);
         }
         let pu = pick(cond, &pcp, pc);
         // At a call or a drop: the blocks of the values left to unwind, by local, which must be distinct
         // (the unwinding frees each value's), and are after it (`inv_resume`).
         let sep = sub == INV_SUB_CALL_UNWIND || sub == INV_SUB_DROP_UNWIND || sub == INV_SUB_LOOP_BACK;
-        let mut ats = Vector::<u32>::new(); // atom, claim guard, local
+        let mut ats = if sep {
+            self.take_u32()
+        } else {
+            Vector::<u32>::new()
+        }; // atom, claim guard, local
         for j in 0..self.inv_locs.len() {
             let l = self.inv_locs[j] as usize;
             if l as u32 == skip || self.inv_dead.contains(&(l as u32)) {
@@ -5587,7 +5713,7 @@ extend Prover {
             }
             if sep && f != NONE {
                 let ov = self.ov;
-                let mut hg = Vector::<u64>::new();
+                let mut hg = self.take_u64();
                 let ex0 = replace(&mut self.hg_exact, true);
                 self.held_g(f, ov, &mut hg);
                 self.hg_exact = ex0;
@@ -5598,29 +5724,47 @@ extend Prover {
                     ats.push(g);
                     ats.push(l as u32);
                 }
+                self.put_u64(hg);
             }
         }
         // The blocks the shared parameters lend: no value left holds one (`lent_claims`).
-        let mut pl = pu.clone();
         if sep && ats.len() != 0 {
+            let mut pl = self.take_u32();
+            pl.extend_copy(pu);
             self.lent_claims(b, state, &mut pl, &mut ats);
-        }
-        // Each pair as a return's check reads it (`apart_all`): instances of one value's quantifier, of two
-        // closures of distinct sources, of a call's gift.
-        if sep && ats.len() > 3 {
-            self.gift_pc = pl.clone();
-            let g = self.apart_all(&ats);
-            self.gift_pc.clear_copy();
-            if !self.tm.is_true(g) && !self.apart_holds(&pl, g) {
-                self.oblige(
-                    &pl,
-                    g,
-                    OB_TYPE_INV << 56 | key | 0x3FFFFu64 << 32,
-                    sp,
-                    format("cannot prove that the values left {} hold distinct blocks", what),
-                    String::from_str("each block has one holder: two values that hold one block free it twice"),
-                );
+            // Each pair as a return's check reads it (`apart_all`): instances of one value's quantifier, of two
+            // closures of distinct sources, of a call's gift.
+            if ats.len() > 3 {
+                self.gift_pc.clear_copy();
+                self.gift_pc.extend_copy(&pl);
+                let g = self.apart_all(&ats);
+                self.gift_pc.clear_copy();
+                if !self.tm.is_true(g) && !self.apart_holds(&pl, g) {
+                    if let Some(example) = self.oblige_core(
+                        &pl,
+                        g,
+                        OB_TYPE_INV << 56 | key | 0x3FFFFu64 << 32,
+                        sp,
+                        "cannot prove that the values left hold distinct blocks",
+                    ) {
+                        self.report2(
+                            OB_TYPE_INV << 56 | key | 0x3FFFFu64 << 32,
+                            dc::CANNOT_PROVE_CONTRACT,
+                            sp,
+                            format("cannot prove that the values left {} hold distinct blocks", what),
+                            String::from_str("each block has one holder: two values that hold one block free it twice"),
+                            example,
+                        );
+                    }
+                }
             }
+            self.put_u32(pl);
+        }
+        if sep {
+            self.put_u32(ats);
+        }
+        if cond {
+            self.put_u32(pcp);
         }
         return out;
     }
@@ -7308,8 +7452,9 @@ extend Prover {
     // At a return of body `b`: its results and its `&mut` parameters' values satisfy their invariants, and
     // the blocks they and the `ensures` clauses give the caller are distinct (the caller assumes it).
     fn inv_return(self: &mut Self, b: &ir::CoreBody, path: &Path, sp: tok::Span) {
-        let mut ats = Vector::<u32>::new(); // atom, claim guard, source
-        let mut facts = path.ens.clone(); // the facts that give the caller blocks or units
+        let mut ats = self.take_u32(); // atom, claim guard, source
+        let mut facts = self.take_u32(); // the facts that give the caller blocks or units
+        facts.extend_copy(&path.ens);
         let v0 = self.ov;
         self.ov = path.ov;
         // A `forall` clause claims, at its witness, a block for every instance: they too are distinct.
@@ -7354,19 +7499,23 @@ extend Prover {
         }
         // The blocks a shared parameter lends: no result or `&mut` parameter may claim one too. The units
         // all of them claim: the body holds them all.
-        let mut pc = path.pc.clone();
-        let mut sh = Vector::<u32>::new();
+        let mut pc = self.take_u32();
+        pc.extend_copy(&path.pc);
+        let mut sh = self.take_u32();
         for j in 0..facts.len() {
             self.sh_claims(facts[j], path.ov, &mut sh);
         }
-        let mut lsh = Vector::<u32>::new();
+        let mut lsh = self.take_u32();
         self.lent_claims_sh(b, &path.state, &mut pc, &mut ats, &mut lsh);
-        self.gift_pc = pc.clone();
+        self.gift_pc.clear_copy();
+        self.gift_pc.extend_copy(&pc);
         let mut g0 = self.apart_all(&ats);
         for q in qs.iter() {
             let e = self.qapart(*q);
             g0 = self.tm.and(g0, e);
         }
+        self.hg_qs = qs;
+        self.hg_qs.clear_copy();
         self.gift_pc.clear_copy();
         let g = if sh.len() != 0 {
             let f = self.sh_fit(&sh, &lsh);
@@ -7375,17 +7524,20 @@ extend Prover {
             g0
         };
         if !self.tm.is_true(g) && !self.apart_holds(&pc, g) {
-            self.oblige(
+            self.oblige_str(
                 &pc,
                 g,
                 OB_TYPE_INV << 56 | INV_SUB_RET_APART << INV_SUB_SHIFT | sp.start as u64,
                 sp,
-                String::from_str("cannot prove that the blocks this return gives are distinct"),
-                String::from_str(
-                    "each block has one holder: the results, the '&mut' parameters and the 'ensures' clauses name distinct blocks",
-                ),
+                "cannot prove that the blocks this return gives are distinct",
+                "each block has one holder: the results, the '&mut' parameters and the 'ensures' clauses name distinct blocks",
             );
         }
+        self.put_u32(lsh);
+        self.put_u32(sh);
+        self.put_u32(pc);
+        self.put_u32(facts);
+        self.put_u32(ats);
         self.ov = v0;
     }
 
@@ -7393,8 +7545,9 @@ extend Prover {
     // blocks are the caller's, lent to the body, which takes none of them (`lent_take`), so every version
     // holds them. Their claims (atom, guard, source) appended to `out`.
     fn lent_claims(self: &mut Self, b: &ir::CoreBody, state: &Vector<u32>, pc: &mut Vector<u32>, out: &mut Vector<u32>) {
-        let mut sh = Vector::<u32>::new();
+        let mut sh = self.take_u32();
         self.lent_claims_sh(b, state, pc, out, &mut sh);
+        self.put_u32(sh);
     }
 
     // `lent_claims`, and their units claims (share atom, guard) appended to `sh`.
@@ -8391,40 +8544,121 @@ extend Prover {
     // The value const generic parameter `d` (of type `ty` of module `m`) is bound to in `subst` (a call's
     // const argument, an instance's) or `const_subst`, NONE where it is bound to none.
     fn const_arg(self: &mut Self, d: DefId, m: ModuleId, ty: TypeId) u32 {
-        let (ok, cv) = self.lookup_const_param(d.module, d.node);
-        if ok {
-            let (w, sg) = self.ty_of(m, ty);
-            if w != W_OTHER {
-                return self.tm.int(wide(cv), w, sg);
-            }
-            // A unit enum const generic (e.g. `FloatFamily`): variant literal with tag `cv + 1`.
-            let (rm, rt) = self.resolve(m, ty);
-            if self.ast_of(rm).type_at(rt).kind == TypeKind::TYPE_ENUM {
-                let empty: []u32 = [];
-                return self.tm.pool_s(T_AGG, empty, wide(cv + 1));
-            }
-        }
+        return self.const_arg_from(d, m, ty, 0);
+    }
+
+    // Const generic argument `d` (of type `ty` in module `m`) from `self.subst[subst_from..]` or
+    // `self.const_subst`, returning `NONE` when `d` is unbound.
+    fn const_arg_from(self: &mut Self, d: DefId, m: ModuleId, ty: TypeId, subst_from: usize) u32 {
         let key = d.module as u64 << 32 | d.node as u64;
-        let mut j: usize = 0;
+        let mut j = subst_from;
         while j < self.subst.len() {
             if self.subst[j] == key {
                 let (m2, t2) = ((self.subst[j + 1] >> 32) as ModuleId, (self.subst[j + 1] & 0xFFFFFFFFu64) as TypeId);
                 let y = *self.ast_of(m2).type_at(t2);
                 // Bound to another parameter (`PoolClass<K>` in an `extend<const K: usize>`): that one's term.
                 if y.kind == TypeKind::TYPE_GENERIC {
-                    return self.param_var(DefId { module: y.module, node: y.as_data.decl }, m, ty);
+                    let d2 = DefId { module: y.module, node: y.as_data.decl };
+                    let c = self.const_arg_from(d2, m, ty, j + 2);
+                    return pick(c != NONE, c, self.param_var(d2, m, ty));
+                }
+                if y.kind == TypeKind::TYPE_CONST_EXPR {
+                    let (w, sg) = self.ty_of(m, ty);
+                    if w == W_OTHER {
+                        return NONE;
+                    }
+                    return self.const_expr_term(m2, y.as_data.inst, w, sg, j + 2);
                 }
                 if y.kind != TypeKind::TYPE_CONST {
                     return NONE;
                 }
+                let (w, sg) = self.ty_of(m, ty);
+                if w == W_OTHER {
+                    // A unit enum const generic (e.g. `FloatFamily`): variant literal with tag `cv + 1`.
+                    let (rm, rt) = self.resolve(m, ty);
+                    if self.ast_of(rm).type_at(rt).kind == TypeKind::TYPE_ENUM {
+                        let empty: []u32 = [];
+                        return self.tm.pool_s(T_AGG, empty, wide(y.as_data.value + 1));
+                    }
+                    return NONE;
+                }
                 let c = y.cval();
                 let n = Num::from_u128_limbs(c.limb(0), c.limb(1));
-                let (w, sg) = self.ty_of(m, ty);
                 return self.tm.int(Terms::wrap(n, 128, true), w, sg);
             }
             j += 2;
         }
+        let mut cj: usize = 0;
+        while cj < self.const_subst.len() {
+            if self.const_subst[cj] == key {
+                let cv = self.const_subst[cj + 1] as i64;
+                let (w, sg) = self.ty_of(m, ty);
+                if w != W_OTHER {
+                    return self.tm.int(wide(cv), w, sg);
+                }
+                let (rm, rt) = self.resolve(m, ty);
+                if self.ast_of(rm).type_at(rt).kind == TypeKind::TYPE_ENUM {
+                    let empty: []u32 = [];
+                    return self.tm.pool_s(T_AGG, empty, wide(cv + 1));
+                }
+            }
+            cj += 2;
+        }
         return NONE;
+    }
+
+    // Linear const-generic expression `ly` (`TYPE_CONST_EXPR` in module `lm`) as a term of width `w`
+    // and signedness `sg`, resolving its parameters in `self.subst[subst_from..]`.
+    fn const_expr_term(self: &mut Self, lm: ModuleId, inst: u32, w: u16, sg: bool, subst_from: usize) u32 {
+        let us = Ast::builtin(BuiltinType::BT_USIZE);
+        let lin = *self.ast_of(lm).const_lin_at(inst);
+        // The form as the source spells it (`N + 63`): the parameters' terms, then the constant, so a clause's
+        // `(N as int + 63) / 64` is the same term.
+        let mut sum = NONE;
+        for i in 0..lin.n {
+            let d = unsafe lin.p[i as usize];
+            let c0 = self.const_arg_from(d, lm, us, subst_from);
+            let pv = pick(c0 != NONE, c0, self.param_var(d, lm, us));
+            let wv = self.widened(pv, W_INT, true);
+            let pi = if wv != NONE {
+                wv
+            } else {
+                self.tm.unary(T_CAST, pv, W_INT, true)
+            };
+            let ci = unsafe lin.c[i as usize];
+            let t = if ci == i128::one() {
+                pi
+            } else {
+                let cn = Num::from_u128_limbs(ci.limb(0), ci.limb(1));
+                let ct = self.tm.int(Terms::wrap(cn, 128, true), W_INT, true);
+                self.tm.arith(T_MUL, ct, pi, W_INT, true)
+            };
+            sum = if sum == NONE {
+                t
+            } else {
+                self.tm.arith(T_ADD, sum, t, W_INT, true)
+            };
+        }
+        let kk = Num::from_u128_limbs(lin.k.limb(0), lin.k.limb(1));
+        let kt = self.tm.int(Terms::wrap(kk, 128, true), W_INT, true);
+        if sum == NONE {
+            sum = kt;
+        } else if !lin.k.is_zero() {
+            sum = self.tm.arith(T_ADD, sum, kt, W_INT, true);
+        }
+        let dv = lin.div_of();
+        if dv != i128::one() {
+            let dn = Num::from_u128_limbs(dv.limb(0), dv.limb(1));
+            sum = self.tm.arith(T_DIV, sum, self.tm.int(Terms::wrap(dn, 128, true), W_INT, true), W_INT, true);
+        }
+        // A const-generic expression of a type that exists fits its target width: the cast keeps the value.
+        let c = self.tm.unary(T_CAST, sum, w, sg);
+        if !self.tflag(c, TF_SELD) {
+            self.tflag_set(c, TF_SELD);
+            let e = self.tm.cmp(T_EQ, c, sum);
+            self.anchor(c, e);
+        }
+        return c;
     }
 
     // The unknown of const generic parameter `d` of type `ty` (of module `m`): one per body, so a
@@ -8582,9 +8816,12 @@ extend Prover {
     // implication holds for each (a proof); else a search over a few values of each. A counterexample
     // the evaluator confirms goes to `example`.
     fn enumerate(self: &mut Self, pc: &Vector<u32>, goal: u32, example: &mut String) bool {
-        let mut roots = pc.clone();
+        let mut roots = self.take_u32();
+        roots.extend_copy(pc);
         roots.push(goal);
-        if !self.ev.collect(&self.tm, &roots) {
+        let ok_col = self.ev.collect(&self.tm, &roots);
+        self.put_u32(roots);
+        if !ok_col {
             return false;
         }
         let n = self.ev.nleaves();
@@ -8938,7 +9175,7 @@ extend Prover {
 
     // Whether disjunction `t` implies disjunction `gs` (each disjunct of `t` has some `g` in `gs`
     // as a conjunct). Bounded to at most 8 disjuncts.
-    fn or_subsumed(self: &Self, t: u32, gs: &Vector<u32>) bool {
+    fn or_subsumed(self: &Self, t: u32, gs: []u32) bool {
         let mut stack: [u32; 16] = [0; 16];
         stack[0] = t;
         let mut sp: usize = 1;
@@ -8979,7 +9216,8 @@ extend Prover {
         if simd_contains_u32(pc.as_ptr(), n, goal) {
             return true;
         }
-        let mut gs = Vector::<u32>::new();
+        let mut gs: [u32; 16] = [0; 16];
+        let mut gn: usize = 0;
         if self.tm.ref_at(goal).op == T_OR {
             let mut st: [u32; 16] = [0; 16];
             st[0] = goal;
@@ -8995,8 +9233,9 @@ extend Prover {
                     st[gsp] = gx.b;
                     st[gsp + 1] = gx.a;
                     gsp += 2;
-                } else {
-                    gs.push(cur);
+                } else if gn < 16 {
+                    gs[gn] = cur;
+                    gn += 1;
                 }
             }
         }
@@ -9022,7 +9261,7 @@ extend Prover {
                         stack[sp + 1] = call as u64 << 32 | x.a as u64;
                         sp += 2;
                     }
-                } else if x.op == T_OR && gs.len() != 0 && self.or_subsumed(t, &gs) {
+                } else if x.op == T_OR && gn != 0 && self.or_subsumed(t, gs[0..gn]) {
                     return true;
                 } else if x.op == T_EQ && call != NONE && (x.a == call || x.b == call) {
                     stack[sp] = NONE as u64 << 32 | pick(x.a == call, x.b, x.a) as u64;
@@ -9941,24 +10180,27 @@ extend Prover {
                 return false;
             },
         };
-        let mut parts = Vector::<u32>::new();
+        let mut parts = self.take_u32();
         for j in 0..pc.len() {
             self.conjuncts(pc[j], &mut parts, 0);
         }
         // The latest stated closures first: a fact stated for the goal (before a call whose frame it
         // crosses) is among them.
-        let mut near = Vector::<u32>::new();
-        let mut nearq = Vector::<u32>::new();
-        let mut ext = Vector::<u32>::new();
+        let mut near = self.take_u32();
+        let mut nearq = self.take_u32();
+        let mut ext = self.take_u32();
+        let mut hit = false;
         for jr in 0..parts.len() {
             let j = parts.len() - 1 - jr;
             if parts[j] == goal {
-                return true;
+                hit = true;
+                break;
             }
             if let Some(ch) = self.qof.get(&parts[j]) {
                 let ch = *ch;
                 if self.quant_same(cg, ch) {
-                    return true;
+                    hit = true;
+                    break;
                 }
                 if near.len() < QIMP_MAX && self.quant_shape(cg, ch) {
                     near.push(ch);
@@ -9969,11 +10211,19 @@ extend Prover {
                 }
             }
         }
+        self.put_u32(parts);
+        if hit {
+            self.put_u32(ext);
+            self.put_u32(nearq);
+            self.put_u32(near);
+            return true;
+        }
         // A stated closure of the goal's body over its range but the top element (a loop's invariant after
         // the step, `0..i + 1` where the path states `0..i` and `i + 1` as the goal's top): the goal holds
         // where the body does at the stated closure's top `hi` (within QIMP_STEPS), or `hi` is below the
         // bottom (both ranges empty). An upper bound that wraps makes the goal's range empty.
         let (w, sg) = (self.qclo[cg as usize].w, self.qclo[cg as usize].sg);
+        let mut pc1 = self.take_u32();
         for j in 0..ext.len() {
             let (lo, hg, hs) = (self.qclo[cg as usize].lo, self.qclo[cg as usize].hi, self.qclo[ext[j] as usize].hi);
             let one = self.tm.int(Num::one(), w, sg);
@@ -9982,41 +10232,61 @@ extend Prover {
             if hg == top || self.bool_stated(pc, eq, 0) {
                 let f = self.instance(goal, cg, hs);
                 let e = *self.qinst_e.get(&(goal as u64 << 32 | hs as u64)).unwrap();
-                let mut pc1 = pc.clone();
+                pc1.clear_copy();
+                pc1.extend_copy(pc);
                 pc1.push(f);
                 if self.holds_within(&pc1, self.tm.or(self.tm.cmp(T_LT, hs, lo), e), QIMP_STEPS) {
+                    self.put_u32(pc1);
+                    self.put_u32(ext);
+                    self.put_u32(nearq);
+                    self.put_u32(near);
                     return true;
                 }
             }
         }
+        self.put_u32(ext);
         // A stated closure of the goal's range whose body implies the goal's at a new unknown, under the
         // path (`hi` for `n + 2` where the path states it): one instance, within QIMP_STEPS. The bodies are
         // formulas at the new unknown under its range alone, as `quant_same` evaluates them. Each closure
         // first with no quantifier instances (`no_inst`), within QIMP_FIRST: one that implies the goal's
         // body at once does not wait for another's full attempt, whose instances may walk many definitions.
         if near.len() == 0 {
+            self.put_u32(pc1);
+            self.put_u32(nearq);
+            self.put_u32(near);
             return false;
         }
         let k = self.tm.var(w, sg);
-        let mut pr = Vector::<u32>::new();
+        let mut pr = self.take_u32();
         pr.push(self.quant_range(cg, k));
         let eg = self.body_at(cg, k, &pr);
+        let pr0 = pr[0];
+        self.put_u32(pr);
+        let mut found = false;
         for pass in 0..2 {
+            if found {
+                break;
+            }
             for j in 0..near.len() {
                 // Its instance (`instance`): with the claims a call took apart from its own (`inst_taken`).
                 let eh = self.instance(nearq[j], near[j], k);
-                let mut pc1 = pc.clone();
-                pc1.push(pr[0]);
+                pc1.clear_copy();
+                pc1.extend_copy(pc);
+                pc1.push(pr0);
                 pc1.push(eh);
                 let ni = replace(&mut self.no_inst, pass == 0);
                 let ok = self.holds_within(&pc1, eg, pick(pass == 0, QIMP_FIRST, QIMP_STEPS));
                 self.no_inst = ni;
                 if ok {
-                    return true;
+                    found = true;
+                    break;
                 }
             }
         }
-        return false;
+        self.put_u32(pc1);
+        self.put_u32(nearq);
+        self.put_u32(near);
+        return found;
     }
 
     // Whether `forall` closures `a` and `b` range over one range: one bound terms, both universal.
@@ -10274,7 +10544,7 @@ extend Prover {
             }
             ps.nt_now = ps.nt_now.wrapping_add(1);
             if ps.nt_now == 0 {
-                ps.nt_stamp.as_mut_slice().fill(0);
+                zero_vec(&mut ps.nt_stamp);
                 ps.nt_now = 1;
             }
             nt_now = ps.nt_now;
@@ -10714,7 +10984,7 @@ extend Prover {
                 self.parts = 0;
                 let mut near = self.take_u32();
                 self.near_atoms_into(goal, pc0, false, &mut near);
-                if near.len() != 0 && !within(pc0, &near) {
+                if near.len() != 0 && !self.within_terms(pc0, &near) {
                     self.sv.limit = lim.min(self.sv.steps.saturating_add(SEQ_NEAR_STEPS));
                     ok = self.holds_in(&near, goal);
                 }
@@ -10997,12 +11267,12 @@ extend Prover {
         let nt = self.tm.ts.len();
         let ps = unsafe &mut *self.ps.get();
         if ps.na_lits_stamp.len() < nt {
-            ps.na_lits_stamp.resize_default(nt);
-            ps.na_lits_val.resize_default(nt);
+            vec_grow_zero_u16(&mut ps.na_lits_stamp, nt);
+            vec_grow_zero_u32(&mut ps.na_lits_val, nt);
         }
         ps.na_lits_now = ps.na_lits_now.wrapping_add(1);
         if unlikely(ps.na_lits_now == 0) {
-            ps.na_lits_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut ps.na_lits_stamp);
             ps.na_lits_now = 1;
         }
         let now = ps.na_lits_now;
@@ -11542,7 +11812,7 @@ extend Prover {
             let mut near = self.take_u32();
             self.near_atoms_into(goal, pc0, false, &mut near);
             n_near = near.len();
-            if near.len() != 0 && !within(pc0, &near) {
+            if near.len() != 0 && !self.within_terms(pc0, &near) {
                 if self.defs.len() != 0 {
                     let t = self.tm.boolean(true);
                     self.add_defs_of(t, &mut near, DEFS_OPEN);
@@ -11560,7 +11830,7 @@ extend Prover {
         if g_op != T_EQ && pc0.len() > 2 {
             let mut cases = self.take_u32();
             self.near_atoms_into(goal, pc0, true, &mut cases);
-            if cases.len() > n_near && !within(pc0, &cases) {
+            if cases.len() > n_near && !self.within_terms(pc0, &cases) {
                 if self.defs.len() != 0 {
                     let t = self.tm.boolean(true);
                     self.add_defs_of(t, &mut cases, DEFS_OPEN);
@@ -12203,6 +12473,10 @@ extend Prover {
         let ps = unsafe &mut *self.ps.get();
         ps.na_ors.clear_copy();
         ps.na_stack.clear_copy();
+        let out_now = ps.hyps_begin(nt);
+        for j in 0..out.len() {
+            ps.hyps_add(out[j], out_now);
+        }
         for j in 0..hyps.len() {
             ps.na_stack.push(hyps[j]);
             for _s in 0..LIN_MAX * 16 {
@@ -12238,7 +12512,7 @@ extend Prover {
                 let int_eq = y.op == T_EQ && x.op != T_NOT && (exact_w(self.tm.ref_at(y.a).w) || self.member_of(y.a) && self.member_of(
                     y.b,
                 ));
-                if y.op != T_LT && y.op != T_LE && !int_eq && (!cases || x.op != T_OR) || out.contains(&t) {
+                if y.op != T_LT && y.op != T_LE && !int_eq && (!cases || x.op != T_OR) || ps.hyps_has(t, out_now) {
                     continue;
                 }
                 w2.begin_one(nt, t);
@@ -12262,6 +12536,7 @@ extend Prover {
                     if x.op == T_OR {
                         ps.na_ors.push(t);
                     } else {
+                        ps.hyps_add(t, out_now);
                         out.push(t);
                     }
                 }
@@ -12273,12 +12548,12 @@ extend Prover {
         }
         // A bound by cases where the facts state or deny an atom of it, with those literals.
         if ps.na_lits_stamp.len() < nt {
-            ps.na_lits_stamp.resize_default(nt);
-            ps.na_lits_val.resize_default(nt);
+            vec_grow_zero_u16(&mut ps.na_lits_stamp, nt);
+            vec_grow_zero_u32(&mut ps.na_lits_val, nt);
         }
         ps.na_lits_now = ps.na_lits_now.wrapping_add(1);
         if unlikely(ps.na_lits_now == 0) {
-            ps.na_lits_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut ps.na_lits_stamp);
             ps.na_lits_now = 1;
         }
         let lnow = ps.na_lits_now;
@@ -12328,7 +12603,8 @@ extend Prover {
                     if ti < ps.na_lits_stamp.len() && ps.na_lits_stamp[ti] == lnow {
                         decided = true;
                         let l = ps.na_lits_val[ti];
-                        if !out.contains(&l) {
+                        if !ps.hyps_has(l, out_now) {
+                            ps.hyps_add(l, out_now);
                             out.push(l);
                         }
                     }
@@ -12442,7 +12718,7 @@ extend Prover {
         }
         ps.cone_now = ps.cone_now.wrapping_add(1);
         if ps.cone_now == 0 {
-            ps.cone_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut ps.cone_stamp);
             ps.cone_now = 1;
         }
         let now = ps.cone_now;
@@ -12509,7 +12785,7 @@ extend Prover {
         let ps = unsafe &mut *self.ps.get();
         ps.inst_dnow = ps.inst_dnow.wrapping_add(1);
         if ps.inst_dnow == 0 {
-            ps.inst_done.as_mut_slice().fill(0);
+            zero_vec(&mut ps.inst_done);
             ps.inst_dnow = 1;
         }
         let dnow = ps.inst_dnow;
@@ -12520,6 +12796,8 @@ extend Prover {
         let mut qs = self.take_u32();
         let mut sfacts = self.take_u32();
         let mut cands = self.take_u32();
+        let mut idle = self.take_u32();
+        let mut vals = Vector::<Num>::new();
         for _r in 0..QUANT_ROUNDS {
             let nt = self.tm.ts.len();
             if ps.inst_done.len() < nt {
@@ -12531,15 +12809,18 @@ extend Prover {
             }
             ps.inst_now = ps.inst_now.wrapping_add(1);
             if ps.inst_now == 0 {
-                ps.inst_stamp.as_mut_slice().fill(0);
+                zero_vec(&mut ps.inst_stamp);
                 ps.inst_now = 1;
             }
             let inow = ps.inst_now;
             self.fill_sure_atoms(goal, hyps);
-            let idle = self.idle_witnesses();
+            idle.clear_copy();
+            self.idle_witnesses_into(&mut idle);
+            let has_qv = self.qvalue.len() != 0;
+            let has_ex = self.exact.len() != 0;
             // The quantifiers by polarity (1: stated, 2: denied), and the integer terms, the goal's first.
-            ints.clear();
-            reach.clear();
+            ints.clear_copy();
+            reach.clear_copy();
             stack.clear_copy();
             for k in 0..hyps.len() + 1 {
                 let root = if k == 0 {
@@ -12583,11 +12864,12 @@ extend Prover {
                     // A call whose value names a quantifier states it with the call's polarity (each time
                     // the walk reaches it with more), and its definition joins the facts; so does one
                     // whose value is another call (`exact`).
-                    if p != 0 || first {
-                        let qv = if let Some(v) = self.qvalue.get(&t) {
-                            *v
-                        } else if let Some(v) = self.exact.get(&t) {
-                            pick(self.tm.is_bool(*v), *v, NONE)
+                    if (has_qv || has_ex) && (p != 0 || first) {
+                        let qv = if has_qv && self.qvalue.contains_key(&t) {
+                            *self.qvalue.get(&t).unwrap()
+                        } else if has_ex && self.exact.contains_key(&t) {
+                            let ev = *self.exact.get(&t).unwrap();
+                            pick(self.tm.is_bool(ev), ev, NONE)
                         } else {
                             NONE
                         };
@@ -12659,90 +12941,14 @@ extend Prover {
                 // An array view's element is read as the array's member (`seq_at`): its index.
                 let xa = self.view_arr(x);
                 let ya = self.view_arr(y);
-                static_assert(sizeof(Term) == 16, "Term layout");
                 let rlen = reach.len();
                 let rp = reach.as_ptr();
-                let all4 = Mask::<4>::splat(true);
-                let zero4 = Simd::<u32, 4>::splat(0);
-                let two4 = Simd::<u32, 4>::splat(2);
-                let three4 = Simd::<u32, 4>::splat(3);
-                let sh16 = Simd::<u32, 4>::splat(16);
-                let ff4 = Simd::<u32, 4>::splat(0xFF);
-                let tsel4 = Simd::<u32, 4>::splat(T_SEL);
-                let tcall4 = Simd::<u32, 4>::splat(T_CALL);
-                let mut r: usize = 0;
-                while r < rlen {
-                    if r + 4 <= rlen {
-                        let ts_u32 = unsafe Slice::<u32> {
-                            ptr: self.tm.ts.as_ptr() as *const u32,
-                            len: self.tm.ts.len() * 4,
-                        };
-                        let rxs = unsafe simd::load_unaligned::<u32, 4>(rp + r);
-                        let idx = rxs.wrapping_shl(two4) | three4;
-                        let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(ts_u32, idx, all4, zero4);
-                        let ops = metas.wrapping_shr(sh16) & ff4;
-                        let mut m = (ops.equal(tsel4) | ops.equal(tcall4)).to_bits();
-                        while m != 0 {
-                            let lane = m.trailing_zeros();
-                            m &= m - 1;
-                            let t = reach[r + lane];
-                            let tx = self.tm.at(t);
-                            if tx.op == T_SEL && tx.a != NONE && (tx.a == xa || tx.a == ya) {
-                                let kx = self.tm.at(tx.b);
-                                let i = pick(kx.op == T_CAST, kx.a, tx.b);
-                                let ax = self.seq_at(x, i, tx.w, tx.sg);
-                                let ay = self.seq_at(y, i, tx.w, tx.sg);
-                                let eq = self.tm.cmp(T_EQ, ax, ay);
-                                let f = self.imp(e, eq);
-                                if !self.tm.is_true(f) && !simd_contains_u32(hyps.as_ptr(), hyps.len(), f) && !simd_contains_u32(
-                                    sfacts.as_ptr(),
-                                    sfacts.len(),
-                                    f,
-                                ) {
-                                    sfacts.push(f);
-                                    seqadd = true;
-                                }
-                                continue;
-                            }
-                            let tk = self.sq_of(t);
-                            if tk != SQ_AT && tk != SQ_DHAS && tk != SQ_DGET {
-                                continue;
-                            }
-                            let sq = self.tm.args[tx.a as usize];
-                            if sq != x && sq != y {
-                                continue;
-                            }
-                            let i = self.tm.args[(tx.a + 1) as usize];
-                            let kk = if let Some(v) = self.dictk.get(&e) {
-                                *v
-                            } else {
-                                TYPE_NONE as u64
-                            };
-                            let (km, kt) = ((kk >> 32) as ModuleId, (kk & 0xFFFFFFFFu64) as TypeId);
-                            let (ax, ay) = if tk == SQ_DHAS {
-                                (self.dict_has(km, kt, x, i), self.dict_has(km, kt, y, i))
-                            } else if tk == SQ_DGET {
-                                (self.dict_get(km, kt, x, i, tx.w, tx.sg), self.dict_get(km, kt, y, i, tx.w, tx.sg))
-                            } else {
-                                (self.seq_at(x, i, tx.w, tx.sg), self.seq_at(y, i, tx.w, tx.sg))
-                            };
-                            let eq = self.tm.cmp(T_EQ, ax, ay);
-                            let f = self.imp(e, eq);
-                            if !self.tm.is_true(f) && !simd_contains_u32(hyps.as_ptr(), hyps.len(), f) && !simd_contains_u32(
-                                sfacts.as_ptr(),
-                                sfacts.len(),
-                                f,
-                            ) {
-                                sfacts.push(f);
-                                seqadd = true;
-                            }
-                        }
-                        r += 4;
+                for r in 0..rlen {
+                    let t = unsafe rp[r];
+                    let tx = self.tm.at(t);
+                    if tx.op != T_SEL && tx.op != T_CALL {
                         continue;
                     }
-                    let t = reach[r];
-                    r += 1;
-                    let tx = self.tm.at(t);
                     if tx.op == T_SEL && tx.a != NONE && (tx.a == xa || tx.a == ya) {
                         let kx = self.tm.at(tx.b);
                         let i = pick(kx.op == T_CAST, kx.a, tx.b);
@@ -12797,19 +13003,21 @@ extend Prover {
             if seqadd {
                 // The definitions of the new elements only.
                 let t0 = self.tm.boolean(true);
-                let mut nd = sfacts.clone();
+                let mut nd = self.take_u32();
+                nd.extend_copy(&sfacts);
                 self.add_defs_of(t0, &mut nd, DEFS_ALL);
                 for j in 0..nd.len() {
                     if !hyps.contains(&nd[j]) && !extra.contains(&nd[j]) {
                         extra.push(nd[j]);
                     }
                 }
+                self.put_u32(nd);
             }
             for j in 0..extra.len() {
                 hyps.push(extra[j]);
                 added = true;
             }
-            extra.clear();
+            extra.clear_copy();
             qs.clear_copy();
             for (t, _v) in self.qof.iter() {
                 let ti = (*t) as usize;
@@ -12829,6 +13037,7 @@ extend Prover {
                 self.put_u32(qs);
                 self.put_u32(sfacts);
                 self.put_u32(cands);
+                self.put_u32(idle);
                 mv.clear();
                 self.s_mv = mv;
                 return added;
@@ -12846,25 +13055,16 @@ extend Prover {
                 }
                 ps.inst_done.set(q as usize, dnow);
                 // The terms a trigger matches in the formulas, or with `wide` every integer term.
-                cands.clear();
+                cands.clear_copy();
                 if wide {
                     // With QI_MODEL none where QI_WIDE takes them all.
                     if mode != QI_MODEL || ints.len() > QUANT_TERMS {
                         cands.extend_copy(&ints);
                     }
                 } else {
-                    static_assert(sizeof(Term) == 16, "Term layout");
                     let ntrig = self.qclo[ci as usize].trig.len();
                     let rlen = reach.len();
                     let rp = reach.as_ptr();
-                    let ts_u32 = unsafe Slice::<u32> {
-                        ptr: self.tm.ts.as_ptr() as *const u32,
-                        len: self.tm.ts.len() * 4,
-                    };
-                    let all4 = Mask::<4>::splat(true);
-                    let zero4 = Simd::<u32, 4>::splat(0);
-                    let two4 = Simd::<u32, 4>::splat(2);
-                    let three4 = Simd::<u32, 4>::splat(3);
                     for g in 0..ntrig {
                         let tg = self.qclo[ci as usize].trig[g];
                         let tgx = self.tm.ref_at(tg);
@@ -12872,55 +13072,23 @@ extend Prover {
                         let tgw = tgx.w;
                         let tgsg = tgx.sg;
                         let is_k = tg == own;
-                        if !is_k && rlen >= 4 {
-                            let tmeta = tgw as u32 | tgop as u32 << 16 | tgsg as u32 << 24;
-                            let tmeta4 = Simd::<u32, 4>::splat(tmeta);
-                            let mut x: usize = 0;
-                            while x + 4 <= rlen {
-                                let rxs = unsafe simd::load_unaligned::<u32, 4>(rp + x);
-                                let idx = rxs.wrapping_shl(two4) | three4;
-                                let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(ts_u32, idx, all4, zero4);
-                                let mut m = metas.equal(tmeta4).to_bits();
-                                while m != 0 {
-                                    let lane = m.trailing_zeros();
-                                    m &= m - 1;
-                                    let t = self.matched(tg, own, unsafe rp[x + lane]);
-                                    if t != NONE && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
-                                        cands.push(t);
-                                    }
-                                }
-                                x += 4;
-                            }
-                            while x < rlen {
-                                let rx = reach[x];
+                        for x in 0..rlen {
+                            let rx = unsafe rp[x];
+                            if !is_k {
                                 let ux = self.tm.ref_at(rx);
-                                if ux.op == tgop && ux.w == tgw && ux.sg == tgsg {
-                                    let t = self.matched(tg, own, rx);
-                                    if t != NONE && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
-                                        cands.push(t);
-                                    }
+                                if ux.op != tgop || ux.w != tgw || ux.sg != tgsg {
+                                    continue;
                                 }
-                                x += 1;
                             }
-                        } else {
-                            for x in 0..rlen {
-                                let rx = reach[x];
-                                if !is_k {
-                                    let ux = self.tm.ref_at(rx);
-                                    if ux.op != tgop || ux.w != tgw || ux.sg != tgsg {
-                                        continue;
-                                    }
-                                }
-                                let t = self.matched(tg, own, rx);
-                                if t != NONE && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
-                                    cands.push(t);
-                                }
+                            let t = self.matched(tg, own, rx);
+                            if t != NONE && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                cands.push(t);
                             }
                         }
                     }
                 }
                 let mut n: usize = 0;
-                let mut vals = Vector::<Num>::new();
+                vals.clear_copy();
                 let lo_v: Option<Num> = if mode == QI_MODEL {
                     self.model_value(&mv, self.qclo[ci as usize].lo)
                 } else {
@@ -13006,6 +13174,7 @@ extend Prover {
                     self.put_u32(qs);
                     self.put_u32(sfacts);
                     self.put_u32(cands);
+                    self.put_u32(idle);
                     return added;
                 }
             }
@@ -13017,6 +13186,7 @@ extend Prover {
         self.put_u32(qs);
         self.put_u32(sfacts);
         self.put_u32(cands);
+        self.put_u32(idle);
         mv.clear();
         self.s_mv = mv;
         return added;
@@ -13034,7 +13204,7 @@ extend Prover {
         }
         ps.sure_now = ps.sure_now.wrapping_add(1);
         if ps.sure_now == 0 {
-            ps.sure_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut ps.sure_stamp);
             ps.sure_now = 1;
         }
         let now = ps.sure_now;
@@ -13079,8 +13249,7 @@ extend Prover {
 
     // The witnesses of the quantifiers `fill_sure_atoms` decides as a `forall` that holds or an
     // `exists` that fails: any value, no term an instance needs.
-    fn idle_witnesses(self: &Self) Vector<u32> {
-        let mut out = Vector::<u32>::new();
+    fn idle_witnesses_into(self: &Self, out: &mut Vector<u32>) {
         let ps = unsafe &*self.ps.get();
         for j in 0..ps.sure_list.len() {
             let q = ps.sure_list[j];
@@ -13092,7 +13261,6 @@ extend Prover {
                 }
             }
         }
-        return out;
     }
 
     // Whether witness fact `f` (`quantifier`) is of a `forall` every model states, or an `exists` none
@@ -13632,7 +13800,8 @@ extend Prover {
         let (w, sg) = (self.qclo[ci as usize].w, self.qclo[ci as usize].sg);
         let k1 = self.tm.var(w, sg);
         let k2 = self.tm.var(w, sg);
-        let mut pc1 = pc.clone();
+        let mut pc1 = self.take_u32();
+        pc1.extend_copy(pc);
         pc1.push(self.quant_range(ci, k1));
         pc1.push(self.quant_range(ci, k2));
         pc1.push(self.tm.not(self.tm.cmp(T_EQ, k1, k2)));
@@ -13657,6 +13826,7 @@ extend Prover {
             }
         }
         if self.tm.is_true(g) {
+            self.put_u32(pc1);
             return;
         }
         let sp = self.ast_of(cb.module).span_of_node(cb.owner.node);
@@ -13668,6 +13838,7 @@ extend Prover {
             String::from_str("cannot prove that two instances of this invariant's quantifier hold distinct blocks"),
             String::from_str("each block has one holder: a quantified claim names a different block at each index"),
         );
+        self.put_u32(pc1);
     }
 
     // The terms under `e` (through the witnesses' facts of the quantifiers it names) that hold `k` and
@@ -14110,15 +14281,37 @@ extend Prover {
     }
 
     // `add_defs` of the kind `mode` names: DEFS_ALL; DEFS_QUANTS, without the definitions of spec
+    // Whether every term in `a` appears in `b`, in O(|a| + |b|) via `ps.hyps_stamp`.
+    fn within_terms(self: &Self, a: &Vector<u32>, b: &Vector<u32>) bool {
+        if a.len() == 0 {
+            return true;
+        }
+        if b.len() == 0 {
+            return false;
+        }
+        let ps = unsafe &mut *self.ps.get();
+        let now = ps.hyps_begin(self.tm.ts.len());
+        for j in 0..b.len() {
+            ps.hyps_add(b[j], now);
+        }
+        for j in 0..a.len() {
+            if !ps.hyps_has(a[j], now) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // function calls (`specd`); DEFS_NEAR, only those of the terms `goal` and `hyps` name, not of the
     // terms the definitions name; DEFS_REC, only those of the recursive calls (`recd`) these name.
     fn add_defs_of(self: &mut Self, goal: u32, hyps: &mut Vector<u32>, mode: u8) {
         if self.defs.len() == 0 {
             return;
         }
-        // Lazily build `base` (`fill_stated_ix`) only on the first matching definition, reusing `self.six`.
+        // Lazily build `base` (`fill_stated_ix`) and the O(1) `hyps` stamp set only on the first matching definition.
         let mut base = replace(&mut self.six, StatedIx::new());
         let mut base_ready = false;
+        let mut hnow: u16 = 0;
         let hyps_n0 = hyps.len();
         let w = unsafe &mut *self.tw1.get();
         w.begin_one(self.tm.ts.len(), goal);
@@ -14138,18 +14331,26 @@ extend Prover {
                     let di = *d;
                     if !base_ready {
                         self.fill_stated_ix(hyps, hyps_n0, &mut base);
+                        let ps = unsafe &mut *self.ps.get();
+                        hnow = ps.hyps_begin(self.tm.ts.len());
+                        for j in 0..hyps.len() {
+                            ps.hyps_add(hyps[j], hnow);
+                        }
                         base_ready = true;
                     }
                     let open = mode != DEFS_OPEN || self.has_any_var(t);
                     let f = self.prune_def(&base, self.defs[di as usize], 0);
-                    if open && !hyps.contains(&f) && (mode != DEFS_REC || self.tflag(t, TF_RECD)) {
+                    let ps = unsafe &mut *self.ps.get();
+                    if open && !ps.hyps_has(f, hnow) && (mode != DEFS_REC || self.tflag(t, TF_RECD)) {
+                        ps.hyps_add(f, hnow);
                         hyps.push(f);
                         // A frame whose condition the obligation's path proved: its fact (`frame_first`).
                         if self.fc_ok.len() != 0 && self.fcond.contains_key(&t) {
                             let cs = self.fcond.get(&t).unwrap();
                             for j in 0..cs.len() {
                                 let (c, e) = ((cs[j] >> 32) as u32, cs[j] as u32);
-                                if self.fc_ok.contains_key(&c) && !hyps.contains(&e) {
+                                if self.fc_ok.contains_key(&c) && !ps.hyps_has(e, hnow) {
+                                    ps.hyps_add(e, hnow);
                                     hyps.push(e);
                                 }
                             }
@@ -14464,9 +14665,7 @@ extend Prover {
 
     // Core obligation check: returns `Some(example)` only when the obligation fails and needs reporting.
     // `msg` names the obligation where the proof spends its budget on it (`note_over`).
-    fn oblige_core(self: &mut Self, pc: &Vector<u32>, goal0: u32, key: u64, sp: tok::Span, msg: &mut String) Option<
-        String
-    > {
+    fn oblige_core(self: &mut Self, pc: &Vector<u32>, goal0: u32, key: u64, sp: tok::Span, msg: str) Option<String> {
         self.ob_proved = false;
         if self.in_static && self.chain_depth == 0 || self.over || self.quiet || self.failed.contains_key(&key) || self.refining && !self.refine_all && key >> 56 != OB_REFINE {
             return None;
@@ -14499,7 +14698,8 @@ extend Prover {
         self.refuted_goal = false;
         let s0 = self.sv.steps;
         self.ob_sp = sp;
-        self.ob_msg = replace(msg, String::new());
+        self.ob_msg_ptr = msg.ptr();
+        self.ob_msg_len = msg.len();
         // A goal on blocks a call just gave: the blocks the body held before are apart from them. After an
         // allocator's call, first within FRAME_TRY_STEPS; where that fails, again after the conditions of the
         // frames the goal reads are proved alone (`frame_first`), with their facts, or where the first
@@ -14562,7 +14762,8 @@ extend Prover {
         }
         self.fc_ok.clear();
         self.ob_sp = tok::Span { start: 0, end: 0 };
-        *msg = replace(&mut self.ob_msg, String::new());
+        self.ob_msg_ptr = null;
+        self.ob_msg_len = 0;
         if self.cost_on {
             self.costs.push(sp.start);
             self.costs.push(sp.end);
@@ -14575,7 +14776,7 @@ extend Prover {
         self.sv.gave_up = false;
         if self.sv.halted {
             if self.steps + self.sv.steps > self.budget {
-                self.note_over(sp, msg.as_str());
+                self.note_over(sp, msg);
             }
             return None;
         }
@@ -14590,7 +14791,7 @@ extend Prover {
             return None;
         }
         if self.steps + self.sv.steps > self.budget {
-            self.note_over(sp, msg.as_str());
+            self.note_over(sp, msg);
             self.budget_spent();
             return None;
         }
@@ -14603,10 +14804,16 @@ extend Prover {
     }
 
     // Prove that the conditions `pc` imply `goal`; report obligation `key` when they do not.
-    fn oblige(self: &mut Self, pc: &Vector<u32>, goal0: u32, key: u64, sp: tok::Span, msg0: String, note: String) {
-        let mut msg = msg0;
-        if let Some(example) = self.oblige_core(pc, goal0, key, sp, &mut msg) {
+    fn oblige(self: &mut Self, pc: &Vector<u32>, goal0: u32, key: u64, sp: tok::Span, msg: String, note: String) {
+        if let Some(example) = self.oblige_core(pc, goal0, key, sp, &msg) {
             self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, msg, note, example);
+        }
+    }
+
+    // Zero-allocation `oblige` for static `str` diagnostic messages (materializes `String` only on failure).
+    fn oblige_str(self: &mut Self, pc: &Vector<u32>, goal0: u32, key: u64, sp: tok::Span, msg: str, note: str) {
+        if let Some(example) = self.oblige_core(pc, goal0, key, sp, msg) {
+            self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, String::from_str(msg), String::from_str(note), example);
         }
     }
 
@@ -14657,9 +14864,12 @@ extend Prover {
         // The obligation it was on: a goal that does not hold also spends the budget.
         if self.ob_sp.end > self.ob_sp.start {
             self.over_at.clear();
-            let m = replace(&mut self.ob_msg, String::new());
-            self.note_over(self.ob_sp, &m);
-            self.ob_msg = m;
+            let m = if self.ob_msg_ptr != null {
+                unsafe str::from_raw(self.ob_msg_ptr, self.ob_msg_len)
+            } else {
+                ""
+            };
+            self.note_over(self.ob_sp, m);
         }
         let mut on = if self.over_at.len() != 0 {
             format("; it was on: {}", self.over_at.as_str())
@@ -14903,9 +15113,11 @@ extend Prover {
                 let vx = self.tm.at(v);
                 v = if vx.op == T_AGG && self.tm.num(&vx) == wide(pj.data as i64 + 1) {
                     // A literal of that variant: its members.
-                    let mut ms = Vector::<u32>::new();
+                    let mut ms = self.take_u32();
                     self.tm.operands(v, &mut ms);
-                    self.tm.pool(T_AGG, &ms, Num::zero())
+                    let r = self.tm.pool(T_AGG, &ms, Num::zero());
+                    self.put_u32(ms);
+                    r
                 } else {
                     let dv = self.tm.make_k(T_DOWN, v, 0, W_OTHER, false, wide(pj.data));
                     if self.vleaf.contains_key(&v) {
@@ -15290,7 +15502,7 @@ extend Prover {
         if ty == TYPE_NONE {
             return NONE;
         }
-        let (rm, rt) = self.resolve(m, ty);
+        let (rm, rt, sf) = self.resolve_at(m, ty, 0);
         let y = *self.ast_of(rm).type_at(rt);
         if y.kind != TypeKind::TYPE_ARRAY {
             return NONE;
@@ -15298,70 +15510,7 @@ extend Prover {
         if !y.arr_sym() {
             return self.tm.int(wide(y.as_data.arr.len), self.pw, false);
         }
-        let us = Ast::builtin(BuiltinType::BT_USIZE);
-        let (lm, lt) = self.resolve(rm, y.as_data.arr.len as TypeId);
-        let ly = *self.ast_of(lm).type_at(lt);
-        if ly.kind == TypeKind::TYPE_CONST {
-            let c = ly.cval();
-            let k = Num::from_u128_limbs(c.limb(0), c.limb(1));
-            return self.tm.int(Terms::wrap(k, 128, true), self.pw, false);
-        }
-        if ly.kind == TypeKind::TYPE_GENERIC {
-            let d = DefId { module: ly.module, node: ly.as_data.decl };
-            let c = self.const_arg(d, lm, us);
-            return pick(c != NONE, c, self.param_var(d, lm, us));
-        }
-        if ly.kind != TypeKind::TYPE_CONST_EXPR {
-            return NONE;
-        }
-        let lin = *self.ast_of(lm).const_lin_at(ly.as_data.inst);
-        // The form as the source spells it (`N + 63`): the parameters' terms, then the constant, so a clause's
-        // `(N as int + 63) / 64` is the same term.
-        let mut sum = NONE;
-        for i in 0..lin.n {
-            let d = unsafe lin.p[i as usize];
-            let c0 = self.const_arg(d, lm, us);
-            let pv = pick(c0 != NONE, c0, self.param_var(d, lm, us));
-            let wv = self.widened(pv, W_INT, true);
-            let pi = if wv != NONE {
-                wv
-            } else {
-                self.tm.unary(T_CAST, pv, W_INT, true)
-            };
-            let ci = unsafe lin.c[i as usize];
-            let t = if ci == i128::one() {
-                pi
-            } else {
-                let cn = Num::from_u128_limbs(ci.limb(0), ci.limb(1));
-                let ct = self.tm.int(Terms::wrap(cn, 128, true), W_INT, true);
-                self.tm.arith(T_MUL, ct, pi, W_INT, true)
-            };
-            sum = if sum == NONE {
-                t
-            } else {
-                self.tm.arith(T_ADD, sum, t, W_INT, true)
-            };
-        }
-        let kk = Num::from_u128_limbs(lin.k.limb(0), lin.k.limb(1));
-        let kt = self.tm.int(Terms::wrap(kk, 128, true), W_INT, true);
-        if sum == NONE {
-            sum = kt;
-        } else if !lin.k.is_zero() {
-            sum = self.tm.arith(T_ADD, sum, kt, W_INT, true);
-        }
-        let dv = lin.div_of();
-        if dv != i128::one() {
-            let dn = Num::from_u128_limbs(dv.limb(0), dv.limb(1));
-            sum = self.tm.arith(T_DIV, sum, self.tm.int(Terms::wrap(dn, 128, true), W_INT, true), W_INT, true);
-        }
-        // The length of a type that exists fits `usize`: the cast keeps the value.
-        let c = self.tm.unary(T_CAST, sum, self.pw, false);
-        if !self.tflag(c, TF_SELD) {
-            self.tflag_set(c, TF_SELD);
-            let e = self.tm.cmp(T_EQ, c, sum);
-            self.anchor(c, e);
-        }
-        return c;
+        return self.const_type_term_from(rm, y.as_data.arr.len as TypeId, sf);
     }
 
     // Whether field projection `pj` of a `str` names its `ptr` member.
@@ -15494,11 +15643,10 @@ extend Prover {
             self.anchor(r, f);
             return r;
         }
-        if self.tm.at(key).op == T_INT || !self.tm.is_int(key) {
+        if !self.tm.is_int(key) {
             return r;
         }
         let vx = self.tm.at(rt.a);
-        let (kw, ksg) = (self.tm.at(key).w, self.tm.at(key).sg);
         if vx.op == T_UPD {
             let base = self.tm.args[vx.a as usize];
             let k2 = self.tm.args[(vx.a + 1) as usize];
@@ -15512,7 +15660,13 @@ extend Prover {
             let a2 = self.tm.and(nsame, e2);
             let f = self.tm.or(a1, a2);
             self.anchor(r, f);
-        } else if vx.op == T_AGG && vx.b > 0 && self.tm.is_int(r) {
+            return r;
+        }
+        if self.tm.at(key).op == T_INT {
+            return r;
+        }
+        let (kw, ksg) = (self.tm.at(key).w, self.tm.at(key).sg);
+        if vx.op == T_AGG && vx.b > 0 && self.tm.is_int(r) {
             self.table_bounds(r, key, kw, ksg);
         }
         if vx.op == T_AGG && vx.b <= SEL_CASES {
@@ -15594,28 +15748,31 @@ extend Prover {
         return self.tm.int(wide(pj.data), 64, false);
     }
 
-    // Index `x` as a member key: a 64-bit unsigned integer, as the constant indexes are (the check
-    // compares it as `usize`): a constant at least 0 its value, another type a cast `c` with the fact
-    // `c == x` where `x` is at least 0, anchored on `c`.
+    // Index `x` as a member key: a non-negative constant as 64-bit unsigned, an unsigned type up to
+    // 64 bits or exact integer kept directly, and any other type cast to `u64` with the sound guard
+    // `0 <= x && x < 2^64 ==> c == x` anchored on `c`.
     fn index_key(self: &mut Self, x: u32) u32 {
         let t = self.tm.at(x);
-        if t.w <= W_BOOL || t.w == 64 && !t.sg {
-            return x;
-        }
         if t.op == T_INT && !self.tm.num(&t).is_negative() {
             return self.tm.int(self.tm.num(&t), 64, false);
         }
-        if exact_w(t.w) {
+        if t.w <= W_BOOL || t.w <= 64 && !t.sg || exact_w(t.w) {
             return x;
         }
         let c = self.tm.unary(T_CAST, x, 64, false);
         if !self.tflag(c, TF_SELD) {
             self.tflag_set(c, TF_SELD);
-            // A value a `u64` holds keeps its value: one at least 0, and below 2^64 for a wider source.
-            let nn = self.nonneg(x);
+            // A value a `u64` holds keeps its value: one at least 0, and below 2^64 when not already
+            // bounded below 2^64 by its structure.
+            let nn = if self.known_nonneg(x, 0) {
+                self.tm.boolean(true)
+            } else {
+                let z = self.tm.int(Num::zero(), t.w, t.sg);
+                self.tm.cmp(T_LE, z, x)
+            };
             let mut out = self.tm.not(nn);
-            if t.w > 64 {
-                let top = self.tm.int(Num::one().shl(64), t.w, t.sg);
+            if !self.known_lt_pow2(x, 64, 0) {
+                let top = self.tm.int(Num::one().shl(64), W_INT, true);
                 out = self.tm.or(out, self.tm.cmp(T_LE, top, x));
             }
             let eq = self.tm.cmp(T_EQ, c, x);
@@ -16215,6 +16372,17 @@ extend Prover {
         if let Some(v) = self.fp_memo.get(&key) {
             return *v;
         }
+        let d0 = self.fp_busy.len();
+        let dkey = key ^ (d0 as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
+        if d0 != 0 {
+            if let Some(v) = self.fp_tmp.get(&dkey) {
+                for q in 1..self.fp_rests.len() {
+                    self.fp_rests.set(q, true);
+                }
+                self.fp_cut = true;
+                return *v;
+            }
+        }
         // A call of a function whose footprint is under way (recursion): taken to write nothing, which holds
         // where the footprint comes out empty; the footprints computed on that guess are kept only then.
         for j in 0..self.fp_busy.len() {
@@ -16226,7 +16394,11 @@ extend Prover {
                 return 0;
             }
         }
-        if self.fp_busy.len() >= FP_DEPTH {
+        if d0 >= FP_DEPTH {
+            for q in 1..self.fp_rests.len() {
+                self.fp_rests.set(q, true);
+            }
+            self.fp_cut = true;
             return FP_ALL;
         }
         let cbp = self.kept(d);
@@ -16245,7 +16417,18 @@ extend Prover {
         let guessed = self.fp_guess.pop().unwrap();
         let rests = self.fp_rests.pop().unwrap();
         let f = pick(guessed && (f0 == FP_ALL || (f0 & FP_LEN) != 0), FP_ALL, f0);
+        if d0 == 0 {
+            if self.fp_tmp.len() != 0 {
+                self.fp_tmp.clear();
+            }
+            self.fp_memo.insert(key, f);
+            self.rp_memo.insert(key, rr);
+            return f;
+        }
         if rests {
+            if f == FP_ALL {
+                self.fp_tmp.insert(dkey, FP_ALL);
+            }
             return f;
         }
         self.fp_memo.insert(key, f);
@@ -16953,6 +17136,7 @@ extend Prover {
         ).ext(dn).aggregate).is_union {
             return FP_ALL;
         }
+        let cut0 = replace(&mut self.fp_cut, false);
         self.dp_memo.insert(key, FP_ALL);
         let mut rpar = Vector::<u32>::new();
         let mut rst = Vector::<Vector<u32>>::new();
@@ -16981,6 +17165,10 @@ extend Prover {
             }
             let f = self.foot_of(fd, &fb);
             if f == FP_ALL {
+                if self.fp_cut && self.fp_busy.len() != 0 {
+                    let _ = self.dp_memo.remove(&key);
+                }
+                self.fp_cut = self.fp_cut || cut0;
                 return FP_ALL;
             }
             if (f & FP_STATIC) != 0 {
@@ -16988,6 +17176,10 @@ extend Prover {
             }
             for i in (f >> 32) as u32..(f >> 32) as u32 + (f & FP_LEN) as u32 {
                 if self.fp_par[i as usize] != 0 {
+                    if self.fp_cut && self.fp_busy.len() != 0 {
+                        let _ = self.dp_memo.remove(&key);
+                    }
+                    self.fp_cut = self.fp_cut || cut0;
                     return FP_ALL;
                 }
                 let mut s = Vector::<u32>::new();
@@ -17005,6 +17197,10 @@ extend Prover {
             let f = self.drop_foot(dm, mt);
             if f == FP_ALL {
                 self.subst.truncate_copy(n0);
+                if self.fp_cut && self.fp_busy.len() != 0 {
+                    let _ = self.dp_memo.remove(&key);
+                }
+                self.fp_cut = self.fp_cut || cut0;
                 return FP_ALL;
             }
             if (f & FP_STATIC) != 0 {
@@ -17026,7 +17222,12 @@ extend Prover {
             let _ = self.fp_region(rpar[j], &rst[j]);
         }
         let r = at << 32 | rpar.len() as u64 | pick(stat, FP_STATIC, 0u64);
-        self.dp_memo.insert(key, r);
+        if self.fp_cut && self.fp_busy.len() != 0 {
+            let _ = self.dp_memo.remove(&key);
+        } else {
+            self.dp_memo.insert(key, r);
+        }
+        self.fp_cut = self.fp_cut || cut0;
         return r;
     }
 
@@ -18252,12 +18453,14 @@ extend Prover {
                 if bytes.len() <= 64 {
                     let mut seq = self.seq_make1(SQ_EMPTY, NONE);
                     let bs = bytes.as_str();
+                    let mut xs = self.take_u32();
                     for j in 0..bs.len() {
-                        let mut xs = Vector::<u32>::new();
+                        xs.clear_copy();
                         xs.push(seq);
                         xs.push(self.tm.int(wide(bs.byte_at(j)), 8, false));
                         seq = self.seq_make(SQ_PUSH, &xs);
                     }
+                    self.put_u32(xs);
                     let v = self.sq1(SQ_STRV, seq, W_OTHER, false);
                     self.vdef.insert(v, seq);
                     return v;
@@ -18269,12 +18472,14 @@ extend Prover {
             let n = (c.val & 0xFFFFFFFF) as usize;
             if n <= 64 && off + n <= cb.bytes.len() {
                 let mut seq = self.seq_make1(SQ_EMPTY, NONE);
+                let mut xs = self.take_u32();
                 for j in 0..n {
-                    let mut xs = Vector::<u32>::new();
+                    xs.clear_copy();
                     xs.push(seq);
                     xs.push(self.tm.int(wide(cb.bytes[off + j]), 8, false));
                     seq = self.seq_make(SQ_PUSH, &xs);
                 }
+                self.put_u32(xs);
                 let v = self.sq1(SQ_STRV, seq, W_OTHER, false);
                 self.vdef.insert(v, seq);
                 return v;
@@ -19760,7 +19965,7 @@ extend Prover {
             let ps = unsafe &mut *self.ps.get();
             ps.sf_now = ps.sf_now.wrapping_add(1);
             if ps.sf_now == 0 {
-                ps.sf_stamp.as_mut_slice().fill(0);
+                zero_vec(&mut ps.sf_stamp);
                 ps.sf_now = 1;
             }
             let sf_now = ps.sf_now;
@@ -19849,8 +20054,8 @@ extend Prover {
         let ps2 = unsafe &mut *self.ps.get();
         if ti >= ps2.sf_stamp.len() {
             let nl = (ti + 1).max(ps2.sf_stamp.len() * 2);
-            ps2.sf_stamp.resize_default(nl);
-            ps2.sf_val.resize_default(nl);
+            vec_grow_zero_u16(&mut ps2.sf_stamp, nl);
+            vec_grow_zero_u32(&mut ps2.sf_val, nl);
         }
         ps2.sf_stamp.set(ti, sf_now);
         ps2.sf_val.set(ti, r);
@@ -19866,7 +20071,7 @@ extend Prover {
         }
         ps.held_now = ps.held_now.wrapping_add(1);
         if ps.held_now == 0 {
-            ps.held_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut ps.held_stamp);
             ps.held_now = 1;
         }
         let now = ps.held_now;
@@ -20377,7 +20582,7 @@ extend Prover {
         }
         ps.held_now = ps.held_now.wrapping_add(1);
         if ps.held_now == 0 {
-            ps.held_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut ps.held_stamp);
             ps.held_now = 1;
         }
         let now = ps.held_now;
@@ -21262,8 +21467,17 @@ extend Prover {
         if let Some(v) = self.ao_memo.get(&key) {
             return *v;
         }
-        // A cycle or a deep chain: none, and not memoized.
-        if self.ao_busy.contains(&key) || self.ao_busy.len() >= FP_DEPTH {
+        let d0 = self.ao_busy.len();
+        let dkey = key ^ (d0 as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
+        if d0 != 0 {
+            if let Some(v) = self.ao_tmp.get(&dkey) {
+                self.ao_open = true;
+                return *v;
+            }
+        }
+        // A cycle or a deep chain: none, and neither this query nor any nested caller is permanently memoized.
+        if self.ao_busy.contains(&key) || d0 >= FP_DEPTH {
+            self.ao_open = true;
             return NONE;
         }
         let cbp = self.kept(d);
@@ -21271,13 +21485,27 @@ extend Prover {
             self.ao_memo.insert(key, NONE);
             return NONE;
         }
+        let open0 = replace(&mut self.ao_open, false);
         self.ao_busy.push(key);
         let n0 = self.subst.len();
         self.subst.extend_copy(binds);
         let r = self.alloc_only_body(unsafe &*cbp, free);
         self.subst.truncate_copy(n0);
         let _ = self.ao_busy.pop();
-        self.ao_memo.insert(key, r);
+        if d0 == 0 {
+            if self.ao_tmp.len() != 0 {
+                self.ao_tmp.clear();
+            }
+            self.ao_memo.insert(key, r);
+            self.ao_open = open0;
+            return r;
+        }
+        if !self.ao_open {
+            self.ao_memo.insert(key, r);
+        } else if r == NONE {
+            self.ao_tmp.insert(dkey, NONE);
+        }
+        self.ao_open = self.ao_open || open0;
         return r;
     }
 
@@ -22213,33 +22441,37 @@ extend Prover {
             }
         }
         // The member written: its field keys, to the first projection of another kind.
-        let mut keys = Vector::<u32>::new();
-        for j in from..p.proj_len {
-            let pj = cb.proj(p.proj_start + j);
-            if pj.kind != ir::PJ_FIELD || pj.data == ir::PJ_UNION_FIELD {
-                break;
+        if !all && self.is_mem[base as usize] {
+            let mut keys = self.take_u32();
+            for j in from..p.proj_len {
+                let pj = cb.proj(p.proj_start + j);
+                if pj.kind != ir::PJ_FIELD || pj.data == ir::PJ_UNION_FIELD {
+                    break;
+                }
+                keys.push(self.proj_key(cb, cm, state, &pj, self.proj_base_ty(cb, &p, j), all));
             }
-            keys.push(self.proj_key(cb, cm, state, &pj, self.proj_base_ty(cb, &p, j), all));
-        }
-        if !all && self.is_mem[base as usize] && self.reached_path(base, &keys) {
-            // A load may read this local's storage: it reads a new epoch, a raw write of the local's type at
-            // its address (`ep_step`) for a local of the body (a slot's referent may lie in a block).
-            let n = state.len() - 1;
-            let ep0 = state[n];
-            state.set(n, self.tm.var(W_OTHER, false));
-            if base as usize < cb.locals_len() {
-                let lt = cb.local(base).ty;
-                let q = self.tm.make0(T_MREF, base, 0, W_OTHER, false);
-                self.wr_ep.insert(state[n], self.wr_prev.len() as u32);
-                self.wr_prev.push(ep0);
-                self.wr_ptr.push(q);
-                self.wr_size.push(self.size_term(cm, lt));
-                self.wr_ghost.push(false);
-                self.wr_ov.push(self.ov);
-                self.wr_tk.push(self.layout_key(cm, lt, 0));
-                self.wr_loc.push(true);
+            let reached = self.reached_path(base, &keys);
+            self.put_u32(keys);
+            if reached {
+                // A load may read this local's storage: it reads a new epoch, a raw write of the local's type at
+                // its address (`ep_step`) for a local of the body (a slot's referent may lie in a block).
+                let n = state.len() - 1;
+                let ep0 = state[n];
+                state.set(n, self.tm.var(W_OTHER, false));
+                if base as usize < cb.locals_len() {
+                    let lt = cb.local(base).ty;
+                    let q = self.tm.make0(T_MREF, base, 0, W_OTHER, false);
+                    self.wr_ep.insert(state[n], self.wr_prev.len() as u32);
+                    self.wr_prev.push(ep0);
+                    self.wr_ptr.push(q);
+                    self.wr_size.push(self.size_term(cm, lt));
+                    self.wr_ghost.push(false);
+                    self.wr_ov.push(self.ov);
+                    self.wr_tk.push(self.layout_key(cm, lt, 0));
+                    self.wr_loc.push(true);
+                }
+                self.keep_param_views(cb, cm, state, ep0, 0);
             }
-            self.keep_param_views(cb, cm, state, ep0, 0);
         }
         if from == p.proj_len {
             if v != NONE {
@@ -24675,6 +24907,35 @@ extend Prover {
         }
     }
 
+    // Collect a field or inline-array `T_PREF` directly passed to a call (which `leak` puts in `aesc`
+    // rather than `esc`) so the call refreshes that field in the caller's state (`forget_refs`).
+    fn collect_pref(self: &mut Self, v: u32, out: &mut Vector<u32>) {
+        if v != NONE && self.tm.at(v).op == T_PREF && self.ref_target(v) as usize < self.is_mem.len() && !self.pref_in_block(
+            v,
+        ) {
+            let ar = self.pref_array(v);
+            let fr = ar == NONE && self.pref_fields(v);
+            if ar != NONE || fr {
+                push_uniq(out, pick(fr, v, ar));
+            }
+        } else if v != NONE && self.sq_of(v) == SQ_EREF {
+            self.collect_pref(self.tm.args[self.tm.at(v).a as usize], out);
+        }
+    }
+
+    // Refresh each directly-passed field or inline-array `T_PREF` in `rs` whose base local did not
+    // already escape into `esc`.
+    fn forget_refs(self: &mut Self, cb: &ir::CoreBody, state: &mut Vector<u32>, rs: &Vector<u32>) {
+        for j in 0..rs.len() {
+            let r = rs[j];
+            if !self.esc.contains(&self.ref_target(r)) {
+                let (am, aty) = self.ref_ty(cb, r);
+                let f = self.fresh_in(am, aty, self.pref_union(r));
+                self.ref_set(cb, state, r, f);
+            }
+        }
+    }
+
     // Argument `j` of call `t`, of value `v`: where the callee takes it as a shared reference to the target
     // of a `&mut` parameter, that target and its value now go to `shg` (`ghosts_back`).
     fn shared_target(
@@ -25328,10 +25589,7 @@ extend Prover {
                 }
                 return exact;
             }
-            let mut msg = String::from_str("cannot prove that this operation does not overflow");
-            if let Some(example) = self.oblige_core(pc, fits, key, sp, &mut msg) {
-                self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, msg, String::new(), example);
-            }
+            self.oblige_str(pc, fits, key, sp, "cannot prove that this operation does not overflow", "");
             if fact_rid != NONE {
                 self.note_proved(true, fact_rid, !ex && self.ob_proved);
             }
@@ -25685,7 +25943,7 @@ extend Prover {
         if rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_VARIANT {
             let vi = self.variant_index(rv.item);
             if vi >= 0 {
-                let mut xs = Vector::<u32>::with_capacity(rv.b as usize);
+                let mut xs = self.take_u32();
                 for j in rv.a..rv.a + rv.b {
                     let o = cb.oper_arg(j as usize);
                     xs.push(
@@ -25696,7 +25954,9 @@ extend Prover {
                         },
                     );
                 }
-                return self.tm.pool(T_AGG, &xs, wide(vi + 1));
+                let r = self.tm.pool(T_AGG, &xs, wide(vi + 1));
+                self.put_u32(xs);
+                return r;
             }
         }
         // A struct literal the lowering made (a range `lo..hi`) names no declaration: a value of its members
@@ -25713,11 +25973,9 @@ extend Prover {
             } else {
                 TYPE_NONE
             };
-            let mut xs = Vector::<u32>::with_capacity(rv.b as usize);
+            let mut xs = self.take_u32();
             let mut mtys = Vector::<u64>::new();
-            if rv.c == ir::AGG_STRUCT {
-                self.member_types(cm, rv.target, &mut mtys);
-            }
+            let mut have_mtys = false;
             let un = rv.c == ir::AGG_STRUCT && self.is_union_ty(cm, rv.target);
             for j in rv.a..rv.a + rv.b {
                 let o = cb.oper_arg(j as usize);
@@ -25727,11 +25985,18 @@ extend Prover {
                     NONE
                 } else if rv.c == ir::AGG_ARRAY {
                     self.zero_value(cm, ety, 0)
-                } else if (j - rv.a) as usize < mtys.len() {
-                    let mt = mtys[(j - rv.a) as usize];
-                    self.zero_value((mt >> 32) as ModuleId, (mt & 0xFFFFFFFFu64) as TypeId, 0)
                 } else {
-                    NONE
+                    if !have_mtys && rv.c == ir::AGG_STRUCT {
+                        mtys = self.take_u64();
+                        self.member_types(cm, rv.target, &mut mtys);
+                        have_mtys = true;
+                    }
+                    if (j - rv.a) as usize < mtys.len() {
+                        let mt = mtys[(j - rv.a) as usize];
+                        self.zero_value((mt >> 32) as ModuleId, (mt & 0xFFFFFFFFu64) as TypeId, 0)
+                    } else {
+                        NONE
+                    }
                 };
                 xs.push(
                     if o == ir::IR_NONE {
@@ -25744,17 +26009,26 @@ extend Prover {
                 );
             }
             if rv.c == ir::AGG_STRUCT && xs.len() == 1 && self.soft_fmt(cm, rv.target).0 != 0 {
-                return xs[0];
+                let r0 = xs[0];
+                if have_mtys {
+                    self.put_u64(mtys);
+                }
+                self.put_u32(xs);
+                return r0;
             }
             let agg = self.tm.pool(T_AGG, &xs, Num::zero());
             if un {
                 self.union_coherence(cm, rv.target, agg);
             }
             // A slice of a `str`'s `ptr` and `len` (`Slice { ptr: s.ptr, len: s.len }`): the `str`'s view.
-            let sl = !all && rv.c == ir::AGG_STRUCT && xs.len() == 2 && mtys.len() == 2 && self.is_slice_ty(
-                cm,
-                rv.target,
-            );
+            let is_sl = !all && rv.c == ir::AGG_STRUCT && xs.len() == 2 && self.is_slice_ty(cm, rv.target);
+            let is_st = !all && rv.c == ir::AGG_STRUCT && xs.len() == 2 && !is_sl && self.is_str_ty(cm, rv.target);
+            if (is_sl || is_st) && !have_mtys {
+                mtys = self.take_u64();
+                self.member_types(cm, rv.target, &mut mtys);
+                have_mtys = true;
+            }
+            let sl = is_sl && mtys.len() == 2;
             let mut e: u64 = 0;
             if sl && self.ptr_slice.contains_key(&xs[0]) {
                 e = *self.ptr_slice.get(&xs[0]).unwrap();
@@ -25766,7 +26040,12 @@ extend Prover {
                     let ep = self.slice_ep(cm, rv.target, state);
                     let vv = self.view_v(sx);
                     self.sdef.insert(agg as u64 << 32 | ep as u64, vv);
-                    return self.literal_blocks(cb, cm, state, &rv, &xs, agg);
+                    let out = self.literal_blocks(cb, cm, state, &rv, &xs, agg);
+                    if have_mtys {
+                        self.put_u64(mtys);
+                    }
+                    self.put_u32(xs);
+                    return out;
                 }
             }
             // A slice made of a pointer to known elements (`src_bytes`): those are its view.
@@ -25797,14 +26076,19 @@ extend Prover {
                 }
             }
             // A `str` made of a pointer to known bytes (`src_bytes` or a `[]u8`'s `ptr`/`len`): its view.
-            if !all && rv.c == ir::AGG_STRUCT && xs.len() == 2 && mtys.len() == 2 && self.is_str_ty(cm, rv.target) {
+            if is_st && mtys.len() == 2 {
                 self.str_view_from_parts(cb, cm, state, agg, xs[0], xs[1]);
             }
-            return if rv.c == ir::AGG_STRUCT {
+            let out = if rv.c == ir::AGG_STRUCT {
                 self.literal_blocks(cb, cm, state, &rv, &xs, agg)
             } else {
                 agg
             };
+            if have_mtys {
+                self.put_u64(mtys);
+            }
+            self.put_u32(xs);
+            return out;
         }
         if rv.kind == ir::RV_REPEAT {
             let mut n = self.array_len(cm, rv.target);
@@ -26222,9 +26506,11 @@ extend Prover {
         // A mask's bits and the mask of bits (`CAST_MASK_BITS`): a function of the value each way.
         if rv.kind == ir::RV_CAST && rv.b == ir::CAST_MASK_BITS as u32 {
             let x = self.operand(cb, cm, state, rv.a, all);
-            let mut xs = Vector::<u32>::new();
+            let mut xs = self.take_u32();
             xs.push(x);
-            return self.tm.call(skey_mix(MASK_BITS_KEY, pick(w == W_OTHER, 1u64, 0u64)), &xs, w, sg);
+            let r = self.tm.call(skey_mix(MASK_BITS_KEY, pick(w == W_OTHER, 1u64, 0u64)), &xs, w, sg);
+            self.put_u32(xs);
+            return r;
         }
         // A pointer's address (`p as usize`).
         if rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC as u32 && w == self.pw && !sg && cb.operand(rv.a).ty != TYPE_NONE && self.ast_of(
@@ -26415,15 +26701,13 @@ extend Prover {
             // A check over values the walk does not model: no proof that it holds, and no fact.
             if !ints && (self.in_ghost || self.no_panic && self.chain_depth == 0) && (rv.c == ir::IN_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS || rv.c == ir::IN_BOUNDS_GROUP) {
                 let no = self.tm.boolean(false);
-                self.oblige(
+                self.oblige_str(
                     pc,
                     no,
                     OB_PANIC << 56 | key & 0xFFFFFFFFFFFFFFu64,
                     sp,
-                    format("cannot prove that this check holds"),
-                    String::from_str(
-                        pick(self.in_ghost, "ghost code never runs: each of its checks is an obligation", NO_PANIC_NOTE),
-                    ),
+                    "cannot prove that this check holds",
+                    pick(self.in_ghost, "ghost code never runs: each of its checks is an obligation", NO_PANIC_NOTE),
                 );
             }
             if !ints && self.def_walk && (rv.c == ir::IN_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS || rv.c == ir::IN_BOUNDS_GROUP) {
@@ -26566,10 +26850,7 @@ extend Prover {
             if ok {
                 return exact, true;
             }
-            let mut msg = String::from_str("cannot prove that this operation does not overflow");
-            if let Some(example) = self.oblige_core(pc, fits, key, sp, &mut msg) {
-                self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, msg, String::new(), example);
-            }
+            self.oblige_str(pc, fits, key, sp, "cannot prove that this operation does not overflow", "");
             if !ex {
                 return exact, self.ob_proved;
             }
@@ -27391,6 +27672,59 @@ extend Prover {
         return self.tm.var(rw, rsg);
     }
 
+    // Whether `x` is structurally guaranteed to be `>= 0` (no path assumption needed).
+    // Arithmetic terms like unsigned `T_SUB` are unbounded mathematical values and can be negative
+    // before their range check, so only bounded atoms, non-negative constants, `nat_valued` terms,
+    // and sums/products/exact casts of those qualify.
+    fn known_nonneg(self: &Self, x: u32, depth: u32) bool {
+        let t = self.tm.ref_at(x);
+        if t.op == T_INT {
+            return !self.tm.num_ref(t).is_negative();
+        }
+        if t.w == W_NAT && self.tm.nat_valued(x, 0) || !t.sg && bounded_atom(t) {
+            return true;
+        }
+        if depth >= 4 {
+            return false;
+        }
+        if t.op == T_ADD || t.op == T_MUL {
+            return self.known_nonneg(t.a, depth + 1) && self.known_nonneg(t.b, depth + 1);
+        }
+        if t.op == T_CAST && exact_w(t.w) {
+            return self.known_nonneg(t.a, depth + 1);
+        }
+        return false;
+    }
+
+    // Whether `x` is structurally guaranteed to be `< 2^p` (no path assumption needed).
+    fn known_lt_pow2(self: &Self, x: u32, p: u16, depth: u32) bool {
+        let t = self.tm.ref_at(x);
+        if t.op == T_INT {
+            return self.tm.num(t) < Num::one().shl(p as usize);
+        }
+        if bounded_atom(t) {
+            return t.w <= p;
+        }
+        if depth >= 4 {
+            return false;
+        }
+        if t.op == T_SUB {
+            return self.known_lt_pow2(t.a, p, depth + 1) && self.known_nonneg(t.b, depth + 1);
+        }
+        if t.op == T_ADD {
+            return p > 0 && self.known_lt_pow2(t.a, p - 1, depth + 1) && self.known_lt_pow2(t.b, p - 1, depth + 1);
+        }
+        if t.op == T_MUL {
+            let h = p / 2;
+            return h > 0 && self.known_nonneg(t.a, depth + 1) && self.known_nonneg(t.b, depth + 1) && self.known_lt_pow2(
+                t.a,
+                h,
+                depth + 1,
+            ) && self.known_lt_pow2(t.b, p - h, depth + 1);
+        }
+        return false;
+    }
+
     // `0 <= x` for a signed integer `x`, `true` for an unsigned one.
     fn nonneg(self: &mut Self, x: u32) u32 {
         let t = self.tm.at(x);
@@ -27553,7 +27887,8 @@ extend Prover {
                 );
                 Self::inv_proved(pc, &fs);
             } else if !self.tm.is_false(pcond) && !self.holds_within(pc, self.tm.not(pcond), PANIC_STEPS) {
-                let mut pc2 = pc.clone();
+                let mut pc2 = self.take_u32();
+                pc2.extend_copy(pc);
                 pc2.push(pcond);
                 let _ = self.inv_unwind(
                     cb,
@@ -27564,6 +27899,7 @@ extend Prover {
                     "where this operation may panic",
                     NONE,
                 );
+                self.put_u32(pc2);
             }
         }
         // A safepoint that accepts a cancellation unwinds as a panic does, also in a body with contracts.
@@ -27698,7 +28034,8 @@ extend Prover {
                 } else {
                     self.read_prefix(cb, cm, state, &dp, fk + 1, false)
                 };
-                let mut pc1 = pc.clone();
+                let mut pc1 = self.take_u32();
+                pc1.extend_copy(pc);
                 if fx0 != NONE {
                     pc1.push(fx0);
                 }
@@ -27712,6 +28049,7 @@ extend Prover {
                     s.span,
                     "after this write",
                 );
+                self.put_u32(pc1);
             }
         }
     }
@@ -28380,12 +28718,12 @@ extend Prover {
         let nt = self.tm.ts.len();
         let ps = unsafe &mut *self.ps.get();
         if ps.na_lits_stamp.len() < nt {
-            ps.na_lits_stamp.resize_default(nt);
-            ps.na_lits_val.resize_default(nt);
+            vec_grow_zero_u16(&mut ps.na_lits_stamp, nt);
+            vec_grow_zero_u32(&mut ps.na_lits_val, nt);
         }
         ps.na_lits_now = ps.na_lits_now.wrapping_add(1);
         if unlikely(ps.na_lits_now == 0) {
-            ps.na_lits_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut ps.na_lits_stamp);
             ps.na_lits_now = 1;
         }
         let mnow = ps.na_lits_now;
@@ -28407,36 +28745,16 @@ extend Prover {
             }
         }
         let mut cb = self.tm.boolean(true);
-        let mut j = k;
         let bclen = b.conds.len();
-        if bclen - k >= 4 {
-            let bcp = b.conds.as_ptr();
-            let st_s = ps.na_lits_stamp.as_slice();
-            let vl_s = ps.na_lits_val.as_slice();
-            let all4 = Mask::<4>::splat(true);
-            let zero16_4 = Simd::<u16, 4>::splat(0);
-            let zero4 = Simd::<u32, 4>::splat(0);
-            let mnow4 = Simd::<u16, 4>::splat(mnow);
-            let two4 = Simd::<u32, 4>::splat(2);
-            while j + 4 <= bclen {
-                let fs = unsafe simd::load_unaligned::<u32, 4>(bcp + j);
-                let sts = unsafe simd::gather_unchecked::<u16, u32, 4>(st_s, fs, all4, zero16_4);
-                let vls = unsafe simd::gather_unchecked::<u32, u32, 4>(vl_s, fs, all4, zero4);
-                let mut cm = (sts.not_equal(mnow4) | vls.not_equal(two4)).to_bits();
-                while cm != 0 {
-                    let lane = cm.trailing_zeros();
-                    cm &= cm - 1;
-                    cb = self.tm.and(cb, unsafe bcp[j + lane]);
-                }
-                j += 4;
+        let bcp = b.conds.as_ptr();
+        let stp = ps.na_lits_stamp.as_ptr();
+        let vlp = ps.na_lits_val.as_ptr();
+        for j in k..bclen {
+            let f = unsafe bcp[j];
+            let fi = f as usize;
+            if unsafe stp[fi] != mnow || unsafe vlp[fi] != 2 {
+                cb = self.tm.and(cb, f);
             }
-        }
-        while j < bclen {
-            let fi = b.conds[j] as usize;
-            if ps.na_lits_stamp[fi] != mnow || ps.na_lits_val[fi] != 2 {
-                cb = self.tm.and(cb, b.conds[j]);
-            }
-            j += 1;
         }
         let mut si: usize = 0;
         if m >= 4 {
@@ -29684,13 +30002,13 @@ extend Prover {
         if want == 0 || n != want {
             return NONE;
         }
-        let mut xs = Vector::<u32>::with_capacity(3);
+        let mut xs: [u32; 3] = [0; 3];
         for j in 0..n {
             let oid = cb.oper_arg((t.args_start + j) as usize);
             if self.float_w(cm, cb.operand(oid).ty) != fw {
                 return NONE;
             }
-            xs.push(self.operand(cb, cm, state, oid, all));
+            xs[j as usize] = self.operand(cb, cm, state, oid, all);
         }
         let fd = host_fd(fw);
         return if name == "sqrt" {
@@ -29721,7 +30039,13 @@ extend Prover {
             self.tm.set_shape(r, e);
             r
         } else if name == "fma" {
-            self.tm.ffma(&xs, fw, fd)
+            let mut fv = self.take_u32();
+            fv.push(xs[0]);
+            fv.push(xs[1]);
+            fv.push(xs[2]);
+            let r = self.tm.ffma(&fv, fw, fd);
+            self.put_u32(fv);
+            r
         } else {
             self.float_class(class_of(name), xs[0], fw, fd)
         };
@@ -31998,8 +32322,9 @@ extend Prover {
                 // A term of the values the references reach, whatever a reference's form: `self` of a call of
                 // `clone` before the call (`clone_pre`). A call that writes `*self` writes a cell, and where `T`
                 // holds one the law holds of any values.
-                let mut rs = Vector::<u32>::new();
-                let mut pre = state.clone();
+                let mut rs = self.take_u32();
+                let mut pre = self.take_u32();
+                pre.extend_copy(state);
                 if self.clone_pre != NONE {
                     pre.set(pre.len() - 1, self.clone_pre);
                 }
@@ -32016,7 +32341,10 @@ extend Prover {
                     skey_mix(0, self.wckeep.mid as u64 << 32 | self.wckeep.node as u64),
                     self.type_key(m2, t2, 0),
                 );
-                return self.tm.call(k, &rs, W_BOOL, false);
+                let out = self.tm.call(k, &rs, W_BOOL, false);
+                self.put_u32(rs);
+                self.put_u32(pre);
+                return out;
             }
             let (v0, v1) = self.deref_pair(state, xs[0], xs[1], m2, t2);
             let ba = self.equiv_term(m2, t2, v1, v0);
@@ -32397,8 +32725,7 @@ extend Prover {
         let unfolds = (self.unfold == 0 || lit && self.unfold < UNFOLD_MAX || nested) && bound && !hidden;
         // The value each `&mut` argument refers to after the call: a function of the arguments, which the
         // body defines as it defines the result.
-        let mut outs = Vector::<u64>::with_capacity(muts.len());
-        let mut ovals = Vector::<u32>::with_capacity(muts.len());
+        let mut ovals = self.take_u32();
         for q in 0..muts.len() {
             let j = (muts[q] >> 32) as u32;
             let (ow, osg) = self.ty_of(cm, (muts[q] & 0xFFFFFFFFu64) as TypeId);
@@ -32518,6 +32845,7 @@ extend Prover {
                 self.ep_frame(r, key0, vkey, xs, vw, vsg, state[state.len() - 1]);
             }
         }
+        self.call_outs.clear_copy();
         for q in 0..muts.len() {
             let o = ovals[q];
             let v = if let Some(e) = self.exact.get(&o) {
@@ -32525,9 +32853,9 @@ extend Prover {
             } else {
                 self.eta(cm, (muts[q] & 0xFFFFFFFFu64) as TypeId, o, 0)
             };
-            outs.push(muts[q] >> 32 << 32 | v as u64);
+            self.call_outs.push(muts[q] >> 32 << 32 | v as u64);
         }
-        self.call_outs = outs;
+        self.put_u32(ovals);
         self.call_outs_id = id;
         self.call_via = pick(via, callee, DefId { module: 0, node: NODE_NONE });
         self.call_via_binds = vbinds;
@@ -34014,8 +34342,12 @@ extend Prover {
 
     // Const generic type argument `ty` (in module `m`, e.g. `N` of `Array<T, N>`) as a `usize` term.
     fn const_type_term(self: &mut Self, m: ModuleId, ty: TypeId) u32 {
+        return self.const_type_term_from(m, ty, 0);
+    }
+
+    fn const_type_term_from(self: &mut Self, m: ModuleId, ty: TypeId, subst_from: usize) u32 {
         let us = Ast::builtin(BuiltinType::BT_USIZE);
-        let (lm, lt) = self.resolve(m, ty);
+        let (lm, lt, sf) = self.resolve_at(m, ty, subst_from);
         let ly = *self.ast_of(lm).type_at(lt);
         if ly.kind == TypeKind::TYPE_CONST {
             let c = ly.cval();
@@ -34024,8 +34356,11 @@ extend Prover {
         }
         if ly.kind == TypeKind::TYPE_GENERIC {
             let d = DefId { module: ly.module, node: ly.as_data.decl };
-            let c = self.const_arg(d, lm, us);
+            let c = self.const_arg_from(d, lm, us, sf);
             return pick(c != NONE, c, self.param_var(d, lm, us));
+        }
+        if ly.kind == TypeKind::TYPE_CONST_EXPR {
+            return self.const_expr_term(lm, ly.as_data.inst, self.pw, false, sf);
         }
         return NONE;
     }
@@ -34149,15 +34484,13 @@ extend Prover {
         // check runs later in `call_in`.
         if (self.in_ghost || self.no_panic) && (is_sq || !self.has_clause(t.callee, CT_PANICS)) {
             let key = pick(self.in_ghost, OB_GHOST, OB_PANIC) << 56 | 3 << 53 | t.span.start as u64;
-            self.oblige(
+            self.oblige_str(
                 &path.pc,
                 c,
                 key,
                 t.span,
-                format("cannot prove that this index is in bounds"),
-                String::from_str(
-                    pick(self.in_ghost, "ghost code never runs: each of its checks is an obligation", NO_PANIC_NOTE),
-                ),
+                "cannot prove that this index is in bounds",
+                pick(self.in_ghost, "ghost code never runs: each of its checks is an obligation", NO_PANIC_NOTE),
             );
         }
         if !path.pc.contains(&c) {
@@ -35012,8 +35345,8 @@ extend Prover {
         self.scan_lazy(b);
         // The temporaries lent to one call (`scoped`): read once, by a call whose results and other
         // arguments are values that hold no reference.
-        let mut uses = Vector::<u32>::with_capacity(nl);
-        uses.resize_default(nl);
+        let mut uses = self.take_u32();
+        uses.assign_fill(nl, 0);
         for j in 0..b.operands_len() {
             let o = b.operand(j as u32);
             if o.kind == ir::OP_COPY || o.kind == ir::OP_MOVE {
@@ -35025,8 +35358,8 @@ extend Prover {
         self.scoped.resize_default(nl);
         self.scoped_in.clear();
         // A temporary's struct literal, and a `&mut` temporary's whole local: a `&mut` a literal holds.
-        let mut lit = Map::<u32, u32>::new();
-        let mut whole = Map::<u32, u32>::new();
+        self.st_lit.clear();
+        self.st_whole.clear();
         for si in 0..b.stmts_len() {
             let st = b.stmt(si as u32);
             if st.kind != ir::ST_ASSIGN || b.place(st.place).proj_len != 0 {
@@ -35035,9 +35368,9 @@ extend Prover {
             let rv = b.rvalue(st.rvalue);
             let d = b.place(st.place).base;
             if rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_STRUCT {
-                lit.insert(d, st.rvalue);
+                self.st_lit.insert(d, st.rvalue);
             } else if rv.kind == ir::RV_REF && rv.b != 0 && b.place(rv.a).proj_len == 0 {
-                whole.insert(d, b.place(rv.a).base);
+                self.st_whole.insert(d, b.place(rv.a).base);
             }
         }
         for bi in 0..b.blocks_len() {
@@ -35087,8 +35420,8 @@ extend Prover {
                     n += 1;
                     last = base;
                     holder = NONE;
-                } else if b.place(op.data).proj_len == 0 && uses[base as usize] == 1 && lit.contains_key(&base) {
-                    let rv = b.rvalue(*lit.get(&base).unwrap());
+                } else if b.place(op.data).proj_len == 0 && uses[base as usize] == 1 && self.st_lit.contains_key(&base) {
+                    let rv = b.rvalue(*self.st_lit.get(&base).unwrap());
                     for q in rv.a..rv.a + rv.b {
                         let o = b.oper_arg(q as usize);
                         if o == ir::IR_NONE || b.operand(o).kind == ir::OP_CONST || b.place(b.operand(o).data).proj_len != 0 {
@@ -35107,12 +35440,12 @@ extend Prover {
                     }
                 }
             }
-            if n == 1 && uses[last as usize] == 1 && b.local(last).storage == ir::LS_TEMP && (holder == NONE || whole.contains_key(
+            if n == 1 && uses[last as usize] == 1 && b.local(last).storage == ir::LS_TEMP && (holder == NONE || self.st_whole.contains_key(
                 &last,
             )) {
                 self.scoped.set(last as usize, true);
                 if holder != NONE {
-                    self.scoped_in.insert(holder, *whole.get(&last).unwrap());
+                    self.scoped_in.insert(holder, *self.st_whole.get(&last).unwrap());
                 }
             }
         }
@@ -35169,12 +35502,11 @@ extend Prover {
         self.ep_ub_meta.clear();
         self.chain_only.clear_copy();
         self.chain_only.resize_default(nl);
-        let mut arg_of = Map::<u32, u64>::new();
-        let mut varg0 = Map::<u32, u32>::new();
-        let mut bad_el = Vector::<bool>::with_capacity(nl);
-        bad_el.resize_default(nl);
-        let mut bad = Vector::<bool>::with_capacity(nl);
-        bad.resize_default(nl);
+        self.st_arg_of.clear();
+        self.st_varg0.clear();
+        self.st_bad_el.assign_fill(nl, false);
+        self.st_bad.assign_fill(nl, false);
+        let mut ops = self.take_u32();
         for si in 0..b.stmts_len() {
             let st = b.stmt(si as u32);
             if st.kind != ir::ST_ASSIGN {
@@ -35184,25 +35516,26 @@ extend Prover {
             if tcl::rv_place(&rv) {
                 let p = b.place(rv.a);
                 if p.proj_len == 0 {
-                    bad_el.set(p.base as usize, true);
+                    self.st_bad_el.set(p.base as usize, true);
                 }
             }
-            let mut ops = Vector::<u32>::new();
+            ops.clear_copy();
             tcl::rv_operands(b, &rv, &mut ops);
             for k in 0..ops.len() {
                 let op = b.operand(ops[k]);
                 if op.kind != ir::OP_CONST && b.place(op.data).proj_len == 0 {
-                    bad_el.set(b.place(op.data).base as usize, true);
+                    self.st_bad_el.set(b.place(op.data).base as usize, true);
                 }
             }
         }
+        self.put_u32(ops);
         for bi in 0..b.blocks_len() {
             let t = b.block(bi as u32).term;
             if t.kind == ir::TM_CALL {
                 for j in 0..t.args_len {
                     let op = b.operand(b.oper_arg((t.args_start + j) as usize));
                     if op.kind != ir::OP_CONST && b.place(op.data).proj_len == 0 {
-                        bad_el.set(b.place(op.data).base as usize, true);
+                        self.st_bad_el.set(b.place(op.data).base as usize, true);
                     }
                 }
             }
@@ -35224,12 +35557,12 @@ extend Prover {
                             true
                         } else if t.dests_len == 1 {
                             let dp = b.place(b.dest_arg(t.dests_start as usize));
-                            dp.proj_len == 0 && b.local(dp.base).storage == ir::LS_TEMP && !bad_el[dp.base as usize]
+                            dp.proj_len == 0 && b.local(dp.base).storage == ir::LS_TEMP && !self.st_bad_el[dp.base as usize]
                         } else {
                             false
                         };
                         if safe_el {
-                            varg0.insert(pl0.base, bi as u32);
+                            self.st_varg0.insert(pl0.base, bi as u32);
                         }
                     }
                 }
@@ -35248,10 +35581,10 @@ extend Prover {
                         &t,
                         j,
                     )) {
-                        bad.set(pl.base as usize, true);
+                        self.st_bad.set(pl.base as usize, true);
                     }
                 } else if plain && pl.proj_len == 0 && self.elided_ref_param(&t, j) {
-                    arg_of.insert(pl.base, bi as u64);
+                    self.st_arg_of.insert(pl.base, bi as u32);
                 }
             }
         }
@@ -35265,7 +35598,7 @@ extend Prover {
                 for j in rv.a..rv.a + rv.b {
                     let op = b.operand(b.oper_arg(j as usize));
                     if op.kind != ir::OP_CONST {
-                        bad.set(b.place(op.data).base as usize, true);
+                        self.st_bad.set(b.place(op.data).base as usize, true);
                     }
                 }
                 continue;
@@ -35281,8 +35614,8 @@ extend Prover {
             ).storage == ir::LS_TEMP && uses[dp.base as usize] == 1 {
                 let mut cur = dp.base;
                 for _k in 0..CHAIN_CALLS {
-                    let bi = switch arg_of.get(&cur) {
-                        Some(x) => (*x) as u32,
+                    let bi = switch self.st_arg_of.get(&cur) {
+                        Some(x) => *x,
                         None => {
                             break;
                         },
@@ -35302,7 +35635,7 @@ extend Prover {
                     cur = np.base;
                 }
             }
-            if rv.kind == ir::RV_REF && rv.b != 0 && dp.proj_len == 0 && b.local(dp.base).storage == ir::LS_TEMP && uses[dp.base as usize] == 1 && varg0.contains_key(
+            if rv.kind == ir::RV_REF && rv.b != 0 && dp.proj_len == 0 && b.local(dp.base).storage == ir::LS_TEMP && uses[dp.base as usize] == 1 && self.st_varg0.contains_key(
                 &dp.base,
             ) {
                 let pty = self.proj_base_ty(b, &p, p.proj_len);
@@ -35316,11 +35649,12 @@ extend Prover {
             if end != NONE {
                 self.chain_end.insert(si as u32, end);
             } else {
-                bad.set(p.base as usize, true);
+                self.st_bad.set(p.base as usize, true);
             }
         }
+        self.put_u32(uses);
         for l in 0..nl {
-            self.chain_only.set(l, !bad[l]);
+            self.chain_only.set(l, !self.st_bad[l]);
         }
         // The blocks of the contract chains: ghost code, which writes nothing, so a borrow there of a local the
         // source names lets nothing reach it.
@@ -35470,7 +35804,7 @@ extend Prover {
             vec_decommit_keep(&mut self.term_flags, 262144, 16 * 1024 * 1024);
         } else if nt_clear != 0 && self.term_flags.len() != 0 {
             let zn = nt_clear.min(self.term_flags.len());
-            self.term_flags.as_mut_slice()[0..zn].fill(0);
+            unsafe ptr::write_bytes(self.term_flags.as_mut_ptr(), 0, zn);
         }
         self.has_inv_term = false;
         self.has_seq_term = false;
@@ -35506,11 +35840,17 @@ extend Prover {
         self.split_parts.clear_copy();
         reset_map(&mut self.prods, 4096);
         self.defs.clear_copy();
-        self.def_of.clear_keeping(65536);
+        self.st_lit.clear_keeping(4096);
+        self.st_whole.clear_keeping(4096);
+        self.st_arg_of.clear_keeping(4096);
+        self.st_varg0.clear_keeping(4096);
+        vec_decommit_keep(&mut self.st_bad_el, 65536, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.st_bad, 65536, 4 * 1024 * 1024);
+        self.def_of.clear_keeping(8192);
         self.six.shrink();
         self.ps.get_mut().shrink();
-        vec_decommit_keep(&mut self.s_sm, 262144, 4 * 1024 * 1024);
-        vec_decommit_keep(&mut self.s_sv, 262144, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.s_sm, 65536, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.s_sv, 65536, 4 * 1024 * 1024);
         vec_decommit_keep(self.s_lin.get_mut(), 65536, 4 * 1024 * 1024);
         vec_decommit_keep(self.s_lin_st.get_mut(), 65536, 4 * 1024 * 1024);
         reset_map(&mut self.s_mv, 4096);
@@ -35680,7 +36020,7 @@ extend Prover {
         reset_map(&mut self.ptr_apart, 4096);
         reset_map(&mut self.held_by_ptr, 4096);
         reset_map(&mut self.claims_span, 4096);
-        vec_decommit_keep(&mut self.claims_pool, 262144, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.claims_pool, 65536, 4 * 1024 * 1024);
         self.ov_src = 0;
         // Version 0: the body's entry.
         self.ov = self.ov_new(OV_BASE, NONE);
@@ -35695,16 +36035,16 @@ extend Prover {
         self.pp_def_seen.clear_keeping(65536);
         self.op_cbound.clear_keeping(4096);
         self.op_cupper_ix.clear_keeping(4096);
-        vec_decommit_keep(&mut self.op_cupper_vals, 262144, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.op_cupper_vals, 65536, 4 * 1024 * 1024);
         self.op_ceq_ix.clear_keeping(4096);
-        vec_decommit_keep(&mut self.op_ceq_vals, 262144, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.op_ceq_vals, 65536, 4 * 1024 * 1024);
         self.op_peers_ix.clear_keeping(4096);
-        vec_decommit_keep(&mut self.op_peers_vals, 262144, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.op_peers_vals, 65536, 4 * 1024 * 1024);
         if self.op_const_pool.len() > 8 {
             self.op_const_pool.truncate(8);
         }
-        vec_decommit_keep(&mut self.pp_list, 262144, 4 * 1024 * 1024);
-        vec_decommit_keep(&mut self.fac_pool, 262144, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.pp_list, 65536, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.fac_pool, 65536, 4 * 1024 * 1024);
         if self.fac_spans.capacity() > 8192 {
             self.fac_spans = Vector::<u64>::new();
         } else {
@@ -35897,7 +36237,7 @@ extend Prover {
         self.ends_busy.push(key);
         let r = self.ends_body(d, depth, dispatch);
         let _ = self.ends_busy.pop();
-        if r || !self.ends_open {
+        if r || !self.ends_open || depth == 0 {
             self.ends_memo.insert(key, r);
         }
         self.ends_open = self.ends_open || open0;
@@ -35930,7 +36270,7 @@ extend Prover {
         self.ro_busy.push(key);
         let r = self.ends(d, 0) && self.reads_only_body(d, depth);
         let _ = self.ro_busy.pop();
-        if r || !self.ro_open {
+        if r || !self.ro_open || depth == 0 {
             self.ro_memo.insert(key, r);
         }
         self.ro_open = self.ro_open || open0;
@@ -35992,6 +36332,13 @@ extend Prover {
         if let Some(v) = self.mp_memo.get(&key) {
             return *v;
         }
+        let dkey = key ^ (depth as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
+        if depth != 0 {
+            if let Some(v) = self.mp_tmp.get(&dkey) {
+                self.mp_open = true;
+                return *v;
+            }
+        }
         if self.mp_busy.contains(&key) {
             self.mp_open = true;
             return 0;
@@ -36000,8 +36347,18 @@ extend Prover {
         self.mp_busy.push(key);
         let r = self.may_panic_body(d, depth);
         let _ = self.mp_busy.pop();
-        if r != 0 || !self.mp_open {
+        if depth == 0 {
+            if self.mp_tmp.len() != 0 {
+                self.mp_tmp.clear();
+            }
             self.mp_memo.insert(key, r);
+            self.mp_open = open0;
+            return r;
+        }
+        if !self.mp_open {
+            self.mp_memo.insert(key, r);
+        } else if r != 0 {
+            self.mp_tmp.insert(dkey, r);
         }
         self.mp_open = self.mp_open || open0;
         return r;
@@ -36373,26 +36730,26 @@ extend Prover {
 
     fn check_fact_id(self: &mut Self, own: bool, fid: u32, pc: &mut Vector<u32>, f: u32, key: u64, sp: tok::Span) {
         if self.in_ghost {
-            self.oblige(
+            self.oblige_str(
                 pc,
                 f,
                 OB_GHOST << 56 | 1 << 55 | key & 0x7FFFFFFFFFFFFFu64,
                 sp,
-                format("cannot prove that this check of ghost code holds"),
-                String::from_str("ghost code never runs: each of its checks is an obligation"),
+                "cannot prove that this check of ghost code holds",
+                "ghost code never runs: each of its checks is an obligation",
             );
         } else if self.no_panic && self.chain_depth == 0 {
             let mut ex = self.excused();
             if ex && !self.tm.is_true(self.pan_cond) && self.holds_within(pc, self.tm.not(self.pan_cond), SPLIT_STEPS) {
                 ex = false;
             }
-            self.oblige(
+            self.oblige_str(
                 pc,
                 f,
                 OB_PANIC << 56 | key & 0xFFFFFFFFFFFFFFu64,
                 sp,
-                format("cannot prove that this check holds"),
-                String::from_str(NO_PANIC_NOTE),
+                "cannot prove that this check holds",
+                NO_PANIC_NOTE,
             );
             if own && fid != NONE {
                 if !ex {
@@ -38439,12 +38796,12 @@ extend Prover {
         let nt = self.tm.ts.len();
         let ps = unsafe &mut *self.ps.get();
         if ps.na_lits_stamp.len() < nt {
-            ps.na_lits_stamp.resize_default(nt);
-            ps.na_lits_val.resize_default(nt);
+            vec_grow_zero_u16(&mut ps.na_lits_stamp, nt);
+            vec_grow_zero_u32(&mut ps.na_lits_val, nt);
         }
         ps.na_lits_now = ps.na_lits_now.wrapping_add(1);
         if unlikely(ps.na_lits_now == 0) {
-            ps.na_lits_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut ps.na_lits_stamp);
             ps.na_lits_now = 1;
         }
         let mnow = ps.na_lits_now;
@@ -38466,36 +38823,16 @@ extend Prover {
             }
         }
         let mut cb = self.tm.boolean(true);
-        let mut j = k;
         let bplen = b.pc.len();
-        if bplen - k >= 4 {
-            let bpp = b.pc.as_ptr();
-            let st_s = ps.na_lits_stamp.as_slice();
-            let vl_s = ps.na_lits_val.as_slice();
-            let all4 = Mask::<4>::splat(true);
-            let zero16_4 = Simd::<u16, 4>::splat(0);
-            let zero4 = Simd::<u32, 4>::splat(0);
-            let mnow4 = Simd::<u16, 4>::splat(mnow);
-            let two4 = Simd::<u32, 4>::splat(2);
-            while j + 4 <= bplen {
-                let fs = unsafe simd::load_unaligned::<u32, 4>(bpp + j);
-                let sts = unsafe simd::gather_unchecked::<u16, u32, 4>(st_s, fs, all4, zero16_4);
-                let vls = unsafe simd::gather_unchecked::<u32, u32, 4>(vl_s, fs, all4, zero4);
-                let mut cm = (sts.not_equal(mnow4) | vls.not_equal(two4)).to_bits();
-                while cm != 0 {
-                    let lane = cm.trailing_zeros();
-                    cm &= cm - 1;
-                    cb = self.tm.and(cb, unsafe bpp[j + lane]);
-                }
-                j += 4;
+        let bpp = b.pc.as_ptr();
+        let stp = ps.na_lits_stamp.as_ptr();
+        let vlp = ps.na_lits_val.as_ptr();
+        for j in k..bplen {
+            let f = unsafe bpp[j];
+            let fi = f as usize;
+            if unsafe stp[fi] != mnow || unsafe vlp[fi] != 2 {
+                cb = self.tm.and(cb, f);
             }
-        }
-        while j < bplen {
-            let fi = b.pc[j] as usize;
-            if ps.na_lits_stamp[fi] != mnow || ps.na_lits_val[fi] != 2 {
-                cb = self.tm.and(cb, b.pc[j]);
-            }
-            j += 1;
         }
         let drop_or = self.facts_only && (k + kept.len() > 48 || diff.len() > 6);
         for q in 0..diff.len() {
@@ -38621,19 +38958,14 @@ extend Prover {
                 self.tm.or(self.pan_cond, f)
             };
         } else if s.kind == CT_PATTERN {
-            let mut msg = String::from_str("cannot prove that this value matches its pattern type");
-            if let Some(example) = self.oblige_core(&path.pc, f, OB_PATTERN << 56 | si as u64, sp, &mut msg) {
-                self.report2(
-                    OB_PATTERN << 56 | si as u64,
-                    dc::CANNOT_PROVE_CONTRACT,
-                    sp,
-                    msg,
-                    String::from_str(
-                        "a value of a pattern type is a constant that matches, an 'as?' conversion, or a value the path shows matches",
-                    ),
-                    example,
-                );
-            }
+            self.oblige_str(
+                &path.pc,
+                f,
+                OB_PATTERN << 56 | si as u64,
+                sp,
+                "cannot prove that this value matches its pattern type",
+                "a value of a pattern type is a constant that matches, an 'as?' conversion, or a value the path shows matches",
+            );
             path.pc.push(f);
         } else if s.kind == CT_ENSURES {
             path.ens.push(f);
@@ -38642,14 +38974,12 @@ extend Prover {
             let goal = pick(trusted, self.tm.boolean(true), f);
             let key = OB_ENSURES << 56 | si as u64;
             let first = sp.end >= sp.start + 9 && self.text(b.module, tok::Span::new(sp.start, sp.start + 9)) == "invariant";
-            let mut msg = String::from_str(
-                if first {
-                    "cannot prove the invariant of this static's first value"
-                } else {
-                    "cannot prove this 'ensures' clause"
-                },
+            let msg = pick(
+                first,
+                "cannot prove the invariant of this static's first value",
+                "cannot prove this 'ensures' clause",
             );
-            if let Some(example) = self.oblige_core(&path.pc, goal, key, sp, &mut msg) {
+            if let Some(example) = self.oblige_core(&path.pc, goal, key, sp, msg) {
                 // Materialize the note and `source_line` only on actual failure.
                 let rs = self.return_span(b, s.cont);
                 let note = if first {
@@ -38659,15 +38989,12 @@ extend Prover {
                 } else {
                     String::new()
                 };
-                self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, msg, note, example);
+                self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, String::from_str(msg), note, example);
             }
         } else {
             // An invariant of a loop that never repeats: it holds when the loop starts, and after.
             let key = OB_INV_START << 56 | si as u64;
-            let mut msg = String::from_str("cannot prove that this 'invariant' holds when the loop starts");
-            if let Some(example) = self.oblige_core(&path.pc, f, key, sp, &mut msg) {
-                self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, msg, String::new(), example);
-            }
+            self.oblige_str(&path.pc, f, key, sp, "cannot prove that this 'invariant' holds when the loop starts", "");
             path.pc.push(f);
         }
         path.blk = s.cont;
@@ -38729,39 +39056,39 @@ extend Prover {
                     }
                 }
                 let goal = self.decrease(v, m);
-                self.oblige(
+                self.oblige_str(
                     &path.pc,
                     goal,
                     OB_DECREASES << 56 | 1 << 40 | decs[j] as u64,
                     self.site_span(b.module, s),
-                    format("cannot prove that this 'decreases' measure decreases in each iteration"),
-                    String::from_str("it must stay at least 0 and be smaller than at the iteration's start"),
+                    "cannot prove that this 'decreases' measure decreases in each iteration",
+                    "it must stay at least 0 and be smaller than at the iteration's start",
                 );
             }
         }
-        let mut lfs = Vector::<u32>::new();
+        let mut lfs = self.take_u32();
         for j in 0..invs.len() {
             let s = b.contracts[invs[j] as usize];
             let (f, _v) = self.chain(b, b.module, s, &path.state, &path.pc, false, none);
             lfs.push(f);
             let sp = self.site_span(b.module, s);
             if back {
-                self.oblige(
+                self.oblige_str(
                     &path.pc,
                     f,
                     OB_INV_STEP << 56 | invs[j] as u64,
                     sp,
-                    format("cannot prove that this 'invariant' holds after an iteration"),
-                    String::new(),
+                    "cannot prove that this 'invariant' holds after an iteration",
+                    "",
                 );
             } else {
-                self.oblige(
+                self.oblige_str(
                     &path.pc,
                     f,
                     OB_INV_START << 56 | invs[j] as u64,
                     sp,
-                    format("cannot prove that this 'invariant' holds when the loop starts"),
-                    String::new(),
+                    "cannot prove that this 'invariant' holds when the loop starts",
+                    "",
                 );
             }
         }
@@ -38769,6 +39096,7 @@ extend Prover {
             let sp = self.site_span(b.module, b.contracts[invs[0] as usize]);
             self.loop_apart(&path.pc, &lfs, sp, OB_INV_STEP << 56 | 1 << 55 | invs[0] as u64);
         }
+        self.put_u32(lfs);
         // `free`'s receiver, which `inv_locs` leaves out: a call of the loop may need its invariant, so it
         // holds where the loop starts and at the end of each iteration, and the header assumes it.
         let rs = self.inv_end;
@@ -38817,23 +39145,23 @@ extend Prover {
                 NONE,
             );
             // The locals the header holds no value in (`hdr_none`) hold none at the back edge either.
-            if let Some(hn) = self.hdr_none.get(&h) {
-                let hn = hn.clone();
-                for j in 0..hn.len() {
-                    if path.state[hn[j] as usize] != NONE && !self.inv_dead.contains(&hn[j]) {
+            if self.hdr_none.contains_key(&h) {
+                let mut hn2 = self.take_u32();
+                hn2.extend_copy(self.hdr_none.get(&h).unwrap());
+                for j in 0..hn2.len() {
+                    if path.state[hn2[j] as usize] != NONE && !self.inv_dead.contains(&hn2[j]) {
                         let f = self.tm.boolean(false);
-                        self.oblige(
+                        self.oblige_str(
                             &path.pc,
                             f,
-                            OB_TYPE_INV << 56 | INV_SUB_LOOP_HDR_NONE << INV_SUB_SHIFT | hn[j] as u64 << 32 | h as u64,
+                            OB_TYPE_INV << 56 | INV_SUB_LOOP_HDR_NONE << INV_SUB_SHIFT | hn2[j] as u64 << 32 | h as u64,
                             sp,
-                            String::from_str(
-                                "cannot prove that a value the loop holds no value in at its start is moved or dropped at the end of this iteration",
-                            ),
-                            String::new(),
+                            "cannot prove that a value the loop holds no value in at its start is moved or dropped at the end of this iteration",
+                            "",
                         );
                     }
                 }
+                self.put_u32(hn2);
             }
             self.inv_dead.clear_copy();
             return;
@@ -41061,7 +41389,7 @@ extend Prover {
                     if tcl::rv_place(&rv) {
                         self.end_links(b, rv.a);
                     }
-                    let mut ops = Vector::<u32>::new();
+                    let mut ops = self.take_u32();
                     tcl::rv_operands(b, &rv, &mut ops);
                     for k in 0..ops.len() {
                         let op = b.operand(ops[k]);
@@ -41070,6 +41398,7 @@ extend Prover {
                         }
                     }
                     self.copied_links(b, &mut path.state, &ops);
+                    self.put_u32(ops);
                 }
             }
             self.statement(b, b.module, &mut path.state, &mut path.pc, sid, false, ovf);
@@ -41120,8 +41449,12 @@ extend Prover {
                 // The destructor takes the value's blocks.
                 self.clear_ov_take();
                 self.ov_name(f, 0);
-                let tk0 = self.ov_take.clone();
-                self.lent_take(b, &path.state, &mut path.pc, &tk0, t.span);
+                if self.ov_take.len() != 0 || self.ov_take_sh.len() != 0 {
+                    let mut tk0 = self.take_u32();
+                    tk0.extend_copy(&self.ov_take);
+                    self.lent_take(b, &path.state, &mut path.pc, &tk0, t.span);
+                    self.put_u32(tk0);
+                }
                 self.ov_remove();
             }
             if self.inv_locs.len() != 0 {
@@ -41206,27 +41539,22 @@ extend Prover {
                 assert_by = assert_by || b.contracts[j].check == me && b.contracts[j].kind == CT_ASSERT;
             }
             if self.in_ghost {
-                let msg = if assert_by {
-                    format("cannot prove this 'assert'")
-                } else {
-                    format("cannot prove that this check of ghost code holds")
-                };
-                self.oblige(
+                self.oblige_str(
                     &path.pc,
                     c,
                     OB_GHOST << 56 | me as u64,
                     t.span,
-                    msg,
-                    String::from_str(pick(assert_by, "", "ghost code never runs: each of its checks is an obligation")),
+                    pick(assert_by, "cannot prove this 'assert'", "cannot prove that this check of ghost code holds"),
+                    pick(assert_by, "", "ghost code never runs: each of its checks is an obligation"),
                 );
             } else if self.no_panic && !assert_by {
-                self.oblige(
+                self.oblige_str(
                     &path.pc,
                     c,
                     OB_PANIC << 56 | 1 << 55 | me as u64,
                     t.span,
-                    format("cannot prove that this check holds"),
-                    String::from_str(NO_PANIC_NOTE),
+                    "cannot prove that this check holds",
+                    NO_PANIC_NOTE,
                 );
             }
             // Record proved runtime `assert(cond)` so LIR lowers it as `O_ASSUME` with zero panic branch.
@@ -41252,7 +41580,12 @@ extend Prover {
             let in_cut_loop = self.chunk_of[me as usize] != NONE || self.fx.rpo_of.len() > me as usize && self.fx.is_header(
                 me,
             );
-            if self.facts_on && !self.facts_only && !self.refining && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && !in_cut_loop && b.quants.len() == 0 && me < 0xFFFFF && t.sw_len <= 64 {
+            let bb_me = b.block(me);
+            let is_sp_c = bb_me.stmt_len != 0 && {
+                let ls = b.stmt(bb_me.stmt_start + bb_me.stmt_len - 1);
+                ls.kind == ir::ST_ASSIGN && b.rvalue(ls.rvalue).kind == ir::RV_INTRINSIC && b.rvalue(ls.rvalue).c == ir::IN_SAFEPOINT_C
+            };
+            if self.facts_on && !self.facts_only && !self.refining && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && !in_cut_loop && !is_sp_c && b.quants.len() == 0 && me < 0xFFFFF && t.sw_len <= 64 {
                 self.sw_seen.insert(me);
                 for ej in 0..edges.len() {
                     let arm_id = if ej < t.sw_len as usize {
@@ -41881,6 +42214,8 @@ extend Prover {
         }
         // The `&mut` parameters' targets the call borrows (`param_reborrow`).
         let mut prb = self.take_u32();
+        // Field or inline-array references directly passed to this call (`collect_pref`).
+        let mut prb_ref = self.take_u32();
         // Those it borrows as shared references, with their values before the call (`keep_ghosts`).
         let mut shg = self.take_u32();
         // Ghost code never runs: a panic in it is a check that fails. A body with contracts reaches none.
@@ -41948,6 +42283,7 @@ extend Prover {
                         prb.push(self.ref_target(pr));
                     } else {
                         self.borrow_reach(b, b.module, &mut path.state, &pl);
+                        self.collect_pref(pr, &mut prb_ref);
                         // It ends with this call (`chain_close`).
                         if self.chain_only[pl.base as usize] {
                             self.copen.push(pl.base as u64 << 32 | path.blk as u64);
@@ -41966,6 +42302,7 @@ extend Prover {
                     prb.push(self.ref_target(v));
                 } else {
                     self.leak(v);
+                    self.collect_pref(v, &mut prb_ref);
                 }
             }
         }
@@ -42084,12 +42421,12 @@ extend Prover {
             let cb = unsafe &*cbp;
             let cm = cdm;
             // The callee's frame: its parameters are the arguments, its result the call's.
-            let mut frame = Vector::<u32>::new();
+            let mut frame = self.take_u32();
             fill(&mut frame, cb.locals_len() + 1);
             let ne = cb.locals_len();
             frame.set(ne, path.state[path.state.len() - 1]);
             // The automatic borrows of places no reference names (`place_ref`): parameter << 32 | place.
-            let mut unnamed = Vector::<u64>::new();
+            let mut unnamed = self.take_u64();
             for j in 0..t.args_len {
                 if cb.returns + j < cb.locals_len() as u32 {
                     let oid = b.oper_arg((t.args_start + j) as usize);
@@ -42140,11 +42477,8 @@ extend Prover {
             if cb.returns == 1 && t.dests_len == 1 {
                 frame.set(0, r);
             }
-            let name = String::from_str(
-                self.text(d.module, self.ast_of(d.module).at_const(self.ast_of(d.module).ext_name(d.node)).span),
-            );
             // A generic callee's clauses read its type parameters as the call's type arguments.
-            let mut binds = Vector::<u64>::new();
+            let mut binds = self.take_u64();
             self.contract_binds(b, b.module, t, c, &mut binds);
             let outer = replace(&mut self.subst, binds);
             // The frame's references to the caller's locals read the caller's state.
@@ -42184,15 +42518,27 @@ extend Prover {
                             self.tm.and(np_cond, f)
                         };
                     }
-                    let csp = self.site_span(cm, s);
-                    self.oblige(
+                    if let Some(example) = self.oblige_core(
                         &path.pc,
                         f,
                         OB_REQUIRES << 56 | t.span.start as u64 << 16 | j as u64,
                         t.span,
-                        format("cannot prove the 'requires' of '{}' at this call", name.as_str()),
-                        format("the clause: {}", self.text(cm, csp)),
-                    );
+                        "cannot prove the 'requires' at this call",
+                    ) {
+                        let name = self.text(
+                            d.module,
+                            self.ast_of(d.module).at_const(self.ast_of(d.module).ext_name(d.node)).span,
+                        );
+                        let csp = self.site_span(cm, s);
+                        self.report2(
+                            OB_REQUIRES << 56 | t.span.start as u64 << 16 | j as u64,
+                            dc::CANNOT_PROVE_CONTRACT,
+                            t.span,
+                            format("cannot prove the 'requires' of '{}' at this call", name),
+                            format("the clause: {}", self.text(cm, csp)),
+                            example,
+                        );
+                    }
                 } else if s.kind == CT_PANICS && (self.in_ghost || self.no_panic && self.chain_depth == 0 || track_np) {
                     // A body with contracts, and ghost code, proves that the callee does not panic.
                     let (f, _v) = self.chain(cb, cm, s, &frame, &path.pc, true, t.span);
@@ -42205,26 +42551,39 @@ extend Prover {
                         };
                     }
                     if self.in_ghost || self.no_panic && self.chain_depth == 0 {
-                        let csp = self.site_span(cm, s);
-                        self.oblige(
+                        let pkey = pick(self.in_ghost, OB_GHOST, OB_PANIC) << 56 | 3 << 53 | t.span.start as u64 << 16 | j as u64;
+                        if let Some(example) = self.oblige_core(
                             &path.pc,
                             nf,
-                            pick(self.in_ghost, OB_GHOST, OB_PANIC) << 56 | 3 << 53 | t.span.start as u64 << 16 | j as u64,
+                            pkey,
                             t.span,
-                            format("cannot prove that '{}' does not panic at this call", name.as_str()),
-                            format("the clause: {}", self.text(cm, csp)),
-                        );
+                            "cannot prove that this call does not panic",
+                        ) {
+                            let name = self.text(
+                                d.module,
+                                self.ast_of(d.module).at_const(self.ast_of(d.module).ext_name(d.node)).span,
+                            );
+                            let csp = self.site_span(cm, s);
+                            self.report2(
+                                pkey,
+                                dc::CANNOT_PROVE_CONTRACT,
+                                t.span,
+                                format("cannot prove that '{}' does not panic at this call", name),
+                                format("the clause: {}", self.text(cm, csp)),
+                                example,
+                            );
+                        }
                     }
                 } else if s.kind == CT_DECREASES && own && !self.loop_site(cb, j as u32) {
                     let (_f, v) = self.chain(cb, cm, s, &frame, &path.pc, true, t.span);
                     let goal = self.decrease(v, path.m0);
-                    self.oblige(
+                    self.oblige_str(
                         &path.pc,
                         goal,
                         OB_DECREASES << 56 | t.span.start as u64,
                         t.span,
-                        format("cannot prove that the 'decreases' measure decreases at this call"),
-                        String::from_str("it must stay at least 0 and be smaller than at the function's start"),
+                        "cannot prove that the 'decreases' measure decreases at this call",
+                        "it must stay at least 0 and be smaller than at the function's start",
                     );
                 }
             }
@@ -42248,6 +42607,7 @@ extend Prover {
             if !pure && !ghost {
                 self.alloc_event(b, path, t, ak, arecv);
                 self.forget_all(b, &mut path.state, &prb);
+                self.forget_refs(b, &mut path.state, &prb_ref);
                 self.ghosts_back(b, &mut path.state, &shg);
             }
             let ne2 = cb.locals_len();
@@ -42271,8 +42631,12 @@ extend Prover {
             self.mem = &path.state;
             if !ghost_callee {
                 self.ov_apart(&path.pc, t.span);
-                let tk = self.ov_take.clone();
-                self.lent_take(b, &path.state, &mut path.pc, &tk, t.span);
+                if self.ov_take.len() != 0 || self.ov_take_sh.len() != 0 {
+                    let mut tk = self.take_u32();
+                    tk.extend_copy(&self.ov_take);
+                    self.lent_take(b, &path.state, &mut path.pc, &tk, t.span);
+                    self.put_u32(tk);
+                }
                 self.ov_switch();
             }
             // The callee proves that its `ensures` clauses do not overflow under its `requires`, which
@@ -42306,19 +42670,28 @@ extend Prover {
             self.chain_ovf = co;
             self.clone_pre = cp0;
             self.mem = null;
-            self.subst = outer;
+            let used_binds = replace(&mut self.subst, outer);
+            self.put_u64(used_binds);
+            self.put_u64(unnamed);
+            self.put_u32(frame);
         } else if !pure && !ghost {
             // A call that may write memory: a const fn call of frozen values writes none.
             self.alloc_event(b, path, t, ak, arecv);
             self.forget_all(b, &mut path.state, &prb);
+            self.forget_refs(b, &mut path.state, &prb_ref);
             self.ghosts_back(b, &mut path.state, &shg);
         }
         self.put_u32(prb);
+        self.put_u32(prb_ref);
         self.put_u32(shg);
         if self.ov_col == NONE && !ghost_callee {
             self.ov_apart(&path.pc, t.span);
-            let tk = self.ov_take.clone();
-            self.lent_take(b, &path.state, &mut path.pc, &tk, t.span);
+            if self.ov_take.len() != 0 || self.ov_take_sh.len() != 0 {
+                let mut tk = self.take_u32();
+                tk.extend_copy(&self.ov_take);
+                self.lent_take(b, &path.state, &mut path.pc, &tk, t.span);
+                self.put_u32(tk);
+            }
             self.ov_switch();
         }
         // Ghost code (and soft-float equivalence walks) read a helper's writes through its `&mut` arguments.
@@ -45765,7 +46138,7 @@ pub(package) fn check_module(
         omi: null,
         caps: caps_ptr,
         iface_extends: null,
-        bits_pool: BitsPool::new((p.jobs as usize / 8).min(4).max(2), (p.jobs as usize).max(1)),
+        bits_pool: BitsPool::new((p.jobs as usize / 8).min(4).max(2), (p.jobs as usize * 3 / 4).max(1)),
     };
     let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
     pv.lower_shells(&mut sh, mods);
@@ -45912,7 +46285,7 @@ pub(package) fn check_kept(
         },
         caps: caps_ptr,
         iface_extends: null,
-        bits_pool: BitsPool::new((p.jobs as usize / 8).min(4).max(2), (p.jobs as usize).max(1)),
+        bits_pool: BitsPool::new((p.jobs as usize / 8).min(4).max(2), (p.jobs as usize * 3 / 4).max(1)),
     };
     let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
     pv.rd_on = true;
@@ -45948,13 +46321,19 @@ pub(package) fn check_kept(
         out.push(o);
     }
     if p.jobs == 1 || n < 2 {
+        let mut last_m: usize = usize::MAX;
         for k in 0..n {
             if !out[k] {
-                pv.prove_kept(k);
                 let m = keep.kept.at(k).body.module as usize;
-                let r1 = pv.take_reads();
-                reads.index_mut(m).extend_copy(&r1);
+                if last_m != usize::MAX && last_m != m {
+                    pv.take_reads_into(reads.index_mut(last_m));
+                }
+                last_m = m;
+                pv.prove_kept(k);
             }
+        }
+        if last_m != usize::MAX {
+            pv.take_reads_into(reads.index_mut(last_m));
         }
         pv.clear_terms();
         for m in 0..p.modules.len() {
@@ -46004,7 +46383,14 @@ pub(package) fn check_kept(
             if !out[k] {
                 let kb = &keep.kept.at(k).body;
                 let cost = pv.sched_cost(kb, &inv_types);
-                let key = 0xFFFFFFFFu64 - cost << 32 | k as u64;
+                // Keep exact LPT ordering for proved and large bodies (`cost > 256`), and group
+                // tiny facts-only tail bodies by module so workers reuse per-module prover memos.
+                let bucket = if cost > 256 {
+                    0xFFFE0000u64 - cost.min(0xFFFE0000u64)
+                } else {
+                    0xFFFE0000u64 | kb.module as u64 & 0xFFFFu64
+                };
+                let key = bucket << 32 | k as u64;
                 order.push(key);
             }
         }
@@ -46018,6 +46404,7 @@ pub(package) fn check_kept(
         let ca = souts.as_mut_ptr() as usize;
         let ga = houts.as_mut_ptr() as usize;
         let slice = pv.slice;
+        pv.clear_terms();
         let nworkers = (p.jobs as usize).min(nq);
         let nmods = p.modules.len();
         let mut wreads = Vector::<Vector<Vector<u64>>>::with_capacity(nworkers);
@@ -46048,6 +46435,7 @@ pub(package) fn check_kept(
                         w.sv.bits_pool = unsafe &(*w.sh).bits_pool;
                     }
                     let _ = w.take_reads();
+                    let mut last_m: usize = usize::MAX;
                     for _i in 0..nq {
                         let q = (unsafe atomic::add_u64(ptr::from_addr_mut::<u64>(qna), 1, 0)) as usize;
                         if q >= nq {
@@ -46055,6 +46443,10 @@ pub(package) fn check_kept(
                         }
                         let k = (od[q] & 0xFFFFFFFFu64) as usize;
                         let m = kp.kept.at(k).body.module as usize;
+                        if last_m != usize::MAX && last_m != m {
+                            w.take_reads_into(wr_c.index_mut(last_m));
+                        }
+                        last_m = m;
                         let s0 = w.spent;
                         w.prove_kept(k);
                         if w.errs.at(m).errors.len() != 0 || w.errs.at(m).warns.len() != 0 {
@@ -46076,7 +46468,9 @@ pub(package) fn check_kept(
                                 Vector::<loader::ProofHint>::new(),
                             );
                         }
-                        w.take_reads_into(wr_c.index_mut(m));
+                    }
+                    if last_m != usize::MAX {
+                        w.take_reads_into(wr_c.index_mut(last_m));
                     }
                 },
             );

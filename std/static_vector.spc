@@ -236,10 +236,15 @@ extend<T, const N: usize> StaticVector<T, N> {
 
     /// Keep only the elements matching `pred` (in place, preserving order). `pred` borrows (`&T`);
     /// rejected elements are freed (no-op when T isn't Free) so nothing leaks.
-    pub const fn retain<F: fn(&T) bool>(self: &mut StaticVector<T, N>, pred: F) {
+    pub const fn retain<F: fn(&T) bool>(self: &mut StaticVector<T, N>, pred: F)
+        ensures self.len <= old(self.len)
+    {
+        // Own no element while `pred` and `free` run so a panic leaves no moved/freed slots live.
+        let n = self.len;
+        self.len = 0;
         let mut w: usize = 0;
-        for i in 0..self.len
-            invariant w <= i
+        for i in 0..n
+            invariant self.len == 0 && w <= i && i <= n && n <= N
         {
             if pred(&unsafe self.data[i]) {
                 if w != i {
@@ -254,7 +259,9 @@ extend<T, const N: usize> StaticVector<T, N> {
     }
 
     /// A by-reference iterator over the live elements in order.
-    pub const fn iter(self: &StaticVector<T, N>) VecIter<T> {
+    pub const fn iter(self: &StaticVector<T, N>) VecIter<T>
+        ensures |r| r.idx == 0 && r.stop == self.len
+    {
         return VecIter::<T> { data: self.as_ptr(), idx: 0, stop: self.len };
     }
 }

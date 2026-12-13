@@ -3877,7 +3877,7 @@ extend InstGraph {
             if (k & U_KIND) == U_CALL {
                 k = U_FN | k & ~U_KIND;
                 let d = DefId { module: (k >> 32 & 0xFFFF) as ModuleId, node: k as NodeId };
-                if inls == null || !unsafe (*inls).keeps(d) {
+                if inls == null || !unsafe (*inls).reach_skips(d) {
                     lazy.push(k);
                     k = U_CALL;
                 }

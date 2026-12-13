@@ -160,6 +160,241 @@ lemma utf8_step_4(b0: u8, b1: u8, b2: u8, b3: u8, lo: u8, hi: u8)
     })
 {}
 
+/// True when `i` is a UTF-8 character boundary in `b` (the end or a non-continuation byte).
+pub spec fn is_utf8_boundary(b: Seq<u8>, i: int) bool {
+    return 0 <= i && i <= b.len() && (i == b.len() || (b[i] & 0xC0) != 0x80);
+}
+
+/// A well-formed UTF-8 sequence depends only on its own bytes.
+pub lemma utf8_seq_len_same(a: Seq<u8>, b: Seq<u8>, ia: int, ib: int)
+    requires 0 <= ia && ia < a.len() && 0 <= ib && ib < b.len()
+    requires utf8_seq_len(a, ia) > 0 && ia + utf8_seq_len(a, ia) <= a.len() && ib + utf8_seq_len(a, ia) <= b.len()
+    requires a.subrange(ia, ia + utf8_seq_len(a, ia)) == b.subrange(ib, ib + utf8_seq_len(a, ia))
+    ensures utf8_seq_len(b, ib) == utf8_seq_len(a, ia)
+{
+    let k = utf8_seq_len(a, ia);
+    let sa = a.subrange(ia, ia + k);
+    let sb = b.subrange(ib, ib + k);
+    assert a[ia] == sa[0] && b[ib] == sb[0] by {};
+    if k >= 2 {
+        assert a[ia + 1] == sa[1] && b[ib + 1] == sb[1] by {};
+    }
+    if k >= 3 {
+        assert a[ia + 2] == sa[2] && b[ib + 2] == sb[2] by {};
+    }
+    if k >= 4 {
+        assert a[ia + 3] == sa[3] && b[ib + 3] == sb[3] by {};
+    }
+}
+
+/// The lead byte of a valid sequence is not a continuation byte; every trailing byte is.
+pub lemma utf8_seq_len_cont(b: Seq<u8>, i: int, k: int)
+    requires 0 <= i && i < b.len() && utf8_seq_len(b, i) > 0
+    ensures utf8_seq_len(b, i) <= 4 && (b[i] & 0xC0) != 0x80
+    ensures 1 <= k && k < utf8_seq_len(b, i) ==> (b[i + k] & 0xC0) == 0x80
+{
+    let b0 = b[i];
+    if b0 < 0x80 {
+        assert (b0 & 0xC0) != 0x80 && utf8_seq_len(b, i) == 1 by {};
+    } else if (b0 & 0xE0) == 0xC0 {
+        assert (b0 & 0xC0) != 0x80 && utf8_seq_len(b, i) == 2 by {};
+        if k == 1 {
+            assert (b[i + 1] & 0xC0) == 0x80 by {};
+        }
+    } else if (b0 & 0xF0) == 0xE0 {
+        assert (b0 & 0xC0) != 0x80 && utf8_seq_len(b, i) == 3 by {};
+        if k == 1 {
+            assert (b[i + 1] & 0xC0) == 0x80 by {};
+        } else if k == 2 {
+            assert (b[i + 2] & 0xC0) == 0x80 by {};
+        }
+    } else {
+        assert (b0 & 0xF8) == 0xF0 && (b0 & 0xC0) != 0x80 && utf8_seq_len(b, i) == 4 by {};
+        if k == 1 {
+            assert (b[i + 1] & 0xC0) == 0x80 by {};
+        } else if k == 2 {
+            assert (b[i + 2] & 0xC0) == 0x80 by {};
+        } else if k == 3 {
+            assert (b[i + 3] & 0xC0) == 0x80 by {};
+        }
+    }
+}
+
+/// Equal suffixes share UTF-8 validity.
+pub lemma utf8_valid_shift(a: Seq<u8>, b: Seq<u8>, ia: int, ib: int)
+    requires 0 <= ia && ia <= a.len() && 0 <= ib && ib <= b.len()
+    requires a.skip(ia) == b.skip(ib) && utf8_valid_from(a, ia)
+    ensures utf8_valid_from(b, ib)
+    decreases a.len() - ia
+{
+    assert a.len() - ia == b.len() - ib by {
+        assert a.skip(ia).len() == b.skip(ib).len() by {};
+    };
+    if ia < a.len() {
+        let step = utf8_seq_len(a, ia);
+        sub_sub(a, ia, a.len(), 0, step);
+        sub_sub(b, ib, b.len(), 0, step);
+        utf8_seq_len_same(a, b, ia, ib);
+        sub_sub(a, ia, a.len(), step, a.len() - ia);
+        sub_sub(b, ib, b.len(), step, b.len() - ib);
+        utf8_valid_shift(a, b, ia + step, ib + step);
+    }
+}
+
+lemma utf8_valid_concat_from(a: Seq<u8>, b: Seq<u8>, i: int)
+    requires 0 <= i && i <= a.len() && utf8_valid_from(a, i) && utf8_valid_from(b, 0)
+    ensures utf8_valid_from(a.concat(b), i)
+    decreases a.len() - i
+{
+    let ab = a.concat(b);
+    if i == a.len() {
+        assert b.skip(0) == ab.skip(a.len()) by {};
+        utf8_valid_shift(b, ab, 0, a.len());
+    } else {
+        let step = utf8_seq_len(a, i);
+        assert a.subrange(i, i + step) == ab.subrange(i, i + step) by {};
+        utf8_seq_len_same(a, ab, i, i);
+        utf8_valid_concat_from(a, b, i + step);
+    }
+}
+
+/// Concatenating two valid UTF-8 sequences yields valid UTF-8.
+pub lemma utf8_valid_concat(a: Seq<u8>, b: Seq<u8>)
+    requires utf8_valid_from(a, 0) && utf8_valid_from(b, 0)
+    ensures utf8_valid_from(a.concat(b), 0)
+{
+    utf8_valid_concat_from(a, b, 0);
+}
+
+/// Splitting a valid UTF-8 sequence at any character boundary preserves validity on both sides.
+pub lemma utf8_valid_split_at(b: Seq<u8>, i: int, j: int)
+    requires 0 <= i && i <= j && j <= b.len() && utf8_valid_from(b, i)
+    requires j == b.len() || (b[j] & 0xC0) != 0x80
+    ensures utf8_valid_from(b, j)
+    ensures utf8_valid_from(b.subrange(i, j), 0)
+    ensures utf8_valid_from(b.skip(j), 0)
+    decreases j - i
+{
+    if i == j {
+        assert b.skip(j).skip(0) == b.skip(j) by {};
+        utf8_valid_shift(b, b.skip(j), j, 0);
+    } else {
+        let step = utf8_seq_len(b, i);
+        if j < i + step {
+            utf8_seq_len_cont(b, i, j - i);
+            assert false by {};
+        }
+        utf8_valid_split_at(b, i + step, j);
+        let s = b.subrange(i, j);
+        assert b.subrange(i, i + step) == s.subrange(0, step) by {};
+        utf8_seq_len_same(b, s, i, 0);
+        assert b.subrange(i + step, j).skip(0) == s.skip(step) by {};
+        utf8_valid_shift(b.subrange(i + step, j), s, 0, step);
+    }
+}
+
+lemma utf8_valid_match_step(b: Seq<u8>, pat: Seq<u8>, i: int, k: int)
+    requires 0 <= i && 0 <= k && k <= pat.len() && i + pat.len() <= b.len()
+    requires utf8_valid_from(b, i + k) && utf8_valid_from(pat, k)
+    requires b.subrange(i + k, i + pat.len()) == pat.skip(k)
+    ensures utf8_valid_from(b, i + pat.len())
+    decreases pat.len() - k
+{
+    if k < pat.len() {
+        let step = utf8_seq_len(pat, k);
+        sub_sub(pat, k, pat.len(), 0, step);
+        sub_sub(b, i + k, i + pat.len(), 0, step);
+        utf8_seq_len_same(pat, b, k, i + k);
+        sub_sub(pat, k, pat.len(), step, pat.len() - k);
+        sub_sub(b, i + k, i + pat.len(), step, pat.len() - k);
+        utf8_valid_match_step(b, pat, i, k + step);
+    }
+}
+
+/// Self-synchronization: any match of a non-empty valid UTF-8 pattern in valid UTF-8 starts and ends on boundaries.
+pub lemma utf8_valid_match_end(b: Seq<u8>, pat: Seq<u8>, i: int)
+    requires 0 <= i && pat.len() > 0 && i + pat.len() <= b.len()
+    requires utf8_valid_from(b, 0) && utf8_valid_from(pat, 0)
+    requires b.subrange(i, i + pat.len()) == pat
+    ensures utf8_valid_from(b, i) && utf8_valid_from(b, i + pat.len())
+    ensures utf8_valid_from(b.take(i), 0) && utf8_valid_from(b.skip(i + pat.len()), 0)
+{
+    utf8_seq_len_cont(pat, 0, 0);
+    assert b[i] == pat[0] by {
+        assert b.subrange(i, i + pat.len())[0] == pat[0] by {};
+    };
+    utf8_valid_split_at(b, 0, i);
+    assert b.subrange(0, i) == b.take(i) by {};
+    assert b.subrange(i, i + pat.len()) == pat.skip(0) by {};
+    utf8_valid_match_step(b, pat, i, 0);
+    assert b.skip(i + pat.len()).skip(0) == b.skip(i + pat.len()) by {};
+    utf8_valid_shift(b, b.skip(i + pat.len()), i + pat.len(), 0);
+}
+
+/// Appending an ASCII byte preserves UTF-8 validity.
+pub lemma utf8_valid_push_ascii(b: Seq<u8>, c: u8)
+    requires utf8_valid_from(b, 0) && c < 0x80
+    ensures utf8_valid_from(b.push(c), 0)
+{
+    let one = Seq::<u8>::empty().push(c);
+    assert one.len() == 1 && one[0] == c && utf8_seq_len(one, 0) == 1 && utf8_valid_from(one, 1) by {};
+    assert utf8_valid_from(one, 0) by {};
+    concat_one(b, c);
+    utf8_valid_concat(b, one);
+}
+
+/// Replacing an ASCII byte with another ASCII byte preserves UTF-8 validity.
+pub lemma utf8_valid_update_ascii(b: Seq<u8>, idx: int, c: u8)
+    requires utf8_valid_from(b, 0) && 0 <= idx && idx < b.len() && b[idx] < 0x80 && c < 0x80
+    ensures utf8_valid_from(b.update(idx, c), 0)
+{
+    assert (b[idx] & 0xC0) != 0x80 by {};
+    utf8_valid_split_at(b, 0, idx);
+    assert b.subrange(0, idx) == b.take(idx) by {};
+    assert utf8_seq_len(b, idx) == 1 by {};
+    assert b.skip(idx + 1).skip(0) == b.skip(idx + 1) by {};
+    utf8_valid_shift(b, b.skip(idx + 1), idx + 1, 0);
+    utf8_valid_push_ascii(b.take(idx), c);
+    utf8_valid_concat(b.take(idx).push(c), b.skip(idx + 1));
+    assert b.update(idx, c) == b.take(idx).push(c).concat(b.skip(idx + 1)) by {};
+}
+
+/// The UTF-8 encoding of any Unicode scalar value is valid UTF-8.
+pub lemma utf8_valid_char(ch: u32)
+    requires ch <= 0x10FFFF && (ch < 0xD800 || ch > 0xDFFF)
+    ensures utf8_valid_from(utf8(ch), 0)
+{
+    let s = utf8(ch);
+    if ch < 0x80 {
+        assert s.len() == 1 && s[0] == ch as u8 && utf8_seq_len(s, 0) == 1 && utf8_valid_from(s, 1) by {};
+        assert utf8_valid_from(s, 0) by {};
+    } else if ch < 0x800 {
+        let b0 = (0xC0 | ch >> 6) as u8;
+        let b1 = (0x80 | ch & 0x3F) as u8;
+        assert s.len() == 2 && s[0] == b0 && s[1] == b1 by {};
+        assert b0 >= 0x80 && (b0 & 0xE0) == 0xC0 && (b1 & 0xC0) == 0x80 && ((b0 & 0x1F) as u32 << 6 | (b1 & 0x3F) as u32) == ch by {};
+        assert utf8_seq_len(s, 0) == 2 && utf8_valid_from(s, 2) by {};
+        assert utf8_valid_from(s, 0) by {};
+    } else if ch < 0x10000 {
+        let b0 = (0xE0 | ch >> 12) as u8;
+        let b1 = (0x80 | ch >> 6 & 0x3F) as u8;
+        let b2 = (0x80 | ch & 0x3F) as u8;
+        assert s.len() == 3 && s[0] == b0 && s[1] == b1 && s[2] == b2 by {};
+        assert b0 >= 0x80 && (b0 & 0xE0) != 0xC0 && (b0 & 0xF0) == 0xE0 && (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && ((b0 & 0x0F) as u32 << 12 | (b1 & 0x3F) as u32 << 6 | (b2 & 0x3F) as u32) == ch by {};
+        assert utf8_seq_len(s, 0) == 3 && utf8_valid_from(s, 3) by {};
+        assert utf8_valid_from(s, 0) by {};
+    } else {
+        let b0 = (0xF0 | ch >> 18) as u8;
+        let b1 = (0x80 | ch >> 12 & 0x3F) as u8;
+        let b2 = (0x80 | ch >> 6 & 0x3F) as u8;
+        let b3 = (0x80 | ch & 0x3F) as u8;
+        assert s.len() == 4 && s[0] == b0 && s[1] == b1 && s[2] == b2 && s[3] == b3 by {};
+        assert b0 >= 0x80 && (b0 & 0xE0) != 0xC0 && (b0 & 0xF0) != 0xE0 && (b0 & 0xF8) == 0xF0 && (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 && ((b0 & 0x07) as u32 << 18 | (b1 & 0x3F) as u32 << 12 | (b2 & 0x3F) as u32 << 6 | (b3 & 0x3F) as u32) == ch by {};
+        assert utf8_seq_len(s, 0) == 4 && utf8_valid_from(s, 4) by {};
+        assert utf8_valid_from(s, 0) by {};
+    }
+}
+
 extend str {
     /// Construct a view over `len` bytes at `ptr`. The building block for the rest of std and for callers
     /// bridging from a raw C buffer: the fields are private, so this is the only way to make a `str`.
@@ -213,18 +448,21 @@ extend str {
     /// The byte at `index`. Panics unless `index < len`.
     pub const fn byte_at(self: &str, index: usize) u8
         panics if index >= self.len
+        ensures |r| r == self.view()[index as int]
     {
-        if index >= self.len {
+        let bytes = unsafe Slice::<u8> { ptr: self.ptr, len: self.len };
+        assert bytes.view() == self.view() by {};
+        if index >= bytes.len {
             panic("str::byte_at: index out of bounds");
         }
-        return unsafe self.ptr[index];
+        return bytes[index];
     }
 
     /// The sub-view of bytes [start, end): allocation-free, it borrows `self`'s bytes. Panics unless
     /// `start <= end <= len`; the caller keeps `start`/`end` on UTF-8 boundaries.
     pub const fn slice<'a>(self: &str<'a>, start: usize, end: usize) str<'a>
         panics if start > end || end > self.len()
-        ensures |r| r.len() == end - start
+        ensures |r| r.len() == end - start && r.view() == self.view().subrange(start as int, end as int)
     {
         if start > end || end > self.len {
             panic("str::slice: range out of bounds");
@@ -263,10 +501,13 @@ extend str {
     /// First index of byte `byte`, or -1 if absent.
     pub const fn find_byte(self: &str, byte: u8) isize
         ensures |r| r < 0 || r as usize < self.len()
+        ensures |r| r >= 0 ==> self.view()[r as int] == byte
         ensures |r| self.len() <= isize::MAX as usize ==> r == -1 || r >= 0
     {
-        for i in 0..self.len {
-            if unsafe self.ptr[i] == byte {
+        let bytes = unsafe Slice::<u8> { ptr: self.ptr, len: self.len };
+        assert bytes.view() == self.view() by {};
+        for i in 0..bytes.len {
+            if bytes[i] == byte {
                 return i as isize;
             }
         }
@@ -277,13 +518,21 @@ extend str {
     /// which vectorizes, for a one-byte needle).
     pub const fn find(self: &str, needle: str) isize
         ensures |r| r < 0 || r as usize + needle.len() <= self.len()
+        ensures |r| r >= 0 ==> self.view().subrange(r as int, r as int + needle.view().len()) == needle.view()
         ensures |r| self.len() <= isize::MAX as usize ==> r == -1 || r >= 0
     {
         if needle.len == 0 {
             return 0;
         }
         if needle.len == 1 {
-            return self.find_byte(unsafe needle.ptr[0]);
+            let nb = needle.byte_at(0);
+            let r = self.find_byte(nb);
+            if r >= 0 {
+                ghost let s = self.view().subrange(r as int, r as int + 1);
+                assert s.len() == 1 && needle.view().len() == 1 && s[0] == needle.view()[0] by {};
+                assert s == needle.view() by {};
+            }
+            return r;
         }
         if needle.len > self.len {
             return -1;
@@ -309,40 +558,67 @@ extend str {
     /// The view with leading ASCII whitespace (space, tab, newline, carriage return) removed.
     pub const fn trim_start<'a>(self: &str<'a>) str<'a>
         ensures |r| r.len() <= self.len()
+        ensures |r| utf8_valid_from(self.view(), 0) ==> utf8_valid_from(r.view(), 0)
     {
+        let bytes = unsafe Slice::<u8> { ptr: self.ptr, len: self.len };
+        assert bytes.view() == self.view() by {};
         let mut start: usize = 0;
-        while start < self.len
-            invariant start <= self.len
+        while start < bytes.len
+            invariant start <= bytes.len
+            invariant utf8_valid_from(bytes.view(), 0) ==> utf8_valid_from(bytes.view(), start as int)
         {
-            let b = unsafe self.ptr[start];
+            let b = bytes[start];
             if b != 32 && b != 9 && b != 10 && b != 13 {
                 break;
             }
+            assert utf8_seq_len(bytes.view(), start as int) == 1 by {};
             start = start + 1;
         }
-        return str { ptr: unsafe (self.ptr + start), len: self.len - start };
+        let r = str { ptr: unsafe (self.ptr + start), len: self.len - start };
+        assert utf8_valid_from(self.view(), 0) ==> utf8_valid_from(r.view(), 0) by {
+            if utf8_valid_from(self.view(), 0) {
+                assert r.view().skip(0) == self.view().skip(start as int) by {};
+                utf8_valid_shift(self.view(), r.view(), start as int, 0);
+            }
+        };
+        return r;
     }
 
     /// The view with trailing ASCII whitespace removed.
     pub const fn trim_end<'a>(self: &str<'a>) str<'a>
         ensures |r| r.len() <= self.len()
+        ensures |r| utf8_valid_from(self.view(), 0) ==> utf8_valid_from(r.view(), 0)
     {
-        let mut end = self.len;
+        let bytes = unsafe Slice::<u8> { ptr: self.ptr, len: self.len };
+        assert bytes.view() == self.view() by {};
+        let mut end = bytes.len;
         while end > 0
-            invariant end <= self.len
+            invariant end <= bytes.len
+            invariant end == bytes.len || bytes.view()[end as int] < 0x80
         {
-            let b = unsafe self.ptr[end - 1];
+            let b = bytes[end - 1];
             if b != 32 && b != 9 && b != 10 && b != 13 {
                 break;
             }
             end = end - 1;
         }
-        return str { ptr: self.ptr, len: end };
+        let r = str { ptr: self.ptr, len: end };
+        assert utf8_valid_from(self.view(), 0) ==> utf8_valid_from(r.view(), 0) by {
+            if utf8_valid_from(self.view(), 0) {
+                if end < self.len {
+                    assert (self.view()[end as int] & 0xC0) != 0x80 by {};
+                }
+                utf8_valid_split_at(self.view(), 0, end as int);
+                assert r.view() == self.view().subrange(0, end as int) by {};
+            }
+        };
+        return r;
     }
 
     /// The view with ASCII whitespace removed from both ends.
     pub const fn trim<'a>(self: &str<'a>) str<'a>
         ensures |r| r.len() <= self.len()
+        ensures |r| utf8_valid_from(self.view(), 0) ==> utf8_valid_from(r.view(), 0)
     {
         let t = self.trim_start();
         return t.trim_end();
@@ -352,9 +628,13 @@ extend str {
 
     /// Number of UTF-8 scalar values: every byte that is not a 0b10xxxxxx continuation starts one.
     /// (Assumes valid UTF-8; pair with `is_valid_utf8` if the source is untrusted.)
-    pub const fn char_count(self: &str) usize {
+    pub const fn char_count(self: &str) usize
+        ensures |r| r <= self.len()
+    {
         let mut count: usize = 0;
-        for i in 0..self.len {
+        for i in 0..self.len
+            invariant count <= i
+        {
             if (unsafe self.ptr[i] & 0xC0) != 0x80 {
                 count = count + 1;
             }
@@ -654,25 +934,33 @@ pub struct Lines<'a> {
 
 extend str {
     /// Iterate the raw bytes (`u8`).
-    pub const fn bytes<'a>(self: &str<'a>) Bytes<'a> {
+    pub const fn bytes<'a>(self: &str<'a>) Bytes<'a>
+        ensures |r| r.s.view() == self.view() && r.i == 0
+    {
         return Bytes { s: self.slice(0, self.len), i: 0 };
     }
 
     /// Iterate Unicode scalar values (`u32` code points), decoding UTF-8. Assumes valid UTF-8; a
     /// malformed leading byte yields U+FFFD and advances one byte.
-    pub const fn chars<'a>(self: &str<'a>) Chars<'a> {
+    pub const fn chars<'a>(self: &str<'a>) Chars<'a>
+        ensures |r| r.s.view() == self.view() && r.i == 0
+    {
         return Chars { s: self.slice(0, self.len), i: 0 };
     }
 
     /// Iterate the sub-views separated by `sep`. An empty `sep` yields the whole view once; adjacent or
     /// edge separators produce empty views.
-    pub const fn split<'a>(self: &str<'a>, sep: str<'a>) Split<'a> {
+    pub const fn split<'a>(self: &str<'a>, sep: str<'a>) Split<'a>
+        ensures |r| r.s.view() == self.view() && r.i == 0 && r.sep.view() == sep.view()
+    {
         return Split { s: self.slice(0, self.len), i: 0, sep: sep };
     }
 
     /// Iterate lines split on '\n', dropping a trailing '\r' (so "\r\n" works). A final newline does not
     /// yield a trailing empty line.
-    pub const fn lines<'a>(self: &str<'a>) Lines<'a> {
+    pub const fn lines<'a>(self: &str<'a>) Lines<'a>
+        ensures |r| r.s.view() == self.view() && r.i == 0
+    {
         return Lines { s: self.slice(0, self.len), i: 0 };
     }
 
@@ -1235,7 +1523,10 @@ const fn __str_digits_u64(s: &str, radix: u32, start: usize) Option<u64> {
 }
 
 extend Bytes as Iterator<u8> {
-    pub const fn next(self: &mut Bytes) Option<u8> {
+    pub const fn next(self: &mut Bytes) Option<u8>
+        ensures |r| old(self.i) >= self.s.len() ==> r.is_none() && self.i == old(self.i)
+        ensures |r| old(self.i) < self.s.len() ==> r == Some(self.s.view()[old(self.i) as int]) && self.i == old(self.i) + 1
+    {
         if self.i >= self.s.len() {
             return None;
         }
@@ -1246,7 +1537,10 @@ extend Bytes as Iterator<u8> {
 }
 
 extend Chars as Iterator<u32> {
-    pub const fn next(self: &mut Chars) Option<u32> {
+    pub const fn next(self: &mut Chars) Option<u32>
+        ensures |r| old(self.i) >= self.s.len() ==> r.is_none() && self.i == old(self.i)
+        ensures |r| old(self.i) < self.s.len() ==> r.is_some() && self.i > old(self.i) && self.i <= self.s.len()
+    {
         if self.i >= self.s.len() {
             return None;
         }
@@ -1270,13 +1564,15 @@ extend Chars as Iterator<u32> {
             // A continuation byte or 5+ byte leader: not a valid start.
             return Some(0xFFFD);
         }
-        if self.i + n > self.s.len() {
+        if n > self.s.len() - self.i {
             // Truncated sequence at the end of the view.
             self.i = self.i + 1;
             return Some(0xFFFD);
         }
         let mut k: usize = 1;
-        while k < n {
+        while k < n
+            invariant 1 <= k && k <= n && n <= self.s.len() - self.i
+        {
             let cb = self.s.byte_at(self.i + k);
             if (cb & 0xC0) != 0x80 {
                 // A non-continuation byte where one is required: malformed.
@@ -1291,38 +1587,122 @@ extend Chars as Iterator<u32> {
     }
 }
 
+lemma utf8_split_piece_ok(s: Seq<u8>, sep: Seq<u8>, i: int, pos: int)
+    requires 0 <= i && i <= s.len() && sep.len() > 0 && 0 <= pos && i + pos + sep.len() <= s.len()
+    requires utf8_valid_from(s, i) && utf8_valid_from(sep, 0)
+    requires s.subrange(i, s.len()).subrange(pos, pos + sep.len()) == sep
+    ensures utf8_valid_from(s.subrange(i, i + pos), 0) && utf8_valid_from(s, i + pos + sep.len())
+{
+    let rest = s.subrange(i, s.len());
+    assert rest.skip(0) == s.skip(i) by {};
+    utf8_valid_shift(s, rest, i, 0);
+    utf8_valid_match_end(rest, sep, pos);
+    sub_sub(s, i, s.len(), 0, pos);
+    sub_sub(s, i, s.len(), pos + sep.len(), s.len() - i);
+    utf8_valid_shift(rest, s, pos + sep.len(), i + pos + sep.len());
+}
+
+lemma utf8_lines_piece_ok(s: Seq<u8>, start: int, end: int, j: int, next_i: int)
+    requires 0 <= start && start <= end && end <= j && j <= s.len()
+    requires utf8_valid_from(s, start)
+    requires j == s.len() || s[j] == 10
+    requires end == j || s[end] == 13
+    requires next_i == if j < s.len() {
+        j + 1
+    } else {
+        s.len()
+    }
+    ensures utf8_valid_from(s.subrange(start, end), 0) && utf8_valid_from(s, next_i)
+{
+    if j < s.len() {
+        assert (s[j] & 0xC0) != 0x80 by {};
+    }
+    utf8_valid_split_at(s, start, j);
+    if j < s.len() {
+        assert utf8_seq_len(s, j) == 1 by {};
+    }
+    if end < j {
+        assert (s[end] & 0xC0) != 0x80 by {};
+        utf8_valid_split_at(s, start, end);
+    }
+}
+
 extend Split as Iterator<str> {
-    pub const fn next<'a>(self: &mut Split<'a>) Option<str<'a>> {
+    pub const fn next<'a>(self: &mut Split<'a>) Option<str<'a>>
+        panics if self.s.len() == usize::MAX
+        ensures |r| old(self.i) > self.s.len() ==> r.is_none() && self.i == old(self.i)
+        ensures |r| old(self.i) <= self.s.len() ==> r.is_some() && self.i > old(self.i) && self.i <= self.s.len() + 1
+        ensures |r| old(self.i) <= self.s.len() && utf8_valid_from(self.s.view(), old(self.i) as int) && utf8_valid_from(
+            self.sep.view(),
+            0,
+        ) ==> (switch r {
+            Some(p) => utf8_valid_from(p.view(), 0) && (self.i <= self.s.len() ==> utf8_valid_from(
+                self.s.view(),
+                self.i as int,
+            )),
+            None => false,
+        })
+    {
         if self.i > self.s.len() {
             return None;
         }
         if self.sep.len() == 0 {
             let whole = self.s.slice(self.i, self.s.len());
+            assert utf8_valid_from(self.s.view(), self.i as int) ==> utf8_valid_from(whole.view(), 0) by {
+                if utf8_valid_from(self.s.view(), self.i as int) {
+                    assert whole.view().skip(0) == self.s.view().skip(self.i as int) by {};
+                    utf8_valid_shift(self.s.view(), whole.view(), self.i as int, 0);
+                }
+            };
             self.i = self.s.len() + 1;
             return Some(whole);
         }
         let rest = self.s.slice(self.i, self.s.len());
         let pos = rest.find(self.sep);
         if pos < 0 {
-            let tail = self.s.slice(self.i, self.s.len());
+            assert utf8_valid_from(self.s.view(), self.i as int) ==> utf8_valid_from(rest.view(), 0) by {
+                if utf8_valid_from(self.s.view(), self.i as int) {
+                    assert rest.view().skip(0) == self.s.view().skip(self.i as int) by {};
+                    utf8_valid_shift(self.s.view(), rest.view(), self.i as int, 0);
+                }
+            };
             self.i = self.s.len() + 1;
-            return Some(tail);
+            return Some(rest);
         }
         let j = self.i + pos as usize;
         let piece = self.s.slice(self.i, j);
-        self.i = j + self.sep.len();
+        let next_i = j + self.sep.len();
+
+        assert utf8_valid_from(self.s.view(), self.i as int) && utf8_valid_from(self.sep.view(), 0) ==> utf8_valid_from(
+            piece.view(),
+            0,
+        ) && utf8_valid_from(self.s.view(), next_i as int) by {
+            if utf8_valid_from(self.s.view(), self.i as int) && utf8_valid_from(self.sep.view(), 0) {
+                utf8_split_piece_ok(self.s.view(), self.sep.view(), self.i as int, pos as int);
+            }
+        };
+        self.i = next_i;
         return Some(piece);
     }
 }
 
 extend Lines as Iterator<str> {
-    pub const fn next<'a>(self: &mut Lines<'a>) Option<str<'a>> {
+    pub const fn next<'a>(self: &mut Lines<'a>) Option<str<'a>>
+        ensures |r| old(self.i) >= self.s.len() ==> r.is_none() && self.i == old(self.i)
+        ensures |r| old(self.i) < self.s.len() ==> r.is_some() && self.i > old(self.i) && self.i <= self.s.len()
+        ensures |r| old(self.i) < self.s.len() && utf8_valid_from(self.s.view(), old(self.i) as int) ==> (switch r {
+            Some(p) => utf8_valid_from(p.view(), 0) && utf8_valid_from(self.s.view(), self.i as int),
+            None => false,
+        })
+    {
         if self.i >= self.s.len() {
             return None;
         }
         let start = self.i;
         let mut j = self.i;
-        while j < self.s.len() && self.s.byte_at(j) != 10 {
+        while j < self.s.len() && self.s.byte_at(j) != 10
+            invariant start <= j && j <= self.s.len()
+        {
             j = j + 1;
         }
         let mut end = j;
@@ -1330,7 +1710,21 @@ extend Lines as Iterator<str> {
             end = end - 1;
         }
         let piece = self.s.slice(start, end);
-        self.i = j + 1;
+        let next_i = if j < self.s.len() {
+            j + 1
+        } else {
+            self.s.len()
+        };
+
+        assert utf8_valid_from(self.s.view(), start as int) ==> utf8_valid_from(piece.view(), 0) && utf8_valid_from(
+            self.s.view(),
+            next_i as int,
+        ) by {
+            if utf8_valid_from(self.s.view(), start as int) {
+                utf8_lines_piece_ok(self.s.view(), start as int, end as int, j as int, next_i as int);
+            }
+        };
+        self.i = next_i;
         return Some(piece);
     }
 }

@@ -16964,12 +16964,97 @@ fn verify_record<'a>(text: str<'a>) Option<str<'a>> {
     return Some(prefix);
 }
 
+// Whether type `ty` of module `m` mentions a hardware float (`f32`/`f64`), `std`'s `Float<E, F, FAMILY>`,
+// or a `std::math` type. Used by `prove_keys` to mix `CG_FAST_MATH` only into modules whose kept bodies
+// can consult `Prover::fmath()`.
+fn type_uses_float(p: &loader::Package, m: ModuleId, ty: TypeId, wflt: loader::LookupHit, depth: u32) bool {
+    if ty == TYPE_NONE || !p.modules.at(m as usize).has_ast {
+        return false;
+    }
+    if depth >= 6 {
+        return true;
+    }
+    let a = unsafe &*p.module_ast_const(m);
+    let y = a.type_at(ty);
+    switch y.kind {
+        TypeKind::TYPE_BUILTIN => {
+            let bt = unsafe y.as_data.builtin;
+            return bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64;
+        },
+        TypeKind::TYPE_POINTER | TypeKind::TYPE_REFERENCE | TypeKind::TYPE_SLICE => {
+            return type_uses_float(p, m, y.as_data.elem, wflt, depth + 1);
+        },
+        TypeKind::TYPE_ARRAY | TypeKind::TYPE_SIMD => {
+            return type_uses_float(p, m, y.as_data.arr.elem, wflt, depth + 1);
+        },
+        TypeKind::TYPE_INSTANCE => {
+            let inst = a.instance(y.as_data.inst);
+            if wflt.node != NODE_NONE && inst.module == wflt.mid && inst.decl == wflt.node {
+                return true;
+            }
+            if inst.module as usize < p.modules.len() && p.modules.at(inst.module as usize).path.as_str().starts_with(
+                "std::math",
+            ) {
+                return true;
+            }
+            for i in 0..inst.n {
+                if type_uses_float(p, m, inst.args[i as usize], wflt, depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        TypeKind::TYPE_STRUCT | TypeKind::TYPE_ENUM => {
+            return y.module as usize < p.modules.len() && p.modules.at(y.module as usize).path.as_str().starts_with(
+                "std::math",
+            );
+        },
+        TypeKind::TYPE_FUNCTION => {
+            let r = y.rec();
+            if r != NO_REC {
+                let inst = a.instance(r);
+                for i in 0..inst.n {
+                    if type_uses_float(p, m, inst.args[i as usize], wflt, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// Whether lowered body `b` mentions a float type or float constant in its locals, places, or constants.
+fn body_uses_float(p: &loader::Package, b: &irc::CoreBody, wflt: loader::LookupHit) bool {
+    for i in 0..b.locals_len() {
+        if type_uses_float(p, b.module, b.local(i as irc::LocalId).ty, wflt, 0) {
+            return true;
+        }
+    }
+    for i in 0..b.places_len() {
+        if type_uses_float(p, b.module, b.place(i as irc::PlaceId).ty, wflt, 0) {
+            return true;
+        }
+    }
+    for i in 0..b.consts_len() {
+        let c = b.constant(i as irc::ConstId);
+        if c.kind == irc::CK_FLOAT || c.kind == irc::CK_FBITS || type_uses_float(p, b.module, c.ty, wflt, 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The proof key of each module: what its proofs read, the module's own source, what the modules it
 // imports or names (`mod_refs`), transitively, show (their shapes, `tuc::Shapes`, when `sh` holds them,
 // else their sources: the bodies the proofs read count by their `@d` lines), the prelude's sources
 // (excluding `__std::build`, whose variable constants count per module via `bc_var_hash`), the `omi`
-// raw-reading invariant set (`omi`), the compiler, the target, the fast-math setting, and outside std
-// the contract-check setting and normalized proof budget (`prove_steps`; `prove_cached` adds the bodies
+// raw-reading invariant set (`omi`), the compiler, the target, the fast-math setting (outside std, and
+// in std modules whose kept bodies or module path can touch float proofs), and outside std the
+// contract-check setting and normalized proof budget (`prove_steps`; `prove_cached` adds the bodies
 // the build keeps and their recursion components). Two independent 64-bit lanes per module (`2 * m`,
 // `2 * m + 1`); the set of modules is summed, so the module numbering of a build does not matter.
 fn prove_keys(
@@ -16981,10 +17066,28 @@ fn prove_keys(
     omi: &Map<u64, bool>,
 ) Vector<u64> {
     let n = p.modules.len();
+    let fmath = p.cg & bman::CG_FAST_MATH;
     let mut cfg = compiler_id() ^ 0x9E3779B97F4A7C15u64;
-    let parts: [u64; 4] = [p.arch as u64, target as u64, p.cg & bman::CG_FAST_MATH, p.bootstrap as u64];
-    for j in 0..4 {
+    let parts: [u64; 3] = [p.arch as u64, target as u64, p.bootstrap as u64];
+    for j in 0..3 {
         cfg = (cfg ^ parts[j]).wrapping_mul(0x100000001b3u64);
+    }
+    let mut mod_fmath = Vector::<bool>::new();
+    if fmath != 0 {
+        mod_fmath.reserve(n);
+        let wflt = p.prelude_lookup("Float", true);
+        for m in 0..n {
+            let mp = p.modules.at(m).path.as_str();
+            let fm = !p.in_std(m) || wflt.node != NODE_NONE && m == wflt.mid as usize || mp.starts_with("std::math");
+            mod_fmath.push(fm);
+        }
+        for k in 0..keep.kept.len() {
+            let b = &keep.kept.at(k).body;
+            let bm = b.module as usize;
+            if bm < n && !mod_fmath[bm] && body_uses_float(p, b, wflt) {
+                mod_fmath.set(bm, true);
+            }
+        }
     }
     // Each module's source, in both lanes, by its canonical name and content; and what an importer reads
     // of it (decl-only CTFE + constant item values, excluding unread body folds).
@@ -17051,6 +17154,10 @@ fn prove_keys(
         let tag = m as u32 + 1;
         let mut k1 = pre1 ^ ch::splitmix(h1[m]);
         let mut k2 = pre2 ^ ch::splitmix(h2[m] ^ 1);
+        if fmath != 0 && mod_fmath[m] {
+            k1 = ch::splitmix(k1 ^ fmath ^ 0x464D4154485F3031u64);
+            k2 = ch::splitmix(k2.wrapping_add(fmath ^ 0x464D4154485F3032u64));
+        }
         if !p.in_std(m) {
             if ps != 0 {
                 k1 = ch::splitmix(k1 ^ ps as u64);
@@ -19072,6 +19179,27 @@ pub(package) fn run_package(
         }
         unsafe (*cirf).release_pass(bm);
     }
+    // Ghost bodies (lemmas and spec functions) are never emitted or inlined: release their Core IR
+    // before `plan` so it does not stack on top of them at peak RSS. On surviving bodies, drop
+    // check-only pools (`user_moves`, `tail_jumps`, `quants`) that emission never reads.
+    for k in 0..irkeep.kept.len() {
+        let o = irkeep.kept.at(k).body.owner;
+        if p.ghost_fn(o) {
+            *irkeep.kept.index_mut(k) = irl::KeptBody::empty(o.module, o.node);
+        } else {
+            let kb = irkeep.kept.index_mut(k);
+            if kb.body.user_moves.capacity() != 0 {
+                kb.body.user_moves = Vector::<u64>::new();
+            }
+            if kb.body.tail_jumps.capacity() != 0 {
+                kb.body.tail_jumps = Vector::<u32>::new();
+            }
+            if kb.body.quants.capacity() != 0 {
+                kb.body.quants = Vector::<irc::QuantSite>::new();
+            }
+        }
+    }
+    Global::trim();
     if !p.ok {
         return 1;
     }

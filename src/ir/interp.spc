@@ -3022,7 +3022,7 @@ extend Interp {
         let all = !self.pa_on && !unsafe (&*self.pkg).contract_checks_run(b.module);
         let mut blk = b.entry;
         if b.contracts.len() != 0 {
-            blk = ir_ct::past_site(b, blk, all);
+            blk = self.past_contract_site(b, blk, all);
         }
         let mut r = none();
         loop {
@@ -3070,7 +3070,7 @@ extend Interp {
             if t.kind == ir::TM_GOTO || t.kind == ir::TM_DROP {
                 blk = t.t0;
                 if b.contracts.len() != 0 {
-                    blk = ir_ct::past_site(b, blk, all);
+                    blk = self.past_contract_site(b, blk, all);
                 }
             } else if t.kind == ir::TM_SWITCH {
                 let d = self.operand(b, env, t.a);
@@ -10601,6 +10601,100 @@ extend Interp {
         let zero = tok::Span { start: 0, end: 0 };
         self.top_span = zero;
         self.trap_span = zero;
+    }
+
+    // Whether local `l` of `b` is a ghost local (`ghost let`) or has a ghost integer type (`int`/`nat`).
+    const fn local_is_ghost(ast: &Ast, b: &ir::CoreBody, l: u32) bool {
+        let ld = b.local(l);
+        if ld.dkind == ir::LK_GHOST {
+            return true;
+        }
+        let y = ast.type_at(ld.ty);
+        return y.kind == TypeKind::TYPE_BUILTIN && (unsafe y.as_data.builtin == BuiltinType::BT_INT || unsafe y.as_data.builtin == BuiltinType::BT_NAT);
+    }
+
+    const fn op_is_ghost(ast: &Ast, b: &ir::CoreBody, oid: ir::OperandId) bool {
+        if oid == ir::IR_NONE {
+            return false;
+        }
+        let o = b.operand(oid);
+        return (o.kind == ir::OP_COPY || o.kind == ir::OP_MOVE) && Interp::local_is_ghost(ast, b, b.place(o.data).base);
+    }
+
+    // Whether contract site `s` in a callee body `b` reads a skipped ghost local, computes over
+    // ghost integers (`int`/`nat`), or calls a `spec fn`/lemma (proved statically, not executable in CTFE).
+    const fn site_has_ghost(self: &Self, b: &ir::CoreBody, s: ir::ContractSite) bool {
+        if s.chain >= s.cont || s.cont as usize > b.blocks_len() {
+            return false;
+        }
+        let ast = unsafe &*self.p().module_ast_const(b.module);
+        for bi in s.chain..s.cont {
+            let bb = b.block(bi);
+            for si in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+                let st = b.stmt(si);
+                if st.kind != ir::ST_ASSIGN {
+                    continue;
+                }
+                if Interp::local_is_ghost(ast, b, b.place(st.place).base) {
+                    return true;
+                }
+                let rv = b.rvalue(st.rvalue);
+                if (rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST) && Interp::op_is_ghost(
+                    ast,
+                    b,
+                    rv.a,
+                ) {
+                    return true;
+                }
+                if rv.kind == ir::RV_BINARY && (Interp::op_is_ghost(ast, b, rv.a) || Interp::op_is_ghost(ast, b, rv.b)) {
+                    return true;
+                }
+                if (rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT) && Interp::local_is_ghost(
+                    ast,
+                    b,
+                    b.place(rv.a).base,
+                ) {
+                    return true;
+                }
+            }
+            let t = bb.term;
+            if t.kind == ir::TM_CALL {
+                if t.callee.node != NODE_NONE {
+                    let ca = unsafe &*self.p().module_ast_const(t.callee.module);
+                    if ca.at_const(t.callee.node).kind == NodeKind::NODE_FUNCTION && ca.ext(t.callee.node).function.is_ghost() {
+                        return true;
+                    }
+                }
+                for ai in 0..t.args_len {
+                    if Interp::op_is_ghost(ast, b, b.oper_arg((t.args_start + ai) as usize)) {
+                        return true;
+                    }
+                }
+            } else if (t.kind == ir::TM_ASSERT || t.kind == ir::TM_SWITCH) && Interp::op_is_ghost(ast, b, t.a) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Advance past a contract site starting at `blk` when the evaluator must skip it; in a callee of
+    // `@prove_exhaustive` (`pa_on && in_run > 1`), also skip ghost-only clauses whose `ghost let`
+    // bindings were skipped or whose spec/int expressions are proved statically.
+    const fn past_contract_site(self: &Self, b: &ir::CoreBody, blk: ir::BlockId, all: bool) ir::BlockId {
+        if all {
+            return ir_ct::past_site(b, blk, true);
+        }
+        let callee_pa = self.pa_on && self.in_run > 1;
+        for i in 0..b.contracts.len() {
+            let s = b.contracts[i];
+            if s.chain == blk && (ir::is_ghost_site(s.kind) || s.kind == CT_PANICS || s.kind == CT_DECREASES || callee_pa && self.site_has_ghost(
+                b,
+                s,
+            )) {
+                return s.cont;
+            }
+        }
+        return blk;
     }
 
     // Record the assertion of block `blk` of `b` that failed, for `prove_run`: the first one, and not

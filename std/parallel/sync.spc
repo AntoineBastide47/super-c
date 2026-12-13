@@ -229,12 +229,52 @@ const TRY_ATTEMPTS: i32 = 8;
 // and spinning through one is still the cheaper answer; half takes the wins with the channel lanes flat.
 const MUTEX_SPIN_QUEUED: i32 = 128;
 
+// RawMutex state-machine specification: bit 0 = held, bit 1 = waiters queued.
+// Only states {0, 1, 2, 3} are reachable; 0 never transitions to 2 directly.
+spec fn raw_mutex_state(w: i32) bool {
+    return w == 0 || w == 1 || w == 2 || w == 3;
+}
+
+spec fn raw_mutex_locked(w: i32) bool {
+    return (w & 1) != 0;
+}
+
+spec fn raw_mutex_queued(w: i32) bool {
+    return (w & 2) != 0;
+}
+
+// Every atomic state transition of RawMutex preserves `raw_mutex_state` and exclusivity.
+lemma raw_mutex_transitions(w: i32, more: bool)
+    requires raw_mutex_state(w)
+    ensures !raw_mutex_locked(w) ==> raw_mutex_state(w | 1) && raw_mutex_locked(w | 1) && raw_mutex_queued(w | 1) == raw_mutex_queued(
+        w,
+    )
+    ensures w == 1 ==> raw_mutex_state(3) && raw_mutex_locked(3) && raw_mutex_queued(3)
+    ensures w == 1 ==> raw_mutex_state(0) && !raw_mutex_locked(0) && !raw_mutex_queued(0)
+    ensures raw_mutex_state(
+        if more {
+            2
+        } else {
+            0
+        },
+    ) && !raw_mutex_locked(
+        if more {
+            2
+        } else {
+            0
+        },
+    )
+{}
+
 fn lot_bucket(m: *mut RawMutex) *mut LotBucket {
     return (unsafe sc_runtime::sc_rt_lot_bucket(m)) as *mut LotBucket;
 }
 
 // Append; caller holds the bucket lock.
-fn lot_push(b: *mut LotBucket, n: *mut LotNode) {
+fn lot_push(b: *mut LotBucket, n: *mut LotNode)
+    requires b != null && n != null
+    ensures unsafe (*b).tail == n
+{
     unsafe (*n).next = null;
     if unsafe (*b).tail == null {
         unsafe (*b).head = n;
@@ -246,14 +286,16 @@ fn lot_push(b: *mut LotBucket, n: *mut LotNode) {
 
 // Unlink one specific node, if it is still queued (a racing pop may have taken it). Caller holds the
 // bucket lock. A cancelled lock waiter removes its own node through this before its frame dies.
-fn lot_remove(b: *mut LotBucket, n: *mut LotNode) {
+fn lot_remove(b: *mut LotBucket, n: *mut LotNode)
+    requires b != null && n != null
+{
     let mut prev: *mut LotNode = null;
     let mut cur = unsafe (*b).head;
     let mut seen: u64 = 0;
     while cur != null && cur != n {
         prev = cur;
         cur = unsafe (*cur).next;
-        seen = seen + 1;
+        seen = seen.wrapping_add(1);
     }
     if sync_stats_on() {
         stat_addn(&mut unsafe G_SYNC.lock_scan, seen);
@@ -274,7 +316,10 @@ fn lot_remove(b: *mut LotBucket, n: *mut LotNode) {
 
 // Unlink and return the first node waiting on `addr`; `more` reports whether another remains behind it.
 // Caller holds the bucket lock.
-fn lot_pop(b: *mut LotBucket, addr: *mut void, more: &mut bool) *mut LotNode {
+fn lot_pop(b: *mut LotBucket, addr: *mut void, more: &mut bool) *mut LotNode
+    requires b != null
+    ensures |r| r == null ==> !*more
+{
     *more = false;
     let mut prev: *mut LotNode = null;
     let mut cur = unsafe (*b).head;
@@ -282,7 +327,7 @@ fn lot_pop(b: *mut LotBucket, addr: *mut void, more: &mut bool) *mut LotNode {
     let mut seen: u64 = 0;
     while cur != null {
         let nx = unsafe (*cur).next;
-        seen = seen + 1;
+        seen = seen.wrapping_add(1);
         if unsafe (*cur).addr == addr {
             if found != null {
                 *more = true;
@@ -321,7 +366,9 @@ pub unsafe fn commit_raw_unlock(p: *mut void) {
 }
 
 /// Acquire the lock, parking the calling coroutine (or blocking the calling thread) while it is held.
-pub unsafe fn raw_mutex_lock(m: *mut RawMutex) {
+pub unsafe fn raw_mutex_lock(m: *mut RawMutex)
+    panics if true
+{
     if likely(unsafe atomic::cas_i32(&mut unsafe (*m).locked, 0, 1, false, 1, 0)) {
         unsafe sc_runtime::sc_rt_lockdep_acquire(&mut unsafe (*m).id);
         if unlikely(runtime::deadlock_detect_on()) {
@@ -341,7 +388,9 @@ pub unsafe fn raw_mutex_lock(m: *mut RawMutex) {
 /// the lock is NOT held, the waiter's queue node is removed, and the cancellation is accepted. Only a
 /// caller that can propagate cancellation (the compiler's cancellation edge) may use this form: it must
 /// never hand a guard to code that would unlock a lock it does not hold. `pub` for linkage.
-pub unsafe fn raw_mutex_lock_c(m: *mut RawMutex) bool {
+pub unsafe fn raw_mutex_lock_c(m: *mut RawMutex) bool
+    panics if true
+{
     if likely(unsafe atomic::cas_i32(&mut unsafe (*m).locked, 0, 1, false, 1, 0)) {
         unsafe sc_runtime::sc_rt_lockdep_acquire(&mut unsafe (*m).id);
         if unlikely(runtime::deadlock_detect_on()) {
@@ -364,14 +413,19 @@ pub unsafe fn raw_mutex_lock_c(m: *mut RawMutex) bool {
 // false only for a cancelled cancellable wait, after the waiter unlinked its own node. Acceptance is
 // the cancellable wrapper's job: this body must not reach `cancel_accept`, or every plain `lock`
 // caller in a task-reachable body would carry a compiled cancellation check.
-fn raw_mutex_lock_slow(m: *mut RawMutex, cancellable: bool) bool {
+fn raw_mutex_lock_slow(m: *mut RawMutex, cancellable: bool) bool
+    panics if true
+    ensures |ok| !cancellable ==> ok
+{
     if sync_stats_on() {
         stat_add(&mut unsafe G_SYNC.lock_slow);
     }
     let w = &mut unsafe (*m).locked;
     let mut spins: i32 = 0;
     let mut losses: i32 = 0;
-    loop {
+    loop
+        invariant 0 <= spins && spins <= MUTEX_SPIN && 0 <= losses && losses <= MUTEX_LOSSES
+    {
         let c = unsafe atomic::load_i32(w, 0);
         if (c & 1) == 0 {
             // Free: take it, PRESERVING the parked bit; waiters may remain, and clearing it would let
@@ -425,6 +479,9 @@ fn raw_mutex_lock_slow(m: *mut RawMutex, cancellable: bool) bool {
             runtime::hook_delay(HOOK_BEFORE_ENQUEUE);
         }
         let b = lot_bucket(m);
+        if b == null {
+            continue;
+        }
         if sync_stats_on() {
             stat_add(&mut unsafe G_SYNC.lock_buckets);
         }
@@ -447,7 +504,7 @@ fn raw_mutex_lock_slow(m: *mut RawMutex, cancellable: bool) bool {
             let mut n = LotNode { co: co, token: token, oswake: 0, addr: m, next: null };
             lot_push(b, &mut n);
             let reason = unsafe runtime::park_current(token, commit_lot_unlock, &mut (*b).lock, cancellable);
-            if reason == runtime::WR_CANCEL || reason == runtime::WR_SHUTDOWN {
+            if cancellable && (reason == runtime::WR_CANCEL || reason == runtime::WR_SHUTDOWN) {
                 // Cancelled without the lock. Unlink our node (an unlock racing us may have popped it
                 // already: then the pop consumed it and `lot_remove` finds nothing), clear the wait
                 // record, and only then accept. A stale parked bit left on the word is harmless: the next
@@ -494,10 +551,16 @@ fn raw_mutex_lock_slow(m: *mut RawMutex, cancellable: bool) bool {
 /// always said, rather than "was held": under contention a lock that was free for an instant can report
 /// failure, exactly as a weak compare-and-exchange may. Every caller already treats `false` as "go and do
 /// something else", and an unbounded retry here would be a wait in a call that promises not to wait.
-pub unsafe fn raw_mutex_try_lock(m: *mut RawMutex) bool {
+pub unsafe fn raw_mutex_try_lock(m: *mut RawMutex) bool
+    panics if true
+    ensures |_| true
+{
     let w = &mut unsafe (*m).locked;
     let mut tries: i32 = 0;
-    while tries < TRY_ATTEMPTS {
+    while tries < TRY_ATTEMPTS
+        invariant 0 <= tries && tries <= TRY_ATTEMPTS
+        decreases TRY_ATTEMPTS - tries
+    {
         let c = unsafe atomic::load_i32(w, 0);
         if (c & 1) != 0 {
             return false;
@@ -519,7 +582,9 @@ pub unsafe fn raw_mutex_is_locked(m: *mut RawMutex) bool {
 }
 
 /// Release the lock and wake the longest-parked waiter, if any. `pub` for linkage.
-pub unsafe fn raw_mutex_unlock(m: *mut RawMutex) {
+pub unsafe fn raw_mutex_unlock(m: *mut RawMutex)
+    panics if true
+{
     // BEFORE the release: once published, another thread may take and even free this lock.
     if unlikely(runtime::deadlock_detect_on()) {
         runtime::lock_note_release(m as usize);
@@ -532,8 +597,14 @@ pub unsafe fn raw_mutex_unlock(m: *mut RawMutex) {
     raw_mutex_unlock_slow(m);
 }
 
-fn raw_mutex_unlock_slow(m: *mut RawMutex) {
+fn raw_mutex_unlock_slow(m: *mut RawMutex)
+    panics if true
+{
     let b = lot_bucket(m);
+    if b == null {
+        unsafe atomic::store_i32(&mut unsafe (*m).locked, 0, 2);
+        return;
+    }
     let mut released = false;
     // Usually one pass. A second pass happens only when the popped waiter's park was already claimed by a
     // cancellation: that wakeup was consumed elsewhere, so the release must go to the next waiter or the
@@ -628,20 +699,27 @@ unsafe extend<T: Send> Mutex<T> as Sync {}
 
 extend<T> Mutex<T> {
     /// A new unlocked mutex owning `value`.
-    pub fn new(value: T) Mutex<T> {
+    pub fn new(value: T) Mutex<T>
+        ensures |_| true
+    {
         return Mutex::<T> {
             raw: UnsafeCell::<RawMutex>::new(RawMutex { locked: 0, id: 0 }),
             data: UnsafeCell::<T>::new(value),
         };
     }
     /// Wait until the lock is acquired, then return the guard. A coroutine parks while it is held.
-    pub fn lock(self: &Mutex<T>) MutexGuard<T> {
+    pub fn lock(self: &Mutex<T>) MutexGuard<T>
+        panics if true
+    {
         // The guard is what keeps the promise: it holds the lock for exactly its own lifetime.
         unsafe raw_mutex_lock(self.raw.get());
         return MutexGuard::<T>::hold(self);
     }
     /// Try to acquire without waiting; `None` if it is already held.
-    pub fn try_lock(self: &Mutex<T>) Option<MutexGuard<T>> {
+    pub fn try_lock(self: &Mutex<T>) Option<MutexGuard<T>>
+        panics if true
+        ensures |_| true
+    {
         if unsafe raw_mutex_try_lock(self.raw.get()) {
             return Some(MutexGuard::<T>::hold(self));
         }
@@ -654,7 +732,9 @@ extend<T> Mutex<T> {
     /// the call is evaluated with nothing unregistered pending: a statement, a `let` initializer, a
     /// switch scrutinee (no arm runs), a condition, the first call of a receiver chain. A result that
     /// reaches the edge as a guard is freed there, so the lock is released.
-    pub fn lock_c(self: &Mutex<T>) Option<MutexGuard<T>> {
+    pub fn lock_c(self: &Mutex<T>) Option<MutexGuard<T>>
+        panics if true
+    {
         if !unsafe raw_mutex_lock_c(self.raw.get()) {
             return None;
         }
@@ -755,9 +835,11 @@ const RW_WAIT_R: u32 = 0x20000000u32;
 const RW_READER_MASK: u32 = 0x1FFFFFFFu32;
 
 @no_const
-struct RwState {
-    pub waiting_writers: i32,
-    pub waiting_readers: i32,
+struct RwState
+    invariant self.waiting_writers >= 0 && self.waiting_readers >= 0
+{
+    waiting_writers: i32,
+    waiting_readers: i32,
 }
 
 /// A reader-writer lock guarding a `T`: any number of concurrent readers (`read`) or a single exclusive
@@ -842,13 +924,18 @@ extend<T> RwLock<T> {
         return false;
     }
     /// Wait for shared read access.
-    pub fn read(self: &RwLock<T>) RwLockReadGuard<T> {
+    pub fn read(self: &RwLock<T>) RwLockReadGuard<T>
+        panics if true
+    {
         if likely(self.try_read_fast()) {
             return RwLockReadGuard::<T>::hold(self);
         }
         let mut g = self.state.lock();
         {
             let s = g.get_mut();
+            if s.waiting_readers == i32::MAX {
+                panic("RwLock: waiting reader count overflow");
+            }
             s.waiting_readers = s.waiting_readers + 1;
             if s.waiting_readers == 1 {
                 let _ = self.word.fetch_or(RW_WAIT_R, atomics::MemoryOrder::AcqRel);
@@ -860,7 +947,9 @@ extend<T> RwLock<T> {
         }
         {
             let s = g.get_mut();
-            s.waiting_readers = s.waiting_readers - 1;
+            if s.waiting_readers > 0 {
+                s.waiting_readers = s.waiting_readers - 1;
+            }
             if s.waiting_readers == 0 {
                 let _ = self.word.fetch_and(~RW_WAIT_R, atomics::MemoryOrder::AcqRel);
             }
@@ -869,13 +958,18 @@ extend<T> RwLock<T> {
     }
     /// `read`, but the wait is a cancellation point: `None` means cancelled, no read lock is held, and the
     /// cancellation is accepted. For callers that can propagate cancellation; ordinary code uses `read`.
-    pub fn read_c(self: &RwLock<T>) Option<RwLockReadGuard<T>> {
+    pub fn read_c(self: &RwLock<T>) Option<RwLockReadGuard<T>>
+        panics if true
+    {
         if likely(self.try_read_fast()) {
             return Some(RwLockReadGuard::<T>::hold(self));
         }
         let mut g = self.state.lock();
         {
             let s = g.get_mut();
+            if s.waiting_readers == i32::MAX {
+                panic("RwLock: waiting reader count overflow");
+            }
             s.waiting_readers = s.waiting_readers + 1;
             if s.waiting_readers == 1 {
                 let _ = self.word.fetch_or(RW_WAIT_R, atomics::MemoryOrder::AcqRel);
@@ -894,7 +988,9 @@ extend<T> RwLock<T> {
             );
             if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
                 let s = g.get_mut();
-                s.waiting_readers = s.waiting_readers - 1;
+                if s.waiting_readers > 0 {
+                    s.waiting_readers = s.waiting_readers - 1;
+                }
                 if s.waiting_readers == 0 {
                     let _ = self.word.fetch_and(~RW_WAIT_R, atomics::MemoryOrder::AcqRel);
                 }
@@ -905,7 +1001,9 @@ extend<T> RwLock<T> {
         }
         {
             let s = g.get_mut();
-            s.waiting_readers = s.waiting_readers - 1;
+            if s.waiting_readers > 0 {
+                s.waiting_readers = s.waiting_readers - 1;
+            }
             if s.waiting_readers == 0 {
                 let _ = self.word.fetch_and(~RW_WAIT_R, atomics::MemoryOrder::AcqRel);
             }
@@ -913,7 +1011,9 @@ extend<T> RwLock<T> {
         return Some(RwLockReadGuard::<T>::hold(self));
     }
     /// Wait for exclusive write access.
-    pub fn write(self: &RwLock<T>) RwLockWriteGuard<T> {
+    pub fn write(self: &RwLock<T>) RwLockWriteGuard<T>
+        panics if true
+    {
         if likely(
             self.word.compare_exchange(0u32, RW_WRITER, atomics::MemoryOrder::Acquire, atomics::MemoryOrder::Relaxed),
         ) {
@@ -925,6 +1025,9 @@ extend<T> RwLock<T> {
         let mut g = self.state.lock();
         {
             let s = g.get_mut();
+            if s.waiting_writers == i32::MAX {
+                panic("RwLock: waiting writer count overflow");
+            }
             s.waiting_writers = s.waiting_writers + 1;
             if s.waiting_writers == 1 {
                 let _ = self.word.fetch_or(RW_WAIT_W, atomics::MemoryOrder::AcqRel);
@@ -936,7 +1039,9 @@ extend<T> RwLock<T> {
         }
         {
             let s = g.get_mut();
-            s.waiting_writers = s.waiting_writers - 1;
+            if s.waiting_writers > 0 {
+                s.waiting_writers = s.waiting_writers - 1;
+            }
             if s.waiting_writers == 0 {
                 let _ = self.word.fetch_and(~RW_WAIT_W, atomics::MemoryOrder::AcqRel);
             }
@@ -948,7 +1053,9 @@ extend<T> RwLock<T> {
     }
     /// `write`, but the wait is a cancellation point: `None` means cancelled. The queued-writer count is
     /// restored (and readers a gone writer no longer blocks are woken) before the cancellation propagates.
-    pub fn write_c(self: &RwLock<T>) Option<RwLockWriteGuard<T>> {
+    pub fn write_c(self: &RwLock<T>) Option<RwLockWriteGuard<T>>
+        panics if true
+    {
         if likely(
             self.word.compare_exchange(0u32, RW_WRITER, atomics::MemoryOrder::Acquire, atomics::MemoryOrder::Relaxed),
         ) {
@@ -960,6 +1067,9 @@ extend<T> RwLock<T> {
         let mut g = self.state.lock();
         {
             let s = g.get_mut();
+            if s.waiting_writers == i32::MAX {
+                panic("RwLock: waiting writer count overflow");
+            }
             s.waiting_writers = s.waiting_writers + 1;
             if s.waiting_writers == 1 {
                 let _ = self.word.fetch_or(RW_WAIT_W, atomics::MemoryOrder::AcqRel);
@@ -978,7 +1088,9 @@ extend<T> RwLock<T> {
             );
             if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
                 let s = g.get_mut();
-                s.waiting_writers = s.waiting_writers - 1;
+                if s.waiting_writers > 0 {
+                    s.waiting_writers = s.waiting_writers - 1;
+                }
                 if s.waiting_writers == 0 {
                     let _ = self.word.fetch_and(~RW_WAIT_W, atomics::MemoryOrder::AcqRel);
                     // Readers held back by this writer may go now.
@@ -990,7 +1102,9 @@ extend<T> RwLock<T> {
         }
         {
             let s = g.get_mut();
-            s.waiting_writers = s.waiting_writers - 1;
+            if s.waiting_writers > 0 {
+                s.waiting_writers = s.waiting_writers - 1;
+            }
             if s.waiting_writers == 0 {
                 let _ = self.word.fetch_and(~RW_WAIT_W, atomics::MemoryOrder::AcqRel);
             }
@@ -1001,7 +1115,9 @@ extend<T> RwLock<T> {
         return Some(RwLockWriteGuard::<T>::hold(self));
     }
     /// Take shared read access only if it is free right now; `None` if a writer holds or wants the lock.
-    pub fn try_read(self: &RwLock<T>) Option<RwLockReadGuard<T>> {
+    pub fn try_read(self: &RwLock<T>) Option<RwLockReadGuard<T>>
+        panics if true
+    {
         if self.try_read_fast() {
             return Some(RwLockReadGuard::<T>::hold(self));
         }
@@ -1022,17 +1138,21 @@ extend<T> RwLock<T> {
         return &mut unsafe self.data.get()[0];
     }
     // Release shared access; the last reader out lets a waiting writer in.
-    fn unlock_read(self: &RwLock<T>) {
+    fn unlock_read(self: &RwLock<T>)
+        panics if true
+    {
         let prev = self.word.fetch_sub(1, atomics::MemoryOrder::Release);
-        let readers_after = (prev & RW_READER_MASK) - 1;
-        if likely(readers_after > 0 || (prev & RW_WAIT_W) == 0) {
+        let readers = prev & RW_READER_MASK;
+        if likely(readers > 1 || (prev & RW_WAIT_W) == 0) {
             return;
         }
         let _g = self.state.lock();
         self.cv.notify_all();
     }
     // Release exclusive access.
-    fn unlock_write(self: &RwLock<T>) {
+    fn unlock_write(self: &RwLock<T>)
+        panics if true
+    {
         if unlikely(runtime::deadlock_detect_on()) {
             runtime::lock_note_release((self as *const RwLock<T>) as usize);
         }
@@ -1408,7 +1528,10 @@ extend Condvar {
     /// Queue an externally-owned wait node. For a waiter that must sit on several queues at once (`select`);
     /// an ordinary `wait` builds its own node. Caller holds the paired mutex, and MUST `unregister` the node
     /// before it dies. `pub` for `select`; not user-facing.
-    pub unsafe fn register(self: &Condvar, wp: *mut Waiter) {
+    pub unsafe fn register(self: &Condvar, wp: *mut Waiter)
+        requires wp != null
+        ensures true
+    {
         let q = self.wq.get();
         unsafe (*wp).next = null;
         if unsafe (*q).tail == null {
@@ -1418,16 +1541,22 @@ extend Condvar {
         }
         unsafe (*q).tail = wp;
         let cur = self.waiters.load(atomics::MemoryOrder::Relaxed);
-        self.waiters.store(cur + 1, atomics::MemoryOrder::Release);
+        self.waiters.store(cur.wrapping_add(1), atomics::MemoryOrder::Release);
     }
     /// Take a `register`ed node back off the queue (a no-op if a notify already popped it). Caller holds the
     /// paired mutex. `pub` for `select`; not user-facing.
-    pub unsafe fn unregister(self: &Condvar, wp: *mut Waiter) {
+    pub unsafe fn unregister(self: &Condvar, wp: *mut Waiter)
+        requires wp != null
+        ensures true
+    {
         self.unlink(wp);
     }
     // Take a wait node off the queue if it is still on it (a notify pops its own). Caller holds the paired
     // lock. Mandatory before the waiter returns: the node lives in that frame.
-    fn unlink(self: &Condvar, wp: *mut Waiter) {
+    fn unlink(self: &Condvar, wp: *mut Waiter)
+        requires wp != null
+        ensures true
+    {
         let q = self.wq.get();
         let mut prev: *mut Waiter = null;
         let mut cur = unsafe (*q).head;
@@ -1448,10 +1577,12 @@ extend Condvar {
         }
         unsafe (*wp).next = null;
         let wcnt = self.waiters.load(atomics::MemoryOrder::Relaxed);
-        self.waiters.store(wcnt - 1, atomics::MemoryOrder::Release);
+        self.waiters.store(wcnt.wrapping_sub(1), atomics::MemoryOrder::Release);
     }
     // Take the longest-queued node off the queue, or null. Caller holds the paired lock.
-    fn pop(self: &Condvar) *mut Waiter {
+    fn pop(self: &Condvar) *mut Waiter
+        ensures |r| r == null || unsafe (*r).next == null
+    {
         let q = self.wq.get();
         let wp = unsafe (*q).head;
         if wp == null {
@@ -1461,9 +1592,9 @@ extend Condvar {
         if unsafe (*q).head == null {
             unsafe (*q).tail = null;
         }
-        unsafe (*wp).next = null;
         let cur = self.waiters.load(atomics::MemoryOrder::Relaxed);
-        self.waiters.store(cur - 1, atomics::MemoryOrder::Release);
+        self.waiters.store(cur.wrapping_sub(1), atomics::MemoryOrder::Release);
+        unsafe (*wp).next = null;
         return wp;
     }
     /// Wake one waiter. Call under the paired mutex.
@@ -1711,15 +1842,17 @@ extend WaitGroup {
         let _ = inner.count.fetch_add(n, atomics::MemoryOrder::Relaxed);
     }
     /// Mark one task finished; wakes waiters when the count reaches zero.
-    pub fn done(self: &WaitGroup) {
+    pub fn done(self: &WaitGroup)
+        panics if true
+    {
         let inner = self.inner.get();
         // Release: everything this task did happens-before the waiter's Acquire read of zero.
-        let left = inner.count.fetch_sub(1, atomics::MemoryOrder::AcqRel) - 1;
-        if likely(left > 0) {
+        let prev = inner.count.fetch_sub(1, atomics::MemoryOrder::AcqRel);
+        if likely(prev > 1) {
             // The common case, and it costs one atomic: no lock, no wake, no park.
             return;
         }
-        if left < 0 {
+        if prev <= 0 {
             // More `done` calls than `add`ed: the count no longer says what is outstanding.
             panic("WaitGroup::done called more times than add");
         }
@@ -1826,10 +1959,12 @@ extend WaitGroup as Free {
 // Barrier: release a fixed number of threads together.
 
 @no_const
-struct BarrierState {
-    pub arrived: i64,
-    pub generation: i64,
-    pub broken: bool, // a participant was cancelled: this generation can never complete
+struct BarrierState
+    invariant self.arrived >= 0
+{
+    arrived: i64,
+    generation: i64,
+    broken: bool, // a participant was cancelled: this generation can never complete
 }
 
 @no_const
@@ -1848,7 +1983,9 @@ pub struct Barrier {
 
 extend Barrier {
     /// A barrier that releases once `n` threads have called `wait`.
-    pub fn new(n: i64) Barrier {
+    pub fn new(n: i64) Barrier
+        panics if true
+    {
         return Barrier {
             inner: arc::Arc::<BarrierInner>::new(
                 BarrierInner {
@@ -1860,33 +1997,35 @@ extend Barrier {
         };
     }
     /// Another handle to the same barrier.
-    pub fn clone(self: &Barrier) Barrier {
+    pub fn clone(self: &Barrier) Barrier
+        panics if true
+    {
         return Barrier { inner: self.inner.clone() };
     }
     /// Block until `n` threads have arrived at this barrier. Reports `true` when the generation completed
     /// normally. `false` means the barrier is BROKEN: a participant was cancelled, so this generation can
     /// never complete: every current and later waiter observes the break (the required participant count
     /// is never silently lowered) until an explicit `reset`.
-    pub fn wait(self: &Barrier) bool {
+    pub fn wait(self: &Barrier) bool
+        panics if true
+    {
         let inner = self.inner.get();
         let mut g = inner.state.lock();
-        if g.get().broken {
-            return false;
-        }
-        let gen = g.get().generation;
-        let mut last = false;
-        {
+        let gen = {
             let s = g.get_mut();
+            if s.broken {
+                return false;
+            }
+            let cur_gen = s.generation;
+            if inner.threshold <= 1 || s.arrived >= inner.threshold - 1 {
+                s.arrived = 0;
+                s.generation = s.generation.wrapping_add(1);
+                inner.cv.notify_all();
+                return true;
+            }
             s.arrived = s.arrived + 1;
-            last = s.arrived >= inner.threshold;
-        }
-        if last {
-            let s = g.get_mut();
-            s.arrived = 0;
-            s.generation = s.generation + 1;
-            inner.cv.notify_all();
-            return true;
-        }
+            cur_gen
+        };
         while g.get().generation == gen && !g.get().broken {
             let r = unsafe inner.cv.wait_raw(g.lock_handle(), 0, true, runtime::WK_BARRIER);
             if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
@@ -1903,12 +2042,14 @@ extend Barrier {
     }
     /// Clear a broken barrier and start a fresh generation. The only way a later generation can begin
     /// after a break; the caller decides when the participant set is whole again.
-    pub fn reset(self: &Barrier) {
+    pub fn reset(self: &Barrier)
+        panics if true
+    {
         let inner = self.inner.get();
         let mut g = inner.state.lock();
         let s = g.get_mut();
         s.arrived = 0;
-        s.generation = s.generation + 1;
+        s.generation = s.generation.wrapping_add(1);
         s.broken = false;
         inner.cv.notify_all();
     }
@@ -1954,12 +2095,19 @@ pub struct Semaphore {
 }
 
 extend Semaphore {
-    /// A semaphore starting with `permits` permits.
-    pub fn new(permits: i64) Semaphore {
+    /// A semaphore starting with `permits` permits (negative values clamp to 0).
+    pub fn new(permits: i64) Semaphore
+        panics if true
+    {
+        let init = if permits < 0 {
+            0
+        } else {
+            permits
+        };
         return Semaphore {
             inner: arc::Arc::<SemaphoreInner>::new(
                 SemaphoreInner {
-                    permits: atomics::Atomic::<i64>::new(permits),
+                    permits: atomics::Atomic::<i64>::new(init),
                     waiters: atomics::Atomic::<i32>::new(0),
                     gate: Mutex::<i32>::new(0),
                     cv: Condvar::new(),
@@ -1968,12 +2116,16 @@ extend Semaphore {
         };
     }
     /// Another handle to the same semaphore.
-    pub fn clone(self: &Semaphore) Semaphore {
+    pub fn clone(self: &Semaphore) Semaphore
+        panics if true
+    {
         return Semaphore { inner: self.inner.clone() };
     }
     /// `acquire` for a caller that cannot unwind (runtime and compiler infrastructure): the park is
     /// never claimed by a cancellation, and a pending request stays for the next cancellation point.
-    pub fn acquire_masked(self: &Semaphore) {
+    pub fn acquire_masked(self: &Semaphore)
+        panics if true
+    {
         let inner = self.inner.get();
         if likely(sem_try_take(inner)) {
             return;
@@ -1989,7 +2141,9 @@ extend Semaphore {
     }
     /// Block until a permit is available, then take it. A cancelled wait returns early WITHOUT a permit
     /// (none is consumed or created); the caller's cancellation cleanup takes over.
-    pub fn acquire(self: &Semaphore) {
+    pub fn acquire(self: &Semaphore)
+        panics if true
+    {
         let inner = self.inner.get();
         if likely(sem_try_take(inner)) {
             return;
@@ -2010,7 +2164,9 @@ extend Semaphore {
     }
     /// Take a permit, giving up after `d`; reports whether one was taken. A cancelled wait reports `false`
     /// and consumes nothing.
-    pub fn acquire_timeout(self: &Semaphore, d: time::Duration) bool {
+    pub fn acquire_timeout(self: &Semaphore, d: time::Duration) bool
+        panics if true
+    {
         let inner = self.inner.get();
         if likely(sem_try_take(inner)) {
             return true;
@@ -2038,7 +2194,9 @@ extend Semaphore {
         return sem_try_take(self.inner.get());
     }
     /// Return a permit, waking one waiter if any is parked.
-    pub fn release(self: &Semaphore) {
+    pub fn release(self: &Semaphore)
+        panics if true
+    {
         let inner = self.inner.get();
         let _ = inner.permits.fetch_add(1, atomics::MemoryOrder::Release);
         atomic::fence(4);

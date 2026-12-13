@@ -232,7 +232,10 @@ extend<A: Allocator> PoolState<A> {
     }
 
     // The chunks class `i` requested.
-    const fn class_chunks(self: &Self, i: usize) usize {
+    const fn class_chunks(self: &Self, i: usize) usize
+        requires i < CLASS_COUNT
+        panics if false
+    {
         return switch i {
             0 => self.c0.chunk_count(),
             1 => self.c1.chunk_count(),
@@ -355,7 +358,9 @@ extend<A: Allocator> PoolState<A> {
 
 extend<A: Allocator> Pool<A> {
     /// An empty pool whose chunks come from `upstream`; it requests nothing before the first `alloc`.
-    pub const fn new_in(upstream: A) Pool<A> {
+    pub const fn new_in(upstream: A) Pool<A>
+        panics if false
+    {
         let st = PoolState::<A> {
             c0: cls::PoolClass::<0>::empty(),
             c1: cls::PoolClass::<1>::empty(),
@@ -376,29 +381,39 @@ extend<A: Allocator> Pool<A> {
 
     /// The allocator handle for containers. Every copy borrows the pool: it cannot be released, moved or
     /// freed while a handle is live.
-    pub const fn allocator(self: &Pool<A>) PoolAlloc<A> {
+    pub const fn allocator(self: &Pool<A>) PoolAlloc<A>
+        panics if false
+    {
         return PoolAlloc::<A> { state: self.state.get() };
     }
 
     /// Return every chunk upstream: every pooled block becomes invalid. O(chunks).
-    pub const fn release(self: &mut Pool<A>) {
+    pub const fn release(self: &mut Pool<A>)
+        panics if true
+    {
         unsafe (*self.state.get()).release();
     }
 
     /// Bytes of the chunks the pool holds for its size classes.
-    pub const fn bytes_reserved(self: &Pool<A>) usize {
+    pub const fn bytes_reserved(self: &Pool<A>) usize
+        panics if false
+    {
         return self.state.get_ref().reserved;
     }
 
     /// Bytes of the live blocks above `POOL_BLOCK_SIZE_MAX`, which the upstream allocator serves.
-    pub const fn bytes_unpooled(self: &Pool<A>) usize {
+    pub const fn bytes_unpooled(self: &Pool<A>) usize
+        panics if false
+    {
         return self.state.get_ref().unpooled;
     }
 }
 
 extend<A: Allocator + Default> Pool<A> {
     /// An empty pool over a default-constructed upstream allocator.
-    pub fn new() Pool<A> {
+    pub fn new() Pool<A>
+        panics if false
+    {
         return Pool::<A>::new_in(A::default());
     }
 }

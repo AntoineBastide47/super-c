@@ -386,37 +386,7 @@ const fn scan_hint(lp: *const u32, cs: usize, ce: usize, vp: *const u8, nl: u32)
     }
     let mut free = NONE;
     let mut nfree: u32 = 0;
-    let mut q = cs;
-    if ce - q >= 4 {
-        let val_s = unsafe Slice::<u8> { ptr: vp, len: nl as usize };
-        let all4 = Mask::<4>::splat(true);
-        let z8 = Simd::<u8, 4>::splat(0);
-        let one8 = Simd::<u8, 4>::splat(1);
-        while q + 4 <= ce {
-            let ls = unsafe simd::load_unaligned::<u32, 4>(lp + q);
-            if unlikely(simd::reduce_max(ls) >= nl) {
-                return HINT_SAT;
-            }
-            let vs = unsafe simd::gather_unchecked::<u8, u32, 4>(val_s, ls, all4, z8);
-            if unlikely(vs.equal(one8).any()) {
-                return HINT_SAT;
-            }
-            let mut um = vs.equal(z8).to_bits();
-            while um != 0 {
-                let lane = um.trailing_zeros();
-                um &= um - 1;
-                let l = ls[lane];
-                let is_u = l != free;
-                free = pick(is_u, l, free);
-                nfree += is_u as u32;
-            }
-            if unlikely(nfree > 1) {
-                return HINT_SAT;
-            }
-            q += 4;
-        }
-    }
-    while q < ce {
+    for q in cs..ce {
         let l = unsafe lp[q];
         if unlikely(l >= nl) {
             return HINT_SAT;
@@ -428,7 +398,9 @@ const fn scan_hint(lp: *const u32, cs: usize, ce: usize, vp: *const u8, nl: u32)
         let is_u = v == 0 && l != free;
         free = pick(is_u, l, free);
         nfree += is_u as u32;
-        q += 1;
+        if unlikely(nfree > 1) {
+            return HINT_SAT;
+        }
     }
     return pick(nfree > 1, HINT_SAT, free);
 }
@@ -511,7 +483,7 @@ extend Lrat {
             self.val.resize_default(nl);
         }
         if unlikely(nlits > self.touched.len()) {
-            self.touched.resize_default(nlits.max(self.touched.len() * 2).max(64));
+            vec_grow_zero_u32(&mut self.touched, nlits.max(self.touched.len() * 2).max(64));
         }
         let vp = self.val.as_mut_ptr();
         let tp = self.touched.as_mut_ptr();
@@ -582,7 +554,7 @@ extend Lrat {
         let rl = res as usize;
         if unsafe vp[rl] == 0 {
             if unlikely(self.touched_len >= self.touched.len()) {
-                self.touched.resize_default((self.touched.len() * 2).max(64));
+                vec_grow_zero_u32(&mut self.touched, (self.touched.len() * 2).max(64));
             }
             unsafe vp[rl] = 1;
             unsafe vp[rl ^ 1] = 2;
@@ -608,8 +580,7 @@ extend Lrat {
             self.ok = false;
             return false;
         }
-        self.cl_lits.resize_default(start + nlits);
-        simd_copy_u32(unsafe (self.cl_lits.as_mut_ptr() + start), lits, nlits);
+        self.cl_lits.extend_from_slice(unsafe Slice::<u32> { ptr: lits, len: nlits });
         self.spans.push(start as u64 << 32 | nlits as u64);
         return true;
     }
@@ -803,19 +774,8 @@ extend Lrat {
         let n = self.touched_len;
         let tp = self.touched.as_ptr();
         let vp16 = self.val.as_mut_ptr() as *mut u16;
-        let val_u16 = unsafe SliceMut::<u16> { ptr: vp16, len: self.val.len() >> 1 };
-        let all4 = Mask::<4>::splat(true);
-        let one4 = Simd::<u32, 4>::splat(1);
-        let z16 = Simd::<u16, 4>::splat(0);
-        let mut j: usize = 0;
-        while j + 4 <= n {
-            let ls = unsafe simd::load_unaligned::<u32, 4>(tp + j);
-            simd::scatter::<u16, u32, 4>(val_u16, ls.wrapping_shr(one4), all4, z16);
-            j += 4;
-        }
-        while j < n {
+        for j in 0..n {
             unsafe vp16[(unsafe tp[j] >> 1) as usize] = 0u16;
-            j += 1;
         }
         self.touched_len = 0;
     }
@@ -844,9 +804,12 @@ pub(package) struct Kernel {
     sub_stamp: Vector<u16>,
     sub_bits: Vector<u8>,
     sub_now: u16,
-    // The lemmas by their least literal (`subsumed`, intrusive list in `lwatch`); the first lemma
+    // The lemmas by their greatest literal (`subsumed`, intrusive list in `lwatch`); the first lemma
     // of the current refutation, and the earlier ones it used (`seal`).
     lwatch_head: HashU64U32,
+    lwatch_bm0: u64,
+    lwatch_bm1: u64,
+    lwatch_min_len: usize,
     call0: u32,
     lused: Vector<u32>,
     lused_stamp: Vector<u16>,
@@ -1017,6 +980,9 @@ extend Kernel {
             lems: Vector::<u64>::new(),
             lwatch: Vector::<LemmaWatch>::new(),
             lwatch_head: HashU64U32::new(),
+            lwatch_bm0: 0,
+            lwatch_bm1: 0,
+            lwatch_min_len: usize::MAX,
             call0: 0,
             lused: Vector::<u32>::new(),
             sk_on: false,
@@ -1036,7 +1002,7 @@ extend Kernel {
     }
 
     // Start a refutation. The lemmas of the earlier ones stay (`subsumed`), but past LEMMAS_KEPT.
-    pub(package) fn begin(self: &mut Self) {
+    pub(package) const fn begin(self: &mut Self) {
         if self.lwatch.len() > LEMMAS_KEPT || self.lems.len() > LEMMA_LITS_KEPT {
             self.forget();
         }
@@ -1044,7 +1010,7 @@ extend Kernel {
         self.lused.clear_copy();
         self.lused_now = self.lused_now.wrapping_add(1);
         if self.lused_now == 0 {
-            self.lused_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut self.lused_stamp);
             self.lused_now = 1;
         }
         self.sk_on = false;
@@ -1080,6 +1046,9 @@ extend Kernel {
         self.core_mark.clear_copy();
         self.seal_c.clear_copy();
         self.lwatch_head.clear();
+        self.lwatch_bm0 = 0;
+        self.lwatch_bm1 = 0;
+        self.lwatch_min_len = usize::MAX;
     }
 
     /// Drop every lemma and release genuinely oversized buffers between bodies.
@@ -1097,12 +1066,16 @@ extend Kernel {
         vec_decommit_keep(&mut self.st_scratch.lits, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.lems, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.have, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.sub_stamp, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.sub_bits, KEEP, VA_CAP);
-        self.sub_now = 0;
+        if self.sub_stamp.len() > 16384 {
+            vec_decommit_keep(&mut self.sub_stamp, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.sub_bits, KEEP, VA_CAP);
+            self.sub_now = 0;
+        }
         vec_decommit_keep(&mut self.lused, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.lused_stamp, KEEP, VA_CAP);
-        self.lused_now = 0;
+        if self.lused_stamp.len() > 16384 {
+            vec_decommit_keep(&mut self.lused_stamp, KEEP, VA_CAP);
+            self.lused_now = 0;
+        }
         vec_decommit_keep(&mut self.sk_hyps, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.blits, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.used, KEEP, VA_CAP);
@@ -1161,34 +1134,28 @@ extend Kernel {
         let mut m1: u64 = 0;
         let hp = self.have.as_ptr();
         let hlen = self.have.len();
-        let mul2 = Simd::<u64, 2>::splat(0x9e3779b97f4a7c15u64);
         let mut q: usize = 0;
-        while q + 2 <= hlen {
-            let hs = (unsafe simd::load_unaligned::<u64, 2>(hp + q)).wrapping_mul(mul2);
-            let h0 = hs[0];
-            let b0 = 1u64 << (h0 >> 58);
-            let hi0 = h0 >> 57 & 1;
-            m0 |= b0 & hi0.wrapping_sub(1);
-            m1 |= b0 & 0u64.wrapping_sub(hi0);
-            let h1 = hs[1];
-            let b1 = 1u64 << (h1 >> 58);
-            let hi1 = h1 >> 57 & 1;
-            m0 |= b1 & hi1.wrapping_sub(1);
-            m1 |= b1 & 0u64.wrapping_sub(hi1);
-            q += 2;
-        }
-        if q < hlen {
+        while q < hlen {
             let h = (unsafe hp[q]).wrapping_mul(0x9e3779b97f4a7c15u64);
             let bit = 1u64 << (h >> 58);
             let hi = h >> 57 & 1;
             m0 |= bit & hi.wrapping_sub(1);
             m1 |= bit & 0u64.wrapping_sub(hi);
+            q += 1;
         }
         self.lems.extend_copy(&self.have);
         let end = self.lems.len() as u32;
         let mut prev = NONE;
         if hlen != 0 {
-            let k0 = unsafe hp[0];
+            let k0 = unsafe hp[hlen - 1];
+            let kh = k0.wrapping_mul(0x9e3779b97f4a7c15u64);
+            let kbit = 1u64 << (kh >> 58);
+            let khi = kh >> 57 & 1;
+            self.lwatch_bm0 |= kbit & khi.wrapping_sub(1);
+            self.lwatch_bm1 |= kbit & 0u64.wrapping_sub(khi);
+            if hlen < self.lwatch_min_len {
+                self.lwatch_min_len = hlen;
+            }
             prev = (switch self.lwatch_head.get(&k0) {
                 Some(v) => *v,
                 None => NONE,
@@ -1203,34 +1170,14 @@ extend Kernel {
     pub(package) fn subsumed(self: &mut Self, lits: &Vector<u64>) bool {
         let nlem = self.lwatch.len();
         let n = lits.len();
-        if nlem == 0 || n == 0 {
+        if nlem == 0 || n == 0 || n < self.lwatch_min_len {
             return false;
         }
         let lp = lits.as_ptr();
         let mut hm0: u64 = 0;
         let mut hm1: u64 = 0;
-        let mut max_ti2 = Simd::<u64, 2>::splat(0);
-        let mul2 = Simd::<u64, 2>::splat(0x9e3779b97f4a7c15u64);
-        let sh3_2 = Simd::<u64, 2>::splat(3);
-        let mut i: usize = 0;
-        while i + 2 <= n {
-            let xs = unsafe simd::load_unaligned::<u64, 2>(lp + i);
-            max_ti2 = max_ti2.max(xs.wrapping_shr(sh3_2));
-            let hs = xs.wrapping_mul(mul2);
-            let h0 = hs[0];
-            let b0 = 1u64 << (h0 >> 58);
-            let hi0 = h0 >> 57 & 1;
-            hm0 |= b0 & hi0.wrapping_sub(1);
-            hm1 |= b0 & 0u64.wrapping_sub(hi0);
-            let h1 = hs[1];
-            let b1 = 1u64 << (h1 >> 58);
-            let hi1 = h1 >> 57 & 1;
-            hm0 |= b1 & hi1.wrapping_sub(1);
-            hm1 |= b1 & 0u64.wrapping_sub(hi1);
-            i += 2;
-        }
-        let mut max_ti: usize = simd::reduce_max(max_ti2) as usize;
-        if i < n {
+        let mut max_ti: usize = 0;
+        for i in 0..n {
             let x = unsafe lp[i];
             let ti = (x >> 3) as usize;
             if ti > max_ti {
@@ -1242,6 +1189,11 @@ extend Kernel {
             hm0 |= bit & hi.wrapping_sub(1);
             hm1 |= bit & 0u64.wrapping_sub(hi);
         }
+        let wbm0 = self.lwatch_bm0;
+        let wbm1 = self.lwatch_bm1;
+        if (hm0 & wbm0) == 0 && (hm1 & wbm1) == 0 {
+            return false;
+        }
         let not_hmask = u64x2::from_array([~hm0, ~hm1]);
         let lwp = self.lwatch.as_ptr();
         let lemp = self.lems.as_ptr();
@@ -1250,6 +1202,13 @@ extend Kernel {
         let mut found = false;
         for i in 0..n {
             let l0 = unsafe lp[i];
+            let lh = l0.wrapping_mul(0x9e3779b97f4a7c15u64);
+            let lbit = 1u64 << (lh >> 58);
+            let lhi = lh >> 57 & 1;
+            let hit = wbm0 & lbit & lhi.wrapping_sub(1) | wbm1 & lbit & 0u64.wrapping_sub(lhi);
+            if hit == 0 {
+                continue;
+            }
             let mut cur = switch self.lwatch_head.get(&l0) {
                 Some(v) => *v,
                 None => {
@@ -1273,12 +1232,12 @@ extend Kernel {
                     if !indexed {
                         self.sub_now = self.sub_now.wrapping_add(1);
                         if self.sub_now == 0 {
-                            self.sub_stamp.as_mut_slice().fill(0);
+                            zero_vec(&mut self.sub_stamp);
                             self.sub_now = 1;
                         }
                         now = self.sub_now;
                         if self.sub_stamp.len() <= max_ti {
-                            self.sub_stamp.resize_default(max_ti + 1);
+                            vec_grow_zero_u16(&mut self.sub_stamp, max_ti + 1);
                             self.sub_bits.resize_default(max_ti + 1);
                         }
                         let stp = self.sub_stamp.as_mut_ptr();
@@ -1299,54 +1258,12 @@ extend Kernel {
                     let slen = self.sub_stamp.len();
                     let stp = self.sub_stamp.as_ptr();
                     let btp = self.sub_bits.as_ptr();
-                    let mut q = s;
-                    if e - q >= 4 {
-                        let st_s = unsafe Slice::<u16> { ptr: stp, len: slen };
-                        let bt_s = unsafe Slice::<u8> { ptr: btp, len: slen };
-                        let all4 = Mask::<4>::splat(true);
-                        let now4 = Simd::<u16, 4>::splat(now);
-                        let z16 = Simd::<u16, 4>::splat(0);
-                        let z8 = Simd::<u8, 4>::splat(0);
-                        let one8 = Simd::<u8, 4>::splat(1);
-                        let slen64 = slen as u64;
-                        while q + 4 <= e {
-                            let t01 = unsafe simd::load_unaligned::<u64, 2>(lemp + q);
-                            let t23 = unsafe simd::load_unaligned::<u64, 2>(lemp + q + 2);
-                            let ti01 = t01.wrapping_shr(sh3_2);
-                            let ti23 = t23.wrapping_shr(sh3_2);
-                            if simd::reduce_max(ti01.max(ti23)) >= slen64 {
-                                all = false;
-                                break;
-                            }
-                            let idx = Simd::<u32, 4>::from_array(
-                                [ti01[0] as u32, ti01[1] as u32, ti23[0] as u32, ti23[1] as u32],
-                            );
-                            let sts = unsafe simd::gather_unchecked::<u16, u32, 4>(st_s, idx, all4, z16);
-                            if !sts.equal(now4).all() {
-                                all = false;
-                                break;
-                            }
-                            let bts = unsafe simd::gather_unchecked::<u8, u32, 4>(bt_s, idx, all4, z8);
-                            let sh = Simd::<u8, 4>::from_array(
-                                [(t01[0] & 7) as u8, (t01[1] & 7) as u8, (t23[0] & 7) as u8, (t23[1] & 7) as u8],
-                            );
-                            let masks = one8.wrapping_shl(sh);
-                            if (bts & masks).equal(z8).any() {
-                                all = false;
-                                break;
-                            }
-                            q += 4;
-                        }
-                    }
-                    if all {
-                        while q < e {
-                            let target = unsafe lemp[q];
-                            let ti = (target >> 3) as usize;
-                            if ti >= slen || unsafe stp[ti] != now || (unsafe btp[ti] & 1u8 << (target & 7) as u8) == 0 {
-                                all = false;
-                                break;
-                            }
-                            q += 1;
+                    for q in s..e {
+                        let target = unsafe lemp[q];
+                        let ti = (target >> 3) as usize;
+                        if ti >= slen || unsafe stp[ti] != now || (unsafe btp[ti] & 1u8 << (target & 7) as u8) == 0 {
+                            all = false;
+                            break;
                         }
                     }
                 }
@@ -1356,7 +1273,7 @@ extend Kernel {
                         return true;
                     }
                     if self.lused_stamp.len() <= id {
-                        self.lused_stamp.resize_default(nlem);
+                        vec_grow_zero_u16(&mut self.lused_stamp, nlem);
                     }
                     if self.lused_stamp[id] != self.lused_now {
                         self.lused_stamp.set(id, self.lused_now);

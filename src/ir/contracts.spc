@@ -650,7 +650,7 @@ pub(package) fn ghost_blocks(b: &CoreBody, checks_run: bool, whole: bool) Vector
 pub(package) const fn past_site(b: &CoreBody, blk: BlockId, all: bool) BlockId {
     for i in 0..b.contracts.len() {
         let s = b.contracts[i];
-        if s.chain == blk && (all || is_ghost_site(s.kind) || s.kind == CT_PANICS) {
+        if s.chain == blk && (all || is_ghost_site(s.kind) || s.kind == CT_PANICS || s.kind == CT_DECREASES) {
             return s.cont;
         }
     }

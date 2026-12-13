@@ -16132,7 +16132,7 @@ extend CEmit {
         o.push_str(mbe::if_s(t.sw_len == 2, " == ", " != "));
         push_assert_src(src.slice(rsp.raw.start as usize, rsp.raw.end as usize), ESC_C, o);
         o.push_str("\", \"");
-        push_c_escaped(&self.p().modules.at(b.module as usize).file, o);
+        push_c_escaped(self.p().assert_file(b.module as usize), o);
         o.push_str("\", ");
         o.push_u64(line);
         o.push_str(");\n");
@@ -20116,7 +20116,7 @@ extend CEmit {
                 return true;
             }
             let src = self.p().modules.at(b.module as usize).source.as_str();
-            let file = self.p().modules.at(b.module as usize).file.as_str();
+            let file = self.p().assert_file(b.module as usize);
             let line = self.src_line(b.module, t.span.start);
             let mut handled = false;
             if !self.emit_forwarded_assert(o, b, t, line, &mut handled) {

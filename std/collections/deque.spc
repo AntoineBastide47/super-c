@@ -78,7 +78,9 @@ pub type RingSlices<'a, T> = (Slice<'a, T>, Slice<'a, T>);
 pub type RingSlicesMut<'a, T> = (SliceMut<'a, T>, SliceMut<'a, T>);
 
 /// A borrowing iterator over a Deque or a RingBuffer, front to back; `next_back` takes from the back.
-pub struct RingIter<'a, T> {
+pub struct RingIter<'a, T>
+    invariant self.rem == 0 || self.idx <= self.mask && self.rem as int <= self.mask as int + 1
+{
     data: *const T,
     mask: usize, // capacity - 1
     idx: usize, // slot of the next front element
@@ -86,7 +88,9 @@ pub struct RingIter<'a, T> {
 }
 
 /// A mutably borrowing iterator over a Deque, front to back; `next_back` takes from the back.
-pub struct RingIterMut<'a, T> {
+pub struct RingIterMut<'a, T>
+    invariant self.rem == 0 || self.idx <= self.mask && self.rem as int <= self.mask as int + 1
+{
     data: *mut T,
     mask: usize,
     idx: usize,
@@ -95,7 +99,9 @@ pub struct RingIterMut<'a, T> {
 
 /// The elements of a Deque moved out front to back (`next_back`: from the back). The deque is empty from
 /// the `drain` call on; dropping the drain frees the elements it did not yield.
-pub struct DequeDrain<'a, T> {
+pub struct DequeDrain<'a, T>
+    invariant self.rem == 0 || self.idx <= self.mask && self.rem as int <= self.mask as int + 1
+{
     data: *mut T,
     mask: usize,
     idx: usize,
@@ -1096,11 +1102,18 @@ extend<T, A: Allocator> Deque<T, A> {
 
     /// Keeps the elements for which `pred` returns true, in order, and frees the others. `pred` borrows
     /// each element once, front to back.
-    pub fn retain<F: fn(&T) bool>(self: &mut Deque<T, A>, pred: F) {
-        let mut w: usize = 0;
+    pub fn retain<F: fn(&T) bool>(self: &mut Deque<T, A>, pred: F)
+        ensures self.view().len() <= old(self.view()).len()
+    {
+        // Own no element while `pred` and `free` run so a panic leaves no moved/freed slots live.
         let n = self.len;
+        if self.cap > 0 {
+            ring_len(block(self.ptr), self.head, self.cap - 1, n);
+        }
+        self.len = 0;
+        let mut w: usize = 0;
         for r in 0..n
-            invariant self.invariant() && self.len == n && w <= r
+            invariant self.invariant() && self.len == 0 && w <= r && w <= n && r <= n && n <= self.cap
         {
             let at = self.slot(r);
             if pred(&unsafe self.ptr[at]) {
@@ -1113,6 +1126,9 @@ extend<T, A: Allocator> Deque<T, A> {
             }
         }
         self.len = w;
+        if self.cap > 0 {
+            ring_len(block(self.ptr), self.head, self.cap - 1, w);
+        }
     }
 
     /// Moves the first `k` elements to the back, in order: O(min(k, len - k)). Panics when `k > len`.
@@ -1230,18 +1246,24 @@ extend<T, A: Allocator> Deque<T, A> {
     }
 
     /// A borrowing iterator, front to back; double-ended, exact size.
-    pub const fn iter(self: &Deque<T, A>) RingIter<T> {
+    pub const fn iter(self: &Deque<T, A>) RingIter<T>
+        ensures |r| r.rem == self.len
+    {
         return RingIter::<T>::new(self.ptr, self.cap.wrapping_sub(1), self.head, self.len);
     }
 
     /// A mutably borrowing iterator, front to back; double-ended, exact size.
-    pub const fn iter_mut(self: &mut Deque<T, A>) RingIterMut<T> {
+    pub const fn iter_mut(self: &mut Deque<T, A>) RingIterMut<T>
+        ensures |r| r.rem == self.len
+    {
         return RingIterMut::<T>::new(self.ptr, self.cap.wrapping_sub(1), self.head, self.len);
     }
 
     /// Moves every element out, front to back, through the returned iterator; the deque is empty from this
     /// call on and keeps its block. Dropping the drain frees the elements it did not yield.
-    pub const fn drain(self: &mut Deque<T, A>) DequeDrain<T> {
+    pub const fn drain(self: &mut Deque<T, A>) DequeDrain<T>
+        ensures |r| self.len == 0 && self.head == 0 && r.rem == old(self.len)
+    {
         let d = DequeDrain::<T>::new(self.ptr, self.cap.wrapping_sub(1), self.head, self.len);
         self.len = 0;
         self.head = 0;
@@ -1433,112 +1455,151 @@ extend<T, const N: usize> RingBuffer<T, N> {
     }
 
     /// A borrowing iterator, front to back; double-ended, exact size.
-    pub const fn iter(self: &RingBuffer<T, N>) RingIter<T> {
+    pub const fn iter(self: &RingBuffer<T, N>) RingIter<T>
+        ensures |r| r.rem == self.len
+    {
         return RingIter::<T>::new(self.ptr(), N - 1, self.head, self.len);
     }
 }
 
 extend<'a, T> RingIter<'a, T> {
-    const fn new(data: *const T, mask: usize, idx: usize, rem: usize) RingIter<'a, T> {
+    const fn new(data: *const T, mask: usize, idx: usize, rem: usize) RingIter<'a, T>
+        requires rem == 0 || idx <= mask && rem as int <= mask as int + 1
+        ensures |r| r.rem == rem && r.idx == idx && r.mask == mask
+    {
         return RingIter::<'a, T> { data: data, mask: mask, idx: idx, rem: rem };
     }
 }
 
 extend<'a, T> RingIter<'a, T> as Iterator<&'a T> {
-    pub const fn next(self: &mut RingIter<'a, T>) Option<&'a T> {
+    pub const fn next(self: &mut RingIter<'a, T>) Option<&'a T>
+        ensures |r| old(self.rem) == 0 ==> r.is_none() && self.rem == 0
+        ensures |r| old(self.rem) > 0 ==> r.is_some() && self.rem == old(self.rem) - 1
+    {
         if self.rem == 0 {
             return None;
         }
         let r: &'a T = unsafe &*(self.data + self.idx);
-        self.idx = self.idx + 1 & self.mask;
+        self.idx = self.idx.wrapping_add(1) & self.mask;
         self.rem -= 1;
         return Some(r);
     }
 
-    pub const fn size_hint(self: &RingIter<'a, T>) (usize, Option<usize>) {
+    pub const fn size_hint(self: &RingIter<'a, T>) (usize, Option<usize>)
+        ensures |r| r.0 == self.rem && r.1 == Option::<usize>::Some(self.rem)
+    {
         return (self.rem, Option::<usize>::Some(self.rem));
     }
 }
 
 extend<'a, T> RingIter<'a, T> as DoubleEndedIterator<&'a T> {
-    pub const fn next_back(self: &mut RingIter<'a, T>) Option<&'a T> {
+    pub const fn next_back(self: &mut RingIter<'a, T>) Option<&'a T>
+        ensures |r| old(self.rem) == 0 ==> r.is_none() && self.rem == 0
+        ensures |r| old(self.rem) > 0 ==> r.is_some() && self.rem == old(self.rem) - 1
+    {
         if self.rem == 0 {
             return None;
         }
         self.rem -= 1;
-        return Some(unsafe &*(self.data + (self.idx + self.rem & self.mask)));
+        return Some(unsafe &*(self.data + (self.idx.wrapping_add(self.rem) & self.mask)));
     }
 }
 
 extend<'a, T> RingIterMut<'a, T> {
-    const fn new(data: *mut T, mask: usize, idx: usize, rem: usize) RingIterMut<'a, T> {
+    const fn new(data: *mut T, mask: usize, idx: usize, rem: usize) RingIterMut<'a, T>
+        requires rem == 0 || idx <= mask && rem as int <= mask as int + 1
+        ensures |r| r.rem == rem && r.idx == idx && r.mask == mask
+    {
         return RingIterMut::<'a, T> { data: data, mask: mask, idx: idx, rem: rem };
     }
 }
 
 extend<'a, T> RingIterMut<'a, T> as Iterator<&'a mut T> {
-    pub const fn next(self: &mut RingIterMut<'a, T>) Option<&'a mut T> {
+    pub const fn next(self: &mut RingIterMut<'a, T>) Option<&'a mut T>
+        ensures |r| old(self.rem) == 0 ==> r.is_none() && self.rem == 0
+        ensures |r| old(self.rem) > 0 ==> r.is_some() && self.rem == old(self.rem) - 1
+    {
         if self.rem == 0 {
             return None;
         }
         let r: &'a mut T = unsafe &mut *(self.data + self.idx);
-        self.idx = self.idx + 1 & self.mask;
+        self.idx = self.idx.wrapping_add(1) & self.mask;
         self.rem -= 1;
         return Some(r);
     }
 
-    pub const fn size_hint(self: &RingIterMut<'a, T>) (usize, Option<usize>) {
+    pub const fn size_hint(self: &RingIterMut<'a, T>) (usize, Option<usize>)
+        ensures |r| r.0 == self.rem && r.1 == Option::<usize>::Some(self.rem)
+    {
         return (self.rem, Option::<usize>::Some(self.rem));
     }
 }
 
 extend<'a, T> RingIterMut<'a, T> as DoubleEndedIterator<&'a mut T> {
-    pub const fn next_back(self: &mut RingIterMut<'a, T>) Option<&'a mut T> {
+    pub const fn next_back(self: &mut RingIterMut<'a, T>) Option<&'a mut T>
+        ensures |r| old(self.rem) == 0 ==> r.is_none() && self.rem == 0
+        ensures |r| old(self.rem) > 0 ==> r.is_some() && self.rem == old(self.rem) - 1
+    {
         if self.rem == 0 {
             return None;
         }
         self.rem -= 1;
-        return Some(unsafe &mut *(self.data + (self.idx + self.rem & self.mask)));
+        return Some(unsafe &mut *(self.data + (self.idx.wrapping_add(self.rem) & self.mask)));
     }
 }
 
 extend<'a, T> DequeDrain<'a, T> {
-    const fn new(data: *mut T, mask: usize, idx: usize, rem: usize) DequeDrain<'a, T> {
+    const fn new(data: *mut T, mask: usize, idx: usize, rem: usize) DequeDrain<'a, T>
+        requires rem == 0 || idx <= mask && rem as int <= mask as int + 1
+        ensures |r| r.rem == rem && r.idx == idx && r.mask == mask
+    {
         return DequeDrain::<'a, T> { data: data, mask: mask, idx: idx, rem: rem };
     }
 }
 
 extend<T> DequeDrain<T> as Iterator<T> {
-    pub const fn next(self: &mut DequeDrain<T>) Option<T> {
+    pub const fn next(self: &mut DequeDrain<T>) Option<T>
+        ensures |r| old(self.rem) == 0 ==> r.is_none() && self.rem == 0
+        ensures |r| old(self.rem) > 0 ==> r.is_some() && self.rem == old(self.rem) - 1
+    {
         if self.rem == 0 {
             return None;
         }
         let v = unsafe self.data[self.idx];
-        self.idx = self.idx + 1 & self.mask;
+        self.idx = self.idx.wrapping_add(1) & self.mask;
         self.rem -= 1;
         return Some(v);
     }
 
-    pub const fn size_hint(self: &DequeDrain<T>) (usize, Option<usize>) {
+    pub const fn size_hint(self: &DequeDrain<T>) (usize, Option<usize>)
+        ensures |r| r.0 == self.rem && r.1 == Option::<usize>::Some(self.rem)
+    {
         return (self.rem, Option::<usize>::Some(self.rem));
     }
 }
 
 extend<T> DequeDrain<T> as DoubleEndedIterator<T> {
-    pub const fn next_back(self: &mut DequeDrain<T>) Option<T> {
+    pub const fn next_back(self: &mut DequeDrain<T>) Option<T>
+        ensures |r| old(self.rem) == 0 ==> r.is_none() && self.rem == 0
+        ensures |r| old(self.rem) > 0 ==> r.is_some() && self.rem == old(self.rem) - 1
+    {
         if self.rem == 0 {
             return None;
         }
         self.rem -= 1;
-        return Some(unsafe self.data[self.idx + self.rem & self.mask]);
+        return Some(unsafe self.data[self.idx.wrapping_add(self.rem) & self.mask]);
     }
 }
 
 extend<T> DequeDrain<T> as Free {
-    pub fn free(self: &mut DequeDrain<T>) {
-        while self.rem > 0 {
+    pub fn free(self: &mut DequeDrain<T>)
+        ensures self.rem == 0
+    {
+        while self.rem > 0
+            invariant self.rem == 0 || self.idx <= self.mask && self.rem as int <= self.mask as int + 1
+        {
             unsafe self.data[self.idx].free();
-            self.idx = self.idx + 1 & self.mask;
+            self.idx = self.idx.wrapping_add(1) & self.mask;
             self.rem -= 1;
         }
     }

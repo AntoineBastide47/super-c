@@ -501,6 +501,10 @@ pub(package) struct LoopOpt {
     pub(package) vminnum: u8,
     /// Per symbol of the body, the vector operation a call of it computes per lane (`lane_fn`), 0 for none.
     pub(package) vfn: Vector<u8>,
+    /// Body-local symbol index of `__sc_preempt_check`, or `NONE` when the body has no such symbol.
+    pub(package) preempt_sym: u32,
+    /// Body-local symbol index of `__sc_cancel_tick`, or `NONE` when the body has no such symbol.
+    pub(package) cancel_sym: u32,
     /// The target computes fused multiply-adds of float vectors in registers (`Package.vfloat` and
     /// `Package.fma`): an `O_FMA` is a lane operation (SIMD_FMA).
     pub(package) vfma: bool,
@@ -784,6 +788,8 @@ extend LoopOpt {
             cf_bound: VNONE,
             cf_bits: CB_NONE,
             jiv: VNONE,
+            preempt_sym: NONE,
+            cancel_sym: NONE,
         };
     }
 
@@ -2344,7 +2350,8 @@ extend LoopOpt {
             let bk = b.blocks[k as usize];
             for i in bk.start..bk.start + bk.len - 1 {
                 let u = b.insts[i as usize];
-                if !dead_pure(b, u) {
+                let sp_call = u.op == O_CALL && (self.preempt_sym != NONE && u.a == self.preempt_sym || self.cancel_sym != NONE && u.a == self.cancel_sym);
+                if !dead_pure(b, u) && !sp_call {
                     return false;
                 }
             }
@@ -2352,11 +2359,15 @@ extend LoopOpt {
             if t.op != O_JMP && t.op != O_BR && t.op != O_SWITCH {
                 return false;
             }
+            let can_ed = self.cancel_exit_edge(b, h, t);
             let mut has_in = false;
             let mut has_out = false;
             b.succ_edges(t, &mut self.edges);
             for e in 0..self.edges.len() {
                 let ed = self.edges[e];
+                if ed == can_ed {
+                    continue;
+                }
                 let x = b.edge_target(ed);
                 if self.inl[x as usize] {
                     has_in = true;
@@ -2497,6 +2508,100 @@ extend LoopOpt {
         };
         b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: new_edge, b: VNONE, c: VNONE };
         return true;
+    }
+
+    // Whether `v` is the result of a `__sc_cancel_tick` call in loop `h`, or a non-header loop-block
+    // parameter whose every in-loop incoming edge passes constant `0` or such a call.
+    const fn is_cancel_val(self: &Self, b: &Body, h: u32, v: Value) bool {
+        if self.cancel_sym == NONE || v == VNONE || (v & VFLAG) != 0 {
+            return false;
+        }
+        if (v & VPARAM) == 0 {
+            let u = b.insts[v as usize];
+            return u.op == O_CALL && u.a == self.cancel_sym;
+        }
+        let pid = v & ~VPARAM;
+        let bk = self.powner[pid as usize];
+        if bk == h || !self.inl[bk as usize] {
+            return false;
+        }
+        let qi = pid - b.blocks[bk as usize].param_start;
+        let mut saw_call = false;
+        for j in 0..self.lblocks.len() {
+            let s = self.lblocks[j];
+            let ts = term(b, s);
+            if ts.op == O_JMP {
+                if b.edge_target(ts.a) == bk {
+                    let a = b.edge_arg(ts.a, qi);
+                    if is_const(b, a) && raw_const(b, a) == 0 {
+                        continue;
+                    }
+                    if (a & (VPARAM | VFLAG)) == 0 && a != VNONE && b.insts[a as usize].op == O_CALL && b.insts[a as usize].a == self.cancel_sym {
+                        saw_call = true;
+                        continue;
+                    }
+                    return false;
+                }
+            } else if ts.op == O_BR {
+                for side in 0..2 {
+                    let ed = ast::pick(side == 0, ts.b, ts.c);
+                    if b.edge_target(ed) == bk {
+                        let a = b.edge_arg(ed, qi);
+                        if is_const(b, a) && raw_const(b, a) == 0 {
+                            continue;
+                        }
+                        if (a & (VPARAM | VFLAG)) == 0 && a != VNONE && b.insts[a as usize].op == O_CALL && b.insts[a as usize].a == self.cancel_sym {
+                            saw_call = true;
+                            continue;
+                        }
+                        return false;
+                    }
+                }
+            } else if ts.op == O_SWITCH {
+                return false;
+            }
+        }
+        return saw_call;
+    }
+
+    // When `t` is the cancellation branch of a combined loop safepoint (`__sc_cancel_tick() != 0`),
+    // return its out-of-loop cancel-ladder edge; else `NONE`.
+    const fn cancel_exit_edge(self: &Self, b: &Body, h: u32, t: Inst) u32 {
+        if self.cancel_sym == NONE || t.op != O_BR || (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE {
+            return NONE;
+        }
+        let ci = b.insts[t.a as usize];
+        if ci.op != O_ICMP || ci.aux != C_NE && ci.aux != C_EQ {
+            return NONE;
+        }
+        let mut can_on_true = false;
+        if is_const(b, ci.b) && self.is_cancel_val(b, h, ci.a) {
+            let k = raw_const(b, ci.b);
+            if k == 0 {
+                can_on_true = ci.aux == C_NE;
+            } else if k == 1 && ci.aux == C_EQ {
+                can_on_true = true;
+            } else {
+                return NONE;
+            }
+        } else if is_const(b, ci.a) && self.is_cancel_val(b, h, ci.b) {
+            let k = raw_const(b, ci.a);
+            if k == 0 {
+                can_on_true = ci.aux == C_NE;
+            } else if k == 1 && ci.aux == C_EQ {
+                can_on_true = true;
+            } else {
+                return NONE;
+            }
+        } else {
+            return NONE;
+        }
+        let can_ed = ast::pick(can_on_true, t.b, t.c);
+        let stay_ed = ast::pick(can_on_true, t.c, t.b);
+        if !self.inl[b.edge_target(can_ed) as usize] && self.inl[b.edge_target(stay_ed) as usize] {
+            return can_ed;
+        }
+        return NONE;
     }
 
     // Additional guaranteed-finiteness proofs for `dead_loop` beyond `cf_test` without wrap guard:

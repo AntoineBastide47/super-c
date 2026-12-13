@@ -234,17 +234,108 @@ fn q_make64(n: i64, d: i64) Option<Q> {
     return Some(Q { n: wide(nn), d: wide(dd) });
 }
 
-fn gcd_big(a0: BigInt, b0: BigInt) BigInt {
-    let mut a = a0;
-    let mut b = b0;
+@inline
+const fn is_one_w(x: &BigInt) bool {
+    return x.limb(0) == 1 && (x.limb(1) | x.limb(2) | x.limb(3) | x.limb(4) | x.limb(5) | x.limb(6) | x.limb(7) | x.limb(
+        8,
+    )) == 0;
+}
+
+@inline
+const fn pow2_big(shift: usize) BigInt {
+    let mut r = BigInt::zero();
+    r.set_limb(shift >> 6, 1u64 << (shift & 63) as u64);
+    return r;
+}
+
+fn gcd_big(a0: &BigInt, b0: &BigInt) BigInt {
+    if b0.is_zero() {
+        return *a0;
+    }
+    if a0.is_zero() || *a0 == *b0 {
+        return *b0;
+    }
+    let za = if (a0.limb(0) & 1) != 0 {
+        0usize
+    } else {
+        a0.trailing_zeros()
+    };
+    let zb = if (b0.limb(0) & 1) != 0 {
+        0usize
+    } else {
+        b0.trailing_zeros()
+    };
+    let shift = pick(za < zb, za, zb);
+    let mut a = if za != 0 {
+        a0.shr(za)
+    } else {
+        *a0
+    };
+    if is_one_w(&a) {
+        return pow2_big(shift);
+    }
+    let mut b = if zb != 0 {
+        b0.shr(zb)
+    } else {
+        *b0
+    };
+    if is_one_w(&b) {
+        return pow2_big(shift);
+    }
+    if fits_u64_w(&a) && fits_u64_w(&b) {
+        let g = u64_val_w::<NUM_BITS>(gcd_u64(a.limb(0), b.limb(0)));
+        return if shift != 0 {
+            g.shl(shift)
+        } else {
+            g
+        };
+    }
+    if fits_u128_w(&a) && fits_u128_w(&b) {
+        let (g0, g1) = gcd_u128(a.limb(0), a.limb(1), b.limb(0), b.limb(1));
+        let g = u128_to_big(g0, g1);
+        return if shift != 0 {
+            g.shl(shift)
+        } else {
+            g
+        };
+    }
+    if a < b {
+        let t = a;
+        a = b;
+        b = t;
+    }
     for _s in 0..900u32 {
         if b.is_zero() {
-            return a;
+            return if shift != 0 {
+                a.shl(shift)
+            } else {
+                a
+            };
+        }
+        if is_one_w(&a) || is_one_w(&b) {
+            return pow2_big(shift);
         }
         if fits_u64_w(&a) && fits_u64_w(&b) {
-            return u64_val_w::<NUM_BITS>(gcd_u64(a.limb(0), b.limb(0)));
+            let g = u64_val_w::<NUM_BITS>(gcd_u64(a.limb(0), b.limb(0)));
+            return if shift != 0 {
+                g.shl(shift)
+            } else {
+                g
+            };
         }
-        let r = a.rem_euclid(&b);
+        if fits_u128_w(&a) && fits_u128_w(&b) {
+            let (g0, g1) = gcd_u128(a.limb(0), a.limb(1), b.limb(0), b.limb(1));
+            let g = u128_to_big(g0, g1);
+            return if shift != 0 {
+                g.shl(shift)
+            } else {
+                g
+            };
+        }
+        let mut r = a.rem_euclid(&b);
+        if !r.is_zero() && (r.limb(0) & 1) == 0 {
+            r = r.shr(r.trailing_zeros());
+        }
         a = b;
         b = r;
     }
@@ -279,7 +370,7 @@ fn q_make_big(n0: BigInt, d0: BigInt, ovf: &mut LpOvf) Q {
         ovf.hit = true;
         return q_int(Num::zero());
     }
-    if d0 == BigInt::one() {
+    if is_one_w(&d0) {
         return q_int(Num::from_big(n0));
     }
     let an = if n0.is_negative() {
@@ -296,16 +387,28 @@ fn q_make_big(n0: BigInt, d0: BigInt, ovf: &mut LpOvf) Q {
         ovf.hit = true;
         return q_int(Num::zero());
     }
-    let g = gcd_big(an.unwrap(), ad.unwrap());
-    let mut nn = if g == BigInt::one() {
-        n0
+    let anv = an.unwrap();
+    let adv = ad.unwrap();
+    let g = gcd_big(&anv, &adv);
+    let g_one = is_one_w(&g);
+    let g_p2 = if g_one {
+        -1i32
     } else {
-        n0.div_euclid(&g)
+        big_pow2_exp(&g)
     };
-    let mut dd = if g == BigInt::one() {
-        d0
+    let mut nn = if g_one {
+        n0
+    } else if g_p2 >= 0 {
+        n0.shr(g_p2 as usize)
     } else {
-        d0.div_euclid(&g)
+        big_div_euclid(&n0, &g)
+    };
+    let mut dd = if g_one {
+        d0
+    } else if g_p2 >= 0 {
+        d0.shr(g_p2 as usize)
+    } else {
+        big_div_euclid(&d0, &g)
     };
     if dd.is_negative() {
         let a = ck_w(BigInt::zero().checked_sub(&nn));
@@ -634,7 +737,7 @@ struct Lp {
     nv: usize,
     nr: usize,
     atom: Vector<u32>,
-    ix: HashU32U32, // atom term -> variable
+    ix: HybridU32Map, // atom term -> variable
     lo: Vector<Num>,
     hi: Vector<Num>,
     has_lo: Vector<bool>,
@@ -666,7 +769,7 @@ struct Cell {
 
 extend Lp {
     const fn new() Lp {
-        return Lp { ix: HashU32U32::new() };
+        return Lp { ix: HybridU32Map::new() };
     }
 
     fn shrink(self: &mut Self) {
@@ -676,16 +779,15 @@ extend Lp {
         self.nv = 0;
         self.nr = 0;
         self.col_stride = 0;
-        self.ix.clear_keeping(65536);
+        self.ix.clear_keeping(8192);
         if self.rows.len() > 2048 {
-            self.rows = Vector::<Vector<Cell>>::new();
-        } else {
-            for r in 0..self.rows.len() {
-                if self.rows.at(r).capacity() > 2048 {
-                    *self.rows.index_mut(r) = Vector::<Cell>::new();
-                } else {
-                    self.rows.index_mut(r).clear_copy();
-                }
+            self.rows.truncate(2048);
+        }
+        for r in 0..self.rows.len() {
+            if self.rows.at(r).capacity() > 2048 {
+                *self.rows.index_mut(r) = Vector::<Cell>::new();
+            } else {
+                self.rows.index_mut(r).clear_copy();
             }
         }
         vec_decommit_keep(&mut self.atom, KEEP, VA_CAP);
@@ -881,105 +983,42 @@ extend Lp {
         return self.has_hi[j] && int_lt_q(self.hi[j], self.val[j], &mut self.ovf);
     }
 
-    // Slow fallback for checking a pair of non-inline/rational rows in `find_violated`.
-    @noinline
-    fn check_pair_slow(self: &mut Self, v0: u32, v1: u32, mut b: u32, mut low: bool) (u32, bool) {
-        if v0 < b {
-            if self.below(v0 as usize) {
-                b = v0;
-                low = true;
-            } else if self.above(v0 as usize) {
-                b = v0;
-                low = false;
-            }
-        }
-        if v1 < b {
-            if self.below(v1 as usize) {
-                b = v1;
-                low = true;
-            } else if self.above(v1 as usize) {
-                b = v1;
-                low = false;
-            }
-        }
-        return (b, low);
-    }
-
-    // Bland's rule scan: find the smallest basic variable out of its bounds via 2-wide SIMD `gather_unchecked`.
+    // Bland's rule scan: find the smallest basic variable out of its bounds.
     @noinline
     fn find_violated(self: &mut Self) (u32, bool) {
-        static_assert(sizeof(Q) == 16, "Q layout");
-        static_assert(sizeof(Num) == 8, "Num layout");
-        let all2 = Mask::<2>::splat(true);
-        let one32_2 = Simd::<u32, 2>::splat(1);
-        let zero64_2 = Simd::<u64, 2>::splat(0);
-        let one64_2 = Simd::<u64, 2>::splat(1);
-        let two64_2 = Simd::<u64, 2>::splat(2);
         let mut b = NONE;
         let mut low = false;
         let nr = self.nr;
-        let nv = self.nv;
         let vop = self.var_of.as_ptr();
-        let val_u64 = unsafe Slice::<u64> { ptr: self.val.as_ptr() as *const u64, len: nv * 2 };
-        let lo_u64 = unsafe Slice::<u64> { ptr: self.lo.as_ptr() as *const u64, len: nv };
-        let hi_u64 = unsafe Slice::<u64> { ptr: self.hi.as_ptr() as *const u64, len: nv };
+        let val_p = self.val.as_ptr();
+        let lo_p = self.lo.as_ptr();
+        let hi_p = self.hi.as_ptr();
         let hlo_p = self.has_lo.as_ptr();
         let hhi_p = self.has_hi.as_ptr();
-        let mut ri: usize = 0;
-        while ri + 2 <= nr {
-            let vs = unsafe simd::load_unaligned::<u32, 2>(vop + ri);
-            let v0 = vs[0];
-            let v1 = vs[1];
-            if v0 < b || v1 < b {
-                let vn_idx = vs.wrapping_shl(one32_2);
-                let vn = unsafe simd::gather_unchecked::<u64, u32, 2>(val_u64, vn_idx, all2, zero64_2);
-                let vd = unsafe simd::gather_unchecked::<u64, u32, 2>(val_u64, vn_idx | one32_2, all2, two64_2);
-                let lo2 = unsafe simd::gather_unchecked::<u64, u32, 2>(lo_u64, vs, all2, zero64_2);
-                let hi2 = unsafe simd::gather_unchecked::<u64, u32, 2>(hi_u64, vs, all2, zero64_2);
-                if likely(simd::reduce_or(vd ^ two64_2 | (vn | lo2 | hi2) & one64_2) == 0) {
-                    let vni = vn.bitcast::<i64, 2>();
-                    let bel_m = vni.less_than(lo2.bitcast::<i64, 2>()).to_bits();
-                    let abv_m = hi2.bitcast::<i64, 2>().less_than(vni).to_bits();
-                    if (bel_m | abv_m) != 0 {
-                        if v0 < b {
-                            if (bel_m & 1) != 0 && unsafe hlo_p[v0 as usize] {
-                                b = v0;
-                                low = true;
-                            } else if (abv_m & 1) != 0 && unsafe hhi_p[v0 as usize] {
-                                b = v0;
-                                low = false;
-                            }
-                        }
-                        if v1 < b {
-                            if (bel_m & 2) != 0 && unsafe hlo_p[v1 as usize] {
-                                b = v1;
-                                low = true;
-                            } else if (abv_m & 2) != 0 && unsafe hhi_p[v1 as usize] {
-                                b = v1;
-                                low = false;
-                            }
-                        }
-                    }
-                } else {
-                    let (nb, nlow) = self.check_pair_slow(v0, v1, b, low);
-                    b = nb;
-                    low = nlow;
-                }
-            }
-            ri += 2;
-        }
-        while ri < nr {
+        for ri in 0..nr {
             let v = unsafe vop[ri];
             if v < b {
-                if self.below(v as usize) {
+                let vi = v as usize;
+                let q = unsafe val_p[vi];
+                let lo = unsafe lo_p[vi];
+                let hi = unsafe hi_p[vi];
+                if likely(q.d.raw == 2 && ((q.n.raw | lo.raw | hi.raw) & 1) == 0) {
+                    let vn = q.n.raw as i64;
+                    if vn < lo.raw as i64 && unsafe hlo_p[vi] {
+                        b = v;
+                        low = true;
+                    } else if vn > hi.raw as i64 && unsafe hhi_p[vi] {
+                        b = v;
+                        low = false;
+                    }
+                } else if self.below(vi) {
                     b = v;
                     low = true;
-                } else if self.above(v as usize) {
+                } else if self.above(vi) {
                     b = v;
                     low = false;
                 }
             }
-            ri += 1;
         }
         return (b, low);
     }
@@ -1245,41 +1284,13 @@ extend Lp {
     }
 
     // Leaf 2-wide SIMD update of a pair of inline-integer basic variables (`val += c * di`).
-    // Kept separate so no SIMD registers live across `self.at(r, j)` calls in `shift_inline`.
-    @noinline
-    fn shift_pair_simd(self: &mut Self, vw0: u32, vw1: u32, cn0: u64, cn1: u64, di: i64, d: Q) {
-        let all2 = Mask::<2>::splat(true);
-        let one32_2 = Simd::<u32, 2>::splat(1);
-        let zero64_2 = Simd::<u64, 2>::splat(0);
-        let one64_2 = Simd::<u64, 2>::splat(1);
-        let two64_2 = Simd::<u64, 2>::splat(2);
-        let vws = Simd::<u32, 2>::from_array([vw0, vw1]);
-        let val_u64 = unsafe Slice::<u64> { ptr: self.val.as_ptr() as *const u64, len: self.nv * 2 };
-        let vn_idx = vws.wrapping_shl(one32_2);
-        let vn = unsafe simd::gather_unchecked::<u64, u32, 2>(val_u64, vn_idx, all2, zero64_2);
-        let vd = unsafe simd::gather_unchecked::<u64, u32, 2>(val_u64, vn_idx | one32_2, all2, two64_2);
-        let cn = Simd::<u64, 2>::from_array([cn0, cn1]);
-        if likely(simd::reduce_or(vd ^ two64_2 | vn & one64_2) == 0) {
-            let (prod, ovf_m) = cn.bitcast::<i64, 2>().checked_mul(Simd::<i64, 2>::splat(di));
-            if likely(ovf_m.to_bits() == 0) {
-                let (sum, ovf_a) = vn.bitcast::<i64, 2>().checked_add(prod);
-                if likely(ovf_a.to_bits() == 0) {
-                    self.val.set(vw0 as usize, Q { n: Num { raw: sum[0] as u64 }, d: Num::one() });
-                    self.val.set(vw1 as usize, Q { n: Num { raw: sum[1] as u64 }, d: Num::one() });
-                    return;
-                }
-            }
-        }
-        self.shift_one_slow(vw0 as usize, Q { n: Num { raw: cn0 }, d: Num::one() }, d);
-        self.shift_one_slow(vw1 as usize, Q { n: Num { raw: cn1 }, d: Num::one() }, d);
-    }
-
-    // 2-wide SIMD inline-integer fast path for `Lp::shift`: batches pairs of basic variables
-    // into `shift_pair_simd` (`gather_unchecked` + `Simd<i64, 2>::checked_mul`/`checked_add`).
+    // Inline-integer fast path for `Lp::shift`.
     @noinline
     fn shift_inline(self: &mut Self, j: usize, d: Q, di: i64) {
         let base = j * self.col_stride;
         let stride = self.col_stride;
+        let val_p = self.val.as_mut_ptr();
+        let vop = self.var_of.as_ptr();
         let mut w: usize = 0;
         while w < stride {
             if w + 2 <= stride {
@@ -1290,9 +1301,6 @@ extend Lp {
                 }
             }
             let mut bits = self.col_bits[base + w];
-            let mut has0 = false;
-            let mut vw0: u32 = 0;
-            let mut cn0: u64 = 0;
             for _b in 0..64 {
                 if bits == 0 {
                     break;
@@ -1307,22 +1315,17 @@ extend Lp {
                 if c.n.is_zero() {
                     continue;
                 }
-                let vw = self.var_of[r];
-                if c.d.raw == 2 && (c.n.raw & 1) == 0 {
-                    if !has0 {
-                        vw0 = vw;
-                        cn0 = c.n.raw;
-                        has0 = true;
-                    } else {
-                        self.shift_pair_simd(vw0, vw, cn0, c.n.raw, di, d);
-                        has0 = false;
+                let vw = (unsafe vop[r]) as usize;
+                let cur = unsafe val_p[vw];
+                if likely(c.d.raw == 2 && cur.d.raw == 2 && ((c.n.raw | cur.n.raw) & 1) == 0) {
+                    if let Some(prod) = (c.n.raw as i64).checked_mul(di) {
+                        if let Some(sum) = (cur.n.raw as i64).checked_add(prod) {
+                            unsafe val_p[vw] = Q { n: Num { raw: sum as u64 }, d: Num::one() };
+                            continue;
+                        }
                     }
-                } else {
-                    self.shift_one_slow(vw as usize, c, d);
                 }
-            }
-            if has0 {
-                self.shift_one_slow(vw0 as usize, Q { n: Num { raw: cn0 }, d: Num::one() }, d);
+                self.shift_one_slow(vw, c, d);
             }
             w += 1;
         }
@@ -1453,33 +1456,12 @@ extend Lp {
         }
         self.spare_row(nr0);
         let acc_p = self.acc.as_ptr();
-        let acc_u64 = unsafe Slice::<u64> { ptr: acc_p as *const u64, len: nv0 * 2 };
-        let all4 = Mask::<4>::splat(true);
-        let zero64_4 = Simd::<u64, 4>::splat(0);
-        let mut idx4 = Simd::<u32, 4>::from_array([0u32, 2u32, 4u32, 6u32]);
-        let step8 = Simd::<u32, 4>::splat(8u32);
-        let mut k: usize = 0;
-        while k + 4 <= nv0 {
-            let ns = unsafe simd::gather_unchecked::<u64, u32, 4>(acc_u64, idx4, all4, zero64_4);
-            let mut nz = ns.not_equal(zero64_4).to_bits();
-            while nz != 0 {
-                let lane = nz.trailing_zeros();
-                nz &= nz - 1;
-                let j = k + lane;
-                let ak = unsafe acc_p[j];
-                self.rows.index_mut(nr0).push(Cell { j: j as u32, q: ak });
-                self.col_set(nr0, j);
-            }
-            idx4 = idx4.wrapping_add(step8);
-            k += 4;
-        }
-        while k < nv0 {
+        for k in 0..nv0 {
             let ak = unsafe acc_p[k];
             if !ak.n.is_zero() {
                 self.rows.index_mut(nr0).push(Cell { j: k as u32, q: ak });
                 self.col_set(nr0, k);
             }
-            k += 1;
         }
         self.nv = nv0 + 1;
         self.nr += 1;
@@ -1685,16 +1667,22 @@ pub(package) struct Solver {
     // Generation-stamped term visit table for `leaves_of`, `unknowns`, `names_exact`.
     bv_stamp: Vector<u16>,
     bv_now: u16,
+    // Persistent per-term leaf and bloom cache for `ring_refute` (valid for one `Terms` table).
+    leaf_ix: HybridU32Map,
+    leaf_span: Vector<u64>,
+    leaf_bloom: Vector<u64x2>,
+    leaf_data: Vector<u32>,
+    leaf_tm_ptr: usize,
+    leaf_tm_len: usize,
     // Reusable scratch for `ring_refute`.
-    ring_lstart: Vector<u32>,
-    ring_lpool: Vector<u32>,
+    ring_lspan: Vector<u64>,
     ring_bloom: Vector<u64x2>,
     ring_taken: Vector<bool>,
     ring_add: Vector<u32>,
     ring_sub: Vector<u64>,
     ring_stamp: Vector<u16>,
     ring_now: u16,
-    uf: HashU32U32, // the sets of unknowns of `cone`, each one's parent
+    uf: HybridU32Map, // the sets of unknowns of `cone`, each one's parent
     ufirst: Vector<u32>,
     // The closure: its terms, each one's class (`rep`) and the next member of that class (a cycle),
     // the operands of each term and the terms using each one as an operand (both [start, end) lists),
@@ -1703,7 +1691,7 @@ pub(package) struct Solver {
     cc_on: bool,
     sel_round: u32, // the `cc_run` rounds open after member selection merges (`sel_merges`)
     cc_term: Vector<u32>,
-    cc_ix: HashU32U32,
+    cc_ix: HybridU32Map,
     rep: Vector<u32>,
     next: Vector<u32>,
     size: Vector<u32>,
@@ -1784,7 +1772,7 @@ pub(package) struct Solver {
     ag_neg: Vector<u32>,
     ag_byv: HashU64U32,
     ag_sig: HashU64U32,
-    br_ix: HashU32U32,
+    br_ix: HybridU32Map,
     br_atoms: Vector<u32>,
     br_ea: Vector<u32>,
     br_eb: Vector<u32>,
@@ -1853,8 +1841,9 @@ extend Solver {
             pf: Proof::new(),
             kn: Kernel::new(),
             sat: Sat::new(),
-            uf: HashU32U32::new(),
-            cc_ix: HashU32U32::new(),
+            leaf_ix: HybridU32Map::new(),
+            uf: HybridU32Map::new(),
+            cc_ix: HybridU32Map::new(),
             sig: HashU64U32::new(),
             memo: HashU64U32::new(),
             eqk: HashU64U32::new(),
@@ -1868,7 +1857,7 @@ extend Solver {
             eqm_head: HashU64U32::new(),
             cut_for: NONE,
             kuf: KeyFind::new(),
-            br_ix: HashU32U32::new(),
+            br_ix: HybridU32Map::new(),
             sel_views: HashU32U32::new(),
             s_min_at: HashU64U32::new(),
             bits_pool: null,
@@ -2342,9 +2331,10 @@ extend Solver {
         if self.ml_stamp[ti] == self.m_now {
             return self.ml_val[ti];
         }
-        let op = tm.ref_at(t).op;
-        let xa = tm.ref_at(t).a;
-        let xb = tm.ref_at(t).b;
+        let tx = tm.ref_at(t);
+        let op = tx.op;
+        let xa = tx.a;
+        let xb = tx.b;
         let l = if op == T_BOOL {
             0
         } else if op == T_NOT {
@@ -2393,11 +2383,12 @@ extend Solver {
         if self.mv_stamp[ti] == self.m_now {
             return self.mv_val[ti] != 0;
         }
-        let op = tm.ref_at(t).op;
-        let xa = tm.ref_at(t).a;
-        let xb = tm.ref_at(t).b;
+        let tx = tm.ref_at(t);
+        let op = tx.op;
+        let xa = tx.a;
+        let xb = tx.b;
         let v = if op == T_BOOL {
-            tm.ref_at(t).k_ix != 0
+            tx.k_ix != 0
         } else if op == T_NOT {
             !self.model_val(tm, xa)
         } else if op == T_AND {
@@ -2434,20 +2425,20 @@ extend Solver {
     ) bool {
         let nt = tm.ts.len();
         if self.mv_stamp.len() < nt {
-            self.mv_stamp.resize_default(nt);
+            vec_grow_zero_u16(&mut self.mv_stamp, nt);
             self.mv_val.resize_default(nt);
-            self.ml_stamp.resize_default(nt);
+            vec_grow_zero_u16(&mut self.ml_stamp, nt);
             self.ml_val.resize_default(nt);
         }
         self.m_now = self.m_now.wrapping_add(1);
         if self.m_now == 0 {
-            self.mv_stamp.as_mut_slice().fill(0);
-            self.ml_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut self.mv_stamp);
+            zero_vec(&mut self.ml_stamp);
             self.m_now = 1;
         }
         self.lit_now = self.lit_now.wrapping_add(1);
         if self.lit_now == 0 {
-            self.lit_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut self.lit_stamp);
             self.lit_now = 1;
         }
         self.eqc_map.clear();
@@ -2480,9 +2471,10 @@ extend Solver {
             let t = (e >> 2) as u32;
             let g = e & 2;
             let pos = (e & 1) != 0;
-            let op = tm.ref_at(t).op;
-            let xa = tm.ref_at(t).a;
-            let xb = tm.ref_at(t).b;
+            let tx = tm.ref_at(t);
+            let op = tx.op;
+            let xa = tx.a;
+            let xb = tx.b;
             let splitting = (op == T_AND || op == T_OR) && !(op == T_AND && pos || op == T_OR && !pos) || (op == T_EQ || op == T_NE) && (tm.is_int(
                 xa,
             ) && tm.is_int(xb) && op == T_EQ != pos || tm.is_bool(xa) && tm.is_bool(xb));
@@ -2556,7 +2548,7 @@ extend Solver {
         }
         let nt = tm.ts.len();
         if self.lit_stamp.len() < nt {
-            self.lit_stamp.resize_default(nt);
+            vec_grow_zero_u16(&mut self.lit_stamp, nt);
             self.lit_bits.resize_default(nt);
         }
         let now = self.lit_now;
@@ -2610,8 +2602,8 @@ extend Solver {
 
     /// Drop the lemmas: the terms they name are gone.
     pub(package) fn forget(self: &mut Self) {
-        const KEEP: usize = 262144;
-        const VA_CAP: usize = 16 * 1024 * 1024;
+        const KEEP: usize = 65536;
+        const VA_CAP: usize = 8 * 1024 * 1024;
         self.cc_valid = false;
         self.fails.clear_keeping(4096);
         vec_decommit_keep(&mut self.fatom, KEEP, VA_CAP);
@@ -2645,31 +2637,52 @@ extend Solver {
         vec_decommit_keep(&mut self.frames, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.fixes, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.gden, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.mv_stamp, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.mv_val, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.ml_stamp, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.ml_val, KEEP, VA_CAP);
-        self.m_now = 0;
-        vec_decommit_keep(&mut self.lit_stamp, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.lit_bits, KEEP, VA_CAP);
-        self.lit_now = 0;
+        if self.mv_stamp.len() > 32768 {
+            vec_decommit_keep(&mut self.mv_stamp, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.mv_val, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.ml_stamp, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.ml_val, KEEP, VA_CAP);
+            self.m_now = 0;
+        }
+        if self.lit_stamp.len() > 32768 {
+            vec_decommit_keep(&mut self.lit_stamp, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.lit_bits, KEEP, VA_CAP);
+            self.lit_now = 0;
+        }
         self.eqc_map.clear_keeping(4096);
         vec_decommit_keep(&mut self.eqc_pair, KEEP, VA_CAP);
         self.eqm_head.clear_keeping(4096);
         vec_decommit_keep(&mut self.eqm_prev, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.bv_stamp, KEEP, VA_CAP);
-        self.bv_now = 0;
-        vec_decommit_keep(&mut self.ring_stamp, KEEP, VA_CAP);
+        if self.bv_stamp.len() > 32768 {
+            vec_decommit_keep(&mut self.bv_stamp, KEEP, VA_CAP);
+            self.bv_now = 0;
+        }
+        if self.ring_stamp.len() > 32768 {
+            vec_decommit_keep(&mut self.ring_stamp, KEEP, VA_CAP);
+            self.ring_now = 0;
+        }
+        vec_decommit_keep(&mut self.ring_lspan, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.ring_bloom, KEEP, VA_CAP);
+        self.leaf_ix.clear_keeping(4096);
+        vec_decommit_keep(&mut self.leaf_span, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.leaf_bloom, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.leaf_data, KEEP, VA_CAP);
+        self.leaf_tm_ptr = 0;
+        self.leaf_tm_len = 0;
         vec_decommit_keep(&mut self.sort_buf, KEEP, VA_CAP);
-        self.ring_now = 0;
-        vec_decommit_keep(&mut self.ratom_stamp, KEEP, VA_CAP);
-        self.ratom_now = 0;
-        vec_decommit_keep(&mut self.op_seen_stamp, KEEP, VA_CAP);
-        self.op_seen_now = 0;
-        vec_decommit_keep(&mut self.seen, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.sedge, KEEP, VA_CAP);
-        self.now = 0;
+        if self.ratom_stamp.len() > 32768 {
+            vec_decommit_keep(&mut self.ratom_stamp, KEEP, VA_CAP);
+            self.ratom_now = 0;
+        }
+        if self.op_seen_stamp.len() > 32768 {
+            vec_decommit_keep(&mut self.op_seen_stamp, KEEP, VA_CAP);
+            self.op_seen_now = 0;
+        }
+        if self.seen.len() > 32768 {
+            vec_decommit_keep(&mut self.seen, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.sedge, KEEP, VA_CAP);
+            self.now = 0;
+        }
         vec_decommit_keep(&mut self.cc_roots, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.cc_term, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.rep, KEEP, VA_CAP);
@@ -2685,8 +2698,8 @@ extend Solver {
         vec_decommit_keep(&mut self.edges, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.enext, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.pend, KEEP, VA_CAP);
-        self.uf.clear_keeping(32768);
-        self.cc_ix.clear_keeping(32768);
+        self.uf.clear_keeping(8192);
+        self.cc_ix.clear_keeping(8192);
         self.sig.clear_keeping(8192);
         self.memo.clear_keeping(8192);
         self.eqk.clear_keeping(8192);
@@ -2696,7 +2709,7 @@ extend Solver {
         self.opp_seen.clear_keeping(8192);
         self.ag_byv.clear_keeping(8192);
         self.ag_sig.clear_keeping(8192);
-        self.br_ix.clear_keeping(32768);
+        self.br_ix.clear_keeping(8192);
         self.sel_views.clear_keeping(32768);
         self.kuf.ix.clear_keeping(8192);
         self.s_min_at.clear_keeping(8192);
@@ -3143,15 +3156,16 @@ extend Solver {
     // fails) is false by the literals `lits` alone: a constant, an atom whose opposite literal they hold, a
     // conjunction with such a part, a disjunction of such parts; `depth` levels deep.
     fn refuted(self: &mut Self, tm: &Terms, lits: &Vector<u64>, t: u32, pos: bool, depth: u32) bool {
-        let op = tm.ref_at(t).op;
+        let tx = tm.ref_at(t);
+        let op = tx.op;
         if op == T_BOOL {
-            return tm.ref_at(t).k_ix != 0 != pos;
+            return tx.k_ix != 0 != pos;
         }
-        let xa = tm.ref_at(t).a;
+        let xa = tx.a;
         if op == T_NOT {
             return depth != 0 && self.refuted(tm, lits, xa, !pos, depth - 1);
         }
-        let xb = tm.ref_at(t).b;
+        let xb = tx.b;
         if op == T_AND || op == T_OR {
             if depth == 0 {
                 return false;
@@ -3260,11 +3274,11 @@ extend Solver {
     fn bv_reset(self: &mut Self, nt: usize) u16 {
         if unlikely(self.bv_stamp.len() < nt) {
             let nl = nt.max(self.bv_stamp.len() * 2);
-            self.bv_stamp.resize_default(nl);
+            vec_grow_zero_u16(&mut self.bv_stamp, nl);
         }
         self.bv_now = self.bv_now.wrapping_add(1);
         if unlikely(self.bv_now == 0) {
-            self.bv_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut self.bv_stamp);
             self.bv_now = 1;
         }
         return self.bv_now;
@@ -3278,16 +3292,24 @@ extend Solver {
         let nt = tm.ts.len();
         if unlikely(self.ring_stamp.len() < nt) {
             let nl = nt.max(self.ring_stamp.len() * 2);
-            self.ring_stamp.resize_default(nl);
+            vec_grow_zero_u16(&mut self.ring_stamp, nl);
         }
         self.ring_now = self.ring_now.wrapping_add(1);
         if unlikely(self.ring_now == 0) {
-            self.ring_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut self.ring_stamp);
             self.ring_now = 1;
         }
         let rnow = self.ring_now;
-        let mut lstart = replace(&mut self.ring_lstart, Vector::<u32>::new());
-        let mut lpool = replace(&mut self.ring_lpool, Vector::<u32>::new());
+        let tptr = (tm as *const Terms) as usize;
+        if unlikely(tptr != self.leaf_tm_ptr || nt < self.leaf_tm_len) {
+            self.leaf_ix.clear();
+            self.leaf_span.clear_copy();
+            self.leaf_bloom.clear_copy();
+            self.leaf_data.clear_copy();
+            self.leaf_tm_ptr = tptr;
+        }
+        self.leaf_tm_len = nt;
+        let mut lspan = replace(&mut self.ring_lspan, Vector::<u64>::new());
         let mut taken = replace(&mut self.ring_taken, Vector::<bool>::new());
         let mut add = replace(&mut self.ring_add, Vector::<u32>::new());
         let mut sub = replace(&mut self.ring_sub, Vector::<u64>::new());
@@ -3302,36 +3324,26 @@ extend Solver {
         } else {
             Vector::<u64x2>::new()
         };
-        lstart.clear_copy();
-        lpool.clear_copy();
+        lspan.clear_copy();
         taken.clear_copy();
-        lstart.reserve(n + 1);
+        lspan.reserve(n);
         taken.reserve(n);
-        lstart.push(0);
         let lp_ptr = lits.as_ptr();
         let mut cur_bloom = u64x2::splat(0u64);
-        let mut prev_t: u32 = NONE;
-        let mut prev_s0: usize = 0;
-        let mut prev_s1: usize = 0;
-        let mut prev_bm = u64x2::splat(0u64);
+        let mut ldata = replace(&mut self.leaf_data, Vector::<u32>::new());
         for j in 0..n {
             let lit = unsafe lp_ptr[j];
             let t = (lit >> 3) as u32;
-            let s0 = lpool.len();
-            let bm = if t == prev_t {
-                let dlen = prev_s1 - prev_s0;
-                if dlen != 0 {
-                    lpool.resize_default(s0 + dlen);
-                    simd_copy_u32(unsafe (lpool.as_mut_ptr() + s0), unsafe (lpool.as_ptr() + prev_s0), dlen);
-                }
-                prev_bm
-            } else {
-                self.leaves_of(tm, t, &mut lpool);
-                let s1_tmp = lpool.len();
-                let pp = lpool.as_ptr();
+            let (ci, added) = self.leaf_ix.get_or_insert(t, self.leaf_span.len() as u32);
+            let mut sp: u64 = 0;
+            let bm = if added {
+                let s0 = ldata.len();
+                self.leaves_of(tm, t, &mut ldata);
+                let s1 = ldata.len();
+                let pp = ldata.as_ptr();
                 let mut m0: u64 = 0;
                 let mut m1: u64 = 0;
-                for q in s0..s1_tmp {
+                for q in s0..s1 {
                     let h = ((unsafe pp[q]) as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
                     let bit = 1u64 << (h >> 58);
                     let hi = h >> 57 & 1;
@@ -3339,14 +3351,17 @@ extend Solver {
                     m1 |= bit & 0u64.wrapping_sub(hi);
                 }
                 let v = u64x2::from_array([m0, m1]);
-                prev_t = t;
-                prev_s0 = s0;
-                prev_s1 = s1_tmp;
-                prev_bm = v;
+                sp = s0 as u64 << 32 | (s1 - s0) as u64 + 1;
+                self.leaf_span.push(sp);
+                self.leaf_bloom.push(v);
                 v
+            } else {
+                sp = self.leaf_span[ci as usize];
+                self.leaf_bloom[ci as usize]
             };
-            let s1 = lpool.len();
-            lstart.push(s1 as u32);
+            let s0 = (sp >> 32) as usize;
+            let s1 = s0 + ((sp & 0xFFFFFFFFu64) as usize - 1);
+            lspan.push(s0 as u64 << 32 | s1 as u64);
             if use_heap_bloom {
                 bloom.push(bm);
             } else {
@@ -3356,7 +3371,7 @@ extend Solver {
             if is_root {
                 cur_bloom = cur_bloom | bm;
                 let rnp = self.ring_stamp.as_mut_ptr();
-                let pp = lpool.as_ptr();
+                let pp = ldata.as_ptr();
                 for q in s0..s1 {
                     unsafe rnp[(unsafe pp[q]) as usize] = rnow;
                 }
@@ -3372,8 +3387,8 @@ extend Solver {
         };
         for depth in 0..2u32 {
             add.clear_copy();
-            let ls_p = lstart.as_ptr();
-            let pp = lpool.as_ptr();
+            let ls_p = lspan.as_ptr();
+            let pp = ldata.as_ptr();
             let rnp = self.ring_stamp.as_mut_ptr();
             let tkp = taken.as_mut_ptr();
             let mut next_bloom = cur_bloom;
@@ -3385,8 +3400,9 @@ extend Solver {
                 if simd::reduce_or(bm & cur_bloom) == 0 {
                     continue;
                 }
-                let s0 = (unsafe ls_p[j]) as usize;
-                let s1 = (unsafe ls_p[j + 1]) as usize;
+                let sp = unsafe ls_p[j];
+                let s0 = (sp >> 32) as usize;
+                let s1 = (sp & 0xFFFFFFFFu64) as usize;
                 let mut hit = false;
                 for q in s0..s1 {
                     if unsafe rnp[(unsafe pp[q]) as usize] == rnow {
@@ -3439,8 +3455,8 @@ extend Solver {
                 break;
             }
         }
-        self.ring_lstart = lstart;
-        self.ring_lpool = lpool;
+        self.leaf_data = ldata;
+        self.ring_lspan = lspan;
         if use_heap_bloom {
             self.ring_bloom = bloom;
         }
@@ -3765,7 +3781,7 @@ extend Solver {
         }
         self.ratom_now = self.ratom_now.wrapping_add(1);
         if unlikely(self.ratom_now == 0) {
-            self.ratom_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut self.ratom_stamp);
             self.ratom_now = 1;
         }
         let ranow = self.ratom_now;
@@ -3859,7 +3875,7 @@ extend Solver {
         if st.rows.len() >= 48 {
             let broot = self.bound_refute_st(tm, st);
             if broot != NONE {
-                self.pf.facts.clear();
+                self.pf.facts.clear_copy();
                 self.pf.trees.push(Tree { root: broot, ha: NONE, hb: NONE, upto: 0 });
                 self.pf.end = X_LA;
                 self.pf.p = (self.pf.trees.len() - 1) as u32;
@@ -4253,8 +4269,7 @@ extend Solver {
     // Marks each row of `st` that has an opposite partner (so the pair states a linear equality).
     fn eq_row_mask(self: &mut Self, st: &Stated, out: &mut Vector<bool>) {
         let n = st.rows.len();
-        out.clear();
-        out.resize_default(n);
+        out.assign_fill(n, false);
         let mut i: usize = 0;
         let mut rem: usize = 0;
         while i + 1 < n {
@@ -4860,10 +4875,10 @@ extend Solver {
     // integer point, which branch and bound alone would not find within its bounds. The new rows go to
     // `crows`.
     fn eliminate(self: &mut Self) {
-        self.crows.clear();
-        self.cpool.clear();
-        self.erows.clear();
-        self.epool.clear();
+        self.crows.clear_copy();
+        self.cpool.clear_copy();
+        self.erows.clear_copy();
+        self.epool.clear_copy();
         let n = self.lrows.len();
         if n > ELIM_ROWS_MAX || n < 2 {
             return;
@@ -5272,8 +5287,8 @@ extend Solver {
         if !self.lp.load(tm, &self.lrows, &self.lpool, &self.warm, from_warm) {
             return L_ABORT, NONE;
         }
-        self.frames.clear();
-        self.fixes.clear();
+        self.frames.clear_copy();
+        self.fixes.clear_copy();
         self.tangents = 0;
         let mut rounds: u32 = 0;
         let root = self.new_node();
@@ -6103,29 +6118,40 @@ extend Solver {
         // The roots, literal by literal, and where each literal's end (`cc_lend`).
         self.queue.clear_copy();
         self.cc_lend.clear_copy();
+        let endp = st.ends.as_ptr();
+        let eqp = st.eqs.as_ptr();
+        let neqp = st.neqs.as_ptr();
+        let litp = st.lits.as_ptr();
+        let rowp = st.rows.as_ptr();
+        let poolp = st.pool.as_ptr();
+        let nlit_blk = st.ends.len() >> 2;
         let (mut r0, mut e0, mut d0, mut l0) = (0usize, 0usize, 0usize, 0usize);
-        for k in 0..st.ends.len() / 4 {
+        for k in 0..nlit_blk {
+            let kb = k << 2;
             let (r1, e1, d1, l1) = (
-                st.ends[4 * k] as usize,
-                st.ends[4 * k + 1] as usize,
-                st.ends[4 * k + 2] as usize,
-                st.ends[4 * k + 3] as usize
+                (unsafe endp[kb]) as usize,
+                (unsafe endp[kb + 1]) as usize,
+                (unsafe endp[kb + 2]) as usize,
+                (unsafe endp[kb + 3]) as usize
             );
             for j in e0..e1 {
-                self.queue.push((st.eqs[j] >> 32) as u32);
-                self.queue.push(st.eqs[j] as u32);
+                let eqv = unsafe eqp[j];
+                self.queue.push((eqv >> 32) as u32);
+                self.queue.push(eqv as u32);
             }
             for j in d0..d1 {
-                self.queue.push((st.neqs[j] >> 32) as u32);
-                self.queue.push(st.neqs[j] as u32);
+                let nqv = unsafe neqp[j];
+                self.queue.push((nqv >> 32) as u32);
+                self.queue.push(nqv as u32);
             }
             for j in l0..l1 {
-                self.queue.push((st.lits[j] >> 1) as u32);
+                self.queue.push((unsafe litp[j] >> 1) as u32);
             }
             for r in r0..r1 {
-                let x = st.rows[r];
-                for j in x.start..x.start + x.len {
-                    self.queue.push(st.pool[j as usize].atom);
+                let x = unsafe rowp[r];
+                let end = (x.start + x.len) as usize;
+                for j in x.start as usize..end {
+                    self.queue.push(unsafe poolp[j].atom);
                 }
             }
             self.cc_lend.push(self.queue.len() as u32);
@@ -6237,17 +6263,10 @@ extend Solver {
         self.cc_roots.clear_copy();
         self.cc_roots.extend_copy(&self.queue);
         self.cc_valid = true;
-        if self.rep.len() < n {
-            self.rep.resize_default(n);
-            self.next.resize_default(n);
-            self.size.resize_default(n);
-            self.ehead.resize_default(n);
-        } else {
-            self.rep.truncate_copy(n);
-            self.next.truncate_copy(n);
-            self.size.truncate_copy(n);
-            self.ehead.truncate_copy(n);
-        }
+        vec_prep_u32(&mut self.rep, n);
+        vec_prep_u32(&mut self.next, n);
+        vec_prep_u32(&mut self.size, n);
+        vec_prep_u32(&mut self.ehead, n);
         let rp = self.rep.as_mut_ptr();
         let np = self.next.as_mut_ptr();
         let sp = self.size.as_mut_ptr();
@@ -6274,8 +6293,8 @@ extend Solver {
         }
         if unlikely(self.seen.len() < n) {
             let nl = n.max(self.seen.len() * 2);
-            self.seen.resize_default(nl);
-            self.sedge.resize_default(nl);
+            vec_grow_zero_u16(&mut self.seen, nl);
+            vec_grow_zero_u32(&mut self.sedge, nl);
         }
         // The users of each term: rebuild CSR only when new terms were added or table reset.
         if !keep || n != n0 || self.ustart.len() != n + 1 {
@@ -6287,34 +6306,13 @@ extend Solver {
                 let o = (unsafe olp[j]) as usize;
                 unsafe usp[o + 1] += 1;
             }
-            let z4 = Simd::<u32, 4>::splat(0u32);
-            let mut carry = z4;
             let n1 = n + 1;
-            let mut pi: usize = 0;
-            while pi + 4 <= n1 {
-                let v = unsafe simd::load_unaligned::<u32, 4>(usp + pi);
-                let t1 = v.wrapping_add(simd::shuffle(z4, v, [0, 4, 5, 6]));
-                let t2 = t1.wrapping_add(simd::shuffle(z4, t1, [0, 1, 4, 5]));
-                let incl = t2.wrapping_add(carry);
-                unsafe simd::store_unaligned::<u32, 4>(usp + pi, incl);
-                carry = simd::swizzle(incl, [3, 3, 3, 3]);
-                pi += 4;
-            }
-            let mut ps = if pi > 0 {
-                unsafe usp[pi - 1]
-            } else {
-                0u32
-            };
-            while pi < n1 {
+            let mut ps: u32 = 0;
+            for pi in 0..n1 {
                 ps += unsafe usp[pi];
                 unsafe usp[pi] = ps;
-                pi += 1;
             }
-            if self.ulist.len() < olen {
-                self.ulist.resize_default(olen);
-            } else {
-                self.ulist.truncate_copy(olen);
-            }
+            vec_prep_u32(&mut self.ulist, olen);
             self.cc_fillp.clear_copy();
             self.cc_fillp.extend_copy(&self.ustart);
             let ulp = self.ulist.as_mut_ptr();
@@ -6334,8 +6332,8 @@ extend Solver {
         self.cc_valid = true;
         self.sig.clear();
         self.sig.reserve(n);
-        self.pend.clear();
-        self.edges.clear();
+        self.pend.clear_copy();
+        self.edges.clear_copy();
         self.enext.clear_copy();
         self.memo.clear();
         let osp = self.ostart.as_ptr();
@@ -6417,16 +6415,13 @@ extend Solver {
         }
         let mut j = s as usize;
         let end = (s + n) as usize;
-        if self.jroot.len() == 0 && n >= 4 {
-            let rep_s = self.rep.as_slice();
-            let all4 = Mask::<4>::splat(true);
-            let zero4 = Simd::<u32, 4>::splat(0);
-            while j + 4 <= end {
-                let ops = unsafe simd::load_unaligned::<u32, 4>(olp + j);
-                let rs = unsafe simd::gather_unchecked::<u32, u32, 4>(rep_s, ops, all4, zero4);
-                h = hmix(hmix(hmix(hmix(h, rs[0]), rs[1]), rs[2]), rs[3]);
-                j += 4;
+        if self.jroot.len() == 0 {
+            let rp = self.rep.as_ptr();
+            while j < end {
+                h = hmix(h, unsafe rp[(unsafe olp[j]) as usize]);
+                j += 1;
             }
+            return h;
         }
         while j < end {
             h = hmix(h, self.cls(unsafe olp[j]));
@@ -6471,29 +6466,21 @@ extend Solver {
         let sv = self.ostart[v as usize] as usize;
         let nu = self.ostart[u as usize + 1] as usize - su;
         let olp = self.olist.as_ptr();
-        let mut j: usize = 0;
-        if !swap && self.jroot.len() == 0 && nu >= 4 {
-            let rep_s = self.rep.as_slice();
-            let all4 = Mask::<4>::splat(true);
-            let zero4 = Simd::<u32, 4>::splat(0);
-            while j + 4 <= nu {
-                let oa = unsafe simd::load_unaligned::<u32, 4>(olp + su + j);
-                let ob = unsafe simd::load_unaligned::<u32, 4>(olp + sv + j);
-                let ra = unsafe simd::gather_unchecked::<u32, u32, 4>(rep_s, oa, all4, zero4);
-                let rb = unsafe simd::gather_unchecked::<u32, u32, 4>(rep_s, ob, all4, zero4);
-                if simd::reduce_or((ra ^ rb).bitcast::<u64, 2>()) != 0 {
+        if !swap && self.jroot.len() == 0 {
+            let rp = self.rep.as_ptr();
+            for j in 0..nu {
+                if unsafe rp[(unsafe olp[su + j]) as usize] != unsafe rp[(unsafe olp[sv + j]) as usize] {
                     return false;
                 }
-                j += 4;
             }
+            return true;
         }
-        while j < nu {
+        for j in 0..nu {
             let a = unsafe olp[su + j];
             let b = unsafe olp[sv + pick(swap, nu - 1 - j, j)];
             if self.cls(a) != self.cls(b) {
                 return false;
             }
-            j += 1;
         }
         return true;
     }
@@ -6502,44 +6489,14 @@ extend Solver {
     // (`true` for a literal, `false` for a negated one), where the closure holds that constant: an
     // application of a bool argument is then one with the constant (`f(x)` and `f(true)` under `x`).
     fn lit_edges(self: &mut Self, tm: &Terms, st: &Stated) {
-        static_assert(sizeof(Term) == 16, "Term layout");
         let mut kc: [u32; 2] = [NONE, NONE];
         let n = self.cc_term.len();
         let ctp = self.cc_term.as_ptr();
-        let ts_u32 = unsafe Slice::<u32> { ptr: tm.ts.as_ptr() as *const u32, len: tm.ts.len() * 4 };
-        let all4 = Mask::<4>::splat(true);
-        let zero4 = Simd::<u32, 4>::splat(0);
-        let two4 = Simd::<u32, 4>::splat(2);
-        let three4 = Simd::<u32, 4>::splat(3);
-        let sh16_4 = Simd::<u32, 4>::splat(16);
-        let ff4 = Simd::<u32, 4>::splat(0xFF);
-        let t_bool4 = Simd::<u32, 4>::splat(T_BOOL);
-        let mut i: usize = 0;
-        while i + 4 <= n {
-            let tids = unsafe simd::load_unaligned::<u32, 4>(ctp + i);
-            let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(
-                ts_u32,
-                tids.wrapping_shl(two4) | three4,
-                all4,
-                zero4,
-            );
-            let mut hits = (metas.wrapping_shr(sh16_4) & ff4).equal(t_bool4).to_bits();
-            while hits != 0 {
-                let lane = hits.trailing_zeros();
-                hits &= hits - 1;
-                let x = tm.ref_at(tids[lane]);
-                if x.k_ix < 2 && kc[x.k_ix as usize] == NONE {
-                    kc[x.k_ix as usize] = (i + lane) as u32;
-                }
-            }
-            i += 4;
-        }
-        while i < n {
+        for i in 0..n {
             let x = tm.ref_at(unsafe ctp[i]);
             if x.op == T_BOOL && x.k_ix < 2 && kc[x.k_ix as usize] == NONE {
                 kc[x.k_ix as usize] = i as u32;
             }
-            i += 1;
         }
         if kc[0] == NONE && kc[1] == NONE {
             return;
@@ -6647,13 +6604,17 @@ extend Solver {
         self.br_atoms.clear_copy();
         self.br_ea.clear_copy();
         self.br_eb.clear_copy();
-        self.br_ek.clear();
-        self.br_er.clear();
-        for i in 0..st.rows.len() {
-            let x = st.rows[i];
-            let rr = RowRef { i: i as u32, kind: RW_IN };
+        self.br_ek.clear_copy();
+        self.br_er.clear_copy();
+        let nrows = st.rows.len();
+        let rowp = st.rows.as_ptr();
+        let poolp = st.pool.as_ptr();
+        let mut has_unit = false;
+        for i in 0..nrows {
+            let x = unsafe rowp[i];
             if x.len == 0 {
                 if zero < x.k {
+                    let rr = RowRef { i: i as u32, kind: RW_IN };
                     let ms = self.pf.mults.len() as u32;
                     self.pf.mults.push(Mult { m: one, r: rr });
                     let nd = self.pf.nodes.len() as u32;
@@ -6665,18 +6626,20 @@ extend Solver {
                 continue;
             }
             if x.len == 1 {
-                let t0 = st.pool[x.start as usize];
+                let t0 = unsafe poolp[x.start as usize];
                 if t0.c == one || t0.c == neg1 {
-                    if !self.br_ix.contains_key(&t0.atom) {
-                        self.br_ix.insert(t0.atom, self.br_atoms.len() as u32);
+                    has_unit = true;
+                    let next_id = self.br_atoms.len() as u32;
+                    let (_, ins) = self.br_ix.get_or_insert(t0.atom, next_id);
+                    if ins {
                         self.br_atoms.push(t0.atom);
                     }
                 }
                 continue;
             }
             if x.len == 2 {
-                let t0 = st.pool[x.start as usize];
-                let t1 = st.pool[(x.start + 1) as usize];
+                let t0 = unsafe poolp[x.start as usize];
+                let t1 = unsafe poolp[(x.start + 1) as usize];
                 if t0.atom == t1.atom {
                     continue;
                 }
@@ -6687,28 +6650,20 @@ extend Solver {
                 } else {
                     continue;
                 };
-                let ua = switch self.br_ix.get(&pa) {
-                    Some(v) => *v,
-                    None => {
-                        let id = self.br_atoms.len() as u32;
-                        self.br_ix.insert(pa, id);
-                        self.br_atoms.push(pa);
-                        id
-                    },
-                };
-                let ub = switch self.br_ix.get(&pb) {
-                    Some(v) => *v,
-                    None => {
-                        let id = self.br_atoms.len() as u32;
-                        self.br_ix.insert(pb, id);
-                        self.br_atoms.push(pb);
-                        id
-                    },
-                };
+                let id_a = self.br_atoms.len() as u32;
+                let (ua, ins_a) = self.br_ix.get_or_insert(pa, id_a);
+                if ins_a {
+                    self.br_atoms.push(pa);
+                }
+                let id_b = self.br_atoms.len() as u32;
+                let (ub, ins_b) = self.br_ix.get_or_insert(pb, id_b);
+                if ins_b {
+                    self.br_atoms.push(pb);
+                }
                 self.br_ea.push(ua);
                 self.br_eb.push(ub);
                 self.br_ek.push(x.k);
-                self.br_er.push(rr);
+                self.br_er.push(RowRef { i: i as u32, kind: RW_IN });
             }
         }
         let na = self.br_atoms.len();
@@ -6724,105 +6679,121 @@ extend Solver {
         vec_simd_fill_u8(&mut self.br_lo_d, na, 0);
         vec_simd_fill_u8(&mut self.br_hi_d, na, 0);
         self.br_log_prev.clear_copy();
-        self.br_log_r.clear();
+        self.br_log_r.clear_copy();
+        let atp = self.br_atoms.as_ptr();
+        let hlo = self.br_has_lo.as_mut_ptr();
+        let hhi = self.br_has_hi.as_mut_ptr();
+        let lop = self.br_lo.as_mut_ptr();
+        let hip = self.br_hi.as_mut_ptr();
+        let loid = self.br_lo_id.as_mut_ptr();
+        let hiid = self.br_hi_id.as_mut_ptr();
+        let lod = self.br_lo_d.as_mut_ptr();
+        let hid = self.br_hi_d.as_mut_ptr();
         for u in 0..na {
-            let a = self.br_atoms[u];
+            let a = unsafe atp[u];
             if let Some(l) = tm.low(a) {
-                self.br_has_lo.set(u, true);
-                self.br_lo.set(u, l);
-                self.br_lo_id.set(u, self.br_log_r.len() as u32);
+                unsafe hlo[u] = true;
+                unsafe lop[u] = l;
+                unsafe loid[u] = self.br_log_r.len() as u32;
                 self.br_log_prev.push(NONE);
                 self.br_log_r.push(RowRef { i: a, kind: RW_LO });
             }
             if let Some(h) = tm.high(a) {
-                self.br_has_hi.set(u, true);
-                self.br_hi.set(u, h);
-                self.br_hi_id.set(u, self.br_log_r.len() as u32);
+                unsafe hhi[u] = true;
+                unsafe hip[u] = h;
+                unsafe hiid[u] = self.br_log_r.len() as u32;
                 self.br_log_prev.push(NONE);
                 self.br_log_r.push(RowRef { i: a, kind: RW_HI });
             }
         }
         let mut bad = NONE;
-        for i in 0..st.rows.len() {
-            let x = st.rows[i];
-            if x.len != 1 {
-                continue;
-            }
-            let rr = RowRef { i: i as u32, kind: RW_IN };
-            let t0 = st.pool[x.start as usize];
-            let u = switch self.br_ix.get(&t0.atom) {
-                Some(v) => (*v) as usize,
-                None => {
+        if has_unit {
+            for i in 0..nrows {
+                let x = unsafe rowp[i];
+                if x.len != 1 {
                     continue;
-                },
-            };
-            if t0.c == neg1 {
-                if !self.br_has_lo[u] || self.br_lo[u] < x.k {
-                    self.br_has_lo.set(u, true);
-                    self.br_lo.set(u, x.k);
-                    self.br_lo_id.set(u, self.br_log_r.len() as u32);
-                    self.br_lo_d.set(u, 0);
-                    self.br_log_prev.push(NONE);
-                    self.br_log_r.push(rr);
                 }
-            } else if t0.c == one {
-                if let Some(v) = ck(zero.checked_sub(&x.k)) {
-                    if !self.br_has_hi[u] || v < self.br_hi[u] {
-                        self.br_has_hi.set(u, true);
-                        self.br_hi.set(u, v);
-                        self.br_hi_id.set(u, self.br_log_r.len() as u32);
-                        self.br_hi_d.set(u, 0);
+                let t0 = unsafe poolp[x.start as usize];
+                if t0.c != neg1 && t0.c != one {
+                    continue;
+                }
+                let u = switch self.br_ix.get(&t0.atom) {
+                    Some(v) => (*v) as usize,
+                    None => {
+                        continue;
+                    },
+                };
+                let rr = RowRef { i: i as u32, kind: RW_IN };
+                if t0.c == neg1 {
+                    if !unsafe hlo[u] || unsafe lop[u] < x.k {
+                        unsafe hlo[u] = true;
+                        unsafe lop[u] = x.k;
+                        unsafe loid[u] = self.br_log_r.len() as u32;
+                        unsafe lod[u] = 0;
+                        self.br_log_prev.push(NONE);
+                        self.br_log_r.push(rr);
+                    }
+                } else if let Some(v) = ck(zero.checked_sub(&x.k)) {
+                    if !unsafe hhi[u] || v < unsafe hip[u] {
+                        unsafe hhi[u] = true;
+                        unsafe hip[u] = v;
+                        unsafe hiid[u] = self.br_log_r.len() as u32;
+                        unsafe hid[u] = 0;
                         self.br_log_prev.push(NONE);
                         self.br_log_r.push(rr);
                     }
                 }
-            }
-            if self.br_has_lo[u] && self.br_has_hi[u] && self.br_hi[u] < self.br_lo[u] {
-                bad = u as u32;
-                break;
+                if unsafe hlo[u] && unsafe hhi[u] && unsafe hip[u] < unsafe lop[u] {
+                    bad = u as u32;
+                    break;
+                }
             }
         }
         let ne = self.br_ea.len();
+        let eap = self.br_ea.as_ptr();
+        let ebp = self.br_eb.as_ptr();
+        let ekp = self.br_ek.as_ptr();
+        let erp = self.br_er.as_ptr();
         for _pass in 0..6u32 {
             if bad != NONE || ne == 0 || !self.spend(1) {
                 break;
             }
             let mut ch = false;
             for e in 0..ne {
-                let ua = self.br_ea[e] as usize;
-                let ub = self.br_eb[e] as usize;
-                let k = self.br_ek[e];
+                let ua = (unsafe eap[e]) as usize;
+                let ub = (unsafe ebp[e]) as usize;
+                let k = unsafe ekp[e];
                 // ua - ub + k <= 0  ==>  ub >= ua + k  and  ua <= ub - k.
-                if self.br_has_lo[ua] && self.br_lo_d[ua] < 8 {
-                    if let Some(v) = ck(self.br_lo[ua].checked_add(&k)) {
-                        if !self.br_has_lo[ub] || self.br_lo[ub] < v {
-                            self.br_has_lo.set(ub, true);
-                            self.br_lo.set(ub, v);
+                if unsafe hlo[ua] && unsafe lod[ua] < 8 {
+                    if let Some(v) = ck((unsafe lop[ua]).checked_add(&k)) {
+                        if !unsafe hlo[ub] || unsafe lop[ub] < v {
+                            unsafe hlo[ub] = true;
+                            unsafe lop[ub] = v;
                             let nid = self.br_log_r.len() as u32;
-                            self.br_log_prev.push(self.br_lo_id[ua]);
-                            self.br_log_r.push(self.br_er[e]);
-                            self.br_lo_id.set(ub, nid);
-                            self.br_lo_d.set(ub, self.br_lo_d[ua] + 1);
+                            self.br_log_prev.push(unsafe loid[ua]);
+                            self.br_log_r.push(unsafe erp[e]);
+                            unsafe loid[ub] = nid;
+                            unsafe lod[ub] = unsafe lod[ua] + 1;
                             ch = true;
-                            if self.br_has_hi[ub] && self.br_hi[ub] < v {
+                            if unsafe hhi[ub] && unsafe hip[ub] < v {
                                 bad = ub as u32;
                                 break;
                             }
                         }
                     }
                 }
-                if self.br_has_hi[ub] && self.br_hi_d[ub] < 8 {
-                    if let Some(v) = ck(self.br_hi[ub].checked_sub(&k)) {
-                        if !self.br_has_hi[ua] || v < self.br_hi[ua] {
-                            self.br_has_hi.set(ua, true);
-                            self.br_hi.set(ua, v);
+                if unsafe hhi[ub] && unsafe hid[ub] < 8 {
+                    if let Some(v) = ck((unsafe hip[ub]).checked_sub(&k)) {
+                        if !unsafe hhi[ua] || v < unsafe hip[ua] {
+                            unsafe hhi[ua] = true;
+                            unsafe hip[ua] = v;
                             let nid = self.br_log_r.len() as u32;
-                            self.br_log_prev.push(self.br_hi_id[ub]);
-                            self.br_log_r.push(self.br_er[e]);
-                            self.br_hi_id.set(ua, nid);
-                            self.br_hi_d.set(ua, self.br_hi_d[ub] + 1);
+                            self.br_log_prev.push(unsafe hiid[ub]);
+                            self.br_log_r.push(unsafe erp[e]);
+                            unsafe hiid[ua] = nid;
+                            unsafe hid[ua] = unsafe hid[ub] + 1;
                             ch = true;
-                            if self.br_has_lo[ua] && v < self.br_lo[ua] {
+                            if unsafe hlo[ua] && v < unsafe lop[ua] {
                                 bad = ua as u32;
                                 break;
                             }
@@ -6930,7 +6901,7 @@ extend Solver {
         if q != self.pend.len() {
             return None;
         }
-        self.pend.clear();
+        self.pend.clear_copy();
         // Members of aggregates and updates: a class with one gives each member selection of its terms
         // the folded member (`sel_fold`), then the closure again.
         if self.sel_round < SEL_ROUNDS && self.sel_merges(tm) {
@@ -6969,263 +6940,188 @@ extend Solver {
     fn sel_merges(self: &mut Self, tm: &Terms) bool {
         let n = self.cc_term.len();
         let mut any = false;
-        // Element reads of sequences a class equates with an array's view: the array's member, where the
-        // closure holds it (`seq_fold`). Filter `T_CALL` terms 4-wide via SIMD `gather_unchecked`.
-        static_assert(sizeof(Term) == 16, "Term layout");
         let ctp = self.cc_term.as_ptr();
-        let ts_u32 = unsafe Slice::<u32> { ptr: tm.ts.as_ptr() as *const u32, len: tm.ts.len() * 4 };
-        let all4 = Mask::<4>::splat(true);
-        let zero4 = Simd::<u32, 4>::splat(0);
-        let two4 = Simd::<u32, 4>::splat(2);
-        let three4 = Simd::<u32, 4>::splat(3);
-        let sh16_4 = Simd::<u32, 4>::splat(16);
-        let ff4 = Simd::<u32, 4>::splat(0xFF);
-        let t_call4 = Simd::<u32, 4>::splat(T_CALL);
-        let t_sel4 = Simd::<u32, 4>::splat(T_SEL);
-        let mut i_blk: usize = 0;
-        while i_blk < n {
-            let mut hits: u64 = 0;
-            let step: usize = if i_blk + 4 <= n {
-                let tids = unsafe simd::load_unaligned::<u32, 4>(ctp + i_blk);
-                let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(
-                    ts_u32,
-                    tids.wrapping_shl(two4) | three4,
-                    all4,
-                    zero4,
-                );
-                hits = (metas.wrapping_shr(sh16_4) & ff4).equal(t_call4).to_bits();
-                4
-            } else {
-                hits = (tm.ref_at(unsafe ctp[i_blk]).op == T_CALL) as u64;
-                1
-            };
-            while hits != 0 {
-                let lane = hits.trailing_zeros();
-                hits &= hits - 1;
-                let i = i_blk + lane;
-                let is_len = seq_term(tm, self.cc_term[i], SEQ_LEN);
-                if !is_len && !seq_term(tm, self.cc_term[i], SEQ_AT) {
+        for i in 0..n {
+            let ti = unsafe ctp[i];
+            if tm.ref_at(ti).op != T_CALL {
+                continue;
+            }
+            let is_len = seq_term(tm, ti, SEQ_LEN);
+            if !is_len && !seq_term(tm, ti, SEQ_AT) {
+                continue;
+            }
+            let s = tm.args[tm.ref_at(ti).a as usize];
+            let si = switch self.cc_ix.get(&s) {
+                Some(v) => *v,
+                None => {
                     continue;
+                },
+            };
+            let mut m = si;
+            for _k in 0..n {
+                let mt = self.cc_term[m as usize];
+                let mtx = tm.ref_at(mt);
+                if m != si && mtx.op == T_CALL && tm.num_ref(mtx).shr72_is_one() && !seq_term(tm, mt, SEQ_AT) {
+                    self.push_want(ti, mt, NONE);
                 }
-                let s = tm.args[tm.ref_at(self.cc_term[i]).a as usize];
-                let si = switch self.cc_ix.get(&s) {
-                    Some(v) => *v,
-                    None => {
-                        continue;
-                    },
-                };
-                let mut m = si;
-                for _k in 0..n {
-                    let mt = self.cc_term[m as usize];
-                    let mtx = tm.ref_at(mt);
-                    if m != si && mtx.op == T_CALL && tm.num_ref(mtx).shr(72) == Num::one() && !seq_term(tm, mt, SEQ_AT) {
-                        self.push_want(self.cc_term[i], mt, NONE);
-                    }
-                    if !is_len && seq_term(tm, mt, SEQ_VIEWA) {
-                        let x = tm.args[mtx.a as usize];
-                        let xx = tm.ref_at(x);
-                        if xx.op == T_AGG || xx.op == T_UPD {
-                            let w = sel_fold(tm, x, tm.args[(tm.ref_at(self.cc_term[i]).a + 1) as usize]);
-                            if w != NONE {
-                                if let Some(wi) = self.cc_ix.get(&w) {
-                                    if self.rep[(*wi) as usize] != self.rep[i] {
-                                        self.pend.push(Edge { u: i as u32, v: *wi, p: si, q: m, kind: E_SEQ });
-                                        any = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        } else if let Some(xi0) = self.cc_ix.get(&x) {
-                            let xi = (*xi0) as usize;
-                            for q in self.ustart[xi]..self.ustart[xi + 1] {
-                                let j = self.ulist[q as usize] as usize;
-                                let t = self.cc_term[j];
-                                let tx = tm.ref_at(t);
-                                if tx.op == T_SEL && tx.a == x && self.rep[j] != self.rep[i] && seq_fold(
-                                    tm,
-                                    self.cc_term[i],
-                                    mt,
-                                    t,
-                                ) {
-                                    self.pend.push(Edge { u: i as u32, v: j as u32, p: si, q: m, kind: E_SEQ });
+                if !is_len && seq_term(tm, mt, SEQ_VIEWA) {
+                    let x = tm.args[mtx.a as usize];
+                    let xx = tm.ref_at(x);
+                    if xx.op == T_AGG || xx.op == T_UPD {
+                        let w = sel_fold(tm, x, tm.args[(tm.ref_at(ti).a + 1) as usize]);
+                        if w != NONE {
+                            if let Some(wi) = self.cc_ix.get(&w) {
+                                if self.rep[(*wi) as usize] != self.rep[i] {
+                                    self.pend.push(Edge { u: i as u32, v: *wi, p: si, q: m, kind: E_SEQ });
                                     any = true;
                                     break;
                                 }
                             }
                         }
-                    }
-                    m = self.next[m as usize];
-                    if m == si {
-                        break;
+                    } else if let Some(xi0) = self.cc_ix.get(&x) {
+                        let xi = (*xi0) as usize;
+                        for q in self.ustart[xi]..self.ustart[xi + 1] {
+                            let j = self.ulist[q as usize] as usize;
+                            let t = self.cc_term[j];
+                            let tx = tm.ref_at(t);
+                            if tx.op == T_SEL && tx.a == x && self.rep[j] != self.rep[i] && seq_fold(tm, ti, mt, t) {
+                                self.pend.push(Edge { u: i as u32, v: j as u32, p: si, q: m, kind: E_SEQ });
+                                any = true;
+                                break;
+                            }
+                        }
                     }
                 }
+                m = self.next[m as usize];
+                if m == si {
+                    break;
+                }
             }
-            i_blk += step;
         }
         // Member reads of arrays whose views the closure holds: the view's class may hold another sequence, a
         // term of a sequence function (the view of another array among them) or a variable.
         // A small array is the aggregate of its members' reads (`Prover::eta`): its view is also the view of
         // the array they read.
         let mut has_views = false;
-        let mut vi_blk: usize = 0;
-        while vi_blk < n {
-            let mut hits: u64 = 0;
-            let step: usize = if vi_blk + 4 <= n {
-                let tids = unsafe simd::load_unaligned::<u32, 4>(ctp + vi_blk);
-                let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(
-                    ts_u32,
-                    tids.wrapping_shl(two4) | three4,
-                    all4,
-                    zero4,
-                );
-                hits = (metas.wrapping_shr(sh16_4) & ff4).equal(t_call4).to_bits();
-                4
-            } else {
-                hits = (tm.ref_at(unsafe ctp[vi_blk]).op == T_CALL) as u64;
-                1
-            };
-            while hits != 0 {
-                let lane = hits.trailing_zeros();
-                hits &= hits - 1;
-                let i = vi_blk + lane;
-                if seq_term(tm, self.cc_term[i], SEQ_VIEWA) {
-                    if !has_views {
-                        self.sel_views.clear();
-                        has_views = true;
-                    }
-                    let a0 = tm.args[tm.ref_at(self.cc_term[i]).a as usize];
-                    self.sel_views.insert(a0, i as u32);
-                    let ax = tm.ref_at(a0);
-                    if ax.op == T_AGG && ax.b != 0 && tm.ref_at(tm.args[ax.a as usize]).op == T_SEL {
-                        let base = tm.ref_at(tm.args[ax.a as usize]).a;
-                        let mut whole = true;
-                        for j in 0..ax.b {
-                            let ej = tm.ref_at(tm.args[(ax.a + j) as usize]);
-                            let kj = tm.ref_at(ej.b);
-                            whole = whole && ej.op == T_SEL && ej.a == base && kj.op == T_INT && *tm.num_ref(kj) == wide(
-                                j,
-                            );
+        for i in 0..n {
+            let ti = unsafe ctp[i];
+            if tm.ref_at(ti).op != T_CALL || !seq_term(tm, ti, SEQ_VIEWA) {
+                continue;
+            }
+            if !has_views {
+                self.sel_views.clear();
+                has_views = true;
+            }
+            let a0 = tm.args[tm.ref_at(ti).a as usize];
+            self.sel_views.insert(a0, i as u32);
+            let ax = tm.ref_at(a0);
+            if ax.op == T_AGG && ax.b != 0 && tm.ref_at(tm.args[ax.a as usize]).op == T_SEL {
+                let base = tm.ref_at(tm.args[ax.a as usize]).a;
+                let mut whole = true;
+                for j in 0..ax.b {
+                    let ej = tm.ref_at(tm.args[(ax.a + j) as usize]);
+                    let kj = tm.ref_at(ej.b);
+                    whole = whole && ej.op == T_SEL && ej.a == base && kj.op == T_INT && *tm.num_ref(kj) == wide(j);
+                }
+                if whole {
+                    self.sel_views.insert(base, i as u32);
+                }
+            }
+        }
+        for i in 0..n {
+            let cti = unsafe ctp[i];
+            let x = tm.ref_at(cti);
+            if x.op != T_SEL {
+                continue;
+            }
+            let (xa, xb) = (x.a, x.b);
+            if has_views {
+                if let Some(vi0) = self.sel_views.get(&xa) {
+                    let vi = *vi0;
+                    let mut m = vi;
+                    for _k in 0..n {
+                        let mt = self.cc_term[m as usize];
+                        let mtx = tm.ref_at(mt);
+                        let sq = mtx.op == T_VAR || mtx.op == T_CALL && tm.num_ref(mtx).shr72_is_one();
+                        if m != vi && sq {
+                            self.push_want(cti, mt, self.cc_term[vi as usize]);
                         }
-                        if whole {
-                            self.sel_views.insert(base, i as u32);
+                        m = self.next[m as usize];
+                        if m == vi {
+                            break;
                         }
                     }
                 }
             }
-            vi_blk += step;
-        }
-        let mut si_blk: usize = 0;
-        while si_blk < n {
-            let mut hits: u64 = 0;
-            let step: usize = if si_blk + 4 <= n {
-                let tids = unsafe simd::load_unaligned::<u32, 4>(ctp + si_blk);
-                let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(
-                    ts_u32,
-                    tids.wrapping_shl(two4) | three4,
-                    all4,
-                    zero4,
-                );
-                hits = (metas.wrapping_shr(sh16_4) & ff4).equal(t_sel4).to_bits();
-                4
-            } else {
-                hits = (tm.ref_at(unsafe ctp[si_blk]).op == T_SEL) as u64;
-                1
-            };
-            while hits != 0 {
-                let lane = hits.trailing_zeros();
-                hits &= hits - 1;
-                let i = si_blk + lane;
-                let x = tm.ref_at(self.cc_term[i]);
-                let (xa, xb) = (x.a, x.b);
-                if has_views {
-                    if let Some(vi0) = self.sel_views.get(&xa) {
-                        let vi = *vi0;
-                        let mut m = vi;
-                        for _k in 0..n {
-                            let mt = self.cc_term[m as usize];
-                            let mtx = tm.ref_at(mt);
-                            let sq = mtx.op == T_VAR || mtx.op == T_CALL && tm.num_ref(mtx).shr(72) == Num::one();
-                            if m != vi && sq {
-                                self.push_want(self.cc_term[i], mt, self.cc_term[vi as usize]);
-                            }
-                            m = self.next[m as usize];
-                            if m == vi {
-                                break;
-                            }
-                        }
-                    }
-                }
-                // A member of a downcast `down(y, v)` (`T_DOWN`): where `y`'s class holds a literal of variant `v`
-                // (`T_AGG` marked `v + 1`), that literal's member.
-                let bx = tm.ref_at(xa);
-                if bx.op == T_DOWN {
-                    let (bxa, bxk) = (bx.a, tm.num(bx));
-                    if let Some(yi) = self.cc_ix.get(&bxa) {
-                        let yi = *yi;
-                        let mut m = yi;
-                        for _k in 0..n {
-                            let mt = self.cc_term[m as usize];
-                            let mx = tm.ref_at(mt);
-                            if mx.op == T_AGG && *tm.num_ref(mx) == bxk + Num::one() {
-                                let w = sel_fold(tm, mt, xb);
-                                if w != NONE {
-                                    if let Some(wi) = self.cc_ix.get(&w) {
-                                        if self.rep[(*wi) as usize] != self.rep[i] {
-                                            self.pend.push(Edge { u: i as u32, v: *wi, p: yi, q: m, kind: E_SEL });
-                                            any = true;
-                                            break;
-                                        }
+            // A member of a downcast `down(y, v)` (`T_DOWN`): where `y`'s class holds a literal of variant `v`
+            // (`T_AGG` marked `v + 1`), that literal's member.
+            let bx = tm.ref_at(xa);
+            if bx.op == T_DOWN {
+                let (bxa, bxk) = (bx.a, tm.num(bx));
+                if let Some(yi) = self.cc_ix.get(&bxa) {
+                    let yi = *yi;
+                    let mut m = yi;
+                    for _k in 0..n {
+                        let mt = self.cc_term[m as usize];
+                        let mx = tm.ref_at(mt);
+                        if mx.op == T_AGG && *tm.num_ref(mx) == bxk + Num::one() {
+                            let w = sel_fold(tm, mt, xb);
+                            if w != NONE {
+                                if let Some(wi) = self.cc_ix.get(&w) {
+                                    if self.rep[(*wi) as usize] != self.rep[i] {
+                                        self.pend.push(Edge { u: i as u32, v: *wi, p: yi, q: m, kind: E_SEL });
+                                        any = true;
+                                        break;
                                     }
                                 }
                             }
-                            m = self.next[m as usize];
-                            if m == yi {
-                                break;
-                            }
                         }
-                    }
-                }
-                let ti = switch self.cc_ix.get(&xa) {
-                    Some(v) => *v,
-                    None => {
-                        continue;
-                    },
-                };
-                let mut m = ti;
-                for _k in 0..n {
-                    let mx = tm.ref_at(self.cc_term[m as usize]);
-                    // An array a copy wrote (four operands, `Prover::mem_copy`): its members by cases, which
-                    // the prover makes.
-                    if mx.op == T_CALL && mx.b == 4 && tm.num_ref(mx).shr(72).is_zero() && m != ti {
-                        self.push_want(self.cc_term[i], self.cc_term[m as usize], NONE);
-                    }
-                    if mx.op == T_AGG || mx.op == T_UPD {
-                        let w = sel_fold_read(tm, self.cc_term[m as usize], self.cc_term[i]);
-                        let wi = if w != NONE {
-                            switch self.cc_ix.get(&w) {
-                                Some(v) => *v,
-                                None => NONE,
-                            }
-                        } else {
-                            NONE
-                        };
-                        if wi != NONE {
-                            if self.rep[wi as usize] != self.rep[i] {
-                                self.pend.push(Edge { u: i as u32, v: wi, p: ti, q: m, kind: E_SEL });
-                                any = true;
-                                break;
-                            }
-                        } else if m != ti {
-                            self.push_want(self.cc_term[i], self.cc_term[m as usize], NONE);
+                        m = self.next[m as usize];
+                        if m == yi {
+                            break;
                         }
-                    }
-                    m = self.next[m as usize];
-                    if m == ti {
-                        break;
                     }
                 }
             }
-            si_blk += step;
+            let ti = switch self.cc_ix.get(&xa) {
+                Some(v) => *v,
+                None => {
+                    continue;
+                },
+            };
+            let mut m = ti;
+            for _k in 0..n {
+                let mx = tm.ref_at(self.cc_term[m as usize]);
+                // An array a copy wrote (four operands, `Prover::mem_copy`): its members by cases, which
+                // the prover makes.
+                if mx.op == T_CALL && mx.b == 4 && tm.num_ref(mx).shr72_is_zero() && m != ti {
+                    self.push_want(self.cc_term[i], self.cc_term[m as usize], NONE);
+                }
+                if mx.op == T_AGG || mx.op == T_UPD {
+                    let w = sel_fold_read(tm, self.cc_term[m as usize], self.cc_term[i]);
+                    let wi = if w != NONE {
+                        switch self.cc_ix.get(&w) {
+                            Some(v) => *v,
+                            None => NONE,
+                        }
+                    } else {
+                        NONE
+                    };
+                    if wi != NONE {
+                        if self.rep[wi as usize] != self.rep[i] {
+                            self.pend.push(Edge { u: i as u32, v: wi, p: ti, q: m, kind: E_SEL });
+                            any = true;
+                            break;
+                        }
+                    } else if m != ti {
+                        self.push_want(self.cc_term[i], self.cc_term[m as usize], NONE);
+                    }
+                }
+                m = self.next[m as usize];
+                if m == ti {
+                    break;
+                }
+            }
         }
         return any;
     }
@@ -7233,58 +7129,27 @@ extend Solver {
     // A merged pair the branch states unequal, opposite literals in one class, or two different
     // constants in one class: Some(true) with the proof's end set.
     fn conflict(self: &mut Self, tm: &Terms) Option<bool> {
-        static_assert(sizeof(Term) == 16, "Term layout");
         // The constants of each class, by their first member.
         let n = self.cc_term.len();
         vec_simd_fill_u32(&mut self.cc_tmp, n, NONE);
         let kp = self.cc_tmp.as_mut_ptr();
         let rp = self.rep.as_ptr();
         let ctp = self.cc_term.as_ptr();
-        let ts_u32 = unsafe Slice::<u32> { ptr: tm.ts.as_ptr() as *const u32, len: tm.ts.len() * 4 };
-        let all4 = Mask::<4>::splat(true);
-        let zero4 = Simd::<u32, 4>::splat(0);
-        let two4 = Simd::<u32, 4>::splat(2);
-        let three4 = Simd::<u32, 4>::splat(3);
-        let sh16_4 = Simd::<u32, 4>::splat(16);
-        let ff4 = Simd::<u32, 4>::splat(0xFF);
-        let t_int4 = Simd::<u32, 4>::splat(T_INT);
-        let t_bool4 = Simd::<u32, 4>::splat(T_BOOL);
-        let mut i_blk: usize = 0;
-        while i_blk < n {
-            let mut hits: u64 = 0;
-            let step: usize = if i_blk + 4 <= n {
-                let tids = unsafe simd::load_unaligned::<u32, 4>(ctp + i_blk);
-                let metas = unsafe simd::gather_unchecked::<u32, u32, 4>(
-                    ts_u32,
-                    tids.wrapping_shl(two4) | three4,
-                    all4,
-                    zero4,
-                );
-                let ops = metas.wrapping_shr(sh16_4) & ff4;
-                hits = (ops.equal(t_int4) | ops.equal(t_bool4)).to_bits();
-                4
+        for i in 0..n {
+            let x = tm.ref_at(unsafe ctp[i]);
+            if x.op != T_INT && x.op != T_BOOL {
+                continue;
+            }
+            let r = (unsafe rp[i]) as usize;
+            let c = unsafe kp[r];
+            if c == NONE {
+                unsafe kp[r] = i as u32;
             } else {
-                let op = tm.ref_at(unsafe ctp[i_blk]).op;
-                hits = (op == T_INT || op == T_BOOL) as u64;
-                1
-            };
-            while hits != 0 {
-                let lane = hits.trailing_zeros();
-                hits &= hits - 1;
-                let i = i_blk + lane;
-                let x = tm.ref_at(unsafe ctp[i]);
-                let r = (unsafe rp[i]) as usize;
-                let c = unsafe kp[r];
-                if c == NONE {
-                    unsafe kp[r] = i as u32;
-                } else {
-                    let cx = tm.ref_at(unsafe ctp[c as usize]);
-                    if cx.k_ix != x.k_ix && *tm.num_ref(cx) != *tm.num_ref(x) {
-                        return self.end_with(X_CONST, c, i as u32, NONE);
-                    }
+                let cx = tm.ref_at(unsafe ctp[c as usize]);
+                if cx.k_ix != x.k_ix && *tm.num_ref(cx) != *tm.num_ref(x) {
+                    return self.end_with(X_CONST, c, i as u32, NONE);
                 }
             }
-            i_blk += step;
         }
         return Some(false);
     }
@@ -7344,7 +7209,7 @@ extend Solver {
         // The path from `v` back to `u`: a search from `u` that records each term's edge.
         self.now = self.now.wrapping_add(1);
         if unlikely(self.now == 0) {
-            self.seen.as_mut_slice().fill(0);
+            zero_vec(&mut self.seen);
             self.now = 1;
         }
         self.queue.clear_copy();
@@ -7540,48 +7405,11 @@ extend Solver {
         let sv = self.ostart[v as usize] as usize;
         let n = self.ostart[u as usize + 1] as usize - su;
         let olp = self.olist.as_ptr();
-        let mut j: usize = 0;
-        while j < n {
-            if !swap && j + 4 <= n {
-                let rep_s = self.rep.as_slice();
-                let all4 = Mask::<4>::splat(true);
-                let zero4 = Simd::<u32, 4>::splat(0);
-                let oa = unsafe simd::load_unaligned::<u32, 4>(olp + su + j);
-                let ob = unsafe simd::load_unaligned::<u32, 4>(olp + sv + j);
-                let ra = unsafe simd::gather_unchecked::<u32, u32, 4>(rep_s, oa, all4, zero4);
-                let rb = unsafe simd::gather_unchecked::<u32, u32, 4>(rep_s, ob, all4, zero4);
-                let mut diff = ra.not_equal(rb).to_bits();
-                while diff != 0 {
-                    let lane = diff.trailing_zeros();
-                    diff &= diff - 1;
-                    let a = oa[lane];
-                    let b = ob[lane];
-                    let ta = self.cc_term[a as usize];
-                    let tb = self.cc_term[b as usize];
-                    if !tm.is_int(ta) || !tm.is_int(tb) {
-                        return false;
-                    }
-                    let same = self.same_form(tm, ta, tb);
-                    if !same {
-                        if !use_model {
-                            return false;
-                        }
-                        let va = self.model_value(tm, ta);
-                        let vb = self.model_value(tm, tb);
-                        if va.is_none() || vb.is_none() || va.unwrap() != vb.unwrap() {
-                            return false;
-                        }
-                    }
-                    cand.push(pair(pick(a < b, a, b), pick(a < b, b, a)));
-                    sure.push(same);
-                }
-                j += 4;
-                continue;
-            }
+        let rp = self.rep.as_ptr();
+        for j in 0..n {
             let a = unsafe olp[su + j];
             let b = unsafe olp[sv + pick(swap, n - 1 - j, j)];
-            j += 1;
-            if self.rep[a as usize] == self.rep[b as usize] {
+            if unsafe rp[a as usize] == unsafe rp[b as usize] {
                 continue;
             }
             let ta = self.cc_term[a as usize];
@@ -7719,7 +7547,7 @@ extend Solver {
         }
         self.op_seen_now = self.op_seen_now.wrapping_add(1);
         if self.op_seen_now == 0 {
-            self.op_seen_stamp.as_mut_slice().fill(0);
+            zero_vec(&mut self.op_seen_stamp);
             self.op_seen_now = 1;
         }
         let now = self.op_seen_now;

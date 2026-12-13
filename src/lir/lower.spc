@@ -8948,7 +8948,7 @@ extend Lower {
         }
         head.push_str(ast::pick(msg, "`: ", "`"));
         let mut tail = String::from_str("\n  at ");
-        tail.push_str(&pk.modules.at(b.module as usize).file);
+        tail.push_str(pk.assert_file(b.module as usize));
         tail.push_str(":");
         tail.push_u64(self.b.lines[self.loc as usize].line);
         tail.push_str("\n");
