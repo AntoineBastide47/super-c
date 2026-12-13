@@ -9577,6 +9577,62 @@ fn exit_cases_04() {
 }
 
 @test
+fn callable_value_coerces_view_arguments() {
+    h::expect_ok(
+        "fn pointer and closure coerce &Vector, &mut Vector, and array to slice views",
+        M"(fn sum_slice(xs: []i32) i32 {
+    let mut t: i32 = 0;
+    for i in 0..xs.len() {
+        t += xs[i];
+    }
+    return t;
+}
+fn bump_first(xs: []mut i32) {
+    if xs.len() > 0 {
+        xs[0] += 1;
+    }
+}
+fn apply_ro(f: fn([]i32) i32, a: [i32; 3]) i32 {
+    let mut v = Vector::<i32>::new();
+    v.push(10);
+    v.push(20);
+    return f(&v) + f(a);
+}
+fn apply_mut(f: fn([]mut i32)) i32 {
+    let mut v = Vector::<i32>::new();
+    v.push(10);
+    f(&mut v);
+    return v[0];
+}
+fn main() i32 {
+    let mut v = Vector::<i32>::new();
+    v.push(10);
+    v.push(20);
+    let a: [i32; 3] = [1, 2, 3];
+    let c = |xs: []i32| sum_slice(xs);
+    let g: fn([]mut i32) = bump_first;
+    g(&mut v);
+    return apply_ro(sum_slice, a) + apply_mut(bump_first) + c(&v) - 78;
+}
+)",
+    );
+    h::expect_err_msg(
+        "callable value rejects immutable &Vector for []mut i32 parameter",
+        M"(fn bump(xs: []mut i32) {
+    if xs.len() > 0 { xs[0] += 1; }
+}
+fn main() i32 {
+    let f: fn([]mut i32) = bump;
+    let v = Vector::<i32>::new();
+    f(&v);
+    return 0;
+}
+)",
+        "mismatched types",
+    );
+}
+
+@test
 fn exit_cases_05() {
     let mut b = h::ExitBatch::new();
     core_value_regressions_cases(&mut b);

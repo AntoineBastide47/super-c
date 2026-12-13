@@ -28,7 +28,7 @@ Inspect individual `.spc` files for pass-level details and constants.
 | `ct.spc` | Constant-time taint verifier (`Check::violations`, error 558) and secret-mark stripping (`Check::strip`) |
 | `chash.spc` | 128-bit content hashing (`sym_ref`, `sym_hash`, `body_hash`, `data_hash`) for native keys and optimizer cache |
 | `hold.spc` | Per-TU cached held records (facts, `BodySum` summaries, `rare_callee`/`pm_calls`, inlinable optimized bodies via inline payload or `HELD_OC_BODY` reference into `.opt_cache/pack`, free data; `defs`/`add_defs` preserving `used`/`ext`/`pkg_internal`/`cold`/section at `-O0`) so replayed units match cold builds |
-| `ocache.spc` | Cross-build optimizer result cache (`.opt_cache/pack`, `index`, `VER = 8`: shared string pool, presence-bitmask `Body`/`Ent` wire format, string-pool GC compaction, read-only `View` for `hold.spc`), dependency tracking via `Reads` (including post-opt `BodySum`), verified by `SC_OPT_CACHE_VERIFY=1` |
+| `ocache.spc` | Cross-build optimizer result cache (`.opt_cache/pack`, `index`, `VER = 9`: shared string pool, presence-bitmask `Body`/`Ent` wire format, string-pool GC compaction, read-only `View` for `hold.spc`), dependency tracking via `Reads` (including post-opt `BodySum`), verified by `SC_OPT_CACHE_VERIFY=1` |
 
 Optimization reporting (`--opt-report[=PATH]` / `SC_OPT_REPORT`) collects vectorization, inlining,
 and bounds-check outcomes into `src/utils/opt_report.spc` (sorted JSONL, zero change to compiled bytes).

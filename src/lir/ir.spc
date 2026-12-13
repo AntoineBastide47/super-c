@@ -1527,6 +1527,7 @@ pub(package) const BLOCK_EPI: u16 = 8;
 pub(package) struct Slot {
     pub(package) size: u32,
     pub(package) align_log2: u8,
+    pub(package) owned_mask: u16,
 }
 
 /// A source location: a package file and a 1-based line and column.
@@ -2508,7 +2509,7 @@ extend Body {
 
     /// A slot of `size` bytes aligned to `1 << align_log2`.
     pub(package) fn slot(self: &mut Self, size: u32, align_log2: u8) u32 {
-        self.slots.push(Slot { size: size, align_log2: align_log2 });
+        self.slots.push(Slot { size: size, align_log2: align_log2, owned_mask: 0 });
         return self.slots.len() as u32 - 1;
     }
 

@@ -663,6 +663,7 @@ extend<T: Copy, A: Allocator> Vector<T, A> {
     pub fn assign_fill(self: &mut Vector<T, A>, n: usize, x: T)
         panics if n as int > Vector::<T, A>::max_len()
         ensures self.view().len() == n as int
+        ensures forall k in 0..self.view().len() { self.view()[k] == x }
     {
         self.len = 0;
         self.reserve(n);
@@ -670,6 +671,7 @@ extend<T: Copy, A: Allocator> Vector<T, A> {
         let mut i: usize = 0;
         while i < n
             invariant self.invariant() && self.len == 0 && i <= n && n <= self.cap && block(self.ptr).len() == b0.len()
+            invariant forall k in 0..i as int { block(self.ptr)[k] == x }
         {
             unsafe self.ptr[i] = x;
             i += 1;

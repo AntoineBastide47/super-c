@@ -492,7 +492,7 @@ const fn line_cmp(a: &Line, b: &Line) i32 {
 }
 
 // The seconds and the name of one `<seconds>\t<name>` line; None for a comment or a line without a tab.
-fn duration_line<'a>(line: str<'a>) Option<(f64, str<'a>)> {
+const fn duration_line<'a>(line: str<'a>) Option<(f64, str<'a>)> {
     if line.starts_with("#") {
         return None;
     }
@@ -510,7 +510,7 @@ fn duration_line<'a>(line: str<'a>) Option<(f64, str<'a>)> {
 }
 
 // The decimal number `s` starts with, 0 without one (as C's atof on the files this runner writes).
-fn leading_f64(s: str) f64 {
+const fn leading_f64(s: str) f64 {
     let mut e: usize = 0;
     while e < s.len() && (s.byte_at(e) >= b'0' && s.byte_at(e) <= b'9' || s.byte_at(e) == b'.' || e == 0 && s.byte_at(e) == b'-') {
         e += 1;

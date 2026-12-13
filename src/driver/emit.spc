@@ -18874,6 +18874,9 @@ pub(package) fn run_package(
                 } else if rv.kind == irc::RV_BINARY {
                     body.set_rv_check_proved(payload, rv.c, irc::CHECK_PROVER);
                     n_bin += 1;
+                } else if rv.kind == irc::RV_SIMD && rv.c == irc::SIMD_GATHER {
+                    body.set_rv_check_proved(payload, irc::SIMD_GATHER_UNCHECKED, irc::CHECK_PROVER);
+                    n_chk += 1;
                 }
             } else if tag == irc::FACT_SW_DEAD {
                 let bi = val >> 8;

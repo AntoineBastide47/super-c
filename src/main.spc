@@ -3247,7 +3247,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         unsafe LINT_FCAP = null;
         if whole {
             if let Some(t) = tools {
-                let tr = t(std_dir.as_str());
+                let sd = std_dir.as_str();
+                let tr = t(sd);
                 if rc == 0 {
                     return tr;
                 }

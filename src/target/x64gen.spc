@@ -1797,11 +1797,12 @@ extend Gen {
             let d = self.cr.lv.def_blk[x];
             let mut w: u8 = 0;
             // A ymm register keeps only its low 16 bytes across a call (Microsoft x64's xmm6..xmm15).
-            if self.in_reg(t) && type_bytes(t, 8) >= 8 && x < nv && !self.cr.vmem[x] && d != NONE && self.cr.lv.pos[d as usize] != NONE && (self.cr.lv.end[x] > self.cr.lv.pos[d as usize] || x >= ni && d != 0) && (self.win && type_bytes(
-                t,
-                8,
-            ) == 16 || !self.crosses_call(x as u32, true)) {
-                w = vw;
+            if self.in_reg(t) && type_bytes(t, 8) >= 8 && x < nv && !self.cr.vmem[x] && d != NONE && self.cr.lv.pos[d as usize] != NONE && (self.cr.lv.end[x] > self.cr.lv.pos[d as usize] || x >= ni && d != 0) {
+                w = if self.win && type_bytes(t, 8) == 16 || !self.crosses_call(x as u32, true) {
+                    vw
+                } else {
+                    lv::WANT_V | lv::WANT_SCRATCH
+                };
             }
             if !in_mem(t) && d != NONE && self.cr.lv.pos[d as usize] != NONE && !(x < ni && self.remat_inst(x as u32) && !self.cr.lconst[x]) {
                 let past = self.cr.lv.end[x] > self.cr.lv.pos[d as usize] || x >= ni && x < nv && d != 0;
@@ -12044,12 +12045,9 @@ extend Gen {
             self.swap_lane_bytes(i, t, ops[0]);
             return true;
         }
-        if lv::lane_perm(self.cr.b(), t) != 0 && self.idiom_reg(t) {
-            self.reverse_lanes(i, t, ops[0]);
-            return true;
-        }
-        if lv::lane_slide(self.cr.b(), t) != 0 && self.idiom_reg(t) {
-            self.slide_lanes(i, t, ops[0], ops[1]);
+        let pp = lv::classify_perm(self.cr.b(), t);
+        if pp.kind != lv::PK_NONE && self.idiom_reg(t) {
+            self.emit_perm(i, t, pp, &ops);
             return true;
         }
         if looks_up_bytes(t) && self.idiom_reg(t) {
@@ -12069,10 +12067,6 @@ extend Gen {
             let rd = self.vec_def(i) - V0;
             let ll = ast::pick(nb == 16, 0u32, ast::pick(nb == 32, 1u32, 2u32));
             self.c.evex_r(0x66, 2, 0x44, type_bytes(lane_type(t.ty), 8) == 8, ll, rd, 0, rx);
-            return true;
-        }
-        if self.pshufb_shuffle(t) {
-            self.pshufb_lanes(i, t, &ops);
             return true;
         }
         assert(code >= core::OP_SIMD && code < core::OP_CMP_LANES, "x64gen: unlowered vector operation");
@@ -12786,11 +12780,14 @@ extend Gen {
     // with SSE4.1 (SSSE3's) PALIGNR of a copy of `b` by `a`; else `b` shifted up by the bytes `a` keeps or'ed
     // with `a` shifted down (PSLLDQ, PSRLDQ, POR; of 8 bytes PSLLQ and PSRLQ in bits); of 32 bytes (AVX2)
     // VPERM2I128 and VPALIGNR.
-    fn slide_lanes(self: &mut Self, i: u32, t: Inst, a: Value, b: Value) {
-        let sb = lv::lane_slide(self.cr.b(), t);
+    fn slide_lanes(self: &mut Self, i: u32, t: Inst, a: Value, b: Value, sb: u32) {
         let nb = type_bytes(t.ty, 8);
         let rx = self.vec_use(a, self.vs0) - V0;
-        let ry = self.vec_use(b, self.vs1) - V0;
+        let ry = if b == a {
+            rx
+        } else {
+            self.vec_use(b, self.vs1) - V0
+        };
         let ta = self.tmp(true) - V0;
         if nb == 32 {
             // AVX2: `vperm2i128` (66.0F3A.W0 46, 0x21) puts the first's high half below the second's low
@@ -12856,13 +12853,7 @@ extend Gen {
         self.c.sse_rr(0x66, 0x0FEB, rd, s);
     }
 
-    // Whether `vop` `t` is a `shuffle` of two or three vectors of its own type of 8 or 16 bytes by a constant
-    // index list that SSSE3's PSHUFB computes (`pshufb_lanes`; `Package.vec_perm3`, set with SSSE3 alone).
-    const fn pshufb_shuffle(self: &Self, t: Inst) bool {
-        return pshufb_shuffle_of(self.cpu, self.cr.b(), t);
-    }
-
-    // Shuffle `t` of vectors `ops` into vector `i` (`pshufb_shuffle`): per operand a copy, PSHUFB by a mask of
+    // Shuffle `t` of vectors `ops` into vector `i` (`PK_TBL2`): per operand a copy, PSHUFB by a mask of
     // the bytes it gives (0x80, a zero, where another gives them) in the body's constants, then POR of the
     // copies; two temporaries, the operands and the result (`vneed`).
     fn pshufb_lanes(self: &mut Self, i: u32, t: Inst, ops: &[Value; 4]) {
@@ -12900,8 +12891,7 @@ extend Gen {
 
     // Vector `i`: the lanes of vector `v` moved by `lv::lane_perm` (`idiom_reg`): 2-byte lanes reversed in each
     // qword (PSHUFLW, PSHUFHW); 4-byte ones by PSHUFD of the dwords; the qwords swapped by PSHUFD.
-    fn reverse_lanes(self: &mut Self, i: u32, t: Inst, v: Value) {
-        let f = lv::lane_perm(self.cr.b(), t);
+    fn reverse_lanes(self: &mut Self, i: u32, t: Inst, v: Value, f: u8) {
         let eb = type_bytes(lane_type(t.ty), 8);
         let rx = self.vec_use(v, self.vs0) - V0;
         let rd = self.vec_def(i) - V0;
@@ -12926,6 +12916,149 @@ extend Gen {
                 0x4Eu8
             },
         );
+    }
+
+    // Emit a classified constant permutation (`lv::classify_perm`, accepted by `perm_reg_of`).
+    fn emit_perm(self: &mut Self, i: u32, t: Inst, pp: lv::PermPlan, ops: &[Value; 4]) {
+        let nb = type_bytes(t.ty, 8);
+        let eb = type_bytes(lane_type(t.ty), 8);
+        if pp.kind == lv::PK_ID {
+            let rx = self.vec_use(ops[pp.src as usize], self.vs0) - V0;
+            let rd = self.vec_def(i) - V0;
+            if rd != rx {
+                self.c.vmov(rd, rx);
+            }
+            return;
+        }
+        if pp.kind == lv::PK_DUP {
+            if eb == 4 || eb == 8 {
+                let rv = self.vec_use(ops[pp.src as usize], self.vs0) - V0;
+                let rd = self.vec_def(i) - V0;
+                self.c.sse_rr(0x66, 0x0F70, rd, rv);
+                self.c.byte(ast::pick(eb == 4, (pp.arg * 0x55) as u8, (pp.arg * 0xAA + 0x44) as u8));
+                return;
+            }
+            if eb == 2 && nb == 16 {
+                let rv = self.vec_use(ops[pp.src as usize], self.vs0) - V0;
+                let rd = self.vec_def(i) - V0;
+                let hi = pp.arg >= 4;
+                let k = pp.arg - ast::pick(hi, 4u32, 0u32);
+                self.c.sse_rr(ast::pick(hi, 0xF3u8, 0xF2u8), 0x0F70, rd, rv);
+                self.c.byte((k * 0x55) as u8);
+                self.c.sse_rr(0x66, 0x0F70, rd, rd);
+                self.c.byte(ast::pick(hi, 0xAAu8, 0x00u8));
+                return;
+            }
+            self.pshufb_one(i, t, ops[pp.src as usize]);
+            return;
+        }
+        if pp.kind == lv::PK_ROT {
+            self.slide_lanes(i, t, ops[pp.src as usize], ops[pp.src2 as usize], pp.arg);
+            return;
+        }
+        if pp.kind == lv::PK_REV {
+            if eb >= 2 {
+                self.reverse_lanes(i, t, ops[pp.src as usize], pp.arg as u8);
+            } else {
+                self.pshufb_one(i, t, ops[pp.src as usize]);
+            }
+            return;
+        }
+        if pp.kind == lv::PK_ZIP {
+            let a = ops[pp.src as usize];
+            let b = ops[pp.src2 as usize];
+            if pp.arg == lv::PZIP_LO || pp.arg == lv::PZIP_HI {
+                let hi = pp.arg == lv::PZIP_HI;
+                let mut opc: u32 = 0x6C;
+                if eb < 8 {
+                    opc = 0x60 + eb.trailing_zeros() as u32;
+                }
+                if hi && nb != 8 {
+                    opc += ast::pick(eb == 8, 1u32, 8u32);
+                }
+                if self.avx && nb == 16 {
+                    self.vex_op(0x66, 1, opc, false, i, a, b);
+                    return;
+                }
+                let rx = self.vec_use(a, self.vs0);
+                let ry = self.vec_use(b, self.vs1);
+                let rd = self.def_over(i, a, rx);
+                let mut y = ry;
+                if rd == ry && rd != rx {
+                    self.c.vmov(self.vs1 - V0, ry - V0);
+                    y = self.vs1;
+                }
+                if rd != rx {
+                    self.c.vmov(rd - V0, rx - V0);
+                }
+                self.c.sse_rr(0x66, 0x0F00 | opc, rd - V0, y - V0);
+                if hi && nb == 8 {
+                    self.c.sse_rr(0x66, 0x0F73, 3, rd - V0);
+                    self.c.byte(8);
+                }
+                return;
+            }
+            if eb == 4 {
+                let sel: u8 = ast::pick(pp.arg == lv::PUZP_HI, 0xDDu8, 0x88u8);
+                let rx = self.vec_use(a, self.vs0);
+                let ry = self.vec_use(b, self.vs1);
+                let rd = self.def_over(i, a, rx);
+                let mut y = ry;
+                if rd == ry && rd != rx {
+                    self.c.vmov(self.vs1 - V0, ry - V0);
+                    y = self.vs1;
+                }
+                if rd != rx {
+                    self.c.vmov(rd - V0, rx - V0);
+                }
+                self.c.sse_rr(0, 0x0FC6, rd - V0, y - V0);
+                self.c.byte(sel);
+                return;
+            }
+            if pp.src == pp.src2 {
+                self.pshufb_one(i, t, a);
+            } else {
+                self.pshufb_lanes(i, t, ops);
+            }
+            return;
+        }
+        if pp.kind == lv::PK_TBL1 {
+            if nb == 16 && eb == 4 {
+                let n = lanes(t.ty);
+                let mut imm: u32 = 0;
+                for m in 0..4u32 {
+                    imm |= self.cr.b().pool[(t.c + 1 + m) as usize] % n << 2 * m;
+                }
+                let rv = self.vec_use(ops[pp.src as usize], self.vs0) - V0;
+                let rd = self.vec_def(i) - V0;
+                self.c.sse_rr(0x66, 0x0F70, rd, rv);
+                self.c.byte(imm as u8);
+                return;
+            }
+            self.pshufb_one(i, t, ops[pp.src as usize]);
+            return;
+        }
+        self.pshufb_lanes(i, t, ops);
+    }
+
+    // One-operand constant byte permutation by a single SSSE3 PSHUFB.
+    fn pshufb_one(self: &mut Self, i: u32, t: Inst, v: Value) {
+        let nb = type_bytes(t.ty, 8);
+        let n = lanes(t.ty);
+        let eb = nb / n;
+        let mut w: [u64; 2] = [0x8080808080808080, 0x8080808080808080];
+        for m in 0..n {
+            let j = self.cr.b().pool[(t.c + 1 + m) as usize] % n;
+            for y in 0..eb {
+                let at = m * eb + y;
+                let byte = (j * eb + y) as u64;
+                w[(at / 8) as usize] = w[(at / 8) as usize] & ~(0xFFu64 << (at % 8 * 8) as u64) | byte << (at % 8 * 8) as u64;
+            }
+        }
+        let ro = self.vec_use(v, self.vs0) - V0;
+        let rd = self.vec_def(i) - V0;
+        let k = self.cr.const_sym("__sc_tab.", w[0..2]);
+        self.pshufb(16, rd, ro, NOREG, k);
     }
 
     // Idiom `t` (`idiom_reg`: rule `c`, signed `sg`) of `ops` into vector `i`: PADDUS, PADDS, PSUBUS or PSUBS;
@@ -13871,24 +14004,6 @@ const fn ext_reg_of(cpu: Cpu, t: Inst) bool {
     ));
 }
 
-const fn pshufb_shuffle_of(cpu: Cpu, b: &Body, t: Inst) bool {
-    if t.op != O_VOP || (t.aux & VOP_CODE) as u32 != core::OP_SIMD + core::SIMD_SHUFFLE as u32 || t.b < 2 || t.b > 3 || t.c == VNONE || cpu.vec_perm3 == 0 || !in_vreg(
-        t.ty,
-    ) {
-        return false;
-    }
-    let nb = type_bytes(t.ty, 8);
-    if nb != 8 && nb != 16 || b.pool[t.c as usize] != lanes(t.ty) {
-        return false;
-    }
-    for o in 0..t.b {
-        if b.type_of(b.pool[(t.a + o) as usize]) != t.ty {
-            return false;
-        }
-    }
-    return true;
-}
-
 const fn tbl_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
     let nb = type_bytes(t.ty, 8);
     let tb = b.pool[t.a as usize];
@@ -13911,18 +14026,43 @@ const fn tbl_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
     return true;
 }
 
+const fn perm_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    let pp = lv::classify_perm(b, t);
+    if pp.kind == lv::PK_NONE {
+        return false;
+    }
+    let nb = type_bytes(t.ty, 8);
+    let eb = type_bytes(lane_type(t.ty), 8);
+    if pp.kind == lv::PK_ID {
+        return in_vreg(t.ty);
+    }
+    if pp.kind == lv::PK_DUP {
+        return in_vreg(t.ty) && (eb == 4 || eb == 8 || eb == 2 && nb == 16 || cpu.vec_perm3 != 0);
+    }
+    if pp.kind == lv::PK_ROT {
+        return in_vreg(t.ty) || nb == 32 && in_reg_of(cpu, t.ty);
+    }
+    if pp.kind == lv::PK_REV {
+        return in_vreg(t.ty) && (eb >= 2 || cpu.vec_perm3 != 0);
+    }
+    if pp.kind == lv::PK_ZIP {
+        if pp.arg == lv::PZIP_LO || pp.arg == lv::PZIP_HI {
+            return in_vreg(t.ty);
+        }
+        return in_vreg(t.ty) && (eb == 4 || cpu.vec_perm3 != 0);
+    }
+    if pp.kind == lv::PK_TBL1 {
+        return in_vreg(t.ty) && (nb == 16 && eb == 4 || cpu.vec_perm3 != 0);
+    }
+    return in_vreg(t.ty) && cpu.vec_perm3 != 0;
+}
+
 const fn idiom_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
     if swaps_bytes(t) {
         return in_vreg(t.ty) && type_bytes(t.ty, 8) == 16 && type_bytes(lane_type(t.ty), 8) >= 2;
     }
-    if lv::lane_perm(b, t) != 0 {
-        return in_vreg(t.ty) && type_bytes(lane_type(t.ty), 8) >= 2;
-    }
-    if pshufb_shuffle_of(cpu, b, t) {
+    if perm_reg_of(cpu, b, t) {
         return true;
-    }
-    if lv::lane_slide(b, t) != 0 {
-        return in_vreg(t.ty) || type_bytes(t.ty, 8) == 32 && in_reg_of(cpu, t.ty);
     }
     if looks_up_bytes(t) {
         return tbl_reg_of(cpu, b, t);

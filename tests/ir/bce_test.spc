@@ -14,6 +14,7 @@ import resolver::resolver as res;
 import typechecker::typechecker as tc;
 import ir::interp as iri;
 import ir::lower as irl;
+import prove::prove as prv;
 
 // How many times `needle` occurs in `code`.
 const fn occurrences(code: str, needle: str) usize {
@@ -2414,4 +2415,107 @@ fn exit_cases_02() {
     loop_header_kills_lengths_the_loop_writes_cases(&mut b);
     default_mode_parity_cases(&mut b);
     b.run();
+}
+
+// Every discharged arithmetic, slice-bounds, and SIMD obligation produces a prover stamp in `facts`
+// (regression guard against lost stamps on `x + (b as u32)` or bodies with `forall` contracts).
+@test
+fn discharged_obligations_match_prover_stamps() {
+    let src = M"(import std::simd;
+
+pub fn check_all(xs: []u32, dst: []mut u32, arr: &[u32; 8], i: usize, k: usize, b: bool, a: u32, c: u32) u32
+    requires xs.len() >= 4 && dst.len() >= 4 && i <= xs.len() - 4 && i <= dst.len() - 4 && k < 8
+    requires forall m in 0..xs.len() { xs[m] <= 1000 }
+    requires a <= 1000 && c <= 1000 && arr[k] <= 1000
+{
+    let s1 = xs[i] + (b as u32);
+    let s2 = a + c;
+    let s3 = arr[k] + (b as u32);
+    let loaded = simd::load::<u32, 4>(xs, i);
+    let va = u32x4::splat(a);
+    let vc = u32x4::splat(c);
+    let vsum = va + vc;
+    simd::store(dst, i, vsum.min(loaded));
+    return s1 + s2 + s3;
+}
+)";
+    let p = typed_package(src);
+    let u = (p.modules.len() - 1) as ModuleId;
+    let node = find_fn(&p, "check_all");
+    assert(node != NODE_NONE, "check_all found");
+    let mut lw = irl::Lowerer::new(&p, u, node);
+    assert(lw.lower_fn(node), "check_all lowers");
+    let mut keep = irl::Keep::new();
+    keep.put(&lw);
+    let mut comp = Vector::<u32>::new();
+    comp.push(0xFFFFFFFFu32);
+    let mut skip = Vector::<bool>::new();
+    for m in 0..p.modules.len() {
+        skip.push(m != u as usize);
+    }
+    let mut held = Vector::<bool>::new();
+    held.resize_default(p.modules.len());
+    let mut facts = Vector::<u64>::new();
+    let mut reads = Vector::<Vector<u64>>::new();
+    let mut warned: u32 = 0;
+    let mut lint = loader::ProofLint { spent: 0, hints: Vector::<loader::ProofHint>::new() };
+    assert(
+        prv::check_kept(&p, &keep, &comp, &skip, null, &mut held, &mut facts, &mut reads, &mut warned, &mut lint),
+        "all obligations prove cleanly",
+    );
+    let mut cbits = Vector::<u64>::new();
+    cbits.resize_default((lw.body.blocks_len() + 63) / 64);
+    for cs in 0..lw.body.contracts.len() {
+        ir::site_mark(&lw.body, lw.body.contracts[cs], &mut cbits);
+    }
+    let mut expected_checks: usize = 0;
+    let mut expected_bounds: usize = 0;
+    let mut expected_group: usize = 0;
+    let mut expected_arith: usize = 0;
+    for bi in 0..lw.body.blocks_len() {
+        if ir::in_blocks(&cbits, bi as u32) {
+            continue;
+        }
+        let blk = lw.body.block(bi as ir::BlockId);
+        for si in blk.stmt_start..blk.stmt_start + blk.stmt_len {
+            let st = lw.body.stmt(si);
+            if st.kind == ir::ST_ASSIGN {
+                let rv = lw.body.rvalue(st.rvalue);
+                if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_BOUNDS {
+                    expected_bounds += 1;
+                    expected_checks += 1;
+                } else if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_BOUNDS_GROUP {
+                    expected_group += 1;
+                    expected_checks += 1;
+                } else if rv.kind == ir::RV_BINARY && (rv.c == tok::TokenType::Plus as u8 || rv.c == tok::TokenType::Minus as u8) {
+                    expected_arith += 1;
+                }
+            }
+        }
+    }
+    let mut stamped_checks: usize = 0;
+    let mut stamped_arith: usize = 0;
+    for fi in 0..facts.len() {
+        let rid = (facts[fi] & 0xFFFFFFFFu64) as u32;
+        let tag = rid & ir::FACT_TAG_MASK;
+        if tag == ir::FACT_ARITH_NUW || tag == ir::FACT_ARITH_NSW {
+            stamped_arith += 1;
+        } else if tag == 0 {
+            stamped_checks += 1;
+        }
+    }
+    // 3 bounds checks (`arr[k]`, `simd::load`, `simd::store`) and 6 checked additions (`s1`, `s2`, `s3`, `vsum`, `s1 + s2`, `+ s3`).
+    let msg = format(
+        "checks={}/{} (bounds={} group={}) arith={}/{} facts={}",
+        expected_checks,
+        stamped_checks,
+        expected_bounds,
+        expected_group,
+        expected_arith,
+        stamped_arith,
+        facts.len(),
+    );
+    assert(expected_bounds >= 1 && expected_group >= 2 && expected_arith >= 6, msg.as_str());
+    assert_eq(stamped_checks, expected_checks);
+    assert_eq(stamped_arith, expected_arith);
 }

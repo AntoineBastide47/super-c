@@ -2750,7 +2750,7 @@ extend Promoter {
                 } else {
                     3u8
                 };
-                self.xslots.push(Slot { size: n as u32, align_log2: al });
+                self.xslots.push(Slot { size: n as u32, align_log2: al, owned_mask: 0 });
                 dst = self.push(b, i, Inst { op: O_SLOTADDR, ty: T_PTR, aux: 0, a: ns_id, b: VNONE, c: VNONE });
                 self.xpool.push((t.c + q) as u64 << 32 | dst as u64);
             }
@@ -3038,11 +3038,14 @@ extend Promoter {
         o.blocks.reserve(grown(b.blocks.len() as u32));
         o.words.extend_copy(&self.xwords);
         o.slots.extend_copy(&self.xslots);
-        // A merged slot's alignment: the larger of the two.
+        // A merged slot's alignment: the larger of the two; clear owned_mask since lifetimes are merged.
         for s in 0..b.slots.len() {
             let m = self.mslot[s];
-            if m != NONE && b.slots[s].align_log2 > o.slots[m as usize].align_log2 {
-                o.slots.index_mut(m as usize).align_log2 = b.slots[s].align_log2;
+            if m != NONE {
+                if b.slots[s].align_log2 > o.slots[m as usize].align_log2 {
+                    o.slots.index_mut(m as usize).align_log2 = b.slots[s].align_log2;
+                }
+                o.slots.index_mut(m as usize).owned_mask = 0;
             }
         }
         // A scope's root: its replacement, renumbered; one in no reached block goes.

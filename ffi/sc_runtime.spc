@@ -706,14 +706,14 @@ pub fn sc_rt_now_ns() u64 {
     // is measured in.
     let mut ts = timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe clock_gettime(CLOCK_MONOTONIC_RAW, &mut ts);
-    return ts.tv_sec as u64 * 1000000000 + ts.tv_nsec as u64;
+    return (ts.tv_sec as u64).wrapping_mul(1000000000).wrapping_add(ts.tv_nsec as u64);
 }
 /// Monotonic clock in nanoseconds since an unspecified epoch.
 @platform(linux | android)
 pub fn sc_rt_now_ns() u64 {
     let mut ts = timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe clock_gettime(CLOCK_MONOTONIC, &mut ts);
-    return ts.tv_sec as u64 * 1000000000 + ts.tv_nsec as u64;
+    return (ts.tv_sec as u64).wrapping_mul(1000000000).wrapping_add(ts.tv_nsec as u64);
 }
 
 /// Online core count (at least 1).

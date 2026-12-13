@@ -36,7 +36,9 @@ several results,
   `-fno-signed-zeros`/`-ffinite-math-only`; `to_int_unchecked` generates a proof obligation; pure
   `f32`/`f64` intrinsics count as terminating and read-only in ghost code; `sqrt` exponent/normal
   preservation, `sqrt`–square duality, 1-ULP `sqrt(b)^2` round-trip, `mul`/`div` sign and `a / a`,
-  and exact integer–float `itof`/`ftoi`/product/sum bridges), struct fields, constant
+  and exact integer–float `itof`/`ftoi`/product/sum bridges), `Simd<T, N>` per-lane terms (lane ops,
+  `splat`, slice `load`/`store`/`gather`, comparisons, `choose`, `min`/`max`, constant shuffles;
+  unmodeled trapping lane ops fail in contracted bodies), struct fields, constant
   arrays/views, non-null pointer arithmetic, and congruence closure. Raw memory where the path shows
   the access inside: reads/writes through a slice's `ptr` and typed `memcpy`/`memmove` on `[]mut T`
   slices, `@owned` blocks, and inline arrays update their elements, `ptr::read_unaligned`/

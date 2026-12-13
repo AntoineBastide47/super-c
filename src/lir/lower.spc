@@ -3089,6 +3089,40 @@ extend Lower {
         }
     }
 
+    // Bitmask of pointer-sized offsets (`0..16`) holding `@owned` pointer fields of local type `(m, t)`.
+    fn owned_slot_mask(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId) u16 {
+        let pb = self.pkg.ptr_bytes;
+        if pb == 0 {
+            return 0;
+        }
+        let (gm, gt) = self.grounded(c, m, t);
+        let key = Lower::tkey(c, gm, gt);
+        let mut mask: u16 = 0;
+        if let Some(v) = self.cc.ocache.get(&key) {
+            let at = (*v >> 32) as usize;
+            for x in at..at + (*v & 0xFFFFFFFF) as usize {
+                let off = self.cc.opool[x];
+                if off % pb == 0 && off / pb < 16 {
+                    mask |= 1u16 << (off / pb) as u16;
+                }
+            }
+            return mask;
+        }
+        let mut offs = Vector::<u32>::new();
+        self.owned_fields(c, m, t, 0, false, FROZEN_DEPTH, &mut offs);
+        for x in 0..offs.len() {
+            let off = offs[x];
+            if off % pb == 0 && off / pb < 16 {
+                mask |= 1u16 << (off / pb) as u16;
+            }
+        }
+        if Lower::same_in_every_body(c, gm, gt) {
+            self.cc.ocache.insert(key, self.cc.opool.len() as u64 << 32 | offs.len() as u64);
+            self.cc.opool.extend_copy(&offs);
+        }
+        return mask;
+    }
+
     // `Body.owned` of reference parameter local `l`, the body's parameter `k`: the `@owned` pointer fields
     // of its referent (`owned_fields`), whose buffers hold no `UnsafeCell` when `shared` (a `&T`).
     fn owned_of(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, l: u32, k: u64, shared: bool) {
@@ -3871,7 +3905,15 @@ extend Lower {
             } else if share[l] != NONE && share[l] != l as u32 {
                 self.li[share[l] as usize].addr
             } else {
-                self.new_slot(info.ti)
+                let sl_a = self.new_slot(info.ti);
+                if share[l] == NONE {
+                    let om = self.owned_slot_mask(c, b.module, b.local(l as u32).ty);
+                    if om != 0 {
+                        let sid = self.b.insts[sl_a as usize].a as usize;
+                        self.b.slots.index_mut(sid).owned_mask = om;
+                    }
+                }
+                sl_a
             };
             self.li.index_mut(l).addr = a;
         }
@@ -5432,7 +5474,8 @@ extend Lower {
             }
             if is_vec(ty) {
                 let z = self.zero(ty);
-                if !self.wrap && signed {
+                let nsw = (rv.pflags & irc::RVF_NSW) != 0;
+                if !self.wrap && signed && !nsw {
                     let m = self.vop(
                         (irc::OP_SIMD + irc::SIMD_OVF_SUB as u32) as u16 | VOP_SIGNED,
                         mask_int(lanes(ty)),
@@ -6432,19 +6475,22 @@ extend Lower {
         }
         if t == tt::TokenType::LeftShift || t == tt::TokenType::RightShift {
             let bits = type_bits(lane_type(vt), 8);
+            let proved = rv.item.module == irc::CHECK_PROVER;
             if !is_vec(self.vty(y)) {
-                let c64 = self.int_to(y, T_I64, false);
-                let lim = self.iconst(T_I64, bits);
-                let f = self.icmp(C_UGE, c64, lim);
-                // Every lane fails: the lowest is lane 0.
-                self.check(
-                    f,
-                    ast::pick(
-                        t == tt::TokenType::LeftShift,
-                        "lane 0: attempt to shift left with overflow",
-                        "lane 0: attempt to shift right with overflow",
-                    ),
-                );
+                if !proved {
+                    let c64 = self.int_to(y, T_I64, false);
+                    let lim = self.iconst(T_I64, bits);
+                    let f = self.icmp(C_UGE, c64, lim);
+                    // Every lane fails: the lowest is lane 0.
+                    self.check(
+                        f,
+                        ast::pick(
+                            t == tt::TokenType::LeftShift,
+                            "lane 0: attempt to shift left with overflow",
+                            "lane 0: attempt to shift right with overflow",
+                        ),
+                    );
+                }
                 let cnt = self.int_to(y, lane_type(vt), false);
                 return self.vop(
                     ast::pick(t == tt::TokenType::LeftShift, irc::OP_SHL_SCALAR, irc::OP_SHR_SCALAR) as u16 | sg,
@@ -6453,16 +6499,18 @@ extend Lower {
                     VNONE,
                 );
             }
-            let lim = self.splat(vt, bits);
-            let m = self.vop((irc::OP_SIMD + irc::SIMD_CMP_GE as u32) as u16, mt, [y, lim], VNONE);
-            self.lane_check(
-                m,
-                ast::pick(
-                    t == tt::TokenType::LeftShift,
-                    "attempt to shift left with overflow",
-                    "attempt to shift right with overflow",
-                ),
-            );
+            if !proved {
+                let lim = self.splat(vt, bits);
+                let m = self.vop((irc::OP_SIMD + irc::SIMD_CMP_GE as u32) as u16, mt, [y, lim], VNONE);
+                self.lane_check(
+                    m,
+                    ast::pick(
+                        t == tt::TokenType::LeftShift,
+                        "attempt to shift left with overflow",
+                        "attempt to shift right with overflow",
+                    ),
+                );
+            }
             return self.arith(ast::pick(t == tt::TokenType::LeftShift, O_SHL, ast::pick(signed, O_ASHR, O_LSHR)), x, y);
         }
         if flt {
@@ -6482,7 +6530,8 @@ extend Lower {
             return self.fail_v("vector-float-operator");
         }
         if t == tt::TokenType::Plus || t == tt::TokenType::Minus || t == tt::TokenType::Star {
-            if !self.wrap {
+            let safe = (rv.pflags & ast::pick(signed, irc::RVF_NSW, irc::RVF_NUW)) != 0;
+            if !self.wrap && !safe {
                 let code = ast::pick(
                     t == tt::TokenType::Plus,
                     irc::SIMD_OVF_ADD,
@@ -6499,20 +6548,22 @@ extend Lower {
         }
         if t == tt::TokenType::Slash || t == tt::TokenType::Percent {
             let div = t == tt::TokenType::Slash;
-            let z = self.zero(vt);
-            let m = self.vop((irc::OP_SIMD + irc::SIMD_CMP_EQ as u32) as u16, mt, [y, z], VNONE);
-            let zmsg = irc::lane_trap_msg(irc::RV_BINARY, t as u8, false);
-            if signed {
-                // A zero divisor and MIN / -1: one trap, at the lowest lane of either.
-                let bits = type_bits(lane_type(vt), 8);
-                let mn = self.splat(vt, 1u64 << (bits - 1) as u64);
-                let m1 = self.splat(vt, 0xFFFFFFFFFFFFFFFF);
-                let fx = self.vop((irc::OP_SIMD + irc::SIMD_CMP_EQ as u32) as u16, mt, [x, mn], VNONE);
-                let fy = self.vop((irc::OP_SIMD + irc::SIMD_CMP_EQ as u32) as u16, mt, [y, m1], VNONE);
-                let f = self.arith(O_AND, fx, fy);
-                self.lane_checks(m, zmsg, f, irc::lane_trap_msg(irc::RV_BINARY, t as u8, true));
-            } else {
-                self.lane_check(m, zmsg);
+            if rv.item.module != irc::CHECK_PROVER {
+                let z = self.zero(vt);
+                let m = self.vop((irc::OP_SIMD + irc::SIMD_CMP_EQ as u32) as u16, mt, [y, z], VNONE);
+                let zmsg = irc::lane_trap_msg(irc::RV_BINARY, t as u8, false);
+                if signed {
+                    // A zero divisor and MIN / -1: one trap, at the lowest lane of either.
+                    let bits = type_bits(lane_type(vt), 8);
+                    let mn = self.splat(vt, 1u64 << (bits - 1) as u64);
+                    let m1 = self.splat(vt, 0xFFFFFFFFFFFFFFFF);
+                    let fx = self.vop((irc::OP_SIMD + irc::SIMD_CMP_EQ as u32) as u16, mt, [x, mn], VNONE);
+                    let fy = self.vop((irc::OP_SIMD + irc::SIMD_CMP_EQ as u32) as u16, mt, [y, m1], VNONE);
+                    let f = self.arith(O_AND, fx, fy);
+                    self.lane_checks(m, zmsg, f, irc::lane_trap_msg(irc::RV_BINARY, t as u8, true));
+                } else {
+                    self.lane_check(m, zmsg);
+                }
             }
             let op = if div {
                 ast::pick(signed, O_SDIV, O_UDIV)
@@ -6972,7 +7023,11 @@ extend Lower {
             rv.target
         };
         let dsg = wt != TYPE_NONE && Lower::signed(c, b.module, wt);
-        let code = (irc::OP_SIMD + rv.c as u32) as u16 | ast::pick(signed, VOP_SIGNED, 0) | ast::pick(
+        let mut rv0 = rv;
+        if rv0.c == irc::SIMD_ABS && (rv0.pflags & irc::RVF_NSW) != 0 && is_vec(ti.mty) && !is_float(lane_type(ti.mty)) {
+            rv0.c = irc::SIMD_WRAP_ABS;
+        }
+        let code = (irc::OP_SIMD + rv0.c as u32) as u16 | ast::pick(signed, VOP_SIGNED, 0) | ast::pick(
             dsg,
             VOP_DSIGNED,
             0,
@@ -7019,7 +7074,7 @@ extend Lower {
         // chunk (`split_entry`).
         let mut ename = String::new();
         let mut chunks: u64 = 1;
-        if ti.cls == VC_SCALAR && !mem_arg && c.lir_simd_entry(b, &rv, &mut ename, &mut chunks) {
+        if ti.cls == VC_SCALAR && !mem_arg && c.lir_simd_entry(b, &rv0, &mut ename, &mut chunks) {
             // A float minimumNumber or maximumNumber: operations the optimizer reads, in place of an entry
             // of several instructions.
             let fl = is_vec(ti.mty) && is_float(lane_type(ti.mty));

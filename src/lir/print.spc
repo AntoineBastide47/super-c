@@ -306,7 +306,17 @@ extend Printer {
             out.push_byte(b'\n');
         }
         for k in 0..b.slots.len() {
-            out.format_into("  slot s{} size {} align {}\n", k, b.slots[k].size, b.slots[k].align_log2);
+            if b.slots[k].owned_mask != 0 {
+                out.format_into(
+                    "  slot s{} size {} align {} owned {}\n",
+                    k,
+                    b.slots[k].size,
+                    b.slots[k].align_log2,
+                    b.slots[k].owned_mask,
+                );
+            } else {
+                out.format_into("  slot s{} size {} align {}\n", k, b.slots[k].size, b.slots[k].align_log2);
+            }
         }
         for k in 0..b.blocks.len() {
             let blk = b.blocks[k];

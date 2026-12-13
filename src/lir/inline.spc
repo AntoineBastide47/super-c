@@ -15,6 +15,10 @@ import ast::ast as ast;
 
 /// A caller takes no more callees past CALLER_MAX instructions, but the ones no bigger than their call.
 pub(package) const CALLER_MAX: u32 = 8000;
+/// Bounded self-inlining (recursive peeling) limits: only tiny slot-free self-recursive bodies up to
+/// `SELF_PEEL_INIT` instructions peel into their own warm self-calls, capped at `SELF_PEEL_CAP`.
+pub(package) const SELF_PEEL_INIT: u32 = 48;
+pub(package) const SELF_PEEL_CAP: u32 = 160;
 
 /// The inline budgets: a callee inlines when it holds at most `warm` instructions outside rare blocks
 /// (`BLOCK_RARE`) and `all` in all; a `@cold` one, within SHRINK; an `@always_inline` one (`Sym.always`)
@@ -785,6 +789,242 @@ extend Inliner {
             let e = rd.body(s.callee);
             let _ = dispatch_of(pk, e, false, &mut self.disp);
             let _ = strip_checks(&mut o, s.bbase + check_block(e), self.disp.len());
+        }
+        self.spare = replace(c, o);
+        return true;
+    }
+
+    /// Peel one level of warm direct self-calls in a small, slot-free, scalar-signature self-recursive
+    /// body `c` (body index `ci`) under speed inline budget `bu`, capped at `SELF_PEEL_CAP` instructions.
+    /// Returns whether any self-call was inlined.
+    pub(package) fn peel_self(self: &mut Self, pk: &Package, ci: u32, bu: Budget, c: &mut Body) bool {
+        if bu.all < SPEED.all || c.naked || c.sig == NONE || c.slots.len() != 0 || c.blocks.len() == 0 {
+            return false;
+        }
+        if (c.pool[c.sig as usize + 1] & SIG_VARIADIC) != 0 {
+            return false;
+        }
+        let nsig = c.pool[c.sig as usize];
+        for q in 0..nsig + 1 {
+            if (c.pool[(c.sig + 2 + q) as usize] & AGG) != 0 {
+                return false;
+            }
+        }
+        let orig_size = c.insts.len() as u32;
+        if orig_size == 0 || orig_size > SELF_PEEL_CAP {
+            return false;
+        }
+        // Verify compact block layout and no disallowed instructions; count warm self-calls and base returns.
+        let mut at: u32 = 0;
+        let mut nsites: u32 = 0;
+        let mut base_ret = false;
+        let arity = c.blocks[0].param_len as u32;
+        let rty = c.pool[(c.sig + 2) as usize] as u8;
+        for k in 0..c.blocks.len() {
+            let bk = c.blocks[k];
+            if bk.start != at {
+                return false;
+            }
+            at += bk.len;
+            let end_op = c.insts[(bk.start + bk.len - 1) as usize].op;
+            let warm = (bk.flags & BLOCK_COLD) == 0 && (bk.flags & BLOCK_RARE) == 0 && end_op != O_UNREACHABLE && end_op != O_PANIC;
+            let mut blk_self = false;
+            for i in bk.start..bk.start + bk.len {
+                let t = c.insts[i as usize];
+                if t.op == O_ASM || t.op == O_VASTART || t.op == O_RETADDR {
+                    return false;
+                }
+                if t.op == O_CALL && callee_of(pk, c, t) == ci {
+                    let sy = pk.syms[c.syms[t.a as usize] as usize];
+                    if sy.noinline || le::keep_call(pk.spell(sy.name)) {
+                        return false;
+                    }
+                    blk_self = true;
+                    if warm && t.aux as u32 == arity && t.ty == rty {
+                        nsites += 1;
+                    }
+                }
+            }
+            if end_op == O_RET && !blk_self {
+                base_ret = true;
+            }
+        }
+        if nsites == 0 || !base_ret || orig_size + nsites * orig_size > SELF_PEEL_CAP {
+            return false;
+        }
+        // Plan sites and new numbering (caller `c` and callee `c` share the same immutable snapshot).
+        self.sites.truncate(0);
+        let mut nb: u32 = 0;
+        let mut ni: u32 = 0;
+        let mut np = c.params.len() as u32;
+        fill(&mut self.cmap, c.insts.len(), NONE);
+        fill(&mut self.cbmap, c.blocks.len(), NONE);
+        for k in 0..c.blocks.len() {
+            let bk = c.blocks[k];
+            self.cbmap[k] = nb;
+            nb += 1;
+            let end_op = c.insts[(bk.start + bk.len - 1) as usize].op;
+            let warm = (bk.flags & BLOCK_COLD) == 0 && (bk.flags & BLOCK_RARE) == 0 && end_op != O_UNREACHABLE && end_op != O_PANIC;
+            for i in bk.start..bk.start + bk.len {
+                let t = c.insts[i as usize];
+                if warm && t.op == O_CALL && callee_of(pk, c, t) == ci && t.aux as u32 == arity && t.ty == rty {
+                    ni += 1; // the jump to the copy
+                    let s = Site {
+                        inst: i,
+                        cold: bk.flags & BLOCK_RARE,
+                        callee: ci,
+                        bbase: nb,
+                        vbase: ni,
+                        pbase: np,
+                        kblock: nb + c.blocks.len() as u32,
+                        kparam: if t.ty == T_NONE {
+                            NONE
+                        } else {
+                            np + c.params.len() as u32
+                        },
+                    };
+                    nb += c.blocks.len() as u32 + 1;
+                    ni += orig_size;
+                    np += c.params.len() as u32 + ast::pick(t.ty == T_NONE, 0u32, 1u32);
+                    self.cmap[i as usize] = if s.kparam == NONE {
+                        VNONE
+                    } else {
+                        VPARAM | s.kparam
+                    };
+                    self.sites.push(s);
+                } else {
+                    self.cmap[i as usize] = ni;
+                    ni += 1;
+                }
+            }
+        }
+        self.ni = ni;
+        self.nb = nb;
+        self.np = np;
+        if self.sites.len() == 0 {
+            return false;
+        }
+        let mut o = replace(&mut self.spare, Body::empty());
+        o.clear();
+        let pool_est = c.pool.len() + self.sites.len() * (c.pool.len() + 2 + arity as usize + 3 * c.blocks.len());
+        let ni_res = grown(self.ni);
+        o.insts.reserve(ni_res);
+        o.locs.reserve(ni_res);
+        o.inl.reserve(ni_res);
+        o.blocks.reserve(grown(self.nb));
+        let have_counts = c.counts.len() == c.blocks.len() && c.counts.len() != 0;
+        if have_counts {
+            o.counts.reserve(grown(self.nb));
+        }
+        o.params.reserve(grown(self.np));
+        o.pool.reserve(grown(pool_est as u32));
+        o.words.reserve(c.words.len() * (self.sites.len() + 1));
+        o.lines.reserve(c.lines.len() * (self.sites.len() + 1));
+        o.syms.reserve(c.syms.len());
+        o.msgs.reserve(c.msgs.len());
+        o.pool.extend_copy(&c.pool);
+        o.words.extend_copy(&c.words);
+        o.syms.extend_copy(&c.syms);
+        o.msgs.extend_copy(&c.msgs);
+        o.lines.truncate(0);
+        o.lines.extend_copy(&c.lines);
+        o.params.extend_copy(&c.params);
+        o.sig = c.sig;
+        o.refs.extend_copy(&c.refs);
+        o.owned.extend_copy(&c.owned);
+        o.bools = c.bools;
+        o.ranges.extend_copy(&c.ranges);
+        o.rels.extend_copy(&c.rels);
+        o.field_ranges.extend_copy(&c.field_ranges);
+        o.field_rels.extend_copy(&c.field_rels);
+        o.fmath = c.fmath;
+        o.ct = c.ct;
+        o.cpu = c.cpu;
+        o.pflags = c.pflags;
+        o.seed_ret_flags = c.seed_ret_flags;
+        o.seed_ret_rel = c.seed_ret_rel;
+        o.seed_ret_lo = c.seed_ret_lo;
+        o.seed_ret_hi = c.seed_ret_hi;
+        for x in 0..c.scopes.len() {
+            let sc = c.scopes[x];
+            o.scopes.push(Scope { site: sc.site, group: sc.group, root: self.cval(sc.root) });
+        }
+        self.smap.clear_keeping(KEEP_SLOTS);
+        for k in 0..c.syms.len() {
+            self.smap.insert(c.syms[k], k as u32);
+        }
+        self.mmap.clear_keeping(KEEP_SLOTS);
+        for k in 0..c.msgs.len() {
+            self.mmap.insert(c.msgs[k], k as u32);
+        }
+        fill(&mut self.done, c.pool.len(), false);
+        let mut si: usize = 0;
+        for k in 0..c.blocks.len() {
+            let bk = c.blocks[k];
+            let ck = if have_counts {
+                c.counts[k]
+            } else {
+                0u64
+            };
+            let mut start = o.insts.len() as u32;
+            let mut ps = bk.param_start;
+            let mut pl = bk.param_len;
+            for i in bk.start..bk.start + bk.len {
+                if si < self.sites.len() && self.sites[si].inst == i {
+                    let s = self.sites[si];
+                    si += 1;
+                    let t = c.insts[i as usize];
+                    self.args.truncate(0);
+                    for q in 0..t.aux as u32 {
+                        let a = self.cval(c.pool[(t.c + q) as usize]);
+                        self.args.push(a);
+                    }
+                    let edge = o.edge(s.bbase, &self.args);
+                    o.insts.push(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: edge, b: 0, c: 0 });
+                    o.locs.push(c.locs[i as usize]);
+                    o.inl.push(site_of(c, i, false));
+                    o.blocks.push(
+                        Block {
+                            start: start,
+                            len: o.insts.len() as u32 - start,
+                            param_start: ps,
+                            param_len: pl,
+                            flags: bk.flags,
+                        },
+                    );
+                    if have_counts {
+                        o.counts.push(ck);
+                    }
+                    let site = site_of(c, i, true);
+                    self.copy(c, s, c.locs[i as usize], site, have_counts, ck, &mut o);
+                    start = o.insts.len() as u32;
+                    if s.kparam == NONE {
+                        ps = 0;
+                        pl = 0;
+                    } else {
+                        ps = s.kparam;
+                        pl = 1;
+                        o.params.push(t.ty);
+                    }
+                    continue;
+                }
+                let t = self.caller_inst(c, c.insts[i as usize], &mut o);
+                o.insts.push(t);
+                o.locs.push(c.locs[i as usize]);
+                o.inl.push(site_of(c, i, false));
+            }
+            o.blocks.push(
+                Block {
+                    start: start,
+                    len: o.insts.len() as u32 - start,
+                    param_start: ps,
+                    param_len: pl,
+                    flags: bk.flags,
+                },
+            );
+            if have_counts {
+                o.counts.push(ck);
+            }
         }
         self.spare = replace(c, o);
         return true;

@@ -447,6 +447,9 @@ pub(package) struct Live {
     /// Whether the calling convention has the caller extend 8- and 16-bit arguments to 32 bits by their
     /// signedness (Apple arm64), so their registers' low 32 bits are their values extended.
     pub(package) ext_args: bool,
+    /// With `FOLD_LANE`: whether the target also broadcasts 1- and 2-byte lanes directly from a vector
+    /// register (arm64 `dup v, v[k]`).
+    pub(package) lane_narrow: bool,
     /// Whether the code generator emits each block where reverse postorder puts it (wasm's structured
     /// code): then no block is rare to the layout, and no range stretches to a rare block placed last.
     pub(package) in_place: bool,
@@ -1561,10 +1564,11 @@ extend Live {
             if (self.fold_ops & FOLD_LANE) != 0 && t.op == O_SPLAT && is_inst(t.a) && b.insts[t.a as usize].op == O_VEXTRACT && self.count[t.a as usize] == 1 {
                 let vt = b.type_of(b.insts[t.a as usize].a);
                 let eb = type_bytes(lane_type(vt), 8);
-                if (type_bytes(t.ty, 8) == 8 || type_bytes(t.ty, 8) == 16) && (type_bytes(vt, 8) == 8 || type_bytes(
+                let ok_w = eb == 4 || eb == 8 || self.lane_narrow && (eb == 1 || eb == 2);
+                if ok_w && eb == type_bytes(lane_type(t.ty), 8) && (type_bytes(t.ty, 8) == 8 || type_bytes(t.ty, 8) == 16) && (type_bytes(
                     vt,
                     8,
-                ) == 16) && (eb == 4 || eb == 8) {
+                ) == 8 || type_bytes(vt, 8) == 16) {
                     self.pfold[t.a as usize] = true;
                 }
             }
@@ -1680,12 +1684,12 @@ extend Live {
                         } else {
                             sa
                         };
-                        for _ in 0..2 {
-                            if !open || !is_inst(v) || self.count[v as usize] != 1 {
+                        for _ in 0..3 {
+                            if !open || v == amt || !is_inst(v) || self.count[v as usize] != 1 {
                                 break;
                             }
                             let o = b.insts[v as usize].op;
-                            if o != O_AND && o != O_SUB && o != O_NEG {
+                            if o != O_AND && o != O_SUB && o != O_NEG && o != O_TRUNC && o != O_ZEXT {
                                 break;
                             }
                             self.pfold[v as usize] = true;
@@ -12019,7 +12023,7 @@ const fn negated(b: &Body, v: Value, s: Value, w: u64, masks: bool) bool {
     let mut u = v;
     let masked = masks && b.insts[u as usize].op == O_AND && int_const(b, b.insts[u as usize].b) == w - 1;
     if masked {
-        u = b.insts[u as usize].a;
+        u = amount_of(b, b.insts[u as usize].a);
         if !is_inst(u) {
             return false;
         }
@@ -12199,68 +12203,179 @@ pub(package) fn ones_of(b: &Body, v: Value, bits: u32, depth: u32) u64 {
 // `ones_of` looks through at most ONES_DEPTH instructions.
 const ONES_DEPTH: u32 = 4;
 
-/// How `t` of `b` moves the lanes of a 16-byte vector or a vector of 8 bytes, a `swizzle` of constant
-/// indexes of one operand of its type: PERM_REV8 reverses the lanes within each 8 bytes, PERM_SWAP8 swaps
-/// the two 8-byte halves, both reverse them all; 0 for another swizzle or another
-/// instruction.
-pub(package) const fn lane_perm(b: &Body, t: Inst) u8 {
-    if t.op != O_VOP || (t.aux & VOP_CODE) as u32 != core::OP_SIMD + core::SIMD_SWIZZLE as u32 || t.b != 1 || t.c == VNONE {
-        return 0;
+/// Constant vector permutation classes (`classify_perm`).
+pub(package) const PK_NONE: u8 = 0;
+pub(package) const PK_ID: u8 = 1;
+pub(package) const PK_DUP: u8 = 2;
+pub(package) const PK_ROT: u8 = 3;
+pub(package) const PK_REV: u8 = 4;
+pub(package) const PK_ZIP: u8 = 5;
+pub(package) const PK_TBL1: u8 = 6;
+pub(package) const PK_TBL2: u8 = 7;
+
+/// `PK_ZIP` sub-kinds in `PermPlan.arg`.
+pub(package) const PZIP_LO: u32 = 0;
+pub(package) const PZIP_HI: u32 = 1;
+pub(package) const PUZP_LO: u32 = 2;
+pub(package) const PUZP_HI: u32 = 3;
+
+/// Target-independent classification of a constant `SIMD_SWIZZLE` or `SIMD_SHUFFLE` (`classify_perm`).
+/// `src` and `src2` index `t`'s operand list (`0..t.b`); `arg` holds the broadcast lane (`PK_DUP`),
+/// byte slide amount (`PK_ROT`), `PERM_*` flags (`PK_REV`), or `PZIP_*`/`PUZP_*` (`PK_ZIP`).
+pub(package) struct PermPlan {
+    pub(package) kind: u8,
+    pub(package) src: u8,
+    pub(package) src2: u8,
+    pub(package) arg: u32,
+}
+
+/// Classify a constant-index `SIMD_SWIZZLE` (1 operand) or `SIMD_SHUFFLE` (2 or 3 operands) of 8-, 16-,
+/// or 32-byte vectors of matching type into its simplest permutation class.
+pub(package) const fn classify_perm(b: &Body, t: Inst) PermPlan {
+    let none = PermPlan { kind: PK_NONE, src: 0, src2: 0, arg: 0 };
+    if t.op != O_VOP || t.c == VNONE {
+        return none;
+    }
+    let code = (t.aux & VOP_CODE) as u32;
+    let is_swiz = code == core::OP_SIMD + core::SIMD_SWIZZLE as u32 && t.b == 1;
+    let is_shuf = code == core::OP_SIMD + core::SIMD_SHUFFLE as u32 && t.b >= 2 && t.b <= 3;
+    if !is_swiz && !is_shuf {
+        return none;
     }
     let n = lanes(t.ty);
     let nb = type_bytes(t.ty, 8);
     let eb = type_bytes(lane_type(t.ty), 8);
-    if n < 2 || nb != 8 && nb != 16 || b.type_of(b.pool[t.a as usize]) != t.ty || b.pool[t.c as usize] != n {
-        return 0;
-    }
-    // Lane `k` from `k ^ s`: `s` the lanes of 8 bytes less one within them, of 8 bytes across them.
-    let m = 8 / eb;
-    let s = b.pool[(t.c + 1) as usize];
-    let rev = m > 1 && (s & m - 1) == m - 1;
-    let swap = n > m && (s & ~(m - 1)) == n - m;
-    let want = rev as u32 * (m - 1) | swap as u32 * (n - m);
-    if !rev && !swap || s != want {
-        return 0;
-    }
-    for k in 0..n {
-        if b.pool[(t.c + 1 + k) as usize] != (k ^ s) {
-            return 0;
-        }
-    }
-    return rev as u8 * PERM_REV8 | swap as u8 * PERM_SWAP8;
-}
-
-/// `lane_perm`: the lanes reversed within each 8 bytes.
-pub(package) const PERM_REV8: u8 = 1;
-/// `lane_perm`: the two 8-byte halves swapped.
-pub(package) const PERM_SWAP8: u8 = 2;
-
-/// The bytes `t` of `b` slides by: a `shuffle` of constant indexes `s`, `s + 1`, .. of two operands of its
-/// type, a vector of 8, 16 or 32 bytes, which takes the lanes of the two in a row from lane `s` of the first
-/// (arm64's EXT, x86-64's PALIGNR); 0 for another shuffle or another instruction.
-pub(package) const fn lane_slide(b: &Body, t: Inst) u32 {
-    if t.op != O_VOP || (t.aux & VOP_CODE) as u32 != core::OP_SIMD + core::SIMD_SHUFFLE as u32 || t.b != 2 || t.c == VNONE {
-        return 0;
-    }
-    let n = lanes(t.ty);
-    let nb = type_bytes(t.ty, 8);
     if n < 2 || nb != 8 && nb != 16 && nb != 32 || b.pool[t.c as usize] != n {
-        return 0;
+        return none;
     }
-    if b.type_of(b.pool[t.a as usize]) != t.ty || b.type_of(b.pool[(t.a + 1) as usize]) != t.ty {
-        return 0;
-    }
-    let s = b.pool[(t.c + 1) as usize];
-    if s == 0 || s >= n {
-        return 0;
-    }
-    for k in 0..n {
-        if b.pool[(t.c + 1 + k) as usize] != s + k {
-            return 0;
+    for o in 0..t.b {
+        if b.type_of(b.pool[(t.a + o) as usize]) != t.ty {
+            return none;
         }
     }
-    return s * (nb / n);
+    let idx0 = b.pool[(t.c + 1) as usize];
+    if idx0 >= t.b * n {
+        return none;
+    }
+    let s0 = idx0 / n;
+    let l0 = idx0 % n;
+    let mut same_op = true;
+    for k in 0..n {
+        let j = b.pool[(t.c + 1 + k) as usize];
+        if j >= t.b * n {
+            return none;
+        }
+        if j / n != s0 {
+            same_op = false;
+        }
+    }
+    if same_op {
+        let mut is_id = true;
+        let mut is_dup = true;
+        let mut is_rot = l0 > 0 && l0 < n;
+        for k in 0..n {
+            let ln = b.pool[(t.c + 1 + k) as usize] % n;
+            is_id = is_id && ln == k;
+            is_dup = is_dup && ln == l0;
+            is_rot = is_rot && ln == (l0 + k) % n;
+        }
+        if is_id {
+            return PermPlan { kind: PK_ID, src: s0 as u8, src2: 0, arg: 0 };
+        }
+        if is_dup {
+            return PermPlan { kind: PK_DUP, src: s0 as u8, src2: 0, arg: l0 };
+        }
+        if nb == 8 || nb == 16 {
+            let m = 8 / eb;
+            let rev = m > 1 && (l0 & m - 1) == m - 1;
+            let swap = n > m && (l0 & ~(m - 1)) == n - m;
+            let want = rev as u32 * (m - 1) | swap as u32 * (n - m);
+            if (rev || swap) && l0 == want {
+                let mut ok = true;
+                for k in 0..n {
+                    if b.pool[(t.c + 1 + k) as usize] % n != (k ^ l0) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let flags = rev as u32 * PERM_REV8 as u32 | swap as u32 * PERM_SWAP8 as u32;
+                    return PermPlan { kind: PK_REV, src: s0 as u8, src2: 0, arg: flags };
+                }
+            }
+        }
+        if is_rot {
+            return PermPlan { kind: PK_ROT, src: s0 as u8, src2: s0 as u8, arg: l0 * eb };
+        }
+    } else if l0 > 0 && l0 < n {
+        // Two-operand slide: lanes `l0..n` of `s0` followed by `0..l0` of `s1`.
+        let split = n - l0;
+        let s1 = b.pool[(t.c + 1 + split) as usize] / n;
+        let mut ok = true;
+        for k in 0..split {
+            let j = b.pool[(t.c + 1 + k) as usize];
+            if j / n != s0 || j % n != l0 + k {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            for k in split..n {
+                let j = b.pool[(t.c + 1 + k) as usize];
+                if j / n != s1 || j % n != k - split {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return PermPlan { kind: PK_ROT, src: s0 as u8, src2: s1 as u8, arg: l0 * eb };
+        }
+    }
+    if nb == 8 || nb == 16 {
+        let half = n / 2;
+        let z1 = b.pool[(t.c + 2) as usize] / n;
+        let mut zlo = true;
+        let mut zhi = true;
+        for k in 0..half {
+            let a = b.pool[(t.c + 1 + 2 * k) as usize];
+            let c = b.pool[(t.c + 2 + 2 * k) as usize];
+            zlo = zlo && a == s0 * n + k && c == z1 * n + k;
+            zhi = zhi && a == s0 * n + half + k && c == z1 * n + half + k;
+        }
+        if zlo {
+            return PermPlan { kind: PK_ZIP, src: s0 as u8, src2: z1 as u8, arg: PZIP_LO };
+        }
+        if zhi {
+            return PermPlan { kind: PK_ZIP, src: s0 as u8, src2: z1 as u8, arg: PZIP_HI };
+        }
+        let u1 = b.pool[(t.c + 1 + half) as usize] / n;
+        let mut ulo = true;
+        let mut uhi = true;
+        for k in 0..half {
+            let a = b.pool[(t.c + 1 + k) as usize];
+            let c = b.pool[(t.c + 1 + half + k) as usize];
+            ulo = ulo && a == s0 * n + 2 * k && c == u1 * n + 2 * k;
+            uhi = uhi && a == s0 * n + 2 * k + 1 && c == u1 * n + 2 * k + 1;
+        }
+        if ulo {
+            return PermPlan { kind: PK_ZIP, src: s0 as u8, src2: u1 as u8, arg: PUZP_LO };
+        }
+        if uhi {
+            return PermPlan { kind: PK_ZIP, src: s0 as u8, src2: u1 as u8, arg: PUZP_HI };
+        }
+        if same_op {
+            return PermPlan { kind: PK_TBL1, src: s0 as u8, src2: 0, arg: 0 };
+        }
+        return PermPlan { kind: PK_TBL2, src: 0, src2: 0, arg: 0 };
+    }
+    return none;
 }
+
+/// `PK_REV` (`classify_perm`): the lanes reversed within each 8 bytes.
+pub(package) const PERM_REV8: u8 = 1;
+/// `PK_REV` (`classify_perm`): the two 8-byte halves swapped.
+pub(package) const PERM_SWAP8: u8 = 2;
 
 /// Whether `t` of `b` is a scalar float `fadd` of lanes 0 and 1 (in either order) of one float vector of two
 /// lanes (`FOLD_LANE_PAIR`).

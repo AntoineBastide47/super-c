@@ -27989,3 +27989,442 @@ b0(v0: i8, v1: i64):
     let t_args: []u64 = [1, 2056];
     same_result(&before, &after, "param_cycle_forwarded_load", t_args, 0);
 }
+
+// Gap 1: critical-path reassociation over integer `min` (compare+select) and bitwise `or` chains
+// places the loop-carried self-recurrence leaf last, including across a 1-hop latch block.
+@test
+fn reassociate_min_and_bitwise_recurrence() {
+    let lir = M"(lir ptr 8
+sym @min_chain fn global
+sym @or_chain fn global
+fn @min_chain
+  sig (ptr, ptr, i64, i32) -> i32
+b0(v0: ptr, v1: ptr, v2: i64, v3: i32):
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i32 1
+  jmp b1(v4, v3)
+b1(v7: i64, v8: i32):
+  v9 = icmp.ult v7, v2
+  br v9, b2, b4
+b2:
+  v10 = ptradd v0, v7 * 4
+  v11 = load.i32 v10 align 2
+  v12 = ptradd v1, v7 * 4
+  v13 = load.i32 v12 align 2
+  v14 = add.i32 v8, v6
+  v15 = icmp.ult v14, v11
+  v16 = select.i32 v15, v14, v11
+  v17 = icmp.ult v16, v13
+  v18 = select.i32 v17, v16, v13
+  jmp b3
+b3:
+  v19 = add.i64 v7, v5
+  jmp b1(v19, v18)
+b4:
+  ret v8
+fn @or_chain
+  sig (ptr, ptr, i64, i64) -> i64
+b0(v0: ptr, v1: ptr, v2: i64, v3: i64):
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  jmp b1(v4, v3)
+b1(v6: i64, v7: i64):
+  v8 = icmp.ult v6, v2
+  br v8, b2, b3
+b2:
+  v9 = ptradd v0, v6 * 8
+  v10 = load.i64 v9 align 3
+  v11 = ptradd v1, v6 * 8
+  v12 = load.i64 v11 align 3
+  v13 = or.i64 v7, v10
+  v14 = or.i64 v13, v12
+  v15 = add.i64 v6, v5
+  jmp b1(v15, v14)
+b3:
+  ret v7
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    // In `min_chain`, the independent loads `v11` and `v13` must be compared/min'd before combining
+    // with `left + 1`, and in `or_chain` the two loads must be OR'd before OR'ing with the carried param.
+    let bm = body_of(&after, "min_chain");
+    let mut found_indep_min = false;
+    for i in 0..bm.insts.len() {
+        let t = bm.insts[i];
+        if t.op == O_SELECT && (t.a & (VPARAM | VFLAG)) == 0 {
+            let c = bm.insts[t.a as usize];
+            if c.op == O_ICMP && (c.a & (VPARAM | VFLAG)) == 0 && (c.b & (VPARAM | VFLAG)) == 0 && bm.insts[c.a as usize].op == O_LOAD && bm.insts[c.b as usize].op == O_LOAD {
+                found_indep_min = true;
+            }
+        }
+    }
+    assert(found_indep_min, "reassociate groups independent loads in min chain before loop-carried leaf");
+    let bo = body_of(&after, "or_chain");
+    let mut found_indep_or = false;
+    for i in 0..bo.insts.len() {
+        let t = bo.insts[i];
+        if t.op == O_OR && (t.a & (VPARAM | VFLAG)) == 0 && (t.b & (VPARAM | VFLAG)) == 0 && bo.insts[t.a as usize].op == O_LOAD && bo.insts[t.b as usize].op == O_LOAD {
+            found_indep_or = true;
+        }
+    }
+    assert(found_indep_or, "reassociate groups independent loads in bitwise OR chain before loop-carried leaf");
+}
+
+// Gap 2: `common_true` must not merge two overflow flag branches (`VFLAG`) with `or` into one branch.
+@test
+fn common_true_preserves_separate_overflow_flag_branches() {
+    let lir = M"(lir ptr 8
+sym @trap fn global ext
+sym @checked_pair fn global
+fn @checked_pair
+  sig (i32, i32, i32) -> i32
+b0(v0: i32, v1: i32, v2: i32):
+  v3, v4 = addo.u.i32 v0, v1
+  br v4, b2, b1
+b1:
+  v5, v6 = addo.u.i32 v3, v2
+  br v6, b2, b3
+b2: unlikely
+  call @trap() : () -> void
+  unreachable
+b3:
+  ret v5
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    let tf = text_of(&after, "checked_pair");
+    assert(!tf.contains("or.i8"), tf.as_str());
+    let a0: []u64 = [10, 20, 30];
+    same_result(&before, &after, "checked_pair", a0, 60);
+}
+
+// Gap 6: `O_VSEL` mask rules generalize `choose(m, 1, 0)` to two constants (`(-2, -1)`, `(2, 1)`,
+// `(k, 0)`, `(-1, k)`) and `choose(m, x + k, x)`.
+@test
+fn vsel_mask_simplifications() {
+    let lir = M"(lir ptr 8
+sym @masks fn global
+fn @masks
+  sig (v4i32, v4i32, v4i32) -> v4i32
+b0(v0: v4i32, v1: v4i32, v2: v4i32):
+  v3 = vcmp.eq.v4i32 v0, v1
+  v4 = iconst.i32 -2
+  v5 = iconst.i32 -1
+  v6 = iconst.i32 2
+  v7 = iconst.i32 1
+  v8 = iconst.i32 0
+  v9 = iconst.i32 5
+  v10 = splat.v4i32 v4
+  v11 = splat.v4i32 v5
+  v12 = splat.v4i32 v6
+  v13 = splat.v4i32 v7
+  v14 = splat.v4i32 v8
+  v15 = splat.v4i32 v9
+  v16 = vsel.v4i32 v3, v10, v11
+  v17 = vsel.v4i32 v3, v12, v13
+  v18 = vsel.v4i32 v3, v15, v14
+  v19 = vsel.v4i32 v3, v11, v15
+  v20 = add.v4i32 v2, v13
+  v21 = vsel.v4i32 v3, v20, v2
+  v22 = add.v4i32 v2, v15
+  v23 = vsel.v4i32 v3, v22, v2
+  v24 = add.v4i32 v16, v17
+  v25 = add.v4i32 v24, v18
+  v26 = add.v4i32 v25, v19
+  v27 = add.v4i32 v26, v21
+  v28 = add.v4i32 v27, v23
+  ret v28
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    let tf = text_of(&after, "masks");
+    assert(!tf.contains("vsel."), tf.as_str());
+}
+
+// Gap 8: `frozen` propagates read-only pointers through non-entry block parameters (enabling LICM
+// across writes to a disjoint buffer), and `j - 1 <u j` folds under a `j >= 1` loop bound.
+@test
+fn frozen_block_param_and_sub_range_fold() {
+    let lir = M"(lir ptr 8
+sym @trap fn global ext
+sym @hoist_and_fold fn global
+fn @hoist_and_fold
+  sig (ptr, ptr, ptr, i64, i64) -> i64
+  ref p0 8 readonly
+  ref p1 8 readonly
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i64, v4: i64):
+  v5 = iconst.i64 0
+  v6 = iconst.i64 1
+  v7 = icmp.eq v3, v5
+  br v7, b1, b2
+b1:
+  store v6, v2 align 3
+  jmp b3(v0)
+b2:
+  store v5, v2 align 3
+  jmp b3(v1)
+b3(v8: ptr):
+  jmp b4(v6, v5)
+b4(v9: i64, v10: i64):
+  v11 = load.i64 v8 align 3
+  v12 = icmp.ult v9, v4
+  br v12, b5, b8(v10)
+b5:
+  v13 = sub.i64 v9, v6
+  v14 = icmp.ult v13, v4
+  br v14, b6, b7
+b6:
+  v15 = ptradd v2, v9 * 8
+  store v11, v15 align 3
+  v16 = add.i64 v10, v11
+  v17 = add.i64 v9, v6
+  jmp b4(v17, v16)
+b7: unlikely
+  call @trap() : () -> void
+  unreachable
+b8(v18: i64):
+  ret v18
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    let tf = text_of(&after, "hoist_and_fold");
+    assert(!tf.contains("@trap"), tf.as_str());
+    // `load.i64 v8` must be hoisted into preheader `b3` (before loop header `b4`, not in loop latch `b5`).
+    let bf = body_of(&after, "hoist_and_fold");
+    let mut load_blk: u32 = NONE;
+    let mut loop_store_blk: u32 = NONE;
+    for k in 0..bf.blocks.len() {
+        let bk = bf.blocks[k];
+        let mut back_edge = false;
+        let term = bf.insts[(bk.start + bk.len - 1) as usize];
+        for e in 0..edge_count(term) {
+            if bf.edge_target(edge_of(bf, term, e)) <= k as u32 {
+                back_edge = true;
+            }
+        }
+        for i in bk.start..bk.start + bk.len {
+            if bf.insts[i as usize].op == O_LOAD {
+                load_blk = k as u32;
+            }
+            if back_edge && bf.insts[i as usize].op == O_STORE {
+                loop_store_blk = k as u32;
+            }
+        }
+    }
+    assert(load_blk != NONE && loop_store_blk != NONE && load_blk < loop_store_blk, tf.as_str());
+}
+
+// A direct call whose parameter span overlaps an `@owned` pointer field and returns a pointer (e.g.
+// `Vector::index_mut`) lets a `CL_OTHER` alias into the buffer survive the call, so `owned_seeds` must
+// drop that field's `@owned` class and `sink_copies` must not sink a copy past a store through the return.
+@test
+fn owned_buffer_call_returning_alias_prevents_copy_sinking() {
+    let lir = M"(lir ptr 8
+sym @elem_mut fn global noinline
+sym @read_slot fn global noinline
+sym @step fn global noinline
+sym @driver fn global
+fn @elem_mut
+  sig (ptr, i64) -> ptr
+b0(v0: ptr, v1: i64):
+  v2 = load.ptr v0 align 3 tbaa 8
+  v3 = ptradd v2, v1 * 32
+  ret v3
+fn @read_slot
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.i64 v0+8 align 3 tbaa 4
+  ret v1
+fn @step
+  sig (ptr, i64) -> i64
+  ref p0 16 noalias
+  owned p0 0
+  slot s0 size 32 align 3
+b0(v0: ptr, v1: i64):
+  v2 = load.ptr v0 align 3 tbaa 8
+  v3 = ptradd v2, v1 * 32
+  v4 = slotaddr s0
+  v5 = iconst.i64 32
+  memcpy.overlap v4, v3, v5
+  v6 = load.i64 v4 align 3 tbaa 4
+  v7 = iconst.i64 0
+  v8 = call.ptr @elem_mut(v0, v1) : (ptr, i64) -> ptr
+  v9 = iconst.i64 99
+  store v9, v8+8 align 3 tbaa 4
+  v10 = icmp.ne v6, v7
+  br v10, b1, b2
+b1:
+  v11 = call.i64 @read_slot(v4) : (ptr) -> i64
+  ret v11
+b2:
+  ret v7
+fn @driver
+  sig () -> i64
+  slot s0 size 16 align 3
+  slot s1 size 32 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = slotaddr s1
+  v2 = iconst.i64 1
+  v3 = iconst.i64 10
+  v4 = iconst.i64 0
+  store v2, v1 align 3 tbaa 4
+  store v3, v1+8 align 3 tbaa 4
+  store v1, v0 align 3 tbaa 8
+  v5 = call.i64 @step(v0, v4) : (ptr, i64) -> i64
+  ret v5
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    let none: []u64 = [];
+    same_result(&before, &after, "driver", none, 10);
+}
+
+// Associative unsigned `addo.u` tail-recursion elimination converts one branch of `fib(n-1) + fib(n-2)`
+// into a loop while preserving overflow traps; signed `addo.s` is not rewritten because reordering
+// signed additions can change whether an intermediate sum overflows.
+@test
+fn gap1_associative_addo_tre() {
+    let lir = M"(lir ptr 8
+sym @fib_u fn global noinline
+sym @fib_s fn global noinline
+fn @fib_u
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 2
+  v2 = icmp.ult v0, v1
+  br v2, b1, b2
+b1:
+  ret v0
+b2:
+  v3 = iconst.i32 1
+  v4 = sub.i32 v0, v3
+  v5 = call.i32 @fib_u(v4) : (i32) -> i32
+  v6 = sub.i32 v0, v1
+  v7 = call.i32 @fib_u(v6) : (i32) -> i32
+  v8, v9 = addo.u.i32 v5, v7
+  br v9, b4, b3
+b3:
+  ret v8
+b4: cold
+  panic "overflow"
+fn @fib_s
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 2
+  v2 = icmp.slt v0, v1
+  br v2, b1, b2
+b1:
+  ret v0
+b2:
+  v3 = iconst.i32 1
+  v4 = sub.i32 v0, v3
+  v5 = call.i32 @fib_s(v4) : (i32) -> i32
+  v6 = sub.i32 v0, v1
+  v7 = call.i32 @fib_s(v6) : (i32) -> i32
+  v8, v9 = addo.s.i32 v5, v7
+  br v9, b4, b3
+b3:
+  ret v8
+b4: cold
+  panic "overflow"
+)";
+    let mut err = String::new();
+    let before = lparse::parse(lir, &mut err).unwrap();
+    let mut after = lparse::parse(lir, &mut err).unwrap();
+    after.tail = true;
+    let none = Vector::<bool>::new();
+    let no_lu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: no_lu });
+    verified(&after);
+    let tu = text_of(&after, "fib_u");
+    let ts = text_of(&after, "fib_s");
+    assert(count_of(&tu, "call.i32 @fib_u") == 1, tu.as_str());
+    assert(count_of(&ts, "call.i32 @fib_s") == 2, ts.as_str());
+    let wants: []u64 = [0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55];
+    for i in 0..wants.len() {
+        let a: []u64 = [i as u64];
+        same_result(&before, &after, "fib_u", a, wants[i]);
+        same_result(&before, &after, "fib_s", a, wants[i]);
+    }
+}
+
+// A branch that decides `x == c` lets `order_decided` fold dominated `icmp.eq`/`icmp.ne` on `x` and `c`.
+@test
+fn gap5b_order_decided_known_eq() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = icmp.eq v0, v1
+  br v2, b1, b2
+b1:
+  v3 = icmp.ne v0, v1
+  v4 = iconst.i32 10
+  v5 = iconst.i32 20
+  v6 = select.i32 v3, v4, v5
+  ret v6
+b2:
+  v7 = icmp.eq v0, v1
+  v8 = iconst.i32 30
+  v9 = iconst.i32 40
+  v10 = select.i32 v7, v8, v9
+  ret v10
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    let tf = text_of(&after, "f");
+    assert(count_of(&tf, "icmp.") == 1, tf.as_str());
+    let a0: []u64 = [0];
+    let a1: []u64 = [7];
+    same_result(&before, &after, "f", a0, 20);
+    same_result(&before, &after, "f", a1, 40);
+}
+
+// Vector min/max identity folds (`vmin.u(x, UMAX)`, `vmax.u(x, 0)`, `vmin.s(x, SMAX)`, `vmax.s(x, SMIN)`),
+// `saturating_add(x, 0) -> x`, and DCE of unused `saturating_add`.
+@test
+fn gap10_vector_min_max_identity_and_dead_sat_add() {
+    let lir = M"(lir ptr 8
+sym @vec_id fn global
+fn @vec_id
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = splat.v4i32 v0
+  v2 = wconst.v4i32 0xffffffffffffffff, 0xffffffffffffffff
+  v3 = wconst.v4i32 0x0000000000000000, 0x0000000000000000
+  v4 = wconst.v4i32 0x7fffffff7fffffff, 0x7fffffff7fffffff
+  v5 = wconst.v4i32 0x8000000080000000, 0x8000000080000000
+  v6 = vop.min.v4i32 (v1, v2)
+  v7 = vop.max.v4i32 (v6, v3)
+  v8 = vop.min.s.v4i32 (v7, v4)
+  v9 = vop.max.s.v4i32 (v8, v5)
+  v10 = vop.saturating_add.v4i32 (v9, v3)
+  v11 = vop.saturating_add.v4i32 (v9, v2)
+  v12 = vextract.0.i32 v10
+  ret v12
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    let tf = text_of(&after, "vec_id");
+    assert(count_of(&tf, "vop.min") == 0, tf.as_str());
+    assert(count_of(&tf, "vop.max") == 0, tf.as_str());
+    assert(count_of(&tf, "saturating_add") == 0, tf.as_str());
+    for x in [0u64, 1, 42, 0x7fffffff, 0x80000000, 0xffffffff] {
+        let a: []u64 = [x];
+        same_result(&before, &after, "vec_id", a, x);
+    }
+}

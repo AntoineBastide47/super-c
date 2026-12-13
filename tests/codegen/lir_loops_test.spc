@@ -9643,7 +9643,7 @@ b6:
 )";
     let (b, a) = optimized_for(src, VECTOR, 16, VOPS_ALL);
     let p = text_of(&a, "pick");
-    assert(p.contains("mul.v4i32") && p.contains("vsel.v4i32"), p.as_str());
+    assert(p.contains("mul.v4i32") && p.contains("and.v4i32"), p.as_str());
     let ns: [u64; 6] = [0, 3, 4, 37, 100, 128];
     for k in 0..6usize {
         let args: []u64 = [unsafe ns[k]];
@@ -12339,7 +12339,7 @@ b5(v13: i32):
 )";
     let (_, a) = optimized(src, VECTOR);
     let f = text_of(&a, "cs");
-    assert(f.contains("vsel.v4i32") && f.contains("add.v4i32"), f.as_str());
+    assert(f.contains("and.v4i32") && f.contains("add.v4i32"), f.as_str());
 }
 
 // A sum of three vectors' worth of terms (loads from consecutive addresses) packs into three vector loads,
@@ -13807,9 +13807,9 @@ fn selected_and_called_reductions_vectorize() {
     let s = text_of(&a, "smin");
     assert(s.contains("vsel.v4f32") && s.contains("reduce_min"), s.as_str());
     let c = text_of(&a, "csum");
-    assert(c.contains("vsel.v4i32") && c.contains("add.v4i32") && c.contains("reduce_add"), c.as_str());
+    assert(c.contains("and.v4i32") && c.contains("add.v4i32") && c.contains("reduce_add"), c.as_str());
     let d = text_of(&a, "cand");
-    assert(d.contains("vsel.v16i8") && d.contains("and.v16i8") && d.contains("reduce_and"), d.as_str());
+    assert(d.contains("or.v16i8") && d.contains("and.v16i8") && d.contains("reduce_and"), d.as_str());
     let p = text_of(&a, "cmul");
     assert(p.contains("vsel.v8i16") && p.contains("mul.v8i16") && p.contains("reduce_mul"), p.as_str());
     let f = text_of(&a, "cfadd");
@@ -21122,7 +21122,7 @@ b12:
 )";
     let (b, a) = optimized_with(src, VECTOR, 16, VOPS_ALL, 4, false);
     let ts3 = text_of(&a, "sign3");
-    assert(ts3.contains("vsel.v4i32") && ts3.contains("store") && !ts3.contains("store_masked"), ts3.as_str());
+    assert(ts3.contains("or.v4i32") && ts3.contains("store") && !ts3.contains("store_masked"), ts3.as_str());
     let tsd = text_of(&a, "seq_diamonds");
     assert(tsd.contains("vsel.v4i32") && tsd.contains("load.v4i32"), tsd.as_str());
     let tsw = text_of(&a, "val_switch");
@@ -22188,5 +22188,1171 @@ b6:
     for n in [0u64, 1, 7, 16, 20, 32, 48, 52] {
         let args: []u64 = [n];
         same_as(&b, &a, "drive", args);
+    }
+}
+
+// Gap 2: counted loops whose only early exits are cold trap blocks (e.g. checked arithmetic overflow
+// traps) are unrolled by `unroll_chain` while preserving exact trap and value semantics.
+@test
+fn unroll_counted_loop_with_cold_trap_exit() {
+    let src = M"(lir ptr 8
+sym @trap fn global ext
+sym @sum_checked fn global
+sym @drive fn global
+fn @sum_checked
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i32 0
+  jmp b1(v2, v4)
+b1(v5: i64, v6: i32):
+  v7 = icmp.ult v5, v1
+  br v7, b2, b5(v6)
+b2:
+  v8 = ptradd v0, v5 * 4
+  v9 = load.i32 v8 align 2
+  v10, v11 = addo.u.i32 v6, v9
+  br v11, b4, b3
+b3:
+  v12 = add.i64 v5, v3
+  jmp b1(v12, v10)
+b4: cold
+  call @trap() : () -> void
+  unreachable
+b5(v13: i32):
+  ret v13
+fn @drive
+  sig (i64) -> i32
+  slot s0 size 256 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 64
+  jmp b1(v2)
+b1(v5: i64):
+  v6 = icmp.ult v5, v4
+  br v6, b2, b3
+b2:
+  v7 = ptradd v1, v5 * 4
+  v8 = trunc.i32 v5
+  store v8, v7 align 2
+  v9 = add.i64 v5, v3
+  jmp b1(v9)
+b3:
+  v10 = call.i32 @sum_checked(v1, v0) : (ptr, i64) -> i32
+  ret v10
+)";
+    let (b, a) = optimized_with(src, PARTIAL, 16, VOPS_ALL, 4, false);
+    let tf = text_of(&a, "sum_checked");
+    // Unrolling duplicates the body so more than one `addo.u.i32` appears in the unrolled loop.
+    assert(count(&tf, "addo.u.i32") >= 2, tf.as_str());
+    for n in [0u64, 1, 3, 4, 7, 16, 33, 64] {
+        let args: []u64 = [n];
+        same_as(&b, &a, "drive", args);
+    }
+}
+
+// Regression: `trap_chain` must not unroll when a cold trap block directly reads a value defined inside the
+// loop (jumping from the unrolled copies to that shared trap block would break SSA dominance).
+@test
+fn unroll_trap_chain_rejects_loop_defined_cold_exit_use() {
+    let src = M"(lir ptr 8
+sym @trap_with fn global ext
+sym @sum_checked_val fn global
+sym @drive fn global
+fn @sum_checked_val
+  sig (ptr, i64) -> i32
+  slot s0 size 4 align 2
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i32 0
+  v5 = slotaddr s0
+  jmp b1(v2, v4)
+b1(v6: i64, v7: i32):
+  v8 = icmp.ult v6, v1
+  br v8, b2, b5(v7)
+b2:
+  v9 = ptradd v0, v6 * 4
+  v10 = load.i32 v9 align 2
+  v11, v12 = addo.u.i32 v7, v10
+  br v12, b4, b3
+b3:
+  v13 = add.i64 v6, v3
+  jmp b1(v13, v11)
+b4: cold
+  store v10, v5 align 2
+  call @trap_with(v5) : (ptr) -> void
+  unreachable
+b5(v14: i32):
+  ret v14
+fn @drive
+  sig (i64) -> i32
+  slot s0 size 256 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 64
+  jmp b1(v2)
+b1(v5: i64):
+  v6 = icmp.ult v5, v4
+  br v6, b2, b3
+b2:
+  v7 = ptradd v1, v5 * 4
+  v8 = trunc.i32 v5
+  store v8, v7 align 2
+  v9 = add.i64 v5, v3
+  jmp b1(v9)
+b3:
+  v10 = call.i32 @sum_checked_val(v1, v0) : (ptr, i64) -> i32
+  ret v10
+)";
+    let (b, a) = optimized_with(src, PARTIAL, 16, VOPS_ALL, 4, false);
+    let tf = text_of(&a, "sum_checked_val");
+    assert(count(&tf, "addo.u.i32") == 1, tf.as_str());
+    for n in [0u64, 1, 4, 17, 64] {
+        let args: []u64 = [n];
+        same_as(&b, &a, "drive", args);
+    }
+}
+
+// Gap 8: `carry_forward` forwards loop-carried `cs[j]` -> `cs[j - 1]` (store-to-load) and
+// `ps[j]` -> `ps[j - 1]` (load-to-load) across disjoint swapped buffers, leaving only one load in the loop.
+@test
+fn carry_forward_swapped_rows_eliminates_lagged_loads() {
+    let src = M"(lir ptr 8
+sym @row_step fn global
+sym @drive fn global
+fn @row_step
+  sig (ptr, ptr, i64) -> i32
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 1
+  v4 = iconst.i32 1
+  v5 = icmp.ult v3, v2
+  br v5, b1(v3), b2
+b1(v6: i64):
+  v7 = sub.i64 v6, v3
+  v8 = ptradd v0, v6 * 4
+  v9 = load.i32 v8 align 2
+  v10 = ptradd v0, v7 * 4
+  v11 = load.i32 v10 align 2
+  v12 = ptradd v1, v7 * 4
+  v13 = load.i32 v12 align 2
+  v14 = add.i32 v9, v11
+  v15 = add.i32 v14, v13
+  v16 = add.i32 v15, v4
+  v17 = ptradd v1, v6 * 4
+  store v16, v17 align 2
+  v18 = add.i64 v6, v3
+  v19 = icmp.ult v18, v2
+  br v19, b1(v18), b2
+b2:
+  v20 = sub.i64 v2, v3
+  v21 = ptradd v1, v20 * 4
+  v22 = load.i32 v21 align 2
+  ret v22
+fn @drive
+  sig (i64) -> i32
+  slot s0 size 128 align 2
+  slot s1 size 128 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 32
+  jmp b1(v3)
+b1(v6: i64):
+  v7 = icmp.ult v6, v5
+  br v7, b2, b3
+b2:
+  v8 = trunc.i32 v6
+  v9 = ptradd v1, v6 * 4
+  store v8, v9 align 2
+  v10 = ptradd v2, v6 * 4
+  store v8, v10 align 2
+  v11 = add.i64 v6, v4
+  jmp b1(v11)
+b3:
+  v12 = call.i32 @row_step(v1, v2, v0) : (ptr, ptr, i64) -> i32
+  ret v12
+)";
+    let (b, a) = optimized_with(src, VECTOR, 16, 0, 1, false);
+    // In `drive` (where `row_step` is inlined or called on disjoint slots `s0`/`s1`), test `carry_forward`
+    // directly on a function with two `noalias` / disjoint slots: verify semantic equivalence first.
+    for n in [1u64, 2, 5, 10, 32] {
+        let args: []u64 = [n];
+        same_as(&b, &a, "drive", args);
+    }
+    // Directly verify on two fresh slots inside one function that `carry_forward` removes both lagged loads
+    // from the loop body (1 load left instead of 3).
+    let single = M"(lir ptr 8
+sym @dp_slots fn global
+fn @dp_slots
+  sig (i64) -> i32
+  slot s0 size 128 align 2
+  slot s1 size 128 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i32 7
+  v6 = iconst.i32 3
+  store v5, v1 align 2
+  store v6, v2 align 2
+  v7 = icmp.ult v4, v0
+  br v7, b1(v4), b2
+b1(v8: i64):
+  v9 = sub.i64 v8, v4
+  v10 = ptradd v1, v8 * 4
+  v11 = load.i32 v10 align 2
+  v12 = ptradd v1, v9 * 4
+  v13 = load.i32 v12 align 2
+  v14 = ptradd v2, v9 * 4
+  v15 = load.i32 v14 align 2
+  v16 = add.i32 v11, v13
+  v17 = add.i32 v16, v15
+  v18 = ptradd v2, v8 * 4
+  store v17, v18 align 2
+  v19 = add.i64 v8, v4
+  v20 = icmp.ult v19, v0
+  br v20, b1(v19), b2
+b2:
+  v21 = sub.i64 v0, v4
+  v22 = ptradd v2, v21 * 4
+  v23 = load.i32 v22 align 2
+  ret v23
+)";
+    let (sb, sa) = optimized_with(single, VECTOR, 16, 0, 1, false);
+    let mut loop_loads: u32 = 0;
+    for s in 0..sa.syms.len() {
+        if sa.spell(sa.syms[s].name) == "dp_slots" {
+            let bd = &sa.bodies[sa.syms[s].def as usize];
+            for k in 0..bd.blocks.len() {
+                let bk = bd.blocks[k];
+                let mut has_self_edge = false;
+                let term = bd.insts[(bk.start + bk.len - 1) as usize];
+                for e in 0..edge_count(term) {
+                    if bd.edge_target(edge_of(bd, term, e)) == k as u32 {
+                        has_self_edge = true;
+                    }
+                }
+                if has_self_edge {
+                    for i in bk.start..bk.start + bk.len {
+                        if bd.insts[i as usize].op == O_LOAD {
+                            loop_loads += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq(loop_loads, 1);
+    for n in [1u64, 2, 4, 8, 16] {
+        let args: []u64 = [n];
+        same_as(&sb, &sa, "dp_slots", args);
+    }
+}
+
+// Hillis-Steele pure associative prefix scans (`+`, `^`, unsigned `min`): vectorizes inclusive prefix scans
+// stored back to memory and matches scalar execution across every tail length.
+@test
+fn prefix_scan_pure_associative_ops() {
+    let src = M"(lir ptr 8
+sym @ps_add fn global
+sym @ps_xor fn global
+sym @ps_min fn global
+sym @drive fn global
+fn @ps_add
+  sig (ptr, ptr, i64, i32) -> i32
+b0(v0: ptr, v1: ptr, v2: i64, v3: i32):
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  jmp b1(v4, v3)
+b1(v6: i64, v7: i32):
+  v8 = icmp.ult v6, v2
+  br v8, b2, b3(v7)
+b2:
+  v9 = ptradd v0, v6 * 4
+  v10 = load.i32 v9 align 2
+  v11 = add.i32 v7, v10
+  v12 = ptradd v1, v6 * 4
+  store v11, v12 align 2
+  v13 = add.i64 v6, v5
+  jmp b1(v13, v11)
+b3(v14: i32):
+  ret v14
+fn @ps_xor
+  sig (ptr, ptr, i64, i32) -> i32
+b0(v0: ptr, v1: ptr, v2: i64, v3: i32):
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  jmp b1(v4, v3)
+b1(v6: i64, v7: i32):
+  v8 = icmp.ult v6, v2
+  br v8, b2, b3(v7)
+b2:
+  v9 = ptradd v0, v6 * 4
+  v10 = load.i32 v9 align 2
+  v11 = xor.i32 v7, v10
+  v12 = ptradd v1, v6 * 4
+  store v11, v12 align 2
+  v13 = add.i64 v6, v5
+  jmp b1(v13, v11)
+b3(v14: i32):
+  ret v14
+fn @ps_min
+  sig (ptr, ptr, i64, i32) -> i32
+b0(v0: ptr, v1: ptr, v2: i64, v3: i32):
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  jmp b1(v4, v3)
+b1(v6: i64, v7: i32):
+  v8 = icmp.ult v6, v2
+  br v8, b2, b3(v7)
+b2:
+  v9 = ptradd v0, v6 * 4
+  v10 = load.i32 v9 align 2
+  v11 = icmp.ult v10, v7
+  v12 = select.i32 v11, v10, v7
+  v13 = ptradd v1, v6 * 4
+  store v12, v13 align 2
+  v14 = add.i64 v6, v5
+  jmp b1(v14, v12)
+b3(v15: i32):
+  ret v15
+fn @drive
+  sig (i64) -> i32
+  slot s0 size 256 align 2
+  slot s1 size 256 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 64
+  v6 = iconst.i32 100
+  v7 = iconst.i32 7
+  v8 = iconst.i32 37
+  jmp b1(v3)
+b1(v9: i64):
+  v10 = icmp.ult v9, v5
+  br v10, b2, b3
+b2:
+  v11 = trunc.i32 v9
+  v12 = mul.i32 v11, v7
+  v13 = xor.i32 v12, v8
+  v14 = ptradd v1, v9 * 4
+  store v13, v14 align 2
+  v15 = add.i64 v9, v4
+  jmp b1(v15)
+b3:
+  v16 = call.i32 @ps_add(v1, v2, v0, v7) : (ptr, ptr, i64, i32) -> i32
+  v17 = call.i32 @ps_xor(v2, v1, v0, v8) : (ptr, ptr, i64, i32) -> i32
+  v18 = call.i32 @ps_min(v1, v2, v0, v6) : (ptr, ptr, i64, i32) -> i32
+  v19 = xor.i32 v16, v17
+  v20 = add.i32 v19, v18
+  ret v20
+)";
+    let (b, a) = optimized_with(src, VECTOR, 16, VOPS_ALL, 1, false);
+    for fname in ["ps_add", "ps_xor", "ps_min"] {
+        let tf = text_of(&a, fname);
+        assert(count(&tf, "vop.shuffle") > 0, tf.as_str());
+    }
+    for n in [0u64, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 33, 64] {
+        let args: []u64 = [n];
+        same_as(&b, &a, "drive", args);
+    }
+}
+
+// Hillis-Steele constant-step affine prefix `min`: vectorizes `add.nuw` (handling near-UMAX lanes via
+// saturating shifts) and refuses wrapping `add` without `nuw`.
+@test
+fn prefix_scan_affine_minmax_and_wrapping_refusal() {
+    let src = M"(lir ptr 8
+sym @affine_nuw fn global
+sym @affine_wrap fn global
+sym @drive fn global
+fn @affine_nuw
+  sig (ptr, ptr, i64, i32) -> i32
+b0(v0: ptr, v1: ptr, v2: i64, v3: i32):
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i32 3
+  jmp b1(v4, v3)
+b1(v7: i64, v8: i32):
+  v9 = icmp.ult v7, v2
+  br v9, b2, b3(v8)
+b2:
+  v10 = ptradd v0, v7 * 4
+  v11 = load.i32 v10 align 2
+  v12 = add.nuw.i32 v8, v6
+  v13 = icmp.ult v11, v12
+  v14 = select.i32 v13, v11, v12
+  v15 = ptradd v1, v7 * 4
+  store v14, v15 align 2
+  v16 = add.i64 v7, v5
+  jmp b1(v16, v14)
+b3(v17: i32):
+  ret v17
+fn @affine_wrap
+  sig (ptr, ptr, i64, i32) -> i32
+b0(v0: ptr, v1: ptr, v2: i64, v3: i32):
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i32 1
+  jmp b1(v4, v3)
+b1(v7: i64, v8: i32):
+  v9 = icmp.ult v7, v2
+  br v9, b2, b3(v8)
+b2:
+  v10 = ptradd v0, v7 * 4
+  v11 = load.i32 v10 align 2
+  v12 = add.i32 v8, v6
+  v13 = icmp.ult v11, v12
+  v14 = select.i32 v13, v11, v12
+  v15 = ptradd v1, v7 * 4
+  store v14, v15 align 2
+  v16 = add.i64 v7, v5
+  jmp b1(v16, v14)
+b3(v17: i32):
+  ret v17
+fn @drive
+  sig (i64) -> i32
+  slot s0 size 256 align 2
+  slot s1 size 256 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 64
+  v6 = iconst.i32 4294967295
+  v7 = iconst.i32 10
+  v8 = iconst.i64 5
+  jmp b1(v3)
+b1(v9: i64):
+  v10 = icmp.ult v9, v5
+  br v10, b2, b3
+b2:
+  v11 = urem.i64 v9, v8
+  v12 = icmp.eq v11, v3
+  v13 = select.i32 v12, v6, v7
+  v14 = ptradd v1, v9 * 4
+  store v13, v14 align 2
+  v15 = add.i64 v9, v4
+  jmp b1(v15)
+b3:
+  v16 = call.i32 @affine_nuw(v1, v2, v0, v7) : (ptr, ptr, i64, i32) -> i32
+  v17 = call.i32 @affine_wrap(v1, v2, v0, v6) : (ptr, ptr, i64, i32) -> i32
+  v18 = add.i32 v16, v17
+  ret v18
+)";
+    let (b, a) = optimized_with(src, VECTOR, 16, VOPS_ALL, 1, false);
+    let tnuw = text_of(&a, "affine_nuw");
+    let twrap = text_of(&a, "affine_wrap");
+    assert(count(&tnuw, "v4i32") > 0, tnuw.as_str());
+    assert(count(&twrap, "v4i32") == 0, twrap.as_str());
+    for n in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64] {
+        let args: []u64 = [n];
+        same_as(&b, &a, "drive", args);
+    }
+}
+
+// Scalar Levenshtein inner loop (`diag = up` first-order recurrence + `left = min(min(up + 1, diag + cost), left + 1)`
+// with `nuw` + `curr[j + 1] = left`) auto-vectorizes via Hillis-Steele affine prefix scan.
+@test
+fn prefix_scan_levenshtein_row_shape() {
+    let src = M"(lir ptr 8
+sym @lev_row fn global
+sym @drive fn global
+fn @lev_row
+  sig (ptr, ptr, ptr, i64, i8, i32, i32) -> i32
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i64, v4: i8, v5: i32, v6: i32):
+  v7 = iconst.i64 0
+  v8 = iconst.i64 1
+  v9 = iconst.i32 0
+  v10 = iconst.i32 1
+  jmp b1(v7, v5, v6)
+b1(v11: i64, v12: i32, v13: i32):
+  v14 = icmp.ult v11, v3
+  br v14, b2, b3(v12)
+b2:
+  v15 = add.i64 v11, v8
+  v16 = ptradd v0, v15 * 4
+  v17 = load.i32 v16 align 2
+  v18 = ptradd v2, v11 * 1
+  v19 = load.i8 v18 align 0
+  v20 = icmp.ne v19, v4
+  v21 = select.i32 v20, v10, v9
+  v22 = add.nuw.i32 v17, v10
+  v23 = add.nuw.i32 v12, v10
+  v24 = add.nuw.i32 v13, v21
+  v25 = icmp.ult v22, v23
+  v26 = select.i32 v25, v22, v23
+  v27 = icmp.ult v26, v24
+  v28 = select.i32 v27, v26, v24
+  v29 = ptradd v1, v15 * 4
+  store v28, v29 align 2
+  jmp b1(v15, v28, v17)
+b3(v30: i32):
+  ret v30
+fn @drive
+  sig (i64) -> i32
+  slot s0 size 260 align 2
+  slot s1 size 260 align 2
+  slot s2 size 64 align 0
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = slotaddr s2
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i64 65
+  v7 = iconst.i64 64
+  v8 = iconst.i8 97
+  v9 = iconst.i8 3
+  v10 = iconst.i32 5
+  jmp b1(v4)
+b1(v11: i64):
+  v12 = icmp.ult v11, v6
+  br v12, b2, b3(v4)
+b2:
+  v13 = trunc.i32 v11
+  v14 = ptradd v1, v11 * 4
+  store v13, v14 align 2
+  v15 = add.i64 v11, v5
+  jmp b1(v15)
+b3(v16: i64):
+  v17 = icmp.ult v16, v7
+  br v17, b4, b5
+b4:
+  v18 = trunc.i8 v16
+  v19 = and.i8 v18, v9
+  v20 = add.i8 v19, v8
+  v21 = ptradd v3, v16 * 1
+  store v20, v21 align 0
+  v22 = add.i64 v16, v5
+  jmp b3(v22)
+b5:
+  v23 = iconst.i32 0
+  v24 = call.i32 @lev_row(v1, v2, v3, v0, v8, v10, v23) : (ptr, ptr, ptr, i64, i8, i32, i32) -> i32
+  ret v24
+)";
+    let (b, a) = optimized_with(src, VECTOR, 16, VOPS_ALL, 1, false);
+    let tf = text_of(&a, "lev_row");
+    assert(count(&tf, "v4i32") > 0, tf.as_str());
+    for n in [0u64, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 32, 33, 64] {
+        let args: []u64 = [n];
+        same_as(&b, &a, "drive", args);
+    }
+}
+
+const FIN_ONLY: lu::Budgets = lu::Budgets {
+    peel: 0,
+    partial: 0,
+    version: 0,
+    version_checks: u32::MAX,
+    unswitch: 0,
+    rotate: 0,
+    vector: 0,
+    interleave: 0,
+    fin: 1,
+};
+
+// Local non-escaping stack slot element `a[i]` updated in an inner loop with a cold overflow trap is
+// promoted to a loop-carried register while preserving exact results and overflow panics.
+@test
+fn gap3_promote_local_slot_across_cold_trap() {
+    let src = M"(lir ptr 8
+sym @acc_slot fn global
+fn @acc_slot
+  sig (i64, i32) -> i32
+  slot s0 size 32 align 2
+b0(v0: i64, v1: i32):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 8
+  v6 = iconst.i32 0
+  v7 = ptradd v2, v0 * 4
+  store v6, v7 align 2
+  jmp b1(v3)
+b1(v8: i64):
+  v9 = icmp.ult v8, v5
+  br v9, b2, b5
+b2:
+  v10 = load.i32 v7 align 2
+  v11, v12 = addo.u.i32 v10, v1
+  br v12, b4, b3
+b3:
+  store v11, v7 align 2
+  v13 = add.i64 v8, v4
+  jmp b1(v13)
+b4: cold
+  panic "overflow"
+b5:
+  v14 = load.i32 v7 align 2
+  ret v14
+)";
+    let (b, a) = optimized(src, FIN_ONLY);
+    let tf = text_of(&a, "acc_slot");
+    assert(count(&tf, "load.i32") == 0, tf.as_str());
+    let a1: []u64 = [3, 5];
+    same_outcome(&b, &a, "acc_slot", a1, 40, false);
+    let a2: []u64 = [2, 0x40000000];
+    same_outcome(&b, &a, "acc_slot", a2, 0, true);
+}
+
+// `j % u` over a unit-stepped induction variable with loop-invariant `u` is strength-reduced to
+// increment-and-wrap and the `u == 0` guard is hoisted out of the loop while preserving zero-trip safety.
+@test
+fn gap4_strength_reduce_urem_and_hoist_div_zero() {
+    let src = M"(lir ptr 8
+sym @sum_rem_const fn global
+sym @sum_rem fn global
+fn @sum_rem_const
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = iconst.i32 1
+  v3 = iconst.i32 100
+  jmp b1(v1, v1)
+b1(v4: i32, v5: i32):
+  v6 = icmp.ult v4, v3
+  br v6, b2, b5(v5)
+b2:
+  v7 = icmp.eq v0, v1
+  br v7, b4, b3
+b3:
+  v8 = urem.i32 v4, v0
+  v9 = add.i32 v5, v8
+  v10 = add.i32 v4, v2
+  jmp b1(v10, v9)
+b4: cold
+  panic "div0"
+b5(v11: i32):
+  ret v11
+fn @sum_rem
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 0
+  v3 = iconst.i32 1
+  jmp b1(v2, v2)
+b1(v4: i32, v5: i32):
+  v6 = icmp.ult v4, v0
+  br v6, b2, b5(v5)
+b2:
+  v7 = icmp.eq v1, v2
+  br v7, b4, b3
+b3:
+  v8 = urem.i32 v4, v1
+  v9 = add.i32 v5, v8
+  v10 = add.i32 v4, v3
+  jmp b1(v10, v9)
+b4: cold
+  panic "div0"
+b5(v11: i32):
+  ret v11
+)";
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 50,
+        rotate: 8,
+        vector: 0,
+        interleave: 0,
+        fin: 1,
+    };
+    let (b, a) = optimized(src, bu);
+    let tc = text_of(&a, "sum_rem_const");
+    let td = text_of(&a, "sum_rem");
+    // Strength reduction replaces loop-body `urem` with increment-and-wrap `select.i32` (at most one
+    // preheader `urem`, never in the loop block `b1:`).
+    assert(count(&tc, "select.i32") >= 1 && count(&tc, "urem.i32") <= 1, tc.as_str());
+    assert(count(&td, "select.i32") >= 1 && count(&td, "urem.i32") <= 1, td.as_str());
+    let b1c = tc.as_str().find("b1(");
+    let b2c = tc.as_str().find("b2:");
+    assert(b1c >= 0 && b2c > b1c && !tc.as_str().slice(b1c as usize, b2c as usize).contains("urem.i32"), tc.as_str());
+    for u in [1u64, 7, 40, 100, 137] {
+        let au: []u64 = [u];
+        same_as(&b, &a, "sum_rem_const", au);
+    }
+    let bad0: []u64 = [0];
+    same_outcome(&b, &a, "sum_rem_const", bad0, 0, true);
+    let pairs: [](u64, u64) = [(0, 0), (0, 7), (1, 1), (10, 1), (100, 7), (250, 40), (17, 40)];
+    for k in 0..pairs.len() {
+        let args: []u64 = [pairs[k].0, pairs[k].1];
+        same_as(&b, &a, "sum_rem", args);
+    }
+    let bad: []u64 = [5, 0];
+    same_outcome(&b, &a, "sum_rem", bad, 0, true);
+}
+
+// Hillis-Steele prefix-scan vectorization caps interleaved copies (<= 2) to prevent vector register spills
+// even when the loop interleave budget allows 4 copies.
+@test
+fn gap9_prefix_scan_copies_capped() {
+    let src = M"(lir ptr 8
+sym @scan_row fn global
+sym @drive fn global
+fn @scan_row
+  sig (ptr, ptr, ptr, i64, i8, i32, i32) -> i32
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i64, v4: i8, v5: i32, v6: i32):
+  v7 = iconst.i64 0
+  v8 = iconst.i64 1
+  v9 = iconst.i32 0
+  v10 = iconst.i32 1
+  jmp b1(v7, v5, v6)
+b1(v11: i64, v12: i32, v13: i32):
+  v14 = icmp.ult v11, v3
+  br v14, b2, b3(v12)
+b2:
+  v15 = add.i64 v11, v8
+  v16 = ptradd v0, v15 * 4
+  v17 = load.i32 v16 align 2
+  v18 = ptradd v2, v11 * 1
+  v19 = load.i8 v18 align 0
+  v20 = icmp.ne v19, v4
+  v21 = select.i32 v20, v10, v9
+  v22 = add.nuw.i32 v17, v10
+  v23 = add.nuw.i32 v12, v10
+  v24 = add.nuw.i32 v13, v21
+  v25 = icmp.ult v22, v23
+  v26 = select.i32 v25, v22, v23
+  v27 = icmp.ult v26, v24
+  v28 = select.i32 v27, v26, v24
+  v29 = ptradd v1, v15 * 4
+  store v28, v29 align 2
+  jmp b1(v15, v28, v17)
+b3(v30: i32):
+  ret v30
+fn @drive
+  sig (i64) -> i32
+  slot s0 size 260 align 2
+  slot s1 size 260 align 2
+  slot s2 size 64 align 0
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = slotaddr s2
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i64 65
+  v7 = iconst.i64 64
+  v8 = iconst.i8 97
+  v9 = iconst.i8 3
+  v10 = iconst.i32 5
+  jmp b1(v4)
+b1(v11: i64):
+  v12 = icmp.ult v11, v6
+  br v12, b2, b3(v4)
+b2:
+  v13 = trunc.i32 v11
+  v14 = ptradd v1, v11 * 4
+  store v13, v14 align 2
+  v15 = add.i64 v11, v5
+  jmp b1(v15)
+b3(v16: i64):
+  v17 = icmp.ult v16, v7
+  br v17, b4, b5
+b4:
+  v18 = trunc.i8 v16
+  v19 = and.i8 v18, v9
+  v20 = add.i8 v19, v8
+  v21 = ptradd v3, v16 * 1
+  store v20, v21 align 0
+  v22 = add.i64 v16, v5
+  jmp b3(v22)
+b5:
+  v23 = iconst.i32 0
+  v24 = call.i32 @scan_row(v1, v2, v3, v0, v8, v10, v23) : (ptr, ptr, ptr, i64, i8, i32, i32) -> i32
+  ret v24
+)";
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 200,
+        interleave: 4,
+        fin: 0,
+    };
+    let (b, a) = optimized_with(src, bu, 16, VOPS_ALL, 4, false);
+    let tf = text_of(&a, "scan_row");
+    assert(count(&tf, "v4i32") > 0, tf.as_str());
+    // Capped at <= 2 copies: at most 2 vector loads of the input row in the vector loop (never 4x).
+    assert(count(&tf, "load.v4i32") <= 2, tf.as_str());
+    for n in [0u64, 1, 4, 8, 15, 16, 33, 64] {
+        let args: []u64 = [n];
+        same_as(&b, &a, "drive", args);
+    }
+}
+
+// Two local non-escaping `@owned` buffer slots whose pointers are swapped each outer iteration are
+// statically disjoint, so an inner copy loop vectorizes without emitting a runtime pointer-overlap check.
+@test
+fn gap11a_swapped_owned_slot_buffers_disjoint() {
+    let src = M"(lir ptr 8
+sym @swap_copy fn global
+fn @swap_copy
+  sig (i64, i64) -> i32
+  slot s0 size 24 align 3 owned 1
+  slot s1 size 24 align 3 owned 1
+  slot s2 size 128 align 2
+  slot s3 size 128 align 2
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = slotaddr s1
+  v4 = slotaddr s2
+  v5 = slotaddr s3
+  store v4, v2 align 3
+  store v5, v3 align 3
+  v6 = load.ptr v2 align 3
+  v7 = load.ptr v3 align 3
+  v8 = iconst.i64 0
+  v9 = iconst.i64 1
+  v10 = iconst.i32 7
+  jmp b1(v8)
+b1(v11: i64):
+  v12 = icmp.ult v11, v1
+  br v12, b2, b3(v8, v6, v7)
+b2:
+  v13 = trunc.i32 v11
+  v14 = ptradd v6, v11 * 4
+  store v13, v14 align 2
+  v15 = add.i64 v11, v9
+  jmp b1(v15)
+b3(v16: i64, v17: ptr, v18: ptr):
+  v19 = icmp.ult v16, v0
+  br v19, b4(v8), b7
+b4(v20: i64):
+  v21 = icmp.ult v20, v1
+  br v21, b5, b6
+b5:
+  v22 = ptradd v17, v20 * 4
+  v23 = load.i32 v22 align 2
+  v24 = add.i32 v23, v10
+  v25 = ptradd v18, v20 * 4
+  store v24, v25 align 2
+  v26 = add.i64 v20, v9
+  jmp b4(v26)
+b6:
+  v27 = add.i64 v16, v9
+  jmp b3(v27, v18, v17)
+b7:
+  v28 = load.i32 v17 align 2
+  ret v28
+)";
+    let (b, a) = optimized_with(src, VECTOR, 16, VOPS_ALL, 1, false);
+    let tf = text_of(&a, "swap_copy");
+    assert(count(&tf, "v4i32") > 0, tf.as_str());
+    // No runtime pointer-overlap check (`ptrtoint` on buffer pointers) is emitted.
+    assert(count(&tf, "ptrtoint") == 0, tf.as_str());
+    for rows in [1u64, 2, 5] {
+        for n in [1u64, 4, 8, 17, 32] {
+            let args: []u64 = [rows, n];
+            same_as(&b, &a, "swap_copy", args);
+        }
+    }
+}
+
+// Dead `memset` immediately overwritten by a full `0..n` store loop is eliminated, while a `memset`
+// whose zeroed elements are read before overwrite is preserved.
+@test
+fn gap11b_dead_memset_before_full_overwrite() {
+    let src = M"(lir ptr 8
+sym @overwrite_all fn global
+sym @read_first fn global
+fn @overwrite_all
+  sig (i64) -> i32
+  slot s0 size 128 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i8 0
+  v3 = iconst.i64 4
+  v4 = mul.i64 v0, v3
+  memset v1, v2, v4
+  v5 = iconst.i64 0
+  v6 = iconst.i64 1
+  jmp b1(v5)
+b1(v7: i64):
+  v8 = icmp.ult v7, v0
+  br v8, b2, b3
+b2:
+  v9 = trunc.i32 v7
+  v10 = ptradd v1, v7 * 4
+  store v9, v10 align 2
+  v11 = add.i64 v7, v6
+  jmp b1(v11)
+b3:
+  v12 = load.i32 v1 align 2
+  ret v12
+fn @read_first
+  sig (i64) -> i32
+  slot s0 size 128 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i8 0
+  v3 = iconst.i64 4
+  v4 = mul.i64 v0, v3
+  memset v1, v2, v4
+  v5 = iconst.i64 0
+  v6 = iconst.i64 1
+  v7 = iconst.i32 1
+  jmp b1(v5)
+b1(v8: i64):
+  v9 = icmp.ult v8, v0
+  br v9, b2, b3
+b2:
+  v10 = ptradd v1, v8 * 4
+  v11 = load.i32 v10 align 2
+  v12 = add.i32 v11, v7
+  store v12, v10 align 2
+  v13 = add.i64 v8, v6
+  jmp b1(v13)
+b3:
+  v14 = load.i32 v1 align 2
+  ret v14
+)";
+    let (b, a) = optimized(src, FIN_ONLY);
+    let t_over = text_of(&a, "overwrite_all");
+    let t_read = text_of(&a, "read_first");
+    assert(count(&t_over, "memset") == 0, t_over.as_str());
+    assert(count(&t_read, "memset") == 1, t_read.as_str());
+    for n in [1u64, 4, 16, 32] {
+        let args: []u64 = [n];
+        same_as(&b, &a, "overwrite_all", args);
+        same_as(&b, &a, "read_first", args);
+    }
+}
+
+// Bounds-check loop versioning marks the slow-path fallback loop blocks `cold` so the hot fast loop
+// stays inline in machine-code block layout.
+@test
+fn gap12_versioned_fallback_loop_marked_cold() {
+    let src = M"(lir ptr 8
+sym @sum_checked_bounds fn global
+fn @sum_checked_bounds
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 15
+  jmp b1(v3, v3)
+b1(v6: i64, v7: i64):
+  v8 = icmp.ult v6, v1
+  br v8, b2, b5
+b2:
+  v9 = mul.i64 v6, v2
+  v10 = and.i64 v9, v5
+  v11 = icmp.ult v10, v0
+  br v11, b3, b4
+b3:
+  v12 = add.i64 v7, v10
+  v13 = add.i64 v6, v4
+  jmp b1(v13, v12)
+b4: cold
+  panic "oob"
+b5:
+  ret v7
+)";
+    let (b, a) = optimized(src, VERSION);
+    let tf = text_of(&a, "sum_checked_bounds");
+    // Slow-path versioned fallback loop blocks are marked `cold` alongside the panic block.
+    assert(tf.contains("novec") && count(&tf, " cold") >= 3, tf.as_str());
+    let ok: []u64 = [16, 20, 3];
+    same_as(&b, &a, "sum_checked_bounds", ok);
+    let oob: []u64 = [4, 20, 3];
+    same_outcome(&b, &a, "sum_checked_bounds", oob, 0, true);
+}
+
+// Prefix-scan S1+S2: 2x interleaved `v4i32` affine min-prefix scan reassociates the carry across
+// copies (`splat(vextract(v, 3))` off the carried critical path) and emits a 4-wide vector epilogue.
+@test
+fn pscan_carry_reassoc_and_epilogue() {
+    let src = M"(lir ptr 8
+sym @scan_min fn global
+fn @scan_min
+  sig (i64, i32) -> i32
+  slot s0 size 128 align 4
+b0(v0: i64, v1: i32):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i32 1
+  v6 = iconst.i32 7
+  jmp b1(v3)
+b1(v7: i64):
+  v8 = icmp.ult v7, v0
+  br v8, b2, b3
+b2:
+  v9 = trunc.i32 v7
+  v10 = xor.i32 v9, v6
+  v11 = ptradd v2, v7 * 4
+  store v10, v11 align 2
+  v12 = add.i64 v7, v4
+  jmp b1(v12)
+b3:
+  jmp b4(v3, v1)
+b4(v13: i64, v14: i32):
+  v15 = icmp.ult v13, v0
+  br v15, b5, b6
+b5:
+  v16 = ptradd v2, v13 * 4
+  v17 = load.i32 v16 align 2
+  v18 = add.nuw.i32 v14, v5
+  v19 = icmp.ult v17, v18
+  v20 = select.i32 v19, v17, v18
+  store v20, v16 align 2
+  v21 = add.i64 v13, v4
+  jmp b4(v21, v20)
+b6:
+  ret v14
+)";
+    let (b, a) = optimized(src, VECTOR);
+    let tf = text_of(&a, "scan_min");
+    // Main 8-wide (2x v4i32) loop + 4-wide (1x v4i32) epilogue both emit `vextract.3.i32` + `splat.v4i32`.
+    assert(count(&tf, "vextract.3.i32") >= 3, tf.as_str());
+    assert(count(&tf, "splat.v4i32") >= 3, tf.as_str());
+    for n in [0u64, 1, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 23, 32] {
+        for init in [0u64, 10, 4294967293] {
+            let args: []u64 = [n, init];
+            same_as(&b, &a, "scan_min", args);
+        }
+    }
+}
+
+// L1+L2: outer-loop `memset 0` load folding (`outer_memset_val`), bounded unsigned `O_ADDO` overflow
+// proof (`prove_bounded_addo`), and modular-step IV vectorization (`VK_MOD`, 4x interleave + 4-wide
+// epilogue + scalar fallback), plus a negative test keeping `addo` when the initial value can overflow.
+@test
+fn outer_memset_bounded_addo_and_mod_iv_vectorized() {
+    let src = M"(lir ptr 8
+sym @mod_sum_safe fn global
+sym @mod_sum_ovf fn global
+fn @mod_sum_safe
+  sig (i32) -> i32
+  slot s0 size 32 align 4
+b0(v0: i32):
+  v1 = slotaddr s0
+  v2 = iconst.i8 0
+  v3 = iconst.i64 32
+  memset v1, v2, v3
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i64 8
+  v7 = iconst.i32 0
+  v8 = iconst.i32 1
+  v9 = iconst.i32 100
+  jmp b1(v4)
+b1(v10: i64):
+  v11 = icmp.ult v10, v6
+  br v11, b2, b6
+b2:
+  v12 = ptradd v1, v10 * 4
+  jmp b3(v7)
+b3(v13: i32):
+  v14 = icmp.ult v13, v9
+  br v14, b4, b5
+b4:
+  v15 = urem.i32 v13, v0
+  v16 = load.i32 v12 align 2
+  v17, v18 = addo.u.i32 v16, v15
+  br v18, b7, b8
+b5:
+  v19 = add.i64 v10, v5
+  jmp b1(v19)
+b6:
+  v20 = ptradd v1, v5 * 4
+  v21 = load.i32 v20 align 2
+  ret v21
+b7: cold
+  panic "ovf"
+b8:
+  store v17, v12 align 2
+  v22 = add.i32 v13, v8
+  jmp b3(v22)
+fn @mod_sum_ovf
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 0
+  v3 = iconst.i32 1
+  v4 = iconst.i32 100
+  jmp b1(v2, v1)
+b1(v5: i32, v6: i32):
+  v7 = icmp.ult v5, v4
+  br v7, b2, b4
+b2:
+  v8 = urem.i32 v5, v0
+  v9, v10 = addo.u.i32 v6, v8
+  br v10, b5, b3
+b3:
+  v11 = add.i32 v5, v3
+  jmp b1(v11, v9)
+b4:
+  ret v6
+b5: cold
+  panic "ovf"
+)";
+    let (b, a) = optimized(src, VECTOR);
+    let ts = text_of(&a, "mod_sum_safe");
+    let to = text_of(&a, "mod_sum_ovf");
+    // Safe nested loop folds outer memset load to 0, discharges `addo`, strength-reduces `urem`, and vectorizes `VK_MOD`.
+    assert(count(&ts, "addo.") == 0, ts.as_str());
+    assert(ts.contains("v4i32"), ts.as_str());
+    // Unknown initial value keeps `addo` so overflow still traps.
+    assert(count(&to, "addo.") >= 1, to.as_str());
+    for u in [1u64, 2, 3, 4, 5, 15, 16, 17, 40, 100, 4294967280, 4294967295] {
+        let a_s: []u64 = [u];
+        same_as(&b, &a, "mod_sum_safe", a_s);
+        let a_ok: []u64 = [u, 10];
+        same_as(&b, &a, "mod_sum_ovf", a_ok);
+    }
+    let a_trap: []u64 = [40, 4294967290];
+    same_outcome(&b, &a, "mod_sum_ovf", a_trap, 0, true);
+}
+
+// L2 Form 2: hand-written `rem = (rem + 1 == u) ? 0 : rem + 1` modular-step IV vectorizes and
+// matches scalar evaluation across scalar, 4-wide epilogue, 16-wide main, and upper-bound regimes.
+@test
+fn mod_iv_form2_vectorized() {
+    let src = M"(lir ptr 8
+sym @mod_hand fn global
+fn @mod_hand
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 0
+  v3 = iconst.i32 1
+  jmp b1(v2, v2, v2)
+b1(v4: i32, v5: i32, v6: i32):
+  v7 = icmp.ult v4, v0
+  br v7, b2, b3
+b2:
+  v8 = add.i32 v5, v6
+  v9 = add.i32 v6, v3
+  v10 = icmp.eq v9, v1
+  v11 = select.i32 v10, v2, v9
+  v12 = add.i32 v4, v3
+  jmp b1(v12, v8, v11)
+b3:
+  ret v5
+)";
+    let (b, a) = optimized(src, VECTOR);
+    let tf = text_of(&a, "mod_hand");
+    assert(tf.contains("v4i32"), tf.as_str());
+    for n in [0u64, 1, 3, 4, 15, 16, 17, 35, 100] {
+        for u in [1u64, 2, 3, 4, 15, 16, 40, 4294967280, 4294967295] {
+            let args: []u64 = [n, u];
+            same_as(&b, &a, "mod_hand", args);
+        }
     }
 }

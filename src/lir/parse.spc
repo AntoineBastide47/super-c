@@ -790,7 +790,14 @@ extend<'a> Parser<'a> {
                 if k as usize != self.body.slots.len() || al > 31 {
                     return self.fail("slots are numbered in order");
                 }
-                let _ = self.body.slot(size, al as u8);
+                let sid = self.body.slot(size, al as u8);
+                if self.keyword("owned") {
+                    let mut om: u32 = 0;
+                    if !self.uint(&mut om) || om > 0xFFFF {
+                        return self.fail("expected owned mask");
+                    }
+                    self.body.slots.index_mut(sid as usize).owned_mask = om as u16;
+                }
                 return self.line_end_loc(&mut loc);
             }
             return self.fail("expected 'file', 'layout', 'naked', 'ref', 'sig', 'slot' or a block");

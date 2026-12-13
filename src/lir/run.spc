@@ -695,6 +695,10 @@ extend Run {
         if sc.o.tail_self(p, b, j) {
             let _ = sc.o.run(p, b, true);
         }
+        if r.inline && b.insts.len() as u32 <= il::SELF_PEEL_INIT && sc.il.peel_self(p, j, r.cf.inline, b) {
+            sc.o.forget();
+            let _ = sc.o.run(p, b, true);
+        }
         if sc.o.split_pairs(p, b) {
             let _ = sc.o.run(p, b, true);
         }
@@ -771,6 +775,7 @@ extend Run {
         sc.o.unr.report = r.report || rep_on;
         sc.o.unr.reset_refusals();
         let mut round: u32 = 0;
+        let mut no_dup_rounds: u32 = 0;
         let mut exposed_any = false;
         while round < LOOP_ROUNDS && (bu.peel != 0 || bu.partial != 0 || bu.version != 0 || bu.unswitch != 0 || bu.vector != 0 || bu.fin != 0) && sc.o.loop_opts(
             p,
@@ -778,7 +783,11 @@ extend Run {
             bu,
         ) {
             exposed_any = exposed_any || sc.o.unr.exposed;
-            round += 1;
+            if sc.o.unr.no_dup && no_dup_rounds < 3 {
+                no_dup_rounds += 1;
+            } else {
+                round += 1;
+            }
         }
         sc.o.defer_div = false;
         if sc.o.deferred {

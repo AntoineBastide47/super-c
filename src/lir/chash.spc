@@ -197,7 +197,7 @@ pub(package) fn body_hash(h: &mut Hash128, pk: &Package, b: &Body, facts: bool, 
     h.u64s(&b.words);
     h.w(b.slots.len() as u64);
     for k in 0..b.slots.len() {
-        h.w(b.slots[k].size as u64 | b.slots[k].align_log2 as u64 << 32);
+        h.w(b.slots[k].size as u64 | b.slots[k].align_log2 as u64 << 32 | b.slots[k].owned_mask as u64 << 40);
     }
     h.w(b.syms.len() as u64);
     for k in 0..b.syms.len() {

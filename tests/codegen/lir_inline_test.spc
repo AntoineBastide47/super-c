@@ -495,3 +495,87 @@ fn sole_loop_helper_inlines_into_large_caller() {
     let args: [u64; 2] = [3, 7];
     let _ = same_eval(&before, &after, "large_loop", args[0..2]);
 }
+
+// F1: Bounded recursive self-inlining (`Inliner::peel_self`) peels one level of a tiny slot-free
+// self-recursive function after `tail_self` under `SPEED`, while respecting `SIZE` and `@noinline`.
+@test
+fn peel_self_recursive_bounded() {
+    let lir = M"(lir ptr 8
+sym @fib fn global
+sym @fib_noinl fn global noinline
+fn @fib
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 2
+  v2 = icmp.ult v0, v1
+  br v2, b1, b2
+b1:
+  ret v0
+b2:
+  v3 = iconst.i32 1
+  v4 = sub.i32 v0, v3
+  v5 = call.i32 @fib(v4) : (i32) -> i32
+  v6 = sub.i32 v0, v1
+  v7 = call.i32 @fib(v6) : (i32) -> i32
+  v8, v9 = addo.u.i32 v5, v7
+  br v9, b3, b4
+b3: cold
+  panic "ovf"
+b4:
+  ret v8
+fn @fib_noinl
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 2
+  v2 = icmp.ult v0, v1
+  br v2, b1, b2
+b1:
+  ret v0
+b2:
+  v3 = iconst.i32 1
+  v4 = sub.i32 v0, v3
+  v5 = call.i32 @fib_noinl(v4) : (i32) -> i32
+  v6 = sub.i32 v0, v1
+  v7 = call.i32 @fib_noinl(v6) : (i32) -> i32
+  v8, v9 = addo.u.i32 v5, v7
+  br v9, b3, b4
+b3: cold
+  panic "ovf"
+b4:
+  ret v8
+)";
+    let mut err = String::new();
+    let before = lparse::parse(lir, &mut err).unwrap();
+    let mut after_speed = lparse::parse(lir, &mut err).unwrap();
+    let mut after_size = lparse::parse(lir, &mut err).unwrap();
+    after_speed.tail = true;
+    after_size.tail = true;
+    let none = Vector::<bool>::new();
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    lrun::optimize(&mut after_speed, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    lrun::optimize(&mut after_size, &none, lopt::Config { inline: il::SIZE, loops: bu });
+    verified(&after_speed);
+    verified(&after_size);
+    let ts = text_of(&after_speed, "fib");
+    let tno = text_of(&after_speed, "fib_noinl");
+    let tsz = text_of(&after_size, "fib");
+    // Under SPEED, `@fib` peels 1 level after TRE (producing more blocks than `@fib_noinl` and SIZE).
+    assert(ts.len() > tno.len(), ts.as_str());
+    assert(ts.len() > tsz.len(), ts.as_str());
+    for n in [0u64, 1, 2, 3, 4, 5, 8, 12] {
+        let a: [u64; 1] = [n];
+        let _ = same_eval(&before, &after_speed, "fib", a[0..1]);
+        let _ = same_eval(&before, &after_speed, "fib_noinl", a[0..1]);
+        let _ = same_eval(&before, &after_size, "fib", a[0..1]);
+    }
+}

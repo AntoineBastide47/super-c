@@ -2108,6 +2108,10 @@ struct Prover {
     // the locals each borrow of which is one: such a local escapes from the borrow to that call alone.
     chain_end: Map<u32, u32>,
     vec_elem_ref: Map<u32, bool>,
+    slice_elem_ref: Map<u32, bool>,
+    view_ub: Map<u32, u32>,
+    ep_ubs: Map<u32, Vector<u64>>, // epoch -> packed `(sv << 32 | ub)` entries
+    ep_ub_meta: Map<u64, u32>, // `(ep << 32 | sv)` -> `(w << 1 | sg)`
     chain_only: Vector<bool>,
     copen: Vector<u64>, // the walked path's `Path.copen`
     conf_memo: Map<u64, u64>,
@@ -2595,6 +2599,7 @@ struct Prover {
     over: bool, // the body spent its budget
     ob_sp: tok::Span, // the span of the obligation the solver is on, for the budget report; empty for none
     ob_msg: String, // its message
+    ob_proved: bool, // the latest `oblige_core` call proved its goal (not skipped, halted, or failed)
     over_at: String, // the obligation the prover was on when it spent the budget, for the report
     // The paths to walk (`push_path`, `pop_path`): the exact walk's stack (depth first); while `merging`,
     // the slots of a max-heap of keys, the inverted reverse postorder of the path's block << 32 | the
@@ -2873,6 +2878,8 @@ const PI_OWNED: u8 = 1;
 const PI_MEM: u8 = 2;
 // The key of `Prover::arr_of`'s term: an array made of a sequence's elements.
 const ARR_OF_KEY: u64 = 0x6172726F66000000;
+// The key of a large `[val; N]` repeat array term (`N > 64`): every element equals `val`.
+const ARR_REP_KEY: u64 = 0x6172727270000000;
 // What the `ptr` member a place reads before a raw index belongs to (`Prover::read_prefix`).
 const RK_NONE: u8 = 0;
 const RK_SLICE: u8 = 1;
@@ -5752,6 +5759,9 @@ extend Prover {
         if rv.kind == ir::RV_CAST {
             return rv.b == ir::CAST_COERCE_FROM as u32;
         }
+        if rv.kind == ir::RV_SIMD {
+            return rv.c == ir::SIMD_ABS || rv.c == ir::SIMD_NARROW_CHECKED || rv.c == ir::SIMD_GATHER || rv.c == ir::SIMD_SCATTER || rv.c == ir::SIMD_LOAD_MASKED || rv.c == ir::SIMD_STORE_MASKED || rv.c == ir::SIMD_COMPRESS_STORE;
+        }
         return rv.kind == ir::RV_INTRINSIC && ir::is_check(rv.c);
     }
 
@@ -8234,7 +8244,9 @@ extend Prover {
         let vx = self.tm.at(v);
         if depth >= ETA_DEPTH || ty == TYPE_NONE || vx.op == T_AGG || vx.w != W_OTHER || vx.op == T_CALL && self.tm.num(
             &vx,
-        ) == u64_val(skey_mix(19, 0)) || vx.op == T_CALL && self.tm.num(&vx) == u64_val(ARR_OF_KEY) {
+        ) == u64_val(skey_mix(19, 0)) || vx.op == T_CALL && (self.tm.num(&vx) == u64_val(ARR_OF_KEY) || self.tm.num(&vx) == u64_val(
+            ARR_REP_KEY,
+        )) {
             return v;
         }
         // A tuple of type parameters' values (`(K, V)`) is its members too: it holds no borrow of its own.
@@ -14455,6 +14467,7 @@ extend Prover {
     fn oblige_core(self: &mut Self, pc: &Vector<u32>, goal0: u32, key: u64, sp: tok::Span, msg: &mut String) Option<
         String
     > {
+        self.ob_proved = false;
         if self.in_static && self.chain_depth == 0 || self.over || self.quiet || self.failed.contains_key(&key) || self.refining && !self.refine_all && key >> 56 != OB_REFINE {
             return None;
         }
@@ -14467,6 +14480,7 @@ extend Prover {
             goal0
         };
         if self.tm.is_true(goal) || self.tm.sums_equal(goal) {
+            self.ob_proved = true;
             return None;
         }
         // A goal another path proved from facts this path states too.
@@ -14477,6 +14491,7 @@ extend Prover {
             self.sorted_pc.sort();
             have_sorted = true;
             if self.proved.has_subset(goal, &self.sorted_pc) {
+                self.ob_proved = true;
                 return None;
             }
         }
@@ -14571,6 +14586,7 @@ extend Prover {
                 self.sorted_pc.sort();
             }
             self.proved.record(goal, &self.sorted_pc, PROVED_SETS);
+            self.ob_proved = true;
             return None;
         }
         if self.steps + self.sv.steps > self.budget {
@@ -14580,6 +14596,7 @@ extend Prover {
         }
         let mut example = String::new();
         if self.enumerate(pc, goal, &mut example) {
+            self.ob_proved = true;
             return None;
         }
         return Some(example);
@@ -15390,6 +15407,12 @@ extend Prover {
         let ao = self.tm.at(v);
         if ao.op == T_CALL && ao.b == 1 && self.tm.num(&ao) == u64_val(ARR_OF_KEY) {
             return self.seq_at(self.tm.args[ao.a as usize], key, w, sg);
+        }
+        if ao.op == T_CALL && ao.b == 1 && self.tm.num(&ao) == u64_val(ARR_REP_KEY) {
+            let ev = self.tm.args[ao.a as usize];
+            if self.tm.at(ev).w == w && self.tm.at(ev).sg == sg {
+                return ev;
+            }
         }
         if self.tm.at(key).op != T_INT {
             if let Some(src) = self.eta_src.get(&v) {
@@ -22303,6 +22326,23 @@ extend Prover {
         }
         let ep1 = state[state.len() - 1];
         self.sdef.insert(a0 as u64 << 32 | ep1 as u64, nview);
+        if self.wpc != null && self.ep_ubs.contains_key(&ep0) && self.tm.is_int(x) {
+            let wx = self.widened(x, W_INT, true);
+            if wx != NONE {
+                let meta_w = w as u32 << 1 | pick(sg, 1u32, 0u32);
+                let entries = self.ep_ubs.get(&ep0).unwrap().clone();
+                for ei in 0..entries.len() {
+                    let sv = (entries[ei] >> 32) as u32;
+                    let ub = (entries[ei] & 0xFFFFFFFFu64) as u32;
+                    let mk = ep0 as u64 << 32 | sv as u64;
+                    if let Some(m0) = self.ep_ub_meta.get(&mk) {
+                        if *m0 == meta_w && self.holds_within(unsafe &*self.wpc, self.tm.cmp(T_LE, wx, ub), SPLIT_STEPS) {
+                            self.set_view_ub(sv, ep1, w, sg, ub);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // A write of `v` (NONE: unknown) to element `i` of the `ptr` of a `[]mut` (`ptr_slice`) where the path of
@@ -25239,18 +25279,27 @@ extend Prover {
     // A checked operation's value `exact` (of a type that fits it only if it does not overflow): with
     // OVF_PROVE the proof that it fits, under `pc`, then the exact value; with OVF_KEEP a fresh value
     // that equals the exact one where it fits; with OVF_PATH the exact value where it fits (`pc`).
-    fn checked(self: &mut Self, exact: u32, pc: &mut Vector<u32>, ovf: u8, key: u64, sp: tok::Span) u32 {
+    fn checked(self: &mut Self, exact: u32, pc: &mut Vector<u32>, ovf: u8, key: u64, sp: tok::Span, fact_rid: u32) u32 {
         let ex0 = self.tm.at(exact);
         if !exact_w(ex0.w) && ex0.w > W_BOOL {
             if let Some((elo, ehi)) = self.lin_bounds(exact) {
                 let (rlo, rhi) = Terms::range(ex0.w, ex0.sg);
                 if rlo <= elo && ehi <= rhi {
+                    if fact_rid != NONE {
+                        self.note_proved(true, fact_rid, true);
+                    }
                     return exact;
                 }
             }
         }
         let fits = self.tm.in_range(exact);
-        if self.tm.is_true(fits) || ovf == OVF_EXACT {
+        if self.tm.is_true(fits) {
+            if fact_rid != NONE {
+                self.note_proved(true, fact_rid, true);
+            }
+            return exact;
+        }
+        if ovf == OVF_EXACT {
             return exact;
         }
         if ovf == OVF_PATH {
@@ -25274,15 +25323,23 @@ extend Prover {
                 self.holds(pc, fits)
             };
             if ok {
+                if fact_rid != NONE {
+                    self.note_proved(true, fact_rid, true);
+                }
                 return exact;
             }
             let mut msg = String::from_str("cannot prove that this operation does not overflow");
             if let Some(example) = self.oblige_core(pc, fits, key, sp, &mut msg) {
                 self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, msg, String::new(), example);
             }
+            if fact_rid != NONE {
+                self.note_proved(true, fact_rid, !ex && self.ob_proved);
+            }
             if !ex {
                 return exact;
             }
+        } else if fact_rid != NONE {
+            self.note_check(true, fact_rid, pc, fits);
         }
         let x = self.tm.at(exact);
         let r = self.tm.var(x.w, x.sg);
@@ -25749,6 +25806,46 @@ extend Prover {
                 agg
             };
         }
+        if rv.kind == ir::RV_REPEAT {
+            let mut n = self.array_len(cm, rv.target);
+            let (is_s, _sm, _set, sn, _sw, _ssg) = self.simd_info(cm, rv.target);
+            if n < 0 && is_s && sn > 0 {
+                n = sn;
+            }
+            if n >= 1 && n <= 64 {
+                let (rm, rt) = self.resolve(cm, rv.target);
+                let ry = *self.ast_of(rm).type_at(rt);
+                let ety = if ry.kind == TypeKind::TYPE_ARRAY || ry.kind == TypeKind::TYPE_SIMD {
+                    ry.as_data.arr.elem
+                } else {
+                    TYPE_NONE
+                };
+                let val = if ety != TYPE_NONE && cb.operand(rv.a).kind == ir::OP_CONST {
+                    self.constant(cb, cm, cb.operand(rv.a).data, ety)
+                } else {
+                    self.operand(cb, cm, state, rv.a, all)
+                };
+                let mut xs = Vector::<u32>::with_capacity(n as usize);
+                for _k in 0..n as usize {
+                    xs.push(val);
+                }
+                return self.tm.pool(T_AGG, &xs, Num::zero());
+            } else if n > 64 {
+                let (rm, rt) = self.resolve(cm, rv.target);
+                let ry = *self.ast_of(rm).type_at(rt);
+                if ry.kind == TypeKind::TYPE_ARRAY {
+                    let ety = ry.as_data.arr.elem;
+                    let val = if ety != TYPE_NONE && cb.operand(rv.a).kind == ir::OP_CONST {
+                        self.constant(cb, cm, cb.operand(rv.a).data, ety)
+                    } else {
+                        self.operand(cb, cm, state, rv.a, all)
+                    };
+                    let mut xs = Vector::<u32>::with_capacity(1);
+                    xs.push(val);
+                    return self.tm.call(ARR_REP_KEY, &xs, W_OTHER, false);
+                }
+            }
+        }
         if rv.kind == ir::RV_LEN {
             let at = cb.place(rv.a).ty;
             let n = self.array_len(cm, at);
@@ -25761,6 +25858,58 @@ extend Prover {
                 let l = self.arr_len_place(cb, cm, rv.a);
                 if l != NONE {
                     return pick(self.tm.at(l).w == w && self.tm.at(l).sg == sg, l, self.tm.unary(T_CAST, l, w, sg));
+                }
+                if at != TYPE_NONE {
+                    let a = self.ast_of(cm);
+                    let is_ref = a.type_at(at).kind == TypeKind::TYPE_REFERENCE;
+                    let ty = if is_ref || a.type_at(at).kind == TypeKind::TYPE_POINTER {
+                        a.type_at(at).as_data.elem
+                    } else {
+                        at
+                    };
+                    let (dm, dd) = self.decl_of(cm, ty);
+                    if dd != NODE_NONE {
+                        let is_slice = dm == self.slice.mid && dd == self.slice.node || dm == self.smut.mid && dd == self.smut.node;
+                        let is_vec = dm == self.vecl.mid && dd == self.vecl.node || dm == self.strl.mid && dd == self.strl.node || dm == self.strv.mid && dd == self.strv.node;
+                        if is_slice || is_vec {
+                            let raw = self.read_place(cb, cm, state, rv.a, all);
+                            let v = if is_ref {
+                                self.deref(state, raw, cm, ty)
+                            } else {
+                                raw
+                            };
+                            let sl = if is_slice {
+                                self.sq1(SQ_SLEN, v, self.pw, false)
+                            } else {
+                                if dm == self.vecl.mid && dd == self.vecl.node {
+                                    self.vec_fields(v);
+                                }
+                                self.vlen(v, self.pw, false)
+                            };
+                            return pick(
+                                self.tm.at(sl).w == w && self.tm.at(sl).sg == sg,
+                                sl,
+                                self.tm.unary(T_CAST, sl, w, sg),
+                            );
+                        }
+                        if dm == self.arrl.mid && dd == self.arrl.node {
+                            let (rm, rt) = self.resolve(cm, ty);
+                            let ry = *self.ast_of(rm).type_at(rt);
+                            if ry.kind == TypeKind::TYPE_INSTANCE {
+                                let inst = self.ast_of(rm).instance(ry.as_data.inst);
+                                if inst.n >= 2 {
+                                    let sl = self.const_type_term(rm, inst.args[1]);
+                                    if sl != NONE {
+                                        return pick(
+                                            self.tm.at(sl).w == w && self.tm.at(sl).sg == sg,
+                                            sl,
+                                            self.tm.unary(T_CAST, sl, w, sg),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -25781,16 +25930,21 @@ extend Prover {
             if op == tt::TokenType::Minus as u8 && self.tm.is_int(x) && w > W_BOOL {
                 let e = self.tm.neg(x, w, sg);
                 let own = !all && cb as *const ir::CoreBody == self.b;
-                if own && self.facts_on && !self.facts_only && !exact_w(w) && w <= 64 && rid < ir::FACT_VAL_MASK {
-                    let fits = self.tm.in_range(e);
-                    if sg {
-                        self.note_check(true, ir::FACT_ARITH_NSW | rid, pc, fits);
-                    }
-                }
-                return self.checked(e, pc, ovf, key, sp);
+                let fid = if own && sg && self.facts_on && !self.facts_only && !exact_w(w) && w <= 64 && rid < ir::FACT_VAL_MASK {
+                    ir::FACT_ARITH_NSW | rid
+                } else {
+                    NONE
+                };
+                return self.checked(e, pc, ovf, key, sp, fid);
             }
             if op == tt::TokenType::Tilde as u8 && self.tm.is_int(x) && w > W_BOOL && !exact_w(w) {
                 return self.tm.unary(T_BNOT, x, w, sg);
+            }
+            let xty = cb.operand(rv.a).ty;
+            let own = !all && cb as *const ir::CoreBody == self.b;
+            let sr = self.simd_unary(cm, pc, op, x, xty, rid, own, ovf, key, sp);
+            if sr != NONE {
+                return sr;
             }
             return self.tm.var(w, sg);
         }
@@ -25833,22 +25987,22 @@ extend Prover {
                     if to == T_MUL {
                         self.product_facts(pc, e);
                     }
-                    if own && self.facts_on && !self.facts_only && !exact_w(w) && w <= 64 && rid < ir::FACT_VAL_MASK {
-                        let fits = self.tm.in_range(e);
-                        if sg {
-                            self.note_check(true, ir::FACT_ARITH_NSW | rid, pc, fits);
-                        } else {
-                            self.note_check(true, ir::FACT_ARITH_NUW | rid, pc, fits);
-                        }
-                    }
-                    return self.checked(e, pc, ovf, key, sp);
+                    let fid = if own && self.facts_on && !self.facts_only && !exact_w(w) && w <= 64 && rid < ir::FACT_VAL_MASK {
+                        pick(sg, ir::FACT_ARITH_NSW, ir::FACT_ARITH_NUW) | rid
+                    } else {
+                        NONE
+                    };
+                    return self.checked(e, pc, ovf, key, sp, fid);
                 }
                 if op == tt::TokenType::Slash as u8 || op == tt::TokenType::Percent as u8 {
                     // A zero divisor traps in every profile: past the operation it is not zero.
                     let z = self.tm.int(Num::zero(), self.tm.at(y).w, self.tm.at(y).sg);
                     let nz = self.tm.cmp(T_NE, y, z);
-                    if self.bin_facts && !exact_w(w) && cb.operand(rv.b).kind != ir::OP_CONST {
-                        let safe = if sg {
+                    let want = own && self.bin_facts && !exact_w(w) && cb.operand(rv.b).kind != ir::OP_CONST;
+                    if want && !sg {
+                        self.check_fact_id(true, rid, pc, nz, key, sp);
+                    } else {
+                        if want {
                             let (lo, _hi) = Terms::range(w, sg);
                             let xx = self.tm.at(x);
                             let yx = self.tm.at(y);
@@ -25857,13 +26011,11 @@ extend Prover {
                             let a = self.tm.cmp(T_NE, x, mn);
                             let b = self.tm.cmp(T_NE, y, m1);
                             let no_ovf = self.tm.or(a, b);
-                            self.tm.and(nz, no_ovf)
-                        } else {
-                            nz
-                        };
-                        self.note_check(own, rid, pc, safe);
+                            let safe = self.tm.and(nz, no_ovf);
+                            self.note_check(true, rid, pc, safe);
+                        }
+                        self.check_fact(pc, nz, key, sp);
                     }
-                    self.check_fact(pc, nz, key, sp);
                     let qr = self.divided(pc, op == tt::TokenType::Slash as u8, x, y, w, sg);
                     if op == tt::TokenType::Slash as u8 && own && self.facts_on && !self.facts_only && !exact_w(w) && w <= 64 && rid < ir::FACT_VAL_MASK {
                         let qy = self.tm.arith(T_MUL, qr, y, w, sg);
@@ -25904,12 +26056,35 @@ extend Prover {
                     let wv = self.tm.int(wide(bw), yx.w, yx.sg);
                     let c1 = self.tm.cmp(T_LE, z, y);
                     let c2 = self.tm.cmp(T_LT, y, wv);
-                    if self.bin_facts && !exact_w(bw) && cb.operand(rv.b).kind != ir::OP_CONST {
-                        let sc = self.tm.and(c1, c2);
-                        self.note_check(own, rid, pc, sc);
+                    let want = own && self.bin_facts && !exact_w(bw) && cb.operand(rv.b).kind != ir::OP_CONST;
+                    if want && self.no_panic && self.chain_depth == 0 && !self.in_ghost {
+                        let mut ex = self.excused();
+                        if ex && !self.tm.is_true(self.pan_cond) && self.holds_within(
+                            pc,
+                            self.tm.not(self.pan_cond),
+                            SPLIT_STEPS,
+                        ) {
+                            ex = false;
+                        }
+                        if ex {
+                            let sc = self.tm.and(c1, c2);
+                            self.note_check(true, rid, pc, sc);
+                        }
+                        self.check_fact(pc, c1, key, sp);
+                        let ok1 = self.ob_proved;
+                        self.check_fact(pc, c2, key, sp);
+                        let ok2 = self.ob_proved;
+                        if !ex {
+                            self.note_proved(true, rid, ok1 && ok2);
+                        }
+                    } else {
+                        if want {
+                            let sc = self.tm.and(c1, c2);
+                            self.note_check(true, rid, pc, sc);
+                        }
+                        self.check_fact(pc, c1, key, sp);
+                        self.check_fact(pc, c2, key, sp);
                     }
-                    self.check_fact(pc, c1, key, sp);
-                    self.check_fact(pc, c2, key, sp);
                 }
                 if bo != 0 {
                     let r = self.tm.arith(bo, x, y, bw, bsg);
@@ -25987,6 +26162,10 @@ extend Prover {
                     return self.tm.cmp(T_NE, x, y);
                 }
             }
+            let sr = self.simd_binary(cb, cm, pc, &rv, op, x, y, xty, cb.operand(rv.b).ty, rid, own, ovf, key, sp);
+            if sr != NONE {
+                return sr;
+            }
             return self.tm.var(w, sg);
         }
         // A wide integer's `as` of a built-in integer: its low 64 bits, which the built-in cast then reads; of
@@ -26036,6 +26215,10 @@ extend Prover {
             let x = self.operand(cb, cm, state, rv.a, all);
             return self.float_cast(cb, cm, pc, &rv, x, w, sg, ovf, key, sp);
         }
+        // `Simd<T, N>` <-> `[T; N]`: both are modeled as N-lane aggregates.
+        if rv.kind == ir::RV_CAST && rv.b == ir::CAST_SIMD_ARRAY as u32 {
+            return self.operand(cb, cm, state, rv.a, all);
+        }
         // A mask's bits and the mask of bits (`CAST_MASK_BITS`): a function of the value each way.
         if rv.kind == ir::RV_CAST && rv.b == ir::CAST_MASK_BITS as u32 {
             let x = self.operand(cb, cm, state, rv.a, all);
@@ -26053,6 +26236,19 @@ extend Prover {
         if rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC as u32 {
             let x = self.operand(cb, cm, state, rv.a, all);
             let xs = self.tm.at(x);
+            let (is_ss, _sm, _set, sn, sw, ssg) = self.simd_info(cm, cb.operand(rv.a).ty);
+            let (is_ds, _dm, _det, dn, dw, dsg) = self.simd_info(cm, rv.target);
+            if is_ss && is_ds && sn > 0 && sn == dn && sw > W_BOOL && !exact_w(sw) && sw != W_OTHER && dw > W_BOOL && !exact_w(
+                dw,
+            ) && dw != W_OTHER {
+                let mut lanes = Vector::<u32>::with_capacity(sn as usize);
+                for i in 0..sn {
+                    let li = self.simd_lane(x, i, sw, ssg);
+                    let wv = self.widened(li, dw, dsg);
+                    lanes.push(pick(wv != NONE, wv, self.tm.unary(T_CAST, li, dw, dsg)));
+                }
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
             // A boolean as an integer: 1 where it holds, else 0.
             if self.tm.is_bool(x) && w > W_BOOL && w != W_OTHER {
                 let c = self.tm.unary(T_CAST, x, w, sg);
@@ -26066,6 +26262,12 @@ extend Prover {
                 // The cast's definition: a definition's walk keeps it with the result that names the cast.
                 let f = self.tm.or(a1, a0);
                 self.derive(pc, f, c);
+                let le1 = self.tm.cmp(T_LE, c, one);
+                self.derive(pc, le1, c);
+                if sg {
+                    let ge0 = self.tm.cmp(T_LE, zero, c);
+                    self.derive(pc, ge0, c);
+                }
                 return c;
             }
             if xs.w > W_BOOL && w > W_BOOL {
@@ -26186,8 +26388,7 @@ extend Prover {
                 let lt = self.tm.cmp(T_LT, x, y);
                 let nn = self.nonneg(x);
                 let f = self.tm.and(nn, lt);
-                self.note_check(own && rv.c == ir::IN_BOUNDS, rid, pc, f);
-                self.check_fact(pc, f, key, sp);
+                self.check_fact_id(own && rv.c == ir::IN_BOUNDS, rid, pc, f, key, sp);
                 return x;
             }
             if ints && z != NONE && (rv.c == ir::IN_RANGE_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS_PROVEN) {
@@ -26196,8 +26397,7 @@ extend Prover {
                 let nn = self.nonneg(x);
                 let c12 = self.tm.and(c1, c2);
                 let f = self.tm.and(nn, c12);
-                self.note_check(own && rv.c == ir::IN_RANGE_BOUNDS, rid, pc, f);
-                self.check_fact(pc, f, key, sp);
+                self.check_fact_id(own && rv.c == ir::IN_RANGE_BOUNDS, rid, pc, f, key, sp);
                 return y;
             }
             if ints && z != NONE && (rv.c == ir::IN_BOUNDS_GROUP || rv.c == ir::IN_BOUNDS_GROUP_PROVEN) {
@@ -26209,8 +26409,7 @@ extend Prover {
                 let nn = self.nonneg(x);
                 let c12 = self.tm.and(c1, c2);
                 let f = self.tm.and(nn, c12);
-                self.note_check(own && rv.c == ir::IN_BOUNDS_GROUP, rid, pc, f);
-                self.check_fact(pc, f, key, sp);
+                self.check_fact_id(own && rv.c == ir::IN_BOUNDS_GROUP, rid, pc, f, key, sp);
                 return x;
             }
             // A check over values the walk does not model: no proof that it holds, and no fact.
@@ -26231,7 +26430,965 @@ extend Prover {
                 self.def_guard = true;
             }
         }
+        if rv.kind == ir::RV_SIMD {
+            return self.simd_rvalue(cb, cm, state, pc, &rv, rid, all, ovf, key, sp);
+        }
         return self.tm.var(w, sg);
+    }
+
+    // Whether `ty` is `Simd<T, N>`, with resolved element type, lane count (0 if symbolic or > 64),
+    // and lane `(width, signed)`.
+    fn simd_info(self: &Self, cm: ModuleId, ty: TypeId) (bool, ModuleId, TypeId, u32, u16, bool) {
+        if ty == TYPE_NONE {
+            return false, 0, TYPE_NONE, 0, W_OTHER, false;
+        }
+        let (rm, rt) = self.resolve(cm, ty);
+        if rt == TYPE_NONE {
+            return false, 0, TYPE_NONE, 0, W_OTHER, false;
+        }
+        let y = *self.ast_of(rm).type_at(rt);
+        if y.kind != TypeKind::TYPE_SIMD {
+            return false, 0, TYPE_NONE, 0, W_OTHER, false;
+        }
+        let n = if y.arr_sym() {
+            let (ok, nv) = self.eval_const_ty(rm, y.as_data.arr.len as TypeId);
+            pick(ok && nv > 0 && nv <= 64, nv as u32, 0u32)
+        } else if y.as_data.arr.len > 0 && y.as_data.arr.len <= 64 {
+            y.as_data.arr.len
+        } else {
+            0u32
+        };
+        if n == 0 {
+            return true, rm, y.as_data.arr.elem, 0, W_OTHER, false;
+        }
+        let et = y.as_data.arr.elem;
+        let (ew, esg) = self.ty_of(rm, et);
+        return true, rm, et, n, ew, esg;
+    }
+
+    // Whether `ty` is `Mask<N>`, with lane count (0 if symbolic or > 64).
+    fn mask_info(self: &Self, cm: ModuleId, ty: TypeId) (bool, u32) {
+        if ty == TYPE_NONE {
+            return false, 0;
+        }
+        let (rm, rt) = self.resolve(cm, ty);
+        if rt == TYPE_NONE {
+            return false, 0;
+        }
+        let y = *self.ast_of(rm).type_at(rt);
+        if y.kind != TypeKind::TYPE_MASK {
+            return false, 0;
+        }
+        let n = if y.arr_sym() {
+            let (ok, nv) = self.eval_const_ty(rm, y.as_data.arr.len as TypeId);
+            pick(ok && nv > 0 && nv <= 64, nv as u32, 0u32)
+        } else if y.as_data.arr.len > 0 && y.as_data.arr.len <= 64 {
+            y.as_data.arr.len
+        } else {
+            0u32
+        };
+        return true, n;
+    }
+
+    fn simd_lane(self: &mut Self, v: u32, i: u32, lw: u16, lsg: bool) u32 {
+        let k = self.tm.int(wide(i), 64, false);
+        return self.sel(v, k, lw, lsg);
+    }
+
+    fn unmodeled_trap(self: &mut Self, pc: &Vector<u32>, ovf: u8, is_ovf: bool, key: u64, sp: tok::Span) {
+        let no = self.tm.boolean(false);
+        if is_ovf {
+            if ovf == OVF_PROVE {
+                self.oblige(
+                    pc,
+                    no,
+                    key,
+                    sp,
+                    String::from_str("cannot prove that this operation does not overflow"),
+                    String::new(),
+                );
+            }
+        } else if self.in_ghost || self.no_panic && self.chain_depth == 0 {
+            self.oblige(
+                pc,
+                no,
+                OB_PANIC << 56 | key & 0xFFFFFFFFFFFFFFu64,
+                sp,
+                String::from_str("cannot prove that this check holds"),
+                String::from_str(
+                    pick(self.in_ghost, "ghost code never runs: each of its checks is an obligation", NO_PANIC_NOTE),
+                ),
+            );
+        }
+        if self.def_walk {
+            self.def_guard = true;
+        }
+    }
+
+    // Check overflow of one SIMD lane; returns `(lane_val, proved_without_pan_cond)`.
+    fn simd_checked_lane(self: &mut Self, exact: u32, pc: &mut Vector<u32>, ovf: u8, key: u64, sp: tok::Span) (
+        u32,
+        bool
+    ) {
+        let ex0 = self.tm.at(exact);
+        if !exact_w(ex0.w) && ex0.w > W_BOOL {
+            if let Some((elo, ehi)) = self.lin_bounds(exact) {
+                let (rlo, rhi) = Terms::range(ex0.w, ex0.sg);
+                if rlo <= elo && ehi <= rhi {
+                    return exact, true;
+                }
+            }
+        }
+        let fits = self.tm.in_range(exact);
+        if self.tm.is_true(fits) {
+            return exact, true;
+        }
+        if ovf == OVF_EXACT {
+            return exact, false;
+        }
+        if ovf == OVF_PATH {
+            self.def_guard = true;
+            pc.push(fits);
+            return exact, false;
+        }
+        if ovf == OVF_PROVE {
+            let mut ex = self.excused();
+            if ex && !self.tm.is_true(self.pan_cond) && self.holds_within(pc, self.tm.not(self.pan_cond), SPLIT_STEPS) {
+                ex = false;
+            }
+            let ok = if !ex {
+                false
+            } else if self.tm.is_true(self.pan_cond) {
+                self.holds_within(pc, fits, FACT_STEPS)
+            } else {
+                self.holds(pc, fits)
+            };
+            if ok {
+                return exact, true;
+            }
+            let mut msg = String::from_str("cannot prove that this operation does not overflow");
+            if let Some(example) = self.oblige_core(pc, fits, key, sp, &mut msg) {
+                self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, msg, String::new(), example);
+            }
+            if !ex {
+                return exact, self.ob_proved;
+            }
+            let x = self.tm.at(exact);
+            let r = self.tm.var(x.w, x.sg);
+            let nf = self.tm.not(fits);
+            let eq = self.tm.cmp(T_EQ, r, exact);
+            pc.push(self.tm.or(nf, eq));
+            return r, false;
+        }
+        let ok = self.facts_on && !self.facts_only && self.fact_holds(pc, fits, FACT_STEPS_ONLY, false);
+        let x = self.tm.at(exact);
+        let r = self.tm.var(x.w, x.sg);
+        let nf = self.tm.not(fits);
+        let eq = self.tm.cmp(T_EQ, r, exact);
+        pc.push(self.tm.or(nf, eq));
+        return r, ok;
+    }
+
+    // Check one non-overflow lane trap condition `f`; returns whether `f` holds without `pan_cond`.
+    fn simd_check_lane(self: &mut Self, pc: &mut Vector<u32>, f: u32, key: u64, sp: tok::Span) bool {
+        if self.tm.is_true(f) {
+            return true;
+        }
+        let mut ok = false;
+        if self.in_ghost {
+            self.oblige(
+                pc,
+                f,
+                OB_GHOST << 56 | 1 << 55 | key & 0x7FFFFFFFFFFFFFu64,
+                sp,
+                format("cannot prove that this check of ghost code holds"),
+                String::from_str("ghost code never runs: each of its checks is an obligation"),
+            );
+        } else if self.no_panic && self.chain_depth == 0 {
+            let mut ex = self.excused();
+            if ex && !self.tm.is_true(self.pan_cond) && self.holds_within(pc, self.tm.not(self.pan_cond), SPLIT_STEPS) {
+                ex = false;
+            }
+            self.oblige(
+                pc,
+                f,
+                OB_PANIC << 56 | key & 0xFFFFFFFFFFFFFFu64,
+                sp,
+                format("cannot prove that this check holds"),
+                String::from_str(NO_PANIC_NOTE),
+            );
+            ok = if !ex {
+                self.ob_proved
+            } else {
+                self.fact_holds(pc, f, FACT_STEPS_ONLY, false)
+            };
+        } else if self.facts_on {
+            ok = self.fact_holds(pc, f, FACT_STEPS_ONLY, false);
+        }
+        if self.def_walk && !self.tm.is_true(f) {
+            self.def_guard = true;
+        }
+        pc.push(f);
+        return ok;
+    }
+
+    fn simd_minmax_lane(self: &mut Self, pc: &mut Vector<u32>, is_min: bool, a: u32, b: u32, lw: u16, lsg: bool) u32 {
+        if a == b {
+            return a;
+        }
+        let ax = self.tm.at(a);
+        let bx = self.tm.at(b);
+        if ax.op == T_INT && bx.op == T_INT {
+            let av = self.tm.num(&ax);
+            let bv = self.tm.num(&bx);
+            return pick(is_min && av <= bv || !is_min && av >= bv, a, b);
+        }
+        let r = self.tm.var(lw, lsg);
+        if is_min {
+            let c1 = self.tm.cmp(T_LE, r, a);
+            let c2 = self.tm.cmp(T_LE, r, b);
+            self.derive(pc, c1, r);
+            self.derive(pc, c2, r);
+            let le = self.tm.cmp(T_LE, a, b);
+            let ea = self.tm.cmp(T_EQ, r, a);
+            let eb = self.tm.cmp(T_EQ, r, b);
+            let nle = self.tm.not(le);
+            let a1 = self.tm.and(le, ea);
+            let a2 = self.tm.and(nle, eb);
+            let f = self.tm.or(a1, a2);
+            self.derive(pc, f, r);
+        } else {
+            let c1 = self.tm.cmp(T_LE, a, r);
+            let c2 = self.tm.cmp(T_LE, b, r);
+            self.derive(pc, c1, r);
+            self.derive(pc, c2, r);
+            let le = self.tm.cmp(T_LE, a, b);
+            let ea = self.tm.cmp(T_EQ, r, a);
+            let eb = self.tm.cmp(T_EQ, r, b);
+            let nle = self.tm.not(le);
+            let a1 = self.tm.and(le, eb);
+            let a2 = self.tm.and(nle, ea);
+            let f = self.tm.or(a1, a2);
+            self.derive(pc, f, r);
+        }
+        return r;
+    }
+
+    fn simd_choose_lane(self: &mut Self, pc: &mut Vector<u32>, m: u32, a: u32, b: u32, lw: u16, lsg: bool) u32 {
+        if a == b || self.tm.is_true(m) {
+            return a;
+        }
+        if self.tm.is_false(m) {
+            return b;
+        }
+        let r = self.tm.var(lw, lsg);
+        let ea = self.tm.cmp(T_EQ, r, a);
+        let eb = self.tm.cmp(T_EQ, r, b);
+        let nm = self.tm.not(m);
+        let a1 = self.tm.and(m, ea);
+        let a2 = self.tm.and(nm, eb);
+        let f = self.tm.or(a1, a2);
+        self.derive(pc, f, r);
+        let ax = self.tm.at(a);
+        let bx = self.tm.at(b);
+        if ax.op == T_INT && bx.op == T_INT {
+            let av = self.tm.num(&ax);
+            let bv = self.tm.num(&bx);
+            let (lo, hi) = pick(av <= bv, (a, b), (b, a));
+            let c1 = self.tm.cmp(T_LE, lo, r);
+            let c2 = self.tm.cmp(T_LE, r, hi);
+            self.derive(pc, c1, r);
+            self.derive(pc, c2, r);
+        }
+        return r;
+    }
+
+    fn simd_unary(
+        self: &mut Self,
+        cm: ModuleId,
+        pc: &mut Vector<u32>,
+        op: u8,
+        x: u32,
+        xty: TypeId,
+        rid: u32,
+        own: bool,
+        ovf: u8,
+        key: u64,
+        sp: tok::Span,
+    ) u32 {
+        let (is_m, mn) = self.mask_info(cm, xty);
+        if is_m {
+            if mn > 0 && op == tt::TokenType::Bang as u8 {
+                let mut lanes = Vector::<u32>::with_capacity(mn as usize);
+                for i in 0..mn {
+                    lanes.push(self.tm.not(self.simd_lane(x, i, W_BOOL, false)));
+                }
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+            return NONE;
+        }
+        let (is_s, sm, set, n, lw, lsg) = self.simd_info(cm, xty);
+        if !is_s {
+            return NONE;
+        }
+        if self.float_w(sm, set) != 0 {
+            return NONE;
+        }
+        if op == tt::TokenType::Minus as u8 {
+            if n == 0 || lw <= W_BOOL || exact_w(lw) || lw == W_OTHER {
+                if lsg || n == 0 {
+                    self.unmodeled_trap(pc, ovf, true, key, sp);
+                }
+                return NONE;
+            }
+            let mut lanes = Vector::<u32>::with_capacity(n as usize);
+            let mut all_ok = true;
+            for i in 0..n {
+                let xi = self.simd_lane(x, i, lw, lsg);
+                let e = self.tm.neg(xi, lw, lsg);
+                let (r, ok) = self.simd_checked_lane(e, pc, ovf, key, sp);
+                all_ok = all_ok && ok;
+                lanes.push(r);
+            }
+            if own && lsg && self.facts_on && !self.facts_only && lw <= 64 && rid < ir::FACT_VAL_MASK {
+                self.note_proved(true, ir::FACT_ARITH_NSW | rid, all_ok);
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if (op == tt::TokenType::Tilde as u8 || op == tt::TokenType::Bang as u8) && n > 0 && lw > W_BOOL && !exact_w(lw) && lw != W_OTHER {
+            let mut lanes = Vector::<u32>::with_capacity(n as usize);
+            for i in 0..n {
+                lanes.push(self.tm.unary(T_BNOT, self.simd_lane(x, i, lw, lsg), lw, lsg));
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        return NONE;
+    }
+
+    fn simd_binary(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        pc: &mut Vector<u32>,
+        rv: &ir::Rvalue,
+        op: u8,
+        x: u32,
+        y: u32,
+        xty: TypeId,
+        yty: TypeId,
+        rid: u32,
+        own: bool,
+        ovf: u8,
+        key: u64,
+        sp: tok::Span,
+    ) u32 {
+        let (is_m, mn) = self.mask_info(cm, xty);
+        if is_m {
+            if mn == 0 {
+                return NONE;
+            }
+            if op == tt::TokenType::Ampersand as u8 || op == tt::TokenType::Pipe as u8 || op == tt::TokenType::Caret as u8 {
+                let mut lanes = Vector::<u32>::with_capacity(mn as usize);
+                for i in 0..mn {
+                    let xi = self.simd_lane(x, i, W_BOOL, false);
+                    let yi = self.simd_lane(y, i, W_BOOL, false);
+                    let r = if op == tt::TokenType::Ampersand as u8 {
+                        self.tm.and(xi, yi)
+                    } else if op == tt::TokenType::Pipe as u8 {
+                        self.tm.or(xi, yi)
+                    } else {
+                        self.tm.cmp(T_NE, xi, yi)
+                    };
+                    lanes.push(r);
+                }
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+            if op == tt::TokenType::EqualEqual as u8 || op == tt::TokenType::BangEqual as u8 {
+                let mut eq = self.tm.boolean(true);
+                for i in 0..mn {
+                    let xi = self.simd_lane(x, i, W_BOOL, false);
+                    let yi = self.simd_lane(y, i, W_BOOL, false);
+                    eq = self.tm.and(eq, self.tm.cmp(T_EQ, xi, yi));
+                }
+                return pick(op == tt::TokenType::EqualEqual as u8, eq, self.tm.not(eq));
+            }
+            return NONE;
+        }
+        let (is_s, sm, set, n, lw, lsg) = self.simd_info(cm, xty);
+        if !is_s {
+            return NONE;
+        }
+        if self.float_w(sm, set) != 0 {
+            return NONE;
+        }
+        let int_ok = n > 0 && lw > W_BOOL && !exact_w(lw) && lw != W_OTHER;
+        if op == tt::TokenType::Plus as u8 || op == tt::TokenType::Minus as u8 || op == tt::TokenType::Star as u8 {
+            if !int_ok {
+                self.unmodeled_trap(pc, ovf, true, key, sp);
+                return NONE;
+            }
+            let to = if op == tt::TokenType::Plus as u8 {
+                T_ADD
+            } else if op == tt::TokenType::Minus as u8 {
+                T_SUB
+            } else {
+                T_MUL
+            };
+            let mut lanes = Vector::<u32>::with_capacity(n as usize);
+            let mut all_ok = true;
+            for i in 0..n {
+                let xi = self.simd_lane(x, i, lw, lsg);
+                let yi = self.simd_lane(y, i, lw, lsg);
+                let e = self.tm.arith(to, xi, yi, lw, lsg);
+                if to == T_MUL {
+                    self.product_facts(pc, e);
+                }
+                let (r, ok) = self.simd_checked_lane(e, pc, ovf, key, sp);
+                all_ok = all_ok && ok;
+                lanes.push(r);
+            }
+            if own && self.facts_on && !self.facts_only && lw <= 64 && rid < ir::FACT_VAL_MASK {
+                self.note_proved(true, pick(lsg, ir::FACT_ARITH_NSW, ir::FACT_ARITH_NUW) | rid, all_ok);
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if op == tt::TokenType::Slash as u8 || op == tt::TokenType::Percent as u8 {
+            if !int_ok {
+                self.unmodeled_trap(pc, ovf, false, key, sp);
+                return NONE;
+            }
+            let mut lanes = Vector::<u32>::with_capacity(n as usize);
+            let mut all_ok = true;
+            let z = self.tm.int(Num::zero(), lw, lsg);
+            for i in 0..n {
+                let xi = self.simd_lane(x, i, lw, lsg);
+                let yi = self.simd_lane(y, i, lw, lsg);
+                let nz = self.tm.cmp(T_NE, yi, z);
+                let cond = if lsg {
+                    let (lo, _hi) = Terms::range(lw, lsg);
+                    let mn = self.tm.int(lo, lw, lsg);
+                    let m1 = self.tm.int(wide(-1), lw, lsg);
+                    let a = self.tm.cmp(T_NE, xi, mn);
+                    let b = self.tm.cmp(T_NE, yi, m1);
+                    let no_ovf = self.tm.or(a, b);
+                    self.tm.and(nz, no_ovf)
+                } else {
+                    nz
+                };
+                let ok = self.simd_check_lane(pc, cond, key, sp);
+                all_ok = all_ok && ok;
+                lanes.push(self.divided(pc, op == tt::TokenType::Slash as u8, xi, yi, lw, lsg));
+            }
+            if own && self.bin_facts && lw <= 64 && rid < ir::FACT_VAL_MASK {
+                self.note_proved(true, rid, all_ok);
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if op == tt::TokenType::LeftShift as u8 || op == tt::TokenType::RightShift as u8 {
+            if !int_ok {
+                self.unmodeled_trap(pc, ovf, false, key, sp);
+                return NONE;
+            }
+            let (y_is_s, _ym, _yet, yn, yw, ysg) = self.simd_info(cm, yty);
+            if y_is_s && (yn != n || yw <= W_BOOL || exact_w(yw) || yw == W_OTHER) {
+                self.unmodeled_trap(pc, ovf, false, key, sp);
+                return NONE;
+            }
+            if !y_is_s && !self.tm.is_int(y) {
+                self.unmodeled_trap(pc, ovf, false, key, sp);
+                return NONE;
+            }
+            let bo = pick(op == tt::TokenType::LeftShift as u8, T_SHL, T_SHR);
+            let mut lanes = Vector::<u32>::with_capacity(n as usize);
+            let mut all_ok = true;
+            for i in 0..n {
+                let xi = self.simd_lane(x, i, lw, lsg);
+                let yi = if y_is_s {
+                    self.simd_lane(y, i, yw, ysg)
+                } else {
+                    y
+                };
+                let yx = self.tm.at(yi);
+                let z = self.tm.int(Num::zero(), yx.w, yx.sg);
+                let wv = self.tm.int(wide(lw), yx.w, yx.sg);
+                let c1 = self.tm.cmp(T_LE, z, yi);
+                let c2 = self.tm.cmp(T_LT, yi, wv);
+                let sc = self.tm.and(c1, c2);
+                let ok = self.simd_check_lane(pc, sc, key, sp);
+                all_ok = all_ok && ok;
+                let r = self.tm.arith(bo, xi, yi, lw, lsg);
+                self.shifted(pc, r);
+                lanes.push(r);
+            }
+            if own && self.bin_facts && lw <= 64 && cb.operand(rv.b).kind != ir::OP_CONST && rid < ir::FACT_VAL_MASK {
+                self.note_proved(true, rid, all_ok);
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if !int_ok {
+            return NONE;
+        }
+        if op == tt::TokenType::Ampersand as u8 || op == tt::TokenType::Pipe as u8 || op == tt::TokenType::Caret as u8 {
+            let bo = if op == tt::TokenType::Ampersand as u8 {
+                T_BAND
+            } else if op == tt::TokenType::Pipe as u8 {
+                T_BOR
+            } else {
+                T_BXOR
+            };
+            let mut lanes = Vector::<u32>::with_capacity(n as usize);
+            for i in 0..n {
+                let xi = self.simd_lane(x, i, lw, lsg);
+                let yi = self.simd_lane(y, i, lw, lsg);
+                let r = self.tm.arith(bo, xi, yi, lw, lsg);
+                self.bit_facts(pc, r);
+                lanes.push(r);
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if op == tt::TokenType::EqualEqual as u8 || op == tt::TokenType::BangEqual as u8 {
+            let mut eq = self.tm.boolean(true);
+            for i in 0..n {
+                let xi = self.simd_lane(x, i, lw, lsg);
+                let yi = self.simd_lane(y, i, lw, lsg);
+                eq = self.tm.and(eq, self.tm.cmp(T_EQ, xi, yi));
+            }
+            return pick(op == tt::TokenType::EqualEqual as u8, eq, self.tm.not(eq));
+        }
+        return NONE;
+    }
+
+    // Slice length and view for `RV_SIMD` memory operations (load/store/gather/scatter/masked).
+    fn simd_slice_view(self: &mut Self, cm: ModuleId, state: &Vector<u32>, sv: u32, sty: TypeId) (u32, u32) {
+        if sty == TYPE_NONE {
+            return NONE, NONE;
+        }
+        let a = self.ast_of(cm);
+        let ty = if a.type_at(sty).kind == TypeKind::TYPE_REFERENCE || a.type_at(sty).kind == TypeKind::TYPE_POINTER {
+            a.type_at(sty).as_data.elem
+        } else {
+            sty
+        };
+        let (dm, dd) = self.decl_of(cm, ty);
+        if dd != NODE_NONE && (dm == self.slice.mid && dd == self.slice.node || dm == self.smut.mid && dd == self.smut.node) {
+            let ep = self.slice_ep(cm, ty, state);
+            return self.sq1(SQ_SLEN, sv, self.pw, false), self.view_s(sv, ep);
+        }
+        return NONE, NONE;
+    }
+
+    fn simd_rvalue(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        state: &mut Vector<u32>,
+        pc: &mut Vector<u32>,
+        rv: &ir::Rvalue,
+        rid: u32,
+        all: bool,
+        ovf: u8,
+        key: u64,
+        sp: tok::Span,
+    ) u32 {
+        let c = rv.c;
+        let own = !all && cb as *const ir::CoreBody == self.b;
+        let (rw, rsg) = self.ty_of(cm, rv.target);
+        let mut args = Vector::<u32>::with_capacity(rv.b as usize);
+        let mut atys = Vector::<TypeId>::with_capacity(rv.b as usize);
+        for i in 0..rv.b {
+            let oid = cb.oper_arg((rv.a + i) as usize);
+            args.push(self.operand(cb, cm, state, oid, all));
+            atys.push(cb.operand(oid).ty);
+        }
+        let (is_rs, rsm, rset, rn, rlw, rlsg) = self.simd_info(cm, rv.target);
+        let r_int = is_rs && rn > 0 && rlw > W_BOOL && !exact_w(rlw) && rlw != W_OTHER && self.float_w(rsm, rset) == 0;
+        if c == ir::SIMD_IOTA && r_int {
+            let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+            for i in 0..rn {
+                lanes.push(self.tm.int(wide(i), rlw, rlsg));
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if c >= ir::SIMD_CMP_EQ && c <= ir::SIMD_CMP_GE && args.len() == 2 {
+            let (is_s, sm, set, n, lw, lsg) = self.simd_info(cm, atys[0]);
+            if is_s && n > 0 && lw > W_BOOL && !exact_w(lw) && lw != W_OTHER && self.float_w(sm, set) == 0 {
+                let mut lanes = Vector::<u32>::with_capacity(n as usize);
+                for i in 0..n {
+                    let xi = self.simd_lane(args[0], i, lw, lsg);
+                    let yi = self.simd_lane(args[1], i, lw, lsg);
+                    let cmp = if c == ir::SIMD_CMP_EQ {
+                        self.tm.cmp(T_EQ, xi, yi)
+                    } else if c == ir::SIMD_CMP_NE {
+                        self.tm.cmp(T_NE, xi, yi)
+                    } else if c == ir::SIMD_CMP_LT {
+                        self.tm.cmp(T_LT, xi, yi)
+                    } else if c == ir::SIMD_CMP_LE {
+                        self.tm.cmp(T_LE, xi, yi)
+                    } else if c == ir::SIMD_CMP_GT {
+                        self.tm.cmp(T_LT, yi, xi)
+                    } else {
+                        self.tm.cmp(T_LE, yi, xi)
+                    };
+                    lanes.push(cmp);
+                }
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+            return self.tm.var(rw, rsg);
+        }
+        if c == ir::SIMD_CHOOSE && args.len() == 3 && r_int {
+            let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+            for i in 0..rn {
+                let mi = self.simd_lane(args[0], i, W_BOOL, false);
+                let ai = self.simd_lane(args[1], i, rlw, rlsg);
+                let bi = self.simd_lane(args[2], i, rlw, rlsg);
+                lanes.push(self.simd_choose_lane(pc, mi, ai, bi, rlw, rlsg));
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if (c == ir::SIMD_MIN || c == ir::SIMD_MAX) && args.len() == 2 && r_int {
+            let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+            for i in 0..rn {
+                let ai = self.simd_lane(args[0], i, rlw, rlsg);
+                let bi = self.simd_lane(args[1], i, rlw, rlsg);
+                lanes.push(self.simd_minmax_lane(pc, c == ir::SIMD_MIN, ai, bi, rlw, rlsg));
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if (c == ir::SIMD_WRAP_ADD || c == ir::SIMD_WRAP_SUB || c == ir::SIMD_WRAP_MUL) && args.len() == 2 && r_int {
+            let to = pick(c == ir::SIMD_WRAP_ADD, T_ADD, pick(c == ir::SIMD_WRAP_SUB, T_SUB, T_MUL));
+            let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+            for i in 0..rn {
+                let ai = self.simd_lane(args[0], i, rlw, rlsg);
+                let bi = self.simd_lane(args[1], i, rlw, rlsg);
+                let e = self.tm.arith(to, ai, bi, rlw, rlsg);
+                let (r, _ok) = self.simd_checked_lane(e, pc, OVF_KEEP, key, sp);
+                lanes.push(r);
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if c == ir::SIMD_WRAP_NEG && args.len() == 1 && r_int {
+            let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+            for i in 0..rn {
+                let ai = self.simd_lane(args[0], i, rlw, rlsg);
+                let e = self.tm.neg(ai, rlw, rlsg);
+                let (r, _ok) = self.simd_checked_lane(e, pc, OVF_KEEP, key, sp);
+                lanes.push(r);
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if (c == ir::SIMD_SAT_ADD || c == ir::SIMD_SAT_SUB) && args.len() == 2 && r_int {
+            let to = pick(c == ir::SIMD_SAT_ADD, T_ADD, T_SUB);
+            let (rlo, rhi) = Terms::range(rlw, rlsg);
+            let lo_t = self.tm.int(rlo, rlw, rlsg);
+            let hi_t = self.tm.int(rhi, rlw, rlsg);
+            let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+            for i in 0..rn {
+                let ai = self.simd_lane(args[0], i, rlw, rlsg);
+                let bi = self.simd_lane(args[1], i, rlw, rlsg);
+                let e = self.tm.arith(to, ai, bi, rlw, rlsg);
+                let fits = self.tm.in_range(e);
+                let r = self.tm.var(rlw, rlsg);
+                let eq = self.tm.cmp(T_EQ, r, e);
+                let nf = self.tm.not(fits);
+                self.derive(pc, self.tm.or(nf, eq), r);
+                let lt_lo = self.tm.cmp(T_LT, e, lo_t);
+                let gt_hi = self.tm.cmp(T_LT, hi_t, e);
+                self.derive(pc, self.imp(lt_lo, self.tm.cmp(T_EQ, r, lo_t)), r);
+                self.derive(pc, self.imp(gt_hi, self.tm.cmp(T_EQ, r, hi_t)), r);
+                lanes.push(r);
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if c == ir::SIMD_ABS && args.len() == 1 {
+            if is_rs && self.float_w(rsm, rset) != 0 {
+                return self.tm.var(rw, rsg);
+            }
+            if !r_int || !rlsg {
+                if !is_rs || rlsg || rn == 0 {
+                    self.unmodeled_trap(pc, ovf, true, key, sp);
+                }
+                return self.tm.var(rw, rsg);
+            }
+            let (rlo, _rhi) = Terms::range(rlw, true);
+            let mn = self.tm.int(rlo, rlw, true);
+            let z = self.tm.int(Num::zero(), rlw, true);
+            let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+            let mut all_ok = true;
+            for i in 0..rn {
+                let ai = self.simd_lane(args[0], i, rlw, true);
+                let ok_lane = self.tm.cmp(T_NE, ai, mn);
+                if ovf == OVF_PROVE {
+                    let (_v, ok) = self.simd_checked_lane(self.tm.neg(ai, rlw, true), pc, ovf, key, sp);
+                    all_ok = all_ok && ok;
+                } else {
+                    all_ok = all_ok && self.fact_holds(pc, ok_lane, FACT_STEPS_ONLY, false);
+                }
+                let neg_m = self.tm.cmp(T_LT, ai, z);
+                let na = self.tm.neg(ai, rlw, true);
+                lanes.push(self.simd_choose_lane(pc, neg_m, na, ai, rlw, true));
+            }
+            if own && self.facts_on && !self.facts_only && rlw <= 64 && rid < ir::FACT_VAL_MASK {
+                self.note_proved(true, ir::FACT_ARITH_NSW | rid, all_ok);
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if c == ir::SIMD_NARROW_CHECKED && args.len() == 1 {
+            let (is_s, sm, set, n, lw, lsg) = self.simd_info(cm, atys[0]);
+            if !is_s || !r_int || n != rn || lw <= W_BOOL || exact_w(lw) || lw == W_OTHER || self.float_w(sm, set) != 0 {
+                self.unmodeled_trap(pc, ovf, false, key, sp);
+                return self.tm.var(rw, rsg);
+            }
+            let (dlo, dhi) = Terms::range(rlw, rlsg);
+            let lo_t = self.tm.int(dlo, lw, lsg);
+            let hi_t = self.tm.int(dhi, lw, lsg);
+            let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+            for i in 0..rn {
+                let ai = self.simd_lane(args[0], i, lw, lsg);
+                let c1 = self.tm.cmp(T_LE, lo_t, ai);
+                let c2 = self.tm.cmp(T_LE, ai, hi_t);
+                let _ = self.simd_check_lane(pc, self.tm.and(c1, c2), key, sp);
+                lanes.push(self.tm.unary(T_CAST, ai, rlw, rlsg));
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if (c == ir::SIMD_SWIZZLE || c == ir::SIMD_SHUFFLE) && rv.item.node != ir::IR_NONE {
+            let (is_s, _sm, _set, sn, slw, slsg) = self.simd_info(cm, atys[0]);
+            let (is_m, smn) = self.mask_info(cm, atys[0]);
+            let (src_n, lw, lsg) = if is_s && sn > 0 {
+                (sn, slw, slsg)
+            } else if is_m && smn > 0 {
+                (smn, W_BOOL, false)
+            } else {
+                (0u32, W_OTHER, false)
+            };
+            if src_n > 0 && lw != W_OTHER {
+                let out_n = cb.simd_aux[rv.item.node as usize];
+                if out_n >= 1 && out_n <= 64 {
+                    let mut lanes = Vector::<u32>::with_capacity(out_n as usize);
+                    for k in 0..out_n {
+                        let idx = ir::aux_lane(cb, rv.item.node, k);
+                        if c == ir::SIMD_SWIZZLE && idx < src_n {
+                            lanes.push(self.simd_lane(args[0], idx, lw, lsg));
+                        } else if c == ir::SIMD_SHUFFLE && args.len() >= 2 && idx < 2 * src_n {
+                            if idx < src_n {
+                                lanes.push(self.simd_lane(args[0], idx, lw, lsg));
+                            } else {
+                                lanes.push(self.simd_lane(args[1], idx - src_n, lw, lsg));
+                            }
+                        } else {
+                            lanes.push(self.tm.var(lw, lsg));
+                        }
+                    }
+                    return self.tm.pool(T_AGG, &lanes, Num::zero());
+                }
+            }
+            return self.tm.var(rw, rsg);
+        }
+        if (c == ir::SIMD_LOW_HALF || c == ir::SIMD_HIGH_HALF) && args.len() == 1 && is_rs && rn > 0 && rlw != W_OTHER {
+            let off = pick(c == ir::SIMD_HIGH_HALF, rn, 0u32);
+            let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+            for i in 0..rn {
+                lanes.push(self.simd_lane(args[0], off + i, rlw, rlsg));
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if c == ir::SIMD_CONCAT && args.len() == 2 && is_rs && rn > 0 && rn % 2 == 0 && rlw != W_OTHER {
+            let half = rn / 2;
+            let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+            for i in 0..half {
+                lanes.push(self.simd_lane(args[0], i, rlw, rlsg));
+            }
+            for i in 0..half {
+                lanes.push(self.simd_lane(args[1], i, rlw, rlsg));
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if c == ir::SIMD_LOAD && args.len() == 2 && is_rs && rn > 0 && rlw != W_OTHER {
+            let (_slen, view) = self.simd_slice_view(cm, state, args[0], atys[0]);
+            if view != NONE && self.tm.is_int(args[1]) {
+                let st = args[1];
+                let stx = self.tm.at(st);
+                let (stw, stsg) = (stx.w, stx.sg);
+                let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+                for i in 0..rn {
+                    let ix = if i == 0 {
+                        st
+                    } else if stx.op == T_INT {
+                        self.tm.int(self.tm.num(&stx) + wide(i), stw, stsg)
+                    } else {
+                        self.tm.arith(T_ADD, st, self.tm.int(wide(i), stw, stsg), stw, stsg)
+                    };
+                    lanes.push(self.seq_at(view, ix, rlw, rlsg));
+                }
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+            return self.tm.var(rw, rsg);
+        }
+        if c == ir::SIMD_STORE && args.len() == 3 {
+            let (is_vs, _vm, _vet, vn, vlw, vlsg) = self.simd_info(cm, atys[2]);
+            let (_slen, view0) = self.simd_slice_view(cm, state, args[0], atys[0]);
+            let ep0 = state[state.len() - 1];
+            let mut cur = view0;
+            let updated = !all && is_vs && vn > 0 && vlw != W_OTHER && view0 != NONE && self.tm.is_int(args[1]);
+            if updated {
+                let st = args[1];
+                let stx = self.tm.at(st);
+                let (stw, stsg) = (stx.w, stx.sg);
+                for i in 0..vn {
+                    let ix = if i == 0 {
+                        st
+                    } else if stx.op == T_INT {
+                        self.tm.int(self.tm.num(&stx) + wide(i), stw, stsg)
+                    } else {
+                        self.tm.arith(T_ADD, st, self.tm.int(wide(i), stw, stsg), stw, stsg)
+                    };
+                    let mut xs = Vector::<u32>::with_capacity(3);
+                    xs.push(cur);
+                    xs.push(self.sq_index(ix));
+                    xs.push(self.simd_lane(args[2], i, vlw, vlsg));
+                    cur = self.seq_make(SQ_UPD, &xs);
+                }
+            }
+            if !all {
+                self.mem_event(cb, cm, state);
+                if updated {
+                    let mut pown: u64 = 0;
+                    for l in cb.returns..cb.returns + cb.args {
+                        if state[l as usize] == args[0] {
+                            pown |= param_bit(cb, l);
+                        }
+                    }
+                    if pown != 0 {
+                        self.keep_param_views(cb, cm, state, ep0, pown);
+                    }
+                    let ep1 = state[state.len() - 1];
+                    self.sdef.insert(args[0] as u64 << 32 | ep1 as u64, cur);
+                }
+            }
+            return self.tm.var(rw, rsg);
+        }
+        if (c == ir::SIMD_GATHER || c == ir::SIMD_GATHER_UNCHECKED || c == ir::SIMD_SCATTER) && args.len() == 4 {
+            let is_gath = c != ir::SIMD_SCATTER;
+            let vty = pick(is_gath, rv.target, atys[3]);
+            let (is_vs, _vm, _vet, vn, vlw, vlsg) = self.simd_info(cm, vty);
+            let (is_is, _im, _iet, in_n, ilw, ilsg) = self.simd_info(cm, atys[1]);
+            let (slen, view) = self.simd_slice_view(cm, state, args[0], atys[0]);
+            if !is_vs || !is_is || vn == 0 || vn != in_n || slen == NONE || ilw <= W_BOOL || exact_w(ilw) || ilw == W_OTHER {
+                if c != ir::SIMD_GATHER_UNCHECKED {
+                    self.unmodeled_trap(pc, ovf, false, key, sp);
+                }
+                if !all && !is_gath {
+                    self.mem_event(cb, cm, state);
+                }
+                return self.tm.var(rw, rsg);
+            }
+            let mut all_ok = true;
+            let mut lanes = Vector::<u32>::with_capacity(vn as usize);
+            for i in 0..vn {
+                let mi = self.simd_lane(args[2], i, W_BOOL, false);
+                let ix = self.simd_lane(args[1], i, ilw, ilsg);
+                if c != ir::SIMD_GATHER_UNCHECKED {
+                    let lt = self.tm.cmp(T_LT, ix, slen);
+                    let nn = self.nonneg(ix);
+                    let cond = self.imp(mi, self.tm.and(nn, lt));
+                    all_ok = all_ok && self.simd_check_lane(pc, cond, key, sp);
+                }
+                if is_gath && vlw != W_OTHER && view != NONE {
+                    let elem = self.seq_at(view, self.sq_index(ix), vlw, vlsg);
+                    let fb = self.simd_lane(args[3], i, vlw, vlsg);
+                    lanes.push(self.simd_choose_lane(pc, mi, elem, fb, vlw, vlsg));
+                }
+            }
+            if c == ir::SIMD_GATHER && own && self.facts_on && rid < ir::FACT_VAL_MASK {
+                self.note_proved(true, rid, all_ok);
+            }
+            if !is_gath {
+                if !all {
+                    self.mem_event(cb, cm, state);
+                }
+                return self.tm.var(rw, rsg);
+            }
+            if lanes.len() == vn as usize {
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+            return self.tm.var(rw, rsg);
+        }
+        if (c == ir::SIMD_LOAD_MASKED || c == ir::SIMD_STORE_MASKED) && args.len() == 4 {
+            let is_ld = c == ir::SIMD_LOAD_MASKED;
+            let vty = pick(is_ld, rv.target, atys[3]);
+            let (is_vs, _vm, _vet, vn, vlw, vlsg) = self.simd_info(cm, vty);
+            let (slen, view) = self.simd_slice_view(cm, state, args[0], atys[0]);
+            if !is_vs || vn == 0 || slen == NONE || !self.tm.is_int(args[1]) {
+                self.unmodeled_trap(pc, ovf, false, key, sp);
+                if !all && !is_ld {
+                    self.mem_event(cb, cm, state);
+                }
+                return self.tm.var(rw, rsg);
+            }
+            let st = args[1];
+            let (stw, stsg) = (self.tm.at(st).w, self.tm.at(st).sg);
+            let nn = self.nonneg(st);
+            let le_len = self.tm.cmp(T_LE, st, slen);
+            let mut lanes = Vector::<u32>::with_capacity(vn as usize);
+            for i in 0..vn {
+                let mi = self.simd_lane(args[2], i, W_BOOL, false);
+                let end = self.tm.arith(T_ADD, st, self.tm.int(wide(i + 1), stw, stsg), stw, stsg);
+                let inb = self.tm.and(nn, self.tm.and(le_len, self.tm.cmp(T_LE, end, slen)));
+                let _ = self.simd_check_lane(pc, self.imp(mi, inb), key, sp);
+                if is_ld && vlw != W_OTHER && view != NONE {
+                    let ix = if i == 0 {
+                        st
+                    } else {
+                        self.tm.arith(T_ADD, st, self.tm.int(wide(i), stw, stsg), stw, stsg)
+                    };
+                    let elem = self.seq_at(view, self.sq_index(ix), vlw, vlsg);
+                    let fb = self.simd_lane(args[3], i, vlw, vlsg);
+                    lanes.push(self.simd_choose_lane(pc, mi, elem, fb, vlw, vlsg));
+                }
+            }
+            if !is_ld {
+                if !all {
+                    self.mem_event(cb, cm, state);
+                }
+                return self.tm.var(rw, rsg);
+            }
+            if lanes.len() == vn as usize {
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+            return self.tm.var(rw, rsg);
+        }
+        if c == ir::SIMD_COMPRESS_STORE && args.len() == 4 {
+            let (is_vs, _vm, _vet, vn, _vlw, _vlsg) = self.simd_info(cm, atys[3]);
+            let (slen, _view) = self.simd_slice_view(cm, state, args[0], atys[0]);
+            if !is_vs || vn == 0 || slen == NONE || !self.tm.is_int(args[1]) {
+                self.unmodeled_trap(pc, ovf, false, key, sp);
+            } else {
+                let st = args[1];
+                let (stw, stsg) = (self.tm.at(st).w, self.tm.at(st).sg);
+                let zero = self.tm.int(Num::zero(), stw, stsg);
+                let one = self.tm.int(Num::one(), stw, stsg);
+                let mut cnt = zero;
+                for i in 0..vn {
+                    let mi = self.simd_lane(args[2], i, W_BOOL, false);
+                    let bit = self.simd_choose_lane(pc, mi, one, zero, stw, stsg);
+                    cnt = self.tm.arith(T_ADD, cnt, bit, stw, stsg);
+                }
+                let nn = self.nonneg(st);
+                let c1 = self.tm.cmp(T_LE, st, slen);
+                let end = self.tm.arith(T_ADD, st, cnt, stw, stsg);
+                let c2 = self.tm.cmp(T_LE, end, slen);
+                let _ = self.simd_check_lane(pc, self.tm.and(nn, self.tm.and(c1, c2)), key, sp);
+            }
+            if !all {
+                self.mem_event(cb, cm, state);
+            }
+            return self.tm.var(rw, rsg);
+        }
+        let eff = ir::simd_op(c).effect;
+        if !all && (eff == ir::SM_WRITE || eff == ir::SM_WRITE_LANES) {
+            self.mem_event(cb, cm, state);
+        }
+        return self.tm.var(rw, rsg);
     }
 
     // `0 <= x` for a signed integer `x`, `true` for an unsigned one.
@@ -27607,6 +28764,9 @@ extend Prover {
             r = self.float_call(cb, cm, state, t, all);
         }
         if r == NONE && t.dests_len == 1 {
+            r = self.simd_call(cb, cm, state, t, all);
+        }
+        if r == NONE && t.dests_len == 1 {
             r = self.soft_op(cb, cm, state, t, all);
         }
         if r == NONE && t.dests_len == 1 {
@@ -28251,7 +29411,7 @@ extend Prover {
                 T_MUL
             };
             let e = self.tm.arith(op, a, b, w, sg);
-            return self.checked(e, pc, ovf, key, sp);
+            return self.checked(e, pc, ovf, key, sp, NONE);
         }
         if k == WK_DIV || k == WK_REM {
             // A zero divisor traps: past the operation it is not zero.
@@ -28340,6 +29500,91 @@ extend Prover {
 
     // The value of call `t` of a C library function an IEEE 754 operation defines: `sqrt`, `fabs`,
     // `copysign`, `fma`, `round`, `floor`, `ceil` and `trunc`, of `f32` (an `f` suffix) or `f64`, or of the
+    // Pure helper methods on `Simd<T, N>` and `Mask<N>` in `std::simd` (`splat`, `from_array`,
+    // `to_array`, `low_half`, `high_half`, `widen`): modeled directly as `T_AGG` of lanes.
+    fn simd_call(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        state: &mut Vector<u32>,
+        t: &ir::Terminator,
+        all: bool,
+    ) u32 {
+        let d = t.callee;
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || t.args_len != 1 || t.dests_len != 1 {
+            return NONE;
+        }
+        if self.wsimd.node == NODE_NONE || d.module != self.wsimd.mid {
+            return NONE;
+        }
+        let a = self.ast_of(d.module);
+        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+            return NONE;
+        }
+        let c = a.container_of(d.node);
+        if c == NODE_NONE || a.at_const(c).kind != NodeKind::NODE_EXTEND {
+            return NONE;
+        }
+        let owned = String::from_str(self.text(d.module, a.at_const(a.ext_name(d.node)).span));
+        let name = owned.as_str();
+        let oid = cb.oper_arg(t.args_start as usize);
+        let rty = cb.place(cb.dest_arg(t.dests_start as usize)).ty;
+        if name == "splat" {
+            let (is_s, _rm, _et, rn, rlw, _rlsg) = self.simd_info(cm, rty);
+            if is_s && rn > 0 && rlw != W_OTHER {
+                let v = self.operand(cb, cm, state, oid, all);
+                let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+                for _i in 0..rn {
+                    lanes.push(v);
+                }
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+            let (is_m, mn) = self.mask_info(cm, rty);
+            if is_m && mn > 0 {
+                let v = self.operand(cb, cm, state, oid, all);
+                let mut lanes = Vector::<u32>::with_capacity(mn as usize);
+                for _i in 0..mn {
+                    lanes.push(v);
+                }
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+            return NONE;
+        }
+        if name == "from_array" || name == "to_array" {
+            return self.operand(cb, cm, state, oid, all);
+        }
+        if name == "low_half" || name == "high_half" {
+            let (is_s, _rm, _et, rn, rlw, rlsg) = self.simd_info(cm, rty);
+            if is_s && rn > 0 && rlw != W_OTHER {
+                let v = self.operand(cb, cm, state, oid, all);
+                let off = pick(name == "high_half", rn, 0u32);
+                let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+                for i in 0..rn {
+                    lanes.push(self.simd_lane(v, off + i, rlw, rlsg));
+                }
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+            return NONE;
+        }
+        if name == "widen" {
+            let (is_s, rsm, rset, rn, rlw, rlsg) = self.simd_info(cm, rty);
+            let (is_a, am, aset, an, alw, alsg) = self.simd_info(cm, cb.operand(oid).ty);
+            if is_s && is_a && rn > 0 && an == rn && rlw > W_BOOL && !exact_w(rlw) && rlw != W_OTHER && alw > W_BOOL && !exact_w(
+                alw,
+            ) && alw != W_OTHER && self.float_w(rsm, rset) == 0 && self.float_w(am, aset) == 0 {
+                let v = self.operand(cb, cm, state, oid, all);
+                let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+                for i in 0..rn {
+                    let ai = self.simd_lane(v, i, alw, alsg);
+                    lanes.push(self.tm.unary(T_CAST, ai, rlw, rlsg));
+                }
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+            return NONE;
+        }
+        return NONE;
+    }
+
     // `f32` and `f64` method that calls it (`abs` for `fabs`, `mul_add` for `fma`, the others by name);
     // and the methods `to_bits` and `from_bits`, which keep the encoding. NONE for another call, or in a
     // build that may rewrite float operations.
@@ -31680,6 +32925,20 @@ extend Prover {
             return r;
         }
         self.tflag_set(r, TF_SELD);
+        if let Some(ub) = self.view_ub.get(&s) {
+            let ub_t = *ub;
+            if self.tm.is_int(r) {
+                let wr = self.widened(r, W_INT, true);
+                if wr != NONE {
+                    let z0 = self.tm.int(Num::zero(), W_INT, true);
+                    let g0 = self.tm.cmp(T_LE, z0, i);
+                    let g1 = self.tm.cmp(T_LT, i, self.seq_len(s));
+                    let g = self.tm.and(g0, g1);
+                    let f = self.implied(g, self.tm.cmp(T_LE, wr, ub_t));
+                    self.anchor(r, f);
+                }
+            }
+        }
         let op = self.sq_of(s);
         let sx = self.tm.at(s);
         let z = self.tm.int(Num::zero(), W_INT, true);
@@ -33904,6 +35163,10 @@ extend Prover {
         // locals each borrow of which is one (`chain_only`) escape only while one is open.
         self.chain_end.clear();
         self.vec_elem_ref.clear();
+        self.slice_elem_ref.clear();
+        self.view_ub.clear();
+        self.ep_ubs.clear();
+        self.ep_ub_meta.clear();
         self.chain_only.clear_copy();
         self.chain_only.resize_default(nl);
         let mut arg_of = Map::<u32, u64>::new();
@@ -33952,7 +35215,7 @@ extend Prover {
             } else {
                 ir::SBK_NONE
             };
-            if (vk == VK_INDEX_MUT || sbk == ir::SBK_ELEM_SET) && t.args_len >= 2 {
+            if (vk == VK_INDEX_MUT || vk == VK_SINDEX_MUT || sbk == ir::SBK_ELEM_SET) && t.args_len >= 2 {
                 let op0 = b.operand(b.oper_arg(t.args_start as usize));
                 if op0.kind != ir::OP_CONST && !self.autoref(b, b.module, &t, 0) {
                     let pl0 = b.place(op0.data);
@@ -34046,6 +35309,8 @@ extend Prover {
                 let (dm, dd) = self.decl_of(b.module, pty);
                 if dm == self.vecl.mid && dd == self.vecl.node {
                     self.vec_elem_ref.insert(si as u32, true);
+                } else if dm == self.smut.mid && dd == self.smut.node {
+                    self.slice_elem_ref.insert(si as u32, true);
                 }
             }
             if end != NONE {
@@ -34082,7 +35347,7 @@ extend Prover {
                     let lent = ghost_borrow || rv.kind == ir::RV_REF && (rv.b != 0 && member_place(b, &p) && dp.proj_len == 0 && self.scoped[dp.base as usize] || rv.b == 0 && dp.proj_len == 0 && self.cell_tmp[dp.base as usize]) && !self.ptr_cast;
                     let lty = b.local(p.base).ty;
                     let named = ghost && b.local(p.base).storage != ir::LS_TEMP;
-                    if !lent && !named && !self.owned_elem(b, &p) && (rv.kind != ir::RV_REF || rv.b != 0 || self.ptr_cast || !self.frozen(
+                    if !lent && !named && !self.owned_elem(b, &p) && !self.slice_elem_ref.contains_key(&sid) && (rv.kind != ir::RV_REF || rv.b != 0 || self.ptr_cast || !self.frozen(
                         b.module,
                         lty,
                     ) && !self.container(b.module, lty) && !self.cell_free_of(b.module, lty, NODE_NONE)) {
@@ -35068,6 +36333,20 @@ extend Prover {
         self.note_check(true, tag | ir::FF_NONEG0 << 24 | idx, pc, no_neg0);
     }
 
+    fn note_proved(self: &mut Self, own: bool, rid: u32, ok: bool) {
+        if !own || !self.facts_on || self.cost_on || self.in_ghost || self.chain_depth != 0 || self.chk_dead.contains_key(
+            &rid,
+        ) {
+            return;
+        }
+        if ok {
+            self.chk_ok.insert(rid, true);
+            return;
+        }
+        let _ = self.chk_ok.remove(&rid);
+        self.chk_dead.insert(rid, true);
+    }
+
     fn note_check(self: &mut Self, own: bool, rid: u32, pc: &Vector<u32>, f: u32) {
         if !own || !self.facts_on || self.cost_on || self.in_ghost || self.chain_depth != 0 || self.chk_dead.contains_key(
             &rid,
@@ -35092,7 +36371,7 @@ extend Prover {
         self.chk_dead.insert(rid, true);
     }
 
-    fn check_fact(self: &mut Self, pc: &mut Vector<u32>, f: u32, key: u64, sp: tok::Span) {
+    fn check_fact_id(self: &mut Self, own: bool, fid: u32, pc: &mut Vector<u32>, f: u32, key: u64, sp: tok::Span) {
         if self.in_ghost {
             self.oblige(
                 pc,
@@ -35103,6 +36382,10 @@ extend Prover {
                 String::from_str("ghost code never runs: each of its checks is an obligation"),
             );
         } else if self.no_panic && self.chain_depth == 0 {
+            let mut ex = self.excused();
+            if ex && !self.tm.is_true(self.pan_cond) && self.holds_within(pc, self.tm.not(self.pan_cond), SPLIT_STEPS) {
+                ex = false;
+            }
             self.oblige(
                 pc,
                 f,
@@ -35111,11 +36394,24 @@ extend Prover {
                 format("cannot prove that this check holds"),
                 String::from_str(NO_PANIC_NOTE),
             );
+            if own && fid != NONE {
+                if !ex {
+                    self.note_proved(true, fid, self.ob_proved);
+                } else {
+                    self.note_check(true, fid, pc, f);
+                }
+            }
+        } else if own && fid != NONE {
+            self.note_check(true, fid, pc, f);
         }
         if self.def_walk && !self.tm.is_true(f) {
             self.def_guard = true;
         }
         pc.push(f);
+    }
+
+    fn check_fact(self: &mut Self, pc: &mut Vector<u32>, f: u32, key: u64, sp: tok::Span) {
+        self.check_fact_id(false, NONE, pc, f, key, sp);
     }
 
     // The return a path from block `blk` reaches through jumps, for a report's note.
@@ -37612,7 +38908,7 @@ extend Prover {
                 };
                 if (rv.kind == ir::RV_ADDR || rv.kind == ir::RV_REF || rv.kind == ir::RV_SLICE) && !ends_in && !self.vec_elem_ref.contains_key(
                     &sid,
-                ) {
+                ) && !self.slice_elem_ref.contains_key(&sid) {
                     let rpl = b.place(rv.a);
                     if !self.owned_elem(b, &rpl) && !self.has_deref(b, &rpl, 0) && !self.mem_from(b, &rpl, 0) {
                         lmem.push(rpl.base);
@@ -37663,6 +38959,8 @@ extend Prover {
                 none0.push(self.inv_locs[j]);
             }
         }
+        let entry_state = path.state.clone();
+        let entry_pc = path.pc.clone();
         // An iteration's writes change what the walk's writes do (`havoc_write`). They run twice: the
         // second time each reads as unknown the references and members the loop writes (a reference one
         // iteration changes is the place another writes through).
@@ -37695,6 +38993,9 @@ extend Prover {
                 if rv.kind == ir::RV_REF && rv.b != 0 {
                     if self.vec_elem_ref.contains_key(&sid) {
                         let _ = self.havoc_vec_len(b, &mut path.state, rv.a);
+                    } else if self.slice_elem_ref.contains_key(&sid) {
+                        // `SliceMut::index_mut` mutates only the element memory (handled by `event`),
+                        // keeping the slice's `{ptr, len}` local intact.
                     } else {
                         let _ = self.havoc_write(b, &mut path.state, rv.a);
                     }
@@ -37702,7 +39003,8 @@ extend Prover {
                     let _ = self.havoc_write(b, &mut path.state, rv.a);
                 }
                 let pl = b.place(st.place);
-                let plain = !(rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE));
+                let simd_w = rv.kind == ir::RV_SIMD && (ir::simd_op(rv.c).effect == ir::SM_WRITE || ir::simd_op(rv.c).effect == ir::SM_WRITE_LANES);
+                let plain = !(rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE) || simd_w);
                 if pl.proj_len != 0 && b.proj(pl.proj_start).kind == ir::PJ_DEREF && prefs.contains(
                     &ref_origin(b, &ldef, pl.base),
                 ) && !self.has_deref(b, &pl, 1) && plain {
@@ -37877,6 +39179,7 @@ extend Prover {
                 path.pc.push(self.tm.or(first, below));
             }
         }
+        self.infer_loop_facts(b, h, rg, lo, hi, &lmem, &entry_state, &entry_pc, &mut path, event || pevent || eevent);
         // A value of `inv_locs` with no value where the loop starts holds none at its header: an iteration
         // moves or drops what it writes there before the back edge (`hdr_none`, checked there), as no
         // iteration reads a value an earlier one left in a local that held none before the loop.
@@ -37933,6 +39236,1793 @@ extend Prover {
             path.from = from;
         }
         self.push_path(path);
+    }
+
+    // Record upper bound `ub` for every element of slice `sv` in epoch `ep` (element type `(w, sg)`).
+    fn set_view_ub(self: &mut Self, sv: u32, ep: u32, w: u16, sg: bool, ub: u32) {
+        let v = self.view_s(sv, ep);
+        self.view_ub.insert(v, ub);
+        let packed = sv as u64 << 32 | ub as u64;
+        if let Some(list) = self.ep_ubs.get_mut(&ep) {
+            if !list.contains(&packed) {
+                list.push(packed);
+            }
+        } else {
+            let mut list = Vector::<u64>::new();
+            list.push(packed);
+            self.ep_ubs.insert(ep, list);
+        }
+        self.ep_ub_meta.insert(ep as u64 << 32 | sv as u64, w as u32 << 1 | pick(sg, 1u32, 0u32));
+    }
+
+    // Whether `ty` is `Slice<T>` or `SliceMut<T>`, returning `(is_slice, is_mut, elem_mod, elem_ty)`.
+    fn slice_ty_info(self: &Self, cm: ModuleId, ty: TypeId) (bool, bool, ModuleId, TypeId) {
+        if ty == TYPE_NONE {
+            return false, false, 0, TYPE_NONE;
+        }
+        let (dm, dd) = self.decl_of(cm, ty);
+        if dd == NODE_NONE {
+            return false, false, 0, TYPE_NONE;
+        }
+        let is_im = dm == self.slice.mid && dd == self.slice.node;
+        let is_mut = dm == self.smut.mid && dd == self.smut.node;
+        if !is_im && !is_mut {
+            return false, false, 0, TYPE_NONE;
+        }
+        let (em, et) = self.slice_elem(cm, ty);
+        return true, is_mut, em, et;
+    }
+
+    // Whether call terminator `t` is a scalar integer `.min(other)` in `std::core`.
+    fn is_scalar_min_call(self: &Self, t: &ir::Terminator) bool {
+        if t.kind != ir::TM_CALL || t.args_len != 2 || t.dests_len != 1 {
+            return false;
+        }
+        let d = t.callee;
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || self.wcore.node == NODE_NONE || d.module != self.wcore.mid {
+            return false;
+        }
+        let a = self.ast_of(d.module);
+        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+            return false;
+        }
+        let c = a.container_of(d.node);
+        if c == NODE_NONE || a.at_const(c).kind != NodeKind::NODE_EXTEND {
+            return false;
+        }
+        return self.text(d.module, a.at_const(a.ext_name(d.node)).span) == "min";
+    }
+
+    // Whether counted range loop `rg_idx` uses an exclusive `<` upper bound (`lo..hi` vs `lo..=hi`).
+    const fn range_exclusive(self: &Self, b: &ir::CoreBody, rg_idx: u32) bool {
+        let r = b.ranges[rg_idx as usize];
+        let mut blk = r.head;
+        for q in 0..b.contracts.len() {
+            let s = b.contracts[q];
+            if s.pred == blk && (s.kind == CT_INVARIANT || s.kind == CT_DECREASES) {
+                blk = s.cont;
+            }
+        }
+        let bb = b.block(blk);
+        for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+            let st = b.stmt(sid);
+            if st.kind != ir::ST_ASSIGN {
+                continue;
+            }
+            let rv = b.rvalue(st.rvalue);
+            if rv.kind == ir::RV_BINARY && rv.c == tt::TokenType::LessThan as u8 {
+                let op0 = b.operand(rv.a);
+                if op0.kind != ir::OP_CONST && b.place(op0.data).proj_len == 0 && b.place(op0.data).base == r.ind {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Constant integer value of operand `oid` if it is a small non-negative integer constant in `0..=1024`.
+    const fn small_pos_const(self: &Self, b: &ir::CoreBody, oid: u32) (bool, i64) {
+        let op = b.operand(oid);
+        if op.kind != ir::OP_CONST {
+            return false, 0;
+        }
+        let c = b.constant(op.data);
+        if c.kind != ir::CK_INT {
+            return false, 0;
+        }
+        let sm = pick(c.item.node != NODE_NONE, c.item.module, b.module);
+        let mut v: i64 = 0;
+        if !c.int_value(&self.pkg().modules.at(sm as usize).source, &mut v) {
+            return false, 0;
+        }
+        if v < 0 || v > 1024 {
+            return false, 0;
+        }
+        return true, v;
+    }
+
+    // Whether local `x` (computed in a loop body) satisfies `x <= target + d` (`0 <= d <= 1024`),
+    // tracing single-assignment `RV_USE`, `+ k` (`0 <= k <= 1024`), and scalar `min(a, b)`.
+    fn step_bound_local(
+        self: &Self,
+        b: &ir::CoreBody,
+        wcount: &Vector<u32>,
+        sdef: &Vector<u32>,
+        cdef: &Vector<u32>,
+        x: u32,
+        target: u32,
+        lw: u16,
+        lsg: bool,
+        depth: u32,
+    ) (bool, i64) {
+        if x == target {
+            return true, 0;
+        }
+        if depth > 16 || x as usize >= wcount.len() || wcount[x as usize] != 1 {
+            return false, 0;
+        }
+        let (xw, xsg) = self.ty_of(b.module, self.loc_ty(b, x as usize));
+        if xw != lw || xsg != lsg {
+            return false, 0;
+        }
+        return self.step_bound_def(
+            b,
+            wcount,
+            sdef,
+            cdef,
+            sdef[x as usize],
+            cdef[x as usize],
+            target,
+            lw,
+            lsg,
+            depth + 1,
+        );
+    }
+
+    fn step_bound_op(
+        self: &Self,
+        b: &ir::CoreBody,
+        wcount: &Vector<u32>,
+        sdef: &Vector<u32>,
+        cdef: &Vector<u32>,
+        oid: u32,
+        target: u32,
+        lw: u16,
+        lsg: bool,
+        depth: u32,
+    ) (bool, i64) {
+        let op = b.operand(oid);
+        if op.kind == ir::OP_CONST {
+            return false, 0;
+        }
+        let pl = b.place(op.data);
+        if pl.proj_len != 0 {
+            return false, 0;
+        }
+        return self.step_bound_local(b, wcount, sdef, cdef, pl.base, target, lw, lsg, depth);
+    }
+
+    fn step_bound_def(
+        self: &Self,
+        b: &ir::CoreBody,
+        wcount: &Vector<u32>,
+        sdef: &Vector<u32>,
+        cdef: &Vector<u32>,
+        sid: u32,
+        cid: u32,
+        target: u32,
+        lw: u16,
+        lsg: bool,
+        depth: u32,
+    ) (bool, i64) {
+        if depth > 16 {
+            return false, 0;
+        }
+        if sid != NONE {
+            let rv = b.rvalue(b.stmt(sid).rvalue);
+            if rv.kind == ir::RV_USE {
+                return self.step_bound_op(b, wcount, sdef, cdef, rv.a, target, lw, lsg, depth);
+            }
+            if rv.kind == ir::RV_BINARY && rv.c == tt::TokenType::Plus as u8 {
+                let (ok_b, kb) = self.small_pos_const(b, rv.b);
+                if ok_b {
+                    let (ok, d) = self.step_bound_op(b, wcount, sdef, cdef, rv.a, target, lw, lsg, depth);
+                    if ok && d + kb <= 1024 {
+                        return true, d + kb;
+                    }
+                }
+                let (ok_a, ka) = self.small_pos_const(b, rv.a);
+                if ok_a {
+                    let (ok, d) = self.step_bound_op(b, wcount, sdef, cdef, rv.b, target, lw, lsg, depth);
+                    if ok && d + ka <= 1024 {
+                        return true, d + ka;
+                    }
+                }
+            }
+            return false, 0;
+        }
+        if cid != NONE {
+            let t = b.block(cid).term;
+            if self.is_scalar_min_call(&t) {
+                let (ok0, d0) = self.step_bound_op(
+                    b,
+                    wcount,
+                    sdef,
+                    cdef,
+                    b.oper_arg(t.args_start as usize),
+                    target,
+                    lw,
+                    lsg,
+                    depth,
+                );
+                let (ok1, d1) = self.step_bound_op(
+                    b,
+                    wcount,
+                    sdef,
+                    cdef,
+                    b.oper_arg((t.args_start + 1) as usize),
+                    target,
+                    lw,
+                    lsg,
+                    depth,
+                );
+                if ok0 && ok1 {
+                    return true, d0.min(d1);
+                }
+                if ok0 {
+                    return true, d0;
+                }
+                if ok1 {
+                    return true, d1;
+                }
+            }
+        }
+        return false, 0;
+    }
+
+    // Non-circular `W_INT` upper bound of an operand inside loop `h`, valid under `body_pc` (entry `pc`
+    // plus `lo < hi` / `lo <= hi` of loop `h`). Uses loop-invariant entry values, range induction bounds,
+    // Proof-2 local bounds (`loc_ub`), casts/additions/min, and inner-loop recurrences.
+    fn loop_expr_ub(
+        self: &mut Self,
+        b: &ir::CoreBody,
+        entry_state: &Vector<u32>,
+        body_pc: &Vector<u32>,
+        wcount: &Vector<u32>,
+        sdef: &Vector<u32>,
+        cdef: &Vector<u32>,
+        loc_ub: &Map<u32, u32>,
+        oid: u32,
+        depth: u32,
+    ) u32 {
+        if depth > 16 {
+            return NONE;
+        }
+        let op = b.operand(oid);
+        if op.kind == ir::OP_CONST {
+            let c = self.constant(b, b.module, op.data, op.ty);
+            if self.tm.is_int(c) {
+                return self.widened(c, W_INT, true);
+            }
+            return NONE;
+        }
+        let pl = b.place(op.data);
+        if pl.proj_len != 0 {
+            return NONE;
+        }
+        let l = pl.base;
+        if let Some(u) = loc_ub.get(&l) {
+            return *u;
+        }
+        if l as usize >= wcount.len() {
+            return NONE;
+        }
+        if wcount[l as usize] == 0 {
+            let v = entry_state[l as usize];
+            if v != NONE && self.tm.is_int(v) {
+                return self.widened(v, W_INT, true);
+            }
+            return NONE;
+        }
+        if wcount[l as usize] != 1 {
+            return NONE;
+        }
+        return self.loop_def_ub(
+            b,
+            entry_state,
+            body_pc,
+            wcount,
+            sdef,
+            cdef,
+            loc_ub,
+            sdef[l as usize],
+            cdef[l as usize],
+            depth + 1,
+        );
+    }
+
+    fn loop_def_ub(
+        self: &mut Self,
+        b: &ir::CoreBody,
+        entry_state: &Vector<u32>,
+        body_pc: &Vector<u32>,
+        wcount: &Vector<u32>,
+        sdef: &Vector<u32>,
+        cdef: &Vector<u32>,
+        loc_ub: &Map<u32, u32>,
+        sid: u32,
+        cid: u32,
+        depth: u32,
+    ) u32 {
+        if depth > 16 {
+            return NONE;
+        }
+        if sid != NONE {
+            let rv = b.rvalue(b.stmt(sid).rvalue);
+            if rv.kind == ir::RV_USE {
+                return self.loop_expr_ub(b, entry_state, body_pc, wcount, sdef, cdef, loc_ub, rv.a, depth);
+            }
+            if rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC as u32 {
+                let (dw, dsg) = self.ty_of(b.module, rv.target);
+                let (sw, ssg) = self.ty_of(b.module, b.operand(rv.a).ty);
+                if dw > W_BOOL && dw <= 64 && !exact_w(dw) && sw > W_BOOL && sw <= 64 && !exact_w(sw) && !ssg {
+                    let u = self.loop_expr_ub(b, entry_state, body_pc, wcount, sdef, cdef, loc_ub, rv.a, depth);
+                    if u != NONE {
+                        let (_lo, hi) = Terms::range(dw, dsg);
+                        let fit = self.tm.cmp(T_LE, u, self.tm.int(hi, W_INT, true));
+                        if self.holds_within(body_pc, fit, FACT_STEPS) {
+                            return u;
+                        }
+                    }
+                }
+                return NONE;
+            }
+            if rv.kind == ir::RV_BINARY && rv.c == tt::TokenType::Plus as u8 {
+                let (dw, dsg) = self.ty_of(b.module, rv.target);
+                if dw > W_BOOL && dw <= 64 && !exact_w(dw) {
+                    let ua = self.loop_expr_ub(b, entry_state, body_pc, wcount, sdef, cdef, loc_ub, rv.a, depth);
+                    let ub = self.loop_expr_ub(b, entry_state, body_pc, wcount, sdef, cdef, loc_ub, rv.b, depth);
+                    if ua != NONE && ub != NONE {
+                        let sum = self.tm.arith(T_ADD, ua, ub, W_INT, true);
+                        let (_lo, hi) = Terms::range(dw, dsg);
+                        let fit = self.tm.cmp(T_LE, sum, self.tm.int(hi, W_INT, true));
+                        if self.holds_within(body_pc, fit, FACT_STEPS) {
+                            return sum;
+                        }
+                    }
+                }
+                return NONE;
+            }
+            if rv.kind == ir::RV_BINARY && rv.c == tt::TokenType::Percent as u8 {
+                let (dw, dsg) = self.ty_of(b.module, rv.target);
+                if dw > W_BOOL && dw <= 64 && !exact_w(dw) && !dsg {
+                    let ub = self.loop_expr_ub(b, entry_state, body_pc, wcount, sdef, cdef, loc_ub, rv.b, depth);
+                    if ub != NONE && self.holds_within(
+                        body_pc,
+                        self.tm.cmp(T_LE, self.tm.int(Num::one(), W_INT, true), ub),
+                        FACT_STEPS,
+                    ) {
+                        return self.tm.arith(T_SUB, ub, self.tm.int(Num::one(), W_INT, true), W_INT, true);
+                    }
+                }
+                return NONE;
+            }
+            if rv.kind == ir::RV_BINARY && rv.c == tt::TokenType::Ampersand as u8 {
+                let (dw, dsg) = self.ty_of(b.module, rv.target);
+                if dw > W_BOOL && dw <= 64 && !exact_w(dw) && !dsg {
+                    let ua = self.loop_expr_ub(b, entry_state, body_pc, wcount, sdef, cdef, loc_ub, rv.a, depth);
+                    let ub = self.loop_expr_ub(b, entry_state, body_pc, wcount, sdef, cdef, loc_ub, rv.b, depth);
+                    if ua != NONE && ub != NONE {
+                        if self.holds_within(body_pc, self.tm.cmp(T_LE, ua, ub), SPLIT_STEPS) {
+                            return ua;
+                        }
+                        if self.holds_within(body_pc, self.tm.cmp(T_LE, ub, ua), SPLIT_STEPS) {
+                            return ub;
+                        }
+                        return ub;
+                    }
+                    return pick(ua != NONE, ua, ub);
+                }
+                return NONE;
+            }
+            return NONE;
+        }
+        if cid != NONE {
+            let t = b.block(cid).term;
+            if self.is_scalar_min_call(&t) {
+                let u0 = self.loop_expr_ub(
+                    b,
+                    entry_state,
+                    body_pc,
+                    wcount,
+                    sdef,
+                    cdef,
+                    loc_ub,
+                    b.oper_arg(t.args_start as usize),
+                    depth,
+                );
+                let u1 = self.loop_expr_ub(
+                    b,
+                    entry_state,
+                    body_pc,
+                    wcount,
+                    sdef,
+                    cdef,
+                    loc_ub,
+                    b.oper_arg((t.args_start + 1) as usize),
+                    depth,
+                );
+                if u0 != NONE && u1 != NONE {
+                    if self.holds_within(body_pc, self.tm.cmp(T_LE, u0, u1), SPLIT_STEPS) {
+                        return u0;
+                    }
+                    if self.holds_within(body_pc, self.tm.cmp(T_LE, u1, u0), SPLIT_STEPS) {
+                        return u1;
+                    }
+                    return u0;
+                }
+                return pick(u0 != NONE, u0, u1);
+            }
+        }
+        return NONE;
+    }
+
+    // Trace a local defined inside loop `h` back to a `VK_SINDEX` / `VK_SINDEX_MUT` read of a slice local
+    // (returning the slice local id, or NONE).
+    fn slice_read_origin(
+        self: &Self,
+        b: &ir::CoreBody,
+        wcount: &Vector<u32>,
+        sdef: &Vector<u32>,
+        cdef: &Vector<u32>,
+        l: u32,
+        depth: u32,
+    ) u32 {
+        if depth > 12 || l as usize >= wcount.len() || wcount[l as usize] != 1 {
+            return NONE;
+        }
+        let sid = sdef[l as usize];
+        if sid != NONE {
+            let rv = b.rvalue(b.stmt(sid).rvalue);
+            if rv.kind == ir::RV_USE {
+                let op = b.operand(rv.a);
+                if op.kind == ir::OP_CONST {
+                    return NONE;
+                }
+                let pl = b.place(op.data);
+                if pl.proj_len == 0 {
+                    return self.slice_read_origin(b, wcount, sdef, cdef, pl.base, depth + 1);
+                }
+                if pl.proj_len == 1 && (b.proj(pl.proj_start).kind == ir::PJ_DEREF || b.proj(pl.proj_start).kind == ir::PJ_INDEX_OP || b.proj(
+                    pl.proj_start,
+                ).kind == ir::PJ_INDEX_CONST) {
+                    if b.proj(pl.proj_start).kind != ir::PJ_DEREF {
+                        let (is_sl, _is_m, _em, _et) = self.slice_ty_info(b.module, self.loc_ty(b, pl.base as usize));
+                        if is_sl {
+                            return pl.base;
+                        }
+                    }
+                    return self.slice_read_origin(b, wcount, sdef, cdef, pl.base, depth + 1);
+                }
+            }
+            return NONE;
+        }
+        let cid = cdef[l as usize];
+        if cid != NONE {
+            let t = b.block(cid).term;
+            let k = self.sq_kind(b, b.module, &t);
+            if (k == VK_SINDEX || k == VK_SINDEX_MUT) && t.args_len >= 1 {
+                let op0 = b.operand(b.oper_arg(t.args_start as usize));
+                if op0.kind != ir::OP_CONST && b.place(op0.data).proj_len == 0 {
+                    let mut s0 = b.place(op0.data).base;
+                    if s0 as usize < sdef.len() && sdef[s0 as usize] != NONE {
+                        let r0 = b.rvalue(b.stmt(sdef[s0 as usize]).rvalue);
+                        if r0.kind == ir::RV_REF && b.place(r0.a).proj_len == 0 {
+                            s0 = b.place(r0.a).base;
+                        }
+                    }
+                    let mut hop: u32 = 0;
+                    while hop < 8 && s0 as usize < sdef.len() && sdef[s0 as usize] != NONE {
+                        let r1 = b.rvalue(b.stmt(sdef[s0 as usize]).rvalue);
+                        if r1.kind == ir::RV_USE {
+                            let op1 = b.operand(r1.a);
+                            if op1.kind != ir::OP_CONST && b.place(op1.data).proj_len == 0 {
+                                s0 = b.place(op1.data).base;
+                                hop += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    return s0;
+                }
+            }
+        }
+        return NONE;
+    }
+
+    // Follow single-def `RV_USE` local copy chains inside loop `h`.
+    const fn resolve_copy_loc(self: &Self, b: &ir::CoreBody, wcount: &Vector<u32>, sdef: &Vector<u32>, mut l: u32) u32 {
+        for _ in 0..8 {
+            if l as usize >= wcount.len() || wcount[l as usize] != 1 || sdef[l as usize] == NONE {
+                break;
+            }
+            let rv = b.rvalue(b.stmt(sdef[l as usize]).rvalue);
+            if rv.kind == ir::RV_USE {
+                let op = b.operand(rv.a);
+                if op.kind != ir::OP_CONST && b.place(op.data).proj_len == 0 {
+                    l = b.place(op.data).base;
+                    continue;
+                }
+            }
+            if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_BOUNDS && rv.b >= 1 {
+                let op = b.operand(b.oper_arg(rv.a as usize));
+                if op.kind != ir::OP_CONST && b.place(op.data).proj_len == 0 {
+                    l = b.place(op.data).base;
+                    continue;
+                }
+            }
+            break;
+        }
+        return l;
+    }
+
+    // Whether operand `oid` traces via single-def `RV_USE` chains to scalar local `target_sc` (when
+    // `target_sc != NONE`), or to `target_arr[idx_loc]` / `target_arr[idx_const]` (when `target_arr != NONE`).
+    fn op_is_acc_base(
+        self: &Self,
+        b: &ir::CoreBody,
+        wcount: &Vector<u32>,
+        sdef: &Vector<u32>,
+        oid: u32,
+        target_sc: u32,
+        target_arr: u32,
+        idx_is_const: bool,
+        idx_val: u32,
+        depth: u32,
+    ) bool {
+        if depth > 12 {
+            return false;
+        }
+        let op = b.operand(oid);
+        if op.kind == ir::OP_CONST {
+            return false;
+        }
+        let pl = b.place(op.data);
+        if target_sc != NONE {
+            if pl.proj_len != 0 {
+                return false;
+            }
+            if pl.base == target_sc {
+                return true;
+            }
+            if pl.base as usize < wcount.len() && wcount[pl.base as usize] == 1 && sdef[pl.base as usize] != NONE {
+                let rv = b.rvalue(b.stmt(sdef[pl.base as usize]).rvalue);
+                if rv.kind == ir::RV_USE {
+                    return self.op_is_acc_base(
+                        b,
+                        wcount,
+                        sdef,
+                        rv.a,
+                        target_sc,
+                        target_arr,
+                        idx_is_const,
+                        idx_val,
+                        depth + 1,
+                    );
+                }
+            }
+            return false;
+        }
+        if target_arr != NONE {
+            if pl.proj_len == 1 && pl.base == target_arr {
+                let pj0 = b.proj(pl.proj_start);
+                if idx_is_const {
+                    return pj0.kind == ir::PJ_INDEX_CONST && pj0.data == idx_val;
+                }
+                if pj0.kind == ir::PJ_INDEX_OP {
+                    let iop = b.operand(pj0.data);
+                    if iop.kind != ir::OP_CONST && b.place(iop.data).proj_len == 0 {
+                        let il = self.resolve_copy_loc(b, wcount, sdef, b.place(iop.data).base);
+                        return il == idx_val;
+                    }
+                }
+                return false;
+            }
+            if pl.proj_len == 0 && pl.base as usize < wcount.len() && wcount[pl.base as usize] == 1 && sdef[pl.base as usize] != NONE {
+                let rv = b.rvalue(b.stmt(sdef[pl.base as usize]).rvalue);
+                if rv.kind == ir::RV_USE {
+                    return self.op_is_acc_base(
+                        b,
+                        wcount,
+                        sdef,
+                        rv.a,
+                        target_sc,
+                        target_arr,
+                        idx_is_const,
+                        idx_val,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+        return false;
+    }
+
+    // Whether operand `oid` is provably non-negative inside loop `h` (always true for unsigned types, or
+    // non-negative constants / unsigned casts / loop-invariant terms proved `>= 0` under `body_pc`).
+    fn loop_expr_nonneg(
+        self: &mut Self,
+        b: &ir::CoreBody,
+        entry_state: &Vector<u32>,
+        body_pc: &Vector<u32>,
+        wcount: &Vector<u32>,
+        sdef: &Vector<u32>,
+        oid: u32,
+        depth: u32,
+    ) bool {
+        if depth > 12 {
+            return false;
+        }
+        let op = b.operand(oid);
+        let (ow, osg) = self.ty_of(b.module, op.ty);
+        if ow > W_BOOL && ow <= 64 && !exact_w(ow) && !osg {
+            return true;
+        }
+        if op.kind == ir::OP_CONST {
+            let c = self.constant(b, b.module, op.data, op.ty);
+            if self.tm.is_int(c) {
+                let wc = self.widened(c, W_INT, true);
+                return wc != NONE && self.holds_within(
+                    body_pc,
+                    self.tm.cmp(T_LE, self.tm.int(Num::zero(), W_INT, true), wc),
+                    FACT_STEPS,
+                );
+            }
+            return false;
+        }
+        let pl = b.place(op.data);
+        if pl.proj_len != 0 || pl.base as usize >= wcount.len() {
+            return false;
+        }
+        if wcount[pl.base as usize] == 0 {
+            let v = entry_state[pl.base as usize];
+            if v != NONE && self.tm.is_int(v) {
+                let wv = self.widened(v, W_INT, true);
+                return wv != NONE && self.holds_within(
+                    body_pc,
+                    self.tm.cmp(T_LE, self.tm.int(Num::zero(), W_INT, true), wv),
+                    FACT_STEPS,
+                );
+            }
+            return false;
+        }
+        if wcount[pl.base as usize] == 1 && sdef[pl.base as usize] != NONE {
+            let rv = b.rvalue(b.stmt(sdef[pl.base as usize]).rvalue);
+            if rv.kind == ir::RV_USE {
+                return self.loop_expr_nonneg(b, entry_state, body_pc, wcount, sdef, rv.a, depth + 1);
+            }
+            if rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC as u32 {
+                let (sw, ssg) = self.ty_of(b.module, b.operand(rv.a).ty);
+                if sw > W_BOOL && sw <= 64 && !exact_w(sw) && !ssg {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Symbolic `W_INT` upper bound `K` on the per-iteration non-negative increment `e` of an additive
+    // accumulator `base = base + e` (scalar `target_sc` or fixed-array element `target_arr[idx]`).
+    fn acc_step_ub(
+        self: &mut Self,
+        b: &ir::CoreBody,
+        entry_state: &Vector<u32>,
+        body_pc: &Vector<u32>,
+        wcount: &Vector<u32>,
+        sdef: &Vector<u32>,
+        cdef: &Vector<u32>,
+        loc_ub: &Map<u32, u32>,
+        sid: u32,
+        target_sc: u32,
+        target_arr: u32,
+        idx_is_const: bool,
+        idx_val: u32,
+        depth: u32,
+    ) u32 {
+        if depth > 12 || sid == NONE {
+            return NONE;
+        }
+        let rv = b.rvalue(b.stmt(sid).rvalue);
+        if rv.kind == ir::RV_USE {
+            let op = b.operand(rv.a);
+            if op.kind == ir::OP_CONST {
+                return NONE;
+            }
+            let pl = b.place(op.data);
+            if pl.proj_len == 0 && pl.base as usize < wcount.len() && wcount[pl.base as usize] == 1 && sdef[pl.base as usize] != NONE {
+                return self.acc_step_ub(
+                    b,
+                    entry_state,
+                    body_pc,
+                    wcount,
+                    sdef,
+                    cdef,
+                    loc_ub,
+                    sdef[pl.base as usize],
+                    target_sc,
+                    target_arr,
+                    idx_is_const,
+                    idx_val,
+                    depth + 1,
+                );
+            }
+            return NONE;
+        }
+        if rv.kind == ir::RV_BINARY && rv.c == tt::TokenType::Plus as u8 {
+            if self.op_is_acc_base(b, wcount, sdef, rv.a, target_sc, target_arr, idx_is_const, idx_val, 0) {
+                if self.loop_expr_nonneg(b, entry_state, body_pc, wcount, sdef, rv.b, 0) {
+                    return self.loop_expr_ub(b, entry_state, body_pc, wcount, sdef, cdef, loc_ub, rv.b, 0);
+                }
+            }
+            if self.op_is_acc_base(b, wcount, sdef, rv.b, target_sc, target_arr, idx_is_const, idx_val, 0) {
+                if self.loop_expr_nonneg(b, entry_state, body_pc, wcount, sdef, rv.a, 0) {
+                    return self.loop_expr_ub(b, entry_state, body_pc, wcount, sdef, cdef, loc_ub, rv.a, 0);
+                }
+            }
+        }
+        return NONE;
+    }
+
+    // Infer sound loop invariants at header `h` after `havoc_write` and `mem_event`:
+    // 1. Permuted slice-length invariants (`prev.len() == curr.len() == L0`).
+    // 2. Inductive difference bounds (`l <= v0 + c * (j - lo)`) for counted range loops.
+    // 3. Non-circular buffer element upper-bound summaries (`view_ub`) for `SliceMut<T>` loops, plus
+    //    bounded scalar locals (`diag = prev[j + 1]`) read from those views.
+    fn infer_loop_facts(
+        self: &mut Self,
+        b: &ir::CoreBody,
+        h: u32,
+        rg: u32,
+        lo: u32,
+        hi: u32,
+        lmem: &Vector<u32>,
+        entry_state: &Vector<u32>,
+        entry_pc: &Vector<u32>,
+        path: &mut Path,
+        event: bool,
+    ) {
+        let lblocks = self.fx.lblocks.clone();
+        let nl = b.locals_len();
+        let mut st_live = Vector::<bool>::with_capacity(nl);
+        st_live.resize_default(nl);
+        let mut slice_bad = Vector::<bool>::with_capacity(nl);
+        slice_bad.resize_default(nl);
+        let mut bad_sc = Vector::<bool>::with_capacity(nl);
+        bad_sc.resize_default(nl);
+        let mut arr_bad = Vector::<bool>::with_capacity(nl);
+        arr_bad.resize_default(nl);
+        let mut arr_wcount = Vector::<u32>::with_capacity(nl);
+        arr_wcount.resize_default(nl);
+        let mut arr_wsid = Vector::<u32>::with_capacity(nl);
+        arr_wsid.assign_fill(nl, NONE);
+        let mut arr_widx_kind = Vector::<u8>::with_capacity(nl);
+        arr_widx_kind.resize_default(nl);
+        let mut arr_widx_val = Vector::<u32>::with_capacity(nl);
+        arr_widx_val.assign_fill(nl, NONE);
+        let mut wcount = Vector::<u32>::with_capacity(nl);
+        wcount.resize_default(nl);
+        let mut sdef = Vector::<u32>::with_capacity(nl);
+        sdef.assign_fill(nl, NONE);
+        let mut cdef = Vector::<u32>::with_capacity(nl);
+        cdef.assign_fill(nl, NONE);
+        let mut slice_srcs = Map::<u32, Vector<u32>>::new();
+        for l in 0..nl {
+            if self.is_mem[l] || lmem.contains(&(l as u32)) {
+                slice_bad.set(l, true);
+                bad_sc.set(l, true);
+                arr_bad.set(l, true);
+            }
+        }
+        let mut has_nested = false;
+        // Scan all non-contract blocks of loop `h` once.
+        for j in 0..lblocks.len() {
+            let bi = lblocks[j];
+            if bi != h && self.fx.is_header(bi) {
+                has_nested = true;
+            }
+            if ir::in_blocks(&self.cblocks, bi) {
+                continue;
+            }
+            let bb = b.block(bi);
+            for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+                let st = b.stmt(sid);
+                if st.kind == ir::ST_STORAGE_LIVE && st.a as usize < nl {
+                    st_live.set(st.a as usize, true);
+                    continue;
+                }
+                if st.kind != ir::ST_ASSIGN {
+                    continue;
+                }
+                let pl = b.place(st.place);
+                let rv = b.rvalue(st.rvalue);
+                if rv.kind == ir::RV_REF && rv.b != 0 && !self.slice_elem_ref.contains_key(&sid) || rv.kind == ir::RV_ADDR {
+                    let rb = b.place(rv.a).base as usize;
+                    if rb < nl {
+                        slice_bad.set(rb, true);
+                        bad_sc.set(rb, true);
+                        arr_bad.set(rb, true);
+                    }
+                }
+                if pl.proj_len != 0 {
+                    if pl.base as usize < nl {
+                        let pb = pl.base as usize;
+                        let pj0 = b.proj(pl.proj_start);
+                        let (is_sl, is_mut, _em, _et) = self.slice_ty_info(b.module, self.loc_ty(b, pb));
+                        let sl_elem_w = pl.proj_len == 1 && is_sl && is_mut && (pj0.kind == ir::PJ_INDEX_OP || pj0.kind == ir::PJ_INDEX_CONST);
+                        if !sl_elem_w {
+                            slice_bad.set(pb, true);
+                        }
+                        bad_sc.set(pb, true);
+                        if pl.proj_len == 1 && (pj0.kind == ir::PJ_INDEX_OP || pj0.kind == ir::PJ_INDEX_CONST) && !arr_bad[pb] {
+                            let (am, at) = self.resolve(b.module, self.loc_ty(b, pb));
+                            if self.ast_of(am).type_at(at).kind == TypeKind::TYPE_ARRAY {
+                                arr_wcount.set(pb, arr_wcount[pb] + 1);
+                                if arr_wcount[pb] == 1 {
+                                    arr_wsid.set(pb, sid);
+                                } else {
+                                    arr_wsid.set(pb, NONE);
+                                }
+                                let (ik, iv) = if pj0.kind == ir::PJ_INDEX_CONST {
+                                    (2u8, pj0.data)
+                                } else {
+                                    let iop = b.operand(pj0.data);
+                                    if iop.kind != ir::OP_CONST && b.place(iop.data).proj_len == 0 {
+                                        (1u8, b.place(iop.data).base)
+                                    } else {
+                                        (3u8, NONE)
+                                    }
+                                };
+                                if ik == 3 {
+                                    arr_bad.set(pb, true);
+                                } else if arr_widx_kind[pb] == 0 {
+                                    arr_widx_kind.set(pb, ik);
+                                    arr_widx_val.set(pb, iv);
+                                } else if arr_widx_kind[pb] != ik || arr_widx_val[pb] != iv {
+                                    arr_widx_kind.set(pb, 3);
+                                    arr_widx_val.set(pb, NONE);
+                                }
+                            } else {
+                                arr_bad.set(pb, true);
+                            }
+                        } else {
+                            arr_bad.set(pb, true);
+                        }
+                    }
+                    continue;
+                }
+                let lb = pl.base as usize;
+                if lb >= nl {
+                    continue;
+                }
+                arr_bad.set(lb, true);
+                wcount.set(lb, wcount[lb] + 1);
+                if wcount[lb] == 1 {
+                    sdef.set(lb, sid);
+                } else {
+                    sdef.set(lb, NONE);
+                    cdef.set(lb, NONE);
+                }
+                let (is_sl, _is_m, _em, _et) = self.slice_ty_info(b.module, self.loc_ty(b, lb));
+                if is_sl {
+                    if rv.kind == ir::RV_USE {
+                        let op = b.operand(rv.a);
+                        if op.kind != ir::OP_CONST && b.place(op.data).proj_len == 0 {
+                            let src = b.place(op.data).base;
+                            if let Some(vs) = slice_srcs.get_mut(&pl.base) {
+                                if !vs.contains(&src) {
+                                    vs.push(src);
+                                }
+                            } else {
+                                let mut vs = Vector::<u32>::new();
+                                vs.push(src);
+                                slice_srcs.insert(pl.base, vs);
+                            }
+                        } else {
+                            slice_bad.set(lb, true);
+                        }
+                    } else {
+                        slice_bad.set(lb, true);
+                    }
+                }
+            }
+            let t = bb.term;
+            if t.kind == ir::TM_CALL || t.kind == ir::TM_DROP {
+                for q in t.dests_start..t.dests_start + t.dests_len {
+                    let dpl = b.place(b.dest_arg(q as usize));
+                    let db = dpl.base as usize;
+                    if db < nl {
+                        slice_bad.set(db, true);
+                        arr_bad.set(db, true);
+                        if dpl.proj_len != 0 {
+                            bad_sc.set(db, true);
+                        } else {
+                            wcount.set(db, wcount[db] + 1);
+                            if wcount[db] == 1 && t.kind == ir::TM_CALL && t.dests_len == 1 {
+                                cdef.set(db, bi);
+                            } else {
+                                sdef.set(db, NONE);
+                                cdef.set(db, NONE);
+                            }
+                        }
+                    }
+                }
+                if t.kind == ir::TM_CALL && !self.is_ghost(t.callee) && self.sq_kind(b, b.module, &t) == 0 {
+                    for q in 0..t.args_len {
+                        let op = b.operand(b.oper_arg((t.args_start + q) as usize));
+                        if op.kind != ir::OP_CONST && self.autoref(b, b.module, &t, q) && !self.shared_read(b, &t, q) && !self.cell_read(
+                            b,
+                            &t,
+                            q,
+                        ) {
+                            let ab = b.place(op.data).base as usize;
+                            if ab < nl {
+                                slice_bad.set(ab, true);
+                                bad_sc.set(ab, true);
+                                arr_bad.set(ab, true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Pass 1: Permuted slice-length loop invariants.
+        let mut slice_origins = Map::<u32, Vector<u32>>::new();
+        for l in 0..nl {
+            let lu = l as u32;
+            let (is_sl, _is_m, _em, _et) = self.slice_ty_info(b.module, self.loc_ty(b, l));
+            if !is_sl || slice_bad[l] || path.state[l] == NONE {
+                continue;
+            }
+            if !slice_srcs.contains_key(&lu) {
+                if entry_state[l] != NONE && !st_live[l] {
+                    let mut orig = Vector::<u32>::new();
+                    orig.push(lu);
+                    slice_origins.insert(lu, orig);
+                }
+                continue;
+            }
+            // Close copy sources backward.
+            let mut group = Vector::<u32>::new();
+            group.push(lu);
+            let mut gi: usize = 0;
+            let mut ok = true;
+            while gi < group.len() {
+                let u = group[gi];
+                gi += 1;
+                let (usl, _um, _uem, _uet) = self.slice_ty_info(b.module, self.loc_ty(b, u as usize));
+                if !usl || slice_bad[u as usize] {
+                    ok = false;
+                    break;
+                }
+                if let Some(srcs) = slice_srcs.get(&u) {
+                    for q in 0..srcs.len() {
+                        if !group.contains(&srcs[q]) {
+                            group.push(srcs[q]);
+                        }
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let mut orig = Vector::<u32>::new();
+            for q in 0..group.len() {
+                let u = group[q];
+                if st_live[u as usize] {
+                    if !slice_srcs.contains_key(&u) {
+                        ok = false;
+                        break;
+                    }
+                } else if entry_state[u as usize] == NONE {
+                    ok = false;
+                    break;
+                } else {
+                    orig.push(u);
+                }
+            }
+            if !ok || orig.len() == 0 {
+                continue;
+            }
+            let l0 = self.sq1(SQ_SLEN, entry_state[orig[0] as usize], self.pw, false);
+            for q in 1..orig.len() {
+                let lq = self.sq1(SQ_SLEN, entry_state[orig[q] as usize], self.pw, false);
+                if lq != l0 && !self.holds_within(entry_pc, self.tm.cmp(T_EQ, lq, l0), SPLIT_STEPS) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let ln = self.sq1(SQ_SLEN, path.state[l], self.pw, false);
+                path.pc.push(self.tm.cmp(T_EQ, ln, l0));
+                slice_origins.insert(lu, orig);
+            }
+        }
+        // Pass 2: Inductive difference bounds `l <= v0 + c * (j - lo)` for counted range loops.
+        let mut loc_ub = Map::<u32, u32>::new();
+        let mut body_pc = entry_pc.clone();
+        let mut excl = false;
+        if rg != NONE && self.tm.is_int(lo) && hi != NONE && self.tm.is_int(hi) {
+            excl = self.range_exclusive(b, rg);
+            let r = b.ranges[rg as usize];
+            let j_new = self.local_val(b, b.module, &mut path.state, r.ind);
+            let wlo = self.widened(lo, W_INT, true);
+            let whi = self.widened(hi, W_INT, true);
+            let wj = self.widened(j_new, W_INT, true);
+            if wlo != NONE && whi != NONE && wj != NONE {
+                body_pc.push(self.tm.cmp(pick(excl, T_LT, T_LE), wlo, whi));
+                let ind_ub = if excl {
+                    self.tm.arith(T_SUB, whi, self.tm.int(Num::one(), W_INT, true), W_INT, true)
+                } else {
+                    whi
+                };
+                loc_ub.insert(r.ind, ind_ub);
+                let diff_hi = self.tm.arith(T_SUB, whi, wlo, W_INT, true);
+                let span = if excl {
+                    diff_hi
+                } else {
+                    self.tm.arith(T_ADD, diff_hi, self.tm.int(Num::one(), W_INT, true), W_INT, true)
+                };
+                let runs = self.tm.cmp(pick(excl, T_LT, T_LE), wlo, whi);
+                for l in 0..nl {
+                    let lu = l as u32;
+                    if lu == r.ind || bad_sc[l] || wcount[l] != 1 || entry_state[l] == NONE || path.state[l] == NONE {
+                        continue;
+                    }
+                    let (lw, lsg) = self.ty_of(b.module, self.loc_ty(b, l));
+                    if lw <= W_BOOL || lw > 64 || exact_w(lw) {
+                        continue;
+                    }
+                    let (ok, c) = self.step_bound_def(b, &wcount, &sdef, &cdef, sdef[l], cdef[l], lu, lw, lsg, 0);
+                    let v0 = entry_state[l];
+                    let lv = path.state[l];
+                    if !self.tm.is_int(v0) || !self.tm.is_int(lv) {
+                        continue;
+                    }
+                    let wv0 = self.widened(v0, W_INT, true);
+                    let wlv = self.widened(lv, W_INT, true);
+                    if wv0 == NONE || wlv == NONE {
+                        continue;
+                    }
+                    let (rlo, rhi) = Terms::range(lw, lsg);
+                    if ok && c >= 0 && c <= 1024 {
+                        let max_v = if c == 0 {
+                            wv0
+                        } else if c == 1 {
+                            self.tm.arith(T_ADD, wv0, span, W_INT, true)
+                        } else {
+                            let cs = self.tm.arith(T_MUL, self.tm.int(wide(c), W_INT, true), span, W_INT, true);
+                            self.tm.arith(T_ADD, wv0, cs, W_INT, true)
+                        };
+                        let fits = self.implied(runs, self.tm.cmp(T_LE, max_v, self.tm.int(rhi, W_INT, true)));
+                        if !self.holds_within(entry_pc, fits, FACT_STEPS) {
+                            continue;
+                        }
+                        let bound_j = if c == 0 {
+                            wv0
+                        } else {
+                            let dj = self.tm.arith(T_SUB, wj, wlo, W_INT, true);
+                            if c == 1 {
+                                self.tm.arith(T_ADD, wv0, dj, W_INT, true)
+                            } else {
+                                let cj = self.tm.arith(T_MUL, self.tm.int(wide(c), W_INT, true), dj, W_INT, true);
+                                self.tm.arith(T_ADD, wv0, cj, W_INT, true)
+                            }
+                        };
+                        path.pc.push(self.tm.cmp(T_LE, wlv, bound_j));
+                        loc_ub.insert(lu, max_v);
+                        if sdef[l] != NONE {
+                            let srv = b.rvalue(b.stmt(sdef[l]).rvalue);
+                            if srv.kind == ir::RV_USE {
+                                let sop = b.operand(srv.a);
+                                if sop.kind != ir::OP_CONST && b.place(sop.data).proj_len == 0 {
+                                    let rhs_l = b.place(sop.data).base;
+                                    if !loc_ub.contains_key(&rhs_l) {
+                                        loc_ub.insert(rhs_l, max_v);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if !has_nested && sdef[l] != NONE {
+                        let step_k = self.acc_step_ub(
+                            b,
+                            entry_state,
+                            &body_pc,
+                            &wcount,
+                            &sdef,
+                            &cdef,
+                            &loc_ub,
+                            sdef[l],
+                            lu,
+                            NONE,
+                            false,
+                            NONE,
+                            0,
+                        );
+                        if step_k != NONE {
+                            let ks = self.tm.arith(T_MUL, step_k, span, W_INT, true);
+                            let max_v = self.tm.arith(T_ADD, wv0, ks, W_INT, true);
+                            let k_nn = self.tm.cmp(T_LE, self.tm.int(Num::zero(), W_INT, true), step_k);
+                            let hi_ok = self.tm.cmp(T_LE, max_v, self.tm.int(rhi, W_INT, true));
+                            let lo_ok = self.tm.cmp(T_LE, self.tm.int(rlo, W_INT, true), wv0);
+                            let fits = self.implied(runs, self.tm.and(k_nn, self.tm.and(hi_ok, lo_ok)));
+                            if self.holds_within(entry_pc, fits, FACT_STEPS) {
+                                let dj = self.tm.arith(T_SUB, wj, wlo, W_INT, true);
+                                let bound_j = self.tm.arith(
+                                    T_ADD,
+                                    wv0,
+                                    self.tm.arith(T_MUL, step_k, dj, W_INT, true),
+                                    W_INT,
+                                    true,
+                                );
+                                path.pc.push(self.tm.cmp(T_LE, wlv, bound_j));
+                                path.pc.push(self.tm.cmp(T_LE, wv0, wlv));
+                                loc_ub.insert(lu, max_v);
+                            }
+                        }
+                    }
+                }
+                // Pass 2b: Local fixed-size array framing (`a[i] == a_entry[i]` when loop `i` writes only
+                // `a[i]`) and bounded-step element accumulator (`a[idx] <= a_entry[idx] + K * (j - lo)`).
+                for l in 0..nl {
+                    let lu = l as u32;
+                    if arr_bad[l] || arr_wcount[l] == 0 || entry_state[l] == NONE || path.state[l] == NONE {
+                        continue;
+                    }
+                    let (am, at) = self.resolve(b.module, self.loc_ty(b, l));
+                    let ay = *self.ast_of(am).type_at(at);
+                    if ay.kind != TypeKind::TYPE_ARRAY {
+                        continue;
+                    }
+                    let (ew, esg) = self.ty_of(am, ay.as_data.arr.elem);
+                    if ew <= W_BOOL || ew > 64 || exact_w(ew) {
+                        continue;
+                    }
+                    // Check whether every indexed write to `lu` in `lblocks` uses the loop induction var `r.ind`.
+                    let mut all_ind = arr_widx_kind[l] == 1 && self.resolve_copy_loc(b, &wcount, &sdef, arr_widx_val[l]) == r.ind;
+                    if !all_ind && arr_widx_kind[l] == 3 {
+                        // Multiple write sites with different temp locals that all copy `r.ind`.
+                        all_ind = true;
+                        for j in 0..lblocks.len() {
+                            let bi = lblocks[j];
+                            if ir::in_blocks(&self.cblocks, bi) {
+                                continue;
+                            }
+                            let bb = b.block(bi);
+                            for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+                                let st = b.stmt(sid);
+                                if st.kind != ir::ST_ASSIGN {
+                                    continue;
+                                }
+                                let pl = b.place(st.place);
+                                if pl.base != lu || pl.proj_len != 1 {
+                                    continue;
+                                }
+                                let pj0 = b.proj(pl.proj_start);
+                                if pj0.kind != ir::PJ_INDEX_OP {
+                                    all_ind = false;
+                                    break;
+                                }
+                                let iop = b.operand(pj0.data);
+                                if iop.kind == ir::OP_CONST || b.place(iop.data).proj_len != 0 || self.resolve_copy_loc(
+                                    b,
+                                    &wcount,
+                                    &sdef,
+                                    b.place(iop.data).base,
+                                ) != r.ind {
+                                    all_ind = false;
+                                    break;
+                                }
+                            }
+                            if !all_ind {
+                                break;
+                            }
+                        }
+                    }
+                    if all_ind {
+                        let key_i = self.index_key(j_new);
+                        let v_ent = self.sel(entry_state[l], key_i, ew, esg);
+                        let v_hdr = self.sel(path.state[l], key_i, ew, esg);
+                        path.pc.push(self.tm.cmp(T_EQ, v_hdr, v_ent));
+                    }
+                    // Single invariant-indexed element accumulator `a[idx] = a[idx] + e` with `0 <= e <= K`.
+                    if !has_nested && arr_wcount[l] == 1 && arr_wsid[l] != NONE && (arr_widx_kind[l] == 1 || arr_widx_kind[l] == 2) {
+                        let is_c = arr_widx_kind[l] == 2;
+                        let mut iv = arr_widx_val[l];
+                        let mut key_idx = NONE;
+                        if is_c {
+                            key_idx = self.tm.int(wide(iv), 64, false);
+                        } else {
+                            iv = self.resolve_copy_loc(b, &wcount, &sdef, iv);
+                            if iv as usize < nl && wcount[iv as usize] == 0 && !bad_sc[iv as usize] && entry_state[iv as usize] != NONE {
+                                key_idx = self.index_key(entry_state[iv as usize]);
+                            }
+                        }
+                        if key_idx != NONE {
+                            let step_k = self.acc_step_ub(
+                                b,
+                                entry_state,
+                                &body_pc,
+                                &wcount,
+                                &sdef,
+                                &cdef,
+                                &loc_ub,
+                                arr_wsid[l],
+                                NONE,
+                                lu,
+                                is_c,
+                                iv,
+                                0,
+                            );
+                            if step_k != NONE {
+                                let v0 = self.sel(entry_state[l], key_idx, ew, esg);
+                                let lv = self.sel(path.state[l], key_idx, ew, esg);
+                                if self.tm.is_int(v0) && self.tm.is_int(lv) {
+                                    let wv0 = self.widened(v0, W_INT, true);
+                                    let wlv = self.widened(lv, W_INT, true);
+                                    if wv0 != NONE && wlv != NONE {
+                                        let (rlo, rhi) = Terms::range(ew, esg);
+                                        let ks = self.tm.arith(T_MUL, step_k, span, W_INT, true);
+                                        let max_v = self.tm.arith(T_ADD, wv0, ks, W_INT, true);
+                                        let k_nn = self.tm.cmp(T_LE, self.tm.int(Num::zero(), W_INT, true), step_k);
+                                        let hi_ok = self.tm.cmp(T_LE, max_v, self.tm.int(rhi, W_INT, true));
+                                        let lo_ok = self.tm.cmp(T_LE, self.tm.int(rlo, W_INT, true), wv0);
+                                        let fits = self.implied(runs, self.tm.and(k_nn, self.tm.and(hi_ok, lo_ok)));
+                                        if self.holds_within(entry_pc, fits, FACT_STEPS) {
+                                            let dj = self.tm.arith(T_SUB, wj, wlo, W_INT, true);
+                                            let bound_j = self.tm.arith(
+                                                T_ADD,
+                                                wv0,
+                                                self.tm.arith(T_MUL, step_k, dj, W_INT, true),
+                                                W_INT,
+                                                true,
+                                            );
+                                            path.pc.push(self.tm.cmp(T_LE, wlv, bound_j));
+                                            path.pc.push(self.tm.cmp(T_LE, wv0, wlv));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Pass 3: Non-circular buffer element upper-bound summary (`view_ub`) for `SliceMut<T>` loops.
+        let ep1 = path.state[path.state.len() - 1];
+        if event {
+            let mut only_slice_writes = true;
+            let mut elem_w: u16 = 0;
+            let mut elem_sg = false;
+            let mut ref_slice = Map::<u32, u32>::new();
+            let mut stores = Vector::<u32>::new();
+            for j in 0..lblocks.len() {
+                let bi = lblocks[j];
+                if ir::in_blocks(&self.cblocks, bi) {
+                    continue;
+                }
+                let bb = b.block(bi);
+                let t = bb.term;
+                if t.kind == ir::TM_DROP {
+                    only_slice_writes = false;
+                    break;
+                }
+                if t.kind == ir::TM_CALL {
+                    let k = self.sq_kind(b, b.module, &t);
+                    let quiet = k == VK_LEN || k == VK_SPTR || k == VK_SLEN || k == VK_INDEX || k == VK_SINDEX || k == VK_SHARE || k == VK_RANGE || k == SQ_VIEW;
+                    let ghost = self.is_ghost(t.callee);
+                    let st_w = (self.has_st_inv || self.st_list.len() != 0) && self.may_write_static(b, &t);
+                    let pure = !ghost && !self.may_write(b, &t) && !st_w;
+                    if k == VK_SINDEX_MUT {
+                        if t.dests_len != 1 || t.args_len < 2 {
+                            only_slice_writes = false;
+                            break;
+                        }
+                        let dpl = b.place(b.dest_arg(t.dests_start as usize));
+                        let op0 = b.operand(b.oper_arg(t.args_start as usize));
+                        if dpl.proj_len != 0 || op0.kind == ir::OP_CONST || b.place(op0.data).proj_len != 0 {
+                            only_slice_writes = false;
+                            break;
+                        }
+                        let mut sl = b.place(op0.data).base;
+                        if sl as usize < sdef.len() && sdef[sl as usize] != NONE {
+                            let r0 = b.rvalue(b.stmt(sdef[sl as usize]).rvalue);
+                            if r0.kind == ir::RV_REF && b.place(r0.a).proj_len == 0 {
+                                sl = b.place(r0.a).base;
+                            }
+                        }
+                        let (is_sl, is_mut, em, et) = self.slice_ty_info(b.module, self.loc_ty(b, sl as usize));
+                        if !is_sl || !is_mut || et == TYPE_NONE {
+                            only_slice_writes = false;
+                            break;
+                        }
+                        let (ew, esg) = self.ty_of(em, et);
+                        if ew <= W_BOOL || ew > 64 || exact_w(ew) {
+                            only_slice_writes = false;
+                            break;
+                        }
+                        if elem_w == 0 {
+                            elem_w = ew;
+                            elem_sg = esg;
+                        } else if elem_w != ew || elem_sg != esg {
+                            only_slice_writes = false;
+                            break;
+                        }
+                        ref_slice.insert(dpl.base, sl);
+                    } else if !(quiet || ghost || pure) {
+                        only_slice_writes = false;
+                        break;
+                    }
+                }
+            }
+            if only_slice_writes {
+                for j in 0..lblocks.len() {
+                    let bi = lblocks[j];
+                    if ir::in_blocks(&self.cblocks, bi) {
+                        continue;
+                    }
+                    let bb = b.block(bi);
+                    for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+                        let st = b.stmt(sid);
+                        if st.kind != ir::ST_ASSIGN {
+                            continue;
+                        }
+                        let rv = b.rvalue(st.rvalue);
+                        let simd_w = rv.kind == ir::RV_SIMD && (ir::simd_op(rv.c).effect == ir::SM_WRITE || ir::simd_op(
+                            rv.c,
+                        ).effect == ir::SM_WRITE_LANES);
+                        if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE) || simd_w {
+                            only_slice_writes = false;
+                            break;
+                        }
+                        let pl = b.place(st.place);
+                        if self.has_deref(b, &pl, 0) {
+                            if pl.proj_len == 1 && b.proj(pl.proj_start).kind == ir::PJ_DEREF {
+                                let mut rb = pl.base;
+                                let mut hop: u32 = 0;
+                                while hop < 8 && !ref_slice.contains_key(&rb) && rb as usize < sdef.len() && sdef[rb as usize] != NONE {
+                                    let rr = b.rvalue(b.stmt(sdef[rb as usize]).rvalue);
+                                    if rr.kind == ir::RV_USE {
+                                        let rop = b.operand(rr.a);
+                                        if rop.kind != ir::OP_CONST && b.place(rop.data).proj_len == 0 {
+                                            rb = b.place(rop.data).base;
+                                            hop += 1;
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
+                                if ref_slice.contains_key(&rb) {
+                                    stores.push(sid);
+                                } else {
+                                    only_slice_writes = false;
+                                    break;
+                                }
+                            } else {
+                                only_slice_writes = false;
+                                break;
+                            }
+                        } else if pl.proj_len == 1 && (b.proj(pl.proj_start).kind == ir::PJ_INDEX_OP || b.proj(
+                            pl.proj_start,
+                        ).kind == ir::PJ_INDEX_CONST) {
+                            let (is_sl, is_mut, em, et) = self.slice_ty_info(b.module, self.loc_ty(b, pl.base as usize));
+                            if is_sl && is_mut && et != TYPE_NONE {
+                                let (ew, esg) = self.ty_of(em, et);
+                                if ew <= W_BOOL || ew > 64 || exact_w(ew) {
+                                    only_slice_writes = false;
+                                    break;
+                                }
+                                if elem_w == 0 {
+                                    elem_w = ew;
+                                    elem_sg = esg;
+                                } else if elem_w != ew || elem_sg != esg {
+                                    only_slice_writes = false;
+                                    break;
+                                }
+                                stores.push(sid);
+                            }
+                        }
+                    }
+                    if !only_slice_writes {
+                        break;
+                    }
+                }
+            }
+            if only_slice_writes && elem_w != 0 && stores.len() > 0 {
+                // Enrich `loc_ub` with inner `RangeLoop` induction variables and Proof-2 recurrences
+                // initialized once in `h \ inner` and stepped once inside `inner`.
+                for r2 in 0..b.ranges.len() {
+                    let rg2 = b.ranges[r2];
+                    if rg2.head == h || !lblocks.contains(&rg2.head) {
+                        continue;
+                    }
+                    self.fx.loop_scan(rg2.head);
+                    let in_blks = self.fx.lblocks.clone();
+                    let excl2 = self.range_exclusive(b, r2 as u32);
+                    // Inner loop upper bound `hi2`.
+                    let mut hi2 = NONE;
+                    let ity2 = b.local(rg2.ind).ty;
+                    if rg2.end_pl != ir::IR_NONE {
+                        let epl = b.place(rg2.end_pl);
+                        if epl.proj_len == 0 {
+                            let el = epl.base as usize;
+                            if el < wcount.len() && wcount[el] == 0 && entry_state[el] != NONE && self.tm.is_int(
+                                entry_state[el],
+                            ) {
+                                hi2 = self.widened(entry_state[el], W_INT, true);
+                            } else if el < wcount.len() && wcount[el] == 1 {
+                                hi2 = self.loop_def_ub(
+                                    b,
+                                    entry_state,
+                                    &body_pc,
+                                    &wcount,
+                                    &sdef,
+                                    &cdef,
+                                    &loc_ub,
+                                    sdef[el],
+                                    cdef[el],
+                                    0,
+                                );
+                            }
+                        }
+                    } else if rg2.end_k != ir::IR_NONE {
+                        let c = self.constant(b, b.module, rg2.end_k, ity2);
+                        if self.tm.is_int(c) {
+                            hi2 = self.widened(c, W_INT, true);
+                        }
+                    }
+                    if hi2 == NONE {
+                        continue;
+                    }
+                    // Inner loop lower bound `lo2`: find the init assignment to `rg2.ind` in `h \ in_blks`.
+                    let mut lo2 = NONE;
+                    let mut lo2_n: u32 = 0;
+                    for q in 0..lblocks.len() {
+                        let bi = lblocks[q];
+                        if ir::in_blocks(&self.cblocks, bi) || in_blks.contains(&bi) {
+                            continue;
+                        }
+                        let bb = b.block(bi);
+                        for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+                            let st = b.stmt(sid);
+                            if st.kind == ir::ST_ASSIGN && b.place(st.place).proj_len == 0 && b.place(st.place).base == rg2.ind {
+                                lo2_n += 1;
+                                let rv = b.rvalue(st.rvalue);
+                                if rv.kind == ir::RV_USE {
+                                    let op = b.operand(rv.a);
+                                    if op.kind == ir::OP_CONST {
+                                        let c = self.constant(b, b.module, op.data, op.ty);
+                                        if self.tm.is_int(c) {
+                                            lo2 = self.widened(c, W_INT, true);
+                                        }
+                                    } else if b.place(op.data).proj_len == 0 {
+                                        let lb = b.place(op.data).base as usize;
+                                        if lb < wcount.len() && wcount[lb] == 0 && entry_state[lb] != NONE && self.tm.is_int(
+                                            entry_state[lb],
+                                        ) {
+                                            lo2 = self.widened(entry_state[lb], W_INT, true);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if lo2_n != 1 || lo2 == NONE {
+                        continue;
+                    }
+                    if !loc_ub.contains_key(&rg2.ind) {
+                        let ind2_ub = if excl2 {
+                            self.tm.arith(T_SUB, hi2, self.tm.int(Num::one(), W_INT, true), W_INT, true)
+                        } else {
+                            hi2
+                        };
+                        loc_ub.insert(rg2.ind, ind2_ub);
+                    }
+                    // Build write tables scoped to `in_blks` and `h \ in_blks`.
+                    let mut in_wc = Vector::<u32>::with_capacity(nl);
+                    in_wc.resize_default(nl);
+                    let mut in_sd = Vector::<u32>::with_capacity(nl);
+                    in_sd.assign_fill(nl, NONE);
+                    let mut in_cd = Vector::<u32>::with_capacity(nl);
+                    in_cd.assign_fill(nl, NONE);
+                    let mut out_wc = Vector::<u32>::with_capacity(nl);
+                    out_wc.resize_default(nl);
+                    let mut out_sd = Vector::<u32>::with_capacity(nl);
+                    out_sd.assign_fill(nl, NONE);
+                    let mut out_cd = Vector::<u32>::with_capacity(nl);
+                    out_cd.assign_fill(nl, NONE);
+                    for q in 0..lblocks.len() {
+                        let bi = lblocks[q];
+                        if ir::in_blocks(&self.cblocks, bi) {
+                            continue;
+                        }
+                        let inside = in_blks.contains(&bi);
+                        let bb = b.block(bi);
+                        for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+                            let st = b.stmt(sid);
+                            if st.kind == ir::ST_ASSIGN && b.place(st.place).proj_len == 0 {
+                                let lb = b.place(st.place).base as usize;
+                                if lb < nl {
+                                    if inside {
+                                        in_wc.set(lb, in_wc[lb] + 1);
+                                        in_sd.set(lb, pick(in_wc[lb] == 1, sid, NONE));
+                                    } else {
+                                        out_wc.set(lb, out_wc[lb] + 1);
+                                        out_sd.set(lb, pick(out_wc[lb] == 1, sid, NONE));
+                                    }
+                                }
+                            }
+                        }
+                        let t = bb.term;
+                        if t.kind == ir::TM_CALL && t.dests_len == 1 {
+                            let dpl = b.place(b.dest_arg(t.dests_start as usize));
+                            if dpl.proj_len == 0 && dpl.base as usize < nl {
+                                let db = dpl.base as usize;
+                                if inside {
+                                    in_wc.set(db, in_wc[db] + 1);
+                                    in_cd.set(db, pick(in_wc[db] == 1, bi, NONE));
+                                } else {
+                                    out_wc.set(db, out_wc[db] + 1);
+                                    out_cd.set(db, pick(out_wc[db] == 1, bi, NONE));
+                                }
+                            }
+                        }
+                    }
+                    let diff2 = self.tm.arith(T_SUB, hi2, lo2, W_INT, true);
+                    let span2 = if excl2 {
+                        diff2
+                    } else {
+                        self.tm.arith(T_ADD, diff2, self.tm.int(Num::one(), W_INT, true), W_INT, true)
+                    };
+                    for l in 0..nl {
+                        let lu = l as u32;
+                        if lu == rg2.ind || bad_sc[l] || in_wc[l] != 1 || out_wc[l] != 1 || loc_ub.contains_key(&lu) {
+                            continue;
+                        }
+                        let (lw, lsg) = self.ty_of(b.module, self.loc_ty(b, l));
+                        if lw <= W_BOOL || lw > 64 || exact_w(lw) {
+                            continue;
+                        }
+                        let (ok_step, c) = self.step_bound_def(
+                            b,
+                            &in_wc,
+                            &in_sd,
+                            &in_cd,
+                            in_sd[l],
+                            in_cd[l],
+                            lu,
+                            lw,
+                            lsg,
+                            0,
+                        );
+                        if !ok_step || c < 0 || c > 1024 {
+                            continue;
+                        }
+                        let u_init = self.loop_def_ub(
+                            b,
+                            entry_state,
+                            &body_pc,
+                            &wcount,
+                            &sdef,
+                            &cdef,
+                            &loc_ub,
+                            out_sd[l],
+                            out_cd[l],
+                            0,
+                        );
+                        if u_init == NONE {
+                            continue;
+                        }
+                        let max_v = if c == 0 {
+                            u_init
+                        } else if c == 1 {
+                            self.tm.arith(T_ADD, u_init, span2, W_INT, true)
+                        } else {
+                            let cs = self.tm.arith(T_MUL, self.tm.int(wide(c), W_INT, true), span2, W_INT, true);
+                            self.tm.arith(T_ADD, u_init, cs, W_INT, true)
+                        };
+                        let (_rlo, rhi) = Terms::range(lw, lsg);
+                        let runs2 = self.tm.cmp(pick(excl2, T_LT, T_LE), lo2, hi2);
+                        let fits = self.implied(runs2, self.tm.cmp(T_LE, max_v, self.tm.int(rhi, W_INT, true)));
+                        if self.holds_within(&body_pc, fits, FACT_STEPS) {
+                            loc_ub.insert(lu, max_v);
+                            if in_sd[l] != NONE {
+                                let srv = b.rvalue(b.stmt(in_sd[l]).rvalue);
+                                if srv.kind == ir::RV_USE {
+                                    let sop = b.operand(srv.a);
+                                    if sop.kind != ir::OP_CONST && b.place(sop.data).proj_len == 0 {
+                                        let rhs_l = b.place(sop.data).base;
+                                        if !loc_ub.contains_key(&rhs_l) {
+                                            loc_ub.insert(rhs_l, max_v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.fx.lblocks = lblocks.clone();
+                // Bound every recorded store in loop `h`.
+                let mut cands = Vector::<u32>::new();
+                let mut all_stores_ok = true;
+                for q in 0..stores.len() {
+                    let u = self.loop_def_ub(
+                        b,
+                        entry_state,
+                        &body_pc,
+                        &wcount,
+                        &sdef,
+                        &cdef,
+                        &loc_ub,
+                        stores[q],
+                        NONE,
+                        0,
+                    );
+                    if u == NONE {
+                        all_stores_ok = false;
+                        break;
+                    }
+                    if !cands.contains(&u) {
+                        cands.push(u);
+                    }
+                }
+                if all_stores_ok && cands.len() > 0 {
+                    let ep0 = entry_state[entry_state.len() - 1];
+                    // Collect any existing `view_ub` bounds on candidate `SliceMut<T>` locals.
+                    let mut cands_sl = Vector::<u32>::new();
+                    for l in 0..nl {
+                        let lu = l as u32;
+                        let (is_sl, is_mut, em, et) = self.slice_ty_info(b.module, self.loc_ty(b, l));
+                        if !is_sl || !is_mut || et == TYPE_NONE || !slice_origins.contains_key(&lu) || path.state[l] == NONE {
+                            continue;
+                        }
+                        let (ew, esg) = self.ty_of(em, et);
+                        if ew != elem_w || esg != elem_sg {
+                            continue;
+                        }
+                        cands_sl.push(lu);
+                        if let Some(orig) = slice_origins.get(&lu) {
+                            for q in 0..orig.len() {
+                                let v0 = self.view_s(entry_state[orig[q] as usize], ep0);
+                                if let Some(ub0) = self.view_ub.get(&v0) {
+                                    if !cands.contains(ub0) {
+                                        cands.push(*ub0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if cands_sl.len() > 0 {
+                        // Pick a single dominating bound `dom_b` on `entry_pc`.
+                        let mut dom_b = NONE;
+                        for ci in 0..cands.len() {
+                            let cand = cands[ci];
+                            let mut dom = true;
+                            for cj in 0..cands.len() {
+                                if ci != cj && !self.holds_within(
+                                    entry_pc,
+                                    self.tm.cmp(T_LE, cands[cj], cand),
+                                    SPLIT_STEPS,
+                                ) {
+                                    dom = false;
+                                    break;
+                                }
+                            }
+                            if dom {
+                                dom_b = cand;
+                                break;
+                            }
+                        }
+                        if dom_b == NONE {
+                            // Combine incomparable bounds with `max`.
+                            let mut cur = cands[0];
+                            for ci in 1..cands.len() {
+                                cur = self.simd_minmax_lane(&mut path.pc, false, cur, cands[ci], W_INT, true);
+                            }
+                            dom_b = cur;
+                        }
+                        // Verify every entry origin of each candidate slice is `<= dom_b`, then bind `view_ub`.
+                        for si in 0..cands_sl.len() {
+                            let sl = cands_sl[si];
+                            let orig = slice_origins.get(&sl).unwrap().clone();
+                            let mut entry_ok = true;
+                            for q in 0..orig.len() {
+                                let sv0 = entry_state[orig[q] as usize];
+                                let v0 = self.view_s(sv0, ep0);
+                                if let Some(ub0) = self.view_ub.get(&v0) {
+                                    if *ub0 != dom_b && !self.holds_within(
+                                        entry_pc,
+                                        self.tm.cmp(T_LE, *ub0, dom_b),
+                                        FACT_STEPS,
+                                    ) {
+                                        entry_ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    // Skolem check on `entry_pc`: `0 <= k && k < len(v0) => v0[k] <= dom_b`.
+                                    // Try both `W_INT` (matches `Seq::view()` quantifiers) and `usize` (`Slice` quantifiers).
+                                    let z0 = self.tm.int(Num::zero(), W_INT, true);
+                                    let mut sk_ok = false;
+                                    for pass in 0..2 {
+                                        let sk = if pass == 0 {
+                                            self.tm.var(W_INT, true)
+                                        } else {
+                                            self.tm.var(self.pw, false)
+                                        };
+                                        let g0 = self.tm.cmp(T_LE, z0, sk);
+                                        let g1 = self.tm.cmp(T_LT, sk, self.seq_len(v0));
+                                        let el = self.seq_at(v0, sk, elem_w, elem_sg);
+                                        let wel = self.widened(el, W_INT, true);
+                                        if wel == NONE {
+                                            continue;
+                                        }
+                                        let mut pc2 = entry_pc.clone();
+                                        pc2.push(g0);
+                                        pc2.push(g1);
+                                        if self.holds_within(&pc2, self.tm.cmp(T_LE, wel, dom_b), FACT_STEPS) {
+                                            sk_ok = true;
+                                            break;
+                                        }
+                                    }
+                                    if !sk_ok {
+                                        entry_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if entry_ok {
+                                self.set_view_ub(path.state[sl as usize], ep1, elem_w, elem_sg, dom_b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.fx.lblocks = lblocks;
+        // Pass 4: Bounded scalar locals whose single write in `h` reads from a `view_ub`-bounded slice (e.g. `diag = up`).
+        for l in 0..nl {
+            let lu = l as u32;
+            if bad_sc[l] || wcount[l] != 1 || loc_ub.contains_key(&lu) || entry_state[l] == NONE || path.state[l] == NONE {
+                continue;
+            }
+            let (lw, lsg) = self.ty_of(b.module, self.loc_ty(b, l));
+            if lw <= W_BOOL || lw > 64 || exact_w(lw) {
+                continue;
+            }
+            let src_sl = self.slice_read_origin(b, &wcount, &sdef, &cdef, lu, 0);
+            if src_sl == NONE || src_sl as usize >= nl || path.state[src_sl as usize] == NONE {
+                continue;
+            }
+            let v1 = self.view_s(path.state[src_sl as usize], ep1);
+            if let Some(ub) = self.view_ub.get(&v1) {
+                let ub_t = *ub;
+                let v0 = entry_state[l];
+                let lv = path.state[l];
+                if self.tm.is_int(v0) && self.tm.is_int(lv) {
+                    let wv0 = self.widened(v0, W_INT, true);
+                    let wlv = self.widened(lv, W_INT, true);
+                    if wv0 != NONE && wlv != NONE && self.holds_within(
+                        entry_pc,
+                        self.tm.cmp(T_LE, wv0, ub_t),
+                        FACT_STEPS,
+                    ) {
+                        path.pc.push(self.tm.cmp(T_LE, wlv, ub_t));
+                    }
+                }
+            }
+        }
     }
 
     // Walk block `path.blk`: its statements, then its terminator.
@@ -38774,6 +41864,9 @@ extend Prover {
             let mut r = self.secret_op(b, b.module, &mut path.state, &mut path.pc, t, false);
             if r == NONE {
                 r = self.float_call(b, b.module, &mut path.state, t, false);
+            }
+            if r == NONE {
+                r = self.simd_call(b, b.module, &mut path.state, t, false);
             }
             if r != NONE {
                 self.write_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), r, false);

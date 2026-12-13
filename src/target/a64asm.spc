@@ -647,7 +647,7 @@ pub(package) const fn fp8_value(imm8: u32) f64 {
 }
 
 // A float literal at `*i` (`#1.5`, `#-0.25`, `#2`): its value.
-fn float_lit(s: str, i: &mut usize, out: &mut f64) bool {
+const fn float_lit(s: str, i: &mut usize, out: &mut f64) bool {
     let mut j = *i;
     ws(s, &mut j);
     if j < s.len() && s.byte_at(j) == b'#' {

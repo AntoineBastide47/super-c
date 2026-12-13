@@ -9390,5 +9390,230 @@ fn bad(b: &mut Box<u64>) {
 {})",
         "cannot prove this 'ensures' clause",
     );
+    b.add(
+        "unmodeled trapping SIMD gather fails in function with contracts",
+        M"(import std::simd;
+fn bad(xs: []u32, idx: u32x4) u32x4
+    requires xs.len() >= 4
+{
+    return simd::gather(xs, idx, Mask::<4>::splat(true), u32x4::splat(0));
+})",
+        "cannot prove",
+    );
+    b.add(
+        "SIMD lane addition overflow fails without lane bound",
+        M"(import std::simd;
+fn bad(a: u32x4, b: u32x4) u32x4
+    requires true
+{
+    return a + b;
+})",
+        "cannot prove",
+    );
+    b.add(
+        "SIMD lane division by possibly zero lane fails",
+        M"(import std::simd;
+fn bad(a: u32x4, b: u32x4) u32x4
+    requires true
+{
+    return a / b;
+})",
+        "cannot prove",
+    );
+    b.add(
+        "SIMD load past slice length fails",
+        M"(import std::simd;
+fn bad(xs: []i16, j: usize) i16x8
+    requires j + 4 <= xs.len()
+{
+    return simd::load::<i16, 8>(xs, j);
+})",
+        "cannot prove",
+    );
     h::expect_build_errs(b);
+}
+
+// Discharged obligations stamp every proved scalar, slice-SIMD, and lane-SIMD check (including
+// `x + (b as u32)` inside a function with `forall` contracts) so emitted C drops every proved bounds
+// check (native LIR lowering drops `RVF_NUW`/`RVF_NSW` arithmetic checks as well, tested in `bce_test`).
+@test
+fn proved_scalar_and_simd_obligations_elide_all_checks() {
+    let src = M"(import std::simd;
+
+pub fn bool_add_with_quant(xs: []u32, i: usize, b: bool) u32
+    requires i < xs.len() && forall k in 0..xs.len() { xs[k] <= 1000 }
+    ensures |r| r <= 1001
+{
+    return xs[i] + (b as u32);
+}
+
+pub fn simd_slice_and_lanes(src: []u32, dst: []mut u32, j: usize, a: u32, b: u32)
+    requires src.len() >= 4 && dst.len() >= 4 && j <= src.len() - 4 && j <= dst.len() - 4 && a <= 1000 && b <= 1000
+{
+    let loaded = simd::load::<u32, 4>(src, j);
+    let va = u32x4::splat(a);
+    let vb = u32x4::splat(b);
+    let sum = va + vb;
+    let diff = (va + vb) - va;
+    let pick = va.equal(vb).choose(sum, diff);
+    let swz = simd::swizzle::<u32, 4>(pick, [3, 2, 1, 0]);
+    simd::store(dst, j, swz.min(loaded));
+}
+
+fn main() i32 {
+    let a: [u32; 4] = [10, 20, 30, 40];
+    let mut dst: [u32; 4] = [0; 4];
+    simd_slice_and_lanes(a, dst, 0, 100, 200);
+    return (bool_add_with_quant(a, 1, true) != 21 || dst[0] != 10) as i32;
+}
+)";
+    let c = h::compile_c(src);
+    assert(c.ok(), "proved scalar and SIMD functions compile cleanly");
+    let code = unsafe str::from_cstr(c.code);
+    let f1 = h::c_fn(code, "bool_add_with_quant(Slice__u32 xs, size_t i, bool b) {");
+    assert(f1.len() != 0, "bool_add_with_quant emitted");
+    assert(!f1.contains("__sc_bounds"), "bool_add_with_quant drops bounds checks");
+    let f2 = h::c_fn(code, "simd_slice_and_lanes__r(");
+    assert(f2.len() != 0, "simd_slice_and_lanes emitted");
+    assert(
+        !f2.contains("__sc_bounds") && !f2.contains("__sc_fits"),
+        "simd_slice_and_lanes drops SIMD slice bounds checks",
+    );
+}
+
+// Contract-free Wagner-Fischer Levenshtein: all 3 loop invariants (permuted slice lengths,
+// `left <= i + 1 + j` difference bound, and row buffer element upper bound `<= 0xFFFFFFFE`) are
+// inferred without user loop invariants or refinement cell types, leaving only the entry length guard.
+@test
+fn levenshtein_inferred_proofs_elide_loop_checks() {
+    let src = M"(const LEN_MAX: usize = 0xFFFFFFFD;
+
+fn distance(s1: str, s2: str) u32
+    panics if s1.len() > LEN_MAX || s2.len() > LEN_MAX
+{
+    let (cols, rows) = if s1.len() <= s2.len() {
+        (s1, s2)
+    } else {
+        (s2, s1)
+    };
+    let m = cols.len();
+    let n = rows.len();
+    if n > LEN_MAX {
+        panic("string too long");
+    }
+    let mut prev_row = Vector::<u32>::new();
+    let mut curr_row = Vector::<u32>::new();
+    prev_row.assign_fill(m + 1, 0);
+    curr_row.assign_fill(m + 1, 0);
+    let mut prev = prev_row.as_mut_slice();
+    let mut curr = curr_row.as_mut_slice();
+    for j in 0..=m {
+        prev[j] = j as u32;
+    }
+    for i in 0..n {
+        let c = rows.byte_at(i);
+        let mut left: u32 = (i + 1) as u32;
+        curr[0] = left;
+        let mut diag: u32 = prev[0];
+        for j in 0..m {
+            let up = prev[j + 1];
+            let sub = diag + (cols.byte_at(j) != c) as u32;
+            left = (up + 1).min(left + 1).min(sub);
+            curr[j + 1] = left;
+            diag = up;
+        }
+        let filled = curr;
+        curr = prev;
+        prev = filled;
+    }
+    return prev[m];
+}
+
+fn main() i32 {
+    return (distance("kitten", "sitting") != 3) as i32;
+}
+)";
+    let c = h::compile_c(src);
+    assert(c.ok(), "contract-free Levenshtein proves cleanly");
+    let code = unsafe str::from_cstr(c.code);
+    let f = h::c_fn(code, "uint32_t distance(");
+    assert(f.len() != 0, "distance emitted");
+    assert(
+        !f.contains("__sc_bounds") && !f.contains("add_overflow") && !f.contains("sub_overflow"),
+        "distance elides all bounds and arithmetic overflow checks via inferred proofs",
+    );
+}
+
+// Bounded-step inductive accumulator proofs on local scalars and local fixed-size array elements
+// (including outer-loop array framing over large `[0; 10000]` arrays) discharge overflow obligations
+// without user loop invariants, while rejecting sums whose upper bound can exceed `u32::MAX`.
+@test
+fn gap8_inductive_accumulator_scalar_and_array() {
+    let ok_src = M"(fn scalar_acc(u: u32) u32
+    requires u >= 1 && u <= 10000
+{
+    let mut s: u32 = 0;
+    for j in 0..10000u32 {
+        s = s + j % u;
+    }
+    return s + 9999;
+}
+
+fn arr_nested(u: u32) u32
+    requires u >= 1 && u <= 10000
+{
+    let mut a: [u32; 10000] = [0; 10000];
+    for i in 0..10000usize {
+        for j in 0..10000u32 {
+            a[i] = a[i] + j % u;
+        }
+        a[i] += 9999;
+    }
+    return a[0];
+}
+
+fn main() i32 {
+    return (scalar_acc(40) != arr_nested(40)) as i32;
+}
+)";
+    h::expect_exit("bounded-step scalar and nested array accumulators prove cleanly", ok_src, 0);
+
+    let bad_src = M"(fn arr_overflow(u: u32) u32
+    requires u >= 1 && u <= 10000
+{
+    let mut a: [u32; 10000] = [0; 10000];
+    for i in 0..10000usize {
+        for j in 0..1000000u32 {
+            a[i] = a[i] + j % u;
+        }
+    }
+    return a[0];
+}
+fn main() i32 { return arr_overflow(10000) as i32; }
+)";
+    h::expect_build_err(
+        "accumulator whose bound exceeds u32::MAX is rejected",
+        bad_src,
+        "cannot prove that this operation does not overflow",
+    );
+}
+
+// Wrapping nanosecond conversion (`sc_rt_now_ns` pattern) emits no checked multiply or add traps.
+@test
+fn gap7_now_ns_no_overflow_traps() {
+    let src = M"(@noinline
+pub fn ts_to_ns(sec: i64, nsec: i64) u64 {
+    return (sec as u64).wrapping_mul(1000000000).wrapping_add(nsec as u64);
+}
+
+fn main() i32 {
+    return (ts_to_ns(1, 5) != 1000000005u64) as i32;
+}
+)";
+    let c = h::compile_c(src);
+    assert(c.ok(), "wrapping timestamp arithmetic compiles cleanly");
+    let code = unsafe str::from_cstr(c.code);
+    let f = h::c_fn(code, "uint64_t ts_to_ns(");
+    assert(f.len() != 0, "ts_to_ns emitted");
+    assert(!f.contains("__sc_mul_u64") && !f.contains("__sc_add_u64"), "ts_to_ns emits no checked multiply or add");
 }

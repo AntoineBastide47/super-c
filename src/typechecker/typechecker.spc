@@ -28865,8 +28865,11 @@ extend TypeChecker {
                         &nonet[0],
                         0,
                     );
-                } else if !self.compatible(pt, aid) {
+                } else if !self.compatible(pt, aid) && !self.tc_view_arg(pt, aid) {
                     self.err_mismatch_ann(aid, pt, self.cur_module(), self.tc_sig_param_node(id, i));
+                    self.tc_view_note(pt, aid);
+                } else if self.lint && self.tc_lint_view_arg(pt, aid) {
+                    // reported with its fix
                 }
                 self.lt_call.span = tok::Span { start: 0, end: 0 };
                 self.lt_conv = oc;

@@ -33854,3 +33854,168 @@ int main(void) {
 )";
     assert_eq(run_native_with(lir, drv, TAIL | OMIT_FP), 0);
 }
+
+// Gap 6: constant permutation classifier (`PK_ID`/`PK_DUP`/`PK_ROT`/`PK_REV`/`PK_ZIP`/`PK_TBL1`/`PK_TBL2`),
+// narrow `FOLD_LANE` (`v8i16`/`v16i8`), `O_VSEL` (`BSL`/`BIT`/`BIF`), and call-crossing 16-byte vector
+// constants in call-free loops lower cleanly on both AArch64 and x86-64 and execute accurately.
+@test
+fn simd_perm_vsel_narrow_lane_and_call_crossing_vec() {
+    let lir = M"(lir ptr 8
+sym @touch fn global ext
+sym @simd_gap6 fn global
+fn @simd_gap6
+  sig (ptr, ptr, ptr, i64) -> i32
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i64):
+  v4 = wconst.v4i32 0x0000000100000001, 0x0000000100000001
+  v5 = iconst.i64 0
+  v6 = iconst.i64 1
+  call @touch() : () -> void
+  v7 = load.v4i32 v0 align 4
+  v8 = load.v4i32 v1 align 4
+  v9 = vop.swizzle.v4i32 (v7) lanes [0, 1, 2, 3]
+  v10 = vop.swizzle.v4i32 (v7) lanes [2, 2, 2, 2]
+  v11 = vop.swizzle.v4i32 (v7) lanes [1, 2, 3, 0]
+  v12 = vop.swizzle.v4i32 (v7) lanes [3, 2, 1, 0]
+  v13 = vop.swizzle.v4i32 (v7) lanes [3, 0, 2, 1]
+  v14 = vop.shuffle.v4i32 (v7, v8) lanes [0, 4, 1, 5]
+  v15 = vop.shuffle.v4i32 (v7, v8) lanes [0, 2, 4, 6]
+  v16 = vop.shuffle.v4i32 (v7, v8) lanes [5, 1, 7, 2]
+  v17 = vcmp.eq.v4i32 v7, v8
+  v18 = vsel.v4i32 v17, v9, v10
+  v19 = vsel.v4i32 v17, v11, v18
+  v20 = vsel.v4i32 v17, v12, v13
+  v21 = add.v4i32 v19, v20
+  v22 = add.v4i32 v21, v14
+  v23 = add.v4i32 v22, v15
+  v24 = add.v4i32 v23, v16
+  v25 = load.v8i16 v2 align 4
+  v26 = vextract.7.i16 v25
+  v27 = splat.v8i16 v26
+  v28 = add.v8i16 v25, v27
+  v29 = bitcast.v4i32 v28
+  v30 = add.v4i32 v24, v29
+  jmp b1(v5, v30)
+b1(v31: i64, v32: v4i32):
+  v33 = icmp.ult v31, v3
+  br v33, b2, b3
+b2:
+  v34 = add.v4i32 v32, v4
+  v35 = add.i64 v31, v6
+  jmp b1(v35, v34)
+b3:
+  v36 = vextract.0.i32 v32
+  v37 = vextract.1.i32 v32
+  v38 = vextract.2.i32 v32
+  v39 = vextract.3.i32 v32
+  v40 = add.i32 v36, v37
+  v41 = add.i32 v40, v38
+  v42 = add.i32 v41, v39
+  ret v42
+)";
+    let mut oa = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut oa),
+        "arm64 object builds",
+    );
+    assert(oa.len() > 0, "non-empty arm64 object");
+    let mut ox = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut ox),
+        "x86-64 object builds",
+    );
+    assert(ox.len() > 0, "non-empty x86-64 object");
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+void touch(void) {}
+int32_t simd_gap6(const uint32_t *, const uint32_t *, const uint16_t *, int64_t);
+int main(void) {
+  uint32_t a[4] = {10, 20, 30, 40};
+  uint32_t b[4] = {10, 99, 30, 88};
+  uint16_t h[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  uint32_t hsum = (9u | (10u << 16)) + (11u | (12u << 16)) + (13u | (14u << 16)) + (15u | (16u << 16));
+  int32_t want = (int32_t)(666u + hsum + 4u * 5u);
+  return simd_gap6(a, b, h, 5) == want ? 0 : 1;
+}
+)";
+    assert_eq(run_native_with(lir, drv, 0), 0);
+}
+
+// Cold trap blocks sit after epilogues, >4KB stack probes emit 1-instruction `sub sp, sp, #0x1, lsl #12`,
+// loop-invariant 32-bit immediates hoist out of loops, and truncated rotate idioms lower to `ror`.
+@test
+fn gap2_gap5_gap6_arm64_cold_trap_probe_imm_and_ror() {
+    let lir = M"(lir ptr 8
+sym @trap fn global cold ext
+sym @probe_and_ror fn global
+fn @probe_and_ror
+  sig (i32, i64, i32) -> i32
+  slot s0 size 8192 align 2
+b0(v0: i32, v1: i64, v2: i32):
+  v3 = slotaddr s0
+  v4 = iconst.i32 0
+  v5 = iconst.i32 1
+  v6 = iconst.i32 305419896
+  v7 = iconst.i32 31
+  v8 = iconst.i64 0
+  store v0, v3 align 2
+  jmp b1(v4, v0)
+b1(v9: i32, v10: i32):
+  v11 = icmp.ult v9, v2
+  br v11, b2, b5(v10)
+b2:
+  v12, v13 = addo.u.i32 v10, v6
+  br v13, b4, b3
+b3:
+  v14 = trunc.i32 v1
+  v15 = lshr.i32 v12, v14
+  v16 = sub.i64 v8, v1
+  v17 = trunc.i32 v16
+  v18 = and.i32 v17, v7
+  v19 = shl.i32 v12, v18
+  v20 = or.i32 v15, v19
+  v21 = add.i32 v9, v5
+  jmp b1(v21, v20)
+b4: cold
+  call @trap() : () -> void
+  unreachable
+b5(v22: i32):
+  v23 = load.i32 v3 align 2
+  v24 = xor.i32 v22, v23
+  ret v24
+)";
+    let mut oa = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut oa),
+        "arm64 object builds",
+    );
+    // 1-instruction page probe: `sub sp, sp, #0x1, lsl #12` (0xd14007ff).
+    assert(a64_words(&oa, 0xffffffff, 0xd14007ff) >= 1, "arm64 1-instruction stack probe");
+    // 32-bit variable rotate: `ror wD, wN, wM` (0x1ac02c00, mask 0xffe0fc00).
+    assert(a64_words(&oa, 0xffe0fc00, 0x1ac02c00) >= 1, "arm64 ror instruction emitted");
+    let mut ox = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut ox),
+        "x86-64 object builds",
+    );
+    assert(ox.len() > 0, "non-empty x86-64 object");
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+#include <stdlib.h>
+void trap(void) { abort(); }
+uint32_t probe_and_ror(uint32_t, uint64_t, uint32_t);
+int main(void) {
+  uint32_t acc = 7u;
+  uint64_t r = 5u;
+  for (uint32_t i = 0; i < 4; i++) {
+    acc += 305419896u;
+    acc = (acc >> (uint32_t)r) | (acc << ((uint32_t)(-r) & 31u));
+  }
+  return probe_and_ror(7u, 5u, 4u) == (acc ^ 7u) ? 0 : 1;
+}
+)";
+    assert_eq(run_native_with(lir, drv, 0), 0);
+}

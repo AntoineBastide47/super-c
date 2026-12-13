@@ -310,7 +310,7 @@ extend Body as Persist {
         }
         if (m & BM_SLOTS) != 0 {
             let ns = load_new::<u32>(r) as usize;
-            if ns > r.left() / 5 {
+            if ns > r.left() / 7 {
                 r.ok = false;
                 return;
             }
@@ -389,7 +389,7 @@ extend Body as Persist {
 }
 
 const MAGIC: u64 = 0x31454843414F4353u64; // "SCOACHE1"
-const VER: u64 = 8;
+const VER: u64 = 9;
 
 /// An entry (see the module comment): the symbols read (`syms`), the calls looked at (`calls`), the
 /// functions whose results the job read (`reads`), and the bodies' symbols, messages and line files all
