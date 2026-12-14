@@ -2527,6 +2527,10 @@ extend Lower {
         let oa = Lower::ast(c, b.owner.module);
         // A naked function's code is its assembly: the generators read its `O_ASM`s alone.
         self.b.naked = cnode == NODE_NONE && b.owner.node != NODE_NONE && (oa.unsafe_claims(b.owner.node) & UNSAFE_NAKED) != 0;
+        self.b.tail_call = cnode == NODE_NONE && b.owner.node != NODE_NONE && oa.attr_of(
+            b.owner.node,
+            AttrKind::ATTR_TAIL_CALL,
+        ) != null;
         // `@associative_math` on the function (its closures' bodies too): its float operations reassociate.
         self.b.fmath = ast::pick(
             b.owner.node != NODE_NONE && oa.attr_of(b.owner.node, AttrKind::ATTR_ASSOCIATIVE_MATH) != null,
@@ -12617,6 +12621,53 @@ extend Lower {
             self.tidy_pass(true);
         }
         self.drop_unused_slots(!forwarded && self.b.slots.len() >= 2);
+        if self.b.tail_call && self.fold_tail_ret_jmps() {
+            fill(&mut self.td.kill, self.b.insts.len(), false);
+            self.tidy_pass(false);
+        }
+    }
+
+    // In a `@tail_call` body, fold `call ...; jmp b_ret(v)` into `call ...; ret v` when `b_ret`
+    // only returns its block parameter (or void), so every codegen target sees a direct tail return
+    // even without LIR optimization (`-O0` / debug / test builds).
+    const fn fold_tail_ret_jmps(self: &mut Self) bool {
+        let mut changed = false;
+        let nb = self.b.blocks.len();
+        for bi in 0..nb {
+            let bk = self.b.blocks[bi];
+            if bk.len < 2 {
+                continue;
+            }
+            let ti = bk.start + bk.len - 1;
+            let ci = ti - 1;
+            let call_i = self.b.insts[ci as usize];
+            let tm = self.b.insts[ti as usize];
+            if call_i.op != O_CALL && call_i.op != O_CALLIND || tm.op != O_JMP {
+                continue;
+            }
+            let e = tm.a;
+            let tb = self.b.edge_target(e);
+            let tbk = self.b.blocks[tb as usize];
+            if tbk.len != 1 {
+                continue;
+            }
+            let rt = self.b.insts[tbk.start as usize];
+            if rt.op != O_RET {
+                continue;
+            }
+            let mut rv = rt.a;
+            if rv != VNONE && (rv & VPARAM) != 0 {
+                let p = rv & ~VPARAM;
+                if p >= tbk.param_start && p < tbk.param_start + tbk.param_len as u32 {
+                    rv = self.b.edge_arg(e, p - tbk.param_start);
+                }
+            }
+            if rv == ci && call_i.ty != T_NONE || rv == VNONE && call_i.ty == T_NONE {
+                self.b.insts[ti as usize] = Inst { op: O_RET, ty: T_NONE, aux: 0, a: rv, b: VNONE, c: VNONE };
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     // One tidy pass; with `reached`, every block of the body is reached (no `tidy_reach`).

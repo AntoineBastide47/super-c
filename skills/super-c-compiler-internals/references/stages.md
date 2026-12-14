@@ -68,8 +68,8 @@ by emission. Per function (`bc_fn`):
 3. `bc_ir_analyze`: checks `body_features` to skip unneeded stages, else solves loans/dataflow in
    a reusable `BorrowCtx`. `SC_BC_VALIDATE=1` runs skipped stages to verify they find nothing.
 4. `bc_elaborate` + `bc_tail_calls`: inserts `TM_DROP` / flag temps (`src/ir/drops.spc`), records
-   `CoreBody.inline_size_ok`, and converts eligible self tail calls (`src/ir/tailcall.spc`;
-   `@tail_recurse` enforces conversion).
+   `CoreBody.inline_size_ok`, converts eligible self tail calls (`src/ir/tailcall.spc`;
+   `@tail_recurse` enforces conversion), and verifies `@tail_call` bodies.
 5. Stores `KeptBody` (body + closures) in `irl::Keep`. Body syntax stays live until `cemit_package`.
 
 ## 6. Verification Gates (env-gated; no-ops otherwise)

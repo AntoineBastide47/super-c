@@ -1371,6 +1371,134 @@ fn tail_recurse_ignores_a_call_that_never_runs() {
     assert(!h::c_fn(unsafe str::from_cstr(c.code), "int64_t f(").contains(" f("), "live self-call becomes a loop");
 }
 
+@test
+fn tail_call_rejects_missing_tail_call() {
+    h::expect_err_msg(
+        "no tail call",
+        "@tail_call\nfn f(n: i64) i64 {\n    return n;\n}\nfn main() i32 {\n    return f(0) as i32;\n}\n",
+        "'@tail_call' function 'f' has no tail call",
+    );
+}
+
+@test
+fn tail_call_rejects_drop_after_call() {
+    h::expect_err_msg(
+        "drop after tail call",
+        "fn g(n: i64) i64 {\n    return n;\n}\n@tail_call\nfn f(n: i64) i64 {\n    let s = String::from_str(\"hi\");\n    let _ = s.len();\n    return g(n);\n}\nfn main() i32 {\n    return f(0) as i32;\n}\n",
+        "'@tail_call': this tail call cannot become a jump: 's' is dropped after it returns",
+    );
+}
+
+@test
+fn tail_call_rejects_defer_after_call() {
+    h::expect_err_msg(
+        "defer after tail call",
+        "fn effect(x: i64) i64 {\n    return x;\n}\nfn g(n: i64) i64 {\n    return n;\n}\n@tail_call\nfn f(n: i64) i64 {\n    defer {\n        let _ = effect(1);\n    }\n    return g(n);\n}\nfn main() i32 {\n    return f(0) as i32;\n}\n",
+        "'@tail_call': this tail call cannot become a jump: a 'defer' block runs after it returns",
+    );
+}
+
+@test
+fn tail_call_rejects_borrow_of_frame() {
+    h::expect_err_msg(
+        "borrow of frame",
+        "fn g(p: &i64, n: i64) i64 {\n    return *p + n;\n}\n@tail_call\nfn f(p: &i64, n: i64) i64 {\n    let x = n;\n    if n == 0 {\n        return *p;\n    }\n    return g(&x, n - 1);\n}\nfn main() i32 {\n    let a = 1i64;\n    return f(&a, 3) as i32;\n}\n",
+        "'@tail_call': this tail call cannot become a jump: argument 1 may hold a borrow of 'x', which the call's frame teardown invalidates",
+    );
+}
+
+@test
+fn tail_call_rejects_raw_address_of_frame() {
+    h::expect_err_msg(
+        "raw address of frame",
+        "fn g(n: i64) i64 {\n    return n;\n}\n@tail_call\nfn f(n: i64) i64 {\n    let x = n;\n    let p = &x as *const i64;\n    if n == 0 {\n        return unsafe *p;\n    }\n    return g(n - 1);\n}\nfn main() i32 {\n    return f(3) as i32;\n}\n",
+        "'@tail_call': this tail call cannot become a jump: the function takes a raw address of 'x', which could be read after the call",
+    );
+}
+
+@test
+fn tail_call_rejects_variadic_function() {
+    h::expect_err_msg(
+        "variadic tail_call",
+        "fn g(n: i32) i32 {\n    return n;\n}\n@tail_call\nfn f(n: i32, ...) i32 {\n    return g(n);\n}\nfn main() i32 {\n    return f(0, 1);\n}\n",
+        "'@tail_call': this tail call cannot become a jump: variadic functions and calls cannot be tail calls",
+    );
+}
+
+@test
+fn tail_call_applies_to_a_function_with_a_body() {
+    h::expect_err_msg(
+        "extern tail_call",
+        "extern \"C\" {\n    @tail_call\n    fn abs(x: i32) i32;\n}\nfn main() i32 {\n    return unsafe abs(0);\n}\n",
+        "'@tail_call' may only be applied to a function with a body",
+    );
+}
+
+@test
+fn tail_call_c_backend_emits_musttail_for_matching_signatures() {
+    let c = h::compile_c_user(
+        M"(struct Tab {
+    ops: [OpFn; 2],
+}
+type OpFn = fn(u64, *const Tab) u32;
+fn op_halt(n: u64, _t: *const Tab) u32 {
+    return n as u32;
+}
+fn bump(x: u64) u64 {
+    return x + 1;
+}
+@noinline
+fn mismatch(a: u64, b: u64) u32 {
+    return (a + b) as u32;
+}
+@tail_call
+fn op_step(n: u64, t: *const Tab) u32 {
+    let f = unsafe (*t).ops[(n != 0) as usize];
+    return f(n - 1, t);
+}
+@tail_call
+fn even(n: u64) u32 {
+    if n == 0 {
+        return 1;
+    }
+    let _ = bump(n);
+    return odd(n - 1);
+}
+@tail_call
+fn odd(n: u64) u32 {
+    if n == 0 {
+        return 0;
+    }
+    return even(n - 1);
+}
+@tail_call
+fn cross_sig(n: u64) u32 {
+    return mismatch(n, 1);
+}
+fn main() i32 {
+    let t = Tab { ops: [op_halt, op_step] };
+    return (op_step(1, &t) + even(2) + cross_sig(1)) as i32;
+}
+)",
+    );
+    assert(c.ok(), "valid @tail_call functions emit C");
+    let code = unsafe str::from_cstr(c.code);
+    assert(
+        h::c_fn(code, "uint32_t op_step(").contains("SC_MUSTTAIL return f("),
+        "indirect matching signature emits SC_MUSTTAIL",
+    );
+    assert(
+        h::c_fn(code, "uint32_t even(").contains("SC_MUSTTAIL return odd("),
+        "direct mutual tail call emits SC_MUSTTAIL",
+    );
+    assert(
+        h::c_fn(code, "uint32_t odd(").contains("SC_MUSTTAIL return even("),
+        "reverse mutual tail call emits SC_MUSTTAIL",
+    );
+    let cs = h::c_fn(code, "uint32_t cross_sig(");
+    assert(cs.contains("return mismatch(") && !cs.contains("SC_MUSTTAIL"), "mismatched signature omits SC_MUSTTAIL");
+}
+
 // A `never` value exists nowhere: the code that reads one is unreachable, so every position it can
 // take (an argument, a `let` initializer, a struct or array member, either operand of an arithmetic,
 // comparison or logical operator, a returned value, a method receiver through a binding) builds and
@@ -1486,6 +1614,99 @@ fn const_eval_keeps_call_shape_of_a_later_method(b: &mut h::ExitBatch) {
     );
 }
 
+fn tail_call_mutual_and_indirect_run_in_constant_stack(b: &mut h::ExitBatch) {
+    b.add(
+        "mutual, expression-branch, and indirect threaded dispatch run in constant stack",
+        M"(struct Vm {
+    steps: u64,
+}
+type OpFn = fn(*mut Vm, *const u64, *mut u64, *const Tab) u32;
+struct Tab {
+    ops: [OpFn; 3],
+}
+fn op_halt(_vm: *mut Vm, _ip: *const u64, regs: *mut u64, _tab: *const Tab) u32 {
+    return (unsafe regs[0]) as u32;
+}
+@tail_call
+fn op_add(vm: *mut Vm, ip: *const u64, regs: *mut u64, tab: *const Tab) u32 {
+    let ins = unsafe *ip;
+    let dst = (ins >> 8 & 0xFF) as usize;
+    let s1 = (ins >> 16 & 0xFF) as usize;
+    let s2 = (ins >> 24 & 0xFF) as usize;
+    unsafe {
+        regs[dst] = regs[s1].wrapping_add(regs[s2]);
+    }
+    let nip = unsafe { ip + 1 };
+    let nop = (unsafe *nip & 0xFF) as usize;
+    let f = unsafe (*tab).ops[nop];
+    return f(vm, nip, regs, tab);
+}
+@tail_call
+fn op_dec_jnz(vm: *mut Vm, ip: *const u64, regs: *mut u64, tab: *const Tab) u32 {
+    let ins = unsafe *ip;
+    let reg = (ins >> 8 & 0xFF) as usize;
+    let off = (ins >> 32) as i32;
+    let v = (unsafe regs[reg]).wrapping_sub(1);
+    unsafe {
+        regs[reg] = v;
+    }
+    let nip = if v != 0 {
+        unsafe { ip + off as isize }
+    } else {
+        unsafe { ip + 1 }
+    };
+    let nop = (unsafe *nip & 0xFF) as usize;
+    let f = unsafe (*tab).ops[nop];
+    return f(vm, nip, regs, tab);
+}
+@tail_call
+fn even(n: u64) u32 {
+    if n == 0 {
+        return 1;
+    }
+    return odd(n - 1);
+}
+@tail_call
+fn odd(n: u64) u32 {
+    if n == 0 {
+        return 0;
+    }
+    return even(n - 1);
+}
+@tail_call
+fn branch_a(n: u64) u32 {
+    if n == 0 {
+        return 1;
+    }
+    return if (n & 1) == 0 { branch_b(n - 1) } else { branch_c(n - 1) };
+}
+@tail_call
+fn branch_b(n: u64) u32 {
+    return branch_a(n);
+}
+@tail_call
+fn branch_c(n: u64) u32 {
+    return branch_a(n);
+}
+fn main() i32 {
+    let tab = Tab { ops: [op_halt, op_add, op_dec_jnz] };
+    let code: [u64; 3] = [
+        1u64 | 0u64 << 8 | 0u64 << 16 | 1u64 << 24,
+        2u64 | 2u64 << 8 | (-1i32 as u32 as u64) << 32,
+        0u64,
+    ];
+    let mut regs: [u64; 4] = [0, 3, 500000, 0];
+    let mut vm = Vm { steps: 0 };
+    let r = op_add(&mut vm, &code[0], &mut regs[0], &tab);
+    let m = even(500000);
+    let e = branch_a(500000);
+    return (r != 1500000 || m != 1 || e != 1) as i32;
+}
+)",
+        0,
+    );
+}
+
 @test
 fn exit_cases_00() {
     let mut b = h::ExitBatch::new();
@@ -1504,5 +1725,6 @@ fn exit_cases_00() {
     memory_intrinsics_evaluate_at_compile_time(&mut b);
     const_fn_of_an_extend_with_a_lifetime_evaluates(&mut b);
     const_eval_keeps_call_shape_of_a_later_method(&mut b);
+    tail_call_mutual_and_indirect_run_in_constant_stack(&mut b);
     b.run();
 }

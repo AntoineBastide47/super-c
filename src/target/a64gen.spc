@@ -4334,7 +4334,8 @@ extend Gen {
             // the address of a slot or of an aggregate parameter that arrives in registers that may outlive
             // it. `shrinkable` reads it: a call that stays one needs the frame.
             place::held_params(b, &self.cr.self_lay, &mut self.cr.pheld);
-            self.cr.tail_ok = !self.pm && unsafe (*self.cr.pkg).tail && !self.cr.prot && !self.dit_on() && (self.cr.opf & lv::OP_VASTART) == 0 && place::tail_candidate(
+            let allow_tail = unsafe (*self.cr.pkg).tail || b.tail_call;
+            self.cr.tail_ok = !self.pm && allow_tail && !self.cr.prot && !self.dit_on() && (self.cr.opf & lv::OP_VASTART) == 0 && place::tail_candidate(
                 b,
             ) && !lver::frame_escapes(unsafe &*self.cr.pkg, b, &self.cr.pheld);
         }
@@ -8676,6 +8677,14 @@ extend Gen {
                 self.emit(a::adr(true, a::IP0 as u8, 0));
                 self.reloc(a::R_GOT_PAGEOFF12, os, 0);
                 self.emit(a::ldst_uimm(a::M_X, true, a::IP0 as u8, a::IP0 as u8, 0));
+                if self.sibling(i, t) {
+                    self.cr.tails.push(self.code.len() as u64 << 32 | NONE as u64);
+                    self.emit(a::b(0));
+                    return true;
+                }
+                if b.tail_call && gc::is_lir_tail_ret(b, b.blocks[self.cr.lv.def_blk[i as usize] as usize], i, t) {
+                    return self.cr.refuse("tail call in '@tail_call' function cannot lower to a sibling jump");
+                }
                 self.record_call_rw(t);
                 self.emit(a::blr(a::IP0));
             } else if self.sibling(i, t) {
@@ -8684,6 +8693,9 @@ extend Gen {
                 self.emit(a::b(0));
                 return true;
             } else {
+                if b.tail_call && gc::is_lir_tail_ret(b, b.blocks[self.cr.lv.def_blk[i as usize] as usize], i, t) {
+                    return self.cr.refuse("tail call in '@tail_call' function cannot lower to a sibling jump");
+                }
                 let os = self.cr.osym_of(t.a);
                 if !self.cr.cret[i as usize] {
                     self.noret_rels.push(self.cr.rels.len() as u32);
@@ -8711,6 +8723,9 @@ extend Gen {
                 self.cr.tails.push(self.code.len() as u64 << 32 | NONE as u64);
                 self.emit(a::b(0));
                 return true;
+            }
+            if b.tail_call && gc::is_lir_tail_ret(b, b.blocks[self.cr.lv.def_blk[i as usize] as usize], i, t) {
+                return self.cr.refuse("indirect tail call in '@tail_call' function cannot lower to a sibling jump");
             }
             self.record_call_rw(t);
             self.emit(a::blr(target));

@@ -278,6 +278,9 @@ extend Printer {
         if b.ct {
             out.push_str("  ct\n");
         }
+        if b.tail_call {
+            out.push_str("  tail_call\n");
+        }
         if (b.pflags & PF_TOTAL) != 0 {
             out.push_str("  total\n");
         }

@@ -18,6 +18,7 @@ import lir::verify as lver;
 import codegen::live as lv;
 import codegen::verify as cgv;
 import codegen::place as pl;
+import codegen::gen_core as gc;
 import codegen::structure as st;
 import target::wasm as w;
 import target::wasmobj as wo;
@@ -86,6 +87,9 @@ pub(package) struct Gen {
     body_at: u32, // where the body starts past the prologue
     asm_code: bool, // the body holds assembled code, whose local accesses `Code::local` does not see
     ret_end: u32, // the code byte past the last `return`
+    tail_end: u32, // the code byte past the last `return_call` / `return_call_indirect`
+    tail_ok: bool, // `@tail_call` body eligible for wasm tail calls
+    tail_ret: u32, // `O_RET` instruction already fused into a preceding tail call (NONE: none)
     loop_end: u32, // the code byte past the last `end` that closed a loop
     loop_at: u32, // that loop's block type byte
     nxt: Vector<u32>, // `stack_values`: per local access, the next of its local (NONE: none)
@@ -216,6 +220,9 @@ extend Gen {
             sh: st::Shape::new(),
             c: w::Code::new(),
             ret_end: NONE,
+            tail_end: NONE,
+            tail_ok: false,
+            tail_ret: NONE,
             loop_end: NONE,
             loop_at: NONE,
             me: wa::WSig::new(),
@@ -325,6 +332,14 @@ extend Gen {
     fn call_sym(self: &mut Self, k: u32, ty: u32) {
         self.obj().import_type(k, ty);
         self.c.op(w::CALL);
+        self.reloc(w::R_FUNCTION_INDEX_LEB, k, 0);
+        self.c.uleb5(0);
+    }
+
+    fn return_call_sym(self: &mut Self, k: u32, ty: u32) {
+        self.obj().import_type(k, ty);
+        self.obj().tail_call = true;
+        self.c.op(w::RETURN_CALL);
         self.reloc(w::R_FUNCTION_INDEX_LEB, k, 0);
         self.c.uleb5(0);
     }
@@ -446,6 +461,9 @@ extend Gen {
         self.end_lb.truncate(0);
         self.asm_code = false;
         self.ret_end = NONE;
+        self.tail_end = NONE;
+        self.tail_ret = NONE;
+        self.tail_ok = b.tail_call && !self.me.variadic && !lver::frame_escapes(self.p(), b, []);
         self.loop_end = NONE;
         self.held.truncate(0);
         self.tasks.truncate(0);
@@ -506,6 +524,8 @@ extend Gen {
         // loop, which ends the code: the loop gives them (a branch to a loop carries no value), no return.
         if self.ret_end == self.c.len() {
             let _ = self.c.bytes.pop();
+        } else if self.tail_end == self.c.len() {
+            // A final `return_call` / `return_call_indirect` already ends the function.
         } else if self.loop_end == self.c.len() && self.ret_end != NONE && self.ret_end + 1 == self.c.len() && self.labels.len() == 0 {
             let r = self.me.ret;
             self.c.bytes[self.loop_at as usize] = if r.kind == wa::P_DIRECT {
@@ -4034,7 +4054,7 @@ extend Gen {
             }
             assert(self.lazy.0 == NONE || self.lazy.0 == i, "wasmgen: a sum's flag its reader did not read");
             self.end_inst();
-            let ctl = self.c.ctl.len() != o0;
+            let ctl = self.c.ctl.len() != o0 || self.tail_ret == i + 1;
             let (a0, s0) = if !ctl && ps0 != NONE && ps0 < s00 {
                 self.pre_push(pa0, ps0, a00, s00)
             } else {
@@ -4052,6 +4072,10 @@ extend Gen {
             }
         }
         let ti = blk.start + blk.len - 1;
+        if self.tail_ret == ti {
+            self.tail_ret = NONE;
+            return true;
+        }
         if dbg {
             self.row(self.b().locs[ti as usize]);
         }
@@ -4992,10 +5016,51 @@ extend Gen {
                 }
             }
         }
+        let want_tail = b.tail_call && tpl.len() == 0 && gc::is_lir_tail_ret(
+            b,
+            b.blocks[self.lv.def_blk[i as usize] as usize],
+            i,
+            t,
+        );
+        let mut can_tail = false;
+        if want_tail {
+            let same_ret = self.cs.ret.kind == self.me.ret.kind && self.cs.ret.ty == self.me.ret.ty && self.cs.ret.sext == self.me.ret.sext && self.cs.ret.leaf == self.me.ret.leaf && !self.cs.ret.leaf;
+            let fwd_sret = self.cs.sret() && self.me.sret() && (rt & AGG) != 0 && rt == b.pool[b.sig as usize + 2];
+            can_tail = self.tail_ok && at == 0 && !self.cs.variadic && (same_ret && !self.cs.sret() && !self.me.sret() || fwd_sret);
+            if !can_tail {
+                return self.refuse("tail call in '@tail_call' function cannot lower to wasm return_call");
+            }
+        }
         if tpl.len() != 0 {
             if !self.intrinsic_call(t, tpl) {
                 return false;
             }
+        } else if can_tail {
+            if t.op == O_CALL {
+                wa::encode(&self.cs, &mut self.enc);
+                let ty = self.obj().type_index(&self.enc);
+                let k = self.osym_of(t.a);
+                self.epilogue();
+                self.return_call_sym(k, ty);
+            } else {
+                wa::encode(&self.cs, &mut self.enc);
+                let ty = self.obj().type_index(&self.enc);
+                self.get(t.a);
+                if self.table_sym == NONE {
+                    self.table_sym = self.obj().sym("__indirect_function_table", wo::K_TABLE);
+                    self.obj().syms.index_mut(self.table_sym as usize).flags = wo::F_UNDEFINED | wo::F_NO_STRIP;
+                }
+                self.epilogue();
+                self.obj().tail_call = true;
+                self.c.op(w::RETURN_CALL_INDIRECT);
+                self.reloc(w::R_TYPE_INDEX_LEB, ty, 0);
+                self.c.uleb5(ty);
+                self.reloc(w::R_TABLE_NUMBER_LEB, self.table_sym, 0);
+                self.c.uleb5(0);
+            }
+            self.tail_ret = i + 1;
+            self.tail_end = self.c.len();
+            return true;
         } else if t.op == O_CALL {
             wa::encode(&self.cs, &mut self.enc);
             let ty = self.obj().type_index(&self.enc);

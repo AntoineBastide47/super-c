@@ -1188,12 +1188,14 @@ extend tc::TypeChecker {
         }
         // The calls of the function to itself, converted or not: `@tail_recurse` requires one.
         let mut selfs: u32 = 0;
+        let mut tcalls: u32 = 0;
         let mut clean = true;
-        // Without a keep (the language server) the bodies are elaborated and their self calls
-        // converted only under `@tail_recurse`, for its errors.
+        // Without a keep (the language server) the bodies are elaborated and their tail calls
+        // checked only under `@tail_recurse` or `@tail_call`, for their errors.
         let f = self.icx.current_fn;
         let tagged = unsafe (*self.cur_ast()).attr_of(f, AttrKind::ATTR_TAIL_RECURSE) != null;
-        let convert = ctx.keep != null || ctx.elaborate || tagged;
+        let tc_tagged = unsafe (*self.cur_ast()).attr_of(f, AttrKind::ATTR_TAIL_CALL) != null;
+        let convert = ctx.keep != null || ctx.elaborate || tagged || tc_tagged;
         for oi in 0..n {
             let b = if n > 1 {
                 order[oi]
@@ -1216,7 +1218,9 @@ extend tc::TypeChecker {
                 clean = clean && !rejected;
                 if !rejected {
                     let tt = ctx.st.pr.start();
-                    selfs += self.bc_tail_calls(ow, ctx, &mut bodies.index_mut(b).body);
+                    let (ds, dt) = self.bc_tail_calls(ow, ctx, &mut bodies.index_mut(b).body);
+                    selfs += ds;
+                    tcalls += dt;
                     ctx.st.pr.stop(BP_TAIL, tt);
                 }
             }
@@ -1233,15 +1237,24 @@ extend tc::TypeChecker {
                 ),
             );
         }
+        if tc_tagged && clean && selfs + tcalls == 0 {
+            let nm = unsafe (*self.cur_ast()).at_const(unsafe (*self.cur_ast()).ext_name(f)).span;
+            self.errors.emit_span(
+                dc::TAIL_CALL_FUNCTION_HAS_NO_TAIL_CALL,
+                nm,
+                format("'@tail_call' function '{}' has no tail call", diag::span_str(self.source, nm.start, nm.end)),
+            );
+        }
     }
 
     // The tail calls of elaborated body `body` of the function under check (`ir::tailcall`): its
-    // calls to itself become jumps where they can; under `@tail_recurse` each one that cannot is an
-    // error with the reason, and so is a call to it from a closure of it. The calls seen.
-    fn bc_tail_calls(self: &mut Self, ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &mut ir::CoreBody) u32 {
+    // calls to itself become jumps where they can; under `@tail_recurse` each self call that cannot
+    // is an error, and under `@tail_call` each returning call that cannot is an error.
+    fn bc_tail_calls(self: &mut Self, ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &mut ir::CoreBody) (u32, u32) {
         let f = self.icx.current_fn;
         let m = self.cur_module();
         let tagged = unsafe (*self.cur_ast()).attr_of(f, AttrKind::ATTR_TAIL_RECURSE) != null;
+        let tc_tagged = unsafe (*self.cur_ast()).attr_of(f, AttrKind::ATTR_TAIL_CALL) != null;
         if body.owner.node != f {
             // A closure of the function: a call of the function runs in a frame of its own.
             let mut seen: u32 = 0;
@@ -1257,26 +1270,38 @@ extend tc::TypeChecker {
                     }
                 }
             }
-            return seen;
+            return seen, 0;
         }
         // The prover reads the calls of a body with contract checks as calls; emission converts them
         // once it skips the checks.
         if body.contracts.len() != 0 {
-            // Under `@tail_recurse` the calls convert as they will once emission skips the checks:
-            // a copy without them answers.
-            if tagged {
+            // Under `@tail_recurse` / `@tail_call` the calls check as they will once emission skips
+            // the checks: a copy without them answers.
+            if tagged || tc_tagged {
                 let mut conv = ir::CoreBody::compact_from(body);
                 ir_ct::skip_contracts(&mut conv, false, unsafe (&*ow.pkg).pat_checks_run(), null, false);
                 let mut cm = Vector::<irt::TailMiss>::new();
                 let done = irt::convert(&mut conv, ow, &mut cm);
-                for i in 0..cm.len() {
-                    let ms = *cm.at(i);
-                    let why = self.bc_tail_reason(&conv, &ms);
-                    self.bc_tail_err(ms.span, why);
+                if tagged {
+                    for i in 0..cm.len() {
+                        let ms = *cm.at(i);
+                        let why = self.bc_tail_reason(&conv, &ms, false);
+                        self.bc_tail_err(ms.span, why);
+                    }
                 }
-                return done + cm.len() as u32;
+                let mut tcf: u32 = 0;
+                if tc_tagged {
+                    let mut tm = Vector::<irt::TailMiss>::new();
+                    tcf = irt::check_tail_calls(&conv, ow, &mut tm);
+                    for i in 0..tm.len() {
+                        let ms = *tm.at(i);
+                        let why = self.bc_tail_reason(&conv, &ms, true);
+                        self.bc_tail_call_err(ms.span, why);
+                    }
+                }
+                return done + cm.len() as u32, tcf;
             }
-            return 0;
+            return 0, 0;
         }
         let mut misses = Vector::<irt::TailMiss>::new();
         let done = irt::convert(body, ow, &mut misses);
@@ -1286,11 +1311,21 @@ extend tc::TypeChecker {
         if tagged {
             for i in 0..misses.len() {
                 let ms = *misses.at(i);
-                let why = self.bc_tail_reason(body, &ms);
+                let why = self.bc_tail_reason(body, &ms, false);
                 self.bc_tail_err(ms.span, why);
             }
         }
-        return done + misses.len() as u32;
+        let mut tcf: u32 = 0;
+        if tc_tagged {
+            let mut tm = Vector::<irt::TailMiss>::new();
+            tcf = irt::check_tail_calls(body, ow, &mut tm);
+            for i in 0..tm.len() {
+                let ms = *tm.at(i);
+                let why = self.bc_tail_reason(body, &ms, true);
+                self.bc_tail_call_err(ms.span, why);
+            }
+        }
+        return done + misses.len() as u32, tcf;
     }
 
     fn bc_tail_err(self: &mut Self, sp: tok::Span, why: String) {
@@ -1301,8 +1336,16 @@ extend tc::TypeChecker {
         );
     }
 
+    fn bc_tail_call_err(self: &mut Self, sp: tok::Span, why: String) {
+        self.errors.emit_span(
+            dc::TAIL_CALL_CANNOT_BECOME_JUMP,
+            sp,
+            format("'@tail_call': this tail call cannot become a jump: {}", why),
+        );
+    }
+
     // The words of miss `ms` of `body`.
-    fn bc_tail_reason(self: &mut Self, body: &ir::CoreBody, ms: &irt::TailMiss) String {
+    fn bc_tail_reason(self: &mut Self, body: &ir::CoreBody, ms: &irt::TailMiss, is_tail_call: bool) String {
         let mut nm = String::from_str("a temporary");
         if ms.local != irt::LOCAL_UNKNOWN && ms.local < body.locals_len() as u32 {
             let ln = body.local(ms.local).name();
@@ -1314,8 +1357,12 @@ extend tc::TypeChecker {
         }
         let mut pn = String::new();
         if ms.reason == irt::TR_ADJUST || ms.reason == irt::TR_BORROW {
-            let ln = body.local(body.returns + ms.arg).name();
-            pn = format("parameter '{}'", diag::span_str(self.source, ln.start, ln.end));
+            if is_tail_call {
+                pn = format("argument {}", ms.arg + 1);
+            } else {
+                let ln = body.local(body.returns + ms.arg).name();
+                pn = format("parameter '{}'", diag::span_str(self.source, ln.start, ln.end));
+            }
         }
         return switch ms.reason {
             irt::TR_NOT_TAIL => format("it is not in tail position: the function does not return its result as it is"),
@@ -1330,12 +1377,21 @@ extend tc::TypeChecker {
                 "the argument for {} has another type than the parameter (another instance, or a conversion the jump does not repeat)",
                 pn.as_str(),
             ),
-            irt::TR_BORROW => format(
-                "the argument for {} may hold a borrow of {}, which the next iteration overwrites",
-                pn.as_str(),
-                nm.as_str(),
-            ),
+            irt::TR_BORROW => if is_tail_call {
+                format(
+                    "{} may hold a borrow of {}, which the call's frame teardown invalidates",
+                    pn.as_str(),
+                    nm.as_str(),
+                )
+            } else {
+                format(
+                    "the argument for {} may hold a borrow of {}, which the next iteration overwrites",
+                    pn.as_str(),
+                    nm.as_str(),
+                )
+            },
             irt::TR_CANCEL => format("it can accept a task cancellation, whose check runs after it returns"),
+            irt::TR_VARIADIC => format("variadic functions and calls cannot be tail calls"),
             _ => format("the function takes a raw address of {}, which could be read after the call", nm.as_str()),
         };
     }

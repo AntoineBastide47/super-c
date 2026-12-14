@@ -2089,7 +2089,7 @@ fn mark_rare_callees(pk: &mut Package, held: u32) {
             continue;
         }
         let b = &pk.bodies[y.def as usize];
-        if b.naked || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
+        if b.naked || b.tail_call || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
             continue;
         }
         // A SIMD-dispatched function tail-jumps directly to separate `__fs*` copy symbols; skip

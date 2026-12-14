@@ -238,7 +238,9 @@ pub(package) fn body_hash(h: &mut Hash128, pk: &Package, b: &Body, facts: bool, 
     h.u64s(&b.field_ranges);
     h.u64s(&b.field_rels);
     h.u64s(&b.counts);
-    h.w(b.fmath as u64 | b.ct as u64 << 8 | b.naked as u64 << 9 | b.pflags as u64 << 16 | b.seed_ret_flags as u64 << 24);
+    h.w(
+        b.fmath as u64 | b.ct as u64 << 8 | b.naked as u64 << 9 | b.tail_call as u64 << 10 | b.pflags as u64 << 16 | b.seed_ret_flags as u64 << 24,
+    );
     h.w(b.seed_ret_rel);
     h.w(b.seed_ret_lo as u64);
     h.w(b.seed_ret_hi as u64);

@@ -1971,6 +1971,9 @@ pub(package) struct Body {
     /// A naked function (`@unsafe(naked)`): its machine code is its `O_ASM` templates alone, in order,
     /// without a prologue or an epilogue.
     pub(package) naked: bool,
+    /// A `@tail_call` function: returning calls must lower to constant-stack sibling/tail jumps in every
+    /// build profile (refusing if a backend cannot emit a tail jump).
+    pub(package) tail_call: bool,
     /// Prover-discharged body flags (`PF_*`, e.g. `PF_TOTAL`: panic-free and terminating).
     pub(package) pflags: u8,
     /// Proved `ensures` return-value facts (`RET_*`) seeded into `BodySum`.
@@ -2078,6 +2081,7 @@ extend Body {
         self.ct = false;
         self.cpu = Cpu::none();
         self.naked = false;
+        self.tail_call = false;
         self.pflags = 0;
         self.seed_ret_flags = 0;
         self.seed_ret_rel = 0;
@@ -2088,7 +2092,7 @@ extend Body {
 
     /// Whether `o` is the same body: every table and fact equal (the emission cursor aside).
     pub(package) const fn same(self: &Self, o: &Body) bool {
-        return self.insts == o.insts && self.blocks == o.blocks && self.params == o.params && self.pool == o.pool && self.words == o.words && self.slots == o.slots && self.syms == o.syms && self.msgs == o.msgs && self.locs == o.locs && self.lines == o.lines && self.inl == o.inl && self.sig == o.sig && self.refs == o.refs && self.owned == o.owned && self.bools == o.bools && self.ranges == o.ranges && self.rels == o.rels && self.field_ranges == o.field_ranges && self.field_rels == o.field_rels && self.counts == o.counts && self.fmath == o.fmath && self.scopes == o.scopes && self.ct == o.ct && self.cpu == o.cpu && self.naked == o.naked && self.pflags == o.pflags && self.seed_ret_flags == o.seed_ret_flags && self.seed_ret_rel == o.seed_ret_rel && self.seed_ret_lo == o.seed_ret_lo && self.seed_ret_hi == o.seed_ret_hi;
+        return self.insts == o.insts && self.blocks == o.blocks && self.params == o.params && self.pool == o.pool && self.words == o.words && self.slots == o.slots && self.syms == o.syms && self.msgs == o.msgs && self.locs == o.locs && self.lines == o.lines && self.inl == o.inl && self.sig == o.sig && self.refs == o.refs && self.owned == o.owned && self.bools == o.bools && self.ranges == o.ranges && self.rels == o.rels && self.field_ranges == o.field_ranges && self.field_rels == o.field_rels && self.counts == o.counts && self.fmath == o.fmath && self.scopes == o.scopes && self.ct == o.ct && self.cpu == o.cpu && self.naked == o.naked && self.tail_call == o.tail_call && self.pflags == o.pflags && self.seed_ret_flags == o.seed_ret_flags && self.seed_ret_rel == o.seed_ret_rel && self.seed_ret_lo == o.seed_ret_lo && self.seed_ret_hi == o.seed_ret_hi;
     }
 
     /// Copy the body-level metadata tables and flags into a cleared `o` (keeping `o`'s instructions,
@@ -2115,6 +2119,7 @@ extend Body {
         o.ct = self.ct;
         o.cpu = self.cpu;
         o.naked = self.naked;
+        o.tail_call = self.tail_call;
         o.pflags = self.pflags;
         o.seed_ret_flags = self.seed_ret_flags;
         o.seed_ret_rel = self.seed_ret_rel;
@@ -2149,6 +2154,7 @@ extend Body {
         o.ct = self.ct;
         o.cpu = self.cpu;
         o.naked = self.naked;
+        o.tail_call = self.tail_call;
         o.pflags = self.pflags;
         o.seed_ret_flags = self.seed_ret_flags;
         o.seed_ret_rel = self.seed_ret_rel;
@@ -2185,6 +2191,7 @@ extend Body {
             ct: self.ct,
             cpu: self.cpu,
             naked: self.naked,
+            tail_call: self.tail_call,
             pflags: self.pflags,
             seed_ret_flags: self.seed_ret_flags,
             seed_ret_rel: self.seed_ret_rel,
@@ -2221,6 +2228,7 @@ extend Body {
             ct: self.ct,
             cpu: self.cpu,
             naked: self.naked,
+            tail_call: self.tail_call,
             pflags: self.pflags,
             seed_ret_flags: self.seed_ret_flags,
             seed_ret_rel: self.seed_ret_rel,
@@ -2374,6 +2382,7 @@ extend Body {
         }
         d.refs.extend_copy(&self.refs);
         d.naked = self.naked;
+        d.tail_call = self.tail_call;
     }
 
     // `compact_pool`'s copy of signature `s`, its aggregates' layouts copied too.

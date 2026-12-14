@@ -433,6 +433,24 @@ pub(package) fn entry_ret_agg<G: RegGen + NativeGen>(g: &mut G, sret_reg: u8) {
     }
 }
 
+/// Whether call `i` (`t`) is immediately followed by `O_RET` returning its result (a LIR tail call).
+pub(package) const fn is_lir_tail_ret(b: &Body, blk: Block, i: u32, t: Inst) bool {
+    if i + 2 != blk.start + blk.len {
+        return false;
+    }
+    let r = b.insts[i as usize + 1];
+    if r.op != O_RET {
+        return false;
+    }
+    if r.a == i && t.ty != T_NONE || r.a == VNONE && t.ty == T_NONE {
+        return true;
+    }
+    // Aggregate result written directly into caller's sret parameter (`fwd`).
+    let rt = b.pool[t.b as usize + 2];
+    let own = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
+    return (rt & AGG) != 0 && rt == b.pool[b.sig as usize + 2] && t.ty == T_NONE && b.pool[(t.c + b.pool[t.b as usize]) as usize] == own;
+}
+
 /// Whether call `i` (`t`) has sibling-call shape (without marking `tail_ret`).
 pub(package) fn sib_shape<G: RegGen + NativeGen>(g: &mut G, i: u32, t: Inst, no_variadic: bool) bool {
     let b = g.cr_ref().b();

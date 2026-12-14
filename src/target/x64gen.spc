@@ -174,7 +174,12 @@ const PM_V_WIN: u64 = 0x003C0000; // xmm2..xmm5
 const TAIL_REG: u32 = 0xFFFFFF00;
 
 // `jmp r` (2 or 3 bytes), then `int3` to 5 bytes: the size of the `jmp rel32` it replaces.
-const fn jmp_reg(r: u8) [u8; 5] {
+// Indirect tail jump through `r`: on Microsoft x64 (`win`), `REX.W jmp r64` (`48/49 FF E0..E7`)
+// is the unwinder-recognized epilogue terminator; on SysV, `jmp r64` (`[41] FF E0..E7`).
+const fn jmp_reg(r: u8, win: bool) [u8; 5] {
+    if win {
+        return [0x48 | r >> 3, 0xFF, 0xE0 | r & 7, 0xCC, 0xCC];
+    }
     if r >= 8 {
         return [0x41, 0xFF, 0xE0 | r & 7, 0xCC, 0xCC];
     }
@@ -4562,7 +4567,8 @@ extend Gen {
         // Sibling calls leave the frame first: none with a canary to check, variadic arguments in it, or the
         // address of a slot or of an aggregate parameter that arrives in registers that may outlive it.
         place::held_params(b, &self.cr.self_lay, &mut self.cr.pheld);
-        self.cr.tail_ok = !self.pm && p.tail && self.cr.canary < 0 && !va && place::tail_candidate(b) && !lver::frame_escapes(
+        let allow_tail = p.tail || b.tail_call;
+        self.cr.tail_ok = !self.pm && allow_tail && self.cr.canary < 0 && !va && place::tail_candidate(b) && !lver::frame_escapes(
             p,
             b,
             &self.cr.pheld,
@@ -8167,8 +8173,16 @@ extend Gen {
         self.clate = late;
         self.crefmv = crefmv;
         gc::call_post_args(self, i, t, rmov, rres, resmv, sret_r, S1);
-        let sib = tpl.len() == 0 && (t.op == O_CALL || !self.win) && self.sibling(i, t);
-        let creg = ctarget != NOREG && (ast::pick(self.win, XFIX_WIN, XFIX_SYSV) & bit(ctarget)) == 0;
+        let sib = tpl.len() == 0 && self.sibling(i, t);
+        if !sib && tpl.len() == 0 && b.tail_call && gc::is_lir_tail_ret(
+            b,
+            b.blocks[self.cr.lv.def_blk[i as usize] as usize],
+            i,
+            t,
+        ) {
+            return self.cr.refuse("tail call in '@tail_call' function cannot lower to a sibling jump");
+        }
+        let creg = ctarget != NOREG && (self.xfix & bit(ctarget)) == 0;
         if t.op == O_CALLIND && ctarget == NOREG {
             self.materialize(t.a, S1);
         } else if t.op == O_CALLIND && sib && !creg {
@@ -8954,8 +8968,8 @@ extend Gen {
     // A sibling call's jump to object symbol `os` (`jmp rel32`, a relocation), or to r11 for NONE.
     fn tail_jump(self: &mut Self, os: u32) {
         if os == NONE || os >= TAIL_REG {
-            let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8));
-            let n: u32 = ast::pick(jr[0] == 0x41, 3, 2);
+            let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8), self.win);
+            let n: u32 = ast::pick(jr[0] != 0xFF, 3, 2);
             for k in 0..n {
                 self.c.byte(jr[k as usize]);
             }
@@ -9319,7 +9333,7 @@ extend Gen {
                 // jump in the jump's place.
                 self.drop_jump(at);
                 if os == NONE || os >= TAIL_REG {
-                    let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8));
+                    let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8), self.win);
                     for k in 0..5u32 {
                         self.c.b[(at - 1 + k) as usize] = jr[k as usize];
                     }

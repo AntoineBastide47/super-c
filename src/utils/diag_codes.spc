@@ -583,9 +583,11 @@ pub(package) const PUB_READ_FIELD_CONSTRUCT: u16 = 576;
 pub(package) const PUB_READ_FIELD_MOVE: u16 = 577;
 pub(package) const SEALED_INTERFACE_EXTEND: u16 = 578;
 pub(package) const FORBIDDEN_CAPABILITY: u16 = 579;
+pub(package) const TAIL_CALL_FUNCTION_HAS_NO_TAIL_CALL: u16 = 580;
+pub(package) const TAIL_CALL_CANNOT_BECOME_JUMP: u16 = 581;
 
 /// The number of codes, `NONE` included.
-pub(package) const COUNT: u16 = 580;
+pub(package) const COUNT: u16 = 582;
 
 /// The stable name of `code` (`mismatched_types_expected_found`), empty for `NONE` or an unknown code.
 pub(package) const fn name(code: u16) str<'static> {
@@ -1168,6 +1170,8 @@ pub(package) const fn name(code: u16) str<'static> {
         577 => "pub_read_field_move",
         578 => "sealed_interface_extend",
         579 => "forbidden_capability",
+        580 => "tail_call_function_has_no_tail_call",
+        581 => "tail_call_cannot_become_jump",
         _ => "",
     };
 }

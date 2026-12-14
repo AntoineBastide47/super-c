@@ -46,6 +46,8 @@ pub(package) const BR_TABLE: u8 = 0x0E;
 pub(package) const RETURN: u8 = 0x0F;
 pub(package) const CALL: u8 = 0x10;
 pub(package) const CALL_INDIRECT: u8 = 0x11;
+pub(package) const RETURN_CALL: u8 = 0x12;
+pub(package) const RETURN_CALL_INDIRECT: u8 = 0x13;
 pub(package) const DROP: u8 = 0x1A;
 pub(package) const SELECT: u8 = 0x1B;
 // Variables.

@@ -121,13 +121,19 @@ function. Never emit wrong machine code.
 Read the target `.spc` file for full tables:
   - **arm64 (`a64gen.spc`):** load/store pairing (`pair_next`, up to 7 pure scalar ops),
     `FOLD_XUSE`/`FOLD_XIDX` extended operands, `FOLD_CCMP` chains, `FOLD_FJOIN`, SVE
-    predicated `FOLD_PRED`, PSTATE.DIT save/set/restore for `@constant_time`, sibling tail
-    calls.
+    predicated `FOLD_PRED`, PSTATE.DIT save/set/restore for `@constant_time`, direct and indirect
+    sibling tail calls (`b`, `br x16`, and `-fno-plt` GOT jumps; guaranteed in all profiles for
+    `@tail_call`, refusing non-register arguments).
   - **x86-64 (`x64gen.spc`):** `Code::relax` short jumps + jump tables, `FOLD_LDOP` right
     memory operands, `FOLD_ZLANE`, `FOLD_VCMEM`, `FOLD_LEA`, VEX encoding across all SSE ops
     and intrinsic templates in AVX2 bodies (`Code.vex` + `vzeroupper`), EVEX-safe float sign
     reads (`movq`/`movd`), `Package.fit_lines` 64-byte line placement for small functions and
-    call-bearing loops on ELF/COFF.
+    call-bearing loops on ELF/COFF, direct and indirect sibling tail calls on SysV and Win64
+    (SEH-valid `REX.W jmp r64` on Win64; guaranteed in all profiles for `@tail_call`, refusing
+    non-register arguments).
+  - **Wasm32 (`wasmgen.spc`):** `@tail_call` bodies lower returning direct and indirect calls to
+    `return_call` (`0x12`) and `return_call_indirect` (`0x13`), emit the `+tail-call` target
+    feature in `wasmobj.spc`, and refuse if a tail call cannot lower.
   - **Assembly (`src/target/assembler.spc`):** module-level and inline `O_ASM` assemble via
     the ISA tables; `.alt_entry` marks secondary function entries (`SF_ALT`).
   - **Scalar copy levels:** see `super-c-compiler-internals` (`references/simd-backends.md`).

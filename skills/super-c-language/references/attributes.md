@@ -36,6 +36,7 @@
 | `@caller_location` | On a trailing `Caller` parameter (`std/error.spc`): omitted calls receive the call site's `Caller { file, line, col }`; nested `@caller_location` callers forward their own parameter |
 | `@blocking` | Run extern on blocking pool |
 | `@tail_recurse` | Every call of the function to itself must become a jump (see Functions); a function with a body only |
+| `@tail_call` | Every direct, mutual, or indirect returning tail call in the function must lower to a guaranteed sibling jump in every profile (see Functions); a function with a body only |
 | `@opaque` | A `spec fn` with a body is an unknown function of its arguments in proofs, but in the proof of a lemma whose `requires` or `ensures` call it; it may not name blocks (`owns`) (contracts-and-specs.md) |
 | `@trusted` | Marks an extern `ensures`, bodiless `spec fn`/`lemma` axiom, or intrinsic wrapper as assumed without proof (contracts-and-specs.md) |
 | `@prove_exhaustive` | Prove the function by running it at compile time on every value of its parameters, in place of the symbolic proof (contracts-and-specs.md, Contracts); a function with a body only |

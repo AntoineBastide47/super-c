@@ -29,6 +29,7 @@ pub(package) const TR_ADJUST: u8 = 5; // argument `arg` has another type than it
 pub(package) const TR_BORROW: u8 = 6; // argument `arg` may hold a borrow of `local`, which the jump overwrites
 pub(package) const TR_ADDRESS: u8 = 7; // a raw address of `local` exists: it could be read after the call
 pub(package) const TR_CANCEL: u8 = 8; // the call can accept a task cancellation: its check runs after it
+pub(package) const TR_VARIADIC: u8 = 9; // the function or call is variadic
 // The call never runs: an argument diverges (internal, never a miss).
 const TR_DEAD: u8 = 255;
 
@@ -85,6 +86,138 @@ pub(package) fn convert(b: &mut ir::CoreBody, ow: &mut bfx::Owner, misses: &mut 
         rewrite(b, ow, &tn, &ok);
     }
     return ok.len() as u32 + dead;
+}
+
+// Whether block `start` reaches `TM_RETURN` through only `TM_GOTO`, `TM_DROP`, storage markers,
+// and drop-flag constant writes (used to distinguish a void tail call followed by a drop from an
+// earlier helper call in a `@tail_call` function).
+const fn reaches_return_cleanup(b: &ir::CoreBody, start: u32) bool {
+    let mut cur = start;
+    for _ in 0..b.blocks_len() + 1 {
+        let blk = b.block(cur);
+        for si in 0..blk.stmt_len {
+            let st = b.stmt(blk.stmt_start + si);
+            if st.kind == ir::ST_STORAGE_DEAD || st.kind == ir::ST_STORAGE_LIVE {
+                continue;
+            }
+            if st.kind == ir::ST_ASSIGN {
+                let d = b.place(st.place);
+                let rv = b.rvalue(st.rvalue);
+                let ds = b.local(d.base).storage;
+                if d.proj_len == 0 && rv.kind == ir::RV_USE && b.operand(rv.a).kind == ir::OP_CONST && ds != ir::LS_RET && ds != ir::LS_STATIC_REF {
+                    continue;
+                }
+            }
+            return false;
+        }
+        let tm = blk.term;
+        if tm.kind == ir::TM_GOTO || tm.kind == ir::TM_DROP {
+            cur = tm.t0;
+            continue;
+        }
+        return tm.kind == ir::TM_RETURN && tm.args_len != ir::RET_CANCEL;
+    }
+    return false;
+}
+
+/// Verify every returning call (direct, mutual, or indirect) in a `@tail_call` body `b`.
+/// Calls that fail a tail-call precondition append a `TailMiss` to `misses`.
+/// Returns the number of returning tail-call sites found (valid or missed).
+pub(package) fn check_tail_calls(b: &ir::CoreBody, ow: &mut bfx::Owner, misses: &mut Vector<TailMiss>) u32 {
+    let p = unsafe &*ow.pkg;
+    let a = unsafe &*p.module_ast_const(b.owner.module);
+    let n = a.at_const(b.owner.node);
+    if n.kind != NodeKind::NODE_FUNCTION {
+        return 0;
+    }
+    if a.ext(b.owner.node).function.is_variadic() {
+        misses.push(TailMiss { span: n.span, at: n.span, local: LOCAL_UNKNOWN, arg: 0, reason: TR_VARIADIC });
+        return 1;
+    }
+    let tn = taint(b, ow);
+    let mut found: u32 = 0;
+    for bi in 0..b.blocks_len() {
+        let t = b.block(bi as u32).term;
+        if t.kind != ir::TM_CALL || t.dests_len != 1 {
+            continue;
+        }
+        let mut dead = false;
+        for k in 0..t.args_len {
+            let ty = b.operand(b.oper_arg((t.args_start + k) as usize)).ty;
+            if ow.ast_of(b.module).type_at(ty).kind == TypeKind::TYPE_NEVER {
+                dead = true;
+                break;
+            }
+        }
+        if dead {
+            continue;
+        }
+        let mut m = TailMiss { span: t.span, at: t.span, local: LOCAL_UNKNOWN, arg: 0, reason: 0 };
+        let mut wrote_ret = false;
+        let mut diverged = false;
+        path_after_ex(p, b, &t, &mut m, null, null, &mut wrote_ret, &mut diverged);
+        if diverged {
+            continue;
+        }
+        if m.reason != 0 {
+            let is_ret_site = if b.returns > 0 {
+                wrote_ret
+            } else {
+                (m.reason == TR_DROP || m.reason == TR_CANCEL) && reaches_return_cleanup(b, t.t0)
+            };
+            if is_ret_site {
+                found += 1;
+                misses.push(m);
+            }
+            continue;
+        }
+        found += 1;
+        if t.is_variadic {
+            m.reason = TR_VARIADIC;
+            misses.push(m);
+            continue;
+        }
+        let cps = callee_params(ow, &t);
+        let mut bad = false;
+        for k in 0..t.args_len {
+            let oi = b.oper_arg((t.args_start + k) as usize);
+            let o = b.operand(oi);
+            let mut by_ref = false;
+            if k < cps.len && o.kind != ir::OP_CONST {
+                let ca = ow.ast_of(t.callee.module);
+                let pt = ca.type_of(unsafe ca.list(cps)[k as usize]);
+                if pt != TYPE_NONE && ca.type_at(pt).kind == TypeKind::TYPE_REFERENCE && ow.ast_of(b.module).type_at(
+                    o.ty,
+                ).kind != TypeKind::TYPE_REFERENCE {
+                    by_ref = true;
+                }
+            }
+            let src = if by_ref {
+                place_root(b, &tn, o.data)
+            } else if ow.carries(b.module, o.ty) {
+                operand_taint(b, &tn, oi)
+            } else {
+                ir::IR_NONE
+            };
+            if src != ir::IR_NONE {
+                m.reason = TR_BORROW;
+                m.arg = k;
+                m.local = src;
+                misses.push(m);
+                bad = true;
+                break;
+            }
+        }
+        if bad {
+            continue;
+        }
+        if tn.raw != ir::IR_NONE {
+            m.reason = TR_ADDRESS;
+            m.local = tn.raw;
+            misses.push(m);
+        }
+    }
+    return found;
 }
 
 // A body whose calls to itself can become jumps: a function of its own (not a closure, a constant
@@ -340,11 +473,31 @@ fn path_after(
     deads: *mut Vector<ir::Statement>,
     blocks: *mut Vector<u32>,
 ) {
+    let mut wrote_ret = false;
+    let mut diverged = false;
+    path_after_ex(p, b, t, m, deads, blocks, &mut wrote_ret, &mut diverged);
+}
+
+fn path_after_ex(
+    p: &loader::Package,
+    b: &ir::CoreBody,
+    t: &ir::Terminator,
+    m: &mut TailMiss,
+    deads: *mut Vector<ir::Statement>,
+    blocks: *mut Vector<u32>,
+    wrote_ret: &mut bool,
+    diverged: &mut bool,
+) {
     let dp = b.place(b.dest_arg(t.dests_start as usize));
     if dp.proj_len != 0 || b.returns > 64 {
         m.reason = TR_NOT_TAIL;
         return;
     }
+    let all = if b.returns == 64 {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        (1u64 << b.returns as u64) - 1
+    };
     // A single result's fields (a tuple's members are its fields, in order).
     let fields = result_fields(p, b, dp.ty);
     // The locals holding the whole result, and those holding one member of it (`mem_k`).
@@ -425,6 +578,9 @@ fn path_after(
                 // A constant into the frame (a drop flag): nothing reads the frame after the return.
                 continue;
             }
+            if done == all && b.returns > 0 {
+                *wrote_ret = true;
+            }
             m.reason = if to_ret || held || reads_any(b, &rv, &whole) || reads_any(b, &rv, &mem_l) {
                 TR_NOT_TAIL
             } else {
@@ -433,17 +589,15 @@ fn path_after(
             m.at = st.span;
             return;
         }
+        if done == all && b.returns > 0 {
+            *wrote_ret = true;
+        }
         let tm = blk.term;
         if tm.kind == ir::TM_GOTO {
             cur = tm.t0;
             continue;
         }
         if tm.kind == ir::TM_RETURN {
-            let all = if b.returns == 64 {
-                0xFFFFFFFFFFFFFFFFu64
-            } else {
-                (1u64 << b.returns as u64) - 1
-            };
             if tm.args_len == ir::RET_CANCEL || done != all {
                 m.reason = TR_NOT_TAIL;
             }
@@ -451,6 +605,7 @@ fn path_after(
         }
         if tm.kind == ir::TM_UNREACHABLE {
             // The call does not return.
+            *diverged = true;
             return;
         }
         if tm.kind == ir::TM_DROP {

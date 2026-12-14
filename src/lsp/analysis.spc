@@ -2613,7 +2613,7 @@ fn prove_queue(
 fn reach_reads(p: &loader::Package, m: usize) bool {
     let a = p.modules.at(m).ast.get_ref();
     for k in 0..a.attrs.len() {
-        if a.attrs.at(k).kind == AttrKind::ATTR_TAIL_RECURSE as u8 {
+        if a.attrs.at(k).kind == AttrKind::ATTR_TAIL_RECURSE as u8 || a.attrs.at(k).kind == AttrKind::ATTR_TAIL_CALL as u8 {
             return p.find("std::parallel::runtime") >= 0;
         }
     }

@@ -2922,7 +2922,8 @@ pub(package) const fn cold_abi(y: Sym, nm: str) bool {
 pub(package) const fn preserve_most(p: &Package, s: u32, sig_flags: u32) bool {
     let y = p.syms[s as usize];
     let nm = p.spell(y.name);
-    return y.kind == SK_FUNC && cold_abi(y, nm) && !y.ext && !y.used && y.sect == NONE && (sig_flags & SIG_VARIADIC) == 0 && p.defines(
+    let tc = y.def != NONE && p.bodies[y.def as usize].tail_call;
+    return !tc && y.kind == SK_FUNC && cold_abi(y, nm) && !y.ext && !y.used && y.sect == NONE && (sig_flags & SIG_VARIADIC) == 0 && p.defines(
         s,
     ) && nm != "main";
 }

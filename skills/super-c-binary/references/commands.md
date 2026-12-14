@@ -87,7 +87,8 @@ prints the server version and exits.
 - Keeps bodies only for open docs, CTFE demands, and pending borrowck (closed bodies re-parse on
   demand). Coalesces waiting `didChange` messages, runs full analysis + always-panics + deferred
   asserts + lints with nearest `build.toml` settings, then incremental `borrowck_round` (with
-  `@tail_recurse` and cross-module recursion checks), yielding to incoming edits/requests.
+  `@tail_recurse`, `@tail_call`, and cross-module recursion checks), yielding to incoming
+  edits/requests.
 - Benchmark with `super-c bench --filter=lsp_` (`lsp_session`, `lsp_reuse`; `SC_LSP_STATS`).
 
 ## Auditing, API Diff, Tool Server, Scaffolding, Custom Commands, Bindgen, Vendor, and Update

@@ -228,6 +228,16 @@ inline void __sc_atomic_fence(int mo){__atomic_thread_fence(SC_MO_RMW(mo));}
 #else
 #define SC_RT_ATOMIC_NAMES
 #endif
+/* Guaranteed tail call hint for `@tail_call` functions whose callee signature matches the caller. */
+#if defined(__clang__) && defined(__has_attribute)
+#if __has_attribute(musttail)
+#define SC_MUSTTAIL __attribute__((musttail))
+#else
+#define SC_MUSTTAIL
+#endif
+#else
+#define SC_MUSTTAIL
+#endif
 /* The traps, defined once by the runtime (std/rt/base.spc): a message on stderr, then abort.
    `__sc_assert_fail` is the failure path of `assert`, out of line so a function that asserts stays small
    enough for the C compiler to inline: it prints `__head`, the `__n` bytes at `__m` and `__tail`. */

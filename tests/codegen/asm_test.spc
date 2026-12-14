@@ -20,6 +20,7 @@ import target::x64intrin as x64i;
 import target::wasmintrin as wasmi;
 import target::native as nat;
 import lir::parse as lparse;
+import lir::print as lprint;
 import stdlib;
 import tests::cli_harness as cli;
 import std::platform::fs;
@@ -3045,4 +3046,196 @@ fn proved_compact_encodings_fire_across_targets() {
     }
     assert(w.as_str().find("i32.store 20") >= 0 && w.as_str().find("i32.load 20") >= 0, w.as_str());
     assert(w.as_str().find("i32.const 16") < 0, w.as_str());
+}
+
+const TAIL_CALL_LIR_64: str = M"(lir ptr 8
+sym @even fn global
+sym @odd fn global
+sym @dispatch fn global
+fn @even
+  sig (i64) -> i32
+  tail_call
+b0(v0: i64):
+  v1 = call.i32 @odd(v0) : (i64) -> i32
+  ret v1
+fn @odd
+  sig (i64) -> i32
+  tail_call
+b0(v0: i64):
+  v1 = call.i32 @even(v0) : (i64) -> i32
+  ret v1
+fn @dispatch
+  sig (ptr, ptr, ptr, ptr) -> i32
+  tail_call
+b0(v0: ptr, v1: ptr, v2: ptr, v3: ptr):
+  v4 = load.ptr v3 align 3
+  v5 = call.ind.i32 v4(v0, v1, v2, v3) : (ptr, ptr, ptr, ptr) -> i32
+  ret v5
+)";
+
+const TAIL_CALL_LIR_WASM: str = M"(lir ptr 4
+sym @even fn global
+sym @odd fn global
+sym @dispatch fn global
+fn @even
+  sig (i64) -> i32
+  tail_call
+b0(v0: i64):
+  v1 = call.i32 @odd(v0) : (i64) -> i32
+  ret v1
+fn @odd
+  sig (i64) -> i32
+  tail_call
+b0(v0: i64):
+  v1 = call.i32 @even(v0) : (i64) -> i32
+  ret v1
+fn @dispatch
+  sig (ptr, ptr, ptr, ptr) -> i32
+  tail_call
+b0(v0: ptr, v1: ptr, v2: ptr, v3: ptr):
+  v4 = load.ptr v3 align 2
+  v5 = call.ind.i32 v4(v0, v1, v2, v3) : (ptr, ptr, ptr, ptr) -> i32
+  ret v5
+)";
+
+const TAIL_CALL_STACK_ARGS_64: str = M"(lir ptr 8
+sym @many fn global
+sym @caller fn global
+fn @many
+  sig (i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64):
+  ret v8
+fn @caller
+  sig (i64) -> i64
+  tail_call
+b0(v0: i64):
+  v1 = call.i64 @many(v0, v0, v0, v0, v0, v0, v0, v0, v0) : (i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64
+  ret v1
+)";
+
+@test
+fn tail_call_lowers_across_arm64_x64_win64_and_wasm32() {
+    // LIR text round-trip preserves `tail_call`.
+    let mut err = String::new();
+    let pk0 = lparse::parse(TAIL_CALL_LIR_64, &mut err).unwrap();
+    let mut printed = String::new();
+    lprint::print_package(&pk0, &mut printed);
+    assert(printed.as_str().find("  tail_call\n") >= 0, printed.as_str());
+    let pk1 = lparse::parse(&printed, &mut err).unwrap();
+    assert(
+        pk1.bodies[pk1.syms[pk1.find_symbol("dispatch") as usize].def as usize].tail_call,
+        "round-trip keeps tail_call",
+    );
+
+    // Even with `pk.tail == false` (debug/test), `tail_call` emits guaranteed sibling jumps.
+    let a_dir = code_of(TAIL_CALL_LIR_64, "even", "macos", "aarch64", false);
+    assert(a_dir.as_str().find("b ") >= 0 && a_dir.as_str().find("bl ") < 0, a_dir.as_str());
+    let a_ind = code_of(TAIL_CALL_LIR_64, "dispatch", "macos", "aarch64", false);
+    assert(a_ind.as_str().find("br x16") >= 0 && a_ind.as_str().find("blr ") < 0, a_ind.as_str());
+
+    let x_dir = code_of(TAIL_CALL_LIR_64, "even", "linux", "x86_64", false);
+    assert(x_dir.as_str().find("jmp") >= 0 && x_dir.as_str().find("call") < 0, x_dir.as_str());
+    let x_ind = code_of(TAIL_CALL_LIR_64, "dispatch", "linux", "x86_64", false);
+    assert(x_ind.as_str().find("jmpq *%") >= 0 && x_ind.as_str().find("call") < 0, x_ind.as_str());
+
+    // Windows x64 indirect sibling tail call must use SEH-valid REX.W jmp r64 (`48/49 FF E0..E7`).
+    let w_ind = code_of(TAIL_CALL_LIR_64, "dispatch", "windows", "x86_64", false);
+    assert(w_ind.as_str().find("jmpq *%") >= 0 && w_ind.as_str().find("call") < 0, w_ind.as_str());
+    let ds: [u32; 0] = [];
+    let mut win_o = Vector::<u8>::new();
+    let fwin: [u32; 1] = [pk0.find_symbol("dispatch")];
+    assert(
+        nat::object(
+            &pk0,
+            tgt::axis_index("windows", false),
+            tgt::axis_index("x86_64", true),
+            fwin[0..1],
+            ds[0..0],
+            "",
+            &mut win_o,
+            &mut err,
+        ),
+        err.as_str(),
+    );
+    let win_code = text_section(&win_o);
+    let mut saw_rexw_jmp = false;
+    for k in 0..win_code.len() {
+        if k + 2 < win_code.len() && (win_code[k] == 0x48 || win_code[k] == 0x49) && win_code[k + 1] == 0xFF && win_code[k + 2] >= 0xE0 && win_code[k + 2] <= 0xE7 {
+            saw_rexw_jmp = true;
+            break;
+        }
+    }
+    assert(saw_rexw_jmp, "win64 indirect tail call emits REX.W jmp r64");
+
+    // Wasm32 emits `return_call`, `return_call_indirect`, and `+tail-call` target feature.
+    let pw = lparse::parse(TAIL_CALL_LIR_WASM, &mut err).unwrap();
+    let fw: [u32; 3] = [pw.find_symbol("even"), pw.find_symbol("odd"), pw.find_symbol("dispatch")];
+    let mut wo_bytes = Vector::<u8>::new();
+    assert(
+        nat::object(
+            &pw,
+            tgt::axis_index("wasm", false),
+            tgt::axis_index("wasm32", true),
+            fw[0..3],
+            ds[0..0],
+            "",
+            &mut wo_bytes,
+            &mut err,
+        ),
+        err.as_str(),
+    );
+    let mut bodies = Vector::<(usize, usize)>::new();
+    assert(wasm_bodies(&wo_bytes, &mut bodies) && bodies.len() == 3, "three wasm bodies");
+    let mut w_all = String::new();
+    for bi in 0..bodies.len() {
+        let (w0, w1) = bodies[bi];
+        let mut p2 = w0;
+        while p2 < w1 {
+            let mut s = String::new();
+            let l = wa::disassemble(&wo_bytes, p2, w1, &mut s) as usize;
+            assert(l != 0, "wasm tail call instruction decodes");
+            w_all.push_string(&s);
+            w_all.push_byte(b'\n');
+            p2 += l;
+        }
+    }
+    assert(w_all.as_str().find("return_call ") >= 0, w_all.as_str());
+    assert(w_all.as_str().find("return_call_indirect ") >= 0, w_all.as_str());
+    let mut has_tf = false;
+    let feat = "tail-call";
+    for k in 0..wo_bytes.len() {
+        if k + feat.len() <= wo_bytes.len() {
+            let mut m = true;
+            for j in 0..feat.len() {
+                if wo_bytes[k + j] != feat.byte_at(j) {
+                    m = false;
+                    break;
+                }
+            }
+            if m {
+                has_tf = true;
+                break;
+            }
+        }
+    }
+    assert(has_tf, "wasm object records tail-call target feature");
+
+    // Backend refuses a `@tail_call` function whose callee requires stack-passed arguments.
+    let ps = lparse::parse(TAIL_CALL_STACK_ARGS_64, &mut err).unwrap();
+    let fs_: [u32; 1] = [ps.find_symbol("caller")];
+    for pair in [("macos", "aarch64"), ("linux", "x86_64"), ("windows", "x86_64")] {
+        let mut rej = Vector::<u8>::new();
+        err.clear();
+        let ok = nat::object(
+            &ps,
+            tgt::axis_index(pair.0, false),
+            tgt::axis_index(pair.1, true),
+            fs_[0..1],
+            ds[0..0],
+            "",
+            &mut rej,
+            &mut err,
+        );
+        assert(!ok && err.as_str().find("tail call in '@tail_call' function") >= 0, err.as_str());
+    }
 }

@@ -4221,7 +4221,7 @@ extend Opt {
     /// aggregate (an aggregate argument is a copy in the caller's frame) and no slot's address escapes (each
     /// call had a frame of its own). Whether any call did.
     pub(package) fn tail_self(self: &mut Self, pk: &Package, b: &mut Body, j: u32) bool {
-        if !pk.tail || b.naked || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
+        if !(pk.tail || b.tail_call) || b.naked || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
             return false;
         }
         let np = b.pool[b.sig as usize];
@@ -38415,7 +38415,7 @@ fn oc_scan_chunk(raw: *mut void, c: usize) {
     let mut rg = ColdRegion::new();
     for j in lo..hi {
         let s = unsafe *(cx.fn_of + j);
-        if s == NONE || pk.syms[s as usize].cold || pk.bodies[j].naked || pk.bodies[j].ct {
+        if s == NONE || pk.syms[s as usize].cold || pk.bodies[j].naked || pk.bodies[j].ct || pk.bodies[j].tail_call {
             continue;
         }
         if o.cold_region(&pk.bodies[j], &mut rg) {
@@ -40270,7 +40270,7 @@ const fn dup_hash_chunk(raw: *mut void, c: usize) {
         }
         let y = p.syms[ow as usize];
         let b = &bodies[k];
-        if y.own || b.naked || b.insts.len() == 0 {
+        if y.own || b.naked || b.tail_call || b.insts.len() == 0 {
             continue;
         }
         let mut h = mix(mix(b.insts.len() as u64, b.blocks.len() as u64), b.sig);

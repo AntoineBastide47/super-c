@@ -94,6 +94,7 @@ const BM_CPU_FULL: u32 = 1 << 25;
 const BM_NAKED: u32 = 1 << 26;
 const BM_PFLAGS: u32 = 1 << 27;
 const BM_SEED_RET: u32 = 1 << 28;
+const BM_TAIL_CALL: u32 = 1 << 29;
 
 const fn locs_nonzero(locs: &Vector<u32>) bool {
     for i in 0..locs.len() {
@@ -193,6 +194,9 @@ extend Body as Persist {
         }
         if self.naked {
             m |= BM_NAKED;
+        }
+        if self.tail_call {
+            m |= BM_TAIL_CALL;
         }
         if self.pflags != 0 {
             m |= BM_PFLAGS;
@@ -376,6 +380,7 @@ extend Body as Persist {
             self.cpu = Cpu::none();
         }
         self.naked = (m & BM_NAKED) != 0;
+        self.tail_call = (m & BM_TAIL_CALL) != 0;
         if (m & BM_PFLAGS) != 0 {
             self.pflags = load_new::<u8>(r);
         }
@@ -389,7 +394,7 @@ extend Body as Persist {
 }
 
 const MAGIC: u64 = 0x31454843414F4353u64; // "SCOACHE1"
-const VER: u64 = 9;
+const VER: u64 = 10;
 
 /// An entry (see the module comment): the symbols read (`syms`), the calls looked at (`calls`), the
 /// functions whose results the job read (`reads`), and the bodies' symbols, messages and line files all

@@ -48,7 +48,7 @@ const fn r(mn: str<'static>, pfx: u8, code: u32, imm: u8, al: u8) Row {
     return Row { mn: mn, pfx: pfx, code: code, imm: imm, al: al };
 }
 
-pub(package) const ROWS: [Row; 452] = [
+pub(package) const ROWS: [Row; 454] = [
     r("unreachable", 0x00, 0x0, K::NONE, 0),
     r("nop", 0x00, 0x1, K::NONE, 0),
     r("block", 0x00, 0x2, K::BT, 0),
@@ -66,6 +66,8 @@ pub(package) const ROWS: [Row; 452] = [
     r("return", 0x00, 0xF, K::NONE, 0),
     r("call", 0x00, 0x10, K::FUNC, 0),
     r("call_indirect", 0x00, 0x11, K::CALLI, 0),
+    r("return_call", 0x00, 0x12, K::FUNC, 0),
+    r("return_call_indirect", 0x00, 0x13, K::CALLI, 0),
     r("drop", 0x00, 0x1A, K::NONE, 0),
     r("i32.select", 0x00, 0x1B, K::NONE, 0),
     r("i64.select", 0x00, 0x1B, K::NONE, 0),

@@ -723,6 +723,11 @@ extend<'a> Parser<'a> {
                 self.body.ct = true;
                 return self.line_end_loc(&mut loc);
             }
+            if w == "tail_call" {
+                // `tail_call`: a `@tail_call` function's body (`Body.tail_call`).
+                self.body.tail_call = true;
+                return self.line_end_loc(&mut loc);
+            }
             if w == "total" {
                 self.body.pflags |= PF_TOTAL;
                 return self.line_end_loc(&mut loc);

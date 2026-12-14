@@ -150,6 +150,7 @@ pub(package) enum AttrKind {
     ATTR_C_WRITES, // `@writes(param, bytes)`: it writes that range through `param`
     ATTR_C_LANE_ACCESS, // `@lane_access`: it touches memory in active lanes at lane-dependent addresses
     ATTR_TAIL_RECURSE, // `@tail_recurse`: every call of the function to itself converts to a jump (`ir::tailcall`)
+    ATTR_TAIL_CALL, // `@tail_call`: every returning call must lower to a constant-stack tail jump (`ir::tailcall`, LIR)
     ATTR_THREAD_LOCAL, // `@thread_local` on a `static mut`: one object per OS thread
     ATTR_LAYOUT, // `@layout(size, align)` on an extern opaque type: a C value of that layout
     ATTR_WHEN, // `@when(c)`: the item exists only where build condition `c` holds; `arg` is its truth table

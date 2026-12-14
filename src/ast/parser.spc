@@ -5871,7 +5871,7 @@ extend Parser {
                     "",
                     "may only be applied to a function",
                 ),
-                AttrKind::ATTR_TAIL_RECURSE | AttrKind::ATTR_ASSOCIATIVE_MATH | AttrKind::ATTR_PROVE_EXHAUSTIVE => pick(
+                AttrKind::ATTR_TAIL_RECURSE | AttrKind::ATTR_TAIL_CALL | AttrKind::ATTR_ASSOCIATIVE_MATH | AttrKind::ATTR_PROVE_EXHAUSTIVE => pick(
                     has_body,
                     "",
                     "may only be applied to a function with a body",
@@ -6328,12 +6328,13 @@ fn known_attr_name(kind: u8, out: &mut String) {
     }
 }
 
-const FLAG_ATTR_COUNT: usize = 14;
-const NAMED_ATTRS: [(str<'static>, AttrKind); 18] = [
+const FLAG_ATTR_COUNT: usize = 15;
+const NAMED_ATTRS: [(str<'static>, AttrKind); 19] = [
     ("emit_macro", AttrKind::ATTR_EMIT_MACRO),
     ("blocking", AttrKind::ATTR_BLOCKING),
     ("no_const", AttrKind::ATTR_NO_CONST),
     ("tail_recurse", AttrKind::ATTR_TAIL_RECURSE),
+    ("tail_call", AttrKind::ATTR_TAIL_CALL),
     ("thread_local", AttrKind::ATTR_THREAD_LOCAL),
     ("ordered", AttrKind::ATTR_ORDERED),
     ("owned", AttrKind::ATTR_OWNED),
@@ -6351,7 +6352,7 @@ const NAMED_ATTRS: [(str<'static>, AttrKind); 18] = [
 ];
 
 // The attributes that are not C-facing, as `known_attributes` gives them.
-const ATTR_NAMES: [str<'static>; 32] = [
+const ATTR_NAMES: [str<'static>; 33] = [
     "emit_macro",
     "bench",
     "test",
@@ -6373,6 +6374,7 @@ const ATTR_NAMES: [str<'static>; 32] = [
     "target_feature",
     "simd_impl",
     "tail_recurse",
+    "tail_call",
     "thread_local",
     "layout",
     "when",

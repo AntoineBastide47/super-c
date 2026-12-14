@@ -119,6 +119,10 @@ Order facts that surprise people:
   re-lowerings, wrappers). It is not a pipeline stage.
 - Self tail calls become jumps in the same per-body step, after drop elaboration
   (`flow_ir::bc_tail_calls`, `ir::tailcall::convert`; emission converts the bodies it
-  lowers itself, before the inliner), in every profile. `@tail_recurse` errors come from
-  the borrow pass; without a keep (the language server, the in-process `compile` harness) only
-  a `@tail_recurse` function's bodies are elaborated and converted, for its errors.
+  lowers itself, before the inliner), in every profile. `@tail_recurse` and `@tail_call`
+  (`ir::tailcall::check_tail_calls`) errors come from the borrow pass; without a keep (the
+  language server, the in-process `compile` harness) only `@tail_recurse` and `@tail_call`
+  functions' bodies are elaborated and checked, for their errors. `@tail_call` carries
+  `Body.tail_call` into LIR (folding tail `jmp` returns at `-O0`, disabling callee inlining,
+  cold outlining, duplicate folding, and `preserve_most`) and emits `SC_MUSTTAIL` in C when
+  the caller and callee C signatures match.

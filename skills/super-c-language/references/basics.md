@@ -69,8 +69,13 @@ function takes a raw address of a local. `@tail_recurse` on the function makes e
 an error that names the reason; a call to the function from one of its closures and a function
 that never calls itself are errors too. A function returning a tuple converts when it returns the
 call's tuple, also rebuilt from its elements in order (`let (a, b) = f(..); return (a, b);`).
-Contract checks kept at run time (`-fcontract-checks`) make an `ensures` check follow the call, so
-it stays a call, unless the build proved the clause: a proved check after the call is dropped.
+`@tail_call` generalizes the guarantee to direct, mutual, and indirect returning calls: the
+function must have at least one tail call, and every tail call must lower to a constant-stack
+sibling jump in every profile (no post-call drop, `defer`, or cancellation check, no variadic
+function or call, no frame-local borrow in arguments, no raw address of a local, and register-passed
+arguments on native targets). Contract checks kept at run time (`-fcontract-checks`) make an
+`ensures` check follow the call, so it stays a call, unless the build proved the clause: a proved
+check after the call is dropped.
 
 A function or closure with results cannot reach the end of its body ("function 'f' can reach the
 end of its body without returning a value"): every path ends in a `return`, a call of a `!` or

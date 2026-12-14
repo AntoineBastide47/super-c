@@ -638,7 +638,7 @@ const KEYWORD_DOCS: [AttrDoc; 50] = [
     },
 ];
 
-const ATTR_DOCS: [AttrDoc; 44] = [
+const ATTR_DOCS: [AttrDoc; 45] = [
     AttrDoc {
         name: "emit_macro",
         sig: "@emit_macro",
@@ -716,6 +716,11 @@ const ATTR_DOCS: [AttrDoc; 44] = [
         name: "tail_recurse",
         sig: "@tail_recurse",
         doc: "Every call of the function to itself must be a tail call that becomes a jump; one that cannot is an error.",
+    },
+    AttrDoc {
+        name: "tail_call",
+        sig: "@tail_call",
+        doc: "Every returning call (direct, mutual, or indirect) must lower to a constant-stack tail jump; one that cannot is an error.",
     },
     AttrDoc {
         name: "prove_exhaustive",

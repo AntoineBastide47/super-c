@@ -51,7 +51,7 @@ pub(package) struct InlEvent {
 /// (as the optimizer leaves them).
 pub(package) const fn shape_ok(pk: &Package, s: u32, b: &Body) bool {
     let sy = pk.syms[s as usize];
-    if sy.noinline || b.naked || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 || le::keep_call(
+    if sy.noinline || b.naked || b.tail_call || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 || le::keep_call(
         pk.spell(sy.name),
     ) {
         return false;
@@ -80,6 +80,9 @@ pub(package) const fn not_ok_reason(pk: &Package, s: u32, b: &Body) str<'static>
     }
     if b.naked {
         return "naked";
+    }
+    if b.tail_call {
+        return "tail_call";
     }
     if b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
         return "variadic";
@@ -939,6 +942,7 @@ extend Inliner {
         o.field_rels.extend_copy(&c.field_rels);
         o.fmath = c.fmath;
         o.ct = c.ct;
+        o.tail_call = c.tail_call;
         o.cpu = c.cpu;
         o.pflags = c.pflags;
         o.seed_ret_flags = c.seed_ret_flags;
@@ -1440,6 +1444,7 @@ extend Inliner {
         o.field_rels.extend_copy(&c.field_rels);
         o.fmath = c.fmath;
         o.ct = c.ct;
+        o.tail_call = c.tail_call;
         o.cpu = c.cpu;
         o.pflags = c.pflags;
         o.seed_ret_flags = c.seed_ret_flags;

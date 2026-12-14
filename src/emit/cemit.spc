@@ -326,6 +326,8 @@ pub(package) struct CEmit {
     pub(package) glue_envs: Vector<GlueEnv>,
     // The current body returns a fixed array by value (in its carrier, `mret`).
     arr_ret: bool,
+    // The current body carries `@tail_call` (`SC_MUSTTAIL` on matching forwarded tail calls).
+    cur_tail_call: bool,
     /// Set by the caller before `emit_fn` for a `@noreturn` item: the signature (and so its
     /// prototype) gets the `_Noreturn` specifier; without it -Werror flags the paths behind a
     /// panic as reading uninitialized locals. Cleared on every emission.
@@ -2288,6 +2290,10 @@ extend CEmit {
 
     fn emit_fn_inner(self: &mut Self, b: &ir::CoreBody, name: str) bool {
         self.arr_ret = false;
+        self.cur_tail_call = b.owner.node != NODE_NONE && unsafe (*self.p().module_ast_const(b.owner.module)).attr_of(
+            b.owner.node,
+            AttrKind::ATTR_TAIL_CALL,
+        ) != null;
         // A plain function has no captured locals.
         self.cap_on = false;
         let dm = self.pr.start();
@@ -6998,16 +7004,172 @@ extend CEmit {
         }
         if skip != ir::IR_NONE {
             let k = ast::pick(b.returns == 1, self.c128_of(b, b.local(0).ty), 0);
+            let rvid = b.stmt(blk.stmt_start + skip).rvalue;
+            let mt = k == 0 && self.can_c_musttail(b, rvid);
             o.push_str(
-                mbe::if_s(k == 0, "  return ", mbe::if_s(k == 1, "  return SC_C128_IN_S(", "  return SC_C128_IN_U(")),
+                mbe::if_s(
+                    mt,
+                    "  SC_MUSTTAIL return ",
+                    mbe::if_s(
+                        k == 0,
+                        "  return ",
+                        mbe::if_s(k == 1, "  return SC_C128_IN_S(", "  return SC_C128_IN_U("),
+                    ),
+                ),
             );
-            if !self.emit_rvalue(b, b.stmt(blk.stmt_start + skip).rvalue, o) {
+            if !self.emit_rvalue(b, rvid, o) {
                 return false;
             }
             o.push_str(mbe::if_s(k == 0, ";\n", ");\n"));
             return true;
         }
         return self.emit_term_effect(o, b, bi);
+    }
+
+    fn c_ty_eq(self: &mut Self, m1: ModuleId, t1: TypeId, m2: ModuleId, t2: TypeId) bool {
+        if t1 == TYPE_NONE || t2 == TYPE_NONE {
+            return false;
+        }
+        let mut s1 = self.sget();
+        let mut s2 = self.sget();
+        let ok = self.ty_c(m1, t1, "", &mut s1) && self.ty_c(m2, t2, "", &mut s2) && s1.as_str() == s2.as_str();
+        self.sput(s1);
+        self.sput(s2);
+        return ok;
+    }
+
+    // Whether forwarded return rvalue `rvid` in a `@tail_call` body is a direct or indirect call whose
+    // parameter and return types match `b` (Clang's `__attribute__((musttail))` contract).
+    fn can_c_musttail(self: &mut Self, b: &ir::CoreBody, rvid: ir::RvalueId) bool {
+        if !self.cur_tail_call || b.returns != 1 || self.arr_ret || self.cap_on || self.split_abi(b) || self.erased(
+            b,
+            b.local(0).ty,
+        ) {
+            return false;
+        }
+        let rv = b.rvalue(rvid);
+        if rv.kind != ir::RV_USE {
+            return false;
+        }
+        let op = b.operand(rv.a);
+        if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
+            return false;
+        }
+        let pl = b.place(op.data);
+        if pl.proj_len != 0 || pl.base as usize >= self.sx_call_fwd.len() || !*self.sx_call_fwd.at(pl.base as usize) {
+            return false;
+        }
+        if self.c128_of(b, b.local(pl.base).ty) != 0 {
+            return false;
+        }
+        self.wx_build(b);
+        let rb = pl.base as usize;
+        if rb + 1 >= self.wx_coff.len() || self.wx_coff[rb + 1] != self.wx_coff[rb] + 1 {
+            return false;
+        }
+        let cblk = self.wx_cblk[self.wx_coff[rb] as usize];
+        let ct = b.block(cblk).term;
+        if ct.kind != ir::TM_CALL || ct.is_variadic || ct.dests_len != 1 || ct.args_len != b.args || ct.iface != TYPE_NONE || ct.recv != TYPE_NONE || self.counted_call(
+            b,
+            &ct,
+        ) {
+            return false;
+        }
+        if !self.c_ty_eq(b.module, b.place(b.dest_arg(ct.dests_start as usize)).ty, b.module, b.local(0).ty) {
+            return false;
+        }
+        for k in 0..b.args {
+            let pty = b.local(b.returns + k).ty;
+            if self.erased(b, pty) || !self.c_ty_eq(
+                b.module,
+                b.operand(b.oper_arg((ct.args_start + k) as usize)).ty,
+                b.module,
+                pty,
+            ) {
+                return false;
+            }
+        }
+        if ct.callee.node != NODE_NONE {
+            let ca = unsafe &*self.p().module_ast_const(ct.callee.module);
+            let cn = ca.at_const(ct.callee.node);
+            if cn.kind != NodeKind::NODE_FUNCTION {
+                return false;
+            }
+            let fd = ca.ext(ct.callee.node).function;
+            if fd.is_variadic() || fd.params.len != b.args || fd.returns.len != 1 {
+                return false;
+            }
+            if fd.generics.len == 0 {
+                if !self.c_ty_eq(
+                    b.module,
+                    b.local(0).ty,
+                    ct.callee.module,
+                    self.fn_ret_ty(ct.callee.module, ct.callee.node),
+                ) {
+                    return false;
+                }
+                for k in 0..b.args {
+                    if !self.c_ty_eq(
+                        b.module,
+                        b.local(b.returns + k).ty,
+                        ct.callee.module,
+                        self.param_decl_ty(ct.callee, k),
+                    ) {
+                        return false;
+                    }
+                }
+            } else if ct.callee.module != b.owner.module || ct.callee.node != b.owner.node {
+                return false;
+            }
+            return true;
+        }
+        if ct.a == ir::IR_NONE {
+            return false;
+        }
+        let mut cmV = b.module;
+        let mut ctV = b.operand(ct.a).ty;
+        let mut envV: usize = 0;
+        if !self.mg.resolve_env(b.module, ctV, &mut cmV, &mut ctV, &mut envV) {
+            cmV = b.module;
+            ctV = b.operand(ct.a).ty;
+            envV = self.mg.subs.len();
+        }
+        let cy = *unsafe (*self.p().module_ast_const(cmV)).type_at(ctV);
+        if !cy.fn_sig() {
+            return false;
+        }
+        let ca = unsafe &*self.p().module_ast_const(cmV);
+        if ca.sig_len(&cy, false) != b.args || ca.sig_len(&cy, true) != 1 {
+            return false;
+        }
+        let mut ok = true;
+        let mut s1 = self.sget();
+        let mut s2 = self.sget();
+        if !self.ty_c(b.module, b.local(0).ty, "", &mut s1) {
+            ok = false;
+        }
+        if ok {
+            let h0 = self.mg.hide_from(envV, cmV, ctV);
+            ok = self.ty_c(cmV, ca.sig_at(&cy, true, 0), "", &mut s2) && s1.as_str() == s2.as_str();
+            self.mg.unhide(h0);
+        }
+        for k in 0..b.args {
+            if !ok {
+                break;
+            }
+            s1.clear();
+            s2.clear();
+            if !self.ty_c(b.module, b.local(b.returns + k).ty, "", &mut s1) {
+                ok = false;
+                break;
+            }
+            let h0 = self.mg.hide_from(envV, cmV, ctV);
+            ok = self.ty_c(cmV, ca.sig_at(&cy, false, k), "", &mut s2) && s1.as_str() == s2.as_str();
+            self.mg.unhide(h0);
+        }
+        self.sput(s1);
+        self.sput(s2);
+        return ok;
     }
 
     // Reconstruct structured C over a reducible, simple-loop CFG: straight-line runs, `if`/`else`,
@@ -7967,6 +8129,10 @@ extend CEmit {
             return true;
         }
         self.arr_ret = false;
+        self.cur_tail_call = b.owner.node != NODE_NONE && unsafe (*self.p().module_ast_const(b.owner.module)).attr_of(
+            b.owner.node,
+            AttrKind::ATTR_TAIL_CALL,
+        ) != null;
         let mark = self.out.len();
         let pm = self.pr.start();
         let d0 = self.pr.ns[prb::P_DECL];
