@@ -476,6 +476,85 @@ fn main() i32 {
     );
 }
 
+const FAST_OP_PARITY_DECLS: str = M"(const fn wrap_sat_i8(a: i8, b: i8, s: u32) i64 {
+    let w1 = a.wrapping_add(b) as i64;
+    let w2 = a.wrapping_sub(b) as i64;
+    let w3 = a.wrapping_mul(b) as i64;
+    let w4 = a.wrapping_neg() as i64;
+    let w5 = a.wrapping_shl(s) as i64;
+    let w6 = a.wrapping_shr(s) as i64;
+    let s1 = a.saturating_add(b) as i64;
+    let s2 = a.saturating_sub(b) as i64;
+    let s3 = a.saturating_mul(b) as i64;
+    let r1 = a.rotate_left(s) as i64;
+    let r2 = a.rotate_right(s) as i64;
+    let b1 = a.trailing_zeros() as i64;
+    let b2 = a.leading_zeros() as i64;
+    let b3 = a.count_ones() as i64;
+    return w1 ^ w2 * 3 ^ w3 * 7 ^ w4 * 11 ^ w5 * 13 ^ w6 * 17 ^ s1 * 19 ^ s2 * 23 ^ s3 * 29 ^ r1 * 31 ^ r2 * 37 ^ b1 * 41 ^ b2 * 43 ^ b3 * 47;
+}
+const fn wrap_sat_u8(a: u8, b: u8, s: u32) u64 {
+    let w1 = a.wrapping_add(b) as u64;
+    let w2 = a.wrapping_sub(b) as u64;
+    let w3 = a.wrapping_mul(b) as u64;
+    let w4 = a.wrapping_neg() as u64;
+    let w5 = a.wrapping_shl(s) as u64;
+    let w6 = a.wrapping_shr(s) as u64;
+    let s1 = a.saturating_add(b) as u64;
+    let s2 = a.saturating_sub(b) as u64;
+    let s3 = a.saturating_mul(b) as u64;
+    let r1 = a.rotate_left(s) as u64;
+    let r2 = a.rotate_right(s) as u64;
+    let b1 = a.trailing_zeros() as u64;
+    let b2 = a.leading_zeros() as u64;
+    let b3 = a.count_ones() as u64;
+    return w1 ^ w2 * 3 ^ w3 * 7 ^ w4 * 11 ^ w5 * 13 ^ w6 * 17 ^ s1 * 19 ^ s2 * 23 ^ s3 * 29 ^ r1 * 31 ^ r2 * 37 ^ b1 * 41 ^ b2 * 43 ^ b3 * 47;
+}
+const fn wrap_sat_i32(a: i32, b: i32, s: u32) i64 {
+    return a.wrapping_add(b) as i64 ^ a.wrapping_sub(b) as i64 * 3 ^ a.wrapping_mul(b) as i64 * 5 ^ a.wrapping_neg() as i64 * 7 ^ a.wrapping_shl(s) as i64 * 11 ^ a.wrapping_shr(s) as i64 * 13 ^ a.saturating_add(b) as i64 * 17 ^ a.saturating_sub(b) as i64 * 19 ^ a.saturating_mul(b) as i64 * 23 ^ a.rotate_left(s) as i64 * 29 ^ a.rotate_right(s) as i64 * 31 ^ a.trailing_zeros() as i64 * 37 ^ a.leading_zeros() as i64 * 41 ^ a.count_ones() as i64 * 43;
+}
+const fn wrap_sat_u32(a: u32, b: u32, s: u32) u64 {
+    return a.wrapping_add(b) as u64 ^ a.wrapping_sub(b) as u64 * 3 ^ a.wrapping_mul(b) as u64 * 5 ^ a.wrapping_neg() as u64 * 7 ^ a.wrapping_shl(s) as u64 * 11 ^ a.wrapping_shr(s) as u64 * 13 ^ a.saturating_add(b) as u64 * 17 ^ a.saturating_sub(b) as u64 * 19 ^ a.saturating_mul(b) as u64 * 23 ^ a.rotate_left(s) as u64 * 29 ^ a.rotate_right(s) as u64 * 31 ^ a.trailing_zeros() as u64 * 37 ^ a.leading_zeros() as u64 * 41 ^ a.count_ones() as u64 * 43;
+}
+const fn wrap_sat_i64(a: i64, b: i64, s: u32) i64 {
+    return a.wrapping_add(b) ^ a.wrapping_sub(b) ^ a.wrapping_mul(b) ^ a.wrapping_neg() ^ a.wrapping_shl(s) ^ a.wrapping_shr(s) ^ a.saturating_add(b) ^ a.saturating_sub(b) ^ a.saturating_mul(b) ^ a.rotate_left(s) ^ a.rotate_right(s) ^ a.trailing_zeros() as i64 ^ a.leading_zeros() as i64 ^ a.count_ones() as i64;
+}
+const fn wrap_sat_u64(a: u64, b: u64, s: u32) u64 {
+    return a.wrapping_add(b) ^ a.wrapping_sub(b) ^ a.wrapping_mul(b) ^ a.wrapping_neg() ^ a.wrapping_shl(s) ^ a.wrapping_shr(s) ^ a.saturating_add(b) ^ a.saturating_sub(b) ^ a.saturating_mul(b) ^ a.rotate_left(s) ^ a.rotate_right(s) ^ a.trailing_zeros() as u64 ^ a.leading_zeros() as u64 ^ a.count_ones() as u64;
+}
+const fn lit_edge_cases() i64 {
+    let p: *const i64 = null;
+    let is_n: i64 = if p == null { 1 } else { 0 };
+    let z0: i64 = 0 + 0x0 + 0b0 + 0o0 + ('\0' as i64);
+    let c1: i64 = ('A' as i64) + 0xFF + 0b1010 + 0o77 - 1;
+    return is_n * 1000 + z0 + c1;
+}
+)";
+
+@test
+fn primitive_fast_ops_and_literals_match_runtime() {
+    let exprs: [str; 12] = [
+        "wrap_sat_i8(opq::<i8>(-128), opq::<i8>(-1), opq::<u32>(0))",
+        "wrap_sat_i8(opq::<i8>(127), opq::<i8>(1), opq::<u32>(11))",
+        "wrap_sat_i8(opq::<i8>(0), opq::<i8>(-128), opq::<u32>(3))",
+        "wrap_sat_u8(opq::<u8>(0), opq::<u8>(1), opq::<u32>(0))",
+        "wrap_sat_u8(opq::<u8>(255), opq::<u8>(200), opq::<u32>(13))",
+        "wrap_sat_i32(opq::<i32>(i32::MIN), opq::<i32>(-1), opq::<u32>(35))",
+        "wrap_sat_u32(opq::<u32>(u32::MAX), opq::<u32>(7), opq::<u32>(0))",
+        "wrap_sat_i64(opq::<i64>(i64::MIN), opq::<i64>(-1), opq::<u32>(0))",
+        "wrap_sat_i64(opq::<i64>(i64::MAX), opq::<i64>(5), opq::<u32>(67))",
+        "wrap_sat_u64(opq::<u64>(0), opq::<u64>(1), opq::<u32>(0))",
+        "wrap_sat_u64(opq::<u64>(u64::MAX), opq::<u64>(3), opq::<u32>(71))",
+        "lit_edge_cases()",
+    ];
+    let tys: [str; 12] = ["i64", "i64", "i64", "u64", "u64", "i64", "u64", "i64", "i64", "u64", "u64", "i64"];
+    let d = h::const_runtime_parity(FAST_OP_PARITY_DECLS, exprs, tys, []);
+    if d.len() != 0 {
+        eprintln("{}", d.as_str());
+    }
+    assert(d.len() == 0, "primitive integer fast-path methods and literal forms match runtime");
+}
+
 // The exit-code cases of the provider functions above, one program per group (`h::ExitBatch`):
 // a group builds once where each case built alone.
 @test

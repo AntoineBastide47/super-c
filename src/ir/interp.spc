@@ -42,6 +42,35 @@ pub(package) const IV_PTR: u8 = 7; // abstract pointer: object id << 32 | slot o
 pub(package) const IV_FN: u8 = 8; // function value: module << 32 | fn node in `i`
 // The instance arguments an object keeps: every argument of a generic aggregate (`TyInstance.args`).
 const OBJ_ARGS: usize = 8;
+
+// Fast-path opcodes for `std::core` primitive integer methods and runtime wrapping/bit externs
+// (`Interp.fast_ops`: `op | (BuiltinType << 8)`, 0 = not a fast op).
+const FO_NONE: u8 = 0;
+const FO_WADD: u8 = 1;
+const FO_WSUB: u8 = 2;
+const FO_WMUL: u8 = 3;
+const FO_WNEG: u8 = 4;
+const FO_WSHL: u8 = 5;
+const FO_WSHR: u8 = 6;
+const FO_SADD: u8 = 7;
+const FO_SSUB: u8 = 8;
+const FO_SMUL: u8 = 9;
+const FO_ROTL: u8 = 10;
+const FO_ROTR: u8 = 11;
+const FO_CTZ: u8 = 12;
+const FO_CLZ: u8 = 13;
+const FO_POPCNT: u8 = 14;
+const FO_EX_WADD64: u8 = 15;
+const FO_EX_WSUB64: u8 = 16;
+const FO_EX_WMUL64: u8 = 17;
+const FO_EX_WSHL64: u8 = 18;
+const FO_EX_WSHR64: u8 = 19;
+const FO_EX_WSAR64: u8 = 20;
+const FO_EX_MULO_U64: u8 = 21;
+const FO_EX_MULO_I64: u8 = 22;
+const FO_EX_CTZ64: u8 = 23;
+const FO_EX_CLZ64: u8 = 24;
+const FO_EX_POPCNT64: u8 = 25;
 // The operator of each vector comparison code, from `ir::SIMD_CMP_EQ` on.
 const CMP_TOKS: [TokenType; 6] = [
     TokenType::EqualEqual,
@@ -1020,6 +1049,14 @@ pub(package) struct Interp {
     pub(package) record_pause: u32, // >0 suppresses recording (a `const fn` call's speculative fold)
     pub(package) trap_in_constfn: bool,
     pub(package) item_unseen: bool, // true if an evaluation read an unchecked constant (`visible_node` false)
+    used_has_probe: bool, // true if an evaluation called sc_has_i128/f128/f16 (runtime fold differs)
+    // Cached fast-path classification for `std::core` integer methods and runtime wrapping/bit externs,
+    // keyed `module << 32 | fn_node`, value `FO_* | (BuiltinType << 8)`.
+    fast_ops: Map<u64, u16>,
+    // Per-reader dedup of `note_body_edge` so looped calls to one callee resolve `item_of` once.
+    edge_item: loader::ItemId,
+    edge_last: u64,
+    edge_seen: Set<u64>,
     // Engine serialization for parallel stages: off = single-threaded. Task-aware (waiters PARK --
     // a raw mutex here deadlocks under safepoint preemption) and reentrant by task token -- the
     // interpreter re-enters its own facade while lowering callee bodies.
@@ -1157,6 +1194,8 @@ pub(package) fn interp_new(pkg: *const loader::Package) Interp {
         lsvc: lay::Svc::new(pkg),
         call_memo: CallMemo::new(),
         cur_item: loader::ITEM_NONE,
+        edge_item: loader::ITEM_NONE,
+        edge_last: u64::MAX,
         elock_sem: psy::Semaphore::new(0),
         elock_state: UnsafeCell::<u64>::new(0),
         wl_own: -1,
@@ -1348,6 +1387,7 @@ extend Interp {
             self.item_fail_frames.truncate(0);
         }
         self.failed = false;
+        self.used_has_probe = false;
     }
 
     const fn p<'a>(self: &Self) &'a loader::Package {
@@ -3630,6 +3670,17 @@ extend Interp {
         if !self.dyn_rec || self.cur_item == loader::ITEM_NONE {
             return;
         }
+        let key = m as u64 << 32 | fnode as u64;
+        if self.cur_item == self.edge_item {
+            if key == self.edge_last || self.edge_seen.contains(&key) {
+                return;
+            }
+        } else {
+            self.edge_item = self.cur_item;
+            self.edge_seen.clear();
+        }
+        self.edge_last = key;
+        self.edge_seen.insert(key);
         let mut cont = NODE_NONE;
         let item9 = pick(self.container_of(m, fnode, &mut cont) == 0, fnode, cont);
         self.note_dyn_edge(m, item9);
@@ -4205,6 +4256,11 @@ extend Interp {
                 }
             }
         }
+        if !closure && t.targs_len == 0 && t.iface == TYPE_NONE && t.dests_len <= 1 && !Ast::in_body(fnode) && (is_extern || fm == self.p().core_module) {
+            if self.try_fast_op(b, env, t, fm, fnode, is_extern, args) {
+                return !self.failed;
+            }
+        }
         if is_extern {
             // On a target whose C library is std's (wasm), a libm call runs the function the program
             // links, so the constant equals the call's run-time value bit for bit.
@@ -4702,6 +4758,307 @@ extend Interp {
         }
     }
 
+    // Classify `(fm, fnode)` for `try_fast_op` once and cache the packed `(op | bt << 8)` tag.
+    fn fast_op_of(self: &mut Self, fm: ModuleId, fnode: NodeId, is_extern: bool) u16 {
+        let key = fm as u64 << 32 | fnode as u64;
+        switch self.fast_ops.get(&key) {
+            Some(v) => {
+                return *v;
+            },
+            None => {},
+        }
+        let da = unsafe &*self.p().module_ast_const(fm);
+        let nm = da.at_const(da.ext_name(fnode)).as_data.name.text;
+        let mut tag: u16 = FO_NONE;
+        if is_extern {
+            let op = if self.span_is(fm, nm, "sc_wadd64") {
+                FO_EX_WADD64
+            } else if self.span_is(fm, nm, "sc_wsub64") {
+                FO_EX_WSUB64
+            } else if self.span_is(fm, nm, "sc_wmul64") {
+                FO_EX_WMUL64
+            } else if self.span_is(fm, nm, "sc_wshl64") {
+                FO_EX_WSHL64
+            } else if self.span_is(fm, nm, "sc_wshr64") {
+                FO_EX_WSHR64
+            } else if self.span_is(fm, nm, "sc_wsar64") {
+                FO_EX_WSAR64
+            } else if self.span_is(fm, nm, "sc_mulo_u64") {
+                FO_EX_MULO_U64
+            } else if self.span_is(fm, nm, "sc_mulo_i64") {
+                FO_EX_MULO_I64
+            } else if self.span_is(fm, nm, "sc_ctz64") {
+                FO_EX_CTZ64
+            } else if self.span_is(fm, nm, "sc_clz64") {
+                FO_EX_CLZ64
+            } else if self.span_is(fm, nm, "sc_popcount64") {
+                FO_EX_POPCNT64
+            } else {
+                FO_NONE
+            };
+            tag = op;
+        } else if fm == self.p().core_module {
+            let fd = da.ext(fnode).function;
+            let mut ext = NODE_NONE;
+            if fd.is_const() && fd.body != NODE_NONE && fd.generics.len == 0 && self.container_of(fm, fnode, &mut ext) == 1 {
+                let xd = unsafe da.ext(ext).extend_def;
+                if xd.generics.len == 0 && xd.interface_type == NODE_NONE && xd.target_type != NODE_NONE {
+                    let tty = self.tof(fm, da, xd.target_type);
+                    if tty != TYPE_NONE {
+                        let ty = *da.type_at(tty);
+                        if ty.kind == TypeKind::TYPE_BUILTIN {
+                            let bt = unsafe ty.as_data.builtin;
+                            if bt_signed(bt) || bt_unsigned(bt) && bt != BuiltinType::BT_CHAR {
+                                let op = if self.span_is(fm, nm, "wrapping_add") {
+                                    FO_WADD
+                                } else if self.span_is(fm, nm, "wrapping_sub") {
+                                    FO_WSUB
+                                } else if self.span_is(fm, nm, "wrapping_mul") {
+                                    FO_WMUL
+                                } else if self.span_is(fm, nm, "wrapping_neg") {
+                                    FO_WNEG
+                                } else if self.span_is(fm, nm, "wrapping_shl") {
+                                    FO_WSHL
+                                } else if self.span_is(fm, nm, "wrapping_shr") {
+                                    FO_WSHR
+                                } else if self.span_is(fm, nm, "saturating_add") {
+                                    FO_SADD
+                                } else if self.span_is(fm, nm, "saturating_sub") {
+                                    FO_SSUB
+                                } else if self.span_is(fm, nm, "saturating_mul") {
+                                    FO_SMUL
+                                } else if self.span_is(fm, nm, "rotate_left") {
+                                    FO_ROTL
+                                } else if self.span_is(fm, nm, "rotate_right") {
+                                    FO_ROTR
+                                } else if self.span_is(fm, nm, "trailing_zeros") {
+                                    FO_CTZ
+                                } else if self.span_is(fm, nm, "leading_zeros") {
+                                    FO_CLZ
+                                } else if self.span_is(fm, nm, "count_ones") {
+                                    FO_POPCNT
+                                } else {
+                                    FO_NONE
+                                };
+                                if op != FO_NONE {
+                                    tag = op as u16 | bt as u16 << 8;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.fast_ops.insert(key, tag);
+        return tag;
+    }
+
+    // Fast path for total `std::core` primitive integer methods and runtime wrapping/bit externs,
+    // bypassing CallMemo, autoref, frame allocation, and string-matching in `intercept`.
+    fn try_fast_op(
+        self: &mut Self,
+        b: &ir::CoreBody,
+        env: u32,
+        t: &ir::Terminator,
+        fm: ModuleId,
+        fnode: NodeId,
+        is_extern: bool,
+        args: &Vector<IVal>,
+    ) bool {
+        if !is_extern && (self.p().icost_on || self.cur_item != loader::ITEM_NONE && self.p().idx().items.at(
+            self.cur_item as usize,
+        ).module == fm) {
+            return false;
+        }
+        let tag = self.fast_op_of(fm, fnode, is_extern);
+        let op = (tag & 0xFF) as u8;
+        if op == FO_NONE {
+            return false;
+        }
+        let nargs = args.len();
+        let unary = op == FO_WNEG || op == FO_CTZ || op == FO_CLZ || op == FO_POPCNT || op == FO_EX_CTZ64 || op == FO_EX_CLZ64 || op == FO_EX_POPCNT64;
+        if unary && (nargs != 1 || args.at(0).kind != IV_INT) {
+            return false;
+        }
+        if !unary && (nargs != 2 || args.at(0).kind != IV_INT || args.at(1).kind != IV_INT) {
+            return false;
+        }
+        if !is_extern {
+            self.note_read(fm, fnode);
+            self.note_body_edge(fm, fnode);
+        }
+        let rt = if t.dests_len >= 1 {
+            b.place(b.dest_arg(t.dests_start as usize)).ty
+        } else {
+            TYPE_NONE
+        };
+        let x = args.at(0).i;
+        let y = if unary {
+            0i64
+        } else {
+            args.at(1).i
+        };
+        let mut out = none();
+        if op >= FO_EX_WADD64 {
+            if op == FO_EX_MULO_U64 {
+                let (_, o) = (x as u64).overflowing_mul(y as u64);
+                out = iv_bool(b.module, rt, o);
+            } else if op == FO_EX_MULO_I64 {
+                let (_, o) = x.overflowing_mul(y);
+                out = iv_bool(b.module, rt, o);
+            } else {
+                let r = if op == FO_EX_WADD64 {
+                    x.wrapping_add(y)
+                } else if op == FO_EX_WSUB64 {
+                    x.wrapping_sub(y)
+                } else if op == FO_EX_WMUL64 {
+                    x.wrapping_mul(y)
+                } else if op == FO_EX_WSHL64 {
+                    x.wrapping_shl(y as u32)
+                } else if op == FO_EX_WSHR64 {
+                    (x as u64).wrapping_shr(y as u32) as i64
+                } else if op == FO_EX_WSAR64 {
+                    x.wrapping_shr(y as u32)
+                } else if op == FO_EX_CTZ64 {
+                    (x as u64).trailing_zeros() as i64
+                } else if op == FO_EX_CLZ64 {
+                    (x as u64).leading_zeros() as i64
+                } else {
+                    (x as u64).count_ones() as i64
+                };
+                out = iv_int(b.module, rt, r);
+            }
+        } else {
+            let bt = (tag >> 8) as BuiltinType;
+            let pw = self.pw();
+            let bits = bt_bits(bt, pw);
+            let mask: u64 = if bits == 64 {
+                ~0u64
+            } else {
+                (1u64 << bits as u64) - 1u64
+            };
+            let signed = bt_signed(bt);
+            let r = if op == FO_WADD {
+                wrap_to(bt, x.wrapping_add(y), pw)
+            } else if op == FO_WSUB {
+                wrap_to(bt, x.wrapping_sub(y), pw)
+            } else if op == FO_WMUL {
+                wrap_to(bt, x.wrapping_mul(y), pw)
+            } else if op == FO_WNEG {
+                wrap_to(bt, 0i64.wrapping_sub(x), pw)
+            } else if op == FO_WSHL {
+                let sh = y as u32 & (bits - 1) as u32;
+                wrap_to(bt, (x as u64).wrapping_shl(sh) as i64, pw)
+            } else if op == FO_WSHR {
+                let sh = y as u32 & (bits - 1) as u32;
+                if signed {
+                    wrap_to(bt, wrap_to(bt, x, pw).wrapping_shr(sh), pw)
+                } else {
+                    ((x as u64 & mask) >> sh as u64) as i64
+                }
+            } else if op == FO_ROTL {
+                let sh = y as u32 & (bits - 1) as u32;
+                let u = x as u64 & mask;
+                let rot = if sh == 0 {
+                    u
+                } else {
+                    (u << sh as u64 | u >> (bits as u32 - sh) as u64) & mask
+                };
+                wrap_to(bt, rot as i64, pw)
+            } else if op == FO_ROTR {
+                let sh = y as u32 & (bits - 1) as u32;
+                let u = x as u64 & mask;
+                let rot = if sh == 0 {
+                    u
+                } else {
+                    (u >> sh as u64 | u << (bits as u32 - sh) as u64) & mask
+                };
+                wrap_to(bt, rot as i64, pw)
+            } else if op == FO_CTZ {
+                let u = x as u64 & mask;
+                if u == 0 {
+                    bits as i64
+                } else {
+                    u.trailing_zeros() as i64
+                }
+            } else if op == FO_CLZ {
+                let u = x as u64 & mask;
+                if u == 0 {
+                    bits as i64
+                } else {
+                    (u.leading_zeros() as i32 - (64 - bits)) as i64
+                }
+            } else if op == FO_POPCNT {
+                (x as u64 & mask).count_ones() as i64
+            } else if signed {
+                let min_v = if bits == 64 {
+                    I64_MIN
+                } else {
+                    -(1i64 << (bits - 1) as i64)
+                };
+                let max_v = if bits == 64 {
+                    I64_MAX
+                } else {
+                    (1i64 << (bits - 1) as i64) - 1
+                };
+                let sx = wrap_to(bt, x, pw);
+                let sy = wrap_to(bt, y, pw);
+                if op == FO_SADD {
+                    let (s, o) = sx.overflowing_add(sy);
+                    if o || s < min_v || s > max_v {
+                        pick(sy < 0, min_v, max_v)
+                    } else {
+                        s
+                    }
+                } else if op == FO_SSUB {
+                    let (d, o) = sx.overflowing_sub(sy);
+                    if o || d < min_v || d > max_v {
+                        pick(sy > 0, min_v, max_v)
+                    } else {
+                        d
+                    }
+                } else {
+                    let (p, o) = sx.overflowing_mul(sy);
+                    if o || p < min_v || p > max_v {
+                        pick(sx < 0 != sy < 0, min_v, max_v)
+                    } else {
+                        p
+                    }
+                }
+            } else {
+                let ux = x as u64 & mask;
+                let uy = y as u64 & mask;
+                if op == FO_SADD {
+                    let (s, o) = ux.overflowing_add(uy);
+                    if o || s > mask {
+                        mask as i64
+                    } else {
+                        s as i64
+                    }
+                } else if op == FO_SSUB {
+                    if ux < uy {
+                        0i64
+                    } else {
+                        (ux - uy) as i64
+                    }
+                } else {
+                    let (p, o) = ux.overflowing_mul(uy);
+                    if o || p > mask {
+                        mask as i64
+                    } else {
+                        p as i64
+                    }
+                }
+            };
+            out = iv_int(b.module, rt, r);
+        }
+        if t.dests_len >= 1 {
+            let dp = b.dest_arg(t.dests_start as usize);
+            self.write_place(b, env, dp, out);
+        }
+        return true;
+    }
+
     // Intercepted extern calls: the C heap, the trap runtime, std's Int<N> overflow and 128-bit probe, the
     // the runtime's bit counts, and libm.
     fn intercept(
@@ -4840,6 +5197,7 @@ extend Interp {
             if self.record_pause != 0 {
                 return self.fail();
             }
+            self.used_has_probe = true;
             out = iv_int(b.module, rt, 0);
         } else if self.wrap_name(fm, nm) {
             // The runtime's wrapping arithmetic: C's unsigned operators modulo 2^64.
@@ -6835,15 +7193,22 @@ extend Interp {
         }
         let c = b.constant(op.data);
         if c.kind == ir::CK_INT {
+            // Lowering parses every integer and char literal into `c.val` (0 for `null`, past-u64
+            // overflow, or malformed char literals), so only `c.val == 0` with a non-empty span needs
+            // source inspection.
+            if c.val != 0 || c.raw.end <= c.raw.start {
+                return iv_int(b.module, c.ty, c.val);
+            }
+            let s0n = self.src_of(b.module);
+            if c.raw.end == c.raw.start + 1 && c.raw.start as usize < s0n.len() && s0n.byte_at(c.raw.start as usize) == 48 {
+                return iv_int(b.module, c.ty, 0);
+            }
             // `null` IS the abstract null pointer, whatever type the record coalesced to
-            if c.raw.end > c.raw.start {
-                let s0n = self.src_of(b.module);
-                if c.raw.end as usize <= s0n.len() && s0n.slice(c.raw.start as usize, c.raw.end as usize) == "null" {
-                    return iv_ptr(b.module, c.ty, 0, 0);
-                }
+            if c.raw.end as usize <= s0n.len() && s0n.slice(c.raw.start as usize, c.raw.end as usize) == "null" {
+                return iv_ptr(b.module, c.ty, 0, 0);
             }
             let mut v: i64 = 0;
-            if !c.int_value(self.src_of(b.module), &mut v) {
+            if !c.int_value(s0n, &mut v) {
                 return self.bail();
             }
             return iv_int(b.module, c.ty, v);
@@ -11795,6 +12160,24 @@ extend Interp {
         return ok;
     }
 
+    // Record an already-evaluated `NODE_CALL` result into `fold_memo` when it flattens cleanly, so
+    // `Lowerer::fold_call` (`eval_leaves`) reuses it instead of re-evaluating the call during
+    // lowering or `InstGraph::collect`.
+    fn cache_fold(self: &mut Self, m: ModuleId, id: NodeId, key: u64, v: IVal) {
+        if self.item_unseen || self.used_has_probe || self.fold_memo.contains_key(&key) {
+            return;
+        }
+        let a = unsafe &*self.p().module_ast_const(m);
+        if !a.valid(id) || a.at_const(id).kind != NodeKind::NODE_CALL || !self.visible_node(m, id) {
+            return;
+        }
+        let mut r = FoldRow { leaves: Vector::<Leaf>::new(), bytes: Vector::<u8>::new() };
+        if self.flatten(v, 0, &mut r) {
+            self.fold_memo.insert(key, self.fold_rows.len() as i64);
+            self.fold_rows.push(r);
+        }
+    }
+
     /// The declaration ordinal of the variant of enum `dn` of module `m` whose discriminant is `tag`;
     /// -1 when none has it.
     pub(package) fn variant_of(self: &mut Self, m: ModuleId, dn: NodeId, tag: i64) i64 {
@@ -11975,8 +12358,11 @@ extend Interp {
         // holds for this one: `fold_fail`); a dropped attempt (`item_defer`) records nothing
         let scalar = !self.deferred && (v.kind == IV_INT || v.kind == IV_BOOL || v.kind == IV_FLOAT);
         let agg = !scalar && !self.failed && !self.deferred && (v.kind == IV_OBJ || v.kind == IV_PTR || v.kind == IV_FN || v.kind == IV_STR || v.kind == IV_UNIT);
-        if top && (scalar || agg) && self.keep_view == null {
-            self.whole.insert(key);
+        if top && (scalar || agg) {
+            if self.keep_view == null {
+                self.whole.insert(key);
+            }
+            self.cache_fold(m, id, key, v);
         }
         if scalar {
             self.ememo.insert(key, v);
@@ -12545,8 +12931,11 @@ extend Interp {
         self.rd_leave(key, mk);
         self.val_note(self.init_of(key), v, !self.failed && v.kind != IV_NONE);
         self.ev_depth -= 1;
-        if !self.failed && v.kind != IV_NONE && self.keep_view == null {
-            self.whole.insert(key);
+        if !self.failed && v.kind != IV_NONE {
+            if self.keep_view == null {
+                self.whole.insert(key);
+            }
+            self.cache_fold(m, id, key, v);
         }
         let scalar = v.kind == IV_INT || v.kind == IV_BOOL || v.kind == IV_FLOAT;
         if scalar {
