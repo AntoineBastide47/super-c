@@ -60,11 +60,12 @@ function. Never emit wrong machine code.
 - `shrinkable` moves the prologue/epilogue onto edges entering/leaving framed blocks
   (`Live::after`, laid out last) when all calls lie in rare blocks or when framed-edge cost is
   cheaper than an entry frame (`Live::frame_half`/`frame_pays`/`frame_keeps`). `place::shrink_close_after`
-  absorbs non-entry setup blocks that cannot reach a warm exit, and arm64 retries once via
-  `place::shrink_expand_homeless` when warm code runs out of scratch registers before falling back
-  to an entry frame. On arm64, when warm code touches `sp` (local slots) without `x29`, CSR-only
-  shrink-wrap (`warm_sp`) keeps `sub sp` at entry and defers callee-saved register saves/restores to
-  framed edges.
+  absorbs non-entry setup blocks that cannot reach a warm exit, and both arm64 and x86-64 retry
+  once via `place::shrink_expand_homeless` when warm code runs out of scratch registers before
+  falling back to an entry frame. On arm64 and x86-64 (SysV full, Win64 cold-exit-only), when
+  warm code touches local stack slots without a frame pointer read, CSR-only shrink-wrap
+  (`warm_sp`) keeps stack allocation at entry and defers callee-saved register saves/restores to
+  framed edges (with DWARF CFI on SysV and multi-entry `.pdata`/`.xdata` on Win64).
 - Disabled for bodies with stack canaries, slots aligned past 16 bytes, inline asm, return
   addresses, variadics, entry frame use, or arm64 PSTATE.DIT constant-time bodies.
 - Microsoft x64 forbids edges from framed blocks back to warm code (unwinder epilogue rule).
@@ -85,12 +86,12 @@ function. Never emit wrong machine code.
   the full value; `Core::narrow` disables `clean` shortcuts on narrower views; `Live::wide`
   values extend at definition and store 8 bytes wide.
 - **Inline block copies/fills (`mem_block`):** constant `memcpy`/`memset` up to 128 bytes
-  (`place::MEM_INLINE`; 256 bytes on arm64 for `memset` and non-overlapping `memcpy`,
-  `A64_MEM_INLINE`) emit inline; overlapping copies (`memcpy.overlap`) load all chunks before
-  storing (never copy overlapping enum fields chunk by chunk). On arm64, warm variable-size
-  `memset`/`memcpy` call per-object shared NEON leaf stubs in warm `S_TEXT` (`__sc_out.mset0`,
-  `__sc_out.mset`, `__sc_out.mcpy`, `__sc_out.mmov`) up to 2048 bytes (`memset`), 512 bytes
-  (`memcpy`), and 64 bytes overlap-safe (`memcpy.overlap`), tail-branching to libc above that limit.
+  (`place::MEM_INLINE`; 256 bytes on arm64 and x86-64 for `memset` and non-overlapping `memcpy`)
+  emit inline; overlapping copies (`memcpy.overlap`) load all chunks before storing (never copy
+  overlapping enum fields chunk by chunk). Warm variable-size `memset`/`memcpy` call per-object
+  shared SIMD leaf stubs in warm `S_TEXT` (`__sc_out.mset0`, `__sc_out.mset`, `__sc_out.mcpy`,
+  `__sc_out.mmov`) up to 2048 bytes (`memset`), 512 bytes (`memcpy`), and 64 bytes overlap-safe
+  (`memcpy.overlap`), tail-branching to libc above that limit.
 - **Hardened atomics (`CG_RELAXED_ACQUIRE`):** when `-frelaxed-acquire` / `-fno-weak-relaxed-atomics`
   or profile `relaxed-acquire = true` is active, LIR lowering (`Lower.relaxed_acquire` in
   `src/lir/lower.spc`) upgrades `O_ALOAD` (`MO_RELAXED` -> `MO_ACQUIRE`) and `O_ACAS` failure
@@ -113,7 +114,9 @@ function. Never emit wrong machine code.
   prop, CFG branch-narrowed `zbits`, dead-write elim, flag/branch/`ccmp` fusion, store-to-load
   fwd/CSE, `ldp`/`stp` pairing including `[x29, #-off]` OOB stack pairing/folding, pre/post-index
   folding, local list scheduling, per-CSR shrink-wrap, cold-only outlining).
-- **x86-64:** `btc` for the top bit; rewind emitted code only through `cut`.
+- **x86-64:** `btc` for the top bit, CFG-wide narrow zero-extension analysis
+  (`Core::plan_clean_z`), bottom-up IPRA across module SCCs and same-part pieces (`x64gen.spc`,
+  `native.spc`), constant-multiply `lea`/shift chains, and rewind emitted code only through `cut`.
 - **Both:** redundant copy-backs are skipped.
 
 ## Target-Specific Folds and Notes
