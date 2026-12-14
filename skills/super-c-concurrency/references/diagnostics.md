@@ -5,6 +5,7 @@
 | Tool | Purpose |
 |------|---------|
 | `SC_TASK_TRACE=1` | Trace scheduler decisions for the life of the process |
+| `SC_TASK_LIMIT=N` | Cap task-registry slots below `REG_SEG_SIZE * REG_MAX_SEGS` for bounded-capacity testing (`std/parallel/runtime.spc`) |
 | Panic messages | Include task id: `panic: [task 7] message` |
 | Stack overflow report | Names the stack that ran out, exits 134 (see below) |
 | Illegal instruction report | POSIX: `super-c: illegal instruction at 0x<pc>`, then previous handler or default SIGILL |

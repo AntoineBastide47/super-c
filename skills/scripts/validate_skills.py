@@ -33,6 +33,7 @@ SKILL_BY_PREFIX = {
     "src/build_system/": "super-c-binary",
     "src/main.spc": "super-c-binary",
     "src/lsp/": "super-c-binary",
+    "src/api/": "super-c-binary",
     "src/driver/": "super-c-compiler-internals",
     "src/ast/": "super-c-compiler-internals",
     "src/hir/": "super-c-compiler-internals",

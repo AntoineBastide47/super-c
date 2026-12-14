@@ -18,7 +18,8 @@ super-c build
 5. For clean C-compile timings, set `SC_NO_CACHE=1 SC_NO_EMIT_CACHE=1 SC_NO_TU_CACHE=1`.
 6. `bench/transpile_bench.spc` warms up on all cores, then defaults to `1` serial (`jobs=1`) and
    `3` all-core rounds for `self_compile` (`3` serial rounds for `self_transpile`). Override with
-   `SC_BENCH_JOBS=max|<N>`, `SC_BENCH_ROUNDS=<N>`, `SC_BENCH_NO_WARMUP=1`, and `SC_BENCH_NO_FRESH=1`
+   `SC_BENCH_JOBS=max|<N>`, `SC_BENCH_ROUNDS=<N>`, `SC_BENCH_NO_WARMUP=1`, and `SC_BENCH_NO_FRESH=1`,
+   or append per-bench JSONL records via `SC_BENCH_LOG=<path>`
    (canonical list: [environment.md](../../super-c-binary/references/environment.md)).
 7. Check byte identity locally between steps using the protocol in `super-c-self-hosting`
    ([fixpoint-verification.md](../../super-c-self-hosting/references/fixpoint-verification.md)).

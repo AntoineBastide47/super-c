@@ -28821,3 +28821,177 @@ b0(v0: i8, v1: i64):
     same_result(&before, &after, "drv_disjoint", al1, 11);
     same_result(&before, &after, "drv_disjoint", al0, 50);
 }
+
+// Non-escaping constant-size `malloc`/`calloc` freed once on every non-null path promotes to a private
+// stack slot (`heap2stack`) and scalarizes; escaping or out-of-bounds-offset allocations stay on the heap.
+@test
+fn heap2stack_promotes_read_allocs_and_keeps_escaping() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @malloc fn global
+sym @calloc fn global
+sym @free fn global
+sym @abort fn global
+sym @pair_malloc fn global
+sym @zero_calloc fn global
+sym @escapes fn global
+sym @oob_ptradd fn global
+fn @pair_malloc
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.ptr 0
+  v3 = iconst.i64 16
+  v4 = call.ptr @malloc(v3) : (i64) -> ptr
+  v5 = icmp.eq v4, v2
+  br v5, b1, b2
+b1: unlikely
+  call @abort() : () -> void
+  unreachable
+b2:
+  store v0, v4 align 3
+  v6 = ptradd v4+8
+  store v1, v6 align 3
+  v7 = load.i64 v4 align 3
+  v8 = load.i64 v6 align 3
+  v9 = add.i64 v7, v8
+  call @free(v4) : (ptr) -> void
+  ret v9
+fn @zero_calloc
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 2
+  v2 = iconst.i64 8
+  v3 = call.ptr @calloc(v1, v2) : (i64, i64) -> ptr
+  store v0, v3 align 3
+  v4 = ptradd v3+8
+  v5 = load.i64 v4 align 3
+  v6 = load.i64 v3 align 3
+  v7 = add.i64 v5, v6
+  call @free(v3) : (ptr) -> void
+  ret v7
+fn @escapes
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 8
+  v3 = call.ptr @malloc(v2) : (i64) -> ptr
+  store v1, v3 align 3
+  store v3, v0 align 3
+  v4 = load.i64 v3 align 3
+  call @free(v3) : (ptr) -> void
+  ret v4
+fn @oob_ptradd
+  sig (i8, i64) -> i64
+b0(v0: i8, v1: i64):
+  v2 = iconst.i64 8
+  v3 = call.ptr @malloc(v2) : (i64) -> ptr
+  store v1, v3 align 3
+  br v0, b1, b2
+b1:
+  v4 = ptradd v3+16
+  v5 = load.i64 v4 align 3
+  call @free(v3) : (ptr) -> void
+  ret v5
+b2:
+  v6 = load.i64 v3 align 3
+  call @free(v3) : (ptr) -> void
+  ret v6
+)",
+    );
+    verified(&a);
+    let tm = text_of(&a, "pair_malloc");
+    assert(!tm.contains("@malloc") && !tm.contains("@free") && !tm.contains("slot "), tm.as_str());
+    let tc = text_of(&a, "zero_calloc");
+    assert(!tc.contains("@calloc") && !tc.contains("@free") && !tc.contains("slot "), tc.as_str());
+    assert(text_of(&a, "escapes").contains("@malloc"), text_of(&a, "escapes").as_str());
+    assert(text_of(&a, "oob_ptradd").contains("@malloc"), text_of(&a, "oob_ptradd").as_str());
+    let a1: []u64 = [17, 25];
+    same_result(&b, &a, "pair_malloc", a1, 42);
+    let a2: []u64 = [99];
+    same_result(&b, &a, "zero_calloc", a2, 99);
+}
+
+// `Opt::reassociate` balances bitwise chains, folds multiple constants before regrouping, recovers and
+// preserves arm64 `FOLD_SHOP` shift pairing (never pairing two shifts or a shift with a constant), and
+// hides 3-leaf latency behind loads.
+@test
+fn reassociate_bitwise_folds_constants_preserves_shifts_and_hides_latency() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @or_tree4 fn global
+sym @or_fold_consts fn global
+sym @or_recover_shift fn global
+sym @or_keep_shifts fn global
+sym @add_3leaf_load fn global
+fn @or_tree4
+  sig (i32, i32, i32, i32) -> i32
+b0(v0: i32, v1: i32, v2: i32, v3: i32):
+  v4 = or.i32 v0, v1
+  v5 = or.i32 v4, v2
+  v6 = or.i32 v5, v3
+  ret v6
+fn @or_fold_consts
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 721420288
+  v3 = iconst.i32 3221226464
+  v4 = or.i32 v0, v2
+  v5 = or.i32 v4, v1
+  v6 = or.i32 v5, v3
+  ret v6
+fn @or_recover_shift
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 721420288
+  v3 = iconst.i32 5
+  v4 = shl.i32 v1, v3
+  v5 = or.i32 v4, v2
+  v6 = or.i32 v5, v0
+  ret v6
+fn @or_keep_shifts
+  sig (i32, i32, i32) -> i32
+b0(v0: i32, v1: i32, v2: i32):
+  v3 = iconst.i32 721420288
+  v4 = iconst.i32 5
+  v5 = iconst.i32 16
+  v6 = shl.i32 v1, v4
+  v7 = shl.i32 v2, v5
+  v8 = or.i32 v0, v3
+  v9 = or.i32 v8, v6
+  v10 = or.i32 v9, v7
+  ret v10
+fn @add_3leaf_load
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = load.i64 v0 align 3
+  v4 = add.i64 v3, v1
+  v5 = add.i64 v4, v2
+  ret v5
+)",
+    );
+    verified(&a);
+    // 4-leaf `or` balances into `(v0 | v1) | (v2 | v3)`: `v2` and `v3` combine directly.
+    let t4 = text_of(&a, "or_tree4");
+    assert(t4.contains("or.i32 v2, v3") || t4.contains("or.i32 v3, v2"), t4.as_str());
+    // Constant folding inside `or` chain: `0x2b000000 | 0xc00003e0 = 0xeb0003e0` (`-352320544` as signed i32).
+    let tf = text_of(&a, "or_fold_consts");
+    assert(tf.contains("-352320544"), tf.as_str());
+    // Shift fold recovery: `v0` pairs with `shl` (`v4`) first, constant (`v2`) stays in second operand of root.
+    let tr = text_of(&a, "or_recover_shift");
+    assert(tr.contains("or.i32 v0, v4") && tr.contains(", v2"), tr.as_str());
+    // Both shifts stay separated from each other and from the constant.
+    let tk = text_of(&a, "or_keep_shifts");
+    assert(!tk.contains("or.i32 v6, v7") && !tk.contains("or.i32 v7, v6"), tk.as_str());
+    assert(!tk.contains("or.i32 v6, v3") && !tk.contains("or.i32 v3, v6"), tk.as_str());
+    assert(!tk.contains("or.i32 v7, v3") && !tk.contains("or.i32 v3, v7"), tk.as_str());
+    // 3-leaf load latency hiding: `v1` and `v2` add first, independent of `load`.
+    let tl = text_of(&a, "add_3leaf_load");
+    assert(tl.contains("add.i64 v1, v2") || tl.contains("add.i64 v2, v1"), tl.as_str());
+    let q4: []u64 = [0x11, 0x220, 0x3300, 0x44000];
+    same_result(&b, &a, "or_tree4", q4, 0x47331);
+    let q2: []u64 = [0x15, 0x2a0];
+    same_result(&b, &a, "or_fold_consts", q2, 0xeb0003e0u64 | 0x15 | 0x2a0);
+    let qr: []u64 = [7, 9];
+    same_result(&b, &a, "or_recover_shift", qr, 0x2b000000u64 | 9u64 << 5 | 7);
+    let qk: []u64 = [7, 9, 11];
+    same_result(&b, &a, "or_keep_shifts", qk, 0x2b000000u64 | 7 | 9u64 << 5 | 11u64 << 16);
+}

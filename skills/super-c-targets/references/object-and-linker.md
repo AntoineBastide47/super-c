@@ -47,10 +47,12 @@ Every linker:
    address is never taken (`link::util::fold`).
 3. Lays out segments and sections deterministically. ELF, Mach-O, and PE order code using the
    call-graph section emitted by objects; ELF places `.text.hot` first and `.text.unlikely`
-   last. On arm64 (`keep_code`), pads between functions to avoid 4096-byte page boundaries
-   inside small functions/loops (and 64-byte line boundaries on ELF); x86-64 places functions
-   in the code generator.
-4. Applies relocations and relaxations (ELF GOT/TLS relaxations). Mach-O sets
+   last. Wasm (`src/link/wasm.spc`) sorts defined function indices by call-site frequency when
+   no DWARF debug sections are kept (`assign_functions`). On arm64 (`keep_code`), pads between
+   functions to avoid 4096-byte page boundaries inside small functions/loops (and 64-byte line
+   boundaries on ELF); x86-64 places functions in the code generator.
+4. Applies relocations and relaxations (ELF GOT/TLS relaxations; Wasm minimal LEB128 unpadding
+   of 5-byte padded code relocations in non-debug builds via `emit_code_rel`). Mach-O sets
    `LC_BUILD_VERSION` with min OS 12.0 and the real SDK version from `SDKSettings.json` (never
    12.0 as the SDK version, which triggers macOS's legacy allocator).
 5. Binds imports (stubs, GOT/IAT, dynamic relocations) and writes unwind tables, symbols,

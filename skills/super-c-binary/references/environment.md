@@ -11,6 +11,7 @@
 | `SC_CACHE_DIR` | Override build cache base (prelude images under `.prelude/`, shared proofs under `.prove/`) |
 | `SC_NO_CACHE` | Disable prelude image and shared proof caches |
 | `SC_NO_UPDATE_CHECK` | Disable automatic 24h release update checks (`src/build_system/update.spc`) |
+| `SC_TOOLS_RUN` | Internal guard set by `src/build_system/build.spc` while executing `[tools]` hooks/analyzers |
 | `SC_TEST_CACHE_DIR` | Persistent cache base for `super-c test` subprocesses (default `<out-dir>/test/cache`) |
 | `SC_NO_EMIT_CACHE` | Disable the `.emit_stamp` fast path |
 | `SC_NO_TU_CACHE` | Disable and remove per-TU cache (`.tu_cache`) and optimizer cache (`.opt_cache/`) |
@@ -76,6 +77,7 @@
 |---|---|
 | `SC_LEAK_CHECK` | Non-`0`: report leaks/double-frees at exit; `f`/`F` prefix (e.g. `fatal`) exits 23 |
 | `SC_TASK_TRACE` | Non-`0`: trace coroutine scheduler decisions |
+| `SC_TASK_LIMIT` | Cap `std::parallel::runtime` task-registry slot count below `REG_SEG_SIZE * REG_MAX_SEGS` |
 | `SC_SCHED_SEED` | Deterministic FIFO replay seed (when program sets none) |
 | `SC_TASK_SEED` | Deterministic seeded ready-queue permutation seed for schedule exploration |
 | `SC_DEADLOCK_DETECT` | Non-`0`: detect coroutine mutex/channel/join deadlock cycles and abort with wait-graph report |
@@ -83,9 +85,11 @@
 | `SC_NUMA_NO_AFFINITY` | Non-`0`: disable `std::numa::pin_thread_to_node` thread pinning |
 | `SC_LOCK_ORDER` | Under `lockdep = true` profile: non-`0` reports lock-order inversions; `f`/`F` aborts |
 | `SC_TEST_SUPERC` | Path of compiler under test (wasm lane wrapper) |
+| `SC_TEST_DIAG` | Capture file path inherited by forked test child trees for POSIX `SIGURG` timeout dumps (`std/rt/base.spc`, `std/rt/test.spc`) |
 | `SC_CTARGET_CLANG` | Oracle clang binary for `tests/codegen/ctarget_test.spc` |
 | `SC_CTARGET_REQUIRE` | Non-empty: fail `ctarget_test.spc` if oracle clang is missing |
 | `SC_BENCH_OUT` | Path: write JSON v3 report from `bench/transpile_bench.spc` |
+| `SC_BENCH_LOG` | Path: append one JSON report object per line from `std::testing::bench` |
 | `SC_BENCH_JOBS` | `transpile_bench`: `max`/`parallel` or `<N>` to run only that job count |
 | `SC_BENCH_ROUNDS` | `transpile_bench`: override timed rounds per selected mode |
 | `SC_BENCH_NO_WARMUP` | Non-`0`: skip the untimed warm-up round in `transpile_bench` |

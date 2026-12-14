@@ -9,8 +9,11 @@
 | `@noreturn` | Mark non-returning |
 | `@align(N)` | Set alignment of a struct or a union (a header type of an `extern "C"` block too), or of a `static mut` outside an `extern "C"` block (an error on any other item): a power of two from 1 to 4096 (a page: a larger one is misaligned on some hosts and could move a task's frame past its guard page); `N` is an integer literal or a constant expression of type `u32`. An emitted struct or union definition takes `__attribute__((aligned(N)))`; a static whose `N` is above its type's own alignment takes `_Alignas(N)` on its definition and every declaration (C rejects a weaker specifier) |
 | `@packed` | Pack a struct or a union, a header type of an `extern "C"` block too (an error on any other item). A reference or autoref to a field whose alignment exceeds 1 is "cannot borrow a field of a '@packed' struct" (copy it into a local first), and such a field cannot need a `free` |
+| `@ordered` | On a struct, keeps fields in their declared memory order; on a field, keeps it and every preceding field (each `@ordered`) in the first positions |
+| `@associative_math` | Lets the optimizer reassociate float sums and products inside this function so they vectorize while the rest of the build keeps strict float rules |
 | `@export("sym")` | Pin exact C symbol; a constant or `static mut` is defined also when no code names it |
 | `@import("sym")` | Import exact C symbol; on an extern type, its C spelling; on a header type's field, its C member |
+| `@link("lib")` | On an `extern "C"` block: link `-l<lib>` or the flag verbatim when starting with `-` (see `super-c-ffi`) |
 | `@used` | Prevent dead-code elimination: the function, constant or `static mut` is emitted also when no code names it, with C `used`. Without it (or `@export`), a function a program with `main` never reaches, or whose every call is inlined, has no C definition |
 | `@unused` | Suppress unused warnings |
 | `@emit_macro` | Export generic as reusable C macro |
@@ -28,10 +31,13 @@
 | `@counter_lock` | On an `@counter` field: its all-ones value locks the counter, and counts as one (`Arc`'s weak count) |
 | `@reads(p, bytes)` / `@writes(p, bytes)` / `@lane_access` | The memory an extern function reads or writes through pointer parameter `p` (see `super-c-ffi`) |
 | `@test` / `@test_init` / `@test_free` | Test harness; `@test(should_panic, timeout = N)` takes either argument or both |
+| `@bench(log_results = false)` | Marks a benchmark run by `super-c bench`; `log_results = false` suppresses the runner's printed line |
+| `@reflect(key, key = value, ..)` | Attaches compile-time metadata to a type's or field's reflection descriptor (`key` alone defaults to `true`) |
 | `@caller_location` | On a trailing `Caller` parameter (`std/error.spc`): omitted calls receive the call site's `Caller { file, line, col }`; nested `@caller_location` callers forward their own parameter |
 | `@blocking` | Run extern on blocking pool |
 | `@tail_recurse` | Every call of the function to itself must become a jump (see Functions); a function with a body only |
 | `@opaque` | A `spec fn` with a body is an unknown function of its arguments in proofs, but in the proof of a lemma whose `requires` or `ensures` call it; it may not name blocks (`owns`) (contracts-and-specs.md) |
+| `@trusted` | Marks an extern `ensures`, bodiless `spec fn`/`lemma` axiom, or intrinsic wrapper as assumed without proof (contracts-and-specs.md) |
 | `@prove_exhaustive` | Prove the function by running it at compile time on every value of its parameters, in place of the symbolic proof (contracts-and-specs.md, Contracts); a function with a body only |
 | `@constant_time` | The build checks the function's generated code, also when nothing calls it: no branch, memory address or variable-time operation depends on a `Secret`, and a secret leaves it only inside a `Secret`; only such a function reads a secret (basics.md, Constant-Time Code); a function with a body, not a spec function or a lemma |
 | `@no_const` | Struct, union or enum whose values never exist at compile time; a function that is never a `const fn` (an error on one; `lint --const` skips it) |

@@ -7,23 +7,49 @@ Source of truth: `src/build_system/manifest.spc`, `src/main.spc`.
 ```toml
 bin = "super-c"                  # binary name
 root = "src/main.spc"            # entry point
+out-dir = "build"                # output directory (default: "build")
+test-dir = "tests"               # test discovery directory (default: "tests")
+bench-dir = "bench"              # benchmark discovery directory (default: "bench")
+default-profile = "debug"        # default profile for `super-c build`
+jobs = 8                         # default worker / jobserver slot count
+ldflags = ["-L/opt/lib"]         # build-level linker flags; `ldlibs = ["-lz"]` for libraries
 target-features = []             # CPU features (see CPU features below)
 target-cpu = "x86-64-v2"         # x86_64 psABI level (skipped on other ISAs)
 simd-width = 256                 # preferred AVX-512 width: 256 | 512
 simd-dispatch = "x86-64-v3"      # x86_64 runtime copy levels | "off"
 std_internals = true             # allow std pub(package) items
+const-eval-steps = 2000000       # CTFE step cap (0 = engine default; CLI overrides)
+const-eval-memory = 100663296    # CTFE memory cap in bytes (0 = engine default; CLI overrides)
 prove-steps = 8000000            # per-function prover step cap outside std (default 4000000)
+lint-exclude = ["vendor"]        # project-relative paths excluded from `super-c lint`
 no-trusted-code = ["vendor_pkg"] # ban unsafe/extern/@trusted/@unsafe/asm in listed packages ("*" = all vendor)
 forbid-capabilities = ["*=all"]  # or [forbid-capabilities] table: ban fs/net/process/env/dylib/vm/signal/numa/platform/ffi/all per pkg
 
 [lib]                            # optional; root defaults to src/lib.spc
+name = "mylib"                   # optional library stem
+root = "lib.spc"                 # optional entry point (example)
 type = ["static", "shared"]      # default: ["static"]
+exports = "all"                  # "all" | "c" (restrict shared/static exports to C-exported symbols)
 
 [bin.tool]                       # extra binary
 root = "tools/tool.spc"
 
-[command.bootstrap]              # custom command (`env` entries set in process env, no shell)
+[command.bootstrap]              # custom command (`env` inline table sets process env, no shell)
+needs-build = false              # optional: build main target before running `run`
+env = { SC_NO_CACHE = "1" }
 run = ["./super-c build --bootstrap-tags -o stage1-super-c", "./stage1-super-c build", "rm -rf stage1-super-c"]
+
+[tools]                          # optional project analyzer/hook plugins (re-entry guarded by SC_TOOLS_RUN)
+compiler = "./super-c"           # optional compiler path for building tool plugins
+analyzers = ["tools/check.spc"]  # custom analyzer modules run on the package
+hooks = ["tools/hook.spc"]       # build hook modules installed via `api::build::install`
+
+[step.gen]                       # optional cached build step (inputs/outputs tracked unless cache = false)
+argv = ["python3", "scripts/gen.py"]
+inputs = ["spec.txt"]
+outputs = ["gen.spc"]            # example generated output
+env = ["GEN_MODE=1"]
+cache = true
 
 [profile.fast]                   # overrides built-in profile if named release/debug/bench/test
 opt-level = 2                    # 0 | 1 | 2 | 3 | "s" | "z" (LIR opt runs > 0)

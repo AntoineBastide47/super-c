@@ -13,6 +13,7 @@
 | `String` | Owned growable UTF-8 string |
 | `str` | Borrowed string view (non-NUL-terminated except a literal, whose C spelling ends in a NUL; print via `%.*s`, or `.to_string()` then `String::cstr()`) |
 | `Vector<T>` | Growable array |
+| `StaticVector<T, const N: usize>` | Fixed-capacity inline stack vector (`std/static_vector.spc`, prelude; no heap allocation, conditional `Free`, `push`/`insert` panic past `N`) |
 | `Box<T>` | Heap-allocated single value |
 | `Option<T>` | `Some(x)` / `None`, bare or qualified (`Option::Some(x)`), in values and patterns |
 | `Result<T, E>` | `Ok(T)` or `Err(E)` |

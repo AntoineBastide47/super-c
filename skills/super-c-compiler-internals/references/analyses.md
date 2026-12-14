@@ -66,11 +66,12 @@ Per-package facts (`Run::new`, chunk-parallel collection with serial effect fixp
 | Optimizer cache symbol/body/output hashes | `lir::ocache::Cache` | `Run.oc`, `.opt_cache/pack` and `index` | next optimizing build |
 
 Per-body `Opt` hierarchy (`Opt::tables(pk, b, want)` computes missing levels lazily; any body
-mutation resets `kept = K_NONE` unless noted; a pass returning `false` must leave the body
-unchanged):
+mutation calls `forget`/`bump_ep`, resetting `kept = K_NONE` and advancing `ep` unless noted; a
+pass returning `false` leaves the body unchanged and stamps its `cl_*` epoch):
 
 | Level / Fact | Producer | Stored in | Valid until |
 |---|---|---|---|
+| Body mutation epoch and per-pass no-op stamps | `Opt::bump_ep`, `forget`, `save_tables`/`restore_tables` | `Opt` (`ep`, `saved_ep`, `cl_prom`, `cl_places`, `cl_thread`, `cl_dedup`) | next body mutation (`bump_ep` / `forget`) |
 | `K_CFG`: CFG successors, RPO order, exact cycle flag (`cfg_cyclic`) | `Opt::cfg` | `Opt` (`succ_at`, `succs`, `order`, `rpo`, `cfg_cyclic`); reused by `estimate`, `graph`, `split_pairs`, `split_wide`, `Inliner::plan` (`known_acyclic()`), `compute_summary` | any change (`thread` preserves on no-op) |
 | `K_GRAPH`: predecessors, block map, operand CSR, reader counts | `Opt::graph` (`graph_rest`), `Opt::readers` | `Opt` (`pred_at`, `preds`, `blk_of`, `ops*`, `icount`) | any change (`thread` updates in place) |
 | `K_DOM`: dominator tree pre/post numbers | `Opt::dominators` | `Opt` (`dpre`, `dpost`) | any change (`post_loop_cleanup` reuses) |

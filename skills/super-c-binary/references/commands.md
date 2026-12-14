@@ -75,7 +75,9 @@ super-c lint [--fix] [--const] [--proofs] [--target=T --arch=A --target-cpu=C]
 
 ## Language Server (`super-c lsp`)
 
-Stdio JSON-RPC server (`src/lsp/server.spc`, VS Code extension in `editors/vscode/`):
+Stdio JSON-RPC server (`src/lsp/server.spc`, VS Code extension in `editors/vscode/`).
+`super-c lsp --capabilities` prints the advertised capability JSON and exits; `super-c lsp --version`
+prints the server version and exits.
 - Capabilities: diagnostics, hover (all reserved keywords plus `inline for`/`parallel for`/
   `pub(module)`/`pub(package)`, `Reflect::` docs, struct/field layout with alignment shown on
   types/fields and omitted on locals/params), goto def/type/impl, references, highlight, rename,
@@ -88,18 +90,21 @@ Stdio JSON-RPC server (`src/lsp/server.spc`, VS Code extension in `editors/vscod
   `@tail_recurse` and cross-module recursion checks), yielding to incoming edits/requests.
 - Benchmark with `super-c bench --filter=lsp_` (`lsp_session`, `lsp_reuse`; `SC_LSP_STATS`).
 
-## Auditing, API Diff, Scaffolding, Custom Commands, Bindgen, Vendor, and Update
+## Auditing, API Diff, Tool Server, Scaffolding, Custom Commands, Bindgen, Vendor, and Update
 
 ```sh
 super-c audit [--std] [--json]            # TCB inventory (unsafe, extern, @trusted, @unsafe, asm, volatile) per package
 super-c api dump [path] [-o out.json]     # contract-aware public API snapshot (types, fields, sealed, contracts)
-super-c api diff old.json new.json [--json] # semver diff (BREAKING/MINOR/PATCH; exit 1 on breaking)
+super-c api diff old.json new.json [--json] [--fail-on-breaking] # semver diff (BREAKING/MINOR/PATCH; exit 1 on breaking)
+super-c tool-server --stdio|--socket=PATH [--grant=CAPS] [--root=DIR] [--max-frame=N] [--max-workspaces=N]
 super-c new <dir> | super-c init
 super-c command <name>                    # runs [command.<name>] from build.toml (built-ins reserved)
 super-c bindgen header.h -o out.spc       # flags: --link=, --header=, -I, --from=, --cflag=, --sysroot=
 super-c vendor <source>                   # copies into vendor/<name> (--dir=, --ref=, --force); strips .git, writes .vendor
 super-c update [--check]                  # download latest host release and replace binary (+ std and ffi in installs)
 ```
+
+- `tool-server` (`src/api/server.spc`, `src/api/protocol.spc`) serves the framed JSON version-1 compiler API (workspaces, edits, commit, diagnostics, syntax, navigation, rename, IR views, cancel) over `--stdio` or an owner-only `0600` Unix socket (`--socket=PATH`), bounded by `--grant=CAPS`, `--root=DIR`, `--max-frame=N`, and `--max-workspaces=N` (1..1024).
 
 - `update` resolves the host archive from `TARGETS.release_asset` (`src/target/table.spc`), stages beside the running binary, and replaces via `fs::rename` (preserving `std/` and `ffi/` in source checkouts).
 - `update --check` queries `HEAD /releases/latest` and refreshes `<cache_base>/update-check` (24h TTL). Interactive release binaries (`src/build_system/version.spc`, stamped by `.github/actions/release-package`) read that cache on exit and spawn a detached background refresh when expired; local builds, source checkouts, CI, non-TTY stderr, WASI, and `SC_NO_UPDATE_CHECK` stay silent.

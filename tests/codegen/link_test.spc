@@ -1083,3 +1083,87 @@ fn own_linker_checks_undefined_duplicate_and_weak_symbols() {
         assert(ov[0] != wm[0] + 4, "strong overrides weak");
     }
 }
+
+// Wasm code relocation LEB128 unpadding + call-frequency function index sorting: `hot` (defined after
+// `cold` but called 5x vs 1x) receives a lower function index than `cold`, code calls emit minimal
+// unpadded LEB128 immediates, and the module runs cleanly under wasmtime.
+@test
+fn wasm_leb_unpad_and_freq_sort_shrinks_and_runs() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        "@noinline\n@export(\"cold_fn\")\nfn cold_fn(x: i32) i32 {\n    return x + 7;\n}\n@noinline\n@export(\"hot_fn\")\nfn hot_fn(x: i32) i32 {\n    return x * 3 + 1;\n}\nfn main(args: Vector<str>) i32 {\n    let z = (args.len() > 1000) as i32;\n    let mut s: i32 = 0;\n    s += hot_fn(z + 1);\n    s += hot_fn(z + 2);\n    s += hot_fn(z + 3);\n    s += hot_fn(z + 4);\n    s += hot_fn(z + 5);\n    s += cold_fn(z + 1);\n    return s - 58;\n}\n",
+    );
+    let out = format("{}/out.wasm", p.dir());
+    let a = format("build main.spc -O2 --target=wasm -o \"{}\"", out.as_str());
+    assert(cli::superc_in(p.dir(), &a).ok(), "wasm build");
+    let raw = loader::read_file(&out).unwrap();
+    let rs = raw.as_str();
+    let raw_vec = lu::read(&out).unwrap();
+    let bytes = raw_vec.as_slice();
+    assert(
+        bytes.len() > 8 && bytes[0] == 0x00 && bytes[1] == 0x61 && bytes[2] == 0x73 && bytes[3] == 0x6d,
+        "wasm magic",
+    );
+    let mut pos: usize = 8;
+    let mut code_lo: usize = 0;
+    let mut code_hi: usize = 0;
+    let mut hot_idx: u64 = u64::MAX;
+    let mut cold_idx: u64 = u64::MAX;
+    while pos < bytes.len() {
+        let id = bytes[pos];
+        pos += 1;
+        let slen = lu::read_uleb(bytes, &mut pos) as usize;
+        let end = pos + slen;
+        if id == 10 {
+            code_lo = pos;
+            code_hi = end;
+        } else if id == 0 {
+            let mut q = pos;
+            let nlen = lu::read_uleb(bytes, &mut q) as usize;
+            if q + nlen <= end && rs.slice(q, q + nlen) == "name" {
+                q += nlen;
+                while q < end {
+                    let sub_id = bytes[q];
+                    q += 1;
+                    let sub_len = lu::read_uleb(bytes, &mut q) as usize;
+                    let sub_end = q + sub_len;
+                    if sub_id == 1 {
+                        let cnt = lu::read_uleb(bytes, &mut q);
+                        for _ in 0..cnt {
+                            let idx = lu::read_uleb(bytes, &mut q);
+                            let flen = lu::read_uleb(bytes, &mut q) as usize;
+                            let fnm = rs.slice(q, q + flen);
+                            if fnm == "hot_fn" {
+                                hot_idx = idx;
+                            } else if fnm == "cold_fn" {
+                                cold_idx = idx;
+                            }
+                            q += flen;
+                        }
+                    }
+                    q = sub_end;
+                }
+            }
+        }
+        pos = end;
+    }
+    assert(hot_idx != u64::MAX && cold_idx != u64::MAX, "found hot and cold in name section");
+    assert(hot_idx < cold_idx, "more frequently called hot receives lower function index than cold");
+    assert(hot_idx < 128 && code_hi > code_lo, "hot index fits in 1-byte LEB128");
+    // Count unpadded 2-byte `call <hot_idx>` sequences (`0x10 <hot_idx>` with high bit 0) in code section.
+    let mut short_calls: u32 = 0;
+    for i in code_lo..code_hi - 1 {
+        if bytes[i] == 0x10 && bytes[i + 1] == hot_idx as u8 {
+            short_calls += 1;
+        }
+    }
+    assert(short_calls >= 5, "all 5 calls to hot use minimal unpadded 1-byte LEB128");
+    if cli::run_with("wasmtime --version", null, null, null, "") == 0 {
+        let mut run = format("wasmtime run \"{}\"", out.as_str());
+        assert_eq(cli::run_with(run.cstr(), null, null, null, ""), 0);
+    }
+}

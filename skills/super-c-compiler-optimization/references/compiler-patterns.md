@@ -83,5 +83,11 @@ Do not retry these rejected levers without new evidence:
   regresses wall time via per-literal reset/compaction overhead; keep exact LIFO `wlink` order with
   inline clause headers, zero-`pool` binary clauses, and packed 16 B `VarData`/`DecVar`); partial
   restart trail reuse (keeps bad decision prefixes across Luby restarts and exhausts step budgets).
+- **LIR optimizer / native emission:** naive post-`Opt::run` `reassociate` without upfront
+  `O_ICONST` folding, `t.b` constant placement, and `FOLD_SHOP`/`FOLD_NOT`/`FOLD_MADD`
+  preservation (unfolds constant pairs into runtime ops and breaks arm64 shifted-operand `ORR`
+  folding); package-wide `SL_LOCAL` anonymous rodata dedup before `nat_pieces` (saves ~0.02%
+  `__const` while forcing `nat_pieces` union-find to merge functions across pieces and break
+  cross-piece IPRA).
 - **Toolchain/architecture:** PGO (`-fprofile-use` regressed borrowck/typecheck ~9%); non-CPU
   test pool sizes; immutable compiler snapshot DB (+44 MiB for serial-only LSP).

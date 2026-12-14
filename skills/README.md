@@ -3,7 +3,7 @@
 The skills in this directory are the operational documentation for the Super-C
 compiler and language.
 
-Verified against git tag: `v0.17.38`
+Verified against git tag: `v0.17.60`
 
 ## Precedence
 

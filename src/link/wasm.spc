@@ -141,6 +141,7 @@ struct L {
     pub(package) gimps: Vector<u32>,
     pub(package) timps: Vector<u32>,
     pub(package) funcs: Vector<IFunc>,
+    pub(package) func_order: Vector<u32>, // live `funcs` indices in output function-index order
     pub(package) segs: Vector<ISeg>,
     pub(package) syms: Vector<ISym>,
     pub(package) st: lu::SymTab<GSym>,
@@ -188,7 +189,7 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     if o.gc {
         collect(l, b, o.fold);
     }
-    if !assign_functions(l, b) {
+    if !assign_functions(l, o, b) {
         return false;
     }
     layout_memory(l, o);
@@ -574,15 +575,85 @@ fn add_import(l: &mut L, im: IImp) u32 {
     return (l.oimps.len() - 1) as u32;
 }
 
-// The output function indices: the imports, the live bodies in input order, then `__wasm_call_ctors`; the
-// constructors, from the `.init_array` segments' relocations.
-fn assign_functions(l: &mut L, b: []u8) bool {
-    let mut nx = l.oimps.len() as u32;
+// Whether the linked output carries DWARF `.debug_*` sections (whose intra-body offsets require fixed
+// 5-byte relocation slots and input function order).
+const fn has_debug_secs(l: &L, o: &Opts) bool {
+    if o.strip {
+        return false;
+    }
+    for s in 0..l.secs.len() {
+        let sc = l.secs[s];
+        if sc.id == 0 && l.st.spell(sc.name).starts_with(".debug_") {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The output function indices: the imports, the live bodies (most-called first when no DWARF debug
+// sections are kept so frequent `call` immediates shrink to 1-2 byte LEB128), then `__wasm_call_ctors`;
+// the constructors, from the `.init_array` segments' relocations.
+fn assign_functions(l: &mut L, o: &Opts, b: []u8) bool {
+    l.func_order.truncate(0);
     for i in 0..l.funcs.len() {
         if l.funcs[i].live {
-            l.funcs.index_mut(i).index = nx;
-            nx += 1;
+            l.func_order.push(i as u32);
         }
+    }
+    if !has_debug_secs(l, o) && l.func_order.len() > 1 {
+        let nf = l.funcs.len();
+        let mut counts = Vector::<u32>::new();
+        counts.resize_default(nf);
+        for fi in 0..l.files.len() {
+            let f = l.files[fi];
+            for s in f.sec0..f.sec0 + f.nsec {
+                let sc = l.secs[s as usize];
+                if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
+                    continue;
+                }
+                let mut q = sc.at;
+                let ts = l.secs[(f.sec0 + lu::read_uleb(b, &mut q) as u32) as usize];
+                if ts.id != 10 {
+                    continue;
+                }
+                let cnt = lu::read_uleb(b, &mut q);
+                for _ in 0..cnt {
+                    let (ty, off, k, _) = rd_rel(b, &mut q);
+                    if ty != w::R_FUNCTION_INDEX_LEB {
+                        continue;
+                    }
+                    let caller = func_at(l, ts.at + off);
+                    if !l.funcs[caller].live {
+                        continue;
+                    }
+                    let mut x = item_of(l, f.sym0 + k);
+                    if x != lu::NONE && x as usize < nf {
+                        let d = l.funcs[x as usize].fold;
+                        if d != lu::NONE {
+                            x = d;
+                        }
+                        if l.funcs[x as usize].live {
+                            counts[x as usize] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut keys = Vector::<u64>::with_capacity(l.func_order.len());
+        for q in 0..l.func_order.len() {
+            let fi = l.func_order[q];
+            keys.push((u32::MAX - counts[fi as usize]) as u64 << 32 | fi as u64);
+        }
+        keys.sort();
+        for q in 0..keys.len() {
+            l.func_order[q] = (keys[q] & 0xFFFFFFFF) as u32;
+        }
+    }
+    let mut nx = l.oimps.len() as u32;
+    for q in 0..l.func_order.len() {
+        let fi = l.func_order[q] as usize;
+        l.funcs.index_mut(fi).index = nx;
+        nx += 1;
     }
     for i in 0..l.funcs.len() {
         let d = l.funcs[i].fold;
@@ -1154,19 +1225,162 @@ fn emit_sec(m: &mut Vector<u8>, id: u8, s: &mut Vector<u8>) {
     s.truncate(0);
 }
 
+// Emit one code relocation `r` in compact minimal LEB128 (or 4-byte i32) into `out`, returning the
+// number of padded bytes consumed from the input body (5 for LEB, 4 for I32), or -1 on error.
+fn emit_code_rel(l: &mut L, r: WRel, out: &mut Vector<u8>) i32 {
+    let f = l.files[r.file as usize];
+    let ty = r.ty;
+    let k = r.k;
+    if ty == w::R_FUNCTION_INDEX_LEB {
+        let path = l.paths[f.path as usize].as_str();
+        let sname = l.st.spell(l.syms[(f.sym0 + k) as usize].name);
+        let fx = func_index(l, f.sym0 + k);
+        if fx == lu::NONE {
+            l.err.format_into("'{}': a call of undefined weak function '{}'", path, sname);
+            return -1;
+        }
+        if sym_type(l, f.sym0 + k) != target_type(l, f.sym0 + k) {
+            l.err.format_into("'{}': function '{}' is declared with another type than its definition", path, sname);
+            return -1;
+        }
+        ob::uleb(out, fx);
+        return 5;
+    }
+    if ty == w::R_TYPE_INDEX_LEB {
+        ob::uleb(out, l.ftypes[(f.type0 + k) as usize]);
+        return 5;
+    }
+    if ty == w::R_GLOBAL_INDEX_LEB || ty == w::R_GLOBAL_INDEX_I32 {
+        let gn = l.st.spell(l.syms[(f.sym0 + k) as usize].name);
+        if gn != "__stack_pointer" && gn != "__tls_base" {
+            l.err.format_into("'{}': global '{}'", l.paths[f.path as usize].as_str(), gn);
+            return -1;
+        }
+        let gx: u32 = ast::pick(gn == "__tls_base", 1, 0);
+        if ty == w::R_GLOBAL_INDEX_LEB {
+            ob::uleb(out, gx);
+            return 5;
+        }
+        lu::w32s(out, [gx]);
+        return 4;
+    }
+    if ty == w::R_TABLE_NUMBER_LEB {
+        ob::uleb(out, 0);
+        return 5;
+    }
+    if ty == w::R_TABLE_INDEX_SLEB || ty == w::R_TABLE_INDEX_I32 {
+        let s = slot(l, func_index(l, f.sym0 + k));
+        if ty == w::R_TABLE_INDEX_SLEB {
+            ob::sleb(out, s as i32);
+            return 5;
+        }
+        lu::w32s(out, [s]);
+        return 4;
+    }
+    if ty == w::R_MEMORY_ADDR_LEB || ty == w::R_MEMORY_ADDR_SLEB || ty == w::R_MEMORY_ADDR_I32 {
+        let a = (data_addr(l, f.sym0 + k) as i64 + r.addend) as u32;
+        if ty == w::R_MEMORY_ADDR_LEB {
+            ob::uleb(out, a);
+            return 5;
+        }
+        if ty == w::R_MEMORY_ADDR_SLEB {
+            ob::sleb(out, a as i32);
+            return 5;
+        }
+        lu::w32s(out, [a]);
+        return 4;
+    }
+    l.err.format_into("'{}': wasm relocation type {} is not supported", l.paths[f.path as usize].as_str(), ty);
+    return -1;
+}
+
 fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
-    // The code: each body as its input wrote it (the relocated fields keep their 5-byte forms), then
-    // `__wasm_call_ctors`.
+    // The code: when no DWARF debug sections are kept, unpad each relocated 5-byte LEB128 to its minimal
+    // encoding directly during emission; otherwise copy verbatim so debug offsets stay aligned.
+    let shrink_code = !has_debug_secs(l, o);
     let nlive = (l.ctor_fn - l.oimps.len() as u32) as u64;
     let mut code = Vector::<u8>::new();
     ob::uleb(&mut code, nlive + 1);
-    for i in 0..l.funcs.len() {
-        let fx = l.funcs[i];
-        if !fx.live {
-            continue;
+    if shrink_code {
+        let mut crel = Vector::<WRel>::new();
+        let mut sorted = true;
+        for fi in 0..l.files.len() {
+            let f = l.files[fi];
+            for s in f.sec0..f.sec0 + f.nsec {
+                let sc = l.secs[s as usize];
+                if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
+                    continue;
+                }
+                let mut q = sc.at;
+                let ts = l.secs[(f.sec0 + lu::read_uleb(b, &mut q) as u32) as usize];
+                if ts.id != 10 {
+                    continue;
+                }
+                let cnt = lu::read_uleb(b, &mut q);
+                for _ in 0..cnt {
+                    let (ty, off, k, addend) = rd_rel(b, &mut q);
+                    let src = ts.at + off;
+                    if crel.len() != 0 && src < crel[crel.len() - 1].src {
+                        sorted = false;
+                    }
+                    crel.push(WRel { src: src, file: fi as u32, k: k, ty: ty, addend: addend });
+                }
+            }
         }
-        l.funcs.index_mut(i).out = code.len() as u64;
-        code.extend_from_slice(b[fx.at..fx.at + fx.len]);
+        if !sorted {
+            crel.sort_by(|a: &WRel, b: &WRel| a.src.cmp(&b.src));
+        }
+        let nf = l.funcs.len();
+        let mut rstart = Vector::<u32>::new();
+        let mut rend = Vector::<u32>::new();
+        rstart.resize_default(nf);
+        rend.resize_default(nf);
+        let mut ci: usize = 0;
+        for fi in 0..nf {
+            let fx = l.funcs[fi];
+            while ci < crel.len() && crel[ci].src < fx.at {
+                ci += 1;
+            }
+            rstart[fi] = ci as u32;
+            while ci < crel.len() && crel[ci].src < fx.at + fx.len {
+                ci += 1;
+            }
+            rend[fi] = ci as u32;
+        }
+        let mut tmp = Vector::<u8>::new();
+        for q in 0..l.func_order.len() {
+            let fi = l.func_order[q] as usize;
+            let fx = l.funcs[fi];
+            l.funcs.index_mut(fi).out = code.len() as u64;
+            let mut p = fx.at;
+            let _ = lu::read_uleb(b, &mut p);
+            let body_end = fx.at + fx.len;
+            tmp.truncate(0);
+            for ri in rstart[fi]..rend[fi] {
+                let r = crel[ri as usize];
+                if r.src < p || r.src >= body_end {
+                    continue;
+                }
+                tmp.extend_from_slice(b[p..r.src]);
+                let step = emit_code_rel(l, r, &mut tmp);
+                if step < 0 {
+                    return false;
+                }
+                p = r.src + step as usize;
+            }
+            if p < body_end {
+                tmp.extend_from_slice(b[p..body_end]);
+            }
+            ob::uleb(&mut code, tmp.len() as u64);
+            code.extend_from_slice(&tmp);
+        }
+    } else {
+        for q in 0..l.func_order.len() {
+            let fi = l.func_order[q] as usize;
+            let fx = l.funcs[fi];
+            l.funcs.index_mut(fi).out = code.len() as u64;
+            code.extend_from_slice(b[fx.at..fx.at + fx.len]);
+        }
     }
     let mut cb = Vector::<u8>::new();
     cb.push(0);
@@ -1224,7 +1438,9 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
             let ts = l.secs[(f.sec0 + lu::read_uleb(b, &mut q) as u32) as usize];
             let mut ok = true;
             if ts.id == 10 {
-                ok = apply_rels(l, f, b, sc, &mut code, P_CODE, 0);
+                if !shrink_code {
+                    ok = apply_rels(l, f, b, sc, &mut code, P_CODE, 0);
+                }
             } else if ts.id == 11 {
                 ok = apply_rels(l, f, b, sc, &mut mem, P_DATA, 0);
             } else {
@@ -1263,10 +1479,8 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
     }
     emit_sec(m, 2, &mut s);
     ob::uleb(&mut s, nlive + 1);
-    for i in 0..l.funcs.len() {
-        if l.funcs[i].live {
-            ob::uleb(&mut s, l.funcs[i].ty);
-        }
+    for q in 0..l.func_order.len() {
+        ob::uleb(&mut s, l.funcs[l.func_order[q] as usize].ty);
     }
     ob::uleb(&mut s, l.ctor_ty);
     emit_sec(m, 3, &mut s);
