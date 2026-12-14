@@ -674,6 +674,7 @@ fn keccak_on(s: [Secret<u64>; 25], _hw: bool) [Secret<u64>; 25]
 }
 
 // Whether this machine has the SHA-3 instructions `keccak_on` uses.
+@always_inline
 @arch(aarch64)
 fn hw_ok() bool {
     return detect::has(cpu::Feature::Sha3);

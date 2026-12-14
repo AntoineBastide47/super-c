@@ -366,7 +366,8 @@ pub(package) struct CEmit {
     /// backend entry's header).
     pub(package) render_all: bool,
     /// The run-time copies of the body being emitted without C (`dispatch_prologue`), the highest level
-    /// first, and each one's level (1-based, `simd_levels`): its LIR opens with the choice among them.
+    /// first, and each one's level (1-based, `simd_levels`, bit 8 set when a higher level does not
+    /// contain this one so LIR checks `==` instead of `>=`): its LIR opens with the choice among them.
     pub(package) disp: Vector<String>,
     pub(package) disp_k: Vector<u32>,
     /// Forwarded call texts spelled so far: a call argument whose spelling grew it repeats a call
@@ -16913,15 +16914,21 @@ extend CEmit {
                     }
                 }
             }
+            let mut nested = true;
+            for m in k + 1..n {
+                if !cf::contains(p.simd_levels[m], fs) {
+                    nested = false;
+                }
+            }
             if !text {
                 self.disp.push(sym);
-                self.disp_k.push(k as u32 + 1);
+                self.disp_k.push(k as u32 + 1 | ast::pick(nested, 0u32, 0x100u32));
                 continue;
             }
             if split {
                 sym.push_str("__r");
             }
-            self.out.format_into("  if (__sc_simd_lvl() >= {}) ", k + 1);
+            self.out.format_into("  if (__sc_simd_lvl() {} {}) ", ast::pick(nested, ">=", "=="), k + 1);
             if self.noret {
                 self.out.format_into("{{ {}({}); __builtin_unreachable(); }}\n", sym.as_str(), args);
             } else if ret_void {

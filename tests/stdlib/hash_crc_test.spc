@@ -39,7 +39,8 @@ fn crc32c_matches_the_published_vectors() {
     assert_eq(crc::crc32c(0, check[0..0]), 0);
 }
 
-// Every length to 100 at every offset to 8, whole and split at every point, against `bitwise`.
+// Every length to 100 at every offset to 8 (whole and split at every point), plus large buffers
+// spanning both 3-way parallel folding tiers (3x128 B and 3x1024 B), against `bitwise`.
 @test
 fn crc32c_agrees_with_the_definition_over_lengths_offsets_and_splits() {
     let mut buf: [u8; 128] = [0; 128];
@@ -57,5 +58,21 @@ fn crc32c_agrees_with_the_definition_over_lengths_offsets_and_splits() {
                 assert_eq(crc::crc32c(crc::crc32c(0, d[0..s]), d[s..n]), want);
             }
         }
+    }
+    let mut big = Vector::<u8>::with_capacity(8200);
+    let mut y: u32 = 0xDEADBEEF;
+    for _ in 0..8200usize {
+        y = y.wrapping_mul(1664525).wrapping_add(1013904223);
+        big.push((y >> 24) as u8);
+    }
+    let lengths: [usize; 14] = [383, 384, 385, 512, 767, 768, 769, 3071, 3072, 3073, 3456, 6144, 6529, 8192];
+    for i in 0..14usize {
+        let n = lengths[i];
+        let off = i % 8;
+        let d = big.as_slice()[off..off + n];
+        let want = bitwise(d);
+        assert_eq(crc::crc32c(0, d), want);
+        let mid = n / 2 + 3;
+        assert_eq(crc::crc32c(crc::crc32c(0, d[0..mid]), d[mid..n]), want);
     }
 }

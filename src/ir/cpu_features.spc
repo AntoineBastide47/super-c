@@ -26,7 +26,7 @@ pub(package) struct CpuFeature {
     pub(package) level: u8,
 }
 
-pub(package) const FEATURE_COUNT: usize = 60;
+pub(package) const FEATURE_COUNT: usize = 61;
 pub(package) const F_SIMD128: usize = 0;
 pub(package) const F_RELAXED_SIMD: usize = 1;
 pub(package) const F_SSE2: usize = 2;
@@ -50,10 +50,16 @@ const L_NEED82: u8 = 4;
 const V81: CpuFeatureSet = CpuFeatureSet { w: [8 | 1 << 12 | 1 << 13, 0] };
 const V82: CpuFeatureSet = CpuFeatureSet { w: [8 | 1 << 6, 0] };
 // The x86-64 psABI levels beyond the baseline (`x86-64`, SSE2): `x86-64-v2` adds rows 16 to 22,
-// `x86-64-v3` rows 23 to 30, `x86-64-v4` rows 31 to 35 (AVX-512 F, BW, CD, DQ, VL).
+// `x86-64-v3` rows 23 to 30, `x86-64-v4` rows 31 to 35 (AVX-512 F, BW, CD, DQ, VL). The `+` levels add
+// the extensions real processors ship with: `v2+`/`v3+` add AES-NI and PCLMULQDQ (rows 45, 46); `v4+`
+// adds Ice Lake / Zen 4 AVX-512 extensions (rows 36 to 40, 42 to 46, and 60: VBMI, VBMI2, BITALG,
+// VPOPCNTDQ, VNNI, GFNI, VAES, VPCLMULQDQ, AES, PCLMULQDQ, IFMA).
 const X2: u64 = 0x7F << 16;
 const X3: u64 = X2 | 0xFF << 23;
 const X4: u64 = X3 | 0x1F << 31;
+const X2P: u64 = X2 | 1u64 << 45 | 1u64 << 46;
+const X3P: u64 = X3 | 1u64 << 45 | 1u64 << 46;
+const X4P: u64 = X4 | 0x1Fu64 << 36 | 0x1Fu64 << 42 | 1u64 << 60;
 const X_LEVELS: [u64; 4] = [0, X2, X3, X4];
 const fn x(m: u64) CpuFeatureSet {
     return CpuFeatureSet { w: [m, 0] };
@@ -298,6 +304,15 @@ pub(package) const CPU_FEATURES: [CpuFeature; FEATURE_COUNT] = [
     CpuFeature { name: "amx-tile", variant: "AmxTile", arch: 0, implies: NONE, c_flag: "-mamx-tile", level: 0 },
     // AMX-INT8: the byte dot products of tiles into 32-bit sums (`tdpbssd`, `tdpbusd` ..).
     CpuFeature { name: "amx-int8", variant: "AmxInt8", arch: 0, implies: x(1 << 58), c_flag: "-mamx-int8", level: 0 },
+    // AVX-512 Integer Fused Multiply-Add (`vpmadd52luq`, `vpmadd52huq`).
+    CpuFeature {
+        name: "avx512ifma",
+        variant: "Avx512ifma",
+        arch: 0,
+        implies: x(1u64 << 31),
+        c_flag: "-mavx512ifma",
+        level: 0,
+    },
 ];
 
 // Each row's implied set closed under `implies`, the row itself included (Warshall): after step `k`,
@@ -382,13 +397,13 @@ pub(package) const fn find(name: str, arch: i32) i32 {
     return r;
 }
 
-/// Add the features of x86-64 level `name` (`x86-64`, `x86-64-v2`, `x86-64-v3`, `x86-64-v4`; empty:
-/// none) to `s` (`--target-cpu`, the `target-cpu` key, a level in a feature list). Another instruction
-/// set skips a level, unless `strict` (the command line); another name is an error. On an error the
-/// diagnostic goes to `err` and the result is false.
+/// Add the features of x86-64 level `name` (`x86-64`, `x86-64-v2`, `x86-64-v2+`, `x86-64-v3`,
+/// `x86-64-v3+`, `x86-64-v4`, `x86-64-v4+`; empty: none) to `s` (`--target-cpu`, the `target-cpu` key,
+/// a level in a feature list). Another instruction set skips a level, unless `strict` (the command
+/// line); another name is an error. On an error the diagnostic goes to `err` and the result is false.
 pub(package) fn level(name: str, arch: i32, strict: bool, s: &mut CpuFeatureSet, err: &mut String) bool {
-    let ns: []str<'static> = ["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4"];
-    let xl: []u64 = X_LEVELS;
+    let ns: []str<'static> = ["x86-64", "x86-64-v2", "x86-64-v2+", "x86-64-v3", "x86-64-v3+", "x86-64-v4", "x86-64-v4+"];
+    let xl: []u64 = [0, X2, X2P, X3, X3P, X4, X4P];
     for i in 0..ns.len() {
         if ns[i] == name {
             if arch >= 0 && tgt::isa(arch).levels {
@@ -403,7 +418,10 @@ pub(package) fn level(name: str, arch: i32, strict: bool, s: &mut CpuFeatureSet,
     if name.len() == 0 {
         return true;
     }
-    err.format_into("unknown target CPU '{}'; the x86_64 levels are: x86-64, x86-64-v2, x86-64-v3, x86-64-v4", name);
+    err.format_into(
+        "unknown target CPU '{}'; the x86_64 levels are: x86-64, x86-64-v2, x86-64-v2+, x86-64-v3, x86-64-v3+, x86-64-v4, x86-64-v4+",
+        name,
+    );
     return false;
 }
 

@@ -314,7 +314,7 @@ pub(package) const ROWS: [(str<'static>, str<'static>); 477] = [
     ("vmull_high_u16", "umull2 v0.4s, v0.8h, v1.8h"),
     ("vmull_high_u32", "umull2 v0.2d, v0.4s, v1.4s"),
     ("vmull_high_u8", "umull2 v0.8h, v0.16b, v1.16b"),
-    ("vmull_p64", "fmov d0, x1\nfmov d1, x0\npmull v0.1q, v1.1d, v0.1d\nmov x1, v0.d[1]\nfmov x0, d0"),
+    ("vmull_p64", "dup v0.2d, x1\ndup v1.2d, x0\npmull v0.1q, v1.1d, v0.1d\nmov x1, v0.d[1]\nmov x0, v0.d[0]"),
     ("vmull_s16", "smull v0.4s, v0.4h, v1.4h"),
     ("vmull_s32", "smull v0.2d, v0.2s, v1.2s"),
     ("vmull_s8", "smull v0.8h, v0.8b, v1.8b"),

@@ -9,17 +9,40 @@ import std::cpu;
 import atomic;
 import stdlib;
 
+/// Bit 63 marks `WORD` as initialized (features occupy bits 0..60), so every query checks
+/// readiness and reads all feature bits in one acquire load.
+pub const READY_BIT: u64 = 1u64 << 63;
+
 /// Detect the features; idempotent, safe before `main` and from any thread.
 pub fn sc_cpu_init() {
     unsafe {
-        if atomic::load_i32(&READY, 1) != 0 {
+        if (atomic::load_u64(&WORD, 1) & READY_BIT) != 0 {
             return;
         }
-        // The answer, then the state word: a reader that sees the state set sees the answer. Two first
-        // callers store equal words.
-        atomic::store_u64(&mut WORD, detect() | TARGET_FEATURES[0], 0);
-        atomic::store_i32(&mut READY, 1, 2);
+        // Two first callers compute and store the same word (with READY_BIT set).
+        atomic::store_u64(&mut WORD, detect() | TARGET_FEATURES[0] | READY_BIT, 2);
     }
+}
+
+@noinline
+pub fn sc_cpu_init_slow() u64
+    panics if false
+{
+    sc_cpu_init();
+    return unsafe atomic::load_u64(&WORD, 1);
+}
+
+/// The cached feature bitmask (bit 63 set once initialized): one acquire load in the steady state,
+/// initialized on demand if called before the init-array entry runs.
+@always_inline
+pub fn sc_cpu_word() u64
+    panics if false
+{
+    let w = unsafe atomic::load_u64(&WORD, 1);
+    if w != 0 {
+        return w;
+    }
+    return sc_cpu_init_slow();
 }
 
 /// 1 when feature `feature` (a `cpu::Feature` discriminant) is present (detected, or enabled by the
@@ -28,11 +51,10 @@ pub fn sc_cpu_init() {
 pub fn sc_cpu_has(feature: i32) i32
     panics if false
 {
-    sc_cpu_init();
-    if feature < 0 || feature >= 64 {
+    if feature < 0 || feature >= 63 {
         return 0;
     }
-    return (unsafe atomic::load_u64(&WORD, 0) >> feature as u64 & 1) as i32;
+    return (sc_cpu_word() >> feature as u64 & 1) as i32;
 }
 
 /// 1 when feature `feature` is present and usable: on Linux x86_64 an AMX feature also needs the tile
@@ -88,8 +110,7 @@ extern "C" "unistd.h" {
 /// out[2])`.
 @export("sc_cpu_words")
 pub unsafe fn sc_cpu_words(out: *mut u64) {
-    sc_cpu_init();
-    out[0] = atomic::load_u64(&WORD, 0);
+    out[0] = sc_cpu_word() & ~READY_BIT;
     out[1] = 0;
 }
 
@@ -138,10 +159,9 @@ pub fn sc_cpu_query_count() i32 {
     return unsafe atomic::load_i32(&QUERIES, 0);
 }
 
-// The published answer, the state word that publishes it, and the OS queries made: one per process
+// The published answer (with bit 63 set once initialized) and the OS queries made: one per process
 // unless two first callers race before `main`.
-static mut WORD: u64 = 0;
-static mut READY: i32 = 0;
+pub static mut WORD: u64 = 0;
 static mut QUERIES: i32 = 0;
 
 // The init-array entry of the platform's executable format: the loader calls it before `main`.
@@ -180,7 +200,7 @@ fn detect() u64 {
 
 // The CPUID bit of each x86 feature: register `r[reg]`, the bit's mask, the feature, and `state` 1 when it
 // needs the AVX register state, 2 when the AVX-512 state too, 3 when the AMX tile state.
-const X86_ROWS: [(u8, u32, cpu::Feature, u8); 35] = [
+const X86_ROWS: [(u8, u32, cpu::Feature, u8); 36] = [
     (0, 1 << 0, cpu::Feature::Sse3, 0),
     (0, 1 << 9, cpu::Feature::Ssse3, 0),
     (0, 1 << 19, cpu::Feature::Sse41, 0),
@@ -216,6 +236,7 @@ const X86_ROWS: [(u8, u32, cpu::Feature, u8); 35] = [
     (7, 1 << 0, cpu::Feature::Sha512ni, 1),
     (3, 1 << 24, cpu::Feature::AmxTile, 3),
     (3, 1 << 25, cpu::Feature::AmxInt8, 3),
+    (1, 1 << 21, cpu::Feature::Avx512ifma, 2),
 ];
 
 // x86_64: CPUID leaves 1, (7,0), (7,1) when (7,0) reports it, 80000001h and 24h, a leaf past the maximum

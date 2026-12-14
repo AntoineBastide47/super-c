@@ -43,13 +43,13 @@ const KEYS: [Key; 32] = [
     Key {
         sec: "",
         name: "target-cpu",
-        doc: "x86_64 level before the feature lists: x86-64, x86-64-v2, x86-64-v3, x86-64-v4",
+        doc: "x86_64 level before the feature lists: x86-64, x86-64-v2, x86-64-v2+, x86-64-v3, x86-64-v3+, x86-64-v4, x86-64-v4+",
     },
     Key { sec: "", name: "simd-width", doc: "vector width the planner prefers on AVX-512: 256 (default) or 512" },
     Key {
         sec: "",
         name: "simd-dispatch",
-        doc: "x86_64: the levels run-time copies of the functions with vector code are made for (default \"x86-64-v3\", \"off\" at opt-level 0 or 1), or \"off\"",
+        doc: "x86_64: override the levels run-time copies are made for (default \"x86-64-v2,x86-64-v3,x86-64-v4+\", \"off\" at opt-level 0 or 1), or \"off\"",
     },
     Key {
         sec: "profile.",

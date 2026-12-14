@@ -372,3 +372,57 @@ fn main() i32 {
     assert(p.cc_build("").ok(), "the C tree builds");
     assert(p.run_bin_env("").ok(), "the digests agree");
 }
+
+// Same for AES-128/256 and AES-GCM (AES-NI/PCLMULQDQ on x86-64, FEAT_AES/FEAT_PMULL on arm64):
+// the checked constant-time object runs hardware instructions and agrees with the portable path.
+@test
+fn the_c_tree_encrypts_with_the_processor_instructions() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(import std::crypto::secret as *;
+import std::crypto::aes as aes;
+
+fn main() i32 {
+    let key: [Secret<u8>; 16] = [
+        Secret::new(0x2b), Secret::new(0x7e), Secret::new(0x15), Secret::new(0x16),
+        Secret::new(0x28), Secret::new(0xae), Secret::new(0xd2), Secret::new(0xa6),
+        Secret::new(0xab), Secret::new(0xf7), Secret::new(0x15), Secret::new(0x88),
+        Secret::new(0x09), Secret::new(0xcf), Secret::new(0x4f), Secret::new(0x3c),
+    ];
+    let pt: [Secret<u8>; 16] = [
+        Secret::new(0x32), Secret::new(0x43), Secret::new(0xf6), Secret::new(0xa8),
+        Secret::new(0x88), Secret::new(0x5a), Secret::new(0x30), Secret::new(0x8d),
+        Secret::new(0x31), Secret::new(0x31), Secret::new(0x98), Secret::new(0xa2),
+        Secret::new(0xe0), Secret::new(0x37), Secret::new(0x07), Secret::new(0x34),
+    ];
+    let a = aes::aes128_encrypt_block(key, pt);
+    let b = aes::aes128_encrypt_block_portable(key, pt);
+    for i in 0..16usize {
+        if a[i].declassify() != b[i].declassify() {
+            return 1;
+        }
+    }
+    let iv: [u8; 12] = [0; 12];
+    let aad: [Secret<u8>; 4] = [Secret::new(1), Secret::new(2), Secret::new(3), Secret::new(4)];
+    let mut c1: [Secret<u8>; 16] = [Secret::new(0); 16];
+    let mut c2: [Secret<u8>; 16] = [Secret::new(0); 16];
+    let t1 = aes::aes128_gcm_seal(key, iv, aad[0..], pt[0..], c1[0..]);
+    let t2 = aes::aes128_gcm_seal_portable(key, iv, aad[0..], pt[0..], c2[0..]);
+    for i in 0..16usize {
+        if c1[i].declassify() != c2[i].declassify() || t1[i].declassify() != t2[i].declassify() {
+            return 2;
+        }
+    }
+    return (a[0].declassify() != 0x39) as i32;
+}
+)",
+    );
+    let r = p.compile("main.spc");
+    assert(r.ok(), "the C tree is written");
+    if !cli::has_cc() {
+        return;
+    }
+    assert(p.cc_build("").ok(), "the C tree builds");
+    assert(p.run_bin_env("").ok(), "AES hardware and portable paths agree");
+}

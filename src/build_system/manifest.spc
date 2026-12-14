@@ -389,7 +389,7 @@ pub(package) struct Manifest<'a> {
     pub(package) target_features: Vector<String>, // `target-features`: the CPU features to enable (`--target-feature` names)
     pub(package) target_cpu: String, // `target-cpu`: an x86-64 level applied before `target-features` (`--target-cpu`)
     pub(package) simd_width: u32, // `simd-width`: 512 lets the vector planner use 512-bit entries on AVX-512; 0 = 256
-    pub(package) simd_dispatch: String, // `simd-dispatch`: `off`, or the x86-64 levels run-time copies are made for; empty = x86-64-v3 (off at opt-level 0 or 1)
+    pub(package) simd_dispatch: String, // `simd-dispatch`: `off`, or override of the x86-64 levels run-time copies are made for; empty = all levels (off at opt-level 0 or 1)
     /// `[tools] analyzers`: the project's analyzer modules (project-relative `.spc` files), each with a
     /// `pub fn analyzers() Vector<Box<dyn Analyzer>>`; `lint` builds them into a compiler and runs them.
     pub(package) tools: Vector<String>,

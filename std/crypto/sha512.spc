@@ -1238,11 +1238,13 @@ fn compress_on(h: [Secret<u64>; 8], m: [Secret<u64>; 16], _hw: bool) [Secret<u64
 }
 
 // Whether this machine has the SHA-512 instructions `compress_on` uses.
+@always_inline
 @arch(aarch64)
 fn hw_ok() bool {
     return detect::has(cpu::Feature::Sha512);
 }
 
+@always_inline
 @arch(x86_64)
 fn hw_ok() bool {
     return detect::has(cpu::Feature::Sha512ni);

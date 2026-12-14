@@ -1011,14 +1011,21 @@ fn compress_on(h: [Secret<u32>; 8], m: [Secret<u32>; 16], _hw: bool) [Secret<u32
 }
 
 // Whether this machine has the SHA-256 instructions `compress_on` uses.
+@always_inline
 @arch(aarch64)
 fn hw_ok() bool {
     return detect::has(cpu::Feature::Sha2);
 }
 
+@always_inline
 @arch(x86_64)
 fn hw_ok() bool {
-    return detect::has(cpu::Feature::Sha) && detect::has(cpu::Feature::Sse41);
+    let need = 1u64 << cpu::Feature::Sha as u64 | 1u64 << cpu::Feature::Sse41 as u64;
+    if (TARGET_FEATURES[0] & need) == need {
+        return true;
+    }
+    let f = detect::features();
+    return f.has(cpu::Feature::Sha) && f.has(cpu::Feature::Sse41);
 }
 
 @arch(wasm32)

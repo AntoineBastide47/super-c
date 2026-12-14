@@ -9,10 +9,11 @@ import sc_cpu;
 import string;
 
 /// The features of this machine: the detected ones and the build's.
+@always_inline
 pub fn features() cpu::CpuFeatures {
-    let mut w: [u64; 2] = [0, 0];
-    unsafe sc_cpu::sc_cpu_words(&mut w[0]);
-    return cpu::CpuFeatures { bits: w };
+    return cpu::CpuFeatures {
+        bits: [sc_cpu::sc_cpu_word() & ~sc_cpu::READY_BIT | TARGET_FEATURES[0], TARGET_FEATURES[1]],
+    };
 }
 
 /// The features the OS reports, without the build's: a new query on each call (`features` keeps the
@@ -31,9 +32,18 @@ pub const fn static_features() cpu::CpuFeatures {
     return cpu::CpuFeatures { bits: w };
 }
 
-/// Whether this machine has feature `f`.
+/// Whether this machine has feature `f`. Compile-time enabled features fold to `true` with no load;
+/// otherwise reads the cached feature word in a single acquire load.
+@always_inline
 pub fn has(f: cpu::Feature) bool {
-    return sc_cpu::sc_cpu_has(f as i32) != 0;
+    let i = f as u64;
+    if i >= 63 {
+        return false;
+    }
+    if (TARGET_FEATURES[0] >> i & 1) != 0 {
+        return true;
+    }
+    return (sc_cpu::sc_cpu_word() >> i & 1) != 0;
 }
 
 /// Whether this machine has feature `f` and the operating system lets this process use it, asking for the
@@ -45,14 +55,17 @@ pub fn request(f: cpu::Feature) bool {
 }
 
 /// Whether this machine has every feature of x86-64 level `l`.
+@always_inline
 pub fn has_level(l: cpu::Level) bool {
     let fs = l.features();
+    let mut mask: u64 = 0;
     for i in 0..fs.len() {
-        if !has(fs[i]) {
-            return false;
-        }
+        mask |= 1u64 << fs[i] as u64;
     }
-    return true;
+    if (TARGET_FEATURES[0] & mask) == mask {
+        return true;
+    }
+    return (sc_cpu::sc_cpu_word() & mask) == mask;
 }
 
 /// The cached choice of one dispatching entry point (`dispatch`): the chosen function's address, 0 until

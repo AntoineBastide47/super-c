@@ -207,18 +207,19 @@ fn vector_functions_choose_their_copy_at_run_time() {
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
-        "import std::simd;\n\n@noinline\nfn kern(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n        i += 8;\n    }\n}\n\nfn step(c: []mut f32, a: []f32, i: usize) {\n    simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n}\n\n@noinline\nfn outer(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        step(c, a, i);\n        i += 8;\n    }\n}\n\n@noinline\nfn once(c: []mut f32, a: []f32) {\n    step(c, a, 0);\n}\n\n@noinline\nfn plain(a: i32) i32 {\n    return a * 3;\n}\n\nfn main(args: Vector<str>) i32 {\n    let a: [f32; 8] = [1.0; 8];\n    let mut c: [f32; 8] = [0.0; 8];\n    kern(c, a);\n    outer(c, a);\n    once(c, a);\n    return plain(args.len() as i32) - 3;\n}\n",
+        "import std::simd;\n\n@noinline\nfn kern(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n        i += 8;\n    }\n}\n\n@noinline\nfn mul64(c: []mut i64, a: []i64) {\n    simd::store(c, 0, simd::load::<i64, 2>(a, 0).wrapping_mul(simd::load::<i64, 2>(c, 0)));\n}\n\nfn step(c: []mut f32, a: []f32, i: usize) {\n    simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n}\n\n@noinline\nfn outer(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        step(c, a, i);\n        i += 8;\n    }\n}\n\n@noinline\nfn once(c: []mut f32, a: []f32) {\n    step(c, a, 0);\n}\n\n@noinline\nfn plain(a: i32) i32 {\n    return a * 3;\n}\n\nfn main(args: Vector<str>) i32 {\n    let a: [f32; 8] = [1.0; 8];\n    let mut c: [f32; 8] = [0.0; 8];\n    let x: [i64; 2] = [3; 2];\n    let mut y: [i64; 2] = [5; 2];\n    kern(c, a);\n    mul64(y, x);\n    outer(c, a);\n    once(c, a);\n    return plain(args.len() as i32) - 3;\n}\n",
     );
     let root = p.dir();
     let mut texts = Vector::<String>::new();
-    let profs: [str; 4] = ["release", "debug", "debug", "debug"];
-    let flags: [str; 4] = [
+    let profs: [str; 5] = ["release", "debug", "debug", "debug", "debug"];
+    let flags: [str; 5] = [
         "--profile=release --arch=x86_64 --target=linux",
         "--profile=debug --arch=x86_64 --target=linux --simd-dispatch=x86-64-v3,x86-64-v4",
         "--profile=debug --arch=x86_64 --target=linux",
         "--profile=debug --arch=aarch64 --target=linux",
+        "--profile=debug --arch=x86_64 --target=linux --simd-dispatch=x86-64-v2+,x86-64-v3",
     ];
-    for i in 0..4 {
+    for i in 0..5 {
         bsys::rm_rf(format("{}/build", root).as_str());
         let rb = p.run_raw(format("build \"{}/main.spc\" --emit-c {}", root, unsafe flags[i]).as_str());
         assert(rb.ok(), "dispatch build succeeds");
@@ -226,12 +227,22 @@ fn vector_functions_choose_their_copy_at_run_time() {
         let mut t = cli::read_text(format("{}/main.c", raw).as_str());
         t.push_str(cli::read_text(format("{}/main__inst.c", raw).as_str()).as_str());
         t.push_str(cli::read_text(format("{}/__sc_fwd.h", raw).as_str()).as_str());
+        if i == 0 {
+            let si = cli::read_text(format("{}/__sc_t/__sc_si_x86_64__wrapping_mul_i64x2.h", raw).as_str());
+            assert(si.contains("__sc_si_x86_64__wrapping_mul_i64x2("), "v4+ dispatch defines its simd_impl entry");
+        }
         texts.push(t);
     }
     let v3 = "__attribute__((noinline, target(\"sse3,ssse3,sse4.1,sse4.2,popcnt,cx16,sahf,avx,avx2,fma,bmi,bmi2,f16c,lzcnt,movbe\"))) void main__kern__fs";
     let d = texts[0].as_str();
-    assert(d.contains("  if (__sc_simd_lvl() >= 1) { main__kern__fs") && !d.contains(">= 2"), "the default level");
+    assert(
+        d.find("__sc_simd_lvl() >= 3") > 0 && d.find("__sc_simd_lvl() >= 3") < d.find("__sc_simd_lvl() >= 2") && d.find(
+            "__sc_simd_lvl() >= 2",
+        ) < d.find("__sc_simd_lvl() >= 1") && !d.contains(">= 4"),
+        "default release dispatches v2, v3, v4+ highest first",
+    );
     assert(d.contains(v3) && d.contains("__sc_simd_lvl_init(void)"), "the copy and the level");
+    assert(d.contains("__sc_si_x86_64__wrapping_mul_i64x2("), "v4+ dispatch calls its simd_impl entry");
     assert(d.find("int32_t main__plain(") > 0 && !d.contains("main__plain__fs"), "no copy without vector code");
     assert(d.contains("main__outer__fs"), "the loop's caller has a copy");
     assert(!d.contains("main__once__fs"), "a single call keeps the callee's check");
@@ -243,6 +254,11 @@ fn vector_functions_choose_their_copy_at_run_time() {
     );
     assert(texts[2].contains("main__kern(") && !texts[2].contains("__sc_simd_lvl"), "debug default: off");
     assert(texts[3].contains("main__kern(") && !texts[3].contains("__sc_simd_lvl"), "aarch64: no x86 dispatch");
+    let non_nested = texts[4].as_str();
+    assert(
+        non_nested.contains("__sc_simd_lvl() >= 2") && non_nested.contains("__sc_simd_lvl() == 1"),
+        "non-nested level uses exact equality check",
+    );
     let bad = p.run_raw(format("build \"{}/main.spc\" -o \"{}/app\" --simd-dispatch=x86-64-v9", root, root).as_str());
     assert(!bad.ok() && bad.out_has("simd dispatch: unknown target CPU 'x86-64-v9'"), "a bad level");
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"main.spc\"\nsimd-dispatch = \"x86-64-v9\"\n");
@@ -563,7 +579,7 @@ fn x86_decision_needs_the_register_state() {
     r[0] = 1 << 28 | 1 << 27 | 1 << 20; // avx, osxsave, sse4.2
     r[7] = 1; // sha512
     r[3] = 1 << 24 | 1 << 25; // amx-tile, amx-int8
-    r[1] = 1 << 5 | 1 << 16; // avx2, avx512f
+    r[1] = 1 << 5 | 1 << 16 | 1 << 21; // avx2, avx512f, avx512ifma
     let w0 = unsafe sc_cpu::sc_cpu_x86_decide(&r[0], 0, 0);
     assert(
         bit(w0, cpu::Feature::Sse2) && bit(w0, cpu::Feature::Sse42) && !bit(w0, cpu::Feature::Avx) && !bit(
@@ -577,10 +593,11 @@ fn x86_decision_needs_the_register_state() {
         bit(w1, cpu::Feature::Avx) && bit(w1, cpu::Feature::Avx2) && bit(w1, cpu::Feature::Sha512ni) && !bit(
             w1,
             cpu::Feature::Avx512f,
-        ),
+        ) && !bit(w1, cpu::Feature::Avx512ifma),
         "the AVX state",
     );
-    assert(bit(unsafe sc_cpu::sc_cpu_x86_decide(&r[0], 0xE6, 0), cpu::Feature::Avx512f), "the ZMM state");
+    let wz = unsafe sc_cpu::sc_cpu_x86_decide(&r[0], 0xE6, 0);
+    assert(bit(wz, cpu::Feature::Avx512f) && bit(wz, cpu::Feature::Avx512ifma), "the ZMM state");
     assert(!bit(w1, cpu::Feature::AmxTile) && !bit(w1, cpu::Feature::AmxInt8), "no tile state");
     let wt = unsafe sc_cpu::sc_cpu_x86_decide(&r[0], 0x60006, 0);
     assert(bit(wt, cpu::Feature::AmxTile) && bit(wt, cpu::Feature::AmxInt8), "the tile state");
@@ -610,7 +627,22 @@ fn x86_detection_reports_the_machine() {
     for f in cpu::X86_64_V3 {
         all = all && detect::has(f);
     }
+    let mut all_v2p = true;
+    for f in cpu::X86_64_V2_PLUS {
+        all_v2p = all_v2p && detect::has(f);
+    }
+    let mut all_v3p = true;
+    for f in cpu::X86_64_V3_PLUS {
+        all_v3p = all_v3p && detect::has(f);
+    }
+    let mut all_v4p = true;
+    for f in cpu::X86_64_V4_PLUS {
+        all_v4p = all_v4p && detect::has(f);
+    }
     assert(d.has(cpu::Feature::Sse2), "x86-64 baseline has SSE2");
     assert(!v2 || d.has(cpu::Feature::Cx16), "x86-64-v2 has CX16");
     assert(detect::has_level(cpu::Level::V3) == all, "has_level agrees with V3 features");
+    assert(detect::has_level(cpu::Level::V2Plus) == all_v2p, "has_level agrees with V2+ features");
+    assert(detect::has_level(cpu::Level::V3Plus) == all_v3p, "has_level agrees with V3+ features");
+    assert(detect::has_level(cpu::Level::V4Plus) == all_v4p, "has_level agrees with V4+ features");
 }
