@@ -555,6 +555,172 @@ fn primitive_fast_ops_and_literals_match_runtime() {
     assert(d.len() == 0, "primitive integer fast-path methods and literal forms match runtime");
 }
 
+const VM_LOOP_PARITY_DECLS: str = M"(struct VmAcc {
+    pub a: i64,
+    pub b: u32,
+}
+extend VmAcc {
+    const fn bump(self: &mut VmAcc, d: i64) {
+        self.a = self.a.wrapping_add(d);
+        self.b = self.b.wrapping_add(1u32);
+    }
+}
+const fn vm_leaf_mix(x: u64, k: u64) u64 {
+    let a = x.wrapping_mul(0x9E3779B97F4A7C15u64).wrapping_add(k);
+    return a.rotate_left(13) ^ (a >> 7);
+}
+const fn vm_fib(n: i64) i64 {
+    if n <= 1 {
+        return n;
+    }
+    return vm_fib(n - 1) + vm_fib(n - 2);
+}
+const fn vm_int_arith_loop(n: i64) i64 {
+    let mut acc: i64 = 17;
+    let mut u: u64 = 0x123456789ABCDEF0u64;
+    let mut i: i64 = 0;
+    while i < n {
+        let d = (i % 7) - 3;
+        let q = (acc / 5) + (-d);
+        let sh = (i & 7) as u32;
+        let nb: u8 = ((i & 63) as u8) + 1u8;
+        let sb: i8 = ((i & 31) as i8) - 16i8;
+        let isz: isize = (i as isize) * 3 - 5;
+        let usz: usize = ((i as usize) << 2) ^ (nb as usize);
+        let bflag: bool = (i & 1) == 0 && (sb < 0 || nb > 10);
+        acc = (acc.wrapping_add(q) ^ ((sb as i64) << sh)) + (bflag as i64) + (isz as i64 & 15) + (usz as i64 & 15);
+        u = u.wrapping_mul(0x517CC1B727220A95u64).wrapping_add(u.rotate_right(sh) ^ (~(i as u64)));
+        let b32 = (u as u32).wrapping_add(i as u32).wrapping_sub(3u32).wrapping_mul(7u32);
+        let bits = (b32.trailing_zeros() + b32.leading_zeros() + b32.count_ones()) as i64;
+        let sat = (sb.saturating_add(120i8) as i64) + (nb.saturating_sub(50u8) as i64);
+        acc = acc.wrapping_add(bits).wrapping_add(sat);
+        i += 1;
+    }
+    return acc ^ (u as i64);
+}
+const fn vm_float_loop(n: i32) i64 {
+    let mut d: f64 = 1.5;
+    let mut f: f32 = 0.75f32;
+    let mut i: i32 = 0;
+    while i < n {
+        let di = i as f64;
+        d = (d * 1.001 + 0.125 - (di * 0.0005)) / 1.0005;
+        d = (d % 17.5) + (if d > 5.0 { -1.25 } else { 0.5 });
+        let fi = (i as u32) as f32;
+        f = ((f + 0.25f32) * 0.99f32 - (fi * 0.001f32)) / 1.01f32;
+        if f < -10.0f32 {
+            f = -f;
+        }
+        i += 1;
+    }
+    let w = (f as f64) + ((d as f32) as f64);
+    return (w * 100000.0) as i64;
+}
+const fn vm_array_and_struct_loop(n: usize) u64 {
+    let mut arr: [u32; 64] = [0u32; 64];
+    let mut acc = VmAcc { a: 1, b: 0 };
+    let mut i: usize = 0;
+    while i < n {
+        let idx = i & 63;
+        let prev = arr[idx];
+        arr[idx] = prev.wrapping_add((i as u32).wrapping_mul(2654435761u32));
+        acc.a = acc.a.wrapping_add(arr[idx] as i64);
+        acc.b = acc.b.wrapping_add(1u32);
+        if (i & 31) == 0 {
+            acc.bump(arr[(idx + 1) & 63] as i64);
+        }
+        i += 1;
+    }
+    let mut sum: u64 = (acc.a as u64) ^ ((acc.b as u64) << 32);
+    let mut j: usize = 0;
+    while j < 64 {
+        sum = sum.wrapping_add(arr[j] as u64);
+        j += 1;
+    }
+    return sum;
+}
+const fn vm_call_direct_and_memo(n: i64) u64 {
+    let mut h: u64 = 0xCBF29CE484222325u64;
+    let mut i: i64 = 0;
+    while i < n {
+        h = vm_leaf_mix(h, i as u64);
+        i += 1;
+    }
+    return h ^ (vm_fib(30) as u64);
+}
+const fn vm_f32_snan_loop(n: i32) u32 {
+    let mut x: f32 = f32_from_bits(0x7F800001u32);
+    let mut i: i32 = 0;
+    while i < n {
+        let y: f32 = x;
+        x = y;
+        i += 1;
+    }
+    return f32_bits(x);
+}
+)";
+
+@test
+fn ctfe_vm_loops_and_ops_match_runtime() {
+    let exprs: [str; 5] = [
+        "vm_int_arith_loop(opq::<i64>(350))",
+        "vm_float_loop(opq::<i32>(320))",
+        "vm_array_and_struct_loop(opq::<usize>(400))",
+        "vm_call_direct_and_memo(opq::<i64>(350))",
+        "vm_f32_snan_loop(opq::<i32>(300))",
+    ];
+    let tys: [str; 5] = ["i64", "i64", "u64", "u64", "u32"];
+    let d = h::const_runtime_parity(VM_LOOP_PARITY_DECLS, exprs, tys, []);
+    if d.len() != 0 {
+        eprintln("{}", d.as_str());
+    }
+    assert(d.len() == 0, "bytecode VM looped CTFE matches runtime across ops, aggregates, sync and calls");
+}
+
+@test
+fn ctfe_vm_loop_traps_reject_ub_and_budget() {
+    h::expect_err_msg(
+        "VM loop i64 overflow traps",
+        "const fn f() i64 {\n    let mut x: i64 = i64::MAX - 2;\n    let mut i: i64 = 0;\n    while i < 5 { x += 1; i += 1; }\n    return x;\n}\nconst A: i64 = f();\nfn main() i32 { return A as i32; }\n",
+        "overflow",
+    );
+    h::expect_err_msg(
+        "VM loop u8 narrow overflow traps",
+        "const fn f() u8 {\n    let mut x: u8 = 250u8;\n    let mut i: i32 = 0;\n    while i < 10 { x += 1u8; i += 1; }\n    return x;\n}\nconst A: u8 = f();\nfn main() i32 { return A as i32; }\n",
+        "overflow",
+    );
+    h::expect_err_msg(
+        "VM loop i64::MIN / -1 traps",
+        "const fn f() i64 {\n    let mut x: i64 = i64::MIN;\n    let mut i: i64 = 0;\n    while i < 2 { x = x / (-1i64); i += 1; }\n    return x;\n}\nconst A: i64 = f();\nfn main() i32 { return A as i32; }\n",
+        "overflow",
+    );
+    h::expect_err_msg(
+        "VM loop division by zero traps",
+        "const fn f() i32 {\n    let mut s: i32 = 100;\n    let mut i: i32 = 3;\n    while i >= 0 { s = s / i; i -= 1; }\n    return s;\n}\nconst A: i32 = f();\nfn main() i32 { return A; }\n",
+        "division by zero",
+    );
+    h::expect_err_msg(
+        "VM loop negative shift traps",
+        "const fn f() i32 {\n    let mut x: i32 = 1;\n    let mut i: i32 = 2;\n    while i >= -1 { x = x << i; i -= 1; }\n    return x;\n}\nconst A: i32 = f();\nfn main() i32 { return A; }\n",
+        "shift",
+    );
+    h::expect_err_msg(
+        "VM loop out-of-range shift traps",
+        "const fn f() u32 {\n    let mut x: u32 = 1;\n    let mut i: u32 = 30;\n    while i < 34 { x = x >> i; i += 1; }\n    return x;\n}\nconst A: u32 = f();\nfn main() i32 { return A as i32; }\n",
+        "shift",
+    );
+    h::expect_err_msg(
+        "VM loop array out-of-bounds traps",
+        "const fn f() u32 {\n    let a: [u32; 4] = [1, 2, 3, 4];\n    let mut s: u32 = 0;\n    let mut i: usize = 0;\n    while i <= 4 { s += a[i]; i += 1; }\n    return s;\n}\nconst A: u32 = f();\nfn main() i32 { return A as i32; }\n",
+        "index out of bounds",
+    );
+    let b = h::diff_build(
+        "const fn spin() i64 {\n    let mut i: i64 = 0;\n    while i < 10000 { i += 1; }\n    return i;\n}\nconst A: i64 = spin();\nfn main() i32 { return A as i32; }\n",
+        ["--const-eval-steps=2000"],
+    );
+    assert(!b.built && b.diag.as_str().contains("step budget"), "VM loop enforces step budget across slices");
+}
+
 // The exit-code cases of the provider functions above, one program per group (`h::ExitBatch`):
 // a group builds once where each case built alone.
 @test

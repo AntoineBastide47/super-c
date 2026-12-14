@@ -4493,9 +4493,9 @@ extend Lowerer {
         // A `for` statement's head evaluates nothing unregistered besides `next`'s own result: a
         // clean position unless an enclosing value block masks it, or the narrow std::parallel rule.
         if self.chk_mask == 0 && !self.chk_narrow {
-            self.cancel_check_at(next_def, false, tpl, opt_ty, sp);
+            self.cancel_check_at(next_def, false, 0, tpl, opt_ty, sp);
         } else {
-            self.poison_check_at(next_def, false, tpl, sp);
+            self.poison_check_at(next_def, false, 0, tpl, opt_ty, sp);
         }
         let ut = Ast::builtin(BuiltinType::BT_U32);
         let dp = self.rv_temp(ir::rv(ir::RV_DISCRIMINANT, tpl, 0, 0, ut), sp);
@@ -4921,7 +4921,7 @@ extend Lowerer {
                             sp,
                             ir::IR_NONE,
                         );
-                        self.maybe_cancel_check(id, m, false, rpl, rt2, sp);
+                        self.maybe_cancel_check(id, m, false, 0, rpl, rt2, sp);
                         op = self.copy_op(rpl);
                     }
                 }
@@ -5957,10 +5957,10 @@ extend Lowerer {
         // The operator's implicit call is checked like an explicit one; a compound assignment checks
         // after it stores the result (`lower_assignment`).
         if self.f.node(id).kind != NodeKind::NODE_ASSIGNMENT {
-            self.maybe_cancel_check(id, DefId { module: m, node: decl }, false, rpl, ty, sp);
+            self.maybe_cancel_check(id, DefId { module: m, node: decl }, false, 0, rpl, ty, sp);
         } else if !self.chk_has(id) || !self.chk_place_clean(self.f.node(id).as_data.binary.left) {
             // Unchecked after the store: poison must not reach the place.
-            self.poison_check_at(DefId { module: m, node: decl }, false, rpl, sp);
+            self.poison_check_at(DefId { module: m, node: decl }, false, 0, rpl, ty, sp);
         }
         return self.out_op(dest, rpl);
     }
@@ -6492,7 +6492,7 @@ extend Lowerer {
             }
         }
         let rpl = self.emit_call_to(target, callee_op, start, n, ts, tn, bc, impl9, ty, sp, dest);
-        self.maybe_cancel_check(id, target, callee_op != ir::IR_NONE, rpl, ty, sp);
+        self.maybe_cancel_check(id, target, callee_op != ir::IR_NONE, n, rpl, ty, sp);
         return self.out_op(dest, rpl);
     }
 
@@ -6542,6 +6542,7 @@ extend Lowerer {
         id: NodeId,
         target: DefId,
         is_fn_value: bool,
+        nargs: u32,
         res: ir::PlaceId,
         ty: TypeId,
         sp: tok::Span,
@@ -6549,14 +6550,14 @@ extend Lowerer {
         if !self.chk_has(id) {
             // Pending sibling temporaries: the request waits for the next edge, unless the callee
             // itself unwound.
-            self.poison_check_at(target, is_fn_value, res, sp);
+            self.poison_check_at(target, is_fn_value, nargs, res, ty, sp);
             return;
         }
-        self.cancel_check_at(target, is_fn_value, res, ty, sp);
+        self.cancel_check_at(target, is_fn_value, nargs, res, ty, sp);
     }
 
     // Whether a call of `target` (a fn value when `is_fn_value`) takes a cancellation check here.
-    fn chk_callee(self: &mut Self, target: DefId, is_fn_value: bool) bool {
+    fn chk_callee(self: &mut Self, target: DefId, is_fn_value: bool, nargs: u32, ret_ty: TypeId) bool {
         if self.in_defer != 0 {
             return false; // cleanup is masked: no edge inside a defer body
         }
@@ -6565,7 +6566,23 @@ extend Lowerer {
         }
         let pk = unsafe &*self.pkg;
         if is_fn_value {
-            return pk.cancel_fnv; // else no fn value of the package can accept a cancellation
+            if !pk.cancel_fnv {
+                return false;
+            }
+            if nargs >= 31 {
+                return true;
+            }
+            let ar = nargs as u64;
+            if ret_ty == Ast::builtin(BuiltinType::BT_VOID) {
+                return (pk.cancel_fnv_mask & 1u64 << ar) != 0;
+            }
+            if ret_ty != TYPE_NONE && ret_ty != TYPE_ERROR {
+                let rk = self.f.ty(ret_ty).kind;
+                if rk != TypeKind::TYPE_GENERIC && rk != TypeKind::TYPE_ASSOC && rk != TypeKind::TYPE_FIELD_PROJECTION {
+                    return (pk.cancel_fnv_mask & 1u64 << 32 + ar) != 0;
+                }
+            }
+            return (pk.cancel_fnv_mask & (1u64 << ar | 1u64 << 32 + ar)) != 0;
         }
         if target.node == NODE_NONE {
             return false;
@@ -6617,8 +6634,16 @@ extend Lowerer {
     // ladder dropping the pending temporaries with the scope's locals (drop elaboration frees the
     // ones still initialized). `res` is the place of the call's result (IR_NONE: none), never
     // dropped here.
-    fn poison_check_at(self: &mut Self, target: DefId, is_fn_value: bool, res: ir::PlaceId, sp: tok::Span) {
-        if !self.chk_callee(target, is_fn_value) {
+    fn poison_check_at(
+        self: &mut Self,
+        target: DefId,
+        is_fn_value: bool,
+        nargs: u32,
+        res: ir::PlaceId,
+        ty: TypeId,
+        sp: tok::Span,
+    ) {
+        if !self.chk_callee(target, is_fn_value, nargs, ty) {
             return;
         }
         let pk = unsafe &*self.pkg;
@@ -6674,8 +6699,16 @@ extend Lowerer {
 
     // The check after a call in a clean position (see `maybe_cancel_check`); `res` is the place of
     // the call's result (IR_NONE: none).
-    fn cancel_check_at(self: &mut Self, target: DefId, is_fn_value: bool, res: ir::PlaceId, ty: TypeId, sp: tok::Span) {
-        if !self.chk_callee(target, is_fn_value) {
+    fn cancel_check_at(
+        self: &mut Self,
+        target: DefId,
+        is_fn_value: bool,
+        nargs: u32,
+        res: ir::PlaceId,
+        ty: TypeId,
+        sp: tok::Span,
+    ) {
+        if !self.chk_callee(target, is_fn_value, nargs, ty) {
             return;
         }
         let pk = unsafe &*self.pkg;
@@ -7415,6 +7448,7 @@ extend Lowerer {
                     self.cancel_check_at(
                         DefId { module: (m >> 32) as ModuleId, node: (m & 0xFFFFFFFFu64) as NodeId },
                         false,
+                        0,
                         ir::IR_NONE,
                         TYPE_NONE,
                         sp,
@@ -8397,7 +8431,7 @@ extend Lowerer {
                 self.t.oper_pool.push(rop);
                 // The call's result place is the base: no temporary copies it.
                 base = self.emit_call_to(m, ir::IR_NONE, start, 1, 0, 0, TYPE_NONE, TYPE_NONE, rt2, sp, ir::IR_NONE);
-                self.maybe_cancel_check(key, m, false, base, rt2, sp);
+                self.maybe_cancel_check(key, m, false, 0, base, rt2, sp);
             } else {
                 base = self.place_project(base, ir::Projection { kind: ir::PJ_DEREF, data: 0, sub: 0, ty: rt });
             }

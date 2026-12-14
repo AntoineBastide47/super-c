@@ -1435,6 +1435,80 @@ fn tail_call_applies_to_a_function_with_a_body() {
 }
 
 @test
+fn tail_call_indirect_filters_cancellation_by_fn_signature() {
+    // A cancelling fn value of arity 0 must not block an indirect @tail_call of arity 2.
+    let ok = h::diff_build(
+        M"(import std::parallel::runtime as rt;
+import std::parallel::sync as sync;
+import std::time as time;
+fn cancel0() i32 {
+    time::sleep(time::Duration::from_nanos(1));
+    return 0;
+}
+fn run0(f: fn() i32) i32 {
+    return f();
+}
+fn done2(a: i32, b: i32) i32 {
+    return a + b;
+}
+@tail_call
+fn step2(f: fn(i32, i32) i32, a: i32, b: i32) i32 {
+    return f(a, b);
+}
+fn main() i32 {
+    let wg = sync::WaitGroup::new();
+    wg.add(1);
+    let w = wg.clone();
+    launch || {
+        let _ = run0(cancel0);
+        let _ = step2(done2, 1, 2);
+        w.done();
+    };
+    let _ = rt::request_cancel(rt::current_key(), rt::CR_USER);
+    wg.wait();
+    rt::shutdown();
+    return 0;
+}
+)",
+        [],
+    );
+    if !ok.built {
+        eprintln("tail_call_indirect_filters_cancellation_by_fn_signature: {}", ok.diag.as_str());
+    }
+    assert(ok.built, "unrelated-arity cancelling fn value does not block indirect @tail_call");
+    // A cancelling fn value of matching arity and non-void return still carries a cancellation check.
+    h::expect_build_err(
+        "matching-arity cancelling fn value blocks indirect @tail_call",
+        M"(import std::parallel::runtime as rt;
+import std::parallel::sync as sync;
+import std::time as time;
+fn cancel2(a: i32, b: i32) i32 {
+    time::sleep(time::Duration::from_nanos(1));
+    return a + b;
+}
+@tail_call
+fn step2(f: fn(i32, i32) i32, a: i32, b: i32) i32 {
+    return f(a, b);
+}
+fn main() i32 {
+    let wg = sync::WaitGroup::new();
+    wg.add(1);
+    let w = wg.clone();
+    launch || {
+        let _ = step2(cancel2, 1, 2);
+        w.done();
+    };
+    let _ = rt::request_cancel(rt::current_key(), rt::CR_USER);
+    wg.wait();
+    rt::shutdown();
+    return 0;
+}
+)",
+        "cannot become a jump: it can accept a task cancellation",
+    );
+}
+
+@test
 fn tail_call_c_backend_emits_musttail_for_matching_signatures() {
     let c = h::compile_c_user(
         M"(struct Tab {

@@ -82,6 +82,12 @@ over an added entry block (failing calls record `TailMiss` with `TR_*` reasons):
   parameter types (or legal implicit cast/borrow/deref).
 - No new argument may hold a borrow of frame storage (`TR_BORROW` / `TR_ADDRESS`).
 - Bodies with contract sites skip contracts first in emission before tail-call conversion.
+- Indirect `@tail_call` and sibling tail-call eligibility consult `Package.cancel_fnv_mask` (a 64-bit
+  per-signature bitmask keyed by arity and void/non-void return in `src/module/loader.spc`, folded
+  into `header_hash` and `reach_fold` in `src/driver/tuc.spc` and checked in `src/ir/lower.spc`):
+  indirect calls whose signature has no cancelling function values omit `SI_CANCEL_PROBE`. When a
+  `SI_CANCEL_PROBE` blocks a returning `@tail_call`, `path_after_ex` follows the `probe == 0` branch
+  so `check_tail_calls` reports `TR_CANCEL` rather than missing the return-slot write.
 
 ## Effects, Facts, and BCE (`src/ir/facts.spc`, `src/ir/bce.spc`, `src/ir/capture.spc`)
 

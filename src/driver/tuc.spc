@@ -183,7 +183,8 @@ fn header_hash(p: &loader::Package, target: i32) u64 {
     // The reachability's package-wide answers; each module's rows key that module (`keys_compute`).
     let mut reach = p.co_state as u64 | p.cancel_state as u64 << 8;
     reach = reach | p.cancel_used as u64 << 16 | p.cancel_fnv as u64 << 17;
-    return fnv_mix(h, reach);
+    h = fnv_mix(h, reach);
+    return fnv_mix(h, p.cancel_fnv_mask);
 }
 
 // Module `m`'s coroutine and cancellation rows (`reach_fold`), order-free.
@@ -713,6 +714,7 @@ pub(package) const fn reach_fold(h0: u64, p: &loader::Package) u64 {
         reach = reach | 1u64 << 17;
     }
     h = fnv_mix(h, reach);
+    h = fnv_mix(h, p.cancel_fnv_mask);
     for i in 0..p.co_spans.len() {
         let row = p.co_spans.at(i);
         h = fnv_mix(h, row.len() as u64);

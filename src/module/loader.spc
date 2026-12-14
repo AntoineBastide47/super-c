@@ -375,6 +375,10 @@ pub(package) struct Package {
     /// Can a call to a fn value nothing pins reach `runtime::cancel_accept` (some fn value of
     /// `co_fnv` can)? Then such a call in a task-reachable body carries a cancellation check too.
     pub(package) cancel_fnv: bool,
+    /// Per-(arity, returns_non_void) bitmask of fn values in `co_fnv` that can reach
+    /// `runtime::cancel_accept`: bit `k` (0..30) = arity `k` void return, bit `32 + k` = arity `k`
+    /// non-void return (`~0u64` if variadic or arity >= 31).
+    pub(package) cancel_fnv_mask: u64,
     /// Does any non-std module request cancellation (runtime::request_cancel, runtime::try_shutdown,
     /// or anything in std::parallel::task)? Combined loop safepoints are emitted only then: a
     /// program that never cancels pays no per-loop ladder, and its shutdown reports a spinning task
@@ -5020,6 +5024,7 @@ extend Package {
         self.co_inst.truncate(0);
         self.cancel_state = 1;
         self.cancel_fnv = false;
+        self.cancel_fnv_mask = 0;
         self.cancel_used = false;
         self.cancel_marks.truncate(0);
         self.cancel_marks.resize_default(nm);
@@ -5576,9 +5581,48 @@ extend Package {
         }
         for i in 0..fnv.len() {
             let e = fnv[i] as usize;
-            if self.cancel_marks.at(g.module_of(e as u32)).contains(&g.span[e]) {
+            let em = g.module_of(e as u32);
+            if self.cancel_marks.at(em).contains(&g.span[e]) {
                 self.cancel_fnv = true;
-                break;
+                let ea = unsafe &*self.module_ast_const(em as ModuleId);
+                let en = g.node[e];
+                let nk = ea.at_const(en).kind;
+                if nk == NodeKind::NODE_FUNCTION {
+                    let fd = ea.ext(en).function;
+                    if fd.is_variadic() || fd.params.len >= 31 {
+                        self.cancel_fnv_mask = ~0u64;
+                    } else {
+                        let ar = fd.params.len as u64;
+                        if fd.returns.len == 0 {
+                            self.cancel_fnv_mask |= 1u64 << ar;
+                        } else if fd.returns.len > 1 {
+                            self.cancel_fnv_mask |= 1u64 << 32 + ar;
+                        } else {
+                            let rty = ea.type_of(unsafe ea.list(fd.returns)[0]);
+                            if rty == Ast::builtin(BuiltinType::BT_VOID) {
+                                self.cancel_fnv_mask |= 1u64 << ar;
+                            } else if rty != TYPE_NONE && rty != TYPE_ERROR {
+                                let rk = ea.type_at(rty).kind;
+                                if rk != TypeKind::TYPE_GENERIC && rk != TypeKind::TYPE_ASSOC && rk != TypeKind::TYPE_FIELD_PROJECTION {
+                                    self.cancel_fnv_mask |= 1u64 << 32 + ar;
+                                } else {
+                                    self.cancel_fnv_mask |= 1u64 << ar | 1u64 << 32 + ar;
+                                }
+                            } else {
+                                self.cancel_fnv_mask |= 1u64 << ar | 1u64 << 32 + ar;
+                            }
+                        }
+                    }
+                } else if nk == NodeKind::NODE_CLOSURE {
+                    let ar = ea.ext(en).closure.params.len as u64;
+                    if ar >= 31 {
+                        self.cancel_fnv_mask = ~0u64;
+                    } else {
+                        self.cancel_fnv_mask |= 1u64 << ar | 1u64 << 32 + ar;
+                    }
+                } else {
+                    self.cancel_fnv_mask = ~0u64;
+                }
             }
         }
     }

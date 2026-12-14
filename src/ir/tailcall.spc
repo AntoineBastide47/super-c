@@ -160,10 +160,12 @@ pub(package) fn check_tail_calls(b: &ir::CoreBody, ow: &mut bfx::Owner, misses: 
             continue;
         }
         if m.reason != 0 {
-            let is_ret_site = if b.returns > 0 {
+            let is_ret_site = if m.reason == TR_CANCEL {
+                wrote_ret
+            } else if b.returns > 0 {
                 wrote_ret
             } else {
-                (m.reason == TR_DROP || m.reason == TR_CANCEL) && reaches_return_cleanup(b, t.t0)
+                m.reason == TR_DROP && reaches_return_cleanup(b, t.t0)
             };
             if is_ret_site {
                 found += 1;
@@ -507,18 +509,19 @@ fn path_after_ex(
     whole.push(dp.base);
     // Bit `k`: return slot `k` holds its part of the result.
     let mut done: u64 = 0;
+    let mut seen_cancel = false;
     let mut cur = t.t0;
     // A path visits each block at most once on its way to the return.
     for _ in 0..b.blocks_len() + 1 {
         let blk = b.block(cur);
-        if blocks != null {
+        if blocks != null && !seen_cancel {
             unsafe (*blocks).push(cur);
         }
         for si in 0..blk.stmt_len {
             let st = b.stmt(blk.stmt_start + si);
             if st.kind == ir::ST_STORAGE_DEAD {
                 let sk = b.local(st.a).storage;
-                if deads != null && sk != ir::LS_ARG && sk != ir::LS_RET {
+                if deads != null && !seen_cancel && sk != ir::LS_ARG && sk != ir::LS_RET {
                     unsafe (*deads).push(st);
                 }
                 continue;
@@ -581,12 +584,14 @@ fn path_after_ex(
             if done == all && b.returns > 0 {
                 *wrote_ret = true;
             }
-            m.reason = if to_ret || held || reads_any(b, &rv, &whole) || reads_any(b, &rv, &mem_l) {
-                TR_NOT_TAIL
-            } else {
-                TR_AFTER
-            };
-            m.at = st.span;
+            if !seen_cancel {
+                m.reason = if to_ret || held || reads_any(b, &rv, &whole) || reads_any(b, &rv, &mem_l) {
+                    TR_NOT_TAIL
+                } else {
+                    TR_AFTER
+                };
+                m.at = st.span;
+            }
             return;
         }
         if done == all && b.returns > 0 {
@@ -598,6 +603,12 @@ fn path_after_ex(
             continue;
         }
         if tm.kind == ir::TM_RETURN {
+            if seen_cancel {
+                if tm.args_len != ir::RET_CANCEL && done == all {
+                    *wrote_ret = true;
+                }
+                return;
+            }
             if tm.args_len == ir::RET_CANCEL || done != all {
                 m.reason = TR_NOT_TAIL;
             }
@@ -605,37 +616,53 @@ fn path_after_ex(
         }
         if tm.kind == ir::TM_UNREACHABLE {
             // The call does not return.
-            *diverged = true;
+            if !seen_cancel {
+                *diverged = true;
+            }
             return;
         }
         if tm.kind == ir::TM_DROP {
-            m.reason = TR_DROP;
-            m.local = b.place(tm.a).base;
-            m.at = tm.span;
+            if !seen_cancel {
+                m.reason = TR_DROP;
+                m.local = b.place(tm.a).base;
+                m.at = tm.span;
+            }
             return;
         }
         let probe = p.sugar_item(loader::SugarItem::SI_CANCEL_PROBE);
         if tm.kind == ir::TM_CALL && probe.node != NODE_NONE && tm.callee.node == probe.node && tm.callee.module == probe.module {
-            m.reason = TR_CANCEL;
-            m.at = tm.span;
+            if !seen_cancel {
+                m.reason = TR_CANCEL;
+                m.at = tm.span;
+                seen_cancel = true;
+            }
+            let nxt = b.block(tm.t0).term;
+            if blocks == null && nxt.kind == ir::TM_SWITCH {
+                cur = nxt.t0;
+                continue;
+            }
             return;
         }
-        let mut reads = false;
-        for i in 0..whole.len() {
-            reads = reads || term_reads(b, &tm, whole[i]);
+        if !seen_cancel {
+            let mut reads = false;
+            for i in 0..whole.len() {
+                reads = reads || term_reads(b, &tm, whole[i]);
+            }
+            for i in 0..mem_l.len() {
+                reads = reads || term_reads(b, &tm, mem_l[i]);
+            }
+            m.reason = if reads {
+                TR_NOT_TAIL
+            } else {
+                TR_AFTER
+            };
+            m.at = tm.span;
         }
-        for i in 0..mem_l.len() {
-            reads = reads || term_reads(b, &tm, mem_l[i]);
-        }
-        m.reason = if reads {
-            TR_NOT_TAIL
-        } else {
-            TR_AFTER
-        };
-        m.at = tm.span;
         return;
     }
-    m.reason = TR_NOT_TAIL;
+    if !seen_cancel {
+        m.reason = TR_NOT_TAIL;
+    }
 }
 
 // Does `rv` read any of `ls`?

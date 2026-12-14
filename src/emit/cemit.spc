@@ -11283,6 +11283,33 @@ extend CEmit {
         return x;
     }
 
+    // Tally one reachable operand read (and any dynamic index operand in its projections) in `ml_cnt`.
+    fn ml_note_op(self: &mut Self, b: &ir::CoreBody, opid: u32) {
+        if opid == ir::IR_NONE {
+            return;
+        }
+        let x = b.operand(opid);
+        if x.kind != ir::OP_CONST {
+            let k = b.place(x.data).base as usize;
+            self.ml_cnt.set(k, self.ml_cnt[k] + 1);
+            self.ml_note_place_ops(b, x.data);
+        }
+    }
+
+    // Tally any dynamic index operands inside place `pid`'s projections in `ml_cnt`.
+    fn ml_note_place_ops(self: &mut Self, b: &ir::CoreBody, pid: u32) {
+        if pid == ir::IR_NONE {
+            return;
+        }
+        let pl = b.place(pid);
+        for j in 0..pl.proj_len {
+            let pj = b.proj(pl.proj_start + j);
+            if pj.kind == ir::PJ_INDEX_OP {
+                self.ml_note_op(b, pj.data);
+            }
+        }
+    }
+
     // The statement of the one `choose` that reads mask local `l` as its mask, after the comparison
     // that writes `l` in the same block, when nothing else names `l`; IR_NONE otherwise. The body's
     // uses are counted on the first ask.
@@ -11295,12 +11322,6 @@ extend CEmit {
             cp.resize_default(nl);
             let mut sb = self.uget(); // per statement: its block
             sb.resize_default(b.stmts_len());
-            for i in 0..b.blocks_len() {
-                let bb = b.block(i as u32);
-                for k in bb.stmt_start..bb.stmt_start + bb.stmt_len {
-                    sb.set(k as usize, i as u32);
-                }
-            }
             self.ml_ch.resize_default(nl);
             self.ml_chunks.resize_default(nl);
             self.ml_alias.resize_default(nl);
@@ -11312,64 +11333,97 @@ extend CEmit {
                 self.ml_def.set(i, ir::IR_NONE);
                 cp.set(i, ir::IR_NONE);
             }
-            // Every operand names one use; a reference, a second definition or a call result
-            // disqualifies the local.
-            for i in 0..b.operands_len() {
-                let x = b.operand(i as u32);
-                if x.kind != ir::OP_CONST {
-                    let k = b.place(x.data).base as usize;
-                    self.ml_cnt.set(k, self.ml_cnt[k] + 1);
-                }
-            }
-            for i in 0..b.stmts_len() {
-                let st = b.stmt(i as u32);
-                if st.kind != ir::ST_ASSIGN {
-                    continue;
-                }
-                let k = b.place(st.place).base as usize;
-                self.ml_def.set(k, pick(self.ml_def[k] == ir::IR_NONE, i as u32, ir::IR_NONE - 1));
-                let rv = b.rvalue(st.rvalue);
-                if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_BINARY {
-                    for x in [rv.a, pick(rv.kind == ir::RV_BINARY, rv.b, rv.a)] {
-                        let xo = b.operand(x);
-                        if xo.kind != ir::OP_CONST && b.place(xo.data).proj_len == 0 {
-                            self.ml_use.set(b.place(xo.data).base as usize, i as u32);
+            // Walk only reachable blocks so dead arms and skipped contract chains (`ir::skip_site`)
+            // do not inflate `ml_cnt` or clobber `ml_def`/`ml_use`.
+            let cf = unsafe &*self.ml_cf;
+            for oi in 0..cf.order.len() {
+                let bi = *cf.order.at(oi);
+                let bb = b.block(bi);
+                for si in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+                    sb.set(si as usize, bi);
+                    let st = b.stmt(si);
+                    if st.kind != ir::ST_ASSIGN {
+                        continue;
+                    }
+                    let k = b.place(st.place).base as usize;
+                    self.ml_def.set(k, pick(self.ml_def[k] == ir::IR_NONE, si, ir::IR_NONE - 1));
+                    self.ml_note_place_ops(b, st.place);
+                    let rv = b.rvalue(st.rvalue);
+                    if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_DYN {
+                        self.ml_note_op(b, rv.a);
+                    } else if rv.kind == ir::RV_BINARY || rv.kind == ir::RV_REPEAT {
+                        self.ml_note_op(b, rv.a);
+                        self.ml_note_op(b, rv.b);
+                    } else if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
+                        let rk = b.place(rv.a).base as usize;
+                        self.ml_cnt.set(rk, self.ml_cnt[rk] + 2);
+                        self.ml_note_place_ops(b, rv.a);
+                    } else if rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT {
+                        let rk = b.place(rv.a).base as usize;
+                        self.ml_cnt.set(rk, self.ml_cnt[rk] + 1);
+                        self.ml_note_place_ops(b, rv.a);
+                    } else if rv.kind == ir::RV_SLICE {
+                        let rk = b.place(rv.a).base as usize;
+                        self.ml_cnt.set(rk, self.ml_cnt[rk] + 1);
+                        self.ml_note_place_ops(b, rv.a);
+                        self.ml_note_op(b, rv.b);
+                        self.ml_note_op(b, rv.item.node);
+                    } else if ir::has_op_range(&rv) {
+                        for j in 0..rv.b {
+                            self.ml_note_op(b, b.oper_arg((rv.a + j) as usize));
+                        }
+                    }
+                    if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_BINARY {
+                        for x in [rv.a, pick(rv.kind == ir::RV_BINARY, rv.b, rv.a)] {
+                            let xo = b.operand(x);
+                            if xo.kind != ir::OP_CONST && b.place(xo.data).proj_len == 0 {
+                                self.ml_use.set(b.place(xo.data).base as usize, si);
+                            }
+                        }
+                    }
+                    if rv.kind == ir::RV_SIMD && rv.c == ir::SIMD_CHOOSE {
+                        let m = b.operand(b.oper_arg(rv.a as usize));
+                        if m.kind != ir::OP_CONST && b.place(m.data).proj_len == 0 {
+                            self.ml_ch.set(b.place(m.data).base as usize, si);
+                        }
+                    }
+                    if rv.kind == ir::RV_USE && b.place(st.place).proj_len == 0 {
+                        let x = b.operand(rv.a);
+                        if x.kind != ir::OP_CONST && b.place(x.data).proj_len == 0 {
+                            cp.set(b.place(x.data).base as usize, si);
                         }
                     }
                 }
-                if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
-                    let rk = b.place(rv.a).base as usize;
-                    self.ml_cnt.set(rk, self.ml_cnt[rk] + 2);
-                }
-                if rv.kind == ir::RV_SIMD && rv.c == ir::SIMD_CHOOSE {
-                    let m = b.operand(b.oper_arg(rv.a as usize));
-                    if m.kind != ir::OP_CONST && b.place(m.data).proj_len == 0 {
-                        self.ml_ch.set(b.place(m.data).base as usize, i as u32);
+                let t = bb.term;
+                if t.kind == ir::TM_SWITCH || t.kind == ir::TM_ASSERT {
+                    self.ml_note_op(b, t.a);
+                } else if t.kind == ir::TM_DROP {
+                    self.ml_note_place_ops(b, t.a);
+                    if t.args_len == 1 {
+                        let fk = t.args_start as usize;
+                        self.ml_cnt.set(fk, self.ml_cnt[fk] + 1);
                     }
-                }
-                if rv.kind == ir::RV_USE && b.place(st.place).proj_len == 0 {
-                    let x = b.operand(rv.a);
-                    if x.kind != ir::OP_CONST && b.place(x.data).proj_len == 0 {
-                        cp.set(b.place(x.data).base as usize, i as u32);
+                } else if t.kind == ir::TM_CALL {
+                    if t.callee.node == NODE_NONE {
+                        self.ml_note_op(b, t.a);
                     }
-                }
-            }
-            for i in 0..b.blocks_len() {
-                let t = &b.block(i as u32).term;
-                if self.popcount_call(t) {
-                    let x = b.operand(b.oper_arg(t.args_start as usize));
-                    if x.kind != ir::OP_CONST && b.place(x.data).proj_len == 0 {
-                        self.ml_use.set(b.place(x.data).base as usize, ML_POP);
+                    for j in 0..t.args_len {
+                        self.ml_note_op(b, b.oper_arg((t.args_start + j) as usize));
                     }
-                }
-                if t.kind == ir::TM_CALL {
+                    if self.popcount_call(&t) {
+                        let x = b.operand(b.oper_arg(t.args_start as usize));
+                        if x.kind != ir::OP_CONST && b.place(x.data).proj_len == 0 {
+                            self.ml_use.set(b.place(x.data).base as usize, ML_POP);
+                        }
+                    }
                     for j in 0..t.dests_len {
-                        let k = b.place(b.dest_arg((t.dests_start + j) as usize)).base as usize;
+                        let dp = b.dest_arg((t.dests_start + j) as usize);
+                        self.ml_note_place_ops(b, dp);
+                        let k = b.place(dp).base as usize;
                         self.ml_cnt.set(k, self.ml_cnt[k] + 2);
                     }
                 }
             }
-            let cf = unsafe &*self.ml_cf;
             for i in 0..nl {
                 let ci = self.ml_ch[i];
                 let di = self.ml_def[i];

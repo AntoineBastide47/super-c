@@ -111,3 +111,27 @@ i32 range in a non-extern enum. A discriminant read has type i32 when a tag of t
 negative, else u32; the emitter sign-extends switch cases on an i32 discriminant. In
 constant evaluation, a payload-less variant of a payload enum is an enum object (tag slot
 only), and a static `SS_ENUM` stores the active variant's ordinal in slot 0.
+
+## Threaded Register Bytecode VM (`src/ir/ctfe_vm.spc`)
+
+Looping monomorphic bodies execute through a lazy 64-opcode fixed-width `u64` register bytecode VM
+(`src/ir/ctfe_vm.spc`, compiled and driven from `Interp::run_bidx` / `bc_compile` / `bc_run` in
+`src/ir/interp.spc`):
+
+- **Trigger and cache:** `run_bidx` compiles a cached body slot on first run when `bc_can_run`
+  allows (skipped for top-level `lint_on` probes so `top_span`/`trap_span` stay exact, bodies with
+  contracts, or bodies exceeding `VM_MAX_LOCALS`) and `bc_has_back_edge` (exact 3-color iterative
+  DFS from `b.entry`) detects a cycle. Acyclic bodies stay on `run_interp` unless compiled on demand
+  as a pure-scalar leaf callee by `vm_exec_call_direct`. `bc_progs`/`bc_idx` clear on
+  `remap_types`, `keep_view_clear`, and `release_pass`.
+- **Dispatch and registers:** Every handler takes 4 register-passed arguments `(vm, ip, regs, tab)`
+  and tail-calls the next handler via `tab.ops[(*nip & 63) as usize]` (frameless sibling tail calls
+  in optimized builds; `OP_TICK` yields every `VM_SLICE` steps to bound stack depth in `-O0`/wasm).
+  Locals classify into `RK_BOXED` (authoritative in `env.slots`), `RK_INT`, `RK_BOOL`, `RK_F64`, or
+  `RK_F32` (raw 32-bit IEEE 754 bits in the low 32 bits of `u64`, preserving signaling NaN payloads
+  bit-for-bit).
+- **Dynamic dependency tracking:** Inlined `std::core` fast-ops (`OP_WADD_*`, `OP_WSUB_*`,
+  `OP_WMUL_*`, `OP_ROTL`, `OP_ROTR`, `OP_BITOP`) encode their `inline_refs` slot in bits 56..63 and
+  set `VmState.ref_mask |= 1u64 << (ins >> 56 & 63)`. `bc_flush_inline_refs` records `note_read`
+  and `note_body_edge` after execution (including on traps) only for fast-ops that actually ran, so
+  untaken branches never pollute `ce_reads`/`ce_breads`.
