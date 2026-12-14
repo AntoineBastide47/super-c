@@ -1312,6 +1312,9 @@ pub(package) fn build_simd_table(p: &mut loader::Package, n: usize) String {
 // attribute holds its value.
 pub(package) fn check_feature_calls(p: &mut loader::Package, n: usize) {
     p.fn_union = p.features;
+    for k in 0..p.simd_levels.len() {
+        p.fn_union = cf::join(p.fn_union, p.simd_levels[k]);
+    }
     for i in 0..n {
         let a = p.modules[i].ast.get_ref();
         for k in 0..a.attrs.len() {
