@@ -180,9 +180,11 @@ jobs:
 
           # Slot 1: run native codegen & AVX-512/x64mir verification on real hardware.
           if slot == 1:
+              local_bin = os.path.join(after_src, "super-c" + ext)
+              shutil.copy2(a_rel, local_bin)
               test_env = os.environ.copy()
               test_env["SC_STD_DIR"] = os.path.join(after_src, "std")
-              test_env["SUPERC"] = a_rel
+              test_env["SUPERC"] = local_bin
               test_env["SC_CG_VERIFY"] = "1"
               test_env["SC_LEAK_CHECK"] = "fatal"
               if target == "linux_arm64":
@@ -190,8 +192,12 @@ jobs:
               else:
                   # On real Linux/Windows x86-64 hardware, run the full 441-test native_test suite + avx512 LIR test!
                   filters = ["native_test", "avx512_vpred_emits"]
-              for flt in filters:
-                  subprocess.check_call([a_rel, "test", "--quiet", f"--filter={flt}"], cwd=after_src, env=test_env)
+              try:
+                  for flt in filters:
+                      subprocess.check_call([local_bin, "test", "--quiet", f"--filter={flt}"], cwd=after_src, env=test_env)
+              finally:
+                  if os.path.exists(local_bin):
+                      os.remove(local_bin)
               print(f"PROBE_TEST target={target} slot={slot} status=PASS", flush=True)
 
           # 1 warmup + 1 fixpoint/size check on after_src.
