@@ -15,12 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: linux, label: linux-p4a-8, mask: 8 }
-          - { os: ubuntu-latest, target: linux, label: linux-p4d-16, mask: 16 }
-          - { os: ubuntu-latest, target: linux, label: linux-p4b-64, mask: 64 }
           - { os: ubuntu-latest, target: linux, label: linux-p4ad-24, mask: 24 }
-          - { os: ubuntu-latest, target: linux, label: linux-p4ab-72, mask: 72 }
-          - { os: ubuntu-latest, target: linux, label: linux-p4db-80, mask: 80 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -33,6 +28,8 @@ jobs:
       - uses: ./.github/actions/bootstrap
         with:
           target: ${{ matrix.target }}
+      - name: Install gdb
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gdb
       - name: Verify x64mir mask ${{ matrix.mask }}
         env:
           TARGET: ${{ matrix.target }}
@@ -108,12 +105,13 @@ jobs:
                       ["gdb", "-batch",
                        "-ex", f"run build --profile=release --jobs=1 --out-dir={os.path.join(work, 'd_gdb')} -o {os.path.join(work, 'g_gdb')}",
                        "-ex", "bt 15",
-                       "-ex", "info registers rip rsp rbp rax rbx rcx rdx",
-                       "-ex", "x/20i $rip-32",
+                       "-ex", "info registers rip rsp rbp rax rbx rcx rdx rsi rdi",
+                       "-ex", "x/24i $rip-40",
+                       "-ex", "disassemble",
                        rel_b],
                       cwd=root, env=make_env(mask), capture_output=True, text=True, timeout=180,
                   )
-                  print("GDB_OUT:\n" + g.stdout[-3500:], flush=True)
+                  print("GDB_OUT:\n" + g.stdout[-6000:], flush=True)
               sys.exit(1)
           with open(rel, "rb") as f1, open(g2, "rb") as f2:
               d1, d2 = f1.read(), f2.read()
