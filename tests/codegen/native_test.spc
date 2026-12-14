@@ -8,6 +8,7 @@ import target::native as nat;
 import target::table as tgt;
 import target::a64 as a64;
 import target::a64mir as a64mir;
+import target::x64mir as x64mir;
 import target::win64 as w64;
 import target::aapcs64 as aa;
 import target::sysv as sv;
@@ -34668,4 +34669,509 @@ int main(void) {
 )";
         assert_eq(run_native(lir_internal_3, drv), 0);
     }
+}
+
+@test
+fn x64mir_passes_1_2_3_copy_flag_and_mem_opt() {
+    let empty_u32 = Vector::<u32>::new();
+    let empty_u64 = Vector::<u64>::new();
+    let mut blk0 = Vector::<u32>::new();
+    blk0.push(0);
+
+    // 1. Pass 1: self-move, copy-chain forwarding (`mov rcx, rdi; mov rax, rcx` -> `mov rax, rdi`),
+    //    redundant `xor eax, eax`, and dead write (`mov edx, 42` before `ret` with only RAX live).
+    {
+        let mut mb = x64mir::MirBuf::new();
+        mb.dead_at_ret = 0xFFFFFFFF0FC6u64; // SysV caller-saved except RAX
+        // 48 89 C0          mov rax, rax         (self-move -> dead)
+        // 48 89 F9          mov rcx, rdi
+        // 48 89 C8          mov rax, rcx         (forwarded -> mov rax, rdi; then `mov rcx, rdi` dead!)
+        // BA 2A 00 00 00    mov edx, 42          (dead before ret!)
+        // C3                ret
+        let bs: []u8 = [0x48, 0x89, 0xC0, 0x48, 0x89, 0xF9, 0x48, 0x89, 0xC8, 0xBA, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+        assert(
+            x64mir::optimize_peephole(
+                &mut mb,
+                bs,
+                &blk0,
+                &empty_u32,
+                &empty_u64,
+                &empty_u32,
+                &empty_u64,
+                &empty_u32,
+                &empty_u32,
+                &empty_u32,
+                &empty_u32,
+            ),
+            "Pass 1 optimizes copy chain + dead write",
+        );
+        assert(mb.stats.mov_elim >= 1, "self-move eliminated");
+        assert(mb.stats.copy_prop >= 1, "copy forwarded");
+        assert(mb.stats.dead_write >= 2, "dead mov rcx and dead mov edx eliminated");
+        // Final bytes: `mov rax, rdi` (48 89 F8) + `ret` (C3) = 4 bytes!
+        assert_eq(mb.out_b.len(), 4usize);
+        assert_eq(mb.out_b[0], 0x48u8);
+        assert_eq(mb.out_b[1], 0x89u8);
+        assert_eq(mb.out_b[2], 0xF8u8);
+        assert_eq(mb.out_b[3], 0xC3u8);
+    }
+
+    // 2. Pass 2: flag reuse after `and` (any CC), after `add` (ZF/SF only), duplicate `cmp`,
+    //    AND safety: `test rax, rax` after `add` before signed `jl` (reads OF != SF) MUST stay!
+    {
+        let mut mb = x64mir::MirBuf::new();
+        mb.dead_at_ret = 0xFFFFFFFF0FC6u64;
+        // 48 21 F8             and rax, rdi
+        // 48 85 C0             test rax, rax      (redundant after logic `and`!)
+        // 0F 84 0F 00 00 00    je +15 (to ret at 27)
+        // 48 39 F7             cmp rdi, rsi
+        // 0F 94 C0             sete al            (reads flags without clobbering rdi/rsi or flags!)
+        // 48 39 F7             cmp rdi, rsi       (duplicate cmp!)
+        // 0F 85 00 00 00 00    jne +0 (to ret)
+        // C3                   ret
+        let bs: []u8 = [
+            0x48,
+            0x21,
+            0xF8,
+            0x48,
+            0x85,
+            0xC0,
+            0x0F,
+            0x84,
+            0x0F,
+            0x00,
+            0x00,
+            0x00,
+            0x48,
+            0x39,
+            0xF7,
+            0x0F,
+            0x94,
+            0xC0,
+            0x48,
+            0x39,
+            0xF7,
+            0x0F,
+            0x85,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0xC3,
+        ];
+        let mut jumps = Vector::<u32>::new();
+        jumps.push(8);
+        jumps.push(23);
+        assert(
+            x64mir::optimize_peephole(
+                &mut mb,
+                bs,
+                &blk0,
+                &jumps,
+                &empty_u64,
+                &empty_u32,
+                &empty_u64,
+                &empty_u32,
+                &empty_u32,
+                &empty_u32,
+                &empty_u32,
+            ),
+            "Pass 2 eliminates redundant test and dup cmp",
+        );
+        assert(mb.stats.flag_reuse >= 1, "redundant test after and eliminated");
+        assert(mb.stats.dup_cmp >= 1, "duplicate cmp eliminated");
+        assert_eq(mb.out_b.len(), 22usize);
+    }
+    {
+        // Safety test: `add rax, rdi; test rax, rax; jl target; ret` — `jl` (0F 8C) reads OF != SF,
+        // so `test rax, rax` (which clears OF=0!) MUST NOT be deleted!
+        let mut mb = x64mir::MirBuf::new();
+        mb.dead_at_ret = 0xFFFFFFFF0FC6u64;
+        let bs: []u8 = [
+            0x48,
+            0x01,
+            0xF8, // add rax, rdi
+            0x48,
+            0x85,
+            0xC0, // test rax, rax
+            0x0F,
+            0x8C,
+            0x00,
+            0x00,
+            0x00,
+            0x00, // jl +0
+            0xC3, // ret
+        ];
+        let mut jumps = Vector::<u32>::new();
+        jumps.push(8);
+        let ch = x64mir::optimize_peephole(
+            &mut mb,
+            bs,
+            &blk0,
+            &jumps,
+            &empty_u64,
+            &empty_u32,
+            &empty_u64,
+            &empty_u32,
+            &empty_u32,
+            &empty_u32,
+            &empty_u32,
+        );
+        assert(!ch && mb.stats.flag_reuse == 0, "test after add before signed jl must be preserved");
+    }
+
+    // 3. Pass 3: store-to-load forwarding + dead spill-store elimination + load CSE.
+    {
+        let mut mb = x64mir::MirBuf::new();
+        mb.dead_at_ret = 0xFFFFFFFF0FC6u64;
+        mb.spill_lo = 16;
+        mb.spill_hi = 48;
+        // 48 89 7C 24 10    mov [rsp+16], rdi     (dead spill store after forwarding!)
+        // 48 8B 44 24 10    mov rax, [rsp+16]     (forwarded -> mov rax, rdi!)
+        // 48 8B 4E 08       mov rcx, [rsi+8]
+        // 48 8B 56 08       mov rdx, [rsi+8]      (CSE -> mov rdx, rcx!)
+        // 48 01 C8          add rax, rcx
+        // 48 01 D0          add rax, rdx
+        // C3                ret
+        let bs: []u8 = [
+            0x48,
+            0x89,
+            0x7C,
+            0x24,
+            0x10,
+            0x48,
+            0x8B,
+            0x44,
+            0x24,
+            0x10,
+            0x48,
+            0x8B,
+            0x4E,
+            0x08,
+            0x48,
+            0x8B,
+            0x56,
+            0x08,
+            0x48,
+            0x01,
+            0xC8,
+            0x48,
+            0x01,
+            0xD0,
+            0xC3,
+        ];
+        assert(
+            x64mir::optimize_peephole(
+                &mut mb,
+                bs,
+                &blk0,
+                &empty_u32,
+                &empty_u64,
+                &empty_u32,
+                &empty_u64,
+                &empty_u32,
+                &empty_u32,
+                &empty_u32,
+                &empty_u32,
+            ),
+            "Pass 3 forwards spill load, CSEs memory load, and kills dead spill store",
+        );
+        assert(mb.stats.st_ld_fwd >= 1, "store-to-load forwarded");
+        assert(mb.stats.ld_cse >= 1, "redundant load CSEd");
+        assert(mb.stats.dead_store >= 1, "dead spill store eliminated");
+        assert(mb.out_b.len() < bs.len(), "code shrunk by Pass 3");
+    }
+}
+
+@test
+fn x64mir_pass_4_branch_cleanup_layout_latch_and_tail_merge() {
+    let empty_u32 = Vector::<u32>::new();
+    let empty_u64 = Vector::<u64>::new();
+
+    // 1. Branch inversion (`je B2; jmp B3; B2:`) + tail merging (>= 7B identical suffix before `ret`).
+    {
+        let mut mb = x64mir::MirBuf::new();
+        mb.dead_at_ret = 0xFFFFFFFF0FC6u64;
+        // b0 (0):  48 85 FF                test rdi, rdi
+        //          0F 84 11 00 00 00       je b2 (off 26)
+        // b1 (9):  48 8D 47 01             lea rax, [rdi+1]
+        //          48 01 F0                add rax, rsi
+        //          48 83 C0 07             add rax, 7
+        //          48 31 D0                xor rax, rdx
+        //          C3                      ret
+        // b2 (24): 48 8D 47 02             lea rax, [rdi+2]
+        //          48 01 F0                add rax, rsi   \
+        //          48 83 C0 07             add rax, 7      > 11-byte identical suffix -> merged!
+        //          48 31 D0                xor rax, rdx   /
+        //          C3                      ret
+        let bs: []u8 = [
+            0x48,
+            0x85,
+            0xFF,
+            0x0F,
+            0x84,
+            0x0F,
+            0x00,
+            0x00,
+            0x00, // disp=15 -> 9+15=24
+            0x48,
+            0x8D,
+            0x47,
+            0x01,
+            0x48,
+            0x01,
+            0xF0,
+            0x48,
+            0x83,
+            0xC0,
+            0x07,
+            0x48,
+            0x31,
+            0xD0,
+            0xC3,
+            0x48,
+            0x8D,
+            0x47,
+            0x02,
+            0x48,
+            0x01,
+            0xF0,
+            0x48,
+            0x83,
+            0xC0,
+            0x07,
+            0x48,
+            0x31,
+            0xD0,
+            0xC3,
+        ];
+        let mut blks = Vector::<u32>::new();
+        blks.push(0);
+        blks.push(9);
+        blks.push(24);
+        let mut jumps = Vector::<u32>::new();
+        jumps.push(5);
+        assert(
+            x64mir::optimize_cfg(
+                &mut mb,
+                bs,
+                &blks,
+                &jumps,
+                &empty_u64,
+                &empty_u32,
+                &empty_u64,
+                &empty_u32,
+                &empty_u32,
+                &empty_u32,
+                &empty_u32,
+                &empty_u32,
+                0xFFFFFFFFu32,
+            ),
+            "Pass 4 tail merging succeeded",
+        );
+        assert(mb.stats.tail_merge >= 1, "identical >=7B tail merged");
+        assert(mb.out_b.len() < bs.len(), "tail merging reduced byte size");
+    }
+
+    // 2. Latch rotation: top-tested loop `H: cmp rdi, rsi; jge EXIT; BODY: add rax, rdi; add rdi, 1; jmp H; EXIT: ret`.
+    {
+        let mut mb = x64mir::MirBuf::new();
+        mb.dead_at_ret = 0xFFFFFFFF0FC6u64;
+        // H (0):     48 39 F7                cmp rdi, rsi
+        //            0F 8D 0C 00 00 00       jge EXIT (off 21)
+        // BODY (9):  48 01 F8                add rax, rdi
+        //            48 83 C7 01             add rdi, 1
+        //            E9 E9 FF FF FF          jmp H (off 0: 21 + (-21) = 0 -> -21 = 0xFFFFFFEB)
+        // EXIT (21): C3                      ret
+        let bs: []u8 = [
+            0x48,
+            0x39,
+            0xF7,
+            0x0F,
+            0x8D,
+            0x0C,
+            0x00,
+            0x00,
+            0x00,
+            0x48,
+            0x01,
+            0xF8,
+            0x48,
+            0x83,
+            0xC7,
+            0x01,
+            0xE9,
+            0xEB,
+            0xFF,
+            0xFF,
+            0xFF,
+            0xC3,
+        ];
+        let mut blks = Vector::<u32>::new();
+        blks.push(0);
+        blks.push(9);
+        blks.push(21);
+        let mut jumps = Vector::<u32>::new();
+        jumps.push(5);
+        jumps.push(17);
+        assert(
+            x64mir::optimize_cfg(
+                &mut mb,
+                bs,
+                &blks,
+                &jumps,
+                &empty_u64,
+                &empty_u32,
+                &empty_u64,
+                &empty_u32,
+                &empty_u32,
+                &empty_u32,
+                &empty_u32,
+                &empty_u32,
+                0xFFFFFFFFu32,
+            ),
+            "Pass 4 latch rotation succeeded",
+        );
+        assert(mb.stats.latch_rot >= 1, "top-tested loop latch rotated to conditional back-edge");
+        // Latch now ends with `0F 8C` (jl BODY) falling directly into `C3` (ret), with no `E9` back-edge!
+        let mut has_jl = false;
+        let mut has_e9 = false;
+        for k in 0..mb.out_b.len() {
+            if k + 1 < mb.out_b.len() && mb.out_b[k] == 0x0Fu8 && mb.out_b[k + 1] == 0x8Cu8 {
+                has_jl = true;
+            }
+            if mb.out_b[k] == 0xE9u8 {
+                has_e9 = true;
+            }
+        }
+        assert(has_jl && !has_e9, "rotated latch emits jl back-edge with no unconditional jmp");
+    }
+
+    // 3. End-to-end ELF + COFF object compilation with TAIL | OMIT_FP exercises full x64mir pipeline.
+    let lir = M"(lir ptr 8
+sym @loop_sum fn global
+fn @loop_sum
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jmp b1(v2, v2)
+b1(v4: i64, v5: i64):
+  v6 = icmp.slt v4, v0
+  br v6, b2, b3
+b2:
+  v7 = add.i64 v5, v4
+  v8 = xor.i64 v7, v1
+  v9 = add.i64 v4, v3
+  jmp b1(v9, v8)
+b3:
+  ret v5
+)";
+    let mut o_l = Vector::<u8>::new();
+    let mut o_w = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), TAIL | OMIT_FP, &mut o_l),
+        "linux x64mir loop",
+    );
+    assert(
+        object_of(lir, tgt::axis_index("windows", false), tgt::axis_index("x86_64", true), TAIL | OMIT_FP, &mut o_w),
+        "win64 x64mir loop",
+    );
+    assert(elf_text(&o_l).1 > 0 && coff_section(&o_w, ".text") >> 32 > 0, "non-empty x64mir outputs");
+}
+
+@test
+fn x64_avx512_predicated_masked_loads_stores_and_blend() {
+    // 1. Folded comparison predicate (`SIMD_CMP_LT`) feeding masked load (zero fallback -> `{k1}{z}`),
+    //    masked store reusing `k1` (`{k1}`), and folded `O_VCMP` + `O_VSEL` reusing `k1` (`vpblendmd`)
+    //    at 64-byte (`v16i32`) and 32-byte (`v8i32`) widths, plus non-zero fallback and dynamic `kmov`.
+    let lir = M"(lir ptr 8
+sym @pred_map_zmm fn global
+sym @pred_dyn_ymm fn global
+fn @pred_map_zmm
+  sig (ptr, ptr, i32) -> v16i32
+b0(v0: ptr, v1: ptr, v2: i32):
+  v3 = splat.v16i32 v2
+  v4 = wconst.v16i32 0x0000000100000000, 0x0000000300000002, 0x0000000500000004, 0x0000000700000006, 0x0000000900000008, 0x0000000b0000000a, 0x0000000d0000000c, 0x0000000f0000000e
+  v5 = wconst.v16i32 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0
+  v6 = vop.lt.i16 (v4, v3)
+  v7 = vop.load_masked_ptr.pred.v16i32 (v0, v6, v5)
+  v8 = add.v16i32 v7, v3
+  vop.store_masked_ptr.pred (v1, v6, v8)
+  v9 = vcmp.ult.v16i32 v4, v3
+  v10 = vsel.v16i32 v9, v8, v3
+  ret v10
+fn @pred_dyn_ymm
+  sig (ptr, i8, v8i32) -> v8i32
+b0(v0: ptr, v1: i8, v2: v8i32):
+  v3 = vop.load_masked_ptr.v8i32 (v0, v1, v2)
+  ret v3
+)";
+    let mut o_l = Vector::<u8>::new();
+    let mut o_w = Vector::<u8>::new();
+    assert(
+        object_of(
+            lir,
+            tgt::axis_index("linux", false),
+            tgt::axis_index("x86_64", true),
+            Z512 | VPRED | TAIL | OMIT_FP,
+            &mut o_l,
+        ),
+        "linux x86-64-v4 masked ops",
+    );
+    assert(
+        object_of(
+            lir,
+            tgt::axis_index("windows", false),
+            tgt::axis_index("x86_64", true),
+            Z512 | VPRED | TAIL | OMIT_FP,
+            &mut o_w,
+        ),
+        "win64 x86-64-v4 masked ops",
+    );
+    let (off, sz) = elf_text(&o_l);
+    let tx = o_l[off..off + sz];
+    // Verify EVEX bytes in `.text`:
+    // - `vpcmpud k1, zmm, zmm, 1` (`62 ... 1E ... 01`)
+    // - `vmovdqu32 zmm{k1}{z}, [r]` (`62 ... P1(pp=2,W=0) P2(z=1,L=2,aaa=1 = 0xC1|V') 6F`)
+    // - `vmovdqu32 [r]{k1}, zmm` (`62 ... P1(pp=2,W=0) P2(z=0,L=2,aaa=1 = 0x41|V') 7F`)
+    // - `vpblendmd zmm{k1}, zmm, zmm` (`62 ... mm=2 64`)
+    // - `kmovb k1, r` (`C5/C4 ... 92`)
+    let mut has_vld_z = false;
+    let mut has_vst_m = false;
+    let mut has_vblend = false;
+    let mut has_kmov = false;
+    let mut vpcmp_cnt: u32 = 0;
+    for k in 0..tx.len() {
+        if k + 4 < tx.len() && tx[k] == 0x62u8 {
+            let mm = tx[k + 1] & 7;
+            let pp = tx[k + 2] & 3;
+            let p2 = tx[k + 3];
+            let op = tx[k + 4];
+            let z = (p2 & 0x80) != 0;
+            let aaa = p2 & 7;
+            if mm == 1 && pp == 2 && op == 0x6Fu8 && aaa == 1 && z {
+                has_vld_z = true;
+            }
+            if mm == 1 && pp == 2 && op == 0x7Fu8 && aaa == 1 && !z {
+                has_vst_m = true;
+            }
+            if mm == 2 && pp == 1 && op == 0x64u8 && aaa == 1 && !z {
+                has_vblend = true;
+            }
+            if mm == 3 && pp == 1 && op == 0x1Eu8 {
+                vpcmp_cnt += 1;
+            }
+        }
+        if k + 2 < tx.len() && tx[k] == 0xC5u8 && tx[k + 2] == 0x92u8 || k + 3 < tx.len() && tx[k] == 0xC4u8 && tx[k + 3] == 0x92u8 {
+            has_kmov = true;
+        }
+    }
+    assert(has_vld_z, "emits EVEX vmovdqu32 {k1}{z} zero-masked load");
+    assert(has_vst_m, "emits EVEX vmovdqu32 {k1} merge-masked store");
+    assert(has_vblend, "emits EVEX vpblendmd {k1} reusing folded comparison predicate");
+    assert(has_kmov, "emits VEX kmovb k1, r for dynamic runtime mask");
+    // `vpcmpud k1` must be emitted ONCE (cached across load, store, AND vsel!).
+    assert_eq(vpcmp_cnt, 1u32);
+    assert(coff_section(&o_w, ".text") >> 32 > 0, "win64 x86-64-v4 text emitted");
 }

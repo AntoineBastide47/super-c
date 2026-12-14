@@ -648,13 +648,13 @@ pub(package) const fn zero_vec(b: &Body, v: Value) bool
     return true;
 }
 
-/// How an SVE predicate governs masked load or store `t` through a pointer (`SIMD_LOAD_MASKED_PTR`,
-/// `SIMD_STORE_MASKED_PTR`) of a vector of at most 16 bytes (`codegen::live::FOLD_PRED`, `Cpu.vpred`), its
-/// mask through extensions and truncations that keep its lanes: the bits of a comparison of two vectors of
-/// the access's lanes (`mask_cmp`; a load's fallback then zero), as (its condition, its operands); else the
-/// bits of a lane mask of those lanes (`bits_mask`, each lane all ones or 0), as (C_COUNT, the lane mask,
-/// VNONE); else (C_COUNT, VNONE, VNONE).
-pub(package) const fn pred_mask(b: &Body, t: Inst) (u16, Value, Value) {
+/// How a hardware predicate (arm64 SVE up to 16 bytes, or x86-64 AVX-512 up to 64 bytes) governs masked load
+/// or store `t` through a pointer (`SIMD_LOAD_MASKED_PTR`, `SIMD_STORE_MASKED_PTR`) of a vector of at most
+/// `max_bytes` bytes (`codegen::live::FOLD_PRED`, `Cpu.vpred`), its mask through extensions and truncations
+/// that keep its lanes: the bits of a comparison of two vectors of the access's lanes (`mask_cmp`; a load's
+/// fallback then zero), as (its condition, its operands); else the bits of a lane mask of those lanes
+/// (`bits_mask`, each lane all ones or 0), as (C_COUNT, the lane mask, VNONE); else (C_COUNT, VNONE, VNONE).
+pub(package) const fn pred_mask_max(b: &Body, t: Inst, max_bytes: u32) (u16, Value, Value) {
     let code = (t.aux & VOP_CODE) as u32;
     let ld = code == core::OP_SIMD + core::SIMD_LOAD_MASKED_PTR as u32;
     if t.op != O_VOP || t.b != 3 || !ld && code != core::OP_SIMD + core::SIMD_STORE_MASKED_PTR as u32 {
@@ -665,7 +665,7 @@ pub(package) const fn pred_mask(b: &Body, t: Inst) (u16, Value, Value) {
     } else {
         b.type_of(b.pool[(t.a + 2) as usize])
     };
-    if !is_vec(vt) || type_bytes(vt, 8) > 16 {
+    if !is_vec(vt) || type_bytes(vt, 8) > max_bytes {
         return (C_COUNT, VNONE, VNONE);
     }
     let mut x = b.pool[(t.a + 1) as usize];
@@ -697,6 +697,11 @@ pub(package) const fn pred_mask(b: &Body, t: Inst) (u16, Value, Value) {
         return (C_COUNT, VNONE, VNONE);
     }
     return (C_COUNT, v, VNONE);
+}
+
+/// `pred_mask_max` at the 16-byte SVE width.
+pub(package) const fn pred_mask(b: &Body, t: Inst) (u16, Value, Value) {
+    return pred_mask_max(b, t, 16);
 }
 
 /// The LIR condition of SIMD comparison `c` (`SIMD_CMP_EQ` .. `SIMD_CMP_GE`): of floats, else signed or not.
