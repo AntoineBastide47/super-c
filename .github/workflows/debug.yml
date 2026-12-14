@@ -15,14 +15,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: linux, label: linux-all-127, mask: 127 }
-          - { os: windows-latest, target: windows, label: win-all-127, mask: 127 }
-          - { os: ubuntu-latest, target: linux, label: linux-p3-4, mask: 4 }
-          - { os: ubuntu-latest, target: linux, label: linux-p4c-32, mask: 32 }
-          - { os: ubuntu-latest, target: linux, label: linux-p123-7, mask: 7 }
-          - { os: ubuntu-latest, target: linux, label: linux-p4all-120, mask: 120 }
-          - { os: ubuntu-latest, target: linux, label: linux-no-p4c-95, mask: 95 }
-          - { os: ubuntu-latest, target: linux, label: linux-no-p3-123, mask: 123 }
+          - { os: ubuntu-latest, target: linux, label: linux-p4a-8, mask: 8 }
+          - { os: ubuntu-latest, target: linux, label: linux-p4d-16, mask: 16 }
+          - { os: ubuntu-latest, target: linux, label: linux-p4b-64, mask: 64 }
+          - { os: ubuntu-latest, target: linux, label: linux-p4ad-24, mask: 24 }
+          - { os: ubuntu-latest, target: linux, label: linux-p4ab-72, mask: 72 }
+          - { os: ubuntu-latest, target: linux, label: linux-p4db-80, mask: 80 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -100,6 +98,22 @@ jobs:
               print(f"RESULT {label} mask={mask}: FAIL_SELFCOMPILE rc={r3.returncode}", flush=True)
               print("STDOUT_TAIL:", r3.stdout[-1500:], flush=True)
               print("STDERR_TAIL:", r3.stderr[-1500:], flush=True)
+              if not is_win and shutil.which("gdb"):
+                  rel_b = os.path.join(work, "rel_bench")
+                  subprocess.run(
+                      [s0, "build", "--profile=bench", f"--out-dir={os.path.join(work, 'd_bench')}", "-o", rel_b],
+                      cwd=root, env=make_env(mask), timeout=180,
+                  )
+                  g = subprocess.run(
+                      ["gdb", "-batch",
+                       "-ex", f"run build --profile=release --jobs=1 --out-dir={os.path.join(work, 'd_gdb')} -o {os.path.join(work, 'g_gdb')}",
+                       "-ex", "bt 15",
+                       "-ex", "info registers rip rsp rbp rax rbx rcx rdx",
+                       "-ex", "x/20i $rip-32",
+                       rel_b],
+                      cwd=root, env=make_env(mask), capture_output=True, text=True, timeout=180,
+                  )
+                  print("GDB_OUT:\n" + g.stdout[-3500:], flush=True)
               sys.exit(1)
           with open(rel, "rb") as f1, open(g2, "rb") as f2:
               d1, d2 = f1.read(), f2.read()
