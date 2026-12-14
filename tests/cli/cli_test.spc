@@ -11657,6 +11657,43 @@ fn test_filter_builds_only_matching_files() {
     assert(none.out_shows("test: no test name contains 'zzz'"), "a filter that selects nothing is an error");
 }
 
+// `super-c test --no-run` builds the project's test binary and runner without running tests;
+// `super-c test --no-build` runs the previously built runner without rebuilding (even after source changes),
+// and `SC_TEST_SUPERC` skips building the project's own binary.
+@test
+fn test_no_run_and_no_build() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/main.spc", "fn main() i32 {\n    return 0;\n}\n");
+    p.mkfile(
+        "tests/a.spc",
+        "@test\nfn alpha() {\n    assert(1 + 1 == 2);\n}\n@test\nfn beta() {\n    assert(2 + 2 == 4);\n}\n",
+    );
+    let root = p.dir();
+    let miss = cli::superc_in(root, "test --no-build --quiet");
+    assert(miss.exit != 0 && miss.out_shows("--no-build"), "no-build fails before any test build");
+    let both = cli::superc_in(root, "test --no-run --no-build");
+    assert(both.exit != 0, "--no-run and --no-build together are rejected");
+    let nr = cli::superc_in(root, "test --no-run");
+    assert(nr.ok(), "test --no-run builds both binaries without running");
+    assert(!nr.out_has("passed"), "test --no-run does not execute the runner");
+    // Break the source so any rebuild would fail; --no-build runs the cached runner directly.
+    p.mkfile("src/main.spc", "fn main() i32 { let x: i32 = \"broken\"; return x; }\n");
+    p.mkfile("tests/a.spc", "@test\nfn broken() { let x: i32 = \"broken\"; }\n");
+    let nb = cli::superc_in(root, "test --no-build --quiet --filter=alpha");
+    assert(nb.ok(), "test --no-build runs the prebuilt runner without rebuilding");
+    assert(nb.out_has("1 passed, 0 failed"), "test --no-build forwards --filter to the runner");
+    // With SC_TEST_SUPERC set, `test --no-run` skips building the broken project binary.
+    let p2 = cli::proj_new();
+    p2.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p2.mkfile("src/main.spc", "fn main() i32 { let x: i32 = \"broken\"; return x; }\n");
+    p2.mkfile("tests/ok.spc", "@test\nfn pass() {\n    assert(true);\n}\n");
+    let r2 = cli::superc_env_in(p2.dir(), "SC_TEST_SUPERC", cli::superc_path(), "test --no-run");
+    assert(r2.ok(), "SC_TEST_SUPERC skips building the project binary");
+    let r3 = cli::superc_env_in(p2.dir(), "SC_TEST_SUPERC", cli::superc_path(), "test --no-build --quiet");
+    assert(r3.ok() && r3.out_has("1 passed, 0 failed"), "SC_TEST_SUPERC with --no-build runs the prebuilt runner");
+}
+
 // `format` is rewritten at typecheck into `sugar_fmt_*` shim calls, so it folds under CTFE like
 // ordinary code and its template diagnostics are compile errors of the checker, not of codegen.
 @test

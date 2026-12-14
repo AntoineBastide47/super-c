@@ -57,10 +57,11 @@ Tests live under `tests/` (`tests/harness.spc`, `tests/cli_harness.spc`).
   `+simd128` under `wasmtime run -W relaxed-simd-deterministic=y` vs scalar (`WASI_SDK_PATH`
   required).
 - **`SC_TEST_TARGET=wasm`** (`h::target_lane()`): runs the whole suite targeting native wasm32
-  under `wasmtime run -S inherit-env` (skip thread/host-ISA tests; keep exit status < 126; watch
-  11-byte inline `String` cap on `exit`).
+  under `wasmtime run -S inherit-env` (with `-C compiler=winch` on x86-64; skip thread/host-ISA
+  tests; keep exit status < 126; watch 11-byte inline `String` cap on `exit`).
 - **Wasm compiler lane:** `SC_TEST_SUPERC=ci/wasm-superc.sh` runs transpile commands in wasmtime
-  (`WASMTIME_BACKTRACE_DETAILS=1` for traps; skip shell/guest-chdir tests via `cli::on_wasm()`).
+  (using a precompiled `.cwasm` beside `super-c.wasm` with `--allow-precompiled` when up to date;
+  `WASMTIME_BACKTRACE_DETAILS=1` for traps; skip shell/guest-chdir tests via `cli::on_wasm()`).
   Wasm libc parity lives in `tests/codegen/wasm_libc_test.spc`.
 - **Host SIMD entry checks:** `tests/simd/simd_entry_test.spc` (`tests/gen/simd_entry.spc`)
   checks every reachable `@simd_impl` entry against `SC_SIMD_SCALAR=1` (`SC_SIMD_FEATURES`,

@@ -42,7 +42,7 @@ and reads `.emit_rewritten` for changed files. Used by the wasm self-host fixpoi
 ## Testing, Benchmarking, and Gates
 
 ```sh
-super-c test --quiet [--filter=S] [--test-shard=K/N] [--test-durations=F] [--test-record-durations[=F]]
+super-c test --quiet [--no-run|--no-build] [--filter=S] [--test-shard=K/N] [--test-durations=F] [--test-record-durations[=F]]
 super-c test --quiet [--test-jobs=N] [--test-timeout=S] [--test-no-fork] [app.spc]
 super-c bench [--no-run] [--filter=S]     # SC_BENCH_OUT=<file> JSON v3; SC_BENCH_JOBS/ROUNDS/NO_WARMUP/NO_FRESH (environment.md)
 super-c command gate                      # runs ci/gate.sh (settings in ci/contract.sh; runs tools/std_packages first)
@@ -107,4 +107,4 @@ super-c update [--check]                  # download latest host release and rep
 - `tool-server` (`src/api/server.spc`, `src/api/protocol.spc`) serves the framed JSON version-1 compiler API (workspaces, edits, commit, diagnostics, syntax, navigation, rename, IR views, cancel) over `--stdio` or an owner-only `0600` Unix socket (`--socket=PATH`), bounded by `--grant=CAPS`, `--root=DIR`, `--max-frame=N`, and `--max-workspaces=N` (1..1024).
 
 - `update` resolves the host archive from `TARGETS.release_asset` (`src/target/table.spc`), stages beside the running binary, and replaces via `fs::rename` (preserving `std/` and `ffi/` in source checkouts).
-- `update --check` queries `HEAD /releases/latest` and refreshes `<cache_base>/update-check` (24h TTL). Interactive release binaries (`src/build_system/version.spc`, stamped by `.github/actions/release-package`) read that cache on exit and spawn a detached background refresh when expired; local builds, source checkouts, CI, non-TTY stderr, WASI, and `SC_NO_UPDATE_CHECK` stay silent.
+- `update --check` queries `HEAD /releases/latest` and refreshes `<cache_base>/update-check` (24h TTL). Interactive release binaries (`src/build_system/version.spc`, stamped by `.github/workflows/_release-package.yml`) read that cache on exit and spawn a detached background refresh when expired; local builds, source checkouts, CI, non-TTY stderr, WASI, and `SC_NO_UPDATE_CHECK` stay silent.

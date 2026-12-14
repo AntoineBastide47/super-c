@@ -40,6 +40,8 @@ pub(package) struct TestOpts {
     pub(package) durations: *const char, // the duration file: --test-durations, else (`super-c test`) <test dir>/durations.tsv; null: none
     pub(package) record: bool, // --test-record-durations: merge this run's durations into `record_to`, else `durations`
     pub(package) record_to: *const char, // --test-record-durations=F: F; null: `durations`
+    pub(package) no_run: bool, // --no-run: build the test binary without running it
+    pub(package) no_build: bool, // --no-build: run the previously built test binary without rebuilding
 }
 
 /// The seconds a test may run when neither `--test-timeout` nor its `@test(timeout = N)` says otherwise.
@@ -709,7 +711,7 @@ pub(package) fn native_link_and_run(
         return 1;
     }
     bsys::sweep(null, time::now(), false);
-    if out_bin.len() != 0 {
+    if out_bin.len() != 0 || unsafe (*topts).no_run {
         return 0;
     }
     return test_run_runner(topts, &outp);

@@ -650,11 +650,18 @@ fn prog_path(d: str) String {
     return format("{}/prog{}", d, unsafe str::from_cstr(cli::binext()));
 }
 
-// The command that runs program `bin` of scratch directory `d` with `args`: under wasmtime on the target
-// lane, with the environment and `d`.
+// The command that runs program `bin` of scratch directory `d` with `args`: under wasmtime (Winch
+// baseline compiler on x86-64 for fast startup on short-lived scalar wasm modules; Winch's aarch64
+// backend hits `Unsupported immediate` on optimized stdlib functions) on the target lane, with the
+// environment and `d`.
 fn prog_cmd(d: str, bin: str, args: str) String {
     if target_lane() {
-        return format("wasmtime run -S inherit-env --dir=\"{}\" \"{}\" {}", d, bin, args);
+        let comp = if ARCH == Arch::X86_64 {
+            "-C compiler=winch "
+        } else {
+            ""
+        };
+        return format("wasmtime run {}-S inherit-env --dir=\"{}\" \"{}\" {}", comp, d, bin, args);
     }
     return format("\"{}\" {}", bin, args);
 }

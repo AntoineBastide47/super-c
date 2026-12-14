@@ -1,0 +1,48 @@
+name: Release correctness gate
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: "macos, linux, linux_arm64 or windows"
+        required: true
+        type: string
+      runs-on:
+        description: "GitHub Actions runner label"
+        required: true
+        type: string
+      sha:
+        description: "commit SHA to check out"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: gate
+    runs-on: ${{ inputs.runs-on }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: ./.github/actions/toolchain
+        with:
+          target: ${{ inputs.target }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: compiler-${{ inputs.target }}
+
+      # ci/gate.sh without its check.sh step, which `compile` and `test` replace: the two-generation
+      # fixpoint, the worker-count identity under each task-delay seed, and the readability of the emitted
+      # C (its strict C warnings run in the comparison job).
+      - name: Run the correctness gate
+        run: |
+          chmod +x "./super-c${BINEXT:-}"
+          sh ci/gate.sh --core

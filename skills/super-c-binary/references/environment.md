@@ -84,7 +84,7 @@
 | `SC_DROP_WAIT_MS` | Hard millisecond wait cap for masked waits inside `Free::free` destructors (`0` = unbounded) |
 | `SC_NUMA_NO_AFFINITY` | Non-`0`: disable `std::numa::pin_thread_to_node` thread pinning |
 | `SC_LOCK_ORDER` | Under `lockdep = true` profile: non-`0` reports lock-order inversions; `f`/`F` aborts |
-| `SC_TEST_SUPERC` | Path of compiler under test (wasm lane wrapper) |
+| `SC_TEST_SUPERC` | Path of compiler under test (skips building `build/test-bin/<bin>`) |
 | `SC_TEST_DIAG` | Capture file path inherited by forked test child trees for POSIX `SIGURG` timeout dumps (`std/rt/base.spc`, `std/rt/test.spc`) |
 | `SC_CTARGET_CLANG` | Oracle clang binary for `tests/codegen/ctarget_test.spc` |
 | `SC_CTARGET_REQUIRE` | Non-empty: fail `ctarget_test.spc` if oracle clang is missing |

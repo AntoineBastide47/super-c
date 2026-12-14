@@ -142,7 +142,12 @@ fn a_c_static_library_links_with_the_own_linker() {
     p.mkfile("main.spc", &wm);
     let rw = cli::superc_in(p.dir(), "build main.spc --target=wasm -o bin.wasm");
     assert(rw.ok(), "the own linker links the wasm32 library");
-    let mut run = format("wasmtime run \"{}/bin.wasm\"", p.dir());
+    let comp = if ARCH == Arch::X86_64 {
+        "-C compiler=winch "
+    } else {
+        ""
+    };
+    let mut run = format("wasmtime run {}\"{}/bin.wasm\"", comp, p.dir());
     assert_eq(cli::run_with(run.cstr(), null, null, null, ""), 0);
     let rwg = cli::superc_in(p.dir(), "build main.spc --target=wasm -ffunction-sections -fdata-sections -o bin.wasm");
     assert(rwg.ok(), "the own linker collects the wasm32 library's unused parts");
@@ -385,7 +390,12 @@ fn optimized_link_collects_folds_and_orders_code() {
     assert(wg.len() < wf.len(), "the collected wasm build is smaller");
     assert(has(&wg, "icf_twin_a") != has(&wg, "icf_twin_b"), "one body of the twins stays in wasm");
     assert(has(&wg, "icf_taken_a") && has(&wg, "icf_taken_b"), "both functions whose addresses are taken stay");
-    let mut wrun = format("wasmtime run \"{}\"", wgp.as_str());
+    let comp = if ARCH == Arch::X86_64 {
+        "-C compiler=winch "
+    } else {
+        ""
+    };
+    let mut wrun = format("wasmtime run {}\"{}\"", comp, wgp.as_str());
     assert_eq(cli::run_with(wrun.cstr(), null, null, null, ""), 0);
 }
 
@@ -686,7 +696,12 @@ fn a_string_literal_of_two_objects_links_once() {
     let wp = format("{}/one.wasm", p.dir());
     let wb = loader::read_file(&wp).unwrap();
     assert_eq(count(&wb, "dedup marker 7f3a9c"), 1);
-    let mut wrun = format("wasmtime run \"{}\"", wp.as_str());
+    let comp = if ARCH == Arch::X86_64 {
+        "-C compiler=winch "
+    } else {
+        ""
+    };
+    let mut wrun = format("wasmtime run {}\"{}\"", comp, wp.as_str());
     assert_eq(cli::run_with(wrun.cstr(), null, null, null, ""), 0);
 }
 
@@ -1163,7 +1178,12 @@ fn wasm_leb_unpad_and_freq_sort_shrinks_and_runs() {
     }
     assert(short_calls >= 5, "all 5 calls to hot use minimal unpadded 1-byte LEB128");
     if cli::run_with("wasmtime --version", null, null, null, "") == 0 {
-        let mut run = format("wasmtime run \"{}\"", out.as_str());
+        let comp = if ARCH == Arch::X86_64 {
+            "-C compiler=winch "
+        } else {
+            ""
+        };
+        let mut run = format("wasmtime run {}\"{}\"", comp, out.as_str());
         assert_eq(cli::run_with(run.cstr(), null, null, null, ""), 0);
     }
 }

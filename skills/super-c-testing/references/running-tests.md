@@ -5,6 +5,8 @@ when you need a passing test's output (pair with `--test-no-fork`, the only mode
 
 ```sh
 super-c test --quiet                   # standard: failures and tally only
+super-c test --no-run                  # build test-profile compiler and runner only
+super-c test --no-build --quiet        # run the previously built runner without rebuilding
 super-c test --quiet --filter=parse    # substring match on test name (build-time + run-time)
 super-c test --quiet --test-shard=1/4  # 1-based CI sharding, balanced by tests/durations.tsv
 super-c test --quiet --test-record-durations
@@ -25,11 +27,13 @@ area helpers live inside their folder (`tests/concurrency/parallel_harness.spc`,
 `platform_`) so `--filter` selects the area.
 
 1. `super-c test` builds the compiler under test with the `test` profile (`opt-level = 1`, or
-   `--profile=P`) into `<out-dir>/test-bin`, exporting `$SUPERC` (and `SC_STD_DIR` when the
-   project holds `std/core.spc`).
+   `--profile=P`) into `<out-dir>/test-bin` (skipped when `SC_TEST_SUPERC` is set), exporting
+   `$SUPERC` (and `SC_STD_DIR` when the project holds `std/core.spc`).
 2. It builds the test runner (`std/rt/test.spc` + generated `__test_main.o`) into
    `build/test/__tests`. `--filter=S` filters at build time via a parse-only scan so only
-   matching files compile (a filter matching zero tests is an error).
+   matching files compile (a filter matching zero tests is an error). `--no-run` stops after
+   building both binaries; `--no-build` skips steps 1–2 and runs the existing `build/test/__tests`
+   (pairing with `SC_TEST_SUPERC` when the compiler sits elsewhere).
 3. Run directly, `build/test/__tests` accepts `--filter=S`, `--shard=K/N`, `--jobs=N`,
    `--timeout=S`, `--weights=F`, `--record=F`, `--quiet`, `--no-fork` (not `--test-*`).
 4. A runner without an inherited `SC_JOBSERVER` starts one of `--jobs` slots so tests and

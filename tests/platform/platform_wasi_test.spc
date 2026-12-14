@@ -157,8 +157,16 @@ fn unsupported_facilities_report_unsupported_on_wasi() {
     }
     assert(built == process::ExitStatus::Code(0));
     let out = s.at("run.out");
-    let run_argv: [str; 4] = ["wasmtime", "run", "--dir=.", "prog"];
-    let mut run = process::Command::new(run_argv);
+    let mut run_argv = Vector::<str>::new();
+    run_argv.push("wasmtime");
+    run_argv.push("run");
+    if ARCH == Arch::X86_64 {
+        run_argv.push("-C");
+        run_argv.push("compiler=winch");
+    }
+    run_argv.push("--dir=.");
+    run_argv.push("prog");
+    let mut run = process::Command::new(run_argv[0..run_argv.len()]);
     run.cwd = Some(s.dir.as_str());
     run.stdout = process::Redirect::Path(out.as_str());
     run.stderr = process::Redirect::Stdout;

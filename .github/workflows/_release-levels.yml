@@ -1,0 +1,56 @@
+name: Release SIMD levels
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: "linux or windows"
+        required: true
+        type: string
+      runs-on:
+        description: "GitHub Actions runner label"
+        required: true
+        type: string
+      sha:
+        description: "commit SHA to check out"
+        required: true
+        type: string
+      levels:
+        description: "space-separated SC_SIMD_FEATURES levels (e.g. 'x86-64-v2 x86-64-v3')"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  levels:
+    name: levels
+    runs-on: ${{ inputs.runs-on }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: ./.github/actions/toolchain
+        with:
+          target: ${{ inputs.target }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: compiler-${{ inputs.target }}
+
+      - name: Vector tests at ${{ inputs.levels }}
+        env:
+          LEVELS: ${{ inputs.levels }}
+        run: |
+          set -eu
+          bin="super-c${BINEXT:-}"
+          chmod +x "./$bin" "./build/test/__tests${BINEXT:-}"
+          for level in $LEVELS; do
+            echo "=== Vector tests at $level ==="
+            SC_SIMD_FEATURES="$level" SC_TEST_SUPERC="./$bin" SC_LEAK_CHECK=fatal "./$bin" test --no-build --quiet --test-timeout=900 --filter=simd_
+          done

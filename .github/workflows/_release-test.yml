@@ -1,0 +1,83 @@
+name: Release test shard
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: "macos, linux, linux_arm64 or windows"
+        required: true
+        type: string
+      runs-on:
+        description: "GitHub Actions runner label"
+        required: true
+        type: string
+      sha:
+        description: "commit SHA to check out"
+        required: true
+        type: string
+      test-shard:
+        description: "shard spec passed to --test-shard (e.g. 1/2)"
+        required: true
+        type: string
+      shard-index:
+        description: "1-based shard number for duration artifact naming and SC_LIR check"
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  test:
+    name: test
+    runs-on: ${{ inputs.runs-on }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: ./.github/actions/toolchain
+        with:
+          target: ${{ inputs.target }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: compiler-${{ inputs.target }}
+
+      - uses: ./.github/actions/test-durations
+
+      # The suite with the binary `compile` produced, so a failure is a failure of this code, not of the
+      # bootstrap. Leak-gated: every process in the run exits nonzero if it leaks or double-frees. Native
+      # targets download the prebuilt runner from `compile` and run `--no-build`; cross-compiled targets
+      # (`linux_arm64`) build it here. No C compiler takes part: the tests that compile C run in compare.
+      - name: Run the test suite
+        run: |
+          set -eu
+          bin="super-c${BINEXT:-}"
+          runner="./build/test/__tests${BINEXT:-}"
+          chmod +x "./$bin"
+          dur=tests/durations/${{ inputs.target }}.tsv; [ -f "$dur" ] || dur=tests/durations.tsv # shard balance (test-durations.yml)
+          if [ -f "$runner" ]; then
+            chmod +x "$runner"
+            SC_TEST_SUPERC="./$bin" SC_LEAK_CHECK=fatal "./$bin" test --no-build --quiet \
+              --test-shard=${{ inputs.test-shard }} --test-durations="$dur" \
+              --test-record-durations="durations-${{ inputs.target }}-${{ inputs.shard-index }}.tsv"
+          else
+            # The first shard of a cross-compiled target also checks both builds with LIR (check.sh's SC_LIR).
+            if [ "${{ inputs.shard-index }}" = 1 ]; then export SC_LIR=1; fi
+            SC_LEAK_CHECK=fatal "./$bin" test --quiet --test-shard=${{ inputs.test-shard }} --test-durations="$dur" \
+              --test-record-durations="durations-${{ inputs.target }}-${{ inputs.shard-index }}.tsv"
+          fi
+
+      # The times this shard measured, for the `durations` job (kept even when the suite fails).
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: durations-shard-${{ inputs.target }}-${{ inputs.shard-index }}
+          path: durations-${{ inputs.target }}-${{ inputs.shard-index }}.tsv
+          if-no-files-found: ignore
+          retention-days: 1

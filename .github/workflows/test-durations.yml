@@ -152,6 +152,7 @@ jobs:
           out="durations-${{ matrix.lane }}-${k%/*}.tsv"
           rm -f "$out"
           if [ "${{ matrix.target }}" = wasm ]; then
+            wasmtime compile super-c.wasm -o super-c.cwasm
             export SC_TEST_SUPERC="$GITHUB_WORKSPACE/ci/wasm-superc.sh"
           fi
           start=$(date +%s)

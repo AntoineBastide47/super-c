@@ -787,6 +787,11 @@ fn compare(program: str, reference: str, cflags: []str, wasmtime: []str, input: 
     for m in ["prog", "ref.wasm"] {
         let mut w = Vector::<str>::new();
         w.push("wasmtime");
+        w.push("run");
+        if ARCH == Arch::X86_64 {
+            w.push("-C");
+            w.push("compiler=winch");
+        }
         for a in wasmtime {
             w.push(a);
         }
@@ -1871,8 +1876,15 @@ fn wasm_libc_c_tree_runs_optimized() {
     let script = fs::realpath("ci/cc_tree.sh").unwrap();
     let tree: [str; 6] = ["env", cc.as_str(), "sh", script.as_str(), "build/release/raw", "tree.wasm"];
     assert(run(tree, &s.dir, s.at("cc.log").as_str(), ""), "the tree builds");
-    let wt: [str; 2] = ["wasmtime", "tree.wasm"];
-    assert(run(wt, &s.dir, s.at("tree.out").as_str(), ""), "the program runs");
+    let mut wt = Vector::<str>::new();
+    wt.push("wasmtime");
+    wt.push("run");
+    if ARCH == Arch::X86_64 {
+        wt.push("-C");
+        wt.push("compiler=winch");
+    }
+    wt.push("tree.wasm");
+    assert(run(wt[0..wt.len()], &s.dir, s.at("tree.out").as_str(), ""), "the program runs");
     assert_eq(ph::read_text(s.at("tree.out").as_str()).as_str(), "301 2107 149247 301\n");
 }
 

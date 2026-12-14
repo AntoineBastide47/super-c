@@ -76,6 +76,10 @@ const fn parse_test_flag(arg: str, topts: &mut TestOpts, bad: &mut bool) bool {
         topts.no_fork = true;
     } else if arg == "--quiet" {
         topts.quiet = true;
+    } else if arg == "--no-run" {
+        topts.no_run = true;
+    } else if arg == "--no-build" {
+        topts.no_build = true;
     } else if arg.starts_with("--filter=") {
         topts.filter = (unsafe (arg.ptr() + 9)) as *const char;
     } else if arg.starts_with("--test-shard=") {
@@ -2521,7 +2525,8 @@ OPTIONS:
     --proofs               lint: also prove the contracts and flag the costly asserts whose rewrite
                            as a lemma proves the file in fewer steps (each rewrite proved);
                            with --fix, remove the proof steps no proof needs
-    --no-run               bench: build the bench binary but do not run it
+    --no-run               test, bench: build the test or bench binary but do not run it
+    --no-build             test: run the previously built test binary without rebuilding
     --dir=D                vendor: project root vendored into (default: the current directory)
     --ref=R                vendor: branch, tag or commit to pin (git sources)
     --force                vendor: replace an existing vendor/<name>
@@ -2633,6 +2638,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         durations: null,
         record: false,
         record_to: null,
+        no_run: false,
+        no_build: false,
     };
     let mut co = CommonOpts {
         ce_steps: 0,
@@ -2814,6 +2821,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     }
                 }
                 i = i + 1;
+            }
+            if topts.no_run && topts.no_build || file.len() != 0 && topts.no_build {
+                co.bad = true;
             }
         },
         MODE_BENCH => {

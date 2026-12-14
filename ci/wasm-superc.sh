@@ -9,6 +9,7 @@
 # The physical path: the guest finds std/ beside the module and does not resolve a symlinked directory.
 R="$(cd "$(dirname "$0")/.." && pwd -P)"
 WASM="${SC_WASM_MODULE:-$R/super-c.wasm}"
+CWASM="${SC_WASM_CWASM:-${WASM%.wasm}.cwasm}"
 NATIVE="${SC_WASM_NATIVE:-$R/super-c}"
 case "$1" in
 build)
@@ -39,15 +40,23 @@ case "$1" in fmt) PIN="" ;; esac
 ENVF=""
 while IFS='=' read -r k _; do
   case "$k" in
-  SC_WASM_MODULE | SC_WASM_NATIVE | SC_TEST_SUPERC) ;;
+  SC_WASM_MODULE | SC_WASM_CWASM | SC_WASM_NATIVE | SC_TEST_SUPERC) ;;
   SC_*) ENVF="$ENVF --env $k" ;;
   esac
 done <<EOF
 $(env)
 EOF
+# Use a precompiled .cwasm beside the module when up to date so wasmtime skips Cranelift JIT per spawn.
+if [ -f "$CWASM" ] && [ ! "$WASM" -nt "$CWASM" ]; then
+  MOD="$CWASM"
+  PRE="--allow-precompiled"
+else
+  MOD="$WASM"
+  PRE=""
+fi
 # The guest finds the C compiler and the target's C headers as the host compiler does: through PATH, CC
 # and the WASI variables, passed whole (each may hold spaces).
-exec wasmtime run --dir=/ --argv0 "$WASM" $ENVF --env "PATH=$PATH" ${CC:+--env "CC=$CC"} \
+exec wasmtime run $PRE --dir=/ --argv0 "$WASM" $ENVF --env "PATH=$PATH" ${CC:+--env "CC=$CC"} \
   ${SDKROOT:+--env "SDKROOT=$SDKROOT"} \
   ${WASI_SDK_PATH:+--env "WASI_SDK_PATH=$WASI_SDK_PATH"} ${WASI_SYSROOT:+--env "WASI_SYSROOT=$WASI_SYSROOT"} \
-  -- "$WASM" "$@" $PIN
+  -- "$MOD" "$@" $PIN
