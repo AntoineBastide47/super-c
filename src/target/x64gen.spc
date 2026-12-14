@@ -5276,7 +5276,9 @@ extend Gen {
         let abi_clob = ast::pick(self.win, ABI_CLOB_WIN, ABI_CLOB_SYSV);
         let rl = self.cr.self_lay.ret;
         let mut ret_live: u64 = 0;
-        if rl.kind == ab::L_REG {
+        if self.cr.self_lay.unknown {
+            ret_live = abi_clob;
+        } else if rl.kind == ab::L_REG {
             for q in 0..rl.n as u32 {
                 ret_live |= bit(preg(self.cr.self_lay.parts[(rl.p0 + q) as usize]));
             }
@@ -10094,7 +10096,9 @@ extend Gen {
         self.upper_clear();
         let at = self.c.call32();
         self.called = true;
+        let ri = self.cr.rels.len() as u32;
         self.cr.rels.push(CRel { at: at, kind: x::R_PC32, sym: th, addend: -4 });
+        self.noret_rels.push(ri);
     }
 
     // Call `i` (`t`) of no result in a rare block (a failure path), of 1 to the convention's register

@@ -1,6 +1,4 @@
-# Tier 3 vs Tier 2 self-compile benchmark & native verification probe (21 concurrent jobs: 7 per target).
-# Compares `before` (HEAD~2 = Tier 2) vs `after` (HEAD~1 = Tier 3: x64mir Passes 1-4 + AVX-512 predicated
-# loop remainders).
+# Fast 1-job x86-64 Linux bisect probe for x64mir Passes 1-4.
 name: Debug
 on:
   workflow_dispatch
@@ -10,247 +8,112 @@ concurrency:
   group: debug-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  tier3-probe:
-    name: tier3-${{ matrix.target }}-${{ matrix.slot }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux, slot: 1 }
-          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux, slot: 2 }
-          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux, slot: 3 }
-          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux, slot: 4 }
-          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux, slot: 5 }
-          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux, slot: 6 }
-          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux, slot: 7 }
-          - { os: ubuntu-latest, target: linux, boot_target: linux, slot: 1 }
-          - { os: ubuntu-latest, target: linux, boot_target: linux, slot: 2 }
-          - { os: ubuntu-latest, target: linux, boot_target: linux, slot: 3 }
-          - { os: ubuntu-latest, target: linux, boot_target: linux, slot: 4 }
-          - { os: ubuntu-latest, target: linux, boot_target: linux, slot: 5 }
-          - { os: ubuntu-latest, target: linux, boot_target: linux, slot: 6 }
-          - { os: ubuntu-latest, target: linux, boot_target: linux, slot: 7 }
-          - { os: windows-latest, target: windows, boot_target: windows, slot: 1 }
-          - { os: windows-latest, target: windows, boot_target: windows, slot: 2 }
-          - { os: windows-latest, target: windows, boot_target: windows, slot: 3 }
-          - { os: windows-latest, target: windows, boot_target: windows, slot: 4 }
-          - { os: windows-latest, target: windows, boot_target: windows, slot: 5 }
-          - { os: windows-latest, target: windows, boot_target: windows, slot: 6 }
-          - { os: windows-latest, target: windows, boot_target: windows, slot: 7 }
-    runs-on: ${{ matrix.os }}
+  bisect-x64mir:
+    name: bisect-x64mir
+    runs-on: ubuntu-latest
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 4
-
       - uses: ./.github/actions/toolchain
         with:
-          target: ${{ matrix.target }}
-
+          target: linux
       - uses: ./.github/actions/bootstrap
         with:
-          target: ${{ matrix.boot_target }}
-
-      - name: Run Tier 3 vs Tier 2 probe
-        env:
-          TARGET: ${{ matrix.target }}
-          SLOT: ${{ matrix.slot }}
+          target: linux
+      - name: Bisect x64mir passes on Linux x86-64
         run: |
           set -eu
-          ext="${BINEXT:-}"
           python3 -u - <<'PY'
-          import ctypes, os, platform, shutil, statistics, subprocess, sys, time
+          import os, shutil, subprocess, sys
 
-          target = os.environ["TARGET"]
-          slot = int(os.environ["SLOT"])
-          is_win = target == "windows"
-          ext = ".exe" if is_win else ""
           root = os.getcwd()
-          boot = os.path.join(root, "super-c-boot" + ext)
-          base_dir = os.environ.get("RUNNER_TEMP", root)
-          work = os.path.join(base_dir, f"t3probe-{target}-{slot}")
+          boot = os.path.join(root, "super-c-boot")
+          work = os.path.join(os.environ.get("RUNNER_TEMP", root), "x64mir-bisect")
           if os.path.exists(work):
               shutil.rmtree(work)
           os.makedirs(work, exist_ok=True)
 
-          def cpu_model():
-              if is_win:
-                  try:
-                      out = subprocess.check_output(
-                          ["pwsh", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"],
-                          text=True,
-                      ).strip()
-                      if out:
-                          return " ".join(out.splitlines()[0].split())
-                  except Exception:
-                      pass
-                  return platform.processor() or "unknown"
-              try:
-                  out = subprocess.check_output(["lscpu"], text=True)
-                  for line in out.splitlines():
-                      if line.lower().startswith("model name:"):
-                          return line.split(":", 1)[1].strip()
-              except Exception:
-                  pass
-              return platform.machine()
-
-          ncpu = os.cpu_count() or 4
-          model = cpu_model()
-          kernel = platform.release()
-          print(f"PROBE_HW target={target} slot={slot} cpus={ncpu} kernel={kernel} cpu={model}", flush=True)
-
-          before_rev = subprocess.check_output(["git", "rev-parse", "--short", "HEAD~2"], text=True).strip()
-          after_rev = subprocess.check_output(["git", "rev-parse", "--short", "HEAD~1"], text=True).strip()
-          before_src = os.path.join(work, "before_src")
-          after_src = os.path.join(work, "after_src")
-          subprocess.check_call(["git", "worktree", "add", "--detach", before_src, "HEAD~2"], stdout=subprocess.DEVNULL)
-          subprocess.check_call(["git", "worktree", "add", "--detach", after_src, "HEAD~1"], stdout=subprocess.DEVNULL)
-
-          def run_timed(cmd, cwd, env):
-              t0 = time.perf_counter()
-              if is_win:
-                  p = subprocess.Popen(cmd, cwd=cwd, env=env)
-                  rc = p.wait()
-                  t1 = time.perf_counter()
-                  if rc != 0:
-                      raise subprocess.CalledProcessError(rc, cmd)
-                  ct = ctypes.c_uint64(0)
-                  et = ctypes.c_uint64(0)
-                  kt = ctypes.c_uint64(0)
-                  ut = ctypes.c_uint64(0)
-                  # Approximate CPU time via GetProcessTimes on handle if still open, else wall
-                  cpu_s = 0.0
-                  try:
-                      h = int(p._handle)
-                      if ctypes.windll.kernel32.GetProcessTimes(
-                          ctypes.c_void_p(h), ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)
-                      ):
-                          cpu_s = (kt.value + ut.value) * 1e-7
-                  except Exception:
-                      pass
-                  return (t1 - t0, cpu_s)
-              else:
-                  import resource
-                  r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
-                  subprocess.check_call(cmd, cwd=cwd, env=env)
-                  r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
-                  t1 = time.perf_counter()
-                  cpu_s = (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)
-                  return (t1 - t0, cpu_s)
-
-          def make_env(src_dir, verify=False):
+          def make_env(mask=None):
               e = os.environ.copy()
-              e["SC_STD_DIR"] = os.path.join(src_dir, "std")
+              e["SC_STD_DIR"] = os.path.join(root, "std")
               e["SC_NO_CACHE"] = "1"
               e["SC_NO_EMIT_CACHE"] = "1"
-              if verify:
-                  e["SC_CG_VERIFY"] = "1"
+              if mask is not None:
+                  e["SC_X64MIR_MASK"] = str(mask)
               return e
 
-          def build_stage(compiler, src_dir, out_dir, out_bin, extra=None, verify=False):
-              if os.path.exists(out_dir):
-                  shutil.rmtree(out_dir)
-              cmd = [compiler, "build", "--profile=release", f"--out-dir={out_dir}", "-o", out_bin]
-              if extra:
-                  cmd.extend(extra)
-              return run_timed(cmd, src_dir, make_env(src_dir, verify=verify))
-
-          # Build before_rel and after_rel from boot (2-stage bootstrap each).
-          b_s0 = os.path.join(work, "b_s0" + ext)
-          b_rel = os.path.join(work, "b_rel" + ext)
-          a_s0 = os.path.join(work, "a_s0" + ext)
-          a_rel = os.path.join(work, "a_rel" + ext)
-
+          # Build stage 0 once with boot.
+          s0 = os.path.join(work, "s0")
           subprocess.check_call(
-              [boot, "build", "--bootstrap-tags", "-fno-prove", f"--out-dir={os.path.join(work, 'bs0')}", "-o", b_s0],
-              cwd=before_src,
-              env=make_env(before_src),
+              [boot, "build", "--bootstrap-tags", "-fno-prove", f"--out-dir={os.path.join(work, 'd_s0')}", "-o", s0],
+              cwd=root,
+              env=make_env(),
           )
-          build_stage(b_s0, before_src, os.path.join(work, "brel"), b_rel)
 
-          subprocess.check_call(
-              [boot, "build", "--bootstrap-tags", "-fno-prove", f"--out-dir={os.path.join(work, 'as0')}", "-o", a_s0],
-              cwd=after_src,
-              env=make_env(after_src, verify=(slot == 1)),
-          )
-          build_stage(a_s0, after_src, os.path.join(work, "arel"), a_rel, verify=(slot == 1))
+          def try_mask(label, mask):
+              rel = os.path.join(work, f"rel_{mask}")
+              od = os.path.join(work, f"d_rel_{mask}")
+              g2 = os.path.join(work, f"g2_{mask}")
+              od2 = os.path.join(work, f"d_g2_{mask}")
+              print(f"=== TESTING {label} (SC_X64MIR_MASK={mask}) ===", flush=True)
+              r1 = subprocess.run(
+                  [s0, "build", "--profile=release", f"--out-dir={od}", "-o", rel],
+                  cwd=root,
+                  env=make_env(mask),
+              )
+              if r1.returncode != 0:
+                  print(f"RESULT {label} mask={mask}: FAIL_STAGE1 rc={r1.returncode}", flush=True)
+                  return False
+              # Quick self-test: run native_test with the built rel compiler!
+              r2 = subprocess.run(
+                  [rel, "test", "--quiet", "--filter=native_test"],
+                  cwd=root,
+                  env=make_env(mask),
+                  capture_output=True,
+                  text=True,
+              )
+              if r2.returncode != 0:
+                  print(f"RESULT {label} mask={mask}: FAIL_NATIVETEST rc={r2.returncode}", flush=True)
+                  print("STDOUT_TAIL:", r2.stdout[-1500:], flush=True)
+                  print("STDERR_TAIL:", r2.stderr[-1500:], flush=True)
+                  return False
+              # Full self-compile fixpoint check!
+              r3 = subprocess.run(
+                  [rel, "build", "--profile=release", f"--out-dir={od2}", "-o", g2],
+                  cwd=root,
+                  env=make_env(mask),
+                  capture_output=True,
+                  text=True,
+              )
+              if r3.returncode != 0:
+                  print(f"RESULT {label} mask={mask}: FAIL_SELFCOMPILE rc={r3.returncode}", flush=True)
+                  print("STDOUT_TAIL:", r3.stdout[-1500:], flush=True)
+                  print("STDERR_TAIL:", r3.stderr[-1500:], flush=True)
+                  return False
+              with open(rel, "rb") as f1, open(g2, "rb") as f2:
+                  d1, d2 = f1.read(), f2.read()
+              fp = "OK" if d1 == d2 else f"MISMATCH({len(d1)}vs{len(d2)})"
+              print(f"RESULT {label} mask={mask}: PASS size={len(d1)} fixpoint={fp}", flush=True)
+              shutil.rmtree(od, ignore_errors=True)
+              shutil.rmtree(od2, ignore_errors=True)
+              return d1 == d2
 
-          # Slot 1: run native codegen & AVX-512/x64mir verification on real hardware.
-          if slot == 1:
-              test_env = os.environ.copy()
-              test_env["SC_STD_DIR"] = os.path.join(after_src, "std")
-              test_env["SC_CG_VERIFY"] = "1"
-              test_env["SC_LEAK_CHECK"] = "fatal"
-              if target == "linux_arm64":
-                  filters = ["x64mir_passes", "x64mir_pass_4", "x64_avx512_predicated", "avx512_vpred_emits"]
-              else:
-                  # On real Linux/Windows x86-64 hardware, run the full 441-test native_test suite + avx512 LIR test!
-                  filters = ["native_test", "avx512_vpred_emits"]
-              for flt in filters:
-                  subprocess.check_call([a_rel, "test", "--quiet", f"--filter={flt}"], cwd=after_src, env=test_env)
-              print(f"PROBE_TEST target={target} slot={slot} status=PASS", flush=True)
+          if try_mask("ALL", 127):
+              print("ALL_PASS_127!", flush=True)
+              sys.exit(0)
 
-          # 1 warmup + 1 fixpoint/size check on after_src.
-          w_before_bin = os.path.join(work, "w_before" + ext)
-          w_after_bin = os.path.join(work, "w_after" + ext)
-          build_stage(b_rel, after_src, os.path.join(work, "wb"), w_before_bin)
-          build_stage(a_rel, after_src, os.path.join(work, "wa"), w_after_bin)
-
-          # Verify two-generation byte-identical release fixpoint on after_src (a_rel == w_after_bin).
-          with open(a_rel, "rb") as f1, open(w_after_bin, "rb") as f2:
-              d1, d2 = f1.read(), f2.read()
-          if d1 != d2:
-              print(f"FIXPOINT MISMATCH on {target} slot {slot}: {len(d1)} vs {len(d2)}", file=sys.stderr)
-              sys.exit(1)
-          bin_before = os.path.getsize(w_before_bin)
-          bin_after = len(d2)
-
-          # 2 single-threaded rounds (AB + BA -> 2 before + 2 after).
-          st_b, st_a = [], []
-          for r_idx, order in enumerate([("b", "a"), ("a", "b")]):
-              for which in order:
-                  comp = b_rel if which == "b" else a_rel
-                  od = os.path.join(work, f"d_st_{r_idx}_{which}")
-                  ob = os.path.join(work, f"b_st_{r_idx}_{which}" + ext)
-                  w, c = build_stage(comp, after_src, od, ob, extra=["--jobs=1"])
-                  (st_b if which == "b" else st_a).append((w, c))
-                  os.remove(ob)
-                  shutil.rmtree(od)
-
-          # 4 parallel rounds (AB + BA + AB + BA -> 4 before + 4 after).
-          par_b, par_a = [], []
-          for r_idx, order in enumerate([("b", "a"), ("a", "b"), ("b", "a"), ("a", "b")]):
-              for which in order:
-                  comp = b_rel if which == "b" else a_rel
-                  od = os.path.join(work, f"d_par_{r_idx}_{which}")
-                  ob = os.path.join(work, f"b_par_{r_idx}_{which}" + ext)
-                  w, c = build_stage(comp, after_src, od, ob)
-                  (par_b if which == "b" else par_a).append((w, c))
-                  os.remove(ob)
-                  shutil.rmtree(od)
-
-          def med(xs):
-              return statistics.median(xs)
-
-          def pct(a, b):
-              return (a - b) / b * 100.0 if b else 0.0
-
-          par_wb, par_wa = med([x[0] for x in par_b]), med([x[0] for x in par_a])
-          par_cb, par_ca = med([x[1] for x in par_b]), med([x[1] for x in par_a])
-          st_wb, st_wa = med([x[0] for x in st_b]), med([x[0] for x in st_a])
-          st_cb, st_ca = med([x[1] for x in st_b]), med([x[1] for x in st_a])
-
-          print(
-              f"PROBE_SUMMARY target={target} slot={slot} before={before_rev} after={after_rev} "
-              f"fixpoint=OK cpu={model!r} "
-              f"par_wall_b={par_wb:.3f} par_wall_a={par_wa:.3f} par_wall_pct={pct(par_wa, par_wb):+.2f}% "
-              f"par_cpu_b={par_cb:.3f} par_cpu_a={par_ca:.3f} par_cpu_pct={pct(par_ca, par_cb):+.2f}% "
-              f"st_wall_b={st_wb:.3f} st_wall_a={st_wa:.3f} st_wall_pct={pct(st_wa, st_wb):+.2f}% "
-              f"st_cpu_b={st_cb:.3f} st_cpu_a={st_ca:.3f} st_cpu_pct={pct(st_ca, st_cb):+.2f}% "
-              f"bin_b={bin_before} bin_a={bin_after} bin_pct={pct(bin_after, bin_before):+.2f}%",
-              flush=True,
-          )
+          for label, m in [
+              ("NONE", 0),
+              ("P1_COPY_DEAD", 1),
+              ("P2_FLAG_REUSE", 2),
+              ("P3_MEM_OPT", 4),
+              ("P4A_BR_CLEAN", 8),
+              ("P4D_TAIL_MERGE", 16),
+              ("P4C_REORDER", 32),
+              ("P4B_LATCH_ROT", 64),
+          ]:
+              try_mask(label, m)
+          sys.exit(1)
           PY

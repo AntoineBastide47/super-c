@@ -7,6 +7,23 @@
 //   Pass 4: branch cleanup, post-RA block layout, latch rotation, and within-function tail merging
 import ast::ast as ast;
 import target::x64 as x;
+import stdlib;
+
+fn mir_mask() u32 {
+    let p = stdlib::getenv("SC_X64MIR_MASK");
+    if p == null {
+        return 127u32;
+    }
+    let s = unsafe str::from_cstr(p);
+    let mut v: u32 = 0;
+    for i in 0..s.len() {
+        let ch = s.byte_at(i);
+        if ch >= b'0' && ch <= b'9' {
+            v = v * 10 + (ch - b'0') as u32;
+        }
+    }
+    return v;
+}
 
 // Decoded instruction classes (`MInst.op`).
 pub(package) const XO_OTHER: u8 = 0;
@@ -3145,17 +3162,18 @@ pub(package) fn optimize_peephole(
     build_cfg(mb);
     sanitize_spill_range(mb);
     compute_flag_liveness(mb);
+    let mask = mir_mask();
     let mut any = false;
-    if pass_copy_zero_dead(mb) {
+    if (mask & 1) != 0 && pass_copy_zero_dead(mb) {
         any = true;
     }
-    if pass_flag_reuse(mb) {
+    if (mask & 2) != 0 && pass_flag_reuse(mb) {
         any = true;
     }
-    if pass_mem_opt(mb) {
+    if (mask & 4) != 0 && pass_mem_opt(mb) {
         any = true;
         // Re-run dead-write + copy cleanup after store-to-load forwarding exposes dead moves/loads.
-        if pass_copy_zero_dead(mb) {
+        if (mask & 1) != 0 && pass_copy_zero_dead(mb) {
             any = true;
         }
     }
@@ -3775,7 +3793,11 @@ fn plan_block_order(mb: &mut MirBuf, blk_order: &mut Vector<u32>) bool {
     for u in 0..nu {
         let b0 = u_lo[u] as usize;
         let b1 = u_hi[u] as usize - 1;
-        let mut z: u8 = 0;
+        let mut z: u8 = if sw && mb.insts[mb.blo[b0] as usize].off >= mb.ra_off {
+            1u8
+        } else {
+            0u8
+        };
         let mut has_noret = false;
         for bk in b0..b1 + 1 {
             let lo = mb.blo[bk] as usize;
@@ -4377,6 +4399,14 @@ pub(package) fn optimize_cfg(
         return false;
     }
     let ni = mb.insts.len();
+    for i in 0..ni {
+        let m = mb.insts[i];
+        let a = m.off as usize;
+        // Mark `ud2` (`0F 0B`) and `int3` (`CC`) as noreturn traps.
+        if m.len == 2 && bs[a] == 0x0Fu8 && bs[a + 1] == 0x0Bu8 || m.len == 1 && bs[a] == 0xCCu8 {
+            mb.iflag[i] |= 128;
+        }
+    }
     for q in 0..noret_ats.len() {
         let a = noret_ats[q] as usize;
         if a < bs.len() {
@@ -4387,22 +4417,29 @@ pub(package) fn optimize_cfg(
         }
     }
     build_cfg(mb);
+    let mask = mir_mask();
     let mut any = false;
-    if pass_cleanup_branches(mb) {
+    if (mask & 8) != 0 && pass_cleanup_branches(mb) {
         any = true;
     }
-    if pass_merge_tails(mb, bs) {
+    if (mask & 16) != 0 && pass_merge_tails(mb, bs) {
         any = true;
-        if pass_cleanup_branches(mb) {
+        if (mask & 8) != 0 && pass_cleanup_branches(mb) {
             any = true;
         }
     }
     let mut blk_order = Vector::<u32>::new();
-    if plan_block_order(mb, &mut blk_order) {
+    for b in 0..mb.blo.len() {
+        blk_order.push(b as u32);
+    }
+    if (mask & 32) != 0 && plan_block_order(mb, &mut blk_order) {
         any = true;
     }
     let mut rot_hdr = Vector::<u32>::new();
-    if plan_latch_rotation(mb, &blk_order, &mut rot_hdr) {
+    for _ in 0..mb.blo.len() {
+        rot_hdr.push(0xFFFFFFFFu32);
+    }
+    if (mask & 64) != 0 && plan_latch_rotation(mb, &blk_order, &mut rot_hdr) {
         any = true;
     }
     if !any {
