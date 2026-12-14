@@ -31,7 +31,6 @@ import codegen::dwarf as dw;
 import codegen::abi as ab;
 import target::x64 as x;
 import target::x64asm as xa;
-import target::x64mir as mir;
 import target::sysv as cc;
 import target::win64 as w64;
 import ir::core as core;
@@ -1027,10 +1026,6 @@ pub(package) struct Gen {
     noret_rels: Vector<u32>,
     const_rels: Vector<u64>,
     const_argm: Vector<u64>,
-    mir_buf: mir::MirBuf,
-    mir_rel_ats: Vector<u32>,
-    mir_extra: Vector<u32>,
-    mir_noret_ats: Vector<u32>,
     // Cached AVX-512 opmask `k1` predicate within the current block (`k1_blk == cr.pos`):
     // `k1_c == 0xFFFF`: invalid; `k1_c == C_COUNT`: `vptestm*(k1_a)`; else `vpcmp/vcmp(k1_c, k1_a, k1_b)`.
     k1_c: u16,
@@ -1084,7 +1079,6 @@ extend Gen {
             ipra_piece: NONE,
             self_sym: NONE,
             last_ipra: ~0u64,
-            mir_buf: mir::MirBuf::new(),
             k1_c: 0xFFFFu16,
             k1_a: VNONE,
             k1_b: VNONE,
@@ -1164,12 +1158,6 @@ extend Gen {
         self.noret_rels.truncate(0);
         self.const_rels.truncate(0);
         self.const_argm.truncate(0);
-        self.mir_buf.call_off.truncate(0);
-        self.mir_buf.call_clob.truncate(0);
-        self.mir_buf.call_rd.truncate(0);
-        self.mir_rel_ats.truncate(0);
-        self.mir_extra.truncate(0);
-        self.mir_noret_ats.truncate(0);
         self.k1_c = 0xFFFFu16;
         self.k1_a = VNONE;
         self.k1_b = VNONE;
@@ -5007,9 +4995,6 @@ extend Gen {
         self.noret_rels.truncate(0);
         self.const_rels.truncate(0);
         self.const_argm.truncate(0);
-        self.mir_buf.call_off.truncate(0);
-        self.mir_buf.call_clob.truncate(0);
-        self.mir_buf.call_rd.truncate(0);
         self.cr.local = local;
         self.sc_self = self.sc_conv(s);
         let p = unsafe &*self.cr.pkg;
@@ -5224,298 +5209,7 @@ extend Gen {
         if !self.sret_keep && !self.no_keep && self.cr.self_lay.ret.kind == ab::L_SRET && (rt & AGG) == 0 && !calls && !self.called && (self.cr.opf & (lv::OP_ASM | lv::OP_SYS)) == 0 {
             return self.kept_sret(s, local);
         }
-        if unsafe (*self.cr.pkg).tail && (self.cr.opf & lv::OP_ASM) == 0 && self.c.len() >= 2 {
-            self.mir_opt();
-        }
         return self.finish(s);
-    }
-
-    // Record exact per-call read/clobber register masks for `x64mir` (`op_off` = byte offset of `E8` opcode).
-    fn record_mir_call(self: &mut Self, op_off: u32, rd: u64, clob: u64) {
-        if self.mir_buf.call_off.len() != 0 && self.mir_buf.call_off[self.mir_buf.call_off.len() - 1] >= op_off {
-            return;
-        }
-        self.mir_buf.call_off.push(op_off);
-        self.mir_buf.call_rd.push(rd);
-        self.mir_buf.call_clob.push(clob);
-    }
-
-    // Compute exact ABI argument-register read mask for direct call `t` whose layout is in `self.cr.lay`.
-    const fn call_read_mask(self: &Self, t: Inst) u64 {
-        if self.cr.lay.unknown {
-            return mir::ALL_REGS;
-        }
-        let b = self.cr.b();
-        let mut rd: u64 = bit(x::RSP);
-        if !self.win && (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
-            rd |= bit(x::RAX);
-        }
-        if self.cr.lay.ret.kind == ab::L_SRET {
-            rd |= bit(self.arg(0));
-        }
-        for k in 0..self.cr.lay.locs.len() {
-            let loc = self.cr.lay.locs[k];
-            if loc.kind == ab::L_REG || loc.kind == ab::L_REF_REG {
-                for q in 0..loc.n as u32 {
-                    rd |= bit(preg(self.cr.lay.parts[(loc.p0 + q) as usize]));
-                }
-            }
-        }
-        return rd;
-    }
-
-    // Release-only post-RA machine-IR optimization (`target::x64mir`): Passes 1-3 (copy/zero/dead-write,
-    // flag reuse & duplicate cmp/test, store-to-load forwarding / load CSE / dead stack-store elim).
-    fn mir_opt(self: &mut Self) {
-        let old_n = self.c.len() as usize;
-        if old_n < 2 {
-            return;
-        }
-        self.mir_buf.win = self.win;
-        self.mir_buf.vex = self.avx;
-        let abi_clob = ast::pick(self.win, ABI_CLOB_WIN, ABI_CLOB_SYSV);
-        let rl = self.cr.self_lay.ret;
-        let mut ret_live: u64 = 0;
-        if self.cr.self_lay.unknown {
-            ret_live = abi_clob;
-        } else if rl.kind == ab::L_REG {
-            for q in 0..rl.n as u32 {
-                ret_live |= bit(preg(self.cr.self_lay.parts[(rl.p0 + q) as usize]));
-            }
-        } else if rl.kind == ab::L_SRET {
-            ret_live = bit(x::RAX);
-        } else if rl.kind != ab::L_NONE {
-            ret_live = abi_clob;
-        }
-        self.mir_buf.dead_at_ret = abi_clob & ~ret_live;
-        let canary_ok = self.cr.canary < 0 || self.cr.canary < self.cr.spill_base as i64 || self.cr.canary >= (self.cr.spill_base + self.cr.spill_top) as i64;
-        if !self.cr.shrink && (self.cr.opf & (lv::OP_ASM | lv::OP_VASTART)) == 0 && canary_ok && self.cr.spill_top != 0 {
-            self.mir_buf.spill_lo = self.cr.spill_base as i32;
-            self.mir_buf.spill_hi = (self.cr.spill_base + self.cr.spill_top) as i32;
-        } else {
-            self.mir_buf.spill_lo = 0;
-            self.mir_buf.spill_hi = 0;
-        }
-        self.mir_rel_ats.truncate(0);
-        for q in 0..self.cr.rels.len() {
-            self.mir_rel_ats.push(self.cr.rels[q].at);
-        }
-        self.mir_extra.truncate(0);
-        if self.cr.fat != NONE && self.cr.fat as usize <= old_n {
-            self.mir_extra.push(self.cr.fat);
-        }
-        for q in 0..self.jt.len() {
-            let to = self.jt[q].3;
-            if (to & JT_CODE) != 0 {
-                let off = to & ~JT_CODE;
-                if off as usize <= old_n {
-                    self.mir_extra.push(off);
-                }
-            }
-        }
-        let p = unsafe &*self.cr.pkg;
-        let allow_cfg = p.tail && !p.debug && self.jt.len() == 0 && old_n >= 8;
-        self.mir_buf.ra_off = if allow_cfg && self.cr.shrink {
-            self.cr.rare_at(self.c.len())
-        } else {
-            0xFFFFFFFFu32
-        };
-        self.mir_noret_ats.truncate(0);
-        if allow_cfg {
-            for q in 0..self.noret_rels.len() {
-                let rq = self.noret_rels[q] as usize;
-                if rq < self.cr.rels.len() {
-                    self.mir_noret_ats.push(self.cr.rels[rq].at);
-                }
-            }
-        }
-        let res = mir::optimize_all(
-            &mut self.mir_buf,
-            &self.c.b,
-            &self.cr.blk_at,
-            &self.c.jumps,
-            &self.cr.fix,
-            &self.cr.epi,
-            &self.cr.tails,
-            &self.c.dead,
-            &self.mir_rel_ats,
-            &self.c.in_at,
-            &self.mir_extra,
-            allow_cfg,
-            &self.mir_noret_ats,
-            self.stop,
-        );
-        if cgv::enabled() && self.mir_buf.decode_fail_at != 0xFFFFFFFFu32 {
-            let at = self.mir_buf.decode_fail_at as usize;
-            let b0 = if at < old_n {
-                self.c.b[at] as u32
-            } else {
-                0xFFu32
-            };
-            let b1 = if at + 1 < old_n {
-                self.c.b[at + 1] as u32
-            } else {
-                0xFFu32
-            };
-            let b2 = if at + 2 < old_n {
-                self.c.b[at + 2] as u32
-            } else {
-                0xFFu32
-            };
-            let b3 = if at + 3 < old_n {
-                self.c.b[at + 3] as u32
-            } else {
-                0xFFu32
-            };
-            let msg = format(
-                "x64mir: decode_all failed at byte {}/{} bytes={:02x} {:02x} {:02x} {:02x}",
-                at,
-                old_n,
-                b0,
-                b1,
-                b2,
-                b3,
-            );
-            panic(&msg);
-        }
-        if res == 2 {
-            self.apply_cfg_result(old_n);
-        } else if res == 1 {
-            self.apply_byte_remap(old_n);
-        }
-    }
-
-    // Apply Pass 4 CFG result (`mir_buf.out_b`, `remap`, and rebuilt `jumps`/`fix`/`epi`/`tails`/`dead`/`stop`).
-    fn apply_cfg_result(self: &mut Self, old_n: usize) {
-        let nb = replace(&mut self.mir_buf.out_b, Vector::<u8>::new());
-        let old_b = replace(&mut self.c.b, nb);
-        self.mir_buf.out_b = old_b;
-        self.c.landed = 0xFFFFFFFFu32;
-        let nj = replace(&mut self.mir_buf.out_jumps, Vector::<u32>::new());
-        let oj = replace(&mut self.c.jumps, nj);
-        self.mir_buf.out_jumps = oj;
-        let nf = replace(&mut self.mir_buf.out_fix, Vector::<u64>::new());
-        let of = replace(&mut self.cr.fix, nf);
-        self.mir_buf.out_fix = of;
-        let ne = replace(&mut self.mir_buf.out_epi, Vector::<u32>::new());
-        let oe = replace(&mut self.cr.epi, ne);
-        self.mir_buf.out_epi = oe;
-        let nt = replace(&mut self.mir_buf.out_tails, Vector::<u64>::new());
-        let ot = replace(&mut self.cr.tails, nt);
-        self.mir_buf.out_tails = ot;
-        let nd = replace(&mut self.mir_buf.out_dead, Vector::<u32>::new());
-        let od = replace(&mut self.c.dead, nd);
-        self.mir_buf.out_dead = od;
-        self.stop = self.mir_buf.out_stop;
-        for k in 0..self.cr.blk_at.len() {
-            let a = self.cr.blk_at[k];
-            if a != NONE && a as usize <= old_n {
-                self.cr.blk_at[k] = self.mir_buf.remap[a as usize];
-            }
-        }
-        if self.cr.fat != NONE && self.cr.fat as usize <= old_n {
-            self.cr.fat = self.mir_buf.remap[self.cr.fat as usize];
-        }
-        if self.c.stack_at != 0xFFFFFFFFu32 && self.c.stack_at as usize <= old_n {
-            self.c.stack_at = self.mir_buf.remap[self.c.stack_at as usize];
-        }
-        if self.c.call_at != 0xFFFFFFFFu32 && self.c.call_at as usize <= old_n {
-            self.c.call_at = self.mir_buf.remap[self.c.call_at as usize];
-        }
-        if self.c.rbp_at != 0xFFFFFFFFu32 && self.c.rbp_at as usize <= old_n {
-            self.c.rbp_at = self.mir_buf.remap[self.c.rbp_at as usize];
-        }
-        for q in 0..self.c.in_at.len() {
-            let a = self.c.in_at[q] as usize;
-            self.c.in_at[q] = self.mir_buf.remap[a];
-        }
-        for q in 0..self.cr.rels.len() {
-            let a = self.cr.rels[q].at as usize;
-            self.cr.rels.index_mut(q).at = self.mir_buf.remap[a];
-        }
-        for q in 0..self.cr.rows.len() {
-            let v = self.cr.rows[q];
-            let at = (v >> 32) as usize;
-            let ln = v as u32;
-            self.cr.rows[q] = self.mir_buf.remap[at] as u64 << 32 | ln as u64;
-        }
-    }
-
-    // Apply `mir_buf.out_b` and `mir_buf.remap[0..=old_n]` to `self.c` and all `self.cr` / `self.jt` metadata.
-    fn apply_byte_remap(self: &mut Self, old_n: usize) {
-        let nb = replace(&mut self.mir_buf.out_b, Vector::<u8>::new());
-        let old_b = replace(&mut self.c.b, nb);
-        self.mir_buf.out_b = old_b;
-        self.c.landed = 0xFFFFFFFFu32;
-        for k in 0..self.cr.blk_at.len() {
-            let a = self.cr.blk_at[k];
-            if a != NONE && a as usize <= old_n {
-                self.cr.blk_at[k] = self.mir_buf.remap[a as usize];
-            }
-        }
-        if self.cr.fat != NONE && self.cr.fat as usize <= old_n {
-            self.cr.fat = self.mir_buf.remap[self.cr.fat as usize];
-        }
-        if self.stop != NONE && self.stop as usize <= old_n {
-            self.stop = self.mir_buf.remap[self.stop as usize];
-        }
-        if self.c.stack_at != 0xFFFFFFFFu32 && self.c.stack_at as usize <= old_n {
-            self.c.stack_at = self.mir_buf.remap[self.c.stack_at as usize];
-        }
-        if self.c.call_at != 0xFFFFFFFFu32 && self.c.call_at as usize <= old_n {
-            self.c.call_at = self.mir_buf.remap[self.c.call_at as usize];
-        }
-        if self.c.rbp_at != 0xFFFFFFFFu32 && self.c.rbp_at as usize <= old_n {
-            self.c.rbp_at = self.mir_buf.remap[self.c.rbp_at as usize];
-        }
-        for q in 0..self.c.jumps.len() {
-            let a = self.c.jumps[q] as usize;
-            self.c.jumps[q] = self.mir_buf.remap[a];
-        }
-        for q in 0..self.c.dead.len() {
-            let a = self.c.dead[q] as usize;
-            self.c.dead[q] = self.mir_buf.remap[a];
-        }
-        for q in 0..self.c.in_at.len() {
-            let a = self.c.in_at[q] as usize;
-            self.c.in_at[q] = self.mir_buf.remap[a];
-        }
-        for q in 0..self.cr.fix.len() {
-            let v = self.cr.fix[q];
-            let at = (v >> 32) as usize;
-            let bk = v as u32;
-            self.cr.fix[q] = self.mir_buf.remap[at] as u64 << 32 | bk as u64;
-        }
-        for q in 0..self.cr.epi.len() {
-            let a = self.cr.epi[q] as usize;
-            self.cr.epi[q] = self.mir_buf.remap[a];
-        }
-        for q in 0..self.cr.tails.len() {
-            let v = self.cr.tails[q];
-            let at = (v >> 32) as usize;
-            let os = v as u32;
-            self.cr.tails[q] = self.mir_buf.remap[at] as u64 << 32 | os as u64;
-        }
-        for q in 0..self.cr.rels.len() {
-            let a = self.cr.rels[q].at as usize;
-            self.cr.rels.index_mut(q).at = self.mir_buf.remap[a];
-        }
-        for q in 0..self.cr.rows.len() {
-            let v = self.cr.rows[q];
-            let at = (v >> 32) as usize;
-            let ln = v as u32;
-            self.cr.rows[q] = self.mir_buf.remap[at] as u64 << 32 | ln as u64;
-        }
-        for q in 0..self.jt.len() {
-            let (e, t, from, to) = self.jt[q];
-            let nf = self.mir_buf.remap[from as usize];
-            let nt = if (to & JT_CODE) != 0 {
-                JT_CODE | self.mir_buf.remap[(to & ~JT_CODE) as usize]
-            } else {
-                to
-            };
-            self.jt[q] = (e, t, nf, nt);
-        }
     }
 
     // The body again with its result's pointer kept in the register it arrives in, which no value takes
@@ -9475,8 +9169,6 @@ extend Gen {
             } else {
                 self.call_clear();
                 let at = self.c.call32();
-                let abi_clob = ast::pick(self.win, ABI_CLOB_WIN, ABI_CLOB_SYSV);
-                self.record_mir_call(at - 1, self.call_read_mask(t), self.cr.clob & abi_clob);
                 self.cr.rels.push(CRel { at: at, kind: x::R_PLT32, sym: os, addend: -4 });
                 if lv::dead_end(p, b, &self.cr.lv, i as usize, &mut self.cr.uses) {
                     self.noret_rels.push(self.cr.rels.len() as u32 - 1);
@@ -10104,15 +9796,13 @@ extend Gen {
         let ri = self.cr.rels.len() as u32;
         self.cr.rels.push(CRel { at: at, kind: x::R_PC32, sym: th, addend: -4 });
         let b = self.cr.b();
-        let mut am: u64 = 0;
-        for k in 0..b.pool[t.b as usize] {
-            am |= bit(self.arg(k));
-        }
-        let abi_clob = ast::pick(self.win, ABI_CLOB_WIN, ABI_CLOB_SYSV);
-        self.record_mir_call(at - 1, bit(x::RSP), self.cr.clob & abi_clob | am);
         if lv::dead_end(p, b, &self.cr.lv, i as usize, &mut self.cr.uses) {
             self.noret_rels.push(ri);
         } else {
+            let mut am: u64 = 0;
+            for k in 0..b.pool[t.b as usize] {
+                am |= bit(self.arg(k));
+            }
             self.const_rels.push(ri as u64 << 32 | b.syms[t.a as usize] as u64);
             self.const_argm.push(am);
         }
@@ -10299,40 +9989,6 @@ extend Gen {
                 return true;
             }
         }
-        // Also check already-landed internal jumps (e.g. from `x64mir` or trimmed trailing `epi` blocks)
-        // whose 32-bit displacement lands at or past `body_n`.
-        for j in 0..self.c.jumps.len() {
-            let d = self.c.jumps[j];
-            if sw && d < ra {
-                continue;
-            }
-            if self.is_unlanded_jump(d) {
-                continue;
-            }
-            let disp = (self.c.b[d as usize] as u32 | self.c.b[d as usize + 1] as u32 << 8 | self.c.b[d as usize + 2] as u32 << 16 | self.c.b[d as usize + 3] as u32 << 24) as i32;
-            let tgt = d as i64 + 4 + disp as i64;
-            if tgt >= body_n as i64 {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // Whether displacement offset `d` in `self.c.jumps` is tracked in `fix`, `epi`, or `tails` (not yet landed).
-    fn is_unlanded_jump(self: &Self, d: u32) bool {
-        if self.cr.epi.binary_search(&d).is_ok() {
-            return true;
-        }
-        for q in 0..self.cr.fix.len() {
-            if (self.cr.fix[q] >> 32) as u32 == d {
-                return true;
-            }
-        }
-        for q in 0..self.cr.tails.len() {
-            if (self.cr.tails[q] >> 32) as u32 == d {
-                return true;
-            }
-        }
         return false;
     }
 
@@ -10377,27 +10033,11 @@ extend Gen {
         };
         // A last jump to the epilogue falls through instead, and so does the one before it when the block
         // between held only that jump: one step per jump.
-        let pre_trim = self.c.len();
-        while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 4 == self.c.len() && !(sw && self.cr.epi[self.cr.epi.len() - 1] < ra) {
+        while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 4 == self.c.len() {
             let _ = self.cr.epi.pop();
             let _ = self.c.jumps.pop();
             let nc = self.c.len();
             self.cut(nc as usize - 5);
-        }
-        // Any landed internal jump whose target pointed into trimmed trailing `jmp epi` blocks lands at the epilogue.
-        if self.c.len() < pre_trim {
-            let new_end = self.c.len();
-            for j in 0..self.c.jumps.len() {
-                let d = self.c.jumps[j];
-                if sw && d < ra || self.is_unlanded_jump(d) {
-                    continue;
-                }
-                let disp = (self.c.b[d as usize] as u32 | self.c.b[d as usize + 1] as u32 << 8 | self.c.b[d as usize + 2] as u32 << 16 | self.c.b[d as usize + 3] as u32 << 24) as i32;
-                let tgt = d as i64 + 4 + disp as i64;
-                if tgt > new_end as i64 && tgt <= pre_trim as i64 {
-                    self.c.land(d, new_end);
-                }
-            }
         }
         if self.cr.err.len() != 0 {
             return false;
@@ -10412,20 +10052,6 @@ extend Gen {
         for q in 0..self.cr.fix.len() + self.jt.len() {
             let k = self.branch_of(q).1;
             reached = reached || k != NONE && self.cr.blk_at[k as usize] >= self.c.len();
-        }
-        if !reached {
-            for j in 0..self.c.jumps.len() {
-                let d = self.c.jumps[j];
-                if self.is_unlanded_jump(d) {
-                    continue;
-                }
-                let disp = (self.c.b[d as usize] as u32 | self.c.b[d as usize + 1] as u32 << 8 | self.c.b[d as usize + 2] as u32 << 16 | self.c.b[d as usize + 3] as u32 << 24) as i32;
-                let tgt = d as i64 + 4 + disp as i64;
-                if tgt >= self.c.len() as i64 {
-                    reached = true;
-                    break;
-                }
-            }
         }
         if !sw && nt != 0 && !reached && self.cr.epi.len() == 0 && self.cr.canary < 0 && (self.cr.tails[nt - 1] >> 32) as u32 + 4 == self.c.len() {
             ends = true;
