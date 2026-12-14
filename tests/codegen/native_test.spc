@@ -34394,3 +34394,278 @@ int main(void) {
 )";
     assert_eq(run_native(lir, drv), 0);
 }
+
+// x86-64 CSR-only shrink-wrap (`warm_sp`): when warm code uses local stack slots and returns early, entry
+// allocates `sub rsp, total` without pushing CSRs; callee-saved register saves/restores run only around the
+// rare call region (SysV: both returning-to-warm and cold-exit; Win64: cold-exit with multi-entry .pdata).
+@test
+fn x64_csr_only_shrink_wrap_defers_csr_saves_past_warm_slot() {
+    let lir_return = M"(lir ptr 8
+sym @work fn global ext
+sym @csr_sw fn global
+fn @csr_sw
+  slot s0 size 32 align 3
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = slotaddr s0
+  store v1, v3 align 3
+  v4 = iconst.i64 0
+  v5 = icmp.eq v0, v4
+  br v5, b1, b2
+b1:
+  v6 = load.i64 v3 align 3
+  v7 = add.i64 v6, v2
+  ret v7
+b2: unlikely
+  v8 = call.i64 @work(v0) : (i64) -> i64
+  v9 = call.i64 @work(v1) : (i64) -> i64
+  v10 = call.i64 @work(v2) : (i64) -> i64
+  v11 = add.i64 v8, v9
+  v12 = add.i64 v11, v10
+  store v12, v3 align 3
+  jmp b1
+)";
+    let lir_cold_exit = M"(lir ptr 8
+sym @work fn global ext
+sym @csr_sw_exit fn global
+fn @csr_sw_exit
+  slot s0 size 64 align 3
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  store v1, v2 align 3
+  v3 = iconst.i64 0
+  v4 = icmp.eq v0, v3
+  br v4, b1, b2
+b1:
+  v5 = load.i64 v2 align 3
+  v6 = add.i64 v5, v1
+  ret v6
+b2: unlikely
+  v7 = call.i64 @work(v0) : (i64) -> i64
+  v8 = call.i64 @work(v1) : (i64) -> i64
+  jmp b3(v7, v8, v0)
+b3(v9: i64, v10: i64, v11: i64): unlikely
+  v12 = call.i64 @work(v9) : (i64) -> i64
+  v13 = add.i64 v10, v12
+  v14 = iconst.i64 1
+  v15 = sub.i64 v11, v14
+  v16 = iconst.i64 0
+  v17 = icmp.sgt v15, v16
+  br v17, b3(v9, v13, v15), b4(v13)
+b4(v18: i64): unlikely
+  ret v18
+)";
+    // SysV: both returning-to-warm and cold-exit start with `sub rsp, imm` (48 83 EC / 48 81 EC), not a push,
+    // both with and without OMIT_FP.
+    for opts in [0u32, OMIT_FP] {
+        for lir in [lir_return, lir_cold_exit] {
+            let mut elf = Vector::<u8>::new();
+            assert(
+                object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), opts, &mut elf),
+                "linux x64",
+            );
+            let (off, sz) = elf_text(&elf);
+            assert(sz >= 16, "non-empty x64 text");
+            assert_eq(elf[off], 0x48u8);
+            assert(elf[off + 1] == 0x83u8 || elf[off + 1] == 0x81u8, "entry begins with sub rsp, imm");
+            assert_eq(elf[off + 2], 0xECu8);
+        }
+    }
+    // Win64: cold-exit-only CSR shrink-wrap starts with `sub rsp, imm` and emits >= 2 .pdata entries.
+    for opts in [0u32, OMIT_FP] {
+        let mut coff = Vector::<u8>::new();
+        assert(
+            object_of(
+                lir_cold_exit,
+                tgt::axis_index("windows", false),
+                tgt::axis_index("x86_64", true),
+                opts,
+                &mut coff,
+            ),
+            "win x64",
+        );
+        let tx = coff_section(&coff, ".text");
+        let toff = (tx as u32) as usize;
+        assert(tx >> 32 >= 16, "non-empty win x64 text");
+        assert_eq(coff[toff], 0x48u8);
+        assert(coff[toff + 1] == 0x83u8 || coff[toff + 1] == 0x81u8, "win64 entry begins with sub rsp, imm");
+        assert_eq(coff[toff + 2], 0xECu8);
+        let pd = coff_section(&coff, ".pdata");
+        let xd = coff_section(&coff, ".xdata");
+        assert(pd >> 32 >= 24, "win64 csr_sw emits warm + framed .pdata entries");
+        let p0 = pd as u32;
+        let x0 = xd as u32;
+        // Entry .pdata starts at 0 with prolog size == sub rsp, imm (4 or 7 bytes).
+        assert_eq(word_at(&coff, p0, 4), 0);
+        let u0 = x0 + word_at(&coff, p0 + 8, 4);
+        assert(word_at(&coff, u0 + 1, 1) >= 4, "warm entry prolog size");
+        // Second .pdata entry covers the framed cold region past the warm entry.
+        assert(word_at(&coff, p0 + 12, 4) > 0, "framed cold entry past warm code");
+    }
+    if cli::has_cc() {
+        let drv = M"(#include <stdint.h>
+int64_t work(int64_t x) { return x * 3 + 7; }
+int64_t csr_sw(int64_t, int64_t, int64_t);
+int main(void) {
+  if (csr_sw(0, 10, 20) != 30) return 1;
+  if (csr_sw(1, 2, 3) != (10 + 13 + 16) + 3) return 2;
+  return 0;
+}
+)";
+        assert_eq(run_native(lir_return, drv), 0);
+        let drv2 = M"(#include <stdint.h>
+int64_t work(int64_t x) { return x * 3 + 7; }
+int64_t csr_sw_exit(int64_t, int64_t);
+int main(void) {
+  if (csr_sw_exit(0, 10) != 20) return 1;
+  if (csr_sw_exit(1, 2) != (13 + 37)) return 2;
+  if (csr_sw_exit(2, 2) != (13 + 46 + 46)) return 3;
+  return 0;
+}
+)";
+        assert_eq(run_native(lir_cold_exit, drv2), 0);
+    }
+}
+
+// x86-64 bottom-up IPRA (SysV and Win64): internal leaf callees report their exact clobber mask so callers
+// keep live values in untouched scratch registers across calls without spilling or pushing CSRs.
+@test
+fn x64_ipra_preserves_scratch_regs_across_internal_calls() {
+    assert(nat::supports_ipra(tgt::axis_index("linux", false), tgt::axis_index("x86_64", true)), "linux x64 ipra");
+    assert(nat::supports_ipra(tgt::axis_index("windows", false), tgt::axis_index("x86_64", true)), "win x64 ipra");
+    let lir_internal_3 = M"(lir ptr 8
+sym @leaf fn local noinline
+sym @caller fn global noinline
+fn @leaf
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 5
+  v2 = add.i64 v0, v1
+  ret v2
+fn @caller
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = call.i64 @leaf(v0) : (i64) -> i64
+  v4 = add.i64 v3, v1
+  v5 = add.i64 v4, v2
+  ret v5
+)";
+    let lir_external_3 = M"(lir ptr 8
+sym @leaf fn global ext
+sym @caller fn global noinline
+fn @caller
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = call.i64 @leaf(v0) : (i64) -> i64
+  v4 = add.i64 v3, v1
+  v5 = add.i64 v4, v2
+  ret v5
+)";
+    // Linux SysV: verify @caller eliminates CSR pushes (`push rbx` = 0x53) and shrinks vs external ABI.
+    let mut o_int_l = Vector::<u8>::new();
+    let mut o_ext_l = Vector::<u8>::new();
+    assert(
+        object_of(
+            lir_internal_3,
+            tgt::axis_index("linux", false),
+            tgt::axis_index("x86_64", true),
+            OMIT_FP,
+            &mut o_int_l,
+        ),
+        "internal linux x64",
+    );
+    assert(
+        object_of(
+            lir_external_3,
+            tgt::axis_index("linux", false),
+            tgt::axis_index("x86_64", true),
+            OMIT_FP,
+            &mut o_ext_l,
+        ),
+        "external linux x64",
+    );
+    let (off_ext_l, _) = elf_text(&o_ext_l);
+    let (off_int_l, _) = elf_text(&o_int_l);
+    let fs_ext = elf_funcs(&o_ext_l);
+    let fs_int = elf_funcs(&o_int_l);
+    assert_eq(fs_ext.len(), 1);
+    assert_eq(fs_int.len(), 2);
+    // External @caller pushes rbx (0x53); IPRA @caller (fs_int[1]) keeps v1, v2 in scratch regs (no push).
+    assert_eq(o_ext_l[off_ext_l + fs_ext[0].0], 0x53u8);
+    assert(o_int_l[off_int_l + fs_int[1].0] != 0x53u8, "SysV IPRA eliminates CSR push in @caller");
+    assert(fs_int[1].1 < fs_ext[0].1, "SysV IPRA shrinks @caller");
+    // Windows x64: 2-arg @caller keeps v1 in untouched r8/r9 instead of pushing rbx (0x53).
+    let lir_internal_2 = M"(lir ptr 8
+sym @leaf fn local noinline
+sym @caller fn global noinline
+fn @leaf
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 5
+  v2 = add.i64 v0, v1
+  ret v2
+fn @caller
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = call.i64 @leaf(v0) : (i64) -> i64
+  v3 = add.i64 v2, v1
+  ret v3
+)";
+    let lir_external_2 = M"(lir ptr 8
+sym @leaf fn global ext
+sym @caller fn global noinline
+fn @caller
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = call.i64 @leaf(v0) : (i64) -> i64
+  v3 = add.i64 v2, v1
+  ret v3
+)";
+    let mut o_int_w = Vector::<u8>::new();
+    let mut o_ext_w = Vector::<u8>::new();
+    assert(
+        object_of(
+            lir_internal_2,
+            tgt::axis_index("windows", false),
+            tgt::axis_index("x86_64", true),
+            OMIT_FP,
+            &mut o_int_w,
+        ),
+        "internal win x64",
+    );
+    assert(
+        object_of(
+            lir_external_2,
+            tgt::axis_index("windows", false),
+            tgt::axis_index("x86_64", true),
+            OMIT_FP,
+            &mut o_ext_w,
+        ),
+        "external win x64",
+    );
+    let tx_ext_w = coff_section(&o_ext_w, ".text");
+    let tx_int_w = coff_section(&o_int_w, ".text");
+    assert_eq(o_ext_w[(tx_ext_w as u32) as usize], 0x53u8);
+    let int_w_off = (tx_int_w as u32) as usize;
+    let int_w_sz = (tx_int_w >> 32) as usize;
+    assert(int_w_sz > 0, "non-empty win64 IPRA text");
+    let mut has_push_rbx = false;
+    for b_idx in 0..int_w_sz {
+        if o_int_w[int_w_off + b_idx] == 0x53u8 {
+            has_push_rbx = true;
+        }
+    }
+    assert(!has_push_rbx, "Win64 IPRA eliminates push rbx in @caller");
+    if cli::has_cc() {
+        let drv = M"(#include <stdint.h>
+int64_t caller(int64_t, int64_t, int64_t);
+int main(void) {
+  if (caller(10, 20, 30) != 65) return 1;
+  if (caller(-5, 100, 200) != 300) return 2;
+  return 0;
+}
+)";
+        assert_eq(run_native(lir_internal_3, drv), 0);
+    }
+}

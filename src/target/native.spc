@@ -29,7 +29,7 @@ pub(package) const fn supported(os: i32, isa: i32) bool {
 
 /// Whether native codegen supports bottom-up IPRA on `(os, isa)`.
 pub(package) const fn supports_ipra(os: i32, isa: i32) bool {
-    return apple_arm64(os, isa) || linux_arm64(os, isa);
+    return apple_arm64(os, isa) || linux_arm64(os, isa) || linux_x64(os, isa) || windows_x64(os, isa);
 }
 
 const fn apple_arm64(os: i32, isa: i32) bool {
@@ -187,7 +187,17 @@ pub(package) fn object_with(
     let mut local_ipra = Vector::<u64>::new();
     let mut ip: *mut u64 = null;
     let mut il: usize = 0;
-    if (apple_arm64(os, isa) || linux_arm64(os, isa)) && funcs.len() > 1 {
+    let mut any_ipra_fn = false;
+    if supports_ipra(os, isa) && funcs.len() > 1 {
+        for i in 0..funcs.len() {
+            let y = p.syms[funcs[i] as usize];
+            if y.pkg_internal || y.linkage == SL_LOCAL {
+                any_ipra_fn = true;
+                break;
+            }
+        }
+    }
+    if any_ipra_fn {
         local_ipra.reserve(p.syms.len());
         for _ in 0..p.syms.len() {
             local_ipra.push(~0u64);
@@ -301,8 +311,13 @@ pub(package) fn object_with_scratch(
             sc.x64.as_mut().unwrap().rebind(p, unsafe &mut *op, win);
         }
         let gx = sc.x64.as_mut().unwrap();
+        if ipra_ptr != null {
+            let ow = ast::pick(p.ipra_owner.len() != 0, p.ipra_owner.as_ptr(), null);
+            let sc_p = ast::pick(p.ipra_scc.len() != 0, p.ipra_scc.as_ptr(), null);
+            gx.set_ipra(ipra_ptr, ipra_len, ow, sc_p, p.ipra_scc.len(), piece, my_scc);
+        }
         let mut g = Backend { a: null, x: gx.deref_mut(), x64: true };
-        let ok = emit_items(p, unsafe &*op, &mut g, funcs, datas, isa, fmt, &mut all, err, null, 0, NONE);
+        let ok = emit_items(p, unsafe &*op, &mut g, funcs, datas, isa, fmt, &mut all, err, ipra_ptr, ipra_len, piece);
         gx.unbind();
         if !ok {
             return false;
@@ -461,7 +476,7 @@ fn emit_items(
     // The object that defines `__sc_preempt_check` makes the tick thunks (`place::tick_calls`).
     let (pre, _) = pl::tick_syms(p);
     let mut ticks = false;
-    let use_ord = !g.x64 && ipra_ptr != null && funcs.len() > 1;
+    let use_ord = ipra_ptr != null && funcs.len() > 1;
     let ord = if use_ord {
         ipra_order(p, funcs)
     } else {
@@ -487,7 +502,7 @@ fn emit_items(
             err.format_into("{}: {}", p.spell(p.syms[fs as usize].name), g.why());
             return false;
         }
-        if !g.x64 && ipra_ptr != null && fs as usize < ipra_len && (piece == NONE || p.syms[fs as usize].pkg_internal) {
+        if ipra_ptr != null && fs as usize < ipra_len && (piece == NONE || p.syms[fs as usize].pkg_internal) {
             unsafe ipra_ptr[fs as usize] = g.last_clob();
         }
     }
@@ -574,7 +589,7 @@ extend Backend {
 
     const fn last_clob(self: &Self) u64 {
         if self.x64 {
-            return ~0u64;
+            return unsafe (*self.x).last_clob();
         }
         return unsafe (*self.a).last_clob();
     }
