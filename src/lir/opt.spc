@@ -248,8 +248,9 @@ const TAIL_BLOCKS_MAX: usize = 12;
 const TAIL_INSTS_MAX: usize = 48;
 // The depth of the sums `inv_val` reads as invariant.
 const INV_DEPTH: u32 = 3;
-// The instructions of each side `hoist_common` compares.
+// The instructions of each side `hoist_common` compares, and the maximum unique arms it inspects.
 const COMMON_MAX: u32 = 24;
+const COMMON_ARMS_MAX: usize = 32;
 const THREAD_DEPTH: u32 = 4;
 // `cond_fact` and `eq_const` read conditions joined by `and` and `or` this many levels deep: a chain of
 // conditional comparisons (`codegen::live`'s, 8).
@@ -449,6 +450,25 @@ extend ScopedMap {
         while cur != NONE {
             let n = &self.nodes[cur as usize];
             if n.key == k {
+                return Some(&n.val);
+            }
+            cur = n.prev;
+        }
+        return None;
+    }
+
+    // Most recent entry for `key` entered before `nodes.len()` reached `limit` (a dominating block's
+    // watermark in `walk`).
+    pub const fn get_before(self: &Self, key: &u64, limit: u32) Option<&u32> {
+        if self.nodes.len() == 0 || limit == 0 {
+            return None;
+        }
+        let k = *key;
+        let bkt = ((k ^ k >> 32).wrapping_mul(0x9e3779b97f4a7c15) >> self.shift as u64) as usize;
+        let mut cur = self.head[bkt];
+        while cur != NONE {
+            let n = &self.nodes[cur as usize];
+            if cur < limit && n.key == k {
                 return Some(&n.val);
             }
             cur = n.prev;
@@ -722,6 +742,7 @@ pub(package) struct Opt {
     ub_bloom: u64, // 64-bit monotone Bloom filter of values entered into `ub` under plain/NN/UP/UP2
     lb_bloom: u64, // 64-bit monotone Bloom filter of values entered into `ub` under LB/NZ
     sr_bloom: u64, // 64-bit monotone Bloom filter of values entered into `ub` under SLO/SHI
+    ub_end: Vector<u32>, // per block, `ub.len()` at the block's end in `walk` (watermark for ancestor queries)
     log: Vector<u8>,
     places: Vector<Place>,
     recent: Vector<u32>, // the `places` entries made last in the walk's block and its dominators (`carry`)
@@ -8975,6 +8996,9 @@ extend Opt {
         self.aggp = self.agg_params(b);
         self.aggload = [NONE; 64];
         self.result_slots(pk, b);
+        if unlikely(self.ub_end.len() < nb) {
+            self.ub_end.resize_default(nb);
+        }
         if nb > 1 {
             if (body_ops & OF_MEM_WRITE) == 0 {
                 fill(&mut self.bwrites, nb, 0);
@@ -9400,6 +9424,7 @@ extend Opt {
             self.pre_c_args.truncate(0);
             self.pre_dom = NONE;
             self.pre_cold = NONE;
+            self.ub_end[k] = self.ub.len() as u32;
             let (k0, k1) = (self.kid_at[k], self.kid_at[k + 1]);
             if k0 == k1 {
                 continue;
@@ -10607,32 +10632,465 @@ extend Opt {
         return n;
     }
 
-    // Branch `t` ending block `k`, whose sides each enter a block without parameters that `k` alone enters:
-    // each pure instruction that cannot trap of the first side (of its first COMMON_MAX) whose operands
-    // come from `k` or a block dominating it, the second side computing it too (the same operation of the
-    // same operands), moves to the end of `k`, where it enters the numbering's scope, so the second's is it
-    // (LLVM's SimplifyCFG hoists what both sides of a branch start with, GVNHoist any of it). `x += 1` on
-    // both sides then passes one value.
+    // Whether `ub` holds `NE_KEY | v` equal to signed constant `target` (at width `w`) entered before `limit`
+    // (`NONE`: current scope). Walks the bucket chain so an earlier `v != -1` shadowed by `v != 0` still matches.
+    const fn ub_ne_const_at(self: &Self, b: &Body, v: Value, w: u32, target: i64, limit: u32) bool {
+        if self.ub.nodes.len() == 0 || !self.ub_has(NE_KEY) || limit == 0 {
+            return false;
+        }
+        let k = NE_KEY | v as u64;
+        let bkt = ((k ^ k >> 32).wrapping_mul(0x9e3779b97f4a7c15) >> self.ub.shift as u64) as usize;
+        let mut cur = self.ub.head[bkt];
+        while cur != NONE {
+            let n = &self.ub.nodes[cur as usize];
+            if (limit == NONE || cur < limit) && n.key == k {
+                if let Some(c) = int_bits(b, n.val) {
+                    if sign_extend(c, w) == target {
+                        return true;
+                    }
+                }
+            }
+            cur = n.prev;
+        }
+        return false;
+    }
+
+    // Whether integer value `v` (width `w`, mask `m`) is proved nonzero at `ub` watermark `limit` (`NONE`:
+    // current scope).
+    fn val_nonzero_at(self: &Self, pk: &Package, b: &Body, v: Value, w: u32, m: u64, limit: u32) bool {
+        if v == VNONE || (v & VFLAG) != 0 {
+            return false;
+        }
+        if let Some(c) = int_bits(b, v) {
+            return (c & m) != 0;
+        }
+        if (v & VPARAM) == 0 {
+            let x = b.insts[v as usize];
+            if x.op == O_OR {
+                if let Some(ca) = int_bits(b, x.a) {
+                    if (ca & m) != 0 {
+                        return true;
+                    }
+                }
+                if let Some(cb) = int_bits(b, x.b) {
+                    if (cb & m) != 0 {
+                        return true;
+                    }
+                }
+            }
+        } else if b.ranges.len() != 0 {
+            if let Some((sg, plo, phi)) = param_range(b, v) {
+                if !sg && plo >= 1 || sg && (sign_extend(plo, w) >= 1 || sign_extend(phi, w) <= -1) {
+                    return true;
+                }
+            }
+        }
+        if limit == NONE {
+            if let Some(lb) = self.lbound(pk, b, v, UB_DEPTH) {
+                if lb >= 1 {
+                    return true;
+                }
+            }
+            if let Some(sr) = self.srange(pk, b, v, UB_DEPTH) {
+                if sr.0 <= sr.1 && (sr.0 >= 1 || sr.1 <= -1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (self.lb_bloom & bloom_bit(v)) != 0 {
+            if self.ub_has(NZ_KEY) && self.ub.get_before(&(NZ_KEY | v as u64), limit).is_some() {
+                return true;
+            }
+            if self.ub_has(LB_KEY) {
+                if let Some(f) = self.ub.get_before(&(LB_KEY | v as u64), limit) {
+                    let c = int_bits(b, *f >> 1).unwrap() & width_mask(b.type_of(*f >> 1), pk.ptr_bytes);
+                    if c >= 1 || (*f & 1) != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        if self.nsigned != 0 && (self.sr_bloom & bloom_bit(v)) != 0 {
+            if let Some(f) = self.ub.get_before(&(SLO_KEY | v as u64), limit) {
+                if signed_bound(b, *f, w) >= 1 {
+                    return true;
+                }
+            }
+            if let Some(f) = self.ub.get_before(&(SHI_KEY | v as u64), limit) {
+                if signed_bound(b, *f, w) <= -1 {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Signed range `(lo, hi)` of scalar integer value `v` (width `w`, extremes `tmin..=tmax`) valid at `ub`
+    // watermark `limit` (`NONE`: current scope).
+    fn signed_range_at(self: &Self, pk: &Package, b: &Body, v: Value, w: u32, tmin: i64, tmax: i64, limit: u32) (
+        i64,
+        i64
+    ) {
+        let mut lo = tmin;
+        let mut hi = tmax;
+        if v == VNONE || (v & VFLAG) != 0 {
+            return (lo, hi);
+        }
+        if let Some(c) = int_bits(b, v) {
+            let sc = sign_extend(c, w);
+            return (sc, sc);
+        }
+        if (v & VPARAM) == 0 {
+            let x = b.insts[v as usize];
+            if x.op == O_ZEXT {
+                let sw = type_bits(b.type_of(x.a), pk.ptr_bytes);
+                if sw > 0 && sw < w {
+                    lo = lo.max(0);
+                }
+            }
+        } else if b.ranges.len() != 0 {
+            if let Some((sg, plo, phi)) = param_range(b, v) {
+                if sg {
+                    lo = lo.max(sign_extend(plo, w));
+                    hi = hi.min(sign_extend(phi, w));
+                } else if phi <= tmax as u64 {
+                    lo = lo.max(plo as i64);
+                    hi = hi.min(phi as i64);
+                }
+            }
+        }
+        if limit == NONE {
+            if let Some(sr) = self.srange(pk, b, v, UB_DEPTH) {
+                lo = lo.max(sr.0);
+                hi = hi.min(sr.1);
+            }
+        } else if self.nsigned != 0 && (self.sr_bloom & bloom_bit(v)) != 0 {
+            if let Some(f) = self.ub.get_before(&(SLO_KEY | v as u64), limit) {
+                lo = lo.max(clamp_i64(signed_bound(b, *f, w), tmin, tmax));
+            }
+            if let Some(f) = self.ub.get_before(&(SHI_KEY | v as u64), limit) {
+                hi = hi.min(clamp_i64(signed_bound(b, *f, w), tmin, tmax));
+            }
+        }
+        return (lo, hi);
+    }
+
+    // Whether scalar integer division or remainder `t` cannot trap at `ub` watermark `limit` (`NONE`:
+    // current scope): divisor is nonzero, and for signed ops either divisor is not `-1` or dividend is not
+    // the signed minimum.
+    fn safe_div_at(self: &Self, pk: &Package, b: &Body, t: Inst, limit: u32) bool {
+        if t.op < O_SDIV || t.op > O_UREM || is_vec(t.ty) || t.ty == T_I128 || !is_int(t.ty) {
+            return false;
+        }
+        let w = type_bits(t.ty, pk.ptr_bytes);
+        if w == 0 || w > 64 {
+            return false;
+        }
+        let m = mask_of(w);
+        let d = self.val_known(t.b);
+        if t.op == O_UDIV || t.op == O_UREM {
+            return self.val_nonzero_at(pk, b, d, w, m, limit);
+        }
+        let tmax = (m >> 1) as i64;
+        let tmin = -tmax - 1;
+        let (dlo, dhi) = self.signed_range_at(pk, b, d, w, tmin, tmax, limit);
+        if dlo > dhi {
+            return false;
+        }
+        let d_nz = dlo >= 1 || dhi <= -1 || self.val_nonzero_at(pk, b, d, w, m, limit);
+        if !d_nz {
+            return false;
+        }
+        if dlo >= 0 || dhi <= -2 || self.ub_ne_const_at(b, d, w, -1, limit) {
+            return true;
+        }
+        let a = self.val_known(t.a);
+        let (alo, ahi) = self.signed_range_at(pk, b, a, w, tmin, tmax, limit);
+        return alo <= ahi && (alo > tmin || self.ub_ne_const_at(b, a, w, tmin, limit));
+    }
+
+    // Whether instruction `x` inside a branch/switch arm cannot trap, exit, call, or write memory in the
+    // parent block's scope, so a trapping op or load after `x` still executes on every path before any effect.
+    fn arm_barrier_free(self: &Self, pk: &Package, b: &Body, x: Inst) bool {
+        if x.op <= O_SLOTADDR || x.op == O_ASSUME {
+            return true;
+        }
+        if x.op == O_LOAD {
+            return (x.aux & MEM_VOLATILE) == 0 && self.safe_load(pk, b, x);
+        }
+        return pure_op(x.op) && (speculable(pk, b, x) || self.safe_shift(pk, b, x) || self.safe_div_at(pk, b, x, NONE));
+    }
+
+    // Whether non-volatile plain store `s` provably writes no byte of scalar load `u` (whose address is
+    // already remapped).
+    const fn store_apart_load(self: &Self, pk: &Package, b: &Body, s: Inst, u: Inst) bool {
+        let sa = self.val(s.a);
+        let (sbase, soff) = address_of(b, sa);
+        let (ubase, uoff) = address_of(b, u.a);
+        if sbase == ubase && sbase != VNONE {
+            let slo = soff + (s.c as i32) as i64;
+            let shi = slo + type_bytes(b.type_of(s.b), pk.ptr_bytes) as i64;
+            let ulo = uoff + (u.c as i32) as i64;
+            let uhi = ulo + type_bytes(u.ty, pk.ptr_bytes) as i64;
+            if shi <= ulo || uhi <= slo {
+                return true;
+            }
+        }
+        let pu_known = (u.a & (VPARAM | VFLAG)) != 0 || u.a as usize < self.pder.len();
+        let ps_known = (sa & (VPARAM | VFLAG)) != 0 || sa as usize < self.pder.len();
+        if pu_known && ps_known {
+            let su = Inst { op: s.op, ty: s.ty, aux: s.aux, a: sa, b: s.b, c: s.c };
+            let pu = self.private(u);
+            let ps = self.private(su);
+            if pu != ps {
+                return true;
+            }
+            if pu && ps && self.pder[u.a as usize] != self.pder[sa as usize] {
+                return true;
+            }
+        }
+        let st = tbaa(s);
+        let ut = tbaa(u);
+        return st != 0 && ut != 0 && st != ut && st < TBAA_COUNT_DELTA as usize && ut < TBAA_COUNT_DELTA as usize;
+    }
+
+    // Whether active instruction `w` before candidate load `u` (with fault safety `safe_ld`) in an arm blocks
+    // hoisting `u` above `w`.
+    fn inst_blocks_load(self: &Self, pk: &Package, b: &Body, w: Inst, u: Inst, safe_ld: bool) bool {
+        if w.op == O_CALL || w.op == O_CALLIND || w.op == O_ASM || w.op == O_SYS || w.op == O_VAARG || w.op == O_VASTART || w.op == O_VAEND || w.op == O_ALOAD || w.op == O_ASTORE || w.op == O_ARMW || w.op == O_ACAS || w.op == O_FENCE {
+            return true;
+        }
+        if self.writes_inst(pk, b, w) {
+            if !safe_ld || w.op != O_STORE || (w.aux & MEM_VOLATILE) != 0 {
+                return true;
+            }
+            return !self.store_apart_load(pk, b, w, u);
+        }
+        return !safe_ld && !self.arm_barrier_free(pk, b, w);
+    }
+
+    // Whether every active instruction in `[lo..hi)` of an arm allows hoisting load `u` above it.
+    fn arm_load_clear(self: &Self, pk: &Package, b: &Body, lo: u32, hi: u32, u: Inst, safe_ld: bool) bool {
+        for p in lo..hi {
+            if self.moved[p as usize] || self.repl[p as usize] != VNONE {
+                continue;
+            }
+            if self.inst_blocks_load(pk, b, b.insts[p as usize], u, safe_ld) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Branch or switch `t` ending block `k`, whose unique target arms each have no parameters and `k` as
+    // their sole predecessor block: each matching pure op (including safe or guaranteed-executed integer
+    // divisions) or non-volatile scalar load in the first `COMMON_MAX` instructions of every arm whose
+    // operands are available in `k` moves to the end of `k`, replaces every other arm's twin directly, and
+    // enters `k`'s GVN/memory scope (LLVM's SimplifyCFG / GVNHoist).
     fn hoist_common(self: &mut Self, pk: &Package, b: &mut Body, k: u32, t: Inst) {
-        let s0 = b.edge_target(t.b);
-        let s1 = b.edge_target(t.c);
-        if s0 == s1 || s0 == k || s1 == k || b.edge_nargs(t.b) != 0 || b.edge_nargs(t.c) != 0 {
+        let mut arms: [u32; COMMON_ARMS_MAX] = [NONE; COMMON_ARMS_MAX];
+        let mut narms: usize = 0;
+        if t.op == O_BR {
+            let s0 = b.edge_target(t.b);
+            let s1 = b.edge_target(t.c);
+            if s0 == s1 || s0 == k || s1 == k || b.edge_nargs(t.b) != 0 || b.edge_nargs(t.c) != 0 {
+                return;
+            }
+            arms[0] = s0;
+            arms[1] = s1;
+            narms = 2;
+        } else if t.op == O_SWITCH {
+            let ne = t.aux as u32 + 1;
+            for q in 0..ne {
+                let e = b.switch_edge(t, q);
+                if b.edge_nargs(e) != 0 {
+                    return;
+                }
+                let s = b.edge_target(e);
+                if s == k {
+                    return;
+                }
+                let mut seen = false;
+                for a in 0..narms {
+                    if arms[a] == s {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen {
+                    if narms == COMMON_ARMS_MAX {
+                        return;
+                    }
+                    arms[narms] = s;
+                    narms += 1;
+                }
+            }
+            if narms < 2 {
+                return;
+            }
+        } else {
             return;
         }
-        let x = b.blocks[s0 as usize];
-        let y = b.blocks[s1 as usize];
-        if x.param_len != 0 || y.param_len != 0 || self.pred_at[s0 as usize + 1] - self.pred_at[s0 as usize] != 1 || self.pred_at[s1 as usize + 1] - self.pred_at[s1 as usize] != 1 {
-            return;
+        let k_loop = if k as usize < self.inner.len() {
+            self.inner[k as usize]
+        } else {
+            NONE
+        };
+        let mut cross_loop = false;
+        for a in 0..narms {
+            let s = arms[a];
+            if b.blocks[s as usize].param_len != 0 {
+                return;
+            }
+            if s as usize < self.inner.len() && self.inner[s as usize] != k_loop {
+                cross_loop = true;
+            }
+            let p0 = self.pred_at[s as usize];
+            let p1 = self.pred_at[s as usize + 1];
+            if p0 == p1 {
+                return;
+            }
+            for p in p0..p1 {
+                if self.preds[p as usize] != k {
+                    return;
+                }
+            }
         }
+        let x = b.blocks[arms[0] as usize];
+        let term_mem = self.member(b.blocks[k as usize].start + b.blocks[k as usize].len - 1);
+        let mut twins: [u32; COMMON_ARMS_MAX] = [NONE; COMMON_ARMS_MAX];
+        let mut arm0_eff = false;
+        let mut arm0_call = false;
         for i in x.start..x.start + (x.len - 1).min(COMMON_MAX) {
-            let mut u = b.insts[i as usize];
-            if self.moved[i as usize] || !pure_op(u.op) || u.op == O_ICONST || u.op == O_FCONST || u.op == O_WCONST || is_vec(
-                u.ty,
-            ) {
+            if self.moved[i as usize] || self.repl[i as usize] != VNONE {
+                continue;
+            }
+            let raw = b.insts[i as usize];
+            let mut u = raw;
+            if u.op == O_LOAD {
+                if cross_loop || (u.aux & (MEM_VOLATILE | MEM_BLOCK)) != 0 || is_vec(u.ty) {
+                    arm0_eff = arm0_eff || !self.arm_barrier_free(pk, b, raw);
+                    continue;
+                }
+                u.a = self.val(u.a);
+                if !self.avail(u.a, k) {
+                    arm0_eff = arm0_eff || !self.arm_barrier_free(pk, b, raw);
+                    continue;
+                }
+                let safe_ld = self.safe_load(pk, b, u);
+                if !safe_ld && arm0_eff || !self.arm_load_clear(pk, b, x.start, i, u, safe_ld) {
+                    arm0_eff = arm0_eff || !self.arm_barrier_free(pk, b, raw);
+                    continue;
+                }
+                let word = view_word(b, u);
+                let kept = word || i as usize < self.acls.len() && self.acls[i as usize] == CL_FROZEN && u.a == raw.a;
+                let priv_ld = self.private(u);
+                let tag0 = ast::pick(kept || priv_ld, 0u8, tbaa(u) as u8);
+                let st0 = if kept {
+                    KEPT_STATE
+                } else if priv_ld {
+                    self.pstate
+                } else if tag0 as usize < TBAA_TAGS {
+                    unsafe self.tstate[tag0 as usize]
+                } else {
+                    self.tstate[0]
+                };
+                if self.recall(u.a, u.c, u.ty, st0, tag0) != VNONE || tag0 != 0 && tag0 < TBAA_COUNT_DELTA as u8 && self.recall(
+                    u.a,
+                    u.c,
+                    u.ty,
+                    self.tstate[0],
+                    0,
+                ) != VNONE {
+                    arm0_eff = arm0_eff || !self.arm_barrier_free(pk, b, raw);
+                    continue;
+                }
+                let mut align = u.aux & 15;
+                let mut tbaa_ok = true;
+                let mut bound_ok = true;
+                let mut any_eff = arm0_eff;
+                let mut all_ok = true;
+                for a in 1..narms {
+                    let y = b.blocks[arms[a] as usize];
+                    let mut found = NONE;
+                    let mut arm_eff = false;
+                    for j in y.start..y.start + (y.len - 1).min(COMMON_MAX) {
+                        if self.moved[j as usize] || self.repl[j as usize] != VNONE {
+                            continue;
+                        }
+                        let w = b.insts[j as usize];
+                        if w.op == O_LOAD && w.ty == u.ty && (w.aux & (MEM_VOLATILE | MEM_BLOCK)) == 0 && w.c == u.c && self.val(
+                            w.a,
+                        ) == u.a {
+                            if !safe_ld && arm_eff {
+                                break;
+                            }
+                            found = j;
+                            align = align.min(w.aux & 15);
+                            tbaa_ok = tbaa_ok && (w.aux & MEM_TBAA) == (u.aux & MEM_TBAA);
+                            bound_ok = bound_ok && (w.aux & (MEM_BOOL | MEM_RANGE)) == (u.aux & (MEM_BOOL | MEM_RANGE)) && w.b == u.b;
+                            any_eff = any_eff || arm_eff;
+                            break;
+                        }
+                        if self.inst_blocks_load(pk, b, w, u, safe_ld) {
+                            break;
+                        }
+                        arm_eff = arm_eff || !self.arm_barrier_free(pk, b, w);
+                        if !safe_ld && arm_eff {
+                            break;
+                        }
+                    }
+                    if found == NONE {
+                        all_ok = false;
+                        break;
+                    }
+                    twins[a] = found;
+                }
+                if !all_ok {
+                    arm0_eff = arm0_eff || !self.arm_barrier_free(pk, b, raw);
+                    continue;
+                }
+                let mut aux = align;
+                if tbaa_ok {
+                    aux |= u.aux & MEM_TBAA;
+                }
+                if bound_ok && !any_eff {
+                    aux |= u.aux & (MEM_BOOL | MEM_RANGE);
+                } else {
+                    u.b = VNONE;
+                }
+                u.aux = aux;
+                b.insts[i as usize] = u;
+                self.moved[i as usize] = true;
+                self.blk_of[i as usize] = k;
+                self.hoisted.push(k as u64 << 32 | i as u64);
+                for a in 1..narms {
+                    self.repl[twins[a] as usize] = i;
+                }
+                self.rewrote = true;
+                let rtag = ast::pick(kept || priv_ld, 0u8, tbaa(u) as u8);
+                let rst = if kept {
+                    KEPT_STATE
+                } else if priv_ld {
+                    self.pstate
+                } else if rtag as usize < TBAA_TAGS {
+                    unsafe self.tstate[rtag as usize]
+                } else {
+                    self.tstate[0]
+                };
+                self.remember(u.a, u.c, u.ty, i, rst, self.member(i) & term_mem, rtag);
+                continue;
+            }
+            let is_call0 = raw.op == O_CALL || raw.op == O_CALLIND || raw.op == O_ASM || raw.op == O_SYS;
+            if !pure_op(u.op) || u.op == O_ICONST || u.op == O_FCONST || u.op == O_WCONST || is_vec(u.ty) {
+                arm0_eff = arm0_eff || !self.arm_barrier_free(pk, b, raw);
+                arm0_call = arm0_call || is_call0;
                 continue;
             }
             let f = op_form(u.op);
             if f != F_UN && f != F_BIN && f != F_CMP && f != F_TRI && f != F_PTRADD {
+                arm0_eff = arm0_eff || !self.arm_barrier_free(pk, b, raw);
                 continue;
             }
             if lv::operand_a(f) {
@@ -10644,43 +11102,97 @@ extend Opt {
             if lv::operand_c(f) {
                 u.c = self.val(u.c);
             }
-            if lv::operand_a(f) && !self.avail(u.a, k) || lv::operand_b(f) && !self.avail(u.b, k) || lv::operand_c(f) && !self.avail(
-                u.c,
-                k,
-            ) || !(speculable(pk, b, u) || self.safe_shift(pk, b, u)) {
+            let avail_ok = (!lv::operand_a(f) || self.avail(u.a, k)) && (!lv::operand_b(f) || self.avail(u.b, k)) && (!lv::operand_c(
+                f,
+            ) || self.avail(u.c, k));
+            let is_div = u.op >= O_SDIV && u.op <= O_UREM;
+            let spec = speculable(pk, b, u) || self.safe_shift(pk, b, u) || self.safe_div_at(pk, b, u, NONE);
+            let trap_div = !spec && is_div;
+            if !avail_ok || is_div && cross_loop || !spec && !trap_div || trap_div && arm0_eff || is_div && arm0_call {
+                arm0_eff = arm0_eff || !self.arm_barrier_free(pk, b, raw);
                 continue;
             }
-            let mut twin = false;
-            for j in y.start..y.start + (y.len - 1).min(COMMON_MAX) {
-                let mut w = b.insts[j as usize];
-                if self.moved[j as usize] || w.op != u.op || w.ty != u.ty || w.aux != u.aux {
+            let h0 = value_hash(b, u);
+            if let Some(prev) = self.pure.get(&h0) {
+                if same_value(b, as_plain(b.insts[(*prev) as usize]), u) {
+                    arm0_eff = arm0_eff || !self.arm_barrier_free(pk, b, raw);
                     continue;
                 }
-                if lv::operand_a(f) {
-                    w.a = self.val(w.a);
+            }
+            let comm = u.op == O_ADD || u.op == O_MUL || u.op == O_AND || u.op == O_OR || u.op == O_XOR || u.op == O_FADD || u.op == O_FMUL;
+            let flag_aux = u.op == O_ADD || u.op == O_SUB || u.op == O_MUL || u.op == O_SHL || u.op == O_NEG || u.op == O_SDIV || u.op == O_UDIV || u.op == O_LSHR || u.op == O_CLZ || u.op == O_CTZ;
+            let mut merged_aux = u.aux;
+            let mut any_eff = arm0_eff;
+            let mut all_ok = true;
+            for a in 1..narms {
+                let y = b.blocks[arms[a] as usize];
+                let mut found = NONE;
+                let mut arm_eff = false;
+                let mut arm_call = false;
+                for j in y.start..y.start + (y.len - 1).min(COMMON_MAX) {
+                    if self.moved[j as usize] || self.repl[j as usize] != VNONE {
+                        continue;
+                    }
+                    let mut w = b.insts[j as usize];
+                    let aux_ok = if u.op == O_PTRADD {
+                        (w.aux & PTR_SCALE) == (u.aux & PTR_SCALE)
+                    } else if flag_aux {
+                        true
+                    } else {
+                        w.aux == u.aux
+                    };
+                    if w.op == u.op && w.ty == u.ty && aux_ok {
+                        if lv::operand_a(f) {
+                            w.a = self.val(w.a);
+                        }
+                        if lv::operand_b(f) {
+                            w.b = self.val(w.b);
+                        }
+                        if lv::operand_c(f) {
+                            w.c = self.val(w.c);
+                        }
+                        if w.a == u.a && w.b == u.b && w.c == u.c || comm && w.a == u.b && w.b == u.a && w.c == u.c {
+                            if trap_div && arm_eff || is_div && arm_call {
+                                break;
+                            }
+                            found = j;
+                            merged_aux &= w.aux;
+                            any_eff = any_eff || arm_eff;
+                            break;
+                        }
+                    }
+                    let wraw = b.insts[j as usize];
+                    arm_eff = arm_eff || !self.arm_barrier_free(pk, b, wraw);
+                    arm_call = arm_call || wraw.op == O_CALL || wraw.op == O_CALLIND || wraw.op == O_ASM || wraw.op == O_SYS;
+                    if trap_div && arm_eff || is_div && arm_call {
+                        break;
+                    }
                 }
-                if lv::operand_b(f) {
-                    w.b = self.val(w.b);
-                }
-                if lv::operand_c(f) {
-                    w.c = self.val(w.c);
-                }
-                if w.a == u.a && w.b == u.b && w.c == u.c {
-                    twin = true;
+                if found == NONE {
+                    all_ok = false;
                     break;
                 }
+                twins[a] = found;
             }
-            if !twin {
+            if !all_ok {
+                arm0_eff = arm0_eff || !self.arm_barrier_free(pk, b, raw);
                 continue;
+            }
+            if u.op == O_PTRADD {
+                u.aux = ast::pick(any_eff, u.aux & PTR_SCALE, merged_aux);
+            } else if flag_aux {
+                u.aux = ast::pick(any_eff, 0u16, merged_aux);
             }
             b.insts[i as usize] = u;
             self.moved[i as usize] = true;
             self.blk_of[i as usize] = k;
             self.hoisted.push(k as u64 << 32 | i as u64);
-            // In `k`'s scope now: the second side's numbers to it in this walk (no loop hoisting: its
-            // operands may move later in the walk).
-            let h = value_hash(b, u);
-            self.enter(LOG_PURE, h, i);
+            for a in 1..narms {
+                self.repl[twins[a] as usize] = i;
+            }
+            self.rewrote = true;
+            // In `k`'s scope now: later instructions in every arm see it in this walk.
+            self.enter(LOG_PURE, value_hash(b, u), i);
         }
     }
 
@@ -18777,6 +19289,8 @@ extend Opt {
                         }
                     }
                     t = jump(e);
+                } else {
+                    self.hoist_common(pk, b, k, t);
                 }
             }
             // A jump to a block that only returns returns here: a call before it becomes a sibling call, and
@@ -24516,7 +25030,18 @@ extend Opt {
         }
         // On a hash collision the newer entry shadows the older: either is correct.
         self.enter(LOG_PURE, h, i);
-        return self.inner[k as usize] != NONE && self.hoist(pk, b, k, i, false, false, false);
+        if self.inner[k as usize] != NONE && self.hoist(pk, b, k, i, false, false, false) {
+            if t.op >= O_SDIV && t.op <= O_UREM && !(self.inner[k as usize] == k && self.preh[k as usize] == self.blk_of[i as usize] && self.runs_first_pure(
+                pk,
+                b,
+                k,
+                i,
+            )) {
+                b.insts[i as usize] = unguarded(b.insts[i as usize]);
+            }
+            return true;
+        }
+        return false;
     }
 
     // Division `i` of a scalar float by a power of 2 whose reciprocal is a normal number: in place, the
@@ -27072,7 +27597,8 @@ extend Opt {
         // or a symbol's address is one (`live::remat_inst`): an inlined check's panic arguments.
         let tls = tls_addr(pk, b, t);
         let konst = t.op == O_ICONST || t.op == O_FCONST || t.op == O_WCONST || t.op == O_SLOTADDR || t.op == O_SYMADDR && !tls;
-        if !load && !konst && !tls && !speculable(pk, b, t) {
+        let div_op = t.op >= O_SDIV && t.op <= O_UREM;
+        if !load && !konst && !tls && !div_op && !speculable(pk, b, t) {
             return false;
         }
         let mut target = k;
@@ -27095,8 +27621,22 @@ extend Opt {
             ) as u16 | 1)) != 0) && !self.fields_apart(pk, b, h, t, cls) || !self.invariant(t, h) {
                 break;
             }
-            target = self.preh[h as usize];
-            if one {
+            let p = self.preh[h as usize];
+            let mut stop = one;
+            if div_op {
+                if (b.blocks[target as usize].flags & BLOCK_RARE) != 0 {
+                    break;
+                }
+                if !self.safe_div_at(pk, b, t, self.ub_end[p as usize]) {
+                    if target == k && k == h && self.runs_first_pure(pk, b, k, i) {
+                        stop = true;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            target = p;
+            if stop {
                 break;
             }
         }
@@ -27280,6 +27820,24 @@ extend Opt {
         for j in b.blocks[k as usize].start..i {
             let op = b.insts[j as usize].op;
             if op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_SYS || op >= O_SDIV && op <= O_UREM || op == O_VAARG {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether instruction `i` of loop header `k` executes on every entry into the loop before any trap,
+    // exit, call, or side effect (strictly stronger than `runs_first`: also rejects stores and faulting
+    // loads, so a trapping division may move to `k`'s preheader without reordering traps or effects).
+    fn runs_first_pure(self: &Self, pk: &Package, b: &Body, k: u32, i: u32) bool {
+        if self.inner[k as usize] != k {
+            return false;
+        }
+        for j in b.blocks[k as usize].start..i {
+            if self.moved[j as usize] || self.repl[j as usize] != VNONE {
+                continue;
+            }
+            if !self.arm_barrier_free(pk, b, b.insts[j as usize]) {
                 return false;
             }
         }

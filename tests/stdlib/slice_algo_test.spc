@@ -951,3 +951,564 @@ fn powersort_natural_runs_stay_stable_and_adaptive() {
         assert(prev.key < cur.key || prev.key == cur.key && prev.pos < cur.pos, "powersort in-place stability");
     }
 }
+
+const SIMD_TEST_SIZES: [usize; 25] = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    7,
+    8,
+    9,
+    15,
+    16,
+    17,
+    31,
+    32,
+    33,
+    47,
+    48,
+    63,
+    64,
+    65,
+    66,
+    127,
+    129,
+    511,
+    513,
+];
+
+fn verify_int_slice_algos<T: Ord + Copy + Clone>(orig: &Vector<T>, tag: str) {
+    let n = orig.len();
+    let mut want = orig.clone();
+    // Closure comparator bypasses SIMD and radix dispatch to serve as an independent oracle.
+    want.sort_by(|a: &T, b: &T| a.cmp(b));
+
+    let mut a = orig.clone();
+    a.sort();
+    assert(a.len() == n, tag);
+    for i in 0..n {
+        assert(a.at(i).cmp(want.at(i)) == 0, tag);
+    }
+    assert(a.is_sorted(), tag);
+
+    // Flipping any strictly ordered adjacent pair must make is_sorted return false.
+    if n >= 2 {
+        let probes: [usize; 4] = [0, n / 4, n / 2, n - 2];
+        for p in probes {
+            if p + 1 < n && a.at(p).cmp(a.at(p + 1)) < 0 {
+                a.swap(p, p + 1);
+                assert(!a.is_sorted(), tag);
+                a.swap(p, p + 1);
+            }
+        }
+    }
+
+    let mut b = orig.clone();
+    b.sort_stable();
+    for i in 0..n {
+        assert(b.at(i).cmp(want.at(i)) == 0, tag);
+    }
+
+    let mut c = orig.clone();
+    c.sort_stable_in_place();
+    for i in 0..n {
+        assert(c.at(i).cmp(want.at(i)) == 0, tag);
+    }
+
+    if n > 0 {
+        let ks: [usize; 4] = [
+            0,
+            if n > 1 {
+                1
+            } else {
+                0
+            },
+            n / 2,
+            n - 1,
+        ];
+        for k in ks {
+            let mut s = orig.clone();
+            s.as_mut_slice().select_nth_unstable(k);
+            assert(s.at(k).cmp(want.at(k)) == 0, tag);
+            for i in 0..k {
+                assert(s.at(i).cmp(s.at(k)) <= 0, tag);
+            }
+            for i in k + 1..n {
+                assert(s.at(i).cmp(s.at(k)) >= 0, tag);
+            }
+            s.sort_by(|x: &T, y: &T| x.cmp(y));
+            for i in 0..n {
+                assert(s.at(i).cmp(want.at(i)) == 0, tag);
+            }
+        }
+    }
+}
+
+fn fill_pattern_u64(kind: u32, n: usize, seed: u64) Vector<u64> {
+    let mut rng = random::Pcg32::new(seed, 19);
+    let mut v = Vector::<u64>::with_capacity(n);
+    for i in 0..n {
+        let r0 = rng.next_u32() as u64;
+        let r1 = rng.next_u32() as u64;
+        let x: u64 = switch kind {
+            0 => r0 << 32 | r1,
+            1 => i as u64,
+            2 => (n - i) as u64,
+            3 => 0x5555_5555_5555_5555,
+            _ => switch rng.next_u32() % 4 {
+                0 => 0,
+                1 => 1,
+                2 => 0x8000_0000_0000_0000,
+                _ => u64::MAX,
+            },
+        };
+        v.push(x);
+    }
+    return v;
+}
+
+@test
+fn simd_sort_select_is_sorted_all_integer_types() {
+    for n in SIMD_TEST_SIZES {
+        for kind in 0..5u32 {
+            let raw = fill_pattern_u64(kind, n, 1000 + n as u64 * 13 + kind as u64);
+
+            let mut v_i8 = Vector::<i8>::with_capacity(n);
+            let mut v_u8 = Vector::<u8>::with_capacity(n);
+            let mut v_i16 = Vector::<i16>::with_capacity(n);
+            let mut v_u16 = Vector::<u16>::with_capacity(n);
+            let mut v_i32 = Vector::<i32>::with_capacity(n);
+            let mut v_u32 = Vector::<u32>::with_capacity(n);
+            let mut v_i64 = Vector::<i64>::with_capacity(n);
+            let mut v_u64 = Vector::<u64>::with_capacity(n);
+            let mut v_isize = Vector::<isize>::with_capacity(n);
+            let mut v_usize = Vector::<usize>::with_capacity(n);
+
+            for i in 0..n {
+                let x = *raw.at(i);
+                // Mix extreme boundary values in pattern 4 and random pattern 0.
+                let b8: u8 = if kind == 4 && i % 5 == 0 {
+                    0x80
+                } else if kind == 4 && i % 5 == 1 {
+                    0x7F
+                } else {
+                    (x & 0xFF) as u8
+                };
+                let b16: u16 = if kind == 4 && i % 5 == 0 {
+                    0x8000
+                } else if kind == 4 && i % 5 == 1 {
+                    0x7FFF
+                } else {
+                    (x & 0xFFFF) as u16
+                };
+                let b32: u32 = if kind == 4 && i % 5 == 0 {
+                    0x8000_0000
+                } else if kind == 4 && i % 5 == 1 {
+                    0x7FFF_FFFF
+                } else {
+                    (x & 0xFFFF_FFFF) as u32
+                };
+                v_i8.push(b8 as i8);
+                v_u8.push(b8);
+                v_i16.push(b16 as i16);
+                v_u16.push(b16);
+                v_i32.push(b32 as i32);
+                v_u32.push(b32);
+                v_i64.push(x as i64);
+                v_u64.push(x);
+                v_isize.push(x as isize);
+                v_usize.push(x as usize);
+            }
+
+            verify_int_slice_algos(&v_i8, "i8");
+            verify_int_slice_algos(&v_u8, "u8");
+            verify_int_slice_algos(&v_i16, "i16");
+            verify_int_slice_algos(&v_u16, "u16");
+            verify_int_slice_algos(&v_i32, "i32");
+            verify_int_slice_algos(&v_u32, "u32");
+            verify_int_slice_algos(&v_i64, "i64");
+            verify_int_slice_algos(&v_u64, "u64");
+            verify_int_slice_algos(&v_isize, "isize");
+            verify_int_slice_algos(&v_usize, "usize");
+        }
+    }
+}
+
+fn verify_f32_bit_exact(orig: &Vector<f32>) {
+    let n = orig.len();
+    let mut want = orig.clone();
+    want.sort_by(|a: &f32, b: &f32| a.cmp(b));
+
+    let mut a = orig.clone();
+    a.sort();
+    for i in 0..n {
+        assert(a.at(i).to_bits() == want.at(i).to_bits(), "f32 sort bit-exact");
+    }
+    assert(a.is_sorted(), "f32 is_sorted true");
+    if n >= 2 {
+        for p in [0usize, n / 3, n / 2, n - 2] {
+            if p + 1 < n && a.at(p).cmp(a.at(p + 1)) < 0 {
+                a.swap(p, p + 1);
+                assert(!a.is_sorted(), "f32 is_sorted false on inversion");
+                a.swap(p, p + 1);
+            }
+        }
+    }
+
+    let mut b = orig.clone();
+    b.sort_stable();
+    for i in 0..n {
+        assert(b.at(i).to_bits() == want.at(i).to_bits(), "f32 sort_stable bit-exact");
+    }
+
+    let mut c = orig.clone();
+    c.sort_stable_in_place();
+    for i in 0..n {
+        assert(c.at(i).to_bits() == want.at(i).to_bits(), "f32 sort_stable_in_place bit-exact");
+    }
+
+    if n > 0 {
+        for k in [0usize, n / 2, n - 1] {
+            let mut s = orig.clone();
+            s.as_mut_slice().select_nth_unstable(k);
+            assert(s.at(k).to_bits() == want.at(k).to_bits(), "f32 select_nth_unstable bit-exact");
+            for i in 0..k {
+                assert(s.at(i).cmp(s.at(k)) <= 0, "f32 select lo");
+            }
+            for i in k + 1..n {
+                assert(s.at(i).cmp(s.at(k)) >= 0, "f32 select hi");
+            }
+            s.sort_by(|x: &f32, y: &f32| x.cmp(y));
+            for i in 0..n {
+                assert(s.at(i).to_bits() == want.at(i).to_bits(), "f32 select perm bit-exact");
+            }
+        }
+    }
+}
+
+fn verify_f64_bit_exact(orig: &Vector<f64>) {
+    let n = orig.len();
+    let mut want = orig.clone();
+    want.sort_by(|a: &f64, b: &f64| a.cmp(b));
+
+    let mut a = orig.clone();
+    a.sort();
+    for i in 0..n {
+        assert(a.at(i).to_bits() == want.at(i).to_bits(), "f64 sort bit-exact");
+    }
+    assert(a.is_sorted(), "f64 is_sorted true");
+    if n >= 2 {
+        for p in [0usize, n / 3, n / 2, n - 2] {
+            if p + 1 < n && a.at(p).cmp(a.at(p + 1)) < 0 {
+                a.swap(p, p + 1);
+                assert(!a.is_sorted(), "f64 is_sorted false on inversion");
+                a.swap(p, p + 1);
+            }
+        }
+    }
+
+    let mut b = orig.clone();
+    b.sort_stable();
+    for i in 0..n {
+        assert(b.at(i).to_bits() == want.at(i).to_bits(), "f64 sort_stable bit-exact");
+    }
+
+    let mut c = orig.clone();
+    c.sort_stable_in_place();
+    for i in 0..n {
+        assert(c.at(i).to_bits() == want.at(i).to_bits(), "f64 sort_stable_in_place bit-exact");
+    }
+
+    if n > 0 {
+        for k in [0usize, n / 2, n - 1] {
+            let mut s = orig.clone();
+            s.as_mut_slice().select_nth_unstable(k);
+            assert(s.at(k).to_bits() == want.at(k).to_bits(), "f64 select_nth_unstable bit-exact");
+            for i in 0..k {
+                assert(s.at(i).cmp(s.at(k)) <= 0, "f64 select lo");
+            }
+            for i in k + 1..n {
+                assert(s.at(i).cmp(s.at(k)) >= 0, "f64 select hi");
+            }
+            s.sort_by(|x: &f64, y: &f64| x.cmp(y));
+            for i in 0..n {
+                assert(s.at(i).to_bits() == want.at(i).to_bits(), "f64 select perm bit-exact");
+            }
+        }
+    }
+}
+
+@test
+fn simd_float_total_order_bit_exact() {
+    let f32_edges: [u32; 16] = [
+        0xFFFF_FFFF, // -NaN max payload
+        0xFFC0_0001, // -qNaN
+        0xFF80_0001, // -sNaN
+        0xFF80_0000, // -Inf
+        0xFF7F_FFFF, // -f32::MAX
+        0xBF80_0000, // -1.0
+        0x8000_0001, // -subnormal min
+        0x8000_0000, // -0.0
+        0x0000_0000, // +0.0
+        0x0000_0001, // +subnormal min
+        0x3F80_0000, // +1.0
+        0x7F7F_FFFF, // +f32::MAX
+        0x7F80_0000, // +Inf
+        0x7F80_0001, // +sNaN
+        0x7FC0_0001, // +qNaN
+        0x7FFF_FFFF, // +NaN max payload
+    ];
+    let f64_edges: [u64; 16] = [
+        0xFFFF_FFFF_FFFF_FFFF, // -NaN max payload
+        0xFFF8_0000_0000_0001, // -qNaN
+        0xFFF0_0000_0000_0001, // -sNaN
+        0xFFF0_0000_0000_0000, // -Inf
+        0xFFEF_FFFF_FFFF_FFFF, // -f64::MAX
+        0xBFF0_0000_0000_0000, // -1.0
+        0x8000_0000_0000_0001, // -subnormal min
+        0x8000_0000_0000_0000, // -0.0
+        0x0000_0000_0000_0000, // +0.0
+        0x0000_0000_0000_0001, // +subnormal min
+        0x3FF0_0000_0000_0000, // +1.0
+        0x7FEF_FFFF_FFFF_FFFF, // +f64::MAX
+        0x7FF0_0000_0000_0000, // +Inf
+        0x7FF0_0000_0000_0001, // +sNaN
+        0x7FF8_0000_0000_0001, // +qNaN
+        0x7FFF_FFFF_FFFF_FFFF, // +NaN max payload
+    ];
+
+    // Explicit -0.0 vs +0.0 order check across SIMD is_sorted and sort.
+    let mut z32: [f32; 8] = [
+        f32::from_bits(0x0000_0000),
+        f32::from_bits(0x8000_0000),
+        f32::from_bits(0x0000_0000),
+        f32::from_bits(0x8000_0000),
+        1.0,
+        -1.0,
+        f32::from_bits(0x7FC0_0001),
+        f32::from_bits(0xFFC0_0001),
+    ];
+    assert(!z32[0..].is_sorted(), "f32 +0.0 before -0.0 is not sorted");
+    z32[0..].sort();
+    assert(z32[0..].is_sorted(), "f32 sorted after sort");
+    assert(z32[0].to_bits() == 0xFFC0_0001, "f32 -NaN first");
+    assert(z32[2].to_bits() == 0x8000_0000 && z32[3].to_bits() == 0x8000_0000, "f32 -0.0 before +0.0");
+    assert(z32[4].to_bits() == 0x0000_0000 && z32[5].to_bits() == 0x0000_0000, "f32 +0.0 after -0.0");
+    assert(z32[7].to_bits() == 0x7FC0_0001, "f32 +NaN last");
+
+    let mut z64: [f64; 6] = [
+        f64::from_bits(0x0000_0000_0000_0000),
+        f64::from_bits(0x8000_0000_0000_0000),
+        1.0,
+        -1.0,
+        f64::from_bits(0x7FF8_0000_0000_0001),
+        f64::from_bits(0xFFF8_0000_0000_0001),
+    ];
+    assert(!z64[0..].is_sorted(), "f64 +0.0 before -0.0 is not sorted");
+    z64[0..].sort();
+    assert(z64[0..].is_sorted(), "f64 sorted after sort");
+    assert(z64[0].to_bits() == 0xFFF8_0000_0000_0001, "f64 -NaN first");
+    assert(z64[2].to_bits() == 0x8000_0000_0000_0000, "f64 -0.0 before +0.0");
+    assert(z64[3].to_bits() == 0x0000_0000_0000_0000, "f64 +0.0 after -0.0");
+    assert(z64[5].to_bits() == 0x7FF8_0000_0000_0001, "f64 +NaN last");
+
+    let mut rng = random::Pcg32::new(4242, 7);
+    for n in [0usize, 1, 2, 3, 4, 8, 15, 16, 17, 31, 32, 33, 64, 65, 130, 511, 513, 600] {
+        let mut v32 = Vector::<f32>::with_capacity(n);
+        let mut v64 = Vector::<f64>::with_capacity(n);
+        for i in 0..n {
+            if i % 3 == 0 {
+                let idx = rng.next_u32() as usize % 16;
+                v32.push(f32::from_bits(f32_edges[idx]));
+                v64.push(f64::from_bits(f64_edges[idx]));
+            } else {
+                let bits32 = rng.next_u32();
+                let bits64 = rng.next_u32() as u64 << 32 | rng.next_u32() as u64;
+                v32.push(f32::from_bits(bits32));
+                v64.push(f64::from_bits(bits64));
+            }
+        }
+        verify_f32_bit_exact(&v32);
+        verify_f64_bit_exact(&v64);
+    }
+}
+
+const fn ctfe_sort_i32_40() ([i32; 40], bool, bool) {
+    let mut a: [i32; 40] = [
+        19,
+        -5,
+        42,
+        0,
+        i32::MAX,
+        i32::MIN,
+        7,
+        7,
+        -100,
+        3,
+        11,
+        2,
+        -1,
+        88,
+        15,
+        -42,
+        9,
+        4,
+        6,
+        1,
+        -7,
+        100,
+        50,
+        -50,
+        25,
+        -25,
+        12,
+        -12,
+        8,
+        -8,
+        33,
+        -33,
+        14,
+        -14,
+        21,
+        -21,
+        0,
+        5,
+        -3,
+        18,
+    ];
+    let before = a[0..].is_sorted();
+    a[0..].sort();
+    let after = a[0..].is_sorted();
+    return (a, before, after);
+}
+
+const fn ctfe_sort_u8_80() ([u8; 80], bool) {
+    let mut a: [u8; 80] = [0; 80];
+    let mut x: u32 = 17;
+    for i in 0..80usize {
+        x = x.wrapping_mul(1103515245).wrapping_add(12345);
+        a[i] = (x >> 16 & 0xFF) as u8;
+    }
+    a[0] = 255;
+    a[79] = 0;
+    a[0..].sort();
+    return (a, a[0..].is_sorted());
+}
+
+const fn ctfe_sort_i64_24() ([i64; 24], bool) {
+    let mut a: [i64; 24] = [
+        10,
+        -10,
+        i64::MAX,
+        i64::MIN,
+        0,
+        1,
+        -1,
+        50,
+        -50,
+        2,
+        -2,
+        100,
+        -100,
+        7,
+        7,
+        -7,
+        3,
+        -3,
+        42,
+        -42,
+        999,
+        -999,
+        5,
+        -5,
+    ];
+    a[0..].sort();
+    return (a, a[0..].is_sorted());
+}
+
+const fn ctfe_sort_f32_12() ([f32; 12], bool) {
+    let mut a: [f32; 12] = [
+        3.5,
+        f32::from_bits(0x0000_0000),
+        -2.25,
+        f32::from_bits(0x8000_0000),
+        1.0,
+        -100.0,
+        f32::from_bits(0x0000_0001),
+        f32::from_bits(0x8000_0001),
+        0.5,
+        -0.5,
+        10.0,
+        -10.0,
+    ];
+    a[0..].sort();
+    return (a, a[0..].is_sorted());
+}
+
+const fn ctfe_sort_f64_10() ([f64; 10], bool) {
+    let mut a: [f64; 10] = [
+        f64::from_bits(0x0000_0000_0000_0000),
+        f64::from_bits(0x8000_0000_0000_0000),
+        -5.0,
+        5.0,
+        1.25,
+        -1.25,
+        f64::from_bits(0x0000_0000_0000_0001),
+        f64::from_bits(0x8000_0000_0000_0001),
+        0.25,
+        -0.25,
+    ];
+    a[0..].sort();
+    return (a, a[0..].is_sorted());
+}
+
+const CTFE_I32: ([i32; 40], bool, bool) = ctfe_sort_i32_40();
+const CTFE_U8: ([u8; 80], bool) = ctfe_sort_u8_80();
+const CTFE_I64: ([i64; 24], bool) = ctfe_sort_i64_24();
+const CTFE_F32: ([f32; 12], bool) = ctfe_sort_f32_12();
+const CTFE_F64: ([f64; 10], bool) = ctfe_sort_f64_10();
+
+@test
+fn simd_sort_and_is_sorted_in_comptime() {
+    assert(!CTFE_I32.1, "ctfe i32 unsorted before");
+    assert(CTFE_I32.2, "ctfe i32 sorted after");
+    assert(CTFE_I32.0[0] == i32::MIN && CTFE_I32.0[39] == i32::MAX, "ctfe i32 extremes");
+    for i in 1..40usize {
+        assert(CTFE_I32.0[i - 1] <= CTFE_I32.0[i], "ctfe i32 order");
+    }
+
+    assert(CTFE_U8.1, "ctfe u8 sorted");
+    assert(CTFE_U8.0[0] == 0 && CTFE_U8.0[79] == 255, "ctfe u8 extremes");
+    for i in 1..80usize {
+        assert(CTFE_U8.0[i - 1] <= CTFE_U8.0[i], "ctfe u8 order");
+    }
+
+    assert(CTFE_I64.1, "ctfe i64 sorted");
+    assert(CTFE_I64.0[0] == i64::MIN && CTFE_I64.0[23] == i64::MAX, "ctfe i64 extremes");
+    for i in 1..24usize {
+        assert(CTFE_I64.0[i - 1] <= CTFE_I64.0[i], "ctfe i64 order");
+    }
+
+    assert(CTFE_F32.1, "ctfe f32 sorted");
+    assert(
+        CTFE_F32.0[4].to_bits() == 0x8000_0001 && CTFE_F32.0[5].to_bits() == 0x8000_0000,
+        "ctfe f32 -subnormal < -0.0",
+    );
+    assert(
+        CTFE_F32.0[6].to_bits() == 0x0000_0000 && CTFE_F32.0[7].to_bits() == 0x0000_0001,
+        "ctfe f32 +0.0 < +subnormal",
+    );
+
+    assert(CTFE_F64.1, "ctfe f64 sorted");
+    assert(
+        CTFE_F64.0[3].to_bits() == 0x8000_0000_0000_0001 && CTFE_F64.0[4].to_bits() == 0x8000_0000_0000_0000,
+        "ctfe f64 -subnormal < -0.0",
+    );
+    assert(
+        CTFE_F64.0[5].to_bits() == 0x0000_0000_0000_0000 && CTFE_F64.0[6].to_bits() == 0x0000_0000_0000_0001,
+        "ctfe f64 +0.0 < +subnormal",
+    );
+}

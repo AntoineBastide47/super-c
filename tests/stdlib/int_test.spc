@@ -778,6 +778,20 @@ fn to_string_every_radix() {
     assert(hex.as_str() == "-ff");
     let mx = u128::max().to_string();
     assert(mx.as_str() == "340282366920938463463374607431768211455");
+    assert(UInt::<1>::zero().to_string().as_str() == "0");
+    assert(UInt::<1>::max().to_string().as_str() == "1");
+    assert(UInt::<64>::max().to_string().as_str() == "18446744073709551615");
+    assert(UInt::<65>::max().to_string().as_str() == "36893488147419103231");
+    // Multi-chunk 10^19 boundaries with zero-padded interior chunks.
+    let p19 = u256::from_u64(10000000000000000000);
+    assert((p19 - 1).to_string().as_str() == "9999999999999999999");
+    assert(p19.to_string().as_str() == "10000000000000000000");
+    assert((p19 + 1).to_string().as_str() == "10000000000000000001");
+    let p38 = p19 * p19;
+    assert((p38 - 1).to_string().as_str() == "99999999999999999999999999999999999999");
+    assert(p38.to_string().as_str() == "100000000000000000000000000000000000000");
+    assert((p38 + 5).to_string().as_str() == "100000000000000000000000000000000000005");
+    assert(u256::from_str((p38 + 5).to_string().as_str()) == Some(p38 + 5));
 }
 
 // The built-in integers' bit counts, packed as trailing * 10000 + leading * 100 + ones so one compare

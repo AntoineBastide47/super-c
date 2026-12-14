@@ -38,8 +38,11 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
 
 ## Backend Table (`std/simd/backend/<arch>.spc`)
 
-- Loaded lazily by `loader::load_prelude` only when the build has features and a module names
-  vectors (`Ast.names_vectors`), so non-vector programs pay nothing. Emits no unit of its own.
+- Loaded lazily by `loader::load_prelude` only when the build has features and a non-prelude module
+  names vectors or calls the SIMD-accelerated slice routines (`.sort`, `.is_sorted`, `.sort_stable`,
+  `.sort_stable_in`, `.sort_stable_in_place`, `.select_nth_unstable`), recorded in
+  `Ast.names_vectors` (`Package::names_vectors` skips prelude modules), so non-vector, non-sorting
+  programs pay nothing. Emits no unit of its own.
 - `build_simd_table` collects `@simd_impl` entries sorted by `(key, -feature_count, decl)` and
   rejects duplicate `(key, feature_set)` entries. Key encodes `(op, lane_ty, res_ty, lanes)`.
 

@@ -28428,3 +28428,396 @@ b0(v0: i32):
         same_result(&before, &after, "vec_id", a, x);
     }
 }
+
+// `hoist_common` hoists identical integer divisions when guaranteed to run before any effect in both
+// arms or when `safe_div_at` proves no trap (`d > 0`), and keeps trapping divisions in place past stores
+// or when `sdiv` can still overflow (`INT_MIN / -1`).
+@test
+fn hoist_common_division_and_trap_safety() {
+    let lir = M"(lir ptr 8
+sym @div_both_arms fn global noinline
+sym @div_after_store_blocked fn global noinline
+sym @sdiv_safe_after_store fn global noinline
+sym @sdiv_neg1_unsafe_blocked fn global noinline
+sym @drv_store_blocked fn global
+sym @drv_sdiv_safe fn global
+sym @drv_sdiv_neg1 fn global
+fn @div_both_arms
+  sig (i8, i64, i64) -> i64
+b0(v0: i8, v1: i64, v2: i64):
+  br v0, b1, b2
+b1:
+  v3 = udiv.i64 v1, v2
+  v4 = iconst.i64 1
+  v5 = add.i64 v3, v4
+  ret v5
+b2:
+  v6 = udiv.i64 v1, v2
+  v7 = iconst.i64 3
+  v8 = mul.i64 v6, v7
+  ret v8
+fn @div_after_store_blocked
+  sig (i8, ptr, i64, i64) -> i64
+b0(v0: i8, v1: ptr, v2: i64, v3: i64):
+  br v0, b1, b2
+b1:
+  v4 = iconst.i64 7
+  store v4, v1 align 3
+  v5 = udiv.i64 v2, v3
+  v6 = iconst.i64 1
+  v7 = add.i64 v5, v6
+  ret v7
+b2:
+  v8 = udiv.i64 v2, v3
+  v9 = iconst.i64 3
+  v10 = mul.i64 v8, v9
+  ret v10
+fn @sdiv_safe_after_store
+  sig (i8, ptr, i64, i64) -> i64
+b0(v0: i8, v1: ptr, v2: i64, v3: i64):
+  v4 = iconst.i64 0
+  v5 = icmp.sle v3, v4
+  br v5, b1, b2
+b1:
+  ret v4
+b2:
+  br v0, b3, b4
+b3:
+  v6 = iconst.i64 1
+  store v6, v1 align 3
+  v7 = sdiv.i64 v2, v3
+  v8 = add.i64 v7, v6
+  ret v8
+b4:
+  v9 = iconst.i64 2
+  store v9, v1 align 3
+  v10 = sdiv.i64 v2, v3
+  v11 = iconst.i64 3
+  v12 = mul.i64 v10, v11
+  ret v12
+fn @sdiv_neg1_unsafe_blocked
+  sig (i8, ptr, i64, i64) -> i64
+b0(v0: i8, v1: ptr, v2: i64, v3: i64):
+  v4 = iconst.i64 0
+  v5 = icmp.eq v3, v4
+  br v5, b1, b2
+b1:
+  ret v4
+b2:
+  br v0, b3, b4
+b3:
+  v6 = iconst.i64 1
+  store v6, v1 align 3
+  v7 = sdiv.i64 v2, v3
+  v8 = add.i64 v7, v6
+  ret v8
+b4:
+  v9 = sdiv.i64 v2, v3
+  v10 = iconst.i64 3
+  v11 = mul.i64 v9, v10
+  ret v11
+fn @drv_store_blocked
+  sig (i8, i64, i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i8, v1: i64, v2: i64):
+  v3 = slotaddr s0
+  v4 = call.i64 @div_after_store_blocked(v0, v3, v1, v2) : (i8, ptr, i64, i64) -> i64
+  ret v4
+fn @drv_sdiv_safe
+  sig (i8, i64, i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i8, v1: i64, v2: i64):
+  v3 = slotaddr s0
+  v4 = call.i64 @sdiv_safe_after_store(v0, v3, v1, v2) : (i8, ptr, i64, i64) -> i64
+  ret v4
+fn @drv_sdiv_neg1
+  sig (i8, i64, i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i8, v1: i64, v2: i64):
+  v3 = slotaddr s0
+  v4 = call.i64 @sdiv_neg1_unsafe_blocked(v0, v3, v1, v2) : (i8, ptr, i64, i64) -> i64
+  ret v4
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    let t_both = text_of(&after, "div_both_arms");
+    assert(count_of(&t_both, "udiv.i64") == 1, t_both.as_str());
+    let t_blk = text_of(&after, "div_after_store_blocked");
+    assert(count_of(&t_blk, "udiv.i64") == 2, t_blk.as_str());
+    let t_safe = text_of(&after, "sdiv_safe_after_store");
+    assert(count_of(&t_safe, "sdiv.i64") == 1, t_safe.as_str());
+    let t_neg1 = text_of(&after, "sdiv_neg1_unsafe_blocked");
+    assert(count_of(&t_neg1, "sdiv.i64") == 2, t_neg1.as_str());
+    let a1: []u64 = [1, 42, 6];
+    let a0: []u64 = [0, 42, 6];
+    let az: []u64 = [1, 42, 0];
+    same_result(&before, &after, "div_both_arms", a1, 8);
+    same_result(&before, &after, "div_both_arms", a0, 21);
+    same_panic(&before, &after, "div_both_arms", az);
+    same_result(&before, &after, "drv_store_blocked", a1, 8);
+    same_result(&before, &after, "drv_store_blocked", a0, 21);
+    same_panic(&before, &after, "drv_store_blocked", az);
+    let s_pos: []u64 = [1, 0x8000000000000000, 2];
+    let s_neg: []u64 = [1, 0x8000000000000000, 0xffffffffffffffff];
+    same_result(&before, &after, "drv_sdiv_safe", s_pos, 0xc000000000000001);
+    same_result(&before, &after, "drv_sdiv_safe", s_neg, 0);
+    same_result(&before, &after, "drv_sdiv_neg1", a1, 8);
+    same_panic(&before, &after, "drv_sdiv_neg1", s_neg);
+}
+
+// Loop hoisting (`Opt::hoist`) lifts invariant divisions when proved safe at the preheader (`ub_end`)
+// or guaranteed to run first in the loop header, and keeps divisions whose guard is inside the loop.
+@test
+fn hoist_division_out_of_loops_with_watermark_safety() {
+    let lir = M"(lir ptr 8
+sym @licm_udiv_before fn global noinline
+sym @licm_udiv_inside fn global noinline
+sym @licm_sdiv_pos_before fn global noinline
+sym @licm_udiv_header_first fn global noinline
+fn @licm_udiv_before
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = icmp.eq v2, v3
+  br v4, b1, b2
+b1:
+  ret v3
+b2:
+  jmp b3(v3, v3)
+b3(v5: i64, v6: i64):
+  v7 = icmp.ult v5, v0
+  br v7, b4, b5
+b4:
+  v8 = udiv.i64 v1, v2
+  v9 = add.i64 v6, v8
+  v10 = iconst.i64 1
+  v11 = add.i64 v5, v10
+  jmp b3(v11, v9)
+b5:
+  ret v6
+fn @licm_udiv_inside
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  jmp b1(v3, v3)
+b1(v4: i64, v5: i64):
+  v6 = icmp.ult v4, v0
+  br v6, b2, b5
+b2:
+  v7 = icmp.ne v2, v3
+  br v7, b3, b4(v5)
+b3:
+  v8 = udiv.i64 v1, v2
+  v9 = add.i64 v5, v8
+  jmp b4(v9)
+b4(v10: i64):
+  v11 = iconst.i64 1
+  v12 = add.i64 v4, v11
+  jmp b1(v12, v10)
+b5:
+  ret v5
+fn @licm_sdiv_pos_before
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = icmp.sle v2, v3
+  br v4, b1, b2
+b1:
+  ret v3
+b2:
+  jmp b3(v3, v3)
+b3(v5: i64, v6: i64):
+  v7 = icmp.ult v5, v0
+  br v7, b4, b5
+b4:
+  v8 = sdiv.i64 v1, v2
+  v9 = add.i64 v6, v8
+  v10 = iconst.i64 1
+  v11 = add.i64 v5, v10
+  jmp b3(v11, v9)
+b5:
+  ret v6
+fn @licm_udiv_header_first
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  jmp b1(v3, v3)
+b1(v4: i64, v5: i64):
+  v6 = udiv.i64 v1, v2
+  v7 = add.i64 v5, v6
+  v8 = iconst.i64 1
+  v9 = add.i64 v4, v8
+  v10 = icmp.ult v9, v0
+  br v10, b1(v9, v7), b2
+b2:
+  ret v7
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    // Helper: check whether `op` lives inside a back-edge loop block of `name`.
+    let in_loop_op = |p: &Package, name: str, op: u8| {
+        let bf = body_of(p, name);
+        let mut hit = false;
+        for k in 0..bf.blocks.len() {
+            let bk = bf.blocks[k];
+            let mut has = false;
+            for i in bk.start..bk.start + bk.len {
+                if bf.insts[i as usize].op == op {
+                    has = true;
+                }
+            }
+            if !has {
+                continue;
+            }
+            // Check if block `k` can reach itself via a back-edge (target <= k).
+            for m in k..bf.blocks.len() {
+                let tm = bf.insts[(bf.blocks[m].start + bf.blocks[m].len - 1) as usize];
+                if tm.op == O_JMP && bf.edge_target(tm.a) as usize <= k {
+                    hit = true;
+                } else if tm.op == O_BR && (bf.edge_target(tm.b) as usize <= k || bf.edge_target(tm.c) as usize <= k) {
+                    hit = true;
+                }
+            }
+        }
+        return hit;
+    };
+    let t_bef = text_of(&after, "licm_udiv_before");
+    assert(!in_loop_op(&after, "licm_udiv_before", O_UDIV), t_bef.as_str());
+    let t_ins = text_of(&after, "licm_udiv_inside");
+    assert(in_loop_op(&after, "licm_udiv_inside", O_UDIV), t_ins.as_str());
+    let t_spos = text_of(&after, "licm_sdiv_pos_before");
+    assert(!in_loop_op(&after, "licm_sdiv_pos_before", O_SDIV), t_spos.as_str());
+    let t_hdr = text_of(&after, "licm_udiv_header_first");
+    assert(!in_loop_op(&after, "licm_udiv_header_first", O_UDIV), t_hdr.as_str());
+    let a_zero_n: []u64 = [0, 100, 0];
+    let a_run: []u64 = [4, 42, 6];
+    let a_ins_zero: []u64 = [4, 42, 0];
+    let a_sneg: []u64 = [4, 0x8000000000000000, 0xffffffffffffffff];
+    let a_spos: []u64 = [3, 0xffffffffffffff9c, 10];
+    same_result(&before, &after, "licm_udiv_before", a_zero_n, 0);
+    same_result(&before, &after, "licm_udiv_before", a_run, 28);
+    same_result(&before, &after, "licm_udiv_inside", a_ins_zero, 0);
+    same_result(&before, &after, "licm_udiv_inside", a_run, 28);
+    same_result(&before, &after, "licm_sdiv_pos_before", a_sneg, 0);
+    same_result(&before, &after, "licm_sdiv_pos_before", a_spos, 0xffffffffffffffe2);
+    same_result(&before, &after, "licm_udiv_header_first", a_run, 28);
+    same_panic(&before, &after, "licm_udiv_header_first", a_ins_zero);
+}
+
+// `hoist_common` handles `O_SWITCH` (including duplicate case edges to one arm), common `O_LOAD`s,
+// dependent `load -> div` chains, disjoint-store loads, and blocks hoisting loads across aliasing stores.
+@test
+fn hoist_common_switch_loads_and_chains() {
+    let lir = M"(lir ptr 8
+sym @switch_load_div fn global noinline
+sym @load_alias_blocked fn global noinline
+sym @load_disjoint_store fn global noinline
+sym @drv_switch fn global
+sym @drv_alias fn global
+sym @drv_disjoint fn global
+fn @switch_load_div
+  sig (i32, ptr, i64) -> i64
+b0(v0: i32, v1: ptr, v2: i64):
+  switch v0 [0 -> b1, 1 -> b1, 2 -> b2] else b3
+b1:
+  v3 = load.i64 v1 align 3
+  v4 = udiv.i64 v3, v2
+  v5 = iconst.i64 1
+  v6 = add.i64 v4, v5
+  ret v6
+b2:
+  v7 = load.i64 v1 align 3
+  v8 = udiv.i64 v7, v2
+  v9 = iconst.i64 2
+  v10 = add.i64 v8, v9
+  ret v10
+b3:
+  v11 = load.i64 v1 align 3
+  v12 = udiv.i64 v11, v2
+  v13 = iconst.i64 3
+  v14 = add.i64 v12, v13
+  ret v14
+fn @load_alias_blocked
+  sig (i8, ptr) -> i64
+b0(v0: i8, v1: ptr):
+  br v0, b1, b2
+b1:
+  v2 = iconst.i64 99
+  store v2, v1 align 3
+  v3 = load.i64 v1 align 3
+  v4 = iconst.i64 1
+  v5 = add.i64 v3, v4
+  ret v5
+b2:
+  v6 = load.i64 v1 align 3
+  v7 = iconst.i64 2
+  v8 = add.i64 v6, v7
+  ret v8
+fn @load_disjoint_store
+  sig (i8, ptr) -> i64
+  ref p1 16
+b0(v0: i8, v1: ptr):
+  br v0, b1, b2
+b1:
+  v2 = iconst.i64 11
+  store v2, v1+8 align 3
+  v3 = load.i64 v1 align 3
+  v4 = iconst.i64 1
+  v5 = add.i64 v3, v4
+  ret v5
+b2:
+  v6 = iconst.i64 22
+  store v6, v1+8 align 3
+  v7 = load.i64 v1 align 3
+  v8 = iconst.i64 5
+  v9 = mul.i64 v7, v8
+  ret v9
+fn @drv_switch
+  sig (i32, i64, i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i32, v1: i64, v2: i64):
+  v3 = slotaddr s0
+  store v1, v3 align 3
+  v4 = call.i64 @switch_load_div(v0, v3, v2) : (i32, ptr, i64) -> i64
+  ret v4
+fn @drv_alias
+  sig (i8, i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i8, v1: i64):
+  v2 = slotaddr s0
+  store v1, v2 align 3
+  v3 = call.i64 @load_alias_blocked(v0, v2) : (i8, ptr) -> i64
+  ret v3
+fn @drv_disjoint
+  sig (i8, i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i8, v1: i64):
+  v2 = slotaddr s0
+  store v1, v2 align 3
+  v3 = call.i64 @load_disjoint_store(v0, v2) : (i8, ptr) -> i64
+  ret v3
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    let t_sw = text_of(&after, "switch_load_div");
+    assert(count_of(&t_sw, "load.i64") == 1, t_sw.as_str());
+    assert(count_of(&t_sw, "udiv.i64") == 1, t_sw.as_str());
+    let t_dis = text_of(&after, "load_disjoint_store");
+    assert(count_of(&t_dis, "load.i64") == 1, t_dis.as_str());
+    let sw0: []u64 = [0, 42, 6];
+    let sw1: []u64 = [1, 42, 6];
+    let sw2: []u64 = [2, 42, 6];
+    let sw9: []u64 = [9, 42, 6];
+    let swz: []u64 = [2, 42, 0];
+    same_result(&before, &after, "drv_switch", sw0, 8);
+    same_result(&before, &after, "drv_switch", sw1, 8);
+    same_result(&before, &after, "drv_switch", sw2, 9);
+    same_result(&before, &after, "drv_switch", sw9, 10);
+    same_panic(&before, &after, "drv_switch", swz);
+    let al1: []u64 = [1, 10];
+    let al0: []u64 = [0, 10];
+    same_result(&before, &after, "drv_alias", al1, 100);
+    same_result(&before, &after, "drv_alias", al0, 12);
+    same_result(&before, &after, "drv_disjoint", al1, 11);
+    same_result(&before, &after, "drv_disjoint", al0, 50);
+}

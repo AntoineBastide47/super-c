@@ -133,6 +133,101 @@ extern "C" {
         ensures |q| unsafe *r < v && q as int * v as int + (unsafe *r) as int == u1 as int * b64() + u0 as int;
 }
 
+// Two-digit decimal lookup table ("00".."99") for `UInt::push_dec_digits`.
+const INT_DEC_PAIRS: str<'static> = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+@always_inline
+unsafe const fn int_dec_write_pair(p: *mut u8, n: u32)
+    requires n < 100
+{
+    let tbl = INT_DEC_PAIRS.ptr();
+    let r = (n * 2) as usize;
+    p[0] = tbl[r];
+    p[1] = tbl[r + 1];
+}
+
+@always_inline
+unsafe const fn int_dec_write_4(p: *mut u8, n: u32)
+    requires n < 10000
+{
+    let hi = n / 100;
+    let lo = n - hi * 100;
+    int_dec_write_pair(p, hi);
+    int_dec_write_pair(p + 2, lo);
+}
+
+@always_inline
+unsafe const fn int_dec_write_8(p: *mut u8, n: u32)
+    requires n < 100000000
+{
+    let hi = n / 10000;
+    let lo = n - hi * 10000;
+    int_dec_write_4(p, hi);
+    int_dec_write_4(p + 4, lo);
+}
+
+// Write a 19-digit zero-padded decimal chunk (`c < 10^19`) into `p[0..19]`.
+@always_inline
+unsafe const fn int_dec_write_19(p: *mut u8, c: u64)
+    requires c < 10000000000000000000
+{
+    let q1 = c / 100000000;
+    let lo8 = (c - q1 * 100000000) as u32;
+    let top3 = (q1 / 100000000) as u32;
+    let mid8 = (q1 - top3 as u64 * 100000000) as u32;
+    let h = top3 / 100;
+    p[0] = b'0' + h as u8;
+    int_dec_write_pair(p + 1, top3 - h * 100);
+    int_dec_write_8(p + 3, mid8);
+    int_dec_write_8(p + 11, lo8);
+}
+
+// Write `c` (`0 <= c < 10^19`) without leading zeros ending at `p + pos0`; return the new start offset.
+@always_inline
+unsafe const fn int_dec_write_top(p: *mut u8, pos0: usize, mut v: u64) usize
+    requires v < 10000000000000000000 && pos0 >= 19
+    ensures |r| r < pos0 && pos0 - r <= 19
+{
+    let mut pos = pos0;
+    if v >= 100000000 {
+        let q = v / 100000000;
+        let r = (v - q * 100000000) as u32;
+        pos -= 8;
+        int_dec_write_8(p + pos, r);
+        v = q;
+        if v >= 100000000 {
+            let q2 = v / 100000000;
+            let r2 = (v - q2 * 100000000) as u32;
+            pos -= 8;
+            int_dec_write_8(p + pos, r2);
+            v = q2;
+        }
+    }
+    let mut u = v as u32;
+    if u >= 10000 {
+        let q = u / 10000;
+        let r = u - q * 10000;
+        pos -= 4;
+        int_dec_write_4(p + pos, r);
+        u = q;
+    }
+    if u >= 100 {
+        let q = u / 100;
+        let r = u - q * 100;
+        pos -= 2;
+        int_dec_write_pair(p + pos, r);
+        u = q;
+    }
+    if u >= 10 {
+        pos -= 2;
+        int_dec_write_pair(p + pos, u);
+    } else {
+        pos -= 1;
+        p[pos] = b'0' + u as u8;
+    }
+    return pos;
+}
+
 // Precomputed `floor((2^19 - 3 * 2^8) / (256 + i))` for Moller-Granlund Algorithm 2 (`reciprocal`).
 const RECIP_TABLE: [u16; 256] = [
     2045,
@@ -11108,6 +11203,46 @@ extend<const BITS: usize> UInt<BITS> {
         return (k, s, dn, v);
     }
 
+    fn push_dec_digits(self: &UInt<BITS>, out: &mut String)
+        panics if true
+    {
+        if BITS <= 64 {
+            out.push_u64(self.bits.get(0));
+            return;
+        }
+        // 10^19 has its top bit set (`leading_zeros() == 0`), so no normalization shift is needed.
+        const BIG: u64 = 10000000000000000000;
+        let v = reciprocal(BIG);
+        // `log10(2) < 1/3`, so `BITS / 3 + 2` strictly exceeds the decimal digit count of `2^BITS - 1`.
+        // Rounding up to a multiple of 19 guarantees `pos >= 19` on every chunk, including the top one.
+        let chunks: usize = (BITS / 3 + 2) / 19 + 1;
+        let cap: usize = chunks * 19;
+        let mut buf = Uninit::<[u8; BITS / 3 + 21]> { none: 0 };
+        let p = (&mut unsafe buf.value[0]) as *mut u8;
+        let mut cur = self.bits;
+        let mut pos = cap;
+        let mut done = false;
+        assert (BIG >> 0u64) as int * pow_int(2, 0) == BIG as int by {};
+        for chunk in 0..chunks
+            invariant cur.valid() && pos <= cap && pos == (chunks - chunk) * 19
+        {
+            let mut q = IntBits::<BITS>::zero();
+            let c = cur.divmod_limb(0, BIG, v, &mut q);
+            if q.is_zero() {
+                pos = unsafe int_dec_write_top(p, pos, c);
+                done = true;
+                break;
+            }
+            pos -= 19;
+            unsafe int_dec_write_19(p + pos, c);
+            cur = q;
+        }
+        if !done {
+            panic("UInt: more digits than the buffer holds");
+        }
+        out.push_bytes(unsafe Slice::<u8> { ptr: unsafe (p + pos), len: cap - pos });
+    }
+
     // Append the digits in `radix` (2..=36, `a`-`z` past 9) to `out`: written from the end of a buffer of
     // BITS + 1 bytes (a BITS-bit value has at most BITS digits in a radix of 2 or more, zero one), so they
     // come out most significant first, then appended with one exact reservation. Each division is by the
@@ -11117,6 +11252,10 @@ extend<const BITS: usize> UInt<BITS> {
         requires 2 <= radix && radix <= 36
         panics if true
     {
+        if radix == 10 {
+            self.push_dec_digits(out);
+            return;
+        }
         let r = radix as u64;
         let (k, s, dn, v) = UInt::<BITS>::radix_chunk_params(radix);
         // Every byte the copy reads is written first.

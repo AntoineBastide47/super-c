@@ -134,3 +134,104 @@ fn rejects_excluded_forms() {
     assert(!ok(b"\xE2\x82\x28"), "ASCII as third byte");
     assert(!ok(b"\xF0\x9F\x98\x28"), "ASCII as fourth byte");
 }
+
+fn ref_u64(v0: u64) String {
+    let mut buf = [0u8; 20];
+    let mut pos: usize = 20;
+    let mut v = v0;
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut out = String::new();
+    out.push_bytes(buf[pos..20]);
+    return out;
+}
+
+fn check_u64(v: u64) {
+    let got = String::from_u64(v);
+    let want = ref_u64(v);
+    assert(got.as_str() == want.as_str());
+    assert(got.as_str().parse_u64() == Some(v));
+}
+
+fn check_i64(v: i64) {
+    let got = String::from_i64(v);
+    let mut want = String::new();
+    if v < 0 {
+        want.push_byte(b'-');
+        let mag = ref_u64((v as u64).wrapping_neg());
+        want.push_string(&mag);
+    } else {
+        want = ref_u64(v as u64);
+    }
+    assert(got.as_str() == want.as_str());
+    assert(got.as_str().parse_i64() == Some(v));
+}
+
+@test
+fn push_u64_and_i64_boundaries() {
+    check_u64(0);
+    check_u64(u64::MAX);
+    // Every 1..=4-digit integer exhaustively.
+    for v in 0u64..10000 {
+        check_u64(v);
+    }
+    // Every power-of-10 boundary (+/- 1).
+    let mut p10: u64 = 1;
+    for _k in 0..20 {
+        if p10 > 0 {
+            check_u64(p10 - 1);
+        }
+        check_u64(p10);
+        if p10 < u64::MAX {
+            check_u64(p10 + 1);
+        }
+        if p10 <= u64::MAX / 10 {
+            p10 *= 10;
+        }
+    }
+    // Every bit-width transition (`leading_zeros` boundary in `dec_digits_u64`).
+    for b in 0u64..64 {
+        let p2 = 1u64 << b;
+        check_u64(p2 - 1);
+        check_u64(p2);
+        if p2 < u64::MAX {
+            check_u64(p2 + 1);
+        }
+    }
+    // Signed edge values and chunk boundaries.
+    let signed_edges: [i64; 18] = [
+        i64::MIN,
+        i64::MIN + 1,
+        -10000000000000000,
+        -9999999999999999,
+        -100000000,
+        -99999999,
+        -10000,
+        -9999,
+        -100,
+        -99,
+        -10,
+        -9,
+        -1,
+        0,
+        1,
+        99999999,
+        100000000,
+        i64::MAX,
+    ];
+    for i in 0..18 {
+        check_i64(signed_edges[i]);
+    }
+    // SSO to heap transition while appending both unsigned and negative values.
+    let mut s = String::from_str("prefix:");
+    s.push_i64(-1234567890123456789);
+    s.push_byte(b',');
+    s.push_u64(18446744073709551615);
+    assert(s.as_str() == "prefix:-1234567890123456789,18446744073709551615");
+}

@@ -10980,7 +10980,16 @@ fn sort_stable_in_place_impl<T, L: SortLess<T>>(v: []mut T, less: L)
     }
 }
 
-// Unsigned order-preserving byte key of a builtin 1..=8-byte integer (`k ^ sign_bit` for signed).
+// Unsigned order-preserving byte key of a builtin 1..=8-byte integer (`k ^ sign_bit` for signed)
+// or IEEE-754 f32/f64 (`f32_total_key`/`f64_total_key`).
+spec fn radix_type_ok<T>(signed: bool) bool {
+    return if signed {
+        type_info::<T>().kind == TypeTag::Int || type_info::<T>().kind == TypeTag::Float && (sizeof(T) == 4 || sizeof(T) == 8)
+    } else {
+        type_info::<T>().kind == TypeTag::Uint
+    };
+}
+
 @trusted
 spec fn radix_key<T>(x: &T, signed: bool) u64;
 
@@ -10993,16 +11002,31 @@ const fn read_radix_key<T>(v: []mut T, i: usize, signed: bool) u64
     panics if false
 {
     let sz = sizeof(T);
-    let flip: u64 = if signed {
-        1u64 << (sz * 8 - 1) as u32
-    } else {
-        0
-    };
     let mut k: u64 = 0;
     unsafe {
         memcpy(&mut k, v.ptr + i, sz);
     }
-    return k ^ flip;
+    if !signed {
+        return k;
+    }
+    if type_info::<T>().kind == TypeTag::Float {
+        if sz == 4 {
+            let b = k as u32;
+            let mask: u32 = if b >> 31 != 0 {
+                0xFFFF_FFFFu32
+            } else {
+                0x8000_0000u32
+            };
+            return b ^ mask;
+        }
+        let mask: u64 = if k >> 63 != 0 {
+            0xFFFF_FFFF_FFFF_FFFFu64
+        } else {
+            0x8000_0000_0000_0000u64
+        };
+        return k ^ mask;
+    }
+    return k ^ 1u64 << (sz * 8 - 1) as u32;
 }
 
 spec fn pow256(d: int) int {
@@ -11086,11 +11110,7 @@ lemma radix_low_step(a: u64, b: u64, d: int)
 @trusted
 lemma radix_key_props<T: Ord>(signed: bool, a: T, b: T)
     requires sizeof(T) > 0 && sizeof(T) <= 8
-    requires if signed {
-        type_info::<T>().kind == TypeTag::Int
-    } else {
-        type_info::<T>().kind == TypeTag::Uint
-    }
+    requires radix_type_ok::<T>(signed)
     ensures T::less(&a, &b) == radix_key::<T>(&a, signed) < radix_key::<T>(&b, signed)
     ensures radix_key::<T>(&a, signed) == radix_key::<T>(&b, signed) ==> a == b
     ensures radix_key::<T>(&a, signed) as int < pow256(sizeof(T) as int);
@@ -12143,11 +12163,7 @@ lemma radix_scatter_finish_sorted<T>(dst: Seq<T>, src: Seq<T>, signed: bool, d: 
 
 lemma radix_filter_equiv_eq<T: Ord>(s: Seq<T>, x: T, signed: bool)
     requires sizeof(T) > 0 && sizeof(T) <= 8
-    requires if signed {
-        type_info::<T>().kind == TypeTag::Int
-    } else {
-        type_info::<T>().kind == TypeTag::Uint
-    }
+    requires radix_type_ok::<T>(signed)
     ensures seq_filter_equiv(s, x).len() == seq_count(s, x)
     ensures forall k in 0..seq_filter_equiv(s, x).len() as int { seq_filter_equiv(s, x)[k] == x }
     decreases s.len()
@@ -12170,11 +12186,7 @@ lemma radix_filter_equiv_eq<T: Ord>(s: Seq<T>, x: T, signed: bool)
 
 lemma radix_sorted_to_ord<T: Ord>(s: Seq<T>, signed: bool)
     requires sizeof(T) > 0 && sizeof(T) <= 8
-    requires if signed {
-        type_info::<T>().kind == TypeTag::Int
-    } else {
-        type_info::<T>().kind == TypeTag::Uint
-    }
+    requires radix_type_ok::<T>(signed)
     requires radix_sorted_low(s, signed, sizeof(T) as int)
     ensures seq_sorted(s)
 {
@@ -12200,11 +12212,7 @@ lemma radix_sorted_to_ord<T: Ord>(s: Seq<T>, signed: bool)
 
 lemma radix_filter_equiv_same<T: Ord>(s: Seq<T>, s0: Seq<T>, x: T, signed: bool)
     requires sizeof(T) > 0 && sizeof(T) <= 8
-    requires if signed {
-        type_info::<T>().kind == TypeTag::Int
-    } else {
-        type_info::<T>().kind == TypeTag::Uint
-    }
+    requires radix_type_ok::<T>(signed)
     requires seq_perm(s, s0)
     ensures seq_filter_equiv(s, x) == seq_filter_equiv(s0, x)
 {
@@ -12218,11 +12226,7 @@ lemma radix_filter_equiv_same<T: Ord>(s: Seq<T>, s0: Seq<T>, x: T, signed: bool)
 
 lemma radix_perm_to_stable<T: Ord>(s: Seq<T>, s0: Seq<T>, signed: bool)
     requires sizeof(T) > 0 && sizeof(T) <= 8
-    requires if signed {
-        type_info::<T>().kind == TypeTag::Int
-    } else {
-        type_info::<T>().kind == TypeTag::Uint
-    }
+    requires radix_type_ok::<T>(signed)
     requires seq_perm(s, s0)
     ensures seq_stable(s, s0)
 {
@@ -12404,11 +12408,7 @@ fn sort_radix_pass<T: Ord>(src: []mut T, dst: []mut T, counts: []mut usize, d: u
 @always_inline
 fn sort_radix_body<T: Ord>(v: []mut T, buf: []mut T, counts: []mut usize, signed: bool)
     requires v.len() > 0 && buf.len() == v.len() && sizeof(T) > 0 && sizeof(T) <= 8 && counts.len() >= sizeof(T) * 256
-    requires if signed {
-        type_info::<T>().kind == TypeTag::Int
-    } else {
-        type_info::<T>().kind == TypeTag::Uint
-    }
+    requires radix_type_ok::<T>(signed)
     ensures v.view().len() == old(v.view()).len() && seq_perm(v.view(), old(v.view())) && seq_sorted(v.view()) && seq_stable(
         v.view(),
         old(v.view()),
@@ -12501,14 +12501,10 @@ fn sort_radix_body<T: Ord>(v: []mut T, buf: []mut T, counts: []mut usize, signed
     radix_perm_to_stable(v.view(), s0, signed);
 }
 
-// Stable least-significant-digit radix sort of builtin 1..=8-byte integers through `buf`.
+// Stable least-significant-digit radix sort of builtin 1..=8-byte integers and IEEE-754 floats through `buf`.
 fn sort_radix_ord<T: Ord>(v: []mut T, buf: []mut T, signed: bool)
     requires v.len() > 0 && buf.len() == v.len() && sizeof(T) > 0 && sizeof(T) <= 8
-    requires if signed {
-        type_info::<T>().kind == TypeTag::Int
-    } else {
-        type_info::<T>().kind == TypeTag::Uint
-    }
+    requires radix_type_ok::<T>(signed)
     ensures v.view().len() == old(v.view()).len() && seq_perm(v.view(), old(v.view())) && seq_sorted(v.view()) && seq_stable(
         v.view(),
         old(v.view()),
@@ -12522,11 +12518,7 @@ fn sort_radix_ord<T: Ord>(v: []mut T, buf: []mut T, signed: bool)
 
 fn sort_stable_radix_in<T: Ord, A: Allocator>(v: []mut T, alloc0: A, signed: bool)
     requires v.len() >= 2 && sizeof(T) > 0 && sizeof(T) <= 8 && v.len() as int <= isize::MAX as int / sizeof(T) as int
-    requires if signed {
-        type_info::<T>().kind == TypeTag::Int
-    } else {
-        type_info::<T>().kind == TypeTag::Uint
-    }
+    requires radix_type_ok::<T>(signed)
     ensures v.view().len() == old(v.view()).len() && seq_perm(v.view(), old(v.view())) && seq_sorted(v.view()) && seq_stable(
         v.view(),
         old(v.view()),
@@ -12535,6 +12527,24 @@ fn sort_stable_radix_in<T: Ord, A: Allocator>(v: []mut T, alloc0: A, signed: boo
 {
     ghost let s0 = v.view();
     let n = v.len();
+    if n >= 32 && !(unsafe v.ptr[1].cmp(&unsafe v.ptr[0]) < 0) {
+        let (handled, sorted) = simd_is_sorted_mut_dispatch(v);
+        if handled {
+            if sorted {
+                seq_perm_refl(s0);
+                seq_stable_less_refl::<T, OrdLess<T>>(s0);
+                assert seq_stable(s0, s0) by {
+                    seq_stable_less_to_ord::<T>(s0, s0);
+                };
+                return;
+            }
+            let mut alloc = alloc0;
+            let buf = (unsafe alloc.alloc(n * sizeof(T), alignof(T))) as *mut T;
+            sort_radix_ord(v, unsafe SliceMut::<T> { ptr: buf, len: n }, signed);
+            unsafe alloc.dealloc(buf, n * sizeof(T), alignof(T));
+            return;
+        }
+    }
     let mut i: usize = 1;
     while i < n && !(unsafe v.ptr[i].cmp(&unsafe v.ptr[i - 1]) < 0)
         invariant 1 <= i && i <= n && v.view() == s0
@@ -13536,6 +13546,10 @@ extend<T: Ord> Slice<T> {
         ensures |r| r == seq_sorted(self.view())
         panics if false
     {
+        let (handled, res) = simd_is_sorted_dispatch(*self);
+        if handled {
+            return res;
+        }
         let mut i: usize = 1;
         while i < self.len
             invariant 1 <= i && (self.len == 0 || i <= self.len)
@@ -14069,6 +14083,3147 @@ extend<T> SliceMut<T> {
     }
 }
 
+// SIMD sorting, partitioning, selection, and sortedness kernels for the ten primitive `SimdElement`
+// numeric types (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`).
+//
+// Each 4-lane (`i32`/`u32`/`f32`) or 4x2B (`i16`/`u16`) partition packs both `< piv` (lanes `0..lt`)
+// and `>= piv` (lanes `lt..4`) in ONE `swizzle_or_zero` (`TBL`/`PSHUFB`) lookup, then stores to both
+// write pointers without branches or a stack buffer (400 bytes of rodata tables total); 64-bit uses
+// a zero-spill branchless Lomuto partition, and 8-bit uses a 16-lane network (`<= 64`) or 256-bucket
+// counting sort with 16-byte SIMD fills (`> 64`). Floats convert in registers via `f32_total_key`/
+// `f64_total_key` so memory loads and stores stay at the element type (`f32`/`f64`) under
+// `-fstrict-aliasing` while matching `Ord` on `-0.0`, `+0.0`, and every NaN payload.
+
+const SIMD_POP4: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+const SIMD_PERM4_32: [u8; 256] = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    4,
+    5,
+    6,
+    7,
+    0,
+    1,
+    2,
+    3,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    8,
+    9,
+    10,
+    11,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    12,
+    13,
+    14,
+    15,
+    0,
+    1,
+    2,
+    3,
+    8,
+    9,
+    10,
+    11,
+    4,
+    5,
+    6,
+    7,
+    12,
+    13,
+    14,
+    15,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    0,
+    1,
+    2,
+    3,
+    12,
+    13,
+    14,
+    15,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    12,
+    13,
+    14,
+    15,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    0,
+    1,
+    2,
+    3,
+    12,
+    13,
+    14,
+    15,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    4,
+    5,
+    6,
+    7,
+    12,
+    13,
+    14,
+    15,
+    0,
+    1,
+    2,
+    3,
+    8,
+    9,
+    10,
+    11,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    12,
+    13,
+    14,
+    15,
+    8,
+    9,
+    10,
+    11,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    0,
+    1,
+    2,
+    3,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    4,
+    5,
+    6,
+    7,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    0,
+    1,
+    2,
+    3,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+];
+const SIMD_PERM4_16: [u8; 128] = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    2,
+    3,
+    0,
+    1,
+    4,
+    5,
+    6,
+    7,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    4,
+    5,
+    0,
+    1,
+    2,
+    3,
+    6,
+    7,
+    0,
+    1,
+    4,
+    5,
+    2,
+    3,
+    6,
+    7,
+    2,
+    3,
+    4,
+    5,
+    0,
+    1,
+    6,
+    7,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    6,
+    7,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    0,
+    1,
+    6,
+    7,
+    2,
+    3,
+    4,
+    5,
+    2,
+    3,
+    6,
+    7,
+    0,
+    1,
+    4,
+    5,
+    0,
+    1,
+    2,
+    3,
+    6,
+    7,
+    4,
+    5,
+    4,
+    5,
+    6,
+    7,
+    0,
+    1,
+    2,
+    3,
+    0,
+    1,
+    4,
+    5,
+    6,
+    7,
+    2,
+    3,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    0,
+    1,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+];
+
+// Branchless SIMD total-order key bijection for `f32x4` and `f64x2`, matching `f32_total_key` and
+// `f64_total_key` in `std/core.spc`.
+@always_inline
+const fn simd_f32_key_scalar(x: f32) u32
+    panics if false
+{
+    let b = x.to_bits();
+    if b >> 31 != 0 {
+        return b ^ 0xFFFF_FFFFu32;
+    }
+    return b ^ 0x8000_0000u32;
+}
+
+@always_inline
+const fn simd_f64_key_scalar(x: f64) u64
+    panics if false
+{
+    let b = x.to_bits();
+    if b >> 63 != 0 {
+        return b ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+    }
+    return b ^ 0x8000_0000_0000_0000u64;
+}
+
+@always_inline
+const fn simd_f32_to_key(v: Simd<f32, 4>) Simd<u32, 4>
+    panics if false
+{
+    let b = v.to_bits();
+    let s = b.bitcast::<i32, 4>().wrapping_shr(Simd::<i32, 4>::splat(31));
+    let mask = s.bitcast::<u32, 4>().wrapping_shr(Simd::<u32, 4>::splat(1)) | Simd::<u32, 4>::splat(0x8000_0000u32);
+    return b ^ mask;
+}
+
+@always_inline
+const fn simd_f32_from_key(k: Simd<u32, 4>) Simd<f32, 4>
+    panics if false
+{
+    let s = k.bitcast::<i32, 4>().wrapping_shr(Simd::<i32, 4>::splat(31));
+    let inv = s.bitcast::<u32, 4>() ^ Simd::<u32, 4>::splat(0xFFFF_FFFFu32);
+    let mask = inv.wrapping_shr(Simd::<u32, 4>::splat(1)) | Simd::<u32, 4>::splat(0x8000_0000u32);
+    return Simd::<f32, 4>::from_bits(k ^ mask);
+}
+
+@always_inline
+const fn simd_f64_to_key(v: Simd<f64, 2>) Simd<u64, 2>
+    panics if false
+{
+    let b = v.to_bits();
+    let s = b.bitcast::<i64, 2>().wrapping_shr(Simd::<i64, 2>::splat(63));
+    let mask = s.bitcast::<u64, 2>().wrapping_shr(Simd::<u64, 2>::splat(1)) | Simd::<u64, 2>::splat(
+        0x8000_0000_0000_0000u64,
+    );
+    return b ^ mask;
+}
+
+@always_inline
+const fn simd_f64_from_key(k: Simd<u64, 2>) Simd<f64, 2>
+    panics if false
+{
+    let s = k.bitcast::<i64, 2>().wrapping_shr(Simd::<i64, 2>::splat(63));
+    let inv = s.bitcast::<u64, 2>() ^ Simd::<u64, 2>::splat(0xFFFF_FFFF_FFFF_FFFFu64);
+    let mask = inv.wrapping_shr(Simd::<u64, 2>::splat(1)) | Simd::<u64, 2>::splat(0x8000_0000_0000_0000u64);
+    return Simd::<f64, 2>::from_bits(k ^ mask);
+}
+
+// Key adapter between a `SimdElement` value `T` and an integer vector lane `K` whose `<` matches `T::Ord`.
+interface SimdOrder<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, const N: usize>: Copy {
+    fn to_key(self: Self, x: T) K;
+    fn key_max(self: Self) K;
+    fn v_to_key(self: Self, v: Simd<T, N>) Simd<K, N>;
+    fn v_from_key(self: Self, k: Simd<K, N>) Simd<T, N>;
+}
+
+@derive(Copy)
+struct SimdIntOrder<T: Copy> {
+    max_val: T,
+}
+
+extend<T: SimdInt + Ord + Copy, const N: usize> SimdIntOrder<T> as SimdOrder<T, T, N> {
+    @always_inline
+    pub const fn to_key(self: Self, x: T) T {
+        return x;
+    }
+
+    @always_inline
+    pub const fn key_max(self: Self) T {
+        return self.max_val;
+    }
+
+    @always_inline
+    pub const fn v_to_key(self: Self, v: Simd<T, N>) Simd<T, N> {
+        return v;
+    }
+
+    @always_inline
+    pub const fn v_from_key(self: Self, k: Simd<T, N>) Simd<T, N> {
+        return k;
+    }
+}
+
+@derive(Copy)
+struct SimdF32Order {}
+
+extend SimdF32Order as SimdOrder<f32, u32, 4> {
+    @always_inline
+    pub const fn to_key(self: Self, x: f32) u32 {
+        return simd_f32_key_scalar(x);
+    }
+
+    @always_inline
+    pub const fn key_max(self: Self) u32 {
+        return u32::MAX;
+    }
+
+    @always_inline
+    pub const fn v_to_key(self: Self, v: Simd<f32, 4>) Simd<u32, 4> {
+        return simd_f32_to_key(v);
+    }
+
+    @always_inline
+    pub const fn v_from_key(self: Self, k: Simd<u32, 4>) Simd<f32, 4> {
+        return simd_f32_from_key(k);
+    }
+}
+
+@derive(Copy)
+struct SimdF64Order {}
+
+extend SimdF64Order as SimdOrder<f64, u64, 2> {
+    @always_inline
+    pub const fn to_key(self: Self, x: f64) u64 {
+        return simd_f64_key_scalar(x);
+    }
+
+    @always_inline
+    pub const fn key_max(self: Self) u64 {
+        return u64::MAX;
+    }
+
+    @always_inline
+    pub const fn v_to_key(self: Self, v: Simd<f64, 2>) Simd<u64, 2> {
+        return simd_f64_to_key(v);
+    }
+
+    @always_inline
+    pub const fn v_from_key(self: Self, k: Simd<u64, 2>) Simd<f64, 2> {
+        return simd_f64_from_key(k);
+    }
+}
+
+// Vectorized sortedness check over `v[lo..hi)` for any `SimdOrder`.
+@trusted
+const fn simd_is_sorted_vec<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, const N: usize, O: SimdOrder<T, K, N>>(
+    v: []T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+) bool
+    requires lo <= hi && hi <= v.len()
+    ensures |r| r == seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    let mut i = lo;
+    while i.wrapping_add(N) < hi {
+        let a = ord.v_to_key(unsafe load_unaligned::<T, N>(v.ptr + i));
+        let b = ord.v_to_key(unsafe load_unaligned::<T, N>(v.ptr + i.wrapping_add(1)));
+        if a.greater_than(b).any() {
+            return false;
+        }
+        i = i.wrapping_add(N);
+    }
+    while i.wrapping_add(1) < hi {
+        if ord.to_key(unsafe v.ptr[i]) > ord.to_key(unsafe v.ptr[i.wrapping_add(1)]) {
+            return false;
+        }
+        i = i.wrapping_add(1);
+    }
+    return true;
+}
+
+@trusted
+@always_inline
+const fn simd_is_sorted_mut_vec<
+    T: SimdElement + Ord + Copy,
+    K: SimdInt + Ord + Copy,
+    const N: usize,
+    O: SimdOrder<T, K, N>
+>(v: []mut T, lo: usize, hi: usize, ord: O) bool
+    requires lo <= hi && hi <= v.len()
+    ensures |r| v.view() == old(v.view()) && r == seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    return simd_is_sorted_vec::<T, K, N, O>(unsafe Slice::<T> { ptr: v.ptr, len: v.len }, lo, hi, ord);
+}
+
+// --- 2-lane (`i64`, `u64`, `f64`) bitonic sorting networks (up to 16 elements in 8 registers) ---
+
+@always_inline
+const fn simd_sort_v2<K: SimdInt>(v: Simd<K, 2>) Simd<K, 2>
+    panics if false
+{
+    let m1 = Mask::<2>::from_array([false, true]);
+    let s1 = swizzle(v, [1, 0]);
+    return m1.choose(v.max(s1), v.min(s1));
+}
+
+@always_inline
+const fn simd_merge2_v2<K: SimdInt>(a: Simd<K, 2>, b: Simd<K, 2>) (Simd<K, 2>, Simd<K, 2>)
+    panics if false
+{
+    let br = swizzle(b, [1, 0]);
+    return (simd_sort_v2(a.min(br)), simd_sort_v2(a.max(br)));
+}
+
+@always_inline
+const fn simd_sort4_v2<K: SimdInt>(v0: Simd<K, 2>, v1: Simd<K, 2>) (Simd<K, 2>, Simd<K, 2>)
+    panics if false
+{
+    return simd_merge2_v2(simd_sort_v2(v0), simd_sort_v2(v1));
+}
+
+@always_inline
+const fn simd_merge4_v2<K: SimdInt>(a0: Simd<K, 2>, a1: Simd<K, 2>, b0: Simd<K, 2>, b1: Simd<K, 2>) (
+    Simd<K, 2>,
+    Simd<K, 2>,
+    Simd<K, 2>,
+    Simd<K, 2>
+)
+    panics if false
+{
+    let rb0 = swizzle(b1, [1, 0]);
+    let rb1 = swizzle(b0, [1, 0]);
+    let x0 = a0.min(rb0);
+    let y0 = a0.max(rb0);
+    let x1 = a1.min(rb1);
+    let y1 = a1.max(rb1);
+    return (simd_sort_v2(x0.min(x1)), simd_sort_v2(x0.max(x1)), simd_sort_v2(y0.min(y1)), simd_sort_v2(y0.max(y1)));
+}
+
+@always_inline
+const fn simd_sort8_v2<K: SimdInt>(v0: Simd<K, 2>, v1: Simd<K, 2>, v2: Simd<K, 2>, v3: Simd<K, 2>) (
+    Simd<K, 2>,
+    Simd<K, 2>,
+    Simd<K, 2>,
+    Simd<K, 2>
+)
+    panics if false
+{
+    let (a0, a1) = simd_sort4_v2(v0, v1);
+    let (b0, b1) = simd_sort4_v2(v2, v3);
+    return simd_merge4_v2(a0, a1, b0, b1);
+}
+
+@always_inline
+const fn simd_merge8_v2<K: SimdInt>(
+    a0: Simd<K, 2>,
+    a1: Simd<K, 2>,
+    a2: Simd<K, 2>,
+    a3: Simd<K, 2>,
+    b0: Simd<K, 2>,
+    b1: Simd<K, 2>,
+    b2: Simd<K, 2>,
+    b3: Simd<K, 2>,
+) (Simd<K, 2>, Simd<K, 2>, Simd<K, 2>, Simd<K, 2>, Simd<K, 2>, Simd<K, 2>, Simd<K, 2>, Simd<K, 2>)
+    panics if false
+{
+    let rb0 = swizzle(b3, [1, 0]);
+    let rb1 = swizzle(b2, [1, 0]);
+    let rb2 = swizzle(b1, [1, 0]);
+    let rb3 = swizzle(b0, [1, 0]);
+    let x0 = a0.min(rb0);
+    let y0 = a0.max(rb0);
+    let x1 = a1.min(rb1);
+    let y1 = a1.max(rb1);
+    let x2 = a2.min(rb2);
+    let y2 = a2.max(rb2);
+    let x3 = a3.min(rb3);
+    let y3 = a3.max(rb3);
+    let p0 = x0.min(x2);
+    let p2 = x0.max(x2);
+    let p1 = x1.min(x3);
+    let p3 = x1.max(x3);
+    let q0 = y0.min(y2);
+    let q2 = y0.max(y2);
+    let q1 = y1.min(y3);
+    let q3 = y1.max(y3);
+    return (
+        simd_sort_v2(p0.min(p1)),
+        simd_sort_v2(p0.max(p1)),
+        simd_sort_v2(p2.min(p3)),
+        simd_sort_v2(p2.max(p3)),
+        simd_sort_v2(q0.min(q1)),
+        simd_sort_v2(q0.max(q1)),
+        simd_sort_v2(q2.min(q3)),
+        simd_sort_v2(q2.max(q3))
+    );
+}
+
+@trusted
+const fn simd_sort_small_v2<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, O: SimdOrder<T, K, 2>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo <= 16
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    let n = hi.wrapping_sub(lo);
+    if n < 2 {
+        return;
+    }
+    let p = unsafe (v.ptr + lo);
+    if n == 2 {
+        let a = unsafe p[0];
+        let b = unsafe p[1];
+        if ord.to_key(a) > ord.to_key(b) {
+            unsafe p[0] = b;
+            unsafe p[1] = a;
+        }
+        return;
+    }
+    let max_k = ord.key_max();
+    if n <= 4 {
+        let v0 = ord.v_to_key(unsafe load_unaligned::<T, 2>(p));
+        let mut buf: [K; 2] = [max_k; 2];
+        let bp = (&mut buf[0]) as *mut K;
+        for i in 2..n {
+            unsafe bp[i.wrapping_sub(2)] = ord.to_key(unsafe p[i]);
+        }
+        let (r0, r1) = simd_sort4_v2(v0, Simd::<K, 2>::from_array(buf));
+        unsafe store_unaligned(p, ord.v_from_key(r0));
+        let s1 = ord.v_from_key(r1).to_array();
+        let sp = (&s1[0]) as *const T;
+        for i in 2..n {
+            unsafe p[i] = unsafe sp[i.wrapping_sub(2)];
+        }
+        return;
+    }
+    if n <= 8 {
+        let v0 = ord.v_to_key(unsafe load_unaligned::<T, 2>(p));
+        let v1 = ord.v_to_key(unsafe load_unaligned::<T, 2>(p + 2));
+        let mut buf: [K; 4] = [max_k; 4];
+        let bp = (&mut buf[0]) as *mut K;
+        for i in 4..n {
+            unsafe bp[i.wrapping_sub(4)] = ord.to_key(unsafe p[i]);
+        }
+        let (r0, r1, r2, r3) = simd_sort8_v2(
+            v0,
+            v1,
+            unsafe load_unaligned::<K, 2>(bp),
+            unsafe load_unaligned::<K, 2>(bp + 2),
+        );
+        unsafe store_unaligned(p, ord.v_from_key(r0));
+        unsafe store_unaligned(p + 2, ord.v_from_key(r1));
+        let mut out: [T; 4] = [unsafe p[0]; 4];
+        let op = (&mut out[0]) as *mut T;
+        unsafe store_unaligned(op, ord.v_from_key(r2));
+        unsafe store_unaligned(op + 2, ord.v_from_key(r3));
+        for i in 4..n {
+            unsafe p[i] = unsafe op[i.wrapping_sub(4)];
+        }
+        return;
+    }
+    let (a0, a1, a2, a3) = simd_sort8_v2(
+        ord.v_to_key(unsafe load_unaligned::<T, 2>(p)),
+        ord.v_to_key(unsafe load_unaligned::<T, 2>(p + 2)),
+        ord.v_to_key(unsafe load_unaligned::<T, 2>(p + 4)),
+        ord.v_to_key(unsafe load_unaligned::<T, 2>(p + 6)),
+    );
+    let mut b_buf: [K; 8] = [max_k; 8];
+    let bp = (&mut b_buf[0]) as *mut K;
+    for i in 8..n {
+        unsafe bp[i.wrapping_sub(8)] = ord.to_key(unsafe p[i]);
+    }
+    let (b0, b1, b2, b3) = simd_sort8_v2(
+        unsafe load_unaligned::<K, 2>(bp),
+        unsafe load_unaligned::<K, 2>(bp + 2),
+        unsafe load_unaligned::<K, 2>(bp + 4),
+        unsafe load_unaligned::<K, 2>(bp + 6),
+    );
+    let (r0, r1, r2, r3, r4, r5, r6, r7) = simd_merge8_v2(a0, a1, a2, a3, b0, b1, b2, b3);
+    unsafe store_unaligned(p, ord.v_from_key(r0));
+    unsafe store_unaligned(p + 2, ord.v_from_key(r1));
+    unsafe store_unaligned(p + 4, ord.v_from_key(r2));
+    unsafe store_unaligned(p + 6, ord.v_from_key(r3));
+    let mut out: [T; 8] = [unsafe p[0]; 8];
+    let op = (&mut out[0]) as *mut T;
+    unsafe store_unaligned(op, ord.v_from_key(r4));
+    unsafe store_unaligned(op + 2, ord.v_from_key(r5));
+    unsafe store_unaligned(op + 4, ord.v_from_key(r6));
+    unsafe store_unaligned(op + 6, ord.v_from_key(r7));
+    for i in 8..n {
+        unsafe p[i] = unsafe op[i.wrapping_sub(8)];
+    }
+}
+
+// --- 4-lane (`i32`, `u32`, `f32`) bitonic sorting networks (up to 32 elements in 8 registers) ---
+
+@always_inline
+const fn simd_clean_v4<K: SimdInt>(v: Simd<K, 4>) Simd<K, 4>
+    panics if false
+{
+    let m2 = Mask::<4>::from_array([false, false, true, true]);
+    let m1 = Mask::<4>::from_array([false, true, false, true]);
+    let s2 = swizzle(v, [2, 3, 0, 1]);
+    let v1 = m2.choose(v.max(s2), v.min(s2));
+    let s1 = swizzle(v1, [1, 0, 3, 2]);
+    return m1.choose(v1.max(s1), v1.min(s1));
+}
+
+@always_inline
+const fn simd_sort_v4<K: SimdInt>(v: Simd<K, 4>) Simd<K, 4>
+    panics if false
+{
+    let m1 = Mask::<4>::from_array([false, true, false, true]);
+    let m2 = Mask::<4>::from_array([false, false, true, true]);
+    let s1 = swizzle(v, [1, 0, 3, 2]);
+    let v1 = m1.choose(v.max(s1), v.min(s1));
+    let s2 = swizzle(v1, [3, 2, 1, 0]);
+    let v2 = m2.choose(v1.max(s2), v1.min(s2));
+    let s3 = swizzle(v2, [1, 0, 3, 2]);
+    return m1.choose(v2.max(s3), v2.min(s3));
+}
+
+@always_inline
+const fn simd_merge2_v4<K: SimdInt>(a: Simd<K, 4>, b: Simd<K, 4>) (Simd<K, 4>, Simd<K, 4>)
+    panics if false
+{
+    let br = swizzle(b, [3, 2, 1, 0]);
+    return (simd_clean_v4(a.min(br)), simd_clean_v4(a.max(br)));
+}
+
+@always_inline
+const fn simd_merge4_v4<K: SimdInt>(a0: Simd<K, 4>, a1: Simd<K, 4>, b0: Simd<K, 4>, b1: Simd<K, 4>) (
+    Simd<K, 4>,
+    Simd<K, 4>,
+    Simd<K, 4>,
+    Simd<K, 4>
+)
+    panics if false
+{
+    let rb0 = swizzle(b1, [3, 2, 1, 0]);
+    let rb1 = swizzle(b0, [3, 2, 1, 0]);
+    let x0 = a0.min(rb0);
+    let y0 = a0.max(rb0);
+    let x1 = a1.min(rb1);
+    let y1 = a1.max(rb1);
+    return (simd_clean_v4(x0.min(x1)), simd_clean_v4(x0.max(x1)), simd_clean_v4(y0.min(y1)), simd_clean_v4(y0.max(y1)));
+}
+
+@always_inline
+const fn simd_sort16_v4<K: SimdInt>(v0: Simd<K, 4>, v1: Simd<K, 4>, v2: Simd<K, 4>, v3: Simd<K, 4>) (
+    Simd<K, 4>,
+    Simd<K, 4>,
+    Simd<K, 4>,
+    Simd<K, 4>
+)
+    panics if false
+{
+    let a0 = v0.min(v1);
+    let a1 = v0.max(v1);
+    let a2 = v2.min(v3);
+    let a3 = v2.max(v3);
+    let b0 = a0.min(a2);
+    let b2 = a0.max(a2);
+    let b1 = a1.min(a3);
+    let b3 = a1.max(a3);
+    let c1 = b1.min(b2);
+    let c2 = b1.max(b2);
+    let t0 = interleave_low(b0, c1);
+    let t1 = interleave_high(b0, c1);
+    let t2 = interleave_low(c2, b3);
+    let t3 = interleave_high(c2, b3);
+    let s0 = shuffle(t0, t2, [0, 1, 4, 5]);
+    let s1 = shuffle(t0, t2, [2, 3, 6, 7]);
+    let s2 = shuffle(t1, t3, [0, 1, 4, 5]);
+    let s3 = shuffle(t1, t3, [2, 3, 6, 7]);
+    let (m0, m1) = simd_merge2_v4(s0, s1);
+    let (m2, m3) = simd_merge2_v4(s2, s3);
+    return simd_merge4_v4(m0, m1, m2, m3);
+}
+
+@always_inline
+const fn simd_merge8_v4<K: SimdInt>(
+    a0: Simd<K, 4>,
+    a1: Simd<K, 4>,
+    a2: Simd<K, 4>,
+    a3: Simd<K, 4>,
+    b0: Simd<K, 4>,
+    b1: Simd<K, 4>,
+    b2: Simd<K, 4>,
+    b3: Simd<K, 4>,
+) (Simd<K, 4>, Simd<K, 4>, Simd<K, 4>, Simd<K, 4>, Simd<K, 4>, Simd<K, 4>, Simd<K, 4>, Simd<K, 4>)
+    panics if false
+{
+    let rb0 = swizzle(b3, [3, 2, 1, 0]);
+    let rb1 = swizzle(b2, [3, 2, 1, 0]);
+    let rb2 = swizzle(b1, [3, 2, 1, 0]);
+    let rb3 = swizzle(b0, [3, 2, 1, 0]);
+    let x0 = a0.min(rb0);
+    let y0 = a0.max(rb0);
+    let x1 = a1.min(rb1);
+    let y1 = a1.max(rb1);
+    let x2 = a2.min(rb2);
+    let y2 = a2.max(rb2);
+    let x3 = a3.min(rb3);
+    let y3 = a3.max(rb3);
+    let p0 = x0.min(x2);
+    let p2 = x0.max(x2);
+    let p1 = x1.min(x3);
+    let p3 = x1.max(x3);
+    let q0 = y0.min(y2);
+    let q2 = y0.max(y2);
+    let q1 = y1.min(y3);
+    let q3 = y1.max(y3);
+    return (
+        simd_clean_v4(p0.min(p1)),
+        simd_clean_v4(p0.max(p1)),
+        simd_clean_v4(p2.min(p3)),
+        simd_clean_v4(p2.max(p3)),
+        simd_clean_v4(q0.min(q1)),
+        simd_clean_v4(q0.max(q1)),
+        simd_clean_v4(q2.min(q3)),
+        simd_clean_v4(q2.max(q3))
+    );
+}
+
+@trusted
+const fn simd_sort_small_v4<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo <= 32
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    let n = hi.wrapping_sub(lo);
+    if n < 2 {
+        return;
+    }
+    let p = unsafe (v.ptr + lo);
+    if n == 2 {
+        let a = unsafe p[0];
+        let b = unsafe p[1];
+        if ord.to_key(a) > ord.to_key(b) {
+            unsafe p[0] = b;
+            unsafe p[1] = a;
+        }
+        return;
+    }
+    let max_k = ord.key_max();
+    let max_v = Simd::<K, 4>::splat(max_k);
+    if n <= 4 {
+        let mut buf: [K; 4] = [max_k; 4];
+        let bp = (&mut buf[0]) as *mut K;
+        for i in 0..n {
+            unsafe bp[i] = ord.to_key(unsafe p[i]);
+        }
+        let s = ord.v_from_key(simd_sort_v4(Simd::<K, 4>::from_array(buf))).to_array();
+        let sp = (&s[0]) as *const T;
+        for i in 0..n {
+            unsafe p[i] = unsafe sp[i];
+        }
+        return;
+    }
+    if n <= 8 {
+        let v0 = simd_sort_v4(ord.v_to_key(unsafe load_unaligned::<T, 4>(p)));
+        let mut buf: [K; 4] = [max_k; 4];
+        let bp = (&mut buf[0]) as *mut K;
+        for i in 4..n {
+            unsafe bp[i.wrapping_sub(4)] = ord.to_key(unsafe p[i]);
+        }
+        let v1 = simd_sort_v4(Simd::<K, 4>::from_array(buf));
+        let (r0, r1) = simd_merge2_v4(v0, v1);
+        unsafe store_unaligned(p, ord.v_from_key(r0));
+        let s1 = ord.v_from_key(r1).to_array();
+        let sp = (&s1[0]) as *const T;
+        for i in 4..n {
+            unsafe p[i] = unsafe sp[i.wrapping_sub(4)];
+        }
+        return;
+    }
+    if n <= 16 {
+        let v0 = ord.v_to_key(unsafe load_unaligned::<T, 4>(p));
+        let v1 = ord.v_to_key(unsafe load_unaligned::<T, 4>(p + 4));
+        let mut v2 = max_v;
+        let mut v3 = max_v;
+        if n >= 12 {
+            v2 = ord.v_to_key(unsafe load_unaligned::<T, 4>(p + 8));
+            if n == 16 {
+                v3 = ord.v_to_key(unsafe load_unaligned::<T, 4>(p + 12));
+            } else {
+                let mut buf: [K; 4] = [max_k; 4];
+                let bp = (&mut buf[0]) as *mut K;
+                for i in 12..n {
+                    unsafe bp[i.wrapping_sub(12)] = ord.to_key(unsafe p[i]);
+                }
+                v3 = Simd::<K, 4>::from_array(buf);
+            }
+        } else {
+            let mut buf: [K; 4] = [max_k; 4];
+            let bp = (&mut buf[0]) as *mut K;
+            for i in 8..n {
+                unsafe bp[i.wrapping_sub(8)] = ord.to_key(unsafe p[i]);
+            }
+            v2 = Simd::<K, 4>::from_array(buf);
+        }
+        let (r0, r1, r2, r3) = simd_sort16_v4(v0, v1, v2, v3);
+        unsafe store_unaligned(p, ord.v_from_key(r0));
+        unsafe store_unaligned(p + 4, ord.v_from_key(r1));
+        if n >= 12 {
+            unsafe store_unaligned(p + 8, ord.v_from_key(r2));
+            if n == 16 {
+                unsafe store_unaligned(p + 12, ord.v_from_key(r3));
+            } else {
+                let s3 = ord.v_from_key(r3).to_array();
+                let sp = (&s3[0]) as *const T;
+                for i in 12..n {
+                    unsafe p[i] = unsafe sp[i.wrapping_sub(12)];
+                }
+            }
+        } else {
+            let s2 = ord.v_from_key(r2).to_array();
+            let sp = (&s2[0]) as *const T;
+            for i in 8..n {
+                unsafe p[i] = unsafe sp[i.wrapping_sub(8)];
+            }
+        }
+        return;
+    }
+    let (a0, a1, a2, a3) = simd_sort16_v4(
+        ord.v_to_key(unsafe load_unaligned::<T, 4>(p)),
+        ord.v_to_key(unsafe load_unaligned::<T, 4>(p + 4)),
+        ord.v_to_key(unsafe load_unaligned::<T, 4>(p + 8)),
+        ord.v_to_key(unsafe load_unaligned::<T, 4>(p + 12)),
+    );
+    let mut b_buf: [K; 16] = [max_k; 16];
+    let bp = (&mut b_buf[0]) as *mut K;
+    for i in 16..n {
+        unsafe bp[i.wrapping_sub(16)] = ord.to_key(unsafe p[i]);
+    }
+    let (b0, b1, b2, b3) = simd_sort16_v4(
+        unsafe load_unaligned::<K, 4>(bp),
+        unsafe load_unaligned::<K, 4>(bp + 4),
+        unsafe load_unaligned::<K, 4>(bp + 8),
+        unsafe load_unaligned::<K, 4>(bp + 12),
+    );
+    let (r0, r1, r2, r3, r4, r5, r6, r7) = simd_merge8_v4(a0, a1, a2, a3, b0, b1, b2, b3);
+    unsafe store_unaligned(p, ord.v_from_key(r0));
+    unsafe store_unaligned(p + 4, ord.v_from_key(r1));
+    unsafe store_unaligned(p + 8, ord.v_from_key(r2));
+    unsafe store_unaligned(p + 12, ord.v_from_key(r3));
+    let mut out: [T; 16] = [unsafe p[0]; 16];
+    let op = (&mut out[0]) as *mut T;
+    unsafe store_unaligned(op, ord.v_from_key(r4));
+    unsafe store_unaligned(op + 4, ord.v_from_key(r5));
+    unsafe store_unaligned(op + 8, ord.v_from_key(r6));
+    unsafe store_unaligned(op + 12, ord.v_from_key(r7));
+    for i in 16..n {
+        unsafe p[i] = unsafe op[i.wrapping_sub(16)];
+    }
+}
+
+// --- 8-lane (`i16`, `u16`) bitonic sorting networks (up to 64 elements in 8 registers) ---
+
+@always_inline
+const fn simd_clean_v8<K: SimdInt>(v: Simd<K, 8>) Simd<K, 8>
+    panics if false
+{
+    let m4 = Mask::<8>::from_array([false, false, false, false, true, true, true, true]);
+    let m2 = Mask::<8>::from_array([false, false, true, true, false, false, true, true]);
+    let m1 = Mask::<8>::from_array([false, true, false, true, false, true, false, true]);
+    let s4 = swizzle(v, [4, 5, 6, 7, 0, 1, 2, 3]);
+    let v1 = m4.choose(v.max(s4), v.min(s4));
+    let s2 = swizzle(v1, [2, 3, 0, 1, 6, 7, 4, 5]);
+    let v2 = m2.choose(v1.max(s2), v1.min(s2));
+    let s1 = swizzle(v2, [1, 0, 3, 2, 5, 4, 7, 6]);
+    return m1.choose(v2.max(s1), v2.min(s1));
+}
+
+@always_inline
+const fn simd_sort_v8<K: SimdInt>(v: Simd<K, 8>) Simd<K, 8>
+    panics if false
+{
+    let m1 = Mask::<8>::from_array([false, true, false, true, false, true, false, true]);
+    let m2 = Mask::<8>::from_array([false, false, true, true, false, false, true, true]);
+    let m4 = Mask::<8>::from_array([false, false, false, false, true, true, true, true]);
+    let s1 = swizzle(v, [1, 0, 3, 2, 5, 4, 7, 6]);
+    let v1 = m1.choose(v.max(s1), v.min(s1));
+    let s2 = swizzle(v1, [3, 2, 1, 0, 7, 6, 5, 4]);
+    let v2 = m2.choose(v1.max(s2), v1.min(s2));
+    let s3 = swizzle(v2, [1, 0, 3, 2, 5, 4, 7, 6]);
+    let v3 = m1.choose(v2.max(s3), v2.min(s3));
+    let s4 = swizzle(v3, [7, 6, 5, 4, 3, 2, 1, 0]);
+    let v4 = m4.choose(v3.max(s4), v3.min(s4));
+    let s5 = swizzle(v4, [2, 3, 0, 1, 6, 7, 4, 5]);
+    let v5 = m2.choose(v4.max(s5), v4.min(s5));
+    let s6 = swizzle(v5, [1, 0, 3, 2, 5, 4, 7, 6]);
+    return m1.choose(v5.max(s6), v5.min(s6));
+}
+
+@always_inline
+const fn simd_merge2_v8<K: SimdInt>(a: Simd<K, 8>, b: Simd<K, 8>) (Simd<K, 8>, Simd<K, 8>)
+    panics if false
+{
+    let br = swizzle(b, [7, 6, 5, 4, 3, 2, 1, 0]);
+    return (simd_clean_v8(a.min(br)), simd_clean_v8(a.max(br)));
+}
+
+@always_inline
+const fn simd_merge4_v8<K: SimdInt>(a0: Simd<K, 8>, a1: Simd<K, 8>, b0: Simd<K, 8>, b1: Simd<K, 8>) (
+    Simd<K, 8>,
+    Simd<K, 8>,
+    Simd<K, 8>,
+    Simd<K, 8>
+)
+    panics if false
+{
+    let rb0 = swizzle(b1, [7, 6, 5, 4, 3, 2, 1, 0]);
+    let rb1 = swizzle(b0, [7, 6, 5, 4, 3, 2, 1, 0]);
+    let x0 = a0.min(rb0);
+    let y0 = a0.max(rb0);
+    let x1 = a1.min(rb1);
+    let y1 = a1.max(rb1);
+    return (simd_clean_v8(x0.min(x1)), simd_clean_v8(x0.max(x1)), simd_clean_v8(y0.min(y1)), simd_clean_v8(y0.max(y1)));
+}
+
+@always_inline
+const fn simd_merge8_v8<K: SimdInt>(
+    a0: Simd<K, 8>,
+    a1: Simd<K, 8>,
+    a2: Simd<K, 8>,
+    a3: Simd<K, 8>,
+    b0: Simd<K, 8>,
+    b1: Simd<K, 8>,
+    b2: Simd<K, 8>,
+    b3: Simd<K, 8>,
+) (Simd<K, 8>, Simd<K, 8>, Simd<K, 8>, Simd<K, 8>, Simd<K, 8>, Simd<K, 8>, Simd<K, 8>, Simd<K, 8>)
+    panics if false
+{
+    let rb0 = swizzle(b3, [7, 6, 5, 4, 3, 2, 1, 0]);
+    let rb1 = swizzle(b2, [7, 6, 5, 4, 3, 2, 1, 0]);
+    let rb2 = swizzle(b1, [7, 6, 5, 4, 3, 2, 1, 0]);
+    let rb3 = swizzle(b0, [7, 6, 5, 4, 3, 2, 1, 0]);
+    let x0 = a0.min(rb0);
+    let y0 = a0.max(rb0);
+    let x1 = a1.min(rb1);
+    let y1 = a1.max(rb1);
+    let x2 = a2.min(rb2);
+    let y2 = a2.max(rb2);
+    let x3 = a3.min(rb3);
+    let y3 = a3.max(rb3);
+    let p0 = x0.min(x2);
+    let p2 = x0.max(x2);
+    let p1 = x1.min(x3);
+    let p3 = x1.max(x3);
+    let q0 = y0.min(y2);
+    let q2 = y0.max(y2);
+    let q1 = y1.min(y3);
+    let q3 = y1.max(y3);
+    return (
+        simd_clean_v8(p0.min(p1)),
+        simd_clean_v8(p0.max(p1)),
+        simd_clean_v8(p2.min(p3)),
+        simd_clean_v8(p2.max(p3)),
+        simd_clean_v8(q0.min(q1)),
+        simd_clean_v8(q0.max(q1)),
+        simd_clean_v8(q2.min(q3)),
+        simd_clean_v8(q2.max(q3))
+    );
+}
+
+@trusted
+const fn simd_sort_small_v8<T: SimdInt + Ord + Copy>(v: []mut T, lo: usize, hi: usize, max_val: T)
+    requires lo <= hi && hi <= v.len() && hi - lo <= 64
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    let n = hi.wrapping_sub(lo);
+    if n < 2 {
+        return;
+    }
+    let p = unsafe (v.ptr + lo);
+    if n == 2 {
+        let a = unsafe p[0];
+        let b = unsafe p[1];
+        if a > b {
+            unsafe p[0] = b;
+            unsafe p[1] = a;
+        }
+        return;
+    }
+    if n <= 8 {
+        let mut buf: [T; 8] = [max_val; 8];
+        let bp = (&mut buf[0]) as *mut T;
+        for i in 0..n {
+            unsafe bp[i] = unsafe p[i];
+        }
+        let s = simd_sort_v8(Simd::<T, 8>::from_array(buf)).to_array();
+        let sp = (&s[0]) as *const T;
+        for i in 0..n {
+            unsafe p[i] = unsafe sp[i];
+        }
+        return;
+    }
+    if n <= 16 {
+        let v0 = simd_sort_v8(unsafe load_unaligned::<T, 8>(p));
+        let mut buf: [T; 8] = [max_val; 8];
+        let bp = (&mut buf[0]) as *mut T;
+        for i in 8..n {
+            unsafe bp[i.wrapping_sub(8)] = unsafe p[i];
+        }
+        let v1 = simd_sort_v8(Simd::<T, 8>::from_array(buf));
+        let (r0, r1) = simd_merge2_v8(v0, v1);
+        unsafe store_unaligned(p, r0);
+        let s1 = r1.to_array();
+        let sp = (&s1[0]) as *const T;
+        for i in 8..n {
+            unsafe p[i] = unsafe sp[i.wrapping_sub(8)];
+        }
+        return;
+    }
+    if n <= 32 {
+        let (a0, a1) = simd_merge2_v8(
+            simd_sort_v8(unsafe load_unaligned::<T, 8>(p)),
+            simd_sort_v8(unsafe load_unaligned::<T, 8>(p + 8)),
+        );
+        let mut buf: [T; 16] = [max_val; 16];
+        let bp = (&mut buf[0]) as *mut T;
+        for i in 16..n {
+            unsafe bp[i.wrapping_sub(16)] = unsafe p[i];
+        }
+        let (b0, b1) = simd_merge2_v8(
+            simd_sort_v8(unsafe load_unaligned::<T, 8>(bp)),
+            simd_sort_v8(unsafe load_unaligned::<T, 8>(bp + 8)),
+        );
+        let (r0, r1, r2, r3) = simd_merge4_v8(a0, a1, b0, b1);
+        unsafe store_unaligned(p, r0);
+        unsafe store_unaligned(p + 8, r1);
+        unsafe store_unaligned(bp, r2);
+        unsafe store_unaligned(bp + 8, r3);
+        for i in 16..n {
+            unsafe p[i] = unsafe bp[i.wrapping_sub(16)];
+        }
+        return;
+    }
+    let (l0, l1) = simd_merge2_v8(
+        simd_sort_v8(unsafe load_unaligned::<T, 8>(p)),
+        simd_sort_v8(unsafe load_unaligned::<T, 8>(p + 8)),
+    );
+    let (l2, l3) = simd_merge2_v8(
+        simd_sort_v8(unsafe load_unaligned::<T, 8>(p + 16)),
+        simd_sort_v8(unsafe load_unaligned::<T, 8>(p + 24)),
+    );
+    let (a0, a1, a2, a3) = simd_merge4_v8(l0, l1, l2, l3);
+    let mut b_buf: [T; 32] = [max_val; 32];
+    let bp = (&mut b_buf[0]) as *mut T;
+    for i in 32..n {
+        unsafe bp[i.wrapping_sub(32)] = unsafe p[i];
+    }
+    let (m0, m1) = simd_merge2_v8(
+        simd_sort_v8(unsafe load_unaligned::<T, 8>(bp)),
+        simd_sort_v8(unsafe load_unaligned::<T, 8>(bp + 8)),
+    );
+    let (m2, m3) = simd_merge2_v8(
+        simd_sort_v8(unsafe load_unaligned::<T, 8>(bp + 16)),
+        simd_sort_v8(unsafe load_unaligned::<T, 8>(bp + 24)),
+    );
+    let (b0, b1, b2, b3) = simd_merge4_v8(m0, m1, m2, m3);
+    let (r0, r1, r2, r3, r4, r5, r6, r7) = simd_merge8_v8(a0, a1, a2, a3, b0, b1, b2, b3);
+    unsafe store_unaligned(p, r0);
+    unsafe store_unaligned(p + 8, r1);
+    unsafe store_unaligned(p + 16, r2);
+    unsafe store_unaligned(p + 24, r3);
+    unsafe store_unaligned(bp, r4);
+    unsafe store_unaligned(bp + 8, r5);
+    unsafe store_unaligned(bp + 16, r6);
+    unsafe store_unaligned(bp + 24, r7);
+    for i in 32..n {
+        unsafe p[i] = unsafe bp[i.wrapping_sub(32)];
+    }
+}
+
+// --- 16-lane (`i8`, `u8`) bitonic sorting networks (up to 64 elements in 4 registers) + counting sort ---
+
+@always_inline
+const fn simd_clean_v16<K: SimdInt>(v: Simd<K, 16>) Simd<K, 16>
+    panics if false
+{
+    let m8 = Mask::<16>::from_array(
+        [false, false, false, false, false, false, false, false, true, true, true, true, true, true, true, true],
+    );
+    let m4 = Mask::<16>::from_array(
+        [false, false, false, false, true, true, true, true, false, false, false, false, true, true, true, true],
+    );
+    let m2 = Mask::<16>::from_array(
+        [false, false, true, true, false, false, true, true, false, false, true, true, false, false, true, true],
+    );
+    let m1 = Mask::<16>::from_array(
+        [false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true],
+    );
+    let s8 = swizzle(v, [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7]);
+    let v1 = m8.choose(v.max(s8), v.min(s8));
+    let s4 = swizzle(v1, [4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11]);
+    let v2 = m4.choose(v1.max(s4), v1.min(s4));
+    let s2 = swizzle(v2, [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13]);
+    let v3 = m2.choose(v2.max(s2), v2.min(s2));
+    let s1 = swizzle(v3, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]);
+    return m1.choose(v3.max(s1), v3.min(s1));
+}
+
+@always_inline
+const fn simd_sort_v16<K: SimdInt>(v: Simd<K, 16>) Simd<K, 16>
+    panics if false
+{
+    let m1 = Mask::<16>::from_array(
+        [false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true],
+    );
+    let m2 = Mask::<16>::from_array(
+        [false, false, true, true, false, false, true, true, false, false, true, true, false, false, true, true],
+    );
+    let m4 = Mask::<16>::from_array(
+        [false, false, false, false, true, true, true, true, false, false, false, false, true, true, true, true],
+    );
+    let m8 = Mask::<16>::from_array(
+        [false, false, false, false, false, false, false, false, true, true, true, true, true, true, true, true],
+    );
+    let s1 = swizzle(v, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]);
+    let v1 = m1.choose(v.max(s1), v.min(s1));
+    let s2 = swizzle(v1, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]);
+    let v2 = m2.choose(v1.max(s2), v1.min(s2));
+    let s3 = swizzle(v2, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]);
+    let v3 = m1.choose(v2.max(s3), v2.min(s3));
+    let s4 = swizzle(v3, [7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8]);
+    let v4 = m4.choose(v3.max(s4), v3.min(s4));
+    let s5 = swizzle(v4, [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13]);
+    let v5 = m2.choose(v4.max(s5), v4.min(s5));
+    let s6 = swizzle(v5, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]);
+    let v6 = m1.choose(v5.max(s6), v5.min(s6));
+    let s7 = swizzle(v6, [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+    let v7 = m8.choose(v6.max(s7), v6.min(s7));
+    let s8 = swizzle(v7, [4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11]);
+    let v8 = m4.choose(v7.max(s8), v7.min(s8));
+    let s9 = swizzle(v8, [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13]);
+    let v9 = m2.choose(v8.max(s9), v8.min(s9));
+    let s10 = swizzle(v9, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]);
+    return m1.choose(v9.max(s10), v9.min(s10));
+}
+
+@always_inline
+const fn simd_merge2_v16<K: SimdInt>(a: Simd<K, 16>, b: Simd<K, 16>) (Simd<K, 16>, Simd<K, 16>)
+    panics if false
+{
+    let br = swizzle(b, [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+    return (simd_clean_v16(a.min(br)), simd_clean_v16(a.max(br)));
+}
+
+@always_inline
+const fn simd_merge4_v16<K: SimdInt>(a0: Simd<K, 16>, a1: Simd<K, 16>, b0: Simd<K, 16>, b1: Simd<K, 16>) (
+    Simd<K, 16>,
+    Simd<K, 16>,
+    Simd<K, 16>,
+    Simd<K, 16>
+)
+    panics if false
+{
+    let rb0 = swizzle(b1, [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+    let rb1 = swizzle(b0, [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+    let x0 = a0.min(rb0);
+    let y0 = a0.max(rb0);
+    let x1 = a1.min(rb1);
+    let y1 = a1.max(rb1);
+    return (
+        simd_clean_v16(x0.min(x1)),
+        simd_clean_v16(x0.max(x1)),
+        simd_clean_v16(y0.min(y1)),
+        simd_clean_v16(y0.max(y1))
+    );
+}
+
+@trusted
+const fn simd_sort_small_v16<T: SimdInt + Ord + Copy>(v: []mut T, lo: usize, hi: usize, max_val: T)
+    requires lo <= hi && hi <= v.len() && hi - lo <= 64
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    let n = hi.wrapping_sub(lo);
+    if n < 2 {
+        return;
+    }
+    let p = unsafe (v.ptr + lo);
+    if n == 2 {
+        let a = unsafe p[0];
+        let b = unsafe p[1];
+        if a > b {
+            unsafe p[0] = b;
+            unsafe p[1] = a;
+        }
+        return;
+    }
+    if n <= 16 {
+        let mut buf: [T; 16] = [max_val; 16];
+        let bp = (&mut buf[0]) as *mut T;
+        for i in 0..n {
+            unsafe bp[i] = unsafe p[i];
+        }
+        let s = simd_sort_v16(Simd::<T, 16>::from_array(buf)).to_array();
+        let sp = (&s[0]) as *const T;
+        for i in 0..n {
+            unsafe p[i] = unsafe sp[i];
+        }
+        return;
+    }
+    if n <= 32 {
+        let v0 = simd_sort_v16(unsafe load_unaligned::<T, 16>(p));
+        let mut buf: [T; 16] = [max_val; 16];
+        let bp = (&mut buf[0]) as *mut T;
+        for i in 16..n {
+            unsafe bp[i.wrapping_sub(16)] = unsafe p[i];
+        }
+        let v1 = simd_sort_v16(Simd::<T, 16>::from_array(buf));
+        let (r0, r1) = simd_merge2_v16(v0, v1);
+        unsafe store_unaligned(p, r0);
+        let s1 = r1.to_array();
+        let sp = (&s1[0]) as *const T;
+        for i in 16..n {
+            unsafe p[i] = unsafe sp[i.wrapping_sub(16)];
+        }
+        return;
+    }
+    let (a0, a1) = simd_merge2_v16(
+        simd_sort_v16(unsafe load_unaligned::<T, 16>(p)),
+        simd_sort_v16(unsafe load_unaligned::<T, 16>(p + 16)),
+    );
+    let mut b_buf: [T; 32] = [max_val; 32];
+    let bp = (&mut b_buf[0]) as *mut T;
+    for i in 32..n {
+        unsafe bp[i.wrapping_sub(32)] = unsafe p[i];
+    }
+    let (b0, b1) = simd_merge2_v16(
+        simd_sort_v16(unsafe load_unaligned::<T, 16>(bp)),
+        simd_sort_v16(unsafe load_unaligned::<T, 16>(bp + 16)),
+    );
+    let (r0, r1, r2, r3) = simd_merge4_v16(a0, a1, b0, b1);
+    unsafe store_unaligned(p, r0);
+    unsafe store_unaligned(p + 16, r1);
+    unsafe store_unaligned(bp, r2);
+    unsafe store_unaligned(bp + 16, r3);
+    for i in 32..n {
+        unsafe p[i] = unsafe bp[i.wrapping_sub(32)];
+    }
+}
+
+@trusted
+const fn simd_sort_count_u8(v: []mut u8)
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted(v.view())
+    panics if false
+{
+    let n = v.len();
+    if n <= 64 {
+        simd_sort_small_v16(v, 0, n, u8::MAX);
+        return;
+    }
+    if simd_is_sorted_vec::<u8, u8, 16, SimdIntOrder<u8>>(
+        unsafe Slice::<u8> { ptr: v.ptr, len: n },
+        0,
+        n,
+        SimdIntOrder::<u8> { max_val: u8::MAX },
+    ) {
+        return;
+    }
+    let mut counts: [usize; 256] = [0; 256];
+    let p = v.ptr;
+    for i in 0..n {
+        let b = (unsafe p[i]) as usize;
+        counts[b] = counts[b].wrapping_add(1);
+    }
+    let mut pos: usize = 0;
+    for b in 0..256usize {
+        let mut c = counts[b];
+        if c == 0 {
+            continue;
+        }
+        let val = b as u8;
+        if c >= 16 {
+            let sv = Simd::<u8, 16>::splat(val);
+            while c >= 16 {
+                unsafe store_unaligned(p + pos, sv);
+                pos = pos.wrapping_add(16);
+                c = c.wrapping_sub(16);
+            }
+        }
+        while c > 0 {
+            unsafe p[pos] = val;
+            pos = pos.wrapping_add(1);
+            c = c.wrapping_sub(1);
+        }
+    }
+}
+
+@trusted
+const fn simd_sort_count_i8(v: []mut i8)
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted(v.view())
+    panics if false
+{
+    let n = v.len();
+    if n <= 64 {
+        simd_sort_small_v16(v, 0, n, i8::MAX);
+        return;
+    }
+    if simd_is_sorted_vec::<i8, i8, 16, SimdIntOrder<i8>>(
+        unsafe Slice::<i8> { ptr: v.ptr, len: n },
+        0,
+        n,
+        SimdIntOrder::<i8> { max_val: i8::MAX },
+    ) {
+        return;
+    }
+    let mut counts: [usize; 256] = [0; 256];
+    let p = v.ptr;
+    for i in 0..n {
+        let b = ((unsafe p[i]) as u8 ^ 0x80u8) as usize;
+        counts[b] = counts[b].wrapping_add(1);
+    }
+    let mut pos: usize = 0;
+    for b in 0..256usize {
+        let mut c = counts[b];
+        if c == 0 {
+            continue;
+        }
+        let val = (b as u8 ^ 0x80u8) as i8;
+        if c >= 16 {
+            let sv = Simd::<i8, 16>::splat(val);
+            while c >= 16 {
+                unsafe store_unaligned(p + pos, sv);
+                pos = pos.wrapping_add(16);
+                c = c.wrapping_sub(16);
+            }
+        }
+        while c > 0 {
+            unsafe p[pos] = val;
+            pos = pos.wrapping_add(1);
+            c = c.wrapping_sub(1);
+        }
+    }
+}
+
+// --- 4-vector batched branchless two-sided in-place SIMD partitions (`v2`, `v4`, `v4_16`) ---
+
+// Branchless Lomuto in-place partition for 64-bit elements (`i64`, `u64`, `f64`): uses only 5 live
+// registers (zero stack spills) and streams sequentially forward for hardware prefetching while
+// comparing `f64` through `f64_total_key` with zero strict-aliasing violations.
+@trusted
+const fn simd_partition_v2<
+    T: SimdElement + Ord + Copy,
+    K: SimdInt + Ord + Copy,
+    O: SimdOrder<T, K, 2>,
+    const STRICT: usize
+>(v: []mut T, lo: usize, hi: usize, piv: T, ord: O) usize
+    requires lo <= hi && hi <= v.len()
+    ensures |mid| lo <= mid && mid <= hi && v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures |mid| STRICT != 0 ==> forall a in lo as int..mid as int { T::less(&v.view()[a], &piv) }
+    ensures |mid| STRICT != 0 ==> forall b in mid as int..hi as int { !T::less(&v.view()[b], &piv) }
+    ensures |mid| STRICT == 0 ==> forall a in lo as int..mid as int { !T::less(&piv, &v.view()[a]) }
+    ensures |mid| STRICT == 0 ==> forall b in mid as int..hi as int { T::less(&piv, &v.view()[b]) }
+    panics if false
+{
+    if lo == hi {
+        return lo;
+    }
+    let base = v.ptr;
+    let piv_k = ord.to_key(piv);
+    let first = unsafe base[lo];
+    let mut lt = lo;
+    let mut i = lo.wrapping_add(1);
+    while i < hi {
+        let x = unsafe base[i];
+        let xk = ord.to_key(x);
+        let is_left = if STRICT != 0 {
+            xk < piv_k
+        } else {
+            xk <= piv_k
+        } as usize;
+        unsafe base[i.wrapping_sub(1)] = unsafe base[lt];
+        unsafe base[lt] = x;
+        lt = lt.wrapping_add(is_left);
+        i = i.wrapping_add(1);
+    }
+    let fk = ord.to_key(first);
+    let f_left = if STRICT != 0 {
+        fk < piv_k
+    } else {
+        fk <= piv_k
+    } as usize;
+    unsafe base[hi.wrapping_sub(1)] = unsafe base[lt];
+    unsafe base[lt] = first;
+    return lt.wrapping_add(f_left);
+}
+
+@always_inline
+const fn simd_part_one_v4<
+    T: SimdElement + Ord + Copy,
+    K: SimdInt + Ord + Copy,
+    O: SimdOrder<T, K, 4>,
+    const STRICT: usize
+>(cur: Simd<T, 4>, pv_key: Simd<K, 4>, ord: O) (Simd<T, 4>, usize)
+    panics if false
+{
+    let ck = ord.v_to_key(cur);
+    let m = if STRICT != 0 {
+        ck.less_than(pv_key)
+    } else {
+        ck.less_equal(pv_key)
+    };
+    let bits = m.to_bits() as usize;
+    let lt = (unsafe SIMD_POP4[bits]) as usize;
+    let perm = unsafe load_unaligned::<u8, 16>((&SIMD_PERM4_32[0]) as *const u8 + bits.wrapping_mul(16));
+    let vp = swizzle_or_zero(cur.bitcast::<u8, 16>(), perm).bitcast::<T, 4>();
+    return (vp, lt);
+}
+
+@trusted
+const fn simd_partition_v4<
+    T: SimdElement + Ord + Copy,
+    K: SimdInt + Ord + Copy,
+    O: SimdOrder<T, K, 4>,
+    const STRICT: usize
+>(v: []mut T, lo: usize, hi: usize, piv: T, ord: O) usize
+    requires lo <= hi && hi <= v.len()
+    ensures |mid| lo <= mid && mid <= hi && v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures |mid| STRICT != 0 ==> forall a in lo as int..mid as int { T::less(&v.view()[a], &piv) }
+    ensures |mid| STRICT != 0 ==> forall b in mid as int..hi as int { !T::less(&v.view()[b], &piv) }
+    ensures |mid| STRICT == 0 ==> forall a in lo as int..mid as int { !T::less(&piv, &v.view()[a]) }
+    ensures |mid| STRICT == 0 ==> forall b in mid as int..hi as int { T::less(&piv, &v.view()[b]) }
+    panics if false
+{
+    let n = hi.wrapping_sub(lo);
+    let base = v.ptr;
+    let piv_k = ord.to_key(piv);
+    if n < 32 {
+        if n < 8 {
+            let mut w = lo;
+            for i in lo..hi {
+                let x = unsafe base[i];
+                let xk = ord.to_key(x);
+                let go_l = if STRICT != 0 {
+                    xk < piv_k
+                } else {
+                    xk <= piv_k
+                };
+                if go_l {
+                    unsafe base[i] = unsafe base[w];
+                    unsafe base[w] = x;
+                    w = w.wrapping_add(1);
+                }
+            }
+            return w;
+        }
+        let pv = Simd::<K, 4>::splat(piv_k);
+        let l0 = unsafe load_unaligned::<T, 4>(base + lo);
+        let r0 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(4));
+        let mut wl = lo;
+        let mut rl = lo.wrapping_add(4);
+        let mut rr = hi.wrapping_sub(4);
+        let mut wr = hi;
+        while rl.wrapping_add(4) <= rr {
+            let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
+            let src = if take_l {
+                rl
+            } else {
+                rr.wrapping_sub(4)
+            };
+            let cur = unsafe load_unaligned::<T, 4>(base + src);
+            rl = rl.wrapping_add(
+                if take_l {
+                    4
+                } else {
+                    0
+                },
+            );
+            rr = rr.wrapping_sub(
+                if take_l {
+                    0
+                } else {
+                    4
+                },
+            );
+            let (vp, lt) = simd_part_one_v4::<T, K, O, STRICT>(cur, pv, ord);
+            unsafe store_unaligned(base + wl, vp);
+            unsafe store_unaligned(base + wr.wrapping_sub(4), vp);
+            wl = wl.wrapping_add(lt);
+            wr = wr.wrapping_sub(4usize.wrapping_sub(lt));
+        }
+        while rl < rr {
+            let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
+            let src = if take_l {
+                rl
+            } else {
+                rr.wrapping_sub(1)
+            };
+            let x = unsafe base[src];
+            rl = rl.wrapping_add(
+                if take_l {
+                    1
+                } else {
+                    0
+                },
+            );
+            rr = rr.wrapping_sub(
+                if take_l {
+                    0
+                } else {
+                    1
+                },
+            );
+            let xk = ord.to_key(x);
+            let g = if STRICT != 0 {
+                xk < piv_k
+            } else {
+                xk <= piv_k
+            } as usize;
+            unsafe base[wl] = x;
+            unsafe base[wr.wrapping_sub(1)] = x;
+            wl = wl.wrapping_add(g);
+            wr = wr.wrapping_sub(1usize.wrapping_sub(g));
+        }
+        let (vp0, lt0) = simd_part_one_v4::<T, K, O, STRICT>(l0, pv, ord);
+        unsafe store_unaligned(base + wl, vp0);
+        unsafe store_unaligned(base + wr.wrapping_sub(4), vp0);
+        wl = wl.wrapping_add(lt0);
+        let (vp1, lt1) = simd_part_one_v4::<T, K, O, STRICT>(r0, pv, ord);
+        unsafe store_unaligned(base + wl, vp1);
+        return wl.wrapping_add(lt1);
+    }
+
+    let pv = Simd::<K, 4>::splat(piv_k);
+    let l0 = unsafe load_unaligned::<T, 4>(base + lo);
+    let l1 = unsafe load_unaligned::<T, 4>(base + lo.wrapping_add(4));
+    let l2 = unsafe load_unaligned::<T, 4>(base + lo.wrapping_add(8));
+    let l3 = unsafe load_unaligned::<T, 4>(base + lo.wrapping_add(12));
+    let r0 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(16));
+    let r1 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(12));
+    let r2 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(8));
+    let r3 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(4));
+    let mut wl = lo;
+    let mut rl = lo.wrapping_add(16);
+    let mut rr = hi.wrapping_sub(16);
+    let mut wr = hi;
+
+    while rl.wrapping_add(16) <= rr {
+        let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
+        let src = if take_l {
+            rl
+        } else {
+            rr.wrapping_sub(16)
+        };
+        let c0 = unsafe load_unaligned::<T, 4>(base + src);
+        let c1 = unsafe load_unaligned::<T, 4>(base + src.wrapping_add(4));
+        let c2 = unsafe load_unaligned::<T, 4>(base + src.wrapping_add(8));
+        let c3 = unsafe load_unaligned::<T, 4>(base + src.wrapping_add(12));
+        rl = rl.wrapping_add(
+            if take_l {
+                16
+            } else {
+                0
+            },
+        );
+        rr = rr.wrapping_sub(
+            if take_l {
+                0
+            } else {
+                16
+            },
+        );
+
+        let (vp0, lt0) = simd_part_one_v4::<T, K, O, STRICT>(c0, pv, ord);
+        let (vp1, lt1) = simd_part_one_v4::<T, K, O, STRICT>(c1, pv, ord);
+        let (vp2, lt2) = simd_part_one_v4::<T, K, O, STRICT>(c2, pv, ord);
+        let (vp3, lt3) = simd_part_one_v4::<T, K, O, STRICT>(c3, pv, ord);
+
+        let lt01 = lt0.wrapping_add(lt1);
+        let lt012 = lt01.wrapping_add(lt2);
+        let lt0123 = lt012.wrapping_add(lt3);
+        let wl1 = wl.wrapping_add(lt0);
+        let wl2 = wl.wrapping_add(lt01);
+        let wl3 = wl.wrapping_add(lt012);
+        let wl4 = wl.wrapping_add(lt0123);
+        let wr1 = wr.wrapping_sub(4usize.wrapping_sub(lt0));
+        let wr2 = wr.wrapping_sub(8usize.wrapping_sub(lt01));
+        let wr3 = wr.wrapping_sub(12usize.wrapping_sub(lt012));
+        let wr4 = wr.wrapping_sub(16usize.wrapping_sub(lt0123));
+
+        unsafe store_unaligned(base + wl, vp0);
+        unsafe store_unaligned(base + wl1, vp1);
+        unsafe store_unaligned(base + wl2, vp2);
+        unsafe store_unaligned(base + wl3, vp3);
+        unsafe store_unaligned(base + wr.wrapping_sub(4), vp0);
+        unsafe store_unaligned(base + wr1.wrapping_sub(4), vp1);
+        unsafe store_unaligned(base + wr2.wrapping_sub(4), vp2);
+        unsafe store_unaligned(base + wr3.wrapping_sub(4), vp3);
+        wl = wl4;
+        wr = wr4;
+    }
+    while rl.wrapping_add(4) <= rr {
+        let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
+        let src = if take_l {
+            rl
+        } else {
+            rr.wrapping_sub(4)
+        };
+        let cur = unsafe load_unaligned::<T, 4>(base + src);
+        rl = rl.wrapping_add(
+            if take_l {
+                4
+            } else {
+                0
+            },
+        );
+        rr = rr.wrapping_sub(
+            if take_l {
+                0
+            } else {
+                4
+            },
+        );
+        let (vp, lt) = simd_part_one_v4::<T, K, O, STRICT>(cur, pv, ord);
+        unsafe store_unaligned(base + wl, vp);
+        unsafe store_unaligned(base + wr.wrapping_sub(4), vp);
+        wl = wl.wrapping_add(lt);
+        wr = wr.wrapping_sub(4usize.wrapping_sub(lt));
+    }
+    while rl < rr {
+        let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
+        let src = if take_l {
+            rl
+        } else {
+            rr.wrapping_sub(1)
+        };
+        let x = unsafe base[src];
+        rl = rl.wrapping_add(
+            if take_l {
+                1
+            } else {
+                0
+            },
+        );
+        rr = rr.wrapping_sub(
+            if take_l {
+                0
+            } else {
+                1
+            },
+        );
+        let xk = ord.to_key(x);
+        let g = if STRICT != 0 {
+            xk < piv_k
+        } else {
+            xk <= piv_k
+        } as usize;
+        unsafe base[wl] = x;
+        unsafe base[wr.wrapping_sub(1)] = x;
+        wl = wl.wrapping_add(g);
+        wr = wr.wrapping_sub(1usize.wrapping_sub(g));
+    }
+    let bufs: [Simd<T, 4>; 7] = [l0, l1, l2, l3, r0, r1, r2];
+    let bp = (&bufs[0]) as *const Simd<T, 4>;
+    for i in 0..7usize {
+        let (vp, lt) = simd_part_one_v4::<T, K, O, STRICT>(unsafe bp[i], pv, ord);
+        unsafe store_unaligned(base + wl, vp);
+        unsafe store_unaligned(base + wr.wrapping_sub(4), vp);
+        wl = wl.wrapping_add(lt);
+        wr = wr.wrapping_sub(4usize.wrapping_sub(lt));
+    }
+    let (vpf, ltf) = simd_part_one_v4::<T, K, O, STRICT>(r3, pv, ord);
+    unsafe store_unaligned(base + wl, vpf);
+    return wl.wrapping_add(ltf);
+}
+
+@always_inline
+const fn simd_part_one_v4_16<T: SimdInt, const STRICT: usize>(cur: Simd<T, 4>, pv: Simd<T, 4>) (Simd<T, 4>, usize)
+    panics if false
+{
+    let m = if STRICT != 0 {
+        cur.less_than(pv)
+    } else {
+        cur.less_equal(pv)
+    };
+    let bits = m.to_bits() as usize;
+    let lt = (unsafe SIMD_POP4[bits]) as usize;
+    let perm = unsafe load_unaligned::<u8, 8>((&SIMD_PERM4_16[0]) as *const u8 + bits.wrapping_mul(8));
+    let vp = swizzle_or_zero(cur.bitcast::<u8, 8>(), perm).bitcast::<T, 4>();
+    return (vp, lt);
+}
+
+@trusted
+const fn simd_partition_v4_16<T: SimdInt + Ord + Copy, const STRICT: usize>(v: []mut T, lo: usize, hi: usize, piv: T) usize
+    requires lo <= hi && hi <= v.len()
+    ensures |mid| lo <= mid && mid <= hi && v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures |mid| STRICT != 0 ==> forall a in lo as int..mid as int { T::less(&v.view()[a], &piv) }
+    ensures |mid| STRICT != 0 ==> forall b in mid as int..hi as int { !T::less(&v.view()[b], &piv) }
+    ensures |mid| STRICT == 0 ==> forall a in lo as int..mid as int { !T::less(&piv, &v.view()[a]) }
+    ensures |mid| STRICT == 0 ==> forall b in mid as int..hi as int { T::less(&piv, &v.view()[b]) }
+    panics if false
+{
+    let n = hi.wrapping_sub(lo);
+    let base = v.ptr;
+    if n < 32 {
+        if n < 8 {
+            let mut w = lo;
+            for i in lo..hi {
+                let x = unsafe base[i];
+                let go_l = if STRICT != 0 {
+                    x < piv
+                } else {
+                    x <= piv
+                };
+                if go_l {
+                    unsafe base[i] = unsafe base[w];
+                    unsafe base[w] = x;
+                    w = w.wrapping_add(1);
+                }
+            }
+            return w;
+        }
+        let pv = Simd::<T, 4>::splat(piv);
+        let l0 = unsafe load_unaligned::<T, 4>(base + lo);
+        let r0 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(4));
+        let mut wl = lo;
+        let mut rl = lo.wrapping_add(4);
+        let mut rr = hi.wrapping_sub(4);
+        let mut wr = hi;
+        while rl.wrapping_add(4) <= rr {
+            let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
+            let src = if take_l {
+                rl
+            } else {
+                rr.wrapping_sub(4)
+            };
+            let cur = unsafe load_unaligned::<T, 4>(base + src);
+            rl = rl.wrapping_add(
+                if take_l {
+                    4
+                } else {
+                    0
+                },
+            );
+            rr = rr.wrapping_sub(
+                if take_l {
+                    0
+                } else {
+                    4
+                },
+            );
+            let (vp, lt) = simd_part_one_v4_16::<T, STRICT>(cur, pv);
+            unsafe store_unaligned(base + wl, vp);
+            unsafe store_unaligned(base + wr.wrapping_sub(4), vp);
+            wl = wl.wrapping_add(lt);
+            wr = wr.wrapping_sub(4usize.wrapping_sub(lt));
+        }
+        while rl < rr {
+            let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
+            let src = if take_l {
+                rl
+            } else {
+                rr.wrapping_sub(1)
+            };
+            let x = unsafe base[src];
+            rl = rl.wrapping_add(
+                if take_l {
+                    1
+                } else {
+                    0
+                },
+            );
+            rr = rr.wrapping_sub(
+                if take_l {
+                    0
+                } else {
+                    1
+                },
+            );
+            let g = if STRICT != 0 {
+                x < piv
+            } else {
+                x <= piv
+            } as usize;
+            unsafe base[wl] = x;
+            unsafe base[wr.wrapping_sub(1)] = x;
+            wl = wl.wrapping_add(g);
+            wr = wr.wrapping_sub(1usize.wrapping_sub(g));
+        }
+        let (vp0, lt0) = simd_part_one_v4_16::<T, STRICT>(l0, pv);
+        unsafe store_unaligned(base + wl, vp0);
+        unsafe store_unaligned(base + wr.wrapping_sub(4), vp0);
+        wl = wl.wrapping_add(lt0);
+        let (vp1, lt1) = simd_part_one_v4_16::<T, STRICT>(r0, pv);
+        unsafe store_unaligned(base + wl, vp1);
+        return wl.wrapping_add(lt1);
+    }
+
+    let pv = Simd::<T, 4>::splat(piv);
+    let l0 = unsafe load_unaligned::<T, 4>(base + lo);
+    let l1 = unsafe load_unaligned::<T, 4>(base + lo.wrapping_add(4));
+    let l2 = unsafe load_unaligned::<T, 4>(base + lo.wrapping_add(8));
+    let l3 = unsafe load_unaligned::<T, 4>(base + lo.wrapping_add(12));
+    let r0 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(16));
+    let r1 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(12));
+    let r2 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(8));
+    let r3 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(4));
+    let mut wl = lo;
+    let mut rl = lo.wrapping_add(16);
+    let mut rr = hi.wrapping_sub(16);
+    let mut wr = hi;
+
+    while rl.wrapping_add(16) <= rr {
+        let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
+        let src = if take_l {
+            rl
+        } else {
+            rr.wrapping_sub(16)
+        };
+        let c0 = unsafe load_unaligned::<T, 4>(base + src);
+        let c1 = unsafe load_unaligned::<T, 4>(base + src.wrapping_add(4));
+        let c2 = unsafe load_unaligned::<T, 4>(base + src.wrapping_add(8));
+        let c3 = unsafe load_unaligned::<T, 4>(base + src.wrapping_add(12));
+        rl = rl.wrapping_add(
+            if take_l {
+                16
+            } else {
+                0
+            },
+        );
+        rr = rr.wrapping_sub(
+            if take_l {
+                0
+            } else {
+                16
+            },
+        );
+
+        let (vp0, lt0) = simd_part_one_v4_16::<T, STRICT>(c0, pv);
+        let (vp1, lt1) = simd_part_one_v4_16::<T, STRICT>(c1, pv);
+        let (vp2, lt2) = simd_part_one_v4_16::<T, STRICT>(c2, pv);
+        let (vp3, lt3) = simd_part_one_v4_16::<T, STRICT>(c3, pv);
+
+        let lt01 = lt0.wrapping_add(lt1);
+        let lt012 = lt01.wrapping_add(lt2);
+        let lt0123 = lt012.wrapping_add(lt3);
+        let wl1 = wl.wrapping_add(lt0);
+        let wl2 = wl.wrapping_add(lt01);
+        let wl3 = wl.wrapping_add(lt012);
+        let wl4 = wl.wrapping_add(lt0123);
+        let wr1 = wr.wrapping_sub(4usize.wrapping_sub(lt0));
+        let wr2 = wr.wrapping_sub(8usize.wrapping_sub(lt01));
+        let wr3 = wr.wrapping_sub(12usize.wrapping_sub(lt012));
+        let wr4 = wr.wrapping_sub(16usize.wrapping_sub(lt0123));
+
+        unsafe store_unaligned(base + wl, vp0);
+        unsafe store_unaligned(base + wl1, vp1);
+        unsafe store_unaligned(base + wl2, vp2);
+        unsafe store_unaligned(base + wl3, vp3);
+        unsafe store_unaligned(base + wr.wrapping_sub(4), vp0);
+        unsafe store_unaligned(base + wr1.wrapping_sub(4), vp1);
+        unsafe store_unaligned(base + wr2.wrapping_sub(4), vp2);
+        unsafe store_unaligned(base + wr3.wrapping_sub(4), vp3);
+        wl = wl4;
+        wr = wr4;
+    }
+    while rl.wrapping_add(4) <= rr {
+        let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
+        let src = if take_l {
+            rl
+        } else {
+            rr.wrapping_sub(4)
+        };
+        let cur = unsafe load_unaligned::<T, 4>(base + src);
+        rl = rl.wrapping_add(
+            if take_l {
+                4
+            } else {
+                0
+            },
+        );
+        rr = rr.wrapping_sub(
+            if take_l {
+                0
+            } else {
+                4
+            },
+        );
+        let (vp, lt) = simd_part_one_v4_16::<T, STRICT>(cur, pv);
+        unsafe store_unaligned(base + wl, vp);
+        unsafe store_unaligned(base + wr.wrapping_sub(4), vp);
+        wl = wl.wrapping_add(lt);
+        wr = wr.wrapping_sub(4usize.wrapping_sub(lt));
+    }
+    while rl < rr {
+        let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
+        let src = if take_l {
+            rl
+        } else {
+            rr.wrapping_sub(1)
+        };
+        let x = unsafe base[src];
+        rl = rl.wrapping_add(
+            if take_l {
+                1
+            } else {
+                0
+            },
+        );
+        rr = rr.wrapping_sub(
+            if take_l {
+                0
+            } else {
+                1
+            },
+        );
+        let g = if STRICT != 0 {
+            x < piv
+        } else {
+            x <= piv
+        } as usize;
+        unsafe base[wl] = x;
+        unsafe base[wr.wrapping_sub(1)] = x;
+        wl = wl.wrapping_add(g);
+        wr = wr.wrapping_sub(1usize.wrapping_sub(g));
+    }
+    let bufs: [Simd<T, 4>; 7] = [l0, l1, l2, l3, r0, r1, r2];
+    let bp = (&bufs[0]) as *const Simd<T, 4>;
+    for i in 0..7usize {
+        let (vp, lt) = simd_part_one_v4_16::<T, STRICT>(unsafe bp[i], pv);
+        unsafe store_unaligned(base + wl, vp);
+        unsafe store_unaligned(base + wr.wrapping_sub(4), vp);
+        wl = wl.wrapping_add(lt);
+        wr = wr.wrapping_sub(4usize.wrapping_sub(lt));
+    }
+    let (vpf, ltf) = simd_part_one_v4_16::<T, STRICT>(r3, pv);
+    unsafe store_unaligned(base + wl, vpf);
+    return wl.wrapping_add(ltf);
+}
+
+// Proved pivot-placing partition wrappers matching `sort_partition_by` and `sort_partition_equal`.
+interface SimdSortKernel<T: Ord + Copy>: Copy {
+    spec fn small_max_spec() usize;
+    fn small_max(self: Self) usize
+        ensures |r| r == Self::small_max_spec() && r >= 2;
+    fn sort_small(self: Self, v: []mut T, lo: usize, hi: usize)
+        requires lo <= hi && hi <= v.len() && hi - lo <= Self::small_max_spec()
+        ensures v.view().len() == old(v.view()).len()
+        ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+        ensures seq_perm(v.view(), old(v.view()))
+        ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int);
+    fn is_sorted_range(self: Self, v: []mut T, lo: usize, hi: usize) bool
+        requires lo <= hi && hi <= v.len()
+        ensures |r| v.view() == old(v.view()) && r == seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int);
+    fn partition_by(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize
+        requires lo <= pi && pi < hi && hi <= v.len()
+        ensures |r| lo <= r && r < hi && v.view().len() == old(v.view()).len()
+        ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+        ensures seq_perm(v.view(), old(v.view()))
+        ensures |r| range_lt_elem::<T, OrdLess<T>>(v.view(), lo as int, r as int, r as int)
+        ensures |r| elem_le_range::<T, OrdLess<T>>(v.view(), r as int, r as int + 1, hi as int);
+    fn partition_equal(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize
+        requires lo <= pi && pi < hi && hi <= v.len()
+        ensures |r| 1 <= r && r <= hi - lo && v.view().len() == old(v.view()).len()
+        ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+        ensures seq_perm(v.view(), old(v.view()))
+        ensures v.view()[lo as int] == old(v.view())[pi as int]
+        ensures |r| forall q in lo as int..lo as int + r as int { !T::less(&v.view()[lo as int], &v.view()[q]) }
+        ensures |r| forall q in lo as int + r as int..hi as int { T::less(&v.view()[lo as int], &v.view()[q]) };
+}
+
+@derive(Copy)
+struct SimdKernelV2<T, K, O: Copy> {
+    ord: O,
+}
+
+extend<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, O: SimdOrder<T, K, 2>> SimdKernelV2<T, K, O> as SimdSortKernel<
+    T
+> {
+    spec fn small_max_spec() usize {
+        return 16;
+    }
+
+    @always_inline
+    pub const fn small_max(self: Self) usize {
+        return 16;
+    }
+
+    @always_inline
+    pub const fn sort_small(self: Self, v: []mut T, lo: usize, hi: usize) {
+        simd_sort_small_v2::<T, K, O>(v, lo, hi, self.ord);
+    }
+
+    @always_inline
+    pub const fn is_sorted_range(self: Self, v: []mut T, lo: usize, hi: usize) bool {
+        return simd_is_sorted_mut_vec::<T, K, 2, O>(v, lo, hi, self.ord);
+    }
+
+    pub const fn partition_by(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize {
+        ghost let s0 = v.view();
+        slice_swap(v, lo, pi);
+        ghost let s1 = v.view();
+        swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
+        let piv = unsafe v.ptr[lo];
+        let mid = simd_partition_v2::<T, K, O, 1>(v, lo + 1, hi, piv, self.ord);
+        ghost let s2 = v.view();
+        seq_perm_trans(s2, s1, s0);
+        seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
+        seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
+        seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
+        let r = mid - 1;
+        slice_swap(v, lo, r);
+        swap_eq_outside_cf(s2, v.view(), lo as int, hi as int, lo as int, r as int);
+        seq_perm_trans(v.view(), s2, s0);
+        seq_eq_outside_trans(v.view(), s2, s0, lo as int, hi as int);
+        part_by_finish::<T, OrdLess<T>>(s2, v.view(), lo as int, r as int, hi as int);
+        return r;
+    }
+
+    pub const fn partition_equal(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize {
+        ghost let s0 = v.view();
+        slice_swap(v, lo, pi);
+        ghost let s1 = v.view();
+        swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
+        let piv = unsafe v.ptr[lo];
+        let mid = simd_partition_v2::<T, K, O, 0>(v, lo + 1, hi, piv, self.ord);
+        ghost let s2 = v.view();
+        seq_perm_trans(s2, s1, s0);
+        seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
+        seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
+        seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
+        T::less_irrefl(&piv);
+        return mid - lo;
+    }
+}
+
+@derive(Copy)
+struct SimdKernelV4<T, K, O: Copy> {
+    ord: O,
+}
+
+extend<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, O: SimdOrder<T, K, 4>> SimdKernelV4<T, K, O> as SimdSortKernel<
+    T
+> {
+    spec fn small_max_spec() usize {
+        return 32;
+    }
+
+    @always_inline
+    pub const fn small_max(self: Self) usize {
+        return 32;
+    }
+
+    @always_inline
+    pub const fn sort_small(self: Self, v: []mut T, lo: usize, hi: usize) {
+        simd_sort_small_v4::<T, K, O>(v, lo, hi, self.ord);
+    }
+
+    @always_inline
+    pub const fn is_sorted_range(self: Self, v: []mut T, lo: usize, hi: usize) bool {
+        return simd_is_sorted_mut_vec::<T, K, 4, O>(v, lo, hi, self.ord);
+    }
+
+    pub const fn partition_by(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize {
+        ghost let s0 = v.view();
+        slice_swap(v, lo, pi);
+        ghost let s1 = v.view();
+        swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
+        let piv = unsafe v.ptr[lo];
+        let mid = simd_partition_v4::<T, K, O, 1>(v, lo + 1, hi, piv, self.ord);
+        ghost let s2 = v.view();
+        seq_perm_trans(s2, s1, s0);
+        seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
+        seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
+        seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
+        let r = mid - 1;
+        slice_swap(v, lo, r);
+        swap_eq_outside_cf(s2, v.view(), lo as int, hi as int, lo as int, r as int);
+        seq_perm_trans(v.view(), s2, s0);
+        seq_eq_outside_trans(v.view(), s2, s0, lo as int, hi as int);
+        part_by_finish::<T, OrdLess<T>>(s2, v.view(), lo as int, r as int, hi as int);
+        return r;
+    }
+
+    pub const fn partition_equal(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize {
+        ghost let s0 = v.view();
+        slice_swap(v, lo, pi);
+        ghost let s1 = v.view();
+        swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
+        let piv = unsafe v.ptr[lo];
+        let mid = simd_partition_v4::<T, K, O, 0>(v, lo + 1, hi, piv, self.ord);
+        ghost let s2 = v.view();
+        seq_perm_trans(s2, s1, s0);
+        seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
+        seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
+        seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
+        T::less_irrefl(&piv);
+        return mid - lo;
+    }
+}
+
+@derive(Copy)
+struct SimdKernelV16Bit<T: Copy> {
+    max_val: T,
+}
+
+extend<T: SimdInt + Ord + Copy> SimdKernelV16Bit<T> as SimdSortKernel<T> {
+    spec fn small_max_spec() usize {
+        return 64;
+    }
+
+    @always_inline
+    pub const fn small_max(self: Self) usize {
+        return 64;
+    }
+
+    @always_inline
+    pub const fn sort_small(self: Self, v: []mut T, lo: usize, hi: usize) {
+        simd_sort_small_v8::<T>(v, lo, hi, self.max_val);
+    }
+
+    @always_inline
+    pub const fn is_sorted_range(self: Self, v: []mut T, lo: usize, hi: usize) bool {
+        return simd_is_sorted_mut_vec::<T, T, 8, SimdIntOrder<T>>(
+            v,
+            lo,
+            hi,
+            SimdIntOrder::<T> { max_val: self.max_val },
+        );
+    }
+
+    pub const fn partition_by(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize {
+        ghost let s0 = v.view();
+        slice_swap(v, lo, pi);
+        ghost let s1 = v.view();
+        swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
+        let piv = unsafe v.ptr[lo];
+        let mid = simd_partition_v4_16::<T, 1>(v, lo + 1, hi, piv);
+        ghost let s2 = v.view();
+        seq_perm_trans(s2, s1, s0);
+        seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
+        seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
+        seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
+        let r = mid - 1;
+        slice_swap(v, lo, r);
+        swap_eq_outside_cf(s2, v.view(), lo as int, hi as int, lo as int, r as int);
+        seq_perm_trans(v.view(), s2, s0);
+        seq_eq_outside_trans(v.view(), s2, s0, lo as int, hi as int);
+        part_by_finish::<T, OrdLess<T>>(s2, v.view(), lo as int, r as int, hi as int);
+        return r;
+    }
+
+    pub const fn partition_equal(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize {
+        ghost let s0 = v.view();
+        slice_swap(v, lo, pi);
+        ghost let s1 = v.view();
+        swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
+        let piv = unsafe v.ptr[lo];
+        let mid = simd_partition_v4_16::<T, 0>(v, lo + 1, hi, piv);
+        ghost let s2 = v.view();
+        seq_perm_trans(s2, s1, s0);
+        seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
+        seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
+        seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
+        T::less_irrefl(&piv);
+        return mid - lo;
+    }
+}
+
+// Proved SIMD PDQSort: bitonic sorting networks at leaves, batched branchless two-sided SIMD
+// partitions, vectorized presorted detection, equal-elements skipping, pattern-defeating shuffles,
+// and heapsort fallback for guaranteed O(n log n) worst case.
+fn simd_pdq<T: Ord + Copy, S: SimdSortKernel<T>>(
+    v: []mut T,
+    lo0: usize,
+    hi0: usize,
+    kern: S,
+    has_pred0: bool,
+    pred0: usize,
+    limit0: u32,
+)
+    requires lo0 <= hi0 && hi0 <= v.len()
+    requires !has_pred0 || pred0 < lo0
+    requires cell_free::<T>() && has_pred0 ==> elem_le_range::<T, OrdLess<T>>(
+        v.view(),
+        pred0 as int,
+        lo0 as int,
+        hi0 as int,
+    )
+    ensures v.view().len() == old(v.view()).len()
+    ensures cell_free::<T>() ==> seq_eq_outside(v.view(), old(v.view()), lo0 as int, hi0 as int)
+    ensures cell_free::<T>() ==> seq_perm(v.view(), old(v.view()))
+    ensures cell_free::<T>() ==> seq_sorted_range::<T, OrdLess<T>>(v.view(), lo0 as int, hi0 as int)
+    decreases hi0 as int - lo0 as int
+    panics if true
+{
+    let less = OrdLess::<T> {};
+    ghost let s0 = v.view();
+    seq_perm_refl(s0);
+    seq_eq_outside_refl(s0, lo0 as int, hi0 as int);
+    seq_sorted_range_small::<T, OrdLess<T>>(s0, lo0 as int, lo0 as int);
+    seq_sorted_range_small::<T, OrdLess<T>>(s0, hi0 as int, hi0 as int);
+    range_le_empty::<T, OrdLess<T>>(s0, lo0 as int, lo0 as int, lo0 as int, hi0 as int);
+    range_le_empty::<T, OrdLess<T>>(s0, lo0 as int, hi0 as int, hi0 as int, hi0 as int);
+    let mut lo = lo0;
+    let mut hi = hi0;
+    let mut has_pred = has_pred0;
+    let mut pred = pred0;
+    let mut limit = limit0;
+    let mut was_balanced = true;
+    let small_max = kern.small_max();
+    while lo < hi
+        invariant lo0 <= lo && lo <= hi && hi <= hi0 && hi0 <= v.len()
+        invariant !has_pred || pred < lo
+        invariant v.view().len() == s0.len()
+        invariant cell_free::<T>() ==> seq_eq_outside(v.view(), s0, lo0 as int, hi0 as int)
+        invariant cell_free::<T>() ==> seq_perm(v.view(), s0)
+        invariant cell_free::<T>() ==> seq_sorted_range::<T, OrdLess<T>>(v.view(), lo0 as int, lo as int)
+        invariant cell_free::<T>() ==> seq_sorted_range::<T, OrdLess<T>>(v.view(), hi as int, hi0 as int)
+        invariant cell_free::<T>() ==> range_le::<T, OrdLess<T>>(v.view(), lo0 as int, lo as int, lo as int, hi0 as int)
+        invariant cell_free::<T>() ==> range_le::<T, OrdLess<T>>(v.view(), lo0 as int, hi as int, hi as int, hi0 as int)
+        invariant cell_free::<T>() && has_pred ==> elem_le_range::<T, OrdLess<T>>(
+            v.view(),
+            pred as int,
+            lo as int,
+            hi as int,
+        )
+        decreases hi as int - lo as int
+    {
+        let n = hi - lo;
+        if n <= small_max {
+            ghost let sb = v.view();
+            kern.sort_small(v, lo, hi);
+            pdq_keep_cf::<T, OrdLess<T>>(
+                v.view(),
+                sb,
+                s0,
+                lo0 as int,
+                lo as int,
+                hi as int,
+                hi0 as int,
+                has_pred,
+                pred as int,
+            );
+            pdq_finish_cf::<T, OrdLess<T>>(v.view(), lo0 as int, lo as int, hi as int, hi0 as int);
+            return;
+        }
+        if limit == 0 {
+            ghost let sb = v.view();
+            pdq_heapsort(v, lo, hi, less);
+            pdq_keep_cf::<T, OrdLess<T>>(
+                v.view(),
+                sb,
+                s0,
+                lo0 as int,
+                lo as int,
+                hi as int,
+                hi0 as int,
+                has_pred,
+                pred as int,
+            );
+            pdq_finish_cf::<T, OrdLess<T>>(v.view(), lo0 as int, lo as int, hi as int, hi0 as int);
+            return;
+        }
+        if !was_balanced {
+            ghost let sb = v.view();
+            sort_break_patterns(v, lo, hi);
+            pdq_keep_cf::<T, OrdLess<T>>(
+                v.view(),
+                sb,
+                s0,
+                lo0 as int,
+                lo as int,
+                hi as int,
+                hi0 as int,
+                has_pred,
+                pred as int,
+            );
+            limit -= 1;
+        }
+        let (pi0, swaps) = sort_choose_pivot(v, lo, hi, less);
+        let mut pi = pi0;
+        let mut likely_sorted = swaps == 0;
+        if swaps >= SORT_PIVOT_SWAPS_MAX {
+            ghost let sb = v.view();
+            seq_reverse_slice(v, lo, hi);
+            seq_eq_outside_from_take_skip(v.view(), sb, lo as int, hi as int);
+            pdq_keep_cf::<T, OrdLess<T>>(
+                v.view(),
+                sb,
+                s0,
+                lo0 as int,
+                lo as int,
+                hi as int,
+                hi0 as int,
+                has_pred,
+                pred as int,
+            );
+            pi = lo + (hi - 1 - pi0);
+            likely_sorted = true;
+        }
+        if was_balanced && likely_sorted {
+            if kern.is_sorted_range(v, lo, hi) {
+                pdq_finish_cf::<T, OrdLess<T>>(v.view(), lo0 as int, lo as int, hi as int, hi0 as int);
+                return;
+            }
+            if n >= SORT_NINTHER_MIN {
+                ghost let sb = v.view();
+                let done = sort_partial_insertion(v, lo, hi, less);
+                pdq_keep_cf::<T, OrdLess<T>>(
+                    v.view(),
+                    sb,
+                    s0,
+                    lo0 as int,
+                    lo as int,
+                    hi as int,
+                    hi0 as int,
+                    has_pred,
+                    pred as int,
+                );
+                if done {
+                    pdq_finish_cf::<T, OrdLess<T>>(v.view(), lo0 as int, lo as int, hi as int, hi0 as int);
+                    return;
+                }
+            }
+        }
+        if has_pred && !less.lt(&unsafe v.ptr[pred], &unsafe v.ptr[pi]) {
+            ghost let sb = v.view();
+            let k = kern.partition_equal(v, lo, hi, pi);
+            pdq_eq_step_cf::<T, OrdLess<T>>(
+                less,
+                v.view(),
+                sb,
+                s0,
+                lo0 as int,
+                lo as int,
+                (lo + k) as int,
+                hi as int,
+                hi0 as int,
+                pred as int,
+            );
+            lo += k;
+            continue;
+        }
+        ghost let sb_part = v.view();
+        let mid = kern.partition_by(v, lo, hi, pi);
+        pdq_keep_cf::<T, OrdLess<T>>(
+            v.view(),
+            sb_part,
+            s0,
+            lo0 as int,
+            lo as int,
+            hi as int,
+            hi0 as int,
+            has_pred,
+            pred as int,
+        );
+        let left_n = mid - lo;
+        let right_n = hi - mid - 1;
+        was_balanced = left_n.min(right_n) >= n / 8;
+        if left_n < right_n {
+            ghost let sb_rec = v.view();
+            if has_pred {
+                elem_le_sub_cf::<T, OrdLess<T>>(v.view(), pred as int, lo as int, mid as int, hi as int);
+            }
+            simd_pdq(v, lo, mid, kern, has_pred, pred, limit);
+            pdq_left_cf::<T, OrdLess<T>>(
+                less,
+                v.view(),
+                sb_rec,
+                s0,
+                lo0 as int,
+                lo as int,
+                mid as int,
+                hi as int,
+                hi0 as int,
+                has_pred,
+                pred as int,
+            );
+            has_pred = true;
+            pred = mid;
+            lo = mid + 1;
+        } else {
+            ghost let sb_rec = v.view();
+            simd_pdq(v, mid + 1, hi, kern, true, mid, limit);
+            pdq_right_cf::<T, OrdLess<T>>(
+                less,
+                v.view(),
+                sb_rec,
+                s0,
+                lo0 as int,
+                lo as int,
+                mid as int,
+                hi as int,
+                hi0 as int,
+                has_pred,
+                pred as int,
+            );
+            hi = mid;
+        }
+    }
+    seq_sorted_range_small::<T, OrdLess<T>>(v.view(), lo as int, hi as int);
+    pdq_finish_cf::<T, OrdLess<T>>(v.view(), lo0 as int, lo as int, hi as int, hi0 as int);
+}
+
+fn simd_sort_with<T: Ord + Copy, S: SimdSortKernel<T>>(v: []mut T, kern: S)
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted(v.view())
+    panics if true
+{
+    let n = v.len();
+    if n < 2 {
+        seq_perm_refl(v.view());
+        seq_sorted_range_small::<T, OrdLess<T>>(v.view(), 0, n as int);
+        seq_sorted_range_to_ord::<T>(v.view());
+        return;
+    }
+    if n <= kern.small_max() {
+        kern.sort_small(v, 0, n);
+        seq_sorted_range_to_ord::<T>(v.view());
+        return;
+    }
+    let limit = 64 - (n as u64).leading_zeros() as u32;
+    simd_pdq(v, 0, n, kern, false, 0, limit);
+    seq_sorted_range_to_ord::<T>(v.view());
+}
+
+// Proved SIMD introselect: batched branchless SIMD partitions, bitonic sorting networks at leaves,
+// and median-of-medians fallback for guaranteed linear worst case.
+fn simd_select_with<T: Ord + Copy, S: SimdSortKernel<T>>(v: []mut T, k: usize, kern: S)
+    requires k < v.len()
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures forall a in 0..k as int { !T::less(&v.view()[k as int], &v.view()[a]) }
+    ensures forall b in k as int + 1..v.view().len() as int { !T::less(&v.view()[b], &v.view()[k as int]) }
+    panics if true
+{
+    let less = OrdLess::<T> {};
+    ghost let s0 = v.view();
+    let n0 = v.len();
+    seq_perm_refl(s0);
+    seq_eq_outside_refl(s0, 0, n0 as int);
+    range_le_empty::<T, OrdLess<T>>(s0, 0, 0, 0, n0 as int);
+    range_le_empty::<T, OrdLess<T>>(s0, 0, n0 as int, n0 as int, n0 as int);
+    let mut lo: usize = 0;
+    let mut hi = n0;
+    let mut has_pred = false;
+    let mut pred: usize = 0;
+    let mut limit = 64 - (n0 as u64).leading_zeros() as u32;
+    let small_max = kern.small_max();
+    while lo < hi
+        invariant lo <= k && k < hi && hi <= n0 && n0 == v.len()
+        invariant !has_pred || pred < lo
+        invariant v.view().len() == s0.len()
+        invariant cell_free::<T>() ==> seq_perm(v.view(), s0)
+        invariant cell_free::<T>() ==> seq_eq_outside(v.view(), s0, 0, n0 as int)
+        invariant cell_free::<T>() ==> range_le::<T, OrdLess<T>>(v.view(), 0, lo as int, lo as int, hi as int)
+        invariant cell_free::<T>() ==> range_le::<T, OrdLess<T>>(v.view(), lo as int, hi as int, hi as int, n0 as int)
+        invariant cell_free::<T>() && has_pred ==> elem_le_range::<T, OrdLess<T>>(
+            v.view(),
+            pred as int,
+            lo as int,
+            hi as int,
+        )
+        decreases hi as int - lo as int
+    {
+        let n = hi - lo;
+        if n <= small_max {
+            ghost let sb = v.view();
+            kern.sort_small(v, lo, hi);
+            select_keep_cf::<T, OrdLess<T>>(
+                v.view(),
+                sb,
+                s0,
+                0,
+                lo as int,
+                hi as int,
+                n0 as int,
+                lo as int,
+                hi as int,
+                has_pred,
+                pred as int,
+            );
+            select_finish_sorted_cf::<T, OrdLess<T>>(less, v.view(), 0, lo as int, k as int, hi as int, n0 as int);
+            seq_partitioned_ord::<T>(v.view(), k as int);
+            return;
+        }
+        if limit == 0 {
+            ghost let sb = v.view();
+            select_mom(v, lo, hi, k, less);
+            select_keep_cf::<T, OrdLess<T>>(
+                v.view(),
+                sb,
+                s0,
+                0,
+                lo as int,
+                hi as int,
+                n0 as int,
+                lo as int,
+                hi as int,
+                has_pred,
+                pred as int,
+            );
+            select_widen_cf::<T, OrdLess<T>>(v.view(), 0, lo as int, k as int, hi as int, n0 as int);
+            seq_partitioned_ord::<T>(v.view(), k as int);
+            return;
+        }
+        let (pi, _) = sort_choose_pivot(v, lo, hi, less);
+        if has_pred && !less.lt(&unsafe v.ptr[pred], &unsafe v.ptr[pi]) {
+            ghost let sb = v.view();
+            let eq = kern.partition_equal(v, lo, hi, pi);
+            select_eq_step_cf::<T, OrdLess<T>>(
+                less,
+                v.view(),
+                sb,
+                s0,
+                lo as int,
+                (lo + eq) as int,
+                hi as int,
+                n0 as int,
+                pred as int,
+            );
+            if k < lo + eq {
+                select_widen_cf::<T, OrdLess<T>>(v.view(), 0, lo as int, k as int, hi as int, n0 as int);
+                seq_partitioned_ord::<T>(v.view(), k as int);
+                return;
+            }
+            lo += eq;
+            continue;
+        }
+        ghost let sb_part = v.view();
+        let mid = kern.partition_by(v, lo, hi, pi);
+        select_keep_cf::<T, OrdLess<T>>(
+            v.view(),
+            sb_part,
+            s0,
+            0,
+            lo as int,
+            hi as int,
+            n0 as int,
+            lo as int,
+            hi as int,
+            has_pred,
+            pred as int,
+        );
+        if (mid - lo).min(hi - mid - 1) < n / 8 {
+            limit -= 1;
+        }
+        if k == mid {
+            select_finish_piv_cf::<T, OrdLess<T>>(less, v.view(), 0, lo as int, mid as int, hi as int, n0 as int);
+            seq_partitioned_ord::<T>(v.view(), k as int);
+            return;
+        }
+        if k < mid {
+            select_narrow_left_cf::<T, OrdLess<T>>(
+                less,
+                v.view(),
+                0,
+                lo as int,
+                mid as int,
+                hi as int,
+                n0 as int,
+                has_pred,
+                pred as int,
+            );
+            hi = mid;
+        } else {
+            select_narrow_right_cf::<T, OrdLess<T>>(less, v.view(), 0, lo as int, mid as int, hi as int, n0 as int);
+            has_pred = true;
+            pred = mid;
+            lo = mid + 1;
+        }
+    }
+}
+
+// Type-identity dispatch bridges: `type_info::<T>().name.len() <= 3` excludes `isize`/`usize` so every
+// pointer cast is between identical types (no strict-aliasing violation on any target).
+
+@trusted
+@always_inline
+const fn simd_is_sorted_bridge<
+    T: Ord,
+    E: SimdElement + Ord + Copy,
+    K: SimdInt + Ord + Copy,
+    const N: usize,
+    O: SimdOrder<E, K, N>
+>(v: []T, ord: O) bool
+    requires sizeof(T) == sizeof(E) && type_info::<T>().name.len() <= 3
+    ensures |r| r == seq_sorted(v.view())
+    panics if false
+{
+    let ve = unsafe Slice::<E> { ptr: v.ptr as *const E, len: v.len };
+    return simd_is_sorted_vec::<E, K, N, O>(ve, 0, ve.len, ord);
+}
+
+@always_inline
+const fn simd_is_sorted_dispatch<T: Ord>(v: []T) (bool, bool)
+    ensures |r| r.0 ==> r.1 == seq_sorted(v.view())
+    panics if false
+{
+    let ti = type_info::<T>();
+    if ti.name.len() > 3 {
+        return (false, false);
+    }
+    let k = ti.kind;
+    let sz = sizeof(T);
+    if k == TypeTag::Int {
+        if sz == 4 {
+            return (
+                true,
+                simd_is_sorted_bridge::<T, i32, i32, 4, SimdIntOrder<i32>>(v, SimdIntOrder::<i32> { max_val: i32::MAX })
+            );
+        }
+        if sz == 8 {
+            return (
+                true,
+                simd_is_sorted_bridge::<T, i64, i64, 2, SimdIntOrder<i64>>(v, SimdIntOrder::<i64> { max_val: i64::MAX })
+            );
+        }
+        if sz == 2 {
+            return (
+                true,
+                simd_is_sorted_bridge::<T, i16, i16, 8, SimdIntOrder<i16>>(v, SimdIntOrder::<i16> { max_val: i16::MAX })
+            );
+        }
+        if sz == 1 {
+            return (
+                true,
+                simd_is_sorted_bridge::<T, i8, i8, 16, SimdIntOrder<i8>>(v, SimdIntOrder::<i8> { max_val: i8::MAX })
+            );
+        }
+    } else if k == TypeTag::Uint {
+        if sz == 4 {
+            return (
+                true,
+                simd_is_sorted_bridge::<T, u32, u32, 4, SimdIntOrder<u32>>(v, SimdIntOrder::<u32> { max_val: u32::MAX })
+            );
+        }
+        if sz == 8 {
+            return (
+                true,
+                simd_is_sorted_bridge::<T, u64, u64, 2, SimdIntOrder<u64>>(v, SimdIntOrder::<u64> { max_val: u64::MAX })
+            );
+        }
+        if sz == 2 {
+            return (
+                true,
+                simd_is_sorted_bridge::<T, u16, u16, 8, SimdIntOrder<u16>>(v, SimdIntOrder::<u16> { max_val: u16::MAX })
+            );
+        }
+        if sz == 1 {
+            return (
+                true,
+                simd_is_sorted_bridge::<T, u8, u8, 16, SimdIntOrder<u8>>(v, SimdIntOrder::<u8> { max_val: u8::MAX })
+            );
+        }
+    } else if k == TypeTag::Float {
+        if sz == 4 {
+            return (true, simd_is_sorted_bridge::<T, f32, u32, 4, SimdF32Order>(v, SimdF32Order {}));
+        }
+        if sz == 8 {
+            return (true, simd_is_sorted_bridge::<T, f64, u64, 2, SimdF64Order>(v, SimdF64Order {}));
+        }
+    }
+    return (false, false);
+}
+
+@trusted
+@always_inline
+const fn simd_is_sorted_mut_dispatch<T: Ord>(v: []mut T) (bool, bool)
+    ensures |r| v.view() == old(v.view()) && (r.0 ==> r.1 == seq_sorted(v.view()))
+    panics if false
+{
+    return simd_is_sorted_dispatch(unsafe Slice::<T> { ptr: v.ptr, len: v.len });
+}
+
+@trusted
+@always_inline
+fn simd_sort_bridge<T: Ord, E: Ord + Copy, S: SimdSortKernel<E>>(v: []mut T, kern: S)
+    requires sizeof(T) == sizeof(E) && type_info::<T>().name.len() <= 3
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted(v.view())
+    panics if true
+{
+    let ve = unsafe SliceMut::<E> { ptr: v.ptr as *mut E, len: v.len };
+    simd_sort_with::<E, S>(ve, kern);
+}
+
+@trusted
+@always_inline
+const fn simd_sort_u8_bridge<T: Ord>(v: []mut T)
+    requires sizeof(T) == 1 && type_info::<T>().kind == TypeTag::Uint && type_info::<T>().name.len() <= 3
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted(v.view())
+    panics if false
+{
+    let ve = unsafe SliceMut::<u8> { ptr: v.ptr as *mut u8, len: v.len };
+    simd_sort_count_u8(ve);
+}
+
+@trusted
+@always_inline
+const fn simd_sort_i8_bridge<T: Ord>(v: []mut T)
+    requires sizeof(T) == 1 && type_info::<T>().kind == TypeTag::Int && type_info::<T>().name.len() <= 3
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted(v.view())
+    panics if false
+{
+    let ve = unsafe SliceMut::<i8> { ptr: v.ptr as *mut i8, len: v.len };
+    simd_sort_count_i8(ve);
+}
+
+@always_inline
+fn simd_sort_dispatch<T: Ord>(v: []mut T) bool
+    ensures v.view().len() == old(v.view()).len()
+    ensures |handled| handled ==> seq_perm(v.view(), old(v.view())) && seq_sorted(v.view())
+    ensures |handled| !handled ==> v.view() == old(v.view())
+    panics if true
+{
+    let ti = type_info::<T>();
+    if ti.name.len() > 3 {
+        return false;
+    }
+    let k = ti.kind;
+    let sz = sizeof(T);
+    if k == TypeTag::Int {
+        if sz == 4 {
+            simd_sort_bridge::<T, i32, SimdKernelV4<i32, i32, SimdIntOrder<i32>>>(
+                v,
+                SimdKernelV4::<i32, i32, SimdIntOrder<i32>> { ord: SimdIntOrder::<i32> { max_val: i32::MAX } },
+            );
+            return true;
+        }
+        if sz == 8 {
+            simd_sort_bridge::<T, i64, SimdKernelV2<i64, i64, SimdIntOrder<i64>>>(
+                v,
+                SimdKernelV2::<i64, i64, SimdIntOrder<i64>> { ord: SimdIntOrder::<i64> { max_val: i64::MAX } },
+            );
+            return true;
+        }
+        if sz == 2 {
+            simd_sort_bridge::<T, i16, SimdKernelV16Bit<i16>>(v, SimdKernelV16Bit::<i16> { max_val: i16::MAX });
+            return true;
+        }
+        if sz == 1 {
+            simd_sort_i8_bridge::<T>(v);
+            return true;
+        }
+    } else if k == TypeTag::Uint {
+        if sz == 4 {
+            simd_sort_bridge::<T, u32, SimdKernelV4<u32, u32, SimdIntOrder<u32>>>(
+                v,
+                SimdKernelV4::<u32, u32, SimdIntOrder<u32>> { ord: SimdIntOrder::<u32> { max_val: u32::MAX } },
+            );
+            return true;
+        }
+        if sz == 8 {
+            simd_sort_bridge::<T, u64, SimdKernelV2<u64, u64, SimdIntOrder<u64>>>(
+                v,
+                SimdKernelV2::<u64, u64, SimdIntOrder<u64>> { ord: SimdIntOrder::<u64> { max_val: u64::MAX } },
+            );
+            return true;
+        }
+        if sz == 2 {
+            simd_sort_bridge::<T, u16, SimdKernelV16Bit<u16>>(v, SimdKernelV16Bit::<u16> { max_val: u16::MAX });
+            return true;
+        }
+        if sz == 1 {
+            simd_sort_u8_bridge::<T>(v);
+            return true;
+        }
+    } else if k == TypeTag::Float {
+        if sz == 4 {
+            simd_sort_bridge::<T, f32, SimdKernelV4<f32, u32, SimdF32Order>>(
+                v,
+                SimdKernelV4::<f32, u32, SimdF32Order> { ord: SimdF32Order {} },
+            );
+            return true;
+        }
+        if sz == 8 {
+            simd_sort_bridge::<T, f64, SimdKernelV2<f64, u64, SimdF64Order>>(
+                v,
+                SimdKernelV2::<f64, u64, SimdF64Order> { ord: SimdF64Order {} },
+            );
+            return true;
+        }
+    }
+    return false;
+}
+
+@trusted
+@always_inline
+fn simd_select_bridge<T: Ord, E: Ord + Copy, S: SimdSortKernel<E>>(v: []mut T, k: usize, kern: S)
+    requires k < v.len() && sizeof(T) == sizeof(E) && type_info::<T>().name.len() <= 3
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures forall a in 0..k as int { !T::less(&v.view()[k as int], &v.view()[a]) }
+    ensures forall b in k as int + 1..v.view().len() as int { !T::less(&v.view()[b], &v.view()[k as int]) }
+    panics if true
+{
+    let ve = unsafe SliceMut::<E> { ptr: v.ptr as *mut E, len: v.len };
+    simd_select_with::<E, S>(ve, k, kern);
+}
+
+@always_inline
+fn simd_select_dispatch<T: Ord>(v: []mut T, k: usize) bool
+    requires k < v.len()
+    ensures v.view().len() == old(v.view()).len()
+    ensures |handled| handled ==> seq_perm(v.view(), old(v.view())) && forall a in 0..k as int {
+        !T::less(&v.view()[k as int], &v.view()[a])
+    } && forall b in k as int + 1..v.view().len() as int { !T::less(&v.view()[b], &v.view()[k as int]) }
+    ensures |handled| !handled ==> v.view() == old(v.view())
+    panics if true
+{
+    let ti = type_info::<T>();
+    if ti.name.len() > 3 {
+        return false;
+    }
+    let tag = ti.kind;
+    let sz = sizeof(T);
+    if tag == TypeTag::Int {
+        if sz == 4 {
+            simd_select_bridge::<T, i32, SimdKernelV4<i32, i32, SimdIntOrder<i32>>>(
+                v,
+                k,
+                SimdKernelV4::<i32, i32, SimdIntOrder<i32>> { ord: SimdIntOrder::<i32> { max_val: i32::MAX } },
+            );
+            return true;
+        }
+        if sz == 8 {
+            simd_select_bridge::<T, i64, SimdKernelV2<i64, i64, SimdIntOrder<i64>>>(
+                v,
+                k,
+                SimdKernelV2::<i64, i64, SimdIntOrder<i64>> { ord: SimdIntOrder::<i64> { max_val: i64::MAX } },
+            );
+            return true;
+        }
+        if sz == 2 {
+            simd_select_bridge::<T, i16, SimdKernelV16Bit<i16>>(v, k, SimdKernelV16Bit::<i16> { max_val: i16::MAX });
+            return true;
+        }
+        if sz == 1 {
+            simd_sort_i8_bridge::<T>(v);
+
+            assert forall a in 0..k as int { !T::less(&v.view()[k as int], &v.view()[a]) } && forall b in k as int + 1..v.view().len() as int {
+                !T::less(&v.view()[b], &v.view()[k as int])
+            } by {
+                seq_sorted_range_from_less::<T, OrdLess<T>>(v.view(), 0, v.view().len());
+                partitioned_from_sorted::<T, OrdLess<T>>(OrdLess::<T> {}, v.view(), 0, k as int, v.view().len());
+                seq_partitioned_ord::<T>(v.view(), k as int);
+            };
+            return true;
+        }
+    } else if tag == TypeTag::Uint {
+        if sz == 4 {
+            simd_select_bridge::<T, u32, SimdKernelV4<u32, u32, SimdIntOrder<u32>>>(
+                v,
+                k,
+                SimdKernelV4::<u32, u32, SimdIntOrder<u32>> { ord: SimdIntOrder::<u32> { max_val: u32::MAX } },
+            );
+            return true;
+        }
+        if sz == 8 {
+            simd_select_bridge::<T, u64, SimdKernelV2<u64, u64, SimdIntOrder<u64>>>(
+                v,
+                k,
+                SimdKernelV2::<u64, u64, SimdIntOrder<u64>> { ord: SimdIntOrder::<u64> { max_val: u64::MAX } },
+            );
+            return true;
+        }
+        if sz == 2 {
+            simd_select_bridge::<T, u16, SimdKernelV16Bit<u16>>(v, k, SimdKernelV16Bit::<u16> { max_val: u16::MAX });
+            return true;
+        }
+        if sz == 1 {
+            simd_sort_u8_bridge::<T>(v);
+
+            assert forall a in 0..k as int { !T::less(&v.view()[k as int], &v.view()[a]) } && forall b in k as int + 1..v.view().len() as int {
+                !T::less(&v.view()[b], &v.view()[k as int])
+            } by {
+                seq_sorted_range_from_less::<T, OrdLess<T>>(v.view(), 0, v.view().len());
+                partitioned_from_sorted::<T, OrdLess<T>>(OrdLess::<T> {}, v.view(), 0, k as int, v.view().len());
+                seq_partitioned_ord::<T>(v.view(), k as int);
+            };
+            return true;
+        }
+    } else if tag == TypeTag::Float {
+        if sz == 4 {
+            simd_select_bridge::<T, f32, SimdKernelV4<f32, u32, SimdF32Order>>(
+                v,
+                k,
+                SimdKernelV4::<f32, u32, SimdF32Order> { ord: SimdF32Order {} },
+            );
+            return true;
+        }
+        if sz == 8 {
+            simd_select_bridge::<T, f64, SimdKernelV2<f64, u64, SimdF64Order>>(
+                v,
+                k,
+                SimdKernelV2::<f64, u64, SimdF64Order> { ord: SimdF64Order {} },
+            );
+            return true;
+        }
+    }
+    return false;
+}
+
 extend<T: Ord> SliceMut<T> {
     /// Sort in ascending order, unstable: pattern-defeating quicksort, O(n log n) worst case, no
     /// allocation.
@@ -14078,6 +17233,9 @@ extend<T: Ord> SliceMut<T> {
         ensures seq_sorted(self.view())
         panics if true
     {
+        if simd_sort_dispatch(self) {
+            return;
+        }
         sort_unstable(self, 0, self.len, OrdLess::<T> {});
         assert seq_sorted(self.view()) by {
             seq_sorted_range_to_ord::<T>(self.view());
@@ -14103,6 +17261,15 @@ extend<T: Ord> SliceMut<T> {
         ensures seq_stable(self.view(), old(self.view()))
         panics if true
     {
+        let tag = type_info::<T>().kind;
+        let sz = sizeof(T);
+        if (tag == TypeTag::Int || tag == TypeTag::Uint || tag == TypeTag::Float && (sz == 4 || sz == 8)) && sz > 0 && sz <= 8 {
+            ghost let s0 = self.view();
+            if simd_sort_dispatch(self) {
+                radix_perm_to_stable(self.view(), s0, tag != TypeTag::Uint);
+                return;
+            }
+        }
         sort_stable_in_place_impl(self, OrdLess::<T> {});
         assert seq_sorted(self.view()) && seq_stable(self.view(), old(self.view())) by {
             seq_sorted_range_to_ord::<T>(self.view());
@@ -14119,9 +17286,25 @@ extend<T: Ord> SliceMut<T> {
         panics if true
     {
         let tag = type_info::<T>().kind;
-        if self.len >= SORT_RADIX_MIN && (tag == TypeTag::Int || tag == TypeTag::Uint) && sizeof(T) > 0 && sizeof(T) <= 8 {
-            sort_stable_radix_in(self, alloc, tag == TypeTag::Int);
-            return;
+        let sz = sizeof(T);
+        let is_radix_type = (tag == TypeTag::Int || tag == TypeTag::Uint || tag == TypeTag::Float && (sz == 4 || sz == 8)) && sz > 0 && sz <= 8;
+        if is_radix_type {
+            if sz == 1 && type_info::<T>().name.len() <= 3 {
+                ghost let s0 = self.view();
+                if simd_sort_dispatch(self) {
+                    radix_perm_to_stable(self.view(), s0, tag != TypeTag::Uint);
+                    return;
+                }
+            }
+            if self.len >= SORT_RADIX_MIN {
+                sort_stable_radix_in(self, alloc, tag != TypeTag::Uint);
+                return;
+            }
+            ghost let s0 = self.view();
+            if simd_sort_dispatch(self) {
+                radix_perm_to_stable(self.view(), s0, tag != TypeTag::Uint);
+                return;
+            }
         }
         sort_stable_impl(self, alloc, OrdLess::<T> {});
         assert seq_sorted(self.view()) && seq_stable(self.view(), old(self.view())) by {
@@ -14140,6 +17323,9 @@ extend<T: Ord> SliceMut<T> {
     {
         if k >= self.len {
             panic("SliceMut::select_nth_unstable: index out of bounds");
+        }
+        if simd_select_dispatch(self, k) {
+            return;
         }
         sort_select(self, k, OrdLess::<T> {});
 

@@ -145,6 +145,29 @@ const fn vector_name(p: *const u8, n: usize, in_path: bool) bool {
     return i > 1 && i + 1 < n && unsafe p[i] == b'x' && j == n;
 }
 
+// Whether a method/path identifier is a prelude sort/select routine that uses SIMD internally.
+const fn simd_prelude_call(p: *const u8, n: usize) bool {
+    if n == 4 {
+        return memeq(p, "sort");
+    }
+    if n == 9 {
+        return memeq(p, "is_sorted");
+    }
+    if n == 11 {
+        return memeq(p, "sort_stable");
+    }
+    if n == 14 {
+        return memeq(p, "sort_stable_in");
+    }
+    if n == 19 {
+        return memeq(p, "select_nth_unstable");
+    }
+    if n == 20 {
+        return memeq(p, "sort_stable_in_place");
+    }
+    return false;
+}
+
 // The keywords of 2 to 8 bytes; `interface` and `static_assert` are the longer ones (`long_keyword`).
 pub(package) struct Keyword {
     pub(package) text: str<'static>,
@@ -475,9 +498,19 @@ extend Lexer {
         } else if identifier_len > 8 {
             kind = long_keyword(unsafe (self.bytes.ptr() + self.start), identifier_len);
         }
-        if kind == TokenType::Identifier && identifier_len >= 4 && identifier_len <= 6 && !self.vectors {
-            let in_path = self.start >= 2 && self.at(self.start - 1) == b':' && self.at(self.start - 2) == b':';
-            self.vectors = vector_name(unsafe (self.bytes.ptr() + self.start), identifier_len, in_path);
+        if kind == TokenType::Identifier && !self.vectors {
+            let p = unsafe (self.bytes.ptr() + self.start);
+            if identifier_len >= 4 && identifier_len <= 6 {
+                let in_path = self.start >= 2 && self.at(self.start - 1) == b':' && self.at(self.start - 2) == b':';
+                self.vectors = vector_name(p, identifier_len, in_path);
+            }
+            if !self.vectors && (identifier_len == 4 || identifier_len == 9 || identifier_len == 11 || identifier_len == 14 || identifier_len == 19 || identifier_len == 20) {
+                let after_dot = self.start >= 1 && self.at(self.start - 1) == b'.';
+                let in_path = self.start >= 2 && self.at(self.start - 1) == b':' && self.at(self.start - 2) == b':';
+                if (after_dot || in_path) && simd_prelude_call(p, identifier_len) {
+                    self.vectors = true;
+                }
+            }
         }
 
         // Contextual for-modifiers: `inline`/`parallel` fuse to a modifier token ONLY when the next word

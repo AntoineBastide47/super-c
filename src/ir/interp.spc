@@ -7064,9 +7064,29 @@ extend Interp {
             return self.aggregate(b, env, &rv);
         }
         if rv.kind == ir::RV_REPEAT {
-            let ev = self.operand(b, env, rv.a);
+            let mut ev = self.operand(b, env, rv.a);
             if self.failed {
                 return none();
+            }
+            if ev.kind == IV_INT || ev.kind == IV_FLOAT {
+                let mut em: ModuleId = b.module;
+                let mut et = rv.target;
+                if self.rty(b.module, rv.target, &mut em, &mut et) {
+                    let ey = *(unsafe &*self.p().module_ast_const(em)).type_at(et);
+                    let mut aem: ModuleId = 0;
+                    let mut aet = TYPE_NONE;
+                    if ey.kind == TypeKind::TYPE_ARRAY && self.rty(em, ey.as_data.arr.elem, &mut aem, &mut aet) {
+                        let ay = *(unsafe &*self.p().module_ast_const(aem)).type_at(aet);
+                        if ay.kind == TypeKind::TYPE_BUILTIN {
+                            let ab = unsafe ay.as_data.builtin;
+                            let is_fp = ab == BuiltinType::BT_F32 || ab == BuiltinType::BT_F64;
+                            if ev.kind == IV_FLOAT && is_fp || ev.kind == IV_INT && !is_fp && ab != BuiltinType::BT_BOOL && ab != BuiltinType::BT_VOID {
+                                ev.tm = aem;
+                                ev.ty = aet;
+                            }
+                        }
+                    }
+                }
             }
             let cv = self.operand(b, env, rv.b);
             if self.failed {
@@ -7522,6 +7542,18 @@ extend Interp {
             si = 1;
         }
         let base2 = si;
+        let mut aem: ModuleId = 0;
+        let mut aet = TYPE_NONE;
+        if rv.c == ir::AGG_ARRAY {
+            let mut em: ModuleId = b.module;
+            let mut et = rv.target;
+            if self.rty(b.module, rv.target, &mut em, &mut et) {
+                let ey = *(unsafe &*self.p().module_ast_const(em)).type_at(et);
+                if ey.kind == TypeKind::TYPE_ARRAY {
+                    let _ = self.rty(em, ey.as_data.arr.elem, &mut aem, &mut aet);
+                }
+            }
+        }
         for i in 0..rv.b {
             let opid = b.oper_arg((rv.a + i) as usize);
             if opid == ir::IR_NONE {
@@ -7530,16 +7562,9 @@ extend Interp {
                 let mut z = none();
                 if !is_union2 && dn != NODE_NONE && !is_enum {
                     z = self.zero_field(dm, dn, nargs, &am[0], &at[0], i);
-                } else if rv.c == ir::AGG_ARRAY {
+                } else if rv.c == ir::AGG_ARRAY && aet != TYPE_NONE {
                     // a designated array literal's hole zero-fills the same way
-                    let mut em: ModuleId = b.module;
-                    let mut et = rv.target;
-                    if self.rty(b.module, rv.target, &mut em, &mut et) {
-                        let ey = *(unsafe &*self.p().module_ast_const(em)).type_at(et);
-                        if ey.kind == TypeKind::TYPE_ARRAY {
-                            z = self.zero_of(em, ey.as_data.arr.elem, 0);
-                        }
-                    }
+                    z = self.zero_of(aem, aet, 0);
                 }
                 self.failed = false;
                 if z.kind != IV_NONE {
@@ -7555,6 +7580,17 @@ extend Interp {
             let mut cv = self.obj_clone(v, 0);
             if v.kind != IV_NONE && cv.kind == IV_NONE {
                 return none();
+            }
+            if aet != TYPE_NONE && (cv.kind == IV_INT || cv.kind == IV_FLOAT) {
+                let ay = *(unsafe &*self.p().module_ast_const(aem)).type_at(aet);
+                if ay.kind == TypeKind::TYPE_BUILTIN {
+                    let ab = unsafe ay.as_data.builtin;
+                    let is_fp = ab == BuiltinType::BT_F32 || ab == BuiltinType::BT_F64;
+                    if cv.kind == IV_FLOAT && is_fp || cv.kind == IV_INT && !is_fp && ab != BuiltinType::BT_BOOL && ab != BuiltinType::BT_VOID {
+                        cv.tm = aem;
+                        cv.ty = aet;
+                    }
+                }
             }
             // a short designated array literal grows to the FIELD's extent (C zero-fills there)
             if cv.kind == IV_OBJ && !is_union2 && dn != NODE_NONE && !is_enum {
@@ -9191,6 +9227,9 @@ extend Interp {
                 &mut am,
                 &mut at,
             ) {
+                if self.teq(am, at, em, et) {
+                    return out;
+                }
                 let ay = *(unsafe &*self.p().module_ast_const(am)).type_at(at);
                 let seq = ay.kind == TypeKind::TYPE_ARRAY || ay.kind == TypeKind::TYPE_SIMD;
                 if seq && self.teq(am, ay.as_data.arr.elem, em, et) {

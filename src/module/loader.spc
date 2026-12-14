@@ -8579,11 +8579,11 @@ extend Package {
     // otherwise it is loaded under the reserved `__std::` namespace so its build output never collides with a
     // user's own `std/` folder. Names are sorted for deterministic module ids regardless of readdir order.
     // `user_vectors`: a module the caller loads after the prelude names a vector (`package_from_source_arch`).
-    /// Whether a loaded module names a vector (`Ast.names_vectors`; std's own simd.spc aside).
+    /// Whether a loaded module names a vector (`Ast.names_vectors`; prelude modules aside).
     pub(package) const fn names_vectors(self: &Self) bool {
         for i in 0..self.modules.len() {
             let md = &self.modules[i];
-            if md.has_ast && md.ast.get_ref().names_vectors && !(md.prelude && basename_of(&md.file) == "simd.spc") {
+            if md.has_ast && md.ast.get_ref().names_vectors && !md.prelude {
                 return true;
             }
         }

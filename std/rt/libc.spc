@@ -5346,13 +5346,27 @@ const fn fmt_o(x0: u64, s0: *mut u8) *mut u8 {
     return s;
 }
 
+const DEC_PAIRS: str<'static> = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
 const fn fmt_u(x0: u64, s0: *mut u8) *mut u8 {
     let mut s = s0;
     let mut x = x0;
-    while x != 0 {
+    while x >= 100 {
+        let q = x / 100;
+        let r = x.wrapping_sub(q.wrapping_mul(100)).wrapping_mul(2) as usize;
+        s = unsafe (s - 2);
+        unsafe s[0] = DEC_PAIRS[r];
+        unsafe s[1] = DEC_PAIRS[r + 1];
+        x = q;
+    }
+    if x >= 10 {
+        let r = x.wrapping_mul(2) as usize;
+        s = unsafe (s - 2);
+        unsafe s[0] = DEC_PAIRS[r];
+        unsafe s[1] = DEC_PAIRS[r + 1];
+    } else if x != 0 {
         s = unsafe (s - 1);
-        unsafe *s = 48 + (x % 10) as u8;
-        x /= 10;
+        unsafe *s = 48u8.wrapping_add(x as u8);
     }
     return s;
 }

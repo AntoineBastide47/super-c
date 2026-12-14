@@ -151,6 +151,300 @@ unsafe extend<A: Allocator + Send> String<A> as Send {}
 
 unsafe extend<A: Allocator + Sync> String<A> as Sync {}
 
+// Two-digit decimal lookup table ("00".."99") and powers of 10 for O(1) digit-count computation.
+const DEC_PAIRS: str<'static> = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+const POW10_U64: [u64; 20] = [
+    1,
+    10,
+    100,
+    1000,
+    10000,
+    100000,
+    1000000,
+    10000000,
+    100000000,
+    1000000000,
+    10000000000,
+    100000000000,
+    1000000000000,
+    10000000000000,
+    100000000000000,
+    1000000000000000,
+    10000000000000000,
+    100000000000000000,
+    1000000000000000000,
+    10000000000000000000,
+];
+
+spec fn pow10_u64(k: int) int {
+    return if k < 10 {
+        if k < 5 {
+            if k <= 0 {
+                1
+            } else if k == 1 {
+                10
+            } else if k == 2 {
+                100
+            } else if k == 3 {
+                1000
+            } else {
+                10000
+            }
+        } else if k == 5 {
+            100000
+        } else if k == 6 {
+            1000000
+        } else if k == 7 {
+            10000000
+        } else if k == 8 {
+            100000000
+        } else {
+            1000000000
+        }
+    } else if k < 15 {
+        if k == 10 {
+            10000000000
+        } else if k == 11 {
+            100000000000
+        } else if k == 12 {
+            1000000000000
+        } else if k == 13 {
+            10000000000000
+        } else {
+            100000000000000
+        }
+    } else if k == 15 {
+        1000000000000000
+    } else if k == 16 {
+        10000000000000000
+    } else if k == 17 {
+        100000000000000000
+    } else if k == 18 {
+        1000000000000000000
+    } else if k == 19 {
+        10000000000 as int * 1000000000
+    } else {
+        10000000000 as int * 10000000000
+    };
+}
+
+@always_inline
+@trusted
+const fn pow10_table_get(i: usize) u64
+    requires i < 20
+    ensures |r| r as int == pow10_u64(i as int)
+{
+    return POW10_U64[i];
+}
+
+lemma pow10_mono(a: int, b: int)
+    requires 0 <= a && a <= b && b <= 19
+    ensures pow10_u64(a) <= pow10_u64(b)
+    decreases b - a
+{
+    if a < b {
+        pow10_mono(a, b - 1);
+        assert pow10_u64(b - 1) <= pow10_u64(b) by {};
+    }
+}
+
+lemma shl1_mono(a: u64, b: u64)
+    requires a <= b && b < 64
+    ensures 1u64 << a <= 1u64 << b
+    decreases b - a
+{
+    if a < b {
+        shl1_mono(a, b - 1);
+    }
+}
+
+lemma pow10_bits_bound(bits: usize)
+    requires bits <= 63
+    ensures bits * 1233 >> 12 <= 18
+    ensures bits * 1233 >> 12 == 0 || bits > 0 && pow10_u64((bits * 1233 >> 12) as int) <= (1u64 << bits as u64) as int
+    ensures bits * 1233 >> 12 == 18 || bits < 63 && (1u64 << (bits + 1) as u64) as int <= pow10_u64(
+        (bits * 1233 >> 12) as int + 2,
+    )
+{
+    let t = bits * 1233 >> 12;
+    let b = bits as u64;
+    if t == 0 {
+        shl1_mono(b + 1, 4);
+    } else if t == 1 {
+        shl1_mono(4, b);
+        shl1_mono(b + 1, 7);
+    } else if t == 2 {
+        shl1_mono(7, b);
+        shl1_mono(b + 1, 10);
+    } else if t == 3 {
+        shl1_mono(10, b);
+        shl1_mono(b + 1, 14);
+    } else if t == 4 {
+        shl1_mono(14, b);
+        shl1_mono(b + 1, 17);
+    } else if t == 5 {
+        shl1_mono(17, b);
+        shl1_mono(b + 1, 20);
+    } else if t == 6 {
+        shl1_mono(20, b);
+        shl1_mono(b + 1, 24);
+    } else if t == 7 {
+        shl1_mono(24, b);
+        shl1_mono(b + 1, 27);
+    } else if t == 8 {
+        shl1_mono(27, b);
+        shl1_mono(b + 1, 30);
+    } else if t == 9 {
+        shl1_mono(30, b);
+        shl1_mono(b + 1, 34);
+    } else if t == 10 {
+        shl1_mono(34, b);
+        shl1_mono(b + 1, 37);
+    } else if t == 11 {
+        shl1_mono(37, b);
+        shl1_mono(b + 1, 40);
+    } else if t == 12 {
+        shl1_mono(40, b);
+        shl1_mono(b + 1, 44);
+    } else if t == 13 {
+        shl1_mono(44, b);
+        shl1_mono(b + 1, 47);
+    } else if t == 14 {
+        shl1_mono(47, b);
+        shl1_mono(b + 1, 50);
+    } else if t == 15 {
+        shl1_mono(50, b);
+        shl1_mono(b + 1, 54);
+    } else if t == 16 {
+        shl1_mono(54, b);
+        shl1_mono(b + 1, 57);
+    } else if t == 17 {
+        shl1_mono(57, b);
+        shl1_mono(b + 1, 60);
+    } else {
+        shl1_mono(60, b);
+    }
+}
+
+lemma dec_len_unique(value: u64, r: int)
+    requires 1 <= r && r <= 20
+    requires r == 1 || pow10_u64(r - 1) <= value as int
+    requires r == 20 || value as int < pow10_u64(r)
+    ensures r == dec_len(value)
+{
+    dec_len_exact(value);
+    let k = dec_len(value);
+    if k < r {
+        pow10_mono(k, r - 1);
+    } else if k > r {
+        pow10_mono(r, k - 1);
+    }
+}
+
+lemma dec_digits_eq(value: u64, bits: usize, t: usize, th: u64, r: usize)
+    requires bits <= 63 && t == bits * 1233 >> 12 && th as int == pow10_u64(t as int + 1)
+    requires r == t + 1 + (value >= th) as usize
+    requires (bits == 0 || value >= 1u64 << bits as u64) && (bits == 63 || (value | 1) < 1u64 << (bits + 1) as u64)
+    ensures r as int == dec_len(value) && 1 <= r && r <= 20
+{
+    pow10_bits_bound(bits);
+    assert value <= (value | 1) by {};
+    if value >= th {
+        assert r == t + 2 by {};
+        dec_len_unique(value, t as int + 2);
+    } else {
+        assert r == t + 1 by {};
+        dec_len_unique(value, t as int + 1);
+    }
+}
+
+// `floor(log2(value | 1)) * 1233 >> 12` underestimates `floor(log10(value))` by at most 1 (t in 0..=18).
+@always_inline
+const fn dec_digits_u64(value: u64) usize
+    ensures |r| r as int == dec_len(value) && 1 <= r && r <= 20
+{
+    let v1 = value | 1;
+    let lz = v1.leading_zeros();
+    let bits = 63usize - lz;
+    let t = bits * 1233 >> 12;
+    let th = pow10_table_get(t + 1);
+    let r = t + 1 + (value >= th) as usize;
+    dec_digits_eq(value, bits, t, th, r);
+    return r;
+}
+
+@always_inline
+unsafe const fn dec_write_pair(p: *mut u8, n: u32)
+    requires n < 100
+{
+    let r = (n * 2) as usize;
+    memcpy(p, DEC_PAIRS.ptr() + r, 2);
+}
+
+@always_inline
+unsafe const fn dec_write_4(p: *mut u8, n: u32)
+    requires n < 10000
+{
+    let hi = n / 100;
+    let lo = n - hi * 100;
+    dec_write_pair(p, hi);
+    dec_write_pair(p + 2, lo);
+}
+
+@always_inline
+unsafe const fn dec_write_8(p: *mut u8, n: u32)
+    requires n < 100000000
+{
+    let hi = n / 10000;
+    let lo = n - hi * 10000;
+    dec_write_4(p, hi);
+    dec_write_4(p + 4, lo);
+}
+
+// Write the base-10 digits of `value` ending at `end` (caller reserved `dec_digits_u64(value)` bytes).
+@always_inline
+unsafe const fn dec_write_u64_end(end: *mut u8, value: u64)
+    ensures true
+{
+    let mut p = end;
+    let mut v = value;
+    if v >= 100000000 {
+        let q = v / 100000000;
+        let r = (v - q * 100000000) as u32;
+        p = p - 8;
+        dec_write_8(p, r);
+        v = q;
+        if v >= 100000000 {
+            let q2 = v / 100000000;
+            let r2 = (v - q2 * 100000000) as u32;
+            p = p - 8;
+            dec_write_8(p, r2);
+            v = q2;
+        }
+    }
+    let mut u = v as u32;
+    if u >= 10000 {
+        let q = u / 10000;
+        let r = u - q * 10000;
+        p = p - 4;
+        dec_write_4(p, r);
+        u = q;
+    }
+    if u >= 100 {
+        let q = u / 100;
+        let r = u - q * 100;
+        p = p - 2;
+        dec_write_pair(p, r);
+        u = q;
+    }
+    if u >= 10 {
+        dec_write_pair(p - 2, u);
+    } else {
+        *(p - 1) = b'0' + u as u8;
+    }
+}
+
 // The bytes of an inline buffer in order.
 spec fn inline_view(data: []u8) Seq<u8> {
     return data.view();
@@ -246,6 +540,9 @@ spec fn dec_len(v: u64) int
 lemma dec_len_le5(v: u64)
     requires v < 100000u64
     ensures 1 <= dec_len(v) && dec_len(v) <= 5
+    ensures dec_len(v) == 1 && v < 10 || dec_len(v) == 2 && 10 <= v && v < 100 || dec_len(v) == 3 && 100 <= v && v < 1000 || dec_len(
+        v,
+    ) == 4 && 1000 <= v && v < 10000 || dec_len(v) == 5 && 10000 <= v
 {
     if v >= 10 {
         let v1 = v / 10;
@@ -260,6 +557,32 @@ lemma dec_len_le5(v: u64)
                     let v4 = v3 / 10;
                     assert v4 < 10 && dec_len(v3) == 1 + dec_len(v4) && dec_len(v4) == 1 by {};
                 }
+            }
+        }
+    }
+}
+
+lemma dec_len_exact(v: u64)
+    ensures 1 <= dec_len(v) && dec_len(v) <= 20
+    ensures (dec_len(v) == 1 || pow10_u64(dec_len(v) - 1) <= v as int) && (dec_len(v) == 20 || v as int < pow10_u64(
+        dec_len(v),
+    ))
+{
+    if v < 100000u64 {
+        dec_len_le5(v);
+    } else {
+        dec_len_step5(v);
+        let q1 = v / 100000u64;
+        if q1 < 100000u64 {
+            dec_len_le5(q1);
+        } else {
+            dec_len_step5(q1);
+            let q2 = q1 / 100000u64;
+            if q2 < 100000u64 {
+                dec_len_le5(q2);
+            } else {
+                dec_len_step5(q2);
+                dec_len_le5(q2 / 100000u64);
             }
         }
     }
@@ -980,8 +1303,37 @@ extend<A: Allocator> String<A> {
         self.push_str(other.as_str());
     }
 
+    // Write the `n` base-10 ASCII digits of `value` (and a leading '-' when `neg` is set) into `self`'s
+    // already-reserved tail `len..len + total`, then advance the length.
+    @always_inline
+    @trusted
+    const fn append_dec_u64(self: &mut String<A>, value: u64, n: usize, neg: bool)
+        requires n as int == dec_len(value) && 1 <= n && n <= 20
+        requires self.len() as int + n as int + if neg {
+            1
+        } else {
+            0
+        } <= self.capacity() as int
+        ensures self.view().len() == old(self.view()).len() + n as int + if neg {
+            1
+        } else {
+            0
+        }
+        ensures self.view().take(old(self.view()).len()) == old(self.view())
+        ensures utf8_valid_from(old(self.view()), 0) ==> utf8_valid_from(self.view(), 0)
+    {
+        let len = self.len();
+        let total = n + neg as usize;
+        let p = self.as_mut_ptr();
+        if neg {
+            unsafe p[len] = b'-';
+        }
+        unsafe dec_write_u64_end(p + (len + total), value);
+        self.set_len(len + total);
+    }
+
     /// Append the base-10 digits of an unsigned integer: the space for all of them is reserved once, then
-    /// the digits are written from the last.
+    /// the digits are written in place.
     pub fn push_u64(self: &mut String<A>, value: u64)
         panics if self.view().len() + dec_len(value) >= LARGE_BIT as int
         ensures self.view().len() == old(self.view()).len() + dec_len(value)
@@ -990,56 +1342,9 @@ extend<A: Allocator> String<A> {
         ensures utf8_valid_from(old(self.view()), 0) ==> utf8_valid_from(self.view(), 0)
     {
         dec_len_bounds(value);
-        let mut n: usize = 1;
-        let mut v = value;
-        // At most 19 steps: a u64 has at most 20 digits.
-        while v >= 10
-            invariant 1 <= n && n as int + dec_len(v) == dec_len(value) + 1 && dec_len(v) >= 1 && n <= 20
-            decreases v
-        {
-            assert dec_len(v) == 1 + dec_len(v / 10) by {};
-            v /= 10;
-            dec_len_bounds(v);
-            n += 1;
-        }
+        let n = dec_digits_u64(value);
         self.reserve(n);
-        let len = self.len();
-        ghost let v0 = self.view();
-        let p = self.as_mut_ptr();
-        let mut x = value;
-        for k in 0..n
-            invariant len == self.len() && len as int + n as int <= self.capacity() as int
-            invariant self.storage().take(len as int) == v0
-            invariant utf8_valid_from(self.storage().take(len as int + n as int), len as int + n as int - k as int)
-        {
-            ghost let s0 = self.storage();
-            let d = (48 + x % 10) as u8;
-            let idx = len + n - 1 - k;
-            unsafe p[idx] = d;
-            assert self.storage() == s0.update(idx as int, d) by {};
-            upd_take_out(s0, len as int, idx as int, d);
-            assert utf8_valid_from(self.storage().take(len as int + n as int), idx as int) by {
-                let t0 = s0.take(len as int + n as int);
-                let t1 = self.storage().take(len as int + n as int);
-                upd_sub_out(s0, idx as int, idx as int + 1, len as int + n as int, d);
-                take_sub(s0, len as int + n as int, idx as int + 1, len as int + n as int);
-                take_sub(self.storage(), len as int + n as int, idx as int + 1, len as int + n as int);
-                utf8_valid_shift(t0, t1, idx as int + 1, idx as int + 1);
-                take_at(self.storage(), len as int + n as int, idx as int);
-                assert utf8_seq_len(t1, idx as int) == 1 by {};
-            };
-            x /= 10;
-        }
-        ghost let s1 = self.storage();
-        assert utf8_valid_from(s1.take(len as int + n as int), len as int) by {};
-        self.set_len(len + n);
-        take_take(s1, len as int + n as int, len as int);
-        assert self.view() == s1.take(len as int + n as int) && self.view().take(len as int) == v0 by {};
-        assert utf8_valid_from(v0, 0) ==> utf8_valid_from(self.view(), 0) by {
-            if utf8_valid_from(v0, 0) {
-                utf8_valid_join_split(self.view(), len as int);
-            }
-        };
+        self.append_dec_u64(value, n, false);
     }
 
     /// Append the base-10 digits of a signed integer, with a leading '-' when negative. The magnitude is
@@ -1052,8 +1357,9 @@ extend<A: Allocator> String<A> {
         if value < 0 {
             let mag = (value as u64).wrapping_neg();
             dec_len_bounds(mag);
-            self.push_byte(45);
-            self.push_u64(mag);
+            let n = dec_digits_u64(mag);
+            self.reserve(n + 1);
+            self.append_dec_u64(mag, n, true);
         } else {
             dec_len_bounds(value as u64);
             self.push_u64(value as u64);

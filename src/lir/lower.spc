@@ -7084,6 +7084,23 @@ extend Lower {
                     return r;
                 }
             }
+            // An integer vector minimum or maximum: direct `O_VOP` for lanes up to 4 bytes (single-op
+            // SMIN/UMIN/PMIN* on every target), or `O_VCMP` + `O_VSEL` for 8-byte lanes (arm64 `cmgt`/`cmhi`
+            // + `bsl`, x86-64 `pcmpgtq` + blend, wasm `i64x2.gt_s` + `bitselect`), which the optimizer CSEs
+            // across paired min/max and the evaluator runs without FFI.
+            if (rv.c == irc::SIMD_MIN || rv.c == irc::SIMD_MAX) && is_vec(ti.mty) && is_int(lane_type(ti.mty)) && args.len() == 2 && type_bytes(
+                ti.mty,
+                8,
+            ) <= 32 && self.vty(args[0]) == ti.mty && self.vty(args[1]) == ti.mty {
+                let lb = type_bytes(lane_type(ti.mty), 8);
+                if lb <= 4 {
+                    return self.vop(code, ti.mty, args[0..2], VNONE);
+                }
+                let cc = ast::pick(signed, C_SGT, C_UGT);
+                let m = self.inst(O_VCMP, mask_type(ti.mty), cc, args[0], args[1], VNONE);
+                let (t_arg, f_arg) = ast::pick(rv.c == irc::SIMD_MAX, (args[0], args[1]), (args[1], args[0]));
+                return self.inst(O_VSEL, ti.mty, 0, m, t_arg, f_arg);
+            }
             // A narrow result of a signed type comes back sign-extended, as the entry's own signature says.
             let ret = ret_code(c, b.module, rv.target, ti.mty);
             if chunks > 1 {
