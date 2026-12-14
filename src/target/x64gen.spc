@@ -10320,6 +10320,40 @@ extend Gen {
                 return true;
             }
         }
+        // Also check already-landed internal jumps (e.g. from `x64mir` or trimmed trailing `epi` blocks)
+        // whose 32-bit displacement lands at or past `body_n`.
+        for j in 0..self.c.jumps.len() {
+            let d = self.c.jumps[j];
+            if sw && d < ra {
+                continue;
+            }
+            if self.is_unlanded_jump(d) {
+                continue;
+            }
+            let disp = (self.c.b[d as usize] as u32 | self.c.b[d as usize + 1] as u32 << 8 | self.c.b[d as usize + 2] as u32 << 16 | self.c.b[d as usize + 3] as u32 << 24) as i32;
+            let tgt = d as i64 + 4 + disp as i64;
+            if tgt >= body_n as i64 {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether displacement offset `d` in `self.c.jumps` is tracked in `fix`, `epi`, or `tails` (not yet landed).
+    fn is_unlanded_jump(self: &Self, d: u32) bool {
+        if self.cr.epi.binary_search(&d).is_ok() {
+            return true;
+        }
+        for q in 0..self.cr.fix.len() {
+            if (self.cr.fix[q] >> 32) as u32 == d {
+                return true;
+            }
+        }
+        for q in 0..self.cr.tails.len() {
+            if (self.cr.tails[q] >> 32) as u32 == d {
+                return true;
+            }
+        }
         return false;
     }
 
@@ -10365,7 +10399,7 @@ extend Gen {
         // A last jump to the epilogue falls through instead, and so does the one before it when the block
         // between held only that jump: one step per jump.
         let pre_trim = self.c.len();
-        while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 4 == self.c.len() {
+        while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 4 == self.c.len() && !(sw && self.cr.epi[self.cr.epi.len() - 1] < ra) {
             let _ = self.cr.epi.pop();
             let _ = self.c.jumps.pop();
             let nc = self.c.len();
@@ -10376,6 +10410,9 @@ extend Gen {
             let new_end = self.c.len();
             for j in 0..self.c.jumps.len() {
                 let d = self.c.jumps[j];
+                if sw && d < ra || self.is_unlanded_jump(d) {
+                    continue;
+                }
                 let disp = (self.c.b[d as usize] as u32 | self.c.b[d as usize + 1] as u32 << 8 | self.c.b[d as usize + 2] as u32 << 16 | self.c.b[d as usize + 3] as u32 << 24) as i32;
                 let tgt = d as i64 + 4 + disp as i64;
                 if tgt > new_end as i64 && tgt <= pre_trim as i64 {
@@ -10396,6 +10433,20 @@ extend Gen {
         for q in 0..self.cr.fix.len() + self.jt.len() {
             let k = self.branch_of(q).1;
             reached = reached || k != NONE && self.cr.blk_at[k as usize] >= self.c.len();
+        }
+        if !reached {
+            for j in 0..self.c.jumps.len() {
+                let d = self.c.jumps[j];
+                if self.is_unlanded_jump(d) {
+                    continue;
+                }
+                let disp = (self.c.b[d as usize] as u32 | self.c.b[d as usize + 1] as u32 << 8 | self.c.b[d as usize + 2] as u32 << 16 | self.c.b[d as usize + 3] as u32 << 24) as i32;
+                let tgt = d as i64 + 4 + disp as i64;
+                if tgt >= self.c.len() as i64 {
+                    reached = true;
+                    break;
+                }
+            }
         }
         if !sw && nt != 0 && !reached && self.cr.epi.len() == 0 && self.cr.canary < 0 && (self.cr.tails[nt - 1] >> 32) as u32 + 4 == self.c.len() {
             ends = true;

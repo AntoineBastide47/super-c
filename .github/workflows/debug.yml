@@ -16,6 +16,8 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, target: linux, label: linux-p4ad-24, mask: 24 }
+          - { os: ubuntu-latest, target: linux, label: linux-all-127, mask: 127 }
+          - { os: windows-latest, target: windows, label: win-all-127, mask: 127 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -29,6 +31,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
       - name: Install gdb
+        if: matrix.target == 'linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq gdb
       - name: Verify x64mir mask ${{ matrix.mask }}
         env:

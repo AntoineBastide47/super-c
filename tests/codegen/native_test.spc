@@ -35080,6 +35080,108 @@ fn x64mir_pass_4_branch_cleanup_layout_latch_and_tail_merge() {
         assert(has_jl && !has_e9, "rotated latch emits jl back-edge with no unconditional jmp");
     }
 
+    // 3. Shrink-wrap zone boundary: `pass_cleanup_branches` Step 2 must NOT invert a warm `JCC32 -> ra_off`
+    // across `ra_off` after `pass_merge_tails` collapses the warm fallthrough block into a single `JMP32`.
+    {
+        let mut mb = x64mir::MirBuf::new();
+        mb.dead_at_ret = 0xFFFFFFFF0FC6u64;
+        // B0 (0, warm):  85 FF 0F 84 0A 00 00 00  test edi, edi; je B2 (off 18)
+        // B1 (8, warm):  B8 07 00 00 00 48 83 C0 01 C3  mov eax, 7; add rax, 1; ret (10B)
+        // B2 (18, warm): 85 F6 0F 85 0A 00 00 00  test esi, esi; jne B4 (off 36 = ra_off!)
+        // B3 (26, warm): B8 07 00 00 00 48 83 C0 01 C3  mov eax, 7; add rax, 1; ret (10B, tail-merges to B1!)
+        // B4 (36, framed = ra_off): B8 2A 00 00 00 C3  mov eax, 42; ret
+        let bs: []u8 = [
+            0x85,
+            0xFF,
+            0x0F,
+            0x84,
+            0x0A,
+            0x00,
+            0x00,
+            0x00,
+            0xB8,
+            0x07,
+            0x00,
+            0x00,
+            0x00,
+            0x48,
+            0x83,
+            0xC0,
+            0x01,
+            0xC3,
+            0x85,
+            0xF6,
+            0x0F,
+            0x85,
+            0x0A,
+            0x00,
+            0x00,
+            0x00,
+            0xB8,
+            0x07,
+            0x00,
+            0x00,
+            0x00,
+            0x48,
+            0x83,
+            0xC0,
+            0x01,
+            0xC3,
+            0xB8,
+            0x2A,
+            0x00,
+            0x00,
+            0x00,
+            0xC3,
+        ];
+        mb.ra_off = 36;
+        let mut blks = Vector::<u32>::new();
+        blks.push(0);
+        blks.push(8);
+        blks.push(18);
+        blks.push(26);
+        blks.push(36);
+        let mut jumps = Vector::<u32>::new();
+        jumps.push(4);
+        jumps.push(22);
+        let mut extra = Vector::<u32>::new();
+        extra.push(36);
+        assert(
+            x64mir::optimize_cfg(
+                &mut mb,
+                bs,
+                &blks,
+                &jumps,
+                &empty_u64,
+                &empty_u32,
+                &empty_u64,
+                &empty_u32,
+                &empty_u32,
+                &empty_u32,
+                &extra,
+                &empty_u32,
+                0xFFFFFFFFu32,
+            ),
+            "Pass 4 tail merge runs cleanly in shrink-wrapped function",
+        );
+        assert(mb.stats.tail_merge >= 1, "warm duplicate tail B3 merged into B1");
+        // Warm code before `new_ra` must never fall through into framed B4 (`ra_off`), and B2's `jne` (`0F 85`)
+        // must still target `new_ra` rather than being inverted across `ra_off`.
+        let new_ra = mb.remap[36] as usize;
+        let warm_ends_nofall = new_ra >= 1 && mb.out_b[new_ra - 1] == 0xC3u8 || new_ra >= 5 && mb.out_b[new_ra - 5] == 0xE9u8;
+        assert(warm_ends_nofall, "warm code ends in ret or jmp, never falls across ra_off");
+        let mut has_jne_to_ra = false;
+        for k in 0..new_ra {
+            if k + 6 <= new_ra && mb.out_b[k] == 0x0Fu8 && mb.out_b[k + 1] == 0x85u8 {
+                let disp = (mb.out_b[k + 2] as u32 | mb.out_b[k + 3] as u32 << 8 | mb.out_b[k + 4] as u32 << 16 | mb.out_b[k + 5] as u32 << 24) as i32;
+                if (k as i64 + 6 + disp as i64) as usize == new_ra {
+                    has_jne_to_ra = true;
+                }
+            }
+        }
+        assert(has_jne_to_ra, "warm jne to ra_off preserved (not inverted across shrink-wrap boundary)");
+    }
+
     // 3. End-to-end ELF + COFF object compilation with TAIL | OMIT_FP exercises full x64mir pipeline.
     let lir = M"(lir ptr 8
 sym @loop_sum fn global

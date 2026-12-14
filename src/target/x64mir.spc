@@ -3351,8 +3351,13 @@ fn pass_cleanup_branches(mb: &mut MirBuf) bool {
                     break;
                 }
                 cur = nt;
-                cur_kind = ast::pick(nt as usize == ni && tk == 2, 2u8, 1u8);
-                cur_aux = ast::pick(cur_kind == 2, mb.br_aux[tix], 0xFFFFFFFFu32);
+                if tk == 2 {
+                    cur_kind = 2;
+                    cur_aux = mb.br_aux[tix];
+                } else {
+                    cur_kind = 1;
+                    cur_aux = 0xFFFFFFFFu32;
+                }
                 hopped = true;
             } else if tk == 3 || tk == 4 {
                 cur = nt;
@@ -3443,6 +3448,9 @@ fn pass_cleanup_branches(mb: &mut MirBuf) bool {
         }
         let after_b1 = next_live_after(mb, jix + 1);
         if mb.br_tgt[last] as usize != after_b1 {
+            continue;
+        }
+        if zone_of_ix(mb, last) != zone_of_ix(mb, after_b1) {
             continue;
         }
         if mb.br_tgt[jix] as usize == jix {
@@ -3746,18 +3754,17 @@ fn plan_block_order(mb: &mut MirBuf, blk_order: &mut Vector<u32>) bool {
     for b in 0..nb - 1 {
         let fl_cur = first_live_in(mb, b);
         let fl_next = first_live_in(mb, b + 1);
-        let cross_z = sw && fl_cur != 0xFFFFFFFFusize && fl_next != 0xFFFFFFFFusize && zone_of_ix(mb, fl_cur) != zone_of_ix(
-            mb,
-            fl_next,
-        );
+        let z_cur = zone_of_ix(mb, mb.blo[b] as usize);
+        let z_next = zone_of_ix(mb, mb.blo[b + 1] as usize);
+        let cross_z = sw && z_cur != z_next;
         if cross_z {
             let lx = last_live_in(mb, b);
-            if lx == 0xFFFFFFFFusize || !inst_is_nofall(mb, lx) {
+            if lx != 0xFFFFFFFFusize && !inst_is_nofall(mb, lx) {
                 // Warm block falls through directly across `ra_off`: keep original layout.
                 return false;
             }
             glue[b] = false;
-        } else if mb.f_out[b] || fl_cur == 0xFFFFFFFFusize {
+        } else if mb.f_out[b] || fl_cur == 0xFFFFFFFFusize || fl_next == 0xFFFFFFFFusize {
             glue[b] = true;
         }
     }
