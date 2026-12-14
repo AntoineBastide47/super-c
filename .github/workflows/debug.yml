@@ -96,22 +96,20 @@ jobs:
               print("STDOUT_TAIL:", r3.stdout[-1500:], flush=True)
               print("STDERR_TAIL:", r3.stderr[-1500:], flush=True)
               if not is_win and shutil.which("gdb"):
-                  rel_b = os.path.join(work, "rel_bench")
-                  subprocess.run(
-                      [s0, "build", "--profile=bench", f"--out-dir={os.path.join(work, 'd_bench')}", "-o", rel_b],
-                      cwd=root, env=make_env(mask), timeout=180,
-                  )
                   g = subprocess.run(
                       ["gdb", "-batch",
-                       "-ex", f"run build --profile=release --jobs=1 --out-dir={os.path.join(work, 'd_gdb')} -o {os.path.join(work, 'g_gdb')}",
+                       "-ex", "set pagination off",
+                       "-ex", f"run build --profile=release --out-dir={os.path.join(work, 'd_gdb')} -o {os.path.join(work, 'g_gdb')}",
                        "-ex", "bt 15",
-                       "-ex", "info registers rip rsp rbp rax rbx rcx rdx rsi rdi",
-                       "-ex", "x/24i $rip-40",
+                       "-ex", "info registers rip rsp rbp rax rbx rcx rdx rsi rdi r8 r9 r10 r11 r12 r13 r14 r15",
+                       "-ex", "x/28i $rip-48",
                        "-ex", "disassemble",
-                       rel_b],
+                       rel],
                       cwd=root, env=make_env(mask), capture_output=True, text=True, timeout=180,
                   )
-                  print("GDB_OUT:\n" + g.stdout[-6000:], flush=True)
+                  print("GDB_OUT:\n" + g.stdout[-8000:], flush=True)
+                  if g.stderr:
+                      print("GDB_ERR:\n" + g.stderr[-1500:], flush=True)
               sys.exit(1)
           with open(rel, "rb") as f1, open(g2, "rb") as f2:
               d1, d2 = f1.read(), f2.read()
