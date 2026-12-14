@@ -5313,7 +5313,23 @@ extend Gen {
                 }
             }
         }
-        let changed = mir::optimize_peephole(
+        let p = unsafe &*self.cr.pkg;
+        let allow_cfg = p.tail && !p.debug && self.jt.len() == 0 && old_n >= 8;
+        self.mir_buf.ra_off = if allow_cfg && self.cr.shrink {
+            self.cr.rare_at(self.c.len())
+        } else {
+            0xFFFFFFFFu32
+        };
+        self.mir_noret_ats.truncate(0);
+        if allow_cfg {
+            for q in 0..self.noret_rels.len() {
+                let rq = self.noret_rels[q] as usize;
+                if rq < self.cr.rels.len() {
+                    self.mir_noret_ats.push(self.cr.rels[rq].at);
+                }
+            }
+        }
+        let res = mir::optimize_all(
             &mut self.mir_buf,
             &self.c.b,
             &self.cr.blk_at,
@@ -5325,6 +5341,9 @@ extend Gen {
             &self.mir_rel_ats,
             &self.c.in_at,
             &self.mir_extra,
+            allow_cfg,
+            &self.mir_noret_ats,
+            self.stop,
         );
         if cgv::enabled() && self.mir_buf.decode_fail_at != 0xFFFFFFFFu32 {
             let at = self.mir_buf.decode_fail_at as usize;
@@ -5359,50 +5378,10 @@ extend Gen {
             );
             panic(&msg);
         }
-        if changed {
+        if res == 2 {
+            self.apply_cfg_result(old_n);
+        } else if res == 1 {
             self.apply_byte_remap(old_n);
-        }
-        // Pass 4: post-RA CFG optimizations (`cleanup_branches`, `merge_tails`, `reorder_blocks`, `rotate_latches`).
-        let p = unsafe &*self.cr.pkg;
-        let cfg_n = self.c.len() as usize;
-        if p.tail && !p.debug && self.jt.len() == 0 && cfg_n >= 8 {
-            self.mir_buf.ra_off = if self.cr.shrink {
-                self.cr.rare_at(self.c.len())
-            } else {
-                0xFFFFFFFFu32
-            };
-            self.mir_rel_ats.truncate(0);
-            for q in 0..self.cr.rels.len() {
-                self.mir_rel_ats.push(self.cr.rels[q].at);
-            }
-            self.mir_extra.truncate(0);
-            if self.cr.fat != NONE && self.cr.fat as usize <= cfg_n {
-                self.mir_extra.push(self.cr.fat);
-            }
-            self.mir_noret_ats.truncate(0);
-            for q in 0..self.noret_rels.len() {
-                let rq = self.noret_rels[q] as usize;
-                if rq < self.cr.rels.len() {
-                    self.mir_noret_ats.push(self.cr.rels[rq].at);
-                }
-            }
-            if mir::optimize_cfg(
-                &mut self.mir_buf,
-                &self.c.b,
-                &self.cr.blk_at,
-                &self.c.jumps,
-                &self.cr.fix,
-                &self.cr.epi,
-                &self.cr.tails,
-                &self.c.dead,
-                &self.mir_rel_ats,
-                &self.c.in_at,
-                &self.mir_extra,
-                &self.mir_noret_ats,
-                self.stop,
-            ) {
-                self.apply_cfg_result(cfg_n);
-            }
         }
     }
 

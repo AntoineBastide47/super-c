@@ -168,6 +168,15 @@ pub(package) struct MirBuf {
     pub(package) out_tails: Vector<u64>,
     pub(package) out_dead: Vector<u32>,
     pub(package) out_stop: u32,
+    // Pooled Pass 4 scratch buffers reused across functions.
+    p4_u32_0: Vector<u32>,
+    p4_u32_1: Vector<u32>,
+    p4_u32_2: Vector<u32>,
+    p4_u64_0: Vector<u64>,
+    p4_u64_1: Vector<u64>,
+    p4_bool_0: Vector<bool>,
+    p4_order: Vector<u32>,
+    p4_rot: Vector<u32>,
 }
 
 extend MirStats {
@@ -235,6 +244,14 @@ extend MirBuf {
             out_tails: Vector::<u64>::new(),
             out_dead: Vector::<u32>::new(),
             out_stop: 0xFFFFFFFFu32,
+            p4_u32_0: Vector::<u32>::new(),
+            p4_u32_1: Vector::<u32>::new(),
+            p4_u32_2: Vector::<u32>::new(),
+            p4_u64_0: Vector::<u64>::new(),
+            p4_u64_1: Vector::<u64>::new(),
+            p4_bool_0: Vector::<bool>::new(),
+            p4_order: Vector::<u32>::new(),
+            p4_rot: Vector::<u32>::new(),
         };
     }
 }
@@ -3275,7 +3292,7 @@ const fn inst_bytes_eq(mb: &MirBuf, bs: []u8, i1: usize, i2: usize) bool {
 fn pass_cleanup_branches(mb: &mut MirBuf) bool {
     let ni = mb.insts.len();
     let nb = mb.blo.len();
-    if nb == 0 || ni == 0 {
+    if nb < 2 || ni == 0 {
         return false;
     }
     let sw = mb.ra_off != 0xFFFFFFFFu32;
@@ -3366,7 +3383,8 @@ fn pass_cleanup_branches(mb: &mut MirBuf) bool {
     }
 
     // Compute block predecessor counts for safe branch inversion.
-    let mut pred_cnt = Vector::<u32>::new();
+    let mut pred_cnt = replace(&mut mb.p4_u32_0, Vector::<u32>::new());
+    pred_cnt.truncate(0);
     pred_cnt.resize_default(nb);
     if nb > 0 {
         pred_cnt[0] = 1;
@@ -3479,9 +3497,12 @@ fn pass_cleanup_branches(mb: &mut MirBuf) bool {
     }
 
     // 4. Unreachable block elimination (preserving block 0, `ra_off`, reloc/`in_at`/`dead`/short-span blocks).
-    let mut reach = Vector::<bool>::new();
+    mb.p4_u32_0 = pred_cnt;
+    let mut reach = replace(&mut mb.p4_bool_0, Vector::<bool>::new());
+    reach.truncate(0);
     reach.resize_default(nb);
-    let mut work = Vector::<u32>::new();
+    let mut work = replace(&mut mb.p4_u32_1, Vector::<u32>::new());
+    work.truncate(0);
     reach[0] = true;
     work.push(0);
     for b in 1..nb {
@@ -3545,6 +3566,8 @@ fn pass_cleanup_branches(mb: &mut MirBuf) bool {
             }
         }
     }
+    mb.p4_bool_0 = reach;
+    mb.p4_u32_1 = work;
     return changed;
 }
 
@@ -3553,14 +3576,18 @@ fn pass_cleanup_branches(mb: &mut MirBuf) bool {
 fn pass_merge_tails(mb: &mut MirBuf, bs: []u8) bool {
     let nb = mb.blo.len();
     let ni = mb.insts.len();
-    if nb < 2 || ni < 4 {
+    if nb < 2 || ni < 4 || nb >= 0x100000usize {
         return false;
     }
     let sw = mb.ra_off != 0xFFFFFFFFu32;
-    let mut tkeys = Vector::<u64>::new();
+    let mut tkeys = replace(&mut mb.p4_u64_0, Vector::<u64>::new());
+    tkeys.truncate(0);
     tkeys.resize_default(nb);
-    let mut b_last = Vector::<u32>::new();
+    let mut b_last = replace(&mut mb.p4_u32_0, Vector::<u32>::new());
+    b_last.truncate(0);
     b_last.reserve(nb);
+    let mut order = replace(&mut mb.p4_u64_1, Vector::<u64>::new());
+    order.truncate(0);
     for b in 0..nb {
         let last = last_live_in(mb, b);
         b_last.push(last as u32);
@@ -3572,137 +3599,171 @@ fn pass_merge_tails(mb: &mut MirBuf, bs: []u8) bool {
             continue;
         }
         let z = zone_of_ix(mb, last) as u64;
+        let mut tk: u64 = 0;
         if m.op == XO_RET {
-            tkeys[b] = z << 56 | 1u64;
+            tk = z << 56 | 1u64;
         } else if m.op == XO_JMP32 && mb.br_kind[last] == 3 {
-            tkeys[b] = z << 56 | 2u64;
+            tk = z << 56 | 2u64;
         } else if m.op == XO_JMP32 && mb.br_kind[last] == 4 {
-            tkeys[b] = z << 56 | 3u64 | mb.br_aux[last] as u64 << 4;
+            tk = z << 56 | 3u64 | mb.br_aux[last] as u64 << 4;
         } else if m.op == XO_JMP32 && (mb.br_kind[last] == 1 || mb.br_kind[last] == 2) && mb.br_tgt[last] as usize < ni && zone_of_ix(
             mb,
             mb.br_tgt[last] as usize,
         ) as u64 == z {
-            tkeys[b] = z << 56 | 4u64 | mb.br_tgt[last] as u64 << 4;
+            tk = z << 56 | 4u64 | mb.br_tgt[last] as u64 << 4;
+        }
+        if tk != 0 {
+            tkeys[b] = tk;
+            // Pack `(zone:1 | kind:3 | payload_lo40:40 | b:20)` for O(nb log nb) grouping in ascending block order.
+            let h = z << 63 | (tk & 7u64) << 60 | (tk >> 4 & 0xFFFFFFFFFFu64) << 20 | b as u64;
+            order.push(h);
         }
     }
-    let mut merged_blk = Vector::<bool>::new();
+    if order.len() < 2 {
+        mb.p4_u64_0 = tkeys;
+        mb.p4_u32_0 = b_last;
+        mb.p4_u64_1 = order;
+        return false;
+    }
+    order.sort();
+    let mut merged_blk = replace(&mut mb.p4_bool_0, Vector::<bool>::new());
+    merged_blk.truncate(0);
     merged_blk.resize_default(nb);
     let mut changed = false;
-    for b1 in 0..nb {
-        let k1 = tkeys[b1];
-        if k1 == 0 || merged_blk[b1] {
-            continue;
+    let no = order.len();
+    let mut g0: usize = 0;
+    while g0 < no {
+        let gk = order[g0] >> 20;
+        let mut g1 = g0 + 1;
+        while g1 < no && order[g1] >> 20 == gk {
+            g1 += 1;
         }
-        let l1 = b_last[b1] as usize;
-        if l1 == 0xFFFFFFFFusize || (mb.insts[l1].fl & XF_DEAD) != 0 {
-            continue;
-        }
-        let lo1 = mb.blo[b1] as usize;
-        let mut b2 = b1 + 1;
-        while b2 < nb {
-            if tkeys[b2] != k1 || merged_blk[b2] {
-                b2 += 1;
+        let mut ci = g0;
+        let mut canons: usize = 0;
+        while ci < g1 && canons < 16 {
+            let b1 = (order[ci] & 0xFFFFFu64) as usize;
+            ci += 1;
+            if merged_blk[b1] {
                 continue;
             }
-            let l2 = b_last[b2] as usize;
-            if l2 == 0xFFFFFFFFusize || (mb.insts[l2].fl & XF_DEAD) != 0 {
-                b2 += 1;
+            let k1 = tkeys[b1];
+            let l1 = b_last[b1] as usize;
+            if l1 == 0xFFFFFFFFusize || (mb.insts[l1].fl & XF_DEAD) != 0 {
                 continue;
             }
-            let lo2 = mb.blo[b2] as usize;
-            // Walk backward matching live instructions (starting from `l1`/`l2`).
-            let mut p1 = l1;
-            let mut p2 = l2;
-            let mut match_bytes: usize = 0;
-            let mut match_cnt: usize = 0;
-            let mut c_start = l1;
-            let mut d_start = l2;
-            for _ in 0..64 {
-                let m1 = mb.insts[p1];
-                let m2 = mb.insts[p2];
-                // Never include `ra_off`, relocs, `in_at`, RIP-relative, volatile, short-spans, or non-terminal branches.
-                let is_term = match_cnt == 0;
-                if sw && (m1.off == mb.ra_off || m2.off == mb.ra_off) {
-                    break;
+            canons += 1;
+            let lo1 = mb.blo[b1] as usize;
+            let mut cj = ci;
+            while cj < g1 {
+                let b2 = (order[cj] & 0xFFFFFu64) as usize;
+                cj += 1;
+                if tkeys[b2] != k1 || merged_blk[b2] {
+                    continue;
                 }
-                if (m1.fl & (XF_RELOC | XF_IN_AT | XF_RIP | XF_VOL)) != 0 || (m2.fl & (XF_RELOC | XF_IN_AT | XF_RIP | XF_VOL)) != 0 {
-                    break;
+                let l2 = b_last[b2] as usize;
+                if l2 == 0xFFFFFFFFusize || (mb.insts[l2].fl & XF_DEAD) != 0 {
+                    continue;
                 }
-                if (mb.iflag[p1] & (2 | 16 | 64)) != 0 || (mb.iflag[p2] & (2 | 16 | 64)) != 0 {
-                    break;
-                }
-                if !is_term && ((m1.fl & (XF_BRANCH | XF_CALL | XF_PIN)) != 0 || (m2.fl & (XF_BRANCH | XF_CALL | XF_PIN)) != 0) {
-                    break;
-                }
-                if is_term {
-                    if m1.op != m2.op || mb.br_kind[p1] != mb.br_kind[p2] || mb.br_tgt[p1] != mb.br_tgt[p2] || mb.br_aux[p1] != mb.br_aux[p2] {
+                let lo2 = mb.blo[b2] as usize;
+                // Walk backward matching live instructions (starting from `l1`/`l2`).
+                let mut p1 = l1;
+                let mut p2 = l2;
+                let mut match_bytes: usize = 0;
+                let mut match_cnt: usize = 0;
+                let mut c_start = l1;
+                let mut d_start = l2;
+                for _ in 0..64 {
+                    let m1 = mb.insts[p1];
+                    let m2 = mb.insts[p2];
+                    // Never include `ra_off`, relocs, `in_at`, RIP-relative, volatile, short-spans, or non-terminal branches.
+                    let is_term = match_cnt == 0;
+                    if sw && (m1.off == mb.ra_off || m2.off == mb.ra_off) {
                         break;
                     }
-                } else if !inst_bytes_eq(mb, bs, p1, p2) {
-                    break;
-                }
-                match_bytes += inst_raw_len(m2);
-                match_cnt += 1;
-                c_start = p1;
-                d_start = p2;
-                if p1 == lo1 || p2 == lo2 {
-                    break;
-                }
-                // Step backward to previous live instruction in each block.
-                let mut np1 = p1;
-                while np1 > lo1 {
-                    np1 -= 1;
-                    if (mb.insts[np1].fl & XF_DEAD) == 0 {
+                    if (m1.fl & (XF_RELOC | XF_IN_AT | XF_RIP | XF_VOL)) != 0 || (m2.fl & (XF_RELOC | XF_IN_AT | XF_RIP | XF_VOL)) != 0 {
                         break;
                     }
-                }
-                let mut np2 = p2;
-                while np2 > lo2 {
-                    np2 -= 1;
-                    if (mb.insts[np2].fl & XF_DEAD) == 0 {
+                    if (mb.iflag[p1] & (2 | 16 | 64)) != 0 || (mb.iflag[p2] & (2 | 16 | 64)) != 0 {
                         break;
                     }
+                    if !is_term && ((m1.fl & (XF_BRANCH | XF_CALL | XF_PIN)) != 0 || (m2.fl & (XF_BRANCH | XF_CALL | XF_PIN)) != 0) {
+                        break;
+                    }
+                    if is_term {
+                        if m1.op != m2.op || mb.br_kind[p1] != mb.br_kind[p2] || mb.br_tgt[p1] != mb.br_tgt[p2] || mb.br_aux[p1] != mb.br_aux[p2] {
+                            break;
+                        }
+                    } else if !inst_bytes_eq(mb, bs, p1, p2) {
+                        break;
+                    }
+                    match_bytes += inst_raw_len(m2);
+                    match_cnt += 1;
+                    c_start = p1;
+                    d_start = p2;
+                    if p1 == lo1 || p2 == lo2 {
+                        break;
+                    }
+                    // Step backward to previous live instruction in each block.
+                    let mut np1 = p1;
+                    while np1 > lo1 {
+                        np1 -= 1;
+                        if (mb.insts[np1].fl & XF_DEAD) == 0 {
+                            break;
+                        }
+                    }
+                    let mut np2 = p2;
+                    while np2 > lo2 {
+                        np2 -= 1;
+                        if (mb.insts[np2].fl & XF_DEAD) == 0 {
+                            break;
+                        }
+                    }
+                    if (mb.insts[np1].fl & XF_DEAD) != 0 || (mb.insts[np2].fl & XF_DEAD) != 0 || np1 == p1 || np2 == p2 {
+                        break;
+                    }
+                    p1 = np1;
+                    p2 = np2;
                 }
-                if (mb.insts[np1].fl & XF_DEAD) != 0 || (mb.insts[np2].fl & XF_DEAD) != 0 || np1 == p1 || np2 == p2 {
-                    break;
+                // Require >= 7 bytes matched (strictly beats 5-byte `E9 rel32`) and >= 2 instructions (avoid jumping to a lone jump).
+                if match_cnt >= 2 && match_bytes >= 7 && c_start != d_start && zone_of_ix(mb, c_start) == zone_of_ix(
+                    mb,
+                    d_start,
+                ) {
+                    let dmi = mb.insts.index_mut(d_start);
+                    dmi.op = XO_JMP32;
+                    dmi.fl = XF_BRANCH | XF_ALT;
+                    dmi.alt_len = 5;
+                    dmi.alt[0] = 0xE9;
+                    dmi.alt[1] = 0;
+                    dmi.alt[2] = 0;
+                    dmi.alt[3] = 0;
+                    dmi.alt[4] = 0;
+                    mb.br_tgt[d_start] = c_start as u32;
+                    mb.br_kind[d_start] = 1;
+                    mb.br_aux[d_start] = 0xFFFFFFFFu32;
+                    mb.iflag[d_start] = mb.iflag[d_start] & ~(4u8 | 8u8) | 32u8;
+                    mb.iflag[c_start] |= 1;
+                    for k in d_start + 1..l2 + 1 {
+                        mb.insts.index_mut(k).fl |= XF_DEAD;
+                    }
+                    merged_blk[b2] = true;
+                    mb.stats.tail_merge += 1;
+                    changed = true;
                 }
-                p1 = np1;
-                p2 = np2;
             }
-            // Require >= 7 bytes matched (strictly beats 5-byte `E9 rel32`) and >= 2 instructions (avoid jumping to a lone jump).
-            if match_cnt >= 2 && match_bytes >= 7 && c_start != d_start && zone_of_ix(mb, c_start) == zone_of_ix(
-                mb,
-                d_start,
-            ) {
-                let dmi = mb.insts.index_mut(d_start);
-                dmi.op = XO_JMP32;
-                dmi.fl = XF_BRANCH | XF_ALT;
-                dmi.alt_len = 5;
-                dmi.alt[0] = 0xE9;
-                dmi.alt[1] = 0;
-                dmi.alt[2] = 0;
-                dmi.alt[3] = 0;
-                dmi.alt[4] = 0;
-                mb.br_tgt[d_start] = c_start as u32;
-                mb.br_kind[d_start] = 1;
-                mb.br_aux[d_start] = 0xFFFFFFFFu32;
-                mb.iflag[d_start] = mb.iflag[d_start] & ~(4u8 | 8u8) | 32u8;
-                mb.iflag[c_start] |= 1;
-                for k in d_start + 1..l2 + 1 {
-                    mb.insts.index_mut(k).fl |= XF_DEAD;
-                }
-                merged_blk[b2] = true;
-                mb.stats.tail_merge += 1;
-                changed = true;
-            }
-            b2 += 1;
         }
+        g0 = g1;
     }
+    mb.p4_u64_0 = tkeys;
+    mb.p4_u32_0 = b_last;
+    mb.p4_u64_1 = order;
+    mb.p4_bool_0 = merged_blk;
     return changed;
 }
 
-// Pass 4c: Zone-preserving greedy hot-trace post-RA block layout.
-// Fills `blk_order` with a permutation of all blocks `0..nb`; returns `true` if order changed.
+// Pass 4c: Zone-preserving cold-trap sinking post-RA block layout.
+// Sinks genuine cold noreturn/panic/trap blocks (`iflag & 128`) out of hot fallthroughs without undoing
+// `place.spc`'s Ext-TSP ordering on normal returns or tail calls.
 fn plan_block_order(mb: &mut MirBuf, blk_order: &mut Vector<u32>) bool {
     let nb = mb.blo.len();
     let ni = mb.insts.len();
@@ -3711,6 +3772,16 @@ fn plan_block_order(mb: &mut MirBuf, blk_order: &mut Vector<u32>) bool {
         blk_order.push(b as u32);
     }
     if nb < 3 || ni < 4 {
+        return false;
+    }
+    let mut any_noret = false;
+    for i in 0..ni {
+        if (mb.insts[i].fl & XF_DEAD) == 0 && (mb.iflag[i] & 128) != 0 {
+            any_noret = true;
+            break;
+        }
+    }
+    if !any_noret {
         return false;
     }
     let sw = mb.ra_off != 0xFFFFFFFFu32;
@@ -3754,16 +3825,11 @@ fn plan_block_order(mb: &mut MirBuf, blk_order: &mut Vector<u32>) bool {
     // Build atomic units `[u_lo[u]..u_hi[u])` over block indices.
     let mut u_lo = Vector::<u32>::new();
     let mut u_hi = Vector::<u32>::new();
-    let mut b_unit = Vector::<u32>::new();
-    b_unit.resize_default(nb);
     let mut b: usize = 0;
     while b < nb {
-        let u = u_lo.len() as u32;
         u_lo.push(b as u32);
-        b_unit[b] = u;
         while b + 1 < nb && glue[b] {
             b += 1;
-            b_unit[b] = u;
         }
         b += 1;
         u_hi.push(b as u32);
@@ -3773,15 +3839,17 @@ fn plan_block_order(mb: &mut MirBuf, blk_order: &mut Vector<u32>) bool {
         return false;
     }
 
-    // Classify each unit: zone, coldness, and same-zone successors `(u_s0, u_s1)`.
+    // Classify each unit: zone and whether it is a sinkable cold noreturn/trap unit.
+    // Preserves `place.spc`'s Ext-TSP order for all non-cold units and only sinks cold traps when
+    // doing so does not introduce an extra unconditional `E9` jump.
     let mut u_zone = Vector::<u8>::new();
     let mut u_cold = Vector::<bool>::new();
-    let mut u_s0 = Vector::<u32>::new();
-    let mut u_s1 = Vector::<u32>::new();
-    let mut u_in_deg = Vector::<u32>::new();
+    let mut u_last = replace(&mut mb.p4_u32_0, Vector::<u32>::new());
     u_zone.resize_default(nu);
     u_cold.resize_default(nu);
-    u_in_deg.resize_default(nu);
+    u_last.truncate(0);
+    u_last.reserve(nu);
+    let mut max_z: u8 = 0;
     for u in 0..nu {
         let b0 = u_lo[u] as usize;
         let b1 = u_hi[u] as usize - 1;
@@ -3807,6 +3875,9 @@ fn plan_block_order(mb: &mut MirBuf, blk_order: &mut Vector<u32>) bool {
             }
         }
         u_zone[u] = z;
+        if z > max_z {
+            max_z = z;
+        }
         let mut last = 0xFFFFFFFFusize;
         let mut bk = b1 + 1;
         while bk > b0 {
@@ -3817,122 +3888,59 @@ fn plan_block_order(mb: &mut MirBuf, blk_order: &mut Vector<u32>) bool {
                 break;
             }
         }
-        let mut s0: u32 = 0xFFFFFFFFu32;
-        let mut s1: u32 = 0xFFFFFFFFu32;
-        let mut cold = has_noret;
-        if last == 0xFFFFFFFFusize {
-            if u + 1 < nu {
-                s0 = u as u32 + 1;
-            }
-        } else {
-            let m = mb.insts[last];
-            if m.op == XO_RET || mb.br_kind[last] == 3 || mb.br_kind[last] == 4 || m.fl == (XF_PIN | XF_VOL) {
-                cold = true;
-            }
-            if !inst_is_nofall(mb, last) && u + 1 < nu {
-                s0 = u as u32 + 1;
-            }
-            if m.op == XO_JMP32 || m.op == XO_JCC32 {
-                let t = mb.br_tgt[last] as usize;
-                if t < ni {
-                    let tu = b_unit[mb.iblk[t] as usize];
-                    if m.op == XO_JMP32 {
-                        s0 = tu;
-                    } else {
-                        s1 = tu;
-                    }
-                }
-            }
-        }
-        u_cold[u] = cold;
-        u_s0.push(s0);
-        u_s1.push(s1);
+        u_last.push(last as u32);
+        u_cold[u] = has_noret;
     }
-    // Filter successors to same-zone only and compute in-degrees.
-    for u in 0..nu {
-        let z = u_zone[u];
-        if u_s0[u] != 0xFFFFFFFFu32 {
-            if u_zone[u_s0[u] as usize] != z {
-                u_s0[u] = 0xFFFFFFFFu32;
-            } else {
-                u_in_deg[u_s0[u] as usize] += 1;
-            }
-        }
-        if u_s1[u] != 0xFFFFFFFFu32 {
-            if u_zone[u_s1[u] as usize] != z {
-                u_s1[u] = 0xFFFFFFFFu32;
-            } else {
-                u_in_deg[u_s1[u] as usize] += 1;
-            }
-        }
-    }
-
-    // Greedy hot-trace placement per zone (zone 0 first, then zone 1).
-    let mut placed = Vector::<bool>::new();
-    placed.resize_default(nu);
-    let mut u_order = Vector::<u32>::new();
-    u_order.reserve(nu);
-    let mut max_z: u8 = 0;
-    for u in 0..nu {
-        if u_zone[u] > max_z {
-            max_z = u_zone[u];
-        }
-    }
+    // Pin zone entry units and units whose predecessor falls through without an invertible `JCC32` to `u + 1`.
     for z in 0..max_z + 1 {
-        // Always pin the first unit of zone `z` first (entry block 0 for zone 0, `ra_off` entry for zone 1).
-        let mut first_u: usize = 0xFFFFFFFFusize;
         for u in 0..nu {
             if u_zone[u] == z {
-                first_u = u;
+                u_cold[u] = false;
                 break;
             }
         }
-        if first_u == 0xFFFFFFFFusize {
+    }
+    for u in 1..nu {
+        if !u_cold[u] || u_zone[u - 1] != u_zone[u] {
             continue;
         }
-        let mut cur = first_u;
-        for _ in 0..nu {
-            if cur == 0xFFFFFFFFusize || placed[cur] {
-                // Pick next unplaced hot unit in zone `z`.
-                let mut nxt: usize = 0xFFFFFFFFusize;
-                for u in 0..nu {
-                    if !placed[u] && u_zone[u] == z && !u_cold[u] {
-                        nxt = u;
-                        break;
-                    }
-                }
-                if nxt == 0xFFFFFFFFusize {
-                    break;
-                }
-                cur = nxt;
-            }
-            // Grow a hot trace from `cur`.
-            for _ in 0..nu {
-                placed[cur] = true;
-                u_order.push(cur as u32);
-                let s0 = u_s0[cur];
-                let s1 = u_s1[cur];
-                let c0 = s0 != 0xFFFFFFFFu32 && !placed[s0 as usize] && !u_cold[s0 as usize];
-                let c1 = s1 != 0xFFFFFFFFu32 && !placed[s1 as usize] && !u_cold[s1 as usize];
-                if c0 && (!c1 || s0 == cur as u32 + 1) {
-                    cur = s0 as usize;
-                } else if c1 {
-                    cur = s1 as usize;
-                } else {
-                    cur = 0xFFFFFFFFusize;
-                    break;
-                }
+        let pl = u_last[u - 1] as usize;
+        if pl == 0xFFFFFFFFusize || inst_is_nofall(mb, pl) {
+            continue;
+        }
+        // Allow sinking when `u - 1` ends in a `JCC32` targeting the next hot unit `u + 1` (inverted cleanly).
+        let pm = mb.insts[pl];
+        let mut can_inv = false;
+        if pm.op == XO_JCC32 && (pm.fl & (XF_PIN | XF_RELOC | XF_IN_AT)) == 0 && (mb.iflag[pl] & (2 | 4 | 8 | 16 | 64)) == 0 && (mb.br_kind[pl] == 1 || mb.br_kind[pl] == 2) && u + 1 < nu && u_zone[u + 1] == u_zone[u] && !u_cold[u + 1] {
+            let nxt_ix = first_live_in(mb, u_lo[u + 1] as usize);
+            if nxt_ix != 0xFFFFFFFFusize && mb.br_tgt[pl] as usize == nxt_ix {
+                can_inv = true;
             }
         }
-        // Sink all remaining cold units in zone `z` at the end of zone `z`.
+        if !can_inv {
+            u_cold[u] = false;
+        }
+    }
+    mb.p4_u32_0 = u_last;
+
+    // Stable-partition each zone: non-cold units in exact `place.spc` Ext-TSP order, then cold traps.
+    let mut u_order = replace(&mut mb.p4_u32_1, Vector::<u32>::new());
+    u_order.truncate(0);
+    u_order.reserve(nu);
+    for z in 0..max_z + 1 {
         for u in 0..nu {
-            if !placed[u] && u_zone[u] == z {
-                placed[u] = true;
+            if u_zone[u] == z && !u_cold[u] {
+                u_order.push(u as u32);
+            }
+        }
+        for u in 0..nu {
+            if u_zone[u] == z && u_cold[u] {
                 u_order.push(u as u32);
             }
         }
     }
     if u_order.len() != nu {
+        mb.p4_u32_1 = u_order;
         return false;
     }
     let mut diff = false;
@@ -3943,6 +3951,7 @@ fn plan_block_order(mb: &mut MirBuf, blk_order: &mut Vector<u32>) bool {
         }
     }
     if !diff {
+        mb.p4_u32_1 = u_order;
         return false;
     }
     blk_order.truncate(0);
@@ -3952,6 +3961,7 @@ fn plan_block_order(mb: &mut MirBuf, blk_order: &mut Vector<u32>) bool {
             blk_order.push(bk);
         }
     }
+    mb.p4_u32_1 = u_order;
     mb.stats.blk_reorder += 1;
     return true;
 }
@@ -3970,7 +3980,8 @@ fn plan_latch_rotation(mb: &mut MirBuf, blk_order: []u32, rot_hdr: &mut Vector<u
     if nb < 2 || ni < 4 || blk_order.len() != nb {
         return false;
     }
-    let mut pos_of = Vector::<u32>::new();
+    let mut pos_of = replace(&mut mb.p4_u32_0, Vector::<u32>::new());
+    pos_of.truncate(0);
     pos_of.resize_default(nb);
     for p in 0..nb {
         pos_of[blk_order[p] as usize] = p as u32;
@@ -4052,18 +4063,18 @@ fn plan_latch_rotation(mb: &mut MirBuf, blk_order: []u32, rot_hdr: &mut Vector<u
             hcnt += 1;
             hbytes += inst_raw_len(m);
         }
-        if !ok || hcnt == 0 || hcnt > 6 {
+        if !ok || hcnt == 0 || hcnt > 3 || hbytes > 12 {
             continue;
         }
         let next_is_exit = lpos + 1 < nb && exit_ix < ni && first_live_in(mb, blk_order[lpos + 1] as usize) == exit_ix || lpos + 1 == nb && exit_ix == ni;
-        let max_bytes: usize = ast::pick(next_is_exit, 28usize, 16usize);
-        if hbytes > max_bytes {
+        if !next_is_exit {
             continue;
         }
         rot_hdr[lb] = hb as u32;
         mb.stats.latch_rot += 1;
         any = true;
     }
+    mb.p4_u32_0 = pos_of;
     return any;
 }
 
@@ -4409,6 +4420,34 @@ pub(package) fn optimize_cfg(
         }
     }
     build_cfg(mb);
+    return run_cfg_passes(mb, bs, old_stop);
+}
+
+fn mark_noret(mb: &mut MirBuf, bs: []u8, noret_ats: []u32) {
+    let ni = mb.insts.len();
+    for i in 0..ni {
+        let m = mb.insts[i];
+        let a = m.off as usize;
+        if m.len == 2 && bs[a] == 0x0Fu8 && bs[a + 1] == 0x0Bu8 || m.len == 1 && bs[a] == 0xCCu8 {
+            mb.iflag[i] |= 128;
+        }
+    }
+    for q in 0..noret_ats.len() {
+        let a = noret_ats[q] as usize;
+        if a < bs.len() {
+            let ix = find_owner(&mb.off_ix, a);
+            if ix < ni {
+                mb.iflag[ix] |= 128;
+            }
+        }
+    }
+}
+
+fn run_cfg_passes(mb: &mut MirBuf, bs: []u8, old_stop: u32) bool {
+    let nb = mb.blo.len();
+    if nb < 2 {
+        return false;
+    }
     let mut any = false;
     if pass_cleanup_branches(mb) {
         any = true;
@@ -4419,22 +4458,73 @@ pub(package) fn optimize_cfg(
             any = true;
         }
     }
-    let mut blk_order = Vector::<u32>::new();
-    for b in 0..mb.blo.len() {
-        blk_order.push(b as u32);
-    }
+    let mut blk_order = replace(&mut mb.p4_order, Vector::<u32>::new());
     if plan_block_order(mb, &mut blk_order) {
         any = true;
     }
-    let mut rot_hdr = Vector::<u32>::new();
-    for _ in 0..mb.blo.len() {
-        rot_hdr.push(0xFFFFFFFFu32);
-    }
+    let mut rot_hdr = replace(&mut mb.p4_rot, Vector::<u32>::new());
     if plan_latch_rotation(mb, &blk_order, &mut rot_hdr) {
         any = true;
     }
-    if !any {
-        return false;
+    let ok = if any {
+        emit_cfg_layout(mb, bs, &blk_order, &rot_hdr, old_stop)
+    } else {
+        false
+    };
+    mb.p4_order = blk_order;
+    mb.p4_rot = rot_hdr;
+    return ok;
+}
+
+/// Unified single-decode entry point for `x64gen::mir_opt`: decodes once, runs Passes 1–3, and when
+/// `allow_cfg` is true also runs Pass 4 on the same `MirBuf` without a second decode.
+/// Returns `0` (unchanged), `1` (peephole-only -> `apply_byte_remap`), or `2` (CFG -> `apply_cfg_result`).
+pub(package) fn optimize_all(
+    mb: &mut MirBuf,
+    bs: []u8,
+    blk_at: []u32,
+    jumps: []u32,
+    fix: []u64,
+    epi: []u32,
+    tails: []u64,
+    dead: []u32,
+    rel_ats: []u32,
+    in_ats: []u32,
+    extra_leaders: []u32,
+    allow_cfg: bool,
+    noret_ats: []u32,
+    old_stop: u32,
+) u8 {
+    if !decode_all(mb, bs, blk_at, jumps, rel_ats, in_ats, extra_leaders) {
+        return 0;
     }
-    return emit_cfg_layout(mb, bs, &blk_order, &rot_hdr, old_stop);
+    if !wire_branches(mb, bs, blk_at, fix, epi, tails, dead) {
+        return 0;
+    }
+    build_cfg(mb);
+    sanitize_spill_range(mb);
+    compute_flag_liveness(mb);
+    let mut peep = false;
+    if pass_copy_zero_dead(mb) {
+        peep = true;
+    }
+    if pass_flag_reuse(mb) {
+        peep = true;
+    }
+    if pass_mem_opt(mb) {
+        peep = true;
+        if pass_copy_zero_dead(mb) {
+            peep = true;
+        }
+    }
+    if allow_cfg && mb.blo.len() >= 2 {
+        mark_noret(mb, bs, noret_ats);
+        if run_cfg_passes(mb, bs, old_stop) {
+            return 2;
+        }
+    }
+    if !peep {
+        return 0;
+    }
+    return ast::pick(compact_bytes(mb, bs), 1u8, 0u8);
 }
