@@ -603,7 +603,27 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
                 }
             }
         }
-        return g.cr_ref().jump_reg(b, t, v);
+        let rj = g.cr_ref().jump_reg(b, t, v);
+        if rj == NOREG {
+            return NOREG;
+        }
+        let cr = g.cr_ref();
+        if cr.crosses(tg) && (alloc_mask & bit(rj)) == 0 {
+            return NOREG;
+        }
+        let o = cr.owner[rj as usize];
+        if o == NONE || (free & bit(rj)) != 0 {
+            return rj;
+        }
+        if cr.va[o as usize].home != H_FIXED || (cr.fixed_busy & bit(rj)) == 0 || cr.lv.seg_sink_at(o) {
+            return NOREG;
+        }
+        for q in 0..b.edge_nargs(t.a) {
+            if cr.vx(b.edge_arg(t.a, q)) == o {
+                return NOREG;
+            }
+        }
+        return rj;
     } else if !ext && !st && !chain {
         let two = g.cr_ref().lv.two;
         let lim = (j0 + 32).min(end);

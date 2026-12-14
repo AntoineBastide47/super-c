@@ -228,33 +228,67 @@ struct Shdr {
 
 extend Shdr as Copy {}
 
+/// Reusable scratch buffers for `write_with`, avoiding 14 per-object vector allocations.
+pub(package) struct ElfScratch {
+    parts: Vector<ob::Part>,
+    first: Vector<u32>,
+    retain: Vector<bool>,
+    pfirst: Vector<u32>,
+    rpart: Vector<u32>,
+    byp: Vector<u32>,
+    fill: Vector<u32>,
+    shstr: Vector<u8>,
+    hdrs: Vector<Shdr>,
+    eh_rels: Vector<ob::ORel>,
+    strtab: Vector<u8>,
+    symix: Vector<u32>,
+    syms: Vector<u8>,
+    secsym: Vector<u32>,
+}
+
+extend ElfScratch {
+    pub(package) const fn new() ElfScratch {
+        return ElfScratch {};
+    }
+}
+
 /// Write object `o` as an ELF relocatable object for arm64 (`a64`) or x86-64 into `out`, its sections split
 /// at their symbols as `split` asks (`ob::SPLIT_*`). The layout comes first (each section's offset in the
 /// data after the 64-byte header, the section names, the symbols), then the bytes, into `out` at its size.
 pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
-    let mut parts = Vector::<ob::Part>::new();
-    let mut first = Vector::<u32>::new();
-    ob::parts_of(o, split, &mut parts, &mut first);
+    let mut sc = ElfScratch::new();
+    write_with(o, a64, split, out, &mut sc);
+}
+
+/// Write object `o` as an ELF relocatable object into `out`, reusing `sc`'s buffers across objects.
+pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>, sc: &mut ElfScratch) {
+    let parts = &mut sc.parts;
+    let first = &mut sc.first;
+    parts.clear_copy();
+    first.clear_copy();
+    ob::parts_of(o, split, parts, first);
     let np = parts.len();
     // A part with a symbol the link must keep stays through garbage collection.
-    let mut retain = Vector::<bool>::new();
-    retain.resize_default(np);
+    let retain = &mut sc.retain;
+    retain.assign_fill(np, false);
     for y in 0..o.syms.len() {
         let sy = o.syms[y];
         if (sy.flags & ob::SF_USED) != 0 && sy.sec != ob::NOSEC {
-            let q = ob::part_at(&parts, &first, sy.sec, sy.off);
+            let q = ob::part_at(parts, first, sy.sec, sy.off);
             if q != ob::NONE32 {
                 retain[q as usize] = true;
             }
         }
     }
     // Each part's relocations, in object order: `byp[pfirst[q] .. pfirst[q + 1]]` are part `q`'s.
-    let mut pfirst = Vector::<u32>::new();
-    pfirst.resize_default(np + 1);
-    let mut rpart = Vector::<u32>::with_capacity(o.rels.len());
+    let pfirst = &mut sc.pfirst;
+    pfirst.assign_fill(np + 1, 0);
+    let rpart = &mut sc.rpart;
+    rpart.clear_copy();
+    rpart.reserve(o.rels.len());
     for r in 0..o.rels.len() {
         let x = o.rels[r];
-        let q = ob::part_at(&parts, &first, x.sec, x.off);
+        let q = ob::part_at(parts, first, x.sec, x.off);
         rpart.push(q);
         if q != ob::NONE32 {
             pfirst[q as usize + 1] += 1;
@@ -267,10 +301,11 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
         nrela += (pfirst[q + 1] != 0) as u32;
         pfirst[q + 1] += pfirst[q];
     }
-    let mut byp = Vector::<u32>::new();
-    byp.resize_default(pfirst[np] as usize);
-    let mut fill = Vector::<u32>::new();
-    fill.extend_copy(&pfirst);
+    let byp = &mut sc.byp;
+    byp.assign_fill(pfirst[np] as usize, 0);
+    let fill = &mut sc.fill;
+    fill.clear_copy();
+    fill.extend_copy(pfirst);
     for r in 0..o.rels.len() {
         let q = rpart[r];
         if q != ob::NONE32 {
@@ -294,10 +329,14 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
             nsh += ".rela".len() + n;
         }
     }
-    let mut shstr = Vector::<u8>::with_capacity(nsh);
+    let shstr = &mut sc.shstr;
+    shstr.clear_copy();
+    shstr.reserve(nsh);
     shstr.push(0);
     let nhdr = 1 + np + 1 + eh as usize + cg as usize + nrela as usize + 3;
-    let mut hdrs = Vector::<Shdr>::with_capacity(nhdr);
+    let hdrs = &mut sc.hdrs;
+    hdrs.clear_copy();
+    hdrs.reserve(nhdr);
     hdrs.push(Shdr { name: 0, ty: 0, flags: 0, off: 0, size: 0, link: 0, info: 0, align: 0, entsize: 0 });
     // `pos`: the data laid out so far, in header order.
     let mut pos: u64 = 0;
@@ -316,7 +355,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
         parts.index_mut(q).hdr = hdrs.len() as u32;
         hdrs.push(
             Shdr {
-                name: add_part_name(&mut shstr, o, "", name, pt.sym),
+                name: add_part_name(shstr, o, "", name, pt.sym),
                 ty: ty,
                 flags: fl,
                 off: off,
@@ -336,7 +375,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
     }
     hdrs.push(
         Shdr {
-            name: ob::put_str(&mut shstr, ".note.GNU-stack"),
+            name: ob::put_str(shstr, ".note.GNU-stack"),
             ty: SHT_PROGBITS,
             flags: 0,
             off: pos,
@@ -349,7 +388,9 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
     );
     // .eh_frame: the common entry, then each function's entry with its PC-relative start; an entry is its
     // length field and that many bytes (`fde_len`).
-    let mut eh_rels = Vector::<ob::ORel>::with_capacity(o.frames.len());
+    let eh_rels = &mut sc.eh_rels;
+    eh_rels.clear_copy();
+    eh_rels.reserve(o.frames.len());
     let mut eh_sec: u32 = 0;
     if eh {
         pos = up(pos, 8);
@@ -366,7 +407,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
         eh_sec = hdrs.len() as u32;
         hdrs.push(
             Shdr {
-                name: ob::put_str(&mut shstr, ".eh_frame"),
+                name: ob::put_str(shstr, ".eh_frame"),
                 ty: ast::pick(a64, SHT_PROGBITS, SHT_X86_64_UNWIND),
                 flags: SHF_ALLOC,
                 off: start,
@@ -384,7 +425,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
         cg_sec = hdrs.len() as u32;
         hdrs.push(
             Shdr {
-                name: ob::put_str(&mut shstr, ob::CALLS_ELF),
+                name: ob::put_str(shstr, ob::CALLS_ELF),
                 ty: SHT_PROGBITS,
                 flags: SHF_EXCLUDE,
                 off: pos,
@@ -404,18 +445,22 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
     for k in 0..o.syms.len() {
         nstr += o.name_of(k as u32).len() + 1;
     }
-    let mut strtab = Vector::<u8>::with_capacity(nstr);
+    let strtab = &mut sc.strtab;
+    strtab.clear_copy();
+    strtab.reserve(nstr);
     strtab.push(0);
-    let mut symix = Vector::<u32>::new();
-    symix.resize_default(o.syms.len());
-    let mut syms = Vector::<u8>::with_capacity(24 * (1 + np + o.syms.len()));
-    syms.resize_default(syms.len() + 24);
+    let symix = &mut sc.symix;
+    symix.assign_fill(o.syms.len(), 0);
+    let syms = &mut sc.syms;
+    syms.clear_copy();
+    syms.reserve(24 * (1 + np + o.syms.len()));
+    syms.assign_fill(24, 0);
     let mut nsym: u32 = 1;
     // A section symbol per part with frames or a relocation through it (`ob::ORel.part`): `.eh_frame` and
     // the jump tables refer to a function through it, as a relocation against a global symbol would make
     // the read-only section need one in a shared object.
-    let mut secsym = Vector::<u32>::new();
-    secsym.resize_default(np);
+    let secsym = &mut sc.secsym;
+    secsym.assign_fill(np, 0);
     for f in 0..o.frames.len() + o.rels.len() {
         let k = if f < o.frames.len() {
             o.frames[f].sym
@@ -425,16 +470,16 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
             continue;
         };
         let y = o.syms[k as usize];
-        let q = ob::part_at(&parts, &first, y.sec, y.off) as usize;
+        let q = ob::part_at(parts, first, y.sec, y.off) as usize;
         if secsym[q] == 0 {
             secsym[q] = nsym;
             nsym += 1;
-            ob::w32(&mut syms, 0);
+            ob::w32(syms, 0);
             syms.push((STB_LOCAL << 4 | STT_SECTION) as u8);
             syms.push(0);
-            ob::w16(&mut syms, parts[q].hdr);
-            ob::w64(&mut syms, 0);
-            ob::w64(&mut syms, 0);
+            ob::w16(syms, parts[q].hdr);
+            ob::w64(syms, 0);
+            ob::w64(syms, 0);
         }
     }
     let mut first_global: u32 = 0;
@@ -450,7 +495,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
             }
             symix[k] = nsym;
             nsym += 1;
-            ob::w32(&mut syms, ob::put_str(&mut strtab, o.name_of(k as u32)));
+            ob::w32(syms, ob::put_str(strtab, o.name_of(k as u32)));
             let ty = if (y.flags & ob::SF_TLS) != 0 {
                 STT_TLS
             } else if y.sec == ob::NOSEC {
@@ -472,16 +517,16 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
             let q = if y.sec == ob::NOSEC {
                 ob::NONE32
             } else {
-                ob::part_at(&parts, &first, y.sec, y.off)
+                ob::part_at(parts, first, y.sec, y.off)
             };
             if q == ob::NONE32 {
-                ob::w16(&mut syms, 0);
-                ob::w64(&mut syms, y.off);
+                ob::w16(syms, 0);
+                ob::w64(syms, y.off);
             } else {
-                ob::w16(&mut syms, parts[q as usize].hdr);
-                ob::w64(&mut syms, y.off - parts[q as usize].lo);
+                ob::w16(syms, parts[q as usize].hdr);
+                ob::w64(syms, y.off - parts[q as usize].lo);
             }
-            ob::w64(&mut syms, y.size);
+            ob::w64(syms, y.size);
         }
     }
     let symtab = hdrs.len() as u32 + nrela;
@@ -499,7 +544,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
         let _ = sec_info(o, pt.k, &mut name, &mut ty);
         hdrs.push(
             Shdr {
-                name: add_part_name(&mut shstr, o, ".rela", name, pt.sym),
+                name: add_part_name(shstr, o, ".rela", name, pt.sym),
                 ty: SHT_RELA,
                 flags: SHF_INFO_LINK,
                 off: pos,
@@ -516,7 +561,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
         pos = up(pos, 8);
         hdrs.push(
             Shdr {
-                name: ob::put_str(&mut shstr, ".rela.eh_frame"),
+                name: ob::put_str(shstr, ".rela.eh_frame"),
                 ty: SHT_RELA,
                 flags: SHF_INFO_LINK,
                 off: pos,
@@ -533,7 +578,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
     pos = up(pos, 8);
     hdrs.push(
         Shdr {
-            name: ob::put_str(&mut shstr, ".symtab"),
+            name: ob::put_str(shstr, ".symtab"),
             ty: SHT_SYMTAB,
             flags: 0,
             off: pos,
@@ -547,7 +592,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
     pos += syms.len() as u64;
     hdrs.push(
         Shdr {
-            name: ob::put_str(&mut shstr, ".strtab"),
+            name: ob::put_str(shstr, ".strtab"),
             ty: SHT_STRTAB,
             flags: 0,
             off: pos,
@@ -560,7 +605,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
     );
     pos += strtab.len() as u64;
     let shstrndx = hdrs.len() as u32;
-    let shname = ob::put_str(&mut shstr, ".shstrtab");
+    let shname = ob::put_str(shstr, ".shstrtab");
     hdrs.push(
         Shdr {
             name: shname,
@@ -631,7 +676,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
     }
     if cg {
         ob::pad(out, 64 + hdrs[cg_sec as usize].off);
-        ob::put_calls(out, &o.calls, &symix);
+        ob::put_calls(out, &o.calls, symix);
     }
     let mut ri = rela0;
     for q in 0..np {
@@ -654,7 +699,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
             ob::w64(out, x.off as u64 - pt.lo);
             if x.part {
                 let y = o.syms[x.sym as usize];
-                let qs = ob::part_at(&parts, &first, y.sec, y.off) as usize;
+                let qs = ob::part_at(parts, first, y.sec, y.off) as usize;
                 ob::w64(out, secsym[qs] as u64 << 32 | ty as u64);
                 ob::w64(out, (x.addend + (y.off - parts[qs].lo) as i64) as u64);
             } else {
@@ -670,15 +715,15 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
             let y = o.syms[x.sym as usize];
             ob::w64(out, x.off);
             let pc32 = ast::pick(a64, R_AARCH64_PREL32, R_X86_64_PC32);
-            let q = ob::part_at(&parts, &first, y.sec, y.off) as usize;
+            let q = ob::part_at(parts, first, y.sec, y.off) as usize;
             ob::w64(out, secsym[q] as u64 << 32 | pc32 as u64);
             ob::w64(out, y.off - parts[q].lo);
         }
     }
     ob::pad(out, 64 + hdrs[symtab as usize].off);
-    out.extend_from_slice(&syms);
-    out.extend_from_slice(&strtab);
-    out.extend_from_slice(&shstr);
+    out.extend_from_slice(syms.as_slice());
+    out.extend_from_slice(strtab.as_slice());
+    out.extend_from_slice(shstr.as_slice());
     ob::pad(out, 64 + pos);
     for i in 0..hdrs.len() {
         let h = hdrs[i];

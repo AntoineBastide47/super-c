@@ -28953,9 +28953,9 @@ b0(v0: ptr, v1: ptr):
     assert_eq(run_native(lir, drv), 0);
 }
 
-// A body whose result goes through its caller's address and that calls a C routine (a copy of 192
-// bytes, no `call` instruction): x86-64 keeps the address in its slot, not in the register it arrives
-// in, which the routine's arguments and the routine write (`sret_keep`).
+// A body whose result goes through its caller's address and that calls a C routine (a copy of 320
+// bytes, past X64_MEM_INLINE, no `call` instruction): x86-64 keeps the address in its slot, not in the
+// register it arrives in, which the routine's arguments and the routine write (`sret_keep`).
 @test
 fn a_result_address_outlives_a_routine_call() {
     let fill = M"(lir ptr 8
@@ -28964,7 +28964,7 @@ sym @run fn global
 fn @fill
   sig (ptr, ptr) -> v16i32
 b0(v0: ptr, v1: ptr):
-  v2 = iconst.i64 192
+  v2 = iconst.i64 320
   memcpy v0, v1, v2
   v3 = load.v16i32 v1 align 0
   ret v3
@@ -28991,11 +28991,11 @@ b0(v0: ptr, v1: ptr, v2: ptr):
     let drv = M"(#include <stdint.h>
 void run(int32_t *, int32_t *, const int32_t *);
 int main(void) {
-  int32_t a[48], d[48], o[16];
-  for (int i = 0; i < 48; i++) { a[i] = i * 7 - 100; d[i] = 0; }
+  int32_t a[80], d[80], o[16];
+  for (int i = 0; i < 80; i++) { a[i] = i * 7 - 100; d[i] = 0; }
   run(o, d, a);
-  for (int i = 0; i < 48; i++) if (d[i] != a[i]) return 1 + i;
-  for (int i = 0; i < 16; i++) if (o[i] != a[i]) return 60 + i;
+  for (int i = 0; i < 80; i++) if (d[i] != a[i]) return 1 + i;
+  for (int i = 0; i < 16; i++) if (o[i] != a[i]) return 90 + i;
   return 0;
 }
 )";
@@ -34174,4 +34174,223 @@ int main(void) {
 )";
     assert_eq(run_native(lir, drv), 0);
     assert_eq(run_wasm(lir, drv), 0);
+}
+
+// x86-64 constant-multiply lea/shift chains, constant O_MULO lowering, 256 B inline memset/memcpy,
+// and per-object outlined SSE2 leaf stubs (`__sc_out.mset0`/`mset`/`mcpy`/`mmov`) emit cleanly on
+// both Linux ELF and Windows COFF and match exact runtime semantics on the host.
+@test
+fn x64_mul_const_mulo_and_mem_stubs_emit_and_run() {
+    let lir = M"(lir ptr 8
+sym @mul_chains fn global noinline
+sym @mulo_const fn global noinline
+sym @narrow_const_logic fn global noinline
+sym @mem_ops fn global noinline
+fn @mul_chains
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 56
+  v2 = mul.i64 v0, v1
+  v3 = iconst.i64 120
+  v4 = mul.i64 v0, v3
+  v5 = iconst.i64 136
+  v6 = mul.i64 v0, v5
+  v7 = add.i64 v2, v4
+  v8 = add.i64 v7, v6
+  ret v8
+fn @mulo_const
+  sig (i64, i64, ptr) -> i32
+b0(v0: i64, v1: i64, v2: ptr):
+  v3 = iconst.i64 24
+  v4, v5 = mulo.u.i64 v0, v3
+  store v4, v2+0 align 3
+  v6 = iconst.i64 8
+  v7, v8 = mulo.u.i64 v1, v6
+  store v7, v2+8 align 3
+  v9 = iconst.i64 2
+  v10, v11 = mulo.u.i64 v0, v9
+  store v10, v2+16 align 3
+  v12 = iconst.i64 7
+  v13, v14 = mulo.s.i64 v1, v12
+  store v13, v2+24 align 3
+  v15 = zext.i32 v5
+  v16 = zext.i32 v8
+  v17 = iconst.i32 1
+  v18 = shl.i32 v16, v17
+  v19 = or.i32 v15, v18
+  v20 = zext.i32 v11
+  v21 = iconst.i32 2
+  v22 = shl.i32 v20, v21
+  v23 = or.i32 v19, v22
+  v24 = zext.i32 v14
+  v25 = iconst.i32 3
+  v26 = shl.i32 v24, v25
+  v27 = or.i32 v23, v26
+  ret v27
+fn @narrow_const_logic
+  sig (ptr, i32) -> i64
+b0(v0: ptr, v1: i32):
+  v2 = load.i8 v0+0 align 0
+  v3 = iconst.i8 128
+  v4 = or.i8 v2, v3
+  v5 = zext.i64 v4
+  v6 = xor.i8 v2, v3
+  v7 = zext.i64 v6
+  v8 = trunc.i8 v1
+  v9 = iconst.i8 254
+  v10 = and.i8 v8, v9
+  v11 = zext.i64 v10
+  v12 = add.i64 v5, v7
+  v13 = add.i64 v12, v11
+  ret v13
+fn @mem_ops
+  sig (ptr, ptr, i8, i64) -> void
+b0(v0: ptr, v1: ptr, v2: i8, v3: i64):
+  v4 = iconst.i8 0
+  v5 = iconst.i64 256
+  memset v0, v4, v5
+  memcpy v0, v1, v5
+  memset v0, v4, v3
+  memset v0, v2, v3
+  memcpy v0, v1, v3
+  memcpy.overlap v0, v1, v3
+  ret
+)";
+    for os in ["linux", "windows"] {
+        let mut obj = Vector::<u8>::new();
+        assert(object_of(lir, tgt::axis_index(os, false), tgt::axis_index("x86_64", true), 0, &mut obj), "x64 obj");
+        let bs = obj.as_slice();
+        for stub in ["__sc_out.mset0", "__sc_out.mset", "__sc_out.mcpy", "__sc_out.mmov"] {
+            let mut found = false;
+            if bs.len() >= stub.len() {
+                for i in 0..bs.len() - stub.len() + 1 {
+                    let mut eq = true;
+                    for j in 0..stub.len() {
+                        if bs[i + j] != stub.byte_at(j) {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    if eq {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            assert(found, "missing outlined mem stub symbol");
+        }
+    }
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+#include <string.h>
+int64_t mul_chains(int64_t);
+int32_t mulo_const(uint64_t, uint64_t, uint64_t *);
+uint64_t narrow_const_logic(const unsigned char *, int32_t);
+void mem_ops(unsigned char *, const unsigned char *, unsigned char, uint64_t);
+int main(void) {
+  if (mul_chains(13) != 13LL * (56 + 120 + 136)) return 1;
+  unsigned char b0 = 0x05;
+  if (narrow_const_logic(&b0, 0x123456AB) != (uint64_t)(0x85 + 0x85 + 0xAA)) return 9;
+  uint64_t out[4] = {0};
+  int32_t f0 = mulo_const(10, 20, out);
+  if (f0 != 0 || out[0] != 240 || out[1] != 160 || out[2] != 20 || out[3] != 140) return 2;
+  int32_t f1 = mulo_const(0x0aaaaaaaaaaaaaabULL, 0x2000000000000000ULL, out);
+  if (f1 != (1 | 2 | 8)) return 3;
+  int32_t f2 = mulo_const(0x8000000000000000ULL, 1, out);
+  if (f2 != (1 | 4)) return 4;
+  unsigned char dst[600], src[600];
+  for (int i = 0; i < 600; i++) { src[i] = (unsigned char)(i * 31 + 7); dst[i] = 0xAA; }
+  uint64_t lens[] = {0, 1, 7, 15, 16, 31, 32, 48, 64, 65, 128, 256, 300, 512, 550};
+  for (int k = 0; k < 15; k++) {
+    memset(dst, 0xAA, sizeof(dst));
+    mem_ops(dst, src, 0x55, lens[k]);
+    uint64_t chk = lens[k] > 256 ? lens[k] : 256;
+    for (uint64_t j = 0; j < chk; j++) if (dst[j] != src[j]) return 10 + k;
+    if (chk < 600 && dst[chk] != 0xAA) return 30 + k;
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+@test
+fn cold_jump_back_does_not_clobber_held_reg() {
+    let lir = M"(lir ptr 8
+sym @pm_slow fn local cold
+sym @pm_sel fn local cold
+sym @pm_pin fn local cold
+sym @caller fn global noinline
+fn @pm_slow
+  sig (i64, i32) -> i32
+b0(v0: i64, v1: i32):
+  v2 = trunc.i32 v0
+  v3 = add.i32 v2, v1
+  ret v3
+fn @pm_sel
+  sig (i64, i64, i64, i32, i32) -> i32
+b0(v0: i64, v1: i64, v2: i64, v3: i32, v4: i32):
+  v5 = iconst.i32 100
+  v6 = mul.i32 v3, v5
+  v7 = add.i32 v6, v4
+  ret v7
+fn @pm_pin
+  sig (i64, i64, i64, i32) -> i32
+b0(v0: i64, v1: i64, v2: i64, v3: i32):
+  v4 = iconst.i32 1
+  v5 = add.i32 v3, v4
+  ret v5
+fn @caller
+  sig (i64, i64, i64, i32, i32) -> i32
+b0(v0: i64, v1: i64, v2: i64, v3: i32, v4: i32):
+  v5 = iconst.i32 0
+  v6 = icmp.ne v3, v5
+  v7 = iconst.i32 10
+  v8 = icmp.uge v4, v7
+  br v8, b1, b2(v4)
+b1: unlikely
+  v9 = call.i32 @pm_slow(v0, v4) : (i64, i32) -> i32
+  jmp b2(v9)
+b2(v10: i32):
+  br v6, b3, b4(v10)
+b3: unlikely
+  v11 = call.i32 @pm_sel(v0, v1, v2, v3, v10) : (i64, i64, i64, i32, i32) -> i32
+  jmp b4(v11)
+b4(v12: i32):
+  v13 = iconst.i64 0
+  v14 = icmp.ne v1, v13
+  br v14, b5, b6(v12)
+b5: unlikely
+  v15 = call.i32 @pm_pin(v0, v1, v2, v12) : (i64, i64, i64, i32) -> i32
+  jmp b6(v15)
+b6(v16: i32):
+  v17 = add.i32 v16, v3
+  ret v17
+)";
+    for os in ["linux", "windows"] {
+        let mut obj = Vector::<u8>::new();
+        assert(object_of(lir, tgt::axis_index(os, false), tgt::axis_index("x86_64", true), 0, &mut obj), "x64 obj");
+    }
+    let mut obj_a64 = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut obj_a64),
+        "a64 obj",
+    );
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+int32_t caller(int64_t, int64_t, int64_t, int32_t, int32_t);
+int main(void) {
+  if (caller(5, 0, 0, 7, 3) != 703 + 7) return 1;
+  if (caller(5, 1, 0, 7, 3) != 703 + 1 + 7) return 2;
+  if (caller(5, 0, 0, 7, 12) != 717 + 7) return 3;
+  if (caller(5, 1, 0, 7, 12) != 717 + 1 + 7) return 4;
+  if (caller(5, 1, 0, 0, 12) != 17 + 1) return 5;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
 }

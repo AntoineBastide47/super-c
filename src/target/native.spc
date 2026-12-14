@@ -205,11 +205,20 @@ pub(package) struct ObjScratch {
     a64: Option<Box<gen::Gen>>,
     x64: Option<Box<xgen::Gen>>,
     macho: mo::MachoScratch,
+    elf: elf::ElfScratch,
+    coff: coff::CoffScratch,
 }
 
 extend ObjScratch {
     pub(package) fn new() ObjScratch {
-        return ObjScratch { obj: ob::Obj::new(), a64: None, x64: None, macho: mo::MachoScratch::new() };
+        return ObjScratch {
+            obj: ob::Obj::new(),
+            a64: None,
+            x64: None,
+            macho: mo::MachoScratch::new(),
+            elf: elf::ElfScratch::new(),
+            coff: coff::CoffScratch::new(),
+        };
     }
 }
 
@@ -336,11 +345,11 @@ pub(package) fn object_with_scratch(
         dw::attach(unsafe &mut *op, &d, fmt, ast::pick(x64, x::R_ABS64, a::R_ABS64));
     }
     if win {
-        coff::write(unsafe &*op, p.split, out);
+        coff::write_with(unsafe &*op, p.split, out, &mut sc.coff);
         return true;
     }
     if !apple {
-        elf::write(unsafe &*op, !x64, p.split, out);
+        elf::write_with(unsafe &*op, !x64, p.split, out, &mut sc.elf);
         return true;
     }
     // A named section the format does not know is an error.

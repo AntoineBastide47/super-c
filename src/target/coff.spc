@@ -233,30 +233,63 @@ fn put_str(out: &mut Vector<u8>, name: str) {
     }
 }
 
+/// Reusable scratch buffers for `write_with`, avoiding 13 per-object vector allocations.
+pub(package) struct CoffScratch {
+    parts: Vector<ob::Part>,
+    first: Vector<u32>,
+    sp: Vector<u32>,
+    kept: Vector<bool>,
+    secs: Vector<CSec>,
+    fxs: Vector<u32>,
+    fps: Vector<u32>,
+    order: Vector<u64>,
+    symix: Vector<u32>,
+    rsec: Vector<u32>,
+    rfrom: Vector<u32>,
+    rord: Vector<u32>,
+    rat_fill: Vector<u32>,
+}
+
+extend CoffScratch {
+    pub(package) const fn new() CoffScratch {
+        return CoffScratch {};
+    }
+}
+
 /// Write object `o` as a COFF x86-64 object into `out`, its sections split at their symbols as `split`
 /// asks (`ob::SPLIT_*`). The file is laid out first, then written once at its size.
 pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
+    let mut sc = CoffScratch::new();
+    write_with(o, split, out, &mut sc);
+}
+
+/// Write object `o` as a COFF x86-64 object into `out`, reusing `sc`'s buffers across objects.
+pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mut CoffScratch) {
     // The file's sections: the object's non-empty ones (or their parts), then `.xdata` and `.pdata` for
     // the frames (a pair per frame when the code splits).
-    let mut parts = Vector::<ob::Part>::new();
-    let mut first = Vector::<u32>::new();
-    ob::parts_of(o, split, &mut parts, &mut first);
+    let parts = &mut sc.parts;
+    let first = &mut sc.first;
+    parts.clear_copy();
+    first.clear_copy();
+    ob::parts_of(o, split, parts, first);
     // Per symbol, its part (NONE32: undefined).
-    let mut sp = Vector::<u32>::with_capacity(o.syms.len());
+    let sp = &mut sc.sp;
+    sp.clear_copy();
+    sp.reserve(o.syms.len());
     for k in 0..o.syms.len() {
         let y = o.syms[k];
         sp.push(
             if y.sec == ob::NOSEC {
                 ob::NONE32
             } else {
-                ob::part_at(&parts, &first, y.sec, y.off)
+                ob::part_at(parts, first, y.sec, y.off)
             },
         );
     }
     // A part with a symbol the link must keep stays plain: the linker keeps every section but a COMDAT one
     // nothing reaches.
-    let mut kept = Vector::<bool>::new();
-    kept.resize_default(parts.len());
+    let kept = &mut sc.kept;
+    kept.assign_fill(parts.len(), false);
     for y in 0..o.syms.len() {
         let sy = o.syms[y];
         if (sy.flags & ob::SF_USED) != 0 {
@@ -267,7 +300,9 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
         }
     }
     let per_fn = (split & ob::SPLIT_FUNCS) != 0;
-    let mut secs = Vector::<CSec>::with_capacity(
+    let secs = &mut sc.secs;
+    secs.clear_copy();
+    secs.reserve(
         parts.len() + 2 * if per_fn {
             o.frames.len()
         } else {
@@ -305,14 +340,18 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
         parts.index_mut(q).hdr = secs.len() as u32;
     }
     // Per frame, its `.xdata` and `.pdata` section numbers.
-    let mut fxs = Vector::<u32>::with_capacity(o.frames.len());
-    let mut fps = Vector::<u32>::with_capacity(o.frames.len());
+    let fxs = &mut sc.fxs;
+    let fps = &mut sc.fps;
+    fxs.clear_copy();
+    fps.clear_copy();
+    fxs.reserve(o.frames.len());
+    fps.reserve(o.frames.len());
     if o.frames.len() != 0 && !per_fn {
         let mut size: u64 = 0;
         for f in 0..o.frames.len() {
             size += o.frames[f].cfi_len;
         }
-        unwind_pair(&mut secs, ob::NONE32, size, o.frames.len() as u32, 0);
+        unwind_pair(secs, ob::NONE32, size, o.frames.len() as u32, 0);
     }
     for f in 0..o.frames.len() {
         if per_fn {
@@ -323,7 +362,7 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
             } else {
                 0u32
             };
-            unwind_pair(&mut secs, f as u32, fr.cfi_len, 1, assoc);
+            unwind_pair(secs, f as u32, fr.cfi_len, 1, assoc);
         }
         fxs.push(secs.len() as u32 - 1);
         fps.push(secs.len() as u32);
@@ -347,7 +386,9 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
     // object's symbols: in their order, or with the sections split each part's first one before its
     // others, as a COMDAT section's symbol is the first that names it.
     let nsec = secs.len() as u32;
-    let mut order = Vector::<u64>::with_capacity(o.syms.len());
+    let order = &mut sc.order;
+    order.clear_copy();
+    order.reserve(o.syms.len());
     for k in 0..o.syms.len() {
         let mut key: u64 = 0;
         if split != 0 {
@@ -360,21 +401,23 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
     if split != 0 {
         order.sort();
     }
-    let mut symix = Vector::<u32>::new();
-    symix.resize_default(o.syms.len());
+    let symix = &mut sc.symix;
+    symix.assign_fill(o.syms.len(), 0);
     for i in 0..order.len() {
         symix[(order[i] & 0xFFFFFFFF) as usize] = 2 * nsec + i as u32;
     }
     // The relocations by file section, each section's in the object's order (`rord` from `rfrom[s]`).
-    let mut rsec = Vector::<u32>::with_capacity(o.rels.len());
+    let rsec = &mut sc.rsec;
+    rsec.clear_copy();
+    rsec.reserve(o.rels.len());
     for r in 0..o.rels.len() {
         let rl = o.rels[r];
-        let s = parts[ob::part_at(&parts, &first, rl.sec, rl.off) as usize].hdr - 1;
+        let s = parts[ob::part_at(parts, first, rl.sec, rl.off) as usize].hdr - 1;
         rsec.push(s);
         secs.index_mut(s as usize).nrel += 1;
     }
-    let mut rfrom = Vector::<u32>::new();
-    rfrom.resize_default(nsec as usize + 1);
+    let rfrom = &mut sc.rfrom;
+    rfrom.assign_fill(nsec as usize + 1, 0);
     for s in 0..nsec as usize {
         rfrom[s + 1] = rfrom[s] + if secs[s].kind == CS_PART {
             secs[s].nrel
@@ -382,10 +425,12 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
             0
         };
     }
-    let mut rord = Vector::<u32>::new();
-    rord.resize_default(o.rels.len());
+    let rord = &mut sc.rord;
+    rord.assign_fill(o.rels.len(), 0);
     {
-        let mut at = Vector::<u32>::with_capacity(nsec as usize);
+        let at = &mut sc.rat_fill;
+        at.clear_copy();
+        at.reserve(nsec as usize);
         for s in 0..nsec as usize {
             at.push(rfrom[s]);
         }
@@ -401,7 +446,7 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
     let mut nstr: u32 = 4;
     for k in 0..nsec as usize {
         // The long name: once for the header, once for the section symbol.
-        nstr += 2 * str_len(csec_name(o, &parts, secs[k]));
+        nstr += 2 * str_len(csec_name(o, parts, secs[k]));
         let s = secs.index_mut(k);
         let n = if (s.flags & SCN_BSS) != 0 {
             0u32
@@ -438,7 +483,7 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
     let mut soff: u32 = 4;
     for k in 0..nsec as usize {
         let s = secs[k];
-        put_name(out, &mut soff, csec_name(o, &parts, s), true);
+        put_name(out, &mut soff, csec_name(o, parts, s), true);
         let ovf = s.nrel > 0xFFFF;
         ob::w32(out, 0);
         ob::w32(out, 0);
@@ -490,7 +535,7 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
                 put_rel(out, (rl.off as u64 - pt.lo) as u32, symix[rl.sym as usize], ty);
             }
         } else if s.kind == CS_CALLS {
-            ob::put_calls(out, &o.calls, &symix);
+            ob::put_calls(out, &o.calls, symix);
         } else if s.kind == CS_XDATA {
             let (f0, f1) = if s.q == ob::NONE32 {
                 (0usize, o.frames.len())
@@ -531,7 +576,7 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
     // Section symbols, each with its auxiliary entry: the length and the relocation count.
     for k in 0..nsec as usize {
         let s = secs[k];
-        put_sym(out, &mut soff, csec_name(o, &parts, s), 0, k as u32 + 1, 0, CLASS_STATIC, 1);
+        put_sym(out, &mut soff, csec_name(o, parts, s), 0, k as u32 + 1, 0, CLASS_STATIC, 1);
         ob::w32(out, s.size as u32);
         ob::w16(out, ast::pick(s.nrel > 0xFFFF, 0xFFFF, s.nrel));
         ob::w16(out, 0);
@@ -568,10 +613,10 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
     // The string table: its size, then the long names in the order the offsets named them.
     ob::w32(out, nstr);
     for k in 0..nsec as usize {
-        put_str(out, csec_name(o, &parts, secs[k]));
+        put_str(out, csec_name(o, parts, secs[k]));
     }
     for k in 0..nsec as usize {
-        put_str(out, csec_name(o, &parts, secs[k]));
+        put_str(out, csec_name(o, parts, secs[k]));
     }
     for i in 0..order.len() {
         put_str(out, o.name_of((order[i] & 0xFFFFFFFF) as u32));

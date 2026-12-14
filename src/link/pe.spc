@@ -1331,58 +1331,124 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     }
 }
 
-// Per input section, its place among the sections of its name (`layout`): the code the objects'
-// `ob::CALLS_COFF` records name in the order of the calls between the functions (`lu::order`), then the
-// others in input order.
+// The code bucket of input section name `n`: 0 `.text$h` (hot), 2 `.text$u` (cold), 1 other code.
+const fn text_bucket(n: str) u8 {
+    if n == ".text$h" {
+        return 0;
+    }
+    return ast::pick(n == ".text$u", 2u8, 1u8);
+}
+
+// Per input section, its place among the sections of its name (`layout`): each code bucket (`.text$h`,
+// `.text`, `.text$u`) ordered independently by intra-bucket calls (`ob::CALLS_COFF` + Ext-TSP `lu::CallGraph`),
+// then any unreferenced sections in input order.
 fn code_rank(l: &L, b: []u8) Vector<u64> {
     let ns = l.secs.len();
-    // Per section, whether it is code the image keeps.
+    // Per section, whether it is code the image keeps, and its hot/warm/cold bucket.
     let mut text = Vector::<bool>::with_capacity(ns);
+    let mut bkt = Vector::<u8>::with_capacity(ns);
+    let mut bmask: u32 = 0;
     for s in 0..ns {
         let sc = l.secs[s];
-        text.push(
-            (sc.flags & SCN_CODE) != 0 && (sc.flags & (SCN_LNK_INFO | SCN_LNK_REMOVE)) == 0 && sc.fold == lu::NONE,
-        );
+        let is_text = (sc.flags & SCN_CODE) != 0 && (sc.flags & (SCN_LNK_INFO | SCN_LNK_REMOVE)) == 0 && sc.fold == lu::NONE;
+        text.push(is_text);
+        if is_text {
+            let cl = text_bucket(l.sn.spell(sc.name));
+            bkt.push(cl);
+            bmask |= 1u32 << cl as u32;
+        } else {
+            bkt.push(3);
+        }
     }
-    let mut g = lu::CallGraph::new(ns);
+    let mut rank = Vector::<u64>::with_capacity(ns);
+    if bmask.count_ones() <= 1 {
+        let mut g = lu::CallGraph::new(ns);
+        for s in 0..ns {
+            let sc = l.secs[s];
+            if (sc.flags & SCN_LNK_REMOVE) != 0 && l.sn.spell(sc.name) == ob::CALLS_COFF {
+                g.read_records(
+                    b,
+                    sc.off,
+                    sc.size,
+                    l.files[sc.file as usize].sym0,
+                    &text,
+                    |k: u32| {
+                        let sec = def_sec(l, k, gof(l, k));
+                        return (
+                            sec,
+                            if sec == lu::NONE {
+                                0u64
+                            } else {
+                                l.secs[sec as usize].size
+                            }
+                        );
+                    },
+                );
+            }
+        }
+        let ord = g.sections();
+        for s in 0..ns {
+            rank.push(ord.len() as u64 + s as u64);
+        }
+        for i in 0..ord.len() {
+            rank[ord[i] as usize] = i as u64;
+        }
+        return rank;
+    }
+    let mut gs = Vector::<lu::CallGraph>::with_capacity(3);
+    for _ in 0..3 {
+        gs.push(lu::CallGraph::new(ns));
+    }
     for s in 0..ns {
         let sc = l.secs[s];
         if (sc.flags & SCN_LNK_REMOVE) != 0 && l.sn.spell(sc.name) == ob::CALLS_COFF {
-            g.read_records(
-                b,
-                sc.off,
-                sc.size,
-                l.files[sc.file as usize].sym0,
-                &text,
-                |k: u32| {
-                    let sec = def_sec(l, k, gof(l, k));
-                    return (
-                        sec,
-                        if sec == lu::NONE {
-                            0u64
-                        } else {
-                            l.secs[sec as usize].size
-                        }
+            let sym0 = l.files[sc.file as usize].sym0;
+            for e in 0..(sc.size / 12) as usize {
+                let at = sc.off + 12 * e;
+                let fk = sym0 + lu::r32(b, at);
+                let tk = sym0 + lu::r32(b, at + 4);
+                let from = def_sec(l, fk, gof(l, fk));
+                let to = def_sec(l, tk, gof(l, tk));
+                if from != lu::NONE && to != lu::NONE && text[from as usize] && text[to as usize] && bkt[from as usize] == bkt[to as usize] {
+                    let cl = bkt[from as usize] as usize;
+                    gs.index_mut(cl).call(
+                        from,
+                        l.secs[from as usize].size,
+                        to,
+                        l.secs[to as usize].size,
+                        lu::r32(b, at + 8),
                     );
-                },
-            );
+                }
+            }
         }
     }
-    let ord = g.sections();
-    let mut rank = Vector::<u64>::with_capacity(ns);
     for s in 0..ns {
-        rank.push(ord.len() as u64 + s as u64);
+        rank.push(ns as u64 + s as u64);
     }
-    for i in 0..ord.len() {
-        rank[ord[i] as usize] = i as u64;
+    for cl in 0..3usize {
+        if (bmask & 1u32 << cl as u32) == 0 {
+            continue;
+        }
+        let ord = gs[cl].sections();
+        for i in 0..ord.len() {
+            rank[ord[i] as usize] = i as u64;
+        }
     }
     return rank;
 }
 
-// The layout key of input section `n`: its name, but GCC's constructor tables join the initializers
-// (`.CRT$XC*`), which the entry runs in order: `.ctors.<65535 - priority>` by priority, `.ctors` (the
-// default priority) after them, as mingw-w64's `__do_global_ctors` runs them.
+// The layout key of input section `n`: its name, with `.text$h` (hot) sorted before `.text` (warm) before
+// `.text$u` (cold), and GCC's constructor tables joined into `.CRT$XC*` in priority order.
 fn init_key(n: str) String {
+    if n == ".text$h" {
+        return String::from_str(".text$0h");
+    }
+    if n == ".text" {
+        return String::from_str(".text$1");
+    }
+    if n == ".text$u" {
+        return String::from_str(".text$zu");
+    }
     if n == ".ctors" {
         return String::from_str(".CRT$XCU");
     }

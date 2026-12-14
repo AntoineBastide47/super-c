@@ -4689,7 +4689,7 @@ extend Gen {
         }
         gc::entry_ret_agg(self, 8);
         self.cr.init_slot_aliases(self.cr.sret_off >= 0, 16);
-        self.cr.plan_clean_z();
+        self.cr.plan_clean_z(true);
         self.arr = 0;
         self.cr.arr_at = if self.cr.lv.npred[0] == 0 {
             self.code.len() as u32
