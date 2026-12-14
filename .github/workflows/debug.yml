@@ -1,6 +1,6 @@
-# Tier 2 vs Tier 1 self-compile benchmark & native verification probe (20 concurrent jobs max).
-# Compares `before` (HEAD~2 = Tier 1) vs `after` (HEAD~1 = Tier 2: x64 IPRA, x64 CSR-only shrink-wrap,
-# Windows WSAPoll + ChBuf, Linux io_uring + epoll fallback + ChBuf).
+# Tier 3 vs Tier 2 self-compile benchmark & native verification probe (21 concurrent jobs: 7 per target).
+# Compares `before` (HEAD~2 = Tier 2) vs `after` (HEAD~1 = Tier 3: x64mir Passes 1-4 + AVX-512 predicated
+# loop remainders).
 name: Debug
 on:
   workflow_dispatch
@@ -10,8 +10,8 @@ concurrency:
   group: debug-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  tier2-probe:
-    name: tier2-${{ matrix.target }}-${{ matrix.slot }}
+  tier3-probe:
+    name: tier3-${{ matrix.target }}-${{ matrix.slot }}
     strategy:
       fail-fast: false
       matrix:
@@ -22,6 +22,7 @@ jobs:
           - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux, slot: 4 }
           - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux, slot: 5 }
           - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux, slot: 6 }
+          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux, slot: 7 }
           - { os: ubuntu-latest, target: linux, boot_target: linux, slot: 1 }
           - { os: ubuntu-latest, target: linux, boot_target: linux, slot: 2 }
           - { os: ubuntu-latest, target: linux, boot_target: linux, slot: 3 }
@@ -29,6 +30,13 @@ jobs:
           - { os: ubuntu-latest, target: linux, boot_target: linux, slot: 5 }
           - { os: ubuntu-latest, target: linux, boot_target: linux, slot: 6 }
           - { os: ubuntu-latest, target: linux, boot_target: linux, slot: 7 }
+          - { os: windows-latest, target: windows, boot_target: windows, slot: 1 }
+          - { os: windows-latest, target: windows, boot_target: windows, slot: 2 }
+          - { os: windows-latest, target: windows, boot_target: windows, slot: 3 }
+          - { os: windows-latest, target: windows, boot_target: windows, slot: 4 }
+          - { os: windows-latest, target: windows, boot_target: windows, slot: 5 }
+          - { os: windows-latest, target: windows, boot_target: windows, slot: 6 }
+          - { os: windows-latest, target: windows, boot_target: windows, slot: 7 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -46,7 +54,7 @@ jobs:
         with:
           target: ${{ matrix.boot_target }}
 
-      - name: Run Tier 2 vs Tier 1 probe
+      - name: Run Tier 3 vs Tier 2 probe
         env:
           TARGET: ${{ matrix.target }}
           SLOT: ${{ matrix.slot }}
@@ -63,7 +71,7 @@ jobs:
           root = os.getcwd()
           boot = os.path.join(root, "super-c-boot" + ext)
           base_dir = os.environ.get("RUNNER_TEMP", root)
-          work = os.path.join(base_dir, f"t2probe-{target}-{slot}")
+          work = os.path.join(base_dir, f"t3probe-{target}-{slot}")
           if os.path.exists(work):
               shutil.rmtree(work)
           os.makedirs(work, exist_ok=True)
@@ -170,28 +178,19 @@ jobs:
           )
           build_stage(a_s0, after_src, os.path.join(work, "arel"), a_rel, verify=(slot == 1))
 
-          # Slot 1: run targeted native tests (x64 IPRA, CSR shrink-wrap, Windows WSAPoll / Linux io_uring + epoll).
+          # Slot 1: run native codegen & AVX-512/x64mir verification on real hardware.
           if slot == 1:
               test_env = os.environ.copy()
               test_env["SC_STD_DIR"] = os.path.join(after_src, "std")
               test_env["SC_CG_VERIFY"] = "1"
               test_env["SC_LEAK_CHECK"] = "fatal"
-              filters = [
-                  "x64_csr_only_shrink_wrap",
-                  "x64_ipra_preserves",
-                  "shrink_wrapped_windows",
-                  "cold_jump_back_does_not_clobber_held_reg",
-                  "a_warm_call_sets_the_frame_up_in_its_block_alone",
-                  "microsoft_x64_passes_an_aggregates_address_as_it_is",
-                  "concurrency::io_test",
-              ]
+              if target == "linux_arm64":
+                  filters = ["x64mir_passes", "x64mir_pass_4", "x64_avx512_predicated", "avx512_vpred_emits"]
+              else:
+                  # On real Linux/Windows x86-64 hardware, run the full 441-test native_test suite + avx512 LIR test!
+                  filters = ["native_test", "avx512_vpred_emits"]
               for flt in filters:
                   subprocess.check_call([a_rel, "test", "--quiet", f"--filter={flt}"], cwd=after_src, env=test_env)
-              if not is_win:
-                  # Also verify Linux epoll fallback path explicitly.
-                  ep_env = test_env.copy()
-                  ep_env["SC_IO_NO_URING"] = "1"
-                  subprocess.check_call([a_rel, "test", "--quiet", "--filter=concurrency::io_test"], cwd=after_src, env=ep_env)
               print(f"PROBE_TEST target={target} slot={slot} status=PASS", flush=True)
 
           # 1 warmup + 1 fixpoint/size check on after_src.
