@@ -10364,11 +10364,24 @@ extend Gen {
         };
         // A last jump to the epilogue falls through instead, and so does the one before it when the block
         // between held only that jump: one step per jump.
+        let pre_trim = self.c.len();
         while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 4 == self.c.len() {
             let _ = self.cr.epi.pop();
             let _ = self.c.jumps.pop();
             let nc = self.c.len();
             self.cut(nc as usize - 5);
+        }
+        // Any landed internal jump whose target pointed into trimmed trailing `jmp epi` blocks lands at the epilogue.
+        if self.c.len() < pre_trim {
+            let new_end = self.c.len();
+            for j in 0..self.c.jumps.len() {
+                let d = self.c.jumps[j];
+                let disp = (self.c.b[d as usize] as u32 | self.c.b[d as usize + 1] as u32 << 8 | self.c.b[d as usize + 2] as u32 << 16 | self.c.b[d as usize + 3] as u32 << 24) as i32;
+                let tgt = d as i64 + 4 + disp as i64;
+                if tgt > new_end as i64 && tgt <= pre_trim as i64 {
+                    self.c.land(d, new_end);
+                }
+            }
         }
         if self.cr.err.len() != 0 {
             return false;

@@ -2892,11 +2892,14 @@ fn pass_mem_opt(mb: &mut MirBuf) bool {
                         if tab[k].base == x::RSP && ranges_overlap(tab[k].disp, tab[k].sz, cur.disp, cur.sz) || !tab[k].is_spill {
                             tab[k].valid = false;
                         }
-                    } else {
-                        // Arbitrary non-spill store: spill entries stay valid, all non-spill entries invalidate!
+                    } else if simple_st {
+                        // Simple store to non-RSP base: spill entries stay valid, all non-spill entries invalidate.
                         if !tab[k].is_spill {
                             tab[k].valid = false;
                         }
+                    } else {
+                        // Non-simple store (indexed, 32B/64B YMM/ZMM, rep stos, atomic): conservatively invalidate all entries.
+                        tab[k].valid = false;
                     }
                 }
                 if simple_st {
@@ -2918,7 +2921,7 @@ fn pass_mem_opt(mb: &mut MirBuf) bool {
                     };
                     mem_tab_insert(&mut tab, &mut ntab, ent);
                 }
-            } else if cur.op == XO_LOAD && (cur.sz == 4 || cur.sz == 8) && cur.base < 16 && cur.idx == NO_REG && (cur.fl & (XF_RIP | XF_VOL | XF_RELOC | XF_IN_AT)) == 0 {
+            } else if cur.op == XO_LOAD && (cur.sz == 4 || cur.sz == 8) && cur.base < 16 && cur.idx == NO_REG && cur.dst != cur.base && (cur.fl & (XF_RIP | XF_VOL | XF_RELOC | XF_IN_AT)) == 0 {
                 let sp = spill_slot(mb, cur.base, cur.idx, cur.disp, cur.sz) != 0xFF;
                 let ent = MemEnt {
                     valid: true,
@@ -4200,7 +4203,7 @@ fn emit_cfg_layout(mb: &mut MirBuf, bs: []u8, blk_order: []u32, rot_hdr: []u32, 
             if i == last && m.op == XO_JCC32 && (m.fl & (XF_PIN | XF_RELOC | XF_IN_AT)) == 0 && (mb.iflag[i] & (2 | 4 | 8 | 16 | 64)) == 0 && (mb.br_kind[i] == 1 || mb.br_kind[i] == 2) && mb.br_tgt[i] as usize == next_ix && orig_fall_ix != next_ix && orig_fall_ix < ni && zone_of_ix(
                 mb,
                 i,
-            ) == zone_of_ix(mb, orig_fall_ix) {
+            ) == zone_of_ix(mb, next_ix) && zone_of_ix(mb, i) == zone_of_ix(mb, orig_fall_ix) {
                 let cc2 = m.sub ^ 1;
                 mb.out_b.push(0x0F);
                 mb.out_b.push(0x80 | cc2);

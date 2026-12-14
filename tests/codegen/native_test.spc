@@ -34881,6 +34881,39 @@ fn x64mir_passes_1_2_3_copy_flag_and_mem_opt() {
         assert(mb.stats.dead_store >= 1, "dead spill store eliminated");
         assert(mb.out_b.len() < bs.len(), "code shrunk by Pass 3");
     }
+    // Safety test: pointer-chase `mov rax, [rax+8]; mov rcx, [rax+8]` MUST NOT be CSEd!
+    {
+        let mut mb = x64mir::MirBuf::new();
+        mb.dead_at_ret = 0xFFFFFFFF0FC4u64; // RAX and RCX live
+        let bs: []u8 = [
+            0x48,
+            0x8B,
+            0x40,
+            0x08, // mov rax, [rax+8]
+            0x48,
+            0x8B,
+            0x48,
+            0x08, // mov rcx, [rax+8]
+            0x48,
+            0x01,
+            0xC8, // add rax, rcx
+            0xC3, // ret
+        ];
+        let ch = x64mir::optimize_peephole(
+            &mut mb,
+            bs,
+            &blk0,
+            &empty_u32,
+            &empty_u64,
+            &empty_u32,
+            &empty_u64,
+            &empty_u32,
+            &empty_u32,
+            &empty_u32,
+            &empty_u32,
+        );
+        assert(!ch && mb.stats.ld_cse == 0, "pointer chase mov r, [r+8] must not be CSEd");
+    }
 }
 
 @test

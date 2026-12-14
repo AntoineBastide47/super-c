@@ -66,11 +66,11 @@ jobs:
               if r1.returncode != 0:
                   print(f"RESULT {label} mask={mask}: FAIL_STAGE1 rc={r1.returncode}", flush=True)
                   return False
-              # Quick self-test: run native_test with the built rel compiler!
+              # Quick self-test: run native_test with the built rel compiler (unset mask so x64mir unit tests run full mask)!
               r2 = subprocess.run(
                   [rel, "test", "--quiet", "--filter=native_test"],
                   cwd=root,
-                  env=make_env(mask),
+                  env=make_env(),
                   capture_output=True,
                   text=True,
               )
