@@ -363,6 +363,8 @@ extend Interp {
         self.call_memo.clear();
         self.bc_progs.clear();
         self.bc_idx.clear();
+        self.pa_bc_body = null;
+        self.pa_bc_prog = None;
         self.item_memo.clear();
         self.item_aggs.clear();
         self.item_frozen.clear();
@@ -1061,6 +1063,10 @@ pub(package) struct Interp {
     bc_progs: Vector<Box<vm::BcProg>>,
     bc_idx: Vector<i32>,
     bc_tab: vm::OpTab,
+    // Single-entry compiled bytecode program for the active `@prove_exhaustive` body (`prove_run`).
+    pa_bc_body: *const ir::CoreBody,
+    pa_bc_owner: DefId,
+    pa_bc_prog: Option<Box<vm::BcProg>>,
     // Per-reader dedup of `note_body_edge` so looped calls to one callee resolve `item_of` once.
     edge_item: loader::ItemId,
     edge_last: u64,
@@ -1202,6 +1208,8 @@ pub(package) fn interp_new(pkg: *const loader::Package) Interp {
         lsvc: lay::Svc::new(pkg),
         call_memo: CallMemo::new(),
         bc_tab: vm_dispatch_tab(),
+        pa_bc_owner: DefId { module: 0, node: NODE_NONE },
+        pa_bc_prog: None,
         cur_item: loader::ITEM_NONE,
         edge_item: loader::ITEM_NONE,
         edge_last: u64::MAX,
@@ -3042,7 +3050,7 @@ extend Interp {
     /// call sites (read it before the next frame runs).
     pub(package) fn run(self: &mut Self, b: &ir::CoreBody, args: &Vector<IVal>) IVal {
         if self.bc_can_run(b) && bc_has_back_edge(b) {
-            let mut prog = self.bc_compile(b);
+            let mut prog = self.bc_compile(b, false);
             return self.bc_run(b, &mut prog, args);
         }
         return self.run_interp(b, args);
@@ -3876,6 +3884,8 @@ extend Interp {
         }
         self.bc_progs.clear();
         self.bc_idx.clear();
+        self.pa_bc_body = null;
+        self.pa_bc_prog = None;
         let kp = self.keep_view;
         assert(unsafe (*kp).viewers > 0);
         unsafe (*kp).viewers -= 1;
@@ -3906,6 +3916,8 @@ extend Interp {
         self.zcell = 0;
         self.bc_progs.clear();
         self.bc_idx.clear();
+        self.pa_bc_body = null;
+        self.pa_bc_prog = None;
         // Slots past the mark leave the index, then the kept ones move down (their boxes too),
         // and the index takes each back where no older slot holds its hash.
         for i in mark.slots..self.body_slot.len() {
@@ -11171,6 +11183,72 @@ extend Interp {
         self.pa_on = true;
         self.max_steps = steps;
         self.pa_refs.clear();
+        let can_bc = b.locals_len() > 0 && b.locals_len() <= VM_MAX_LOCALS && b.blocks_len() != 0;
+        let mut k = PR_TRAP;
+        if can_bc {
+            let bptr = b as *const ir::CoreBody;
+            if self.pa_bc_body != bptr || self.pa_bc_owner.module != b.owner.module || self.pa_bc_owner.node != b.owner.node {
+                self.pa_bc_body = bptr;
+                self.pa_bc_owner = b.owner;
+                self.pa_bc_prog = Some(Box::new(self.bc_compile(b, true)));
+            }
+            let pp: *mut vm::BcProg = switch &mut self.pa_bc_prog {
+                Some(bx) => bx.deref_mut(),
+                None => null,
+            };
+            let mut ran = false;
+            if refs == 0 {
+                let _ = self.bc_run(b, pp, args);
+                ran = true;
+            } else {
+                let mut av = replace(&mut self.pa_args, Vector::<IVal>::new());
+                av.clear();
+                for i in 0..args.len() {
+                    let v = *args.at(i);
+                    if i < 64 && (refs >> i as u64 & 1) != 0 {
+                        let id = self.obj_new(1);
+                        if id == 0 {
+                            break;
+                        }
+                        self.store(id, 0, v);
+                        self.pa_refs.push(id);
+                        av.push(iv_ptr(b.module, b.local((b.returns as usize + i) as u32).ty, id, 0));
+                    } else {
+                        av.push(v);
+                    }
+                }
+                if av.len() == args.len() {
+                    let _ = self.bc_run(b, pp, &av);
+                    ran = true;
+                }
+                self.pa_args = av;
+            }
+            if !ran {
+                self.pa_on = false;
+                self.failed = false;
+                self.eng_leave();
+                return PR_TRAP;
+            }
+            if !self.failed {
+                self.pa_on = false;
+                self.eng_leave();
+                return PR_OK;
+            }
+            if self.pa_set && self.pa_depth == 1 && self.pa_kind == CT_REQUIRES {
+                self.pa_on = false;
+                self.failed = false;
+                self.eng_leave();
+                return PR_ASSERT;
+            }
+            // Replay any actual failure (ensures/invariant/assert/trap/budget/refusal) on the
+            // exact Core IR interpreter so spans, top_span, and diagnostics match bit-for-bit.
+            self.probe_reset(b.module);
+            self.ffi = false;
+            self.pa_set = false;
+            self.pa_on = true;
+            self.max_steps = steps;
+            self.pa_refs.clear();
+        }
         let mut av = replace(&mut self.pa_args, Vector::<IVal>::new());
         av.clear();
         for i in 0..args.len() {
@@ -11187,10 +11265,9 @@ extend Interp {
                 av.push(v);
             }
         }
-        let mut k = PR_TRAP;
         if av.len() == args.len() {
             self.lint_on = true;
-            let _ = self.run(b, &av);
+            let _ = self.run_interp(b, &av);
             self.lint_on = false;
             k = if !self.failed {
                 PR_OK
@@ -13797,7 +13874,8 @@ extend SSlot {
 
 // ---- register bytecode VM integration -----------------------------------------------------------
 
-const VM_MAX_LOCALS: usize = 252;
+const VM_MAX_LOCALS: usize = 250;
+const VM_SCRATCH2: u8 = 252;
 const VM_SCRATCH0: u8 = 253;
 const VM_SCRATCH1: u8 = 254;
 
@@ -13932,33 +14010,69 @@ fn vm_exec_fb_stmt(vm: *mut vm::VmState, stmt_idx: u32) bool {
 }
 
 @cold
-fn vm_idx_get_slow(vm: *mut vm::VmState, regs: *mut u64, dst: usize, idx_r: usize, stmt_idx: u32) bool {
+fn vm_idx_get_slow(vm: *mut vm::VmState, regs: *mut u64, dst: usize, dst_kind: u8, idx_r: usize, opid: u32) bool {
     vm_sync_reg_out(vm, regs, idx_r);
-    if !vm_exec_fb_stmt(vm, stmt_idx) {
+    let interp = unsafe &mut *((*vm).ctx as *mut Interp);
+    let b = unsafe &*((*vm).body as *const ir::CoreBody);
+    let env = unsafe (*vm).env;
+    let v = interp.operand(b, env, opid);
+    vm_refresh_env(vm, interp);
+    if interp.failed {
         return false;
     }
-    return vm_sync_reg_in(vm, regs, dst);
-}
-
-@cold
-fn vm_idx_set_slow(vm: *mut vm::VmState, regs: *mut u64, idx_r: usize, val_r: usize, stmt_idx: u32) bool {
-    vm_sync_reg_out(vm, regs, idx_r);
-    vm_sync_reg_out(vm, regs, val_r);
-    return vm_exec_fb_stmt(vm, stmt_idx);
-}
-
-@cold
-fn vm_field_get_slow(vm: *mut vm::VmState, regs: *mut u64, dst: usize, stmt_idx: u32) bool {
-    if !vm_exec_fb_stmt(vm, stmt_idx) {
+    let mut u: u64 = 0;
+    if !vm_val_to_u64(dst_kind, v, &mut u) {
+        let _ = interp.bail();
         return false;
     }
-    return vm_sync_reg_in(vm, regs, dst);
+    unsafe {
+        regs[dst] = u;
+    }
+    return true;
 }
 
 @cold
-fn vm_field_set_slow(vm: *mut vm::VmState, regs: *mut u64, val_r: usize, stmt_idx: u32) bool {
-    vm_sync_reg_out(vm, regs, val_r);
-    return vm_exec_fb_stmt(vm, stmt_idx);
+fn vm_idx_set_slow(vm: *mut vm::VmState, regs: *mut u64, idx_r: usize, val_r: usize, val_kind: u8, pid: u32) bool {
+    vm_sync_reg_out(vm, regs, idx_r);
+    let interp = unsafe &mut *((*vm).ctx as *mut Interp);
+    let b = unsafe &*((*vm).body as *const ir::CoreBody);
+    let env = unsafe (*vm).env;
+    let v = vm_u64_to_val(b.module, val_kind, b.place(pid).ty, unsafe regs[val_r]);
+    interp.write_place(b, env, pid, v);
+    vm_refresh_env(vm, interp);
+    return !interp.failed;
+}
+
+@cold
+fn vm_field_get_slow(vm: *mut vm::VmState, regs: *mut u64, dst: usize, dst_kind: u8, opid: u32) bool {
+    let interp = unsafe &mut *((*vm).ctx as *mut Interp);
+    let b = unsafe &*((*vm).body as *const ir::CoreBody);
+    let env = unsafe (*vm).env;
+    let v = interp.operand(b, env, opid);
+    vm_refresh_env(vm, interp);
+    if interp.failed {
+        return false;
+    }
+    let mut u: u64 = 0;
+    if !vm_val_to_u64(dst_kind, v, &mut u) {
+        let _ = interp.bail();
+        return false;
+    }
+    unsafe {
+        regs[dst] = u;
+    }
+    return true;
+}
+
+@cold
+fn vm_field_set_slow(vm: *mut vm::VmState, regs: *mut u64, val_r: usize, val_kind: u8, pid: u32) bool {
+    let interp = unsafe &mut *((*vm).ctx as *mut Interp);
+    let b = unsafe &*((*vm).body as *const ir::CoreBody);
+    let env = unsafe (*vm).env;
+    let v = vm_u64_to_val(b.module, val_kind, b.place(pid).ty, unsafe regs[val_r]);
+    interp.write_place(b, env, pid, v);
+    vm_refresh_env(vm, interp);
+    return !interp.failed;
 }
 
 @cold
@@ -14060,6 +14174,12 @@ fn vm_call_direct_fallback(vm: *mut vm::VmState, regs: *mut u64, ci: usize) u32 
     let mkey = memo_key(site.fm, site.fnode, &args);
     let mut hv = none();
     if interp.call_memo.find(mkey, site.fm, site.fnode, &args, &mut hv) {
+        if interp.reads != null || interp.rd_cap != 0 {
+            interp.note_read(site.fm, site.fnode);
+        }
+        if interp.dyn_rec && interp.cur_item != loader::ITEM_NONE {
+            interp.note_body_edge(site.fm, site.fnode);
+        }
         interp.argpool.push(args);
         if site.has_dst {
             let mut u: u64 = 0;
@@ -14212,7 +14332,7 @@ fn vm_exec_call_direct(vm: *mut vm::VmState, regs: *mut u64, tab: *const vm::OpT
     for k in 0..site.argc as usize {
         cregs[nret + k] = unsafe regs[site.args[k] as usize];
     }
-    let nl = cpr.n_locals as usize;
+    let nl = cpr.n_regs as usize;
     for k in 0..cpr.init_consts.len() {
         cregs[nl + k] = *cpr.init_consts.at(k);
     }
@@ -14239,6 +14359,8 @@ fn vm_exec_call_direct(vm: *mut vm::VmState, regs: *mut u64, tab: *const vm::OpT
         ref_mask: 0,
         prog: cp,
         fm_refused: unsafe (*vm).fm_refused,
+        flat_arrs: [vm::FlatArr { ptr: null, len: 0 }; 4],
+        flat_base: [null as *mut u64; 4],
     };
     let mut st = vm::enter(
         &mut cvm,
@@ -14332,7 +14454,7 @@ fn vm_exec_call_direct(vm: *mut vm::VmState, regs: *mut u64, tab: *const vm::OpT
 
 // ---- Interp-aware threaded dispatch handlers ----------------------------------------------------
 
-fn vm_ret_full(vm: *mut vm::VmState, _ip: *const u64, regs: *mut u64, _tab: *const vm::OpTab) u32 {
+fn vm_ret_full(vm: *mut vm::VmState, _ip: *const u64, regs: *mut u64, _tab: *const vm::OpTab, _ins: u64) u32 {
     let interp = unsafe &mut *((*vm).ctx as *mut Interp);
     let b = unsafe &*((*vm).body as *const ir::CoreBody);
     let prog = unsafe &*(*vm).prog;
@@ -14349,25 +14471,55 @@ fn vm_ret_full(vm: *mut vm::VmState, _ip: *const u64, regs: *mut u64, _tab: *con
     return vm::VM_RET;
 }
 
-fn vm_sync_out(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab) u32 {
-    let ins = unsafe *ip;
+fn vm_sync_out(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab, ins: u64) u32 {
+    let sub = (ins >> 6 & 3) as u8;
     let r = (ins >> 8 & 0xFF) as usize;
-    let prog = unsafe &*(*vm).prog;
-    let rm = *prog.meta.at(r);
-    let b = unsafe &*((*vm).body as *const ir::CoreBody);
-    let slots = (unsafe (*vm).env_slots) as *mut IVal;
-    unsafe {
-        slots[r] = vm_u64_to_val(b.module, rm.kind, rm.ty, regs[r]);
+    if sub == 0 {
+        let prog = unsafe &*(*vm).prog;
+        let rm = *prog.meta.at(r);
+        let b = unsafe &*((*vm).body as *const ir::CoreBody);
+        let slots = (unsafe (*vm).env_slots) as *mut IVal;
+        unsafe {
+            slots[r] = vm_u64_to_val(b.module, rm.kind, rm.ty, regs[r]);
+        }
+    } else if sub == 1 {
+        let val_r = (ins >> 16 & 0xFF) as usize;
+        let cnt_r = (ins >> 24 & 0xFF) as usize;
+        let n = ins >> 32;
+        if unsafe regs[cnt_r] != n {
+            return vm::VM_FAIL;
+        }
+        let ptr = unsafe (*vm).flat_base[r];
+        let v = unsafe regs[val_r];
+        for i in 0..n as usize {
+            unsafe {
+                ptr[i] = v;
+            }
+        }
+        unsafe {
+            (*vm).flat_arrs[r] = vm::FlatArr { ptr: ptr, len: n };
+        }
+    } else {
+        let n = ins >> 32;
+        let ptr = unsafe (*vm).flat_base[r];
+        for i in 0..n as usize {
+            unsafe {
+                ptr[i] = 0;
+            }
+        }
+        unsafe {
+            (*vm).flat_arrs[r] = vm::FlatArr { ptr: ptr, len: n };
+        }
     }
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn vm_sync_in(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab) u32 {
-    let ins = unsafe *ip;
+fn vm_sync_in(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab, ins: u64) u32 {
     let r = (ins >> 8 & 0xFF) as usize;
     if !vm_sync_reg_in(vm, regs, r) {
         return vm::VM_FAIL;
@@ -14375,16 +14527,17 @@ fn vm_sync_in(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn vm_idx_get(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab) u32 {
-    let ins = unsafe *ip;
+fn vm_idx_get(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab, ins: u64) u32 {
+    let dst_kind = (ins >> 6 & 3) as u8 + 1;
     let dst = (ins >> 8 & 0xFF) as usize;
     let base = (ins >> 16 & 0xFF) as usize;
     let idx_r = (ins >> 24 & 0xFF) as usize;
-    let stmt_idx = (ins >> 32) as u32;
+    let opid = (ins >> 32) as u32;
     let slots = (unsafe (*vm).env_slots) as *mut IVal;
     let av = unsafe slots[base];
     let mut done = false;
@@ -14394,33 +14547,39 @@ fn vm_idx_get(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const 
         let idx = unsafe regs[idx_r];
         if op != null && unsafe (*op).dead == 0 && unsafe (*op).dn == NODE_NONE && unsafe (*op).uactive < 0 && idx < (unsafe (*op).slots.len()) as u64 {
             let ev = unsafe (*op).slots[idx as usize];
-            let prog = unsafe &*(*vm).prog;
-            let mut u: u64 = 0;
-            if vm_val_to_u64(prog.meta[dst].kind, ev, &mut u) {
+            if dst_kind == vm::RK_INT && ev.kind == IV_INT {
                 unsafe {
-                    regs[dst] = u;
+                    regs[dst] = ev.i as u64;
                 }
                 done = true;
+            } else {
+                let mut u: u64 = 0;
+                if vm_val_to_u64(dst_kind, ev, &mut u) {
+                    unsafe {
+                        regs[dst] = u;
+                    }
+                    done = true;
+                }
             }
         }
     }
-    if !done && !vm_idx_get_slow(vm, regs, dst, idx_r, stmt_idx) {
+    if !done && !vm_idx_get_slow(vm, regs, dst, dst_kind, idx_r, opid) {
         return vm::VM_FAIL;
     }
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn vm_idx_set(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab) u32 {
-    let ins = unsafe *ip;
+fn vm_idx_set(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab, ins: u64) u32 {
     let val_kind = (ins >> 6 & 3) as u8 + 1;
     let base = (ins >> 8 & 0xFF) as usize;
     let idx_r = (ins >> 16 & 0xFF) as usize;
     let val_r = (ins >> 24 & 0xFF) as usize;
-    let stmt_idx = (ins >> 32) as u32;
+    let pid = (ins >> 32) as u32;
     let slots = (unsafe (*vm).env_slots) as *mut IVal;
     let av = unsafe slots[base];
     let mut done = false;
@@ -14430,27 +14589,33 @@ fn vm_idx_set(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const 
         let idx = unsafe regs[idx_r];
         if op != null && unsafe (*op).dead == 0 && unsafe (*op).dn == NODE_NONE && unsafe (*op).uactive < 0 && idx < (unsafe (*op).slots.len()) as u64 {
             let b = unsafe &*((*vm).body as *const ir::CoreBody);
-            let pty = b.place(b.stmt(stmt_idx).place).ty;
-            unsafe (*op).slots.set(idx as usize, vm_u64_to_val(b.module, val_kind, pty, regs[val_r]));
+            let pty = b.place(pid).ty;
+            let iv = if val_kind == vm::RK_INT {
+                iv_int(b.module, pty, (unsafe regs[val_r]) as i64)
+            } else {
+                vm_u64_to_val(b.module, val_kind, pty, unsafe regs[val_r])
+            };
+            unsafe (*op).slots.set(idx as usize, iv);
             done = true;
         }
     }
-    if !done && !vm_idx_set_slow(vm, regs, idx_r, val_r, stmt_idx) {
+    if !done && !vm_idx_set_slow(vm, regs, idx_r, val_r, val_kind, pid) {
         return vm::VM_FAIL;
     }
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn vm_field_get(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab) u32 {
-    let ins = unsafe *ip;
+fn vm_field_get(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab, ins: u64) u32 {
+    let dst_kind = (ins >> 6 & 3) as u8 + 1;
     let dst = (ins >> 8 & 0xFF) as usize;
     let base = (ins >> 16 & 0xFF) as usize;
     let fld = (ins >> 24 & 0xFF) as usize;
-    let stmt_idx = (ins >> 32) as u32;
+    let opid = (ins >> 32) as u32;
     let slots = (unsafe (*vm).env_slots) as *mut IVal;
     let sv = unsafe slots[base];
     let mut done = false;
@@ -14459,33 +14624,39 @@ fn vm_field_get(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *cons
         let op = interp.obj_ptr(sv.i as u32);
         if op != null && unsafe (*op).dead == 0 && unsafe (*op).uactive < 0 && unsafe (*op).is_enum == 0 && fld < unsafe (*op).slots.len() {
             let ev = unsafe (*op).slots[fld];
-            let prog = unsafe &*(*vm).prog;
-            let mut u: u64 = 0;
-            if vm_val_to_u64(prog.meta[dst].kind, ev, &mut u) {
+            if dst_kind == vm::RK_INT && ev.kind == IV_INT {
                 unsafe {
-                    regs[dst] = u;
+                    regs[dst] = ev.i as u64;
                 }
                 done = true;
+            } else {
+                let mut u: u64 = 0;
+                if vm_val_to_u64(dst_kind, ev, &mut u) {
+                    unsafe {
+                        regs[dst] = u;
+                    }
+                    done = true;
+                }
             }
         }
     }
-    if !done && !vm_field_get_slow(vm, regs, dst, stmt_idx) {
+    if !done && !vm_field_get_slow(vm, regs, dst, dst_kind, opid) {
         return vm::VM_FAIL;
     }
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn vm_field_set(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab) u32 {
-    let ins = unsafe *ip;
+fn vm_field_set(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab, ins: u64) u32 {
     let val_kind = (ins >> 6 & 3) as u8 + 1;
     let base = (ins >> 8 & 0xFF) as usize;
     let fld = (ins >> 16 & 0xFF) as usize;
     let val_r = (ins >> 24 & 0xFF) as usize;
-    let stmt_idx = (ins >> 32) as u32;
+    let pid = (ins >> 32) as u32;
     let slots = (unsafe (*vm).env_slots) as *mut IVal;
     let sv = unsafe slots[base];
     let mut done = false;
@@ -14494,34 +14665,40 @@ fn vm_field_set(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *cons
         let op = interp.obj_ptr(sv.i as u32);
         if op != null && unsafe (*op).dead == 0 && unsafe (*op).uactive < 0 && unsafe (*op).is_enum == 0 && fld < unsafe (*op).slots.len() {
             let b = unsafe &*((*vm).body as *const ir::CoreBody);
-            let pty = b.place(b.stmt(stmt_idx).place).ty;
-            unsafe (*op).slots.set(fld, vm_u64_to_val(b.module, val_kind, pty, regs[val_r]));
+            let pty = b.place(pid).ty;
+            let iv = if val_kind == vm::RK_INT {
+                iv_int(b.module, pty, (unsafe regs[val_r]) as i64)
+            } else {
+                vm_u64_to_val(b.module, val_kind, pty, unsafe regs[val_r])
+            };
+            unsafe (*op).slots.set(fld, iv);
             done = true;
         }
     }
-    if !done && !vm_field_set_slow(vm, regs, val_r, stmt_idx) {
+    if !done && !vm_field_set_slow(vm, regs, val_r, val_kind, pid) {
         return vm::VM_FAIL;
     }
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn vm_fb_stmt(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab) u32 {
-    if !vm_exec_fb_stmt(vm, (unsafe *ip >> 32) as u32) {
+fn vm_fb_stmt(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab, ins: u64) u32 {
+    if !vm_exec_fb_stmt(vm, (ins >> 32) as u32) {
         return vm::VM_FAIL;
     }
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn vm_fb_term(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab) u32 {
-    let ins = unsafe *ip;
+fn vm_fb_term(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab, ins: u64) u32 {
     let sub = (ins >> 6 & 3) as u8;
     let blk = (ins >> 32) as u32;
     let mut next_blk: u32 = 0;
@@ -14547,12 +14724,13 @@ fn vm_fb_term(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const 
         unsafe (*vm).ip_out = nip;
         return vm::VM_YIELD;
     }
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn vm_call_direct(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab) u32 {
-    let rc = vm_exec_call_direct(vm, regs, tab, (unsafe *ip >> 32) as u32);
+fn vm_call_direct(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *const vm::OpTab, ins: u64) u32 {
+    let rc = vm_exec_call_direct(vm, regs, tab, (ins >> 32) as u32);
     if rc == 2 {
         return vm::VM_FAIL;
     }
@@ -14563,8 +14741,9 @@ fn vm_call_direct(vm: *mut vm::VmState, ip: *const u64, regs: *mut u64, tab: *co
         unsafe (*vm).ip_out = nip;
         return vm::VM_YIELD;
     }
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
 const fn vm_dispatch_tab() vm::OpTab {
@@ -14670,6 +14849,17 @@ fn bc_has_back_edge(b: &ir::CoreBody) bool {
     return false;
 }
 
+// Compile-time unboxing plan for non-escaping local scalar structs (SROA into extra registers)
+// and non-escaping local fixed-size scalar arrays (flat `u64` slab in `VmState.flat_arrs`).
+struct BcUnbox {
+    sroa_base: [u8; 256], // 0 = not SROA; otherwise first field register (`>= n_locals`)
+    sroa_nf: [u8; 256], // number of scalar fields (1..=8)
+    flat_slot: [i8; 256], // -1 = not flat; 0..3 = slot index in `VmState.flat_arrs`
+    flat_kind: [u8; 4], // RK_* of flat array elements
+    flat_bt: [BuiltinType; 4], // BuiltinType of flat array elements
+    flat_len: [u32; 4], // fixed element count N
+}
+
 // ---- Bytecode compiler and runner on Interp -----------------------------------------------------
 
 extend Interp {
@@ -14719,7 +14909,7 @@ extend Interp {
             return null;
         }
         let pi = self.bc_progs.len() as i32;
-        self.bc_progs.push(Box::new(self.bc_compile(b)));
+        self.bc_progs.push(Box::new(self.bc_compile(b, false)));
         self.bc_idx.set(bi, pi);
         return self.bc_progs.index_mut(pi as usize).deref_mut();
     }
@@ -14745,7 +14935,7 @@ extend Interp {
             return self.run_interp(b, args);
         }
         let pi = self.bc_progs.len() as i32;
-        self.bc_progs.push(Box::new(self.bc_compile(b)));
+        self.bc_progs.push(Box::new(self.bc_compile(b, false)));
         self.bc_idx.set(bi, pi);
         let pp = self.bc_progs.index_mut(pi as usize).deref_mut() as *mut vm::BcProg;
         return self.bc_run(b, pp, args);
@@ -14754,14 +14944,14 @@ extend Interp {
     // Add scalar constant `bits` to `prog.init_consts` (reusing an existing register when present)
     // or fall back to `prog.consts` + emitting a load into `scratch`.
     fn bc_const_reg(prog: &mut vm::BcProg, bits: u64, scratch: u8) u8 {
-        let nl = prog.n_locals as usize;
+        let nr = prog.n_regs as usize;
         for i in 0..prog.init_consts.len() {
             if *prog.init_consts.at(i) == bits {
-                return (nl + i) as u8;
+                return (nr + i) as u8;
             }
         }
-        if nl + prog.init_consts.len() < VM_SCRATCH0 as usize {
-            let reg = (nl + prog.init_consts.len()) as u8;
+        if nr + prog.init_consts.len() < VM_SCRATCH2 as usize {
+            let reg = (nr + prog.init_consts.len()) as u8;
             prog.init_consts.push(bits);
             return reg;
         }
@@ -14771,14 +14961,17 @@ extend Interp {
         return scratch;
     }
 
-    // Try to decode operand `opid` as an unboxed scalar register (either a local or a preloaded
-    // scalar constant). Sets `*out_kind`, `*out_bt`, `*out_ty`.
+    // Try to decode operand `opid` as an unboxed scalar register (local, SROA struct field,
+    // preloaded scalar constant, or, when `allow_proj` is true, a single array-index / struct-field
+    // load into `scratch`).
     fn bc_scalar_op(
         self: &Self,
         b: &ir::CoreBody,
         prog: &mut vm::BcProg,
+        unbox: &BcUnbox,
         opid: ir::OperandId,
         scratch: u8,
+        allow_proj: bool,
         out_reg: &mut u8,
         out_kind: &mut u8,
         out_bt: &mut BuiltinType,
@@ -14787,18 +14980,104 @@ extend Interp {
         let op = b.operand(opid);
         if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
             let pl = b.place(op.data);
-            if pl.proj_len != 0 {
+            if pl.proj_len == 0 {
+                let rm = *prog.meta.at(pl.base as usize);
+                if rm.kind == vm::RK_BOXED {
+                    return false;
+                }
+                *out_reg = pl.base as u8;
+                *out_kind = rm.kind;
+                *out_bt = rm.bt;
+                *out_ty = rm.ty;
+                return true;
+            }
+            if pl.proj_len != 1 || b.local(pl.base).storage == ir::LS_STATIC_REF {
                 return false;
             }
-            let rm = *prog.meta.at(pl.base as usize);
-            if rm.kind == vm::RK_BOXED {
+            let pj = b.proj(pl.proj_start);
+            // SROA struct field lives directly in a scalar register (zero instructions, zero scratch).
+            if pj.kind == ir::PJ_FIELD && unbox.sroa_base[pl.base as usize] != 0 {
+                let ord = self.bc_struct_field(b, &pl, &pj);
+                if ord >= 0 && ord < unbox.sroa_nf[pl.base as usize] as i32 {
+                    let freg = unbox.sroa_base[pl.base as usize] + ord as u8;
+                    let rm = *prog.meta.at(freg as usize);
+                    *out_reg = freg;
+                    *out_kind = rm.kind;
+                    *out_bt = rm.bt;
+                    *out_ty = rm.ty;
+                    return true;
+                }
                 return false;
             }
-            *out_reg = pl.base as u8;
-            *out_kind = rm.kind;
-            *out_bt = rm.bt;
-            *out_ty = rm.ty;
-            return true;
+            if !allow_proj {
+                return false;
+            }
+            let mut bt = BuiltinType::BT_COUNT;
+            let mut kind: u8 = vm::RK_BOXED;
+            if pl.ty != TYPE_NONE && !self.ref_like(b.module, pl.ty) && self.bt_of(b.module, pl.ty, &mut bt) {
+                if bt_fixed_int(bt) {
+                    kind = vm::RK_INT;
+                } else if bt == BuiltinType::BT_BOOL {
+                    kind = vm::RK_BOOL;
+                } else if bt == BuiltinType::BT_F32 {
+                    kind = vm::RK_F32;
+                } else if bt == BuiltinType::BT_F64 {
+                    kind = vm::RK_F64;
+                }
+            }
+            if kind == vm::RK_BOXED {
+                return false;
+            }
+            if pj.kind == ir::PJ_INDEX_CONST || pj.kind == ir::PJ_INDEX_OP {
+                let idx_r = if pj.kind == ir::PJ_INDEX_CONST {
+                    Interp::bc_const_reg(prog, pj.data, VM_SCRATCH2)
+                } else {
+                    let mut ir0: u8 = 0;
+                    let mut ik0: u8 = 0;
+                    let mut ibt0 = BuiltinType::BT_COUNT;
+                    let mut ity0 = TYPE_NONE;
+                    if !self.bc_scalar_op(
+                        b,
+                        prog,
+                        unbox,
+                        pj.data,
+                        VM_SCRATCH2,
+                        false,
+                        &mut ir0,
+                        &mut ik0,
+                        &mut ibt0,
+                        &mut ity0,
+                    ) || ik0 != vm::RK_INT {
+                        return false;
+                    }
+                    ir0
+                };
+                let fslot = unbox.flat_slot[pl.base as usize];
+                if fslot >= 0 && unbox.flat_kind[fslot as usize] == kind {
+                    prog.code.push(vm::enc(vm::OP_FLAT_GET, fslot as u8, scratch, idx_r, 0, 0));
+                } else {
+                    prog.needs_env = true;
+                    prog.code.push(vm::enc(vm::OP_IDX_GET, kind - 1, scratch, pl.base as u8, idx_r, opid));
+                }
+                *out_reg = scratch;
+                *out_kind = kind;
+                *out_bt = bt;
+                *out_ty = pl.ty;
+                return true;
+            }
+            if pj.kind == ir::PJ_FIELD {
+                let ord = self.bc_struct_field(b, &pl, &pj);
+                if ord >= 0 {
+                    prog.needs_env = true;
+                    prog.code.push(vm::enc(vm::OP_FIELD_GET, kind - 1, scratch, pl.base as u8, ord as u8, opid));
+                    *out_reg = scratch;
+                    *out_kind = kind;
+                    *out_bt = bt;
+                    *out_ty = pl.ty;
+                    return true;
+                }
+            }
+            return false;
         }
         if op.kind != ir::OP_CONST {
             return false;
@@ -14997,7 +15276,10 @@ extend Interp {
         self: &mut Self,
         b: &ir::CoreBody,
         prog: &mut vm::BcProg,
+        unbox: &BcUnbox,
         t: &ir::Terminator,
+        read_cnt: &[u32; 256],
+        chunk_first_pc: usize,
         fixups: &mut Vector<u64>,
         fallthrough: u32,
     ) bool {
@@ -15033,16 +15315,64 @@ extend Interp {
             return false;
         }
         let mut dst: u8 = 0;
+        let mut dp_id: ir::PlaceId = 0;
+        let mut dp_proj_kind: u8 = 0; // 0: direct reg, 1: OP_IDX_SET, 2: OP_FIELD_SET
+        let mut dp_base: u8 = 0;
+        let mut dp_fld: u8 = 0;
         let has_dst = t.dests_len == 1;
         if !is_extern && !has_dst {
             return false;
         }
         if has_dst {
-            let dp = b.place(b.dest_arg(t.dests_start as usize));
-            if dp.proj_len != 0 || prog.meta[dp.base as usize].kind != vm::RK_INT {
+            dp_id = b.dest_arg(t.dests_start as usize);
+            let dp = b.place(dp_id);
+            if dp.proj_len == 0 {
+                if prog.meta[dp.base as usize].kind != vm::RK_INT {
+                    return false;
+                }
+                dst = dp.base as u8;
+            } else if dp.proj_len == 1 && b.local(dp.base).storage != ir::LS_STATIC_REF {
+                let mut dbt = BuiltinType::BT_COUNT;
+                if dp.ty == TYPE_NONE || self.ref_like(b.module, dp.ty) || !self.bt_of(b.module, dp.ty, &mut dbt) || !bt_fixed_int(
+                    dbt,
+                ) {
+                    return false;
+                }
+                let pj = b.proj(dp.proj_start);
+                if pj.kind == ir::PJ_INDEX_CONST || pj.kind == ir::PJ_INDEX_OP {
+                    let fslot = unbox.flat_slot[dp.base as usize];
+                    if fslot >= 0 && unbox.flat_kind[fslot as usize] == vm::RK_INT {
+                        dp_proj_kind = 3;
+                        dp_base = fslot as u8;
+                    } else {
+                        dp_proj_kind = 1;
+                        dp_base = dp.base as u8;
+                    }
+                    dst = VM_SCRATCH0;
+                } else if pj.kind == ir::PJ_FIELD {
+                    let ord = self.bc_struct_field(b, &dp, &pj);
+                    if ord < 0 {
+                        return false;
+                    }
+                    if unbox.sroa_base[dp.base as usize] != 0 && ord < unbox.sroa_nf[dp.base as usize] as i32 {
+                        let freg = unbox.sroa_base[dp.base as usize] + ord as u8;
+                        if prog.meta[freg as usize].kind != vm::RK_INT {
+                            return false;
+                        }
+                        dp_proj_kind = 0;
+                        dst = freg;
+                    } else {
+                        dp_proj_kind = 2;
+                        dp_base = dp.base as u8;
+                        dp_fld = ord as u8;
+                        dst = VM_SCRATCH0;
+                    }
+                } else {
+                    return false;
+                }
+            } else {
                 return false;
             }
-            dst = dp.base as u8;
         }
         let saved_code = prog.code.len();
         let saved_consts = prog.consts.len();
@@ -15054,8 +15384,10 @@ extend Interp {
         if !self.bc_scalar_op(
             b,
             prog,
+            unbox,
             b.oper_arg(t.args_start as usize),
             VM_SCRATCH0,
+            true,
             &mut r1,
             &mut k1,
             &mut bt1,
@@ -15074,8 +15406,10 @@ extend Interp {
             if !self.bc_scalar_op(
                 b,
                 prog,
+                unbox,
                 b.oper_arg((t.args_start + 1) as usize),
                 VM_SCRATCH1,
+                true,
                 &mut r2,
                 &mut k2,
                 &mut bt2,
@@ -15085,6 +15419,35 @@ extend Interp {
                 prog.consts.truncate(saved_consts);
                 prog.init_consts.truncate(saved_ic);
                 return false;
+            }
+        }
+        let mut dp_idx_r: u8 = 0;
+        if dp_proj_kind == 1 || dp_proj_kind == 3 {
+            let dp = b.place(dp_id);
+            let pj = b.proj(dp.proj_start);
+            if pj.kind == ir::PJ_INDEX_CONST {
+                dp_idx_r = Interp::bc_const_reg(prog, pj.data, VM_SCRATCH2);
+            } else {
+                let mut ik0: u8 = 0;
+                let mut ibt0 = BuiltinType::BT_COUNT;
+                let mut ity0 = TYPE_NONE;
+                if !self.bc_scalar_op(
+                    b,
+                    prog,
+                    unbox,
+                    pj.data,
+                    VM_SCRATCH2,
+                    false,
+                    &mut dp_idx_r,
+                    &mut ik0,
+                    &mut ibt0,
+                    &mut ity0,
+                ) || ik0 != vm::RK_INT {
+                    prog.code.truncate(saved_code);
+                    prog.consts.truncate(saved_consts);
+                    prog.init_consts.truncate(saved_ic);
+                    return false;
+                }
             }
         }
         let mut ref_slot: u32 = 0;
@@ -15111,6 +15474,17 @@ extend Interp {
             }
         }
         let ref_hi = ref_slot << 24;
+        let mut dp_flat_imm: u32 = 0;
+        if has_dst && dp_proj_kind == 3 && prog.code.len() == saved_code && saved_code > chunk_first_pc && dp_idx_r as u32 >= b.returns + b.args && dp_idx_r as usize < prog.n_locals as usize && b.local(
+            dp_idx_r,
+        ).dkind == ir::LK_NONE && (*read_cnt)[dp_idx_r as usize] == 1 {
+            let prev = prog.code[saved_code - 1];
+            if (prev & 63) as u8 == vm::OP_ASSERT && (prev >> 6 & 3) as u8 == 3 && (prev >> 8 & 0xFF) as u8 == dp_idx_r && (prev >> 24 & 3) as u8 == dp_base {
+                dp_idx_r = (prev >> 16 & 0xFF) as u8;
+                dp_flat_imm = 1;
+                prog.code.truncate(saved_code - 1);
+            }
+        }
         if has_dst {
             if op == FO_EX_WADD64 {
                 prog.code.push(vm::enc(vm::OP_WADD_64, 0, dst, r1, r2, ref_hi));
@@ -15184,6 +15558,15 @@ extend Interp {
                     );
                 }
             }
+            if dp_proj_kind == 1 {
+                prog.needs_env = true;
+                prog.code.push(vm::enc(vm::OP_IDX_SET, vm::RK_INT - 1, dp_base, dp_idx_r, VM_SCRATCH0, dp_id));
+            } else if dp_proj_kind == 2 {
+                prog.needs_env = true;
+                prog.code.push(vm::enc(vm::OP_FIELD_SET, vm::RK_INT - 1, dp_base, dp_fld, VM_SCRATCH0, dp_id));
+            } else if dp_proj_kind == 3 {
+                prog.code.push(vm::enc(vm::OP_FLAT_SET, dp_base, 0, dp_idx_r, VM_SCRATCH0, dp_flat_imm));
+            }
         }
         Interp::bc_emit_jmp(prog, fixups, t.t0, fallthrough);
         return true;
@@ -15193,6 +15576,7 @@ extend Interp {
         self: &mut Self,
         b: &ir::CoreBody,
         prog: &mut vm::BcProg,
+        unbox: &BcUnbox,
         bi: u32,
         t: &ir::Terminator,
         fixups: &mut Vector<u64>,
@@ -15244,12 +15628,26 @@ extend Interp {
         let has_dst = t.dests_len == 1;
         if has_dst {
             let dp = b.place(b.dest_arg(t.dests_start as usize));
-            if dp.proj_len != 0 || prog.meta[dp.base as usize].kind == vm::RK_BOXED {
+            if dp.proj_len == 0 {
+                if prog.meta[dp.base as usize].kind == vm::RK_BOXED {
+                    return false;
+                }
+                dst_reg = dp.base as u8;
+                dst_kind = prog.meta[dp.base as usize].kind;
+                dst_ty = dp.ty;
+            } else if dp.proj_len == 1 && unbox.sroa_base[dp.base as usize] != 0 {
+                let pj = b.proj(dp.proj_start);
+                let ord = self.bc_struct_field(b, &dp, &pj);
+                if ord < 0 || ord >= unbox.sroa_nf[dp.base as usize] as i32 {
+                    return false;
+                }
+                let freg = unbox.sroa_base[dp.base as usize] + ord as u8;
+                dst_reg = freg;
+                dst_kind = prog.meta[freg as usize].kind;
+                dst_ty = prog.meta[freg as usize].ty;
+            } else {
                 return false;
             }
-            dst_reg = dp.base as u8;
-            dst_kind = prog.meta[dp.base as usize].kind;
-            dst_ty = dp.ty;
         }
         let saved_code = prog.code.len();
         let saved_consts = prog.consts.len();
@@ -15279,8 +15677,10 @@ extend Interp {
             if !self.bc_scalar_op(
                 b,
                 prog,
+                unbox,
                 b.oper_arg(t.args_start as usize + i),
                 VM_SCRATCH0,
+                false,
                 &mut ar,
                 &mut ak,
                 &mut abt,
@@ -15303,14 +15703,153 @@ extend Interp {
         return true;
     }
 
+    // Whether opcode `op` writes a scalar result to register `dst` (bits 8..15) with no other write.
+    const fn bc_op_writes_dst(op: u8) bool {
+        return op == vm::OP_MOV || op == vm::OP_CONST_32 || op == vm::OP_CONST_POOL || op >= vm::OP_BOOL_NOT && op <= vm::OP_FCMP && op != vm::OP_JGE_U && op != vm::OP_FLAT_SET || op == vm::OP_IDX_GET || op == vm::OP_FIELD_GET;
+    }
+
     // Try to compile `ST_ASSIGN` statement `stmt_idx` to register bytecode; false emits fallback.
-    fn bc_try_stmt(self: &Self, b: &ir::CoreBody, prog: &mut vm::BcProg, stmt_idx: u32) bool {
+    fn bc_try_stmt(
+        self: &Self,
+        b: &ir::CoreBody,
+        prog: &mut vm::BcProg,
+        unbox: &BcUnbox,
+        stmt_idx: u32,
+        read_cnt: &[u32; 256],
+        chunk_first_pc: usize,
+    ) bool {
         let s = b.stmt(stmt_idx);
         let pl = b.place(s.place);
         let rv = b.rvalue(s.rvalue);
         let pw = self.pw();
-        // Store to array element or struct field: `arr[i] = scalar` or `st.f = scalar`.
-        if pl.proj_len == 1 && b.local(pl.base).storage != ir::LS_STATIC_REF && rv.kind == ir::RV_USE {
+        // Whole-aggregate initialization of an unboxed flat array or SROA struct.
+        if pl.proj_len == 0 && unbox.flat_slot[pl.base as usize] >= 0 {
+            let slot = unbox.flat_slot[pl.base as usize] as u8;
+            let fk = unbox.flat_kind[slot as usize];
+            let fbt = unbox.flat_bt[slot as usize];
+            let flen = unbox.flat_len[slot as usize];
+            let saved_code = prog.code.len();
+            let saved_consts = prog.consts.len();
+            let saved_ic = prog.init_consts.len();
+            if rv.kind == ir::RV_REPEAT {
+                let mut vr: u8 = 0;
+                let mut vk: u8 = 0;
+                let mut vbt = BuiltinType::BT_COUNT;
+                let mut vty = TYPE_NONE;
+                let mut cr: u8 = 0;
+                let mut ck: u8 = 0;
+                let mut cbt = BuiltinType::BT_COUNT;
+                let mut cty = TYPE_NONE;
+                if self.bc_scalar_op(b, prog, unbox, rv.a, VM_SCRATCH0, true, &mut vr, &mut vk, &mut vbt, &mut vty) && vk == fk && self.bc_scalar_op(
+                    b,
+                    prog,
+                    unbox,
+                    rv.b,
+                    VM_SCRATCH1,
+                    true,
+                    &mut cr,
+                    &mut ck,
+                    &mut cbt,
+                    &mut cty,
+                ) && ck == vm::RK_INT {
+                    if fk == vm::RK_INT && vbt != fbt {
+                        let bits = bt_bits(fbt, pw) as u32;
+                        let sgn = bt_signed(fbt) as u32;
+                        prog.code.push(vm::enc(vm::OP_CAST_INT, 0, VM_SCRATCH0, vr, 0, bits | sgn << 8));
+                        vr = VM_SCRATCH0;
+                    }
+                    prog.code.push(vm::enc(vm::OP_SYNC_OUT, 1, slot, vr, cr, flen));
+                    return true;
+                }
+            } else if rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_ARRAY && rv.b == flen {
+                prog.code.push(vm::enc(vm::OP_SYNC_OUT, 2, slot, 0, 0, flen));
+                let mut ok = true;
+                for k in 0..rv.b {
+                    let opid = b.oper_arg((rv.a + k) as usize);
+                    if opid == ir::IR_NONE {
+                        continue;
+                    }
+                    let mut vr: u8 = 0;
+                    let mut vk: u8 = 0;
+                    let mut vbt = BuiltinType::BT_COUNT;
+                    let mut vty = TYPE_NONE;
+                    if !self.bc_scalar_op(b, prog, unbox, opid, VM_SCRATCH1, true, &mut vr, &mut vk, &mut vbt, &mut vty) || vk != fk {
+                        ok = false;
+                        break;
+                    }
+                    if fk == vm::RK_INT && vbt != fbt {
+                        let bits = bt_bits(fbt, pw) as u32;
+                        let sgn = bt_signed(fbt) as u32;
+                        prog.code.push(vm::enc(vm::OP_CAST_INT, 0, VM_SCRATCH1, vr, 0, bits | sgn << 8));
+                        vr = VM_SCRATCH1;
+                    }
+                    let idx_r = Interp::bc_const_reg(prog, k, VM_SCRATCH0);
+                    prog.code.push(vm::enc(vm::OP_FLAT_SET, slot, 0, idx_r, vr, 0));
+                }
+                if ok {
+                    return true;
+                }
+            }
+            prog.code.truncate(saved_code);
+            prog.consts.truncate(saved_consts);
+            prog.init_consts.truncate(saved_ic);
+            return false;
+        }
+        if pl.proj_len == 0 && unbox.sroa_base[pl.base as usize] != 0 {
+            let base_reg = unbox.sroa_base[pl.base as usize];
+            let nf = unbox.sroa_nf[pl.base as usize] as u32;
+            let saved_code = prog.code.len();
+            let saved_consts = prog.consts.len();
+            let saved_ic = prog.init_consts.len();
+            if rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_STRUCT && rv.b == nf {
+                let mut ok = true;
+                for k in 0..nf {
+                    let freg = base_reg + k as u8;
+                    let fmeta = *prog.meta.at(freg as usize);
+                    let opid = b.oper_arg((rv.a + k) as usize);
+                    if opid == ir::IR_NONE {
+                        prog.code.push(vm::enc(vm::OP_CONST_32, 0, freg, 0, 0, 0));
+                        continue;
+                    }
+                    let mut sr: u8 = 0;
+                    let mut sk: u8 = 0;
+                    let mut sbt = BuiltinType::BT_COUNT;
+                    let mut sty = TYPE_NONE;
+                    if !self.bc_scalar_op(b, prog, unbox, opid, freg, true, &mut sr, &mut sk, &mut sbt, &mut sty) || sk != fmeta.kind {
+                        ok = false;
+                        break;
+                    }
+                    if fmeta.kind == vm::RK_INT && sbt != fmeta.bt {
+                        let bits = bt_bits(fmeta.bt, pw) as u32;
+                        let sgn = bt_signed(fmeta.bt) as u32;
+                        prog.code.push(vm::enc(vm::OP_CAST_INT, 0, freg, sr, 0, bits | sgn << 8));
+                    } else if sr != freg {
+                        prog.code.push(vm::enc(vm::OP_MOV, 0, freg, sr, 0, 0));
+                    }
+                }
+                if ok {
+                    return true;
+                }
+            }
+            prog.code.truncate(saved_code);
+            prog.consts.truncate(saved_consts);
+            prog.init_consts.truncate(saved_ic);
+            return false;
+        }
+        // Resolve SROA struct field destination straight into its scalar register so every scalar
+        // rvalue (RV_USE/RV_UNARY/RV_BINARY/RV_CAST + copy-coalescing) writes directly to it.
+        let mut sroa_dst: i32 = -1;
+        if pl.proj_len == 1 && unbox.sroa_base[pl.base as usize] != 0 {
+            let pj = b.proj(pl.proj_start);
+            if pj.kind == ir::PJ_FIELD {
+                let ord = self.bc_struct_field(b, &pl, &pj);
+                if ord >= 0 && ord < unbox.sroa_nf[pl.base as usize] as i32 {
+                    sroa_dst = unbox.sroa_base[pl.base as usize] + ord as u8;
+                }
+            }
+        }
+        // Store to array element or boxed struct field: `arr[i] = scalar` or `st.f = scalar`.
+        if sroa_dst < 0 && pl.proj_len == 1 && b.local(pl.base).storage != ir::LS_STATIC_REF && rv.kind == ir::RV_USE {
             let pj = b.proj(pl.proj_start);
             let mut dst_bt = BuiltinType::BT_COUNT;
             let dst_kind = if self.bt_of(b.module, pl.ty, &mut dst_bt) {
@@ -15338,7 +15877,7 @@ extend Interp {
             let mut vk: u8 = 0;
             let mut vbt = BuiltinType::BT_COUNT;
             let mut vty = TYPE_NONE;
-            if !self.bc_scalar_op(b, prog, rv.a, VM_SCRATCH1, &mut vr, &mut vk, &mut vbt, &mut vty) || vk != dst_kind {
+            if !self.bc_scalar_op(b, prog, unbox, rv.a, VM_SCRATCH1, true, &mut vr, &mut vk, &mut vbt, &mut vty) || vk != dst_kind {
                 prog.code.truncate(saved_code);
                 prog.consts.truncate(saved_consts);
                 prog.init_consts.truncate(saved_ic);
@@ -15352,7 +15891,18 @@ extend Interp {
                     let mut ik0: u8 = 0;
                     let mut ibt0 = BuiltinType::BT_COUNT;
                     let mut ity0 = TYPE_NONE;
-                    if !self.bc_scalar_op(b, prog, pj.data, VM_SCRATCH0, &mut ir0, &mut ik0, &mut ibt0, &mut ity0) || ik0 != vm::RK_INT {
+                    if !self.bc_scalar_op(
+                        b,
+                        prog,
+                        unbox,
+                        pj.data,
+                        VM_SCRATCH0,
+                        false,
+                        &mut ir0,
+                        &mut ik0,
+                        &mut ibt0,
+                        &mut ity0,
+                    ) || ik0 != vm::RK_INT {
                         prog.code.truncate(saved_code);
                         prog.consts.truncate(saved_consts);
                         prog.init_consts.truncate(saved_ic);
@@ -15360,15 +15910,40 @@ extend Interp {
                     }
                     ir0
                 };
-                prog.needs_env = true;
-                prog.code.push(vm::enc(vm::OP_IDX_SET, dst_kind - 1, pl.base as u8, idx_r, vr, stmt_idx));
+                let fslot = unbox.flat_slot[pl.base as usize];
+                if fslot >= 0 && unbox.flat_kind[fslot as usize] == dst_kind {
+                    if dst_kind == vm::RK_INT && vbt != unbox.flat_bt[fslot as usize] {
+                        let fbt = unbox.flat_bt[fslot as usize];
+                        let bits = bt_bits(fbt, pw) as u32;
+                        let sgn = bt_signed(fbt) as u32;
+                        prog.code.push(vm::enc(vm::OP_CAST_INT, 0, VM_SCRATCH1, vr, 0, bits | sgn << 8));
+                        vr = VM_SCRATCH1;
+                    }
+                    let mut fused = false;
+                    if prog.code.len() == saved_code && saved_code > chunk_first_pc && idx_r as u32 >= b.returns + b.args && idx_r as usize < prog.n_locals as usize && b.local(
+                        idx_r,
+                    ).dkind == ir::LK_NONE && (*read_cnt)[idx_r as usize] == 1 {
+                        let prev = prog.code[saved_code - 1];
+                        if (prev & 63) as u8 == vm::OP_ASSERT && (prev >> 6 & 3) as u8 == 3 && (prev >> 8 & 0xFF) as u8 == idx_r && (prev >> 24 & 3) as u8 == fslot as u8 {
+                            let orig_idx = (prev >> 16 & 0xFF) as u8;
+                            prog.code.set(saved_code - 1, vm::enc(vm::OP_FLAT_SET, fslot as u8, 0, orig_idx, vr, 1));
+                            fused = true;
+                        }
+                    }
+                    if !fused {
+                        prog.code.push(vm::enc(vm::OP_FLAT_SET, fslot as u8, 0, idx_r, vr, 0));
+                    }
+                } else {
+                    prog.needs_env = true;
+                    prog.code.push(vm::enc(vm::OP_IDX_SET, dst_kind - 1, pl.base as u8, idx_r, vr, s.place));
+                }
                 return true;
             }
             if pj.kind == ir::PJ_FIELD {
                 let ord = self.bc_struct_field(b, &pl, &pj);
                 if ord >= 0 {
                     prog.needs_env = true;
-                    prog.code.push(vm::enc(vm::OP_FIELD_SET, dst_kind - 1, pl.base as u8, ord as u8, vr, stmt_idx));
+                    prog.code.push(vm::enc(vm::OP_FIELD_SET, dst_kind - 1, pl.base as u8, ord as u8, vr, s.place));
                     return true;
                 }
             }
@@ -15377,70 +15952,29 @@ extend Interp {
             prog.init_consts.truncate(saved_ic);
             return false;
         }
-        if pl.proj_len != 0 {
+        if sroa_dst < 0 && pl.proj_len != 0 {
             return false;
         }
-        let dmeta = *prog.meta.at(pl.base as usize);
+        let dst = if sroa_dst >= 0 {
+            sroa_dst as u8
+        } else {
+            pl.base as u8
+        };
+        let dmeta = *prog.meta.at(dst as usize);
         if dmeta.kind == vm::RK_BOXED {
             return false;
         }
-        let dst = pl.base as u8;
         let saved_code = prog.code.len();
         let saved_consts = prog.consts.len();
         let saved_ic = prog.init_consts.len();
 
         if rv.kind == ir::RV_USE {
             let op = b.operand(rv.a);
-            // Fast array element or struct field load into an unboxed scalar local.
-            if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && b.place(op.data).proj_len == 1 {
-                let spl = b.place(op.data);
-                if b.local(spl.base).storage != ir::LS_STATIC_REF {
-                    let pj = b.proj(spl.proj_start);
-                    if pj.kind == ir::PJ_INDEX_CONST || pj.kind == ir::PJ_INDEX_OP {
-                        let idx_r = if pj.kind == ir::PJ_INDEX_CONST {
-                            Interp::bc_const_reg(prog, pj.data, VM_SCRATCH0)
-                        } else {
-                            let mut ir0: u8 = 0;
-                            let mut ik0: u8 = 0;
-                            let mut ibt0 = BuiltinType::BT_COUNT;
-                            let mut ity0 = TYPE_NONE;
-                            if !self.bc_scalar_op(
-                                b,
-                                prog,
-                                pj.data,
-                                VM_SCRATCH0,
-                                &mut ir0,
-                                &mut ik0,
-                                &mut ibt0,
-                                &mut ity0,
-                            ) || ik0 != vm::RK_INT {
-                                prog.code.truncate(saved_code);
-                                prog.consts.truncate(saved_consts);
-                                prog.init_consts.truncate(saved_ic);
-                                return false;
-                            }
-                            ir0
-                        };
-                        prog.needs_env = true;
-                        prog.code.push(vm::enc(vm::OP_IDX_GET, 0, dst, spl.base as u8, idx_r, stmt_idx));
-                        return true;
-                    }
-                    if pj.kind == ir::PJ_FIELD {
-                        let ord = self.bc_struct_field(b, &spl, &pj);
-                        if ord >= 0 {
-                            prog.needs_env = true;
-                            prog.code.push(vm::enc(vm::OP_FIELD_GET, 0, dst, spl.base as u8, ord as u8, stmt_idx));
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            }
             // Scalar constant direct load into `dst` (avoids burning an init_consts slot for inline 32-bit ints).
             if op.kind == ir::OP_CONST {
                 let c = b.constant(op.data);
                 if c.kind == ir::CK_BOOL && dmeta.kind == vm::RK_BOOL {
-                    prog.code.push(vm::enc(vm::OP_CONST_U32, 0, dst, 0, 0, (c.val != 0) as u32));
+                    prog.code.push(vm::enc(vm::OP_CONST_32, 0, dst, 0, 0, (c.val != 0) as u32));
                     return true;
                 }
                 if c.kind == ir::CK_INT && dmeta.kind == vm::RK_INT {
@@ -15458,9 +15992,9 @@ extend Interp {
                         }
                     }
                     if iv >= -2147483648i64 && iv <= 2147483647i64 {
-                        prog.code.push(vm::enc(vm::OP_CONST_I32, 0, dst, 0, 0, (iv as i32) as u32));
+                        prog.code.push(vm::enc(vm::OP_CONST_32, 1, dst, 0, 0, (iv as i32) as u32));
                     } else if iv >= 0 && iv as u64 <= 0xFFFFFFFFu64 {
-                        prog.code.push(vm::enc(vm::OP_CONST_U32, 0, dst, 0, 0, iv as u32));
+                        prog.code.push(vm::enc(vm::OP_CONST_32, 0, dst, 0, 0, iv as u32));
                     } else {
                         let sr = Interp::bc_const_reg(prog, iv as u64, dst);
                         if sr != dst {
@@ -15474,9 +16008,42 @@ extend Interp {
             let mut sk: u8 = 0;
             let mut sbt = BuiltinType::BT_COUNT;
             let mut sty = TYPE_NONE;
-            if self.bc_scalar_op(b, prog, rv.a, dst, &mut sr, &mut sk, &mut sbt, &mut sty) && sk == dmeta.kind {
+            if self.bc_scalar_op(b, prog, unbox, rv.a, dst, true, &mut sr, &mut sk, &mut sbt, &mut sty) && sk == dmeta.kind {
+                if sr == dst && prog.code.len() == saved_code + 1 && saved_code > chunk_first_pc {
+                    let cur = prog.code[saved_code];
+                    if (cur & 63) as u8 == vm::OP_FLAT_GET {
+                        let slot = (cur >> 6 & 3) as u8;
+                        let idx_r = (cur >> 16 & 0xFF) as u8;
+                        if idx_r as u32 >= b.returns + b.args && idx_r as usize < prog.n_locals as usize && b.local(
+                            idx_r,
+                        ).dkind == ir::LK_NONE && (*read_cnt)[idx_r as usize] == 1 {
+                            let prev = prog.code[saved_code - 1];
+                            if (prev & 63) as u8 == vm::OP_ASSERT && (prev >> 6 & 3) as u8 == 3 && (prev >> 8 & 0xFF) as u8 == idx_r && (prev >> 24 & 3) as u8 == slot {
+                                let orig_idx = (prev >> 16 & 0xFF) as u8;
+                                prog.code.set(saved_code - 1, vm::enc(vm::OP_FLAT_GET, slot, dst, orig_idx, 0, 1));
+                                prog.code.truncate(saved_code);
+                            }
+                        }
+                    }
+                }
                 if sr != dst {
-                    prog.code.push(vm::enc(vm::OP_MOV, 0, dst, sr, 0, 0));
+                    // Copy-coalescing: if `sr` is a single-use compiler temp just produced by the
+                    // immediately preceding instruction in this chunk, retarget that instruction to `dst`.
+                    let mut coalesced = false;
+                    if prog.code.len() == saved_code && saved_code > chunk_first_pc && sr as u32 >= b.returns + b.args && sr as usize < prog.n_locals as usize && b.local(
+                        sr,
+                    ).dkind == ir::LK_NONE && (*read_cnt)[sr as usize] == 1 {
+                        let prev = prog.code[saved_code - 1];
+                        let pop = (prev & 63) as u8;
+                        let pdst = (prev >> 8 & 0xFF) as u8;
+                        if pdst == sr && Interp::bc_op_writes_dst(pop) {
+                            prog.code.set(saved_code - 1, prev & ~0xFF00u64 | dst as u64 << 8);
+                            coalesced = true;
+                        }
+                    }
+                    if !coalesced {
+                        prog.code.push(vm::enc(vm::OP_MOV, 0, dst, sr, 0, 0));
+                    }
                 }
                 return true;
             }
@@ -15491,7 +16058,7 @@ extend Interp {
             let mut sk: u8 = 0;
             let mut sbt = BuiltinType::BT_COUNT;
             let mut sty = TYPE_NONE;
-            if !self.bc_scalar_op(b, prog, rv.a, VM_SCRATCH0, &mut sr, &mut sk, &mut sbt, &mut sty) {
+            if !self.bc_scalar_op(b, prog, unbox, rv.a, VM_SCRATCH0, true, &mut sr, &mut sk, &mut sbt, &mut sty) {
                 prog.code.truncate(saved_code);
                 prog.consts.truncate(saved_consts);
                 prog.init_consts.truncate(saved_ic);
@@ -15532,7 +16099,7 @@ extend Interp {
             let mut sk: u8 = 0;
             let mut sbt = BuiltinType::BT_COUNT;
             let mut sty = TYPE_NONE;
-            if !self.bc_scalar_op(b, prog, rv.a, VM_SCRATCH0, &mut sr, &mut sk, &mut sbt, &mut sty) {
+            if !self.bc_scalar_op(b, prog, unbox, rv.a, VM_SCRATCH0, true, &mut sr, &mut sk, &mut sbt, &mut sty) {
                 prog.code.truncate(saved_code);
                 prog.consts.truncate(saved_consts);
                 prog.init_consts.truncate(saved_ic);
@@ -15550,12 +16117,12 @@ extend Interp {
                     let dst_f32 = (tb == BuiltinType::BT_F32) as u8;
                     if sk == vm::RK_INT && bt_fixed_int(sbt) {
                         let sub = bt_unsigned(sbt) as u8 | dst_f32 << 1;
-                        prog.code.push(vm::enc(vm::OP_INT_TO_FLOAT, sub, dst, sr, 0, 0));
+                        prog.code.push(vm::enc(vm::OP_TO_FLOAT, sub, dst, sr, 0, 0));
                         return true;
                     }
                     if sk == vm::RK_F64 || sk == vm::RK_F32 {
                         let src_f32 = (sk == vm::RK_F32) as u8;
-                        prog.code.push(vm::enc(vm::OP_FLOAT_TO_FLOAT, src_f32 | dst_f32 << 1, dst, sr, 0, 0));
+                        prog.code.push(vm::enc(vm::OP_TO_FLOAT, src_f32 | dst_f32 << 1, dst, sr, 0, 1));
                         return true;
                     }
                 }
@@ -15575,11 +16142,13 @@ extend Interp {
             let mut k2: u8 = 0;
             let mut bt2 = BuiltinType::BT_COUNT;
             let mut ty2 = TYPE_NONE;
-            if !self.bc_scalar_op(b, prog, rv.a, VM_SCRATCH0, &mut r1, &mut k1, &mut bt1, &mut ty1) || !self.bc_scalar_op(
+            if !self.bc_scalar_op(b, prog, unbox, rv.a, VM_SCRATCH0, true, &mut r1, &mut k1, &mut bt1, &mut ty1) || !self.bc_scalar_op(
                 b,
                 prog,
+                unbox,
                 rv.b,
                 VM_SCRATCH1,
+                true,
                 &mut r2,
                 &mut k2,
                 &mut bt2,
@@ -15745,15 +16314,76 @@ extend Interp {
                                 prog.code.push(vm::enc(vm::OP_ARITH_NARROW, sub, dst, r1, r2, bits | sgn as u32 << 8));
                                 return true;
                             } else if tok2 == TokenType::Slash {
-                                prog.code.push(vm::enc(pick(sgn, vm::OP_DIV_S, vm::OP_DIV_U), 0, dst, r1, r2, bits));
+                                prog.code.push(vm::enc(vm::OP_DIV, sgn as u8, dst, r1, r2, bits));
                                 return true;
                             } else if tok2 == TokenType::Percent {
-                                prog.code.push(vm::enc(pick(sgn, vm::OP_REM_S, vm::OP_REM_U), 0, dst, r1, r2, bits));
+                                prog.code.push(vm::enc(vm::OP_REM, sgn as u8, dst, r1, r2, bits));
                                 return true;
                             }
                         }
                     }
                 }
+            }
+            prog.code.truncate(saved_code);
+            prog.consts.truncate(saved_consts);
+            prog.init_consts.truncate(saved_ic);
+            return false;
+        }
+
+        if rv.kind == ir::RV_LEN && dmeta.kind == vm::RK_INT {
+            let lpl = b.place(rv.a);
+            if lpl.proj_len == 0 && lpl.base as usize < 256 && unbox.flat_slot[lpl.base as usize] >= 0 {
+                let slot = unbox.flat_slot[lpl.base as usize] as u8;
+                prog.code.push(vm::enc(vm::OP_ASSERT, 2, dst, slot, 0, 0));
+                return true;
+            }
+            return false;
+        }
+
+        if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_BOUNDS || rv.c == ir::IN_BOUNDS_PROVEN) && rv.item.node != ir::CHECK_LANES && rv.b == 2 && dmeta.kind == vm::RK_INT {
+            let mut r1: u8 = 0;
+            let mut k1: u8 = 0;
+            let mut bt1 = BuiltinType::BT_COUNT;
+            let mut ty1 = TYPE_NONE;
+            let mut r2: u8 = 0;
+            let mut k2: u8 = 0;
+            let mut bt2 = BuiltinType::BT_COUNT;
+            let mut ty2 = TYPE_NONE;
+            if self.bc_scalar_op(
+                b,
+                prog,
+                unbox,
+                b.oper_arg(rv.a as usize),
+                VM_SCRATCH0,
+                true,
+                &mut r1,
+                &mut k1,
+                &mut bt1,
+                &mut ty1,
+            ) && self.bc_scalar_op(
+                b,
+                prog,
+                unbox,
+                b.oper_arg((rv.a + 1) as usize),
+                VM_SCRATCH1,
+                true,
+                &mut r2,
+                &mut k2,
+                &mut bt2,
+                &mut ty2,
+            ) && k1 == vm::RK_INT && k2 == vm::RK_INT {
+                if prog.code.len() == saved_code && saved_code > chunk_first_pc && r2 as u32 >= b.returns + b.args && r2 as usize < prog.n_locals as usize && b.local(
+                    r2,
+                ).dkind == ir::LK_NONE && (*read_cnt)[r2 as usize] == 1 {
+                    let prev = prog.code[saved_code - 1];
+                    if (prev & 63) as u8 == vm::OP_ASSERT && (prev >> 6 & 3) as u8 == 2 && (prev >> 8 & 0xFF) as u8 == r2 {
+                        let slot = (prev >> 16 & 3) as u8;
+                        prog.code.set(saved_code - 1, vm::enc(vm::OP_ASSERT, 3, dst, r1, slot, 0));
+                        return true;
+                    }
+                }
+                prog.code.push(vm::enc(vm::OP_ASSERT, 1, dst, r1, r2, 0));
+                return true;
             }
             prog.code.truncate(saved_code);
             prog.consts.truncate(saved_consts);
@@ -15767,25 +16397,377 @@ extend Interp {
         return false;
     }
 
-    // Compile `CoreBody` `b` into a register bytecode program `vm::BcProg`.
-    fn bc_compile(self: &mut Self, b: &ir::CoreBody) vm::BcProg {
+    fn bc_count_place(b: &ir::CoreBody, pid: ir::PlaceId, incl_base: bool, cnt: &mut [u32; 256]) {
+        let pl = b.place(pid);
+        if (incl_base || pl.proj_len != 0) && pl.base as usize < 256 {
+            (*cnt)[pl.base as usize] += 1;
+        }
+        for i in 0..pl.proj_len {
+            let pj = b.proj(pl.proj_start + i);
+            if pj.kind == ir::PJ_INDEX_OP {
+                Interp::bc_count_op(b, pj.data, cnt);
+            }
+        }
+    }
+
+    fn bc_count_op(b: &ir::CoreBody, opid: ir::OperandId, cnt: &mut [u32; 256]) {
+        if opid == ir::IR_NONE {
+            return;
+        }
+        let op = b.operand(opid);
+        if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
+            Interp::bc_count_place(b, op.data, true, cnt);
+        }
+    }
+
+    fn bc_count_rv(b: &ir::CoreBody, rid: ir::RvalueId, cnt: &mut [u32; 256]) {
+        let rv = b.rvalue(rid);
+        if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_DYN {
+            Interp::bc_count_op(b, rv.a, cnt);
+        } else if rv.kind == ir::RV_BINARY || rv.kind == ir::RV_REPEAT {
+            Interp::bc_count_op(b, rv.a, cnt);
+            Interp::bc_count_op(b, rv.b, cnt);
+        } else if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT {
+            Interp::bc_count_place(b, rv.a, true, cnt);
+        } else if rv.kind == ir::RV_SLICE {
+            Interp::bc_count_place(b, rv.a, true, cnt);
+            Interp::bc_count_op(b, rv.b, cnt);
+            if rv.item.node != ir::IR_NONE {
+                Interp::bc_count_op(b, rv.item.node, cnt);
+            }
+        } else if ir::has_op_range(&rv) {
+            for k in 0..rv.b {
+                Interp::bc_count_op(b, b.oper_arg((rv.a + k) as usize), cnt);
+            }
+        }
+    }
+
+    fn bc_place_uses_local(b: &ir::CoreBody, pid: ir::PlaceId, target: u32) bool {
+        let pl = b.place(pid);
+        if pl.base == target {
+            return true;
+        }
+        for i in 0..pl.proj_len {
+            let pj = b.proj(pl.proj_start + i);
+            if pj.kind == ir::PJ_INDEX_OP && Interp::bc_op_uses_local(b, pj.data, target) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn bc_op_uses_local(b: &ir::CoreBody, opid: ir::OperandId, target: u32) bool {
+        if opid == ir::IR_NONE {
+            return false;
+        }
+        let op = b.operand(opid);
+        if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
+            return Interp::bc_place_uses_local(b, op.data, target);
+        }
+        return false;
+    }
+
+    fn bc_rv_uses_local(b: &ir::CoreBody, rid: ir::RvalueId, target: u32) bool {
+        let rv = b.rvalue(rid);
+        if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_DYN {
+            return Interp::bc_op_uses_local(b, rv.a, target);
+        }
+        if rv.kind == ir::RV_BINARY || rv.kind == ir::RV_REPEAT {
+            return Interp::bc_op_uses_local(b, rv.a, target) || Interp::bc_op_uses_local(b, rv.b, target);
+        }
+        if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT {
+            return Interp::bc_place_uses_local(b, rv.a, target);
+        }
+        if rv.kind == ir::RV_SLICE {
+            if Interp::bc_place_uses_local(b, rv.a, target) || Interp::bc_op_uses_local(b, rv.b, target) {
+                return true;
+            }
+            return rv.item.node != ir::IR_NONE && Interp::bc_op_uses_local(b, rv.item.node, target);
+        }
+        if ir::has_op_range(&rv) {
+            for k in 0..rv.b {
+                if Interp::bc_op_uses_local(b, b.oper_arg((rv.a + k) as usize), target) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn bc_block_uses_local(b: &ir::CoreBody, bi: u32, max_si: u32, check_term: bool, target: u32) bool {
+        let bb = b.block(bi);
+        let lim = pick(max_si < bb.stmt_len, max_si, bb.stmt_len);
+        for si in 0..lim {
+            let s = b.stmt(bb.stmt_start + si);
+            if s.kind != ir::ST_ASSIGN {
+                continue;
+            }
+            if Interp::bc_place_uses_local(b, s.place, target) || Interp::bc_rv_uses_local(b, s.rvalue, target) {
+                return true;
+            }
+        }
+        if !check_term {
+            return false;
+        }
+        let t = bb.term;
+        if t.kind == ir::TM_SWITCH || t.kind == ir::TM_ASSERT {
+            return Interp::bc_op_uses_local(b, t.a, target);
+        }
+        if t.kind == ir::TM_CALL {
+            if t.callee.node == NODE_NONE && Interp::bc_op_uses_local(b, t.a, target) {
+                return true;
+            }
+            for ai in 0..t.args_len as usize {
+                if Interp::bc_op_uses_local(b, b.oper_arg(t.args_start as usize + ai), target) {
+                    return true;
+                }
+            }
+            for di in 0..t.dests_len as usize {
+                if Interp::bc_place_uses_local(b, b.dest_arg(t.dests_start as usize + di), target) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Verify that `init_blk` (at statement `init_si`) strictly dominates every read/write of `li`.
+    fn bc_sroa_init_dominates(b: &ir::CoreBody, skip_bits: &Vector<u64>, li: u32, init_blk: u32, init_si: u32) bool {
+        if Interp::bc_block_uses_local(b, init_blk, init_si, false, li) {
+            return false;
+        }
+        if b.entry == init_blk {
+            return true;
+        }
+        let nb = b.blocks_len() as u32;
+        let mut vis = Vector::<u8>::new();
+        vis.resize_default(nb as usize);
+        let mut stk = Vector::<u32>::new();
+        vis.set(b.entry as usize, 1);
+        stk.push(b.entry);
+        while stk.len() != 0 {
+            let u = stk.pop().unwrap();
+            if u == init_blk {
+                continue;
+            }
+            if skip_bits.len() != 0 && ir::in_blocks(skip_bits, u) {
+                continue;
+            }
+            let bb = b.block(u);
+            if Interp::bc_block_uses_local(b, u, bb.stmt_len, true, li) {
+                return false;
+            }
+            let t = bb.term;
+            if t.kind == ir::TM_GOTO || t.kind == ir::TM_DROP || t.kind == ir::TM_ASSERT || t.kind == ir::TM_CALL {
+                if t.t0 < nb && vis[t.t0 as usize] == 0 {
+                    vis.set(t.t0 as usize, 1);
+                    stk.push(t.t0);
+                }
+            } else if t.kind == ir::TM_SWITCH {
+                if t.t0 < nb && vis[t.t0 as usize] == 0 {
+                    vis.set(t.t0 as usize, 1);
+                    stk.push(t.t0);
+                }
+                for k in 0..t.sw_len {
+                    let tgt = (b.switch_pair((t.sw_start + k) as usize) & 0xFFFFFFFFu64) as u32;
+                    if tgt < nb && vis[tgt as usize] == 0 {
+                        vis.set(tgt as usize, 1);
+                        stk.push(tgt);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    fn bc_check_unbox_place(self: &Self, b: &ir::CoreBody, pid: ir::PlaceId, cand_kind: &mut [u8; 256]) {
+        let pl = b.place(pid);
+        if pl.base as usize < 256 {
+            let ck = (*cand_kind)[pl.base as usize];
+            if ck == 1 {
+                if pl.proj_len != 1 {
+                    (*cand_kind)[pl.base as usize] = 0;
+                } else {
+                    let pj = b.proj(pl.proj_start);
+                    if pj.kind != ir::PJ_INDEX_CONST && pj.kind != ir::PJ_INDEX_OP {
+                        (*cand_kind)[pl.base as usize] = 0;
+                    }
+                }
+            } else if ck == 2 {
+                if pl.proj_len != 1 {
+                    (*cand_kind)[pl.base as usize] = 0;
+                } else {
+                    let pj = b.proj(pl.proj_start);
+                    if pj.kind != ir::PJ_FIELD || self.bc_struct_field(b, &pl, &pj) < 0 {
+                        (*cand_kind)[pl.base as usize] = 0;
+                    }
+                }
+            }
+        }
+        for i in 0..pl.proj_len {
+            let pj = b.proj(pl.proj_start + i);
+            if pj.kind == ir::PJ_INDEX_OP {
+                self.bc_check_unbox_op(b, pj.data, cand_kind);
+            }
+        }
+    }
+
+    fn bc_check_unbox_op(self: &Self, b: &ir::CoreBody, opid: ir::OperandId, cand_kind: &mut [u8; 256]) {
+        if opid == ir::IR_NONE {
+            return;
+        }
+        let op = b.operand(opid);
+        if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
+            self.bc_check_unbox_place(b, op.data, cand_kind);
+        }
+    }
+
+    fn bc_check_unbox_rv(self: &Self, b: &ir::CoreBody, rid: ir::RvalueId, cand_kind: &mut [u8; 256]) {
+        let rv = b.rvalue(rid);
+        if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_DYN {
+            self.bc_check_unbox_op(b, rv.a, cand_kind);
+        } else if rv.kind == ir::RV_BINARY || rv.kind == ir::RV_REPEAT {
+            self.bc_check_unbox_op(b, rv.a, cand_kind);
+            self.bc_check_unbox_op(b, rv.b, cand_kind);
+        } else if rv.kind == ir::RV_LEN {
+            let pl = b.place(rv.a);
+            if pl.base as usize < 256 && !(pl.proj_len == 0 && (*cand_kind)[pl.base as usize] == 1) {
+                (*cand_kind)[pl.base as usize] = 0;
+            }
+            for i in 0..pl.proj_len {
+                let pj = b.proj(pl.proj_start + i);
+                if pj.kind == ir::PJ_INDEX_OP {
+                    self.bc_check_unbox_op(b, pj.data, cand_kind);
+                }
+            }
+        } else if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_DISCRIMINANT {
+            let pl = b.place(rv.a);
+            if pl.base as usize < 256 {
+                (*cand_kind)[pl.base as usize] = 0;
+            }
+            for i in 0..pl.proj_len {
+                let pj = b.proj(pl.proj_start + i);
+                if pj.kind == ir::PJ_INDEX_OP {
+                    self.bc_check_unbox_op(b, pj.data, cand_kind);
+                }
+            }
+        } else if rv.kind == ir::RV_SLICE {
+            let pl = b.place(rv.a);
+            if pl.base as usize < 256 {
+                (*cand_kind)[pl.base as usize] = 0;
+            }
+            self.bc_check_unbox_op(b, rv.b, cand_kind);
+            if rv.item.node != ir::IR_NONE {
+                self.bc_check_unbox_op(b, rv.item.node, cand_kind);
+            }
+        } else if ir::has_op_range(&rv) {
+            for k in 0..rv.b {
+                self.bc_check_unbox_op(b, b.oper_arg((rv.a + k) as usize), cand_kind);
+            }
+        }
+    }
+
+    fn bc_place_touches_unbox(b: &ir::CoreBody, unbox: &BcUnbox, pid: ir::PlaceId) bool {
+        let pl = b.place(pid);
+        if pl.base as usize < 256 && (unbox.flat_slot[pl.base as usize] >= 0 || unbox.sroa_base[pl.base as usize] != 0) {
+            return true;
+        }
+        for i in 0..pl.proj_len {
+            let pj = b.proj(pl.proj_start + i);
+            if pj.kind == ir::PJ_INDEX_OP && Interp::bc_op_touches_unbox(b, unbox, pj.data) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn bc_op_touches_unbox(b: &ir::CoreBody, unbox: &BcUnbox, opid: ir::OperandId) bool {
+        if opid == ir::IR_NONE {
+            return false;
+        }
+        let op = b.operand(opid);
+        if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
+            return Interp::bc_place_touches_unbox(b, unbox, op.data);
+        }
+        return false;
+    }
+
+    fn bc_rv_touches_unbox(b: &ir::CoreBody, unbox: &BcUnbox, rid: ir::RvalueId) bool {
+        let rv = b.rvalue(rid);
+        if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_DYN {
+            return Interp::bc_op_touches_unbox(b, unbox, rv.a);
+        }
+        if rv.kind == ir::RV_BINARY || rv.kind == ir::RV_REPEAT {
+            return Interp::bc_op_touches_unbox(b, unbox, rv.a) || Interp::bc_op_touches_unbox(b, unbox, rv.b);
+        }
+        if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT {
+            return Interp::bc_place_touches_unbox(b, unbox, rv.a);
+        }
+        if rv.kind == ir::RV_SLICE {
+            if Interp::bc_place_touches_unbox(b, unbox, rv.a) || Interp::bc_op_touches_unbox(b, unbox, rv.b) {
+                return true;
+            }
+            return rv.item.node != ir::IR_NONE && Interp::bc_op_touches_unbox(b, unbox, rv.item.node);
+        }
+        if ir::has_op_range(&rv) {
+            for k in 0..rv.b {
+                if Interp::bc_op_touches_unbox(b, unbox, b.oper_arg((rv.a + k) as usize)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Compile `CoreBody` `b` into a register bytecode program `vm::BcProg`. When `prove_mode` is
+    // true (`@prove_exhaustive`), ghost, `panics if`, and `decreases` contract chains are bypassed
+    // at compile time while active `requires`/`ensures`/`invariant`/`assert` checks execute.
+    fn bc_compile(self: &mut Self, b: &ir::CoreBody, prove_mode: bool) vm::BcProg {
+        let mut escaped = false;
+        let prog = self.bc_compile_inner(b, prove_mode, true, &mut escaped);
+        if escaped {
+            let mut escaped2 = false;
+            return self.bc_compile_inner(b, prove_mode, false, &mut escaped2);
+        }
+        return prog;
+    }
+
+    fn bc_compile_inner(self: &mut Self, b: &ir::CoreBody, prove_mode: bool, allow_unbox: bool, escaped: &mut bool) vm::BcProg {
         let mut prog = vm::BcProg::new();
         let nl = b.locals_len();
         let nb = b.blocks_len();
         prog.n_locals = nl as u32;
+        prog.n_regs = nl as u32;
         prog.n_returns = b.returns;
         prog.n_args = b.args;
         prog.has_loop = bc_has_back_edge(b);
 
-        // Pass 1: find every local whose address may be taken (RV_REF, RV_ADDR, RV_SLICE, or autoref call).
+        let mut skip_bits = Vector::<u64>::new();
+        if prove_mode && b.contracts.len() != 0 {
+            skip_bits = ir_ct::ghost_blocks(b, true, false);
+        }
+
+        // Pass 1: find address-taken locals and count reads per local (for single-use temp coalescing
+        // and fused compare-and-branch lowering).
         let mut addr_taken: [bool; 256] = [false; 256];
+        let mut read_cnt: [u32; 256] = [0u32; 256];
+        for ri in 0..b.returns as usize {
+            if ri < 256 {
+                read_cnt[ri] += 1;
+            }
+        }
         for bi in 0..nb as u32 {
+            if skip_bits.len() != 0 && ir::in_blocks(&skip_bits, bi) {
+                continue;
+            }
             let bb = b.block(bi);
             for si in 0..bb.stmt_len {
                 let s = b.stmt(bb.stmt_start + si);
                 if s.kind != ir::ST_ASSIGN {
                     continue;
                 }
+                Interp::bc_count_place(b, s.place, false, &mut read_cnt);
+                Interp::bc_count_rv(b, s.rvalue, &mut read_cnt);
                 let rv = b.rvalue(s.rvalue);
                 if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_SLICE {
                     let base = b.place(rv.a).base as usize;
@@ -15795,7 +16777,20 @@ extend Interp {
                 }
             }
             let t = bb.term;
-            if t.kind == ir::TM_CALL {
+            if t.kind == ir::TM_SWITCH || t.kind == ir::TM_ASSERT {
+                Interp::bc_count_op(b, t.a, &mut read_cnt);
+            } else if t.kind == ir::TM_DROP && t.a != ir::IR_NONE {
+                Interp::bc_count_place(b, t.a, true, &mut read_cnt);
+            } else if t.kind == ir::TM_CALL {
+                if t.callee.node == NODE_NONE {
+                    Interp::bc_count_op(b, t.a, &mut read_cnt);
+                }
+                for ai in 0..t.args_len as usize {
+                    Interp::bc_count_op(b, b.oper_arg(t.args_start as usize + ai), &mut read_cnt);
+                }
+                for di in 0..t.dests_len as usize {
+                    Interp::bc_count_place(b, b.dest_arg(t.dests_start as usize + di), false, &mut read_cnt);
+                }
                 let direct_fn = t.callee.node != NODE_NONE && !Ast::in_body(t.callee.node) && t.iface == TYPE_NONE;
                 for ai in 0..t.args_len as usize {
                     let op = b.operand(b.oper_arg(t.args_start as usize + ai));
@@ -15831,7 +16826,219 @@ extend Interp {
             }
         }
 
-        // Pass 2: classify every local into RK_INT / RK_BOOL / RK_F64 / RK_F32 / RK_BOXED.
+        // Pass 1b: detect non-escaping local fixed-size scalar arrays (flat u64 backing) and
+        // non-escaping local scalar structs (SROA into dedicated scalar registers).
+        let mut unbox = BcUnbox {
+            sroa_base: [0u8; 256],
+            sroa_nf: [0u8; 256],
+            flat_slot: [-1i8; 256],
+            flat_kind: [0u8; 4],
+            flat_bt: [BuiltinType::BT_COUNT; 4],
+            flat_len: [0u32; 4],
+        };
+        let mut cand_kind: [u8; 256] = [0u8; 256]; // 1: flat array, 2: SROA struct
+        let mut cand_arr_len: [u32; 256] = [0u32; 256];
+        let mut cand_arr_rk: [u8; 256] = [0u8; 256];
+        let mut cand_arr_bt: [BuiltinType; 256] = [BuiltinType::BT_COUNT; 256];
+        let mut cand_nf: [u8; 256] = [0u8; 256];
+        let mut cand_dm: [ModuleId; 256] = [0u16; 256];
+        let mut cand_dn: [NodeId; 256] = [NODE_NONE; 256];
+        let mut any_cand = false;
+        if allow_unbox && nl < VM_SCRATCH2 as usize {
+            let first_local = (b.returns + b.args) as usize;
+            for li in first_local..nl {
+                let lc = b.local(li as u32);
+                if addr_taken[li] || lc.storage == ir::LS_STATIC_REF || lc.ty == TYPE_NONE || self.ref_like(
+                    b.module,
+                    lc.ty,
+                ) {
+                    continue;
+                }
+                let mut rm: ModuleId = 0;
+                let mut rt = TYPE_NONE;
+                if !self.rty(b.module, lc.ty, &mut rm, &mut rt) {
+                    continue;
+                }
+                let y = *(unsafe &*self.p().module_ast_const(rm)).type_at(rt);
+                if y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() {
+                    let alen = y.as_data.arr.len;
+                    if alen >= 1 && alen <= 65536 && !self.ref_like(rm, y.as_data.arr.elem) {
+                        let mut ebt = BuiltinType::BT_COUNT;
+                        if self.bt_of(rm, y.as_data.arr.elem, &mut ebt) {
+                            let erk = if bt_fixed_int(ebt) {
+                                vm::RK_INT
+                            } else if ebt == BuiltinType::BT_BOOL {
+                                vm::RK_BOOL
+                            } else if ebt == BuiltinType::BT_F32 {
+                                vm::RK_F32
+                            } else if ebt == BuiltinType::BT_F64 {
+                                vm::RK_F64
+                            } else {
+                                vm::RK_BOXED
+                            };
+                            if erk != vm::RK_BOXED {
+                                cand_kind[li] = 1;
+                                cand_arr_len[li] = alen;
+                                cand_arr_rk[li] = erk;
+                                cand_arr_bt[li] = ebt;
+                                any_cand = true;
+                            }
+                        }
+                    }
+                } else if y.kind == TypeKind::TYPE_STRUCT {
+                    let dm = y.module;
+                    let dn = y.as_data.decl;
+                    let da = unsafe &*self.p().module_ast_const(dm);
+                    if da.at_const(dn).kind == NodeKind::NODE_STRUCT && !unsafe da.ext(dn).aggregate.is_union && !self.user_free(
+                        dm,
+                        dn,
+                    ) {
+                        let agg = unsafe da.ext(dn).aggregate;
+                        let mut nf: u32 = 0;
+                        let mut all_scalar = true;
+                        for mi in 0..agg.members.len {
+                            let fid = unsafe da.list(agg.members)[mi as usize];
+                            if !agg.is_tuple && da.at_const(fid).kind != NodeKind::NODE_FIELD {
+                                continue;
+                            }
+                            nf += 1;
+                            if nf > 8 {
+                                all_scalar = false;
+                                break;
+                            }
+                            let ftn = da.member_type_node(fid, agg.is_tuple);
+                            let fty = self.tof(dm, da, ftn);
+                            let mut fbt = BuiltinType::BT_COUNT;
+                            if fty == TYPE_NONE || self.ref_like(dm, fty) || !self.bt_of(dm, fty, &mut fbt) || !(bt_fixed_int(
+                                fbt,
+                            ) || fbt == BuiltinType::BT_BOOL || fbt == BuiltinType::BT_F32 || fbt == BuiltinType::BT_F64) {
+                                all_scalar = false;
+                                break;
+                            }
+                        }
+                        if all_scalar && nf >= 1 && nf <= 8 {
+                            cand_kind[li] = 2;
+                            cand_nf[li] = nf as u8;
+                            cand_dm[li] = dm;
+                            cand_dn[li] = dn;
+                            any_cand = true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut sroa_init_cnt: [u32; 256] = [0u32; 256];
+        let mut sroa_init_blk: [u32; 256] = [0u32; 256];
+        let mut sroa_init_si: [u32; 256] = [0u32; 256];
+        if any_cand {
+            for bi in 0..nb as u32 {
+                if skip_bits.len() != 0 && ir::in_blocks(&skip_bits, bi) {
+                    continue;
+                }
+                let bb = b.block(bi);
+                for si in 0..bb.stmt_len {
+                    let s = b.stmt(bb.stmt_start + si);
+                    if s.kind != ir::ST_ASSIGN {
+                        continue;
+                    }
+                    let pl = b.place(s.place);
+                    let rv = b.rvalue(s.rvalue);
+                    let base = pl.base as usize;
+                    if base < 256 && cand_kind[base] != 0 {
+                        if cand_kind[base] == 1 {
+                            if pl.proj_len == 0 {
+                                let ok_init = rv.kind == ir::RV_REPEAT || rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_ARRAY && rv.b == cand_arr_len[base];
+                                if !ok_init {
+                                    cand_kind[base] = 0;
+                                }
+                            } else if pl.proj_len == 1 {
+                                let pj = b.proj(pl.proj_start);
+                                if pj.kind != ir::PJ_INDEX_CONST && pj.kind != ir::PJ_INDEX_OP || rv.kind != ir::RV_USE {
+                                    cand_kind[base] = 0;
+                                }
+                            } else {
+                                cand_kind[base] = 0;
+                            }
+                        } else if cand_kind[base] == 2 {
+                            if pl.proj_len == 0 {
+                                if rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_STRUCT && rv.b == cand_nf[base] as u32 && !Interp::bc_rv_uses_local(
+                                    b,
+                                    s.rvalue,
+                                    pl.base,
+                                ) {
+                                    sroa_init_cnt[base] += 1;
+                                    sroa_init_blk[base] = bi;
+                                    sroa_init_si[base] = si;
+                                } else {
+                                    cand_kind[base] = 0;
+                                }
+                            } else if pl.proj_len == 1 {
+                                let pj = b.proj(pl.proj_start);
+                                let ok_rv = rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_BINARY || rv.kind == ir::RV_CAST;
+                                if pj.kind != ir::PJ_FIELD || !ok_rv || self.bc_struct_field(b, &pl, &pj) < 0 {
+                                    cand_kind[base] = 0;
+                                }
+                            } else {
+                                cand_kind[base] = 0;
+                            }
+                        }
+                    }
+                    for pi in 0..pl.proj_len {
+                        let pj = b.proj(pl.proj_start + pi);
+                        if pj.kind == ir::PJ_INDEX_OP {
+                            self.bc_check_unbox_op(b, pj.data, &mut cand_kind);
+                        }
+                    }
+                    self.bc_check_unbox_rv(b, s.rvalue, &mut cand_kind);
+                }
+                let t = bb.term;
+                if t.kind == ir::TM_SWITCH || t.kind == ir::TM_ASSERT {
+                    self.bc_check_unbox_op(b, t.a, &mut cand_kind);
+                } else if t.kind == ir::TM_CALL {
+                    if t.callee.node == NODE_NONE {
+                        self.bc_check_unbox_op(b, t.a, &mut cand_kind);
+                    }
+                    for ai in 0..t.args_len as usize {
+                        self.bc_check_unbox_op(b, b.oper_arg(t.args_start as usize + ai), &mut cand_kind);
+                    }
+                    for di in 0..t.dests_len as usize {
+                        self.bc_check_unbox_place(b, b.dest_arg(t.dests_start as usize + di), &mut cand_kind);
+                    }
+                }
+            }
+            let first_local = (b.returns + b.args) as usize;
+            for li in first_local..nl {
+                if cand_kind[li] == 1 {
+                    if prog.flat_lens.len() < vm::VM_MAX_FLAT {
+                        let slot = prog.flat_lens.len();
+                        unbox.flat_slot[li] = slot as i8;
+                        unbox.flat_kind[slot] = cand_arr_rk[li];
+                        unbox.flat_bt[slot] = cand_arr_bt[li];
+                        unbox.flat_len[slot] = cand_arr_len[li];
+                        prog.flat_lens.push(cand_arr_len[li]);
+                        prog.flat_total += cand_arr_len[li];
+                    }
+                } else if cand_kind[li] == 2 {
+                    if sroa_init_cnt[li] == 1 && Interp::bc_sroa_init_dominates(
+                        b,
+                        &skip_bits,
+                        li as u32,
+                        sroa_init_blk[li],
+                        sroa_init_si[li],
+                    ) {
+                        let nf = cand_nf[li] as usize;
+                        if prog.n_regs as usize + nf <= VM_SCRATCH2 as usize {
+                            unbox.sroa_base[li] = prog.n_regs as u8;
+                            unbox.sroa_nf[li] = nf as u8;
+                            prog.n_regs += nf as u32;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: classify every local into RK_INT / RK_BOOL / RK_F64 / RK_F32 / RK_BOXED, then
+        // append `RegMeta` entries for allocated SROA field registers (`n_locals..n_regs`).
         for li in 0..nl {
             let lc = b.local(li as u32);
             let mut kind = vm::RK_BOXED;
@@ -15849,10 +17056,42 @@ extend Interp {
                     }
                 }
             }
-            if kind == vm::RK_BOXED {
+            if kind == vm::RK_BOXED && unbox.flat_slot[li] < 0 && unbox.sroa_base[li] == 0 && !(prove_mode && lc.dkind == ir::LK_GHOST) {
                 prog.needs_env = true;
             }
             prog.meta.push(vm::RegMeta { kind: kind, bt: bt, ty: lc.ty });
+        }
+        if prog.n_regs > prog.n_locals {
+            let first_local = (b.returns + b.args) as usize;
+            for li in first_local..nl {
+                if unbox.sroa_base[li] == 0 {
+                    continue;
+                }
+                let dm = cand_dm[li];
+                let dn = cand_dn[li];
+                let da = unsafe &*self.p().module_ast_const(dm);
+                let agg = unsafe da.ext(dn).aggregate;
+                for mi in 0..agg.members.len {
+                    let fid = unsafe da.list(agg.members)[mi as usize];
+                    if !agg.is_tuple && da.at_const(fid).kind != NodeKind::NODE_FIELD {
+                        continue;
+                    }
+                    let ftn = da.member_type_node(fid, agg.is_tuple);
+                    let fty = self.tof(dm, da, ftn);
+                    let mut fbt = BuiltinType::BT_COUNT;
+                    let _ = self.bt_of(dm, fty, &mut fbt);
+                    let fk = if bt_fixed_int(fbt) {
+                        vm::RK_INT
+                    } else if fbt == BuiltinType::BT_BOOL {
+                        vm::RK_BOOL
+                    } else if fbt == BuiltinType::BT_F32 {
+                        vm::RK_F32
+                    } else {
+                        vm::RK_F64
+                    };
+                    prog.meta.push(vm::RegMeta { kind: fk, bt: fbt, ty: fty });
+                }
+            }
         }
 
         // Pass 3: lower each basic block, emitting OP_TICK chunks and recording jump fixups.
@@ -15860,9 +17099,25 @@ extend Interp {
         let mut reads = Vector::<u8>::new();
         for bi in 0..nb as u32 {
             prog.blk_pc.push(prog.code.len() as u32);
+            if skip_bits.len() != 0 {
+                let past = ir_ct::past_site(b, bi, false);
+                if past != bi {
+                    if past as usize < nb {
+                        Interp::bc_emit_jmp(&mut prog, &mut fixups, past, nb as u32);
+                    } else {
+                        prog.needs_env = true;
+                        prog.code.push(vm::enc(vm::OP_FALLBACK_TERM, 0, 0, 0, 0, bi));
+                    }
+                    continue;
+                }
+                if ir::in_blocks(&skip_bits, bi) {
+                    continue;
+                }
+            }
             let bb = b.block(bi);
             let fallthrough = bi + 1;
             let mut si: u32 = 0;
+            let mut chunk_first_pc = prog.code.len();
             while si < bb.stmt_len {
                 let mut chunk_end = si + vm::VM_BLOCK_CHUNK;
                 if chunk_end > bb.stmt_len {
@@ -15880,13 +17135,22 @@ extend Interp {
                 if cost != 0 {
                     prog.code.push(vm::enc(vm::OP_TICK, 0, 0, 0, 0, cost));
                 }
+                chunk_first_pc = prog.code.len();
                 for k in si..chunk_end {
                     let stmt_idx = bb.stmt_start + k;
                     let s = b.stmt(stmt_idx);
                     if s.kind != ir::ST_ASSIGN {
                         continue;
                     }
-                    if !self.bc_try_stmt(b, &mut prog, stmt_idx) {
+                    if !self.bc_try_stmt(b, &mut prog, &unbox, stmt_idx, &read_cnt, chunk_first_pc) {
+                        if allow_unbox && (Interp::bc_place_touches_unbox(b, &unbox, s.place) || Interp::bc_rv_touches_unbox(
+                            b,
+                            &unbox,
+                            s.rvalue,
+                        )) {
+                            *escaped = true;
+                            return prog;
+                        }
                         prog.needs_env = true;
                         reads.clear();
                         Interp::bc_place_reads(b, &prog, s.place, false, &mut reads);
@@ -15897,18 +17161,25 @@ extend Interp {
                         if dpl.proj_len == 0 && prog.meta[dpl.base as usize].kind != vm::RK_BOXED {
                             prog.code.push(vm::enc(vm::OP_SYNC_IN, 0, dpl.base as u8, 0, 0, 0));
                         }
+                        chunk_first_pc = prog.code.len();
                     }
                 }
                 si = chunk_end;
             }
             if bb.stmt_len == 0 {
                 prog.code.push(vm::enc(vm::OP_TICK, 0, 0, 0, 0, 1));
+                chunk_first_pc = prog.code.len();
             }
 
             let t = bb.term;
             if t.kind == ir::TM_GOTO || t.kind == ir::TM_DROP {
-                if t.t0 as usize < nb {
-                    Interp::bc_emit_jmp(&mut prog, &mut fixups, t.t0, fallthrough);
+                let tgt = if skip_bits.len() != 0 {
+                    ir_ct::past_site(b, t.t0, false)
+                } else {
+                    t.t0
+                };
+                if tgt as usize < nb {
+                    Interp::bc_emit_jmp(&mut prog, &mut fixups, tgt, fallthrough);
                 } else {
                     prog.needs_env = true;
                     prog.code.push(vm::enc(vm::OP_FALLBACK_TERM, 0, 0, 0, 0, bi));
@@ -15939,8 +17210,10 @@ extend Interp {
                     if t.t0 as usize < nb && self.bc_scalar_op(
                         b,
                         &mut prog,
+                        &unbox,
                         t.a,
                         VM_SCRATCH0,
+                        true,
                         &mut cr,
                         &mut ck,
                         &mut cbt,
@@ -15949,6 +17222,10 @@ extend Interp {
                         prog.code.push(vm::enc(vm::OP_ASSERT, 0, cr, 0, 0, bi));
                         Interp::bc_emit_jmp(&mut prog, &mut fixups, t.t0, fallthrough);
                     } else {
+                        if allow_unbox && Interp::bc_op_touches_unbox(b, &unbox, t.a) {
+                            *escaped = true;
+                            return prog;
+                        }
                         prog.code.truncate(saved_code);
                         prog.consts.truncate(saved_consts);
                         prog.init_consts.truncate(saved_ic);
@@ -15973,43 +17250,92 @@ extend Interp {
                         let mut dk: u8 = 0;
                         let mut dbt = BuiltinType::BT_COUNT;
                         let mut dty = TYPE_NONE;
-                        if self.bc_scalar_op(b, &mut prog, t.a, VM_SCRATCH0, &mut dr, &mut dk, &mut dbt, &mut dty) {
+                        if self.bc_scalar_op(
+                            b,
+                            &mut prog,
+                            &unbox,
+                            t.a,
+                            VM_SCRATCH0,
+                            true,
+                            &mut dr,
+                            &mut dk,
+                            &mut dbt,
+                            &mut dty,
+                        ) {
                             let is_bool = dk == vm::RK_BOOL;
                             let is_narrow_int = dk == vm::RK_INT && bt_bits(dbt, self.pw()) <= 32;
+                            let mut j_is_nz = false;
+                            let mut j_tgt: u32 = 0;
+                            let mut else_tgt: u32 = fallthrough;
                             if (is_bool || is_narrow_int) && pval == 0 {
                                 // 0 -> ptgt, nonzero -> t.t0
                                 if t.t0 == fallthrough {
-                                    let pc = prog.code.len() as u32;
-                                    prog.code.push(vm::enc(vm::OP_JZ, 0, dr, 0, 0, 0));
-                                    fixups.push(pc as u64 << 32 | ptgt as u64);
+                                    j_is_nz = false;
+                                    j_tgt = ptgt;
                                 } else if ptgt == fallthrough {
-                                    let pc = prog.code.len() as u32;
-                                    prog.code.push(vm::enc(vm::OP_JNZ, 0, dr, 0, 0, 0));
-                                    fixups.push(pc as u64 << 32 | t.t0 as u64);
+                                    j_is_nz = true;
+                                    j_tgt = t.t0;
                                 } else {
-                                    let pc = prog.code.len() as u32;
-                                    prog.code.push(vm::enc(vm::OP_JZ, 0, dr, 0, 0, 0));
-                                    fixups.push(pc as u64 << 32 | ptgt as u64);
-                                    Interp::bc_emit_jmp(&mut prog, &mut fixups, t.t0, fallthrough);
+                                    j_is_nz = false;
+                                    j_tgt = ptgt;
+                                    else_tgt = t.t0;
                                 }
                                 lowered = true;
                             } else if is_bool && pval == 1 {
                                 // 1 (nonzero) -> ptgt, 0 -> t.t0
                                 if t.t0 == fallthrough {
-                                    let pc = prog.code.len() as u32;
-                                    prog.code.push(vm::enc(vm::OP_JNZ, 0, dr, 0, 0, 0));
-                                    fixups.push(pc as u64 << 32 | ptgt as u64);
+                                    j_is_nz = true;
+                                    j_tgt = ptgt;
                                 } else if ptgt == fallthrough {
-                                    let pc = prog.code.len() as u32;
-                                    prog.code.push(vm::enc(vm::OP_JZ, 0, dr, 0, 0, 0));
-                                    fixups.push(pc as u64 << 32 | t.t0 as u64);
+                                    j_is_nz = false;
+                                    j_tgt = t.t0;
                                 } else {
-                                    let pc = prog.code.len() as u32;
-                                    prog.code.push(vm::enc(vm::OP_JNZ, 0, dr, 0, 0, 0));
-                                    fixups.push(pc as u64 << 32 | ptgt as u64);
-                                    Interp::bc_emit_jmp(&mut prog, &mut fixups, t.t0, fallthrough);
+                                    j_is_nz = true;
+                                    j_tgt = ptgt;
+                                    else_tgt = t.t0;
                                 }
                                 lowered = true;
+                            }
+                            if lowered {
+                                // Fuse single-use comparison temp + conditional jump into OP_JLE_S / OP_JGE_U.
+                                let mut fused = false;
+                                if is_bool && prog.code.len() == saved_code && saved_code > chunk_first_pc && dr as u32 >= b.returns + b.args && dr as usize < nl && b.local(
+                                    dr,
+                                ).dkind == ir::LK_NONE && read_cnt[dr as usize] == 1 {
+                                    let prev_pc = saved_code - 1;
+                                    let prev = prog.code[prev_pc];
+                                    let pop = (prev & 63) as u8;
+                                    let pdst = (prev >> 8 & 0xFF) as u8;
+                                    let ps1 = (prev >> 16 & 0xFF) as u8;
+                                    let ps2 = (prev >> 24 & 0xFF) as u8;
+                                    if pdst == dr {
+                                        if !j_is_nz && pop == vm::OP_LT_S {
+                                            prog.code.set(prev_pc, vm::enc(vm::OP_JLE_S, 0, 0, ps2, ps1, 0));
+                                            fixups.push(prev_pc as u64 << 32 | j_tgt as u64);
+                                            fused = true;
+                                        } else if !j_is_nz && pop == vm::OP_LT_U {
+                                            prog.code.set(prev_pc, vm::enc(vm::OP_JGE_U, 0, 0, ps1, ps2, 0));
+                                            fixups.push(prev_pc as u64 << 32 | j_tgt as u64);
+                                            fused = true;
+                                        } else if j_is_nz && pop == vm::OP_LE_S {
+                                            prog.code.set(prev_pc, vm::enc(vm::OP_JLE_S, 0, 0, ps1, ps2, 0));
+                                            fixups.push(prev_pc as u64 << 32 | j_tgt as u64);
+                                            fused = true;
+                                        } else if j_is_nz && pop == vm::OP_LE_U {
+                                            prog.code.set(prev_pc, vm::enc(vm::OP_JGE_U, 0, 0, ps2, ps1, 0));
+                                            fixups.push(prev_pc as u64 << 32 | j_tgt as u64);
+                                            fused = true;
+                                        }
+                                    }
+                                }
+                                if !fused {
+                                    let pc = prog.code.len() as u32;
+                                    prog.code.push(vm::enc(pick(j_is_nz, vm::OP_JNZ, vm::OP_JZ), 0, dr, 0, 0, 0));
+                                    fixups.push(pc as u64 << 32 | j_tgt as u64);
+                                }
+                                if else_tgt != fallthrough {
+                                    Interp::bc_emit_jmp(&mut prog, &mut fixups, else_tgt, fallthrough);
+                                }
                             }
                         }
                         if !lowered {
@@ -16020,6 +17346,10 @@ extend Interp {
                     }
                 }
                 if !lowered {
+                    if allow_unbox && Interp::bc_op_touches_unbox(b, &unbox, t.a) {
+                        *escaped = true;
+                        return prog;
+                    }
                     prog.needs_env = true;
                     reads.clear();
                     Interp::bc_op_reads(b, &prog, t.a, &mut reads);
@@ -16027,16 +17357,44 @@ extend Interp {
                     prog.code.push(vm::enc(vm::OP_FALLBACK_TERM, 0, 0, 0, 0, bi));
                 }
             } else if t.kind == ir::TM_CALL {
-                let can_fast = t.t0 as usize < nb && self.bc_try_fast_op(b, &mut prog, &t, &mut fixups, fallthrough);
+                let can_fast = t.t0 as usize < nb && self.bc_try_fast_op(
+                    b,
+                    &mut prog,
+                    &unbox,
+                    &t,
+                    &read_cnt,
+                    chunk_first_pc,
+                    &mut fixups,
+                    fallthrough,
+                );
                 let can_direct = !can_fast && t.t0 as usize < nb && self.bc_try_direct_call(
                     b,
                     &mut prog,
+                    &unbox,
                     bi,
                     &t,
                     &mut fixups,
                     fallthrough,
                 );
                 if !can_fast && !can_direct {
+                    if allow_unbox {
+                        if t.callee.node == NODE_NONE && Interp::bc_op_touches_unbox(b, &unbox, t.a) {
+                            *escaped = true;
+                            return prog;
+                        }
+                        for ai in 0..t.args_len {
+                            if Interp::bc_op_touches_unbox(b, &unbox, b.oper_arg((t.args_start + ai) as usize)) {
+                                *escaped = true;
+                                return prog;
+                            }
+                        }
+                        for di in 0..t.dests_len {
+                            if Interp::bc_place_touches_unbox(b, &unbox, b.dest_arg((t.dests_start + di) as usize)) {
+                                *escaped = true;
+                                return prog;
+                            }
+                        }
+                    }
                     prog.needs_env = true;
                     prog.is_leaf = false;
                     reads.clear();
@@ -16079,8 +17437,8 @@ extend Interp {
             prog.code.set(jpc, prog.code[jpc] & 0xFFFFFFFFu64 | off as u64 << 32);
         }
 
-        // Pure-scalar direct-call eligibility: no env, <= 1 return, fits 64-reg stack frame without overflow consts.
-        let mut pure = !prog.needs_env && prog.n_returns <= 1 && prog.consts.len() == 0 && nl + prog.init_consts.len() <= 64;
+        // Pure-scalar direct-call eligibility: no env, no flat arrays, <= 1 return, fits 64-reg stack frame without overflow consts.
+        let mut pure = !prog.needs_env && prog.flat_lens.len() == 0 && prog.n_returns <= 1 && prog.consts.len() == 0 && prog.n_regs as usize + prog.init_consts.len() <= 64;
         if pure && prog.n_returns == 1 && prog.meta[0].kind == vm::RK_BOXED {
             pure = false;
         }
@@ -16111,6 +17469,10 @@ extend Interp {
                 self.assert_failed(b, blk, b.block(blk).term.span);
             }
             let _ = self.bail();
+        } else if st == vm::VM_TRAP_OOB {
+            self.it_trap(IT_TRAP_UB_OOB, "out-of-bounds access");
+        } else if st == vm::VM_TRAP_IDX_OOB {
+            self.it_trap(IT_TRAP_UB_OOB, "index out of bounds");
         } else if st == vm::VM_FAIL && !self.failed {
             let _ = self.bail();
         }
@@ -16182,9 +17544,22 @@ extend Interp {
             self.in_run -= 1;
             return none();
         }
-        let nl = prog.n_locals as usize;
+        let nr = prog.n_regs as usize;
         for i in 0..prog.init_consts.len() {
-            regs[nl + i] = *prog.init_consts.at(i);
+            regs[nr + i] = *prog.init_consts.at(i);
+        }
+        let mut flat_slab = Vector::<u64>::new();
+        let mut flat_base: [*mut u64; 4] = [null as *mut u64; 4];
+        if prog.flat_total != 0 {
+            flat_slab.resize_default(prog.flat_total as usize);
+            let sp = flat_slab.as_mut_ptr();
+            let mut off: usize = 0;
+            for fi in 0..prog.flat_lens.len() {
+                flat_base[fi] = unsafe {
+                    sp + off
+                };
+                off += prog.flat_lens[fi] as usize;
+            }
         }
         let base_ip = prog.code.as_ptr();
         let entry_pc = prog.blk_pc[b.entry as usize] as usize;
@@ -16211,6 +17586,8 @@ extend Interp {
             ref_mask: 0,
             prog: prog_ptr,
             fm_refused: self.fm_refused(),
+            flat_arrs: [vm::FlatArr { ptr: null, len: 0 }; 4],
+            flat_base: flat_base,
         };
         let tab = (&self.bc_tab) as *const vm::OpTab;
         let mut cur_ip = unsafe {

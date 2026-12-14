@@ -8,14 +8,16 @@
 //   bits 24..31: src2 register (0..255)
 //   bits 32..63: imm32 (signed jump offset, inline constant, const-pool index, or metadata)
 //
-// Every opcode handler takes 4 register-passed arguments `(vm, ip, regs, tab)` and tail-calls the
-// next handler through `tab.ops[(*nip & 63) as usize]`. In optimized native builds (`opt >= 2`),
-// sibling tail calls keep the dispatch loop in one frame; `OP_TICK` yields every `VM_SLICE` steps
-// so debug (`-O0`) and wasm32 builds stay strictly bounded in stack depth as well.
+// Every opcode handler takes 5 register-passed arguments `(vm, ip, regs, tab, ins)` where `ins`
+// is the pre-fetched instruction word at `*ip`, and tail-calls the next handler through
+// `tab.ops[(nins & 63) as usize]`. In optimized native builds (`opt >= 2`), sibling tail calls
+// keep the dispatch loop in one frame; `OP_TICK` yields every `VM_SLICE` steps so debug (`-O0`)
+// and wasm32 builds stay strictly bounded in stack depth as well.
 import ast::ast as *;
 import math;
 
 pub(package) const VM_MAX_REGS: usize = 256;
+pub(package) const VM_MAX_FLAT: usize = 4;
 pub(package) const VM_SLICE: i32 = 256;
 pub(package) const VM_BLOCK_CHUNK: u32 = 64;
 
@@ -34,6 +36,8 @@ pub(package) const VM_TRAP_DIV0: u32 = 3;
 pub(package) const VM_TRAP_SHIFT: u32 = 4;
 pub(package) const VM_TRAP_ASSERT: u32 = 5;
 pub(package) const VM_FAIL: u32 = 6;
+pub(package) const VM_TRAP_OOB: u32 = 7;
+pub(package) const VM_TRAP_IDX_OOB: u32 = 8;
 
 // Opcodes (0..63).
 pub(package) const OP_RET_SCALAR: u8 = 0;
@@ -44,8 +48,8 @@ pub(package) const OP_JZ: u8 = 4;
 pub(package) const OP_JNZ: u8 = 5;
 pub(package) const OP_ASSERT: u8 = 6;
 pub(package) const OP_MOV: u8 = 7;
-pub(package) const OP_CONST_I32: u8 = 8;
-pub(package) const OP_CONST_U32: u8 = 9;
+pub(package) const OP_CONST_32: u8 = 8;
+pub(package) const OP_JLE_S: u8 = 9;
 pub(package) const OP_CONST_POOL: u8 = 10;
 pub(package) const OP_BOOL_NOT: u8 = 11;
 pub(package) const OP_ADD_I64: u8 = 12;
@@ -55,10 +59,10 @@ pub(package) const OP_ADD_U64: u8 = 15;
 pub(package) const OP_SUB_U64: u8 = 16;
 pub(package) const OP_MUL_U64: u8 = 17;
 pub(package) const OP_ARITH_NARROW: u8 = 18;
-pub(package) const OP_DIV_S: u8 = 19;
-pub(package) const OP_REM_S: u8 = 20;
-pub(package) const OP_DIV_U: u8 = 21;
-pub(package) const OP_REM_U: u8 = 22;
+pub(package) const OP_DIV: u8 = 19;
+pub(package) const OP_REM: u8 = 20;
+pub(package) const OP_FLAT_GET: u8 = 21;
+pub(package) const OP_FLAT_SET: u8 = 22;
 pub(package) const OP_NEG_S: u8 = 23;
 pub(package) const OP_AND: u8 = 24;
 pub(package) const OP_OR: u8 = 25;
@@ -82,8 +86,8 @@ pub(package) const OP_ROTL: u8 = 42;
 pub(package) const OP_ROTR: u8 = 43;
 pub(package) const OP_BITOP: u8 = 44;
 pub(package) const OP_CAST_INT: u8 = 45;
-pub(package) const OP_INT_TO_FLOAT: u8 = 46;
-pub(package) const OP_FLOAT_TO_FLOAT: u8 = 47;
+pub(package) const OP_TO_FLOAT: u8 = 46;
+pub(package) const OP_JGE_U: u8 = 47;
 pub(package) const OP_FADD: u8 = 48;
 pub(package) const OP_FSUB: u8 = 49;
 pub(package) const OP_FMUL: u8 = 50;
@@ -148,12 +152,15 @@ pub(package) struct BcCallSite {
 pub(package) struct BcProg {
     pub(package) code: Vector<u64>,
     pub(package) consts: Vector<u64>,
-    pub(package) init_consts: Vector<u64>, // constants preloaded into `regs[n_locals..]`
+    pub(package) init_consts: Vector<u64>, // constants preloaded into `regs[n_regs..]`
     pub(package) blk_pc: Vector<u32>, // CoreBody block index -> bytecode pc
-    pub(package) meta: Vector<RegMeta>, // per-local (0..n_locals)
+    pub(package) meta: Vector<RegMeta>, // per-register (0..n_regs: locals then SROA fields)
     pub(package) calls: Vector<BcCallSite>,
     pub(package) inline_refs: Vector<DefId>, // std::core fast-ops inlined into bytecode (for note_read/note_body_edge)
+    pub(package) flat_lens: Vector<u32>, // per flat-array slot (0..VM_MAX_FLAT): fixed element count
+    pub(package) flat_total: u32, // sum of flat_lens
     pub(package) n_locals: u32,
+    pub(package) n_regs: u32, // n_locals + SROA field registers
     pub(package) n_returns: u32,
     pub(package) n_args: u32,
     pub(package) needs_env: bool,
@@ -173,7 +180,10 @@ extend BcProg {
             meta: Vector::<RegMeta>::new(),
             calls: Vector::<BcCallSite>::new(),
             inline_refs: Vector::<DefId>::new(),
+            flat_lens: Vector::<u32>::new(),
+            flat_total: 0,
             n_locals: 0,
+            n_regs: 0,
             n_returns: 0,
             n_args: 0,
             needs_env: false,
@@ -183,6 +193,12 @@ extend BcProg {
             pure_scalar: false,
         };
     }
+}
+
+/// Unboxed flat backing for a non-escaping local fixed-size scalar array.
+pub(package) struct FlatArr {
+    pub(package) ptr: *mut u64,
+    pub(package) len: u64,
 }
 
 pub(package) struct VmState {
@@ -198,9 +214,11 @@ pub(package) struct VmState {
     pub(package) ref_mask: u64, // bit (k+1) set when inlined std::core fast-op `inline_refs[k]` executes
     pub(package) prog: *mut BcProg,
     pub(package) fm_refused: bool,
+    pub(package) flat_arrs: [FlatArr; 4], // active flat array buffers (`len == 0` until initialized)
+    pub(package) flat_base: [*mut u64; 4], // pre-allocated slab pointers owned by `bc_run`
 }
 
-pub(package) type OpFn = fn(*mut VmState, *const u64, *mut u64, *const OpTab) u32;
+pub(package) type OpFn = fn(*mut VmState, *const u64, *mut u64, *const OpTab, u64) u32;
 
 pub(package) struct OpTab {
     pub(package) ops: [OpFn; 64],
@@ -247,12 +265,12 @@ const fn quiet_nan_bits(a: f64, b: f64) f64 {
 
 // ---- Threaded opcode handlers -------------------------------------------------------------------
 
-const fn op_ret_scalar(_vm: *mut VmState, _ip: *const u64, _regs: *mut u64, _tab: *const OpTab) u32 {
+const fn op_ret_scalar(_vm: *mut VmState, _ip: *const u64, _regs: *mut u64, _tab: *const OpTab, _ins: u64) u32 {
     return VM_RET;
 }
 
-fn op_tick(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let cost = (unsafe *ip >> 32) as i32;
+fn op_tick(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
+    let cost = (ins >> 32) as i32;
     let rem = unsafe (*vm).steps_left.wrapping_sub(cost);
     unsafe (*vm).steps_left = rem;
     let nip = unsafe {
@@ -262,21 +280,22 @@ fn op_tick(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
         unsafe (*vm).ip_out = nip;
         return VM_YIELD;
     }
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_jmp(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let off = ((unsafe *ip >> 32) as i32) as isize;
+fn op_jmp(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
+    let off = ((ins >> 32) as i32) as isize;
     let nip = unsafe {
         ip + off
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_jz(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_jz(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let r = (ins >> 8 & 0xFF) as usize;
     let nip = if unsafe regs[r] == 0 {
         unsafe {
@@ -287,12 +306,12 @@ fn op_jz(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u3
             ip + 1
         }
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_jnz(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_jnz(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let r = (ins >> 8 & 0xFF) as usize;
     let nip = if unsafe regs[r] != 0 {
         unsafe {
@@ -303,26 +322,62 @@ fn op_jnz(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u
             ip + 1
         }
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_assert(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
-    let r = (ins >> 8 & 0xFF) as usize;
-    if unsafe regs[r] == 0 {
-        unsafe (*vm).aux_u32 = (ins >> 32) as u32;
-        return VM_TRAP_ASSERT;
+fn op_assert(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
+    let sub = (ins >> 6 & 3) as u8;
+    let dst = (ins >> 8 & 0xFF) as usize;
+    if sub == 0 {
+        if unsafe regs[dst] == 0 {
+            unsafe (*vm).aux_u32 = (ins >> 32) as u32;
+            return VM_TRAP_ASSERT;
+        }
+    } else if sub == 1 {
+        let s1 = (ins >> 16 & 0xFF) as usize;
+        let s2 = (ins >> 24 & 0xFF) as usize;
+        let idx = unsafe regs[s1];
+        if idx >= unsafe regs[s2] {
+            return VM_TRAP_IDX_OOB;
+        }
+        unsafe {
+            regs[dst] = idx;
+        }
+    } else if sub == 2 {
+        let slot = (ins >> 16 & 3) as usize;
+        let fa = unsafe (*vm).flat_arrs[slot];
+        if fa.ptr == null {
+            return VM_FAIL;
+        }
+        unsafe {
+            regs[dst] = fa.len;
+        }
+    } else {
+        let s1 = (ins >> 16 & 0xFF) as usize;
+        let slot = (ins >> 24 & 3) as usize;
+        let fa = unsafe (*vm).flat_arrs[slot];
+        if fa.ptr == null {
+            return VM_FAIL;
+        }
+        let idx = unsafe regs[s1];
+        if idx >= fa.len {
+            return VM_TRAP_IDX_OOB;
+        }
+        unsafe {
+            regs[dst] = idx;
+        }
     }
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_mov(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_mov(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     unsafe {
@@ -331,38 +386,47 @@ fn op_mov(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_const_i32(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_const_32(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
+    let v = if (ins >> 6 & 1) != 0 {
+        (((ins >> 32) as i32) as i64) as u64
+    } else {
+        ((ins >> 32) as u32) as u64
+    };
     unsafe {
-        regs[dst] = (((ins >> 32) as i32) as i64) as u64;
+        regs[dst] = v;
     }
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_const_u32(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
-    let dst = (ins >> 8 & 0xFF) as usize;
-    unsafe {
-        regs[dst] = (ins >> 32) as u32;
-    }
-    let nip = unsafe {
-        ip + 1
+fn op_jle_s(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
+    let s1 = (ins >> 16 & 0xFF) as usize;
+    let s2 = (ins >> 24 & 0xFF) as usize;
+    let nip = if (unsafe regs[s1]) as i64 <= (unsafe regs[s2]) as i64 {
+        unsafe {
+            ip + ((ins >> 32) as i32) as isize
+        }
+    } else {
+        unsafe {
+            ip + 1
+        }
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_const_pool(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_const_pool(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let idx = ((ins >> 32) as u32) as usize;
     unsafe {
@@ -371,12 +435,12 @@ fn op_const_pool(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const O
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_bool_not(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_bool_not(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     unsafe {
@@ -385,12 +449,12 @@ fn op_bool_not(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpT
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_add_i64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_add_i64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -404,12 +468,12 @@ fn op_add_i64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTa
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_sub_i64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_sub_i64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -423,12 +487,12 @@ fn op_sub_i64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTa
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_mul_i64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_mul_i64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -442,12 +506,12 @@ fn op_mul_i64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTa
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_add_u64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_add_u64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -463,12 +527,12 @@ fn op_add_u64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTa
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_sub_u64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_sub_u64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -483,12 +547,12 @@ fn op_sub_u64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTa
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_mul_u64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_mul_u64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -502,12 +566,12 @@ fn op_mul_u64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTa
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_arith_narrow(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_arith_narrow(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let sub = (ins >> 6 & 3) as u8;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -545,100 +609,126 @@ fn op_arith_narrow(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_div_s(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_div(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
+    let signed = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
-    let bits = (ins >> 32) as u32;
-    let a = (unsafe regs[s1]) as i64;
-    let b = (unsafe regs[s2]) as i64;
-    if b == 0 {
-        return VM_TRAP_DIV0;
-    }
-    let tmin = (1u64 << (bits - 1) as u64).wrapping_neg() as i64;
-    if b == -1 && a == tmin {
-        return VM_TRAP_OVF;
-    }
-    unsafe {
-        regs[dst] = (a / b) as u64;
+    if signed {
+        let bits = (ins >> 32) as u32;
+        let a = (unsafe regs[s1]) as i64;
+        let b = (unsafe regs[s2]) as i64;
+        if b == 0 {
+            return VM_TRAP_DIV0;
+        }
+        let tmin = (1u64 << (bits - 1) as u64).wrapping_neg() as i64;
+        if b == -1 && a == tmin {
+            return VM_TRAP_OVF;
+        }
+        unsafe {
+            regs[dst] = (a / b) as u64;
+        }
+    } else {
+        let b = unsafe regs[s2];
+        if b == 0 {
+            return VM_TRAP_DIV0;
+        }
+        unsafe {
+            regs[dst] = regs[s1] / b;
+        }
     }
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_rem_s(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_rem(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
+    let signed = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
-    let bits = (ins >> 32) as u32;
-    let a = (unsafe regs[s1]) as i64;
-    let b = (unsafe regs[s2]) as i64;
-    if b == 0 {
-        return VM_TRAP_DIV0;
-    }
-    let tmin = (1u64 << (bits - 1) as u64).wrapping_neg() as i64;
-    if b == -1 && a == tmin {
-        return VM_TRAP_OVF;
-    }
-    unsafe {
-        regs[dst] = (a % b) as u64;
+    if signed {
+        let bits = (ins >> 32) as u32;
+        let a = (unsafe regs[s1]) as i64;
+        let b = (unsafe regs[s2]) as i64;
+        if b == 0 {
+            return VM_TRAP_DIV0;
+        }
+        let tmin = (1u64 << (bits - 1) as u64).wrapping_neg() as i64;
+        if b == -1 && a == tmin {
+            return VM_TRAP_OVF;
+        }
+        unsafe {
+            regs[dst] = (a % b) as u64;
+        }
+    } else {
+        let b = unsafe regs[s2];
+        if b == 0 {
+            return VM_TRAP_DIV0;
+        }
+        unsafe {
+            regs[dst] = regs[s1] % b;
+        }
     }
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_div_u(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_flat_get(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
+    let slot = (ins >> 6 & 3) as usize;
     let dst = (ins >> 8 & 0xFF) as usize;
-    let s1 = (ins >> 16 & 0xFF) as usize;
-    let s2 = (ins >> 24 & 0xFF) as usize;
-    let b = unsafe regs[s2];
-    if b == 0 {
-        return VM_TRAP_DIV0;
+    let idx_r = (ins >> 16 & 0xFF) as usize;
+    let idx = unsafe regs[idx_r];
+    let fa = unsafe (*vm).flat_arrs[slot];
+    if idx >= fa.len {
+        let oob = pick(ins >> 32 != 0, VM_TRAP_IDX_OOB, pick(idx as i64 < 0, VM_FAIL, VM_TRAP_OOB));
+        return pick(fa.ptr == null, VM_FAIL, oob);
     }
     unsafe {
-        regs[dst] = regs[s1] / b;
+        regs[dst] = fa.ptr[idx as usize];
     }
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_rem_u(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
-    let dst = (ins >> 8 & 0xFF) as usize;
-    let s1 = (ins >> 16 & 0xFF) as usize;
-    let s2 = (ins >> 24 & 0xFF) as usize;
-    let b = unsafe regs[s2];
-    if b == 0 {
-        return VM_TRAP_DIV0;
+fn op_flat_set(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
+    let slot = (ins >> 6 & 3) as usize;
+    let idx_r = (ins >> 16 & 0xFF) as usize;
+    let val_r = (ins >> 24 & 0xFF) as usize;
+    let idx = unsafe regs[idx_r];
+    let fa = unsafe (*vm).flat_arrs[slot];
+    if idx >= fa.len {
+        let oob = pick(ins >> 32 != 0, VM_TRAP_IDX_OOB, pick(idx as i64 < 0, VM_FAIL, VM_TRAP_OOB));
+        return pick(fa.ptr == null, VM_FAIL, oob);
     }
     unsafe {
-        regs[dst] = regs[s1] % b;
+        fa.ptr[idx as usize] = regs[val_r];
     }
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_neg_s(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_neg_s(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let bits = (ins >> 32) as u32;
@@ -653,12 +743,12 @@ fn op_neg_s(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab)
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_and(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_and(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -668,12 +758,12 @@ fn op_and(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_or(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_or(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -683,12 +773,12 @@ fn op_or(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u3
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_xor(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_xor(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -698,12 +788,12 @@ fn op_xor(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_bitnot(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_bitnot(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let signed = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -715,12 +805,12 @@ fn op_bitnot(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_shl(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_shl(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let signed = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -737,12 +827,12 @@ fn op_shl(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_shr(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_shr(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let signed = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -763,12 +853,12 @@ fn op_shr(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_eq(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_eq(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -778,12 +868,12 @@ fn op_eq(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u3
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_ne(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_ne(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -793,12 +883,12 @@ fn op_ne(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u3
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_lt_s(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_lt_s(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -808,12 +898,12 @@ fn op_lt_s(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_le_s(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_le_s(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -823,12 +913,12 @@ fn op_le_s(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_lt_u(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_lt_u(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -838,12 +928,12 @@ fn op_lt_u(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_le_u(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_le_u(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -853,12 +943,12 @@ fn op_le_u(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_wadd_64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_wadd_64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -869,12 +959,12 @@ fn op_wadd_64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTa
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_wsub_64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_wsub_64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -885,12 +975,12 @@ fn op_wsub_64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTa
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_wmul_64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_wmul_64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let s2 = (ins >> 24 & 0xFF) as usize;
@@ -901,12 +991,12 @@ fn op_wmul_64(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTa
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_wadd_32(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_wadd_32(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let signed = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -923,12 +1013,12 @@ fn op_wadd_32(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTa
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_wsub_32(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_wsub_32(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let signed = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -945,12 +1035,12 @@ fn op_wsub_32(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTa
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_wmul_32(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_wmul_32(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let signed = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -967,12 +1057,12 @@ fn op_wmul_32(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTa
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_rotl(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_rotl(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let signed = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -997,12 +1087,12 @@ fn op_rotl(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_rotr(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_rotr(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let signed = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -1027,12 +1117,12 @@ fn op_rotr(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_bitop(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_bitop(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     unsafe {
         (*vm).ref_mask |= 1u64 << (ins >> 56 & 63);
     }
@@ -1154,12 +1244,12 @@ fn op_bitop(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab)
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_cast_int(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_cast_int(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
     let imm = (ins >> 32) as u32;
@@ -1171,8 +1261,9 @@ fn op_cast_int(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpT
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
 const fn reg_f64(raw: u64, is_f32: bool) f64 {
@@ -1189,48 +1280,34 @@ const fn f64_to_reg(v: f64, is_f32: bool) u64 {
     return v.to_bits();
 }
 
-fn op_int_to_float(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
+fn op_to_float(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     let sub = (ins >> 6 & 3) as u8;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
-    let src_u = (sub & 1) != 0;
-    let dst_f32 = (sub & 2) != 0;
     let raw = unsafe regs[s1];
-    let bits: u64 = if dst_f32 {
-        let f = if src_u {
-            raw as f32
+    let out: u64 = if ins >> 32 != 0 {
+        let src_f32 = (sub & 1) != 0;
+        let dst_f32 = (sub & 2) != 0;
+        if src_f32 == dst_f32 {
+            raw
         } else {
-            (raw as i64) as f32
-        };
-        f.to_bits()
-    } else if src_u {
-        (raw as f64).to_bits()
+            f64_to_reg(reg_f64(raw, src_f32), dst_f32)
+        }
     } else {
-        ((raw as i64) as f64).to_bits()
-    };
-    unsafe {
-        regs[dst] = bits;
-    }
-    let nip = unsafe {
-        ip + 1
-    };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
-}
-
-fn op_float_to_float(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let ins = unsafe *ip;
-    let sub = (ins >> 6 & 3) as u8;
-    let src_f32 = (sub & 1) != 0;
-    let dst_f32 = (sub & 2) != 0;
-    let dst = (ins >> 8 & 0xFF) as usize;
-    let s1 = (ins >> 16 & 0xFF) as usize;
-    let raw = unsafe regs[s1];
-    let out = if src_f32 == dst_f32 {
-        raw
-    } else {
-        f64_to_reg(reg_f64(raw, src_f32), dst_f32)
+        let src_u = (sub & 1) != 0;
+        let dst_f32 = (sub & 2) != 0;
+        if dst_f32 {
+            let f = if src_u {
+                raw as f32
+            } else {
+                (raw as i64) as f32
+            };
+            f.to_bits()
+        } else if src_u {
+            (raw as f64).to_bits()
+        } else {
+            ((raw as i64) as f64).to_bits()
+        }
     };
     unsafe {
         regs[dst] = out;
@@ -1238,15 +1315,32 @@ fn op_float_to_float(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *con
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_fadd(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
+fn op_jge_u(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
+    let s1 = (ins >> 16 & 0xFF) as usize;
+    let s2 = (ins >> 24 & 0xFF) as usize;
+    let nip = if unsafe regs[s1] >= unsafe regs[s2] {
+        unsafe {
+            ip + ((ins >> 32) as i32) as isize
+        }
+    } else {
+        unsafe {
+            ip + 1
+        }
+    };
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
+}
+
+fn op_fadd(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     if unsafe (*vm).fm_refused {
         return VM_FAIL;
     }
-    let ins = unsafe *ip;
     let is_f32 = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -1263,15 +1357,15 @@ fn op_fadd(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_fsub(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
+fn op_fsub(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     if unsafe (*vm).fm_refused {
         return VM_FAIL;
     }
-    let ins = unsafe *ip;
     let is_f32 = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -1288,15 +1382,15 @@ fn op_fsub(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_fmul(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
+fn op_fmul(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     if unsafe (*vm).fm_refused {
         return VM_FAIL;
     }
-    let ins = unsafe *ip;
     let is_f32 = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -1313,15 +1407,15 @@ fn op_fmul(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_fdiv(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
+fn op_fdiv(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     if unsafe (*vm).fm_refused {
         return VM_FAIL;
     }
-    let ins = unsafe *ip;
     let is_f32 = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -1338,15 +1432,15 @@ fn op_fdiv(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_frem(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
+fn op_frem(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     if unsafe (*vm).fm_refused {
         return VM_FAIL;
     }
-    let ins = unsafe *ip;
     let is_f32 = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -1363,15 +1457,15 @@ fn op_frem(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_fneg(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
+fn op_fneg(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     if unsafe (*vm).fm_refused {
         return VM_FAIL;
     }
-    let ins = unsafe *ip;
     let is_f32 = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -1382,15 +1476,15 @@ fn op_fneg(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
-fn op_fcmp(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
+fn op_fcmp(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, ins: u64) u32 {
     if unsafe (*vm).fm_refused {
         return VM_FAIL;
     }
-    let ins = unsafe *ip;
     let is_f32 = (ins >> 6 & 1) != 0;
     let dst = (ins >> 8 & 0xFF) as usize;
     let s1 = (ins >> 16 & 0xFF) as usize;
@@ -1417,8 +1511,9 @@ fn op_fcmp(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) 
     let nip = unsafe {
         ip + 1
     };
-    let f = unsafe (*tab).ops[(*nip & 63) as usize];
-    return f(vm, nip, regs, tab);
+    let nins = unsafe *nip;
+    let f = unsafe (*tab).ops[(nins & 63) as usize];
+    return f(vm, nip, regs, tab, nins);
 }
 
 /// Build the 64-entry dispatch table combining pure register handlers with `Interp`-aware handlers.
@@ -1444,8 +1539,8 @@ pub(package) const fn make_tab(
             op_jnz,
             op_assert,
             op_mov,
-            op_const_i32,
-            op_const_u32,
+            op_const_32,
+            op_jle_s,
             op_const_pool,
             op_bool_not,
             op_add_i64,
@@ -1455,10 +1550,10 @@ pub(package) const fn make_tab(
             op_sub_u64,
             op_mul_u64,
             op_arith_narrow,
-            op_div_s,
-            op_rem_s,
-            op_div_u,
-            op_rem_u,
+            op_div,
+            op_rem,
+            op_flat_get,
+            op_flat_set,
             op_neg_s,
             op_and,
             op_or,
@@ -1482,8 +1577,8 @@ pub(package) const fn make_tab(
             op_rotr,
             op_bitop,
             op_cast_int,
-            op_int_to_float,
-            op_float_to_float,
+            op_to_float,
+            op_jge_u,
             op_fadd,
             op_fsub,
             op_fmul,
@@ -1506,6 +1601,7 @@ pub(package) const fn make_tab(
 
 /// Enter the threaded dispatch loop at `ip`.
 pub(package) fn enter(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
-    let f = unsafe (*tab).ops[(*ip & 63) as usize];
-    return f(vm, ip, regs, tab);
+    let ins = unsafe *ip;
+    let f = unsafe (*tab).ops[(ins & 63) as usize];
+    return f(vm, ip, regs, tab, ins);
 }

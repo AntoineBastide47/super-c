@@ -2963,6 +2963,43 @@ fn main() i32 {
 )",
         22,
     );
+    b.add(
+        "a looped exhaustive proof with requires, ghost code, direct callee and wrapping ops",
+        M"(fn step_mix(v: u32, k: u32) u32 {
+    return v.wrapping_mul(3u32).wrapping_add(k ^ 7u32);
+}
+@prove_exhaustive
+fn loop_vm_mix(x: u8) u32
+    requires x >= 4 && x < 200
+    ensures |r| r == loop_vm_ref(x)
+{
+    ghost let mut _g: int = x as int + 1;
+    ghost _g = _g + 1;
+    let mut acc: u32 = x as u32;
+    let mut i: u32 = 0;
+    while i < 8
+        invariant i <= 8
+    {
+        acc = step_mix(acc, i);
+        i += 1;
+    }
+    return acc;
+}
+const fn loop_vm_ref(x: u8) u32 {
+    let mut acc: u32 = x as u32;
+    let mut i: u32 = 0;
+    while i < 8 {
+        acc = acc.wrapping_mul(3u32).wrapping_add(i ^ 7u32);
+        i += 1;
+    }
+    return acc;
+}
+fn main() i32 {
+    return (loop_vm_mix(10) == loop_vm_ref(10)) as i32;
+}
+)",
+        1,
+    );
 }
 
 // Proofs the theory solvers make together: congruence over equal operands (a `const fn` call, a
@@ -7306,6 +7343,12 @@ fn exhaustive_failures_are_reported() {
         "@prove_exhaustive\nfn sum(n: u8) u32 {\n    let mut s: u32 = 0;\n    let mut i: u8 = 0;\n    while i < n invariant s <= 1000 {\n        s += i;\n        i += 1;\n    }\n    return s;\n}\n",
         "this 'invariant' does not hold",
         "5:27",
+    );
+    b.add_at(
+        "a looped ensures failure after requires and ghost code",
+        "@prove_exhaustive\nfn loop_bad(x: u8) u32\n    requires x >= 2 && x < 20\n    ensures |r| r < 100\n{\n    ghost let _g: int = x as int;\n    let mut s: u32 = 0;\n    let mut i: u32 = 0;\n    while i < x as u32 {\n        s += i;\n        i += 1;\n    }\n    return s;\n}\n",
+        "this 'ensures' clause does not hold",
+        "4:17",
     );
     b.add_at(
         "a callee's requires",

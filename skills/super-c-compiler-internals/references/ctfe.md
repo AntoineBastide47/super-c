@@ -124,12 +124,33 @@ Looping monomorphic bodies execute through a lazy 64-opcode fixed-width `u64` re
   DFS from `b.entry`) detects a cycle. Acyclic bodies stay on `run_interp` unless compiled on demand
   as a pure-scalar leaf callee by `vm_exec_call_direct`. `bc_progs`/`bc_idx` clear on
   `remap_types`, `keep_view_clear`, and `release_pass`.
-- **Dispatch and registers:** Every handler takes 4 register-passed arguments `(vm, ip, regs, tab)`
-  and tail-calls the next handler via `tab.ops[(*nip & 63) as usize]` (frameless sibling tail calls
-  in optimized builds; `OP_TICK` yields every `VM_SLICE` steps to bound stack depth in `-O0`/wasm).
-  Locals classify into `RK_BOXED` (authoritative in `env.slots`), `RK_INT`, `RK_BOOL`, `RK_F64`, or
-  `RK_F32` (raw 32-bit IEEE 754 bits in the low 32 bits of `u64`, preserving signaling NaN payloads
-  bit-for-bit).
+- **`@prove_exhaustive` (`prove_run`):** `Interp::prove_run` compiles the active kept body once
+  into a single-entry cache (`pa_bc_body`/`pa_bc_owner`/`pa_bc_prog`, cleared alongside `bc_progs`)
+  using `bc_compile(b, true)`, bypassing ghost, `panics if`, and `decreases` contract chains via
+  `ir_ct::ghost_blocks`/`ir_ct::past_site` while compiling active `requires`/`ensures`/`invariant`/
+  `assert` checks (`OP_ASSERT`). Both acyclic and looped bodies run on `bc_run` (passing `args`
+  directly when `refs == 0`). `PR_OK` and depth-1 `CT_REQUIRES` rejections return immediately; any
+  actual failure (`ensures`, `invariant`, plain `assert`, trap, step budget, or refusal) replays on
+  `run_interp` with `lint_on = true` so spans, `top_span`, and diagnostics match bit-for-bit.
+- **Dispatch and registers:** Every handler takes 5 register-passed arguments `(vm, ip, regs, tab, ins)`
+  where `ins` is the pre-fetched 64-bit instruction word at `*ip`, and tail-calls the next handler
+  via `tab.ops[(nins & 63) as usize]` (frameless sibling tail calls in optimized builds; `OP_TICK`
+  yields every `VM_SLICE` steps to bound stack depth in `-O0`/wasm). Locals classify into `RK_BOXED`
+  (authoritative in `env.slots`), `RK_INT`, `RK_BOOL`, `RK_F64`, or `RK_F32` (raw 32-bit IEEE 754
+  bits in the low 32 bits of `u64`, preserving signaling NaN payloads bit-for-bit).
+- **Lowering optimizations and aggregate unboxing:** `bc_compile` performs single-use `LK_NONE`
+  temporary copy-coalescing (`OP_MOV` elimination) and fuses single-use integer comparisons with
+  `TM_SWITCH` branches into `OP_JLE_S`/`OP_JGE_U`. Single-projection scalar array/struct operands
+  and destinations lower directly (`OP_IDX_GET`/`OP_IDX_SET`, `OP_FIELD_GET`/`OP_FIELD_SET`).
+  Non-escaping local fixed-size scalar arrays (`[T; N]`, up to `VM_MAX_FLAT` = 4 per frame,
+  `N <= 65536`) unbox into a flat `u64` slab in `VmState.flat_arrs` with `OP_FLAT_GET`/`OP_FLAT_SET`
+  handlers (`VM_TRAP_OOB` / `VM_TRAP_IDX_OOB` on out-of-bounds); `RV_LEN` and `IN_BOUNDS`/
+  `IN_BOUNDS_PROVEN` checks compile into `OP_ASSERT` (`sub=1..3`) and fuse directly into the
+  following `OP_FLAT_GET`/`OP_FLAT_SET` when the checked index is a single-use `LK_NONE` temp.
+  Non-escaping local non-union scalar structs (`1..=8` fields with a strictly dominating
+  `RV_AGGREGATE` initializer) undergo SROA into extra scalar registers (`regs[n_locals..n_regs]`);
+  if any fallback statement or terminator touches an unboxed local, `bc_compile` retries with
+  unboxing disabled.
 - **Dynamic dependency tracking:** Inlined `std::core` fast-ops (`OP_WADD_*`, `OP_WSUB_*`,
   `OP_WMUL_*`, `OP_ROTL`, `OP_ROTR`, `OP_BITOP`) encode their `inline_refs` slot in bits 56..63 and
   set `VmState.ref_mask |= 1u64 << (ins >> 56 & 63)`. `bc_flush_inline_refs` records `note_read`
