@@ -411,11 +411,7 @@ pub fn spawn(cmd: Command) Result<Child, IoError> {
         }
         block.push(0);
     }
-    let program = if let Some(p) = cmd.program {
-        Option::<path::NativePath>::Some(path::native(p, IoOp::Spawn)?)
-    } else {
-        Option::<path::NativePath>::None
-    };
+    let program = win_program(&cmd)?;
     let cwd = if let Some(d) = cmd.cwd {
         Option::<path::NativePath>::Some(path::native(d, IoOp::Spawn)?)
     } else {
@@ -457,6 +453,81 @@ pub fn spawn(cmd: Command) Result<Child, IoError> {
     }
     unsafe CloseHandle(pi.hThread);
     return Ok(Child::adopt(pi.hProcess, pi.dwProcessId));
+}
+
+// Whether `p` holds a path separator: a relative path with one must resolve against the working
+// directory, never CreateProcessW's default search (which checks the parent executable's directory first).
+@platform(windows)
+const fn has_separator(p: str) bool {
+    for i in 0..p.len() {
+        if path::is_separator(p.byte_at(i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Resolve `cmd`'s executable for CreateProcessW's `lpApplicationName`: explicit `cmd.program`, or a
+// relative `argv[0]` with a directory separator resolved against `cmd.cwd` (else the current directory)
+// so CreateProcessW never runs a same-named relative binary beside the parent executable.
+@platform(windows)
+fn win_program(cmd: &Command) Result<Option<path::NativePath>, IoError> {
+    if let Some(p) = cmd.program {
+        return Ok(Some(path::native(p, IoOp::Spawn)?));
+    }
+    if cmd.command_line.is_some() || cmd.argv.len() == 0 {
+        return Ok(None);
+    }
+    let p = cmd.argv[0];
+    if !has_separator(p) || path::is_absolute(p) {
+        return Ok(None);
+    }
+    let mut cand = String::new();
+    if p.len() > 0 && path::is_separator(p.byte_at(0)) || p.len() >= 2 && p.byte_at(1) == b':' {
+        cand.push_str(p);
+    } else {
+        if let Some(d) = cmd.cwd {
+            if path::is_absolute(d) {
+                cand.push_str(d);
+            } else {
+                let base = current_dir()?;
+                cand.push_str(&base);
+                if cand.len() > 0 && !path::is_separator(cand.byte(cand.len() - 1)) {
+                    cand.push_byte(b'/');
+                }
+                cand.push_str(d);
+            }
+        } else {
+            let base = current_dir()?;
+            cand.push_str(&base);
+        }
+        if cand.len() > 0 && !path::is_separator(cand.byte(cand.len() - 1)) {
+            cand.push_byte(b'/');
+        }
+        cand.push_str(p);
+    }
+    // `lpApplicationName` does not append `.exe` automatically; mirror `lpCommandLine` when omitted.
+    let is_file = switch fs::stat(&cand) {
+        Ok(md) => md.kind == fs::FileKind::File,
+        Err(_) => false,
+    };
+    if !is_file {
+        let mut exe = cand.clone();
+        exe.push_str(".exe");
+        let exe_file = switch fs::stat(&exe) {
+            Ok(md) => md.kind == fs::FileKind::File,
+            Err(_) => false,
+        };
+        if exe_file {
+            cand = exe;
+        }
+    }
+    for i in 0..cand.len() {
+        if cand.byte(i) == b'/' {
+            cand.set_byte(i, b'\\');
+        }
+    }
+    return Ok(Some(path::native(&cand, IoOp::Spawn)?));
 }
 /// Start `cmd`. Unsupported: WASI has no processes.
 @platform(wasm)

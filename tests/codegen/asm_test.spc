@@ -2107,7 +2107,7 @@ fn wasm_compare(what: str, ours: &Vector<u8>, text: str, sdk: str) {
     unsafe stdio::fwrite(text.ptr(), 1, text.len(), f);
     unsafe stdio::fclose(f);
     let mut cmd = format(
-        "\"{}/bin/clang\" --target=wasm32-wasip1 -msimd128 -mrelaxed-simd -mbulk-memory -mnontrapping-fptoint -c -Wa,--no-type-check \"{}\" -o \"{}\"",
+        "\"{}/bin/clang\" --target=wasm32-wasip1 -msimd128 -mrelaxed-simd -mbulk-memory -mnontrapping-fptoint -mtail-call -c -Wa,--no-type-check \"{}\" -o \"{}\"",
         sdk,
         sp.as_str(),
         op.as_str(),

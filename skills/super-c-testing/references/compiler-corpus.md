@@ -57,8 +57,9 @@ Tests live under `tests/` (`tests/harness.spc`, `tests/cli_harness.spc`).
   `+simd128` under `wasmtime run -W relaxed-simd-deterministic=y` vs scalar (`WASI_SDK_PATH`
   required).
 - **`SC_TEST_TARGET=wasm`** (`h::target_lane()`): runs the whole suite targeting native wasm32
-  under `wasmtime run -S inherit-env` (with `-C compiler=winch` on x86-64; skip thread/host-ISA
-  tests; keep exit status < 126; watch 11-byte inline `String` cap on `exit`).
+  under `wasmtime run -S inherit-env` (with `-C compiler=winch` on x86-64, falling back to
+  Cranelift for `@tail_call` modules; skip thread/host-ISA tests; keep exit status < 126; watch
+  11-byte inline `String` cap on `exit`).
 - **Wasm compiler lane:** `SC_TEST_SUPERC=ci/wasm-superc.sh` runs transpile commands in wasmtime
   (using a precompiled `.cwasm` beside `super-c.wasm` with `--allow-precompiled` when up to date;
   `WASMTIME_BACKTRACE_DETAILS=1` for traps; skip shell/guest-chdir tests via `cli::on_wasm()`).

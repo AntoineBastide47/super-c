@@ -11645,13 +11645,13 @@ fn test_filter_builds_only_matching_files() {
     );
     let a = cli::superc_in(root, "test --quiet --filter=a::alpha_");
     assert(a.ok());
-    assert(a.out_has("1 passed, 0 failed"), "the runner selects among the built file's tests");
+    assert(a.out_shows("1 passed, 0 failed"), "the runner selects among the built file's tests");
     let b = cli::superc_in(root, "test --quiet --filter=b::S::be");
     assert(b.ok());
-    assert(b.out_has("1 passed, 0 failed"), "a fixture test matches by its suite type's name");
+    assert(b.out_shows("1 passed, 0 failed"), "a fixture test matches by its suite type's name");
     let d = cli::superc_in(root, "test --quiet --filter=b::delta");
     assert(d.ok());
-    assert(d.out_has("1 passed, 0 failed"), "a method without the fixture matches without the type's name");
+    assert(d.out_shows("1 passed, 0 failed"), "a method without the fixture matches without the type's name");
     let none = cli::superc_in(root, "test --quiet --filter=zzz");
     assert_eq(none.exit, 1);
     assert(none.out_shows("test: no test name contains 'zzz'"), "a filter that selects nothing is an error");
@@ -11682,7 +11682,7 @@ fn test_no_run_and_no_build() {
     p.mkfile("tests/a.spc", "@test\nfn broken() { let x: i32 = \"broken\"; }\n");
     let nb = cli::superc_in(root, "test --no-build --quiet --filter=alpha");
     assert(nb.ok(), "test --no-build runs the prebuilt runner without rebuilding");
-    assert(nb.out_has("1 passed, 0 failed"), "test --no-build forwards --filter to the runner");
+    assert(nb.out_shows("1 passed, 0 failed"), "test --no-build forwards --filter to the runner");
     // With SC_TEST_SUPERC set, `test --no-run` skips building the broken project binary.
     let p2 = cli::proj_new();
     p2.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
@@ -11691,7 +11691,7 @@ fn test_no_run_and_no_build() {
     let r2 = cli::superc_env_in(p2.dir(), "SC_TEST_SUPERC", cli::superc_path(), "test --no-run");
     assert(r2.ok(), "SC_TEST_SUPERC skips building the project binary");
     let r3 = cli::superc_env_in(p2.dir(), "SC_TEST_SUPERC", cli::superc_path(), "test --no-build --quiet");
-    assert(r3.ok() && r3.out_has("1 passed, 0 failed"), "SC_TEST_SUPERC with --no-build runs the prebuilt runner");
+    assert(r3.ok() && r3.out_shows("1 passed, 0 failed"), "SC_TEST_SUPERC with --no-build runs the prebuilt runner");
 }
 
 // `format` is rewritten at typecheck into `sugar_fmt_*` shim calls, so it folds under CTFE like

@@ -602,7 +602,7 @@ fn compile_and_run_in(src: str, c: bool, env: str) RunResult {
         return r;
     } // did not build
     r.built = true;
-    let mut run = prog_cmd(d, &bin, "");
+    let mut run = prog_cmd(d, &bin, "", src.contains("@tail_call"));
     let mut outp = format("{}/out", d);
     r.exit = cli::run_with(run.cstr(), null, outp.cstr(), null, env);
     r.out = slurp(outp.cstr());
@@ -652,11 +652,12 @@ fn prog_path(d: str) String {
 
 // The command that runs program `bin` of scratch directory `d` with `args`: under wasmtime (Winch
 // baseline compiler on x86-64 for fast startup on short-lived scalar wasm modules; Winch's aarch64
-// backend hits `Unsupported immediate` on optimized stdlib functions) on the target lane, with the
-// environment and `d`.
-fn prog_cmd(d: str, bin: str, args: str) String {
+// backend hits `Unsupported immediate` on optimized stdlib functions, and Winch does not support
+// Wasm tail calls, so `no_winch` falls back to Cranelift) on the target lane, with the environment
+// and `d`.
+fn prog_cmd(d: str, bin: str, args: str, no_winch: bool) String {
     if target_lane() {
-        let comp = if ARCH == Arch::X86_64 {
+        let comp = if ARCH == Arch::X86_64 && !no_winch {
             "-C compiler=winch "
         } else {
             ""
@@ -823,8 +824,10 @@ extend ExitBatch {
         let mut body = String::from_str(
             "fn case_index(args: &Vector<str>) i64 {\n    return args.at(1).parse_i64().unwrap();\n}\n\n// The arguments without the case index: those of a run of the case's own program.\nfn case_args(args: Vector<str>) Vector<str> {\n    let mut a = args;\n    let _ = a.pop();\n    return a;\n}\n\nfn case_end(_args: Vector<str>) {}\n\nfn main(args: Vector<str>) i32 {\n    let k = case_index(&args);\n    let a = case_args(args);\n",
         );
+        let mut has_tail = false;
         for i in 0..batched.len() {
             let s = self.srcs[batched[i]].as_str();
+            has_tail = has_tail || s.contains("@tail_call");
             let (at, close, takes) = case_main_of(s);
             let mut m = String::from_str(s.slice(0, at as usize));
             if !m.as_str().ends_with("pub ") {
@@ -877,7 +880,7 @@ extend ExitBatch {
         let mut exits = Vector::<i32>::new();
         let mut outs = Vector::<String>::new();
         for i in 0..batched.len() {
-            let mut run = prog_cmd(d, &bin, format("{}", i).as_str());
+            let mut run = prog_cmd(d, &bin, format("{}", i).as_str(), has_tail);
             exits.push(cli::run_with(run.cstr(), null, outp.cstr(), null, ""));
             outs.push(cli::read_text(&outp));
         }
