@@ -2491,11 +2491,11 @@ OPTIONS:
     --target=T             target: windows|macos|linux|ios|android|wasm
     --arch=A               instruction set: x86_64|aarch64|wasm32 (default: the target's)
     --target-feature=L     CPU features: +name enables, -name disables (wasm32: simd128, relaxed-simd)
-    --target-cpu=C         x86_64 level whose features come first: x86-64, x86-64-v2, x86-64-v3, x86-64-v4
+    --target-cpu=C         x86_64 level whose features come first: x86-64, x86-64-v2[+], x86-64-v3[+], x86-64-v4[+]
     -march=C               the same as --target-cpu=C
     --simd-width=W         vector width the planner prefers on AVX-512: 256 (default) or 512
-    --simd-dispatch=L      x86_64: run-time copies of the functions with vector code for levels L
-                           (comma-separated x86-64-v2..v4; default x86-64-v3 at opt-level 2 or more), or off
+    --simd-dispatch=L      x86_64: override run-time copies' levels L (comma-separated x86-64-v2..v4+;
+                           default x86-64-v2,x86-64-v3,x86-64-v4+ at opt-level 2+), or off
     -O0 .. -O3, -Os, -Oz   optimization level, over the profile's opt-level
     -f<flag>, -fno-<flag>  code generation, over the level's defaults and the profile's keys:
                            omit-frame-pointer, inline, inline-functions, unroll-loops, unswitch-loops,

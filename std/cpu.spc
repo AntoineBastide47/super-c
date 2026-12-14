@@ -130,6 +130,8 @@ pub enum Feature {
     AmxTile,
     /// The AMX byte dot products of tiles into 32-bit sums (x86_64; `amx-int8`; implies `amx-tile`).
     AmxInt8,
+    /// AVX-512 integer fused multiply-add (x86_64; `avx512ifma`).
+    Avx512ifma,
 }
 
 /// The x86-64 psABI level `x86-64-v2` beyond the baseline (`@target_feature(cpu::X86_64_V2)`).
@@ -184,11 +186,81 @@ pub const X86_64_V4: [Feature; 20] = [
     Feature::Avx512vl,
 ];
 
-/// An x86-64 psABI level (`std::cpu::detect::has_level`).
+/// `x86-64-v2+`: `x86-64-v2` with AES-NI and PCLMULQDQ (Intel Westmere).
+pub const X86_64_V2_PLUS: [Feature; 9] = [
+    Feature::Sse3,
+    Feature::Ssse3,
+    Feature::Sse41,
+    Feature::Sse42,
+    Feature::Popcnt,
+    Feature::Cx16,
+    Feature::LahfSahf,
+    Feature::Aesni,
+    Feature::Pclmulqdq,
+];
+/// `x86-64-v3+`: `x86-64-v3` with AES-NI and PCLMULQDQ (Intel Haswell).
+pub const X86_64_V3_PLUS: [Feature; 17] = [
+    Feature::Sse3,
+    Feature::Ssse3,
+    Feature::Sse41,
+    Feature::Sse42,
+    Feature::Popcnt,
+    Feature::Cx16,
+    Feature::LahfSahf,
+    Feature::Avx,
+    Feature::Avx2,
+    Feature::Fma,
+    Feature::Bmi1,
+    Feature::Bmi2,
+    Feature::F16c,
+    Feature::Lzcnt,
+    Feature::Movbe,
+    Feature::Aesni,
+    Feature::Pclmulqdq,
+];
+/// `x86-64-v4+`: `x86-64-v4` with the Ice Lake / Zen 4 AVX-512 extensions, AES-NI, and PCLMULQDQ.
+pub const X86_64_V4_PLUS: [Feature; 31] = [
+    Feature::Sse3,
+    Feature::Ssse3,
+    Feature::Sse41,
+    Feature::Sse42,
+    Feature::Popcnt,
+    Feature::Cx16,
+    Feature::LahfSahf,
+    Feature::Avx,
+    Feature::Avx2,
+    Feature::Fma,
+    Feature::Bmi1,
+    Feature::Bmi2,
+    Feature::F16c,
+    Feature::Lzcnt,
+    Feature::Movbe,
+    Feature::Avx512f,
+    Feature::Avx512bw,
+    Feature::Avx512cd,
+    Feature::Avx512dq,
+    Feature::Avx512vl,
+    Feature::Avx512vbmi,
+    Feature::Avx512vbmi2,
+    Feature::Avx512bitalg,
+    Feature::Avx512vpopcntdq,
+    Feature::Avx512vnni,
+    Feature::Gfni,
+    Feature::Vaes,
+    Feature::Vpclmulqdq,
+    Feature::Aesni,
+    Feature::Pclmulqdq,
+    Feature::Avx512ifma,
+];
+
+/// An x86-64 level (`std::cpu::detect::has_level`).
 pub enum Level {
     V2,
     V3,
     V4,
+    V2Plus,
+    V3Plus,
+    V4Plus,
 }
 
 extend Level {
@@ -198,6 +270,9 @@ extend Level {
             V2 => X86_64_V2,
             V3 => X86_64_V3,
             V4 => X86_64_V4,
+            V2Plus => X86_64_V2_PLUS,
+            V3Plus => X86_64_V3_PLUS,
+            V4Plus => X86_64_V4_PLUS,
         };
     }
 }

@@ -154,11 +154,18 @@ fn x86_levels_and_c_flags() {
         ) == 7,
         "sse2; core2; core2; the Android ABI",
     );
-    let cases: [[str; 3]; 9] = [
+    let cases: [[str; 3]; 12] = [
         ["", "2", " -march=x86-64"],
         ["", "1", " -march=x86-64 -msse3 -mssse3 -mcx16 -msahf"],
         ["", "5", " -march=x86-64 -msse3 -mssse3 -msse4.1 -msse4.2 -mpopcnt -mcx16"],
         ["x86-64-v3", "2", " -march=x86-64-v3"],
+        ["x86-64-v2+", "2", " -march=x86-64-v2 -maes -mpclmul"],
+        ["x86-64-v3+", "2", " -march=x86-64-v3 -maes -mpclmul"],
+        [
+            "x86-64-v4+",
+            "2",
+            " -march=x86-64-v4 -mavx512vbmi -mavx512vbmi2 -mavx512bitalg -mavx512vpopcntdq -mavx512vnni -mgfni -mvaes -mvpclmulqdq -maes -mpclmul -mavx512ifma",
+        ],
         ["x86-64-v2,+avx2", "2", " -march=x86-64-v2 -mavx -mavx2"],
         ["x86-64-v4,+avx512vnni", "2", " -march=x86-64-v4 -mavx512vnni"],
         [
@@ -185,7 +192,7 @@ fn x86_levels_and_c_flags() {
     assert(!cf::apply("x86-64-v9", 2, 0, true, &mut s, &mut err), "an unknown level");
     assert_eq(
         err.as_str(),
-        "unknown target CPU 'x86-64-v9'; the x86_64 levels are: x86-64, x86-64-v2, x86-64-v3, x86-64-v4",
+        "unknown target CPU 'x86-64-v9'; the x86_64 levels are: x86-64, x86-64-v2, x86-64-v2+, x86-64-v3, x86-64-v3+, x86-64-v4, x86-64-v4+",
     );
     let mut a = tgt::baseline(2, 1);
     assert(cf::apply("x86-64-v3", 2, 1, false, &mut a, &mut err) && cf::count(a) == 1, "a lenient list skips it");

@@ -180,7 +180,7 @@ fn detect() u64 {
 
 // The CPUID bit of each x86 feature: register `r[reg]`, the bit's mask, the feature, and `state` 1 when it
 // needs the AVX register state, 2 when the AVX-512 state too, 3 when the AMX tile state.
-const X86_ROWS: [(u8, u32, cpu::Feature, u8); 35] = [
+const X86_ROWS: [(u8, u32, cpu::Feature, u8); 36] = [
     (0, 1 << 0, cpu::Feature::Sse3, 0),
     (0, 1 << 9, cpu::Feature::Ssse3, 0),
     (0, 1 << 19, cpu::Feature::Sse41, 0),
@@ -216,6 +216,7 @@ const X86_ROWS: [(u8, u32, cpu::Feature, u8); 35] = [
     (7, 1 << 0, cpu::Feature::Sha512ni, 1),
     (3, 1 << 24, cpu::Feature::AmxTile, 3),
     (3, 1 << 25, cpu::Feature::AmxInt8, 3),
+    (1, 1 << 21, cpu::Feature::Avx512ifma, 2),
 ];
 
 // x86_64: CPUID leaves 1, (7,0), (7,1) when (7,0) reports it, 80000001h and 24h, a leaf past the maximum

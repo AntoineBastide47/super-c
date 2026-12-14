@@ -248,9 +248,9 @@ pub(package) struct Package {
     pub(package) features: cf::CpuFeatureSet,
     /// The vector width in bits the planner prefers where AVX-512 is enabled: 256 (the default) or 512.
     pub(package) simd_width: u32,
-    /// `--simd-dispatch` / `simd-dispatch`: `off`, or the x86-64 levels (comma-separated) each function
-    /// with vector code gets a copy for, chosen at run time; empty: `x86-64-v3` (`build::dispatch_for`
-    /// sets `off` for a profile at opt-level 0 or 1).
+    /// `--simd-dispatch` / `simd-dispatch`: `off`, or override of the x86-64 levels (comma-separated) each
+    /// function with vector code gets a copy for, chosen at run time; empty: `x86-64-v2,x86-64-v3,x86-64-v4+`
+    /// (`build::dispatch_for` sets `off` for a profile at opt-level 0 or 1).
     pub(package) simd_dispatch: String,
     /// The copies' feature sets: `simd_dispatch`'s levels beyond the build's, closed, by size (the
     /// load computes them); on arm64 Linux the target's run-time levels (`Target.run_time`: LSE and RCPC,
@@ -8656,7 +8656,7 @@ extend Package {
             return;
         }
         let spec = if self.simd_dispatch.len() == 0 {
-            "x86-64-v3"
+            "x86-64-v2,x86-64-v3,x86-64-v4+"
         } else {
             self.simd_dispatch.as_str()
         };

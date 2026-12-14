@@ -1209,3 +1209,677 @@ pub fn sha512msg2(x: [Secret<u64>; 4], y: [Secret<u64>; 4]) [Secret<u64>; 4]
     );
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }, Secret::<u64> { v: o[2] }, Secret::<u64> { v: o[3] }];
 }
+
+// ---- AES (FIPS 197) and GHASH (NIST SP 800-38D) instructions ----
+//
+// Intel AES-NI (`aesenc`, `aesenclast`, `aesdec`, `aesdeclast`, `aesimc`) and PCLMULQDQ (`pclmulqdq`),
+// and Arm FEAT_AES (`aese`, `aesmc`, `aesd`, `aesimc`) and FEAT_PMULL (`pmull`), take and give 16-byte
+// secret blocks. Each `ensures` states the instruction's FIPS 197 / SP 800-38D semantics, which the
+// processor computes (`@trusted`) in data-independent time (`@constant_time`).
+
+/// The values of a 16-byte secret block.
+pub spec fn bytes16(x: [Secret<u8>; 16]) [u8; 16] {
+    return [
+        x[0].v,
+        x[1].v,
+        x[2].v,
+        x[3].v,
+        x[4].v,
+        x[5].v,
+        x[6].v,
+        x[7].v,
+        x[8].v,
+        x[9].v,
+        x[10].v,
+        x[11].v,
+        x[12].v,
+        x[13].v,
+        x[14].v,
+        x[15].v,
+    ];
+}
+
+/// Multiplication by `x` in GF(2^8) modulo `x^8 + x^4 + x^3 + x + 1` (FIPS 197, 4.2.1).
+@opaque
+pub spec fn aes_xtime(a: u8) u8 {
+    return a << 1 ^ if (a & 0x80) != 0 {
+        0x1bu8
+    } else {
+        0u8
+    };
+}
+
+// `v` if bit `k` of `b` is 1, else 0.
+@opaque
+pub spec fn aes_gf_mul_bit(v: u8, b: u8, k: u8) u8
+    requires k < 8
+{
+    return if (b >> k & 1) != 0 {
+        v
+    } else {
+        0u8
+    };
+}
+
+/// Multiplication in GF(2^8) modulo `x^8 + x^4 + x^3 + x + 1`.
+@opaque
+pub spec fn aes_gf_mul(a: u8, b: u8) u8 {
+    let a1 = aes_xtime(a);
+    let a2 = aes_xtime(a1);
+    let a3 = aes_xtime(a2);
+    let a4 = aes_xtime(a3);
+    let a5 = aes_xtime(a4);
+    let a6 = aes_xtime(a5);
+    let a7 = aes_xtime(a6);
+    let p0 = aes_gf_mul_bit(a, b, 0);
+    let p1 = aes_gf_mul_bit(a1, b, 1);
+    let p2 = aes_gf_mul_bit(a2, b, 2);
+    let p3 = aes_gf_mul_bit(a3, b, 3);
+    let p4 = aes_gf_mul_bit(a4, b, 4);
+    let p5 = aes_gf_mul_bit(a5, b, 5);
+    let p6 = aes_gf_mul_bit(a6, b, 6);
+    let p7 = aes_gf_mul_bit(a7, b, 7);
+    return p0 ^ p1 ^ p2 ^ p3 ^ p4 ^ p5 ^ p6 ^ p7;
+}
+
+/// Multiplicative inverse in GF(2^8) (`x^254`, with `0 -> 0`).
+@opaque
+pub spec fn aes_gf_inv(x: u8) u8 {
+    let x2 = aes_gf_mul(x, x);
+    let x3 = aes_gf_mul(x2, x);
+    let x6 = aes_gf_mul(x3, x3);
+    let x12 = aes_gf_mul(x6, x6);
+    let x14 = aes_gf_mul(x12, x2);
+    let x15 = aes_gf_mul(x14, x);
+    let x30 = aes_gf_mul(x15, x15);
+    let x60 = aes_gf_mul(x30, x30);
+    let x120 = aes_gf_mul(x60, x60);
+    let x126 = aes_gf_mul(x120, x6);
+    let x252 = aes_gf_mul(x126, x126);
+    return aes_gf_mul(x252, x2);
+}
+
+/// The AES forward S-box (FIPS 197, 5.1.1).
+@opaque
+pub spec fn aes_sbox(x: u8) u8 {
+    let y = aes_gf_inv(x);
+    return y ^ y.rotate_left(1) ^ y.rotate_left(2) ^ y.rotate_left(3) ^ y.rotate_left(4) ^ 0x63u8;
+}
+
+/// The AES inverse S-box (FIPS 197, 5.3.2).
+@opaque
+pub spec fn aes_inv_sbox(x: u8) u8 {
+    return aes_gf_inv(x.rotate_left(1) ^ x.rotate_left(3) ^ x.rotate_left(6) ^ 0x05u8);
+}
+
+/// FIPS 197 `AddRoundKey`.
+pub spec fn aes_add_round_key(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
+    return [
+        s[0] ^ rk[0],
+        s[1] ^ rk[1],
+        s[2] ^ rk[2],
+        s[3] ^ rk[3],
+        s[4] ^ rk[4],
+        s[5] ^ rk[5],
+        s[6] ^ rk[6],
+        s[7] ^ rk[7],
+        s[8] ^ rk[8],
+        s[9] ^ rk[9],
+        s[10] ^ rk[10],
+        s[11] ^ rk[11],
+        s[12] ^ rk[12],
+        s[13] ^ rk[13],
+        s[14] ^ rk[14],
+        s[15] ^ rk[15],
+    ];
+}
+
+/// FIPS 197 `SubBytes`.
+pub spec fn aes_sub_bytes(s: [u8; 16]) [u8; 16] {
+    return [
+        aes_sbox(s[0]),
+        aes_sbox(s[1]),
+        aes_sbox(s[2]),
+        aes_sbox(s[3]),
+        aes_sbox(s[4]),
+        aes_sbox(s[5]),
+        aes_sbox(s[6]),
+        aes_sbox(s[7]),
+        aes_sbox(s[8]),
+        aes_sbox(s[9]),
+        aes_sbox(s[10]),
+        aes_sbox(s[11]),
+        aes_sbox(s[12]),
+        aes_sbox(s[13]),
+        aes_sbox(s[14]),
+        aes_sbox(s[15]),
+    ];
+}
+
+/// FIPS 197 `InvSubBytes`.
+pub spec fn aes_inv_sub_bytes(s: [u8; 16]) [u8; 16] {
+    return [
+        aes_inv_sbox(s[0]),
+        aes_inv_sbox(s[1]),
+        aes_inv_sbox(s[2]),
+        aes_inv_sbox(s[3]),
+        aes_inv_sbox(s[4]),
+        aes_inv_sbox(s[5]),
+        aes_inv_sbox(s[6]),
+        aes_inv_sbox(s[7]),
+        aes_inv_sbox(s[8]),
+        aes_inv_sbox(s[9]),
+        aes_inv_sbox(s[10]),
+        aes_inv_sbox(s[11]),
+        aes_inv_sbox(s[12]),
+        aes_inv_sbox(s[13]),
+        aes_inv_sbox(s[14]),
+        aes_inv_sbox(s[15]),
+    ];
+}
+
+/// FIPS 197 `ShiftRows`.
+pub spec fn aes_shift_rows(s: [u8; 16]) [u8; 16] {
+    return [s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12], s[1], s[6], s[11]];
+}
+
+/// FIPS 197 `InvShiftRows`.
+pub spec fn aes_inv_shift_rows(s: [u8; 16]) [u8; 16] {
+    return [s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12], s[9], s[6], s[3]];
+}
+
+// One column of `MixColumns` (FIPS 197, 5.1.3).
+pub spec fn aes_mix_col(a: u8, b: u8, c: u8, d: u8) [u8; 4] {
+    let t = a ^ b ^ c ^ d;
+    return [a ^ t ^ aes_xtime(a ^ b), b ^ t ^ aes_xtime(b ^ c), c ^ t ^ aes_xtime(c ^ d), d ^ t ^ aes_xtime(d ^ a)];
+}
+
+/// FIPS 197 `MixColumns`.
+pub spec fn aes_mix_columns(s: [u8; 16]) [u8; 16] {
+    let c0 = aes_mix_col(s[0], s[1], s[2], s[3]);
+    let c1 = aes_mix_col(s[4], s[5], s[6], s[7]);
+    let c2 = aes_mix_col(s[8], s[9], s[10], s[11]);
+    let c3 = aes_mix_col(s[12], s[13], s[14], s[15]);
+    return [
+        c0[0],
+        c0[1],
+        c0[2],
+        c0[3],
+        c1[0],
+        c1[1],
+        c1[2],
+        c1[3],
+        c2[0],
+        c2[1],
+        c2[2],
+        c2[3],
+        c3[0],
+        c3[1],
+        c3[2],
+        c3[3],
+    ];
+}
+
+// One column of `InvMixColumns` (FIPS 197, 5.3.3): pre-multiply by (5, 0, 4, 0) then `MixColumns`.
+pub spec fn aes_inv_mix_col(a: u8, b: u8, c: u8, d: u8) [u8; 4] {
+    let u = aes_xtime(aes_xtime(a ^ c));
+    let v = aes_xtime(aes_xtime(b ^ d));
+    return aes_mix_col(a ^ u, b ^ v, c ^ u, d ^ v);
+}
+
+/// FIPS 197 `InvMixColumns`.
+@opaque
+pub spec fn aes_inv_mix_columns(s: [u8; 16]) [u8; 16] {
+    let c0 = aes_inv_mix_col(s[0], s[1], s[2], s[3]);
+    let c1 = aes_inv_mix_col(s[4], s[5], s[6], s[7]);
+    let c2 = aes_inv_mix_col(s[8], s[9], s[10], s[11]);
+    let c3 = aes_inv_mix_col(s[12], s[13], s[14], s[15]);
+    return [
+        c0[0],
+        c0[1],
+        c0[2],
+        c0[3],
+        c1[0],
+        c1[1],
+        c1[2],
+        c1[3],
+        c2[0],
+        c2[1],
+        c2[2],
+        c2[3],
+        c3[0],
+        c3[1],
+        c3[2],
+        c3[3],
+    ];
+}
+
+/// One full AES encryption round (`SubBytes`, `ShiftRows`, `MixColumns`, `AddRoundKey`).
+@opaque
+pub spec fn aes_enc_round(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
+    return aes_add_round_key(aes_mix_columns(aes_shift_rows(aes_sub_bytes(s))), rk);
+}
+
+/// The final AES encryption round (`SubBytes`, `ShiftRows`, `AddRoundKey`).
+@opaque
+pub spec fn aes_enc_last(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
+    return aes_add_round_key(aes_shift_rows(aes_sub_bytes(s)), rk);
+}
+
+/// One full Equivalent Inverse Cipher round (`InvSubBytes`, `InvShiftRows`, `InvMixColumns`, `AddRoundKey`).
+@opaque
+pub spec fn aes_dec_round(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
+    return aes_add_round_key(aes_inv_mix_columns(aes_inv_shift_rows(aes_inv_sub_bytes(s))), rk);
+}
+
+/// The final Equivalent Inverse Cipher round (`InvSubBytes`, `InvShiftRows`, `AddRoundKey`).
+@opaque
+pub spec fn aes_dec_last(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
+    return aes_add_round_key(aes_inv_shift_rows(aes_inv_sub_bytes(s)), rk);
+}
+
+/// Arm's `AESE`: `AddRoundKey`, `ShiftRows`, `SubBytes`.
+@opaque
+pub spec fn arm_aese(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
+    return aes_sub_bytes(aes_shift_rows(aes_add_round_key(s, rk)));
+}
+
+/// Arm's `AESD`: `AddRoundKey`, `InvShiftRows`, `InvSubBytes`.
+@opaque
+pub spec fn arm_aesd(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
+    return aes_inv_sub_bytes(aes_inv_shift_rows(aes_add_round_key(s, rk)));
+}
+
+/// Big-endian u64 from bytes `b[o..o + 8]`.
+pub spec fn be_u64_at(b: [u8; 16], o: usize) u64
+    requires o <= 8
+{
+    return b[o] as u64 << 56 | b[o + 1] as u64 << 48 | b[o + 2] as u64 << 40 | b[o + 3] as u64 << 32 | b[o + 4] as u64 << 24 | b[o + 5] as u64 << 16 | b[o + 6] as u64 << 8 | b[o + 7] as u64;
+}
+
+/// NIST SP 800-38D Algorithm 1 (steps `i..128`): multiplication in GF(2^128) modulo `x^128 + x^7 + x^2 + x + 1`.
+pub spec fn ghash_mul_loop(xhi: u64, xlo: u64, vhi: u64, vlo: u64, zhi: u64, zlo: u64, i: u32) [u64; 2]
+    requires i <= 128
+    decreases 128 - i
+{
+    return if i == 128 {
+        [zhi, zlo]
+    } else {
+        let bit = if i < 64 {
+            xhi >> (63 - i) as u64 & 1
+        } else {
+            xlo >> (127 - i) as u64 & 1
+        };
+        let nzhi = if bit != 0 {
+            zhi ^ vhi
+        } else {
+            zhi
+        };
+        let nzlo = if bit != 0 {
+            zlo ^ vlo
+        } else {
+            zlo
+        };
+        let lsb = vlo & 1;
+        let nvlo = vlo >> 1 | vhi << 63;
+        let nvhi = vhi >> 1 ^ if lsb != 0 {
+            0xE100000000000000u64
+        } else {
+            0u64
+        };
+        ghash_mul_loop(xhi, xlo, nvhi, nvlo, nzhi, nzlo, i + 1)
+    };
+}
+
+/// Multiplication in the GCM field GF(2^128) (NIST SP 800-38D, Algorithm 1).
+@opaque
+pub spec fn ghash_mul_spec(x: [u8; 16], y: [u8; 16]) [u8; 16] {
+    let z = ghash_mul_loop(be_u64_at(x, 0), be_u64_at(x, 8), be_u64_at(y, 0), be_u64_at(y, 8), 0, 0, 0);
+    return [
+        (z[0] >> 56) as u8,
+        (z[0] >> 48) as u8,
+        (z[0] >> 40) as u8,
+        (z[0] >> 32) as u8,
+        (z[0] >> 24) as u8,
+        (z[0] >> 16) as u8,
+        (z[0] >> 8) as u8,
+        z[0] as u8,
+        (z[1] >> 56) as u8,
+        (z[1] >> 48) as u8,
+        (z[1] >> 40) as u8,
+        (z[1] >> 32) as u8,
+        (z[1] >> 24) as u8,
+        (z[1] >> 16) as u8,
+        (z[1] >> 8) as u8,
+        z[1] as u8,
+    ];
+}
+
+// Unpack `[Secret<u8>; 16]` into raw `[u8; 16]` inside `@trusted` instruction wrappers.
+@always_inline
+@constant_time
+@arch(x86_64 | aarch64)
+fn raw16(x: [Secret<u8>; 16]) [u8; 16] {
+    return [
+        x[0].v,
+        x[1].v,
+        x[2].v,
+        x[3].v,
+        x[4].v,
+        x[5].v,
+        x[6].v,
+        x[7].v,
+        x[8].v,
+        x[9].v,
+        x[10].v,
+        x[11].v,
+        x[12].v,
+        x[13].v,
+        x[14].v,
+        x[15].v,
+    ];
+}
+
+// Wrap raw `[u8; 16]` back into `[Secret<u8>; 16]` inside `@trusted` instruction wrappers.
+@always_inline
+@constant_time
+@arch(x86_64 | aarch64)
+fn sec16(o: [u8; 16]) [Secret<u8>; 16] {
+    return [
+        Secret::<u8> { v: o[0] },
+        Secret::<u8> { v: o[1] },
+        Secret::<u8> { v: o[2] },
+        Secret::<u8> { v: o[3] },
+        Secret::<u8> { v: o[4] },
+        Secret::<u8> { v: o[5] },
+        Secret::<u8> { v: o[6] },
+        Secret::<u8> { v: o[7] },
+        Secret::<u8> { v: o[8] },
+        Secret::<u8> { v: o[9] },
+        Secret::<u8> { v: o[10] },
+        Secret::<u8> { v: o[11] },
+        Secret::<u8> { v: o[12] },
+        Secret::<u8> { v: o[13] },
+        Secret::<u8> { v: o[14] },
+        Secret::<u8> { v: o[15] },
+    ];
+}
+
+/// One AES encryption round (x86-64 `AESENC`).
+@trusted
+@constant_time
+@arch(x86_64)
+@target_feature([cpu::Feature::Aesni])
+pub fn aesenc(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
+    ensures |r| bytes16(r) == aes_enc_round(bytes16(s), bytes16(rk))
+{
+    let sw = raw16(s);
+    let rkw = raw16(rk);
+    let mut o: [u8; 16] = [0; 16];
+    unsafe immintrin::_mm_storeu_si128(
+        ((&mut o) as *mut [u8; 16]) as *mut immintrin::__m128i_u,
+        immintrin::_mm_aesenc_si128(
+            unsafe immintrin::_mm_loadu_si128(((&sw) as *const [u8; 16]) as *const immintrin::__m128i_u),
+            unsafe immintrin::_mm_loadu_si128(((&rkw) as *const [u8; 16]) as *const immintrin::__m128i_u),
+        ),
+    );
+    return sec16(o);
+}
+
+/// The final AES encryption round (x86-64 `AESENCLAST`).
+@trusted
+@constant_time
+@arch(x86_64)
+@target_feature([cpu::Feature::Aesni])
+pub fn aesenclast(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
+    ensures |r| bytes16(r) == aes_enc_last(bytes16(s), bytes16(rk))
+{
+    let sw = raw16(s);
+    let rkw = raw16(rk);
+    let mut o: [u8; 16] = [0; 16];
+    unsafe immintrin::_mm_storeu_si128(
+        ((&mut o) as *mut [u8; 16]) as *mut immintrin::__m128i_u,
+        immintrin::_mm_aesenclast_si128(
+            unsafe immintrin::_mm_loadu_si128(((&sw) as *const [u8; 16]) as *const immintrin::__m128i_u),
+            unsafe immintrin::_mm_loadu_si128(((&rkw) as *const [u8; 16]) as *const immintrin::__m128i_u),
+        ),
+    );
+    return sec16(o);
+}
+
+/// One AES Equivalent Inverse Cipher round (x86-64 `AESDEC`).
+@trusted
+@constant_time
+@arch(x86_64)
+@target_feature([cpu::Feature::Aesni])
+pub fn aesdec(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
+    ensures |r| bytes16(r) == aes_dec_round(bytes16(s), bytes16(rk))
+{
+    let sw = raw16(s);
+    let rkw = raw16(rk);
+    let mut o: [u8; 16] = [0; 16];
+    unsafe immintrin::_mm_storeu_si128(
+        ((&mut o) as *mut [u8; 16]) as *mut immintrin::__m128i_u,
+        immintrin::_mm_aesdec_si128(
+            unsafe immintrin::_mm_loadu_si128(((&sw) as *const [u8; 16]) as *const immintrin::__m128i_u),
+            unsafe immintrin::_mm_loadu_si128(((&rkw) as *const [u8; 16]) as *const immintrin::__m128i_u),
+        ),
+    );
+    return sec16(o);
+}
+
+/// The final AES Equivalent Inverse Cipher round (x86-64 `AESDECLAST`).
+@trusted
+@constant_time
+@arch(x86_64)
+@target_feature([cpu::Feature::Aesni])
+pub fn aesdeclast(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
+    ensures |r| bytes16(r) == aes_dec_last(bytes16(s), bytes16(rk))
+{
+    let sw = raw16(s);
+    let rkw = raw16(rk);
+    let mut o: [u8; 16] = [0; 16];
+    unsafe immintrin::_mm_storeu_si128(
+        ((&mut o) as *mut [u8; 16]) as *mut immintrin::__m128i_u,
+        immintrin::_mm_aesdeclast_si128(
+            unsafe immintrin::_mm_loadu_si128(((&sw) as *const [u8; 16]) as *const immintrin::__m128i_u),
+            unsafe immintrin::_mm_loadu_si128(((&rkw) as *const [u8; 16]) as *const immintrin::__m128i_u),
+        ),
+    );
+    return sec16(o);
+}
+
+/// `InvMixColumns` on a round key (x86-64 `AESIMC`).
+@trusted
+@constant_time
+@arch(x86_64)
+@target_feature([cpu::Feature::Aesni])
+pub fn aesimc_x64(rk: [Secret<u8>; 16]) [Secret<u8>; 16]
+    ensures |r| bytes16(r) == aes_inv_mix_columns(bytes16(rk))
+{
+    let rkw = raw16(rk);
+    let mut o: [u8; 16] = [0; 16];
+    unsafe immintrin::_mm_storeu_si128(
+        ((&mut o) as *mut [u8; 16]) as *mut immintrin::__m128i_u,
+        immintrin::_mm_aesimc_si128(
+            unsafe immintrin::_mm_loadu_si128(((&rkw) as *const [u8; 16]) as *const immintrin::__m128i_u),
+        ),
+    );
+    return sec16(o);
+}
+
+/// Arm `AESE` (`AddRoundKey`, `ShiftRows`, `SubBytes`).
+@trusted
+@constant_time
+@arch(aarch64)
+@target_feature([cpu::Feature::Aes])
+pub fn aese(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
+    ensures |r| bytes16(r) == arm_aese(bytes16(s), bytes16(rk))
+{
+    let sw = raw16(s);
+    let rkw = raw16(rk);
+    let mut o: [u8; 16] = [0; 16];
+    unsafe arm_neon::vst1q_u8(
+        &mut o[0],
+        arm_neon::vaeseq_u8(unsafe arm_neon::vld1q_u8(&sw[0]), unsafe arm_neon::vld1q_u8(&rkw[0])),
+    );
+    return sec16(o);
+}
+
+/// Arm `AESMC` (`MixColumns`).
+@trusted
+@constant_time
+@arch(aarch64)
+@target_feature([cpu::Feature::Aes])
+pub fn aesmc(s: [Secret<u8>; 16]) [Secret<u8>; 16]
+    ensures |r| bytes16(r) == aes_mix_columns(bytes16(s))
+{
+    let sw = raw16(s);
+    let mut o: [u8; 16] = [0; 16];
+    unsafe arm_neon::vst1q_u8(&mut o[0], arm_neon::vaesmcq_u8(unsafe arm_neon::vld1q_u8(&sw[0])));
+    return sec16(o);
+}
+
+/// Arm `AESD` (`AddRoundKey`, `InvShiftRows`, `InvSubBytes`).
+@trusted
+@constant_time
+@arch(aarch64)
+@target_feature([cpu::Feature::Aes])
+pub fn aesd(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
+    ensures |r| bytes16(r) == arm_aesd(bytes16(s), bytes16(rk))
+{
+    let sw = raw16(s);
+    let rkw = raw16(rk);
+    let mut o: [u8; 16] = [0; 16];
+    unsafe arm_neon::vst1q_u8(
+        &mut o[0],
+        arm_neon::vaesdq_u8(unsafe arm_neon::vld1q_u8(&sw[0]), unsafe arm_neon::vld1q_u8(&rkw[0])),
+    );
+    return sec16(o);
+}
+
+/// Arm `AESIMC` (`InvMixColumns`).
+@trusted
+@constant_time
+@arch(aarch64)
+@target_feature([cpu::Feature::Aes])
+pub fn aesimc_a64(rk: [Secret<u8>; 16]) [Secret<u8>; 16]
+    ensures |r| bytes16(r) == aes_inv_mix_columns(bytes16(rk))
+{
+    let rkw = raw16(rk);
+    let mut o: [u8; 16] = [0; 16];
+    unsafe arm_neon::vst1q_u8(&mut o[0], arm_neon::vaesimcq_u8(unsafe arm_neon::vld1q_u8(&rkw[0])));
+    return sec16(o);
+}
+
+// Big-endian u64 from raw `[u8; 16]` at offset `o` (0 or 8).
+@always_inline
+@constant_time
+@arch(x86_64 | aarch64)
+fn load_be64(b: [u8; 16], o: usize) u64
+    requires o <= 8
+{
+    return b[o] as u64 << 56 | b[o + 1] as u64 << 48 | b[o + 2] as u64 << 40 | b[o + 3] as u64 << 32 | b[o + 4] as u64 << 24 | b[o + 5] as u64 << 16 | b[o + 6] as u64 << 8 | b[o + 7] as u64;
+}
+
+// Reflected 256-bit product `(p3, p2, p1, p0)` reduced modulo `x^128 + x^7 + x^2 + x + 1` (Gueron-Kounavis).
+@always_inline
+@constant_time
+@arch(x86_64 | aarch64)
+fn ghash_reduce(p3: u64, p2: u64, p1: u64, p0: u64) [Secret<u8>; 16] {
+    // Shift the 255-bit reflected product left by 1 bit to align `x^0` at bit 255.
+    let mut q3 = p3 << 1 | p2 >> 63;
+    let mut q2 = p2 << 1 | p1 >> 63;
+    let mut q1 = p1 << 1 | p0 >> 63;
+    let q0 = p0 << 1;
+    // Fold `q0` (x^192..x^255) into `q1` and `q2`, then `q1` (x^128..x^191) into `q2` and `q3`.
+    q1 ^= q0 << 63 ^ q0 << 62 ^ q0 << 57;
+    q2 ^= q0 ^ q0 >> 1 ^ q0 >> 2 ^ q0 >> 7;
+    q2 ^= q1 << 63 ^ q1 << 62 ^ q1 << 57;
+    q3 ^= q1 ^ q1 >> 1 ^ q1 >> 2 ^ q1 >> 7;
+    return sec16(
+        [
+            (q3 >> 56) as u8,
+            (q3 >> 48) as u8,
+            (q3 >> 40) as u8,
+            (q3 >> 32) as u8,
+            (q3 >> 24) as u8,
+            (q3 >> 16) as u8,
+            (q3 >> 8) as u8,
+            q3 as u8,
+            (q2 >> 56) as u8,
+            (q2 >> 48) as u8,
+            (q2 >> 40) as u8,
+            (q2 >> 32) as u8,
+            (q2 >> 24) as u8,
+            (q2 >> 16) as u8,
+            (q2 >> 8) as u8,
+            q2 as u8,
+        ],
+    );
+}
+
+/// GCM GF(2^128) multiply using x86-64 `PCLMULQDQ` (`x86-64-v2+` and above).
+@trusted
+@constant_time
+@arch(x86_64)
+@target_feature([cpu::Feature::Pclmulqdq])
+pub fn ghash_mul_x64(x: [Secret<u8>; 16], y: [Secret<u8>; 16]) [Secret<u8>; 16]
+    ensures |r| bytes16(r) == ghash_mul_spec(bytes16(x), bytes16(y))
+{
+    let xb = raw16(x);
+    let yb = raw16(y);
+    let aw: [u64; 2] = [load_be64(xb, 8), load_be64(xb, 0)];
+    let bw: [u64; 2] = [load_be64(yb, 8), load_be64(yb, 0)];
+    let va = unsafe immintrin::_mm_loadu_si128(((&aw) as *const [u64; 2]) as *const immintrin::__m128i_u);
+    let vb = unsafe immintrin::_mm_loadu_si128(((&bw) as *const [u64; 2]) as *const immintrin::__m128i_u);
+    let mut m00: [u64; 2] = [0; 2];
+    let mut m01: [u64; 2] = [0; 2];
+    let mut m10: [u64; 2] = [0; 2];
+    let mut m11: [u64; 2] = [0; 2];
+    unsafe immintrin::_mm_storeu_si128(
+        ((&mut m00) as *mut [u64; 2]) as *mut immintrin::__m128i_u,
+        immintrin::_mm_clmulepi64_si128(va, vb, 0x00),
+    );
+    unsafe immintrin::_mm_storeu_si128(
+        ((&mut m01) as *mut [u64; 2]) as *mut immintrin::__m128i_u,
+        immintrin::_mm_clmulepi64_si128(va, vb, 0x01),
+    );
+    unsafe immintrin::_mm_storeu_si128(
+        ((&mut m10) as *mut [u64; 2]) as *mut immintrin::__m128i_u,
+        immintrin::_mm_clmulepi64_si128(va, vb, 0x10),
+    );
+    unsafe immintrin::_mm_storeu_si128(
+        ((&mut m11) as *mut [u64; 2]) as *mut immintrin::__m128i_u,
+        immintrin::_mm_clmulepi64_si128(va, vb, 0x11),
+    );
+    let mid0 = m01[0] ^ m10[0];
+    let mid1 = m01[1] ^ m10[1];
+    return ghash_reduce(m11[1], m11[0] ^ mid1, m00[1] ^ mid0, m00[0]);
+}
+
+/// GCM GF(2^128) multiply using arm64 `PMULL` (FEAT_PMULL).
+@trusted
+@constant_time
+@arch(aarch64)
+@target_feature([cpu::Feature::Pmull])
+pub fn ghash_mul_a64(x: [Secret<u8>; 16], y: [Secret<u8>; 16]) [Secret<u8>; 16]
+    ensures |r| bytes16(r) == ghash_mul_spec(bytes16(x), bytes16(y))
+{
+    let xb = raw16(x);
+    let yb = raw16(y);
+    let a0 = load_be64(xb, 8);
+    let a1 = load_be64(xb, 0);
+    let b0 = load_be64(yb, 8);
+    let b1 = load_be64(yb, 0);
+    let m00 = arm_neon::vmull_p64(a0, b0);
+    let m01 = arm_neon::vmull_p64(a0, b1);
+    let m10 = arm_neon::vmull_p64(a1, b0);
+    let m11 = arm_neon::vmull_p64(a1, b1);
+    let mid = m01 ^ m10;
+    let p0 = m00 as u64;
+    let p1 = (m00 >> 64) as u64 ^ mid as u64;
+    let p2 = m11 as u64 ^ (mid >> 64) as u64;
+    let p3 = (m11 >> 64) as u64;
+    return ghash_reduce(p3, p2, p1, p0);
+}
