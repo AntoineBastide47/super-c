@@ -89,6 +89,25 @@ const FF_ROUND: u8 = 2;
 // inside a function, or a loop with a call, that fits one line costs up to a third of its time
 // (`line_fit`).
 const LINE: u32 = 64;
+// Constant-size `O_MEMSET` and non-overlapping `O_MEMCPY` inline up to X64_MEM_INLINE bytes through
+// scratch registers alone (overlapping copies stay at `MEM_INLINE`). Variable-size ops call per-object
+// shared SSE2 leaf stubs (`__sc_out.m*`) up to MEM_FAST_* bytes that tail-jump to libc above that limit.
+const X64_MEM_INLINE: u64 = 256;
+const MEM_FAST_SET: u32 = 2048;
+const MEM_FAST_CPY: u32 = 512;
+const MEM_FAST_MOVE: u32 = 64;
+
+// Whether x86-64 lowers `O_MEMCPY`/`O_MEMSET` `t` inline through scratch registers alone (no call).
+const fn x64_inline_mem(b: &Body, t: Inst) bool {
+    let mut n: u64 = 0;
+    if t.op != O_MEMCPY && t.op != O_MEMSET || !lv::const_of(b, t.c, &mut n) {
+        return false;
+    }
+    if t.op == O_MEMSET || t.aux != MEM_OVERLAP {
+        return n <= X64_MEM_INLINE;
+    }
+    return n <= 16 && (n == 0 || (n & n - 1) == 0);
+}
 // Scratch registers; the vector ones are the ABI's (`Gen.vs0`, `Gen.vs1`).
 const S0: u8 = 10; // r10
 const S1: u8 = 11; // r11
@@ -719,6 +738,59 @@ extend Zf as Copy {}
 // A pending condition: the flags hold the result of the instruction before, which a branch or select
 // right after reads instead of a value.
 
+/// Reusable scratch buffers for `Gen::finish_in`, kept across bodies to avoid per-function heap traffic.
+struct FinScratch {
+    regs: Vector<u8>,
+    xregs: Vector<u8>,
+    push_at: Vector<u32>,
+    xsave_at: Vector<u32>,
+    tpl: Vector<u8>,
+    thru: Map<u32, u32>,
+    stubs: Vector<u32>,
+    enter: Map<u32, u32>,
+    leave: Map<u32, u32>,
+    rets: Vector<u32>,
+    jto: Vector<u32>,
+    cands: Vector<u32>,
+    ats: Vector<u32>,
+    starts: Vector<u32>,
+    lend: Vector<u32>,
+    lcalls: Vector<bool>,
+    heads: Vector<u32>,
+    loops: Vector<u64>,
+    zs: Vector<u32>,
+    zx: Vector<u32>,
+}
+
+extend FinScratch {
+    fn new() FinScratch {
+        return FinScratch {};
+    }
+
+    fn clear(self: &mut Self) {
+        self.regs.truncate(0);
+        self.xregs.truncate(0);
+        self.push_at.truncate(0);
+        self.xsave_at.truncate(0);
+        self.tpl.truncate(0);
+        self.thru.clear();
+        self.stubs.truncate(0);
+        self.enter.clear();
+        self.leave.clear();
+        self.rets.truncate(0);
+        self.jto.truncate(0);
+        self.cands.truncate(0);
+        self.ats.truncate(0);
+        self.starts.truncate(0);
+        self.lend.truncate(0);
+        self.lcalls.truncate(0);
+        self.heads.truncate(0);
+        self.loops.truncate(0);
+        self.zs.truncate(0);
+        self.zx.truncate(0);
+    }
+}
+
 /// The x86-64 generator of one object.
 pub(package) struct Gen {
     pub(package) cr: place::Core,
@@ -818,6 +890,8 @@ pub(package) struct Gen {
     sret_keep: bool,
     sret_lost: bool,
     no_keep: bool, // `kept_sret` failed: the pointer in its slot
+    shrink_tries: u8, // homeless-warm shrink-wrap retries used for the current body
+    shrink_preset: bool, // reuse the expanded `cr.lv.after` from `shrink_expand_homeless`
     resv: u64, // registers no value nor temporary takes
     save_off: i64, // a variadic body's register save area, -1 when none
     // Labels.
@@ -831,6 +905,9 @@ pub(package) struct Gen {
     // symbol (NONE: the callee in r11); whether the body may make them; the return they replace.
     late: Vector<bool>, // `plan_homes`'s values a call reads after its argument moves, kept across bodies
     pro: x::Code, // `finish`'s prologue, kept across bodies
+    fin: FinScratch, // `finish`'s reusable buffers, kept across bodies
+    mem_stubs: [u32; 4], // per-object SSE2 fast-path stub symbols + 1 (`mset0`, `mset`, `mcpy`, `mmov`)
+    cold_fn: bool, // current function is cold (`place::cold_abi`)
     // The remainder the division before it computed (`int_op`) and the product it reads, NONE for none.
     div_pair: u32,
     div_mul: u32,
@@ -884,6 +961,7 @@ extend Gen {
             save_off: -1,
             stop: NONE,
             pro: x::Code::new(),
+            fin: FinScratch::new(),
             div_pair: NONE,
             div_mul: NONE,
             mul_twin: NONE,
@@ -932,11 +1010,15 @@ extend Gen {
         self.sret_keep = false;
         self.sret_lost = false;
         self.no_keep = false;
+        self.shrink_tries = 0;
+        self.shrink_preset = false;
         self.resv = 0;
         self.save_off = -1;
         self.jt.truncate(0);
         self.stop = NONE;
         self.pro.clear();
+        self.mem_stubs = [0; 4];
+        self.cold_fn = false;
         self.div_pair = NONE;
         self.div_mul = NONE;
         self.mul_twin = NONE;
@@ -1113,89 +1195,174 @@ extend Gen {
         return rd;
     }
 
-    // Product `i` of operand `a` (in `ra`) by constant `k` in one-cycle instructions where they take less
-    // time than `imul`'s three cycles (LLVM's x86 lowering): an address (`lea`) by c of 3, 5 or 9; one then
-    // a shift by c * 2^s; two by c * d (d also of 3, 5 or 9) and by 1 + c * 2^j (j of 1 to 3); a shift and
-    // a sum or difference by 2^s + 1 and 2^s - 1; a negation after the first by -c and after a shift by
-    // -2^s. Whether it did.
-    fn mul_const(self: &mut Self, i: u32, a: Value, sz: u32, ra: u8, k: i64) bool {
-        let tz = if k > 0 {
-            k.trailing_zeros() as u32
-        } else {
-            0u32
-        };
-        let odd = k >> tz as i64;
-        if k > 0 && lea_factor(odd) {
-            let rd = self.def(i);
-            self.lea_to(sz, rd, x::ix(ra, ra, (odd - 1).trailing_zeros() as u8, 0));
-            if tz != 0 {
-                self.c.shift_ri(x::SHL, sz, rd, tz);
-            }
-            return true;
-        }
+    // Emit `rd = ra * k` using 1-2 cycle `lea`/shift/add/sub chains (`tmp != rd && tmp != ra` for chains
+    // that need a scratch register; `mul_const` and `ovf_op` share this). Whether it emitted.
+    fn emit_mul_const_r(self: &mut Self, sz: u32, rd: u8, ra: u8, k: i64, tmp: u8) bool {
         if k > 0 {
-            for q in 0..3u32 {
-                let c: i64 = if q == 0 {
-                    3
-                } else if q == 1 {
-                    5
+            let tz = k.trailing_zeros() as u32;
+            let odd = k >> tz as i64;
+            if odd == 1 && tz < sz * 8 {
+                if tz == 0 {
+                    if rd != ra {
+                        self.c.mov_rr(sz, rd, ra);
+                    }
+                } else if tz == 1 {
+                    self.lea_to(sz, rd, x::ix(ra, ra, 0, 0));
                 } else {
-                    9
-                };
-                let sc = (c - 1).trailing_zeros() as u8;
-                if k % c == 0 && lea_factor(k / c) {
-                    let rd = self.def(i);
-                    self.lea_to(sz, rd, x::ix(ra, ra, sc, 0));
-                    self.lea_to(sz, rd, x::ix(rd, rd, (k / c - 1).trailing_zeros() as u8, 0));
-                    return true;
+                    if rd != ra {
+                        self.c.mov_rr(sz, rd, ra);
+                    }
+                    self.c.shift_ri(x::SHL, sz, rd, tz);
                 }
-                for j in 1..4u8 {
-                    if k == 1 + (c << j as i64) {
-                        // c times the operand in the result's register, unless that is the operand's.
-                        let rd = self.def(i);
-                        let s = if rd == ra {
-                            self.tmp(false)
-                        } else {
-                            rd
-                        };
-                        self.lea_to(sz, s, x::ix(ra, ra, sc, 0));
-                        self.lea_to(sz, rd, x::ix(ra, s, j, 0));
+                return true;
+            }
+            if lea_factor(odd) {
+                self.lea_to(sz, rd, x::ix(ra, ra, (odd - 1).trailing_zeros() as u8, 0));
+                if tz != 0 {
+                    self.c.shift_ri(x::SHL, sz, rd, tz);
+                }
+                return true;
+            }
+            if tz == 0 {
+                for q in 0..3u32 {
+                    let c: i64 = if q == 0 {
+                        3
+                    } else if q == 1 {
+                        5
+                    } else {
+                        9
+                    };
+                    let sc = (c - 1).trailing_zeros() as u8;
+                    if k % c == 0 && lea_factor(k / c) {
+                        self.lea_to(sz, rd, x::ix(ra, ra, sc, 0));
+                        self.lea_to(sz, rd, x::ix(rd, rd, (k / c - 1).trailing_zeros() as u8, 0));
                         return true;
+                    }
+                    for j in 1..4u8 {
+                        if k == 1 + (c << j as i64) {
+                            let s = if rd == ra {
+                                tmp
+                            } else {
+                                rd
+                            };
+                            self.lea_to(sz, s, x::ix(ra, ra, sc, 0));
+                            self.lea_to(sz, rd, x::ix(ra, s, j, 0));
+                            return true;
+                        }
                     }
                 }
             }
+            // (2^s + 1) << tz (s >= 4) and (2^s - 1) << tz (s >= 3): two parallel shifts + add/sub (2 cycles).
+            let plus = odd > 9 && (odd - 1 & odd - 2) == 0;
+            let minus = !plus && odd >= 7 && odd < 0x4000000000000000 && (odd & odd + 1) == 0;
+            if plus || minus {
+                let sh = if plus {
+                    (odd - 1).trailing_zeros() as u32
+                } else {
+                    (odd + 1).trailing_zeros() as u32
+                };
+                if sh + tz < sz * 8 {
+                    let op = ast::pick(plus, x::ADD, x::SUB);
+                    if tz == 0 {
+                        let src = if rd == ra {
+                            self.c.mov_rr(sz, tmp, ra);
+                            tmp
+                        } else {
+                            self.c.mov_rr(sz, rd, ra);
+                            ra
+                        };
+                        self.c.shift_ri(x::SHL, sz, rd, sh);
+                        self.c.alu_rr(op, sz, rd, src);
+                    } else {
+                        if tz == 1 {
+                            self.lea_to(sz, tmp, x::ix(ra, ra, 0, 0));
+                        } else {
+                            self.c.mov_rr(sz, tmp, ra);
+                            self.c.shift_ri(x::SHL, sz, tmp, tz);
+                        }
+                        if rd != ra {
+                            self.c.mov_rr(sz, rd, ra);
+                        }
+                        self.c.shift_ri(x::SHL, sz, rd, sh + tz);
+                        self.c.alu_rr(op, sz, rd, tmp);
+                    }
+                    return true;
+                }
+            }
+            return false;
         }
-        // 2^s + 1 past 9, 2^s - 1 from 7: the operand shifted, then it added or subtracted.
-        let plus = k > 9 && (k - 1 & k - 2) == 0;
-        if plus || k >= 7 && (k & k + 1) == 0 {
-            let sh = if plus {
-                (k - 1).trailing_zeros() as u32
-            } else {
-                (k + 1).trailing_zeros() as u32
-            };
-            let op = ast::pick(plus, x::ADD, x::SUB);
+        if k < 0 && k > -2147483648 {
+            let n = -k;
+            if lea_factor(n) {
+                self.lea_to(sz, rd, x::ix(ra, ra, (n - 1).trailing_zeros() as u8, 0));
+                self.c.unary(x::NEG, sz, rd);
+                return true;
+            }
+            if n >= 2 && (n & n - 1) == 0 && n.trailing_zeros() as u32 < sz * 8 {
+                if rd != ra {
+                    self.c.mov_rr(sz, rd, ra);
+                }
+                self.c.shift_ri(x::SHL, sz, rd, n.trailing_zeros() as u32);
+                self.c.unary(x::NEG, sz, rd);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Product `i` of operand `a` (in `ra`) by constant `k` in one-cycle instructions where they take less
+    // time than `imul`'s three cycles (LLVM's x86 lowering): an address (`lea`) by c of 3, 5 or 9; one then
+    // a shift by c * 2^s; two by c * d (d also of 3, 5 or 9) and by 1 + c * 2^j (j of 1 to 3); shifts and
+    // a sum or difference by (2^s +/- 1) * 2^tz; a negation after `lea` or shift by -c or -2^s.
+    fn mul_const(self: &mut Self, i: u32, a: Value, sz: u32, ra: u8, k: i64) bool {
+        if k > 0 {
+            let tz = k.trailing_zeros() as u32;
+            let odd = k >> tz as i64;
+            let mut ok = odd == 1 && tz < sz * 8 || lea_factor(odd);
+            if !ok && tz == 0 {
+                for q in 0..3u32 {
+                    let c: i64 = if q == 0 {
+                        3
+                    } else if q == 1 {
+                        5
+                    } else {
+                        9
+                    };
+                    if k % c == 0 && lea_factor(k / c) {
+                        ok = true;
+                    }
+                    for j in 1..4u8 {
+                        if k == 1 + (c << j as i64) {
+                            ok = true;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                let plus = odd > 9 && (odd - 1 & odd - 2) == 0;
+                let minus = !plus && odd >= 7 && odd < 0x4000000000000000 && (odd & odd + 1) == 0;
+                if plus || minus {
+                    let sh = if plus {
+                        (odd - 1).trailing_zeros() as u32
+                    } else {
+                        (odd + 1).trailing_zeros() as u32
+                    };
+                    ok = sh + tz < sz * 8;
+                }
+            }
+            if !ok {
+                return false;
+            }
             let rd = self.def(i);
-            let src = if rd == ra {
-                let s = self.tmp(false);
-                self.c.mov_rr(sz, s, ra);
-                s
-            } else {
-                self.c.mov_rr(sz, rd, ra);
-                ra
-            };
-            self.c.shift_ri(x::SHL, sz, rd, sh);
-            self.c.alu_rr(op, sz, rd, src);
-            return true;
+            return self.emit_mul_const_r(sz, rd, ra, k, S0);
         }
         if k < 0 && k > -2147483648 {
             let n = -k;
             if lea_factor(n) {
                 let rd = self.def(i);
-                self.lea_to(sz, rd, x::ix(ra, ra, (n - 1).trailing_zeros() as u8, 0));
-                self.c.unary(x::NEG, sz, rd);
-                return true;
+                return self.emit_mul_const_r(sz, rd, ra, k, S0);
             }
-            if n >= 2 && (n & n - 1) == 0 {
+            if n >= 2 && (n & n - 1) == 0 && n.trailing_zeros() as u32 < sz * 8 {
                 let rd = self.def_from(i, a, ra);
                 self.c.shift_ri(x::SHL, sz, rd, n.trailing_zeros() as u32);
                 self.c.unary(x::NEG, sz, rd);
@@ -1897,6 +2064,7 @@ extend Gen {
         } else {
             self.cr.plan_rhint(V0, arg_gp_sysv[0..6], arg_fp[0..8], false);
         }
+        gc::plan_call_hints(self);
         let _ = gc::plan_homes_params(self, Gen::clobbers, false, self.arg(0));
         gc::plan_cover(self, false);
         let sets = lv::Sets {
@@ -2093,7 +2261,10 @@ extend Gen {
             }
         }
         if t.op == O_MULO && t.aux != OV_SIGNED && type_bits(t.ty, self.cr.ptr) == 64 {
-            return 8;
+            let mut k: u64 = 0;
+            if !self.cr.const_of(t.b, &mut k) && !self.cr.const_of(t.a, &mut k) {
+                return 8;
+            }
         }
         if t.op >= O_SDIV && t.op <= O_UREM {
             return 7;
@@ -2444,7 +2615,7 @@ extend Gen {
 
     const fn clobbers(b: &Body, t: Inst) bool {
         let op = t.op;
-        if op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_VOP && !lv::reduces(t) || (op == O_MEMCPY || op == O_MEMSET) && !inline_mem(
+        if op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_VOP && !lv::reduces(t) || (op == O_MEMCPY || op == O_MEMSET) && !x64_inline_mem(
             b,
             t,
         ) {
@@ -2732,7 +2903,7 @@ extend Gen {
             } else if op == O_MULHU || op == O_MULHS || op >= O_SDIV && op <= O_UREM || op == O_MULO && type_bits(
                 t.ty,
                 8,
-            ) == 64 {
+            ) == 64 && !self.cr.const_of(t.b, &mut k) && !self.cr.const_of(t.a, &mut k) {
                 free &= ~(bit(x::RAX) | bit(x::RDX));
             } else if shift && !is_vec(t.ty) && !(self.cr.const_of(t.b, &mut k) && k < type_bits(t.ty, self.cr.ptr) as u64) && (!self.cpu.bmi2 || self.cr.lv.pfold[i] || t.ty == T_I128) {
                 // BMI2's shifts take the count anywhere (a folded shift's rotation still takes cl).
@@ -4443,6 +4614,7 @@ extend Gen {
         self.z512 = self.cpu.vector == 64;
         self.cr.lv.fold_max = 8;
         self.pm = !b.naked && b.sig != NONE && place::preserve_most(p, s, b.pool[b.sig as usize + 1]);
+        self.cold_fn = place::cold_abi(ps, p.spell(ps.name));
         self.sc_wide_self = !b.naked && b.sig != NONE && place::sc_wide_ret(p, s, b.pool[b.sig as usize + 1]);
         // The parameters' places, which the folds read (`lv::Live::mem_params`).
         classify(self.win, self.sc_self, self.sc_wide_self, b, b.sig, self.cr.ptr, self.cr.vregs, &mut self.cr.self_lay);
@@ -4480,8 +4652,10 @@ extend Gen {
         // canary and the analysis of the body but its layout.
         if self.cr.again {
             self.cr.again = false;
-            self.cr.lv.after.truncate(0);
-            self.cr.lv.relayout(b);
+            if !self.shrink_preset {
+                self.cr.lv.after.truncate(0);
+                self.cr.lv.relayout(b);
+            }
         } else {
             intrin::of_symbols(unsafe &*self.cr.pkg, b, "x86_64", &mut self.cr.itpl);
             if self.cpu.sse41 {
@@ -4495,7 +4669,11 @@ extend Gen {
             self.cr.lv.after.truncate(0);
             self.cr.lv.run(b);
         }
-        self.cr.shrink = !self.pm && !self.cr.no_shrink && self.shrinkable();
+        self.cr.shrink = if self.shrink_preset {
+            true
+        } else {
+            !self.pm && !self.cr.no_shrink && self.shrinkable()
+        };
         self.ec.clear();
         if self.cr.shrink {
             self.cr.lv.relayout(b);
@@ -4574,6 +4752,13 @@ extend Gen {
         self.plan_homes();
         self.cr.seg_reset();
         if self.cr.shrink && self.cr.lv.homeless(&self.cr.want) {
+            if self.shrink_tries < 1 && b.insts.len() as u32 <= lv::WARM_SIZE && place::shrink_expand_homeless(
+                &mut self.cr,
+                self.xhome & ~self.resv,
+                self.xscr_cap,
+            ) && (!self.win || self.cr.lv.after_out(b) == 0) {
+                return self.reshrunk(s, local);
+            }
             return self.unshrunk(s, local);
         }
         self.entry();
@@ -4624,13 +4809,28 @@ extend Gen {
         return ok2;
     }
 
+    // Retry shrink-wrapping `s` with an expanded `cr.lv.after` set that absorbs homeless warm blocks.
+    fn reshrunk(self: &mut Self, s: u32, local: bool) bool {
+        let prev_preset = self.shrink_preset;
+        self.shrink_tries += 1;
+        self.shrink_preset = true;
+        self.cr.again = true;
+        let ok = self.func_body(s, local);
+        self.shrink_preset = prev_preset;
+        self.shrink_tries -= 1;
+        return ok;
+    }
+
     // The warm code of shrink-wrapped function `s` needs the frame: once more, with the frame set up at the
     // entry.
     fn unshrunk(self: &mut Self, s: u32, local: bool) bool {
+        let prev_preset = self.shrink_preset;
+        self.shrink_preset = false;
         self.cr.no_shrink = true;
         self.cr.again = true;
         let ok = self.func_body(s, local);
         self.cr.no_shrink = false;
+        self.shrink_preset = prev_preset;
         return ok;
     }
 
@@ -4728,6 +4928,7 @@ extend Gen {
         gc::entry_params(self, false, 16, false, Gen::clobbers);
         gc::entry_ret_agg(self, self.arg(0));
         self.cr.init_slot_aliases(self.cr.self_lay.ret.kind == ab::L_SRET && (rt & AGG) == 0, self.cpu.vector.max(16));
+        self.cr.plan_clean_z(false);
         self.cr.lock = 0;
         self.entering = false;
     }
@@ -4961,7 +5162,8 @@ extend Gen {
     fn ext(self: &mut Self, v: Value, signed: bool, bits: u32) u8 {
         let r = self.reg(v);
         let xv = self.cr.vx(v);
-        if !signed && self.cr.va[xv as usize].clean && !self.cr.narrow(v) {
+        let cz = !signed && self.cr.is_clean_z(v, false) && type_bits(self.cr.vt(v), self.cr.ptr) <= bits;
+        if !signed && self.cr.va[xv as usize].clean && !self.cr.narrow(v) || cz {
             return r;
         }
         // A value in the plan's register in the block that defines it is extended in place, once for
@@ -5874,11 +6076,13 @@ extend Gen {
             return true;
         }
         if op == O_MUL {
-            let mut ra = self.reg(t.a);
-            if kc && self.mul_const(i, t.a, sz, ra, k) {
+            let ka = !kc && self.imm32_of(t.a, bits, &mut k);
+            let va = ast::pick(ka, t.b, t.a);
+            let mut ra = self.reg(va);
+            if (kc || ka) && self.mul_const(i, va, sz, ra, k) {
                 return true;
             }
-            if kc {
+            if kc || ka {
                 let rd = self.def(i);
                 self.c.imul_ri(sz, rd, ra, k);
                 return true;
@@ -6276,28 +6480,117 @@ extend Gen {
             // Overflow: the 32-bit result differs from its own extension of the low bits.
             self.c.ext(bits / 8, 4, signed, S1, rd);
             self.c.alu_rr(x::CMP, 4, S1, rd);
-        } else if op == O_MULO && !signed && sz == 8 {
-            self.vacate(x::RAX);
-            self.vacate(x::RDX);
-            let ra = self.reg(t.a);
-            let rb = self.reg(t.b);
-            self.c.mov_rr(8, x::RAX, ra);
-            self.c.unary(x::MUL, 8, rb);
-            cc = x::CC_O;
-            self.flag_of(i, cc);
-            self.result_in(i, x::RAX);
-            return true;
-        } else if op == O_MULO && !signed {
-            // 32 bits: the product of the zero-extended operands, its high half not 0.
-            let ra = self.reg(t.a);
-            let rb = self.reg(t.b);
-            let rd = self.def(i);
-            self.c.mov_rr(4, rd, ra);
-            self.c.mov_rr(4, S1, rb);
-            self.c.imul_rr(8, rd, S1);
-            self.c.mov_rr(8, S1, rd);
-            self.c.shift_ri(x::SHR, 8, S1, 32);
-        } else if op != O_MULO && (self.ld_folded(t.b) || op == O_ADDO && self.ld_folded(t.a)) {
+        } else if op == O_MULO {
+            let mut ck: u64 = 0;
+            let kb = self.cr.const_of(t.b, &mut ck);
+            let ka = !kb && self.cr.const_of(t.a, &mut ck);
+            if !signed && (kb || ka) {
+                let va = ast::pick(kb, t.a, t.b);
+                let max_u = mask_of(bits);
+                let m = ck & max_u;
+                let need_res = self.cr.lv.uses[self.cr.vx(i) as usize] != 0;
+                if m == 0 {
+                    let rd = self.def(i);
+                    let z = ast::pick(need_res, rd, S1);
+                    self.c.alu_rr(x::XOR, 4, z, z);
+                    cc = x::CC_NE;
+                } else if m == 1 {
+                    let ra = self.reg(va);
+                    let _ = self.def_from(i, va, ra);
+                    self.c.alu_rr(x::XOR, 4, S1, S1);
+                    cc = x::CC_NE;
+                } else if m == 2 {
+                    let ra = self.reg(va);
+                    let rd = self.def_from(i, va, ra);
+                    self.c.alu_rr(x::ADD, sz, rd, rd);
+                    cc = x::CC_B;
+                } else if (m & m - 1) == 0 {
+                    let s = m.trailing_zeros() as u32;
+                    let ra = self.reg(va);
+                    let rd = self.def(i);
+                    self.c.mov_rr(sz, S1, ra);
+                    if need_res {
+                        if rd != ra {
+                            self.c.mov_rr(sz, rd, ra);
+                        }
+                        self.c.shift_ri(x::SHL, sz, rd, s);
+                    }
+                    self.c.shift_ri(x::SHR, sz, S1, bits - s);
+                    cc = x::CC_NE;
+                } else {
+                    let limit = max_u / m;
+                    let ra = self.reg(va);
+                    let rd = self.def(i);
+                    let mut src = ra;
+                    if need_res {
+                        if rd == ra {
+                            self.c.mov_rr(sz, S0, ra);
+                            src = S0;
+                        }
+                        if m <= 0x7FFFFFFF && self.emit_mul_const_r(sz, rd, src, m as i64, S1) {
+                            // `rd` computed via lea/shift chain without touching `src`.
+                        } else if m <= 0x7FFFFFFF {
+                            self.c.imul_ri(sz, rd, src, m as i32);
+                        } else {
+                            self.c.mov_ri(S1, m);
+                            if rd != src {
+                                self.c.mov_rr(sz, rd, src);
+                            }
+                            self.c.imul_rr(sz, rd, S1);
+                        }
+                    }
+                    if limit <= 0x7FFFFFFF {
+                        self.c.alu_ri(x::CMP, sz, src, limit as i32);
+                    } else {
+                        self.c.mov_ri(S1, limit);
+                        self.c.alu_rr(x::CMP, sz, src, S1);
+                    }
+                    cc = x::CC_A;
+                }
+            } else if !signed && sz == 8 {
+                self.vacate(x::RAX);
+                self.vacate(x::RDX);
+                let ra = self.reg(t.a);
+                let rb = self.reg(t.b);
+                self.c.mov_rr(8, x::RAX, ra);
+                self.c.unary(x::MUL, 8, rb);
+                cc = x::CC_O;
+                self.flag_of(i, cc);
+                self.result_in(i, x::RAX);
+                return true;
+            } else if !signed {
+                // 32 bits: the product of the zero-extended operands, its high half not 0.
+                let ra = self.reg(t.a);
+                let rb = self.reg(t.b);
+                let rd = self.def(i);
+                self.c.mov_rr(4, rd, ra);
+                self.c.mov_rr(4, S1, rb);
+                self.c.imul_rr(8, rd, S1);
+                self.c.mov_rr(8, S1, rd);
+                self.c.shift_ri(x::SHR, 8, S1, 32);
+            } else {
+                let mut k: i32 = 0;
+                let ikb = self.imm32_of(t.b, bits, &mut k);
+                let ika = !ikb && self.imm32_of(t.a, bits, &mut k);
+                if ikb || ika {
+                    let va = ast::pick(ikb, t.a, t.b);
+                    let ra = self.reg(va);
+                    if k == 2 {
+                        let rd = self.def_from(i, va, ra);
+                        self.c.alu_rr(x::ADD, sz, rd, rd);
+                    } else {
+                        let rd = self.def(i);
+                        self.c.imul_ri(sz, rd, ra, k);
+                    }
+                } else {
+                    let ra = self.reg(t.a);
+                    let rb = self.reg(t.b);
+                    let rd = self.def_from(i, t.a, ra);
+                    self.c.imul_rr(sz, rd, rb);
+                }
+                cc = x::CC_O;
+            }
+        } else if self.ld_folded(t.b) || op == O_ADDO && self.ld_folded(t.a) {
             // An operand load that folds into the sum or difference (`lv::Live::carry_load`): it reads the
             // memory.
             let (l, o) = if self.ld_folded(t.b) {
@@ -6317,25 +6610,20 @@ extend Gen {
         } else {
             let ra = self.reg(t.a);
             let mut k: i32 = 0;
-            let imm = op != O_MULO && self.imm32_of(t.b, bits, &mut k);
+            let imm = self.imm32_of(t.b, bits, &mut k);
             let rb = if imm {
                 NOREG
             } else {
                 self.reg(t.b)
             };
             let rd = self.def_from(i, t.a, ra);
-            if op == O_MULO {
-                self.c.imul_rr(sz, rd, rb);
-                cc = x::CC_O;
+            let a = ast::pick(op == O_ADDO, x::ADD, x::SUB);
+            if imm {
+                self.c.alu_ri(a, sz, rd, k);
             } else {
-                let a = ast::pick(op == O_ADDO, x::ADD, x::SUB);
-                if imm {
-                    self.c.alu_ri(a, sz, rd, k);
-                } else {
-                    self.c.alu_rr(a, sz, rd, rb);
-                }
-                cc = ast::pick(signed, x::CC_O, x::CC_B);
+                self.c.alu_rr(a, sz, rd, rb);
             }
+            cc = ast::pick(signed, x::CC_O, x::CC_B);
         }
         self.flag_of(i, cc);
         return true;
@@ -6501,7 +6789,10 @@ extend Gen {
             let ra = self.reg(t.a);
             // A zero extension of a value whose register holds nothing above its bits (a byte load's, say)
             // gives it another type.
-            if op == O_ZEXT && self.cr.va[self.cr.vx(t.a) as usize].clean && !self.cr.narrow(t.a) {
+            if op == O_ZEXT && (self.cr.va[self.cr.vx(t.a) as usize].clean && !self.cr.narrow(t.a) || self.cr.is_clean_z(
+                t.a,
+                true,
+            )) {
                 let _ = self.def_from(i, t.a, ra);
                 self.cr.va.index_mut(i as usize).clean = true;
                 return true;
@@ -7152,8 +7443,9 @@ extend Gen {
         return true;
     }
 
-    // `memcpy` and `memset`: inline for a constant size up to MEM_INLINE bytes (an overlapping copy loads
-    // every chunk before storing one), else a call of the C library's routine.
+    // `memcpy` and `memset`: inline for a constant size up to X64_MEM_INLINE bytes (overlapping copies up
+    // to MEM_INLINE, loading every chunk before storing one); for run-time sizes in warm code, call a
+    // per-object shared SSE2 leaf stub up to MEM_FAST_* bytes falling back to the C library routine.
     fn mem_block(self: &mut Self, i: u32, t: Inst) bool {
         let mut n: u64 = 0;
         let known = self.cr.const_of(t.c, &mut n);
@@ -7161,7 +7453,8 @@ extend Gen {
         if known && n == 0 {
             return true; // no byte to write
         }
-        if known && n <= MEM_INLINE {
+        let inline_lim = ast::pick(overlap, MEM_INLINE, X64_MEM_INLINE);
+        if known && n <= inline_lim {
             let (db0, doff) = self.addr(t.a, 0);
             let db = self.save_s1(db0);
             if t.op == O_MEMSET {
@@ -7188,6 +7481,15 @@ extend Gen {
                     } else {
                         self.c.movd_to_x(8, vs, S1);
                         self.c.sse_rr(0x66, 0x0F6C, vs, vs);
+                    }
+                    if n > 128 && !self.keep_flags && db != S0 {
+                        at = n as u32 & ~31u32;
+                        self.c.mov_ri(S0, (at as u64).wrapping_neg());
+                        let top = self.c.len();
+                        self.c.vstore(16, vs, x::ix(db, S0, 0, (doff + at as i64) as i32));
+                        self.c.vstore(16, vs, x::ix(db, S0, 0, (doff + at as i64 + 16) as i32));
+                        self.c.alu_ri(x::ADD, 8, S0, 32);
+                        self.c.jcc_back(x::CC_NE, top);
                     }
                     while n as u32 - at >= 16 {
                         self.c.vstore(16, vs, x::at(db, (doff + at as i64) as i32));
@@ -7247,8 +7549,231 @@ extend Gen {
             self.cr.tail_ret = i + 1;
             return true;
         }
+        if !known && !self.cold_fn && !self.cr.rare(i) {
+            self.rt_args(vs);
+            let kind: usize = if t.op == O_MEMSET {
+                let mut k: u64 = 0;
+                ast::pick(self.cr.const_of(t.b, &mut k) && (k & 0xFF) == 0, 0usize, 1)
+            } else {
+                ast::pick(overlap, 3usize, 2)
+            };
+            self.mem_fast_call(kind, name);
+            return true;
+        }
         self.rt_call(name, vs);
         return true;
+    }
+
+    // Call a per-object shared SSE2 fast-path leaf stub (`__sc_out.mset0` / `mset` / `mcpy` / `mmov`)
+    // for variable-size `O_MEMSET` / `O_MEMCPY`, emitting the stub once in warm `S_TEXT`.
+    // Expects `(arg0=dst, arg1=byte/src, arg2=len)` from `rt_args`; tail-jumps to libc above `MEM_FAST_*`.
+    // Pure leaf (no stack traffic, only caller-saved GP + xmm0..xmm3 on both SysV and Win64).
+    fn mem_fast_call(self: &mut Self, kind: usize, name: str) {
+        let mut sym = self.mem_stubs[kind];
+        if sym == 0 {
+            let dst = self.arg(0);
+            let val = self.arg(1);
+            let len = self.arg(2);
+            let t0 = x::R10;
+            let t1 = x::R11;
+            let t2 = x::RAX;
+            let t3 = x::R9;
+            let mut sc = x::Code::new();
+            sc.test_rr(8, len, len);
+            let b_zero = sc.jcc32(x::CC_E);
+            let lim = if kind <= 1 {
+                MEM_FAST_SET
+            } else {
+                ast::pick(kind == 3, MEM_FAST_MOVE, MEM_FAST_CPY)
+            };
+            sc.alu_ri(x::CMP, 8, len, lim as i32);
+            let b_slow = sc.jcc32(x::CC_A);
+            if kind <= 1 {
+                if kind == 0 {
+                    sc.alu_rr(x::XOR, 4, t2, t2);
+                    sc.sse_rr(0x66, 0x0FEF, 0, 0);
+                } else {
+                    sc.ext(1, 4, false, t2, val);
+                    sc.mov_ri(t0, 0x0101010101010101);
+                    sc.imul_rr(8, t2, t0);
+                    sc.movd_to_x(8, 0, t2);
+                    sc.sse_rr(0x66, 0x0F6C, 0, 0);
+                }
+                sc.lea(t1, x::ix(dst, len, 0, 0));
+                sc.alu_ri(x::CMP, 8, len, 16);
+                let b_lt16 = sc.jcc32(x::CC_B);
+                // 16..32 bytes: two overlapping 16-byte stores.
+                sc.alu_ri(x::CMP, 8, len, 32);
+                let b_gt32 = sc.jcc32(x::CC_A);
+                sc.vstore(16, 0, x::at(dst, 0));
+                sc.vstore(16, 0, x::at(t1, -16));
+                sc.ret();
+                // 33..64 bytes: four overlapping 16-byte stores.
+                sc.land(b_gt32, sc.len());
+                sc.alu_ri(x::CMP, 8, len, 64);
+                let b_gt64 = sc.jcc32(x::CC_A);
+                sc.vstore(16, 0, x::at(dst, 0));
+                sc.vstore(16, 0, x::at(dst, 16));
+                sc.vstore(16, 0, x::at(t1, -32));
+                sc.vstore(16, 0, x::at(t1, -16));
+                sc.ret();
+                // 65..MEM_FAST_SET bytes: 64-byte unrolled SSE2 loop + trailing overlapping 64 bytes.
+                sc.land(b_gt64, sc.len());
+                sc.alu_ri(x::SUB, 8, t1, 64);
+                let loop_at = sc.len();
+                sc.vstore(16, 0, x::at(dst, 0));
+                sc.vstore(16, 0, x::at(dst, 16));
+                sc.vstore(16, 0, x::at(dst, 32));
+                sc.vstore(16, 0, x::at(dst, 48));
+                sc.alu_ri(x::ADD, 8, dst, 64);
+                sc.alu_rr(x::CMP, 8, dst, t1);
+                sc.jcc_back(x::CC_B, loop_at);
+                sc.vstore(16, 0, x::at(t1, 0));
+                sc.vstore(16, 0, x::at(t1, 16));
+                sc.vstore(16, 0, x::at(t1, 32));
+                sc.vstore(16, 0, x::at(t1, 48));
+                sc.ret();
+                // 1..15 bytes.
+                sc.land(b_lt16, sc.len());
+                sc.test_ri(4, len, 8);
+                let b_lt8 = sc.jcc32(x::CC_E);
+                sc.store(8, t2, x::at(dst, 0));
+                sc.store(8, t2, x::at(t1, -8));
+                sc.ret();
+                sc.land(b_lt8, sc.len());
+                sc.test_ri(4, len, 4);
+                let b_lt4 = sc.jcc32(x::CC_E);
+                sc.store(4, t2, x::at(dst, 0));
+                sc.store(4, t2, x::at(t1, -4));
+                sc.ret();
+                sc.land(b_lt4, sc.len());
+                sc.test_ri(4, len, 2);
+                let b_lt2 = sc.jcc32(x::CC_E);
+                sc.store(2, t2, x::at(dst, 0));
+                sc.store(2, t2, x::at(t1, -2));
+                sc.ret();
+                sc.land(b_lt2, sc.len());
+                sc.store(1, t2, x::at(dst, 0));
+            } else {
+                let overlap = kind == 3;
+                sc.lea(t0, x::ix(dst, len, 0, 0));
+                sc.lea(t1, x::ix(val, len, 0, 0));
+                sc.alu_ri(x::CMP, 8, len, 16);
+                let b_lt16 = sc.jcc32(x::CC_B);
+                // 16..32 bytes: load both halves before storing either (overlap-safe).
+                sc.alu_ri(x::CMP, 8, len, 32);
+                let b_gt32 = sc.jcc32(x::CC_A);
+                sc.vload(16, 0, x::at(val, 0));
+                sc.vload(16, 1, x::at(t1, -16));
+                sc.vstore(16, 0, x::at(dst, 0));
+                sc.vstore(16, 1, x::at(t0, -16));
+                sc.ret();
+                // 33..64 bytes: load all 4 xmm regs before storing any (overlap-safe).
+                sc.land(b_gt32, sc.len());
+                let mut b_gt64 = NONE;
+                if !overlap {
+                    sc.alu_ri(x::CMP, 8, len, 64);
+                    b_gt64 = sc.jcc32(x::CC_A);
+                }
+                sc.vload(16, 0, x::at(val, 0));
+                sc.vload(16, 1, x::at(val, 16));
+                sc.vload(16, 2, x::at(t1, -32));
+                sc.vload(16, 3, x::at(t1, -16));
+                sc.vstore(16, 0, x::at(dst, 0));
+                sc.vstore(16, 1, x::at(dst, 16));
+                sc.vstore(16, 2, x::at(t0, -32));
+                sc.vstore(16, 3, x::at(t0, -16));
+                sc.ret();
+                // 65..MEM_FAST_CPY bytes (non-overlapping): 64-byte unrolled SSE2 loop + trailing 64 bytes.
+                if !overlap {
+                    sc.land(b_gt64, sc.len());
+                    sc.alu_ri(x::SUB, 8, t0, 64);
+                    sc.alu_ri(x::SUB, 8, t1, 64);
+                    let loop_at = sc.len();
+                    sc.vload(16, 0, x::at(val, 0));
+                    sc.vload(16, 1, x::at(val, 16));
+                    sc.vload(16, 2, x::at(val, 32));
+                    sc.vload(16, 3, x::at(val, 48));
+                    sc.vstore(16, 0, x::at(dst, 0));
+                    sc.vstore(16, 1, x::at(dst, 16));
+                    sc.vstore(16, 2, x::at(dst, 32));
+                    sc.vstore(16, 3, x::at(dst, 48));
+                    sc.alu_ri(x::ADD, 8, val, 64);
+                    sc.alu_ri(x::ADD, 8, dst, 64);
+                    sc.alu_rr(x::CMP, 8, dst, t0);
+                    sc.jcc_back(x::CC_B, loop_at);
+                    sc.vload(16, 0, x::at(t1, 0));
+                    sc.vload(16, 1, x::at(t1, 16));
+                    sc.vload(16, 2, x::at(t1, 32));
+                    sc.vload(16, 3, x::at(t1, 48));
+                    sc.vstore(16, 0, x::at(t0, 0));
+                    sc.vstore(16, 1, x::at(t0, 16));
+                    sc.vstore(16, 2, x::at(t0, 32));
+                    sc.vstore(16, 3, x::at(t0, 48));
+                    sc.ret();
+                }
+                // 1..15 bytes (overlap-safe).
+                sc.land(b_lt16, sc.len());
+                sc.test_ri(4, len, 8);
+                let b_lt8 = sc.jcc32(x::CC_E);
+                sc.load(8, false, t2, x::at(val, 0));
+                sc.load(8, false, t3, x::at(t1, -8));
+                sc.store(8, t2, x::at(dst, 0));
+                sc.store(8, t3, x::at(t0, -8));
+                sc.ret();
+                sc.land(b_lt8, sc.len());
+                sc.test_ri(4, len, 4);
+                let b_lt4 = sc.jcc32(x::CC_E);
+                sc.load(4, false, t2, x::at(val, 0));
+                sc.load(4, false, t3, x::at(t1, -4));
+                sc.store(4, t2, x::at(dst, 0));
+                sc.store(4, t3, x::at(t0, -4));
+                sc.ret();
+                sc.land(b_lt4, sc.len());
+                sc.test_ri(4, len, 2);
+                let b_lt2 = sc.jcc32(x::CC_E);
+                sc.load(2, false, t2, x::at(val, 0));
+                sc.load(2, false, t3, x::at(t1, -2));
+                sc.store(2, t2, x::at(dst, 0));
+                sc.store(2, t3, x::at(t0, -2));
+                sc.ret();
+                sc.land(b_lt2, sc.len());
+                sc.load(1, false, t2, x::at(val, 0));
+                sc.store(1, t2, x::at(dst, 0));
+            }
+            sc.land(b_zero, sc.len());
+            sc.ret();
+            sc.land(b_slow, sc.len());
+            sc.byte(0xE9);
+            let mut ats = Vector::<u32>::new();
+            ats.push(sc.len());
+            sc.d32(0);
+            let no_heads = Vector::<u32>::new();
+            let no_ins: [u8; 0] = [];
+            sc.relax(&mut ats, &no_heads, 0, x::NO_INS, no_ins);
+            let sname = switch kind {
+                0 => "__sc_out.mset0",
+                1 => "__sc_out.mset",
+                2 => "__sc_out.mcpy",
+                _ => "__sc_out.mmov",
+            };
+            let o_e = self.cr.obj();
+            let esym = o_e.sym(sname);
+            let ext = o_e.sym(name);
+            let sz = sc.len();
+            let at = o_e.define(esym, ob::S_TEXT, 4, sz, ob::SF_FUNC);
+            o_e.put(ob::S_TEXT, sc.b[0..sc.b.len()]);
+            o_e.reloc(ob::S_TEXT, x::R_PLT32, at as u32 + ats[0], ext, -4);
+            if !self.win {
+                o_e.frames.push(ob::OFrame { sym: esym, size: sz, cfi_at: 0, cfi_len: 0 });
+            }
+            sym = esym + 1;
+            self.mem_stubs[kind] = sym;
+        }
+        self.upper_clear();
+        let at = self.c.call32();
+        self.called = true;
+        self.cr.rels.push(CRel { at: at, kind: x::R_PLT32, sym: sym - 1, addend: -4 });
     }
 
     // The condition a `br` or `select` reads from boolean `v` (index `cx`): the flags an instruction left,
@@ -8296,11 +8821,11 @@ extend Gen {
     }
 
     fn rt_args(self: &mut Self, vs: []Value) {
-        let mut rs = Vector::<u8>::with_capacity(vs.len());
+        let mut rs: [u8; 4] = [0; 4];
         for k in 0..vs.len() {
-            rs.push(self.arg(k as u32));
+            rs[k] = self.arg(k as u32);
         }
-        gc::rt_args(self, vs, rs[0..rs.len()], false);
+        gc::rt_args(self, vs, rs[0..vs.len()], false);
     }
 
     fn rt_call128(self: &mut Self, i: u32, name: str, xa: Value, ya: Value) bool {
@@ -8986,13 +9511,13 @@ extend Gen {
     // the warm code before `ra`; `short`: the epilogue fits a jump's place): a jump to it the warm code's `ret`
     // or the epilogue's copy does not take, or a branch of the framed code to it or past the blocks, through
     // blocks that are one jump alone (at most 8 steps, as `finish`).
-    fn epi_reached(self: &Self, sw: bool, ra: u32, body_n: u32, short: bool) bool {
+    fn epi_reached(self: &Self, sw: bool, ra: u32, body_n: u32, short: bool, thru: &mut Map<u32, u32>) bool {
         for q in 0..self.cr.epi.len() {
             if !(sw && self.cr.epi[q] < ra) && !short {
                 return true;
             }
         }
-        let mut thru = Map::<u32, u32>::new();
+        thru.clear();
         for q in 0..self.cr.fix.len() {
             let at = (self.cr.fix[q] >> 32) as u32;
             if self.c.b[at as usize - 1] == 0xE9 {
@@ -9038,16 +9563,19 @@ extend Gen {
         return r < 16 && self.c.len() == self.cr.arr_at && self.cr.lv.def_blk[self.cr.cur as usize] == self.cr.arr_blk && self.cr.arrived[r as usize] == x;
     }
 
-    // `finish_in` with the prologue's code (`pro`), kept across bodies.
+    // `finish_in` with the prologue's code (`pro`) and pooled scratch (`fin`), kept across bodies.
     fn finish(self: &mut Self, s: u32) bool {
         let mut pro = replace(&mut self.pro, x::Code::new());
+        let mut f = replace(&mut self.fin, FinScratch::new());
         pro.clear();
-        let ok = self.finish_in(s, &mut pro);
+        f.clear();
+        let ok = self.finish_in(s, &mut pro, &mut f);
         self.pro = pro;
+        self.fin = f;
         return ok;
     }
 
-    fn finish_in(self: &mut Self, s: u32, pro: &mut x::Code) bool {
+    fn finish_in(self: &mut Self, s: u32, pro: &mut x::Code, f: &mut FinScratch) bool {
         let sw = self.cr.shrink;
         let ra = if sw {
             self.cr.rare_at(self.c.len())
@@ -9108,20 +9636,18 @@ extend Gen {
             0u64
         };
         let csr = self.cr.csr | pm_csr;
-        let mut regs = Vector::<u8>::new();
         for r in 0..16u32 {
             if (csr & bit(r as u8)) != 0 {
-                regs.push(r as u8);
+                f.regs.push(r as u8);
             }
         }
         // The vector registers to save (Microsoft x64, and preserve-most on both ABIs), as xmm numbers.
-        let mut xregs = Vector::<u8>::new();
         for r in V0 as u32..32u32 {
             if (csr & bit(r as u8)) != 0 {
-                xregs.push(r as u8 - V0);
+                f.xregs.push(r as u8 - V0);
             }
         }
-        let npush = regs.len() as u32;
+        let npush = f.regs.len() as u32;
         let omit = self.fb == x::IN;
         // The call left rsp 8 past a multiple of 16; `push rbp` (with a frame pointer), the pushes and the
         // locals end on one. The vector registers' save area tops the locals, 16-aligned.
@@ -9143,7 +9669,7 @@ extend Gen {
             self.cr.spill_base + self.cr.spill_top + 15 & ~15u32
         };
         let xsave = local;
-        local += 16 * xregs.len() as u32;
+        local += 16 * f.xregs.len() as u32;
         if npush % 2 != 0 != omit && !leaf {
             local += 8;
         }
@@ -9155,10 +9681,9 @@ extend Gen {
             pro.push(x::RBP);
             pro.mov_rr(8, x::RBP, x::RSP);
         }
-        let mut push_at = Vector::<u32>::with_capacity(regs.len());
-        for k in 0..regs.len() {
-            pro.push(regs[k]);
-            push_at.push(pro.len());
+        for k in 0..f.regs.len() {
+            pro.push(f.regs[k]);
+            f.push_at.push(pro.len());
         }
         let push_end = pro.len();
         // The locals, a page at a time past 4 KiB so each guard page is touched: in a loop through r11
@@ -9182,10 +9707,9 @@ extend Gen {
             pro.alu_ri(x::SUB, 8, x::RSP, left as i32);
         }
         let alloc_end = pro.len();
-        let mut xsave_at = Vector::<u32>::with_capacity(xregs.len());
-        for j in 0..xregs.len() {
-            pro.vstore(16, xregs[j], x::at(x::RSP, (xsave + 16 * j as u32) as i32));
-            xsave_at.push(pro.len());
+        for j in 0..f.xregs.len() {
+            pro.vstore(16, f.xregs[j], x::at(x::RSP, (xsave + 16 * j as u32) as i32));
+            f.xsave_at.push(pro.len());
         }
         let mut fp_at: u32 = 0;
         if fp != NOREG {
@@ -9223,18 +9747,18 @@ extend Gen {
         // (`add rsp`, or `lea rsp` from the frame register, the pops, `ret`).
         if self.win {
             let base = ast::pick(fp != NOREG, fp, x::RSP);
-            for j in 0..xregs.len() {
-                self.c.vload(16, xregs[j], x::at(base, (xsave + 16 * j as u32) as i32));
+            for j in 0..f.xregs.len() {
+                self.c.vload(16, f.xregs[j], x::at(base, (xsave + 16 * j as u32) as i32));
             }
             if fp != NOREG {
                 self.c.lea(x::RSP, x::at(fp, local as i32));
             } else if local != 0 {
                 self.c.alu_ri(x::ADD, 8, x::RSP, local as i32);
             }
-            let mut k = regs.len();
+            let mut k = f.regs.len();
             while k > 0 {
                 k -= 1;
-                self.c.pop(regs[k]);
+                self.c.pop(f.regs[k]);
             }
             if !omit {
                 self.c.pop(x::RBP);
@@ -9243,25 +9767,25 @@ extend Gen {
             if local != 0 {
                 self.c.alu_ri(x::ADD, 8, x::RSP, local as i32);
             }
-            let mut k = regs.len();
+            let mut k = f.regs.len();
             while k > 0 {
                 k -= 1;
-                self.c.pop(regs[k]);
+                self.c.pop(f.regs[k]);
             }
         } else if npush != 0 {
-            if xregs.len() != 0 {
+            if f.xregs.len() != 0 {
                 if self.cr.max_align > 16 || (self.cr.opf & lv::OP_ASM) != 0 {
                     self.c.lea(x::RSP, x::at(x::RBP, -((8 * npush + local) as i32)));
                 }
-                for j in 0..xregs.len() {
-                    self.c.vload(16, xregs[j], x::at(x::RSP, (xsave + 16 * j as u32) as i32));
+                for j in 0..f.xregs.len() {
+                    self.c.vload(16, f.xregs[j], x::at(x::RSP, (xsave + 16 * j as u32) as i32));
                 }
             }
             self.c.lea(x::RSP, x::at(x::RBP, -8 * npush as i32));
-            let mut k = regs.len();
+            let mut k = f.regs.len();
             while k > 0 {
                 k -= 1;
-                self.c.pop(regs[k]);
+                self.c.pop(f.regs[k]);
             }
             self.c.pop(x::RBP);
         } else {
@@ -9277,10 +9801,9 @@ extend Gen {
         let epi_end = self.c.len();
         // The epilogue's bytes, which its copies (the warm code's `ret`, the sibling calls, the exit stubs, the
         // jumps it replaces) take; it stays at `body_n` only when code reaches it there (`epi_reached`).
-        let mut tpl = Vector::<u8>::with_capacity((epi_end - body_n) as usize);
-        tpl.extend_from_slice(self.c.b[body_n as usize..epi_end as usize]);
+        f.tpl.extend_from_slice(self.c.b[body_n as usize..epi_end as usize]);
         let en = epi_end - body_n;
-        if !(falls || ends || self.cr.canary >= 0 || self.epi_reached(sw, ra, body_n, en <= 5)) {
+        if !(falls || ends || self.cr.canary >= 0 || self.epi_reached(sw, ra, body_n, en <= 5, &mut f.thru)) {
             self.cut(body_n as usize);
             // Microsoft x64's unwinder looks a frame's return address up as it is: after a last call that does
             // not return, a trap keeps it in the function's code.
@@ -9290,17 +9813,18 @@ extend Gen {
         }
         if sw {
             // The warm code's jumps to the epilogue become its `ret`, with the upper halves' clear before.
-            let mut keep = Vector::<u32>::with_capacity(self.cr.epi.len());
+            let mut w: usize = 0;
             for q in 0..self.cr.epi.len() {
                 let at = self.cr.epi[q];
                 if at >= ra {
-                    keep.push(at);
+                    self.cr.epi[w] = at;
+                    w += 1;
                     continue;
                 }
                 let n = core_at - body_n;
                 for k in 0..5u32 {
                     self.c.b[(at - 1 + k) as usize] = if k < n {
-                        tpl[k as usize]
+                        f.tpl[k as usize]
                     } else if k == n {
                         0xC3
                     } else {
@@ -9309,7 +9833,7 @@ extend Gen {
                 }
                 self.drop_jump(at);
             }
-            self.cr.epi = keep;
+            self.cr.epi.truncate(w);
         }
         for q in 0..self.cr.tails.len() {
             let at = (self.cr.tails[q] >> 32) as u32;
@@ -9331,69 +9855,64 @@ extend Gen {
             let to = self.c.len();
             self.c.land(at, to);
             for k in body_n..core_end {
-                self.c.byte(tpl[(k - body_n) as usize]);
+                self.c.byte(f.tpl[(k - body_n) as usize]);
             }
             self.tail_jump(os);
         }
         // An epilogue no longer than a jump (no canary check) takes each jump's place, the bytes left over
         // traps after its `ret`.
         if en <= 5 && self.cr.canary < 0 && self.cr.epi.len() != 0 {
-            let mut keep = Vector::<u32>::with_capacity(self.c.jumps.len());
+            let mut w: usize = 0;
             let mut q: usize = 0;
             for j in 0..self.c.jumps.len() {
                 let at = self.c.jumps[j];
                 if q < self.cr.epi.len() && self.cr.epi[q] == at {
                     for k in 0..5u32 {
                         self.c.b[(at - 1 + k) as usize] = if k < en {
-                            tpl[k as usize]
+                            f.tpl[k as usize]
                         } else {
                             0xCC
                         };
                     }
                     q += 1;
                 } else {
-                    keep.push(at);
+                    self.c.jumps[w] = at;
+                    w += 1;
                 }
             }
             assert(q == self.cr.epi.len(), "x64gen: every jump to the epilogue is a jump");
-            self.c.jumps = keep;
+            self.c.jumps.truncate(w);
             self.cr.epi.truncate(0);
         }
         // Branches: through a block that is one jump alone, to that jump's target (at most 8 steps; a
         // jump to the epilogue's start).
-        let mut thru = Map::<u32, u32>::new();
+        f.thru.clear();
         for q in 0..self.cr.fix.len() {
             let at = (self.cr.fix[q] >> 32) as u32;
             if self.c.b[at as usize - 1] == 0xE9 {
-                thru.insert(at - 1, self.cr.blk_at[(self.cr.fix[q] as u32) as usize]);
+                f.thru.insert(at - 1, self.cr.blk_at[(self.cr.fix[q] as u32) as usize]);
             }
         }
         for q in 0..self.cr.epi.len() {
-            thru.insert(self.cr.epi[q] - 1, body_n);
+            f.thru.insert(self.cr.epi[q] - 1, body_n);
         }
         // Shrink-wrapped: per target, its entry or exit stub; the warm code's `ret`. The framed code's
         // epilogue and sibling calls end here; each entry stub's start and end (Microsoft x64's unwind
         // information covers them apart).
         let tails_end = self.c.len();
-        let mut stubs = Vector::<u32>::new();
-        let mut enter = Map::<u32, u32>::new();
-        let mut leave = Map::<u32, u32>::new();
         let mut wret = NONE;
-        // The jumps that became `ret`s.
-        let mut rets = Vector::<u32>::new();
         // Whether the prologue goes before the first framed block.
         let mut inl = false;
-        // Per jump table entry, its target's position.
-        let mut jto = Vector::<u32>::with_capacity(self.jt.len());
+        // Per jump table entry, its target's position (`f.jto`).
         for q in 0..self.cr.fix.len() + self.jt.len() {
             let (at, k) = self.branch_of(q);
             if k == NONE {
-                jto.push(self.jt[q - self.cr.fix.len()].3 & ~JT_CODE);
+                f.jto.push(self.jt[q - self.cr.fix.len()].3 & ~JT_CODE);
                 continue;
             }
             let mut to = self.cr.blk_at[k as usize];
             for _ in 0..8 {
-                switch thru.get(&to) {
+                switch f.thru.get(&to) {
                     Some(x) => {
                         to = *x;
                     },
@@ -9412,7 +9931,7 @@ extend Gen {
                 if wret == NONE {
                     wret = self.c.len();
                     for k in body_n..core_at {
-                        self.c.byte(tpl[(k - body_n) as usize]);
+                        self.c.byte(f.tpl[(k - body_n) as usize]);
                     }
                     self.c.ret();
                 }
@@ -9422,7 +9941,7 @@ extend Gen {
                 // jumps land there; a table's entry takes a stub.
                 inl = true;
             } else if sw && at < ra && to >= ra {
-                to = (switch enter.get(&to) {
+                to = (switch f.enter.get(&to) {
                     Some(e) => *e,
                     None => {
                         // Into the framed code: the prologue, then the jump.
@@ -9432,31 +9951,31 @@ extend Gen {
                         }
                         let j = self.c.jmp32();
                         self.c.land(j, to);
-                        enter.insert(to, e);
-                        stubs.push(e);
-                        stubs.push(self.c.len());
+                        f.enter.insert(to, e);
+                        f.stubs.push(e);
+                        f.stubs.push(self.c.len());
                         e
                     },
                 });
             } else if sw && at >= ra && to < ra {
-                to = (switch leave.get(&to) {
+                to = (switch f.leave.get(&to) {
                     Some(e) => *e,
                     None => {
                         // Out of the framed code: the epilogue but the upper halves' clear and the `ret`,
                         // then the jump.
                         let e = self.c.len();
                         for k in core_at..core_end {
-                            self.c.byte(tpl[(k - body_n) as usize]);
+                            self.c.byte(f.tpl[(k - body_n) as usize]);
                         }
                         let j = self.c.jmp32();
                         self.c.land(j, to);
-                        leave.insert(to, e);
+                        f.leave.insert(to, e);
                         e
                     },
                 });
             }
             if q >= self.cr.fix.len() {
-                jto.push(to);
+                f.jto.push(to);
                 continue;
             }
             if !sw && self.c.b[at as usize - 1] == 0xE9 && to < self.c.len() && self.c.b[to as usize] == 0xC3 {
@@ -9465,37 +9984,37 @@ extend Gen {
                 for k in 0..4u32 {
                     self.c.b[(at + k) as usize] = 0xCC;
                 }
-                rets.push(at);
+                f.rets.push(at);
                 continue;
             }
             self.c.land(at, to);
         }
-        if rets.len() != 0 {
-            rets.sort();
-            let mut keep = Vector::<u32>::with_capacity(self.c.jumps.len());
+        if f.rets.len() != 0 {
+            f.rets.sort();
+            let mut w: usize = 0;
             let mut q: usize = 0;
             for j in 0..self.c.jumps.len() {
                 let at = self.c.jumps[j];
-                while q < rets.len() && rets[q] < at {
+                while q < f.rets.len() && f.rets[q] < at {
                     q += 1;
                 }
-                if q < rets.len() && rets[q] == at {
+                if q < f.rets.len() && f.rets[q] == at {
                     continue;
                 }
-                keep.push(at);
+                self.c.jumps[w] = at;
+                w += 1;
             }
-            self.c.jumps = keep;
+            self.c.jumps.truncate(w);
         }
         for q in 0..self.cr.epi.len() {
             self.c.land(self.cr.epi[q], body_n);
         }
         // A block of one jump that every branch went past (`thru`): `relax` drops it when nothing reaches it,
         // and then the jump before it when that one reaches what follows.
-        let mut cands = Vector::<u32>::new();
         for q in 0..self.cr.fix.len() {
-            cands.push((self.cr.fix[q] >> 32) as u32);
+            f.cands.push((self.cr.fix[q] >> 32) as u32);
         }
-        self.c.unreached(&cands, &jto);
+        self.c.unreached(&f.cands, &f.jto);
         self.calls.truncate(0);
         if (unsafe (*self.cr.pkg).split & ob::SPLIT_FUNCS) != 0 {
             place::calls_of(
@@ -9511,30 +10030,26 @@ extend Gen {
         }
         // Every jump that reaches in 2 bytes takes them; the relocations move with the code.
         // The line rows and the epilogue's start move with them.
-        let mut ats = Vector::<u32>::with_capacity(self.cr.rels.len() + self.cr.rows.len() + 1);
         for q in 0..self.cr.rels.len() {
-            ats.push(self.cr.rels[q].at);
+            f.ats.push(self.cr.rels[q].at);
         }
         for q in 0..self.cr.rows.len() {
-            ats.push(((self.cr.rows[q] >> 32) as u32).min(body_n));
+            f.ats.push(((self.cr.rows[q] >> 32) as u32).min(body_n));
         }
-        ats.extend_from_slice(&jto);
+        f.ats.extend_from_slice(&f.jto);
         // Each loop that holds a call, in a block that is not rare: its first byte and the end of its last
         // such block of the body, for `line_fit`.
-        let lp0 = ats.len();
+        let lp0 = f.ats.len();
         if unsafe (*self.cr.pkg).fit_lines {
             let lv = &self.cr.lv;
-            let mut starts = Vector::<u32>::with_capacity(self.cr.blk_at.len());
             for q in 0..self.cr.blk_at.len() {
                 if self.cr.blk_at[q] != NONE && self.cr.blk_at[q] < body_n {
-                    starts.push(self.cr.blk_at[q]);
+                    f.starts.push(self.cr.blk_at[q]);
                 }
             }
-            starts.sort();
-            let mut lend = Vector::<u32>::new();
-            lend.resize_default(lv.inner.len());
-            let mut calls = Vector::<bool>::new();
-            calls.resize_default(lv.inner.len());
+            f.starts.sort();
+            f.lend.resize_default(lv.inner.len());
+            f.lcalls.resize_default(lv.inner.len());
             for q in 0..lv.order.len() {
                 let j = lv.order[q] as usize;
                 if lv.rare[j] || self.cr.blk_at[j] == NONE || self.cr.blk_at[j] >= body_n {
@@ -9542,17 +10057,17 @@ extend Gen {
                 }
                 // The next block's first byte. Each step halves the range: at most 32 steps.
                 let mut n: usize = 0;
-                let mut hi = starts.len();
+                let mut hi = f.starts.len();
                 while n < hi {
                     let mid = (n + hi) / 2;
-                    if starts[mid] <= self.cr.blk_at[j] {
+                    if f.starts[mid] <= self.cr.blk_at[j] {
                         n = mid + 1;
                     } else {
                         hi = mid;
                     }
                 }
-                let e = if n < starts.len() {
-                    starts[n]
+                let e = if n < f.starts.len() {
+                    f.starts[n]
                 } else {
                     body_n
                 };
@@ -9560,63 +10075,62 @@ extend Gen {
                 let mut h = lv.inner[j];
                 // At most one step per enclosing loop.
                 while h != NONE {
-                    if lend[h as usize] < e {
-                        *lend.index_mut(h as usize) = e;
+                    if f.lend[h as usize] < e {
+                        *f.lend.index_mut(h as usize) = e;
                     }
                     if call {
-                        *calls.index_mut(h as usize) = true;
+                        *f.lcalls.index_mut(h as usize) = true;
                     }
                     h = lv.parent[h as usize];
                 }
             }
             for q in 1..lv.order.len() {
                 let k = lv.order[q] as usize;
-                if lv.inner[k] == k as u32 && calls[k] {
-                    ats.push(self.cr.blk_at[k]);
-                    ats.push(lend[k]);
+                if lv.inner[k] == k as u32 && f.lcalls[k] {
+                    f.ats.push(self.cr.blk_at[k]);
+                    f.ats.push(f.lend[k]);
                 }
             }
         }
-        let nlp = (ats.len() - lp0) / 2;
-        ats.extend_from_slice(&stubs);
-        ats.push(tails_end);
-        ats.push(ra);
-        ats.push(body_n);
+        let nlp = (f.ats.len() - lp0) / 2;
+        f.ats.extend_from_slice(&f.stubs);
+        f.ats.push(tails_end);
+        f.ats.push(ra);
+        f.ats.push(body_n);
         // The loops' first blocks, but rare ones, start at 16-byte boundaries (`Package.align_loops`).
-        let mut heads = Vector::<u32>::new();
         if unsafe (*self.cr.pkg).align_loops {
             for q in 1..self.cr.lv.order.len() {
                 let k = self.cr.lv.order[q] as usize;
                 if self.cr.lv.inner[k] == k as u32 && !self.cr.lv.rare[k] && self.cr.blk_at[k] != NONE && self.cr.blk_at[k] < body_n {
-                    heads.push(self.cr.blk_at[k]);
+                    f.heads.push(self.cr.blk_at[k]);
                 }
             }
-            heads.sort();
+            f.heads.sort();
             if inl {
-                if let Ok(h) = heads.binary_search(&ra) {
-                    let _ = heads.remove(h);
+                if let Ok(h) = f.heads.binary_search(&ra) {
+                    let _ = f.heads.remove(h);
                 }
             }
         }
         let ins_at = ast::pick(inl, ra, x::NO_INS);
         let ins_n = ast::pick(inl, pl, 0);
-        self.c.relax(&mut ats, &heads, lead, ins_at, pro.b[0..ins_n as usize]);
+        self.c.relax(&mut f.ats, &f.heads, lead, ins_at, pro.b[0..ins_n as usize]);
         for q in 0..self.cr.rels.len() {
-            self.cr.rels.index_mut(q).at = ats[q];
+            self.cr.rels.index_mut(q).at = f.ats[q];
         }
         let nr = self.cr.rels.len();
         for q in 0..self.cr.rows.len() {
-            self.cr.rows[q] = ats[nr + q] as u64 << 32 | self.cr.rows[q] & 0xFFFFFFFF;
+            self.cr.rows[q] = f.ats[nr + q] as u64 << 32 | self.cr.rows[q] & 0xFFFFFFFF;
         }
-        for q in 0..jto.len() {
-            jto[q] = ats[nr + self.cr.rows.len() + q];
+        for q in 0..f.jto.len() {
+            f.jto[q] = f.ats[nr + self.cr.rows.len() + q];
         }
-        let body_end = ats[ats.len() - 1];
-        let framed_at = ats[ats.len() - 2];
-        let framed_end = ats[ats.len() - 3];
-        let ns = stubs.len();
+        let body_end = f.ats[f.ats.len() - 1];
+        let framed_at = f.ats[f.ats.len() - 2];
+        let framed_end = f.ats[f.ats.len() - 3];
+        let ns = f.stubs.len();
         for q in 0..ns {
-            stubs[q] = ats[ats.len() - 3 - ns + q];
+            f.stubs[q] = f.ats[f.ats.len() - 3 - ns + q];
         }
         // Into the object.
         let p = unsafe &*self.cr.pkg;
@@ -9644,16 +10158,15 @@ extend Gen {
         let inner = self.base || self.cr.copy_k != 0;
         let fl = place::func_flags(ps, !self.cr.local && !inner, !inner);
         // The loops with a call that fit a line.
-        let mut loops = Vector::<u64>::new();
         for q in 0..nlp {
-            let ls = lead + ats[lp0 + 2 * q];
-            let le = lead + ats[lp0 + 2 * q + 1];
+            let ls = lead + f.ats[lp0 + 2 * q];
+            let le = lead + f.ats[lp0 + 2 * q + 1];
             if le > ls && le - ls <= LINE {
-                loops.push(ls as u64 << 32 | le as u64);
+                f.loops.push(ls as u64 << 32 | le as u64);
             }
         }
         let (fal, fill) = if unsafe (*self.cr.pkg).fit_lines {
-            line_fit(size, &loops)
+            line_fit(size, &f.loops)
         } else {
             (4u8, 0u8)
         };
@@ -9668,9 +10181,9 @@ extend Gen {
             o.calls.push(ob::OCall { from: k2, to: self.calls[q].to, w: self.calls[q].w });
         }
         // Each jump table entry: its target less the table's start.
-        for q in 0..jto.len() {
+        for q in 0..f.jto.len() {
             let (e, t, _, _) = self.jt[q];
-            o.reloc_part(ob::S_RODATA, x::R_PC32, e, k2, lead + jto[q] + e - t);
+            o.reloc_part(ob::S_RODATA, x::R_PC32, e, k2, lead + f.jto[q] + e - t);
         }
         if p.debug {
             let b = self.cr.b();
@@ -9694,22 +10207,20 @@ extend Gen {
                     &mut o.cfi,
                     pl,
                     !omit,
-                    &push_at,
-                    &regs,
+                    &f.push_at,
+                    &f.regs,
                     alloc_end,
                     local,
-                    &xsave_at,
-                    &xregs,
+                    &f.xsave_at,
+                    &f.xregs,
                     xsave,
                     fp,
                     fp_at,
                 );
             } else {
-                let mut zs = Vector::<u32>::new();
-                zs.resize_default(regs.len());
-                let mut zx = Vector::<u32>::new();
-                zx.resize_default(xregs.len());
-                win_unwind(&mut o.cfi, 0, !omit, &zs, &regs, 0, local, &zx, &xregs, xsave, fp, 0);
+                f.zs.resize_default(f.regs.len());
+                f.zx.resize_default(f.xregs.len());
+                win_unwind(&mut o.cfi, 0, !omit, &f.zs, &f.regs, 0, local, &f.zx, &f.xregs, xsave, fp, 0);
             }
             let fa = if inl {
                 framed_at - pl
@@ -9725,21 +10236,21 @@ extend Gen {
                     &mut o.cfi,
                     pl,
                     !omit,
-                    &push_at,
-                    &regs,
+                    &f.push_at,
+                    &f.regs,
                     alloc_end,
                     local,
-                    &xsave_at,
-                    &xregs,
+                    &f.xsave_at,
+                    &f.xregs,
                     xsave,
                     fp,
                     fp_at,
                 );
-                let s0 = stubs[2 * q];
+                let s0 = f.stubs[2 * q];
                 o.frames.push(
                     ob::OFrame {
                         sym: k2,
-                        size: stubs[2 * q + 1] - s0,
+                        size: f.stubs[2 * q + 1] - s0,
                         cfi_at: c1,
                         cfi_len: o.cfi.len() as u32 - c1,
                         off: s0,
@@ -9749,7 +10260,20 @@ extend Gen {
             return true;
         }
         if self.win {
-            win_unwind(&mut o.cfi, pl, !omit, &push_at, &regs, alloc_end, local, &xsave_at, &xregs, xsave, fp, fp_at);
+            win_unwind(
+                &mut o.cfi,
+                pl,
+                !omit,
+                &f.push_at,
+                &f.regs,
+                alloc_end,
+                local,
+                &f.xsave_at,
+                &f.xregs,
+                xsave,
+                fp,
+                fp_at,
+            );
             o.frames.push(ob::OFrame { sym: k2, size: size, cfi_at: c0, cfi_len: o.cfi.len() as u32 - c0 });
             return true;
         }
@@ -9769,8 +10293,8 @@ extend Gen {
                 o.cfi.push(0x0E);
                 ob::uleb(&mut o.cfi, 8 + 8 * npush + local);
             }
-            for k in 0..regs.len() {
-                o.cfi.push(0x80 | dr[regs[k] as usize]);
+            for k in 0..f.regs.len() {
+                o.cfi.push(0x80 | dr[f.regs[k] as usize]);
                 o.cfi.push((ast::pick(omit, 2u32, 3u32) + k as u32) as u8);
             }
             o.frames.push(ob::OFrame { sym: k2, size: size, cfi_at: c0, cfi_len: o.cfi.len() as u32 - c0 });
@@ -9781,12 +10305,12 @@ extend Gen {
             // allocation.
             let dr: []u8 = DWARF_REG;
             let mut was: u32 = 0;
-            for k in 0..regs.len() {
-                cfa_advance(&mut o.cfi, push_at[k] - was);
-                was = push_at[k];
+            for k in 0..f.regs.len() {
+                cfa_advance(&mut o.cfi, f.push_at[k] - was);
+                was = f.push_at[k];
                 o.cfi.push(0x0E);
                 o.cfi.push((16 + 8 * k) as u8);
-                o.cfi.push(0x80 | dr[regs[k] as usize]);
+                o.cfi.push(0x80 | dr[f.regs[k] as usize]);
                 o.cfi.push((2 + k) as u8);
             }
             if local != 0 {
@@ -9810,8 +10334,8 @@ extend Gen {
         if npush != 0 {
             let dr: []u8 = DWARF_REG;
             cfa_advance(&mut o.cfi, push_end - 4);
-            for k in 0..regs.len() {
-                o.cfi.push(0x80 | dr[regs[k] as usize]);
+            for k in 0..f.regs.len() {
+                o.cfi.push(0x80 | dr[f.regs[k] as usize]);
                 o.cfi.push((3 + k) as u8);
             }
         }

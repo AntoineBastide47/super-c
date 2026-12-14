@@ -1654,6 +1654,13 @@ extend Core {
 
     // Register `r` holds value `x` from now on (NONE: no value).
     pub(package) const fn set_owner(self: &mut Self, r: u8, x: u32) {
+        if self.cg_verify && x != NONE {
+            let old = self.owner[r as usize];
+            assert(
+                old == NONE || old == x || old as usize >= self.va.len() || self.va[old as usize].home == H_FIXED || self.va[old as usize].reg != r,
+                "place: register owner overwritten while prior non-fixed value still references it",
+            );
+        }
         self.owner[r as usize] = x;
         if x == NONE {
             self.held &= ~bit(r);
@@ -2957,6 +2964,9 @@ pub(package) fn text_section(o: &mut ob::Obj, p: &Package, ps: Sym, cold: str) u
         }
         if cold == ".text.unlikely" {
             return o.named(".text.hot", true);
+        }
+        if cold == ".text$u" {
+            return o.named(".text$h", true);
         }
     }
     return ob::S_TEXT;
@@ -4620,9 +4630,9 @@ extend Core {
 
     /// Forward CFG fixpoint over SSA values `0..nv`: `clean_z[x]` is `2` when bits `bits..63` are
     /// guaranteed zero in every physical register holding `x`, `1` when bits `bits..31` are guaranteed
-    /// zero, else `0`. Sound for ARM64 codegen (`ldrb`/`ldrh`/`cset`/`mov w`/`csel w`/`and w` zero
-    /// bits `bits..63`; `arrived_ext` and Darwin arm64 narrow calls zero bits `bits..31`).
-    pub(package) fn plan_clean_z(self: &mut Self) {
+    /// zero, else `0`. Sound for ARM64 (`a64 = true`) and x86-64 (`a64 = false`, where same-block
+    /// `bytes_only` `O_ICMP` uses raw `setcc` and `O_SELECT` uses 64-bit `cmovq`).
+    pub(package) fn plan_clean_z(self: &mut Self, a64: bool) {
         let b = self.b();
         let ni = b.insts.len();
         let nv = ni + b.params.len();
@@ -4693,8 +4703,13 @@ extend Core {
                 if i as u32 != self.ret_load && !is_taken[i] && !is_part {
                     self.clean_z[i] = 2;
                 }
-            } else if op == O_ICMP || op == O_FCMP || op == O_UDIV || op == O_UREM || op == O_LSHR {
+            } else if op == O_FCMP || op == O_UDIV || op == O_UREM || op == O_LSHR {
                 self.clean_z[i] = 2;
+            } else if op == O_ICMP {
+                // On x86-64, same-block `bytes_only` `O_ICMP` emits raw `setcc` without zero-extension.
+                if a64 || self.lv.end[i] != self.lv.pos[db as usize] {
+                    self.clean_z[i] = 2;
+                }
             } else if op == O_ICONST {
                 let k = t.b as u64 << 32 | t.a as u64;
                 if (k & 0xFFFFFFFFu64 & ~mask) == 0 {
@@ -4808,15 +4823,30 @@ extend Core {
                 if op == O_SELECT {
                     let cb = self.val_clean_level(t.b, mask);
                     let cc = self.val_clean_level(t.c, mask);
-                    // 32-bit `csel wD, wB, wC` zeroes bits 32..63 when both inputs have clean bits `bits..31`.
-                    nxt = ast::pick(cb != 0 && cc != 0, 2u8, 0u8);
+                    // ARM64 32-bit `csel wD, wB, wC` zeroes bits 32..63 when both inputs have clean `bits..31`;
+                    // x86-64 64-bit `cmovq` preserves the minimum clean level of its two inputs.
+                    nxt = if a64 {
+                        ast::pick(cb != 0 && cc != 0, 2u8, 0u8)
+                    } else {
+                        cb.min(cc)
+                    };
                 } else if op == O_AND {
                     let ca = self.val_clean_level(t.a, mask);
-                    let cb = self.val_clean_level(t.b, mask);
+                    let mut cb = self.val_clean_level(t.b, mask);
+                    let mut ck: u64 = 0;
+                    // On x86-64, `int_op` sign-extends narrow `i8`/`i16` constant `t.b` to `i32` via `imm32_of`,
+                    // so constants with the narrow sign bit set have 1s in bits `bits..31` and do not mask them.
+                    if !a64 && self.const_of(t.b, &mut ck) && (ck & 1u64 << (bits - 1) as u64) != 0 {
+                        cb = 0;
+                    }
                     nxt = ast::pick(ca != 0 || cb != 0, 2u8, 0u8);
                 } else if op == O_OR || op == O_XOR {
                     let ca = self.val_clean_level(t.a, mask);
-                    let cb = self.val_clean_level(t.b, mask);
+                    let mut cb = self.val_clean_level(t.b, mask);
+                    let mut ck: u64 = 0;
+                    if !a64 && self.const_of(t.b, &mut ck) && (ck & 1u64 << (bits - 1) as u64) != 0 {
+                        cb = 0;
+                    }
                     nxt = ast::pick(ca != 0 && cb != 0, 2u8, 0u8);
                 } else if op == O_ZEXT {
                     let ca = self.val_clean_level(t.a, 0xFF);

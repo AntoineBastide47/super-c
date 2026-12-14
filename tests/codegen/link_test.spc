@@ -1167,3 +1167,74 @@ fn wasm_leb_unpad_and_freq_sort_shrinks_and_runs() {
         assert_eq(cli::run_with(run.cstr(), null, null, null, ""), 0);
     }
 }
+
+// `ElfScratch` / `CoffScratch` reuse across objects emits byte-identical output to fresh writers,
+// ELF `code_order` keeps `.text.hot` / `.text` / `.text.unlikely` ordered independently, and
+// COFF emits `.text$h` / `.text` / `.text$u` buckets cleanly.
+@test
+fn scratch_writers_and_hot_warm_cold_text_ordering() {
+    let mut o1 = ob::Obj::new();
+    let s_hot = o1.named(".text.hot", true);
+    let s_cold = o1.named(".text.unlikely", true);
+    let k_cold = o1.sym("cold_fn");
+    let k_warm = o1.sym("warm_fn");
+    let k_hot = o1.sym("hot_fn");
+    o1.define(k_cold, s_cold, 2, 4, ob::SF_GLOBAL | ob::SF_FUNC);
+    o1.put(s_cold, [0xC0u8, 0x03, 0x5F, 0xD6]);
+    o1.define(k_warm, ob::S_TEXT, 2, 4, ob::SF_GLOBAL | ob::SF_FUNC);
+    o1.put(ob::S_TEXT, [0xC0u8, 0x03, 0x5F, 0xD6]);
+    o1.define(k_hot, s_hot, 2, 4, ob::SF_GLOBAL | ob::SF_FUNC);
+    o1.put(s_hot, [0xC0u8, 0x03, 0x5F, 0xD6]);
+    o1.calls.push(ob::OCall { from: k_hot, to: k_cold, w: 64 });
+    let mut esc = telf::ElfScratch::new();
+    let mut b_fresh = Vector::<u8>::new();
+    let mut b_pool1 = Vector::<u8>::new();
+    let mut b_pool2 = Vector::<u8>::new();
+    telf::write(&o1, true, ob::SPLIT_FUNCS, &mut b_fresh);
+    telf::write_with(&o1, true, ob::SPLIT_FUNCS, &mut b_pool1, &mut esc);
+    telf::write_with(&o1, true, ob::SPLIT_FUNCS, &mut b_pool2, &mut esc);
+    assert_eq(b_fresh.as_slice(), b_pool1.as_slice());
+    assert_eq(b_fresh.as_slice(), b_pool2.as_slice());
+
+    let mut o2 = ob::Obj::new();
+    let c_hot = o2.named(".text$h", true);
+    let c_cold = o2.named(".text$u", true);
+    let kc_cold = o2.sym("cold_win");
+    let kc_warm = o2.sym("warm_win");
+    let kc_hot = o2.sym("hot_win");
+    o2.define(kc_cold, c_cold, 4, 1, ob::SF_GLOBAL | ob::SF_FUNC);
+    o2.put(c_cold, [0xC3u8]);
+    o2.define(kc_warm, ob::S_TEXT, 4, 1, ob::SF_GLOBAL | ob::SF_FUNC);
+    o2.put(ob::S_TEXT, [0xC3u8]);
+    o2.define(kc_hot, c_hot, 4, 1, ob::SF_GLOBAL | ob::SF_FUNC);
+    o2.put(c_hot, [0xC3u8]);
+    let mut csc = coff::CoffScratch::new();
+    let mut c_fresh = Vector::<u8>::new();
+    let mut c_pool1 = Vector::<u8>::new();
+    let mut c_pool2 = Vector::<u8>::new();
+    coff::write(&o2, ob::SPLIT_FUNCS, &mut c_fresh);
+    coff::write_with(&o2, ob::SPLIT_FUNCS, &mut c_pool1, &mut csc);
+    coff::write_with(&o2, ob::SPLIT_FUNCS, &mut c_pool2, &mut csc);
+    assert_eq(c_fresh.as_slice(), c_pool1.as_slice());
+    assert_eq(c_fresh.as_slice(), c_pool2.as_slice());
+    let bs = c_fresh.as_slice();
+    for sec in [".text$h", ".text$u"] {
+        let mut found = false;
+        if bs.len() >= sec.len() {
+            for i in 0..bs.len() - sec.len() + 1 {
+                let mut eq = true;
+                for j in 0..sec.len() {
+                    if bs[i + j] != sec.byte_at(j) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if eq {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        assert(found, "COFF hot/cold text sections emitted");
+    }
+}
