@@ -57,18 +57,6 @@ const MEM_FAST_SET: u32 = 2048;
 const MEM_FAST_CPY: u32 = 512;
 const MEM_FAST_MOVE: u32 = 64;
 
-// Whether arm64 lowers `O_MEMCPY`/`O_MEMSET` `t` inline through scratch registers alone (no call).
-const fn a64_inline_mem(b: &Body, t: Inst) bool {
-    let mut n: u64 = 0;
-    if t.op != O_MEMCPY && t.op != O_MEMSET || !lv::const_of(b, t.c, &mut n) {
-        return false;
-    }
-    if t.op == O_MEMSET || t.aux != MEM_OVERLAP {
-        return n <= A64_MEM_INLINE;
-    }
-    return n <= 16 && (n == 0 || (n & n - 1) == 0);
-}
-
 // The register number of part `pa`.
 // The SVE comparison into p0 governed by p7 of each LIR condition (`C_*` order; `pred_mask` takes an integer
 // one, or a float `oeq`, `une`, `olt` .. `oge`): its encoding of p0, p7 and size 0, and whether its operands
@@ -2423,7 +2411,11 @@ extend Gen {
     // return.
     const fn clobbers(b: &Body, t: Inst) bool {
         let op = t.op;
-        if op == O_CALL || op == O_CALLIND || op == O_ASM || (op == O_MEMCPY || op == O_MEMSET) && !a64_inline_mem(b, t) {
+        if op == O_CALL || op == O_CALLIND || op == O_ASM || (op == O_MEMCPY || op == O_MEMSET) && !place::inline_mem(
+            b,
+            t,
+            A64_MEM_INLINE,
+        ) {
             return true;
         }
         if op >= O_SDIV && op <= O_UREM {
@@ -4690,7 +4682,7 @@ extend Gen {
         }
         gc::entry_ret_agg(self, 8);
         self.cr.init_slot_aliases(self.cr.sret_off >= 0, 16);
-        self.cr.plan_clean_z();
+        self.cr.plan_clean_z(true);
         self.arr = 0;
         self.cr.arr_at = if self.cr.lv.npred[0] == 0 {
             self.code.len() as u32

@@ -1829,50 +1829,94 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
 
 // The order the layout places the input sections in (`L.seq`): their input order, but the code that goes
 // to `.text` in the order of the calls between the functions (`lu::order`, from the objects' `ob::CALLS_ELF`
-// records): `.text.hot` first, then the called and calling functions, then the others in input order,
-// `.text.unlikely` last.
+// records): `.text.hot`, `.text`, and `.text.unlikely` ordered independently so Ext-TSP distances inside
+// hot or warm code are never distorted by cold sections.
 fn code_order(l: &L, b: []u8) Vector<u32> {
     let ns = l.secs.len();
-    // Per section, whether it is code of `.text`.
+    // Per section, whether it is code of `.text`, and its text class (0 hot, 1 normal, 2 unlikely).
     let mut text = Vector::<bool>::with_capacity(ns);
+    let mut cls = Vector::<u8>::with_capacity(ns);
+    let mut cmask: u32 = 0;
     for s in 0..ns {
         let sc = l.secs[s];
-        text.push(kept(l, sc) && (sc.flags & SHF_EXECINSTR) != 0 && l.sn.spell(sc.name).starts_with(".text"));
+        let nm = l.sn.spell(sc.name);
+        let is_text = kept(l, sc) && (sc.flags & SHF_EXECINSTR) != 0 && nm.starts_with(".text");
+        text.push(is_text);
+        if is_text {
+            let cl = text_class(nm) as u8;
+            cls.push(cl);
+            cmask |= 1u32 << cl as u32;
+        } else {
+            cls.push(3);
+        }
     }
-    let mut g = lu::CallGraph::new(ns);
+    if cmask.count_ones() <= 1 {
+        let mut g = lu::CallGraph::new(ns);
+        for s in 0..ns {
+            let sc = l.secs[s];
+            if sc.ty == SHT_PROGBITS && l.sn.spell(sc.name) == ob::CALLS_ELF {
+                g.read_records(
+                    b,
+                    sc.off,
+                    sc.size,
+                    l.files[sc.file as usize].sym0,
+                    &text,
+                    |k: u32| {
+                        let sec = def_section(l, k);
+                        return (
+                            sec,
+                            if sec == lu::NONE {
+                                0u64
+                            } else {
+                                l.secs[sec as usize].size
+                            }
+                        );
+                    },
+                );
+            }
+        }
+        let mut placed = g.sections();
+        for s in 0..ns {
+            if text[s] && !g.named(s) {
+                placed.push(s as u32);
+            }
+        }
+        return lu::place_seq(&text, &placed);
+    }
+    let mut gs = Vector::<lu::CallGraph>::with_capacity(3);
+    for _ in 0..3 {
+        gs.push(lu::CallGraph::new(ns));
+    }
     for s in 0..ns {
         let sc = l.secs[s];
         if sc.ty == SHT_PROGBITS && l.sn.spell(sc.name) == ob::CALLS_ELF {
-            g.read_records(
-                b,
-                sc.off,
-                sc.size,
-                l.files[sc.file as usize].sym0,
-                &text,
-                |k: u32| {
-                    let sec = def_section(l, k);
-                    return (
-                        sec,
-                        if sec == lu::NONE {
-                            0u64
-                        } else {
-                            l.secs[sec as usize].size
-                        }
+            let sym0 = l.files[sc.file as usize].sym0;
+            for e in 0..(sc.size / 12) as usize {
+                let at = sc.off + 12 * e;
+                let from = def_section(l, sym0 + lu::r32(b, at));
+                let to = def_section(l, sym0 + lu::r32(b, at + 4));
+                if from != lu::NONE && to != lu::NONE && text[from as usize] && text[to as usize] && cls[from as usize] == cls[to as usize] {
+                    let cl = cls[from as usize] as usize;
+                    gs.index_mut(cl).call(
+                        from,
+                        l.secs[from as usize].size,
+                        to,
+                        l.secs[to as usize].size,
+                        lu::r32(b, at + 8),
                     );
-                },
-            );
-        }
-    }
-    let ord = g.sections();
-    let mut placed = Vector::<u32>::new();
-    for cl in 0..3u32 {
-        for i in 0..ord.len() {
-            if text_class(l.sn.spell(l.secs[ord[i] as usize].name)) == cl {
-                placed.push(ord[i]);
+                }
             }
         }
+    }
+    let mut placed = Vector::<u32>::new();
+    for cl in 0..3usize {
+        if (cmask & 1u32 << cl as u32) == 0 {
+            continue;
+        }
+        let ord = gs[cl].sections();
+        placed.extend_copy(&ord);
         for s in 0..ns {
-            if text[s] && !g.named(s) && text_class(l.sn.spell(l.secs[s].name)) == cl {
+            if text[s] && cls[s] == cl as u8 && !gs[cl].named(s) {
                 placed.push(s as u32);
             }
         }
