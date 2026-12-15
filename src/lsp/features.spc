@@ -638,7 +638,7 @@ const KEYWORD_DOCS: [AttrDoc; 50] = [
     },
 ];
 
-const ATTR_DOCS: [AttrDoc; 45] = [
+const ATTR_DOCS: [AttrDoc; 46] = [
     AttrDoc {
         name: "emit_macro",
         sig: "@emit_macro",
@@ -726,6 +726,11 @@ const ATTR_DOCS: [AttrDoc; 45] = [
         name: "prove_exhaustive",
         sig: "@prove_exhaustive",
         doc: "The build proves the function's contracts and that it cannot panic by evaluating it on every value of its parameters (at most 65536), not symbolically.",
+    },
+    AttrDoc {
+        name: "refines",
+        sig: "@refines(target)",
+        doc: "Binds the function to a canonical contracted `fn` or `spec fn` with a body: the prover checks that it meets the target's contract (or equals the `spec fn` result).",
     },
     AttrDoc {
         name: "trusted",

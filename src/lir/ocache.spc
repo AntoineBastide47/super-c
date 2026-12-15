@@ -394,7 +394,7 @@ extend Body as Persist {
 }
 
 const MAGIC: u64 = 0x31454843414F4353u64; // "SCOACHE1"
-const VER: u64 = 10;
+const VER: u64 = 11;
 
 /// An entry (see the module comment): the symbols read (`syms`), the calls looked at (`calls`), the
 /// functions whose results the job read (`reads`), and the bodies' symbols, messages and line files all

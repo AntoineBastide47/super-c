@@ -20,6 +20,14 @@ several results,
 - **`@prove_exhaustive`:** proves a non-generic body (<= 65,536 inputs of `bool`/int/unit-enum/
   ref, max call depth 48, 2^26 steps total) by CTFE over all inputs satisfying `requires`. Rejects
   target-dependent ops (NaN bits, non-exact libm, fast-math, pointer identity, `int` > 64-bit).
+- **`@refines(target)`:** binds a non-ghost function with a body (e.g. `@arch`, `@target_feature`,
+  portable `Simd<T, N>`, or branchless scalar variants) to one canonical contracted `fn` or
+  `spec fn` with a body of matching signature, generics, and bounds (error 582 on self, lemmas,
+  interface/conformance items, generic `extend` blocks, cycles, or uncontracted non-spec targets).
+  Refining a `spec fn` checks that the return value equals the `spec fn` call (lane-by-lane for
+  `Simd`/`Mask`) and exposes that equivalence to callers; refining a contracted `fn` inherits its
+  `requires`/`ensures`/`panics if` when omitted (or checks weakening/strengthening) and forwards
+  the target's proved entry facts to LIR.
 - **Clause design:** state the exact precondition the body needs (never arbitrary constants); if
   unbounded, propagate as `panics if` or omit clauses. Std containers keep full `view()`/`entries()`
   specs on core methods (`SliceMut`, `Vector`, `Deque`, `Map`, `Set`, `BTreeMap`, `BTreeSet`, and

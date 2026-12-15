@@ -1000,12 +1000,15 @@ pub(package) const FFK_FIELD_REM_ZERO: u8 = 3; // param.f1 % val == 0
 pub(package) const FFK_FIELD_NONNULL: u8 = 4; // param.f1 != null
 
 /// A pure relational/range/nonnull/divisibility fact extracted from a parameter's proved struct
-/// `invariant` method for LIR `O_ASSUME` emission at function entry.
+/// `invariant` method for LIR lowering (`Body.field_ranges`/`field_rels` or `O_ASSUME`).
+/// `sub1`/`sub2` hold a second-level nested field index (`self.f1.sub1`), or `IR_NONE` for direct fields.
 @derive(Copy)
 pub(package) struct FieldFact {
     pub(package) param: u32, // CoreBody parameter local index
     pub(package) f1: u32, // first struct field index
+    pub(package) sub1: u32, // nested field index under `f1` (IR_NONE: direct field)
     pub(package) f2: u32, // second struct field index (FFK_FIELD_CMP_FIELD)
+    pub(package) sub2: u32, // nested field index under `f2` (IR_NONE: direct field)
     pub(package) op: u8, // tt::TokenType comparison operator
     pub(package) kind: u8, // FFK_*
     pub(package) val: u64, // constant (FFK_FIELD_CMP_CONST / FFK_FIELD_REM_ZERO)

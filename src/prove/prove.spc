@@ -2153,6 +2153,11 @@ struct Prover {
     // The `old(e)` values of the interface's clauses at the conformance's entry: local of `refine` << 32 |
     // value (`refine_return`).
     refine_olds: Vector<u64>,
+    // Entry argument terms and entry memory epoch for `@refines(spec_fn)` (`refine_return`).
+    refine_args: Vector<u32>,
+    refine_ep: u32,
+    refine_spec: DefId,
+    refine_from_attr: bool,
     havoc_idx: bool, // `update` writes any element where a place indexes (`havoc_write`)
     in_cong: bool, // `call_congruence` runs: its operand proofs try no congruence // (interface spec function, type declaration) -> its conformance's definition (`spec_conf`)
     vborrow: Map<u32, bool>, // the borrows only a container's view call reads (`sq_effect` escapes them)
@@ -3174,6 +3179,8 @@ extend Prover {
             inv_end: NONE,
             pan_cond: NONE,
             refine_pan: NONE,
+            refine_ep: NONE,
+            refine_spec: DefId { module: 0, node: NODE_NONE },
             def_out: NONE,
             out_param: NONE,
             call_wrote: true,
@@ -36877,8 +36884,42 @@ extend Prover {
         return self.has_clause(d, CT_REQUIRES) || self.has_clause(d, CT_ENSURES) || self.has_clause(d, CT_PANICS);
     }
 
+    // The function named by `@refines(target)` on `d`, or a NODE_NONE DefId if none or invalid.
+    fn refines_target(self: &Self, d: DefId) DefId {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || d.module as usize >= self.pkg().modules.len() || !self.pkg().modules.at(
+            d.module as usize,
+        ).has_ast {
+            return DefId { module: 0, node: NODE_NONE };
+        }
+        let a = self.ast_of(d.module);
+        if a.attr_of(d.node, AttrKind::ATTR_REFINES) == null {
+            return DefId { module: 0, node: NODE_NONE };
+        }
+        let av = a.attr_value(d.node, AttrKind::ATTR_REFINES);
+        if !av.ok {
+            return DefId { module: 0, node: NODE_NONE };
+        }
+        return DefId { module: (av.v >> 32) as ModuleId, node: (av.v & 0xFFFFFFFFu64) as NodeId };
+    }
+
+    // Whether `d` is a `spec fn` with a body.
+    fn is_spec_body(self: &Self, d: DefId) bool {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || d.module as usize >= self.pkg().modules.len() || !self.pkg().modules.at(
+            d.module as usize,
+        ).has_ast {
+            return false;
+        }
+        let a = self.ast_of(d.module);
+        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+            return false;
+        }
+        let f = a.ext(d.node).function;
+        return f.is_spec() && f.body != NODE_NONE;
+    }
+
     // The function whose clauses a call of `d` proves and assumes: `d`, or for a conformance's method that
-    // states none, the interface's method it implements (the refinement walk proves the body keeps them).
+    // states none, the interface's method it implements (the refinement walk proves the body keeps them),
+    // or for a `@refines(target)` function that states none, `target` when `target` is contracted.
     fn contract_of(self: &Self, d: DefId) DefId {
         if d.node == NODE_NONE || self.contracted(d) {
             return d;
@@ -36886,6 +36927,10 @@ extend Prover {
         let im = self.iface_member(d);
         if im.node != NODE_NONE && self.contracted(im) {
             return im;
+        }
+        let rt = self.refines_target(d);
+        if rt.node != NODE_NONE && self.contracted(rt) {
+            return rt;
         }
         return d;
     }
@@ -38522,6 +38567,8 @@ extend Prover {
         self.p_entry.clear_copy();
         self.ent_ref.clear_copy();
         self.refine_olds.clear_copy();
+        self.refine_args.clear_copy();
+        self.refine_ep = NONE;
         self.links.clear_copy();
         self.views.clear_copy();
         self.pend.clear_copy();
@@ -38916,7 +38963,7 @@ extend Prover {
     // panic: `c` states a clause, or `d`'s kept body holds one (a loop's `invariant`) that is not a
     // pattern, a ghost site or a static assert (`no_panic`).
     fn proves_no_panic(self: &Self, d: DefId, c: DefId) bool {
-        if self.contracted(c) || self.has_clause(c, CT_DECREASES) {
+        if self.contracted(c) || self.has_clause(c, CT_DECREASES) || self.is_spec_body(self.refines_target(d)) {
             return true;
         }
         let cbp = self.kept(d);
@@ -39564,8 +39611,23 @@ extend Prover {
         // A conformance's method runs where a call through the interface proved only the
         // interface's contracts. One with no contract of its own has the interface's (a direct call
         // proves them too, `call`): its one walk starts from them and has every obligation.
-        let im = self.iface_member(kb.body.owner);
-        let inherits = im.node != NODE_NONE && !self.contracted(kb.body.owner) && self.contracted(im);
+        // A `@refines(target)` function follows the same rule against `target` (and against
+        // `target`'s body when `target` is a `spec fn`).
+        let mut im = self.iface_member(kb.body.owner);
+        let mut from_attr = false;
+        let mut ref_spec = DefId { module: 0, node: NODE_NONE };
+        if im.node == NODE_NONE {
+            let rt = self.refines_target(kb.body.owner);
+            if rt.node != NODE_NONE {
+                self.note_read(rt);
+                im = rt;
+                from_attr = true;
+                if self.is_spec_body(rt) {
+                    ref_spec = rt;
+                }
+            }
+        }
+        let inherits = im.node != NODE_NONE && !self.contracted(kb.body.owner) && (self.contracted(im) || ref_spec.node != NODE_NONE);
         let oa = self.ast_of(kb.body.owner.module);
         let oc = oa.container_of(kb.body.owner.node);
         self.own_iface = if (kb.body.owner.node & NODE_BODY) == 0 && oc != NODE_NONE && oa.at_const(oc).kind == NodeKind::NODE_INTERFACE {
@@ -39594,10 +39656,12 @@ extend Prover {
             self.prove_soft_equiv(&kb.body, sk);
         }
         let modeled = self.wide_kind(kb.body.owner) != 0 || sk != 0 || self.wide_law(kb.body.owner);
-        if im.node != NODE_NONE && !modeled && (self.has_clause(im, CT_REQUIRES) || self.has_clause(im, CT_ENSURES) || self.has_clause(
-            kb.body.owner,
-            CT_REQUIRES,
-        ) || self.has_clause(kb.body.owner, CT_PANICS)) {
+        if im.node != NODE_NONE && !modeled && (ref_spec.node != NODE_NONE || self.has_clause(im, CT_REQUIRES) || self.has_clause(
+            im,
+            CT_ENSURES,
+        ) || self.has_clause(kb.body.owner, CT_REQUIRES) || self.has_clause(kb.body.owner, CT_PANICS)) {
+            self.refine_from_attr = from_attr;
+            self.refine_spec = ref_spec;
             self.refine = self.contract_body(im);
             // The interface's clauses read `Self` and the interface's generic parameters as the
             // conformance's types: bind them from parameters, return type, and the `extend` header.
@@ -39701,6 +39765,8 @@ extend Prover {
             }
             self.clone_self = 0;
             self.refine = null;
+            self.refine_from_attr = false;
+            self.refine_spec = DefId { module: 0, node: NODE_NONE };
         }
         if self.cost_on {
             self.cost_warnings(&kb.body);
@@ -40687,42 +40753,166 @@ extend Prover {
         return frame;
     }
 
-    // The refinement walk at a return of a conformance's method: the interface's `ensures` hold.
+    // Build the `spec fn` call term for `rt` at arguments `args` and memory epoch `ep`, unfolding
+    // its body when `unfold` is true. Returns `(spec_val, by_ref)`.
+    fn spec_ref_call(
+        self: &mut Self,
+        rt: DefId,
+        args: &Vector<u32>,
+        ep: u32,
+        rty_m: ModuleId,
+        rty: TypeId,
+        binds: &Vector<u64>,
+        key_targs_m: ModuleId,
+        key_targs: &Vector<TypeId>,
+        unfold: bool,
+    ) (u32, bool) {
+        let rt0 = *self.ast_of(rty_m).type_at(rty);
+        let by_ref = rt0.kind == TypeKind::TYPE_REFERENCE;
+        let vty = pick(by_ref, rt0.as_data.elem, rty);
+        let (w, sg) = self.ty_of(rty_m, vty);
+        let mut key = skey_mix(0, rt.module as u64 << 32 | rt.node as u64);
+        for g in 0..key_targs.len() {
+            let (m2, t2) = self.resolve(key_targs_m, key_targs[g]);
+            key = skey_mix(key, self.type_key(m2, t2, 0));
+        }
+        if self.reads_raw(rt) && ep != NONE {
+            key = skey_mix(key, EP_KEY | ep as u64);
+        }
+        let spec_val = self.tm.call(key, args, w, sg);
+        if unfold {
+            let ck = rt.module as u64 << 32 | rt.node as u64;
+            if !self.unfolding.contains(&ck) {
+                let outer = replace(&mut self.subst, binds.clone());
+                self.unfolding.push(ck);
+                let mut ep_st = self.take_u32();
+                ep_st.push(ep);
+                self.define(spec_val, rt, args.as_slice(), &ep_st, by_ref);
+                self.put_u32(ep_st);
+                let _ = self.unfolding.pop();
+                self.subst = outer;
+            }
+        }
+        return spec_val, by_ref;
+    }
+
+    // Equality term between `a` and `b` of type `(cm, ty)`: lane-by-lane for `Simd<T, N>` / `Mask<N>`,
+    // direct `T_EQ` otherwise (resolving `exact` on `b` when present).
+    fn eq_for_ty(self: &mut Self, cm: ModuleId, ty: TypeId, a: u32, b: u32) u32 {
+        let bv = if let Some(ev) = self.exact.get(&b) {
+            *ev
+        } else {
+            b
+        };
+        let (is_simd, _sm, _st, sn, sw, ssg) = self.simd_info(cm, ty);
+        if is_simd && sn > 0 {
+            let mut eq = self.tm.boolean(true);
+            for i in 0..sn {
+                let la = self.simd_lane(a, i, sw, ssg);
+                let lb = self.simd_lane(bv, i, sw, ssg);
+                let le = self.tm.cmp(T_EQ, la, lb);
+                eq = pick(i == 0, le, self.tm.and(eq, le));
+            }
+            return eq;
+        }
+        let (is_mask, mn) = self.mask_info(cm, ty);
+        if is_mask && mn > 0 {
+            let mut eq = self.tm.boolean(true);
+            for i in 0..mn {
+                let la = self.simd_lane(a, i, W_BOOL, false);
+                let lb = self.simd_lane(bv, i, W_BOOL, false);
+                let le = self.tm.cmp(T_EQ, la, lb);
+                eq = pick(i == 0, le, self.tm.and(eq, le));
+            }
+            return eq;
+        }
+        return self.tm.cmp(T_EQ, a, bv);
+    }
+
+    // The refinement walk at a return of a conformance's method or `@refines` function: the
+    // interface's or refined function's `ensures` (and `spec fn` body, when refining one) hold.
     fn refine_return(self: &mut Self, b: &ir::CoreBody, path: &mut Path, sp: tok::Span) {
-        if self.refine == null {
+        if self.refine == null && self.refine_spec.node == NODE_NONE {
             return;
         }
-        let ib = unsafe &*self.refine;
         let r = if b.returns == 1 {
             self.local_val(b, b.module, &mut path.state, 0)
         } else {
             NONE
         };
-        let mut frame = self.shell_frame(ib, b, &path.state, r);
-        for q in 0..self.refine_olds.len() {
-            frame.set((self.refine_olds[q] >> 32) as usize, (self.refine_olds[q] & 0xFFFFFFFFu64) as u32);
-        }
-        let none = tok::Span { start: 0, end: 0 };
-        self.mem = &path.state;
-        for j in 0..ib.contracts.len() {
-            let s = ib.contracts[j];
-            if s.kind != CT_ENSURES {
-                continue;
+        if self.refine != null {
+            let ib = unsafe &*self.refine;
+            let mut frame = self.shell_frame(ib, b, &path.state, r);
+            for q in 0..self.refine_olds.len() {
+                frame.set((self.refine_olds[q] >> 32) as usize, (self.refine_olds[q] & 0xFFFFFFFFu64) as u32);
             }
-            let outer = replace(&mut self.subst, self.refine_subst.clone());
-            let (f, _v) = self.chain(ib, ib.module, s, &frame, &path.pc, true, none);
-            self.subst = outer;
-            let csp = self.site_span(ib.module, s);
+            let none = tok::Span { start: 0, end: 0 };
+            self.mem = &path.state;
+            let who = pick(self.refine_from_attr, "the refined function's", "the interface's");
+            for j in 0..ib.contracts.len() {
+                let s = ib.contracts[j];
+                if s.kind != CT_ENSURES {
+                    continue;
+                }
+                let outer = replace(&mut self.subst, self.refine_subst.clone());
+                let (f, _v) = self.chain(ib, ib.module, s, &frame, &path.pc, true, none);
+                self.subst = outer;
+                let csp = self.site_span(ib.module, s);
+                self.oblige(
+                    &path.pc,
+                    f,
+                    OB_REFINE << 56 | 1 << 48 | j as u64 << 32 | sp.start as u64,
+                    sp,
+                    format("cannot prove {} 'ensures' at this return", who),
+                    format("the clause: {}", self.text(ib.module, csp)),
+                );
+            }
+            self.mem = null;
+        }
+        if self.refine_spec.node != NODE_NONE && b.returns == 1 && r != NONE {
+            let rt = self.refine_spec;
+            let rty = b.local(0).ty;
+            let mut kt = Vector::<TypeId>::new();
+            let ga = self.ast_of(b.owner.module);
+            let gs = ga.ext(b.owner.node).function.generics;
+            for g in 0..gs.len {
+                let gn = unsafe ga.list(gs)[g as usize];
+                let gty = ga.type_of(gn);
+                if gty != TYPE_NONE {
+                    kt.push(gty);
+                }
+            }
+            let rargs = self.refine_args.clone();
+            let rsubst = self.refine_subst.clone();
+            let (spec_val, by_ref) = self.spec_ref_call(
+                rt,
+                &rargs,
+                self.refine_ep,
+                b.module,
+                rty,
+                &rsubst,
+                b.owner.module,
+                &kt,
+                true,
+            );
+            let rt0 = *self.ast_of(b.module).type_at(rty);
+            let vty = pick(by_ref, rt0.as_data.elem, rty);
+            let lhs = if by_ref && self.tm.at(r).op == T_REF {
+                self.tm.at(r).a
+            } else {
+                r
+            };
+            let eq = self.eq_for_ty(b.module, vty, lhs, spec_val);
+            let sname = self.fn_name(rt);
             self.oblige(
                 &path.pc,
-                f,
-                OB_REFINE << 56 | 1 << 48 | j as u64 << 32 | sp.start as u64,
+                eq,
+                OB_REFINE << 56 | 2 << 48 | sp.start as u64,
                 sp,
-                format("cannot prove the interface's 'ensures' at this return"),
-                format("the clause: {}", self.text(ib.module, csp)),
+                format("cannot prove that the return value matches '{}'", sname.as_str()),
+                format("'@refines({})' requires the return value to equal the spec function", sname.as_str()),
             );
         }
-        self.mem = null;
     }
 
     // The exact walk is exponential in the branches in a row: past its first cap body `bp` is walked
@@ -41124,7 +41314,7 @@ extend Prover {
         self.bin_facts = false;
         self.reveal_scan(b);
         let needs = self.needs_proof(b) || refining || self.ghost_fn || self.soft_check_k != 0;
-        let facts = own && !self.ghost_fn && !refining && self.soft_check_k == 0 && self.const_subst.len() == 0 && self.cf_denied.len() == 0 && self.cf_assumed.len() == 0 && self.eq_assumed.len() == 0 && self.facts_wanted(
+        let facts = own && !self.ghost_fn && (!refining || self.refine_from_attr && self.refine_all) && self.soft_check_k == 0 && self.const_subst.len() == 0 && self.cf_denied.len() == 0 && self.cf_assumed.len() == 0 && self.eq_assumed.len() == 0 && self.facts_wanted(
             b,
             needs,
         );
@@ -41204,8 +41394,9 @@ extend Prover {
             let k = b.contracts[j].kind;
             clauses = clauses || k != CT_PATTERN && k != CT_GHOST && k != CT_STATIC;
         }
-        self.ovf = pick(clauses || self.ghost_fn || self.soft_check_k != 0, OVF_PROVE, OVF_KEEP);
-        self.no_panic = (clauses || self.soft_check_k != 0) && !self.ghost_fn;
+        let ref_clauses = refining && self.refine_from_attr && self.refine_all;
+        self.ovf = pick(clauses || ref_clauses || self.ghost_fn || self.soft_check_k != 0, OVF_PROVE, OVF_KEEP);
+        self.no_panic = (clauses || ref_clauses || self.soft_check_k != 0) && !self.ghost_fn;
         // Ghost code must end: a spec function or a lemma as a function with a measure does.
         self.fn_dec = self.has_fn_dec(b) || self.ghost_fn;
         if own {
@@ -41375,6 +41566,14 @@ extend Prover {
                 }
             }
         }
+        self.refine_args.clear_copy();
+        self.refine_ep = NONE;
+        if refining && self.refine_spec.node != NODE_NONE {
+            for k in 0..b.args {
+                self.refine_args.push(st[(b.returns + k) as usize]);
+            }
+            self.refine_ep = st[st.len() - 1];
+        }
         if refining && self.refine != null {
             let ib = unsafe &*self.refine;
             let frame = self.shell_frame(ib, b, &st, NONE);
@@ -41405,6 +41604,9 @@ extend Prover {
                         self.tm.or(self.refine_pan, f)
                     };
                 }
+            }
+            if self.refine_from_attr && self.refine_all && self.refine_pan != NONE {
+                self.pan_cond = self.refine_pan;
             }
             self.subst = outer;
             self.mem = null;
@@ -41899,13 +42101,19 @@ extend Prover {
         }
         if s.kind == CT_REQUIRES {
             if self.refining {
+                let who = pick(self.refine_from_attr, "the refined function's", "the interface's");
+                let note = pick(
+                    self.refine_from_attr,
+                    "a call to this function may rely on the refined function's 'requires'",
+                    "a call through the interface proves only the interface's 'requires'",
+                );
                 self.oblige(
                     &path.pc,
                     f,
                     OB_REFINE << 56 | si as u64,
                     sp,
-                    format("cannot prove this 'requires' from the interface's 'requires'"),
-                    String::from_str("a call through the interface proves only the interface's 'requires'"),
+                    format("cannot prove this 'requires' from {} 'requires'", who),
+                    String::from_str(note),
                 );
             }
             path.pc.push(f);
@@ -41919,15 +42127,19 @@ extend Prover {
                 let nf = self.tm.not(f);
                 let ip = pick(self.refine_pan == NONE, self.tm.boolean(false), self.refine_pan);
                 let g = self.tm.or(nf, ip);
+                let who = pick(self.refine_from_attr, "the refined function's", "the interface's");
+                let note = pick(
+                    self.refine_from_attr,
+                    "a call to this function may rely on the refined function's 'panics if' being false",
+                    "a call through the interface proves only that the interface's 'panics if' is false",
+                );
                 self.oblige(
                     &path.pc,
                     g,
                     OB_REFINE << 56 | si as u64,
                     sp,
-                    format("cannot prove this 'panics if' from the interface's 'panics if'"),
-                    String::from_str(
-                        "a call through the interface proves only that the interface's 'panics if' is false",
-                    ),
+                    format("cannot prove this 'panics if' from {} 'panics if'", who),
+                    String::from_str(note),
                 );
             }
             self.pan_cond = if self.pan_cond == NONE {
@@ -45403,6 +45615,28 @@ extend Prover {
         } else if self.fn_dec && cycle {
             self.mutual(b, path, t, ci);
         }
+        let ref_rt = if !own && !ghost && t.dests_len == 1 {
+            let rt0 = self.refines_target(d);
+            if rt0.node != NODE_NONE && self.is_spec_body(rt0) && (c.module == rt0.module && c.node == rt0.node || !self.has_clause(
+                rt0,
+                CT_REQUIRES,
+            )) {
+                rt0
+            } else {
+                DefId { module: 0, node: NODE_NONE }
+            }
+        } else {
+            DefId { module: 0, node: NODE_NONE }
+        };
+        let mut ref_xs = self.take_u32();
+        let ref_ep0 = path.state[path.state.len() - 1];
+        if ref_rt.node != NODE_NONE {
+            for j in 0..t.args_len {
+                let oid = b.oper_arg((t.args_start + j) as usize);
+                let x = self.operand(b, b.module, &mut path.state, oid, false);
+                ref_xs.push(self.implicit_ref(b, t, j, x));
+            }
+        }
         let has_req = self.has_clause(c, CT_REQUIRES) || (self.no_panic || self.in_ghost) && self.has_clause(
             c,
             CT_PANICS,
@@ -45702,6 +45936,45 @@ extend Prover {
         if (self.ghost_blk || self.soft_check_k != 0) && self.call_outs_id == cid {
             self.write_outs(b, b.module, &mut path.state, t, false);
         }
+        if ref_rt.node != NODE_NONE && r != NONE {
+            self.note_read(ref_rt);
+            let dty = b.place(b.dest_arg(t.dests_start as usize)).ty;
+            let mut rbinds = self.take_u64();
+            self.contract_binds(b, b.module, t, ref_rt, &mut rbinds);
+            let mut kt = Vector::<TypeId>::new();
+            for j in 0..t.targs_len {
+                kt.push(b.targ_pool[(t.targs_start + j) as usize]);
+            }
+            let hidden = self.ast_of(ref_rt.module).attr_of(ref_rt.node, AttrKind::ATTR_OPAQUE) != null && !self.reveal.contains(
+                &(ref_rt.module as u64 << 32 | ref_rt.node as u64),
+            );
+            let (spec_val, by_ref) = self.spec_ref_call(
+                ref_rt,
+                &ref_xs,
+                ref_ep0,
+                b.module,
+                dty,
+                &rbinds,
+                b.module,
+                &kt,
+                !hidden,
+            );
+            self.put_u64(rbinds);
+            let dt0 = *self.ast_of(b.module).type_at(dty);
+            let vty = pick(by_ref, dt0.as_data.elem, dty);
+            let lhs = if by_ref && self.tm.at(r).op == T_REF {
+                self.tm.at(r).a
+            } else {
+                r
+            };
+            let teq = self.tm.cmp(T_EQ, lhs, spec_val);
+            path.pc.push(teq);
+            let feq = self.eq_for_ty(b.module, vty, lhs, spec_val);
+            if feq != teq {
+                path.pc.push(feq);
+            }
+        }
+        self.put_u32(ref_xs);
         if t.dests_len == 1 {
             self.write_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), r, false);
             if r != NONE && !ghost_callee {
@@ -48787,7 +49060,8 @@ fn any_pattern_in(p: &loader::Package, m: usize) bool {
 fn any_exhaustive_in(p: &loader::Package, m: usize) bool {
     let a = unsafe &*p.module_ast_const(m as ModuleId);
     for j in 0..a.attrs.len() {
-        if a.attrs.at(j).kind == AttrKind::ATTR_PROVE_EXHAUSTIVE as u8 {
+        let kd = a.attrs.at(j).kind;
+        if kd == AttrKind::ATTR_PROVE_EXHAUSTIVE as u8 || kd == AttrKind::ATTR_REFINES as u8 {
             return true;
         }
     }

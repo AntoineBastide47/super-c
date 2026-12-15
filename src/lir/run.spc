@@ -357,6 +357,8 @@ extend Run {
                     esc: esc[k],
                     ret_lo: bb.seed_ret_lo,
                     ret_hi: bb.seed_ret_hi,
+                    rel0: 0,
+                    rel1: 0,
                 };
                 sums.push(bs);
                 seed_sums.push(bs);
@@ -1097,9 +1099,11 @@ extend Run {
         h.w(1 | lower as u64 << 1 | sealed as u64 << 2);
         if !lower && c < self.seed_sums.len() {
             let ss = self.seed_sums[c];
-            h.w(ss.ret_flags as u64 | ss.ret_rel as u64 << 8);
+            h.w(ss.ret_flags as u64 | ss.ret_rel as u64 << 16);
             h.w(ss.ret_lo as u64);
             h.w(ss.ret_hi as u64);
+            h.w(ss.rel0);
+            h.w(ss.rel1);
         }
     }
 
@@ -1205,7 +1209,7 @@ extend Run {
         if let Some(f) = &c.fin {
             ch::body_hash(&mut b, p, f.deref(), false, self.lines, &mut refs);
         }
-        let same_sum = sum.fx == c.sum.fx && sum.ret_flags == c.sum.ret_flags && sum.ret_rel == c.sum.ret_rel && sum.wargs == c.sum.wargs && sum.esc == c.sum.esc && sum.ret_lo == c.sum.ret_lo && sum.ret_hi == c.sum.ret_hi;
+        let same_sum = sum.fx == c.sum.fx && sum.ret_flags == c.sum.ret_flags && sum.ret_rel == c.sum.ret_rel && sum.wargs == c.sum.wargs && sum.esc == c.sum.esc && sum.ret_lo == c.sum.ret_lo && sum.ret_hi == c.sum.ret_hi && sum.rel0 == c.sum.rel0 && sum.rel1 == c.sum.rel1;
         if a.key() != b.key() || ok != c.ok || !same_sum {
             let s = self.bsym[j as usize];
             let name = if s == NONE {
@@ -1361,7 +1365,7 @@ extend Run {
         o.has_csum.reserve(n);
         o.csums.reserve(n);
         let lj = self.level[j as usize];
-        let zero = BodySum { fx: 0, ret_flags: 0, ret_rel: 0, wargs: 0, esc: 0, ret_lo: 0, ret_hi: 0 };
+        let zero = BodySum { fx: 0, ret_flags: 0, ret_rel: 0, wargs: 0, esc: 0, ret_lo: 0, ret_hi: 0, rel0: 0, rel1: 0 };
         for ls in 0..n {
             let s = b.syms[ls];
             let sy = p.syms[s as usize];
@@ -1735,11 +1739,13 @@ fn out_hash_with(
     map: &mut Vector<u64>,
 ) u128 {
     let mut h = ch::Hash128 { a: 0x9FB21C651E98DF25u64, b: ok };
-    h.w(sum.fx as u64 | sum.ret_flags as u64 << 8 | sum.ret_rel as u64 << 16);
+    h.w(sum.fx as u64 | sum.ret_flags as u64 << 8 | sum.ret_rel as u64 << 24);
     h.w(sum.wargs);
     h.w(sum.esc);
     h.w(sum.ret_lo as u64);
     h.w(sum.ret_hi as u64);
+    h.w(sum.rel0);
+    h.w(sum.rel1);
     refs.truncate(0);
     if (ok & il::IL_OK) == 0 {
         b.signature_only_into(sig, map);

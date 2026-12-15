@@ -6662,11 +6662,33 @@ fn run_down_count(z: usize) i32 {
     return bad;
 }
 
+@noinline
+fn each_dyn(n: u64, f: &dyn fn(u64)) {
+    for i in 0..n {
+        f(i);
+    }
+}
+
+@noinline
+fn run_dyn_mut_capture(n: u64) i32 {
+    let mut acc: u64 = 0;
+    let cl = |i: u64| {
+        acc = acc.rotate_left(3) ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    };
+    each_dyn(n, &cl);
+    let mut want: u64 = 0;
+    for i in 0..n {
+        want = want.rotate_left(3) ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    return (acc != want) as i32;
+}
+
 fn main(args: Vector<str>) i32 {
     let mut bad = run_register_results();
     bad |= run_converted_result() << 6;
     bad |= run_local_array_frame() << 8;
     bad |= run_down_count(args.len() >> 20) << 10;
+    bad |= run_dyn_mut_capture(10 + (args.len() as u64 >> 20)) << 12;
     return bad;
 }
 )";

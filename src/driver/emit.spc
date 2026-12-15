@@ -14936,6 +14936,13 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
             if b.module as usize < n && p.bc_lazy(b.module as usize) {
                 bt.touch_mod(b.module as usize);
             }
+            let rt = refines_target_of(p, b.owner);
+            if rt.node != NODE_NONE && rt.module as usize < n && p.bc_lazy(rt.module as usize) {
+                let rit = p.item_of(rt.module, rt.node);
+                if rit != loader::ITEM_NONE && bc_body_item(p, p.idx().items.at(rit as usize)) {
+                    bc_queue(&mut bt.queued, &mut bt.round, rit);
+                }
+            }
             for l in 0..b.locals_len() {
                 bt.touch_ty(b.module, b.local(l as u32).ty, 0);
             }
@@ -17938,10 +17945,139 @@ pub(package) fn skip_kept_contracts(p: &loader::Package, keep: &mut irl::Keep, k
             extract_kept_struct_invs(p, keep, k, &mut inv_cache);
         }
     }
+    // Forward proved entry facts from `@refines(target)` when a variant inherits `target`'s `requires`.
+    for k in 0..keep.kept.len() {
+        let req = req_ast(p, &keep.kept.at(k).body);
+        if req == null {
+            continue;
+        }
+        let ow = keep.kept.at(k).body.owner;
+        let oa = unsafe &*p.module_ast_const(ow.module);
+        let (cs, ce) = oa.contracts_of(ow.node);
+        let mut has_own_req = false;
+        for j in cs..ce {
+            let ck = oa.contracts.at(j as usize).kind;
+            if ck == ast::CT_REQUIRES || ck == ast::CT_ENSURES || ck == ast::CT_PANICS {
+                has_own_req = true;
+                break;
+            }
+        }
+        if has_own_req {
+            continue;
+        }
+        let rt = refines_target_of(p, ow);
+        if rt.node == NODE_NONE {
+            continue;
+        }
+        let tkey = skey_mix(0, rt.module as u64 << 32 | rt.node as u64);
+        let tix = switch keep.ix.get(&tkey) {
+            Some(v) => (*v) as usize,
+            None => keep.kept.len(),
+        };
+        if tix >= keep.kept.len() || tix == k || keep.kept.at(tix).body.args != keep.kept.at(k).body.args {
+            continue;
+        }
+        let mut er = Vector::<u64>::new();
+        er.extend_copy(&keep.kept.at(tix).body.entry_ranges);
+        let mut el = Vector::<u64>::new();
+        el.extend_copy(&keep.kept.at(tix).body.entry_rels);
+        let mut efr = Vector::<u64>::new();
+        efr.extend_copy(&keep.kept.at(tix).body.entry_field_ranges);
+        let mut efl = Vector::<u64>::new();
+        efl.extend_copy(&keep.kept.at(tix).body.entry_field_rels);
+        let mut ff = Vector::<irc::FieldFact>::new();
+        ff.extend_copy(&keep.kept.at(tix).body.field_facts);
+        let na = keep.kept.at(tix).body.noalias_params;
+        let dst = &mut keep.kept.index_mut(k).body;
+        dst.noalias_params |= na;
+        for j in 0..er.len() {
+            dst.entry_ranges.push(er[j]);
+        }
+        for j in 0..el.len() {
+            dst.entry_rels.push(el[j]);
+        }
+        for j in 0..efr.len() {
+            dst.entry_field_ranges.push(efr[j]);
+        }
+        for j in 0..efl.len() {
+            dst.entry_field_rels.push(efl[j]);
+        }
+        for j in 0..ff.len() {
+            let f = ff[j];
+            let mut dup = false;
+            for q in 0..dst.field_facts.len() {
+                let d = dst.field_facts[q];
+                if d.param == f.param && d.kind == f.kind && d.f1 == f.f1 && d.sub1 == f.sub1 && d.f2 == f.f2 && d.sub2 == f.sub2 && d.val == f.val {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                dst.field_facts.push(f);
+            }
+        }
+    }
 }
 
-// Mark raw-pointer parameters claimed by distinct `owns(p, ...)` calls in proved `requires` sites
-// as non-aliasing (`CoreBody.noalias_params`, Item 4), and mark pure 1-arg `const fn` length/cap
+fn refines_target_of(p: &loader::Package, d: DefId) DefId {
+    if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || d.module as usize >= p.modules.len() || !p.modules.at(
+        d.module as usize,
+    ).has_ast {
+        return DefId { module: 0, node: NODE_NONE };
+    }
+    let a = unsafe &*p.module_ast_const(d.module);
+    if a.attr_of(d.node, AttrKind::ATTR_REFINES) == null {
+        return DefId { module: 0, node: NODE_NONE };
+    }
+    let av = a.attr_value(d.node, AttrKind::ATTR_REFINES);
+    if !av.ok {
+        return DefId { module: 0, node: NODE_NONE };
+    }
+    return DefId { module: (av.v >> 32) as ModuleId, node: (av.v & 0xFFFFFFFFu64) as NodeId };
+}
+
+// Peel local `RV_USE` / pointer `RV_CAST` temps in block `bi` to recover a direct parameter local.
+const fn peel_owns_param(b: &irc::CoreBody, bi: irc::BlockId, op: irc::OperandId) u32 {
+    let mut cur = op;
+    let bk = b.block(bi);
+    for _ in 0..4 {
+        let o = b.operand(cur);
+        if o.kind != irc::OP_COPY && o.kind != irc::OP_MOVE {
+            return irc::IR_NONE;
+        }
+        let pl = b.place(o.data);
+        if pl.proj_len != 0 {
+            return irc::IR_NONE;
+        }
+        if pl.base >= b.returns && pl.base < b.returns + b.args {
+            return pl.base - b.returns;
+        }
+        let mut next = irc::IR_NONE;
+        for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+            let st = b.stmt(j);
+            if st.kind != irc::ST_ASSIGN || b.place(st.place).base != pl.base || b.place(st.place).proj_len != 0 {
+                continue;
+            }
+            if next != irc::IR_NONE {
+                return irc::IR_NONE;
+            }
+            let rv = b.rvalue(st.rvalue);
+            if rv.kind == irc::RV_USE || rv.kind == irc::RV_CAST {
+                next = rv.a;
+            } else {
+                return irc::IR_NONE;
+            }
+        }
+        if next == irc::IR_NONE {
+            return irc::IR_NONE;
+        }
+        cur = next;
+    }
+    return irc::IR_NONE;
+}
+
+// Mark raw-pointer parameters claimed by distinct `owns(p, ...)` / `owns_array(p, ...)` calls in proved
+// `requires` sites as non-aliasing (`CoreBody.noalias_params`), and mark pure 1-arg `const fn` length/cap
 // getters (`len`/`cap`/`is_empty`) in proved contract sites so `skip_contracts` can lower them to
 // zero-cost `O_ASSUME` facts (`dst.len() % k == 0`, `dst.len() >= N`, etc.).
 fn note_kept_owns_disjoint(p: &loader::Package, b: &mut irc::CoreBody) {
@@ -17979,18 +18115,12 @@ fn note_kept_owns_disjoint(p: &loader::Package, b: &mut irc::CoreBody) {
                 continue;
             }
             let nm = src.slice(nm_sp.start as usize, nm_sp.end as usize);
-            if ck == ast::CT_REQUIRES && nm == "owns" {
+            if ck == ast::CT_REQUIRES && (nm == "owns" || nm == "owns_array") {
                 let a0 = b.oper_arg(tm.args_start as usize);
-                let o = b.operand(a0);
-                if o.kind == irc::OP_COPY || o.kind == irc::OP_MOVE {
-                    let pl = b.place(o.data);
-                    if pl.proj_len == 0 && pl.base >= b.returns && pl.base < b.returns + b.args {
-                        let pi = pl.base - b.returns;
-                        if pi < 64 && (owned_mask >> pi as u64 & 1) == 0 {
-                            owned_mask |= 1u64 << pi as u64;
-                            count += 1;
-                        }
-                    }
+                let pi = peel_owns_param(b, bi, a0);
+                if pi != irc::IR_NONE && pi < 64 && (owned_mask >> pi as u64 & 1) == 0 {
+                    owned_mask |= 1u64 << pi as u64;
+                    count += 1;
                 }
             } else if tm.proved == irc::CP_NONE && tm.args_len == 1 && tm.dests_len == 1 && (nm == "len" || nm == "cap" || nm == "is_empty") {
                 let fd = ca.ext(tm.callee.node).function;
@@ -18005,8 +18135,8 @@ fn note_kept_owns_disjoint(p: &loader::Package, b: &mut irc::CoreBody) {
     }
 }
 
-// Extract pure field facts from any struct parameter's `invariant` method into `keep.kept[k].body.field_facts`,
-// caching the extracted facts per invariant body index in `inv_cache`.
+// Extract pure field facts from any struct parameter's `invariant` method (same-module, cross-module,
+// or generic instance) into `keep.kept[k].body.field_facts`, caching per invariant body index.
 fn extract_kept_struct_invs(
     p: &loader::Package,
     keep: &mut irl::Keep,
@@ -18025,20 +18155,26 @@ fn extract_kept_struct_invs(
             if ty == TYPE_NONE {
                 continue;
             }
-            let y0 = *a.type_at(ty);
-            if y0.kind == TypeKind::TYPE_REFERENCE {
-                ty = y0.as_data.elem;
+            let mut y = *a.type_at(ty);
+            if y.kind == TypeKind::TYPE_REFERENCE {
+                ty = y.as_data.elem;
+                y = *a.type_at(ty);
             }
-            let y = *a.type_at(ty);
-            if y.kind != TypeKind::TYPE_STRUCT {
+            let (dm, dn) = if y.kind == TypeKind::TYPE_STRUCT {
+                (y.module, y.as_data.decl)
+            } else if y.kind == TypeKind::TYPE_INSTANCE {
+                let it = *a.instance(y.as_data.inst);
+                (it.module, it.decl)
+            } else {
                 continue;
-            }
-            let dm = b.module;
-            let dn = y.as_data.decl;
-            if dn == NODE_NONE || !p.modules.at(dm as usize).has_ast {
+            };
+            if dn == NODE_NONE || dm as usize >= p.modules.len() || !p.modules.at(dm as usize).has_ast {
                 continue;
             }
             let da = unsafe &*p.module_ast_const(dm);
+            if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
+                continue;
+            }
             let (cs, ce) = da.contracts_of(dn);
             if cs == ce {
                 continue;

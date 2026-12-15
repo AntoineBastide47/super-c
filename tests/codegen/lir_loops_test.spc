@@ -23452,3 +23452,152 @@ b3:
         same_as(&before, &after, "sumf64", args);
     }
 }
+
+// Proved `Body.rels` (`v0 == v1`), `Body.field_rels` (`p0.len == p1.len`), and `Body.field_ranges`
+// (`p0.len >= 16`) let `lir::loops` eliminate loop bounds checks in place without cloning the loop
+// and seed trip-count bounds for vectorization.
+@test
+fn proved_rels_field_rels_and_field_ranges_optimize_loops() {
+    let src = M"(lir ptr 8
+sym @buf_a data global
+sym @buf_b data global
+sym @sum_eq_lens fn global
+sym @sum_slice_eq fn global
+sym @sum_field_range fn global
+data @buf_a size 128 align 4 bytes 0100000002000000030000000400000005000000060000000700000008000000090000000a0000000b0000000c0000000d0000000e0000000f0000001000000011000000120000001300000014000000
+data @buf_b size 128 align 4 bytes 100000002000000030000000400000005000000060000000700000008000000090000000a0000000b0000000c0000000d0000000e0000000f00000000100000002000000030000000400000005000000
+fn @sum_eq_lens
+  sig (i64, i64) -> i32
+b0(v0: i64, v1: i64):
+  v2 = symaddr @buf_a
+  v3 = symaddr @buf_b
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i32 0
+  jmp b1(v4, v6)
+b1(v7: i64, v8: i32):
+  v9 = icmp.ult v7, v0
+  br v9, b2, b5
+b2:
+  v10 = icmp.ult v7, v1
+  br v10, b3, b4
+b3:
+  v11 = ptradd v2, v7 * 4
+  v12 = load.i32 v11 align 2
+  v13 = ptradd v3, v7 * 4
+  v14 = load.i32 v13 align 2
+  v15 = add.i32 v12, v14
+  v16 = add.i32 v8, v15
+  v17 = add.i64 v7, v5
+  jmp b1(v17, v16)
+b4: cold
+  panic "index out of bounds"
+b5:
+  ret v8
+fn @sum_slice_eq
+  sig (ptr, ptr) -> i32
+  ref p0 16 readonly
+  ref p1 16 readonly
+b0(v0: ptr, v1: ptr):
+  v2 = load.ptr v0 align 3
+  v3 = ptradd v0+8
+  v4 = load.i64 v3 align 3
+  v5 = load.ptr v1 align 3
+  v6 = ptradd v1+8
+  v7 = load.i64 v6 align 3
+  v8 = iconst.i64 0
+  v9 = iconst.i64 1
+  v10 = iconst.i32 0
+  jmp b1(v8, v10)
+b1(v11: i64, v12: i32):
+  v13 = icmp.ult v11, v4
+  br v13, b2, b5
+b2:
+  v14 = icmp.ult v11, v7
+  br v14, b3, b4
+b3:
+  v15 = ptradd v2, v11 * 4
+  v16 = load.i32 v15 align 2
+  v17 = ptradd v5, v11 * 4
+  v18 = load.i32 v17 align 2
+  v19 = add.i32 v16, v18
+  v20 = add.i32 v12, v19
+  v21 = add.i64 v11, v9
+  jmp b1(v21, v20)
+b4: cold
+  panic "index out of bounds"
+b5:
+  ret v12
+fn @sum_field_range
+  sig (ptr) -> i32
+  ref p0 16 readonly
+b0(v0: ptr):
+  v1 = load.ptr v0 align 3
+  v2 = ptradd v0+8
+  v3 = load.i64 v2 align 3
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i32 0
+  jmp b1(v4, v6)
+b1(v7: i64, v8: i32):
+  v9 = icmp.ult v7, v3
+  br v9, b2, b3
+b2:
+  v10 = ptradd v1, v7 * 4
+  v11 = load.i32 v10 align 2
+  v12 = add.i32 v8, v11
+  v13 = add.i64 v7, v5
+  jmp b1(v13, v12)
+b3:
+  ret v8
+)";
+    let mut err = String::new();
+    let qb = lparse::parse(src, &mut err);
+    assert(qb.is_some(), err.as_str());
+    let before = qb.unwrap();
+    let mut after = lparse::parse(src, &mut err).unwrap();
+    // Seed `sum_eq_lens` with `v0 == v1` (`REL_EQ`, unsigned).
+    let d1 = after.syms[after.find_symbol("sum_eq_lens") as usize].def as usize;
+    after.bodies.index_mut(d1).rels.push(0u64 << 36 | 1u64 << 12 | REL_EQ);
+    // Seed `sum_slice_eq` with `(p0 + 8) == (p1 + 8)` (`REL_EQ`, unsigned i64).
+    let d2 = after.syms[after.find_symbol("sum_slice_eq") as usize].def as usize;
+    after.bodies.index_mut(d2).field_rels.push(
+        FREL_IS_FIELD | 0u64 << FREL_K_SHIFT | 8u64 << FREL_OFF_SHIFT | T_I64 as u64 << 9 | REL_EQ,
+    );
+    after.bodies.index_mut(d2).field_rels.push(FREL_IS_FIELD | 1u64 << FREL_K_SHIFT | 8u64 << FREL_OFF_SHIFT);
+    // Seed `sum_field_range` with `(p0 + 8)` in `[16, 64]` (unsigned i64).
+    let d3 = after.syms[after.find_symbol("sum_field_range") as usize].def as usize;
+    after.bodies.index_mut(d3).field_ranges.push(0u64 << 40 | 8u64 << 8 | T_I64 as u64 << 1);
+    after.bodies.index_mut(d3).field_ranges.push(16u64);
+    after.bodies.index_mut(d3).field_ranges.push(64u64);
+    let none = Vector::<bool>::new();
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: VERSION });
+    let mut v = verify::Verifier::new();
+    for i in 0..after.syms.len() {
+        let s = after.syms[i];
+        if s.def != NONE && s.kind == SK_FUNC {
+            let b = &after.bodies[s.def as usize];
+            assert(v.check(&after, after.spell(s.name), b), v.err.as_str());
+        }
+    }
+    let t1 = text_of(&after, "sum_eq_lens");
+    assert(!t1.contains("panic") && !t1.contains("select"), t1.as_str());
+    let t2 = text_of(&after, "sum_slice_eq");
+    assert(!t2.contains("panic") && !t2.contains("select"), t2.as_str());
+    // Run `sum_eq_lens` under evaluator on equal lengths to confirm identical semantics.
+    for n in [0u64, 1, 4, 15, 16, 20] {
+        let args: []u64 = [n, n];
+        same_as(&before, &after, "sum_eq_lens", args);
+    }
+    // Also verify `field_ranges` enables vectorization cleanly on `sum_field_range`.
+    let mut vec_after = lparse::parse(src, &mut err).unwrap();
+    let dv3 = vec_after.syms[vec_after.find_symbol("sum_field_range") as usize].def as usize;
+    vec_after.bodies.index_mut(dv3).field_ranges.push(0u64 << 40 | 8u64 << 8 | T_I64 as u64 << 1);
+    vec_after.bodies.index_mut(dv3).field_ranges.push(16u64);
+    vec_after.bodies.index_mut(dv3).field_ranges.push(64u64);
+    lrun::optimize(&mut vec_after, &none, lopt::Config { inline: il::SPEED, loops: VECTOR });
+    let b3 = &vec_after.bodies[dv3];
+    assert(v.check(&vec_after, "sum_field_range", b3), v.err.as_str());
+    let t3 = text_of(&vec_after, "sum_field_range");
+    assert(t3.contains("v4i32"), t3.as_str());
+}

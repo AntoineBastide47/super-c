@@ -1538,7 +1538,10 @@ extend Resolver {
         for i in 0..ks.len() {
             let at = self.ast.attr_expr_at(owner, i);
             if at != null && attr_in_params(ks[i] as u8) == params {
+                let g = (ks[i] == AttrKind::ATTR_REFINES) as u32;
+                self.ghost += g;
                 self.resolve_expr(unsafe (*at).arg);
+                self.ghost -= g;
             }
         }
     }

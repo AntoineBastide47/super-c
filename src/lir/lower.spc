@@ -3137,22 +3137,98 @@ extend Lower {
     }
 
     // Whether expression `e` of module `dm`'s struct invariant asserts `owns_array::<...>(self.<fname>, ...)`
-    // (a top-level `&&` conjunct). The prover verifies `owns_array` as a linear separating ownership fact,
-    // giving `self.<fname>` the same exclusivity as `@owned`.
+    // Whether AST expr `e` is `self.<fname> == null` (or a conjunction containing it).
+    const fn is_self_field_null(c: &cbe::CEmit, dm: ModuleId, e: NodeId, fname: str, depth: u32) bool {
+        if e == NODE_NONE || (e & ast::NODE_BODY) != 0 || depth == 0 {
+            return false;
+        }
+        let a = Lower::ast(c, dm);
+        let n = a.at_const(e);
+        if n.kind == NodeKind::NODE_BINARY {
+            let b = unsafe n.as_data.binary;
+            if b.op == tt::TokenType::AmpersandAmpersand {
+                return Lower::is_self_field_null(c, dm, b.left, fname, depth - 1) || Lower::is_self_field_null(
+                    c,
+                    dm,
+                    b.right,
+                    fname,
+                    depth - 1,
+                );
+            }
+            if b.op == tt::TokenType::EqualEqual {
+                let src = Lower::p(c).modules.at(dm as usize).source.as_str();
+                let ln = a.at_const(b.left);
+                let rn = a.at_const(b.right);
+                let l_null = ln.kind == NodeKind::NODE_LITERAL && unsafe ln.as_data.literal.token_type == tt::TokenType::Null;
+                let r_null = rn.kind == NodeKind::NODE_LITERAL && unsafe rn.as_data.literal.token_type == tt::TokenType::Null;
+                let fld = if r_null {
+                    b.left
+                } else if l_null {
+                    b.right
+                } else {
+                    NODE_NONE
+                };
+                if fld != NODE_NONE && (fld & ast::NODE_BODY) == 0 && a.at_const(fld).kind == NodeKind::NODE_MEMBER {
+                    let md = unsafe a.at_const(fld).as_data.member;
+                    if !md.path && md.object != NODE_NONE && md.member != NODE_NONE && a.at_const(md.object).kind == NodeKind::NODE_IDENTIFIER && a.at_const(
+                        md.member,
+                    ).kind == NodeKind::NODE_IDENTIFIER {
+                        let osp = a.at_const(md.object).as_data.name.text;
+                        let msp = a.at_const(md.member).as_data.name.text;
+                        return src.slice(osp.start as usize, osp.end as usize) == "self" && src.slice(
+                            msp.start as usize,
+                            msp.end as usize,
+                        ) == fname;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // Whether invariant expression `e` unconditionally asserts `owns_array(self.<fname>, ...)` or
+    // `A::owns(self.<fname>, ...)` (a top-level `&&` conjunct, or guarded by `self.<fname> == null || ...`).
+    // The prover verifies `owns` / `owns_array` as a linear separating ownership fact, giving
+    // `self.<fname>` the same exclusivity as `@owned`.
     const fn inv_owns_field(c: &cbe::CEmit, dm: ModuleId, e: NodeId, fname: str, depth: u32) bool {
         if e == NODE_NONE || (e & ast::NODE_BODY) != 0 || depth == 0 {
             return false;
         }
         let a = Lower::ast(c, dm);
         let n = a.at_const(e);
-        if n.kind == NodeKind::NODE_BINARY && unsafe n.as_data.binary.op == tt::TokenType::AmpersandAmpersand {
-            return Lower::inv_owns_field(c, dm, n.as_data.binary.left, fname, depth - 1) || Lower::inv_owns_field(
-                c,
-                dm,
-                n.as_data.binary.right,
-                fname,
-                depth - 1,
-            );
+        if n.kind == NodeKind::NODE_BINARY {
+            let b = unsafe n.as_data.binary;
+            if b.op == tt::TokenType::AmpersandAmpersand {
+                return Lower::inv_owns_field(c, dm, b.left, fname, depth - 1) || Lower::inv_owns_field(
+                    c,
+                    dm,
+                    b.right,
+                    fname,
+                    depth - 1,
+                );
+            }
+            if b.op == tt::TokenType::PipePipe {
+                if Lower::is_self_field_null(c, dm, b.left, fname, 4) && Lower::inv_owns_field(
+                    c,
+                    dm,
+                    b.right,
+                    fname,
+                    depth - 1,
+                ) {
+                    return true;
+                }
+                if Lower::is_self_field_null(c, dm, b.right, fname, 4) && Lower::inv_owns_field(
+                    c,
+                    dm,
+                    b.left,
+                    fname,
+                    depth - 1,
+                ) {
+                    return true;
+                }
+                return false;
+            }
+            return false;
         }
         if n.kind != NodeKind::NODE_CALL {
             return false;
@@ -3170,7 +3246,7 @@ extend Lower {
         }
         let src = Lower::p(c).modules.at(dm as usize).source.as_str();
         let def = a.resolution_def(cal);
-        let ok_fn = if def.node != NODE_NONE {
+        let mut ok_fn = if def.node != NODE_NONE {
             let h = Lower::p(c).prelude_lookup("owns_array", false);
             h.node != NODE_NONE && def.node == h.node && def.module == h.mid
         } else {
@@ -3179,10 +3255,25 @@ extend Lower {
                 src.slice(csp.start as usize, csp.end as usize) == "owns_array"
             }
         };
+        if !ok_fn && a.at_const(cal).kind == NodeKind::NODE_MEMBER {
+            let cmd = unsafe a.at_const(cal).as_data.member;
+            if cmd.path && cmd.member != NODE_NONE && a.at_const(cmd.member).kind == NodeKind::NODE_IDENTIFIER {
+                let csp = a.at_const(cmd.member).as_data.name.text;
+                if src.slice(csp.start as usize, csp.end as usize) == "owns" {
+                    ok_fn = def.node == NODE_NONE || Lower::ast(c, def.module).at_const(def.node).kind == NodeKind::NODE_FUNCTION && Lower::ast(
+                        c,
+                        def.module,
+                    ).ext(def.node).function.is_spec();
+                }
+            }
+        }
         if !ok_fn {
             return false;
         }
-        let arg0 = unsafe a.list(cd.args)[0];
+        let mut arg0 = unsafe a.list(cd.args)[0];
+        if arg0 != NODE_NONE && (arg0 & ast::NODE_BODY) == 0 && a.at_const(arg0).kind == NodeKind::NODE_CAST {
+            arg0 = a.at_const(arg0).as_data.cast.expression;
+        }
         if arg0 == NODE_NONE || (arg0 & ast::NODE_BODY) != 0 || a.at_const(arg0).kind != NodeKind::NODE_MEMBER {
             return false;
         }
@@ -8694,6 +8785,44 @@ extend Lower {
         return true;
     }
 
+    // Resolve a 1- or 2-level struct field fact (`f_idx`, `sub_idx`) into a `FieldAt` with cumulative offset.
+    fn resolve_field_fact_at(self: &mut Self, c: &mut cbe::CEmit, flds: &Vector<FieldAt>, f_idx: u32, sub_idx: u32) (
+        bool,
+        FieldAt
+    ) {
+        let mut f_ix = flds.len();
+        for q in 0..flds.len() {
+            if flds[q].idx == f_idx {
+                f_ix = q;
+                break;
+            }
+        }
+        if f_ix >= flds.len() {
+            return false, FIELD_NONE;
+        }
+        let fa = flds[f_ix];
+        if sub_idx == irc::IR_NONE {
+            return true, fa;
+        }
+        let mut sub_flds = self.take_fields();
+        let ok = self.fields_of(c, fa.m, fa.t, &mut sub_flds);
+        let mut res = FIELD_NONE;
+        let mut found = false;
+        if ok {
+            for q in 0..sub_flds.len() {
+                if sub_flds[q].idx == sub_idx {
+                    res = sub_flds[q];
+                    res.off += fa.off;
+                    res.packed = res.packed || fa.packed;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        self.give_fields(sub_flds);
+        return found, res;
+    }
+
     // Lower proved struct invariant field facts (`b.field_facts`) into zero-instruction `Body.field_ranges`
     // and `Body.field_rels` metadata (falling back to entry `O_ASSUME` only for `FFK_FIELD_REM_ZERO`).
     fn emit_field_facts(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, b0: u32, pl: &Vector<u32>) {
@@ -8732,20 +8861,10 @@ extend Lower {
                 continue;
             }
             let pk = last_pk as u32;
-            let mut f1_ix = flds.len();
-            let mut f2_ix = flds.len();
-            for q in 0..flds.len() {
-                if flds[q].idx == ff.f1 {
-                    f1_ix = q;
-                }
-                if flds[q].idx == ff.f2 {
-                    f2_ix = q;
-                }
-            }
-            if f1_ix >= flds.len() {
+            let (ok1, fa1) = self.resolve_field_fact_at(c, &flds, ff.f1, ff.sub1);
+            if !ok1 {
                 continue;
             }
-            let fa1 = flds[f1_ix];
             if fa1.mty == T_NONE || fa1.mty == T_I128 || is_vec(fa1.mty) || is_float(fa1.mty) {
                 continue;
             }
@@ -8763,9 +8882,9 @@ extend Lower {
                     self.b.field_ranges.push(1);
                     self.b.field_ranges.push(u64::MAX);
                 }
-            } else if ff.kind == irc::FFK_FIELD_CMP_FIELD && f2_ix < flds.len() && is_int(fa1.mty) {
-                let fa2 = flds[f2_ix];
-                if fa2.mty == fa1.mty && fa1.off as u64 <= FREL_OFF_MASK && fa2.off as u64 <= FREL_OFF_MASK {
+            } else if ff.kind == irc::FFK_FIELD_CMP_FIELD && is_int(fa1.mty) {
+                let (ok2, fa2) = self.resolve_field_fact_at(c, &flds, ff.f2, ff.sub2);
+                if ok2 && fa2.mty == fa1.mty && fa1.off as u64 <= FREL_OFF_MASK && fa2.off as u64 <= FREL_OFF_MASK {
                     let sg1 = Lower::signed(c, fa1.m, fa1.t);
                     let sg2 = Lower::signed(c, fa2.m, fa2.t);
                     let op = ff.op as tt::TokenType;

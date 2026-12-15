@@ -1700,9 +1700,8 @@ pub(package) const FX_ARG: u8 = 4;
 pub(package) const FX_STALL: u8 = 8;
 pub(package) const FX_PREEMPT: u8 = 16;
 
-/// Post-optimization return-value facts (`BodySum.ret_flags`): nonnull pointer, 0/1 bool, signed range,
 /// Post-optimization summary return flags (`BodySum.ret_flags`): non-null pointer, 0/1 bool, signed range,
-/// up to two proved return-to-parameter/field relations packed into `ret_lo`/`ret_hi` when `RET_RANGE` is unset,
+/// up to two proved return-to-parameter/field relations in `rel0`/`rel1`,
 /// and proved IEEE-754 float properties (`!is_nan`, `is_finite`, `>= 0.0`, `!= -0.0`).
 pub(package) const RET_NONNULL: u16 = 1;
 pub(package) const RET_BOOL: u16 = 2;
@@ -1728,6 +1727,8 @@ pub(package) struct BodySum {
     pub(package) esc: u64,
     pub(package) ret_lo: i64,
     pub(package) ret_hi: i64,
+    pub(package) rel0: u64, // packed `RET_REL` return-to-arg or return-to-field relation
+    pub(package) rel1: u64, // packed `RET_REL2` return-to-arg or return-to-field relation
 }
 
 /// Known non-yielding C runtime functions: they never preempt or migrate a coroutine (`FX_PREEMPT` clear).

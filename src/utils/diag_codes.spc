@@ -585,9 +585,10 @@ pub(package) const SEALED_INTERFACE_EXTEND: u16 = 578;
 pub(package) const FORBIDDEN_CAPABILITY: u16 = 579;
 pub(package) const TAIL_CALL_FUNCTION_HAS_NO_TAIL_CALL: u16 = 580;
 pub(package) const TAIL_CALL_CANNOT_BECOME_JUMP: u16 = 581;
+pub(package) const INVALID_REFINES_TARGET: u16 = 582;
 
 /// The number of codes, `NONE` included.
-pub(package) const COUNT: u16 = 582;
+pub(package) const COUNT: u16 = 583;
 
 /// The stable name of `code` (`mismatched_types_expected_found`), empty for `NONE` or an unknown code.
 pub(package) const fn name(code: u16) str<'static> {
@@ -1172,6 +1173,7 @@ pub(package) const fn name(code: u16) str<'static> {
         579 => "forbidden_capability",
         580 => "tail_call_function_has_no_tail_call",
         581 => "tail_call_cannot_become_jump",
+        582 => "invalid_refines_target",
         _ => "",
     };
 }

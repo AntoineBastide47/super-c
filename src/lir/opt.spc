@@ -9698,10 +9698,10 @@ extend Opt {
                                 if self.repl[i as usize] == VNONE && u.ty != T_NONE && is_int(u.ty) && u.ty != T_I128 && u.a as usize < self.has_csum.len() && self.has_csum[u.a as usize] {
                                     let cs = self.csums[u.a as usize];
                                     if (cs.ret_flags & RET_REL) != 0 {
-                                        self.seed_call_ret_rel(pk, b, i, u, cs.ret_lo as u64);
+                                        self.seed_call_ret_rel(pk, b, i, u, cs.rel0);
                                     }
                                     if (cs.ret_flags & RET_REL2) != 0 {
-                                        self.seed_call_ret_rel(pk, b, i, u, cs.ret_hi as u64);
+                                        self.seed_call_ret_rel(pk, b, i, u, cs.rel1);
                                     }
                                 }
                             },
@@ -30100,6 +30100,7 @@ extend ConstSlot {
                         let v = b.edge_arg(self.es[q], x);
                         if self.gives(v) {
                             self.bad[self.slot[v as usize] as usize] = true;
+                            self.hold_bad[self.slot[v as usize] as usize] = true;
                         }
                     }
                 }
@@ -30137,6 +30138,7 @@ extend ConstSlot {
             ) == 0 && self.slot[t.a as usize] != self.slot[t.b as usize] {
                 self.held.push((self.slot[t.b as usize], self.slot[t.a as usize]));
                 self.bad[self.slot[t.a as usize] as usize] = true;
+                self.hold_bad[self.slot[t.b as usize] as usize] = true;
                 continue;
             }
             lv::uses(b, t, &mut self.us);
@@ -31833,7 +31835,17 @@ extend Opt {
         if sym != NONE {
             let nm = p.spell(p.syms[sym as usize].name);
             if nm == "__sc_preempt_check" {
-                return BodySum { fx: FX_PREEMPT, ret_flags: 0, ret_rel: 0, wargs: 0, esc: 0, ret_lo: 0, ret_hi: 0 };
+                return BodySum {
+                    fx: FX_PREEMPT,
+                    ret_flags: 0,
+                    ret_rel: 0,
+                    wargs: 0,
+                    esc: 0,
+                    ret_lo: 0,
+                    ret_hi: 0,
+                    rel0: 0,
+                    rel1: 0,
+                };
             }
             if nm == "__sc_cancel_tick" {
                 return BodySum {
@@ -31844,6 +31856,8 @@ extend Opt {
                     esc: 0,
                     ret_lo: 0,
                     ret_hi: 0,
+                    rel0: 0,
+                    rel1: 0,
                 };
             }
         }
@@ -31930,6 +31944,8 @@ extend Opt {
         let mut ret_flags: u16 = 0;
         let mut ret_lo: i64 = 0;
         let mut ret_hi: i64 = 0;
+        let mut rel0: u64 = 0;
+        let mut rel1: u64 = 0;
         if b.sig != NONE {
             let rc = b.pool[b.sig as usize + 2];
             if (rc & AGG) == 0 && (rc & 0xFF) != T_NONE as u32 {
@@ -32029,9 +32045,9 @@ extend Opt {
                             ret_lo = rlo;
                             ret_hi = rhi;
                         }
-                        // When no constant `RET_RANGE` occupies `ret_lo`/`ret_hi`, carry up to two proved
-                        // return-to-parameter or return-to-field relations (`REL_RET_PARAM` / `FREL_RET`).
-                        if nret != 0 && (ret_flags & RET_RANGE) == 0 && rty != T_I128 {
+                        // Carry up to two proved return-to-parameter or return-to-field relations
+                        // (`REL_RET_PARAM` / `FREL_RET`) in `rel0`/`rel1`, independent of `RET_RANGE`.
+                        if nret != 0 && rty != T_I128 {
                             let mut nrel: u32 = 0;
                             for x in 0..b.rels.len() {
                                 if nrel >= 2 {
@@ -32048,10 +32064,10 @@ extend Opt {
                                         let packed = ak as u64 << 48 | r2 as u64 << 9 | rec & 0x1FF;
                                         if nrel == 0 {
                                             ret_flags |= RET_REL;
-                                            ret_lo = packed as i64;
+                                            rel0 = packed;
                                         } else {
                                             ret_flags |= RET_REL2;
-                                            ret_hi = packed as i64;
+                                            rel1 = packed;
                                         }
                                         nrel += 1;
                                     }
@@ -32080,10 +32096,10 @@ extend Opt {
                                         let packed = 1u64 << 63 | ak as u64 << 48 | off as u64 << 24 | mty << 16 | r2 as u64 << 9 | w0 & 0x1FF;
                                         if nrel == 0 {
                                             ret_flags |= RET_REL;
-                                            ret_lo = packed as i64;
+                                            rel0 = packed;
                                         } else {
                                             ret_flags |= RET_REL2;
-                                            ret_hi = packed as i64;
+                                            rel1 = packed;
                                         }
                                         nrel += 1;
                                     }
@@ -32125,6 +32141,8 @@ extend Opt {
             esc: esc,
             ret_lo: ret_lo,
             ret_hi: ret_hi,
+            rel0: rel0,
+            rel1: rel1,
         };
     }
 }

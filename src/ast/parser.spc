@@ -4848,6 +4848,8 @@ extend Parser {
                 AttrKind::ATTR_SIMD_IMPL as i32
             } else if parts == 1 && self.text_is(namespace, "layout") {
                 AttrKind::ATTR_LAYOUT as i32
+            } else if parts == 1 && self.text_is(namespace, "refines") {
+                AttrKind::ATTR_REFINES as i32
             } else if parts == 1 {
                 self.attr_kind_of(namespace, &mut ws, &mut wi)
             } else {
@@ -5617,12 +5619,16 @@ extend Parser {
         if syntax.parts == 1 && (self.text_is(ns, "target_feature") || self.text_is(ns, "simd_impl") || self.text_is(
             ns,
             "layout",
-        )) {
-            let k = pick(
-                self.text_is(ns, "simd_impl"),
-                AttrKind::ATTR_SIMD_IMPL,
-                pick(self.text_is(ns, "layout"), AttrKind::ATTR_LAYOUT, AttrKind::ATTR_TARGET_FEATURE),
-            );
+        ) || self.text_is(ns, "refines")) {
+            let k = if self.text_is(ns, "simd_impl") {
+                AttrKind::ATTR_SIMD_IMPL
+            } else if self.text_is(ns, "layout") {
+                AttrKind::ATTR_LAYOUT
+            } else if self.text_is(ns, "refines") {
+                AttrKind::ATTR_REFINES
+            } else {
+                AttrKind::ATTR_TARGET_FEATURE
+            };
             *out = Attr { kind: k as u8, str_span: Span::empty() };
             return self.expr_args(&syntax, out);
         }
@@ -5881,7 +5887,7 @@ extend Parser {
                     "",
                     "may only be applied to a spec function with a body",
                 ),
-                AttrKind::ATTR_CONSTANT_TIME => pick(
+                AttrKind::ATTR_CONSTANT_TIME | AttrKind::ATTR_REFINES => pick(
                     has_body && !self.ast.ext(owner).function.is_ghost(),
                     "",
                     "may only be applied to a function with a body, not a spec function or a lemma",
@@ -6329,7 +6335,7 @@ fn known_attr_name(kind: u8, out: &mut String) {
 }
 
 const FLAG_ATTR_COUNT: usize = 15;
-const NAMED_ATTRS: [(str<'static>, AttrKind); 19] = [
+const NAMED_ATTRS: [(str<'static>, AttrKind); 20] = [
     ("emit_macro", AttrKind::ATTR_EMIT_MACRO),
     ("blocking", AttrKind::ATTR_BLOCKING),
     ("no_const", AttrKind::ATTR_NO_CONST),
@@ -6349,10 +6355,11 @@ const NAMED_ATTRS: [(str<'static>, AttrKind); 19] = [
     ("simd_impl", AttrKind::ATTR_SIMD_IMPL),
     ("counter", AttrKind::ATTR_COUNTER),
     ("layout", AttrKind::ATTR_LAYOUT),
+    ("refines", AttrKind::ATTR_REFINES),
 ];
 
 // The attributes that are not C-facing, as `known_attributes` gives them.
-const ATTR_NAMES: [str<'static>; 33] = [
+const ATTR_NAMES: [str<'static>; 34] = [
     "emit_macro",
     "bench",
     "test",
@@ -6386,6 +6393,7 @@ const ATTR_NAMES: [str<'static>; 33] = [
     "constant_time",
     "opaque",
     "caller_location",
+    "refines",
 ];
 
 // The C-facing attributes (`@inline`) and their kinds. The first eight take no argument,

@@ -9976,3 +9976,372 @@ fn main() i32 {
         0,
     );
 }
+
+// `@refines(target)` binds scalar, branchless, SIMD, and generic variants to one canonical `spec fn`
+// or contracted function, forwarding contracts and proved facts to callers and rejecting drift or
+// invalid targets.
+@test
+fn refines_shared_contracts_and_specs() {
+    let ok_src = M"(import std::simd as *;
+
+spec fn abs_spec(x: i32) i32
+    requires x > i32::MIN
+{
+    if x < 0 {
+        return -x;
+    }
+    return x;
+}
+
+@refines(abs_spec)
+fn abs_branchless(x: i32) i32 {
+    let mask = x >> 31;
+    return (x ^ mask) - mask;
+}
+
+// Caller relies solely on `@refines(abs_spec)` to prove its own `ensures`.
+fn caller_positive_abs(x: i32) i32
+    requires x > 0
+    ensures |r| r == x
+{
+    return abs_branchless(x);
+}
+
+spec fn simd_add_spec(a: i32x4, b: i32x4) i32x4
+    requires forall i in 0..4 { a[i] >= -1000 && a[i] <= 1000 && b[i] >= -1000 && b[i] <= 1000 }
+{
+    return a + b;
+}
+
+@refines(simd_add_spec)
+fn simd_add_variant(a: i32x4, b: i32x4) i32x4 {
+    return b + a;
+}
+
+fn scale_canon(x: u32) u32
+    requires x <= 1000
+    ensures |r| r == x * 2
+{
+    return x * 2;
+}
+
+@refines(scale_canon)
+fn scale_shift(x: u32) u32 {
+    return x << 1;
+}
+
+@refines(scale_canon)
+fn scale_stronger(x: u32) u32
+    requires x <= 2000
+    ensures |r| r == x * 2 && r <= 4000
+{
+    return x + x;
+}
+
+spec fn id_spec<T: Copy>(x: T) T {
+    return x;
+}
+
+@refines(id_spec)
+fn id_fast<T: Copy>(x: T) T {
+    let y = x;
+    return y;
+}
+
+// Variant inherits `requires a.len() == b.len()` from canonical scalar fn without repeating it.
+fn sum_pair_canon(a: []i32, b: []i32) i32
+    requires a.len() == b.len() && a.len() <= 16
+    requires forall i in 0..a.len() { a[i] >= -100 && a[i] <= 100 && b[i] >= -100 && b[i] <= 100 }
+    ensures |r| r >= -3200 && r <= 3200
+{
+    let mut acc: i32 = 0;
+    for i in 0..a.len()
+        invariant acc >= -(i as i32) * 200 && acc <= (i as i32) * 200
+    {
+        acc = acc + a[i] + b[i];
+    }
+    return acc;
+}
+
+@refines(sum_pair_canon)
+fn sum_pair_variant(a: []i32, b: []i32) i32 {
+    let mut acc: i32 = 0;
+    for i in 0..a.len()
+        invariant acc >= -(i as i32) * 200 && acc <= (i as i32) * 200
+    {
+        acc = acc + (b[i] + a[i]);
+    }
+    return acc;
+}
+
+fn main() i32 {
+    if abs_branchless(-42) != 42 || abs_branchless(0) != 0 || caller_positive_abs(17) != 17 {
+        return 1;
+    }
+    let v = simd_add_variant(i32x4::from_array([1, 2, 3, 4]), i32x4::from_array([10, 20, 30, 40]));
+    if v[0] != 11 || v[3] != 44 {
+        return 2;
+    }
+    if scale_shift(25) != 50 || scale_stronger(1500) != 3000 || id_fast::<u32>(99) != 99 {
+        return 3;
+    }
+    let xs: [i32; 4] = [1, 2, 3, 4];
+    let ys: [i32; 4] = [10, 20, 30, 40];
+    if sum_pair_variant(&xs[0..4], &ys[0..4]) != 110 {
+        return 4;
+    }
+    return 0;
+}
+)";
+    h::expect_exit("valid @refines scalar, SIMD, generic, and caller-spec cases prove and run", ok_src, 0);
+
+    // Cross-module `@refines(spec_mod::twice_spec)` + formatter round-trip.
+    let p = cli::proj_new();
+    p.mkfile("spec_mod.spc", M"(pub spec fn twice_spec(x: u32) u32
+    requires x < 10000
+{
+    return x + x;
+}
+)");
+    let main_src = M"(import spec_mod;
+
+@refines(spec_mod::twice_spec)
+fn twice_fast(x: u32) u32 {
+    return x << 1;
+}
+
+fn main() i32 {
+    if twice_fast(123) != 246 {
+        return 1;
+    }
+    return 0;
+}
+)";
+    p.mkfile("main.spc", main_src);
+    let r = p.native_build("", "main.spc");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "cross-module @refines builds");
+    assert_eq(p.run_bin(), 0);
+    if !cli::on_wasm() {
+        let fchk = cli::superc_in(p.dir(), "fmt --check main.spc");
+        if !fchk.ok() {
+            fchk.show();
+        }
+        assert(fchk.ok(), "super-c fmt preserves @refines(mod::fn)");
+    }
+    p.free();
+
+    // Negative cases: proof failure, stronger requires, signature mismatch, uncontracted target,
+    // self/cycle, forbidden owner, and caller violating inherited requires.
+    let mut bad = cli::Batch::new("", "");
+    bad.add(
+        "wrong return value fails @refines(spec_fn)",
+        M"(spec fn inc_spec(x: u32) u32 requires x < 100 { return x + 1; }
+@refines(inc_spec)
+fn inc_bad(x: u32) u32 { return x + 2; }
+fn main() i32 { return inc_bad(1) as i32; }
+)",
+        "cannot prove that the return value matches 'inc_spec'",
+    );
+    bad.add(
+        "wrong return value fails @refines(canon_fn)",
+        M"(fn canon(x: u32) u32 requires x < 100 ensures |r| r == x + 1 { return x + 1; }
+@refines(canon)
+fn bad_impl(x: u32) u32 { return x + 2; }
+fn main() i32 { return bad_impl(1) as i32; }
+)",
+        "cannot prove the refined function's 'ensures' at this return",
+    );
+    bad.add(
+        "stronger requires fails @refines",
+        M"(fn canon(x: u32) u32 requires x < 100 ensures |r| r == x { return x; }
+@refines(canon)
+fn too_strict(x: u32) u32 requires x < 50 { return x; }
+fn main() i32 { return too_strict(1) as i32; }
+)",
+        "cannot prove this 'requires' from the refined function's 'requires'",
+    );
+    bad.add(
+        "signature mismatch in @refines",
+        M"(spec fn s(x: u32) u32 { return x; }
+@refines(s)
+fn wrong_sig(x: u64) u64 { return x; }
+fn main() i32 { return wrong_sig(1) as i32; }
+)",
+        "signature does not match the '@refines' target",
+    );
+    bad.add(
+        "uncontracted non-spec target in @refines",
+        M"(fn plain(x: u32) u32 { return x; }
+@refines(plain)
+fn f(x: u32) u32 { return x; }
+fn main() i32 { return f(1) as i32; }
+)",
+        "'@refines' target must be a 'spec fn' with a body or a function with contracts",
+    );
+    bad.add(
+        "self-refinement rejected",
+        M"(@refines(f)
+fn f(x: u32) u32 requires x < 10 { return x; }
+fn main() i32 { return f(1) as i32; }
+)",
+        "a function cannot refine itself",
+    );
+    bad.add(
+        "cyclic @refines rejected",
+        M"(@refines(b)
+fn a(x: u32) u32 requires x < 10 { return x; }
+@refines(a)
+fn b(x: u32) u32 requires x < 10 { return x; }
+fn main() i32 { return a(1) as i32; }
+)",
+        "cyclic '@refines' chain",
+    );
+    bad.add(
+        "@refines on spec fn rejected",
+        M"(spec fn s(x: u32) u32 { return x; }
+@refines(s)
+spec fn t(x: u32) u32 { return x; }
+fn main() i32 { return 0; }
+)",
+        "may only be applied to a function with a body, not a spec function or a lemma",
+    );
+    bad.add(
+        "@refines on conformance method rejected",
+        M"(interface I { fn m(self: &Self) u32; }
+struct S { v: u32 }
+spec fn s(x: &S) u32 { return x.v; }
+extend S as I {
+    @refines(s)
+    fn m(self: &Self) u32 { return self.v; }
+}
+fn main() i32 { let x = S { v: 0 }; return x.m() as i32; }
+)",
+        "a conformance or interface method cannot use '@refines'",
+    );
+    bad.add(
+        "caller violating inherited requires of @refines",
+        M"(spec fn bound_spec(x: u32) u32 requires x < 10 { return x + 1; }
+@refines(bound_spec)
+fn bound_impl(x: u32) u32 { return x + 1; }
+fn main() i32 { return bound_impl(20) as i32; }
+)",
+        "cannot prove the 'requires' of 'bound_impl' at this call",
+    );
+    h::expect_build_errs(bad);
+}
+
+// End-to-end proved-fact forwarding: cross-module, generic, nested, and remainder struct invariants,
+// cast-peeled `owns`/`owns_array` disjointness, and soundness regression ensuring `||` invariants are
+// never misread as `&&` conjuncts under release optimization.
+@test
+fn proved_facts_struct_inv_and_owns_noalias() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "inv_mod.spc",
+        M"(pub struct CrossInv
+    invariant self.len >= 4 && self.len % 4 == 0
+{
+    pub(read) len: usize,
+}
+
+extend CrossInv {
+    pub fn new(len: usize) CrossInv
+        requires len >= 4 && len % 4 == 0
+    {
+        return CrossInv { len: len };
+    }
+}
+)",
+    );
+    p.mkfile(
+        "main.spc",
+        M"(import inv_mod;
+
+struct Inner {
+    n: usize,
+}
+
+struct Outer
+    invariant self.inner.n >= 8 && self.inner.n <= 64
+{
+    inner: Inner,
+}
+
+struct GenBox<T>
+    invariant self.len >= 4 && (self.len & 3) == 0
+{
+    val: T,
+    len: usize,
+}
+
+// Disjunctive invariant: must NOT assume `self.a == 0` when `self.b == 0`.
+struct OrPair
+    invariant self.a == 0 || self.b == 0
+{
+    a: i32,
+    b: i32,
+}
+
+@noinline
+fn check_or_pair(p: &OrPair) i32 {
+    if p.a == 0 {
+        return 1;
+    }
+    return 0;
+}
+
+@noinline
+fn read_all(c: &inv_mod::CrossInv, o: &Outer, g: &GenBox<i32>) usize {
+    return c.len + o.inner.n + g.len;
+}
+
+@noinline
+fn disjoint_writes(a: *mut i32, b: *mut i32) i32
+    requires a != null && Global::owns(a, 4, 4)
+    requires b != null && Global::owns(b, 4, 4)
+    ensures Global::owns(a, 4, 4) && Global::owns(b, 4, 4)
+{
+    unsafe {
+        *a = 10;
+        *b = 20;
+        return *a + *b;
+    }
+}
+
+fn main() i32 {
+    let c = inv_mod::CrossInv::new(12);
+    let o = Outer { inner: Inner { n: 16 } };
+    let g = GenBox::<i32> { val: 1, len: 8 };
+    if read_all(&c, &o, &g) != 36 {
+        return 1;
+    }
+    let pair = OrPair { a: 7, b: 0 };
+    if check_or_pair(&pair) != 0 {
+        return 2;
+    }
+    let pa = unsafe Global {}.alloc(4, 4) as *mut i32;
+    let pb = unsafe Global {}.alloc(4, 4) as *mut i32;
+    if pa == null || pb == null {
+        return 4;
+    }
+    let sum = disjoint_writes(pa, pb);
+    unsafe Global {}.dealloc(pa, 4, 4);
+    unsafe Global {}.dealloc(pb, 4, 4);
+    if sum != 30 {
+        return 3;
+    }
+    return 0;
+}
+)",
+    );
+    let r = p.native_build("--profile=release", "main.spc");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "cross-module/generic/nested/or invariants and owns_noalias build under --release");
+    assert_eq(p.run_bin(), 0);
+    p.free();
+}

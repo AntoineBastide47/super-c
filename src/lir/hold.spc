@@ -45,6 +45,8 @@ pub(package) struct HFunc {
     pub(package) esc: u64,
     pub(package) ret_lo: i64,
     pub(package) ret_hi: i64,
+    pub(package) rel0: u64,
+    pub(package) rel1: u64,
     pub(package) spans: Vector<u64>,
     pub(package) calls: Vector<u32>,
     pub(package) pm_calls: Vector<u32>,
@@ -253,6 +255,8 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
             esc: sy.esc,
             ret_lo: sum.ret_lo,
             ret_hi: sum.ret_hi,
+            rel0: sum.rel0,
+            rel1: sum.rel1,
             spans: Vector::<u64>::new(),
             calls: Vector::<u32>::new(),
             pm_calls: Vector::<u32>::new(),
@@ -711,6 +715,8 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
                 esc: f.esc,
                 ret_lo: f.ret_lo,
                 ret_hi: f.ret_hi,
+                rel0: f.rel0,
+                rel1: f.rel1,
             },
         );
         pk.held.spans.extend_copy(&f.spans);

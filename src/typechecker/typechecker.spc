@@ -36719,6 +36719,9 @@ extend TypeChecker {
     ) bool {
         let a = self.cur_ast();
         let sp = unsafe (*a).at_const(e).span;
+        if ak == AA_FUNC {
+            return self.tc_attr_refines(owner, e, v);
+        }
         if ak == AA_PARAM {
             // A parameter of the function, by name: a raw pointer, and `*mut` for a write.
             let d = unsafe (*a).resolution_def(e);
@@ -36845,6 +36848,181 @@ extend TypeChecker {
             *v = x as u64;
         } else {
             w[0] = x as u64;
+        }
+        return true;
+    }
+
+    // Validate `@refines(e)` on function `owner`: `e` must name a contracted function or a `spec fn`
+    // with a body, have a matching signature, and form no cycle. Records `target` in `*v`.
+    fn tc_attr_refines(self: &mut Self, owner: NodeId, e: NodeId, v: &mut u64) bool {
+        let a = self.cur_ast();
+        let sp = unsafe (*a).at_const(e).span;
+        let oc = unsafe (*a).container_of(owner);
+        if oc != NODE_NONE {
+            let ck = unsafe (*a).at_const(oc).kind;
+            if ck == NodeKind::NODE_INTERFACE || ck == NodeKind::NODE_EXTEND && unsafe (*a).ext(oc).extend_def.interface_type != NODE_NONE {
+                self.errors.emit_span(
+                    dc::INVALID_REFINES_TARGET,
+                    sp,
+                    String::from_str("a conformance or interface method cannot use '@refines'"),
+                );
+                return false;
+            }
+        }
+        let en = unsafe (*a).at_const(e);
+        let is_path = en.kind == NodeKind::NODE_IDENTIFIER || en.kind == NodeKind::NODE_MEMBER && unsafe en.as_data.member.path;
+        let d = if is_path {
+            unsafe (*a).resolution_def(e)
+        } else {
+            DefId { module: 0, node: NODE_NONE }
+        };
+        if d.node == NODE_NONE || Ast::in_body(d.node) || d.module as usize >= unsafe (&*self.package).modules.len() || !unsafe (&*self.package).modules.at(
+            d.module as usize,
+        ).has_ast {
+            self.errors.emit_span(
+                dc::INVALID_REFINES_TARGET,
+                sp,
+                String::from_str("'@refines' expects the name of a function"),
+            );
+            return false;
+        }
+        let ta = self.mod_ast(d.module);
+        if unsafe (*ta).at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+            self.errors.emit_span(
+                dc::INVALID_REFINES_TARGET,
+                sp,
+                String::from_str("'@refines' expects the name of a function"),
+            );
+            return false;
+        }
+        if d.module == self.cur_module() && d.node == owner {
+            self.errors.emit_span(dc::INVALID_REFINES_TARGET, sp, String::from_str("a function cannot refine itself"));
+            return false;
+        }
+        let tc = unsafe (*ta).container_of(d.node);
+        if tc != NODE_NONE && unsafe (*ta).at_const(tc).kind == NodeKind::NODE_INTERFACE {
+            self.errors.emit_span(
+                dc::INVALID_REFINES_TARGET,
+                sp,
+                String::from_str("'@refines' target cannot be an interface method"),
+            );
+            return false;
+        }
+        let tf = unsafe (*ta).ext(d.node).function;
+        if tf.is_lemma() {
+            self.errors.emit_span(
+                dc::INVALID_REFINES_TARGET,
+                sp,
+                String::from_str("'@refines' target cannot be a lemma"),
+            );
+            return false;
+        }
+        let (cs, ce) = unsafe (*ta).contracts_of(d.node);
+        let mut has_contract = false;
+        for j in cs..ce {
+            let ck = unsafe (*ta).contracts.at(j as usize).kind;
+            if ck == CT_REQUIRES || ck == CT_ENSURES || ck == CT_PANICS {
+                has_contract = true;
+                break;
+            }
+        }
+        if !has_contract && !(tf.is_spec() && tf.body != NODE_NONE) {
+            self.errors.emit_span(
+                dc::INVALID_REFINES_TARGET,
+                sp,
+                String::from_str("'@refines' target must be a 'spec fn' with a body or a function with contracts"),
+            );
+            return false;
+        }
+        // Detect `@refines` cycles across functions by following resolved attribute expressions.
+        let mut cur = d;
+        for _step in 0..16 {
+            if cur.node == NODE_NONE || Ast::in_body(cur.node) || cur.module as usize >= unsafe (&*self.package).modules.len() || !unsafe (&*self.package).modules.at(
+                cur.module as usize,
+            ).has_ast {
+                break;
+            }
+            let ca = self.mod_ast(cur.module);
+            let at = unsafe (*ca).attr_of(cur.node, AttrKind::ATTR_REFINES);
+            if at == null || !unsafe (*at).expr {
+                break;
+            }
+            let nxt = unsafe (*ca).resolution_def((*at).arg);
+            if nxt.module == self.cur_module() && nxt.node == owner {
+                self.errors.emit_span(dc::INVALID_REFINES_TARGET, sp, String::from_str("cyclic '@refines' chain"));
+                return false;
+            }
+            cur = nxt;
+        }
+        if unsafe (*ta).extend_arity(d.node) > 0 || unsafe (*a).extend_arity(owner) > 0 {
+            self.errors.emit_span(
+                dc::INVALID_REFINES_TARGET,
+                sp,
+                String::from_str("'@refines' is not supported on methods of generic 'extend' blocks"),
+            );
+            return false;
+        }
+        if !self.tc_refines_sig_matches(d, owner) {
+            self.errors.emit_span(
+                dc::INVALID_REFINES_TARGET,
+                sp,
+                String::from_str("signature does not match the '@refines' target"),
+            );
+            return false;
+        }
+        *v = d.module as u64 << 32 | d.node as u64;
+        return true;
+    }
+
+    // Whether function `owner` has the same generic parameters, parameter types, and return types as
+    // `@refines` target `req`.
+    fn tc_refines_sig_matches(self: &mut Self, req: DefId, owner: NodeId) bool {
+        let ra = self.mod_ast(req.module);
+        let rf = unsafe (*ra).ext(req.node).function;
+        let hf = unsafe (*self.cur_ast()).ext(owner).function;
+        if rf.params.len != hf.params.len {
+            return false;
+        }
+        let mut fp = Array::<DefId, 16> {};
+        let mut fa = Array::<TypeId, 16> {};
+        let nsub = self.tc_method_gen_frame(req, DefId { module: self.cur_module(), node: owner }, &mut fp, &mut fa, 0);
+        if nsub < 0 {
+            return false;
+        }
+        let subp = (&fp[0]) as *const DefId;
+        let suba = (&fa[0]) as *const TypeId;
+        for i in 0..rf.params.len {
+            let rp = unsafe (*ra).list(rf.params)[i as usize];
+            let hp = unsafe (*self.cur_ast()).list(hf.params)[i as usize];
+            let rt = self.subst_type(
+                self.lower_type_in(req.module, unsafe (*ra).at_const(rp).as_data.parameter.ty),
+                subp,
+                suba,
+                nsub,
+            );
+            let ht = self.lower_type_in(self.cur_module(), unsafe (*self.cur_ast()).at_const(hp).as_data.parameter.ty);
+            if rt != ht && rt != TYPE_ERROR && ht != TYPE_ERROR {
+                return false;
+            }
+        }
+        if rf.returns.len != hf.returns.len && (rf.returns.len > 1 || hf.returns.len > 1) {
+            return false;
+        }
+        let nr = rf.returns.len | hf.returns.len;
+        for k in 0..nr {
+            let mut rt = TYPE_NONE;
+            let mut ht = TYPE_NONE;
+            if k < rf.returns.len {
+                let rn = unsafe (*ra).slot_type_node(unsafe (*ra).list(rf.returns)[k as usize]);
+                rt = self.subst_type(self.lower_type_in(req.module, rn), subp, suba, nsub);
+            }
+            if k < hf.returns.len {
+                let hn = unsafe (*self.cur_ast()).slot_type_node(unsafe (*self.cur_ast()).list(hf.returns)[k as usize]);
+                ht = self.lower_type_in(self.cur_module(), hn);
+            }
+            if rt != TYPE_ERROR && ht != TYPE_ERROR && !self.ret_eq(rt, ht) {
+                return false;
+            }
         }
         return true;
     }

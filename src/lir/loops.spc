@@ -1082,7 +1082,13 @@ extend LoopOpt {
             // Bounds checks versioning takes: first, so that a later round vectorizes the copy without
             // them rather than a vector loop that tests them each step.
             if !pgo_low_trip && size <= bu.version && self.checks(b, ptr, h, p, u) && self.gchecks <= bu.version_checks {
-                if self.close(b, h, dpre, dpost) {
+                if self.all_guards_assumed(b, p) {
+                    for j in 0..self.fixes.len() {
+                        fix_branch(b, self.fixes[j], self.fside[j]);
+                    }
+                    self.exposed = true;
+                    nt += 1;
+                } else if self.close(b, h, dpre, dpost) {
                     if self.report {
                         self.bce_versioned.push(b.lines[b.locs[b.blocks[h as usize].start as usize] as usize]);
                     }
@@ -17482,6 +17488,28 @@ extend LoopOpt {
         return (0xFFu8, 0u64, VNONE);
     }
 
+    // Whether every guard `checks` gathered is a plain `x <=u y` already proved by `Body.rels` or
+    // `Body.field_rels`, so the checks in `fixes` can be dropped in place without cloning the loop.
+    const fn all_guards_assumed(self: &Self, b: &Body, p: u32) bool {
+        if self.grev || self.hn.len() != 0 || self.ginv.len() != 0 || self.cap_len.len() != 0 || self.gx.len() == 0 || self.gcond != C_ULE {
+            return false;
+        }
+        if b.rels.len() == 0 && b.field_rels.len() == 0 {
+            return false;
+        }
+        for k in 0..self.gx.len() {
+            let x = self.gx[k];
+            let y = self.gy[k];
+            if x == VNONE || y == VNONE || self.gsh[k] != 0 || self.goff[k] != 0 || self.gred[k] != 0 || self.gbase[k] != VNONE || self.gsub[k] != 0 || self.gsubv[k] != VNONE || self.gmul[k] != VNONE {
+                return false;
+            }
+            if b.type_of(x) != b.type_of(y) || !assumed_rel_holds(b, p, x, y, false, false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Whether a branch on the guard `version` would make (`gx`, `gy`, `gcond`) already enters preheader
     // `p` where the guard fails: the loop is the copy that keeps its checks. Where it holds, the checks
     // hold too.
@@ -22665,23 +22693,151 @@ const fn cond_ge_zero(b: &Body, c: Value, v: Value, depth: u32) bool {
     return false;
 }
 
-// Whether dominating `O_ASSUME` or entry `b.ranges` proves `v >=s 0`.
+// Entry parameter index of `v` in block 0, or NONE.
+const fn entry_param_idx(b: &Body, v: Value) u32 {
+    if v == VNONE || (v & VPARAM) == 0 || (v & VFLAG) != 0 || b.blocks.len() == 0 {
+        return NONE;
+    }
+    let b0 = b.blocks[0];
+    let pid = v & ~VPARAM;
+    if pid >= b0.param_start && pid < b0.param_start + b0.param_len as u32 {
+        return pid - b0.param_start;
+    }
+    return NONE;
+}
+
+// Match `v` as an unmodified entry-time field load `load.<mty>(p<pk> + off)` whose value still
+// reflects function entry (read-only referent or loaded in block 0 before any memory write).
+const fn entry_field_of(b: &Body, v: Value) (bool, u32, u32, u8) {
+    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.blocks.len() == 0 || v as usize >= b.insts.len() {
+        return false, 0, 0, T_NONE;
+    }
+    let t = b.insts[v as usize];
+    if t.op != O_LOAD || (t.aux & MEM_VOLATILE) != 0 || t.ty == T_I128 || !is_int(t.ty) && t.ty != T_PTR {
+        return false, 0, 0, T_NONE;
+    }
+    let pk = entry_param_idx(b, t.a);
+    if pk == NONE {
+        return false, 0, 0, T_NONE;
+    }
+    if pk as usize < b.refs.len() && (b.refs[pk as usize] & REF_READONLY) != 0 && (b.refs[pk as usize] & REF_INNER) == 0 {
+        return true, pk, t.c, t.ty;
+    }
+    let b0 = b.blocks[0];
+    if v >= b0.start && v < b0.start + b0.len {
+        for j in b0.start..v {
+            if writes_memory(b.insts[j as usize]) {
+                return false, 0, 0, T_NONE;
+            }
+        }
+        return true, pk, t.c, t.ty;
+    }
+    return false, 0, 0, T_NONE;
+}
+
+// Whether `b.rels` or `b.field_rels` proves `v1 < v2` (`need_strict`) or `v1 <= v2` (`!need_strict`).
+const fn assumed_rel_holds(b: &Body, p: u32, v1: Value, v2: Value, signed: bool, need_strict: bool) bool {
+    if v1 == VNONE || v2 == VNONE || v1 == v2 {
+        return !need_strict && v1 != VNONE && v1 == v2;
+    }
+    let p1 = entry_param_idx(b, v1);
+    let p2 = entry_param_idx(b, v2);
+    if p1 != NONE && p2 != NONE && b.rels.len() != 0 {
+        for r in 0..b.rels.len() {
+            let rec = b.rels[r];
+            let k1 = (rec >> 36 & 0xFFFFFF) as u32;
+            let k2 = (rec >> 12 & 0xFFFFFF) as u32;
+            let sg = (rec >> 8 & 1) != 0;
+            let op = rec & 0xFF;
+            if k1 == p1 && k2 == p2 {
+                if !need_strict && op == REL_EQ {
+                    return true;
+                }
+                let ok_op = op == REL_LT || !need_strict && op == REL_LE;
+                if ok_op && (sg == signed || !signed && sg && assumed_ge_zero(b, p, v1)) {
+                    return true;
+                }
+            } else if k1 == p2 && k2 == p1 && !need_strict && op == REL_EQ {
+                return true;
+            }
+        }
+    }
+    if b.field_rels.len() == 0 {
+        return false;
+    }
+    let (ef1, fk1, off1, mty1) = if p1 == NONE {
+        entry_field_of(b, v1)
+    } else {
+        (false, p1, 0u32, b.type_of(v1))
+    };
+    if p1 == NONE && !ef1 {
+        return false;
+    }
+    let (ef2, fk2, off2, mty2) = if p2 == NONE {
+        entry_field_of(b, v2)
+    } else {
+        (false, p2, 0u32, b.type_of(v2))
+    };
+    if p2 == NONE && !ef2 || mty1 != mty2 || mty1 == T_NONE {
+        return false;
+    }
+    for x in 0..b.field_rels.len() / 2 {
+        let w0 = b.field_rels[2 * x];
+        let w1 = b.field_rels[2 * x + 1];
+        if (w0 >> 9 & 0x7F) as u8 != mty1 {
+            continue;
+        }
+        let rf1 = (w0 & FREL_IS_FIELD) != 0;
+        let rf2 = (w1 & FREL_IS_FIELD) != 0;
+        let rk1 = (w0 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+        let rk2 = (w1 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+        let ro1 = (w0 >> FREL_OFF_SHIFT & FREL_OFF_MASK) as u32;
+        let ro2 = (w1 >> FREL_OFF_SHIFT & FREL_OFF_MASK) as u32;
+        let sg = (w0 >> 8 & 1) != 0;
+        let op = w0 & 0xFF;
+        let m_fwd = rf1 == ef1 && rk1 == fk1 && (!rf1 || ro1 == off1) && rf2 == ef2 && rk2 == fk2 && (!rf2 || ro2 == off2);
+        if m_fwd {
+            if !need_strict && op == REL_EQ {
+                return true;
+            }
+            let ok_op = op == REL_LT || !need_strict && op == REL_LE;
+            if ok_op && (sg == signed || !signed && sg && assumed_ge_zero(b, p, v1)) {
+                return true;
+            }
+        } else if !need_strict && op == REL_EQ {
+            let m_rev = rf1 == ef2 && rk1 == fk2 && (!rf1 || ro1 == off2) && rf2 == ef1 && rk2 == fk1 && (!rf2 || ro2 == off1);
+            if m_rev {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether dominating `O_ASSUME`, entry `b.ranges`, or `b.field_ranges` proves `v >=s 0`.
 const fn assumed_ge_zero(b: &Body, p: u32, v: Value) bool {
     if v == VNONE {
         return false;
     }
-    if (v & VPARAM) != 0 && (v & VFLAG) == 0 && b.blocks.len() > 0 {
-        let b0 = b.blocks[0];
-        let pid = v & ~VPARAM;
-        if pid >= b0.param_start && pid < b0.param_start + b0.param_len as u32 {
-            let idx = (pid - b0.param_start) as u64;
-            let mut k: usize = 0;
-            while k + 2 < b.ranges.len() {
-                let hdr = b.ranges[k];
-                if hdr >> 1 == idx && (hdr & 1) != 0 && b.ranges[k + 1] as i64 >= 0 {
+    let pk = entry_param_idx(b, v);
+    if pk != NONE {
+        let idx = pk as u64;
+        let mut k: usize = 0;
+        while k + 2 < b.ranges.len() {
+            let hdr = b.ranges[k];
+            if hdr >> 1 == idx && (hdr & 1) != 0 && b.ranges[k + 1] as i64 >= 0 {
+                return true;
+            }
+            k += 3;
+        }
+    } else if b.field_ranges.len() != 0 {
+        let (ok, fpk, off, mty) = entry_field_of(b, v);
+        if ok && mty != T_PTR {
+            let want = fpk as u64 << 40 | off as u64 << 8 | mty as u64 << 1 | 1;
+            for x in 0..b.field_ranges.len() / 3 {
+                if b.field_ranges[3 * x] == want && b.field_ranges[3 * x + 1] as i64 >= 0 {
                     return true;
                 }
-                k += 3;
             }
         }
     }
@@ -22895,17 +23051,17 @@ const fn cond_trip_bounds(
     }
 }
 
-// Lower and upper trip-count bounds proved by `b.ranges` and dominating `O_ASSUME`s.
+// Lower and upper trip-count bounds proved by `b.ranges`, `b.field_ranges`, `b.rels`, `b.field_rels`,
+// and dominating `O_ASSUME`s.
 const fn assumed_trip_bounds(b: &Body, p: u32, init: Value, bound: Value, signed: bool, bits: u32) (u64, u64) {
     let mut lo: u64 = 0;
     let mut hi: u64 = u64::MAX;
     let m = mask_of(bits);
     let init_zero = is_const(b, init) && (raw_const(b, init) & m) == 0;
-    if init_zero && (bound & VPARAM) != 0 && (bound & VFLAG) == 0 && b.blocks.len() > 0 {
-        let b0 = b.blocks[0];
-        let pid = bound & ~VPARAM;
-        if pid >= b0.param_start && pid < b0.param_start + b0.param_len as u32 {
-            let idx = (pid - b0.param_start) as u64;
+    if init_zero {
+        let bpk = entry_param_idx(b, bound);
+        if bpk != NONE {
+            let idx = bpk as u64;
             let mut k: usize = 0;
             while k + 2 < b.ranges.len() {
                 let hdr = b.ranges[k];
@@ -22928,7 +23084,34 @@ const fn assumed_trip_bounds(b: &Body, p: u32, init: Value, bound: Value, signed
                 }
                 k += 3;
             }
+        } else if b.field_ranges.len() != 0 {
+            let (ok, fpk, off, mty) = entry_field_of(b, bound);
+            if ok && mty != T_PTR {
+                let want_base = fpk as u64 << 40 | off as u64 << 8 | mty as u64 << 1;
+                for x in 0..b.field_ranges.len() / 3 {
+                    let hdr = b.field_ranges[3 * x];
+                    if (hdr & ~1u64) == want_base {
+                        let rlo = b.field_ranges[3 * x + 1];
+                        let rhi = b.field_ranges[3 * x + 2];
+                        if (hdr & 1) != 0 {
+                            let slo = rlo as i64;
+                            let shi = rhi as i64;
+                            if slo >= 0 {
+                                lo = lo.max(slo as u64);
+                            }
+                            if shi >= 0 {
+                                hi = hi.min(shi as u64);
+                            }
+                        } else {
+                            lo = lo.max(rlo);
+                            hi = hi.min(rhi);
+                        }
+                    }
+                }
+            }
         }
+    } else if assumed_rel_holds(b, p, init, bound, signed, true) {
+        lo = lo.max(1);
     }
     let blks = [0u32, p];
     for bi in 0..2usize {

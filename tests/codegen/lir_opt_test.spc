@@ -20568,14 +20568,21 @@ fn a_counter_that_only_meets_its_bound_counts_down() {
 
 // A constant local array passed as a read-only view (`[]T`: `ref p0 4 inner readonly`) goes to read-only
 // data (`const_slots`): the view's slot holds its address, which only stores into that slot and the call
-// read. A view the callee may write through (`scale`, no `readonly`), and one the caller reads back
-// (`peek`), keep the array in its slot.
+// read. A view the callee may write through (`scale`, no `readonly`), one the caller reads back (`peek`),
+// a two-hop holder chain (`chained`, e.g. closure env stored into a `&dyn fn` fat pointer, or an array of
+// pointers passed as a `REF_INNER | REF_READONLY` slice `chained_ro`), and a holder passed across a block
+// edge (`edge_hold`) all keep the target slot writable on the stack.
 const VIEW_TABLES: str = M"(lir ptr 8
 sym @sum fn global noinline
 sym @scale fn global noinline
+sym @call_env fn global noinline
+sym @call_ro_ptr fn global noinline
 sym @site fn global
 sym @written fn global
 sym @peek fn global
+sym @chained fn global
+sym @chained_ro fn global
+sym @edge_hold fn global
 fn @sum
   layout l0 size 16 align 3 [0 ptr, 8 i64]
   sig (l0) -> i32
@@ -20598,6 +20605,26 @@ b0(v0: ptr):
   store v2, v1+4 align 2
   v3 = load.i32 v1 align 2
   ret v3
+fn @call_env
+  layout l0 size 16 align 3 [0 ptr, 8 ptr]
+  sig (l0) -> void
+  ref p0 16 noalias
+b0(v0: ptr):
+  v1 = load.ptr v0 align 3
+  v2 = load.ptr v1 align 3
+  v3 = iconst.i64 42
+  store v3, v2 align 3
+  ret
+fn @call_ro_ptr
+  layout l0 size 16 align 3 [0 ptr, 8 i64]
+  sig (l0) -> void
+  ref p0 8 inner readonly
+b0(v0: ptr):
+  v1 = load.ptr v0 align 3
+  v2 = load.ptr v1 align 3
+  v3 = iconst.i64 99
+  store v3, v2 align 3
+  ret
 fn @site
   layout l0 size 16 align 3 [0 ptr, 8 i64]
   sig () -> i32
@@ -20656,6 +20683,69 @@ b0:
   v8 = load.i32 v0 align 2
   v9 = add.i32 v5, v8
   ret v9
+fn @chained
+  layout l0 size 16 align 3 [0 ptr, 8 ptr]
+  sig () -> i64
+  slot s0 size 8 align 3
+  slot s1 size 8 align 3
+  slot s2 size 16 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 0
+  store v1, v0 align 3
+  v2 = slotaddr s1
+  store v0, v2 align 3
+  v3 = slotaddr s2
+  store v2, v3 align 3
+  store v1, v3+8 align 3
+  call @call_env(v3) : (l0) -> void
+  v4 = load.i64 v0 align 3
+  ret v4
+fn @chained_ro
+  layout l0 size 16 align 3 [0 ptr, 8 i64]
+  sig () -> i64
+  slot s0 size 8 align 3
+  slot s1 size 8 align 3
+  slot s2 size 16 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 0
+  store v1, v0 align 3
+  v2 = slotaddr s1
+  store v0, v2 align 3
+  v3 = slotaddr s2
+  store v2, v3 align 3
+  v4 = iconst.i64 1
+  store v4, v3+8 align 3
+  call @call_ro_ptr(v3) : (l0) -> void
+  v5 = load.i64 v0 align 3
+  ret v5
+fn @edge_hold
+  layout l0 size 16 align 3 [0 ptr, 8 i64]
+  sig (i32) -> i32
+  slot s0 size 16 align 2
+  slot s1 size 16 align 3
+b0(v0: i32):
+  v1 = slotaddr s0
+  v2 = iconst.i64 223338299403
+  store v2, v1 align 2
+  v3 = iconst.i64 403726925847
+  store v3, v1+8 align 2
+  v4 = slotaddr s1
+  store v1, v4 align 3
+  v5 = iconst.i64 4
+  store v5, v4+8 align 3
+  v6 = iconst.i32 0
+  v7 = icmp.ne v0, v6
+  br v7, b1(v4), b2
+b1(v8: ptr):
+  v9 = call.i32 @scale(v8) : (l0) -> i32
+  v10 = load.i32 v1+4 align 2
+  v11 = add.i32 v9, v10
+  ret v11
+b2:
+  v12 = call.i32 @sum(v4) : (l0) -> i32
+  ret v12
 )";
 
 @test
@@ -20667,10 +20757,20 @@ fn a_constant_array_a_read_only_view_passes_is_data() {
     assert(!w.contains("@written.const"), w.as_str());
     let p = text_of(&a, "peek");
     assert(!p.contains("@peek.const"), p.as_str());
+    let ch = text_of(&a, "chained");
+    assert(!ch.contains("@chained.const"), ch.as_str());
+    let cr = text_of(&a, "chained_ro");
+    assert(!cr.contains("@chained_ro.const"), cr.as_str());
+    let eh = text_of(&a, "edge_hold");
+    assert(!eh.contains("@edge_hold.const"), eh.as_str());
     let none: []u64 = [];
     same_result(&b, &a, "site", none, 11 + 52 + 94);
     same_result(&b, &a, "written", none, 11 + 7);
     same_result(&b, &a, "peek", none, 11 + 52 + 94 + 1);
+    same_result(&b, &a, "chained", none, 42);
+    same_result(&b, &a, "chained_ro", none, 99);
+    let one: []u64 = [1];
+    same_result(&b, &a, "edge_hold", one, 11 + 7);
 }
 
 // A chain of four checks of `i + c` against one length, with a store after each, runs a copy without the
@@ -28995,4 +29095,75 @@ b0(v0: ptr, v1: i64, v2: i64):
     same_result(&b, &a, "or_recover_shift", qr, 0x2b000000u64 | 9u64 << 5 | 7);
     let qk: []u64 = [7, 9, 11];
     same_result(&b, &a, "or_keep_shifts", qk, 0x2b000000u64 | 7 | 9u64 << 5 | 11u64 << 16);
+}
+
+// `BodySum` keeps `RET_RANGE` (`ret_lo`/`ret_hi`) and `RET_REL`/`RET_REL2` (`rel0`/`rel1`) in separate
+// fields so a callee with both a proved return range and return-to-parameter relations folds all three
+// caller checks simultaneously without clobbering.
+@test
+fn bodysum_ret_range_and_ret_rel_coexist() {
+    let lir = M"(lir ptr 8
+sym @clamp_both fn local noinline
+sym @caller fn global
+fn @clamp_both
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.ult v0, v1
+  v3 = select.i64 v2, v0, v1
+  v4 = iconst.i64 50
+  v5 = icmp.ult v3, v4
+  v6 = select.i64 v5, v3, v4
+  ret v6
+fn @caller
+  sig (i64, i64) -> i8
+b0(v0: i64, v1: i64):
+  v2 = call.i64 @clamp_both(v0, v1) : (i64, i64) -> i64
+  v3 = iconst.i64 100
+  v4 = icmp.slt v2, v3
+  v5 = icmp.ule v2, v0
+  v6 = icmp.ule v2, v1
+  v7 = and.i8 v4, v5
+  v8 = and.i8 v7, v6
+  ret v8
+)";
+    let mut err = String::new();
+    let mut pk = lparse::parse(lir, &mut err).unwrap();
+    let s_b = pk.find_symbol("clamp_both");
+    let bd = pk.syms[s_b as usize].def as usize;
+    // Seed BOTH proved `RET_RANGE_PARAM` `[0, 50]` AND two `REL_RET_PARAM` relations (`r <=u v0`, `r <=u v1`).
+    pk.bodies.index_mut(bd).ranges.push(RET_RANGE_PARAM << 1 | 1u64);
+    pk.bodies.index_mut(bd).ranges.push(0u64);
+    pk.bodies.index_mut(bd).ranges.push(50u64);
+    pk.bodies.index_mut(bd).rels.push(REL_RET_PARAM << 36 | 0u64 << 12 | REL_LE);
+    pk.bodies.index_mut(bd).rels.push(REL_RET_PARAM << 36 | 1u64 << 12 | REL_LE);
+    let sealed = Vector::<bool>::new();
+    lrun::optimize(
+        &mut pk,
+        &sealed,
+        lopt::Config {
+            inline: il::SPEED,
+            loops: lu::Budgets {
+                peel: 0,
+                partial: 0,
+                version: 0,
+                version_checks: u32::MAX,
+                unswitch: 0,
+                rotate: 0,
+                vector: 0,
+                interleave: 0,
+                fin: 0,
+            },
+            jobs: 1,
+        },
+    );
+    verified(&pk);
+    let s_c = pk.find_symbol("caller");
+    let c_after = &pk.bodies[pk.syms[s_c as usize].def as usize];
+    let mut has_icmp = false;
+    for i in 0..c_after.insts.len() {
+        if c_after.insts[i].op == O_ICMP {
+            has_icmp = true;
+        }
+    }
+    assert(!has_icmp, "both RET_RANGE and RET_REL/RET_REL2 fold caller's comparisons");
 }

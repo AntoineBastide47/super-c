@@ -746,31 +746,114 @@ pub(package) fn skip_tail_ensures(b: &mut CoreBody, conv: &CoreBody)
     }
 }
 
-// Resolve operand `x` in invariant body `ib` (at block `blk`) to a direct field index of `self` (param local 1),
-// returning `(true, field_idx)` or `(false, 0)`.
-const fn inv_self_field(ib: &CoreBody, blk: BlockId, x: OperandId, ia: &Ast) (bool, u32) {
+// Resolve operand `x` in invariant body `ib` (at block `blk`) to a 1- or 2-level field path of `self`
+// (param local `ib.returns`), returning `(true, f1, sub1)` where `sub1 == IR_NONE` for a direct field.
+const fn inv_self_field(ib: &CoreBody, blk: BlockId, x: OperandId, ia: &Ast) (bool, u32, u32) {
     let pid = resolve_place(ib, blk, x, ia);
     if pid == IR_NONE {
-        return false, 0;
+        return false, 0, IR_NONE;
     }
     let pl = ib.place(pid);
     if pl.base != ib.returns || pl.proj_len == 0 {
-        return false, 0;
+        return false, 0, IR_NONE;
     }
-    // `self: &Self`: `[PJ_DEREF, PJ_FIELD(f)]`, or `self: Self`: `[PJ_FIELD(f)]`.
-    if pl.proj_len == 1 {
-        let pr = ib.proj(pl.proj_start);
-        if pr.kind == PJ_FIELD {
-            return true, pr.data;
+    let mut start: u32 = 0;
+    if ib.proj(pl.proj_start).kind == PJ_DEREF {
+        start = 1;
+    }
+    let rem = pl.proj_len - start;
+    if rem == 1 {
+        let p0 = ib.proj(pl.proj_start + start);
+        if p0.kind == PJ_FIELD {
+            return true, p0.data, IR_NONE;
         }
-    } else if pl.proj_len == 2 {
-        let p0 = ib.proj(pl.proj_start);
-        let p1 = ib.proj(pl.proj_start + 1);
-        if p0.kind == PJ_DEREF && p1.kind == PJ_FIELD {
-            return true, p1.data;
+    } else if rem == 2 {
+        let p0 = ib.proj(pl.proj_start + start);
+        let p1 = ib.proj(pl.proj_start + start + 1);
+        if p0.kind == PJ_FIELD && p1.kind == PJ_FIELD {
+            return true, p0.data, p1.data;
         }
     }
-    return false, 0;
+    return false, 0, IR_NONE;
+}
+
+// Recognize `self.f % k` or `self.f & (k - 1)` (power-of-two `k > 1`) assigned to operand `x` in `blk`.
+const fn inv_self_rem(ib: &CoreBody, blk: BlockId, x: OperandId, ia: &Ast) (bool, u32, u32, u64) {
+    let o = ib.operand(x);
+    if o.kind != OP_COPY && o.kind != OP_MOVE {
+        return false, 0, IR_NONE, 0;
+    }
+    let pl = ib.place(o.data);
+    if pl.proj_len != 0 || pl.base < ib.returns + ib.args {
+        return false, 0, IR_NONE, 0;
+    }
+    let bk = ib.block(blk);
+    for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+        let st = ib.stmt(j);
+        if st.kind != ST_ASSIGN || ib.place(st.place).base != pl.base || ib.place(st.place).proj_len != 0 {
+            continue;
+        }
+        let rv = ib.rvalue(st.rvalue);
+        if rv.kind != RV_BINARY {
+            return false, 0, IR_NONE, 0;
+        }
+        if rv.c == tt::TokenType::Percent as u8 {
+            let (fx, f1, sub1) = inv_self_field(ib, blk, rv.a, ia);
+            let (okc, cv, _sg) = resolve_const_int(ib, blk, rv.b, ia);
+            if fx && okc && cv > 1 {
+                return true, f1, sub1, cv;
+            }
+        } else if rv.c == tt::TokenType::Ampersand as u8 {
+            let (fx, f1, sub1) = inv_self_field(ib, blk, rv.a, ia);
+            let (okc, cv, _sg) = resolve_const_int(ib, blk, rv.b, ia);
+            if fx && okc && cv > 0 && cv < u64::MAX && (cv + 1).is_power_of_two() {
+                return true, f1, sub1, cv + 1;
+            }
+            let (fy, f2, sub2) = inv_self_field(ib, blk, rv.b, ia);
+            let (okc2, cv2, _sg2) = resolve_const_int(ib, blk, rv.a, ia);
+            if fy && okc2 && cv2 > 0 && cv2 < u64::MAX && (cv2 + 1).is_power_of_two() {
+                return true, f2, sub2, cv2 + 1;
+            }
+        }
+        return false, 0, IR_NONE, 0;
+    }
+    return false, 0, IR_NONE, 0;
+}
+
+// Whether block `blk` unconditionally sets return local 0 to constant `false` and returns (following
+// at most 8 `TM_GOTO` / `TM_DROP` hops without overwriting local 0 with anything else).
+const fn returns_bool_false(ib: &CoreBody, blk: BlockId) bool {
+    let mut cur = blk;
+    let mut set_false = false;
+    for _ in 0..8 {
+        if cur as usize >= ib.blocks_len() {
+            return false;
+        }
+        let bk = ib.block(cur);
+        for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+            let st = ib.stmt(j);
+            if st.kind == ST_ASSIGN && ib.place(st.place).base == 0 && ib.place(st.place).proj_len == 0 {
+                let rv = ib.rvalue(st.rvalue);
+                if rv.kind == RV_USE {
+                    let o = ib.operand(rv.a);
+                    if o.kind == OP_CONST && ib.constant(o.data).kind == CK_BOOL && ib.constant(o.data).val == 0 {
+                        set_false = true;
+                        continue;
+                    }
+                }
+                return false;
+            }
+        }
+        if bk.term.kind == TM_RETURN {
+            return set_false;
+        }
+        if bk.term.kind == TM_GOTO || bk.term.kind == TM_DROP {
+            cur = bk.term.t0;
+            continue;
+        }
+        return false;
+    }
+    return false;
 }
 
 // Record one pure field fact from invariant comparison `x op y` (in block `blk` of `ib`) onto `out`.
@@ -778,8 +861,8 @@ fn note_inv_cmp(out: &mut Vector<FieldFact>, ib: &CoreBody, blk: BlockId, x: Ope
     if out.len() >= 16 {
         return;
     }
-    let (fx, f1) = inv_self_field(ib, blk, x, ia);
-    let (fy, f2) = inv_self_field(ib, blk, y, ia);
+    let (fx, f1, sub1) = inv_self_field(ib, blk, x, ia);
+    let (fy, f2, sub2) = inv_self_field(ib, blk, y, ia);
     let ox = ib.operand(x);
     let oy = ib.operand(y);
     let x_null = ox.kind == OP_CONST && ib.constant(ox.data).kind == CK_INT && ib.constant(ox.data).val == 0 && (ox.ty == TYPE_NONE || ia.type_at(
@@ -790,30 +873,116 @@ fn note_inv_cmp(out: &mut Vector<FieldFact>, ib: &CoreBody, blk: BlockId, x: Ope
     ).kind == TypeKind::TYPE_POINTER);
     if op == tt::TokenType::BangEqual as u8 {
         if fx && y_null {
-            out.push(FieldFact { param: 0, f1: f1, f2: 0, op: op, kind: FFK_FIELD_NONNULL, val: 0 });
+            out.push(
+                FieldFact {
+                    param: 0,
+                    f1: f1,
+                    sub1: sub1,
+                    f2: 0,
+                    sub2: IR_NONE,
+                    op: op,
+                    kind: FFK_FIELD_NONNULL,
+                    val: 0,
+                },
+            );
             return;
         }
         if fy && x_null {
-            out.push(FieldFact { param: 0, f1: f2, f2: 0, op: op, kind: FFK_FIELD_NONNULL, val: 0 });
+            out.push(
+                FieldFact {
+                    param: 0,
+                    f1: f2,
+                    sub1: sub2,
+                    f2: 0,
+                    sub2: IR_NONE,
+                    op: op,
+                    kind: FFK_FIELD_NONNULL,
+                    val: 0,
+                },
+            );
             return;
         }
     }
-    if fx && fy && f1 != f2 {
-        out.push(FieldFact { param: 0, f1: f1, f2: f2, op: op, kind: FFK_FIELD_CMP_FIELD, val: 0 });
+    if fx && fy && (f1 != f2 || sub1 != sub2) {
+        out.push(
+            FieldFact { param: 0, f1: f1, sub1: sub1, f2: f2, sub2: sub2, op: op, kind: FFK_FIELD_CMP_FIELD, val: 0 },
+        );
         return;
     }
     if fx {
         let (ok, cv, _sg) = resolve_const_int(ib, blk, y, ia);
         if ok {
-            out.push(FieldFact { param: 0, f1: f1, f2: 0, op: op, kind: FFK_FIELD_CMP_CONST, val: cv });
+            out.push(
+                FieldFact {
+                    param: 0,
+                    f1: f1,
+                    sub1: sub1,
+                    f2: 0,
+                    sub2: IR_NONE,
+                    op: op,
+                    kind: FFK_FIELD_CMP_CONST,
+                    val: cv,
+                },
+            );
             return;
         }
     }
     if fy {
         let (ok, cv, _sg) = resolve_const_int(ib, blk, x, ia);
         if ok {
-            out.push(FieldFact { param: 0, f1: f2, f2: 0, op: flip_cmp(op), kind: FFK_FIELD_CMP_CONST, val: cv });
+            out.push(
+                FieldFact {
+                    param: 0,
+                    f1: f2,
+                    sub1: sub2,
+                    f2: 0,
+                    sub2: IR_NONE,
+                    op: flip_cmp(op),
+                    kind: FFK_FIELD_CMP_CONST,
+                    val: cv,
+                },
+            );
             return;
+        }
+    }
+    if op == tt::TokenType::EqualEqual as u8 {
+        let (ok_z1, cv1, _sg1) = resolve_const_int(ib, blk, y, ia);
+        if ok_z1 && cv1 == 0 {
+            let (rm, rf1, rsub1, rv) = inv_self_rem(ib, blk, x, ia);
+            if rm {
+                out.push(
+                    FieldFact {
+                        param: 0,
+                        f1: rf1,
+                        sub1: rsub1,
+                        f2: 0,
+                        sub2: IR_NONE,
+                        op: op,
+                        kind: FFK_FIELD_REM_ZERO,
+                        val: rv,
+                    },
+                );
+                return;
+            }
+        }
+        let (ok_z2, cv2, _sg2) = resolve_const_int(ib, blk, x, ia);
+        if ok_z2 && cv2 == 0 {
+            let (rm, rf2, rsub2, rv) = inv_self_rem(ib, blk, y, ia);
+            if rm {
+                out.push(
+                    FieldFact {
+                        param: 0,
+                        f1: rf2,
+                        sub1: rsub2,
+                        f2: 0,
+                        sub2: IR_NONE,
+                        op: op,
+                        kind: FFK_FIELD_REM_ZERO,
+                        val: rv,
+                    },
+                );
+                return;
+            }
         }
     }
 }
@@ -825,11 +994,15 @@ pub(package) fn extract_struct_inv(out: &mut Vector<FieldFact>, ib: &CoreBody, i
     }
     // Walk top-level entry comparison(s) in `ib` (`return f1 <op> f2`, or `&&` chain).
     let mut cur = ib.entry;
-    for _step in 0..8 {
+    for _step in 0..24 {
         if cur as usize >= ib.blocks_len() {
             break;
         }
         let bk = ib.block(cur);
+        let is_and_sw = bk.term.kind == TM_SWITCH && bk.term.sw_len == 1 && (ib.switch_pair(bk.term.sw_start as usize) >> 32) as u32 == 1 && returns_bool_false(
+            ib,
+            bk.term.t0,
+        );
         for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
             let st = ib.stmt(j);
             if st.kind != ST_ASSIGN {
@@ -841,13 +1014,13 @@ pub(package) fn extract_struct_inv(out: &mut Vector<FieldFact>, ib: &CoreBody, i
             }
             let op = r.c;
             let is_cmp = op == tt::TokenType::EqualEqual as u8 || op == tt::TokenType::BangEqual as u8 || op == tt::TokenType::LessThan as u8 || op == tt::TokenType::LessThanEqual as u8 || op == tt::TokenType::GreaterThan as u8 || op == tt::TokenType::GreaterThanEqual as u8;
-            if is_cmp && (bk.term.kind == TM_RETURN || bk.term.kind == TM_SWITCH) {
-                // Check if this assignment feeds the return local or a short-circuit `&&` switch.
+            if is_cmp && (bk.term.kind == TM_RETURN || is_and_sw) {
+                // Check if this assignment feeds the return local or a verified short-circuit `&&` switch.
                 let pl = ib.place(st.place);
                 let feeds_ret = bk.term.kind == TM_RETURN && pl.proj_len == 0 && pl.base == 0;
-                let feeds_and = bk.term.kind == TM_SWITCH && bk.term.sw_len == 1 && (ib.switch_pair(
-                    bk.term.sw_start as usize,
-                ) >> 32) as u32 == 1 && ib.operand(bk.term.a).kind != OP_CONST && ib.place(ib.operand(bk.term.a).data).base == pl.base;
+                let feeds_and = is_and_sw && ib.operand(bk.term.a).kind != OP_CONST && ib.place(
+                    ib.operand(bk.term.a).data,
+                ).base == pl.base;
                 if feeds_ret || feeds_and {
                     note_inv_cmp(out, ib, cur, r.a, r.b, op, ia);
                 }
@@ -855,8 +1028,7 @@ pub(package) fn extract_struct_inv(out: &mut Vector<FieldFact>, ib: &CoreBody, i
         }
         if bk.term.kind == TM_GOTO {
             cur = bk.term.t0;
-        } else if bk.term.kind == TM_SWITCH && bk.term.sw_len == 1 && (ib.switch_pair(bk.term.sw_start as usize) >> 32) as u32 == 1 {
-            // Only follow `&&` true-arm if the false-arm returns false.
+        } else if is_and_sw {
             let t_arm = (ib.switch_pair(bk.term.sw_start as usize) & 0xFFFFFFFFu64) as u32;
             cur = t_arm;
         } else {

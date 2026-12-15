@@ -186,6 +186,9 @@ pub(package) enum AttrKind {
     // `Caller` argument and receive the call site's file, line, and column (or propagate an enclosing
     // `@caller_location` parameter).
     ATTR_CALLER_LOCATION,
+    // `@refines(target)` on a function with a body: proves the body refines `target`'s contracts (or
+    // matches `target`'s return value when `target` is a spec function with a body).
+    ATTR_REFINES,
 }
 
 /// `@unsafe` claims (`Attr.arg` bits): `safe` makes an extern function callable without `unsafe`;
@@ -435,11 +438,12 @@ pub(package) const AA_FEATURES: u32 = 3;
 pub(package) const AA_OP: u32 = 4;
 pub(package) const AA_PARAM: u32 = 5;
 pub(package) const AA_BYTES: u32 = 6;
+pub(package) const AA_FUNC: u32 = 7;
 
 /// The attribute kinds whose arguments are constant expressions, and the argument kinds of each, the
 /// first in the low four bits. The resolver resolves `@reads` and `@writes` among the function's
 /// parameters, the others in the declaration's scope.
-pub(package) const ATTR_EXPR_KINDS: [AttrKind; 7] = [
+pub(package) const ATTR_EXPR_KINDS: [AttrKind; 8] = [
     AttrKind::ATTR_ALIGN,
     AttrKind::ATTR_TARGET_FEATURE,
     AttrKind::ATTR_SIMD_IMPL,
@@ -447,8 +451,9 @@ pub(package) const ATTR_EXPR_KINDS: [AttrKind; 7] = [
     AttrKind::ATTR_C_READS,
     AttrKind::ATTR_C_WRITES,
     AttrKind::ATTR_LAYOUT,
+    AttrKind::ATTR_REFINES,
 ];
-const ATTR_EXPR_ARGS: [u32; 7] = [
+const ATTR_EXPR_ARGS: [u32; 8] = [
     AA_U32,
     AA_FEATURES,
     AA_OP | AA_FEATURES << 4,
@@ -456,6 +461,7 @@ const ATTR_EXPR_ARGS: [u32; 7] = [
     AA_PARAM | AA_BYTES << 4,
     AA_PARAM | AA_BYTES << 4,
     AA_USIZE | AA_USIZE << 4,
+    AA_FUNC,
 ];
 
 /// The argument kinds of attribute `kind` (`AA_*`, four bits each, the first lowest); 0 when its
