@@ -560,18 +560,6 @@ extend<T, A: Allocator> Deque<T, A> {
         return Deque::<T, A> { ptr: p, head: 0, len: 0, cap: c, alloc: alloc };
     }
 
-    /// Number of elements.
-    pub const fn len(self: &Deque<T, A>) usize
-        ensures |r| r == self.len && r as int == self.view().len()
-    {
-        assert self.len as int == self.view().len() by {
-            if self.cap > 0 {
-                ring_len(block(self.ptr), self.head, self.cap - 1, self.len);
-            }
-        };
-        return self.len;
-    }
-
     /// True when no element is stored.
     pub const fn is_empty(self: &Deque<T, A>) bool
         ensures |r| r == (self.view().len() == 0)
@@ -1332,11 +1320,6 @@ extend<T, const N: usize> RingBuffer<T, N> {
         return unsafe zeroed::<RingBuffer<T, N>>(); // len 0: no slot is read or freed
     }
 
-    /// Number of elements.
-    pub const fn len(self: &RingBuffer<T, N>) usize {
-        return self.len;
-    }
-
     /// True when no element is stored.
     pub const fn is_empty(self: &RingBuffer<T, N>) bool {
         return self.len == 0;
@@ -1767,6 +1750,20 @@ extend<T: Format, A: Allocator> Deque<T, A> as Format {
 // `d[i]` borrows the element at logical index `i` and panics when `i >= len`. `d[lo..hi]` is the range as two
 // contiguous parts, in order (the second is empty when the range does not wrap); it panics when the range
 // does not lie in `0..len`.
+extend<T, A: Allocator> Deque<T, A> as Len {
+    /// Number of elements.
+    pub const fn len(self: &Deque<T, A>) usize
+        ensures |r| r == self.len && r as int == self.view().len()
+    {
+        assert self.len as int == self.view().len() by {
+            if self.cap > 0 {
+                ring_len(block(self.ptr), self.head, self.cap - 1, self.len);
+            }
+        };
+        return self.len;
+    }
+}
+
 extend<T, A: Allocator> Deque<T, A> as Index<T, RingSlices<T>> {
     pub const fn index(self: &Deque<T, A>, i: usize) &T {
         return self.at(i);
@@ -1971,6 +1968,13 @@ extend<T: Format, const N: usize> RingBuffer<T, N> as Format {
 }
 
 // `r[i]` and `r[lo..hi]` as for Deque.
+extend<T, const N: usize> RingBuffer<T, N> as Len {
+    /// Number of elements.
+    pub const fn len(self: &RingBuffer<T, N>) usize {
+        return self.len;
+    }
+}
+
 extend<T, const N: usize> RingBuffer<T, N> as Index<T, RingSlices<T>> {
     pub const fn index(self: &RingBuffer<T, N>, i: usize) &T {
         if i >= self.len {

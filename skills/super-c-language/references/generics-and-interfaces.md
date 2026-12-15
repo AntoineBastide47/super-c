@@ -30,8 +30,9 @@ Monomorphized (`fn id<T>(x: T) T`, `struct Pair<A, B>`, `Array<T, const N>`, tur
     and superinterfaces.
   - Operators (`+ - * / % & | ^ << >>`, unary `- ~`, `op=`, `==`/`!=` via `Eq::eq -> bool`,
     `<`..`>=` via `Ord::cmp -> i32`, indexing via `Index`/`IndexMut`, range slicing via
-    `index_range`/`index_range_mut`) dispatch through conformances on aggregates, builtins with
-    custom RHS (`extend f32 as Mul<V>`), and bounded type params.
+    `index_range`/`index_range_mut`, slice patterns via `SeqIndex<T, S>: Index<T, S> + Len`,
+    custom pattern views via `MatchView::view -> Self::View`) dispatch through conformances on
+    aggregates, builtins with custom RHS (`extend f32 as Mul<V>`), and bounded type params.
   - Interface methods may be generic (`fn conv<U: Num>(self: &Self) U`, non-dyn-compatible).
   - `Self::` names the implementing type (or implementor in defaults).
 

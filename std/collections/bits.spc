@@ -823,14 +823,6 @@ extend<A: Allocator> BitVec<A> {
         return v;
     }
 
-    /// The number of bits.
-    pub const fn len(self: &BitVec<A>) usize
-        ensures |r| r == self.len
-        panics if false
-    {
-        return self.len;
-    }
-
     /// Whether the length is 0.
     pub const fn is_empty(self: &BitVec<A>) bool
         ensures |r| r == (self.len == 0)
@@ -1462,6 +1454,13 @@ extend<const N: usize> BitSet<N> as Default {
     }
 }
 
+extend<const N: usize> BitSet<N> as Len {
+    /// Number of bits (`N`).
+    pub const fn len(self: &BitSet<N>) usize {
+        return N;
+    }
+}
+
 // `s[i]` reads bit i (panics when i >= N); `s[a..b]` packs bits a .. b into an integer, bit a at bit 0
 // (panics outside 0..N or above 64 bits).
 extend<const N: usize> BitSet<N> as Index<bool, u64> {
@@ -1564,6 +1563,16 @@ extend<A: Allocator + Default> BitVec<A> as Default {
 
 // `v[i]` reads bit i (panics when i >= len); `v[a..b]` packs bits a .. b into an integer, bit a at bit 0
 // (panics outside 0..len or above 64 bits).
+extend<A: Allocator> BitVec<A> as Len {
+    /// The number of bits.
+    pub const fn len(self: &BitVec<A>) usize
+        ensures |r| r == self.len
+        panics if false
+    {
+        return self.len;
+    }
+}
+
 extend<A: Allocator> BitVec<A> as Index<bool, u64> {
     pub fn index(self: &BitVec<A>, i: usize) &bool {
         return unsafe &BOOLS[self.get(i) as usize];

@@ -873,6 +873,27 @@ pub interface IndexMut<T, S> {
     fn index_range_mut(self: &mut Self, r: Range<usize>) S;
 }
 
+/// A value with a runtime element count.
+pub interface Len {
+    fn len(self: &Self) usize;
+}
+
+/// An indexed sequence with a known length: combines `Index<T, S>` and `Len` so slice patterns
+/// (`[]`, `[x]`, `[first, ..mid, last]`) work uniformly over slices, vectors, strings, deques, and
+/// user types. Every type implementing both `Index<T, S>` and `Len` satisfies `SeqIndex<T, S>`
+/// automatically via the blanket conformance below.
+pub interface SeqIndex<T, S>: Index<T, S> + Len {}
+
+extend<T, S, C: Index<T, S> + Len> C as SeqIndex<T, S> {}
+
+/// Custom pattern-matching view. When a `switch`, `if let`, `while let`, or `matches` scrutinizes
+/// a value of `Self` against patterns of `Self::View`, the compiler calls `view(&self)` once and
+/// matches (with full exhaustiveness checking) against the returned `Self::View`.
+pub interface MatchView {
+    type View;
+    fn view(self: &Self) Self::View;
+}
+
 /// A value with every field defaulted through its own `Default`, written into an empty `Uninit` like
 /// `reflect_clone`. Enums and unions refuse for the same reasons. Lives HERE rather than in
 /// `reflect`: `Default`'s default body must name it in `::<Self>` position, which resolves only

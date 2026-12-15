@@ -78,14 +78,6 @@ extend<T: Elem, const N: usize> Vec<T, N> {
     /// The number of components.
     pub const LEN: usize = N;
 
-    /// The number of components, N; an open-ended range (`v[1..]`) ends there.
-    pub const fn len(self: &Vec<T, N>) usize
-        ensures |r| r == N
-        panics if false
-    {
-        return N;
-    }
-
     /// Every component `s`.
     pub const fn splat(s: T) Vec<T, N>
         ensures |r| forall i in 0..N { r.e[i] == s }
@@ -420,6 +412,16 @@ extend<T: Elem> Vec<T, 4> {
 }
 
 // `v[i]` is component `i`; an index of N or more traps.
+extend<T: Elem, const N: usize> Vec<T, N> as Len {
+    /// The number of components, N; an open-ended range (`v[1..]`) ends there.
+    pub const fn len(self: &Vec<T, N>) usize
+        ensures |r| r == N
+        panics if false
+    {
+        return N;
+    }
+}
+
 extend<T: Elem, const N: usize> Vec<T, N> as Index<T, []T> {
     pub fn index(self: &Vec<T, N>, i: usize) &T {
         if i >= N {

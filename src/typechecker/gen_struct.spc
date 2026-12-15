@@ -1044,7 +1044,13 @@ extend GenCloner {
                 return self.add(
                     nd.kind,
                     sp,
-                    NodeAs { single: SingleData { value: v, semi: unsafe nd.as_data.single.semi } },
+                    NodeAs {
+                        single: SingleData {
+                            value: v,
+                            semi: unsafe nd.as_data.single.semi,
+                            mode: nd.as_data.single.mode,
+                        },
+                    },
                 );
             },
             NODE_LET => {
@@ -1278,10 +1284,15 @@ extend GenCloner {
                 let mut flat = Vector::<NodeId>::new();
                 self.unroll_init_items(si.fields, &mut flat);
                 let fl = commit_vec(self.dst_ast(), &flat);
+                let base = if si.base != NODE_NONE {
+                    self.clone_node(si.base)
+                } else {
+                    NODE_NONE
+                };
                 return self.add(
                     NodeKind::NODE_STRUCT_INITIALIZER,
                     sp,
-                    NodeAs { struct_initializer: StructInitializerData { ty: ty, fields: fl } },
+                    NodeAs { struct_initializer: StructInitializerData { ty: ty, fields: fl, base: base } },
                 );
             },
             NODE_FIELD_INITIALIZER => {
@@ -1311,7 +1322,7 @@ extend GenCloner {
                     NodeAs { match_arm: MatchArmData { pattern: pat, guard: gd, body: body } },
                 );
             },
-            NODE_PATTERN_WILDCARD | NODE_PATTERN_LITERAL | NODE_PATTERN_NAME | NODE_PATTERN_TUPLE | NODE_PATTERN_STRUCT | NODE_PATTERN_FIELD | NODE_PATTERN_OR => {
+            NODE_PATTERN_WILDCARD | NODE_PATTERN_LITERAL | NODE_PATTERN_NAME | NODE_PATTERN_TUPLE | NODE_PATTERN_STRUCT | NODE_PATTERN_FIELD | NODE_PATTERN_OR | NODE_PATTERN_SLICE | NODE_PATTERN_REST => {
                 let pd = nd.as_data.pattern;
                 let nm = self.clone_node(pd.name);
                 let qual = self.clone_node(pd.qual);
@@ -2780,6 +2791,63 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
             let (nid, sfn) = *op_fixes.at(oi);
             p.modules[m].ast.get_mut().op_method.insert(nid, sfn.module as u64 << 32 | sfn.node as u64);
         }
+        // Redirect `seq_pats` and `match_views` methods targeting template extends BEFORE remapping `Ast.types`.
+        let n_seq_pats = p.modules[m].ast.get_ref().seq_pats.len();
+        for si in 0..n_seq_pats {
+            let sp0 = *p.modules[m].ast.get_ref().seq_pats.at(si);
+            let oty = strip_ref_ptr(p, sp0.recv_ty);
+            if oty != TYPE_NONE {
+                let mut sp1 = sp0;
+                let mut changed = false;
+                if sp0.len_md.node != NODE_NONE {
+                    let ext = unsafe (*p.module_ast_const(sp0.len_md.module)).container_of(sp0.len_md.node);
+                    if ext != NODE_NONE && p.is_gen_tmpl_ext(sp0.len_md.module, ext) {
+                        let sfn = p.gen_fn_of(sp0.len_md.module, sp0.len_md.node, oty);
+                        if sfn.node != NODE_NONE {
+                            sp1.len_md = sfn;
+                            changed = true;
+                        }
+                    }
+                }
+                if sp0.index_md.node != NODE_NONE {
+                    let ext = unsafe (*p.module_ast_const(sp0.index_md.module)).container_of(sp0.index_md.node);
+                    if ext != NODE_NONE && p.is_gen_tmpl_ext(sp0.index_md.module, ext) {
+                        let sfn = p.gen_fn_of(sp0.index_md.module, sp0.index_md.node, oty);
+                        if sfn.node != NODE_NONE {
+                            sp1.index_md = sfn;
+                            changed = true;
+                        }
+                    }
+                }
+                if sp0.range_md.node != NODE_NONE {
+                    let ext = unsafe (*p.module_ast_const(sp0.range_md.module)).container_of(sp0.range_md.node);
+                    if ext != NODE_NONE && p.is_gen_tmpl_ext(sp0.range_md.module, ext) {
+                        let sfn = p.gen_fn_of(sp0.range_md.module, sp0.range_md.node, oty);
+                        if sfn.node != NODE_NONE {
+                            sp1.range_md = sfn;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    p.modules[m].ast.get_mut().seq_pats.set(si, sp1);
+                }
+            }
+        }
+        let n_mvs = p.modules[m].ast.get_ref().match_views.len();
+        for mi in 0..n_mvs {
+            let mv0 = *p.modules[m].ast.get_ref().match_views.at(mi);
+            let oty = strip_ref_ptr(p, mv0.recv_ty);
+            if oty != TYPE_NONE && mv0.view_md.node != NODE_NONE {
+                let ext = unsafe (*p.module_ast_const(mv0.view_md.module)).container_of(mv0.view_md.node);
+                if ext != NODE_NONE && p.is_gen_tmpl_ext(mv0.view_md.module, ext) {
+                    let sfn = p.gen_fn_of(mv0.view_md.module, mv0.view_md.node, oty);
+                    if sfn.node != NODE_NONE {
+                        p.modules[m].ast.get_mut().match_views.index_mut(mi).view_md = sfn;
+                    }
+                }
+            }
+        }
         for ci in 0..call_fixes.len() {
             let (nid, sfn, skip) = *call_fixes.at(ci);
             let ast = p.modules[m].ast.get_mut();
@@ -2969,6 +3037,28 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
         for i in 0..p.modules[m].ast.get_ref().bound_calls.len() {
             let t0 = p.modules[m].ast.get_ref().bound_calls.at(i).iface;
             p.modules[m].ast.get_mut().bound_calls.index_mut(i).iface = deep_remap_ty(p, t0, &mut ty_memo);
+        }
+        for i in 0..p.modules[m].ast.get_ref().seq_pats.len() {
+            let s0 = *p.modules[m].ast.get_ref().seq_pats.at(i);
+            let r1 = deep_remap_ty(p, s0.recv_ty, &mut ty_memo);
+            let e1 = deep_remap_ty(p, s0.elem_ty, &mut ty_memo);
+            let s1 = deep_remap_ty(p, s0.rest_ty, &mut ty_memo);
+            let rg1 = deep_remap_ty(p, s0.range_ty, &mut ty_memo);
+            let bc1 = deep_remap_ty(p, s0.index_bc, &mut ty_memo);
+            let sp = p.modules[m].ast.get_mut().seq_pats.index_mut(i);
+            sp.recv_ty = r1;
+            sp.elem_ty = e1;
+            sp.rest_ty = s1;
+            sp.range_ty = rg1;
+            sp.index_bc = bc1;
+        }
+        for i in 0..p.modules[m].ast.get_ref().match_views.len() {
+            let mv0 = *p.modules[m].ast.get_ref().match_views.at(i);
+            let r1 = deep_remap_ty(p, mv0.recv_ty, &mut ty_memo);
+            let v1 = deep_remap_ty(p, mv0.view_ty, &mut ty_memo);
+            let mv = p.modules[m].ast.get_mut().match_views.index_mut(i);
+            mv.recv_ty = r1;
+            mv.view_ty = v1;
         }
         for i in 0..p.modules[m].ast.get_ref().dyn_uses.len() {
             let d0 = *p.modules[m].ast.get_ref().dyn_uses.at(i);
@@ -3224,7 +3314,9 @@ pub(package) fn materialize_caller_locations(p: &mut loader::Package) {
                     Node {
                         kind: NODE_STRUCT_INITIALIZER,
                         span: call_sp,
-                        as_data: NodeAs { struct_initializer: StructInitializerData { ty: ty_id, fields: flist } },
+                        as_data: NodeAs {
+                            struct_initializer: StructInitializerData { ty: ty_id, fields: flist, base: NODE_NONE },
+                        },
                     },
                 );
                 ast.grow_sidetables();

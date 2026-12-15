@@ -7621,10 +7621,20 @@ fn proofs_are_recorded_per_module() {
         other.ok() && other.out_has("prove: 1 to prove"),
         "a new project takes the unchanged modules' proofs from the shared records",
     );
-    // An unchanged build is skipped whole; a comment changes the root module only.
+    // A comment-only edit hits the AST-normalized canonical proof record (0 modules re-proved).
     p.mkfile(
         "src/main.spc",
         "import lib;\n// twice\nfn twice(x: u32) u32 requires x < 50 ensures |r| r == x + 2 { return lib::inc(lib::inc(x)); }\nfn main() i32 { return twice(3) as i32; }\n",
+    );
+    let comment_only = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
+    assert(
+        comment_only.ok() && comment_only.out_has("prove: 0 to prove"),
+        "a comment-only edit hits the canonical proof record",
+    );
+    // A semantic edit to the root re-proves the root module alone; other modules stay cached.
+    p.mkfile(
+        "src/main.spc",
+        "import lib;\n// twice\nfn twice(x: u32) u32 requires x < 50 ensures |r| r == x + 2 { return lib::inc(lib::inc(x)); }\nfn main() i32 { return twice(5) as i32; }\n",
     );
     let again = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
     assert(again.ok() && again.out_has("prove: 1 to prove"), "the other modules take their proofs from the record");

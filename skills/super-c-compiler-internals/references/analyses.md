@@ -34,7 +34,7 @@ single-call helpers.
 | Hash-consed terms, linear forms, choices, float shapes | `Terms::make` (`src/prove/terms.spc`) | `Prover.tm` | `Terms::clear` / next body |
 | Proved checks, call bounds/no-panic, arith/float/dead-switch facts, parameter/invariant facts | `Prover::note_check`, `ir::contracts::skip_contracts` / `extract_struct_inv` (cached per invariant in `emit.spc`) | `Prover.facts` (`PROVEN` twins, `Rvalue.pflags`, `Terminator.proved`, `body_flags`, `ret_flags`, `float_params` in `Keep`), `CoreBody` `entry_*`/`noalias_params`/`field_facts` | build / body (`check_kept` returns early when every module hits proof cache) |
 | Raw-pointer-reading invariants and reached spec functions | `prove::omi_set_of` (`src/prove/prove.spc`) | `Shared.omi` | end of `prove_cached` / `check_kept` |
-| Module proof keys, CTFE value/eval deps, and cross-module body read dependencies | `prove_keys` (`src/driver/emit.spc`), `tuc::ce_mod_vals` / `body_evals`, `Prover::note_read` | `__sc_prove` and `<cache>/.prove/` (sealed with `!end <hash>`) | change of any listed input |
+| Module proof keys, CTFE value/eval deps, and cross-module body read dependencies | `prove_keys` (`src/driver/emit.spc`; uses `tuc::canon_module_hash` for non-std modules), `tuc::ce_mod_vals` / `body_evals`, `Prover::note_read` | `__sc_prove` and `<cache>/.prove/` (sealed with `!end <hash>`) | change of any listed input |
 | LSP incremental proof reachability, cache, and resumable state | `lsp::analysis::prove_reach`, `prove_module` | `Package.prove_cache`, `prove_resume`, `prove_owed` | next module check or edit |
 
 ## lower (`cemit_package`, `B_PLAN` to `S_LOWERED`)
@@ -49,7 +49,7 @@ single-call helpers.
 | LIR lowering CFG, dominators, address exposure, arg modes | `Lower::cfg`, `dominators`, `scan` | `Lower` per body | end of `Lower::body` |
 | Lowering type/field/enum/layout/`@owned`/frozen caches | `Lower::ty`, `fields_of`, `enum_of`, `layout_of`, `owned_of`, `frozen_top` | `DropCtx.lc` (`LCaches`) | whole build |
 | Type layout service cache (size, align, offsets) | `ir::layout::Svc` | per `Svc` owner (`Mangler`, `Lowerer`, `Interp`) | whole build |
-| Per-TU declaration shapes, Merkle reachability hashes, CTFE read/value deps | `tuc::shapes`, `InstGraph::reach_hashes`, `Interp::note_read`/`val_note` | `Tuc.sh`, `Package.ce_reads`/`ce_vals` | end of `cemit_package` / build |
+| Per-TU declaration shapes, canonical AST hashes (`dep_hash` signature early cutoff / `body_hash_sid`), Merkle reachability hashes, CTFE read/value deps | `tuc::shapes`, `tuc::canon_fn_hash`, `InstGraph::reach_hashes`, `Interp::note_read`/`val_note` | `Tuc.sh`, `Package.ce_reads`/`ce_vals` | end of `cemit_package` / build |
 | Native object content keys and byte hashes | `nat_piece_key` (`lir::chash`) | `NatObj.key`, `__sc_native_keys` | input change |
 | Per-body CPU feature facts and package max vector width | `CEmit::body_cpu`, `cemit` setup | `Body.cpu`, `lir::Package.vec_max` | body / build |
 

@@ -144,6 +144,22 @@ extend TypedFacts {
         return self.a().bound_call_of(n);
     }
 
+    /// The `SeqIndex<T, S>` dispatch recorded at `NODE_PATTERN_SLICE` `n`, or null.
+    pub(package) const fn seq_pat(self: &Self, n: NodeId) *const SeqPatUse {
+        if self.unchecked_view {
+            return null;
+        }
+        return self.a().seq_pat_of(n);
+    }
+
+    /// The `MatchView` dispatch recorded at `NODE_MATCH` or nested pattern `n`, or null.
+    pub(package) const fn match_view(self: &Self, n: NodeId) *const MatchViewUse {
+        if self.unchecked_view {
+            return null;
+        }
+        return self.a().match_view_of(n);
+    }
+
     /// The auto-dereference chain recorded at `n` (receiver adjustments, in order), or null.
     pub(package) const fn derefs(self: &Self, n: NodeId) *const DerefUse {
         if self.unchecked_view {
@@ -186,7 +202,7 @@ pub(package) struct FactsWatermark {
     pub(package) n: [usize; WM_N],
 }
 
-const WM_N: usize = 22;
+const WM_N: usize = 24;
 // The first WM_BODY entries are module tables; the next four are body-arena tables, checked only
 // while the arena is live (the driver releases it after the instance graph; see
 // `Package::release_bodies`).
@@ -218,6 +234,8 @@ const WM_NAMES: [str<'static>; WM_N] = [
     "call_info",
     "op_method",
     "pat_vals",
+    "seq_pats",
+    "match_views",
 ];
 static_assert(WM_NAMES[WM_MONO] == "mono", "WM_MONO names the mono entry");
 static_assert(WM_NAMES[WM_METHOD_REFS] == "method_refs", "WM_METHOD_REFS names the method_refs entry");
@@ -249,6 +267,8 @@ pub(package) const fn watermark(a: &Ast) FactsWatermark {
             a.call_info.len(),
             a.op_method.len(),
             a.pat_vals.len(),
+            a.seq_pats.len(),
+            a.match_views.len(),
         ],
     };
 }

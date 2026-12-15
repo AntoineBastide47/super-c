@@ -149,8 +149,8 @@ const FORMAT_HELPERS: [str<'static>; 16] = [
     "pad_at",
     "len",
 ];
-// The other method names codegen synthesizes calls to: auto-free, operators, indexing, `for`, `?`.
-const SYNTH_METHODS: [str<'static>; 10] = [
+// The other method names codegen synthesizes calls to: auto-free, operators, indexing, `for`, `?`, `MatchView`.
+const SYNTH_METHODS: [str<'static>; 11] = [
     "free",
     "eq",
     "cmp",
@@ -161,6 +161,7 @@ const SYNTH_METHODS: [str<'static>; 10] = [
     "next",
     "from",
     "try_from",
+    "view",
 ];
 pub(package) type Steps16 = Array<PStep, 16>;
 pub(package) type Keep256 = Array<bool, 256>;
@@ -13345,7 +13346,7 @@ extend<'a> TypeChecker<'a> {
     ) DefId {
         *conf = TYPE_NONE;
         if self.tc_overloaded(bmod, bdecl, name) {
-            return self.tc_pick_conf_method(recv, bmod, bdecl, name, want, true, conf);
+            return self.tc_pick_conf_method(recv, bmod, bdecl, name, want, true, 1, conf);
         }
         let m = self.find_method(bmod, bdecl, name);
         if self.tc_method_applies(recv, m) {
@@ -13370,6 +13371,7 @@ extend<'a> TypeChecker<'a> {
         name: tok::Span,
         want: TypeId,
         call: bool,
+        dot: i32,
         conf: &mut TypeId,
     ) DefId {
         *conf = TYPE_NONE;
@@ -13482,7 +13484,7 @@ extend<'a> TypeChecker<'a> {
         let k = if n == 1 {
             0
         } else if call {
-            self.tc_pick_conf_cand(rs, name, want, &cm, &cx, &cc, n)
+            self.tc_pick_conf_cand(rs, name, want, dot, &cm, &cx, &cc, n)
         } else {
             self.tc_pick_value_cand(rs, name, want, &cm, &cx, &cc, n)
         };
@@ -13514,6 +13516,7 @@ extend<'a> TypeChecker<'a> {
         recv: TypeId,
         name: tok::Span,
         want: TypeId,
+        dot: i32,
         cm: &Cands,
         cx: &Cands,
         cc: &CandTys,
@@ -13548,9 +13551,10 @@ extend<'a> TypeChecker<'a> {
             for i in 0..n {
                 let c = cm[i];
                 let skip = (unsafe (*self.mod_ast(c.module)).ext(c.node).function.params.len) as i32 - nargs;
-                // Only a `self` parameter is the receiver the call does not list: an associated
-                // function takes exactly the call's arguments (`V::new(1, 2)` against `new(x, y, z)`).
-                if skip != 0 && skip != 1 || skip == 1 && !unsafe (*self.package).self_first(c) {
+                // A dot-call (`dot == 1`: `v.m(..)`) always binds `self` (`skip == 1`); a path call
+                // (`dot == 0`: `T::m(..)`) lists every parameter explicitly (`skip == 0`); `dot < 0`
+                // accepts either (bound-conformance disambiguation).
+                if skip != 0 && skip != 1 || skip == 1 && !unsafe (*self.package).self_first(c) || dot == 1 && skip != 1 || dot == 0 && skip != 0 {
                     continue;
                 }
                 let sc = self.tc_score_candidate(recv, c, cc[i], skip, &at_[0], &lc[0], npeek as i32);
@@ -15180,7 +15184,7 @@ extend<'a> TypeChecker<'a> {
         if n < 2 {
             return TYPE_NONE;
         }
-        let k = self.tc_pick_conf_cand(pty, name, want, &cm, &cm, &cc, n);
+        let k = self.tc_pick_conf_cand(pty, name, want, -1, &cm, &cm, &cc, n);
         return if k == TC_MAX_CANDIDATES {
             TYPE_ERROR
         } else {
@@ -22373,7 +22377,14 @@ extend<'a> TypeChecker<'a> {
                 return self.ast_list_mentions_name(ia, im, n.as_data.array_literal.elements, name, depth + 1);
             },
             NODE_STRUCT_INITIALIZER => {
-                return self.ast_list_mentions_name(ia, im, n.as_data.struct_initializer.fields, name, depth + 1);
+                let si = n.as_data.struct_initializer;
+                return self.ast_list_mentions_name(ia, im, si.fields, name, depth + 1) || si.base != NODE_NONE && self.ast_mentions_name(
+                    ia,
+                    im,
+                    si.base,
+                    name,
+                    depth + 1,
+                );
             },
             NODE_FIELD_INITIALIZER => {
                 return self.ast_mentions_name(ia, im, n.as_data.field_initializer.value, name, depth + 1);
@@ -25034,7 +25045,13 @@ extend TypeChecker {
             }
             let mut ka = Tys8 {};
             let kn = self.tc_ext_bind(h.m, h.node, ty, &mut ka[0]);
-            if kn >= 0 && (wn == 0 || self.tc_conf_args_match(h.m, h.node, iface, &mut ka, kn, ty, wa, wn)) {
+            if kn >= 0 && (wn == 0 || self.tc_conf_args_match(h.m, h.node, iface, &mut ka, kn, ty, wa, wn) && self.ext_bounds_hold(
+                h.m,
+                h.node,
+                &ka[0],
+                kn,
+                0,
+            )) {
                 return true;
             }
         }
@@ -26861,10 +26878,59 @@ extend TypeChecker {
         return self.fmt_close(id, mark, tail);
     }
 
-    fn tc_check_assert(self: &mut Self, id: NodeId, kind: i32) TypeId {
+    fn tc_check_assert(self: &mut Self, id: NodeId, kind: i32, want: TypeId) TypeId {
         let a = self.cur_ast();
         let args = unsafe (*a).at_const(id).as_data.call.args;
         let sp = unsafe (*a).at_const(id).span;
+        if kind == 4 {
+            if args.len != 1 {
+                self.errors.emit_span(
+                    dc::ASSERT_TAKES_CONDITION_OPTIONAL_STR_MESSAGE,
+                    sp,
+                    format("'assert_no_alloc' takes exactly one argument"),
+                );
+                for i in 0..args.len {
+                    self.check_expr(unsafe (*a).list(args)[i as usize]);
+                }
+                return Ast::builtin(BuiltinType::BT_VOID);
+            }
+            let en = unsafe (*a).list(args)[0];
+            let et = self.check_expr_w(en, want);
+            if !untyped(want) && !untyped(et) && et != want && self.compatible(want, en) {
+                return want;
+            }
+            return et;
+        }
+        if kind == 5 {
+            if args.len != 2 {
+                self.errors.emit_span(
+                    dc::TAKES_EXACTLY_TWO_ARGUMENTS,
+                    sp,
+                    format("'assert_allocs' takes exactly two arguments"),
+                );
+                for i in 0..args.len {
+                    self.check_expr(unsafe (*a).list(args)[i as usize]);
+                }
+                return Ast::builtin(BuiltinType::BT_VOID);
+            }
+            let max_node = unsafe (*a).list(args)[0];
+            let u64_ty = Ast::builtin(BuiltinType::BT_U64);
+            let mt = self.check_expr_w(max_node, u64_ty);
+            if !untyped(mt) {
+                let mbase = self.strip(mt);
+                let my = *self.type_at(mbase);
+                let is_usize = my.kind == TypeKind::TYPE_BUILTIN && unsafe my.as_data.builtin == BuiltinType::BT_USIZE;
+                if !is_usize && !self.compatible(u64_ty, max_node) {
+                    self.err_mismatch(max_node, u64_ty);
+                }
+            }
+            let en = unsafe (*a).list(args)[1];
+            let et = self.check_expr_w(en, want);
+            if !untyped(want) && !untyped(et) && et != want && self.compatible(want, en) {
+                return want;
+            }
+            return et;
+        }
         if kind == 1 {
             if args.len < 1 || args.len > 2 {
                 self.errors.emit_span(
@@ -28377,9 +28443,13 @@ extend TypeChecker {
                     akind = 2;
                 } else if span_is(self.mod_src(ad.module), anm, "assert_ne") {
                     akind = 3;
+                } else if span_is(self.mod_src(ad.module), anm, "assert_no_alloc") {
+                    akind = 4;
+                } else if span_is(self.mod_src(ad.module), anm, "assert_allocs") {
+                    akind = 5;
                 }
                 if akind != 0 {
-                    return self.tc_check_assert(id, akind);
+                    return self.tc_check_assert(id, akind, want);
                 }
                 if span_is(self.mod_src(ad.module), anm, "format") {
                     return self.tc_check_format_p(id, 0);
@@ -32496,7 +32566,7 @@ extend TypeChecker {
             &mut cands,
         ) > 1);
         let mut method = if picked {
-            self.tc_pick_conf_method(precv, bmod, bdecl, mname, expected, self.tc_is_callee(id), &mut pconf)
+            self.tc_pick_conf_method(precv, bmod, bdecl, mname, expected, self.tc_is_callee(id), 0, &mut pconf)
         } else {
             self.find_method(bmod, bdecl, mname)
         };
@@ -32639,6 +32709,8 @@ extend TypeChecker {
     fn check_struct_init(self: &mut Self, id: NodeId, expected: TypeId) TypeId {
         let a = self.cur_ast();
         let stn = unsafe (*a).at_const(id).as_data.struct_initializer.ty;
+        let base = unsafe (*a).at_const(id).as_data.struct_initializer.base;
+        let mut base_checked = false;
         // A generic struct (or generic alias) named without type arguments takes its instance the way
         // a generic call does: an expected instance of the same struct, else the field values, then
         // the defaults. `inferred`: the field values are already checked (and unknown fields reported).
@@ -32664,8 +32736,14 @@ extend TypeChecker {
         } else if self.tc_open_generic_struct(sty) {
             if self.tc_instance_of(expected, self.type_at(sty).module, self.type_at(sty).as_data.decl) {
                 sty = expected;
+            } else if base != NODE_NONE {
+                let bty = self.check_expr(base);
+                base_checked = true;
+                if self.tc_instance_of(bty, self.type_at(sty).module, self.type_at(sty).as_data.decl) {
+                    sty = bty;
+                }
             }
-            if sty != expected {
+            if sty != expected && !base_checked {
                 inferred = true;
                 let y = *self.type_at(sty);
                 let gens = unsafe (*self.mod_ast(y.module)).ext(y.as_data.decl).aggregate.generics;
@@ -32870,6 +32948,36 @@ extend TypeChecker {
             self.lt_env.truncate(fm2);
         }
         self.lt_env.truncate(fm);
+        if base != NODE_NONE {
+            let mut is_plain_struct = decl != NODE_NONE && variant == NODE_NONE;
+            if is_plain_struct {
+                let da_b = self.mod_ast(smod);
+                is_plain_struct = unsafe (*da_b).at_const(decl).kind == NodeKind::NODE_STRUCT && !unsafe (*da_b).ext(
+                    decl,
+                ).aggregate.is_union;
+            }
+            if !is_plain_struct && sty != TYPE_ERROR && sty != TYPE_NONE {
+                self.errors.emit_span(
+                    dc::STRUCT_LITERAL_NEEDS_STRUCT_UNION_ENUM,
+                    unsafe (*a).at_const(base).span,
+                    format("struct update '..' is only supported on structs"),
+                );
+            } else if is_plain_struct && self.tc_free_extend(smod, decl).node != NODE_NONE {
+                self.errors.emit_span(
+                    dc::STRUCT_LITERAL_NEEDS_STRUCT_UNION_ENUM,
+                    unsafe (*a).at_const(base).span,
+                    format("cannot use struct update '..' on a type with a custom Free implementation"),
+                );
+            }
+            let bty = if base_checked {
+                unsafe (*a).type_of(base)
+            } else {
+                self.check_expr_w(base, sty)
+            };
+            if is_plain_struct && !untyped(bty) && !untyped(sty) && !self.compatible(sty, base) {
+                self.err_mismatch(base, sty);
+            }
+        }
         if decl != NODE_NONE && sty != TYPE_ERROR {
             self.tc_omitted_fields(id, smod, decl, variant, &gp[0], &ga[0], gn);
         }
@@ -32899,6 +33007,7 @@ extend TypeChecker {
             unsafe (*da).ext(decl).aggregate.members
         };
         let fields = unsafe (*a).at_const(id).as_data.struct_initializer.fields;
+        let base = unsafe (*a).at_const(id).as_data.struct_initializer.base;
         let zeroable = self.tc_zeroable(m, decl, ga, gn);
         for j in 0..members.len {
             let mid = unsafe (*da).list(members)[j as usize];
@@ -32922,6 +33031,21 @@ extend TypeChecker {
                 m,
                 mn.as_data.field.vis,
             );
+            if base != NODE_NONE {
+                if writable {
+                    continue;
+                }
+                let nm = unsafe (*da).at_const(mn.as_data.field.name).as_data.name.text;
+                self.errors.emit_span(
+                    dc::MISSING_FIELD_OMITTED_FIELD_ZERO_FILLED,
+                    unsafe (*a).at_const(id).span,
+                    format(
+                        "cannot copy field '{}' in struct update: field is not writable here",
+                        diag::span_str(self.mod_src(m), nm.start, nm.end),
+                    ),
+                );
+                continue;
+            }
             if (writable || zeroable || variant != NODE_NONE) && self.tc_zero_ok(ft, 0) {
                 continue;
             }
@@ -33363,6 +33487,9 @@ extend TypeChecker {
             let arm = unsafe (*a).at_const(unsafe (*a).list(arms)[i as usize]).as_data.match_arm;
             if i != 0 && !cx.arm_reachable(arm.pattern, i) {
                 let psp = unsafe (*a).at_const(arm.pattern).span;
+                if psp.end == psp.start {
+                    continue;
+                }
                 self.errors.warn_span(
                     dc::UNREACHABLE_ARM_PREVIOUS_ARM_MATCHES_EVERY,
                     psp,
@@ -34197,13 +34324,32 @@ extend TypeChecker {
         let sv = unsafe (*a).at_const(id).as_data.match_expr.value;
         let scrut = self.tc_unpat(sv, self.check_expr(sv));
         let arms = unsafe (*a).at_const(id).as_data.match_expr.arms;
+        let mut match_ty = scrut;
+        let scrut_base = self.strip(scrut);
+        let mut mv = MatchViewUse {};
+        if !untyped(scrut_base) && self.tc_resolve_match_view(scrut_base, &mut mv) && mv.view_ty != scrut_base {
+            let mut need_view = false;
+            for i in 0..arms.len {
+                let aid = unsafe (*a).list(arms)[i as usize];
+                let arm = unsafe (*a).at_const(aid).as_data.match_arm;
+                if self.tc_pat_needs_view(arm.pattern, scrut_base, mv.view_ty) > 0 {
+                    need_view = true;
+                    break;
+                }
+            }
+            if need_view {
+                mv.node = id;
+                unsafe (*a).set_match_view(mv);
+                match_ty = mv.view_ty;
+            }
+        }
         let mut first = true;
         let mut result = TYPE_NONE;
         let mut lits = false;
         for i in 0..arms.len {
             let aid = unsafe (*a).list(arms)[i as usize];
             let arm = unsafe (*a).at_const(aid).as_data.match_arm;
-            self.check_pattern(arm.pattern, scrut, 0);
+            self.check_pattern(arm.pattern, match_ty, 0);
             self.tc_profile_check(unsafe (*a).at_const(id).as_data.match_expr.value, arm.pattern);
             let g = self.check_expr(arm.guard);
             if arm.guard != NODE_NONE && !untyped(g) && !self.is_bool(g) {
@@ -34281,8 +34427,8 @@ extend TypeChecker {
                 }
             }
         }
-        self.check_match_exhaustive(id, scrut);
-        if self.lint && !untyped(scrut) {
+        self.check_match_exhaustive(id, match_ty);
+        if self.lint && !untyped(match_ty) {
             self.lint_unreachable_arms(id);
         }
         if stmt {
@@ -38534,6 +38680,29 @@ extend TypeChecker {
                 self.check_return(id);
             },
             NODE_DEFER | NODE_EXPRESSION_STATEMENT => {
+                if nk == NodeKind::NODE_DEFER && unsafe (*a).at_const(id).as_data.single.mode != DEFER_ALWAYS {
+                    let mut fnret: TypeId = TYPE_NONE;
+                    if self.icx.current_returns.len == 1 {
+                        let r0 = unsafe (*self.cur_ast()).list(self.icx.current_returns)[0];
+                        fnret = self.resolve_type(unsafe (*self.cur_ast()).slot_type_node(r0));
+                    }
+                    let frs = pick(fnret != TYPE_NONE, self.strip(fnret), TYPE_NONE);
+                    let mut fa = Tys8 {};
+                    let is_opt = frs != TYPE_NONE && self.prelude_instance_args_hit(frs, self.ph_option, &mut fa[0], 2) >= 0;
+                    let is_res = !is_opt && frs != TYPE_NONE && self.prelude_instance_args_hit(
+                        frs,
+                        self.ph_result,
+                        &mut fa[0],
+                        2,
+                    ) >= 0;
+                    if !is_opt && !is_res {
+                        self.errors.emit_span(
+                            dc::RESULT_REQUIRES_FUNCTION_RETURN_RESULT,
+                            unsafe (*a).at_const(id).span,
+                            format("'defer(ok)' and 'defer(err)' require a function returning 'Result' or 'Option'"),
+                        );
+                    }
+                }
                 // A deferred call drops its results as a statement does.
                 let v = unsafe (*a).at_const(id).as_data.single.value;
                 let mok = replace(&mut self.icx.mret_ok, self.unsafe_core(v));
@@ -38669,7 +38838,7 @@ extend TypeChecker {
             }
             return self.tc_type_is_free(unsafe (*self.cur_ast()).type_of(id));
         }
-        if n.kind != NodeKind::NODE_PATTERN_STRUCT && n.kind != NodeKind::NODE_PATTERN_TUPLE && n.kind != NodeKind::NODE_PATTERN_FIELD && n.kind != NodeKind::NODE_PATTERN_NAME {
+        if n.kind != NodeKind::NODE_PATTERN_STRUCT && n.kind != NodeKind::NODE_PATTERN_TUPLE && n.kind != NodeKind::NODE_PATTERN_SLICE && n.kind != NodeKind::NODE_PATTERN_FIELD && n.kind != NodeKind::NODE_PATTERN_NAME {
             return false;
         }
         if n.kind == NodeKind::NODE_PATTERN_NAME && self.tc_type_is_free(unsafe (*self.cur_ast()).type_of(id)) {
@@ -38689,14 +38858,432 @@ extend TypeChecker {
         return false;
     }
 
+    // Find the first conformance `extend` of concrete type `base` to `iface` whose bounds hold,
+    // writing its module into `imod` and its bound extend arguments into `ea[0..en]`.
+    fn tc_find_concrete_conf(
+        self: &mut Self,
+        base: TypeId,
+        iface: DefId,
+        imod: &mut ModuleId,
+        ea: &mut Tys8,
+        en: &mut i32,
+    ) NodeId {
+        if base == TYPE_NONE || base == TYPE_ERROR || iface.node == NODE_NONE {
+            return NODE_NONE;
+        }
+        let y = *self.type_at(base);
+        let mut tmod: ModuleId = 0;
+        let mut tdecl = NODE_NONE;
+        let mut iargs = Tys8 {};
+        let mut in2: i32 = 0;
+        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
+            tmod = y.module;
+            tdecl = y.as_data.decl;
+        } else if y.kind == TypeKind::TYPE_INSTANCE || y.is_vec() {
+            let mut inst = TyInstance {};
+            let _ = unsafe (*self.cur_ast()).targs_of(base, &mut inst);
+            tmod = inst.module;
+            tdecl = inst.decl;
+            while in2 < inst.n as i32 && in2 < 8 {
+                iargs[in2 as usize] = unsafe inst.args[in2 as usize];
+                in2 += 1;
+            }
+        } else if y.kind == TypeKind::TYPE_BUILTIN {
+            tmod = unsafe (*self.package).core_module;
+            tdecl = unsafe (*self.package).builtin_decl(y.as_data.builtin);
+        } else {
+            return NODE_NONE;
+        }
+        if tdecl == NODE_NONE {
+            return NODE_NONE;
+        }
+        let mut k: i32 = 0;
+        while k < TC_MAX_CANDIDATES as i32 {
+            let mut m2: ModuleId = 0;
+            let mut ea2 = Tys8 {};
+            let mut en2: i32 = 0;
+            let nx = self.tc_conform_ext_args(
+                tmod,
+                tdecl,
+                iface,
+                &iargs[0],
+                in2,
+                base,
+                null,
+                0,
+                k,
+                &mut m2,
+                &mut ea2,
+                &mut en2,
+            );
+            if nx == NODE_NONE {
+                break;
+            }
+            if self.ext_bounds_hold(m2, nx, &ea2[0], en2, 1) {
+                *imod = m2;
+                *ea = ea2;
+                *en = en2;
+                return nx;
+            }
+            k += 1;
+        }
+        return NODE_NONE;
+    }
+
+    // Resolve `SeqIndex<T, S>` (`Index<T, S> + Len`) on stripped type `base` (concrete or generic).
+    fn tc_resolve_seq_index(self: &mut Self, base: TypeId, out: &mut SeqPatUse) bool {
+        if untyped(base) {
+            return false;
+        }
+        let h_idx = unsafe (*self.package).prelude_lookup("Index", true);
+        let h_len = unsafe (*self.package).prelude_lookup("Len", true);
+        if h_idx.node == NODE_NONE || h_len.node == NODE_NONE {
+            return false;
+        }
+        let idx_iface = DefId { module: h_idx.mid, node: h_idx.node };
+        let len_iface = DefId { module: h_len.mid, node: h_len.node };
+        let range_ty = self.prelude_range_type(Ast::builtin(BuiltinType::BT_USIZE));
+        let by = *self.type_at(base);
+        if by.kind == TypeKind::TYPE_GENERIC {
+            let mut bs = BoundArr8 {};
+            let nb = self.collect_param_bounds_full(by.module, by.as_data.decl, &mut bs[0], 8);
+            let mut len_md = DefId { module: 0, node: NODE_NONE };
+            let mut index_md = DefId { module: 0, node: NODE_NONE };
+            let mut range_md = DefId { module: 0, node: NODE_NONE };
+            let mut ga = Tys8 {};
+            let mut gn: i32 = -1;
+            for b in 0..nb {
+                let bi = bs[b as usize].iface;
+                if len_md.node == NODE_NONE {
+                    let lm = self.find_interface_method(bi.module, bi.node, "len", 0);
+                    if lm.node != NODE_NONE {
+                        let li = DefId {
+                            module: lm.module,
+                            node: self.enclosing(lm.module, lm.node, NodeKind::NODE_INTERFACE),
+                        };
+                        if li.module == len_iface.module && li.node == len_iface.node {
+                            len_md = lm;
+                        }
+                    }
+                }
+                if index_md.node == NODE_NONE {
+                    let im = self.find_interface_method(bi.module, bi.node, "index", 0);
+                    let rm = self.find_interface_method(bi.module, bi.node, "index_range", 0);
+                    if im.node != NODE_NONE && rm.node != NODE_NONE {
+                        let ii = DefId {
+                            module: im.module,
+                            node: self.enclosing(im.module, im.node, NodeKind::NODE_INTERFACE),
+                        };
+                        if ii.module == idx_iface.module && ii.node == idx_iface.node {
+                            let n2 = self.tc_super_args(
+                                bi,
+                                &bs[b as usize].args[0],
+                                bs[b as usize].n,
+                                base,
+                                idx_iface,
+                                &mut ga[0],
+                                0,
+                            );
+                            if n2 == 2 {
+                                index_md = im;
+                                range_md = rm;
+                                gn = n2;
+                            }
+                        }
+                    }
+                }
+            }
+            if len_md.node == NODE_NONE || index_md.node == NODE_NONE || range_md.node == NODE_NONE || gn != 2 {
+                return false;
+            }
+            let bc = unsafe (*self.cur_ast()).intern_dyn(
+                idx_iface.module,
+                idx_iface.node,
+                &ga[0],
+                2,
+                TypeQualifier::TYPE_QUAL_NONE as u8,
+            );
+            *out = SeqPatUse {
+                node: NODE_NONE,
+                recv_ty: base,
+                elem_ty: ga[0],
+                rest_ty: ga[1],
+                range_ty: range_ty,
+                index_bc: bc,
+                len_md: len_md,
+                index_md: index_md,
+                range_md: range_md,
+            };
+            return true;
+        }
+        let mut lmod: ModuleId = 0;
+        let mut lea = Tys8 {};
+        let mut len_n: i32 = 0;
+        let lext = self.tc_find_concrete_conf(base, len_iface, &mut lmod, &mut lea, &mut len_n);
+        let len_md = if lext != NODE_NONE {
+            self.tc_ext_method(DefId { module: lmod, node: lext }, "len")
+        } else {
+            self.tc_blanket_iface_method(base, len_iface, "len")
+        };
+        if len_md.node == NODE_NONE {
+            return false;
+        }
+        let mut imod: ModuleId = 0;
+        let mut iea = Tys8 {};
+        let mut ien: i32 = 0;
+        let iext = self.tc_find_concrete_conf(base, idx_iface, &mut imod, &mut iea, &mut ien);
+        if iext == NODE_NONE {
+            return false;
+        }
+        let index_md = self.tc_ext_method(DefId { module: imod, node: iext }, "index");
+        let range_md = self.tc_ext_method(DefId { module: imod, node: iext }, "index_range");
+        if index_md.node == NODE_NONE || range_md.node == NODE_NONE {
+            return false;
+        }
+        let ia = self.mod_ast(imod);
+        let itn = unsafe (*ia).ext(iext).extend_def.interface_type;
+        let mut ca = Tys8 {};
+        let cn = self.tc_path_args(imod, itn, idx_iface, &mut ca[0]) as i32;
+        if cn != 2 {
+            return false;
+        }
+        let gens = unsafe (*ia).ext(iext).extend_def.generics;
+        let mut ps = Defs8 {};
+        let mut pa = Tys8 {};
+        let mut np: i32 = 0;
+        while np < ien && np as u32 < gens.len && np < 7 {
+            ps[np as usize] = DefId { module: imod, node: unsafe (*ia).list(gens)[np as usize] };
+            pa[np as usize] = iea[np as usize];
+            np += 1;
+        }
+        ps[np as usize] = idx_iface;
+        pa[np as usize] = base;
+        np += 1;
+        let elem_ty = self.subst_nested(ca[0], &ps[0], &pa[0], np);
+        let rest_ty = self.subst_nested(ca[1], &ps[0], &pa[0], np);
+        if untyped(elem_ty) || untyped(rest_ty) {
+            return false;
+        }
+        self.tc_mark_method_used(len_md);
+        self.tc_mark_method_used(index_md);
+        self.tc_mark_method_used(range_md);
+        *out = SeqPatUse {
+            node: NODE_NONE,
+            recv_ty: base,
+            elem_ty: elem_ty,
+            rest_ty: rest_ty,
+            range_ty: range_ty,
+            index_bc: TYPE_NONE,
+            len_md: len_md,
+            index_md: index_md,
+            range_md: range_md,
+        };
+        return true;
+    }
+
+    // Resolve `MatchView` on stripped type `base` (concrete or generic).
+    fn tc_resolve_match_view(self: &mut Self, base: TypeId, out: &mut MatchViewUse) bool {
+        if untyped(base) {
+            return false;
+        }
+        let h_mv = unsafe (*self.package).prelude_lookup("MatchView", true);
+        if h_mv.node == NODE_NONE {
+            return false;
+        }
+        let mv_iface = DefId { module: h_mv.mid, node: h_mv.node };
+        let ad = self.tc_find_assoc_decl(mv_iface, "View", 0);
+        let vm = self.find_interface_method(mv_iface.module, mv_iface.node, "view", 0);
+        if ad.node == NODE_NONE || vm.node == NODE_NONE {
+            return false;
+        }
+        let by = *self.type_at(base);
+        if by.kind == TypeKind::TYPE_GENERIC {
+            if !self.tc_param_entails(by.module, by.as_data.decl, mv_iface, null, 0) {
+                return false;
+            }
+            let view_ty = self.tc_assoc_make(ad.module, ad.node, &base, 1);
+            if untyped(view_ty) {
+                return false;
+            }
+            *out = MatchViewUse { node: NODE_NONE, recv_ty: base, view_ty: view_ty, view_md: vm };
+            return true;
+        }
+        let mut mmod: ModuleId = 0;
+        let mut mea = Tys8 {};
+        let mut men: i32 = 0;
+        let mext = self.tc_find_concrete_conf(base, mv_iface, &mut mmod, &mut mea, &mut men);
+        if mext == NODE_NONE {
+            return false;
+        }
+        let view_md = self.tc_ext_method(DefId { module: mmod, node: mext }, "view");
+        let view_ty = self.tc_assoc_norm(ad.module, ad.node, &base, 1);
+        if view_md.node == NODE_NONE || untyped(view_ty) {
+            return false;
+        }
+        self.tc_mark_method_used(view_md);
+        *out = MatchViewUse { node: NODE_NONE, recv_ty: base, view_ty: view_ty, view_md: view_md };
+        return true;
+    }
+
+    // Decide whether pattern `pid` against `base` (which implements `MatchView<View = view_ty>`)
+    // needs to view through `MatchView`: `1` = needs view, `-1` = matches `base` directly, `0` = neutral.
+    fn tc_pat_needs_view(self: &mut Self, pid: NodeId, base: TypeId, view_ty: TypeId) i32 {
+        if pid == NODE_NONE {
+            return 0;
+        }
+        let a = self.cur_ast();
+        let n = *unsafe (*a).at_const(pid);
+        if n.kind == NodeKind::NODE_PATTERN_WILDCARD || n.kind == NodeKind::NODE_IDENTIFIER {
+            return 0;
+        }
+        if n.kind == NodeKind::NODE_PATTERN_OR {
+            let cs = n.as_data.pattern.children;
+            let mut saw_direct = false;
+            for i in 0..cs.len {
+                let r = self.tc_pat_needs_view(unsafe (*a).list(cs)[i as usize], base, view_ty);
+                if r > 0 {
+                    return 1;
+                }
+                if r < 0 {
+                    saw_direct = true;
+                }
+            }
+            return pick(saw_direct, -1, 0);
+        }
+        let mut bmod: ModuleId = 0;
+        let mut bdecl = NODE_NONE;
+        let bagg = self.aggregate_decl(base, &mut bmod, &mut bdecl);
+        let base_is_enum = bagg && unsafe (*self.mod_ast(bmod)).at_const(bdecl).kind == NodeKind::NODE_ENUM;
+        let base_is_struct = bagg && unsafe (*self.mod_ast(bmod)).at_const(bdecl).kind == NodeKind::NODE_STRUCT;
+        if n.kind == NodeKind::NODE_PATTERN_NAME {
+            if n.as_data.pattern.children.len != 0 {
+                return self.tc_pat_needs_view(unsafe (*a).list(n.as_data.pattern.children)[0], base, view_ty);
+            }
+            let nameId = n.as_data.pattern.name;
+            if base_is_enum {
+                let v = self.find_member(bmod, bdecl, self.name_span(nameId));
+                if v != NODE_NONE && unsafe (*self.mod_ast(bmod)).at_const(v).kind == NodeKind::NODE_VARIANT && unsafe (*self.mod_ast(
+                    bmod,
+                )).at_const(v).as_data.variant.payload.len == 0 {
+                    return -1;
+                }
+            }
+            let mut vmod: ModuleId = 0;
+            let mut vdecl = NODE_NONE;
+            if self.aggregate_decl(self.strip(view_ty), &mut vmod, &mut vdecl) && unsafe (*self.mod_ast(vmod)).at_const(
+                vdecl,
+            ).kind == NodeKind::NODE_ENUM {
+                let v = self.find_member(vmod, vdecl, self.name_span(nameId));
+                if v != NODE_NONE && unsafe (*self.mod_ast(vmod)).at_const(v).kind == NodeKind::NODE_VARIANT && unsafe (*self.mod_ast(
+                    vmod,
+                )).at_const(v).as_data.variant.payload.len == 0 {
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        if n.kind == NodeKind::NODE_PATTERN_STRUCT {
+            let nameId = n.as_data.pattern.name;
+            if base_is_enum && nameId != NODE_NONE {
+                let v = self.find_member(bmod, bdecl, self.name_span(nameId));
+                if v != NODE_NONE && unsafe (*self.mod_ast(bmod)).at_const(v).kind == NodeKind::NODE_VARIANT {
+                    return -1;
+                }
+            }
+            if base_is_struct {
+                if nameId == NODE_NONE {
+                    return -1;
+                }
+                let bn = unsafe (*self.mod_ast(bmod)).at_const(unsafe (*self.mod_ast(bmod)).ext_name(bdecl)).as_data.name.text;
+                if spans_eq2(self.source, self.name_span(nameId), self.mod_src(bmod), bn) {
+                    return -1;
+                }
+            }
+            return 1;
+        }
+        if n.kind == NodeKind::NODE_PATTERN_TUPLE {
+            let pd = n.as_data.pattern;
+            if pd.name == NODE_NONE && pd.children.len == 1 {
+                return self.tc_pat_needs_view(unsafe (*a).list(pd.children)[0], base, view_ty);
+            }
+            if pd.name != NODE_NONE {
+                if base_is_enum {
+                    let v = self.find_member(bmod, bdecl, self.name_span(pd.name));
+                    if v != NODE_NONE && unsafe (*self.mod_ast(bmod)).at_const(v).kind == NodeKind::NODE_VARIANT {
+                        return -1;
+                    }
+                }
+                return 1;
+            }
+            // Bare tuple pattern `(a, b)`: direct iff `base` is a prelude tuple.
+            let mut ta = Tys8 {};
+            if self.tuple_args_of(base, &mut ta[0], 8) > 0 {
+                return -1;
+            }
+            return 1;
+        }
+        if n.kind == NodeKind::NODE_PATTERN_SLICE {
+            if self.type_at(base).kind == TypeKind::TYPE_ARRAY {
+                return -1;
+            }
+            let mut spu = SeqPatUse {};
+            if self.tc_resolve_seq_index(base, &mut spu) {
+                return -1;
+            }
+            return 1;
+        }
+        if n.kind == NodeKind::NODE_PATTERN_LITERAL {
+            let e = n.as_data.single.value;
+            let en = *unsafe (*a).at_const(e);
+            if en.kind == NodeKind::NODE_MEMBER {
+                let mut hd = DefId { module: 0, node: NODE_NONE };
+                let vp = self.tc_value_path(self.cur_module(), e, &mut hd);
+                if vp.node != NODE_NONE && unsafe (*self.mod_ast(vp.module)).at_const(vp.node).kind == NodeKind::NODE_VARIANT {
+                    if base_is_enum && vp.module == bmod && self.enclosing(vp.module, vp.node, NodeKind::NODE_ENUM) == bdecl {
+                        return -1;
+                    }
+                    return 1;
+                }
+            }
+            let bk = self.type_at(base).kind;
+            if bk == TypeKind::TYPE_BUILTIN || bagg && bmod == self.ph_str.mid && bdecl == self.ph_str.node {
+                return -1;
+            }
+            return 1;
+        }
+        if n.kind == NodeKind::NODE_PATTERN_RANGE {
+            if self.type_at(base).kind == TypeKind::TYPE_BUILTIN {
+                return -1;
+            }
+            return 1;
+        }
+        return 0;
+    }
+
     fn check_pattern_inner(self: &mut Self, id: NodeId, expected: TypeId, mode: i32) {
         let a = self.cur_ast();
         let nk = unsafe (*a).at_const(id).kind;
+        // Nested `MatchView`: if `expected`'s base type implements `MatchView` and this sub-pattern
+        // does not match it directly, view through `MatchView::view(&v)` and check against `Self::View`.
+        let exp_base = self.strip(expected);
+        if !untyped(exp_base) && unsafe (*a).match_view_of(id) == null {
+            let mut mv = MatchViewUse {};
+            if self.tc_resolve_match_view(exp_base, &mut mv) && mv.view_ty != exp_base && self.tc_pat_needs_view(
+                id,
+                exp_base,
+                mv.view_ty,
+            ) > 0 {
+                mv.node = id;
+                unsafe (*a).set_match_view(mv);
+                self.check_pattern_inner(id, mv.view_ty, 0);
+                return;
+            }
+        }
         let mut bind_ref = mode;
         let paren = nk == NodeKind::NODE_PATTERN_TUPLE && unsafe (*a).at_const(id).as_data.pattern.name == NODE_NONE && unsafe (*a).at_const(
             id,
         ).as_data.pattern.children.len == 1;
-        if nk == NodeKind::NODE_PATTERN_STRUCT || nk == NodeKind::NODE_PATTERN_TUPLE && !paren {
+        if nk == NodeKind::NODE_PATTERN_STRUCT || nk == NodeKind::NODE_PATTERN_SLICE || nk == NodeKind::NODE_PATTERN_TUPLE && !paren {
             let mut y = *self.type_at(expected);
             while y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
                 if bind_ref != 1 {
@@ -38949,6 +39536,97 @@ extend TypeChecker {
                     );
                 }
                 self.check_pattern(unsafe (*self.cur_ast()).list(children)[i as usize], pt, bind_ref);
+            }
+        } else if nk == NodeKind::NODE_PATTERN_SLICE {
+            unsafe (*self.cur_ast()).set_type(id, expected);
+            let base = self.strip(expected);
+            let mut elem = TYPE_NONE;
+            let mut fixed_len: i64 = -1;
+            let mut rest_ty = TYPE_NONE;
+            let mut elem_bind = bind_ref;
+            if base != TYPE_NONE && base != TYPE_ERROR {
+                let by = *self.type_at(base);
+                if by.kind == TypeKind::TYPE_ARRAY {
+                    elem = by.as_data.arr.elem;
+                    fixed_len = by.as_data.arr.len;
+                    rest_ty = self.prelude_slice_type(elem, bind_ref == 2);
+                } else {
+                    let mut spu = SeqPatUse {};
+                    if self.tc_resolve_seq_index(base, &mut spu) {
+                        spu.node = id;
+                        unsafe (*self.cur_ast()).set_seq_pat(spu);
+                        elem = spu.elem_ty;
+                        rest_ty = spu.rest_ty;
+                        // `Index::index(&self, i)` yields `&T`: copyable elements bind by value
+                        // unless already under a reference pattern; owning elements bind as `&T`.
+                        let ey = *self.type_at(elem);
+                        let elem_owns = elem != TYPE_NONE && elem != TYPE_ERROR && ey.kind != TypeKind::TYPE_REFERENCE && ey.kind != TypeKind::TYPE_POINTER && self.tc_type_is_free(
+                            elem,
+                        );
+                        elem_bind = if bind_ref != 0 || elem_owns {
+                            1
+                        } else {
+                            0
+                        };
+                    } else {
+                        let ty_s = self.type_str(base);
+                        self.errors.emit_span(
+                            dc::MISMATCHED_TYPES_EXPECTED_FOUND,
+                            unsafe (*a).at_const(id).span,
+                            format(
+                                "slice pattern expects an array or a type implementing 'SeqIndex<T, S>', found '{}'",
+                                ty_s.as_str(),
+                            ),
+                        );
+                        elem = TYPE_ERROR;
+                        rest_ty = TYPE_ERROR;
+                    }
+                }
+            } else {
+                elem = base;
+                rest_ty = base;
+            }
+            let children = unsafe (*self.cur_ast()).at_const(id).as_data.pattern.children;
+            let mut n_elems: i64 = 0;
+            let mut has_rest = false;
+            for i in 0..children.len {
+                let cid = unsafe (*self.cur_ast()).list(children)[i as usize];
+                if unsafe (*self.cur_ast()).at_const(cid).kind == NodeKind::NODE_PATTERN_REST {
+                    has_rest = true;
+                } else {
+                    n_elems += 1;
+                }
+            }
+            if fixed_len >= 0 {
+                if !has_rest && n_elems != fixed_len {
+                    self.errors.emit_span(
+                        dc::MISMATCHED_TYPES_EXPECTED_FOUND,
+                        unsafe (*self.cur_ast()).at_const(id).span,
+                        format("array pattern has {} elements, expected {}", n_elems, fixed_len),
+                    );
+                } else if has_rest && n_elems > fixed_len {
+                    self.errors.emit_span(
+                        dc::MISMATCHED_TYPES_EXPECTED_FOUND,
+                        unsafe (*self.cur_ast()).at_const(id).span,
+                        format(
+                            "array pattern requires at least {} elements, but array has length {}",
+                            n_elems,
+                            fixed_len,
+                        ),
+                    );
+                }
+            }
+            for i in 0..children.len {
+                let cid = unsafe (*self.cur_ast()).list(children)[i as usize];
+                if unsafe (*self.cur_ast()).at_const(cid).kind == NodeKind::NODE_PATTERN_REST {
+                    unsafe (*self.cur_ast()).set_type(cid, rest_ty);
+                    let rpat = unsafe (*self.cur_ast()).at_const(cid).as_data.pattern.name;
+                    if rpat != NODE_NONE {
+                        self.check_pattern(rpat, rest_ty, 0);
+                    }
+                } else {
+                    self.check_pattern(cid, elem, elem_bind);
+                }
             }
         } else if nk == NodeKind::NODE_PATTERN_OR {
             let children = unsafe (*a).at_const(id).as_data.pattern.children;

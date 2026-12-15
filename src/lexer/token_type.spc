@@ -131,6 +131,8 @@ pub(package) enum TokenType {
     MatchertextEnd,
     // `==>`, implication: valid only in specifications.
     Implies,
+    // `|>`, left-associative pipe operator (`a |> f(b)` desugars to `f(a, b)` in HIR).
+    PipeGreater,
 }
 
 extend TokenType {

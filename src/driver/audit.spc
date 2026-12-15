@@ -398,6 +398,9 @@ extend AuditWalker<'_> {
             },
             NODE_STRUCT_INITIALIZER => {
                 self.walk_list(n.as_data.struct_initializer.fields, ctx, false);
+                if n.as_data.struct_initializer.base != ast::NODE_NONE {
+                    self.walk(n.as_data.struct_initializer.base, ctx, false);
+                }
             },
             NODE_FIELD_INITIALIZER => {
                 self.walk(n.as_data.field_initializer.value, ctx, false);

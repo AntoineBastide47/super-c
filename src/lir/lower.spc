@@ -9082,9 +9082,20 @@ extend Lower {
         if t.args_len == 4 {
             let l = b.constant(b.operand(b.oper_arg((t.args_start + 2) as usize)).data);
             let r = b.constant(b.operand(b.oper_arg((t.args_start + 3) as usize)).data);
-            push_src(src.slice(l.raw.start as usize, l.raw.end as usize), &mut head);
-            head.push_str(ast::pick(t.sw_len == 2, " == ", " != "));
-            push_src(src.slice(r.raw.start as usize, r.raw.end as usize), &mut head);
+            if t.sw_len == 4 || t.sw_len == 5 {
+                head.push_str("allocs(");
+                push_src(src.slice(l.raw.start as usize, l.raw.end as usize), &mut head);
+                if t.sw_len == 4 {
+                    head.push_str(") <= 0");
+                } else {
+                    head.push_str(") <= ");
+                    push_src(src.slice(r.raw.start as usize, r.raw.end as usize), &mut head);
+                }
+            } else {
+                push_src(src.slice(l.raw.start as usize, l.raw.end as usize), &mut head);
+                head.push_str(ast::pick(t.sw_len == 2, " == ", " != "));
+                push_src(src.slice(r.raw.start as usize, r.raw.end as usize), &mut head);
+            }
         } else {
             push_src(src.slice(t.span.start as usize, t.span.end as usize), &mut head);
         }

@@ -2033,6 +2033,14 @@ extend Resolver {
                     self.scope_exit();
                 }
             },
+            NODE_MATCHES => {
+                let arm = self.ast.at_const(id).as_data.match_arm;
+                self.resolve_expr(arm.body);
+                self.scope_enter();
+                self.resolve_pattern(arm.pattern);
+                self.resolve_expr(arm.guard);
+                self.scope_exit();
+            },
             NODE_WHILE => {
                 // `loop { .. }` as an expression.
                 let body = self.ast.at_const(id).as_data.while_stmt.body;
@@ -2058,6 +2066,9 @@ extend Resolver {
                 let si = self.ast.at_const(id).as_data.struct_initializer;
                 self.resolve_type_name(si.ty);
                 self.resolve_init_fields(si.fields);
+                if si.base != NODE_NONE {
+                    self.resolve_expr(si.base);
+                }
             },
             NODE_BLOCK => {
                 self.resolve_block(id);
@@ -2226,14 +2237,20 @@ extend Resolver {
                     self.resolve_pattern(s);
                 }
             },
-            NODE_PATTERN_TUPLE | NODE_PATTERN_STRUCT | NODE_PATTERN_FIELD => {
+            NODE_PATTERN_TUPLE | NODE_PATTERN_STRUCT | NODE_PATTERN_FIELD | NODE_PATTERN_SLICE => {
                 let children = self.ast.at_const(id).as_data.pattern.children;
-                if self.ast.at_const(id).kind != NodeKind::NODE_PATTERN_FIELD {
+                if self.ast.at_const(id).kind != NodeKind::NODE_PATTERN_FIELD && self.ast.at_const(id).kind != NodeKind::NODE_PATTERN_SLICE {
                     self.resolve_expr(self.ast.at_const(id).as_data.pattern.qual);
                 }
                 for i in 0..children.len {
                     let c = self.child(children, i);
                     self.resolve_pattern(c);
+                }
+            },
+            NODE_PATTERN_REST => {
+                let rpat = self.ast.at_const(id).as_data.pattern.name;
+                if rpat != NODE_NONE {
+                    self.resolve_pattern(rpat);
                 }
             },
             NODE_PATTERN_OR => {
@@ -2272,7 +2289,7 @@ extend Resolver {
             self.resolve_pattern_consts(n.as_data.pattern_range.end);
             return;
         }
-        if n.kind == NodeKind::NODE_PATTERN_NAME || n.kind == NodeKind::NODE_PATTERN_TUPLE || n.kind == NodeKind::NODE_PATTERN_STRUCT || n.kind == NodeKind::NODE_PATTERN_FIELD || n.kind == NodeKind::NODE_PATTERN_OR {
+        if n.kind == NodeKind::NODE_PATTERN_NAME || n.kind == NodeKind::NODE_PATTERN_TUPLE || n.kind == NodeKind::NODE_PATTERN_STRUCT || n.kind == NodeKind::NODE_PATTERN_FIELD || n.kind == NodeKind::NODE_PATTERN_OR || n.kind == NodeKind::NODE_PATTERN_SLICE {
             if n.kind == NodeKind::NODE_PATTERN_TUPLE || n.kind == NodeKind::NODE_PATTERN_STRUCT {
                 self.resolve_expr(n.as_data.pattern.qual);
             }

@@ -98,6 +98,16 @@ thread_safety = "Pure functions."
 blocking = "Never blocks."
 errors = "Ill-formed UTF-8 returns its byte offset, an unpaired surrogate its unit offset, a short buffer `BufferTooSmall`; the output keeps its previous contents. No panic."
 
+[package.patch]
+tier = 1
+targets = { macos = "full", ios = "full", linux = "full", android = "full", windows = "full", wasm = "full" }
+capabilities = []
+accelerations = []
+allocator = "Never allocates; generative structs hold only the fields of `T` wrapped in `Option` or projected directly."
+thread_safety = "Plain value types; `Send` and `Sync` as their fields are."
+blocking = "Never blocks."
+errors = "No runtime errors or panics; invalid non-struct `T` fails at compile time."
+
 [package.math]
 tier = 2
 targets = { macos = "full", ios = "full", linux = "full", android = "full", windows = "full", wasm = "full" }
@@ -279,6 +289,16 @@ allocator = "Never allocates."
 thread_safety = "`Duration` is a plain value; `sleep` is safe from every thread."
 blocking = "Task-aware: `sleep` parks a coroutine on the scheduler's timer heap, and any other thread sleeps."
 errors = "No errors: a duration saturates at the largest value instead of wrapping."
+
+[package.wire]
+tier = 4
+targets = { macos = "full", ios = "full", linux = "full", android = "full", windows = "full", wasm = "full" }
+capabilities = []
+accelerations = []
+allocator = "Writers append to `String` or `Vector<u8>` from `Global`; readers borrow the caller's slice without copying; decoding allocates only for owned fields (`String`, `Vector`, `Box`)."
+thread_safety = "Pure over caller buffers; no shared mutable state."
+blocking = "Never blocks."
+errors = "Fallible decoding returns `Result<T, WireError>` with the byte offset of the failure and drops any partially decoded fields; encoding or decoding `Secret<T>`, raw pointers, function pointers, or unions fails at compile time."
 
 [package.testing]
 tier = 5

@@ -1091,7 +1091,7 @@ extend Lowerer {
     fn scope_exit(self: &mut Self) {
         let base = self.scope_defers[self.scope_defers.len() - 1];
         let _ = self.scope_defers.pop();
-        self.emit_defers_down_to(base);
+        self.emit_defers_mode(base, 1);
         while self.defers.len() > base {
             let _ = self.defers.pop();
         }
@@ -1123,17 +1123,36 @@ extend Lowerer {
         }
     }
 
+    // True when any active defer down to `base` is exit-conditional (`defer(ok)` or `defer(err)`).
+    const fn has_cond_defer(self: &Self, base: usize) bool {
+        let mut i = self.defers.len();
+        while i > base {
+            i -= 1;
+            let d = self.defers[i];
+            if (d & DEFER_TAIL) == 0 && self.f.node(d).as_data.single.mode != DEFER_ALWAYS {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Emit defer bodies (innermost first) down to `base` WITHOUT popping (early exits leave the
-    // scope stack intact for the code that follows the branch point). Events flow at EVERY exit:
-    // the replay re-marks the defer's moves/borrows per exit, exactly as the walk's scope-close
-    // re-walk did, each body bracketed by a borrow mark.
-    fn emit_defers_down_to(self: &mut Self, base: usize) {
+    // scope stack intact for the code that follows the branch point). `exit_kind`: 0 = all,
+    // 1 = ok/normal exit (skip defer(err)), 2 = error exit (skip defer(ok)).
+    fn emit_defers_mode(self: &mut Self, base: usize, exit_kind: u8) {
         let mut i = self.defers.len();
         while i > base {
             i -= 1;
             let d = self.defers[i];
             if (d & DEFER_TAIL) != 0 {
                 self.emit_tail_drop(self.tail_drops[(d & ~DEFER_TAIL) as usize]);
+                continue;
+            }
+            let dm = self.f.node(d).as_data.single.mode;
+            if exit_kind == 1 && dm == DEFER_ERR {
+                continue;
+            }
+            if exit_kind == 2 && dm == DEFER_OK {
                 continue;
             }
             self.tp(ir::TP_MARK_PUSH, 0, d);
@@ -1144,6 +1163,36 @@ extend Lowerer {
             self.in_defer -= 1;
             self.tp(ir::TP_MARK_POP, 0, d);
         }
+    }
+
+    // Emit defers at a `return` site: if any active defer is exit-conditional (`defer(ok)` /
+    // `defer(err)`), branch on whether return local 0 holds `Err` or `None`.
+    fn emit_defers_for_return(self: &mut Self, sp: tok::Span) {
+        if !self.has_cond_defer(0) || self.body.returns != 1 {
+            self.emit_defers_mode(0, 1);
+            return;
+        }
+        let rty = self.t.locals.at(0).ty;
+        let mut err_ord: i64 = -1;
+        let err_vd = self.carrier_variant(rty, "Err", "None", &mut err_ord);
+        if err_vd.node == NODE_NONE {
+            self.emit_defers_mode(0, 1);
+            return;
+        }
+        let mut dummy_pl = ir::IR_NONE;
+        let is_err = self.variant_test(self.place_of_local(0), err_vd, sp, &mut dummy_pl);
+        if is_err == ir::IR_NONE {
+            self.emit_defers_mode(0, 1);
+            return;
+        }
+        let err_b = self.open_block();
+        let ok_b = self.open_block();
+        let done_b = self.open_block();
+        self.branch_bool(is_err, err_b, ok_b, sp);
+        self.emit_defers_mode(0, 2);
+        self.seal(ir::goto_term(done_b, sp), ok_b);
+        self.emit_defers_mode(0, 1);
+        self.seal(ir::goto_term(done_b, sp), done_b);
     }
 
     // `j = idx + 1; while j < len { drop arr[j]; j += 1; }`: the elements the loop did not take.
@@ -2204,7 +2253,7 @@ extend Lowerer {
                 self.assign(pl, rv, sp);
             }
             self.tp(ir::TP_RET_POST, 0, id);
-            self.emit_defers_down_to(0);
+            self.emit_defers_for_return(sp);
             self.lower_ensures(sp);
             self.emit_deads_down_to(0);
             let t = ir::term0(ir::TM_RETURN, sp);
@@ -2229,7 +2278,7 @@ extend Lowerer {
             self.tp(ir::TP_RET_VAL, i, v);
         }
         self.tp(ir::TP_RET_POST, 0, id);
-        self.emit_defers_down_to(0);
+        self.emit_defers_for_return(sp);
         self.lower_ensures(sp);
         self.emit_deads_down_to(0);
         if self.free_mask {
@@ -2284,12 +2333,13 @@ extend Lowerer {
                 return;
             }
         }
-        self.emit_defers_down_to(
+        self.emit_defers_mode(
             if is_break {
                 lc.brk_defer_depth
             } else {
                 lc.defer_depth
             },
+            1,
         );
         self.emit_deads_down_to(lc.locals_depth);
         let t = ir::goto_term(
@@ -5602,7 +5652,7 @@ extend Lowerer {
                 sp,
             );
         }
-        self.emit_defers_down_to(0);
+        self.emit_defers_mode(0, 2);
         self.lower_ensures(sp);
         self.emit_deads_down_to(0);
         self.seal(ir::term0(ir::TM_RETURN, sp), ok_b);
@@ -6257,7 +6307,7 @@ extend Lowerer {
             if adef.node != NODE_NONE {
                 let ak = self.assert_kind(adef);
                 if ak != 0 {
-                    return self.lower_assert(id, ak, ty, sp);
+                    return self.lower_assert(id, ak, ty, sp, dest);
                 }
             }
         }
@@ -6932,7 +6982,7 @@ extend Lowerer {
             ut,
             sp,
         );
-        self.emit_defers_down_to(0);
+        self.emit_defers_mode(0, 2);
         // A pending `let` local is uninitialized on this path: no dead for it.
         let mut i = self.scope_locals.len();
         while i > 0 {
@@ -7200,14 +7250,119 @@ extend Lowerer {
         if nm == "assert_ne" {
             return 3;
         }
+        if nm == "assert_no_alloc" {
+            return 4;
+        }
+        if nm == "assert_allocs" {
+            return 5;
+        }
         return 0;
     }
 
     // `assert(cond[, msg])` asserts the condition directly (the span = the condition's text);
     // eq/ne compare through a bool temp (RV_BINARY dispatches str/struct equality downstream) and
     // carry the whole call as their text. The optional message rides the terminator's arg range.
-    fn lower_assert(self: &mut Self, id: NodeId, ak: u8, ty: TypeId, sp: tok::Span) ir::OperandId {
+    // `assert_no_alloc(expr)` / `assert_allocs(max, expr)` bracket `expr` with `alloc_count` /
+    // `alloc_delta`, assert `used <= max`, and return `expr`'s value.
+    fn lower_assert(self: &mut Self, id: NodeId, ak: u8, ty: TypeId, sp: tok::Span, dest: ir::PlaceId) ir::OperandId {
         let d = self.f.node(id).as_data.call;
+        if ak == 4 || ak == 5 {
+            let pk = unsafe &*self.pkg;
+            let ac_hit = pk.prelude_lookup("alloc_count", false);
+            let ad_hit = pk.prelude_lookup("alloc_delta", false);
+            if ac_hit.node == NODE_NONE || ad_hit.node == NODE_NONE {
+                self.fail_at("assert-alloc-fn", id);
+                return ir::IR_NONE;
+            }
+            let ac_def = DefId { module: ac_hit.mid, node: ac_hit.node };
+            let ad_def = DefId { module: ad_hit.mid, node: ad_hit.node };
+            let u64_ty = Ast::builtin(BuiltinType::BT_U64);
+            let mut max_op = ir::IR_NONE;
+            let mut expr_node = NODE_NONE;
+            let mut max_span = sp;
+            if ak == 4 {
+                max_op = self.kop(ir::CK_INT, u64_ty, 0, sp);
+                expr_node = unsafe self.f.list(d.args)[0];
+            } else {
+                if d.args.len < 2 {
+                    self.fail_at("assert-alloc-args", id);
+                    return ir::IR_NONE;
+                }
+                let max_node = unsafe self.f.list(d.args)[0];
+                max_span = self.f.node(max_node).span;
+                max_op = self.lower_expr(max_node);
+                if max_op == ir::IR_NONE {
+                    return ir::IR_NONE;
+                }
+                if self.t.operands.at(max_op as usize).ty != u64_ty {
+                    max_op = self.copy_op(self.rv_temp(ir::rv(ir::RV_CAST, max_op, 0, 0, u64_ty), max_span));
+                }
+                expr_node = unsafe self.f.list(d.args)[1];
+            }
+            let before = self.emit_call(ac_def, ir::IR_NONE, 0, 0, 0, 0, TYPE_NONE, TYPE_NONE, u64_ty, sp);
+            let is_unit = ty == TYPE_NONE || self.f.ty(ty).kind == TypeKind::TYPE_BUILTIN && unsafe self.f.ty(ty).as_data.builtin == BuiltinType::BT_VOID || self.f.ty(
+                ty,
+            ).kind == TypeKind::TYPE_NEVER;
+            let mut rpl = ir::IR_NONE;
+            if is_unit {
+                let v = self.lower_expr(expr_node);
+                if v == ir::IR_NONE {
+                    return ir::IR_NONE;
+                }
+            } else {
+                rpl = self.out_place(dest, ty, sp);
+                if !self.lower_into(expr_node, rpl, true, sp) {
+                    return ir::IR_NONE;
+                }
+            }
+            let mut av0 = self.avget();
+            av0.push(before);
+            let astart = self.pool_ops(&av0);
+            self.avput(av0);
+            let used = self.emit_call(ad_def, ir::IR_NONE, astart, 1, 0, 0, TYPE_NONE, TYPE_NONE, u64_ty, sp);
+            let cond = self.bool_bin(used, max_op, tt::TokenType::LessThanEqual, sp);
+            let no9 = DefId { module: 0, node: NODE_NONE };
+            let bt9 = Ast::builtin(BuiltinType::BT_BOOL);
+            let lsc = self.const_op(
+                ir::Constant {
+                    kind: ir::CK_STR,
+                    ty: bt9,
+                    val: tt::TokenType::RawStringLiteral as i64,
+                    raw: self.f.node(expr_node).span,
+                    item: no9,
+                },
+            );
+            let rsc = self.const_op(
+                ir::Constant {
+                    kind: ir::CK_STR,
+                    ty: bt9,
+                    val: tt::TokenType::RawStringLiteral as i64,
+                    raw: max_span,
+                    item: no9,
+                },
+            );
+            self.t.operands.push(*self.t.operands.at(used as usize));
+            self.t.operands.push(*self.t.operands.at(max_op as usize));
+            let nops = self.t.operands.len() as u32;
+            let mut av = self.avget();
+            av.push(nops - 2);
+            av.push(nops - 1);
+            av.push(lsc);
+            av.push(rsc);
+            let mut tm = ir::term0(ir::TM_ASSERT, sp);
+            tm.a = cond;
+            tm.args_start = self.pool_ops(&av);
+            tm.args_len = 4;
+            tm.sw_len = ak;
+            self.avput(av);
+            let cont = self.open_block();
+            tm.t0 = cont;
+            self.seal(tm, cont);
+            if is_unit {
+                return self.unit_op(ty, sp);
+            }
+            return self.out_op(dest, rpl);
+        }
         let a0 = unsafe self.f.list(d.args)[0];
         let mut cond = ir::IR_NONE;
         let mut msg = ir::IR_NONE;
@@ -7574,6 +7729,30 @@ extend Lowerer {
                 }
                 self.mark_user_move(op);
                 argv.set(idx as usize, op);
+            }
+            if d.base != NODE_NONE && !is_var {
+                let bpl = self.value_temp(d.base, true, self.f.node(d.base).span);
+                if bpl == ir::IR_NONE {
+                    self.avput(argv);
+                    return ir::IR_NONE;
+                }
+                let bl = self.t.places.at(bpl as usize).base;
+                let mut bld = *self.t.locals.at(bl as usize);
+                bld.decl = id;
+                self.t.locals.set(bl as usize, bld);
+                self.scope_locals.push(bl);
+                for j in 0..members.len {
+                    if argv[j as usize] == ir::IR_NONE {
+                        let fid = unsafe da.list(members)[j as usize];
+                        let fty = self.proj_field_ty(ty, j);
+                        let fpl = self.place_project(
+                            bpl,
+                            ir::Projection { kind: ir::PJ_FIELD, data: member_data(fid, j), sub: fid, ty: fty },
+                        );
+                        let fop = self.copy_op(fpl);
+                        argv.set(j as usize, fop);
+                    }
+                }
             }
         } else {
             for i in 0..d.fields.len {
@@ -9547,16 +9726,38 @@ extend Lowerer {
             ld.decl = id;
             self.t.locals.set(own as usize, ld);
         }
+        // Top-level `MatchView`: call `MatchView::view(&scrutinee)` once and match against `Self::View`.
+        // Keep `orig_own` alive until after `view` drops (LIFO) in case `Self::View` borrows from `self`.
+        let mut orig_own = ir::IR_NONE;
+        let mv_ptr = self.f.match_view(id);
+        if mv_ptr != null {
+            let mv = unsafe *mv_ptr;
+            let sv = self.pat_deref(vpl);
+            let recv = self.emit_ref_of(sv, sp);
+            let vty = self.proj_subst_ty(mv.view_ty);
+            let view_pl = self.emit_pat_call(mv.view_md, recv, ir::IR_NONE, TYPE_NONE, vty, sp);
+            orig_own = own;
+            vpl = view_pl;
+            let vk = self.f.ty(vty).kind;
+            if vk != TypeKind::TYPE_REFERENCE && vk != TypeKind::TYPE_POINTER && vk != TypeKind::TYPE_BUILTIN {
+                own = self.t.places.at(view_pl as usize).base;
+                let mut ld = *self.t.locals.at(own as usize);
+                ld.decl = id;
+                self.t.locals.set(own as usize, ld);
+            } else {
+                own = ir::IR_NONE;
+            }
+        }
         let ax9: u32 = ast::pick(dest != ir::IR_NONE, 1, 0);
         self.tp(ir::TP_MATCH_PRE, ax9, id);
         // Guard-free matches lower through the shared decision tree, so no place is
-        // retested once its constructor is known. Guarded matches (and or-patterns that bind, or a
-        // budget overflow) keep the sequential arm chain below -- guards run after their arm's
-        // tests and before its body either way.
+        // retested once its constructor is known. Guarded matches (and or-patterns that bind,
+        // nested MatchView patterns, or a budget overflow) keep the sequential arm chain below --
+        // guards run after their arm's tests and before its body either way.
         let mut sequential = false;
         for i in 0..d.arms.len {
             let ad = self.f.node(unsafe self.f.list(d.arms)[i as usize]).as_data.match_arm;
-            if ad.guard != NODE_NONE || self.or_pattern_binds(ad.pattern) {
+            if ad.guard != NODE_NONE || self.or_pattern_binds(ad.pattern) || self.has_nested_match_view(ad.pattern) {
                 sequential = true;
             }
         }
@@ -9568,7 +9769,7 @@ extend Lowerer {
             }
             let tree = cx.build_tree();
             if tree.ok {
-                self.lower_match_tree(id, dest, vpl, own, &cx, &tree);
+                self.lower_match_tree(id, dest, vpl, orig_own, own, &cx, &tree);
                 self.tp(ir::TP_MATCH_POST, 0, id);
                 return self.err.len() == 0;
             }
@@ -9579,6 +9780,7 @@ extend Lowerer {
             let ad = self.f.node(arm).as_data.match_arm;
             let next_arm = self.open_block();
             self.scope_enter();
+            self.own_scrutinee(orig_own);
             self.own_scrutinee(own);
             self.tp(ir::TP_ARM, i, arm);
             let bmark = self.moved_binds.len();
@@ -9710,7 +9912,11 @@ extend Lowerer {
                 return true;
             }
         }
-        if k == NodeKind::NODE_PATTERN_NAME || k == NodeKind::NODE_PATTERN_TUPLE || k == NodeKind::NODE_PATTERN_STRUCT || k == NodeKind::NODE_PATTERN_OR || k == NodeKind::NODE_PATTERN_FIELD {
+        if k == NodeKind::NODE_PATTERN_REST {
+            let rpat = self.f.node(p).as_data.pattern.name;
+            return rpat != NODE_NONE && self.pattern_binds(rpat);
+        }
+        if k == NodeKind::NODE_PATTERN_NAME || k == NodeKind::NODE_PATTERN_TUPLE || k == NodeKind::NODE_PATTERN_STRUCT || k == NodeKind::NODE_PATTERN_OR || k == NodeKind::NODE_PATTERN_FIELD || k == NodeKind::NODE_PATTERN_SLICE {
             let ch = self.f.node(p).as_data.pattern.children;
             for i in 0..ch.len {
                 if self.pattern_binds(unsafe self.f.list(ch)[i as usize]) {
@@ -9733,10 +9939,97 @@ extend Lowerer {
         return cur;
     }
 
+    // Emit a shared borrow `&pl` of place `pl`.
+    fn emit_ref_of(self: &mut Self, pl: ir::PlaceId, sp: tok::Span) ir::OperandId {
+        let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+        let rty = sa.intern_type(Ty { kind: TYPE_REFERENCE, as_data: TyAs { elem: self.t.places.at(pl as usize).ty } });
+        return self.copy_op(self.rv_temp(ir::rv(ir::RV_REF, pl, 0, 0, rty), sp));
+    }
+
+    // Emit a call to pattern interface method `md` (`Len::len`, `Index::index`, `Index::index_range`,
+    // `MatchView::view`) with `&self` receiver `recv` and optional argument `arg1`.
+    fn emit_pat_call(
+        self: &mut Self,
+        md: DefId,
+        recv: ir::OperandId,
+        arg1: ir::OperandId,
+        iface: TypeId,
+        ret_ty: TypeId,
+        sp: tok::Span,
+    ) ir::PlaceId {
+        let mut argv = self.avget();
+        argv.push(recv);
+        if arg1 != ir::IR_NONE {
+            argv.push(arg1);
+        }
+        let start = self.pool_ops(&argv);
+        let n = argv.len() as u32;
+        self.avput(argv);
+        return self.emit_call_to(md, ir::IR_NONE, start, n, 0, 0, iface, TYPE_NONE, ret_ty, sp, ir::IR_NONE);
+    }
+
+    // Does pattern `p` (or any sub-pattern) carry a nested `MatchView`?
+    fn has_nested_match_view(self: &Self, p: NodeId) bool {
+        if p == NODE_NONE {
+            return false;
+        }
+        if self.f.match_view(p) != null {
+            return true;
+        }
+        let k = self.f.node(p).kind;
+        if k == NodeKind::NODE_PATTERN_NAME || k == NodeKind::NODE_PATTERN_TUPLE || k == NodeKind::NODE_PATTERN_STRUCT || k == NodeKind::NODE_PATTERN_OR || k == NodeKind::NODE_PATTERN_FIELD || k == NodeKind::NODE_PATTERN_SLICE {
+            let ch = self.f.node(p).as_data.pattern.children;
+            for i in 0..ch.len {
+                if self.has_nested_match_view(unsafe self.f.list(ch)[i as usize]) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // Test pattern `p` against place `v`; on mismatch jump to `on_fail`; on success fall through
     // with bindings in scope. Mirrors the emitter's pattern semantics (variant tags, @-patterns,
-    // tuple `_i` fields, struct fields, ranges, or-alternatives).
+    // tuple `_i` fields, struct fields, slice patterns, ranges, or-alternatives, and MatchView).
     fn lower_pattern_test(self: &mut Self, p: NodeId, v: ir::PlaceId, on_fail: ir::BlockId) {
+        if self.err.len() != 0 || p == NODE_NONE {
+            return;
+        }
+        let mv_ptr = self.f.match_view(p);
+        if mv_ptr != null {
+            let sp = self.f.node(p).span;
+            let mv = unsafe *mv_ptr;
+            let sv = self.pat_deref(v);
+            let recv = self.emit_ref_of(sv, sp);
+            let vty = self.proj_subst_ty(mv.view_ty);
+            let view_pl = self.emit_pat_call(mv.view_md, recv, ir::IR_NONE, TYPE_NONE, vty, sp);
+            let vk = self.f.ty(vty).kind;
+            if vk != TypeKind::TYPE_REFERENCE && vk != TypeKind::TYPE_POINTER && vk != TypeKind::TYPE_BUILTIN {
+                let vl = self.t.places.at(view_pl as usize).base;
+                self.scope_locals.push(vl);
+                let fail_b = self.open_block();
+                self.lower_pattern_test_body(p, view_pl, fail_b);
+                let cont_b = self.open_block();
+                self.seal(ir::goto_term(cont_b, sp), fail_b);
+                self.stmt(
+                    ir::Statement {
+                        kind: ir::ST_STORAGE_DEAD,
+                        place: ir::IR_NONE,
+                        rvalue: ir::IR_NONE,
+                        a: vl,
+                        span: sp,
+                    },
+                );
+                self.seal(ir::goto_term(on_fail, sp), cont_b);
+            } else {
+                self.lower_pattern_test_body(p, view_pl, on_fail);
+            }
+            return;
+        }
+        self.lower_pattern_test_body(p, v, on_fail);
+    }
+
+    fn lower_pattern_test_body(self: &mut Self, p: NodeId, v: ir::PlaceId, on_fail: ir::BlockId) {
         if self.err.len() != 0 || p == NODE_NONE {
             return;
         }
@@ -9861,6 +10154,176 @@ extend Lowerer {
             }
             return;
         }
+        if k == NodeKind::NODE_PATTERN_SLICE {
+            let pd = self.f.node(p).as_data.pattern;
+            let sv = self.pat_deref(v);
+            let sty = self.t.places.at(sv as usize).ty;
+            let sy = *self.f.ty(sty);
+            let is_arr = sy.kind == TypeKind::TYPE_ARRAY;
+            let spu_ptr = if is_arr {
+                null
+            } else {
+                self.f.seq_pat(p)
+            };
+            if !is_arr && spu_ptr == null {
+                self.fail_at("slice-pattern-type", p);
+                return;
+            }
+            let elem_ty = if is_arr {
+                sy.as_data.arr.elem
+            } else {
+                self.proj_subst_ty(unsafe (*spu_ptr).elem_ty)
+            };
+            let mut pre = Vector::<NodeId>::new();
+            let mut suf = Vector::<NodeId>::new();
+            let mut rest_node = NODE_NONE;
+            for i in 0..pd.children.len {
+                let cid = unsafe self.f.list(pd.children)[i as usize];
+                if self.f.node(cid).kind == NodeKind::NODE_PATTERN_REST {
+                    rest_node = cid;
+                } else if rest_node == NODE_NONE {
+                    pre.push(cid);
+                } else {
+                    suf.push(cid);
+                }
+            }
+            let plen = pre.len() as u32;
+            let slen = suf.len() as u32;
+            let min_len = plen + slen;
+            let ut = Ast::builtin(BuiltinType::BT_USIZE);
+            let rpat = if rest_node != NODE_NONE {
+                self.f.node(rest_node).as_data.pattern.name
+            } else {
+                NODE_NONE
+            };
+            if is_arr {
+                for j in 0..plen {
+                    let epl = self.place_project(
+                        sv,
+                        ir::Projection { kind: ir::PJ_INDEX_CONST, data: j, sub: 0, ty: elem_ty },
+                    );
+                    self.lower_pattern_test(pre[j as usize], epl, on_fail);
+                    if self.err.len() != 0 {
+                        return;
+                    }
+                }
+                for k2 in 0..slen {
+                    let idx = sy.as_data.arr.len - slen + k2;
+                    let epl = self.place_project(
+                        sv,
+                        ir::Projection { kind: ir::PJ_INDEX_CONST, data: idx, sub: 0, ty: elem_ty },
+                    );
+                    self.lower_pattern_test(suf[k2 as usize], epl, on_fail);
+                    if self.err.len() != 0 {
+                        return;
+                    }
+                }
+                if rpat != NODE_NONE {
+                    let rty = self.nty(rest_node);
+                    let start_op = self.kop(ir::CK_INT, ut, plen, sp);
+                    let end_op = self.kop(ir::CK_INT, ut, sy.as_data.arr.len - slen, sp);
+                    let sub_pl = self.rv_temp(
+                        ir::Rvalue {
+                            kind: ir::RV_SLICE,
+                            a: sv,
+                            b: start_op,
+                            c: 0,
+                            target: rty,
+                            item: DefId { module: 0, node: end_op },
+                        },
+                        sp,
+                    );
+                    self.bind_name(rpat, sub_pl, sp);
+                }
+                return;
+            }
+            // Non-array sequence: dispatch through `SeqIndex<T, S>` (`Len::len`, `Index::index`,
+            // `Index::index_range`).
+            let spu = unsafe *spu_ptr;
+            let rest_ty = self.proj_subst_ty(spu.rest_ty);
+            let range_ty = self.proj_subst_ty(spu.range_ty);
+            let index_bc = self.proj_subst_ty(spu.index_bc);
+            let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+            let elem_ref_ty = sa.intern_type(Ty { kind: TYPE_REFERENCE, as_data: TyAs { elem: elem_ty } });
+            let need_len = rest_node == NODE_NONE || min_len > 0 || slen > 0 || rpat != NODE_NONE;
+            let mut len_pl = ir::IR_NONE;
+            if need_len {
+                let lrecv = self.emit_ref_of(sv, sp);
+                len_pl = self.emit_pat_call(spu.len_md, lrecv, ir::IR_NONE, TYPE_NONE, ut, sp);
+                if rest_node == NODE_NONE {
+                    let cop = self.kop(ir::CK_INT, ut, min_len, sp);
+                    let cond = self.eq_test(len_pl, cop, sp);
+                    self.require(cond, on_fail, sp);
+                } else if min_len > 0 {
+                    let cop = self.kop(ir::CK_INT, ut, min_len, sp);
+                    let cond = self.cmp_test(len_pl, cop, tt::TokenType::GreaterThanEqual, sp);
+                    self.require(cond, on_fail, sp);
+                }
+            }
+            for j in 0..plen {
+                let jop = self.kop(ir::CK_INT, ut, j, sp);
+                let rcv = self.emit_ref_of(sv, sp);
+                let ref_pl = self.emit_pat_call(spu.index_md, rcv, jop, index_bc, elem_ref_ty, sp);
+                let epl = self.place_project(
+                    ref_pl,
+                    ir::Projection { kind: ir::PJ_DEREF, data: 0, sub: 0, ty: elem_ty },
+                );
+                self.lower_pattern_test(pre[j as usize], epl, on_fail);
+                if self.err.len() != 0 {
+                    return;
+                }
+            }
+            for k2 in 0..slen {
+                let rem = self.kop(ir::CK_INT, ut, slen - k2, sp);
+                let ipl = self.rv_temp(
+                    ir::rv(ir::RV_BINARY, self.copy_op(len_pl), rem, tt::TokenType::Minus as u8, ut),
+                    sp,
+                );
+                let rcv = self.emit_ref_of(sv, sp);
+                let ref_pl = self.emit_pat_call(spu.index_md, rcv, self.copy_op(ipl), index_bc, elem_ref_ty, sp);
+                let epl = self.place_project(
+                    ref_pl,
+                    ir::Projection { kind: ir::PJ_DEREF, data: 0, sub: 0, ty: elem_ty },
+                );
+                self.lower_pattern_test(suf[k2 as usize], epl, on_fail);
+                if self.err.len() != 0 {
+                    return;
+                }
+            }
+            if rpat != NODE_NONE {
+                let start_op = self.kop(ir::CK_INT, ut, plen, sp);
+                let end_op = if slen == 0 {
+                    self.copy_op(len_pl)
+                } else {
+                    let sub_c = self.kop(ir::CK_INT, ut, slen, sp);
+                    let epl2 = self.rv_temp(
+                        ir::rv(ir::RV_BINARY, self.copy_op(len_pl), sub_c, tt::TokenType::Minus as u8, ut),
+                        sp,
+                    );
+                    self.copy_op(epl2)
+                };
+                let mut rargs = self.avget();
+                rargs.push(start_op);
+                rargs.push(end_op);
+                rargs.push(self.kop(ir::CK_BOOL, Ast::builtin(BuiltinType::BT_BOOL), 0, sp));
+                let rop = self.finish_aggregate(
+                    ir::AGG_STRUCT,
+                    DefId { module: 0, node: NODE_NONE },
+                    &rargs,
+                    range_ty,
+                    sp,
+                    ir::IR_NONE,
+                );
+                self.avput(rargs);
+                if rop == ir::IR_NONE {
+                    return;
+                }
+                let rcv = self.emit_ref_of(sv, sp);
+                let sub_pl = self.emit_pat_call(spu.range_md, rcv, rop, index_bc, rest_ty, sp);
+                self.bind_name(rpat, sub_pl, sp);
+            }
+            return;
+        }
         if k == NodeKind::NODE_PATTERN_OR {
             let pd = self.f.node(p).as_data.pattern;
             if self.pattern_binds(p) {
@@ -9901,7 +10364,7 @@ extend Lowerer {
         if k == NodeKind::NODE_PATTERN_OR {
             return self.pattern_binds(p);
         }
-        if k == NodeKind::NODE_PATTERN_NAME || k == NodeKind::NODE_PATTERN_TUPLE || k == NodeKind::NODE_PATTERN_STRUCT || k == NodeKind::NODE_PATTERN_FIELD {
+        if k == NodeKind::NODE_PATTERN_NAME || k == NodeKind::NODE_PATTERN_TUPLE || k == NodeKind::NODE_PATTERN_STRUCT || k == NodeKind::NODE_PATTERN_FIELD || k == NodeKind::NODE_PATTERN_SLICE {
             let ch = self.f.node(p).as_data.pattern.children;
             for i in 0..ch.len {
                 if self.or_pattern_binds(unsafe self.f.list(ch)[i as usize]) {
@@ -10604,6 +11067,7 @@ extend Lowerer {
         id: NodeId,
         dest: ir::PlaceId,
         vpl: ir::PlaceId,
+        orig_own: ir::LocalId,
         own: ir::LocalId,
         cx: &pat::PatCx,
         t: &pat::DecisionTree,
@@ -10634,6 +11098,7 @@ extend Lowerer {
             let ad = self.f.node(arm9).as_data.match_arm;
             // Arm bindings live in the arm's own scope: payload storage ends at the arm's end.
             self.scope_enter();
+            self.own_scrutinee(orig_own);
             self.own_scrutinee(own);
             self.tp(ir::TP_ARM, i, arm9);
             self.pattern_bind_total(ad.pattern, vpl);

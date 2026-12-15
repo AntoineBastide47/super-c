@@ -3114,7 +3114,7 @@ fn cemit_seed_fn(
     if !sym_ok9 {
         return;
     }
-    if sym.as_str() == "assert" || sym.as_str() == "assert_eq" || sym.as_str() == "assert_ne" {
+    if sym.as_str() == "assert" || sym.as_str() == "assert_eq" || sym.as_str() == "assert_ne" || sym.as_str() == "assert_no_alloc" || sym.as_str() == "assert_allocs" {
         // Desugared builtins; the C names collide with <assert.h>'s macro.
         return;
     }
@@ -17188,8 +17188,13 @@ fn prove_keys(
         let bch = bc_var_hash(p, m);
         let om = omi_mod[m];
         let f_own = mh_id[m] ^ ceh[m].rotate_left(7) ^ bch.rotate_left(13) ^ om.rotate_left(23);
-        h1.push(ch::splitmix(f_own ^ md.src_id));
-        h2.push(ch::splitmix(f_own.wrapping_add(md.src_id).rotate_left(29) ^ 0xD6E8FEB86659FD93u64));
+        let own_id = if md.has_ast && !p.in_std(m) && !in_std_tree(p, m) {
+            tuc::canon_module_hash(p, m as ModuleId)
+        } else {
+            md.src_id
+        };
+        h1.push(ch::splitmix(f_own ^ own_id));
+        h2.push(ch::splitmix(f_own.wrapping_add(own_id).rotate_left(29) ^ 0xD6E8FEB86659FD93u64));
         if p.in_std(m) || in_std_tree(p, m) {
             // Std/ffi modules are self-contained and bc_lazy: an importer's key depends on their
             // canonical identity, full source bytes, and build-constant flags, not on which lazy

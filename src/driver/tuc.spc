@@ -670,13 +670,9 @@ pub(package) fn dep_hash(p: &loader::Package, s: &Shapes, d: DefId) u64 {
         h = fnv_mix(h, line_at(p, d.module as usize, sp.start));
     }
     if bs != 0 && sp.start as usize <= st && en <= sp.end as usize && sp.end as usize <= src.len() {
-        h = fnv_mix(h, str_id(src.slice(sp.start as usize, st)));
-        h = fnv_mix(h, str_id(src.slice(en, sp.end as usize)));
-        if copied {
-            h = fnv_mix(h, str_id(src.slice(st, en)));
-        }
+        h = fnv_mix(h, canon_fn_hash(p, d.module, d.node, copied));
     } else if sp.end as usize <= src.len() {
-        h = fnv_mix(h, str_id(src.slice(sp.start as usize, sp.end as usize)));
+        h = fnv_mix(h, canon_fn_hash(p, d.module, d.node, true));
     }
     let cs = p.cap_store as *const cap::CaptureStore;
     if cs != null {
@@ -1340,7 +1336,7 @@ fn body_hash_sid(p: &loader::Package, key: u64, s: u64) u64 {
     let src = p.modules[m].source.as_str();
     let h = fnv_cont(fnv_mix(FNV_BASIS, s), &p.modules[m].path);
     if node == NODE_NONE {
-        return fnv_mix(h, str_id(src)) | 1;
+        return fnv_mix(h, canon_module_hash(p, m as ModuleId)) | 1;
     }
     let a = unsafe &*p.module_ast_const(m as ModuleId);
     if Ast::in_body(node) || !a.valid(node) || a.at_const(node).kind != NodeKind::NODE_FUNCTION {
@@ -1350,7 +1346,7 @@ fn body_hash_sid(p: &loader::Package, key: u64, s: u64) u64 {
     if sp.end as usize > src.len() {
         return 0;
     }
-    return fnv_mix(h, str_id(src.slice(sp.start as usize, sp.end as usize))) | 1;
+    return fnv_mix(h, canon_fn_hash(p, m as ModuleId, node, true)) | 1;
 }
 
 /// Into `w`, module `m`'s held record header: the module's key, native key `nat` and the record's length
@@ -2520,4 +2516,638 @@ extend Tuc {
         w64(&mut self.out, self.keys[m] ^ 0x5555555555555555u64);
         w32(&mut self.out, 0);
     }
+}
+
+// ---- AST-normalized canonical hashing (comment-, whitespace-, and local-rename-invariant) ---------
+
+struct CanonHasher<'a> {
+    a: *const Ast,
+    src: str<'a>,
+    h: u64,
+    next_local: u32,
+    locals: Map<NodeId, u32>,
+    in_assert: u32,
+    toks: Vector<tok::Token>,
+    scratch: String,
+}
+
+extend<'a> CanonHasher<'a> {
+    fn new(a: *const Ast, src: str<'a>) CanonHasher<'a> {
+        return CanonHasher {
+            a: a,
+            src: src,
+            h: FNV_BASIS,
+            next_local: 1,
+            locals: Map::<NodeId, u32>::new(),
+            in_assert: 0,
+            toks: Vector::<tok::Token>::new(),
+            scratch: String::new(),
+        };
+    }
+
+    const fn mix(self: &mut Self, v: u64) {
+        self.h = fnv_mix(self.h, v);
+    }
+
+    const fn mix_str(self: &mut Self, s: str) {
+        self.h = fnv_cont(fnv_mix(self.h, s.len() as u64), s);
+    }
+
+    const fn mix_span_text(self: &mut Self, sp: tok::Span) {
+        if sp.start <= sp.end && sp.end as usize <= self.src.len() {
+            self.mix_str(self.src.slice(sp.start as usize, sp.end as usize));
+        } else {
+            self.mix(0);
+        }
+    }
+
+    fn mix_tokens_of(self: &mut Self, sp: tok::Span) {
+        if sp.start <= sp.end && sp.end as usize <= self.src.len() {
+            self.scratch.truncate(0);
+            self.scratch.push_str(self.src.slice(sp.start as usize, sp.end as usize));
+            self.h = token_hash(self.h, &mut self.scratch, &mut self.toks);
+        } else {
+            self.mix(0);
+        }
+    }
+
+    fn bind_local(self: &mut Self, decl: NodeId) {
+        if decl == NODE_NONE {
+            return;
+        }
+        let ord = self.next_local;
+        self.next_local += 1;
+        self.locals.insert(decl, ord);
+        self.mix(0x4C4F43414C5F4445u64);
+        self.mix(ord);
+    }
+
+    const fn node_ok(self: &Self, id: NodeId) bool {
+        if id == NODE_NONE {
+            return false;
+        }
+        let a = unsafe &*self.a;
+        if Ast::in_body(id) {
+            return (id & ~NODE_BODY) as usize < a.b.nodes.len();
+        }
+        return a.valid(id);
+    }
+
+    fn mix_attrs(self: &mut Self, owner: NodeId) {
+        let a = unsafe &*self.a;
+        self.mix(0x41545452535F3031u64);
+        for i in 0..a.attrs.len() {
+            let at = *a.attrs.at(i);
+            if at.owner != owner {
+                continue;
+            }
+            self.mix(at.kind);
+            self.mix(at.expr as u64);
+            self.mix_span_text(at.str_span);
+            if at.expr {
+                self.hash_node(at.arg as NodeId, 0);
+            } else {
+                self.mix(at.arg);
+            }
+        }
+    }
+
+    fn mix_lifetimes(self: &mut Self, owner: NodeId) {
+        let a = unsafe &*self.a;
+        let lts = a.lifetimes_of(owner);
+        self.mix(lts.len);
+        for i in 0..lts.len {
+            let lid = unsafe a.list(lts)[i as usize];
+            if self.node_ok(lid) {
+                self.mix_tokens_of(a.at_const(lid).span);
+            }
+        }
+    }
+
+    fn mix_contracts(self: &mut Self, owner: NodeId) {
+        let a = unsafe &*self.a;
+        let (cs, ce) = a.contracts_of(owner);
+        self.mix(ce - cs);
+        for i in cs..ce {
+            let c = *a.contracts.at(i as usize);
+            self.mix(c.kind);
+            if c.binder != NODE_NONE {
+                self.bind_local(c.binder);
+            }
+            self.hash_node(c.expr, 0);
+        }
+    }
+
+    fn is_assert_callee(self: &Self, callee: NodeId) bool {
+        if !self.node_ok(callee) {
+            return false;
+        }
+        let a = unsafe &*self.a;
+        let n = a.at_const(callee);
+        if n.kind != NodeKind::NODE_IDENTIFIER {
+            return false;
+        }
+        let sp = n.as_data.name.text;
+        if sp.start > sp.end || sp.end as usize > self.src.len() {
+            return false;
+        }
+        let name = self.src.slice(sp.start as usize, sp.end as usize);
+        return name == "assert" || name == "assert_eq" || name == "assert_ne" || name == "assert_no_alloc" || name == "assert_allocs";
+    }
+
+    fn hash_list(self: &mut Self, list: NodeList, depth: u32) {
+        let a = unsafe &*self.a;
+        self.mix(list.len);
+        for i in 0..list.len {
+            self.hash_node(unsafe a.list(list)[i as usize], depth + 1);
+        }
+    }
+
+    fn hash_fn(self: &mut Self, fn_node: NodeId, include_body: bool) {
+        if !self.node_ok(fn_node) {
+            self.mix(0);
+            return;
+        }
+        let a = unsafe &*self.a;
+        let fd = a.ext(fn_node).function;
+        self.locals.clear();
+        self.next_local = 1;
+        self.mix(0x46554E435F534947u64);
+        self.mix(fd.flags);
+        self.mix(fd.vis);
+        if self.node_ok(fd.name) {
+            self.mix_span_text(a.at_const(fd.name).as_data.name.text);
+        }
+        self.mix_attrs(fn_node);
+        self.mix_lifetimes(fn_node);
+        self.mix(fd.generics.len);
+        for i in 0..fd.generics.len {
+            let gid = unsafe a.list(fd.generics)[i as usize];
+            if self.node_ok(gid) {
+                self.mix_tokens_of(a.at_const(gid).span);
+            }
+        }
+        self.mix(fd.where_clause.len);
+        for i in 0..fd.where_clause.len {
+            let wid = unsafe a.list(fd.where_clause)[i as usize];
+            if self.node_ok(wid) {
+                self.mix_tokens_of(a.at_const(wid).span);
+            }
+        }
+        // Parameters: hash mutability + type tokens + canonical local ordinal (NOT parameter spelling).
+        self.mix(fd.params.len);
+        for i in 0..fd.params.len {
+            let pid = unsafe a.list(fd.params)[i as usize];
+            if self.node_ok(pid) {
+                let p = unsafe a.at_const(pid).as_data.parameter;
+                self.mix(p.is_mutable as u64);
+                if self.node_ok(p.ty) {
+                    self.mix_tokens_of(a.at_const(p.ty).span);
+                } else {
+                    self.mix(0);
+                }
+                self.bind_local(pid);
+            }
+        }
+        self.mix(fd.returns.len);
+        for i in 0..fd.returns.len {
+            let rid = unsafe a.list(fd.returns)[i as usize];
+            if self.node_ok(rid) {
+                self.mix_tokens_of(a.at_const(rid).span);
+            }
+        }
+        self.mix(fd.named_returns.len);
+        for i in 0..fd.named_returns.len {
+            let nid = unsafe a.list(fd.named_returns)[i as usize];
+            if self.node_ok(nid) {
+                self.bind_local(nid);
+            }
+        }
+        self.mix_contracts(fn_node);
+        if include_body && fd.body != NODE_NONE {
+            self.mix(0x46554E435F424F44u64);
+            if self.node_ok(fd.body) {
+                self.hash_node(fd.body, 0);
+            } else {
+                // Body arena unloaded: fall back to comment/whitespace-invariant token hash of fn span.
+                self.mix_tokens_of(a.at_const(fn_node).span);
+            }
+        }
+    }
+
+    fn hash_node(self: &mut Self, id: NodeId, depth: u32) {
+        if id == NODE_NONE || depth > 256 || !self.node_ok(id) {
+            self.mix(0);
+            return;
+        }
+        let a = unsafe &*self.a;
+        let n = *a.at_const(id);
+        self.mix(n.kind as u64 + 1);
+        switch n.kind {
+            NODE_IDENTIFIER => {
+                if self.in_assert == 0 {
+                    let d = a.resolution_def(id);
+                    if d.node != NODE_NONE && d.module == a.module {
+                        let mut found = false;
+                        let mut ord_v: u32 = 0;
+                        if let Some(ord) = self.locals.get(&d.node) {
+                            found = true;
+                            ord_v = *ord;
+                        }
+                        if found {
+                            self.mix(0x4C4F43414C5F5245u64);
+                            self.mix(ord_v);
+                            return;
+                        }
+                    }
+                }
+                self.mix(0x4944454E545F5458u64);
+                self.mix_span_text(n.as_data.name.text);
+            },
+            NODE_LITERAL => {
+                let lit = unsafe n.as_data.literal;
+                self.mix(lit.token_type as u64);
+                self.mix(lit.seg as u64);
+                self.mix_span_text(lit.raw);
+            },
+            NODE_BLOCK | NODE_SELECT | NODE_SELECT_ARM | NODE_INTERP => {
+                self.hash_list(n.as_data.block.statements, depth + 1);
+            },
+            NODE_LET => {
+                let ld = unsafe n.as_data.let_stmt;
+                self.mix(ld.is_mutable as u64);
+                if self.node_ok(ld.ty) {
+                    self.mix_tokens_of(a.at_const(ld.ty).span);
+                } else {
+                    self.mix(0);
+                }
+                // Hash initializer BEFORE binding the new local so shadowing `let x = x + 1` sees outer x.
+                self.hash_node(ld.value, depth + 1);
+                if self.node_ok(ld.name) && a.at_const(ld.name).kind == NodeKind::NODE_PATTERN_TUPLE {
+                    let ch = a.at_const(ld.name).as_data.pattern.children;
+                    self.mix(ch.len);
+                    for i in 0..ch.len {
+                        self.bind_local(unsafe a.list(ch)[i as usize]);
+                    }
+                } else {
+                    self.bind_local(id);
+                }
+            },
+            NODE_EXPRESSION_STATEMENT | NODE_OLD | NODE_LAUNCH => {
+                self.mix((unsafe n.as_data.single.semi) as u64);
+                self.hash_node(n.as_data.single.value, depth + 1);
+            },
+            NODE_DEFER => {
+                self.mix(n.as_data.single.mode);
+                self.hash_node(n.as_data.single.value, depth + 1);
+            },
+            NODE_STATIC_ASSERT => {
+                self.in_assert += 1;
+                self.hash_node(n.as_data.single.value, depth + 1);
+                self.in_assert -= 1;
+            },
+            NODE_SIZEOF | NODE_ALIGNOF => {
+                if self.node_ok(n.as_data.single.value) {
+                    self.mix_tokens_of(a.at_const(n.as_data.single.value).span);
+                }
+            },
+            NODE_RETURN => {
+                self.hash_list(n.as_data.return_stmt.values, depth + 1);
+            },
+            NODE_BREAK | NODE_CONTINUE => {
+                let f = n.as_data.flow;
+                self.mix_span_text(f.label);
+                self.hash_node(f.value, depth + 1);
+            },
+            NODE_IF => {
+                let ifs = n.as_data.if_stmt;
+                self.hash_node(ifs.condition, depth + 1);
+                self.hash_node(ifs.then_branch, depth + 1);
+                self.hash_node(ifs.else_branch, depth + 1);
+            },
+            NODE_WHILE => {
+                let ws = unsafe n.as_data.while_stmt;
+                self.mix(ws.is_do as u64);
+                self.mix_span_text(ws.label);
+                self.hash_node(ws.condition, depth + 1);
+                self.hash_node(ws.body, depth + 1);
+            },
+            NODE_FOR | NODE_INLINE_FOR | NODE_PARALLEL_FOR | NODE_FORALL | NODE_EXISTS => {
+                let fr = unsafe a.ext(id).for_stmt;
+                self.mix_span_text(fr.label);
+                self.hash_node(fr.iterable, depth + 1);
+                self.bind_local(id);
+                if fr.binding != NODE_NONE && fr.binding != id {
+                    let ord = self.next_local - 1;
+                    self.locals.insert(fr.binding, ord);
+                }
+                self.hash_node(fr.body, depth + 1);
+            },
+            NODE_BINARY | NODE_ASSIGNMENT => {
+                let b = unsafe n.as_data.binary;
+                self.mix(b.op as u64);
+                self.hash_node(b.left, depth + 1);
+                self.hash_node(b.right, depth + 1);
+            },
+            NODE_UNARY => {
+                let u = unsafe n.as_data.unary;
+                self.mix(u.op as u64);
+                self.mix(u.qualifier as u64);
+                self.hash_node(u.operand, depth + 1);
+            },
+            NODE_CALL => {
+                let c = n.as_data.call;
+                self.hash_node(c.callee, depth + 1);
+                let is_as = self.is_assert_callee(c.callee);
+                if is_as {
+                    self.in_assert += 1;
+                }
+                self.hash_list(c.args, depth + 1);
+                if is_as {
+                    self.in_assert -= 1;
+                }
+            },
+            NODE_INDEX => {
+                let ix = n.as_data.index;
+                self.hash_node(ix.object, depth + 1);
+                self.hash_node(ix.index, depth + 1);
+            },
+            NODE_MEMBER => {
+                let md = unsafe n.as_data.member;
+                self.mix(md.path as u64);
+                self.hash_node(md.object, depth + 1);
+                if self.node_ok(md.member) {
+                    self.mix_span_text(a.at_const(md.member).as_data.name.text);
+                }
+                self.mix(md.targs.len);
+                for i in 0..md.targs.len {
+                    let ta = unsafe a.list(md.targs)[i as usize];
+                    if self.node_ok(ta) {
+                        self.mix_tokens_of(a.at_const(ta).span);
+                    }
+                }
+            },
+            NODE_CAST => {
+                let cs = unsafe n.as_data.cast;
+                self.mix(cs.checked as u64);
+                self.hash_node(cs.expression, depth + 1);
+                if self.node_ok(cs.ty) {
+                    self.mix_tokens_of(a.at_const(cs.ty).span);
+                }
+            },
+            NODE_GENERIC_SPECIALIZATION => {
+                let gs = n.as_data.specialization;
+                self.hash_node(gs.expression, depth + 1);
+                self.mix(gs.types.len);
+                for i in 0..gs.types.len {
+                    let ta = unsafe a.list(gs.types)[i as usize];
+                    if self.node_ok(ta) {
+                        self.mix_tokens_of(a.at_const(ta).span);
+                    }
+                }
+            },
+            NODE_ARRAY_LITERAL | NODE_TUPLE => {
+                let al = unsafe n.as_data.array_literal;
+                self.mix(al.repeat as u64);
+                self.hash_list(al.elements, depth + 1);
+            },
+            NODE_STRUCT_INITIALIZER => {
+                let si = n.as_data.struct_initializer;
+                self.hash_node(si.ty, depth + 1);
+                self.hash_list(si.fields, depth + 1);
+                self.hash_node(si.base, depth + 1);
+            },
+            NODE_FIELD_INITIALIZER => {
+                let fi = n.as_data.field_initializer;
+                if self.node_ok(fi.name) {
+                    self.mix_span_text(a.at_const(fi.name).span);
+                }
+                self.hash_node(fi.value, depth + 1);
+            },
+            NODE_MATCH => {
+                let md = n.as_data.match_expr;
+                self.hash_node(md.value, depth + 1);
+                self.hash_list(md.arms, depth + 1);
+            },
+            NODE_MATCH_ARM => {
+                let ma = n.as_data.match_arm;
+                self.hash_node(ma.pattern, depth + 1);
+                self.hash_node(ma.guard, depth + 1);
+                self.hash_node(ma.body, depth + 1);
+            },
+            NODE_MATCHES => {
+                let ma = n.as_data.match_arm;
+                self.hash_node(ma.body, depth + 1);
+                self.hash_node(ma.pattern, depth + 1);
+                self.hash_node(ma.guard, depth + 1);
+            },
+            NODE_PATTERN_WILDCARD => {},
+            NODE_PATTERN_LITERAL => {
+                self.hash_node(n.as_data.single.value, depth + 1);
+            },
+            NODE_PATTERN_RANGE | NODE_RANGE => {
+                let pr = unsafe n.as_data.pattern_range;
+                self.mix(pr.inclusive as u64);
+                self.hash_node(pr.start, depth + 1);
+                self.hash_node(pr.end, depth + 1);
+            },
+            NODE_PATTERN_NAME => {
+                let pd = n.as_data.pattern;
+                let d = if self.node_ok(pd.name) {
+                    a.resolution_def(pd.name)
+                } else {
+                    DefId { module: 0, node: NODE_NONE }
+                };
+                // Unit enum variants keep their spelling; pattern bindings take canonical ordinals.
+                let is_bind = d.node == id && d.module == a.module;
+                if is_bind {
+                    self.bind_local(id);
+                } else if self.node_ok(pd.name) {
+                    self.mix_span_text(a.at_const(pd.name).as_data.name.text);
+                }
+                self.hash_list(pd.children, depth + 1);
+            },
+            NODE_PATTERN_TUPLE | NODE_PATTERN_STRUCT | NODE_PATTERN_SLICE | NODE_PATTERN_OR => {
+                let pd = n.as_data.pattern;
+                if pd.qual != NODE_NONE {
+                    self.hash_node(pd.qual, depth + 1);
+                } else if pd.name != NODE_NONE && self.node_ok(pd.name) {
+                    self.mix_span_text(a.at_const(pd.name).as_data.name.text);
+                }
+                self.hash_list(pd.children, depth + 1);
+            },
+            NODE_PATTERN_FIELD => {
+                let pd = n.as_data.pattern;
+                if self.node_ok(pd.name) {
+                    self.mix_span_text(a.at_const(pd.name).as_data.name.text);
+                }
+                if pd.children.len == 0 {
+                    // Shorthand `S { x }`: field name was hashed above; also register binding ordinal.
+                    self.bind_local(pd.name);
+                } else {
+                    self.hash_list(pd.children, depth + 1);
+                }
+            },
+            NODE_PATTERN_REST => {
+                let pd = n.as_data.pattern;
+                self.hash_node(pd.name, depth + 1);
+            },
+            NODE_CLOSURE => {
+                let cl = unsafe a.ext(id).closure;
+                self.mix(cl.expr_body as u64);
+                self.mix(cl.params.len);
+                for i in 0..cl.params.len {
+                    let pid = unsafe a.list(cl.params)[i as usize];
+                    if self.node_ok(pid) {
+                        let p = unsafe a.at_const(pid).as_data.parameter;
+                        self.mix(p.is_mutable as u64);
+                        if self.node_ok(p.ty) {
+                            self.mix_tokens_of(a.at_const(p.ty).span);
+                        } else {
+                            self.mix(0);
+                        }
+                        self.bind_local(pid);
+                    }
+                }
+                self.mix(cl.returns.len);
+                for i in 0..cl.returns.len {
+                    let rid = unsafe a.list(cl.returns)[i as usize];
+                    if self.node_ok(rid) {
+                        self.mix_tokens_of(a.at_const(rid).span);
+                    }
+                }
+                self.hash_node(cl.body, depth + 1);
+            },
+            NODE_FUNCTION => {
+                self.hash_fn(id, true);
+            },
+            NODE_CONST => {
+                let cd = unsafe n.as_data.const_def;
+                self.mix(cd.vis);
+                self.mix(cd.is_extern as u64);
+                self.mix(cd.is_static_mut as u64);
+                self.mix(cd.is_local as u64);
+                if self.node_ok(cd.name) {
+                    self.mix_span_text(a.at_const(cd.name).as_data.name.text);
+                }
+                if self.node_ok(cd.ty) {
+                    self.mix_tokens_of(a.at_const(cd.ty).span);
+                }
+                self.hash_node(cd.value, depth + 1);
+            },
+            NODE_FIELD_FOR => {
+                let fr = unsafe a.ext(id).for_stmt;
+                self.hash_node(fr.iterable, depth + 1);
+                self.bind_local(id);
+                if fr.binding != NODE_NONE && fr.binding != id {
+                    let ord = self.next_local - 1;
+                    self.locals.insert(fr.binding, ord);
+                }
+                self.hash_node(fr.body, depth + 1);
+            },
+            NODE_FIELD_IF => {
+                let ifs = n.as_data.if_stmt;
+                self.hash_node(ifs.condition, depth + 1);
+                self.hash_node(ifs.then_branch, depth + 1);
+                self.hash_node(ifs.else_branch, depth + 1);
+            },
+            _ => {
+                self.mix_tokens_of(n.span);
+            },
+        }
+    }
+
+    fn hash_module_ast(self: &mut Self) {
+        let a = unsafe &*self.a;
+        if a.nodes.len() == 0 {
+            self.mix_tokens_of(tok::Span::new(0, self.src.len() as u32));
+            return;
+        }
+        let root = a.root;
+        if !self.node_ok(root) || a.at_const(root).kind != NodeKind::NODE_PROGRAM {
+            self.mix_tokens_of(tok::Span::new(0, self.src.len() as u32));
+            return;
+        }
+        let items = a.at_const(root).as_data.program.items;
+        self.mix(items.len);
+        for i in 0..items.len {
+            let iid = unsafe a.list(items)[i as usize];
+            if !self.node_ok(iid) {
+                continue;
+            }
+            let k = a.at_const(iid).kind;
+            if k == NodeKind::NODE_FUNCTION {
+                self.hash_fn(iid, true);
+            } else if k == NodeKind::NODE_EXTEND {
+                let ex = unsafe a.ext(iid).extend_def;
+                self.mix(0x455854454E445F30u64);
+                self.mix(ex.is_unsafe as u64);
+                self.mix_attrs(iid);
+                self.mix_lifetimes(iid);
+                self.mix(ex.generics.len);
+                for g in 0..ex.generics.len {
+                    let gid = unsafe a.list(ex.generics)[g as usize];
+                    if self.node_ok(gid) {
+                        self.mix_tokens_of(a.at_const(gid).span);
+                    }
+                }
+                if self.node_ok(ex.target_type) {
+                    self.mix_tokens_of(a.at_const(ex.target_type).span);
+                }
+                if self.node_ok(ex.interface_type) {
+                    self.mix_tokens_of(a.at_const(ex.interface_type).span);
+                }
+                self.mix(ex.items.len);
+                for j in 0..ex.items.len {
+                    let mid = unsafe a.list(ex.items)[j as usize];
+                    if !self.node_ok(mid) {
+                        continue;
+                    }
+                    if a.at_const(mid).kind == NodeKind::NODE_FUNCTION {
+                        self.hash_fn(mid, true);
+                    } else {
+                        self.mix_tokens_of(a.at_const(mid).span);
+                    }
+                }
+            } else {
+                self.mix_tokens_of(a.at_const(iid).span);
+            }
+        }
+    }
+}
+
+/// Comment-, whitespace-, and local/parameter-rename-invariant hash of function `fn_node` in `a`.
+/// When `include_body` is false, only the signature, attributes, generics, and contracts are hashed
+/// (signature early cutoff).
+pub(package) fn canon_ast_fn_hash(a: &Ast, src: str, fn_node: NodeId, include_body: bool) u64 {
+    let mut ch = CanonHasher::new(a, src);
+    ch.hash_fn(fn_node, include_body);
+    return ch.h;
+}
+
+/// Comment-, whitespace-, and local/parameter-rename-invariant hash of a whole module AST.
+pub(package) fn canon_ast_module_hash(a: &Ast, src: str) u64 {
+    let mut ch = CanonHasher::new(a, src);
+    ch.hash_module_ast();
+    return ch.h;
+}
+
+/// Canonical AST hash of function `fn_node` in module `m` of package `p`.
+pub(package) fn canon_fn_hash(p: &loader::Package, m: ModuleId, fn_node: NodeId, include_body: bool) u64 {
+    if m as usize >= p.modules.len() || !p.modules[m as usize].has_ast {
+        return 0;
+    }
+    let a = unsafe &*p.module_ast_const(m);
+    let src = p.modules[m as usize].source.as_str();
+    return canon_ast_fn_hash(a, src, fn_node, include_body);
+}
+
+/// Canonical AST hash of module `m` of package `p`.
+pub(package) fn canon_module_hash(p: &loader::Package, m: ModuleId) u64 {
+    if m as usize >= p.modules.len() || !p.modules[m as usize].has_ast {
+        return 0;
+    }
+    let a = unsafe &*p.module_ast_const(m);
+    let src = p.modules[m as usize].source.as_str();
+    return canon_ast_module_hash(a, src);
 }

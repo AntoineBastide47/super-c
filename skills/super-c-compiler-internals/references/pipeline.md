@@ -107,7 +107,7 @@ Order facts that surprise people:
   `resolve()`, not before resolution and not after typecheck (`resolve_module`,
   `src/driver/emit.spc`).
 - There is **no `src/desugar/`**: `src/hir/lower.spc` is the pre-typecheck sugar desugar
-  (`launch`, `select`, `parallel for`), and `src/typechecker/gen_struct.spc` is the post-typecheck
+  (`launch`, `select`, `parallel for`, `|>`, `matches`), and `src/typechecker/gen_struct.spc` is the post-typecheck
   generative-struct and `std::collections::soa` syntax desugar (skipped when no generative syntax
   exists). The parser is `src/ast/parser.spc` (no `src/parser/` either).
 - Core IR lowering happens **inside borrowck** (and again on demand during emission for

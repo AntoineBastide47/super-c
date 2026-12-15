@@ -934,18 +934,6 @@ extend<A: Allocator> String<A> {
 
     // --- capacity & length ---------------------------------------------------------------------.
 
-    /// Bytes currently stored. `s.len()` (this method) is the public accessor; the small/large split is
-    /// internal. (A bare `s.len` would be a private member: a compile error outside this module.)
-    pub const fn len(self: &String<A>) usize
-        ensures |r| self.repr.small.len >= 0x80 && r == self.repr.large.len || self.repr.small.len < 0x80 && r == self.repr.small.len as usize
-        ensures |r| r as int == self.view().len()
-    {
-        if self.is_large() {
-            return self.repr.large.len;
-        }
-        return self.repr.small.len as usize;
-    }
-
     /// Total bytes available before the next growth: the real heap capacity, or the inline budget.
     pub const fn capacity(self: &String<A>) usize
         ensures |r| self.repr.small.len >= 0x80 && r == self.repr.large.cap - LARGE_BIT || self.repr.small.len < 0x80 && r == SSO_CAP
@@ -2917,6 +2905,20 @@ extend<A: Allocator> String<A> as Writer {
 // the end byte, an open end meaning `len()`: is a borrowed `str` sub-view (valid until the next
 // mutation, like `as_str`). Byte-addressed: bounds past `len` panic, and the caller keeps them on UTF-8
 // boundaries. No IndexMut: bytes are mutated through the growing/UTF-8-aware String API.
+extend<A: Allocator> String<A> as Len {
+    /// Bytes currently stored. `s.len()` (this method) is the public accessor; the small/large split is
+    /// internal. (A bare `s.len` would be a private member: a compile error outside this module.)
+    pub const fn len(self: &String<A>) usize
+        ensures |r| self.repr.small.len >= 0x80 && r == self.repr.large.len || self.repr.small.len < 0x80 && r == self.repr.small.len as usize
+        ensures |r| r as int == self.view().len()
+    {
+        if self.is_large() {
+            return self.repr.large.len;
+        }
+        return self.repr.small.len as usize;
+    }
+}
+
 extend<A: Allocator> String<A> as Index<u8, str> {
     pub fn index(self: &String<A>, i: usize) &u8 {
         if i >= self.len() {

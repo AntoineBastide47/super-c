@@ -86,6 +86,10 @@ a path.
 `return pair();` returns the call's tuple: its type must be the function's result type exactly (no
 widening: "mismatched types: expected '(i32, i32)', found '(i32, i64)'").
 
+The left-associative pipe operator `|>` feeds its left operand as the first argument of a call
+(`a |> f(b)` desugars in HIR to `f(a, b)`) or calls a bare callee (`a |> f` desugars to `f(a)`).
+Its precedence sits just above ranges and below all other binary operators.
+
 ### Contracts, Ghost Code, Specifications, and Invariants
 
 Moved to [contracts-and-specs.md](contracts-and-specs.md) (plus [heap-proofs.md](heap-proofs.md)
@@ -143,7 +147,9 @@ omitted field is zero-filled, and zero is not a valid value of its type here" (a
 field, ...). A union literal sets one member.
 `unsafe Reflect::zeroed::<T>()` is the all-zero value of any type. The address of a zero-sized field
 (`&s.tail` of a `[T; 0]` field) is its offset inside `s`; the address of any other zero-sized value
-is a shared sentinel.
+is a shared sentinel. A struct literal may end with `..base` (`S { f: v, ..base }`) to take
+omitted fields from `base` (moving omitted fields and dropping overridden owning fields; rejected
+on unions and structs with a custom `Free` conformance).
 
 An item name may not contain `__` after its leading underscores or start with `__sc`, and a type
 name may not start with `ptr_`, `ptrm_`, `slice_`, `dyn_`, `dynm_`, `dynb_`, `arr<N>`, `fn<N>`,
@@ -191,6 +197,18 @@ the matched type or widen to it; a range bound may name a constant (`0..=LIMIT`)
 ranges cover their type: `i64::MIN..=-1` and `0..=i64::MAX` make an `i64` switch exhaustive, and a
 `_` after such a cover is an unreachable arm. A tuple
 pattern (`(a, _)`, `(Some(x), mut n)`) destructures a tuple in arms, `if let` and `while let`.
+A slice/array pattern (`[]`, `[x]`, `[a, b, ..]`, `[first, ..mid, last]`, `..mut rest`) destructures
+fixed arrays `[T; N]` directly (exact compile-time length exhaustiveness) and any type implementing
+`SeqIndex<T, S>` (`Index<T, S> + Len`, with blanket conformance for every `Index<T, S> + Len` type:
+`[]T`, `[]mut T`, `Vector`, `Array`, `StaticVector`, `Deque`, `RingBuffer`, `String`, `str`,
+generic `C: SeqIndex<T, S>`, and user types) by calling `len`, `index`, and `index_range` with
+exhaustiveness checking over exact and minimum lengths; owning elements bind as `&T` while copyable
+elements bind by value. Types implementing `MatchView` (`type View; fn view(self: &Self) Self::View;`)
+can be matched against patterns of `Self::View` in `switch`, `if let`, `while let`, `matches`, and
+nested patterns (calling `view(&self)` once at a `switch` and running full exhaustiveness checking
+against `Self::View`, while direct struct/enum patterns on `Self` still match `Self` directly).
+`matches(val, pat)` and `matches(val, pat if guard)` test a value against a
+pattern (including `|` alternatives) and return `bool` (lowered in HIR to `switch`).
 A pattern matched against a reference (`&T` or `&mut T`, at the top or nested, as in
 `Option<&E>`) reads the referent: literal and range sub-patterns test the value, and
 names bound inside bind by `&` (or `&mut` through a `&mut` with no `&` above it), so

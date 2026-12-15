@@ -97,13 +97,6 @@ extend<T, A: Allocator> Vector<T, A> {
         return v;
     }
 
-    /// Number of elements.
-    pub const fn len(self: &Vector<T, A>) usize
-        ensures |r| r as int == self.view().len()
-    {
-        return self.len;
-    }
-
     /// Elements the current allocation can hold without growing.
     pub const fn capacity(self: &Vector<T, A>) usize
         ensures |r| r as int >= self.view().len()
@@ -971,6 +964,15 @@ extend<'a, T> VecIter<'a, T> as DoubleEndedIterator<&'a T> {
 // `i >= len`), and `v[lo..hi]`: any range form, `..=` including the end, an open end meaning the
 // vector's `len()`: is a borrowed `[]T` view of the elements. Views alias the buffer, so they are
 // invalidated by any reallocating mutation (push/reserve).
+extend<T, A: Allocator> Vector<T, A> as Len {
+    /// Number of elements.
+    pub const fn len(self: &Vector<T, A>) usize
+        ensures |r| r as int == self.view().len()
+    {
+        return self.len;
+    }
+}
+
 extend<T, A: Allocator> Vector<T, A> as Index<T, []T> {
     pub const fn index(self: &Vector<T, A>, i: usize) &T {
         if i >= self.len {

@@ -4884,6 +4884,47 @@ extend Package {
                 }
             }
         }
+        // `SeqIndex` slice patterns call `len`, `index`, and `index_range`.
+        for i in 0..a.seq_pats.len() {
+            let spu = a.seq_pats.at(i);
+            let ssp = a.at_const(spu.node).span;
+            let d = s.decl_at(ssp);
+            let mds: [DefId; 3] = [spu.len_md, spu.index_md, spu.range_md];
+            for k in 0..3 {
+                let dm = mds[k];
+                if dm.node == NODE_NONE {
+                    continue;
+                }
+                if d != CO_NONE {
+                    s.r_decl.push(d);
+                    s.r_tgt.push(def_key(dm));
+                    s.r_site.push(CO_NONE);
+                    s.r_chk.push(0);
+                }
+                if cancel {
+                    s.c_span.push(ssp.start as u64 << 32 | ssp.end as u64);
+                    s.c_tgt.push(def_key(dm));
+                }
+            }
+        }
+        // `MatchView` patterns call `view`.
+        for i in 0..a.match_views.len() {
+            let mvu = a.match_views.at(i);
+            let msp = a.at_const(mvu.node).span;
+            let d = s.decl_at(msp);
+            if mvu.view_md.node != NODE_NONE {
+                if d != CO_NONE {
+                    s.r_decl.push(d);
+                    s.r_tgt.push(def_key(mvu.view_md));
+                    s.r_site.push(CO_NONE);
+                    s.r_chk.push(0);
+                }
+                if cancel {
+                    s.c_span.push(msp.start as u64 << 32 | msp.end as u64);
+                    s.c_tgt.push(def_key(mvu.view_md));
+                }
+            }
+        }
         return s;
     }
 

@@ -1392,6 +1392,10 @@ extend Lexer {
                     self.add_token(TokenType::PipePipe);
                     return;
                 }
+                if self.match_byte(b'>') {
+                    self.add_token(TokenType::PipeGreater);
+                    return;
+                }
                 self.add_match(b'=', TokenType::PipeEqual, TokenType::Pipe);
                 return;
             },

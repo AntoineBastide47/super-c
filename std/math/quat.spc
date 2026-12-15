@@ -55,10 +55,6 @@ extend<T: Float> Quat<T> {
     /// The number of components.
     pub const LEN: usize = 4;
 
-    /// 4; an open-ended range (`q[1..]`) ends there.
-    pub const fn len(self: &Quat<T>) usize {
-        return 4;
-    }
     /// The identity rotation `1 + 0i + 0j + 0k`.
     pub fn identity() Quat<T> {
         return Quat::<T> { x: T::zero(), y: T::zero(), z: T::zero(), w: T::one() };
@@ -101,6 +97,13 @@ extend<T: Float> Quat<T> {
 }
 
 // `q[i]` is x, y, z, w for i = 0..3; an index of 4 or more traps.
+extend<T: Float> Quat<T> as Len {
+    /// 4; an open-ended range (`q[1..]`) ends there.
+    pub const fn len(self: &Quat<T>) usize {
+        return 4;
+    }
+}
+
 extend<T: Float> Quat<T> as Index<T, []T> {
     pub fn index(self: &Quat<T>, i: usize) &T {
         return switch i {

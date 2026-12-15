@@ -101,6 +101,9 @@ pub enum SyntaxKind {
     Forall,
     Exists,
     Old,
+    PatternSlice,
+    PatternRest,
+    Matches,
 }
 
 /// What a token is.
@@ -863,6 +866,9 @@ pub(package) const fn kind_of(k: NodeKind) SyntaxKind {
         NODE_FIELD_IF => If,
         NODE_FIELD_TYPE => TypePath,
         NODE_FIELD_NAME => Identifier,
+        NODE_PATTERN_SLICE => PatternSlice,
+        NODE_PATTERN_REST => PatternRest,
+        NODE_MATCHES => Matches,
     };
 }
 

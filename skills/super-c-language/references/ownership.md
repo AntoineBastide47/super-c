@@ -19,6 +19,10 @@ only for resources RAII does not manage (file descriptors, C allocations). Use `
 for deliberate leaks. At a scope exit the defers run (LIFO) before the scope's locals drop,
 also locals declared after the `defer` (a `let _ = f()` result is one): a deferred signal
 (`defer wg.done()`) fires before them, so put locals that must drop first in an inner block.
+In a function returning `Result` or `Option`, `defer(ok)` and `defer(err)` run conditionally in
+LIFO order with plain `defer`: `defer(ok)` runs on normal block exit and `Ok`/`Some` returns;
+`defer(err)` runs on `?` error propagation, cancellation, and `Err`/`None` returns (including
+dynamic returns by inspecting the return value's discriminant).
 
 A `Box` is never null, as in Rust. `Reflect::zeroed` cannot build a value that holds one by value ("'Reflect::zeroed'
 cannot build a value that holds a Box"; in generic code the instance panics), and a struct literal

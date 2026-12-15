@@ -233,6 +233,9 @@ fn check_free_body(
             for i in 0..list.len {
                 check_free_body(p, a, src, unsafe a.list(list)[i as usize], in_within, errs);
             }
+            if n.as_data.struct_initializer.base != ast::NODE_NONE {
+                check_free_body(p, a, src, n.as_data.struct_initializer.base, in_within, errs);
+            }
         },
         NODE_FIELD_INITIALIZER => {
             check_free_body(p, a, src, n.as_data.field_initializer.value, in_within, errs);

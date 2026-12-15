@@ -32,11 +32,6 @@ extend<T, const N: usize> StaticVector<T, N> {
         return unsafe v.value;
     }
 
-    /// Number of live elements.
-    pub const fn len(self: &StaticVector<T, N>) usize {
-        return self.len;
-    }
-
     /// Always N.
     pub const fn capacity(self: &StaticVector<T, N>) usize {
         return N;
@@ -365,6 +360,13 @@ extend<T, const N: usize> StaticVector<T, N> {
 // `i >= len`), and `v[lo..hi]`: any range form, `..=` including the end, an open end meaning the
 // vector's `len()`: is a borrowed `[]T` view of the elements. Views alias the inline buffer, so they
 // are invalidated when the StaticVector is moved.
+extend<T, const N: usize> StaticVector<T, N> as Len {
+    /// Number of live elements.
+    pub const fn len(self: &StaticVector<T, N>) usize {
+        return self.len;
+    }
+}
+
 extend<T, const N: usize> StaticVector<T, N> as Index<T, []T> {
     pub const fn index(self: &StaticVector<T, N>, i: usize) &T {
         if i >= self.len {

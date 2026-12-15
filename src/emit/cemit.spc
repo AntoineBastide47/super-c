@@ -20364,13 +20364,24 @@ extend CEmit {
                 let lsp = b.constant(b.operand(b.oper_arg((t.args_start + 2) as usize)).data);
                 let rsp = b.constant(b.operand(b.oper_arg((t.args_start + 3) as usize)).data);
                 o.push_str("fprintf(stderr, \"assertion failed: `");
-                push_assert_src(src.slice(lsp.raw.start as usize, lsp.raw.end as usize), ESC_FMT, o);
-                if t.sw_len == 2 {
-                    o.push_str(" == ");
+                if t.sw_len == 4 || t.sw_len == 5 {
+                    o.push_str("allocs(");
+                    push_assert_src(src.slice(lsp.raw.start as usize, lsp.raw.end as usize), ESC_FMT, o);
+                    if t.sw_len == 4 {
+                        o.push_str(") <= 0");
+                    } else {
+                        o.push_str(") <= ");
+                        push_assert_src(src.slice(rsp.raw.start as usize, rsp.raw.end as usize), ESC_FMT, o);
+                    }
                 } else {
-                    o.push_str(" != ");
+                    push_assert_src(src.slice(lsp.raw.start as usize, lsp.raw.end as usize), ESC_FMT, o);
+                    if t.sw_len == 2 {
+                        o.push_str(" == ");
+                    } else {
+                        o.push_str(" != ");
+                    }
+                    push_assert_src(src.slice(rsp.raw.start as usize, rsp.raw.end as usize), ESC_FMT, o);
                 }
-                push_assert_src(src.slice(rsp.raw.start as usize, rsp.raw.end as usize), ESC_FMT, o);
                 o.push_str("`\\n\"); ");
                 ok = self.assert_value_line(o, b, "left: ", b.oper_arg(t.args_start as usize)) && self.assert_value_line(
                     o,

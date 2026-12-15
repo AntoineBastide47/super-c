@@ -31,6 +31,7 @@ pub(package) const PC_RANGE: u8 = 4; // valued (arity 0 or 1): val..=hi, bits; o
 pub(package) const PC_TUPLE: u8 = 5; // subs = elements (single, always-complete constructor)
 pub(package) const PC_STRUCT: u8 = 6; // decl = struct; subs = every field in decl order (absent = wild)
 pub(package) const PC_OPAQUE: u8 = 7; // string/float literal: only a wildcard or the same spelling covers it
+pub(package) const PC_SLICE: u8 = 8; // slice pattern: val = prefix_len, hi = suffix_len (or -1 if exact), subs = prefix ++ suffix
 
 /// The absent pattern, path, or node index.
 pub(package) const P_NONE: u32 = 0xFFFFFFFF;
@@ -399,6 +400,15 @@ extend<'a> PatCx<'a> {
             self.norm_struct(pid, vd, out);
             return;
         }
+        if k == NodeKind::NODE_PATTERN_SLICE {
+            self.tree_refused = true;
+            self.norm_slice(pid, out);
+            return;
+        }
+        if k == NodeKind::NODE_PATTERN_REST {
+            out.push(self.wild(pid));
+            return;
+        }
         // Unknown pattern shape: cover nothing beyond itself.
         out.push(self.leaf(PC_OPAQUE, pid, pid));
     }
@@ -643,6 +653,186 @@ extend<'a> PatCx<'a> {
         }
     }
 
+    // Normalize a slice/array pattern `[p0, .., pk]`: on a fixed array `[T; N]` it expands directly
+    // to a `PC_TUPLE` of arity `N` (filling the rest gap with wildcards); on a dynamic slice it
+    // produces `PC_SLICE` with `val = prefix_len`, `hi = suffix_len` (or `-1` if exact).
+    fn norm_slice(self: &mut Self, pid: NodeId, out: &mut Vector<u32>) {
+        let pd = self.f.node(pid).as_data.pattern;
+        let mut pre = Vector::<NodeId>::new();
+        let mut suf = Vector::<NodeId>::new();
+        let mut has_rest = false;
+        for i in 0..pd.children.len {
+            let cid = unsafe self.f.list(pd.children)[i as usize];
+            if self.f.node(cid).kind == NodeKind::NODE_PATTERN_REST {
+                has_rest = true;
+            } else if !has_rest {
+                pre.push(cid);
+            } else {
+                suf.push(cid);
+            }
+        }
+        let mut arr_len: i64 = -1;
+        let mut t = self.f.node_type(pid);
+        while t != TYPE_NONE {
+            let y = *self.f.ty(t);
+            if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
+                t = y.as_data.elem;
+            } else {
+                if y.kind == TypeKind::TYPE_ARRAY {
+                    arr_len = y.as_data.arr.len;
+                }
+                break;
+            }
+        }
+        let plen = pre.len() as u32;
+        let slen = suf.len() as u32;
+        if arr_len >= 0 {
+            let n = arr_len as u32;
+            if !has_rest && plen != n || has_rest && plen + slen > n {
+                out.push(self.leaf(PC_OPAQUE, pid, pid));
+                return;
+            }
+            let mut alts = Vector::<u32>::new();
+            let mut kids = Vector::<ChildAlts>::new();
+            for i in 0..plen {
+                let start = alts.len();
+                self.normalize(pre[i as usize], &mut alts);
+                if alts.len() == start {
+                    alts.push(self.wild(pre[i as usize]));
+                }
+                kids.push(
+                    ChildAlts { slot: i as i32, start: start as u32, len: (alts.len() - start) as u32, cursor: 0 },
+                );
+            }
+            for i in 0..slen {
+                let start = alts.len();
+                self.normalize(suf[i as usize], &mut alts);
+                if alts.len() == start {
+                    alts.push(self.wild(suf[i as usize]));
+                }
+                let slot = (n - slen + i) as i32;
+                kids.push(ChildAlts { slot: slot, start: start as u32, len: (alts.len() - start) as u32, cursor: 0 });
+            }
+            loop {
+                if !self.spend(n + 1) {
+                    out.push(self.wild(pid));
+                    return;
+                }
+                let sub_start = self.subs.len() as u32;
+                for _s in 0..n {
+                    self.subs.push(P_NONE);
+                }
+                for i in 0..kids.len() {
+                    let k = kids[i];
+                    self.subs.set((sub_start + k.slot as u32) as usize, alts[(k.start + k.cursor) as usize]);
+                }
+                for s in 0..n {
+                    if self.subs[(sub_start + s) as usize] == P_NONE {
+                        let w = self.wild(pid);
+                        self.subs.set((sub_start + s) as usize, w);
+                    }
+                }
+                self.pats.push(
+                    NPat {
+                        kind: PC_TUPLE,
+                        uns: false,
+                        bits: 0,
+                        val: 0,
+                        hi: 0,
+                        decl: DefId { module: 0, node: NODE_NONE },
+                        node: pid,
+                        sub_start: sub_start,
+                        sub_len: n,
+                        arity: n,
+                    },
+                );
+                out.push(self.pats.len() as u32 - 1);
+                let mut carried = true;
+                let mut i2: usize = 0;
+                while carried && i2 < kids.len() {
+                    let c = kids[i2].cursor + 1;
+                    if c < kids[i2].len {
+                        kids[i2].cursor = c;
+                        carried = false;
+                    } else {
+                        kids[i2].cursor = 0;
+                        i2 += 1;
+                    }
+                }
+                if carried {
+                    break;
+                }
+            }
+            return;
+        }
+        // Dynamic slice: build PC_SLICE with subs = prefix ++ suffix (Cartesian expansion for nested or-patterns).
+        let total = plen + slen;
+        let mut alts = Vector::<u32>::new();
+        let mut kids = Vector::<ChildAlts>::new();
+        for i in 0..plen {
+            let start = alts.len();
+            self.normalize(pre[i as usize], &mut alts);
+            if alts.len() == start {
+                alts.push(self.wild(pre[i as usize]));
+            }
+            kids.push(ChildAlts { slot: i as i32, start: start as u32, len: (alts.len() - start) as u32, cursor: 0 });
+        }
+        for i in 0..slen {
+            let start = alts.len();
+            self.normalize(suf[i as usize], &mut alts);
+            if alts.len() == start {
+                alts.push(self.wild(suf[i as usize]));
+            }
+            kids.push(
+                ChildAlts { slot: (plen + i) as i32, start: start as u32, len: (alts.len() - start) as u32, cursor: 0 },
+            );
+        }
+        loop {
+            if !self.spend(total + 1) {
+                out.push(self.wild(pid));
+                return;
+            }
+            let sub_start = self.subs.len() as u32;
+            for _s in 0..total {
+                self.subs.push(P_NONE);
+            }
+            for i in 0..kids.len() {
+                let k = kids[i];
+                self.subs.set((sub_start + k.slot as u32) as usize, alts[(k.start + k.cursor) as usize]);
+            }
+            self.pats.push(
+                NPat {
+                    kind: PC_SLICE,
+                    uns: false,
+                    bits: 0,
+                    val: plen,
+                    hi: pick(has_rest, slen, -1i64),
+                    decl: DefId { module: 0, node: NODE_NONE },
+                    node: pid,
+                    sub_start: sub_start,
+                    sub_len: total,
+                    arity: total,
+                },
+            );
+            out.push(self.pats.len() as u32 - 1);
+            let mut carried = true;
+            let mut i2: usize = 0;
+            while carried && i2 < kids.len() {
+                let c = kids[i2].cursor + 1;
+                if c < kids[i2].len {
+                    kids[i2].cursor = c;
+                    carried = false;
+                } else {
+                    kids[i2].cursor = 0;
+                    i2 += 1;
+                }
+            }
+            if carried {
+                break;
+            }
+        }
+    }
+
     /// Append arm pattern `pid` (all alternatives) as single-column rows for arm `arm`.
     pub(package) fn add_arm(self: &mut Self, pid: NodeId, arm: u32) {
         let mut alts = Vector::<u32>::new();
@@ -687,6 +877,9 @@ extend<'a> PatCx<'a> {
         }
         if rp.kind == PC_OPAQUE {
             return rp.val == qp.val || self.same_spelling(rp.node, qp.node);
+        }
+        if rp.kind == PC_SLICE {
+            return rp.val == qp.val && rp.hi == qp.hi;
         }
         // Tuple/struct: single constructor.
         return true;
@@ -855,6 +1048,187 @@ extend<'a> PatCx<'a> {
         return found;
     }
 
+    // Whether the non-wild heads `seen[from..]` are all slice constructors (at least one).
+    const fn slice_column(self: &Self, from: usize) bool {
+        for s2 in from..self.seen.len() {
+            if self.pats.at(self.seen[s2] as usize).kind != PC_SLICE {
+                return false;
+            }
+        }
+        return self.seen.len() > from;
+    }
+
+    // Push `arity` element columns for slice head `hp` at concrete length `len` (when `!open_tail`)
+    // or at open tail (`open_tail`, with `max_pre` prefix slots and `max_suf` suffix slots).
+    fn push_slice_elems(self: &mut Self, hp: NPat, len: u32, open_tail: bool, max_pre: u32, max_suf: u32) {
+        let arity = pick(open_tail, max_pre + max_suf, len);
+        if hp.kind == PC_WILD {
+            for _k in 0..arity {
+                let w = self.wild(hp.node);
+                self.mcells.push(w);
+            }
+            return;
+        }
+        let p = hp.val as u32;
+        let s: u32 = if hp.hi >= 0 {
+            hp.hi as u32
+        } else {
+            0
+        };
+        for k in 0..p {
+            self.mcells.push(self.subs[(hp.sub_start + k) as usize]);
+        }
+        let mid: u32 = if open_tail {
+            max_pre - p + (max_suf - s)
+        } else {
+            len - p - s
+        };
+        for _k in 0..mid {
+            let w = self.wild(hp.node);
+            self.mcells.push(w);
+        }
+        for k in 0..s {
+            self.mcells.push(self.subs[(hp.sub_start + p + k) as usize]);
+        }
+    }
+
+    // Whether a slice head `hp` matches concrete length `len` (or open tail when `open_tail`).
+    const fn slice_matches_len(hp: NPat, len: u32, open_tail: bool) bool {
+        if hp.kind == PC_WILD {
+            return true;
+        }
+        if hp.kind != PC_SLICE {
+            return false;
+        }
+        if open_tail {
+            return hp.hi >= 0;
+        }
+        if hp.hi < 0 {
+            return hp.val as u32 == len;
+        }
+        return (hp.val + hp.hi) as u32 <= len;
+    }
+
+    // Specialize a slice column for one length `len` (or open tail) and check usefulness.
+    fn useful_slice_one(
+        self: &mut Self,
+        rs: usize,
+        rn: usize,
+        qrow: usize,
+        len: u32,
+        open_tail: bool,
+        max_pre: u32,
+        max_suf: u32,
+    ) bool {
+        let q = self.mrows[qrow];
+        let qs = (q >> 32) as usize;
+        let ql = (q & 0xFFFFFFFFu64) as usize;
+        let q0p = *self.pats.at(self.mcells[qs] as usize);
+        if !PatCx::slice_matches_len(q0p, len, open_tail) {
+            return false;
+        }
+        let arity = pick(open_tail, max_pre + max_suf, len) as usize;
+        let wm_c = self.mcells.len();
+        let wm_r = self.mrows.len();
+        let wm_p = self.pats.len();
+        let nrs = self.mrows.len();
+        let mut nrn: usize = 0;
+        for r in 0..rn {
+            let row = self.mrows[rs + r];
+            let rstart = (row >> 32) as usize;
+            let rlen = (row & 0xFFFFFFFFu64) as usize;
+            let hp = *self.pats.at(self.mcells[rstart] as usize);
+            if !PatCx::slice_matches_len(hp, len, open_tail) {
+                continue;
+            }
+            let ns = self.mcells.len();
+            self.push_slice_elems(hp, len, open_tail, max_pre, max_suf);
+            for c2 in 1..rlen {
+                self.mcells.push(self.mcells[rstart + c2]);
+            }
+            self.mrows.push(ns as u64 << 32 | (arity + rlen - 1) as u64);
+            nrn += 1;
+        }
+        let nqs = self.mcells.len();
+        self.push_slice_elems(q0p, len, open_tail, max_pre, max_suf);
+        for c2 in 1..ql {
+            self.mcells.push(self.mcells[qs + c2]);
+        }
+        let nq = self.mrows.len();
+        self.mrows.push(nqs as u64 << 32 | (arity + ql - 1) as u64);
+        let res = self.useful_rec(nrs, nrn, nq);
+        self.cut(wm_c, wm_r, wm_p);
+        return res;
+    }
+
+    // Usefulness for a slice-headed column (either a PC_SLICE query or a PC_WILD query over PC_SLICE heads).
+    fn useful_slice_col(self: &mut Self, rs: usize, rn: usize, qrow: usize) bool {
+        let q = self.mrows[qrow];
+        let qs = (q >> 32) as usize;
+        let q0p = *self.pats.at(self.mcells[qs] as usize);
+        if q0p.kind == PC_SLICE && q0p.hi < 0 {
+            return self.useful_slice_one(rs, rn, qrow, q0p.val as u32, false, 0, 0);
+        }
+        let mut max_len: u32 = 0;
+        let mut max_pre: u32 = 0;
+        let mut max_suf: u32 = 0;
+        if q0p.kind == PC_SLICE {
+            let p = q0p.val as u32;
+            let s = q0p.hi as u32;
+            if p + s > max_len {
+                max_len = p + s;
+            }
+            if p > max_pre {
+                max_pre = p;
+            }
+            if s > max_suf {
+                max_suf = s;
+            }
+        }
+        for r in 0..rn {
+            let row = self.mrows[rs + r];
+            let hp = *self.pats.at(self.mcells[(row >> 32) as usize] as usize);
+            if hp.kind == PC_SLICE {
+                let p = hp.val as u32;
+                let s: u32 = if hp.hi >= 0 {
+                    hp.hi as u32
+                } else {
+                    0
+                };
+                let l = p + s;
+                if l > max_len {
+                    max_len = l;
+                }
+                if hp.hi >= 0 {
+                    if p > max_pre {
+                        max_pre = p;
+                    }
+                    if s > max_suf {
+                        max_suf = s;
+                    }
+                }
+            }
+        }
+        let lo_len: u32 = if q0p.kind == PC_SLICE {
+            (q0p.val + q0p.hi) as u32
+        } else {
+            0
+        };
+        let hi_len = if max_len > 64 {
+            64u32
+        } else {
+            max_len
+        };
+        let mut l = lo_len;
+        while l <= hi_len {
+            if self.useful_slice_one(rs, rn, qrow, l, false, 0, 0) {
+                return true;
+            }
+            l += 1;
+        }
+        return self.useful_slice_one(rs, rn, qrow, hi_len + 1, true, max_pre, max_suf);
+    }
+
     // Usefulness of the query row at mrows[qrow] against the matrix rows mrows[rs..rs+rn]
     // (classic specialization; or-patterns were expanded at normalization). All storage is the
     // watermarked arena: each level appends its specialized matrix + query and truncates on return.
@@ -875,6 +1249,11 @@ extend<'a> PatCx<'a> {
         let wm_r = self.mrows.len();
         let wm_p = self.pats.len();
         let q0p = *self.pats.at(q0 as usize);
+        if q0k == PC_SLICE {
+            let r = self.useful_slice_col(rs, rn, qrow);
+            self.cut(wm_c, wm_r, wm_p);
+            return r;
+        }
         if q0k != PC_WILD && !is_ival(&q0p) {
             let r = self.useful_by(rs, rn, qrow, q0, true);
             self.cut(wm_c, wm_r, wm_p);
@@ -902,6 +1281,12 @@ extend<'a> PatCx<'a> {
             let mut hi = dom_max(h0.uns, h0.bits);
             let empty = q0k != PC_WILD && !ival_of(&q0p, &mut lo, &mut hi);
             let r = !empty && self.useful_split(rs, rn, qrow, wm_s, lo, hi, h0);
+            self.seen.truncate(wm_s);
+            self.cut(wm_c, wm_r, wm_p);
+            return r;
+        }
+        if self.slice_column(wm_s) {
+            let r = self.useful_slice_col(rs, rn, qrow);
             self.seen.truncate(wm_s);
             self.cut(wm_c, wm_r, wm_p);
             return r;

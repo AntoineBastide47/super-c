@@ -43,10 +43,6 @@ extend<T> Distinct<T> {
         return Distinct::<T> { items: items };
     }
 
-    pub const fn len(self: &Self) usize {
-        return self.items.len();
-    }
-
     pub const fn is_empty(self: &Self) bool {
         return self.items.len() == 0;
     }
@@ -60,6 +56,12 @@ extend<T> Distinct<T> {
 
     pub const fn as_slice(self: &Self) []T {
         return self.items.as_slice();
+    }
+}
+
+extend<T> Distinct<T> as Len {
+    pub const fn len(self: &Self) usize {
+        return self.items.len();
     }
 }
 
@@ -112,10 +114,6 @@ extend<T> DisjointRanges<T> {
         return DisjointRanges::<T> { ranges: ranges };
     }
 
-    pub const fn len(self: &Self) usize {
-        return self.ranges.len();
-    }
-
     pub const fn is_empty(self: &Self) bool {
         return self.ranges.len() == 0;
     }
@@ -129,6 +127,12 @@ extend<T> DisjointRanges<T> {
 
     pub const fn as_slice(self: &Self) [](T, T) {
         return self.ranges.as_slice();
+    }
+}
+
+extend<T> DisjointRanges<T> as Len {
+    pub const fn len(self: &Self) usize {
+        return self.ranges.len();
     }
 }
 

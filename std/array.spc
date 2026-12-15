@@ -25,12 +25,14 @@ extern "C" {
     fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
 }
 
-extend<T, const N: usize> Array<T, N> {
+extend<T, const N: usize> Array<T, N> as Len {
     /// Always N.
     pub const fn len(self: &Array<T, N>) usize {
         return N;
     }
+}
 
+extend<T, const N: usize> Array<T, N> {
     /// Always N.
     pub const fn capacity(self: &Array<T, N>) usize {
         return N;

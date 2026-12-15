@@ -11632,6 +11632,9 @@ extend Interp {
                 }
                 return self.fx_scan_pat(m, child, depth + 1);
             },
+            NODE_PATTERN_SLICE | NODE_PATTERN_REST => {
+                return FX_MAYBE;
+            },
             NODE_PATTERN_NAME | NODE_PATTERN_OR | NODE_PATTERN_TUPLE | NODE_PATTERN_STRUCT => {
                 // tuple/struct patterns match through pat_match only as enum-variant payloads; a
                 // paren-group tuple (no name, one child) passes through
@@ -11757,6 +11760,9 @@ extend Interp {
                     if acc == FX_NO {
                         return FX_NO;
                     }
+                }
+                if n.as_data.struct_initializer.base != NODE_NONE {
+                    acc = fx_meet(acc, self.fx_scan_expr(m, owner, n.as_data.struct_initializer.base, depth + 1, deep));
                 }
                 return acc;
             },

@@ -163,6 +163,9 @@ extend<T: Float> DualQuat<T> {
     pub fn cast<U: Float>(self: DualQuat<T>) DualQuat<U> {
         return DualQuat::<U> { real: self.real.cast::<U>(), dual: self.dual.cast::<U>() };
     }
+}
+
+extend<T: Float> DualQuat<T> as Len {
     /// 2; an open-ended range (`dq[1..]`) ends there.
     pub const fn len(self: &DualQuat<T>) usize {
         return 2;

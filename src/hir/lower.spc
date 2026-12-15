@@ -52,7 +52,84 @@ fn lower_marker(ast: &mut Ast, package: *const loader::Package, i: NodeId) {
         lower_select(ast, package, i);
     } else if kind == NodeKind::NODE_PARALLEL_FOR {
         lower_parallel_for(ast, package, i);
+    } else if kind == NodeKind::NODE_BINARY && unsafe ast.at_const(i).as_data.binary.op == tt::TokenType::PipeGreater {
+        lower_pipe(ast, i);
+    } else if kind == NodeKind::NODE_MATCHES {
+        lower_matches(ast, i);
     }
+}
+
+// `matches(val, pat [if guard])` becomes `switch val { pat [if guard] => true, _ => false }`.
+// Rewritten in place so the outer node keeps its id and span; the fallback `_` has an empty span
+// so unreachable-arm lint stays silent when `pat` is already irrefutable.
+fn lower_matches(ast: &mut Ast, id: NodeId) {
+    let md = ast.at_const(id).as_data.match_arm;
+    let sp = ast.at_const(id).span;
+    let t_lit = add_node(
+        ast,
+        Node {
+            kind: NODE_LITERAL,
+            span: sp,
+            as_data: NodeAs { literal: LiteralData { raw: sp, token_type: tt::TokenType::True, seg: false } },
+        },
+    );
+    let f_lit = add_node(
+        ast,
+        Node {
+            kind: NODE_LITERAL,
+            span: sp,
+            as_data: NodeAs { literal: LiteralData { raw: sp, token_type: tt::TokenType::False, seg: false } },
+        },
+    );
+    let arm_true = add_node(
+        ast,
+        Node {
+            kind: NODE_MATCH_ARM,
+            span: sp,
+            as_data: NodeAs { match_arm: MatchArmData { pattern: md.pattern, guard: md.guard, body: t_lit } },
+        },
+    );
+    let wild = add_node(ast, Node { kind: NODE_PATTERN_WILDCARD, span: tok::Span::new(sp.start, sp.start) });
+    let arm_false = add_node(
+        ast,
+        Node {
+            kind: NODE_MATCH_ARM,
+            span: tok::Span::new(sp.start, sp.start),
+            as_data: NodeAs { match_arm: MatchArmData { pattern: wild, guard: NODE_NONE, body: f_lit } },
+        },
+    );
+    let mark = ast.mark();
+    ast.push(arm_true);
+    ast.push(arm_false);
+    let arms = ast.commit(mark);
+    ast.at(id).kind = NODE_MATCH;
+    ast.at(id).as_data = NodeAs { match_expr: MatchData { value: md.body, arms: arms } };
+}
+
+// `lhs |> callee(a0, a1)` becomes `callee(lhs, a0, a1)`; `lhs |> callee` becomes `callee(lhs)`.
+// Rewritten in place so the outer node keeps its id and span for chains `(a |> f) |> g(b)`.
+fn lower_pipe(ast: &mut Ast, id: NodeId) {
+    let b = unsafe ast.at_const(id).as_data.binary;
+    let lhs = b.left;
+    let rhs = b.right;
+    let rkind = ast.at_const(rhs).kind;
+    let mut callee = rhs;
+    let mut extra = Vector::<NodeId>::new();
+    if rkind == NodeKind::NODE_CALL {
+        let rc = ast.at_const(rhs).as_data.call;
+        callee = rc.callee;
+        for k in 0..rc.args.len {
+            extra.push(unsafe ast.list(rc.args)[k as usize]);
+        }
+    }
+    let mark = ast.mark();
+    ast.push(lhs);
+    for k in 0..extra.len() {
+        ast.push(extra[k]);
+    }
+    let new_args = ast.commit(mark);
+    ast.at(id).kind = NODE_CALL;
+    ast.at(id).as_data = NodeAs { call: CallData { callee: callee, args: new_args } };
 }
 
 // The marker is SingleData wrapping a `NODE_CALL` with a placeholder callee; seeding that callee's

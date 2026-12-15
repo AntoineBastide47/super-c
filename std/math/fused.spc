@@ -423,11 +423,6 @@ extend<T: LargeElem> LargeVec<T> {
         return LargeVec::<T>::from_slice(v.e);
     }
 
-    /// The element count.
-    pub const fn len(self: &LargeVec<T>) usize {
-        return self.e.len();
-    }
-
     /// The elements.
     pub const fn as_slice(self: &LargeVec<T>) []T {
         return self.e[0..self.e.len()];
@@ -506,6 +501,13 @@ extend<T: LargeElem> LargeVec<T> as Free {
 extend<T: LargeElem> LargeVec<T> as Clone {
     pub fn clone(self: &LargeVec<T>) LargeVec<T> {
         return LargeVec::<T>::from_slice(self.as_slice());
+    }
+}
+
+extend<T: LargeElem> LargeVec<T> as Len {
+    /// The element count.
+    pub const fn len(self: &LargeVec<T>) usize {
+        return self.e.len();
     }
 }
 

@@ -196,14 +196,6 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> {
     /// The number of columns.
     pub const LEN: usize = C;
 
-    /// The number of columns, C; an open-ended range (`m[1..]`) ends there.
-    pub const fn len(self: &Mat<T, C, R>) usize
-        ensures |r| r == C
-        panics if false
-    {
-        return C;
-    }
-
     pub const fn from_cols(c: [Vec<T, R>; C]) Mat<T, C, R>
         ensures |r| forall i in 0..C { forall j in 0..R { r.c[i].e[j] == c[i].e[j] } }
         panics if false
@@ -430,6 +422,16 @@ extend<T: Scalar> Mat<T, 4, 4> {
 }
 
 // `m[i]` is column `i`; an index of C or more traps.
+extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Len {
+    /// The number of columns, C; an open-ended range (`m[1..]`) ends there.
+    pub const fn len(self: &Mat<T, C, R>) usize
+        ensures |r| r == C
+        panics if false
+    {
+        return C;
+    }
+}
+
 extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Index<Vec<T, R>, []Vec<T, R>> {
     pub fn index(self: &Mat<T, C, R>, i: usize) &Vec<T, R> {
         if i >= C {

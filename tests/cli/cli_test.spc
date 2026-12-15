@@ -50,14 +50,14 @@ fn duplicate_items_across_modules() {
     assert(r.out_shows(format("= note: the other definition is here\n--> {}/lib.spc:6:12", root).as_str()));
     p.mkfile(
         "sdup.spc",
-        "extend String {\n    pub fn len(self: &String) usize {\n        return 7;\n    }\n}\n\nfn main() i32 {\n    return 0;\n}\n",
+        "extend String {\n    pub fn capacity(self: &String) usize {\n        return 7;\n    }\n}\n\nfn main() i32 {\n    return 0;\n}\n",
     );
     let s = p.compile("sdup.spc");
     assert(s.exit != 0, "a duplicate of a std method fails");
     assert(
         s.out_shows(
             format(
-                "error: duplicate definition of 'len' for 'String': module '__std::string' also defines it\n--> {}/sdup.spc:2:12",
+                "error: duplicate definition of 'capacity' for 'String': module '__std::string' also defines it\n--> {}/sdup.spc:2:12",
                 root,
             ).as_str(),
         ),

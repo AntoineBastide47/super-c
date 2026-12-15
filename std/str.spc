@@ -426,12 +426,6 @@ extend str {
 
     // --- length & raw access -------------------------------------------------------------------.
 
-    /// Number of bytes in the view. `s.len()` is the accessor for the private `len` field.
-    @always_inline
-    pub const fn len(self: &str) usize {
-        return self.len;
-    }
-
     /// True when the view has no bytes.
     pub const fn is_empty(self: &str) bool
         ensures |r| r == (self.len() == 0)
@@ -879,6 +873,14 @@ extend str as Default {
 // end byte, an open end meaning `len()`: is the sub-view `slice(lo, hi)`. Byte-addressed: bounds past
 // `len` panic, and the caller keeps them on UTF-8 boundaries, exactly like `byte_at`/`slice`.
 // No IndexMut: a `str` is a read-only view. The byte and the sub-view borrow what the view borrows.
+extend str as Len {
+    /// Number of bytes in the view. `s.len()` is the accessor for the private `len` field.
+    @always_inline
+    pub const fn len(self: &str) usize {
+        return self.len;
+    }
+}
+
 extend str as Index<u8, str> {
     pub const fn index<'a>(self: &str<'a>, i: usize) &'a u8 {
         if i >= self.len() {

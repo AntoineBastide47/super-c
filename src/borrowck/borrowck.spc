@@ -2358,11 +2358,15 @@ extend tc::TypeChecker {
             self.tc_unmark_move(pat);
             return;
         }
-        if n.kind == NodeKind::NODE_PATTERN_TUPLE || n.kind == NodeKind::NODE_PATTERN_STRUCT {
+        if n.kind == NodeKind::NODE_PATTERN_TUPLE || n.kind == NodeKind::NODE_PATTERN_STRUCT || n.kind == NodeKind::NODE_PATTERN_SLICE {
             let cs = n.as_data.pattern.children;
             for i in 0..cs.len {
                 self.bc_pattern_depths(unsafe (*a).list(cs)[i as usize]);
             }
+            return;
+        }
+        if n.kind == NodeKind::NODE_PATTERN_REST && n.as_data.pattern.name != NODE_NONE {
+            self.bc_pattern_depths(n.as_data.pattern.name);
         }
     }
 
@@ -2680,7 +2684,11 @@ extend tc::TypeChecker {
             NODE_CAST => self.tc_scan_returns_attributable(m, n.as_data.cast.expression, d),
             NODE_GENERIC_SPECIALIZATION => self.tc_scan_returns_attributable(m, n.as_data.specialization.expression, d),
             NODE_ARRAY_LITERAL | NODE_TUPLE => self.tc_scan_list_attributable(m, n.as_data.array_literal.elements, d),
-            NODE_STRUCT_INITIALIZER => self.tc_scan_list_attributable(m, n.as_data.struct_initializer.fields, d),
+            NODE_STRUCT_INITIALIZER => self.tc_scan_list_attributable(m, n.as_data.struct_initializer.fields, d) && (n.as_data.struct_initializer.base == NODE_NONE || self.tc_scan_returns_attributable(
+                m,
+                n.as_data.struct_initializer.base,
+                d,
+            )),
             NODE_FIELD_INITIALIZER => self.tc_scan_returns_attributable(m, n.as_data.field_initializer.value, d),
             NODE_RANGE => self.tc_scan_returns_attributable(m, n.as_data.pattern_range.start, d) && self.tc_scan_returns_attributable(
                 m,

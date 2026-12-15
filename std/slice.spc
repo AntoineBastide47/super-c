@@ -16,12 +16,14 @@ pub struct Slice<'a, T> {
     pub len: usize, // number of elements
 }
 
-extend<T> Slice<T> {
+extend<T> Slice<T> as Len {
     /// Number of elements (the field and this method are the same value).
     pub const fn len(self: &Slice<T>) usize {
         return self.len;
     }
+}
 
+extend<T> Slice<T> {
     /// True when the view has no elements.
     pub const fn is_empty(self: &Slice<T>) bool {
         return self.len == 0;
@@ -86,12 +88,14 @@ pub struct SliceMut<'a, T> {
     pub len: usize, // number of elements
 }
 
-extend<T> SliceMut<T> {
+extend<T> SliceMut<T> as Len {
     /// Number of elements in the view.
     pub const fn len(self: &SliceMut<T>) usize {
         return self.len;
     }
+}
 
+extend<T> SliceMut<T> {
     pub const fn is_empty(self: &SliceMut<T>) bool {
         return self.len == 0;
     }

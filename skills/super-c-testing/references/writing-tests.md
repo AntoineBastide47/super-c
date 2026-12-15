@@ -155,6 +155,9 @@ Requirements:
 | `assert(cond, "msg")` | Fails with message, source text, and file:line |
 | `assert_eq(a, b)` | Fails with left/right values, source text, and file:line |
 | `assert_ne(a, b)` | Fails when values are equal |
+| `assert_no_alloc(expr)` | Evaluates `expr`, returns its value, and aborts if it performed any heap allocation |
+| `assert_allocs(max, expr)` | Evaluates `expr`, returns its value, and aborts if heap allocations exceed `max` |
+| `alloc_count()` / `alloc_delta(before)` | Enables allocation tracking if off and returns cumulative or delta heap allocation count (`std/test.spc`) |
 
 Arguments are only **read** (not moved): asserting on an owned `String` leaves it
 usable. The source text of the expression is captured at compile time; a message spells at

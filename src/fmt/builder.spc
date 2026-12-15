@@ -94,12 +94,12 @@ pub(package) fn format_program(ast: *const Ast, source: str, width: i32, out: &m
     return b.emitted_trivia;
 }
 
-/// Precedence ladder for parenthesis re-insertion; binary operators use Parser::precedence (1..11).
+/// Precedence ladder for parenthesis re-insertion; binary operators use Parser::precedence (1..12).
 pub(package) const PREC_ASSIGN: i32 = 0;
 pub(package) const PREC_RANGE: i32 = 1;
-pub(package) const PREC_CAST: i32 = 12; // `as`: looser than prefix ops, tighter than any binary op (parser binary max = 11)
-pub(package) const PREC_UNARY: i32 = 13;
-pub(package) const PREC_POSTFIX: i32 = 14;
+pub(package) const PREC_CAST: i32 = 13; // `as`: looser than prefix ops, tighter than any binary op (parser binary max = 12)
+pub(package) const PREC_UNARY: i32 = 14;
+pub(package) const PREC_POSTFIX: i32 = 15;
 pub(package) const PREC_PRIMARY: i32 = 20;
 
 extend Builder {
@@ -988,6 +988,19 @@ extend Builder {
                 self.b_each(p.children, 2);
                 self.st.push(self.b_comma_list("(", cs, ")", false));
             },
+            NODE_PATTERN_SLICE => {
+                let p = n.as_data.pattern;
+                let cs = self.st.len();
+                self.b_each(p.children, 2);
+                self.st.push(self.b_comma_list("[", cs, "]", false));
+            },
+            NODE_PATTERN_REST => {
+                let p = n.as_data.pattern;
+                self.st.push(self.p.txt(".."));
+                if p.name != NODE_NONE {
+                    self.st.push(self.b_pattern(p.name));
+                }
+            },
             NODE_PATTERN_STRUCT => {
                 let p = n.as_data.pattern;
                 if p.qual != NODE_NONE {
@@ -1267,6 +1280,18 @@ extend Builder {
             NODE_MATCH => {
                 self.st.push(self.b_match(id));
             },
+            NODE_MATCHES => {
+                let m = n.as_data.match_arm;
+                self.st.push(self.p.txt("matches("));
+                self.st.push(self.b_expr(m.body));
+                self.st.push(self.p.txt(", "));
+                self.st.push(self.b_pattern(m.pattern));
+                if m.guard != NODE_NONE {
+                    self.st.push(self.p.txt(" if "));
+                    self.st.push(self.b_expr(m.guard));
+                }
+                self.st.push(self.p.txt(")"));
+            },
             NODE_FORALL | NODE_EXISTS => {
                 let f = unsafe self.ext(id).for_stmt;
                 self.st.push(self.p.txt(pick(n.kind == NodeKind::NODE_FORALL, "forall ", "exists ")));
@@ -1356,6 +1381,7 @@ extend Builder {
                 self.st.push(
                     self.b_struct_init_fields(
                         n.as_data.struct_initializer.fields,
+                        n.as_data.struct_initializer.base,
                         self.nd(n.as_data.struct_initializer.ty).span.end,
                         n.span.end,
                     ),
@@ -1505,9 +1531,9 @@ extend Builder {
         return self.cat(v);
     }
 
-    fn b_struct_init_fields(self: &mut Self, fields: NodeList, open_end: u32, close_pos: u32) d::DocId {
+    fn b_struct_init_fields(self: &mut Self, fields: NodeList, base: NodeId, open_end: u32, close_pos: u32) d::DocId {
         let fz = self.st.len();
-        if fields.len == 0 {
+        if fields.len == 0 && base == NODE_NONE {
             if !self.gap_has_trivia(open_end, close_pos) {
                 return self.p.txt("{}");
             }
@@ -1516,7 +1542,7 @@ extend Builder {
         self.b_each(fields, 0);
         // A comment between the fields only fits the broken shape, which is what the trivia-aware list builds;
         // without one, keep the flat `{ a: 1 }` form below byte for byte.
-        if self.list_has_trivia(fields, open_end, close_pos) {
+        if base == NODE_NONE && self.list_has_trivia(fields, open_end, close_pos) {
             return self.b_trivia_list("{", fz, fields, open_end, close_pos, "}", true);
         }
         // Struct literals: `{ a: 1, self: 2 }` flat, or broken one per line with a trailing comma.
@@ -1553,9 +1579,27 @@ extend Builder {
             }
             self.st.push(self.st[fz + i]);
         }
-        let lastk = self.nd(self.list_at(fields, (n - 1) as u32)).kind;
-        if lastk != NodeKind::NODE_FIELD_FOR && lastk != NodeKind::NODE_FIELD_IF {
-            self.st.push(self.p.ifbreak(","));
+        if base != NODE_NONE {
+            if n > 0 {
+                let pk = self.nd(self.list_at(fields, (n - 1) as u32)).kind;
+                if pk != NodeKind::NODE_FIELD_FOR && pk != NodeKind::NODE_FIELD_IF {
+                    self.st.push(self.p.txt(","));
+                }
+                self.st.push(
+                    if has_for {
+                        self.p.hardline()
+                    } else {
+                        self.p.line()
+                    },
+                );
+            }
+            self.st.push(self.p.txt(".."));
+            self.st.push(self.b_expr(base));
+        } else {
+            let lastk = self.nd(self.list_at(fields, (n - 1) as u32)).kind;
+            if lastk != NodeKind::NODE_FIELD_FOR && lastk != NodeKind::NODE_FIELD_IF {
+                self.st.push(self.p.ifbreak(","));
+            }
         }
         let ic = self.cat(inner);
         self.st.truncate(fz);
@@ -1588,6 +1632,7 @@ extend Builder {
             GreaterThanEqual => ">=",
             AmpersandAmpersand => "&&",
             PipePipe => "||",
+            PipeGreater => "|>",
             Implies => "==>",
             Ampersand => "&",
             Pipe => "|",
@@ -1725,7 +1770,14 @@ extend Builder {
                 self.st.push(self.p.txt(");"));
             },
             NODE_DEFER => {
-                self.st.push(self.p.txt("defer "));
+                let dm = n.as_data.single.mode;
+                if dm == DEFER_OK {
+                    self.st.push(self.p.txt("defer(ok) "));
+                } else if dm == DEFER_ERR {
+                    self.st.push(self.p.txt("defer(err) "));
+                } else {
+                    self.st.push(self.p.txt("defer "));
+                }
                 self.st.push(self.b_expr(n.as_data.single.value));
                 // A block operand ends the statement: `defer { .. };` does not parse.
                 if self.nd(n.as_data.single.value).kind != NodeKind::NODE_BLOCK {

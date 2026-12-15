@@ -1804,7 +1804,7 @@ extend Parser {
         let bstart = self.raw_peek().start();
         self.expect(TokenType::LeftBrace, "'{'");
         let items = if is_init {
-            self.parse_init_field_items(true)
+            self.parse_init_field_items(true, null)
         } else {
             self.parse_struct_field_items(true, is_gen)
         };
@@ -1825,7 +1825,7 @@ extend Parser {
         let tstart = self.raw_peek().start();
         self.expect(TokenType::LeftBrace, "'{'");
         let titems = if is_init {
-            self.parse_init_field_items(true)
+            self.parse_init_field_items(true, null)
         } else {
             self.parse_struct_field_items(true, is_gen)
         };
@@ -1839,7 +1839,7 @@ extend Parser {
                 let estart = self.raw_peek().start();
                 self.expect(TokenType::LeftBrace, "'{'");
                 let eitems = if is_init {
-                    self.parse_init_field_items(true)
+                    self.parse_init_field_items(true, null)
                 } else {
                     self.parse_struct_field_items(true, is_gen)
                 };
@@ -3015,10 +3015,21 @@ extend Parser {
         return self.ast.commit(mark);
     }
 
-    fn parse_init_field_items(self: &mut Self, in_for: bool) NodeList {
+    fn parse_init_field_items(self: &mut Self, in_for: bool, base_out: *mut NodeId) NodeList {
         let mark = self.ast.mark();
         let mut dummy_gen = false;
         while !self.check(TokenType::RightBrace) && !self.at_end() {
+            if !in_for && self.match(TokenType::Range) {
+                let bexpr = self.parse_expression();
+                if base_out != null {
+                    unsafe *base_out = bexpr;
+                }
+                let _ = self.match(TokenType::Comma);
+                if !self.check(TokenType::RightBrace) {
+                    self.error_here("struct update '..base' must be the last item in a struct literal");
+                }
+                break;
+            }
             if self.check(TokenType::InlineFor) {
                 self.ast.push(self.parse_field_for(true, &mut dummy_gen));
                 let _ = self.match(TokenType::Comma);
@@ -3063,12 +3074,13 @@ extend Parser {
 
     pub(package) fn parse_struct_initializer_after(self: &mut Self, ty: NodeId, start: u32) NodeId {
         self.expect(TokenType::LeftBrace, "'{'");
-        let fields = self.parse_init_field_items(false);
+        let mut base = NODE_NONE;
+        let fields = self.parse_init_field_items(false, &mut base);
         self.expect(TokenType::RightBrace, "'}'");
         return self.fin(
             NodeKind::NODE_STRUCT_INITIALIZER,
             start,
-            NodeAs { struct_initializer: StructInitializerData { ty: ty, fields: fields } },
+            NodeAs { struct_initializer: StructInitializerData { ty: ty, fields: fields, base: base } },
         );
     }
 
@@ -3285,6 +3297,52 @@ extend Parser {
                 start,
                 NodeAs { pattern: PatternData { children: self.ast.commit(mark) } },
             );
+        }
+        if self.match(TokenType::LeftBracket) {
+            let mark = self.ast.mark();
+            let mut seen_rest = false;
+            while !self.check(TokenType::RightBracket) && !self.at_end() {
+                if self.check(TokenType::Range) {
+                    let rstart = self.raw_peek().start();
+                    self.advance();
+                    if seen_rest {
+                        self.errors.emit(
+                            dc::CONSTANT_PATTERN_CANNOT_MUT,
+                            rstart,
+                            2,
+                            format("slice pattern can contain at most one '..'"),
+                        );
+                    }
+                    seen_rest = true;
+                    let mut rpat = NODE_NONE;
+                    if self.check(TokenType::Mut) || Parser::is_identifier_token(self.peek_type()) {
+                        let nstart = self.raw_peek().start();
+                        let is_mut = self.match(TokenType::Mut);
+                        let rname = self.identifier();
+                        if rname != NODE_NONE {
+                            if is_mut {
+                                self.ast.at(rname).as_data.name.is_mutable = true;
+                            }
+                            rpat = self.fin(
+                                NodeKind::NODE_PATTERN_NAME,
+                                nstart,
+                                NodeAs { pattern: PatternData { name: rname } },
+                            );
+                        }
+                    }
+                    self.ast.push(
+                        self.fin(NodeKind::NODE_PATTERN_REST, rstart, NodeAs { pattern: PatternData { name: rpat } }),
+                    );
+                } else {
+                    self.ast.push(self.parse_pattern());
+                }
+                if !self.match(TokenType::Comma) {
+                    break;
+                }
+            }
+            let children = self.ast.commit(mark);
+            self.expect(TokenType::RightBracket, "']'");
+            return self.fin(NodeKind::NODE_PATTERN_SLICE, start, NodeAs { pattern: PatternData { children: children } });
         }
         if self.check(TokenType::Underscore) {
             let token = self.advance();
@@ -3568,6 +3626,26 @@ extend Parser {
         }
         if kind == TokenType::Identifier && self.at_quantifier() {
             return self.parse_quantifier();
+        }
+        if kind == TokenType::Identifier && self.text_is(self.raw_peek(), "matches") && self.current + 1 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::LeftParen {
+            self.advance();
+            self.advance();
+            let value = self.parse_expression();
+            self.expect(TokenType::Comma, "','");
+            let pat_start = self.raw_peek().start();
+            let pattern = self.parse_pattern_alts(pat_start);
+            let mut guard = NODE_NONE;
+            if self.match(TokenType::If) {
+                guard = self.parse_expression();
+            }
+            let _ = self.match(TokenType::Comma);
+            self.expect(TokenType::RightParen, "')'");
+            self.ast.sugar_marks += 1;
+            return self.fin(
+                NodeKind::NODE_MATCHES,
+                start,
+                NodeAs { match_arm: MatchArmData { pattern: pattern, guard: guard, body: value } },
+            );
         }
         if kind == TokenType::Identifier && self.spec != 0 && self.text_is(self.raw_peek(), "old") && self.current + 1 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::LeftParen {
             self.advance();
@@ -3906,6 +3984,9 @@ extend Parser {
 
     @always_inline
     fn add_binary(self: &mut Self, left: NodeId, op: TokenType, right: NodeId) NodeId {
+        if op == TokenType::PipeGreater {
+            self.ast.sugar_marks = self.ast.sugar_marks + 1;
+        }
         return self.mk(
             NodeKind::NODE_BINARY,
             Span::new(self.outer(left).start, self.outer(right).end),
@@ -4477,6 +4558,26 @@ extend Parser {
             },
             Defer => {
                 self.advance();
+                let mut mode: u8 = DEFER_ALWAYS;
+                if self.check(TokenType::LeftParen) && self.current + 2 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::Identifier && self.tokens[self.current + 2].kind() == TokenType::RightParen {
+                    let arg_tok = self.tokens[self.current + 1];
+                    if self.text_is(arg_tok, "ok") {
+                        self.advance();
+                        self.advance();
+                        self.advance();
+                        mode = DEFER_OK;
+                    } else if self.text_is(arg_tok, "err") {
+                        self.advance();
+                        self.advance();
+                        self.advance();
+                        mode = DEFER_ERR;
+                    } else if self.current + 3 < self.tokens.len() && self.tokens[self.current + 3].kind() != TokenType::Semicolon {
+                        self.advance();
+                        self.error_here("expected 'ok' or 'err' in 'defer(...)'");
+                        self.advance();
+                        self.advance();
+                    }
+                }
                 let is_block = self.check(TokenType::LeftBrace);
                 let value = if is_block {
                     self.parse_block()
@@ -4486,7 +4587,11 @@ extend Parser {
                 if !is_block {
                     self.expect(TokenType::Semicolon, "';'");
                 }
-                result = self.fin(NodeKind::NODE_DEFER, start, NodeAs { single: SingleData { value: value } });
+                result = self.fin(
+                    NodeKind::NODE_DEFER,
+                    start,
+                    NodeAs { single: SingleData { value: value, mode: mode } },
+                );
             },
             Asm => {
                 result = self.parse_asm();
@@ -6158,16 +6263,17 @@ extend Parser {
 
     pub(package) const fn precedence(kind: TokenType) i32 {
         return switch kind {
-            Star | Slash | Percent => 11,
-            Plus | Minus => 10,
-            LeftShift | RightShift => 9,
-            LessThan | LessThanEqual | GreaterThan | GreaterThanEqual => 8,
-            EqualEqual | BangEqual => 7,
-            Ampersand => 6,
-            Caret => 5,
-            Pipe => 4,
-            AmpersandAmpersand => 3,
-            PipePipe => 2,
+            Star | Slash | Percent => 12,
+            Plus | Minus => 11,
+            LeftShift | RightShift => 10,
+            LessThan | LessThanEqual | GreaterThan | GreaterThanEqual => 9,
+            EqualEqual | BangEqual => 8,
+            Ampersand => 7,
+            Caret => 6,
+            Pipe => 5,
+            AmpersandAmpersand => 4,
+            PipePipe => 3,
+            PipeGreater => 2,
             Implies => 1,
             _ => 0,
         };

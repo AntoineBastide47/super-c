@@ -658,6 +658,13 @@ pub(package) enum NodeKind {
     NODE_FIELD_TYPE,
     // `f.name` in field declaration or struct-literal field name position (SingleData: binder ident).
     NODE_FIELD_NAME,
+    // Slice/array destructuring pattern `[p0, p1, ..rest, pn]` (PatternData: children).
+    NODE_PATTERN_SLICE,
+    // Rest element inside a slice pattern: `..` or `..rest` / `..mut rest` (PatternData: optional name).
+    NODE_PATTERN_REST,
+    // Pattern predicate expression `matches(val, pat [if guard])` (MatchArmData: body=val, pattern, guard).
+    // Desugared to NODE_MATCH in HIR before typecheck.
+    NODE_MATCHES,
 }
 
 pub(package) const VA_START: u8 = 0;
@@ -1055,10 +1062,16 @@ pub(package) struct LetData {
     pub(package) value: NodeId,
     pub(package) is_mutable: bool,
 }
+pub(package) const DEFER_ALWAYS: u8 = 0;
+pub(package) const DEFER_OK: u8 = 1;
+pub(package) const DEFER_ERR: u8 = 2;
+
 pub(package) struct SingleData {
     pub(package) value: NodeId,
     /// NODE_EXPRESSION_STATEMENT: it ends in a written `;`, so it is no block's value.
     pub(package) semi: bool,
+    /// NODE_DEFER: DEFER_ALWAYS (0), DEFER_OK (1), or DEFER_ERR (2).
+    pub(package) mode: u8,
 }
 pub(package) struct VaOpData {
     pub(package) op: u8,
@@ -1178,6 +1191,7 @@ pub(package) struct ArrayLiteralData {
 pub(package) struct StructInitializerData {
     pub(package) ty: NodeId,
     pub(package) fields: NodeList,
+    pub(package) base: NodeId,
 }
 pub(package) struct FieldInitializerData {
     pub(package) name: NodeId,
@@ -2881,6 +2895,27 @@ pub(package) struct BoundCall {
     pub(package) iface: TypeId,
 }
 
+/// Resolved `SeqIndex<T, S>` dispatch recorded on a non-array `NODE_PATTERN_SLICE` node.
+pub(package) struct SeqPatUse {
+    pub(package) node: NodeId,
+    pub(package) recv_ty: TypeId,
+    pub(package) elem_ty: TypeId,
+    pub(package) rest_ty: TypeId,
+    pub(package) range_ty: TypeId,
+    pub(package) index_bc: TypeId,
+    pub(package) len_md: DefId,
+    pub(package) index_md: DefId,
+    pub(package) range_md: DefId,
+}
+
+/// Resolved `MatchView` dispatch recorded on a `NODE_MATCH` or nested pattern node.
+pub(package) struct MatchViewUse {
+    pub(package) node: NodeId,
+    pub(package) recv_ty: TypeId,
+    pub(package) view_ty: TypeId,
+    pub(package) view_md: DefId,
+}
+
 // One deferred field-projection bound: prove `iface` for every member of `owner` the reflection loop
 // of `mode` visits (0 `fields`: a struct's fields; 1 `variants`: each variant's single payload; 2
 // `payloads`: every payload of every variant) once a call binds the owner; owned by fn decl `fnd` in
@@ -4004,6 +4039,10 @@ pub(package) struct Ast {
     pub(package) coerce_at: Map<u32, u32>,
     pub(package) bound_calls: Vector<BoundCall>,
     pub(package) bound_call_at: Map<u32, u32>,
+    pub(package) seq_pats: Vector<SeqPatUse>,
+    pub(package) seq_pat_at: Map<u32, u32>,
+    pub(package) match_views: Vector<MatchViewUse>,
+    pub(package) match_view_at: Map<u32, u32>,
     pub(package) dyn_uses: Vector<DynUse>,
     pub(package) dyn_at: Vector<u32>,
     pub(package) deref_uses: Vector<DerefUse>,
@@ -4190,6 +4229,10 @@ extend Ast as Free {
         self.coerce_at.free();
         self.bound_calls.free();
         self.bound_call_at.free();
+        self.seq_pats.free();
+        self.seq_pat_at.free();
+        self.match_views.free();
+        self.match_view_at.free();
         self.dyn_uses.free();
         self.dyn_at.free();
         self.deref_uses.free();
@@ -5457,6 +5500,19 @@ extend Ast {
             let c = self.bound_calls.index_mut(i);
             c.iface = pub_map1(map, c.iface);
         }
+        for i in 0..self.seq_pats.len() {
+            let s = self.seq_pats.index_mut(i);
+            s.recv_ty = pub_map1(map, s.recv_ty);
+            s.elem_ty = pub_map1(map, s.elem_ty);
+            s.rest_ty = pub_map1(map, s.rest_ty);
+            s.range_ty = pub_map1(map, s.range_ty);
+            s.index_bc = pub_map1(map, s.index_bc);
+        }
+        for i in 0..self.match_views.len() {
+            let mv = self.match_views.index_mut(i);
+            mv.recv_ty = pub_map1(map, mv.recv_ty);
+            mv.view_ty = pub_map1(map, mv.view_ty);
+        }
         for i in 0..self.dyn_uses.len() {
             let d = self.dyn_uses.index_mut(i);
             d.src = pub_map1(map, d.src);
@@ -5566,6 +5622,18 @@ extend Ast {
         }
         for i in 0..self.bound_calls.len() {
             if (self.bound_calls.at(i).iface & TYPE_PROV) != 0 {
+                return true;
+            }
+        }
+        for i in 0..self.seq_pats.len() {
+            let s = self.seq_pats.at(i);
+            if (s.recv_ty & TYPE_PROV) != 0 || (s.elem_ty & TYPE_PROV) != 0 || (s.rest_ty & TYPE_PROV) != 0 || (s.range_ty & TYPE_PROV) != 0 || (s.index_bc & TYPE_PROV) != 0 {
+                return true;
+            }
+        }
+        for i in 0..self.match_views.len() {
+            let mv = self.match_views.at(i);
+            if (mv.recv_ty & TYPE_PROV) != 0 || (mv.view_ty & TYPE_PROV) != 0 {
                 return true;
             }
         }
@@ -6042,6 +6110,8 @@ extend Ast {
         }
         let _ = self.coerce_at.remove(&n);
         let _ = self.bound_call_at.remove(&n);
+        let _ = self.seq_pat_at.remove(&n);
+        let _ = self.match_view_at.remove(&n);
         let _ = self.op_method.remove(&n);
         let _ = self.call_info.remove(&n);
         let _ = self.checked_index.remove(&n);
@@ -6067,6 +6137,32 @@ extend Ast {
             return self.bound_calls.at((*i) as usize).iface;
         }
         return TYPE_NONE;
+    }
+
+    /// Record `SeqIndex<T, S>` dispatch on `NODE_PATTERN_SLICE` node `sp.node`. Last writer wins.
+    pub(package) fn set_seq_pat(self: &mut Self, sp: SeqPatUse) {
+        self.seq_pats.push(sp);
+        self.seq_pat_at.insert(sp.node, self.seq_pats.len() as u32 - 1);
+    }
+
+    pub(package) const fn seq_pat_of(self: &Self, node: NodeId) *const SeqPatUse {
+        if let Some(i) = self.seq_pat_at.get(&node) {
+            return self.seq_pats.at((*i) as usize);
+        }
+        return null;
+    }
+
+    /// Record `MatchView` dispatch on `NODE_MATCH` or nested pattern node `mv.node`. Last writer wins.
+    pub(package) fn set_match_view(self: &mut Self, mv: MatchViewUse) {
+        self.match_views.push(mv);
+        self.match_view_at.insert(mv.node, self.match_views.len() as u32 - 1);
+    }
+
+    pub(package) const fn match_view_of(self: &Self, node: NodeId) *const MatchViewUse {
+        if let Some(i) = self.match_view_at.get(&node) {
+            return self.match_views.at((*i) as usize);
+        }
+        return null;
     }
 
     pub(package) const fn coerce_of(self: &Self, node: NodeId) *const CoerceUse {
@@ -7256,6 +7352,8 @@ extend MethodRef as PlainPersist {}
 extend WideLit as PlainPersist {}
 extend CoerceUse as PlainPersist {}
 extend BoundCall as PlainPersist {}
+extend SeqPatUse as PlainPersist {}
+extend MatchViewUse as PlainPersist {}
 extend DynUse as PlainPersist {}
 extend DerefUse as PlainPersist {}
 extend Attr as PlainPersist {}
