@@ -387,9 +387,10 @@ pub(package) struct Live {
     /// load or store takes its address `ptradd`'s operands (`fold`), and whether the `ptradd` emits nothing
     /// for that (`pfold`; `uses_at`).
     pub(package) fold_max: u32,
-    /// With `FOLD_PRED`: every masked access may take an SVE predicate (the body has SVE), not only those
-    /// that run where the processor has it (`VOP_PRED`).
+    /// With `FOLD_PRED`: every masked access may take a hardware predicate (SVE or AVX-512), not only those
+    /// that run where the processor has it (`VOP_PRED`), up to `pred_max` vector bytes (0 defaults to 16).
     pub(package) pred_all: bool,
+    pub(package) pred_max: u32,
     pub(package) fold: Vector<bool>,
     pub(package) pfold: Vector<bool>,
     /// Per instruction, a truncation to 8 or 16 bits that comparisons alone read, more than one, under
@@ -1779,12 +1780,13 @@ extend Live {
             k = e;
         }
         if (self.fold_ops & FOLD_PRED) != 0 {
+            let pmax = ast::pick(self.pred_max != 0, self.pred_max, 16u32);
             let mut preds = Vector::<Value>::new();
             let mut zeros = Vector::<Value>::new();
             self.scan_ops([O_VOP]);
             for q in 0..self.scan.len() {
                 let t = b.insts[self.scan[q] as usize];
-                if (self.pred_all || (t.aux & VOP_PRED) != 0) && pred_mask(b, t).1 != VNONE {
+                if (self.pred_all || (t.aux & VOP_PRED) != 0) && pred_mask_max(b, t, pmax).1 != VNONE {
                     preds.push(b.pool[(t.a + 1) as usize]);
                     if t.ty != T_NONE && zero_vec(b, b.pool[(t.a + 2) as usize]) {
                         zeros.push(b.pool[(t.a + 2) as usize]);
@@ -4577,9 +4579,10 @@ extend Live {
         return (self.fold_ops & FOLD_ANY_BITS) != 0 && is_int(lane_type(b.type_of(v))) && (nb == 16 || (self.fold_ops & f) != 0);
     }
 
-    // Whether masked access `t` takes an SVE predicate (`FOLD_PRED`): its mask bits fold.
+    // Whether masked access `t` takes a hardware predicate (`FOLD_PRED`): its mask bits fold.
     const fn pred_folded(self: &Self, b: &Body, t: Inst) bool {
-        if t.op != O_VOP || !self.pred_all && (t.aux & VOP_PRED) == 0 || pred_mask(b, t).1 == VNONE {
+        let pmax = ast::pick(self.pred_max != 0, self.pred_max, 16u32);
+        if t.op != O_VOP || !self.pred_all && (t.aux & VOP_PRED) == 0 || pred_mask_max(b, t, pmax).1 == VNONE {
             return false;
         }
         let m = b.pool[(t.a + 1) as usize];
@@ -4587,9 +4590,10 @@ extend Live {
     }
 
     // Into `out`, the lane comparisons of block `k` that its selects read after a masked access whose folded
-    // predicate (`pred_folded`, `pred_mask`) is that comparison, with no call or other predicate between: p0
-    // holds it there.
+    // predicate (`pred_folded`, `pred_mask_max`) is that comparison, with no call or other predicate between:
+    // p0 / k1 holds it there.
     const fn pred_sels(self: &Self, b: &Body, k: u32, out: &mut Vector<Value>) {
+        let pmax = ast::pick(self.pred_max != 0, self.pred_max, 16u32);
         let bk = b.blocks[k as usize];
         let mut key: (u16, Value, Value) = (C_COUNT, VNONE, VNONE);
         for j in bk.start..bk.start + bk.len {
@@ -4597,7 +4601,7 @@ extend Live {
             if t.op == O_CALL || t.op == O_CALLIND || t.op == O_ASM {
                 key = (C_COUNT, VNONE, VNONE);
             } else if self.pred_folded(b, t) {
-                key = pred_mask(b, t);
+                key = pred_mask_max(b, t, pmax);
             } else if t.op == O_VSEL && is_inst(t.a) && key.0 != C_COUNT {
                 let c = b.insts[t.a as usize];
                 if c.op == O_VCMP && c.aux == key.0 && c.a == key.1 && c.b == key.2 {

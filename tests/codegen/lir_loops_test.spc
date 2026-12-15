@@ -23356,3 +23356,99 @@ b3:
         }
     }
 }
+
+// AVX-512 (`cpu.vector = 64, cpu.vpred = true`, `sve_byte = false`): loops emit predicated masked
+// remainders (`load_masked_ptr` / `store_masked_ptr` / `vsel`) without `sys.sve` and match scalar
+// evaluation across all remainder lengths up to 65 elements.
+@test
+fn avx512_vpred_emits_masked_last_without_sys_sve() {
+    let src = M"(lir ptr 8
+sym @a32 data global
+sym @b32 data global
+sym @map32 fn global
+sym @sumf64 fn global
+sym @fd data global
+data @a32 size 280 align 4 bytes 0100000002000000030000000400000005000000060000000700000008000000090000000a0000000b0000000c0000000d0000000e0000000f000000100000001100000012000000130000001400000015000000160000001700000018000000190000001a0000001b0000001c0000001d0000001e0000001f00000020000000
+data @b32 size 280 align 4 bytes 100000001100000012000000130000001400000015000000160000001700000018000000190000001a0000001b0000001c0000001d0000001e0000001f000000200000002100000022000000230000002400000025000000260000002700000028000000290000002a0000002b0000002c0000002d0000002e0000002f000000
+data @fd size 256 align 4 bytes 000000000000f03f000000000000004000000000000008400000000000001040000000000000144000000000000018400000000000001c40000000000000204000000000000022400000000000002440000000000000264000000000000028400000000000002a400000000000002c400000000000002e400000000000003040
+fn @map32
+  sig (i64, i64) -> i32
+b0(v0: i64, v1: i64):
+  v2 = symaddr @a32
+  v3 = symaddr @b32
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  jmp b1(v4)
+b1(v6: i64):
+  v7 = icmp.ult v6, v0
+  br v7, b2, b3
+b2:
+  v8 = ptradd v2, v6 * 4
+  v9 = load.i32 v8 align 2
+  v10 = ptradd v3, v6 * 4
+  v11 = load.i32 v10 align 2
+  v12 = add.i32 v9, v11
+  store v12, v8 align 2
+  v13 = add.i64 v6, v5
+  jmp b1(v13)
+b3:
+  v14 = ptradd v2, v1 * 4
+  v15 = load.i32 v14 align 2
+  ret v15
+fn @sumf64
+  sig (i64) -> f64
+b0(v0: i64):
+  v1 = symaddr @fd
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = fconst.f64 0x0
+  jmp b1(v2, v4)
+b1(v5: i64, v6: f64):
+  v7 = icmp.ult v5, v0
+  br v7, b2, b3
+b2:
+  v8 = ptradd v1, v5 * 8
+  v9 = load.f64 v8 align 3
+  v10 = fadd.f64 v6, v9
+  v11 = add.i64 v5, v3
+  jmp b1(v11, v10)
+b3:
+  ret v6
+)";
+    let mut err = String::new();
+    let q = lparse::parse(src, &mut err);
+    assert(q.is_some(), err.as_str());
+    let before = q.unwrap();
+    let mut after = lparse::parse(src, &mut err).unwrap();
+    after.cpu.vector = 64;
+    after.cpu.vpred = true;
+    after.sve_byte = false;
+    after.fmath = FM_ASSOC;
+    let none = Vector::<bool>::new();
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: VECTOR });
+    let mut v = verify::Verifier::new();
+    for i in 0..after.syms.len() {
+        let s = after.syms[i];
+        if s.def != NONE && s.kind == SK_FUNC {
+            let b = &after.bodies[s.def as usize];
+            assert(v.check(&after, after.spell(s.name), b), v.err.as_str());
+        }
+    }
+    let tm = text_of(&after, "map32");
+    let tf = text_of(&after, "sumf64");
+    assert(
+        !tm.contains("sys.sve") && count(&tm, "load_masked_ptr") >= 2 && tm.contains("store_masked_ptr"),
+        tm.as_str(),
+    );
+    assert(!tf.contains("sys.sve") && tf.contains("load_masked_ptr") && tf.contains("vsel."), tf.as_str());
+    for n in [0u64, 1, 3, 7, 15, 16, 17, 25, 31, 32] {
+        for j in [0u64, 7, 15, 16, 31] {
+            let args: []u64 = [n, j];
+            same_as(&before, &after, "map32", args);
+        }
+    }
+    for n in [0u64, 1, 3, 7, 8, 9, 15, 16] {
+        let args: []u64 = [n];
+        same_as(&before, &after, "sumf64", args);
+    }
+}

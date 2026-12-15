@@ -1437,17 +1437,21 @@ extend Code {
         self.byte(0xFF);
     }
 
-    // The EVEX prefix (unmasked, no broadcast or rounding): legacy prefix `pfx`, opcode map `mm`, EVEX.W `w`,
+    // The EVEX prefix with opmask `km` (0..7) and zeroing `z`: legacy prefix `pfx`, opcode map `mm`, EVEX.W `w`,
     // vector length `ll` (0: 128 bits, 1: 256, 2: 512), ModRM.reg `reg`, `v` in V'vvvv (0 for none), and the
     // ModRM.rm extension bits `x` and `b` (inverted, as the prefix holds them).
-    fn evex_p(self: &mut Self, pfx: u32, mm: u32, w: bool, ll: u32, reg: u8, v: u8, x: u32, b: u32) {
+    fn evex_pk(self: &mut Self, pfx: u32, mm: u32, w: bool, ll: u32, reg: u8, v: u8, x: u32, b: u32, km: u8, z: bool) {
         self.byte(0x62);
         // P0: R X B R' 0 m m m.
         self.byte(inv_bit(reg, 3) << 7 | x << 6 | b << 5 | inv_bit(reg, 4) << 4 | mm);
         // P1: W vvvv 1 pp.
         self.byte(w as u32 << 7 | inv_vvvv(v) << 3 | 4 | pp_of(pfx));
         // P2: z L'L b V' aaa.
-        self.byte(ll << 5 | inv_bit(v, 4) << 3);
+        self.byte(z as u32 << 7 | ll << 5 | inv_bit(v, 4) << 3 | km as u32 & 7);
+    }
+
+    fn evex_p(self: &mut Self, pfx: u32, mm: u32, w: bool, ll: u32, reg: u8, v: u8, x: u32, b: u32) {
+        self.evex_pk(pfx, mm, w, ll, reg, v, x, b, 0, false);
     }
 
     fn evex_r_raw(self: &mut Self, pfx: u32, mm: u32, op: u32, w: bool, ll: u32, reg: u8, v: u8, rm: u8) {
@@ -1461,6 +1465,93 @@ extend Code {
     pub(package) fn evex_r(self: &mut Self, pfx: u32, mm: u32, op: u32, w: bool, ll: u32, reg: u8, v: u8, rm: u8) {
         self.wvec(reg);
         self.evex_r_raw(pfx, mm, op, w, ll, reg, v, rm);
+    }
+
+    /// Masked EVEX register-register instruction into vector `reg` (`vpblendm{b,w,d,q}` etc.).
+    pub(package) fn evex_rk(
+        self: &mut Self,
+        pfx: u32,
+        mm: u32,
+        op: u32,
+        w: bool,
+        ll: u32,
+        reg: u8,
+        v: u8,
+        rm: u8,
+        km: u8,
+        z: bool,
+    ) {
+        self.wvec(reg);
+        self.evex_pk(pfx, mm, w, ll, reg, v, inv_bit(rm, 4), inv_bit(rm, 3), km, z);
+        self.byte(op);
+        self.modrm_rr(reg, rm);
+    }
+
+    /// EVEX vector compare/test into opmask register `kreg` (1..7) at length `ll` (0: 128, 1: 256, 2: 512).
+    pub(package) fn evex_cmp_k(self: &mut Self, pfx: u32, mm: u32, op: u32, w: bool, ll: u32, kreg: u8, v: u8, rm: u8) {
+        self.evex_pk(pfx, mm, w, ll, kreg, v, inv_bit(rm, 4), inv_bit(rm, 3), 0, false);
+        self.byte(op);
+        self.modrm_rr(kreg, rm);
+    }
+
+    /// Masked AVX-512 `vmovdqu{8,16,32,64}` load (`!store`, optional zero-masking `z`) or store (`store`, `z`
+    /// must be false) at memory `m` with opmask `km` (1..7), lane width `eb` (1, 2, 4, 8), and length `ll`
+    /// (0: 128, 1: 256, 2: 512). TupleType = Full Mem (`disp8*N` with `N = 16 << ll`).
+    pub(package) fn evex_mk(self: &mut Self, eb: u32, store: bool, ll: u32, reg: u8, m: Mem, km: u8, z: bool) {
+        if !store {
+            self.wvec(reg);
+        }
+        let pfx: u32 = if eb <= 2 {
+            0xF2u32
+        } else {
+            0xF3u32
+        };
+        let w = eb == 2 || eb == 8;
+        let op: u32 = if store {
+            0x7Fu32
+        } else {
+            0x6Fu32
+        };
+        let x = if m.index != NOREG {
+            inv_bit(m.index, 3)
+        } else {
+            1u32
+        };
+        let b = if m.base != RIP && m.base != NOREG {
+            inv_bit(m.base, 3)
+        } else {
+            1u32
+        };
+        self.evex_pk(pfx, 1, w, ll, reg, 0, x, b, km, !store && z);
+        self.byte(op);
+        self.modrm_n(reg, m, (16u32 << ll) as i32);
+    }
+
+    /// Move GP register `gp` into AVX-512 opmask `kreg` (`kmov{b,w,d,q} kreg, gp` for `lanes` <= 8/16/32/64).
+    pub(package) fn kmov_kr(self: &mut Self, lanes: u32, kreg: u8, gp: u8) {
+        let pfx: u32 = if lanes <= 8 {
+            0x66u32
+        } else if lanes <= 16 {
+            0u32
+        } else {
+            0xF2u32
+        };
+        let w = lanes > 32;
+        self.vex_rr_raw(pfx, 1, 0x92, w, false, kreg, 0, gp);
+    }
+
+    /// Move AVX-512 opmask `kreg` into GP register `gp` (`kmov{b,w,d,q} gp, kreg` for `lanes` <= 8/16/32/64).
+    pub(package) fn kmov_rk(self: &mut Self, lanes: u32, gp: u8, kreg: u8) {
+        self.wgp(gp);
+        let pfx: u32 = if lanes <= 8 {
+            0x66u32
+        } else if lanes <= 16 {
+            0u32
+        } else {
+            0xF2u32
+        };
+        let w = lanes > 32;
+        self.vex_rr_raw(pfx, 1, 0x93, w, false, gp, 0, kreg);
     }
 
     // `evex_r` with ModRM.rm memory operand `m`, its 8-bit displacement counted in `n`-byte units.

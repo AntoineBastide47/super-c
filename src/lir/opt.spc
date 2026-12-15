@@ -21263,7 +21263,7 @@ extend Opt {
     // Whether masked loads and stores through a pointer alone read mask bits `i`, each as an SVE predicate of
     // the comparison that makes them (`pred_mask`; where the body has SVE, `vpred`, or the access runs only
     // where the processor has it, `VOP_PRED`): the comparison stays, each access compares into its predicate.
-    fn pred_reads(self: &mut Self, b: &Body, i: u32, vpred: bool) bool {
+    fn pred_reads(self: &mut Self, b: &Body, i: u32, vpred: bool, max_bytes: u32) bool {
         let mut n: u32 = 0;
         for j in 0..b.insts.len() as u32 {
             let t = b.insts[j as usize];
@@ -21272,7 +21272,7 @@ extend Opt {
                 if self.uses[q] != i {
                     continue;
                 }
-                if pred_mask(b, t).0 == C_COUNT || b.pool[(t.a + 1) as usize] != i || !vpred && (t.aux & VOP_PRED) == 0 {
+                if pred_mask_max(b, t, max_bytes).0 == C_COUNT || b.pool[(t.a + 1) as usize] != i || !vpred && (t.aux & VOP_PRED) == 0 {
                     return false;
                 }
                 n += 1;
@@ -21286,7 +21286,8 @@ extend Opt {
     // (`O_VCMP`), widened until each lane holds its bit (`mask_width`; at most 64 bytes), ANDed with each
     // lane's bit (a wide constant, which leaves a loop) and summed (`reduce_add`). Whether it did.
     fn mask_sum(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: &mut Inst) bool {
-        if pk.cmp_bits || !is_int(t.ty) || self.pred_reads(b, i, pk.cpu_of(b).vpred) {
+        let cpu = pk.cpu_of(b);
+        if pk.cmp_bits || !is_int(t.ty) || self.pred_reads(b, i, cpu.vpred, cpu.vector.max(16)) {
             return false;
         }
         let mc = mask_cmp(b, i);

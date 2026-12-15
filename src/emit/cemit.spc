@@ -129,15 +129,16 @@ pub(package) const fn cpu_facts(pk: &loader::Package, fs: cf::CpuFeatureSet) lir
     } else {
         lir_ir::HALF_NONE
     };
+    let avx512 = feature(pk, fs, "avx512f") && feature(pk, fs, "avx512bw") && feature(pk, fs, "avx512dq") && feature(
+        pk,
+        fs,
+        "avx512vl",
+    );
     return lir_ir::Cpu {
         own: false,
         // x86-64 with AVX2 (`x86-64-v3`) holds 32-byte vectors in its ymm registers; with AVX-512 F, BW, DQ
         // and VL (`x86-64-v4`), 64-byte ones in its zmm registers.
-        vector: if feature(pk, fs, "avx512f") && feature(pk, fs, "avx512bw") && feature(pk, fs, "avx512dq") && feature(
-            pk,
-            fs,
-            "avx512vl",
-        ) {
+        vector: if avx512 {
             64u32
         } else if feature(pk, fs, "avx2") {
             32u32
@@ -170,7 +171,7 @@ pub(package) const fn cpu_facts(pk: &loader::Package, fs: cf::CpuFeatureSet) lir
         bmi2: feature(pk, fs, "bmi2"),
         movbe: feature(pk, fs, "movbe"),
         relaxed: feature(pk, fs, "relaxed-simd"),
-        vpred: feature(pk, fs, "sve"),
+        vpred: feature(pk, fs, "sve") || avx512,
     };
 }
 

@@ -1020,6 +1020,12 @@ pub(package) struct Gen {
     noret_rels: Vector<u32>,
     const_rels: Vector<u64>,
     const_argm: Vector<u64>,
+    // Cached AVX-512 opmask `k1` predicate within the current block (`k1_blk == cr.pos`):
+    // `k1_c == 0xFFFF`: invalid; `k1_c == C_COUNT`: `vptestm*(k1_a)`; else `vpcmp/vcmp(k1_c, k1_a, k1_b)`.
+    k1_c: u16,
+    k1_a: Value,
+    k1_b: Value,
+    k1_blk: u32,
 }
 
 extend Gen {
@@ -1067,6 +1073,10 @@ extend Gen {
             ipra_piece: NONE,
             self_sym: NONE,
             last_ipra: ~0u64,
+            k1_c: 0xFFFFu16,
+            k1_a: VNONE,
+            k1_b: VNONE,
+            k1_blk: NONE,
         };
     }
 
@@ -1142,6 +1152,10 @@ extend Gen {
         self.noret_rels.truncate(0);
         self.const_rels.truncate(0);
         self.const_argm.truncate(0);
+        self.k1_c = 0xFFFFu16;
+        self.k1_a = VNONE;
+        self.k1_b = VNONE;
+        self.k1_blk = NONE;
     }
 
     pub(package) fn unbind(self: &mut Self) {
@@ -3507,6 +3521,7 @@ extend Gen {
     // so code of the legacy SSE encoding runs without the upper halves' state. The body's own SSE
     // operations take their VEX forms (`Code.vex`).
     fn upper_clear(self: &mut Self) {
+        self.k1_c = 0xFFFFu16;
         if self.ymm {
             self.c.vzeroupper();
         }
@@ -3515,6 +3530,7 @@ extend Gen {
     // `upper_clear` before the call `lay` lays out, unless it passes or returns a 32-byte vector in a ymm
     // register (its upper half an argument's; the callee runs the AVX encoding).
     fn call_clear(self: &mut Self) {
+        self.k1_c = 0xFFFFu16;
         if !ymm_parts(&self.cr.lay) {
             self.upper_clear();
         }
@@ -3522,6 +3538,7 @@ extend Gen {
 
     // A call of C function `name`.
     fn call_sym(self: &mut Self, name: str) {
+        self.k1_c = 0xFFFFu16;
         self.upper_clear();
         let at = self.c.call32();
         self.called = true;
@@ -5028,7 +5045,9 @@ extend Gen {
             self.cpu.movbe,
             lv::FOLD_MOVBE,
             0u64,
-        );
+        ) | ast::pick(self.z512, lv::FOLD_PRED, 0u64);
+        self.cr.lv.pred_all = self.z512;
+        self.cr.lv.pred_max = ast::pick(self.z512, 64u32, 16u32);
         // A compilation again (`again`: without shrink-wrapping, or with far branches) keeps the relays, the
         // canary and the analysis of the body but its layout.
         if self.cr.again {
@@ -5076,6 +5095,10 @@ extend Gen {
         self.zero_end = 0;
         self.warm_sp = false;
         self.called = false;
+        self.k1_c = 0xFFFFu16;
+        self.k1_a = VNONE;
+        self.k1_b = VNONE;
+        self.k1_blk = NONE;
         self.sret_lost = false;
         self.resv = if self.sret_keep {
             bit(self.arg(0))
@@ -9748,7 +9771,9 @@ extend Gen {
         self.upper_clear();
         let at = self.c.call32();
         self.called = true;
+        let ri = self.cr.rels.len() as u32;
         self.cr.rels.push(CRel { at: at, kind: x::R_PC32, sym: th, addend: -4 });
+        self.noret_rels.push(ri);
     }
 
     // Call `i` (`t`) of no result in a rare block (a failure path), of 1 to the convention's register
@@ -11667,6 +11692,9 @@ extend Gen {
     // whose negation it computes. 8-byte integer lanes and a vector outside an xmm register compare each
     // lane.
     fn vcmp(self: &mut Self, i: u32, t: Inst) {
+        if self.cr.lv.pfold[i as usize] {
+            return;
+        }
         let vt = self.cr.vt(t.a);
         let lt = lane_type(vt);
         let eb = type_bytes(lt, 8);
@@ -12342,16 +12370,19 @@ extend Gen {
     }
 
     // `vcmp` with AVX-512 of 64-byte vectors: `vcmpps`/`vcmppd` or `vpcmp[u]b`/`w`/`d`/`q` into k1, whose
-    // bits `vpmovm2b`/`w`/`d`/`q` turn into lanes of all ones or zeros.
-    fn zmm_cmp(self: &mut Self, i: u32, t: Inst, vt: u8) {
+    // Emit EVEX lane comparison `c` of vector operands `va`, `vb` into AVX-512 opmask `k1`, reusing `k1`
+    // if the exact same predicate is already live in this block.
+    fn set_k1_cmp(self: &mut Self, c: u16, va: Value, vb: Value) {
+        if self.k1_c == c && self.k1_a == va && self.k1_b == vb && self.k1_blk == self.cr.pos {
+            return;
+        }
+        let vt = self.cr.vt(va);
         let lt = lane_type(vt);
         let eb = type_bytes(lt, 8);
-        let c = t.aux;
-        let rx = self.vec_use(t.a, self.vs0) - V0;
-        let ry = self.vec_use(t.b, self.vs1) - V0;
-        let rd = self.vec_def(i) - V0;
+        let ll = type_bytes(vt, 8) / 32;
+        let rx = self.vec_use(va, self.vs0) - V0;
+        let ry = self.vec_use(vb, self.vs1) - V0;
         if is_float(lt) {
-            // EQ_OQ, LT_OS, LE_OS, GT_OS, GE_OS, NEQ_UQ.
             let imm: u32 = if c == C_OEQ {
                 0
             } else if c == C_OLT {
@@ -12366,10 +12397,9 @@ extend Gen {
                 4
             };
             let d = lt == T_F64;
-            self.c.evex_rr(d as u32 * 0x66, 1, 0xC2, d, 1, rx, ry);
+            self.c.evex_cmp_k(d as u32 * 0x66, 1, 0xC2, d, ll, 1, rx, ry);
             self.c.byte(imm);
         } else {
-            // EQ, LT, LE, NE, NLT, NLE.
             let imm: u32 = if c == C_EQ {
                 0
             } else if c == C_NE {
@@ -12384,9 +12414,38 @@ extend Gen {
                 6
             };
             let opc = ast::pick(eb <= 2, 0x3Fu32, 0x1Fu32) - (c >= C_ULT) as u32;
-            self.c.evex_rr(0x66, 3, opc, eb == 2 || eb == 8, 1, rx, ry);
+            self.c.evex_cmp_k(0x66, 3, opc, eb == 2 || eb == 8, ll, 1, rx, ry);
             self.c.byte(imm);
         }
+        self.k1_c = c;
+        self.k1_a = va;
+        self.k1_b = vb;
+        self.k1_blk = self.cr.pos;
+    }
+
+    // Set AVX-512 opmask `k1` from nonzero lanes of vector mask `v` (`vptestm{b,w,d,q} k1, v, v`).
+    fn set_k1_vec(self: &mut Self, v: Value) {
+        if self.k1_c == C_COUNT && self.k1_a == v && self.k1_b == VNONE && self.k1_blk == self.cr.pos {
+            return;
+        }
+        let vt = self.cr.vt(v);
+        let eb = type_bytes(lane_type(vt), 8);
+        let ll = type_bytes(vt, 8) / 32;
+        let rv = self.vec_use(v, self.vs0) - V0;
+        let opc: u32 = ast::pick(eb <= 2, 0x26u32, 0x27u32);
+        self.c.evex_cmp_k(0x66, 2, opc, eb == 2 || eb == 8, ll, 1, rv, rv);
+        self.k1_c = C_COUNT;
+        self.k1_a = v;
+        self.k1_b = VNONE;
+        self.k1_blk = self.cr.pos;
+    }
+
+    // bits `vpmovm2b`/`w`/`d`/`q` turn into lanes of all ones or zeros.
+    fn zmm_cmp(self: &mut Self, i: u32, t: Inst, vt: u8) {
+        let lt = lane_type(vt);
+        let eb = type_bytes(lt, 8);
+        self.set_k1_cmp(t.aux, t.a, t.b);
+        let rd = self.vec_def(i) - V0;
         let m = ast::pick(eb <= 2, 0x28u32, 0x38u32);
         self.c.evex_rr(0xF3, 2, m, eb == 2 || eb == 8, rd, 0, 1);
     }
@@ -12557,6 +12616,19 @@ extend Gen {
     // `c` is in a register, so the result may take `c`'s (a loop's accumulator: `def_over`); a vector
     // outside an xmm register selects each lane's bits the same way.
     fn vsel(self: &mut Self, i: u32, t: Inst) {
+        if self.z512 && (t.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[t.a as usize] && self.in_reg(t.ty) {
+            // Folded `O_VCMP` from `lv::FOLD_PRED` (`pred_sels`): blend directly with `vpblendm{b,w,d,q} dst{k1}, ry, rx`.
+            let cm = self.cr.b().insts[t.a as usize];
+            self.set_k1_cmp(cm.aux, cm.a, cm.b);
+            let nb = type_bytes(t.ty, 8);
+            let eb = type_bytes(lane_type(t.ty), 8);
+            let rx = self.vec_use(t.b, self.vs0) - V0;
+            let ry = self.vec_use(t.c, self.vs1) - V0;
+            let rd = self.vec_def(i) - V0;
+            let opc: u32 = ast::pick(eb <= 2, 0x66u32, 0x64u32);
+            self.c.evex_rk(0x66, 2, opc, eb == 2 || eb == 8, nb / 32, rd, ry, rx, 1, false);
+            return;
+        }
         if type_bytes(t.ty, 8) == 64 && self.in_reg(t.ty) {
             // AVX-512: the mask copied into the result, then `vpternlogq` 0xCA (the first operand's bit
             // chooses the second's or the third's).
@@ -12686,6 +12758,9 @@ extend Gen {
 
     // `mk` |= 1 << `k` when condition `cc` holds, through r11.
     fn vec_arith(self: &mut Self, i: u32, t: Inst) bool {
+        if self.cr.lv.pfold[i as usize] {
+            return true;
+        }
         let op = t.op;
         let lt = lane_type(t.ty);
         let n = lanes(t.ty);
@@ -13312,6 +13387,8 @@ extend Gen {
                 self.choose_reg(i, ops, lt);
             } else if rule != core::SR_MASK {
                 self.half_reg(i, c, ops);
+            } else if nb == 64 || nb == 16 && self.z512 && !is_float(lt) && eb == 8 {
+                self.zmm_mask(i, c, sg, lt, ops);
             } else if nb == 32 {
                 self.ymm_mask(i, c, sg, lt, ops);
             } else {
@@ -13416,10 +13493,67 @@ extend Gen {
         }
     }
 
+    // AVX-512 comparison bitmask (`SIMD_CMP_*` on 64-byte vectors or 16-byte `i64x2`): `vpcmp*`/`vcmp*` into
+    // `k1` followed by `kmov{b,w,d,q} rd, k1`.
+    fn zmm_mask(self: &mut Self, i: u32, c: u8, sg: bool, lt: u8, ops: &[Value; 4]) {
+        let vt = self.cr.vt(ops[0]);
+        self.set_k1_cmp(simd_cond(c, sg, is_float(lt)), ops[0], ops[1]);
+        let rd = self.def(i);
+        self.c.kmov_rk(lanes(vt), rd, 1);
+    }
+
+    // AVX-512 masked load or store (`vmovdqu{8,16,32,64} {k1}{z}` / `{k1}`) for 16-, 32-, or 64-byte vectors.
+    // Reuses folded `FOLD_PRED` comparison/lane-mask predicates in `k1` when available, else loads `ops[1]`
+    // via `kmov{b,w,d,q} k1, rm`.
+    fn masked_avx512(self: &mut Self, i: u32, t: Inst, store: bool, ops: &[Value; 4], vt: u8) {
+        let mval = ops[1];
+        let mut folded = false;
+        if (mval & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[mval as usize] {
+            let (mc, pa, pb) = pred_mask_max(self.cr.b(), t, 64);
+            if pa != VNONE {
+                if mc != C_COUNT {
+                    self.set_k1_cmp(mc, pa, pb);
+                } else {
+                    self.set_k1_vec(pa);
+                }
+                folded = true;
+            }
+        }
+        if !folded {
+            let rm = self.reg(mval);
+            self.c.kmov_kr(lanes(vt), 1, rm);
+            self.k1_c = 0xFFFFu16;
+        }
+        let eb = type_bytes(lane_type(vt), 8);
+        let ll = type_bytes(vt, 8) / 32;
+        if store {
+            let r0 = self.reg(ops[0]);
+            let rv = self.vec_use(ops[2], self.vs0) - V0;
+            self.c.evex_mk(eb, true, ll, rv, x::at(r0, 0), 1, false);
+            return;
+        }
+        let r0 = self.reg(ops[0]);
+        if self.zero_vec(ops[2]) {
+            let rd = self.vec_def(i) - V0;
+            self.c.evex_mk(eb, false, ll, rd, x::at(r0, 0), 1, true);
+            return;
+        }
+        let rf = self.vec_use(ops[2], self.vs0);
+        let rd = self.def_over(i, ops[2], rf) - V0;
+        if rd != rf - V0 {
+            self.move_reg(vt, rd + V0, rf);
+        }
+        self.c.evex_mk(eb, false, ll, rd, x::at(r0, 0), 1, false);
+    }
+
     fn vmem_masked(self: &mut Self, i: u32, t: Inst, c: u8, ops: &[Value; 4], tys: &[u8; 4]) {
         let store = core::simd_op(c).rule == core::SR_MSTORE;
         let vt = tys[2];
         let vv = ops[2];
+        if self.z512 && self.in_reg(vt) && (c == core::SIMD_LOAD_MASKED_PTR || c == core::SIMD_STORE_MASKED_PTR) {
+            self.masked_avx512(i, t, store, ops, vt);
+            return;
+        }
         let pb = self.front_reg(t);
         if pb != 0 {
             let r0 = self.reg(ops[0]);
@@ -13972,6 +14106,7 @@ extend Gen {
     // through mask register k1 (VPMOVM2D, VPMOVM2Q).
     fn fop_cmp(self: &mut Self, nb: u32, dd: bool, imm: u32, rd: u8, rx: u8, ry: u8) {
         if nb == 64 {
+            self.k1_c = 0xFFFFu16;
             self.c.evex_rr(dd as u32 * 0x66, 1, 0xC2, dd, 1, rx, ry);
             self.c.byte(imm);
             self.c.evex_rr(0xF3, 2, 0x38, dd, rd, 0, 1);
@@ -15154,6 +15289,18 @@ const fn gather_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
     ) && trunc_bits(km, n) == trunc_bits(~0u64, n);
 }
 
+const fn avx512_masked_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    if cpu.vector != 64 || t.op != O_VOP || t.b != 3 {
+        return false;
+    }
+    let code = (t.aux & VOP_CODE) as u32;
+    if code != core::OP_SIMD + core::SIMD_LOAD_MASKED_PTR as u32 && code != core::OP_SIMD + core::SIMD_STORE_MASKED_PTR as u32 {
+        return false;
+    }
+    let vt = b.type_of(b.pool[(t.a + 2) as usize]);
+    return is_vec(vt) && in_reg_of(cpu, vt);
+}
+
 const fn vop_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
     let code = (t.aux & VOP_CODE) as u32;
     if t.op != O_VOP || code < core::OP_SIMD || code >= core::OP_CMP_LANES {
@@ -15166,7 +15313,7 @@ const fn vop_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
         return cpu.vector >= 32 && is_vec(wt) && type_bytes(wt, 8) == 32;
     }
     if rule != core::SR_MASK && rule != core::SR_CHOOSE {
-        return front_reg_of(cpu, b, t) != 0 || gather_reg_of(cpu, b, t);
+        return front_reg_of(cpu, b, t) != 0 || gather_reg_of(cpu, b, t) || avx512_masked_reg_of(cpu, b, t);
     }
     let vt = b.type_of(b.pool[(t.a + (rule == core::SR_CHOOSE) as u32) as usize]);
     if !is_vec(vt) || lanes(vt) < 2 {
@@ -15176,9 +15323,12 @@ const fn vop_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
     let fl = is_float(lt);
     let cmp = c >= core::SIMD_CMP_EQ && c <= core::SIMD_CMP_GE;
     if in_vreg(vt) {
-        return rule == core::SR_CHOOSE || cmp && (fl || type_bytes(lt, 8) < 8) || fl && (c == core::SIMD_IS_NAN || c == core::SIMD_IS_INF || c == core::SIMD_IS_FINITE || c == core::SIMD_IS_SIGN_NEG);
+        return rule == core::SR_CHOOSE || cmp && (fl || type_bytes(lt, 8) < 8 || cpu.vector == 64) || fl && (c == core::SIMD_IS_NAN || c == core::SIMD_IS_INF || c == core::SIMD_IS_FINITE || c == core::SIMD_IS_SIGN_NEG);
     }
-    return rule == core::SR_MASK && cmp && cpu.vector >= 32 && type_bytes(vt, 8) == 32;
+    return rule == core::SR_MASK && cmp && (cpu.vector >= 32 && type_bytes(vt, 8) == 32 || cpu.vector == 64 && type_bytes(
+        vt,
+        8,
+    ) == 64);
 }
 
 const fn reduce_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
@@ -15341,6 +15491,9 @@ pub(package) const fn keeps_vop(cpu: Cpu, b: &Body, _i: u32, t: Inst) bool {
     let c = (code - core::OP_SIMD) as u8;
     if (c == core::SIMD_LOAD_MASKED_PTR || c == core::SIMD_STORE_MASKED_PTR) && t.b == 3 {
         let vt = b.type_of(b.pool[(t.a + 2) as usize]);
+        if cpu.vector == 64 && is_vec(vt) && in_reg_of(cpu, vt) {
+            return true;
+        }
         let mut km: u64 = 0;
         return is_vec(vt) && type_bytes(vt, 8) <= 32 && lv::const_of(b, b.pool[(t.a + 1) as usize], &mut km);
     }

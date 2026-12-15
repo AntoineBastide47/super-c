@@ -34669,3 +34669,99 @@ int main(void) {
         assert_eq(run_native(lir_internal_3, drv), 0);
     }
 }
+
+@test
+fn x64_avx512_predicated_masked_loads_stores_and_blend() {
+    // 1. Folded comparison predicate (`SIMD_CMP_LT`) feeding masked load (zero fallback -> `{k1}{z}`),
+    //    masked store reusing `k1` (`{k1}`), and folded `O_VCMP` + `O_VSEL` reusing `k1` (`vpblendmd`)
+    //    at 64-byte (`v16i32`) and 32-byte (`v8i32`) widths, plus non-zero fallback and dynamic `kmov`.
+    let lir = M"(lir ptr 8
+sym @pred_map_zmm fn global
+sym @pred_dyn_ymm fn global
+fn @pred_map_zmm
+  sig (ptr, ptr, i32) -> v16i32
+b0(v0: ptr, v1: ptr, v2: i32):
+  v3 = splat.v16i32 v2
+  v4 = wconst.v16i32 0x0000000100000000, 0x0000000300000002, 0x0000000500000004, 0x0000000700000006, 0x0000000900000008, 0x0000000b0000000a, 0x0000000d0000000c, 0x0000000f0000000e
+  v5 = wconst.v16i32 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0
+  v6 = vop.lt.i16 (v4, v3)
+  v7 = vop.load_masked_ptr.pred.v16i32 (v0, v6, v5)
+  v8 = add.v16i32 v7, v3
+  vop.store_masked_ptr.pred (v1, v6, v8)
+  v9 = vcmp.ult.v16i32 v4, v3
+  v10 = vsel.v16i32 v9, v8, v3
+  ret v10
+fn @pred_dyn_ymm
+  sig (ptr, i8, v8i32) -> v8i32
+b0(v0: ptr, v1: i8, v2: v8i32):
+  v3 = vop.load_masked_ptr.v8i32 (v0, v1, v2)
+  ret v3
+)";
+    let mut o_l = Vector::<u8>::new();
+    let mut o_w = Vector::<u8>::new();
+    assert(
+        object_of(
+            lir,
+            tgt::axis_index("linux", false),
+            tgt::axis_index("x86_64", true),
+            Z512 | VPRED | TAIL | OMIT_FP,
+            &mut o_l,
+        ),
+        "linux x86-64-v4 masked ops",
+    );
+    assert(
+        object_of(
+            lir,
+            tgt::axis_index("windows", false),
+            tgt::axis_index("x86_64", true),
+            Z512 | VPRED | TAIL | OMIT_FP,
+            &mut o_w,
+        ),
+        "win64 x86-64-v4 masked ops",
+    );
+    let (off, sz) = elf_text(&o_l);
+    let tx = o_l[off..off + sz];
+    // Verify EVEX bytes in `.text`:
+    // - `vpcmpud k1, zmm, zmm, 1` (`62 ... 1E ... 01`)
+    // - `vmovdqu32 zmm{k1}{z}, [r]` (`62 ... P1(pp=2,W=0) P2(z=1,L=2,aaa=1 = 0xC1|V') 6F`)
+    // - `vmovdqu32 [r]{k1}, zmm` (`62 ... P1(pp=2,W=0) P2(z=0,L=2,aaa=1 = 0x41|V') 7F`)
+    // - `vpblendmd zmm{k1}, zmm, zmm` (`62 ... mm=2 64`)
+    // - `kmovb k1, r` (`C5/C4 ... 92`)
+    let mut has_vld_z = false;
+    let mut has_vst_m = false;
+    let mut has_vblend = false;
+    let mut has_kmov = false;
+    let mut vpcmp_cnt: u32 = 0;
+    for k in 0..tx.len() {
+        if k + 4 < tx.len() && tx[k] == 0x62u8 {
+            let mm = tx[k + 1] & 7;
+            let pp = tx[k + 2] & 3;
+            let p2 = tx[k + 3];
+            let op = tx[k + 4];
+            let z = (p2 & 0x80) != 0;
+            let aaa = p2 & 7;
+            if mm == 1 && pp == 2 && op == 0x6Fu8 && aaa == 1 && z {
+                has_vld_z = true;
+            }
+            if mm == 1 && pp == 2 && op == 0x7Fu8 && aaa == 1 && !z {
+                has_vst_m = true;
+            }
+            if mm == 2 && pp == 1 && op == 0x64u8 && aaa == 1 && !z {
+                has_vblend = true;
+            }
+            if mm == 3 && pp == 1 && op == 0x1Eu8 {
+                vpcmp_cnt += 1;
+            }
+        }
+        if k + 2 < tx.len() && tx[k] == 0xC5u8 && tx[k + 2] == 0x92u8 || k + 3 < tx.len() && tx[k] == 0xC4u8 && tx[k + 3] == 0x92u8 {
+            has_kmov = true;
+        }
+    }
+    assert(has_vld_z, "emits EVEX vmovdqu32 {k1}{z} zero-masked load");
+    assert(has_vst_m, "emits EVEX vmovdqu32 {k1} merge-masked store");
+    assert(has_vblend, "emits EVEX vpblendmd {k1} reusing folded comparison predicate");
+    assert(has_kmov, "emits VEX kmovb k1, r for dynamic runtime mask");
+    // `vpcmpud k1` must be emitted ONCE (cached across load, store, AND vsel!).
+    assert_eq(vpcmp_cnt, 1u32);
+    assert(coff_section(&o_w, ".text") >> 32 > 0, "win64 x86-64-v4 text emitted");
+}
