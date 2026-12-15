@@ -1641,7 +1641,25 @@ pub fn sc_rt_sleep_ns(ns: i64) {
     if ns <= 0 {
         return;
     }
-    unsafe Sleep((ns / 1000000) as u32);
+    // Sleep counts in scheduler ticks (15.6 ms by default) and can return up to a tick early; loop until
+    // the monotonic clock reaches the deadline (same contract as `sc_rt_park` below).
+    let deadline = sc_rt_now_ns() + ns as u64;
+    loop {
+        let now = sc_rt_now_ns();
+        if now >= deadline {
+            return;
+        }
+        let rem = deadline - now;
+        let ms = (rem + 999999) / 1000000;
+        let dur: u32 = if ms > 0xFFFFFFFEu64 {
+            0xFFFFFFFEu32
+        } else if ms == 0 {
+            1u32
+        } else {
+            ms as u32
+        };
+        unsafe Sleep(dur);
+    }
 }
 
 /// Yield this thread to the OS scheduler: the backoff a spin loop takes so a descheduled holder can run.

@@ -3408,6 +3408,10 @@ extend Core {
 /// A body of at most this many instructions counts as one loop (`copy_levels`).
 pub(package) const COPY_SMALL: usize = 64;
 
+/// Bodies larger than this are not cloned into `.base`/`.l<k>` scalar feature copies (`copy_levels`):
+/// duplicating multi-kilobyte functions for a few scalar bit-ops bloats `.text` and I-cache.
+pub(package) const COPY_MAX: usize = 384;
+
 /// A body gets a run-time copy for a level when the level's flags save at least one instruction in this
 /// many of one of its loops (`copy_levels`): the copy's size against the time it saves.
 pub(package) const COPY_GAIN: usize = 8;
@@ -3421,7 +3425,7 @@ pub(package) const COPY_GAIN: usize = 8;
 /// function with copies of its vector code picks one in its prologue).
 pub(package) fn copy_levels(p: &Package, b: &Body, differs: fn(&Body, Inst, u32) u32, out: &mut Vector<u32>) {
     out.truncate(0);
-    if p.copy_flags.len() == 0 || b.naked {
+    if p.copy_flags.len() == 0 || b.naked || b.insts.len() > COPY_MAX {
         return;
     }
     for i in 0..b.insts.len() {
@@ -3800,7 +3804,12 @@ pub(package) fn settle<G: RegGen>(g: &mut G, i: u32) {
         if o != NONE && o != i && va.reg != r && g.cr_ref().va[o as usize].home != H_FIXED && g.cr_ref().va[o as usize].dirty && g.cr_ref().live_on(
             o,
         ) {
-            let _ = relocate_temp(g, r, ast::pick(va.reg != NOREG, bit(va.reg), 0u64));
+            let avoid = if va.reg != NOREG {
+                bit(va.reg)
+            } else {
+                0u64
+            };
+            let _ = relocate_temp(g, r, avoid);
         }
         vacate_temp(g, r);
         if va.reg != NOREG {

@@ -32,9 +32,9 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
   dispatch via `__sc_simd_lv` (initialized once at startup by `__sc_simd_init` from
   `sc_cpu_words` and `SC_SIMD_LEVEL`). `lir::inline` strips redundant checks inside specialized
   copies.
-- **Scalar copy levels:** native codegen clones hot loops or small bodies (<= 64 insns) per
-  scalar level (`CPU_SCALAR`: x86-64-v3 POPCNT/LZCNT/BMI1/BMI2/MOVBE/FMA; arm64 LSE/RCPC/CSSC)
-  when instruction savings meet `COPY_GAIN` (8).
+- **Scalar copy levels:** native codegen clones hot loops or small bodies (`<= COPY_SMALL`, 64 insns)
+  up to `COPY_MAX` (384 insns) per scalar level (`CPU_SCALAR`: x86-64-v3 POPCNT/LZCNT/BMI1/BMI2/MOVBE/FMA;
+  arm64 LSE/RCPC/CSSC) when instruction savings meet `COPY_GAIN` (8).
 
 ## Backend Table (`std/simd/backend/<arch>.spc`)
 
@@ -88,8 +88,10 @@ Order for an accepted ISA `A`:
 6. Add `std::simd::<A>` only for non-portable ops with a named client.
 
 **Current decisions:** only `x86_64`, `aarch64`, and `wasm32` have backends.
-- **SVE/SVE2:** no `@simd_impl` entries (scalable width does not fit fixed `Simd<T, N>`); arm64
-  codegen uses SVE predicates (`VOP_PRED`/`FOLD_PRED`) on 16-byte NEON masked loads/stores.
+- **SVE/SVE2 and AVX-512 masked tails:** SVE has no `@simd_impl` entries (scalable width does not
+  fit fixed `Simd<T, N>`); native loop vectorization uses `VOP_PRED`/`FOLD_PRED` on arm64 SVE
+  16-byte NEON masked loads/stores and on x86-64 AVX-512 opmask (`k1`) masked remainders up to 64
+  bytes (`Isa.vector_copies` is 2 on `x86_64`, 4 on `aarch64`).
 - **SME / AMX:** matrix outer products live in `ffi/sc_sme.spc` and `ffi/sc_amx.spc` for
   `std::simd::matrix` (`_tile_*` intrinsics marked impure so `lir::opt` never reorders them).
 

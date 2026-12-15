@@ -116,7 +116,9 @@ function. Never emit wrong machine code.
   folding, local list scheduling, per-CSR shrink-wrap, cold-only outlining).
 - **x86-64:** `btc` for the top bit, CFG-wide narrow zero-extension analysis
   (`Core::plan_clean_z`), bottom-up IPRA across module SCCs and same-part pieces (`x64gen.spc`,
-  `native.spc`), constant-multiply `lea`/shift chains, and rewind emitted code only through `cut`.
+  `native.spc`), constant-multiply `lea`/shift chains, spilled/stack-arg `cmp`/`test` memory-immediate
+  and narrow memory-register folding (`Code::test_mi`), `LDOP_REACH = 32` load-op folding, SysV
+  `xscr_cap = 3` XMM scratch pool, and rewind emitted code only through `cut`.
 - **Both:** redundant copy-backs are skipped.
 
 ## Target-Specific Folds and Notes
@@ -128,12 +130,14 @@ Read the target `.spc` file for full tables:
     sibling tail calls (`b`, `br x16`, and `-fno-plt` GOT jumps; guaranteed in all profiles for
     `@tail_call`, refusing non-register arguments).
   - **x86-64 (`x64gen.spc`):** `Code::relax` short jumps + jump tables, `FOLD_LDOP` right
-    memory operands, `FOLD_ZLANE`, `FOLD_VCMEM`, `FOLD_LEA`, VEX encoding across all SSE ops
-    and intrinsic templates in AVX2 bodies (`Code.vex` + `vzeroupper`), EVEX-safe float sign
-    reads (`movq`/`movd`), `Package.fit_lines` 64-byte line placement for small functions and
-    call-bearing loops on ELF/COFF, direct and indirect sibling tail calls on SysV and Win64
-    (SEH-valid `REX.W jmp r64` on Win64; guaranteed in all profiles for `@tail_call`, refusing
-    non-register arguments).
+    memory operands, `FOLD_ZLANE`, `FOLD_VCMEM`, `FOLD_LEA`, AVX-512 predicated `FOLD_PRED`
+    masked loop remainders up to 64 bytes (`vpred`), VEX encoding across all SSE ops and
+    intrinsic templates in AVX2 bodies (`Code.vex` + `vzeroupper`), EVEX-safe float sign reads
+    (`movq`/`movd`), innermost-hot-only 16-byte loop alignment with 1-byte cold-function
+    alignment, `Package.fit_lines` 64-byte line placement for small functions and call-bearing
+    loops on ELF/COFF, direct and indirect sibling tail calls on SysV and Win64 (SEH-valid
+    `REX.W jmp r64` on Win64; guaranteed in all profiles for `@tail_call`, refusing non-register
+    arguments).
   - **Wasm32 (`wasmgen.spc`):** `@tail_call` bodies lower returning direct and indirect calls to
     `return_call` (`0x12`) and `return_call_indirect` (`0x13`), emit the `+tail-call` target
     feature in `wasmobj.spc`, and refuse if a tail call cannot lower.

@@ -1650,19 +1650,20 @@ fn an_always_inline_callee_inlines_whatever_its_size() {
 }
 
 // A release build's vectorized loop interleaves the target's count of vector copies: its first vector
-// loop's block loads 2 vectors per pass on wasm32 (each copy is module size) and arm64 Linux, 4 on x86-64
-// Linux. On wasm32, the same release build also splits 128-bit products into 64-bit words (`Package.pairs`),
-// lowers range switches to compares, and keeps signed quotients by 4. The link may fail without the
-// target's sysroot; the optimizer prints before it.
+// loop's block loads 2 vectors per pass on wasm32 (each copy is module size), arm64 Linux, and x86-64
+// Linux, and 4 on arm64 macOS (Apple cores). On wasm32, the same release build also splits 128-bit
+// products into 64-bit words (`Package.pairs`), lowers range switches to compares, and keeps signed
+// quotients by 4. The link may fail without the target's sysroot; the optimizer prints before it.
 @test
 fn vector_loops_interleave_the_targets_copies() {
     let src = "@noinline\nfn xt_vsum(s: []u32) u32 {\n    let mut t: u32 = 0;\n    for i in 0..s.len() {\n        t = t.wrapping_add(s[i]);\n    }\n    return t;\n}\n\n@noinline\nfn xt_mh(a: u64, b: u64) u64 {\n    return ((a as u128 * b as u128) >> 64) as u64;\n}\n\n@noinline\nfn xt_cls(c: u8) u8 {\n    return switch c {\n        97..=122 => 1,\n        65..=90 => 1,\n        48..=57 => 2,\n        32 | 9 | 10 => 3,\n        _ => 0,\n    };\n}\n\n@noinline\nfn xt_q4(x: i32) i32 {\n    return x / 4;\n}\n\nfn main(args: Vector<str>) i32 {\n    let n = args.len() as u64;\n    let v: [u32; 3] = [1, 2, n as u32];\n    return xt_vsum(v[0..3]) as i32 - 4 + (xt_mh(n, n) + xt_cls(n as u8) as u64) as i32 + xt_q4(n as i32);\n}\n";
-    let cases: [(str, u32); 3] = [
+    let cases: [(str, u32); 4] = [
         ("--target=wasm", 2),
         ("--target=linux --arch=aarch64", 2),
-        ("--target=linux --arch=x86_64", 4),
+        ("--target=linux --arch=x86_64", 2),
+        ("--target=macos --arch=aarch64", 4),
     ];
-    for k in 0..3usize {
+    for k in 0..4usize {
         let (flags, want) = unsafe cases[k];
         let p = cli::proj_new();
         p.mkfile("main.spc", src);

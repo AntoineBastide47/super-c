@@ -92,9 +92,13 @@ pub(package) struct Isa {
     /// address.
     pub(package) arg_copy: u32,
     /// The vector copies a vectorized loop interleaves on the target's cores but Apple's, which take 4
-    /// (`lir::loops::Budgets.vector`): 2 on arm64 (Neoverse) and wasm32 (each copy is code size, which a
-    /// wasm module ships), 4 on x86-64, where the vector remainder loop pays for 4.
+    /// (`lir::loops::Budgets.vector`): 2 on arm64 (Neoverse), x86-64 (16 XMM registers), and wasm32
+    /// (each copy is code size, which a wasm module ships).
     pub(package) vector_copies: u32,
+    /// The ISA has a tight allocatable register file (16 GP / 16 XMM on x86-64), so the driver uses
+    /// tighter inline (`X64_SPEED`/`X64_FAST`) and loop-interleave/unswitch/version budgets to avoid
+    /// register-spill explosions and I-cache bloat.
+    pub(package) tight_regs: bool,
     /// The vector registers a vectorized loop's reductions hold over all its copies
     /// (`lir::ir::Package::vec_accs`): fewer copies interleave when theirs need more (a reduction of lanes
     /// several registers wide). 0 for no vectors.
@@ -383,7 +387,8 @@ pub(package) const ISAS: [Isa; 3] = [
         fill_inline: true,
         wide_counters: true,
         arg_copy: 0xFFFFFFFF,
-        vector_copies: 4,
+        vector_copies: 2,
+        tight_regs: true,
         vector_accs: 8,
         vector_homes: 8,
         vector_homes_calls: 6,
@@ -443,6 +448,7 @@ pub(package) const ISAS: [Isa; 3] = [
         wide_counters: false,
         arg_copy: 16,
         vector_copies: 2,
+        tight_regs: false,
         vector_accs: 16,
         vector_homes: 20,
         vector_homes_calls: 20,
@@ -502,6 +508,7 @@ pub(package) const ISAS: [Isa; 3] = [
         wide_counters: false,
         arg_copy: 0,
         vector_copies: 2,
+        tight_regs: false,
         vector_accs: 8,
         vector_homes: 8,
         vector_homes_calls: 8,
@@ -887,6 +894,7 @@ const UNKNOWN_ISA: Isa = Isa {
     wide_counters: false,
     arg_copy: 0,
     vector_copies: 4,
+    tight_regs: false,
     vector_accs: 0,
     vector_homes: 0,
     vector_homes_calls: 0,

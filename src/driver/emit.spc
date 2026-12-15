@@ -6507,7 +6507,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         let mut r = lrun::Run::new(
             pkg,
             &sealed,
-            lopt::Config { inline: inline_budget(p.opt, p.cg), loops: loop_budgets(p, p.opt, p.cg), jobs: p.jobs },
+            lopt::Config { inline: inline_budget(p, p.opt, p.cg), loops: loop_budgets(p, p.opt, p.cg), jobs: p.jobs },
         );
         if p.opt_rep != null {
             r.set_opt_report(p.opt_rep);
@@ -13729,17 +13729,26 @@ fn trust_one(ctx: *mut void, m: usize) {
     }
 }
 
-// The inline budget of `opt-level` `opt` and code-generation flags `cg`.
-const fn inline_budget(opt: i32, cg: u64) il::Budget {
+// The inline budget of `opt-level` `opt` and code-generation flags `cg`. On 16-GP-register x86-64,
+// tighter caps (`X64_SPEED`/`X64_FAST`) prevent register-spill explosions and I-cache bloat in large callers.
+const fn inline_budget(p: &loader::Package, opt: i32, cg: u64) il::Budget {
     if (cg & bman::CG_INLINE) == 0 {
         return il::NONE_INLINES;
     }
     if (cg & bman::CG_INLINE_FUNCTIONS) == 0 {
         return il::SHRINK;
     }
-    return if opt == bman::OPT_S || opt == bman::OPT_Z {
-        il::SIZE
-    } else if opt == 3 {
+    if opt == bman::OPT_S || opt == bman::OPT_Z {
+        return il::SIZE;
+    }
+    if tgt::isa(p.arch).tight_regs {
+        return if opt == 3 {
+            il::X64_FAST
+        } else {
+            il::X64_SPEED
+        };
+    }
+    return if opt == 3 {
         il::FAST
     } else {
         il::SPEED
@@ -13759,6 +13768,7 @@ const fn inline_budget(opt: i32, cg: u64) il::Budget {
 // "s"; a loop's final values take up to 512 instructions of copied iterations at every level (LLVM's
 // IndVarSimplify runs from 1).
 const fn loop_budgets(p: &loader::Package, opt: i32, cg: u64) lu::Budgets {
+    let tight = tgt::isa(p.arch).tight_regs;
     return lu::Budgets {
         peel: if (cg & bman::CG_UNROLL) == 0 {
             0u32
@@ -13780,12 +13790,20 @@ const fn loop_budgets(p: &loader::Package, opt: i32, cg: u64) lu::Budgets {
             0u32
         },
         version_checks: if opt == 3 {
-            u32::MAX
+            if tight {
+                2u32
+            } else {
+                u32::MAX
+            }
         } else {
             1u32
         },
         unswitch: if (cg & bman::CG_UNSWITCH) != 0 {
-            50u32
+            if tight {
+                24u32
+            } else {
+                50u32
+            }
         } else {
             0u32
         },
@@ -13809,6 +13827,8 @@ const fn loop_budgets(p: &loader::Package, opt: i32, cg: u64) lu::Budgets {
         },
         interleave: if opt == bman::OPT_S {
             1u32
+        } else if tight {
+            2u32
         } else {
             4u32
         },

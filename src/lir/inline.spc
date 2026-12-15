@@ -35,6 +35,8 @@ extend Budget as Copy {}
 pub(package) const NONE_INLINES: Budget = Budget { warm: 0, all: 0 };
 pub(package) const SHRINK: Budget = Budget { warm: 8, all: 24 };
 pub(package) const SIZE: Budget = Budget { warm: 12, all: 48 };
+pub(package) const X64_SPEED: Budget = Budget { warm: 28, all: 100 };
+pub(package) const X64_FAST: Budget = Budget { warm: 40, all: 140 };
 pub(package) const SPEED: Budget = Budget { warm: 40, all: 160 };
 pub(package) const FAST: Budget = Budget { warm: 60, all: 240 };
 

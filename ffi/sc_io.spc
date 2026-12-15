@@ -389,6 +389,8 @@ const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
 @platform(linux | android)
 const IORING_OP_POLL_ADD: u8 = 6;
 @platform(linux | android)
+const IORING_OP_POLL_REMOVE: u8 = 7;
+@platform(linux | android)
 const POLL_IN_U32: u32 = 0x0001;
 @platform(linux | android)
 const POLL_OUT_U32: u32 = 0x0004;
@@ -406,6 +408,8 @@ const URING_SQ_ENTRIES: u32 = 512;
 const URING_CQ_ENTRIES: u32 = 1024;
 @platform(linux | android)
 const URING_WAKE_TAG: u64 = 0xFFFFFFFFFFFFFFFF;
+@platform(linux | android)
+const URING_CANCEL_TAG: u64 = 0xFFFFFFFFFFFFFFFE;
 
 @platform(linux | android)
 @ordered
@@ -827,6 +831,37 @@ unsafe fn uring_push_poll_locked(p: *mut Poller, fd: i32, poll_mask: u32, user_d
     }
 }
 
+// Push one POLL_REMOVE SQE targeting `target_ud` while `sq_lock` is held. Cancelling armed POLL_ADD
+// requests on close is required so io_uring releases its kernel `struct file` reference (otherwise a
+// closed socket stays open and never sends TCP FIN until the ring is destroyed).
+@platform(linux | android)
+unsafe fn uring_push_poll_remove_locked(p: *mut Poller, target_ud: u64) u32 {
+    unsafe {
+        let tail = atomic::load_u32((*p).sq_tail, 0);
+        let head = atomic::load_u32((*p).sq_head, 1);
+        if tail - head >= (*p).sq_entries {
+            return 0;
+        }
+        let idx = tail & (*p).sq_mask;
+        let sqe = (*p).sqes + idx as usize;
+        *sqe = IoUringSqe {
+            opcode: IORING_OP_POLL_REMOVE,
+            flags: 0,
+            ioprio: 0,
+            fd: -1,
+            off: 0,
+            addr: target_ud,
+            len: 0,
+            op_flags: 0,
+            user_data: URING_CANCEL_TAG,
+            pad: [0u64; 3],
+        };
+        *((*p).sq_array + idx as usize) = idx;
+        atomic::store_u32((*p).sq_tail, tail + 1, 2);
+        return 1;
+    }
+}
+
 // Try to initialize io_uring on `p` with wake eventfd `w`. Returns true on success (setting `use_uring = 1`).
 @platform(linux | android)
 unsafe fn uring_init(p: *mut Poller, w: i32) bool {
@@ -876,7 +911,10 @@ unsafe fn uring_init(p: *mut Poller, w: i32) bool {
             return false;
         }
         let gens = stdlib::calloc(FD_CAP, sizeof(u32)) as *mut u32;
-        if gens == null {
+        let want = stdlib::calloc(FD_CAP, 1) as *mut u8;
+        if gens == null || want == null {
+            stdlib::free(gens);
+            stdlib::free(want);
             let _ = munmap(sqes_raw, sqe_sz);
             let _ = munmap(ring_ptr, ring_sz);
             unistd::close(ring_fd);
@@ -886,6 +924,7 @@ unsafe fn uring_init(p: *mut Poller, w: i32) bool {
         (*p).q = ring_fd;
         (*p).wake = [w, w];
         (*p).use_uring = 1;
+        (*p).want = want;
         (*p).gens = gens;
         (*p).ring_ptr = ring_ptr;
         (*p).ring_sz = ring_sz;
@@ -905,8 +944,10 @@ unsafe fn uring_init(p: *mut Poller, w: i32) bool {
             let _ = munmap(sqes_raw, sqe_sz);
             let _ = munmap(ring_ptr, ring_sz);
             stdlib::free(gens);
+            stdlib::free(want);
             unistd::close(ring_fd);
             (*p).use_uring = 0;
+            (*p).want = null;
             (*p).gens = null;
             (*p).ring_ptr = null;
             (*p).sqes = null;
@@ -939,6 +980,9 @@ unsafe fn uring_harvest(p: *mut Poller, out: *mut i32, lim: i32, saw_wake: &mut 
                 (*p).wake_armed = 0;
                 atomic::store_i32(&mut (*p).wake_pending, 0, 4);
                 *saw_wake = true;
+                continue;
+            }
+            if cqe.user_data == URING_CANCEL_TAG {
                 continue;
             }
             let fd = (cqe.user_data & 0xFFFFFF) as i32;
@@ -1111,6 +1155,7 @@ pub unsafe fn sc_io_free(ptr: *mut void) {
                 let _ = munmap((*p).ring_ptr, (*p).ring_sz);
             }
             stdlib::free((*p).gens);
+            stdlib::free((*p).want);
         } else {
             stdlib::free((*p).want);
         }
@@ -1200,11 +1245,17 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, known: i32) i32 {
         unsafe uring_lock(pm);
         if (want & RD) != 0 {
             let ud = fd as u64 | RD as u64 << 24 | gen as u64 << 32;
-            pushed = pushed + unsafe uring_push_poll_locked(pm, fd, POLL_IN_U32 | POLL_RDHUP_U32, ud);
+            if unsafe uring_push_poll_locked(pm, fd, POLL_IN_U32 | POLL_RDHUP_U32, ud) == 1 {
+                let _ = unsafe atomic::or_u8(p.want + fd as usize, RD as u8, 4);
+                pushed = pushed + 1;
+            }
         }
         if (want & WR) != 0 {
             let ud = fd as u64 | WR as u64 << 24 | gen as u64 << 32;
-            pushed = pushed + unsafe uring_push_poll_locked(pm, fd, POLL_OUT_U32, ud);
+            if unsafe uring_push_poll_locked(pm, fd, POLL_OUT_U32, ud) == 1 {
+                let _ = unsafe atomic::or_u8(p.want + fd as usize, WR as u8, 4);
+                pushed = pushed + 1;
+            }
         }
         unsafe uring_unlock(pm);
         if pushed == 0 {
@@ -1274,9 +1325,29 @@ pub unsafe fn sc_io_forget(ptr: *mut void, fd: i32) {
     if ptr == null || fd < 0 || fd as usize >= FD_CAP {
         return;
     }
-    let p = unsafe *(ptr as *const Poller);
+    let pm = ptr as *mut Poller;
+    let p = unsafe *pm;
     if p.use_uring != 0 {
-        let _ = unsafe atomic::add_u32(unsafe (p.gens + fd as usize), 1, 4);
+        let old_gen = unsafe atomic::add_u32(unsafe (p.gens + fd as usize), 1, 4);
+        let armed = unsafe atomic::swap_u8(unsafe (p.want + fd as usize), 0, 4);
+        if armed != 0 {
+            unsafe uring_lock(pm);
+            let mut pushed: u32 = 0;
+            if (armed & RD as u8) != 0 {
+                let ud = fd as u64 | RD as u64 << 24 | old_gen as u64 << 32;
+                pushed = pushed + unsafe uring_push_poll_remove_locked(pm, ud);
+            }
+            if (armed & WR as u8) != 0 {
+                let ud = fd as u64 | WR as u64 << 24 | old_gen as u64 << 32;
+                pushed = pushed + unsafe uring_push_poll_remove_locked(pm, ud);
+            }
+            let pending = unsafe atomic::load_u32((*pm).sq_tail, 0) - unsafe atomic::load_u32((*pm).sq_head, 1);
+            unsafe uring_unlock(pm);
+            if pushed > 0 {
+                let _ = unsafe uring_enter(p.q, pending, 0, 0, null, 0);
+                unsafe sc_io_wake(ptr);
+            }
+        }
     } else {
         unsafe atomic::store_u8(unsafe (p.want + fd as usize), 0, 4);
     }
@@ -1464,6 +1535,7 @@ pub unsafe fn sc_io_wait_batch(
                 };
                 let ud = fd as u64 | dir as u64 << 24 | gen as u64 << 32;
                 if unsafe uring_push_poll_locked(pm, fd, mask, ud) == 1 {
+                    let _ = unsafe atomic::or_u8((*pm).want + fd as usize, dir as u8, 4);
                     to_submit = to_submit + 1;
                 } else if err_k < lim as usize {
                     unsafe {

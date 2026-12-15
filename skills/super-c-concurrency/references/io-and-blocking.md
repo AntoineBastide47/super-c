@@ -53,8 +53,9 @@ backends so at most one write/send hits the wake channel per poll cycle.
   `reg_enter`/`reg_leave` (flushing overflow batches into dedicated `fevs`/`fgens` buffers so
   blocking-poll events are never clobbered). On Linux `io_uring`, each `IORING_OP_POLL_ADD` SQE
   carries a per-fd generation bumped by `sc_io_forget` so stale CQEs from closed descriptors are
-  dropped; the `epoll` fallback tracks the union of bits registered since the last event so
-  neither direction drops the other.
+  dropped, and `sc_io_forget` submits `IORING_OP_POLL_REMOVE` for armed directions and wakes the
+  reactor so `io_uring` releases its kernel `struct file` reference on close; the `epoll` fallback
+  tracks the union of bits registered since the last event so neither direction drops the other.
 - **Close and lifetime exclusion:** Interests are never removed one by one. A wait ending by
   deadline, cancel, or shutdown parks until the reactor acknowledges removal, so no reference to
   a frame outlives it. Every `net` handle closes through `io::close`, which excludes the close
