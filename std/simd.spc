@@ -56,43 +56,72 @@ pub type mask16 = Mask<16>;
 pub type mask32 = Mask<32>;
 pub type mask64 = Mask<64>;
 
+spec fn simd_lane<T: SimdElement, const N: usize>(v: Simd<T, N>, i: usize) T
+    requires i < N
+{
+    return v[i];
+}
+
 extend<T: SimdElement, const N: usize> Simd<T, N> {
     /// The lane count.
     pub const LANES: usize = N;
 
     /// `value` in every lane.
-    pub const fn splat(value: T) Self {
+    pub const fn splat(value: T) Self
+        ensures |r| forall i in 0..N { simd_lane(r, i) == value }
+        panics if false
+    {
         return [value; N];
     }
 
     /// The vector of the lanes `a`.
-    pub const fn from_array(a: [T; N]) Self {
+    pub const fn from_array(a: [T; N]) Self
+        ensures |r| forall i in 0..N { simd_lane(r, i) == a[i] }
+        panics if false
+    {
         return a as Self;
     }
 
     /// The lanes as an array.
-    pub const fn to_array(self: Self) [T; N] {
+    pub const fn to_array(self: Self) [T; N]
+        ensures |r| forall i in 0..N { r[i] == self[i] }
+        panics if false
+    {
         return self as [T; N];
     }
 
     /// Lane `i`. Panics: `i >= N`.
-    pub const fn get(self: &Self, i: usize) T {
+    pub const fn get(self: &Self, i: usize) T
+        ensures |r| r == (*self)[i]
+        panics if i >= N
+    {
         return self[i];
     }
 
     /// Set lane `i` to `value`. Panics: `i >= N`.
-    pub const fn set(self: &mut Self, i: usize, value: T) {
+    pub const fn set(self: &mut Self, i: usize, value: T)
+        ensures (*self)[i] == value
+        ensures forall j in 0..N { j != i ==> (*self)[j] == old(*self)[j] }
+        panics if i >= N
+    {
         self[i] = value;
     }
 
     /// Lane `I`; `I < N` is checked at compile time.
-    pub const fn extract<const I: usize>(self: &Self) T {
+    pub const fn extract<const I: usize>(self: &Self) T
+        ensures |r| r == (*self)[I]
+        panics if false
+    {
         static_assert(I < N, "extract: the lane index I must be below the lane count N");
         return self[I];
     }
 
     /// The vector with lane `I` set to `value`; `I < N` is checked at compile time.
-    pub const fn replace<const I: usize>(self: Self, value: T) Self {
+    pub const fn replace<const I: usize>(self: Self, value: T) Self
+        ensures |r| simd_lane(r, I) == value
+        ensures |r| forall j in 0..N { j != I ==> simd_lane(r, j) == self[j] }
+        panics if false
+    {
         static_assert(I < N, "replace: the lane index I must be below the lane count N");
         let mut v = self;
         v[I] = value;
@@ -125,8 +154,10 @@ extend<T: SimdElement, const N: usize> Simd<T, N> {
 
     /// Each lane limited to `[lo, hi]`: `max(lo, min(self, hi))`, with `min_num` and `max_num` on float
     /// lanes. Panics: a lane where `lo <= hi` is false (a NaN bound included).
-    pub const fn clamp(self: Self, lo: Self, hi: Self) Self {
-        if lo.less_equal(hi) as u64 != ~0u64 >> (64 - N) as u64 {
+    pub const fn clamp(self: Self, lo: Self, hi: Self) Self
+        panics if !lo.less_equal(hi).all()
+    {
+        if !lo.less_equal(hi).all() {
             panic("Simd::clamp: a lane has lo > hi or a NaN bound");
         }
         return lo.lane_max(self.lane_min(hi));
@@ -144,7 +175,9 @@ extend<T: SimdElement, const N: usize> Simd<T, N> {
     pub const fn cast<U: SimdElement>(self: Self) Simd<U, N>;
 
     /// `cast::<U>()` and the mask of the lanes whose value the conversion changed or that held a NaN.
-    pub const fn cast_checked<U: SimdElement>(self: Self) (Simd<U, N>, Mask<N>) {
+    pub const fn cast_checked<U: SimdElement>(self: Self) (Simd<U, N>, Mask<N>)
+        panics if false
+    {
         let r = self.cast::<U>();
         return (r, self.cast_changed::<U>(r));
     }
@@ -153,14 +186,18 @@ extend<T: SimdElement, const N: usize> Simd<T, N> {
     const fn cast_changed<U: SimdElement>(self: Self, r: Simd<U, N>) Mask<N>;
 
     /// Each lane as `U`, a wider lane type of the same kind (signed, unsigned or float): exact.
-    pub const fn widen<U: SimdElement>(self: Self) Simd<U, N> {
+    pub const fn widen<U: SimdElement>(self: Self) Simd<U, N>
+        panics if false
+    {
         static_assert(sizeof(U) > sizeof(T) && type_info::<U>().kind == type_info::<T>().kind, "widen: U must be a wider lane type of the same kind as T");
         return self.cast::<U>();
     }
 
     /// The bytes of the vector as `M` lanes of `U`; `sizeof(T) * N == sizeof(U) * M`. The only
     /// conversion that reinterprets bits.
-    pub const fn bitcast<U: SimdElement, const M: usize>(self: Self) Simd<U, M> {
+    pub const fn bitcast<U: SimdElement, const M: usize>(self: Self) Simd<U, M>
+        panics if false
+    {
         static_assert(sizeof(T) * N == sizeof(U) * M, "bitcast: the two vectors must have the same size");
         return self.bitcast_bytes::<U, M>();
     }
@@ -169,7 +206,9 @@ extend<T: SimdElement, const N: usize> Simd<T, N> {
     const fn bitcast_bytes<U: SimdElement, const M: usize>(self: Self) Simd<U, M>;
 
     /// Lanes `0` to `N / 2 - 1`; `N >= 4`.
-    pub const fn low_half(self: Self) Simd<T, {N / 2}> {
+    pub const fn low_half(self: Self) Simd<T, {N / 2}>
+        panics if false
+    {
         static_assert(N >= 4, "low_half: the vector needs at least 4 lanes");
         return self.low_lanes();
     }
@@ -178,7 +217,9 @@ extend<T: SimdElement, const N: usize> Simd<T, N> {
     const fn low_lanes(self: Self) Simd<T, {N / 2}>;
 
     /// Lanes `N / 2` to `N - 1`; `N >= 4`.
-    pub const fn high_half(self: Self) Simd<T, {N / 2}> {
+    pub const fn high_half(self: Self) Simd<T, {N / 2}>
+        panics if false
+    {
         static_assert(N >= 4, "high_half: the vector needs at least 4 lanes");
         return self.high_lanes();
     }
@@ -213,17 +254,23 @@ extend<T: SimdInt, const N: usize> Simd<T, N> {
     pub const fn wrapping_shr(self: Self, n: Self) Self;
 
     /// `wrapping_add` and the mask of the lanes where `self + other` overflowed.
-    pub const fn checked_add(self: Self, other: Self) (Self, Mask<N>) {
+    pub const fn checked_add(self: Self, other: Self) (Self, Mask<N>)
+        panics if false
+    {
         return (self.wrapping_add(other), self.overflow_add(other));
     }
 
     /// `wrapping_sub` and the mask of the lanes where `self - other` overflowed.
-    pub const fn checked_sub(self: Self, other: Self) (Self, Mask<N>) {
+    pub const fn checked_sub(self: Self, other: Self) (Self, Mask<N>)
+        panics if false
+    {
         return (self.wrapping_sub(other), self.overflow_sub(other));
     }
 
     /// `wrapping_mul` and the mask of the lanes where `self * other` overflowed.
-    pub const fn checked_mul(self: Self, other: Self) (Self, Mask<N>) {
+    pub const fn checked_mul(self: Self, other: Self) (Self, Mask<N>)
+        panics if false
+    {
         return (self.wrapping_mul(other), self.overflow_mul(other));
     }
 
@@ -294,7 +341,9 @@ extend<T: SimdInt, const N: usize> Simd<T, N> {
     const fn narrow_checked<U: SimdInt>(self: Self) Simd<U, N>;
 
     /// Each lane as `U`, a narrower integer type, clamped to the range of `U`.
-    pub const fn narrow_saturating<U: SimdInt>(self: Self) Simd<U, N> {
+    pub const fn narrow_saturating<U: SimdInt>(self: Self) Simd<U, N>
+        panics if false
+    {
         static_assert(sizeof(U) < sizeof(T), "narrow_saturating: U must be a narrower integer type than T");
         return self.narrow_clamped::<U>();
     }
@@ -303,7 +352,9 @@ extend<T: SimdInt, const N: usize> Simd<T, N> {
     const fn narrow_clamped<U: SimdInt>(self: Self) Simd<U, N>;
 
     /// The low bits of each lane as `U`, a narrower integer type.
-    pub const fn narrow_wrapping<U: SimdInt>(self: Self) Simd<U, N> {
+    pub const fn narrow_wrapping<U: SimdInt>(self: Self) Simd<U, N>
+        panics if false
+    {
         static_assert(sizeof(U) < sizeof(T), "narrow_wrapping: U must be a narrower integer type than T");
         return self.cast::<U>();
     }
@@ -370,18 +421,24 @@ extend<T: SimdFloat, const N: usize> Simd<T, N> {
     pub const fn fma(self: Self, b: Self, c: Self) Self;
 
     /// The lanes holding a NaN. A comparison every backend has (and a `choose` reads as lane masks).
-    pub const fn is_nan(self: Self) Mask<N> {
+    pub const fn is_nan(self: Self) Mask<N>
+        panics if false
+    {
         return self.not_equal(self);
     }
 
     /// The lanes holding an infinity: x - x is NaN for an infinity or a NaN, x == x is false for a NaN.
-    pub const fn is_infinite(self: Self) Mask<N> {
+    pub const fn is_infinite(self: Self) Mask<N>
+        panics if false
+    {
         let d = self - self;
         return d.not_equal(d) & self.equal(self);
     }
 
     /// The lanes holding neither an infinity nor a NaN: x - x is 0 for those alone.
-    pub const fn is_finite(self: Self) Mask<N> {
+    pub const fn is_finite(self: Self) Mask<N>
+        panics if false
+    {
         let d = self - self;
         return d.equal(d);
     }
@@ -963,7 +1020,9 @@ pub const fn shuffle<T: SimdElement, const N: usize, const M: usize>(a: Simd<T, 
 pub const fn swizzle_or_zero<T: SimdElement, U: SimdInt, const N: usize, const M: usize>(v: Simd<T, N>, idx: Simd<U, M>) Simd<
     T,
     M
-> {
+>
+    panics if false
+{
     static_assert(type_info::<U>().kind == type_info::<u8>().kind, "swizzle_or_zero: the indexes must be unsigned");
     return swizzle_zero(v, idx);
 }
@@ -972,7 +1031,9 @@ pub const fn swizzle_or_zero<T: SimdElement, U: SimdInt, const N: usize, const M
 pub const fn swizzle_checked<T: SimdElement, U: SimdInt, const N: usize, const M: usize>(v: Simd<T, N>, idx: Simd<U, M>) (
     Simd<T, M>,
     Mask<M>
-) {
+)
+    panics if false
+{
     static_assert(type_info::<U>().kind == type_info::<u8>().kind, "swizzle_checked: the indexes must be unsigned");
     return (swizzle_zero(v, idx), swizzle_oob(v, idx));
 }
@@ -987,58 +1048,106 @@ const fn swizzle_zero<T: SimdElement, U: SimdInt, const N: usize, const M: usize
 const fn swizzle_oob<T: SimdElement, U: SimdInt, const N: usize, const M: usize>(v: Simd<T, N>, idx: Simd<U, M>) Mask<M>;
 
 /// Lane `i` is `v[N - 1 - i]`.
-pub const fn reverse<T: SimdElement, const N: usize>(v: Simd<T, N>) Simd<T, N> {
+pub const fn reverse<T: SimdElement, const N: usize>(v: Simd<T, N>) Simd<T, N>
+    ensures |r| true
+{
     return swizzle(v, lane_list::<N>(N - 1, 0, 1, 0));
 }
 
 /// Lane `i` is `v[(i + K) % N]`.
-pub const fn rotate_lanes_left<const K: usize, T: SimdElement, const N: usize>(v: Simd<T, N>) Simd<T, N> {
+pub const fn rotate_lanes_left<const K: usize, T: SimdElement, const N: usize>(v: Simd<T, N>) Simd<T, N>
+    ensures |r| true
+{
     return swizzle(v, lane_list::<N>(K % N, 1, 0, 1));
 }
 
 /// Lane `i` is `v[(i + N - K % N) % N]`.
-pub const fn rotate_lanes_right<const K: usize, T: SimdElement, const N: usize>(v: Simd<T, N>) Simd<T, N> {
+pub const fn rotate_lanes_right<const K: usize, T: SimdElement, const N: usize>(v: Simd<T, N>) Simd<T, N>
+    ensures |r| true
+{
     return swizzle(v, lane_list::<N>(N - K % N, 1, 0, 1));
 }
 
 /// Lane `i` is `a[i / 2]` for an even `i`, else `b[i / 2]`.
-pub const fn interleave_low<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<T, N> {
+pub const fn interleave_low<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<T, N>
+    ensures |r| true
+{
     return shuffle(a, b, lane_list::<N>(0, 2, 0, 0));
 }
 
 /// Lane `i` is `a[N / 2 + i / 2]` for an even `i`, else `b[N / 2 + i / 2]`.
-pub const fn interleave_high<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<T, N> {
+pub const fn interleave_high<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<T, N>
+    ensures |r| true
+{
     return shuffle(a, b, lane_list::<N>(N / 2, 2, 0, 0));
 }
 
 /// The even lanes of `a`, then those of `b`: lane `i` is `a[2 * i]` below `N / 2`, else `b[2 * i - N]`.
-pub const fn deinterleave_even<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<T, N> {
+pub const fn deinterleave_even<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<T, N>
+    ensures |r| true
+{
     return shuffle(a, b, lane_list::<N>(0, 3, 0, 0));
 }
 
 /// The odd lanes of `a`, then those of `b`: lane `i` is `a[2 * i + 1]` below `N / 2`, else
 /// `b[2 * i + 1 - N]`.
-pub const fn deinterleave_odd<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<T, N> {
+pub const fn deinterleave_odd<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<T, N>
+    ensures |r| true
+{
     return shuffle(a, b, lane_list::<N>(1, 3, 0, 0));
 }
 
 /// `(interleave_low(a, b), interleave_high(a, b))`.
-pub const fn zip<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) (Simd<T, N>, Simd<T, N>) {
+pub const fn zip<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) (Simd<T, N>, Simd<T, N>)
+    ensures |r| true
+{
     return (shuffle(a, b, lane_list::<N>(0, 2, 0, 0)), shuffle(a, b, lane_list::<N>(N / 2, 2, 0, 0)));
 }
 
 /// `(deinterleave_even(a, b), deinterleave_odd(a, b))`.
-pub const fn unzip<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) (Simd<T, N>, Simd<T, N>) {
+pub const fn unzip<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) (Simd<T, N>, Simd<T, N>)
+    ensures |r| true
+{
     return (shuffle(a, b, lane_list::<N>(0, 3, 0, 0)), shuffle(a, b, lane_list::<N>(1, 3, 0, 0)));
 }
 
 // The index list of `N` lanes from `base`: kind 0 counts down by `down` per lane (`reverse`), 1 counts
 // up modulo `N` (the rotations), 2 interleaves (lane `i` from `base + i / 2` of `a`, or of `b` for an
 // odd `i`), 3 deinterleaves (`base + 2 * i` of `a ++ b`).
-const fn lane_list<const N: usize>(base: usize, kind: u8, down: usize, up: usize) [usize; N] {
+const fn lane_list<const N: usize>(base: usize, kind: u8, down: usize, up: usize) [usize; N]
+    requires N >= 2 && N <= 64 && kind <= 3
+    requires kind == 0 ==> base < N && down <= 1 && (N - 1) * down <= base
+    requires kind == 1 ==> base <= N && up <= 1
+    requires kind == 2 ==> base <= N / 2
+    requires kind == 3 ==> base <= 1
+    ensures |a| forall i in 0..N {
+        if kind == 0 {
+            a[i] == base - i * down
+        } else if kind == 1 {
+            a[i] == (base + i * up) % N
+        } else if kind == 2 {
+            a[i] == base + i / 2 + i % 2 * N
+        } else {
+            a[i] == base + 2 * i
+        }
+    }
+    panics if false
+{
     let mut a = [0usize; N];
-    for i in 0..N {
-        unsafe a[i] = if kind == 0 {
+    for i in 0..N
+        invariant forall j in 0..i {
+            if kind == 0 {
+                a[j] == base - j * down
+            } else if kind == 1 {
+                a[j] == (base + j * up) % N
+            } else if kind == 2 {
+                a[j] == base + j / 2 + j % 2 * N
+            } else {
+                a[j] == base + 2 * j
+            }
+        }
+    {
+        a[i] = if kind == 0 {
             base - i * down
         } else if kind == 1 {
             (base + i * up) % N
@@ -1073,7 +1182,9 @@ pub const fn reduce_add<T: SimdInt, const N: usize>(v: Simd<T, N>) T;
 pub const fn reduce_mul<T: SimdInt, const N: usize>(v: Simd<T, N>) T;
 
 /// The lanes' sum, or None when the exact sum does not fit `T`.
-pub const fn reduce_add_checked<T: SimdInt, const N: usize>(v: Simd<T, N>) Option<T> {
+pub const fn reduce_add_checked<T: SimdInt, const N: usize>(v: Simd<T, N>) Option<T>
+    panics if false
+{
     if reduce_add_overflows(v) {
         return None;
     }
@@ -1081,7 +1192,9 @@ pub const fn reduce_add_checked<T: SimdInt, const N: usize>(v: Simd<T, N>) Optio
 }
 
 /// The lanes' product, or None when the exact product does not fit `T`.
-pub const fn reduce_mul_checked<T: SimdInt, const N: usize>(v: Simd<T, N>) Option<T> {
+pub const fn reduce_mul_checked<T: SimdInt, const N: usize>(v: Simd<T, N>) Option<T>
+    panics if false
+{
     if reduce_mul_overflows(v) {
         return None;
     }
@@ -1156,7 +1269,9 @@ pub const fn arg_max<T: SimdInt, const N: usize>(v: Simd<T, N>) usize;
 
 /// The lowest lane holding the smallest non-NaN value (`-0.0` below `+0.0`), or None when every lane
 /// is NaN.
-pub const fn arg_min_num<T: SimdFloat, const N: usize>(v: Simd<T, N>) Option<usize> {
+pub const fn arg_min_num<T: SimdFloat, const N: usize>(v: Simd<T, N>) Option<usize>
+    panics if false
+{
     let i = arg_min_lane(v);
     if i == N {
         return None;
@@ -1166,7 +1281,9 @@ pub const fn arg_min_num<T: SimdFloat, const N: usize>(v: Simd<T, N>) Option<usi
 
 /// The lowest lane holding the largest non-NaN value (`+0.0` above `-0.0`), or None when every lane
 /// is NaN.
-pub const fn arg_max_num<T: SimdFloat, const N: usize>(v: Simd<T, N>) Option<usize> {
+pub const fn arg_max_num<T: SimdFloat, const N: usize>(v: Simd<T, N>) Option<usize>
+    panics if false
+{
     let i = arg_max_lane(v);
     if i == N {
         return None;
@@ -1182,7 +1299,9 @@ const fn arg_max_lane<T: SimdFloat, const N: usize>(v: Simd<T, N>) usize;
 
 /// The sum of `(a[i] as A) * (b[i] as A)`: modulo 2^W for an integer `A` at least as wide as `T`, and
 /// as `reduce_add_ordered` of the products, each rounded to `A`, for a float `A` at least as wide.
-pub const fn dot<A: SimdElement, T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) A {
+pub const fn dot<A: SimdElement, T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) A
+    panics if false
+{
     static_assert(sizeof(A) >= sizeof(T) && type_info::<A>().kind == type_info::<f64>().kind == (type_info::<T>().kind == type_info::<
         f64
     >().kind), "dot: A must be a type of the same kind as T, at least as wide");
@@ -1298,7 +1417,11 @@ pub unsafe const fn store_masked_ptr<T: SimdElement, const N: usize>(p: *mut T, 
 
 extend<const N: usize> Mask<N> {
     /// `b` in every lane.
-    pub const fn splat(b: bool) Self {
+    pub const fn splat(b: bool) Self
+        ensures |r| !b ==> r as u64 == 0
+        ensures |r| b ==> r as u64 == ~0u64 >> (64 - N) as u64
+        panics if false
+    {
         if b {
             return (~0u64 >> (64 - N) as u64) as Self;
         }
@@ -1306,30 +1429,37 @@ extend<const N: usize> Mask<N> {
     }
 
     /// The mask of the lanes `a`.
-    pub const fn from_array(a: [bool; N]) Self {
+    pub const fn from_array(a: [bool; N]) Self
+        panics if false
+    {
         let mut bits: u64 = 0;
-        let mut i: u64 = 0;
-        for x in a {
-            if x {
-                bits |= 1u64 << i;
+        for i in 0..N {
+            if a[i] {
+                bits |= 1u64 << i as u64;
             }
-            i += 1;
         }
         return bits as Self;
     }
 
     /// The lanes as an array.
-    pub const fn to_array(self: Self) [bool; N] {
+    pub const fn to_array(self: Self) [bool; N]
+        ensures |r| forall i in 0..N { r[i] == self.get(i) }
+        panics if false
+    {
         let mut a = [false; N];
         let bits = self as u64;
-        for i in 0..N {
-            unsafe a[i] = (bits >> i as u64 & 1) != 0;
+        for i in 0..N
+            invariant forall j in 0..i { a[j] == self.get(j) }
+        {
+            a[i] = (bits >> i as u64 & 1) != 0;
         }
         return a;
     }
 
     /// Lane `i`. Panics: `i >= N`.
-    pub const fn get(self: &Self, i: usize) bool {
+    pub const fn get(self: &Self, i: usize) bool
+        panics if i >= N
+    {
         if i >= N {
             panic("Mask::get: index out of bounds");
         }
@@ -1337,7 +1467,10 @@ extend<const N: usize> Mask<N> {
     }
 
     /// Set lane `i` to `b`. Panics: `i >= N`.
-    pub const fn set(self: &mut Self, i: usize, b: bool) {
+    pub const fn set(self: &mut Self, i: usize, b: bool)
+        ensures self.get(i) == b
+        panics if i >= N
+    {
         if i >= N {
             panic("Mask::set: index out of bounds");
         }
@@ -1352,27 +1485,45 @@ extend<const N: usize> Mask<N> {
     }
 
     /// Whether a lane is set.
-    pub const fn any(self: Self) bool {
+    pub const fn any(self: Self) bool
+        ensures |r| r == exists i in 0..N { self.get(i) }
+        panics if false
+    {
         return self as u64 != 0;
     }
 
     /// Whether every lane is set.
-    pub const fn all(self: Self) bool {
+    pub const fn all(self: Self) bool
+        ensures |r| r == forall i in 0..N { self.get(i) }
+        panics if false
+    {
         return self as u64 == ~0u64 >> (64 - N) as u64;
     }
 
     /// Whether no lane is set.
-    pub const fn none(self: Self) bool {
+    pub const fn none(self: Self) bool
+        ensures |r| r == forall i in 0..N { !self.get(i) }
+        panics if false
+    {
         return self as u64 == 0;
     }
 
     /// The number of set lanes.
-    pub const fn count(self: Self) usize {
+    pub const fn count(self: Self) usize
+        ensures |r| r <= 64
+        panics if false
+    {
         return (self as u64).count_ones();
     }
 
     /// The lowest set lane, or None when no lane is set.
-    pub const fn first_set(self: Self) Option<usize> {
+    pub const fn first_set(self: Self) Option<usize>
+        ensures |r| switch r {
+            Some(i) => i < 64,
+            None => self as u64 == 0,
+        }
+        panics if false
+    {
         let bits = self as u64;
         if bits == 0 {
             return None;
@@ -1381,7 +1532,13 @@ extend<const N: usize> Mask<N> {
     }
 
     /// The highest set lane, or None when no lane is set.
-    pub const fn last_set(self: Self) Option<usize> {
+    pub const fn last_set(self: Self) Option<usize>
+        ensures |r| switch r {
+            Some(i) => i < 64,
+            None => self as u64 == 0,
+        }
+        panics if false
+    {
         let bits = self as u64;
         if bits == 0 {
             return None;
@@ -1390,12 +1547,18 @@ extend<const N: usize> Mask<N> {
     }
 
     /// The lanes as bits: lane `i` is bit `i`, and the bits from `N` up are zero.
-    pub const fn to_bits(self: Self) u64 {
+    pub const fn to_bits(self: Self) u64
+        ensures |r| r == self as u64
+        ensures |r| forall i in 0..N { (r >> i as u64 & 1) != 0 == self.get(i) }
+        panics if false
+    {
         return self as u64;
     }
 
     /// The mask whose lane `i` is bit `i` of `b`; the bits from `N` up are dropped.
-    pub const fn from_bits_truncate(b: u64) Self {
+    pub const fn from_bits_truncate(b: u64) Self
+        panics if false
+    {
         return (b & ~0u64 >> (64 - N) as u64) as Self;
     }
 
@@ -1404,7 +1567,13 @@ extend<const N: usize> Mask<N> {
     pub const fn choose<T: SimdElement>(self: Self, when_true: Simd<T, N>, when_false: Simd<T, N>) Simd<T, N>;
 
     /// The mask whose lane `i` is bit `i` of `b`, or None when a bit from `N` up is set.
-    pub const fn from_bits(b: u64) Option<Mask<N>> {
+    pub const fn from_bits(b: u64) Option<Mask<N>>
+        ensures |r| switch r {
+            Some(_) => (b & ~(~0u64 >> (64 - N) as u64)) == 0,
+            None => (b & ~(~0u64 >> (64 - N) as u64)) != 0,
+        }
+        panics if false
+    {
         if (b & ~(~0u64 >> (64 - N) as u64)) != 0 {
             return None;
         }
@@ -1417,11 +1586,17 @@ extend<const N: usize> Mask<N> as Eq {
         return (*self) as u64 == (*other) as u64;
     }
 
-    pub fn eq(self: &Self, other: &Self) bool {
+    pub fn eq(self: &Self, other: &Self) bool
+        ensures |r| r == self.equiv(other)
+        panics if false
+    {
         return (*self) as u64 == (*other) as u64;
     }
 
-    pub fn ne(self: &Self, other: &Self) bool {
+    pub fn ne(self: &Self, other: &Self) bool
+        ensures |r| r == !self.equiv(other)
+        panics if false
+    {
         return (*self) as u64 != (*other) as u64;
     }
 

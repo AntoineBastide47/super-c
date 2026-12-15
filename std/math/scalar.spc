@@ -23,8 +23,10 @@ extern "C" {
 /// A vector element: `bool` or a `Scalar`. `equal` and `not_equal` are IEEE for floats; `==` is the type's
 /// `Eq`, a float's total order.
 pub interface Elem: Copy + Eq {
-    fn equal(self: Self, other: Self) bool;
-    fn not_equal(self: Self, other: Self) bool;
+    const fn equal(self: Self, other: Self) bool
+        panics if false;
+    const fn not_equal(self: Self, other: Self) bool
+        panics if false;
 }
 
 /// A number: `i8`..`i64`, `u8`..`u64`, `f32`, `f64`, `Int<N>`, `UInt<N>` or `Float<E, F>`. The operators
@@ -36,12 +38,18 @@ pub interface Scalar: Elem {
     /// Traps on an integer division by zero and on `MIN / -1` of `i32` and `i64`.
     fn div(self: &Self, other: &Self) Self;
     fn neg(self: &Self) Self;
-    fn less(self: Self, other: Self) bool;
-    fn less_equal(self: Self, other: Self) bool;
-    fn greater(self: Self, other: Self) bool;
-    fn greater_equal(self: Self, other: Self) bool;
-    fn zero() Self;
-    fn one() Self;
+    const fn less(self: Self, other: Self) bool
+        panics if false;
+    const fn less_equal(self: Self, other: Self) bool
+        panics if false;
+    const fn greater(self: Self, other: Self) bool
+        panics if false;
+    const fn greater_equal(self: Self, other: Self) bool
+        panics if false;
+    const fn zero() Self
+        panics if false;
+    const fn one() Self
+        panics if false;
     /// `v as Self`: rounds to nearest for a float, truncates and saturates for an integer.
     fn from_f64(v: f64) Self;
     fn from_f32(v: f32) Self;
@@ -69,8 +77,10 @@ pub interface Scalar: Elem {
     /// low 32 bits of a built-in integer, a wider float format's own `to_string` (`1.5e+0`: the digits that
     /// read back as the value, in scientific notation), and the decimal value of `Int<N>` and `UInt<N>`.
     fn push_value(s: &mut String, v: Self);
-    fn is_float() bool;
-    fn is_signed() bool;
+    const fn is_float() bool
+        panics if false;
+    const fn is_signed() bool
+        panics if false;
 }
 
 /// `f32`, `f64` or a `Float<E, F>`. The functions of f32 and f64 are the C library's (`sqrt`, `sin`, ..),
@@ -80,10 +90,11 @@ pub interface Float: Scalar {
     type Int;
     /// The unsigned integer of the same width (`u32`, `u64`, `UInt<1 + E + F>`).
     type UInt;
-    fn abs(self: Self) Self;
+    const fn abs(self: Self) Self
+        panics if false;
     fn floor(self: Self) Self;
     fn ceil(self: Self) Self;
-    fn trunc(self: Self) Self;
+    const fn trunc(self: Self) Self;
     /// Halves away from zero.
     fn round(self: Self) Self;
     fn sqrt(self: Self) Self;
@@ -123,32 +134,34 @@ pub interface Float: Scalar {
     fn ldexp(self: Self, e: i32) Self;
     /// C's `nextafter`: the next representable value after `self` toward `toward`.
     fn next_after(self: Self, toward: Self) Self;
-    fn is_nan(self: Self) bool;
-    fn is_inf(self: Self) bool;
+    const fn is_nan(self: Self) bool
+        panics if false;
+    const fn is_inf(self: Self) bool
+        panics if false;
     /// The bit pattern, zero-extended (the low 32 bits for `f32`; the low 64 of a wider format).
-    fn to_bits(self: Self) u64;
+    const fn to_bits(self: Self) u64;
     /// The value of the low `size * 8` bits of `b`.
-    fn from_bits(b: u64) Self;
+    const fn from_bits(b: u64) Self;
     /// The bit pattern as a signed integer.
-    fn bits_int(self: Self) Self::Int;
+    const fn bits_int(self: Self) Self::Int;
     /// The bit pattern as an unsigned integer.
-    fn bits_uint(self: Self) Self::UInt;
+    const fn bits_uint(self: Self) Self::UInt;
     /// The value of the bit pattern `b`.
-    fn from_bits_int(b: Self::Int) Self;
+    const fn from_bits_int(b: Self::Int) Self;
     /// The value of the bit pattern `b`.
-    fn from_bits_uint(b: Self::UInt) Self;
+    const fn from_bits_uint(b: Self::UInt) Self;
     /// The distance of the encodings of `self` and `other` (the values between them, one more) when both
     /// have the same sign bit; `u64::MAX` for different sign bits or a distance past it.
     fn ulp_distance(self: Self, other: Self) u64;
     /// The difference between 1 and the next larger value.
-    fn epsilon() Self;
+    const fn epsilon() Self;
     /// The largest finite value.
     fn max_finite() Self;
     /// The smallest positive normal value.
     fn min_positive() Self;
     fn infinity() Self;
     /// A quiet NaN.
-    fn nan() Self;
+    const fn nan() Self;
 }
 
 /// `i8`..`i64`, `u8`..`u64`, `Int<N>` or `UInt<N>`. Shift counts have the shifted type.
@@ -164,25 +177,25 @@ pub interface Int: Scalar {
     fn shl(self: &Self, n: Self) Self;
     /// Arithmetic for a signed type; the same counts trap as for `shl`.
     fn shr(self: &Self, n: Self) Self;
-    fn count_ones(self: Self) i32;
+    const fn count_ones(self: Self) i32;
     /// The bit width for zero.
-    fn leading_zeros(self: Self) i32;
+    const fn leading_zeros(self: Self) i32;
     /// The bit width for zero.
-    fn trailing_zeros(self: Self) i32;
-    fn bits() i32;
-    fn min_value() Self;
-    fn max_value() Self;
+    const fn trailing_zeros(self: Self) i32;
+    const fn bits() i32;
+    const fn min_value() Self;
+    const fn max_value() Self;
     /// Sign-extended for a signed type, zero-extended for an unsigned one.
-    fn to_i64(self: Self) i64;
-    fn to_u64(self: Self) u64;
+    const fn to_i64(self: Self) i64;
+    const fn to_u64(self: Self) u64;
 }
 
 extend bool as Elem {
-    pub fn equal(self: bool, other: bool) bool {
+    pub const fn equal(self: bool, other: bool) bool {
         return self == other;
     }
-    pub fn not_equal(self: bool, other: bool) bool {
-        return self != other;
+    pub const fn not_equal(self: bool, other: bool) bool {
+        return !self.equal(other);
     }
 }
 
@@ -191,7 +204,7 @@ extend f32 as Elem {
         return self == other;
     }
     pub const fn not_equal(self: f32, other: f32) bool {
-        return self != other;
+        return !self.equal(other);
     }
 }
 
@@ -218,15 +231,19 @@ extend f32 as Scalar {
         return self <= other;
     }
     pub const fn greater(self: f32, other: f32) bool {
-        return self > other;
+        return other.less(self);
     }
     pub const fn greater_equal(self: f32, other: f32) bool {
-        return self >= other;
+        return other.less_equal(self);
     }
-    pub const fn zero() f32 {
+    pub const fn zero() f32
+        ensures |r| r == 0.0f32
+    {
         return 0.0;
     }
-    pub const fn one() f32 {
+    pub const fn one() f32
+        ensures |r| r == 1.0f32
+    {
         return 1.0;
     }
     pub const fn from_f64(v: f64) f32 {
@@ -273,7 +290,10 @@ extend f32 as Scalar {
 extend f32 as Float {
     type Int = i32;
     type UInt = u32;
-    pub const fn abs(self: f32) f32 {
+    pub const fn abs(self: f32) f32
+        ensures |r| r.is_nan() == self.is_nan()
+        ensures |r| !self.is_nan() ==> r >= 0.0f32 && (self >= 0.0f32 ==> r == self) && (self <= 0.0f32 ==> r == -self)
+    {
         return self.abs();
     }
     pub const fn floor(self: f32) f32 {
@@ -431,7 +451,7 @@ extend f64 as Elem {
         return self == other;
     }
     pub const fn not_equal(self: f64, other: f64) bool {
-        return self != other;
+        return !self.equal(other);
     }
 }
 
@@ -458,15 +478,19 @@ extend f64 as Scalar {
         return self <= other;
     }
     pub const fn greater(self: f64, other: f64) bool {
-        return self > other;
+        return other.less(self);
     }
     pub const fn greater_equal(self: f64, other: f64) bool {
-        return self >= other;
+        return other.less_equal(self);
     }
-    pub const fn zero() f64 {
+    pub const fn zero() f64
+        ensures |r| r == 0.0f64
+    {
         return 0.0;
     }
-    pub const fn one() f64 {
+    pub const fn one() f64
+        ensures |r| r == 1.0f64
+    {
         return 1.0;
     }
     pub const fn from_f64(v: f64) f64 {
@@ -513,7 +537,10 @@ extend f64 as Scalar {
 extend f64 as Float {
     type Int = i64;
     type UInt = u64;
-    pub const fn abs(self: f64) f64 {
+    pub const fn abs(self: f64) f64
+        ensures |r| r.is_nan() == self.is_nan()
+        ensures |r| !self.is_nan() ==> r >= 0.0f64 && (self >= 0.0f64 ==> r == self) && (self <= 0.0f64 ==> r == -self)
+    {
         return self.abs();
     }
     pub const fn floor(self: f64) f64 {
@@ -671,7 +698,7 @@ extend i8 as Elem {
         return self == other;
     }
     pub const fn not_equal(self: i8, other: i8) bool {
-        return self != other;
+        return !self.equal(other);
     }
 }
 
@@ -698,10 +725,10 @@ extend i8 as Scalar {
         return self <= other;
     }
     pub const fn greater(self: i8, other: i8) bool {
-        return self > other;
+        return other.less(self);
     }
     pub const fn greater_equal(self: i8, other: i8) bool {
-        return self >= other;
+        return other.less_equal(self);
     }
     pub const fn zero() i8 {
         return 0;
@@ -812,7 +839,7 @@ extend i16 as Elem {
         return self == other;
     }
     pub const fn not_equal(self: i16, other: i16) bool {
-        return self != other;
+        return !self.equal(other);
     }
 }
 
@@ -839,10 +866,10 @@ extend i16 as Scalar {
         return self <= other;
     }
     pub const fn greater(self: i16, other: i16) bool {
-        return self > other;
+        return other.less(self);
     }
     pub const fn greater_equal(self: i16, other: i16) bool {
-        return self >= other;
+        return other.less_equal(self);
     }
     pub const fn zero() i16 {
         return 0;
@@ -953,7 +980,7 @@ extend i32 as Elem {
         return self == other;
     }
     pub const fn not_equal(self: i32, other: i32) bool {
-        return self != other;
+        return !self.equal(other);
     }
 }
 
@@ -980,10 +1007,10 @@ extend i32 as Scalar {
         return self <= other;
     }
     pub const fn greater(self: i32, other: i32) bool {
-        return self > other;
+        return other.less(self);
     }
     pub const fn greater_equal(self: i32, other: i32) bool {
-        return self >= other;
+        return other.less_equal(self);
     }
     pub const fn zero() i32 {
         return 0;
@@ -1094,7 +1121,7 @@ extend i64 as Elem {
         return self == other;
     }
     pub const fn not_equal(self: i64, other: i64) bool {
-        return self != other;
+        return !self.equal(other);
     }
 }
 
@@ -1121,10 +1148,10 @@ extend i64 as Scalar {
         return self <= other;
     }
     pub const fn greater(self: i64, other: i64) bool {
-        return self > other;
+        return other.less(self);
     }
     pub const fn greater_equal(self: i64, other: i64) bool {
-        return self >= other;
+        return other.less_equal(self);
     }
     pub const fn zero() i64 {
         return 0;
@@ -1229,7 +1256,7 @@ extend u8 as Elem {
         return self == other;
     }
     pub const fn not_equal(self: u8, other: u8) bool {
-        return self != other;
+        return !self.equal(other);
     }
 }
 
@@ -1256,10 +1283,10 @@ extend u8 as Scalar {
         return self <= other;
     }
     pub const fn greater(self: u8, other: u8) bool {
-        return self > other;
+        return other.less(self);
     }
     pub const fn greater_equal(self: u8, other: u8) bool {
-        return self >= other;
+        return other.less_equal(self);
     }
     pub const fn zero() u8 {
         return 0;
@@ -1367,7 +1394,7 @@ extend u16 as Elem {
         return self == other;
     }
     pub const fn not_equal(self: u16, other: u16) bool {
-        return self != other;
+        return !self.equal(other);
     }
 }
 
@@ -1394,10 +1421,10 @@ extend u16 as Scalar {
         return self <= other;
     }
     pub const fn greater(self: u16, other: u16) bool {
-        return self > other;
+        return other.less(self);
     }
     pub const fn greater_equal(self: u16, other: u16) bool {
-        return self >= other;
+        return other.less_equal(self);
     }
     pub const fn zero() u16 {
         return 0;
@@ -1505,7 +1532,7 @@ extend u32 as Elem {
         return self == other;
     }
     pub const fn not_equal(self: u32, other: u32) bool {
-        return self != other;
+        return !self.equal(other);
     }
 }
 
@@ -1532,10 +1559,10 @@ extend u32 as Scalar {
         return self <= other;
     }
     pub const fn greater(self: u32, other: u32) bool {
-        return self > other;
+        return other.less(self);
     }
     pub const fn greater_equal(self: u32, other: u32) bool {
-        return self >= other;
+        return other.less_equal(self);
     }
     pub const fn zero() u32 {
         return 0;
@@ -1643,7 +1670,7 @@ extend u64 as Elem {
         return self == other;
     }
     pub const fn not_equal(self: u64, other: u64) bool {
-        return self != other;
+        return !self.equal(other);
     }
 }
 
@@ -1670,10 +1697,10 @@ extend u64 as Scalar {
         return self <= other;
     }
     pub const fn greater(self: u64, other: u64) bool {
-        return self > other;
+        return other.less(self);
     }
     pub const fn greater_equal(self: u64, other: u64) bool {
-        return self >= other;
+        return other.less_equal(self);
     }
     pub const fn zero() u64 {
         return 0;
@@ -1798,12 +1825,18 @@ pub fn cos_one_over_two<T: Scalar>() T {
 }
 
 /// 0.
-pub fn zero<T: Scalar>() T {
+pub const fn zero<T: Scalar>() T
+    ensures |r| r == T::zero()
+    panics if false
+{
     return T::zero();
 }
 
 /// 1.
-pub fn one<T: Scalar>() T {
+pub const fn one<T: Scalar>() T
+    ensures |r| r == T::one()
+    panics if false
+{
     return T::one();
 }
 
@@ -2017,11 +2050,11 @@ pub fn golden_ratio<T: Scalar>() T {
 // for `Int<N>` and `UInt<N>`, one rounding to nearest for `Float<E, F>`.
 
 extend<const B: usize> si::UInt<B> as Elem {
-    pub fn equal(self: si::UInt<B>, other: si::UInt<B>) bool {
+    pub const fn equal(self: si::UInt<B>, other: si::UInt<B>) bool {
         return self == other;
     }
-    pub fn not_equal(self: si::UInt<B>, other: si::UInt<B>) bool {
-        return !(self == other);
+    pub const fn not_equal(self: si::UInt<B>, other: si::UInt<B>) bool {
+        return !self.equal(other);
     }
 }
 
@@ -2042,22 +2075,22 @@ extend<const B: usize> si::UInt<B> as Scalar {
     pub fn neg(self: &si::UInt<B>) si::UInt<B> {
         return si::UInt::<B>::zero() - *self;
     }
-    pub fn less(self: si::UInt<B>, other: si::UInt<B>) bool {
+    pub const fn less(self: si::UInt<B>, other: si::UInt<B>) bool {
         return self < other;
     }
-    pub fn less_equal(self: si::UInt<B>, other: si::UInt<B>) bool {
+    pub const fn less_equal(self: si::UInt<B>, other: si::UInt<B>) bool {
         return self <= other;
     }
-    pub fn greater(self: si::UInt<B>, other: si::UInt<B>) bool {
-        return self > other;
+    pub const fn greater(self: si::UInt<B>, other: si::UInt<B>) bool {
+        return other.less(self);
     }
-    pub fn greater_equal(self: si::UInt<B>, other: si::UInt<B>) bool {
-        return self >= other;
+    pub const fn greater_equal(self: si::UInt<B>, other: si::UInt<B>) bool {
+        return other.less_equal(self);
     }
-    pub fn zero() si::UInt<B> {
+    pub const fn zero() si::UInt<B> {
         return si::UInt::<B>::zero();
     }
-    pub fn one() si::UInt<B> {
+    pub const fn one() si::UInt<B> {
         return si::UInt::<B>::one();
     }
     pub fn from_f64(v: f64) si::UInt<B> {
@@ -2097,10 +2130,10 @@ extend<const B: usize> si::UInt<B> as Scalar {
     pub fn push_value(s: &mut String, v: si::UInt<B>) {
         s.push_str(v.to_string().as_str());
     }
-    pub fn is_float() bool {
+    pub const fn is_float() bool {
         return false;
     }
-    pub fn is_signed() bool {
+    pub const fn is_signed() bool {
         return false;
     }
 }
@@ -2137,39 +2170,39 @@ extend<const B: usize> si::UInt<B> as Int {
     pub fn shr(self: &si::UInt<B>, n: si::UInt<B>) si::UInt<B> {
         return *self >> wide_count(n);
     }
-    pub fn count_ones(self: si::UInt<B>) i32 {
+    pub const fn count_ones(self: si::UInt<B>) i32 {
         return self.count_ones() as i32;
     }
-    pub fn leading_zeros(self: si::UInt<B>) i32 {
+    pub const fn leading_zeros(self: si::UInt<B>) i32 {
         return self.leading_zeros() as i32;
     }
-    pub fn trailing_zeros(self: si::UInt<B>) i32 {
+    pub const fn trailing_zeros(self: si::UInt<B>) i32 {
         return self.trailing_zeros() as i32;
     }
-    pub fn bits() i32 {
+    pub const fn bits() i32 {
         return B as i32;
     }
-    pub fn min_value() si::UInt<B> {
+    pub const fn min_value() si::UInt<B> {
         return si::UInt::<B>::zero();
     }
-    pub fn max_value() si::UInt<B> {
+    pub const fn max_value() si::UInt<B> {
         return si::UInt::<B>::max();
     }
     /// The low 64 bits.
-    pub fn to_i64(self: si::UInt<B>) i64 {
+    pub const fn to_i64(self: si::UInt<B>) i64 {
         return self.to_u64() as i64;
     }
-    pub fn to_u64(self: si::UInt<B>) u64 {
+    pub const fn to_u64(self: si::UInt<B>) u64 {
         return self.to_u64();
     }
 }
 
 extend<const B: usize> si::Int<B> as Elem {
-    pub fn equal(self: si::Int<B>, other: si::Int<B>) bool {
+    pub const fn equal(self: si::Int<B>, other: si::Int<B>) bool {
         return self == other;
     }
-    pub fn not_equal(self: si::Int<B>, other: si::Int<B>) bool {
-        return !(self == other);
+    pub const fn not_equal(self: si::Int<B>, other: si::Int<B>) bool {
+        return !self.equal(other);
     }
 }
 
@@ -2190,22 +2223,22 @@ extend<const B: usize> si::Int<B> as Scalar {
     pub fn neg(self: &si::Int<B>) si::Int<B> {
         return si::Int::<B>::zero() - *self;
     }
-    pub fn less(self: si::Int<B>, other: si::Int<B>) bool {
+    pub const fn less(self: si::Int<B>, other: si::Int<B>) bool {
         return self < other;
     }
-    pub fn less_equal(self: si::Int<B>, other: si::Int<B>) bool {
+    pub const fn less_equal(self: si::Int<B>, other: si::Int<B>) bool {
         return self <= other;
     }
-    pub fn greater(self: si::Int<B>, other: si::Int<B>) bool {
-        return self > other;
+    pub const fn greater(self: si::Int<B>, other: si::Int<B>) bool {
+        return other.less(self);
     }
-    pub fn greater_equal(self: si::Int<B>, other: si::Int<B>) bool {
-        return self >= other;
+    pub const fn greater_equal(self: si::Int<B>, other: si::Int<B>) bool {
+        return other.less_equal(self);
     }
-    pub fn zero() si::Int<B> {
+    pub const fn zero() si::Int<B> {
         return si::Int::<B>::zero();
     }
-    pub fn one() si::Int<B> {
+    pub const fn one() si::Int<B> {
         return si::Int::<B>::one();
     }
     pub fn from_f64(v: f64) si::Int<B> {
@@ -2245,10 +2278,10 @@ extend<const B: usize> si::Int<B> as Scalar {
     pub fn push_value(s: &mut String, v: si::Int<B>) {
         s.push_str(v.to_string().as_str());
     }
-    pub fn is_float() bool {
+    pub const fn is_float() bool {
         return false;
     }
-    pub fn is_signed() bool {
+    pub const fn is_signed() bool {
         return true;
     }
 }
@@ -2283,29 +2316,29 @@ extend<const B: usize> si::Int<B> as Int {
         }
         return *self >> wide_count(n.to_unsigned());
     }
-    pub fn count_ones(self: si::Int<B>) i32 {
+    pub const fn count_ones(self: si::Int<B>) i32 {
         return self.count_ones() as i32;
     }
-    pub fn leading_zeros(self: si::Int<B>) i32 {
+    pub const fn leading_zeros(self: si::Int<B>) i32 {
         return self.leading_zeros() as i32;
     }
-    pub fn trailing_zeros(self: si::Int<B>) i32 {
+    pub const fn trailing_zeros(self: si::Int<B>) i32 {
         return self.trailing_zeros() as i32;
     }
-    pub fn bits() i32 {
+    pub const fn bits() i32 {
         return B as i32;
     }
-    pub fn min_value() si::Int<B> {
+    pub const fn min_value() si::Int<B> {
         return si::Int::<B>::min();
     }
-    pub fn max_value() si::Int<B> {
+    pub const fn max_value() si::Int<B> {
         return si::Int::<B>::max();
     }
     /// The low 64 bits, sign-extended below 64.
-    pub fn to_i64(self: si::Int<B>) i64 {
+    pub const fn to_i64(self: si::Int<B>) i64 {
         return self.to_i64();
     }
-    pub fn to_u64(self: si::Int<B>) u64 {
+    pub const fn to_u64(self: si::Int<B>) u64 {
         return self.to_i64() as u64;
     }
 }
@@ -2313,11 +2346,11 @@ extend<const B: usize> si::Int<B> as Int {
 // `==` and `<` of a `Float<E, F>` element are IEEE's (NaN unordered, -0 == +0), as for f32 and f64; the
 // type's own `==` is its total order over the encodings.
 extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, F, FAM> as Elem {
-    pub fn equal(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) bool {
+    pub const fn equal(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) bool {
         return self.ieee_eq(&other);
     }
-    pub fn not_equal(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) bool {
-        return !self.ieee_eq(&other);
+    pub const fn not_equal(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) bool {
+        return !self.equal(other);
     }
 }
 
@@ -2337,22 +2370,22 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
     pub fn neg(self: &sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
         return self.neg();
     }
-    pub fn less(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) bool {
+    pub const fn less(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) bool {
         return self.ieee_lt(&other);
     }
-    pub fn less_equal(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) bool {
+    pub const fn less_equal(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) bool {
         return self.ieee_le(&other);
     }
-    pub fn greater(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) bool {
-        return other.ieee_lt(&self);
+    pub const fn greater(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) bool {
+        return other.less(self);
     }
-    pub fn greater_equal(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) bool {
-        return other.ieee_le(&self);
+    pub const fn greater_equal(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) bool {
+        return other.less_equal(self);
     }
-    pub fn zero() sf::Float<E, F, FAM> {
+    pub const fn zero() sf::Float<E, F, FAM> {
         return sf::Float::<E, F, FAM>::zero();
     }
-    pub fn one() sf::Float<E, F, FAM> {
+    pub const fn one() sf::Float<E, F, FAM> {
         return sf::Float::<E, F, FAM>::one();
     }
     pub fn from_f64(v: f64) sf::Float<E, F, FAM> {
@@ -2420,10 +2453,10 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
             s.push_str(v.to_string().as_str());
         }
     }
-    pub fn is_float() bool {
+    pub const fn is_float() bool {
         return true;
     }
-    pub fn is_signed() bool {
+    pub const fn is_signed() bool {
         return true;
     }
 }
@@ -2433,7 +2466,7 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
 extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, F, FAM> as Float {
     type Int = si::Int<{1 + E + F}>;
     type UInt = si::UInt<{1 + E + F}>;
-    pub fn abs(self: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
+    pub const fn abs(self: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
         return self.abs();
     }
     pub fn floor(self: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
@@ -2442,7 +2475,7 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
     pub fn ceil(self: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
         return self.ceil();
     }
-    pub fn trunc(self: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
+    pub const fn trunc(self: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
         return self.trunc();
     }
     pub fn round(self: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
@@ -2511,10 +2544,10 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
     pub fn fmod(self: sf::Float<E, F, FAM>, y: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
         return self % y;
     }
-    pub fn fmin(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
+    pub const fn fmin(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
         return self.min(&other);
     }
-    pub fn fmax(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
+    pub const fn fmax(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
         return self.max(&other);
     }
     pub fn modf(self: sf::Float<E, F, FAM>) (sf::Float<E, F, FAM>, sf::Float<E, F, FAM>) {
@@ -2552,31 +2585,31 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
         }
         return self.next_down();
     }
-    pub fn is_nan(self: sf::Float<E, F, FAM>) bool {
+    pub const fn is_nan(self: sf::Float<E, F, FAM>) bool {
         return self.is_nan();
     }
-    pub fn is_inf(self: sf::Float<E, F, FAM>) bool {
+    pub const fn is_inf(self: sf::Float<E, F, FAM>) bool {
         return self.is_infinite();
     }
     /// The low 64 bits of the encoding.
-    pub fn to_bits(self: sf::Float<E, F, FAM>) u64 {
+    pub const fn to_bits(self: sf::Float<E, F, FAM>) u64 {
         return self.to_raw().to_u64();
     }
     /// The value of an encoding whose bits past 64 are zero.
-    pub fn from_bits(b: u64) sf::Float<E, F, FAM> {
+    pub const fn from_bits(b: u64) sf::Float<E, F, FAM> {
         return sf::Float::<E, F, FAM>::from_raw(si::UInt::<{1 + E + F}>::from_u64(b));
     }
-    pub fn bits_int(self: sf::Float<E, F, FAM>) si::Int<{1 + E + F}> {
+    pub const fn bits_int(self: sf::Float<E, F, FAM>) si::Int<{1 + E + F}> {
         let r = self.to_raw();
         return si::Int::<{1 + E + F}>::cast_unsigned(&r);
     }
-    pub fn bits_uint(self: sf::Float<E, F, FAM>) si::UInt<{1 + E + F}> {
+    pub const fn bits_uint(self: sf::Float<E, F, FAM>) si::UInt<{1 + E + F}> {
         return self.to_raw();
     }
-    pub fn from_bits_int(b: si::Int<{1 + E + F}>) sf::Float<E, F, FAM> {
+    pub const fn from_bits_int(b: si::Int<{1 + E + F}>) sf::Float<E, F, FAM> {
         return sf::Float::<E, F, FAM>::from_raw(si::UInt::<{1 + E + F}>::cast_signed(&b));
     }
-    pub fn from_bits_uint(b: si::UInt<{1 + E + F}>) sf::Float<E, F, FAM> {
+    pub const fn from_bits_uint(b: si::UInt<{1 + E + F}>) sf::Float<E, F, FAM> {
         return sf::Float::<E, F, FAM>::from_raw(b);
     }
     pub fn ulp_distance(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) u64 {
@@ -2595,7 +2628,7 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
         }
         return d.to_u64();
     }
-    pub fn epsilon() sf::Float<E, F, FAM> {
+    pub const fn epsilon() sf::Float<E, F, FAM> {
         return sf::Float::<E, F, FAM>::one().ulp();
     }
     pub fn max_finite() sf::Float<E, F, FAM> {
@@ -2614,7 +2647,7 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
         }
         return sf::Float::<E, F, FAM>::infinity(false);
     }
-    pub fn nan() sf::Float<E, F, FAM> {
+    pub const fn nan() sf::Float<E, F, FAM> {
         return sf::Float::<E, F, FAM>::nan();
     }
 }

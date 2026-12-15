@@ -47,6 +47,7 @@ import lexer::token as tok;
 import module::loader as loader;
 import ir::layout as lay;
 import ir::core as ir;
+import ir::contracts as ir_ct;
 import ir::facts as fx;
 import ir::lower as irl;
 import ir::cpu_features as cf;
@@ -757,6 +758,14 @@ extend InlineCtx {
             self.rl_ix.insert(key, REJ_BASE);
             return null;
         }
+        let pk = unsafe &*pkg;
+        ir_ct::skip_contracts(
+            &mut lw.body,
+            pk.contract_checks_run(d.module),
+            pk.pat_checks_run(),
+            null,
+            lay::target_for(pk.arch).ptr == 4,
+        );
         let mut body = ir::CoreBody::compact_from(&lw.body);
         body.elaborated = true; // nothing to elaborate: the kept body drops nothing
         self.rl.push(

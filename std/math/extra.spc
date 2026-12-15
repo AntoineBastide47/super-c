@@ -874,6 +874,9 @@ extend f64 as FmodLog2 {
 /// The mipmap level count of a texture of size `extent`, `log2` of the largest component plus 1 (an
 /// integer extent takes the floor log2; a float one the unrounded `log2`).
 pub fn levels<T: FmodLog2, G: Gen<T>>(extent: G) T {
+    if G::len() == 0 {
+        return T::zero();
+    }
     let mut m = extent.at(0);
     for i in 1..G::len() {
         m = max_of(m, extent.at(i));

@@ -79,41 +79,67 @@ extend<T: Elem, const N: usize> Vec<T, N> {
     pub const LEN: usize = N;
 
     /// The number of components, N; an open-ended range (`v[1..]`) ends there.
-    pub const fn len(self: &Vec<T, N>) usize {
+    pub const fn len(self: &Vec<T, N>) usize
+        ensures |r| r == N
+        panics if false
+    {
         return N;
     }
 
     /// Every component `s`.
-    pub const fn splat(s: T) Vec<T, N> {
+    pub const fn splat(s: T) Vec<T, N>
+        ensures |r| forall i in 0..N { r.e[i] == s }
+        panics if false
+    {
         return Vec::<T, N> { e: [s; N] };
     }
-    pub const fn from_array(a: [T; N]) Vec<T, N> {
+    pub const fn from_array(a: [T; N]) Vec<T, N>
+        ensures |r| r.e == a
+        panics if false
+    {
         return Vec::<T, N> { e: a };
     }
-    pub const fn to_array(self: Vec<T, N>) [T; N] {
+    pub const fn to_array(self: Vec<T, N>) [T; N]
+        ensures |r| r == self.e
+        panics if false
+    {
         return self.e;
     }
     /// The components `I`, `J`: `v.swizzle2::<1, 0>()` is y, then x. An index of N or more is a compile
     /// error.
-    pub const fn swizzle2<const I: usize, const J: usize>(self: Vec<T, N>) Vec<T, 2> {
+    pub const fn swizzle2<const I: usize, const J: usize>(self: Vec<T, N>) Vec<T, 2>
+        ensures |r| r.e[0] == self.e[I] && r.e[1] == self.e[J]
+        panics if false
+    {
         static_assert(I < N && J < N, "swizzle index out of range");
         return Vec::<T, 2> { e: [unsafe self.e[I], unsafe self.e[J]] };
     }
     /// The components `I`, `J`, `K`.
-    pub const fn swizzle3<const I: usize, const J: usize, const K: usize>(self: Vec<T, N>) Vec<T, 3> {
+    pub const fn swizzle3<const I: usize, const J: usize, const K: usize>(self: Vec<T, N>) Vec<T, 3>
+        ensures |r| r.e[0] == self.e[I] && r.e[1] == self.e[J] && r.e[2] == self.e[K]
+        panics if false
+    {
         static_assert(I < N && J < N && K < N, "swizzle index out of range");
         return Vec::<T, 3> { e: [unsafe self.e[I], unsafe self.e[J], unsafe self.e[K]] };
     }
     /// The components `I`, `J`, `K`, `L`.
-    pub const fn swizzle4<const I: usize, const J: usize, const K: usize, const L: usize>(self: Vec<T, N>) Vec<T, 4> {
+    pub const fn swizzle4<const I: usize, const J: usize, const K: usize, const L: usize>(self: Vec<T, N>) Vec<T, 4>
+        ensures |r| r.e[0] == self.e[I] && r.e[1] == self.e[J] && r.e[2] == self.e[K] && r.e[3] == self.e[L]
+        panics if false
+    {
         static_assert(I < N && J < N && K < N && L < N, "swizzle index out of range");
         return Vec::<T, 4> { e: [unsafe self.e[I], unsafe self.e[J], unsafe self.e[K], unsafe self.e[L]] };
     }
     /// The first M components, M <= N. A longer M is a compile error.
-    pub const fn truncate<const M: usize>(self: Vec<T, N>) Vec<T, M> {
+    pub const fn truncate<const M: usize>(self: Vec<T, N>) Vec<T, M>
+        ensures |r| forall i in 0..M { r.e[i] == self.e[i] }
+        panics if false
+    {
         static_assert(M <= N, "truncate to more components than the vector has");
         let mut r = Vec::<T, M> { e: [unsafe self.e[0]; M] };
-        for i in 0..M {
+        for i in 0..M
+            invariant forall k in 0..i { r.e[k] == self.e[k] }
+        {
             unsafe {
                 r.e[i] = self.e[i];
             }
@@ -121,9 +147,16 @@ extend<T: Elem, const N: usize> Vec<T, N> {
         return r;
     }
     /// `self` followed by `s`: N + 1 components.
-    pub const fn append(self: Vec<T, N>, s: T) Vec<T, {N + 1}> {
+    pub const fn append(self: Vec<T, N>, s: T) Vec<T, {N + 1}>
+        requires N < usize::MAX
+        ensures |r| r.e[N] == s && forall i in 0..N { r.e[i] == self.e[i] }
+        panics if false
+    {
         let mut r = Vec::<T, {N + 1}> { e: [s; N + 1] };
-        for i in 0..N {
+        for i in 0..N
+            invariant r.e[N] == s
+            invariant forall k in 0..i { r.e[k] == self.e[k] }
+        {
             unsafe {
                 r.e[i] = self.e[i];
             }
@@ -131,14 +164,23 @@ extend<T: Elem, const N: usize> Vec<T, N> {
         return r;
     }
     /// `self` followed by `b`: N + M components.
-    pub const fn concat<const M: usize>(self: Vec<T, N>, b: Vec<T, M>) Vec<T, {N + M}> {
+    pub const fn concat<const M: usize>(self: Vec<T, N>, b: Vec<T, M>) Vec<T, {N + M}>
+        requires N <= usize::MAX - M
+        ensures |r| forall i in 0..N { r.e[i] == self.e[i] } && forall j in 0..M { r.e[N + j] == b.e[j] }
+        panics if false
+    {
         let mut r = Vec::<T, {N + M}> { e: [unsafe b.e[0]; N + M] };
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i { r.e[k] == self.e[k] }
+        {
             unsafe {
                 r.e[i] = self.e[i];
             }
         }
-        for i in 0..M {
+        for i in 0..M
+            invariant forall k in 0..N { r.e[k] == self.e[k] }
+            invariant forall k in 0..i { r.e[N + k] == b.e[k] }
+        {
             unsafe {
                 r.e[N + i] = b.e[i];
             }
@@ -149,7 +191,10 @@ extend<T: Elem, const N: usize> Vec<T, N> {
 
 extend<T: Scalar, const N: usize> Vec<T, N> {
     /// Every component zero.
-    pub fn zero() Vec<T, N> {
+    pub const fn zero() Vec<T, N>
+        ensures |r| forall i in 0..N { r.e[i] == T::zero() }
+        panics if false
+    {
         return Vec::<T, N> { e: [T::zero(); N] };
     }
     /// Each component converted to `U` with `as`, once from the exact value.
@@ -167,17 +212,37 @@ extend<T: Scalar, const N: usize> Vec<T, N> {
 /// A scalar or vector of `T`: `T` itself or a `Vec<T, N>`. A function generic over it works component
 /// by component, so it serves scalars and vectors alike.
 pub interface Gen<T: Scalar>: Copy {
+    spec fn gen_len() usize;
+    spec fn gen_at(self: &Self, i: usize) T
+        requires i < Self::gen_len();
     /// 1 for a scalar, N for a vector.
-    fn len() usize;
+    const fn len() usize
+        ensures |r| r == Self::gen_len()
+        panics if false;
     /// Component `i`.
-    fn at(self: &Self, i: usize) T;
+    const fn at(self: &Self, i: usize) T
+        requires i < Self::gen_len()
+        ensures |r| r == self.gen_at(i)
+        panics if false;
     /// Set component `i` to `v`.
-    fn put(self: &mut Self, i: usize, v: T);
+    const fn put(self: &mut Self, i: usize, v: T)
+        requires i < Self::gen_len()
+        ensures self.gen_at(i) == v
+        ensures forall j in 0..Self::gen_len() { j != i ==> self.gen_at(j) == old(*self).gen_at(j) }
+        panics if false;
     /// Every component `v`.
-    fn of(v: T) Self;
+    const fn of(v: T) Self
+        ensures |r| forall i in 0..Self::gen_len() { r.gen_at(i) == v }
+        panics if false;
 }
 
 extend<T: Scalar> T as Gen<T> {
+    spec fn gen_len() usize {
+        return 1;
+    }
+    spec fn gen_at(self: &T, i: usize) T {
+        return *self;
+    }
     pub const fn len() usize {
         return 1;
     }
@@ -193,6 +258,12 @@ extend<T: Scalar> T as Gen<T> {
 }
 
 extend<T: Scalar, const N: usize> Vec<T, N> as Gen<T> {
+    spec fn gen_len() usize {
+        return N;
+    }
+    spec fn gen_at(self: &Vec<T, N>, i: usize) T {
+        return self.e[i];
+    }
     pub const fn len() usize {
         return N;
     }
@@ -212,29 +283,39 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Gen<T> {
 /// An argument that takes `G` or its component: `G` itself, or `T` broadcast to every component
 /// (`clamp(v, 0.0, 1.0)`).
 pub interface Arg<G>: Copy {
-    fn to_gen(self: Self) G;
+    const fn to_gen(self: Self) G
+        panics if false;
 }
 
 extend<T: Scalar> T as Arg<T> {
-    pub fn to_gen(self: T) T {
+    pub const fn to_gen(self: T) T
+        ensures |r| r == self
+    {
         return self;
     }
 }
 
 extend<T: Scalar, const N: usize> T as Arg<Vec<T, N>> {
-    pub fn to_gen(self: T) Vec<T, N> {
+    pub const fn to_gen(self: T) Vec<T, N>
+        ensures |r| forall i in 0..N { r.e[i] == self }
+    {
         return Vec::<T, N> { e: [self; N] };
     }
 }
 
 extend<T: Scalar, const N: usize> Vec<T, N> as Arg<Vec<T, N>> {
-    pub fn to_gen(self: Vec<T, N>) Vec<T, N> {
+    pub const fn to_gen(self: Vec<T, N>) Vec<T, N>
+        ensures |r| forall i in 0..N { r.e[i] == self.e[i] }
+    {
         return self;
     }
 }
 
 extend<T: Elem> Vec<T, 1> {
-    pub const fn new(x: T) Vec<T, 1> {
+    pub const fn new(x: T) Vec<T, 1>
+        ensures |r| r.e[0] == x
+        panics if false
+    {
         return Vec::<T, 1> { e: [x] };
     }
     pub const fn x(self: Vec<T, 1>) T {
@@ -246,7 +327,10 @@ extend<T: Elem> Vec<T, 1> {
 }
 
 extend<T: Elem> Vec<T, 2> {
-    pub const fn new(x: T, y: T) Vec<T, 2> {
+    pub const fn new(x: T, y: T) Vec<T, 2>
+        ensures |r| r.e[0] == x && r.e[1] == y
+        panics if false
+    {
         return Vec::<T, 2> { e: [x, y] };
     }
     pub const fn x(self: Vec<T, 2>) T {
@@ -264,7 +348,10 @@ extend<T: Elem> Vec<T, 2> {
 }
 
 extend<T: Elem> Vec<T, 3> {
-    pub const fn new(x: T, y: T, z: T) Vec<T, 3> {
+    pub const fn new(x: T, y: T, z: T) Vec<T, 3>
+        ensures |r| r.e[0] == x && r.e[1] == y && r.e[2] == z
+        panics if false
+    {
         return Vec::<T, 3> { e: [x, y, z] };
     }
     pub const fn x(self: Vec<T, 3>) T {
@@ -292,7 +379,10 @@ extend<T: Elem> Vec<T, 3> {
 }
 
 extend<T: Elem> Vec<T, 4> {
-    pub const fn new(x: T, y: T, z: T, w: T) Vec<T, 4> {
+    pub const fn new(x: T, y: T, z: T, w: T) Vec<T, 4>
+        ensures |r| r.e[0] == x && r.e[1] == y && r.e[2] == z && r.e[3] == w
+        panics if false
+    {
         return Vec::<T, 4> { e: [x, y, z, w] };
     }
     pub const fn x(self: Vec<T, 4>) T {

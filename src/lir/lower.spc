@@ -3904,9 +3904,9 @@ extend Lower {
             if info.kind != LK_MEM || info.addr != VNONE {
                 continue;
             }
-            let a = if l as u32 < b.returns && b.returns == 1 {
+            let a = if l as u32 < b.returns && b.returns == 1 && self.ret_ptr != VNONE {
                 self.ret_ptr
-            } else if l as u32 < b.returns {
+            } else if l as u32 < b.returns && self.ret_ptr != VNONE {
                 self.ptradd(self.ret_ptr, VNONE, 0, self.ret_off[l])
             } else if share[l] != NONE && share[l] != l as u32 {
                 self.li[share[l] as usize].addr

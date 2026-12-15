@@ -1337,30 +1337,52 @@ pub(package) const FREL_R_SHIFT: u64 = 13;
 pub(package) const FREL_ID_MASK: u64 = 0xFFFFFF;
 /// Tag bits in the low 32 bits of a prover fact (`kept_idx << 32 | payload`).
 
-/// Mark in `bits` (one per block of `b`) the blocks of contract site `s`: those its chain reaches
-/// before its continuation. The drop elaboration appends the blocks of a chain's drops at the body's
-/// end, so they need not lie in `[s.chain, s.cont)`. Each block enters once.
-pub(package) fn site_mark(b: &CoreBody, s: ContractSite, bits: &mut Vector<u64>) {
-    if s.chain == s.cont || s.chain as usize >= b.blocks_len() {
-        return;
-    }
-    let mut stack = Vector::<u32>::new();
-    stack.push(s.chain);
-    while let Some(x) = stack.pop() {
-        if x == s.cont || x as usize >= b.blocks_len() || in_blocks(bits, x) {
-            continue;
-        }
+/// Mark in `bits` (one per block of `b`) the blocks of contract site `s` using `stack` as scratch:
+/// those its chain reaches before its continuation. The drop elaboration appends the blocks of a
+/// chain's drops at the body's end, so they need not lie in `[s.chain, s.cont)`. Each block enters
+/// once.
+pub(package) fn site_mark_with(b: &CoreBody, s: ContractSite, bits: &mut Vector<u64>, stack: &mut Vector<u32>) {
+    let mut x = s.chain;
+    while x != s.cont && x as usize < b.blocks_len() && !in_blocks(bits, x) {
         bits.set(x as usize / 64, bits[x as usize / 64] | 1u64 << (x % 64) as u64);
         let t = b.block(x).term;
         if t.kind == TM_SWITCH {
+            stack.clear_copy();
             for k in t.sw_start..t.sw_start + t.sw_len {
                 stack.push(b.switch_pair(k as usize) as u32);
             }
+            if t.t0 != IR_NONE {
+                stack.push(t.t0);
+            }
+            while let Some(y) = stack.pop() {
+                if y == s.cont || y as usize >= b.blocks_len() || in_blocks(bits, y) {
+                    continue;
+                }
+                bits.set(y as usize / 64, bits[y as usize / 64] | 1u64 << (y % 64) as u64);
+                let yt = b.block(y).term;
+                if yt.kind == TM_SWITCH {
+                    for k in yt.sw_start..yt.sw_start + yt.sw_len {
+                        stack.push(b.switch_pair(k as usize) as u32);
+                    }
+                }
+                if yt.kind != TM_RETURN && yt.kind != TM_UNREACHABLE && yt.t0 != IR_NONE {
+                    stack.push(yt.t0);
+                }
+            }
+            return;
         }
-        if t.kind != TM_RETURN && t.kind != TM_UNREACHABLE && t.t0 != IR_NONE {
-            stack.push(t.t0);
+        if t.kind == TM_RETURN || t.kind == TM_UNREACHABLE || t.t0 == IR_NONE {
+            return;
         }
+        x = t.t0;
     }
+}
+
+/// Mark in `bits` (one per block of `b`) the blocks of contract site `s`: those its chain reaches
+/// before its continuation. Walks straight-line chains without allocating; uses a stack on switches.
+pub(package) fn site_mark(b: &CoreBody, s: ContractSite, bits: &mut Vector<u64>) {
+    let mut stack = Vector::<u32>::new();
+    site_mark_with(b, s, bits, &mut stack);
 }
 
 /// Whether block `blk` is in set `bits` (`ghost_blocks`).

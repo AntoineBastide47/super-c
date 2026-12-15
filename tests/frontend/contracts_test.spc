@@ -9726,3 +9726,253 @@ fn main() i32 {
     assert(f.len() != 0, "ts_to_ns emitted");
     assert(!f.contains("__sc_mul_u64") && !f.contains("__sc_add_u64"), "ts_to_ns emits no checked multiply or add");
 }
+
+// Float-lane SIMD, symbolic-N SIMD, Mask bit/lane semantics, bitcast + swizzle_or_zero + const LUT,
+// unaligned slice load/store, full-slice mut-to-const views, and type_info type-identity bridges.
+@test
+fn simd_prover_float_symbolic_lut_and_type_id() {
+    let ok_src = M"(import std::simd as simd;
+import std::spec::seq as *;
+
+const TEST_PERM4: [u8; 32] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11,
+];
+
+const fn f32x4_abs_nonneg(v: f32x4) f32x4
+    requires !v[0].is_nan() && !v[1].is_nan() && !v[2].is_nan() && !v[3].is_nan()
+    ensures |r| r[0] >= 0.0f32 && r[1] >= 0.0f32 && r[2] >= 0.0f32 && r[3] >= 0.0f32
+{
+    return v.abs();
+}
+
+const fn f32x4_cmp_choose(a: f32x4, b: f32x4) f32x4
+    ensures |r| r[0].to_bits() == (if a[0] < b[0] { a[0] } else { b[0] }).to_bits()
+{
+    return a.less_than(b).choose(a, b);
+}
+
+const fn sym_f32_add<const N: usize>(a: Simd<f32, N>, b: Simd<f32, N>, i: usize) f32
+    requires i < N
+    ensures |r| r.to_bits() == (a[i] + b[i]).to_bits()
+{
+    let c = a + b;
+    return c[i];
+}
+
+const fn sym_i32_min<const N: usize>(a: Simd<i32, N>, b: Simd<i32, N>, i: usize) i32
+    requires i < N
+    ensures |r| r <= a[i] && r <= b[i] && (r == a[i] || r == b[i])
+{
+    let c = a.min(b);
+    return c[i];
+}
+
+const fn mask_any_eq(a: i32x4, b: i32x4) bool
+    ensures |r| r == (a[0] > b[0] || a[1] > b[1] || a[2] > b[2] || a[3] > b[3])
+{
+    return a.greater_than(b).any();
+}
+
+const fn lut_perm_test<T: SimdElement>(cur: Simd<T, 4>, flip: bool) Simd<T, 4>
+    requires sizeof(T) == 4
+    ensures |r| (flip ==> (r[0] == cur[1] && r[1] == cur[0] && r[2] == cur[3] && r[3] == cur[2]))
+        && (!flip ==> (r[0] == cur[0] && r[1] == cur[1] && r[2] == cur[2] && r[3] == cur[3]))
+{
+    let idx: usize = if flip { 1usize } else { 0usize };
+    let perm = unsafe simd::load_unaligned::<u8, 16>((&TEST_PERM4[0]) as *const u8 + idx * 16);
+    return simd::swizzle_or_zero(cur.bitcast::<u8, 16>(), perm).bitcast::<T, 4>();
+}
+
+const fn raw_load_store_roundtrip(v: []mut u32, off: usize)
+    requires off <= v.len() && 4 <= v.len() - off
+    ensures v.view().len() == old(v.view()).len()
+    ensures v.view()[off as int] == old(v.view())[off as int]
+    ensures v.view()[off as int + 3] == old(v.view())[off as int + 3]
+{
+    let x = unsafe simd::load_unaligned::<u32, 4>(v.ptr + off);
+    unsafe simd::store_unaligned::<u32, 4>(v.ptr + off, x);
+}
+
+const fn mut_to_const_view<T: Ord>(v: []mut T) bool
+    ensures |r| r == seq_sorted(v.view())
+{
+    let cv = unsafe Slice::<T> { ptr: v.ptr, len: v.len };
+    return cv.is_sorted();
+}
+
+const fn inner_u32_first(v: []u32) u32
+    requires v.len() > 0
+    ensures |r| r == v.view()[0]
+{
+    return v[0];
+}
+
+const fn sym_mask_any_none<const N: usize>(m: Mask<N>) bool
+    ensures |r| r == exists i in 0..N { m.get(i) }
+    panics if false
+{
+    return !m.none();
+}
+
+const fn bridge_read<T>(v: []T) T
+    requires v.len() > 0
+    requires sizeof(T) == sizeof(u32)
+    requires Reflect::type_info::<T>().kind == TypeTag::Uint && Reflect::type_info::<T>().name.len() <= 3
+    ensures |r| r == v.view()[0]
+{
+    let sv = unsafe Slice::<u32> { ptr: v.ptr as *const u32, len: v.len };
+    let res = inner_u32_first(sv);
+    return unsafe *(&res as *const u32 as *const T);
+}
+
+fn main() i32 {
+    let a = f32x4::from_array([-1.0f32, 2.0f32, -3.0f32, 4.0f32]);
+    let b = f32x4::from_array([1.0f32, 1.0f32, 1.0f32, 1.0f32]);
+    let ab = f32x4_abs_nonneg(a);
+    let cc = f32x4_cmp_choose(a, b);
+    let s1 = sym_f32_add::<4>(a, b, 1);
+    let m1 = sym_i32_min::<4>(i32x4::from_array([1, 5, 3, 4]), i32x4::from_array([2, 2, 2, 2]), 1);
+    let ma = mask_any_eq(i32x4::from_array([1, 5, 3, 4]), i32x4::from_array([2, 2, 2, 2]));
+    let lp = lut_perm_test::<u32>(Simd::<u32, 4>::from_array([10, 20, 30, 40]), true);
+    let mut arr: [u32; 4] = [1, 2, 3, 4];
+    raw_load_store_roundtrip(&mut arr[0..4], 0);
+    let ok_s = mut_to_const_view::<u32>(&mut arr[0..4]);
+    let br = bridge_read::<u32>(&arr[0..4]);
+    let sm = sym_mask_any_none::<4>(i32x4::from_array([1, 2, 3, 4]).equal(i32x4::from_array([0, 2, 0, 0])));
+    if ab[0] != 1.0f32 || cc[0] != -1.0f32 || s1 != 3.0f32 || m1 != 2 || !ma || lp[0] != 20 || !ok_s || br != 1 || !sm {
+        return 1;
+    }
+    return 0;
+}
+)";
+    h::expect_exit("SIMD float, symbolic-N, LUT, and type_info proofs verify and run cleanly", ok_src, 0);
+
+    // Negative check: omitting name.len() <= 3 allows usize/u64 ambiguity so type-identity bridge must fail.
+    let bad_bridge = M"(import std::spec::seq as *;
+const fn inner_u64_first(v: []u64) u64
+    requires v.len() > 0
+    ensures |r| r == v.view()[0]
+{
+    return v[0];
+}
+
+const fn bad_bridge_read<T>(v: []T) T
+    requires v.len() > 0
+    requires sizeof(T) == sizeof(u64)
+    requires Reflect::type_info::<T>().kind == TypeTag::Uint
+    ensures |r| r == v.view()[0]
+{
+    let sv = unsafe Slice::<u64> { ptr: v.ptr as *const u64, len: v.len };
+    let res = inner_u64_first(sv);
+    return unsafe *(&res as *const u64 as *const T);
+}
+
+fn main() i32 {
+    let a: [u64; 1] = [7];
+    return (bad_bridge_read::<u64>(&a[0..1]) != 7) as i32;
+}
+)";
+    h::expect_build_err(
+        "type_info bridge without name.len() <= 3 is rejected",
+        bad_bridge,
+        "cannot prove this 'ensures' clause",
+    );
+
+    // Negative check: wrong float SIMD abs ensures without !is_nan() must fail.
+    let bad_f32_abs = M"(const fn bad_abs(v: f32x4) f32x4
+    ensures |r| r[0] >= 0.0f32
+{
+    return v.abs();
+}
+fn main() i32 {
+    let r = bad_abs(f32x4::splat(1.0f32));
+    return (r[0] < 0.0f32) as i32;
+}
+)";
+    h::expect_build_err(
+        "f32x4 abs >= 0 without !is_nan() is rejected",
+        bad_f32_abs,
+        "cannot prove this 'ensures' clause",
+    );
+}
+
+@test
+fn prover_generic_iface_and_inliner_contracts() {
+    let ok_src = M"(import std::math::scalar as *;
+import std::math::vec as *;
+import std::math::common as *;
+import std::math::integer as *;
+import std::simd as *;
+
+// Blanket conformance spec fn dispatch, pure const fn generic arg determinism,
+// mut_self_const_iface local-only footprint, and bind_params return-type unification.
+const fn double_u32<G: Gen<u32>>(x: G) G
+    ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == x.gen_at(i).wrapping_add(x.gen_at(i)) }
+    panics if false
+{
+    let mut r = x;
+    for i in 0..G::len()
+        invariant forall k in 0..i { r.gen_at(k) == x.gen_at(k).wrapping_add(x.gen_at(k)) }
+    {
+        let a = x.at(i);
+        r.put(i, a.wrapping_add(a));
+    }
+    return r;
+}
+
+// Re-lowered generic callee with panics if false + symbolic-N SIMD return local.
+@always_inline
+const fn generic_inlined_simd_xor<const N: usize>(a: Simd<u32, N>, b: Simd<u32, N>) Simd<u32, N>
+    ensures |r| forall i in 0..N { r[i] == (a[i] ^ b[i]) }
+    panics if false
+{
+    return a ^ b;
+}
+
+@always_inline
+const fn generic_inlined_simd_abs<const N: usize>(a: Simd<f32, N>) Simd<f32, N>
+    ensures |r| forall i in 0..N { r[i].to_bits() == a[i].abs().to_bits() }
+    panics if false
+{
+    return a.abs();
+}
+
+// Pure const fn interface conformance unfolding in contract clauses.
+const fn unit_clamped_f32(x: f32) f32
+    requires !x.is_nan()
+    ensures |r| 0.0f32 <= r && r <= 1.0f32
+    panics if false
+{
+    clamp_unit_f32_range(x);
+    return clamp_unit(x);
+}
+
+const fn step_zero_or_one(edge: f32, x: f32) f32
+    ensures |r| r == 0.0f32 || r == 1.0f32
+    panics if false
+{
+    step_f32_range(edge, x);
+    return step(edge, x);
+}
+
+fn main() i32 {
+    let d1 = double_u32(7u32);
+    let d2 = double_u32(Vec::<u32, 2>::new(3u32, 5u32));
+    let (s, c) = uadd_carry(0xFFFF_FFFFu32, 2u32);
+    let v = generic_inlined_simd_xor::<4>(u32x4::splat(10u32), u32x4::splat(20u32));
+    let vf = generic_inlined_simd_abs::<4>(f32x4::splat(-3.5f32));
+    let cl = unit_clamped_f32(2.5f32);
+    let st = step_zero_or_one(1.0f32, 0.5f32);
+    if d1 != 14u32 || d2.e[0] != 6u32 || d2.e[1] != 10u32 || s != 1u32 || c != 1u32 || v[0] != 30u32 || vf[0] != 3.5f32 || cl != 1.0f32 || st != 0.0f32 {
+        return 1;
+    }
+    return 0;
+}
+)";
+    h::expect_exit(
+        "blanket spec fn, local mut iface, return-type unification, and generic SIMD inline verify and run",
+        ok_src,
+        0,
+    );
+}

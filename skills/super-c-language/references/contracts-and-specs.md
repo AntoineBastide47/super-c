@@ -28,7 +28,10 @@ several results,
   `BitVec`, length/capacity/iterator specs on `Hive` and `PackedEnums`, byte/bounds/exactness specs
   on `str::is_valid_utf8`, `std::text::utf16`, `std::mem::volatile`, `std::mem::endian::write_le`/
   `write_be`, `i32::pow_int`, `u32`/`i32::sqrt_int`, and all built-in `isqrt`/`checked_isqrt`
-  widths (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`), and
+  widths (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`), proved SIMD sort/partition/select paths in
+  `std::slice`, bounds/`panics if`/lane-equivalence/transpose contracts in `std::simd` and
+  `std::simd::matrix`, `const fn` interface/domain/range/algebraic contracts in `std::math`
+  (transcendental ULP approximations stay on differential tests), and
   length-only specs on remaining complex methods (`retain`, predicate dedups).
 - **Prover model:** exact integers up to 512 bits (`u128`/`i128`/`UInt<N>`/`Int<N>`), bit-level
   SAT refutation for bitops/shifts/wrapping/rotates, IEEE-754 circuits and cross-operation laws for
@@ -36,9 +39,13 @@ several results,
   `-fno-signed-zeros`/`-ffinite-math-only`; `to_int_unchecked` generates a proof obligation; pure
   `f32`/`f64` intrinsics count as terminating and read-only in ghost code; `sqrt` exponent/normal
   preservation, `sqrt`–square duality, 1-ULP `sqrt(b)^2` round-trip, `mul`/`div` sign and `a / a`,
-  and exact integer–float `itof`/`ftoi`/product/sum bridges), `Simd<T, N>` per-lane terms (lane ops,
-  `splat`, slice `load`/`store`/`gather`, comparisons, `choose`, `min`/`max`, constant shuffles;
-  unmodeled trapping lane ops fail in contracted bodies), struct fields, constant
+  and exact integer–float `itof`/`ftoi`/product/sum bridges), `Simd<T, N>` and `Mask<N>` per-lane
+  terms for integer and float lanes at concrete and symbolic `N` (lane ops, `splat`, slice
+  `load`/`store`/`gather`, `load_unaligned`/`store_unaligned`, comparisons, `choose`,
+  `min`/`max`/`min_num`/`max_num`, `abs`/`sqrt`/`fma`/`copysign`/rounding, `bitcast`, constant
+  shuffles, `swizzle_or_zero`, bit-to-lane `Mask` ops, and `type_info` type-identity reasoning;
+  unmodeled trapping lane ops fail in contracted bodies), blanket generic `spec fn` dispatch and
+  local-only `&mut self` `const fn` interface framing, struct fields, constant
   arrays/views, non-null pointer arithmetic, and congruence closure. Raw memory where the path shows
   the access inside: reads/writes through a slice's `ptr` and typed `memcpy`/`memmove` on `[]mut T`
   slices, `@owned` blocks, and inline arrays update their elements, `ptr::read_unaligned`/

@@ -672,10 +672,14 @@ extend<T: Float> Quat<T> as Mix<T> {
 // `isnan` and `isinf` of x, y, z and w, in that order.
 extend<T: Float> Quat<T> as Classify {
     type Bools = Vec<bool, 4>;
-    pub fn isnan(self: Quat<T>) Vec<bool, 4> {
+    pub const fn isnan(self: Quat<T>) Vec<bool, 4>
+        ensures |r| r.e[0] == self.x.is_nan() && r.e[1] == self.y.is_nan() && r.e[2] == self.z.is_nan() && r.e[3] == self.w.is_nan()
+    {
         return Vec::<bool, 4>::new(self.x.is_nan(), self.y.is_nan(), self.z.is_nan(), self.w.is_nan());
     }
-    pub fn isinf(self: Quat<T>) Vec<bool, 4> {
+    pub const fn isinf(self: Quat<T>) Vec<bool, 4>
+        ensures |r| r.e[0] == self.x.is_inf() && r.e[1] == self.y.is_inf() && r.e[2] == self.z.is_inf() && r.e[3] == self.w.is_inf()
+    {
         return Vec::<bool, 4>::new(self.x.is_inf(), self.y.is_inf(), self.z.is_inf(), self.w.is_inf());
     }
 }
@@ -742,10 +746,18 @@ extend<T: Float> Quat<T> as Pow<T> {
 // Component by component in x, y, z, w order, IEEE.
 extend<T: Float> Quat<T> as Relational {
     type Bools = Vec<bool, 4>;
-    pub fn equal(self: Quat<T>, y: Quat<T>) Vec<bool, 4> {
+    pub const fn equal(self: Quat<T>, y: Quat<T>) Vec<bool, 4>
+        ensures |r| r.e[0] == self.x.equal(y.x) && r.e[1] == self.y.equal(y.y) && r.e[2] == self.z.equal(y.z) && r.e[3] == self.w.equal(
+            y.w,
+        )
+    {
         return Vec::<bool, 4>::new(self.x.equal(y.x), self.y.equal(y.y), self.z.equal(y.z), self.w.equal(y.w));
     }
-    pub fn not_equal(self: Quat<T>, y: Quat<T>) Vec<bool, 4> {
+    pub const fn not_equal(self: Quat<T>, y: Quat<T>) Vec<bool, 4>
+        ensures |r| r.e[0] == self.x.not_equal(y.x) && r.e[1] == self.y.not_equal(y.y) && r.e[2] == self.z.not_equal(
+            y.z,
+        ) && r.e[3] == self.w.not_equal(y.w)
+    {
         return Vec::<bool, 4>::new(
             self.x.not_equal(y.x),
             self.y.not_equal(y.y),
@@ -758,10 +770,18 @@ extend<T: Float> Quat<T> as Relational {
 // Component by component in x, y, z, w order, IEEE.
 extend<T: Float> Quat<T> as Ordered {
     type Bools = Vec<bool, 4>;
-    pub fn less_than(self: Quat<T>, y: Quat<T>) Vec<bool, 4> {
+    pub const fn less_than(self: Quat<T>, y: Quat<T>) Vec<bool, 4>
+        ensures |r| r.e[0] == self.x.less(y.x) && r.e[1] == self.y.less(y.y) && r.e[2] == self.z.less(y.z) && r.e[3] == self.w.less(
+            y.w,
+        )
+    {
         return Vec::<bool, 4>::new(self.x.less(y.x), self.y.less(y.y), self.z.less(y.z), self.w.less(y.w));
     }
-    pub fn less_than_equal(self: Quat<T>, y: Quat<T>) Vec<bool, 4> {
+    pub const fn less_than_equal(self: Quat<T>, y: Quat<T>) Vec<bool, 4>
+        ensures |r| r.e[0] == self.x.less_equal(y.x) && r.e[1] == self.y.less_equal(y.y) && r.e[2] == self.z.less_equal(
+            y.z,
+        ) && r.e[3] == self.w.less_equal(y.w)
+    {
         return Vec::<bool, 4>::new(
             self.x.less_equal(y.x),
             self.y.less_equal(y.y),
@@ -769,10 +789,18 @@ extend<T: Float> Quat<T> as Ordered {
             self.w.less_equal(y.w),
         );
     }
-    pub fn greater_than(self: Quat<T>, y: Quat<T>) Vec<bool, 4> {
+    pub const fn greater_than(self: Quat<T>, y: Quat<T>) Vec<bool, 4>
+        ensures |r| r.e[0] == self.x.greater(y.x) && r.e[1] == self.y.greater(y.y) && r.e[2] == self.z.greater(y.z) && r.e[3] == self.w.greater(
+            y.w,
+        )
+    {
         return Vec::<bool, 4>::new(self.x.greater(y.x), self.y.greater(y.y), self.z.greater(y.z), self.w.greater(y.w));
     }
-    pub fn greater_than_equal(self: Quat<T>, y: Quat<T>) Vec<bool, 4> {
+    pub const fn greater_than_equal(self: Quat<T>, y: Quat<T>) Vec<bool, 4>
+        ensures |r| r.e[0] == self.x.greater_equal(y.x) && r.e[1] == self.y.greater_equal(y.y) && r.e[2] == self.z.greater_equal(
+            y.z,
+        ) && r.e[3] == self.w.greater_equal(y.w)
+    {
         return Vec::<bool, 4>::new(
             self.x.greater_equal(y.x),
             self.y.greater_equal(y.y),

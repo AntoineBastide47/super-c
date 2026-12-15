@@ -5,6 +5,7 @@
 // aside; `f16` and `bf16` inputs widen exactly to `f32` first.
 import std::cpu;
 import std::cpu::detect as detect;
+import std::spec::seq as *;
 import std::simd;
 import sc_sme;
 import sc_amx;
@@ -95,11 +96,21 @@ pub fn mul_f64(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize) {
 }
 
 // Whether `len` is the element count of an `r x s` matrix (no overflow).
-const fn fits(len: usize, r: usize, s: usize) bool {
+const fn fits(len: usize, r: usize, s: usize) bool
+    ensures |ok| ok == (r as int * s as int == len as int)
+    panics if false
+{
     return switch r.checked_mul(s) {
         Some(e) => e == len,
         None => false,
     };
+}
+
+lemma mat_row_bound(i: int, r: int, cols: int)
+    requires 0 <= i && i < r && 0 <= cols
+    ensures 0 <= i * cols && i * cols + cols <= r * cols
+{
+    assert (r - 1 - i) * cols >= 0 by {};
 }
 
 static mut MUL_F32: detect::Dispatch = detect::Dispatch::new();
@@ -416,34 +427,57 @@ fn mul_widened<const E: usize, const F: usize>(
 
 // The portable kernel: each row of `c` from +0.0, then for each p the row of `b` times `a[i][p]` added
 // with one rounding, 16 lanes at a time, `mul_add` past them.
-const fn mul_f32_lanes(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize) {
-    fma_rows_f32(c, a, b, m, k, n, true);
+const fn mul_f32_lanes(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize)
+    panics if false
+{
+    if fits(c.len(), m, n) && fits(a.len(), m, k) && fits(b.len(), k, n) {
+        fma_rows_f32(c, a, b, m, k, n, true);
+    }
 }
 
-const fn mul_add_f32_lanes(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize) {
-    fma_rows_f32(c, a, b, m, k, n, false);
+const fn mul_add_f32_lanes(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize)
+    panics if false
+{
+    if fits(c.len(), m, n) && fits(a.len(), m, k) && fits(b.len(), k, n) {
+        fma_rows_f32(c, a, b, m, k, n, false);
+    }
 }
 
 // Per row of `c` (first set to +0.0 when `zero`), the chains of fused multiply-adds over p in order.
-const fn fma_rows_f32(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize, zero: bool) {
+const fn fma_rows_f32(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize, zero: bool)
+    requires m as int * n as int == c.len() as int
+    requires m as int * k as int == a.len() as int
+    requires k as int * n as int == b.len() as int
+    panics if false
+{
     let nv = n - n % 16;
     for i in 0..m {
+        mat_row_bound(i as int, m as int, n as int);
+        mat_row_bound(i as int, m as int, k as int);
         let row = i * n;
+        let arow = i * k;
         if zero {
             for j in 0..n {
                 c[row + j] = 0.0;
             }
         }
         for p in 0..k {
-            let x = a[i * k + p];
+            mat_row_bound(p as int, k as int, n as int);
+            let x = a[arow + p];
             let xv = Simd::<f32, 16>::splat(x);
             let brow = p * n;
             let mut j: usize = 0;
-            while j < nv {
+            while j < nv
+                invariant j <= nv && j % 16 == 0
+                decreases nv - j
+            {
                 simd::store(c, row + j, xv.fma(simd::load::<f32, 16>(b, brow + j), simd::load::<f32, 16>(c, row + j)));
                 j += 16;
             }
-            while j < n {
+            while j < n
+                invariant j <= n
+                decreases n - j
+            {
                 c[row + j] = x.mul_add(b[brow + j], c[row + j]);
                 j += 1;
             }
@@ -451,23 +485,38 @@ const fn fma_rows_f32(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: u
     }
 }
 
-const fn mul_f64_lanes(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize) {
+const fn mul_f64_lanes_checked(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize)
+    requires m as int * n as int == c.len() as int
+    requires m as int * k as int == a.len() as int
+    requires k as int * n as int == b.len() as int
+    panics if false
+{
     let nv = n - n % 8;
     for i in 0..m {
+        mat_row_bound(i as int, m as int, n as int);
+        mat_row_bound(i as int, m as int, k as int);
         let row = i * n;
+        let arow = i * k;
         for j in 0..n {
             c[row + j] = 0.0;
         }
         for p in 0..k {
-            let x = a[i * k + p];
+            mat_row_bound(p as int, k as int, n as int);
+            let x = a[arow + p];
             let xv = Simd::<f64, 8>::splat(x);
             let brow = p * n;
             let mut j: usize = 0;
-            while j < nv {
+            while j < nv
+                invariant j <= nv && j % 8 == 0
+                decreases nv - j
+            {
                 simd::store(c, row + j, xv.fma(simd::load::<f64, 8>(b, brow + j), simd::load::<f64, 8>(c, row + j)));
                 j += 8;
             }
-            while j < n {
+            while j < n
+                invariant j <= n
+                decreases n - j
+            {
                 c[row + j] = x.mul_add(b[brow + j], c[row + j]);
                 j += 1;
             }
@@ -475,25 +524,48 @@ const fn mul_f64_lanes(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: 
     }
 }
 
+const fn mul_f64_lanes(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize)
+    panics if false
+{
+    if fits(c.len(), m, n) && fits(a.len(), m, k) && fits(b.len(), k, n) {
+        mul_f64_lanes_checked(c, a, b, m, k, n);
+    }
+}
+
 // Each row of `c` from 0, then for each p the row of `b` widened to i32 times `a[i][p]`, added modulo 2^32.
-const fn mul_i16_lanes(c: []mut i32, a: []i16, b: []i16, m: usize, k: usize, n: usize) {
+const fn mul_i16_lanes_checked(c: []mut i32, a: []i16, b: []i16, m: usize, k: usize, n: usize)
+    requires m as int * n as int == c.len() as int
+    requires m as int * k as int == a.len() as int
+    requires k as int * n as int == b.len() as int
+    panics if false
+{
     let nv = n - n % 16;
     for i in 0..m {
+        mat_row_bound(i as int, m as int, n as int);
+        mat_row_bound(i as int, m as int, k as int);
         let row = i * n;
+        let arow = i * k;
         for j in 0..n {
             c[row + j] = 0;
         }
         for p in 0..k {
-            let x = a[i * k + p] as i32;
+            mat_row_bound(p as int, k as int, n as int);
+            let x = a[arow + p] as i32;
             let xv = Simd::<i32, 16>::splat(x);
             let brow = p * n;
             let mut j: usize = 0;
-            while j < nv {
+            while j < nv
+                invariant j <= nv && j % 16 == 0
+                decreases nv - j
+            {
                 let bv = simd::load::<i16, 16>(b, brow + j).widen::<i32>();
                 simd::store(c, row + j, xv.wrapping_mul(bv).wrapping_add(simd::load::<i32, 16>(c, row + j)));
                 j += 16;
             }
-            while j < n {
+            while j < n
+                invariant j <= n
+                decreases n - j
+            {
                 c[row + j] = c[row + j].wrapping_add(x.wrapping_mul(b[brow + j]));
                 j += 1;
             }
@@ -501,50 +573,96 @@ const fn mul_i16_lanes(c: []mut i32, a: []i16, b: []i16, m: usize, k: usize, n: 
     }
 }
 
-const fn mul_i8_lanes(c: []mut i32, a: []i8, b: []i8, m: usize, k: usize, n: usize) {
+const fn mul_i16_lanes(c: []mut i32, a: []i16, b: []i16, m: usize, k: usize, n: usize)
+    panics if false
+{
+    if fits(c.len(), m, n) && fits(a.len(), m, k) && fits(b.len(), k, n) {
+        mul_i16_lanes_checked(c, a, b, m, k, n);
+    }
+}
+
+const fn mul_i8_lanes_checked(c: []mut i32, a: []i8, b: []i8, m: usize, k: usize, n: usize)
+    requires m as int * n as int == c.len() as int
+    requires m as int * k as int == a.len() as int
+    requires k as int * n as int == b.len() as int
+    panics if false
+{
     let nv = n - n % 16;
     for i in 0..m {
+        mat_row_bound(i as int, m as int, n as int);
+        mat_row_bound(i as int, m as int, k as int);
         let row = i * n;
+        let arow = i * k;
         for j in 0..n {
             c[row + j] = 0;
         }
         for p in 0..k {
-            let x = a[i * k + p] as i32;
+            mat_row_bound(p as int, k as int, n as int);
+            let x = a[arow + p] as i32;
             let xv = Simd::<i32, 16>::splat(x);
             let brow = p * n;
             let mut j: usize = 0;
-            while j < nv {
+            while j < nv
+                invariant j <= nv && j % 16 == 0
+                decreases nv - j
+            {
                 let bv = simd::load::<i8, 16>(b, brow + j).widen::<i32>();
                 simd::store(c, row + j, xv.wrapping_mul(bv).wrapping_add(simd::load::<i32, 16>(c, row + j)));
                 j += 16;
             }
-            while j < n {
+            while j < n
+                invariant j <= n
+                decreases n - j
+            {
                 c[row + j] = c[row + j].wrapping_add(x.wrapping_mul(b[brow + j]));
                 j += 1;
             }
         }
+    }
+}
+
+const fn mul_i8_lanes(c: []mut i32, a: []i8, b: []i8, m: usize, k: usize, n: usize)
+    panics if false
+{
+    if fits(c.len(), m, n) && fits(a.len(), m, k) && fits(b.len(), k, n) {
+        mul_i8_lanes_checked(c, a, b, m, k, n);
     }
 }
 
 // `mul_i8_lanes` with the rows of `a` unsigned.
-const fn mul_u8i8_lanes(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize) {
+const fn mul_u8i8_lanes_checked(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize)
+    requires m as int * n as int == c.len() as int
+    requires m as int * k as int == a.len() as int
+    requires k as int * n as int == b.len() as int
+    panics if false
+{
     let nv = n - n % 16;
     for i in 0..m {
+        mat_row_bound(i as int, m as int, n as int);
+        mat_row_bound(i as int, m as int, k as int);
         let row = i * n;
+        let arow = i * k;
         for j in 0..n {
             c[row + j] = 0;
         }
         for p in 0..k {
-            let x = a[i * k + p] as i32;
+            mat_row_bound(p as int, k as int, n as int);
+            let x = a[arow + p] as i32;
             let xv = Simd::<i32, 16>::splat(x);
             let brow = p * n;
             let mut j: usize = 0;
-            while j < nv {
+            while j < nv
+                invariant j <= nv && j % 16 == 0
+                decreases nv - j
+            {
                 let bv = simd::load::<i8, 16>(b, brow + j).widen::<i32>();
                 simd::store(c, row + j, xv.wrapping_mul(bv).wrapping_add(simd::load::<i32, 16>(c, row + j)));
                 j += 16;
             }
-            while j < n {
+            while j < n
+                invariant j <= n
+                decreases n - j
+            {
                 c[row + j] = c[row + j].wrapping_add(x.wrapping_mul(b[brow + j]));
                 j += 1;
             }
@@ -552,21 +670,326 @@ const fn mul_u8i8_lanes(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: u
     }
 }
 
+const fn mul_u8i8_lanes(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize)
+    panics if false
+{
+    if fits(c.len(), m, n) && fits(a.len(), m, k) && fits(b.len(), k, n) {
+        mul_u8i8_lanes_checked(c, a, b, m, k, n);
+    }
+}
+
+spec fn is_transposed_rect(d: Seq<f32>, s: Seq<f32>, m: int, n: int, r0: int, r1: int, c0: int, c1: int) bool {
+    return forall i in r0..r1 { forall j in c0..c1 { d[j * m + i].to_bits() == s[i * n + j].to_bits() } };
+}
+
+lemma mat_mul_nonneg(a: int, b: int)
+    requires a >= 0 && b >= 0
+    ensures a * b >= 0
+    decreases a
+{
+    if a > 0 {
+        mat_mul_nonneg(a - 1, b);
+    }
+}
+
+lemma mat_idx_ne(i1: int, j1: int, i2: int, j2: int, m: int)
+    requires 0 <= i1 && i1 < m && 0 <= i2 && i2 < m
+    requires i1 != i2 || j1 != j2
+    ensures j1 * m + i1 != j2 * m + i2
+{
+    if j1 * m + i1 == j2 * m + i2 {
+        if j1 < j2 {
+            mat_mul_nonneg(j2 - j1 - 1, m);
+            assert (j2 - j1) * m == (j2 - j1 - 1) * m + m by {};
+        } else if j2 < j1 {
+            mat_mul_nonneg(j1 - j2 - 1, m);
+            assert (j1 - j2) * m == (j1 - j2 - 1) * m + m by {};
+        }
+    }
+}
+
+lemma transpose_row_keep(
+    d0: Seq<f32>,
+    d1: Seq<f32>,
+    s: Seq<f32>,
+    m: int,
+    n: int,
+    i: int,
+    c0: int,
+    c1: int,
+    wi: int,
+    wj: int,
+    val: f32,
+)
+    requires 0 <= i && i < m && 0 <= c0 && c0 <= c1 && c1 <= n
+    requires 0 <= wi && wi < m && 0 <= wj && wj < n
+    requires !(i == wi && c0 <= wj && wj < c1)
+    requires d0.len() == n * m && d1 == d0.update(wj * m + wi, val) && s.len() == m * n
+    requires forall j in c0..c1 { d0[j * m + i].to_bits() == s[i * n + j].to_bits() }
+    ensures forall j in c0..c1 { d1[j * m + i].to_bits() == s[i * n + j].to_bits() }
+{
+    mat_row_bound(wj, n, m);
+    for j in c0..c1
+        invariant forall jj in c0..j { d1[jj * m + i].to_bits() == s[i * n + jj].to_bits() }
+    {
+        mat_row_bound(j, n, m);
+        mat_idx_ne(i, j, wi, wj, m);
+        assert d1[j * m + i].to_bits() == d0[j * m + i].to_bits() by {};
+    }
+}
+
+lemma transpose_rect_keep(
+    d0: Seq<f32>,
+    d1: Seq<f32>,
+    s: Seq<f32>,
+    m: int,
+    n: int,
+    r0: int,
+    r1: int,
+    c0: int,
+    c1: int,
+    wi: int,
+    wj: int,
+    val: f32,
+)
+    requires 0 <= r0 && r0 <= r1 && r1 <= m && 0 <= c0 && c0 <= c1 && c1 <= n
+    requires 0 <= wi && wi < m && 0 <= wj && wj < n
+    requires !(r0 <= wi && wi < r1 && c0 <= wj && wj < c1)
+    requires d0.len() == n * m && d1 == d0.update(wj * m + wi, val) && s.len() == m * n
+    requires is_transposed_rect(d0, s, m, n, r0, r1, c0, c1)
+    ensures is_transposed_rect(d1, s, m, n, r0, r1, c0, c1)
+{
+    for i in r0..r1
+        invariant is_transposed_rect(d1, s, m, n, r0, i, c0, c1)
+    {
+        transpose_row_keep(d0, d1, s, m, n, i, c0, c1, wi, wj, val);
+    }
+}
+
+lemma transpose_rect_unit(d: Seq<f32>, s: Seq<f32>, m: int, n: int, i: int, j: int)
+    requires 0 <= i && i < m && 0 <= j && j < n
+    requires d[j * m + i].to_bits() == s[i * n + j].to_bits()
+    ensures is_transposed_rect(d, s, m, n, i, i + 1, j, j + 1)
+{}
+
+lemma transpose_rect_merge_cols(d: Seq<f32>, s: Seq<f32>, m: int, n: int, r0: int, r1: int, c0: int, cm: int, c1: int)
+    requires 0 <= r0 && r0 <= r1 && r1 <= m && 0 <= c0 && c0 <= cm && cm <= c1 && c1 <= n
+    requires is_transposed_rect(d, s, m, n, r0, r1, c0, cm)
+    requires is_transposed_rect(d, s, m, n, r0, r1, cm, c1)
+    ensures is_transposed_rect(d, s, m, n, r0, r1, c0, c1)
+{}
+
+lemma transpose_rect_merge_rows(d: Seq<f32>, s: Seq<f32>, m: int, n: int, r0: int, rm: int, r1: int, c0: int, c1: int)
+    requires 0 <= r0 && r0 <= rm && rm <= r1 && r1 <= m && 0 <= c0 && c0 <= c1 && c1 <= n
+    requires is_transposed_rect(d, s, m, n, r0, rm, c0, c1)
+    requires is_transposed_rect(d, s, m, n, rm, r1, c0, c1)
+    ensures is_transposed_rect(d, s, m, n, r0, r1, c0, c1)
+{}
+
 // The portable transpose: blocks of 16 x 16, so a block's source rows and destination rows stay in cache.
-const fn transpose_f32_blocks(dst: []mut f32, src: []f32, m: usize, n: usize) {
+const fn transpose_f32_blocks_checked(dst: []mut f32, src: []f32, m: usize, n: usize)
+    requires n as int * m as int == dst.len() as int
+    requires m as int * n as int == src.len() as int
+    ensures dst.view().len() == old(dst.view()).len()
+    ensures is_transposed_rect(dst.view(), src.view(), m as int, n as int, 0, m as int, 0, n as int)
+    panics if false
+{
+    if m == 0 || n == 0 {
+        return;
+    }
     let mut i0: usize = 0;
-    while i0 < m {
-        let ie = (i0 + 16).min(m);
+    while i0 < m
+        invariant i0 <= m
+        invariant dst.view().len() == old(dst.view()).len()
+        invariant is_transposed_rect(dst.view(), src.view(), m as int, n as int, 0, i0 as int, 0, n as int)
+        decreases m - i0
+    {
+        let ie = if m - i0 < 16 {
+            m
+        } else {
+            i0 + 16
+        };
         let mut j0: usize = 0;
-        while j0 < n {
-            let je = (j0 + 16).min(n);
-            for i in i0..ie {
-                for j in j0..je {
-                    dst[j * m + i] = src[i * n + j];
+        while j0 < n
+            invariant j0 <= n
+            invariant dst.view().len() == old(dst.view()).len()
+            invariant is_transposed_rect(dst.view(), src.view(), m as int, n as int, 0, i0 as int, 0, n as int)
+            invariant is_transposed_rect(dst.view(), src.view(), m as int, n as int, i0 as int, ie as int, 0, j0 as int)
+            decreases n - j0
+        {
+            let je = if n - j0 < 16 {
+                n
+            } else {
+                j0 + 16
+            };
+            for i in i0..ie
+                invariant dst.view().len() == old(dst.view()).len()
+                invariant is_transposed_rect(dst.view(), src.view(), m as int, n as int, 0, i0 as int, 0, n as int)
+                invariant is_transposed_rect(
+                    dst.view(),
+                    src.view(),
+                    m as int,
+                    n as int,
+                    i0 as int,
+                    ie as int,
+                    0,
+                    j0 as int,
+                )
+                invariant is_transposed_rect(
+                    dst.view(),
+                    src.view(),
+                    m as int,
+                    n as int,
+                    i0 as int,
+                    i as int,
+                    j0 as int,
+                    je as int,
+                )
+            {
+                mat_row_bound(i as int, m as int, n as int);
+                let srow = i * n;
+                for j in j0..je
+                    invariant dst.view().len() == old(dst.view()).len()
+                    invariant is_transposed_rect(dst.view(), src.view(), m as int, n as int, 0, i0 as int, 0, n as int)
+                    invariant is_transposed_rect(
+                        dst.view(),
+                        src.view(),
+                        m as int,
+                        n as int,
+                        i0 as int,
+                        ie as int,
+                        0,
+                        j0 as int,
+                    )
+                    invariant is_transposed_rect(
+                        dst.view(),
+                        src.view(),
+                        m as int,
+                        n as int,
+                        i0 as int,
+                        i as int,
+                        j0 as int,
+                        je as int,
+                    )
+                    invariant is_transposed_rect(
+                        dst.view(),
+                        src.view(),
+                        m as int,
+                        n as int,
+                        i as int,
+                        i as int + 1,
+                        j0 as int,
+                        j as int,
+                    )
+                {
+                    mat_row_bound(j as int, n as int, m as int);
+                    ghost let d0 = dst.view();
+                    let di = j * m + i;
+                    let val = src[srow + j];
+                    dst[di] = val;
+                    transpose_rect_keep(
+                        d0,
+                        dst.view(),
+                        src.view(),
+                        m as int,
+                        n as int,
+                        0,
+                        i0 as int,
+                        0,
+                        n as int,
+                        i as int,
+                        j as int,
+                        val,
+                    );
+                    transpose_rect_keep(
+                        d0,
+                        dst.view(),
+                        src.view(),
+                        m as int,
+                        n as int,
+                        i0 as int,
+                        ie as int,
+                        0,
+                        j0 as int,
+                        i as int,
+                        j as int,
+                        val,
+                    );
+                    transpose_rect_keep(
+                        d0,
+                        dst.view(),
+                        src.view(),
+                        m as int,
+                        n as int,
+                        i0 as int,
+                        i as int,
+                        j0 as int,
+                        je as int,
+                        i as int,
+                        j as int,
+                        val,
+                    );
+                    transpose_rect_keep(
+                        d0,
+                        dst.view(),
+                        src.view(),
+                        m as int,
+                        n as int,
+                        i as int,
+                        i as int + 1,
+                        j0 as int,
+                        j as int,
+                        i as int,
+                        j as int,
+                        val,
+                    );
+                    transpose_rect_unit(dst.view(), src.view(), m as int, n as int, i as int, j as int);
+                    transpose_rect_merge_cols(
+                        dst.view(),
+                        src.view(),
+                        m as int,
+                        n as int,
+                        i as int,
+                        i as int + 1,
+                        j0 as int,
+                        j as int,
+                        j as int + 1,
+                    );
                 }
+                transpose_rect_merge_rows(
+                    dst.view(),
+                    src.view(),
+                    m as int,
+                    n as int,
+                    i0 as int,
+                    i as int,
+                    i as int + 1,
+                    j0 as int,
+                    je as int,
+                );
             }
+            transpose_rect_merge_cols(
+                dst.view(),
+                src.view(),
+                m as int,
+                n as int,
+                i0 as int,
+                ie as int,
+                0,
+                j0 as int,
+                je as int,
+            );
             j0 = je;
         }
+        transpose_rect_merge_rows(dst.view(), src.view(), m as int, n as int, 0, i0 as int, ie as int, 0, n as int);
         i0 = ie;
+    }
+}
+
+const fn transpose_f32_blocks(dst: []mut f32, src: []f32, m: usize, n: usize)
+    panics if false
+{
+    if fits(dst.len(), n, m) && fits(src.len(), m, n) {
+        transpose_f32_blocks_checked(dst, src, m, n);
     }
 }

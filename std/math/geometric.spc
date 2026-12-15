@@ -354,3 +354,43 @@ extend<T: Float> T as Refract<T> {
         return (eta * self - (eta * d + k.sqrt()) * n) * keep;
     }
 }
+
+/// Self-dot of a finite `vec3` is non-negative, and strictly positive when a component's square is positive.
+pub lemma dot_vec3_f32_nonneg(v: Vec<f32, 3>)
+    requires v.e[0].is_finite() && v.e[1].is_finite() && v.e[2].is_finite()
+    ensures v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2] >= 0.0f32
+    ensures v.e[0] * v.e[0] > 0.0f32 || v.e[1] * v.e[1] > 0.0f32 || v.e[2] * v.e[2] > 0.0f32 ==> v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2] > 0.0f32
+{}
+
+/// Self-dot of a finite `dvec3` is non-negative, and strictly positive when a component's square is positive.
+pub lemma dot_vec3_f64_nonneg(v: Vec<f64, 3>)
+    requires v.e[0].is_finite() && v.e[1].is_finite() && v.e[2].is_finite()
+    ensures v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2] >= 0.0f64
+    ensures v.e[0] * v.e[0] > 0.0f64 || v.e[1] * v.e[1] > 0.0f64 || v.e[2] * v.e[2] > 0.0f64 ==> v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2] > 0.0f64
+{}
+
+/// Normalizing a non-zero finite `vec3` whose squared length is positive and finite yields no NaNs.
+pub lemma normalize_vec3_f32_nonzero(v: Vec<f32, 3>)
+    requires v.e[0].is_finite() && v.e[1].is_finite() && v.e[2].is_finite()
+    requires v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2] > 0.0f32
+    requires (v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2]).is_finite()
+    ensures !(v.e[0] * (1.0f32 / (v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2]).sqrt())).is_nan()
+    ensures !(v.e[1] * (1.0f32 / (v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2]).sqrt())).is_nan()
+    ensures !(v.e[2] * (1.0f32 / (v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2]).sqrt())).is_nan()
+{}
+
+/// Normalizing a non-zero finite `dvec3` whose squared length is positive and finite yields no NaNs.
+pub lemma normalize_vec3_f64_nonzero(v: Vec<f64, 3>)
+    requires v.e[0].is_finite() && v.e[1].is_finite() && v.e[2].is_finite()
+    requires v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2] > 0.0f64
+    requires (v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2]).is_finite()
+    ensures !(v.e[0] * (1.0f64 / (v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2]).sqrt())).is_nan()
+    ensures !(v.e[1] * (1.0f64 / (v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2]).sqrt())).is_nan()
+    ensures !(v.e[2] * (1.0f64 / (v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2]).sqrt())).is_nan()
+{
+    let sq = v.e[0] * v.e[0] + v.e[1] * v.e[1] + v.e[2] * v.e[2];
+    let len = sq.sqrt();
+    assert(len >= 1.0e-163f64 && len.is_finite());
+    let inv = 1.0f64 / len;
+    assert(!inv.is_nan() && inv.is_finite());
+}

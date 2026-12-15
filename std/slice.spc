@@ -1653,6 +1653,21 @@ lemma seq_sorted_range_to_ord<T: Ord>(s: Seq<T>)
     ensures seq_sorted(s)
 {}
 
+lemma seq_sorted_range_eq_ord<T: Ord>(s: Seq<T>)
+    ensures seq_sorted_range::<T, OrdLess<T>>(s, 0, s.len()) == seq_sorted(s)
+{}
+
+lemma seq_sorted_range_from_adj<T: Ord>(s: Seq<T>, lo: int, hi: int)
+    requires 0 <= lo && lo <= hi && hi <= s.len()
+    requires forall q in lo..hi - 1 { !T::less(&s[q + 1], &s[q]) }
+    ensures seq_sorted_range::<T, OrdLess<T>>(s, lo, hi)
+{}
+
+lemma seq_sorted_range_not_at<T: Ord>(s: Seq<T>, lo: int, hi: int, idx: int)
+    requires 0 <= lo && lo <= idx && idx + 1 < hi && hi <= s.len() && T::less(&s[idx + 1], &s[idx])
+    ensures !seq_sorted_range::<T, OrdLess<T>>(s, lo, hi)
+{}
+
 lemma seq_partitioned_ord<T: Ord>(s: Seq<T>, k: int)
     requires seq_partitioned_range::<T, OrdLess<T>>(s, 0, k, s.len())
     ensures forall a in 0..k { !T::less(&s[k], &s[a]) }
@@ -14486,8 +14501,18 @@ const SIMD_PERM4_16: [u8; 128] = [
 
 // Branchless SIMD total-order key bijection for `f32x4` and `f64x2`, matching `f32_total_key` and
 // `f64_total_key` in `std/core.spc`.
+// Structural/bit-exact equality on any `T` (including IEEE NaN and `-0.0` vs `+0.0`).
+spec fn simd_val_eq<T>(a: T, b: T) bool {
+    return Seq::<T>::empty().push(a) == Seq::<T>::empty().push(b);
+}
+
 @always_inline
 const fn simd_f32_key_scalar(x: f32) u32
+    ensures |r| r == if x.to_bits() >> 31 != 0 {
+        x.to_bits() ^ 0xFFFF_FFFFu32
+    } else {
+        x.to_bits() ^ 0x8000_0000u32
+    }
     panics if false
 {
     let b = x.to_bits();
@@ -14498,7 +14523,23 @@ const fn simd_f32_key_scalar(x: f32) u32
 }
 
 @always_inline
+const fn simd_f32_from_key_scalar(k: u32) f32
+    ensures |r| simd_f32_key_scalar(r) == k
+    panics if false
+{
+    if k >> 31 != 0 {
+        return f32::from_bits(k ^ 0x8000_0000u32);
+    }
+    return f32::from_bits(k ^ 0xFFFF_FFFFu32);
+}
+
+@always_inline
 const fn simd_f64_key_scalar(x: f64) u64
+    ensures |r| r == if x.to_bits() >> 63 != 0 {
+        x.to_bits() ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        x.to_bits() ^ 0x8000_0000_0000_0000u64
+    }
     panics if false
 {
     let b = x.to_bits();
@@ -14509,27 +14550,85 @@ const fn simd_f64_key_scalar(x: f64) u64
 }
 
 @always_inline
+const fn simd_f64_from_key_scalar(k: u64) f64
+    ensures |r| simd_f64_key_scalar(r) == k
+    panics if false
+{
+    if k >> 63 != 0 {
+        return f64::from_bits(k ^ 0x8000_0000_0000_0000u64);
+    }
+    return f64::from_bits(k ^ 0xFFFF_FFFF_FFFF_FFFFu64);
+}
+
+lemma f32_key_bitmask(b: u32)
+    ensures (b ^ ((b as i32 >> 31) as u32 >> 1 | 0x8000_0000u32)) == if b >> 31 != 0 {
+        b ^ 0xFFFF_FFFFu32
+    } else {
+        b ^ 0x8000_0000u32
+    }
+{}
+
+lemma f32_unkey_bitmask(k: u32)
+    ensures (k ^ (((k as i32 >> 31) as u32 ^ 0xFFFF_FFFFu32) >> 1 | 0x8000_0000u32)) == if k >> 31 != 0 {
+        k ^ 0x8000_0000u32
+    } else {
+        k ^ 0xFFFF_FFFFu32
+    }
+{}
+
+lemma f64_key_bitmask(b: u64)
+    ensures (b ^ ((b as i64 >> 63) as u64 >> 1 | 0x8000_0000_0000_0000u64)) == if b >> 63 != 0 {
+        b ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        b ^ 0x8000_0000_0000_0000u64
+    }
+{}
+
+lemma f64_unkey_bitmask(k: u64)
+    ensures (k ^ (((k as i64 >> 63) as u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64) >> 1 | 0x8000_0000_0000_0000u64)) == if k >> 63 != 0 {
+        k ^ 0x8000_0000_0000_0000u64
+    } else {
+        k ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+{}
+
+@always_inline
 const fn simd_f32_to_key(v: Simd<f32, 4>) Simd<u32, 4>
+    ensures |r| r[0] == simd_f32_key_scalar(v[0]) && r[1] == simd_f32_key_scalar(v[1]) && r[2] == simd_f32_key_scalar(
+        v[2],
+    ) && r[3] == simd_f32_key_scalar(v[3])
     panics if false
 {
     let b = v.to_bits();
     let s = b.bitcast::<i32, 4>().wrapping_shr(Simd::<i32, 4>::splat(31));
     let mask = s.bitcast::<u32, 4>().wrapping_shr(Simd::<u32, 4>::splat(1)) | Simd::<u32, 4>::splat(0x8000_0000u32);
+    f32_key_bitmask(b[0]);
+    f32_key_bitmask(b[1]);
+    f32_key_bitmask(b[2]);
+    f32_key_bitmask(b[3]);
     return b ^ mask;
 }
 
 @always_inline
 const fn simd_f32_from_key(k: Simd<u32, 4>) Simd<f32, 4>
+    ensures |r| simd_f32_key_scalar(r[0]) == k[0] && simd_f32_key_scalar(r[1]) == k[1] && simd_f32_key_scalar(r[2]) == k[2] && simd_f32_key_scalar(
+        r[3],
+    ) == k[3]
     panics if false
 {
     let s = k.bitcast::<i32, 4>().wrapping_shr(Simd::<i32, 4>::splat(31));
     let inv = s.bitcast::<u32, 4>() ^ Simd::<u32, 4>::splat(0xFFFF_FFFFu32);
     let mask = inv.wrapping_shr(Simd::<u32, 4>::splat(1)) | Simd::<u32, 4>::splat(0x8000_0000u32);
+    f32_unkey_bitmask(k[0]);
+    f32_unkey_bitmask(k[1]);
+    f32_unkey_bitmask(k[2]);
+    f32_unkey_bitmask(k[3]);
     return Simd::<f32, 4>::from_bits(k ^ mask);
 }
 
 @always_inline
 const fn simd_f64_to_key(v: Simd<f64, 2>) Simd<u64, 2>
+    ensures |r| r[0] == simd_f64_key_scalar(v[0]) && r[1] == simd_f64_key_scalar(v[1])
     panics if false
 {
     let b = v.to_bits();
@@ -14537,41 +14636,176 @@ const fn simd_f64_to_key(v: Simd<f64, 2>) Simd<u64, 2>
     let mask = s.bitcast::<u64, 2>().wrapping_shr(Simd::<u64, 2>::splat(1)) | Simd::<u64, 2>::splat(
         0x8000_0000_0000_0000u64,
     );
+    f64_key_bitmask(b[0]);
+    f64_key_bitmask(b[1]);
     return b ^ mask;
 }
 
 @always_inline
 const fn simd_f64_from_key(k: Simd<u64, 2>) Simd<f64, 2>
+    ensures |r| simd_f64_key_scalar(r[0]) == k[0] && simd_f64_key_scalar(r[1]) == k[1]
     panics if false
 {
     let s = k.bitcast::<i64, 2>().wrapping_shr(Simd::<i64, 2>::splat(63));
     let inv = s.bitcast::<u64, 2>() ^ Simd::<u64, 2>::splat(0xFFFF_FFFF_FFFF_FFFFu64);
     let mask = inv.wrapping_shr(Simd::<u64, 2>::splat(1)) | Simd::<u64, 2>::splat(0x8000_0000_0000_0000u64);
+    f64_unkey_bitmask(k[0]);
+    f64_unkey_bitmask(k[1]);
     return Simd::<f64, 2>::from_bits(k ^ mask);
 }
 
+// Integer lane order bridge: connects hardware `<`/`<=` and top sentinel `MAX` to `Ord::less`.
+interface SimdMax: SimdInt + Ord + Copy {
+    spec fn max_spec() Self;
+    const fn max_value() Self
+        ensures |r| r == Self::max_spec()
+        panics if false;
+    lemma max_is_top(x: Self, m: Self)
+        requires m == Self::max_spec()
+        ensures !Self::less(&m, &x);
+    lemma max_antisym(a: Self, b: Self)
+        requires !Self::less(&a, &b) && !Self::less(&b, &a)
+        ensures a == b;
+}
+
+extend i8 as SimdMax {
+    spec fn max_spec() i8 {
+        return i8::MAX;
+    }
+    pub const fn max_value() i8 {
+        return i8::MAX;
+    }
+    lemma max_is_top(x: i8, m: i8) {}
+    lemma max_antisym(a: i8, b: i8) {}
+}
+extend i16 as SimdMax {
+    spec fn max_spec() i16 {
+        return i16::MAX;
+    }
+    pub const fn max_value() i16 {
+        return i16::MAX;
+    }
+    lemma max_is_top(x: i16, m: i16) {}
+    lemma max_antisym(a: i16, b: i16) {}
+}
+extend i32 as SimdMax {
+    spec fn max_spec() i32 {
+        return i32::MAX;
+    }
+    pub const fn max_value() i32 {
+        return i32::MAX;
+    }
+    lemma max_is_top(x: i32, m: i32) {}
+    lemma max_antisym(a: i32, b: i32) {}
+}
+extend i64 as SimdMax {
+    spec fn max_spec() i64 {
+        return i64::MAX;
+    }
+    pub const fn max_value() i64 {
+        return i64::MAX;
+    }
+    lemma max_is_top(x: i64, m: i64) {}
+    lemma max_antisym(a: i64, b: i64) {}
+}
+extend u8 as SimdMax {
+    spec fn max_spec() u8 {
+        return u8::MAX;
+    }
+    pub const fn max_value() u8 {
+        return u8::MAX;
+    }
+    lemma max_is_top(x: u8, m: u8) {}
+    lemma max_antisym(a: u8, b: u8) {}
+}
+extend u16 as SimdMax {
+    spec fn max_spec() u16 {
+        return u16::MAX;
+    }
+    pub const fn max_value() u16 {
+        return u16::MAX;
+    }
+    lemma max_is_top(x: u16, m: u16) {}
+    lemma max_antisym(a: u16, b: u16) {}
+}
+extend u32 as SimdMax {
+    spec fn max_spec() u32 {
+        return u32::MAX;
+    }
+    pub const fn max_value() u32 {
+        return u32::MAX;
+    }
+    lemma max_is_top(x: u32, m: u32) {}
+    lemma max_antisym(a: u32, b: u32) {}
+}
+extend u64 as SimdMax {
+    spec fn max_spec() u64 {
+        return u64::MAX;
+    }
+    pub const fn max_value() u64 {
+        return u64::MAX;
+    }
+    lemma max_is_top(x: u64, m: u64) {}
+    lemma max_antisym(a: u64, b: u64) {}
+}
+
 // Key adapter between a `SimdElement` value `T` and an integer vector lane `K` whose `<` matches `T::Ord`.
-interface SimdOrder<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, const N: usize>: Copy {
-    fn to_key(self: Self, x: T) K;
-    fn key_max(self: Self) K;
-    fn v_to_key(self: Self, v: Simd<T, N>) Simd<K, N>;
-    fn v_from_key(self: Self, k: Simd<K, N>) Simd<T, N>;
+interface SimdOrder<T: SimdElement + Ord + Copy, K: SimdMax, const N: usize>: Copy {
+    spec fn to_key_spec(x: T) K;
+    spec fn key_max_spec() K;
+    const fn to_key(self: Self, x: T) K
+        ensures |r| r == Self::to_key_spec(x)
+        panics if false;
+    const fn from_key(self: Self, k: K) T
+        ensures |r| Self::to_key_spec(r) == k
+        panics if false;
+    const fn key_max(self: Self) K
+        ensures |r| r == Self::key_max_spec()
+        panics if false;
+    const fn v_to_key(self: Self, v: Simd<T, N>) Simd<K, N>
+        ensures |r| forall i in 0..N { r[i] == Self::to_key_spec(v[i]) }
+        panics if false;
+    const fn v_from_key(self: Self, k: Simd<K, N>) Simd<T, N>
+        ensures |r| forall i in 0..N { Self::to_key_spec(r[i]) == k[i] }
+        panics if false;
+    lemma key_lt(self: Self, a: T, b: T, ka: K, kb: K)
+        requires ka == Self::to_key_spec(a) && kb == Self::to_key_spec(b)
+        ensures K::less(&ka, &kb) == T::less(&a, &b);
+    lemma key_injective(self: Self, a: T, b: T)
+        requires Self::to_key_spec(a) == Self::to_key_spec(b)
+        ensures simd_val_eq(a, b);
+    lemma key_is_max(self: Self, x: T, km: K, kx: K)
+        requires km == Self::key_max_spec() && kx == Self::to_key_spec(x)
+        ensures !K::less(&km, &kx);
 }
 
 @derive(Copy)
-struct SimdIntOrder<T: Copy> {
+struct SimdIntOrder<T: Copy, const N: usize> {
     max_val: T,
 }
 
-extend<T: SimdInt + Ord + Copy, const N: usize> SimdIntOrder<T> as SimdOrder<T, T, N> {
+extend<T: SimdMax, const N: usize> SimdIntOrder<T, N> as SimdOrder<T, T, N> {
+    spec fn to_key_spec(x: T) T {
+        return x;
+    }
+
+    spec fn key_max_spec() T {
+        return T::max_spec();
+    }
+
     @always_inline
     pub const fn to_key(self: Self, x: T) T {
         return x;
     }
 
     @always_inline
+    pub const fn from_key(self: Self, k: T) T {
+        return k;
+    }
+
+    @always_inline
     pub const fn key_max(self: Self) T {
-        return self.max_val;
+        return T::max_value();
     }
 
     @always_inline
@@ -14583,15 +14817,126 @@ extend<T: SimdInt + Ord + Copy, const N: usize> SimdIntOrder<T> as SimdOrder<T, 
     pub const fn v_from_key(self: Self, k: Simd<T, N>) Simd<T, N> {
         return k;
     }
+
+    lemma key_lt(self: Self, a: T, b: T, ka: T, kb: T) {}
+
+    lemma key_injective(self: Self, a: T, b: T) {}
+
+    lemma key_is_max(self: Self, x: T, km: T, kx: T) {
+        T::max_is_top(x, km);
+    }
+}
+
+lemma simd_f32_to_key_all(v: Simd<f32, 4>, r: Simd<u32, 4>)
+    requires r[0] == simd_f32_key_scalar(v[0])
+    requires r[1] == simd_f32_key_scalar(v[1])
+    requires r[2] == simd_f32_key_scalar(v[2])
+    requires r[3] == simd_f32_key_scalar(v[3])
+    ensures forall i in 0..4usize { r[i] == simd_f32_key_scalar(v[i]) }
+{
+    let mut j: usize = 0;
+    while j < 4
+        invariant j <= 4
+        invariant forall q in 0..j { r[q] == simd_f32_key_scalar(v[q]) }
+        decreases 4 - j
+    {
+        if j == 0 {
+            assert r[0] == simd_f32_key_scalar(v[0]) by {};
+        } else if j == 1 {
+            assert r[1] == simd_f32_key_scalar(v[1]) by {};
+        } else if j == 2 {
+            assert r[2] == simd_f32_key_scalar(v[2]) by {};
+        } else {
+            assert r[3] == simd_f32_key_scalar(v[3]) by {};
+        }
+        j += 1;
+    }
+}
+
+lemma simd_f32_from_key_all(k: Simd<u32, 4>, r: Simd<f32, 4>)
+    requires simd_f32_key_scalar(r[0]) == k[0]
+    requires simd_f32_key_scalar(r[1]) == k[1]
+    requires simd_f32_key_scalar(r[2]) == k[2]
+    requires simd_f32_key_scalar(r[3]) == k[3]
+    ensures forall i in 0..4usize { simd_f32_key_scalar(r[i]) == k[i] }
+{
+    let mut j: usize = 0;
+    while j < 4
+        invariant j <= 4
+        invariant forall q in 0..j { simd_f32_key_scalar(r[q]) == k[q] }
+        decreases 4 - j
+    {
+        if j == 0 {
+            assert simd_f32_key_scalar(r[0]) == k[0] by {};
+        } else if j == 1 {
+            assert simd_f32_key_scalar(r[1]) == k[1] by {};
+        } else if j == 2 {
+            assert simd_f32_key_scalar(r[2]) == k[2] by {};
+        } else {
+            assert simd_f32_key_scalar(r[3]) == k[3] by {};
+        }
+        j += 1;
+    }
+}
+
+lemma simd_f64_to_key_all(v: Simd<f64, 2>, r: Simd<u64, 2>)
+    requires r[0] == simd_f64_key_scalar(v[0]) && r[1] == simd_f64_key_scalar(v[1])
+    ensures forall i in 0..2usize { r[i] == simd_f64_key_scalar(v[i]) }
+{
+    let mut j: usize = 0;
+    while j < 2
+        invariant j <= 2
+        invariant forall q in 0..j { r[q] == simd_f64_key_scalar(v[q]) }
+        decreases 2 - j
+    {
+        if j == 0 {
+            assert r[0] == simd_f64_key_scalar(v[0]) by {};
+        } else {
+            assert r[1] == simd_f64_key_scalar(v[1]) by {};
+        }
+        j += 1;
+    }
+}
+
+lemma simd_f64_from_key_all(k: Simd<u64, 2>, r: Simd<f64, 2>)
+    requires simd_f64_key_scalar(r[0]) == k[0] && simd_f64_key_scalar(r[1]) == k[1]
+    ensures forall i in 0..2usize { simd_f64_key_scalar(r[i]) == k[i] }
+{
+    let mut j: usize = 0;
+    while j < 2
+        invariant j <= 2
+        invariant forall q in 0..j { simd_f64_key_scalar(r[q]) == k[q] }
+        decreases 2 - j
+    {
+        if j == 0 {
+            assert simd_f64_key_scalar(r[0]) == k[0] by {};
+        } else {
+            assert simd_f64_key_scalar(r[1]) == k[1] by {};
+        }
+        j += 1;
+    }
 }
 
 @derive(Copy)
 struct SimdF32Order {}
 
 extend SimdF32Order as SimdOrder<f32, u32, 4> {
+    spec fn to_key_spec(x: f32) u32 {
+        return simd_f32_key_scalar(x);
+    }
+
+    spec fn key_max_spec() u32 {
+        return u32::MAX;
+    }
+
     @always_inline
     pub const fn to_key(self: Self, x: f32) u32 {
         return simd_f32_key_scalar(x);
+    }
+
+    @always_inline
+    pub const fn from_key(self: Self, k: u32) f32 {
+        return simd_f32_from_key_scalar(k);
     }
 
     @always_inline
@@ -14601,22 +14946,48 @@ extend SimdF32Order as SimdOrder<f32, u32, 4> {
 
     @always_inline
     pub const fn v_to_key(self: Self, v: Simd<f32, 4>) Simd<u32, 4> {
-        return simd_f32_to_key(v);
+        let r = simd_f32_to_key(v);
+        simd_f32_to_key_all(v, r);
+        return r;
     }
 
     @always_inline
     pub const fn v_from_key(self: Self, k: Simd<u32, 4>) Simd<f32, 4> {
-        return simd_f32_from_key(k);
+        let r = simd_f32_from_key(k);
+        simd_f32_from_key_all(k, r);
+        return r;
     }
+
+    lemma key_lt(self: Self, a: f32, b: f32, ka: u32, kb: u32) {}
+
+    lemma key_injective(self: Self, a: f32, b: f32) {
+        assert a.to_bits() == b.to_bits() by {};
+        assert simd_val_eq(f32::from_bits(a.to_bits()), a) && simd_val_eq(f32::from_bits(b.to_bits()), b) by {};
+    }
+
+    lemma key_is_max(self: Self, x: f32, km: u32, kx: u32) {}
 }
 
 @derive(Copy)
 struct SimdF64Order {}
 
 extend SimdF64Order as SimdOrder<f64, u64, 2> {
+    spec fn to_key_spec(x: f64) u64 {
+        return simd_f64_key_scalar(x);
+    }
+
+    spec fn key_max_spec() u64 {
+        return u64::MAX;
+    }
+
     @always_inline
     pub const fn to_key(self: Self, x: f64) u64 {
         return simd_f64_key_scalar(x);
+    }
+
+    @always_inline
+    pub const fn from_key(self: Self, k: u64) f64 {
+        return simd_f64_from_key_scalar(k);
     }
 
     @always_inline
@@ -14626,18 +14997,95 @@ extend SimdF64Order as SimdOrder<f64, u64, 2> {
 
     @always_inline
     pub const fn v_to_key(self: Self, v: Simd<f64, 2>) Simd<u64, 2> {
-        return simd_f64_to_key(v);
+        let r = simd_f64_to_key(v);
+        simd_f64_to_key_all(v, r);
+        return r;
     }
 
     @always_inline
     pub const fn v_from_key(self: Self, k: Simd<u64, 2>) Simd<f64, 2> {
-        return simd_f64_from_key(k);
+        let r = simd_f64_from_key(k);
+        simd_f64_from_key_all(k, r);
+        return r;
+    }
+
+    lemma key_lt(self: Self, a: f64, b: f64, ka: u64, kb: u64) {}
+
+    lemma key_injective(self: Self, a: f64, b: f64) {
+        assert a.to_bits() == b.to_bits() by {};
+        assert simd_val_eq(f64::from_bits(a.to_bits()), a) && simd_val_eq(f64::from_bits(b.to_bits()), b) by {};
+    }
+
+    lemma key_is_max(self: Self, x: f64, km: u64, kx: u64) {}
+}
+
+lemma simd_sorted_vec_found_gt<T: SimdElement + Ord + Copy, K: SimdMax, const N: usize, O: SimdOrder<T, K, N>>(
+    s: Seq<T>,
+    lo: usize,
+    hi: usize,
+    i: usize,
+    va: Simd<T, N>,
+    vb: Simd<T, N>,
+    a: Simd<K, N>,
+    b: Simd<K, N>,
+    gt: Mask<N>,
+    ord: O,
+)
+    requires lo <= i && i <= hi && hi - i > N && hi <= s.len() as usize
+    requires forall j in 0..N { va[j] == s[(i + j) as int] && vb[j] == s[(i + 1 + j) as int] }
+    requires forall j in 0..N { a[j] == O::to_key_spec(va[j]) && b[j] == O::to_key_spec(vb[j]) }
+    requires forall j in 0..N { gt.get(j) == K::less(&b[j], &a[j]) }
+    requires exists j in 0..N { gt.get(j) }
+    ensures !seq_sorted_range::<T, OrdLess<T>>(s, lo as int, hi as int)
+{
+    let mut j: usize = 0;
+    while j < N
+        invariant j <= N
+        invariant forall t in 0..j { !gt.get(t) }
+        decreases N - j
+    {
+        if gt.get(j) {
+            ord.key_lt(vb[j], va[j], b[j], a[j]);
+            seq_sorted_range_not_at::<T>(s, lo as int, hi as int, (i + j) as int);
+            return;
+        }
+        j += 1;
+    }
+}
+
+lemma simd_sorted_vec_step<T: SimdElement + Ord + Copy, K: SimdMax, const N: usize, O: SimdOrder<T, K, N>>(
+    s: Seq<T>,
+    lo: usize,
+    hi: usize,
+    i: usize,
+    va: Simd<T, N>,
+    vb: Simd<T, N>,
+    a: Simd<K, N>,
+    b: Simd<K, N>,
+    gt: Mask<N>,
+    ord: O,
+)
+    requires lo <= i && i <= hi && hi - i > N && hi <= s.len() as usize
+    requires forall q in lo as int..i as int { !T::less(&s[q + 1], &s[q]) }
+    requires forall j in 0..N { va[j] == s[(i + j) as int] && vb[j] == s[(i + 1 + j) as int] }
+    requires forall j in 0..N { a[j] == O::to_key_spec(va[j]) && b[j] == O::to_key_spec(vb[j]) }
+    requires forall j in 0..N { gt.get(j) == K::less(&b[j], &a[j]) }
+    requires forall j in 0..N { !gt.get(j) }
+    ensures forall q in lo as int..(i + N) as int { !T::less(&s[q + 1], &s[q]) }
+{
+    let mut j: usize = 0;
+    while j < N
+        invariant j <= N
+        invariant forall q in lo as int..(i + j) as int { !T::less(&s[q + 1], &s[q]) }
+        decreases N - j
+    {
+        ord.key_lt(vb[j], va[j], b[j], a[j]);
+        j += 1;
     }
 }
 
 // Vectorized sortedness check over `v[lo..hi)` for any `SimdOrder`.
-@trusted
-const fn simd_is_sorted_vec<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, const N: usize, O: SimdOrder<T, K, N>>(
+const fn simd_is_sorted_vec<T: SimdElement + Ord + Copy, K: SimdMax, const N: usize, O: SimdOrder<T, K, N>>(
     v: []T,
     lo: usize,
     hi: usize,
@@ -14648,31 +15096,50 @@ const fn simd_is_sorted_vec<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy
     panics if false
 {
     let mut i = lo;
-    while i.wrapping_add(N) < hi {
-        let a = ord.v_to_key(unsafe load_unaligned::<T, N>(v.ptr + i));
-        let b = ord.v_to_key(unsafe load_unaligned::<T, N>(v.ptr + i.wrapping_add(1)));
-        if a.greater_than(b).any() {
+    while hi - i > N
+        invariant lo <= i && i <= hi
+        invariant forall q in lo as int..i as int { !T::less(&v.view()[q + 1], &v.view()[q]) }
+        decreases hi - i
+    {
+        let va = unsafe load_unaligned::<T, N>(v.ptr + i);
+        let vb = unsafe load_unaligned::<T, N>(v.ptr + i + 1);
+        let a = ord.v_to_key(va);
+        let b = ord.v_to_key(vb);
+        let gt = a.greater_than(b);
+        if gt.any() {
+            simd_sorted_vec_found_gt(v.view(), lo, hi, i, va, vb, a, b, gt, ord);
             return false;
         }
-        i = i.wrapping_add(N);
+        simd_sorted_vec_step(v.view(), lo, hi, i, va, vb, a, b, gt, ord);
+        i += N;
     }
-    while i.wrapping_add(1) < hi {
-        if ord.to_key(unsafe v.ptr[i]) > ord.to_key(unsafe v.ptr[i.wrapping_add(1)]) {
+    while hi - i > 1
+        invariant lo <= i && i <= hi
+        invariant forall q in lo as int..i as int { !T::less(&v.view()[q + 1], &v.view()[q]) }
+        decreases hi - i
+    {
+        let a = unsafe v.ptr[i];
+        let b = unsafe v.ptr[i + 1];
+        let ka = ord.to_key(a);
+        let kb = ord.to_key(b);
+        ord.key_lt(b, a, kb, ka);
+        if ka > kb {
+            seq_sorted_range_not_at::<T>(v.view(), lo as int, hi as int, i as int);
             return false;
         }
-        i = i.wrapping_add(1);
+        i += 1;
     }
+    seq_sorted_range_from_adj::<T>(v.view(), lo as int, hi as int);
     return true;
 }
 
-@trusted
 @always_inline
-const fn simd_is_sorted_mut_vec<
-    T: SimdElement + Ord + Copy,
-    K: SimdInt + Ord + Copy,
-    const N: usize,
-    O: SimdOrder<T, K, N>
->(v: []mut T, lo: usize, hi: usize, ord: O) bool
+const fn simd_is_sorted_mut_vec<T: SimdElement + Ord + Copy, K: SimdMax, const N: usize, O: SimdOrder<T, K, N>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+) bool
     requires lo <= hi && hi <= v.len()
     ensures |r| v.view() == old(v.view()) && r == seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
     panics if false
@@ -14680,39 +15147,1178 @@ const fn simd_is_sorted_mut_vec<
     return simd_is_sorted_vec::<T, K, N, O>(unsafe Slice::<T> { ptr: v.ptr, len: v.len }, lo, hi, ord);
 }
 
+// --- Shared 0-1 bitonic sorting network & permutation proof helpers ---
+
+spec fn simd_seq_rec<K: SimdElement, const N: usize>(v: Simd<K, N>, k: int) Seq<K>
+    requires 0 <= k && k <= N as int
+    decreases k
+{
+    if k <= 0 {
+        return Seq::<K>::empty();
+    }
+    return simd_seq_rec(v, k - 1).push(v[(k - 1) as usize]);
+}
+
+spec fn simd_seq<K: SimdElement, const N: usize>(v: Simd<K, N>) Seq<K> {
+    return simd_seq_rec(v, N as int);
+}
+
+lemma simd_seq_props<K: SimdElement, const N: usize>(v: Simd<K, N>)
+    ensures simd_seq(v).len() == N as int
+    ensures forall i in 0..N as int { simd_seq(v)[i] == v[i as usize] }
+{
+    let mut k: int = 0;
+    while k < N as int
+        invariant 0 <= k && k <= N as int
+        invariant simd_seq_rec(v, k).len() == k
+        invariant forall i in 0..k { simd_seq_rec(v, k)[i] == v[i as usize] }
+        decreases N as int - k
+    {
+        assert simd_seq_rec(v, k + 1) == simd_seq_rec(v, k).push(v[k as usize]) by {};
+        k += 1;
+    }
+}
+
+spec fn seq_cx_pair<K: Ord>(a: Seq<K>, b: Seq<K>, lo: Seq<K>, hi: Seq<K>) bool {
+    return a.len() == b.len() && lo.len() == a.len() && hi.len() == a.len() && forall i in 0..a.len() as int {
+        lo[i] == a[i] && hi[i] == b[i] && !K::less(&b[i], &a[i]) || lo[i] == b[i] && hi[i] == a[i] && !K::less(
+            &a[i],
+            &b[i],
+        )
+    };
+}
+
+lemma simd_minmax_cx<K: SimdMax, const N: usize>(a: Simd<K, N>, b: Simd<K, N>, lo: Simd<K, N>, hi: Simd<K, N>)
+    requires forall i in 0..N {
+        lo[i] == if K::less(&a[i], &b[i]) {
+            a[i]
+        } else {
+            b[i]
+        } && hi[i] == if K::less(&a[i], &b[i]) {
+            b[i]
+        } else {
+            a[i]
+        }
+    }
+    ensures seq_cx_pair(simd_seq(a), simd_seq(b), simd_seq(lo), simd_seq(hi))
+{
+    simd_seq_props(a);
+    simd_seq_props(b);
+    simd_seq_props(lo);
+    simd_seq_props(hi);
+    let mut i: int = 0;
+    while i < N as int
+        invariant 0 <= i && i <= N as int
+        invariant forall q in 0..i {
+            simd_seq(lo)[q] == simd_seq(a)[q] && simd_seq(hi)[q] == simd_seq(b)[q] && !K::less(
+                &simd_seq(b)[q],
+                &simd_seq(a)[q],
+            ) || simd_seq(lo)[q] == simd_seq(b)[q] && simd_seq(hi)[q] == simd_seq(a)[q] && !K::less(
+                &simd_seq(a)[q],
+                &simd_seq(b)[q],
+            )
+        }
+        decreases N as int - i
+    {
+        let ai = a[i as usize];
+        let bi = b[i as usize];
+        if K::less(&ai, &bi) {
+            K::less_irrefl(&ai);
+            if K::less(&bi, &ai) {
+                K::less_trans(&ai, &bi, &ai);
+            }
+        }
+        i += 1;
+    }
+}
+
+lemma seq_cx_pair_concat<K: Ord>(
+    a1: Seq<K>,
+    a2: Seq<K>,
+    b1: Seq<K>,
+    b2: Seq<K>,
+    lo1: Seq<K>,
+    lo2: Seq<K>,
+    hi1: Seq<K>,
+    hi2: Seq<K>,
+)
+    requires seq_cx_pair(a1, b1, lo1, hi1) && seq_cx_pair(a2, b2, lo2, hi2)
+    ensures seq_cx_pair(a1.concat(a2), b1.concat(b2), lo1.concat(lo2), hi1.concat(hi2))
+{
+    let n1 = a1.len() as int;
+    let n = n1 + a2.len() as int;
+    let a = a1.concat(a2);
+    let b = b1.concat(b2);
+    let lo = lo1.concat(lo2);
+    let hi = hi1.concat(hi2);
+    let mut i: int = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant forall q in 0..i {
+            lo[q] == a[q] && hi[q] == b[q] && !K::less(&b[q], &a[q]) || lo[q] == b[q] && hi[q] == a[q] && !K::less(
+                &a[q],
+                &b[q],
+            )
+        }
+        decreases n - i
+    {
+        if i < n1 {
+            assert a[i] == a1[i] && b[i] == b1[i] && lo[i] == lo1[i] && hi[i] == hi1[i] by {};
+        } else {
+            assert a[i] == a2[i - n1] && b[i] == b2[i - n1] && lo[i] == lo2[i - n1] && hi[i] == hi2[i - n1] by {};
+        }
+        i += 1;
+    }
+}
+
+lemma seq_cx_pair_count<K: Ord>(a: Seq<K>, b: Seq<K>, lo: Seq<K>, hi: Seq<K>, x: K)
+    requires seq_cx_pair(a, b, lo, hi)
+    ensures seq_count(lo, x) + seq_count(hi, x) == seq_count(a, x) + seq_count(b, x)
+    decreases a.len()
+{
+    let n = a.len();
+    if n > 0 {
+        seq_cx_pair_count(a.take(n - 1), b.take(n - 1), lo.take(n - 1), hi.take(n - 1), x);
+    }
+}
+
+lemma seq_cx_pair_perm<K: Ord>(a: Seq<K>, b: Seq<K>, lo: Seq<K>, hi: Seq<K>)
+    requires seq_cx_pair(a, b, lo, hi)
+    ensures seq_perm(lo.concat(hi), a.concat(b))
+{
+    let l = lo.concat(hi);
+    let r = a.concat(b);
+    let n = l.len();
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n
+        invariant forall q in 0..k {
+            seq_count(l, l[q]) == seq_count(r, l[q]) && seq_count(l, r[q]) == seq_count(r, r[q])
+        }
+        decreases n - k
+    {
+        seq_count_concat(lo, hi, l[k]);
+        seq_count_concat(a, b, l[k]);
+        seq_cx_pair_count(a, b, lo, hi, l[k]);
+        seq_count_concat(lo, hi, r[k]);
+        seq_count_concat(a, b, r[k]);
+        seq_cx_pair_count(a, b, lo, hi, r[k]);
+        k += 1;
+    }
+    seq_perm_intro(l, r);
+}
+
+spec fn seq_is_rev<K>(r: Seq<K>, s: Seq<K>) bool {
+    return r.len() == s.len() && forall i in 0..s.len() as int { r[i] == s[s.len() - 1 - i] };
+}
+
+lemma seq_is_rev_concat<K>(r1: Seq<K>, r2: Seq<K>, s1: Seq<K>, s2: Seq<K>)
+    requires seq_is_rev(r1, s2) && seq_is_rev(r2, s1)
+    ensures seq_is_rev(r1.concat(r2), s1.concat(s2))
+{
+    let n1 = s1.len() as int;
+    let n2 = s2.len() as int;
+    let r = r1.concat(r2);
+    let s = s1.concat(s2);
+    let mut i: int = 0;
+    while i < n1 + n2
+        invariant 0 <= i && i <= n1 + n2
+        invariant forall q in 0..i { r[q] == s[n1 + n2 - 1 - q] }
+        decreases n1 + n2 - i
+    {
+        if i < n2 {
+            assert r[i] == r1[i] && r1[i] == s2[n2 - 1 - i] && s[n1 + n2 - 1 - i] == s2[n2 - 1 - i] by {};
+        } else {
+            assert r[i] == r2[i - n2] && r2[i - n2] == s1[n1 - 1 - (i - n2)] && s[n1 + n2 - 1 - i] == s1[n1 + n2 - 1 - i] by {};
+        }
+        i += 1;
+    }
+}
+
+lemma seq_rev_count<K>(r: Seq<K>, s: Seq<K>, x: K)
+    requires seq_is_rev(r, s)
+    ensures seq_count(r, x) == seq_count(s, x)
+    decreases s.len()
+{
+    let n = s.len();
+    if n > 0 {
+        let r0 = r.take(n - 1);
+        let s1 = s.skip(1);
+        assert seq_is_rev(r0, s1) by {};
+        seq_rev_count(r0, s1, x);
+        let h = s.take(1);
+        assert s == h.concat(s1) by {};
+        seq_count_concat(h, s1, x);
+        assert h == Seq::<K>::empty().push(s[0]) by {};
+        seq_count_push(Seq::<K>::empty(), s[0], x);
+        assert r[n - 1] == s[0] by {};
+    }
+}
+
+lemma seq_rev_perm<K>(r: Seq<K>, s: Seq<K>)
+    requires seq_is_rev(r, s)
+    ensures seq_perm(r, s)
+{
+    let n = s.len();
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n
+        invariant forall q in 0..k {
+            seq_count(r, r[q]) == seq_count(s, r[q]) && seq_count(r, s[q]) == seq_count(s, s[q])
+        }
+        decreases n - k
+    {
+        seq_rev_count(r, s, r[k]);
+        seq_rev_count(r, s, s[k]);
+        k += 1;
+    }
+    seq_perm_intro(r, s);
+}
+
+lemma seq_perm_concat<K>(a1: Seq<K>, a2: Seq<K>, b1: Seq<K>, b2: Seq<K>)
+    requires seq_perm(a1, b1) && seq_perm(a2, b2)
+    ensures seq_perm(a1.concat(a2), b1.concat(b2))
+{
+    seq_perm_len(a1, b1);
+    seq_perm_len(a2, b2);
+    let a = a1.concat(a2);
+    let b = b1.concat(b2);
+    let n = a.len();
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n
+        invariant forall q in 0..k {
+            seq_count(a, a[q]) == seq_count(b, a[q]) && seq_count(a, b[q]) == seq_count(b, b[q])
+        }
+        decreases n - k
+    {
+        seq_count_concat(a1, a2, a[k]);
+        seq_count_concat(b1, b2, a[k]);
+        seq_perm_count(a1, b1, a[k]);
+        seq_perm_count(a2, b2, a[k]);
+        seq_count_concat(a1, a2, b[k]);
+        seq_count_concat(b1, b2, b[k]);
+        seq_perm_count(a1, b1, b[k]);
+        seq_perm_count(a2, b2, b[k]);
+        k += 1;
+    }
+    seq_perm_intro(a, b);
+}
+
+lemma ord_le_lt<K: Ord>(a: &K, b: &K, c: &K)
+    requires !K::less(b, a) && K::less(b, c)
+    ensures K::less(a, c)
+{
+    K::less_total(a, b);
+    if K::less(a, b) {
+        K::less_trans(a, b, c);
+    } else {
+        K::less_equiv(a, b, c);
+    }
+}
+
+spec fn bit_first_ne_rem<K: Ord>(s: Seq<K>, t: K, val: bool, rem: nat) nat
+    decreases rem
+{
+    if rem == 0 || rem > s.len() {
+        return s.len();
+    }
+    let i = s.len() - rem;
+    if K::less(&s[i], &t) != val {
+        return i;
+    }
+    return bit_first_ne_rem(s, t, val, rem - 1);
+}
+
+lemma bit_first_ne_spec<K: Ord>(s: Seq<K>, t: K, val: bool, rem: nat)
+    requires rem <= s.len()
+    ensures s.len() - rem <= bit_first_ne_rem(s, t, val, rem) && bit_first_ne_rem(s, t, val, rem) <= s.len()
+    ensures forall j in s.len() - rem..bit_first_ne_rem(s, t, val, rem) { K::less(&s[j], &t) == val }
+    ensures bit_first_ne_rem(s, t, val, rem) < s.len() ==> K::less(&s[bit_first_ne_rem(s, t, val, rem)], &t) != val
+    decreases rem
+{
+    if rem > 0 && K::less(&s[s.len() - rem], &t) == val {
+        bit_first_ne_spec(s, t, val, rem - 1);
+    }
+}
+
+spec fn bit_in<K: Ord>(s: Seq<K>, t: K) bool {
+    return s.len() == 0 || !K::less(&s[0], &t);
+}
+
+spec fn bit_p<K: Ord>(s: Seq<K>, t: K) int {
+    if s.len() == 0 {
+        return 0;
+    }
+    return bit_first_ne_rem(s, t, K::less(&s[0], &t), s.len());
+}
+
+spec fn bit_q<K: Ord>(s: Seq<K>, t: K) int {
+    if s.len() == 0 {
+        return 0;
+    }
+    let b0 = K::less(&s[0], &t);
+    let p = bit_first_ne_rem(s, t, b0, s.len());
+    let rem: nat = if p <= s.len() {
+        s.len() - p
+    } else {
+        0
+    };
+    return bit_first_ne_rem(s, t, !b0, rem);
+}
+
+spec fn seq_bitonic_w<K: Ord>(s: Seq<K>, t: K, p: int, q: int, inner: bool) bool {
+    let n = s.len() as int;
+    return 0 <= p && p <= q && q <= n && (inner && forall i in 0..n { K::less(&s[i], &t) == (p <= i && i < q) } || !inner && forall i in 0..n {
+        K::less(&s[i], &t) == (i < p || q <= i)
+    });
+}
+
+spec fn seq_bitonic_at<K: Ord>(s: Seq<K>, t: K) bool {
+    return seq_bitonic_w(s, t, bit_p(s, t), bit_q(s, t), bit_in(s, t));
+}
+
+lemma seq_bitonic_canon<K: Ord>(s: Seq<K>, t: K, p0: int, q0: int, inner0: bool)
+    requires seq_bitonic_w(s, t, p0, q0, inner0)
+    ensures seq_bitonic_at(s, t)
+{
+    let n = s.len() as int;
+    if n == 0 {
+        return;
+    }
+    let b0 = K::less(&s[0], &t);
+    let p = bit_p(s, t);
+    let q = bit_q(s, t);
+    bit_first_ne_spec(s, t, b0, s.len());
+    bit_first_ne_spec(s, t, !b0, (n - p) as nat);
+    if q < n {
+        assert 0 < p && p < q && q < n by {};
+        assert K::less(&s[0], &t) == b0 && K::less(&s[p], &t) != b0 && K::less(&s[q], &t) == b0 by {};
+        let mut j = q;
+        while j < n
+            invariant q <= j && j <= n
+            invariant forall k in q..j { K::less(&s[k], &t) == b0 }
+            decreases n - j
+        {
+            if inner0 {
+                if !b0 {
+                    assert 0 < p0 && p0 <= p && p < q0 && q0 <= q by {};
+                } else {
+                    assert p0 == 0 && q0 <= p && q >= q0 by {};
+                }
+            } else {
+                if b0 {
+                    assert 0 < p0 && p0 <= p && p < q0 && q0 <= q by {};
+                } else {
+                    assert p0 == 0 && q0 <= p && q >= q0 by {};
+                }
+            }
+            j += 1;
+        }
+    }
+}
+
+spec fn seq_count_lt<K: Ord>(s: Seq<K>, t: K) int
+    decreases s.len()
+{
+    if s.len() == 0 {
+        return 0;
+    }
+    let last = s[s.len() - 1];
+    return seq_count_lt(s.take(s.len() - 1), t) + if K::less(&last, &t) {
+        1
+    } else {
+        0
+    };
+}
+
+lemma seq_sorted_lt_prefix<K: Ord>(a: Seq<K>, t: K)
+    requires seq_sorted(a)
+    ensures 0 <= seq_count_lt(a, t) && seq_count_lt(a, t) <= a.len() as int
+    ensures forall i in 0..a.len() as int { K::less(&a[i], &t) == i < seq_count_lt(a, t) }
+    decreases a.len()
+{
+    let n = a.len() as int;
+    if n == 0 {
+        return;
+    }
+    let a0 = a.take(n - 1);
+    seq_sorted_lt_prefix(a0, t);
+    let p0 = seq_count_lt(a0, t);
+    if K::less(&a[n - 1], &t) {
+        if p0 < n - 1 {
+            seq_sorted_pair(a, p0, n - 1);
+            ord_le_lt(&a[p0], &a[n - 1], &t);
+            assert a0[p0] == a[p0] by {};
+        }
+        assert p0 == n - 1 by {};
+    }
+    let mut i: int = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant forall q in 0..i { K::less(&a[q], &t) == q < seq_count_lt(a, t) }
+        decreases n - i
+    {
+        if i < n - 1 {
+            assert a0[i] == a[i] by {};
+        }
+        i += 1;
+    }
+}
+
+lemma bitonic_from_sorted_rev<K: Ord>(a: Seq<K>, b: Seq<K>, rb: Seq<K>, t: K)
+    requires seq_sorted(a) && seq_sorted(b) && seq_is_rev(rb, b)
+    ensures seq_bitonic_at(a.concat(rb), t)
+{
+    let na = a.len() as int;
+    let nb = b.len() as int;
+    seq_sorted_lt_prefix(a, t);
+    seq_sorted_lt_prefix(b, t);
+    let p = seq_count_lt(a, t);
+    let r = seq_count_lt(b, t);
+    let s = a.concat(rb);
+    let q = na + nb - r;
+    let mut k: int = 0;
+    while k < na + nb
+        invariant 0 <= k && k <= na + nb
+        invariant forall j in 0..k { K::less(&s[j], &t) == (j < p || q <= j) }
+        decreases na + nb - k
+    {
+        if k < na {
+            assert s[k] == a[k] && k < q by {};
+            assert K::less(&a[k], &t) == k < p by {};
+            assert K::less(&s[k], &t) == (k < p || q <= k) by {};
+        } else {
+            let bi = nb - 1 - (k - na);
+            assert 0 <= bi && bi < nb && s[k] == rb[k - na] && rb[k - na] == b[bi] && !(k < p) && bi < r == q <= k by {};
+            assert K::less(&b[bi], &t) == bi < r by {};
+            assert K::less(&s[k], &t) == (k < p || q <= k) by {};
+        }
+        k += 1;
+    }
+    seq_bitonic_canon(s, t, p, q, false);
+}
+
+lemma bitonic_half_clean_lanes<K: Ord>(a: Seq<K>, b: Seq<K>, lo: Seq<K>, hi: Seq<K>, t: K)
+    requires seq_cx_pair(a, b, lo, hi)
+    ensures forall i in 0..a.len() as int {
+        K::less(&lo[i], &t) == (K::less(&a.concat(b)[i], &t) || K::less(&a.concat(b)[a.len() as int + i], &t)) && K::less(
+            &hi[i],
+            &t,
+        ) == (K::less(&a.concat(b)[i], &t) && K::less(&a.concat(b)[a.len() as int + i], &t))
+    }
+{
+    let m = a.len() as int;
+    let s = a.concat(b);
+    let mut i: int = 0;
+    while i < m
+        invariant 0 <= i && i <= m
+        invariant forall j in 0..i {
+            K::less(&lo[j], &t) == (K::less(&s[j], &t) || K::less(&s[m + j], &t)) && K::less(&hi[j], &t) == (K::less(
+                &s[j],
+                &t,
+            ) && K::less(&s[m + j], &t))
+        }
+        decreases m - i
+    {
+        assert s[i] == a[i] && s[m + i] == b[i] by {};
+        if lo[i] == a[i] && hi[i] == b[i] && !K::less(&b[i], &a[i]) {
+            if K::less(&b[i], &t) {
+                ord_le_lt(&a[i], &b[i], &t);
+            }
+        } else {
+            assert lo[i] == b[i] && hi[i] == a[i] && !K::less(&a[i], &b[i]) by {};
+            if K::less(&a[i], &t) {
+                ord_le_lt(&b[i], &a[i], &t);
+            }
+        }
+        i += 1;
+    }
+}
+
+lemma bitonic_half_clean<K: Ord>(a: Seq<K>, b: Seq<K>, lo: Seq<K>, hi: Seq<K>, t: K)
+    requires seq_cx_pair(a, b, lo, hi) && seq_bitonic_at(a.concat(b), t)
+    ensures seq_bitonic_at(lo, t) && seq_bitonic_at(hi, t)
+    ensures forall i in 0..lo.len() as int { K::less(&lo[i], &t) } || forall i in 0..hi.len() as int {
+        !K::less(&hi[i], &t)
+    }
+{
+    let m = a.len() as int;
+    let s = a.concat(b);
+    let p0 = bit_p(s, t);
+    let q0 = bit_q(s, t);
+    let inner = bit_in(s, t);
+    bitonic_half_clean_lanes(a, b, lo, hi, t);
+    if inner {
+        if q0 <= m {
+            assert forall i in 0..m {
+                K::less(&lo[i], &t) == (p0 <= i && i < q0) && K::less(&hi[i], &t) == (0 <= i && i < 0)
+            } by {};
+            seq_bitonic_canon(lo, t, p0, q0, true);
+            seq_bitonic_canon(hi, t, 0, 0, true);
+        } else if p0 >= m {
+            assert forall i in 0..m {
+                K::less(&lo[i], &t) == (p0 - m <= i && i < q0 - m) && K::less(&hi[i], &t) == (0 <= i && i < 0)
+            } by {};
+            seq_bitonic_canon(lo, t, p0 - m, q0 - m, true);
+            seq_bitonic_canon(hi, t, 0, 0, true);
+        } else if q0 - m <= p0 {
+            assert forall i in 0..m {
+                K::less(&lo[i], &t) == (i < q0 - m || p0 <= i) && K::less(&hi[i], &t) == (0 <= i && i < 0)
+            } by {};
+            seq_bitonic_canon(lo, t, q0 - m, p0, false);
+            seq_bitonic_canon(hi, t, 0, 0, true);
+        } else {
+            assert forall i in 0..m {
+                K::less(&lo[i], &t) == (0 <= i && i < m) && K::less(&hi[i], &t) == (p0 <= i && i < q0 - m)
+            } by {};
+            seq_bitonic_canon(lo, t, 0, m, true);
+            seq_bitonic_canon(hi, t, p0, q0 - m, true);
+        }
+    } else {
+        if q0 <= m {
+            assert forall i in 0..m {
+                K::less(&lo[i], &t) == (0 <= i && i < m) && K::less(&hi[i], &t) == (i < p0 || q0 <= i)
+            } by {};
+            seq_bitonic_canon(lo, t, 0, m, true);
+            seq_bitonic_canon(hi, t, p0, q0, false);
+        } else if p0 >= m {
+            assert forall i in 0..m {
+                K::less(&lo[i], &t) == (0 <= i && i < m) && K::less(&hi[i], &t) == (i < p0 - m || q0 - m <= i)
+            } by {};
+            seq_bitonic_canon(lo, t, 0, m, true);
+            seq_bitonic_canon(hi, t, p0 - m, q0 - m, false);
+        } else if p0 <= q0 - m {
+            assert forall i in 0..m {
+                K::less(&lo[i], &t) == (i < p0 || q0 - m <= i) && K::less(&hi[i], &t) == (0 <= i && i < 0)
+            } by {};
+            seq_bitonic_canon(lo, t, p0, q0 - m, false);
+            seq_bitonic_canon(hi, t, 0, 0, true);
+        } else {
+            assert forall i in 0..m {
+                K::less(&lo[i], &t) == (0 <= i && i < m) && K::less(&hi[i], &t) == (q0 - m <= i && i < p0)
+            } by {};
+            seq_bitonic_canon(lo, t, 0, m, true);
+            seq_bitonic_canon(hi, t, q0 - m, p0, true);
+        }
+    }
+}
+
+lemma bitonic_half_le_at<K: Ord>(a: Seq<K>, b: Seq<K>, lo: Seq<K>, hi: Seq<K>, idx: int)
+    requires seq_cx_pair(a, b, lo, hi) && 0 <= idx && idx < lo.len() as int
+    requires seq_bitonic_at(a.concat(b), lo[idx])
+    ensures forall j in 0..hi.len() as int { !K::less(&hi[j], &lo[idx]) }
+{
+    bitonic_half_clean(a, b, lo, hi, lo[idx]);
+    K::less_irrefl(&lo[idx]);
+}
+
+lemma bitonic_half_le_from_sorted<K: Ord>(sa: Seq<K>, sb: Seq<K>, srb: Seq<K>, lo: Seq<K>, hi: Seq<K>)
+    requires seq_sorted(sa) && seq_sorted(sb) && seq_is_rev(srb, sb) && seq_cx_pair(sa, srb, lo, hi)
+    ensures forall p in 0..lo.len() as int { forall j in 0..hi.len() as int { !K::less(&hi[j], &lo[p]) } }
+{
+    let m = lo.len() as int;
+    let mut k: int = 0;
+    while k < m
+        invariant 0 <= k && k <= m
+        invariant forall p in 0..k { forall j in 0..m { !K::less(&hi[j], &lo[p]) } }
+        decreases m - k
+    {
+        bitonic_from_sorted_rev(sa, sb, srb, lo[k]);
+        bitonic_half_le_at(sa, srb, lo, hi, k);
+        k += 1;
+    }
+}
+
+lemma bitonic_half_le_from_lvl1<K: Ord>(
+    top_a: Seq<K>,
+    top_b: Seq<K>,
+    top_rb: Seq<K>,
+    top_lo: Seq<K>,
+    top_hi: Seq<K>,
+    is_lo: bool,
+    a: Seq<K>,
+    b: Seq<K>,
+    lo: Seq<K>,
+    hi: Seq<K>,
+)
+    requires seq_sorted(top_a) && seq_sorted(top_b) && seq_is_rev(top_rb, top_b)
+    requires seq_cx_pair(top_a, top_rb, top_lo, top_hi)
+    requires if is_lo {
+        top_lo == a.concat(b)
+    } else {
+        top_hi == a.concat(b)
+    }
+    requires seq_cx_pair(a, b, lo, hi)
+    ensures forall p in 0..lo.len() as int { forall j in 0..hi.len() as int { !K::less(&hi[j], &lo[p]) } }
+{
+    let m = lo.len() as int;
+    let mut k: int = 0;
+    while k < m
+        invariant 0 <= k && k <= m
+        invariant forall p in 0..k { forall j in 0..m { !K::less(&hi[j], &lo[p]) } }
+        decreases m - k
+    {
+        bitonic_from_sorted_rev(top_a, top_b, top_rb, lo[k]);
+        bitonic_half_clean(top_a, top_rb, top_lo, top_hi, lo[k]);
+        bitonic_half_le_at(a, b, lo, hi, k);
+        k += 1;
+    }
+}
+
+lemma bitonic_half_le_from_lvl2<K: Ord>(
+    top_a: Seq<K>,
+    top_b: Seq<K>,
+    top_rb: Seq<K>,
+    top_lo: Seq<K>,
+    top_hi: Seq<K>,
+    is_lo1: bool,
+    m_a: Seq<K>,
+    m_b: Seq<K>,
+    m_lo: Seq<K>,
+    m_hi: Seq<K>,
+    is_lo2: bool,
+    a: Seq<K>,
+    b: Seq<K>,
+    lo: Seq<K>,
+    hi: Seq<K>,
+)
+    requires seq_sorted(top_a) && seq_sorted(top_b) && seq_is_rev(top_rb, top_b)
+    requires seq_cx_pair(top_a, top_rb, top_lo, top_hi)
+    requires if is_lo1 {
+        top_lo == m_a.concat(m_b)
+    } else {
+        top_hi == m_a.concat(m_b)
+    }
+    requires seq_cx_pair(m_a, m_b, m_lo, m_hi)
+    requires if is_lo2 {
+        m_lo == a.concat(b)
+    } else {
+        m_hi == a.concat(b)
+    }
+    requires seq_cx_pair(a, b, lo, hi)
+    ensures forall p in 0..lo.len() as int { forall j in 0..hi.len() as int { !K::less(&hi[j], &lo[p]) } }
+{
+    let m = lo.len() as int;
+    let mut k: int = 0;
+    while k < m
+        invariant 0 <= k && k <= m
+        invariant forall p in 0..k { forall j in 0..m { !K::less(&hi[j], &lo[p]) } }
+        decreases m - k
+    {
+        bitonic_from_sorted_rev(top_a, top_b, top_rb, lo[k]);
+        bitonic_half_clean(top_a, top_rb, top_lo, top_hi, lo[k]);
+        bitonic_half_clean(m_a, m_b, m_lo, m_hi, lo[k]);
+        bitonic_half_le_at(a, b, lo, hi, k);
+        k += 1;
+    }
+}
+
+lemma bitonic_merge2_lemma<K: Ord>(sa: Seq<K>, sb: Seq<K>, srb: Seq<K>, lo: Seq<K>, hi: Seq<K>, r0: Seq<K>, r1: Seq<K>)
+    requires seq_sorted(sa) && seq_sorted(sb) && seq_is_rev(srb, sb) && seq_cx_pair(sa, srb, lo, hi)
+    requires seq_perm(r0, lo) && seq_sorted(r0) && seq_perm(r1, hi) && seq_sorted(r1)
+    ensures seq_perm(r0.concat(r1), sa.concat(sb)) && seq_sorted(r0.concat(r1))
+{
+    seq_rev_perm(srb, sb);
+    seq_perm_refl(sa);
+    seq_perm_concat(sa, srb, sa, sb);
+    seq_cx_pair_perm(sa, srb, lo, hi);
+    seq_perm_concat(r0, r1, lo, hi);
+    perm_trans_cf(r0.concat(r1), lo.concat(hi), sa.concat(srb));
+    perm_trans_cf(r0.concat(r1), sa.concat(srb), sa.concat(sb));
+    bitonic_half_le_from_sorted(sa, sb, srb, lo, hi);
+    seq_le_across_perms(lo, hi, r0, r1);
+    seq_sorted_concat_le(r0, r1);
+}
+
+lemma bitonic_merge4_lemma<K: Ord>(
+    sa: Seq<K>,
+    sb: Seq<K>,
+    srb: Seq<K>,
+    x0: Seq<K>,
+    x1: Seq<K>,
+    y0: Seq<K>,
+    y1: Seq<K>,
+    u0: Seq<K>,
+    u1: Seq<K>,
+    u2: Seq<K>,
+    u3: Seq<K>,
+    r0: Seq<K>,
+    r1: Seq<K>,
+    r2: Seq<K>,
+    r3: Seq<K>,
+)
+    requires seq_sorted(sa) && seq_sorted(sb) && seq_is_rev(srb, sb)
+    requires seq_cx_pair(sa, srb, x0.concat(x1), y0.concat(y1))
+    requires seq_cx_pair(x0, x1, u0, u1) && seq_cx_pair(y0, y1, u2, u3)
+    requires seq_perm(r0, u0) && seq_sorted(r0) && seq_perm(r1, u1) && seq_sorted(r1)
+    requires seq_perm(r2, u2) && seq_sorted(r2) && seq_perm(r3, u3) && seq_sorted(r3)
+    ensures seq_perm(r0.concat(r1).concat(r2.concat(r3)), sa.concat(sb))
+    ensures seq_sorted(r0.concat(r1).concat(r2.concat(r3)))
+{
+    let sx = x0.concat(x1);
+    let sy = y0.concat(y1);
+    let r01 = r0.concat(r1);
+    let r23 = r2.concat(r3);
+    seq_cx_pair_perm(x0, x1, u0, u1);
+    seq_perm_concat(r0, r1, u0, u1);
+    perm_trans_cf(r01, u0.concat(u1), sx);
+    seq_cx_pair_perm(y0, y1, u2, u3);
+    seq_perm_concat(r2, r3, u2, u3);
+    perm_trans_cf(r23, u2.concat(u3), sy);
+    seq_rev_perm(srb, sb);
+    seq_perm_refl(sa);
+    seq_perm_concat(sa, srb, sa, sb);
+    seq_cx_pair_perm(sa, srb, sx, sy);
+    seq_perm_concat(r01, r23, sx, sy);
+    perm_trans_cf(r01.concat(r23), sx.concat(sy), sa.concat(srb));
+    perm_trans_cf(r01.concat(r23), sa.concat(srb), sa.concat(sb));
+    bitonic_half_le_from_sorted(sa, sb, srb, sx, sy);
+    bitonic_half_le_from_lvl1(sa, sb, srb, sx, sy, true, x0, x1, u0, u1);
+    seq_le_across_perms(u0, u1, r0, r1);
+    seq_sorted_concat_le(r0, r1);
+    bitonic_half_le_from_lvl1(sa, sb, srb, sx, sy, false, y0, y1, u2, u3);
+    seq_le_across_perms(u2, u3, r2, r3);
+    seq_sorted_concat_le(r2, r3);
+    seq_le_across_perms(sx, sy, r01, r23);
+    seq_sorted_concat_le(r01, r23);
+}
+
+lemma bitonic_clean4_from_lvl1<K: Ord>(
+    top_a: Seq<K>,
+    top_b: Seq<K>,
+    top_rb: Seq<K>,
+    top_lo: Seq<K>,
+    top_hi: Seq<K>,
+    is_lo: bool,
+    a0: Seq<K>,
+    a1: Seq<K>,
+    b0: Seq<K>,
+    b1: Seq<K>,
+    p0: Seq<K>,
+    p1: Seq<K>,
+    p2: Seq<K>,
+    p3: Seq<K>,
+    u0: Seq<K>,
+    u1: Seq<K>,
+    u2: Seq<K>,
+    u3: Seq<K>,
+    r0: Seq<K>,
+    r1: Seq<K>,
+    r2: Seq<K>,
+    r3: Seq<K>,
+)
+    requires seq_sorted(top_a) && seq_sorted(top_b) && seq_is_rev(top_rb, top_b)
+    requires seq_cx_pair(top_a, top_rb, top_lo, top_hi)
+    requires if is_lo {
+        top_lo == a0.concat(a1).concat(b0.concat(b1))
+    } else {
+        top_hi == a0.concat(a1).concat(b0.concat(b1))
+    }
+    requires seq_cx_pair(a0.concat(a1), b0.concat(b1), p0.concat(p1), p2.concat(p3))
+    requires seq_cx_pair(p0, p1, u0, u1) && seq_cx_pair(p2, p3, u2, u3)
+    requires seq_perm(r0, u0) && seq_sorted(r0) && seq_perm(r1, u1) && seq_sorted(r1)
+    requires seq_perm(r2, u2) && seq_sorted(r2) && seq_perm(r3, u3) && seq_sorted(r3)
+    ensures seq_perm(r0.concat(r1).concat(r2.concat(r3)), a0.concat(a1).concat(b0.concat(b1)))
+    ensures seq_sorted(r0.concat(r1).concat(r2.concat(r3)))
+{
+    let sa = a0.concat(a1);
+    let sb = b0.concat(b1);
+    let sp01 = p0.concat(p1);
+    let sp23 = p2.concat(p3);
+    let r01 = r0.concat(r1);
+    let r23 = r2.concat(r3);
+    seq_cx_pair_perm(p0, p1, u0, u1);
+    seq_perm_concat(r0, r1, u0, u1);
+    perm_trans_cf(r01, u0.concat(u1), sp01);
+    seq_cx_pair_perm(p2, p3, u2, u3);
+    seq_perm_concat(r2, r3, u2, u3);
+    perm_trans_cf(r23, u2.concat(u3), sp23);
+    seq_cx_pair_perm(sa, sb, sp01, sp23);
+    seq_perm_concat(r01, r23, sp01, sp23);
+    perm_trans_cf(r01.concat(r23), sp01.concat(sp23), sa.concat(sb));
+    bitonic_half_le_from_lvl1(top_a, top_b, top_rb, top_lo, top_hi, is_lo, sa, sb, sp01, sp23);
+    bitonic_half_le_from_lvl2(top_a, top_b, top_rb, top_lo, top_hi, is_lo, sa, sb, sp01, sp23, true, p0, p1, u0, u1);
+    seq_le_across_perms(u0, u1, r0, r1);
+    seq_sorted_concat_le(r0, r1);
+    bitonic_half_le_from_lvl2(top_a, top_b, top_rb, top_lo, top_hi, is_lo, sa, sb, sp01, sp23, false, p2, p3, u2, u3);
+    seq_le_across_perms(u2, u3, r2, r3);
+    seq_sorted_concat_le(r2, r3);
+    seq_le_across_perms(sp01, sp23, r01, r23);
+    seq_sorted_concat_le(r01, r23);
+}
+
+lemma seq_sorted_concat_le<K: Ord>(a: Seq<K>, b: Seq<K>)
+    requires seq_sorted(a) && seq_sorted(b)
+    requires forall i in 0..a.len() as int { forall j in 0..b.len() as int { !K::less(&b[j], &a[i]) } }
+    ensures seq_sorted(a.concat(b))
+{
+    let na = a.len() as int;
+    let nb = b.len() as int;
+    let s = a.concat(b);
+    let mut k: int = 0;
+    while k < na + nb - 1
+        invariant 0 <= k && (na + nb - 1 < 0 || k <= na + nb - 1)
+        invariant forall q in 0..k { !K::less(&s[q + 1], &s[q]) }
+        decreases na + nb - k
+    {
+        if k + 1 < na {
+            assert s[k] == a[k] && s[k + 1] == a[k + 1] by {};
+        } else if k >= na {
+            assert s[k] == b[k - na] && s[k + 1] == b[k + 1 - na] by {};
+        } else {
+            assert s[k] == a[na - 1] && s[k + 1] == b[0] by {};
+        }
+        k += 1;
+    }
+}
+
+lemma seq_le_across_perms<K: Ord>(a0: Seq<K>, b0: Seq<K>, a1: Seq<K>, b1: Seq<K>)
+    requires seq_perm(a1, a0) && seq_perm(b1, b0)
+    requires forall i in 0..a0.len() as int { forall j in 0..b0.len() as int { !K::less(&b0[j], &a0[i]) } }
+    ensures forall i in 0..a1.len() as int { forall j in 0..b1.len() as int { !K::less(&b1[j], &a1[i]) } }
+{
+    let na = a1.len();
+    let nb = b1.len();
+    let mut i: int = 0;
+    while i < na
+        invariant 0 <= i && i <= na
+        invariant forall p in 0..i { forall j in 0..nb { !K::less(&b1[j], &a1[p]) } }
+        decreases na - i
+    {
+        seq_perm_has(a1, a0, i);
+        let mut j: int = 0;
+        while j < nb
+            invariant 0 <= j && j <= nb
+            invariant forall q in 0..j { !K::less(&b1[q], &a1[i]) }
+            decreases nb - j
+        {
+            seq_perm_has(b1, b0, j);
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+lemma seq_count_tail_pad<K>(orig: Seq<K>, padded: Seq<K>, max_k: K)
+    requires orig.len() <= padded.len() && padded.take(orig.len()) == orig
+    requires forall i in orig.len() as int..padded.len() as int { padded[i] == max_k }
+    ensures seq_count(padded, max_k) as int >= padded.len() as int - orig.len() as int
+{
+    let n = orig.len() as int;
+    let m = padded.len() as int;
+    let mut k = n;
+    while k < m
+        invariant n <= k && k <= m
+        invariant seq_count(padded.take(k), max_k) as int >= k - n
+        decreases m - k
+    {
+        assert padded.take(k + 1) == padded.take(k).push(max_k) by {};
+        seq_count_push(padded.take(k), max_k, max_k);
+        k += 1;
+    }
+    assert padded.take(m) == padded by {};
+}
+
+lemma seq_count_zero_of_ne<K>(s: Seq<K>, x: K)
+    requires forall i in 0..s.len() as int { s[i] != x }
+    ensures seq_count(s, x) == 0
+    decreases s.len()
+{
+    if s.len() > 0 {
+        seq_count_zero_of_ne(s.take(s.len() - 1), x);
+    }
+}
+
+lemma seq_sorted_tail_is_max<K: SimdMax>(sorted: Seq<K>, n: int, max_k: K)
+    requires 0 <= n && n <= sorted.len() as int
+    requires seq_sorted(sorted)
+    requires forall i in 0..sorted.len() as int { !K::less(&max_k, &sorted[i]) }
+    requires seq_count(sorted, max_k) as int >= sorted.len() as int - n
+    ensures forall j in n..sorted.len() as int { sorted[j] == max_k }
+{
+    let m = sorted.len() as int;
+    let mut j = n;
+    while j < m
+        invariant n <= j && j <= m
+        invariant forall q in n..j { sorted[q] == max_k }
+        decreases m - j
+    {
+        if K::less(&sorted[j], &max_k) {
+            let pref = sorted.take(j + 1);
+            let mut i: int = 0;
+            while i <= j
+                invariant 0 <= i && i <= j + 1
+                invariant forall q in 0..i { pref[q] != max_k }
+                decreases j + 1 - i
+            {
+                seq_sorted_pair(sorted, i, j);
+                assert pref[i] == sorted[i] by {};
+                i += 1;
+            }
+            seq_count_zero_of_ne(pref, max_k);
+            assert sorted == pref.concat(sorted.skip(j + 1)) by {};
+            seq_count_concat(pref, sorted.skip(j + 1), max_k);
+            seq_count_le_len(sorted.skip(j + 1), max_k);
+            assert false by {};
+        }
+        K::max_antisym(sorted[j], max_k);
+        j += 1;
+    }
+}
+
+lemma seq_sorted_unpad<K: SimdMax>(orig: Seq<K>, padded: Seq<K>, sorted: Seq<K>, max_k: K)
+    requires orig.len() <= padded.len() && padded.take(orig.len()) == orig
+    requires forall i in orig.len() as int..padded.len() as int { padded[i] == max_k }
+    requires forall i in 0..orig.len() as int { !K::less(&max_k, &orig[i]) }
+    requires seq_perm(sorted, padded) && seq_sorted(sorted)
+    ensures seq_perm(sorted.take(orig.len()), orig) && seq_sorted(sorted.take(orig.len()))
+{
+    seq_perm_len(sorted, padded);
+    let n = orig.len() as int;
+    let m = padded.len() as int;
+    let mut i: int = 0;
+    while i < m
+        invariant 0 <= i && i <= m
+        invariant forall q in 0..i { !K::less(&max_k, &sorted[q]) }
+        decreases m - i
+    {
+        seq_perm_has(sorted, padded, i);
+        K::less_irrefl(&max_k);
+        i += 1;
+    }
+    seq_count_tail_pad(orig, padded, max_k);
+    seq_perm_count(sorted, padded, max_k);
+    seq_sorted_tail_is_max(sorted, n, max_k);
+    assert sorted.skip(n) == padded.skip(n) by {};
+    seq_perm_prefix(sorted, padded, n);
+}
+
+lemma simd_val_eq_seq_eq<T>(a: T, b: T)
+    requires simd_val_eq(a, b)
+    ensures a == b
+{
+    assert Seq::<T>::empty().push(a)[0] == Seq::<T>::empty().push(b)[0] by {};
+}
+
+lemma simd_order_count_bijection<T: SimdElement + Ord + Copy, K: SimdMax, const N: usize, O: SimdOrder<T, K, N>>(
+    ord: O,
+    ts: Seq<T>,
+    ks: Seq<K>,
+    x: T,
+)
+    requires ts.len() == ks.len()
+    requires forall i in 0..ts.len() as int { ks[i] == O::to_key_spec(ts[i]) }
+    ensures seq_count(ts, x) == seq_count(ks, O::to_key_spec(x))
+    decreases ts.len()
+{
+    let n = ts.len();
+    if n > 0 {
+        simd_order_count_bijection(ord, ts.take(n - 1), ks.take(n - 1), x);
+        let y = ts[n - 1];
+        if ks[n - 1] == O::to_key_spec(x) {
+            ord.key_injective(y, x);
+            simd_val_eq_seq_eq(y, x);
+            assert y == x by {};
+        }
+    }
+}
+
+lemma simd_order_back_perm_sorted<T: SimdElement + Ord + Copy, K: SimdMax, const N: usize, O: SimdOrder<T, K, N>>(
+    ord: O,
+    orig_t: Seq<T>,
+    orig_k: Seq<K>,
+    sorted_k: Seq<K>,
+    out_t: Seq<T>,
+)
+    requires orig_t.len() == orig_k.len() && sorted_k.len() == orig_t.len() && out_t.len() == orig_t.len()
+    requires forall i in 0..orig_t.len() as int { orig_k[i] == O::to_key_spec(orig_t[i]) }
+    requires forall i in 0..orig_t.len() as int { sorted_k[i] == O::to_key_spec(out_t[i]) }
+    requires seq_perm(sorted_k, orig_k) && seq_sorted(sorted_k)
+    ensures seq_perm(out_t, orig_t) && seq_sorted(out_t)
+{
+    let n = orig_t.len() as int;
+    let mut i: int = 0;
+    while i < n - 1
+        invariant 0 <= i && (n - 1 < 0 || i <= n - 1)
+        invariant forall q in 0..i { !T::less(&out_t[q + 1], &out_t[q]) }
+        decreases n - i
+    {
+        ord.key_lt(out_t[i + 1], out_t[i], sorted_k[i + 1], sorted_k[i]);
+        i += 1;
+    }
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n
+        invariant forall q in 0..k {
+            seq_count(out_t, out_t[q]) == seq_count(orig_t, out_t[q]) && seq_count(out_t, orig_t[q]) == seq_count(
+                orig_t,
+                orig_t[q],
+            )
+        }
+        decreases n - k
+    {
+        simd_order_count_bijection(ord, out_t, sorted_k, out_t[k]);
+        simd_order_count_bijection(ord, orig_t, orig_k, out_t[k]);
+        seq_perm_count(sorted_k, orig_k, O::to_key_spec(out_t[k]));
+        simd_order_count_bijection(ord, out_t, sorted_k, orig_t[k]);
+        simd_order_count_bijection(ord, orig_t, orig_k, orig_t[k]);
+        seq_perm_count(sorted_k, orig_k, O::to_key_spec(orig_t[k]));
+        k += 1;
+    }
+    seq_perm_intro(out_t, orig_t);
+}
+
+lemma seq_sorted_range_from_subrange<T: Ord>(s1: Seq<T>, lo: int, hi: int)
+    requires 0 <= lo && lo <= hi && hi <= s1.len() as int
+    requires seq_sorted(s1.subrange(lo, hi))
+    ensures seq_sorted_range::<T, OrdLess<T>>(s1, lo, hi)
+{
+    let sub = s1.subrange(lo, hi);
+    let mut q = lo;
+    while q < hi - 1
+        invariant lo <= q && (hi - 1 < lo || q <= hi - 1)
+        invariant forall t in lo..q { !T::less(&s1[t + 1], &s1[t]) }
+        decreases hi - q
+    {
+        seq_sorted_pair(sub, q - lo, q - lo + 1);
+        assert sub[q - lo] == s1[q] && sub[q - lo + 1] == s1[q + 1] by {};
+        q += 1;
+    }
+    seq_sorted_range_from_adj::<T>(s1, lo, hi);
+}
+
+lemma seq_subrange_replace_perm_sorted<T: Ord>(s0: Seq<T>, s1: Seq<T>, lo: int, hi: int)
+    requires 0 <= lo && lo <= hi && hi <= s0.len() && s1.len() == s0.len()
+    requires s1.take(lo) == s0.take(lo) && s1.skip(hi) == s0.skip(hi)
+    requires seq_perm(s1.subrange(lo, hi), s0.subrange(lo, hi)) && seq_sorted(s1.subrange(lo, hi))
+    ensures seq_eq_outside(s1, s0, lo, hi)
+    ensures seq_perm(s1, s0)
+    ensures seq_sorted_range::<T, OrdLess<T>>(s1, lo, hi)
+{
+    seq_eq_outside_from_take_skip(s1, s0, lo, hi);
+    assert s1 == s1.take(lo).concat(s1.subrange(lo, hi)).concat(s1.skip(hi)) by {};
+    assert s0 == s0.take(lo).concat(s0.subrange(lo, hi)).concat(s0.skip(hi)) by {};
+    seq_perm_refl(s0.take(lo));
+    seq_perm_refl(s0.skip(hi));
+    seq_perm_concat(s1.take(lo), s1.subrange(lo, hi), s0.take(lo), s0.subrange(lo, hi));
+    seq_perm_concat(
+        s1.take(lo).concat(s1.subrange(lo, hi)),
+        s1.skip(hi),
+        s0.take(lo).concat(s0.subrange(lo, hi)),
+        s0.skip(hi),
+    );
+    seq_sorted_range_from_subrange(s1, lo, hi);
+}
+
 // --- 2-lane (`i64`, `u64`, `f64`) bitonic sorting networks (up to 16 elements in 8 registers) ---
 
 @always_inline
-const fn simd_sort_v2<K: SimdInt>(v: Simd<K, 2>) Simd<K, 2>
+const fn simd_sort_v2<K: SimdMax>(v: Simd<K, 2>) Simd<K, 2>
+    ensures |r| seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r))
     panics if false
 {
     let m1 = Mask::<2>::from_array([false, true]);
     let s1 = swizzle(v, [1, 0]);
-    return m1.choose(v.max(s1), v.min(s1));
+    let r = m1.choose(v.max(s1), v.min(s1));
+    assert seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r)) by {
+        simd_seq_props(v);
+        simd_seq_props(r);
+        let a = Seq::<K>::empty().push(v[0]);
+        let b = Seq::<K>::empty().push(v[1]);
+        let lo = Seq::<K>::empty().push(r[0]);
+        let hi = Seq::<K>::empty().push(r[1]);
+        assert a.concat(b) == simd_seq(v) && lo.concat(hi) == simd_seq(r) by {};
+        if K::less(&v[0], &v[1]) {
+            K::less_irrefl(&v[0]);
+            if K::less(&v[1], &v[0]) {
+                K::less_trans(&v[0], &v[1], &v[0]);
+            }
+            assert r[0] == v[0] && r[1] == v[1] by {};
+        } else if K::less(&v[1], &v[0]) {
+            assert r[0] == v[1] && r[1] == v[0] by {};
+        } else {
+            K::max_antisym(v[0], v[1]);
+            assert r[0] == v[0] && r[1] == v[1] by {};
+        }
+        seq_cx_pair_perm(a, b, lo, hi);
+    };
+    return r;
+}
+
+lemma simd_rev2<K: SimdElement>(b: Simd<K, 2>, rb: Simd<K, 2>)
+    requires rb[0] == b[1] && rb[1] == b[0]
+    ensures seq_is_rev(simd_seq(rb), simd_seq(b))
+{
+    simd_seq_props(b);
+    simd_seq_props(rb);
+    assert simd_seq(rb)[0] == simd_seq(b)[1] && simd_seq(rb)[1] == simd_seq(b)[0] by {};
 }
 
 @always_inline
-const fn simd_merge2_v2<K: SimdInt>(a: Simd<K, 2>, b: Simd<K, 2>) (Simd<K, 2>, Simd<K, 2>)
+const fn simd_merge2_v2<K: SimdMax>(a: Simd<K, 2>, b: Simd<K, 2>) (Simd<K, 2>, Simd<K, 2>)
+    requires seq_sorted(simd_seq(a)) && seq_sorted(simd_seq(b))
+    ensures |r| seq_perm(simd_seq(r.0).concat(simd_seq(r.1)), simd_seq(a).concat(simd_seq(b)))
+    ensures |r| seq_sorted(simd_seq(r.0).concat(simd_seq(r.1)))
     panics if false
 {
     let br = swizzle(b, [1, 0]);
-    return (simd_sort_v2(a.min(br)), simd_sort_v2(a.max(br)));
+    let lo = a.min(br);
+    let hi = a.max(br);
+    let r0 = simd_sort_v2(lo);
+    let r1 = simd_sort_v2(hi);
+
+    assert seq_perm(simd_seq(r0).concat(simd_seq(r1)), simd_seq(a).concat(simd_seq(b))) && seq_sorted(
+        simd_seq(r0).concat(simd_seq(r1)),
+    ) by {
+        simd_rev2(b, br);
+        simd_minmax_cx(a, br, lo, hi);
+        bitonic_merge2_lemma(
+            simd_seq(a),
+            simd_seq(b),
+            simd_seq(br),
+            simd_seq(lo),
+            simd_seq(hi),
+            simd_seq(r0),
+            simd_seq(r1),
+        );
+    };
+    return (r0, r1);
 }
 
 @always_inline
-const fn simd_sort4_v2<K: SimdInt>(v0: Simd<K, 2>, v1: Simd<K, 2>) (Simd<K, 2>, Simd<K, 2>)
+const fn simd_sort4_v2<K: SimdMax>(v0: Simd<K, 2>, v1: Simd<K, 2>) (Simd<K, 2>, Simd<K, 2>)
+    ensures |r| seq_perm(simd_seq(r.0).concat(simd_seq(r.1)), simd_seq(v0).concat(simd_seq(v1)))
+    ensures |r| seq_sorted(simd_seq(r.0).concat(simd_seq(r.1)))
     panics if false
 {
-    return simd_merge2_v2(simd_sort_v2(v0), simd_sort_v2(v1));
+    let a = simd_sort_v2(v0);
+    let b = simd_sort_v2(v1);
+    let (r0, r1) = simd_merge2_v2(a, b);
+    assert seq_perm(simd_seq(r0).concat(simd_seq(r1)), simd_seq(v0).concat(simd_seq(v1))) by {
+        seq_perm_concat(simd_seq(a), simd_seq(b), simd_seq(v0), simd_seq(v1));
+        perm_trans_cf(
+            simd_seq(r0).concat(simd_seq(r1)),
+            simd_seq(a).concat(simd_seq(b)),
+            simd_seq(v0).concat(simd_seq(v1)),
+        );
+    };
+    return (r0, r1);
 }
 
 @always_inline
-const fn simd_merge4_v2<K: SimdInt>(a0: Simd<K, 2>, a1: Simd<K, 2>, b0: Simd<K, 2>, b1: Simd<K, 2>) (
+const fn simd_merge4_v2<K: SimdMax>(a0: Simd<K, 2>, a1: Simd<K, 2>, b0: Simd<K, 2>, b1: Simd<K, 2>) (
     Simd<K, 2>,
     Simd<K, 2>,
     Simd<K, 2>,
     Simd<K, 2>
 )
+    requires seq_sorted(simd_seq(a0).concat(simd_seq(a1))) && seq_sorted(simd_seq(b0).concat(simd_seq(b1)))
+    ensures |r| seq_perm(
+        simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))),
+        simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(b0).concat(simd_seq(b1))),
+    )
+    ensures |r| seq_sorted(simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))))
     panics if false
 {
     let rb0 = swizzle(b1, [1, 0]);
@@ -14721,25 +16327,99 @@ const fn simd_merge4_v2<K: SimdInt>(a0: Simd<K, 2>, a1: Simd<K, 2>, b0: Simd<K, 
     let y0 = a0.max(rb0);
     let x1 = a1.min(rb1);
     let y1 = a1.max(rb1);
-    return (simd_sort_v2(x0.min(x1)), simd_sort_v2(x0.max(x1)), simd_sort_v2(y0.min(y1)), simd_sort_v2(y0.max(y1)));
+    let u0 = x0.min(x1);
+    let u1 = x0.max(x1);
+    let u2 = y0.min(y1);
+    let u3 = y0.max(y1);
+    let r0 = simd_sort_v2(u0);
+    let r1 = simd_sort_v2(u1);
+    let r2 = simd_sort_v2(u2);
+    let r3 = simd_sort_v2(u3);
+
+    assert seq_perm(
+        simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))),
+        simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(b0).concat(simd_seq(b1))),
+    ) && seq_sorted(simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)))) by {
+        simd_rev2(b1, rb0);
+        simd_rev2(b0, rb1);
+        seq_is_rev_concat(simd_seq(rb0), simd_seq(rb1), simd_seq(b0), simd_seq(b1));
+        simd_minmax_cx(a0, rb0, x0, y0);
+        simd_minmax_cx(a1, rb1, x1, y1);
+        simd_minmax_cx(x0, x1, u0, u1);
+        simd_minmax_cx(y0, y1, u2, u3);
+        let sa = simd_seq(a0).concat(simd_seq(a1));
+        let sb = simd_seq(b0).concat(simd_seq(b1));
+        let srb = simd_seq(rb0).concat(simd_seq(rb1));
+        seq_cx_pair_concat(
+            simd_seq(a0),
+            simd_seq(a1),
+            simd_seq(rb0),
+            simd_seq(rb1),
+            simd_seq(x0),
+            simd_seq(x1),
+            simd_seq(y0),
+            simd_seq(y1),
+        );
+        bitonic_merge4_lemma(
+            sa,
+            sb,
+            srb,
+            simd_seq(x0),
+            simd_seq(x1),
+            simd_seq(y0),
+            simd_seq(y1),
+            simd_seq(u0),
+            simd_seq(u1),
+            simd_seq(u2),
+            simd_seq(u3),
+            simd_seq(r0),
+            simd_seq(r1),
+            simd_seq(r2),
+            simd_seq(r3),
+        );
+    };
+    return (r0, r1, r2, r3);
 }
 
 @always_inline
-const fn simd_sort8_v2<K: SimdInt>(v0: Simd<K, 2>, v1: Simd<K, 2>, v2: Simd<K, 2>, v3: Simd<K, 2>) (
+const fn simd_sort8_v2<K: SimdMax>(v0: Simd<K, 2>, v1: Simd<K, 2>, v2: Simd<K, 2>, v3: Simd<K, 2>) (
     Simd<K, 2>,
     Simd<K, 2>,
     Simd<K, 2>,
     Simd<K, 2>
 )
+    ensures |r| seq_perm(
+        simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))),
+        simd_seq(v0).concat(simd_seq(v1)).concat(simd_seq(v2).concat(simd_seq(v3))),
+    )
+    ensures |r| seq_sorted(simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))))
     panics if false
 {
     let (a0, a1) = simd_sort4_v2(v0, v1);
     let (b0, b1) = simd_sort4_v2(v2, v3);
-    return simd_merge4_v2(a0, a1, b0, b1);
+    let (r0, r1, r2, r3) = simd_merge4_v2(a0, a1, b0, b1);
+
+    assert seq_perm(
+        simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))),
+        simd_seq(v0).concat(simd_seq(v1)).concat(simd_seq(v2).concat(simd_seq(v3))),
+    ) by {
+        seq_perm_concat(
+            simd_seq(a0).concat(simd_seq(a1)),
+            simd_seq(b0).concat(simd_seq(b1)),
+            simd_seq(v0).concat(simd_seq(v1)),
+            simd_seq(v2).concat(simd_seq(v3)),
+        );
+        perm_trans_cf(
+            simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))),
+            simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(b0).concat(simd_seq(b1))),
+            simd_seq(v0).concat(simd_seq(v1)).concat(simd_seq(v2).concat(simd_seq(v3))),
+        );
+    };
+    return (r0, r1, r2, r3);
 }
 
 @always_inline
-const fn simd_merge8_v2<K: SimdInt>(
+const fn simd_merge8_v2<K: SimdMax>(
     a0: Simd<K, 2>,
     a1: Simd<K, 2>,
     a2: Simd<K, 2>,
@@ -14749,6 +16429,21 @@ const fn simd_merge8_v2<K: SimdInt>(
     b2: Simd<K, 2>,
     b3: Simd<K, 2>,
 ) (Simd<K, 2>, Simd<K, 2>, Simd<K, 2>, Simd<K, 2>, Simd<K, 2>, Simd<K, 2>, Simd<K, 2>, Simd<K, 2>)
+    requires seq_sorted(simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(a2).concat(simd_seq(a3))))
+    requires seq_sorted(simd_seq(b0).concat(simd_seq(b1)).concat(simd_seq(b2).concat(simd_seq(b3))))
+    ensures |r| seq_perm(
+        simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))).concat(
+            simd_seq(r.4).concat(simd_seq(r.5)).concat(simd_seq(r.6).concat(simd_seq(r.7))),
+        ),
+        simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(a2).concat(simd_seq(a3))).concat(
+            simd_seq(b0).concat(simd_seq(b1)).concat(simd_seq(b2).concat(simd_seq(b3))),
+        ),
+    )
+    ensures |r| seq_sorted(
+        simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))).concat(
+            simd_seq(r.4).concat(simd_seq(r.5)).concat(simd_seq(r.6).concat(simd_seq(r.7))),
+        ),
+    )
     panics if false
 {
     let rb0 = swizzle(b3, [1, 0]);
@@ -14771,20 +16466,811 @@ const fn simd_merge8_v2<K: SimdInt>(
     let q2 = y0.max(y2);
     let q1 = y1.min(y3);
     let q3 = y1.max(y3);
-    return (
-        simd_sort_v2(p0.min(p1)),
-        simd_sort_v2(p0.max(p1)),
-        simd_sort_v2(p2.min(p3)),
-        simd_sort_v2(p2.max(p3)),
-        simd_sort_v2(q0.min(q1)),
-        simd_sort_v2(q0.max(q1)),
-        simd_sort_v2(q2.min(q3)),
-        simd_sort_v2(q2.max(q3))
+    let u0 = p0.min(p1);
+    let u1 = p0.max(p1);
+    let u2 = p2.min(p3);
+    let u3 = p2.max(p3);
+    let u4 = q0.min(q1);
+    let u5 = q0.max(q1);
+    let u6 = q2.min(q3);
+    let u7 = q2.max(q3);
+    let r0 = simd_sort_v2(u0);
+    let r1 = simd_sort_v2(u1);
+    let r2 = simd_sort_v2(u2);
+    let r3 = simd_sort_v2(u3);
+    let r4 = simd_sort_v2(u4);
+    let r5 = simd_sort_v2(u5);
+    let r6 = simd_sort_v2(u6);
+    let r7 = simd_sort_v2(u7);
+
+    assert seq_perm(
+        simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))).concat(
+            simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7))),
+        ),
+        simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(a2).concat(simd_seq(a3))).concat(
+            simd_seq(b0).concat(simd_seq(b1)).concat(simd_seq(b2).concat(simd_seq(b3))),
+        ),
+    ) && seq_sorted(
+        simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))).concat(
+            simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7))),
+        ),
+    ) by {
+        simd_rev2(b3, rb0);
+        simd_rev2(b2, rb1);
+        simd_rev2(b1, rb2);
+        simd_rev2(b0, rb3);
+        let sa01 = simd_seq(a0).concat(simd_seq(a1));
+        let sa23 = simd_seq(a2).concat(simd_seq(a3));
+        let sb01 = simd_seq(b0).concat(simd_seq(b1));
+        let sb23 = simd_seq(b2).concat(simd_seq(b3));
+        let srb01 = simd_seq(rb0).concat(simd_seq(rb1));
+        let srb23 = simd_seq(rb2).concat(simd_seq(rb3));
+        seq_is_rev_concat(simd_seq(rb0), simd_seq(rb1), simd_seq(b2), simd_seq(b3));
+        seq_is_rev_concat(simd_seq(rb2), simd_seq(rb3), simd_seq(b0), simd_seq(b1));
+        seq_is_rev_concat(srb01, srb23, sb01, sb23);
+        simd_minmax_cx(a0, rb0, x0, y0);
+        simd_minmax_cx(a1, rb1, x1, y1);
+        simd_minmax_cx(a2, rb2, x2, y2);
+        simd_minmax_cx(a3, rb3, x3, y3);
+        simd_minmax_cx(x0, x2, p0, p2);
+        simd_minmax_cx(x1, x3, p1, p3);
+        simd_minmax_cx(y0, y2, q0, q2);
+        simd_minmax_cx(y1, y3, q1, q3);
+        simd_minmax_cx(p0, p1, u0, u1);
+        simd_minmax_cx(p2, p3, u2, u3);
+        simd_minmax_cx(q0, q1, u4, u5);
+        simd_minmax_cx(q2, q3, u6, u7);
+        let sa = sa01.concat(sa23);
+        let sb = sb01.concat(sb23);
+        let srb = srb01.concat(srb23);
+        let sx01 = simd_seq(x0).concat(simd_seq(x1));
+        let sx23 = simd_seq(x2).concat(simd_seq(x3));
+        let sy01 = simd_seq(y0).concat(simd_seq(y1));
+        let sy23 = simd_seq(y2).concat(simd_seq(y3));
+        let sx = sx01.concat(sx23);
+        let sy = sy01.concat(sy23);
+        seq_cx_pair_concat(
+            simd_seq(a0),
+            simd_seq(a1),
+            simd_seq(rb0),
+            simd_seq(rb1),
+            simd_seq(x0),
+            simd_seq(x1),
+            simd_seq(y0),
+            simd_seq(y1),
+        );
+        seq_cx_pair_concat(
+            simd_seq(a2),
+            simd_seq(a3),
+            simd_seq(rb2),
+            simd_seq(rb3),
+            simd_seq(x2),
+            simd_seq(x3),
+            simd_seq(y2),
+            simd_seq(y3),
+        );
+        seq_cx_pair_concat(sa01, sa23, srb01, srb23, sx01, sx23, sy01, sy23);
+        seq_cx_pair_concat(
+            simd_seq(x0),
+            simd_seq(x1),
+            simd_seq(x2),
+            simd_seq(x3),
+            simd_seq(p0),
+            simd_seq(p1),
+            simd_seq(p2),
+            simd_seq(p3),
+        );
+        seq_cx_pair_concat(
+            simd_seq(y0),
+            simd_seq(y1),
+            simd_seq(y2),
+            simd_seq(y3),
+            simd_seq(q0),
+            simd_seq(q1),
+            simd_seq(q2),
+            simd_seq(q3),
+        );
+        bitonic_clean4_from_lvl1(
+            sa,
+            sb,
+            srb,
+            sx,
+            sy,
+            true,
+            simd_seq(x0),
+            simd_seq(x1),
+            simd_seq(x2),
+            simd_seq(x3),
+            simd_seq(p0),
+            simd_seq(p1),
+            simd_seq(p2),
+            simd_seq(p3),
+            simd_seq(u0),
+            simd_seq(u1),
+            simd_seq(u2),
+            simd_seq(u3),
+            simd_seq(r0),
+            simd_seq(r1),
+            simd_seq(r2),
+            simd_seq(r3),
+        );
+        bitonic_clean4_from_lvl1(
+            sa,
+            sb,
+            srb,
+            sx,
+            sy,
+            false,
+            simd_seq(y0),
+            simd_seq(y1),
+            simd_seq(y2),
+            simd_seq(y3),
+            simd_seq(q0),
+            simd_seq(q1),
+            simd_seq(q2),
+            simd_seq(q3),
+            simd_seq(u4),
+            simd_seq(u5),
+            simd_seq(u6),
+            simd_seq(u7),
+            simd_seq(r4),
+            simd_seq(r5),
+            simd_seq(r6),
+            simd_seq(r7),
+        );
+        let r03 = simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)));
+        let r47 = simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7)));
+        bitonic_merge2_lemma(sa, sb, srb, sx, sy, r03, r47);
+    };
+    return (r0, r1, r2, r3, r4, r5, r6, r7);
+}
+
+lemma simd_v2_key_match<T, K: SimdMax, O: SimdOrder<T, K, 2>>(v: Simd<K, 2>, s: Seq<T>, base: int, lim: int)
+    requires 0 <= base && base + lim <= s.len()
+    requires 0 < lim ==> v[0] == O::to_key_spec(s[base])
+    requires 1 < lim ==> v[1] == O::to_key_spec(s[base + 1])
+    ensures simd_seq(v).len() == 2
+    ensures forall q in 0..simd_seq(v).len() { q < lim ==> simd_seq(v)[q] == O::to_key_spec(s[base + q]) }
+{
+    simd_seq_props(v);
+    assert simd_seq(v)[0] == v[0] && simd_seq(v)[1] == v[1] by {};
+}
+
+lemma simd_v2_pad_match<K: SimdElement>(v: Simd<K, 2>, lim: int, max_k: K)
+    requires lim <= 0 ==> v[0] == max_k
+    requires lim <= 1 ==> v[1] == max_k
+    ensures simd_seq(v).len() == 2
+    ensures forall q in 0..simd_seq(v).len() { lim <= q ==> simd_seq(v)[q] == max_k }
+{
+    simd_seq_props(v);
+    assert simd_seq(v)[0] == v[0] && simd_seq(v)[1] == v[1] by {};
+}
+
+lemma seq_cat2_key_match<T, K: SimdMax, const N: usize, O: SimdOrder<T, K, N>>(
+    a: Seq<K>,
+    b: Seq<K>,
+    s: Seq<T>,
+    base: int,
+    lim: int,
+)
+    requires 0 <= base && base + lim <= s.len()
+    requires forall q in 0..a.len() { q < lim ==> a[q] == O::to_key_spec(s[base + q]) }
+    requires forall j in 0..b.len() { a.len() + j < lim ==> b[j] == O::to_key_spec(s[base + a.len() + j]) }
+    ensures forall q in 0..a.len() + b.len() { q < lim ==> a.concat(b)[q] == O::to_key_spec(s[base + q]) }
+{
+    let c = a.concat(b);
+    let mut k: int = 0;
+    while k < c.len()
+        invariant 0 <= k && k <= c.len()
+        invariant forall q in 0..k { q < lim ==> c[q] == O::to_key_spec(s[base + q]) }
+        decreases c.len() - k
+    {
+        if k < a.len() {
+            assert c[k] == a[k] by {};
+        } else {
+            let j = k - a.len();
+            assert 0 <= j && j < b.len() && c[k] == b[j] && base + a.len() + j == base + k by {};
+        }
+        k += 1;
+    }
+}
+
+lemma seq_cat2_pad_match<K>(a: Seq<K>, b: Seq<K>, lim: int, max_k: K)
+    requires forall q in 0..a.len() { lim <= q ==> a[q] == max_k }
+    requires forall j in 0..b.len() { lim <= a.len() + j ==> b[j] == max_k }
+    ensures forall q in 0..a.len() + b.len() { lim <= q ==> a.concat(b)[q] == max_k }
+{
+    let c = a.concat(b);
+    let mut k: int = 0;
+    while k < c.len()
+        invariant 0 <= k && k <= c.len()
+        invariant forall q in 0..k { lim <= q ==> c[q] == max_k }
+        decreases c.len() - k
+    {
+        if k < a.len() {
+            assert c[k] == a[k] by {};
+        } else {
+            let j = k - a.len();
+            assert 0 <= j && j < b.len() && c[k] == b[j] by {};
+        }
+        k += 1;
+    }
+}
+
+lemma seq_cat4_key_match<T, K: SimdMax, const N: usize, O: SimdOrder<T, K, N>>(
+    a0: Seq<K>,
+    a1: Seq<K>,
+    a2: Seq<K>,
+    a3: Seq<K>,
+    s: Seq<T>,
+    base: int,
+    lim: int,
+)
+    requires 0 <= base && base + lim <= s.len()
+    requires forall j in 0..a0.len() { j < lim ==> a0[j] == O::to_key_spec(s[base + j]) }
+    requires forall j in 0..a1.len() { a0.len() + j < lim ==> a1[j] == O::to_key_spec(s[base + a0.len() + j]) }
+    requires forall j in 0..a2.len() {
+        a0.len() + a1.len() + j < lim ==> a2[j] == O::to_key_spec(s[base + a0.len() + a1.len() + j])
+    }
+    requires forall j in 0..a3.len() {
+        a0.len() + a1.len() + a2.len() + j < lim ==> a3[j] == O::to_key_spec(
+            s[base + a0.len() + a1.len() + a2.len() + j],
+        )
+    }
+    ensures forall q in 0..a0.len() + a1.len() + a2.len() + a3.len() {
+        q < lim ==> a0.concat(a1).concat(a2.concat(a3))[q] == O::to_key_spec(s[base + q])
+    }
+{
+    let ab = a0.concat(a1);
+    let cd = a2.concat(a3);
+    seq_cat2_key_match::<T, K, N, O>(a0, a1, s, base, lim);
+    seq_cat2_key_match::<T, K, N, O>(a2, a3, s, base + ab.len(), lim - ab.len());
+    assert forall j in 0..cd.len() { ab.len() + j < lim ==> cd[j] == O::to_key_spec(s[base + ab.len() + j]) } by {};
+    seq_cat2_key_match::<T, K, N, O>(ab, cd, s, base, lim);
+}
+
+lemma seq_cat4_pad_match<K>(a0: Seq<K>, a1: Seq<K>, a2: Seq<K>, a3: Seq<K>, lim: int, max_k: K)
+    requires forall j in 0..a0.len() { lim <= j ==> a0[j] == max_k }
+    requires forall j in 0..a1.len() { lim <= a0.len() + j ==> a1[j] == max_k }
+    requires forall j in 0..a2.len() { lim <= a0.len() + a1.len() + j ==> a2[j] == max_k }
+    requires forall j in 0..a3.len() { lim <= a0.len() + a1.len() + a2.len() + j ==> a3[j] == max_k }
+    ensures forall q in 0..a0.len() + a1.len() + a2.len() + a3.len() {
+        lim <= q ==> a0.concat(a1).concat(a2.concat(a3))[q] == max_k
+    }
+{
+    let ab = a0.concat(a1);
+    let cd = a2.concat(a3);
+    seq_cat2_pad_match(a0, a1, lim, max_k);
+    seq_cat2_pad_match(a2, a3, lim - ab.len(), max_k);
+    assert forall j in 0..cd.len() { lim <= ab.len() + j ==> cd[j] == max_k } by {};
+    seq_cat2_pad_match(ab, cd, lim, max_k);
+}
+
+lemma simd_sort_finish_padded<T: SimdElement + Ord + Copy, K: SimdMax, const N: usize, O: SimdOrder<T, K, N>>(
+    ord: O,
+    s0: Seq<T>,
+    s1: Seq<T>,
+    lo: int,
+    hi: int,
+    padded: Seq<K>,
+    sorted_k: Seq<K>,
+    max_k: K,
+)
+    requires 0 <= lo && lo <= hi && hi <= s0.len() && s1.len() == s0.len()
+    requires s1.take(lo) == s0.take(lo) && s1.skip(hi) == s0.skip(hi)
+    requires max_k == O::key_max_spec()
+    requires hi - lo <= padded.len() && sorted_k.len() == padded.len()
+    requires seq_perm(sorted_k, padded) && seq_sorted(sorted_k)
+    requires forall q in 0..padded.len() { q < hi - lo ==> padded[q] == O::to_key_spec(s0[lo + q]) }
+    requires forall q in 0..padded.len() { hi - lo <= q ==> padded[q] == max_k }
+    requires forall q in 0..sorted_k.len() { q < hi - lo ==> sorted_k[q] == O::to_key_spec(s1[lo + q]) }
+    ensures seq_eq_outside(s1, s0, lo, hi)
+    ensures seq_perm(s1, s0)
+    ensures seq_sorted_range::<T, OrdLess<T>>(s1, lo, hi)
+{
+    let n = hi - lo;
+    let orig_t = s0.subrange(lo, hi);
+    let out_t = s1.subrange(lo, hi);
+    let orig_k = padded.take(n);
+    let sorted_n = sorted_k.take(n);
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n
+        invariant forall q in 0..k {
+            orig_k[q] == O::to_key_spec(orig_t[q]) && !K::less(&max_k, &orig_k[q]) && sorted_n[q] == O::to_key_spec(
+                out_t[q],
+            )
+        }
+        decreases n - k
+    {
+        assert orig_k[k] == padded[k] && sorted_n[k] == sorted_k[k] && orig_t[k] == s0[lo + k] && out_t[k] == s1[lo + k] by {};
+        ord.key_is_max(orig_t[k], max_k, orig_k[k]);
+        k += 1;
+    }
+    assert forall q in n..padded.len() as int { padded[q] == max_k } by {};
+    seq_sorted_unpad(orig_k, padded, sorted_k, max_k);
+    simd_order_back_perm_sorted(ord, orig_t, orig_k, sorted_n, out_t);
+    seq_subrange_replace_perm_sorted(s0, s1, lo, hi);
+}
+
+@always_inline
+const fn simd_store_v2_16<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+    r0: Simd<K, 2>,
+    r1: Simd<K, 2>,
+    r2: Simd<K, 2>,
+    r3: Simd<K, 2>,
+    r4: Simd<K, 2>,
+    r5: Simd<K, 2>,
+    r6: Simd<K, 2>,
+    r7: Simd<K, 2>,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo > 8 && hi - lo <= 16
+    ensures v.view().len() == old(v.view()).len()
+    ensures v.view().take(lo as int) == old(v.view()).take(lo as int)
+    ensures v.view().skip(hi as int) == old(v.view()).skip(hi as int)
+    ensures forall q in 0..16 as int {
+        q < hi as int - lo as int ==> simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))).concat(
+            simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7))),
+        )[q] == O::to_key_spec(v.view()[lo as int + q])
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let t0 = ord.v_from_key(r0);
+    let t1 = ord.v_from_key(r1);
+    let t2 = ord.v_from_key(r2);
+    let t3 = ord.v_from_key(r3);
+    let t4 = ord.v_from_key(r4);
+    let t5 = ord.v_from_key(r5);
+    let t6 = ord.v_from_key(r6);
+    let t7 = ord.v_from_key(r7);
+
+    assert O::to_key_spec(t0[0]) == r0[0] && O::to_key_spec(t0[1]) == r0[1] && O::to_key_spec(t1[0]) == r1[0] && O::to_key_spec(
+        t1[1],
+    ) == r1[1] && O::to_key_spec(t2[0]) == r2[0] && O::to_key_spec(t2[1]) == r2[1] && O::to_key_spec(t3[0]) == r3[0] && O::to_key_spec(
+        t3[1],
+    ) == r3[1] && O::to_key_spec(t4[0]) == r4[0] && O::to_key_spec(t4[1]) == r4[1] && O::to_key_spec(t5[0]) == r5[0] && O::to_key_spec(
+        t5[1],
+    ) == r5[1] && O::to_key_spec(t6[0]) == r6[0] && O::to_key_spec(t6[1]) == r6[1] && O::to_key_spec(t7[0]) == r7[0] && O::to_key_spec(
+        t7[1],
+    ) == r7[1] by {};
+    unsafe store_unaligned(v.ptr + lo, t0);
+    unsafe store_unaligned(v.ptr + lo + 2, t1);
+    unsafe store_unaligned(v.ptr + lo + 4, t2);
+    unsafe store_unaligned(v.ptr + lo + 6, t3);
+    let out: [T; 8] = [t4[0], t4[1], t5[0], t5[1], t6[0], t6[1], t7[0], t7[1]];
+    let mut j: usize = 8;
+    while j < n
+        invariant 8 <= j && j <= n && v.view().len() == s0.len()
+        invariant v.view().take(lo as int) == s0.take(lo as int) && v.view().skip(hi as int) == s0.skip(hi as int)
+        invariant O::to_key_spec(v.view()[lo as int]) == r0[0]
+        invariant O::to_key_spec(v.view()[lo as int + 1]) == r0[1]
+        invariant O::to_key_spec(v.view()[lo as int + 2]) == r1[0]
+        invariant O::to_key_spec(v.view()[lo as int + 3]) == r1[1]
+        invariant O::to_key_spec(v.view()[lo as int + 4]) == r2[0]
+        invariant O::to_key_spec(v.view()[lo as int + 5]) == r2[1]
+        invariant O::to_key_spec(v.view()[lo as int + 6]) == r3[0]
+        invariant O::to_key_spec(v.view()[lo as int + 7]) == r3[1]
+        invariant forall q in 8..j as int { v.view()[lo as int + q] == out[(q - 8) as usize] }
+        decreases n - j
+    {
+        ghost let sb = v.view();
+        unsafe v.ptr[lo + j] = out[j.wrapping_sub(8)];
+        assert v.view().take(lo as int) == sb.take(lo as int) && v.view().skip(hi as int) == sb.skip(hi as int) by {};
+        j += 1;
+    }
+    simd_v2_key_match::<T, K, O>(r0, v.view(), lo as int, n as int);
+    simd_v2_key_match::<T, K, O>(r1, v.view(), lo as int + 2, n as int - 2);
+    simd_v2_key_match::<T, K, O>(r2, v.view(), lo as int + 4, n as int - 4);
+    simd_v2_key_match::<T, K, O>(r3, v.view(), lo as int + 6, n as int - 6);
+    simd_v2_key_match::<T, K, O>(r4, v.view(), lo as int + 8, n as int - 8);
+    simd_v2_key_match::<T, K, O>(r5, v.view(), lo as int + 10, n as int - 10);
+    simd_v2_key_match::<T, K, O>(r6, v.view(), lo as int + 12, n as int - 12);
+    simd_v2_key_match::<T, K, O>(r7, v.view(), lo as int + 14, n as int - 14);
+    ghost let sr_lo = simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)));
+    ghost let sr_hi = simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7)));
+    seq_cat4_key_match::<T, K, 2, O>(
+        simd_seq(r0),
+        simd_seq(r1),
+        simd_seq(r2),
+        simd_seq(r3),
+        v.view(),
+        lo as int,
+        n as int,
+    );
+    seq_cat4_key_match::<T, K, 2, O>(
+        simd_seq(r4),
+        simd_seq(r5),
+        simd_seq(r6),
+        simd_seq(r7),
+        v.view(),
+        lo as int + 8,
+        n as int - 8,
+    );
+    seq_cat2_key_match::<T, K, 2, O>(sr_lo, sr_hi, v.view(), lo as int, n as int);
+}
+
+@always_inline
+const fn simd_load_v2_8_full<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>>(
+    v: []mut T,
+    lo: usize,
+    ord: O,
+) (Simd<K, 2>, Simd<K, 2>, Simd<K, 2>, Simd<K, 2>)
+    requires lo <= v.len() && 8 <= v.len() - lo
+    ensures |res| forall q in 0..8 as int {
+        simd_seq(res.0).concat(simd_seq(res.1)).concat(simd_seq(res.2).concat(simd_seq(res.3)))[q] == O::to_key_spec(
+            v.view()[lo as int + q],
+        )
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let a0 = ord.v_to_key(unsafe load_unaligned::<T, 2>(v.ptr + lo));
+    let a1 = ord.v_to_key(unsafe load_unaligned::<T, 2>(v.ptr + lo + 2));
+    let a2 = ord.v_to_key(unsafe load_unaligned::<T, 2>(v.ptr + lo + 4));
+    let a3 = ord.v_to_key(unsafe load_unaligned::<T, 2>(v.ptr + lo + 6));
+    simd_v2_key_match::<T, K, O>(a0, s0, lo as int, 8);
+    simd_v2_key_match::<T, K, O>(a1, s0, lo as int + 2, 6);
+    simd_v2_key_match::<T, K, O>(a2, s0, lo as int + 4, 4);
+    simd_v2_key_match::<T, K, O>(a3, s0, lo as int + 6, 2);
+    seq_cat4_key_match::<T, K, 2, O>(simd_seq(a0), simd_seq(a1), simd_seq(a2), simd_seq(a3), s0, lo as int, 8);
+    return (a0, a1, a2, a3);
+}
+
+@always_inline
+const fn simd_load_v2_8_tail<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>>(
+    v: []mut T,
+    base: usize,
+    hi: usize,
+    ord: O,
+    max_k: K,
+) (Simd<K, 2>, Simd<K, 2>, Simd<K, 2>, Simd<K, 2>)
+    requires base <= hi && hi <= v.len() && hi - base <= 8
+    ensures |res| forall q in 0..8 as int {
+        q < hi as int - base as int ==> simd_seq(res.0).concat(simd_seq(res.1)).concat(
+            simd_seq(res.2).concat(simd_seq(res.3)),
+        )[q] == O::to_key_spec(v.view()[base as int + q])
+    }
+    ensures |res| forall q in 0..8 as int {
+        q >= hi as int - base as int ==> simd_seq(res.0).concat(simd_seq(res.1)).concat(
+            simd_seq(res.2).concat(simd_seq(res.3)),
+        )[q] == max_k
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let count = hi.wrapping_sub(base);
+    let mut b_buf: [K; 8] = [max_k; 8];
+    let mut i: usize = 0;
+    while i < count
+        invariant 0 <= i && i <= count && v.view() == s0
+        invariant forall q in 0..i as int { b_buf[q as usize] == O::to_key_spec(s0[base as int + q]) }
+        invariant forall q in i as int..8 { b_buf[q as usize] == max_k }
+        decreases count - i
+    {
+        b_buf[i] = ord.to_key(unsafe v.ptr[base + i]);
+        i += 1;
+    }
+    let b0 = Simd::<K, 2>::from_array([b_buf[0], b_buf[1]]);
+    let b1 = Simd::<K, 2>::from_array([b_buf[2], b_buf[3]]);
+    let b2 = Simd::<K, 2>::from_array([b_buf[4], b_buf[5]]);
+    let b3 = Simd::<K, 2>::from_array([b_buf[6], b_buf[7]]);
+    simd_v2_key_match::<T, K, O>(b0, s0, base as int, count as int);
+    simd_v2_key_match::<T, K, O>(b1, s0, base as int + 2, count as int - 2);
+    simd_v2_key_match::<T, K, O>(b2, s0, base as int + 4, count as int - 4);
+    simd_v2_key_match::<T, K, O>(b3, s0, base as int + 6, count as int - 6);
+    simd_v2_pad_match(b0, count as int, max_k);
+    simd_v2_pad_match(b1, count as int - 2, max_k);
+    simd_v2_pad_match(b2, count as int - 4, max_k);
+    simd_v2_pad_match(b3, count as int - 6, max_k);
+    seq_cat4_key_match::<T, K, 2, O>(
+        simd_seq(b0),
+        simd_seq(b1),
+        simd_seq(b2),
+        simd_seq(b3),
+        s0,
+        base as int,
+        count as int,
+    );
+    seq_cat4_pad_match(simd_seq(b0), simd_seq(b1), simd_seq(b2), simd_seq(b3), count as int, max_k);
+    return (b0, b1, b2, b3);
+}
+
+const fn simd_sort_small_v2_16<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+    max_k: K,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo > 8 && hi - lo <= 16
+    requires max_k == O::key_max_spec()
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let (a_in0, a_in1, a_in2, a_in3) = simd_load_v2_8_full(v, lo, ord);
+    let (a0, a1, a2, a3) = simd_sort8_v2(a_in0, a_in1, a_in2, a_in3);
+    let (b_in0, b_in1, b_in2, b_in3) = simd_load_v2_8_tail(v, lo + 8, hi, ord, max_k);
+    let (b0, b1, b2, b3) = simd_sort8_v2(b_in0, b_in1, b_in2, b_in3);
+    let (r0, r1, r2, r3, r4, r5, r6, r7) = simd_merge8_v2(a0, a1, a2, a3, b0, b1, b2, b3);
+    simd_store_v2_16(v, lo, hi, ord, r0, r1, r2, r3, r4, r5, r6, r7);
+
+    assert seq_eq_outside(v.view(), s0, lo as int, hi as int) && seq_perm(v.view(), s0) && seq_sorted_range::<
+        T,
+        OrdLess<T>
+    >(v.view(), lo as int, hi as int) by {
+        simd_seq_props(a_in0);
+        simd_seq_props(a_in1);
+        simd_seq_props(a_in2);
+        simd_seq_props(a_in3);
+        simd_seq_props(b_in0);
+        simd_seq_props(b_in1);
+        simd_seq_props(b_in2);
+        simd_seq_props(b_in3);
+        simd_seq_props(r0);
+        simd_seq_props(r1);
+        simd_seq_props(r2);
+        simd_seq_props(r3);
+        simd_seq_props(r4);
+        simd_seq_props(r5);
+        simd_seq_props(r6);
+        simd_seq_props(r7);
+        let sa_in = simd_seq(a_in0).concat(simd_seq(a_in1)).concat(simd_seq(a_in2).concat(simd_seq(a_in3)));
+        let sb_in = simd_seq(b_in0).concat(simd_seq(b_in1)).concat(simd_seq(b_in2).concat(simd_seq(b_in3)));
+        let sa = simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(a2).concat(simd_seq(a3)));
+        let sb = simd_seq(b0).concat(simd_seq(b1)).concat(simd_seq(b2).concat(simd_seq(b3)));
+        let padded = sa_in.concat(sb_in);
+        let sr_lo = simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)));
+        let sr_hi = simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7)));
+        let sorted_k = sr_lo.concat(sr_hi);
+        seq_perm_concat(sa, sb, sa_in, sb_in);
+        perm_trans_cf(sorted_k, sa.concat(sb), padded);
+        seq_cat2_key_match::<T, K, 2, O>(sa_in, sb_in, s0, lo as int, n as int);
+        seq_cat2_pad_match(sa_in, sb_in, n as int, max_k);
+        simd_sort_finish_padded(ord, s0, v.view(), lo as int, hi as int, padded, sorted_k, max_k);
+    };
+}
+
+@always_inline
+const fn simd_load_v2_8<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+    max_k: K,
+) (Simd<K, 2>, Simd<K, 2>, Simd<K, 2>, Simd<K, 2>)
+    requires lo <= hi && hi <= v.len() && hi - lo > 4 && hi - lo <= 8
+    ensures |res| forall q in 0..8 as int {
+        q < hi as int - lo as int ==> simd_seq(res.0).concat(simd_seq(res.1)).concat(
+            simd_seq(res.2).concat(simd_seq(res.3)),
+        )[q] == O::to_key_spec(v.view()[lo as int + q])
+    }
+    ensures |res| forall q in 0..8 as int {
+        q >= hi as int - lo as int ==> simd_seq(res.0).concat(simd_seq(res.1)).concat(
+            simd_seq(res.2).concat(simd_seq(res.3)),
+        )[q] == max_k
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let v0 = ord.v_to_key(unsafe load_unaligned::<T, 2>(v.ptr + lo));
+    let v1 = ord.v_to_key(unsafe load_unaligned::<T, 2>(v.ptr + lo + 2));
+    let mut buf: [K; 4] = [max_k; 4];
+    let mut i: usize = 4;
+    while i < n
+        invariant 4 <= i && i <= n && v.view() == s0
+        invariant forall q in 4..i as int { buf[(q - 4) as usize] == O::to_key_spec(s0[lo as int + q]) }
+        invariant forall q in i as int..8 { buf[(q - 4) as usize] == max_k }
+        decreases n - i
+    {
+        buf[i.wrapping_sub(4)] = ord.to_key(unsafe v.ptr[lo + i]);
+        i += 1;
+    }
+    let v2 = Simd::<K, 2>::from_array([buf[0], buf[1]]);
+    let v3 = Simd::<K, 2>::from_array([buf[2], buf[3]]);
+    assert (n <= 5 ==> buf[1] == max_k) && (n <= 6 ==> buf[2] == max_k) && (n <= 7 ==> buf[3] == max_k) by {};
+    simd_v2_key_match::<T, K, O>(v0, s0, lo as int, n as int);
+    simd_v2_key_match::<T, K, O>(v1, s0, lo as int + 2, n as int - 2);
+    simd_v2_key_match::<T, K, O>(v2, s0, lo as int + 4, n as int - 4);
+    simd_v2_key_match::<T, K, O>(v3, s0, lo as int + 6, n as int - 6);
+    simd_v2_pad_match(v0, n as int, max_k);
+    simd_v2_pad_match(v1, n as int - 2, max_k);
+    simd_v2_pad_match(v2, n as int - 4, max_k);
+    simd_v2_pad_match(v3, n as int - 6, max_k);
+    seq_cat4_key_match::<T, K, 2, O>(simd_seq(v0), simd_seq(v1), simd_seq(v2), simd_seq(v3), s0, lo as int, n as int);
+    seq_cat4_pad_match(simd_seq(v0), simd_seq(v1), simd_seq(v2), simd_seq(v3), n as int, max_k);
+    return (v0, v1, v2, v3);
+}
+
+@always_inline
+const fn simd_store_v2_8<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+    r0: Simd<K, 2>,
+    r1: Simd<K, 2>,
+    r2: Simd<K, 2>,
+    r3: Simd<K, 2>,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo > 4 && hi - lo <= 8
+    ensures v.view().len() == old(v.view()).len()
+    ensures v.view().take(lo as int) == old(v.view()).take(lo as int)
+    ensures v.view().skip(hi as int) == old(v.view()).skip(hi as int)
+    ensures forall q in 0..8 as int {
+        q < hi as int - lo as int ==> simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)))[q] == O::to_key_spec(
+            v.view()[lo as int + q],
+        )
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let t0 = ord.v_from_key(r0);
+    let t1 = ord.v_from_key(r1);
+    let t2 = ord.v_from_key(r2);
+    let t3 = ord.v_from_key(r3);
+
+    assert O::to_key_spec(t0[0]) == r0[0] && O::to_key_spec(t0[1]) == r0[1] && O::to_key_spec(t1[0]) == r1[0] && O::to_key_spec(
+        t1[1],
+    ) == r1[1] && O::to_key_spec(t2[0]) == r2[0] && O::to_key_spec(t2[1]) == r2[1] && O::to_key_spec(t3[0]) == r3[0] && O::to_key_spec(
+        t3[1],
+    ) == r3[1] by {};
+    unsafe store_unaligned(v.ptr + lo, t0);
+    unsafe store_unaligned(v.ptr + lo + 2, t1);
+    let out: [T; 4] = [t2[0], t2[1], t3[0], t3[1]];
+    let mut j: usize = 4;
+    while j < n
+        invariant 4 <= j && j <= n && v.view().len() == s0.len()
+        invariant v.view().take(lo as int) == s0.take(lo as int) && v.view().skip(hi as int) == s0.skip(hi as int)
+        invariant O::to_key_spec(v.view()[lo as int]) == r0[0]
+        invariant O::to_key_spec(v.view()[lo as int + 1]) == r0[1]
+        invariant O::to_key_spec(v.view()[lo as int + 2]) == r1[0]
+        invariant O::to_key_spec(v.view()[lo as int + 3]) == r1[1]
+        invariant forall q in 4..j as int { v.view()[lo as int + q] == out[(q - 4) as usize] }
+        decreases n - j
+    {
+        ghost let sb = v.view();
+        unsafe v.ptr[lo + j] = out[j.wrapping_sub(4)];
+        assert v.view().take(lo as int) == sb.take(lo as int) && v.view().skip(hi as int) == sb.skip(hi as int) by {};
+        j += 1;
+    }
+    simd_v2_key_match::<T, K, O>(r0, v.view(), lo as int, n as int);
+    simd_v2_key_match::<T, K, O>(r1, v.view(), lo as int + 2, n as int - 2);
+    simd_v2_key_match::<T, K, O>(r2, v.view(), lo as int + 4, n as int - 4);
+    simd_v2_key_match::<T, K, O>(r3, v.view(), lo as int + 6, n as int - 6);
+    seq_cat4_key_match::<T, K, 2, O>(
+        simd_seq(r0),
+        simd_seq(r1),
+        simd_seq(r2),
+        simd_seq(r3),
+        v.view(),
+        lo as int,
+        n as int,
     );
 }
 
-@trusted
-const fn simd_sort_small_v2<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, O: SimdOrder<T, K, 2>>(
+const fn simd_sort_small_v2_8<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+    max_k: K,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo > 4 && hi - lo <= 8
+    requires max_k == O::key_max_spec()
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    let (v0, v1, v2, v3) = simd_load_v2_8(v, lo, hi, ord, max_k);
+    let (r0, r1, r2, r3) = simd_sort8_v2(v0, v1, v2, v3);
+    simd_store_v2_8(v, lo, hi, ord, r0, r1, r2, r3);
+
+    assert seq_eq_outside(v.view(), s0, lo as int, hi as int) && seq_perm(v.view(), s0) && seq_sorted_range::<
+        T,
+        OrdLess<T>
+    >(v.view(), lo as int, hi as int) by {
+        simd_seq_props(v0);
+        simd_seq_props(v1);
+        simd_seq_props(v2);
+        simd_seq_props(v3);
+        simd_seq_props(r0);
+        simd_seq_props(r1);
+        simd_seq_props(r2);
+        simd_seq_props(r3);
+        let padded = simd_seq(v0).concat(simd_seq(v1)).concat(simd_seq(v2).concat(simd_seq(v3)));
+        let sorted_k = simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)));
+        simd_sort_finish_padded(ord, s0, v.view(), lo as int, hi as int, padded, sorted_k, max_k);
+    };
+}
+
+@always_inline
+const fn simd_sort_small_v2_4<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+    max_k: K,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo > 2 && hi - lo <= 4 && max_k == O::key_max_spec()
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let v0 = ord.v_to_key(unsafe load_unaligned::<T, 2>(v.ptr + lo));
+    let mut buf: [K; 2] = [max_k; 2];
+    let mut i: usize = 2;
+    while i < n
+        invariant 2 <= i && i <= n && v.view() == s0
+        invariant forall q in 2..i as int { buf[(q - 2) as usize] == O::to_key_spec(s0[lo as int + q]) }
+        invariant forall q in i as int..4 { buf[(q - 2) as usize] == max_k }
+        decreases n - i
+    {
+        buf[i.wrapping_sub(2)] = ord.to_key(unsafe v.ptr[lo + i]);
+        i += 1;
+    }
+    let v1 = Simd::<K, 2>::from_array(buf);
+    let (r0, r1) = simd_sort4_v2(v0, v1);
+    let t0 = ord.v_from_key(r0);
+    let t1 = ord.v_from_key(r1);
+
+    assert O::to_key_spec(t0[0]) == r0[0] && O::to_key_spec(t0[1]) == r0[1] && O::to_key_spec(t1[0]) == r1[0] && O::to_key_spec(
+        t1[1],
+    ) == r1[1] by {};
+    unsafe store_unaligned(v.ptr + lo, t0);
+    let s1 = t1.to_array();
+    let mut j: usize = 2;
+    while j < n
+        invariant 2 <= j && j <= n && v.view().len() == s0.len()
+        invariant v.view().take(lo as int) == s0.take(lo as int) && v.view().skip(hi as int) == s0.skip(hi as int)
+        invariant O::to_key_spec(v.view()[lo as int]) == r0[0]
+        invariant O::to_key_spec(v.view()[lo as int + 1]) == r0[1]
+        invariant forall q in 2..j as int { O::to_key_spec(v.view()[lo as int + q]) == r1[(q - 2) as usize] }
+        decreases n - j
+    {
+        unsafe v.ptr[lo + j] = s1[j.wrapping_sub(2)];
+        j += 1;
+    }
+
+    assert seq_eq_outside(v.view(), s0, lo as int, hi as int) && seq_perm(v.view(), s0) && seq_sorted_range::<
+        T,
+        OrdLess<T>
+    >(v.view(), lo as int, hi as int) by {
+        simd_v2_key_match::<T, K, O>(v0, s0, lo as int, n as int);
+        simd_v2_key_match::<T, K, O>(v1, s0, lo as int + 2, n as int - 2);
+        simd_v2_pad_match(v0, n as int, max_k);
+        simd_v2_pad_match(v1, n as int - 2, max_k);
+        simd_v2_key_match::<T, K, O>(r0, v.view(), lo as int, n as int);
+        simd_v2_key_match::<T, K, O>(r1, v.view(), lo as int + 2, n as int - 2);
+        let padded = simd_seq(v0).concat(simd_seq(v1));
+        let sorted_k = simd_seq(r0).concat(simd_seq(r1));
+        seq_cat2_key_match::<T, K, 2, O>(simd_seq(v0), simd_seq(v1), s0, lo as int, n as int);
+        seq_cat2_pad_match(simd_seq(v0), simd_seq(v1), n as int, max_k);
+        seq_cat2_key_match::<T, K, 2, O>(simd_seq(r0), simd_seq(r1), v.view(), lo as int, n as int);
+        simd_sort_finish_padded(ord, s0, v.view(), lo as int, hi as int, padded, sorted_k, max_k);
+    };
+}
+
+const fn simd_sort_small_v2<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>>(
     v: []mut T,
     lo: usize,
     hi: usize,
@@ -14797,99 +17283,735 @@ const fn simd_sort_small_v2<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy
     ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
     panics if false
 {
+    ghost let s0 = v.view();
+    seq_perm_refl(s0);
+    seq_eq_outside_refl(s0, lo as int, hi as int);
     let n = hi.wrapping_sub(lo);
     if n < 2 {
+        seq_sorted_range_from_adj::<T>(s0, lo as int, hi as int);
         return;
     }
-    let p = unsafe (v.ptr + lo);
     if n == 2 {
-        let a = unsafe p[0];
-        let b = unsafe p[1];
-        if ord.to_key(a) > ord.to_key(b) {
-            unsafe p[0] = b;
-            unsafe p[1] = a;
+        let a = unsafe v.ptr[lo];
+        let b = unsafe v.ptr[lo + 1];
+        let ka = ord.to_key(a);
+        let kb = ord.to_key(b);
+        ord.key_lt(b, a, kb, ka);
+        ord.key_lt(a, b, ka, kb);
+        if ka > kb {
+            unsafe v.ptr[lo] = b;
+            unsafe v.ptr[lo + 1] = a;
+            assert v.view() == s0.update(lo as int, b).update(lo as int + 1, a) by {};
+            seq_perm_swap(s0, lo as int, lo as int + 1);
+            seq_eq_outside_from_take_skip(v.view(), s0, lo as int, hi as int);
+            assert !T::less(&a, &b) by {
+                T::less_irrefl(&a);
+                if T::less(&a, &b) {
+                    T::less_trans(&a, &b, &a);
+                }
+            };
         }
+        seq_sorted_range_from_adj::<T>(v.view(), lo as int, hi as int);
         return;
     }
     let max_k = ord.key_max();
     if n <= 4 {
-        let v0 = ord.v_to_key(unsafe load_unaligned::<T, 2>(p));
-        let mut buf: [K; 2] = [max_k; 2];
-        let bp = (&mut buf[0]) as *mut K;
-        for i in 2..n {
-            unsafe bp[i.wrapping_sub(2)] = ord.to_key(unsafe p[i]);
-        }
-        let (r0, r1) = simd_sort4_v2(v0, Simd::<K, 2>::from_array(buf));
-        unsafe store_unaligned(p, ord.v_from_key(r0));
-        let s1 = ord.v_from_key(r1).to_array();
-        let sp = (&s1[0]) as *const T;
-        for i in 2..n {
-            unsafe p[i] = unsafe sp[i.wrapping_sub(2)];
-        }
+        simd_sort_small_v2_4(v, lo, hi, ord, max_k);
         return;
     }
     if n <= 8 {
-        let v0 = ord.v_to_key(unsafe load_unaligned::<T, 2>(p));
-        let v1 = ord.v_to_key(unsafe load_unaligned::<T, 2>(p + 2));
-        let mut buf: [K; 4] = [max_k; 4];
-        let bp = (&mut buf[0]) as *mut K;
-        for i in 4..n {
-            unsafe bp[i.wrapping_sub(4)] = ord.to_key(unsafe p[i]);
-        }
-        let (r0, r1, r2, r3) = simd_sort8_v2(
-            v0,
-            v1,
-            unsafe load_unaligned::<K, 2>(bp),
-            unsafe load_unaligned::<K, 2>(bp + 2),
-        );
-        unsafe store_unaligned(p, ord.v_from_key(r0));
-        unsafe store_unaligned(p + 2, ord.v_from_key(r1));
-        let mut out: [T; 4] = [unsafe p[0]; 4];
-        let op = (&mut out[0]) as *mut T;
-        unsafe store_unaligned(op, ord.v_from_key(r2));
-        unsafe store_unaligned(op + 2, ord.v_from_key(r3));
-        for i in 4..n {
-            unsafe p[i] = unsafe op[i.wrapping_sub(4)];
-        }
+        simd_sort_small_v2_8(v, lo, hi, ord, max_k);
         return;
     }
-    let (a0, a1, a2, a3) = simd_sort8_v2(
-        ord.v_to_key(unsafe load_unaligned::<T, 2>(p)),
-        ord.v_to_key(unsafe load_unaligned::<T, 2>(p + 2)),
-        ord.v_to_key(unsafe load_unaligned::<T, 2>(p + 4)),
-        ord.v_to_key(unsafe load_unaligned::<T, 2>(p + 6)),
-    );
-    let mut b_buf: [K; 8] = [max_k; 8];
-    let bp = (&mut b_buf[0]) as *mut K;
-    for i in 8..n {
-        unsafe bp[i.wrapping_sub(8)] = ord.to_key(unsafe p[i]);
+    simd_sort_small_v2_16(v, lo, hi, ord, max_k);
+}
+
+// --- Shared finite-depth bitonic helpers (`v4`, `v8`, `v16`) ---
+
+spec fn seq_bitonic_up_to<K: SimdMax>(s: Seq<K>, k: nat) bool
+    decreases k
+{
+    return if k == 0 {
+        true
+    } else {
+        seq_bitonic_up_to(s, k - 1) && (k as int - 1 < s.len() ==> seq_bitonic_at(s, s[k as int - 1]))
+    };
+}
+
+lemma seq_bitonic_up_to_get<K: SimdMax>(s: Seq<K>, m: nat, j: int)
+    requires seq_bitonic_up_to(s, m) && 0 <= j && j < m as int && j < s.len()
+    ensures seq_bitonic_at(s, s[j])
+    decreases m
+{
+    if j < m as int - 1 {
+        seq_bitonic_up_to_get(s, m - 1, j);
     }
-    let (b0, b1, b2, b3) = simd_sort8_v2(
-        unsafe load_unaligned::<K, 2>(bp),
-        unsafe load_unaligned::<K, 2>(bp + 2),
-        unsafe load_unaligned::<K, 2>(bp + 4),
-        unsafe load_unaligned::<K, 2>(bp + 6),
-    );
-    let (r0, r1, r2, r3, r4, r5, r6, r7) = simd_merge8_v2(a0, a1, a2, a3, b0, b1, b2, b3);
-    unsafe store_unaligned(p, ord.v_from_key(r0));
-    unsafe store_unaligned(p + 2, ord.v_from_key(r1));
-    unsafe store_unaligned(p + 4, ord.v_from_key(r2));
-    unsafe store_unaligned(p + 6, ord.v_from_key(r3));
-    let mut out: [T; 8] = [unsafe p[0]; 8];
-    let op = (&mut out[0]) as *mut T;
-    unsafe store_unaligned(op, ord.v_from_key(r4));
-    unsafe store_unaligned(op + 2, ord.v_from_key(r5));
-    unsafe store_unaligned(op + 4, ord.v_from_key(r6));
-    unsafe store_unaligned(op + 6, ord.v_from_key(r7));
-    for i in 8..n {
-        unsafe p[i] = unsafe op[i.wrapping_sub(8)];
+}
+
+lemma bitonic_up_to_from_sorted_rev<K: SimdMax>(a: Seq<K>, b: Seq<K>, rb: Seq<K>)
+    requires seq_sorted(a) && seq_sorted(b) && seq_is_rev(rb, b)
+    ensures seq_bitonic_up_to(a.concat(rb), a.len() + rb.len())
+{
+    let s = a.concat(rb);
+    let tot = s.len() as int;
+    let mut k: int = 0;
+    while k < tot
+        invariant 0 <= k && k <= tot
+        invariant seq_bitonic_up_to(s, k as nat)
+        decreases tot - k
+    {
+        bitonic_from_sorted_rev(a, b, rb, s[k]);
+        k += 1;
     }
+}
+
+lemma bitonic_half_clean_le_all<K: SimdMax>(a: Seq<K>, b: Seq<K>, lo: Seq<K>, hi: Seq<K>)
+    requires a.len() == b.len() && lo.len() == a.len() && hi.len() == a.len()
+    requires seq_bitonic_up_to(a.concat(b), a.len() + b.len())
+    requires seq_cx_pair(a, b, lo, hi)
+    ensures forall i in 0..lo.len() as int { forall j in 0..hi.len() as int { !K::less(&hi[j], &lo[i]) } }
+{
+    let m = a.len() as int;
+    let s = a.concat(b);
+    let mut k: int = 0;
+    while k < m
+        invariant 0 <= k && k <= m
+        invariant forall i in 0..k { forall j in 0..m { !K::less(&hi[j], &lo[i]) } }
+        decreases m - k
+    {
+        if K::less(&a[k], &b[k]) {
+            assert lo[k] == a[k] && s[k] == a[k] by {};
+            seq_bitonic_up_to_get(s, (2 * m) as nat, k);
+        } else {
+            if !K::less(&b[k], &a[k]) {
+                K::max_antisym(a[k], b[k]);
+            }
+            assert lo[k] == b[k] && s[m + k] == b[k] by {};
+            seq_bitonic_up_to_get(s, (2 * m) as nat, m + k);
+        }
+        bitonic_half_le_at(a, b, lo, hi, k);
+        k += 1;
+    }
+}
+
+lemma bitonic_half_clean_up_to<K: SimdMax>(a: Seq<K>, b: Seq<K>, lo: Seq<K>, hi: Seq<K>)
+    requires a.len() == b.len() && lo.len() == a.len() && hi.len() == a.len()
+    requires seq_bitonic_up_to(a.concat(b), a.len() + b.len())
+    requires seq_cx_pair(a, b, lo, hi)
+    ensures seq_bitonic_up_to(lo, lo.len())
+    ensures seq_bitonic_up_to(hi, hi.len())
+    ensures seq_perm(lo.concat(hi), a.concat(b))
+    ensures forall i in 0..lo.len() as int { forall j in 0..hi.len() as int { !K::less(&hi[j], &lo[i]) } }
+{
+    let m = a.len() as int;
+    let s = a.concat(b);
+    seq_cx_pair_perm(a, b, lo, hi);
+    bitonic_half_clean_le_all(a, b, lo, hi);
+    let mut k: int = 0;
+    while k < m
+        invariant 0 <= k && k <= m
+        invariant seq_bitonic_up_to(lo, k as nat)
+        invariant seq_bitonic_up_to(hi, k as nat)
+        decreases m - k
+    {
+        if K::less(&a[k], &b[k]) {
+            assert lo[k] == a[k] && hi[k] == b[k] && s[k] == a[k] && s[m + k] == b[k] by {};
+            seq_bitonic_up_to_get(s, (2 * m) as nat, k);
+            seq_bitonic_up_to_get(s, (2 * m) as nat, m + k);
+        } else {
+            if !K::less(&b[k], &a[k]) {
+                K::max_antisym(a[k], b[k]);
+            }
+            assert lo[k] == b[k] && hi[k] == a[k] && s[k] == a[k] && s[m + k] == b[k] by {};
+            seq_bitonic_up_to_get(s, (2 * m) as nat, m + k);
+            seq_bitonic_up_to_get(s, (2 * m) as nat, k);
+        }
+        bitonic_half_clean(a, b, lo, hi, lo[k]);
+        bitonic_half_clean(a, b, lo, hi, hi[k]);
+        k += 1;
+    }
+}
+
+lemma bitonic_combine_cleaned<K: SimdMax>(a: Seq<K>, b: Seq<K>, lo: Seq<K>, hi: Seq<K>, r_lo: Seq<K>, r_hi: Seq<K>)
+    requires a.len() == b.len() && lo.len() == a.len() && hi.len() == a.len()
+    requires seq_perm(lo.concat(hi), a.concat(b))
+    requires forall i in 0..lo.len() as int { forall j in 0..hi.len() as int { !K::less(&hi[j], &lo[i]) } }
+    requires seq_perm(r_lo, lo) && seq_sorted(r_lo)
+    requires seq_perm(r_hi, hi) && seq_sorted(r_hi)
+    ensures seq_perm(r_lo.concat(r_hi), a.concat(b))
+    ensures seq_sorted(r_lo.concat(r_hi))
+{
+    seq_perm_concat(r_lo, r_hi, lo, hi);
+    perm_trans_cf(r_lo.concat(r_hi), lo.concat(hi), a.concat(b));
+    seq_le_across_perms(lo, hi, r_lo, r_hi);
+    seq_sorted_concat_le(r_lo, r_hi);
+}
+
+lemma ord_le_trans<K: Ord>(a: &K, b: &K, c: &K)
+    requires !K::less(b, a) && !K::less(c, b)
+    ensures !K::less(c, a)
+{
+    if K::less(c, a) {
+        K::less_total(a, b);
+        if K::less(a, b) {
+            K::less_trans(c, a, b);
+        } else {
+            K::less_equiv(a, b, c);
+        }
+    }
+}
+
+lemma cx2_pair_ok<K: SimdMax>(x: K, y: K, lo: K, hi: K)
+    requires lo == if K::less(&x, &y) {
+        x
+    } else {
+        y
+    }
+    requires hi == if K::less(&y, &x) {
+        x
+    } else {
+        y
+    } || hi == if K::less(&x, &y) {
+        y
+    } else {
+        x
+    }
+    ensures hi == if K::less(&x, &y) {
+        y
+    } else {
+        x
+    }
+    ensures !K::less(&hi, &lo)
+    ensures seq_perm(Seq::<K>::empty().push(lo).push(hi), Seq::<K>::empty().push(x).push(y))
+    ensures seq_sorted(Seq::<K>::empty().push(lo).push(hi))
+{
+    let s0 = Seq::<K>::empty().push(x).push(y);
+    let s1 = Seq::<K>::empty().push(lo).push(hi);
+    if K::less(&x, &y) {
+        K::less_irrefl(&x);
+        if K::less(&y, &x) {
+            K::less_trans(&x, &y, &x);
+        }
+        assert hi == y && s1 == s0 by {};
+        seq_perm_refl(s0);
+    } else if K::less(&y, &x) {
+        assert hi == x && s1 == s0.update(0, y).update(1, x) by {};
+        seq_perm_swap(s0, 0, 1);
+    } else {
+        K::max_antisym(x, y);
+        assert hi == x && s1 == s0 by {};
+        seq_perm_refl(s0);
+    }
+}
+
+lemma seq_count_4<K>(x0: K, x1: K, x2: K, x3: K, t: K)
+    ensures seq_count(Seq::<K>::empty().push(x0).push(x1).push(x2).push(x3), t) as int == if x0 == t {
+        1 as int
+    } else {
+        0 as int
+    } + if x1 == t {
+        1
+    } else {
+        0
+    } + if x2 == t {
+        1
+    } else {
+        0
+    } + if x3 == t {
+        1
+    } else {
+        0
+    }
+{
+    let e = Seq::<K>::empty();
+    seq_count_push(e, x0, t);
+    seq_count_push(e.push(x0), x1, t);
+    seq_count_push(e.push(x0).push(x1), x2, t);
+    seq_count_push(e.push(x0).push(x1).push(x2), x3, t);
+}
+
+lemma sort4_step_counts<K: SimdMax>(
+    x0: K,
+    x1: K,
+    x2: K,
+    x3: K,
+    a0: K,
+    a1: K,
+    a2: K,
+    a3: K,
+    b0: K,
+    b1: K,
+    b2: K,
+    b3: K,
+    c1: K,
+    c2: K,
+    t: K,
+)
+    requires a0 == if K::less(&x0, &x1) {
+        x0
+    } else {
+        x1
+    } && a1 == if K::less(&x0, &x1) {
+        x1
+    } else {
+        x0
+    }
+    requires a2 == if K::less(&x2, &x3) {
+        x2
+    } else {
+        x3
+    } && a3 == if K::less(&x2, &x3) {
+        x3
+    } else {
+        x2
+    }
+    requires b0 == if K::less(&a0, &a2) {
+        a0
+    } else {
+        a2
+    } && b2 == if K::less(&a0, &a2) {
+        a2
+    } else {
+        a0
+    }
+    requires b1 == if K::less(&a1, &a3) {
+        a1
+    } else {
+        a3
+    } && b3 == if K::less(&a1, &a3) {
+        a3
+    } else {
+        a1
+    }
+    requires c1 == if K::less(&b1, &b2) {
+        b1
+    } else {
+        b2
+    } && c2 == if K::less(&b1, &b2) {
+        b2
+    } else {
+        b1
+    }
+    ensures seq_count(Seq::<K>::empty().push(b0).push(c1).push(c2).push(b3), t) == seq_count(
+        Seq::<K>::empty().push(x0).push(x1).push(x2).push(x3),
+        t,
+    )
+{
+    seq_count_4(x0, x1, x2, x3, t);
+    seq_count_4(b0, c1, c2, b3, t);
+}
+
+lemma sort4_net_lane<K: SimdMax>(
+    x0: K,
+    x1: K,
+    x2: K,
+    x3: K,
+    a0: K,
+    a1: K,
+    a2: K,
+    a3: K,
+    b0: K,
+    b1: K,
+    b2: K,
+    b3: K,
+    c1: K,
+    c2: K,
+)
+    requires a0 == if K::less(&x0, &x1) {
+        x0
+    } else {
+        x1
+    } && a1 == if K::less(&x0, &x1) {
+        x1
+    } else {
+        x0
+    }
+    requires a2 == if K::less(&x2, &x3) {
+        x2
+    } else {
+        x3
+    } && a3 == if K::less(&x2, &x3) {
+        x3
+    } else {
+        x2
+    }
+    requires b0 == if K::less(&a0, &a2) {
+        a0
+    } else {
+        a2
+    } && b2 == if K::less(&a0, &a2) {
+        a2
+    } else {
+        a0
+    }
+    requires b1 == if K::less(&a1, &a3) {
+        a1
+    } else {
+        a3
+    } && b3 == if K::less(&a1, &a3) {
+        a3
+    } else {
+        a1
+    }
+    requires c1 == if K::less(&b1, &b2) {
+        b1
+    } else {
+        b2
+    } && c2 == if K::less(&b1, &b2) {
+        b2
+    } else {
+        b1
+    }
+    ensures seq_sorted(Seq::<K>::empty().push(b0).push(c1).push(c2).push(b3))
+    ensures seq_perm(
+        Seq::<K>::empty().push(b0).push(c1).push(c2).push(b3),
+        Seq::<K>::empty().push(x0).push(x1).push(x2).push(x3),
+    )
+{
+    cx2_pair_ok(x0, x1, a0, a1);
+    cx2_pair_ok(x2, x3, a2, a3);
+    cx2_pair_ok(a0, a2, b0, b2);
+    cx2_pair_ok(a1, a3, b1, b3);
+    cx2_pair_ok(b1, b2, c1, c2);
+    // b0 <= a0 <= a1 and b0 <= a2 <= a3, so b0 <= b1 and b0 <= b2 => b0 <= c1
+    assert !K::less(&a0, &b0) && !K::less(&a2, &b0) by {
+        if K::less(&a0, &a2) {
+            K::less_irrefl(&a0);
+        } else {
+            K::less_irrefl(&a2);
+        }
+    };
+    ord_le_trans(&b0, &a0, &a1);
+    ord_le_trans(&b0, &a2, &a3);
+    assert !K::less(&b1, &b0) && !K::less(&b2, &b0) by {};
+    assert !K::less(&c1, &b0) by {};
+    // a0 <= a1 <= b3 and a2 <= a3 <= b3, so b1 <= b3 and b2 <= b3 => c2 <= b3
+    assert !K::less(&b3, &a1) && !K::less(&b3, &a3) by {
+        if K::less(&a1, &a3) {
+            K::less_irrefl(&a3);
+        } else {
+            K::less_irrefl(&a1);
+        }
+    };
+    ord_le_trans(&a0, &a1, &b3);
+    ord_le_trans(&a2, &a3, &b3);
+    assert !K::less(&b3, &b1) && !K::less(&b3, &b2) by {};
+    assert !K::less(&b3, &c2) by {};
+    ord_le_trans(&b0, &c1, &c2);
+    ord_le_trans(&b0, &c2, &b3);
+    ord_le_trans(&c1, &c2, &b3);
+    let sx = Seq::<K>::empty().push(x0).push(x1).push(x2).push(x3);
+    let sr = Seq::<K>::empty().push(b0).push(c1).push(c2).push(b3);
+    assert seq_sorted(sr) by {};
+    let mut k: int = 0;
+    while k < 4
+        invariant 0 <= k && k <= 4
+        invariant forall q in 0..k {
+            seq_count(sr, sr[q]) == seq_count(sx, sr[q]) && seq_count(sr, sx[q]) == seq_count(sx, sx[q])
+        }
+        decreases 4 - k
+    {
+        sort4_step_counts(x0, x1, x2, x3, a0, a1, a2, a3, b0, b1, b2, b3, c1, c2, sr[k]);
+        sort4_step_counts(x0, x1, x2, x3, a0, a1, a2, a3, b0, b1, b2, b3, c1, c2, sx[k]);
+        k += 1;
+    }
+}
+
+lemma seq_count_v4<K: SimdElement>(v: Simd<K, 4>, t: K)
+    ensures seq_count(simd_seq(v), t) as int == if v[0] == t {
+        1 as int
+    } else {
+        0 as int
+    } + if v[1] == t {
+        1
+    } else {
+        0
+    } + if v[2] == t {
+        1
+    } else {
+        0
+    } + if v[3] == t {
+        1
+    } else {
+        0
+    }
+{
+    simd_seq_props(v);
+    assert simd_seq(v) == Seq::<K>::empty().push(v[0]).push(v[1]).push(v[2]).push(v[3]) by {};
+    seq_count_4(v[0], v[1], v[2], v[3], t);
+}
+
+spec fn eq_bit<T>(a: T, b: T) int {
+    return if a == b {
+        1
+    } else {
+        0
+    };
+}
+
+lemma eq_bit_sum4<K>(a: K, b: K, c: K, d: K, t: K)
+    ensures seq_count(Seq::<K>::empty().push(a).push(b).push(c).push(d), t) as int == eq_bit(a, t) + eq_bit(b, t) + eq_bit(
+        c,
+        t,
+    ) + eq_bit(d, t)
+{
+    seq_count_4(a, b, c, d, t);
+}
+
+lemma eq_bit_sum_v4<K: SimdElement>(v: Simd<K, 4>, t: K)
+    ensures seq_count(simd_seq(v), t) as int == eq_bit(v[0], t) + eq_bit(v[1], t) + eq_bit(v[2], t) + eq_bit(v[3], t)
+{
+    seq_count_v4(v, t);
+}
+
+lemma transpose4_count<K: SimdMax>(
+    v0: Simd<K, 4>,
+    v1: Simd<K, 4>,
+    v2: Simd<K, 4>,
+    v3: Simd<K, 4>,
+    s0: Simd<K, 4>,
+    s1: Simd<K, 4>,
+    s2: Simd<K, 4>,
+    s3: Simd<K, 4>,
+    t: K,
+)
+    requires seq_perm(simd_seq(s0), Seq::<K>::empty().push(v0[0]).push(v1[0]).push(v2[0]).push(v3[0]))
+    requires seq_perm(simd_seq(s1), Seq::<K>::empty().push(v0[1]).push(v1[1]).push(v2[1]).push(v3[1]))
+    requires seq_perm(simd_seq(s2), Seq::<K>::empty().push(v0[2]).push(v1[2]).push(v2[2]).push(v3[2]))
+    requires seq_perm(simd_seq(s3), Seq::<K>::empty().push(v0[3]).push(v1[3]).push(v2[3]).push(v3[3]))
+    ensures seq_count(simd_seq(s0).concat(simd_seq(s1)).concat(simd_seq(s2).concat(simd_seq(s3))), t) == seq_count(
+        simd_seq(v0).concat(simd_seq(v1)).concat(simd_seq(v2).concat(simd_seq(v3))),
+        t,
+    )
+{
+    let sv0 = simd_seq(v0);
+    let sv1 = simd_seq(v1);
+    let sv2 = simd_seq(v2);
+    let sv3 = simd_seq(v3);
+    let ss0 = simd_seq(s0);
+    let ss1 = simd_seq(s1);
+    let ss2 = simd_seq(s2);
+    let ss3 = simd_seq(s3);
+    seq_count_concat(ss0, ss1, t);
+    seq_count_concat(ss2, ss3, t);
+    seq_count_concat(ss0.concat(ss1), ss2.concat(ss3), t);
+    seq_count_concat(sv0, sv1, t);
+    seq_count_concat(sv2, sv3, t);
+    seq_count_concat(sv0.concat(sv1), sv2.concat(sv3), t);
+    eq_bit_sum_v4(v0, t);
+    eq_bit_sum_v4(v1, t);
+    eq_bit_sum_v4(v2, t);
+    eq_bit_sum_v4(v3, t);
+    let e = Seq::<K>::empty();
+    let c0 = e.push(v0[0]).push(v1[0]).push(v2[0]).push(v3[0]);
+    let c1 = e.push(v0[1]).push(v1[1]).push(v2[1]).push(v3[1]);
+    let c2 = e.push(v0[2]).push(v1[2]).push(v2[2]).push(v3[2]);
+    let c3 = e.push(v0[3]).push(v1[3]).push(v2[3]).push(v3[3]);
+    seq_perm_count(ss0, c0, t);
+    seq_perm_count(ss1, c1, t);
+    seq_perm_count(ss2, c2, t);
+    seq_perm_count(ss3, c3, t);
+    eq_bit_sum4(v0[0], v1[0], v2[0], v3[0], t);
+    eq_bit_sum4(v0[1], v1[1], v2[1], v3[1], t);
+    eq_bit_sum4(v0[2], v1[2], v2[2], v3[2], t);
+    eq_bit_sum4(v0[3], v1[3], v2[3], v3[3], t);
+}
+
+lemma simd_rev4<K: SimdElement>(br: Simd<K, 4>, b: Simd<K, 4>)
+    requires br[0] == b[3] && br[1] == b[2] && br[2] == b[1] && br[3] == b[0]
+    ensures seq_is_rev(simd_seq(br), simd_seq(b))
+{
+    simd_seq_props(b);
+    simd_seq_props(br);
+    let sb = simd_seq(b);
+    let sbr = simd_seq(br);
+    assert sbr[0] == sb[3] && sbr[1] == sb[2] && sbr[2] == sb[1] && sbr[3] == sb[0] by {};
+    let mut k: int = 0;
+    while k < 4
+        invariant 0 <= k && k <= 4
+        invariant forall q in 0..k { sbr[q] == sb[3 - q] }
+        decreases 4 - k
+    {
+        if k == 0 {
+            assert sbr[0] == sb[3] by {};
+        } else if k == 1 {
+            assert sbr[1] == sb[2] by {};
+        } else if k == 2 {
+            assert sbr[2] == sb[1] by {};
+        } else {
+            assert sbr[3] == sb[0] by {};
+        }
+        k += 1;
+    }
+}
+
+lemma transpose4_perm<K: SimdMax>(
+    v0: Simd<K, 4>,
+    v1: Simd<K, 4>,
+    v2: Simd<K, 4>,
+    v3: Simd<K, 4>,
+    s0: Simd<K, 4>,
+    s1: Simd<K, 4>,
+    s2: Simd<K, 4>,
+    s3: Simd<K, 4>,
+)
+    requires seq_perm(simd_seq(s0), Seq::<K>::empty().push(v0[0]).push(v1[0]).push(v2[0]).push(v3[0]))
+    requires seq_perm(simd_seq(s1), Seq::<K>::empty().push(v0[1]).push(v1[1]).push(v2[1]).push(v3[1]))
+    requires seq_perm(simd_seq(s2), Seq::<K>::empty().push(v0[2]).push(v1[2]).push(v2[2]).push(v3[2]))
+    requires seq_perm(simd_seq(s3), Seq::<K>::empty().push(v0[3]).push(v1[3]).push(v2[3]).push(v3[3]))
+    ensures seq_perm(
+        simd_seq(s0).concat(simd_seq(s1)).concat(simd_seq(s2).concat(simd_seq(s3))),
+        simd_seq(v0).concat(simd_seq(v1)).concat(simd_seq(v2).concat(simd_seq(v3))),
+    )
+{
+    simd_seq_props(v0);
+    simd_seq_props(v1);
+    simd_seq_props(v2);
+    simd_seq_props(v3);
+    simd_seq_props(s0);
+    simd_seq_props(s1);
+    simd_seq_props(s2);
+    simd_seq_props(s3);
+    let lhs = simd_seq(s0).concat(simd_seq(s1)).concat(simd_seq(s2).concat(simd_seq(s3)));
+    let rhs = simd_seq(v0).concat(simd_seq(v1)).concat(simd_seq(v2).concat(simd_seq(v3)));
+    let mut k: int = 0;
+    while k < 16
+        invariant 0 <= k && k <= 16
+        invariant forall q in 0..k {
+            seq_count(lhs, lhs[q]) == seq_count(rhs, lhs[q]) && seq_count(lhs, rhs[q]) == seq_count(rhs, rhs[q])
+        }
+        decreases 16 - k
+    {
+        transpose4_count(v0, v1, v2, v3, s0, s1, s2, s3, lhs[k]);
+        transpose4_count(v0, v1, v2, v3, s0, s1, s2, s3, rhs[k]);
+        k += 1;
+    }
+    seq_perm_intro(lhs, rhs);
+}
+
+lemma seq_count_eq<T>(a: Seq<T>, b: Seq<T>, x: T)
+    requires a == b
+    ensures seq_count(a, x) == seq_count(b, x)
+    decreases a.len()
+{
+    if a.len() > 0 {
+        assert a.take(a.len() - 1) == b.take(b.len() - 1) by {};
+        seq_count_eq(a.take(a.len() - 1), b.take(b.len() - 1), x);
+    }
+}
+
+lemma seq_eq_sorted_perm<K: Ord>(a: Seq<K>, b: Seq<K>, oa: Seq<K>, ob: Seq<K>)
+    requires a == b
+    requires oa == ob
+    requires seq_sorted(b)
+    requires seq_perm(b, ob)
+    ensures seq_sorted(a)
+    ensures seq_perm(a, oa)
+{
+    assert forall i in 0..a.len() as int { a[i] == b[i] } by {};
+    assert forall i in 0..oa.len() as int { oa[i] == ob[i] } by {};
+    let mut k: int = 0;
+    while k < a.len() as int
+        invariant 0 <= k && k <= a.len() as int
+        invariant forall q in 0..k {
+            seq_count(a, a[q]) == seq_count(oa, a[q]) && seq_count(a, oa[q]) == seq_count(oa, oa[q])
+        }
+        decreases a.len() as int - k
+    {
+        seq_count_eq(a, b, a[k]);
+        seq_count_eq(oa, ob, a[k]);
+        seq_perm_count(b, ob, a[k]);
+        seq_count_eq(a, b, oa[k]);
+        seq_count_eq(oa, ob, oa[k]);
+        seq_perm_count(b, ob, oa[k]);
+        k += 1;
+    }
+    seq_perm_intro(a, oa);
+}
+
+lemma seq_eq_outside_preserve4<T>(a: Seq<T>, b: Seq<T>, lo: int, hi: int, k: int)
+    requires seq_eq_outside(a, b, lo, hi) && 0 <= k && k + 4 <= lo
+    ensures a[k] == b[k] && a[k + 1] == b[k + 1] && a[k + 2] == b[k + 2] && a[k + 3] == b[k + 3]
+{
+    seq_eq_outside_at(a, b, lo, hi, k);
+    seq_eq_outside_at(a, b, lo, hi, k + 1);
+    seq_eq_outside_at(a, b, lo, hi, k + 2);
+    seq_eq_outside_at(a, b, lo, hi, k + 3);
+}
+
+lemma simd_v4_cat2_sorted_perm<K: SimdElement + Ord>(
+    r: Simd<K, 4>,
+    v: Simd<K, 4>,
+    r_lo: Seq<K>,
+    r_hi: Seq<K>,
+    v_lo: Seq<K>,
+    v_hi: Seq<K>,
+)
+    requires r_lo.len() == 2 && r_hi.len() == 2 && v_lo.len() == 2 && v_hi.len() == 2
+    requires r_lo[0] == r[0] && r_lo[1] == r[1] && r_hi[0] == r[2] && r_hi[1] == r[3]
+    requires v_lo[0] == v[0] && v_lo[1] == v[1] && v_hi[0] == v[2] && v_hi[1] == v[3]
+    requires seq_sorted(r_lo.concat(r_hi))
+    requires seq_perm(r_lo.concat(r_hi), v_lo.concat(v_hi))
+    ensures seq_sorted(simd_seq(r))
+    ensures seq_perm(simd_seq(r), simd_seq(v))
+{
+    simd_seq_props(r);
+    simd_seq_props(v);
+    let sr = simd_seq(r);
+    let sv = simd_seq(v);
+    let rr = r_lo.concat(r_hi);
+    let vv = v_lo.concat(v_hi);
+    assert sr.len() == 4 && rr.len() == 4 && sv.len() == 4 && vv.len() == 4 by {};
+    assert sr[0] == rr[0] && sr[1] == rr[1] && sr[2] == rr[2] && sr[3] == rr[3] by {};
+    assert sv[0] == vv[0] && sv[1] == vv[1] && sv[2] == vv[2] && sv[3] == vv[3] by {};
+    let mut k: int = 0;
+    while k < 4
+        invariant 0 <= k && k <= 4
+        invariant forall q in 0..k { sr[q] == rr[q] && sv[q] == vv[q] }
+        decreases 4 - k
+    {
+        if k == 0 {
+            assert sr[0] == rr[0] && sv[0] == vv[0] by {};
+        } else if k == 1 {
+            assert sr[1] == rr[1] && sv[1] == vv[1] by {};
+        } else if k == 2 {
+            assert sr[2] == rr[2] && sv[2] == vv[2] by {};
+        } else {
+            assert sr[3] == rr[3] && sv[3] == vv[3] by {};
+        }
+        k += 1;
+    }
+    assert sr == rr by {};
+    assert sv == vv by {};
+    seq_eq_sorted_perm(sr, rr, sv, vv);
+}
+
+lemma seq_bitonic_up_to_eq<K: SimdMax>(s1: Seq<K>, s2: Seq<K>, k: nat)
+    requires s1 == s2
+    requires seq_bitonic_up_to(s1, k)
+    ensures seq_bitonic_up_to(s2, k)
+{}
+
+lemma seq_take_skip_from_eq_outside<T>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
+    requires seq_eq_outside(a, b, lo, hi) && 0 <= lo && lo <= hi && hi <= a.len()
+    ensures a.take(lo) == b.take(lo) && a.skip(hi) == b.skip(hi)
+{
+    assert a.take(lo) == b.take(lo) by {
+        assert a.take(lo).len() == b.take(lo).len() by {};
+        assert forall k in 0..lo { a.take(lo)[k] == b.take(lo)[k] } by {};
+    };
+    assert a.skip(hi) == b.skip(hi) by {
+        assert a.skip(hi).len() == b.skip(hi).len() by {};
+        assert forall k in 0..a.len() - hi { a.skip(hi)[k] == b.skip(hi)[k] } by {};
+    };
 }
 
 // --- 4-lane (`i32`, `u32`, `f32`) bitonic sorting networks (up to 32 elements in 8 registers) ---
 
 @always_inline
-const fn simd_clean_v4<K: SimdInt>(v: Simd<K, 4>) Simd<K, 4>
+const fn simd_clean_v4<K: SimdMax>(v: Simd<K, 4>) Simd<K, 4>
+    requires seq_bitonic_up_to(simd_seq(v), 4)
+    ensures |r| seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r))
     panics if false
 {
     let m2 = Mask::<4>::from_array([false, false, true, true]);
@@ -14897,11 +18019,36 @@ const fn simd_clean_v4<K: SimdInt>(v: Simd<K, 4>) Simd<K, 4>
     let s2 = swizzle(v, [2, 3, 0, 1]);
     let v1 = m2.choose(v.max(s2), v.min(s2));
     let s1 = swizzle(v1, [1, 0, 3, 2]);
-    return m1.choose(v1.max(s1), v1.min(s1));
+    let r = m1.choose(v1.max(s1), v1.min(s1));
+    assert seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r)) by {
+        simd_seq_props(v);
+        simd_seq_props(v1);
+        simd_seq_props(r);
+        let a = Seq::<K>::empty().push(v[0]).push(v[1]);
+        let b = Seq::<K>::empty().push(v[2]).push(v[3]);
+        let lo = Seq::<K>::empty().push(v1[0]).push(v1[1]);
+        let hi = Seq::<K>::empty().push(v1[2]).push(v1[3]);
+        let r_lo = Seq::<K>::empty().push(r[0]).push(r[1]);
+        let r_hi = Seq::<K>::empty().push(r[2]).push(r[3]);
+        assert simd_seq(v) == a.concat(b) by {};
+        assert simd_seq(r) == r_lo.concat(r_hi) by {};
+        assert a.len() + b.len() == 4 by {};
+        seq_bitonic_up_to_eq(simd_seq(v), a.concat(b), 4);
+        cx2_pair_ok(v[0], v[2], v1[0], v1[2]);
+        cx2_pair_ok(v[1], v[3], v1[1], v1[3]);
+        assert seq_cx_pair(a, b, lo, hi) by {};
+        bitonic_half_clean_up_to(a, b, lo, hi);
+        cx2_pair_ok(v1[0], v1[1], r[0], r[1]);
+        cx2_pair_ok(v1[2], v1[3], r[2], r[3]);
+        bitonic_combine_cleaned(a, b, lo, hi, r_lo, r_hi);
+        simd_v4_cat2_sorted_perm(r, v, r_lo, r_hi, a, b);
+    };
+    return r;
 }
 
 @always_inline
-const fn simd_sort_v4<K: SimdInt>(v: Simd<K, 4>) Simd<K, 4>
+const fn simd_sort_v4<K: SimdMax>(v: Simd<K, 4>) Simd<K, 4>
+    ensures |r| seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r))
     panics if false
 {
     let m1 = Mask::<4>::from_array([false, true, false, true]);
@@ -14911,42 +18058,249 @@ const fn simd_sort_v4<K: SimdInt>(v: Simd<K, 4>) Simd<K, 4>
     let s2 = swizzle(v1, [3, 2, 1, 0]);
     let v2 = m2.choose(v1.max(s2), v1.min(s2));
     let s3 = swizzle(v2, [1, 0, 3, 2]);
-    return m1.choose(v2.max(s3), v2.min(s3));
+    let r = m1.choose(v2.max(s3), v2.min(s3));
+    assert seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r)) by {
+        simd_seq_props(v);
+        simd_seq_props(v1);
+        simd_seq_props(v2);
+        simd_seq_props(r);
+        let p0 = Seq::<K>::empty().push(v[0]).push(v[1]);
+        let p1 = Seq::<K>::empty().push(v[2]).push(v[3]);
+        let a = Seq::<K>::empty().push(v1[0]).push(v1[1]);
+        let b = Seq::<K>::empty().push(v1[2]).push(v1[3]);
+        let rb = Seq::<K>::empty().push(v1[3]).push(v1[2]);
+        let lo = Seq::<K>::empty().push(v2[0]).push(v2[1]);
+        let hi = Seq::<K>::empty().push(v2[3]).push(v2[2]);
+        let hi_sw = Seq::<K>::empty().push(v2[2]).push(v2[3]);
+        let r_lo = Seq::<K>::empty().push(r[0]).push(r[1]);
+        let r_hi = Seq::<K>::empty().push(r[2]).push(r[3]);
+        assert simd_seq(v) == p0.concat(p1) by {};
+        assert simd_seq(r) == r_lo.concat(r_hi) by {};
+        cx2_pair_ok(v[0], v[1], v1[0], v1[1]);
+        cx2_pair_ok(v[2], v[3], v1[2], v1[3]);
+        assert seq_is_rev(rb, b) by {};
+        seq_rev_perm(rb, b);
+        perm_trans_cf(rb, b, p1);
+        seq_perm_concat(a, rb, p0, p1);
+        cx2_pair_ok(v1[0], v1[3], v2[0], v2[3]);
+        cx2_pair_ok(v1[1], v1[2], v2[1], v2[2]);
+        assert seq_cx_pair(a, rb, lo, hi) by {};
+        bitonic_up_to_from_sorted_rev(a, b, rb);
+        bitonic_half_clean_up_to(a, rb, lo, hi);
+        cx2_pair_ok(v2[0], v2[1], r[0], r[1]);
+        cx2_pair_ok(v2[2], v2[3], r[2], r[3]);
+        assert seq_is_rev(hi_sw, hi) by {};
+        seq_rev_perm(hi_sw, hi);
+        perm_trans_cf(r_hi, hi_sw, hi);
+        bitonic_combine_cleaned(a, rb, lo, hi, r_lo, r_hi);
+        perm_trans_cf(r_lo.concat(r_hi), a.concat(rb), p0.concat(p1));
+        simd_v4_cat2_sorted_perm(r, v, r_lo, r_hi, p0, p1);
+    };
+    return r;
+}
+
+interface SimdBitonic<K: SimdMax, const N: usize> {
+    const fn rev(v: Simd<K, N>) Simd<K, N>
+        ensures |r| seq_is_rev(simd_seq(r), simd_seq(v))
+        panics if false;
+
+    const fn clean(v: Simd<K, N>) Simd<K, N>
+        requires seq_bitonic_up_to(simd_seq(v), N as nat)
+        ensures |r| seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r))
+        panics if false;
+}
+
+struct SimdBitonic4 {}
+
+extend<K: SimdMax> SimdBitonic4 as SimdBitonic<K, 4> {
+    @always_inline
+    pub const fn rev(v: Simd<K, 4>) Simd<K, 4> {
+        let r = swizzle(v, [3, 2, 1, 0]);
+        simd_rev4(r, v);
+        return r;
+    }
+
+    @always_inline
+    pub const fn clean(v: Simd<K, 4>) Simd<K, 4> {
+        return simd_clean_v4(v);
+    }
 }
 
 @always_inline
-const fn simd_merge2_v4<K: SimdInt>(a: Simd<K, 4>, b: Simd<K, 4>) (Simd<K, 4>, Simd<K, 4>)
-    panics if false
-{
-    let br = swizzle(b, [3, 2, 1, 0]);
-    return (simd_clean_v4(a.min(br)), simd_clean_v4(a.max(br)));
-}
-
-@always_inline
-const fn simd_merge4_v4<K: SimdInt>(a0: Simd<K, 4>, a1: Simd<K, 4>, b0: Simd<K, 4>, b1: Simd<K, 4>) (
-    Simd<K, 4>,
-    Simd<K, 4>,
-    Simd<K, 4>,
-    Simd<K, 4>
+const fn simd_merge2<K: SimdMax, const N: usize, B: SimdBitonic<K, N>>(a: Simd<K, N>, b: Simd<K, N>) (
+    Simd<K, N>,
+    Simd<K, N>
 )
+    requires seq_sorted(simd_seq(a)) && seq_sorted(simd_seq(b))
+    ensures |r| seq_perm(simd_seq(r.0).concat(simd_seq(r.1)), simd_seq(a).concat(simd_seq(b)))
+    ensures |r| seq_sorted(simd_seq(r.0).concat(simd_seq(r.1)))
     panics if false
 {
-    let rb0 = swizzle(b1, [3, 2, 1, 0]);
-    let rb1 = swizzle(b0, [3, 2, 1, 0]);
+    let br = B::rev(b);
+    let x = a.min(br);
+    let y = a.max(br);
+
+    assert seq_bitonic_up_to(simd_seq(x), N as nat) && seq_bitonic_up_to(simd_seq(y), N as nat) && seq_perm(
+        simd_seq(x).concat(simd_seq(y)),
+        simd_seq(a).concat(simd_seq(br)),
+    ) && seq_perm(simd_seq(a).concat(simd_seq(br)), simd_seq(a).concat(simd_seq(b))) && forall i in 0..N as int {
+        forall j in 0..N as int { !K::less(&simd_seq(y)[j], &simd_seq(x)[i]) }
+    } by {
+        simd_seq_props(a);
+        simd_seq_props(b);
+        simd_seq_props(br);
+        simd_seq_props(x);
+        simd_seq_props(y);
+        seq_rev_perm(simd_seq(br), simd_seq(b));
+        seq_perm_refl(simd_seq(a));
+        seq_perm_concat(simd_seq(a), simd_seq(br), simd_seq(a), simd_seq(b));
+        simd_minmax_cx(a, br, x, y);
+        bitonic_up_to_from_sorted_rev(simd_seq(a), simd_seq(b), simd_seq(br));
+        bitonic_half_clean_up_to(simd_seq(a), simd_seq(br), simd_seq(x), simd_seq(y));
+    };
+    let r0 = B::clean(x);
+    let r1 = B::clean(y);
+
+    assert seq_perm(simd_seq(r0).concat(simd_seq(r1)), simd_seq(a).concat(simd_seq(b))) && seq_sorted(
+        simd_seq(r0).concat(simd_seq(r1)),
+    ) by {
+        bitonic_combine_cleaned(simd_seq(a), simd_seq(br), simd_seq(x), simd_seq(y), simd_seq(r0), simd_seq(r1));
+        perm_trans_cf(
+            simd_seq(r0).concat(simd_seq(r1)),
+            simd_seq(a).concat(simd_seq(br)),
+            simd_seq(a).concat(simd_seq(b)),
+        );
+    };
+    return (r0, r1);
+}
+
+@always_inline
+const fn simd_merge4<K: SimdMax, const N: usize, B: SimdBitonic<K, N>>(
+    a0: Simd<K, N>,
+    a1: Simd<K, N>,
+    b0: Simd<K, N>,
+    b1: Simd<K, N>,
+) (Simd<K, N>, Simd<K, N>, Simd<K, N>, Simd<K, N>)
+    requires seq_sorted(simd_seq(a0).concat(simd_seq(a1)))
+    requires seq_sorted(simd_seq(b0).concat(simd_seq(b1)))
+    ensures |r| seq_perm(
+        simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))),
+        simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(b0).concat(simd_seq(b1))),
+    )
+    ensures |r| seq_sorted(simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))))
+    panics if false
+{
+    let rb0 = B::rev(b1);
+    let rb1 = B::rev(b0);
     let x0 = a0.min(rb0);
     let y0 = a0.max(rb0);
     let x1 = a1.min(rb1);
     let y1 = a1.max(rb1);
-    return (simd_clean_v4(x0.min(x1)), simd_clean_v4(x0.max(x1)), simd_clean_v4(y0.min(y1)), simd_clean_v4(y0.max(y1)));
+    let u0 = x0.min(x1);
+    let u1 = x0.max(x1);
+    let u2 = y0.min(y1);
+    let u3 = y0.max(y1);
+
+    assert seq_bitonic_up_to(simd_seq(u0), N as nat) && seq_bitonic_up_to(simd_seq(u1), N as nat) && seq_bitonic_up_to(
+        simd_seq(u2),
+        N as nat,
+    ) && seq_bitonic_up_to(simd_seq(u3), N as nat) && seq_perm(
+        simd_seq(x0).concat(simd_seq(x1)).concat(simd_seq(y0).concat(simd_seq(y1))),
+        simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(b0).concat(simd_seq(b1))),
+    ) && seq_perm(simd_seq(u0).concat(simd_seq(u1)), simd_seq(x0).concat(simd_seq(x1))) && seq_perm(
+        simd_seq(u2).concat(simd_seq(u3)),
+        simd_seq(y0).concat(simd_seq(y1)),
+    ) && forall i in 0..simd_seq(x0).concat(simd_seq(x1)).len() as int {
+        forall j in 0..simd_seq(y0).concat(simd_seq(y1)).len() as int {
+            !K::less(&simd_seq(y0).concat(simd_seq(y1))[j], &simd_seq(x0).concat(simd_seq(x1))[i])
+        }
+    } && forall i in 0..N as int { forall j in 0..N as int { !K::less(&simd_seq(u1)[j], &simd_seq(u0)[i]) } } && forall i in 0..N as int {
+        forall j in 0..N as int { !K::less(&simd_seq(u3)[j], &simd_seq(u2)[i]) }
+    } by {
+        simd_seq_props(a0);
+        simd_seq_props(a1);
+        simd_seq_props(b0);
+        simd_seq_props(b1);
+        simd_seq_props(rb0);
+        simd_seq_props(rb1);
+        simd_seq_props(x0);
+        simd_seq_props(x1);
+        simd_seq_props(y0);
+        simd_seq_props(y1);
+        simd_seq_props(u0);
+        simd_seq_props(u1);
+        simd_seq_props(u2);
+        simd_seq_props(u3);
+        let sa = simd_seq(a0).concat(simd_seq(a1));
+        let sb = simd_seq(b0).concat(simd_seq(b1));
+        let srb = simd_seq(rb0).concat(simd_seq(rb1));
+        let sx = simd_seq(x0).concat(simd_seq(x1));
+        let sy = simd_seq(y0).concat(simd_seq(y1));
+        seq_is_rev_concat(simd_seq(rb0), simd_seq(rb1), simd_seq(b0), simd_seq(b1));
+        seq_rev_perm(srb, sb);
+        seq_perm_refl(sa);
+        seq_perm_concat(sa, srb, sa, sb);
+        simd_minmax_cx(a0, rb0, x0, y0);
+        simd_minmax_cx(a1, rb1, x1, y1);
+        seq_cx_pair_concat(
+            simd_seq(a0),
+            simd_seq(a1),
+            simd_seq(rb0),
+            simd_seq(rb1),
+            simd_seq(x0),
+            simd_seq(x1),
+            simd_seq(y0),
+            simd_seq(y1),
+        );
+        bitonic_up_to_from_sorted_rev(sa, sb, srb);
+        bitonic_half_clean_up_to(sa, srb, sx, sy);
+        perm_trans_cf(sx.concat(sy), sa.concat(srb), sa.concat(sb));
+        simd_minmax_cx(x0, x1, u0, u1);
+        simd_minmax_cx(y0, y1, u2, u3);
+        bitonic_half_clean_up_to(simd_seq(x0), simd_seq(x1), simd_seq(u0), simd_seq(u1));
+        bitonic_half_clean_up_to(simd_seq(y0), simd_seq(y1), simd_seq(u2), simd_seq(u3));
+    };
+    let r0 = B::clean(u0);
+    let r1 = B::clean(u1);
+    let r2 = B::clean(u2);
+    let r3 = B::clean(u3);
+
+    assert seq_perm(
+        simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))),
+        simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(b0).concat(simd_seq(b1))),
+    ) && seq_sorted(simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)))) by {
+        let sx = simd_seq(x0).concat(simd_seq(x1));
+        let sy = simd_seq(y0).concat(simd_seq(y1));
+        let sr01 = simd_seq(r0).concat(simd_seq(r1));
+        let sr23 = simd_seq(r2).concat(simd_seq(r3));
+        bitonic_combine_cleaned(simd_seq(x0), simd_seq(x1), simd_seq(u0), simd_seq(u1), simd_seq(r0), simd_seq(r1));
+        bitonic_combine_cleaned(simd_seq(y0), simd_seq(y1), simd_seq(u2), simd_seq(u3), simd_seq(r2), simd_seq(r3));
+        seq_perm_concat(sr01, sr23, sx, sy);
+        perm_trans_cf(
+            sr01.concat(sr23),
+            sx.concat(sy),
+            simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(b0).concat(simd_seq(b1))),
+        );
+        seq_le_across_perms(sx, sy, sr01, sr23);
+        seq_sorted_concat_le(sr01, sr23);
+    };
+    return (r0, r1, r2, r3);
 }
 
 @always_inline
-const fn simd_sort16_v4<K: SimdInt>(v0: Simd<K, 4>, v1: Simd<K, 4>, v2: Simd<K, 4>, v3: Simd<K, 4>) (
+const fn simd_sort16_v4_cols<K: SimdMax>(v0: Simd<K, 4>, v1: Simd<K, 4>, v2: Simd<K, 4>, v3: Simd<K, 4>) (
     Simd<K, 4>,
     Simd<K, 4>,
     Simd<K, 4>,
     Simd<K, 4>
 )
+    ensures |r| seq_sorted(simd_seq(r.0)) && seq_sorted(simd_seq(r.1)) && seq_sorted(simd_seq(r.2)) && seq_sorted(
+        simd_seq(r.3),
+    )
+    ensures |r| seq_perm(
+        simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))),
+        simd_seq(v0).concat(simd_seq(v1)).concat(simd_seq(v2).concat(simd_seq(v3))),
+    )
     panics if false
 {
     let a0 = v0.min(v1);
@@ -14959,36 +18313,250 @@ const fn simd_sort16_v4<K: SimdInt>(v0: Simd<K, 4>, v1: Simd<K, 4>, v2: Simd<K, 
     let b3 = a1.max(a3);
     let c1 = b1.min(b2);
     let c2 = b1.max(b2);
-    let t0 = interleave_low(b0, c1);
-    let t1 = interleave_high(b0, c1);
-    let t2 = interleave_low(c2, b3);
-    let t3 = interleave_high(c2, b3);
+    let t0 = shuffle(b0, c1, [0, 4, 1, 5]);
+    let t1 = shuffle(b0, c1, [2, 6, 3, 7]);
+    let t2 = shuffle(c2, b3, [0, 4, 1, 5]);
+    let t3 = shuffle(c2, b3, [2, 6, 3, 7]);
     let s0 = shuffle(t0, t2, [0, 1, 4, 5]);
     let s1 = shuffle(t0, t2, [2, 3, 6, 7]);
     let s2 = shuffle(t1, t3, [0, 1, 4, 5]);
     let s3 = shuffle(t1, t3, [2, 3, 6, 7]);
-    let (m0, m1) = simd_merge2_v4(s0, s1);
-    let (m2, m3) = simd_merge2_v4(s2, s3);
-    return simd_merge4_v4(m0, m1, m2, m3);
+
+    assert seq_sorted(simd_seq(s0)) && seq_perm(
+        simd_seq(s0),
+        Seq::<K>::empty().push(v0[0]).push(v1[0]).push(v2[0]).push(v3[0]),
+    ) by {
+        simd_seq_props(s0);
+        let c0 = Seq::<K>::empty().push(v0[0]).push(v1[0]).push(v2[0]).push(v3[0]);
+        let r0 = Seq::<K>::empty().push(b0[0]).push(c1[0]).push(c2[0]).push(b3[0]);
+        assert simd_seq(s0) == r0 by {};
+        sort4_net_lane(v0[0], v1[0], v2[0], v3[0], a0[0], a1[0], a2[0], a3[0], b0[0], b1[0], b2[0], b3[0], c1[0], c2[0]);
+        seq_eq_sorted_perm(simd_seq(s0), r0, c0, c0);
+    };
+
+    assert seq_sorted(simd_seq(s1)) && seq_perm(
+        simd_seq(s1),
+        Seq::<K>::empty().push(v0[1]).push(v1[1]).push(v2[1]).push(v3[1]),
+    ) by {
+        simd_seq_props(s1);
+        let c1_in = Seq::<K>::empty().push(v0[1]).push(v1[1]).push(v2[1]).push(v3[1]);
+        let r1 = Seq::<K>::empty().push(b0[1]).push(c1[1]).push(c2[1]).push(b3[1]);
+        assert simd_seq(s1) == r1 by {};
+        sort4_net_lane(v0[1], v1[1], v2[1], v3[1], a0[1], a1[1], a2[1], a3[1], b0[1], b1[1], b2[1], b3[1], c1[1], c2[1]);
+        seq_eq_sorted_perm(simd_seq(s1), r1, c1_in, c1_in);
+    };
+
+    assert seq_sorted(simd_seq(s2)) && seq_perm(
+        simd_seq(s2),
+        Seq::<K>::empty().push(v0[2]).push(v1[2]).push(v2[2]).push(v3[2]),
+    ) by {
+        simd_seq_props(s2);
+        let c2_in = Seq::<K>::empty().push(v0[2]).push(v1[2]).push(v2[2]).push(v3[2]);
+        let r2 = Seq::<K>::empty().push(b0[2]).push(c1[2]).push(c2[2]).push(b3[2]);
+        assert simd_seq(s2) == r2 by {};
+        sort4_net_lane(v0[2], v1[2], v2[2], v3[2], a0[2], a1[2], a2[2], a3[2], b0[2], b1[2], b2[2], b3[2], c1[2], c2[2]);
+        seq_eq_sorted_perm(simd_seq(s2), r2, c2_in, c2_in);
+    };
+
+    assert seq_sorted(simd_seq(s3)) && seq_perm(
+        simd_seq(s3),
+        Seq::<K>::empty().push(v0[3]).push(v1[3]).push(v2[3]).push(v3[3]),
+    ) by {
+        simd_seq_props(s3);
+        let c3_in = Seq::<K>::empty().push(v0[3]).push(v1[3]).push(v2[3]).push(v3[3]);
+        let r3 = Seq::<K>::empty().push(b0[3]).push(c1[3]).push(c2[3]).push(b3[3]);
+        assert simd_seq(s3) == r3 by {};
+        sort4_net_lane(v0[3], v1[3], v2[3], v3[3], a0[3], a1[3], a2[3], a3[3], b0[3], b1[3], b2[3], b3[3], c1[3], c2[3]);
+        seq_eq_sorted_perm(simd_seq(s3), r3, c3_in, c3_in);
+    };
+
+    assert seq_perm(
+        simd_seq(s0).concat(simd_seq(s1)).concat(simd_seq(s2).concat(simd_seq(s3))),
+        simd_seq(v0).concat(simd_seq(v1)).concat(simd_seq(v2).concat(simd_seq(v3))),
+    ) by {
+        transpose4_perm(v0, v1, v2, v3, s0, s1, s2, s3);
+    };
+    return (s0, s1, s2, s3);
 }
 
 @always_inline
-const fn simd_merge8_v4<K: SimdInt>(
-    a0: Simd<K, 4>,
-    a1: Simd<K, 4>,
-    a2: Simd<K, 4>,
-    a3: Simd<K, 4>,
-    b0: Simd<K, 4>,
-    b1: Simd<K, 4>,
-    b2: Simd<K, 4>,
-    b3: Simd<K, 4>,
-) (Simd<K, 4>, Simd<K, 4>, Simd<K, 4>, Simd<K, 4>, Simd<K, 4>, Simd<K, 4>, Simd<K, 4>, Simd<K, 4>)
+const fn simd_sort16_v4<K: SimdMax>(v0: Simd<K, 4>, v1: Simd<K, 4>, v2: Simd<K, 4>, v3: Simd<K, 4>) (
+    Simd<K, 4>,
+    Simd<K, 4>,
+    Simd<K, 4>,
+    Simd<K, 4>
+)
+    ensures |r| seq_perm(
+        simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))),
+        simd_seq(v0).concat(simd_seq(v1)).concat(simd_seq(v2).concat(simd_seq(v3))),
+    )
+    ensures |r| seq_sorted(simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))))
     panics if false
 {
-    let rb0 = swizzle(b3, [3, 2, 1, 0]);
-    let rb1 = swizzle(b2, [3, 2, 1, 0]);
-    let rb2 = swizzle(b1, [3, 2, 1, 0]);
-    let rb3 = swizzle(b0, [3, 2, 1, 0]);
+    let (s0, s1, s2, s3) = simd_sort16_v4_cols(v0, v1, v2, v3);
+    let (m0, m1) = simd_merge2::<K, 4, SimdBitonic4>(s0, s1);
+    let (m2, m3) = simd_merge2::<K, 4, SimdBitonic4>(s2, s3);
+    let (r0, r1, r2, r3) = simd_merge4::<K, 4, SimdBitonic4>(m0, m1, m2, m3);
+
+    assert seq_perm(
+        simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))),
+        simd_seq(v0).concat(simd_seq(v1)).concat(simd_seq(v2).concat(simd_seq(v3))),
+    ) by {
+        let sm01 = simd_seq(m0).concat(simd_seq(m1));
+        let sm23 = simd_seq(m2).concat(simd_seq(m3));
+        let ss01 = simd_seq(s0).concat(simd_seq(s1));
+        let ss23 = simd_seq(s2).concat(simd_seq(s3));
+        seq_perm_concat(sm01, sm23, ss01, ss23);
+        perm_trans_cf(
+            simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))),
+            sm01.concat(sm23),
+            ss01.concat(ss23),
+        );
+        perm_trans_cf(
+            simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))),
+            ss01.concat(ss23),
+            simd_seq(v0).concat(simd_seq(v1)).concat(simd_seq(v2).concat(simd_seq(v3))),
+        );
+    };
+    return (r0, r1, r2, r3);
+}
+
+@always_inline
+const fn simd_clean4<K: SimdMax, const N: usize, B: SimdBitonic<K, N>>(
+    x0: Simd<K, N>,
+    x1: Simd<K, N>,
+    x2: Simd<K, N>,
+    x3: Simd<K, N>,
+) (Simd<K, N>, Simd<K, N>, Simd<K, N>, Simd<K, N>)
+    requires seq_bitonic_up_to(
+        simd_seq(x0).concat(simd_seq(x1)).concat(simd_seq(x2).concat(simd_seq(x3))),
+        simd_seq(x0).concat(simd_seq(x1)).concat(simd_seq(x2).concat(simd_seq(x3))).len(),
+    )
+    ensures |r| seq_perm(
+        simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))),
+        simd_seq(x0).concat(simd_seq(x1)).concat(simd_seq(x2).concat(simd_seq(x3))),
+    )
+    ensures |r| seq_sorted(simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))))
+    panics if false
+{
+    let p0 = x0.min(x2);
+    let p2 = x0.max(x2);
+    let p1 = x1.min(x3);
+    let p3 = x1.max(x3);
+    let u0 = p0.min(p1);
+    let u1 = p0.max(p1);
+    let u2 = p2.min(p3);
+    let u3 = p2.max(p3);
+
+    assert seq_bitonic_up_to(simd_seq(u0), N as nat) && seq_bitonic_up_to(simd_seq(u1), N as nat) && seq_bitonic_up_to(
+        simd_seq(u2),
+        N as nat,
+    ) && seq_bitonic_up_to(simd_seq(u3), N as nat) && seq_perm(
+        simd_seq(p0).concat(simd_seq(p1)).concat(simd_seq(p2).concat(simd_seq(p3))),
+        simd_seq(x0).concat(simd_seq(x1)).concat(simd_seq(x2).concat(simd_seq(x3))),
+    ) && seq_perm(simd_seq(u0).concat(simd_seq(u1)), simd_seq(p0).concat(simd_seq(p1))) && seq_perm(
+        simd_seq(u2).concat(simd_seq(u3)),
+        simd_seq(p2).concat(simd_seq(p3)),
+    ) && forall i in 0..simd_seq(p0).concat(simd_seq(p1)).len() as int {
+        forall j in 0..simd_seq(p2).concat(simd_seq(p3)).len() as int {
+            !K::less(&simd_seq(p2).concat(simd_seq(p3))[j], &simd_seq(p0).concat(simd_seq(p1))[i])
+        }
+    } && forall i in 0..N as int { forall j in 0..N as int { !K::less(&simd_seq(u1)[j], &simd_seq(u0)[i]) } } && forall i in 0..N as int {
+        forall j in 0..N as int { !K::less(&simd_seq(u3)[j], &simd_seq(u2)[i]) }
+    } by {
+        simd_seq_props(x0);
+        simd_seq_props(x1);
+        simd_seq_props(x2);
+        simd_seq_props(x3);
+        simd_seq_props(p0);
+        simd_seq_props(p1);
+        simd_seq_props(p2);
+        simd_seq_props(p3);
+        simd_seq_props(u0);
+        simd_seq_props(u1);
+        simd_seq_props(u2);
+        simd_seq_props(u3);
+        let sx01 = simd_seq(x0).concat(simd_seq(x1));
+        let sx23 = simd_seq(x2).concat(simd_seq(x3));
+        let sp01 = simd_seq(p0).concat(simd_seq(p1));
+        let sp23 = simd_seq(p2).concat(simd_seq(p3));
+        simd_minmax_cx(x0, x2, p0, p2);
+        simd_minmax_cx(x1, x3, p1, p3);
+        seq_cx_pair_concat(
+            simd_seq(x0),
+            simd_seq(x1),
+            simd_seq(x2),
+            simd_seq(x3),
+            simd_seq(p0),
+            simd_seq(p1),
+            simd_seq(p2),
+            simd_seq(p3),
+        );
+        bitonic_half_clean_up_to(sx01, sx23, sp01, sp23);
+        simd_minmax_cx(p0, p1, u0, u1);
+        simd_minmax_cx(p2, p3, u2, u3);
+        bitonic_half_clean_up_to(simd_seq(p0), simd_seq(p1), simd_seq(u0), simd_seq(u1));
+        bitonic_half_clean_up_to(simd_seq(p2), simd_seq(p3), simd_seq(u2), simd_seq(u3));
+    };
+    let r0 = B::clean(u0);
+    let r1 = B::clean(u1);
+    let r2 = B::clean(u2);
+    let r3 = B::clean(u3);
+
+    assert seq_perm(
+        simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))),
+        simd_seq(x0).concat(simd_seq(x1)).concat(simd_seq(x2).concat(simd_seq(x3))),
+    ) && seq_sorted(simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)))) by {
+        let sp01 = simd_seq(p0).concat(simd_seq(p1));
+        let sp23 = simd_seq(p2).concat(simd_seq(p3));
+        let sr01 = simd_seq(r0).concat(simd_seq(r1));
+        let sr23 = simd_seq(r2).concat(simd_seq(r3));
+        bitonic_combine_cleaned(simd_seq(p0), simd_seq(p1), simd_seq(u0), simd_seq(u1), simd_seq(r0), simd_seq(r1));
+        bitonic_combine_cleaned(simd_seq(p2), simd_seq(p3), simd_seq(u2), simd_seq(u3), simd_seq(r2), simd_seq(r3));
+        bitonic_combine_cleaned(
+            simd_seq(x0).concat(simd_seq(x1)),
+            simd_seq(x2).concat(simd_seq(x3)),
+            sp01,
+            sp23,
+            sr01,
+            sr23,
+        );
+    };
+    return (r0, r1, r2, r3);
+}
+
+@always_inline
+const fn simd_merge8<K: SimdMax, const N: usize, B: SimdBitonic<K, N>>(
+    a0: Simd<K, N>,
+    a1: Simd<K, N>,
+    a2: Simd<K, N>,
+    a3: Simd<K, N>,
+    b0: Simd<K, N>,
+    b1: Simd<K, N>,
+    b2: Simd<K, N>,
+    b3: Simd<K, N>,
+) (Simd<K, N>, Simd<K, N>, Simd<K, N>, Simd<K, N>, Simd<K, N>, Simd<K, N>, Simd<K, N>, Simd<K, N>)
+    requires seq_sorted(simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(a2).concat(simd_seq(a3))))
+    requires seq_sorted(simd_seq(b0).concat(simd_seq(b1)).concat(simd_seq(b2).concat(simd_seq(b3))))
+    ensures |r| seq_perm(
+        simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))).concat(
+            simd_seq(r.4).concat(simd_seq(r.5)).concat(simd_seq(r.6).concat(simd_seq(r.7))),
+        ),
+        simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(a2).concat(simd_seq(a3))).concat(
+            simd_seq(b0).concat(simd_seq(b1)).concat(simd_seq(b2).concat(simd_seq(b3))),
+        ),
+    )
+    ensures |r| seq_sorted(
+        simd_seq(r.0).concat(simd_seq(r.1)).concat(simd_seq(r.2).concat(simd_seq(r.3))).concat(
+            simd_seq(r.4).concat(simd_seq(r.5)).concat(simd_seq(r.6).concat(simd_seq(r.7))),
+        ),
+    )
+    panics if false
+{
+    let rb0 = B::rev(b3);
+    let rb1 = B::rev(b2);
+    let rb2 = B::rev(b1);
+    let rb3 = B::rev(b0);
     let x0 = a0.min(rb0);
     let y0 = a0.max(rb0);
     let x1 = a1.min(rb1);
@@ -14997,28 +18565,919 @@ const fn simd_merge8_v4<K: SimdInt>(
     let y2 = a2.max(rb2);
     let x3 = a3.min(rb3);
     let y3 = a3.max(rb3);
-    let p0 = x0.min(x2);
-    let p2 = x0.max(x2);
-    let p1 = x1.min(x3);
-    let p3 = x1.max(x3);
-    let q0 = y0.min(y2);
-    let q2 = y0.max(y2);
-    let q1 = y1.min(y3);
-    let q3 = y1.max(y3);
-    return (
-        simd_clean_v4(p0.min(p1)),
-        simd_clean_v4(p0.max(p1)),
-        simd_clean_v4(p2.min(p3)),
-        simd_clean_v4(p2.max(p3)),
-        simd_clean_v4(q0.min(q1)),
-        simd_clean_v4(q0.max(q1)),
-        simd_clean_v4(q2.min(q3)),
-        simd_clean_v4(q2.max(q3))
+
+    assert seq_bitonic_up_to(
+        simd_seq(x0).concat(simd_seq(x1)).concat(simd_seq(x2).concat(simd_seq(x3))),
+        simd_seq(x0).concat(simd_seq(x1)).concat(simd_seq(x2).concat(simd_seq(x3))).len(),
+    ) && seq_bitonic_up_to(
+        simd_seq(y0).concat(simd_seq(y1)).concat(simd_seq(y2).concat(simd_seq(y3))),
+        simd_seq(y0).concat(simd_seq(y1)).concat(simd_seq(y2).concat(simd_seq(y3))).len(),
+    ) && seq_perm(
+        simd_seq(x0).concat(simd_seq(x1)).concat(simd_seq(x2).concat(simd_seq(x3))).concat(
+            simd_seq(y0).concat(simd_seq(y1)).concat(simd_seq(y2).concat(simd_seq(y3))),
+        ),
+        simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(a2).concat(simd_seq(a3))).concat(
+            simd_seq(b0).concat(simd_seq(b1)).concat(simd_seq(b2).concat(simd_seq(b3))),
+        ),
+    ) && forall i in 0..simd_seq(x0).concat(simd_seq(x1)).concat(simd_seq(x2).concat(simd_seq(x3))).len() as int {
+        forall j in 0..simd_seq(y0).concat(simd_seq(y1)).concat(simd_seq(y2).concat(simd_seq(y3))).len() as int {
+            !K::less(
+                &simd_seq(y0).concat(simd_seq(y1)).concat(simd_seq(y2).concat(simd_seq(y3)))[j],
+                &simd_seq(x0).concat(simd_seq(x1)).concat(simd_seq(x2).concat(simd_seq(x3)))[i],
+            )
+        }
+    } by {
+        simd_seq_props(a0);
+        simd_seq_props(a1);
+        simd_seq_props(a2);
+        simd_seq_props(a3);
+        simd_seq_props(b0);
+        simd_seq_props(b1);
+        simd_seq_props(b2);
+        simd_seq_props(b3);
+        simd_seq_props(rb0);
+        simd_seq_props(rb1);
+        simd_seq_props(rb2);
+        simd_seq_props(rb3);
+        simd_seq_props(x0);
+        simd_seq_props(x1);
+        simd_seq_props(x2);
+        simd_seq_props(x3);
+        simd_seq_props(y0);
+        simd_seq_props(y1);
+        simd_seq_props(y2);
+        simd_seq_props(y3);
+        let sa01 = simd_seq(a0).concat(simd_seq(a1));
+        let sa23 = simd_seq(a2).concat(simd_seq(a3));
+        let sb01 = simd_seq(b0).concat(simd_seq(b1));
+        let sb23 = simd_seq(b2).concat(simd_seq(b3));
+        let srb01 = simd_seq(rb0).concat(simd_seq(rb1));
+        let srb23 = simd_seq(rb2).concat(simd_seq(rb3));
+        let sa = sa01.concat(sa23);
+        let sb = sb01.concat(sb23);
+        let srb = srb01.concat(srb23);
+        seq_is_rev_concat(simd_seq(rb0), simd_seq(rb1), simd_seq(b2), simd_seq(b3));
+        seq_is_rev_concat(simd_seq(rb2), simd_seq(rb3), simd_seq(b0), simd_seq(b1));
+        seq_is_rev_concat(srb01, srb23, sb01, sb23);
+        seq_rev_perm(srb, sb);
+        seq_perm_refl(sa);
+        seq_perm_concat(sa, srb, sa, sb);
+        let sx01 = simd_seq(x0).concat(simd_seq(x1));
+        let sx23 = simd_seq(x2).concat(simd_seq(x3));
+        let sy01 = simd_seq(y0).concat(simd_seq(y1));
+        let sy23 = simd_seq(y2).concat(simd_seq(y3));
+        let sx = sx01.concat(sx23);
+        let sy = sy01.concat(sy23);
+        simd_minmax_cx(a0, rb0, x0, y0);
+        simd_minmax_cx(a1, rb1, x1, y1);
+        simd_minmax_cx(a2, rb2, x2, y2);
+        simd_minmax_cx(a3, rb3, x3, y3);
+        seq_cx_pair_concat(
+            simd_seq(a0),
+            simd_seq(a1),
+            simd_seq(rb0),
+            simd_seq(rb1),
+            simd_seq(x0),
+            simd_seq(x1),
+            simd_seq(y0),
+            simd_seq(y1),
+        );
+        seq_cx_pair_concat(
+            simd_seq(a2),
+            simd_seq(a3),
+            simd_seq(rb2),
+            simd_seq(rb3),
+            simd_seq(x2),
+            simd_seq(x3),
+            simd_seq(y2),
+            simd_seq(y3),
+        );
+        seq_cx_pair_concat(sa01, sa23, srb01, srb23, sx01, sx23, sy01, sy23);
+        bitonic_up_to_from_sorted_rev(sa, sb, srb);
+        bitonic_half_clean_up_to(sa, srb, sx, sy);
+        perm_trans_cf(sx.concat(sy), sa.concat(srb), sa.concat(sb));
+    };
+    let (r0, r1, r2, r3) = simd_clean4::<K, N, B>(x0, x1, x2, x3);
+    let (r4, r5, r6, r7) = simd_clean4::<K, N, B>(y0, y1, y2, y3);
+
+    assert seq_perm(
+        simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))).concat(
+            simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7))),
+        ),
+        simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(a2).concat(simd_seq(a3))).concat(
+            simd_seq(b0).concat(simd_seq(b1)).concat(simd_seq(b2).concat(simd_seq(b3))),
+        ),
+    ) && seq_sorted(
+        simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))).concat(
+            simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7))),
+        ),
+    ) by {
+        let sx = simd_seq(x0).concat(simd_seq(x1)).concat(simd_seq(x2).concat(simd_seq(x3)));
+        let sy = simd_seq(y0).concat(simd_seq(y1)).concat(simd_seq(y2).concat(simd_seq(y3)));
+        let sr03 = simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)));
+        let sr47 = simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7)));
+        seq_perm_concat(sr03, sr47, sx, sy);
+        perm_trans_cf(
+            sr03.concat(sr47),
+            sx.concat(sy),
+            simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(a2).concat(simd_seq(a3))).concat(
+                simd_seq(b0).concat(simd_seq(b1)).concat(simd_seq(b2).concat(simd_seq(b3))),
+            ),
+        );
+        seq_le_across_perms(sx, sy, sr03, sr47);
+        seq_sorted_concat_le(sr03, sr47);
+    };
+    return (r0, r1, r2, r3, r4, r5, r6, r7);
+}
+
+lemma simd_v4_key_match<T, K: SimdMax, O: SimdOrder<T, K, 4>>(v: Simd<K, 4>, s: Seq<T>, base: int, lim: int)
+    requires 0 <= base && base + lim <= s.len()
+    requires 0 < lim ==> v[0] == O::to_key_spec(s[base])
+    requires 1 < lim ==> v[1] == O::to_key_spec(s[base + 1])
+    requires 2 < lim ==> v[2] == O::to_key_spec(s[base + 2])
+    requires 3 < lim ==> v[3] == O::to_key_spec(s[base + 3])
+    ensures simd_seq(v).len() == 4
+    ensures forall q in 0..simd_seq(v).len() { q < lim ==> simd_seq(v)[q] == O::to_key_spec(s[base + q]) }
+{
+    simd_seq_props(v);
+    let sv = simd_seq(v);
+    assert sv[0] == v[0] && sv[1] == v[1] && sv[2] == v[2] && sv[3] == v[3] by {};
+    let mut k: int = 0;
+    while k < 4
+        invariant 0 <= k && k <= 4
+        invariant forall q in 0..k { q < lim ==> sv[q] == O::to_key_spec(s[base + q]) }
+        decreases 4 - k
+    {
+        if k == 0 {
+            assert 0 < lim ==> sv[0] == O::to_key_spec(s[base]) by {};
+        } else if k == 1 {
+            assert 1 < lim ==> sv[1] == O::to_key_spec(s[base + 1]) by {};
+        } else if k == 2 {
+            assert 2 < lim ==> sv[2] == O::to_key_spec(s[base + 2]) by {};
+        } else {
+            assert 3 < lim ==> sv[3] == O::to_key_spec(s[base + 3]) by {};
+        }
+        k += 1;
+    }
+}
+
+lemma simd_v4_pad_match<K: SimdElement>(v: Simd<K, 4>, lim: int, max_k: K)
+    requires lim <= 0 ==> v[0] == max_k
+    requires lim <= 1 ==> v[1] == max_k
+    requires lim <= 2 ==> v[2] == max_k
+    requires lim <= 3 ==> v[3] == max_k
+    ensures simd_seq(v).len() == 4
+    ensures forall q in 0..simd_seq(v).len() { lim <= q ==> simd_seq(v)[q] == max_k }
+{
+    simd_seq_props(v);
+    let sv = simd_seq(v);
+    assert sv[0] == v[0] && sv[1] == v[1] && sv[2] == v[2] && sv[3] == v[3] by {};
+    let mut k: int = 0;
+    while k < 4
+        invariant 0 <= k && k <= 4
+        invariant forall q in 0..k { lim <= q ==> sv[q] == max_k }
+        decreases 4 - k
+    {
+        if k == 0 {
+            assert lim <= 0 ==> sv[0] == max_k by {};
+        } else if k == 1 {
+            assert lim <= 1 ==> sv[1] == max_k by {};
+        } else if k == 2 {
+            assert lim <= 2 ==> sv[2] == max_k by {};
+        } else {
+            assert lim <= 3 ==> sv[3] == max_k by {};
+        }
+        k += 1;
+    }
+}
+
+@always_inline
+const fn simd_store_v4_at<T: SimdElement + Copy>(v: []mut T, off: usize, t: Simd<T, 4>)
+    requires off <= v.len() && 4 <= v.len() - off
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), off as int, off as int + 4)
+    ensures v.view()[off as int] == t[0] && v.view()[off as int + 1] == t[1] && v.view()[off as int + 2] == t[2] && v.view()[off as int + 3] == t[3]
+    panics if false
+{
+    ghost let s0 = v.view();
+    unsafe store_unaligned(v.ptr + off, t);
+    seq_eq_outside_from_take_skip(v.view(), s0, off as int, off as int + 4);
+}
+
+@always_inline
+const fn simd_store_tail<T: Copy, const M: usize>(v: []mut T, base: usize, hi: usize, out: [T; M])
+    requires base <= hi && hi <= v.len() && hi - base <= M
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), base as int, hi as int)
+    ensures forall q in 0..hi as int - base as int { v.view()[base as int + q] == out[q as usize] }
+    panics if false
+{
+    ghost let s0 = v.view();
+    seq_eq_outside_refl(s0, base as int, hi as int);
+    let count = hi.wrapping_sub(base);
+    let mut j: usize = 0;
+    while j < count
+        invariant 0 <= j && j <= count && v.view().len() == s0.len()
+        invariant seq_eq_outside(v.view(), s0, base as int, hi as int)
+        invariant forall q in 0..j as int { v.view()[base as int + q] == out[q as usize] }
+        decreases count - j
+    {
+        ghost let sb = v.view();
+        unsafe v.ptr[base + j] = out[j];
+        seq_eq_outside_update(sb, s0, base as int, hi as int, (base + j) as int, out[j]);
+        j += 1;
+    }
+}
+
+@always_inline
+const fn simd_load_key_tail4<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    base: usize,
+    hi: usize,
+    ord: O,
+    max_k: K,
+) [K; 4]
+    requires base <= hi && hi <= v.len() && hi - base <= 4
+    ensures |buf| forall q in 0..hi as int - base as int {
+        buf[q as usize] == O::to_key_spec(v.view()[base as int + q])
+    }
+    ensures |buf| forall q in hi as int - base as int..4 { buf[q as usize] == max_k }
+    panics if false
+{
+    let count = hi.wrapping_sub(base);
+    let mut buf: [K; 4] = [max_k; 4];
+    let mut i: usize = 0;
+    while i < count
+        invariant 0 <= i && i <= count
+        invariant forall q in 0..i as int { buf[q as usize] == O::to_key_spec(v.view()[base as int + q]) }
+        invariant forall q in i as int..4 { buf[q as usize] == max_k }
+        decreases count - i
+    {
+        buf[i] = ord.to_key(unsafe v.ptr[base + i]);
+        i += 1;
+    }
+    return buf;
+}
+
+lemma seq_eq_outside_preserve_key_match<T: SimdElement + Ord + Copy, K: SimdMax, const W: usize, O: SimdOrder<T, K, W>>(
+    sv: Seq<K>,
+    s1: Seq<T>,
+    s2: Seq<T>,
+    mod_lo: int,
+    mod_hi: int,
+    base: int,
+    lim: int,
+)
+    requires seq_eq_outside(s2, s1, mod_lo, mod_hi)
+    requires 0 <= base && base + sv.len() <= mod_lo && base + lim <= s1.len()
+    requires forall q in 0..sv.len() { q < lim ==> sv[q] == O::to_key_spec(s1[base + q]) }
+    ensures forall q in 0..sv.len() { q < lim ==> sv[q] == O::to_key_spec(s2[base + q]) }
+{
+    let n = sv.len();
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n
+        invariant forall q in 0..k { q < lim ==> sv[q] == O::to_key_spec(s2[base + q]) }
+        decreases n - k
+    {
+        if k < lim {
+            let _ = sv[k];
+            seq_eq_outside_at(s2, s1, mod_lo, mod_hi, base + k);
+        }
+        k += 1;
+    }
+}
+
+@always_inline
+const fn simd_store_v4_16_full<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    lo: usize,
+    ord: O,
+    r0: Simd<K, 4>,
+    r1: Simd<K, 4>,
+    r2: Simd<K, 4>,
+    r3: Simd<K, 4>,
+)
+    requires lo <= v.len() && 16 <= v.len() - lo
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, lo as int + 16)
+    ensures forall q in 0..16 as int {
+        simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)))[q] == O::to_key_spec(
+            v.view()[lo as int + q],
+        )
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let t0 = ord.v_from_key(r0);
+    let t1 = ord.v_from_key(r1);
+    let t2 = ord.v_from_key(r2);
+    let t3 = ord.v_from_key(r3);
+
+    assert O::to_key_spec(t0[0]) == r0[0] && O::to_key_spec(t0[1]) == r0[1] && O::to_key_spec(t0[2]) == r0[2] && O::to_key_spec(
+        t0[3],
+    ) == r0[3] && O::to_key_spec(t1[0]) == r1[0] && O::to_key_spec(t1[1]) == r1[1] && O::to_key_spec(t1[2]) == r1[2] && O::to_key_spec(
+        t1[3],
+    ) == r1[3] && O::to_key_spec(t2[0]) == r2[0] && O::to_key_spec(t2[1]) == r2[1] && O::to_key_spec(t2[2]) == r2[2] && O::to_key_spec(
+        t2[3],
+    ) == r2[3] && O::to_key_spec(t3[0]) == r3[0] && O::to_key_spec(t3[1]) == r3[1] && O::to_key_spec(t3[2]) == r3[2] && O::to_key_spec(
+        t3[3],
+    ) == r3[3] by {};
+    simd_store_v4_at(v, lo, t0);
+    ghost let s1 = v.view();
+    seq_eq_outside_widen(s1, s0, lo as int, lo as int + 4, lo as int, lo as int + 16);
+    simd_store_v4_at(v, lo + 4, t1);
+    ghost let s2 = v.view();
+    seq_eq_outside_widen(s2, s1, lo as int + 4, lo as int + 8, lo as int, lo as int + 16);
+    seq_eq_outside_trans(s2, s1, s0, lo as int, lo as int + 16);
+    simd_store_v4_at(v, lo + 8, t2);
+    ghost let s3 = v.view();
+    seq_eq_outside_widen(s3, s2, lo as int + 8, lo as int + 12, lo as int, lo as int + 16);
+    seq_eq_outside_trans(s3, s2, s0, lo as int, lo as int + 16);
+    simd_store_v4_at(v, lo + 12, t3);
+    ghost let s4 = v.view();
+    seq_eq_outside_widen(s4, s3, lo as int + 12, lo as int + 16, lo as int, lo as int + 16);
+    seq_eq_outside_trans(s4, s3, s0, lo as int, lo as int + 16);
+    seq_eq_outside_preserve4(s4, s3, lo as int + 12, lo as int + 16, lo as int + 8);
+    seq_eq_outside_widen(s4, s3, lo as int + 12, lo as int + 16, lo as int + 8, lo as int + 16);
+    seq_eq_outside_widen(s3, s2, lo as int + 8, lo as int + 12, lo as int + 8, lo as int + 16);
+    seq_eq_outside_trans(s4, s3, s2, lo as int + 8, lo as int + 16);
+    seq_eq_outside_preserve4(s4, s2, lo as int + 8, lo as int + 16, lo as int + 4);
+    seq_eq_outside_widen(s4, s2, lo as int + 8, lo as int + 16, lo as int + 4, lo as int + 16);
+    seq_eq_outside_widen(s2, s1, lo as int + 4, lo as int + 8, lo as int + 4, lo as int + 16);
+    seq_eq_outside_trans(s4, s2, s1, lo as int + 4, lo as int + 16);
+    seq_eq_outside_preserve4(s4, s1, lo as int + 4, lo as int + 16, lo as int);
+    simd_v4_key_match::<T, K, O>(r0, s4, lo as int, 16);
+    simd_v4_key_match::<T, K, O>(r1, s4, lo as int + 4, 12);
+    simd_v4_key_match::<T, K, O>(r2, s4, lo as int + 8, 8);
+    simd_v4_key_match::<T, K, O>(r3, s4, lo as int + 12, 4);
+    seq_cat4_key_match::<T, K, 4, O>(simd_seq(r0), simd_seq(r1), simd_seq(r2), simd_seq(r3), s4, lo as int, 16);
+}
+
+@always_inline
+const fn simd_store_v4_16_tail<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    base: usize,
+    hi: usize,
+    ord: O,
+    r0: Simd<K, 4>,
+    r1: Simd<K, 4>,
+    r2: Simd<K, 4>,
+    r3: Simd<K, 4>,
+)
+    requires base <= hi && hi <= v.len() && hi - base <= 16
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), base as int, hi as int)
+    ensures forall q in 0..16 as int {
+        q < hi as int - base as int ==> simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)))[q] == O::to_key_spec(
+            v.view()[base as int + q],
+        )
+    }
+    panics if false
+{
+    let n = hi.wrapping_sub(base);
+    let t0 = ord.v_from_key(r0);
+    let t1 = ord.v_from_key(r1);
+    let t2 = ord.v_from_key(r2);
+    let t3 = ord.v_from_key(r3);
+
+    assert O::to_key_spec(t0[0]) == r0[0] && O::to_key_spec(t0[1]) == r0[1] && O::to_key_spec(t0[2]) == r0[2] && O::to_key_spec(
+        t0[3],
+    ) == r0[3] && O::to_key_spec(t1[0]) == r1[0] && O::to_key_spec(t1[1]) == r1[1] && O::to_key_spec(t1[2]) == r1[2] && O::to_key_spec(
+        t1[3],
+    ) == r1[3] && O::to_key_spec(t2[0]) == r2[0] && O::to_key_spec(t2[1]) == r2[1] && O::to_key_spec(t2[2]) == r2[2] && O::to_key_spec(
+        t2[3],
+    ) == r2[3] && O::to_key_spec(t3[0]) == r3[0] && O::to_key_spec(t3[1]) == r3[1] && O::to_key_spec(t3[2]) == r3[2] && O::to_key_spec(
+        t3[3],
+    ) == r3[3] by {};
+    let out: [T; 16] = [
+        t0[0],
+        t0[1],
+        t0[2],
+        t0[3],
+        t1[0],
+        t1[1],
+        t1[2],
+        t1[3],
+        t2[0],
+        t2[1],
+        t2[2],
+        t2[3],
+        t3[0],
+        t3[1],
+        t3[2],
+        t3[3],
+    ];
+    simd_store_tail::<T, 16>(v, base, hi, out);
+    simd_v4_key_match::<T, K, O>(r0, v.view(), base as int, n as int);
+    simd_v4_key_match::<T, K, O>(r1, v.view(), base as int + 4, n as int - 4);
+    simd_v4_key_match::<T, K, O>(r2, v.view(), base as int + 8, n as int - 8);
+    simd_v4_key_match::<T, K, O>(r3, v.view(), base as int + 12, n as int - 12);
+    seq_cat4_key_match::<T, K, 4, O>(
+        simd_seq(r0),
+        simd_seq(r1),
+        simd_seq(r2),
+        simd_seq(r3),
+        v.view(),
+        base as int,
+        n as int,
     );
 }
 
-@trusted
-const fn simd_sort_small_v4<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, O: SimdOrder<T, K, 4>>(
+@always_inline
+const fn simd_store_v4_32<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+    r0: Simd<K, 4>,
+    r1: Simd<K, 4>,
+    r2: Simd<K, 4>,
+    r3: Simd<K, 4>,
+    r4: Simd<K, 4>,
+    r5: Simd<K, 4>,
+    r6: Simd<K, 4>,
+    r7: Simd<K, 4>,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo > 16 && hi - lo <= 32
+    ensures v.view().len() == old(v.view()).len()
+    ensures v.view().take(lo as int) == old(v.view()).take(lo as int)
+    ensures v.view().skip(hi as int) == old(v.view()).skip(hi as int)
+    ensures forall q in 0..32 as int {
+        q < hi as int - lo as int ==> simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))).concat(
+            simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7))),
+        )[q] == O::to_key_spec(v.view()[lo as int + q])
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    simd_store_v4_16_full(v, lo, ord, r0, r1, r2, r3);
+    ghost let s4 = v.view();
+    seq_eq_outside_widen(s4, s0, lo as int, lo as int + 16, lo as int, hi as int);
+    simd_store_v4_16_tail(v, lo + 16, hi, ord, r4, r5, r6, r7);
+    ghost let sf = v.view();
+    seq_eq_outside_widen(sf, s4, lo as int + 16, hi as int, lo as int, hi as int);
+    seq_eq_outside_trans(sf, s4, s0, lo as int, hi as int);
+    seq_take_skip_from_eq_outside(sf, s0, lo as int, hi as int);
+    simd_seq_props(r0);
+    simd_seq_props(r1);
+    simd_seq_props(r2);
+    simd_seq_props(r3);
+    simd_seq_props(r4);
+    simd_seq_props(r5);
+    simd_seq_props(r6);
+    simd_seq_props(r7);
+    ghost let sr_lo = simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)));
+    ghost let sr_hi = simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7)));
+    seq_eq_outside_preserve_key_match::<T, K, 4, O>(sr_lo, s4, sf, lo as int + 16, hi as int, lo as int, 16);
+    seq_cat2_key_match::<T, K, 4, O>(sr_lo, sr_hi, sf, lo as int, n as int);
+}
+
+@always_inline
+const fn simd_load_v4_16_full<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    lo: usize,
+    ord: O,
+) (Simd<K, 4>, Simd<K, 4>, Simd<K, 4>, Simd<K, 4>)
+    requires lo <= v.len() && 16 <= v.len() - lo
+    ensures |res| forall q in 0..16 as int {
+        simd_seq(res.0).concat(simd_seq(res.1)).concat(simd_seq(res.2).concat(simd_seq(res.3)))[q] == O::to_key_spec(
+            v.view()[lo as int + q],
+        )
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let a0 = ord.v_to_key(unsafe load_unaligned::<T, 4>(v.ptr + lo));
+    let a1 = ord.v_to_key(unsafe load_unaligned::<T, 4>(v.ptr + lo + 4));
+    let a2 = ord.v_to_key(unsafe load_unaligned::<T, 4>(v.ptr + lo + 8));
+    let a3 = ord.v_to_key(unsafe load_unaligned::<T, 4>(v.ptr + lo + 12));
+    simd_v4_key_match::<T, K, O>(a0, s0, lo as int, 16);
+    simd_v4_key_match::<T, K, O>(a1, s0, lo as int + 4, 12);
+    simd_v4_key_match::<T, K, O>(a2, s0, lo as int + 8, 8);
+    simd_v4_key_match::<T, K, O>(a3, s0, lo as int + 12, 4);
+    seq_cat4_key_match::<T, K, 4, O>(simd_seq(a0), simd_seq(a1), simd_seq(a2), simd_seq(a3), s0, lo as int, 16);
+    return (a0, a1, a2, a3);
+}
+
+@always_inline
+const fn simd_load_v4_16_tail<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    base: usize,
+    hi: usize,
+    ord: O,
+    max_k: K,
+) (Simd<K, 4>, Simd<K, 4>, Simd<K, 4>, Simd<K, 4>)
+    requires base <= hi && hi <= v.len() && hi - base <= 16
+    ensures |res| forall q in 0..16 as int {
+        q < hi as int - base as int ==> simd_seq(res.0).concat(simd_seq(res.1)).concat(
+            simd_seq(res.2).concat(simd_seq(res.3)),
+        )[q] == O::to_key_spec(v.view()[base as int + q])
+    }
+    ensures |res| forall q in 0..16 as int {
+        q >= hi as int - base as int ==> simd_seq(res.0).concat(simd_seq(res.1)).concat(
+            simd_seq(res.2).concat(simd_seq(res.3)),
+        )[q] == max_k
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let count = hi.wrapping_sub(base);
+    let mut b_buf: [K; 16] = [max_k; 16];
+    let mut i: usize = 0;
+    while i < count
+        invariant 0 <= i && i <= count && v.view() == s0
+        invariant forall q in 0..i as int { b_buf[q as usize] == O::to_key_spec(s0[base as int + q]) }
+        invariant forall q in i as int..16 { b_buf[q as usize] == max_k }
+        decreases count - i
+    {
+        b_buf[i] = ord.to_key(unsafe v.ptr[base + i]);
+        i += 1;
+    }
+    let b0 = Simd::<K, 4>::from_array([b_buf[0], b_buf[1], b_buf[2], b_buf[3]]);
+    let b1 = Simd::<K, 4>::from_array([b_buf[4], b_buf[5], b_buf[6], b_buf[7]]);
+    let b2 = Simd::<K, 4>::from_array([b_buf[8], b_buf[9], b_buf[10], b_buf[11]]);
+    let b3 = Simd::<K, 4>::from_array([b_buf[12], b_buf[13], b_buf[14], b_buf[15]]);
+    simd_v4_key_match::<T, K, O>(b0, s0, base as int, count as int);
+    simd_v4_key_match::<T, K, O>(b1, s0, base as int + 4, count as int - 4);
+    simd_v4_key_match::<T, K, O>(b2, s0, base as int + 8, count as int - 8);
+    simd_v4_key_match::<T, K, O>(b3, s0, base as int + 12, count as int - 12);
+    simd_v4_pad_match(b0, count as int, max_k);
+    simd_v4_pad_match(b1, count as int - 4, max_k);
+    simd_v4_pad_match(b2, count as int - 8, max_k);
+    simd_v4_pad_match(b3, count as int - 12, max_k);
+    seq_cat4_key_match::<T, K, 4, O>(
+        simd_seq(b0),
+        simd_seq(b1),
+        simd_seq(b2),
+        simd_seq(b3),
+        s0,
+        base as int,
+        count as int,
+    );
+    seq_cat4_pad_match(simd_seq(b0), simd_seq(b1), simd_seq(b2), simd_seq(b3), count as int, max_k);
+    return (b0, b1, b2, b3);
+}
+
+const fn simd_sort_small_v4_32<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+    max_k: K,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo > 16 && hi - lo <= 32
+    requires max_k == O::key_max_spec()
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let (a_in0, a_in1, a_in2, a_in3) = simd_load_v4_16_full(v, lo, ord);
+    let (a0, a1, a2, a3) = simd_sort16_v4(a_in0, a_in1, a_in2, a_in3);
+    let (b_in0, b_in1, b_in2, b_in3) = simd_load_v4_16_tail(v, lo + 16, hi, ord, max_k);
+    let (b0, b1, b2, b3) = simd_sort16_v4(b_in0, b_in1, b_in2, b_in3);
+    let (r0, r1, r2, r3, r4, r5, r6, r7) = simd_merge8::<K, 4, SimdBitonic4>(a0, a1, a2, a3, b0, b1, b2, b3);
+    simd_store_v4_32(v, lo, hi, ord, r0, r1, r2, r3, r4, r5, r6, r7);
+
+    assert seq_eq_outside(v.view(), s0, lo as int, hi as int) && seq_perm(v.view(), s0) && seq_sorted_range::<
+        T,
+        OrdLess<T>
+    >(v.view(), lo as int, hi as int) by {
+        simd_seq_props(a_in0);
+        simd_seq_props(a_in1);
+        simd_seq_props(a_in2);
+        simd_seq_props(a_in3);
+        simd_seq_props(b_in0);
+        simd_seq_props(b_in1);
+        simd_seq_props(b_in2);
+        simd_seq_props(b_in3);
+        simd_seq_props(r0);
+        simd_seq_props(r1);
+        simd_seq_props(r2);
+        simd_seq_props(r3);
+        simd_seq_props(r4);
+        simd_seq_props(r5);
+        simd_seq_props(r6);
+        simd_seq_props(r7);
+        let sa_in = simd_seq(a_in0).concat(simd_seq(a_in1)).concat(simd_seq(a_in2).concat(simd_seq(a_in3)));
+        let sb_in = simd_seq(b_in0).concat(simd_seq(b_in1)).concat(simd_seq(b_in2).concat(simd_seq(b_in3)));
+        let sa = simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(a2).concat(simd_seq(a3)));
+        let sb = simd_seq(b0).concat(simd_seq(b1)).concat(simd_seq(b2).concat(simd_seq(b3)));
+        let padded = sa_in.concat(sb_in);
+        let sr_lo = simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)));
+        let sr_hi = simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7)));
+        let sorted_k = sr_lo.concat(sr_hi);
+        seq_perm_concat(sa, sb, sa_in, sb_in);
+        perm_trans_cf(sorted_k, sa.concat(sb), padded);
+        seq_cat2_key_match::<T, K, 4, O>(sa_in, sb_in, s0, lo as int, n as int);
+        seq_cat2_pad_match(sa_in, sb_in, n as int, max_k);
+        simd_sort_finish_padded(ord, s0, v.view(), lo as int, hi as int, padded, sorted_k, max_k);
+    };
+}
+
+@always_inline
+const fn simd_load_v4_8_var<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    base: usize,
+    hi: usize,
+    ord: O,
+    max_k: K,
+) (Simd<K, 4>, Simd<K, 4>)
+    requires base <= hi && hi <= v.len() && hi - base <= 8
+    ensures |res| forall q in 0..8 as int {
+        q < hi as int - base as int ==> simd_seq(res.0).concat(simd_seq(res.1))[q] == O::to_key_spec(
+            v.view()[base as int + q],
+        )
+    }
+    ensures |res| forall q in 0..8 as int {
+        q >= hi as int - base as int ==> simd_seq(res.0).concat(simd_seq(res.1))[q] == max_k
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let count = hi.wrapping_sub(base);
+    let max_v = Simd::<K, 4>::splat(max_k);
+    let mut v2 = max_v;
+    let mut v3 = max_v;
+    if count >= 4 {
+        v2 = ord.v_to_key(unsafe load_unaligned::<T, 4>(v.ptr + base));
+        if count == 8 {
+            v3 = ord.v_to_key(unsafe load_unaligned::<T, 4>(v.ptr + base + 4));
+        } else {
+            let buf = simd_load_key_tail4::<T, K, O>(v, base + 4, hi, ord, max_k);
+            v3 = Simd::<K, 4>::from_array(buf);
+        }
+    } else {
+        let buf = simd_load_key_tail4::<T, K, O>(v, base, hi, ord, max_k);
+        v2 = Simd::<K, 4>::from_array(buf);
+    }
+    simd_v4_key_match::<T, K, O>(v2, s0, base as int, count as int);
+    simd_v4_key_match::<T, K, O>(v3, s0, base as int + 4, count as int - 4);
+    simd_v4_pad_match(v2, count as int, max_k);
+    simd_v4_pad_match(v3, count as int - 4, max_k);
+    seq_cat2_key_match::<T, K, 4, O>(simd_seq(v2), simd_seq(v3), s0, base as int, count as int);
+    seq_cat2_pad_match(simd_seq(v2), simd_seq(v3), count as int, max_k);
+    return (v2, v3);
+}
+
+@always_inline
+const fn simd_load_v4_16<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+    max_k: K,
+) (Simd<K, 4>, Simd<K, 4>, Simd<K, 4>, Simd<K, 4>)
+    requires lo <= hi && hi <= v.len() && hi - lo > 8 && hi - lo <= 16
+    ensures |res| forall q in 0..16 as int {
+        q < hi as int - lo as int ==> simd_seq(res.0).concat(simd_seq(res.1)).concat(
+            simd_seq(res.2).concat(simd_seq(res.3)),
+        )[q] == O::to_key_spec(v.view()[lo as int + q])
+    }
+    ensures |res| forall q in 0..16 as int {
+        q >= hi as int - lo as int ==> simd_seq(res.0).concat(simd_seq(res.1)).concat(
+            simd_seq(res.2).concat(simd_seq(res.3)),
+        )[q] == max_k
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let v0 = ord.v_to_key(unsafe load_unaligned::<T, 4>(v.ptr + lo));
+    let v1 = ord.v_to_key(unsafe load_unaligned::<T, 4>(v.ptr + lo + 4));
+    let (v2, v3) = simd_load_v4_8_var(v, lo + 8, hi, ord, max_k);
+    simd_v4_key_match::<T, K, O>(v0, s0, lo as int, n as int);
+    simd_v4_key_match::<T, K, O>(v1, s0, lo as int + 4, n as int - 4);
+    simd_v4_pad_match(v0, n as int, max_k);
+    simd_v4_pad_match(v1, n as int - 4, max_k);
+    simd_seq_props(v2);
+    simd_seq_props(v3);
+    seq_cat2_key_match::<T, K, 4, O>(simd_seq(v0), simd_seq(v1), s0, lo as int, n as int);
+    seq_cat2_pad_match(simd_seq(v0), simd_seq(v1), n as int, max_k);
+    seq_cat2_key_match::<T, K, 4, O>(
+        simd_seq(v0).concat(simd_seq(v1)),
+        simd_seq(v2).concat(simd_seq(v3)),
+        s0,
+        lo as int,
+        n as int,
+    );
+    seq_cat2_pad_match(simd_seq(v0).concat(simd_seq(v1)), simd_seq(v2).concat(simd_seq(v3)), n as int, max_k);
+    return (v0, v1, v2, v3);
+}
+
+@always_inline
+const fn simd_store_v4_8_var<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    base: usize,
+    hi: usize,
+    ord: O,
+    r2: Simd<K, 4>,
+    r3: Simd<K, 4>,
+)
+    requires base <= hi && hi <= v.len() && hi - base <= 8
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), base as int, hi as int)
+    ensures forall q in 0..8 as int {
+        q < hi as int - base as int ==> simd_seq(r2).concat(simd_seq(r3))[q] == O::to_key_spec(
+            v.view()[base as int + q],
+        )
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let count = hi.wrapping_sub(base);
+    let t2 = ord.v_from_key(r2);
+    let t3 = ord.v_from_key(r3);
+
+    assert O::to_key_spec(t2[0]) == r2[0] && O::to_key_spec(t2[1]) == r2[1] && O::to_key_spec(t2[2]) == r2[2] && O::to_key_spec(
+        t2[3],
+    ) == r2[3] && O::to_key_spec(t3[0]) == r3[0] && O::to_key_spec(t3[1]) == r3[1] && O::to_key_spec(t3[2]) == r3[2] && O::to_key_spec(
+        t3[3],
+    ) == r3[3] by {};
+    if count >= 4 {
+        simd_store_v4_at(v, base, t2);
+        ghost let s1 = v.view();
+        seq_eq_outside_widen(s1, s0, base as int, base as int + 4, base as int, hi as int);
+        if count == 8 {
+            simd_store_v4_at(v, base + 4, t3);
+            seq_eq_outside_widen(v.view(), s1, base as int + 4, base as int + 8, base as int, hi as int);
+            seq_eq_outside_trans(v.view(), s1, s0, base as int, hi as int);
+            seq_eq_outside_preserve4(v.view(), s1, base as int + 4, base as int + 8, base as int);
+        } else {
+            simd_store_tail::<T, 4>(v, base + 4, hi, t3.to_array());
+            seq_eq_outside_widen(v.view(), s1, base as int + 4, hi as int, base as int, hi as int);
+            seq_eq_outside_trans(v.view(), s1, s0, base as int, hi as int);
+            seq_eq_outside_preserve4(v.view(), s1, base as int + 4, hi as int, base as int);
+        }
+    } else {
+        simd_store_tail::<T, 4>(v, base, hi, t2.to_array());
+    }
+    simd_v4_key_match::<T, K, O>(r2, v.view(), base as int, count as int);
+    simd_v4_key_match::<T, K, O>(r3, v.view(), base as int + 4, count as int - 4);
+    seq_cat2_key_match::<T, K, 4, O>(simd_seq(r2), simd_seq(r3), v.view(), base as int, count as int);
+}
+
+@always_inline
+const fn simd_store_v4_16<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+    r0: Simd<K, 4>,
+    r1: Simd<K, 4>,
+    r2: Simd<K, 4>,
+    r3: Simd<K, 4>,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo > 8 && hi - lo <= 16
+    ensures v.view().len() == old(v.view()).len()
+    ensures v.view().take(lo as int) == old(v.view()).take(lo as int)
+    ensures v.view().skip(hi as int) == old(v.view()).skip(hi as int)
+    ensures forall q in 0..16 as int {
+        q < hi as int - lo as int ==> simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)))[q] == O::to_key_spec(
+            v.view()[lo as int + q],
+        )
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let t0 = ord.v_from_key(r0);
+    let t1 = ord.v_from_key(r1);
+
+    assert O::to_key_spec(t0[0]) == r0[0] && O::to_key_spec(t0[1]) == r0[1] && O::to_key_spec(t0[2]) == r0[2] && O::to_key_spec(
+        t0[3],
+    ) == r0[3] && O::to_key_spec(t1[0]) == r1[0] && O::to_key_spec(t1[1]) == r1[1] && O::to_key_spec(t1[2]) == r1[2] && O::to_key_spec(
+        t1[3],
+    ) == r1[3] by {};
+    simd_store_v4_at(v, lo, t0);
+    ghost let s1 = v.view();
+    seq_eq_outside_widen(s1, s0, lo as int, lo as int + 4, lo as int, hi as int);
+    simd_store_v4_at(v, lo + 4, t1);
+    ghost let s2 = v.view();
+    seq_eq_outside_widen(s2, s1, lo as int + 4, lo as int + 8, lo as int, hi as int);
+    seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
+    seq_eq_outside_preserve4(s2, s1, lo as int + 4, lo as int + 8, lo as int);
+    simd_v4_key_match::<T, K, O>(r0, s2, lo as int, 8);
+    simd_v4_key_match::<T, K, O>(r1, s2, lo as int + 4, 4);
+    seq_cat2_key_match::<T, K, 4, O>(simd_seq(r0), simd_seq(r1), s2, lo as int, 8);
+    simd_store_v4_8_var(v, lo + 8, hi, ord, r2, r3);
+    ghost let sf = v.view();
+    seq_eq_outside_widen(sf, s2, lo as int + 8, hi as int, lo as int, hi as int);
+    seq_eq_outside_trans(sf, s2, s0, lo as int, hi as int);
+    seq_take_skip_from_eq_outside(sf, s0, lo as int, hi as int);
+    simd_seq_props(r2);
+    simd_seq_props(r3);
+    ghost let sr_lo = simd_seq(r0).concat(simd_seq(r1));
+    ghost let sr_hi = simd_seq(r2).concat(simd_seq(r3));
+    seq_eq_outside_preserve_key_match::<T, K, 4, O>(sr_lo, s2, sf, lo as int + 8, hi as int, lo as int, 8);
+    seq_cat2_key_match::<T, K, 4, O>(sr_lo, sr_hi, sf, lo as int, n as int);
+}
+
+const fn simd_sort_small_v4_16<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+    max_k: K,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo > 8 && hi - lo <= 16
+    requires max_k == O::key_max_spec()
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    let (v0, v1, v2, v3) = simd_load_v4_16(v, lo, hi, ord, max_k);
+    let (r0, r1, r2, r3) = simd_sort16_v4(v0, v1, v2, v3);
+    simd_store_v4_16(v, lo, hi, ord, r0, r1, r2, r3);
+
+    assert seq_eq_outside(v.view(), s0, lo as int, hi as int) && seq_perm(v.view(), s0) && seq_sorted_range::<
+        T,
+        OrdLess<T>
+    >(v.view(), lo as int, hi as int) by {
+        simd_seq_props(v0);
+        simd_seq_props(v1);
+        simd_seq_props(v2);
+        simd_seq_props(v3);
+        simd_seq_props(r0);
+        simd_seq_props(r1);
+        simd_seq_props(r2);
+        simd_seq_props(r3);
+        let padded = simd_seq(v0).concat(simd_seq(v1)).concat(simd_seq(v2).concat(simd_seq(v3)));
+        let sorted_k = simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)));
+        simd_sort_finish_padded(ord, s0, v.view(), lo as int, hi as int, padded, sorted_k, max_k);
+    };
+}
+
+const fn simd_sort_small_v4_8<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    ord: O,
+    max_k: K,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo > 4 && hi - lo <= 8
+    requires max_k == O::key_max_spec()
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let v0_in = ord.v_to_key(unsafe load_unaligned::<T, 4>(v.ptr + lo));
+    let v0 = simd_sort_v4(v0_in);
+    let buf = simd_load_key_tail4::<T, K, O>(v, lo + 4, hi, ord, max_k);
+    let v1_in = Simd::<K, 4>::from_array(buf);
+    let v1 = simd_sort_v4(v1_in);
+    let (r0, r1) = simd_merge2::<K, 4, SimdBitonic4>(v0, v1);
+    let t0 = ord.v_from_key(r0);
+    let t1 = ord.v_from_key(r1);
+
+    assert O::to_key_spec(t0[0]) == r0[0] && O::to_key_spec(t0[1]) == r0[1] && O::to_key_spec(t0[2]) == r0[2] && O::to_key_spec(
+        t0[3],
+    ) == r0[3] && O::to_key_spec(t1[0]) == r1[0] && O::to_key_spec(t1[1]) == r1[1] && O::to_key_spec(t1[2]) == r1[2] && O::to_key_spec(
+        t1[3],
+    ) == r1[3] by {};
+    simd_store_v4_at(v, lo, t0);
+    ghost let s1 = v.view();
+    seq_eq_outside_widen(s1, s0, lo as int, lo as int + 4, lo as int, hi as int);
+    simd_store_tail::<T, 4>(v, lo + 4, hi, t1.to_array());
+    seq_eq_outside_preserve4(v.view(), s1, lo as int + 4, hi as int, lo as int);
+    seq_eq_outside_widen(v.view(), s1, lo as int + 4, hi as int, lo as int, hi as int);
+    seq_eq_outside_trans(v.view(), s1, s0, lo as int, hi as int);
+    seq_take_skip_from_eq_outside(v.view(), s0, lo as int, hi as int);
+
+    assert seq_eq_outside(v.view(), s0, lo as int, hi as int) && seq_perm(v.view(), s0) && seq_sorted_range::<
+        T,
+        OrdLess<T>
+    >(v.view(), lo as int, hi as int) by {
+        simd_v4_key_match::<T, K, O>(v0_in, s0, lo as int, n as int);
+        simd_v4_key_match::<T, K, O>(v1_in, s0, lo as int + 4, n as int - 4);
+        simd_v4_pad_match(v0_in, n as int, max_k);
+        simd_v4_pad_match(v1_in, n as int - 4, max_k);
+        simd_v4_key_match::<T, K, O>(r0, v.view(), lo as int, n as int);
+        simd_v4_key_match::<T, K, O>(r1, v.view(), lo as int + 4, n as int - 4);
+        let padded = simd_seq(v0_in).concat(simd_seq(v1_in));
+        let sorted_k = simd_seq(r0).concat(simd_seq(r1));
+        seq_perm_concat(simd_seq(v0), simd_seq(v1), simd_seq(v0_in), simd_seq(v1_in));
+        perm_trans_cf(sorted_k, simd_seq(v0).concat(simd_seq(v1)), padded);
+        seq_cat2_key_match::<T, K, 4, O>(simd_seq(v0_in), simd_seq(v1_in), s0, lo as int, n as int);
+        seq_cat2_pad_match(simd_seq(v0_in), simd_seq(v1_in), n as int, max_k);
+        seq_cat2_key_match::<T, K, 4, O>(simd_seq(r0), simd_seq(r1), v.view(), lo as int, n as int);
+        simd_sort_finish_padded(ord, s0, v.view(), lo as int, hi as int, padded, sorted_k, max_k);
+    };
+}
+
+const fn simd_sort_small_v4<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>>(
     v: []mut T,
     lo: usize,
     hi: usize,
@@ -15031,625 +19490,3257 @@ const fn simd_sort_small_v4<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy
     ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
     panics if false
 {
+    ghost let s0 = v.view();
+    seq_perm_refl(s0);
+    seq_eq_outside_refl(s0, lo as int, hi as int);
     let n = hi.wrapping_sub(lo);
     if n < 2 {
+        seq_sorted_range_from_adj::<T>(s0, lo as int, hi as int);
         return;
     }
-    let p = unsafe (v.ptr + lo);
     if n == 2 {
-        let a = unsafe p[0];
-        let b = unsafe p[1];
-        if ord.to_key(a) > ord.to_key(b) {
-            unsafe p[0] = b;
-            unsafe p[1] = a;
+        let a = unsafe v.ptr[lo];
+        let b = unsafe v.ptr[lo + 1];
+        let ka = ord.to_key(a);
+        let kb = ord.to_key(b);
+        ord.key_lt(b, a, kb, ka);
+        ord.key_lt(a, b, ka, kb);
+        if ka > kb {
+            unsafe v.ptr[lo] = b;
+            unsafe v.ptr[lo + 1] = a;
+            assert v.view() == s0.update(lo as int, b).update(lo as int + 1, a) by {};
+            seq_perm_swap(s0, lo as int, lo as int + 1);
+            seq_eq_outside_from_take_skip(v.view(), s0, lo as int, hi as int);
+            assert !T::less(&a, &b) by {
+                T::less_irrefl(&a);
+                if T::less(&a, &b) {
+                    T::less_trans(&a, &b, &a);
+                }
+            };
         }
+        seq_sorted_range_from_adj::<T>(v.view(), lo as int, hi as int);
         return;
     }
     let max_k = ord.key_max();
-    let max_v = Simd::<K, 4>::splat(max_k);
     if n <= 4 {
         let mut buf: [K; 4] = [max_k; 4];
-        let bp = (&mut buf[0]) as *mut K;
-        for i in 0..n {
-            unsafe bp[i] = ord.to_key(unsafe p[i]);
+        let mut i: usize = 0;
+        while i < n
+            invariant 0 <= i && i <= n && v.view() == s0
+            invariant forall q in 0..i as int { buf[q as usize] == O::to_key_spec(s0[lo as int + q]) }
+            invariant forall q in i as int..4 { buf[q as usize] == max_k }
+            decreases n - i
+        {
+            buf[i] = ord.to_key(unsafe v.ptr[lo + i]);
+            i += 1;
         }
-        let s = ord.v_from_key(simd_sort_v4(Simd::<K, 4>::from_array(buf))).to_array();
-        let sp = (&s[0]) as *const T;
-        for i in 0..n {
-            unsafe p[i] = unsafe sp[i];
+        let v_in = Simd::<K, 4>::from_array(buf);
+        let r = simd_sort_v4(v_in);
+        let t = ord.v_from_key(r);
+
+        assert O::to_key_spec(t[0]) == r[0] && O::to_key_spec(t[1]) == r[1] && O::to_key_spec(t[2]) == r[2] && O::to_key_spec(
+            t[3],
+        ) == r[3] by {};
+        let s = t.to_array();
+        let mut j: usize = 0;
+        while j < n
+            invariant 0 <= j && j <= n && v.view().len() == s0.len()
+            invariant v.view().take(lo as int) == s0.take(lo as int) && v.view().skip(hi as int) == s0.skip(hi as int)
+            invariant forall q in 0..j as int { v.view()[lo as int + q] == s[q as usize] }
+            decreases n - j
+        {
+            ghost let sb = v.view();
+            unsafe v.ptr[lo + j] = s[j];
+            assert v.view().take(lo as int) == sb.take(lo as int) && v.view().skip(hi as int) == sb.skip(hi as int) by {};
+            j += 1;
         }
+
+        assert seq_eq_outside(v.view(), s0, lo as int, hi as int) && seq_perm(v.view(), s0) && seq_sorted_range::<
+            T,
+            OrdLess<T>
+        >(v.view(), lo as int, hi as int) by {
+            simd_v4_key_match::<T, K, O>(v_in, s0, lo as int, n as int);
+            simd_v4_pad_match(v_in, n as int, max_k);
+            simd_v4_key_match::<T, K, O>(r, v.view(), lo as int, n as int);
+            simd_sort_finish_padded(ord, s0, v.view(), lo as int, hi as int, simd_seq(v_in), simd_seq(r), max_k);
+        };
         return;
     }
     if n <= 8 {
-        let v0 = simd_sort_v4(ord.v_to_key(unsafe load_unaligned::<T, 4>(p)));
-        let mut buf: [K; 4] = [max_k; 4];
-        let bp = (&mut buf[0]) as *mut K;
-        for i in 4..n {
-            unsafe bp[i.wrapping_sub(4)] = ord.to_key(unsafe p[i]);
-        }
-        let v1 = simd_sort_v4(Simd::<K, 4>::from_array(buf));
-        let (r0, r1) = simd_merge2_v4(v0, v1);
-        unsafe store_unaligned(p, ord.v_from_key(r0));
-        let s1 = ord.v_from_key(r1).to_array();
-        let sp = (&s1[0]) as *const T;
-        for i in 4..n {
-            unsafe p[i] = unsafe sp[i.wrapping_sub(4)];
-        }
+        simd_sort_small_v4_8(v, lo, hi, ord, max_k);
         return;
     }
     if n <= 16 {
-        let v0 = ord.v_to_key(unsafe load_unaligned::<T, 4>(p));
-        let v1 = ord.v_to_key(unsafe load_unaligned::<T, 4>(p + 4));
-        let mut v2 = max_v;
-        let mut v3 = max_v;
-        if n >= 12 {
-            v2 = ord.v_to_key(unsafe load_unaligned::<T, 4>(p + 8));
-            if n == 16 {
-                v3 = ord.v_to_key(unsafe load_unaligned::<T, 4>(p + 12));
-            } else {
-                let mut buf: [K; 4] = [max_k; 4];
-                let bp = (&mut buf[0]) as *mut K;
-                for i in 12..n {
-                    unsafe bp[i.wrapping_sub(12)] = ord.to_key(unsafe p[i]);
-                }
-                v3 = Simd::<K, 4>::from_array(buf);
-            }
-        } else {
-            let mut buf: [K; 4] = [max_k; 4];
-            let bp = (&mut buf[0]) as *mut K;
-            for i in 8..n {
-                unsafe bp[i.wrapping_sub(8)] = ord.to_key(unsafe p[i]);
-            }
-            v2 = Simd::<K, 4>::from_array(buf);
-        }
-        let (r0, r1, r2, r3) = simd_sort16_v4(v0, v1, v2, v3);
-        unsafe store_unaligned(p, ord.v_from_key(r0));
-        unsafe store_unaligned(p + 4, ord.v_from_key(r1));
-        if n >= 12 {
-            unsafe store_unaligned(p + 8, ord.v_from_key(r2));
-            if n == 16 {
-                unsafe store_unaligned(p + 12, ord.v_from_key(r3));
-            } else {
-                let s3 = ord.v_from_key(r3).to_array();
-                let sp = (&s3[0]) as *const T;
-                for i in 12..n {
-                    unsafe p[i] = unsafe sp[i.wrapping_sub(12)];
-                }
-            }
-        } else {
-            let s2 = ord.v_from_key(r2).to_array();
-            let sp = (&s2[0]) as *const T;
-            for i in 8..n {
-                unsafe p[i] = unsafe sp[i.wrapping_sub(8)];
-            }
-        }
+        simd_sort_small_v4_16(v, lo, hi, ord, max_k);
         return;
     }
-    let (a0, a1, a2, a3) = simd_sort16_v4(
-        ord.v_to_key(unsafe load_unaligned::<T, 4>(p)),
-        ord.v_to_key(unsafe load_unaligned::<T, 4>(p + 4)),
-        ord.v_to_key(unsafe load_unaligned::<T, 4>(p + 8)),
-        ord.v_to_key(unsafe load_unaligned::<T, 4>(p + 12)),
-    );
-    let mut b_buf: [K; 16] = [max_k; 16];
-    let bp = (&mut b_buf[0]) as *mut K;
-    for i in 16..n {
-        unsafe bp[i.wrapping_sub(16)] = ord.to_key(unsafe p[i]);
-    }
-    let (b0, b1, b2, b3) = simd_sort16_v4(
-        unsafe load_unaligned::<K, 4>(bp),
-        unsafe load_unaligned::<K, 4>(bp + 4),
-        unsafe load_unaligned::<K, 4>(bp + 8),
-        unsafe load_unaligned::<K, 4>(bp + 12),
-    );
-    let (r0, r1, r2, r3, r4, r5, r6, r7) = simd_merge8_v4(a0, a1, a2, a3, b0, b1, b2, b3);
-    unsafe store_unaligned(p, ord.v_from_key(r0));
-    unsafe store_unaligned(p + 4, ord.v_from_key(r1));
-    unsafe store_unaligned(p + 8, ord.v_from_key(r2));
-    unsafe store_unaligned(p + 12, ord.v_from_key(r3));
-    let mut out: [T; 16] = [unsafe p[0]; 16];
-    let op = (&mut out[0]) as *mut T;
-    unsafe store_unaligned(op, ord.v_from_key(r4));
-    unsafe store_unaligned(op + 4, ord.v_from_key(r5));
-    unsafe store_unaligned(op + 8, ord.v_from_key(r6));
-    unsafe store_unaligned(op + 12, ord.v_from_key(r7));
-    for i in 16..n {
-        unsafe p[i] = unsafe op[i.wrapping_sub(16)];
-    }
+    simd_sort_small_v4_32(v, lo, hi, ord, max_k);
 }
 
 // --- 8-lane (`i16`, `u16`) bitonic sorting networks (up to 64 elements in 8 registers) ---
 
-@always_inline
-const fn simd_clean_v8<K: SimdInt>(v: Simd<K, 8>) Simd<K, 8>
-    panics if false
+// --- Shared direct-key & higher-width bitonic helpers (`v8`, `v16`) ---
+
+lemma seq_bitonic_at_rev<K: Ord>(r: Seq<K>, s: Seq<K>, t: K)
+    requires seq_is_rev(r, s) && seq_bitonic_at(s, t)
+    ensures seq_bitonic_at(r, t)
 {
-    let m4 = Mask::<8>::from_array([false, false, false, false, true, true, true, true]);
-    let m2 = Mask::<8>::from_array([false, false, true, true, false, false, true, true]);
-    let m1 = Mask::<8>::from_array([false, true, false, true, false, true, false, true]);
-    let s4 = swizzle(v, [4, 5, 6, 7, 0, 1, 2, 3]);
-    let v1 = m4.choose(v.max(s4), v.min(s4));
-    let s2 = swizzle(v1, [2, 3, 0, 1, 6, 7, 4, 5]);
-    let v2 = m2.choose(v1.max(s2), v1.min(s2));
-    let s1 = swizzle(v2, [1, 0, 3, 2, 5, 4, 7, 6]);
-    return m1.choose(v2.max(s1), v2.min(s1));
+    let n = s.len() as int;
+    let p0 = bit_p(s, t);
+    let q0 = bit_q(s, t);
+    let inner0 = bit_in(s, t);
+    let rp = n - q0;
+    let rq = n - p0;
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n
+        invariant inner0 ==> forall i in 0..k { K::less(&r[i], &t) == (rp <= i && i < rq) }
+        invariant !inner0 ==> forall i in 0..k { K::less(&r[i], &t) == (i < rp || rq <= i) }
+        decreases n - k
+    {
+        assert r[k] == s[n - 1 - k] by {};
+        k += 1;
+    }
+    seq_bitonic_canon(r, t, rp, rq, inner0);
 }
 
-@always_inline
-const fn simd_sort_v8<K: SimdInt>(v: Simd<K, 8>) Simd<K, 8>
-    panics if false
+lemma seq_bitonic_up_to_rev<K: SimdMax>(r: Seq<K>, s: Seq<K>)
+    requires seq_is_rev(r, s)
+    requires seq_bitonic_up_to(s, s.len())
+    ensures seq_bitonic_up_to(r, r.len())
 {
-    let m1 = Mask::<8>::from_array([false, true, false, true, false, true, false, true]);
-    let m2 = Mask::<8>::from_array([false, false, true, true, false, false, true, true]);
-    let m4 = Mask::<8>::from_array([false, false, false, false, true, true, true, true]);
-    let s1 = swizzle(v, [1, 0, 3, 2, 5, 4, 7, 6]);
-    let v1 = m1.choose(v.max(s1), v.min(s1));
-    let s2 = swizzle(v1, [3, 2, 1, 0, 7, 6, 5, 4]);
-    let v2 = m2.choose(v1.max(s2), v1.min(s2));
-    let s3 = swizzle(v2, [1, 0, 3, 2, 5, 4, 7, 6]);
-    let v3 = m1.choose(v2.max(s3), v2.min(s3));
-    let s4 = swizzle(v3, [7, 6, 5, 4, 3, 2, 1, 0]);
-    let v4 = m4.choose(v3.max(s4), v3.min(s4));
-    let s5 = swizzle(v4, [2, 3, 0, 1, 6, 7, 4, 5]);
-    let v5 = m2.choose(v4.max(s5), v4.min(s5));
-    let s6 = swizzle(v5, [1, 0, 3, 2, 5, 4, 7, 6]);
-    return m1.choose(v5.max(s6), v5.min(s6));
+    let n = s.len() as int;
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n
+        invariant seq_bitonic_up_to(r, k as nat)
+        decreases n - k
+    {
+        assert r[k] == s[n - 1 - k] by {};
+        seq_bitonic_up_to_get(s, s.len(), n - 1 - k);
+        seq_bitonic_at_rev(r, s, r[k]);
+        k += 1;
+    }
 }
 
-@always_inline
-const fn simd_merge2_v8<K: SimdInt>(a: Simd<K, 8>, b: Simd<K, 8>) (Simd<K, 8>, Simd<K, 8>)
-    panics if false
+lemma seq_is_rev_4<K>(r: Seq<K>, s: Seq<K>)
+    requires r.len() == 4 && s.len() == 4
+    requires r[0] == s[3] && r[1] == s[2] && r[2] == s[1] && r[3] == s[0]
+    ensures seq_is_rev(r, s)
 {
-    let br = swizzle(b, [7, 6, 5, 4, 3, 2, 1, 0]);
-    return (simd_clean_v8(a.min(br)), simd_clean_v8(a.max(br)));
+    let mut k: int = 0;
+    while k < 4
+        invariant 0 <= k && k <= 4
+        invariant forall q in 0..k { r[q] == s[3 - q] }
+        decreases 4 - k
+    {
+        if k == 0 {
+            assert r[0] == s[3] by {};
+        } else if k == 1 {
+            assert r[1] == s[2] by {};
+        } else if k == 2 {
+            assert r[2] == s[1] by {};
+        } else {
+            assert r[3] == s[0] by {};
+        }
+        k += 1;
+    }
 }
 
-@always_inline
-const fn simd_merge4_v8<K: SimdInt>(a0: Simd<K, 8>, a1: Simd<K, 8>, b0: Simd<K, 8>, b1: Simd<K, 8>) (
-    Simd<K, 8>,
-    Simd<K, 8>,
-    Simd<K, 8>,
-    Simd<K, 8>
-)
-    panics if false
+lemma seq_cx_pair_4<K: SimdMax>(a: Seq<K>, b: Seq<K>, lo: Seq<K>, hi: Seq<K>)
+    requires a.len() == 4 && b.len() == 4 && lo.len() == 4 && hi.len() == 4
+    requires lo[0] == if K::less(&a[0], &b[0]) {
+        a[0]
+    } else {
+        b[0]
+    }
+    requires hi[0] == if K::less(&b[0], &a[0]) {
+        a[0]
+    } else {
+        b[0]
+    }
+    requires lo[1] == if K::less(&a[1], &b[1]) {
+        a[1]
+    } else {
+        b[1]
+    }
+    requires hi[1] == if K::less(&b[1], &a[1]) {
+        a[1]
+    } else {
+        b[1]
+    }
+    requires lo[2] == if K::less(&a[2], &b[2]) {
+        a[2]
+    } else {
+        b[2]
+    }
+    requires hi[2] == if K::less(&b[2], &a[2]) {
+        a[2]
+    } else {
+        b[2]
+    }
+    requires lo[3] == if K::less(&a[3], &b[3]) {
+        a[3]
+    } else {
+        b[3]
+    }
+    requires hi[3] == if K::less(&b[3], &a[3]) {
+        a[3]
+    } else {
+        b[3]
+    }
+    ensures seq_cx_pair(a, b, lo, hi)
 {
-    let rb0 = swizzle(b1, [7, 6, 5, 4, 3, 2, 1, 0]);
-    let rb1 = swizzle(b0, [7, 6, 5, 4, 3, 2, 1, 0]);
-    let x0 = a0.min(rb0);
-    let y0 = a0.max(rb0);
-    let x1 = a1.min(rb1);
-    let y1 = a1.max(rb1);
-    return (simd_clean_v8(x0.min(x1)), simd_clean_v8(x0.max(x1)), simd_clean_v8(y0.min(y1)), simd_clean_v8(y0.max(y1)));
+    cx2_pair_ok(a[0], b[0], lo[0], hi[0]);
+    cx2_pair_ok(a[1], b[1], lo[1], hi[1]);
+    cx2_pair_ok(a[2], b[2], lo[2], hi[2]);
+    cx2_pair_ok(a[3], b[3], lo[3], hi[3]);
+    let mut k: int = 0;
+    while k < 4
+        invariant 0 <= k && k <= 4
+        invariant forall q in 0..k {
+            lo[q] == a[q] && hi[q] == b[q] && !K::less(&b[q], &a[q]) || lo[q] == b[q] && hi[q] == a[q] && !K::less(
+                &a[q],
+                &b[q],
+            )
+        }
+        decreases 4 - k
+    {
+        if k == 0 {
+            if !K::less(&a[0], &b[0]) {
+                assert lo[0] == b[0] && hi[0] == a[0] by {};
+            } else {
+                assert lo[0] == a[0] && hi[0] == b[0] && !K::less(&b[0], &a[0]) by {};
+            }
+        } else if k == 1 {
+            if !K::less(&a[1], &b[1]) {
+                assert lo[1] == b[1] && hi[1] == a[1] by {};
+            } else {
+                assert lo[1] == a[1] && hi[1] == b[1] && !K::less(&b[1], &a[1]) by {};
+            }
+        } else if k == 2 {
+            if !K::less(&a[2], &b[2]) {
+                assert lo[2] == b[2] && hi[2] == a[2] by {};
+            } else {
+                assert lo[2] == a[2] && hi[2] == b[2] && !K::less(&b[2], &a[2]) by {};
+            }
+        } else {
+            if !K::less(&a[3], &b[3]) {
+                assert lo[3] == b[3] && hi[3] == a[3] by {};
+            } else {
+                assert lo[3] == a[3] && hi[3] == b[3] && !K::less(&b[3], &a[3]) by {};
+            }
+        }
+        k += 1;
+    }
 }
 
-@always_inline
-const fn simd_merge8_v8<K: SimdInt>(
-    a0: Simd<K, 8>,
-    a1: Simd<K, 8>,
-    a2: Simd<K, 8>,
-    a3: Simd<K, 8>,
-    b0: Simd<K, 8>,
-    b1: Simd<K, 8>,
-    b2: Simd<K, 8>,
-    b3: Simd<K, 8>,
-) (Simd<K, 8>, Simd<K, 8>, Simd<K, 8>, Simd<K, 8>, Simd<K, 8>, Simd<K, 8>, Simd<K, 8>, Simd<K, 8>)
-    panics if false
-{
-    let rb0 = swizzle(b3, [7, 6, 5, 4, 3, 2, 1, 0]);
-    let rb1 = swizzle(b2, [7, 6, 5, 4, 3, 2, 1, 0]);
-    let rb2 = swizzle(b1, [7, 6, 5, 4, 3, 2, 1, 0]);
-    let rb3 = swizzle(b0, [7, 6, 5, 4, 3, 2, 1, 0]);
-    let x0 = a0.min(rb0);
-    let y0 = a0.max(rb0);
-    let x1 = a1.min(rb1);
-    let y1 = a1.max(rb1);
-    let x2 = a2.min(rb2);
-    let y2 = a2.max(rb2);
-    let x3 = a3.min(rb3);
-    let y3 = a3.max(rb3);
-    let p0 = x0.min(x2);
-    let p2 = x0.max(x2);
-    let p1 = x1.min(x3);
-    let p3 = x1.max(x3);
-    let q0 = y0.min(y2);
-    let q2 = y0.max(y2);
-    let q1 = y1.min(y3);
-    let q3 = y1.max(y3);
-    return (
-        simd_clean_v8(p0.min(p1)),
-        simd_clean_v8(p0.max(p1)),
-        simd_clean_v8(p2.min(p3)),
-        simd_clean_v8(p2.max(p3)),
-        simd_clean_v8(q0.min(q1)),
-        simd_clean_v8(q0.max(q1)),
-        simd_clean_v8(q2.min(q3)),
-        simd_clean_v8(q2.max(q3))
+spec fn seq_half_part4<K: Ord>(s: Seq<K>) bool {
+    return s.len() == 4 && !K::less(&s[2], &s[0]) && !K::less(&s[3], &s[0]) && !K::less(&s[2], &s[1]) && !K::less(
+        &s[3],
+        &s[1],
     );
 }
 
-@trusted
-const fn simd_sort_small_v8<T: SimdInt + Ord + Copy>(v: []mut T, lo: usize, hi: usize, max_val: T)
-    requires lo <= hi && hi <= v.len() && hi - lo <= 64
+lemma bitonic_clean4_s2<K: SimdMax>(a: Seq<K>, b: Seq<K>)
+    requires a.len() == 4 && b.len() == 4
+    requires seq_bitonic_up_to(a, 4)
+    requires b[0] == if K::less(&a[0], &a[2]) {
+        a[0]
+    } else {
+        a[2]
+    }
+    requires b[2] == if K::less(&a[2], &a[0]) {
+        a[0]
+    } else {
+        a[2]
+    }
+    requires b[1] == if K::less(&a[1], &a[3]) {
+        a[1]
+    } else {
+        a[3]
+    }
+    requires b[3] == if K::less(&a[3], &a[1]) {
+        a[1]
+    } else {
+        a[3]
+    }
+    ensures seq_half_part4(b)
+    ensures seq_perm(b, a)
+{
+    let a0 = Seq::<K>::empty().push(a[0]).push(a[1]);
+    let a1 = Seq::<K>::empty().push(a[2]).push(a[3]);
+    let lo = Seq::<K>::empty().push(b[0]).push(b[1]);
+    let hi = Seq::<K>::empty().push(b[2]).push(b[3]);
+    let aa = a0.concat(a1);
+    let bb = lo.concat(hi);
+    assert a[0] == aa[0] && a[1] == aa[1] && a[2] == aa[2] && a[3] == aa[3] by {};
+    assert b[0] == bb[0] && b[1] == bb[1] && b[2] == bb[2] && b[3] == bb[3] by {};
+    assert a == aa by {};
+    assert b == bb by {};
+    seq_bitonic_up_to_eq(a, aa, 4);
+    cx2_pair_ok(a[0], a[2], b[0], b[2]);
+    cx2_pair_ok(a[1], a[3], b[1], b[3]);
+    assert seq_cx_pair(a0, a1, lo, hi) by {};
+    bitonic_half_clean_up_to(a0, a1, lo, hi);
+    seq_eq_sorted_perm_only(bb, a, aa);
+    seq_perm_sym(bb, a);
+    seq_eq_sorted_perm_only(a, b, bb);
+    seq_perm_sym(a, b);
+}
+
+lemma seq_cat2_direct_match<T>(a: Seq<T>, b: Seq<T>, s: Seq<T>, base: int, lim: int)
+    requires 0 <= base && base + lim <= s.len()
+    requires forall q in 0..a.len() { q < lim ==> a[q] == s[base + q] }
+    requires forall q in 0..b.len() { q < lim - a.len() as int ==> b[q] == s[base + a.len() as int + q] }
+    ensures forall q in 0..a.concat(b).len() { q < lim ==> a.concat(b)[q] == s[base + q] }
+{
+    let c = a.concat(b);
+    let la = a.len() as int;
+    let lc = c.len() as int;
+    let mut k: int = 0;
+    while k < lc
+        invariant 0 <= k && k <= lc
+        invariant forall q in 0..k { q < lim ==> c[q] == s[base + q] }
+        decreases lc - k
+    {
+        if k < lim {
+            if k < la {
+                assert c[k] == a[k] by {};
+            } else {
+                assert c[k] == b[k - la] by {};
+            }
+        }
+        k += 1;
+    }
+}
+
+lemma seq_cat4_direct_match<T>(a: Seq<T>, b: Seq<T>, c: Seq<T>, d: Seq<T>, s: Seq<T>, base: int, lim: int)
+    requires 0 <= base && base + lim <= s.len()
+    requires forall q in 0..a.len() { q < lim ==> a[q] == s[base + q] }
+    requires forall q in 0..b.len() { q < lim - a.len() as int ==> b[q] == s[base + a.len() as int + q] }
+    requires forall q in 0..c.len() {
+        q < lim - (a.len() + b.len()) as int ==> c[q] == s[base + (a.len() + b.len()) as int + q]
+    }
+    requires forall q in 0..d.len() {
+        q < lim - (a.len() + b.len() + c.len()) as int ==> d[q] == s[base + (a.len() + b.len() + c.len()) as int + q]
+    }
+    ensures forall q in 0..a.concat(b).concat(c.concat(d)).len() {
+        q < lim ==> a.concat(b).concat(c.concat(d))[q] == s[base + q]
+    }
+{
+    seq_cat2_direct_match(a, b, s, base, lim);
+    seq_cat2_direct_match(c, d, s, base + (a.len() + b.len()) as int, lim - (a.len() + b.len()) as int);
+    seq_cat2_direct_match(a.concat(b), c.concat(d), s, base, lim);
+}
+
+lemma seq_eq_outside_preserve_match<T>(
+    sv: Seq<T>,
+    s1: Seq<T>,
+    s2: Seq<T>,
+    mod_lo: int,
+    mod_hi: int,
+    base: int,
+    lim: int,
+)
+    requires seq_eq_outside(s2, s1, mod_lo, mod_hi)
+    requires 0 <= base && base + sv.len() as int <= mod_lo && base + lim <= s1.len()
+    requires forall q in 0..sv.len() { q < lim ==> sv[q] == s1[base + q] }
+    ensures forall q in 0..sv.len() { q < lim ==> sv[q] == s2[base + q] }
+{
+    let n = sv.len() as int;
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n
+        invariant forall q in 0..k { q < lim ==> sv[q] == s2[base + q] }
+        decreases n - k
+    {
+        if k < lim {
+            seq_eq_outside_at(s2, s1, mod_lo, mod_hi, base + k);
+        }
+        k += 1;
+    }
+}
+
+lemma simd_sort_finish_padded_direct<T: SimdMax>(
+    s0: Seq<T>,
+    s1: Seq<T>,
+    lo: int,
+    hi: int,
+    padded: Seq<T>,
+    sorted_k: Seq<T>,
+    max_val: T,
+)
+    requires 0 <= lo && lo <= hi && hi <= s0.len() && s1.len() == s0.len()
+    requires s1.take(lo) == s0.take(lo) && s1.skip(hi) == s0.skip(hi)
+    requires max_val == T::max_spec()
+    requires hi - lo <= padded.len() && sorted_k.len() == padded.len()
+    requires seq_perm(sorted_k, padded) && seq_sorted(sorted_k)
+    requires forall q in 0..padded.len() { q < hi - lo ==> padded[q] == s0[lo + q] }
+    requires forall q in 0..padded.len() { hi - lo <= q ==> padded[q] == max_val }
+    requires forall q in 0..sorted_k.len() { q < hi - lo ==> sorted_k[q] == s1[lo + q] }
+    ensures seq_eq_outside(s1, s0, lo, hi)
+    ensures seq_perm(s1, s0)
+    ensures seq_sorted_range::<T, OrdLess<T>>(s1, lo, hi)
+{
+    let n = hi - lo;
+    let orig_t = s0.subrange(lo, hi);
+    let out_t = s1.subrange(lo, hi);
+    let orig_k = padded.take(n);
+    let sorted_n = sorted_k.take(n);
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n
+        invariant forall q in 0..k {
+            orig_k[q] == orig_t[q] && !T::less(&max_val, &orig_k[q]) && sorted_n[q] == out_t[q]
+        }
+        decreases n - k
+    {
+        assert orig_k[k] == padded[k] && sorted_n[k] == sorted_k[k] && orig_t[k] == s0[lo + k] && out_t[k] == s1[lo + k] by {};
+        T::max_is_top(orig_t[k], max_val);
+        k += 1;
+    }
+    assert orig_t == orig_k by {};
+    assert out_t == sorted_n by {};
+    assert forall q in n..padded.len() as int { padded[q] == max_val } by {};
+    seq_sorted_unpad(orig_k, padded, sorted_k, max_val);
+    seq_eq_sorted_perm(out_t, sorted_n, orig_t, orig_k);
+    seq_subrange_replace_perm_sorted(s0, s1, lo, hi);
+}
+
+lemma simd_rev8<K: SimdElement>(br: Simd<K, 8>, b: Simd<K, 8>)
+    requires br[0] == b[7] && br[1] == b[6] && br[2] == b[5] && br[3] == b[4] && br[4] == b[3] && br[5] == b[2] && br[6] == b[1] && br[7] == b[0]
+    ensures seq_is_rev(simd_seq(br), simd_seq(b))
+{
+    simd_seq_props(b);
+    simd_seq_props(br);
+    let sb = simd_seq(b);
+    let sbr = simd_seq(br);
+
+    assert sbr[0] == sb[7] && sbr[1] == sb[6] && sbr[2] == sb[5] && sbr[3] == sb[4] && sbr[4] == sb[3] && sbr[5] == sb[2] && sbr[6] == sb[1] && sbr[7] == sb[0] by {};
+    let mut k: int = 0;
+    while k < 8
+        invariant 0 <= k && k <= 8
+        invariant forall q in 0..k { sbr[q] == sb[7 - q] }
+        decreases 8 - k
+    {
+        if k == 0 {
+            assert sbr[0] == sb[7] by {};
+        } else if k == 1 {
+            assert sbr[1] == sb[6] by {};
+        } else if k == 2 {
+            assert sbr[2] == sb[5] by {};
+        } else if k == 3 {
+            assert sbr[3] == sb[4] by {};
+        } else if k == 4 {
+            assert sbr[4] == sb[3] by {};
+        } else if k == 5 {
+            assert sbr[5] == sb[2] by {};
+        } else if k == 6 {
+            assert sbr[6] == sb[1] by {};
+        } else {
+            assert sbr[7] == sb[0] by {};
+        }
+        k += 1;
+    }
+}
+
+lemma simd_v8_direct_match<T: SimdElement>(v: Simd<T, 8>, s: Seq<T>, base: int, lim: int)
+    requires 0 <= base && base + lim <= s.len()
+    requires 0 < lim ==> v[0] == s[base]
+    requires 1 < lim ==> v[1] == s[base + 1]
+    requires 2 < lim ==> v[2] == s[base + 2]
+    requires 3 < lim ==> v[3] == s[base + 3]
+    requires 4 < lim ==> v[4] == s[base + 4]
+    requires 5 < lim ==> v[5] == s[base + 5]
+    requires 6 < lim ==> v[6] == s[base + 6]
+    requires 7 < lim ==> v[7] == s[base + 7]
+    ensures simd_seq(v).len() == 8
+    ensures forall q in 0..simd_seq(v).len() { q < lim ==> simd_seq(v)[q] == s[base + q] }
+{
+    simd_seq_props(v);
+    let sv = simd_seq(v);
+
+    assert sv[0] == v[0] && sv[1] == v[1] && sv[2] == v[2] && sv[3] == v[3] && sv[4] == v[4] && sv[5] == v[5] && sv[6] == v[6] && sv[7] == v[7] by {};
+    let mut k: int = 0;
+    while k < 8
+        invariant 0 <= k && k <= 8
+        invariant forall q in 0..k { q < lim ==> sv[q] == s[base + q] }
+        decreases 8 - k
+    {
+        if k == 0 {
+            assert 0 < lim ==> sv[0] == s[base] by {};
+        } else if k == 1 {
+            assert 1 < lim ==> sv[1] == s[base + 1] by {};
+        } else if k == 2 {
+            assert 2 < lim ==> sv[2] == s[base + 2] by {};
+        } else if k == 3 {
+            assert 3 < lim ==> sv[3] == s[base + 3] by {};
+        } else if k == 4 {
+            assert 4 < lim ==> sv[4] == s[base + 4] by {};
+        } else if k == 5 {
+            assert 5 < lim ==> sv[5] == s[base + 5] by {};
+        } else if k == 6 {
+            assert 6 < lim ==> sv[6] == s[base + 6] by {};
+        } else {
+            assert 7 < lim ==> sv[7] == s[base + 7] by {};
+        }
+        k += 1;
+    }
+}
+
+lemma simd_v8_pad_match<K: SimdElement>(v: Simd<K, 8>, lim: int, max_k: K)
+    requires lim <= 0 ==> v[0] == max_k
+    requires lim <= 1 ==> v[1] == max_k
+    requires lim <= 2 ==> v[2] == max_k
+    requires lim <= 3 ==> v[3] == max_k
+    requires lim <= 4 ==> v[4] == max_k
+    requires lim <= 5 ==> v[5] == max_k
+    requires lim <= 6 ==> v[6] == max_k
+    requires lim <= 7 ==> v[7] == max_k
+    ensures simd_seq(v).len() == 8
+    ensures forall q in 0..simd_seq(v).len() { lim <= q ==> simd_seq(v)[q] == max_k }
+{
+    simd_seq_props(v);
+    let sv = simd_seq(v);
+
+    assert sv[0] == v[0] && sv[1] == v[1] && sv[2] == v[2] && sv[3] == v[3] && sv[4] == v[4] && sv[5] == v[5] && sv[6] == v[6] && sv[7] == v[7] by {};
+    let mut k: int = 0;
+    while k < 8
+        invariant 0 <= k && k <= 8
+        invariant forall q in 0..k { lim <= q ==> sv[q] == max_k }
+        decreases 8 - k
+    {
+        if k == 0 {
+            assert lim <= 0 ==> sv[0] == max_k by {};
+        } else if k == 1 {
+            assert lim <= 1 ==> sv[1] == max_k by {};
+        } else if k == 2 {
+            assert lim <= 2 ==> sv[2] == max_k by {};
+        } else if k == 3 {
+            assert lim <= 3 ==> sv[3] == max_k by {};
+        } else if k == 4 {
+            assert lim <= 4 ==> sv[4] == max_k by {};
+        } else if k == 5 {
+            assert lim <= 5 ==> sv[5] == max_k by {};
+        } else if k == 6 {
+            assert lim <= 6 ==> sv[6] == max_k by {};
+        } else {
+            assert lim <= 7 ==> sv[7] == max_k by {};
+        }
+        k += 1;
+    }
+}
+
+@always_inline
+const fn simd_load_v8_at<T: SimdElement + Copy>(v: []mut T, off: usize) Simd<T, 8>
+    requires off <= v.len() && 8 <= v.len() - off
+    ensures |r| simd_seq(r).len() == 8
+    ensures |r| forall q in 0..8 as int { simd_seq(r)[q] == v.view()[off as int + q] }
+    panics if false
+{
+    let r = unsafe load_unaligned::<T, 8>(v.ptr + off);
+    simd_v8_direct_match(r, v.view(), off as int, 8);
+    return r;
+}
+
+@always_inline
+const fn simd_store_v8_at<T: SimdElement + Copy>(v: []mut T, off: usize, t: Simd<T, 8>)
+    requires off <= v.len() && 8 <= v.len() - off
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), off as int, off as int + 8)
+    ensures simd_seq(t).len() == 8
+    ensures forall q in 0..8 as int { simd_seq(t)[q] == v.view()[off as int + q] }
+    panics if false
+{
+    ghost let s0 = v.view();
+    unsafe store_unaligned(v.ptr + off, t);
+    seq_eq_outside_from_take_skip(v.view(), s0, off as int, off as int + 8);
+    simd_v8_direct_match(t, v.view(), off as int, 8);
+}
+
+@always_inline
+const fn simd_load_tail_v8<T: SimdElement + Copy>(v: []mut T, base: usize, hi: usize, max_val: T) Simd<T, 8>
+    requires base <= hi && hi <= v.len() && hi - base <= 8
+    ensures |r| simd_seq(r).len() == 8
+    ensures |r| forall q in 0..8 as int { q < hi as int - base as int ==> simd_seq(r)[q] == v.view()[base as int + q] }
+    ensures |r| forall q in 0..8 as int { hi as int - base as int <= q ==> simd_seq(r)[q] == max_val }
+    panics if false
+{
+    let count = hi.wrapping_sub(base);
+    let mut buf: [T; 8] = [max_val; 8];
+    let mut i: usize = 0;
+    while i < count
+        invariant 0 <= i && i <= count
+        invariant forall q in 0..i as int { buf[q as usize] == v.view()[base as int + q] }
+        invariant forall q in i as int..8 { buf[q as usize] == max_val }
+        decreases count - i
+    {
+        buf[i] = unsafe v.ptr[base + i];
+        i += 1;
+    }
+    let r = Simd::<T, 8>::from_array(buf);
+    simd_v8_direct_match(r, v.view(), base as int, count as int);
+    simd_v8_pad_match(r, count as int, max_val);
+    return r;
+}
+
+@always_inline
+const fn simd_load_tail2_v8<T: SimdElement + Copy>(v: []mut T, base: usize, hi: usize, max_val: T) (
+    Simd<T, 8>,
+    Simd<T, 8>
+)
+    requires base <= hi && hi <= v.len() && hi - base <= 16
+    ensures |r| simd_seq(r.0).len() == 8 && simd_seq(r.1).len() == 8
+    ensures |r| forall q in 0..8 as int {
+        q < hi as int - base as int ==> simd_seq(r.0)[q] == v.view()[base as int + q]
+    }
+    ensures |r| forall q in 0..8 as int { hi as int - base as int <= q ==> simd_seq(r.0)[q] == max_val }
+    ensures |r| forall q in 0..8 as int {
+        q < hi as int - base as int - 8 ==> simd_seq(r.1)[q] == v.view()[base as int + 8 + q]
+    }
+    ensures |r| forall q in 0..8 as int { hi as int - base as int - 8 <= q ==> simd_seq(r.1)[q] == max_val }
+    panics if false
+{
+    let count = hi.wrapping_sub(base);
+    let mut buf: [T; 16] = [max_val; 16];
+    let mut i: usize = 0;
+    while i < count
+        invariant 0 <= i && i <= count
+        invariant forall q in 0..i as int { buf[q as usize] == v.view()[base as int + q] }
+        invariant forall q in i as int..16 { buf[q as usize] == max_val }
+        decreases count - i
+    {
+        buf[i] = unsafe v.ptr[base + i];
+        i += 1;
+    }
+    let r0 = Simd::<T, 8>::from_array([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
+    let r1 = Simd::<T, 8>::from_array([buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]]);
+    simd_v8_direct_match(r0, v.view(), base as int, count as int);
+    simd_v8_direct_match(r1, v.view(), base as int + 8, count as int - 8);
+    simd_v8_pad_match(r0, count as int, max_val);
+    simd_v8_pad_match(r1, count as int - 8, max_val);
+    return (r0, r1);
+}
+
+@always_inline
+const fn simd_load_tail4_v8<T: SimdElement + Copy>(v: []mut T, base: usize, hi: usize, max_val: T) (
+    Simd<T, 8>,
+    Simd<T, 8>,
+    Simd<T, 8>,
+    Simd<T, 8>
+)
+    requires base <= hi && hi <= v.len() && hi - base <= 32
+    ensures |r| simd_seq(r.0).len() == 8 && simd_seq(r.1).len() == 8 && simd_seq(r.2).len() == 8 && simd_seq(r.3).len() == 8
+    ensures |r| forall q in 0..8 as int {
+        q < hi as int - base as int ==> simd_seq(r.0)[q] == v.view()[base as int + q]
+    }
+    ensures |r| forall q in 0..8 as int { hi as int - base as int <= q ==> simd_seq(r.0)[q] == max_val }
+    ensures |r| forall q in 0..8 as int {
+        q < hi as int - base as int - 8 ==> simd_seq(r.1)[q] == v.view()[base as int + 8 + q]
+    }
+    ensures |r| forall q in 0..8 as int { hi as int - base as int - 8 <= q ==> simd_seq(r.1)[q] == max_val }
+    ensures |r| forall q in 0..8 as int {
+        q < hi as int - base as int - 16 ==> simd_seq(r.2)[q] == v.view()[base as int + 16 + q]
+    }
+    ensures |r| forall q in 0..8 as int { hi as int - base as int - 16 <= q ==> simd_seq(r.2)[q] == max_val }
+    ensures |r| forall q in 0..8 as int {
+        q < hi as int - base as int - 24 ==> simd_seq(r.3)[q] == v.view()[base as int + 24 + q]
+    }
+    ensures |r| forall q in 0..8 as int { hi as int - base as int - 24 <= q ==> simd_seq(r.3)[q] == max_val }
+    panics if false
+{
+    let count = hi.wrapping_sub(base);
+    let mut buf: [T; 32] = [max_val; 32];
+    let mut i: usize = 0;
+    while i < count
+        invariant 0 <= i && i <= count
+        invariant forall q in 0..i as int { buf[q as usize] == v.view()[base as int + q] }
+        invariant forall q in i as int..32 { buf[q as usize] == max_val }
+        decreases count - i
+    {
+        buf[i] = unsafe v.ptr[base + i];
+        i += 1;
+    }
+    let r0 = Simd::<T, 8>::from_array([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
+    let r1 = Simd::<T, 8>::from_array([buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]]);
+    let r2 = Simd::<T, 8>::from_array([buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23]]);
+    let r3 = Simd::<T, 8>::from_array([buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31]]);
+    simd_v8_direct_match(r0, v.view(), base as int, count as int);
+    simd_v8_direct_match(r1, v.view(), base as int + 8, count as int - 8);
+    simd_v8_direct_match(r2, v.view(), base as int + 16, count as int - 16);
+    simd_v8_direct_match(r3, v.view(), base as int + 24, count as int - 24);
+    simd_v8_pad_match(r0, count as int, max_val);
+    simd_v8_pad_match(r1, count as int - 8, max_val);
+    simd_v8_pad_match(r2, count as int - 16, max_val);
+    simd_v8_pad_match(r3, count as int - 24, max_val);
+    return (r0, r1, r2, r3);
+}
+
+@always_inline
+const fn simd_clean_v8_s1<K: SimdMax>(v: Simd<K, 8>) Simd<K, 8>
+    requires seq_bitonic_up_to(simd_seq(v), 8)
+    ensures |v1| seq_bitonic_up_to(simd_seq(v1).take(4), 4)
+    ensures |v1| seq_bitonic_up_to(simd_seq(v1).skip(4), 4)
+    ensures |v1| seq_perm(
+        simd_seq(v1).take(4).concat(simd_seq(v1).skip(4)),
+        simd_seq(v).take(4).concat(simd_seq(v).skip(4)),
+    )
+    ensures |v1| forall i in 0..4 as int {
+        forall j in 0..4 as int { !K::less(&simd_seq(v1).skip(4)[j], &simd_seq(v1).take(4)[i]) }
+    }
+    panics if false
+{
+    let m4 = Mask::<8>::from_array([false, false, false, false, true, true, true, true]);
+    let s4 = swizzle(v, [4, 5, 6, 7, 0, 1, 2, 3]);
+    let v1 = m4.choose(v.max(s4), v.min(s4));
+    simd_seq_props(v);
+    simd_seq_props(v1);
+    ghost let a = simd_seq(v).take(4);
+    ghost let b = simd_seq(v).skip(4);
+    ghost let lo = simd_seq(v1).take(4);
+    ghost let hi = simd_seq(v1).skip(4);
+    assert simd_seq(v) == a.concat(b) by {};
+    seq_bitonic_up_to_eq(simd_seq(v), a.concat(b), 8);
+    seq_cx_pair_4(a, b, lo, hi);
+    bitonic_half_clean_up_to(a, b, lo, hi);
+    return v1;
+}
+
+@always_inline
+const fn simd_clean_v8_s2<K: SimdMax>(v1: Simd<K, 8>) Simd<K, 8>
+    requires seq_bitonic_up_to(simd_seq(v1).take(4), 4)
+    requires seq_bitonic_up_to(simd_seq(v1).skip(4), 4)
+    ensures |v2| seq_half_part4(simd_seq(v2).take(4)) && seq_perm(simd_seq(v2).take(4), simd_seq(v1).take(4))
+    ensures |v2| seq_half_part4(simd_seq(v2).skip(4)) && seq_perm(simd_seq(v2).skip(4), simd_seq(v1).skip(4))
+    panics if false
+{
+    let m2 = Mask::<8>::from_array([false, false, true, true, false, false, true, true]);
+    let s2 = swizzle(v1, [2, 3, 0, 1, 6, 7, 4, 5]);
+    let v2 = m2.choose(v1.max(s2), v1.min(s2));
+    simd_seq_props(v1);
+    simd_seq_props(v2);
+    bitonic_clean4_s2(simd_seq(v1).take(4), simd_seq(v2).take(4));
+    bitonic_clean4_s2(simd_seq(v1).skip(4), simd_seq(v2).skip(4));
+    return v2;
+}
+
+@always_inline
+const fn simd_clean_v8_tail<K: SimdMax>(v1: Simd<K, 8>) Simd<K, 8>
+    requires seq_bitonic_up_to(simd_seq(v1).take(4), 4)
+    requires seq_bitonic_up_to(simd_seq(v1).skip(4), 4)
+    ensures |r| seq_sorted(simd_seq(r).take(4)) && seq_perm(simd_seq(r).take(4), simd_seq(v1).take(4))
+    ensures |r| seq_sorted(simd_seq(r).skip(4)) && seq_perm(simd_seq(r).skip(4), simd_seq(v1).skip(4))
+    panics if false
+{
+    let v2 = simd_clean_v8_s2(v1);
+    let r = simd_sort_v8_p1a(v2);
+    simd_seq_props(v1);
+    simd_seq_props(v2);
+    simd_seq_props(r);
+    perm_trans_cf(simd_seq(r).take(4), simd_seq(v2).take(4), simd_seq(v1).take(4));
+    perm_trans_cf(simd_seq(r).skip(4), simd_seq(v2).skip(4), simd_seq(v1).skip(4));
+    return r;
+}
+
+@always_inline
+const fn simd_clean_v8<K: SimdMax>(v: Simd<K, 8>) Simd<K, 8>
+    requires seq_bitonic_up_to(simd_seq(v), 8)
+    ensures |r| seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r))
+    panics if false
+{
+    let v1 = simd_clean_v8_s1(v);
+    let r = simd_clean_v8_tail(v1);
+    assert seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r)) by {
+        simd_seq_props(v);
+        simd_seq_props(v1);
+        simd_seq_props(r);
+        let a = simd_seq(v).take(4);
+        let b = simd_seq(v).skip(4);
+        let lo = simd_seq(v1).take(4);
+        let hi = simd_seq(v1).skip(4);
+        let r_lo = simd_seq(r).take(4);
+        let r_hi = simd_seq(r).skip(4);
+        bitonic_combine_cleaned(a, b, lo, hi, r_lo, r_hi);
+        assert simd_seq(r) == r_lo.concat(r_hi) by {};
+        assert simd_seq(v) == a.concat(b) by {};
+        seq_eq_sorted_perm(simd_seq(r), r_lo.concat(r_hi), simd_seq(v), a.concat(b));
+    };
+    return r;
+}
+
+@always_inline
+const fn simd_sort_v8_p1a<K: SimdMax>(v: Simd<K, 8>) Simd<K, 8>
+    ensures |v1| !K::less(&simd_seq(v1)[1], &simd_seq(v1)[0]) && !K::less(&simd_seq(v1)[3], &simd_seq(v1)[2])
+    ensures |v1| !K::less(&simd_seq(v1)[5], &simd_seq(v1)[4]) && !K::less(&simd_seq(v1)[7], &simd_seq(v1)[6])
+    ensures |v1| seq_perm(simd_seq(v1).take(4), simd_seq(v).take(4))
+    ensures |v1| seq_perm(simd_seq(v1).skip(4), simd_seq(v).skip(4))
+    ensures |v1| seq_half_part4(simd_seq(v).take(4)) ==> seq_sorted(simd_seq(v1).take(4))
+    ensures |v1| seq_half_part4(simd_seq(v).skip(4)) ==> seq_sorted(simd_seq(v1).skip(4))
+    panics if false
+{
+    let m1 = Mask::<8>::from_array([false, true, false, true, false, true, false, true]);
+    let s1 = swizzle(v, [1, 0, 3, 2, 5, 4, 7, 6]);
+    let v1 = m1.choose(v.max(s1), v.min(s1));
+    simd_seq_props(v);
+    simd_seq_props(v1);
+    bitonic_sort4_stage1(simd_seq(v).take(4), simd_seq(v1).take(4));
+    bitonic_sort4_stage1(simd_seq(v).skip(4), simd_seq(v1).skip(4));
+    return v1;
+}
+
+@always_inline
+const fn simd_sort_v8_p1b_s2<K: SimdMax>(v1: Simd<K, 8>) Simd<K, 8>
+    requires !K::less(&simd_seq(v1)[1], &simd_seq(v1)[0]) && !K::less(&simd_seq(v1)[3], &simd_seq(v1)[2])
+    requires !K::less(&simd_seq(v1)[5], &simd_seq(v1)[4]) && !K::less(&simd_seq(v1)[7], &simd_seq(v1)[6])
+    ensures |v2| seq_half_part4(simd_seq(v2).take(4)) && seq_perm(simd_seq(v2).take(4), simd_seq(v1).take(4))
+    ensures |v2| seq_half_part4(simd_seq(v2).skip(4)) && seq_perm(simd_seq(v2).skip(4), simd_seq(v1).skip(4))
+    panics if false
+{
+    let m2 = Mask::<8>::from_array([false, false, true, true, false, false, true, true]);
+    let s2 = swizzle(v1, [3, 2, 1, 0, 7, 6, 5, 4]);
+    let v2 = m2.choose(v1.max(s2), v1.min(s2));
+    simd_seq_props(v1);
+    simd_seq_props(v2);
+    bitonic_sort4_s2(simd_seq(v1).take(4), simd_seq(v2).take(4));
+    bitonic_sort4_s2(simd_seq(v1).skip(4), simd_seq(v2).skip(4));
+    return v2;
+}
+
+@always_inline
+const fn simd_sort_v8_p1b<K: SimdMax>(v1: Simd<K, 8>) Simd<K, 8>
+    requires !K::less(&simd_seq(v1)[1], &simd_seq(v1)[0]) && !K::less(&simd_seq(v1)[3], &simd_seq(v1)[2])
+    requires !K::less(&simd_seq(v1)[5], &simd_seq(v1)[4]) && !K::less(&simd_seq(v1)[7], &simd_seq(v1)[6])
+    ensures |r| seq_sorted(simd_seq(r).take(4)) && seq_sorted(simd_seq(r).skip(4))
+    ensures |r| seq_perm(simd_seq(r).take(4), simd_seq(v1).take(4))
+    ensures |r| seq_perm(simd_seq(r).skip(4), simd_seq(v1).skip(4))
+    panics if false
+{
+    let v2 = simd_sort_v8_p1b_s2(v1);
+    let v3 = simd_sort_v8_p1a(v2);
+    simd_seq_props(v1);
+    simd_seq_props(v2);
+    simd_seq_props(v3);
+    perm_trans_cf(simd_seq(v3).take(4), simd_seq(v2).take(4), simd_seq(v1).take(4));
+    perm_trans_cf(simd_seq(v3).skip(4), simd_seq(v2).skip(4), simd_seq(v1).skip(4));
+    return v3;
+}
+
+@always_inline
+const fn simd_sort_v8_p1<K: SimdMax>(v: Simd<K, 8>) Simd<K, 8>
+    ensures |r| seq_sorted(simd_seq(r).take(4)) && seq_sorted(simd_seq(r).skip(4))
+    ensures |r| seq_perm(simd_seq(r).take(4), simd_seq(v).take(4))
+    ensures |r| seq_perm(simd_seq(r).skip(4), simd_seq(v).skip(4))
+    panics if false
+{
+    let v1 = simd_sort_v8_p1a(v);
+    let v3 = simd_sort_v8_p1b(v1);
+    simd_seq_props(v);
+    simd_seq_props(v1);
+    simd_seq_props(v3);
+    perm_trans_cf(simd_seq(v3).take(4), simd_seq(v1).take(4), simd_seq(v).take(4));
+    perm_trans_cf(simd_seq(v3).skip(4), simd_seq(v1).skip(4), simd_seq(v).skip(4));
+    return v3;
+}
+
+lemma seq_all_ge_rev<K: Ord>(lo: Seq<K>, hi_rev: Seq<K>, hi_sw: Seq<K>)
+    requires lo.len() == hi_rev.len() && seq_is_rev(hi_sw, hi_rev)
+    requires forall i in 0..lo.len() as int { forall j in 0..hi_rev.len() as int { !K::less(&hi_rev[j], &lo[i]) } }
+    ensures forall i in 0..lo.len() as int { forall j in 0..hi_sw.len() as int { !K::less(&hi_sw[j], &lo[i]) } }
+{
+    let n = lo.len() as int;
+    let mut ii: int = 0;
+    while ii < n
+        invariant 0 <= ii && ii <= n
+        invariant forall p in 0..ii { forall q in 0..n { !K::less(&hi_sw[q], &lo[p]) } }
+        decreases n - ii
+    {
+        let mut jj: int = 0;
+        while jj < n
+            invariant 0 <= jj && jj <= n
+            invariant forall q in 0..jj { !K::less(&hi_sw[q], &lo[ii]) }
+            decreases n - jj
+        {
+            assert hi_sw[jj] == hi_rev[n - 1 - jj] by {};
+            jj += 1;
+        }
+        ii += 1;
+    }
+}
+
+lemma bitonic_rev_cx_half<K: SimdMax>(a: Seq<K>, b: Seq<K>, rb: Seq<K>, lo: Seq<K>, hi_rev: Seq<K>, hi_sw: Seq<K>)
+    requires a.len() == b.len() && a.len() > 0
+    requires seq_sorted(a) && seq_sorted(b)
+    requires seq_is_rev(rb, b)
+    requires seq_cx_pair(a, rb, lo, hi_rev)
+    requires seq_is_rev(hi_sw, hi_rev)
+    ensures seq_bitonic_up_to(lo, lo.len())
+    ensures seq_bitonic_up_to(hi_sw, hi_sw.len())
+    ensures seq_perm(lo.concat(hi_sw), a.concat(b))
+    ensures forall i in 0..lo.len() as int { forall j in 0..hi_sw.len() as int { !K::less(&hi_sw[j], &lo[i]) } }
+{
+    seq_rev_perm(rb, b);
+    seq_perm_refl(a);
+    seq_perm_concat(a, rb, a, b);
+    bitonic_up_to_from_sorted_rev(a, b, rb);
+    bitonic_half_clean_up_to(a, rb, lo, hi_rev);
+    seq_bitonic_up_to_rev(hi_sw, hi_rev);
+    seq_rev_perm(hi_sw, hi_rev);
+    seq_perm_refl(lo);
+    seq_perm_concat(lo, hi_sw, lo, hi_rev);
+    perm_trans_cf(lo.concat(hi_sw), lo.concat(hi_rev), a.concat(rb));
+    perm_trans_cf(lo.concat(hi_sw), a.concat(rb), a.concat(b));
+    seq_all_ge_rev(lo, hi_rev, hi_sw);
+}
+
+@always_inline
+const fn simd_sort_v8_p2<K: SimdMax>(v3: Simd<K, 8>) Simd<K, 8>
+    requires seq_sorted(simd_seq(v3).take(4)) && seq_sorted(simd_seq(v3).skip(4))
+    ensures |v4| seq_bitonic_up_to(simd_seq(v4).take(4), 4)
+    ensures |v4| seq_bitonic_up_to(simd_seq(v4).skip(4), 4)
+    ensures |v4| seq_perm(
+        simd_seq(v4).take(4).concat(simd_seq(v4).skip(4)),
+        simd_seq(v3).take(4).concat(simd_seq(v3).skip(4)),
+    )
+    ensures |v4| forall i in 0..4 as int {
+        forall j in 0..4 as int { !K::less(&simd_seq(v4).skip(4)[j], &simd_seq(v4).take(4)[i]) }
+    }
+    panics if false
+{
+    let m4 = Mask::<8>::from_array([false, false, false, false, true, true, true, true]);
+    let s4 = swizzle(v3, [7, 6, 5, 4, 3, 2, 1, 0]);
+    let v4 = m4.choose(v3.max(s4), v3.min(s4));
+    simd_seq_props(v3);
+    simd_seq_props(v4);
+    ghost let a = simd_seq(v3).take(4);
+    ghost let b = simd_seq(v3).skip(4);
+    ghost let rb = Seq::<K>::empty().push(v3[7]).push(v3[6]).push(v3[5]).push(v3[4]);
+    ghost let lo = simd_seq(v4).take(4);
+    ghost let hi_rev = Seq::<K>::empty().push(v4[7]).push(v4[6]).push(v4[5]).push(v4[4]);
+    ghost let hi_sw = simd_seq(v4).skip(4);
+    seq_is_rev_4(rb, b);
+    seq_cx_pair_4(a, rb, lo, hi_rev);
+    seq_is_rev_4(hi_sw, hi_rev);
+    bitonic_rev_cx_half(a, b, rb, lo, hi_rev, hi_sw);
+    return v4;
+}
+
+@always_inline
+const fn simd_sort_v8<K: SimdMax>(v: Simd<K, 8>) Simd<K, 8>
+    ensures |r| seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r))
+    panics if false
+{
+    let v3 = simd_sort_v8_p1(v);
+    let v4 = simd_sort_v8_p2(v3);
+    let r = simd_clean_v8_tail(v4);
+    assert seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r)) by {
+        simd_seq_props(v);
+        simd_seq_props(v3);
+        simd_seq_props(v4);
+        simd_seq_props(r);
+        let lo = simd_seq(v4).take(4);
+        let hi = simd_seq(v4).skip(4);
+        let r_lo = simd_seq(r).take(4);
+        let r_hi = simd_seq(r).skip(4);
+        seq_perm_concat(simd_seq(v3).take(4), simd_seq(v3).skip(4), simd_seq(v).take(4), simd_seq(v).skip(4));
+        perm_trans_cf(
+            lo.concat(hi),
+            simd_seq(v3).take(4).concat(simd_seq(v3).skip(4)),
+            simd_seq(v).take(4).concat(simd_seq(v).skip(4)),
+        );
+        bitonic_combine_cleaned(simd_seq(v).take(4), simd_seq(v).skip(4), lo, hi, r_lo, r_hi);
+        assert simd_seq(r) == r_lo.concat(r_hi) by {};
+        assert simd_seq(v) == simd_seq(v).take(4).concat(simd_seq(v).skip(4)) by {};
+        seq_eq_sorted_perm(simd_seq(r), r_lo.concat(r_hi), simd_seq(v), simd_seq(v).take(4).concat(simd_seq(v).skip(4)));
+    };
+    return r;
+}
+
+struct SimdBitonic8 {}
+
+extend<K: SimdMax> SimdBitonic8 as SimdBitonic<K, 8> {
+    @always_inline
+    pub const fn rev(v: Simd<K, 8>) Simd<K, 8> {
+        let r = swizzle(v, [7, 6, 5, 4, 3, 2, 1, 0]);
+        simd_rev8(r, v);
+        return r;
+    }
+
+    @always_inline
+    pub const fn clean(v: Simd<K, 8>) Simd<K, 8> {
+        return simd_clean_v8(v);
+    }
+}
+
+@always_inline
+const fn simd_store_v8_32<T: SimdMax>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    r0: Simd<T, 8>,
+    r1: Simd<T, 8>,
+    r2: Simd<T, 8>,
+    r3: Simd<T, 8>,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo > 16 && hi - lo <= 32
+    ensures v.view().len() == old(v.view()).len()
+    ensures v.view().take(lo as int) == old(v.view()).take(lo as int)
+    ensures v.view().skip(hi as int) == old(v.view()).skip(hi as int)
+    ensures forall q in 0..32 as int {
+        q < hi as int - lo as int ==> simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)))[q] == v.view()[lo as int + q]
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    simd_store_v8_at(v, lo, r0);
+    ghost let s1 = v.view();
+    seq_eq_outside_widen(s1, s0, lo as int, lo as int + 8, lo as int, hi as int);
+    simd_store_v8_at(v, lo + 8, r1);
+    ghost let s2 = v.view();
+    seq_eq_outside_widen(s2, s1, lo as int + 8, lo as int + 16, lo as int, hi as int);
+    seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
+    let out: [T; 16] = [
+        r2[0],
+        r2[1],
+        r2[2],
+        r2[3],
+        r2[4],
+        r2[5],
+        r2[6],
+        r2[7],
+        r3[0],
+        r3[1],
+        r3[2],
+        r3[3],
+        r3[4],
+        r3[5],
+        r3[6],
+        r3[7],
+    ];
+    simd_store_tail::<T, 16>(v, lo + 16, hi, out);
+    ghost let sf = v.view();
+    seq_eq_outside_widen(sf, s2, lo as int + 16, hi as int, lo as int, hi as int);
+    seq_eq_outside_trans(sf, s2, s0, lo as int, hi as int);
+    seq_take_skip_from_eq_outside(sf, s0, lo as int, hi as int);
+    seq_eq_outside_preserve_match(simd_seq(r1), s2, sf, lo as int + 16, hi as int, lo as int + 8, n as int - 8);
+    seq_eq_outside_widen(sf, s2, lo as int + 16, hi as int, lo as int + 8, hi as int);
+    seq_eq_outside_widen(s2, s1, lo as int + 8, lo as int + 16, lo as int + 8, hi as int);
+    seq_eq_outside_trans(sf, s2, s1, lo as int + 8, hi as int);
+    seq_eq_outside_preserve_match(simd_seq(r0), s1, sf, lo as int + 8, hi as int, lo as int, n as int);
+    simd_v8_direct_match(r2, sf, lo as int + 16, n as int - 16);
+    simd_v8_direct_match(r3, sf, lo as int + 24, n as int - 24);
+    seq_cat4_direct_match(simd_seq(r0), simd_seq(r1), simd_seq(r2), simd_seq(r3), sf, lo as int, n as int);
+}
+
+@always_inline
+const fn simd_store_v8_64<T: SimdMax>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    r0: Simd<T, 8>,
+    r1: Simd<T, 8>,
+    r2: Simd<T, 8>,
+    r3: Simd<T, 8>,
+    r4: Simd<T, 8>,
+    r5: Simd<T, 8>,
+    r6: Simd<T, 8>,
+    r7: Simd<T, 8>,
+)
+    requires lo <= hi && hi <= v.len() && hi - lo > 32 && hi - lo <= 64
+    ensures v.view().len() == old(v.view()).len()
+    ensures v.view().take(lo as int) == old(v.view()).take(lo as int)
+    ensures v.view().skip(hi as int) == old(v.view()).skip(hi as int)
+    ensures forall q in 0..64 as int {
+        q < hi as int - lo as int ==> simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3))).concat(
+            simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7))),
+        )[q] == v.view()[lo as int + q]
+    }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    simd_store_v8_at(v, lo, r0);
+    ghost let s1 = v.view();
+    seq_eq_outside_widen(s1, s0, lo as int, lo as int + 8, lo as int, hi as int);
+    simd_store_v8_at(v, lo + 8, r1);
+    ghost let s2 = v.view();
+    seq_eq_outside_widen(s2, s1, lo as int + 8, lo as int + 16, lo as int, hi as int);
+    seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
+    simd_store_v8_at(v, lo + 16, r2);
+    ghost let s3 = v.view();
+    seq_eq_outside_widen(s3, s2, lo as int + 16, lo as int + 24, lo as int, hi as int);
+    seq_eq_outside_trans(s3, s2, s0, lo as int, hi as int);
+    simd_store_v8_at(v, lo + 24, r3);
+    ghost let s4 = v.view();
+    seq_eq_outside_widen(s4, s3, lo as int + 24, lo as int + 32, lo as int, hi as int);
+    seq_eq_outside_trans(s4, s3, s0, lo as int, hi as int);
+    let out: [T; 32] = [
+        r4[0],
+        r4[1],
+        r4[2],
+        r4[3],
+        r4[4],
+        r4[5],
+        r4[6],
+        r4[7],
+        r5[0],
+        r5[1],
+        r5[2],
+        r5[3],
+        r5[4],
+        r5[5],
+        r5[6],
+        r5[7],
+        r6[0],
+        r6[1],
+        r6[2],
+        r6[3],
+        r6[4],
+        r6[5],
+        r6[6],
+        r6[7],
+        r7[0],
+        r7[1],
+        r7[2],
+        r7[3],
+        r7[4],
+        r7[5],
+        r7[6],
+        r7[7],
+    ];
+    simd_store_tail::<T, 32>(v, lo + 32, hi, out);
+    ghost let sf = v.view();
+    seq_eq_outside_widen(sf, s4, lo as int + 32, hi as int, lo as int, hi as int);
+    seq_eq_outside_trans(sf, s4, s0, lo as int, hi as int);
+    seq_take_skip_from_eq_outside(sf, s0, lo as int, hi as int);
+    seq_eq_outside_preserve_match(simd_seq(r3), s4, sf, lo as int + 32, hi as int, lo as int + 24, n as int - 24);
+    seq_eq_outside_widen(sf, s4, lo as int + 32, hi as int, lo as int + 24, hi as int);
+    seq_eq_outside_widen(s4, s3, lo as int + 24, lo as int + 32, lo as int + 24, hi as int);
+    seq_eq_outside_trans(sf, s4, s3, lo as int + 24, hi as int);
+    seq_eq_outside_preserve_match(simd_seq(r2), s3, sf, lo as int + 24, hi as int, lo as int + 16, n as int - 16);
+    seq_eq_outside_widen(sf, s3, lo as int + 24, hi as int, lo as int + 16, hi as int);
+    seq_eq_outside_widen(s3, s2, lo as int + 16, lo as int + 24, lo as int + 16, hi as int);
+    seq_eq_outside_trans(sf, s3, s2, lo as int + 16, hi as int);
+    seq_eq_outside_preserve_match(simd_seq(r1), s2, sf, lo as int + 16, hi as int, lo as int + 8, n as int - 8);
+    seq_eq_outside_widen(sf, s2, lo as int + 16, hi as int, lo as int + 8, hi as int);
+    seq_eq_outside_widen(s2, s1, lo as int + 8, lo as int + 16, lo as int + 8, hi as int);
+    seq_eq_outside_trans(sf, s2, s1, lo as int + 8, hi as int);
+    seq_eq_outside_preserve_match(simd_seq(r0), s1, sf, lo as int + 8, hi as int, lo as int, n as int);
+    simd_v8_direct_match(r4, sf, lo as int + 32, n as int - 32);
+    simd_v8_direct_match(r5, sf, lo as int + 40, n as int - 40);
+    simd_v8_direct_match(r6, sf, lo as int + 48, n as int - 48);
+    simd_v8_direct_match(r7, sf, lo as int + 56, n as int - 56);
+    ghost let sr_lo = simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)));
+    ghost let sr_hi = simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7)));
+    seq_cat4_direct_match(simd_seq(r0), simd_seq(r1), simd_seq(r2), simd_seq(r3), sf, lo as int, n as int);
+    seq_cat4_direct_match(simd_seq(r4), simd_seq(r5), simd_seq(r6), simd_seq(r7), sf, lo as int + 32, n as int - 32);
+    seq_cat2_direct_match(sr_lo, sr_hi, sf, lo as int, n as int);
+}
+
+const fn simd_sort_small_v8_64<T: SimdMax>(v: []mut T, lo: usize, hi: usize, max_val: T)
+    requires lo <= hi && hi <= v.len() && hi - lo > 32 && hi - lo <= 64
+    requires max_val == T::max_spec()
     ensures v.view().len() == old(v.view()).len()
     ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
     ensures seq_perm(v.view(), old(v.view()))
     ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
     panics if false
 {
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let a_in0 = simd_load_v8_at(v, lo);
+    let a_in1 = simd_load_v8_at(v, lo + 8);
+    let a_in2 = simd_load_v8_at(v, lo + 16);
+    let a_in3 = simd_load_v8_at(v, lo + 24);
+    simd_v8_pad_match(a_in0, n as int, max_val);
+    simd_v8_pad_match(a_in1, n as int - 8, max_val);
+    simd_v8_pad_match(a_in2, n as int - 16, max_val);
+    simd_v8_pad_match(a_in3, n as int - 24, max_val);
+    seq_cat4_direct_match(simd_seq(a_in0), simd_seq(a_in1), simd_seq(a_in2), simd_seq(a_in3), s0, lo as int, n as int);
+    seq_cat4_pad_match(simd_seq(a_in0), simd_seq(a_in1), simd_seq(a_in2), simd_seq(a_in3), n as int, max_val);
+    let sa0 = simd_sort_v8(a_in0);
+    let sa1 = simd_sort_v8(a_in1);
+    let sa2 = simd_sort_v8(a_in2);
+    let sa3 = simd_sort_v8(a_in3);
+    let (l0, l1) = simd_merge2::<T, 8, SimdBitonic8>(sa0, sa1);
+    let (l2, l3) = simd_merge2::<T, 8, SimdBitonic8>(sa2, sa3);
+    let (a0, a1, a2, a3) = simd_merge4::<T, 8, SimdBitonic8>(l0, l1, l2, l3);
+    let (b_in0, b_in1, b_in2, b_in3) = simd_load_tail4_v8(v, lo + 32, hi, max_val);
+    seq_cat4_direct_match(
+        simd_seq(b_in0),
+        simd_seq(b_in1),
+        simd_seq(b_in2),
+        simd_seq(b_in3),
+        s0,
+        lo as int + 32,
+        n as int - 32,
+    );
+    seq_cat4_pad_match(simd_seq(b_in0), simd_seq(b_in1), simd_seq(b_in2), simd_seq(b_in3), n as int - 32, max_val);
+    let sb0 = simd_sort_v8(b_in0);
+    let sb1 = simd_sort_v8(b_in1);
+    let sb2 = simd_sort_v8(b_in2);
+    let sb3 = simd_sort_v8(b_in3);
+    let (m0, m1) = simd_merge2::<T, 8, SimdBitonic8>(sb0, sb1);
+    let (m2, m3) = simd_merge2::<T, 8, SimdBitonic8>(sb2, sb3);
+    let (b0, b1, b2, b3) = simd_merge4::<T, 8, SimdBitonic8>(m0, m1, m2, m3);
+    let (r0, r1, r2, r3, r4, r5, r6, r7) = simd_merge8::<T, 8, SimdBitonic8>(a0, a1, a2, a3, b0, b1, b2, b3);
+    simd_store_v8_64(v, lo, hi, r0, r1, r2, r3, r4, r5, r6, r7);
+
+    assert seq_eq_outside(v.view(), s0, lo as int, hi as int) && seq_perm(v.view(), s0) && seq_sorted_range::<
+        T,
+        OrdLess<T>
+    >(v.view(), lo as int, hi as int) by {
+        simd_seq_props(r0);
+        simd_seq_props(r1);
+        simd_seq_props(r2);
+        simd_seq_props(r3);
+        simd_seq_props(r4);
+        simd_seq_props(r5);
+        simd_seq_props(r6);
+        simd_seq_props(r7);
+        let sa_in01 = simd_seq(a_in0).concat(simd_seq(a_in1));
+        let sa_in23 = simd_seq(a_in2).concat(simd_seq(a_in3));
+        let sb_in01 = simd_seq(b_in0).concat(simd_seq(b_in1));
+        let sb_in23 = simd_seq(b_in2).concat(simd_seq(b_in3));
+        let sa_in = sa_in01.concat(sa_in23);
+        let sb_in = sb_in01.concat(sb_in23);
+        let padded = sa_in.concat(sb_in);
+        let sa = simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(a2).concat(simd_seq(a3)));
+        let sb = simd_seq(b0).concat(simd_seq(b1)).concat(simd_seq(b2).concat(simd_seq(b3)));
+        let sl01 = simd_seq(l0).concat(simd_seq(l1));
+        let sl23 = simd_seq(l2).concat(simd_seq(l3));
+        let sm01 = simd_seq(m0).concat(simd_seq(m1));
+        let sm23 = simd_seq(m2).concat(simd_seq(m3));
+        let sr_lo = simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)));
+        let sr_hi = simd_seq(r4).concat(simd_seq(r5)).concat(simd_seq(r6).concat(simd_seq(r7)));
+        let sorted_k = sr_lo.concat(sr_hi);
+        seq_perm_concat(simd_seq(sa0), simd_seq(sa1), simd_seq(a_in0), simd_seq(a_in1));
+        perm_trans_cf(sl01, simd_seq(sa0).concat(simd_seq(sa1)), sa_in01);
+        seq_perm_concat(simd_seq(sa2), simd_seq(sa3), simd_seq(a_in2), simd_seq(a_in3));
+        perm_trans_cf(sl23, simd_seq(sa2).concat(simd_seq(sa3)), sa_in23);
+        seq_perm_concat(sl01, sl23, sa_in01, sa_in23);
+        perm_trans_cf(sa, sl01.concat(sl23), sa_in);
+        seq_perm_concat(simd_seq(sb0), simd_seq(sb1), simd_seq(b_in0), simd_seq(b_in1));
+        perm_trans_cf(sm01, simd_seq(sb0).concat(simd_seq(sb1)), sb_in01);
+        seq_perm_concat(simd_seq(sb2), simd_seq(sb3), simd_seq(b_in2), simd_seq(b_in3));
+        perm_trans_cf(sm23, simd_seq(sb2).concat(simd_seq(sb3)), sb_in23);
+        seq_perm_concat(sm01, sm23, sb_in01, sb_in23);
+        perm_trans_cf(sb, sm01.concat(sm23), sb_in);
+        seq_perm_concat(sa, sb, sa_in, sb_in);
+        perm_trans_cf(sorted_k, sa.concat(sb), padded);
+        seq_cat2_direct_match(sa_in, sb_in, s0, lo as int, n as int);
+        seq_cat2_pad_match(sa_in, sb_in, n as int, max_val);
+        simd_sort_finish_padded_direct(s0, v.view(), lo as int, hi as int, padded, sorted_k, max_val);
+    };
+}
+
+const fn simd_sort_small_v8_32<T: SimdMax>(v: []mut T, lo: usize, hi: usize, max_val: T)
+    requires lo <= hi && hi <= v.len() && hi - lo > 16 && hi - lo <= 32
+    requires max_val == T::max_spec()
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let a_in0 = simd_load_v8_at(v, lo);
+    let a_in1 = simd_load_v8_at(v, lo + 8);
+    simd_v8_pad_match(a_in0, n as int, max_val);
+    simd_v8_pad_match(a_in1, n as int - 8, max_val);
+    let sa0 = simd_sort_v8(a_in0);
+    let sa1 = simd_sort_v8(a_in1);
+    let (a0, a1) = simd_merge2::<T, 8, SimdBitonic8>(sa0, sa1);
+    let (b_in0, b_in1) = simd_load_tail2_v8(v, lo + 16, hi, max_val);
+    seq_cat4_direct_match(simd_seq(a_in0), simd_seq(a_in1), simd_seq(b_in0), simd_seq(b_in1), s0, lo as int, n as int);
+    seq_cat4_pad_match(simd_seq(a_in0), simd_seq(a_in1), simd_seq(b_in0), simd_seq(b_in1), n as int, max_val);
+    let sb0 = simd_sort_v8(b_in0);
+    let sb1 = simd_sort_v8(b_in1);
+    let (b0, b1) = simd_merge2::<T, 8, SimdBitonic8>(sb0, sb1);
+    let (r0, r1, r2, r3) = simd_merge4::<T, 8, SimdBitonic8>(a0, a1, b0, b1);
+    simd_store_v8_32(v, lo, hi, r0, r1, r2, r3);
+
+    assert seq_eq_outside(v.view(), s0, lo as int, hi as int) && seq_perm(v.view(), s0) && seq_sorted_range::<
+        T,
+        OrdLess<T>
+    >(v.view(), lo as int, hi as int) by {
+        simd_seq_props(r0);
+        simd_seq_props(r1);
+        simd_seq_props(r2);
+        simd_seq_props(r3);
+        let sa_in = simd_seq(a_in0).concat(simd_seq(a_in1));
+        let sb_in = simd_seq(b_in0).concat(simd_seq(b_in1));
+        let padded = sa_in.concat(sb_in);
+        let sorted_k = simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)));
+        seq_perm_concat(simd_seq(sa0), simd_seq(sa1), simd_seq(a_in0), simd_seq(a_in1));
+        perm_trans_cf(simd_seq(a0).concat(simd_seq(a1)), simd_seq(sa0).concat(simd_seq(sa1)), sa_in);
+        seq_perm_concat(simd_seq(sb0), simd_seq(sb1), simd_seq(b_in0), simd_seq(b_in1));
+        perm_trans_cf(simd_seq(b0).concat(simd_seq(b1)), simd_seq(sb0).concat(simd_seq(sb1)), sb_in);
+        seq_perm_concat(simd_seq(a0).concat(simd_seq(a1)), simd_seq(b0).concat(simd_seq(b1)), sa_in, sb_in);
+        perm_trans_cf(sorted_k, simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(b0).concat(simd_seq(b1))), padded);
+        simd_sort_finish_padded_direct(s0, v.view(), lo as int, hi as int, padded, sorted_k, max_val);
+    };
+}
+
+const fn simd_sort_small_v8_16<T: SimdMax>(v: []mut T, lo: usize, hi: usize, max_val: T)
+    requires lo <= hi && hi <= v.len() && hi - lo > 8 && hi - lo <= 16
+    requires max_val == T::max_spec()
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let v0_in = simd_load_v8_at(v, lo);
+    let v0 = simd_sort_v8(v0_in);
+    let v1_in = simd_load_tail_v8(v, lo + 8, hi, max_val);
+    let v1 = simd_sort_v8(v1_in);
+    let (r0, r1) = simd_merge2::<T, 8, SimdBitonic8>(v0, v1);
+    simd_store_v8_at(v, lo, r0);
+    ghost let s1 = v.view();
+    seq_eq_outside_widen(s1, s0, lo as int, lo as int + 8, lo as int, hi as int);
+    simd_store_tail::<T, 8>(v, lo + 8, hi, r1.to_array());
+    ghost let sf = v.view();
+    seq_eq_outside_widen(sf, s1, lo as int + 8, hi as int, lo as int, hi as int);
+    seq_eq_outside_trans(sf, s1, s0, lo as int, hi as int);
+    seq_take_skip_from_eq_outside(sf, s0, lo as int, hi as int);
+    seq_eq_outside_preserve_match(simd_seq(r0), s1, sf, lo as int + 8, hi as int, lo as int, n as int);
+
+    assert seq_eq_outside(sf, s0, lo as int, hi as int) && seq_perm(sf, s0) && seq_sorted_range::<T, OrdLess<T>>(
+        sf,
+        lo as int,
+        hi as int,
+    ) by {
+        simd_v8_pad_match(v0_in, n as int, max_val);
+        simd_v8_direct_match(r1, sf, lo as int + 8, n as int - 8);
+        let padded = simd_seq(v0_in).concat(simd_seq(v1_in));
+        let sorted_k = simd_seq(r0).concat(simd_seq(r1));
+        seq_perm_concat(simd_seq(v0), simd_seq(v1), simd_seq(v0_in), simd_seq(v1_in));
+        perm_trans_cf(sorted_k, simd_seq(v0).concat(simd_seq(v1)), padded);
+        seq_cat2_direct_match(simd_seq(v0_in), simd_seq(v1_in), s0, lo as int, n as int);
+        seq_cat2_pad_match(simd_seq(v0_in), simd_seq(v1_in), n as int, max_val);
+        seq_cat2_direct_match(simd_seq(r0), simd_seq(r1), sf, lo as int, n as int);
+        simd_sort_finish_padded_direct(s0, sf, lo as int, hi as int, padded, sorted_k, max_val);
+    };
+}
+
+const fn simd_sort_small_v8<T: SimdMax>(v: []mut T, lo: usize, hi: usize, max_val: T)
+    requires lo <= hi && hi <= v.len() && hi - lo <= 64
+    requires max_val == T::max_spec()
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    seq_perm_refl(s0);
+    seq_eq_outside_refl(s0, lo as int, hi as int);
     let n = hi.wrapping_sub(lo);
     if n < 2 {
+        seq_sorted_range_from_adj::<T>(s0, lo as int, hi as int);
         return;
     }
-    let p = unsafe (v.ptr + lo);
     if n == 2 {
-        let a = unsafe p[0];
-        let b = unsafe p[1];
+        let a = unsafe v.ptr[lo];
+        let b = unsafe v.ptr[lo + 1];
         if a > b {
-            unsafe p[0] = b;
-            unsafe p[1] = a;
+            unsafe v.ptr[lo] = b;
+            unsafe v.ptr[lo + 1] = a;
+            assert v.view() == s0.update(lo as int, b).update(lo as int + 1, a) by {};
+            seq_perm_swap(s0, lo as int, lo as int + 1);
+            seq_eq_outside_from_take_skip(v.view(), s0, lo as int, hi as int);
+            assert !T::less(&a, &b) by {
+                T::less_irrefl(&a);
+                if T::less(&a, &b) {
+                    T::less_trans(&a, &b, &a);
+                }
+            };
         }
+        seq_sorted_range_from_adj::<T>(v.view(), lo as int, hi as int);
         return;
     }
     if n <= 8 {
-        let mut buf: [T; 8] = [max_val; 8];
-        let bp = (&mut buf[0]) as *mut T;
-        for i in 0..n {
-            unsafe bp[i] = unsafe p[i];
-        }
-        let s = simd_sort_v8(Simd::<T, 8>::from_array(buf)).to_array();
-        let sp = (&s[0]) as *const T;
-        for i in 0..n {
-            unsafe p[i] = unsafe sp[i];
-        }
+        let v_in = simd_load_tail_v8(v, lo, hi, max_val);
+        let r = simd_sort_v8(v_in);
+        simd_store_tail::<T, 8>(v, lo, hi, r.to_array());
+        seq_take_skip_from_eq_outside(v.view(), s0, lo as int, hi as int);
+
+        assert seq_eq_outside(v.view(), s0, lo as int, hi as int) && seq_perm(v.view(), s0) && seq_sorted_range::<
+            T,
+            OrdLess<T>
+        >(v.view(), lo as int, hi as int) by {
+            simd_v8_direct_match(r, v.view(), lo as int, n as int);
+            simd_sort_finish_padded_direct(s0, v.view(), lo as int, hi as int, simd_seq(v_in), simd_seq(r), max_val);
+        };
         return;
     }
     if n <= 16 {
-        let v0 = simd_sort_v8(unsafe load_unaligned::<T, 8>(p));
-        let mut buf: [T; 8] = [max_val; 8];
-        let bp = (&mut buf[0]) as *mut T;
-        for i in 8..n {
-            unsafe bp[i.wrapping_sub(8)] = unsafe p[i];
-        }
-        let v1 = simd_sort_v8(Simd::<T, 8>::from_array(buf));
-        let (r0, r1) = simd_merge2_v8(v0, v1);
-        unsafe store_unaligned(p, r0);
-        let s1 = r1.to_array();
-        let sp = (&s1[0]) as *const T;
-        for i in 8..n {
-            unsafe p[i] = unsafe sp[i.wrapping_sub(8)];
-        }
+        simd_sort_small_v8_16(v, lo, hi, max_val);
         return;
     }
     if n <= 32 {
-        let (a0, a1) = simd_merge2_v8(
-            simd_sort_v8(unsafe load_unaligned::<T, 8>(p)),
-            simd_sort_v8(unsafe load_unaligned::<T, 8>(p + 8)),
-        );
-        let mut buf: [T; 16] = [max_val; 16];
-        let bp = (&mut buf[0]) as *mut T;
-        for i in 16..n {
-            unsafe bp[i.wrapping_sub(16)] = unsafe p[i];
-        }
-        let (b0, b1) = simd_merge2_v8(
-            simd_sort_v8(unsafe load_unaligned::<T, 8>(bp)),
-            simd_sort_v8(unsafe load_unaligned::<T, 8>(bp + 8)),
-        );
-        let (r0, r1, r2, r3) = simd_merge4_v8(a0, a1, b0, b1);
-        unsafe store_unaligned(p, r0);
-        unsafe store_unaligned(p + 8, r1);
-        unsafe store_unaligned(bp, r2);
-        unsafe store_unaligned(bp + 8, r3);
-        for i in 16..n {
-            unsafe p[i] = unsafe bp[i.wrapping_sub(16)];
-        }
+        simd_sort_small_v8_32(v, lo, hi, max_val);
         return;
     }
-    let (l0, l1) = simd_merge2_v8(
-        simd_sort_v8(unsafe load_unaligned::<T, 8>(p)),
-        simd_sort_v8(unsafe load_unaligned::<T, 8>(p + 8)),
-    );
-    let (l2, l3) = simd_merge2_v8(
-        simd_sort_v8(unsafe load_unaligned::<T, 8>(p + 16)),
-        simd_sort_v8(unsafe load_unaligned::<T, 8>(p + 24)),
-    );
-    let (a0, a1, a2, a3) = simd_merge4_v8(l0, l1, l2, l3);
-    let mut b_buf: [T; 32] = [max_val; 32];
-    let bp = (&mut b_buf[0]) as *mut T;
-    for i in 32..n {
-        unsafe bp[i.wrapping_sub(32)] = unsafe p[i];
-    }
-    let (m0, m1) = simd_merge2_v8(
-        simd_sort_v8(unsafe load_unaligned::<T, 8>(bp)),
-        simd_sort_v8(unsafe load_unaligned::<T, 8>(bp + 8)),
-    );
-    let (m2, m3) = simd_merge2_v8(
-        simd_sort_v8(unsafe load_unaligned::<T, 8>(bp + 16)),
-        simd_sort_v8(unsafe load_unaligned::<T, 8>(bp + 24)),
-    );
-    let (b0, b1, b2, b3) = simd_merge4_v8(m0, m1, m2, m3);
-    let (r0, r1, r2, r3, r4, r5, r6, r7) = simd_merge8_v8(a0, a1, a2, a3, b0, b1, b2, b3);
-    unsafe store_unaligned(p, r0);
-    unsafe store_unaligned(p + 8, r1);
-    unsafe store_unaligned(p + 16, r2);
-    unsafe store_unaligned(p + 24, r3);
-    unsafe store_unaligned(bp, r4);
-    unsafe store_unaligned(bp + 8, r5);
-    unsafe store_unaligned(bp + 16, r6);
-    unsafe store_unaligned(bp + 24, r7);
-    for i in 32..n {
-        unsafe p[i] = unsafe bp[i.wrapping_sub(32)];
-    }
+    simd_sort_small_v8_64(v, lo, hi, max_val);
 }
 
 // --- 16-lane (`i8`, `u8`) bitonic sorting networks (up to 64 elements in 4 registers) + counting sort ---
 
+lemma seq_is_rev_8<K>(r: Seq<K>, s: Seq<K>)
+    requires r.len() == 8 && s.len() == 8
+    requires r[0] == s[7] && r[1] == s[6] && r[2] == s[5] && r[3] == s[4] && r[4] == s[3] && r[5] == s[2] && r[6] == s[1] && r[7] == s[0]
+    ensures seq_is_rev(r, s)
+{
+    let mut k: int = 0;
+    while k < 8
+        invariant 0 <= k && k <= 8
+        invariant forall q in 0..k { r[q] == s[7 - q] }
+        decreases 8 - k
+    {
+        if k == 0 {
+            assert r[0] == s[7] by {};
+        } else if k == 1 {
+            assert r[1] == s[6] by {};
+        } else if k == 2 {
+            assert r[2] == s[5] by {};
+        } else if k == 3 {
+            assert r[3] == s[4] by {};
+        } else if k == 4 {
+            assert r[4] == s[3] by {};
+        } else if k == 5 {
+            assert r[5] == s[2] by {};
+        } else if k == 6 {
+            assert r[6] == s[1] by {};
+        } else {
+            assert r[7] == s[0] by {};
+        }
+        k += 1;
+    }
+}
+
+lemma seq_cx_pair_8<K: SimdMax>(a: Seq<K>, b: Seq<K>, lo: Seq<K>, hi: Seq<K>)
+    requires a.len() == 8 && b.len() == 8 && lo.len() == 8 && hi.len() == 8
+    requires lo[0] == if K::less(&a[0], &b[0]) {
+        a[0]
+    } else {
+        b[0]
+    }
+    requires hi[0] == if K::less(&b[0], &a[0]) {
+        a[0]
+    } else {
+        b[0]
+    }
+    requires lo[1] == if K::less(&a[1], &b[1]) {
+        a[1]
+    } else {
+        b[1]
+    }
+    requires hi[1] == if K::less(&b[1], &a[1]) {
+        a[1]
+    } else {
+        b[1]
+    }
+    requires lo[2] == if K::less(&a[2], &b[2]) {
+        a[2]
+    } else {
+        b[2]
+    }
+    requires hi[2] == if K::less(&b[2], &a[2]) {
+        a[2]
+    } else {
+        b[2]
+    }
+    requires lo[3] == if K::less(&a[3], &b[3]) {
+        a[3]
+    } else {
+        b[3]
+    }
+    requires hi[3] == if K::less(&b[3], &a[3]) {
+        a[3]
+    } else {
+        b[3]
+    }
+    requires lo[4] == if K::less(&a[4], &b[4]) {
+        a[4]
+    } else {
+        b[4]
+    }
+    requires hi[4] == if K::less(&b[4], &a[4]) {
+        a[4]
+    } else {
+        b[4]
+    }
+    requires lo[5] == if K::less(&a[5], &b[5]) {
+        a[5]
+    } else {
+        b[5]
+    }
+    requires hi[5] == if K::less(&b[5], &a[5]) {
+        a[5]
+    } else {
+        b[5]
+    }
+    requires lo[6] == if K::less(&a[6], &b[6]) {
+        a[6]
+    } else {
+        b[6]
+    }
+    requires hi[6] == if K::less(&b[6], &a[6]) {
+        a[6]
+    } else {
+        b[6]
+    }
+    requires lo[7] == if K::less(&a[7], &b[7]) {
+        a[7]
+    } else {
+        b[7]
+    }
+    requires hi[7] == if K::less(&b[7], &a[7]) {
+        a[7]
+    } else {
+        b[7]
+    }
+    ensures seq_cx_pair(a, b, lo, hi)
+{
+    seq_cx_pair_4(a.take(4), b.take(4), lo.take(4), hi.take(4));
+    seq_cx_pair_4(a.skip(4), b.skip(4), lo.skip(4), hi.skip(4));
+    seq_cx_pair_concat(a.take(4), a.skip(4), b.take(4), b.skip(4), lo.take(4), lo.skip(4), hi.take(4), hi.skip(4));
+    let mut k: int = 0;
+    while k < 8
+        invariant 0 <= k && k <= 8
+        invariant forall q in 0..k {
+            lo[q] == a[q] && hi[q] == b[q] && !K::less(&b[q], &a[q]) || lo[q] == b[q] && hi[q] == a[q] && !K::less(
+                &a[q],
+                &b[q],
+            )
+        }
+        decreases 8 - k
+    {
+        if k < 4 {
+            assert a.take(4)[k] == a[k] && b.take(4)[k] == b[k] && lo.take(4)[k] == lo[k] && hi.take(4)[k] == hi[k] by {};
+        } else {
+            assert a.skip(4)[k - 4] == a[k] && b.skip(4)[k - 4] == b[k] && lo.skip(4)[k - 4] == lo[k] && hi.skip(4)[k - 4] == hi[k] by {};
+        }
+        k += 1;
+    }
+}
+
+lemma simd_rev16<K: SimdElement>(br: Simd<K, 16>, b: Simd<K, 16>)
+    requires br[0] == b[15] && br[1] == b[14] && br[2] == b[13] && br[3] == b[12] && br[4] == b[11] && br[5] == b[10] && br[6] == b[9] && br[7] == b[8] && br[8] == b[7] && br[9] == b[6] && br[10] == b[5] && br[11] == b[4] && br[12] == b[3] && br[13] == b[2] && br[14] == b[1] && br[15] == b[0]
+    ensures seq_is_rev(simd_seq(br), simd_seq(b))
+{
+    simd_seq_props(b);
+    simd_seq_props(br);
+    let sb = simd_seq(b);
+    let sbr = simd_seq(br);
+    let mut k: int = 0;
+    while k < 16
+        invariant 0 <= k && k <= 16
+        invariant forall q in 0..k { sbr[q] == sb[15 - q] }
+        decreases 16 - k
+    {
+        if k == 0 {
+            assert sbr[0] == sb[15] by {};
+        } else if k == 1 {
+            assert sbr[1] == sb[14] by {};
+        } else if k == 2 {
+            assert sbr[2] == sb[13] by {};
+        } else if k == 3 {
+            assert sbr[3] == sb[12] by {};
+        } else if k == 4 {
+            assert sbr[4] == sb[11] by {};
+        } else if k == 5 {
+            assert sbr[5] == sb[10] by {};
+        } else if k == 6 {
+            assert sbr[6] == sb[9] by {};
+        } else if k == 7 {
+            assert sbr[7] == sb[8] by {};
+        } else if k == 8 {
+            assert sbr[8] == sb[7] by {};
+        } else if k == 9 {
+            assert sbr[9] == sb[6] by {};
+        } else if k == 10 {
+            assert sbr[10] == sb[5] by {};
+        } else if k == 11 {
+            assert sbr[11] == sb[4] by {};
+        } else if k == 12 {
+            assert sbr[12] == sb[3] by {};
+        } else if k == 13 {
+            assert sbr[13] == sb[2] by {};
+        } else if k == 14 {
+            assert sbr[14] == sb[1] by {};
+        } else {
+            assert sbr[15] == sb[0] by {};
+        }
+        k += 1;
+    }
+}
+
+lemma simd_v16_direct_match<T: SimdElement>(v: Simd<T, 16>, s: Seq<T>, base: int, lim: int)
+    requires 0 <= base && base + lim <= s.len()
+    requires 0 < lim ==> v[0] == s[base]
+    requires 1 < lim ==> v[1] == s[base + 1]
+    requires 2 < lim ==> v[2] == s[base + 2]
+    requires 3 < lim ==> v[3] == s[base + 3]
+    requires 4 < lim ==> v[4] == s[base + 4]
+    requires 5 < lim ==> v[5] == s[base + 5]
+    requires 6 < lim ==> v[6] == s[base + 6]
+    requires 7 < lim ==> v[7] == s[base + 7]
+    requires 8 < lim ==> v[8] == s[base + 8]
+    requires 9 < lim ==> v[9] == s[base + 9]
+    requires 10 < lim ==> v[10] == s[base + 10]
+    requires 11 < lim ==> v[11] == s[base + 11]
+    requires 12 < lim ==> v[12] == s[base + 12]
+    requires 13 < lim ==> v[13] == s[base + 13]
+    requires 14 < lim ==> v[14] == s[base + 14]
+    requires 15 < lim ==> v[15] == s[base + 15]
+    ensures simd_seq(v).len() == 16
+    ensures forall q in 0..simd_seq(v).len() { q < lim ==> simd_seq(v)[q] == s[base + q] }
+{
+    simd_seq_props(v);
+    let sv = simd_seq(v);
+    let mut k: int = 0;
+    while k < 16
+        invariant 0 <= k && k <= 16
+        invariant forall q in 0..k { q < lim ==> sv[q] == s[base + q] }
+        decreases 16 - k
+    {
+        if k == 0 {
+            assert 0 < lim ==> sv[0] == s[base] by {};
+        } else if k == 1 {
+            assert 1 < lim ==> sv[1] == s[base + 1] by {};
+        } else if k == 2 {
+            assert 2 < lim ==> sv[2] == s[base + 2] by {};
+        } else if k == 3 {
+            assert 3 < lim ==> sv[3] == s[base + 3] by {};
+        } else if k == 4 {
+            assert 4 < lim ==> sv[4] == s[base + 4] by {};
+        } else if k == 5 {
+            assert 5 < lim ==> sv[5] == s[base + 5] by {};
+        } else if k == 6 {
+            assert 6 < lim ==> sv[6] == s[base + 6] by {};
+        } else if k == 7 {
+            assert 7 < lim ==> sv[7] == s[base + 7] by {};
+        } else if k == 8 {
+            assert 8 < lim ==> sv[8] == s[base + 8] by {};
+        } else if k == 9 {
+            assert 9 < lim ==> sv[9] == s[base + 9] by {};
+        } else if k == 10 {
+            assert 10 < lim ==> sv[10] == s[base + 10] by {};
+        } else if k == 11 {
+            assert 11 < lim ==> sv[11] == s[base + 11] by {};
+        } else if k == 12 {
+            assert 12 < lim ==> sv[12] == s[base + 12] by {};
+        } else if k == 13 {
+            assert 13 < lim ==> sv[13] == s[base + 13] by {};
+        } else if k == 14 {
+            assert 14 < lim ==> sv[14] == s[base + 14] by {};
+        } else {
+            assert 15 < lim ==> sv[15] == s[base + 15] by {};
+        }
+        k += 1;
+    }
+}
+
+lemma simd_v16_pad_match<K: SimdElement>(v: Simd<K, 16>, lim: int, max_k: K)
+    requires lim <= 0 ==> v[0] == max_k
+    requires lim <= 1 ==> v[1] == max_k
+    requires lim <= 2 ==> v[2] == max_k
+    requires lim <= 3 ==> v[3] == max_k
+    requires lim <= 4 ==> v[4] == max_k
+    requires lim <= 5 ==> v[5] == max_k
+    requires lim <= 6 ==> v[6] == max_k
+    requires lim <= 7 ==> v[7] == max_k
+    requires lim <= 8 ==> v[8] == max_k
+    requires lim <= 9 ==> v[9] == max_k
+    requires lim <= 10 ==> v[10] == max_k
+    requires lim <= 11 ==> v[11] == max_k
+    requires lim <= 12 ==> v[12] == max_k
+    requires lim <= 13 ==> v[13] == max_k
+    requires lim <= 14 ==> v[14] == max_k
+    requires lim <= 15 ==> v[15] == max_k
+    ensures simd_seq(v).len() == 16
+    ensures forall q in 0..simd_seq(v).len() { lim <= q ==> simd_seq(v)[q] == max_k }
+{
+    simd_seq_props(v);
+    let sv = simd_seq(v);
+    let mut k: int = 0;
+    while k < 16
+        invariant 0 <= k && k <= 16
+        invariant forall q in 0..k { lim <= q ==> sv[q] == max_k }
+        decreases 16 - k
+    {
+        if k == 0 {
+            assert lim <= 0 ==> sv[0] == max_k by {};
+        } else if k == 1 {
+            assert lim <= 1 ==> sv[1] == max_k by {};
+        } else if k == 2 {
+            assert lim <= 2 ==> sv[2] == max_k by {};
+        } else if k == 3 {
+            assert lim <= 3 ==> sv[3] == max_k by {};
+        } else if k == 4 {
+            assert lim <= 4 ==> sv[4] == max_k by {};
+        } else if k == 5 {
+            assert lim <= 5 ==> sv[5] == max_k by {};
+        } else if k == 6 {
+            assert lim <= 6 ==> sv[6] == max_k by {};
+        } else if k == 7 {
+            assert lim <= 7 ==> sv[7] == max_k by {};
+        } else if k == 8 {
+            assert lim <= 8 ==> sv[8] == max_k by {};
+        } else if k == 9 {
+            assert lim <= 9 ==> sv[9] == max_k by {};
+        } else if k == 10 {
+            assert lim <= 10 ==> sv[10] == max_k by {};
+        } else if k == 11 {
+            assert lim <= 11 ==> sv[11] == max_k by {};
+        } else if k == 12 {
+            assert lim <= 12 ==> sv[12] == max_k by {};
+        } else if k == 13 {
+            assert lim <= 13 ==> sv[13] == max_k by {};
+        } else if k == 14 {
+            assert lim <= 14 ==> sv[14] == max_k by {};
+        } else {
+            assert lim <= 15 ==> sv[15] == max_k by {};
+        }
+        k += 1;
+    }
+}
+
 @always_inline
-const fn simd_clean_v16<K: SimdInt>(v: Simd<K, 16>) Simd<K, 16>
+const fn simd_load_v16_at<T: SimdElement + Copy>(v: []mut T, off: usize) Simd<T, 16>
+    requires off <= v.len() && 16 <= v.len() - off
+    ensures |r| simd_seq(r).len() == 16
+    ensures |r| forall q in 0..16 as int { simd_seq(r)[q] == v.view()[off as int + q] }
+    panics if false
+{
+    let r = unsafe load_unaligned::<T, 16>(v.ptr + off);
+    simd_v16_direct_match(r, v.view(), off as int, 16);
+    return r;
+}
+
+@always_inline
+const fn simd_store_v16_at<T: SimdElement + Copy>(v: []mut T, off: usize, t: Simd<T, 16>)
+    requires off <= v.len() && 16 <= v.len() - off
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), off as int, off as int + 16)
+    ensures simd_seq(t).len() == 16
+    ensures forall q in 0..16 as int { simd_seq(t)[q] == v.view()[off as int + q] }
+    panics if false
+{
+    ghost let s0 = v.view();
+    unsafe store_unaligned(v.ptr + off, t);
+    seq_eq_outside_from_take_skip(v.view(), s0, off as int, off as int + 16);
+    simd_v16_direct_match(t, v.view(), off as int, 16);
+}
+
+@always_inline
+const fn simd_load_tail_v16<T: SimdElement + Copy>(v: []mut T, base: usize, hi: usize, max_val: T) Simd<T, 16>
+    requires base <= hi && hi <= v.len() && hi - base <= 16
+    ensures |r| simd_seq(r).len() == 16
+    ensures |r| forall q in 0..16 as int { q < hi as int - base as int ==> simd_seq(r)[q] == v.view()[base as int + q] }
+    ensures |r| forall q in 0..16 as int { hi as int - base as int <= q ==> simd_seq(r)[q] == max_val }
+    panics if false
+{
+    let count = hi.wrapping_sub(base);
+    let mut buf: [T; 16] = [max_val; 16];
+    let mut i: usize = 0;
+    while i < count
+        invariant 0 <= i && i <= count
+        invariant forall q in 0..i as int { buf[q as usize] == v.view()[base as int + q] }
+        invariant forall q in i as int..16 { buf[q as usize] == max_val }
+        decreases count - i
+    {
+        buf[i] = unsafe v.ptr[base + i];
+        i += 1;
+    }
+    let r = Simd::<T, 16>::from_array(buf);
+    simd_v16_direct_match(r, v.view(), base as int, count as int);
+    simd_v16_pad_match(r, count as int, max_val);
+    return r;
+}
+
+@always_inline
+const fn simd_load_tail2_v16<T: SimdElement + Copy>(v: []mut T, base: usize, hi: usize, max_val: T) (
+    Simd<T, 16>,
+    Simd<T, 16>
+)
+    requires base <= hi && hi <= v.len() && hi - base <= 32
+    ensures |r| simd_seq(r.0).len() == 16 && simd_seq(r.1).len() == 16
+    ensures |r| forall q in 0..16 as int {
+        q < hi as int - base as int ==> simd_seq(r.0)[q] == v.view()[base as int + q]
+    }
+    ensures |r| forall q in 0..16 as int { hi as int - base as int <= q ==> simd_seq(r.0)[q] == max_val }
+    ensures |r| forall q in 0..16 as int {
+        q < hi as int - base as int - 16 ==> simd_seq(r.1)[q] == v.view()[base as int + 16 + q]
+    }
+    ensures |r| forall q in 0..16 as int { hi as int - base as int - 16 <= q ==> simd_seq(r.1)[q] == max_val }
+    panics if false
+{
+    let count = hi.wrapping_sub(base);
+    let mut buf: [T; 32] = [max_val; 32];
+    let mut i: usize = 0;
+    while i < count
+        invariant 0 <= i && i <= count
+        invariant forall q in 0..i as int { buf[q as usize] == v.view()[base as int + q] }
+        invariant forall q in i as int..32 { buf[q as usize] == max_val }
+        decreases count - i
+    {
+        buf[i] = unsafe v.ptr[base + i];
+        i += 1;
+    }
+    let r0 = Simd::<T, 16>::from_array(
+        [
+            buf[0],
+            buf[1],
+            buf[2],
+            buf[3],
+            buf[4],
+            buf[5],
+            buf[6],
+            buf[7],
+            buf[8],
+            buf[9],
+            buf[10],
+            buf[11],
+            buf[12],
+            buf[13],
+            buf[14],
+            buf[15],
+        ],
+    );
+    let r1 = Simd::<T, 16>::from_array(
+        [
+            buf[16],
+            buf[17],
+            buf[18],
+            buf[19],
+            buf[20],
+            buf[21],
+            buf[22],
+            buf[23],
+            buf[24],
+            buf[25],
+            buf[26],
+            buf[27],
+            buf[28],
+            buf[29],
+            buf[30],
+            buf[31],
+        ],
+    );
+    simd_v16_direct_match(r0, v.view(), base as int, count as int);
+    simd_v16_direct_match(r1, v.view(), base as int + 16, count as int - 16);
+    simd_v16_pad_match(r0, count as int, max_val);
+    simd_v16_pad_match(r1, count as int - 16, max_val);
+    return (r0, r1);
+}
+
+@always_inline
+const fn simd_clean_v16_s1<K: SimdMax>(v: Simd<K, 16>) Simd<K, 16>
+    requires seq_bitonic_up_to(simd_seq(v), 16)
+    ensures |v1| seq_bitonic_up_to(simd_seq(v1).take(8), 8)
+    ensures |v1| seq_bitonic_up_to(simd_seq(v1).skip(8), 8)
+    ensures |v1| seq_perm(
+        simd_seq(v1).take(8).concat(simd_seq(v1).skip(8)),
+        simd_seq(v).take(8).concat(simd_seq(v).skip(8)),
+    )
+    ensures |v1| forall i in 0..8 as int {
+        forall j in 0..8 as int { !K::less(&simd_seq(v1).skip(8)[j], &simd_seq(v1).take(8)[i]) }
+    }
     panics if false
 {
     let m8 = Mask::<16>::from_array(
         [false, false, false, false, false, false, false, false, true, true, true, true, true, true, true, true],
-    );
-    let m4 = Mask::<16>::from_array(
-        [false, false, false, false, true, true, true, true, false, false, false, false, true, true, true, true],
-    );
-    let m2 = Mask::<16>::from_array(
-        [false, false, true, true, false, false, true, true, false, false, true, true, false, false, true, true],
-    );
-    let m1 = Mask::<16>::from_array(
-        [false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true],
     );
     let s8 = swizzle(v, [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7]);
     let v1 = m8.choose(v.max(s8), v.min(s8));
-    let s4 = swizzle(v1, [4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11]);
-    let v2 = m4.choose(v1.max(s4), v1.min(s4));
-    let s2 = swizzle(v2, [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13]);
-    let v3 = m2.choose(v2.max(s2), v2.min(s2));
-    let s1 = swizzle(v3, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]);
-    return m1.choose(v3.max(s1), v3.min(s1));
+    simd_seq_props(v);
+    simd_seq_props(v1);
+    ghost let a = simd_seq(v).take(8);
+    ghost let b = simd_seq(v).skip(8);
+    ghost let lo = simd_seq(v1).take(8);
+    ghost let hi = simd_seq(v1).skip(8);
+    assert simd_seq(v) == a.concat(b) by {};
+    seq_bitonic_up_to_eq(simd_seq(v), a.concat(b), 16);
+    seq_cx_pair_8(a, b, lo, hi);
+    bitonic_half_clean_up_to(a, b, lo, hi);
+    return v1;
+}
+
+lemma bitonic_clean_half<K: SimdMax>(whole: Seq<K>, a: Seq<K>, b: Seq<K>, lo: Seq<K>, hi: Seq<K>)
+    requires a.len() == b.len() && a.len() > 0
+    requires whole == a.concat(b)
+    requires seq_bitonic_up_to(whole, whole.len())
+    requires seq_cx_pair(a, b, lo, hi)
+    ensures seq_bitonic_up_to(lo, lo.len())
+    ensures seq_bitonic_up_to(hi, hi.len())
+    ensures seq_perm(lo.concat(hi), whole)
+    ensures forall i in 0..lo.len() as int { forall j in 0..hi.len() as int { !K::less(&hi[j], &lo[i]) } }
+{
+    seq_bitonic_up_to_eq(whole, a.concat(b), whole.len());
+    bitonic_half_clean_up_to(a, b, lo, hi);
+    seq_eq_sorted_perm_only(lo.concat(hi), whole, a.concat(b));
 }
 
 @always_inline
-const fn simd_sort_v16<K: SimdInt>(v: Simd<K, 16>) Simd<K, 16>
+const fn simd_clean_v16_s2<K: SimdMax>(v1: Simd<K, 16>) Simd<K, 16>
+    requires seq_bitonic_up_to(simd_seq(v1).take(8), 8)
+    requires seq_bitonic_up_to(simd_seq(v1).skip(8), 8)
+    ensures |v2| seq_bitonic_up_to(simd_seq(v2).subrange(0, 4), 4)
+    ensures |v2| seq_bitonic_up_to(simd_seq(v2).subrange(4, 8), 4)
+    ensures |v2| seq_bitonic_up_to(simd_seq(v2).subrange(8, 12), 4)
+    ensures |v2| seq_bitonic_up_to(simd_seq(v2).subrange(12, 16), 4)
+    ensures |v2| seq_perm(simd_seq(v2).subrange(0, 4).concat(simd_seq(v2).subrange(4, 8)), simd_seq(v1).take(8))
+    ensures |v2| seq_perm(simd_seq(v2).subrange(8, 12).concat(simd_seq(v2).subrange(12, 16)), simd_seq(v1).skip(8))
+    ensures |v2| forall i in 0..4 as int {
+        forall j in 0..4 as int { !K::less(&simd_seq(v2).subrange(4, 8)[j], &simd_seq(v2).subrange(0, 4)[i]) }
+    }
+    ensures |v2| forall i in 0..4 as int {
+        forall j in 0..4 as int { !K::less(&simd_seq(v2).subrange(12, 16)[j], &simd_seq(v2).subrange(8, 12)[i]) }
+    }
+    panics if false
+{
+    let m4 = Mask::<16>::from_array(
+        [false, false, false, false, true, true, true, true, false, false, false, false, true, true, true, true],
+    );
+    let s4 = swizzle(v1, [4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11]);
+    let v2 = m4.choose(v1.max(s4), v1.min(s4));
+    simd_seq_props(v1);
+    simd_seq_props(v2);
+    ghost let a0 = simd_seq(v1).subrange(0, 4);
+    ghost let b0 = simd_seq(v1).subrange(4, 8);
+    ghost let lo0 = simd_seq(v2).subrange(0, 4);
+    ghost let hi0 = simd_seq(v2).subrange(4, 8);
+    assert simd_seq(v1).take(8) == a0.concat(b0) by {};
+    seq_cx_pair_4(a0, b0, lo0, hi0);
+    bitonic_clean_half(simd_seq(v1).take(8), a0, b0, lo0, hi0);
+    ghost let a1 = simd_seq(v1).subrange(8, 12);
+    ghost let b1 = simd_seq(v1).subrange(12, 16);
+    ghost let lo1 = simd_seq(v2).subrange(8, 12);
+    ghost let hi1 = simd_seq(v2).subrange(12, 16);
+    assert simd_seq(v1).skip(8) == a1.concat(b1) by {};
+    seq_cx_pair_4(a1, b1, lo1, hi1);
+    bitonic_clean_half(simd_seq(v1).skip(8), a1, b1, lo1, hi1);
+    return v2;
+}
+
+lemma seq_eq_sorted_perm_only<K>(a: Seq<K>, oa: Seq<K>, ob: Seq<K>)
+    requires oa == ob
+    requires seq_perm(a, ob)
+    ensures seq_perm(a, oa)
+{
+    assert forall i in 0..oa.len() as int { oa[i] == ob[i] } by {};
+    let mut k: int = 0;
+    while k < a.len() as int
+        invariant 0 <= k && k <= a.len() as int
+        invariant forall q in 0..k {
+            seq_count(a, a[q]) == seq_count(oa, a[q]) && seq_count(a, oa[q]) == seq_count(oa, oa[q])
+        }
+        decreases a.len() as int - k
+    {
+        seq_count_eq(oa, ob, a[k]);
+        seq_perm_count(a, ob, a[k]);
+        seq_count_eq(oa, ob, oa[k]);
+        seq_perm_count(a, ob, oa[k]);
+        k += 1;
+    }
+    seq_perm_intro(a, oa);
+}
+
+@always_inline
+const fn simd_clean_v16_s3<K: SimdMax>(v2: Simd<K, 16>) Simd<K, 16>
+    requires seq_bitonic_up_to(simd_seq(v2).subrange(0, 4), 4)
+    requires seq_bitonic_up_to(simd_seq(v2).subrange(4, 8), 4)
+    requires seq_bitonic_up_to(simd_seq(v2).subrange(8, 12), 4)
+    requires seq_bitonic_up_to(simd_seq(v2).subrange(12, 16), 4)
+    ensures |v3| seq_half_part4(simd_seq(v3).subrange(0, 4)) && seq_perm(
+        simd_seq(v3).subrange(0, 4),
+        simd_seq(v2).subrange(0, 4),
+    )
+    ensures |v3| seq_half_part4(simd_seq(v3).subrange(4, 8)) && seq_perm(
+        simd_seq(v3).subrange(4, 8),
+        simd_seq(v2).subrange(4, 8),
+    )
+    ensures |v3| seq_half_part4(simd_seq(v3).subrange(8, 12)) && seq_perm(
+        simd_seq(v3).subrange(8, 12),
+        simd_seq(v2).subrange(8, 12),
+    )
+    ensures |v3| seq_half_part4(simd_seq(v3).subrange(12, 16)) && seq_perm(
+        simd_seq(v3).subrange(12, 16),
+        simd_seq(v2).subrange(12, 16),
+    )
+    panics if false
+{
+    let m2 = Mask::<16>::from_array(
+        [false, false, true, true, false, false, true, true, false, false, true, true, false, false, true, true],
+    );
+    let s2 = swizzle(v2, [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13]);
+    let v3 = m2.choose(v2.max(s2), v2.min(s2));
+    simd_seq_props(v2);
+    simd_seq_props(v3);
+    bitonic_clean4_s2(simd_seq(v2).subrange(0, 4), simd_seq(v3).subrange(0, 4));
+    bitonic_clean4_s2(simd_seq(v2).subrange(4, 8), simd_seq(v3).subrange(4, 8));
+    bitonic_clean4_s2(simd_seq(v2).subrange(8, 12), simd_seq(v3).subrange(8, 12));
+    bitonic_clean4_s2(simd_seq(v2).subrange(12, 16), simd_seq(v3).subrange(12, 16));
+    return v3;
+}
+
+@always_inline
+const fn simd_clean_v16_tail<K: SimdMax>(v2: Simd<K, 16>) Simd<K, 16>
+    requires seq_bitonic_up_to(simd_seq(v2).subrange(0, 4), 4)
+    requires seq_bitonic_up_to(simd_seq(v2).subrange(4, 8), 4)
+    requires seq_bitonic_up_to(simd_seq(v2).subrange(8, 12), 4)
+    requires seq_bitonic_up_to(simd_seq(v2).subrange(12, 16), 4)
+    ensures |r| seq_sorted(simd_seq(r).subrange(0, 4)) && seq_perm(
+        simd_seq(r).subrange(0, 4),
+        simd_seq(v2).subrange(0, 4),
+    )
+    ensures |r| seq_sorted(simd_seq(r).subrange(4, 8)) && seq_perm(
+        simd_seq(r).subrange(4, 8),
+        simd_seq(v2).subrange(4, 8),
+    )
+    ensures |r| seq_sorted(simd_seq(r).subrange(8, 12)) && seq_perm(
+        simd_seq(r).subrange(8, 12),
+        simd_seq(v2).subrange(8, 12),
+    )
+    ensures |r| seq_sorted(simd_seq(r).subrange(12, 16)) && seq_perm(
+        simd_seq(r).subrange(12, 16),
+        simd_seq(v2).subrange(12, 16),
+    )
+    panics if false
+{
+    let v3 = simd_clean_v16_s3(v2);
+    let r = simd_sort_v16_p1a(v3);
+    simd_seq_props(v2);
+    simd_seq_props(v3);
+    simd_seq_props(r);
+    perm_trans_cf(simd_seq(r).subrange(0, 4), simd_seq(v3).subrange(0, 4), simd_seq(v2).subrange(0, 4));
+    perm_trans_cf(simd_seq(r).subrange(4, 8), simd_seq(v3).subrange(4, 8), simd_seq(v2).subrange(4, 8));
+    perm_trans_cf(simd_seq(r).subrange(8, 12), simd_seq(v3).subrange(8, 12), simd_seq(v2).subrange(8, 12));
+    perm_trans_cf(simd_seq(r).subrange(12, 16), simd_seq(v3).subrange(12, 16), simd_seq(v2).subrange(12, 16));
+    return r;
+}
+
+@always_inline
+const fn simd_clean_v16_halves<K: SimdMax>(v1: Simd<K, 16>) Simd<K, 16>
+    requires seq_bitonic_up_to(simd_seq(v1).take(8), 8)
+    requires seq_bitonic_up_to(simd_seq(v1).skip(8), 8)
+    ensures |r| seq_sorted(simd_seq(r).take(8)) && seq_perm(simd_seq(r).take(8), simd_seq(v1).take(8))
+    ensures |r| seq_sorted(simd_seq(r).skip(8)) && seq_perm(simd_seq(r).skip(8), simd_seq(v1).skip(8))
+    panics if false
+{
+    let v2 = simd_clean_v16_s2(v1);
+    let r = simd_clean_v16_tail(v2);
+    assert seq_sorted(simd_seq(r).take(8)) && seq_perm(simd_seq(r).take(8), simd_seq(v1).take(8)) by {
+        simd_seq_props(v1);
+        simd_seq_props(v2);
+        simd_seq_props(r);
+        let lo = simd_seq(v2).subrange(0, 4);
+        let hi = simd_seq(v2).subrange(4, 8);
+        let r0 = simd_seq(r).subrange(0, 4);
+        let r1 = simd_seq(r).subrange(4, 8);
+        let a0 = simd_seq(v1).subrange(0, 4);
+        let a1 = simd_seq(v1).subrange(4, 8);
+        assert simd_seq(v1).take(8) == a0.concat(a1) by {};
+        seq_eq_sorted_perm_only(lo.concat(hi), a0.concat(a1), simd_seq(v1).take(8));
+        bitonic_combine_cleaned(a0, a1, lo, hi, r0, r1);
+        assert simd_seq(r).take(8) == r0.concat(r1) by {};
+        seq_eq_sorted_perm(simd_seq(r).take(8), r0.concat(r1), simd_seq(v1).take(8), a0.concat(a1));
+    };
+    assert seq_sorted(simd_seq(r).skip(8)) && seq_perm(simd_seq(r).skip(8), simd_seq(v1).skip(8)) by {
+        simd_seq_props(v1);
+        simd_seq_props(v2);
+        simd_seq_props(r);
+        let lo = simd_seq(v2).subrange(8, 12);
+        let hi = simd_seq(v2).subrange(12, 16);
+        let r0 = simd_seq(r).subrange(8, 12);
+        let r1 = simd_seq(r).subrange(12, 16);
+        let a0 = simd_seq(v1).subrange(8, 12);
+        let a1 = simd_seq(v1).subrange(12, 16);
+        assert simd_seq(v1).skip(8) == a0.concat(a1) by {};
+        seq_eq_sorted_perm_only(lo.concat(hi), a0.concat(a1), simd_seq(v1).skip(8));
+        bitonic_combine_cleaned(a0, a1, lo, hi, r0, r1);
+        assert simd_seq(r).skip(8) == r0.concat(r1) by {};
+        seq_eq_sorted_perm(simd_seq(r).skip(8), r0.concat(r1), simd_seq(v1).skip(8), a0.concat(a1));
+    };
+    return r;
+}
+
+@always_inline
+const fn simd_clean_v16<K: SimdMax>(v: Simd<K, 16>) Simd<K, 16>
+    requires seq_bitonic_up_to(simd_seq(v), 16)
+    ensures |r| seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r))
+    panics if false
+{
+    let v1 = simd_clean_v16_s1(v);
+    let r = simd_clean_v16_halves(v1);
+    assert seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r)) by {
+        simd_seq_props(v);
+        simd_seq_props(v1);
+        simd_seq_props(r);
+        let a = simd_seq(v).take(8);
+        let b = simd_seq(v).skip(8);
+        let lo = simd_seq(v1).take(8);
+        let hi = simd_seq(v1).skip(8);
+        let r0 = simd_seq(r).take(8);
+        let r1 = simd_seq(r).skip(8);
+        bitonic_combine_cleaned(a, b, lo, hi, r0, r1);
+        assert simd_seq(r) == r0.concat(r1) by {};
+        assert simd_seq(v) == a.concat(b) by {};
+        seq_eq_sorted_perm(simd_seq(r), r0.concat(r1), simd_seq(v), a.concat(b));
+    };
+    return r;
+}
+
+lemma bitonic_sort4_stage1<K: SimdMax>(v: Seq<K>, a: Seq<K>)
+    requires v.len() == 4 && a.len() == 4
+    requires a[0] == if K::less(&v[0], &v[1]) {
+        v[0]
+    } else {
+        v[1]
+    }
+    requires a[1] == if K::less(&v[1], &v[0]) {
+        v[0]
+    } else {
+        v[1]
+    }
+    requires a[2] == if K::less(&v[2], &v[3]) {
+        v[2]
+    } else {
+        v[3]
+    }
+    requires a[3] == if K::less(&v[3], &v[2]) {
+        v[2]
+    } else {
+        v[3]
+    }
+    ensures !K::less(&a[1], &a[0]) && !K::less(&a[3], &a[2])
+    ensures seq_perm(a, v)
+    ensures seq_half_part4(v) ==> seq_sorted(a)
+{
+    let p0 = Seq::<K>::empty().push(v[0]).push(v[1]);
+    let p1 = Seq::<K>::empty().push(v[2]).push(v[3]);
+    let a0 = Seq::<K>::empty().push(a[0]).push(a[1]);
+    let a1 = Seq::<K>::empty().push(a[2]).push(a[3]);
+    let vv = p0.concat(p1);
+    let aa = a0.concat(a1);
+    assert v[0] == vv[0] && v[1] == vv[1] && v[2] == vv[2] && v[3] == vv[3] by {};
+    assert a[0] == aa[0] && a[1] == aa[1] && a[2] == aa[2] && a[3] == aa[3] by {};
+    assert v == vv by {};
+    assert a == aa by {};
+    cx2_pair_ok(v[0], v[1], a[0], a[1]);
+    cx2_pair_ok(v[2], v[3], a[2], a[3]);
+    seq_perm_concat(a0, a1, p0, p1);
+    seq_eq_sorted_perm_only(aa, v, vv);
+    seq_perm_sym(aa, v);
+    seq_eq_sorted_perm_only(v, a, aa);
+    seq_perm_sym(v, a);
+    if seq_half_part4(v) {
+        assert !K::less(&a[2], &a[1]) by {};
+        let mut k: int = 0;
+        while k < 3
+            invariant 0 <= k && k <= 3
+            invariant forall i in 0..k { !K::less(&a[i + 1], &a[i]) }
+            decreases 3 - k
+        {
+            if k == 0 {
+                assert !K::less(&a[1], &a[0]) by {};
+            } else if k == 1 {
+                assert !K::less(&a[2], &a[1]) by {};
+            } else {
+                assert !K::less(&a[3], &a[2]) by {};
+            }
+            k += 1;
+        }
+    }
+}
+
+lemma bitonic_sort4_s2<K: SimdMax>(a: Seq<K>, b: Seq<K>)
+    requires a.len() == 4 && b.len() == 4
+    requires !K::less(&a[1], &a[0]) && !K::less(&a[3], &a[2])
+    requires b[0] == if K::less(&a[0], &a[3]) {
+        a[0]
+    } else {
+        a[3]
+    }
+    requires b[3] == if K::less(&a[3], &a[0]) {
+        a[0]
+    } else {
+        a[3]
+    }
+    requires b[1] == if K::less(&a[1], &a[2]) {
+        a[1]
+    } else {
+        a[2]
+    }
+    requires b[2] == if K::less(&a[2], &a[1]) {
+        a[1]
+    } else {
+        a[2]
+    }
+    ensures seq_half_part4(b)
+    ensures seq_perm(b, a)
+{
+    let a0 = Seq::<K>::empty().push(a[0]).push(a[1]);
+    let a1 = Seq::<K>::empty().push(a[2]).push(a[3]);
+    let ra1 = Seq::<K>::empty().push(a[3]).push(a[2]);
+    let lo = Seq::<K>::empty().push(b[0]).push(b[1]);
+    let hi = Seq::<K>::empty().push(b[3]).push(b[2]);
+    let hi_sw = Seq::<K>::empty().push(b[2]).push(b[3]);
+    let aa = a0.concat(a1);
+    let bb = lo.concat(hi_sw);
+    assert a[0] == aa[0] && a[1] == aa[1] && a[2] == aa[2] && a[3] == aa[3] by {};
+    assert b[0] == bb[0] && b[1] == bb[1] && b[2] == bb[2] && b[3] == bb[3] by {};
+    assert a == aa by {};
+    assert b == bb by {};
+    assert seq_sorted(a0) && seq_sorted(a1) by {};
+    assert seq_is_rev(ra1, a1) by {};
+    cx2_pair_ok(a[0], a[3], b[0], b[3]);
+    cx2_pair_ok(a[1], a[2], b[1], b[2]);
+    assert seq_cx_pair(a0, ra1, lo, hi) by {};
+    assert seq_is_rev(hi_sw, hi) by {};
+    bitonic_rev_cx_half(a0, a1, ra1, lo, hi, hi_sw);
+    seq_eq_sorted_perm_only(bb, a, aa);
+    seq_perm_sym(bb, a);
+    seq_eq_sorted_perm_only(a, b, bb);
+    seq_perm_sym(a, b);
+}
+
+@always_inline
+const fn simd_sort_v16_p1a<K: SimdMax>(v: Simd<K, 16>) Simd<K, 16>
+    ensures |v1| !K::less(&simd_seq(v1)[1], &simd_seq(v1)[0]) && !K::less(&simd_seq(v1)[3], &simd_seq(v1)[2])
+    ensures |v1| !K::less(&simd_seq(v1)[5], &simd_seq(v1)[4]) && !K::less(&simd_seq(v1)[7], &simd_seq(v1)[6])
+    ensures |v1| !K::less(&simd_seq(v1)[9], &simd_seq(v1)[8]) && !K::less(&simd_seq(v1)[11], &simd_seq(v1)[10])
+    ensures |v1| !K::less(&simd_seq(v1)[13], &simd_seq(v1)[12]) && !K::less(&simd_seq(v1)[15], &simd_seq(v1)[14])
+    ensures |v1| seq_perm(simd_seq(v1).subrange(0, 4), simd_seq(v).subrange(0, 4))
+    ensures |v1| seq_perm(simd_seq(v1).subrange(4, 8), simd_seq(v).subrange(4, 8))
+    ensures |v1| seq_perm(simd_seq(v1).subrange(8, 12), simd_seq(v).subrange(8, 12))
+    ensures |v1| seq_perm(simd_seq(v1).subrange(12, 16), simd_seq(v).subrange(12, 16))
+    ensures |v1| seq_half_part4(simd_seq(v).subrange(0, 4)) ==> seq_sorted(simd_seq(v1).subrange(0, 4))
+    ensures |v1| seq_half_part4(simd_seq(v).subrange(4, 8)) ==> seq_sorted(simd_seq(v1).subrange(4, 8))
+    ensures |v1| seq_half_part4(simd_seq(v).subrange(8, 12)) ==> seq_sorted(simd_seq(v1).subrange(8, 12))
+    ensures |v1| seq_half_part4(simd_seq(v).subrange(12, 16)) ==> seq_sorted(simd_seq(v1).subrange(12, 16))
     panics if false
 {
     let m1 = Mask::<16>::from_array(
         [false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true],
     );
+    let s1 = swizzle(v, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]);
+    let v1 = m1.choose(v.max(s1), v.min(s1));
+    simd_seq_props(v);
+    simd_seq_props(v1);
+    bitonic_sort4_stage1(simd_seq(v).subrange(0, 4), simd_seq(v1).subrange(0, 4));
+    bitonic_sort4_stage1(simd_seq(v).subrange(4, 8), simd_seq(v1).subrange(4, 8));
+    bitonic_sort4_stage1(simd_seq(v).subrange(8, 12), simd_seq(v1).subrange(8, 12));
+    bitonic_sort4_stage1(simd_seq(v).subrange(12, 16), simd_seq(v1).subrange(12, 16));
+    return v1;
+}
+
+@always_inline
+const fn simd_sort_v16_p1b_s2<K: SimdMax>(v1: Simd<K, 16>) Simd<K, 16>
+    requires !K::less(&simd_seq(v1)[1], &simd_seq(v1)[0]) && !K::less(&simd_seq(v1)[3], &simd_seq(v1)[2])
+    requires !K::less(&simd_seq(v1)[5], &simd_seq(v1)[4]) && !K::less(&simd_seq(v1)[7], &simd_seq(v1)[6])
+    requires !K::less(&simd_seq(v1)[9], &simd_seq(v1)[8]) && !K::less(&simd_seq(v1)[11], &simd_seq(v1)[10])
+    requires !K::less(&simd_seq(v1)[13], &simd_seq(v1)[12]) && !K::less(&simd_seq(v1)[15], &simd_seq(v1)[14])
+    ensures |v2| seq_half_part4(simd_seq(v2).subrange(0, 4)) && seq_perm(
+        simd_seq(v2).subrange(0, 4),
+        simd_seq(v1).subrange(0, 4),
+    )
+    ensures |v2| seq_half_part4(simd_seq(v2).subrange(4, 8)) && seq_perm(
+        simd_seq(v2).subrange(4, 8),
+        simd_seq(v1).subrange(4, 8),
+    )
+    ensures |v2| seq_half_part4(simd_seq(v2).subrange(8, 12)) && seq_perm(
+        simd_seq(v2).subrange(8, 12),
+        simd_seq(v1).subrange(8, 12),
+    )
+    ensures |v2| seq_half_part4(simd_seq(v2).subrange(12, 16)) && seq_perm(
+        simd_seq(v2).subrange(12, 16),
+        simd_seq(v1).subrange(12, 16),
+    )
+    panics if false
+{
     let m2 = Mask::<16>::from_array(
         [false, false, true, true, false, false, true, true, false, false, true, true, false, false, true, true],
     );
+    let s2 = swizzle(v1, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]);
+    let v2 = m2.choose(v1.max(s2), v1.min(s2));
+    simd_seq_props(v1);
+    simd_seq_props(v2);
+    bitonic_sort4_s2(simd_seq(v1).subrange(0, 4), simd_seq(v2).subrange(0, 4));
+    bitonic_sort4_s2(simd_seq(v1).subrange(4, 8), simd_seq(v2).subrange(4, 8));
+    bitonic_sort4_s2(simd_seq(v1).subrange(8, 12), simd_seq(v2).subrange(8, 12));
+    bitonic_sort4_s2(simd_seq(v1).subrange(12, 16), simd_seq(v2).subrange(12, 16));
+    return v2;
+}
+
+@always_inline
+const fn simd_sort_v16_p1b<K: SimdMax>(v1: Simd<K, 16>) Simd<K, 16>
+    requires !K::less(&simd_seq(v1)[1], &simd_seq(v1)[0]) && !K::less(&simd_seq(v1)[3], &simd_seq(v1)[2])
+    requires !K::less(&simd_seq(v1)[5], &simd_seq(v1)[4]) && !K::less(&simd_seq(v1)[7], &simd_seq(v1)[6])
+    requires !K::less(&simd_seq(v1)[9], &simd_seq(v1)[8]) && !K::less(&simd_seq(v1)[11], &simd_seq(v1)[10])
+    requires !K::less(&simd_seq(v1)[13], &simd_seq(v1)[12]) && !K::less(&simd_seq(v1)[15], &simd_seq(v1)[14])
+    ensures |r| seq_sorted(simd_seq(r).subrange(0, 4)) && seq_perm(
+        simd_seq(r).subrange(0, 4),
+        simd_seq(v1).subrange(0, 4),
+    )
+    ensures |r| seq_sorted(simd_seq(r).subrange(4, 8)) && seq_perm(
+        simd_seq(r).subrange(4, 8),
+        simd_seq(v1).subrange(4, 8),
+    )
+    ensures |r| seq_sorted(simd_seq(r).subrange(8, 12)) && seq_perm(
+        simd_seq(r).subrange(8, 12),
+        simd_seq(v1).subrange(8, 12),
+    )
+    ensures |r| seq_sorted(simd_seq(r).subrange(12, 16)) && seq_perm(
+        simd_seq(r).subrange(12, 16),
+        simd_seq(v1).subrange(12, 16),
+    )
+    panics if false
+{
+    let v2 = simd_sort_v16_p1b_s2(v1);
+    let v3 = simd_sort_v16_p1a(v2);
+    simd_seq_props(v1);
+    simd_seq_props(v2);
+    simd_seq_props(v3);
+    perm_trans_cf(simd_seq(v3).subrange(0, 4), simd_seq(v2).subrange(0, 4), simd_seq(v1).subrange(0, 4));
+    perm_trans_cf(simd_seq(v3).subrange(4, 8), simd_seq(v2).subrange(4, 8), simd_seq(v1).subrange(4, 8));
+    perm_trans_cf(simd_seq(v3).subrange(8, 12), simd_seq(v2).subrange(8, 12), simd_seq(v1).subrange(8, 12));
+    perm_trans_cf(simd_seq(v3).subrange(12, 16), simd_seq(v2).subrange(12, 16), simd_seq(v1).subrange(12, 16));
+    return v3;
+}
+
+@always_inline
+const fn simd_sort_v16_p1<K: SimdMax>(v: Simd<K, 16>) Simd<K, 16>
+    ensures |r| seq_sorted(simd_seq(r).subrange(0, 4)) && seq_perm(
+        simd_seq(r).subrange(0, 4),
+        simd_seq(v).subrange(0, 4),
+    )
+    ensures |r| seq_sorted(simd_seq(r).subrange(4, 8)) && seq_perm(
+        simd_seq(r).subrange(4, 8),
+        simd_seq(v).subrange(4, 8),
+    )
+    ensures |r| seq_sorted(simd_seq(r).subrange(8, 12)) && seq_perm(
+        simd_seq(r).subrange(8, 12),
+        simd_seq(v).subrange(8, 12),
+    )
+    ensures |r| seq_sorted(simd_seq(r).subrange(12, 16)) && seq_perm(
+        simd_seq(r).subrange(12, 16),
+        simd_seq(v).subrange(12, 16),
+    )
+    panics if false
+{
+    let v1 = simd_sort_v16_p1a(v);
+    let v3 = simd_sort_v16_p1b(v1);
+    assert simd_seq(v).len() == 16 && simd_seq(v1).len() == 16 && simd_seq(v3).len() == 16 by {
+        simd_seq_props(v);
+        simd_seq_props(v1);
+        simd_seq_props(v3);
+    };
+
+    assert seq_perm(simd_seq(v3).subrange(0, 4), simd_seq(v).subrange(0, 4)) && seq_perm(
+        simd_seq(v3).subrange(4, 8),
+        simd_seq(v).subrange(4, 8),
+    ) && seq_perm(simd_seq(v3).subrange(8, 12), simd_seq(v).subrange(8, 12)) && seq_perm(
+        simd_seq(v3).subrange(12, 16),
+        simd_seq(v).subrange(12, 16),
+    ) by {
+        perm_trans_cf(simd_seq(v3).subrange(0, 4), simd_seq(v1).subrange(0, 4), simd_seq(v).subrange(0, 4));
+        perm_trans_cf(simd_seq(v3).subrange(4, 8), simd_seq(v1).subrange(4, 8), simd_seq(v).subrange(4, 8));
+        perm_trans_cf(simd_seq(v3).subrange(8, 12), simd_seq(v1).subrange(8, 12), simd_seq(v).subrange(8, 12));
+        perm_trans_cf(simd_seq(v3).subrange(12, 16), simd_seq(v1).subrange(12, 16), simd_seq(v).subrange(12, 16));
+    };
+    return v3;
+}
+
+@always_inline
+const fn simd_sort_v16_p2a<K: SimdMax>(v3: Simd<K, 16>) Simd<K, 16>
+    requires seq_sorted(simd_seq(v3).subrange(0, 4))
+    requires seq_sorted(simd_seq(v3).subrange(4, 8))
+    requires seq_sorted(simd_seq(v3).subrange(8, 12))
+    requires seq_sorted(simd_seq(v3).subrange(12, 16))
+    ensures |v4| seq_bitonic_up_to(simd_seq(v4).subrange(0, 4), 4)
+    ensures |v4| seq_bitonic_up_to(simd_seq(v4).subrange(4, 8), 4)
+    ensures |v4| seq_bitonic_up_to(simd_seq(v4).subrange(8, 12), 4)
+    ensures |v4| seq_bitonic_up_to(simd_seq(v4).subrange(12, 16), 4)
+    ensures |v4| seq_perm(
+        simd_seq(v4).subrange(0, 4).concat(simd_seq(v4).subrange(4, 8)),
+        simd_seq(v3).subrange(0, 4).concat(simd_seq(v3).subrange(4, 8)),
+    )
+    ensures |v4| seq_perm(
+        simd_seq(v4).subrange(8, 12).concat(simd_seq(v4).subrange(12, 16)),
+        simd_seq(v3).subrange(8, 12).concat(simd_seq(v3).subrange(12, 16)),
+    )
+    ensures |v4| forall i in 0..4 as int {
+        forall j in 0..4 as int { !K::less(&simd_seq(v4).subrange(4, 8)[j], &simd_seq(v4).subrange(0, 4)[i]) }
+    }
+    ensures |v4| forall i in 0..4 as int {
+        forall j in 0..4 as int { !K::less(&simd_seq(v4).subrange(12, 16)[j], &simd_seq(v4).subrange(8, 12)[i]) }
+    }
+    panics if false
+{
     let m4 = Mask::<16>::from_array(
         [false, false, false, false, true, true, true, true, false, false, false, false, true, true, true, true],
     );
+    let s4 = swizzle(v3, [7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8]);
+    let v4 = m4.choose(v3.max(s4), v3.min(s4));
+    simd_seq_props(v3);
+    simd_seq_props(v4);
+    ghost let a0 = simd_seq(v3).subrange(0, 4);
+    ghost let b0 = simd_seq(v3).subrange(4, 8);
+    ghost let rb0 = Seq::<K>::empty().push(v3[7]).push(v3[6]).push(v3[5]).push(v3[4]);
+    ghost let lo0 = simd_seq(v4).subrange(0, 4);
+    ghost let hi_rev0 = Seq::<K>::empty().push(v4[7]).push(v4[6]).push(v4[5]).push(v4[4]);
+    ghost let hi_sw0 = simd_seq(v4).subrange(4, 8);
+    seq_is_rev_4(rb0, b0);
+    seq_cx_pair_4(a0, rb0, lo0, hi_rev0);
+    seq_is_rev_4(hi_sw0, hi_rev0);
+    bitonic_rev_cx_half(a0, b0, rb0, lo0, hi_rev0, hi_sw0);
+    ghost let a1 = simd_seq(v3).subrange(8, 12);
+    ghost let b1 = simd_seq(v3).subrange(12, 16);
+    ghost let rb1 = Seq::<K>::empty().push(v3[15]).push(v3[14]).push(v3[13]).push(v3[12]);
+    ghost let lo1 = simd_seq(v4).subrange(8, 12);
+    ghost let hi_rev1 = Seq::<K>::empty().push(v4[15]).push(v4[14]).push(v4[13]).push(v4[12]);
+    ghost let hi_sw1 = simd_seq(v4).subrange(12, 16);
+    seq_is_rev_4(rb1, b1);
+    seq_cx_pair_4(a1, rb1, lo1, hi_rev1);
+    seq_is_rev_4(hi_sw1, hi_rev1);
+    bitonic_rev_cx_half(a1, b1, rb1, lo1, hi_rev1, hi_sw1);
+    return v4;
+}
+
+@always_inline
+const fn simd_sort_v16_p3a<K: SimdMax>(v6: Simd<K, 16>) Simd<K, 16>
+    requires seq_sorted(simd_seq(v6).take(8))
+    requires seq_sorted(simd_seq(v6).skip(8))
+    ensures |v7| seq_bitonic_up_to(simd_seq(v7).take(8), 8)
+    ensures |v7| seq_bitonic_up_to(simd_seq(v7).skip(8), 8)
+    ensures |v7| seq_perm(
+        simd_seq(v7).take(8).concat(simd_seq(v7).skip(8)),
+        simd_seq(v6).take(8).concat(simd_seq(v6).skip(8)),
+    )
+    ensures |v7| forall i in 0..8 as int {
+        forall j in 0..8 as int { !K::less(&simd_seq(v7).skip(8)[j], &simd_seq(v7).take(8)[i]) }
+    }
+    panics if false
+{
     let m8 = Mask::<16>::from_array(
         [false, false, false, false, false, false, false, false, true, true, true, true, true, true, true, true],
     );
-    let s1 = swizzle(v, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]);
-    let v1 = m1.choose(v.max(s1), v.min(s1));
-    let s2 = swizzle(v1, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]);
-    let v2 = m2.choose(v1.max(s2), v1.min(s2));
-    let s3 = swizzle(v2, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]);
-    let v3 = m1.choose(v2.max(s3), v2.min(s3));
-    let s4 = swizzle(v3, [7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8]);
-    let v4 = m4.choose(v3.max(s4), v3.min(s4));
-    let s5 = swizzle(v4, [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13]);
-    let v5 = m2.choose(v4.max(s5), v4.min(s5));
-    let s6 = swizzle(v5, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]);
-    let v6 = m1.choose(v5.max(s6), v5.min(s6));
     let s7 = swizzle(v6, [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
     let v7 = m8.choose(v6.max(s7), v6.min(s7));
-    let s8 = swizzle(v7, [4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11]);
-    let v8 = m4.choose(v7.max(s8), v7.min(s8));
-    let s9 = swizzle(v8, [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13]);
-    let v9 = m2.choose(v8.max(s9), v8.min(s9));
-    let s10 = swizzle(v9, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]);
-    return m1.choose(v9.max(s10), v9.min(s10));
+    simd_seq_props(v6);
+    simd_seq_props(v7);
+    ghost let a = simd_seq(v6).take(8);
+    ghost let b = simd_seq(v6).skip(8);
+    ghost let rb = Seq::<K>::empty().push(v6[15]).push(v6[14]).push(v6[13]).push(v6[12]).push(v6[11]).push(v6[10]).push(
+        v6[9],
+    ).push(v6[8]);
+    ghost let lo = simd_seq(v7).take(8);
+    ghost let hi_rev = Seq::<K>::empty().push(v7[15]).push(v7[14]).push(v7[13]).push(v7[12]).push(v7[11]).push(v7[10]).push(
+        v7[9],
+    ).push(v7[8]);
+    ghost let hi_sw = simd_seq(v7).skip(8);
+    seq_is_rev_8(rb, b);
+    seq_cx_pair_8(a, rb, lo, hi_rev);
+    seq_is_rev_8(hi_sw, hi_rev);
+    bitonic_rev_cx_half(a, b, rb, lo, hi_rev, hi_sw);
+    return v7;
 }
 
 @always_inline
-const fn simd_merge2_v16<K: SimdInt>(a: Simd<K, 16>, b: Simd<K, 16>) (Simd<K, 16>, Simd<K, 16>)
+const fn simd_sort_v16<K: SimdMax>(v: Simd<K, 16>) Simd<K, 16>
+    ensures |r| seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r))
     panics if false
 {
-    let br = swizzle(b, [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
-    return (simd_clean_v16(a.min(br)), simd_clean_v16(a.max(br)));
+    let v3 = simd_sort_v16_p1(v);
+    let v4 = simd_sort_v16_p2a(v3);
+    let v6 = simd_clean_v16_tail(v4);
+    assert seq_sorted(simd_seq(v6).take(8)) && seq_perm(simd_seq(v6).take(8), simd_seq(v).take(8)) by {
+        simd_seq_props(v);
+        simd_seq_props(v3);
+        simd_seq_props(v4);
+        simd_seq_props(v6);
+        let a0 = simd_seq(v3).subrange(0, 4);
+        let a1 = simd_seq(v3).subrange(4, 8);
+        let lo = simd_seq(v4).subrange(0, 4);
+        let hi = simd_seq(v4).subrange(4, 8);
+        let r0 = simd_seq(v6).subrange(0, 4);
+        let r1 = simd_seq(v6).subrange(4, 8);
+        let o0 = simd_seq(v).subrange(0, 4);
+        let o1 = simd_seq(v).subrange(4, 8);
+        bitonic_combine_cleaned(a0, a1, lo, hi, r0, r1);
+        seq_perm_concat(a0, a1, o0, o1);
+        perm_trans_cf(r0.concat(r1), a0.concat(a1), o0.concat(o1));
+        assert simd_seq(v6).take(8) == r0.concat(r1) by {};
+        assert simd_seq(v).take(8) == o0.concat(o1) by {};
+        seq_eq_sorted_perm(simd_seq(v6).take(8), r0.concat(r1), simd_seq(v).take(8), o0.concat(o1));
+    };
+    assert seq_sorted(simd_seq(v6).skip(8)) && seq_perm(simd_seq(v6).skip(8), simd_seq(v).skip(8)) by {
+        simd_seq_props(v);
+        simd_seq_props(v3);
+        simd_seq_props(v4);
+        simd_seq_props(v6);
+        let a0 = simd_seq(v3).subrange(8, 12);
+        let a1 = simd_seq(v3).subrange(12, 16);
+        let lo = simd_seq(v4).subrange(8, 12);
+        let hi = simd_seq(v4).subrange(12, 16);
+        let r0 = simd_seq(v6).subrange(8, 12);
+        let r1 = simd_seq(v6).subrange(12, 16);
+        let o0 = simd_seq(v).subrange(8, 12);
+        let o1 = simd_seq(v).subrange(12, 16);
+        bitonic_combine_cleaned(a0, a1, lo, hi, r0, r1);
+        seq_perm_concat(a0, a1, o0, o1);
+        perm_trans_cf(r0.concat(r1), a0.concat(a1), o0.concat(o1));
+        assert simd_seq(v6).skip(8) == r0.concat(r1) by {};
+        assert simd_seq(v).skip(8) == o0.concat(o1) by {};
+        seq_eq_sorted_perm(simd_seq(v6).skip(8), r0.concat(r1), simd_seq(v).skip(8), o0.concat(o1));
+    };
+    let v7 = simd_sort_v16_p3a(v6);
+    let r = simd_clean_v16_halves(v7);
+    assert seq_perm(simd_seq(r), simd_seq(v)) && seq_sorted(simd_seq(r)) by {
+        simd_seq_props(v);
+        simd_seq_props(v6);
+        simd_seq_props(v7);
+        simd_seq_props(r);
+        let a = simd_seq(v6).take(8);
+        let b = simd_seq(v6).skip(8);
+        let lo = simd_seq(v7).take(8);
+        let hi = simd_seq(v7).skip(8);
+        let r0 = simd_seq(r).take(8);
+        let r1 = simd_seq(r).skip(8);
+        let o0 = simd_seq(v).take(8);
+        let o1 = simd_seq(v).skip(8);
+        bitonic_combine_cleaned(a, b, lo, hi, r0, r1);
+        seq_perm_concat(a, b, o0, o1);
+        perm_trans_cf(r0.concat(r1), a.concat(b), o0.concat(o1));
+        assert simd_seq(r) == r0.concat(r1) by {};
+        assert simd_seq(v) == o0.concat(o1) by {};
+        seq_eq_sorted_perm(simd_seq(r), r0.concat(r1), simd_seq(v), o0.concat(o1));
+    };
+    return r;
+}
+
+struct SimdBitonic16 {}
+
+extend<K: SimdMax> SimdBitonic16 as SimdBitonic<K, 16> {
+    @always_inline
+    pub const fn rev(v: Simd<K, 16>) Simd<K, 16> {
+        let r = swizzle(v, [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+        simd_rev16(r, v);
+        return r;
+    }
+
+    @always_inline
+    pub const fn clean(v: Simd<K, 16>) Simd<K, 16> {
+        return simd_clean_v16(v);
+    }
 }
 
 @always_inline
-const fn simd_merge4_v16<K: SimdInt>(a0: Simd<K, 16>, a1: Simd<K, 16>, b0: Simd<K, 16>, b1: Simd<K, 16>) (
-    Simd<K, 16>,
-    Simd<K, 16>,
-    Simd<K, 16>,
-    Simd<K, 16>
+const fn simd_store_v16_64<T: SimdMax>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    r0: Simd<T, 16>,
+    r1: Simd<T, 16>,
+    r2: Simd<T, 16>,
+    r3: Simd<T, 16>,
 )
+    requires lo <= hi && hi <= v.len() && hi - lo > 32 && hi - lo <= 64
+    ensures v.view().len() == old(v.view()).len()
+    ensures v.view().take(lo as int) == old(v.view()).take(lo as int)
+    ensures v.view().skip(hi as int) == old(v.view()).skip(hi as int)
+    ensures forall q in 0..64 as int {
+        q < hi as int - lo as int ==> simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)))[q] == v.view()[lo as int + q]
+    }
     panics if false
 {
-    let rb0 = swizzle(b1, [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
-    let rb1 = swizzle(b0, [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
-    let x0 = a0.min(rb0);
-    let y0 = a0.max(rb0);
-    let x1 = a1.min(rb1);
-    let y1 = a1.max(rb1);
-    return (
-        simd_clean_v16(x0.min(x1)),
-        simd_clean_v16(x0.max(x1)),
-        simd_clean_v16(y0.min(y1)),
-        simd_clean_v16(y0.max(y1))
-    );
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    simd_store_v16_at(v, lo, r0);
+    ghost let s1 = v.view();
+    seq_eq_outside_widen(s1, s0, lo as int, lo as int + 16, lo as int, hi as int);
+    simd_store_v16_at(v, lo + 16, r1);
+    ghost let s2 = v.view();
+    seq_eq_outside_widen(s2, s1, lo as int + 16, lo as int + 32, lo as int, hi as int);
+    seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
+    let out: [T; 32] = [
+        r2[0],
+        r2[1],
+        r2[2],
+        r2[3],
+        r2[4],
+        r2[5],
+        r2[6],
+        r2[7],
+        r2[8],
+        r2[9],
+        r2[10],
+        r2[11],
+        r2[12],
+        r2[13],
+        r2[14],
+        r2[15],
+        r3[0],
+        r3[1],
+        r3[2],
+        r3[3],
+        r3[4],
+        r3[5],
+        r3[6],
+        r3[7],
+        r3[8],
+        r3[9],
+        r3[10],
+        r3[11],
+        r3[12],
+        r3[13],
+        r3[14],
+        r3[15],
+    ];
+    simd_store_tail::<T, 32>(v, lo + 32, hi, out);
+    ghost let sf = v.view();
+    seq_eq_outside_widen(sf, s2, lo as int + 32, hi as int, lo as int, hi as int);
+    seq_eq_outside_trans(sf, s2, s0, lo as int, hi as int);
+    seq_take_skip_from_eq_outside(sf, s0, lo as int, hi as int);
+    seq_eq_outside_preserve_match(simd_seq(r1), s2, sf, lo as int + 32, hi as int, lo as int + 16, n as int - 16);
+    seq_eq_outside_widen(sf, s2, lo as int + 32, hi as int, lo as int + 16, hi as int);
+    seq_eq_outside_widen(s2, s1, lo as int + 16, lo as int + 32, lo as int + 16, hi as int);
+    seq_eq_outside_trans(sf, s2, s1, lo as int + 16, hi as int);
+    seq_eq_outside_preserve_match(simd_seq(r0), s1, sf, lo as int + 16, hi as int, lo as int, n as int);
+    simd_v16_direct_match(r2, sf, lo as int + 32, n as int - 32);
+    simd_v16_direct_match(r3, sf, lo as int + 48, n as int - 48);
+    seq_cat4_direct_match(simd_seq(r0), simd_seq(r1), simd_seq(r2), simd_seq(r3), sf, lo as int, n as int);
 }
 
-@trusted
-const fn simd_sort_small_v16<T: SimdInt + Ord + Copy>(v: []mut T, lo: usize, hi: usize, max_val: T)
-    requires lo <= hi && hi <= v.len() && hi - lo <= 64
+const fn simd_sort_small_v16_64<T: SimdMax>(v: []mut T, lo: usize, hi: usize, max_val: T)
+    requires lo <= hi && hi <= v.len() && hi - lo > 32 && hi - lo <= 64
+    requires max_val == T::max_spec()
     ensures v.view().len() == old(v.view()).len()
     ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
     ensures seq_perm(v.view(), old(v.view()))
     ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
     panics if false
 {
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let a_in0 = simd_load_v16_at(v, lo);
+    let a_in1 = simd_load_v16_at(v, lo + 16);
+    simd_v16_pad_match(a_in0, n as int, max_val);
+    simd_v16_pad_match(a_in1, n as int - 16, max_val);
+    let sa0 = simd_sort_v16(a_in0);
+    let sa1 = simd_sort_v16(a_in1);
+    let (a0, a1) = simd_merge2::<T, 16, SimdBitonic16>(sa0, sa1);
+    let (b_in0, b_in1) = simd_load_tail2_v16(v, lo + 32, hi, max_val);
+    seq_cat4_direct_match(simd_seq(a_in0), simd_seq(a_in1), simd_seq(b_in0), simd_seq(b_in1), s0, lo as int, n as int);
+    seq_cat4_pad_match(simd_seq(a_in0), simd_seq(a_in1), simd_seq(b_in0), simd_seq(b_in1), n as int, max_val);
+    let sb0 = simd_sort_v16(b_in0);
+    let sb1 = simd_sort_v16(b_in1);
+    let (b0, b1) = simd_merge2::<T, 16, SimdBitonic16>(sb0, sb1);
+    let (r0, r1, r2, r3) = simd_merge4::<T, 16, SimdBitonic16>(a0, a1, b0, b1);
+    simd_store_v16_64(v, lo, hi, r0, r1, r2, r3);
+
+    assert seq_eq_outside(v.view(), s0, lo as int, hi as int) && seq_perm(v.view(), s0) && seq_sorted_range::<
+        T,
+        OrdLess<T>
+    >(v.view(), lo as int, hi as int) by {
+        simd_seq_props(r0);
+        simd_seq_props(r1);
+        simd_seq_props(r2);
+        simd_seq_props(r3);
+        let sa_in = simd_seq(a_in0).concat(simd_seq(a_in1));
+        let sb_in = simd_seq(b_in0).concat(simd_seq(b_in1));
+        let padded = sa_in.concat(sb_in);
+        let sorted_k = simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2).concat(simd_seq(r3)));
+        seq_perm_concat(simd_seq(sa0), simd_seq(sa1), simd_seq(a_in0), simd_seq(a_in1));
+        perm_trans_cf(simd_seq(a0).concat(simd_seq(a1)), simd_seq(sa0).concat(simd_seq(sa1)), sa_in);
+        seq_perm_concat(simd_seq(sb0), simd_seq(sb1), simd_seq(b_in0), simd_seq(b_in1));
+        perm_trans_cf(simd_seq(b0).concat(simd_seq(b1)), simd_seq(sb0).concat(simd_seq(sb1)), sb_in);
+        seq_perm_concat(simd_seq(a0).concat(simd_seq(a1)), simd_seq(b0).concat(simd_seq(b1)), sa_in, sb_in);
+        perm_trans_cf(sorted_k, simd_seq(a0).concat(simd_seq(a1)).concat(simd_seq(b0).concat(simd_seq(b1))), padded);
+        simd_sort_finish_padded_direct(s0, v.view(), lo as int, hi as int, padded, sorted_k, max_val);
+    };
+}
+
+const fn simd_sort_small_v16_32<T: SimdMax>(v: []mut T, lo: usize, hi: usize, max_val: T)
+    requires lo <= hi && hi <= v.len() && hi - lo > 16 && hi - lo <= 32
+    requires max_val == T::max_spec()
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = hi.wrapping_sub(lo);
+    let v0_in = simd_load_v16_at(v, lo);
+    let v0 = simd_sort_v16(v0_in);
+    let v1_in = simd_load_tail_v16(v, lo + 16, hi, max_val);
+    let v1 = simd_sort_v16(v1_in);
+    let (r0, r1) = simd_merge2::<T, 16, SimdBitonic16>(v0, v1);
+    simd_store_v16_at(v, lo, r0);
+    ghost let s1 = v.view();
+    seq_eq_outside_widen(s1, s0, lo as int, lo as int + 16, lo as int, hi as int);
+    simd_store_tail::<T, 16>(v, lo + 16, hi, r1.to_array());
+    ghost let sf = v.view();
+    seq_eq_outside_widen(sf, s1, lo as int + 16, hi as int, lo as int, hi as int);
+    seq_eq_outside_trans(sf, s1, s0, lo as int, hi as int);
+    seq_take_skip_from_eq_outside(sf, s0, lo as int, hi as int);
+    seq_eq_outside_preserve_match(simd_seq(r0), s1, sf, lo as int + 16, hi as int, lo as int, n as int);
+
+    assert seq_eq_outside(sf, s0, lo as int, hi as int) && seq_perm(sf, s0) && seq_sorted_range::<T, OrdLess<T>>(
+        sf,
+        lo as int,
+        hi as int,
+    ) by {
+        simd_v16_pad_match(v0_in, n as int, max_val);
+        simd_v16_direct_match(r1, sf, lo as int + 16, n as int - 16);
+        let padded = simd_seq(v0_in).concat(simd_seq(v1_in));
+        let sorted_k = simd_seq(r0).concat(simd_seq(r1));
+        seq_perm_concat(simd_seq(v0), simd_seq(v1), simd_seq(v0_in), simd_seq(v1_in));
+        perm_trans_cf(sorted_k, simd_seq(v0).concat(simd_seq(v1)), padded);
+        seq_cat2_direct_match(simd_seq(v0_in), simd_seq(v1_in), s0, lo as int, n as int);
+        seq_cat2_pad_match(simd_seq(v0_in), simd_seq(v1_in), n as int, max_val);
+        seq_cat2_direct_match(simd_seq(r0), simd_seq(r1), sf, lo as int, n as int);
+        simd_sort_finish_padded_direct(s0, sf, lo as int, hi as int, padded, sorted_k, max_val);
+    };
+}
+
+const fn simd_sort_small_v16<T: SimdMax>(v: []mut T, lo: usize, hi: usize, max_val: T)
+    requires lo <= hi && hi <= v.len() && hi - lo <= 64
+    requires max_val == T::max_spec()
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    seq_perm_refl(s0);
+    seq_eq_outside_refl(s0, lo as int, hi as int);
     let n = hi.wrapping_sub(lo);
     if n < 2 {
+        seq_sorted_range_from_adj::<T>(s0, lo as int, hi as int);
         return;
     }
-    let p = unsafe (v.ptr + lo);
     if n == 2 {
-        let a = unsafe p[0];
-        let b = unsafe p[1];
+        let a = unsafe v.ptr[lo];
+        let b = unsafe v.ptr[lo + 1];
         if a > b {
-            unsafe p[0] = b;
-            unsafe p[1] = a;
+            unsafe v.ptr[lo] = b;
+            unsafe v.ptr[lo + 1] = a;
+            assert v.view() == s0.update(lo as int, b).update(lo as int + 1, a) by {};
+            seq_perm_swap(s0, lo as int, lo as int + 1);
+            seq_eq_outside_from_take_skip(v.view(), s0, lo as int, hi as int);
+            assert !T::less(&a, &b) by {
+                T::less_irrefl(&a);
+                if T::less(&a, &b) {
+                    T::less_trans(&a, &b, &a);
+                }
+            };
         }
+        seq_sorted_range_from_adj::<T>(v.view(), lo as int, hi as int);
         return;
     }
     if n <= 16 {
-        let mut buf: [T; 16] = [max_val; 16];
-        let bp = (&mut buf[0]) as *mut T;
-        for i in 0..n {
-            unsafe bp[i] = unsafe p[i];
-        }
-        let s = simd_sort_v16(Simd::<T, 16>::from_array(buf)).to_array();
-        let sp = (&s[0]) as *const T;
-        for i in 0..n {
-            unsafe p[i] = unsafe sp[i];
-        }
+        let v_in = simd_load_tail_v16(v, lo, hi, max_val);
+        let r = simd_sort_v16(v_in);
+        simd_store_tail::<T, 16>(v, lo, hi, r.to_array());
+        seq_take_skip_from_eq_outside(v.view(), s0, lo as int, hi as int);
+
+        assert seq_eq_outside(v.view(), s0, lo as int, hi as int) && seq_perm(v.view(), s0) && seq_sorted_range::<
+            T,
+            OrdLess<T>
+        >(v.view(), lo as int, hi as int) by {
+            simd_v16_direct_match(r, v.view(), lo as int, n as int);
+            simd_sort_finish_padded_direct(s0, v.view(), lo as int, hi as int, simd_seq(v_in), simd_seq(r), max_val);
+        };
         return;
     }
     if n <= 32 {
-        let v0 = simd_sort_v16(unsafe load_unaligned::<T, 16>(p));
-        let mut buf: [T; 16] = [max_val; 16];
-        let bp = (&mut buf[0]) as *mut T;
-        for i in 16..n {
-            unsafe bp[i.wrapping_sub(16)] = unsafe p[i];
-        }
-        let v1 = simd_sort_v16(Simd::<T, 16>::from_array(buf));
-        let (r0, r1) = simd_merge2_v16(v0, v1);
-        unsafe store_unaligned(p, r0);
-        let s1 = r1.to_array();
-        let sp = (&s1[0]) as *const T;
-        for i in 16..n {
-            unsafe p[i] = unsafe sp[i.wrapping_sub(16)];
-        }
+        simd_sort_small_v16_32(v, lo, hi, max_val);
         return;
     }
-    let (a0, a1) = simd_merge2_v16(
-        simd_sort_v16(unsafe load_unaligned::<T, 16>(p)),
-        simd_sort_v16(unsafe load_unaligned::<T, 16>(p + 16)),
-    );
-    let mut b_buf: [T; 32] = [max_val; 32];
-    let bp = (&mut b_buf[0]) as *mut T;
-    for i in 32..n {
-        unsafe bp[i.wrapping_sub(32)] = unsafe p[i];
-    }
-    let (b0, b1) = simd_merge2_v16(
-        simd_sort_v16(unsafe load_unaligned::<T, 16>(bp)),
-        simd_sort_v16(unsafe load_unaligned::<T, 16>(bp + 16)),
-    );
-    let (r0, r1, r2, r3) = simd_merge4_v16(a0, a1, b0, b1);
-    unsafe store_unaligned(p, r0);
-    unsafe store_unaligned(p + 16, r1);
-    unsafe store_unaligned(bp, r2);
-    unsafe store_unaligned(bp + 16, r3);
-    for i in 32..n {
-        unsafe p[i] = unsafe bp[i.wrapping_sub(32)];
+    simd_sort_small_v16_64(v, lo, hi, max_val);
+}
+
+lemma seq_count_le_len<T>(s: Seq<T>, x: T)
+    ensures seq_count(s, x) <= s.len()
+    decreases s.len()
+{
+    if s.len() > 0 {
+        seq_count_le_len(s.take(s.len() - 1), x);
     }
 }
 
-@trusted
+lemma seq_count_fill_range<T>(s0: Seq<T>, s1: Seq<T>, pos: int, len: int, val: T, x: T)
+    requires 0 <= pos && 0 <= len && pos + len <= s0.len() && s1.len() == s0.len()
+    requires forall q in 0..pos { s1[q] == s0[q] }
+    requires forall q in pos..pos + len { s1[q] == val }
+    ensures seq_count(s1.take(pos + len), x) as int == seq_count(s0.take(pos), x) as int + if val == x {
+        len
+    } else {
+        0
+    }
+{
+    assert s1.take(pos) == s0.take(pos) by {};
+    let mut k: int = 0;
+    while k < len
+        invariant 0 <= k && k <= len
+        invariant seq_count(s1.take(pos + k), x) as int == seq_count(s0.take(pos), x) as int + if val == x {
+            k
+        } else {
+            0
+        }
+        decreases len - k
+    {
+        assert s1.take(pos + k + 1) == s1.take(pos + k).push(val) by {};
+        seq_count_push(s1.take(pos + k), val, x);
+        k += 1;
+    }
+}
+
+@always_inline
+const fn simd_fill_bucket<T: SimdInt + Copy>(v: []mut T, pos0: usize, count: usize, val: T)
+    requires pos0 <= v.len() && count <= v.len() - pos0
+    ensures v.view().len() == old(v.view()).len()
+    ensures forall q in 0..pos0 as int { v.view()[q] == old(v.view())[q] }
+    ensures forall q in pos0 as int..(pos0 + count) as int { v.view()[q] == val }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let target = pos0 + count;
+    let mut pos = pos0;
+    let mut c = count;
+    if c >= 16 {
+        let sv = Simd::<T, 16>::splat(val);
+        while c >= 16
+            invariant pos0 <= pos && pos <= target && c == target - pos && target <= v.len() && v.view().len() == s0.len()
+            invariant forall q in 0..pos0 as int { v.view()[q] == s0[q] }
+            invariant forall q in pos0 as int..pos as int { v.view()[q] == val }
+            decreases c
+        {
+            unsafe store_unaligned(v.ptr + pos, sv);
+            pos = pos.wrapping_add(16);
+            c = c.wrapping_sub(16);
+        }
+    }
+    while c > 0
+        invariant pos0 <= pos && pos <= target && c == target - pos && target <= v.len() && v.view().len() == s0.len()
+        invariant forall q in 0..pos0 as int { v.view()[q] == s0[q] }
+        invariant forall q in pos0 as int..pos as int { v.view()[q] == val }
+        decreases c
+    {
+        unsafe v.ptr[pos] = val;
+        pos = pos.wrapping_add(1);
+        c = c.wrapping_sub(1);
+    }
+}
+
+spec fn seq_count_lt_u8(s: Seq<u8>, lim: int) nat
+    decreases s.len()
+{
+    if s.len() == 0 {
+        return 0;
+    }
+    let rest = seq_count_lt_u8(s.take(s.len() - 1), lim);
+    return if s[s.len() - 1] as int < lim {
+        rest + 1
+    } else {
+        rest
+    };
+}
+
+lemma seq_count_lt_u8_props(s: Seq<u8>, b: int)
+    requires 0 <= b && b < 256
+    ensures seq_count_lt_u8(s, 0) == 0
+    ensures seq_count_lt_u8(s, 256) == s.len()
+    ensures seq_count_lt_u8(s, b + 1) == seq_count_lt_u8(s, b) + seq_count(s, b as u8)
+    ensures seq_count_lt_u8(s, b + 1) <= s.len()
+    decreases s.len()
+{
+    if s.len() > 0 {
+        seq_count_lt_u8_props(s.take(s.len() - 1), b);
+    }
+}
+
+spec fn i8_bucket(x: i8) int {
+    return x as int + 128;
+}
+
+spec fn bucket_i8(b: int) i8 {
+    return (b - 128) as i8;
+}
+
+lemma i8_xor80_props(x: i8, b: usize)
+    requires b < 256
+    ensures ((x as u8 ^ 0x80u8) as usize) as int == i8_bucket(x)
+    ensures (b as u8 ^ 0x80u8) as i8 == bucket_i8(b as int)
+{
+    if x < 0 {
+        assert (x as u8) as int == x as int + 256 by {};
+        assert (x as u8 ^ 0x80u8) as int == x as int + 128 by {};
+    } else {
+        assert (x as u8) as int == x as int by {};
+        assert (x as u8 ^ 0x80u8) as int == x as int + 128 by {};
+    }
+    if b < 128 {
+        assert (b as u8 ^ 0x80u8) as int == b as int + 128 by {};
+        assert ((b as u8 ^ 0x80u8) as i8) as int == b as int - 128 by {};
+    } else {
+        assert (b as u8 ^ 0x80u8) as int == b as int - 128 by {};
+        assert ((b as u8 ^ 0x80u8) as i8) as int == b as int - 128 by {};
+    }
+}
+
+spec fn seq_count_lt_i8(s: Seq<i8>, lim: int) nat
+    decreases s.len()
+{
+    if s.len() == 0 {
+        return 0;
+    }
+    let rest = seq_count_lt_i8(s.take(s.len() - 1), lim);
+    return if i8_bucket(s[s.len() - 1]) < lim {
+        rest + 1
+    } else {
+        rest
+    };
+}
+
+lemma seq_count_lt_i8_props(s: Seq<i8>, b: int)
+    requires 0 <= b && b < 256
+    ensures seq_count_lt_i8(s, 0) == 0
+    ensures seq_count_lt_i8(s, 256) == s.len()
+    ensures seq_count_lt_i8(s, b + 1) == seq_count_lt_i8(s, b) + seq_count(s, bucket_i8(b))
+    ensures seq_count_lt_i8(s, b + 1) <= s.len()
+    decreases s.len()
+{
+    if s.len() > 0 {
+        seq_count_lt_i8_props(s.take(s.len() - 1), b);
+    }
+}
+
+lemma hist_update_u8(c0: [usize; 256], c1: [usize; 256], s0: Seq<u8>, i: int, x: u8)
+    requires 0 <= i && i < s0.len() && s0[i] == x
+    requires forall k in 0..256 as int { c0[k as usize] as int == seq_count(s0.take(i), k as u8) as int }
+    requires c1[x as usize] as int == c0[x as usize] as int + 1
+    requires forall k in 0..256 as int { k != x as int ==> c1[k as usize] == c0[k as usize] }
+    ensures forall k in 0..256 as int { c1[k as usize] as int == seq_count(s0.take(i + 1), k as u8) as int }
+{
+    assert s0.take(i + 1) == s0.take(i).push(x) by {};
+    let mut q: int = 0;
+    while q < 256
+        invariant 0 <= q && q <= 256
+        invariant forall t in 0..q { c1[t as usize] as int == seq_count(s0.take(i + 1), t as u8) as int }
+        decreases 256 - q
+    {
+        seq_count_push(s0.take(i), x, q as u8);
+        assert c0[q as usize] as int == seq_count(s0.take(i), q as u8) as int by {};
+        if q == x as int {
+            assert q as usize == x as usize && q as u8 == x by {};
+        } else {
+            assert q as u8 != x && c1[q as usize] == c0[q as usize] by {};
+        }
+        q += 1;
+    }
+}
+
+@always_inline
+const fn simd_count_hist_u8(v: []mut u8, counts: &mut [usize; 256])
+    requires forall k in 0..256 as int { (*counts)[k as usize] == 0 }
+    ensures v.view() == old(v.view())
+    ensures forall k in 0..256 as int { (*counts)[k as usize] as int == seq_count(v.view(), k as u8) as int }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = v.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && v.view() == s0
+        invariant forall k in 0..256 as int {
+            (*counts)[k as usize] as int == seq_count(s0.take(i as int), k as u8) as int
+        }
+        decreases n - i
+    {
+        let x = unsafe v.ptr[i];
+        let b = x as usize;
+        seq_count_le_len(s0.take(i as int), x);
+        ghost let bi = b as int;
+        assert 0 <= bi && bi < 256 && bi as usize == b && bi as u8 == x by {};
+        assert (*counts)[bi as usize] as int == seq_count(s0.take(i as int), bi as u8) as int by {};
+        ghost let c_before = *counts;
+        assert c_before[b] <= i by {};
+        (*counts)[b] = (*counts)[b].wrapping_add(1);
+        hist_update_u8(c_before, *counts, s0, i as int, x);
+        i += 1;
+    }
+    assert s0.take(n as int) == s0 by {};
+}
+
+lemma seq_count_fill_u8_all(sb: Seq<u8>, sn: Seq<u8>, pos: int, c: int, val: u8)
+    requires 0 <= pos && 0 <= c && pos + c <= sb.len() as int && sn.len() == sb.len()
+    requires forall i in 0..pos { sn[i] == sb[i] }
+    requires forall i in pos..pos + c { sn[i] == val }
+    ensures forall k in 0..256 as int {
+        seq_count(sn.take(pos + c), k as u8) as int == seq_count(sb.take(pos), k as u8) as int + if val == k as u8 {
+            c
+        } else {
+            0
+        }
+    }
+{
+    let mut q: int = 0;
+    while q < 256
+        invariant 0 <= q && q <= 256
+        invariant forall t in 0..q {
+            seq_count(sn.take(pos + c), t as u8) as int == seq_count(sb.take(pos), t as u8) as int + if val == t as u8 {
+                c
+            } else {
+                0
+            }
+        }
+        decreases 256 - q
+    {
+        seq_count_fill_range(sb, sn, pos, c, val, q as u8);
+        q += 1;
+    }
+}
+
 const fn simd_sort_count_u8(v: []mut u8)
     ensures v.view().len() == old(v.view()).len()
     ensures seq_perm(v.view(), old(v.view()))
     ensures seq_sorted(v.view())
     panics if false
 {
+    ghost let s0 = v.view();
     let n = v.len();
     if n <= 64 {
         simd_sort_small_v16(v, 0, n, u8::MAX);
+        seq_sorted_range_to_ord::<u8>(v.view());
         return;
     }
-    if simd_is_sorted_vec::<u8, u8, 16, SimdIntOrder<u8>>(
+    if simd_is_sorted_vec::<u8, u8, 16, SimdIntOrder<u8, 16>>(
         unsafe Slice::<u8> { ptr: v.ptr, len: n },
         0,
         n,
-        SimdIntOrder::<u8> { max_val: u8::MAX },
+        SimdIntOrder::<u8, 16> { max_val: u8::MAX },
     ) {
+        seq_perm_refl(s0);
+        seq_sorted_range_to_ord::<u8>(v.view());
         return;
     }
     let mut counts: [usize; 256] = [0; 256];
-    let p = v.ptr;
-    for i in 0..n {
-        let b = (unsafe p[i]) as usize;
-        counts[b] = counts[b].wrapping_add(1);
-    }
+    simd_count_hist_u8(v, &mut counts);
+    seq_count_lt_u8_props(s0, 0);
     let mut pos: usize = 0;
-    for b in 0..256usize {
-        let mut c = counts[b];
-        if c == 0 {
-            continue;
+    let mut b: usize = 0;
+    while b < 256
+        invariant b <= 256 && v.view().len() == n as int
+        invariant pos as int == seq_count_lt_u8(s0, b as int) as int && pos <= n
+        invariant forall k in 0..256 as int { counts[k as usize] as int == seq_count(s0, k as u8) as int }
+        invariant forall q in 0..pos as int { v.view()[q] as int < b as int }
+        invariant forall q in 0..pos as int - 1 { !u8::less(&v.view()[q + 1], &v.view()[q]) }
+        invariant forall k in 0..b as int { seq_count(v.view().take(pos as int), k as u8) == seq_count(s0, k as u8) }
+        invariant forall k in b as int..256 { seq_count(v.view().take(pos as int), k as u8) == 0 }
+        decreases 256 - b
+    {
+        seq_count_lt_u8_props(s0, b as int);
+        let c = counts[b];
+        if c > 0 {
+            let val = b as u8;
+            ghost let sb = v.view();
+            simd_fill_bucket(v, pos, c, val);
+            seq_count_fill_u8_all(sb, v.view(), pos as int, c as int, val);
+            pos = pos.wrapping_add(c);
         }
-        let val = b as u8;
-        if c >= 16 {
-            let sv = Simd::<u8, 16>::splat(val);
-            while c >= 16 {
-                unsafe store_unaligned(p + pos, sv);
-                pos = pos.wrapping_add(16);
-                c = c.wrapping_sub(16);
-            }
+        b += 1;
+    }
+    assert v.view().take(pos as int) == v.view() by {};
+    seq_perm_intro(v.view(), s0);
+}
+
+lemma seq_perm_from_i8_counts(a: Seq<i8>, b: Seq<i8>)
+    requires a.len() == b.len()
+    requires forall k in 0..256 as int { seq_count(a, bucket_i8(k)) == seq_count(b, bucket_i8(k)) }
+    ensures seq_perm(a, b)
+{
+    let n = a.len();
+    let mut q: int = 0;
+    while q < n
+        invariant 0 <= q && q <= n
+        invariant forall t in 0..q {
+            seq_count(a, a[t]) == seq_count(b, a[t]) && seq_count(a, b[t]) == seq_count(b, b[t])
         }
-        while c > 0 {
-            unsafe p[pos] = val;
-            pos = pos.wrapping_add(1);
-            c = c.wrapping_sub(1);
+        decreases n - q
+    {
+        let k1 = i8_bucket(a[q]);
+        assert 0 <= k1 && k1 < 256 && bucket_i8(k1) == a[q] by {};
+        assert seq_count(a, bucket_i8(k1)) == seq_count(b, bucket_i8(k1)) by {};
+        let k2 = i8_bucket(b[q]);
+        assert 0 <= k2 && k2 < 256 && bucket_i8(k2) == b[q] by {};
+        assert seq_count(a, bucket_i8(k2)) == seq_count(b, bucket_i8(k2)) by {};
+        q += 1;
+    }
+    seq_perm_intro(a, b);
+}
+
+lemma hist_update_i8(c0: [usize; 256], c1: [usize; 256], s0: Seq<i8>, i: int, x: i8, bi: int)
+    requires 0 <= i && i < s0.len() && s0[i] == x && 0 <= bi && bi < 256 && bi == i8_bucket(x)
+    requires forall k in 0..256 as int { c0[k as usize] as int == seq_count(s0.take(i), bucket_i8(k)) as int }
+    requires c1[bi as usize] as int == c0[bi as usize] as int + 1
+    requires forall k in 0..256 as int { k != bi ==> c1[k as usize] == c0[k as usize] }
+    ensures forall k in 0..256 as int { c1[k as usize] as int == seq_count(s0.take(i + 1), bucket_i8(k)) as int }
+{
+    assert s0.take(i + 1) == s0.take(i).push(x) by {};
+    let mut q: int = 0;
+    while q < 256
+        invariant 0 <= q && q <= 256
+        invariant forall t in 0..q { c1[t as usize] as int == seq_count(s0.take(i + 1), bucket_i8(t)) as int }
+        decreases 256 - q
+    {
+        seq_count_push(s0.take(i), x, bucket_i8(q));
+        assert c0[q as usize] as int == seq_count(s0.take(i), bucket_i8(q)) as int by {};
+        if q == bi {
+            assert bucket_i8(q) == x by {};
+        } else {
+            assert bucket_i8(q) != x && c1[q as usize] == c0[q as usize] by {};
         }
+        q += 1;
     }
 }
 
-@trusted
+lemma writeback_step_i8(sb: Seq<i8>, sn: Seq<i8>, s0: Seq<i8>, pos: int, c: int, b: int, val: i8)
+    requires 0 <= b && b < 256 && val == bucket_i8(b)
+    requires 0 <= pos && 0 < c && pos + c <= s0.len() && sb.len() == s0.len() && sn.len() == s0.len()
+    requires c == seq_count(s0, bucket_i8(b)) as int
+    requires forall q in 0..pos { sn[q] == sb[q] && i8_bucket(sb[q]) < b }
+    requires forall q in 0..pos - 1 { !i8::less(&sb[q + 1], &sb[q]) }
+    requires forall q in pos..pos + c { sn[q] == val }
+    requires forall k in 0..b { seq_count(sb.take(pos), bucket_i8(k)) == seq_count(s0, bucket_i8(k)) }
+    requires forall k in b..256 { seq_count(sb.take(pos), bucket_i8(k)) == 0 }
+    ensures forall q in 0..pos + c { i8_bucket(sn[q]) < b + 1 }
+    ensures forall q in 0..pos + c - 1 { !i8::less(&sn[q + 1], &sn[q]) }
+    ensures forall k in 0..b + 1 { seq_count(sn.take(pos + c), bucket_i8(k)) == seq_count(s0, bucket_i8(k)) }
+    ensures forall k in b + 1..256 { seq_count(sn.take(pos + c), bucket_i8(k)) == 0 }
+{
+    let mut q: int = 0;
+    while q < 256
+        invariant 0 <= q && q <= 256
+        invariant forall k in 0..q {
+            (k < b + 1 ==> seq_count(sn.take(pos + c), bucket_i8(k)) == seq_count(s0, bucket_i8(k))) && (k >= b + 1 ==> seq_count(
+                sn.take(pos + c),
+                bucket_i8(k),
+            ) == 0)
+        }
+        decreases 256 - q
+    {
+        seq_count_fill_range(sb, sn, pos, c, val, bucket_i8(q));
+        if q < b {
+            assert bucket_i8(q) != val by {};
+        } else if q == b {
+            assert bucket_i8(q) == val && seq_count(sb.take(pos), bucket_i8(b)) == 0 by {};
+        } else {
+            assert bucket_i8(q) != val && seq_count(sb.take(pos), bucket_i8(q)) == 0 by {};
+        }
+        q += 1;
+    }
+}
+
+@always_inline
+const fn simd_count_hist_i8(v: []mut i8, counts: &mut [usize; 256])
+    requires forall k in 0..256 as int { (*counts)[k as usize] == 0 }
+    ensures v.view() == old(v.view())
+    ensures forall k in 0..256 as int { (*counts)[k as usize] as int == seq_count(v.view(), bucket_i8(k)) as int }
+    panics if false
+{
+    ghost let s0 = v.view();
+    let n = v.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && v.view() == s0
+        invariant forall k in 0..256 as int {
+            (*counts)[k as usize] as int == seq_count(s0.take(i as int), bucket_i8(k)) as int
+        }
+        decreases n - i
+    {
+        let x = unsafe v.ptr[i];
+        let b = (x as u8 ^ 0x80u8) as usize;
+        i8_xor80_props(x, 0);
+        seq_count_le_len(s0.take(i as int), x);
+        ghost let bi = b as int;
+        assert 0 <= bi && bi < 256 && bi as usize == b && bucket_i8(bi) == x by {};
+        assert (*counts)[bi as usize] as int == seq_count(s0.take(i as int), bucket_i8(bi)) as int by {};
+        ghost let c_before = *counts;
+        assert c_before[b] <= i by {};
+        (*counts)[b] = (*counts)[b].wrapping_add(1);
+        hist_update_i8(c_before, *counts, s0, i as int, x, bi);
+        i += 1;
+    }
+    assert s0.take(n as int) == s0 by {};
+}
+
 const fn simd_sort_count_i8(v: []mut i8)
     ensures v.view().len() == old(v.view()).len()
     ensures seq_perm(v.view(), old(v.view()))
     ensures seq_sorted(v.view())
     panics if false
 {
+    ghost let s0 = v.view();
     let n = v.len();
     if n <= 64 {
         simd_sort_small_v16(v, 0, n, i8::MAX);
+        seq_sorted_range_to_ord::<i8>(v.view());
         return;
     }
-    if simd_is_sorted_vec::<i8, i8, 16, SimdIntOrder<i8>>(
+    if simd_is_sorted_vec::<i8, i8, 16, SimdIntOrder<i8, 16>>(
         unsafe Slice::<i8> { ptr: v.ptr, len: n },
         0,
         n,
-        SimdIntOrder::<i8> { max_val: i8::MAX },
+        SimdIntOrder::<i8, 16> { max_val: i8::MAX },
     ) {
+        seq_perm_refl(s0);
+        seq_sorted_range_to_ord::<i8>(v.view());
         return;
     }
     let mut counts: [usize; 256] = [0; 256];
-    let p = v.ptr;
-    for i in 0..n {
-        let b = ((unsafe p[i]) as u8 ^ 0x80u8) as usize;
-        counts[b] = counts[b].wrapping_add(1);
-    }
+    simd_count_hist_i8(v, &mut counts);
+    seq_count_lt_i8_props(s0, 0);
     let mut pos: usize = 0;
-    for b in 0..256usize {
-        let mut c = counts[b];
-        if c == 0 {
-            continue;
+    let mut b: usize = 0;
+    while b < 256
+        invariant b <= 256 && v.view().len() == n as int
+        invariant pos as int == seq_count_lt_i8(s0, b as int) as int && pos <= n
+        invariant forall k in 0..256 as int { counts[k as usize] as int == seq_count(s0, bucket_i8(k)) as int }
+        invariant forall q in 0..pos as int { i8_bucket(v.view()[q]) < b as int }
+        invariant forall q in 0..pos as int - 1 { !i8::less(&v.view()[q + 1], &v.view()[q]) }
+        invariant forall k in 0..b as int {
+            seq_count(v.view().take(pos as int), bucket_i8(k)) == seq_count(s0, bucket_i8(k))
         }
-        let val = (b as u8 ^ 0x80u8) as i8;
-        if c >= 16 {
-            let sv = Simd::<i8, 16>::splat(val);
-            while c >= 16 {
-                unsafe store_unaligned(p + pos, sv);
-                pos = pos.wrapping_add(16);
-                c = c.wrapping_sub(16);
-            }
+        invariant forall k in b as int..256 { seq_count(v.view().take(pos as int), bucket_i8(k)) == 0 }
+        decreases 256 - b
+    {
+        seq_count_lt_i8_props(s0, b as int);
+        let c = counts[b];
+        if c > 0 {
+            let val = (b as u8 ^ 0x80u8) as i8;
+            i8_xor80_props(val, b);
+            ghost let sb = v.view();
+            simd_fill_bucket(v, pos, c, val);
+            writeback_step_i8(sb, v.view(), s0, pos as int, c as int, b as int, val);
+            pos = pos.wrapping_add(c);
         }
-        while c > 0 {
-            unsafe p[pos] = val;
-            pos = pos.wrapping_add(1);
-            c = c.wrapping_sub(1);
-        }
+        b += 1;
     }
+    assert v.view().take(pos as int) == v.view() by {};
+    seq_perm_from_i8_counts(v.view(), s0);
 }
 
 // --- 4-vector batched branchless two-sided in-place SIMD partitions (`v2`, `v4`, `v4_16`) ---
@@ -15657,13 +22748,13 @@ const fn simd_sort_count_i8(v: []mut i8)
 // Branchless Lomuto in-place partition for 64-bit elements (`i64`, `u64`, `f64`): uses only 5 live
 // registers (zero stack spills) and streams sequentially forward for hardware prefetching while
 // comparing `f64` through `f64_total_key` with zero strict-aliasing violations.
-@trusted
-const fn simd_partition_v2<
-    T: SimdElement + Ord + Copy,
-    K: SimdInt + Ord + Copy,
-    O: SimdOrder<T, K, 2>,
-    const STRICT: usize
->(v: []mut T, lo: usize, hi: usize, piv: T, ord: O) usize
+const fn simd_partition_v2<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>, const STRICT: usize>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    piv: T,
+    ord: O,
+) usize
     requires lo <= hi && hi <= v.len()
     ensures |mid| lo <= mid && mid <= hi && v.view().len() == old(v.view()).len()
     ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
@@ -15674,45 +22765,480 @@ const fn simd_partition_v2<
     ensures |mid| STRICT == 0 ==> forall b in mid as int..hi as int { T::less(&piv, &v.view()[b]) }
     panics if false
 {
+    ghost let s0 = v.view();
+    seq_perm_refl(s0);
+    seq_eq_outside_refl(s0, lo as int, hi as int);
     if lo == hi {
         return lo;
     }
-    let base = v.ptr;
     let piv_k = ord.to_key(piv);
-    let first = unsafe base[lo];
-    let mut lt = lo;
-    let mut i = lo.wrapping_add(1);
-    while i < hi {
-        let x = unsafe base[i];
-        let xk = ord.to_key(x);
-        let is_left = if STRICT != 0 {
-            xk < piv_k
-        } else {
-            xk <= piv_k
-        } as usize;
-        unsafe base[i.wrapping_sub(1)] = unsafe base[lt];
-        unsafe base[lt] = x;
-        lt = lt.wrapping_add(is_left);
-        i = i.wrapping_add(1);
-    }
+    let pk0 = piv_k;
+    let first = unsafe v.ptr[lo];
     let fk = ord.to_key(first);
+    ord.key_lt(first, piv, fk, pk0);
+    ord.key_lt(piv, first, pk0, fk);
     let f_left = if STRICT != 0 {
-        fk < piv_k
+        fk < pk0
     } else {
-        fk <= piv_k
+        !(pk0 < fk)
     } as usize;
-    unsafe base[hi.wrapping_sub(1)] = unsafe base[lt];
-    unsafe base[lt] = first;
-    return lt.wrapping_add(f_left);
+    assert v.view().update(lo as int, first) == s0 by {};
+    let mut lt = lo;
+    let mut i = lo + 1;
+    while i < hi
+        invariant lo <= lt && lt < i && i <= hi && hi <= v.len()
+        invariant v.view().len() == s0.len() && piv_k == O::to_key_spec(piv)
+        invariant seq_eq_outside(v.view().update(i as int - 1, first), s0, lo as int, hi as int)
+        invariant seq_perm(v.view().update(i as int - 1, first), s0)
+        invariant STRICT != 0 ==> forall a in lo as int..lt as int { T::less(&v.view()[a], &piv) }
+        invariant STRICT != 0 ==> forall b in lt as int..i as int - 1 { !T::less(&v.view()[b], &piv) }
+        invariant STRICT == 0 ==> forall a in lo as int..lt as int { !T::less(&piv, &v.view()[a]) }
+        invariant STRICT == 0 ==> forall b in lt as int..i as int - 1 { T::less(&piv, &v.view()[b]) }
+        decreases hi - i
+    {
+        let x = unsafe v.ptr[i];
+        let xk = ord.to_key(x);
+        let pk = piv_k;
+        ord.key_lt(x, piv, xk, pk);
+        ord.key_lt(piv, x, pk, xk);
+        let is_left = if STRICT != 0 {
+            xk < pk
+        } else {
+            !(pk < xk)
+        } as usize;
+        ghost let sb = v.view();
+        unsafe v.ptr[i - 1] = unsafe v.ptr[lt];
+        unsafe v.ptr[lt] = x;
+
+        assert seq_perm(v.view().update(i as int, first), s0) && seq_eq_outside(
+            v.view().update(i as int, first),
+            s0,
+            lo as int,
+            hi as int,
+        ) by {
+            lomuto_step_perm(sb, v.view(), s0, lo as int, hi as int, lt as int, i as int, first);
+        };
+        lt += is_left;
+        i += 1;
+    }
+    ghost let sb_end = v.view();
+    unsafe v.ptr[hi - 1] = unsafe v.ptr[lt];
+    unsafe v.ptr[lt] = first;
+    assert seq_perm(v.view(), s0) && seq_eq_outside(v.view(), s0, lo as int, hi as int) by {
+        lomuto_end_perm(sb_end, v.view(), s0, lo as int, hi as int, lt as int, first);
+    };
+    return lt + f_left;
+}
+
+spec fn key_lt_val<K: Ord>(a: K, b: K) bool {
+    return K::less(&a, &b);
+}
+
+@opaque
+spec fn swap_idx(x: int, a: int, b: int) int {
+    return if x == a {
+        b
+    } else if x == b {
+        a
+    } else {
+        x
+    };
+}
+
+lemma swap_idx_inj(x: int, y: int, a: int, b: int)
+    requires x != y
+    ensures swap_idx(x, a, b) != swap_idx(y, a, b)
+{}
+
+lemma seq_swap_at<T>(s: Seq<T>, a: int, b: int, k: int)
+    requires 0 <= a && a < s.len() && 0 <= b && b < s.len() && 0 <= k && k < s.len()
+    ensures s.update(a, s[b]).update(b, s[a])[swap_idx(k, a, b)] == s[k]
+    ensures 0 <= swap_idx(k, a, b) && swap_idx(k, a, b) < s.len()
+    ensures swap_idx(k, a, b) == a == (k == b)
+    ensures swap_idx(k, a, b) == b == (k == a)
+    ensures k < a && k < b ==> swap_idx(k, a, b) == k
+{}
+
+lemma seq4_perm_s2<T>(s: Seq<T>, sa: Seq<T>, k2: int, k3: int)
+    requires s.len() == 4 && sa.len() == 4
+    requires k2 == 2 && k3 == 3 || k2 == 3 && k3 == 2
+    requires s[0] == sa[0] && s[1] == sa[1] && s[k2] == sa[2] && s[k3] == sa[3]
+    ensures seq_perm(sa, s)
+{
+    let s3 = s.update(2, s[k2]).update(k2, s[2]);
+    seq_perm_swap(s, 2, k2);
+    assert s3[0] == sa[0] && s3[1] == sa[1] && s3[2] == sa[2] && s3[3] == sa[3] by {};
+    let mut q: int = 0;
+    while q < 4
+        invariant 0 <= q && q <= 4
+        invariant forall i in 0..q { s3[i] == sa[i] }
+        decreases 4 - q
+    {
+        if q == 0 {
+            assert s3[0] == sa[0] by {};
+        } else if q == 1 {
+            assert s3[1] == sa[1] by {};
+        } else if q == 2 {
+            assert s3[2] == sa[2] by {};
+        } else {
+            assert s3[3] == sa[3] by {};
+        }
+        q += 1;
+    }
+    assert s3 == sa by {};
+    seq_perm_sym(s3, s);
+    seq_eq_sorted_perm_only(s, sa, s3);
+    seq_perm_sym(s, sa);
+}
+
+lemma seq4_perm_s1<T>(s: Seq<T>, sa: Seq<T>, j1: int, j2: int, j3: int)
+    requires s.len() == 4 && sa.len() == 4
+    requires 1 <= j1 && j1 < 4 && 1 <= j2 && j2 < 4 && 1 <= j3 && j3 < 4
+    requires j1 != j2 && j1 != j3 && j2 != j3
+    requires s[0] == sa[0] && s[j1] == sa[1] && s[j2] == sa[2] && s[j3] == sa[3]
+    ensures seq_perm(sa, s)
+{
+    let s2 = s.update(1, s[j1]).update(j1, s[1]);
+    seq_perm_swap(s, 1, j1);
+    let k2 = swap_idx(j2, 1, j1);
+    let k3 = swap_idx(j3, 1, j1);
+    seq_swap_at(s, 1, j1, 0);
+    seq_swap_at(s, 1, j1, j1);
+    seq_swap_at(s, 1, j1, j2);
+    seq_swap_at(s, 1, j1, j3);
+    swap_idx_inj(j2, 0, 1, j1);
+    swap_idx_inj(j3, 0, 1, j1);
+    swap_idx_inj(j2, j3, 1, j1);
+    assert (k2 == 2 && k3 == 3 || k2 == 3 && k3 == 2) && s2[0] == sa[0] && s2[1] == sa[1] && s2[k2] == sa[2] && s2[k3] == sa[3] by {};
+    seq4_perm_s2(s2, sa, k2, k3);
+    seq_perm_trans(sa, s2, s);
+}
+
+lemma simd_v4_perm_bij<T: SimdElement>(a: Simd<T, 4>, b: Simd<T, 4>, i0: int, i1: int, i2: int, i3: int)
+    requires 0 <= i0 && i0 < 4 && 0 <= i1 && i1 < 4 && 0 <= i2 && i2 < 4 && 0 <= i3 && i3 < 4
+    requires i0 != i1 && i0 != i2 && i0 != i3 && i1 != i2 && i1 != i3 && i2 != i3
+    requires a[0] == simd_seq(b)[i0] && a[1] == simd_seq(b)[i1] && a[2] == simd_seq(b)[i2] && a[3] == simd_seq(b)[i3]
+    ensures seq_perm(simd_seq(a), simd_seq(b))
+{
+    simd_seq_props(a);
+    simd_seq_props(b);
+    let sa = simd_seq(a);
+    let sb = simd_seq(b);
+    let s1 = sb.update(0, sb[i0]).update(i0, sb[0]);
+    seq_perm_swap(sb, 0, i0);
+    let j1 = swap_idx(i1, 0, i0);
+    let j2 = swap_idx(i2, 0, i0);
+    let j3 = swap_idx(i3, 0, i0);
+    seq_swap_at(sb, 0, i0, i0);
+    seq_swap_at(sb, 0, i0, i1);
+    seq_swap_at(sb, 0, i0, i2);
+    seq_swap_at(sb, 0, i0, i3);
+    swap_idx_inj(i1, i2, 0, i0);
+    swap_idx_inj(i1, i3, 0, i0);
+    swap_idx_inj(i2, i3, 0, i0);
+    assert 1 <= j1 && j1 < 4 && 1 <= j2 && j2 < 4 && 1 <= j3 && j3 < 4 && j1 != j2 && j1 != j3 && j2 != j3 by {};
+    assert s1[0] == sa[0] && s1[j1] == sa[1] && s1[j2] == sa[2] && s1[j3] == sa[3] by {};
+    seq4_perm_s1(s1, sa, j1, j2, j3);
+    seq_perm_trans(sa, s1, sb);
+}
+
+spec fn mask_lane_ok<T: SimdElement>(cur: Simd<T, 4>, m: Mask<4>, x: T, want: bool) bool {
+    return x == cur[0] && m.get(0) == want || x == cur[1] && m.get(1) == want || x == cur[2] && m.get(2) == want || x == cur[3] && m.get(
+        3,
+    ) == want;
+}
+
+lemma simd_part_mask_v4_done<T: SimdElement>(
+    cur: Simd<T, 4>,
+    m: Mask<4>,
+    vp: Simd<T, 4>,
+    lt: usize,
+    i0: int,
+    i1: int,
+    i2: int,
+    i3: int,
+)
+    requires lt <= 4
+    requires 0 <= i0 && i0 < 4 && 0 <= i1 && i1 < 4 && 0 <= i2 && i2 < 4 && 0 <= i3 && i3 < 4
+    requires i0 != i1 && i0 != i2 && i0 != i3 && i1 != i2 && i1 != i3 && i2 != i3
+    requires vp[0] == cur[i0 as usize] && vp[1] == cur[i1 as usize] && vp[2] == cur[i2 as usize] && vp[3] == cur[i3 as usize]
+    requires m.get(i0 as usize) == 0 < lt
+    requires m.get(i1 as usize) == 1 < lt
+    requires m.get(i2 as usize) == 2 < lt
+    requires m.get(i3 as usize) == 3 < lt
+    ensures simd_seq(vp).len() == 4
+    ensures seq_perm(simd_seq(vp), simd_seq(cur))
+    ensures mask_lane_ok(cur, m, vp[0], 0 < lt)
+    ensures mask_lane_ok(cur, m, vp[1], 1 < lt)
+    ensures mask_lane_ok(cur, m, vp[2], 2 < lt)
+    ensures mask_lane_ok(cur, m, vp[3], 3 < lt)
+{
+    simd_seq_props(cur);
+    simd_seq_props(vp);
+    simd_v4_perm_bij(vp, cur, i0, i1, i2, i3);
+}
+
+lemma simd_v4_part_range<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>, const STRICT: usize>(
+    vp: Simd<T, 4>,
+    lt: usize,
+    pk0: K,
+)
+    requires lt <= 4
+    requires STRICT != 0 ==> 0 < lt ==> key_lt_val(O::to_key_spec(vp[0]), pk0)
+    requires STRICT != 0 ==> 1 < lt ==> key_lt_val(O::to_key_spec(vp[1]), pk0)
+    requires STRICT != 0 ==> 2 < lt ==> key_lt_val(O::to_key_spec(vp[2]), pk0)
+    requires STRICT != 0 ==> 3 < lt ==> key_lt_val(O::to_key_spec(vp[3]), pk0)
+    requires STRICT != 0 ==> lt <= 0 ==> !key_lt_val(O::to_key_spec(vp[0]), pk0)
+    requires STRICT != 0 ==> lt <= 1 ==> !key_lt_val(O::to_key_spec(vp[1]), pk0)
+    requires STRICT != 0 ==> lt <= 2 ==> !key_lt_val(O::to_key_spec(vp[2]), pk0)
+    requires STRICT != 0 ==> lt <= 3 ==> !key_lt_val(O::to_key_spec(vp[3]), pk0)
+    requires STRICT == 0 ==> 0 < lt ==> !key_lt_val(pk0, O::to_key_spec(vp[0]))
+    requires STRICT == 0 ==> 1 < lt ==> !key_lt_val(pk0, O::to_key_spec(vp[1]))
+    requires STRICT == 0 ==> 2 < lt ==> !key_lt_val(pk0, O::to_key_spec(vp[2]))
+    requires STRICT == 0 ==> 3 < lt ==> !key_lt_val(pk0, O::to_key_spec(vp[3]))
+    requires STRICT == 0 ==> lt <= 0 ==> key_lt_val(pk0, O::to_key_spec(vp[0]))
+    requires STRICT == 0 ==> lt <= 1 ==> key_lt_val(pk0, O::to_key_spec(vp[1]))
+    requires STRICT == 0 ==> lt <= 2 ==> key_lt_val(pk0, O::to_key_spec(vp[2]))
+    requires STRICT == 0 ==> lt <= 3 ==> key_lt_val(pk0, O::to_key_spec(vp[3]))
+    ensures STRICT != 0 ==> forall i in 0..lt as int { key_lt_val(O::to_key_spec(simd_seq(vp)[i]), pk0) }
+    ensures STRICT != 0 ==> forall i in lt as int..4 { !key_lt_val(O::to_key_spec(simd_seq(vp)[i]), pk0) }
+    ensures STRICT == 0 ==> forall i in 0..lt as int { !key_lt_val(pk0, O::to_key_spec(simd_seq(vp)[i])) }
+    ensures STRICT == 0 ==> forall i in lt as int..4 { key_lt_val(pk0, O::to_key_spec(simd_seq(vp)[i])) }
+{
+    simd_seq_props(vp);
+    let svp = simd_seq(vp);
+    let mut q: int = 0;
+    while q < 4
+        invariant 0 <= q && q <= 4
+        invariant STRICT != 0 ==> forall i in 0..q { i < lt as int ==> key_lt_val(O::to_key_spec(svp[i]), pk0) }
+        invariant STRICT != 0 ==> forall i in 0..q { i >= lt as int ==> !key_lt_val(O::to_key_spec(svp[i]), pk0) }
+        invariant STRICT == 0 ==> forall i in 0..q { i < lt as int ==> !key_lt_val(pk0, O::to_key_spec(svp[i])) }
+        invariant STRICT == 0 ==> forall i in 0..q { i >= lt as int ==> key_lt_val(pk0, O::to_key_spec(svp[i])) }
+        decreases 4 - q
+    {
+        if q == 0 {
+            assert svp[0] == vp[0] by {};
+        } else if q == 1 {
+            assert svp[1] == vp[1] by {};
+        } else if q == 2 {
+            assert svp[2] == vp[2] by {};
+        } else {
+            assert svp[3] == vp[3] by {};
+        }
+        q += 1;
+    }
+}
+
+@always_inline
+const fn simd_part_mask_v4_32<T: SimdElement>(cur: Simd<T, 4>, m: Mask<4>) (Simd<T, 4>, usize)
+    ensures |res| res.1 <= 4
+    ensures |res| simd_seq(res.0).len() == 4
+    ensures |res| seq_perm(simd_seq(res.0), simd_seq(cur))
+    ensures |res| mask_lane_ok(cur, m, res.0[0], 0 < res.1)
+    ensures |res| mask_lane_ok(cur, m, res.0[1], 1 < res.1)
+    ensures |res| mask_lane_ok(cur, m, res.0[2], 2 < res.1)
+    ensures |res| mask_lane_ok(cur, m, res.0[3], 3 < res.1)
+    panics if false
+{
+    let bits = m.to_bits() as usize;
+    let lt = (unsafe SIMD_POP4[bits]) as usize;
+    let perm = unsafe load_unaligned::<u8, 16>((&SIMD_PERM4_32[0]) as *const u8 + bits.wrapping_mul(16));
+    let vp = swizzle_or_zero(cur.bitcast::<u8, 16>(), perm).bitcast::<T, 4>();
+
+    assert lt <= 4 && simd_seq(vp).len() == 4 && seq_perm(simd_seq(vp), simd_seq(cur)) && mask_lane_ok(
+        cur,
+        m,
+        vp[0],
+        0 < lt,
+    ) && mask_lane_ok(cur, m, vp[1], 1 < lt) && mask_lane_ok(cur, m, vp[2], 2 < lt) && mask_lane_ok(
+        cur,
+        m,
+        vp[3],
+        3 < lt,
+    ) by {
+        if bits < 8 {
+            if bits < 4 {
+                if bits < 2 {
+                    if bits == 0 {
+                        simd_part_mask_v4_done(cur, m, vp, lt, 0, 1, 2, 3);
+                    } else {
+                        simd_part_mask_v4_done(cur, m, vp, lt, 0, 1, 2, 3);
+                    }
+                } else if bits == 2 {
+                    simd_part_mask_v4_done(cur, m, vp, lt, 1, 0, 2, 3);
+                } else {
+                    simd_part_mask_v4_done(cur, m, vp, lt, 0, 1, 2, 3);
+                }
+            } else if bits < 6 {
+                if bits == 4 {
+                    simd_part_mask_v4_done(cur, m, vp, lt, 2, 0, 1, 3);
+                } else {
+                    simd_part_mask_v4_done(cur, m, vp, lt, 0, 2, 1, 3);
+                }
+            } else if bits == 6 {
+                simd_part_mask_v4_done(cur, m, vp, lt, 1, 2, 0, 3);
+            } else {
+                simd_part_mask_v4_done(cur, m, vp, lt, 0, 1, 2, 3);
+            }
+        } else if bits < 12 {
+            if bits < 10 {
+                if bits == 8 {
+                    simd_part_mask_v4_done(cur, m, vp, lt, 3, 0, 1, 2);
+                } else {
+                    simd_part_mask_v4_done(cur, m, vp, lt, 0, 3, 1, 2);
+                }
+            } else if bits == 10 {
+                simd_part_mask_v4_done(cur, m, vp, lt, 1, 3, 0, 2);
+            } else {
+                simd_part_mask_v4_done(cur, m, vp, lt, 0, 1, 3, 2);
+            }
+        } else if bits < 14 {
+            if bits == 12 {
+                simd_part_mask_v4_done(cur, m, vp, lt, 2, 3, 0, 1);
+            } else {
+                simd_part_mask_v4_done(cur, m, vp, lt, 0, 2, 3, 1);
+            }
+        } else if bits == 14 {
+            simd_part_mask_v4_done(cur, m, vp, lt, 1, 2, 3, 0);
+        } else {
+            simd_part_mask_v4_done(cur, m, vp, lt, 0, 1, 2, 3);
+        }
+    };
+    return (vp, lt);
+}
+
+@always_inline
+const fn simd_part_mask_v4_16<T: SimdInt>(cur: Simd<T, 4>, m: Mask<4>) (Simd<T, 4>, usize)
+    ensures |res| res.1 <= 4
+    ensures |res| simd_seq(res.0).len() == 4
+    ensures |res| seq_perm(simd_seq(res.0), simd_seq(cur))
+    ensures |res| mask_lane_ok(cur, m, res.0[0], 0 < res.1)
+    ensures |res| mask_lane_ok(cur, m, res.0[1], 1 < res.1)
+    ensures |res| mask_lane_ok(cur, m, res.0[2], 2 < res.1)
+    ensures |res| mask_lane_ok(cur, m, res.0[3], 3 < res.1)
+    panics if false
+{
+    let bits = m.to_bits() as usize;
+    let lt = (unsafe SIMD_POP4[bits]) as usize;
+    let perm = unsafe load_unaligned::<u8, 8>((&SIMD_PERM4_16[0]) as *const u8 + bits.wrapping_mul(8));
+    let vp = swizzle_or_zero(cur.bitcast::<u8, 8>(), perm).bitcast::<T, 4>();
+
+    assert lt <= 4 && simd_seq(vp).len() == 4 && seq_perm(simd_seq(vp), simd_seq(cur)) && mask_lane_ok(
+        cur,
+        m,
+        vp[0],
+        0 < lt,
+    ) && mask_lane_ok(cur, m, vp[1], 1 < lt) && mask_lane_ok(cur, m, vp[2], 2 < lt) && mask_lane_ok(
+        cur,
+        m,
+        vp[3],
+        3 < lt,
+    ) by {
+        if bits < 8 {
+            if bits < 4 {
+                if bits < 2 {
+                    if bits == 0 {
+                        simd_part_mask_v4_done(cur, m, vp, lt, 0, 1, 2, 3);
+                    } else {
+                        simd_part_mask_v4_done(cur, m, vp, lt, 0, 1, 2, 3);
+                    }
+                } else if bits == 2 {
+                    simd_part_mask_v4_done(cur, m, vp, lt, 1, 0, 2, 3);
+                } else {
+                    simd_part_mask_v4_done(cur, m, vp, lt, 0, 1, 2, 3);
+                }
+            } else if bits < 6 {
+                if bits == 4 {
+                    simd_part_mask_v4_done(cur, m, vp, lt, 2, 0, 1, 3);
+                } else {
+                    simd_part_mask_v4_done(cur, m, vp, lt, 0, 2, 1, 3);
+                }
+            } else if bits == 6 {
+                simd_part_mask_v4_done(cur, m, vp, lt, 1, 2, 0, 3);
+            } else {
+                simd_part_mask_v4_done(cur, m, vp, lt, 0, 1, 2, 3);
+            }
+        } else if bits < 12 {
+            if bits < 10 {
+                if bits == 8 {
+                    simd_part_mask_v4_done(cur, m, vp, lt, 3, 0, 1, 2);
+                } else {
+                    simd_part_mask_v4_done(cur, m, vp, lt, 0, 3, 1, 2);
+                }
+            } else if bits == 10 {
+                simd_part_mask_v4_done(cur, m, vp, lt, 1, 3, 0, 2);
+            } else {
+                simd_part_mask_v4_done(cur, m, vp, lt, 0, 1, 3, 2);
+            }
+        } else if bits < 14 {
+            if bits == 12 {
+                simd_part_mask_v4_done(cur, m, vp, lt, 2, 3, 0, 1);
+            } else {
+                simd_part_mask_v4_done(cur, m, vp, lt, 0, 2, 3, 1);
+            }
+        } else if bits == 14 {
+            simd_part_mask_v4_done(cur, m, vp, lt, 1, 2, 3, 0);
+        } else {
+            simd_part_mask_v4_done(cur, m, vp, lt, 0, 1, 2, 3);
+        }
+    };
+    return (vp, lt);
+}
+
+interface SimdPartMask4<T: SimdElement> {
+    const fn part_mask(cur: Simd<T, 4>, m: Mask<4>) (Simd<T, 4>, usize)
+        ensures |res| res.1 <= 4
+        ensures |res| simd_seq(res.0).len() == 4
+        ensures |res| seq_perm(simd_seq(res.0), simd_seq(cur))
+        ensures |res| mask_lane_ok(cur, m, res.0[0], 0 < res.1)
+        ensures |res| mask_lane_ok(cur, m, res.0[1], 1 < res.1)
+        ensures |res| mask_lane_ok(cur, m, res.0[2], 2 < res.1)
+        ensures |res| mask_lane_ok(cur, m, res.0[3], 3 < res.1)
+        panics if false;
+}
+
+struct SimdPartMask32 {}
+
+extend<T: SimdElement> SimdPartMask32 as SimdPartMask4<T> {
+    @always_inline
+    pub const fn part_mask(cur: Simd<T, 4>, m: Mask<4>) (Simd<T, 4>, usize) {
+        return simd_part_mask_v4_32(cur, m);
+    }
+}
+
+struct SimdPartMask16 {}
+
+extend<T: SimdInt> SimdPartMask16 as SimdPartMask4<T> {
+    @always_inline
+    pub const fn part_mask(cur: Simd<T, 4>, m: Mask<4>) (Simd<T, 4>, usize) {
+        return simd_part_mask_v4_16(cur, m);
+    }
 }
 
 @always_inline
 const fn simd_part_one_v4<
     T: SimdElement + Ord + Copy,
-    K: SimdInt + Ord + Copy,
+    K: SimdMax,
     O: SimdOrder<T, K, 4>,
+    M: SimdPartMask4<T>,
     const STRICT: usize
 >(cur: Simd<T, 4>, pv_key: Simd<K, 4>, ord: O) (Simd<T, 4>, usize)
+    requires pv_key[1] == pv_key[0] && pv_key[2] == pv_key[0] && pv_key[3] == pv_key[0]
+    ensures |res| res.1 <= 4
+    ensures |res| simd_seq(res.0).len() == 4
+    ensures |res| seq_perm(simd_seq(res.0), simd_seq(cur))
+    ensures |res| STRICT != 0 ==> forall i in 0..res.1 as int {
+        key_lt_val(O::to_key_spec(simd_seq(res.0)[i]), pv_key[0])
+    }
+    ensures |res| STRICT != 0 ==> forall i in res.1 as int..4 {
+        !key_lt_val(O::to_key_spec(simd_seq(res.0)[i]), pv_key[0])
+    }
+    ensures |res| STRICT == 0 ==> forall i in 0..res.1 as int {
+        !key_lt_val(pv_key[0], O::to_key_spec(simd_seq(res.0)[i]))
+    }
+    ensures |res| STRICT == 0 ==> forall i in res.1 as int..4 {
+        key_lt_val(pv_key[0], O::to_key_spec(simd_seq(res.0)[i]))
+    }
     panics if false
 {
     let ck = ord.v_to_key(cur);
@@ -15721,18 +23247,2406 @@ const fn simd_part_one_v4<
     } else {
         ck.less_equal(pv_key)
     };
-    let bits = m.to_bits() as usize;
-    let lt = (unsafe SIMD_POP4[bits]) as usize;
-    let perm = unsafe load_unaligned::<u8, 16>((&SIMD_PERM4_32[0]) as *const u8 + bits.wrapping_mul(16));
-    let vp = swizzle_or_zero(cur.bitcast::<u8, 16>(), perm).bitcast::<T, 4>();
+    let (vp, lt) = M::part_mask(cur, m);
+    simd_v4_part_range::<T, K, O, STRICT>(vp, lt, pv_key[0]);
     return (vp, lt);
 }
 
-@trusted
+spec fn part_left<T: Ord>(x: T, piv: T, strict: usize) bool {
+    return if strict != 0 {
+        T::less(&x, &piv)
+    } else {
+        !T::less(&piv, &x)
+    };
+}
+
+spec fn part_bag<T>(s: Seq<T>, lo: int, wl: int, rl: int, rr: int, wr: int, hi: int, buf: Seq<T>) Seq<T>
+    requires 0 <= lo && lo <= wl && wl <= rl && rl <= rr && rr <= wr && wr <= hi && hi <= s.len()
+{
+    return s.subrange(lo, wl).concat(s.subrange(rl, rr)).concat(buf).concat(s.subrange(wr, hi));
+}
+
+lemma simd_v4_key_to_part_left<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>, const STRICT: usize>(
+    vp: Simd<T, 4>,
+    lt: usize,
+    piv: T,
+    pk0: K,
+    ord: O,
+)
+    requires lt <= 4 && pk0 == O::to_key_spec(piv)
+    requires STRICT != 0 ==> forall i in 0..lt as int { key_lt_val(O::to_key_spec(simd_seq(vp)[i]), pk0) }
+    requires STRICT != 0 ==> forall i in lt as int..4 { !key_lt_val(O::to_key_spec(simd_seq(vp)[i]), pk0) }
+    requires STRICT == 0 ==> forall i in 0..lt as int { !key_lt_val(pk0, O::to_key_spec(simd_seq(vp)[i])) }
+    requires STRICT == 0 ==> forall i in lt as int..4 { key_lt_val(pk0, O::to_key_spec(simd_seq(vp)[i])) }
+    ensures forall i in 0..lt as int { part_left(simd_seq(vp)[i], piv, STRICT) }
+    ensures forall i in lt as int..4 { !part_left(simd_seq(vp)[i], piv, STRICT) }
+{
+    simd_seq_props(vp);
+    let svp = simd_seq(vp);
+    let mut i: int = 0;
+    while i < 4
+        invariant 0 <= i && i <= 4
+        invariant forall q in 0..i { q < lt as int ==> part_left(svp[q], piv, STRICT) }
+        invariant forall q in 0..i { q >= lt as int ==> !part_left(svp[q], piv, STRICT) }
+        decreases 4 - i
+    {
+        let xi = svp[i];
+        let ki = O::to_key_spec(xi);
+        ord.key_lt(xi, piv, ki, pk0);
+        ord.key_lt(piv, xi, pk0, ki);
+        i += 1;
+    }
+}
+
+lemma seq_count_subrange_split<T>(s: Seq<T>, a: int, b: int, c: int, x: T)
+    requires 0 <= a && a <= b && b <= c && c <= s.len()
+    ensures seq_count(s.subrange(a, c), x) == seq_count(s.subrange(a, b), x) + seq_count(s.subrange(b, c), x)
+{
+    let ab = s.subrange(a, b);
+    let bc = s.subrange(b, c);
+    let ac = s.subrange(a, c);
+    assert ac == ab.concat(bc) by {};
+    seq_count_eq(ac, ab.concat(bc), x);
+    seq_count_concat(ab, bc, x);
+}
+
+lemma seq_count_part_bag<T>(s: Seq<T>, lo: int, wl: int, rl: int, rr: int, wr: int, hi: int, buf: Seq<T>, x: T)
+    requires 0 <= lo && lo <= wl && wl <= rl && rl <= rr && rr <= wr && wr <= hi && hi <= s.len()
+    ensures seq_count(part_bag(s, lo, wl, rl, rr, wr, hi, buf), x) == seq_count(s.subrange(lo, wl), x) + seq_count(
+        s.subrange(rl, rr),
+        x,
+    ) + seq_count(buf, x) + seq_count(s.subrange(wr, hi), x)
+{
+    let a = s.subrange(lo, wl);
+    let b = s.subrange(rl, rr);
+    let d = s.subrange(wr, hi);
+    seq_count_concat(a.concat(b).concat(buf), d, x);
+    seq_count_concat(a.concat(b), buf, x);
+    seq_count_concat(a, b, x);
+}
+
+lemma part_bag_len<T>(s: Seq<T>, lo: int, wl: int, rl: int, rr: int, wr: int, hi: int, buf: Seq<T>)
+    requires 0 <= lo && lo <= wl && wl <= rl && rl <= rr && rr <= wr && wr <= hi && hi <= s.len()
+    ensures part_bag(s, lo, wl, rl, rr, wr, hi, buf).len() == wl - lo + (rr - rl) + buf.len() + (hi - wr)
+{}
+
+lemma simd_seq4_eq_subrange<T: SimdElement>(s: Seq<T>, off: int, r: Simd<T, 4>)
+    requires 0 <= off && off + 4 <= s.len()
+    requires s[off] == r[0] && s[off + 1] == r[1] && s[off + 2] == r[2] && s[off + 3] == r[3]
+    ensures simd_seq(r) == s.subrange(off, off + 4)
+{
+    simd_seq_props(r);
+    let q = Seq::<T>::empty().push(r[0]).push(r[1]).push(r[2]).push(r[3]);
+    assert simd_seq(r) == q by {};
+    assert s.subrange(off, off + 4) == q by {};
+}
+
+lemma seq_perm_from_eq_outside_sub<T>(s1: Seq<T>, s0: Seq<T>, lo: int, hi: int)
+    requires 0 <= lo && lo <= hi && hi <= s0.len() && s1.len() == s0.len()
+    requires seq_eq_outside(s1, s0, lo, hi)
+    requires seq_perm(s1.subrange(lo, hi), s0.subrange(lo, hi))
+    ensures seq_perm(s1, s0)
+{
+    assert s1.take(lo) == s0.take(lo) by {};
+    assert s1.skip(hi) == s0.skip(hi) by {};
+    assert s1 == s1.take(lo).concat(s1.subrange(lo, hi)).concat(s1.skip(hi)) by {};
+    assert s0 == s0.take(lo).concat(s0.subrange(lo, hi)).concat(s0.skip(hi)) by {};
+    seq_perm_refl(s0.take(lo));
+    seq_perm_refl(s0.skip(hi));
+    seq_perm_concat(s1.take(lo), s1.subrange(lo, hi), s0.take(lo), s0.subrange(lo, hi));
+    seq_perm_concat(
+        s1.take(lo).concat(s1.subrange(lo, hi)),
+        s1.skip(hi),
+        s0.take(lo).concat(s0.subrange(lo, hi)),
+        s0.skip(hi),
+    );
+}
+
+lemma seq_eq_at<T>(a: Seq<T>, b: Seq<T>, i: int)
+    requires a == b && 0 <= i && i < a.len()
+    ensures a[i] == b[i]
+{}
+
+lemma part_left_extend_left<T: Ord, const STRICT: usize>(
+    sb: Seq<T>,
+    sn: Seq<T>,
+    vp_s: Seq<T>,
+    lo: int,
+    wl: int,
+    lt: int,
+    piv: T,
+)
+    requires 0 <= lo && lo <= wl && 0 <= lt && wl + lt <= sn.len() && sb.len() == sn.len() && lt <= vp_s.len()
+    requires sn.subrange(lo, wl) == sb.subrange(lo, wl)
+    requires sn.subrange(wl, wl + lt) == vp_s.take(lt)
+    requires forall a in lo..wl { part_left(sb[a], piv, STRICT) }
+    requires forall i in 0..lt { part_left(vp_s[i], piv, STRICT) }
+    ensures forall a in lo..wl + lt { part_left(sn[a], piv, STRICT) }
+{
+    let mut k: int = lo;
+    while k < wl + lt
+        invariant lo <= k && k <= wl + lt
+        invariant forall a in lo..k { part_left(sn[a], piv, STRICT) }
+        decreases wl + lt - k
+    {
+        if k < wl {
+            seq_eq_at(sn.subrange(lo, wl), sb.subrange(lo, wl), k - lo);
+        } else {
+            seq_eq_at(sn.subrange(wl, wl + lt), vp_s.take(lt), k - wl);
+        }
+        k += 1;
+    }
+}
+
+lemma part_left_extend_right<T: Ord, const STRICT: usize>(
+    sb: Seq<T>,
+    sn: Seq<T>,
+    vp_s: Seq<T>,
+    wr: int,
+    hi: int,
+    lt: int,
+    piv: T,
+)
+    requires 0 <= lt && lt <= vp_s.len() && vp_s.len() - lt <= wr && wr <= hi && hi <= sn.len() && sb.len() == sn.len()
+    requires sn.subrange(wr, hi) == sb.subrange(wr, hi)
+    requires sn.subrange(wr - (vp_s.len() - lt), wr) == vp_s.skip(lt)
+    requires forall b in wr..hi { !part_left(sb[b], piv, STRICT) }
+    requires forall i in lt..vp_s.len() as int { !part_left(vp_s[i], piv, STRICT) }
+    ensures forall b in wr - (vp_s.len() - lt)..hi { !part_left(sn[b], piv, STRICT) }
+{
+    let wr2 = wr - (vp_s.len() - lt);
+    let mut k: int = wr2;
+    while k < hi
+        invariant wr2 <= k && k <= hi
+        invariant forall b in wr2..k { !part_left(sn[b], piv, STRICT) }
+        decreases hi - k
+    {
+        if k < wr {
+            seq_eq_at(sn.subrange(wr2, wr), vp_s.skip(lt), k - wr2);
+        } else {
+            seq_eq_at(sn.subrange(wr, hi), sb.subrange(wr, hi), k - wr);
+        }
+        k += 1;
+    }
+}
+
+lemma part_left_extend_same<T: Ord, const STRICT: usize>(sn: Seq<T>, vp_s: Seq<T>, lo: int, wl: int, lt: int, piv: T)
+    requires 0 <= lo && lo <= wl && 0 <= lt && wl + lt <= sn.len() && lt <= vp_s.len()
+    requires sn.subrange(wl, wl + lt) == vp_s.take(lt)
+    requires forall a in lo..wl { part_left(sn[a], piv, STRICT) }
+    requires forall i in 0..lt { part_left(vp_s[i], piv, STRICT) }
+    ensures forall a in lo..wl + lt { part_left(sn[a], piv, STRICT) }
+{
+    part_left_extend_left::<T, STRICT>(sn, sn, vp_s, lo, wl, lt, piv);
+}
+
+lemma part_left_extend_right_same<T: Ord, const STRICT: usize>(
+    sn: Seq<T>,
+    vp_s: Seq<T>,
+    wr: int,
+    hi: int,
+    lt: int,
+    piv: T,
+)
+    requires 0 <= lt && lt <= vp_s.len() && vp_s.len() - lt <= wr && wr <= hi && hi <= sn.len()
+    requires sn.subrange(wr - (vp_s.len() - lt), wr) == vp_s.skip(lt)
+    requires forall b in wr..hi { !part_left(sn[b], piv, STRICT) }
+    requires forall i in lt..vp_s.len() as int { !part_left(vp_s[i], piv, STRICT) }
+    ensures forall b in wr - (vp_s.len() - lt)..hi { !part_left(sn[b], piv, STRICT) }
+{
+    part_left_extend_right::<T, STRICT>(sn, sn, vp_s, wr, hi, lt, piv);
+}
+
+lemma part_left_unpack<T: Ord, const STRICT: usize>(sn: Seq<T>, lo: int, mid: int, hi: int, piv: T)
+    requires 0 <= lo && lo <= mid && mid <= hi && hi <= sn.len()
+    requires forall a in lo..mid { part_left(sn[a], piv, STRICT) }
+    requires forall b in mid..hi { !part_left(sn[b], piv, STRICT) }
+    ensures STRICT != 0 ==> forall a in lo..mid { T::less(&sn[a], &piv) }
+    ensures STRICT != 0 ==> forall b in mid..hi { !T::less(&sn[b], &piv) }
+    ensures STRICT == 0 ==> forall a in lo..mid { !T::less(&piv, &sn[a]) }
+    ensures STRICT == 0 ==> forall b in mid..hi { T::less(&piv, &sn[b]) }
+{}
+
+lemma seq_subrange_eq_outside<T>(a: Seq<T>, b: Seq<T>, wl: int, wr: int, p: int, q: int)
+    requires a.len() == b.len() && 0 <= wl && wl <= wr && wr <= a.len()
+    requires 0 <= p && p <= q && q <= a.len() && (q <= wl || wr <= p)
+    requires seq_eq_outside(a, b, wl, wr)
+    ensures a.subrange(p, q) == b.subrange(p, q)
+{}
+
+lemma seq_subrange_eq_mid<T>(a: Seq<T>, b: Seq<T>, m0: int, m1: int, p: int, q: int)
+    requires a.len() == b.len() && 0 <= m0 && m0 <= p && p <= q && q <= m1 && m1 <= a.len()
+    requires forall k in m0..m1 { a[k] == b[k] }
+    ensures a.subrange(p, q) == b.subrange(p, q)
+{}
+
+lemma seq_subrange_take_eq<T>(s: Seq<T>, v: Seq<T>, start: int, k: int)
+    requires 0 <= start && start + 4 <= s.len() && v.len() == 4 && 0 <= k && k <= 4
+    requires s.subrange(start, start + 4) == v
+    ensures s.subrange(start, start + k) == v.take(k)
+{}
+
+lemma seq_subrange_skip_eq<T>(s: Seq<T>, v: Seq<T>, end: int, k: int)
+    requires 0 <= end - 4 && end <= s.len() && v.len() == 4 && 0 <= k && k <= 4
+    requires s.subrange(end - 4, end) == v
+    ensures s.subrange(end - (4 - k), end) == v.skip(k)
+{}
+
+lemma seq_concat4_subrange<T>(s: Seq<T>, off: int, a: Seq<T>, b: Seq<T>, c: Seq<T>, d: Seq<T>)
+    requires 0 <= off && off + 16 <= s.len()
+    requires a == s.subrange(off, off + 4)
+    requires b == s.subrange(off + 4, off + 8)
+    requires c == s.subrange(off + 8, off + 12)
+    requires d == s.subrange(off + 12, off + 16)
+    ensures a.concat(b).concat(c).concat(d) == s.subrange(off, off + 16)
+{
+    assert a.concat(b) == s.subrange(off, off + 8) by {};
+    assert a.concat(b).concat(c) == s.subrange(off, off + 12) by {};
+}
+
+lemma seq_concat8_chunk<T>(
+    a0: Seq<T>,
+    a1: Seq<T>,
+    a2: Seq<T>,
+    a3: Seq<T>,
+    b0: Seq<T>,
+    b1: Seq<T>,
+    b2: Seq<T>,
+    b3: Seq<T>,
+    buf: Seq<T>,
+    i: int,
+)
+    requires a0.len() == 4 && a1.len() == 4 && a2.len() == 4 && a3.len() == 4
+    requires b0.len() == 4 && b1.len() == 4 && b2.len() == 4 && b3.len() == 4
+    requires buf == a0.concat(a1).concat(a2).concat(a3).concat(b0.concat(b1).concat(b2).concat(b3))
+    requires 0 <= i && i <= 7
+    ensures i == 0 ==> a0 == buf.skip(0).take(4)
+    ensures i == 1 ==> a1 == buf.skip(4).take(4)
+    ensures i == 2 ==> a2 == buf.skip(8).take(4)
+    ensures i == 3 ==> a3 == buf.skip(12).take(4)
+    ensures i == 4 ==> b0 == buf.skip(16).take(4)
+    ensures i == 5 ==> b1 == buf.skip(20).take(4)
+    ensures i == 6 ==> b2 == buf.skip(24).take(4)
+    ensures i == 7 ==> b3 == buf.skip(28)
+{
+    let a01 = a0.concat(a1);
+    let a012 = a01.concat(a2);
+    let bl = a012.concat(a3);
+    let b01 = b0.concat(b1);
+    let b012 = b01.concat(b2);
+    let br = b012.concat(b3);
+    assert buf == bl.concat(br) && bl.len() == 16 && br.len() == 16 by {};
+    if i == 0 {
+        assert buf.skip(0).take(4) == a0 by {};
+    } else if i == 1 {
+        assert buf.skip(4).take(4) == a1 by {};
+    } else if i == 2 {
+        assert buf.skip(8).take(4) == a2 by {};
+    } else if i == 3 {
+        assert buf.skip(12).take(4) == a3 by {};
+    } else if i == 4 {
+        assert buf.skip(16).take(4) == b0 by {};
+    } else if i == 5 {
+        assert buf.skip(20).take(4) == b1 by {};
+    } else if i == 6 {
+        assert buf.skip(24).take(4) == b2 by {};
+    } else {
+        assert buf.skip(28) == b3 by {};
+    }
+}
+
+lemma buf8_chunk_eq<T: SimdElement>(bufs: [Simd<T, 4>; 7], r3: Simd<T, 4>, buf: Seq<T>, i: usize)
+    requires buf == simd_seq(bufs[0]).concat(simd_seq(bufs[1])).concat(simd_seq(bufs[2])).concat(simd_seq(bufs[3])).concat(
+        simd_seq(bufs[4]).concat(simd_seq(bufs[5])).concat(simd_seq(bufs[6])).concat(simd_seq(r3)),
+    )
+    requires i <= 7
+    ensures i < 7 ==> simd_seq(bufs[i]) == buf.skip(4 * i as int).take(4)
+    ensures i == 7 ==> simd_seq(r3) == buf.skip(28)
+{
+    simd_seq_props(bufs[0]);
+    simd_seq_props(bufs[1]);
+    simd_seq_props(bufs[2]);
+    simd_seq_props(bufs[3]);
+    simd_seq_props(bufs[4]);
+    simd_seq_props(bufs[5]);
+    simd_seq_props(bufs[6]);
+    simd_seq_props(r3);
+    seq_concat8_chunk(
+        simd_seq(bufs[0]),
+        simd_seq(bufs[1]),
+        simd_seq(bufs[2]),
+        simd_seq(bufs[3]),
+        simd_seq(bufs[4]),
+        simd_seq(bufs[5]),
+        simd_seq(bufs[6]),
+        simd_seq(r3),
+        buf,
+        i as int,
+    );
+}
+
+lemma seq_count_vp4<T>(v: Seq<T>, c: Seq<T>, lt: int, x: T)
+    requires v.len() == 4 && 0 <= lt && lt <= 4 && seq_perm(v, c)
+    ensures seq_count(v.take(lt), x) + seq_count(v.skip(lt), x) == seq_count(c, x)
+{
+    seq_count_subrange_split(v, 0, lt, 4, x);
+    seq_count_eq(v.subrange(0, 4), v, x);
+    seq_count_eq(v.subrange(0, lt), v.take(lt), x);
+    seq_count_eq(v.subrange(lt, 4), v.skip(lt), x);
+    seq_perm_count(v, c, x);
+}
+
+lemma part_bag_empty_mid_perm<T>(
+    s: Seq<T>,
+    target: Seq<T>,
+    lo: int,
+    wl: int,
+    rl: int,
+    rr: int,
+    wr: int,
+    hi: int,
+    buf: Seq<T>,
+)
+    requires 0 <= lo && lo <= wl && wl <= rl && rl == rr && rr <= wr && wr <= hi && hi <= s.len()
+    requires seq_perm(part_bag(s, lo, wl, rl, rr, wr, hi, buf), target)
+    ensures seq_perm(part_bag(s, lo, wl, wl, wl, wr, hi, buf), target)
+{
+    assert s.subrange(wl, wl) == s.subrange(rl, rr) by {};
+    assert part_bag(s, lo, wl, wl, wl, wr, hi, buf) == part_bag(s, lo, wl, rl, rr, wr, hi, buf) by {};
+    seq_eq_sorted_perm_only(target, part_bag(s, lo, wl, wl, wl, wr, hi, buf), part_bag(s, lo, wl, rl, rr, wr, hi, buf));
+    seq_perm_sym(target, part_bag(s, lo, wl, wl, wl, wr, hi, buf));
+}
+
+lemma part_bag_buf_skip_perm<T>(s: Seq<T>, target: Seq<T>, lo: int, wl: int, wr: int, hi: int, buf: Seq<T>, i: int)
+    requires 0 <= lo && lo <= wl && wl <= wr && wr <= hi && hi <= s.len()
+    requires 0 <= i && 4 * (i + 1) <= buf.len()
+    requires seq_perm(part_bag(s, lo, wl, wl, wl, wr, hi, buf.skip(4 * i).skip(4)), target)
+    ensures seq_perm(part_bag(s, lo, wl, wl, wl, wr, hi, buf.skip(4 * (i + 1))), target)
+{
+    assert buf.skip(4 * (i + 1)) == buf.skip(4 * i).skip(4) by {};
+
+    assert part_bag(s, lo, wl, wl, wl, wr, hi, buf.skip(4 * (i + 1))) == part_bag(
+        s,
+        lo,
+        wl,
+        wl,
+        wl,
+        wr,
+        hi,
+        buf.skip(4 * i).skip(4),
+    ) by {};
+    seq_eq_sorted_perm_only(
+        target,
+        part_bag(s, lo, wl, wl, wl, wr, hi, buf.skip(4 * (i + 1))),
+        part_bag(s, lo, wl, wl, wl, wr, hi, buf.skip(4 * i).skip(4)),
+    );
+    seq_perm_sym(target, part_bag(s, lo, wl, wl, wl, wr, hi, buf.skip(4 * (i + 1))));
+}
+
+lemma seq_update2_props<T>(sb: Seq<T>, sn: Seq<T>, wl: int, wr: int, xv: T)
+    requires 0 <= wl && wl + 2 <= wr && wr <= sb.len()
+    requires sn == sb.update(wl, xv).update(wr - 1, xv)
+    ensures sn.len() == sb.len()
+    ensures seq_eq_outside(sn, sb, wl, wr)
+    ensures forall k in wl + 1..wr - 1 { sn[k] == sb[k] }
+    ensures sn[wl] == xv && sn[wr - 1] == xv
+    ensures sn.subrange(wl, wl + 1) == Seq::<T>::empty().push(xv)
+    ensures sn.subrange(wr - 1, wr) == Seq::<T>::empty().push(xv)
+{
+    assert sn.subrange(wl, wl + 1) == Seq::<T>::empty().push(xv) by {};
+    assert sn.subrange(wr - 1, wr) == Seq::<T>::empty().push(xv) by {};
+}
+
+lemma part_bag_init<T>(s: Seq<T>, lo: int, hi: int, k: int, buf: Seq<T>)
+    requires 0 <= lo && 0 <= k && lo + 2 * k <= hi && hi <= s.len()
+    requires buf == s.subrange(lo, lo + k).concat(s.subrange(hi - k, hi))
+    ensures seq_perm(part_bag(s, lo, lo, lo + k, hi - k, hi, hi, buf), s.subrange(lo, hi))
+{
+    let bag = part_bag(s, lo, lo, lo + k, hi - k, hi, hi, buf);
+    let full = s.subrange(lo, hi);
+    part_bag_len(s, lo, lo, lo + k, hi - k, hi, hi, buf);
+    let n = bag.len() as int;
+    let mut i: int = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant forall q in 0..i {
+            seq_count(bag, bag[q]) == seq_count(full, bag[q]) && seq_count(bag, full[q]) == seq_count(full, full[q])
+        }
+        decreases n - i
+    {
+        let x = bag[i];
+        seq_count_part_bag(s, lo, lo, lo + k, hi - k, hi, hi, buf, x);
+        seq_count_eq(buf, s.subrange(lo, lo + k).concat(s.subrange(hi - k, hi)), x);
+        seq_count_concat(s.subrange(lo, lo + k), s.subrange(hi - k, hi), x);
+        seq_count_subrange_split(s, lo, lo + k, hi, x);
+        seq_count_subrange_split(s, lo + k, hi - k, hi, x);
+        let y = full[i];
+        seq_count_part_bag(s, lo, lo, lo + k, hi - k, hi, hi, buf, y);
+        seq_count_eq(buf, s.subrange(lo, lo + k).concat(s.subrange(hi - k, hi)), y);
+        seq_count_concat(s.subrange(lo, lo + k), s.subrange(hi - k, hi), y);
+        seq_count_subrange_split(s, lo, lo + k, hi, y);
+        seq_count_subrange_split(s, lo + k, hi - k, hi, y);
+        i += 1;
+    }
+    seq_perm_intro(bag, full);
+}
+
+@always_inline
+const fn simd_load_v4_at<T: SimdElement + Copy>(v: []mut T, off: usize) Simd<T, 4>
+    requires off <= v.len() && 4 <= v.len() - off
+    ensures |r| simd_seq(r).len() == 4
+    ensures |r| simd_seq(r) == v.view().subrange(off as int, off as int + 4)
+    panics if false
+{
+    let r = unsafe load_unaligned::<T, 4>(v.ptr + off);
+    simd_seq4_eq_subrange(v.view(), off as int, r);
+    return r;
+}
+
+@always_inline
+const fn simd_double_store_1<T: Copy>(v: []mut T, wl: usize, wr: usize, x: T)
+    requires wl <= wr && wr <= v.len() && wr - wl >= 2
+    ensures v.view().len() == old(v.view()).len()
+    ensures v.view() == old(v.view()).update(wl as int, x).update(wr as int - 1, x)
+    panics if false
+{
+    unsafe v.ptr[wl] = x;
+    unsafe v.ptr[wr - 1] = x;
+}
+
+@always_inline
+const fn simd_double_store_v4<T: SimdElement + Copy>(v: []mut T, wl: usize, wr: usize, vp: Simd<T, 4>)
+    requires wl <= wr && wr <= v.len() && wr - wl >= 8
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), wl as int, wr as int)
+    ensures forall k in wl as int + 4..wr as int - 4 { v.view()[k] == old(v.view())[k] }
+    ensures v.view().subrange(wl as int, wl as int + 4) == simd_seq(vp)
+    ensures v.view().subrange(wr as int - 4, wr as int) == simd_seq(vp)
+    panics if false
+{
+    ghost let s0 = v.view();
+    simd_store_v4_at(v, wl, vp);
+    ghost let s1 = v.view();
+    simd_seq4_eq_subrange(s1, wl as int, vp);
+    simd_store_v4_at(v, wr - 4, vp);
+    simd_seq4_eq_subrange(v.view(), wr as int - 4, vp);
+    seq_subrange_eq_outside(v.view(), s1, wr as int - 4, wr as int, wl as int, wl as int + 4);
+    seq_eq_outside_widen(s1, s0, wl as int, wl as int + 4, wl as int, wr as int);
+    seq_eq_outside_widen(v.view(), s1, wr as int - 4, wr as int, wl as int, wr as int);
+    seq_eq_outside_trans(v.view(), s1, s0, wl as int, wr as int);
+}
+
+@always_inline
+const fn simd_store4_left_v4<T: SimdElement + Copy>(
+    v: []mut T,
+    wl: usize,
+    vp0: Simd<T, 4>,
+    lt0: usize,
+    vp1: Simd<T, 4>,
+    lt1: usize,
+    vp2: Simd<T, 4>,
+    lt2: usize,
+    vp3: Simd<T, 4>,
+    lt3: usize,
+) usize
+    requires wl <= v.len() && 16 <= v.len() - wl
+    requires lt0 <= 4 && lt1 <= 4 && lt2 <= 4 && lt3 <= 4
+    ensures |wl4| wl4 == wl + lt0 + lt1 + lt2 + lt3
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), wl as int, wl as int + 16)
+    ensures v.view().subrange(wl as int, wl as int + lt0 as int) == simd_seq(vp0).take(lt0 as int)
+    ensures v.view().subrange(wl as int + lt0 as int, wl as int + (lt0 + lt1) as int) == simd_seq(vp1).take(lt1 as int)
+    ensures v.view().subrange(wl as int + (lt0 + lt1) as int, wl as int + (lt0 + lt1 + lt2) as int) == simd_seq(vp2).take(
+        lt2 as int,
+    )
+    ensures v.view().subrange(wl as int + (lt0 + lt1 + lt2) as int, wl as int + (lt0 + lt1 + lt2 + lt3) as int) == simd_seq(
+        vp3,
+    ).take(lt3 as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    let wl1 = wl + lt0;
+    let wl2 = wl1 + lt1;
+    let wl3 = wl2 + lt2;
+    let wl4 = wl3 + lt3;
+
+    simd_store_v4_at(v, wl, vp0);
+    ghost let s1 = v.view();
+    simd_seq4_eq_subrange(s1, wl as int, vp0);
+    seq_subrange_take_eq(s1, simd_seq(vp0), wl as int, lt0 as int);
+    seq_eq_outside_widen(s1, s0, wl as int, wl as int + 4, wl as int, wl as int + 16);
+
+    simd_store_v4_at(v, wl1, vp1);
+    ghost let s2 = v.view();
+    simd_seq4_eq_subrange(s2, wl1 as int, vp1);
+    seq_subrange_take_eq(s2, simd_seq(vp1), wl1 as int, lt1 as int);
+    seq_subrange_eq_outside(s2, s1, wl1 as int, wl1 as int + 4, wl as int, wl1 as int);
+    seq_eq_outside_widen(s2, s1, wl1 as int, wl1 as int + 4, wl as int, wl as int + 16);
+    seq_eq_outside_trans(s2, s1, s0, wl as int, wl as int + 16);
+
+    simd_store_v4_at(v, wl2, vp2);
+    ghost let s3 = v.view();
+    simd_seq4_eq_subrange(s3, wl2 as int, vp2);
+    seq_subrange_take_eq(s3, simd_seq(vp2), wl2 as int, lt2 as int);
+    seq_subrange_eq_outside(s3, s2, wl2 as int, wl2 as int + 4, wl as int, wl1 as int);
+    seq_subrange_eq_outside(s3, s2, wl2 as int, wl2 as int + 4, wl1 as int, wl2 as int);
+    seq_eq_outside_widen(s3, s2, wl2 as int, wl2 as int + 4, wl as int, wl as int + 16);
+    seq_eq_outside_trans(s3, s2, s0, wl as int, wl as int + 16);
+
+    simd_store_v4_at(v, wl3, vp3);
+    ghost let s4 = v.view();
+    simd_seq4_eq_subrange(s4, wl3 as int, vp3);
+    seq_subrange_take_eq(s4, simd_seq(vp3), wl3 as int, lt3 as int);
+    seq_subrange_eq_outside(s4, s3, wl3 as int, wl3 as int + 4, wl as int, wl1 as int);
+    seq_subrange_eq_outside(s4, s3, wl3 as int, wl3 as int + 4, wl1 as int, wl2 as int);
+    seq_subrange_eq_outside(s4, s3, wl3 as int, wl3 as int + 4, wl2 as int, wl3 as int);
+    seq_eq_outside_widen(s4, s3, wl3 as int, wl3 as int + 4, wl as int, wl as int + 16);
+    seq_eq_outside_trans(s4, s3, s0, wl as int, wl as int + 16);
+    return wl4;
+}
+
+@always_inline
+const fn simd_store4_right_v4<T: SimdElement + Copy>(
+    v: []mut T,
+    wr: usize,
+    vp0: Simd<T, 4>,
+    lt0: usize,
+    vp1: Simd<T, 4>,
+    lt1: usize,
+    vp2: Simd<T, 4>,
+    lt2: usize,
+    vp3: Simd<T, 4>,
+    lt3: usize,
+) usize
+    requires 16 <= wr && wr <= v.len()
+    requires lt0 <= 4 && lt1 <= 4 && lt2 <= 4 && lt3 <= 4
+    ensures |wr4| wr4 == wr - (16 - (lt0 + lt1 + lt2 + lt3))
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), wr as int - 16, wr as int)
+    ensures v.view().subrange(wr as int - (4 - lt0 as int), wr as int) == simd_seq(vp0).skip(lt0 as int)
+    ensures v.view().subrange(wr as int - (8 - (lt0 + lt1) as int), wr as int - (4 - lt0 as int)) == simd_seq(vp1).skip(
+        lt1 as int,
+    )
+    ensures v.view().subrange(wr as int - (12 - (lt0 + lt1 + lt2) as int), wr as int - (8 - (lt0 + lt1) as int)) == simd_seq(
+        vp2,
+    ).skip(lt2 as int)
+    ensures v.view().subrange(
+        wr as int - (16 - (lt0 + lt1 + lt2 + lt3) as int),
+        wr as int - (12 - (lt0 + lt1 + lt2) as int),
+    ) == simd_seq(vp3).skip(lt3 as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    let wr1 = wr - (4 - lt0);
+    let wr2 = wr1 - (4 - lt1);
+    let wr3 = wr2 - (4 - lt2);
+    let wr4 = wr3 - (4 - lt3);
+
+    simd_store_v4_at(v, wr - 4, vp0);
+    ghost let s1 = v.view();
+    simd_seq4_eq_subrange(s1, wr as int - 4, vp0);
+    seq_subrange_skip_eq(s1, simd_seq(vp0), wr as int, lt0 as int);
+    seq_eq_outside_widen(s1, s0, wr as int - 4, wr as int, wr as int - 16, wr as int);
+
+    simd_store_v4_at(v, wr1 - 4, vp1);
+    ghost let s2 = v.view();
+    simd_seq4_eq_subrange(s2, wr1 as int - 4, vp1);
+    seq_subrange_skip_eq(s2, simd_seq(vp1), wr1 as int, lt1 as int);
+    seq_subrange_eq_outside(s2, s1, wr1 as int - 4, wr1 as int, wr1 as int, wr as int);
+    seq_eq_outside_widen(s2, s1, wr1 as int - 4, wr1 as int, wr as int - 16, wr as int);
+    seq_eq_outside_trans(s2, s1, s0, wr as int - 16, wr as int);
+
+    simd_store_v4_at(v, wr2 - 4, vp2);
+    ghost let s3 = v.view();
+    simd_seq4_eq_subrange(s3, wr2 as int - 4, vp2);
+    seq_subrange_skip_eq(s3, simd_seq(vp2), wr2 as int, lt2 as int);
+    seq_subrange_eq_outside(s3, s2, wr2 as int - 4, wr2 as int, wr1 as int, wr as int);
+    seq_subrange_eq_outside(s3, s2, wr2 as int - 4, wr2 as int, wr2 as int, wr1 as int);
+    seq_eq_outside_widen(s3, s2, wr2 as int - 4, wr2 as int, wr as int - 16, wr as int);
+    seq_eq_outside_trans(s3, s2, s0, wr as int - 16, wr as int);
+
+    simd_store_v4_at(v, wr3 - 4, vp3);
+    ghost let s4 = v.view();
+    simd_seq4_eq_subrange(s4, wr3 as int - 4, vp3);
+    seq_subrange_skip_eq(s4, simd_seq(vp3), wr3 as int, lt3 as int);
+    seq_subrange_eq_outside(s4, s3, wr3 as int - 4, wr3 as int, wr1 as int, wr as int);
+    seq_subrange_eq_outside(s4, s3, wr3 as int - 4, wr3 as int, wr2 as int, wr1 as int);
+    seq_subrange_eq_outside(s4, s3, wr3 as int - 4, wr3 as int, wr3 as int, wr2 as int);
+    seq_eq_outside_widen(s4, s3, wr3 as int - 4, wr3 as int, wr as int - 16, wr as int);
+    seq_eq_outside_trans(s4, s3, s0, wr as int - 16, wr as int);
+    return wr4;
+}
+
+@always_inline
+const fn simd_batch4_store_v4<T: SimdElement + Copy>(
+    v: []mut T,
+    wl: usize,
+    wr: usize,
+    vp0: Simd<T, 4>,
+    lt0: usize,
+    vp1: Simd<T, 4>,
+    lt1: usize,
+    vp2: Simd<T, 4>,
+    lt2: usize,
+    vp3: Simd<T, 4>,
+    lt3: usize,
+) (usize, usize)
+    requires wl <= wr && wr <= v.len() && wr - wl >= 32
+    requires lt0 <= 4 && lt1 <= 4 && lt2 <= 4 && lt3 <= 4
+    ensures |res| res.0 == wl + lt0 + lt1 + lt2 + lt3 && res.1 == wr - (16 - (lt0 + lt1 + lt2 + lt3))
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), wl as int, wr as int)
+    ensures forall k in wl as int + 16..wr as int - 16 { v.view()[k] == old(v.view())[k] }
+    ensures v.view().subrange(wl as int, wl as int + lt0 as int) == simd_seq(vp0).take(lt0 as int)
+    ensures v.view().subrange(wl as int + lt0 as int, wl as int + (lt0 + lt1) as int) == simd_seq(vp1).take(lt1 as int)
+    ensures v.view().subrange(wl as int + (lt0 + lt1) as int, wl as int + (lt0 + lt1 + lt2) as int) == simd_seq(vp2).take(
+        lt2 as int,
+    )
+    ensures v.view().subrange(wl as int + (lt0 + lt1 + lt2) as int, wl as int + (lt0 + lt1 + lt2 + lt3) as int) == simd_seq(
+        vp3,
+    ).take(lt3 as int)
+    ensures v.view().subrange(wr as int - (4 - lt0 as int), wr as int) == simd_seq(vp0).skip(lt0 as int)
+    ensures v.view().subrange(wr as int - (8 - (lt0 + lt1) as int), wr as int - (4 - lt0 as int)) == simd_seq(vp1).skip(
+        lt1 as int,
+    )
+    ensures v.view().subrange(wr as int - (12 - (lt0 + lt1 + lt2) as int), wr as int - (8 - (lt0 + lt1) as int)) == simd_seq(
+        vp2,
+    ).skip(lt2 as int)
+    ensures v.view().subrange(
+        wr as int - (16 - (lt0 + lt1 + lt2 + lt3) as int),
+        wr as int - (12 - (lt0 + lt1 + lt2) as int),
+    ) == simd_seq(vp3).skip(lt3 as int)
+    panics if false
+{
+    ghost let s0 = v.view();
+    let wl4 = simd_store4_left_v4(v, wl, vp0, lt0, vp1, lt1, vp2, lt2, vp3, lt3);
+    ghost let s4 = v.view();
+    let wr4 = simd_store4_right_v4(v, wr, vp0, lt0, vp1, lt1, vp2, lt2, vp3, lt3);
+    ghost let s8 = v.view();
+    seq_eq_outside_widen(s4, s0, wl as int, wl as int + 16, wl as int, wr as int);
+    seq_eq_outside_widen(s8, s4, wr as int - 16, wr as int, wl as int, wr as int);
+    seq_eq_outside_trans(s8, s4, s0, wl as int, wr as int);
+    seq_subrange_eq_outside(s8, s4, wr as int - 16, wr as int, wl as int, wl as int + lt0 as int);
+    seq_subrange_eq_outside(s8, s4, wr as int - 16, wr as int, wl as int + lt0 as int, wl as int + (lt0 + lt1) as int);
+    seq_subrange_eq_outside(
+        s8,
+        s4,
+        wr as int - 16,
+        wr as int,
+        wl as int + (lt0 + lt1) as int,
+        wl as int + (lt0 + lt1 + lt2) as int,
+    );
+    seq_subrange_eq_outside(
+        s8,
+        s4,
+        wr as int - 16,
+        wr as int,
+        wl as int + (lt0 + lt1 + lt2) as int,
+        wl as int + (lt0 + lt1 + lt2 + lt3) as int,
+    );
+    return (wl4, wr4);
+}
+
+lemma seq_count_take_end<T>(sb: Seq<T>, rl: int, rr: int, k: int, take_l: bool, x: T)
+    requires 0 <= rl && rl + k <= rr && rr <= sb.len() && k >= 0
+    ensures seq_count(sb.subrange(rl, rr), x) == seq_count(
+        sb.subrange(
+            if take_l {
+                rl + k
+            } else {
+                rl
+            },
+            if take_l {
+                rr
+            } else {
+                rr - k
+            },
+        ),
+        x,
+    ) + seq_count(
+        sb.subrange(
+            if take_l {
+                rl
+            } else {
+                rr - k
+            },
+            if take_l {
+                rl + k
+            } else {
+                rr
+            },
+        ),
+        x,
+    )
+{
+    if take_l {
+        seq_count_subrange_split(sb, rl, rl + k, rr, x);
+    } else {
+        seq_count_subrange_split(sb, rl, rr - k, rr, x);
+    }
+}
+
+lemma part_step_bag_count_one<T>(
+    sb: Seq<T>,
+    sn: Seq<T>,
+    lo: int,
+    wl: int,
+    rl: int,
+    rr: int,
+    wr: int,
+    hi: int,
+    buf: Seq<T>,
+    take_l: bool,
+    k: int,
+    lt: int,
+    x: T,
+)
+    requires 0 <= lo && lo <= wl && wl <= rl && rl + k <= rr && rr <= wr && wr <= hi && hi <= sb.len()
+    requires sn.len() == sb.len() && k >= 0 && 0 <= lt && lt <= k
+    requires rl - wl + (wr - rr) >= 2 * k && take_l == rl - wl <= wr - rr
+    requires sn.subrange(lo, wl) == sb.subrange(lo, wl)
+    requires sn.subrange(wr, hi) == sb.subrange(wr, hi)
+    requires sn.subrange(
+        if take_l {
+            rl + k
+        } else {
+            rl
+        },
+        if take_l {
+            rr
+        } else {
+            rr - k
+        },
+    ) == sb.subrange(
+        if take_l {
+            rl + k
+        } else {
+            rl
+        },
+        if take_l {
+            rr
+        } else {
+            rr - k
+        },
+    )
+    requires seq_perm(
+        sn.subrange(wl, wl + lt).concat(sn.subrange(wr - (k - lt), wr)),
+        sb.subrange(
+            if take_l {
+                rl
+            } else {
+                rr - k
+            },
+            if take_l {
+                rl + k
+            } else {
+                rr
+            },
+        ),
+    )
+    ensures seq_count(
+        part_bag(
+            sn,
+            lo,
+            wl + lt,
+            if take_l {
+                rl + k
+            } else {
+                rl
+            },
+            if take_l {
+                rr
+            } else {
+                rr - k
+            },
+            wr - (k - lt),
+            hi,
+            buf,
+        ),
+        x,
+    ) == seq_count(part_bag(sb, lo, wl, rl, rr, wr, hi, buf), x)
+{
+    let mut rl2: int = rl;
+    let mut rr2: int = rr - k;
+    let mut src_lo: int = rr - k;
+    let mut src_hi: int = rr;
+    if take_l {
+        rl2 = rl + k;
+        rr2 = rr;
+        src_lo = rl;
+        src_hi = rl + k;
+    }
+    let wl2 = wl + lt;
+    let wr2 = wr - (k - lt);
+    seq_count_part_bag(sb, lo, wl, rl, rr, wr, hi, buf, x);
+    seq_count_part_bag(sn, lo, wl2, rl2, rr2, wr2, hi, buf, x);
+    seq_count_subrange_split(sn, lo, wl, wl2, x);
+    seq_count_subrange_split(sn, wr2, wr, hi, x);
+    seq_count_eq(sn.subrange(lo, wl), sb.subrange(lo, wl), x);
+    seq_count_eq(sn.subrange(wr, hi), sb.subrange(wr, hi), x);
+    seq_count_eq(sn.subrange(rl2, rr2), sb.subrange(rl2, rr2), x);
+    seq_count_concat(sn.subrange(wl, wl2), sn.subrange(wr2, wr), x);
+    seq_perm_count(sn.subrange(wl, wl2).concat(sn.subrange(wr2, wr)), sb.subrange(src_lo, src_hi), x);
+    seq_count_take_end(sb, rl, rr, k, take_l, x);
+}
+
+lemma part_step_bag_perm<T>(
+    sb: Seq<T>,
+    sn: Seq<T>,
+    lo: int,
+    wl: int,
+    rl: int,
+    rr: int,
+    wr: int,
+    hi: int,
+    buf: Seq<T>,
+    take_l: bool,
+    k: int,
+    lt: int,
+)
+    requires 0 <= lo && lo <= wl && wl <= rl && rl + k <= rr && rr <= wr && wr <= hi && hi <= sb.len()
+    requires sn.len() == sb.len() && k >= 0 && 0 <= lt && lt <= k
+    requires rl - wl + (wr - rr) >= 2 * k && take_l == rl - wl <= wr - rr
+    requires sn.subrange(lo, wl) == sb.subrange(lo, wl)
+    requires sn.subrange(wr, hi) == sb.subrange(wr, hi)
+    requires sn.subrange(
+        if take_l {
+            rl + k
+        } else {
+            rl
+        },
+        if take_l {
+            rr
+        } else {
+            rr - k
+        },
+    ) == sb.subrange(
+        if take_l {
+            rl + k
+        } else {
+            rl
+        },
+        if take_l {
+            rr
+        } else {
+            rr - k
+        },
+    )
+    requires seq_perm(
+        sn.subrange(wl, wl + lt).concat(sn.subrange(wr - (k - lt), wr)),
+        sb.subrange(
+            if take_l {
+                rl
+            } else {
+                rr - k
+            },
+            if take_l {
+                rl + k
+            } else {
+                rr
+            },
+        ),
+    )
+    ensures seq_perm(
+        part_bag(
+            sn,
+            lo,
+            wl + lt,
+            if take_l {
+                rl + k
+            } else {
+                rl
+            },
+            if take_l {
+                rr
+            } else {
+                rr - k
+            },
+            wr - (k - lt),
+            hi,
+            buf,
+        ),
+        part_bag(sb, lo, wl, rl, rr, wr, hi, buf),
+    )
+{
+    let mut rl2: int = rl;
+    let mut rr2: int = rr - k;
+    if take_l {
+        rl2 = rl + k;
+        rr2 = rr;
+    }
+    let wl2 = wl + lt;
+    let wr2 = wr - (k - lt);
+    let bag_old = part_bag(sb, lo, wl, rl, rr, wr, hi, buf);
+    let bag_new = part_bag(sn, lo, wl2, rl2, rr2, wr2, hi, buf);
+    part_bag_len(sb, lo, wl, rl, rr, wr, hi, buf);
+    part_bag_len(sn, lo, wl2, rl2, rr2, wr2, hi, buf);
+    let n = bag_new.len() as int;
+    let mut i: int = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant forall q in 0..i {
+            seq_count(bag_new, bag_new[q]) == seq_count(bag_old, bag_new[q]) && seq_count(bag_new, bag_old[q]) == seq_count(
+                bag_old,
+                bag_old[q],
+            )
+        }
+        decreases n - i
+    {
+        part_step_bag_count_one(sb, sn, lo, wl, rl, rr, wr, hi, buf, take_l, k, lt, bag_new[i]);
+        part_step_bag_count_one(sb, sn, lo, wl, rl, rr, wr, hi, buf, take_l, k, lt, bag_old[i]);
+        i += 1;
+    }
+    seq_perm_intro(bag_new, bag_old);
+}
+
+lemma seq_subrange_concat2<T>(s: Seq<T>, a: int, b: int, c: int)
+    requires 0 <= a && a <= b && b <= c && c <= s.len()
+    ensures s.subrange(a, b).concat(s.subrange(b, c)) == s.subrange(a, c)
+{
+    assert s.subrange(a, b).concat(s.subrange(b, c)).len() == c - a by {};
+}
+
+lemma seq_subrange_concat4<T>(s: Seq<T>, p0: int, p1: int, p2: int, p3: int, p4: int)
+    requires 0 <= p0 && p0 <= p1 && p1 <= p2 && p2 <= p3 && p3 <= p4 && p4 <= s.len()
+    ensures s.subrange(p0, p1).concat(s.subrange(p1, p2)).concat(s.subrange(p2, p3).concat(s.subrange(p3, p4))) == s.subrange(
+        p0,
+        p4,
+    )
+{
+    seq_subrange_concat2(s, p0, p1, p2);
+    seq_subrange_concat2(s, p2, p3, p4);
+    seq_subrange_concat2(s, p0, p2, p4);
+}
+
+lemma seq_count_split4_one<T>(
+    a0: Seq<T>,
+    b0: Seq<T>,
+    a1: Seq<T>,
+    b1: Seq<T>,
+    a2: Seq<T>,
+    b2: Seq<T>,
+    a3: Seq<T>,
+    b3: Seq<T>,
+    x: T,
+)
+    ensures seq_count(a0.concat(a1).concat(a2.concat(a3)).concat(b3.concat(b2).concat(b1.concat(b0))), x) == seq_count(
+        a0.concat(b0).concat(a1.concat(b1)).concat(a2.concat(b2).concat(a3.concat(b3))),
+        x,
+    )
+{
+    let l01 = a0.concat(a1);
+    let l23 = a2.concat(a3);
+    let l = l01.concat(l23);
+    let r32 = b3.concat(b2);
+    let r10 = b1.concat(b0);
+    let r = r32.concat(r10);
+    seq_count_concat(l, r, x);
+    seq_count_concat(l01, l23, x);
+    seq_count_concat(a0, a1, x);
+    seq_count_concat(a2, a3, x);
+    seq_count_concat(r32, r10, x);
+    seq_count_concat(b3, b2, x);
+    seq_count_concat(b1, b0, x);
+    let p0 = a0.concat(b0);
+    let p1 = a1.concat(b1);
+    let p2 = a2.concat(b2);
+    let p3 = a3.concat(b3);
+    let p01 = p0.concat(p1);
+    let p23 = p2.concat(p3);
+    seq_count_concat(p01, p23, x);
+    seq_count_concat(p0, p1, x);
+    seq_count_concat(p2, p3, x);
+    seq_count_concat(a0, b0, x);
+    seq_count_concat(a1, b1, x);
+    seq_count_concat(a2, b2, x);
+    seq_count_concat(a3, b3, x);
+}
+
+lemma seq_perm_split4<T>(a0: Seq<T>, b0: Seq<T>, a1: Seq<T>, b1: Seq<T>, a2: Seq<T>, b2: Seq<T>, a3: Seq<T>, b3: Seq<T>)
+    ensures seq_perm(
+        a0.concat(a1).concat(a2.concat(a3)).concat(b3.concat(b2).concat(b1.concat(b0))),
+        a0.concat(b0).concat(a1.concat(b1)).concat(a2.concat(b2).concat(a3.concat(b3))),
+    )
+{
+    let lhs = a0.concat(a1).concat(a2.concat(a3)).concat(b3.concat(b2).concat(b1.concat(b0)));
+    let rhs = a0.concat(b0).concat(a1.concat(b1)).concat(a2.concat(b2).concat(a3.concat(b3)));
+    let n = lhs.len() as int;
+    let mut i: int = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant forall q in 0..i {
+            seq_count(lhs, lhs[q]) == seq_count(rhs, lhs[q]) && seq_count(lhs, rhs[q]) == seq_count(rhs, rhs[q])
+        }
+        decreases n - i
+    {
+        seq_count_split4_one(a0, b0, a1, b1, a2, b2, a3, b3, lhs[i]);
+        seq_count_split4_one(a0, b0, a1, b1, a2, b2, a3, b3, rhs[i]);
+        i += 1;
+    }
+    seq_perm_intro(lhs, rhs);
+}
+
+lemma part_step4_ok<T: SimdElement + Ord, const STRICT: usize>(
+    sb: Seq<T>,
+    sn: Seq<T>,
+    s0: Seq<T>,
+    lo: int,
+    wl: int,
+    rl: int,
+    rr: int,
+    wr: int,
+    hi: int,
+    buf: Seq<T>,
+    take_l: bool,
+    cur: Simd<T, 4>,
+    vp: Simd<T, 4>,
+    lt: int,
+    piv: T,
+)
+    requires 0 <= lo && lo <= wl && wl <= rl && rl + 4 <= rr && rr <= wr && wr <= hi && hi <= sb.len()
+    requires sn.len() == sb.len() && sb.len() == s0.len() && 0 <= lt && lt <= 4
+    requires rl - wl + (wr - rr) >= 8 && take_l == rl - wl <= wr - rr
+    requires seq_eq_outside(sb, s0, lo, hi) && seq_eq_outside(sn, sb, wl, wr)
+    requires forall k in wl + 4..wr - 4 { sn[k] == sb[k] }
+    requires take_l ==> simd_seq(cur) == sb.subrange(rl, rl + 4)
+    requires !take_l ==> simd_seq(cur) == sb.subrange(rr - 4, rr)
+    requires sn.subrange(wl, wl + 4) == simd_seq(vp)
+    requires sn.subrange(wr - 4, wr) == simd_seq(vp)
+    requires seq_perm(simd_seq(vp), simd_seq(cur))
+    requires seq_perm(part_bag(sb, lo, wl, rl, rr, wr, hi, buf), s0.subrange(lo, hi))
+    requires forall a in lo..wl { part_left(sb[a], piv, STRICT) }
+    requires forall b in wr..hi { !part_left(sb[b], piv, STRICT) }
+    requires forall i in 0..lt { part_left(simd_seq(vp)[i], piv, STRICT) }
+    requires forall i in lt..4 { !part_left(simd_seq(vp)[i], piv, STRICT) }
+    ensures seq_eq_outside(sn, s0, lo, hi)
+    ensures seq_perm(
+        part_bag(
+            sn,
+            lo,
+            wl + lt,
+            if take_l {
+                rl + 4
+            } else {
+                rl
+            },
+            if take_l {
+                rr
+            } else {
+                rr - 4
+            },
+            wr - (4 - lt),
+            hi,
+            buf,
+        ),
+        s0.subrange(lo, hi),
+    )
+    ensures forall a in lo..wl + lt { part_left(sn[a], piv, STRICT) }
+    ensures forall b in wr - (4 - lt)..hi { !part_left(sn[b], piv, STRICT) }
+{
+    simd_seq_props(cur);
+    simd_seq_props(vp);
+    let rl2 = if take_l {
+        rl + 4
+    } else {
+        rl
+    };
+    let rr2 = if take_l {
+        rr
+    } else {
+        rr - 4
+    };
+    let wl2 = wl + lt;
+    let wr2 = wr - (4 - lt);
+    seq_eq_outside_widen(sn, sb, wl, wr, lo, hi);
+    seq_eq_outside_trans(sn, sb, s0, lo, hi);
+    seq_subrange_eq_outside(sn, sb, wl, wr, lo, wl);
+    seq_subrange_eq_outside(sn, sb, wl, wr, wr, hi);
+    seq_subrange_eq_mid(sn, sb, wl + 4, wr - 4, rl2, rr2);
+    seq_subrange_take_eq(sn, simd_seq(vp), wl, lt);
+    seq_subrange_skip_eq(sn, simd_seq(vp), wr, lt);
+    assert simd_seq(vp).take(lt).concat(simd_seq(vp).skip(lt)) == simd_seq(vp) by {};
+    assert sn.subrange(wl, wl2).concat(sn.subrange(wr2, wr)) == simd_seq(vp) by {};
+    part_step_bag_perm(sb, sn, lo, wl, rl, rr, wr, hi, buf, take_l, 4, lt);
+    perm_trans_cf(
+        part_bag(sn, lo, wl2, rl2, rr2, wr2, hi, buf),
+        part_bag(sb, lo, wl, rl, rr, wr, hi, buf),
+        s0.subrange(lo, hi),
+    );
+    part_left_extend_left::<T, STRICT>(sb, sn, simd_seq(vp), lo, wl, lt, piv);
+    part_left_extend_right::<T, STRICT>(sb, sn, simd_seq(vp), wr, hi, lt, piv);
+}
+
+lemma part_step16_chunk_perm<T>(
+    sb: Seq<T>,
+    sn: Seq<T>,
+    wl: int,
+    wr: int,
+    src_lo: int,
+    c0: Seq<T>,
+    c1: Seq<T>,
+    c2: Seq<T>,
+    c3: Seq<T>,
+    v0: Seq<T>,
+    lt0: int,
+    v1: Seq<T>,
+    lt1: int,
+    v2: Seq<T>,
+    lt2: int,
+    v3: Seq<T>,
+    lt3: int,
+)
+    requires 0 <= wl && wl + 16 <= wr && wr <= sn.len() && 0 <= src_lo && src_lo + 16 <= sb.len()
+    requires 0 <= lt0 && lt0 <= 4 && 0 <= lt1 && lt1 <= 4 && 0 <= lt2 && lt2 <= 4 && 0 <= lt3 && lt3 <= 4
+    requires v0.len() == 4 && v1.len() == 4 && v2.len() == 4 && v3.len() == 4
+    requires c0 == sb.subrange(src_lo, src_lo + 4)
+    requires c1 == sb.subrange(src_lo + 4, src_lo + 8)
+    requires c2 == sb.subrange(src_lo + 8, src_lo + 12)
+    requires c3 == sb.subrange(src_lo + 12, src_lo + 16)
+    requires sn.subrange(wl, wl + lt0) == v0.take(lt0)
+    requires sn.subrange(wl + lt0, wl + lt0 + lt1) == v1.take(lt1)
+    requires sn.subrange(wl + lt0 + lt1, wl + lt0 + lt1 + lt2) == v2.take(lt2)
+    requires sn.subrange(wl + lt0 + lt1 + lt2, wl + lt0 + lt1 + lt2 + lt3) == v3.take(lt3)
+    requires sn.subrange(wr - (4 - lt0), wr) == v0.skip(lt0)
+    requires sn.subrange(wr - (8 - lt0 - lt1), wr - (4 - lt0)) == v1.skip(lt1)
+    requires sn.subrange(wr - (12 - lt0 - lt1 - lt2), wr - (8 - lt0 - lt1)) == v2.skip(lt2)
+    requires sn.subrange(wr - (16 - lt0 - lt1 - lt2 - lt3), wr - (12 - lt0 - lt1 - lt2)) == v3.skip(lt3)
+    requires seq_perm(v0, c0) && seq_perm(v1, c1) && seq_perm(v2, c2) && seq_perm(v3, c3)
+    ensures seq_perm(
+        sn.subrange(wl, wl + lt0 + lt1 + lt2 + lt3).concat(sn.subrange(wr - (16 - (lt0 + lt1 + lt2 + lt3)), wr)),
+        sb.subrange(src_lo, src_lo + 16),
+    )
+{
+    let wl1 = wl + lt0;
+    let wl2 = wl1 + lt1;
+    let wl3 = wl2 + lt2;
+    let wl4 = wl3 + lt3;
+    let wr1 = wr - (4 - lt0);
+    let wr2 = wr1 - (4 - lt1);
+    let wr3 = wr2 - (4 - lt2);
+    let wr4 = wr3 - (4 - lt3);
+    let a0 = v0.take(lt0);
+    let b0 = v0.skip(lt0);
+    let a1 = v1.take(lt1);
+    let b1 = v1.skip(lt1);
+    let a2 = v2.take(lt2);
+    let b2 = v2.skip(lt2);
+    let a3 = v3.take(lt3);
+    let b3 = v3.skip(lt3);
+    assert a0.concat(b0) == v0 && a1.concat(b1) == v1 && a2.concat(b2) == v2 && a3.concat(b3) == v3 by {};
+    seq_subrange_concat4(sn, wl, wl1, wl2, wl3, wl4);
+    seq_subrange_concat4(sn, wr4, wr3, wr2, wr1, wr);
+    seq_subrange_concat4(sb, src_lo, src_lo + 4, src_lo + 8, src_lo + 12, src_lo + 16);
+    seq_perm_split4(a0, b0, a1, b1, a2, b2, a3, b3);
+    seq_perm_concat(v0, v1, c0, c1);
+    seq_perm_concat(v2, v3, c2, c3);
+    seq_perm_concat(v0.concat(v1), v2.concat(v3), c0.concat(c1), c2.concat(c3));
+    seq_perm_trans(
+        a0.concat(a1).concat(a2.concat(a3)).concat(b3.concat(b2).concat(b1.concat(b0))),
+        v0.concat(v1).concat(v2.concat(v3)),
+        c0.concat(c1).concat(c2.concat(c3)),
+    );
+}
+
+lemma part_step16_ok<T: SimdElement + Ord, const STRICT: usize>(
+    sb: Seq<T>,
+    sn: Seq<T>,
+    s0: Seq<T>,
+    lo: int,
+    wl: int,
+    rl: int,
+    rr: int,
+    wr: int,
+    hi: int,
+    buf: Seq<T>,
+    take_l: bool,
+    c0: Simd<T, 4>,
+    c1: Simd<T, 4>,
+    c2: Simd<T, 4>,
+    c3: Simd<T, 4>,
+    vp0: Simd<T, 4>,
+    lt0: int,
+    vp1: Simd<T, 4>,
+    lt1: int,
+    vp2: Simd<T, 4>,
+    lt2: int,
+    vp3: Simd<T, 4>,
+    lt3: int,
+    piv: T,
+)
+    requires 0 <= lo && lo <= wl && wl <= rl && rl + 16 <= rr && rr <= wr && wr <= hi && hi <= sb.len()
+    requires sn.len() == sb.len() && sb.len() == s0.len()
+    requires 0 <= lt0 && lt0 <= 4 && 0 <= lt1 && lt1 <= 4 && 0 <= lt2 && lt2 <= 4 && 0 <= lt3 && lt3 <= 4
+    requires rl - wl + (wr - rr) >= 32 && take_l == rl - wl <= wr - rr
+    requires seq_eq_outside(sb, s0, lo, hi) && seq_eq_outside(sn, sb, wl, wr)
+    requires forall k in wl + 16..wr - 16 { sn[k] == sb[k] }
+    requires take_l ==> simd_seq(c0) == sb.subrange(rl, rl + 4)
+    requires take_l ==> simd_seq(c1) == sb.subrange(rl + 4, rl + 8)
+    requires take_l ==> simd_seq(c2) == sb.subrange(rl + 8, rl + 12)
+    requires take_l ==> simd_seq(c3) == sb.subrange(rl + 12, rl + 16)
+    requires !take_l ==> simd_seq(c0) == sb.subrange(rr - 16, rr - 12)
+    requires !take_l ==> simd_seq(c1) == sb.subrange(rr - 12, rr - 8)
+    requires !take_l ==> simd_seq(c2) == sb.subrange(rr - 8, rr - 4)
+    requires !take_l ==> simd_seq(c3) == sb.subrange(rr - 4, rr)
+    requires sn.subrange(wl, wl + lt0) == simd_seq(vp0).take(lt0)
+    requires sn.subrange(wl + lt0, wl + lt0 + lt1) == simd_seq(vp1).take(lt1)
+    requires sn.subrange(wl + lt0 + lt1, wl + lt0 + lt1 + lt2) == simd_seq(vp2).take(lt2)
+    requires sn.subrange(wl + lt0 + lt1 + lt2, wl + lt0 + lt1 + lt2 + lt3) == simd_seq(vp3).take(lt3)
+    requires sn.subrange(wr - (4 - lt0), wr) == simd_seq(vp0).skip(lt0)
+    requires sn.subrange(wr - (8 - lt0 - lt1), wr - (4 - lt0)) == simd_seq(vp1).skip(lt1)
+    requires sn.subrange(wr - (12 - lt0 - lt1 - lt2), wr - (8 - lt0 - lt1)) == simd_seq(vp2).skip(lt2)
+    requires sn.subrange(wr - (16 - lt0 - lt1 - lt2 - lt3), wr - (12 - lt0 - lt1 - lt2)) == simd_seq(vp3).skip(lt3)
+    requires seq_perm(simd_seq(vp0), simd_seq(c0)) && seq_perm(simd_seq(vp1), simd_seq(c1))
+    requires seq_perm(simd_seq(vp2), simd_seq(c2)) && seq_perm(simd_seq(vp3), simd_seq(c3))
+    requires seq_perm(part_bag(sb, lo, wl, rl, rr, wr, hi, buf), s0.subrange(lo, hi))
+    requires forall a in lo..wl { part_left(sb[a], piv, STRICT) }
+    requires forall b in wr..hi { !part_left(sb[b], piv, STRICT) }
+    requires forall i in 0..lt0 { part_left(simd_seq(vp0)[i], piv, STRICT) }
+    requires forall i in lt0..4 { !part_left(simd_seq(vp0)[i], piv, STRICT) }
+    requires forall i in 0..lt1 { part_left(simd_seq(vp1)[i], piv, STRICT) }
+    requires forall i in lt1..4 { !part_left(simd_seq(vp1)[i], piv, STRICT) }
+    requires forall i in 0..lt2 { part_left(simd_seq(vp2)[i], piv, STRICT) }
+    requires forall i in lt2..4 { !part_left(simd_seq(vp2)[i], piv, STRICT) }
+    requires forall i in 0..lt3 { part_left(simd_seq(vp3)[i], piv, STRICT) }
+    requires forall i in lt3..4 { !part_left(simd_seq(vp3)[i], piv, STRICT) }
+    ensures seq_eq_outside(sn, s0, lo, hi)
+    ensures seq_perm(
+        part_bag(
+            sn,
+            lo,
+            wl + lt0 + lt1 + lt2 + lt3,
+            if take_l {
+                rl + 16
+            } else {
+                rl
+            },
+            if take_l {
+                rr
+            } else {
+                rr - 16
+            },
+            wr - (16 - (lt0 + lt1 + lt2 + lt3)),
+            hi,
+            buf,
+        ),
+        s0.subrange(lo, hi),
+    )
+    ensures forall a in lo..wl + lt0 + lt1 + lt2 + lt3 { part_left(sn[a], piv, STRICT) }
+    ensures forall b in wr - (16 - (lt0 + lt1 + lt2 + lt3))..hi { !part_left(sn[b], piv, STRICT) }
+{
+    let wl4 = wl + lt0 + lt1 + lt2 + lt3;
+    let wr4 = wr - (16 - (lt0 + lt1 + lt2 + lt3));
+    seq_eq_outside_widen(sn, sb, wl, wr, lo, hi);
+    seq_eq_outside_trans(sn, sb, s0, lo, hi);
+    seq_subrange_eq_outside(sn, sb, wl, wr, lo, wl);
+    seq_subrange_eq_outside(sn, sb, wl, wr, wr, hi);
+    assert simd_seq(vp0).len() == 4 && simd_seq(vp1).len() == 4 && simd_seq(vp2).len() == 4 && simd_seq(vp3).len() == 4 by {
+        simd_seq_props(vp0);
+        simd_seq_props(vp1);
+        simd_seq_props(vp2);
+        simd_seq_props(vp3);
+    };
+    part_left_extend_left::<T, STRICT>(sb, sn, simd_seq(vp0), lo, wl, lt0, piv);
+    part_left_extend_same::<T, STRICT>(sn, simd_seq(vp1), lo, wl + lt0, lt1, piv);
+    part_left_extend_same::<T, STRICT>(sn, simd_seq(vp2), lo, wl + lt0 + lt1, lt2, piv);
+    part_left_extend_same::<T, STRICT>(sn, simd_seq(vp3), lo, wl + lt0 + lt1 + lt2, lt3, piv);
+    part_left_extend_right::<T, STRICT>(sb, sn, simd_seq(vp0), wr, hi, lt0, piv);
+    part_left_extend_right_same::<T, STRICT>(sn, simd_seq(vp1), wr - (4 - lt0), hi, lt1, piv);
+    part_left_extend_right_same::<T, STRICT>(sn, simd_seq(vp2), wr - (8 - lt0 - lt1), hi, lt2, piv);
+    part_left_extend_right_same::<T, STRICT>(sn, simd_seq(vp3), wr - (12 - lt0 - lt1 - lt2), hi, lt3, piv);
+
+    assert seq_perm(
+        part_bag(
+            sn,
+            lo,
+            wl4,
+            if take_l {
+                rl + 16
+            } else {
+                rl
+            },
+            if take_l {
+                rr
+            } else {
+                rr - 16
+            },
+            wr4,
+            hi,
+            buf,
+        ),
+        s0.subrange(lo, hi),
+    ) by {
+        let mut rl2: int = rl;
+        let mut rr2: int = rr - 16;
+        let mut src_lo: int = rr - 16;
+        if take_l {
+            rl2 = rl + 16;
+            rr2 = rr;
+            src_lo = rl;
+        }
+        seq_subrange_eq_mid(sn, sb, wl + 16, wr - 16, rl2, rr2);
+        part_step16_chunk_perm(
+            sb,
+            sn,
+            wl,
+            wr,
+            src_lo,
+            simd_seq(c0),
+            simd_seq(c1),
+            simd_seq(c2),
+            simd_seq(c3),
+            simd_seq(vp0),
+            lt0,
+            simd_seq(vp1),
+            lt1,
+            simd_seq(vp2),
+            lt2,
+            simd_seq(vp3),
+            lt3,
+        );
+        part_step_bag_perm(sb, sn, lo, wl, rl, rr, wr, hi, buf, take_l, 16, lt0 + lt1 + lt2 + lt3);
+        perm_trans_cf(
+            part_bag(sn, lo, wl4, rl2, rr2, wr4, hi, buf),
+            part_bag(sb, lo, wl, rl, rr, wr, hi, buf),
+            s0.subrange(lo, hi),
+        );
+    };
+}
+
+lemma part_drain_one_perm<T>(
+    sb: Seq<T>,
+    sn: Seq<T>,
+    lo: int,
+    wl: int,
+    wr: int,
+    hi: int,
+    buf: Seq<T>,
+    cur_s: Seq<T>,
+    vp_s: Seq<T>,
+    lt: int,
+)
+    requires 0 <= lo && lo <= wl && wl + 8 <= wr && wr <= hi && hi <= sb.len()
+    requires sn.len() == sb.len() && 0 <= lt && lt <= 4 && cur_s.len() == 4 && vp_s.len() == 4
+    requires buf.len() == wr - wl && cur_s == buf.take(4)
+    requires sn.subrange(lo, wl) == sb.subrange(lo, wl)
+    requires sn.subrange(wr, hi) == sb.subrange(wr, hi)
+    requires sn.subrange(wl, wl + lt) == vp_s.take(lt)
+    requires sn.subrange(wr - (4 - lt), wr) == vp_s.skip(lt)
+    requires seq_perm(vp_s, cur_s)
+    ensures seq_perm(
+        part_bag(sn, lo, wl + lt, wl + lt, wl + lt, wr - (4 - lt), hi, buf.skip(4)),
+        part_bag(sb, lo, wl, wl, wl, wr, hi, buf),
+    )
+{
+    let wl2 = wl + lt;
+    let wr2 = wr - (4 - lt);
+    let buf2 = buf.skip(4);
+    let bag_old = part_bag(sb, lo, wl, wl, wl, wr, hi, buf);
+    let bag_new = part_bag(sn, lo, wl2, wl2, wl2, wr2, hi, buf2);
+    part_bag_len(sb, lo, wl, wl, wl, wr, hi, buf);
+    part_bag_len(sn, lo, wl2, wl2, wl2, wr2, hi, buf2);
+    let n = bag_new.len() as int;
+    let mut i: int = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant forall q in 0..i {
+            seq_count(bag_new, bag_new[q]) == seq_count(bag_old, bag_new[q]) && seq_count(bag_new, bag_old[q]) == seq_count(
+                bag_old,
+                bag_old[q],
+            )
+        }
+        decreases n - i
+    {
+        let mut step: int = 0;
+        while step < 2
+            invariant 0 <= step && step <= 2
+            invariant step >= 1 ==> seq_count(bag_new, bag_new[i]) == seq_count(bag_old, bag_new[i])
+            invariant step >= 2 ==> seq_count(bag_new, bag_old[i]) == seq_count(bag_old, bag_old[i])
+            decreases 2 - step
+        {
+            let x = if step == 0 {
+                bag_new[i]
+            } else {
+                bag_old[i]
+            };
+            seq_count_part_bag(sb, lo, wl, wl, wl, wr, hi, buf, x);
+            seq_count_part_bag(sn, lo, wl2, wl2, wl2, wr2, hi, buf2, x);
+            seq_count_subrange_split(sn, lo, wl, wl2, x);
+            seq_count_subrange_split(sn, wr2, wr, hi, x);
+            seq_count_eq(sn.subrange(lo, wl), sb.subrange(lo, wl), x);
+            seq_count_eq(sn.subrange(wl, wl2), vp_s.take(lt), x);
+            seq_count_eq(sn.subrange(wr2, wr), vp_s.skip(lt), x);
+            seq_count_eq(sn.subrange(wr, hi), sb.subrange(wr, hi), x);
+            seq_count_vp4(vp_s, cur_s, lt, x);
+            seq_count_subrange_split(buf, 0, 4, buf.len(), x);
+            seq_count_eq(buf.subrange(0, buf.len()), buf, x);
+            seq_count_eq(buf.subrange(0, 4), cur_s, x);
+            seq_count_eq(buf.subrange(4, buf.len()), buf2, x);
+            step += 1;
+        }
+        i += 1;
+    }
+    seq_perm_intro(bag_new, bag_old);
+}
+
+lemma part_drain_final_perm<T>(
+    sb: Seq<T>,
+    sn: Seq<T>,
+    lo: int,
+    wl: int,
+    wr: int,
+    hi: int,
+    buf: Seq<T>,
+    cur_s: Seq<T>,
+    vp_s: Seq<T>,
+)
+    requires 0 <= lo && lo <= wl && wl + 4 == wr && wr <= hi && hi <= sb.len()
+    requires sn.len() == sb.len() && cur_s.len() == 4 && vp_s.len() == 4
+    requires buf == cur_s && sn.subrange(wl, wr) == vp_s
+    requires sn.subrange(lo, wl) == sb.subrange(lo, wl)
+    requires sn.subrange(wr, hi) == sb.subrange(wr, hi)
+    requires seq_perm(vp_s, cur_s)
+    ensures seq_perm(sn.subrange(lo, hi), part_bag(sb, lo, wl, wl, wl, wr, hi, buf))
+{
+    let bag_old = part_bag(sb, lo, wl, wl, wl, wr, hi, buf);
+    let sub_new = sn.subrange(lo, hi);
+    part_bag_len(sb, lo, wl, wl, wl, wr, hi, buf);
+    let n = sub_new.len() as int;
+    let mut i: int = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant forall q in 0..i {
+            seq_count(sub_new, sub_new[q]) == seq_count(bag_old, sub_new[q]) && seq_count(sub_new, bag_old[q]) == seq_count(
+                bag_old,
+                bag_old[q],
+            )
+        }
+        decreases n - i
+    {
+        let mut step: int = 0;
+        while step < 2
+            invariant 0 <= step && step <= 2
+            invariant step >= 1 ==> seq_count(sub_new, sub_new[i]) == seq_count(bag_old, sub_new[i])
+            invariant step >= 2 ==> seq_count(sub_new, bag_old[i]) == seq_count(bag_old, bag_old[i])
+            decreases 2 - step
+        {
+            let x = if step == 0 {
+                sub_new[i]
+            } else {
+                bag_old[i]
+            };
+            seq_count_part_bag(sb, lo, wl, wl, wl, wr, hi, buf, x);
+            seq_count_subrange_split(sn, lo, wl, hi, x);
+            seq_count_subrange_split(sn, wl, wr, hi, x);
+            seq_count_eq(sn.subrange(lo, wl), sb.subrange(lo, wl), x);
+            seq_count_eq(sn.subrange(wr, hi), sb.subrange(wr, hi), x);
+            seq_count_eq(sn.subrange(wl, wr), vp_s, x);
+            seq_count_eq(buf, cur_s, x);
+            seq_perm_count(vp_s, cur_s, x);
+            step += 1;
+        }
+        i += 1;
+    }
+    seq_perm_intro(sub_new, bag_old);
+}
+
+@always_inline
+const fn simd_part_tail1_ord<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>, const STRICT: usize>(
+    v: []mut T,
+    lo: usize,
+    wl0: usize,
+    rl0: usize,
+    rr0: usize,
+    wr0: usize,
+    hi: usize,
+    piv: T,
+    piv_k: K,
+    ord: O,
+) (usize, usize)
+    requires lo <= wl0 && wl0 <= rl0 && rl0 <= rr0 && rr0 <= wr0 && wr0 <= hi && hi <= v.len()
+    requires rl0 as int - wl0 as int + (wr0 as int - rr0 as int) >= 2
+    requires piv_k == O::to_key_spec(piv)
+    requires forall a in lo as int..wl0 as int { part_left(v.view()[a], piv, STRICT) }
+    requires forall b in wr0 as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
+    ensures |res| lo <= res.0 && res.0 <= res.1 && res.1 <= hi && v.view().len() == old(v.view()).len()
+    ensures |res| res.1 as int - res.0 as int == rl0 as int - wl0 as int + (wr0 as int - rr0 as int)
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures |res| seq_perm(
+        part_bag(
+            v.view(),
+            lo as int,
+            res.0 as int,
+            res.0 as int,
+            res.0 as int,
+            res.1 as int,
+            hi as int,
+            Seq::<T>::empty(),
+        ),
+        part_bag(old(v.view()), lo as int, wl0 as int, rl0 as int, rr0 as int, wr0 as int, hi as int, Seq::<T>::empty()),
+    )
+    ensures |res| forall a in lo as int..res.0 as int { part_left(v.view()[a], piv, STRICT) }
+    ensures |res| forall b in res.1 as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
+    panics if false
+{
+    ghost let s0 = v.view();
+    ghost let empty_buf = Seq::<T>::empty();
+    ghost let bag0 = part_bag(s0, lo as int, wl0 as int, rl0 as int, rr0 as int, wr0 as int, hi as int, empty_buf);
+    seq_eq_outside_refl(s0, lo as int, hi as int);
+    seq_perm_refl(bag0);
+    let mut wl = wl0;
+    let mut rl = rl0;
+    let mut rr = rr0;
+    let mut wr = wr0;
+    while rl < rr
+        invariant lo <= wl && wl <= rl && rl <= rr && rr <= wr && wr <= hi && hi <= v.len()
+        invariant v.view().len() == s0.len()
+        invariant rl as int - wl as int + (wr as int - rr as int) == rl0 as int - wl0 as int + (wr0 as int - rr0 as int)
+        invariant seq_eq_outside(v.view(), s0, lo as int, hi as int)
+        invariant seq_perm(
+            part_bag(v.view(), lo as int, wl as int, rl as int, rr as int, wr as int, hi as int, empty_buf),
+            bag0,
+        )
+        invariant forall a in lo as int..wl as int { part_left(v.view()[a], piv, STRICT) }
+        invariant forall b in wr as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
+        decreases rr - rl
+    {
+        ghost let sb = v.view();
+        ghost let rlc = rl;
+        ghost let rrc = rr;
+        let take_l = rl - wl <= wr - rr;
+        let mut src: usize = 0;
+        if take_l {
+            src = rl;
+            rl += 1;
+        } else {
+            src = rr - 1;
+            rr -= 1;
+        }
+        let x = v[src];
+        let xk = ord.to_key(x);
+        ord.key_lt(x, piv, xk, piv_k);
+        ord.key_lt(piv, x, piv_k, xk);
+        let go_left = if STRICT != 0 {
+            xk < piv_k
+        } else {
+            !(piv_k < xk)
+        };
+        let g: usize = if go_left {
+            1
+        } else {
+            0
+        };
+        simd_double_store_1(v, wl, wr, x);
+        ghost let sn = v.view();
+        seq_update2_props(sb, sn, wl as int, wr as int, x);
+        seq_eq_outside_widen(sn, sb, wl as int, wr as int, lo as int, hi as int);
+        seq_eq_outside_trans(sn, sb, s0, lo as int, hi as int);
+        seq_subrange_eq_outside(sn, sb, wl as int, wr as int, lo as int, wl as int);
+        seq_subrange_eq_outside(sn, sb, wl as int, wr as int, wr as int, hi as int);
+        seq_subrange_eq_mid(sn, sb, wl as int + 1, wr as int - 1, rl as int, rr as int);
+        ghost let one = Seq::<T>::empty().push(x);
+        assert sn.subrange(wl as int, wl as int + g as int) == one.take(g as int) by {};
+        assert sn.subrange(wr as int - (1 - g as int), wr as int) == one.skip(g as int) by {};
+        assert sn.subrange(wl as int, wl as int + g as int).concat(sn.subrange(wr as int - (1 - g as int), wr as int)) == one by {};
+        assert take_l ==> sb.subrange(rlc as int, rlc as int + 1) == one by {};
+        assert !take_l ==> sb.subrange(rrc as int - 1, rrc as int) == one by {};
+        seq_perm_refl(one);
+        part_step_bag_perm(
+            sb,
+            sn,
+            lo as int,
+            wl as int,
+            rlc as int,
+            rrc as int,
+            wr as int,
+            hi as int,
+            empty_buf,
+            take_l,
+            1,
+            g as int,
+        );
+        perm_trans_cf(
+            part_bag(
+                sn,
+                lo as int,
+                wl as int + g as int,
+                rl as int,
+                rr as int,
+                wr as int - (1 - g as int),
+                hi as int,
+                empty_buf,
+            ),
+            part_bag(sb, lo as int, wl as int, rlc as int, rrc as int, wr as int, hi as int, empty_buf),
+            bag0,
+        );
+        part_left_extend_left::<T, STRICT>(sb, sn, one, lo as int, wl as int, g as int, piv);
+        part_left_extend_right::<T, STRICT>(sb, sn, one, wr as int, hi as int, g as int, piv);
+        wl = wl + g;
+        wr = wr - (1 - g);
+    }
+    part_bag_empty_mid_perm(v.view(), bag0, lo as int, wl as int, rl as int, rr as int, wr as int, hi as int, empty_buf);
+    return (wl, wr);
+}
+
+lemma part_bag_add_buf_perm<T>(
+    s1: Seq<T>,
+    s0: Seq<T>,
+    lo: int,
+    wl1: int,
+    wr1: int,
+    wl0: int,
+    rl0: int,
+    rr0: int,
+    wr0: int,
+    hi: int,
+    buf: Seq<T>,
+)
+    requires 0 <= lo && lo <= wl1 && wl1 <= wr1 && wr1 <= hi && hi <= s1.len()
+    requires 0 <= lo && lo <= wl0 && wl0 <= rl0 && rl0 <= rr0 && rr0 <= wr0 && wr0 <= hi && hi <= s0.len()
+    requires seq_perm(
+        part_bag(s1, lo, wl1, wl1, wl1, wr1, hi, Seq::<T>::empty()),
+        part_bag(s0, lo, wl0, rl0, rr0, wr0, hi, Seq::<T>::empty()),
+    )
+    ensures seq_perm(part_bag(s1, lo, wl1, wl1, wl1, wr1, hi, buf), part_bag(s0, lo, wl0, rl0, rr0, wr0, hi, buf))
+{
+    let a = part_bag(s1, lo, wl1, wl1, wl1, wr1, hi, buf);
+    let b = part_bag(s0, lo, wl0, rl0, rr0, wr0, hi, buf);
+    let ae = part_bag(s1, lo, wl1, wl1, wl1, wr1, hi, Seq::<T>::empty());
+    let be = part_bag(s0, lo, wl0, rl0, rr0, wr0, hi, Seq::<T>::empty());
+    part_bag_len(s1, lo, wl1, wl1, wl1, wr1, hi, buf);
+    part_bag_len(s0, lo, wl0, rl0, rr0, wr0, hi, buf);
+    part_bag_len(s1, lo, wl1, wl1, wl1, wr1, hi, Seq::<T>::empty());
+    part_bag_len(s0, lo, wl0, rl0, rr0, wr0, hi, Seq::<T>::empty());
+    let n = a.len() as int;
+    let mut i: int = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant forall q in 0..i {
+            seq_count(a, a[q]) == seq_count(b, a[q]) && seq_count(a, b[q]) == seq_count(b, b[q])
+        }
+        decreases n - i
+    {
+        let mut step: int = 0;
+        while step < 2
+            invariant 0 <= step && step <= 2
+            invariant step >= 1 ==> seq_count(a, a[i]) == seq_count(b, a[i])
+            invariant step >= 2 ==> seq_count(a, b[i]) == seq_count(b, b[i])
+            decreases 2 - step
+        {
+            let x = if step == 0 {
+                a[i]
+            } else {
+                b[i]
+            };
+            seq_count_part_bag(s1, lo, wl1, wl1, wl1, wr1, hi, buf, x);
+            seq_count_part_bag(s0, lo, wl0, rl0, rr0, wr0, hi, buf, x);
+            seq_count_part_bag(s1, lo, wl1, wl1, wl1, wr1, hi, Seq::<T>::empty(), x);
+            seq_count_part_bag(s0, lo, wl0, rl0, rr0, wr0, hi, Seq::<T>::empty(), x);
+            seq_perm_count(ae, be, x);
+            step += 1;
+        }
+        i += 1;
+    }
+    seq_perm_intro(a, b);
+}
+
+@always_inline
+const fn simd_part_scalar_ord<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>, const STRICT: usize>(
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    piv: T,
+    ord: O,
+) usize
+    requires lo <= hi && hi <= v.len()
+    ensures |mid| lo <= mid && mid <= hi && v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures |mid| STRICT != 0 ==> forall a in lo as int..mid as int { T::less(&v.view()[a], &piv) }
+    ensures |mid| STRICT != 0 ==> forall b in mid as int..hi as int { !T::less(&v.view()[b], &piv) }
+    ensures |mid| STRICT == 0 ==> forall a in lo as int..mid as int { !T::less(&piv, &v.view()[a]) }
+    ensures |mid| STRICT == 0 ==> forall b in mid as int..hi as int { T::less(&piv, &v.view()[b]) }
+    panics if false
+{
+    ghost let s0 = v.view();
+    seq_perm_refl(s0);
+    seq_eq_outside_refl(s0, lo as int, hi as int);
+    let piv_k = ord.to_key(piv);
+    let mut w = lo;
+    let mut i = lo;
+    while i < hi
+        invariant lo <= w && w <= i && i <= hi && hi <= v.len()
+        invariant v.view().len() == s0.len() && piv_k == O::to_key_spec(piv)
+        invariant seq_eq_outside(v.view(), s0, lo as int, hi as int)
+        invariant seq_perm(v.view(), s0)
+        invariant forall a in lo as int..w as int { part_left(v.view()[a], piv, STRICT) }
+        invariant forall b in w as int..i as int { !part_left(v.view()[b], piv, STRICT) }
+        decreases hi - i
+    {
+        let x = unsafe v.ptr[i];
+        let xk = ord.to_key(x);
+        let pk = piv_k;
+        ord.key_lt(x, piv, xk, pk);
+        ord.key_lt(piv, x, pk, xk);
+        let go_l = if STRICT != 0 {
+            xk < pk
+        } else {
+            !(pk < xk)
+        };
+        if go_l {
+            ghost let sb = v.view();
+            unsafe v.ptr[i] = unsafe v.ptr[w];
+            unsafe v.ptr[w] = x;
+            assert v.view() == sb.update(i as int, sb[w as int]).update(w as int, sb[i as int]) by {};
+            seq_perm_swap(sb, i as int, w as int);
+            perm_trans_cf(v.view(), sb, s0);
+            seq_eq_outside_swap(sb, v.view(), lo as int, hi as int, i as int, w as int);
+            seq_eq_outside_trans(v.view(), sb, s0, lo as int, hi as int);
+            w = w.wrapping_add(1);
+        }
+        i += 1;
+    }
+    return w;
+}
+
+@always_inline
+const fn simd_part_drain2_v4<
+    T: SimdElement + Ord + Copy,
+    K: SimdMax,
+    O: SimdOrder<T, K, 4>,
+    M: SimdPartMask4<T>,
+    const STRICT: usize
+>(
+    v: []mut T,
+    lo: usize,
+    wl0: usize,
+    wr0: usize,
+    hi: usize,
+    piv: T,
+    pv: Simd<K, 4>,
+    ord: O,
+    l0: Simd<T, 4>,
+    r0: Simd<T, 4>,
+) usize
+    requires lo <= wl0 && wl0 <= wr0 && wr0 - wl0 == 8 && wr0 <= hi && hi <= v.len()
+    requires pv[0] == O::to_key_spec(piv) && pv[1] == pv[0] && pv[2] == pv[0] && pv[3] == pv[0]
+    requires forall a in lo as int..wl0 as int { part_left(v.view()[a], piv, STRICT) }
+    requires forall b in wr0 as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
+    ensures |mid| lo <= mid && mid <= hi && v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(
+        v.view().subrange(lo as int, hi as int),
+        part_bag(
+            old(v.view()),
+            lo as int,
+            wl0 as int,
+            wl0 as int,
+            wl0 as int,
+            wr0 as int,
+            hi as int,
+            simd_seq(l0).concat(simd_seq(r0)),
+        ),
+    )
+    ensures |mid| STRICT != 0 ==> forall a in lo as int..mid as int { T::less(&v.view()[a], &piv) }
+    ensures |mid| STRICT != 0 ==> forall b in mid as int..hi as int { !T::less(&v.view()[b], &piv) }
+    ensures |mid| STRICT == 0 ==> forall a in lo as int..mid as int { !T::less(&piv, &v.view()[a]) }
+    ensures |mid| STRICT == 0 ==> forall b in mid as int..hi as int { T::less(&piv, &v.view()[b]) }
+    panics if false
+{
+    ghost let s0 = v.view();
+    ghost let buf0 = simd_seq(l0).concat(simd_seq(r0));
+    ghost let bag0 = part_bag(s0, lo as int, wl0 as int, wl0 as int, wl0 as int, wr0 as int, hi as int, buf0);
+    seq_eq_outside_refl(s0, lo as int, hi as int);
+    let (vp0, lt0) = simd_part_one_v4::<T, K, O, M, STRICT>(l0, pv, ord);
+    simd_v4_key_to_part_left::<T, K, O, STRICT>(vp0, lt0, piv, pv[0], ord);
+    simd_double_store_v4(v, wl0, wr0, vp0);
+    ghost let s1 = v.view();
+    assert simd_seq(l0) == buf0.take(4) by {
+        simd_seq_props(l0);
+        simd_seq_props(r0);
+    };
+    seq_subrange_eq_outside(s1, s0, wl0 as int, wr0 as int, lo as int, wl0 as int);
+    seq_subrange_eq_outside(s1, s0, wl0 as int, wr0 as int, wr0 as int, hi as int);
+    seq_subrange_take_eq(s1, simd_seq(vp0), wl0 as int, lt0 as int);
+    seq_subrange_skip_eq(s1, simd_seq(vp0), wr0 as int, lt0 as int);
+    part_drain_one_perm(
+        s0,
+        s1,
+        lo as int,
+        wl0 as int,
+        wr0 as int,
+        hi as int,
+        buf0,
+        simd_seq(l0),
+        simd_seq(vp0),
+        lt0 as int,
+    );
+    part_left_extend_left::<T, STRICT>(s0, s1, simd_seq(vp0), lo as int, wl0 as int, lt0 as int, piv);
+    part_left_extend_right::<T, STRICT>(s0, s1, simd_seq(vp0), wr0 as int, hi as int, lt0 as int, piv);
+    seq_eq_outside_widen(s1, s0, wl0 as int, wr0 as int, lo as int, hi as int);
+    let wl = wl0 + lt0;
+    let wr = wr0 - (4 - lt0);
+    let (vp1, lt1) = simd_part_one_v4::<T, K, O, M, STRICT>(r0, pv, ord);
+    simd_v4_key_to_part_left::<T, K, O, STRICT>(vp1, lt1, piv, pv[0], ord);
+    simd_store_v4_at(v, wl, vp1);
+    ghost let s2 = v.view();
+    simd_seq4_eq_subrange(s2, wl as int, vp1);
+    assert buf0.skip(4) == simd_seq(r0) by {
+        simd_seq_props(l0);
+        simd_seq_props(r0);
+    };
+    seq_subrange_eq_outside(s2, s1, wl as int, wr as int, lo as int, wl as int);
+    seq_subrange_eq_outside(s2, s1, wl as int, wr as int, wr as int, hi as int);
+    seq_subrange_take_eq(s2, simd_seq(vp1), wl as int, lt1 as int);
+    seq_subrange_skip_eq(s2, simd_seq(vp1), wr as int, lt1 as int);
+    part_drain_final_perm(s1, s2, lo as int, wl as int, wr as int, hi as int, buf0.skip(4), simd_seq(r0), simd_seq(vp1));
+    perm_trans_cf(
+        s2.subrange(lo as int, hi as int),
+        part_bag(s1, lo as int, wl as int, wl as int, wl as int, wr as int, hi as int, buf0.skip(4)),
+        bag0,
+    );
+    seq_eq_outside_widen(s2, s1, wl as int, wr as int, lo as int, hi as int);
+    seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
+    part_left_extend_left::<T, STRICT>(s1, s2, simd_seq(vp1), lo as int, wl as int, lt1 as int, piv);
+    part_left_extend_right::<T, STRICT>(s1, s2, simd_seq(vp1), wr as int, hi as int, lt1 as int, piv);
+    let mid = wl + lt1;
+    part_left_unpack::<T, STRICT>(v.view(), lo as int, mid as int, hi as int, piv);
+    return mid;
+}
+
+@always_inline
+const fn simd_part_drain8_v4<
+    T: SimdElement + Ord + Copy,
+    K: SimdMax,
+    O: SimdOrder<T, K, 4>,
+    M: SimdPartMask4<T>,
+    const STRICT: usize
+>(
+    v: []mut T,
+    lo: usize,
+    wl0: usize,
+    wr0: usize,
+    hi: usize,
+    piv: T,
+    pv: Simd<K, 4>,
+    ord: O,
+    l0: Simd<T, 4>,
+    l1: Simd<T, 4>,
+    l2: Simd<T, 4>,
+    l3: Simd<T, 4>,
+    r0: Simd<T, 4>,
+    r1: Simd<T, 4>,
+    r2: Simd<T, 4>,
+    r3: Simd<T, 4>,
+) usize
+    requires lo <= wl0 && wl0 <= wr0 && wr0 - wl0 == 32 && wr0 <= hi && hi <= v.len()
+    requires pv[0] == O::to_key_spec(piv) && pv[1] == pv[0] && pv[2] == pv[0] && pv[3] == pv[0]
+    requires forall a in lo as int..wl0 as int { part_left(v.view()[a], piv, STRICT) }
+    requires forall b in wr0 as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
+    ensures |mid| lo <= mid && mid <= hi && v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(
+        v.view().subrange(lo as int, hi as int),
+        part_bag(
+            old(v.view()),
+            lo as int,
+            wl0 as int,
+            wl0 as int,
+            wl0 as int,
+            wr0 as int,
+            hi as int,
+            simd_seq(l0).concat(simd_seq(l1)).concat(simd_seq(l2)).concat(simd_seq(l3)).concat(
+                simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2)).concat(simd_seq(r3)),
+            ),
+        ),
+    )
+    ensures |mid| STRICT != 0 ==> forall a in lo as int..mid as int { T::less(&v.view()[a], &piv) }
+    ensures |mid| STRICT != 0 ==> forall b in mid as int..hi as int { !T::less(&v.view()[b], &piv) }
+    ensures |mid| STRICT == 0 ==> forall a in lo as int..mid as int { !T::less(&piv, &v.view()[a]) }
+    ensures |mid| STRICT == 0 ==> forall b in mid as int..hi as int { T::less(&piv, &v.view()[b]) }
+    panics if false
+{
+    simd_seq_props(l0);
+    simd_seq_props(l1);
+    simd_seq_props(l2);
+    simd_seq_props(l3);
+    simd_seq_props(r0);
+    simd_seq_props(r1);
+    simd_seq_props(r2);
+    simd_seq_props(r3);
+    ghost let s0 = v.view();
+    ghost let buf0 = simd_seq(l0).concat(simd_seq(l1)).concat(simd_seq(l2)).concat(simd_seq(l3)).concat(
+        simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2)).concat(simd_seq(r3)),
+    );
+    ghost let bag0 = part_bag(s0, lo as int, wl0 as int, wl0 as int, wl0 as int, wr0 as int, hi as int, buf0);
+    seq_eq_outside_refl(s0, lo as int, hi as int);
+    seq_perm_refl(bag0);
+    let bufs: [Simd<T, 4>; 7] = [l0, l1, l2, l3, r0, r1, r2];
+    let mut wl = wl0;
+    let mut wr = wr0;
+    let mut i: usize = 0;
+    while i < 7
+        invariant i <= 7 && lo <= wl && wl <= wr && wr <= hi && hi <= v.len()
+        invariant v.view().len() == s0.len()
+        invariant wr as int - wl as int == 32 - 4 * i as int
+        invariant seq_eq_outside(v.view(), s0, lo as int, hi as int)
+        invariant seq_perm(
+            part_bag(
+                v.view(),
+                lo as int,
+                wl as int,
+                wl as int,
+                wl as int,
+                wr as int,
+                hi as int,
+                buf0.skip(4 * i as int),
+            ),
+            bag0,
+        )
+        invariant forall a in lo as int..wl as int { part_left(v.view()[a], piv, STRICT) }
+        invariant forall b in wr as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
+        decreases 7 - i
+    {
+        ghost let sb = v.view();
+        let bi = bufs[i];
+        let (vp, lt) = simd_part_one_v4::<T, K, O, M, STRICT>(bi, pv, ord);
+        simd_v4_key_to_part_left::<T, K, O, STRICT>(vp, lt, piv, pv[0], ord);
+        simd_double_store_v4(v, wl, wr, vp);
+        ghost let sn = v.view();
+        buf8_chunk_eq(bufs, r3, buf0, i);
+        seq_subrange_eq_outside(sn, sb, wl as int, wr as int, lo as int, wl as int);
+        seq_subrange_eq_outside(sn, sb, wl as int, wr as int, wr as int, hi as int);
+        seq_subrange_take_eq(sn, simd_seq(vp), wl as int, lt as int);
+        seq_subrange_skip_eq(sn, simd_seq(vp), wr as int, lt as int);
+        part_drain_one_perm(
+            sb,
+            sn,
+            lo as int,
+            wl as int,
+            wr as int,
+            hi as int,
+            buf0.skip(4 * i as int),
+            simd_seq(bi),
+            simd_seq(vp),
+            lt as int,
+        );
+        perm_trans_cf(
+            part_bag(
+                sn,
+                lo as int,
+                wl as int + lt as int,
+                wl as int + lt as int,
+                wl as int + lt as int,
+                wr as int - (4 - lt as int),
+                hi as int,
+                buf0.skip(4 * i as int).skip(4),
+            ),
+            part_bag(sb, lo as int, wl as int, wl as int, wl as int, wr as int, hi as int, buf0.skip(4 * i as int)),
+            bag0,
+        );
+        part_bag_buf_skip_perm(
+            sn,
+            bag0,
+            lo as int,
+            wl as int + lt as int,
+            wr as int - (4 - lt as int),
+            hi as int,
+            buf0,
+            i as int,
+        );
+        seq_eq_outside_widen(sn, sb, wl as int, wr as int, lo as int, hi as int);
+        seq_eq_outside_trans(sn, sb, s0, lo as int, hi as int);
+        part_left_extend_left::<T, STRICT>(sb, sn, simd_seq(vp), lo as int, wl as int, lt as int, piv);
+        part_left_extend_right::<T, STRICT>(sb, sn, simd_seq(vp), wr as int, hi as int, lt as int, piv);
+        wl = wl.wrapping_add(lt);
+        wr = wr.wrapping_sub(4usize.wrapping_sub(lt));
+        i += 1;
+    }
+    ghost let sbf = v.view();
+    let (vpf, ltf) = simd_part_one_v4::<T, K, O, M, STRICT>(r3, pv, ord);
+    simd_v4_key_to_part_left::<T, K, O, STRICT>(vpf, ltf, piv, pv[0], ord);
+    simd_store_v4_at(v, wl, vpf);
+    ghost let snf = v.view();
+    simd_seq4_eq_subrange(snf, wl as int, vpf);
+    buf8_chunk_eq(bufs, r3, buf0, 7);
+    seq_subrange_eq_outside(snf, sbf, wl as int, wr as int, lo as int, wl as int);
+    seq_subrange_eq_outside(snf, sbf, wl as int, wr as int, wr as int, hi as int);
+    seq_subrange_take_eq(snf, simd_seq(vpf), wl as int, ltf as int);
+    seq_subrange_skip_eq(snf, simd_seq(vpf), wr as int, ltf as int);
+    part_drain_final_perm(
+        sbf,
+        snf,
+        lo as int,
+        wl as int,
+        wr as int,
+        hi as int,
+        buf0.skip(28),
+        simd_seq(r3),
+        simd_seq(vpf),
+    );
+    perm_trans_cf(
+        snf.subrange(lo as int, hi as int),
+        part_bag(sbf, lo as int, wl as int, wl as int, wl as int, wr as int, hi as int, buf0.skip(28)),
+        bag0,
+    );
+    seq_eq_outside_widen(snf, sbf, wl as int, wr as int, lo as int, hi as int);
+    seq_eq_outside_trans(snf, sbf, s0, lo as int, hi as int);
+    part_left_extend_left::<T, STRICT>(sbf, snf, simd_seq(vpf), lo as int, wl as int, ltf as int, piv);
+    part_left_extend_right::<T, STRICT>(sbf, snf, simd_seq(vpf), wr as int, hi as int, ltf as int, piv);
+    let mid = wl + ltf;
+    part_left_unpack::<T, STRICT>(v.view(), lo as int, mid as int, hi as int, piv);
+    return mid;
+}
+
+@always_inline
+const fn simd_part_small_v4<
+    T: SimdElement + Ord + Copy,
+    K: SimdMax,
+    O: SimdOrder<T, K, 4>,
+    M: SimdPartMask4<T>,
+    const STRICT: usize
+>(v: []mut T, lo: usize, hi: usize, piv: T, ord: O) usize
+    requires lo <= hi && hi <= v.len() && hi - lo >= 8
+    ensures |mid| lo <= mid && mid <= hi && v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures |mid| STRICT != 0 ==> forall a in lo as int..mid as int { T::less(&v.view()[a], &piv) }
+    ensures |mid| STRICT != 0 ==> forall b in mid as int..hi as int { !T::less(&v.view()[b], &piv) }
+    ensures |mid| STRICT == 0 ==> forall a in lo as int..mid as int { !T::less(&piv, &v.view()[a]) }
+    ensures |mid| STRICT == 0 ==> forall b in mid as int..hi as int { T::less(&piv, &v.view()[b]) }
+    panics if false
+{
+    ghost let s0 = v.view();
+    seq_eq_outside_refl(s0, lo as int, hi as int);
+    let piv_k = ord.to_key(piv);
+    let pv = Simd::<K, 4>::splat(piv_k);
+    let l0 = simd_load_v4_at(v, lo);
+    let r0 = simd_load_v4_at(v, hi - 4);
+    ghost let buf0 = simd_seq(l0).concat(simd_seq(r0));
+    assert buf0 == s0.subrange(lo as int, lo as int + 4).concat(s0.subrange(hi as int - 4, hi as int)) by {
+        simd_seq_props(l0);
+        simd_seq_props(r0);
+    };
+    part_bag_init(s0, lo as int, hi as int, 4, buf0);
+    let mut wl = lo;
+    let mut rl = lo + 4;
+    let mut rr = hi - 4;
+    let mut wr = hi;
+    while rr - rl >= 4
+        invariant lo <= wl && wl <= rl && rl <= rr && rr <= wr && wr <= hi && hi <= v.len()
+        invariant v.view().len() == s0.len() && piv_k == O::to_key_spec(piv)
+        invariant rl as int - wl as int + (wr as int - rr as int) == 8
+        invariant seq_eq_outside(v.view(), s0, lo as int, hi as int)
+        invariant seq_perm(
+            part_bag(v.view(), lo as int, wl as int, rl as int, rr as int, wr as int, hi as int, buf0),
+            s0.subrange(lo as int, hi as int),
+        )
+        invariant forall a in lo as int..wl as int { part_left(v.view()[a], piv, STRICT) }
+        invariant forall b in wr as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
+        decreases rr - rl
+    {
+        ghost let sb = v.view();
+        ghost let rl0 = rl;
+        ghost let rr0 = rr;
+        let take_l = rl - wl <= wr - rr;
+        let src = if take_l {
+            rl
+        } else {
+            rr - 4
+        };
+        let cur = simd_load_v4_at(v, src);
+        rl = rl + if take_l {
+            4
+        } else {
+            0
+        };
+        rr = rr - if take_l {
+            0
+        } else {
+            4
+        };
+        let (vp, lt) = simd_part_one_v4::<T, K, O, M, STRICT>(cur, pv, ord);
+        simd_v4_key_to_part_left::<T, K, O, STRICT>(vp, lt, piv, pv[0], ord);
+        simd_double_store_v4(v, wl, wr, vp);
+        part_step4_ok::<T, STRICT>(
+            sb,
+            v.view(),
+            s0,
+            lo as int,
+            wl as int,
+            rl0 as int,
+            rr0 as int,
+            wr as int,
+            hi as int,
+            buf0,
+            take_l,
+            cur,
+            vp,
+            lt as int,
+            piv,
+        );
+        wl = wl + lt;
+        wr = wr - (4 - lt);
+    }
+    ghost let st0 = v.view();
+    let (wl1, wr1) = simd_part_tail1_ord::<T, K, O, STRICT>(v, lo, wl, rl, rr, wr, hi, piv, piv_k, ord);
+    ghost let sb0 = v.view();
+    seq_eq_outside_trans(sb0, st0, s0, lo as int, hi as int);
+    part_bag_add_buf_perm(
+        sb0,
+        st0,
+        lo as int,
+        wl1 as int,
+        wr1 as int,
+        wl as int,
+        rl as int,
+        rr as int,
+        wr as int,
+        hi as int,
+        buf0,
+    );
+    perm_trans_cf(
+        part_bag(sb0, lo as int, wl1 as int, wl1 as int, wl1 as int, wr1 as int, hi as int, buf0),
+        part_bag(st0, lo as int, wl as int, rl as int, rr as int, wr as int, hi as int, buf0),
+        s0.subrange(lo as int, hi as int),
+    );
+    let mid = simd_part_drain2_v4::<T, K, O, M, STRICT>(v, lo, wl1, wr1, hi, piv, pv, ord, l0, r0);
+    seq_eq_outside_trans(v.view(), sb0, s0, lo as int, hi as int);
+    perm_trans_cf(
+        v.view().subrange(lo as int, hi as int),
+        part_bag(sb0, lo as int, wl1 as int, wl1 as int, wl1 as int, wr1 as int, hi as int, buf0),
+        s0.subrange(lo as int, hi as int),
+    );
+    seq_perm_from_eq_outside_sub(v.view(), s0, lo as int, hi as int);
+    return mid;
+}
+
+@always_inline
+const fn simd_part_large_v4<
+    T: SimdElement + Ord + Copy,
+    K: SimdMax,
+    O: SimdOrder<T, K, 4>,
+    M: SimdPartMask4<T>,
+    const STRICT: usize
+>(v: []mut T, lo: usize, hi: usize, piv: T, ord: O) usize
+    requires lo <= hi && hi <= v.len() && hi - lo >= 32
+    ensures |mid| lo <= mid && mid <= hi && v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures |mid| STRICT != 0 ==> forall a in lo as int..mid as int { T::less(&v.view()[a], &piv) }
+    ensures |mid| STRICT != 0 ==> forall b in mid as int..hi as int { !T::less(&v.view()[b], &piv) }
+    ensures |mid| STRICT == 0 ==> forall a in lo as int..mid as int { !T::less(&piv, &v.view()[a]) }
+    ensures |mid| STRICT == 0 ==> forall b in mid as int..hi as int { T::less(&piv, &v.view()[b]) }
+    panics if false
+{
+    ghost let s0 = v.view();
+    seq_eq_outside_refl(s0, lo as int, hi as int);
+    let piv_k = ord.to_key(piv);
+    let pv = Simd::<K, 4>::splat(piv_k);
+    let l0 = simd_load_v4_at(v, lo);
+    let l1 = simd_load_v4_at(v, lo + 4);
+    let l2 = simd_load_v4_at(v, lo + 8);
+    let l3 = simd_load_v4_at(v, lo + 12);
+    let r0 = simd_load_v4_at(v, hi - 16);
+    let r1 = simd_load_v4_at(v, hi - 12);
+    let r2 = simd_load_v4_at(v, hi - 8);
+    let r3 = simd_load_v4_at(v, hi - 4);
+    ghost let bl = simd_seq(l0).concat(simd_seq(l1)).concat(simd_seq(l2)).concat(simd_seq(l3));
+    ghost let br = simd_seq(r0).concat(simd_seq(r1)).concat(simd_seq(r2)).concat(simd_seq(r3));
+    seq_concat4_subrange(s0, lo as int, simd_seq(l0), simd_seq(l1), simd_seq(l2), simd_seq(l3));
+    seq_concat4_subrange(s0, hi as int - 16, simd_seq(r0), simd_seq(r1), simd_seq(r2), simd_seq(r3));
+    ghost let buf0 = bl.concat(br);
+    part_bag_init(s0, lo as int, hi as int, 16, buf0);
+    let mut wl = lo;
+    let mut rl = lo + 16;
+    let mut rr = hi - 16;
+    let mut wr = hi;
+
+    while rr - rl >= 16
+        invariant lo <= wl && wl <= rl && rl <= rr && rr <= wr && wr <= hi && hi <= v.len()
+        invariant v.view().len() == s0.len() && piv_k == O::to_key_spec(piv)
+        invariant rl as int - wl as int + (wr as int - rr as int) == 32
+        invariant seq_eq_outside(v.view(), s0, lo as int, hi as int)
+        invariant seq_perm(
+            part_bag(v.view(), lo as int, wl as int, rl as int, rr as int, wr as int, hi as int, buf0),
+            s0.subrange(lo as int, hi as int),
+        )
+        invariant forall a in lo as int..wl as int { part_left(v.view()[a], piv, STRICT) }
+        invariant forall b in wr as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
+        decreases rr - rl
+    {
+        ghost let sb = v.view();
+        ghost let rl0 = rl;
+        ghost let rr0 = rr;
+        let take_l = rl - wl <= wr - rr;
+        let src = if take_l {
+            rl
+        } else {
+            rr - 16
+        };
+        let c0 = simd_load_v4_at(v, src);
+        let c1 = simd_load_v4_at(v, src + 4);
+        let c2 = simd_load_v4_at(v, src + 8);
+        let c3 = simd_load_v4_at(v, src + 12);
+        rl = rl + if take_l {
+            16
+        } else {
+            0
+        };
+        rr = rr - if take_l {
+            0
+        } else {
+            16
+        };
+        let (vp0, lt0) = simd_part_one_v4::<T, K, O, M, STRICT>(c0, pv, ord);
+        let (vp1, lt1) = simd_part_one_v4::<T, K, O, M, STRICT>(c1, pv, ord);
+        let (vp2, lt2) = simd_part_one_v4::<T, K, O, M, STRICT>(c2, pv, ord);
+        let (vp3, lt3) = simd_part_one_v4::<T, K, O, M, STRICT>(c3, pv, ord);
+        simd_v4_key_to_part_left::<T, K, O, STRICT>(vp0, lt0, piv, pv[0], ord);
+        simd_v4_key_to_part_left::<T, K, O, STRICT>(vp1, lt1, piv, pv[0], ord);
+        simd_v4_key_to_part_left::<T, K, O, STRICT>(vp2, lt2, piv, pv[0], ord);
+        simd_v4_key_to_part_left::<T, K, O, STRICT>(vp3, lt3, piv, pv[0], ord);
+        let (wl4, wr4) = simd_batch4_store_v4(v, wl, wr, vp0, lt0, vp1, lt1, vp2, lt2, vp3, lt3);
+        part_step16_ok::<T, STRICT>(
+            sb,
+            v.view(),
+            s0,
+            lo as int,
+            wl as int,
+            rl0 as int,
+            rr0 as int,
+            wr as int,
+            hi as int,
+            buf0,
+            take_l,
+            c0,
+            c1,
+            c2,
+            c3,
+            vp0,
+            lt0 as int,
+            vp1,
+            lt1 as int,
+            vp2,
+            lt2 as int,
+            vp3,
+            lt3 as int,
+            piv,
+        );
+        wl = wl4;
+        wr = wr4;
+    }
+    while rr - rl >= 4
+        invariant lo <= wl && wl <= rl && rl <= rr && rr <= wr && wr <= hi && hi <= v.len()
+        invariant v.view().len() == s0.len() && piv_k == O::to_key_spec(piv)
+        invariant rl as int - wl as int + (wr as int - rr as int) == 32
+        invariant seq_eq_outside(v.view(), s0, lo as int, hi as int)
+        invariant seq_perm(
+            part_bag(v.view(), lo as int, wl as int, rl as int, rr as int, wr as int, hi as int, buf0),
+            s0.subrange(lo as int, hi as int),
+        )
+        invariant forall a in lo as int..wl as int { part_left(v.view()[a], piv, STRICT) }
+        invariant forall b in wr as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
+        decreases rr - rl
+    {
+        ghost let sb = v.view();
+        ghost let rl0 = rl;
+        ghost let rr0 = rr;
+        let take_l = rl - wl <= wr - rr;
+        let src = if take_l {
+            rl
+        } else {
+            rr - 4
+        };
+        let cur = simd_load_v4_at(v, src);
+        rl = rl + if take_l {
+            4
+        } else {
+            0
+        };
+        rr = rr - if take_l {
+            0
+        } else {
+            4
+        };
+        let (vp, lt) = simd_part_one_v4::<T, K, O, M, STRICT>(cur, pv, ord);
+        simd_v4_key_to_part_left::<T, K, O, STRICT>(vp, lt, piv, pv[0], ord);
+        simd_double_store_v4(v, wl, wr, vp);
+        part_step4_ok::<T, STRICT>(
+            sb,
+            v.view(),
+            s0,
+            lo as int,
+            wl as int,
+            rl0 as int,
+            rr0 as int,
+            wr as int,
+            hi as int,
+            buf0,
+            take_l,
+            cur,
+            vp,
+            lt as int,
+            piv,
+        );
+        wl = wl + lt;
+        wr = wr - (4 - lt);
+    }
+    ghost let st0 = v.view();
+    let (wl1, wr1) = simd_part_tail1_ord::<T, K, O, STRICT>(v, lo, wl, rl, rr, wr, hi, piv, piv_k, ord);
+    ghost let sb0 = v.view();
+    seq_eq_outside_trans(sb0, st0, s0, lo as int, hi as int);
+    part_bag_add_buf_perm(
+        sb0,
+        st0,
+        lo as int,
+        wl1 as int,
+        wr1 as int,
+        wl as int,
+        rl as int,
+        rr as int,
+        wr as int,
+        hi as int,
+        buf0,
+    );
+    perm_trans_cf(
+        part_bag(sb0, lo as int, wl1 as int, wl1 as int, wl1 as int, wr1 as int, hi as int, buf0),
+        part_bag(st0, lo as int, wl as int, rl as int, rr as int, wr as int, hi as int, buf0),
+        s0.subrange(lo as int, hi as int),
+    );
+    let mid = simd_part_drain8_v4::<T, K, O, M, STRICT>(
+        v,
+        lo,
+        wl1,
+        wr1,
+        hi,
+        piv,
+        pv,
+        ord,
+        l0,
+        l1,
+        l2,
+        l3,
+        r0,
+        r1,
+        r2,
+        r3,
+    );
+    seq_eq_outside_trans(v.view(), sb0, s0, lo as int, hi as int);
+    perm_trans_cf(
+        v.view().subrange(lo as int, hi as int),
+        part_bag(sb0, lo as int, wl1 as int, wl1 as int, wl1 as int, wr1 as int, hi as int, buf0),
+        s0.subrange(lo as int, hi as int),
+    );
+    seq_perm_from_eq_outside_sub(v.view(), s0, lo as int, hi as int);
+    return mid;
+}
+
 const fn simd_partition_v4<
     T: SimdElement + Ord + Copy,
-    K: SimdInt + Ord + Copy,
+    K: SimdMax,
     O: SimdOrder<T, K, 4>,
+    M: SimdPartMask4<T>,
     const STRICT: usize
 >(v: []mut T, lo: usize, hi: usize, piv: T, ord: O) usize
     requires lo <= hi && hi <= v.len()
@@ -15746,511 +25660,13 @@ const fn simd_partition_v4<
     panics if false
 {
     let n = hi.wrapping_sub(lo);
-    let base = v.ptr;
-    let piv_k = ord.to_key(piv);
     if n < 32 {
         if n < 8 {
-            let mut w = lo;
-            for i in lo..hi {
-                let x = unsafe base[i];
-                let xk = ord.to_key(x);
-                let go_l = if STRICT != 0 {
-                    xk < piv_k
-                } else {
-                    xk <= piv_k
-                };
-                if go_l {
-                    unsafe base[i] = unsafe base[w];
-                    unsafe base[w] = x;
-                    w = w.wrapping_add(1);
-                }
-            }
-            return w;
+            return simd_part_scalar_ord::<T, K, O, STRICT>(v, lo, hi, piv, ord);
         }
-        let pv = Simd::<K, 4>::splat(piv_k);
-        let l0 = unsafe load_unaligned::<T, 4>(base + lo);
-        let r0 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(4));
-        let mut wl = lo;
-        let mut rl = lo.wrapping_add(4);
-        let mut rr = hi.wrapping_sub(4);
-        let mut wr = hi;
-        while rl.wrapping_add(4) <= rr {
-            let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
-            let src = if take_l {
-                rl
-            } else {
-                rr.wrapping_sub(4)
-            };
-            let cur = unsafe load_unaligned::<T, 4>(base + src);
-            rl = rl.wrapping_add(
-                if take_l {
-                    4
-                } else {
-                    0
-                },
-            );
-            rr = rr.wrapping_sub(
-                if take_l {
-                    0
-                } else {
-                    4
-                },
-            );
-            let (vp, lt) = simd_part_one_v4::<T, K, O, STRICT>(cur, pv, ord);
-            unsafe store_unaligned(base + wl, vp);
-            unsafe store_unaligned(base + wr.wrapping_sub(4), vp);
-            wl = wl.wrapping_add(lt);
-            wr = wr.wrapping_sub(4usize.wrapping_sub(lt));
-        }
-        while rl < rr {
-            let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
-            let src = if take_l {
-                rl
-            } else {
-                rr.wrapping_sub(1)
-            };
-            let x = unsafe base[src];
-            rl = rl.wrapping_add(
-                if take_l {
-                    1
-                } else {
-                    0
-                },
-            );
-            rr = rr.wrapping_sub(
-                if take_l {
-                    0
-                } else {
-                    1
-                },
-            );
-            let xk = ord.to_key(x);
-            let g = if STRICT != 0 {
-                xk < piv_k
-            } else {
-                xk <= piv_k
-            } as usize;
-            unsafe base[wl] = x;
-            unsafe base[wr.wrapping_sub(1)] = x;
-            wl = wl.wrapping_add(g);
-            wr = wr.wrapping_sub(1usize.wrapping_sub(g));
-        }
-        let (vp0, lt0) = simd_part_one_v4::<T, K, O, STRICT>(l0, pv, ord);
-        unsafe store_unaligned(base + wl, vp0);
-        unsafe store_unaligned(base + wr.wrapping_sub(4), vp0);
-        wl = wl.wrapping_add(lt0);
-        let (vp1, lt1) = simd_part_one_v4::<T, K, O, STRICT>(r0, pv, ord);
-        unsafe store_unaligned(base + wl, vp1);
-        return wl.wrapping_add(lt1);
+        return simd_part_small_v4::<T, K, O, M, STRICT>(v, lo, hi, piv, ord);
     }
-
-    let pv = Simd::<K, 4>::splat(piv_k);
-    let l0 = unsafe load_unaligned::<T, 4>(base + lo);
-    let l1 = unsafe load_unaligned::<T, 4>(base + lo.wrapping_add(4));
-    let l2 = unsafe load_unaligned::<T, 4>(base + lo.wrapping_add(8));
-    let l3 = unsafe load_unaligned::<T, 4>(base + lo.wrapping_add(12));
-    let r0 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(16));
-    let r1 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(12));
-    let r2 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(8));
-    let r3 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(4));
-    let mut wl = lo;
-    let mut rl = lo.wrapping_add(16);
-    let mut rr = hi.wrapping_sub(16);
-    let mut wr = hi;
-
-    while rl.wrapping_add(16) <= rr {
-        let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
-        let src = if take_l {
-            rl
-        } else {
-            rr.wrapping_sub(16)
-        };
-        let c0 = unsafe load_unaligned::<T, 4>(base + src);
-        let c1 = unsafe load_unaligned::<T, 4>(base + src.wrapping_add(4));
-        let c2 = unsafe load_unaligned::<T, 4>(base + src.wrapping_add(8));
-        let c3 = unsafe load_unaligned::<T, 4>(base + src.wrapping_add(12));
-        rl = rl.wrapping_add(
-            if take_l {
-                16
-            } else {
-                0
-            },
-        );
-        rr = rr.wrapping_sub(
-            if take_l {
-                0
-            } else {
-                16
-            },
-        );
-
-        let (vp0, lt0) = simd_part_one_v4::<T, K, O, STRICT>(c0, pv, ord);
-        let (vp1, lt1) = simd_part_one_v4::<T, K, O, STRICT>(c1, pv, ord);
-        let (vp2, lt2) = simd_part_one_v4::<T, K, O, STRICT>(c2, pv, ord);
-        let (vp3, lt3) = simd_part_one_v4::<T, K, O, STRICT>(c3, pv, ord);
-
-        let lt01 = lt0.wrapping_add(lt1);
-        let lt012 = lt01.wrapping_add(lt2);
-        let lt0123 = lt012.wrapping_add(lt3);
-        let wl1 = wl.wrapping_add(lt0);
-        let wl2 = wl.wrapping_add(lt01);
-        let wl3 = wl.wrapping_add(lt012);
-        let wl4 = wl.wrapping_add(lt0123);
-        let wr1 = wr.wrapping_sub(4usize.wrapping_sub(lt0));
-        let wr2 = wr.wrapping_sub(8usize.wrapping_sub(lt01));
-        let wr3 = wr.wrapping_sub(12usize.wrapping_sub(lt012));
-        let wr4 = wr.wrapping_sub(16usize.wrapping_sub(lt0123));
-
-        unsafe store_unaligned(base + wl, vp0);
-        unsafe store_unaligned(base + wl1, vp1);
-        unsafe store_unaligned(base + wl2, vp2);
-        unsafe store_unaligned(base + wl3, vp3);
-        unsafe store_unaligned(base + wr.wrapping_sub(4), vp0);
-        unsafe store_unaligned(base + wr1.wrapping_sub(4), vp1);
-        unsafe store_unaligned(base + wr2.wrapping_sub(4), vp2);
-        unsafe store_unaligned(base + wr3.wrapping_sub(4), vp3);
-        wl = wl4;
-        wr = wr4;
-    }
-    while rl.wrapping_add(4) <= rr {
-        let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
-        let src = if take_l {
-            rl
-        } else {
-            rr.wrapping_sub(4)
-        };
-        let cur = unsafe load_unaligned::<T, 4>(base + src);
-        rl = rl.wrapping_add(
-            if take_l {
-                4
-            } else {
-                0
-            },
-        );
-        rr = rr.wrapping_sub(
-            if take_l {
-                0
-            } else {
-                4
-            },
-        );
-        let (vp, lt) = simd_part_one_v4::<T, K, O, STRICT>(cur, pv, ord);
-        unsafe store_unaligned(base + wl, vp);
-        unsafe store_unaligned(base + wr.wrapping_sub(4), vp);
-        wl = wl.wrapping_add(lt);
-        wr = wr.wrapping_sub(4usize.wrapping_sub(lt));
-    }
-    while rl < rr {
-        let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
-        let src = if take_l {
-            rl
-        } else {
-            rr.wrapping_sub(1)
-        };
-        let x = unsafe base[src];
-        rl = rl.wrapping_add(
-            if take_l {
-                1
-            } else {
-                0
-            },
-        );
-        rr = rr.wrapping_sub(
-            if take_l {
-                0
-            } else {
-                1
-            },
-        );
-        let xk = ord.to_key(x);
-        let g = if STRICT != 0 {
-            xk < piv_k
-        } else {
-            xk <= piv_k
-        } as usize;
-        unsafe base[wl] = x;
-        unsafe base[wr.wrapping_sub(1)] = x;
-        wl = wl.wrapping_add(g);
-        wr = wr.wrapping_sub(1usize.wrapping_sub(g));
-    }
-    let bufs: [Simd<T, 4>; 7] = [l0, l1, l2, l3, r0, r1, r2];
-    let bp = (&bufs[0]) as *const Simd<T, 4>;
-    for i in 0..7usize {
-        let (vp, lt) = simd_part_one_v4::<T, K, O, STRICT>(unsafe bp[i], pv, ord);
-        unsafe store_unaligned(base + wl, vp);
-        unsafe store_unaligned(base + wr.wrapping_sub(4), vp);
-        wl = wl.wrapping_add(lt);
-        wr = wr.wrapping_sub(4usize.wrapping_sub(lt));
-    }
-    let (vpf, ltf) = simd_part_one_v4::<T, K, O, STRICT>(r3, pv, ord);
-    unsafe store_unaligned(base + wl, vpf);
-    return wl.wrapping_add(ltf);
-}
-
-@always_inline
-const fn simd_part_one_v4_16<T: SimdInt, const STRICT: usize>(cur: Simd<T, 4>, pv: Simd<T, 4>) (Simd<T, 4>, usize)
-    panics if false
-{
-    let m = if STRICT != 0 {
-        cur.less_than(pv)
-    } else {
-        cur.less_equal(pv)
-    };
-    let bits = m.to_bits() as usize;
-    let lt = (unsafe SIMD_POP4[bits]) as usize;
-    let perm = unsafe load_unaligned::<u8, 8>((&SIMD_PERM4_16[0]) as *const u8 + bits.wrapping_mul(8));
-    let vp = swizzle_or_zero(cur.bitcast::<u8, 8>(), perm).bitcast::<T, 4>();
-    return (vp, lt);
-}
-
-@trusted
-const fn simd_partition_v4_16<T: SimdInt + Ord + Copy, const STRICT: usize>(v: []mut T, lo: usize, hi: usize, piv: T) usize
-    requires lo <= hi && hi <= v.len()
-    ensures |mid| lo <= mid && mid <= hi && v.view().len() == old(v.view()).len()
-    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
-    ensures seq_perm(v.view(), old(v.view()))
-    ensures |mid| STRICT != 0 ==> forall a in lo as int..mid as int { T::less(&v.view()[a], &piv) }
-    ensures |mid| STRICT != 0 ==> forall b in mid as int..hi as int { !T::less(&v.view()[b], &piv) }
-    ensures |mid| STRICT == 0 ==> forall a in lo as int..mid as int { !T::less(&piv, &v.view()[a]) }
-    ensures |mid| STRICT == 0 ==> forall b in mid as int..hi as int { T::less(&piv, &v.view()[b]) }
-    panics if false
-{
-    let n = hi.wrapping_sub(lo);
-    let base = v.ptr;
-    if n < 32 {
-        if n < 8 {
-            let mut w = lo;
-            for i in lo..hi {
-                let x = unsafe base[i];
-                let go_l = if STRICT != 0 {
-                    x < piv
-                } else {
-                    x <= piv
-                };
-                if go_l {
-                    unsafe base[i] = unsafe base[w];
-                    unsafe base[w] = x;
-                    w = w.wrapping_add(1);
-                }
-            }
-            return w;
-        }
-        let pv = Simd::<T, 4>::splat(piv);
-        let l0 = unsafe load_unaligned::<T, 4>(base + lo);
-        let r0 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(4));
-        let mut wl = lo;
-        let mut rl = lo.wrapping_add(4);
-        let mut rr = hi.wrapping_sub(4);
-        let mut wr = hi;
-        while rl.wrapping_add(4) <= rr {
-            let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
-            let src = if take_l {
-                rl
-            } else {
-                rr.wrapping_sub(4)
-            };
-            let cur = unsafe load_unaligned::<T, 4>(base + src);
-            rl = rl.wrapping_add(
-                if take_l {
-                    4
-                } else {
-                    0
-                },
-            );
-            rr = rr.wrapping_sub(
-                if take_l {
-                    0
-                } else {
-                    4
-                },
-            );
-            let (vp, lt) = simd_part_one_v4_16::<T, STRICT>(cur, pv);
-            unsafe store_unaligned(base + wl, vp);
-            unsafe store_unaligned(base + wr.wrapping_sub(4), vp);
-            wl = wl.wrapping_add(lt);
-            wr = wr.wrapping_sub(4usize.wrapping_sub(lt));
-        }
-        while rl < rr {
-            let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
-            let src = if take_l {
-                rl
-            } else {
-                rr.wrapping_sub(1)
-            };
-            let x = unsafe base[src];
-            rl = rl.wrapping_add(
-                if take_l {
-                    1
-                } else {
-                    0
-                },
-            );
-            rr = rr.wrapping_sub(
-                if take_l {
-                    0
-                } else {
-                    1
-                },
-            );
-            let g = if STRICT != 0 {
-                x < piv
-            } else {
-                x <= piv
-            } as usize;
-            unsafe base[wl] = x;
-            unsafe base[wr.wrapping_sub(1)] = x;
-            wl = wl.wrapping_add(g);
-            wr = wr.wrapping_sub(1usize.wrapping_sub(g));
-        }
-        let (vp0, lt0) = simd_part_one_v4_16::<T, STRICT>(l0, pv);
-        unsafe store_unaligned(base + wl, vp0);
-        unsafe store_unaligned(base + wr.wrapping_sub(4), vp0);
-        wl = wl.wrapping_add(lt0);
-        let (vp1, lt1) = simd_part_one_v4_16::<T, STRICT>(r0, pv);
-        unsafe store_unaligned(base + wl, vp1);
-        return wl.wrapping_add(lt1);
-    }
-
-    let pv = Simd::<T, 4>::splat(piv);
-    let l0 = unsafe load_unaligned::<T, 4>(base + lo);
-    let l1 = unsafe load_unaligned::<T, 4>(base + lo.wrapping_add(4));
-    let l2 = unsafe load_unaligned::<T, 4>(base + lo.wrapping_add(8));
-    let l3 = unsafe load_unaligned::<T, 4>(base + lo.wrapping_add(12));
-    let r0 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(16));
-    let r1 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(12));
-    let r2 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(8));
-    let r3 = unsafe load_unaligned::<T, 4>(base + hi.wrapping_sub(4));
-    let mut wl = lo;
-    let mut rl = lo.wrapping_add(16);
-    let mut rr = hi.wrapping_sub(16);
-    let mut wr = hi;
-
-    while rl.wrapping_add(16) <= rr {
-        let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
-        let src = if take_l {
-            rl
-        } else {
-            rr.wrapping_sub(16)
-        };
-        let c0 = unsafe load_unaligned::<T, 4>(base + src);
-        let c1 = unsafe load_unaligned::<T, 4>(base + src.wrapping_add(4));
-        let c2 = unsafe load_unaligned::<T, 4>(base + src.wrapping_add(8));
-        let c3 = unsafe load_unaligned::<T, 4>(base + src.wrapping_add(12));
-        rl = rl.wrapping_add(
-            if take_l {
-                16
-            } else {
-                0
-            },
-        );
-        rr = rr.wrapping_sub(
-            if take_l {
-                0
-            } else {
-                16
-            },
-        );
-
-        let (vp0, lt0) = simd_part_one_v4_16::<T, STRICT>(c0, pv);
-        let (vp1, lt1) = simd_part_one_v4_16::<T, STRICT>(c1, pv);
-        let (vp2, lt2) = simd_part_one_v4_16::<T, STRICT>(c2, pv);
-        let (vp3, lt3) = simd_part_one_v4_16::<T, STRICT>(c3, pv);
-
-        let lt01 = lt0.wrapping_add(lt1);
-        let lt012 = lt01.wrapping_add(lt2);
-        let lt0123 = lt012.wrapping_add(lt3);
-        let wl1 = wl.wrapping_add(lt0);
-        let wl2 = wl.wrapping_add(lt01);
-        let wl3 = wl.wrapping_add(lt012);
-        let wl4 = wl.wrapping_add(lt0123);
-        let wr1 = wr.wrapping_sub(4usize.wrapping_sub(lt0));
-        let wr2 = wr.wrapping_sub(8usize.wrapping_sub(lt01));
-        let wr3 = wr.wrapping_sub(12usize.wrapping_sub(lt012));
-        let wr4 = wr.wrapping_sub(16usize.wrapping_sub(lt0123));
-
-        unsafe store_unaligned(base + wl, vp0);
-        unsafe store_unaligned(base + wl1, vp1);
-        unsafe store_unaligned(base + wl2, vp2);
-        unsafe store_unaligned(base + wl3, vp3);
-        unsafe store_unaligned(base + wr.wrapping_sub(4), vp0);
-        unsafe store_unaligned(base + wr1.wrapping_sub(4), vp1);
-        unsafe store_unaligned(base + wr2.wrapping_sub(4), vp2);
-        unsafe store_unaligned(base + wr3.wrapping_sub(4), vp3);
-        wl = wl4;
-        wr = wr4;
-    }
-    while rl.wrapping_add(4) <= rr {
-        let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
-        let src = if take_l {
-            rl
-        } else {
-            rr.wrapping_sub(4)
-        };
-        let cur = unsafe load_unaligned::<T, 4>(base + src);
-        rl = rl.wrapping_add(
-            if take_l {
-                4
-            } else {
-                0
-            },
-        );
-        rr = rr.wrapping_sub(
-            if take_l {
-                0
-            } else {
-                4
-            },
-        );
-        let (vp, lt) = simd_part_one_v4_16::<T, STRICT>(cur, pv);
-        unsafe store_unaligned(base + wl, vp);
-        unsafe store_unaligned(base + wr.wrapping_sub(4), vp);
-        wl = wl.wrapping_add(lt);
-        wr = wr.wrapping_sub(4usize.wrapping_sub(lt));
-    }
-    while rl < rr {
-        let take_l = rl.wrapping_sub(wl) <= wr.wrapping_sub(rr);
-        let src = if take_l {
-            rl
-        } else {
-            rr.wrapping_sub(1)
-        };
-        let x = unsafe base[src];
-        rl = rl.wrapping_add(
-            if take_l {
-                1
-            } else {
-                0
-            },
-        );
-        rr = rr.wrapping_sub(
-            if take_l {
-                0
-            } else {
-                1
-            },
-        );
-        let g = if STRICT != 0 {
-            x < piv
-        } else {
-            x <= piv
-        } as usize;
-        unsafe base[wl] = x;
-        unsafe base[wr.wrapping_sub(1)] = x;
-        wl = wl.wrapping_add(g);
-        wr = wr.wrapping_sub(1usize.wrapping_sub(g));
-    }
-    let bufs: [Simd<T, 4>; 7] = [l0, l1, l2, l3, r0, r1, r2];
-    let bp = (&bufs[0]) as *const Simd<T, 4>;
-    for i in 0..7usize {
-        let (vp, lt) = simd_part_one_v4_16::<T, STRICT>(unsafe bp[i], pv);
-        unsafe store_unaligned(base + wl, vp);
-        unsafe store_unaligned(base + wr.wrapping_sub(4), vp);
-        wl = wl.wrapping_add(lt);
-        wr = wr.wrapping_sub(4usize.wrapping_sub(lt));
-    }
-    let (vpf, ltf) = simd_part_one_v4_16::<T, STRICT>(r3, pv);
-    unsafe store_unaligned(base + wl, vpf);
-    return wl.wrapping_add(ltf);
+    return simd_part_large_v4::<T, K, O, M, STRICT>(v, lo, hi, piv, ord);
 }
 
 // Proved pivot-placing partition wrappers matching `sort_partition_by` and `sort_partition_equal`.
@@ -16289,9 +25705,7 @@ struct SimdKernelV2<T, K, O: Copy> {
     ord: O,
 }
 
-extend<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, O: SimdOrder<T, K, 2>> SimdKernelV2<T, K, O> as SimdSortKernel<
-    T
-> {
+extend<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>> SimdKernelV2<T, K, O> as SimdSortKernel<T> {
     spec fn small_max_spec() usize {
         return 16;
     }
@@ -16354,9 +25768,7 @@ struct SimdKernelV4<T, K, O: Copy> {
     ord: O,
 }
 
-extend<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, O: SimdOrder<T, K, 4>> SimdKernelV4<T, K, O> as SimdSortKernel<
-    T
-> {
+extend<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>> SimdKernelV4<T, K, O> as SimdSortKernel<T> {
     spec fn small_max_spec() usize {
         return 32;
     }
@@ -16382,7 +25794,7 @@ extend<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, O: SimdOrder<T, K, 
         ghost let s1 = v.view();
         swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
         let piv = unsafe v.ptr[lo];
-        let mid = simd_partition_v4::<T, K, O, 1>(v, lo + 1, hi, piv, self.ord);
+        let mid = simd_partition_v4::<T, K, O, SimdPartMask32, 1>(v, lo + 1, hi, piv, self.ord);
         ghost let s2 = v.view();
         seq_perm_trans(s2, s1, s0);
         seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
@@ -16403,7 +25815,7 @@ extend<T: SimdElement + Ord + Copy, K: SimdInt + Ord + Copy, O: SimdOrder<T, K, 
         ghost let s1 = v.view();
         swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
         let piv = unsafe v.ptr[lo];
-        let mid = simd_partition_v4::<T, K, O, 0>(v, lo + 1, hi, piv, self.ord);
+        let mid = simd_partition_v4::<T, K, O, SimdPartMask32, 0>(v, lo + 1, hi, piv, self.ord);
         ghost let s2 = v.view();
         seq_perm_trans(s2, s1, s0);
         seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
@@ -16419,7 +25831,7 @@ struct SimdKernelV16Bit<T: Copy> {
     max_val: T,
 }
 
-extend<T: SimdInt + Ord + Copy> SimdKernelV16Bit<T> as SimdSortKernel<T> {
+extend<T: SimdMax> SimdKernelV16Bit<T> as SimdSortKernel<T> {
     spec fn small_max_spec() usize {
         return 64;
     }
@@ -16431,16 +25843,16 @@ extend<T: SimdInt + Ord + Copy> SimdKernelV16Bit<T> as SimdSortKernel<T> {
 
     @always_inline
     pub const fn sort_small(self: Self, v: []mut T, lo: usize, hi: usize) {
-        simd_sort_small_v8::<T>(v, lo, hi, self.max_val);
+        simd_sort_small_v8::<T>(v, lo, hi, T::max_value());
     }
 
     @always_inline
     pub const fn is_sorted_range(self: Self, v: []mut T, lo: usize, hi: usize) bool {
-        return simd_is_sorted_mut_vec::<T, T, 8, SimdIntOrder<T>>(
+        return simd_is_sorted_mut_vec::<T, T, 8, SimdIntOrder<T, 8>>(
             v,
             lo,
             hi,
-            SimdIntOrder::<T> { max_val: self.max_val },
+            SimdIntOrder::<T, 8> { max_val: self.max_val },
         );
     }
 
@@ -16450,7 +25862,13 @@ extend<T: SimdInt + Ord + Copy> SimdKernelV16Bit<T> as SimdSortKernel<T> {
         ghost let s1 = v.view();
         swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
         let piv = unsafe v.ptr[lo];
-        let mid = simd_partition_v4_16::<T, 1>(v, lo + 1, hi, piv);
+        let mid = simd_partition_v4::<T, T, SimdIntOrder<T, 4>, SimdPartMask16, 1>(
+            v,
+            lo + 1,
+            hi,
+            piv,
+            SimdIntOrder::<T, 4> { max_val: self.max_val },
+        );
         ghost let s2 = v.view();
         seq_perm_trans(s2, s1, s0);
         seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
@@ -16471,7 +25889,13 @@ extend<T: SimdInt + Ord + Copy> SimdKernelV16Bit<T> as SimdSortKernel<T> {
         ghost let s1 = v.view();
         swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
         let piv = unsafe v.ptr[lo];
-        let mid = simd_partition_v4_16::<T, 0>(v, lo + 1, hi, piv);
+        let mid = simd_partition_v4::<T, T, SimdIntOrder<T, 4>, SimdPartMask16, 0>(
+            v,
+            lo + 1,
+            hi,
+            piv,
+            SimdIntOrder::<T, 4> { max_val: self.max_val },
+        );
         ghost let s2 = v.view();
         seq_perm_trans(s2, s1, s0);
         seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
@@ -16892,20 +26316,21 @@ fn simd_select_with<T: Ord + Copy, S: SimdSortKernel<T>>(v: []mut T, k: usize, k
 // Type-identity dispatch bridges: `type_info::<T>().name.len() <= 3` excludes `isize`/`usize` so every
 // pointer cast is between identical types (no strict-aliasing violation on any target).
 
-@trusted
 @always_inline
-const fn simd_is_sorted_bridge<
-    T: Ord,
-    E: SimdElement + Ord + Copy,
-    K: SimdInt + Ord + Copy,
-    const N: usize,
-    O: SimdOrder<E, K, N>
->(v: []T, ord: O) bool
-    requires sizeof(T) == sizeof(E) && type_info::<T>().name.len() <= 3
+const fn simd_is_sorted_bridge<T: Ord, E: SimdElement + Ord + Copy, K: SimdMax, const N: usize, O: SimdOrder<E, K, N>>(
+    v: []T,
+    ord: O,
+) bool
+    requires sizeof(T) == sizeof(E) && type_info::<T>().kind == type_info::<E>().kind && (type_info::<E>().kind == TypeTag::Int || type_info::<
+        E
+    >().kind == TypeTag::Uint || type_info::<E>().kind == TypeTag::Float) && type_info::<T>().name.len() <= 3 && type_info::<
+        E
+    >().name.len() <= 3
     ensures |r| r == seq_sorted(v.view())
     panics if false
 {
     let ve = unsafe Slice::<E> { ptr: v.ptr as *const E, len: v.len };
+    seq_sorted_range_eq_ord::<E>(ve.view());
     return simd_is_sorted_vec::<E, K, N, O>(ve, 0, ve.len, ord);
 }
 
@@ -16924,50 +26349,74 @@ const fn simd_is_sorted_dispatch<T: Ord>(v: []T) (bool, bool)
         if sz == 4 {
             return (
                 true,
-                simd_is_sorted_bridge::<T, i32, i32, 4, SimdIntOrder<i32>>(v, SimdIntOrder::<i32> { max_val: i32::MAX })
+                simd_is_sorted_bridge::<T, i32, i32, 4, SimdIntOrder<i32, 4>>(
+                    v,
+                    SimdIntOrder::<i32, 4> { max_val: i32::MAX },
+                )
             );
         }
         if sz == 8 {
             return (
                 true,
-                simd_is_sorted_bridge::<T, i64, i64, 2, SimdIntOrder<i64>>(v, SimdIntOrder::<i64> { max_val: i64::MAX })
+                simd_is_sorted_bridge::<T, i64, i64, 2, SimdIntOrder<i64, 2>>(
+                    v,
+                    SimdIntOrder::<i64, 2> { max_val: i64::MAX },
+                )
             );
         }
         if sz == 2 {
             return (
                 true,
-                simd_is_sorted_bridge::<T, i16, i16, 8, SimdIntOrder<i16>>(v, SimdIntOrder::<i16> { max_val: i16::MAX })
+                simd_is_sorted_bridge::<T, i16, i16, 8, SimdIntOrder<i16, 8>>(
+                    v,
+                    SimdIntOrder::<i16, 8> { max_val: i16::MAX },
+                )
             );
         }
         if sz == 1 {
             return (
                 true,
-                simd_is_sorted_bridge::<T, i8, i8, 16, SimdIntOrder<i8>>(v, SimdIntOrder::<i8> { max_val: i8::MAX })
+                simd_is_sorted_bridge::<T, i8, i8, 16, SimdIntOrder<i8, 16>>(
+                    v,
+                    SimdIntOrder::<i8, 16> { max_val: i8::MAX },
+                )
             );
         }
     } else if k == TypeTag::Uint {
         if sz == 4 {
             return (
                 true,
-                simd_is_sorted_bridge::<T, u32, u32, 4, SimdIntOrder<u32>>(v, SimdIntOrder::<u32> { max_val: u32::MAX })
+                simd_is_sorted_bridge::<T, u32, u32, 4, SimdIntOrder<u32, 4>>(
+                    v,
+                    SimdIntOrder::<u32, 4> { max_val: u32::MAX },
+                )
             );
         }
         if sz == 8 {
             return (
                 true,
-                simd_is_sorted_bridge::<T, u64, u64, 2, SimdIntOrder<u64>>(v, SimdIntOrder::<u64> { max_val: u64::MAX })
+                simd_is_sorted_bridge::<T, u64, u64, 2, SimdIntOrder<u64, 2>>(
+                    v,
+                    SimdIntOrder::<u64, 2> { max_val: u64::MAX },
+                )
             );
         }
         if sz == 2 {
             return (
                 true,
-                simd_is_sorted_bridge::<T, u16, u16, 8, SimdIntOrder<u16>>(v, SimdIntOrder::<u16> { max_val: u16::MAX })
+                simd_is_sorted_bridge::<T, u16, u16, 8, SimdIntOrder<u16, 8>>(
+                    v,
+                    SimdIntOrder::<u16, 8> { max_val: u16::MAX },
+                )
             );
         }
         if sz == 1 {
             return (
                 true,
-                simd_is_sorted_bridge::<T, u8, u8, 16, SimdIntOrder<u8>>(v, SimdIntOrder::<u8> { max_val: u8::MAX })
+                simd_is_sorted_bridge::<T, u8, u8, 16, SimdIntOrder<u8, 16>>(
+                    v,
+                    SimdIntOrder::<u8, 16> { max_val: u8::MAX },
+                )
             );
         }
     } else if k == TypeTag::Float {
@@ -16981,7 +26430,6 @@ const fn simd_is_sorted_dispatch<T: Ord>(v: []T) (bool, bool)
     return (false, false);
 }
 
-@trusted
 @always_inline
 const fn simd_is_sorted_mut_dispatch<T: Ord>(v: []mut T) (bool, bool)
     ensures |r| v.view() == old(v.view()) && (r.0 ==> r.1 == seq_sorted(v.view()))
@@ -16990,10 +26438,13 @@ const fn simd_is_sorted_mut_dispatch<T: Ord>(v: []mut T) (bool, bool)
     return simd_is_sorted_dispatch(unsafe Slice::<T> { ptr: v.ptr, len: v.len });
 }
 
-@trusted
 @always_inline
 fn simd_sort_bridge<T: Ord, E: Ord + Copy, S: SimdSortKernel<E>>(v: []mut T, kern: S)
-    requires sizeof(T) == sizeof(E) && type_info::<T>().name.len() <= 3
+    requires sizeof(T) == sizeof(E) && type_info::<T>().kind == type_info::<E>().kind && (type_info::<E>().kind == TypeTag::Int || type_info::<
+        E
+    >().kind == TypeTag::Uint || type_info::<E>().kind == TypeTag::Float) && type_info::<T>().name.len() <= 3 && type_info::<
+        E
+    >().name.len() <= 3
     ensures v.view().len() == old(v.view()).len()
     ensures seq_perm(v.view(), old(v.view()))
     ensures seq_sorted(v.view())
@@ -17003,7 +26454,6 @@ fn simd_sort_bridge<T: Ord, E: Ord + Copy, S: SimdSortKernel<E>>(v: []mut T, ker
     simd_sort_with::<E, S>(ve, kern);
 }
 
-@trusted
 @always_inline
 const fn simd_sort_u8_bridge<T: Ord>(v: []mut T)
     requires sizeof(T) == 1 && type_info::<T>().kind == TypeTag::Uint && type_info::<T>().name.len() <= 3
@@ -17016,7 +26466,6 @@ const fn simd_sort_u8_bridge<T: Ord>(v: []mut T)
     simd_sort_count_u8(ve);
 }
 
-@trusted
 @always_inline
 const fn simd_sort_i8_bridge<T: Ord>(v: []mut T)
     requires sizeof(T) == 1 && type_info::<T>().kind == TypeTag::Int && type_info::<T>().name.len() <= 3
@@ -17044,16 +26493,16 @@ fn simd_sort_dispatch<T: Ord>(v: []mut T) bool
     let sz = sizeof(T);
     if k == TypeTag::Int {
         if sz == 4 {
-            simd_sort_bridge::<T, i32, SimdKernelV4<i32, i32, SimdIntOrder<i32>>>(
+            simd_sort_bridge::<T, i32, SimdKernelV4<i32, i32, SimdIntOrder<i32, 4>>>(
                 v,
-                SimdKernelV4::<i32, i32, SimdIntOrder<i32>> { ord: SimdIntOrder::<i32> { max_val: i32::MAX } },
+                SimdKernelV4::<i32, i32, SimdIntOrder<i32, 4>> { ord: SimdIntOrder::<i32, 4> { max_val: i32::MAX } },
             );
             return true;
         }
         if sz == 8 {
-            simd_sort_bridge::<T, i64, SimdKernelV2<i64, i64, SimdIntOrder<i64>>>(
+            simd_sort_bridge::<T, i64, SimdKernelV2<i64, i64, SimdIntOrder<i64, 2>>>(
                 v,
-                SimdKernelV2::<i64, i64, SimdIntOrder<i64>> { ord: SimdIntOrder::<i64> { max_val: i64::MAX } },
+                SimdKernelV2::<i64, i64, SimdIntOrder<i64, 2>> { ord: SimdIntOrder::<i64, 2> { max_val: i64::MAX } },
             );
             return true;
         }
@@ -17067,16 +26516,16 @@ fn simd_sort_dispatch<T: Ord>(v: []mut T) bool
         }
     } else if k == TypeTag::Uint {
         if sz == 4 {
-            simd_sort_bridge::<T, u32, SimdKernelV4<u32, u32, SimdIntOrder<u32>>>(
+            simd_sort_bridge::<T, u32, SimdKernelV4<u32, u32, SimdIntOrder<u32, 4>>>(
                 v,
-                SimdKernelV4::<u32, u32, SimdIntOrder<u32>> { ord: SimdIntOrder::<u32> { max_val: u32::MAX } },
+                SimdKernelV4::<u32, u32, SimdIntOrder<u32, 4>> { ord: SimdIntOrder::<u32, 4> { max_val: u32::MAX } },
             );
             return true;
         }
         if sz == 8 {
-            simd_sort_bridge::<T, u64, SimdKernelV2<u64, u64, SimdIntOrder<u64>>>(
+            simd_sort_bridge::<T, u64, SimdKernelV2<u64, u64, SimdIntOrder<u64, 2>>>(
                 v,
-                SimdKernelV2::<u64, u64, SimdIntOrder<u64>> { ord: SimdIntOrder::<u64> { max_val: u64::MAX } },
+                SimdKernelV2::<u64, u64, SimdIntOrder<u64, 2>> { ord: SimdIntOrder::<u64, 2> { max_val: u64::MAX } },
             );
             return true;
         }
@@ -17107,10 +26556,13 @@ fn simd_sort_dispatch<T: Ord>(v: []mut T) bool
     return false;
 }
 
-@trusted
 @always_inline
 fn simd_select_bridge<T: Ord, E: Ord + Copy, S: SimdSortKernel<E>>(v: []mut T, k: usize, kern: S)
-    requires k < v.len() && sizeof(T) == sizeof(E) && type_info::<T>().name.len() <= 3
+    requires k < v.len() && sizeof(T) == sizeof(E) && type_info::<T>().kind == type_info::<E>().kind && (type_info::<E>().kind == TypeTag::Int || type_info::<
+        E
+    >().kind == TypeTag::Uint || type_info::<E>().kind == TypeTag::Float) && type_info::<T>().name.len() <= 3 && type_info::<
+        E
+    >().name.len() <= 3
     ensures v.view().len() == old(v.view()).len()
     ensures seq_perm(v.view(), old(v.view()))
     ensures forall a in 0..k as int { !T::less(&v.view()[k as int], &v.view()[a]) }
@@ -17139,18 +26591,18 @@ fn simd_select_dispatch<T: Ord>(v: []mut T, k: usize) bool
     let sz = sizeof(T);
     if tag == TypeTag::Int {
         if sz == 4 {
-            simd_select_bridge::<T, i32, SimdKernelV4<i32, i32, SimdIntOrder<i32>>>(
+            simd_select_bridge::<T, i32, SimdKernelV4<i32, i32, SimdIntOrder<i32, 4>>>(
                 v,
                 k,
-                SimdKernelV4::<i32, i32, SimdIntOrder<i32>> { ord: SimdIntOrder::<i32> { max_val: i32::MAX } },
+                SimdKernelV4::<i32, i32, SimdIntOrder<i32, 4>> { ord: SimdIntOrder::<i32, 4> { max_val: i32::MAX } },
             );
             return true;
         }
         if sz == 8 {
-            simd_select_bridge::<T, i64, SimdKernelV2<i64, i64, SimdIntOrder<i64>>>(
+            simd_select_bridge::<T, i64, SimdKernelV2<i64, i64, SimdIntOrder<i64, 2>>>(
                 v,
                 k,
-                SimdKernelV2::<i64, i64, SimdIntOrder<i64>> { ord: SimdIntOrder::<i64> { max_val: i64::MAX } },
+                SimdKernelV2::<i64, i64, SimdIntOrder<i64, 2>> { ord: SimdIntOrder::<i64, 2> { max_val: i64::MAX } },
             );
             return true;
         }
@@ -17172,18 +26624,18 @@ fn simd_select_dispatch<T: Ord>(v: []mut T, k: usize) bool
         }
     } else if tag == TypeTag::Uint {
         if sz == 4 {
-            simd_select_bridge::<T, u32, SimdKernelV4<u32, u32, SimdIntOrder<u32>>>(
+            simd_select_bridge::<T, u32, SimdKernelV4<u32, u32, SimdIntOrder<u32, 4>>>(
                 v,
                 k,
-                SimdKernelV4::<u32, u32, SimdIntOrder<u32>> { ord: SimdIntOrder::<u32> { max_val: u32::MAX } },
+                SimdKernelV4::<u32, u32, SimdIntOrder<u32, 4>> { ord: SimdIntOrder::<u32, 4> { max_val: u32::MAX } },
             );
             return true;
         }
         if sz == 8 {
-            simd_select_bridge::<T, u64, SimdKernelV2<u64, u64, SimdIntOrder<u64>>>(
+            simd_select_bridge::<T, u64, SimdKernelV2<u64, u64, SimdIntOrder<u64, 2>>>(
                 v,
                 k,
-                SimdKernelV2::<u64, u64, SimdIntOrder<u64>> { ord: SimdIntOrder::<u64> { max_val: u64::MAX } },
+                SimdKernelV2::<u64, u64, SimdIntOrder<u64, 2>> { ord: SimdIntOrder::<u64, 2> { max_val: u64::MAX } },
             );
             return true;
         }

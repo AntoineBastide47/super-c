@@ -72,10 +72,22 @@ extend<T: Scalar, const N: usize> Vec<T, N> as GenAs<bool, Vec<bool, N>> {
 }
 
 /// `(x + y mod 2^32, carry)`, carry 1 when the sum exceeds 2^32 - 1.
-pub const fn uadd_carry<G: Gen<u32>>(x: G, y: G) (G, G) {
+pub const fn uadd_carry<G: Gen<u32>>(x: G, y: G) (G, G)
+    ensures |r| forall i in 0..G::gen_len() {
+        r.0.gen_at(i) == (x.gen_at(i) as u64 + y.gen_at(i) as u64) as u32 && r.1.gen_at(i) == (x.gen_at(i) as u64 + y.gen_at(
+            i,
+        ) as u64 >> 32) as u32 && r.1.gen_at(i) <= 1u32
+    }
+    panics if false
+{
     let mut sum = x;
     let mut carry = x;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..i { sum.gen_at(k) == (x.gen_at(k) as u64 + y.gen_at(k) as u64) as u32 }
+        invariant forall k in 0..i {
+            carry.gen_at(k) == (x.gen_at(k) as u64 + y.gen_at(k) as u64 >> 32) as u32 && carry.gen_at(k) <= 1u32
+        }
+    {
         let v = x.at(i) as u64 + y.at(i) as u64;
         sum.put(i, v as u32);
         carry.put(i, (v >> 32) as u32);
@@ -84,10 +96,28 @@ pub const fn uadd_carry<G: Gen<u32>>(x: G, y: G) (G, G) {
 }
 
 /// `(x - y mod 2^32, borrow)`, borrow 1 when `x < y`.
-pub const fn usub_borrow<G: Gen<u32>>(x: G, y: G) (G, G) {
+pub const fn usub_borrow<G: Gen<u32>>(x: G, y: G) (G, G)
+    ensures |r| forall i in 0..G::gen_len() {
+        r.0.gen_at(i) == x.gen_at(i).wrapping_sub(y.gen_at(i)) && r.1.gen_at(i) == if x.gen_at(i) >= y.gen_at(i) {
+            0u32
+        } else {
+            1u32
+        }
+    }
+    panics if false
+{
     let mut diff = x;
     let mut borrow = x;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..i { diff.gen_at(k) == x.gen_at(k).wrapping_sub(y.gen_at(k)) }
+        invariant forall k in 0..i {
+            borrow.gen_at(k) == if x.gen_at(k) >= y.gen_at(k) {
+                0u32
+            } else {
+                1u32
+            }
+        }
+    {
         diff.put(i, x.at(i).wrapping_sub(y.at(i)));
         borrow.put(
             i,
@@ -102,10 +132,20 @@ pub const fn usub_borrow<G: Gen<u32>>(x: G, y: G) (G, G) {
 }
 
 /// The 64-bit product of `x` and `y` as `(msb, lsb)`.
-pub const fn umul_extended<G: Gen<u32>>(x: G, y: G) (G, G) {
+pub const fn umul_extended<G: Gen<u32>>(x: G, y: G) (G, G)
+    ensures |r| forall i in 0..G::gen_len() {
+        r.0.gen_at(i) == (x.gen_at(i) as u64 * y.gen_at(i) as u64 >> 32) as u32 && r.1.gen_at(i) == (x.gen_at(i) as u64 * y.gen_at(
+            i,
+        ) as u64) as u32
+    }
+    panics if false
+{
     let mut msb = x;
     let mut lsb = x;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..i { msb.gen_at(k) == (x.gen_at(k) as u64 * y.gen_at(k) as u64 >> 32) as u32 }
+        invariant forall k in 0..i { lsb.gen_at(k) == (x.gen_at(k) as u64 * y.gen_at(k) as u64) as u32 }
+    {
         let v = x.at(i) as u64 * y.at(i) as u64;
         msb.put(i, (v >> 32) as u32);
         lsb.put(i, v as u32);
@@ -114,10 +154,20 @@ pub const fn umul_extended<G: Gen<u32>>(x: G, y: G) (G, G) {
 }
 
 /// The 64-bit signed product of `x` and `y` as `(msb, lsb)`.
-pub const fn imul_extended<G: Gen<i32>>(x: G, y: G) (G, G) {
+pub const fn imul_extended<G: Gen<i32>>(x: G, y: G) (G, G)
+    ensures |r| forall i in 0..G::gen_len() {
+        r.0.gen_at(i) == (x.gen_at(i) as i64 * y.gen_at(i) as i64 >> 32) as i32 && r.1.gen_at(i) == (x.gen_at(i) as i64 * y.gen_at(
+            i,
+        ) as i64) as i32
+    }
+    panics if false
+{
     let mut msb = x;
     let mut lsb = x;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..i { msb.gen_at(k) == (x.gen_at(k) as i64 * y.gen_at(k) as i64 >> 32) as i32 }
+        invariant forall k in 0..i { lsb.gen_at(k) == (x.gen_at(k) as i64 * y.gen_at(k) as i64) as i32 }
+    {
         let v = x.at(i) as i64 * y.at(i) as i64;
         msb.put(i, (v >> 32) as i32);
         lsb.put(i, v as i32);
@@ -266,7 +316,12 @@ pub const fn prev_multiple<T: Int, G: Gen<T>, B: Arg<G>>(source: G, multiple: B)
 /// fewer one bits.
 pub const fn find_nsb<T: Int, G: Gen<T> + GenAs<i32, O>, O: Gen<i32>>(x: G, significant_bit_count: O) O {
     let mut r = significant_bit_count;
-    for i in 0..G::len() {
+    let n = if G::len() < O::len() {
+        G::len()
+    } else {
+        O::len()
+    };
+    for i in 0..n {
         r.put(i, nsb(x.at(i), significant_bit_count.at(i)));
     }
     return r;

@@ -6,14 +6,47 @@ import std::math::scalar as *;
 import std::math::vec as *;
 import std::math::mat as *;
 
-fn min_of<T: Scalar>(x: T, y: T) T {
+/// Component-wise minimum specification: `(y < x) ? y : x`.
+pub spec fn spec_min<T: Scalar>(x: T, y: T) T {
+    return if y.less(x) {
+        y
+    } else {
+        x
+    };
+}
+
+/// Component-wise maximum specification: `(x < y) ? y : x`.
+pub spec fn spec_max<T: Scalar>(x: T, y: T) T {
+    return if x.less(y) {
+        y
+    } else {
+        x
+    };
+}
+
+/// Component-wise step specification: `0` when `x < edge`, else `1`.
+pub spec fn spec_step<T: Scalar>(edge: T, x: T) T {
+    return if x.less(edge) {
+        T::zero()
+    } else {
+        T::one()
+    };
+}
+
+const fn min_of<T: Scalar>(x: T, y: T) T
+    ensures |r| r == spec_min(x, y)
+    panics if false
+{
     if y.less(x) {
         return y;
     }
     return x;
 }
 
-fn max_of<T: Scalar>(x: T, y: T) T {
+const fn max_of<T: Scalar>(x: T, y: T) T
+    ensures |r| r == spec_max(x, y)
+    panics if false
+{
     if x.less(y) {
         return y;
     }
@@ -121,9 +154,13 @@ pub fn ceil<T: Float, G: Gen<T>>(x: G) G {
 }
 
 /// Each component rounded toward zero.
-pub fn trunc<T: Float, G: Gen<T>>(x: G) G {
+pub const fn trunc<T: Float, G: Gen<T>>(x: G) G
+    ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == x.gen_at(i).trunc() }
+{
     let mut r = x;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..i { r.gen_at(k) == x.gen_at(k).trunc() }
+    {
         r.put(i, x.at(i).trunc());
     }
     return r;
@@ -194,40 +231,72 @@ pub fn modf<T: Float, G: Gen<T>>(x: G) (G, G) {
 }
 
 /// `(y < x) ? y : x`, component by component; `y` is a `G` or a scalar.
-pub fn min<T: Scalar, G: Gen<T>, B: Arg<G>>(x: G, y: B) G {
+pub const fn min<T: Scalar, G: Gen<T>, B: Arg<G>>(x: G, y: B) G
+    ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == spec_min(x.gen_at(i), y.to_gen().gen_at(i)) }
+    panics if false
+{
     let b = y.to_gen();
     let mut r = x;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..G::gen_len() { b.gen_at(k) == y.to_gen().gen_at(k) }
+        invariant forall k in 0..i { r.gen_at(k) == spec_min(x.gen_at(k), b.gen_at(k)) }
+    {
         r.put(i, min_of(x.at(i), b.at(i)));
     }
     return r;
 }
 
 /// `(x < y) ? y : x`, component by component; `y` is a `G` or a scalar.
-pub fn max<T: Scalar, G: Gen<T>, B: Arg<G>>(x: G, y: B) G {
+pub const fn max<T: Scalar, G: Gen<T>, B: Arg<G>>(x: G, y: B) G
+    ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == spec_max(x.gen_at(i), y.to_gen().gen_at(i)) }
+    panics if false
+{
     let b = y.to_gen();
     let mut r = x;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..G::gen_len() { b.gen_at(k) == y.to_gen().gen_at(k) }
+        invariant forall k in 0..i { r.gen_at(k) == spec_max(x.gen_at(k), b.gen_at(k)) }
+    {
         r.put(i, max_of(x.at(i), b.at(i)));
     }
     return r;
 }
 
 /// `min(max(x, lo), hi)`, component by component; `lo` and `hi` are each a `G` or a scalar.
-pub fn clamp<T: Scalar, G: Gen<T>, B: Arg<G>>(x: G, lo: B, hi: B) G {
+pub const fn clamp<T: Scalar, G: Gen<T>, B: Arg<G>>(x: G, lo: B, hi: B) G
+    ensures |r| forall i in 0..G::gen_len() {
+        r.gen_at(i) == spec_min(spec_max(x.gen_at(i), lo.to_gen().gen_at(i)), hi.to_gen().gen_at(i))
+    }
+    panics if false
+{
     let l = lo.to_gen();
     let h = hi.to_gen();
     let mut r = x;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..G::gen_len() {
+            l.gen_at(k) == lo.to_gen().gen_at(k) && h.gen_at(k) == hi.to_gen().gen_at(k)
+        }
+        invariant forall k in 0..i { r.gen_at(k) == spec_min(spec_max(x.gen_at(k), l.gen_at(k)), h.gen_at(k)) }
+    {
         r.put(i, min_of(max_of(x.at(i), l.at(i)), h.at(i)));
     }
     return r;
 }
 
+/// Specification of unit-interval clamping: `spec_min(spec_max(x, 0), 1)`.
+pub spec fn spec_clamp_unit<T: Scalar>(x: T) T {
+    return spec_min(spec_max(x, T::zero()), T::one());
+}
+
 /// `clamp(x, 0, 1)`.
-pub fn clamp_unit<T: Scalar, G: Gen<T>>(x: G) G {
+pub const fn clamp_unit<T: Scalar, G: Gen<T>>(x: G) G
+    ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == spec_clamp_unit(x.gen_at(i)) }
+    panics if false
+{
     let mut r = x;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..i { r.gen_at(k) == spec_clamp_unit(x.gen_at(k)) }
+    {
         r.put(i, min_of(max_of(x.at(i), T::zero()), T::one()));
     }
     return r;
@@ -253,7 +322,14 @@ extend<T: Scalar, U: Float> T as Mix<U> {
 }
 
 extend<T: Scalar> T as Mix<bool> {
-    pub fn mix(self: T, y: T, a: bool) T {
+    pub const fn mix(self: T, y: T, a: bool) T
+        ensures |r| r == if a {
+            y
+        } else {
+            self
+        }
+        panics if false
+    {
         if a {
             return y;
         }
@@ -274,7 +350,16 @@ extend<T: Scalar, U: Float, const N: usize> Vec<T, N> as Mix<Vec<U, N>> {
 }
 
 extend<T: Scalar, const N: usize> Vec<T, N> as Mix<bool> {
-    pub fn mix(self: Vec<T, N>, y: Vec<T, N>, a: bool) Vec<T, N> {
+    pub const fn mix(self: Vec<T, N>, y: Vec<T, N>, a: bool) Vec<T, N>
+        ensures |r| forall i in 0..N {
+            r.e[i] == if a {
+                y.e[i]
+            } else {
+                self.e[i]
+            }
+        }
+        panics if false
+    {
         if a {
             return y;
         }
@@ -283,9 +368,27 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Mix<bool> {
 }
 
 extend<T: Scalar, const N: usize> Vec<T, N> as Mix<Vec<bool, N>> {
-    pub fn mix(self: Vec<T, N>, y: Vec<T, N>, a: Vec<bool, N>) Vec<T, N> {
+    pub const fn mix(self: Vec<T, N>, y: Vec<T, N>, a: Vec<bool, N>) Vec<T, N>
+        ensures |r| forall i in 0..N {
+            r.e[i] == if a.e[i] {
+                y.e[i]
+            } else {
+                self.e[i]
+            }
+        }
+        panics if false
+    {
         let mut r = self;
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i {
+                r.e[k] == if a.e[k] {
+                    y.e[k]
+                } else {
+                    self.e[k]
+                }
+            }
+            invariant forall k in i..N { r.e[k] == self.e[k] }
+        {
             unsafe {
                 if a.e[i] {
                     r.e[i] = y.e[i];
@@ -345,10 +448,16 @@ fn mix_mat<T: Scalar, U: Float, const C: usize, const R: usize>(x: Mat<T, C, R>,
 }
 
 /// `x < edge ? 0 : 1`, component by component; `edge` is a `G` or a scalar.
-pub fn step<T: Scalar, G: Gen<T>, B: Arg<G>>(edge: B, x: G) G {
+pub const fn step<T: Scalar, G: Gen<T>, B: Arg<G>>(edge: B, x: G) G
+    ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == spec_step(edge.to_gen().gen_at(i), x.gen_at(i)) }
+    panics if false
+{
     let e = edge.to_gen();
     let mut r = x;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..G::gen_len() { e.gen_at(k) == edge.to_gen().gen_at(k) }
+        invariant forall k in 0..i { r.gen_at(k) == spec_step(e.gen_at(k), x.gen_at(k)) }
+    {
         let v = if x.at(i).less(e.at(i)) {
             T::zero()
         } else {
@@ -376,44 +485,64 @@ pub fn smoothstep<T: Float, G: Gen<T>, B: Arg<G>>(edge0: B, edge1: B, x: G) G {
 /// `Bools` the result: `bool` for a scalar, `Vec<bool, N>` for a vector, `Vec<bool, 4>` for a quaternion.
 pub interface Classify: Copy {
     type Bools;
-    fn isnan(self: Self) Self::Bools;
-    fn isinf(self: Self) Self::Bools;
+    const fn isnan(self: Self) Self::Bools
+        panics if false;
+    const fn isinf(self: Self) Self::Bools
+        panics if false;
 }
 
 /// True for each NaN component.
-pub fn isnan<G: Classify>(x: G) G::Bools {
+pub const fn isnan<G: Classify>(x: G) G::Bools
+    ensures |r| r == x.isnan()
+    panics if false
+{
     return x.isnan();
 }
 
 /// True for each infinite component.
-pub fn isinf<G: Classify>(x: G) G::Bools {
+pub const fn isinf<G: Classify>(x: G) G::Bools
+    ensures |r| r == x.isinf()
+    panics if false
+{
     return x.isinf();
 }
 
 extend<T: Float> T as Classify {
     type Bools = bool;
-    pub fn isnan(self: T) bool {
+    pub const fn isnan(self: T) bool
+        ensures |r| r == self.is_nan()
+    {
         return self.is_nan();
     }
-    pub fn isinf(self: T) bool {
+    pub const fn isinf(self: T) bool
+        ensures |r| r == self.is_inf()
+    {
         return self.is_inf();
     }
 }
 
 extend<T: Float, const N: usize> Vec<T, N> as Classify {
     type Bools = Vec<bool, N>;
-    pub fn isnan(self: Vec<T, N>) Vec<bool, N> {
+    pub const fn isnan(self: Vec<T, N>) Vec<bool, N>
+        ensures |r| forall i in 0..N { r.e[i] == self.e[i].is_nan() }
+    {
         let mut r = Vec::<bool, N>::splat(false);
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i { r.e[k] == self.e[k].is_nan() }
+        {
             unsafe {
                 r.e[i] = self.e[i].is_nan();
             }
         }
         return r;
     }
-    pub fn isinf(self: Vec<T, N>) Vec<bool, N> {
+    pub const fn isinf(self: Vec<T, N>) Vec<bool, N>
+        ensures |r| forall i in 0..N { r.e[i] == self.e[i].is_inf() }
+    {
         let mut r = Vec::<bool, N>::splat(false);
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i { r.e[k] == self.e[k].is_inf() }
+        {
             unsafe {
                 r.e[i] = self.e[i].is_inf();
             }
@@ -427,27 +556,31 @@ extend<T: Float, const N: usize> Vec<T, N> as Classify {
 pub interface FloatBits: Copy {
     type Ints;
     type UInts;
-    fn float_bits_to_int(self: Self) Self::Ints;
-    fn float_bits_to_uint(self: Self) Self::UInts;
+    const fn float_bits_to_int(self: Self) Self::Ints;
+    const fn float_bits_to_uint(self: Self) Self::UInts;
 }
 
 /// The bits of each `f32` component as an `i32`.
-pub fn float_bits_to_int<G: FloatBits>(v: G) G::Ints {
+pub const fn float_bits_to_int<G: FloatBits>(v: G) G::Ints {
     return v.float_bits_to_int();
 }
 
 /// The bits of each `f32` component as a `u32`.
-pub fn float_bits_to_uint<G: FloatBits>(v: G) G::UInts {
+pub const fn float_bits_to_uint<G: FloatBits>(v: G) G::UInts {
     return v.float_bits_to_uint();
 }
 
 extend f32 as FloatBits {
     type Ints = i32;
     type UInts = u32;
-    pub fn float_bits_to_int(self: f32) i32 {
+    pub const fn float_bits_to_int(self: f32) i32
+        ensures |r| r == self.bits_int()
+    {
         return self.bits_int();
     }
-    pub fn float_bits_to_uint(self: f32) u32 {
+    pub const fn float_bits_to_uint(self: f32) u32
+        ensures |r| r == self.bits_uint()
+    {
         return self.bits_uint();
     }
 }
@@ -455,18 +588,26 @@ extend f32 as FloatBits {
 extend<const N: usize> Vec<f32, N> as FloatBits {
     type Ints = Vec<i32, N>;
     type UInts = Vec<u32, N>;
-    pub fn float_bits_to_int(self: Vec<f32, N>) Vec<i32, N> {
+    pub const fn float_bits_to_int(self: Vec<f32, N>) Vec<i32, N>
+        ensures |r| forall i in 0..N { r.e[i] == self.e[i].bits_int() }
+    {
         let mut r = Vec::<i32, N>::zero();
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i { r.e[k] == self.e[k].bits_int() }
+        {
             unsafe {
                 r.e[i] = self.e[i].bits_int();
             }
         }
         return r;
     }
-    pub fn float_bits_to_uint(self: Vec<f32, N>) Vec<u32, N> {
+    pub const fn float_bits_to_uint(self: Vec<f32, N>) Vec<u32, N>
+        ensures |r| forall i in 0..N { r.e[i] == self.e[i].bits_uint() }
+    {
         let mut r = Vec::<u32, N>::zero();
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i { r.e[k] == self.e[k].bits_uint() }
+        {
             unsafe {
                 r.e[i] = self.e[i].bits_uint();
             }
@@ -479,38 +620,46 @@ extend<const N: usize> Vec<f32, N> as FloatBits {
 /// shape: what `int_bits_to_float` (`I = i32`) and `uint_bits_to_float` (`I = u32`) take.
 pub interface IntBits<I>: Copy {
     type Floats;
-    fn bits_to_float(self: Self) Self::Floats;
+    const fn bits_to_float(self: Self) Self::Floats;
 }
 
 /// Each `i32` component's bits as an `f32`.
-pub fn int_bits_to_float<G: IntBits<i32>>(v: G) G::Floats {
+pub const fn int_bits_to_float<G: IntBits<i32>>(v: G) G::Floats {
     return v.bits_to_float();
 }
 
 /// Each `u32` component's bits as an `f32`.
-pub fn uint_bits_to_float<G: IntBits<u32>>(v: G) G::Floats {
+pub const fn uint_bits_to_float<G: IntBits<u32>>(v: G) G::Floats {
     return v.bits_to_float();
 }
 
 extend i32 as IntBits<i32> {
     type Floats = f32;
-    pub fn bits_to_float(self: i32) f32 {
+    pub const fn bits_to_float(self: i32) f32
+        ensures |r| r.to_bits() == self as u32
+    {
         return f32::from_bits_int(self);
     }
 }
 
 extend u32 as IntBits<u32> {
     type Floats = f32;
-    pub fn bits_to_float(self: u32) f32 {
+    pub const fn bits_to_float(self: u32) f32
+        ensures |r| r.to_bits() == self
+    {
         return f32::from_bits_uint(self);
     }
 }
 
 extend<const N: usize> Vec<i32, N> as IntBits<i32> {
     type Floats = Vec<f32, N>;
-    pub fn bits_to_float(self: Vec<i32, N>) Vec<f32, N> {
+    pub const fn bits_to_float(self: Vec<i32, N>) Vec<f32, N>
+        ensures |r| forall i in 0..N { r.e[i].to_bits() == self.e[i] as u32 }
+    {
         let mut r = Vec::<f32, N>::zero();
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i { r.e[k].to_bits() == self.e[k] as u32 }
+        {
             unsafe {
                 r.e[i] = f32::from_bits_int(self.e[i]);
             }
@@ -521,9 +670,13 @@ extend<const N: usize> Vec<i32, N> as IntBits<i32> {
 
 extend<const N: usize> Vec<u32, N> as IntBits<u32> {
     type Floats = Vec<f32, N>;
-    pub fn bits_to_float(self: Vec<u32, N>) Vec<f32, N> {
+    pub const fn bits_to_float(self: Vec<u32, N>) Vec<f32, N>
+        ensures |r| forall i in 0..N { r.e[i].to_bits() == self.e[i] }
+    {
         let mut r = Vec::<f32, N>::zero();
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i { r.e[k].to_bits() == self.e[k] }
+        {
             unsafe {
                 r.e[i] = f32::from_bits_uint(self.e[i]);
             }
@@ -661,36 +814,64 @@ extend<T: Float, const N: usize> Vec<T, N> as IntShaped {
 }
 
 /// `min(min(a, b), c)`.
-pub fn min3<T: Scalar, G: Gen<T>>(a: G, b: G, c: G) G {
+pub const fn min3<T: Scalar, G: Gen<T>>(a: G, b: G, c: G) G
+    ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == spec_min(spec_min(a.gen_at(i), b.gen_at(i)), c.gen_at(i)) }
+    panics if false
+{
     let mut r = a;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..i { r.gen_at(k) == spec_min(spec_min(a.gen_at(k), b.gen_at(k)), c.gen_at(k)) }
+    {
         r.put(i, min_of(min_of(a.at(i), b.at(i)), c.at(i)));
     }
     return r;
 }
 
 /// `min(min(a, b), min(c, d))`.
-pub fn min4<T: Scalar, G: Gen<T>>(a: G, b: G, c: G, d: G) G {
+pub const fn min4<T: Scalar, G: Gen<T>>(a: G, b: G, c: G, d: G) G
+    ensures |r| forall i in 0..G::gen_len() {
+        r.gen_at(i) == spec_min(spec_min(a.gen_at(i), b.gen_at(i)), spec_min(c.gen_at(i), d.gen_at(i)))
+    }
+    panics if false
+{
     let mut r = a;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..i {
+            r.gen_at(k) == spec_min(spec_min(a.gen_at(k), b.gen_at(k)), spec_min(c.gen_at(k), d.gen_at(k)))
+        }
+    {
         r.put(i, min_of(min_of(a.at(i), b.at(i)), min_of(c.at(i), d.at(i))));
     }
     return r;
 }
 
 /// `max(max(a, b), c)`.
-pub fn max3<T: Scalar, G: Gen<T>>(a: G, b: G, c: G) G {
+pub const fn max3<T: Scalar, G: Gen<T>>(a: G, b: G, c: G) G
+    ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == spec_max(spec_max(a.gen_at(i), b.gen_at(i)), c.gen_at(i)) }
+    panics if false
+{
     let mut r = a;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..i { r.gen_at(k) == spec_max(spec_max(a.gen_at(k), b.gen_at(k)), c.gen_at(k)) }
+    {
         r.put(i, max_of(max_of(a.at(i), b.at(i)), c.at(i)));
     }
     return r;
 }
 
 /// `max(max(a, b), max(c, d))`.
-pub fn max4<T: Scalar, G: Gen<T>>(a: G, b: G, c: G, d: G) G {
+pub const fn max4<T: Scalar, G: Gen<T>>(a: G, b: G, c: G, d: G) G
+    ensures |r| forall i in 0..G::gen_len() {
+        r.gen_at(i) == spec_max(spec_max(a.gen_at(i), b.gen_at(i)), spec_max(c.gen_at(i), d.gen_at(i)))
+    }
+    panics if false
+{
     let mut r = a;
-    for i in 0..G::len() {
+    for i in 0..G::len()
+        invariant forall k in 0..i {
+            r.gen_at(k) == spec_max(spec_max(a.gen_at(k), b.gen_at(k)), spec_max(c.gen_at(k), d.gen_at(k)))
+        }
+    {
         r.put(i, max_of(max_of(a.at(i), b.at(i)), max_of(c.at(i), d.at(i))));
     }
     return r;
@@ -956,18 +1137,28 @@ pub fn comp_mul<T: Scalar, const N: usize>(v: Vec<T, N>) T {
 }
 
 /// `min(..min(v[0], v[1]).., v[N - 1])` with `min`, so a NaN `v[0]` propagates and a later NaN loses.
-pub fn comp_min<T: Scalar, const N: usize>(v: Vec<T, N>) T {
+pub const fn comp_min<T: Scalar, const N: usize>(v: Vec<T, N>) T
+    ensures |r| N == 1 ==> r == v.e[0]
+    panics if N == 0
+{
     let mut r = v.e[0];
-    for i in 1..N {
+    for i in 1..N
+        invariant N == 1 ==> r == v.e[0]
+    {
         r = min_of(r, unsafe v.e[i]);
     }
     return r;
 }
 
 /// `max(..max(v[0], v[1]).., v[N - 1])` with `max`.
-pub fn comp_max<T: Scalar, const N: usize>(v: Vec<T, N>) T {
+pub const fn comp_max<T: Scalar, const N: usize>(v: Vec<T, N>) T
+    ensures |r| N == 1 ==> r == v.e[0]
+    panics if N == 0
+{
     let mut r = v.e[0];
-    for i in 1..N {
+    for i in 1..N
+        invariant N == 1 ==> r == v.e[0]
+    {
         r = max_of(r, unsafe v.e[i]);
     }
     return r;
@@ -989,4 +1180,63 @@ pub fn fcomp_max<T: Float, const N: usize>(v: Vec<T, N>) T {
         r = r.fmax(unsafe v.e[i]);
     }
     return r;
+}
+
+/// Range law for `clamp` on `f32`: non-NaN inputs with `lo <= hi` stay in `[lo, hi]`.
+pub lemma clamp_f32_range(x: f32, lo: f32, hi: f32)
+    requires !x.is_nan() && !lo.is_nan() && !hi.is_nan() && lo <= hi
+    ensures lo <= spec_min(spec_max(x, lo), hi) && spec_min(spec_max(x, lo), hi) <= hi
+{}
+
+/// Range law for `clamp` on `f64`: non-NaN inputs with `lo <= hi` stay in `[lo, hi]`.
+pub lemma clamp_f64_range(x: f64, lo: f64, hi: f64)
+    requires !x.is_nan() && !lo.is_nan() && !hi.is_nan() && lo <= hi
+    ensures lo <= spec_min(spec_max(x, lo), hi) && spec_min(spec_max(x, lo), hi) <= hi
+{}
+
+/// Range law for `clamp_unit` on `f32`: any non-NaN value lands in `[0, 1]`.
+pub lemma clamp_unit_f32_range(x: f32)
+    requires !x.is_nan()
+    ensures 0.0f32 <= spec_clamp_unit(x) && spec_clamp_unit(x) <= 1.0f32
+{}
+
+/// Range law for `clamp_unit` on `f64`: any non-NaN value lands in `[0, 1]`.
+pub lemma clamp_unit_f64_range(x: f64)
+    requires !x.is_nan()
+    ensures 0.0f64 <= spec_clamp_unit(x) && spec_clamp_unit(x) <= 1.0f64
+{}
+
+/// Range law for `step` on `f32`: every result is `0.0` or `1.0`.
+pub lemma step_f32_range(edge: f32, x: f32)
+    ensures spec_step(edge, x) == 0.0f32 || spec_step(edge, x) == 1.0f32
+{}
+
+/// Range law for `step` on `f64`: every result is `0.0` or `1.0`.
+pub lemma step_f64_range(edge: f64, x: f64)
+    ensures spec_step(edge, x) == 0.0f64 || spec_step(edge, x) == 1.0f64
+{}
+
+/// Endpoint identities for linear interpolation `x * (1 - a) + y * a` on finite `f32`.
+pub lemma lerp_f32_endpoints(x: f32, y: f32)
+    requires x.is_finite() && y.is_finite()
+    ensures x * (1.0f32 - 0.0f32) + y * 0.0f32 == x
+    ensures x * (1.0f32 - 1.0f32) + y * 1.0f32 == y
+{}
+
+/// Endpoint `a = 0` identity for linear interpolation `x * (1 - a) + y * a` on finite `f64`.
+pub lemma lerp_f64_zero(x: f64, y: f64)
+    requires x.is_finite() && y.is_finite()
+    ensures x * (1.0f64 - 0.0f64) + y * 0.0f64 == x
+{
+    assert(x * (1.0f64 - 0.0f64) == x);
+    assert(y * 0.0f64 == 0.0f64);
+}
+
+/// Endpoint `a = 1` identity for linear interpolation `x * (1 - a) + y * a` on finite `f64`.
+pub lemma lerp_f64_one(x: f64, y: f64)
+    requires x.is_finite() && y.is_finite()
+    ensures x * (1.0f64 - 1.0f64) + y * 1.0f64 == y
+{
+    assert(x * (1.0f64 - 1.0f64) == 0.0f64);
+    assert(y * 1.0f64 == y);
 }

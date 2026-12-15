@@ -3714,10 +3714,10 @@ extend FastU32Slot as Default {
     }
 }
 
-const HYBRID_FAST_CAP: usize = 8192;
+const HYBRID_FAST_CAP: usize = 32768;
 
 /// Generation-stamped `u32 -> u32` map with a bounded O(1) direct-indexed fast array
-/// (`k < HYBRID_FAST_CAP`, <= 64 KiB) and a sparse `HashU32U32` overflow for large keys.
+/// (`k < HYBRID_FAST_CAP`, <= 256 KiB) and a sparse `HashU32U32` overflow for large keys.
 pub(package) struct HybridU32Map {
     fast: Vector<FastU32Slot>,
     ovf: HashU32U32,

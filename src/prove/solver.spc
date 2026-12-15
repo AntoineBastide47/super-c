@@ -1691,6 +1691,10 @@ pub(package) struct Solver {
     cc_on: bool,
     sel_round: u32, // the `cc_run` rounds open after member selection merges (`sel_merges`)
     cc_term: Vector<u32>,
+    cc_consts: Vector<u32>,
+    cc_sels: Vector<u32>,
+    cc_seq_at: Vector<u32>,
+    cc_seq_viewa: Vector<u32>,
     cc_ix: HybridU32Map,
     rep: Vector<u32>,
     next: Vector<u32>,
@@ -2685,6 +2689,10 @@ extend Solver {
         }
         vec_decommit_keep(&mut self.cc_roots, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.cc_term, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cc_consts, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cc_sels, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cc_seq_at, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cc_seq_viewa, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.rep, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.next, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.size, KEEP, VA_CAP);
@@ -6162,7 +6170,18 @@ extend Solver {
         }
         // The last build's roots, ending at a literal of these, start these: its terms stay.
         let old = self.cc_roots.len();
-        let mut keep = self.cc_valid && old <= self.queue.len() && (old == 0 || self.cc_lend.contains(&(old as u32)));
+        let mut start_k: usize = 0;
+        let mut keep = self.cc_valid && old <= self.queue.len();
+        if keep && old != 0 {
+            keep = false;
+            for k in 0..self.cc_lend.len() {
+                if self.cc_lend[k] as usize == old {
+                    keep = true;
+                    start_k = k + 1;
+                    break;
+                }
+            }
+        }
         if keep {
             let qp = self.queue.as_ptr();
             let rp0 = self.cc_roots.as_ptr();
@@ -6187,7 +6206,12 @@ extend Solver {
             }
         }
         if !keep {
+            start_k = 0;
             self.cc_term.clear_copy();
+            self.cc_consts.clear_copy();
+            self.cc_sels.clear_copy();
+            self.cc_seq_at.clear_copy();
+            self.cc_seq_viewa.clear_copy();
             self.cc_ix.clear();
             self.ostart.clear_copy();
             self.ostart.push(0);
@@ -6197,7 +6221,7 @@ extend Solver {
         let n0 = self.cc_term.len();
         let mut q = n0;
         let _ = self.ostart.pop();
-        for k in 0..self.cc_lend.len() {
+        for k in start_k..self.cc_lend.len() {
             let mut from = self.cc_roots.len();
             if k > 0 {
                 from = from.max(self.cc_lend[k - 1] as usize);
@@ -6215,11 +6239,23 @@ extend Solver {
                 if q == self.cc_term.len() || self.cc_term.len() > CC_MAX {
                     break;
                 }
+                let ci = q as u32;
                 let t = self.cc_term[q];
                 q += 1;
                 self.ostart.push(self.olist.len() as u32);
                 let tx = tm.ref_at(t);
                 let op = tx.op;
+                if op == T_INT || op == T_BOOL {
+                    self.cc_consts.push(ci);
+                } else if op == T_SEL {
+                    self.cc_sels.push(ci);
+                } else if op == T_CALL {
+                    if seq_term(tm, t, SEQ_LEN) || seq_term(tm, t, SEQ_AT) {
+                        self.cc_seq_at.push(ci);
+                    } else if seq_term(tm, t, SEQ_VIEWA) {
+                        self.cc_seq_viewa.push(ci);
+                    }
+                }
                 if pooled(op) {
                     for j in tx.a..tx.a + tx.b {
                         let o = unsafe ap[j as usize];
@@ -6938,18 +6974,16 @@ extend Solver {
     // whose `t` shares a class with an aggregate or an update `u` that folds at `k` to a term `w` of the
     // closure in another class, an edge. Whether any was pushed.
     fn sel_merges(self: &mut Self, tm: &Terms) bool {
+        if self.cc_seq_at.len() == 0 && self.cc_seq_viewa.len() == 0 && self.cc_sels.len() == 0 {
+            return false;
+        }
         let n = self.cc_term.len();
         let mut any = false;
         let ctp = self.cc_term.as_ptr();
-        for i in 0..n {
+        for si_idx in 0..self.cc_seq_at.len() {
+            let i = self.cc_seq_at[si_idx] as usize;
             let ti = unsafe ctp[i];
-            if tm.ref_at(ti).op != T_CALL {
-                continue;
-            }
             let is_len = seq_term(tm, ti, SEQ_LEN);
-            if !is_len && !seq_term(tm, ti, SEQ_AT) {
-                continue;
-            }
             let s = tm.args[tm.ref_at(ti).a as usize];
             let si = switch self.cc_ix.get(&s) {
                 Some(v) => *v,
@@ -7003,11 +7037,9 @@ extend Solver {
         // A small array is the aggregate of its members' reads (`Prover::eta`): its view is also the view of
         // the array they read.
         let mut has_views = false;
-        for i in 0..n {
+        for vi_idx in 0..self.cc_seq_viewa.len() {
+            let i = self.cc_seq_viewa[vi_idx] as usize;
             let ti = unsafe ctp[i];
-            if tm.ref_at(ti).op != T_CALL || !seq_term(tm, ti, SEQ_VIEWA) {
-                continue;
-            }
             if !has_views {
                 self.sel_views.clear();
                 has_views = true;
@@ -7028,12 +7060,10 @@ extend Solver {
                 }
             }
         }
-        for i in 0..n {
+        for sel_idx in 0..self.cc_sels.len() {
+            let i = self.cc_sels[sel_idx] as usize;
             let cti = unsafe ctp[i];
             let x = tm.ref_at(cti);
-            if x.op != T_SEL {
-                continue;
-            }
             let (xa, xb) = (x.a, x.b);
             if has_views {
                 if let Some(vi0) = self.sel_views.get(&xa) {
@@ -7130,21 +7160,28 @@ extend Solver {
     // constants in one class: Some(true) with the proof's end set.
     fn conflict(self: &mut Self, tm: &Terms) Option<bool> {
         // The constants of each class, by their first member.
+        let nc = self.cc_consts.len();
+        if nc < 2 {
+            return Some(false);
+        }
         let n = self.cc_term.len();
-        vec_simd_fill_u32(&mut self.cc_tmp, n, NONE);
+        vec_prep_u32(&mut self.cc_tmp, n);
         let kp = self.cc_tmp.as_mut_ptr();
         let rp = self.rep.as_ptr();
         let ctp = self.cc_term.as_ptr();
-        for i in 0..n {
-            let x = tm.ref_at(unsafe ctp[i]);
-            if x.op != T_INT && x.op != T_BOOL {
-                continue;
-            }
+        let ccp = self.cc_consts.as_ptr();
+        for j in 0..nc {
+            let i = (unsafe ccp[j]) as usize;
+            unsafe kp[(unsafe rp[i]) as usize] = NONE;
+        }
+        for j in 0..nc {
+            let i = (unsafe ccp[j]) as usize;
             let r = (unsafe rp[i]) as usize;
             let c = unsafe kp[r];
             if c == NONE {
                 unsafe kp[r] = i as u32;
             } else {
+                let x = tm.ref_at(unsafe ctp[i]);
                 let cx = tm.ref_at(unsafe ctp[c as usize]);
                 if cx.k_ix != x.k_ix && *tm.num_ref(cx) != *tm.num_ref(x) {
                     return self.end_with(X_CONST, c, i as u32, NONE);

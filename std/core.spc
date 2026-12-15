@@ -1653,19 +1653,19 @@ union F64Bits {
 }
 
 const fn f32_total_key(x: f32) u32 {
-    let b = F32Bits { f: x };
-    if b.u >> 31 == 1 {
-        return b.u ^ 0xFFFF_FFFFu32;
+    let b = x.to_bits();
+    if b >> 31 != 0 {
+        return b ^ 0xFFFF_FFFFu32;
     }
-    return b.u ^ 0x8000_0000u32;
+    return b ^ 0x8000_0000u32;
 }
 
 const fn f64_total_key(x: f64) u64 {
-    let b = F64Bits { f: x };
-    if b.u >> 63 == 1 {
-        return b.u ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+    let b = x.to_bits();
+    if b >> 63 != 0 {
+        return b ^ 0xFFFF_FFFF_FFFF_FFFFu64;
     }
-    return b.u ^ 0x8000_0000_0000_0000u64;
+    return b ^ 0x8000_0000_0000_0000u64;
 }
 
 extend f32 as Eq {

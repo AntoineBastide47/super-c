@@ -197,21 +197,52 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> {
     pub const LEN: usize = C;
 
     /// The number of columns, C; an open-ended range (`m[1..]`) ends there.
-    pub const fn len(self: &Mat<T, C, R>) usize {
+    pub const fn len(self: &Mat<T, C, R>) usize
+        ensures |r| r == C
+        panics if false
+    {
         return C;
     }
 
-    pub const fn from_cols(c: [Vec<T, R>; C]) Mat<T, C, R> {
+    pub const fn from_cols(c: [Vec<T, R>; C]) Mat<T, C, R>
+        ensures |r| forall i in 0..C { forall j in 0..R { r.c[i].e[j] == c[i].e[j] } }
+        panics if false
+    {
         return Mat::<T, C, R> { c: c };
     }
     /// Every element zero.
-    pub fn zero() Mat<T, C, R> {
+    pub const fn zero() Mat<T, C, R>
+        ensures |r| forall i in 0..C { forall j in 0..R { r.c[i].e[j] == T::zero() } }
+        panics if false
+    {
         return Mat::<T, C, R> { c: [Vec::<T, R>::zero(); C] };
     }
     /// `s` on the main diagonal, zero elsewhere.
-    pub fn diagonal(s: T) Mat<T, C, R> {
+    pub const fn diagonal(s: T) Mat<T, C, R>
+        ensures |r| forall i in 0..C {
+            forall j in 0..R {
+                r.c[i].e[j] == if i == j {
+                    s
+                } else {
+                    T::zero()
+                }
+            }
+        }
+        panics if false
+    {
         let mut m = Mat::<T, C, R>::zero();
-        for i in 0..C {
+        for i in 0..C
+            invariant forall ci in 0..i {
+                forall rj in 0..R {
+                    m.c[ci].e[rj] == if ci == rj {
+                        s
+                    } else {
+                        T::zero()
+                    }
+                }
+            }
+            invariant forall ci in i..C { forall rj in 0..R { m.c[ci].e[rj] == T::zero() } }
+        {
             if i < R {
                 unsafe {
                     m.c[i].e[i] = s;
@@ -221,12 +252,25 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> {
         return m;
     }
     /// One on the main diagonal, zero elsewhere.
-    pub fn identity() Mat<T, C, R> {
+    pub const fn identity() Mat<T, C, R>
+        ensures |r| forall i in 0..C {
+            forall j in 0..R {
+                r.c[i].e[j] == if i == j {
+                    T::one()
+                } else {
+                    T::zero()
+                }
+            }
+        }
+        panics if false
+    {
         return Mat::<T, C, R>::diagonal(T::one());
     }
     /// The elements both shapes have from `m`, the others from the identity. Exception: a 4x4 from a
     /// 4x2 takes only the first two columns of `m`; columns 2 and 3 stay those of the identity.
-    pub fn from_mat<const C2: usize, const R2: usize>(m: Mat<T, C2, R2>) Mat<T, C, R> {
+    pub const fn from_mat<const C2: usize, const R2: usize>(m: Mat<T, C2, R2>) Mat<T, C, R>
+        panics if false
+    {
         let mut r = Mat::<T, C, R>::identity();
         let cols = if C == 4 && R == 4 && C2 == 4 && R2 == 2 {
             2
@@ -758,10 +802,18 @@ extend<T: Float> Vec<T, 4> as Div<Mat<T, 4, 4>> {
 }
 
 /// The transposed matrix.
-pub fn transpose<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>) Mat<T, R, C> {
+pub const fn transpose<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>) Mat<T, R, C>
+    ensures |r| forall j in 0..R { forall i in 0..C { r.c[j].e[i] == m.c[i].e[j] } }
+    panics if false
+{
     let mut t = Mat::<T, R, C>::zero();
-    for i in 0..C {
-        for j in 0..R {
+    for i in 0..C
+        invariant forall ci in 0..i { forall rj in 0..R { t.c[rj].e[ci] == m.c[ci].e[rj] } }
+    {
+        for j in 0..R
+            invariant forall ci in 0..i { forall rj in 0..R { t.c[rj].e[ci] == m.c[ci].e[rj] } }
+            invariant forall rj in 0..j { t.c[rj].e[i] == m.c[i].e[rj] }
+        {
             unsafe {
                 t.c[j].e[i] = m.c[i].e[j];
             }

@@ -12,71 +12,104 @@ import std::math::mat as *;
 pub interface Relational: Copy {
     /// `Vec<bool, N>` for a vector, `Vec<bool, C>` (one per column) for a matrix.
     type Bools;
-    fn equal(self: Self, y: Self) Self::Bools;
-    fn not_equal(self: Self, y: Self) Self::Bools;
+    const fn equal(self: Self, y: Self) Self::Bools
+        panics if false;
+    const fn not_equal(self: Self, y: Self) Self::Bools
+        panics if false;
 }
 
 /// `x[i] == y[i]` per component; per column of a matrix, all of its components.
-pub fn equal<G: Relational>(x: G, y: G) G::Bools {
+pub const fn equal<G: Relational>(x: G, y: G) G::Bools
+    panics if false
+{
     return x.equal(y);
 }
 
 /// `x[i] != y[i]` per component; per column of a matrix, any of its components.
-pub fn not_equal<G: Relational>(x: G, y: G) G::Bools {
+pub const fn not_equal<G: Relational>(x: G, y: G) G::Bools
+    panics if false
+{
     return x.not_equal(y);
 }
 
 /// A value `less_than`, `less_than_equal`, `greater_than` and `greater_than_equal` take: a vector of
 /// numbers, or a quaternion. Its results are `Relational`'s `Bools`.
 pub interface Ordered: Relational {
-    fn less_than(self: Self, y: Self) Self::Bools;
-    fn less_than_equal(self: Self, y: Self) Self::Bools;
-    fn greater_than(self: Self, y: Self) Self::Bools;
-    fn greater_than_equal(self: Self, y: Self) Self::Bools;
+    const fn less_than(self: Self, y: Self) Self::Bools
+        panics if false;
+    const fn less_than_equal(self: Self, y: Self) Self::Bools
+        panics if false;
+    const fn greater_than(self: Self, y: Self) Self::Bools
+        panics if false;
+    const fn greater_than_equal(self: Self, y: Self) Self::Bools
+        panics if false;
 }
 
 /// `x[i] < y[i]` per component (false where either is NaN).
-pub fn less_than<G: Ordered>(x: G, y: G) G::Bools {
+pub const fn less_than<G: Ordered>(x: G, y: G) G::Bools
+    panics if false
+{
     return x.less_than(y);
 }
 
 /// `x[i] <= y[i]` per component.
-pub fn less_than_equal<G: Ordered>(x: G, y: G) G::Bools {
+pub const fn less_than_equal<G: Ordered>(x: G, y: G) G::Bools
+    panics if false
+{
     return x.less_than_equal(y);
 }
 
 /// `x[i] > y[i]` per component.
-pub fn greater_than<G: Ordered>(x: G, y: G) G::Bools {
+pub const fn greater_than<G: Ordered>(x: G, y: G) G::Bools
+    panics if false
+{
     return x.greater_than(y);
 }
 
 /// `x[i] >= y[i]` per component.
-pub fn greater_than_equal<G: Ordered>(x: G, y: G) G::Bools {
+pub const fn greater_than_equal<G: Ordered>(x: G, y: G) G::Bools
+    panics if false
+{
     return x.greater_than_equal(y);
 }
 
 /// True when a component is true.
-pub const fn any<const N: usize>(v: Vec<bool, N>) bool {
+pub const fn any<const N: usize>(v: Vec<bool, N>) bool
+    ensures |r| r == exists i in 0..N { v.e[i] }
+    panics if false
+{
     let mut r = false;
-    for i in 0..N {
+    for i in 0..N
+        invariant r == exists k in 0..i { v.e[k] }
+    {
         r = r || unsafe v.e[i];
     }
     return r;
 }
 
 /// True when every component is true.
-pub const fn all<const N: usize>(v: Vec<bool, N>) bool {
+pub const fn all<const N: usize>(v: Vec<bool, N>) bool
+    ensures |r| r == forall i in 0..N { v.e[i] }
+    panics if false
+{
     let mut r = true;
-    for i in 0..N {
+    for i in 0..N
+        invariant r == forall k in 0..i { v.e[k] }
+    {
         r = r && unsafe v.e[i];
     }
     return r;
 }
 
 /// Each component negated.
-pub const fn not_<const N: usize>(v: Vec<bool, N>) Vec<bool, N> {
+pub const fn not_<const N: usize>(v: Vec<bool, N>) Vec<bool, N>
+    ensures |r| forall i in 0..N { r.e[i] == !v.e[i] }
+    panics if false
+{
     let mut r = v;
-    for i in 0..N {
+    for i in 0..N
+        invariant forall k in 0..i { r.e[k] == !v.e[k] }
+    {
         unsafe {
             r.e[i] = !v.e[i];
         }
@@ -234,18 +267,26 @@ fn step_ulps<T: Float>(x: T, n: i32, toward: T) T {
 
 extend<T: Elem, const N: usize> Vec<T, N> as Relational {
     type Bools = Vec<bool, N>;
-    pub fn equal(self: Vec<T, N>, y: Vec<T, N>) Vec<bool, N> {
+    pub const fn equal(self: Vec<T, N>, y: Vec<T, N>) Vec<bool, N>
+        ensures |r| forall i in 0..N { r.e[i] == self.e[i].equal(y.e[i]) }
+    {
         let mut r = Vec::<bool, N>::splat(true);
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i { r.e[k] == self.e[k].equal(y.e[k]) }
+        {
             unsafe {
                 r.e[i] = self.e[i].equal(y.e[i]);
             }
         }
         return r;
     }
-    pub fn not_equal(self: Vec<T, N>, y: Vec<T, N>) Vec<bool, N> {
+    pub const fn not_equal(self: Vec<T, N>, y: Vec<T, N>) Vec<bool, N>
+        ensures |r| forall i in 0..N { r.e[i] == self.e[i].not_equal(y.e[i]) }
+    {
         let mut r = Vec::<bool, N>::splat(true);
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i { r.e[k] == self.e[k].not_equal(y.e[k]) }
+        {
             unsafe {
                 r.e[i] = self.e[i].not_equal(y.e[i]);
             }
@@ -254,22 +295,70 @@ extend<T: Elem, const N: usize> Vec<T, N> as Relational {
     }
 }
 
+/// Recursive element-wise equality over the first `n` rows of two columns.
+pub spec fn col_all_eq<T: Scalar, const R: usize>(a: Vec<T, R>, b: Vec<T, R>, n: usize) bool
+    requires n <= R
+    decreases n
+{
+    if n == 0 {
+        return true;
+    }
+    return col_all_eq(a, b, n - 1) && a.e[n - 1].equal(b.e[n - 1]);
+}
+
+/// Recursive element-wise inequality over the first `n` rows of two columns.
+pub spec fn col_any_neq<T: Scalar, const R: usize>(a: Vec<T, R>, b: Vec<T, R>, n: usize) bool
+    requires n <= R
+    decreases n
+{
+    if n == 0 {
+        return false;
+    }
+    return col_any_neq(a, b, n - 1) || a.e[n - 1].not_equal(b.e[n - 1]);
+}
+
 extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Relational {
     type Bools = Vec<bool, C>;
-    pub fn equal(self: Mat<T, C, R>, y: Mat<T, C, R>) Vec<bool, C> {
+    pub const fn equal(self: Mat<T, C, R>, y: Mat<T, C, R>) Vec<bool, C>
+        ensures |r| forall i in 0..C { r.e[i] == col_all_eq(self.c[i], y.c[i], R) }
+        ensures |r| forall i in 0..C { r.e[i] ==> forall j in 0..R { self.c[i].e[j].equal(y.c[i].e[j]) } }
+    {
         let mut r = Vec::<bool, C>::splat(true);
-        for i in 0..C {
+        for i in 0..C
+            invariant forall k in 0..i { r.e[k] == col_all_eq(self.c[k], y.c[k], R) }
+            invariant forall k in 0..i { r.e[k] ==> forall j in 0..R { self.c[k].e[j].equal(y.c[k].e[j]) } }
+        {
+            let mut b = true;
+            for j in 0..R
+                invariant b == col_all_eq(self.c[i], y.c[i], j)
+                invariant b ==> forall m in 0..j { self.c[i].e[m].equal(y.c[i].e[m]) }
+            {
+                b = b && unsafe self.c[i].e[j].equal(y.c[i].e[j]);
+            }
             unsafe {
-                r.e[i] = all(self.c[i].equal(y.c[i]));
+                r.e[i] = b;
             }
         }
         return r;
     }
-    pub fn not_equal(self: Mat<T, C, R>, y: Mat<T, C, R>) Vec<bool, C> {
+    pub const fn not_equal(self: Mat<T, C, R>, y: Mat<T, C, R>) Vec<bool, C>
+        ensures |r| forall i in 0..C { r.e[i] == col_any_neq(self.c[i], y.c[i], R) }
+        ensures |r| forall i in 0..C { !r.e[i] ==> forall j in 0..R { !self.c[i].e[j].not_equal(y.c[i].e[j]) } }
+    {
         let mut r = Vec::<bool, C>::splat(true);
-        for i in 0..C {
+        for i in 0..C
+            invariant forall k in 0..i { r.e[k] == col_any_neq(self.c[k], y.c[k], R) }
+            invariant forall k in 0..i { !r.e[k] ==> forall j in 0..R { !self.c[k].e[j].not_equal(y.c[k].e[j]) } }
+        {
+            let mut b = false;
+            for j in 0..R
+                invariant b == col_any_neq(self.c[i], y.c[i], j)
+                invariant !b ==> forall m in 0..j { !self.c[i].e[m].not_equal(y.c[i].e[m]) }
+            {
+                b = b || unsafe self.c[i].e[j].not_equal(y.c[i].e[j]);
+            }
             unsafe {
-                r.e[i] = any(self.c[i].not_equal(y.c[i]));
+                r.e[i] = b;
             }
         }
         return r;
@@ -277,36 +366,52 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Relational {
 }
 
 extend<T: Scalar, const N: usize> Vec<T, N> as Ordered {
-    pub fn less_than(self: Vec<T, N>, y: Vec<T, N>) Vec<bool, N> {
+    pub const fn less_than(self: Vec<T, N>, y: Vec<T, N>) Vec<bool, N>
+        ensures |r| forall i in 0..N { r.e[i] == self.e[i].less(y.e[i]) }
+    {
         let mut r = Vec::<bool, N>::splat(true);
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i { r.e[k] == self.e[k].less(y.e[k]) }
+        {
             unsafe {
                 r.e[i] = self.e[i].less(y.e[i]);
             }
         }
         return r;
     }
-    pub fn less_than_equal(self: Vec<T, N>, y: Vec<T, N>) Vec<bool, N> {
+    pub const fn less_than_equal(self: Vec<T, N>, y: Vec<T, N>) Vec<bool, N>
+        ensures |r| forall i in 0..N { r.e[i] == self.e[i].less_equal(y.e[i]) }
+    {
         let mut r = Vec::<bool, N>::splat(true);
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i { r.e[k] == self.e[k].less_equal(y.e[k]) }
+        {
             unsafe {
                 r.e[i] = self.e[i].less_equal(y.e[i]);
             }
         }
         return r;
     }
-    pub fn greater_than(self: Vec<T, N>, y: Vec<T, N>) Vec<bool, N> {
+    pub const fn greater_than(self: Vec<T, N>, y: Vec<T, N>) Vec<bool, N>
+        ensures |r| forall i in 0..N { r.e[i] == self.e[i].greater(y.e[i]) }
+    {
         let mut r = Vec::<bool, N>::splat(true);
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i { r.e[k] == self.e[k].greater(y.e[k]) }
+        {
             unsafe {
                 r.e[i] = self.e[i].greater(y.e[i]);
             }
         }
         return r;
     }
-    pub fn greater_than_equal(self: Vec<T, N>, y: Vec<T, N>) Vec<bool, N> {
+    pub const fn greater_than_equal(self: Vec<T, N>, y: Vec<T, N>) Vec<bool, N>
+        ensures |r| forall i in 0..N { r.e[i] == self.e[i].greater_equal(y.e[i]) }
+    {
         let mut r = Vec::<bool, N>::splat(true);
-        for i in 0..N {
+        for i in 0..N
+            invariant forall k in 0..i { r.e[k] == self.e[k].greater_equal(y.e[k]) }
+        {
             unsafe {
                 r.e[i] = self.e[i].greater_equal(y.e[i]);
             }
