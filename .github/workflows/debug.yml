@@ -1,5 +1,6 @@
-# 21-job deep profiling & cumulative verification matrix (x86-64 Linux/Windows vs ARM64 Linux & Clang -O3).
-# Runs after dropping x64mir (HEAD~1 = 5d72717f: Tier 1 + Tier 2 + AVX-512 masked remainders vs main 9c982030).
+# 21-job before/after self-compile benchmark & verification probe vs main (9c982030).
+# Compares `before` (9c982030 = main) vs `after` (HEAD~1 = 05854437: Tier 1 + Tier 2 + AVX-512 +
+# x86-64 inline/loop budgets, copy_levels cap, spilled cmp/test folding, and cold/outer padding trim).
 name: Debug
 on:
   workflow_dispatch
@@ -9,34 +10,34 @@ concurrency:
   group: debug-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  profile-matrix:
-    name: ${{ matrix.label }}
-    timeout-minutes: 28
+  x64-opt-probe:
+    name: opt-${{ matrix.target }}-${{ matrix.slot }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-perf-1,        mode: perf,         run_tests: 0 }
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-perf-2,        mode: perf,         run_tests: 0 }
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-perf-3,        mode: perf,         run_tests: 0 }
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-bcounts,       mode: block-counts, run_tests: 0 }
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-disasm-full,   mode: disasm-full,  run_tests: 0 }
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-disasm-hot,    mode: disasm-hot,   run_tests: 0 }
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-vs-clang,      mode: vs-clang,     run_tests: 0 }
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-march-v3,      mode: march-v3,     run_tests: 0 }
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-march-v4,      mode: march-v4,     run_tests: 0 }
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-opt-levels,    mode: opt-levels,   run_tests: 0 }
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-flags-ablate,  mode: flags-ablate, run_tests: 0 }
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-cumul-1,       mode: cumul,        run_tests: 1 }
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-cumul-2,       mode: cumul,        run_tests: 0 }
-          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   label: x64-cumul-3,       mode: cumul,        run_tests: 0 }
-          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux,   label: arm64-perf-1,      mode: perf,         run_tests: 0 }
-          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux,   label: arm64-disasm-full, mode: disasm-full,  run_tests: 0 }
-          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux,   label: arm64-disasm-hot,  mode: disasm-hot,   run_tests: 0 }
-          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux,   label: arm64-cumul-1,     mode: cumul,        run_tests: 1 }
-          - { os: windows-latest,   target: windows,     boot_target: windows, label: win-disasm-perf,   mode: disasm-full,  run_tests: 0 }
-          - { os: windows-latest,   target: windows,     boot_target: windows, label: win-cumul-1,       mode: cumul,        run_tests: 1 }
-          - { os: windows-latest,   target: windows,     boot_target: windows, label: win-cumul-2,       mode: cumul,        run_tests: 0 }
+          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux,   slot: 1 }
+          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux,   slot: 2 }
+          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux,   slot: 3 }
+          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux,   slot: 4 }
+          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux,   slot: 5 }
+          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux,   slot: 6 }
+          - { os: ubuntu-26.04-arm, target: linux_arm64, boot_target: linux,   slot: 7 }
+          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   slot: 1 }
+          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   slot: 2 }
+          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   slot: 3 }
+          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   slot: 4 }
+          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   slot: 5 }
+          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   slot: 6 }
+          - { os: ubuntu-latest,    target: linux,       boot_target: linux,   slot: 7 }
+          - { os: windows-latest,   target: windows,     boot_target: windows, slot: 1 }
+          - { os: windows-latest,   target: windows,     boot_target: windows, slot: 2 }
+          - { os: windows-latest,   target: windows,     boot_target: windows, slot: 3 }
+          - { os: windows-latest,   target: windows,     boot_target: windows, slot: 4 }
+          - { os: windows-latest,   target: windows,     boot_target: windows, slot: 5 }
+          - { os: windows-latest,   target: windows,     boot_target: windows, slot: 6 }
+          - { os: windows-latest,   target: windows,     boot_target: windows, slot: 7 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -54,27 +55,23 @@ jobs:
         with:
           target: ${{ matrix.boot_target }}
 
-      - name: Run profiling job ${{ matrix.label }}
+      - name: Run before/after probe
         env:
           TARGET: ${{ matrix.target }}
-          LABEL: ${{ matrix.label }}
-          MODE: ${{ matrix.mode }}
-          RUN_TESTS: ${{ matrix.run_tests }}
+          SLOT: ${{ matrix.slot }}
         run: |
           set -eu
           python3 -u - <<'PY'
           import collections, ctypes, os, platform, re, shutil, statistics, subprocess, sys, time
 
           target = os.environ["TARGET"]
-          label = os.environ["LABEL"]
-          mode = os.environ["MODE"]
-          run_tests = os.environ["RUN_TESTS"] == "1"
+          slot = int(os.environ["SLOT"])
           is_win = target == "windows"
           is_arm = target == "linux_arm64"
           ext = ".exe" if is_win else ""
           root = os.getcwd()
           boot = os.path.join(root, "super-c-boot" + ext)
-          work = os.path.join(os.environ.get("RUNNER_TEMP", root), f"prof-{label}")
+          work = os.path.join(os.environ.get("RUNNER_TEMP", root), f"optprobe-{target}-{slot}")
           if os.path.exists(work):
               shutil.rmtree(work)
           os.makedirs(work, exist_ok=True)
@@ -102,612 +99,200 @@ jobs:
 
           model = cpu_model()
           ncpu = os.cpu_count() or 4
-          print(f"PROF_HW label={label} target={target} mode={mode} cpus={ncpu} cpu={model!r}", flush=True)
+          print(f"PROBE_HW target={target} slot={slot} cpus={ncpu} cpu={model!r}", flush=True)
 
-          # Timing helper: returns (wall_s, cpu_s) using Wait4 on POSIX or GetProcessTimes on Windows.
           if is_win:
               class FILETIME(ctypes.Structure):
                   _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
               k32 = ctypes.windll.kernel32
-              def run_timed(cmd, cwd, env, capture=False):
+              def run_timed(cmd, cwd, env):
                   t0 = time.monotonic()
-                  p = subprocess.Popen(
-                      cmd, cwd=cwd, env=env,
-                      stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-                      stderr=subprocess.PIPE if capture else subprocess.DEVNULL,
-                      text=capture,
-                  )
-                  out, err = p.communicate()
+                  p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                  _, err = p.communicate()
                   wall = time.monotonic() - t0
                   if p.returncode != 0:
-                      if capture:
-                          print("STDERR:", (err or "")[-2000:], flush=True)
+                      print("STDERR:", (err or "")[-1500:], flush=True)
                       raise subprocess.CalledProcessError(p.returncode, cmd)
                   c, ex, kt, ut = FILETIME(), FILETIME(), FILETIME(), FILETIME()
                   cpu = wall
                   if k32.GetProcessTimes(int(p._handle), ctypes.byref(c), ctypes.byref(ex), ctypes.byref(kt), ctypes.byref(ut)):
-                      k = (kt.dwHighDateTime << 32 | kt.dwLowDateTime) * 1e-7
-                      u = (ut.dwHighDateTime << 32 | ut.dwLowDateTime) * 1e-7
-                      cpu = k + u
-                  return wall, cpu, (out or ""), (err or "")
+                      cpu = ((kt.dwHighDateTime << 32 | kt.dwLowDateTime) + (ut.dwHighDateTime << 32 | ut.dwLowDateTime)) * 1e-7
+                  return wall, cpu
           else:
               import resource
-              def run_timed(cmd, cwd, env, capture=False):
+              def run_timed(cmd, cwd, env):
                   r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
                   t0 = time.monotonic()
-                  r = subprocess.run(
-                      cmd, cwd=cwd, env=env,
-                      stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-                      stderr=subprocess.PIPE if capture else subprocess.DEVNULL,
-                      text=capture,
-                  )
+                  r = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                   wall = time.monotonic() - t0
                   r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
                   cpu = (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)
                   if r.returncode != 0:
-                      if capture:
-                          print("STDERR:", (r.stderr or "")[-2000:], flush=True)
+                      print("STDERR:", (r.stderr or "")[-1500:], flush=True)
                       raise subprocess.CalledProcessError(r.returncode, cmd)
-                  return wall, cpu, (r.stdout or ""), (r.stderr or "")
+                  return wall, cpu
 
-          def make_env(src_dir, extra=None):
+          def make_env(src_dir, verify=False):
               e = os.environ.copy()
               e["SC_STD_DIR"] = os.path.join(src_dir, "std")
               e["SC_NO_CACHE"] = "1"
               e["SC_NO_EMIT_CACHE"] = "1"
-              if extra:
-                  e.update(extra)
+              if verify:
+                  e["SC_CG_VERIFY"] = "1"
               return e
 
-          def build_s0(src_dir, tag):
-              s0 = os.path.join(work, f"s0_{tag}" + ext)
-              od = os.path.join(work, f"d_s0_{tag}")
-              subprocess.check_call(
-                  [boot, "build", "--bootstrap-tags", "-fno-prove", f"--out-dir={od}", "-o", s0],
-                  cwd=src_dir, env=make_env(src_dir),
-                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-              )
-              return s0
-
-          def build_bin(comp, src_dir, tag, profile="release", extra=None, env_extra=None, capture=False):
-              outb = os.path.join(work, f"bin_{tag}" + ext)
-              od = os.path.join(work, f"d_{tag}")
+          def build_stage(comp, src_dir, od, ob, extra=None, profile="release", verify=False):
               if os.path.exists(od):
                   shutil.rmtree(od)
-              cmd = [comp, "build", f"--profile={profile}", f"--out-dir={od}", "-o", outb] + (extra or [])
-              w, c, so, se = run_timed(cmd, src_dir, make_env(src_dir, env_extra), capture=capture)
-              return outb, od, w, c, so, se
+              cmd = [comp, "build", f"--profile={profile}", f"--out-dir={od}", "-o", ob] + (extra or [])
+              return run_timed(cmd, src_dir, make_env(src_dir, verify=verify))
 
-          def find_objdump():
-              for c in ["objdump", "llvm-objdump"]:
-                  p = shutil.which(c)
-                  if p:
-                      return p
-              return None
-
-          # Analyze disassembly of an ELF/PE binary (x86-64 or ARM64).
-          def analyze_x64_disasm(bin_path, filter_syms=None):
-              odump = find_objdump()
-              if not odump:
-                  print("NO_OBJDUMP", flush=True)
-                  return {}
-              args = [odump, "-d", "-M", "intel", bin_path] if "llvm-objdump" not in odump else [odump, "-d", "--x86-asm-syntax=intel", bin_path]
-              p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
-              fn_re = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
-              ins_re = re.compile(r"^\s*[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}\s)+)\s*([a-zA-Z0-9_.]+)(?:\s+(.*))?$")
-              totals = collections.Counter()
-              per_fn = {}
-              cur_fn = None
-              prev_op = ""
-              prev_dst = ""
-              prev_was_load = False
-              prev_was_alu = False
-              alu_ops = {"add", "sub", "and", "or", "xor", "shl", "shr", "sar", "inc", "dec", "neg", "imul", "cmp", "test"}
-              fold_ops = {"add", "sub", "and", "or", "xor", "cmp", "test"}
-              jcc_re = re.compile(r"^j[a-z]+$")
-              for line in p.stdout:
-                  m = fn_re.match(line)
-                  if m:
-                      cur_fn = m.group(1)
-                      if cur_fn not in per_fn:
-                          per_fn[cur_fn] = [0, 0, 0, 0, 0, 0, 0] # insts, bytes, spills, movs, fold_miss, branches, pro_epi
-                      prev_was_load = False
-                      prev_was_alu = False
-                      continue
-                  if cur_fn is None:
-                      continue
-                  im = ins_re.match(line)
-                  if not im:
-                      continue
-                  nbytes = len(im.group(1).split())
-                  op = im.group(2).lower()
-                  ops = (im.group(3) or "").split("#")[0].strip()
-                  st = per_fn[cur_fn]
-                  st[0] += 1
-                  st[1] += nbytes
-                  totals["insts"] += 1
-                  totals["bytes"] += nbytes
-                  is_sp = ("[rsp" in ops or "[rbp" in ops) and not op.startswith("lea")
-                  is_mem = "[" in ops and not op.startswith("lea")
-                  if op.startswith("nop") or op == "int3":
-                      totals["nop_pad_insts"] += 1
-                      totals["nop_pad_bytes"] += nbytes
-                  elif op in ("push", "pop"):
-                      totals["push_pop"] += 1
-                      st[6] += 1
-                  elif op == "call":
-                      totals["calls"] += 1
-                      if "[" in ops or (ops and not ops[0].isdigit() and "<" not in ops):
-                          totals["ind_calls"] += 1
-                  elif op == "ret":
-                      totals["rets"] += 1
-                      st[6] += 1
-                  elif op == "jmp":
-                      totals["jmps"] += 1
-                      st[5] += 1
-                      if nbytes == 2:
-                          totals["jmp8"] += 1
-                  elif jcc_re.match(op):
-                      totals["jccs"] += 1
-                      st[5] += 1
-                      if nbytes == 2:
-                          totals["jcc8"] += 1
-                  elif op == "lea":
-                      totals["leas"] += 1
-                  elif op in ("mov", "movabs"):
-                      if is_sp:
-                          totals["spills"] += 1
-                          st[2] += 1
-                          if ops.startswith("["):
-                              totals["spill_st"] += 1
-                          else:
-                              totals["spill_ld"] += 1
-                      elif is_mem:
-                          totals["mem_mov"] += 1
-                      else:
-                          totals["mov_rr"] += 1
-                          st[3] += 1
-                  elif op in ("movzx", "movsx", "movsxd"):
-                      totals["ext_mov"] += 1
-                      if is_sp:
-                          totals["spills"] += 1
-                          st[2] += 1
-                  elif op.startswith(("vmov", "movd", "movq", "movs", "movu", "mova")):
-                      if is_sp:
-                          totals["xmm_spills"] += 1
-                          st[2] += 1
-                      elif is_mem:
-                          totals["xmm_mem"] += 1
-                      else:
-                          totals["xmm_mov"] += 1
-                  elif is_sp:
-                      totals["sp_folded_op"] += 1
-                  elif is_mem:
-                      totals["mem_folded_op"] += 1
-                  if op in ("sub", "add") and ops.startswith("rsp,"):
-                      totals["rsp_adj"] += 1
-                      st[6] += 1
-                  if op.startswith("v") and ("zmm" in ops or "{k" in ops):
-                      totals["avx512_insts"] += 1
-                  if "{k" in ops:
-                      totals["avx512_masked"] += 1
-                  # Detect missed CISC load-fold: `mov reg, [mem]` immediately followed by `alu/cmp dst, reg` or `alu/cmp reg, imm/reg`
-                  parts = [x.strip() for x in ops.split(",")] if ops else []
-                  if prev_was_load and op in fold_ops and len(parts) == 2 and not is_mem:
-                      if parts[1] == prev_dst or (op in ("cmp", "test") and parts[0] == prev_dst):
-                          totals["missed_load_fold"] += 1
-                          st[4] += 1
-                  if prev_was_alu and op == "test" and len(parts) == 2 and parts[0] == parts[1] and parts[0] == prev_dst:
-                      totals["redundant_test_after_alu"] += 1
-                  prev_was_load = (op == "mov" and len(parts) == 2 and not parts[0].startswith("[") and "[" in parts[1])
-                  prev_was_alu = (op in alu_ops and op not in ("cmp", "test", "imul") and len(parts) >= 1 and not parts[0].startswith("["))
-                  prev_dst = parts[0] if parts else ""
-                  prev_op = op
-              p.wait()
-              return {"totals": totals, "per_fn": per_fn}
-
-          def analyze_arm64_disasm(bin_path):
-              odump = find_objdump()
-              if not odump:
-                  print("NO_OBJDUMP", flush=True)
-                  return {}
-              p = subprocess.Popen([odump, "-d", bin_path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
-              fn_re = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
-              ins_re = re.compile(r"^\s*[0-9a-fA-F]+:\s+[0-9a-fA-F]{8}\s+([a-zA-Z0-9_.]+)(?:\s+(.*))?$")
-              totals = collections.Counter()
-              per_fn = {}
-              cur_fn = None
-              for line in p.stdout:
-                  m = fn_re.match(line)
-                  if m:
-                      cur_fn = m.group(1)
-                      if cur_fn not in per_fn:
-                          per_fn[cur_fn] = [0, 0, 0, 0, 0, 0, 0]
-                      continue
-                  if cur_fn is None:
-                      continue
-                  im = ins_re.match(line)
-                  if not im:
-                      continue
-                  op = im.group(1).lower()
-                  ops = (im.group(2) or "").split("//")[0].strip()
-                  st = per_fn[cur_fn]
-                  st[0] += 1
-                  st[1] += 4
-                  totals["insts"] += 1
-                  totals["bytes"] += 4
-                  is_sp = "[sp" in ops or "[x29" in ops
-                  if op == "nop":
-                      totals["nop_pad_insts"] += 1
-                      totals["nop_pad_bytes"] += 4
-                  elif op in ("bl", "blr"):
-                      totals["calls"] += 1
-                      if op == "blr":
-                          totals["ind_calls"] += 1
-                  elif op == "ret":
-                      totals["rets"] += 1
-                      st[6] += 1
-                  elif op == "b":
-                      totals["jmps"] += 1
-                      st[5] += 1
-                  elif op.startswith(("b.", "cbz", "cbnz", "tbz", "tbnz")):
-                      totals["jccs"] += 1
-                      st[5] += 1
-                  elif op == "mov":
-                      totals["mov_rr"] += 1
-                      st[3] += 1
-                  elif op in ("stp", "ldp") and is_sp:
-                      totals["stp_ldp_sp"] += 1
-                      st[6] += 1
-                  elif op.startswith(("ldr", "str")) and is_sp:
-                      totals["spills"] += 1
-                      st[2] += 1
-                      if op.startswith("str"):
-                          totals["spill_st"] += 1
-                      else:
-                          totals["spill_ld"] += 1
-                  elif op.startswith(("ldr", "str", "ldp", "stp")):
-                      totals["mem_mov"] += 1
-                  elif op in ("sub", "add") and ops.startswith("sp,"):
-                      totals["rsp_adj"] += 1
-                      st[6] += 1
-              p.wait()
-              return {"totals": totals, "per_fn": per_fn}
-
-          def print_section_sizes(bin_path):
-              if is_win:
-                  od = find_objdump()
-                  if od:
-                      r = subprocess.run([od, "-h", bin_path], capture_output=True, text=True)
-                      for ln in r.stdout.splitlines():
-                          if any(k in ln for k in [".text", ".pdata", ".xdata", ".rdata", ".data"]):
-                              print("SEC:", ln.strip(), flush=True)
-              else:
-                  r = subprocess.run(["readelf", "-SW", bin_path], capture_output=True, text=True)
-                  for ln in r.stdout.splitlines():
-                      if any(k in ln for k in [".text", ".rodata", ".data", ".eh_frame", ".bss"]):
-                          print("SEC:", ln.strip(), flush=True)
-
-          # Use HEAD~1 (5d72717f: Tier 1+2+AVX512, without x64mir) as current source tree.
+          before_rev = subprocess.check_output(["git", "rev-parse", "--short", "9c982030"], text=True).strip()
           after_rev = subprocess.check_output(["git", "rev-parse", "--short", "HEAD~1"], text=True).strip()
+          before_src = os.path.join(work, "before_src")
           after_src = os.path.join(work, "after_src")
+          subprocess.check_call(["git", "worktree", "add", "--detach", before_src, "9c982030"], stdout=subprocess.DEVNULL)
           subprocess.check_call(["git", "worktree", "add", "--detach", after_src, "HEAD~1"], stdout=subprocess.DEVNULL)
 
-          if mode == "perf":
-              s0 = build_s0(after_src, "a")
-              b_bench, _, _, _, _, _ = build_bin(s0, after_src, "bench", profile="bench")
-              print_section_sizes(b_bench)
-              # 1) Phase timings with SC_CEMIT_STATS=1 SC_NATIVE_STATS=1 on --jobs=1 and parallel.
-              for tag, extra in [("1T", ["--jobs=1"]), ("PAR", [])]:
-                  _, _, w, c, so, se = build_bin(
-                      b_bench, after_src, f"stats_{tag}", profile="release", extra=extra,
-                      env_extra={"SC_CEMIT_STATS": "1", "SC_NATIVE_STATS": "1"}, capture=True,
-                  )
-                  print(f"PHASE_RUN {label} {tag} wall={w:.3f}s cpu={c:.3f}s", flush=True)
-                  for ln in (so + "\n" + se).splitlines():
-                      if any(k in ln.lower() for k in ["cemit", "native", "parse", "type", "prove", "borrow", "hir", "lir", "codegen", "link", "emit", "total", "ms", "regalloc", "lower", "opt"]):
-                          print(f"STAT_{tag}: {ln[:160]}", flush=True)
-              # 2) Best-effort perf stat on --jobs=1 self-compile.
-              if shutil.which("perf"):
-                  od = os.path.join(work, "d_perfstat")
-                  ob = os.path.join(work, "b_perfstat")
-                  r = subprocess.run(
-                      ["perf", "stat", "-e", "cycles,instructions,branches,branch-misses,L1-icache-load-misses,L1-dcache-load-misses,cache-misses",
-                       b_bench, "build", "--profile=release", "--jobs=1", f"--out-dir={od}", "-o", ob],
-                      cwd=after_src, env=make_env(after_src), capture_output=True, text=True,
-                  )
-                  print("PERF_STAT_RC:", r.returncode, flush=True)
-                  for ln in r.stderr.splitlines()[-30:]:
-                      print("PERF_STAT:", ln, flush=True)
+          b_s0 = os.path.join(work, "b_s0" + ext)
+          a_s0 = os.path.join(work, "a_s0" + ext)
+          b_rel = os.path.join(work, "b_rel" + ext)
+          a_rel = os.path.join(work, "a_rel" + ext)
 
-          elif mode == "block-counts":
-              s0 = build_s0(after_src, "a")
-              # Build --profile=bench with -fblock-counts to get exact dynamic basic-block execution counts!
-              b_bc, _, _, _, _, _ = build_bin(s0, after_src, "bc_bin", profile="bench", extra=["-fblock-counts"])
-              bc_pat = os.path.join(work, "bc_%p.txt")
-              _, _, w, c, _, _ = build_bin(
-                  b_bc, after_src, "bc_run", profile="release", extra=["--jobs=1"],
-                  env_extra={"SC_BLOCK_COUNTS": bc_pat},
-              )
-              print(f"BCOUNTS_RUN wall={w:.3f}s cpu={c:.3f}s", flush=True)
-              import glob
-              files = glob.glob(os.path.join(work, "bc_*.txt"))
-              print(f"BCOUNTS_FILES count={len(files)}", flush=True)
-              fn_exec = collections.Counter()
-              fn_blks = collections.Counter()
-              for fp in files:
-                  with open(fp, "r", errors="replace") as f:
-                      for ln in f:
-                          parts = ln.strip().split()
-                          if len(parts) >= 3 and parts[-1].isdigit():
-                              fn_exec[parts[0]] += int(parts[-1])
-                              fn_blks[parts[0]] += 1
-                          elif len(parts) == 2 and parts[1].isdigit():
-                              fn_exec[parts[0]] += int(parts[1])
-              tot_b = sum(fn_exec.values()) or 1
-              print(f"BCOUNTS_TOTAL_BLOCK_EXECS={tot_b} unique_fns={len(fn_exec)}", flush=True)
-              # Print sample raw lines if format differs
-              if tot_b == 1 and files:
-                  with open(files[0]) as f:
-                      for _ in range(15):
-                          print("BC_SAMPLE:", f.readline().rstrip(), flush=True)
-              # Also disassemble b_bc (or uninstrumented bench bin) to cross-reference top 40 hot fns!
-              b_bench, _, _, _, _, _ = build_bin(s0, after_src, "bench_clean", profile="bench")
-              res = analyze_x64_disasm(b_bench)
-              per_fn = res.get("per_fn", {})
-              for rank, (fn, cnt) in enumerate(fn_exec.most_common(40), 1):
-                  st = per_fn.get(fn, [0, 0, 0, 0, 0, 0, 0])
+          subprocess.check_call(
+              [boot, "build", "--bootstrap-tags", "-fno-prove", f"--out-dir={os.path.join(work, 'bs0')}", "-o", b_s0],
+              cwd=before_src, env=make_env(before_src), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+          )
+          build_stage(b_s0, before_src, os.path.join(work, "brel"), b_rel)
+
+          subprocess.check_call(
+              [boot, "build", "--bootstrap-tags", "-fno-prove", f"--out-dir={os.path.join(work, 'as0')}", "-o", a_s0],
+              cwd=after_src, env=make_env(after_src, verify=(slot == 1)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+          )
+          build_stage(a_s0, after_src, os.path.join(work, "arel"), a_rel, verify=(slot == 1))
+
+          # Slot 1: full native_test + avx512 verification on real hardware.
+          if slot == 1:
+              local_bin = os.path.join(after_src, "super-c" + ext)
+              shutil.copy2(a_rel, local_bin)
+              test_env = os.environ.copy()
+              test_env.pop("SC_STD_DIR", None)
+              test_env["SUPERC"] = local_bin
+              test_env["SC_CG_VERIFY"] = "1"
+              test_env["SC_LEAK_CHECK"] = "fatal"
+              filters = ["x64_avx512_predicated", "x64_spilled_cmp_and_test_fold_mem_imm", "avx512_vpred_emits"] if is_arm else ["native_test", "avx512_vpred_emits"]
+              try:
+                  for flt in filters:
+                      subprocess.check_call([local_bin, "test", "--quiet", f"--filter={flt}"], cwd=after_src, env=test_env)
+              finally:
+                  if os.path.exists(local_bin):
+                      os.remove(local_bin)
+              print(f"PROBE_TEST target={target} slot={slot} status=PASS", flush=True)
+
+          # Slot 2 (x86-64 Linux & Windows): measure exact instruction mix / spills / load-folds / padding after opts.
+          if slot == 2 and not is_arm:
+              odump = shutil.which("objdump") or shutil.which("llvm-objdump")
+              if odump:
+                  b_bench = os.path.join(work, "a_bench" + ext)
+                  build_stage(a_s0, after_src, os.path.join(work, "abench"), b_bench, profile="bench")
+                  args = [odump, "-d", "-M", "intel", b_bench] if "llvm-objdump" not in odump else [odump, "-d", "--x86-asm-syntax=intel", b_bench]
+                  p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
+                  ins_re = re.compile(r"^\s*[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}\s)+)\s*([a-zA-Z0-9_.]+)(?:\s+(.*))?$")
+                  tot = collections.Counter()
+                  prev_ld, prev_dst = False, ""
+                  fold_ops = {"add", "sub", "and", "or", "xor", "cmp", "test"}
+                  for line in p.stdout:
+                      im = ins_re.match(line)
+                      if not im:
+                          continue
+                      nb = len(im.group(1).split())
+                      op = im.group(2).lower()
+                      ops = (im.group(3) or "").split("#")[0].strip()
+                      tot["insts"] += 1
+                      tot["bytes"] += nb
+                      is_sp = ("[rsp" in ops or "[rbp" in ops) and not op.startswith("lea")
+                      is_mem = "[" in ops and not op.startswith("lea")
+                      if op.startswith("nop") or op == "int3":
+                          tot["nop_b"] += nb
+                      elif op in ("mov", "movabs", "movzx", "movsx", "movsxd") and is_sp:
+                          tot["gp_spills"] += 1
+                      elif op.startswith(("vmov", "movd", "movq", "movs", "movu", "mova")) and is_sp:
+                          tot["xmm_spills"] += 1
+                      elif is_sp:
+                          tot["sp_folded"] += 1
+                      parts = [x.strip() for x in ops.split(",")] if ops else []
+                      if prev_ld and op in fold_ops and len(parts) == 2 and not is_mem:
+                          if parts[1] == prev_dst or (op in ("cmp", "test") and parts[0] == prev_dst):
+                              tot["fold_miss"] += 1
+                      prev_ld = (op == "mov" and len(parts) == 2 and not parts[0].startswith("[") and "[" in parts[1])
+                      prev_dst = parts[0] if parts else ""
+                  p.wait()
+                  ni = tot["insts"] or 1
                   print(
-                      f"HOT_FN #{rank:02d} share={cnt/tot_b*100:5.2f}% blk_execs={cnt:12d} "
-                      f"insts={st[0]:5d} bytes={st[1]:6d} spills={st[2]:4d} movs={st[3]:4d} fold_miss={st[4]:3d} br={st[5]:4d} pro={st[6]:3d} fn={fn}",
+                      f"PROBE_DISASM target={target} insts={ni} bytes={tot['bytes']} "
+                      f"gp_spills={tot['gp_spills']} ({tot['gp_spills']/ni*100:.2f}%) "
+                      f"xmm_spills={tot['xmm_spills']} ({tot['xmm_spills']/ni*100:.2f}%) "
+                      f"sp_folded={tot['sp_folded']} ({tot['sp_folded']/ni*100:.2f}%) "
+                      f"fold_miss={tot['fold_miss']} ({tot['fold_miss']/ni*100:.2f}%) "
+                      f"nop_b={tot['nop_b']}",
                       flush=True,
                   )
+                  os.remove(b_bench)
+                  shutil.rmtree(os.path.join(work, "abench"))
 
-          elif mode == "disasm-full":
-              s0 = build_s0(after_src, "a")
-              b_bench, _, _, _, _, _ = build_bin(s0, after_src, "bench", profile="bench")
-              print(f"BENCH_BIN_BYTES={os.path.getsize(b_bench)}", flush=True)
-              print_section_sizes(b_bench)
-              if is_win:
-                  # Also grab phase timings on Windows!
-                  _, _, w1, c1, so1, se1 = build_bin(
-                      b_bench, after_src, "wstats", profile="release", extra=["--jobs=1"],
-                      env_extra={"SC_CEMIT_STATS": "1", "SC_NATIVE_STATS": "1"}, capture=True,
-                  )
-                  print(f"WIN_PHASE_1T wall={w1:.3f}s cpu={c1:.3f}s", flush=True)
-                  for ln in (so1 + "\n" + se1).splitlines():
-                      if any(k in ln.lower() for k in ["cemit", "native", "parse", "type", "prove", "borrow", "hir", "lir", "codegen", "link", "emit", "total", "ms"]):
-                          print(f"WIN_STAT: {ln[:160]}", flush=True)
-              res = analyze_arm64_disasm(b_bench) if is_arm else analyze_x64_disasm(b_bench)
-              tot = res["totals"]
-              per_fn = res["per_fn"]
-              ni = tot["insts"] or 1
-              print(f"DISASM_SUMMARY target={target} fns={len(per_fn)} insts={ni} bytes={tot['bytes']} avg_b={tot['bytes']/ni:.2f}", flush=True)
-              for k, v in sorted(tot.items()):
-                  pct = v / ni * 100.0 if "bytes" not in k else v / (tot["bytes"] or 1) * 100.0
-                  print(f"DISASM_METRIC {target} {k:28s} = {v:12d} ({pct:5.2f}%)", flush=True)
-              print(f"TOP25_SPILLS_{target}:", flush=True)
-              for fn, st in sorted(per_fn.items(), key=lambda kv: kv[1][2], reverse=True)[:25]:
-                  print(f"  spills={st[2]:5d} ({st[2]/(st[0] or 1)*100:4.1f}%) insts={st[0]:6d} bytes={st[1]:7d} movs={st[3]:5d} fold_miss={st[4]:4d} fn={fn}", flush=True)
-              print(f"TOP25_LARGEST_{target}:", flush=True)
-              for fn, st in sorted(per_fn.items(), key=lambda kv: kv[1][1], reverse=True)[:25]:
-                  print(f"  bytes={st[1]:7d} insts={st[0]:6d} spills={st[2]:5d} movs={st[3]:5d} fold_miss={st[4]:4d} br={st[5]:4d} fn={fn}", flush=True)
+          # 1 warmup + 1 two-gen byte-identical fixpoint/size check on after_src.
+          w_before_bin = os.path.join(work, "w_before" + ext)
+          w_after_bin = os.path.join(work, "w_after" + ext)
+          build_stage(b_rel, after_src, os.path.join(work, "wb"), w_before_bin)
+          build_stage(a_rel, after_src, os.path.join(work, "wa"), w_after_bin)
 
-          elif mode == "disasm-hot":
-              s0 = build_s0(after_src, "a")
-              b_bench, _, _, _, _, _ = build_bin(s0, after_src, "bench", profile="bench")
-              res = analyze_arm64_disasm(b_bench) if is_arm else analyze_x64_disasm(b_bench)
-              per_fn = res["per_fn"]
-              # Match key compiler modules/functions across both x86-64 and ARM64 for 1:1 comparison.
-              patterns = [
-                  "typecheck", "borrow", "place__", "lir__", "opt__", "live__", "emit__",
-                  "parse", "lexer", "ast__", "elf__", "pe__", "prove", "x64gen__", "a64gen__",
-              ]
-              mod_agg = collections.defaultdict(lambda: [0, 0, 0, 0, 0, 0, 0, 0])
-              for fn, st in per_fn.items():
-                  matched = "other"
-                  for pat in patterns:
-                      if pat in fn:
-                          matched = pat
-                          break
-                  a = mod_agg[matched]
-                  a[0] += 1
-                  for idx in range(7):
-                      a[idx + 1] += st[idx]
-              print(f"MODULE_MIX_{target}:", flush=True)
-              for mod, a in sorted(mod_agg.items(), key=lambda kv: kv[1][2], reverse=True):
-                  ni = a[1] or 1
-                  print(
-                      f"  mod={mod:14s} fns={a[0]:5d} insts={a[1]:8d} bytes={a[2]:9d} "
-                      f"spills={a[3]:6d} ({a[3]/ni*100:4.1f}%) movs={a[4]:6d} ({a[4]/ni*100:4.1f}%) "
-                      f"fold_miss={a[5]:5d} br={a[6]:6d} pro={a[7]:6d}",
-                      flush=True,
-                  )
-              # Print exact metrics for 25 shared cross-platform functions (by exact symbol name).
-              shared = [
-                  "opt__opt_body", "live__analyze", "place__Core__reg_of", "place__Core__load_val",
-                  "borrow__check_body", "typecheck__check_expr", "typecheck__check_stmt",
-                  "emit__emit_expr", "emit__emit_stmt", "parse__parse_expr", "parse__parse_stmt",
-                  "lexer__next_token", "elf__link", "pe__link",
-              ]
-              print(f"SHARED_FNS_{target}:", flush=True)
-              for fn, st in sorted(per_fn.items(), key=lambda kv: kv[1][1], reverse=True):
-                  if any(s in fn for s in ["opt_body", "check_expr", "check_stmt", "emit_expr", "emit_stmt", "parse_expr", "next_token", "borrow", "liveness", "simplify_cfg", "gvn", "licm", "dce"]):
-                      if st[0] >= 200:
-                          print(f"  fn={fn:65s} insts={st[0]:6d} bytes={st[1]:7d} spills={st[2]:5d} movs={st[3]:5d} fold_miss={st[4]:4d} br={st[5]:4d} pro={st[6]:3d}", flush=True)
+          with open(a_rel, "rb") as f1, open(w_after_bin, "rb") as f2:
+              d1, d2 = f1.read(), f2.read()
+          if d1 != d2:
+              print(f"FIXPOINT MISMATCH on {target} slot {slot}: {len(d1)} vs {len(d2)}", file=sys.stderr)
+              sys.exit(1)
+          bin_before = os.path.getsize(w_before_bin)
+          bin_after = len(d2)
 
-          elif mode == "vs-clang":
-              s0 = build_s0(after_src, "a")
-              b_nat, _, _, _, _, _ = build_bin(s0, after_src, "nat_bench", profile="bench")
-              # Emit C and build with clang -O3 (parallel!)
-              c_out = os.path.join(work, "c_emit")
-              subprocess.check_call(
-                  [s0, "build", "--profile=release", "--emit-c", f"--out-dir={c_out}"],
-                  cwd=after_src, env=make_env(after_src),
-                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-              )
-              cc = shutil.which("clang") or shutil.which("gcc")
-              units_f = os.path.join(c_out, "__units")
-              flags_f = os.path.join(c_out, "__flags")
-              print(f"CLANG_CC={cc} units_exists={os.path.exists(units_f)}", flush=True)
-              if cc and os.path.exists(units_f):
-                  units = [u.strip() for u in open(units_f) if u.strip()]
-                  cflags = open(flags_f).read().split() if os.path.exists(flags_f) else []
-                  cflags = [f for f in cflags if f not in ("-s",)]
-                  objs = []
-                  from concurrent.futures import ThreadPoolExecutor
-                  def compile_one(u):
-                      cpath = u if os.path.isabs(u) else os.path.join(c_out, u)
-                      opath = cpath + ".o"
-                      subprocess.check_call([cc, "-O3", "-c", cpath, "-o", opath] + [f for f in cflags if f.startswith(("-I", "-D", "-f", "-m", "-std"))], stderr=subprocess.DEVNULL)
-                      return opath
-                  with ThreadPoolExecutor(max_workers=ncpu) as ex:
-                      objs = list(ex.map(compile_one, units))
-                  b_cc = os.path.join(work, "bin_clang")
-                  lflags = [f for f in cflags if f.startswith(("-l", "-L", "-Wl", "-pthread"))]
-                  subprocess.check_call([cc, "-O3", "-o", b_cc] + objs + lflags + ["-lm", "-lpthread", "-ldl"])
-                  # Compare 1T + PAR self-compile of native vs clang -O3!
-                  for tag, comp in [("NATIVE", b_nat), ("CLANG_O3", b_cc)]:
-                      _, _, wp, cp, _, _ = build_bin(comp, after_src, f"cmp_p_{tag}", profile="release")
-                      _, _, ws, cs, _, _ = build_bin(comp, after_src, f"cmp_s_{tag}", profile="release", extra=["--jobs=1"])
-                      print(f"VS_CLANG_RUN {tag:10s} par_wall={wp:.3f}s par_cpu={cp:.3f}s st_wall={ws:.3f}s st_cpu={cs:.3f}s size={os.path.getsize(comp)}", flush=True)
-                  r_nat = analyze_x64_disasm(b_nat)
-                  r_cc = analyze_x64_disasm(b_cc)
-                  for tag, r in [("NATIVE", r_nat), ("CLANG_O3", r_cc)]:
-                      t = r["totals"]
-                      ni = t["insts"] or 1
-                      print(
-                          f"VS_CLANG_DISASM {tag:10s} fns={len(r['per_fn'])} insts={ni} bytes={t['bytes']} avg_b={t['bytes']/ni:.2f} "
-                          f"spills={t['spills']} ({t['spills']/ni*100:.2f}%) mov_rr={t['mov_rr']} ({t['mov_rr']/ni*100:.2f}%) "
-                          f"fold_miss={t['missed_load_fold']} ({t['missed_load_fold']/ni*100:.2f}%) "
-                          f"red_test={t['redundant_test_after_alu']} push_pop={t['push_pop']} jmps={t['jmps']} jccs={t['jccs']} calls={t['calls']} nop_b={t['nop_pad_bytes']}",
-                          flush=True,
-                      )
-                  # Side-by-side on top 25 largest shared symbols!
-                  common = sorted(set(r_nat["per_fn"].keys()) & set(r_cc["per_fn"].keys()), key=lambda k: r_nat["per_fn"][k][1], reverse=True)[:25]
-                  for fn in common:
-                      sn = r_nat["per_fn"][fn]
-                      sc = r_cc["per_fn"][fn]
-                      print(
-                          f"SIDE_BY_SIDE fn={fn:55s} "
-                          f"nat(i={sn[0]:5d},b={sn[1]:6d},sp={sn[2]:4d},mv={sn[3]:4d},fm={sn[4]:3d}) "
-                          f"cc(i={sc[0]:5d},b={sc[1]:6d},sp={sc[2]:4d},mv={sc[3]:4d},fm={sc[4]:3d}) "
-                          f"i_ratio={sn[0]/(sc[0] or 1):.2f}x b_ratio={sn[1]/(sc[1] or 1):.2f}x sp_ratio={sn[2]/(sc[2] or 1):.2f}x",
-                          flush=True,
-                      )
+          # 2 single-threaded rounds (AB + BA).
+          st_b, st_a = [], []
+          for r_idx, order in enumerate([("b", "a"), ("a", "b")]):
+              for which in order:
+                  comp = b_rel if which == "b" else a_rel
+                  od = os.path.join(work, f"d_st_{r_idx}_{which}")
+                  ob = os.path.join(work, f"b_st_{r_idx}_{which}" + ext)
+                  w, c = build_stage(comp, after_src, od, ob, extra=["--jobs=1"])
+                  (st_b if which == "b" else st_a).append((w, c))
+                  os.remove(ob)
+                  shutil.rmtree(od)
 
-          elif mode in ("march-v3", "march-v4"):
-              lvl = "x86-64-v3" if mode == "march-v3" else "x86-64-v4"
-              s0 = build_s0(after_src, "a")
-              b_base, _, _, _, _, _ = build_bin(s0, after_src, "base", profile="release")
-              extra_arch = [f"-march={lvl}"]
-              b_lvl, _, _, _, _, _ = build_bin(s0, after_src, lvl, profile="bench", extra=extra_arch)
-              # Check if runner CPU supports this level before executing b_lvl!
-              flags_txt = open("/proc/cpuinfo").read()
-              can_run = ("avx2" in flags_txt) if lvl == "x86-64-v3" else ("avx512f" in flags_txt and "avx512bw" in flags_txt and "avx512dq" in flags_txt and "avx512vl" in flags_txt)
-              print(f"MARCH_INFO lvl={lvl} cpu={model!r} can_run={can_run} base_sz={os.path.getsize(b_base)} lvl_bench_sz={os.path.getsize(b_lvl)}", flush=True)
-              if lvl == "x86-64-v4":
-                  r4 = analyze_x64_disasm(b_lvl)
-                  t = r4["totals"]
-                  print(f"AVX512_DISASM insts={t['insts']} avx512_insts={t['avx512_insts']} avx512_masked={t['avx512_masked']}", flush=True)
-              if can_run:
-                  b_lvl_rel, _, _, _, _, _ = build_bin(s0, after_src, lvl + "_rel", profile="release", extra=extra_arch)
-                  print(f"MARCH_REL_SIZE base={os.path.getsize(b_base)} {lvl}={os.path.getsize(b_lvl_rel)}", flush=True)
-                  for tag, comp, ex in [("BASE", b_base, []), (lvl, b_lvl_rel, extra_arch)]:
-                      _, _, wp, cp, _, _ = build_bin(comp, after_src, f"m_p_{tag}", profile="release", extra=ex)
-                      _, _, ws, cs, _, _ = build_bin(comp, after_src, f"m_s_{tag}", profile="release", extra=["--jobs=1"] + ex)
-                      print(f"MARCH_RUN {tag:10s} par_wall={wp:.3f}s par_cpu={cp:.3f}s st_wall={ws:.3f}s st_cpu={cs:.3f}s", flush=True)
+          # 4 parallel rounds (AB + BA + AB + BA).
+          par_b, par_a = [], []
+          for r_idx, order in enumerate([("b", "a"), ("a", "b"), ("b", "a"), ("a", "b")]):
+              for which in order:
+                  comp = b_rel if which == "b" else a_rel
+                  od = os.path.join(work, f"d_par_{r_idx}_{which}")
+                  ob = os.path.join(work, f"b_par_{r_idx}_{which}" + ext)
+                  w, c = build_stage(comp, after_src, od, ob)
+                  (par_b if which == "b" else par_a).append((w, c))
+                  os.remove(ob)
+                  shutil.rmtree(od)
 
-          elif mode == "opt-levels":
-              s0 = build_s0(after_src, "a")
-              for opt in ["-O2", "-O3", "-Os"]:
-                  b_o, _, _, _, _, _ = build_bin(s0, after_src, f"bin_{opt}", profile="release", extra=[opt])
-                  _, _, wp, cp, _, _ = build_bin(b_o, after_src, f"run_p_{opt}", profile="release", extra=[opt])
-                  _, _, ws, cs, _, _ = build_bin(b_o, after_src, f"run_s_{opt}", profile="release", extra=["--jobs=1", opt])
-                  print(f"OPT_LEVEL {opt:4s} bin={os.path.getsize(b_o):9d} par_wall={wp:.3f}s par_cpu={cp:.3f}s st_wall={ws:.3f}s st_cpu={cs:.3f}s", flush=True)
+          def med(xs): return statistics.median(xs)
+          def pct(a, b): return (a - b) / b * 100.0 if b else 0.0
+          pwb, pwa = med([x[0] for x in par_b]), med([x[0] for x in par_a])
+          pcb, pca = med([x[1] for x in par_b]), med([x[1] for x in par_a])
+          swb, swa = med([x[0] for x in st_b]), med([x[0] for x in st_a])
+          scb, sca = med([x[1] for x in st_b]), med([x[1] for x in st_a])
 
-          elif mode == "flags-ablate":
-              s0 = build_s0(after_src, "a")
-              variants = [
-                  ("default_O3", []),
-                  ("no_unroll", ["-fno-unroll-loops"]),
-                  ("no_unswitch", ["-fno-unswitch-loops"]),
-                  ("no_vec", ["-fno-vectorize"]),
-                  ("keep_fp", ["-fno-omit-frame-pointer"]),
-                  ("no_plt", ["-fno-plt"]),
-              ]
-              for name, ex in variants:
-                  b_v, _, _, _, _, _ = build_bin(s0, after_src, f"fv_{name}", profile="release", extra=ex)
-                  _, _, wp, cp, _, _ = build_bin(b_v, after_src, f"fr_{name}", profile="release", extra=ex)
-                  print(f"FLAG_ABLATE {name:14s} bin={os.path.getsize(b_v):9d} par_wall={wp:.3f}s par_cpu={cp:.3f}s", flush=True)
-
-          elif mode == "cumul":
-              before_rev = subprocess.check_output(["git", "rev-parse", "--short", "9c982030"], text=True).strip()
-              before_src = os.path.join(work, "before_src")
-              subprocess.check_call(["git", "worktree", "add", "--detach", before_src, "9c982030"], stdout=subprocess.DEVNULL)
-              b_s0 = build_s0(before_src, "b")
-              b_rel, _, _, _, _, _ = build_bin(b_s0, before_src, "brel", profile="release")
-              a_s0 = build_s0(after_src, "a")
-              a_rel, _, _, _, _, _ = build_bin(a_s0, after_src, "arel", profile="release", env_extra={"SC_CG_VERIFY": "1"} if run_tests else None)
-
-              if run_tests:
-                  local_bin = os.path.join(after_src, "super-c" + ext)
-                  shutil.copy2(a_rel, local_bin)
-                  test_env = os.environ.copy()
-                  # Let super-c discover after_src/std natively on Windows (avoids backslash SC_STD_DIR mismatch).
-                  test_env.pop("SC_STD_DIR", None)
-                  test_env["SUPERC"] = local_bin
-                  test_env["SC_CG_VERIFY"] = "1"
-                  test_env["SC_LEAK_CHECK"] = "fatal"
-                  filters = ["x64_avx512_predicated", "avx512_vpred_emits"] if is_arm else ["native_test", "avx512_vpred_emits"]
-                  try:
-                      for flt in filters:
-                          subprocess.check_call([local_bin, "test", "--quiet", f"--filter={flt}"], cwd=after_src, env=test_env)
-                  finally:
-                      if os.path.exists(local_bin):
-                          os.remove(local_bin)
-                  print(f"CUMUL_TEST label={label} status=PASS", flush=True)
-
-              # 1 warmup + 2-gen byte-identical fixpoint check on after_src.
-              wb, _, _, _, _, _ = build_bin(b_rel, after_src, "wb", profile="release")
-              wa, _, _, _, _, _ = build_bin(a_rel, after_src, "wa", profile="release")
-              with open(a_rel, "rb") as f1, open(wa, "rb") as f2:
-                  d1, d2 = f1.read(), f2.read()
-              if d1 != d2:
-                  print(f"FIXPOINT_FAIL {label}: {len(d1)} vs {len(d2)}", file=sys.stderr)
-                  sys.exit(1)
-              bin_b, bin_a = os.path.getsize(wb), len(d2)
-
-              # 2 ST rounds (AB/BA) + 3 PAR rounds (AB/BA/AB) -> fast & balanced!
-              st_b, st_a = [], []
-              for r_idx, order in enumerate([("b", "a"), ("a", "b")]):
-                  for which in order:
-                      comp = b_rel if which == "b" else a_rel
-                      ob, od, w, c, _, _ = build_bin(comp, after_src, f"st_{r_idx}_{which}", profile="release", extra=["--jobs=1"])
-                      (st_b if which == "b" else st_a).append((w, c))
-                      os.remove(ob); shutil.rmtree(od)
-              par_b, par_a = [], []
-              for r_idx, order in enumerate([("b", "a"), ("a", "b"), ("b", "a")]):
-                  for which in order:
-                      comp = b_rel if which == "b" else a_rel
-                      ob, od, w, c, _, _ = build_bin(comp, after_src, f"par_{r_idx}_{which}", profile="release")
-                      (par_b if which == "b" else par_a).append((w, c))
-                      os.remove(ob); shutil.rmtree(od)
-
-              def med(xs): return statistics.median(xs)
-              def pct(a, b): return (a - b) / b * 100.0 if b else 0.0
-              pwb, pwa = med([x[0] for x in par_b]), med([x[0] for x in par_a])
-              pcb, pca = med([x[1] for x in par_b]), med([x[1] for x in par_a])
-              swb, swa = med([x[0] for x in st_b]), med([x[0] for x in st_a])
-              scb, sca = med([x[1] for x in st_b]), med([x[1] for x in st_a])
-              print(
-                  f"CUMUL_SUMMARY label={label} target={target} before={before_rev} after={after_rev} "
-                  f"fixpoint=OK cpu={model!r} "
-                  f"par_wall_b={pwb:.3f} par_wall_a={pwa:.3f} par_wall_pct={pct(pwa, pwb):+.2f}% "
-                  f"par_cpu_b={pcb:.3f} par_cpu_a={pca:.3f} par_cpu_pct={pct(pca, pcb):+.2f}% "
-                  f"st_wall_b={swb:.3f} st_wall_a={swa:.3f} st_wall_pct={pct(swa, swb):+.2f}% "
-                  f"st_cpu_b={scb:.3f} st_cpu_a={sca:.3f} st_cpu_pct={pct(sca, scb):+.2f}% "
-                  f"bin_b={bin_b} bin_a={bin_a} bin_pct={pct(bin_a, bin_b):+.2f}%",
-                  flush=True,
-              )
+          print(
+              f"PROBE_SUMMARY target={target} slot={slot} before={before_rev} after={after_rev} "
+              f"fixpoint=OK cpu={model!r} "
+              f"par_wall_b={pwb:.3f} par_wall_a={pwa:.3f} par_wall_pct={pct(pwa, pwb):+.2f}% "
+              f"par_cpu_b={pcb:.3f} par_cpu_a={pca:.3f} par_cpu_pct={pct(pca, pcb):+.2f}% "
+              f"st_wall_b={swb:.3f} st_wall_a={swa:.3f} st_wall_pct={pct(swa, swb):+.2f}% "
+              f"st_cpu_b={scb:.3f} st_cpu_a={sca:.3f} st_cpu_pct={pct(sca, scb):+.2f}% "
+              f"bin_b={bin_before} bin_a={bin_after} bin_pct={pct(bin_after, bin_before):+.2f}%",
+              flush=True,
+          )
           PY
