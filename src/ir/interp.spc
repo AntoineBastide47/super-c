@@ -3613,7 +3613,7 @@ extend Interp {
                 h,
                 ob.is_enum as u64 | ob.heap as u64 << 8 | ob.clos as u64 << 16 | ob.item as u64 << 24 | ob.nargs as u64 << 32 | ob.dead as u64 << 40,
             );
-            h = vmix(vmix(vmix(h, ob.uactive as u64), ob.dm as u64 << 32 | ob.dn as u64), ob.bytes ^ ob.esz << 40);
+            h = vmix(vmix(vmix(h, ob.uactive as u64), self.mod_decl_key(ob.dm, ob.dn)), ob.bytes ^ ob.esz << 40);
             if ob.clos != 0 {
                 h = vmix(h, self.node_text(ob.dm, ob.dn));
             }
@@ -3644,8 +3644,11 @@ extend Interp {
             return vmix(vmix(x, v.f.to_bits()), fnv(src.slice(s, e)));
         }
         if v.kind == IV_FN {
-            // A function of the body arena or past the declarations by its text too (`node_text`).
-            return vmix(vmix(x, v.i as u64), self.node_text((v.i >> 32) as ModuleId, v.i as NodeId));
+            // A function of the body arena or past the declarations by its text too (`node_text`),
+            // and by canonical module path rather than `ModuleId` so load order does not perturb `ce_vals`.
+            let fm = (v.i >> 32) as ModuleId;
+            let fn_node = v.i as NodeId;
+            return vmix(vmix(x, self.mod_decl_key(fm, fn_node)), self.node_text(fm, fn_node));
         }
         let id = if v.kind == IV_OBJ {
             v.i as u32
@@ -3671,6 +3674,19 @@ extend Interp {
             x = vmix(x, pv_off(v));
         }
         return x;
+    }
+
+    // Load-order-independent identity of `(m, n)` (canonical module path hash + node id), or 0 when shapeless.
+    const fn mod_decl_key(self: &Self, m: ModuleId, n: NodeId) u64 {
+        if n == 0 || n == NODE_NONE {
+            return 0;
+        }
+        let mh = if m as usize < self.p().modules.len() {
+            fnv(&self.p().modules.at(m as usize).path)
+        } else {
+            m as u64
+        };
+        return vmix(mh, n);
     }
 
     // The hash of the text of node `n` of module `m` when it lives in the body arena or past the

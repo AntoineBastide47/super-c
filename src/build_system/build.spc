@@ -2746,6 +2746,11 @@ pub(package) fn manifest_test(m: &mf::Manifest, profile: str, cx: &BuildCtx, top
     // When SC_TEST_SUPERC names another compiler under test, the project's binary is never invoked.
     let check = lir_eval_check();
     let ov = stdlib::get_env("SC_TEST_SUPERC").unwrap_or(String::new());
+    // Set SC_STD_DIR before both builds so `test-bin` and `test` resolve std through the same path.
+    if real_path("std/core.spc").len() != 0 && stdlib::get_env("SC_STD_DIR").is_none() {
+        let sd = real_path("std");
+        let _ = unsafe env::set("SC_STD_DIR", &sd);
+    }
     let mut binp = String::new();
     let rc = if check || ov.len() != 0 {
         0
@@ -2794,12 +2799,6 @@ pub(package) fn manifest_test(m: &mf::Manifest, profile: str, cx: &BuildCtx, top
         binb.push_string(&binp);
     }
     let _ = unsafe env::set("SUPERC", &binb);
-    // That compiler looks for std/ beside its binary, which `--out-dir` may place outside the project:
-    // a project that holds a std tree names it (`SC_STD_DIR`, read by main.spc's `exe_std_dir`).
-    if real_path("std/core.spc").len() != 0 && stdlib::get_env("SC_STD_DIR").is_none() {
-        let sd = real_path("std");
-        let _ = unsafe env::set("SC_STD_DIR", &sd);
-    }
     if !no_build {
         let mut src = String::new();
         if suite_import_root(&m.test_dir, "test", &mut src) == 0 {

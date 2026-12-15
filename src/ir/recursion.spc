@@ -33,7 +33,7 @@ import module::loader as loader;
 import utils::errors as diag;
 import utils::diag_codes as dc;
 
-const NONE: u32 = 0xFFFFFFFF;
+pub(package) const NONE: u32 = 0xFFFFFFFF;
 
 /// What a summary point does (`Point.kind`).
 pub(package) const PK_END: u8 = 0; // a path of the body ends

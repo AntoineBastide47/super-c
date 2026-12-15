@@ -16795,19 +16795,27 @@ fn ap_job_w(ctx: *mut void, j: u32, wid: usize) {
 // one of its `@d` lines still holds.
 const PROVE_RECORD: str<'static> = "__sc_prove";
 
-// Canonical module name for proof cache keys and records: strips leading `./` segments, and for
-// non-std modules strips a leading `cwd/` or `rcwd/` so bare script invocations (`a.spc`, `./a.spc`,
-// `/abs/cwd/a.spc`) map to one key while manifest relative paths and std paths stay invariant.
+// Canonical module name for proof cache keys and records: strips `std_root` on std modules
+// (`Package::assert_file`), strips leading `./` segments, and for non-std modules strips a leading
+// `cwd/` or `rcwd/` so bare script invocations (`a.spc`, `./a.spc`, `/abs/cwd/a.spc`) and different
+// checkout paths map to one key.
 fn prove_mod_name(p: &loader::Package, m: usize, cwd: str, rcwd: str) String {
     let md = p.modules.at(m);
     if md.file.len() == 0 {
         return md.path.clone();
     }
-    let mut s = md.file.as_str();
+    let mut s = p.assert_file(m);
+    let sr = p.std_root.as_str();
+    if in_std_tree(p, m) && sr.len() != 0 && s.len() > sr.len() && s.starts_with(sr) {
+        let sep = s.byte_at(sr.len());
+        if sep == b'/' || sep == b'\\' {
+            s = s.slice(sr.len() + 1, s.len());
+        }
+    }
     while s.starts_with("./") {
         s = s.slice(2, s.len());
     }
-    if !p.in_std(m) {
+    if !p.in_std(m) && !in_std_tree(p, m) {
         if cwd.len() != 0 && s.starts_with(cwd) && s.len() > cwd.len() && s.byte_at(cwd.len()) == b'/' {
             s = s.slice(cwd.len() + 1, s.len());
         } else if rcwd.len() != 0 && s.starts_with(rcwd) && s.len() > rcwd.len() && s.byte_at(rcwd.len()) == b'/' {
@@ -17090,7 +17098,7 @@ fn prove_keys(
 ) Vector<u64> {
     let n = p.modules.len();
     let fmath = p.cg & bman::CG_FAST_MATH;
-    let mut cfg = compiler_id() ^ 0x9E3779B97F4A7C15u64;
+    let mut cfg = prover_id() ^ 0x9E3779B97F4A7C15u64;
     let parts: [u64; 3] = [p.arch as u64, target as u64, p.bootstrap as u64];
     for j in 0..3 {
         cfg = (cfg ^ parts[j]).wrapping_mul(0x100000001b3u64);
@@ -17143,7 +17151,15 @@ fn prove_keys(
         let f_own = mh_id[m] ^ ceh[m].rotate_left(7) ^ bch.rotate_left(13) ^ om.rotate_left(23);
         h1.push(ch::splitmix(f_own ^ md.src_id));
         h2.push(ch::splitmix(f_own.wrapping_add(md.src_id).rotate_left(29) ^ 0xD6E8FEB86659FD93u64));
-        if shaped && md.has_ast {
+        if p.in_std(m) || in_std_tree(p, m) {
+            // Std/ffi modules are self-contained and bc_lazy: an importer's key depends on their
+            // canonical identity, full source bytes, and build-constant flags, not on which lazy
+            // consts, generic instantiations (`ce_reads`), or `omi` bodies another module in the
+            // package happened to trigger.
+            let f_std = mh_id[m] ^ bch.rotate_left(13);
+            s1.push(ch::splitmix(f_std ^ md.src_id ^ 0x5851F42D4C957F2Du64));
+            s2.push(ch::splitmix(f_std.wrapping_add(md.src_id).rotate_left(17) ^ 0x14057B7EF767814Fu64));
+        } else if shaped && md.has_ast {
             let f_imp = mh_id[m] ^ (ceh[n + 1 + m] ^ cmv[m]).rotate_left(7) ^ bch.rotate_left(13) ^ om.rotate_left(23);
             s1.push(ch::splitmix(f_imp ^ sh.mh[m] ^ 0x5851F42D4C957F2Du64));
             s2.push(ch::splitmix(f_imp.wrapping_add(sh.mh[m]).rotate_left(17) ^ 0x14057B7EF767814Fu64));
@@ -17157,8 +17173,8 @@ fn prove_keys(
     let mut pre2 = ch::splitmix(cfg);
     for m in 0..n {
         if p.modules.at(m).prelude && m as i32 != bmod {
-            pre1 = pre1.wrapping_add(h1[m]);
-            pre2 = pre2.wrapping_add(h2[m]);
+            pre1 = pre1.wrapping_add(s1[m]);
+            pre2 = pre2.wrapping_add(s2[m]);
         }
     }
     let mut clo = Vector::<Vector<ModuleId>>::with_capacity(n);
@@ -17217,7 +17233,7 @@ fn prove_keys(
             }
         }
         for y in 0..n {
-            if seen[y] == tag && y != m && y as i32 != bmod {
+            if seen[y] == tag && y != m && y as i32 != bmod && !p.modules.at(y).prelude {
                 k1 = k1.wrapping_add(s1[y]);
                 k2 = k2.wrapping_add(s2[y]);
             }
@@ -17278,7 +17294,7 @@ fn prove_cached(
     let n = p.modules.len();
     let mut skip = Vector::<bool>::with_capacity(n);
     skip.resize_default(n);
-    let cache = p.gen_root.len() != 0 && compiler_id() != 0;
+    let cache = p.gen_root.len() != 0 && prover_id() != 0;
     let omi = prv::omi_set_of(p, keep);
     let mut mnames = Vector::<String>::with_capacity(n);
     let mut mh_id = Vector::<u64>::with_capacity(n);
@@ -17315,7 +17331,7 @@ fn prove_cached(
     if cache {
         let mut members = Map::<u32, u64>::new();
         for k in 0..keep.kept.len() {
-            if k < comp.len() && comp[k] != NONE {
+            if k < comp.len() && comp[k] != recur::NONE {
                 let o = keep.kept.at(k).body.owner;
                 let h = ch::splitmix(skey_mix(mh_id[o.module as usize], o.node) ^ 0x632BE59BD9B4E019u64);
                 let c = members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0);
@@ -17326,7 +17342,7 @@ fn prove_cached(
             let b = &keep.kept.at(k).body;
             let m = b.module as usize;
             let mut h = ch::splitmix(skey_mix(mh_id[b.owner.module as usize], b.owner.node));
-            if k < comp.len() && comp[k] != NONE {
+            if k < comp.len() && comp[k] != recur::NONE {
                 h = h ^ ch::splitmix(members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0));
             }
             keys.set(2 * m, keys[2 * m].wrapping_add(h));
@@ -18766,6 +18782,95 @@ fn check_prelude(q: &mut loader::Package, target: i32) bool {
     return true;
 }
 
+// Whether module `path` belongs to the compiler's frontend, IR, or prover pipeline (anything that can
+// affect proof obligations, proof facts, or proof cache keys).
+const fn is_prover_module(path: str) bool {
+    return path.starts_with("lexer::") || path.starts_with("ast::") || path.starts_with("module::") || path.starts_with(
+        "resolver::",
+    ) || path.starts_with("hir::") || path.starts_with("typechecker::") || path.starts_with("pattern::") || path.starts_with(
+        "borrowck::",
+    ) || path.starts_with("graph::") || path.starts_with("ir::") || path.starts_with("prove::") || path.starts_with(
+        "utils::",
+    ) || path == "target::table" || path == "driver::emit" || path == "driver::tuc" || path == "driver::prelude_image" || path == "driver::util" || path == "driver::sched" || path == "driver::taskctl" || path == "build_system::manifest";
+}
+
+// When compiling the compiler itself, replace `driver::util::PROVER_SOURCE_HASH`'s zero placeholder in
+// memory with the sorted content hash of all prover-affecting modules (`is_prover_module`). The
+// replacement keeps exact byte length so spans stay valid and leaves `Module.src_id` untouched so the
+// build stamp matches disk.
+fn stamp_prover_hash(p: &mut loader::Package) {
+    let um = p.find("driver::util");
+    if um < 0 || p.find("prove::prove") < 0 || p.find("driver::emit") < 0 {
+        return;
+    }
+    let u = um as usize;
+    if !p.modules.at(u).has_ast {
+        return;
+    }
+    let mut ms = Vector::<usize>::new();
+    for m in 0..p.modules.len() {
+        if is_prover_module(&p.modules.at(m).path) {
+            ms.push(m);
+        }
+    }
+    ms.sort_by(
+        |a: &usize, b: &usize| {
+            let sa = p.modules.at(*a).path.as_str();
+            let sb = p.modules.at(*b).path.as_str();
+            return if sa < sb {
+                -1
+            } else if sa > sb {
+                1
+            } else {
+                0
+            };
+        },
+    );
+    let mut h: u64 = 0x50524F56455F4944u64;
+    for i in 0..ms.len() {
+        let md = p.modules.at(ms[i]);
+        h = skey_mix(fnv_cont(h, &md.path), md.src_id);
+    }
+    h = ch::splitmix(h);
+    if h == 0 {
+        h = 1;
+    }
+    let a = unsafe &*p.module_ast_const(u as ModuleId);
+    let items = a.at_const(a.root).as_data.program.items;
+    let src = p.modules.at(u).source.as_str();
+    let mut start: usize = usize::MAX;
+    for i in 0..items.len {
+        let id = unsafe a.list(items)[i as usize];
+        let nd = a.at_const(id);
+        if nd.kind != NodeKind::NODE_CONST {
+            continue;
+        }
+        let nsp = a.at_const(nd.as_data.const_def.name).as_data.name.text;
+        if src.slice(nsp.start as usize, nsp.end as usize) != "PROVER_SOURCE_HASH" {
+            continue;
+        }
+        let vnd = a.at_const(nd.as_data.const_def.value);
+        if vnd.kind != NodeKind::NODE_LITERAL {
+            return;
+        }
+        let sp = vnd.as_data.literal.raw;
+        if sp.end - sp.start != 21 || src.slice(sp.start as usize, sp.end as usize) != "0x0000000000000000u64" {
+            return;
+        }
+        start = sp.start as usize + 2;
+        break;
+    }
+    if start == usize::MAX {
+        return;
+    }
+    let hex = "0123456789abcdef";
+    let dst = &mut p.modules[u].source;
+    for k in 0..16usize {
+        let nib = (h >> ((15 - k) * 4) as u64 & 15u64) as usize;
+        dst.set_byte(start + k, hex[nib]);
+    }
+}
+
 pub(package) fn run_package(
     p: &mut loader::Package,
     topts: *const TestOpts,
@@ -18802,6 +18907,7 @@ pub(package) fn run_package(
         p.opt > 0
     };
     p.cg = bman::cg_effective(p.opt, p.cg_on, p.cg_off);
+    stamp_prover_hash(p);
     syntax_stats_report(p, "parse");
     p.platform_filter(target);
     if !audit::check_no_trusted_code(p) || !audit::check_forbid_capabilities(p) {

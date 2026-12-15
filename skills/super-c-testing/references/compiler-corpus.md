@@ -33,7 +33,7 @@ Tests live under `tests/` (`tests/harness.spc`, `tests/cli_harness.spc`).
   against pinned clang (`$SC_CTARGET_CLANG`/`$CC`/`clang`, strict under `SC_CTARGET_REQUIRE=1`;
   regenerate via `scripts/gen_ctarget.py`). `tests/tooling/cpp_test.spc` checks `src/bindgen/cpp.spc`
   against `cc -E` / `cc -E -dM`.
-- **LIR checks:** `check.sh` and CI shard 1 run under `SC_LIR=1` (verifies every lowered body).
+- **LIR checks:** `check.sh` and the CI gate workflow (`.github/workflows/_release-gate.yml`) run under `SC_LIR=1` (verifies every lowered body).
   `tests/codegen/lir_test.spc` tests LIR parser/verifier/evaluator; `lir_eval_test.spc` checks
   unoptimized and optimized LIR against CTFE in one build via `SC_LIR_EVAL=both` (debug via
   `SC_LIR_RUN=<sym> SC_LIR_TRACE=1`).

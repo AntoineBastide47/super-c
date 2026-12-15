@@ -46,3 +46,12 @@ jobs:
         run: |
           chmod +x "./super-c${BINEXT:-}"
           sh ci/gate.sh --core
+
+      # Keep full SC_LIR lowering + verification coverage over the compiler and test suite off the
+      # `compile` critical path (reuses the `.prove` cache saved by `compile`).
+      - name: Check LIR lowering over the compiler and test suite
+        if: inputs.target != 'linux_arm64'
+        run: |
+          set -eu
+          bin="super-c${BINEXT:-}"
+          SC_LIR=1 SC_LEAK_CHECK=fatal "./$bin" test --no-run

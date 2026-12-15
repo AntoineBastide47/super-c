@@ -56,6 +56,22 @@ pub(package) fn compiler_id() u64 {
     return h;
 }
 
+// Content hash of the compiler's frontend, IR, and prover sources, stamped into `driver::util` at
+// compile time when building the compiler (`driver::emit::stamp_prover_hash`). 0 under an older
+// bootstrap binary, where `prover_id` falls back to `compiler_id`.
+pub(package) const PROVER_SOURCE_HASH: u64 = 0x0000000000000000u64;
+
+/// The identity of the running compiler's frontend, IR, and prover: a content hash of their sources
+/// (independent of build profile, optimization level, and backend/tooling edits), falling back to
+/// `compiler_id` when unstamped.
+pub(package) fn prover_id() u64 {
+    let h = PROVER_SOURCE_HASH;
+    if h != 0 {
+        return h;
+    }
+    return compiler_id();
+}
+
 /// The running executable's path as the system reports it ('/' separators on Windows; under WASI an
 /// absolute argv[0], `shim::sc_set_argv0`); empty when it does not resolve.
 pub(package) fn exe_path() String {

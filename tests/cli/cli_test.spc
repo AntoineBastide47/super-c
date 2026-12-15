@@ -9321,6 +9321,66 @@ fn proof_record_rejects_truncated_records() {
     assert(r_tr.ok() && r_tr.out_shows(", 0 from the proof record,"), "truncated __sc_prove is rejected");
 }
 
+// Proof keys of unchanged user modules stay identical across `build` and `test --no-run` even when
+// modules contain closures (unassigned recursion components), struct/fn-pointer `const` items (whose
+// CTFE value hashes must not depend on `ModuleId`), or when another module instantiates a new prelude
+// generic (`u256`).
+@test
+fn proof_record_shares_across_closures_const_items_and_tests() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/m1.spc",
+        "pub struct Pair { pub a: u64, pub b: u64 }\npub fn id_u64(x: u64) u64 { return x; }\npub fn inc(x: u64) u64 requires x < 100 ensures |r| r == x + 1 { assert(x < 100); return x + 1; }\npub const P: Pair = Pair { a: 1, b: 2 };\npub const F: fn(u64) u64 = id_u64;\npub fn clo_add(x: u64) u64 { let add = |v: u64| v.wrapping_add(2); return add(x); }\npub fn run(x: u64) u64 requires x < 10 ensures |r| r == x + 1 { return inc(x); }\n",
+    );
+    p.mkfile(
+        "src/m2.spc",
+        "import m1;\npub fn use_m1(x: u64) u64 requires x < 10 ensures |r| r == x + 2 { return m1::run(x) + 1; }\n",
+    );
+    p.mkfile(
+        "src/main.spc",
+        "import m1;\nimport m2;\nfn main() i32 { return (m2::use_m1(1) + m1::P.b + m1::F(0) + m1::clo_add(0)) as i32 - 7; }\n",
+    );
+    p.mkfile(
+        "tests/m_test.spc",
+        "import m2;\nimport m1;\n@test\nfn t_use() {\n    let w = u256::from_u64(3);\n    let clo = |x: u64| x.wrapping_add(1);\n    assert_eq(m2::use_m1(1) + clo(0) + m1::P.a, 5);\n    assert(w == u256::from_u64(3));\n}\n",
+    );
+    let root = p.dir();
+    let cache = format("{}/cache", root);
+    let _env = cli::set_env("SC_CACHE_DIR", &cache);
+    assert(cli::superc_in(root, "build --out-dir=o1 -o bin").ok(), "cold build");
+    // Reorder imports, add a closure, and instantiate `u256` in main: `m1` and `m2` must still hit.
+    p.mkfile(
+        "src/main.spc",
+        "import m2;\nimport m1;\nfn main() i32 { let _w = u256::from_u64(5); let clo = |x: u64| x.wrapping_add(1); return (m2::use_m1(1) + clo(1)) as i32 - 5; }\n",
+    );
+    let r_chg = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build --out-dir=o2 -o bin2");
+    assert(
+        r_chg.ok() && (r_chg.out_shows("prove: 1 to prove,") || r_chg.out_shows("prove: 2 to prove,")),
+        "closures, const items, and u256 in main must not invalidate m1 or m2",
+    );
+    // `test --no-run` builds `test-bin` and `__tests`: both must hit the cached proof records of m1 and m2.
+    let r_tst = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "test --no-run --out-dir=o3");
+    assert(r_tst.ok(), "test --no-run succeeds");
+    // Verify the exact proof key recorded for `src/m1.spc` in `o1` is present in `o3/test/raw/__sc_prove`.
+    let rec_bin = loader::read_file(format("{}/o1/debug/raw/__sc_prove", root).as_str()).unwrap();
+    let rec_tst = loader::read_file(format("{}/o3/test/raw/__sc_prove", root).as_str()).unwrap();
+    let mut m1_key = String::new();
+    for line in rec_bin.as_str().split("\n") {
+        if line.starts_with("p ") && line.ends_with(" src/m1.spc") {
+            let rest = line.slice(2, line.len());
+            let sp = rest.find(" ");
+            if sp > 0 {
+                m1_key = String::from_str(rest.slice(0, sp as usize));
+                break;
+            }
+        }
+    }
+    assert(m1_key.len() > 0, "found m1 proof key in build record");
+    let needle = format("{} ", m1_key.as_str());
+    assert(rec_tst.as_str().contains(&needle), "test runner __sc_prove reuses the exact m1 proof key from build");
+}
+
 // A fold inside a function's body reaches that function's code alone (`Package.ce_breads`): a copy of
 // the function follows the functions the fold ran (`tuc::dep_hash`), and a module that calls another
 // function of its module replays.

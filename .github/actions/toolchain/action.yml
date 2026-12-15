@@ -21,6 +21,11 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Set the cache base (Unix)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: echo "SC_CACHE_DIR=$HOME/.super-c/cache" >> "$GITHUB_ENV"
+
     - name: Set the cache base and temporary directory (Windows)
       if: runner.os == 'Windows'
       shell: bash
@@ -138,3 +143,43 @@ runs:
           ~/wasi-sdk
           ~/.wasmtime
         key: wasi-toolchain-sdk25-wasmtime49.0.2-v1
+
+    # Shared proof records (`$SC_CACHE_DIR/.prove`), keyed by target and the hash of the compiler's
+    # frontend, IR, and prover sources (matching `driver::emit::is_prover_module`). `compile` saves
+    # new records so `gate`, `package`, and subsequent CI runs skip proving unchanged modules.
+    - name: Compute proof cache key
+      id: prove-key
+      shell: bash
+      run: |
+        set -eu
+        h="${{ hashFiles('src/lexer/**', 'src/ast/**', 'src/module/**', 'src/resolver/**', 'src/hir/**', 'src/typechecker/**', 'src/pattern/**', 'src/borrowck/**', 'src/graph/**', 'src/ir/**', 'src/prove/**', 'src/utils/**', 'src/target/table.spc', 'src/driver/emit.spc', 'src/driver/tuc.spc', 'src/driver/prelude_image.spc', 'src/driver/util.spc', 'src/driver/sched.spc', 'src/driver/taskctl.spc', 'src/build_system/manifest.spc') }}"
+        key="sc-prove-${{ inputs.target }}-$h"
+        echo "prefix=$key-" >> "$GITHUB_OUTPUT"
+        echo "SC_PROVE_CACHE_PREFIX=$key-" >> "$GITHUB_ENV"
+        if [ "${{ inputs.target }}" = wasm ]; then
+          {
+            echo "restore_keys<<EOF"
+            echo "$key-"
+            echo "sc-prove-linux-$h-"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+        else
+          echo "restore_keys=$key-" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Restore proof cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ env.SC_CACHE_DIR }}/.prove
+        key: ${{ steps.prove-key.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.prove-key.outputs.restore_keys }}
+
+    - name: Record initial proof cache count
+      shell: bash
+      run: |
+        if [ -d "${SC_CACHE_DIR}/.prove" ]; then
+          n=$(find "${SC_CACHE_DIR}/.prove" -maxdepth 1 -type f | wc -l | tr -d ' ')
+        else
+          n=0
+        fi
+        echo "SC_PROVE_BEFORE=$n" >> "$GITHUB_ENV"
