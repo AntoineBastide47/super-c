@@ -247,7 +247,7 @@ pub(package) const CARRY_GAP: u8 = 6;
 // `lane_mask` follows this many `and`, `or` and `xor` operations.
 pub(package) const MASK_DEPTH: u32 = 8;
 // `Live::ldop_user` looks this many instructions past a load for its use.
-const LDOP_REACH: u32 = 16;
+const LDOP_REACH: u32 = 32;
 // The instructions from a group's first load to a shuffle of it (`Live::ld3_field`).
 const LD3_REACH: u32 = 64;
 /// The most calls outside rare blocks whose live values a generator reads (`lives_across` reads every

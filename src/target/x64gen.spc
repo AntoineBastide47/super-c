@@ -1046,7 +1046,7 @@ extend Gen {
             xfix: ast::pick(win, XFIX_WIN, XFIX_SYSV),
             valloc: ast::pick(win, VALLOC_WIN, VALLOC_SYSV),
             xscr: ast::pick(win, XSCR_WIN, XSCR_SYSV),
-            xscr_cap: ast::pick(win, 1, 2),
+            xscr_cap: ast::pick(win, 1, 3),
             vscr: ast::pick(win, 0, VSCR_SYSV),
             vfix: ast::pick(win, 0xFF000000, 0),
             vs0: ast::pick(win, V0 + 4, V0 + 14),
@@ -1097,7 +1097,7 @@ extend Gen {
         self.xfix = ast::pick(win, XFIX_WIN, XFIX_SYSV);
         self.valloc = ast::pick(win, VALLOC_WIN, VALLOC_SYSV);
         self.xscr = ast::pick(win, XSCR_WIN, XSCR_SYSV);
-        self.xscr_cap = ast::pick(win, 1, 2);
+        self.xscr_cap = ast::pick(win, 1, 3);
         self.vscr = ast::pick(win, 0, VSCR_SYSV);
         self.vfix = ast::pick(win, 0xFF000000, 0);
         self.vs0 = ast::pick(win, V0 + 4, V0 + 14);
@@ -5781,10 +5781,19 @@ extend Gen {
                 self.reflag(s0);
                 return icond(t.aux);
             }
-            let ra = self.reg(n.a);
-            let tz = ast::pick(bits < 32, 4u32, sz);
             let mut k: i32 = 0;
             let imm = self.imm32_of(n.b, bits.max(32), &mut k);
+            if imm && self.mem_home(n.a) {
+                let mv = self.cr.va[self.cr.vx(n.a) as usize];
+                let at = x::at(ast::pick(mv.home == H_SLOT, x::RSP, self.fb), mv.off);
+                self.zero_for(zi, NOREG, NOREG);
+                let s0 = self.c.len();
+                self.c.test_mi(sz, at, k as u32);
+                self.reflag(s0);
+                return icond(t.aux);
+            }
+            let ra = self.reg(n.a);
+            let tz = ast::pick(bits < 32, 4u32, sz);
             let rb = if imm {
                 NOREG
             } else {
@@ -5805,10 +5814,19 @@ extend Gen {
         let nb = self.cr.narrow_src(t.b);
         let mut k: i32 = 0;
         let imm = self.imm32_of(t.b, bits, &mut k);
-        // An operand of 32 or 64 bits that only memory holds (a stack parameter, a spilled value): the
-        // compare reads it there, as an operation does (`int_op`), and no register takes it.
-        let mb = !imm && bits >= 32 && self.mem_home(nb) && !self.mem_home(na);
-        if mb || !imm && bits >= 32 && self.mem_home(na) && !self.mem_home(nb) {
+        // An operand that only memory holds (a stack parameter, a spilled value): the compare reads it
+        // directly in memory (`cmp [m], imm` or `cmp r, [m]` / `cmp [m], r`) without a spill load.
+        if imm && self.mem_home(na) {
+            let mv = self.cr.va[self.cr.vx(na) as usize];
+            let at = x::at(ast::pick(mv.home == H_SLOT, x::RSP, self.fb), mv.off);
+            self.zero_for(zi, NOREG, NOREG);
+            self.c.alu_mi(x::CMP, sz, at, k);
+            self.cmp_at = NONE;
+            self.held_end = NONE;
+            return icond(t.aux);
+        }
+        let mb = !imm && bits >= 8 && self.mem_home(nb) && !self.mem_home(na);
+        if mb || !imm && bits >= 8 && self.mem_home(na) && !self.mem_home(nb) {
             let (m, o) = if mb {
                 (nb, na)
             } else {
@@ -10679,11 +10697,25 @@ extend Gen {
         f.ats.push(tails_end);
         f.ats.push(ra);
         f.ats.push(body_n);
-        // The loops' first blocks, but rare ones, start at 16-byte boundaries (`Package.align_loops`).
-        if unsafe (*self.cr.pkg).align_loops {
-            for q in 1..self.cr.lv.order.len() {
-                let k = self.cr.lv.order[q] as usize;
-                if self.cr.lv.inner[k] == k as u32 && !self.cr.lv.rare[k] && self.cr.blk_at[k] != NONE && self.cr.blk_at[k] < body_n {
+        // Innermost hot loops start at 16-byte boundaries (`Package.align_loops`); skip cold functions and
+        // outer loops enclosing an inner loop to avoid multi-byte NOP padding bloat.
+        let is_cold = unsafe (*self.cr.pkg).syms[s as usize].cold;
+        if unsafe (*self.cr.pkg).align_loops && !is_cold {
+            let lv = &self.cr.lv;
+            for q in 1..lv.order.len() {
+                let k = lv.order[q] as usize;
+                if lv.inner[k] != k as u32 || lv.rare[k] || self.cr.blk_at[k] == NONE || self.cr.blk_at[k] >= body_n {
+                    continue;
+                }
+                let mut has_child = false;
+                for q2 in 1..lv.order.len() {
+                    let k2 = lv.order[q2] as usize;
+                    if lv.inner[k2] == k2 as u32 && lv.parent[k2] == k as u32 {
+                        has_child = true;
+                        break;
+                    }
+                }
+                if !has_child {
                     f.heads.push(self.cr.blk_at[k]);
                 }
             }
@@ -10749,7 +10781,9 @@ extend Gen {
                 f.loops.push(ls as u64 << 32 | le as u64);
             }
         }
-        let (fal, fill) = if unsafe (*self.cr.pkg).fit_lines {
+        let (fal, fill) = if ps.cold {
+            (0u8, 0u8)
+        } else if unsafe (*self.cr.pkg).fit_lines {
             line_fit(size, &f.loops)
         } else {
             (4u8, 0u8)

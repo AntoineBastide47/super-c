@@ -383,7 +383,7 @@ pub(package) const ISAS: [Isa; 3] = [
         fill_inline: true,
         wide_counters: true,
         arg_copy: 0xFFFFFFFF,
-        vector_copies: 4,
+        vector_copies: 2,
         vector_accs: 8,
         vector_homes: 8,
         vector_homes_calls: 6,

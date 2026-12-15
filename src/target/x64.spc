@@ -968,6 +968,31 @@ extend Code {
         self.d32(k);
     }
 
+    /// The flags of `[m]` & `k` (32-bit zero-extended or sign-extended immediate, narrowed to 1 or 4 bytes when safe).
+    pub(package) fn test_mi(self: &mut Self, sz0: u32, m: Mem, k: u32) {
+        let sz = if sz0 >= 4 && k <= 0x7F {
+            1u32
+        } else if sz0 == 8 && k <= 0x7FFFFFFF {
+            4u32
+        } else {
+            sz0
+        };
+        if sz == 1 {
+            self.rm_raw(0, 0xF6, false, 0, m, false);
+            self.byte(k);
+            return;
+        }
+        if sz == 2 {
+            self.osize(2);
+            self.rm_raw(0, 0xF7, false, 0, m, false);
+            self.byte(k);
+            self.byte(k >> 8);
+            return;
+        }
+        self.rm_raw(0, 0xF7, sz == 8, 0, m, false);
+        self.d32(k);
+    }
+
     /// An `F7` group operation on `r` (`NOT`, `NEG`, `MUL`, `IMUL1`, `DIV`, `IDIV`).
     pub(package) fn unary(self: &mut Self, op: u32, sz: u32, r: u8) {
         if op == NOT || op == NEG {

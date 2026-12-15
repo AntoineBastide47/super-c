@@ -34765,3 +34765,70 @@ b0(v0: ptr, v1: i8, v2: v8i32):
     assert_eq(vpcmp_cnt, 1u32);
     assert(coff_section(&o_w, ".text") >> 32 > 0, "win64 x86-64-v4 text emitted");
 }
+
+@test
+fn x64_spilled_cmp_and_test_fold_mem_imm() {
+    // Live values exceeding x86-64's callee-saved registers spill across `@bar`; comparing a spilled
+    // value against an immediate and testing a bitmask must fold directly into `cmp [rsp+..], imm`
+    // (`0x83 /7`) and `test [rsp+..], imm` (`0xF6 /0`) without a reload move.
+    let lir = M"(lir ptr 8
+sym @bar fn global ext
+sym @spilled_cmp fn global
+fn @spilled_cmp
+  sig (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64):
+  v10 = call.i64 @bar(v0) : (i64) -> i64
+  v11 = iconst.i64 7
+  v12 = icmp.eq v8, v11
+  v13 = iconst.i64 4
+  v14 = and.i64 v9, v13
+  v15 = iconst.i64 0
+  v16 = icmp.ne v14, v15
+  v17 = add.i64 v10, v0
+  v18 = add.i64 v17, v1
+  v19 = add.i64 v18, v2
+  v20 = add.i64 v19, v3
+  v21 = add.i64 v20, v4
+  v22 = add.i64 v21, v5
+  v23 = add.i64 v22, v6
+  v24 = add.i64 v23, v7
+  v25 = xor.i64 v24, v0
+  v26 = xor.i64 v25, v1
+  v27 = xor.i64 v26, v2
+  v28 = xor.i64 v27, v3
+  v29 = xor.i64 v28, v4
+  v30 = xor.i64 v29, v5
+  v31 = zext.i64 v12
+  v32 = zext.i64 v16
+  v33 = add.i64 v30, v31
+  v34 = add.i64 v33, v32
+  ret v34
+)";
+    let mut o_l = Vector::<u8>::new();
+    let mut o_w = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), TAIL | OMIT_FP, &mut o_l),
+        "linux x64 spilled cmp/test",
+    );
+    assert(
+        object_of(lir, tgt::axis_index("windows", false), tgt::axis_index("x86_64", true), TAIL | OMIT_FP, &mut o_w),
+        "win64 x64 spilled cmp/test",
+    );
+    let (to, ts) = elf_text(&o_l);
+    let tx = o_l[to..to + ts];
+    let mut has_cmp_mi = false;
+    let mut has_test_mi = false;
+    for k in 0..tx.len() {
+        // `48 83 7C 24 disp8 07` (`cmp qword ptr [rsp+disp8], 7`) or `48 83 BC 24 disp32 07`
+        if k + 4 < tx.len() && tx[k] == 0x48u8 && tx[k + 1] == 0x83u8 && (tx[k + 2] & 0x38) == 0x38 && tx[k + 3] == 0x24u8 {
+            has_cmp_mi = true;
+        }
+        // `F6 44 24 disp8 04` (`test byte ptr [rsp+disp8], 4`) or `F6 84 24 disp32 04`
+        if k + 3 < tx.len() && tx[k] == 0xF6u8 && (tx[k + 1] & 0x38) == 0x00 && tx[k + 2] == 0x24u8 {
+            has_test_mi = true;
+        }
+    }
+    assert(has_cmp_mi, "emits folded cmp [rsp+..], imm8 on spilled value");
+    assert(has_test_mi, "emits folded test byte [rsp+..], imm8 on spilled value");
+    assert(coff_section(&o_w, ".text") >> 32 > 0, "win64 spilled cmp/test text emitted");
+}
