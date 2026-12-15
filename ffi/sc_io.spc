@@ -1,7 +1,7 @@
 // The readiness poller and the socket calls that `std/parallel/io.spc` (the reactor) and
 // `std/parallel/net.spc` (TCP and UDP) are built from; prefer those. Import with `import sc_io;`. Every
 // call requires `unsafe` except `sc_io_errno` and `sc_io_would_block`. Three poller backends behind one
-// interface: kqueue on macOS and iOS, epoll on Linux and Android, select() on Windows.
+// interface: kqueue on macOS and iOS, io_uring (with epoll fallback) on Linux and Android, WSAPoll on Windows.
 //
 // On Windows the poller watches SOCKETS ONLY: a socket is not a CRT file descriptor there, so `sc_io_read`
 // and `sc_io_write` are recv/send and no file or pipe can be parked on. POSIX takes any descriptor.
@@ -63,6 +63,8 @@ extern "C" "errno.h" {
     const EEXIST: i32 = 17;
     @platform(linux | android)
     const EMFILE: i32 = 24;
+    @platform(linux | android)
+    const ETIME: i32 = 62;
 
     @platform(wasm)
     const EAGAIN: i32 = 6;
@@ -350,8 +352,144 @@ extern "C" "sys/eventfd.h" {
     const EFD_NONBLOCK: i32 = 0x800;
 }
 
-// Winsock, in ws2_32. The header's FD_SETSIZE is 64; `SockSet` below is the same record with room for
-// FD_SETSIZE sockets, which select() accepts because it reads `fd_count` entries.
+@platform(linux | android)
+extern "C" "sys/mman.h" {
+    fn mmap(addr: *mut void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) *mut void;
+    fn munmap(addr: *mut void, len: usize) i32;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_SHARED: i32 = 0x01;
+    const MAP_POPULATE: i32 = 0x8000;
+}
+
+@platform(linux | android)
+extern "C" {
+    fn syscall(num: stdlib::c_long, ...) stdlib::c_long;
+}
+
+// Linux io_uring UAPI structs and constants (frozen kernel ABI since Linux 5.1; EXT_ARG since 5.11).
+@platform(linux | android)
+const SYS_IO_URING_SETUP: stdlib::c_long = 425;
+@platform(linux | android)
+const SYS_IO_URING_ENTER: stdlib::c_long = 426;
+@platform(linux | android)
+const IORING_SETUP_CQSIZE: u32 = 1 << 3;
+@platform(linux | android)
+const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
+@platform(linux | android)
+const IORING_FEAT_EXT_ARG: u32 = 1 << 8;
+@platform(linux | android)
+const IORING_OFF_SQ_RING: i64 = 0;
+@platform(linux | android)
+const IORING_OFF_SQES: i64 = 0x10000000;
+@platform(linux | android)
+const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+@platform(linux | android)
+const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
+@platform(linux | android)
+const IORING_OP_POLL_ADD: u8 = 6;
+@platform(linux | android)
+const POLL_IN_U32: u32 = 0x0001;
+@platform(linux | android)
+const POLL_OUT_U32: u32 = 0x0004;
+@platform(linux | android)
+const POLL_ERR_U32: u32 = 0x0008;
+@platform(linux | android)
+const POLL_HUP_U32: u32 = 0x0010;
+@platform(linux | android)
+const POLL_NVAL_U32: u32 = 0x0020;
+@platform(linux | android)
+const POLL_RDHUP_U32: u32 = 0x2000;
+@platform(linux | android)
+const URING_SQ_ENTRIES: u32 = 512;
+@platform(linux | android)
+const URING_CQ_ENTRIES: u32 = 1024;
+@platform(linux | android)
+const URING_WAKE_TAG: u64 = 0xFFFFFFFFFFFFFFFF;
+
+@platform(linux | android)
+@ordered
+struct IoSqRingOffsets {
+    pub head: u32,
+    pub tail: u32,
+    pub ring_mask: u32,
+    pub ring_entries: u32,
+    pub flags: u32,
+    pub dropped: u32,
+    pub array: u32,
+    pub resv1: u32,
+    pub user_addr: u64,
+}
+
+@platform(linux | android)
+@ordered
+struct IoCqRingOffsets {
+    pub head: u32,
+    pub tail: u32,
+    pub ring_mask: u32,
+    pub ring_entries: u32,
+    pub overflow: u32,
+    pub cqes: u32,
+    pub flags: u32,
+    pub resv1: u32,
+    pub user_addr: u64,
+}
+
+@platform(linux | android)
+@ordered
+struct IoUringParams {
+    pub sq_entries: u32,
+    pub cq_entries: u32,
+    pub flags: u32,
+    pub sq_thread_cpu: u32,
+    pub sq_thread_idle: u32,
+    pub features: u32,
+    pub wq_fd: u32,
+    pub resv: [u32; 3],
+    pub sq_off: IoSqRingOffsets,
+    pub cq_off: IoCqRingOffsets,
+}
+
+@platform(linux | android)
+@ordered
+struct IoUringSqe {
+    pub opcode: u8,
+    pub flags: u8,
+    pub ioprio: u16,
+    pub fd: i32,
+    pub off: u64,
+    pub addr: u64,
+    pub len: u32,
+    pub op_flags: u32,
+    pub user_data: u64,
+    pub pad: [u64; 3],
+}
+
+@platform(linux | android)
+@ordered
+struct IoUringCqe {
+    pub user_data: u64,
+    pub res: i32,
+    pub flags: u32,
+}
+
+@platform(linux | android)
+@ordered
+struct KernelTimespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
+
+@platform(linux | android)
+@ordered
+struct IoUringGetEventsArg {
+    pub sigmask: u64,
+    pub sigmask_sz: u32,
+    pub pad: u32,
+    pub ts: u64,
+}
+
+// Winsock, in ws2_32.
 @platform(windows)
 @link("ws2_32")
 extern "C" "ws2tcpip.h" {
@@ -396,13 +534,10 @@ extern "C" "ws2tcpip.h" {
         pub ai_addr: *mut sockaddr,
         pub ai_next: *mut addrinfo,
     }
-    struct timeval {
-        pub tv_sec: i32,
-        pub tv_usec: i32,
-    }
-    struct fd_set {
-        pub fd_count: u32,
-        pub fd_array: [usize; 64],
+    struct pollfd {
+        pub fd: usize,
+        pub events: i16,
+        pub revents: i16,
     }
 
     fn WSAStartup(version: u16, data: *mut WSADATA) i32;
@@ -423,10 +558,16 @@ extern "C" "ws2tcpip.h" {
     fn send(s: usize, buf: *const void, n: i32, flags: i32) i32;
     fn sendto(s: usize, buf: *const void, n: i32, flags: i32, addr: *const sockaddr, len: socklen_t) i32;
     fn recvfrom(s: usize, buf: *mut void, n: i32, flags: i32, addr: *mut sockaddr, len: *mut socklen_t) i32;
-    @import("select")
-    fn select_sockets(nfds: i32, rd: *mut fd_set, wr: *mut fd_set, ex: *mut fd_set, timeout: *const timeval) i32;
+    fn WSAPoll(fds: *mut pollfd, nfds: u32, timeout_ms: i32) i32;
     fn getaddrinfo(node: *const char, service: *const char, hints: *const addrinfo, res: *mut *mut addrinfo) i32;
     fn freeaddrinfo(ai: *mut addrinfo);
+
+    const POLLERR: i16 = 0x0001;
+    const POLLHUP: i16 = 0x0002;
+    const POLLNVAL: i16 = 0x0004;
+    const POLLWRNORM: i16 = 0x0010;
+    const POLLRDNORM: i16 = 0x0100;
+    const POLLRDBAND: i16 = 0x0200;
 
     const WSAEINTR: i32 = 10004;
     const WSAEMFILE: i32 = 10024;
@@ -586,19 +727,265 @@ pub unsafe fn sc_io_write(fd: i32, buf: *const void, n: usize) isize {
 // `sc_io_wake` may come from any thread. Interests are never removed one by one: a one-shot that fires is
 // gone, a descriptor closed is gone, and the poller's release drops the rest.
 
-// kqueue or epoll plus a wake channel whose read end stays registered: a write to it makes sc_io_wait
-// return. The channel is a pipe on macOS and one eventfd (both ends) on Linux.
-@platform(macos | ios | linux | android)
+// kqueue (macOS/iOS) or io_uring/epoll (Linux/Android) plus a wake channel whose read end stays registered:
+// a write to it makes sc_io_wait return. The channel is a pipe on macOS and one eventfd (both ends) on Linux.
+@platform(macos | ios)
 struct Poller {
     pub q: i32,
     pub wake: [i32; 2],
-    // Atomic 0/1: coalesces concurrent `sc_io_wake` calls so only one write hits the wake pipe/eventfd
-    // until `sc_io_wait` drains it.
+    // Atomic 0/1: coalesces concurrent `sc_io_wake` calls so only one write hits the wake pipe until
+    // `sc_io_wait` drains it.
     pub wake_pending: i32,
-    // Linux: per descriptor, the bits registered since its last delivered event. epoll keeps one mask per
-    // descriptor and a modification replaces it, so each registration carries the union. Zero pages until
-    // touched. Null on macOS.
+}
+
+@platform(linux | android)
+@ordered
+struct Poller {
+    pub q: i32,
+    pub wake: [i32; 2],
+    // Atomic 0/1: coalesces concurrent `sc_io_wake` calls so only one write hits the wake eventfd until
+    // `sc_io_wait` drains it.
+    pub wake_pending: i32,
+    // 1 when backed by io_uring, 0 when backed by epoll.
+    pub use_uring: i32,
+    // io_uring: whether the one-shot wake eventfd POLL_ADD SQE is currently armed in the kernel.
+    pub wake_armed: i32,
+    // io_uring: lightweight spinlock serializing SQ tail updates between `sc_io_wait_batch` and `sc_io_set`.
+    pub sq_lock: i32,
+    // epoll fallback: per descriptor, the bits registered since its last delivered event. Zero pages until
+    // touched. Null when using io_uring.
     pub want: *mut u8,
+    // io_uring: per-fd close generation counter bumped by `sc_io_forget` so stale CQEs from a closed fd are
+    // dropped even if they were already posted before `close`. Zero pages until touched. Null on epoll.
+    pub gens: *mut u32,
+    pub ring_ptr: *mut void,
+    pub ring_sz: usize,
+    pub sqes: *mut IoUringSqe,
+    pub sqe_sz: usize,
+    pub sq_head: *mut u32,
+    pub sq_tail: *mut u32,
+    pub sq_array: *mut u32,
+    pub sq_mask: u32,
+    pub sq_entries: u32,
+    pub cq_head: *mut u32,
+    pub cq_tail: *mut u32,
+    pub cqes: *mut IoUringCqe,
+    pub cq_mask: u32,
+}
+
+@platform(linux | android)
+unsafe fn uring_lock(p: *mut Poller) {
+    while !unsafe atomic::cas_i32(&mut (*p).sq_lock, 0, 1, false, 1, 0) {
+        sc_runtime::sc_rt_cpu_relax();
+    }
+}
+
+@platform(linux | android)
+unsafe fn uring_unlock(p: *mut Poller) {
+    unsafe atomic::store_i32(&mut (*p).sq_lock, 0, 2);
+}
+
+@platform(linux | android)
+unsafe fn uring_enter(ring_fd: i32, to_submit: u32, min_complete: u32, flags: u32, arg: *const void, sz: usize) i32 {
+    return (unsafe syscall(
+        SYS_IO_URING_ENTER,
+        ring_fd as stdlib::c_long,
+        to_submit as stdlib::c_long,
+        min_complete as stdlib::c_long,
+        flags as stdlib::c_long,
+        arg,
+        sz,
+    )) as i32;
+}
+
+// Push one POLL_ADD SQE while `sq_lock` is held. Returns 1 if queued, 0 if the SQ ring is full.
+@platform(linux | android)
+unsafe fn uring_push_poll_locked(p: *mut Poller, fd: i32, poll_mask: u32, user_data: u64) u32 {
+    unsafe {
+        let tail = atomic::load_u32((*p).sq_tail, 0);
+        let head = atomic::load_u32((*p).sq_head, 1);
+        if tail - head >= (*p).sq_entries {
+            return 0;
+        }
+        let idx = tail & (*p).sq_mask;
+        let sqe = (*p).sqes + idx as usize;
+        *sqe = IoUringSqe {
+            opcode: IORING_OP_POLL_ADD,
+            flags: 0,
+            ioprio: 0,
+            fd: fd,
+            off: 0,
+            addr: 0,
+            len: 0,
+            op_flags: poll_mask,
+            user_data: user_data,
+            pad: [0u64; 3],
+        };
+        *((*p).sq_array + idx as usize) = idx;
+        atomic::store_u32((*p).sq_tail, tail + 1, 2);
+        return 1;
+    }
+}
+
+// Try to initialize io_uring on `p` with wake eventfd `w`. Returns true on success (setting `use_uring = 1`).
+@platform(linux | android)
+unsafe fn uring_init(p: *mut Poller, w: i32) bool {
+    unsafe {
+        if stdlib::getenv("SC_IO_NO_URING") != null {
+            return false;
+        }
+        let mut params = zeroed::<IoUringParams>();
+        params.flags = IORING_SETUP_CQSIZE;
+        params.cq_entries = URING_CQ_ENTRIES;
+        let ring_fd = syscall(
+            SYS_IO_URING_SETUP,
+            URING_SQ_ENTRIES as stdlib::c_long,
+            (&mut params) as *mut IoUringParams,
+        ) as i32;
+        if ring_fd < 0 {
+            return false;
+        }
+        if (params.features & IORING_FEAT_SINGLE_MMAP) == 0 || (params.features & IORING_FEAT_EXT_ARG) == 0 {
+            unistd::close(ring_fd);
+            return false;
+        }
+        let sq_sz = params.sq_off.array as usize + params.sq_entries as usize * sizeof(u32);
+        let cq_sz = params.cq_off.cqes as usize + params.cq_entries as usize * sizeof(IoUringCqe);
+        let ring_sz = if sq_sz > cq_sz {
+            sq_sz
+        } else {
+            cq_sz
+        };
+        let ring_ptr = mmap(
+            null,
+            ring_sz,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED | MAP_POPULATE,
+            ring_fd,
+            IORING_OFF_SQ_RING,
+        );
+        if ring_ptr == null || ring_ptr as usize == ~0usize {
+            unistd::close(ring_fd);
+            return false;
+        }
+        let sqe_sz = params.sq_entries as usize * sizeof(IoUringSqe);
+        let sqes_raw = mmap(null, sqe_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQES);
+        if sqes_raw == null || sqes_raw as usize == ~0usize {
+            let _ = munmap(ring_ptr, ring_sz);
+            unistd::close(ring_fd);
+            return false;
+        }
+        let gens = stdlib::calloc(FD_CAP, sizeof(u32)) as *mut u32;
+        if gens == null {
+            let _ = munmap(sqes_raw, sqe_sz);
+            let _ = munmap(ring_ptr, ring_sz);
+            unistd::close(ring_fd);
+            return false;
+        }
+        let base = ring_ptr as *mut u8;
+        (*p).q = ring_fd;
+        (*p).wake = [w, w];
+        (*p).use_uring = 1;
+        (*p).gens = gens;
+        (*p).ring_ptr = ring_ptr;
+        (*p).ring_sz = ring_sz;
+        (*p).sqes = sqes_raw as *mut IoUringSqe;
+        (*p).sqe_sz = sqe_sz;
+        (*p).sq_head = (base + params.sq_off.head as usize) as *mut u32;
+        (*p).sq_tail = (base + params.sq_off.tail as usize) as *mut u32;
+        (*p).sq_array = (base + params.sq_off.array as usize) as *mut u32;
+        (*p).sq_mask = *((base + params.sq_off.ring_mask as usize) as *const u32);
+        (*p).sq_entries = *((base + params.sq_off.ring_entries as usize) as *const u32);
+        (*p).cq_head = (base + params.cq_off.head as usize) as *mut u32;
+        (*p).cq_tail = (base + params.cq_off.tail as usize) as *mut u32;
+        (*p).cqes = (base + params.cq_off.cqes as usize) as *mut IoUringCqe;
+        (*p).cq_mask = *((base + params.cq_off.ring_mask as usize) as *const u32);
+        // Arm the initial wake eventfd poll.
+        if uring_push_poll_locked(p, w, POLL_IN_U32, URING_WAKE_TAG) != 1 || uring_enter(ring_fd, 1, 0, 0, null, 0) < 0 {
+            let _ = munmap(sqes_raw, sqe_sz);
+            let _ = munmap(ring_ptr, ring_sz);
+            stdlib::free(gens);
+            unistd::close(ring_fd);
+            (*p).use_uring = 0;
+            (*p).gens = null;
+            (*p).ring_ptr = null;
+            (*p).sqes = null;
+            return false;
+        }
+        (*p).wake_armed = 1;
+        return true;
+    }
+}
+
+// Harvest up to `lim` ready CQEs directly from userspace shared memory. Sets `*saw_wake = true` if a wake CQE
+// was drained.
+@platform(linux | android)
+unsafe fn uring_harvest(p: *mut Poller, out: *mut i32, lim: i32, saw_wake: &mut bool) i32 {
+    let mut k: usize = 0;
+    let lim_u = if lim < 0 {
+        0usize
+    } else {
+        lim as usize
+    };
+    unsafe {
+        let mut head = atomic::load_u32((*p).cq_head, 0);
+        let tail = atomic::load_u32((*p).cq_tail, 1);
+        let mask = (*p).cq_mask;
+        while head != tail && k < lim_u {
+            let cqe = *((*p).cqes + (head & mask) as usize);
+            head = head + 1;
+            if cqe.user_data == URING_WAKE_TAG {
+                drain((*p).wake[0]);
+                (*p).wake_armed = 0;
+                atomic::store_i32(&mut (*p).wake_pending, 0, 4);
+                *saw_wake = true;
+                continue;
+            }
+            let fd = (cqe.user_data & 0xFFFFFF) as i32;
+            let dir = (cqe.user_data >> 24 & 0x3) as i32;
+            let gen = (cqe.user_data >> 32) as u32;
+            if fd < 0 || fd as usize >= FD_CAP {
+                continue;
+            }
+            if gen != atomic::load_u32((*p).gens + fd as usize, 4) {
+                continue;
+            }
+            if cqe.res < 0 {
+                out[3 * k] = fd;
+                out[3 * k + 1] = ERR;
+                out[3 * k + 2] = dir;
+                k = k + 1;
+                continue;
+            }
+            let ev = cqe.res as u32;
+            if (ev & POLL_NVAL_U32) != 0 {
+                out[3 * k] = fd;
+                out[3 * k + 1] = ERR;
+                out[3 * k + 2] = dir;
+                k = k + 1;
+                continue;
+            }
+            let mut ready = 0;
+            if (ev & (POLL_IN_U32 | POLL_RDHUP_U32)) != 0 {
+                ready = ready | RD;
+            }
+            if (ev & POLL_OUT_U32) != 0 {
+                ready = ready | WR;
+            }
+            if (ev & (POLL_ERR_U32 | POLL_HUP_U32)) != 0 {
+                ready = RD | WR;
+            }
+            if ready == 0 {
+                ready = dir;
+            }
+            out[3 * k] = fd;
+            out[3 * k + 1] = ready;
+            out[3 * k + 2] = dir;
+            k = k + 1;
+        }
+        atomic::store_u32((*p).cq_head, head, 2);
+    }
+    return k as i32;
 }
 
 // No socket or poller descriptor leaks into a spawned child: a child that holds a listening socket keeps
@@ -657,21 +1044,24 @@ pub unsafe fn sc_io_new() *mut void {
         if p == null {
             return null;
         }
+        let w = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if w < 0 {
+            stdlib::free(p);
+            return null;
+        }
+        if uring_init(p, w) {
+            return p;
+        }
         let want = stdlib::calloc(FD_CAP, 1) as *mut u8;
         if want == null {
+            unistd::close(w);
             stdlib::free(p);
             return null;
         }
         let q = epoll_create1(EPOLL_CLOEXEC);
         if q < 0 {
             stdlib::free(want);
-            stdlib::free(p);
-            return null;
-        }
-        let w = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        if w < 0 {
-            unistd::close(q);
-            stdlib::free(want);
+            unistd::close(w);
             stdlib::free(p);
             return null;
         }
@@ -689,7 +1079,7 @@ pub unsafe fn sc_io_new() *mut void {
 }
 
 /// Destroy a poller from sc_io_new; null is ignored.
-@platform(macos | ios | linux | android)
+@platform(macos | ios)
 pub unsafe fn sc_io_free(ptr: *mut void) {
     let p = ptr as *mut Poller;
     if p == null {
@@ -701,7 +1091,31 @@ pub unsafe fn sc_io_free(ptr: *mut void) {
             unistd::close((*p).wake[1]);
         }
         unistd::close((*p).q);
-        stdlib::free((*p).want);
+        stdlib::free(p);
+    }
+}
+
+/// Destroy a poller from sc_io_new; null is ignored.
+@platform(linux | android)
+pub unsafe fn sc_io_free(ptr: *mut void) {
+    let p = ptr as *mut Poller;
+    if p == null {
+        return;
+    }
+    unsafe {
+        if (*p).use_uring != 0 {
+            if (*p).sqes != null {
+                let _ = munmap((*p).sqes, (*p).sqe_sz);
+            }
+            if (*p).ring_ptr != null {
+                let _ = munmap((*p).ring_ptr, (*p).ring_sz);
+            }
+            stdlib::free((*p).gens);
+        } else {
+            stdlib::free((*p).want);
+        }
+        unistd::close((*p).wake[0]);
+        unistd::close((*p).q);
         stdlib::free(p);
     }
 }
@@ -752,8 +1166,15 @@ pub unsafe fn sc_io_is_internal(ptr: *mut void, fd: i32) bool {
     return fd == p.q || fd == p.wake[0] || fd == p.wake[1];
 }
 
-/// Non-kqueue backends check internal descriptors inside `sc_io_set`.
-@platform(linux | android | windows | wasm)
+/// Whether `fd` collides with the poller's own internal descriptors (the ring/epoll or wake eventfd).
+@platform(linux | android)
+pub unsafe fn sc_io_is_internal(ptr: *mut void, fd: i32) bool {
+    let p = unsafe *(ptr as *const Poller);
+    return fd == p.q || fd == p.wake[0];
+}
+
+/// WASI has no poller.
+@platform(wasm)
 pub unsafe fn sc_io_is_internal(_ptr: *mut void, _fd: i32) bool {
     return false;
 }
@@ -763,10 +1184,41 @@ pub unsafe fn sc_io_is_internal(_ptr: *mut void, _fd: i32) bool {
 /// be polled and is always ready, -1 with errno on failure. Callable from any thread.
 @platform(linux | android)
 pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, known: i32) i32 {
-    let p = unsafe *(ptr as *const Poller);
+    let pm = ptr as *mut Poller;
+    let p = unsafe *pm;
     // A number that names the poller's own descriptors is a closed file's (see the macOS backend).
     if fd == p.q || fd == p.wake[0] {
         return -1;
+    }
+    if fd < 0 || fd as usize >= FD_CAP {
+        errno::set_errno(EMFILE);
+        return -1;
+    }
+    if p.use_uring != 0 {
+        let gen = unsafe atomic::load_u32(p.gens + fd as usize, 4);
+        let mut pushed: u32 = 0;
+        unsafe uring_lock(pm);
+        if (want & RD) != 0 {
+            let ud = fd as u64 | RD as u64 << 24 | gen as u64 << 32;
+            pushed = pushed + unsafe uring_push_poll_locked(pm, fd, POLL_IN_U32 | POLL_RDHUP_U32, ud);
+        }
+        if (want & WR) != 0 {
+            let ud = fd as u64 | WR as u64 << 24 | gen as u64 << 32;
+            pushed = pushed + unsafe uring_push_poll_locked(pm, fd, POLL_OUT_U32, ud);
+        }
+        unsafe uring_unlock(pm);
+        if pushed == 0 {
+            return if (want & (RD | WR)) == 0 {
+                0
+            } else {
+                -1
+            };
+        }
+        return if unsafe uring_enter(p.q, pushed, 0, 0, null, 0) < 0 {
+            -1
+        } else {
+            0
+        };
     }
     // One registration per descriptor carries both directions, and a modification replaces its mask: a
     // registration that left out the other direction would drop that direction's interest, and its event
@@ -777,10 +1229,6 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, known: i32) i32 {
     // disabled, not gone, so it is modified rather than added; a descriptor closed and reused under the
     // reactor has no registration any more (ENOENT), and the fresh add takes over. EPERM is a descriptor
     // epoll cannot watch (a regular file): it is always ready, which is what 1 tells the reactor.
-    if fd < 0 || fd as usize >= FD_CAP {
-        errno::set_errno(EMFILE);
-        return -1;
-    }
     let u = unsafe (p.want + fd as usize);
     let mut m = (unsafe atomic::or_u8(u, want as u8, 4) | want as u8) as i32;
     let mut kn = known != 0;
@@ -818,15 +1266,20 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, known: i32) i32 {
     }
 }
 
-/// Clear the remembered interest mask for `fd` after close(2), so a new descriptor reusing the number
-/// does not inherit stale bits. Caller must exclude concurrent `sc_io_set` calls.
+/// Clear the remembered interest mask (epoll) or bump close generation (io_uring) for `fd` after close(2),
+/// so a new descriptor reusing the number does not inherit stale state or queued CQEs. Caller must exclude
+/// concurrent registrations.
 @platform(linux | android)
 pub unsafe fn sc_io_forget(ptr: *mut void, fd: i32) {
     if ptr == null || fd < 0 || fd as usize >= FD_CAP {
         return;
     }
     let p = unsafe *(ptr as *const Poller);
-    unsafe atomic::store_u8(unsafe (p.want + fd as usize), 0, 4);
+    if p.use_uring != 0 {
+        let _ = unsafe atomic::add_u32(unsafe (p.gens + fd as usize), 1, 4);
+    } else {
+        unsafe atomic::store_u8(unsafe (p.want + fd as usize), 0, 4);
+    }
 }
 
 // The answer to a failed epoll_ctl: 1 for a descriptor epoll cannot watch (always ready), else -1.
@@ -957,8 +1410,157 @@ pub unsafe fn sc_io_wait_batch(
     return k as i32;
 }
 
-/// Non-kqueue fallback for `sc_io_wait_batch`: delegates straight to `sc_io_wait`.
-@platform(linux | android | windows | wasm)
+/// Submit up to `EV_MAX` one-shot registrations and block up to `timeout_ms` (-1 = forever) in one
+/// `io_uring_enter` syscall (or epoll fallback), collecting up to `max` events into `out` (three `i32` each).
+@platform(linux | android)
+pub unsafe fn sc_io_wait_batch(
+    ptr: *mut void,
+    ch_fds: *const i32,
+    ch_dirs: *const i32,
+    nch: i32,
+    out: *mut i32,
+    max: i32,
+    timeout_ms: i32,
+) i32 {
+    let pm = ptr as *mut Poller;
+    let lim = if max > EV_MAX {
+        EV_MAX
+    } else {
+        max
+    };
+    if unsafe (*pm).use_uring != 0 {
+        let mut err_k: usize = 0;
+        let mut to_submit: u32 = 0;
+        unsafe uring_lock(pm);
+        if unsafe (*pm).wake_armed == 0 && unsafe uring_push_poll_locked(pm, (*pm).wake[0], POLL_IN_U32, URING_WAKE_TAG) == 1 {
+            unsafe (*pm).wake_armed = 1;
+            to_submit = to_submit + 1;
+        }
+        if nch > 0 {
+            let limit = if nch > EV_MAX {
+                EV_MAX as usize
+            } else {
+                nch as usize
+            };
+            for i in 0..limit {
+                let fd = unsafe ch_fds[i];
+                let dir = unsafe ch_dirs[i];
+                if fd < 0 || fd as usize >= FD_CAP || fd == unsafe (*pm).q || fd == unsafe (*pm).wake[0] {
+                    if err_k < lim as usize {
+                        unsafe {
+                            out[3 * err_k] = fd;
+                            out[3 * err_k + 1] = ERR;
+                            out[3 * err_k + 2] = dir;
+                        }
+                        err_k = err_k + 1;
+                    }
+                    continue;
+                }
+                let gen = unsafe atomic::load_u32((*pm).gens + fd as usize, 4);
+                let mask = if dir == WR {
+                    POLL_OUT_U32
+                } else {
+                    POLL_IN_U32 | POLL_RDHUP_U32
+                };
+                let ud = fd as u64 | dir as u64 << 24 | gen as u64 << 32;
+                if unsafe uring_push_poll_locked(pm, fd, mask, ud) == 1 {
+                    to_submit = to_submit + 1;
+                } else if err_k < lim as usize {
+                    unsafe {
+                        out[3 * err_k] = fd;
+                        out[3 * err_k + 1] = ERR;
+                        out[3 * err_k + 2] = dir;
+                    }
+                    err_k = err_k + 1;
+                }
+            }
+        }
+        unsafe uring_unlock(pm);
+        if timeout_ms == 0 || err_k > 0 {
+            if to_submit > 0 {
+                let rc = unsafe uring_enter((*pm).q, to_submit, 0, 0, null, 0);
+                if rc < 0 && errno::errno() != EINTR {
+                    return if err_k > 0 {
+                        err_k as i32
+                    } else {
+                        -1
+                    };
+                }
+            }
+            let mut saw_wake = false;
+            let got = unsafe uring_harvest(pm, unsafe (out + 3 * err_k), lim - err_k as i32, &mut saw_wake);
+            return err_k as i32 + got;
+        }
+        // Check userspace CQ ring first: if completions or a wake are already ready, skip blocking enter.
+        let mut saw_wake = false;
+        let ready0 = unsafe uring_harvest(pm, out, lim, &mut saw_wake);
+        if ready0 > 0 || saw_wake {
+            if to_submit > 0 {
+                let _ = unsafe uring_enter((*pm).q, to_submit, 0, 0, null, 0);
+            }
+            return ready0;
+        }
+        let rc = if timeout_ms < 0 {
+            unsafe uring_enter((*pm).q, to_submit, 1, IORING_ENTER_GETEVENTS, null, 0)
+        } else {
+            let ts = KernelTimespec { tv_sec: timeout_ms as i64 / 1000, tv_nsec: timeout_ms as i64 % 1000 * 1000000 };
+            let arg = IoUringGetEventsArg {
+                sigmask: 0,
+                sigmask_sz: 0,
+                pad: 0,
+                ts: (((&ts) as *const KernelTimespec) as usize) as u64,
+            };
+            unsafe uring_enter(
+                (*pm).q,
+                to_submit,
+                1,
+                IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
+                (&arg) as *const IoUringGetEventsArg,
+                sizeof(IoUringGetEventsArg),
+            )
+        };
+        if rc < 0 {
+            let e = errno::errno();
+            if e != EINTR && e != ETIME {
+                return -1;
+            }
+        }
+        return unsafe uring_harvest(pm, out, lim, &mut saw_wake);
+    }
+    // epoll fallback: apply any changelist registrations, then wait if requested.
+    let mut k: usize = 0;
+    if nch > 0 {
+        let limit = if nch > EV_MAX {
+            EV_MAX as usize
+        } else {
+            nch as usize
+        };
+        for i in 0..limit {
+            let fd = unsafe ch_fds[i];
+            let dir = unsafe ch_dirs[i];
+            let rc = unsafe sc_io_set(ptr, fd, dir, 1);
+            if rc != 0 && k < lim as usize {
+                unsafe {
+                    out[3 * k] = fd;
+                    out[3 * k + 1] = if rc > 0 {
+                        dir
+                    } else {
+                        ERR
+                    };
+                    out[3 * k + 2] = dir;
+                }
+                k = k + 1;
+            }
+        }
+        if k > 0 || timeout_ms == 0 {
+            return k as i32;
+        }
+    }
+    return unsafe epoll_wait_impl(ptr, out, lim, timeout_ms);
+}
+
+/// WASI fallback for `sc_io_wait_batch`: delegates straight to `sc_io_wait`.
+@platform(wasm)
 pub unsafe fn sc_io_wait_batch(
     ptr: *mut void,
     _ch_fds: *const i32,
@@ -974,22 +1576,14 @@ pub unsafe fn sc_io_wait_batch(
 /// Block up to `timeout_ms` (-1 = forever) and collect up to `max` events into `out`, three `i32` each:
 /// the descriptor, its ready bits (an error or hang-up sets both), and the interest bits the backend
 /// dropped by reporting it. The count, 0 on timeout, -1 on error. Wake events never appear in `out`.
-@platform(macos | ios)
+@platform(macos | ios | linux | android)
 pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i32) i32 {
     return unsafe sc_io_wait_batch(ptr, null, null, 0, out, max, timeout_ms);
 }
 
-/// Block up to `timeout_ms` (-1 = forever) and collect up to `max` events into `out`, three `i32` each:
-/// the descriptor, its ready bits (an error or hang-up sets both), and the interest bits the backend
-/// dropped by reporting it. The count, 0 on timeout, -1 on error. Wake events never appear in `out`.
 @platform(linux | android)
-pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i32) i32 {
+unsafe fn epoll_wait_impl(ptr: *mut void, out: *mut i32, lim: i32, timeout_ms: i32) i32 {
     let p = unsafe *(ptr as *const Poller);
-    let lim = if max > EV_MAX {
-        EV_MAX
-    } else {
-        max
-    };
     let mut evs = Uninit::<[epoll_event; EV_MAX as usize]> { none: 0 };
     let n = unsafe epoll_wait(p.q, &mut evs.value[0], lim, timeout_ms);
     if n < 0 {
@@ -1160,80 +1754,38 @@ pub unsafe fn sc_udp_recv(_fd: i32, _buf: *mut void, _n: usize) isize {
     return unsupported() as isize;
 }
 
-// ---- Windows: select() over sockets ----------------------------------------------------------------------
+// ---- Windows: WSAPoll over sockets -----------------------------------------------------------------------
 //
-// Windows uses select(), not WSAPoll(): WSAPoll does not report a FAILED connection attempt, so a connect to
-// a closed port would never become ready and the caller would hang until its deadline instead of learning
-// it was refused. select() reports that through the exception set, which is why a connecting socket is
-// registered there as well as in the write set. The cost is a ceiling of FD_SETSIZE sockets per set.
+// Windows uses WSAPoll with a dynamically grown registration table and coalesced wake socket (no FD_SETSIZE
+// ceiling, no O(N^2) fd_set scans). As of Windows 10 2004 / Windows Server 2022, a failed non-blocking TCP
+// connect surfaces as POLLHUP | POLLERR | POLLWRNORM in `revents`, which we report as ready in both directions
+// so `sc_tcp_connect_result` reads SO_ERROR immediately.
 
-// The reactor's hard ceiling on simultaneously parked sockets; sc_io_set reports it rather than overflow a
-// set.
 @platform(windows)
-const FD_SETSIZE: usize = 1024;
+const WIN_INIT_CAP: usize = 64;
 
-// An fd_set with room for FD_SETSIZE sockets: the header's record with a longer array, in its order.
+// One registered socket with its combined one-shot interest mask (`RD`, `WR`, or `RD | WR`).
 @platform(windows)
 @ordered
-struct SockSet {
-    pub count: u32,
-    pub socks: [usize; FD_SETSIZE],
-}
-
-// An fd_set of one socket, in the header's order.
-@platform(windows)
-@ordered
-struct OneSock {
-    pub count: u32,
-    pub sock: usize,
-}
-
-// One registration: the table is rebuilt into the sets on every wait, which is select()'s cost model.
-@platform(windows)
 struct Reg {
     pub s: usize,
-    pub dir: i32,
+    pub want: i32,
 }
 
-// The sets live in the poller: only the reactor thread waits, so they need no lock and no stack.
 @platform(windows)
+@ordered
 struct WinPoller {
-    pub lock: CRITICAL_SECTION, // workers register, the reactor rebuilds the sets
-    pub regs: [Reg; FD_SETSIZE],
+    pub lock: CRITICAL_SECTION,
+    pub regs: *mut Reg,
     pub n: usize,
-    pub wake_r: usize, // a loopback pair: Windows has no socketpair, and select cannot watch a pipe
+    pub cap: usize,
+    // Reactor-thread-only scratch array for WSAPoll (`pfds[0]` is always `wake_r`).
+    pub pfds: *mut pollfd,
+    pub pfd_cap: usize,
+    pub wake_r: usize, // loopback pair: Windows has no socketpair, and WSAPoll watches sockets only
     pub wake_w: usize,
-    pub rd: SockSet,
-    pub wr: SockSet,
-    pub ex: SockSet,
-}
-
-// FD_SET: add `s` unless the set holds it.
-@platform(windows)
-unsafe fn set_add(set: *mut SockSet, s: usize) {
-    unsafe {
-        let n = (*set).count as usize;
-        for i in 0..n {
-            if (*set).socks[i] == s {
-                return;
-            }
-        }
-        (*set).socks[n] = s;
-        (*set).count = (n + 1) as u32;
-    }
-}
-
-// FD_ISSET.
-@platform(windows)
-unsafe fn set_has(set: *const SockSet, s: usize) bool {
-    unsafe {
-        for i in 0..(*set).count as usize {
-            if (*set).socks[i] == s {
-                return true;
-            }
-        }
-    }
-    return false;
+    // Atomic 0/1: coalesces concurrent `sc_io_wake` calls until `sc_io_wait` drains `wake_r`.
+    pub wake_pending: i32,
 }
 
 // The wake channel: connect a socket to a listener of our own on the loopback, keep both ends. The writer
@@ -1278,9 +1830,7 @@ fn wake_pair() (bool, usize, usize) {
     }
 }
 
-// Whether the handle still names a socket. closesocket() may overlap a select() on the same socket (the
-// reactor blocks in one while a closer runs), which Winsock leaves unspecified: in practice select() either
-// fails with WSAENOTSOCK or returns with the dead socket flagged. Both paths probe before they report.
+// Whether the handle still names a live socket.
 @platform(windows)
 fn sock_alive(s: usize) bool {
     let mut kind: i32 = 0;
@@ -1289,20 +1839,30 @@ fn sock_alive(s: usize) bool {
 }
 
 @platform(windows)
-unsafe fn reg_add(p: *mut WinPoller, s: usize, dir: i32) i32 {
+unsafe fn reg_add(p: *mut WinPoller, s: usize, want: i32) i32 {
     unsafe {
         let n = (*p).n;
         for i in 0..n {
-            if (*p).regs[i].s == s && (*p).regs[i].dir == dir {
+            if (*((*p).regs + i)).s == s {
+                (*((*p).regs + i)).want = (*((*p).regs + i)).want | want;
                 return 0;
             }
         }
-        // +1 for the wake socket, which is in every read set.
-        if n + 1 >= FD_SETSIZE {
-            WSASetLastError(WSAEMFILE);
-            return -1;
+        if n >= (*p).cap {
+            let new_cap = if (*p).cap == 0 {
+                WIN_INIT_CAP
+            } else {
+                (*p).cap * 2
+            };
+            let grown = stdlib::realloc((*p).regs, new_cap * sizeof(Reg)) as *mut Reg;
+            if grown == null {
+                WSASetLastError(WSAEMFILE);
+                return -1;
+            }
+            (*p).regs = grown;
+            (*p).cap = new_cap;
         }
-        (*p).regs[n] = Reg { s: s, dir: dir };
+        *((*p).regs + n) = Reg { s: s, want: want };
         (*p).n = n + 1;
     }
     return 0;
@@ -1318,11 +1878,25 @@ pub unsafe fn sc_io_new() *mut void {
         if p == null {
             return null;
         }
-        let (ok, r, w) = wake_pair();
-        if !ok {
+        let regs = stdlib::calloc(WIN_INIT_CAP, sizeof(Reg)) as *mut Reg;
+        let pfds = stdlib::calloc(WIN_INIT_CAP + 1, sizeof(pollfd)) as *mut pollfd;
+        if regs == null || pfds == null {
+            stdlib::free(regs);
+            stdlib::free(pfds);
             stdlib::free(p);
             return null;
         }
+        let (ok, r, w) = wake_pair();
+        if !ok {
+            stdlib::free(regs);
+            stdlib::free(pfds);
+            stdlib::free(p);
+            return null;
+        }
+        (*p).regs = regs;
+        (*p).cap = WIN_INIT_CAP;
+        (*p).pfds = pfds;
+        (*p).pfd_cap = WIN_INIT_CAP + 1;
         (*p).wake_r = r;
         (*p).wake_w = w;
         InitializeCriticalSection(&mut (*p).lock);
@@ -1341,15 +1915,28 @@ pub unsafe fn sc_io_free(ptr: *mut void) {
         closesocket((*p).wake_r);
         closesocket((*p).wake_w);
         DeleteCriticalSection(&mut (*p).lock);
+        stdlib::free((*p).regs);
+        stdlib::free((*p).pfds);
         stdlib::free(p);
     }
+}
+
+/// Whether `fd` collides with the poller's own internal wake sockets.
+@platform(windows)
+pub unsafe fn sc_io_is_internal(ptr: *mut void, fd: i32) bool {
+    let p = ptr as *const WinPoller;
+    let s = sock_of(fd);
+    return unsafe (s == (*p).wake_r || s == (*p).wake_w);
 }
 
 /// Interrupt a concurrent sc_io_wait; null is ignored. Callable from any thread.
 @platform(windows)
 pub unsafe fn sc_io_wake(ptr: *mut void) {
-    let p = ptr as *const WinPoller;
+    let p = ptr as *mut WinPoller;
     if p == null {
+        return;
+    }
+    if !unsafe atomic::cas_i32(&mut (*p).wake_pending, 0, 1, false, 4, 0) {
         return;
     }
     // A failed send is safe to drop: it fails only on a full buffer, which is unread wake bytes, so a wake
@@ -1358,30 +1945,24 @@ pub unsafe fn sc_io_wake(ptr: *mut void) {
     let _ = unsafe send((*p).wake_w, &b, 1, 0);
 }
 
-/// Add the ONE-SHOT `want` bits to the interest in `fd`. 0 on success, -1 with the error on failure (a
-/// socket closed, or FD_SETSIZE sockets registered). Callable from any thread.
+/// Add the ONE-SHOT `want` bits to the interest in `fd`. 0 on success, -1 on failure. Callable from any thread.
 @platform(windows)
 pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, _known: i32) i32 {
     let p = ptr as *mut WinPoller;
     let s = sock_of(fd);
-    // select() has no registration step of its own, so a closed number is refused here, as kqueue and epoll
-    // refuse it: the wait settles as not ready at once instead of parking, and a dead socket dropped by
-    // sc_io_wait is never registered again. A number that names the wake pair is a closed socket's, taken by
-    // a poller created after the close: refused the same way.
     if !sock_alive(s) || s == unsafe (*p).wake_r || s == unsafe (*p).wake_w {
         return -1;
+    }
+    let bits = want & (RD | WR);
+    if bits == 0 {
+        return 0;
     }
     let mut rc = 0;
     unsafe {
         EnterCriticalSection(&mut (*p).lock);
-        if (want & RD) != 0 && reg_add(p, s, RD) != 0 {
-            rc = -1;
-        }
-        if rc == 0 && (want & WR) != 0 && reg_add(p, s, WR) != 0 {
-            rc = -1;
-        }
+        rc = reg_add(p, s, bits);
         LeaveCriticalSection(&mut (*p).lock);
-        // A select() already blocked on the old sets would not see this one: make it rebuild.
+        // A WSAPoll already blocked on the old snapshot would not see this socket: wake it to rebuild.
         if rc == 0 {
             sc_io_wake(ptr);
         }
@@ -1389,7 +1970,7 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, _known: i32) i32 {
     return rc;
 }
 
-/// Drop any queued select() registrations for `fd` after close, so a new socket reusing the handle does
+/// Drop any queued WSAPoll registrations for `fd` after close, so a new socket reusing the handle does
 /// not inherit stale interest.
 @platform(windows)
 pub unsafe fn sc_io_forget(ptr: *mut void, fd: i32) {
@@ -1402,9 +1983,9 @@ pub unsafe fn sc_io_forget(ptr: *mut void, fd: i32) {
         EnterCriticalSection(&mut (*p).lock);
         let mut i: usize = 0;
         while i < (*p).n {
-            if (*p).regs[i].s == s {
+            if (*((*p).regs + i)).s == s {
                 (*p).n = (*p).n - 1;
-                (*p).regs[i] = (*p).regs[(*p).n];
+                *((*p).regs + i) = *((*p).regs + (*p).n);
             } else {
                 i = i + 1;
             }
@@ -1413,11 +1994,7 @@ pub unsafe fn sc_io_forget(ptr: *mut void, fd: i32) {
     }
 }
 
-// select() fails the WHOLE call if any member of a set is not a socket, which happens when a socket is
-// closed while someone is parked on it. Rather than let that stop the reactor thread, find the dead
-// registrations and drop them, reported as dropped but NOT ready: the reactor registers the direction again
-// for the waiters it still holds, that registration fails, and the waits settle as not ready, the same
-// answer a close gives on the other two backends.
+// Fallback if WSAPoll ever returns WSAENOTSOCK: find and drop any dead registrations.
 @platform(windows)
 unsafe fn reap_dead(p: *mut WinPoller, out: *mut i32, max: i32) i32 {
     let mut k: usize = 0;
@@ -1425,60 +2002,117 @@ unsafe fn reap_dead(p: *mut WinPoller, out: *mut i32, max: i32) i32 {
         EnterCriticalSection(&mut (*p).lock);
         let mut i: usize = 0;
         while i < (*p).n && k < max as usize {
-            let g = (*p).regs[i];
+            let g = *((*p).regs + i);
             if sock_alive(g.s) {
                 i = i + 1;
                 continue;
             }
             out[3 * k] = fd_of(g.s);
             out[3 * k + 1] = 0;
-            out[3 * k + 2] = g.dir;
+            out[3 * k + 2] = g.want;
             k = k + 1;
             (*p).n = (*p).n - 1;
-            (*p).regs[i] = (*p).regs[(*p).n];
+            *((*p).regs + i) = *((*p).regs + (*p).n);
         }
         LeaveCriticalSection(&mut (*p).lock);
     }
     return k as i32;
 }
 
-/// Block up to `timeout_ms` (-1 = forever) and collect up to `max` events into `out`, three `i32` each:
-/// the socket, its ready bits, and the interest bits the backend dropped by reporting it. The count, 0 on
-/// timeout. Wake events never appear in `out`.
+/// Apply up to `EV_MAX` batched one-shot registrations and optionally block in `WSAPoll` up to `timeout_ms`
+/// (-1 = forever), collecting up to `max` events into `out` (three `i32` each).
 @platform(windows)
-pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i32) i32 {
+pub unsafe fn sc_io_wait_batch(
+    ptr: *mut void,
+    ch_fds: *const i32,
+    ch_dirs: *const i32,
+    nch: i32,
+    out: *mut i32,
+    max: i32,
+    timeout_ms: i32,
+) i32 {
     let p = ptr as *mut WinPoller;
-    unsafe {
-        let rd = (&mut (*p).rd) as *mut SockSet;
-        let wr = (&mut (*p).wr) as *mut SockSet;
-        let ex = (&mut (*p).ex) as *mut SockSet;
-        (*rd).count = 0;
-        (*wr).count = 0;
-        (*ex).count = 0;
-        EnterCriticalSection(&mut (*p).lock);
-        set_add(rd, (*p).wake_r);
-        for i in 0..(*p).n {
-            let g = (*p).regs[i];
-            if g.dir == WR {
-                set_add(wr, g.s);
-                set_add(ex, g.s); // a refused connect surfaces HERE and nowhere else
-            } else {
-                set_add(rd, g.s);
+    let lim = if max > EV_MAX {
+        EV_MAX
+    } else {
+        max
+    };
+    if nch > 0 {
+        let mut k: usize = 0;
+        let limit = if nch > EV_MAX {
+            EV_MAX as usize
+        } else {
+            nch as usize
+        };
+        unsafe {
+            EnterCriticalSection(&mut (*p).lock);
+            for i in 0..limit {
+                let fd = ch_fds[i];
+                let dir = ch_dirs[i] & (RD | WR);
+                let s = sock_of(fd);
+                if dir == 0 {
+                    continue;
+                }
+                if !sock_alive(s) || s == (*p).wake_r || s == (*p).wake_w || reg_add(p, s, dir) != 0 {
+                    if k < lim as usize {
+                        out[3 * k] = fd;
+                        out[3 * k + 1] = ERR;
+                        out[3 * k + 2] = dir;
+                        k = k + 1;
+                    }
+                }
             }
+            LeaveCriticalSection(&mut (*p).lock);
+        }
+        if k > 0 || timeout_ms == 0 {
+            return k as i32;
+        }
+    }
+    return unsafe wsa_wait(p, out, lim, timeout_ms);
+}
+
+@platform(windows)
+unsafe fn wsa_wait(p: *mut WinPoller, out: *mut i32, lim: i32, timeout_ms: i32) i32 {
+    unsafe {
+        EnterCriticalSection(&mut (*p).lock);
+        let n = (*p).n;
+        let nfds = n + 1;
+        if nfds > (*p).pfd_cap {
+            let mut new_cap = if (*p).pfd_cap == 0 {
+                WIN_INIT_CAP + 1
+            } else {
+                (*p).pfd_cap
+            };
+            while new_cap < nfds {
+                new_cap = new_cap * 2;
+            }
+            let grown = stdlib::realloc((*p).pfds, new_cap * sizeof(pollfd)) as *mut pollfd;
+            if grown == null {
+                LeaveCriticalSection(&mut (*p).lock);
+                return -1;
+            }
+            (*p).pfds = grown;
+            (*p).pfd_cap = new_cap;
+        }
+        let pfds = (*p).pfds;
+        *pfds = pollfd { fd: (*p).wake_r, events: POLLRDNORM, revents: 0 };
+        for i in 0..n {
+            let g = *((*p).regs + i);
+            let mut ev: i16 = 0;
+            if (g.want & RD) != 0 {
+                ev = ev | POLLRDNORM;
+            }
+            if (g.want & WR) != 0 {
+                ev = ev | POLLWRNORM;
+            }
+            *(pfds + i + 1) = pollfd { fd: g.s, events: ev, revents: 0 };
         }
         LeaveCriticalSection(&mut (*p).lock);
-        let tv = timeval { tv_sec: timeout_ms / 1000, tv_usec: timeout_ms % 1000 * 1000 };
-        let tp: *const timeval = if timeout_ms >= 0 {
-            &tv
-        } else {
-            null
-        };
-        // The first argument is ignored on Windows.
-        let r = select_sockets(0, rd as *mut fd_set, wr as *mut fd_set, ex as *mut fd_set, tp);
+
+        let r = WSAPoll(pfds, nfds as u32, timeout_ms);
         if r == SOCKET_ERROR {
-            // 0 keeps the reactor looping: either dead registrations were reaped, or this was transient.
             return if WSAGetLastError() == WSAENOTSOCK {
-                reap_dead(p, out, max)
+                reap_dead(p, out, lim)
             } else {
                 0
             };
@@ -1486,43 +2120,98 @@ pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i3
         if r == 0 {
             return 0;
         }
-        if set_has(rd, (*p).wake_r) {
+        let mut rem = r;
+        if ((*pfds).revents & (POLLRDNORM | POLLERR | POLLHUP)) != 0 {
             let mut buf: [u8; 64] = [0u8; 64];
             while recv((*p).wake_r, &mut buf[0], 64, 0) > 0 {}
+            atomic::store_i32(&mut (*p).wake_pending, 0, 4);
+            rem = rem - 1;
+        }
+        if rem <= 0 {
+            return 0;
         }
         let mut k: usize = 0;
         EnterCriticalSection(&mut (*p).lock);
-        // Registrations are matched by socket, not by index: a worker may have registered while select() was
-        // blocked. A socket armed in that window can only be missing from the sets, never wrongly present.
-        let mut i: usize = 0;
-        while i < (*p).n && k < max as usize {
-            let g = (*p).regs[i];
-            let ready = if g.dir == WR {
-                set_has(wr, g.s) || set_has(ex, g.s)
-            } else {
-                set_has(rd, g.s)
-            };
-            if !ready {
-                i = i + 1;
+        for j in 1..nfds {
+            if rem <= 0 || k >= lim as usize {
+                break;
+            }
+            let pe = *(pfds + j);
+            let rev = pe.revents;
+            if rev == 0 {
                 continue;
             }
-            out[3 * k] = fd_of(g.s);
-            // A socket closed while select() was blocked comes back flagged: report it dropped, not ready,
-            // so the reactor's next registration fails and its waits settle as not ready (see reap_dead).
-            out[3 * k + 1] = if sock_alive(g.s) {
-                g.dir
+            rem = rem - 1;
+            let s = pe.fd;
+            // Fast path: index `j - 1` still holds `s` when `regs` was not mutated during WSAPoll.
+            let mut idx: usize = (*p).n;
+            if j - 1 < (*p).n && (*((*p).regs + (j - 1))).s == s {
+                idx = j - 1;
             } else {
-                0
-            };
-            out[3 * k + 2] = g.dir;
+                for m in 0..(*p).n {
+                    if (*((*p).regs + m)).s == s {
+                        idx = m;
+                        break;
+                    }
+                }
+            }
+            if idx >= (*p).n {
+                continue;
+            }
+            let g = *((*p).regs + idx);
+            let mut ready: i32 = 0;
+            let mut dropped: i32 = 0;
+            if (rev & POLLNVAL) != 0 {
+                ready = 0;
+                dropped = g.want;
+                (*p).n = (*p).n - 1;
+                *((*p).regs + idx) = *((*p).regs + (*p).n);
+            } else if (rev & (POLLERR | POLLHUP)) != 0 {
+                ready = if sock_alive(s) {
+                    RD | WR
+                } else {
+                    0
+                };
+                dropped = g.want;
+                (*p).n = (*p).n - 1;
+                *((*p).regs + idx) = *((*p).regs + (*p).n);
+            } else {
+                let mut fired = 0;
+                if (rev & (POLLRDNORM | POLLRDBAND)) != 0 && (g.want & RD) != 0 {
+                    fired = fired | RD;
+                }
+                if (rev & POLLWRNORM) != 0 && (g.want & WR) != 0 {
+                    fired = fired | WR;
+                }
+                if fired == 0 {
+                    continue;
+                }
+                ready = fired;
+                dropped = fired;
+                let left = g.want & ~fired;
+                if left == 0 {
+                    (*p).n = (*p).n - 1;
+                    *((*p).regs + idx) = *((*p).regs + (*p).n);
+                } else {
+                    (*((*p).regs + idx)).want = left;
+                }
+            }
+            out[3 * k] = fd_of(s);
+            out[3 * k + 1] = ready;
+            out[3 * k + 2] = dropped;
             k = k + 1;
-            // One-shot, like the other two backends: firing consumes it.
-            (*p).n = (*p).n - 1;
-            (*p).regs[i] = (*p).regs[(*p).n];
         }
         LeaveCriticalSection(&mut (*p).lock);
         return k as i32;
     }
+}
+
+/// Block up to `timeout_ms` (-1 = forever) and collect up to `max` events into `out`, three `i32` each:
+/// the socket, its ready bits, and the interest bits the backend dropped by reporting it. The count, 0 on
+/// timeout. Wake events never appear in `out`.
+@platform(windows)
+pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i32) i32 {
+    return unsafe sc_io_wait_batch(ptr, null, null, 0, out, max, timeout_ms);
 }
 
 /// One socket, no poller object: what a plain thread waits on. >0 ready, 0 timed out, -1 error;
@@ -1530,27 +2219,24 @@ pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i3
 @platform(windows)
 pub unsafe fn sc_io_wait_fd(fd: i32, write: i32, timeout_ms: i32) i32 {
     startup();
-    let s = sock_of(fd);
-    let mut one = OneSock { count: 1, sock: s };
-    let mut ex = OneSock { count: 1, sock: s }; // a connect that was refused shows up only here
-    let tv = timeval { tv_sec: timeout_ms / 1000, tv_usec: timeout_ms % 1000 * 1000 };
-    let tp: *const timeval = if timeout_ms >= 0 {
-        &tv
-    } else {
-        null
+    let mut p = pollfd {
+        fd: sock_of(fd),
+        events: if write != 0 {
+            POLLWRNORM
+        } else {
+            POLLRDNORM
+        },
+        revents: 0,
     };
-    let op = ((&mut one) as *mut OneSock) as *mut fd_set;
-    let ep = ((&mut ex) as *mut OneSock) as *mut fd_set;
-    let r = if write != 0 {
-        unsafe select_sockets(0, null, op, ep, tp)
-    } else {
-        unsafe select_sockets(0, op, null, ep, tp)
-    };
-    return if r == SOCKET_ERROR {
-        -1
-    } else {
-        r
-    };
+    let r = unsafe WSAPoll(&mut p, 1, timeout_ms);
+    if r == SOCKET_ERROR {
+        return -1;
+    }
+    if r > 0 && (p.revents & POLLNVAL) != 0 {
+        unsafe WSASetLastError(WSAENOTSOCK);
+        return -1;
+    }
+    return r;
 }
 
 // ---- sockets ---------------------------------------------------------------------------------------------

@@ -148,9 +148,9 @@ struct GenBuf {
     pub g: [u32; sc_io::EV_MAX as usize],
 }
 
-const CH_CAP: usize = 2 * sc_io::EV_MAX as usize;
+const CH_CAP: usize = 3 * sc_io::EV_MAX as usize;
 
-// Batched `(fd, dir)` one-shot registrations accumulated by `reactor_main` on kqueue targets and submitted
+// Batched `(fd, dir)` one-shot registrations accumulated by `reactor_main` on native targets and submitted
 // in chunks of up to `sc_io::EV_MAX` per `sc_io_wait_batch` call.
 @no_const
 struct ChBuf {
@@ -159,7 +159,7 @@ struct ChBuf {
     pub n: usize,
 }
 
-@platform(macos | ios)
+@platform(!wasm)
 fn ch_append(ch: &mut ChBuf, fd: i32, dir: i32) {
     if (dir & RD) != 0 && ch.n < CH_CAP {
         unsafe ch.fds[ch.n] = fd;
@@ -394,7 +394,7 @@ fn reg_leave(f: *mut i32) {
 }
 
 // Register `want` in `fd` from any thread, excluded against closes: 0 done, 1 always ready, -1 failed.
-@platform(linux | android | windows | wasm)
+@platform(wasm)
 fn register(r: *mut Reactor, fd: i32, want: i32, known: i32) i32 {
     let f = reg_enter(r);
     let rc = unsafe sc_io::sc_io_set((*r).poller, fd, want, known);
@@ -403,7 +403,7 @@ fn register(r: *mut Reactor, fd: i32, want: i32, known: i32) i32 {
 }
 
 // Add `want` to the poller's interest in `fd`: 0 done, 1 the descriptor is always ready, -1 failed.
-@platform(linux | android | windows | wasm)
+@platform(wasm)
 fn set_interest(r: *mut Reactor, fd: i32, rec: *mut FdRec, want: i32) i32 {
     if io_stats_on() {
         // Workers count registrations too (`commit_arm`): an atomic add, unlike the reactor's own counters.
@@ -466,7 +466,7 @@ fn ack(n: *mut IoWait, b: &mut Batch) {
 // the wait as not ready. Otherwise the waiter is linked, and the reactor registers again only where it
 // must: when the direction's last event found no waiter (the worker's one-shot may have been consumed
 // before this node was seen).
-@platform(macos | ios)
+@platform(!wasm)
 fn do_arm_link(r: *mut Reactor, n: *mut IoWait, b: &mut Batch, ch: &mut ChBuf) {
     let fd = unsafe (*n).fd;
     let dir = unsafe (*n).dir;
@@ -487,7 +487,7 @@ fn do_arm_link(r: *mut Reactor, n: *mut IoWait, b: &mut Batch, ch: &mut ChBuf) {
     ch_append(ch, fd, dir);
 }
 
-@platform(linux | android | windows | wasm)
+@platform(wasm)
 fn do_arm_link(r: *mut Reactor, n: *mut IoWait, b: &mut Batch, _ch: &mut ChBuf) {
     if unsafe (*n).rc != 0 {
         settle_node(
@@ -621,7 +621,7 @@ fn cmd_link(v: usize) *mut usize {
 
 // Flush up to `sc_io::EV_MAX` queued changelist registrations with a non-blocking poll (`timeout_ms = 0`)
 // under `reg_enter`/`reg_leave`, processing any ready events or `EV_ERROR` entries returned.
-@platform(macos | ios)
+@platform(!wasm)
 fn flush_changelist(r: *mut Reactor, ch: &mut ChBuf, evs: &mut EvBuf, gens: &mut GenBuf, b: &mut Batch) {
     if ch.n == 0 {
         return;
@@ -664,7 +664,7 @@ fn flush_changelist(r: *mut Reactor, ch: &mut ChBuf, evs: &mut EvBuf, gens: &mut
     }
 }
 
-@platform(macos | ios)
+@platform(!wasm)
 fn flush_changelist_if_full(r: *mut Reactor, ch: &mut ChBuf, evs: &mut EvBuf, gens: &mut GenBuf, b: &mut Batch) {
     if ch.n >= sc_io::EV_MAX as usize {
         flush_changelist(r, ch, evs, gens, b);
@@ -672,10 +672,10 @@ fn flush_changelist_if_full(r: *mut Reactor, ch: &mut ChBuf, evs: &mut EvBuf, ge
     }
 }
 
-@platform(linux | android | windows | wasm)
+@platform(wasm)
 fn flush_changelist_if_full(_r: *mut Reactor, _ch: &mut ChBuf, _evs: &mut EvBuf, _gens: &mut GenBuf, _b: &mut Batch) {}
 
-@platform(macos | ios)
+@platform(!wasm)
 fn drain_changelist(r: *mut Reactor, ch: &mut ChBuf, evs: &mut EvBuf, gens: &mut GenBuf, b: &mut Batch) {
     while ch.n > 0 {
         flush_changelist(r, ch, evs, gens, b);
@@ -684,10 +684,10 @@ fn drain_changelist(r: *mut Reactor, ch: &mut ChBuf, evs: &mut EvBuf, gens: &mut
     }
 }
 
-@platform(linux | android | windows | wasm)
+@platform(wasm)
 fn drain_changelist(_r: *mut Reactor, _ch: &mut ChBuf, _evs: &mut EvBuf, _gens: &mut GenBuf, _b: &mut Batch) {}
 
-@platform(macos | ios)
+@platform(!wasm)
 fn rearm_interest(r: *mut Reactor, fd: i32, _rec: *mut FdRec, rearm: i32, _b: &mut Batch, ch: &mut ChBuf) {
     if io_stats_on() {
         stat_add(&mut unsafe (*r).st.sets, 1);
@@ -695,7 +695,7 @@ fn rearm_interest(r: *mut Reactor, fd: i32, _rec: *mut FdRec, rearm: i32, _b: &m
     ch_append(ch, fd, rearm);
 }
 
-@platform(linux | android | windows | wasm)
+@platform(wasm)
 fn rearm_interest(r: *mut Reactor, fd: i32, rec: *mut FdRec, rearm: i32, b: &mut Batch, _ch: &mut ChBuf) {
     let rc = set_interest(r, fd, rec, rearm);
     if rc != 0 {
@@ -1189,21 +1189,21 @@ fn admit() *mut Reactor {
 // The park hand-offs: publish the command once the coroutine's context is saved. Doing it here rather than
 // before the park is the whole trick: the reactor cannot wake a coroutine it does not know about, and it
 // does not know about this one until its context is safely stored.
-@platform(macos | ios)
+@platform(!wasm)
 fn commit_arm(p: *mut void) {
     let n = p as *mut IoWait;
     // The task's wait record protects this increment until the command is published. Keep the
     // reactor alive after publication too: another worker can already have ended that wait.
     let _ = unsafe atomic::add_i32(&mut unsafe G_USERS_LINE.count, 1, 4);
     let r = unsafe G_REACTOR;
-    // Kqueue batches one-shot registrations in `reactor_main`: worker threads only push to the
+    // Native backends batch one-shot registrations in `reactor_main`: worker threads only push to the
     // lock-free command stack and wake the reactor if asleep (coalesced via `wake_pending`).
     unsafe (*n).rc = 0;
     push_cmd(r, n, CMD_ARM, true);
     let _ = unsafe atomic::sub_i32(&mut unsafe G_USERS_LINE.count, 1, 4);
 }
 
-@platform(linux | android | windows | wasm)
+@platform(wasm)
 fn commit_arm(p: *mut void) {
     let n = p as *mut IoWait;
     // The task's wait record protects this increment until the command is published. Keep the

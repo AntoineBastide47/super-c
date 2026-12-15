@@ -34,26 +34,27 @@ its methods but not move it out. Pass `&stream` to helpers.
 a hundred parked tasks and one poller thread, not a hundred threads. `UdpSocket` too,
 IPv4 or IPv6, with every failure a `Result<T, IoError>`.
 
-Every platform: kqueue on macOS, epoll on Linux, select() on Windows (sockets only there,
-at most FD_SETSIZE parked at once).
+Every platform: kqueue on macOS/iOS, `io_uring` (with automatic `epoll` fallback; override with
+`SC_IO_NO_URING=1`) on Linux/Android, and `WSAPoll` on Windows (sockets only there, dynamically
+grown with no `FD_SETSIZE` ceiling).
 
 **Reactor contract** (`std/parallel/io.spc`, `ffi/sc_io.spc`). The reactor thread alone touches
 the per-descriptor records (a table indexed by descriptor number, never freed while the reactor
 runs) and the waiter lists; tasks reach it through a lock-free command list. A wait is a node in
 the waiting task's frame, published by the park hand-off, linked and unlinked by the reactor, and
 carrying the park token the reactor claims like a timer or cancellation does. `EV_MAX` is 256
-events per poll, and `Poller.wake_pending` coalesces concurrent `sc_io_wake` calls on POSIX so at
-most one write hits the wake pipe/eventfd per poll cycle.
+events per poll, and `wake_pending` coalesces concurrent `sc_io_wake` calls on all native
+backends so at most one write/send hits the wake channel per poll cycle.
 
-- **Registration paths by backend:** On macOS/iOS (`kqueue`), `commit_arm` pushes the command
-  lock-free with zero `kevent` syscalls and wakes the reactor if sleeping; `reactor_main` batches
-  up to `EV_MAX` one-shot `EV_ADD | EV_ONESHOT` entries into a single `sc_io_wait_batch` syscall
-  under `reg_enter`/`reg_leave` (flushing overflow batches into dedicated `fevs`/`fgens` buffers
-  so blocking-poll events are never clobbered), avoiding multi-worker contention on XNU's
-  `kqlock`. On Linux/Android (`epoll`) and Windows (`select`), `commit_arm` registers one-shot
-  interest directly before pushing the command (using `Reactor.events` stamps to catch events
-  that fire before the push lands and re-arming when stale); `epoll` tracks the union of bits
-  registered since the last event so neither direction drops the other.
+- **Registration paths by backend:** On all native backends (`!wasm`: macOS/iOS `kqueue`,
+  Linux/Android `io_uring`/`epoll`, Windows `WSAPoll`), `commit_arm` pushes the command
+  lock-free with zero kernel registration syscalls and wakes the reactor if sleeping;
+  `reactor_main` batches up to `EV_MAX` one-shot entries into `sc_io_wait_batch` under
+  `reg_enter`/`reg_leave` (flushing overflow batches into dedicated `fevs`/`fgens` buffers so
+  blocking-poll events are never clobbered). On Linux `io_uring`, each `IORING_OP_POLL_ADD` SQE
+  carries a per-fd generation bumped by `sc_io_forget` so stale CQEs from closed descriptors are
+  dropped; the `epoll` fallback tracks the union of bits registered since the last event so
+  neither direction drops the other.
 - **Close and lifetime exclusion:** Interests are never removed one by one. A wait ending by
   deadline, cancel, or shutdown parks until the reactor acknowledges removal, so no reference to
   a frame outlives it. Every `net` handle closes through `io::close`, which excludes the close
@@ -64,18 +65,17 @@ most one write hits the wake pipe/eventfd per poll cycle.
   shutdown) is cleared by CAS in `shutdown` and reactor startup, never by a store
   (`closes_racing_the_reactor_start_keep_their_count`). A raw `close(2)` bypasses this exclusion.
 - **Return values and shutdown:** `wait_until` reports `false` on deadline, cancellation,
-  shutdown, or unwatchable descriptors (closed, internal poller/wake fds checked via
-  `sc_io_is_internal` or `sc_io_set`, Windows `FD_SETSIZE` limit); descriptors epoll cannot watch
-  (regular files) report ready. `io::shutdown()` settles all waits as not ready, drains until no
-  admitted wait or counted user remains, and joins the reactor thread. `io::pending_waits()`
-  counts wait records (not kernel registrations); `io_stats()` returns counters when `IO_STATS`
-  is true.
+  shutdown, or unwatchable descriptors (closed or internal poller/wake descriptors checked via
+  `sc_io_is_internal` / `sc_io_set`); descriptors epoll cannot watch (regular files) report
+  ready. `io::shutdown()` settles all waits as not ready, drains until no admitted wait or
+  counted user remains, and joins the reactor thread. `io::pending_waits()` counts wait records
+  (not kernel registrations); `io_stats()` returns counters when `IO_STATS` is true.
 
-Measured reactor decisions: batching kqueue one-shot registrations in `reactor_main` via
-`sc_io_wait_batch` eliminates XNU `kqlock` contention across worker threads under high fd
-concurrency, while epoll keeps direct worker registration to avoid a wake per arm. A global
-live-wait counter added cross-core traffic and a shutdown race, so stopping scans the task
-registry's wait records (`admit`).
+Measured reactor decisions: batching one-shot registrations in `reactor_main` via
+`sc_io_wait_batch` eliminates cross-worker lock contention (`kqlock` on macOS, `CRITICAL_SECTION`
+on Windows, `epoll_ctl` / `io_uring` SQ submission on Linux). A global live-wait counter added
+cross-core traffic and a shutdown race, so stopping scans the task registry's wait records
+(`admit`).
 
 ## Blocking Calls
 
