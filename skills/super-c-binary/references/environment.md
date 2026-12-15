@@ -83,6 +83,9 @@
 | `SC_DEADLOCK_DETECT` | Non-`0`: detect coroutine mutex/channel/join deadlock cycles and abort with wait-graph report |
 | `SC_DROP_WAIT_MS` | Hard millisecond wait cap for masked waits inside `Free::free` destructors (`0` = unbounded) |
 | `SC_NUMA_NO_AFFINITY` | Non-`0`: disable `std::numa::pin_thread_to_node` thread pinning |
+| `SC_IO_BACKEND` | Override `std::parallel::io` backend: `auto`, `io_uring`, `epoll` (Linux), `iocp`, `wsapoll` (Windows) |
+| `SC_IO_NO_URING` | Non-empty: disable Linux `io_uring` in `ffi/sc_io.spc`, `std::parallel::proactor`, and `std::platform::batch_fs` |
+| `SC_BATCH_IO` | `0`: disable batched `io_uring` filesystem I/O in `std::platform::batch_fs` (compiler multi-file reads/writes) |
 | `SC_LOCK_ORDER` | Under `lockdep = true` profile: non-`0` reports lock-order inversions; `f`/`F` aborts |
 | `SC_TEST_SUPERC` | Path of compiler under test (skips building `build/test-bin/<bin>`) |
 | `SC_TEST_DIAG` | Capture file path inherited by forked test child trees for POSIX `SIGURG` timeout dumps (`std/rt/base.spc`, `std/rt/test.spc`) |

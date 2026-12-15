@@ -718,6 +718,74 @@ static mut G_GATE: i32 = 0; // atomic
 static mut G_SEEN: i32 = 0;
 static mut G_ACTIVE: i32 = 0; // is the worker inside a release right now?
 
+// Per-worker I/O hooks installed by `std::parallel::io` when per-worker completion rings (`io_uring`)
+// are active. Guarded by `unlikely(G_IO_HOOKS_ON != 0)` so compute workloads pay one relaxed load.
+const fn io_noop_poll(_me: usize) bool {
+    return false;
+}
+const fn io_noop_pending(_me: usize) bool {
+    return false;
+}
+const fn io_noop_park(_me: usize, _timeout_ns: i64) bool {
+    return false;
+}
+const fn io_noop_wake(_me: usize) {}
+const fn io_noop_exit(_me: usize) {}
+
+static mut G_IO_HOOKS_ON: i32 = 0;
+static mut G_IO_POLL: fn(usize) bool = io_noop_poll;
+static mut G_IO_PENDING: fn(usize) bool = io_noop_pending;
+static mut G_IO_PARK: fn(usize, i64) bool = io_noop_park;
+static mut G_IO_WAKE: fn(usize) void = io_noop_wake;
+static mut G_IO_EXIT: fn(usize) void = io_noop_exit;
+
+/// Install per-worker completion I/O hooks for the scheduler loop. Called by `std::parallel::io`.
+pub unsafe fn set_io_hooks(
+    poll: fn(usize) bool,
+    pending: fn(usize) bool,
+    park: fn(usize, i64) bool,
+    wake: fn(usize) void,
+    on_exit: fn(usize) void,
+) {
+    unsafe {
+        G_IO_POLL = poll;
+        G_IO_PENDING = pending;
+        G_IO_PARK = park;
+        G_IO_WAKE = wake;
+        G_IO_EXIT = on_exit;
+        atomic::store_i32(&mut G_IO_HOOKS_ON, 1, 2);
+    }
+}
+
+/// Remove per-worker I/O hooks. Called by `std::parallel::io` when tearing down.
+pub unsafe fn clear_io_hooks() {
+    unsafe {
+        atomic::store_i32(&mut G_IO_HOOKS_ON, 0, 2);
+        G_IO_POLL = io_noop_poll;
+        G_IO_PENDING = io_noop_pending;
+        G_IO_PARK = io_noop_park;
+        G_IO_WAKE = io_noop_wake;
+        G_IO_EXIT = io_noop_exit;
+    }
+}
+
+/// Wake every worker thread (both futex-parked and ring-parked) so an I/O shutdown or global drain
+/// reaches every per-worker ring promptly.
+pub unsafe fn wake_all_workers() {
+    let s = running();
+    if s == null {
+        return;
+    }
+    let nw = unsafe (*s).nw;
+    for i in 0..nw {
+        wake_parked(s, i);
+        if unlikely(unsafe atomic::load_i32(&mut unsafe G_IO_HOOKS_ON, 1) != 0) {
+            let wake_fn = unsafe G_IO_WAKE;
+            wake_fn(i);
+        }
+    }
+}
+
 /// Is task tracing on? `SC_TASK_TRACE` set to a value other than empty or `0` turns it on for the life of the
 /// process, as `SC_LEAK_CHECK` reads its value; the answer is read from
 /// the environment once and then costs a load and a compare, so a traced build and an untraced one are the
@@ -1767,6 +1835,10 @@ fn wake_parked(s: *mut Scheduler, idx: usize) {
         if unsafe atomic::cas_i32(&mut unsafe (*pk).state, cur, PK_NOTIFIED, false, 3, 1) {
             if cur == PK_PARKED {
                 unsafe sc_runtime::sc_rt_unpark_one(&mut unsafe (*pk).state);
+                if unlikely(unsafe atomic::load_i32(&mut unsafe G_IO_HOOKS_ON, 1) != 0) {
+                    let wake_fn = unsafe G_IO_WAKE;
+                    wake_fn(idx);
+                }
             }
             return;
         }
@@ -1790,6 +1862,10 @@ fn wake_parked_waking(s: *mut Scheduler, idx: usize) {
         if unsafe atomic::cas_i32(&mut unsafe (*pk).state, cur, PK_WAKING, false, 3, 1) {
             if cur == PK_PARKED {
                 unsafe sc_runtime::sc_rt_unpark_one(&mut unsafe (*pk).state);
+                if unlikely(unsafe atomic::load_i32(&mut unsafe G_IO_HOOKS_ON, 1) != 0) {
+                    let wake_fn = unsafe G_IO_WAKE;
+                    wake_fn(idx);
+                }
             }
             return;
         }
@@ -2379,6 +2455,10 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
             replay_gate_wait(s, me, replay_deadline);
             unsafe G_ACTIVE = 1;
         }
+        if unlikely(unsafe atomic::load_i32(&mut unsafe G_IO_HOOKS_ON, 1) != 0) && spins == 0 && (unsafe (*w).tick & 7) == 0 {
+            let poll_fn = unsafe G_IO_POLL;
+            let _ = poll_fn(me);
+        }
         // On the first iteration (`spins == 0`), check local ring, yield queue, injection queue, then steal.
         // On subsequent spin iterations (`spins > 0`), our own ring and yield queue are known empty (only
         // this worker pushes to them), and only the single spinner polls the injection ring so spinning
@@ -2395,6 +2475,12 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
             }
             got
         };
+        if co == null && spins == 0 && unlikely(unsafe atomic::load_i32(&mut unsafe G_IO_HOOKS_ON, 1) != 0) {
+            let poll_fn = unsafe G_IO_POLL;
+            if poll_fn(me) {
+                continue;
+            }
+        }
         if co != null {
             if spinning {
                 unsafe atomic::store_i32(&mut unsafe (*s).spinning, 0, 2);
@@ -2550,7 +2636,12 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
         let due = dl != 0 && dl <= platform::now_ns();
         let stopping = unsafe atomic::load_i32(&mut unsafe (*s).shutting_down, 1) != 0;
         let armed = dl == 0 && unsafe atomic::load_i32(&mut unsafe (*s).timer_len, 1) != 0;
-        if unsafe atomic::load_i32(&mut unsafe (*s).inj_len, 1) > 0 || due || stopping || armed {
+        let mut io_ready = false;
+        if unlikely(unsafe atomic::load_i32(&mut unsafe G_IO_HOOKS_ON, 1) != 0) {
+            let poll_fn = unsafe G_IO_POLL;
+            io_ready = poll_fn(me);
+        }
+        if unsafe atomic::load_i32(&mut unsafe (*s).inj_len, 1) > 0 || due || stopping || armed || io_ready {
             let _ = unsafe atomic::and_u64(word, ~bit, 4); // leave the mask; a claimed bit is already gone
             if unsafe atomic::swap_i32(&mut unsafe (*pk).state, PK_AWAKE, 1) == PK_WAKING {
                 spinning = unsafe atomic::cas_i32(&mut unsafe (*s).spinning, SPIN_WAKING, SPIN_ACTIVE, false, 4, 0);
@@ -2568,7 +2659,26 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
             park_t0 = sc_runtime::sc_rt_cycles();
         }
         if unsafe atomic::cas_i32(&mut unsafe (*pk).state, PK_ARMED, PK_PARKED, false, 4, 1) {
-            if timed {
+            let use_io_park = unlikely(unsafe atomic::load_i32(&mut unsafe G_IO_HOOKS_ON, 1) != 0) && {
+                let pend_fn = unsafe G_IO_PENDING;
+                pend_fn(me)
+            };
+            if use_io_park {
+                let park_fn = unsafe G_IO_PARK;
+                let pend_fn = unsafe G_IO_PENDING;
+                if timed {
+                    let now = platform::now_ns();
+                    if dl > now {
+                        let _ = park_fn(me, (dl - now) as i64);
+                    }
+                } else {
+                    while unsafe atomic::load_i32(&mut unsafe (*pk).state, 1) == PK_PARKED && pend_fn(me) {
+                        if park_fn(me, -1) {
+                            break;
+                        }
+                    }
+                }
+            } else if timed {
                 let now = platform::now_ns();
                 if dl > now {
                     unsafe sc_runtime::sc_rt_park(&mut unsafe (*pk).state, PK_PARKED, (dl - now) as i64);
@@ -3160,6 +3270,11 @@ fn worker_main(arg: *mut void) *mut void {
             // every tail's decrement through the release sequence, not only the last one's.
             let _ = unsafe atomic::sub_i32(&mut unsafe (*co).handoff, 1, 3);
         }
+    }
+    // Tear down any per-worker I/O ring on this worker thread before widx goes.
+    if unlikely(unsafe atomic::load_i32(&mut unsafe G_IO_HOOKS_ON, 1) != 0) {
+        let exit_fn = unsafe G_IO_EXIT;
+        exit_fn(me);
     }
     // Before widx goes: `free_coroutine` keys off it.
     stash_flush(s, w);

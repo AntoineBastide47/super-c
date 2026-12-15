@@ -2,13 +2,14 @@
 
 ## Async I/O
 
-A reactor (`kqueue` / `epoll`) turns descriptor readiness into coroutine wakes. The task-aware sockets are
-`std::net` (`import std::net;`; `IoError` and `IoErrorKind` are prelude types).
+Task-aware sockets (`std::net`; `IoError` and `IoErrorKind` are prelude types), lean socket async I/O
+(`std::parallel::io`), and async file/batch/ring primitives (`std::parallel::ring`) park coroutines
+on a platform completion proactor or readiness reactor.
 
 ```superc
 let listener = net::TcpListener::bind("127.0.0.1", 0).unwrap();  // (host, port); 0 = ephemeral
 launch || {
-    // One acceptor task; every connection gets its own task, parked on the reactor.
+    // One acceptor task; every connection gets its own task, parked on the I/O backend.
     loop {
         switch listener.accept() {               // parks the coroutine
             Ok(stream) => {
@@ -30,21 +31,59 @@ these Results with `switch` or `.unwrap()`: the `?` operator cannot move a `Free
 (like a `TcpStream`) out of the Result. A closure that owns a captured stream may call
 its methods but not move it out. Pass `&stream` to helpers.
 
-`net::TcpStream` accept/read/write/connect park the coroutine. A hundred connections are
-a hundred parked tasks and one poller thread, not a hundred threads. `UdpSocket` too,
-IPv4 or IPv6, with every failure a `Result<T, IoError>`.
+`net::TcpStream` accept/read/write/connect park the coroutine; `UdpSocket` too, IPv4 or IPv6,
+with every failure a `Result<T, IoError>`.
 
-Every platform: kqueue on macOS/iOS, `io_uring` (with automatic `epoll` fallback; override with
-`SC_IO_NO_URING=1`) on Linux/Android, and `WSAPoll` on Windows (sockets only there, dynamically
-grown with no `FD_SETSIZE` ceiling).
+**Backends by platform** (`std/parallel/proactor.spc`, `std/parallel/io.spc`, `std/parallel/ring.spc`,
+`ffi/sc_uring.spc`, `ffi/sc_iocp.spc`, `ffi/sc_io.spc`):
 
-**Reactor contract** (`std/parallel/io.spc`, `ffi/sc_io.spc`). The reactor thread alone touches
-the per-descriptor records (a table indexed by descriptor number, never freed while the reactor
-runs) and the waiter lists; tasks reach it through a lock-free command list. A wait is a node in
-the waiting task's frame, published by the park hand-off, linked and unlinked by the reactor, and
-carrying the park token the reactor claims like a timer or cancellation does. `EV_MAX` is 256
-events per poll, and `wake_pending` coalesces concurrent `sc_io_wake` calls on all native
-backends so at most one write/send hits the wake channel per poll cycle.
+- **Linux:** per-worker `io_uring` completion rings (`SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN`
+  probed at startup) hooked into the scheduler (`std/parallel/runtime.spc`), with automatic
+  fallback to the readiness reactor (`io_uring` `POLL_ADD` or `epoll`, + blocking pool for files).
+  Override with `SC_IO_BACKEND=auto|io_uring|epoll` or `SC_IO_NO_URING=1`.
+- **Windows:** native IOCP overlapped completion proactor for sockets and `FILE_FLAG_OVERLAPPED`
+  files (no `FD_SETSIZE` ceiling), with `WSAPoll` readiness fallback (dynamically grown, sockets
+  only). Override with `SC_IO_BACKEND=auto|iocp|wsapoll`.
+- **macOS / iOS:** batched `kqueue` readiness reactor for sockets/pipes + blocking pool for files.
+- **Android / WASI:** `io_uring` / `epoll` + blocking pool on Android; synchronous fallback on WASI.
+
+**Completion and zero-copy APIs** (`std/parallel/io.spc` and `std/parallel/ring.spc`):
+
+- Lean core in `std/parallel/io.spc` (imported by `std::net` without pulling in `std::parallel::blocking`
+  or file/ring types): `io::backend_name()`, `io::capabilities()` (`IoCaps`), `io::accept`, `io::send_zc`
+  (`IORING_OP_SEND_ZC` waiting for `IORING_CQE_F_NOTIF`, falling back to normal send), and `io::splice`
+  (`IORING_OP_SPLICE`, falling back to buffered copy).
+- High-throughput file, batch, and dedicated-ring APIs in `std/parallel/ring.spc`:
+  - `ring::AsyncFile`: positional/streaming async file I/O (`open`, `read_at`, `write_at`, `read`,
+    `write`, `fsync`, `fdatasync`, `stat_size`, `close`); uses `io_uring` on Linux, overlapped IOCP
+    on Windows, and `std::parallel::blocking` on readiness-only OSes.
+  - `ring::IoBatch`: submits a batch of file/fd operations in one `io_uring_enter` (falls back to
+    sequential execution on non-`io_uring` backends).
+  - `ring::IoRing`: dedicated ring handle supporting registered fixed buffers (`READ_FIXED`/`WRITE_FIXED`),
+    registered fixed files (`IOSQE_FIXED_FILE`), kernel-managed provided buffer rings (`BufRing` +
+    auto-recycling `RecvBuf`), and multishot operations (`MultishotAccept`, `MultishotRecv`), all with
+    portable fallbacks when kernel capabilities are absent.
+- Zero-coroutine batched filesystem I/O in `std/platform/batch_fs.spc` (`stat_exists`, `read_files`,
+  `publish_files`, `write_files_atomic`): shares a dedicated `io_uring` ring on Linux for multi-file
+  compiler I/O (`src/link/ar.spc`, `src/driver/emit.spc`) with automatic single-file fallback on
+  non-Linux targets or when `SC_BATCH_IO=0`, `SC_IO_BACKEND=epoll`, or `SC_IO_NO_URING=1`.
+
+**Proactor contract** (`std/parallel/proactor.spc`, `std/parallel/runtime.spc`). On Linux, each
+scheduler worker owns a ring lazily created on first use and polled via zero-overhead hooks
+registered on `runtime` (gated by an unlikely flag when inactive). Every in-flight completion
+operation parks on a stack-pinned wait record; on timeout, cancellation, or shutdown, the caller
+issues an async cancel (`IORING_OP_ASYNC_CANCEL` / `CancelIoEx`) and stays parked until the
+kernel delivers the completion before unwinding, keeping borrowed stack buffers sound. `io::close`
+cancels pending operations on the fd across active worker rings / IOCP before closing.
+
+**Readiness reactor contract** (`std/parallel/io.spc`, `ffi/sc_io.spc`). Used on macOS/iOS
+(`kqueue`), Android (`io_uring`/`epoll`), and Linux/Windows fallback modes. The reactor thread
+alone touches the per-descriptor records (never freed while the reactor runs) and waiter lists;
+tasks reach it through a lock-free command list. A wait is a node in the waiting task's frame,
+published by the park hand-off and carrying the park token the reactor claims like a timer or
+cancellation does. `EV_MAX` is 256 events per poll, and `wake_pending` coalesces concurrent
+`sc_io_wake` calls on all native backends so at most one write/send hits the wake channel per
+poll cycle.
 
 - **Registration paths by backend:** On all native backends (`!wasm`: macOS/iOS `kqueue`,
   Linux/Android `io_uring`/`epoll`, Windows `WSAPoll`), `commit_arm` pushes the command
@@ -57,20 +96,18 @@ backends so at most one write/send hits the wake channel per poll cycle.
   reactor so `io_uring` releases its kernel `struct file` reference on close; the `epoll` fallback
   tracks the union of bits registered since the last event so neither direction drops the other.
 - **Close and lifetime exclusion:** Interests are never removed one by one. A wait ending by
-  deadline, cancel, or shutdown parks until the reactor acknowledges removal, so no reference to
-  a frame outlives it. Every `net` handle closes through `io::close`, which excludes the close
-  from in-flight registrations (`reg_enter`/`reg_leave`; on macOS an overlapping `close` and
-  `kevent` on the same socket wedges both threads in the kernel) and pushes the close report
-  before leaving exclusion, advancing the record's generation and settling pending waits as not
-  ready. The leaving mark (`G_USERS`, on a 128-byte aligned line `G_USERS_LINE`, set to `-1` at
-  shutdown) is cleared by CAS in `shutdown` and reactor startup, never by a store
-  (`closes_racing_the_reactor_start_keep_their_count`). A raw `close(2)` bypasses this exclusion.
+  deadline, cancel, or shutdown parks until the reactor acknowledges removal. Every `net` handle
+  closes through `io::close`, which cancels proactor ops and excludes the close from in-flight
+  reactor registrations (`reg_enter`/`reg_leave`; on macOS an overlapping `close` and `kevent` on
+  the same socket wedges both threads in the kernel) before advancing the record's generation. The
+  leaving mark (`G_USERS`) is cleared by CAS in `shutdown` and reactor startup, never by a store.
+  A raw `close(2)` bypasses this exclusion.
 - **Return values and shutdown:** `wait_until` reports `false` on deadline, cancellation,
   shutdown, or unwatchable descriptors (closed or internal poller/wake descriptors checked via
   `sc_io_is_internal` / `sc_io_set`); descriptors epoll cannot watch (regular files) report
-  ready. `io::shutdown()` settles all waits as not ready, drains until no admitted wait or
-  counted user remains, and joins the reactor thread. `io::pending_waits()` counts wait records
-  (not kernel registrations); `io_stats()` returns counters when `IO_STATS` is true.
+  ready. `io::shutdown()` drains proactor completions and reactor waits and joins the
+  reactor/IOCP thread. `io::pending_waits()` counts wait records (not kernel registrations);
+  `io_stats()` returns counters when `IO_STATS` is true.
 
 Measured reactor decisions: batching one-shot registrations in `reactor_main` via
 `sc_io_wait_batch` eliminates cross-worker lock contention (`kqlock` on macOS, `CRITICAL_SECTION`

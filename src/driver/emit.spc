@@ -9,6 +9,7 @@ import stdio;
 import stdlib;
 import std::platform::clock;
 import std::platform::fs;
+import std::platform::batch_fs as bfs;
 import std::platform::process;
 import graph::items as gitems;
 import driver::stats as bst;
@@ -14012,6 +14013,27 @@ fn native_plan(
     let mut pds = Vector::<Vector<u32>>::new();
     let mut tf = Vector::<Vector<u32>>::new();
     let mut td = Vector::<Vector<u32>>::new();
+    let mut chk_off = Vector::<usize>::new();
+    let mut chk_ok = Vector::<bool>::new();
+    if hit.len() >= 32 && bfs::active() {
+        let mut chk_paths = Vector::<String>::new();
+        chk_off.resize_default(n);
+        for m in 0..n {
+            if *unit.at(m) && conly[m] == 0 && hit[m] {
+                let r = *rec.get(&p.modules[m].path).unwrap();
+                if (r & NAT_OBJ) != 0 {
+                    chk_off.set(m, chk_paths.len());
+                    let no = (r >> 1 & NAT_PIECES_MAX) as u32 + 1;
+                    for k in 0..no {
+                        chk_paths.push(nat_obj_path(root, &p.modules[m].path, true, k));
+                    }
+                }
+            }
+        }
+        if chk_paths.len() < 32 || !bfs::stat_exists(&chk_paths, &mut chk_ok) {
+            chk_ok.clear();
+        }
+    }
     for m in 0..n {
         if !*unit.at(m) {
             continue;
@@ -14031,10 +14053,20 @@ fn native_plan(
                 let r = *rec.get(&p.modules[m].path).unwrap();
                 if (r & NAT_OBJ) != 0 {
                     let no = (r >> 1 & NAT_PIECES_MAX) as u32 + 1;
-                    for k in 0..no {
-                        if fs::stat(nat_obj_path(root, &p.modules[m].path, true, k).as_str()).is_err() {
-                            whys.index_mut(part).push_str("its cached emission has no native object");
-                            break;
+                    if chk_ok.len() != 0 {
+                        let base_chk = chk_off[m];
+                        for k in 0..no {
+                            if !chk_ok[base_chk + k as usize] {
+                                whys.index_mut(part).push_str("its cached emission has no native object");
+                                break;
+                            }
+                        }
+                    } else {
+                        for k in 0..no {
+                            if fs::stat(nat_obj_path(root, &p.modules[m].path, true, k).as_str()).is_err() {
+                                whys.index_mut(part).push_str("its cached emission has no native object");
+                                break;
+                            }
                         }
                     }
                     olds.set(m, no);
@@ -17490,18 +17522,44 @@ fn prove_cached(
     // A module the tree's record misses: the shared record of its key (`prove_dir`), from any build tree.
     let shared = cache && p.prove_dir.len() != 0;
     if shared {
+        let mut rec_ms = Vector::<usize>::new();
+        let mut rec_paths = Vector::<String>::new();
         for m in 0..n {
-            if skip[m] {
-                continue;
+            if !skip[m] {
+                rec_ms.push(m);
+                rec_paths.push(shared_record(p, keys[2 * m], keys[2 * m + 1]));
             }
-            let rec = shared_record(p, keys[2 * m], keys[2 * m + 1]);
-            if let Some(raw_text) = loader::read_file(&rec) {
-                if let Some(text) = verify_record(&raw_text) {
+        }
+        let mut r_ok = Vector::<bool>::new();
+        let mut r_data = Vector::<Vector<u8>>::new();
+        if rec_paths.len() >= 32 && bfs::read_files(&rec_paths, &mut r_ok, &mut r_data) {
+            for q in 0..rec_ms.len() {
+                if !r_ok[q] {
+                    continue;
+                }
+                let m = rec_ms[q];
+                let d = r_data.at(q);
+                let raw_s = unsafe str::from_raw(d.as_ptr(), d.len());
+                if let Some(text) = verify_record(raw_s) {
                     let mut rs = Vector::<u64>::new();
                     if shared_reads(p, &beh, &by_file, &mnames, text, &mut rs) {
                         skip.set(m, true);
                         reads.set(m, rs);
                         shared_facts(keep, &by_file, &mnames, text, facts);
+                    }
+                }
+            }
+        } else {
+            for q in 0..rec_ms.len() {
+                let m = rec_ms[q];
+                if let Some(raw_text) = loader::read_file(rec_paths.at(q).as_str()) {
+                    if let Some(text) = verify_record(&raw_text) {
+                        let mut rs = Vector::<u64>::new();
+                        if shared_reads(p, &beh, &by_file, &mnames, text, &mut rs) {
+                            skip.set(m, true);
+                            reads.set(m, rs);
+                            shared_facts(keep, &by_file, &mnames, text, facts);
+                        }
                     }
                 }
             }
@@ -17635,6 +17693,16 @@ fn prove_cached(
         }
         mkdir_p(&p.prove_dir);
         let mut dlines = Vector::<String>::new();
+        let mut n_wr: usize = 0;
+        for m in 0..n {
+            if held[m] && !skip[m] {
+                n_wr += 1;
+            }
+        }
+        let use_bfs = n_wr >= 32 && bfs::active();
+        let mut w_tmps = Vector::<String>::new();
+        let mut w_dsts = Vector::<String>::new();
+        let mut w_bodies = Vector::<String>::new();
         for m in 0..n {
             if held[m] && !skip[m] {
                 lines.index_mut(m).sort();
@@ -17662,7 +17730,29 @@ fn prove_cached(
                 }
                 seal_record(&mut body);
                 let rec = shared_record(p, keys[2 * m], keys[2 * m + 1]);
-                let _ = write_file_atomic(&rec, &body);
+                if use_bfs {
+                    w_tmps.push(tmp_of(&rec));
+                    w_dsts.push(rec);
+                    w_bodies.push(body);
+                } else {
+                    let _ = write_file_atomic(&rec, &body);
+                }
+            }
+        }
+        if use_bfs && w_dsts.len() != 0 {
+            if w_dsts.len() >= 32 {
+                let mut w_ptrs = Vector::<usize>::with_capacity(w_dsts.len());
+                let mut w_lens = Vector::<usize>::with_capacity(w_dsts.len());
+                for q in 0..w_bodies.len() {
+                    w_ptrs.push(w_bodies.at(q).as_str().ptr() as usize);
+                    w_lens.push(w_bodies.at(q).len());
+                }
+                let mut w_ok = Vector::<bool>::new();
+                let _ = bfs::write_files_atomic(&w_tmps, &w_dsts, &w_ptrs, &w_lens, &mut w_ok);
+            } else {
+                for q in 0..w_dsts.len() {
+                    let _ = write_file_atomic(w_dsts.at(q).as_str(), w_bodies.at(q).as_str());
+                }
             }
         }
     }
@@ -18376,6 +18466,9 @@ fn publish_batch(
     let n = paths.len();
     rc.resize_default(n);
     if n == 0 {
+        return;
+    }
+    if n >= 32 && bfs::publish_files(paths, texts, lens, rc) {
         return;
     }
     let nw = if jobs == 1 || n < PUB_PAR_MIN {

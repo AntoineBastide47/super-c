@@ -2385,6 +2385,10 @@ extend InstGraph {
             Some(v) => (*v) as usize,
             None => 0,
         };
+        let a = unsafe &*(&*self.pkg).module_ast_const(def.module);
+        let src = unsafe (&*self.pkg).modules.at(def.module as usize).source.as_str();
+        let nsp = a.at_const(a.ext_name(def.node)).as_data.name.text;
+        let is_free = src.slice(nsp.start as usize, nsp.end as usize) == "free";
         let glen = groups[gi as usize].len();
         for k9 in start..glen {
             let id = groups[gi as usize][k9];
@@ -2403,10 +2407,16 @@ extend InstGraph {
                 self.argbuf.push(k0);
             }
             // A pairing is the planner's superset, not a reference: the record's walk counts only
-            // when a call names it.
+            // when a call names it. `free` is the exception: drop elaboration inserts its calls
+            // without a call site (matching `ty_targets` for non-generic aggregates).
             let mut fresh = false;
-            let u0 = self.cur_unit;
-            self.cur_unit = UNIT_DEAD;
+            let u0 = if is_free {
+                self.enter(U_REC | id as u64)
+            } else {
+                let prev = self.cur_unit;
+                self.cur_unit = UNIT_DEAD;
+                prev
+            };
             let _ = self.add(IG_METHOD, def, &mut fresh);
             self.cur_unit = u0;
         }

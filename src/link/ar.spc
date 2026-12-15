@@ -3,6 +3,7 @@
 // the others the System V layout every other linker reads (a `/` index, a `//` table of long names).
 // The output is deterministic: no times, owners or modes but the fixed ones.
 import link::util as lu;
+import std::platform::batch_fs as bfs;
 import target::native as nat;
 import utils::names as nm;
 import codegen::obj as ob;
@@ -294,10 +295,46 @@ pub(package) fn load_inputs<M: Members>(
             blob.reserve(est);
         }
     }
+    let mut b_slot = Vector::<usize>::new();
+    let mut b_ok = Vector::<bool>::new();
+    let mut b_data = Vector::<Vector<u8>>::new();
+    if objs.len() >= 32 && bfs::active() {
+        let mut need_paths = Vector::<String>::new();
+        b_slot.resize_default(objs.len());
+        for i in 0..objs.len() {
+            let p = objs[i].as_str();
+            let in_mem = mem != null && unsafe (*mem).objs.contains_key(&objs[i]);
+            if !in_mem && !is_archive(p) {
+                need_paths.push(objs[i].clone());
+                b_slot.set(i, need_paths.len());
+            }
+        }
+        if need_paths.len() >= 32 && bfs::read_files(&need_paths, &mut b_ok, &mut b_data) {
+            let mut extra: usize = 0;
+            for k in 0..b_data.len() {
+                if b_ok[k] {
+                    extra += b_data.at(k).len();
+                }
+            }
+            if extra != 0 {
+                blob.reserve(extra);
+            }
+        } else {
+            b_slot.clear();
+        }
+    }
     for i in 0..objs.len() {
         let p = objs[i].as_str();
         let at = blob.len();
-        let held = lu::take_held(mem, p, blob);
+        let mut held = lu::take_held(mem, p, blob);
+        if !held && b_slot.len() != 0 && b_slot[i] != 0 {
+            let bi = b_slot[i] - 1;
+            if b_ok[bi] {
+                blob.extend_from_slice(b_data.at(bi).as_slice());
+                b_data.index_mut(bi).clear();
+                held = true;
+            }
+        }
         if !held && is_archive(p) {
             if !ars.add(fmt, p, l.err_mut()) {
                 return false;

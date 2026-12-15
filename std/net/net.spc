@@ -61,36 +61,20 @@ extend TcpListener {
     /// Accept one connection, parking until there is one. An error when the accept fails or the wait ends
     /// without a connection (the task was cancelled, or the reactor is stopping).
     pub fn accept(self: &TcpListener) Result<TcpStream, IoError> {
-        loop {
-            let r = socket::tcp_accept(self.fd);
-            if r.is_ok() {
-                return Ok(TcpStream { fd: r.unwrap() });
-            }
-            let e = r.unwrap_err();
-            if e.kind != IoErrorKind::WouldBlock {
-                return Err(e);
-            }
-            if !io::wait_readable(self.fd) {
-                return Err(wait_failed(IoOp::Accept));
-            }
+        let fd = io::accept(self.fd, 0);
+        if fd >= 0 {
+            return Ok(TcpStream { fd: fd });
         }
+        return Err(wait_failed(IoOp::Accept));
     }
     /// Accept one connection, giving up after `deadline` (a `time::deadline_in` value). An error on
     /// timeout or failure; a timeout carries code 0.
     pub fn accept_until(self: &TcpListener, deadline: u64) Result<TcpStream, IoError> {
-        loop {
-            let r = socket::tcp_accept(self.fd);
-            if r.is_ok() {
-                return Ok(TcpStream { fd: r.unwrap() });
-            }
-            let e = r.unwrap_err();
-            if e.kind != IoErrorKind::WouldBlock {
-                return Err(e);
-            }
-            if !io::wait_until(self.fd, false, deadline) {
-                return Err(wait_failed(IoOp::Accept));
-            }
+        let fd = io::accept(self.fd, deadline);
+        if fd >= 0 {
+            return Ok(TcpStream { fd: fd });
         }
+        return Err(wait_failed(IoOp::Accept));
     }
 }
 
@@ -129,6 +113,11 @@ extend TcpStream {
     /// real error.
     pub fn write(self: &TcpStream, buf: []u8) isize {
         return io::write(self.fd, buf);
+    }
+    /// Zero-copy send of all of `buf` (`IORING_OP_SEND_ZC` on Linux 6.0+ `io_uring`, falling back to
+    /// `write` elsewhere). Parks until the kernel finishes referencing `buf`.
+    pub fn send_zc(self: &TcpStream, buf: []u8) isize {
+        return io::send_zc(self.fd, buf);
     }
     /// Close the connection early. Dropping the stream does the same.
     pub fn close(self: &mut TcpStream) {

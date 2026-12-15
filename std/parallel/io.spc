@@ -6,7 +6,7 @@
 //
 // `blocking::call` makes a blocking call SAFE by moving it to a thread that is allowed to block, which
 // costs a thread per concurrent operation. This costs a registration instead: one reactor thread runs the
-// platform poller (kqueue, epoll or select) and turns readiness into a wake, so ten thousand tasks waiting
+// platform poller (kqueue, io_uring/epoll, or WSAPoll) and turns readiness into a wake, so ten thousand tasks waiting
 // on ten thousand descriptors are ten thousand parked coroutines and one thread.
 //
 // Ownership is what makes it safe. The reactor thread is the ONLY thread that touches the per-descriptor
@@ -45,8 +45,25 @@ import sc_runtime;
 import atomic;
 import sc_io;
 import std::parallel::runtime as runtime;
+import std::parallel::proactor as proactor;
 import std::time;
 import std::mem::ptr;
+
+@platform(linux)
+import sc_uring;
+
+/// Active I/O backend capabilities discovered at runtime.
+pub type IoCaps = proactor::IoCaps;
+
+/// Name of the active I/O backend (`"io_uring"`, `"epoll"`, `"iocp"`, `"wsapoll"`, `"kqueue"`, or `"wasi"`).
+pub fn backend_name() str<'static> {
+    return proactor::backend_name();
+}
+
+/// Feature flags supported by the active I/O backend on this host.
+pub fn capabilities() IoCaps {
+    return proactor::capabilities();
+}
 
 // Interest and readiness bits, as the poller spells them; `CLOSE` marks a command node that reports a
 // closed descriptor rather than a wait.
@@ -1345,6 +1362,7 @@ pub fn close(fd: i32) i32 {
     if fd < 0 {
         return unsafe sc_io::sc_io_close(fd);
     }
+    proactor::cancel_fd(fd);
     let sp = (&mut unsafe G_STATE) as *mut i32;
     // Count in before reading the state: a stopping reactor waits for the count (see `reactor_main`). A
     // negative count means a stopping reactor has left: it saw no admitted wait, so nothing is registering.
@@ -1423,9 +1441,52 @@ pub fn wait_writable(fd: i32) bool {
     return wait_until(fd, true, 0);
 }
 
-/// Read from `fd`, parking whenever it is not ready. Returns what the read returned: the byte count, `0`
-/// at end of file, or negative for a real error (one that is not "would block"). A wait that ends without
-/// readiness (cancelled, or the reactor shut down) also returns `-1`: the caller must stop reading.
+/// Read from `fd`, parking whenever it is not ready. Uses per-worker `io_uring` completions on Linux
+/// and overlapped IOCP on Windows when running inside a coroutine; falls back to the readiness reactor
+/// (`kqueue`, `epoll`, `wsapoll`) otherwise.
+@platform(linux)
+pub fn read(fd: i32, buf: []mut u8) isize {
+    let use_uring = runtime::current() != null && proactor::uring_active();
+    loop {
+        let n = unsafe sc_io::sc_io_read(fd, buf.ptr, buf.len());
+        if n >= 0 {
+            return n;
+        }
+        if sc_io::sc_io_would_block() == 0 {
+            return n;
+        }
+        let ok = if use_uring {
+            unsafe proactor::uring_poll(fd, false, 0)
+        } else {
+            wait_until(fd, false, 0)
+        };
+        if !ok {
+            return -1;
+        }
+    }
+}
+
+@platform(windows)
+pub fn read(fd: i32, buf: []mut u8) isize {
+    let use_iocp = runtime::current() != null && proactor::iocp_active();
+    loop {
+        let n = unsafe sc_io::sc_io_read(fd, buf.ptr, buf.len());
+        if n >= 0 {
+            return n;
+        }
+        if sc_io::sc_io_would_block() == 0 {
+            return n;
+        }
+        if use_iocp {
+            return unsafe proactor::iocp_socket_read(fd, buf.ptr, buf.len(), 0);
+        }
+        if !wait_until(fd, false, 0) {
+            return -1;
+        }
+    }
+}
+
+@platform(macos | ios | android | wasm)
 pub fn read(fd: i32, buf: []mut u8) isize {
     loop {
         let n = unsafe sc_io::sc_io_read(fd, buf.ptr, buf.len());
@@ -1441,8 +1502,71 @@ pub fn read(fd: i32, buf: []mut u8) isize {
     }
 }
 
-/// Write all of `buf` to `fd`, parking whenever it is not ready. Returns the number of bytes written, or
-/// negative on a real error. A wait that ends without readiness returns the bytes written so far.
+/// Write all of `buf` to `fd`, parking whenever it is not ready. Uses per-worker `io_uring` completions
+/// on Linux and overlapped IOCP on Windows when running inside a coroutine.
+@platform(linux)
+pub fn write(fd: i32, buf: []u8) isize {
+    let use_uring = runtime::current() != null && proactor::uring_active();
+    let mut at: usize = 0;
+    while at < buf.len() {
+        let n = unsafe sc_io::sc_io_write(fd, unsafe (buf.ptr + at), buf.len() - at);
+        if n > 0 {
+            at = at + n as usize;
+            continue;
+        }
+        if n == 0 {
+            break;
+        }
+        if sc_io::sc_io_would_block() == 0 {
+            return n;
+        }
+        let ok = if use_uring {
+            unsafe proactor::uring_poll(fd, true, 0)
+        } else {
+            wait_until(fd, true, 0)
+        };
+        if !ok {
+            break;
+        }
+    }
+    return at as isize;
+}
+
+@platform(windows)
+pub fn write(fd: i32, buf: []u8) isize {
+    let use_iocp = runtime::current() != null && proactor::iocp_active();
+    let mut at: usize = 0;
+    while at < buf.len() {
+        let n = unsafe sc_io::sc_io_write(fd, unsafe (buf.ptr + at), buf.len() - at);
+        if n > 0 {
+            at = at + n as usize;
+            continue;
+        }
+        if n == 0 {
+            break;
+        }
+        if sc_io::sc_io_would_block() == 0 {
+            return n;
+        }
+        if use_iocp {
+            let k = unsafe proactor::iocp_socket_write(fd, unsafe (buf.ptr + at), buf.len() - at, 0);
+            if k > 0 {
+                at = at + k as usize;
+                continue;
+            }
+            if k == 0 {
+                break;
+            }
+            return k;
+        }
+        if !wait_until(fd, true, 0) {
+            break;
+        }
+    }
+    return at as isize;
+}
+
+@platform(macos | ios | android | wasm)
 pub fn write(fd: i32, buf: []u8) isize {
     let mut at: usize = 0;
     while at < buf.len() {
@@ -1464,11 +1588,141 @@ pub fn write(fd: i32, buf: []u8) isize {
     return at as isize;
 }
 
+/// Accept one connection on `lfd` (with optional monotonic `deadline`, 0 = none), returning the new
+/// non-blocking socket descriptor or `-1`. Uses `IORING_OP_ACCEPT` on Linux `io_uring`.
+@platform(linux)
+pub fn accept(lfd: i32, deadline: u64) i32 {
+    if runtime::current() != null && proactor::uring_active() {
+        return unsafe proactor::uring_accept(lfd, deadline);
+    }
+    loop {
+        let fd = unsafe sc_io::sc_tcp_accept(lfd);
+        if fd >= 0 {
+            return fd;
+        }
+        if sc_io::sc_io_would_block() == 0 {
+            return -1;
+        }
+        if !wait_until(lfd, false, deadline) {
+            return -1;
+        }
+    }
+}
+
+@platform(!linux)
+pub fn accept(lfd: i32, deadline: u64) i32 {
+    loop {
+        let fd = unsafe sc_io::sc_tcp_accept(lfd);
+        if fd >= 0 {
+            return fd;
+        }
+        if sc_io::sc_io_would_block() == 0 {
+            return -1;
+        }
+        if !wait_until(lfd, false, deadline) {
+            return -1;
+        }
+    }
+}
+
+/// Zero-copy send of all bytes in `buf` over socket `fd`. On Linux 6.0+ `io_uring`, uses
+/// `IORING_OP_SEND_ZC` and parks until both the completion CQE and the `IORING_CQE_F_NOTIF` CQE
+/// arrive, so the caller's borrowed slice is safe to reuse or drop on return. Falls back to `write`
+/// elsewhere.
+@platform(linux)
+pub fn send_zc(fd: i32, buf: []u8) isize {
+    if runtime::current() != null && proactor::uring_active() {
+        let mut at: usize = 0;
+        while at < buf.len() {
+            let n = unsafe proactor::uring_send_zc(fd, unsafe (buf.ptr + at), buf.len() - at, 0, 0);
+            if n > 0 {
+                at = at + n as usize;
+                continue;
+            }
+            if n == 0 {
+                break;
+            }
+            return n;
+        }
+        return at as isize;
+    }
+    return write(fd, buf);
+}
+
+@platform(!linux)
+pub fn send_zc(fd: i32, buf: []u8) isize {
+    return write(fd, buf);
+}
+
+/// Kernel-to-kernel transfer of up to `len` bytes from `fd_in` (at `off_in`, `-1` for pipes/sockets)
+/// to `fd_out` (at `off_out`, `-1` for pipes/sockets). Uses `IORING_OP_SPLICE` on Linux `io_uring`
+/// and a buffered copy fallback elsewhere.
+@platform(linux)
+pub fn splice(fd_in: i32, off_in: i64, fd_out: i32, off_out: i64, len: usize) isize {
+    if len == 0 {
+        return 0;
+    }
+    if runtime::current() != null && proactor::uring_active() && (proactor::uring_caps() & sc_uring::CAP_SPLICE) != 0 {
+        let clamped: u32 = if len > 0x7FFFFFFFusize {
+            0x7FFFFFFFu32
+        } else {
+            len as u32
+        };
+        return unsafe proactor::uring_splice(fd_in, off_in, fd_out, off_out, clamped);
+    }
+    return splice_fallback(fd_in, fd_out, len);
+}
+
+@platform(!linux)
+pub fn splice(fd_in: i32, _off_in: i64, fd_out: i32, _off_out: i64, len: usize) isize {
+    if len == 0 {
+        return 0;
+    }
+    return splice_fallback(fd_in, fd_out, len);
+}
+
+fn splice_fallback(fd_in: i32, fd_out: i32, len: usize) isize {
+    let mut tmp: [u8; 8192] = [0u8; 8192];
+    let mut moved: usize = 0;
+    while moved < len {
+        let want = if len - moved < 8192 {
+            len - moved
+        } else {
+            8192
+        };
+        let n = read(fd_in, &mut tmp[0..want]);
+        if n < 0 {
+            return if moved > 0 {
+                moved as isize
+            } else {
+                n
+            };
+        }
+        if n == 0 {
+            break;
+        }
+        let w = write(fd_out, &tmp[0..n as usize]);
+        if w < 0 {
+            return if moved > 0 {
+                moved as isize
+            } else {
+                w
+            };
+        }
+        moved = moved + w as usize;
+        if w < n {
+            break;
+        }
+    }
+    return moved as isize;
+}
+
 /// Stop the reactor and release its poller. Idempotent. Call it once, from the main thread. Every wait
 /// still pending is settled as not ready (its task resumes and finds its operation failed), every wait
 /// started meanwhile reports not ready at once, and the thread is joined only when no wait references the
 /// reactor. A later wait starts a fresh reactor.
 pub fn shutdown() {
+    proactor::shutdown();
     let sp = (&mut unsafe G_STATE) as *mut i32;
     loop {
         let st = unsafe atomic::load_i32(sp, 4);
