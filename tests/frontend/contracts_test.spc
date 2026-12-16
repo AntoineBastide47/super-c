@@ -864,6 +864,26 @@ fn main() i32 {
         "fn three(a: u32) u32\n    ensures |r| r == 3\n{\n    return a;\n}\nfn main() i32 {\n    let x = three(3);\n    assert x == 3 by {};\n    return x as i32;\n}\n",
         "cannot prove this 'ensures' clause",
     );
+    b.add(
+        "a deep DAG spec off by one",
+        "spec fn ps(a: int, b: int) int { return a + b; }\nspec fn f0(x: int) int { return x; }\nspec fn f1(x: int) int { return ps(f0(x), f0(x)); }\nspec fn f2(x: int) int { return ps(f1(x), f1(x)); }\nspec fn f3(x: int) int { return ps(f2(x), f2(x)); }\nspec fn f4(x: int) int { return ps(f3(x), f3(x)); }\nspec fn f5(x: int) int { return ps(f4(x), f4(x)); }\nspec fn f6(x: int) int { return ps(f5(x), f5(x)); }\nspec fn f7(x: int) int { return ps(f6(x), f6(x)); }\nspec fn f8(x: int) int { return ps(f7(x), f7(x)); }\nspec fn f9(x: int) int { return ps(f8(x), f8(x)); }\nspec fn f10(x: int) int { return ps(f9(x), f9(x)); }\nspec fn f11(x: int) int { return ps(f10(x), f10(x)); }\nspec fn f12(x: int) int { return ps(f11(x), f11(x)); }\nlemma bad(x: int) ensures f12(x) == 4095 * x {}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "float reflexivity on a NaN-able f32",
+        "lemma nan_refl(x: f32) ensures x == x {}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "wrapping u8 addition claimed equal to exact integer double",
+        "lemma bad_wrap(x: u8) ensures x.wrapping_add(x) as int == 2 * (x as int) {}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "false Peano induction conclusion",
+        "spec fn padd(a: nat, b: nat) nat decreases a { return if a == 0 { b } else { 1 + padd(a - 1, b) }; }\nlemma bad_peano(a: nat, b: nat) ensures padd(a, b) == padd(a, b) + 1 {}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'ensures' clause",
+    );
     h::expect_build_errs(b);
     // The runtime calls `main` with any arguments: its `requires` gives the body no fact.
     h::expect_trap(
@@ -7640,10 +7660,10 @@ fn proofs_are_recorded_per_module() {
     assert(again.ok() && again.out_has("prove: 1 to prove"), "the other modules take their proofs from the record");
     // build.toml's `prove-steps` is part of the key of each module outside std: those prove again under
     // it, std does not, and the default's records hold once it is gone.
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\nprove-steps = 20\n");
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\nprove-steps = 1\n");
     let starved = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
     assert(starved.exit != 0 && starved.out_has("prove: 2 to prove"), "the two modules outside std prove again");
-    assert(starved.out_has("raise build.toml's 'prove-steps' (now 20)"), "20 steps are too few");
+    assert(starved.out_has("raise build.toml's 'prove-steps' (now 1)"), "1 step is too few");
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
     let back = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
     assert(back.ok() && back.out_has("prove: 0 to prove"), "the default budget's records hold");
@@ -10353,5 +10373,123 @@ fn main() i32 {
     }
     assert(r.ok(), "cross-module/generic/nested/or invariants and owns_noalias build under --release");
     assert_eq(p.run_bin(), 0);
+    p.free();
+}
+
+@test
+fn peano_and_deep_dag_proofs() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(spec fn padd(a: nat, b: nat) nat
+    decreases a
+{
+    return if a == 0 { b } else { 1 + padd(a - 1, b) };
+}
+
+spec fn pmul(a: nat, b: nat) nat
+    decreases a
+{
+    return if a == 0 { 0 } else { padd(b, pmul(a - 1, b)) };
+}
+
+lemma padd_zero(a: nat)
+    ensures padd(a, 0) == a
+    decreases a
+{
+    if a > 0 { padd_zero(a - 1); }
+}
+
+lemma padd_succ(a: nat, b: nat)
+    ensures 1 + padd(a, b) == padd(a, 1 + b)
+    decreases a
+{
+    if a > 0 { padd_succ(a - 1, b); }
+}
+
+lemma padd_comm(a: nat, b: nat)
+    ensures padd(a, b) == padd(b, a)
+    decreases a
+{
+    if a == 0 {
+        padd_zero(b);
+    } else {
+        padd_succ(b, a - 1);
+        padd_comm(a - 1, b);
+    }
+}
+
+lemma padd_assoc(a: nat, b: nat, c: nat)
+    ensures padd(padd(a, b), c) == padd(a, padd(b, c))
+    decreases a
+{
+    if a > 0 { padd_assoc(a - 1, b, c); }
+}
+
+lemma pmul_zero(a: nat)
+    ensures pmul(a, 0) == 0
+    decreases a
+{
+    if a > 0 { pmul_zero(a - 1); }
+}
+
+lemma pmul_succ(a: nat, b: nat)
+    ensures padd(a, pmul(a, b)) == pmul(a, 1 + b)
+    decreases a
+{
+    if a > 0 {
+        pmul_succ(a - 1, b);
+        padd_assoc(a - 1, b, pmul(a - 1, b));
+        padd_comm(a - 1, b);
+        padd_assoc(b, a - 1, pmul(a - 1, b));
+    }
+}
+
+lemma pmul_comm(a: nat, b: nat)
+    ensures pmul(a, b) == pmul(b, a)
+    decreases a
+{
+    if a == 0 {
+        pmul_zero(b);
+    } else {
+        pmul_succ(b, a - 1);
+        pmul_comm(a - 1, b);
+    }
+}
+
+spec fn pair_sum(a: int, b: int) int { return a + b; }
+spec fn f0(x: int) int { return x; }
+spec fn f1(x: int) int { return pair_sum(f0(x), f0(x)); }
+spec fn f2(x: int) int { return pair_sum(f1(x), f1(x)); }
+spec fn f3(x: int) int { return pair_sum(f2(x), f2(x)); }
+spec fn f4(x: int) int { return pair_sum(f3(x), f3(x)); }
+spec fn f5(x: int) int { return pair_sum(f4(x), f4(x)); }
+spec fn f6(x: int) int { return pair_sum(f5(x), f5(x)); }
+spec fn f7(x: int) int { return pair_sum(f6(x), f6(x)); }
+spec fn f8(x: int) int { return pair_sum(f7(x), f7(x)); }
+spec fn f9(x: int) int { return pair_sum(f8(x), f8(x)); }
+spec fn f10(x: int) int { return pair_sum(f9(x), f9(x)); }
+spec fn f11(x: int) int { return pair_sum(f10(x), f10(x)); }
+spec fn f12(x: int) int { return pair_sum(f11(x), f11(x)); }
+spec fn f13(x: int) int { return pair_sum(f12(x), f12(x)); }
+spec fn f14(x: int) int { return pair_sum(f13(x), f13(x)); }
+spec fn f15(x: int) int { return pair_sum(f14(x), f14(x)); }
+spec fn f16(x: int) int { return pair_sum(f15(x), f15(x)); }
+spec fn f17(x: int) int { return pair_sum(f16(x), f16(x)); }
+spec fn f18(x: int) int { return pair_sum(f17(x), f17(x)); }
+spec fn f19(x: int) int { return pair_sum(f18(x), f18(x)); }
+spec fn f20(x: int) int { return pair_sum(f19(x), f19(x)); }
+
+lemma dag12(x: int) ensures f12(x) == 4096 * x {}
+lemma dag20(x: int) ensures f20(x) == 1048576 * x {}
+
+fn main() i32 { return 0; }
+)",
+    );
+    let r = p.compile("main.spc");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "Peano induction lemmas and deep DAG specs (f12, f20) prove");
     p.free();
 }

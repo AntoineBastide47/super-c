@@ -1830,6 +1830,7 @@ pub(package) struct Solver {
     s_nla_rb: Vector<LinTerm>,
     pub(package) bits_pool: *const BitsPool,
     heavy_held: bool,
+    dirty: bool,
 }
 
 extend Solver {
@@ -1922,6 +1923,7 @@ extend Solver {
     }
 
     pub(package) fn implies_bits(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32, splits: &Vector<u64>) u8 {
+        self.dirty = true;
         self.model.clear_copy();
         self.mval.clear_copy();
         if tm.is_true(goal) {
@@ -2132,6 +2134,7 @@ extend Solver {
 
     // and the lemmas have none (LRAT, `Kernel::covered`).
     pub(package) fn implies(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32, bits: bool) bool {
+        self.dirty = true;
         self.model.clear_copy();
         self.mval.clear_copy();
         if tm.is_true(goal) {
@@ -2148,6 +2151,16 @@ extend Solver {
         let mut lits = replace(&mut self.s_imp_lits, Vector::<u64>::new());
         let mut cuts = replace(&mut self.s_imp_cuts, Vector::<u32>::new());
         let mut part = replace(&mut self.s_imp_part, Vector::<u64>::new());
+        let mut root0 = NONE_LIT;
+        let mut int_neq = NONE;
+        let mut int_neq_g = false;
+        let uk = self.unit_lits(tm, hyps, goal, &mut lits, &mut root0, &mut int_neq, &mut int_neq_g);
+        if uk == 1 {
+            self.s_imp_lits = lits;
+            self.s_imp_cuts = cuts;
+            self.s_imp_part = part;
+            return true;
+        }
         let mut out = false;
         self.lp.ovf.wide = tm.big_seen;
         for lp_pass in 0..2u32 {
@@ -2160,6 +2173,35 @@ extend Solver {
             self.lp.ovf_seen = false;
             self.lp.ovf.hit = false;
             self.kn.begin();
+            if uk == 2 {
+                if int_neq == NONE {
+                    if self.lemma_with(tm, &lits, root0, bits, true) {
+                        out = true;
+                        break;
+                    }
+                } else {
+                    // Match `Sat`'s polarity order: try `SEL_GT` first (tail), then `SEL_LT`
+                    // (head, matching forced level-0 placement in `model_lits`).
+                    let gt = tlit(int_neq, SEL_GT, true);
+                    let lt = tlit(int_neq, SEL_LT, true);
+                    let r_gt = pick(root0 == NONE_LIT && int_neq_g, gt, root0);
+                    let r_lt = pick(root0 == NONE_LIT && int_neq_g, lt, root0);
+                    let base_n = lits.len();
+                    lits.push(gt);
+                    let ok1 = self.lemma_with(tm, &lits, r_gt, bits, true);
+                    lits.truncate_copy(base_n);
+                    if ok1 {
+                        part.clear_copy();
+                        part.push(lt);
+                        part.extend_copy(&lits);
+                        if self.lemma_with(tm, &part, r_lt, bits, true) {
+                            out = true;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
             for _r in 0..SPLITS_MAX + 1 {
                 if !self.kn.seal(tm, hyps, goal) {
                     break;
@@ -2240,7 +2282,7 @@ extend Solver {
         n0: usize,
         cost: u32,
     ) {
-        if cuts.len() == 0 || self.kn.lemma_count() == n0 {
+        if cuts.len() == 0 || cuts.len() == 1 && lits.len() <= cuts[0] as usize + 1 || self.kn.lemma_count() == n0 {
             return;
         }
         let mut cur = replace(&mut self.s_min_cur, Vector::<u64>::new());
@@ -2260,7 +2302,7 @@ extend Solver {
                 ch.push((*p) as u64 << 32 | j as u64);
             }
         }
-        if ch.len() == 0 {
+        if ch.len() == 0 || ch.len() == 1 && !guess && cuts[0] > 0 && !self.cc_big && !self.lp.big {
             self.s_min_cur = cur;
             self.s_min_ch = ch;
             return;
@@ -2313,6 +2355,125 @@ extend Solver {
         self.s_min_ch = ch;
         self.s_min_first = first;
         self.s_min_trial = trial;
+    }
+
+    // Flatten `hyps` (positive) and `goal` (negative) directly when no boolean disjunction or boolean
+    // equality splits the query and at most one integer disequality appears. Returns 0 when SAT must
+    // split, 1 on a syntactic contradiction (`hyps |- goal`), or 2 with unit literals in `out` and an
+    // optional single integer disequality in `int_neq`.
+    fn unit_lits(
+        self: &mut Self,
+        tm: &Terms,
+        hyps: &Vector<u32>,
+        goal: u32,
+        out: &mut Vector<u64>,
+        root: &mut u64,
+        int_neq: &mut u32,
+        int_neq_g: &mut bool,
+    ) u8 {
+        let nt = tm.ts.len();
+        if self.lit_stamp.len() < nt {
+            vec_grow_zero_u16(&mut self.lit_stamp, nt);
+            self.lit_bits.resize_default(nt);
+        }
+        self.lit_now = self.lit_now.wrapping_add(1);
+        if self.lit_now == 0 {
+            zero_vec(&mut self.lit_stamp);
+            self.lit_now = 1;
+        }
+        let now = self.lit_now;
+        out.clear_copy();
+        *root = NONE_LIT;
+        *int_neq = NONE;
+        *int_neq_g = false;
+        self.ml_todo.clear_copy();
+        for j in 0..hyps.len() {
+            self.ml_todo.push(hyps[j] as u64 << 2 | 1);
+        }
+        self.ml_todo.push(goal as u64 << 2 | 2);
+        for _s in 0..FACTS_MAX * 4 {
+            if self.ml_todo.len() == 0 {
+                if *int_neq != NONE {
+                    let nx = tm.ref_at(*int_neq);
+                    if nx.a == nx.b {
+                        return 1;
+                    }
+                    let eq_lit = tlit(*int_neq, SEL_ATOM, nx.op == T_EQ);
+                    let ti = (*int_neq) as usize;
+                    if self.lit_stamp[ti] == now && (self.lit_bits[ti] & 1u8 << (eq_lit & 7) as u8) != 0 {
+                        return 1;
+                    }
+                }
+                return 2;
+            }
+            let e = self.ml_todo.pop().unwrap();
+            let t = (e >> 2) as u32;
+            let g = e & 2;
+            let pos = (e & 1) != 0;
+            let tx = tm.ref_at(t);
+            let op = tx.op;
+            let xa = tx.a;
+            let xb = tx.b;
+            if op == T_BOOL {
+                if tm.is_true(t) != pos {
+                    return 1;
+                }
+                continue;
+            }
+            if op == T_NOT {
+                self.ml_todo.push(xa as u64 << 2 | g | (!pos) as u64);
+                continue;
+            }
+            if op == T_AND && pos || op == T_OR && !pos {
+                self.ml_todo.push(xa as u64 << 2 | g | pos as u64);
+                self.ml_todo.push(xb as u64 << 2 | g | pos as u64);
+                continue;
+            }
+            if op == T_AND || op == T_OR {
+                return 0;
+            }
+            if (op == T_EQ || op == T_NE) && tm.is_bool(xa) && tm.is_bool(xb) {
+                return 0;
+            }
+            if (op == T_EQ || op == T_NE) && tm.is_int(xa) && tm.is_int(xb) && op == T_EQ != pos {
+                if *int_neq == NONE {
+                    *int_neq = t;
+                    *int_neq_g = g != 0;
+                    continue;
+                }
+                if *int_neq == t {
+                    if g != 0 {
+                        *int_neq_g = true;
+                    }
+                    continue;
+                }
+                return 0;
+            }
+            let lit = tlit(t, SEL_ATOM, pos);
+            let ti = t as usize;
+            let bit = 1u8 << (lit & 7) as u8;
+            let opp = 1u8 << ((lit ^ 1) & 7) as u8;
+            if self.lit_stamp[ti] == now {
+                if (self.lit_bits[ti] & opp) != 0 {
+                    return 1;
+                }
+                if (self.lit_bits[ti] & bit) != 0 {
+                    if g != 0 && *root == NONE_LIT && op != T_VAR {
+                        *root = lit;
+                    }
+                    continue;
+                }
+                self.lit_bits.set(ti, self.lit_bits[ti] | bit);
+            } else {
+                self.lit_stamp.set(ti, now);
+                self.lit_bits.set(ti, bit);
+            }
+            if g != 0 && *root == NONE_LIT && op != T_VAR {
+                *root = lit;
+            }
+            out.push(lit);
+        }
+        return 0;
     }
 
     // Whether the SAT model fixes the case of split formula `t` at decision level 0: the order of an
@@ -2606,6 +2767,10 @@ extend Solver {
 
     /// Drop the lemmas: the terms they name are gone.
     pub(package) fn forget(self: &mut Self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
         const KEEP: usize = 65536;
         const VA_CAP: usize = 8 * 1024 * 1024;
         self.cc_valid = false;

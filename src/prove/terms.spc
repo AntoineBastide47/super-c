@@ -65,6 +65,7 @@ const BIG_MO_RELEASE: i32 = 2;
 static mut G_BIG_REF_LOCK: i32 = 0;
 static mut G_BIG_REFS: usize = 0;
 static mut G_BIG_EPOCH: u64 = 1;
+static mut G_BIG_DIRTY: u64 = 0;
 static mut G_BIG_SHARDS: [BigShard; 64] = [big_shard_zero(); 64];
 static mut G_BIG_CHUNKS: [usize; 1024] = [0usize; 1024];
 static mut G_BIG_CACHE: [u64; 4096] = [0u64; 4096];
@@ -374,6 +375,7 @@ fn big_push_shard(s: usize, x: BigInt) u32 {
     let cp = ptr::from_addr_mut::<BigInt>(unsafe G_BIG_CHUNKS[cslot]);
     unsafe cp[local & BIG_CHUNK_MASK] = x;
     unsafe G_BIG_SHARDS[s].len = local + 1;
+    let _ = unsafe atomic::add_u64(&mut G_BIG_DIRTY, 1, BIG_MO_RELEASE);
     return local as u32;
 }
 
@@ -481,9 +483,13 @@ extend BigPoolGuard {
     }
 
     fn clear_if_sole(self: &mut Self) {
+        if unsafe atomic::load_u64(&G_BIG_DIRTY, BIG_MO_ACQUIRE) < 1024 {
+            return;
+        }
         unsafe sc_runtime::sc_rt_spin_lock(&mut G_BIG_REF_LOCK);
-        if unsafe G_BIG_REFS == 1 {
+        if unsafe G_BIG_REFS == 1 && unsafe atomic::load_u64(&G_BIG_DIRTY, BIG_MO_ACQUIRE) >= 1024 {
             big_clear_all();
+            unsafe atomic::store_u64(&mut G_BIG_DIRTY, 0, BIG_MO_RELEASE);
         }
         unsafe sc_runtime::sc_rt_spin_unlock(&mut G_BIG_REF_LOCK);
     }
@@ -500,6 +506,7 @@ extend BigPoolGuard as Free {
                 }
                 if G_BIG_REFS == 0 {
                     let _ = atomic::add_u64(&mut G_BIG_EPOCH, 1, BIG_MO_RELEASE);
+                    atomic::store_u64(&mut G_BIG_DIRTY, 0, BIG_MO_RELEASE);
                     for s in 0..BIG_SHARDS {
                         sc_runtime::sc_rt_spin_lock(&mut G_BIG_SHARDS[s].lock);
                         let nc = G_BIG_SHARDS[s].nchunks;
@@ -1445,8 +1452,8 @@ pub(package) struct Terms {
     ix_ctrl: Vector<u8>,
     ix_vals: Vector<u32>,
     ix_len: usize,
-    true_id: u32,
-    false_id: u32,
+    pub(package) true_id: u32,
+    pub(package) false_id: u32,
     pub(package) args: Vector<u32>,
     pub(package) nvars: u32,
     // Per term bitflags: bit 0 = bitty (bit/shift/cast/div/rem/ord/float/nonlinear mul),
@@ -1574,12 +1581,16 @@ extend Terms {
         self.nvars = 0;
         vec_decommit_keep(&mut self.bitty, 65536, 4 * 1024 * 1024);
         self.big_seen = false;
-        if self.choices.len() > 4096 {
-            self.choices = Map::<u32, (u32, u32, u32)>::new();
-        } else {
-            self.choices.clear();
+        if self.choices.len() != 0 {
+            if self.choices.len() > 4096 {
+                self.choices = Map::<u32, (u32, u32, u32)>::new();
+            } else {
+                self.choices.clear();
+            }
         }
-        self.shapes.clear_keeping(4096);
+        if self.shapes.len() != 0 {
+            self.shapes.clear_keeping(4096);
+        }
         vec_decommit_keep(&mut self.lf, KEEP_BYTES, VA_CAP);
         vec_decommit_keep(&mut self.forms, KEEP_BYTES, VA_CAP);
         vec_decommit_keep(&mut self.fa, 65536, 4 * 1024 * 1024);
@@ -4666,7 +4677,7 @@ const fn scale(c: Num, v: Num) Option<Num> {
 }
 
 // `k + c * v`, into `k`; false past B bits.
-fn add_product(k: &mut Num, c: Num, v: Num) bool {
+pub(package) fn add_product(k: &mut Num, c: Num, v: Num) bool {
     if let Some(p) = scale(c, v) {
         if let Some(r) = ck(k.checked_add(&p)) {
             *k = r;

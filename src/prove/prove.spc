@@ -44,6 +44,7 @@ import build_system::manifest as bman;
 import utils::errors as diag;
 import utils::diag_codes as dc;
 import prove::terms as *;
+import prove::path_facts as *;
 import prove::solver as *;
 import typechecker::render as rnd;
 
@@ -660,16 +661,6 @@ struct FactSets {
 }
 
 extend FactSets {
-    const fn new() FactSets {
-        return FactSets {
-            head: Map::<u32, u32>::new(),
-            next: Vector::<u32>::new(),
-            off: Vector::<u32>::new(),
-            len: Vector::<u32>::new(),
-            pool: Vector::<u32>::new(),
-        };
-    }
-
     fn has_subset(self: &Self, key: u32, sup: &Vector<u32>) bool {
         if let Some(h) = self.head.get(&key) {
             let mut cur = *h;
@@ -1066,6 +1057,9 @@ fn push_uniq<T: Eq>(v: &mut Vector<T>, x: T) {
 // Clear a Map, dropping its backing table when the body that just finished filled it past `max_len`.
 // (`Map::clear` retains large tables whenever `cap <= 8 * len` at clear time.)
 fn reset_map<K: Hash + Eq, V>(m: &mut Map<K, V>, max_len: usize) {
+    if m.len() == 0 {
+        return;
+    }
     if m.len() > max_len * 4 {
         *m = Map::<K, V>::new();
     } else {
@@ -1094,6 +1088,73 @@ const TF_FR_DONE: u32 = 1u32 << 16;
 const TF_DERIVED: u32 = 1u32 << 17;
 const TF_LATE: u32 = 1u32 << 18;
 const TF_OV_DEFD: u32 = 1u32 << 19;
+const TF_SPEC_TOTAL: u32 = 1u32 << 20;
+
+// Deferred pure `spec fn` unfolding record captured for on-demand WHNF unfolding.
+struct LazySpec {
+    r: u32,
+    callee: DefId,
+    args_st: u32,
+    args_n: u32,
+    binds_st: u32,
+    binds_n: u32,
+    mem: u32,
+    unfold_at: u8,
+    eager_ok: bool,
+}
+
+// Compact compiled 1-step WHNF expression template node, persisted across bodies per worker.
+const TMPL_PARAM: u8 = 0;
+const TMPL_INT: u8 = 1;
+const TMPL_BOOL: u8 = 2;
+const TMPL_ADD: u8 = 3;
+const TMPL_SUB: u8 = 4;
+const TMPL_MUL: u8 = 5;
+const TMPL_NEG: u8 = 6;
+const TMPL_EQ: u8 = 7;
+const TMPL_NE: u8 = 8;
+const TMPL_LT: u8 = 9;
+const TMPL_LE: u8 = 10;
+const TMPL_NOT: u8 = 11;
+const TMPL_AND: u8 = 12;
+const TMPL_OR: u8 = 13;
+const TMPL_CALL: u8 = 14;
+
+struct TmplNode {
+    op: u8,
+    sg: bool,
+    w: u16,
+    a: u32,
+    b: u32,
+    k: u64,
+}
+
+struct SpecTmpl {
+    arity: u8,
+    leaves_st: u32,
+    leaves_n: u32,
+}
+
+// Cached descriptor for pure, non-generic, non-interface, non-opaque, integer-only `spec fn`s.
+struct PureCallee {
+    key: u64,
+    rw: u16,
+    rsg: bool,
+    is_rec: bool,
+    arity: u8,
+}
+
+// Compiled template for pure, non-generic, scalar-parameter lemmas and pure recursive `spec fn`s.
+struct PureLemma {
+    arity: u8,
+    has_dec: bool,
+    ends: bool,
+    is_spec: bool,
+    dec_node: u32,
+    ens_st: u32,
+    ens_n: u32,
+    scc_id: u32,
+}
 
 // Dense epoch-stamped term walker: O(1) mark check, zero per-walk Map/Vector allocations.
 struct TermMark {
@@ -2343,6 +2404,45 @@ struct Prover {
     op_peers_vals: Vector<u32>,
     op_const_pool: Vector<Vector<(Num, u32)>>,
     seqeqs: Vector<u32>, // each equality of sequences `seq_ext` made: the equality, then its two sides
+    // Incremental trail-based path e-graph, interval/difference bounds, and lazy WHNF caches.
+    pf: PathFacts,
+    lazy_spec: HashU32U32,
+    lazy_specs: Vector<LazySpec>,
+    lazy_args: Vector<u32>,
+    lazy_binds: Vector<u64>,
+    lazy_eager_n: u32,
+    eager_lazy: bool,
+    key_to_def: Map<u64, DefId>,
+    spec_tmpls: Map<u64, u32>,
+    spec_tmpl_list: Vector<SpecTmpl>,
+    tmpl_leaves: Vector<u64>,
+    tmpl_nodes: Vector<TmplNode>,
+    tmpl_args: Vector<u32>,
+    pure_callee: Map<u64, PureCallee>,
+    pure_lemmas: Map<u64, u32>,
+    pure_lemma_list: Vector<PureLemma>,
+    pure_lemma_ens: Vector<u32>,
+    // Per-body scratch buffers and obligation-free `ensures` memo.
+    gbits_buf: Vector<u64>,
+    sbits_buf: Vector<u64>,
+    ob_count: u32,
+    ens_memo_si: Vector<u32>,
+    ens_memo_f: Vector<u32>,
+    ens_memo_mem: Vector<u32>,
+    ens_memo_st: Vector<u32>,
+    ens_memo_args: Vector<u32>,
+    conv_out: Vector<LinTerm>,
+    conv_vis: Vector<u32>,
+    wnf_memo: HashU32U32,
+    wnf_gen: u32,
+    conv_memo: HashU64U32,
+    conv_gen: u32,
+    lwnf_map: HashU32U32,
+    lwnf_gen: u32,
+    lwnf_k: Vector<Num>,
+    lwnf_st: Vector<u32>,
+    lwnf_len: Vector<u32>,
+    lwnf_pool: Vector<LinTerm>,
     seqwit: Map<u32, u32>, // each equality of sequences no goal named yet: its witness (`goal_witnesses`)
     seq_inst: bool, // `instantiate` adds the elements' equalities of the equalities of sequences (`holds_in`)
     ends_memo: Map<u64, bool>, // `ends` of each function asked since `take_reads`
@@ -3171,6 +3271,43 @@ extend Prover {
             op_peers_ix: HashU64U32::new(),
             op_peers_vals: Vector::<u32>::new(),
             op_const_pool: Vector::<Vector<(Num, u32)>>::new(),
+            pf: PathFacts::new(),
+            lazy_spec: HashU32U32::new(),
+            lazy_specs: Vector::<LazySpec>::new(),
+            lazy_args: Vector::<u32>::new(),
+            lazy_binds: Vector::<u64>::new(),
+            lazy_eager_n: 0,
+            eager_lazy: false,
+            key_to_def: Map::<u64, DefId>::new(),
+            spec_tmpls: Map::<u64, u32>::new(),
+            spec_tmpl_list: Vector::<SpecTmpl>::new(),
+            tmpl_leaves: Vector::<u64>::new(),
+            tmpl_nodes: Vector::<TmplNode>::new(),
+            tmpl_args: Vector::<u32>::new(),
+            pure_callee: Map::<u64, PureCallee>::new(),
+            pure_lemmas: Map::<u64, u32>::new(),
+            pure_lemma_list: Vector::<PureLemma>::new(),
+            pure_lemma_ens: Vector::<u32>::new(),
+            gbits_buf: Vector::<u64>::new(),
+            sbits_buf: Vector::<u64>::new(),
+            ob_count: 0,
+            ens_memo_si: Vector::<u32>::new(),
+            ens_memo_f: Vector::<u32>::new(),
+            ens_memo_mem: Vector::<u32>::new(),
+            ens_memo_st: Vector::<u32>::new(),
+            ens_memo_args: Vector::<u32>::new(),
+            conv_out: Vector::<LinTerm>::new(),
+            conv_vis: Vector::<u32>::new(),
+            wnf_memo: HashU32U32::new(),
+            wnf_gen: 0,
+            conv_memo: HashU64U32::new(),
+            conv_gen: 0,
+            lwnf_map: HashU32U32::new(),
+            lwnf_gen: 0,
+            lwnf_k: Vector::<Num>::new(),
+            lwnf_st: Vector::<u32>::new(),
+            lwnf_len: Vector::<u32>::new(),
+            lwnf_pool: Vector::<LinTerm>::new(),
             dest_tmp: NONE,
             me: NONE,
             owner: DefId { module: 0, node: NODE_NONE },
@@ -6598,6 +6735,10 @@ extend Prover {
     fn drv_scan(self: &mut Self, b: &ir::CoreBody) {
         let n = b.locals_len();
         self.drv.clear_copy();
+        if self.inv_locs.len() == 0 && self.inv_end == NONE {
+            self.drv.resize_default(n);
+            return;
+        }
         let mut flows = Vector::<bool>::with_capacity(n);
         let mut holds = Vector::<bool>::with_capacity(n);
         for l in 0..n {
@@ -7542,6 +7683,12 @@ extend Prover {
     // At a return of body `b`: its results and its `&mut` parameters' values satisfy their invariants, and
     // the blocks they and the `ensures` clauses give the caller are distinct (the caller assumes it).
     fn inv_return(self: &mut Self, b: &ir::CoreBody, path: &Path, sp: tok::Span) {
+        if self.held_all.len() == 0 && self.slot_ty.len() == 0 && self.ent_ref.len() == 0 && self.qclo.len() == 0 && self.inv_locs.len() == 0 && self.inv_end == NONE && !self.has_inv_term && self.ov == 0 && (b.returns == 0 || self.ty_of(
+            b.module,
+            b.local(0).ty,
+        ).0 != W_OTHER) {
+            return;
+        }
         let mut ats = self.take_u32(); // atom, claim guard, source
         let mut facts = self.take_u32(); // the facts that give the caller blocks or units
         facts.extend_copy(&path.ens);
@@ -11708,6 +11855,9 @@ extend Prover {
         ) {
             return true;
         }
+        if self.lazy_eager_n != 0 {
+            self.materialize_eager_lazy();
+        }
         if self.sv.steps >= self.sv.limit {
             return false;
         }
@@ -11757,6 +11907,91 @@ extend Prover {
         return ok;
     }
 
+    // Whether equality goal `g_a == g_b` names a defined call that does not appear anywhere in `pc0`:
+    // the def-free heuristic stages cannot unfold it, so jumping straight to pruned single-side
+    // unfolding skips wasted solver calls.
+    fn eq_needs_unfold(self: &mut Self, pc0: &Vector<u32>, g_a: u32, g_b: u32) bool {
+        if self.defs.len() == 0 || self.qclo.len() != 0 || self.soft_check_k != 0 || self.noinv {
+            return false;
+        }
+        let da = self.tm.ref_at(g_a).op == T_CALL && self.def_of.contains_key(&g_a);
+        let db = self.tm.ref_at(g_b).op == T_CALL && self.def_of.contains_key(&g_b);
+        if !da && !db {
+            return false;
+        }
+        let w = unsafe &mut *self.tw1.get();
+        w.reset_epoch(self.tm.ts.len());
+        w.stack.extend_copy(pc0);
+        let mut left = (LIN_MAX * 4) as usize;
+        for _k in 0..LIN_MAX * 4 {
+            let t = w.step(&mut left);
+            if t == NONE {
+                break;
+            }
+            w.push_ops(&self.tm, t);
+        }
+        if left == 0 && w.stack.len() != 0 {
+            return false;
+        }
+        return da && !w.has(g_a) || db && !w.has(g_b);
+    }
+
+    // Prune disjunctions refuted by `self.pf` and drop conjuncts already entailed by `self.pf`.
+    fn prune_def_pf(self: &mut Self, f: u32, depth: u32) u32 {
+        let x = self.tm.at(f);
+        if depth >= PRUNE_DEPTH || x.op != T_OR && x.op != T_AND {
+            return f;
+        }
+        let a = self.prune_def_pf(x.a, depth + 1);
+        let b = self.prune_def_pf(x.b, depth + 1);
+        if x.op == T_AND {
+            if self.pf.entails(&self.tm, a) {
+                return b;
+            }
+            if self.pf.entails(&self.tm, b) {
+                return a;
+            }
+            return pick(a == x.a && b == x.b, f, self.tm.and(a, b));
+        }
+        if self.pf.refutes(&self.tm, a) {
+            return b;
+        }
+        if self.pf.refutes(&self.tm, b) {
+            return a;
+        }
+        return pick(a == x.a && b == x.b, f, self.tm.or(a, b));
+    }
+
+    // Try each side of equality `g_a == g_b` with its definition pruned by `pc0` (via `PathFacts`
+    // and `StatedIx`) before expanding all definitions.
+    fn try_eq_sides(self: &mut Self, pc0: &Vector<u32>, goal: u32, g_a: u32, g_b: u32) bool {
+        let mut base = replace(&mut self.six, StatedIx::new());
+        let mut base_ready = false;
+        let mut ok = false;
+        self.pf.sync(&self.tm, pc0);
+        for side in [g_a, g_b] {
+            if let Some(d) = self.def_of.get(&side) {
+                let di = *d;
+                if !base_ready {
+                    self.fill_stated_ix(pc0, pc0.len(), &mut base);
+                    base_ready = true;
+                }
+                let df0 = self.prune_def(&base, self.defs[di as usize], 0);
+                let df = self.prune_def_pf(df0, 0);
+                let mut one = self.take_u32();
+                one.extend_copy(pc0);
+                one.push(df);
+                ok = self.capped(&one, goal);
+                self.put_u32(one);
+                if ok {
+                    break;
+                }
+            }
+        }
+        self.six = base;
+        return ok;
+    }
+
     fn holds_in_body(
         self: &mut Self,
         pc0: &Vector<u32>,
@@ -11768,34 +12003,44 @@ extend Prover {
         core: &mut Vector<u32>,
         withdefs: &mut Vector<u32>,
     ) bool {
-        self.late_facts(goal, pc0, own, core);
-        if core.len() != 0 && core.len() < own.len() && self.capped_at(core, goal, OWN_STEPS) {
-            return true;
+        let mut tried_sides = false;
+        let skip_def_free = g_op == T_EQ && self.eq_needs_unfold(pc0, g_a, g_b);
+        if skip_def_free {
+            if self.try_eq_sides(pc0, goal, g_a, g_b) {
+                return true;
+            }
+            tried_sides = true;
         }
-        if own.len() != 0 && self.capped_at(own, goal, OWN_STEPS) {
-            return true;
-        }
-        if own.len() != 0 {
-            let mut near = self.take_u32();
-            self.sharing_into(goal, pc0, &mut near);
-            let n0 = near.len();
-            if n0 != 0 && n0 < pc0.len() {
-                if self.capped_at(&near, goal, OWN_STEPS) {
-                    self.put_u32(near);
-                    return true;
-                }
-                for j in 0..own.len() {
-                    if !near.contains(&own[j]) {
-                        near.push(own[j]);
+        if !skip_def_free {
+            self.late_facts(goal, pc0, own, core);
+            if core.len() != 0 && core.len() < own.len() && self.capped_at(core, goal, OWN_STEPS) {
+                return true;
+            }
+            if own.len() != 0 && self.capped_at(own, goal, OWN_STEPS) {
+                return true;
+            }
+            if own.len() != 0 {
+                let mut near = self.take_u32();
+                self.sharing_into(goal, pc0, &mut near);
+                let n0 = near.len();
+                if n0 != 0 && n0 < pc0.len() {
+                    if self.capped_at(&near, goal, OWN_STEPS) {
+                        self.put_u32(near);
+                        return true;
                     }
+                    for j in 0..own.len() {
+                        if !near.contains(&own[j]) {
+                            near.push(own[j]);
+                        }
+                    }
+                    let ok = self.capped_at(&near, goal, OWN_STEPS);
+                    self.put_u32(near);
+                    if ok {
+                        return true;
+                    }
+                } else {
+                    self.put_u32(near);
                 }
-                let ok = self.capped_at(&near, goal, OWN_STEPS);
-                self.put_u32(near);
-                if ok {
-                    return true;
-                }
-            } else {
-                self.put_u32(near);
             }
         }
         // A call goal with the predicates the path states on its arguments and the definitions of both:
@@ -11890,9 +12135,11 @@ extend Prover {
                 }
             }
         }
-        let none = Vector::<u32>::new();
-        if pc0.len() > 2 && self.sv.implies(&self.tm, &none, goal, false) {
-            return true;
+        if !skip_def_free {
+            let none = Vector::<u32>::new();
+            if pc0.len() > 2 && self.sv.implies(&self.tm, &none, goal, false) {
+                return true;
+            }
         }
         // The path's bounds that name an unknown of the goal, with the definitions of the terms with
         // unknowns they name: a bound (`i < 10`, a length's) proves most range goals, and the large
@@ -11966,7 +12213,7 @@ extend Prover {
         if more {
             // First the path's facts alone: a composition of facts (`a == b`, `b == c`) needs no
             // unfolding, and the definitions only add cases.
-            if self.capped(pc0, goal) {
+            if !skip_def_free && self.capped(pc0, goal) {
                 return true;
             }
             // During the invariant-free stage (`noinv`, already capped at NOINV_STEPS), expand
@@ -11995,22 +12242,9 @@ extend Prover {
             // Then the definitions of the calls the formulas name, without those of the calls the
             // definitions name: a step of a recursion needs the one level, and the levels below only
             // fill the closure.
-            if g_op == T_EQ {
-                // An equality of calls one side's unfolding proves by congruence (`f(x) == g(y)` where `f`
-                // spells `g`): each side's definition alone first, without those of the calls it names,
-                // and without the instances of the quantifiers.
-                for side in [g_a, g_b] {
-                    if let Some(d) = self.def_of.get(&side) {
-                        let df = self.defs[(*d) as usize];
-                        let mut one = self.take_u32();
-                        one.extend_copy(pc0);
-                        one.push(df);
-                        let ok = self.capped(&one, goal);
-                        self.put_u32(one);
-                        if ok {
-                            return true;
-                        }
-                    }
+            if g_op == T_EQ && !tried_sides {
+                if self.try_eq_sides(pc0, goal, g_a, g_b) {
+                    return true;
                 }
             }
             if self.qclo.len() == 0 {
@@ -12175,6 +12409,9 @@ extend Prover {
         let mut n: usize = 0;
         for j in 0..pc.len() {
             n += self.tflag(pc[j], TF_DERIVED) as usize;
+        }
+        if skip_def_free {
+            self.late_facts(goal, pc0, own, core);
         }
         // A goal of bit operations: their bits decide it, where their facts add only cases. The theories
         // still try each branch first (`Solver::lemma_with`).
@@ -14762,6 +14999,7 @@ extend Prover {
     // Core obligation check: returns `Some(example)` only when the obligation fails and needs reporting.
     // `msg` names the obligation where the proof spends its budget on it (`note_over`).
     fn oblige_core(self: &mut Self, pc: &Vector<u32>, goal0: u32, key: u64, sp: tok::Span, msg: str) Option<String> {
+        self.ob_count = self.ob_count.wrapping_add(1);
         self.ob_proved = false;
         if self.in_static && self.chain_depth == 0 || self.over || self.quiet || self.failed.contains_key(&key) || self.refining && !self.refine_all && key >> 56 != OB_REFINE {
             return None;
@@ -14789,6 +15027,22 @@ extend Prover {
                 self.ob_proved = true;
                 return None;
             }
+        }
+        // Incremental path e-graph, difference/interval bounds, and lazy memoized WHNF conversion.
+        // Run before `holds` while the body is not in a heavy SMT/bitvector search (`self.sv.steps < 2048`)
+        // so spec/Peano/DAG/bounds bodies avoid SAT/SMT completely without starving `self.sv.kn` of
+        // cross-obligation learned lemmas in heavy SMT/bitvector bodies; fall back to `pf_proves`
+        // after `holds` if `self.sv.steps >= 2048` and `holds` did not prove the goal.
+        let tried_pf = self.sv.steps < 2048;
+        if tried_pf && self.pf_proves(pc, goal) {
+            if self.seqwit.len() != 0 {
+                self.goal_witnesses(goal);
+            }
+            self.ob_proved = true;
+            return None;
+        }
+        if self.lazy_eager_n != 0 {
+            self.materialize_eager_lazy();
         }
         self.sv.gave_up = false;
         self.refuted_goal = false;
@@ -14876,6 +15130,12 @@ extend Prover {
             }
             return None;
         }
+        if !ok && !tried_pf && self.pf_proves(pc, goal) {
+            if self.seqwit.len() != 0 {
+                self.goal_witnesses(goal);
+            }
+            ok = true;
+        }
         if ok {
             if !have_sorted {
                 self.sorted_pc.clear_copy();
@@ -14897,6 +15157,1491 @@ extend Prover {
             return None;
         }
         return Some(example);
+    }
+
+    // Lazily unfold a deferred pure non-opaque `spec fn` call `r` on demand.
+    fn unfold_lazy(self: &mut Self, r: u32) {
+        if self.tflag(r, TF_DEFINED) || self.def_walk || self.unfold != 0 {
+            return;
+        }
+        let idx = switch self.lazy_spec.get(&r) {
+            Some(v) => *v,
+            None => {
+                return;
+            },
+        };
+        let ls = self.lazy_specs[idx as usize];
+        if self.eager_lazy && ls.unfold_at as u32 >= NEST_MAX {
+            return;
+        }
+        let mut args = self.take_u32();
+        for j in ls.args_st..ls.args_st + ls.args_n {
+            args.push(self.lazy_args[j as usize]);
+        }
+        let mut nb = self.take_u64();
+        for j in ls.binds_st..ls.binds_st + ls.binds_n {
+            nb.push(self.lazy_binds[j as usize]);
+        }
+        let mut st = self.take_u32();
+        st.push(ls.mem);
+        let ck = ls.callee.module as u64 << 32 | ls.callee.node as u64;
+        let outer = replace(&mut self.subst, nb);
+        let old_unf = replace(&mut self.unfolding, Vector::<u64>::new());
+        self.unfolding.push(ck);
+        let old_u = replace(&mut self.unfold, ls.unfold_at);
+        let eu = replace(&mut self.eq_unf, false);
+        let cd = replace(&mut self.closed_def, false);
+        let qt = replace(&mut self.quiet, true);
+        self.define(r, ls.callee, &args, &st, false);
+        self.pf.ensure_cap(&self.tm);
+        self.quiet = qt;
+        self.closed_def = cd;
+        self.eq_unf = eu;
+        self.unfold = old_u;
+        self.unfolding = old_unf;
+        let used = replace(&mut self.subst, outer);
+        self.put_u64(used);
+        self.put_u32(st);
+        self.put_u32(args);
+    }
+
+    // Materialize all deferred `eager_ok` spec definitions when falling back from `pf_proves` to `holds`/`Solver`.
+    fn materialize_eager_lazy(self: &mut Self) {
+        if self.lazy_eager_n == 0 || self.def_walk || self.unfold != 0 {
+            return;
+        }
+        let old_el = replace(&mut self.eager_lazy, true);
+        self.lazy_eager_n = 0;
+        let mut i: usize = 0;
+        while i < self.lazy_specs.len() {
+            let ls = self.lazy_specs[i];
+            i += 1;
+            if ls.eager_ok && !self.tflag(ls.r, TF_DEFINED) {
+                self.unfold_lazy(ls.r);
+            }
+        }
+        self.eager_lazy = old_el;
+    }
+
+    // Evaluate a spec leaf path guard under `self.pf`, unfolding `T_CALL` operands of integer
+    // comparisons one step when needed (e.g. `padd(a, b) == 0` when `padd(a, b) -> 1 + ... >= 1`).
+    // Returns 0 = unknown, 1 = refuted, 2 = entailed.
+    fn pf_path_status(self: &mut Self, path: u32, depth: u32) u8 {
+        if self.tm.is_true(path) || self.pf.entails(&self.tm, path) {
+            return 2;
+        }
+        if self.tm.is_false(path) || self.pf.refutes(&self.tm, path) {
+            return 1;
+        }
+        if depth >= 3 {
+            return 0;
+        }
+        let x = self.tm.at(path);
+        if x.op == T_NOT {
+            let s = self.pf_path_status(x.a, depth + 1);
+            return if s == 2 {
+                1u8
+            } else if s == 1 {
+                2u8
+            } else {
+                0u8
+            };
+        }
+        if x.op == T_AND {
+            let sa = self.pf_path_status(x.a, depth + 1);
+            if sa == 1 {
+                return 1;
+            }
+            let sb = self.pf_path_status(x.b, depth + 1);
+            if sb == 1 {
+                return 1;
+            }
+            return if sa == 2 && sb == 2 {
+                2u8
+            } else {
+                0u8
+            };
+        }
+        if x.op == T_OR {
+            let sa = self.pf_path_status(x.a, depth + 1);
+            if sa == 2 {
+                return 2;
+            }
+            let sb = self.pf_path_status(x.b, depth + 1);
+            if sb == 2 {
+                return 2;
+            }
+            return if sa == 1 && sb == 1 {
+                1u8
+            } else {
+                0u8
+            };
+        }
+        if (x.op == T_EQ || x.op == T_NE || x.op == T_LT || x.op == T_LE) && self.tm.is_int(x.a) && self.tm.is_int(x.b) {
+            let mut la = x.a;
+            let mut lb = x.b;
+            if self.tm.ref_at(la).op == T_CALL {
+                let w = self.wnf_one_at(la, depth + 1);
+                if w != NONE {
+                    la = w;
+                }
+            }
+            if self.tm.ref_at(lb).op == T_CALL {
+                let w = self.wnf_one_at(lb, depth + 1);
+                if w != NONE {
+                    lb = w;
+                }
+            }
+            if la != x.a || lb != x.b {
+                if x.op == T_EQ || x.op == T_NE {
+                    let eq_yes = self.pf.entails_lin_eq(&self.tm, la, lb);
+                    let eq_no = !eq_yes && (self.pf.entails_le(&self.tm, la, lb, 1) || self.pf.entails_le(
+                        &self.tm,
+                        lb,
+                        la,
+                        1,
+                    ));
+                    if eq_yes {
+                        return if x.op == T_EQ {
+                            2u8
+                        } else {
+                            1u8
+                        };
+                    }
+                    if eq_no {
+                        return if x.op == T_EQ {
+                            1u8
+                        } else {
+                            2u8
+                        };
+                    }
+                } else if x.op == T_LT {
+                    if self.pf.entails_le(&self.tm, la, lb, 1) {
+                        return 2;
+                    }
+                    if self.pf.entails_le(&self.tm, lb, la, 0) {
+                        return 1;
+                    }
+                } else {
+                    if self.pf.entails_le(&self.tm, la, lb, 0) {
+                        return 2;
+                    }
+                    if self.pf.entails_le(&self.tm, lb, la, 1) {
+                        return 1;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    // Serialize a pure term `t` (over symbolic params `vargs`) into persistent `tmpl_nodes`.
+    // Returns `NONE` if `t` uses any unsupported op, non-inline call key, or free variable.
+    fn tmpl_encode(self: &mut Self, t: u32, vargs: []u32, depth: u32) u32 {
+        if t == NONE || depth >= 32 {
+            return NONE;
+        }
+        let x = self.tm.at(t);
+        if x.op == T_VAR {
+            for j in 0..vargs.len {
+                if vargs[j] == t {
+                    let id = self.tmpl_nodes.len() as u32;
+                    self.tmpl_nodes.push(TmplNode { op: TMPL_PARAM, sg: x.sg, w: x.w, a: j as u32, b: 0, k: 0 });
+                    return id;
+                }
+            }
+            return NONE;
+        }
+        if x.op == T_INT {
+            let kn = self.tm.num(&x);
+            if !fits_i64(&kn) {
+                return NONE;
+            }
+            let id = self.tmpl_nodes.len() as u32;
+            self.tmpl_nodes.push(TmplNode { op: TMPL_INT, sg: x.sg, w: x.w, a: 0, b: 0, k: kn.limb(0) });
+            return id;
+        }
+        if x.op == T_BOOL {
+            let id = self.tmpl_nodes.len() as u32;
+            self.tmpl_nodes.push(
+                TmplNode {
+                    op: TMPL_BOOL,
+                    sg: false,
+                    w: W_BOOL,
+                    a: if self.tm.is_true(t) {
+                        1u32
+                    } else {
+                        0u32
+                    },
+                    b: 0,
+                    k: 0,
+                },
+            );
+            return id;
+        }
+        if x.op == T_NEG || x.op == T_NOT {
+            let a = self.tmpl_encode(x.a, vargs, depth + 1);
+            if a == NONE {
+                return NONE;
+            }
+            let op = if x.op == T_NEG {
+                TMPL_NEG
+            } else {
+                TMPL_NOT
+            };
+            let id = self.tmpl_nodes.len() as u32;
+            self.tmpl_nodes.push(TmplNode { op: op, sg: x.sg, w: x.w, a: a, b: 0, k: 0 });
+            return id;
+        }
+        if x.op == T_ADD || x.op == T_SUB || x.op == T_MUL || x.op == T_EQ || x.op == T_NE || x.op == T_LT || x.op == T_LE || x.op == T_AND || x.op == T_OR {
+            let a = self.tmpl_encode(x.a, vargs, depth + 1);
+            if a == NONE {
+                return NONE;
+            }
+            let b = self.tmpl_encode(x.b, vargs, depth + 1);
+            if b == NONE {
+                return NONE;
+            }
+            let op = if x.op == T_ADD {
+                TMPL_ADD
+            } else if x.op == T_SUB {
+                TMPL_SUB
+            } else if x.op == T_MUL {
+                TMPL_MUL
+            } else if x.op == T_EQ {
+                TMPL_EQ
+            } else if x.op == T_NE {
+                TMPL_NE
+            } else if x.op == T_LT {
+                TMPL_LT
+            } else if x.op == T_LE {
+                TMPL_LE
+            } else if x.op == T_AND {
+                TMPL_AND
+            } else {
+                TMPL_OR
+            };
+            let id = self.tmpl_nodes.len() as u32;
+            self.tmpl_nodes.push(TmplNode { op: op, sg: x.sg, w: x.w, a: a, b: b, k: 0 });
+            return id;
+        }
+        if x.op == T_CALL && x.b <= 8 {
+            let kn = self.tm.num(&x);
+            if !kn.is_inline() || kn.is_negative() {
+                return NONE;
+            }
+            let mut enc: [u32; 8] = [0; 8];
+            for j in 0..x.b {
+                let c = self.tmpl_encode(self.tm.args[(x.a + j) as usize], vargs, depth + 1);
+                if c == NONE {
+                    return NONE;
+                }
+                enc[j as usize] = c;
+            }
+            let st = self.tmpl_args.len() as u32;
+            for j in 0..x.b {
+                self.tmpl_args.push(enc[j as usize]);
+            }
+            let id = self.tmpl_nodes.len() as u32;
+            self.tmpl_nodes.push(TmplNode { op: TMPL_CALL, sg: x.sg, w: x.w, a: st, b: x.b, k: kn.limb(0) });
+            return id;
+        }
+        return NONE;
+    }
+
+    // Compile a persistent 1-step WHNF template for a pure non-generic integer `spec fn` once per worker.
+    fn compile_spec_tmpl(self: &mut Self, call_key: u64) u32 {
+        if let Some(v) = self.spec_tmpls.get(&call_key) {
+            return *v;
+        }
+        let callee = switch self.key_to_def.get(&call_key) {
+            Some(d) => *d,
+            None => {
+                self.spec_tmpls.insert(call_key, NONE);
+                return NONE;
+            },
+        };
+        let cbp = self.kept(callee);
+        if cbp == null || self.has_clause(callee, CT_REQUIRES) {
+            self.spec_tmpls.insert(call_key, NONE);
+            return NONE;
+        }
+        let cb = unsafe &*cbp;
+        if cb.returns != 1 || cb.args > 8 {
+            self.spec_tmpls.insert(call_key, NONE);
+            return NONE;
+        }
+        let (rw, rsg) = self.ty_of(callee.module, cb.local(0).ty);
+        if rw == W_OTHER || rw == W_BOOL {
+            self.spec_tmpls.insert(call_key, NONE);
+            return NONE;
+        }
+        let mut vargs = self.take_u32();
+        for j in 0..cb.args {
+            let ty = cb.local(cb.returns + j).ty;
+            if self.ast_of(callee.module).type_at(ty).kind == TypeKind::TYPE_REFERENCE {
+                self.put_u32(vargs);
+                self.spec_tmpls.insert(call_key, NONE);
+                return NONE;
+            }
+            let (pw, psg) = self.ty_of(callee.module, ty);
+            if pw == W_OTHER || pw == W_BOOL {
+                self.put_u32(vargs);
+                self.spec_tmpls.insert(call_key, NONE);
+                return NONE;
+            }
+            vargs.push(self.tm.var(pw, psg));
+        }
+        let dummy = self.tm.var(rw, rsg);
+        let mut st = self.take_u32();
+        st.push(self.tm.int(Num::zero(), 64, false));
+        let ck = callee.module as u64 << 32 | callee.node as u64;
+        let outer = replace(&mut self.subst, Vector::<u64>::new());
+        let old_unf = replace(&mut self.unfolding, Vector::<u64>::new());
+        self.unfolding.push(ck);
+        let old_el = replace(&mut self.eager_lazy, false);
+        let eu = replace(&mut self.eq_unf, false);
+        let cd = replace(&mut self.closed_def, false);
+        let qt = replace(&mut self.quiet, true);
+        self.define(dummy, callee, &vargs, &st, false);
+        self.quiet = qt;
+        self.closed_def = cd;
+        self.eq_unf = eu;
+        self.eager_lazy = old_el;
+        self.unfolding = old_unf;
+        self.subst = outer;
+        self.put_u32(st);
+        let mut out_idx = NONE;
+        let nodes0 = self.tmpl_nodes.len();
+        let args0 = self.tmpl_args.len();
+        let leaves0 = self.tmpl_leaves.len();
+        if self.tflag(dummy, TF_SPEC_TOTAL) {
+            if let Some(e) = self.spec_leaves.get(&dummy) {
+                let (sp, n) = (*e >> 32, *e & 0xFFFFFFFFu64);
+                if n >= 1 && n <= 8 {
+                    let mut ok = true;
+                    for j in sp..sp + n {
+                        let l = self.spec_pool[j as usize];
+                        let (path, val) = ((l >> 32) as u32, (l & 0xFFFFFFFFu64) as u32);
+                        let gp = self.tmpl_encode(path, &vargs, 0);
+                        let gv = self.tmpl_encode(val, &vargs, 0);
+                        if gp == NONE || gv == NONE {
+                            ok = false;
+                            break;
+                        }
+                        self.tmpl_leaves.push(gp as u64 << 32 | gv as u64);
+                    }
+                    if ok {
+                        out_idx = self.spec_tmpl_list.len() as u32;
+                        self.spec_tmpl_list.push(
+                            SpecTmpl { arity: cb.args as u8, leaves_st: leaves0 as u32, leaves_n: n as u32 },
+                        );
+                    } else {
+                        self.tmpl_nodes.truncate_copy(nodes0);
+                        self.tmpl_args.truncate_copy(args0);
+                        self.tmpl_leaves.truncate_copy(leaves0);
+                    }
+                }
+            }
+        }
+        self.put_u32(vargs);
+        self.spec_tmpls.insert(call_key, out_idx);
+        return out_idx;
+    }
+
+    // Instantiate a compiled `TmplNode` over a slice of argument terms `xs`.
+    // When `record_lazy` is true (lemma `ensures` instantiation), registers any pure `TMPL_CALL`
+    // in `self.lazy_spec` so fallback to `holds`/`Solver` stays 100% complete.
+    fn tmpl_eval_slice(self: &mut Self, ni: u32, xs: []u32, record_lazy: bool, mem: u32, depth: u32) u32 {
+        if depth >= 32 {
+            return NONE;
+        }
+        let n = self.tmpl_nodes[ni as usize];
+        if n.op == TMPL_PARAM {
+            return xs[n.a as usize];
+        }
+        if n.op == TMPL_INT {
+            return self.tm.int(Num::from_i64(n.k as i64), n.w, n.sg);
+        }
+        if n.op == TMPL_BOOL {
+            return self.tm.boolean(n.a != 0);
+        }
+        if n.op == TMPL_NEG {
+            let a = self.tmpl_eval_slice(n.a, xs, record_lazy, mem, depth + 1);
+            return if a == NONE {
+                NONE
+            } else {
+                self.tm.unary(T_NEG, a, n.w, n.sg)
+            };
+        }
+        if n.op == TMPL_NOT {
+            let a = self.tmpl_eval_slice(n.a, xs, record_lazy, mem, depth + 1);
+            return if a == NONE {
+                NONE
+            } else {
+                self.tm.not(a)
+            };
+        }
+        if n.op == TMPL_ADD || n.op == TMPL_SUB || n.op == TMPL_MUL {
+            let a = self.tmpl_eval_slice(n.a, xs, record_lazy, mem, depth + 1);
+            let b = self.tmpl_eval_slice(n.b, xs, record_lazy, mem, depth + 1);
+            if a == NONE || b == NONE {
+                return NONE;
+            }
+            let op = if n.op == TMPL_ADD {
+                T_ADD
+            } else if n.op == TMPL_SUB {
+                T_SUB
+            } else {
+                T_MUL
+            };
+            return self.tm.arith(op, a, b, n.w, n.sg);
+        }
+        if n.op == TMPL_EQ || n.op == TMPL_NE || n.op == TMPL_LT || n.op == TMPL_LE {
+            let a = self.tmpl_eval_slice(n.a, xs, record_lazy, mem, depth + 1);
+            let b = self.tmpl_eval_slice(n.b, xs, record_lazy, mem, depth + 1);
+            if a == NONE || b == NONE {
+                return NONE;
+            }
+            let op = if n.op == TMPL_EQ {
+                T_EQ
+            } else if n.op == TMPL_NE {
+                T_NE
+            } else if n.op == TMPL_LT {
+                T_LT
+            } else {
+                T_LE
+            };
+            return self.tm.cmp(op, a, b);
+        }
+        if n.op == TMPL_AND || n.op == TMPL_OR {
+            let a = self.tmpl_eval_slice(n.a, xs, record_lazy, mem, depth + 1);
+            let b = self.tmpl_eval_slice(n.b, xs, record_lazy, mem, depth + 1);
+            if a == NONE || b == NONE {
+                return NONE;
+            }
+            return if n.op == TMPL_AND {
+                self.tm.and(a, b)
+            } else {
+                self.tm.or(a, b)
+            };
+        }
+        if n.op == TMPL_CALL {
+            let mut sub: [u32; 8] = [0; 8];
+            for j in 0..n.b {
+                let cj = self.tmpl_args[(n.a + j) as usize];
+                let v = self.tmpl_eval_slice(cj, xs, record_lazy, mem, depth + 1);
+                if v == NONE {
+                    return NONE;
+                }
+                sub[j as usize] = v;
+            }
+            let r = self.tm.call_s(n.k, sub[0..n.b as usize], n.w, n.sg);
+            if record_lazy && !self.tflag(r, TF_DEFINED) {
+                if let Some(ei) = self.lazy_spec.get(&r) {
+                    let idx = (*ei) as usize;
+                    if !self.lazy_specs[idx].eager_ok {
+                        let mut ls = self.lazy_specs[idx];
+                        ls.eager_ok = true;
+                        ls.unfold_at = 0;
+                        self.lazy_specs.set(idx, ls);
+                        self.lazy_eager_n += 1;
+                    }
+                } else if let Some(dp) = self.key_to_def.get(&n.k) {
+                    let ast = self.lazy_args.len() as u32;
+                    for j in 0..n.b {
+                        self.lazy_args.push(sub[j as usize]);
+                    }
+                    let idx = self.lazy_specs.len() as u32;
+                    self.lazy_specs.push(
+                        LazySpec {
+                            r: r,
+                            callee: *dp,
+                            args_st: ast,
+                            args_n: n.b,
+                            binds_st: self.lazy_binds.len() as u32,
+                            binds_n: 0,
+                            mem: mem,
+                            unfold_at: 0,
+                            eager_ok: true,
+                        },
+                    );
+                    self.lazy_eager_n += 1;
+                    self.lazy_spec.insert(r, idx);
+                }
+            }
+            return r;
+        }
+        return NONE;
+    }
+
+    // Compile a persistent template for a pure non-generic scalar-arg lemma or pure recursive `spec fn` once per worker.
+    fn compile_pure_lemma(self: &mut Self, callee: DefId, ck: u64) u32 {
+        if let Some(v) = self.pure_lemmas.get(&ck) {
+            return *v;
+        }
+        let cbp = self.kept(callee);
+        if cbp == null || self.mentions_owns(callee) {
+            self.pure_lemmas.insert(ck, NONE);
+            return NONE;
+        }
+        let cb = unsafe &*cbp;
+        let lemma = self.is_lemma(callee);
+        if !lemma {
+            // Pure recursive integer `spec fn`: 1 scalar int return, no `@opaque`, no raw reads, no `ensures`.
+            if cb.returns != 1 || cb.args > 8 || cb.contracts.len() == 0 || self.reads_raw(callee) || self.ast_of(
+                callee.module,
+            ).attr_of(callee.node, AttrKind::ATTR_OPAQUE) != null {
+                self.pure_lemmas.insert(ck, NONE);
+                return NONE;
+            }
+            let (rw, _rsg) = self.ty_of(callee.module, cb.local(0).ty);
+            if rw == W_OTHER || rw == W_BOOL || self.ast_of(callee.module).type_at(cb.local(0).ty).kind == TypeKind::TYPE_REFERENCE {
+                self.pure_lemmas.insert(ck, NONE);
+                return NONE;
+            }
+        } else if cb.returns != 0 || cb.args > 8 || cb.contracts.len() == 0 {
+            self.pure_lemmas.insert(ck, NONE);
+            return NONE;
+        }
+        let mut n_ens: u32 = 0;
+        let mut dec_si = NONE;
+        for j in 0..cb.contracts.len() {
+            let s = cb.contracts[j];
+            if s.kind == CT_ENSURES {
+                if !lemma {
+                    self.pure_lemmas.insert(ck, NONE);
+                    return NONE;
+                }
+                n_ens += 1;
+            } else if s.kind == CT_DECREASES && !self.loop_site(cb, j as u32) {
+                if dec_si != NONE {
+                    self.pure_lemmas.insert(ck, NONE);
+                    return NONE;
+                }
+                dec_si = j as u32;
+            } else if s.kind == CT_REQUIRES || s.kind == CT_PANICS || s.kind == CT_PATTERN || s.kind == CT_STATIC {
+                self.pure_lemmas.insert(ck, NONE);
+                return NONE;
+            }
+        }
+        if lemma && (n_ens == 0 || n_ens > 4) || !lemma && dec_si == NONE {
+            self.pure_lemmas.insert(ck, NONE);
+            return NONE;
+        }
+        // Require every `ensures` and `decreases` site to be straight-line (`TM_GOTO`/`TM_CALL`).
+        for j in 0..cb.contracts.len() {
+            let s = cb.contracts[j];
+            if s.kind != CT_ENSURES && (dec_si == NONE || j as u32 != dec_si) {
+                continue;
+            }
+            let mut blk = s.chain;
+            let mut straight = false;
+            for _step in 0..32 {
+                if blk == s.check {
+                    straight = true;
+                    break;
+                }
+                let tm = cb.block(blk).term;
+                if tm.kind == ir::TM_GOTO || tm.kind == ir::TM_CALL {
+                    blk = tm.t0;
+                } else {
+                    break;
+                }
+            }
+            if !straight {
+                self.pure_lemmas.insert(ck, NONE);
+                return NONE;
+            }
+        }
+        let mut frame = self.take_u32();
+        fill(&mut frame, cb.locals_len() + 1);
+        frame.set(cb.locals_len(), self.tm.int(Num::zero(), 64, false));
+        let mut vargs = self.take_u32();
+        for j in 0..cb.args {
+            let ty = cb.local(cb.returns + j).ty;
+            if self.ast_of(callee.module).type_at(ty).kind == TypeKind::TYPE_REFERENCE {
+                self.put_u32(vargs);
+                self.put_u32(frame);
+                self.pure_lemmas.insert(ck, NONE);
+                return NONE;
+            }
+            let (pw, psg) = self.ty_of(callee.module, ty);
+            if pw == W_OTHER || pw == W_BOOL {
+                self.put_u32(vargs);
+                self.put_u32(frame);
+                self.pure_lemmas.insert(ck, NONE);
+                return NONE;
+            }
+            let v = self.tm.var(pw, psg);
+            vargs.push(v);
+            frame.set((cb.returns + j) as usize, v);
+        }
+        let pc0 = Vector::<u32>::new();
+        let none = tok::Span { start: 0, end: 0 };
+        let mut no = self.take_u64();
+        let outer = replace(&mut self.subst, Vector::<u64>::new());
+        let old_el = replace(&mut self.eager_lazy, false);
+        let old_unfold = replace(&mut self.unfold, NEST_MAX);
+        let qt = replace(&mut self.quiet, true);
+        let ob0 = self.ob_count;
+        let q0 = self.qclo.len();
+        let h0 = self.held_all.len();
+        let sw0 = self.seqwit.len();
+        let nodes0 = self.tmpl_nodes.len();
+        let args0 = self.tmpl_args.len();
+        let ens0 = self.pure_lemma_ens.len();
+        let mut ok = true;
+        let mut dec_node = NONE;
+        if dec_si != NONE {
+            no.clear_copy();
+            let (_fd, vd) = self.chain_in(
+                cb,
+                callee.module,
+                cb.contracts[dec_si as usize],
+                &frame,
+                &pc0,
+                true,
+                none,
+                &mut no,
+            );
+            dec_node = self.tmpl_encode(vd, &vargs, 0);
+            if dec_node == NONE {
+                ok = false;
+            }
+        }
+        if ok {
+            for j in 0..cb.contracts.len() {
+                if cb.contracts[j].kind != CT_ENSURES {
+                    continue;
+                }
+                no.clear_copy();
+                let (fe, _ve) = self.chain_in(cb, callee.module, cb.contracts[j], &frame, &pc0, true, none, &mut no);
+                let gn = self.tmpl_encode(fe, &vargs, 0);
+                if gn == NONE {
+                    ok = false;
+                    break;
+                }
+                self.pure_lemma_ens.push(gn);
+            }
+        }
+        if self.ob_count != ob0 || self.qclo.len() != q0 || self.held_all.len() != h0 || self.seqwit.len() != sw0 {
+            ok = false;
+        }
+        self.quiet = qt;
+        self.unfold = old_unfold;
+        self.eager_lazy = old_el;
+        self.subst = outer;
+        self.put_u64(no);
+        self.put_u32(vargs);
+        self.put_u32(frame);
+        let mut out_idx = NONE;
+        if ok {
+            let ci = self.kept_index(callee);
+            let scc_id = if ci != NONE {
+                self.shared().scc[ci as usize]
+            } else {
+                NONE
+            };
+            let ends_ok = dec_si != NONE || self.total(callee) || self.ends(callee, 0);
+            out_idx = self.pure_lemma_list.len() as u32;
+            self.pure_lemma_list.push(
+                PureLemma {
+                    arity: cb.args as u8,
+                    has_dec: dec_si != NONE,
+                    ends: ends_ok,
+                    is_spec: !lemma,
+                    dec_node: dec_node,
+                    ens_st: ens0 as u32,
+                    ens_n: (self.pure_lemma_ens.len() - ens0) as u32,
+                    scc_id: scc_id,
+                },
+            );
+        } else {
+            self.tmpl_nodes.truncate_copy(nodes0);
+            self.tmpl_args.truncate_copy(args0);
+            self.pure_lemma_ens.truncate_copy(ens0);
+        }
+        self.pure_lemmas.insert(ck, out_idx);
+        return out_idx;
+    }
+
+    // Instantiate a template value node over `args_st..args_st + arity` in `self.tm.args`.
+    fn tmpl_eval_val(self: &mut Self, ni: u32, args_st: u32, depth: u32) u32 {
+        if depth >= 32 {
+            return NONE;
+        }
+        let n = self.tmpl_nodes[ni as usize];
+        if n.op == TMPL_PARAM {
+            return self.tm.args[(args_st + n.a) as usize];
+        }
+        if n.op == TMPL_INT {
+            return self.tm.int(Num::from_i64(n.k as i64), n.w, n.sg);
+        }
+        if n.op == TMPL_BOOL {
+            return self.tm.boolean(n.a != 0);
+        }
+        if n.op == TMPL_NEG {
+            let a = self.tmpl_eval_val(n.a, args_st, depth + 1);
+            return if a == NONE {
+                NONE
+            } else {
+                self.tm.unary(T_NEG, a, n.w, n.sg)
+            };
+        }
+        if n.op == TMPL_ADD || n.op == TMPL_SUB || n.op == TMPL_MUL {
+            let a = self.tmpl_eval_val(n.a, args_st, depth + 1);
+            let b = self.tmpl_eval_val(n.b, args_st, depth + 1);
+            if a == NONE || b == NONE {
+                return NONE;
+            }
+            let op = if n.op == TMPL_ADD {
+                T_ADD
+            } else if n.op == TMPL_SUB {
+                T_SUB
+            } else {
+                T_MUL
+            };
+            return self.tm.arith(op, a, b, n.w, n.sg);
+        }
+        if n.op == TMPL_CALL {
+            let mut xs: [u32; 8] = [0; 8];
+            for j in 0..n.b {
+                let cj = self.tmpl_args[(n.a + j) as usize];
+                let v = self.tmpl_eval_val(cj, args_st, depth + 1);
+                if v == NONE {
+                    return NONE;
+                }
+                xs[j as usize] = v;
+            }
+            return self.tm.call_s(n.k, xs[0..n.b as usize], n.w, n.sg);
+        }
+        return NONE;
+    }
+
+    // Evaluate a template path guard directly under `self.pf` without allocating comparison terms.
+    // Returns 0 = unknown, 1 = refuted, 2 = entailed.
+    fn tmpl_eval_guard(self: &mut Self, ni: u32, args_st: u32, depth: u32) u8 {
+        if depth >= 16 {
+            return 0;
+        }
+        let n = self.tmpl_nodes[ni as usize];
+        if n.op == TMPL_BOOL {
+            return if n.a != 0 {
+                2u8
+            } else {
+                1u8
+            };
+        }
+        if n.op == TMPL_NOT {
+            let s = self.tmpl_eval_guard(n.a, args_st, depth + 1);
+            return if s == 2 {
+                1u8
+            } else if s == 1 {
+                2u8
+            } else {
+                0u8
+            };
+        }
+        if n.op == TMPL_AND {
+            let sa = self.tmpl_eval_guard(n.a, args_st, depth + 1);
+            if sa == 1 {
+                return 1;
+            }
+            let sb = self.tmpl_eval_guard(n.b, args_st, depth + 1);
+            if sb == 1 {
+                return 1;
+            }
+            return if sa == 2 && sb == 2 {
+                2u8
+            } else {
+                0u8
+            };
+        }
+        if n.op == TMPL_OR {
+            let sa = self.tmpl_eval_guard(n.a, args_st, depth + 1);
+            if sa == 2 {
+                return 2;
+            }
+            let sb = self.tmpl_eval_guard(n.b, args_st, depth + 1);
+            if sb == 2 {
+                return 2;
+            }
+            return if sa == 1 && sb == 1 {
+                1u8
+            } else {
+                0u8
+            };
+        }
+        if n.op == TMPL_EQ || n.op == TMPL_NE || n.op == TMPL_LT || n.op == TMPL_LE {
+            let mut ea = self.tmpl_eval_val(n.a, args_st, 0);
+            let mut eb = self.tmpl_eval_val(n.b, args_st, 0);
+            if ea == NONE || eb == NONE {
+                return 0;
+            }
+            self.pf.ensure_cap(&self.tm);
+            if n.op == TMPL_EQ || n.op == TMPL_NE {
+                let eq_yes = self.pf.entails_lin_eq(&self.tm, ea, eb);
+                let eq_no = !eq_yes && (self.pf.entails_le(&self.tm, ea, eb, 1) || self.pf.entails_le(
+                    &self.tm,
+                    eb,
+                    ea,
+                    1,
+                ));
+                if eq_yes {
+                    return if n.op == TMPL_EQ {
+                        2u8
+                    } else {
+                        1u8
+                    };
+                }
+                if eq_no {
+                    return if n.op == TMPL_EQ {
+                        1u8
+                    } else {
+                        2u8
+                    };
+                }
+            } else if n.op == TMPL_LT {
+                if self.pf.entails_le(&self.tm, ea, eb, 1) {
+                    return 2;
+                }
+                if self.pf.entails_le(&self.tm, eb, ea, 0) {
+                    return 1;
+                }
+            } else {
+                if self.pf.entails_le(&self.tm, ea, eb, 0) {
+                    return 2;
+                }
+                if self.pf.entails_le(&self.tm, eb, ea, 1) {
+                    return 1;
+                }
+            }
+            // Retry once with 1-step WHNF on `T_CALL` operands (e.g. `padd(a, b) == 0`).
+            if depth < 3 {
+                let mut ch = false;
+                if self.tm.ref_at(ea).op == T_CALL {
+                    let w = self.wnf_one_at(ea, depth + 1);
+                    if w != NONE {
+                        ea = w;
+                        ch = true;
+                    }
+                }
+                if self.tm.ref_at(eb).op == T_CALL {
+                    let w = self.wnf_one_at(eb, depth + 1);
+                    if w != NONE {
+                        eb = w;
+                        ch = true;
+                    }
+                }
+                if ch {
+                    self.pf.ensure_cap(&self.tm);
+                    if n.op == TMPL_EQ || n.op == TMPL_NE {
+                        let eq_yes = self.pf.entails_lin_eq(&self.tm, ea, eb);
+                        let eq_no = !eq_yes && (self.pf.entails_le(&self.tm, ea, eb, 1) || self.pf.entails_le(
+                            &self.tm,
+                            eb,
+                            ea,
+                            1,
+                        ));
+                        if eq_yes {
+                            return if n.op == TMPL_EQ {
+                                2u8
+                            } else {
+                                1u8
+                            };
+                        }
+                        if eq_no {
+                            return if n.op == TMPL_EQ {
+                                1u8
+                            } else {
+                                2u8
+                            };
+                        }
+                    } else if n.op == TMPL_LT {
+                        if self.pf.entails_le(&self.tm, ea, eb, 1) {
+                            return 2;
+                        }
+                        if self.pf.entails_le(&self.tm, eb, ea, 0) {
+                            return 1;
+                        }
+                    } else {
+                        if self.pf.entails_le(&self.tm, ea, eb, 0) {
+                            return 2;
+                        }
+                        if self.pf.entails_le(&self.tm, eb, ea, 1) {
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    // One memoized WHNF step for a `T_CALL` under the current `self.pf` path facts.
+    // Returns `NONE` when `t` cannot reduce uniquely under `self.pf`.
+    fn wnf_one(self: &mut Self, t: u32) u32 {
+        return self.wnf_one_at(t, 0);
+    }
+
+    fn wnf_one_at(self: &mut Self, t: u32, depth: u32) u32 {
+        if self.wnf_gen != self.pf.gen {
+            self.wnf_memo.clear_keeping(4096);
+            self.wnf_gen = self.pf.gen;
+        }
+        if let Some(v) = self.wnf_memo.get(&t) {
+            return *v;
+        }
+        let xt = self.tm.at(t);
+        if xt.op != T_CALL {
+            return NONE;
+        }
+        if let Some(ev) = self.exact.get(&t) {
+            let v = *ev;
+            self.wnf_memo.insert(t, v);
+            return v;
+        }
+        // Fast path: compiled persistent 1-step WHNF template (zero `CoreBody` walk, zero wasted terms on unknown guards).
+        let kn = self.tm.num(&xt);
+        if kn.is_inline() && !kn.is_negative() {
+            let ck = kn.limb(0);
+            let ti = if let Some(v) = self.spec_tmpls.get(&ck) {
+                *v
+            } else if !self.def_walk && self.unfold == 0 && self.key_to_def.contains_key(&ck) {
+                self.compile_spec_tmpl(ck)
+            } else {
+                NONE
+            };
+            if ti != NONE {
+                let tmpl = self.spec_tmpl_list[ti as usize];
+                if tmpl.arity as u32 == xt.b {
+                    let mut res = NONE;
+                    if tmpl.leaves_n == 1 {
+                        let l = self.tmpl_leaves[tmpl.leaves_st as usize];
+                        let (gp, gv) = ((l >> 32) as u32, (l & 0xFFFFFFFFu64) as u32);
+                        if self.tmpl_eval_guard(gp, xt.a, depth) == 2 {
+                            res = self.tmpl_eval_val(gv, xt.a, 0);
+                        }
+                    } else {
+                        let mut live_n: u32 = 0;
+                        let mut live_gv = NONE;
+                        for j in tmpl.leaves_st..tmpl.leaves_st + tmpl.leaves_n {
+                            let l = self.tmpl_leaves[j as usize];
+                            let (gp, gv) = ((l >> 32) as u32, (l & 0xFFFFFFFFu64) as u32);
+                            let st_p = self.tmpl_eval_guard(gp, xt.a, depth);
+                            if st_p == 2 {
+                                live_gv = gv;
+                                live_n = 1;
+                                break;
+                            }
+                            if st_p != 1 {
+                                live_n += 1;
+                                live_gv = gv;
+                            }
+                        }
+                        if live_n == 1 && live_gv != NONE {
+                            res = self.tmpl_eval_val(live_gv, xt.a, 0);
+                        }
+                    }
+                    if res != NONE {
+                        self.pf.ensure_cap(&self.tm);
+                    }
+                    if depth == 0 || res != NONE {
+                        self.wnf_memo.insert(t, res);
+                    }
+                    return res;
+                }
+            }
+        }
+        if !self.spec_leaves.contains_key(&t) && self.lazy_spec.contains_key(&t) && !self.tflag(t, TF_DEFINED) {
+            self.unfold_lazy(t);
+            if let Some(ev) = self.exact.get(&t) {
+                let v = *ev;
+                self.wnf_memo.insert(t, v);
+                return v;
+            }
+        }
+        let mut res = NONE;
+        if self.tflag(t, TF_SPEC_TOTAL) {
+            if let Some(e) = self.spec_leaves.get(&t) {
+                let (st, n) = (*e >> 32, *e & 0xFFFFFFFFu64);
+                if n == 1 {
+                    let l = self.spec_pool[st as usize];
+                    let (path, v) = ((l >> 32) as u32, (l & 0xFFFFFFFFu64) as u32);
+                    if self.pf_path_status(path, depth) == 2 {
+                        res = v;
+                    }
+                } else {
+                    let mut live_n: u32 = 0;
+                    let mut live_v = NONE;
+                    for j in st..st + n {
+                        let l = self.spec_pool[j as usize];
+                        let (path, v) = ((l >> 32) as u32, (l & 0xFFFFFFFFu64) as u32);
+                        let st_p = self.pf_path_status(path, depth);
+                        if st_p == 2 {
+                            res = v;
+                            live_n = 0;
+                            break;
+                        }
+                        if st_p != 1 {
+                            live_n += 1;
+                            live_v = v;
+                        }
+                    }
+                    if res == NONE && live_n == 1 {
+                        res = live_v;
+                    }
+                }
+            }
+        }
+        if depth == 0 || res != NONE {
+            self.wnf_memo.insert(t, res);
+        }
+        return res;
+    }
+
+    // DAG-memoized exact linear expansion with lazy WHNF unfolding for `T_CALL`s.
+    // Collapses shared sub-calls like `f12(x) -> pair_sum(f11(x), f11(x))` in O(depth) time.
+    fn eval_lin_wnf(
+        self: &mut Self,
+        t: u32,
+        c: Num,
+        k: &mut Num,
+        out: &mut Vector<LinTerm>,
+        vis: &mut Vector<u32>,
+        depth: u32,
+        fuel: u32,
+    ) bool {
+        if self.lwnf_gen != self.pf.gen {
+            self.lwnf_map.clear_keeping(4096);
+            self.lwnf_k.clear_copy();
+            self.lwnf_st.clear_copy();
+            self.lwnf_len.clear_copy();
+            self.lwnf_pool.clear_copy();
+            self.lwnf_gen = self.pf.gen;
+        }
+        let x = self.tm.at(t);
+        if x.op == T_INT {
+            return add_product(k, c, self.tm.num(&x));
+        }
+        if depth >= 64 {
+            out.push(LinTerm { c: c, atom: self.pf.find(t) });
+            return true;
+        }
+        if x.op == T_ADD {
+            return self.eval_lin_wnf(x.a, c, k, out, vis, depth + 1, fuel) && self.eval_lin_wnf(
+                x.b,
+                c,
+                k,
+                out,
+                vis,
+                depth + 1,
+                fuel,
+            );
+        }
+        if x.op == T_SUB {
+            let nb = switch ck(Num::zero().checked_sub(&c)) {
+                Some(v) => v,
+                None => {
+                    return false;
+                },
+            };
+            return self.eval_lin_wnf(x.a, c, k, out, vis, depth + 1, fuel) && self.eval_lin_wnf(
+                x.b,
+                nb,
+                k,
+                out,
+                vis,
+                depth + 1,
+                fuel,
+            );
+        }
+        if x.op == T_NEG {
+            let nb = switch ck(Num::zero().checked_sub(&c)) {
+                Some(v) => v,
+                None => {
+                    return false;
+                },
+            };
+            return self.eval_lin_wnf(x.a, nb, k, out, vis, depth + 1, fuel);
+        }
+        if x.op == T_MUL {
+            let xa = self.tm.ref_at(x.a);
+            let xb = self.tm.ref_at(x.b);
+            if xa.op == T_INT {
+                let sc = switch ck(c.checked_mul(self.tm.num_ref(xa))) {
+                    Some(v) => v,
+                    None => {
+                        return false;
+                    },
+                };
+                return self.eval_lin_wnf(x.b, sc, k, out, vis, depth + 1, fuel);
+            }
+            if xb.op == T_INT {
+                let sc = switch ck(c.checked_mul(self.tm.num_ref(xb))) {
+                    Some(v) => v,
+                    None => {
+                        return false;
+                    },
+                };
+                return self.eval_lin_wnf(x.a, sc, k, out, vis, depth + 1, fuel);
+            }
+        }
+        // Check DAG linear cache first for any `T_CALL` (O(1) reuse for shared calls).
+        if x.op == T_CALL {
+            if let Some(ci) = self.lwnf_map.get(&t) {
+                let ix = (*ci) as usize;
+                if !add_product(k, c, self.lwnf_k[ix]) {
+                    return false;
+                }
+                let st = self.lwnf_st[ix] as usize;
+                let ln = self.lwnf_len[ix] as usize;
+                for j in st..st + ln {
+                    let lt = self.lwnf_pool[j];
+                    let sc = switch ck(c.checked_mul(&lt.c)) {
+                        Some(v) => v,
+                        None => {
+                            return false;
+                        },
+                    };
+                    out.push(LinTerm { c: sc, atom: lt.atom });
+                }
+                return true;
+            }
+        }
+        let r = self.pf.find(t);
+        if x.op == T_CALL && fuel > 0 && !vis.contains(&r) {
+            let w = self.wnf_one(t);
+            if w != NONE && w != t {
+                vis.push(r);
+                let sub_st = out.len();
+                let mut sk = Num::zero();
+                let ok = self.eval_lin_wnf(w, Num::one(), &mut sk, out, vis, depth + 1, fuel - 1);
+                vis.pop();
+                if ok {
+                    let sn = out.len();
+                    if let Some(se) = merge_terms(out, sub_st, sn) {
+                        out.truncate_copy(se);
+                        let sub_n = se - sub_st;
+                        if sub_n <= 16 && self.lwnf_k.len() < 4096 {
+                            let ix = self.lwnf_k.len() as u32;
+                            let pst = self.lwnf_pool.len() as u32;
+                            self.lwnf_k.push(sk);
+                            self.lwnf_st.push(pst);
+                            self.lwnf_len.push(sub_n as u32);
+                            for j in sub_st..se {
+                                self.lwnf_pool.push(out[j]);
+                            }
+                            self.lwnf_map.insert(t, ix);
+                        }
+                        if !add_product(k, c, sk) {
+                            out.truncate_copy(sub_st);
+                            return false;
+                        }
+                        if c != Num::one() {
+                            for j in sub_st..se {
+                                let sc = switch ck(c.checked_mul(&out[j].c)) {
+                                    Some(v) => v,
+                                    None => {
+                                        out.truncate_copy(sub_st);
+                                        return false;
+                                    },
+                                };
+                                out.set(j, LinTerm { c: sc, atom: out[j].atom });
+                            }
+                        }
+                        return true;
+                    }
+                }
+                out.truncate_copy(sub_st);
+            }
+        }
+        // Fall back to `PathFacts` linear expansion (`lin_def` + pinned constants + class rep).
+        self.pf.vis_atoms.clear_copy();
+        for j in 0..vis.len() {
+            self.pf.vis_atoms.push(vis[j]);
+        }
+        return self.pf.expand_lin_into(&self.tm, t, c, k, out, 0);
+    }
+
+    fn conv_memo_put(self: &mut Self, a: u32, b: u32) {
+        if self.conv_gen != self.pf.gen {
+            self.conv_memo.clear_keeping(4096);
+            self.conv_gen = self.pf.gen;
+        }
+        let (lo, hi) = if a <= b {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        self.conv_memo.insert(lo as u64 << 32 | hi as u64, 1);
+    }
+
+    fn conv_memo_has(self: &mut Self, a: u32, b: u32) bool {
+        if self.conv_gen != self.pf.gen {
+            self.conv_memo.clear_keeping(4096);
+            self.conv_gen = self.pf.gen;
+            return false;
+        }
+        let (lo, hi) = if a <= b {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        return self.conv_memo.get(&(lo as u64 << 32 | hi as u64)).is_some();
+    }
+
+    fn conv_eq_struct(self: &mut Self, a: u32, b: u32, depth: u32, fuel: u32) bool {
+        let xa = self.tm.at(a);
+        let xb = self.tm.at(b);
+        if float_op(xa.op) || float_op(xb.op) || !same_op(&self.tm, &xa, &xb) {
+            return false;
+        }
+        if xa.op == T_INT || xa.op == T_BOOL || xa.op == T_VAR || xa.op == T_MREF || xa.op == T_PREF {
+            return false;
+        }
+        if pooled(xa.op) {
+            if xa.b != xb.b {
+                return false;
+            }
+            for j in 0..xa.b {
+                let ca = self.tm.args[(xa.a + j) as usize];
+                let cb = self.tm.args[(xb.a + j) as usize];
+                if !self.conv_eq(ca, cb, depth + 1, fuel) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if unary_op(xa.op) {
+            return self.conv_eq(xa.a, xb.a, depth + 1, fuel);
+        }
+        return self.conv_eq(xa.a, xb.a, depth + 1, fuel) && self.conv_eq(xa.b, xb.b, depth + 1, fuel) || commutes(xa.op) && self.conv_eq(
+            xa.a,
+            xb.b,
+            depth + 1,
+            fuel,
+        ) && self.conv_eq(xa.b, xb.a, depth + 1, fuel);
+    }
+
+    // Rigid-first, lazy-memoized WHNF conversion check (with DAG linear collapse & E-class matching).
+    fn conv_eq(self: &mut Self, a: u32, b: u32, depth: u32, fuel: u32) bool {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps + self.sv.steps > self.budget {
+            return false;
+        }
+        if a == b || self.pf.same(a, b) {
+            return true;
+        }
+        if self.conv_memo_has(a, b) {
+            return true;
+        }
+        if depth >= 24 {
+            return false;
+        }
+        let xa = self.tm.at(a);
+        let xb = self.tm.at(b);
+        if float_op(xa.op) || float_op(xb.op) {
+            return false;
+        }
+        // Lookup congruence-closure canonical hits for `T_CALL`s in `self.pf` (read-only).
+        let ca0 = if xa.op == T_CALL {
+            self.pf.lookup_cong(&self.tm, a)
+        } else {
+            NONE
+        };
+        let cb0 = if xb.op == T_CALL {
+            self.pf.lookup_cong(&self.tm, b)
+        } else {
+            NONE
+        };
+        let ea = if ca0 != NONE {
+            ca0
+        } else {
+            a
+        };
+        let eb = if cb0 != NONE {
+            cb0
+        } else {
+            b
+        };
+        if self.pf.same(ea, eb) {
+            self.conv_memo_put(a, b);
+            return true;
+        }
+        // 1. Rigid integer linear check (zero unfolding).
+        if self.tm.is_int(a) && self.tm.is_int(b) && self.pf.entails_lin_eq(&self.tm, a, b) {
+            self.conv_memo_put(a, b);
+            return true;
+        }
+        // 2. Rigid structural pass (identical head & operands, direct and across `T_CALL` E-class members).
+        if self.conv_eq_struct(a, b, depth, fuel) {
+            self.conv_memo_put(a, b);
+            return true;
+        }
+        // Match `T_CALL` heads against members of the other side's equivalence class.
+        if depth < 8 {
+            if xa.op == T_CALL {
+                let mut mb = eb;
+                for _k in 0..12 {
+                    if mb != b && self.tm.ref_at(mb).op == T_CALL && self.conv_eq_struct(a, mb, depth, fuel) {
+                        self.conv_memo_put(a, b);
+                        return true;
+                    }
+                    mb = self.pf.class_next(mb);
+                    if mb == eb {
+                        break;
+                    }
+                }
+            }
+            if xb.op == T_CALL {
+                let mut ma = ea;
+                for _k in 0..12 {
+                    if ma != a && self.tm.ref_at(ma).op == T_CALL && self.conv_eq_struct(ma, b, depth, fuel) {
+                        self.conv_memo_put(a, b);
+                        return true;
+                    }
+                    ma = self.pf.class_next(ma);
+                    if ma == ea {
+                        break;
+                    }
+                }
+            }
+        }
+        // 3. Lazy WHNF DAG-memoized linear equivalence for integers.
+        let has_defs = self.def_of.len() != 0 || self.lazy_spec.len() != 0 || self.key_to_def.len() != 0;
+        if has_defs && fuel > 0 && self.tm.is_int(a) && self.tm.is_int(b) {
+            let mut out = replace(&mut self.conv_out, Vector::<LinTerm>::new());
+            let mut vis = replace(&mut self.conv_vis, Vector::<u32>::new());
+            out.clear_copy();
+            vis.clear_copy();
+            let mut k = Num::zero();
+            let ok = self.eval_lin_wnf(a, Num::one(), &mut k, &mut out, &mut vis, 0, fuel) && {
+                vis.clear_copy();
+                self.eval_lin_wnf(b, Num::from_i64(-1), &mut k, &mut out, &mut vis, 0, fuel)
+            };
+            let mut matched = false;
+            let mut sub_u = NONE;
+            let mut sub_v = NONE;
+            if ok {
+                let n = out.len();
+                if let Some(e) = merge_terms(&mut out, 0, n) {
+                    if e == 0 && k.is_zero() {
+                        matched = true;
+                    } else if e == 2 && k.is_zero() {
+                        let c0 = out[0].c;
+                        let c1 = out[1].c;
+                        if c0 == Num::one() && c1 == Num::from_i64(-1) || c0 == Num::from_i64(-1) && c1 == Num::one() {
+                            sub_u = out[0].atom;
+                            sub_v = out[1].atom;
+                        }
+                    }
+                }
+            }
+            self.conv_out = out;
+            self.conv_vis = vis;
+            if matched {
+                self.conv_memo_put(a, b);
+                return true;
+            }
+            if sub_u != NONE && sub_v != NONE && self.tm.ref_at(sub_u).op == T_CALL && self.tm.ref_at(sub_v).op == T_CALL && !(sub_u == a && sub_v == b || sub_u == b && sub_v == a) && self.conv_eq(
+                sub_u,
+                sub_v,
+                depth + 1,
+                fuel - 1,
+            ) {
+                self.conv_memo_put(a, b);
+                return true;
+            }
+        }
+        // 4. Lazy WHNF single-step structural unfolding (non-linear / non-integer specs).
+        if has_defs && fuel > 0 {
+            if xa.op == T_CALL {
+                let wa = self.wnf_one(a);
+                if wa != NONE && wa != a && self.conv_eq(wa, b, depth + 1, fuel - 1) {
+                    self.conv_memo_put(a, b);
+                    return true;
+                }
+            }
+            if xb.op == T_CALL {
+                let wb = self.wnf_one(b);
+                if wb != NONE && wb != b && self.conv_eq(a, wb, depth + 1, fuel - 1) {
+                    self.conv_memo_put(a, b);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn pf_proves_goal(self: &mut Self, goal: u32, depth: u32) bool {
+        if self.pf.entails(&self.tm, goal) {
+            return true;
+        }
+        if depth >= 8 {
+            return false;
+        }
+        let x = self.tm.at(goal);
+        if x.op == T_AND {
+            return self.pf_proves_goal(x.a, depth + 1) && self.pf_proves_goal(x.b, depth + 1);
+        }
+        if x.op == T_EQ {
+            return self.conv_eq(x.a, x.b, 0, 64);
+        }
+        if (x.op == T_LT || x.op == T_LE) && (self.def_of.len() != 0 || self.lazy_spec.len() != 0 || self.key_to_def.len() != 0) && self.tm.is_int(
+            x.a,
+        ) && self.tm.is_int(x.b) {
+            let a = if self.tm.ref_at(x.a).op == T_CALL {
+                let w = self.wnf_one(x.a);
+                if w != NONE {
+                    w
+                } else {
+                    x.a
+                }
+            } else {
+                x.a
+            };
+            let b = if self.tm.ref_at(x.b).op == T_CALL {
+                let w = self.wnf_one(x.b);
+                if w != NONE {
+                    w
+                } else {
+                    x.b
+                }
+            } else {
+                x.b
+            };
+            if a != x.a || b != x.b {
+                return self.pf.entails_le(
+                    &self.tm,
+                    a,
+                    b,
+                    if x.op == T_LT {
+                        1i64
+                    } else {
+                        0i64
+                    },
+                );
+            }
+        }
+        return false;
+    }
+
+    // Fast path-level proof check using incremental `PathFacts` + lazy memoized WHNF conversion.
+    fn pf_proves(self: &mut Self, pc: &Vector<u32>, goal: u32) bool {
+        if self.steps + self.sv.steps >= self.budget {
+            return false;
+        }
+        self.pf.sync(&self.tm, pc);
+        self.steps = self.steps.saturating_add(1 + self.pf.last_work);
+        if self.steps + self.sv.steps > self.budget {
+            return false;
+        }
+        if self.pf.unsat {
+            return true;
+        }
+        return self.pf_proves_goal(goal, 0);
     }
 
     // Prove that the conditions `pc` imply `goal`; report obligation `key` when they do not.
@@ -30751,18 +32496,26 @@ extend Prover {
             self.alias.insert(r, st << 32 | self.alias_pool.len() as u64 - st);
         }
         // A spec function's sequence or number: a goal whose facts decide the path names its value
-        // (`decide`).
+        // (`decide` / `wnf_one`). Mark `TF_SPEC_TOTAL` only when `safe` (no truncation/panic) and
+        // every leaf returned a value so path-pruned unfolding is sound.
         if !axiom && !by_ref && leaves.len() != 0 && self.tm.is_true(pre) && self.is_ghost(d) && (self.seq_elem(
             d.module,
             vty,
         ) != TYPE_NONE || self.tm.is_int(r)) {
             let sp = self.spec_pool.len() as u64;
+            let mut all_known = safe;
             for j in 0..leaves.len() {
                 if (leaves[j] & 0xFFFFFFFFu64) as u32 != NONE {
                     self.spec_pool.push(leaves[j]);
+                } else {
+                    all_known = false;
                 }
             }
-            self.spec_leaves.insert(r, sp << 32 | self.spec_pool.len() as u64 - sp);
+            let cnt = self.spec_pool.len() as u64 - sp;
+            self.spec_leaves.insert(r, sp << 32 | cnt);
+            if all_known && cnt != 0 {
+                self.tflag_set(r, TF_SPEC_TOTAL);
+            }
         }
         // A `bool` result every path knows: the call is the disjunction of its paths with the values they
         // return, one formula without a case per path (`a && b && c` is the conjunction). The paths are
@@ -34649,6 +36402,74 @@ extend Prover {
         t: &ir::Terminator,
         all: bool,
     ) u32 {
+        // Fast path for cached pure, non-generic, non-interface, non-opaque, integer-only recursive `spec fn`s.
+        if !self.eager_lazy && t.callee.node != NODE_NONE && t.recv == TYPE_NONE && t.targs_len == 0 && self.subst.len() == 0 && t.args_len <= 8 {
+            let ck = t.callee.module as u64 << 32 | t.callee.node as u64;
+            if let Some(pc_ref) = self.pure_callee.get(&ck) {
+                let pc = *pc_ref;
+                if pc.arity as u32 == t.args_len {
+                    self.call_seq += 1;
+                    let id = self.call_seq;
+                    let mut xs: [u32; 8] = [0; 8];
+                    let mut lit = true;
+                    for j in 0..t.args_len {
+                        let v = self.operand(cb, cm, state, cb.oper_arg((t.args_start + j) as usize), all);
+                        xs[j as usize] = v;
+                        let op = self.tm.ref_at(v).op;
+                        lit = lit && (op == T_INT || op == T_BOOL);
+                    }
+                    if !lit {
+                        let r = self.tm.call_s(pc.key, xs[0..t.args_len as usize], pc.rw, pc.rsg);
+                        if pc.is_rec && !self.tflag(r, TF_DEFINED) {
+                            let nested = self.unfold < NEST_MAX && !self.unfolding.contains(&ck);
+                            let unfolds = self.unfold == 0 || nested;
+                            if let Some(ei) = self.lazy_spec.get(&r) {
+                                let idx = (*ei) as usize;
+                                if unfolds && !self.lazy_specs[idx].eager_ok {
+                                    let mut ls = self.lazy_specs[idx];
+                                    ls.eager_ok = true;
+                                    ls.unfold_at = self.unfold as u8;
+                                    self.lazy_specs.set(idx, ls);
+                                    self.lazy_eager_n += 1;
+                                }
+                            } else {
+                                let ast = self.lazy_args.len() as u32;
+                                for j in 0..t.args_len {
+                                    self.lazy_args.push(xs[j as usize]);
+                                }
+                                let idx = self.lazy_specs.len() as u32;
+                                self.lazy_specs.push(
+                                    LazySpec {
+                                        r: r,
+                                        callee: t.callee,
+                                        args_st: ast,
+                                        args_n: t.args_len,
+                                        binds_st: self.lazy_binds.len() as u32,
+                                        binds_n: 0,
+                                        mem: state[state.len() - 1],
+                                        unfold_at: self.unfold as u8,
+                                        eager_ok: unfolds,
+                                    },
+                                );
+                                if unfolds {
+                                    self.lazy_eager_n += 1;
+                                }
+                                self.lazy_spec.insert(r, idx);
+                            }
+                        }
+                        self.call_outs.clear_copy();
+                        self.call_outs_id = id;
+                        self.call_via = DefId { module: 0, node: NODE_NONE };
+                        self.call_via_binds.clear_copy();
+                        self.call_wrote = false;
+                        if self.unfold == 0 {
+                            self.call_dom = NONE;
+                        }
+                        return r;
+                    }
+                }
+            }
+        }
         let mut xs = self.take_u32();
         let mut muts = self.take_u64();
         let mut binds = self.take_u64();
@@ -35197,7 +37018,10 @@ extend Prover {
         if ep_keyed {
             key = skey_mix(key, EP_KEY | state[state.len() - 1] as u64);
         }
-        if key != key0 && !self.key_base.contains_key(&key) {
+        if !vkey && !ep_keyed && !iface_member {
+            // Keep pure non-interface call keys inside `Num`'s 62-bit inline range (zero BigInt / BigPool spinlock cost).
+            key = (key ^ key >> 62) & 0x3FFFFFFFFFFFFFFFu64;
+        } else if key != key0 && !self.key_base.contains_key(&key) {
             self.key_base.insert(key, key0);
         }
         if ep_keyed {
@@ -35269,7 +37093,57 @@ extend Prover {
         } else {
             Vector::<u64>::new()
         };
-        if unfolds {
+        let mut all_int_xs = xs.len() <= 8;
+        for j in 0..xs.len() {
+            if !all_int_xs {
+                break;
+            }
+            if !self.tm.is_int(xs[j]) {
+                all_int_xs = false;
+            }
+        }
+        let defer_rec = !self.eager_lazy && !lit && all_int_xs && !iface_member && t.recv == TYPE_NONE && t.targs_len == 0 && binds.len() == 0 && self.subst.len() == 0 && ghost && bound && !hidden && !by_ref && !ep_keyed && !vkey && muts.len() == 0 && !owns_atom && !ro_ptr && !eq_op && self.tm.is_int(
+            r,
+        ) && self.has_clause(callee, CT_DECREASES);
+        if ghost && bound && !hidden && !by_ref && !ep_keyed && !vkey && muts.len() == 0 && !owns_atom && !ro_ptr && !eq_op && self.tm.is_int(
+            r,
+        ) && binds.len() == 0 && self.subst.len() == 0 && xs.len() <= 8 {
+            if self.ast_of(callee.module).attr_of(callee.node, AttrKind::ATTR_OPAQUE) == null && !self.key_to_def.contains_key(
+                &key,
+            ) {
+                self.key_to_def.insert(key, callee);
+            }
+            if defer_rec && !iface_member && t.recv == TYPE_NONE && t.targs_len == 0 && t.callee.module == callee.module && t.callee.node == callee.node && self.ast_of(
+                callee.module,
+            ).attr_of(callee.node, AttrKind::ATTR_OPAQUE) == null && !self.pure_callee.contains_key(&ck) {
+                let cbp = self.kept(callee);
+                if cbp != null {
+                    let ccb = unsafe &*cbp;
+                    let mut all_int_p = ccb.returns == 1 && ccb.args as usize == xs.len();
+                    for j in 0..ccb.args {
+                        if !all_int_p {
+                            break;
+                        }
+                        let pty = ccb.local(ccb.returns + j).ty;
+                        if self.ast_of(callee.module).type_at(pty).kind == TypeKind::TYPE_REFERENCE {
+                            all_int_p = false;
+                        } else {
+                            let (pw, _psg) = self.ty_of(callee.module, pty);
+                            if pw == W_OTHER || pw == W_BOOL {
+                                all_int_p = false;
+                            }
+                        }
+                    }
+                    if all_int_p {
+                        self.pure_callee.insert(
+                            ck,
+                            PureCallee { key: key, rw: vw, rsg: vsg, is_rec: true, arity: xs.len() as u8 },
+                        );
+                    }
+                }
+            }
+        }
+        if unfolds && !defer_rec {
             // The outer unfolding's type arguments after the call's own: a type argument that names one of
             // its parameters (`seq_equiv::<(K, V)>` in a generic `equiv`) reads that parameter's argument.
             let mut nb = self.take_u64();
@@ -35295,6 +37169,50 @@ extend Prover {
             let _ = self.unfolding.pop();
             let used = replace(&mut self.subst, outer);
             self.put_u64(used);
+        } else if (defer_rec || ghost && bound && !hidden && !by_ref && !ep_keyed && !vkey && muts.len() == 0 && !self.unfolding.contains(
+            &ck,
+        ) && !self.has_clause(callee, CT_DECREASES)) && !self.tflag(r, TF_DEFINED) {
+            if let Some(ei) = self.lazy_spec.get(&r) {
+                let idx = (*ei) as usize;
+                if unfolds && defer_rec && !self.lazy_specs[idx].eager_ok {
+                    let mut ls = self.lazy_specs[idx];
+                    ls.eager_ok = true;
+                    ls.unfold_at = self.unfold as u8;
+                    self.lazy_specs.set(idx, ls);
+                    self.lazy_eager_n += 1;
+                }
+            } else {
+                let ast = self.lazy_args.len() as u32;
+                for j in 0..xs.len() {
+                    self.lazy_args.push(xs[j]);
+                }
+                let bst = self.lazy_binds.len() as u32;
+                for j in 0..binds.len() {
+                    self.lazy_binds.push(binds[j]);
+                }
+                for j in 0..self.subst.len() {
+                    self.lazy_binds.push(self.subst[j]);
+                }
+                let idx = self.lazy_specs.len() as u32;
+                let eok = unfolds && defer_rec;
+                self.lazy_specs.push(
+                    LazySpec {
+                        r: r,
+                        callee: callee,
+                        args_st: ast,
+                        args_n: xs.len() as u32,
+                        binds_st: bst,
+                        binds_n: (binds.len() + self.subst.len()) as u32,
+                        mem: state[state.len() - 1],
+                        unfold_at: self.unfold as u8,
+                        eager_ok: eok,
+                    },
+                );
+                if eok {
+                    self.lazy_eager_n += 1;
+                }
+                self.lazy_spec.insert(r, idx);
+            }
         }
         if self.def_walk && !unfolds && (self.panics(callee) || self.may_panic_fn(callee, 0) != 0 && !self.proves_no_panic(
             callee,
@@ -37718,11 +39636,13 @@ extend Prover {
         let nl = b.locals_len();
         let mut inloop = Vector::<bool>::new();
         inloop.resize_default(b.blocks_len());
-        for h in 0..b.blocks_len() {
-            if self.fx.is_header(h as u32) {
-                self.fx.loop_scan(h as u32);
-                for j in 0..self.fx.lblocks.len() {
-                    inloop.set(self.fx.lblocks[j] as usize, true);
+        if self.fx.rpo_of.len() == b.blocks_len() {
+            for h in 0..b.blocks_len() {
+                if self.fx.is_header(h as u32) {
+                    self.fx.loop_scan(h as u32);
+                    for j in 0..self.fx.lblocks.len() {
+                        inloop.set(self.fx.lblocks[j] as usize, true);
+                    }
                 }
             }
         }
@@ -37886,11 +39806,97 @@ extend Prover {
         self.is_mem.clear_copy();
         self.mem_list.clear_copy();
         self.has_st_inv = false;
+        let mut all_scalar = true;
         for l in 0..nl {
-            self.tracked.push(b.local(l as u32).storage != ir::LS_STATIC_REF);
+            let loc = b.local(l as u32);
+            self.tracked.push(loc.storage != ir::LS_STATIC_REF);
             self.is_mem.push(false);
-            if self.static_inv_fn(b, l as u32) != NODE_NONE {
-                self.has_st_inv = true;
+            if loc.storage == ir::LS_STATIC_REF {
+                all_scalar = false;
+                if self.static_inv_fn(b, l as u32) != NODE_NONE {
+                    self.has_st_inv = true;
+                }
+            } else if all_scalar {
+                let lk = self.ast_of(b.module).type_at(loc.ty).kind;
+                if lk != TypeKind::TYPE_BUILTIN && lk != TypeKind::TYPE_NEVER {
+                    all_scalar = false;
+                }
+            }
+        }
+        if all_scalar {
+            let mut simple = true;
+            for si in 0..b.stmts_len() {
+                let st = b.stmt(si as u32);
+                if st.kind == ir::ST_ASSIGN {
+                    let rk = b.rvalue(st.rvalue).kind;
+                    if rk == ir::RV_REF || rk == ir::RV_ADDR || rk == ir::RV_SLICE || rk == ir::RV_CLOSURE || rk == ir::RV_CAST || rk == ir::RV_AGGREGATE {
+                        simple = false;
+                        break;
+                    }
+                }
+            }
+            if simple {
+                for bi in 0..b.blocks_len() {
+                    let t = b.block(bi as u32).term;
+                    if t.kind == ir::TM_CALL && !self.is_ghost(t.callee) {
+                        simple = false;
+                        break;
+                    }
+                }
+            }
+            if simple {
+                self.ptr_cast = false;
+                self.scoped.clear_copy();
+                self.scoped.resize_default(nl);
+                if self.scoped_in.len() != 0 {
+                    self.scoped_in.clear();
+                }
+                if self.st_lit.len() != 0 {
+                    self.st_lit.clear();
+                }
+                if self.st_whole.len() != 0 {
+                    self.st_whole.clear();
+                }
+                self.cell_tmp.clear_copy();
+                self.cell_tmp.resize_default(nl);
+                self.ghost_tmp.clear_copy();
+                self.ghost_tmp.resize_default(nl);
+                if self.chain_end.len() != 0 {
+                    self.chain_end.clear();
+                }
+                if self.vec_elem_ref.len() != 0 {
+                    self.vec_elem_ref.clear();
+                }
+                if self.slice_elem_ref.len() != 0 {
+                    self.slice_elem_ref.clear();
+                }
+                if self.view_ub.len() != 0 {
+                    self.view_ub.clear();
+                }
+                if self.ep_ubs.len() != 0 {
+                    self.ep_ubs.clear();
+                }
+                if self.ep_ub_meta.len() != 0 {
+                    self.ep_ub_meta.clear();
+                }
+                self.chain_only.assign_fill(nl, true);
+                if self.st_arg_of.len() != 0 {
+                    self.st_arg_of.clear();
+                }
+                if self.st_varg0.len() != 0 {
+                    self.st_varg0.clear();
+                }
+                self.st_bad_el.assign_fill(nl, false);
+                self.st_bad.assign_fill(nl, false);
+                if self.vborrow.len() != 0 {
+                    self.vborrow.clear();
+                }
+                self.cblocks.clear_copy();
+                self.cblocks.resize_default((b.blocks_len() + 63) / 64);
+                for j in 0..b.contracts.len() {
+                    ir::site_mark(b, b.contracts[j], &mut self.cblocks);
+                }
+                return;
             }
         }
         self.ptr_cast = self.has_ptr_cast(b.module, b);
@@ -38383,6 +40389,36 @@ extend Prover {
         // Checks of a walk that ended before its statement's `own_check` name terms of that body.
         self.own_chk.clear_copy();
         self.proved.clear();
+        self.pf.reset();
+        if self.lazy_spec.len() != 0 {
+            self.lazy_spec.clear_keeping(4096);
+        }
+        self.lazy_specs.clear_copy();
+        self.lazy_args.clear_copy();
+        self.lazy_binds.clear_copy();
+        self.lazy_eager_n = 0;
+        self.eager_lazy = false;
+        self.ens_memo_si.clear_copy();
+        self.ens_memo_f.clear_copy();
+        self.ens_memo_mem.clear_copy();
+        self.ens_memo_st.clear_copy();
+        self.ens_memo_args.clear_copy();
+        if self.wnf_memo.len() != 0 {
+            self.wnf_memo.clear_keeping(4096);
+        }
+        self.wnf_gen = 0;
+        if self.conv_memo.len() != 0 {
+            self.conv_memo.clear_keeping(4096);
+        }
+        self.conv_gen = 0;
+        if self.lwnf_map.len() != 0 {
+            self.lwnf_map.clear_keeping(4096);
+        }
+        self.lwnf_gen = 0;
+        self.lwnf_k.clear_copy();
+        self.lwnf_st.clear_copy();
+        self.lwnf_len.clear_copy();
+        self.lwnf_pool.clear_copy();
         reset_map(&mut self.fcond, 4096);
         self.fc_fail.clear();
         self.fc_false.clear();
@@ -38392,13 +40428,23 @@ extend Prover {
         self.split_parts.clear_copy();
         reset_map(&mut self.prods, 4096);
         self.defs.clear_copy();
-        self.st_lit.clear_keeping(4096);
-        self.st_whole.clear_keeping(4096);
-        self.st_arg_of.clear_keeping(4096);
-        self.st_varg0.clear_keeping(4096);
+        if self.st_lit.len() != 0 {
+            self.st_lit.clear_keeping(4096);
+        }
+        if self.st_whole.len() != 0 {
+            self.st_whole.clear_keeping(4096);
+        }
+        if self.st_arg_of.len() != 0 {
+            self.st_arg_of.clear_keeping(4096);
+        }
+        if self.st_varg0.len() != 0 {
+            self.st_varg0.clear_keeping(4096);
+        }
         vec_decommit_keep(&mut self.st_bad_el, 65536, 4 * 1024 * 1024);
         vec_decommit_keep(&mut self.st_bad, 65536, 4 * 1024 * 1024);
-        self.def_of.clear_keeping(8192);
+        if self.def_of.len() != 0 {
+            self.def_of.clear_keeping(8192);
+        }
         self.six.shrink();
         self.ps.get_mut().shrink();
         vec_decommit_keep(&mut self.s_sm, 65536, 4 * 1024 * 1024);
@@ -38406,8 +40452,12 @@ extend Prover {
         vec_decommit_keep(self.s_lin.get_mut(), 65536, 4 * 1024 * 1024);
         vec_decommit_keep(self.s_lin_st.get_mut(), 65536, 4 * 1024 * 1024);
         reset_map(&mut self.s_mv, 4096);
-        self.lf_eqs.clear_keeping(4096);
-        self.lf_eq_fact.clear_keeping(4096);
+        if self.lf_eqs.len() != 0 {
+            self.lf_eqs.clear_keeping(4096);
+        }
+        if self.lf_eq_fact.len() != 0 {
+            self.lf_eq_fact.clear_keeping(4096);
+        }
         reset_map(&mut self.def_dom, 4096);
         reset_map(&mut self.call_bounds, 4096);
         self.call_dom = NONE;
@@ -41692,9 +43742,39 @@ extend Prover {
     // and is entered. A chain that does more than compute its condition is reported (not by the
     // refinement walk, the body's second).
     fn begin_sites(self: &mut Self, b: &ir::CoreBody, refining: bool) {
-        self.fx.begin(b, self.p);
-        self.scan_tracked(b);
         let nb = b.blocks_len();
+        // A strictly forward CFG (`target > c` for every edge) is acyclic: skip `Facts::begin` (dominators + `scan_defs`).
+        let mut forward_dag = true;
+        for c in 0..nb {
+            let tm = b.block(c as u32).term;
+            if tm.kind == ir::TM_GOTO || tm.kind == ir::TM_ASSERT || tm.kind == ir::TM_CALL || tm.kind == ir::TM_DROP {
+                if tm.t0 as usize <= c {
+                    forward_dag = false;
+                    break;
+                }
+            } else if tm.kind == ir::TM_SWITCH {
+                if tm.t0 as usize <= c {
+                    forward_dag = false;
+                    break;
+                }
+                for ai in tm.sw_start..tm.sw_start + tm.sw_len {
+                    if (b.switch_pair(ai as usize) & 0xFFFFFFFFu64) as usize <= c {
+                        forward_dag = false;
+                        break;
+                    }
+                }
+                if !forward_dag {
+                    break;
+                }
+            }
+        }
+        if forward_dag {
+            self.fx.rpo.clear_copy();
+            self.fx.rpo_of.clear_copy();
+        } else {
+            self.fx.begin(b, self.p);
+        }
+        self.scan_tracked(b);
         fill(&mut self.site_of_chain, nb);
         fill(&mut self.site_of_pred, nb);
         fill(&mut self.chunk_of, nb);
@@ -41712,16 +43792,19 @@ extend Prover {
         }
         self.gblk.clear_copy();
         self.gblk.resize_default(nb);
-        let mut gbits = Vector::<u64>::new();
-        gbits.resize_default((nb + 63) / 64);
-        let mut sbits = Vector::<u64>::new();
-        sbits.resize_default((nb + 63) / 64);
+        let nwords = (nb + 63) / 64;
+        self.gbits_buf.clear_copy();
+        self.gbits_buf.resize_default(nwords);
+        let mut has_static = false;
         for j in 0..b.contracts.len() {
             let s = b.contracts[j];
             self.site_of_chain.set(s.chain as usize, j as u32);
             self.site_of_pred.set(s.pred as usize, j as u32);
+            if s.kind == CT_STATIC {
+                has_static = true;
+            }
             if ir::is_ghost_site(s.kind) {
-                ir::site_mark(b, s, &mut gbits);
+                ir::site_mark(b, s, &mut self.gbits_buf);
             }
             let sp = self.site_extent(b, s);
             if !refining && !self.pure_chain(b, s, sp) {
@@ -41740,14 +43823,23 @@ extend Prover {
             }
         }
         self.sblk.clear_copy();
-        for j in 0..b.contracts.len() {
-            if b.contracts[j].kind == CT_STATIC {
-                ir::site_mark(b, b.contracts[j], &mut sbits);
+        if has_static {
+            self.sbits_buf.clear_copy();
+            self.sbits_buf.resize_default(nwords);
+            for j in 0..b.contracts.len() {
+                if b.contracts[j].kind == CT_STATIC {
+                    ir::site_mark(b, b.contracts[j], &mut self.sbits_buf);
+                }
             }
-        }
-        for x in 0..nb {
-            self.gblk.set(x, ir::in_blocks(&gbits, x as u32));
-            self.sblk.push(ir::in_blocks(&sbits, x as u32));
+            for x in 0..nb {
+                self.gblk.set(x, ir::in_blocks(&self.gbits_buf, x as u32));
+                self.sblk.push(ir::in_blocks(&self.sbits_buf, x as u32));
+            }
+        } else {
+            self.sblk.resize_default(nb);
+            for x in 0..nb {
+                self.gblk.set(x, ir::in_blocks(&self.gbits_buf, x as u32));
+            }
         }
         let mut ar = b.entry;
         for _ in 0..b.contracts.len() + 1 {
@@ -41811,7 +43903,7 @@ extend Prover {
         let rpo = if blk as usize < self.fx.rpo_of.len() {
             self.fx.rpo_of[blk as usize]
         } else {
-            0
+            blk
         };
         let key = (u32::MAX - rpo) as u64 << 32 | (self.work_seq & 0xFFFFF) as u64 << 12 | slot as u64;
         self.work_q.push(key);
@@ -42094,7 +44186,109 @@ extend Prover {
             }
         }
         let est = pick(es.is_empty(), &path.state, &es);
-        let (f, v) = self.chain(b, b.module, s, est, &path.pc, false, none);
+        let mut can_memo_ens = s.kind == CT_ENSURES && b.returns == 0 && b.args <= 8 && self.slot_ty.len() == 0 && self.ov == 0 && path.views.len() == 0 && path.links.len() == 0 && path.esc.len() == 0 && !self.def_walk && self.qclo.len() == 0 && self.held_all.len() == 0 && self.seqwit.len() == 0 && self.rd_conds.len() == 0;
+        if can_memo_ens {
+            // Only memoize branch-free straight-line `ensures` chains (`TM_GOTO`/`TM_CALL`) so `path.pc`
+            // cannot prune any branch inside the clause.
+            let mut blk = s.chain;
+            let mut straight = false;
+            for _step in 0..32 {
+                if blk == s.check {
+                    straight = true;
+                    break;
+                }
+                let tm = b.block(blk).term;
+                if tm.kind == ir::TM_GOTO || tm.kind == ir::TM_CALL {
+                    blk = tm.t0;
+                } else {
+                    break;
+                }
+            }
+            can_memo_ens = straight;
+        }
+        let mut f = NONE;
+        let mut v = NONE;
+        let mut memo_hit = false;
+        if s.kind == CT_DECREASES && !self.refining && s.chain == s.check && b.block(s.check).stmt_len == 0 && s.value != ir::IR_NONE {
+            let op = b.operand(s.value);
+            if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
+                let pl = b.place(op.data);
+                if pl.proj_len == 0 && pl.base as usize < path.state.len() && path.state[pl.base as usize] != NONE {
+                    v = path.state[pl.base as usize];
+                    memo_hit = true;
+                }
+            }
+        }
+        if !memo_hit && can_memo_ens && !self.refining && self.subst.len() == 0 && self.is_lemma(b.owner) {
+            let ock = b.owner.module as u64 << 32 | b.owner.node as u64;
+            if let Some(piv) = self.pure_lemmas.get(&ock) {
+                let pi = *piv;
+                if pi != NONE {
+                    let pl = self.pure_lemma_list[pi as usize];
+                    if !pl.is_spec && pl.ens_n == 1 && pl.arity as u32 == b.args {
+                        let mut all_ok = true;
+                        let mut xs: [u32; 8] = [0; 8];
+                        for aj in 0..b.args as usize {
+                            if est[aj] == NONE {
+                                all_ok = false;
+                                break;
+                            }
+                            xs[aj] = est[aj];
+                        }
+                        if all_ok {
+                            let fe = self.tmpl_eval_slice(
+                                self.pure_lemma_ens[pl.ens_st as usize],
+                                xs[0..b.args as usize],
+                                true,
+                                est[est.len() - 1],
+                                0,
+                            );
+                            if fe != NONE {
+                                f = fe;
+                                memo_hit = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !memo_hit && can_memo_ens && self.ens_memo_si.len() != 0 {
+            let mem_cur = est[est.len() - 1];
+            let nargs = b.args as usize;
+            for mi in 0..self.ens_memo_si.len() {
+                if self.ens_memo_si[mi] == si && self.ens_memo_mem[mi] == mem_cur {
+                    let st0 = self.ens_memo_st[mi] as usize;
+                    let mut eq_a = true;
+                    for aj in 0..nargs {
+                        if self.ens_memo_args[st0 + aj] != est[aj] {
+                            eq_a = false;
+                            break;
+                        }
+                    }
+                    if eq_a {
+                        f = self.ens_memo_f[mi];
+                        memo_hit = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !memo_hit {
+            let ob0 = self.ob_count;
+            let (f1, v1) = self.chain(b, b.module, s, est, &path.pc, false, none);
+            f = f1;
+            v = v1;
+            if can_memo_ens && self.ob_count == ob0 && self.qclo.len() == 0 && self.held_all.len() == 0 && self.seqwit.len() == 0 && self.rd_conds.len() == 0 && self.ens_memo_si.len() < 32 {
+                let st0 = self.ens_memo_args.len() as u32;
+                for aj in 0..b.args as usize {
+                    self.ens_memo_args.push(est[aj]);
+                }
+                self.ens_memo_si.push(si);
+                self.ens_memo_f.push(f);
+                self.ens_memo_mem.push(est[est.len() - 1]);
+                self.ens_memo_st.push(st0);
+            }
+        }
         // The blocks the clauses give the body are distinct (the caller proved it, `ov_apart`).
         if s.kind == CT_REQUIRES && !self.refining {
             self.src_mark(f, SRC_REQ | si);
@@ -45271,6 +47465,93 @@ extend Prover {
 
     fn call_in(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) {
         self.pdef.clear_copy();
+        // Fast path for compiled pure non-generic scalar-parameter lemmas and pure recursive `spec fn`s.
+        if !self.facts_only && t.intr == ir::CI_NONE && t.callee.node != NODE_NONE && t.recv == TYPE_NONE && t.targs_len == 0 && t.dests_len <= 1 && t.args_len <= 8 && self.subst.len() == 0 && (self.is_lemma(
+            t.callee,
+        ) || (self.ghost_fn || self.in_ghost) && !self.eager_lazy && t.dests_len == 1 && self.is_ghost(t.callee)) {
+            let ck = t.callee.module as u64 << 32 | t.callee.node as u64;
+            let pi = if let Some(v) = self.pure_lemmas.get(&ck) {
+                *v
+            } else {
+                self.compile_pure_lemma(t.callee, ck)
+            };
+            if pi != NONE {
+                let pl = self.pure_lemma_list[pi as usize];
+                let own = t.callee.module == self.owner.module && t.callee.node == self.owner.node;
+                let cycle = !own && pl.scc_id != NONE && self.me != NONE && pl.scc_id == self.shared().scc[self.me as usize];
+                if pl.arity as u32 == t.args_len && !cycle && (!own || pl.has_dec && path.m0 != NONE) {
+                    if pl.is_spec {
+                        let r = self.call_value(b, b.module, &mut path.state, t, false);
+                        if r != NONE {
+                            if own && pl.has_dec {
+                                let mut xs: [u32; 8] = [0; 8];
+                                for j in 0..t.args_len {
+                                    xs[j as usize] = self.operand(
+                                        b,
+                                        b.module,
+                                        &mut path.state,
+                                        b.oper_arg((t.args_start + j) as usize),
+                                        false,
+                                    );
+                                }
+                                let mem = path.state[path.state.len() - 1];
+                                let v = self.tmpl_eval_slice(pl.dec_node, xs[0..t.args_len as usize], false, mem, 0);
+                                let goal = self.decrease(v, path.m0);
+                                self.oblige_str(
+                                    &path.pc,
+                                    goal,
+                                    OB_DECREASES << 56 | t.span.start as u64,
+                                    t.span,
+                                    "cannot prove that the 'decreases' measure decreases at this call",
+                                    "it must stay at least 0 and be smaller than at the function's start",
+                                );
+                            }
+                            self.write_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), r, false);
+                            return;
+                        }
+                    } else {
+                        let mut xs: [u32; 8] = [0; 8];
+                        for j in 0..t.args_len {
+                            xs[j as usize] = self.operand(
+                                b,
+                                b.module,
+                                &mut path.state,
+                                b.oper_arg((t.args_start + j) as usize),
+                                false,
+                            );
+                        }
+                        let mem = path.state[path.state.len() - 1];
+                        if own && pl.has_dec {
+                            let v = self.tmpl_eval_slice(pl.dec_node, xs[0..t.args_len as usize], false, mem, 0);
+                            let goal = self.decrease(v, path.m0);
+                            self.oblige_str(
+                                &path.pc,
+                                goal,
+                                OB_DECREASES << 56 | t.span.start as u64,
+                                t.span,
+                                "cannot prove that the 'decreases' measure decreases at this call",
+                                "it must stay at least 0 and be smaller than at the function's start",
+                            );
+                        }
+                        if !self.in_ghost || pl.ends {
+                            for j in pl.ens_st..pl.ens_st + pl.ens_n {
+                                let fe = self.tmpl_eval_slice(
+                                    self.pure_lemma_ens[j as usize],
+                                    xs[0..t.args_len as usize],
+                                    true,
+                                    mem,
+                                    0,
+                                );
+                                if fe != NONE {
+                                    path.pc.push(fe);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
 
         // A byte copy into a block or an inline array: those bytes (`mem_copy`).
         if t.intr != ir::CI_NONE && self.mem_copy(b, path, t) {
