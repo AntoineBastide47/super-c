@@ -53,4 +53,6 @@ register allocation, ABI, object format, and linker rules live in `super-c-targe
 - **Content-keyed object reuse:** `__sc_native_keys` records each object's 128-bit input key
   (`nat_piece_key`, covering config, compiler, asm, bodies/data, symbol refs, and line rows
   when debug is on) and output byte hash (`nat_bytes_hash`). Reused objects are verified
-  against their byte hash and passed to the linker from memory.
+  against their byte hash and passed to the linker from memory. Non-prelude `std` objects also
+  share across projects in `<cache>/.obj/` (`nat_cg_base` key, `SCO1` envelope carrying IPRA
+  clobber masks, byte hash, and object bytes; debug builds include `comp_dir`).

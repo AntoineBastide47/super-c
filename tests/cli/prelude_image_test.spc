@@ -298,7 +298,7 @@ fn projects_and_scripts_share_one_prelude_cache() {
     let entries = du::list_dir(&cache, true).unwrap();
     for i in 0..entries.len() {
         let name = entries.at(i).as_str();
-        assert(name == ".prelude" || name == ".prove", "cache base holds only shared directories");
+        assert(name == ".prelude" || name == ".prove" || name == ".obj", "cache base holds only shared directories");
     }
 }
 

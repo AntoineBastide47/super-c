@@ -138,6 +138,9 @@ const DAG_EDGES: usize = 64;
 
 // No condition (`LoopOpt::minmax`).
 const NONE16: u16 = 0xFFFF;
+// Sentinel `vdr` entries for widening sums emitted as `O_VDOT(acc, x, splat(1))`.
+const VDR_SUM_U: u32 = 0x80000000;
+const VDR_SUM_S: u32 = 0x80000001;
 
 // How the copies of a partially unrolled loop keep a header parameter (`LoopOpt.ured`).
 const RED_NONE: u8 = 0; // each copy takes the value the copy before passes back
@@ -547,6 +550,8 @@ pub(package) struct LoopOpt {
     pub(package) vmulw: u16,
     /// The dot products the target computes in registers (`Package.vec_dot`).
     pub(package) vdot: u16,
+    /// Whether a single-instruction byte dot product beats `O_VSUMW` for summing unsigned bytes into 4-byte lanes (`Cpu.dot_sum`).
+    pub(package) vdot_sum: bool,
     // Per instruction of the body, the idiom it is the root of (ID_*, 0: none) and its narrow operands
     // (`vida`, `vidb`; VNONE for the constant `vidk`).
     vid: Vector<u8>,
@@ -1130,7 +1135,13 @@ extend LoopOpt {
                 continue;
             }
             if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.vplan(b, ptr, fmath, h, p, u, cl, false) {
-                self.vectorize(b, h, p, u, self.vcopies(b, self.const_cap(b, h, p, bu.vector)));
+                let mut vcap = bu.vector;
+                // Tiny single-reduction dot-product loops (`udot`/`sdot`/`vpdpbusd`) saturate multiple SIMD
+                // pipes with 8 independent accumulators (128 B/iter on 16-byte vectors).
+                if self.vred.len() == 1 && self.vdr[0] != 0 && self.vaccs >= 8 && self.vacc.len() <= 2 && b.blocks[u as usize].len <= 12 {
+                    vcap = vcap.max(8);
+                }
+                self.vectorize(b, h, p, u, self.vcopies(b, self.const_cap(b, h, p, vcap)));
                 nt += 1;
                 continue;
             }
@@ -4904,7 +4915,7 @@ extend LoopOpt {
                 };
                 // A dot product's second narrow operand: a lane value, invariant, or a constant (`vidk`).
                 let dx = self.vdr[self.red_of(i) as usize];
-                if dx != 0 {
+                if dx != 0 && dx < VDR_SUM_U {
                     let o2 = self.vidb[dx as usize - 1];
                     if o2 != VNONE && self.kind(b, u, o2) != VK_LANE && self.kind(b, u, o2) != VK_INV && self.defined_in(
                         o2,
@@ -6537,6 +6548,31 @@ extend LoopOpt {
                 self.vtried = true;
                 self.vdot_at = x as u32 + 1;
                 return (4u32, self.vida[x], n);
+            }
+        }
+        // A widening sum of signed narrow values (`sext`) into 4-byte lanes via `O_VDOT(s, acc, x, splat(1))`
+        // where the target computes signed byte or i16 dot products in registers.
+        if ot.op == O_SEXT && self.vk[x] == 0 && self.reads(b, u, o) == 1 && type_bytes(ty, 8) == 4 {
+            let nt = b.type_of(ot.a);
+            if is_int(nt) {
+                let nb = type_bytes(nt, 8);
+                if (nb == 1 || nb == 2) && (self.vdot >> 8 & nb as u16) != 0 {
+                    self.vk[x] = VK_IDI;
+                    self.vtried = true;
+                    self.vdot_at = VDR_SUM_S;
+                    return (4u32, ot.a, nb);
+                }
+            }
+        }
+        // A widening sum of unsigned bytes (`zext`) into 4-byte lanes via single-instruction `O_VDOT(acc, x, splat(1))`
+        // where `udot` or `vpdpbusd` (`vdot_sum`) beats pairwise widening sums.
+        if ot.op == O_ZEXT && self.vk[x] == 0 && self.reads(b, u, o) == 1 && type_bytes(ty, 8) == 4 && self.vdot_sum && (self.vdot & 1) != 0 {
+            let nt = b.type_of(ot.a);
+            if is_int(nt) && type_bytes(nt, 8) == 1 {
+                self.vk[x] = VK_IDI;
+                self.vtried = true;
+                self.vdot_at = VDR_SUM_U;
+                return (4u32, ot.a, 1u32);
             }
         }
         let (y, nt) = if self.vid[x] == ID_ABSD || self.vid[x] == ID_ABSDS {
@@ -9555,24 +9591,32 @@ extend LoopOpt {
                     // A dot product: the accumulator plus the narrow lanes' products, summed by runs.
                     let r = self.red_of(i);
                     let acc = VPARAM | vps + 1 + r * nv + c;
-                    let dx = self.vdr[r as usize] - 1;
-                    let nt = vec_type(b.type_of(self.vida[dx as usize]), self.vlanes);
-                    let xv = self.vval(b, u, c, self.vida[dx as usize]);
-                    let yv = if self.vidb[dx as usize] == VNONE {
-                        self.vsplat_const(b, nt, self.vidk[dx as usize], b.locs[i as usize])
+                    let d = self.vdr[r as usize];
+                    let (xv, yv, aux) = if d >= VDR_SUM_U {
+                        let rn = self.vrn[r as usize];
+                        let nt = vec_type(b.type_of(rn), self.vlanes);
+                        (
+                            self.vval(b, u, c, rn),
+                            self.vsplat_const(b, nt, 1, b.locs[i as usize]),
+                            ast::pick(d == VDR_SUM_S, DOT_SIGNED, 0u16)
+                        )
                     } else {
-                        self.vval(b, u, c, self.vidb[dx as usize])
+                        let dx = d - 1;
+                        let nt = vec_type(b.type_of(self.vida[dx as usize]), self.vlanes);
+                        let yv = if self.vidb[dx as usize] == VNONE {
+                            self.vsplat_const(b, nt, self.vidk[dx as usize], b.locs[i as usize])
+                        } else {
+                            self.vval(b, u, c, self.vidb[dx as usize])
+                        };
+                        (
+                            self.vval(b, u, c, self.vida[dx as usize]),
+                            yv,
+                            ast::pick(self.vid[dx as usize] == ID_MULWS, DOT_SIGNED, 0u16)
+                        )
                     };
                     self.vmap[at] = self.vi(
                         b,
-                        Inst {
-                            op: O_VDOT,
-                            ty: self.acc_ty(b, r),
-                            aux: ast::pick(self.vid[dx as usize] == ID_MULWS, DOT_SIGNED, 0u16),
-                            a: acc,
-                            b: xv,
-                            c: yv,
-                        },
+                        Inst { op: O_VDOT, ty: self.acc_ty(b, r), aux: aux, a: acc, b: xv, c: yv },
                         b.locs[i as usize],
                     );
                 } else if k == VK_RED && self.vwa[self.red_of(i) as usize] != 0 {
@@ -14558,6 +14602,11 @@ extend LoopOpt {
             // A widening sum of the bytes into lanes of 0.
             let z = self.vsplat_const(b, vt, 0, l);
             return self.vi(b, Inst { op: O_VSUMW, ty: vt, aux: 0, a: z, b: cs, c: VNONE }, l);
+        }
+        if eb == 4 && (self.vdot & 1) != 0 {
+            let z = self.vsplat_const(b, vt, 0, l);
+            let ones = self.vsplat_const(b, bt, 1, l);
+            return self.vi(b, Inst { op: O_VDOT, ty: vt, aux: 0, a: z, b: cs, c: ones }, l);
         }
         let v = self.vi(b, Inst { op: O_BITCAST, ty: vt, aux: 0, a: cs, b: VNONE, c: VNONE }, l);
         return self.byte_sums(b, vt, v, l);
@@ -19640,9 +19689,11 @@ extend LoopOpt {
                 return false;
             }
         }
-        // Find a +1 induction variable header param.
+        // Find a +1 integer induction variable, or a pointer induction variable stepping by a scalar element size.
         let mut iv = VNONE;
         let mut j_init = VNONE;
+        let mut is_ptr_iv = false;
+        let mut ptr_step: i64 = 0;
         for q in 0..hb.param_len as u32 {
             let pv = VPARAM | hb.param_start + q;
             let ty = b.params[(hb.param_start + q) as usize];
@@ -19663,6 +19714,30 @@ extend LoopOpt {
                 iv = pv;
                 j_init = ji;
                 break;
+            }
+        }
+        if iv == VNONE {
+            for q in 0..hb.param_len as u32 {
+                let pv = VPARAM | hb.param_start + q;
+                if b.params[(hb.param_start + q) as usize] != T_PTR {
+                    continue;
+                }
+                let nx = b.edge_arg(back_ed, q);
+                if nx == VNONE || (nx & (VPARAM | VFLAG)) != 0 {
+                    continue;
+                }
+                let nt = b.insts[nx as usize];
+                if nt.op == O_PTRADD && nt.a == pv && nt.b == VNONE {
+                    let st = (nt.c as i32) as i64;
+                    let ji = b.edge_arg(entry_ed, q);
+                    if (st == 1 || st == 2 || st == 4 || st == 8) && ji != VNONE && !self.defined_in(ji) {
+                        iv = pv;
+                        j_init = ji;
+                        is_ptr_iv = true;
+                        ptr_step = st;
+                        break;
+                    }
+                }
             }
         }
         if iv == VNONE {
@@ -19692,7 +19767,12 @@ extend LoopOpt {
                 }
                 let ty = b.type_of(t.b);
                 let eb = type_bytes(ty, ptr) as i64;
-                let (base, sc, off) = self.cf_addr(b, t.a, iv, t.c as i32);
+                let (base, sc, off) = if is_ptr_iv {
+                    let (ok, d) = cf_ptr_addr(b, t.a, iv, t.c as i32);
+                    (ast::pick(ok, j_init, VNONE), ptr_step, d)
+                } else {
+                    self.cf_addr(b, t.a, iv, t.c as i32)
+                };
                 st_i[n_st] = i;
                 st_base[n_st] = ast::pick(sc == eb, base, VNONE);
                 st_off[n_st] = off;
@@ -19703,7 +19783,12 @@ extend LoopOpt {
             } else if t.op == O_LOAD && !is_vec(t.ty) && t.ty != T_I128 && n_ld < 32 {
                 let eb = type_bytes(t.ty, ptr) as i64;
                 if eb == 1 || eb == 2 || eb == 4 || eb == 8 {
-                    let (base, sc, off) = self.cf_addr(b, t.a, iv, t.c as i32);
+                    let (base, sc, off) = if is_ptr_iv {
+                        let (ok, d) = cf_ptr_addr(b, t.a, iv, t.c as i32);
+                        (ast::pick(ok, j_init, VNONE), ptr_step, d)
+                    } else {
+                        self.cf_addr(b, t.a, iv, t.c as i32)
+                    };
                     if base != VNONE && sc == eb {
                         ld_i[n_ld] = i;
                         ld_base[n_ld] = base;
@@ -19870,6 +19955,15 @@ extend LoopOpt {
             let off = fwd_off[fi];
             let ty = fwd_ty[fi];
             let aux = fwd_aux[fi];
+            if is_ptr_iv {
+                if off >= -2147483648 && off <= 2147483647 {
+                    preloads[fi] = b.push_at(
+                        Inst { op: O_LOAD, ty: ty, aux: aux, a: j_init, b: VNONE, c: (off as i32) as u32 },
+                        p_term,
+                    );
+                    continue;
+                }
+            }
             if is_const(b, j_init) {
                 let d = raw_const(b, j_init) as i64 * eb + off;
                 if d >= -2147483648 && d <= 2147483647 {
@@ -25052,7 +25146,150 @@ pub(package) fn down_counts(b: &mut Body, inner: []u32, lparent: []u32, ll: &mut
     return any;
 }
 
-// `down_counts` of the loop block `h` heads, which `e` enters (from `g`, its one predecessor, or NONE)
+const fn cf_ptr_addr(b: &Body, a0: Value, piv: Value, disp0: i64) (bool, i64) {
+    let mut a = a0;
+    let mut disp = disp0;
+    for _ in 0..4u32 {
+        if a == piv {
+            return (true, disp);
+        }
+        if a == VNONE || (a & (VPARAM | VFLAG)) != 0 {
+            return (false, 0);
+        }
+        let t = b.insts[a as usize];
+        if t.op != O_PTRADD || t.b != VNONE {
+            return (false, 0);
+        }
+        disp += t.c as i32;
+        a = t.a;
+    }
+    return (a == piv, disp);
+}
+
+/// Rebase loop pointer accesses after a constant pointer increment (`n = ptradd p, c`) onto `n`
+/// (`load/store n + (off - c)`) when every remaining use of `p` after `n` is rewritable so `p` dies at
+/// `n` and updates in place with no back-edge copy.
+pub(package) fn bump_loop_ptrs(
+    b: &mut Body,
+    ptr: u32,
+    dpre: []u32,
+    dpost: []u32,
+    blk_of: []u32,
+    ops_at: []u32,
+    ops: []Value,
+    ll: &LoopLatches,
+) bool {
+    if !ll.has_loops {
+        return false;
+    }
+    let nb = b.blocks.len();
+    let ni = b.insts.len();
+    let mut any = false;
+    let mut rws = Vector::<u32>::new();
+    for h in 0..nb as u32 {
+        let u = ll.latch[h as usize];
+        if ll.into[h as usize] != 2 || u == NONE || u == PIV_MANY {
+            continue;
+        }
+        let tu = term(b, u);
+        let back = if tu.op == O_JMP && b.edge_target(tu.a) == h {
+            tu.a
+        } else if tu.op == O_BR && b.edge_target(tu.b) == h && b.edge_target(tu.c) != h {
+            tu.b
+        } else if tu.op == O_BR && b.edge_target(tu.c) == h && b.edge_target(tu.b) != h {
+            tu.c
+        } else {
+            NONE
+        };
+        if back == NONE {
+            continue;
+        }
+        let hb = b.blocks[h as usize];
+        for q in 0..hb.param_len as u32 {
+            if b.params[(hb.param_start + q) as usize] != T_PTR {
+                continue;
+            }
+            let p = VPARAM | hb.param_start + q;
+            let n = b.edge_arg(back, q);
+            if n == VNONE || (n & (VPARAM | VFLAG)) != 0 || n as usize >= ni {
+                continue;
+            }
+            let nt = b.insts[n as usize];
+            if nt.op != O_PTRADD || nt.a != p || nt.b != VNONE {
+                continue;
+            }
+            let step = (nt.c as i32) as i64;
+            if step == 0 || step < -256 || step > 256 {
+                continue;
+            }
+            let nbk = blk_of[n as usize];
+            if dpre[nbk as usize] > dpre[u as usize] || dpost[u as usize] > dpost[nbk as usize] {
+                continue;
+            }
+            // Check every use of `p` in the body: uses strictly before `n` stay; every other use
+            // must be dominated by `n` and be a load/store whose rebased offset fits cleanly.
+            rws.truncate(0);
+            let mut ok = true;
+            for i in 0..ni as u32 {
+                if !ok {
+                    break;
+                }
+                if i == n {
+                    continue;
+                }
+                let mut uses_p = false;
+                for ox in ops_at[i as usize]..ops_at[i as usize + 1] {
+                    if ops[ox as usize] == p {
+                        uses_p = true;
+                        break;
+                    }
+                }
+                if !uses_p {
+                    continue;
+                }
+                let k = blk_of[i as usize];
+                if k == nbk && i < n {
+                    continue;
+                }
+                if k != nbk && dpre[k as usize] < dpre[nbk as usize] && dpost[k as usize] >= dpost[nbk as usize] {
+                    continue;
+                }
+                let dom_by_n = k == nbk && i > n || k != nbk && dpre[nbk as usize] <= dpre[k as usize] && dpost[k as usize] <= dpost[nbk as usize];
+                if !dom_by_n {
+                    ok = false;
+                    break;
+                }
+                let t = b.insts[i as usize];
+                if t.op != O_LOAD && t.op != O_STORE || t.a != p || t.op == O_STORE && t.b == p {
+                    ok = false;
+                    break;
+                }
+                let old_off = (t.c as i32) as i64;
+                let new_off = old_off - step;
+                let fits = if ptr == 4 {
+                    step > 0 && old_off >= step && new_off >= 0 && new_off <= 0x7FFFFFFF
+                } else {
+                    new_off >= -256 && new_off <= 255
+                };
+                if !fits {
+                    ok = false;
+                    break;
+                }
+                rws.push(i);
+            }
+            if ok && rws.len() != 0 {
+                for r in 0..rws.len() {
+                    let i = rws[r] as usize;
+                    let new_off = (((b.insts[i].c as i32) as i64 - step) as i32) as u32;
+                    b.insts[i].a = n;
+                    b.insts[i].c = new_off;
+                }
+                any = true;
+            }
+        }
+    }
+    return any;
+}
 // and whose block `u` jumps back: whether it changed it. `cnt` holds the reads of the body's `ni`
 // instructions, then its parameters (`piv_count`).
 fn down_loop(b: &mut Body, h: u32, e: u32, g: u32, u: u32, cnt: &Vector<u32>, ni: usize) bool {

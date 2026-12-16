@@ -86,6 +86,40 @@ jobs:
           "./$bin" build ci/parallel_smoke.spc -o "$smoke"
           SC_LEAK_CHECK=fatal "./$smoke"
 
+      - name: Pre-generate bundled std proof cache
+        run: |
+          set -eu
+          bin="super-c${BINEXT:-}"
+          rm -rf dist_prove_tmp
+          mkdir -p dist_prove_tmp/cache
+          cat > dist_prove_tmp/all_std.spc << 'EOF'
+          import std::slice;
+          import std::map;
+          import std::set;
+          import std::array;
+          import std::box;
+          import std::iter;
+          import std::float;
+          import std::int;
+          import std::static_vector;
+          import std::collections::bits;
+          import std::collections::btree;
+          import std::collections::deque;
+          import std::collections::heap;
+          import std::fs as sfs;
+          import std::net as snet;
+          import std::time as stime;
+          import std::parallel::runtime as prt;
+          import std::simd;
+          import std::math::all;
+          fn main() i32 {
+              return 0;
+          }
+          EOF
+          SC_PROVE_FULL_STD=1 SC_CACHE_DIR="$PWD/dist_prove_tmp/cache" "./$bin" build dist_prove_tmp/all_std.spc -o "dist_prove_tmp/a_dbg${BINEXT:-}"
+          SC_PROVE_FULL_STD=1 SC_CACHE_DIR="$PWD/dist_prove_tmp/cache" "./$bin" release dist_prove_tmp/all_std.spc -o "dist_prove_tmp/a_rel${BINEXT:-}"
+          test -d dist_prove_tmp/cache/.prove
+
       - name: Package
         run: |
           set -eu
@@ -95,14 +129,17 @@ jobs:
           if [ "${{ inputs.target }}" = windows ]; then
             cp "$bin" "dist/${name}/super-c.exe"
             cp -R std ffi "dist/${name}/"
+            cp -R dist_prove_tmp/cache/.prove "dist/${name}/prove"
             ( cd dist && 7z a -bso0 "../${name}.zip" "${name}" )
             echo "ASSET=${name}.zip" >> "$GITHUB_ENV"
           else
             cp "$bin" "dist/${name}/super-c"
             cp -R std ffi "dist/${name}/"
+            cp -R dist_prove_tmp/cache/.prove "dist/${name}/prove"
             tar -C dist -czf "${name}.tar.gz" "${name}"
             echo "ASSET=${name}.tar.gz" >> "$GITHUB_ENV"
           fi
+          rm -rf dist_prove_tmp
 
       - uses: actions/upload-artifact@v7
         with:

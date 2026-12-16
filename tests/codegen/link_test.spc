@@ -11,6 +11,8 @@ import target::coff as coff;
 import target::elf as telf;
 import link::elf as lelf;
 import link::pe;
+import link::wasm as lwasm;
+import target::wasm as tw;
 import link::util as lu;
 import std::platform::fs;
 import module::loader as loader;
@@ -1257,4 +1259,29 @@ fn scratch_writers_and_hot_warm_cold_text_ordering() {
         }
         assert(found, "COFF hot/cold text sections emitted");
     }
+}
+
+// Post-link Wasm bytecode peephole: folds constants, turns `local.set X; local.get X` into
+// `local.tee X`, inverts `i32.lt_s; i32.eqz` into `i32.ge_s`, drops dead code after `return`,
+// strips redundant trailing `return`, and prunes unused locals.
+@test
+fn wasm_peephole_folds_constants_and_prunes_dead_locals() {
+    let mut body = Vector::<u8>::new();
+    // 2 declared locals: local 1 (i32, unused) and local 2 (i32, used); nparams = 1 (param 0).
+    body.extend_from_slice([2u8, 1u8, tw::I32, 1u8, tw::I32]);
+    // i32.const 10; i32.const 32; i32.add -> i32.const 42
+    body.extend_from_slice([tw::I32_CONST, 10u8, tw::I32_CONST, 32u8, tw::I32_ADD]);
+    // local.set 2; local.get 2 -> local.tee 1 (after pruning unused local 1!)
+    body.extend_from_slice([tw::LOCAL_SET, 2u8, tw::LOCAL_GET, 2u8]);
+    // local.get 0; i32.lt_s; i32.eqz -> local.get 0; i32.ge_s
+    body.extend_from_slice([tw::LOCAL_GET, 0u8, tw::I32_LT_S, tw::I32_EQZ]);
+    // return; i32.const 99; drop; end -> end (dead code + trailing return dropped)
+    body.extend_from_slice([tw::RETURN, tw::I32_CONST, 99u8, tw::DROP, tw::END]);
+    let orig_len = body.len();
+    lwasm::peephole_wasm_body(&mut body, 1);
+    assert(body.len() < orig_len, "peephole shrinks body");
+    // Expected: 1 group of 1 i32 local (`01 01 7F`), `i32.const 42` (`41 2A`), `local.tee 1` (`22 01`),
+    // `local.get 0` (`20 00`), `i32.ge_s` (`4E`), `end` (`0B`).
+    let want: [u8; 11] = [1, 1, tw::I32, tw::I32_CONST, 42, tw::LOCAL_TEE, 1, tw::LOCAL_GET, 0, tw::I32_GE_S, tw::END];
+    assert_eq(body.as_slice(), want[0..11]);
 }

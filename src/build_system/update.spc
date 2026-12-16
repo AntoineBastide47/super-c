@@ -738,6 +738,11 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
     } else {
         String::new()
     };
+    let dist_prove = if dist_root.len() != 0 {
+        loader::join2(&dist_root, "prove")
+    } else {
+        String::new()
+    };
 
     if files_equal(exe, &new_bin) && (dist_root.len() == 0 || is_dir(&dist_std) && is_dir(&dist_ffi)) {
         bsys::rm_rf(&tmp_dir);
@@ -757,6 +762,7 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
 
     let mut staged_std = String::new();
     let mut staged_ffi = String::new();
+    let mut staged_prove = String::new();
     if dist_root.len() != 0 {
         let src_std = loader::join2(&root, "std");
         if is_dir(&src_std) {
@@ -785,6 +791,24 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
                 return 1;
             }
         }
+        let src_prove = loader::join2(&root, "prove");
+        if is_dir(&src_prove) {
+            staged_prove = format("{}.new.{}", dist_prove.as_str(), pid);
+            bsys::rm_rf(&staged_prove);
+            if !bsys::copy_tree(&src_prove, &staged_prove, 0) {
+                let _ = fs::unlink(&tmp_bin);
+                if staged_std.len() != 0 {
+                    bsys::rm_rf(&staged_std);
+                }
+                if staged_ffi.len() != 0 {
+                    bsys::rm_rf(&staged_ffi);
+                }
+                bsys::rm_rf(&staged_prove);
+                bsys::rm_rf(&tmp_dir);
+                eprintln("update: cannot stage '{}'", dist_prove.as_str());
+                return 1;
+            }
+        }
     }
 
     if fs::rename(&tmp_bin, exe).is_err() {
@@ -794,6 +818,9 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
         }
         if staged_ffi.len() != 0 {
             bsys::rm_rf(&staged_ffi);
+        }
+        if staged_prove.len() != 0 {
+            bsys::rm_rf(&staged_prove);
         }
         bsys::rm_rf(&tmp_dir);
         eprintln("update: cannot replace '{}'", exe);
@@ -809,11 +836,17 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
         eprintln("update: cannot replace '{}'", dist_ffi.as_str());
         trees_ok = false;
     }
+    if staged_prove.len() != 0 && !swap_staged_dir(&staged_prove, &dist_prove, pid) {
+        eprintln("update: cannot replace '{}'", dist_prove.as_str());
+        trees_ok = false;
+    }
     bsys::rm_rf(&tmp_dir);
     if !trees_ok {
         return 1;
     }
-    if staged_std.len() != 0 || staged_ffi.len() != 0 {
+    if staged_prove.len() != 0 {
+        println("updated {} (+ std, ffi, prove)", exe);
+    } else if staged_std.len() != 0 || staged_ffi.len() != 0 {
         println("updated {} (+ std, ffi)", exe);
     } else {
         println("updated {}", exe);

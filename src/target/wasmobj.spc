@@ -88,6 +88,7 @@ pub(package) struct WObj {
     pub(package) simd: bool, // a body uses v128
     pub(package) bulk: bool, // a body uses `memory.fill` or `memory.copy`
     pub(package) tail_call: bool, // a body uses `return_call` or `return_call_indirect`
+    pub(package) multivalue: bool, // a body or call uses multi-value returns
     /// With debug information: the package's file paths by file id and the compile directory.
     pub(package) debug: bool,
     pub(package) files: Vector<String>,
@@ -446,6 +447,9 @@ pub(package) fn write(o: &WObj, out: &mut Vector<u8>) {
     }
     if o.tail_call {
         feats.push("tail-call");
+    }
+    if o.multivalue {
+        feats.push("multivalue");
     }
     ob::uleb(&mut tf, feats.len() as u64);
     for i in 0..feats.len() {

@@ -108,6 +108,7 @@ pub(package) fn run_script(o: &ScriptOpts) i32 {
         }
     }
     p.prove_dir = ocache::prove_dir();
+    p.obj_dir = ocache::obj_dir();
     if stdlib::getenv("SC_CEMIT_STATS") != null {
         eprintln("phase load: {} ms", ticks_ms() - tl0);
     }

@@ -6618,8 +6618,13 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         if whole_exe {
             lopt::internalize_and_prune(pkg, &held_ref, cbe::lir_requested(p));
         }
-        // Each body's cold regions to functions of their own, in the cold text (`outline_cold`).
+        // Each body's cold regions to functions of their own, in the cold text (`outline_cold`),
+        // followed by cold-argument outlining and post-opt exact + 1-const-diff function merging.
         lopt::outline_cold_jobs(pkg, p.jobs);
+        lopt::outline_cold_args(pkg);
+        if whole_exe {
+            lopt::merge_funcs_jobs(pkg, &held_ref, cbe::lir_requested(p), p.jobs);
+        }
         o.lir = Some(l);
     } else if o.lir.is_some() {
         // Strip `O_ASSUME` markers in unoptimized (`-O0`) builds so codegen emits 0 instructions.
@@ -13013,7 +13018,9 @@ fn nat_piece_key(
     let mut h = ch::Hash128 { a: base ^ 0x2545F4914F6CDD1Du64, b: compiler_id() };
     h.w(os as u64 << 32 | isa as u64);
     h.s(text);
-    h.s(&pk.comp_dir);
+    if pk.debug {
+        h.s(&pk.comp_dir);
+    }
     if wasm && pk.debug {
         h.w(pk.files.len() as u64);
         for k in 0..pk.files.len() {
@@ -13384,12 +13391,155 @@ struct NatTask {
     pub(package) want_h: u64,
     pub(package) path: *const String,
     pub(package) chash: *mut u64,
-    pub(package) reuse: *mut bool,
+    pub(package) reuse: *mut u8,
+    pub(package) obj_dir: *const String,
+    pub(package) share_obj: bool,
     pub(package) ipra_ptr: *mut u64,
     pub(package) ipra_len: usize,
     pub(package) piece: u32,
     pub(package) my_scc: u32,
     pub(package) my_part: u32,
+}
+
+// Shared std native object cache magic (`"SCO1"`).
+const SHARED_OBJ_MAGIC: u32 = 0x53434F31u32;
+
+// Path of shared std native object `key` inside `dir` (`<dir>/<32-hex>.o`).
+fn nat_shared_obj_path(dir: str, key: u128) String {
+    let mut name = String::with_capacity(34);
+    ocache::hex64((key >> 64) as u64, &mut name);
+    ocache::hex64(key as u64, &mut name);
+    name.push_str(".o");
+    return loader::join2(dir, &name);
+}
+
+const fn rd_u32_le(b: &Vector<u8>, at: usize) u32 {
+    return b[at] as u32 | b[at + 1] as u32 << 8 | b[at + 2] as u32 << 16 | b[at + 3] as u32 << 24;
+}
+
+const fn rd_u64_le(b: &Vector<u8>, at: usize) u64 {
+    return rd_u32_le(b, at) as u64 | rd_u32_le(b, at + 4) as u64 << 32;
+}
+
+fn wr_u32_le(out: &mut Vector<u8>, v: u32) {
+    out.push((v & 0xFF) as u8);
+    out.push((v >> 8 & 0xFF) as u8);
+    out.push((v >> 16 & 0xFF) as u8);
+    out.push((v >> 24 & 0xFF) as u8);
+}
+
+fn wr_u64_le(out: &mut Vector<u8>, v: u64) {
+    wr_u32_le(out, v as u32);
+    wr_u32_le(out, (v >> 32) as u32);
+}
+
+// Read and verify a shared std native object envelope from `path`, restoring IPRA clobber masks
+// when `ipra_ptr != null` and writing object bytes + hash into `out` / `chash`.
+fn nat_shared_obj_read(
+    path: str,
+    fs: &Vector<u32>,
+    ipra_ptr: *mut u64,
+    ipra_len: usize,
+    out: &mut Vector<u8>,
+    chash: &mut u64,
+) bool {
+    let raw = switch lku::read(path) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    if raw.len() < 24 || rd_u32_le(&raw, 0) != SHARED_OBJ_MAGIC {
+        return false;
+    }
+    let want_ipra: u32 = if ipra_ptr != null {
+        fs.len() as u32
+    } else {
+        0u32
+    };
+    let n_ipra = rd_u32_le(&raw, 4);
+    let obj_len = rd_u32_le(&raw, 8) as usize;
+    let obj_hash = rd_u64_le(&raw, 16);
+    let hdr_end = 24usize + n_ipra as usize * 8usize;
+    if n_ipra != want_ipra || hdr_end + obj_len != raw.len() {
+        return false;
+    }
+    let mut obj = Vector::<u8>::with_capacity(obj_len);
+    if obj_len != 0 {
+        obj.extend_from_slice(raw[hdr_end..hdr_end + obj_len]);
+    }
+    if nat_bytes_hash(&obj) != obj_hash {
+        return false;
+    }
+    if ipra_ptr != null {
+        for i in 0..fs.len() {
+            let s = fs[i] as usize;
+            if s < ipra_len {
+                unsafe ipra_ptr[s] = rd_u64_le(&raw, 24 + i * 8);
+            }
+        }
+    }
+    *out = obj;
+    *chash = obj_hash;
+    return true;
+}
+
+// Atomically write a shared std native object envelope to `path` (temp file unique per pid + worker).
+fn nat_shared_obj_write(
+    path: str,
+    wid: usize,
+    fs: &Vector<u32>,
+    ipra_ptr: *mut u64,
+    ipra_len: usize,
+    obj: &Vector<u8>,
+    obj_hash: u64,
+) {
+    let n_ipra: u32 = if ipra_ptr != null {
+        fs.len() as u32
+    } else {
+        0u32
+    };
+    let mut buf = Vector::<u8>::with_capacity(24 + n_ipra as usize * 8 + obj.len());
+    wr_u32_le(&mut buf, SHARED_OBJ_MAGIC);
+    wr_u32_le(&mut buf, n_ipra);
+    wr_u32_le(&mut buf, obj.len() as u32);
+    wr_u32_le(&mut buf, 0u32);
+    wr_u64_le(&mut buf, obj_hash);
+    if ipra_ptr != null {
+        for i in 0..fs.len() {
+            let s = fs[i] as usize;
+            let mask = if s < ipra_len {
+                unsafe ipra_ptr[s]
+            } else {
+                0u64
+            };
+            wr_u64_le(&mut buf, mask);
+        }
+    }
+    if obj.len() != 0 {
+        buf.extend_from_slice(obj[0..obj.len()]);
+    }
+    let tmp = format("{}.{}.{}.tmp", path, process::pid().unwrap_or(0), wid);
+    let body = unsafe str::from_raw(buf.as_ptr(), buf.len());
+    let _ = settle(&tmp, path, write_file_parts(&tmp, body, ""));
+}
+
+// Codegen-only base hash for `nat_piece_key`: covers every compiler/target/package setting that
+// `nat::object_with_scratch` reads, independent of unrelated C headers or user cwd when `!pk.debug`.
+const fn nat_cg_base(p: &loader::Package, pk: &lir_ir::Package, use_ipra: bool) u64 {
+    let mut h = p.build_cfg as u64 << 40 ^ p.features.w[0].wrapping_mul(0x9E3779B97F4A7C15) ^ p.features.w[1];
+    h = h ^ p.build_target as u64 << 8 ^ p.arch as u64 ^ p.pic as u64 << 7 ^ p.lib_build as u64 << 6;
+    h = h ^ (p.opt as u64 & 0xFF) << 48 ^ p.cg.wrapping_mul(0xFF51AFD7ED558CCD);
+    h = h ^ pk.debug as u64 << 16 ^ pk.omit_fp as u64 << 17 ^ pk.no_plt as u64 << 18 ^ use_ipra as u64 << 19;
+    h = h ^ pk.protect as u64 << 20 ^ pk.split as u64 << 24 ^ pk.fmath as u64 << 32 ^ pk.ptr_bytes as u64 << 40;
+    for k in 0..p.simd_levels.len() {
+        let l = p.simd_levels[k];
+        h = h ^ (l.w[0] ^ l.w[1].rotate_left(29) ^ k as u64 + 1).wrapping_mul(0xD1B54A32D192ED03);
+    }
+    for k in 0..pk.copy_flags.len() {
+        h = h ^ (pk.copy_flags[k] as u64 ^ k as u64 + 1).wrapping_mul(0x94D049BB133111EB);
+    }
+    return h;
 }
 
 // Tasks read the finished LIR and their part's symbol lists, and write their own slots.
@@ -13412,12 +13562,35 @@ fn nat_task(t: NatTask, syms: &NatSyms, wid: usize) {
             if nat_bytes_hash(&b) == t.want_h {
                 unsafe *t.bytes = b;
                 unsafe *t.chash = t.want_h;
-                unsafe *t.reuse = true;
+                unsafe *t.reuse = 1;
                 unsafe *t.ok = true;
                 prt::preempt_mask_exit();
                 return;
             }
         }
+    }
+    let odir = if t.share_obj && t.obj_dir != null {
+        unsafe (*t.obj_dir).as_str()
+    } else {
+        ""
+    };
+    let spath = if key != 0 && odir.len() != 0 {
+        nat_shared_obj_path(odir, key)
+    } else {
+        String::new()
+    };
+    if spath.len() != 0 && nat_shared_obj_read(
+        &spath,
+        fs,
+        t.ipra_ptr,
+        t.ipra_len,
+        unsafe &mut *t.bytes,
+        unsafe &mut *t.chash,
+    ) {
+        unsafe *t.reuse = 2;
+        unsafe *t.ok = true;
+        prt::preempt_mask_exit();
+        return;
     }
     let slot = unsafe &mut *((*syms.slots.get()).as_mut_ptr() + wid);
     let mut sc = replace(slot, Option::<nat::ObjScratch>::None).unwrap_or(nat::ObjScratch::new());
@@ -13437,7 +13610,11 @@ fn nat_task(t: NatTask, syms: &NatSyms, wid: usize) {
         t.my_scc,
     );
     *slot = Some(sc);
-    unsafe *t.chash = nat_bytes_hash(unsafe &*t.bytes);
+    let ch = nat_bytes_hash(unsafe &*t.bytes);
+    unsafe *t.chash = ch;
+    if unsafe *t.ok && spath.len() != 0 && unsafe (*t.bytes).len() != 0 {
+        nat_shared_obj_write(&spath, wid, fs, t.ipra_ptr, t.ipra_len, unsafe &*t.bytes, ch);
+    }
     prt::preempt_mask_exit();
 }
 
@@ -14097,7 +14274,7 @@ fn native_plan(
     oks.resize_default(np);
     let mut pkeys = Vector::<u128>::new();
     pkeys.resize_default(np);
-    let mut reuse = Vector::<bool>::new();
+    let mut reuse = Vector::<u8>::new();
     reuse.resize_default(np);
     // Per piece, its path and the entry of the object there (`NAT_KEYS`).
     let mut want = Vector::<u128>::with_capacity(np);
@@ -14120,9 +14297,19 @@ fn native_plan(
         }
         paths.push(op);
     }
-    let base = nat_base(p);
-    let none = String::new();
     let use_ipra = !p.lib_build && p.opt >= 2 && nat::supports_ipra(p.build_target, p.arch) && np != 0;
+    let base = nat_cg_base(p, &l.pkg, use_ipra);
+    let shared_odir = if p.obj_dir.len() != 0 && stdlib::getenv("SC_NO_CACHE") == null && stdlib::getenv(
+        "SC_NO_EMIT_CACHE",
+    ) == null {
+        p.obj_dir.clone()
+    } else {
+        String::new()
+    };
+    if shared_odir.len() != 0 {
+        mkdir_p(&shared_odir);
+    }
+    let none = String::new();
     let ipra_path = build_out_path(root, NAT_IPRA, "");
     let mut ipra_prev = Map::<String, u64>::new();
     if use_ipra {
@@ -14359,6 +14546,8 @@ fn native_plan(
                     path: paths.at(q),
                     chash: chash.index_mut(q),
                     reuse: reuse.index_mut(q),
+                    obj_dir: &shared_odir,
+                    share_obj: shared_odir.len() != 0 && p.in_std((ppart[q] / 2) as usize),
                     ipra_ptr: ipra_ptr,
                     ipra_len: ipra_len,
                     piece: q as u32,
@@ -14473,6 +14662,8 @@ fn native_plan(
                     path: paths.at(q),
                     chash: chash.index_mut(q),
                     reuse: reuse.index_mut(q),
+                    obj_dir: &shared_odir,
+                    share_obj: shared_odir.len() != 0 && p.in_std((ppart[q] / 2) as usize),
                     ipra_ptr: null,
                     ipra_len: 0,
                     piece: lir_ir::NONE,
@@ -14547,7 +14738,7 @@ fn native_plan(
                 }
                 let mut q = first[part] as usize;
                 while q < np && ppart[q] as usize == part {
-                    if reuse[q] {
+                    if reuse[q] != 0 {
                         nr += 1;
                         let b = replace(bytes.index_mut(q), Vector::<u8>::new());
                         objs.push(
@@ -14556,7 +14747,7 @@ fn native_plan(
                                 own: part == 2 * m,
                                 piece: pnum[q],
                                 bytes: b,
-                                old: true,
+                                old: reuse[q] == 1,
                                 key: pkeys[q],
                                 chash: chash[q],
                             },
@@ -17168,6 +17359,132 @@ fn body_uses_float(p: &loader::Package, b: &irc::CoreBody, wflt: loader::LookupH
     return false;
 }
 
+// Bundled read-only `std` proof record directory: `SC_STD_PROVE_DIR`, else `<std_root>/../prove`
+// when present. Empty when `SC_NO_CACHE` is set or no bundled directory exists.
+fn bundled_prove_dir(p: &loader::Package) String {
+    let off = stdlib::getenv("SC_NO_CACHE");
+    if off != null && unsafe *off != 0 as char {
+        return String::new();
+    }
+    let ov = stdlib::get_env("SC_STD_PROVE_DIR").unwrap_or(String::new());
+    if ov.len() != 0 {
+        return ov;
+    }
+    if p.std_root.len() == 0 {
+        return String::new();
+    }
+    let d = loader::join2(loader::dirname_of(&p.std_root), "prove");
+    if file_mtime(&d) != 0 {
+        return d;
+    }
+    return String::new();
+}
+
+// Subset-independent full-module proof keys for `std` modules: depend only on the prover identity,
+// target/arch/bootstrap/fast-math, prelude full sources + `bc_var_hash`, and each `std` module's
+// own full source + `bc_var_hash` + transitive `std`/`ffi` import closure. Independent of user code,
+// `keep.kept` subsets (`bc_lazy`), recursion components, or host paths, so any program importing any
+// subset of a `std` module reuses the same full-module proof record.
+fn std_full_keys(p: &loader::Package, target: i32, mh_id: &Vector<u64>, mod_shell_h: &Vector<u64>) (
+    Vector<u64>,
+    Vector<bool>
+) {
+    let n = p.modules.len();
+    let fmath = p.cg & bman::CG_FAST_MATH;
+    let mut cfg = prover_id() ^ 0x5354445F46554C4Cu64;
+    let parts: [u64; 5] = [PROVE_CACHE_VERSION, p.arch as u64, target as u64, p.bootstrap as u64, fmath];
+    for j in 0..5 {
+        cfg = (cfg ^ parts[j]).wrapping_mul(0x100000001b3u64);
+    }
+    let mut s1 = Vector::<u64>::with_capacity(n);
+    let mut s2 = Vector::<u64>::with_capacity(n);
+    for m in 0..n {
+        let md = p.modules.at(m);
+        if p.in_std(m) || in_std_tree(p, m) {
+            let bch = bc_var_hash(p, m);
+            let f_std = mh_id[m] ^ bch.rotate_left(13) ^ mod_shell_h[m].rotate_left(31);
+            s1.push(ch::splitmix(f_std ^ md.src_id ^ 0x5851F42D4C957F2Du64));
+            s2.push(ch::splitmix(f_std.wrapping_add(md.src_id).rotate_left(17) ^ 0x14057B7EF767814Fu64));
+        } else {
+            s1.push(0);
+            s2.push(0);
+        }
+    }
+    let bmod = p.build_module;
+    let mut pre1 = cfg;
+    let mut pre2 = ch::splitmix(cfg);
+    for m in 0..n {
+        if p.modules.at(m).prelude && m as i32 != bmod {
+            pre1 = pre1.wrapping_add(s1[m]);
+            pre2 = pre2.wrapping_add(s2[m]);
+        }
+    }
+    let mut fkeys = Vector::<u64>::with_capacity(2 * n);
+    let mut fok = Vector::<bool>::with_capacity(n);
+    let mut clo = Vector::<Vector<ModuleId>>::with_capacity(n);
+    for m in 0..n {
+        if p.in_std(m) || in_std_tree(p, m) {
+            clo.push(p.import_closure(m as ModuleId));
+        } else {
+            clo.push(Vector::<ModuleId>::new());
+        }
+    }
+    let mut seen = Vector::<u32>::with_capacity(n);
+    seen.resize_default(n);
+    let mut work = Vector::<u32>::with_capacity(n);
+    for m in 0..n {
+        if !p.in_std(m) || !p.modules.at(m).has_ast || m as i32 == bmod {
+            fkeys.push(0);
+            fkeys.push(0);
+            fok.push(false);
+            continue;
+        }
+        let tag = m as u32 + 1;
+        work.clear();
+        seen.set(m, tag);
+        work.push(m as u32);
+        let mut all_std = true;
+        for _s in 0..n {
+            if work.len() == 0 {
+                break;
+            }
+            let x = work.pop().unwrap() as usize;
+            for j in 0..clo[x].len() {
+                let y = clo[x][j] as usize;
+                if y < n && seen[y] != tag {
+                    if !p.in_std(y) && !in_std_tree(p, y) {
+                        all_std = false;
+                        break;
+                    }
+                    seen.set(y, tag);
+                    work.push(y as u32);
+                }
+            }
+            if !all_std {
+                break;
+            }
+        }
+        if !all_std {
+            fkeys.push(0);
+            fkeys.push(0);
+            fok.push(false);
+            continue;
+        }
+        let mut k1 = pre1 ^ ch::splitmix(s1[m]);
+        let mut k2 = pre2 ^ ch::splitmix(s2[m] ^ 1);
+        for y in 0..n {
+            if seen[y] == tag && y != m && y as i32 != bmod && !p.modules.at(y).prelude {
+                k1 = k1.wrapping_add(s1[y]);
+                k2 = k2.wrapping_add(s2[y]);
+            }
+        }
+        fkeys.push(k1);
+        fkeys.push(k2);
+        fok.push(true);
+    }
+    return (fkeys, fok);
+}
+
 // The proof key of each module: what its proofs read, the module's own source, what the modules it
 // imports or names (`mod_refs`), transitively, show (their shapes, `tuc::Shapes`, when `sh` holds them,
 // else their sources: the bodies the proofs read count by their `@d` lines), the prelude's sources
@@ -17422,7 +17739,11 @@ fn prove_cached(
     let n = p.modules.len();
     let mut skip = Vector::<bool>::with_capacity(n);
     skip.resize_default(n);
-    let cache = p.gen_root.len() != 0 && prover_id() != 0;
+    let bundled = bundled_prove_dir(p);
+    let tree_cache = p.gen_root.len() != 0 && prover_id() != 0;
+    let shared_wr = p.prove_dir.len() != 0 && prover_id() != 0;
+    let cache = tree_cache || shared_wr || bundled.len() != 0 && prover_id() != 0;
+    let full_std_only = stdlib::getenv("SC_PROVE_FULL_STD") != null;
     let omi = prv::omi_set_of(p, keep);
     let mut mnames = Vector::<String>::with_capacity(n);
     let mut mh_id = Vector::<u64>::with_capacity(n);
@@ -17557,6 +17878,11 @@ fn prove_cached(
     } else {
         Vector::<u64>::new()
     };
+    let (fkeys, fok) = if cache {
+        std_full_keys(p, target, &mh_id, &mod_shell_h)
+    } else {
+        (Vector::<u64>::new(), Vector::<bool>::new())
+    };
     // A module's proofs are those of the bodies the build keeps of it, which for a std module depend on
     // the program (`bc_lazy`), their canonical Core IR content (`body_h`), any called std/ffi contract
     // surfaces (`std_contract_h`), and the recursion components they lie in (a `decreases` proof reads
@@ -17611,8 +17937,12 @@ fn prove_cached(
     for _m in 0..n {
         reads.push(Vector::<u64>::new());
     }
-    let path = build_out_path(&p.gen_root, PROVE_RECORD, "");
-    if cache {
+    let path = if tree_cache {
+        build_out_path(&p.gen_root, PROVE_RECORD, "")
+    } else {
+        String::new()
+    };
+    if tree_cache {
         let old_raw = loader::read_file(&path).unwrap_or(String::new());
         if let Some(old) = verify_record(&old_raw) {
             let mut have = Map::<u64, u64>::new();
@@ -17744,7 +18074,7 @@ fn prove_cached(
         }
     }
     // A module the tree's record misses: the shared record of its key (`prove_dir`), from any build tree.
-    let shared = cache && p.prove_dir.len() != 0;
+    let shared = shared_wr;
     if shared {
         let mut rec_ms = Vector::<usize>::new();
         let mut rec_paths = Vector::<String>::new();
@@ -17809,6 +18139,57 @@ fn prove_cached(
             }
         }
     }
+    // Subset-independent full-module `std` proof records: writable `prove_dir` first, then the
+    // read-only bundled `prove/` directory beside `std/`. Facts filter through `keep.ix` on load.
+    if cache {
+        for pass in 0..2 {
+            let dir = if pass == 0 {
+                p.prove_dir.as_str()
+            } else {
+                bundled.as_str()
+            };
+            if dir.len() == 0 {
+                continue;
+            }
+            let mut f_ms = Vector::<usize>::new();
+            let mut f_paths = Vector::<String>::new();
+            for m in 0..n {
+                if !skip[m] && fok[m] {
+                    f_ms.push(m);
+                    f_paths.push(record_in_dir(dir, fkeys[2 * m], fkeys[2 * m + 1]));
+                }
+            }
+            if f_ms.len() == 0 {
+                continue;
+            }
+            let mut r_ok = Vector::<bool>::new();
+            let mut r_data = Vector::<Vector<u8>>::new();
+            if f_paths.len() >= 32 && bfs::read_files(&f_paths, &mut r_ok, &mut r_data) {
+                for q in 0..f_ms.len() {
+                    if !r_ok[q] {
+                        continue;
+                    }
+                    let m = f_ms[q];
+                    let d = r_data.at(q);
+                    let raw_s = unsafe str::from_raw(d.as_ptr(), d.len());
+                    if let Some(text) = verify_record(raw_s) {
+                        skip.set(m, true);
+                        shared_facts(keep, &by_file, &mnames, text, facts);
+                    }
+                }
+            } else {
+                for q in 0..f_ms.len() {
+                    let m = f_ms[q];
+                    if let Some(raw_text) = loader::read_file(f_paths.at(q).as_str()) {
+                        if let Some(text) = verify_record(&raw_text) {
+                            skip.set(m, true);
+                            shared_facts(keep, &by_file, &mnames, text, facts);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut held = Vector::<bool>::with_capacity(n);
     held.resize_default(n);
     let mut fresh = Vector::<u64>::new();
@@ -17836,7 +18217,7 @@ fn prove_cached(
         }
         eprint("prove: {} to prove, {} from the proof record, {} workers\n", n - nh as usize, nh, p.jobs);
     }
-    if cache {
+    if tree_cache {
         let mut est_out: usize = n * 48 + (facts.len() + fresh.len()) * 96;
         for m in 0..n {
             if held[m] {
@@ -17950,6 +18331,26 @@ fn prove_cached(
         for m in 0..n {
             if held[m] && !skip[m] {
                 lines.index_mut(m).sort();
+                let write_full = fok[m] && !p.bc_lazy(m);
+                if write_full {
+                    let mut fbody = String::new();
+                    for q in 0..lines[m].len() {
+                        fbody.push_str(lines[m].at(q).as_str());
+                        fbody.push_byte(b'\n');
+                    }
+                    seal_record(&mut fbody);
+                    let frec = shared_record(p, fkeys[2 * m], fkeys[2 * m + 1]);
+                    if use_bfs {
+                        w_tmps.push(tmp_of(&frec));
+                        w_dsts.push(frec);
+                        w_bodies.push(fbody);
+                    } else {
+                        let _ = write_file_atomic(&frec, &fbody);
+                    }
+                }
+                if full_std_only {
+                    continue;
+                }
                 dlines.truncate(0);
                 for j in 0..reads[m].len() {
                     let r = reads[m][j];
@@ -18056,9 +18457,14 @@ fn shared_reads(
     return true;
 }
 
+// A proof record for `(k1, k2)` inside directory `dir`.
+fn record_in_dir(dir: str, k1: u64, k2: u64) String {
+    return loader::join2(dir, format("{:x}-{:x}", k1, k2).as_str());
+}
+
 // The shared proof record of the module whose key is `k1`, `k2` (`prove_cached`).
 fn shared_record(p: &loader::Package, k1: u64, k2: u64) String {
-    return loader::join2(&p.prove_dir, format("{:x}-{:x}", k1, k2).as_str());
+    return record_in_dir(&p.prove_dir, k1, k2);
 }
 
 // Whether proof fact payload `v` names a valid rvalue, `TM_CALL` block, switch edge, float fact,
@@ -19447,7 +19853,7 @@ pub(package) fn run_package(
     let testing = topts != null && unsafe (*topts).enabled;
     // The build reads only the std bodies it reaches: the instance graph seeds those the borrow pass
     // kept, and lowers any other one it needs.
-    p.lazy_std = true;
+    p.lazy_std = stdlib::getenv("SC_PROVE_FULL_STD") == null;
     p.ok = borrowck_all(p, &mut irkeep, testing, true) && p.ok;
     Global::trim();
     if !p.ok {

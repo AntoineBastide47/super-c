@@ -127,12 +127,14 @@ function. Never emit wrong machine code.
 Read the target `.spc` file for full tables:
   - **arm64 (`a64gen.spc`):** load/store pairing (`pair_next`, up to 7 pure scalar ops) with
     partial-store forwarding hazard guards (`store_fwd_hazard`), compact 1-byte rodata word-offset
-    jump tables (with wide-table retry), `FOLD_XUSE`/`FOLD_XIDX` extended operands, `FOLD_CCMP`
+    jump tables (with wide-table retry), `VOP_VDOT` widening dot reductions (`udot`/`sdot`),
+    `FOLD_XUSE`/`FOLD_XIDX` extended operands, `FOLD_CCMP`
     chains, `FOLD_FJOIN`, SVE predicated `FOLD_PRED`, PSTATE.DIT save/set/restore for
     `@constant_time`, direct and indirect sibling tail calls (`b`, `br x16`, and `-fno-plt` GOT
     jumps; guaranteed in all profiles for `@tail_call`, refusing non-register arguments).
   - **x86-64 (`x64gen.spc`):** `Code::relax` short jumps + adaptive 1/2/4-byte zero-relocation
-    rodata offset jump tables, `FOLD_LDOP` right
+    rodata offset jump tables, `VOP_VDOT` widening dot reductions (`vpdpbusd` on AVX-VNNI/AVX-512-VNNI,
+    `vpmaddubsw`/`pmaddwd` fallback on SSSE3/AVX2), `FOLD_LDOP` right
     memory operands, `FOLD_ZLANE`, `FOLD_VCMEM`, `FOLD_LEA`, AVX-512 predicated `FOLD_PRED`
     masked loop remainders up to 64 bytes (`vpred`), VEX encoding across all SSE ops and
     intrinsic templates in AVX2 bodies (`Code.vex` + `vzeroupper`), EVEX-safe float sign reads
@@ -141,7 +143,9 @@ Read the target `.spc` file for full tables:
     loops on ELF/COFF, direct and indirect sibling tail calls on SysV and Win64 (SEH-valid
     `REX.W jmp r64` on Win64; guaranteed in all profiles for `@tail_call`, refusing non-register
     arguments).
-  - **Wasm32 (`wasmgen.spc`):** `@tail_call` bodies lower returning direct and indirect calls to
+  - **Wasm32 (`wasmgen.spc`):** `VOP_VDOT` widening dot reductions
+    (`i32x4.relaxed_dot_i8x16_i7x16_add_s` on `relaxed-simd`, `extadd_pairwise` fallback on
+    `simd128`), `@tail_call` bodies lower returning direct and indirect calls to
     `return_call` (`0x12`) and `return_call_indirect` (`0x13`), emit the `+tail-call` target
     feature in `wasmobj.spc`, and refuse if a tail call cannot lower.
   - **Assembly (`src/target/assembler.spc`):** module-level and inline `O_ASM` assemble via
@@ -160,6 +164,8 @@ Convention modules (`src/target/sysv.spc`, `win64.spc`, `aapcs64.spc`, `wasmabi.
     SysV x86-64; `rax/rdx/rcx/r8` on Win64; `Isa.ret_regs = 32`, `CallConv.c_ret_regs = 16` or `8`).
   - Under Microsoft x64, internal functions also pass and return 9 to 16 byte integer/slice
     aggregates in 2 registers (`w64::classify`'s `sc`).
+  - Under Wasm32 (`wasmabi.spc`, `wasmobj.spc`, `wasmgen.spc`), non-C-ABI internal functions
+    promote `<= 32 B` `sret` aggregates of up to 4 scalar fields to Wasm multi-value returns.
   - Address-taken `sc` functions receive object-local C-ABI thunks (`w64::thunks`: `.msabi` on
     Win64, `.cabi` on SysV and AAPCS64) during `native::prepare`.
 - On arm64 and x86-64 (SysV and Win64), non-C-reachable `place::cold_abi` functions use an

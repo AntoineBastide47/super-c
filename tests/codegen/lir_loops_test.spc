@@ -3914,7 +3914,9 @@ b3:
   ret v10
 )";
     let mut err = String::new();
-    let b = lparse::parse(src, &mut err).unwrap();
+    let qb = lparse::parse(src, &mut err);
+    assert(qb.is_some(), err.as_str());
+    let b = qb.unwrap();
     let mut a = lparse::parse(src, &mut err).unwrap();
     a.cpu.vector = 32;
     let none = Vector::<bool>::new();
@@ -5686,7 +5688,9 @@ b3:
   ret v4
 )";
     let mut err = String::new();
-    let b = lparse::parse(src, &mut err).unwrap();
+    let qb = lparse::parse(src, &mut err);
+    assert(qb.is_some(), err.as_str());
+    let b = qb.unwrap();
     let mut a = lparse::parse(src, &mut err).unwrap();
     a.pairs = true;
     let none = Vector::<bool>::new();
@@ -13358,6 +13362,169 @@ fn dot_product_sums_vectorize_as_vdot() {
         let want = run_value(&b, "drive", args);
         same_outcome(&b, &a, "drive", args, want, false);
         same_outcome(&b, &a0, "drive", args, want, false);
+    }
+}
+
+// Widening byte and i16 sums vectorize via `vdot` (`u8->u32` when `dot_sum` is set, `i8->i32` and `i16->i32`
+// when signed `vec_dot` is set), with 8x interleaving for tiny single-reduction byte sums, while `u8->u32`
+// without `dot_sum` keeps `vsumw`.
+@test
+fn widening_byte_and_i16_sums_vectorize_as_vdot() {
+    let src = M"(lir ptr 8
+sym @sum_u8 fn global noinline
+sym @sum_i8 fn global noinline
+sym @sum_i16 fn global noinline
+sym @drive fn global
+fn @sum_u8
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i32 0
+  jmp b1(v2, v3)
+b1(v4: i64, v5: i32):
+  v6 = icmp.ult v4, v1
+  br v6, b2, b3
+b2:
+  v7 = ptradd v0, v4 * 1
+  v8 = load.i8 v7 align 1
+  v9 = zext.i32 v8
+  v10 = add.i32 v5, v9
+  v11 = iconst.i64 1
+  v12 = add.i64 v4, v11
+  jmp b1(v12, v10)
+b3:
+  ret v5
+fn @sum_i8
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i32 0
+  jmp b1(v2, v3)
+b1(v4: i64, v5: i32):
+  v6 = icmp.ult v4, v1
+  br v6, b2, b3
+b2:
+  v7 = ptradd v0, v4 * 1
+  v8 = load.i8 v7 align 1
+  v9 = sext.i32 v8
+  v10 = add.i32 v5, v9
+  v11 = iconst.i64 1
+  v12 = add.i64 v4, v11
+  jmp b1(v12, v10)
+b3:
+  ret v5
+fn @sum_i16
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i32 0
+  jmp b1(v2, v3)
+b1(v4: i64, v5: i32):
+  v6 = icmp.ult v4, v1
+  br v6, b2, b3
+b2:
+  v7 = ptradd v0, v4 * 2
+  v8 = load.i16 v7 align 2
+  v9 = sext.i32 v8
+  v10 = add.i32 v5, v9
+  v11 = iconst.i64 1
+  v12 = add.i64 v4, v11
+  jmp b1(v12, v10)
+b3:
+  ret v5
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 320 align 8
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  jmp b1(v2)
+b1(v3: i64):
+  v4 = icmp.ult v3, v0
+  br v4, b2, b3
+b2:
+  v5 = iconst.i64 37
+  v6 = mul.i64 v3, v5
+  v7 = iconst.i64 13
+  v8 = add.i64 v6, v7
+  v9 = trunc.i8 v8
+  v10 = ptradd v1, v3 * 1
+  store v9, v10 align 1
+  v11 = iconst.i64 1
+  v12 = add.i64 v3, v11
+  jmp b1(v12)
+b3:
+  v13 = call.i32 @sum_u8(v1, v0): (ptr, i64) -> i32
+  v14 = call.i32 @sum_i8(v1, v0): (ptr, i64) -> i32
+  v15 = iconst.i64 1
+  v16 = lshr.i64 v0, v15
+  v17 = call.i32 @sum_i16(v1, v16): (ptr, i64) -> i32
+  v18 = add.i32 v13, v14
+  v19 = add.i32 v18, v17
+  v20 = zext.i64 v19
+  ret v20
+)";
+    let four = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 4,
+        interleave: 4,
+        fin: 0,
+    };
+    let mut err = String::new();
+    let qb = lparse::parse(src, &mut err);
+    assert(qb.is_some(), err.as_str());
+    let b = qb.unwrap();
+    let mut a = lparse::parse(src, &mut err).unwrap();
+    a.cpu.vector = 16;
+    a.vops = VOPS_ALL;
+    a.vec_accs = 8;
+    a.cpu.vec_dot = 0x301;
+    a.cpu.dot_sum = true;
+    a.vec_sumw = 0x8CE;
+    let mut a_no_dot_sum = lparse::parse(src, &mut err).unwrap();
+    a_no_dot_sum.cpu.vector = 16;
+    a_no_dot_sum.vops = VOPS_ALL;
+    a_no_dot_sum.vec_accs = 8;
+    a_no_dot_sum.cpu.vec_dot = 0x301;
+    a_no_dot_sum.cpu.dot_sum = false;
+    a_no_dot_sum.vec_sumw = 0x8;
+    let none = Vector::<bool>::new();
+    lrun::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: four });
+    lrun::optimize(&mut a_no_dot_sum, &none, lopt::Config { inline: il::SPEED, loops: four });
+    let tu = text_of(&a, "sum_u8");
+    assert(tu.contains("vdot.v4i32") && !tu.contains("vsumw"), tu.as_str());
+    // 8x interleaved vector loop + 1x epilogue = at least 8 vdot instructions.
+    let mut cnt: u32 = 0;
+    let mut pos: usize = 0;
+    while pos + 10 <= tu.len() {
+        if tu.as_str().slice(pos, pos + 10) == "vdot.v4i32" {
+            cnt += 1;
+            pos += 10;
+        } else {
+            pos += 1;
+        }
+    }
+    assert(cnt >= 8, tu.as_str());
+    let ts = text_of(&a, "sum_i8");
+    assert(ts.contains("vdot.s.v4i32"), ts.as_str());
+    let t16 = text_of(&a, "sum_i16");
+    assert(t16.contains("vdot.s.v4i32"), t16.as_str());
+    // Without `dot_sum`, `sum_u8` keeps `vsumw` (PSADBW on x86-64 without VNNI).
+    let tu0 = text_of(&a_no_dot_sum, "sum_u8");
+    assert(tu0.contains("vsumw") && !tu0.contains("vdot"), tu0.as_str());
+    // `sum_i8` still uses `vdot.s.v4i32` even without `dot_sum`.
+    let ts0 = text_of(&a_no_dot_sum, "sum_i8");
+    assert(ts0.contains("vdot.s.v4i32"), ts0.as_str());
+    for n in [0u64, 1, 7, 15, 16, 17, 31, 32, 63, 64, 127, 128, 129, 143, 144, 145, 255, 260] {
+        let args: []u64 = [n];
+        let want = run_value(&b, "drive", args);
+        same_outcome(&b, &a, "drive", args, want, false);
+        same_outcome(&b, &a_no_dot_sum, "drive", args, want, false);
     }
 }
 
@@ -21680,7 +21847,9 @@ b3:
   ret v24
 )";
     let mut err = String::new();
-    let b = lparse::parse(src, &mut err).unwrap();
+    let qb = lparse::parse(src, &mut err);
+    assert(qb.is_some(), err.as_str());
+    let b = qb.unwrap();
     let mut a = lparse::parse(src, &mut err).unwrap();
     a.cpu.vector = 16;
     a.vops = VOPS_ALL;
@@ -23742,4 +23911,65 @@ b0(v0: f64, v1: f64, v2: f64, v3: f64, v4: f64, v5: f64):
         0.25f64.to_bits(),
     ];
     same_as(&b, &a, "run_coupled", c_args);
+}
+
+// Loop pointer rebasing (`bump_loop_ptrs`) and pointer-IV `carry_forward`:
+// 1. A loop that increments `n = ptradd p, 8` before loading `p+0` rebases the load onto `n-8` so `p`
+//    dies at the increment with no back-edge copy.
+// 2. A pointer-IV recurrence (`*p = *(p - 4) + 1`, `p += 4`) forwards `*(p - 4)` into a header param.
+@test
+fn bump_loop_ptrs_and_ptr_iv_carry_forward() {
+    let src = M"(lir ptr 8
+sym @sum_bumped fn global
+sym @prefix_ptr fn global
+
+fn @sum_bumped
+  sig (ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 0
+  jmp b1(v0, v2)
+b1(v3: ptr, v4: i64):
+  v5 = ptradd v3+8
+  v6 = load.i64 v3 align 3
+  v7 = add.i64 v4, v6
+  v8 = icmp.ult v5, v1
+  br v8, b1(v5, v7), b2
+b2:
+  ret v7
+
+fn @prefix_ptr
+  sig (ptr, ptr) -> void
+b0(v0: ptr, v1: ptr):
+  jmp b1(v0)
+b1(v2: ptr):
+  v3 = load.i32 v2-4 align 2
+  v4 = iconst.i32 1
+  v5 = add.i32 v3, v4
+  store v5, v2 align 2
+  v6 = ptradd v2+4
+  v7 = icmp.ult v6, v1
+  br v7, b1(v6), b2
+b2:
+  ret
+)";
+    let (b, a) = optimized(
+        src,
+        lu::Budgets {
+            peel: 0,
+            partial: 0,
+            version: 0,
+            version_checks: u32::MAX,
+            unswitch: 0,
+            rotate: 0,
+            vector: 0,
+            interleave: 0,
+            fin: 1,
+        },
+    );
+    let ts = text_of(&a, "sum_bumped");
+    assert(ts.contains("-8"), ts.as_str());
+    let tp = text_of(&a, "prefix_ptr");
+    // Pointer-IV carry_forward removes the loop-body `load.i32` (only the preheader preload remains).
+    assert(count(&tp, "load.i32") == 1, tp.as_str());
+    let _ = b;
 }

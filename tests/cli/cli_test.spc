@@ -9434,6 +9434,103 @@ fn proof_record_ir_contract_early_cutoff_and_invalidation() {
     assert(k3.len() > 0 && k3.as_str() != k1.as_str(), "contract clause edit invalidates importer proof key");
 }
 
+// Subset-independent full-module `std` proof records (`SC_PROVE_FULL_STD=1`) and the read-only
+// bundled `prove/` fallback (`SC_STD_PROVE_DIR`): a cold build of a different program with an
+// empty `SC_CACHE_DIR` reuses the pre-generated `std` records across different `bc_lazy` subsets
+// and loads their proved facts cleanly.
+@test
+fn proof_record_full_std_and_bundled_dir_reuses_across_subsets() {
+    let p = cli::proj_new();
+    p.mkfile("seed.spc", "import std::slice;\nimport std::map;\nfn main() i32 { return 0; }\n");
+    p.mkfile(
+        "app.spc",
+        "import std::slice;\nimport std::map;\nfn main() i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(3);\n    v.push(1);\n    v.push(2);\n    v.as_mut_slice().sort();\n    let mut m = Map::<i32, i32>::new();\n    m.insert(1, v[0]);\n    if let Some(x) = m.get(&1) {\n        return *x - 1;\n    }\n    return 1;\n}\n",
+    );
+    let root = p.dir();
+    let bcache = format("{}/bcache", root);
+    let ecache = format("{}/ecache", root);
+    let r_seed = cli::superc_env_in(
+        root,
+        "SC_PROVE_FULL_STD",
+        format("1 SC_CACHE_DIR={}", bcache.as_str()).as_str(),
+        "build seed.spc -o seed_bin",
+    );
+    assert(r_seed.ok(), "full-std seed build succeeds");
+    let bdir = format("{}/.prove", bcache.as_str());
+    assert(du::is_dir(&bdir), "full-std seed populates .prove");
+    let r_app = cli::superc_env_in(
+        root,
+        "SC_STD_PROVE_DIR",
+        format("{} SC_CACHE_DIR={} SC_CEMIT_STATS=1", bdir.as_str(), ecache.as_str()).as_str(),
+        "build app.spc -o bin",
+    );
+    assert(r_app.ok(), "cold user build against bundled prove/ succeeds");
+    // Most modules (~29 std/prelude modules) hit the bundled read-only prove/ dir; only user + synthetic/ffi stay.
+    let out_s = unsafe str::from_cstr(r_app.out);
+    let pk = out_s.find("prove: ");
+    assert(pk >= 0, "prove stats printed");
+    let rest = out_s.slice(pk as usize + 7, out_s.len());
+    let sp1 = rest.find(" to prove, ");
+    assert(sp1 > 0, "to-prove count present");
+    let to_prove = rest.slice(0, sp1 as usize).parse_i64().unwrap_or(999);
+    let rest2 = rest.slice(sp1 as usize + 11, rest.len());
+    let sp2 = rest2.find(" from the proof record,");
+    assert(sp2 > 0, "from-record count present");
+    let from_rec = rest2.slice(0, sp2 as usize).parse_i64().unwrap_or(0);
+    assert(from_rec >= 20 && to_prove <= 6, "cold user build skips bundled std modules via subset-independent records");
+    assert_eq(p.run_bin(), 0);
+}
+
+// Shared `SC_CACHE_DIR/.obj` std native object cache: a cold release build in a separate directory
+// reuses std native objects compiled by an earlier build of a different program, producing a
+// byte-identical binary to a completely uncached build.
+@test
+fn shared_std_obj_cache_reuses_std_objects_across_cold_builds() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "dir_a/a.spc",
+        "import std::slice;\nimport std::map;\nfn main() i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(4);\n    v.push(2);\n    v.as_mut_slice().sort();\n    let mut m = Map::<i32, i32>::new();\n    m.insert(1, v[0]);\n    return m.get(&1).map(|x: &i32| *x).unwrap_or(0) - 2;\n}\n",
+    );
+    p.mkfile(
+        "dir_b/b.spc",
+        "import std::slice;\nimport std::map;\nfn main() i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(9);\n    v.push(5);\n    v.as_mut_slice().sort();\n    let mut m = Map::<i32, i32>::new();\n    m.insert(7, v[0]);\n    return m.get(&7).map(|x: &i32| *x).unwrap_or(0) - 5;\n}\n",
+    );
+    let root = p.dir();
+    let cache = format("{}/cache", root);
+    let dir_a = format("{}/dir_a", root);
+    let dir_b = format("{}/dir_b", root);
+    let r_a = cli::superc_env_in(
+        &dir_a,
+        "SC_CACHE_DIR",
+        format("{} SC_NATIVE_STATS=1", cache.as_str()).as_str(),
+        "release a.spc -o a_bin",
+    );
+    assert(r_a.ok(), "first release build populates SC_CACHE_DIR/.obj");
+    let odir = format("{}/.obj", cache.as_str());
+    assert(du::is_dir(&odir), "SC_CACHE_DIR/.obj directory created");
+    let r_b = cli::superc_env_in(
+        &dir_b,
+        "SC_CACHE_DIR",
+        format("{} SC_NATIVE_STATS=1", cache.as_str()).as_str(),
+        "release b.spc -o b_bin",
+    );
+    assert(r_b.ok(), "cold release build in dir_b succeeds");
+    let built_a = objects_built(unsafe str::from_cstr(r_a.out));
+    let built_b = objects_built(unsafe str::from_cstr(r_b.out));
+    assert(built_a >= 10 && built_b >= 0 && built_b <= 3, "reuses cached std native objects across cold builds");
+    let exe = format("{}/b_bin{}", dir_b.as_str(), unsafe str::from_cstr(cli::binext()));
+    let warm = loader::read_file(&exe).unwrap_or(String::new());
+    let r_cold = cli::superc_env_in(
+        &dir_b,
+        "SC_NO_CACHE",
+        "1 SC_NO_TU_CACHE=1 SC_NO_EMIT_CACHE=1",
+        "release b.spc -o b_bin",
+    );
+    assert(r_cold.ok(), "uncached release build in dir_b succeeds");
+    let cold = loader::read_file(&exe).unwrap_or(String::new());
+    assert(warm.len() != 0 && warm.equals(&cold), "shared .obj cache produces byte-identical binary");
+}
+
 // A fold inside a function's body reaches that function's code alone (`Package.ce_breads`): a copy of
 // the function follows the functions the fold ran (`tuc::dep_hash`), and a module that calls another
 // function of its module replays.

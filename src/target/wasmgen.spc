@@ -156,6 +156,7 @@ pub(package) struct Gen {
     mk_at: Vector<u32>, // per block, its merge children's start in `mk` (ascending reverse postorder)
     mk: Vector<u32>,
     osym: Vector<u32>, // per package symbol, its object symbol in this generator's object (NONE until used)
+    pkg_mv: Vector<bool>, // per package symbol, whether its `sret` promotes to direct wasm values (`P_MULTI`)
     itpl: Vector<str<'static>>, // per symbol of the body at hand, its intrinsic's instructions (`intrin::of_symbols`)
     sp_sym: u32,
     table_sym: u32,
@@ -212,6 +213,59 @@ extend Gen {
             scratch.push(Vector::<u32>::new());
             nscr.push(0);
         }
+        let mut pkg_mv = Vector::<bool>::with_capacity(pkg.syms.len());
+        pkg_mv.resize_default(pkg.syms.len());
+        let mut dsg = wa::WSig::new();
+        let mut csg = wa::WSig::new();
+        let mut any_mv = false;
+        for s in 0..pkg.syms.len() {
+            let y = pkg.syms[s];
+            if y.kind == SK_FUNC && y.def != NONE && !y.ext && !y.used && y.sect == NONE && (y.linkage == SL_LOCAL || y.unit == NONE && (y.pkg_internal || y.internal)) {
+                let cb = &pkg.bodies[y.def as usize];
+                if !cb.naked && !cb.tail_call && cb.sig != NONE {
+                    wa::classify_mv(cb, cb.sig, pkg.vec_regs, true, &mut dsg);
+                    if dsg.ret.kind == wa::P_MULTI && !dsg.unknown {
+                        pkg_mv[s] = true;
+                        any_mv = true;
+                    }
+                }
+            }
+        }
+        if any_mv {
+            for r in 0..pkg.relocs.len() {
+                pkg_mv[pkg.relocs[r].sym as usize] = false;
+            }
+            for c in 0..pkg.held.emit_refs.len() {
+                pkg_mv[pkg.held.emit_refs[c] as usize] = false;
+            }
+            for bi in 0..pkg.bodies.len() {
+                let cb = &pkg.bodies[bi];
+                for j in 0..cb.insts.len() {
+                    let t = cb.insts[j];
+                    if t.op == O_SYMADDR {
+                        pkg_mv[cb.syms[t.a as usize] as usize] = false;
+                    } else if t.op == O_CALL {
+                        let ps = cb.syms[t.a as usize] as usize;
+                        if pkg_mv[ps] {
+                            if cb.tail_call {
+                                pkg_mv[ps] = false;
+                            } else {
+                                wa::classify_mv(cb, t.b, pkg.vec_regs, true, &mut csg);
+                                let db = &pkg.bodies[pkg.syms[ps].def as usize];
+                                wa::classify_mv(db, db.sig, pkg.vec_regs, true, &mut dsg);
+                                let mut ok = !csg.unknown && csg.ret.kind == wa::P_MULTI && csg.ret.leaf == dsg.ret.leaf && csg.mret_n == dsg.mret_n;
+                                for k in 0..csg.mret_n as usize {
+                                    ok = ok && csg.mret_ty[k] == dsg.mret_ty[k] && csg.mret_off[k] == dsg.mret_off[k];
+                                }
+                                if !ok {
+                                    pkg_mv[ps] = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return Gen {
             pkg: pkg,
             o: o,
@@ -239,6 +293,7 @@ extend Gen {
             sret_local: NONE,
             res_slot: NONE,
             canary: NONE,
+            pkg_mv: pkg_mv,
             sp_sym: NONE,
             table_sym: NONE,
             cg_verify: cgv::enabled(),
@@ -444,9 +499,12 @@ extend Gen {
             let err = self.sh.verify_shape(b, &self.lv);
             assert(err.len() == 0, err);
         }
-        wa::classify(b, b.sig, self.vregs, &mut self.me);
+        wa::classify_mv(b, b.sig, self.vregs, self.pkg_mv[s as usize], &mut self.me);
         if self.me.unknown {
             return self.refuse("the signature passes an aggregate whose C class is unknown");
+        }
+        if self.me.ret.kind == wa::P_MULTI && self.me.mret_n > 1 {
+            self.obj().multivalue = true;
         }
         if b.naked {
             return self.naked(s);
@@ -526,12 +584,14 @@ extend Gen {
             let _ = self.c.bytes.pop();
         } else if self.tail_end == self.c.len() {
             // A final `return_call` / `return_call_indirect` already ends the function.
-        } else if self.loop_end == self.c.len() && self.ret_end != NONE && self.ret_end + 1 == self.c.len() && self.labels.len() == 0 {
+        } else if self.loop_end == self.c.len() && self.ret_end != NONE && self.ret_end + 1 == self.c.len() && self.labels.len() == 0 && (self.me.ret.kind != wa::P_MULTI || self.me.mret_n == 1) {
             let r = self.me.ret;
             self.c.bytes[self.loop_at as usize] = if r.kind == wa::P_DIRECT {
                 wa::wtype(r.ty)
             } else if r.kind == wa::P_V128 {
                 w::V128
+            } else if r.kind == wa::P_MULTI {
+                wa::wtype(self.me.mret_ty[0])
             } else {
                 w::BLOCK_EMPTY
             };
@@ -978,7 +1038,7 @@ extend Gen {
             }
         }
         self.res_slot = NONE;
-        if self.me.ret.kind == wa::P_DIRECT && self.me.ret.leaf {
+        if (self.me.ret.kind == wa::P_DIRECT || self.me.ret.kind == wa::P_MULTI) && self.me.ret.leaf {
             at = at + 15 & ~15u32;
             self.res_slot = at;
             at += 16;
@@ -4765,6 +4825,14 @@ extend Gen {
         } else if r.kind == wa::P_DIRECT {
             self.c.local(w::LOCAL_GET, self.fp);
             self.load_op(r.ty, self.res_slot);
+        } else if r.kind == wa::P_MULTI && !r.leaf {
+            self.mword(t.a, 0);
+            self.mword(t.a, 1);
+        } else if r.kind == wa::P_MULTI {
+            for k in 0..self.me.mret_n as usize {
+                self.c.local(w::LOCAL_GET, self.fp);
+                self.load_op(self.me.mret_ty[k], self.res_slot + self.me.mret_off[k]);
+            }
         } else if r.kind == wa::P_V128 {
             self.vget(t.a);
         } else if (r.kind == wa::P_I128 || r.kind == wa::P_REF) && (rt & AGG) == 0 {
@@ -4889,7 +4957,11 @@ extend Gen {
             ""
         };
         // An intrinsic takes its vectors as v128 values.
-        wa::classify(b, sig, ast::pick(tpl.len() != 0, 16u32, self.vregs), &mut self.cs);
+        let mv = t.op == O_CALL && tpl.len() == 0 && self.pkg_mv[b.syms[t.a as usize] as usize];
+        wa::classify_mv(b, sig, ast::pick(tpl.len() != 0, 16u32, self.vregs), mv, &mut self.cs);
+        if self.cs.ret.kind == wa::P_MULTI && self.cs.mret_n > 1 {
+            self.obj().multivalue = true;
+        }
         let np = b.pool[sig as usize];
         let rt = b.pool[sig as usize + 2];
         // The call area: copies of memory values passed by reference, then the variadic buffer.
@@ -5094,6 +5166,48 @@ extend Gen {
             self.get(b.pool[(t.c + np) as usize]);
             self.c.local(w::LOCAL_GET, tv);
             self.store_op(r.ty, 0);
+        } else if r.kind == wa::P_MULTI && !r.leaf {
+            if self.home[i as usize] == NONE {
+                self.c.op(w::DROP);
+                self.c.op(w::DROP);
+            } else {
+                let hi = self.tmp(w::I64);
+                let lo = self.tmp(w::I64);
+                self.c.local(w::LOCAL_SET, hi);
+                self.c.local(w::LOCAL_SET, lo);
+                let h = self.mhome(i);
+                self.c.local(w::LOCAL_GET, self.fp);
+                self.c.local(w::LOCAL_GET, lo);
+                self.store_op(T_I64, h);
+                self.c.local(w::LOCAL_GET, self.fp);
+                self.c.local(w::LOCAL_GET, hi);
+                self.store_op(T_I64, h + 8);
+            }
+        } else if r.kind == wa::P_MULTI {
+            let n = self.cs.mret_n as usize;
+            let mut tvs: [u32; 4] = [0; 4];
+            let mut k = n;
+            while k > 0 {
+                k -= 1;
+                tvs[k] = self.tmp(wa::wtype(self.cs.mret_ty[k]));
+                self.c.local(w::LOCAL_SET, tvs[k]);
+            }
+            let al = b.pool[(rt & ~AGG) as usize + 1];
+            let dst = b.pool[(t.c + np) as usize];
+            if n == 1 {
+                self.get(dst);
+                self.c.local(w::LOCAL_GET, tvs[0]);
+                self.store_al(self.cs.mret_ty[0], self.cs.mret_off[0], al);
+            } else {
+                let da = self.tmp(w::I32);
+                self.get(dst);
+                self.c.local(w::LOCAL_SET, da);
+                for q in 0..n {
+                    self.c.local(w::LOCAL_GET, da);
+                    self.c.local(w::LOCAL_GET, tvs[q]);
+                    self.store_al(self.cs.mret_ty[q], self.cs.mret_off[q], al);
+                }
+            }
         } else if r.kind == wa::P_V128 && !self.mem_x(i) {
             self.put(i);
         } else if r.kind == wa::P_V128 {
@@ -5806,11 +5920,8 @@ extend Gen {
             return vfit(self.vt(t.a));
         }
         if op == O_VDOT {
-            // `i32x4.dot_i16x8_s`.
-            return (t.aux & DOT_SIGNED) != 0 && type_bytes(lane_type(t.ty), 8) == 4 && type_bytes(
-                lane_type(self.vt(t.b)),
-                8,
-            ) == 2;
+            let eb = type_bytes(lane_type(self.vt(t.b)), 8);
+            return type_bytes(lane_type(t.ty), 8) == 4 && (eb == 1 || eb == 2 && (t.aux & DOT_SIGNED) != 0);
         }
         if op == O_SHL || op == O_LSHR || op == O_ASHR {
             return self.uniform(t.b);
@@ -5925,12 +6036,84 @@ extend Gen {
             self.vsum_pairs(t.b, lane_type(self.vt(t.b)), lt);
             self.sop(V_ADD[k]);
         } else if op == O_VDOT {
-            // `i32x4.dot_i16x8_s` of the operands, plus the accumulator.
-            self.vget(t.a);
-            self.vget(t.b);
-            self.vget(t.c);
-            self.sop(V_DOT_I16);
-            self.sop(V_ADD[k]);
+            let eb = type_bytes(lane_type(self.vt(t.b)), 4);
+            let sg = (t.aux & DOT_SIGNED) != 0;
+            let zero = zero_vec(self.b(), t.a);
+            if eb == 2 {
+                // `i32x4.dot_i16x8_s` of the operands, plus the accumulator.
+                if !zero {
+                    self.vget(t.a);
+                }
+                self.vget(t.b);
+                self.vget(t.c);
+                self.sop(V_DOT_I16);
+                if !zero {
+                    self.sop(V_ADD[k]);
+                }
+            } else {
+                let (cb, kb) = const_byte_vec(self.b(), t.b);
+                let (cc, kc) = const_byte_vec(self.b(), t.c);
+                let b_i7 = cb && kb <= 127;
+                let c_i7 = cc && kc <= 127;
+                if sg && self.p().cpu_of(self.b()).relaxed && (b_i7 || c_i7) {
+                    // `i32x4.relaxed_dot_i8x16_i7x16_add_s(signed_data, i7_const, acc)`.
+                    let (sv, kv) = if c_i7 {
+                        (t.b, t.c)
+                    } else {
+                        (t.c, t.b)
+                    };
+                    self.vget(sv);
+                    self.vget(kv);
+                    self.vget(t.a);
+                    self.sop(0x113);
+                } else if cb && kb == 1 || cc && kc == 1 {
+                    let xv = if cb && kb == 1 {
+                        t.c
+                    } else {
+                        t.b
+                    };
+                    if !zero {
+                        self.vget(t.a);
+                    }
+                    self.vget(xv);
+                    self.sop(ast::pick(sg, 0x7Cu32, 0x7D));
+                    self.sop(ast::pick(sg, 0x7Eu32, 0x7F));
+                    if !zero {
+                        self.sop(V_ADD[k]);
+                    }
+                } else {
+                    // General 1-byte dot product: `extmul_low`/`high` -> `extadd_pairwise` -> shuffle+add.
+                    let u = ast::pick(!sg, 2u32, 0);
+                    let pa = ast::pick(sg, 0x7Eu32, 0x7F);
+                    let lo = self.tmp(w::V128);
+                    let hi = self.tmp(w::V128);
+                    self.vget(t.b);
+                    self.vget(t.c);
+                    self.sop(V_EXTMUL[0] + u);
+                    self.sop(pa);
+                    self.c.local(w::LOCAL_SET, lo);
+                    self.vget(t.b);
+                    self.vget(t.c);
+                    self.sop(V_EXTMUL[0] + u + 1);
+                    self.sop(pa);
+                    self.c.local(w::LOCAL_SET, hi);
+                    if !zero {
+                        self.vget(t.a);
+                    }
+                    let even: [u8; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27];
+                    let odd: [u8; 16] = [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31];
+                    self.c.local(w::LOCAL_GET, lo);
+                    self.c.local(w::LOCAL_GET, hi);
+                    self.shuffle(&even);
+                    self.c.local(w::LOCAL_GET, lo);
+                    self.c.local(w::LOCAL_GET, hi);
+                    self.shuffle(&odd);
+                    self.sop(V_ADD[k]);
+                    if !zero {
+                        self.sop(V_ADD[k]);
+                    }
+                }
+            }
         } else if op == O_VMULW {
             // `extmul` of the operands' low or high lanes, unsigned 2 past the signed form.
             self.vget(t.a);

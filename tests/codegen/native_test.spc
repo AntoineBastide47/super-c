@@ -58,6 +58,7 @@ const CSSC_RT: u32 = 524288;
 const V3_RT: u32 = 1048576;
 const VPRED: u32 = 2097152;
 const SPLIT: u32 = 4194304;
+const VNNI: u32 = 8388608;
 
 // Compile LIR `text` natively on the host, link it with C `driver` and run it; the exit code, or -1 when
 // a step failed (the failure on stderr). 0 on a host without a native backend.
@@ -428,7 +429,9 @@ fn object_of(text: str, os: i32, isa: i32, opts: u32, obj: &mut Vector<u8>) bool
     p.cpu.movbe = p.cpu.bmi1;
     p.cpu.relaxed = (opts & RELAXED) != 0;
     p.cpu.vpred = (opts & VPRED) != 0;
-    p.cpu.vec_dot = if (opts & DOT) != 0 {
+    p.cpu.vnni = (opts & VNNI) != 0;
+    p.cpu.dot_sum = (opts & (DOT | VNNI)) != 0;
+    p.cpu.vec_dot = if (opts & (DOT | VNNI)) != 0 || p.cpu.vtbl {
         0x301
     } else {
         0
@@ -2655,6 +2658,164 @@ int main(void) {
     assert_eq(run_wasm(lir, drv), 0);
     if tgt::host_isa() == tgt::axis_index("aarch64", true) && detect::has(cpu::Feature::Dotprod) {
         assert_eq(run_native_with(lir, drv, DOT), 0);
+    }
+}
+
+// Byte and i16 dot products (`vdot`) encode cleanly across x86-64 SSSE3/AVX2/AVX-512/AVX-512 VNNI
+// (`vpdpbusd`, `vpmaddubsw`, `vphaddd`) and Wasm32 SIMD128 + relaxed-simd (`relaxed_dot_i8x16_i7x16_add_s`),
+// and run identically on host and Wasm.
+@test
+fn dot_products_x64_and_wasm_relaxed_encode_and_run() {
+    let lir16 = M"(lir ptr 8
+sym @sum8s fn global
+sym @sum8u fn global
+sym @dot8s_k fn global
+fn @sum8s
+  sig (ptr, ptr) -> void
+b0(v0: ptr, v1: ptr):
+  v2 = load.v4i32 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = iconst.i8 1
+  v5 = splat.v16i8 v4
+  v6 = vdot.s.v4i32 v2, v3, v5
+  store v6, v0 align 0
+  ret
+fn @sum8u
+  sig (ptr, ptr) -> void
+b0(v0: ptr, v1: ptr):
+  v2 = load.v4i32 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = iconst.i8 1
+  v5 = splat.v16i8 v4
+  v6 = vdot.v4i32 v2, v3, v5
+  store v6, v0 align 0
+  ret
+fn @dot8s_k
+  sig (ptr, ptr) -> void
+b0(v0: ptr, v1: ptr):
+  v2 = load.v4i32 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = iconst.i8 17
+  v5 = splat.v16i8 v4
+  v6 = vdot.s.v4i32 v2, v3, v5
+  store v6, v0 align 0
+  ret
+)";
+    let lir64 = M"(lir ptr 8
+sym @d8u64 fn global
+sym @d8s64 fn global
+sym @d8s64k fn global
+sym @d16s64 fn global
+fn @d8u64
+  sig (ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.v16i32 v0 align 0
+  v4 = load.v64i8 v1 align 0
+  v5 = load.v64i8 v2 align 0
+  v6 = vdot.v16i32 v3, v4, v5
+  store v6, v0 align 0
+  ret
+fn @d8s64
+  sig (ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.v16i32 v0 align 0
+  v4 = load.v64i8 v1 align 0
+  v5 = load.v64i8 v2 align 0
+  v6 = vdot.s.v16i32 v3, v4, v5
+  store v6, v0 align 0
+  ret
+fn @d8s64k
+  sig (ptr, ptr) -> void
+b0(v0: ptr, v1: ptr):
+  v2 = load.v16i32 v0 align 0
+  v3 = load.v64i8 v1 align 0
+  v4 = iconst.i8 1
+  v5 = splat.v64i8 v4
+  v6 = vdot.v16i32 v2, v3, v5
+  store v6, v0 align 0
+  ret
+fn @d16s64
+  sig (ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.v16i32 v0 align 0
+  v4 = load.v32i16 v1 align 0
+  v5 = load.v32i16 v2 align 0
+  v6 = vdot.s.v16i32 v3, v4, v5
+  store v6, v0 align 0
+  ret
+)";
+    let linux = tgt::axis_index("linux", false);
+    let x64 = tgt::axis_index("x86_64", true);
+    let wasm = tgt::axis_index("wasm", false);
+    let w32 = tgt::axis_index("wasm32", true);
+    let mut obj = Vector::<u8>::new();
+    // x86-64 SSSE3 (16B): pmaddubsw (66 0F 38 04).
+    assert(object_of(lir16, linux, x64, SSE41, &mut obj), "x64 ssse3 vdot");
+    let pmaddubsw: [u8; 3] = [0x0F, 0x38, 0x04];
+    assert(holds(&obj, pmaddubsw[0..3]), "x64 ssse3 emits pmaddubsw");
+    // x86-64 AVX2 + VNNI (16B): vpdpbusd (EVEX 0x62 ... 0x50).
+    obj.truncate(0);
+    assert(object_of(lir16, linux, x64, SSE41 | WIDE | VNNI, &mut obj), "x64 vnni 16B vdot");
+    let mut has_evex_50 = false;
+    for k in 0..obj.len() {
+        if k + 4 < obj.len() && obj[k] == 0x62 && (obj[k + 1] & 0x0F) == 2 && obj[k + 4] == 0x50 {
+            has_evex_50 = true;
+        }
+    }
+    assert(has_evex_50, "x64 vnni emits vpdpbusd");
+    // x86-64 AVX-512 BW (64B) without and with VNNI.
+    obj.truncate(0);
+    assert(object_of(lir64, linux, x64, SSE41 | WIDE | Z512, &mut obj), "x64 avx512bw 64B vdot");
+    obj.truncate(0);
+    assert(object_of(lir64, linux, x64, SSE41 | WIDE | Z512 | VNNI, &mut obj), "x64 avx512vnni 64B vdot");
+    // Wasm32 relaxed-simd emits `i32x4.relaxed_dot_i8x16_i7x16_add_s` (0xFD 0x93 0x02).
+    let wlir = format("lir ptr 4\n{}", lir16.slice(10, lir16.len()));
+    let rdot: [u8; 3] = [0xFD, 0x93, 0x02];
+    obj.truncate(0);
+    assert(object_of(&wlir, wasm, w32, RELAXED, &mut obj), "wasm relaxed vdot");
+    assert(holds(&obj, rdot[0..3]), "wasm relaxed emits relaxed_dot_i8x16_i7x16_add_s");
+    obj.truncate(0);
+    assert(object_of(&wlir, wasm, w32, 0, &mut obj), "wasm baseline vdot");
+    assert(!holds(&obj, rdot[0..3]), "wasm baseline avoids relaxed_dot");
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+void sum8s(int32_t *, const int8_t *);
+void sum8u(uint32_t *, const uint8_t *);
+void dot8s_k(int32_t *, const int8_t *);
+int main(void) {
+  int8_t a[16];
+  for (int i = 0; i < 16; i++) a[i] = (int8_t)(i * 29 - 128);
+  int32_t s[4] = {10, -20, 30, -40};
+  uint32_t u[4] = {1, 2, 3, 4};
+  int32_t k[4] = {5, -6, 7, -8};
+  int32_t s0[4] = {10, -20, 30, -40};
+  uint32_t u0[4] = {1, 2, 3, 4};
+  int32_t k0[4] = {5, -6, 7, -8};
+  sum8s(s, a);
+  sum8u(u, (const uint8_t *)a);
+  dot8s_k(k, a);
+  for (int i = 0; i < 4; i++) {
+    int32_t es = s0[i], ek = k0[i];
+    uint32_t eu = u0[i];
+    for (int j = 0; j < 4; j++) {
+      es += (int32_t)a[4 * i + j];
+      eu += (uint32_t)(uint8_t)a[4 * i + j];
+      ek += (int32_t)a[4 * i + j] * 17;
+    }
+    if (s[i] != es) return 1;
+    if (u[i] != eu) return 2;
+    if (k[i] != ek) return 3;
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir16, drv), 0);
+    assert_eq(run_wasm(lir16, drv), 0);
+    assert_eq(run_wasm_relaxed(lir16, drv), 0);
+    if tgt::host_isa() == tgt::axis_index("aarch64", true) && detect::has(cpu::Feature::Dotprod) {
+        assert_eq(run_native_with(lir16, drv, DOT), 0);
     }
 }
 
@@ -35000,4 +35161,121 @@ b6:
         let drv = "#include <stdint.h>\nint32_t classify(uint8_t, int32_t);\nint main(void) {\n  for (int x = 0; x < 256; x++) {\n    int32_t w;\n    if (x == 9 || x == 10 || x == 13 || x == 32) w = 100 + 1;\n    else if (x == 34) w = 100 * 11;\n    else if (x == 44 || x == 58 || x == 91 || x == 93 || x == 123 || x == 125) w = 100 ^ 3;\n    else if (x == 45 || x == 48 || x == 49 || x == 50) w = 100 - 4;\n    else if (x == 102 || x == 116) w = 100 + 5;\n    else if (x == 110) w = 100 ^ 6;\n    else w = 7 * 11;\n    if (classify((uint8_t)x, 100) != w) return x + 1;\n  }\n  return 0;\n}\n";
         assert_eq(run_native(lir, drv), 0);
     }
+}
+
+// Wasm `sret` -> multi-value promotion: local functions returning `<= 16`-byte aggregates (`(i32, i32)`
+// as one `i64`, `(i32, i32, i32)` as `(i64, i32)`) or `i128` as `(i64, i64)` drop their `sret` pointer
+// parameter and emit multi-value wasm types, while address-taken functions keep the C `sret` ABI.
+@test
+fn wasm_sret_multivalue_and_peephole_encode_and_run() {
+    let lir = M"(lir ptr 4
+sym @mk_pair fn local
+sym @mk_triple fn local
+sym @mk_i128 fn local
+sym @mk_indirect fn local
+sym @test_mv fn global
+
+fn @mk_pair
+  layout l0 size 8 align 2 [0 i32, 4 i32]
+  sig (i32) -> l0
+b0(v0: i32, v1: ptr):
+  v2 = iconst.i32 10
+  v3 = add.i32 v0, v2
+  store v0, v1 align 2
+  store v3, v1+4 align 2
+  ret
+
+fn @mk_triple
+  layout l0 size 12 align 2 [0 i32, 4 i32, 8 i32]
+  sig (i32) -> l0
+b0(v0: i32, v1: ptr):
+  v2 = iconst.i32 2
+  v3 = iconst.i32 3
+  v4 = mul.i32 v0, v2
+  v5 = mul.i32 v0, v3
+  store v0, v1 align 2
+  store v4, v1+4 align 2
+  store v5, v1+8 align 2
+  ret
+
+fn @mk_i128
+  sig (i64, i64) -> i128
+b0(v0: i64, v1: i64):
+  v2 = zext.i128 v0
+  v3 = zext.i128 v1
+  v4 = iconst.i64 64
+  v5 = zext.i128 v4
+  v6 = shl.i128 v3, v5
+  v7 = or.i128 v2, v6
+  ret v7
+
+fn @mk_indirect
+  layout l0 size 8 align 2 [0 i32, 4 i32]
+  sig (i32) -> l0
+b0(v0: i32, v1: ptr):
+  v2 = iconst.i32 100
+  v3 = add.i32 v0, v2
+  store v3, v1 align 2
+  store v0, v1+4 align 2
+  ret
+
+fn @test_mv
+  layout l0 size 8 align 2 [0 i32, 4 i32]
+  layout l1 size 12 align 2 [0 i32, 4 i32, 8 i32]
+  slot s0 size 8 align 2
+  slot s1 size 12 align 2
+  slot s2 size 8 align 2
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = slotaddr s0
+  call @mk_pair(v0, v1) : (i32) -> l0
+  v2 = load.i32 v1 align 2
+  v3 = load.i32 v1+4 align 2
+  v4 = slotaddr s1
+  call @mk_triple(v0, v4) : (i32) -> l1
+  v5 = load.i32 v4 align 2
+  v6 = load.i32 v4+4 align 2
+  v7 = load.i32 v4+8 align 2
+  v8 = zext.i64 v0
+  v9 = iconst.i64 5
+  v10 = call.i128 @mk_i128(v8, v9) : (i64, i64) -> i128
+  v11 = trunc.i32 v10
+  v12 = iconst.i64 64
+  v13 = zext.i128 v12
+  v14 = lshr.i128 v10, v13
+  v15 = trunc.i32 v14
+  v16 = symaddr @mk_indirect
+  v17 = slotaddr s2
+  call.ind v16(v0, v17) : (i32) -> l0
+  v18 = load.i32 v17 align 2
+  v19 = load.i32 v17+4 align 2
+  v20 = add.i32 v2, v3
+  v21 = add.i32 v20, v5
+  v22 = add.i32 v21, v6
+  v23 = add.i32 v22, v7
+  v24 = add.i32 v23, v11
+  v25 = add.i32 v24, v15
+  v26 = add.i32 v25, v18
+  v27 = add.i32 v26, v19
+  ret v27
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("wasm", false), tgt::axis_index("wasm32", true), 0, &mut obj), "wasm emits");
+    // Multi-value type for `@mk_triple`: `(i32) -> (i64, i32)` = `60 01 7F 02 7E 7F`.
+    // Multi-value type for `@mk_i128`: `(i64, i64) -> (i64, i64)` = `60 02 7E 7E 02 7E 7E`.
+    let mut has_triple_mv = false;
+    let mut has_i128_mv = false;
+    let b = obj.as_slice();
+    for k in 0..b.len() {
+        if k + 5 < b.len() && b[k] == 0x60 && b[k + 1] == 0x01 && b[k + 2] == 0x7F && b[k + 3] == 0x02 && b[k + 4] == 0x7E && b[k + 5] == 0x7F {
+            has_triple_mv = true;
+        }
+        if k + 6 < b.len() && b[k] == 0x60 && b[k + 1] == 0x02 && b[k + 2] == 0x7E && b[k + 3] == 0x7E && b[k + 4] == 0x02 && b[k + 5] == 0x7E && b[k + 6] == 0x7E {
+            has_i128_mv = true;
+        }
+    }
+    assert(has_triple_mv, "mk_triple promoted to (i32) -> (i64, i32) multi-value type");
+    assert(has_i128_mv, "mk_i128 promoted to (i64, i64) -> (i64, i64) multi-value type");
+    let drv = "#include <stdint.h>\nint32_t test_mv(int32_t);\nint main(void) {\n  // pair: 7 + 17 = 24; triple: 7 + 14 + 21 = 42; i128: 7 + 5 = 12; indirect: 107 + 7 = 114; total = 192\n  return test_mv(7) == 192 ? 0 : 1;\n}\n";
+    assert_eq(run_wasm(lir, drv), 0);
 }

@@ -324,6 +324,7 @@ pub(package) struct Package {
     pub(package) root_dir: String, // source root: the directory of the root file; imports resolve relative to it
     pub(package) gen_root: String, // where codegen writes the emitted C tree: <build dir>/raw, set by the driver
     pub(package) prove_dir: String, // the proof records every build tree shares: <cache base>/.prove; empty without a cache
+    pub(package) obj_dir: String, // shared std native objects: <cache base>/.obj; empty without a cache
     pub(package) unit_files: u64, // the `.c` and `.o` files the emission left under gen_root (`run_package`), for the emit stamp
     pub(package) std_root: String, // second import search root (parent of std/); empty = none
     /// The project's manifest sets `std_internals = true`: its files see std's `pub(package)` items.

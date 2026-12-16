@@ -1371,6 +1371,9 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
             if p < body_end {
                 tmp.extend_from_slice(b[p..body_end]);
             }
+            let mut tp: usize = 0;
+            let nparams = lu::read_uleb(&l.types[fx.ty as usize], &mut tp) as u32;
+            peephole_wasm_body(&mut tmp, nparams);
             ob::uleb(&mut code, tmp.len() as u64);
             code.extend_from_slice(&tmp);
         }
@@ -1602,6 +1605,639 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         }
     }
     return true;
+}
+
+// ---- Post-link Wasm bytecode peephole & local compaction ----
+
+struct WInst {
+    op: u8,
+    start: u32,
+    len: u32, // 0 when synthesized/modified by a peephole rule
+    imm: i64,
+}
+
+extend WInst as Copy {}
+
+const fn try_uleb(b: []u8, p: &mut usize, out: &mut u64) bool {
+    let mut r: u64 = 0;
+    let mut sh: u32 = 0;
+    while *p < b.len() && sh < 64 {
+        let c = b[*p];
+        *p += 1;
+        r |= (c & 0x7F) as u64 << sh as u64;
+        if (c & 0x80) == 0 {
+            *out = r;
+            return true;
+        }
+        sh += 7;
+    }
+    return false;
+}
+
+const fn try_sleb(b: []u8, p: &mut usize, out: &mut i64) bool {
+    let mut r: i64 = 0;
+    let mut sh: u32 = 0;
+    while *p < b.len() && sh < 70 {
+        let c = b[*p];
+        *p += 1;
+        if sh < 64 {
+            r |= (c & 0x7F) as i64 << sh as i64;
+        }
+        sh += 7;
+        if (c & 0x80) == 0 {
+            if sh < 64 && (c & 0x40) != 0 {
+                r |= -1i64 << sh as i64;
+            }
+            *out = r;
+            return true;
+        }
+    }
+    return false;
+}
+
+const fn invert_int_cmp(op: u8) u8 {
+    if op == w::I32_EQ {
+        return w::I32_NE;
+    }
+    if op == w::I32_NE {
+        return w::I32_EQ;
+    }
+    if op == w::I32_LT_S {
+        return w::I32_GE_S;
+    }
+    if op == w::I32_GE_S {
+        return w::I32_LT_S;
+    }
+    if op == w::I32_LT_U {
+        return w::I32_GE_U;
+    }
+    if op == w::I32_GE_U {
+        return w::I32_LT_U;
+    }
+    if op == w::I32_GT_S {
+        return w::I32_LE_S;
+    }
+    if op == w::I32_LE_S {
+        return w::I32_GT_S;
+    }
+    if op == w::I32_GT_U {
+        return w::I32_LE_U;
+    }
+    if op == w::I32_LE_U {
+        return w::I32_GT_U;
+    }
+    if op == w::I64_EQ {
+        return w::I64_NE;
+    }
+    if op == w::I64_NE {
+        return w::I64_EQ;
+    }
+    if op == w::I64_LT_S {
+        return w::I64_GE_S;
+    }
+    if op == w::I64_GE_S {
+        return w::I64_LT_S;
+    }
+    if op == w::I64_LT_U {
+        return w::I64_GE_U;
+    }
+    if op == w::I64_GE_U {
+        return w::I64_LT_U;
+    }
+    if op == w::I64_GT_S {
+        return w::I64_LE_S;
+    }
+    if op == w::I64_LE_S {
+        return w::I64_GT_S;
+    }
+    if op == w::I64_GT_U {
+        return w::I64_LE_U;
+    }
+    if op == w::I64_LE_U {
+        return w::I64_GT_U;
+    }
+    return 0;
+}
+
+const fn is_pure_push(op: u8) bool {
+    return op == w::I32_CONST || op == w::I64_CONST || op == w::F32_CONST || op == w::F64_CONST || op == w::LOCAL_GET || op == w::GLOBAL_GET;
+}
+
+const fn is_uncond_xfer(op: u8) bool {
+    return op == w::UNREACHABLE || op == w::BR || op == w::BR_TABLE || op == w::RETURN || op == w::RETURN_CALL || op == w::RETURN_CALL_INDIRECT;
+}
+
+const fn fold_i32_bin(op: u8, a64: i64, b64: i64, out: &mut i64) bool {
+    let a = a64 as u32;
+    let b = b64 as u32;
+    if op == w::I32_ADD {
+        *out = a.wrapping_add(b) as i32;
+        return true;
+    }
+    if op == w::I32_SUB {
+        *out = a.wrapping_sub(b) as i32;
+        return true;
+    }
+    if op == w::I32_MUL {
+        *out = a.wrapping_mul(b) as i32;
+        return true;
+    }
+    if op == w::I32_AND {
+        *out = (a & b) as i32;
+        return true;
+    }
+    if op == w::I32_OR {
+        *out = (a | b) as i32;
+        return true;
+    }
+    if op == w::I32_XOR {
+        *out = (a ^ b) as i32;
+        return true;
+    }
+    return false;
+}
+
+const fn fold_i64_bin(op: u8, a64: i64, b64: i64, out: &mut i64) bool {
+    let a = a64 as u64;
+    let b = b64 as u64;
+    if op == w::I64_ADD {
+        *out = a.wrapping_add(b) as i64;
+        return true;
+    }
+    if op == w::I64_SUB {
+        *out = a.wrapping_sub(b) as i64;
+        return true;
+    }
+    if op == w::I64_MUL {
+        *out = a.wrapping_mul(b) as i64;
+        return true;
+    }
+    if op == w::I64_AND {
+        *out = (a & b) as i64;
+        return true;
+    }
+    if op == w::I64_OR {
+        *out = (a | b) as i64;
+        return true;
+    }
+    if op == w::I64_XOR {
+        *out = (a ^ b) as i64;
+        return true;
+    }
+    return false;
+}
+
+fn decode_wasm_insts(b: []u8, start: usize, out: &mut Vector<WInst>) bool {
+    let mut p = start;
+    while p < b.len() {
+        let s = p;
+        let op = b[p];
+        p += 1;
+        let mut imm: i64 = 0;
+        if op == w::UNREACHABLE || op == w::NOP || op == w::ELSE || op == w::END || op == w::RETURN || op == w::DROP || op == w::SELECT {
+            // 0 immediates
+        } else if op == w::BLOCK || op == w::LOOP || op == w::IF {
+            if p >= b.len() {
+                return false;
+            }
+            let bt = b[p];
+            if bt == 0x40 || bt >= 0x70 && bt <= 0x7F {
+                p += 1;
+                imm = bt;
+            } else if !try_sleb(b, &mut p, &mut imm) {
+                return false;
+            }
+        } else if op == w::BR || op == w::BR_IF || op == w::CALL || op == w::RETURN_CALL || op == w::LOCAL_GET || op == w::LOCAL_SET || op == w::LOCAL_TEE || op == w::GLOBAL_GET || op == w::GLOBAL_SET {
+            let mut u: u64 = 0;
+            if !try_uleb(b, &mut p, &mut u) {
+                return false;
+            }
+            imm = u as i64;
+        } else if op == w::BR_TABLE {
+            let mut n: u64 = 0;
+            if !try_uleb(b, &mut p, &mut n) || n > 65536 {
+                return false;
+            }
+            for _ in 0..n + 1 {
+                let mut u: u64 = 0;
+                if !try_uleb(b, &mut p, &mut u) {
+                    return false;
+                }
+            }
+        } else if op == w::CALL_INDIRECT || op == w::RETURN_CALL_INDIRECT {
+            let mut u0: u64 = 0;
+            let mut u1: u64 = 0;
+            if !try_uleb(b, &mut p, &mut u0) || !try_uleb(b, &mut p, &mut u1) {
+                return false;
+            }
+        } else if op == 0x1C {
+            let mut n: u64 = 0;
+            if !try_uleb(b, &mut p, &mut n) || p + n as usize > b.len() {
+                return false;
+            }
+            p += n as usize;
+        } else if op >= 0x28 && op <= 0x3E {
+            let mut al: u64 = 0;
+            let mut off: u64 = 0;
+            if !try_uleb(b, &mut p, &mut al) || !try_uleb(b, &mut p, &mut off) {
+                return false;
+            }
+        } else if op == 0x3F || op == 0x40 {
+            if p >= b.len() {
+                return false;
+            }
+            p += 1;
+        } else if op == w::I32_CONST {
+            if !try_sleb(b, &mut p, &mut imm) {
+                return false;
+            }
+            imm = imm as i32;
+        } else if op == w::I64_CONST {
+            if !try_sleb(b, &mut p, &mut imm) {
+                return false;
+            }
+        } else if op == w::F32_CONST {
+            if p + 4 > b.len() {
+                return false;
+            }
+            p += 4;
+        } else if op == w::F64_CONST {
+            if p + 8 > b.len() {
+                return false;
+            }
+            p += 8;
+        } else if op >= 0x45 && op <= 0xC4 {
+            // 0 immediates
+        } else if op == 0xFC {
+            let mut sub: u64 = 0;
+            if !try_uleb(b, &mut p, &mut sub) {
+                return false;
+            }
+            if sub <= 7 {
+                // trunc_sat: 0 extra bytes
+            } else if sub == 8 {
+                let mut d: u64 = 0;
+                if !try_uleb(b, &mut p, &mut d) || p >= b.len() {
+                    return false;
+                }
+                p += 1;
+            } else if sub == 9 {
+                let mut d: u64 = 0;
+                if !try_uleb(b, &mut p, &mut d) {
+                    return false;
+                }
+            } else if sub == 10 {
+                if p + 2 > b.len() {
+                    return false;
+                }
+                p += 2;
+            } else if sub == 11 {
+                if p >= b.len() {
+                    return false;
+                }
+                p += 1;
+            } else {
+                return false;
+            }
+        } else if op == 0xFD {
+            let mut sub: u64 = 0;
+            if !try_uleb(b, &mut p, &mut sub) || sub > 0x113 {
+                return false;
+            }
+            if sub <= 0x0B || sub == 0x5C || sub == 0x5D {
+                let mut al: u64 = 0;
+                let mut off: u64 = 0;
+                if !try_uleb(b, &mut p, &mut al) || !try_uleb(b, &mut p, &mut off) {
+                    return false;
+                }
+            } else if sub == 0x0C || sub == 0x0D {
+                if p + 16 > b.len() {
+                    return false;
+                }
+                p += 16;
+            } else if sub >= 0x15 && sub <= 0x22 {
+                if p >= b.len() {
+                    return false;
+                }
+                p += 1;
+            } else if sub >= 0x54 && sub <= 0x5B {
+                let mut al: u64 = 0;
+                let mut off: u64 = 0;
+                if !try_uleb(b, &mut p, &mut al) || !try_uleb(b, &mut p, &mut off) || p >= b.len() {
+                    return false;
+                }
+                p += 1;
+            }
+        } else {
+            return false;
+        }
+        out.push(WInst { op: op, start: s as u32, len: (p - s) as u32, imm: imm });
+    }
+    return true;
+}
+
+fn peephole_pass(inp: &Vector<WInst>, out: &mut Vector<WInst>) bool {
+    out.truncate(0);
+    let mut changed = false;
+    let mut skip = false;
+    let mut skip_depth: u32 = 0;
+    for i in 0..inp.len() {
+        let cur = inp[i];
+        if skip {
+            if cur.op == w::BLOCK || cur.op == w::LOOP || cur.op == w::IF {
+                skip_depth += 1;
+                changed = true;
+                continue;
+            }
+            if cur.op == w::ELSE {
+                if skip_depth == 0 {
+                    skip = false;
+                } else {
+                    changed = true;
+                    continue;
+                }
+            } else if cur.op == w::END {
+                if skip_depth == 0 {
+                    skip = false;
+                } else {
+                    skip_depth -= 1;
+                    changed = true;
+                    continue;
+                }
+            } else {
+                changed = true;
+                continue;
+            }
+        }
+        if cur.op == w::NOP {
+            changed = true;
+            continue;
+        }
+        let n = out.len();
+        // `local.set X; local.get X` -> `local.tee X`.
+        if cur.op == w::LOCAL_GET && n >= 1 && out[n - 1].op == w::LOCAL_SET && out[n - 1].imm == cur.imm {
+            out.index_mut(n - 1).op = w::LOCAL_TEE;
+            out.index_mut(n - 1).len = 0;
+            changed = true;
+            continue;
+        }
+        // `local.tee X; drop` -> `local.set X`.
+        if cur.op == w::DROP && n >= 1 && out[n - 1].op == w::LOCAL_TEE {
+            out.index_mut(n - 1).op = w::LOCAL_SET;
+            out.index_mut(n - 1).len = 0;
+            changed = true;
+            continue;
+        }
+        // Pure push followed by `drop` -> remove both.
+        if cur.op == w::DROP && n >= 1 && is_pure_push(out[n - 1].op) {
+            let _ = out.pop();
+            changed = true;
+            continue;
+        }
+        // Constant folding: `i32.const A; i32.const B; op` -> `i32.const (A op B)`.
+        if n >= 2 && out[n - 2].op == w::I32_CONST && out[n - 1].op == w::I32_CONST {
+            let mut r: i64 = 0;
+            if fold_i32_bin(cur.op, out[n - 2].imm, out[n - 1].imm, &mut r) {
+                let _ = out.pop();
+                out.index_mut(n - 2).imm = r;
+                out.index_mut(n - 2).len = 0;
+                changed = true;
+                continue;
+            }
+        }
+        if n >= 2 && out[n - 2].op == w::I64_CONST && out[n - 1].op == w::I64_CONST {
+            let mut r: i64 = 0;
+            if fold_i64_bin(cur.op, out[n - 2].imm, out[n - 1].imm, &mut r) {
+                let _ = out.pop();
+                out.index_mut(n - 2).imm = r;
+                out.index_mut(n - 2).len = 0;
+                changed = true;
+                continue;
+            }
+        }
+        // Identity constants: `i32.const 0; add/sub/or/xor/shl/shr_*`, `i32.const 1; mul`, `const 0; eq/ne`.
+        if n >= 1 && out[n - 1].op == w::I32_CONST {
+            let v = out[n - 1].imm;
+            if v == 0 && (cur.op == w::I32_ADD || cur.op == w::I32_SUB || cur.op == w::I32_OR || cur.op == w::I32_XOR || cur.op == w::I32_SHL || cur.op == w::I32_SHR_S || cur.op == w::I32_SHR_U) || v == 1 && cur.op == w::I32_MUL {
+                let _ = out.pop();
+                changed = true;
+                continue;
+            }
+            if v == 0 && cur.op == w::I32_EQ {
+                out.index_mut(n - 1).op = w::I32_EQZ;
+                out.index_mut(n - 1).len = 0;
+                changed = true;
+                continue;
+            }
+            if v == 0 && cur.op == w::I32_NE {
+                out.index_mut(n - 1).op = w::I32_EQZ;
+                out.index_mut(n - 1).len = 0;
+                out.push(WInst { op: w::I32_EQZ, start: 0, len: 0, imm: 0 });
+                changed = true;
+                continue;
+            }
+        }
+        if n >= 1 && out[n - 1].op == w::I64_CONST {
+            let v = out[n - 1].imm;
+            if v == 0 && (cur.op == w::I64_ADD || cur.op == w::I64_SUB || cur.op == w::I64_OR || cur.op == w::I64_XOR || cur.op == w::I64_SHL || cur.op == w::I64_SHR_S || cur.op == w::I64_SHR_U) || v == 1 && cur.op == w::I64_MUL {
+                let _ = out.pop();
+                changed = true;
+                continue;
+            }
+            if v == 0 && cur.op == w::I64_EQ {
+                out.index_mut(n - 1).op = w::I64_EQZ;
+                out.index_mut(n - 1).len = 0;
+                changed = true;
+                continue;
+            }
+            if v == 0 && cur.op == w::I64_NE {
+                out.index_mut(n - 1).op = w::I64_EQZ;
+                out.index_mut(n - 1).len = 0;
+                out.push(WInst { op: w::I32_EQZ, start: 0, len: 0, imm: 0 });
+                changed = true;
+                continue;
+            }
+        }
+        // `cmp; i32.eqz` -> inverted integer comparison (never float, for NaN).
+        if cur.op == w::I32_EQZ && n >= 1 {
+            let inv = invert_int_cmp(out[n - 1].op);
+            if inv != 0 {
+                out.index_mut(n - 1).op = inv;
+                out.index_mut(n - 1).len = 0;
+                changed = true;
+                continue;
+            }
+        }
+        // `i32.eqz; i32.eqz; (br_if | if | select | i32.eqz)` -> drop both `i32.eqz`.
+        if n >= 2 && out[n - 1].op == w::I32_EQZ && out[n - 2].op == w::I32_EQZ && (cur.op == w::BR_IF || cur.op == w::IF || cur.op == w::SELECT || cur.op == w::I32_EQZ) {
+            let _ = out.pop();
+            let _ = out.pop();
+            changed = true;
+            out.push(cur);
+            continue;
+        }
+        out.push(cur);
+        if is_uncond_xfer(cur.op) {
+            skip = true;
+            skip_depth = 0;
+        }
+    }
+    // Redundant `return` immediately before the function's closing `end`.
+    if out.len() >= 2 && out[out.len() - 1].op == w::END && out[out.len() - 2].op == w::RETURN {
+        let end_inst = out.pop().unwrap();
+        let _ = out.pop();
+        out.push(end_inst);
+        changed = true;
+    }
+    return changed;
+}
+
+pub(package) fn peephole_wasm_body(body: &mut Vector<u8>, nparams: u32) {
+    let b = body.as_slice();
+    let mut p: usize = 0;
+    let mut ng: u64 = 0;
+    if !try_uleb(b, &mut p, &mut ng) || ng > 4096 {
+        return;
+    }
+    let mut ltypes = Vector::<u8>::new();
+    for _ in 0..ng {
+        let mut cnt: u64 = 0;
+        if !try_uleb(b, &mut p, &mut cnt) || p >= b.len() || ltypes.len() as u64 + cnt > 65536 {
+            return;
+        }
+        let ty = b[p];
+        p += 1;
+        for _ in 0..cnt {
+            ltypes.push(ty);
+        }
+    }
+    let mut cur = Vector::<WInst>::new();
+    if !decode_wasm_insts(b, p, &mut cur) {
+        return;
+    }
+    let mut next = Vector::<WInst>::new();
+    for _ in 0..3 {
+        if !peephole_pass(&cur, &mut next) {
+            break;
+        }
+        let tmp = cur;
+        cur = next;
+        next = tmp;
+    }
+    // Count references per local, prune dead locals, and group by valtype (hot-first when > 128).
+    let ntotal = nparams as usize + ltypes.len();
+    let mut uses = Vector::<u32>::with_capacity(ntotal);
+    uses.resize_default(ntotal);
+    for i in 0..cur.len() {
+        let op = cur[i].op;
+        if op == w::LOCAL_GET || op == w::LOCAL_SET || op == w::LOCAL_TEE {
+            let idx = cur[i].imm as usize;
+            if idx >= ntotal {
+                return;
+            }
+            uses[idx] += 1;
+        }
+    }
+    let mut live = Vector::<u32>::new();
+    for k in 0..ltypes.len() {
+        if uses[nparams as usize + k] != 0 {
+            live.push(k as u32);
+        }
+    }
+    let mut remap = Vector::<u32>::with_capacity(ntotal);
+    for i in 0..ntotal {
+        remap.push(i as u32);
+    }
+    let hot_slots = if nparams < 128 {
+        (128 - nparams) as usize
+    } else {
+        0usize
+    };
+    if live.len() > hot_slots && hot_slots != 0 {
+        live.sort_by(
+            |a: &u32, b: &u32| {
+                let ua = uses[nparams as usize + (*a) as usize];
+                let ub = uses[nparams as usize + (*b) as usize];
+                if ub != ua {
+                    return ub.cmp(&ua);
+                }
+                return a.cmp(b);
+            },
+        );
+    }
+    let mut new_types = Vector::<u8>::with_capacity(live.len());
+    let mut new_idx = nparams;
+    // Emit hot locals (1-byte LEB128) grouped by valtype, then cold locals grouped by valtype.
+    let split = ast::pick(live.len() > hot_slots && hot_slots != 0, hot_slots, live.len());
+    let types_order: [u8; 5] = [w::I32, w::I64, w::F32, w::F64, w::V128];
+    let mut pass_lo: usize = 0;
+    for part in 0..2 {
+        let pass_hi = ast::pick(part == 0, split, live.len());
+        if pass_lo >= pass_hi {
+            continue;
+        }
+        for ti in 0..5 {
+            let wt = types_order[ti];
+            for j in pass_lo..pass_hi {
+                let k = live[j] as usize;
+                if ltypes[k] == wt {
+                    remap[nparams as usize + k] = new_idx;
+                    new_types.push(wt);
+                    new_idx += 1;
+                }
+            }
+        }
+        // Any non-standard valtype (e.g. funcref) appended in original order.
+        for j in pass_lo..pass_hi {
+            let k = live[j] as usize;
+            let wt = ltypes[k];
+            if wt != w::I32 && wt != w::I64 && wt != w::F32 && wt != w::F64 && wt != w::V128 {
+                remap[nparams as usize + k] = new_idx;
+                new_types.push(wt);
+                new_idx += 1;
+            }
+        }
+        pass_lo = pass_hi;
+    }
+    // Re-encode local header + instructions; commit only if strictly smaller.
+    let mut out = Vector::<u8>::with_capacity(body.len());
+    let mut run_ty = Vector::<u8>::new();
+    let mut run_cnt = Vector::<u32>::new();
+    for i in 0..new_types.len() {
+        let t = new_types[i];
+        if run_ty.len() != 0 && run_ty[run_ty.len() - 1] == t {
+            run_cnt[run_cnt.len() - 1] += 1;
+        } else {
+            run_ty.push(t);
+            run_cnt.push(1);
+        }
+    }
+    ob::uleb(&mut out, run_ty.len() as u64);
+    for i in 0..run_ty.len() {
+        ob::uleb(&mut out, run_cnt[i]);
+        out.push(run_ty[i]);
+    }
+    for i in 0..cur.len() {
+        let ins = cur[i];
+        if ins.op == w::LOCAL_GET || ins.op == w::LOCAL_SET || ins.op == w::LOCAL_TEE {
+            out.push(ins.op);
+            ob::uleb(&mut out, remap[ins.imm as usize]);
+        } else if ins.len != 0 {
+            out.extend_from_slice(b[ins.start as usize..(ins.start + ins.len) as usize]);
+        } else if ins.op == w::I32_CONST {
+            out.push(w::I32_CONST);
+            ob::sleb(&mut out, ins.imm as i32);
+        } else if ins.op == w::I64_CONST {
+            out.push(w::I64_CONST);
+            ob::sleb(&mut out, ins.imm);
+        } else {
+            out.push(ins.op);
+        }
+    }
+    if out.len() < body.len() {
+        body.truncate(0);
+        body.extend_from_slice(&out);
+    }
 }
 
 // ---- Wasm linker LEB128 decode and relocation arithmetic proofs ----

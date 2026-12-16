@@ -17,6 +17,7 @@ pub(package) const P_DIRECT: u8 = 1; // one wasm value of LIR scalar type `ty`
 pub(package) const P_I128: u8 = 2; // two i64, the low half first
 pub(package) const P_REF: u8 = 3; // a pointer to the bytes (a parameter), or the prepended pointer (the result)
 pub(package) const P_V128: u8 = 4; // one v128
+pub(package) const P_MULTI: u8 = 5; // 1..4 wasm values returned directly (`mret_n`, `mret_ty`, `mret_off`)
 
 /// The passing of one parameter or the result: its kind, its LIR scalar type (P_DIRECT: the value's, or
 /// an aggregate's leaf), and whether the scalar is an aggregate's leaf (it moves through memory).
@@ -33,6 +34,9 @@ extend Pass as Copy {}
 pub(package) struct WSig {
     pub(package) params: Vector<Pass>,
     pub(package) ret: Pass,
+    pub(package) mret_n: u8,
+    pub(package) mret_ty: [u8; 4],
+    pub(package) mret_off: [u32; 4],
     pub(package) nfixed: u32, // the fixed parameters; the rest are variadic
     pub(package) variadic: bool,
     pub(package) unknown: bool, // an aggregate whose leaves its layout does not give
@@ -43,6 +47,9 @@ extend WSig {
         return WSig {
             params: Vector::<Pass>::new(),
             ret: Pass { kind: P_SKIP, ty: T_NONE, leaf: false, sext: false },
+            mret_n: 0,
+            mret_ty: [0; 4],
+            mret_off: [0; 4],
             nfixed: 0,
             variadic: false,
             unknown: false,
@@ -68,9 +75,16 @@ pub(package) const fn wtype(t: u8) u8 {
 
 /// The passing of signature `sig` of body `b` into `out`.
 pub(package) fn classify(b: &Body, sig: u32, vregs: u32, out: &mut WSig) {
+    classify_mv(b, sig, vregs, false, out);
+}
+
+/// Like `classify`, promoting eligible `sret` results (`i128` and aggregates up to 16 bytes) to direct
+/// wasm values (`P_MULTI`) when `mv` is true.
+pub(package) fn classify_mv(b: &Body, sig: u32, vregs: u32, mv: bool, out: &mut WSig) {
     let np = b.pool[sig as usize];
     let nf = b.pool[sig as usize + 1];
     out.params.truncate(0);
+    out.mret_n = 0;
     out.unknown = false;
     out.variadic = (nf & SIG_VARIADIC) != 0;
     out.nfixed = nf & ~SIG_VARIADIC;
@@ -84,6 +98,56 @@ pub(package) fn classify(b: &Body, sig: u32, vregs: u32, out: &mut WSig) {
     } else {
         pass(b, rt, vregs, &mut out.unknown)
     };
+    if mv && !out.unknown && out.sret() {
+        if (rt & AGG) == 0 && out.ret.kind == P_I128 {
+            out.ret = Pass { kind: P_MULTI, ty: T_I128, leaf: false, sext: false };
+            out.mret_n = 2;
+            out.mret_ty[0] = T_I64;
+            out.mret_ty[1] = T_I64;
+            out.mret_off[0] = 0;
+            out.mret_off[1] = 8;
+        } else if (rt & AGG) != 0 {
+            let l = (rt & ~AGG) as usize;
+            let size = b.pool[l];
+            if size > 0 && size <= 16 {
+                let mut n: u8 = 0;
+                let mut off: u32 = 0;
+                let mut rem = size;
+                while rem >= 8 && n < 4 {
+                    out.mret_ty[n as usize] = T_I64;
+                    out.mret_off[n as usize] = off;
+                    n += 1;
+                    off += 8;
+                    rem -= 8;
+                }
+                while rem >= 4 && n < 4 {
+                    out.mret_ty[n as usize] = T_I32;
+                    out.mret_off[n as usize] = off;
+                    n += 1;
+                    off += 4;
+                    rem -= 4;
+                }
+                while rem >= 2 && n < 4 {
+                    out.mret_ty[n as usize] = T_I16;
+                    out.mret_off[n as usize] = off;
+                    n += 1;
+                    off += 2;
+                    rem -= 2;
+                }
+                while rem >= 1 && n < 4 {
+                    out.mret_ty[n as usize] = T_I8;
+                    out.mret_off[n as usize] = off;
+                    n += 1;
+                    off += 1;
+                    rem -= 1;
+                }
+                if rem == 0 && n > 0 {
+                    out.ret = Pass { kind: P_MULTI, ty: T_NONE, leaf: true, sext: false };
+                    out.mret_n = n;
+                }
+            }
+        }
+    }
 }
 
 // The passing of signature type `pt`.
@@ -155,6 +219,11 @@ pub(package) fn encode(s: &WSig, out: &mut Vector<u8>) {
     } else if s.ret.kind == P_V128 {
         out.push(1);
         out.push(w::V128);
+    } else if s.ret.kind == P_MULTI {
+        out.push(s.mret_n);
+        for k in 0..s.mret_n as usize {
+            out.push(wtype(s.mret_ty[k]));
+        }
     } else {
         out.push(0);
     }

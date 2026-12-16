@@ -29339,3 +29339,265 @@ b0(v0: i64):
         same_result(&b, &a, "run_hot", args, tc.1);
     }
 }
+
+// Read-only dynamic-size heap copy forwarding (`heapfwd`): `p = malloc(n); memcpy(p, src, n);
+// memcmp(p, other, n); free(p)` reads `src` directly and drops `malloc`/`memcpy`/`free`. When an
+// intervening store may overwrite `src`, the copy stays.
+@test
+fn heap_fwd_forwards_readonly_dynamic_copy_and_drops_alloc() {
+    let lir = M"(lir ptr 8
+sym @malloc fn global
+sym @free fn global
+sym @memcmp fn global
+sym @cmp_clone fn global
+sym @cmp_mutated fn global
+
+fn @cmp_clone
+  sig (ptr, ptr, i64) -> i32
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = call.ptr @malloc(v2) : (i64) -> ptr
+  memcpy v3, v0, v2
+  v4 = call.i32 @memcmp(v3, v1, v2) : (ptr, ptr, i64) -> i32
+  call @free(v3) : (ptr) -> void
+  ret v4
+
+fn @cmp_mutated
+  sig (ptr, ptr, i64) -> i32
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = call.ptr @malloc(v2) : (i64) -> ptr
+  memcpy v3, v0, v2
+  v4 = iconst.i8 0
+  store v4, v0 align 0
+  v5 = call.i32 @memcmp(v3, v1, v2) : (ptr, ptr, i64) -> i32
+  call @free(v3) : (ptr) -> void
+  ret v5
+)";
+    let a = optimized_only(lir);
+    let tc = text_of(&a, "cmp_clone");
+    assert(!tc.contains("@malloc") && !tc.contains("memcpy") && !tc.contains("@free"), tc.as_str());
+    assert(tc.contains("@memcmp(v0, v1, v2)"), tc.as_str());
+    let tm = text_of(&a, "cmp_mutated");
+    assert(tm.contains("@malloc") && tm.contains("memcpy") && tm.contains("@free"), tm.as_str());
+}
+
+// Post-opt function merging (`merge_funcs_jobs`):
+// - Phase 1 merges identical non-address-taken `local` bodies (`@exact_a` / `@exact_b`) and leaves
+//   address-taken duplicates (`@exact_taken`) untouched.
+// - Phase 2 merges 3 structurally identical `local` bodies (`@p_a` / `@p_b` / `@p_c`, >= 18 insts)
+//   differing in a single entry `iconst.i64` into one parameterized body.
+@test
+fn merge_funcs_exact_and_one_const_diff_merges_and_preserves_addr_taken() {
+    let lir = M"(lir ptr 8
+sym @exact_a fn local noinline
+sym @exact_b fn local noinline
+sym @exact_taken fn local noinline
+sym @p_a fn local noinline
+sym @p_b fn local noinline
+sym @p_c fn local noinline
+sym @drive fn global
+
+fn @exact_a
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 7
+  v2 = mul.i64 v0, v1
+  v3 = iconst.i64 3
+  v4 = add.i64 v2, v3
+  ret v4
+
+fn @exact_b
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 7
+  v2 = mul.i64 v0, v1
+  v3 = iconst.i64 3
+  v4 = add.i64 v2, v3
+  ret v4
+
+fn @exact_taken
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 7
+  v2 = mul.i64 v0, v1
+  v3 = iconst.i64 3
+  v4 = add.i64 v2, v3
+  ret v4
+
+fn @p_a
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 11
+  v2 = add.i64 v0, v1
+  v3 = mul.i64 v2, v0
+  v4 = xor.i64 v3, v1
+  v5 = add.i64 v4, v2
+  v6 = sub.i64 v5, v0
+  v7 = mul.i64 v6, v1
+  v8 = add.i64 v7, v3
+  v9 = xor.i64 v8, v4
+  v10 = add.i64 v9, v5
+  v11 = sub.i64 v10, v6
+  v12 = add.i64 v11, v7
+  v13 = xor.i64 v12, v8
+  v14 = add.i64 v13, v9
+  v15 = sub.i64 v14, v10
+  v16 = add.i64 v15, v11
+  v17 = xor.i64 v16, v12
+  v18 = add.i64 v17, v13
+  ret v18
+
+fn @p_b
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 22
+  v2 = add.i64 v0, v1
+  v3 = mul.i64 v2, v0
+  v4 = xor.i64 v3, v1
+  v5 = add.i64 v4, v2
+  v6 = sub.i64 v5, v0
+  v7 = mul.i64 v6, v1
+  v8 = add.i64 v7, v3
+  v9 = xor.i64 v8, v4
+  v10 = add.i64 v9, v5
+  v11 = sub.i64 v10, v6
+  v12 = add.i64 v11, v7
+  v13 = xor.i64 v12, v8
+  v14 = add.i64 v13, v9
+  v15 = sub.i64 v14, v10
+  v16 = add.i64 v15, v11
+  v17 = xor.i64 v16, v12
+  v18 = add.i64 v17, v13
+  ret v18
+
+fn @p_c
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 33
+  v2 = add.i64 v0, v1
+  v3 = mul.i64 v2, v0
+  v4 = xor.i64 v3, v1
+  v5 = add.i64 v4, v2
+  v6 = sub.i64 v5, v0
+  v7 = mul.i64 v6, v1
+  v8 = add.i64 v7, v3
+  v9 = xor.i64 v8, v4
+  v10 = add.i64 v9, v5
+  v11 = sub.i64 v10, v6
+  v12 = add.i64 v11, v7
+  v13 = xor.i64 v12, v8
+  v14 = add.i64 v13, v9
+  v15 = sub.i64 v14, v10
+  v16 = add.i64 v15, v11
+  v17 = xor.i64 v16, v12
+  v18 = add.i64 v17, v13
+  ret v18
+
+fn @drive
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = call.i64 @exact_a(v0) : (i64) -> i64
+  v2 = call.i64 @exact_b(v0) : (i64) -> i64
+  v3 = symaddr @exact_taken
+  v4 = call.ind.i64 v3(v0) : (i64) -> i64
+  v5 = call.i64 @p_a(v0) : (i64) -> i64
+  v6 = call.i64 @p_b(v0) : (i64) -> i64
+  v7 = call.i64 @p_c(v0) : (i64) -> i64
+  v8 = add.i64 v1, v2
+  v9 = add.i64 v8, v4
+  v10 = add.i64 v9, v5
+  v11 = add.i64 v10, v6
+  v12 = add.i64 v11, v7
+  ret v12
+)";
+    let mut err = String::new();
+    let before = lparse::parse(lir, &mut err).unwrap();
+    let mut after = lparse::parse(lir, &mut err).unwrap();
+    let held_ref = Vector::<bool>::new();
+    lopt::merge_funcs_jobs(&mut after, &held_ref, false, 1);
+    verified(&after);
+    assert(after.syms[after.find_symbol("exact_a") as usize].def != NONE, "exact_a stays canonical");
+    assert(after.syms[after.find_symbol("exact_b") as usize].def == NONE, "exact_b detaches");
+    assert(after.syms[after.find_symbol("exact_taken") as usize].def != NONE, "address-taken stays");
+    assert(after.syms[after.find_symbol("p_a") as usize].def != NONE, "p_a stays canonical");
+    assert(after.syms[after.find_symbol("p_b") as usize].def == NONE, "p_b detaches");
+    assert(after.syms[after.find_symbol("p_c") as usize].def == NONE, "p_c detaches");
+    let td = text_of(&after, "drive");
+    assert(count_of(&td, "@exact_a(") == 2 && !td.contains("@exact_b"), td.as_str());
+    assert(count_of(&td, "@p_a(") == 3 && !td.contains("@p_b") && !td.contains("@p_c"), td.as_str());
+    let mut e = leval::Eval::new(&before);
+    let args: []u64 = [5];
+    let want = e.run(before.find_symbol("drive"), args).value;
+    same_result(&before, &after, "drive", args, want);
+}
+
+// Partial-constant cold call argument outlining (`outline_cold_args`): `>= 3` cold (`BLOCK_RARE`)
+// direct calls sharing the same callee and `>= 2` identical constant arguments factor into one
+// cold wrapper `@__sc_ca.0`, shrinking each cold site to pass only the variable arguments.
+@test
+fn outline_cold_args_factors_shared_cold_const_args() {
+    let lir = M"(lir ptr 8
+sym @tag data local
+sym @sink fn local noinline
+sym @drive fn global
+data @tag size 8 align 3
+
+fn @sink
+  sig (i64, i64, ptr) -> i64
+b0(v0: i64, v1: i64, v2: ptr):
+  v3 = load.i64 v2 align 3
+  v4 = add.i64 v0, v1
+  v5 = add.i64 v4, v3
+  ret v5
+
+fn @drive
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = icmp.eq v0, v1
+  br v2, b1, b2
+b1: cold
+  v3 = iconst.i64 42
+  v4 = symaddr @tag
+  v5 = call.i64 @sink(v0, v3, v4) : (i64, i64, ptr) -> i64
+  ret v5
+b2:
+  v6 = iconst.i64 2
+  v7 = icmp.eq v0, v6
+  br v7, b3, b4
+b3: cold
+  v8 = iconst.i64 42
+  v9 = symaddr @tag
+  v10 = call.i64 @sink(v0, v8, v9) : (i64, i64, ptr) -> i64
+  ret v10
+b4:
+  v11 = iconst.i64 3
+  v12 = icmp.eq v0, v11
+  br v12, b5, b6
+b5: cold
+  v13 = iconst.i64 42
+  v14 = symaddr @tag
+  v15 = call.i64 @sink(v0, v13, v14) : (i64, i64, ptr) -> i64
+  ret v15
+b6:
+  ret v0
+)";
+    let mut err = String::new();
+    let before = lparse::parse(lir, &mut err).unwrap();
+    let mut after = lparse::parse(lir, &mut err).unwrap();
+    lopt::outline_cold_args(&mut after);
+    verified(&after);
+    assert(after.find_symbol("__sc_ca.0") != NONE, "cold wrapper created");
+    let td = text_of(&after, "drive");
+    assert(count_of(&td, "@__sc_ca.0(") == 3 && !td.contains("@sink("), td.as_str());
+    let tw = text_of(&after, "__sc_ca.0");
+    assert(tw.contains("@sink("), tw.as_str());
+    for x in 0u64..5u64 {
+        let args: []u64 = [x];
+        let want = if x >= 1 && x <= 3 {
+            x + 42
+        } else {
+            x
+        };
+        same_result(&before, &after, "drive", args, want);
+    }
+}

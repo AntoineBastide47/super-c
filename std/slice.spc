@@ -8754,6 +8754,37 @@ fn stable_powersort<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L
     powersort_step_cf::<T, L>(s0, sb_fl, v.view(), lo as int, hi as int, lo as int, hi as int);
 }
 
+// Probe 32 spread triples of `v[0..n)` to detect run-structured (partially sorted or sawtooth) inputs:
+// on random data E=10.7/32 triples are monotonic, vs ~30/32 on multi-run inputs.
+fn has_natural_runs<T, L: SortLess<T>>(v: []mut T, n: usize, asc: usize, desc: usize, less: L) bool
+    requires n <= v.len()
+    ensures v.view().len() == old(v.view()).len()
+    ensures cell_free::<T>() ==> v.view() == old(v.view())
+    panics if true
+{
+    if asc >= 16 || desc >= 16 {
+        return true;
+    }
+    if n < 128 {
+        return false;
+    }
+    ghost let s0 = v.view();
+    let mut mono: usize = 0;
+    let stride = (n - 2) / 32;
+    arith::div_mod((n - 2) as int, 32);
+    for s in 0..32usize
+        invariant v.view().len() == s0.len()
+        invariant cell_free::<T>() ==> v.view() == s0
+    {
+        arith::mul_le(s as int, 31, stride as int);
+        let p = s * stride;
+        let d0 = less.lt(&unsafe v.ptr[p + 1], &unsafe v.ptr[p]);
+        let d1 = less.lt(&unsafe v.ptr[p + 2], &unsafe v.ptr[p + 1]);
+        mono += (d0 == d1) as usize;
+    }
+    return mono >= 22;
+}
+
 // Stable sort of `v[0..v.len())` with scratch from `alloc`. Input that is one ascending or strictly
 // descending run finishes in n - 1 comparisons without allocating; all other inputs run Powersort
 // with scratch for `n` elements.
@@ -8798,8 +8829,9 @@ fn sort_stable_impl<T, A: Allocator, L: SortLess<T>>(v: []mut T, alloc0: A, less
         };
         return;
     }
+    let mut desc: usize = 0;
     if asc == 1 {
-        let mut desc: usize = 1;
+        desc = 1;
         while desc < n && less.lt(&unsafe v.ptr[desc], &unsafe v.ptr[desc - 1])
             invariant 1 <= desc && desc <= n && v.view().len() == s0.len()
             invariant cell_free::<T>() ==> v.view() == s0
@@ -8837,9 +8869,18 @@ fn sort_stable_impl<T, A: Allocator, L: SortLess<T>>(v: []mut T, alloc0: A, less
     arith::mul_le(n as int, isize::MAX as int / sizeof(T) as int, sizeof(T) as int);
     arith::div_mod(isize::MAX as int, sizeof(T) as int);
     let mut alloc = alloc0;
-    let buf = (unsafe alloc.alloc(n * sizeof(T), alignof(T))) as *mut T;
-    stable_powersort(v, 0, n, less, unsafe SliceMut::<T> { ptr: buf, len: n });
-    unsafe alloc.dealloc(buf, n * sizeof(T), alignof(T));
+    let buf_ptr = (unsafe alloc.alloc(n * sizeof(T), alignof(T))) as *mut T;
+    let buf = unsafe SliceMut::<T> { ptr: buf_ptr, len: n };
+    // Driftsort dispatch: detect natural runs (ascending/descending prefix or monotonic triples across
+    // 32 spread sample points) and route run-structured inputs to Powersort; otherwise run branchless
+    // stable quicksort with `buf`.
+    if sizeof(T) <= 64 && alignof(T) <= 8 && n > STABLE_QUICK_MIN && !has_natural_runs(v, n, asc, desc, less) {
+        let depth = 2 * (64 - (n as u64).leading_zeros() as u32);
+        stable_quick(v, 0, n, buf, less, depth);
+    } else {
+        stable_powersort(v, 0, n, less, buf);
+    }
+    unsafe alloc.dealloc(buf_ptr, n * sizeof(T), alignof(T));
 }
 
 // Verified LSD radix sort moved below `sort_stable_in_place_impl`.
@@ -10249,24 +10290,24 @@ fn stable_partition_base<T, P: SortPivotPred<T>>(v: []mut T, lo: usize, hi: usiz
 {
     ghost let s0 = v.view();
     ghost let p0 = piv.view();
-    let n = hi - lo;
     seq_eq_outside_refl(s0, lo as int, hi as int);
     part_base_init::<T, P>(s0, buf.view(), p0, lo as int, hi as int);
-    let mut m: usize = 0;
-    let mut i: usize = 0;
-    while i < n
-        invariant 0 <= m && m <= i && i <= n
+    let mut l: usize = lo;
+    let mut r: usize = 0;
+    let mut k: usize = lo;
+    while k < hi
+        invariant lo <= l && l <= k && k <= hi && r == k - l
         invariant v.view().len() == s0.len() && piv.view().len() == p0.len() && buf.view().len() == old(buf.view()).len()
         invariant cell_free::<T>() ==> piv.view() == p0 && seq_eq_outside(v.view(), s0, lo as int, hi as int)
-        invariant cell_free::<T>() ==> forall q in (lo + i) as int..hi as int { v.view()[q] == s0[q] }
+        invariant cell_free::<T>() ==> forall q in k as int..hi as int { v.view()[q] == s0[q] }
         invariant cell_free::<T>() ==> part_base_perm(
             v.view(),
             buf.view(),
             s0,
             lo as int,
             hi as int,
-            i as int,
-            m as int,
+            (k - lo) as int,
+            (l - lo) as int,
         )
         invariant cell_free::<T>() && P::pure() ==> part_base_inv::<T, P>(
             v.view(),
@@ -10275,16 +10316,16 @@ fn stable_partition_base<T, P: SortPivotPred<T>>(v: []mut T, lo: usize, hi: usiz
             p0,
             lo as int,
             hi as int,
-            i as int,
-            m as int,
+            (k - lo) as int,
+            (l - lo) as int,
         )
-        decreases n as int - i as int
+        decreases hi as int - k as int
     {
-        let go = left.test(&unsafe v.ptr[lo + i], &unsafe piv.ptr[0]);
+        let go = left.test(&unsafe v.ptr[k], &unsafe piv.ptr[0]);
         ghost let v_pre = v.view();
         ghost let b_pre = buf.view();
-        slice_copy_one(buf, i - m, v, lo + i);
-        slice_copy_one(v, lo + m, buf, i - m);
+        slice_copy_one(buf, r, v, k);
+        slice_copy_one(v, l, buf, r);
         part_base_step_cf::<T, P>(
             s0,
             v_pre,
@@ -10294,17 +10335,18 @@ fn stable_partition_base<T, P: SortPivotPred<T>>(v: []mut T, lo: usize, hi: usiz
             p0,
             lo as int,
             hi as int,
-            i as int,
-            m as int,
+            (k - lo) as int,
+            (l - lo) as int,
             go,
         );
-        m += go as usize;
-        i += 1;
+        l = l.wrapping_add(go as usize);
+        r = r.wrapping_add((!go) as usize);
+        k = k.wrapping_add(1);
     }
     ghost let v_mid = v.view();
-    slice_copy(v, lo + m, buf, 0, n - m);
-    part_base_finish_cf::<T, P>(s0, v_mid, buf.view(), v.view(), p0, lo as int, hi as int, m as int);
-    return lo + m;
+    slice_copy(v, l, buf, 0, r);
+    part_base_finish_cf::<T, P>(s0, v_mid, buf.view(), v.view(), p0, lo as int, hi as int, (l - lo) as int);
+    return l;
 }
 
 // Stable partition of `v[lo..hi)`: the elements that satisfy `left` keep their order at the front,
@@ -10823,7 +10865,11 @@ fn stable_quick_loop<T, L: SortLess<T>>(
         if has_max && !less.lt(&unsafe piv.ptr[0], &unsafe mx.ptr[0]) {
             ghost let sb_b = v.view();
             ghost let mv = mx.view();
-            let a = stable_partition_pivot(v, lo, hi, piv, BelowLess::<T, L> { less: less }, buf);
+            let a = if hi - lo <= buf.len() {
+                stable_partition_base(v, lo, hi, piv, BelowLess::<T, L> { less: less }, buf)
+            } else {
+                stable_partition_pivot(v, lo, hi, piv, BelowLess::<T, L> { less: less }, buf)
+            };
             quick_part_below_cf::<T, L>(
                 less,
                 s0,
@@ -10842,12 +10888,20 @@ fn stable_quick_loop<T, L: SortLess<T>>(
             continue;
         }
         ghost let sb_u = v.view();
-        let a = stable_partition_pivot(v, lo, hi, piv, UpToLess::<T, L> { less: less }, buf);
+        let a = if hi - lo <= buf.len() {
+            stable_partition_base(v, lo, hi, piv, UpToLess::<T, L> { less: less }, buf)
+        } else {
+            stable_partition_pivot(v, lo, hi, piv, UpToLess::<T, L> { less: less }, buf)
+        };
         ghost let s1 = v.view();
         quick_part_upto_cf::<T, L>(less, s0, sb_u, s1, pv, lo as int, a as int, hi as int, hi0 as int);
         if a == hi {
             // The pivot is the largest key: its copies end the run.
-            let a2 = stable_partition_pivot(v, lo, hi, piv, BelowLess::<T, L> { less: less }, buf);
+            let a2 = if hi - lo <= buf.len() {
+                stable_partition_base(v, lo, hi, piv, BelowLess::<T, L> { less: less }, buf)
+            } else {
+                stable_partition_pivot(v, lo, hi, piv, BelowLess::<T, L> { less: less }, buf)
+            };
             quick_part_below_cf::<T, L>(
                 less,
                 s0,

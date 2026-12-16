@@ -134,6 +134,9 @@ pub(package) const fn cpu_facts(pk: &loader::Package, fs: cf::CpuFeatureSet) lir
         fs,
         "avx512vl",
     );
+    let vnni = feature(pk, fs, "avx512vnni") && feature(pk, fs, "avx512vl");
+    let dotprod = feature(pk, fs, "dotprod");
+    let ssse3 = feature(pk, fs, "ssse3");
     return lir_ir::Cpu {
         own: false,
         // x86-64 with AVX2 (`x86-64-v3`) holds 32-byte vectors in its ymm registers; with AVX-512 F, BW, DQ
@@ -154,8 +157,8 @@ pub(package) const fn cpu_facts(pk: &loader::Package, fs: cf::CpuFeatureSet) lir
             isa.vector_perm3
         },
         vec_mulw: isa.vector_mulw | pick(feature(pk, fs, "sse4.1"), 0x400u16, 0u16),
-        // FEAT_DotProd: SDOT and UDOT of bytes.
-        vec_dot: isa.vector_dot | pick(feature(pk, fs, "dotprod"), 0x101u16, 0u16),
+        // FEAT_DotProd (arm64 SDOT/UDOT) and x86-64 SSSE3+/VNNI byte dot products.
+        vec_dot: isa.vector_dot | pick(dotprod || ssse3 || vnni, 0x101u16, 0u16),
         vround: isa.vector_round || feature(pk, fs, "sse4.1"),
         popcnt: isa.popcount || feature(pk, fs, "popcnt"),
         sse41: feature(pk, fs, "sse4.1"),
@@ -172,6 +175,8 @@ pub(package) const fn cpu_facts(pk: &loader::Package, fs: cf::CpuFeatureSet) lir
         movbe: feature(pk, fs, "movbe"),
         relaxed: feature(pk, fs, "relaxed-simd"),
         vpred: feature(pk, fs, "sve") || avx512,
+        vnni: vnni,
+        dot_sum: dotprod || vnni,
     };
 }
 

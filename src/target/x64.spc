@@ -2061,7 +2061,7 @@ const fn evex_form(pfx: u32, op: u32, dg: u8, w: bool, mem: bool) u32 {
         return EV_NONE;
     }
     if map == 0x0F38 {
-        if o == 0x00 || o == 0x04 || o == 0x0B || o == 0x2B || o >= 0x38 && o <= 0x40 || o == 0x16 || o == 0x36 || o == 0x0C {
+        if o == 0x00 || o == 0x04 || o == 0x0B || o == 0x2B || o >= 0x38 && o <= 0x40 || o == 0x16 || o == 0x36 || o == 0x0C || o == 0x50 {
             return EV_W0 | EV_NDS;
         }
         if o == 0x28 || o == 0x0D {

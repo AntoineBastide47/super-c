@@ -8,8 +8,10 @@
 | `SC_BUILD_STATS` | Append one JSON phase-timing and RSS record per build (`-` = stderr; `src/driver/stats.spc`) |
 | `SC_BUILD_MEM` | With `SC_BUILD_STATS`: enable runtime allocation counters per phase (slower; not for timing runs) |
 | `SC_STD_DIR` | Override `std/` path (`ffi/` resolves beside it; `exe_std_dir` in `src/main.spc`) |
-| `SC_CACHE_DIR` | Override build cache base (prelude images under `.prelude/`, shared proofs under `.prove/`) |
-| `SC_NO_CACHE` | Disable prelude image and shared proof caches |
+| `SC_CACHE_DIR` | Override build cache base (`.prelude/` images, `.prove/` proofs, `.obj/` shared `std` objects) |
+| `SC_NO_CACHE` | Disable prelude image, shared proof, and shared `std` `.obj/` caches |
+| `SC_PROVE_FULL_STD` | `1`: write subset-independent full-module `std` proof records to `.prove/` |
+| `SC_STD_PROVE_DIR` | Override read-only bundled `std` proof directory (default `<std_root>/../prove`) |
 | `SC_NO_UPDATE_CHECK` | Disable automatic 24h release update checks (`src/build_system/update.spc`) |
 | `SC_TOOLS_RUN` | Internal guard set by `src/build_system/build.spc` while executing `[tools]` hooks/analyzers |
 | `SC_TEST_CACHE_DIR` | Persistent cache base for `super-c test` subprocesses (default `<out-dir>/test/cache`) |

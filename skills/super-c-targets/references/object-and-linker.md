@@ -52,7 +52,8 @@ Every linker:
    functions to avoid 4096-byte page boundaries inside small functions/loops (and 64-byte line
    boundaries on ELF); x86-64 places functions in the code generator.
 4. Applies relocations and relaxations (ELF GOT/TLS relaxations; Wasm minimal LEB128 unpadding
-   of 5-byte padded code relocations in non-debug builds via `emit_code_rel`). Mach-O sets
+   of 5-byte padded code relocations plus post-link bytecode peepholes and dead-local compaction
+   in non-debug builds via `emit_code_rel` in `src/link/wasm.spc`). Mach-O sets
    `LC_BUILD_VERSION` with min OS 12.0 and the real SDK version from `SDKSettings.json` (never
    12.0 as the SDK version, which triggers macOS's legacy allocator).
 5. Binds imports (stubs, GOT/IAT, dynamic relocations) and writes unwind tables, symbols,

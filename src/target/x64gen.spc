@@ -14676,34 +14676,165 @@ extend Gen {
         ) || nb > 16 && self.in_reg(t.ty));
     }
 
-    // Whether `O_VDOT` `t` sums pairs of signed 2-byte products into 4-byte lanes of a vector in registers (16
-    // bytes; 32 with AVX2), which `vdot` computes there (PMADDWD).
+    // Whether `O_VDOT` `t` runs in vector registers: signed 2-byte products (`vpmaddwd`, 16/32/64B), or
+    // 1-byte unsigned/signed products (`vpdpbusd` on VNNI, `vpmaddubsw`+`vpmaddwd` or `punpck`+`pmaddwd` on
+    // SSSE3/AVX2/AVX-512).
     const fn dot_reg(self: &Self, t: Inst) bool {
-        if t.op != O_VDOT || (t.aux & DOT_SIGNED) == 0 {
+        if t.op != O_VDOT || type_bytes(lane_type(t.ty), 8) != 4 {
             return false;
         }
         let nb = type_bytes(t.ty, 8);
-        return type_bytes(lane_type(t.ty), 8) == 4 && type_bytes(lane_type(self.cr.vt(t.b)), 8) == 2 && (nb == 16 && in_vreg(
-            t.ty,
-        ) || nb == 32 && self.in_reg(t.ty));
+        let fit = nb == 16 && in_vreg(t.ty) || (nb == 32 || nb == 64) && self.in_reg(t.ty);
+        if !fit {
+            return false;
+        }
+        let eb = type_bytes(lane_type(self.cr.vt(t.b)), 8);
+        if eb == 2 {
+            return (t.aux & DOT_SIGNED) != 0;
+        }
+        return eb == 1 && (self.cpu.vtbl || self.cpu.vnni);
     }
 
-    // Dot product `t` (`O_VDOT`) into vector `i`: in registers (`dot_reg`) PMADDWD of the operands, then PADDD
-    // over the accumulator; else each lane's products, extended by their signedness.
+    // Shift 16-bit lanes of vector `r` right by immediate `sh` (`sg`: arithmetic `psraw`, else logical `psrlw`).
+    fn vshr_w(self: &mut Self, nb: u32, sg: bool, r: u8, sh: u8) {
+        let dg: u8 = ast::pick(sg, 4, 2);
+        if nb == 64 {
+            self.c.evex_rr(0x66, 1, 0x71, false, dg, r, r);
+        } else if nb == 32 {
+            self.c.vex_rr(0x66, 1, 0x71, false, true, dg, r, r);
+        } else {
+            self.c.sse_rr(0x66, 0x0F71, dg, r);
+        }
+        self.c.byte(sh);
+    }
+
+    // Dot product `t` (`O_VDOT`) into vector `i`: in registers (`dot_reg`), else lane by lane.
     fn vdot(self: &mut Self, i: u32, t: Inst) {
         let nb = type_bytes(t.ty, 8);
-        if self.dot_reg(t) {
-            let s = self.tmp(true) - V0;
-            let rb = self.vec_use(t.b, self.vs1) - V0;
-            let rc = self.vec_use(t.c, self.vs0) - V0;
-            self.op3(1, 0xF5, false, nb, s, rb, rc);
-            let ra = self.vec_use(t.a, self.vs0);
-            let rd = self.def_over(i, t.a, ra) - V0;
-            self.op3(1, 0xFE, false, nb, rd, ra - V0, s);
-            return;
-        }
         let nt = self.cr.vt(t.b);
         let sg = (t.aux & DOT_SIGNED) != 0;
+        if self.dot_reg(t) {
+            let eb = type_bytes(lane_type(nt), 8);
+            let zero = zero_vec(self.cr.b(), t.a);
+            if eb == 2 {
+                let rb = self.vec_use(t.b, self.vs1) - V0;
+                let rc = self.vec_use(t.c, self.vs0) - V0;
+                if zero {
+                    let rd = self.vec_def(i) - V0;
+                    self.op3(1, 0xF5, false, nb, rd, rb, rc);
+                    return;
+                }
+                let s = self.tmp(true) - V0;
+                self.op3(1, 0xF5, false, nb, s, rb, rc);
+                let ra = self.vec_use(t.a, self.vs0);
+                let rd = self.def_over(i, t.a, ra) - V0;
+                self.op3(1, 0xFE, false, nb, rd, ra - V0, s);
+                return;
+            }
+            let (cb, kb) = const_byte_vec(self.cr.b(), t.b);
+            let (cc, kc) = const_byte_vec(self.cr.b(), t.c);
+            let b_i7 = cb && kb <= 127;
+            let c_i7 = cc && kc <= 127;
+            // AVX-512 VNNI: single `vpdpbusd` when either operand is a constant in [0..127].
+            if self.cpu.vnni && (b_i7 || c_i7) {
+                let (u_val, s_val) = if sg {
+                    if b_i7 {
+                        (t.b, t.c)
+                    } else {
+                        (t.c, t.b)
+                    }
+                } else if c_i7 {
+                    (t.b, t.c)
+                } else {
+                    (t.c, t.b)
+                };
+                let ru = self.vec_use(u_val, self.vs1) - V0;
+                let rs_tmp = self.tmp(true);
+                let rs = self.vec_use(s_val, rs_tmp) - V0;
+                let ra = self.vec_use(t.a, self.vs0);
+                let rd = self.def_over(i, t.a, ra);
+                self.move_reg(t.ty, rd, ra);
+                self.c.evex_r(0x66, 2, 0x50, false, nb / 32, rd - V0, ru, rs);
+                return;
+            }
+            // Non-saturating `vpmaddubsw` + `vpmaddwd(1)`: unsigned*const([0..64]) or signed*const([0..127]).
+            let b_fast = cb && kb <= ast::pick(sg, 127u8, 64u8);
+            let c_fast = cc && kc <= ast::pick(sg, 127u8, 64u8);
+            if self.cpu.vtbl && (b_fast || c_fast) {
+                let (u_val, s_val) = if sg {
+                    if b_fast {
+                        (t.b, t.c)
+                    } else {
+                        (t.c, t.b)
+                    }
+                } else if c_fast {
+                    (t.b, t.c)
+                } else {
+                    (t.c, t.b)
+                };
+                let ru = self.vec_use(u_val, self.vs1) - V0;
+                let rs = self.vec_use(s_val, self.vs0) - V0;
+                let ta = self.tmp(true) - V0;
+                self.op3(2, 0x04, false, nb, ta, ru, rs);
+                // `ru` and `rs` are consumed; reuse `vs1` for `splat_i16(1)` (`all_ones >> 15`).
+                let ones = self.vs1 - V0;
+                if nb == 64 {
+                    self.c.vones(64, ones);
+                } else {
+                    self.op3(1, 0x75, false, nb, ones, ones, ones);
+                }
+                self.vshr_w(nb, false, ones, 15);
+                if zero {
+                    let rd = self.vec_def(i) - V0;
+                    self.op3(1, 0xF5, false, nb, rd, ta, ones);
+                    return;
+                }
+                self.op3(1, 0xF5, false, nb, ta, ta, ones);
+                let ra = self.vec_use(t.a, self.vs0);
+                let rd = self.def_over(i, t.a, ra) - V0;
+                self.op3(1, 0xFE, false, nb, rd, ra - V0, ta);
+                return;
+            }
+            // General byte dot product: unpack low/high bytes into i16 via `punpck` + `psrlw`/`psraw 8`,
+            // multiply-add pairs with `pmaddwd`, then sum adjacent i32 pairs (`phaddd` on 16/32B, `vshufps`+`vpaddd` on 64B).
+            let rb = self.vec_use(t.b, self.vs1) - V0;
+            let rc = self.vec_use(t.c, self.vs0) - V0;
+            let t0 = self.tmp(true) - V0;
+            let t1 = self.tmp(true) - V0;
+            let t2 = if rb != self.vs1 - V0 {
+                self.vs1 - V0
+            } else {
+                self.tmp(true) - V0
+            };
+            self.op3(1, 0x60, false, nb, t0, rb, rb);
+            self.vshr_w(nb, sg, t0, 8);
+            self.op3(1, 0x60, false, nb, t1, rc, rc);
+            self.vshr_w(nb, sg, t1, 8);
+            self.op3(1, 0xF5, false, nb, t0, t0, t1);
+            self.op3(1, 0x68, false, nb, t1, rb, rb);
+            self.vshr_w(nb, sg, t1, 8);
+            self.op3(1, 0x68, false, nb, t2, rc, rc);
+            self.vshr_w(nb, sg, t2, 8);
+            self.op3(1, 0xF5, false, nb, t1, t1, t2);
+            if nb <= 32 {
+                self.op3(2, 0x02, false, nb, t0, t0, t1);
+            } else {
+                self.c.evex_rr(0, 1, 0xC6, false, t2, t0, t1);
+                self.c.byte(0x88);
+                self.c.evex_rr(0, 1, 0xC6, false, t0, t0, t1);
+                self.c.byte(0xDD);
+                self.op3(1, 0xFE, false, nb, t0, t0, t2);
+            }
+            if zero {
+                let rd = self.vec_def(i);
+                self.move_reg(t.ty, rd, t0 + V0);
+                return;
+            }
+            let ra = self.vec_use(t.a, self.vs0);
+            let rd = self.def_over(i, t.a, ra) - V0;
+            self.op3(1, 0xFE, false, nb, rd, ra - V0, t0);
+            return;
+        }
         self.sync(t.a);
         self.sync(t.b);
         self.sync(t.c);

@@ -48,9 +48,14 @@ mkdir -p "$dest/bin"
 rm -f "$dest/bin/super-c"
 cp "$tmp/$name/super-c" "$dest/bin/super-c"
 chmod +x "$dest/bin/super-c"
-rm -rf "$dest/std" "$dest/ffi"
+rm -rf "$dest/std" "$dest/ffi" "$dest/prove"
 cp -R "$tmp/$name/std" "$tmp/$name/ffi" "$dest/"
-echo "installed $dest/bin/super-c (+ std, ffi)"
+if [ -d "$tmp/$name/prove" ]; then
+    cp -R "$tmp/$name/prove" "$dest/"
+    echo "installed $dest/bin/super-c (+ std, ffi, prove)"
+else
+    echo "installed $dest/bin/super-c (+ std, ffi)"
+fi
 
 # PATH: append once, to the shell's own rc file
 case ":$PATH:" in

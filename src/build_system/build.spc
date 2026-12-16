@@ -122,6 +122,10 @@ pub(package) fn sweep(m: *const mf::Manifest, now: i64, clean: bool) {
     if pdir.len() != 0 && (clean || sweep_due(&pdir, now)) {
         sweep_proofs(&pdir, now);
     }
+    let odir = obj_dir();
+    if odir.len() != 0 && (clean || sweep_due(&odir, now)) {
+        sweep_proofs(&odir, now);
+    }
     if m != null && (clean || sweep_due(unsafe (*m).out_dir.as_str(), now)) {
         sweep_project(unsafe &*m, now);
     }
@@ -1039,6 +1043,7 @@ fn emit_closure(
         p.forbid_capabilities.push(m.forbid_capabilities.at(k).clone());
     }
     p.prove_dir = prove_dir();
+    p.obj_dir = obj_dir();
     bst::mark(bst::B_LOAD);
     if stdlib::getenv("SC_CEMIT_STATS") != null {
         eprintln("phase load: {} ms", ticks_ms() - tl0);

@@ -2647,6 +2647,8 @@ pub(package) const CPU_BMI2: u32 = 2048;
 pub(package) const CPU_MOVBE: u32 = 4096;
 pub(package) const CPU_RELAXED: u32 = 8192;
 pub(package) const CPU_VPRED: u32 = 16384;
+pub(package) const CPU_VNNI: u32 = 32768;
+pub(package) const CPU_DOT_SUM: u32 = 65536;
 /// The flags a function's run-time copy may add (`Package.copy_flags`): scalar instructions, which change
 /// no vector width or layout.
 pub(package) const CPU_SCALAR: u32 = CPU_POPCNT | CPU_LZCNT | CPU_LSE | CPU_RCPC | CPU_FMA | CPU_CSSC | CPU_BMI1 | CPU_BMI2 | CPU_MOVBE;
@@ -2730,6 +2732,10 @@ pub(package) struct Cpu {
     /// vectorizer runs a vector loop's last iterations as one masked vector iteration (`lir::loops`
     /// `masked_tail`).
     pub(package) vpred: bool,
+    /// The processor has AVX-512 VNNI with VL (x86-64 `vpdpbusd` on 16-, 32- and 64-byte vectors).
+    pub(package) vnni: bool,
+    /// A single-instruction byte dot product (`udot` or `vpdpbusd`) beats `O_VSUMW` for summing unsigned bytes into 4-byte lanes.
+    pub(package) dot_sum: bool,
 }
 
 extend Cpu as Copy {}
@@ -2742,7 +2748,7 @@ extend Cpu {
 
     /// The facts with a flag each as one word (`CPU_*`), for the text form.
     pub(package) const fn flags(self: &Self) u32 {
-        return self.vround as u32 * CPU_VROUND | self.popcnt as u32 * CPU_POPCNT | self.sse41 as u32 * CPU_SSE41 | self.vtbl as u32 * CPU_VTBL | self.addsub as u32 * CPU_ADDSUB | self.lzcnt as u32 * CPU_LZCNT | self.lse as u32 * CPU_LSE | self.rcpc as u32 * CPU_RCPC | self.fma as u32 * CPU_FMA | self.cssc as u32 * CPU_CSSC | self.bmi1 as u32 * CPU_BMI1 | self.bmi2 as u32 * CPU_BMI2 | self.movbe as u32 * CPU_MOVBE | self.relaxed as u32 * CPU_RELAXED | self.vpred as u32 * CPU_VPRED;
+        return self.vround as u32 * CPU_VROUND | self.popcnt as u32 * CPU_POPCNT | self.sse41 as u32 * CPU_SSE41 | self.vtbl as u32 * CPU_VTBL | self.addsub as u32 * CPU_ADDSUB | self.lzcnt as u32 * CPU_LZCNT | self.lse as u32 * CPU_LSE | self.rcpc as u32 * CPU_RCPC | self.fma as u32 * CPU_FMA | self.cssc as u32 * CPU_CSSC | self.bmi1 as u32 * CPU_BMI1 | self.bmi2 as u32 * CPU_BMI2 | self.movbe as u32 * CPU_MOVBE | self.relaxed as u32 * CPU_RELAXED | self.vpred as u32 * CPU_VPRED | self.vnni as u32 * CPU_VNNI | self.dot_sum as u32 * CPU_DOT_SUM;
     }
 
     /// A body's own facts from the words of the text form: the register bytes, `vec_bits`, `vec_perm3`,
@@ -2771,6 +2777,8 @@ extend Cpu {
             movbe: (f & CPU_MOVBE) != 0,
             relaxed: (f & CPU_RELAXED) != 0,
             vpred: (f & CPU_VPRED) != 0,
+            vnni: (f & CPU_VNNI) != 0,
+            dot_sum: (f & CPU_DOT_SUM) != 0,
         };
     }
 
@@ -2794,9 +2802,38 @@ extend Cpu {
     pub(package) const fn within(self: &Self, o: Cpu) bool {
         let bits = (self.vec_bits & ~o.vec_bits) == 0 && (self.vec_mulw & ~o.vec_mulw) == 0 && (self.vec_dot & ~o.vec_dot) == 0;
         let perm = self.vec_perm3 == 0 || self.vec_perm3 == o.vec_perm3;
-        let flags = (!self.vround || o.vround) && (!self.popcnt || o.popcnt) && (!self.sse41 || o.sse41) && (!self.vtbl || o.vtbl) && (!self.addsub || o.addsub) && (!self.lzcnt || o.lzcnt) && (!self.lse || o.lse) && (!self.rcpc || o.rcpc) && (!self.fma || o.fma) && (!self.cssc || o.cssc) && (!self.bmi1 || o.bmi1) && (!self.bmi2 || o.bmi2) && (!self.movbe || o.movbe) && (!self.relaxed || o.relaxed) && (!self.vpred || o.vpred);
+        let flags = (!self.vround || o.vround) && (!self.popcnt || o.popcnt) && (!self.sse41 || o.sse41) && (!self.vtbl || o.vtbl) && (!self.addsub || o.addsub) && (!self.lzcnt || o.lzcnt) && (!self.lse || o.lse) && (!self.rcpc || o.rcpc) && (!self.fma || o.fma) && (!self.cssc || o.cssc) && (!self.bmi1 || o.bmi1) && (!self.bmi2 || o.bmi2) && (!self.movbe || o.movbe) && (!self.relaxed || o.relaxed) && (!self.vpred || o.vpred) && (!self.vnni || o.vnni) && (!self.dot_sum || o.dot_sum);
         return self.vector <= o.vector && bits && perm && flags && self.half <= o.half;
     }
+}
+
+/// Whether `v` is a vector whose every byte equals one constant byte; returns `(true, byte)`.
+pub(package) const fn const_byte_vec(b: &Body, v: Value) (bool, u8) {
+    if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
+        return (false, 0);
+    }
+    let t = b.insts[v as usize];
+    if t.op == O_SPLAT && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
+        let s = b.insts[t.a as usize];
+        if s.op == O_ICONST && type_bytes(lane_type(t.ty), 8) == 1 {
+            return (true, (s.a & 0xFF) as u8);
+        }
+        return (false, 0);
+    }
+    if t.op != O_WCONST || t.b == 0 {
+        return (false, 0);
+    }
+    let w0 = b.words[t.a as usize];
+    let k = (w0 & 0xFF) as u8;
+    if w0 != (k as u64).wrapping_mul(0x0101010101010101u64) {
+        return (false, 0);
+    }
+    for j in 1..t.b as usize {
+        if b.words[t.a as usize + j] != w0 {
+            return (false, 0);
+        }
+    }
+    return (true, k);
 }
 
 pub(package) struct Package {

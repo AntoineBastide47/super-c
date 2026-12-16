@@ -4,7 +4,7 @@
 
 - The suite shares one cache base (`SC_CACHE_DIR`, set by `super-c test` to `SC_TEST_CACHE_DIR`,
   else `<out-dir>/test/cache`, deleted on exit): all fixture projects and scripts share
-  `<base>/.prelude/` and `<base>/.prove/`.
+  `<base>/.prelude/`, `<base>/.prove/`, and `<base>/.obj/`.
 - Small programs emit one C unit (`__sc_unity.c`). Set `SC_UNITY_MAX=0` (`cli::set_env`) to test
   individual `--emit-c` units, or `SC_UNITY_MAX=1` to test packs.
 - Disable a cache (`SC_NO_CACHE=1`, `SC_NO_EMIT_CACHE`, `SC_NO_TU_CACHE`) only when asserting on

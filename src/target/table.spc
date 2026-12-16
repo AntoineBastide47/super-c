@@ -526,7 +526,7 @@ pub(package) const ISAS: [Isa; 3] = [
         const_time: "",
         vector_sumw: 0x8CE,
         vector_mulw: 0x707,
-        vector_dot: 0x200,
+        vector_dot: 0x301,
         access_pairs: false,
         sum_trees: false,
         vector_reduce: 4,
