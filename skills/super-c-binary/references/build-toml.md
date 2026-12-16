@@ -113,7 +113,8 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` ali
   std dir, target/arch/features/profile/flags/budgets, compiler `exe_id`, and std file hashes +
   dir listings. Disable with `SC_NO_CACHE=1`.
 - **Proof cache (`__sc_prove` + `<base>/.prove/<key>`):** skips re-proving unchanged modules
-  whose `prover_id` (frontend/IR/prover source hash, shared across compiler profiles), transitive
+  whose `prover_id` (prover and direct IR-analysis source hash via `is_prover_module`, shared
+  across compiler profiles), canonical Core IR body/contract/shell hashes (`ir::chash`), transitive
   shapes, CTFE reads, and `@d` callee body hashes match. `SC_CEMIT_STATS=1` reports hit/miss counts.
 - **Unity & pack C units (`--emit-c`):** small trees (< 2 MiB) compile via `__sc_unity.c`; larger
   trees pack small units (< 64 KiB) into ~256 KiB `__sc_pack<k>.c` files.

@@ -583,7 +583,7 @@ jobs:
           gen() {
             wasmtime compile "$1" -o "$1.cwasm"
             "$GITHUB_WORKSPACE/super-c" build --target=wasm --profile=release \
-              --transpiler="wasmtime run --allow-precompiled --dir=/ --env WASI_SDK_PATH=$WASI_SDK_PATH --argv0 $w/$1 -- $w/$1.cwasm" -o "$2"
+              --transpiler="wasmtime run --allow-precompiled --dir=/ --env WASI_SDK_PATH=$WASI_SDK_PATH --env SC_CACHE_DIR=$SC_CACHE_DIR --argv0 $w/$1 -- $w/$1.cwasm" -o "$2"
           }
           gen gen1.wasm gen2.wasm
           cp -R build/release/raw /tmp/wasm-gen1

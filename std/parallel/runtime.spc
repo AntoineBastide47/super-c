@@ -76,11 +76,11 @@ static_assert(WR_NONE == 0, "an open park must read as unclaimed");
 // Park phases: the low `WR_BITS` bits of `park_phase`; the high bits carry the park token, so a late
 // phase write for an already-finished park cannot corrupt the next one (every worker-side transition is a
 // token-tagged compare-and-swap).
-const PH_NOT_PARKING: u32 = 0;
-const PH_PREPARING: u32 = 1;
-const PH_SWITCHING: u32 = 2;
-const PH_PARKED: u32 = 3;
-const PH_RESUMING: u32 = 4;
+pub const PH_NOT_PARKING: u32 = 0;
+pub const PH_PREPARING: u32 = 1;
+pub const PH_SWITCHING: u32 = 2;
+pub const PH_PARKED: u32 = 3;
+pub const PH_RESUMING: u32 = 4;
 static_assert(PH_RESUMING <= WR_MASK, "every park phase must fit the park_phase tag bits");
 
 /// Task lifecycle states, for the registry and diagnostics. Parking detail lives in `park_phase`; a task

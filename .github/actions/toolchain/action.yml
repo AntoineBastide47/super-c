@@ -144,23 +144,25 @@ runs:
           ~/.wasmtime
         key: wasi-toolchain-sdk25-wasmtime49.0.2-v1
 
-    # Shared proof records (`$SC_CACHE_DIR/.prove`), keyed by target and the hash of the compiler's
-    # frontend, IR, and prover sources (matching `driver::emit::is_prover_module`). `compile` saves
-    # new records so `gate`, `package`, and subsequent CI runs skip proving unchanged modules.
+    # Shared proof records (`$SC_CACHE_DIR/.prove`), keyed by target and the hash of the prover and
+    # its direct IR-analysis sources (matching `driver::emit::is_prover_module` and
+    # `PROVE_CACHE_VERSION`). Frontend, lowering, and driver edits keep the key stable because each
+    # module hashes its canonical lowered Core IR (`ir::chash`). `compile` (and `linux_arm64` test
+    # shard 1) save new records so downstream jobs and subsequent CI runs skip unchanged modules.
     - name: Compute proof cache key
       id: prove-key
       shell: bash
       run: |
         set -eu
-        h="${{ hashFiles('src/lexer/**', 'src/ast/**', 'src/module/**', 'src/resolver/**', 'src/hir/**', 'src/typechecker/**', 'src/pattern/**', 'src/borrowck/**', 'src/graph/**', 'src/ir/**', 'src/prove/**', 'src/utils/**', 'src/target/table.spc', 'src/driver/emit.spc', 'src/driver/tuc.spc', 'src/driver/prelude_image.spc', 'src/driver/util.spc', 'src/driver/sched.spc', 'src/driver/taskctl.spc', 'src/build_system/manifest.spc') }}"
-        key="sc-prove-${{ inputs.target }}-$h"
+        h="${{ hashFiles('src/prove/**', 'src/ir/core.spc', 'src/ir/chash.spc', 'src/ir/contracts.spc', 'src/ir/facts.spc', 'src/ir/capture.spc', 'src/ir/layout.spc', 'src/ir/recursion.spc', 'src/ir/interp.spc', 'src/ir/inline.spc', 'src/ir/tailcall.spc', 'src/target/table.spc') }}"
+        key="sc-prove-v2-${{ inputs.target }}-$h"
         echo "prefix=$key-" >> "$GITHUB_OUTPUT"
         echo "SC_PROVE_CACHE_PREFIX=$key-" >> "$GITHUB_ENV"
         if [ "${{ inputs.target }}" = wasm ]; then
           {
             echo "restore_keys<<EOF"
             echo "$key-"
-            echo "sc-prove-linux-$h-"
+            echo "sc-prove-v2-linux-$h-"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
         else

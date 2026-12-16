@@ -30,6 +30,7 @@ import sc_runtime;
 import std::parallel::runtime as prt;
 import std::parallel::sync as psync;
 import ir::core as irc;
+import ir::chash as irch;
 import ir::contracts as ir_ct;
 import ir::lower as irl;
 import ir::print as irp;
@@ -16833,6 +16834,37 @@ fn ap_job_w(ctx: *mut void, j: u32, wid: usize) {
 // A module's proofs replay when the record passes integrity verification, its key is present, and every
 // one of its `@d` lines still holds.
 const PROVE_RECORD: str<'static> = "__sc_prove";
+// Bump when proof-record format or proof-key hashing in `driver::emit` changes (`driver::emit` is
+// intentionally outside `is_prover_module` so driver edits do not wipe the proof cache).
+const PROVE_CACHE_VERSION: u64 = 2;
+
+struct ProveHashCtx {
+    p: *const loader::Package,
+    keep: *const irl::Keep,
+    mh_id: *const Vector<u64>,
+    buckets: *const Vector<Vector<usize>>,
+    body_h: *mut u64,
+    contract_h: *mut u64,
+}
+
+fn prove_hash_job_w(arg: *mut void, idx: u32, _wid: usize) {
+    let c = unsafe &*(arg as *const ProveHashCtx);
+    let p = unsafe &*c.p;
+    let keep = unsafe &*c.keep;
+    let mh_id = unsafe &*c.mh_id;
+    let ks = unsafe (*c.buckets).at(idx as usize);
+    let mut tcache = Map::<u32, u64>::new();
+    for j in 0..ks.len() {
+        let k = ks[j];
+        let b = &keep.kept.at(k).body;
+        let bh = irch::body_hash(p, b, mh_id, &mut tcache);
+        let ch_v = irch::contract_hash(p, b, bh, mh_id, &mut tcache);
+        unsafe {
+            *(c.body_h + k) = bh;
+            *(c.contract_h + k) = ch_v;
+        }
+    }
+}
 
 // Canonical module name for proof cache keys and records: strips `std_root` on std modules
 // (`Package::assert_file`), strips leading `./` segments, and for non-std modules strips a leading
@@ -16855,10 +16887,28 @@ fn prove_mod_name(p: &loader::Package, m: usize, cwd: str, rcwd: str) String {
         s = s.slice(2, s.len());
     }
     if !p.in_std(m) && !in_std_tree(p, m) {
-        if cwd.len() != 0 && s.starts_with(cwd) && s.len() > cwd.len() && s.byte_at(cwd.len()) == b'/' {
+        if cwd.len() != 0 && s.starts_with(cwd) && s.len() > cwd.len() && (s.byte_at(cwd.len()) == b'/' || s.byte_at(
+            cwd.len(),
+        ) == b'\\') {
             s = s.slice(cwd.len() + 1, s.len());
-        } else if rcwd.len() != 0 && s.starts_with(rcwd) && s.len() > rcwd.len() && s.byte_at(rcwd.len()) == b'/' {
+        } else if rcwd.len() != 0 && s.starts_with(rcwd) && s.len() > rcwd.len() && (s.byte_at(rcwd.len()) == b'/' || s.byte_at(
+            rcwd.len(),
+        ) == b'\\') {
             s = s.slice(rcwd.len() + 1, s.len());
+        } else {
+            let rd = p.root_dir.as_str();
+            let mut rcut = rd.len();
+            while rcut > 0 && rd.byte_at(rcut - 1) != b'/' && rd.byte_at(rcut - 1) != b'\\' {
+                rcut -= 1;
+            }
+            if rcut > 1 {
+                let rpar = rd.slice(0, rcut - 1);
+                if s.starts_with(rpar) && s.len() > rpar.len() && (s.byte_at(rpar.len()) == b'/' || s.byte_at(
+                    rpar.len(),
+                ) == b'\\') {
+                    s = s.slice(rpar.len() + 1, s.len());
+                }
+            }
         }
         while s.starts_with("./") {
             s = s.slice(2, s.len());
@@ -17134,12 +17184,14 @@ fn prove_keys(
     sh: &tuc::Shapes,
     mh_id: &Vector<u64>,
     omi: &Map<u64, bool>,
+    mod_contract_h: &Vector<u64>,
+    mod_shell_h: &Vector<u64>,
 ) Vector<u64> {
     let n = p.modules.len();
     let fmath = p.cg & bman::CG_FAST_MATH;
     let mut cfg = prover_id() ^ 0x9E3779B97F4A7C15u64;
-    let parts: [u64; 3] = [p.arch as u64, target as u64, p.bootstrap as u64];
-    for j in 0..3 {
+    let parts: [u64; 4] = [PROVE_CACHE_VERSION, p.arch as u64, target as u64, p.bootstrap as u64];
+    for j in 0..4 {
         cfg = (cfg ^ parts[j]).wrapping_mul(0x100000001b3u64);
     }
     let mut mod_fmath = Vector::<bool>::new();
@@ -17187,7 +17239,9 @@ fn prove_keys(
         let md = p.modules.at(m);
         let bch = bc_var_hash(p, m);
         let om = omi_mod[m];
-        let f_own = mh_id[m] ^ ceh[m].rotate_left(7) ^ bch.rotate_left(13) ^ om.rotate_left(23);
+        let shh = mod_shell_h[m];
+        let mch = mod_contract_h[m];
+        let f_own = mh_id[m] ^ ceh[m].rotate_left(7) ^ bch.rotate_left(13) ^ om.rotate_left(23) ^ shh.rotate_left(31);
         let own_id = if md.has_ast && !p.in_std(m) && !in_std_tree(p, m) {
             tuc::canon_module_hash(p, m as ModuleId)
         } else {
@@ -17197,14 +17251,15 @@ fn prove_keys(
         h2.push(ch::splitmix(f_own.wrapping_add(own_id).rotate_left(29) ^ 0xD6E8FEB86659FD93u64));
         if p.in_std(m) || in_std_tree(p, m) {
             // Std/ffi modules are self-contained and bc_lazy: an importer's key depends on their
-            // canonical identity, full source bytes, and build-constant flags, not on which lazy
-            // consts, generic instantiations (`ce_reads`), or `omi` bodies another module in the
-            // package happened to trigger.
-            let f_std = mh_id[m] ^ bch.rotate_left(13);
+            // canonical identity, full source bytes, build-constant flags, and interface contract
+            // shells (never `bc_lazy`), not on which lazy bodies another module happened to keep.
+            let f_std = mh_id[m] ^ bch.rotate_left(13) ^ shh.rotate_left(31);
             s1.push(ch::splitmix(f_std ^ md.src_id ^ 0x5851F42D4C957F2Du64));
             s2.push(ch::splitmix(f_std.wrapping_add(md.src_id).rotate_left(17) ^ 0x14057B7EF767814Fu64));
         } else if shaped && md.has_ast {
-            let f_imp = mh_id[m] ^ (ceh[n + 1 + m] ^ cmv[m]).rotate_left(7) ^ bch.rotate_left(13) ^ om.rotate_left(23);
+            let f_imp = mh_id[m] ^ (ceh[n + 1 + m] ^ cmv[m]).rotate_left(7) ^ bch.rotate_left(13) ^ om.rotate_left(23) ^ (mch ^ shh).rotate_left(
+                31,
+            );
             s1.push(ch::splitmix(f_imp ^ sh.mh[m] ^ 0x5851F42D4C957F2Du64));
             s2.push(ch::splitmix(f_imp.wrapping_add(sh.mh[m]).rotate_left(17) ^ 0x14057B7EF767814Fu64));
         } else {
@@ -17288,23 +17343,52 @@ fn prove_keys(
     return keys;
 }
 
-// Hash of function `key`'s (`module << 32 | node`) body text and its body CTFE evaluations (`beh`).
-fn read_hash(p: &loader::Package, beh: &Map<u64, u64>, key: u64) u64 {
+// Hash of function `key`'s (`module << 32 | node`) body text, its body CTFE evaluations (`beh`),
+// and its lowered Core IR hash (`irh` for kept bodies, `shh` for interface contract shells, `cloh`
+// for closure/module-wide reads).
+fn read_hash(
+    p: &loader::Package,
+    beh: &Map<u64, u64>,
+    irh: &Map<u64, u64>,
+    shh: &Map<u64, u64>,
+    cloh: &Vector<u64>,
+    key: u64,
+) u64 {
     let bh = tuc::body_hash(p, key);
     if bh == 0 {
         return 0;
     }
     let be = beh.get(&key).map(|x: &u64| *x).unwrap_or(0);
-    return if be == 0 {
+    let mut h = if be == 0 {
         bh
     } else {
         skey_mix(bh, be) | 1
     };
+    let node = (key & 0xFFFFFFFF) as NodeId;
+    if node == NODE_NONE {
+        let dm = (key >> 32) as usize;
+        if dm < cloh.len() && cloh[dm] != 0 {
+            h = skey_mix(h, cloh[dm]) | 1;
+        }
+    } else if let Some(ih) = irh.get(&key) {
+        h = skey_mix(h, *ih) | 1;
+    } else if let Some(sh) = shh.get(&key) {
+        h = skey_mix(h, *sh) | 1;
+    }
+    return h;
 }
 
-// Whether function `key` (`module << 32 | node`) still has text + body-eval hash `h` (`read_hash`).
-fn read_holds(p: &loader::Package, beh: &Map<u64, u64>, key: u64, h: u64) bool {
-    return h != 0 && read_hash(p, beh, key) == h;
+// Whether function `key` (`module << 32 | node`) still has text + body-eval + Core-IR hash `h`.
+fn read_holds(
+    p: &loader::Package,
+    beh: &Map<u64, u64>,
+    irh: &Map<u64, u64>,
+    shh: &Map<u64, u64>,
+    cloh: &Vector<u64>,
+    key: u64,
+    h: u64,
+) bool {
+    return h != 0 && read_hash(p, beh, irh, shh, cloh, key) == h;
 }
 
 // Resolve canonical module name `file` via `by_file` and `mnames`, returning `usize::MAX` if absent.
@@ -17363,13 +17447,119 @@ fn prove_cached(
             mnames.push(nm);
         }
     }
+    let mut body_h = Vector::<u64>::new();
+    let mut contract_h = Vector::<u64>::new();
+    let mut mod_contract_h = Vector::<u64>::new();
+    let mut mod_shell_h = Vector::<u64>::new();
+    let mut mod_clo_body_h = Vector::<u64>::new();
+    let mut body_h_map = Map::<u64, u64>::new();
+    let mut shell_h_map = Map::<u64, u64>::new();
+    let mut std_contract_h = Map::<u64, u64>::new();
+    if cache {
+        let nk = keep.kept.len();
+        body_h.resize_default(nk);
+        contract_h.resize_default(nk);
+        if nk != 0 {
+            let mut mod_ix = Vector::<usize>::with_capacity(n);
+            for _m in 0..n {
+                mod_ix.push(usize::MAX);
+            }
+            let mut buckets = Vector::<Vector<usize>>::new();
+            for k in 0..nk {
+                let bm = keep.kept.at(k).body.module as usize;
+                let mut bi = mod_ix[bm];
+                if bi == usize::MAX {
+                    bi = buckets.len();
+                    mod_ix.set(bm, bi);
+                    buckets.push(Vector::<usize>::new());
+                }
+                buckets.index_mut(bi).push(k);
+            }
+            let mut hctx = ProveHashCtx {
+                p: p,
+                keep: keep,
+                mh_id: &mh_id,
+                buckets: &buckets,
+                body_h: body_h.index_mut(0),
+                contract_h: contract_h.index_mut(0),
+            };
+            let mut hg = sch::Jobs::independent(buckets.len());
+            for j in 0..buckets.len() {
+                hg.cost.set(j, buckets.at(j).len() as u64);
+            }
+            hg.sort_cost = true;
+            sch::run_jobs_workers(&mut hg, p.jobs, prove_hash_job_w, &mut hctx, null);
+        }
+        mod_contract_h.resize_default(n);
+        mod_shell_h.resize_default(n);
+        mod_clo_body_h.resize_default(n);
+        for k in 0..nk {
+            let b = &keep.kept.at(k).body;
+            let om = b.owner.module as usize;
+            let bh = body_h[k];
+            let ch_v = contract_h[k];
+            let dk = b.owner.module as u64 << 32 | b.owner.node as u64;
+            if (b.owner.node & NODE_BODY) == 0 {
+                body_h_map.insert(dk, bh);
+                if om < n && p.modules.at(om).has_ast {
+                    let a = unsafe &*p.module_ast_const(b.owner.module);
+                    if a.past_decls(b.owner.node) && a.valid(b.owner.node) && a.at_const(b.owner.node).kind != NodeKind::NODE_FUNCTION {
+                        mod_clo_body_h.set(om, mod_clo_body_h[om].wrapping_add(ch::splitmix(bh ^ 0x434C4F5F3031u64)));
+                    }
+                }
+            } else if om < n {
+                mod_clo_body_h.set(om, mod_clo_body_h[om].wrapping_add(ch::splitmix(bh ^ 0x434C4F5F3031u64)));
+            }
+            if ch_v != 0 && om < n {
+                if p.in_std(om) || in_std_tree(p, om) {
+                    std_contract_h.insert(dk, ch_v);
+                } else {
+                    let mh = ch::splitmix(skey_mix(mh_id[om], b.owner.node) ^ ch_v ^ 0x434F4E545F3031u64);
+                    mod_contract_h.set(om, mod_contract_h[om].wrapping_add(mh));
+                }
+            }
+        }
+        // Hash bodyless interface contract shells (lowered lazily by `prv::lower_shells`). Interface
+        // declarations are never `bc_lazy`, so every build sees the same shells per module.
+        let mut seen_sh = Set::<NodeId>::new();
+        for m in 0..n {
+            if !p.modules.at(m).has_ast {
+                continue;
+            }
+            let a = unsafe &*p.module_ast_const(m as ModuleId);
+            if a.contracts.len() == 0 {
+                continue;
+            }
+            seen_sh.clear();
+            let mut tcache = Map::<u32, u64>::new();
+            for j in 0..a.contracts.len() {
+                let o = a.contracts.at(j).owner;
+                if (o & NODE_BODY) != 0 || a.at_const(o).kind != NodeKind::NODE_FUNCTION || a.ext(o).function.body != NODE_NONE {
+                    continue;
+                }
+                if seen_sh.contains(&o) {
+                    continue;
+                }
+                seen_sh.insert(o);
+                let mut lw = irl::Lowerer::new(p, m as ModuleId, o);
+                if !lw.lower_fn(o) {
+                    continue;
+                }
+                let sh_h = irch::body_hash(p, &lw.body, &mh_id, &mut tcache);
+                shell_h_map.insert(m as u64 << 32 | o as u64, sh_h);
+                let mh = ch::splitmix(skey_mix(mh_id[m], o) ^ sh_h ^ 0x5348454C4C5F3031u64);
+                mod_shell_h.set(m, mod_shell_h[m].wrapping_add(mh));
+            }
+        }
+    }
     let mut keys = if cache {
-        prove_keys(p, keep, target, sh, &mh_id, &omi)
+        prove_keys(p, keep, target, sh, &mh_id, &omi, &mod_contract_h, &mod_shell_h)
     } else {
         Vector::<u64>::new()
     };
     // A module's proofs are those of the bodies the build keeps of it, which for a std module depend on
-    // the program (`bc_lazy`), and of the recursion components they lie in (a `decreases` proof reads
+    // the program (`bc_lazy`), their canonical Core IR content (`body_h`), any called std/ffi contract
+    // surfaces (`std_contract_h`), and the recursion components they lie in (a `decreases` proof reads
     // every member's calls): hashed by canonical module identity (not `ModuleId`), so import order
     // never perturbs proof keys.
     if cache {
@@ -17377,17 +17567,39 @@ fn prove_cached(
         for k in 0..keep.kept.len() {
             if k < comp.len() && comp[k] != recur::NONE {
                 let o = keep.kept.at(k).body.owner;
-                let h = ch::splitmix(skey_mix(mh_id[o.module as usize], o.node) ^ 0x632BE59BD9B4E019u64);
+                let h = ch::splitmix(skey_mix(mh_id[o.module as usize], o.node) ^ body_h[k] ^ 0x632BE59BD9B4E019u64);
                 let c = members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0);
                 members.insert(comp[k], c.wrapping_add(h));
             }
         }
+        let mut seen_sc = Set::<u64>::new();
         for k in 0..keep.kept.len() {
             let b = &keep.kept.at(k).body;
             let m = b.module as usize;
-            let mut h = ch::splitmix(skey_mix(mh_id[b.owner.module as usize], b.owner.node));
+            let mut h = ch::splitmix(skey_mix(mh_id[b.owner.module as usize], b.owner.node) ^ body_h[k]);
             if k < comp.len() && comp[k] != recur::NONE {
                 h = h ^ ch::splitmix(members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0));
+            }
+            if std_contract_h.len() != 0 {
+                let mut sc: u64 = 0;
+                for bi in 0..b.blocks_len() {
+                    let t = b.block_ref(bi as u32).term;
+                    if t.kind == irc::TM_CALL && t.callee.node != NODE_NONE && (t.callee.node & NODE_BODY) == 0 {
+                        let ck = t.callee.module as u64 << 32 | t.callee.node as u64;
+                        if !seen_sc.contains(&ck) {
+                            if let Some(sv) = std_contract_h.get(&ck) {
+                                seen_sc.insert(ck);
+                                sc = sc.wrapping_add(
+                                    ch::splitmix(skey_mix(mh_id[t.callee.module as usize], t.callee.node) ^ *sv),
+                                );
+                            }
+                        }
+                    }
+                }
+                if sc != 0 {
+                    seen_sc.clear();
+                    h = h ^ ch::splitmix(sc ^ 0x5354445F43543031u64);
+                }
             }
             keys.set(2 * m, keys[2 * m].wrapping_add(h));
             keys.set(2 * m + 1, keys[2 * m + 1].wrapping_add(ch::splitmix(h ^ 0xC2B2AE3D27D4EB4Fu64)));
@@ -17441,7 +17653,7 @@ fn prove_cached(
                                 continue;
                             }
                             let key = dm as u64 << 32 | node;
-                            if !read_holds(p, &beh, key, h) {
+                            if !read_holds(p, &beh, &body_h_map, &shell_h_map, &mod_clo_body_h, key, h) {
                                 bad.insert(k1);
                             }
                             if let Some(v) = kreads.get_mut(&k1) {
@@ -17554,7 +17766,17 @@ fn prove_cached(
                 let raw_s = unsafe str::from_raw(d.as_ptr(), d.len());
                 if let Some(text) = verify_record(raw_s) {
                     let mut rs = Vector::<u64>::new();
-                    if shared_reads(p, &beh, &by_file, &mnames, text, &mut rs) {
+                    if shared_reads(
+                        p,
+                        &beh,
+                        &body_h_map,
+                        &shell_h_map,
+                        &mod_clo_body_h,
+                        &by_file,
+                        &mnames,
+                        text,
+                        &mut rs,
+                    ) {
                         skip.set(m, true);
                         reads.set(m, rs);
                         shared_facts(keep, &by_file, &mnames, text, facts);
@@ -17567,7 +17789,17 @@ fn prove_cached(
                 if let Some(raw_text) = loader::read_file(rec_paths.at(q).as_str()) {
                     if let Some(text) = verify_record(&raw_text) {
                         let mut rs = Vector::<u64>::new();
-                        if shared_reads(p, &beh, &by_file, &mnames, text, &mut rs) {
+                        if shared_reads(
+                            p,
+                            &beh,
+                            &body_h_map,
+                            &shell_h_map,
+                            &mod_clo_body_h,
+                            &by_file,
+                            &mnames,
+                            text,
+                            &mut rs,
+                        ) {
                             skip.set(m, true);
                             reads.set(m, rs);
                             shared_facts(keep, &by_file, &mnames, text, facts);
@@ -17644,7 +17876,7 @@ fn prove_cached(
                         "@d {:x} {:x} {:x} {}",
                         keys[2 * m],
                         r & 0xFFFFFFFF,
-                        read_hash(p, &beh, r),
+                        read_hash(p, &beh, &body_h_map, &shell_h_map, &mod_clo_body_h, r),
                         mnames.at((r >> 32) as usize).as_str(),
                     ),
                 );
@@ -17725,7 +17957,7 @@ fn prove_cached(
                         format(
                             "@d {:x} {:x} {}",
                             r & 0xFFFFFFFF,
-                            read_hash(p, &beh, r),
+                            read_hash(p, &beh, &body_h_map, &shell_h_map, &mod_clo_body_h, r),
                             mnames.at((r >> 32) as usize).as_str(),
                         ),
                     );
@@ -17781,6 +18013,9 @@ fn prove_cached(
 fn shared_reads(
     p: &loader::Package,
     beh: &Map<u64, u64>,
+    irh: &Map<u64, u64>,
+    shh: &Map<u64, u64>,
+    cloh: &Vector<u64>,
     by_file: &Map<u64, usize>,
     mnames: &Vector<String>,
     text: str,
@@ -17808,7 +18043,7 @@ fn shared_reads(
         switch (parse_hex64(rest.slice(0, a as usize)), parse_hex64(r2.slice(0, b as usize))) {
             (Some(node), Some(h)) => {
                 let key = m as u64 << 32 | node;
-                if !read_holds(p, beh, key, h) {
+                if !read_holds(p, beh, irh, shh, cloh, key, h) {
                     return false;
                 }
                 out.push(key);
@@ -19016,16 +19251,12 @@ fn check_prelude(q: &mut loader::Package, target: i32) bool {
     return true;
 }
 
-// Whether module `path` belongs to the compiler's frontend, IR, or prover pipeline (anything that can
-// affect proof obligations, proof facts, or proof cache keys).
+// Whether module `path` belongs to the prover or its direct IR analyses (anything that can change
+// proof obligations, proof facts, or proof-key hashing for the same lowered Core IR). Frontend,
+// lowering, and driver modules stay out because every kept body and contract surface is hashed by
+// canonical Core IR content (`ir::chash`).
 const fn is_prover_module(path: str) bool {
-    return path.starts_with("lexer::") || path.starts_with("ast::") || path.starts_with("module::") || path.starts_with(
-        "resolver::",
-    ) || path.starts_with("hir::") || path.starts_with("typechecker::") || path.starts_with("pattern::") || path.starts_with(
-        "borrowck::",
-    ) || path.starts_with("graph::") || path.starts_with("ir::") || path.starts_with("prove::") || path.starts_with(
-        "utils::",
-    ) || path == "target::table" || path == "driver::emit" || path == "driver::tuc" || path == "driver::prelude_image" || path == "driver::util" || path == "driver::sched" || path == "driver::taskctl" || path == "build_system::manifest";
+    return path.starts_with("prove::") || path == "ir::core" || path == "ir::chash" || path == "ir::contracts" || path == "ir::facts" || path == "ir::capture" || path == "ir::layout" || path == "ir::recursion" || path == "ir::interp" || path == "ir::inline" || path == "ir::tailcall" || path == "target::table";
 }
 
 // When compiling the compiler itself, replace `driver::util::PROVER_SOURCE_HASH`'s zero placeholder in

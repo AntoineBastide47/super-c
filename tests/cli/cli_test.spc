@@ -9381,6 +9381,59 @@ fn proof_record_shares_across_closures_const_items_and_tests() {
     assert(rec_tst.as_str().contains(&needle), "test runner __sc_prove reuses the exact m1 proof key from build");
 }
 
+// Body-only edits to a function with `requires`/`ensures` (even adding another `return` statement that
+// lowers an extra `CT_ENSURES` site) keep `ir::chash::contract_hash` unchanged, so importers that do
+// not read that body keep the exact same proof key; editing the contract clause changes the key.
+@test
+fn proof_record_ir_contract_early_cutoff_and_invalidation() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/lib.spc",
+        "pub fn clamp(x: i32) i32 requires x >= 0 ensures |r| r >= 0 && r <= 10 {\n    if x > 10 { return 10; }\n    return x;\n}\npub fn id_pos(x: i32) i32 requires x >= 0 ensures |r| r == x {\n    return x;\n}\n",
+    );
+    p.mkfile(
+        "src/mid.spc",
+        "import lib;\npub fn use_id(x: i32) i32 requires x >= 0 ensures |r| r == x {\n    assert(x >= 0);\n    return lib::id_pos(x);\n}\n",
+    );
+    p.mkfile("src/main.spc", "import lib;\nimport mid;\nfn main() i32 { return lib::clamp(5) + mid::use_id(2) - 7; }\n");
+    let root = p.dir();
+    let cache = format("{}/cache", root);
+    let _env = cli::set_env("SC_CACHE_DIR", &cache);
+    assert(cli::superc_in(root, "build --out-dir=o1 -o bin").ok(), "cold build");
+    let key_of = |out_dir: str| {
+        let rec = loader::read_file(format("{}/{}/debug/raw/__sc_prove", root, out_dir).as_str()).unwrap();
+        for line in rec.as_str().split("\n") {
+            if line.starts_with("p ") && line.ends_with(" src/mid.spc") {
+                let rest = line.slice(2, line.len());
+                let sp = rest.find(" ");
+                if sp > 0 {
+                    return String::from_str(rest.slice(0, sp as usize));
+                }
+            }
+        }
+        return String::new();
+    };
+    let k1 = key_of("o1");
+    assert(k1.len() > 0, "found mid proof key in o1");
+    // Body-only edit to `clamp` adding a second early return: contract surface is unchanged.
+    p.mkfile(
+        "src/lib.spc",
+        "pub fn clamp(x: i32) i32 requires x >= 0 ensures |r| r >= 0 && r <= 10 {\n    if x == 0 { return 0; }\n    if x > 10 { return 10; }\n    return x;\n}\npub fn id_pos(x: i32) i32 requires x >= 0 ensures |r| r == x {\n    return x;\n}\n",
+    );
+    assert(cli::superc_in(root, "build --out-dir=o2 -o bin").ok(), "body-only edit build");
+    let k2 = key_of("o2");
+    assert(k1.as_str() == k2.as_str(), "body-only edit with extra return keeps importer proof key identical");
+    // Contract-clause edit to `clamp`: contract surface changes, so importer proof key changes.
+    p.mkfile(
+        "src/lib.spc",
+        "pub fn clamp(x: i32) i32 requires x >= 0 ensures |r| r >= 0 && r <= 20 {\n    if x == 0 { return 0; }\n    if x > 10 { return 10; }\n    return x;\n}\npub fn id_pos(x: i32) i32 requires x >= 0 ensures |r| r == x {\n    return x;\n}\n",
+    );
+    assert(cli::superc_in(root, "build --out-dir=o3 -o bin").ok(), "contract edit build");
+    let k3 = key_of("o3");
+    assert(k3.len() > 0 && k3.as_str() != k1.as_str(), "contract clause edit invalidates importer proof key");
+}
+
 // A fold inside a function's body reaches that function's code alone (`Package.ce_breads`): a copy of
 // the function follows the functions the fold ran (`tuc::dep_hash`), and a module that calls another
 // function of its module replays.

@@ -10,7 +10,10 @@ import typechecker::typechecker as tc;
 import typechecker::gen_struct as gs;
 import borrowck::borrowck as bck;
 import driver::emit as demit;
+import driver::prelude_image as pimg;
 import driver::test as dtest;
+import build_system::objcache as ocache;
+import target::table as tgt;
 import module::loader as loader;
 import ir::interp as iri;
 import graph::items as gitems;
@@ -18,6 +21,7 @@ import ir::lower as irl;
 import borrowck::facts as bfx;
 import borrowck::flow_ir as bfi;
 import driver_shim as shim;
+import std::platform::clock;
 import std::platform::fs;
 import std::platform::process;
 import tests::cli_harness as cli;
@@ -131,6 +135,17 @@ fn compile_in(src: str, stop: i32, as_std: bool, arch: i32, bootstrap: bool) Com
         unsafe cstring::memcpy((&mut r) as *mut Compiled, out.as_ptr(), sizeof(Compiled));
         return r;
     }
+    let ik = img_index(vectors, arch, bootstrap);
+    if ik >= 0 {
+        let mut p = loader::Package::new();
+        let pkg = (&mut p) as *mut loader::Package;
+        let mut cirv = iri::interp_new(pkg);
+        let from = img_load(ik as usize, &mut p, &mut cirv);
+        p.cir = &mut cirv;
+        p.add_source_module(src, unsafe shim::sc_host_platform());
+        check_from(&mut p, from, stop, as_std, &mut r);
+        return r;
+    }
 
     // Semantic stages need the prelude: load the snippet as module 0 alongside std, exactly like the CLI.
     let sd = std_dir();
@@ -202,9 +217,7 @@ fn check_from(p: &mut loader::Package, from: usize, stop: i32, as_std: bool, r: 
         return;
     }
     demit::publish_checkpoint(p, null);
-    for i in from..n {
-        h_borrowck(p, i, uidx, r, null);
-    }
+    h_borrowck(p, uidx, uidx, r, null);
     if r.errors != 0 {
         r.stage = STAGE_BORROWCK;
     }
@@ -424,19 +437,31 @@ pub(package) fn compile_c_arch(src: str, arch: i32) CompiledC {
 fn compile_c_of(src: str, user_only: bool, arch: i32) CompiledC {
     let mut out = CompiledC { errors: 0, code: null };
     let mut code = String::new();
-    let k = snap_index(loader::source_names_vectors(src), arch, false);
+    let vectors = loader::source_names_vectors(src);
+    let k = snap_index(vectors, arch, false);
     if k >= 0 {
         let bytes = snap_run(k as usize, src, STAGE_BORROWCK, false, true, user_only);
         let s = bytes.as_str();
         unsafe cstring::memcpy((&mut out.errors) as *mut usize, s.ptr(), sizeof(usize));
         code.push_str(s.slice(sizeof(usize), s.len()));
     } else {
-        let sd = std_dir();
-        let mut p = loader::package_from_source_arch(src, &sd, unsafe shim::sc_host_platform(), arch);
-        let pkg = (&mut p) as *mut loader::Package;
-        let mut cirv = iri::interp_new(pkg);
-        p.cir = &mut cirv;
-        out.errors = emit_from(&mut p, 0, user_only, &mut code);
+        let ik = img_index(vectors, arch, false);
+        if ik >= 0 {
+            let mut p = loader::Package::new();
+            let pkg = (&mut p) as *mut loader::Package;
+            let mut cirv = iri::interp_new(pkg);
+            let from = img_load(ik as usize, &mut p, &mut cirv);
+            p.cir = &mut cirv;
+            p.add_source_module(src, unsafe shim::sc_host_platform());
+            out.errors = emit_from(&mut p, from, user_only, &mut code);
+        } else {
+            let sd = std_dir();
+            let mut p = loader::package_from_source_arch(src, &sd, unsafe shim::sc_host_platform(), arch);
+            let pkg = (&mut p) as *mut loader::Package;
+            let mut cirv = iri::interp_new(pkg);
+            p.cir = &mut cirv;
+            out.errors = emit_from(&mut p, 0, user_only, &mut code);
+        }
     }
     if out.errors != 0 {
         return out;
@@ -1823,8 +1848,9 @@ fn h_borrowck(p: &mut loader::Package, i: usize, cap: usize, out: *mut Compiled,
 // prelude before the snippet: the same work every time. The runner's parent does it once (the global
 // fixture below), and each compile forks from it and runs only the rest: the snippet's resolve and
 // type check, then the borrow check and the emission over every module after the one type
-// publication, so every type id stays what the full pipeline gives. Windows has no fork: there each
-// compile runs the full pipeline.
+// publication, so every type id stays what the full pipeline gives. Windows has no fork: there the
+// harness lazily caches serialized checked prelude images (`driver::prelude_image`) in memory and in
+// the shared test prelude cache directory, and reloads them per compile instead of re-checking std.
 
 /// A host prelude package, resolved and type-checked, and the constant engine bound to it. Each
 /// points at the other, so a snapshot stays where it was built.
@@ -1833,19 +1859,39 @@ pub(package) struct Snap {
     pub(package) cir: iri::Interp,
 }
 
+/// A serialized checked prelude image for targets without `fork`, populated lazily on first compile.
+pub(package) struct ImgSnap {
+    pub(package) tpl: loader::Package,
+    pub(package) buf: String,
+    pub(package) off: usize,
+    pub(package) ready: bool,
+}
+
 /// The suite's global environment: the snapshots, by whether the snippet names a vector (index 1:
 /// the prelude with the vector backend).
 pub(package) struct HarnessEnv {
     pub(package) snaps: Vector<Box<Snap>>,
+    pub(package) imgs: Vector<Box<ImgSnap>>,
 }
 
 /// The snapshots of the global environment, where a compile reaches them: null where none was built.
 static mut SNAPS: [*mut Snap; 2] = [null, null];
 
+/// The lazy prelude images for targets without `fork`: null on platforms that use `SNAPS`.
+static mut IMGS: [*mut ImgSnap; 2] = [null, null];
+
 @test_init(global)
 fn harness_env() HarnessEnv {
-    let mut env = HarnessEnv { snaps: Vector::<Box<Snap>>::new() };
+    let mut env = HarnessEnv { snaps: Vector::<Box<Snap>>::new(), imgs: Vector::<Box<ImgSnap>>::new() };
     if PLATFORM == Platform::Windows {
+        for k in 0..2 {
+            let mut b = Box::<ImgSnap>::new(
+                ImgSnap { tpl: loader::Package::new(), buf: String::new(), off: 0, ready: false },
+            );
+            let s = b.deref_mut() as *mut ImgSnap;
+            unsafe IMGS[k] = s;
+            env.imgs.push(b);
+        }
         return env;
     }
     let sd = std_dir();
@@ -1906,6 +1952,117 @@ fn snap_index(vectors: bool, arch: i32, bootstrap: bool) i64 {
         return -1;
     }
     return k as i64;
+}
+
+// The serialized prelude image a compile without `fork` can load from, or -1.
+fn img_index(vectors: bool, arch: i32, bootstrap: bool) i64 {
+    let k: usize = if vectors {
+        1
+    } else {
+        0
+    };
+    if bootstrap || arch >= 0 && arch != unsafe shim::sc_host_arch() || unsafe IMGS[k] == null {
+        return -1;
+    }
+    return k as i64;
+}
+
+// Build and save the checked prelude image for slot `k` into `slot`, optionally persisting it to
+// `cdir` under `(key, cid)` so sibling test processes reuse it.
+fn img_build(slot: &mut ImgSnap, k: usize, sd: str, target: i32, arch: i32, cdir: str, key: u64, cid: u64) {
+    let std_id = if cid != 0 {
+        pimg::dir_id(sd)
+    } else {
+        0 as u64
+    };
+    let taken = clock::wall_ns();
+    let mut q = loader::prelude_package_arch(sd, target, arch, k == 1);
+    let qptr = (&mut q) as *mut loader::Package;
+    let mut cirq = iri::interp_new(qptr);
+    q.cir = &mut cirq;
+    let n = q.modules.len();
+    let mut rr = Compiled {};
+    for i in 0..n {
+        h_resolve(&mut q, i, n, &mut rr);
+    }
+    for i in 0..n {
+        h_typecheck(&mut q, i, n, &mut rr);
+    }
+    slot.tpl = q.settings_copy();
+    slot.buf = pimg::save(&q, &cirq);
+    slot.off = 0;
+    slot.ready = true;
+    if cid != 0 {
+        pimg::write(cdir, key, cid, &q, sd, std_id, taken, &slot.buf);
+    }
+}
+
+// Restore the runtime module indices that `load_backend` sets during `prelude_package_arch` and
+// `pimg::save` does not record (the CLI driver loads runtime modules after its prelude stage).
+fn restore_rt(p: &mut loader::Package) {
+    p.rt_module = p.find("std::rt::base");
+    p.rt_builtins = p.find("std::rt::builtins");
+    p.rt_libc = p.find("std::rt::libc");
+    p.rt_libm = p.find("std::rt::libm");
+    p.rt_lanes = p.find("std::rt::lanes");
+}
+
+// Load the checked prelude image for slot `k` into `(p, cirv)`, returning the first user module index.
+fn img_load(k: usize, p: &mut loader::Package, cirv: &mut iri::Interp) usize {
+    let slot = unsafe &mut *IMGS[k];
+    let target = unsafe shim::sc_host_platform();
+    let arch = unsafe shim::sc_host_arch();
+    let sd = std_dir();
+    if !slot.ready {
+        let mut tpl = loader::Package::new();
+        tpl.root_dir = String::from_str(".");
+        if sd.len() != 0 {
+            tpl.std_root = String::from_str(loader::dirname_of(&sd));
+        }
+        tpl.arch = arch;
+        tpl.features = tgt::baseline(target, arch);
+        let cdir = ocache::prelude_dir();
+        let cid = pimg::cache_id(&cdir);
+        let key = dutil::skey_mix(pimg::key(&tpl, &sd, target), 0x4841524E45535300u64 | k as u64);
+        if cid != 0 {
+            let mut at: usize = 0;
+            switch pimg::read(&cdir, key, cid, &mut at) {
+                Some(b) => {
+                    slot.tpl = tpl;
+                    slot.buf = b;
+                    slot.off = at;
+                    slot.ready = true;
+                },
+                None => {},
+            }
+        }
+        if !slot.ready {
+            img_build(slot, k, &sd, target, arch, &cdir, key, cid);
+        }
+    }
+    let mut t = slot.tpl.settings_copy();
+    if pimg::load(&mut t, cirv, slot.buf.as_str().slice(slot.off, slot.buf.len())) {
+        *p = t;
+        p.bind_types();
+        restore_rt(p);
+        return p.modules.len();
+    }
+    // Stored image did not load back: rebuild fresh and try once more.
+    cirv.pending.clear();
+    cirv.pending_consts.clear();
+    cirv.pending_strict.clear();
+    cirv.inst_asserts.clear();
+    let cdir = ocache::prelude_dir();
+    let cid = pimg::cache_id(&cdir);
+    let key = dutil::skey_mix(pimg::key(&slot.tpl, &sd, target), 0x4841524E45535300u64 | k as u64);
+    img_build(slot, k, &sd, target, arch, &cdir, key, cid);
+    let mut t2 = slot.tpl.settings_copy();
+    let ok = pimg::load(&mut t2, cirv, slot.buf.as_str().slice(slot.off, slot.buf.len()));
+    assert(ok, "harness: prelude image load");
+    *p = t2;
+    p.bind_types();
+    restore_rt(p);
+    return p.modules.len();
 }
 
 @platform(macos | linux)

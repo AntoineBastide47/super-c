@@ -34,21 +34,22 @@ pub fn poll_pause(spins: &mut u32) {
     rt::sleep_ns(1000000);
 }
 
-/// Whether the task `key` names has a wait record: it is at (or past) the park it is heading for, so a
-/// cancellation requested now is claimed by that park rather than delivered to a task still running.
+/// Whether the task `key` names is parked at a wait: its wait record is set and its park hand-off has
+/// published `PH_PARKED`, so its waiter is registered, any paired lock is released, its timer is armed,
+/// and `TaskInfo.masked` reflects `park_cancellable`.
 fn parked(key: rt::TaskKey, rows: &mut Vector<rt::TaskInfo>) bool {
     rows.clear();
     rt::task_snapshot(rows);
     for i in 0..rows.len() {
         let r = rows.at(i);
         if r.key.slot == key.slot && r.key.gen == key.gen {
-            return r.wait_kind != rt::WK_NONE;
+            return r.wait_kind != rt::WK_NONE && r.phase == rt::PH_PARKED;
         }
     }
     return false;
 }
 
-/// Wait until the task `key` names is at its wait.
+/// Wait until the task `key` names is parked at its wait.
 pub fn wait_parked(key: rt::TaskKey) bool {
     let deadline = platform::now_ns() + BOUND_NS;
     let mut rows = Vector::<rt::TaskInfo>::new();
@@ -62,11 +63,27 @@ pub fn wait_parked(key: rt::TaskKey) bool {
     return true;
 }
 
-/// Wait until at least `want` live tasks wait on `kind` (a `rt::WK_*` value).
+/// Live tasks parked at a wait of kind `kind` (a `rt::WK_*` value): requires `PH_PARKED`, unlike
+/// `rt::tasks_waiting`, which counts from `wait_note` for pool shutdown admission.
+fn parked_waiting(kind: i32, rows: &mut Vector<rt::TaskInfo>) usize {
+    rows.clear();
+    rt::task_snapshot(rows);
+    let mut n: usize = 0;
+    for i in 0..rows.len() {
+        let r = rows.at(i);
+        if r.wait_kind == kind && r.phase == rt::PH_PARKED {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+/// Wait until at least `want` live tasks are parked on `kind` (a `rt::WK_*` value).
 pub fn wait_waiting(kind: i32, want: usize) bool {
     let deadline = platform::now_ns() + BOUND_NS;
+    let mut rows = Vector::<rt::TaskInfo>::new();
     let mut spins: u32 = 0;
-    while rt::tasks_waiting(kind) < want {
+    while parked_waiting(kind, &mut rows) < want {
         if platform::now_ns() > deadline {
             return false;
         }

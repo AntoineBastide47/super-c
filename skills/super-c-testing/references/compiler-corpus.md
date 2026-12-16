@@ -22,7 +22,9 @@ Tests live under `tests/` (`tests/harness.spc`, `tests/cli_harness.spc`).
 
 - Keep inspected functions emitted with `@noinline`, `@used`, or fn-value use.
 - On macOS/Linux, `compile*` forks from the global `@test_init(global)` prelude snapshot in
-  `tests/harness.spc` (so no other test file may declare `@test_init(global)`).
+  `tests/harness.spc` (so no other test file may declare `@test_init(global)`). On Windows
+  (no `fork`), `compile*` lazily caches serialized checked prelude images (`driver::prelude_image`)
+  in the global env and shared `.prelude` cache directory and reloads them per call.
 - **No-C-compiler guard:** default CI lanes run with no C compiler (`*-nocc`). Any test invoking
   C tools (`cc_build`, `c_lib`, `expect_asm`, C drivers) must guard with `if !cli::has_cc() { return; }`
   and invoke `cli::cc_name()`, never literal `cc`.

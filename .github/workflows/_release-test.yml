@@ -73,6 +73,26 @@ jobs:
               --test-record-durations="durations-${{ inputs.target }}-${{ inputs.shard-index }}.tsv"
           fi
 
+      # Cross-compiled targets (`linux_arm64`) build `__tests` here rather than in `compile`: save
+      # any new test proof records from shard 1 so future runs reuse both compiler and test proofs.
+      - name: Check for new proof cache entries
+        id: prove-save
+        if: inputs.target == 'linux_arm64' && inputs.shard-index == 1
+        run: |
+          if [ -d "${SC_CACHE_DIR}/.prove" ]; then
+            n=$(find "${SC_CACHE_DIR}/.prove" -maxdepth 1 -type f | wc -l | tr -d ' ')
+          else
+            n=0
+          fi
+          echo "changed=$([ "$n" -gt "${SC_PROVE_BEFORE:-0}" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Save proof cache
+        if: inputs.target == 'linux_arm64' && inputs.shard-index == 1 && steps.prove-save.outputs.changed == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.SC_CACHE_DIR }}/.prove
+          key: ${{ env.SC_PROVE_CACHE_PREFIX }}test-${{ github.run_id }}-${{ github.run_attempt }}
+
       # The times this shard measured, for the `durations` job (kept even when the suite fails).
       - uses: actions/upload-artifact@v7
         if: always()
