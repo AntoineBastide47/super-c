@@ -6131,11 +6131,19 @@ fn main() i32 {
                         for _k in 0..8 {
                             buf.push(0u8);
                         }
-                        let cap: usize = 8;
-                        let n = s.read(buf.index_range_mut(0..cap));
-                        if n > 0 {
-                            let _ = s.write(buf[0..n as usize]);
-                            let _ = cs.get().fetch_add(1, atom::MemoryOrder::Relaxed);
+                        let mut got: usize = 0;
+                        while got < 4 {
+                            let n = s.read(buf.index_range_mut(got..4));
+                            if n <= 0 {
+                                break;
+                            }
+                            got = got + n as usize;
+                        }
+                        if got == 4 {
+                            let w = s.write(buf[0..4]);
+                            if w == 4 {
+                                let _ = cs.get().fetch_add(1, atom::MemoryOrder::Relaxed);
+                            }
                         }
                         iw.done();
                     };
@@ -6156,14 +6164,22 @@ fn main() i32 {
             switch net::TcpStream::connect("127.0.0.1", port) {
                 Ok(c) => {
                     let msg: [u8; 4] = [112u8, 105u8, 110u8, 103u8];
-                    let _ = c.write(msg);
+                    let w = c.write(msg);
                     let mut back = Vector::<u8>::new();
                     for _k in 0..8 {
                         back.push(0u8);
                     }
-                    let cap: usize = 8;
-                    let n = c.read(back.index_range_mut(0..cap));
-                    if n == 4 && *back.at(3) == 103u8 {
+                    let mut got: usize = 0;
+                    if w == 4 {
+                        while got < 4 {
+                            let n = c.read(back.index_range_mut(got..4));
+                            if n <= 0 {
+                                break;
+                            }
+                            got = got + n as usize;
+                        }
+                    }
+                    if got == 4 && *back.at(3) == 103u8 {
                         let _ = ce.get().fetch_add(1, atom::MemoryOrder::Relaxed);
                     }
                 },
@@ -6179,6 +6195,7 @@ fn main() i32 {
     io::shutdown();
     rt::shutdown();
     if s != CONNS || e != CONNS {
+        println("served={} echoed={}", s, e);
         return 1;
     }
     return 0;
@@ -9434,17 +9451,17 @@ fn proof_record_ir_contract_early_cutoff_and_invalidation() {
     assert(k3.len() > 0 && k3.as_str() != k1.as_str(), "contract clause edit invalidates importer proof key");
 }
 
-// Subset-independent full-module `std` proof records (`SC_PROVE_FULL_STD=1`) and the read-only
+// Subset-independent full-module `std` proof records (`SC_PROVE_FULL_STD`) and the read-only
 // bundled `prove/` fallback (`SC_STD_PROVE_DIR`): a cold build of a different program with an
 // empty `SC_CACHE_DIR` reuses the pre-generated `std` records across different `bc_lazy` subsets
 // and loads their proved facts cleanly.
 @test
 fn proof_record_full_std_and_bundled_dir_reuses_across_subsets() {
     let p = cli::proj_new();
-    p.mkfile("seed.spc", "import std::slice;\nimport std::map;\nfn main() i32 { return 0; }\n");
+    p.mkfile("seed.spc", "fn main() i32 { return 0; }\n");
     p.mkfile(
         "app.spc",
-        "import std::slice;\nimport std::map;\nfn main() i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(3);\n    v.push(1);\n    v.push(2);\n    v.as_mut_slice().sort();\n    let mut m = Map::<i32, i32>::new();\n    m.insert(1, v[0]);\n    if let Some(x) = m.get(&1) {\n        return *x - 1;\n    }\n    return 1;\n}\n",
+        "fn main() i32 {\n    let o: Option<i32> = Some(7);\n    let r: Result<i32, i32> = Ok(o.unwrap_or(0));\n    let b = Box::<i32>::new(r.unwrap_or(0));\n    let mut sum = 0;\n    for i in 0..3 {\n        sum += i;\n    }\n    return *b - 7 + sum - 3;\n}\n",
     );
     let root = p.dir();
     let bcache = format("{}/bcache", root);
@@ -9452,7 +9469,7 @@ fn proof_record_full_std_and_bundled_dir_reuses_across_subsets() {
     let r_seed = cli::superc_env_in(
         root,
         "SC_PROVE_FULL_STD",
-        format("1 SC_CACHE_DIR={}", bcache.as_str()).as_str(),
+        format("std::option,std::result,std::range,std::box,std::error SC_CACHE_DIR={}", bcache.as_str()).as_str(),
         "build seed.spc -o seed_bin",
     );
     assert(r_seed.ok(), "full-std seed build succeeds");
@@ -9465,7 +9482,8 @@ fn proof_record_full_std_and_bundled_dir_reuses_across_subsets() {
         "build app.spc -o bin",
     );
     assert(r_app.ok(), "cold user build against bundled prove/ succeeds");
-    // Most modules (~29 std/prelude modules) hit the bundled read-only prove/ dir; only user + synthetic/ffi stay.
+    // All 5 seeded prelude modules (plus non-lazy rt modules) hit the bundled read-only prove/ dir
+    // despite app.spc reaching a completely different bc_lazy subset than seed.spc.
     let out_s = unsafe str::from_cstr(r_app.out);
     let pk = out_s.find("prove: ");
     assert(pk >= 0, "prove stats printed");
@@ -9477,8 +9495,37 @@ fn proof_record_full_std_and_bundled_dir_reuses_across_subsets() {
     let sp2 = rest2.find(" from the proof record,");
     assert(sp2 > 0, "from-record count present");
     let from_rec = rest2.slice(0, sp2 as usize).parse_i64().unwrap_or(0);
-    assert(from_rec >= 20 && to_prove <= 6, "cold user build skips bundled std modules via subset-independent records");
+    assert(
+        from_rec >= 5 && to_prove > 0,
+        "cold user build skips seeded bundled std modules via subset-independent records",
+    );
     assert_eq(p.run_bin(), 0);
+}
+
+// Adding `launch` must not invalidate non-launch full-module `std` proof records: codegen-only
+// `inst_ticks` is omitted from `ir::chash::body_hash`, so prelude interface shells keep the same
+// hash and non-prelude `std` `fkeys` hit across non-launch and `launch` builds.
+@test
+fn proof_record_launch_reuses_std_full_records() {
+    let p = cli::proj_new();
+    p.mkfile("a.spc", "import std::parallel::runtime;\nfn main() i32 { return 0; }\n");
+    p.mkfile("b.spc", "import std::parallel::runtime;\nfn main() i32 { launch || {}; return 0; }\n");
+    let root = p.dir();
+    let ra = cli::superc_in(root, "build a.spc -o a_bin");
+    assert(ra.ok(), "non-launch build succeeds");
+    let rb = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build b.spc -o b_bin");
+    assert(rb.ok(), "launch build succeeds");
+    let out_s = unsafe str::from_cstr(rb.out);
+    let pk = out_s.find("prove: ");
+    assert(pk >= 0, "prove stats printed");
+    let rest = out_s.slice(pk as usize + 7, out_s.len());
+    let sp1 = rest.find(" to prove, ");
+    assert(sp1 > 0, "to-prove count present");
+    let rest2 = rest.slice(sp1 as usize + 11, rest.len());
+    let sp2 = rest2.find(" from the proof record,");
+    assert(sp2 > 0, "from-record count present");
+    let from_rec = rest2.slice(0, sp2 as usize).parse_i64().unwrap_or(0);
+    assert(from_rec >= 15, "launch build reuses non-launch std proof records");
 }
 
 // Shared `SC_CACHE_DIR/.obj` std native object cache: a cold release build in a separate directory
@@ -11729,10 +11776,9 @@ fn cache_restored_object_relinks() {
 }
 
 // `super-c bench` end to end in one shared project: `--filter=S` selects by substring (miss is error,
-// `@arch(wasm32)` excluded), allocation line counts the benchmark's own calls alone, and the generated
-// bench runner calls each benchmark directly (no fn-value cancellation probes).
+// `@arch(wasm32)` excluded), and the allocation line counts the benchmark's own calls alone.
 @test
-fn bench_runner_filter_alloc_and_direct_calls() {
+fn bench_runner_filter_and_alloc() {
     let p = cli::proj_new();
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
     p.mkfile("src/main.spc", "fn main() i32 {\n    return 0;\n}\n");
@@ -11799,7 +11845,16 @@ pub fn one_call(b: &mut bench::Bencher) {
         assert(r.ok(), "the benchmark runs");
         assert(r.out_shows("0.33 calls, 21 B per round"), "the mean of one call over three rounds");
     }
+}
 
+// The generated bench runner calls each benchmark directly (no fn-value cancellation probes), and
+// adding `launch` still reuses non-launch `std` full-module proof records (`chash::body_hash` omits
+// codegen-only `inst_ticks`).
+@test
+fn bench_runner_direct_calls_skip_cancel_probe() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/main.spc", "fn main() i32 {\n    return 0;\n}\n");
     p.mkfile(
         "bench/lane.spc",
         M"(import std::testing::bench as bench;
@@ -11825,6 +11880,7 @@ pub fn lane(b: &mut bench::Bencher) {
 }
 )",
     );
+    let root = p.dir();
     let r = cli::superc_in(root, "bench --profile=debug --filter=lane --no-run");
     assert(r.ok(), "the runner builds");
     // The module's object names every function it defines or calls.

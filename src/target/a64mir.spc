@@ -307,7 +307,7 @@ pub(package) const fn decode_single_ldst(w: u32) (bool, u32, bool, u32, u32, i32
 
 // Decode a signed-offset (`mode == 2`) `ldp`/`stp` into `(ok, m, load, rt1, rt2, rn, off)`.
 const fn decode_pair_ldst(w: u32) (bool, u32, bool, u32, u32, u32, i32) {
-    if (w & 0x39800000) != 0x29000000 {
+    if (w & 0x3B800000) != 0x29000000 {
         return (false, 0, false, 0, 0, 0, 0);
     }
     let fp = (w & 0x04000000) != 0;

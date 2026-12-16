@@ -4,6 +4,7 @@
 // closures). After typechecking, propagates concrete generic instances to their home modules
 // (owner-emits, to a fixpoint) and computes the dependency-first module emit order for codegen.
 import stdio;
+import stdlib;
 import atomic;
 import driver_shim as shim;
 import std::platform::fs;
@@ -315,6 +316,9 @@ pub(package) struct Package {
     /// The borrow pass checks the std prelude's bodies only where the build reaches them (`bc_lazy`):
     /// set by a build that emits, never by a lint.
     pub(package) lazy_std: bool,
+    /// Per-module override for `SC_PROVE_FULL_STD=<std::...>`: true entries force a prelude module
+    /// non-lazy so full-module proof records can be generated for a subset of `std` modules.
+    pub(package) full_std_mask: Vector<bool>,
     /// The module the package was loaded from, whose top-level `main` is the program entry; -1 when
     /// the package has none (a batch lint, whose listed files `lint_set` marks as roots instead).
     pub(package) root: i32,
@@ -2401,6 +2405,56 @@ fn parse_source_q(source: &mut String, file: str, bootstrap_tags: bool, recycled
 /// 472 KiB 57 vs 36 ms).
 pub(package) const PAR_MIN_USER_BYTES: usize = 262144; // 256 KiB
 
+const fn norm_std_path(p: str) str {
+    return if p.starts_with("__std::") {
+        p.slice(2, p.len())
+    } else {
+        p
+    };
+}
+
+fn full_std_env() String {
+    let raw = stdlib::getenv("SC_PROVE_FULL_STD");
+    if raw == null {
+        return String::new();
+    }
+    return String::from_str(unsafe str::from_cstr(raw));
+}
+
+fn full_std_is_list(env: str) bool {
+    return env.find("std::") >= 0;
+}
+
+fn full_std_matches(env: str, path: str) bool {
+    if env.len() == 0 {
+        return false;
+    }
+    if !full_std_is_list(env) {
+        return true;
+    }
+    let want = norm_std_path(path);
+    for part in env.split(",") {
+        let mut s: usize = 0;
+        let mut e = part.len();
+        while s < e && part.byte_at(s) == b' ' {
+            s += 1;
+        }
+        while e > s && part.byte_at(e - 1) == b' ' {
+            e -= 1;
+        }
+        if e > s && norm_std_path(part.slice(s, e)) == want {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// True when `SC_PROVE_FULL_STD` is non-empty (either `1` for all `std` modules or a comma-separated
+/// `std::...` module list).
+pub(package) fn full_std_active() bool {
+    return full_std_env().len() != 0;
+}
+
 // Worker count for parallel module discovery: 1 = the serial reference loader; 0 or >= 2 lets
 // speculative parse tasks run on the coroutine pool. Set by the DRIVER before package_load; the
 // LSP and library users keep the serial default (overlaid loads always stay serial).
@@ -3107,7 +3161,33 @@ extend Package {
     /// reached by a call. A lazy module's other bodies keep their syntax, and the stage that needs one
     /// lowers it.
     pub(package) const fn bc_lazy(self: &Self, m: usize) bool {
-        return self.lazy_std && (self.modules.at(m).prelude || self.prelude_dep(m)) && !self.is_rt(m as i32) && m as i32 != self.rt_lanes;
+        return self.lazy_std && (self.modules.at(m).prelude || self.prelude_dep(m)) && !(m < self.full_std_mask.len() && self.full_std_mask[m]) && !self.is_rt(
+            m as i32,
+        ) && m as i32 != self.rt_lanes;
+    }
+
+    /// Configure `lazy_std` and `full_std_mask` from `SC_PROVE_FULL_STD`: unset/empty keeps all
+    /// prelude modules lazy; a comma-separated `std::...` list forces only those modules non-lazy;
+    /// any other non-empty value (such as `1`) forces every prelude module non-lazy.
+    pub(package) fn init_full_std(self: &mut Self) {
+        self.full_std_mask.clear();
+        let env = full_std_env();
+        if env.len() == 0 {
+            self.lazy_std = true;
+            return;
+        }
+        if !full_std_is_list(&env) {
+            self.lazy_std = false;
+            return;
+        }
+        self.lazy_std = true;
+        let n = self.modules.len();
+        self.full_std_mask.resize_default(n);
+        for m in 0..n {
+            if full_std_matches(&env, &self.modules.at(m).path) {
+                self.full_std_mask.set(m, true);
+            }
+        }
     }
 
     /// Whether `d` is a spec function or a lemma: ghost code, whose body no build runs.
@@ -3423,15 +3503,16 @@ extend Package {
         return cf::close(cf::join(self.features, self.fn_features(m, f)));
     }
 
-    /// The analysis worker count for this loaded package: `jobs` when the user source is large enough
-    /// for the parallel frontiers to pay for themselves, else 1 (see PAR_MIN_USER_BYTES).
-    pub(package) const fn analysis_jobs(self: &Self, jobs: u32) u32 {
+    /// The analysis worker count for this loaded package: `jobs` when the analyzed source is large
+    /// enough for the parallel frontiers to pay for themselves, else 1 (see PAR_MIN_USER_BYTES).
+    pub(package) fn analysis_jobs(self: &Self, jobs: u32) u32 {
         if jobs == 1 {
             return 1;
         }
+        let fenv = full_std_env();
         let mut bytes: usize = 0;
         for i in 0..self.modules.len() {
-            if !self.modules.at(i).prelude {
+            if !self.modules.at(i).prelude || full_std_matches(&fenv, &self.modules.at(i).path) {
                 bytes += self.modules.at(i).source.len();
             }
         }

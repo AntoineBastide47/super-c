@@ -191,6 +191,26 @@ fn ch_append(ch: &mut ChBuf, fd: i32, dir: i32) {
     }
 }
 
+@platform(!wasm)
+fn ch_remove(ch: &mut ChBuf, fd: i32) {
+    let mut w: usize = 0;
+    for i in 0..ch.n {
+        if unsafe ch.fds[i] != fd {
+            if w != i {
+                unsafe {
+                    ch.fds[w] = ch.fds[i];
+                    ch.dirs[w] = ch.dirs[i];
+                }
+            }
+            w = w + 1;
+        }
+    }
+    ch.n = w;
+}
+
+@platform(wasm)
+fn ch_remove(_ch: &mut ChBuf, _fd: i32) {}
+
 // Line-aligned (see `reactor_bytes`), with the fields workers write and the fields the reactor reads on
 // every event on separate lines: the command head takes a compare-and-swap from every worker that arms,
 // and must not invalidate the line the reactor finds its poller and table on.
@@ -548,7 +568,7 @@ fn do_arm_link(r: *mut Reactor, n: *mut IoWait, b: &mut Batch, _ch: &mut ChBuf) 
 
 fn do_arm(r: *mut Reactor, n: *mut IoWait, b: &mut Batch, ch: &mut ChBuf) {
     if unsafe (*n).dir == CLOSE {
-        do_close(r, n);
+        do_close(r, n, ch);
         return;
     }
     if io_stats_on() {
@@ -571,8 +591,9 @@ fn do_arm(r: *mut Reactor, n: *mut IoWait, b: &mut Batch, ch: &mut ChBuf) {
 // A closed descriptor, reported by `close`: the number's next file is a new generation. Every waiter of
 // the old one settles as not ready at once (its syscall would fail anyway), and the record forgets the
 // backend state, so an arm whose registration raced the close registers again and learns of it.
-fn do_close(r: *mut Reactor, n: *mut IoWait) {
+fn do_close(r: *mut Reactor, n: *mut IoWait, ch: &mut ChBuf) {
     let fd = unsafe (*n).fd;
+    ch_remove(ch, fd);
     if fd as usize < unsafe (*r).nrec {
         let rec = unsafe ((*r).recs + fd as usize);
         unsafe (*rec).gen = unsafe (*rec).gen + 1;
@@ -1210,8 +1231,12 @@ fn commit_arm(p: *mut void) {
     let r = unsafe G_REACTOR;
     // Native backends batch one-shot registrations in `reactor_main`: worker threads only push to the
     // lock-free command stack and wake the reactor if asleep (coalesced via `wake_pending`).
+    // Hold `reg_enter` across `push_cmd` so a post-close arm on a reused descriptor number cannot
+    // overtake the closer's `CLOSE` report on `(*r).cmds` (see `close`).
     unsafe (*n).rc = 0;
+    let f = reg_enter(r);
     push_cmd(r, n, CMD_ARM, true);
+    reg_leave(f);
     let _ = unsafe atomic::sub_i32(&mut unsafe G_USERS_LINE.count, 1, 4);
 }
 

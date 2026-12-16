@@ -43,7 +43,7 @@ fn main() i32 {
     );
 
     let rep_path = format("{}/layout.jsonl", p.dir());
-    let bin_path = format("{}/bin", p.dir());
+    let bin_path = format("{}/bin{}", p.dir(), unsafe str::from_cstr(cli::binext()));
 
     let r1 = p.native_build("--profile=debug", "main.spc");
     assert(r1.ok(), "plain build succeeds");

@@ -44802,37 +44802,58 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
             }
         }
         keys.sort();
+        let mut bucket = Vector::<u32>::new();
         let mut firsts = Vector::<u32>::new();
-        for ki in 0..keys.len() {
-            if ki == 0 || keys[ki] >> 32 != keys[ki - 1] >> 32 {
+        let mut g_start: usize = 0;
+        while g_start < keys.len() {
+            let h = keys[g_start] >> 32;
+            let mut g_end = g_start + 1;
+            while g_end < keys.len() && keys[g_end] >> 32 == h {
+                g_end += 1;
+            }
+            if g_end - g_start >= 2 {
+                bucket.truncate(0);
+                for ki in g_start..g_end {
+                    bucket.push((keys[ki] & 0xFFFFFFFF) as u32);
+                }
+                bucket.sort_by(
+                    |a: &u32, b: &u32| {
+                        let na = pk.spell(pk.syms[(*a) as usize].name);
+                        let nb = pk.spell(pk.syms[(*b) as usize].name);
+                        return na.cmp(&nb);
+                    },
+                );
                 firsts.truncate(0);
-            }
-            let s = (keys[ki] & 0xFFFFFFFF) as usize;
-            let a = pk.syms[s];
-            let ba = &pk.bodies[a.def as usize];
-            let mut match_c = NONE;
-            for fi in 0..firsts.len() {
-                let c = firsts[fi] as usize;
-                let o = pk.syms[c];
-                if o.cold != a.cold || o.rare_callee != a.rare_callee || o.hot != a.hot {
-                    continue;
+                for bi in 0..bucket.len() {
+                    let s = bucket[bi] as usize;
+                    let a = pk.syms[s];
+                    let ba = &pk.bodies[a.def as usize];
+                    let mut match_c = NONE;
+                    for fi in 0..firsts.len() {
+                        let c = firsts[fi] as usize;
+                        let o = pk.syms[c];
+                        if o.cold != a.cold || o.rare_callee != a.rare_callee || o.hot != a.hot {
+                            continue;
+                        }
+                        let same_local = o.linkage == SL_LOCAL && a.linkage == SL_LOCAL && o.unit == a.unit && o.own == a.own;
+                        let cross_ok = !o.own && !a.own && !called_by_own[c] && !called_by_own[s] && (o.unit == a.unit && o.linkage == a.linkage || o.linkage == SL_GLOBAL);
+                        if !same_local && !cross_ok {
+                            continue;
+                        }
+                        if same_code_body(&pk.bodies[o.def as usize], ba, pk.debug) {
+                            match_c = c as u32;
+                            break;
+                        }
+                    }
+                    if match_c == NONE {
+                        firsts.push(s as u32);
+                    } else {
+                        redirect[s] = match_c;
+                        any_exact = true;
+                    }
                 }
-                let same_local = o.linkage == SL_LOCAL && a.linkage == SL_LOCAL && o.unit == a.unit && o.own == a.own;
-                let cross_ok = !o.own && !a.own && !called_by_own[c] && !called_by_own[s] && (o.unit == a.unit && o.linkage == a.linkage || o.linkage == SL_GLOBAL);
-                if !same_local && !cross_ok {
-                    continue;
-                }
-                if same_code_body(&pk.bodies[o.def as usize], ba, pk.debug) {
-                    match_c = c as u32;
-                    break;
-                }
             }
-            if match_c == NONE {
-                firsts.push(s as u32);
-            } else {
-                redirect[s] = match_c;
-                any_exact = true;
-            }
+            g_start = g_end;
         }
     }
     if any_exact {
@@ -44921,6 +44942,7 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
     let mut used_in_p = Vector::<bool>::new();
     fill(&mut used_in_p, ns, false);
     let mut any_param = false;
+    let mut pbucket = Vector::<u32>::new();
     let mut g_start: usize = 0;
     while g_start < pkeys.len() {
         let h = pkeys[g_start] >> 32;
@@ -44929,22 +44951,33 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
             g_end += 1;
         }
         if g_end - g_start >= 2 {
-            for ai in g_start..g_end {
-                let c = (pkeys[ai] & 0xFFFFFFFF) as usize;
+            pbucket.truncate(0);
+            for ki in g_start..g_end {
+                pbucket.push((pkeys[ki] & 0xFFFFFFFF) as u32);
+            }
+            pbucket.sort_by(
+                |a: &u32, b: &u32| {
+                    let na = pk.spell(pk.syms[(*a) as usize].name);
+                    let nb = pk.spell(pk.syms[(*b) as usize].name);
+                    return na.cmp(&nb);
+                },
+            );
+            for ai in 0..pbucket.len() {
+                let c = pbucket[ai] as usize;
                 if used_in_p[c] {
                     continue;
                 }
                 let oc = pk.syms[c];
                 let bc = &pk.bodies[oc.def as usize];
                 let min_grp = ast::pick(bc.insts.len() >= 40, 2usize, 3usize);
-                if g_end - ai < min_grp {
+                if pbucket.len() - ai < min_grp {
                     continue;
                 }
                 // Try each distinct diff index found against `c`.
                 let mut group = Vector::<u32>::new();
                 let mut chosen_diff = NONE;
-                for bi in ai + 1..g_end {
-                    let s = (pkeys[bi] & 0xFFFFFFFF) as usize;
+                for bi in ai + 1..pbucket.len() {
+                    let s = pbucket[bi] as usize;
                     if used_in_p[s] {
                         continue;
                     }
@@ -45091,11 +45124,20 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
     }
 }
 
+const fn mix_str(h0: u64, s: str) u64 {
+    let mut h = mix(h0, s.len() as u64);
+    for i in 0..s.len() {
+        h = mix(h, s.byte_at(i));
+    }
+    return h;
+}
+
 struct ColdArgSite {
     hash: u64,
     unit: u32,
     own: bool,
     callee: u32,
+    caller: u32,
     body: u32,
     inst: u32,
     cmask: u8,
@@ -45201,14 +45243,16 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
                 if !ok || nconst < 2 {
                     continue;
                 }
-                let mut h = mix(
-                    mix(cy.unit as u64 | cy.own as u64 << 32, callee),
-                    ret as u64 | cmask as u64 << 32 | sig_np as u64 << 40,
+                let mut h = mix_str(
+                    mix(ret as u64 | cmask as u64 << 32 | sig_np as u64 << 40, 0xC01DA265u64),
+                    pk.spell(pk.syms[callee as usize].name),
                 );
                 for q in 0..sig_np as usize {
                     h = mix(h, psig[q] as u64 | ckind[q] as u64 << 32 | cty[q] as u64 << 40);
-                    if ckind[q] != 0 {
+                    if ckind[q] == 1 {
                         h = mix(h, cval[q]);
+                    } else if ckind[q] == 2 {
+                        h = mix_str(mix(h, cval[q] >> 32), pk.spell(pk.syms[(cval[q] & 0xFFFFFFFF) as usize].name));
                     }
                 }
                 sites.push(
@@ -45217,6 +45261,7 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
                         unit: cy.unit,
                         own: cy.own,
                         callee: callee,
+                        caller: cs,
                         body: bi as u32,
                         inst: i,
                         cmask: cmask,
@@ -45236,34 +45281,45 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
     }
     sites.sort_by(
         |a: &ColdArgSite, b: &ColdArgSite| {
-            if a.hash != b.hash {
-                return a.hash.cmp(&b.hash);
-            }
             if a.unit != b.unit {
                 return a.unit.cmp(&b.unit);
             }
             if a.own != b.own {
                 return (a.own as u8).cmp(&(b.own as u8));
             }
-            if a.callee != b.callee {
-                return a.callee.cmp(&b.callee);
+            if a.hash != b.hash {
+                return a.hash.cmp(&b.hash);
             }
-            if a.body != b.body {
-                return a.body.cmp(&b.body);
+            if a.callee != b.callee {
+                let ca = pk.spell(pk.syms[a.callee as usize].name);
+                let cb = pk.spell(pk.syms[b.callee as usize].name);
+                let c = ca.cmp(&cb);
+                if c != 0 {
+                    return c;
+                }
+            }
+            if a.caller != b.caller {
+                let oa = pk.spell(pk.syms[a.caller as usize].name);
+                let ob = pk.spell(pk.syms[b.caller as usize].name);
+                let c = oa.cmp(&ob);
+                if c != 0 {
+                    return c;
+                }
             }
             return a.inst.cmp(&b.inst);
         },
     );
     let mut done = Vector::<bool>::new();
     fill(&mut done, sites.len(), false);
-    let mut seq: u32 = 0;
     let mut added = Vector::<Body>::new();
     let base_nb = pk.bodies.len();
     let mut gs: usize = 0;
     while gs < sites.len() {
+        let u0 = sites[gs].unit;
+        let o0 = sites[gs].own;
         let h = sites[gs].hash;
         let mut ge = gs + 1;
-        while ge < sites.len() && sites[ge].hash == h {
+        while ge < sites.len() && sites[ge].unit == u0 && sites[ge].own == o0 && sites[ge].hash == h {
             ge += 1;
         }
         if ge - gs >= 3 {
@@ -45285,12 +45341,13 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
                 for gi in 0..grp.len() {
                     done[grp[gi]] = true;
                 }
-                let mut wname = format("__sc_ca.{}", seq);
+                let base_name = format("{}.ca.{:016x}", pk.spell(pk.syms[rep.caller as usize].name), rep.hash);
+                let mut wname = base_name.clone();
+                let mut dup: u32 = 1;
                 while pk.find_symbol(&wname) != NONE {
-                    seq += 1;
-                    wname = format("__sc_ca.{}", seq);
+                    wname = format("{}.{}", base_name.as_str(), dup);
+                    dup += 1;
                 }
-                seq += 1;
                 let ws = pk.add_symbol(&wname, SK_FUNC, SL_LOCAL);
                 // Build wrapper body: takes only non-const args, materializes constants, calls `rep.callee`.
                 let mut wb = Body::empty();

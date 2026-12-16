@@ -348,8 +348,12 @@ fn run_wasm(text: str, driver: str) i32 {
     if sdk.len() == 0 {
         return 0;
     }
-    assert(text.starts_with("lir ptr 8\n"), "the text's header");
-    let t = format("lir ptr 4\n{}", text.slice(10, text.len()));
+    let t = if text.starts_with("lir ptr 4\n") {
+        String::from_str(text)
+    } else {
+        assert(text.starts_with("lir ptr 8\n"), "the text's header");
+        format("lir ptr 4\n{}", text.slice(10, text.len()))
+    };
     let cc = format("\"{}/bin/clang\" --target=wasm32-wasip1", sdk.as_str());
     return run_lir(&t, driver, tgt::axis_index("wasm", false), tgt::axis_index("wasm32", true), &cc, "wasmtime run ", 0);
 }
@@ -360,7 +364,12 @@ fn run_wasm_relaxed(text: str, driver: str) i32 {
     if sdk.len() == 0 {
         return 0;
     }
-    let t = format("lir ptr 4\n{}", text.slice(10, text.len()));
+    let t = if text.starts_with("lir ptr 4\n") {
+        String::from_str(text)
+    } else {
+        assert(text.starts_with("lir ptr 8\n"), "the text's header");
+        format("lir ptr 4\n{}", text.slice(10, text.len()))
+    };
     let cc = format("\"{}/bin/clang\" --target=wasm32-wasip1", sdk.as_str());
     return run_lir(
         &t,
@@ -35278,4 +35287,39 @@ b0(v0: i32):
     assert(has_i128_mv, "mk_i128 promoted to (i64, i64) -> (i64, i64) multi-value type");
     let drv = "#include <stdint.h>\nint32_t test_mv(int32_t);\nint main(void) {\n  // pair: 7 + 17 = 24; triple: 7 + 14 + 21 = 42; i128: 7 + 5 = 12; indirect: 107 + 7 = 114; total = 192\n  return test_mv(7) == 192 ? 0 : 1;\n}\n";
     assert_eq(run_wasm(lir, drv), 0);
+}
+
+@test
+fn a64_mir_decode_pair_ldst_rejects_adds() {
+    // Regression: `a64mir::decode_pair_ldst` must check bit 25 (`0x3B800000`, not `0x39800000`)
+    // so `adds rd, rn, rm` (`0xAB000000`) after `add rn, rbase, #imm` is never misdecoded as
+    // signed-offset `stp` and rewritten into a stray store by `pass4_fold_add_ldst`.
+    let lir = M"(lir ptr 8
+sym @add_then_addo fn global
+fn @add_then_addo
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 3
+  v3 = iconst.i64 24
+  v4 = shl.i64 v0, v2
+  v5 = add.i64 v4, v3
+  v6, v7 = addo.u.i64 v5, v1
+  br v7, b1, b2
+b1:
+  v8 = iconst.i64 -1
+  ret v8
+b2:
+  ret v6
+)";
+    let linux = tgt::axis_index("linux", false);
+    let a64 = tgt::axis_index("aarch64", true);
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, linux, a64, TAIL | OMIT_FP, &mut obj), "add_then_addo emits");
+    // Must keep 64-bit shifted-reg `adds` (`0xAB000000`, mask `0xFF200000`) and emit zero signed-offset `stp` (`0xA9000000`, mask `0xFFC00000`).
+    assert(elf_text_count(&obj, 0xFF200000, 0xAB000000) >= 1u32, "adds preserved");
+    assert_eq(elf_text_count(&obj, 0xFFC00000, 0xA9000000), 0u32);
+    let drv = "#include <stdint.h>\nuint64_t add_then_addo(uint64_t, uint64_t);\nint main(void) {\n  if (add_then_addo(0, 100) != 124) return 1;\n  if (add_then_addo(5, 100) != 164) return 2;\n  if (add_then_addo(0, UINT64_MAX) != UINT64_MAX) return 3;\n  return 0;\n}\n";
+    if cli::has_cc() {
+        assert_eq(run_native_with(lir, drv, TAIL | OMIT_FP), 0);
+    }
 }

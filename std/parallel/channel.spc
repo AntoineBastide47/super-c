@@ -198,6 +198,7 @@ pub struct ChanWait {
 }
 
 const LF_LINE: usize = mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE;
+const USIZE_SHIFT_MASK: u8 = (sizeof(usize) * 8 - 1) as u8;
 
 // Bijective bit-rotation permutation for power-of-two Vyukov rings: maps consecutive sequence numbers
 // onto distinct cache lines (stride `1 << sh` slots) with zero extra memory. `sh == 0` is identity.
@@ -209,8 +210,8 @@ const fn lf_pow2_idx(pos: usize, mask: usize, sh: u8, inv_sh: u8) usize
     if sh == 0 {
         return raw;
     }
-    let s = (sh & 63) as usize;
-    let is_ = (inv_sh & 63) as usize;
+    let s = (sh & USIZE_SHIFT_MASK) as usize;
+    let is_ = (inv_sh & USIZE_SHIFT_MASK) as usize;
     return raw << s & mask | raw >> is_;
 }
 
@@ -463,8 +464,8 @@ unsafe fn init_lf_slots<T>(lf_slots: *mut ChanSlot<T>, cap: usize, mask: usize, 
         }
         return;
     }
-    let s = (sh & 63) as usize;
-    let is_ = (inv_sh & 63) as usize;
+    let s = (sh & USIZE_SHIFT_MASK) as usize;
+    let is_ = (inv_sh & USIZE_SHIFT_MASK) as usize;
     // Sequential writes over physical indices using the exact inverse of `lf_pow2_idx`.
     for idx in 0..cap {
         let i = idx >> s | idx << is_ & mask;

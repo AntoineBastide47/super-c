@@ -182,7 +182,10 @@ fn hash_const(
 pub(package) fn body_hash(p: &loader::Package, b: &ir::CoreBody, mh_id: &Vector<u64>, tcache: &mut Map<u32, u64>) u64 {
     let mut h = mix(BASIS, def_key(mh_id, b.owner));
     h = mix(h, b.args as u64 | b.returns as u64 << 32);
-    let flags: u64 = b.is_generic as u64 | b.has_reflect as u64 << 1 | b.has_lists as u64 << 2 | b.has_unchecked as u64 << 3 | b.has_zst_cond as u64 << 4 | b.has_uninit_decl as u64 << 5 | b.elaborated as u64 << 6 | b.inst_ticks as u64 << 7;
+    // Omit `inst_ticks`: it is a codegen-only preemption flag that the prover never reads; hashing
+    // it would invalidate every std proof record (including prelude interface shells) whenever a
+    // build adds or removes `launch`.
+    let flags: u64 = b.is_generic as u64 | b.has_reflect as u64 << 1 | b.has_lists as u64 << 2 | b.has_unchecked as u64 << 3 | b.has_zst_cond as u64 << 4 | b.has_uninit_decl as u64 << 5 | b.elaborated as u64 << 6;
     h = mix(h, flags);
 
     let nl = b.locals_len();

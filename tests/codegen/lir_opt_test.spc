@@ -29388,12 +29388,12 @@ b0(v0: ptr, v1: ptr, v2: i64):
 @test
 fn merge_funcs_exact_and_one_const_diff_merges_and_preserves_addr_taken() {
     let lir = M"(lir ptr 8
-sym @exact_a fn local noinline
-sym @exact_b fn local noinline
-sym @exact_taken fn local noinline
-sym @p_a fn local noinline
-sym @p_b fn local noinline
 sym @p_c fn local noinline
+sym @p_b fn local noinline
+sym @p_a fn local noinline
+sym @exact_taken fn local noinline
+sym @exact_b fn local noinline
+sym @exact_a fn local noinline
 sym @drive fn global
 
 fn @exact_a
@@ -29532,7 +29532,9 @@ b0(v0: i64):
 
 // Partial-constant cold call argument outlining (`outline_cold_args`): `>= 3` cold (`BLOCK_RARE`)
 // direct calls sharing the same callee and `>= 2` identical constant arguments factor into one
-// cold wrapper `@__sc_ca.0`, shrinking each cold site to pass only the variable arguments.
+// deterministic cold wrapper `@<caller>.ca.<hash>`, shrinking each cold site to pass only the
+// variable arguments. Both `outline_cold_args` and `merge_funcs_jobs` are invariant to `pk.syms`
+// index order (worker-count / parallel lowering independence).
 @test
 fn outline_cold_args_factors_shared_cold_const_args() {
     let lir = M"(lir ptr 8
@@ -29586,11 +29588,73 @@ b6:
     let mut after = lparse::parse(lir, &mut err).unwrap();
     lopt::outline_cold_args(&mut after);
     verified(&after);
-    assert(after.find_symbol("__sc_ca.0") != NONE, "cold wrapper created");
+    let mut wname = String::new();
+    for s in 0..after.syms.len() {
+        let nm = after.spell(after.syms[s].name);
+        if nm.starts_with("drive.ca.") {
+            wname = String::from_str(nm);
+            break;
+        }
+    }
+    assert(wname.len() != 0, "cold wrapper created with deterministic caller.ca.<hash> name");
     let td = text_of(&after, "drive");
-    assert(count_of(&td, "@__sc_ca.0(") == 3 && !td.contains("@sink("), td.as_str());
-    let tw = text_of(&after, "__sc_ca.0");
+    let call_pat = format("@{}(", wname.as_str());
+    assert(count_of(&td, &call_pat) == 3 && !td.contains("@sink("), td.as_str());
+    let tw = text_of(&after, &wname);
     assert(tw.contains("@sink("), tw.as_str());
+    // Reversing symbol declaration order must produce the exact same wrapper symbol name and IR.
+    let lir_rev = M"(lir ptr 8
+sym @drive fn global
+sym @sink fn local noinline
+sym @tag data local
+data @tag size 8 align 3
+
+fn @sink
+  sig (i64, i64, ptr) -> i64
+b0(v0: i64, v1: i64, v2: ptr):
+  v3 = load.i64 v2 align 3
+  v4 = add.i64 v0, v1
+  v5 = add.i64 v4, v3
+  ret v5
+
+fn @drive
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = icmp.eq v0, v1
+  br v2, b1, b2
+b1: cold
+  v3 = iconst.i64 42
+  v4 = symaddr @tag
+  v5 = call.i64 @sink(v0, v3, v4) : (i64, i64, ptr) -> i64
+  ret v5
+b2:
+  v6 = iconst.i64 2
+  v7 = icmp.eq v0, v6
+  br v7, b3, b4
+b3: cold
+  v8 = iconst.i64 42
+  v9 = symaddr @tag
+  v10 = call.i64 @sink(v0, v8, v9) : (i64, i64, ptr) -> i64
+  ret v10
+b4:
+  v11 = iconst.i64 3
+  v12 = icmp.eq v0, v11
+  br v12, b5, b6
+b5: cold
+  v13 = iconst.i64 42
+  v14 = symaddr @tag
+  v15 = call.i64 @sink(v0, v13, v14) : (i64, i64, ptr) -> i64
+  ret v15
+b6:
+  ret v0
+)";
+    let mut after_rev = lparse::parse(lir_rev, &mut err).unwrap();
+    lopt::outline_cold_args(&mut after_rev);
+    verified(&after_rev);
+    assert(after_rev.find_symbol(&wname) != NONE, "wrapper name independent of symbol table order");
+    assert(text_of(&after_rev, "drive").equals(&td), "caller IR independent of symbol table order");
+    assert(text_of(&after_rev, &wname).equals(&tw), "wrapper IR independent of symbol table order");
     for x in 0u64..5u64 {
         let args: []u64 = [x];
         let want = if x >= 1 && x <= 3 {

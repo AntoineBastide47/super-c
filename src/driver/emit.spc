@@ -14560,7 +14560,10 @@ fn native_plan(
                     chash: chash.index_mut(q),
                     reuse: reuse.index_mut(q),
                     obj_dir: &shared_odir,
-                    share_obj: shared_odir.len() != 0 && p.in_std((ppart[q] / 2) as usize),
+                    share_obj: shared_odir.len() != 0 && (p.in_std((ppart[q] / 2) as usize) || in_std_tree(
+                        p,
+                        (ppart[q] / 2) as usize,
+                    )),
                     ipra_ptr: ipra_ptr,
                     ipra_len: ipra_len,
                     piece: q as u32,
@@ -14676,7 +14679,10 @@ fn native_plan(
                     chash: chash.index_mut(q),
                     reuse: reuse.index_mut(q),
                     obj_dir: &shared_odir,
-                    share_obj: shared_odir.len() != 0 && p.in_std((ppart[q] / 2) as usize),
+                    share_obj: shared_odir.len() != 0 && (p.in_std((ppart[q] / 2) as usize) || in_std_tree(
+                        p,
+                        (ppart[q] / 2) as usize,
+                    )),
                     ipra_ptr: null,
                     ipra_len: 0,
                     piece: lir_ir::NONE,
@@ -17756,7 +17762,7 @@ fn prove_cached(
     let tree_cache = p.gen_root.len() != 0 && prover_id() != 0;
     let shared_wr = p.prove_dir.len() != 0 && prover_id() != 0;
     let cache = tree_cache || shared_wr || bundled.len() != 0 && prover_id() != 0;
-    let full_std_only = stdlib::getenv("SC_PROVE_FULL_STD") != null;
+    let full_std_only = loader::full_std_active();
     let omi = prv::omi_set_of(p, keep);
     let mut mnames = Vector::<String>::with_capacity(n);
     let mut mh_id = Vector::<u64>::with_capacity(n);
@@ -19866,7 +19872,7 @@ pub(package) fn run_package(
     let testing = topts != null && unsafe (*topts).enabled;
     // The build reads only the std bodies it reaches: the instance graph seeds those the borrow pass
     // kept, and lowers any other one it needs.
-    p.lazy_std = stdlib::getenv("SC_PROVE_FULL_STD") == null;
+    p.init_full_std();
     p.ok = borrowck_all(p, &mut irkeep, testing, true) && p.ok;
     Global::trim();
     if !p.ok {

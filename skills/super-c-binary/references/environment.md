@@ -10,7 +10,7 @@
 | `SC_STD_DIR` | Override `std/` path (`ffi/` resolves beside it; `exe_std_dir` in `src/main.spc`) |
 | `SC_CACHE_DIR` | Override build cache base (`.prelude/` images, `.prove/` proofs, `.obj/` shared `std` objects) |
 | `SC_NO_CACHE` | Disable prelude image, shared proof, and shared `std` `.obj/` caches |
-| `SC_PROVE_FULL_STD` | `1`: write subset-independent full-module `std` proof records to `.prove/` |
+| `SC_PROVE_FULL_STD` | `1` (all `std` modules) or comma-separated `std::...` list: write subset-independent full-module proof records to `.prove/` |
 | `SC_STD_PROVE_DIR` | Override read-only bundled `std` proof directory (default `<std_root>/../prove`) |
 | `SC_NO_UPDATE_CHECK` | Disable automatic 24h release update checks (`src/build_system/update.spc`) |
 | `SC_TOOLS_RUN` | Internal guard set by `src/build_system/build.spc` while executing `[tools]` hooks/analyzers |
