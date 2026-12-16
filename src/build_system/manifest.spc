@@ -106,6 +106,9 @@ pub(package) const CG_FOLD_FUNCTIONS: u64 = 8388608;
 /// Upgrade Relaxed atomic loads (and CAS failure loads) to Acquire (`-frelaxed-acquire`,
 /// `-fno-weak-relaxed-atomics`, or `relaxed-acquire = true` in a profile) to harden weak-memory architectures.
 pub(package) const CG_RELAXED_ACQUIRE: u64 = 16777216;
+/// Instrument every `likely()` / `unlikely()` branch hint with runtime hit/miss counters and dump an
+/// accuracy report at exit (`-fbranch-hint-check`, `Lower::branch_hint_registry`, `std::rt::branch_hints`).
+pub(package) const CG_BRANCH_HINTS: u64 = 33554432;
 // Whether flag `b` (`CG_NAMES`) is set by its `no` form.
 const fn negated(b: u64) bool {
     return b == CG_NO_SIGNED_ZEROS || b == CG_NO_PLT || b == CG_NO_PROVE;
@@ -113,7 +116,7 @@ const fn negated(b: u64) bool {
 
 // The flags by name: `-f<name>` sets the bits, `-fno-<name>` clears them; the reverse for
 // `signed-zeros` and `plt` (`negated`).
-const CG_NAMES: [(str<'static>, u64); 26] = [
+const CG_NAMES: [(str<'static>, u64); 27] = [
     ("omit-frame-pointer", CG_OMIT_FRAME_POINTER),
     ("inline", CG_INLINE),
     ("inline-functions", CG_INLINE_FUNCTIONS),
@@ -140,6 +143,7 @@ const CG_NAMES: [(str<'static>, u64); 26] = [
     ("block-counts", CG_BLOCK_COUNTS),
     ("fold-functions", CG_FOLD_FUNCTIONS),
     ("relaxed-acquire", CG_RELAXED_ACQUIRE),
+    ("branch-hint-check", CG_BRANCH_HINTS),
 ];
 
 // The bits flag `name` names: 0 for none.

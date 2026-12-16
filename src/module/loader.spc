@@ -300,6 +300,9 @@ pub(package) struct Package {
     /// The block counts' writer a `-fblock-counts` build links (`std::rt::counts`, loaded with the
     /// runtime); -1 in any other build.
     pub(package) rt_counts: i32,
+    /// The branch-hint verifier a `-fbranch-hint-check` build links (`std::rt::branch_hints`, loaded with
+    /// the runtime); -1 in any other build.
+    pub(package) rt_branch_hints: i32,
     /// The C library of a wasm build (`std::rt::libc` and `std::rt::libm`, loaded with the runtime): wasm
     /// has no system C library, and these call WASI directly; -1 for any other target.
     pub(package) rt_libc: i32,
@@ -464,6 +467,8 @@ pub(package) struct Package {
     pub(package) lir_opt: bool,
     /// `--opt-report[=PATH]` output path (`""` = off, `"-"` = stderr).
     pub(package) opt_report: String,
+    /// `--layout-report[=PATH]` output path (`""` = off, `"-"` = stderr).
+    pub(package) layout_report: String,
     /// Live report sink while `cemit_package` and `lir_stage` run; null when off.
     pub(package) opt_rep: *const optr::Report,
     /// Compiler-stage parallelism: worker count for the parallel frontiers (0/1 = serial). Set by
@@ -3082,7 +3087,7 @@ extend Package {
     /// `-fblock-counts` build's counts writer, or wasm's C library. None is a program module: its symbols always take their module prefix, it shadows
     /// no name, its allocations are not tracked, and its extern headers stay out of the forward header.
     pub(package) const fn is_rt(self: &Self, m: i32) bool {
-        return m >= 0 && (m == self.rt_module || m == self.rt_test || m == self.rt_counts || m == self.rt_builtins || self.is_libc(
+        return m >= 0 && (m == self.rt_module || m == self.rt_test || m == self.rt_counts || m == self.rt_branch_hints || m == self.rt_builtins || self.is_libc(
             m,
         ));
     }
@@ -4473,6 +4478,7 @@ extend Package {
             rt_module: -1,
             rt_test: -1,
             rt_counts: -1,
+            rt_branch_hints: -1,
             rt_libc: -1,
             rt_builtins: -1,
             rt_libm: -1,
@@ -8915,6 +8921,11 @@ extend Package {
         let kf = join2(std_dir, "rt/counts.spc");
         if (self.cg_on & bman::CG_BLOCK_COUNTS) != 0 && self.rt_counts < 0 && dutil::file_mtime(&kf) != 0 {
             self.rt_counts = self.load_module("std::rt::counts", &kf, self.bootstrap, target);
+        }
+        // The verifier of a `-fbranch-hint-check` build's hints, which its `main` hands to `atexit`.
+        let bhf = join2(std_dir, "rt/branch_hints.spc");
+        if (self.cg_on & bman::CG_BRANCH_HINTS) != 0 && self.rt_branch_hints < 0 && dutil::file_mtime(&bhf) != 0 {
+            self.rt_branch_hints = self.load_module("std::rt::branch_hints", &bhf, self.bootstrap, target);
         }
         // The 128-bit routines the native code calls, where only the C toolchain's archives hold them.
         let bf0 = join2(std_dir, "rt/builtins.spc");

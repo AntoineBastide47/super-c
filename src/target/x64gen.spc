@@ -2261,10 +2261,10 @@ extend Gen {
         let mut quiet = true;
         for x in 0..ni {
             let t = b.insts[x];
-            leaf = leaf && !(self.cr.cret[x] && !self.cr.rarec[x]) && t.op != O_SYS && t.op != O_VASTART && t.op != O_VAARG && !self.tls_call(
+            leaf = leaf && !(self.cr.cret[x] && !self.cr.rarec[x]) && !(t.op == O_SYS && !sys_is_light(t.aux)) && t.op != O_VASTART && t.op != O_VAARG && !self.tls_call(
                 t,
             );
-            quiet = quiet && !(self.cr.cret[x] && self.vclob(t)) && t.op != O_SYS && t.op != O_VASTART && t.op != O_VAARG && !self.tls_call(
+            quiet = quiet && !(self.cr.cret[x] && self.vclob(t)) && !(t.op == O_SYS && !sys_is_light(t.aux)) && t.op != O_VASTART && t.op != O_VAARG && !self.tls_call(
                 t,
             );
             bare = bare && !self.cr.cret[x] && !(t.op == O_CALL && self.cr.intrinsic(t.a).len() != 0);
@@ -2647,7 +2647,7 @@ extend Gen {
             return self.conj_need(t);
         }
         if !self.vreg[i as usize] {
-            if in_mem(t.ty) || t.op == O_VOP || t.op == O_ASM || t.op == O_SYS {
+            if in_mem(t.ty) || t.op == O_VOP || t.op == O_ASM || t.op == O_SYS && !sys_is_light(t.aux) {
                 return 8;
             }
             lv::each_use(self.cr.b(), t, &mut self.cr.uses);
@@ -3276,9 +3276,11 @@ extend Gen {
             let op = t.op;
             let mut k: u64 = 0;
             let shift = op == O_SHL || op == O_LSHR || op == O_ASHR;
-            if t.ty == T_I128 || (op == O_CALL || op == O_CALLIND) && self.cr.cret[i] || op == O_ASM || op == O_SYS || op == O_VOP && !self.reduce_reg(
+            if t.ty == T_I128 || (op == O_CALL || op == O_CALLIND) && self.cr.cret[i] || op == O_ASM || op == O_SYS && !sys_is_light(
+                t.aux,
+            ) || op == O_VOP && !self.reduce_reg(t) && !self.ext_reg(t) && !self.idiom_reg(t) && !self.float_reg(t) && !self.vop_reg(
                 t,
-            ) && !self.ext_reg(t) && !self.idiom_reg(t) && !self.float_reg(t) && !self.vop_reg(t) && !self.cr.lv.pfold[i] || op == O_VASTART || op == O_VAARG || op == O_MEMCPY || op == O_MEMSET || is_vec(
+            ) && !self.cr.lv.pfold[i] || op == O_VASTART || op == O_VAARG || op == O_MEMCPY || op == O_MEMSET || is_vec(
                 t.ty,
             ) && (op == O_MULHU || op == O_MULHS || op >= O_SDIV && op <= O_UREM) || op >= O_ADDO && op <= O_MULO && (t.aux == OV_SIGNED || type_bits(
                 t.ty,
@@ -7583,7 +7585,11 @@ extend Gen {
         } else {
             self.def_pass(i, t.a)
         };
-        self.ld(ty, rd, m);
+        if (t.aux & MEM_NONTEMPORAL) != 0 && rd >= V0 && 1u32 << (t.aux & 15) as u32 >= type_bytes(ty, self.cr.ptr) {
+            self.c.vload_nt(type_bytes(ty, self.cr.ptr), rd - V0, m, self.cpu.sse41, self.avx);
+        } else {
+            self.ld(ty, rd, m);
+        }
         self.mem_rel(rs, radd);
         self.cr.va.index_mut(i as usize).clean = !is_v(ty) && type_bits(ty, self.cr.ptr) < 64;
         return true;
@@ -7750,7 +7756,11 @@ extend Gen {
         if self.in_reg(ty) {
             let r = self.vec_use(t.b, self.vs0);
             let m = self.mem_at(t.a, t.c as i32, &mut rs, &mut radd);
-            self.st(ty, r, m);
+            if (t.aux & MEM_NONTEMPORAL) != 0 && 1u32 << (t.aux & 15) as u32 >= type_bytes(ty, self.cr.ptr) {
+                self.c.vstore_nt(type_bytes(ty, self.cr.ptr), r - V0, m, self.avx);
+            } else {
+                self.st(ty, r, m);
+            }
             self.mem_rel(rs, radd);
             return true;
         }
@@ -7795,7 +7805,7 @@ extend Gen {
             self.mem_rel(rs, radd);
             return true;
         }
-        if !is_v(ty) && self.imm32_of(t.b, n * 8, &mut k) {
+        if !is_v(ty) && (t.aux & MEM_NONTEMPORAL) == 0 && self.imm32_of(t.b, n * 8, &mut k) {
             if n == 8 && k == 0 && (t.aux & MEM_VOLATILE) == 0 && self.zero_run(t) {
                 return true;
             }
@@ -7836,7 +7846,11 @@ extend Gen {
             }
         }
         let m = self.mem_at(t.a, t.c as i32, &mut rs, &mut radd);
-        self.st(ty, r, m);
+        if (t.aux & MEM_NONTEMPORAL) != 0 && !is_v(ty) && (n == 4 || n == 8) && 1u32 << (t.aux & 15) as u32 >= n {
+            self.c.store_nt(n, r, m);
+        } else {
+            self.st(ty, r, m);
+        }
         self.mem_rel(rs, radd);
         return true;
     }
@@ -15283,6 +15297,30 @@ extend Gen {
         if s == SYS_SPIN {
             self.c.byte(0xF3);
             self.c.byte(0x90); // pause
+            return true;
+        }
+        if s == SYS_SFENCE {
+            self.c.byte(0x0F);
+            self.c.byte(0xAE);
+            self.c.byte(0xF8); // sfence
+            return true;
+        }
+        if sys_is_prefetch(s) {
+            let ra = self.reg(t.a);
+            if s == SYS_PREFETCH_W0 {
+                self.c.rm(0, 0x0F0D, false, 1, x::at(ra, 0), false); // prefetchw [ra]
+            } else {
+                let reg_op = if s == SYS_PREFETCH_RNTA {
+                    0u8
+                } else if s == SYS_PREFETCH_R0 {
+                    1u8
+                } else if s == SYS_PREFETCH_R1 {
+                    2u8
+                } else {
+                    3u8
+                };
+                self.c.rm(0, 0x0F18, false, reg_op, x::at(ra, 0), false); // prefetchnta/t0/t1/t2 [ra]
+            }
             return true;
         }
         if s == SYS_CYCLES || s == SYS_XGETBV {

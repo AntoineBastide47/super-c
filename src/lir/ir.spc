@@ -1034,7 +1034,7 @@ pub(package) fn assign<T: Copy>(v: &mut Vector<T>, from: &Vector<T>)
 /// Whether `t` may write memory or order memory accesses: a store, a copy, a fill, an atomic or a fence,
 /// a call, inline assembly, a system operation, a vector operation or a variadic access.
 pub(package) const fn writes_memory(t: Inst) bool {
-    return WRITES_MEMORY[t.op as usize];
+    return WRITES_MEMORY[t.op as usize] && !(t.op == O_SYS && sys_is_prefetch(t.aux));
 }
 
 // `writes_memory` per operation; a byte indexes the 256 entries.
@@ -1257,6 +1257,9 @@ pub(package) const MEM_RANGE: u16 = 64;
 /// block, which never crosses a page (every target's pages hold a multiple of 64 bytes); those bytes read as
 /// any values (the LIR evaluator's: 0).
 pub(package) const MEM_BLOCK: u16 = 128;
+/// `O_LOAD` or `O_STORE`: non-temporal (streaming) cache hint (the text's `nt`): bypasses cache levels
+/// where the target supports it (x86-64 `movnti`/`movntdq`/`movntdqa`, arm64 paired `ldnp`/`stnp`).
+pub(package) const MEM_NONTEMPORAL: u16 = 0x1000;
 /// The greatest value load `t` (of type mask `m`) reads by its flags: 1 for a `bool`, `b` for a bounded
 /// one (MEM_RANGE); None for another instruction.
 pub(package) const fn load_bound(t: Inst, m: u64) Option<u64> {
@@ -1402,9 +1405,17 @@ pub(package) const SYS_CTXENTRY: u16 = 11;
 pub(package) const SYS_SVE: u16 = 12;
 /// i64: the EL0 read-only thread pointer register `tpidrro_el0` (arm64).
 pub(package) const SYS_TPIDRRO: u16 = 13;
-pub(package) const SYS_COUNT: u16 = 14;
+/// Software prefetch hints on pointer `a` (no result): read L1/L2/L3/NTA, or write L1 (`prefetchw`/`pstl1keep`).
+pub(package) const SYS_PREFETCH_R0: u16 = 14;
+pub(package) const SYS_PREFETCH_R1: u16 = 15;
+pub(package) const SYS_PREFETCH_R2: u16 = 16;
+pub(package) const SYS_PREFETCH_RNTA: u16 = 17;
+pub(package) const SYS_PREFETCH_W0: u16 = 18;
+/// Store fence for ordering non-temporal stores (`sfence` on x86-64, `dmb ishst` on arm64, no-op on wasm).
+pub(package) const SYS_SFENCE: u16 = 19;
+pub(package) const SYS_COUNT: u16 = 20;
 
-const SYS_NAMES: [(str<'static>, u8); 14] = [
+const SYS_NAMES: [(str<'static>, u8); 20] = [
     ("spin", 0),
     ("barrier", 0),
     ("keep", 1),
@@ -1419,7 +1430,26 @@ const SYS_NAMES: [(str<'static>, u8); 14] = [
     ("ctxentry", 0),
     ("sve", 0),
     ("tpidrro", 0),
+    ("prefetch_r0", 1),
+    ("prefetch_r1", 1),
+    ("prefetch_r2", 1),
+    ("prefetch_rnta", 1),
+    ("prefetch_w0", 1),
+    ("sfence", 0),
 ];
+
+/// Whether `O_SYS` operation `s` is a software prefetch hint (no observable memory read/write).
+@always_inline
+pub(package) const fn sys_is_prefetch(s: u16) bool {
+    return s >= SYS_PREFETCH_R0 && s <= SYS_PREFETCH_W0;
+}
+
+/// Whether `O_SYS` operation `s` is a lightweight single-instruction op that does not force a stack frame
+/// or clobber caller-saved registers.
+@always_inline
+pub(package) const fn sys_is_light(s: u16) bool {
+    return s == SYS_TPIDRRO || s >= SYS_PREFETCH_R0 && s <= SYS_SFENCE;
+}
 
 /// The text of `O_SYS` operation `s`.
 pub(package) const fn sys_name(s: u16) str<'static> {
@@ -1526,6 +1556,11 @@ pub(package) const BLOCK_RARE: u16 = BLOCK_COLD | BLOCK_UNLIKELY;
 /// The loop this block heads runs what an interleaved vector copy of it left (`lir::loops`): it vectorizes
 /// once more without interleaving (LLVM's epilogue vectorization), then is `BLOCK_NOVEC`; it unrolls not.
 pub(package) const BLOCK_EPI: u16 = 8;
+/// The loop this block heads was produced or visited by 2D cache blocking/tiling (`lir::loops`): do not
+/// tile or interchange it again.
+pub(package) const BLOCK_TILED: u16 = 16;
+/// The loop this block heads already carries inserted indirect software prefetches (`lir::loops`).
+pub(package) const BLOCK_PREFETCHED: u16 = 32;
 
 /// A stack slot: `size` bytes aligned to `1 << align_log2`.
 @derive(Eq)
@@ -2995,6 +3030,10 @@ pub(package) struct Package {
     /// (`target::table::Isa`): else `lir::opt` `lane0_access` makes a masked access of lane 0 alone the
     /// lane's scalar load or store.
     pub(package) lane_mem: bool,
+    /// Whether automatic software prefetch insertion for indirect gather/scatter loops is profitable on the
+    /// target (`lir::loops::prefetch_indirect`). Disabled on Apple Silicon Mach-O AArch64 (hardware DMP +
+    /// wide OoO window make per-iteration `prfm` net-slower) and wasm32 (no-op).
+    pub(package) sw_prefetch: bool,
     /// Bottom-up IPRA exact transitive register clobber mask per package symbol (`~0u64` when unknown),
     /// owning piece index, and piece SCC id for deterministic parallel DAG visibility.
     pub(package) ipra_clob: Vector<u64>,
@@ -3171,6 +3210,7 @@ extend Package {
             ret_regs: 16,
             c_ret_regs: 16,
             apairs: true,
+            sw_prefetch: true,
             sum_trees: true,
             lane_insert: true,
             vminnum: VMIN_EXACT,

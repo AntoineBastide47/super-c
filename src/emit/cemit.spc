@@ -777,8 +777,10 @@ extend CEmit {
             l.pkg.tail = (pk.cg & bman::CG_SIBLING_CALLS) != 0;
             l.strict = (pk.cg & bman::CG_STRICT_ALIASING) != 0;
             l.counts = (pk.cg & bman::CG_BLOCK_COUNTS) != 0;
+            l.branch_hints = (pk.cg & bman::CG_BRANCH_HINTS) != 0;
             l.relaxed_acquire = (pk.cg & bman::CG_RELAXED_ACQUIRE) != 0;
             l.rt_counts_mod = pk.rt_counts;
+            l.rt_branch_hints_mod = pk.rt_branch_hints;
             // A training run's counts guide the build (`lir::ir::profile_parse`).
             if let Some(path) = stdlib::get_env("SC_PROFILE_USE") {
                 switch loader::read_file(&path) {
@@ -854,6 +856,10 @@ extend CEmit {
             l.pkg.pairs = tgt::isa(pk.arch).pairs;
             l.pkg.align_loops = pk.opt > 0 && pk.opt != bman::OPT_S && pk.opt != bman::OPT_Z;
             l.pkg.fit_lines = l.pkg.align_loops && nat::obj_kind(pk.build_target) != nat::OBJ_MACHO;
+            l.pkg.sw_prefetch = (switch tgt::target_of(pk.build_target, pk.arch) {
+                Some(t) => t.sw_prefetch,
+                None => false,
+            });
             l.pkg.mask_bits = tgt::isa(pk.arch).mask_bits;
             l.pkg.cmp_bits = tgt::isa(pk.arch).cmp_bits;
             l.pkg.lane_insert = tgt::isa(pk.arch).lane_insert;
@@ -8894,8 +8900,18 @@ extend CEmit {
             if rv0.kind == ir::RV_INTRINSIC && rv0.c as u32 == ir::IN_ASM as u32 {
                 return self.emit_asm_stmt(o, b, &rv0);
             }
-            if rv0.kind == ir::RV_INTRINSIC && rv0.c == ir::IN_VOLATILE_STORE {
+            if rv0.kind == ir::RV_INTRINSIC && (rv0.c == ir::IN_VOLATILE_STORE || rv0.c == ir::IN_NT_STORE) {
                 return self.emit_volatile_store(o, b, &rv0);
+            }
+            if rv0.kind == ir::RV_INTRINSIC && (rv0.c == ir::IN_PREFETCH_READ || rv0.c == ir::IN_PREFETCH_WRITE) {
+                o.push_str("  __builtin_prefetch((const void *)(");
+                let ok = self.emit_operand(b, b.oper_arg(rv0.a as usize), o);
+                o.push_str(mbe::if_s(rv0.c == ir::IN_PREFETCH_READ, "), 0, 3);\n", "), 1, 3);\n"));
+                return ok;
+            }
+            if rv0.kind == ir::RV_INTRINSIC && rv0.c == ir::IN_SFENCE {
+                o.push_str("  __atomic_thread_fence(__ATOMIC_RELEASE);\n");
+                return true;
             }
             let sb = b.place(s.place).base as usize;
             let lf = if self.ml_lf.len() != 0 && b.place(s.place).proj_len == 0 {
@@ -18786,7 +18802,7 @@ extend CEmit {
                 );
                 return true;
             }
-            if k == ir::IN_VOLATILE_LOAD as u32 {
+            if k == ir::IN_VOLATILE_LOAD as u32 || k == ir::IN_NT_LOAD as u32 {
                 return self.volatile_lvalue(b, b.oper_arg(rv.a as usize), rv.target, true, dst);
             }
             if k == ir::IN_DECLASSIFY as u32 {

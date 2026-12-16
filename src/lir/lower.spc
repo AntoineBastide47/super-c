@@ -38,6 +38,8 @@ const SIMD_LV: str = "__sc_simd_lv";
 // The prefix of a body's counter symbol under `counts`, before the body's own name: no symbol a source
 // names holds the dot.
 const COUNTER_PREFIX: str = "__sc_bc.";
+// The prefix of a `likely`/`unlikely` site's counter symbol under `branch_hints`.
+const BH_PREFIX: str = "__sc_bh.";
 
 // A block a profile shows running at most once per this many entries of its function is unlikely
 // (`Lower::profile_blocks`).
@@ -200,10 +202,14 @@ pub(package) struct Lower {
     /// Each body counts the executions of each of its Core IR blocks (`-fblock-counts`): `ctr`,
     /// `count_block`.
     pub(package) counts: bool,
+    /// Each `likely`/`unlikely` hint counts runtime hits and misses (`-fbranch-hint-check`).
+    pub(package) branch_hints: bool,
     /// Upgrade Relaxed atomic loads (and CAS failure loads) to Acquire (`-frelaxed-acquire` / `-fno-weak-relaxed-atomics`).
     pub(package) relaxed_acquire: bool,
     /// Module id of `std::rt::counts` (-1 when absent): skipped by `count_block` so the runtime never counts itself.
     pub(package) rt_counts_mod: i32,
+    /// Module id of `std::rt::branch_hints` (-1 when absent): skipped by branch-hint instrumentation.
+    pub(package) rt_branch_hints_mod: i32,
     /// The training runs' block counts by function (`SC_PROFILE_USE`, `profile_parse`): a block they never
     /// entered, of a function that ran, is unlikely (`profile_blocks`).
     pub(package) prof: Map<u64, Vector<u64>>,
@@ -297,6 +303,9 @@ pub(package) struct Lower {
     lent: bool, // it holds a cache set `swap_caches` gave it, to give back at the next call
     rep_fn: String, // current function symbol name for `--opt-report`
     rep_batch: Vector<optr::Entry>,
+    bh_fn: String, // current function symbol name for `-fbranch-hint-check`
+    bh_seq: u32, // per-function ordinal of `likely`/`unlikely` sites
+    bh_skip: bool, // true inside `std::rt::branch_hints` and internal helpers
     // Reused scratch for `ref_sig` (avoids per-symbol Body/Map/Vector allocations).
     rs_pts: Vector<TypeId>,
     rs_rts: Vector<TypeId>,
@@ -312,6 +321,7 @@ extend Lower {
             pkg: Package::new(ptr_bytes),
             wrap: wrap,
             rt_counts_mod: -1,
+            rt_branch_hints_mod: -1,
             ctr: NONE,
             dump: stdlib::get_env("SC_LIR_DUMP").unwrap_or(String::new()),
             b: Body::new(),
@@ -2105,6 +2115,37 @@ extend Lower {
         return true;
     }
 
+    // IN_NT_STORE(p, v): `v` written where `p` points with a non-temporal hint.
+    fn nt_store(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rv: irc::Rvalue) bool {
+        let vop = b.oper_arg((rv.a + 1) as usize);
+        let mut vi = TyI { cls: 0 };
+        if !self.ty(c, b.module, Lower::op_ty(b, vop), &mut vi) {
+            return false;
+        }
+        if vi.cls == VC_ZST {
+            return true;
+        }
+        let a = self.operand(c, b, b.oper_arg(rv.a as usize));
+        if a == VNONE {
+            return false;
+        }
+        if vi.cls == VC_MEM {
+            let src = self.operand_addr(c, b, vop, vi);
+            if src == VNONE {
+                return false;
+            }
+            self.memcpy(a, src, vi.size);
+            return true;
+        }
+        let v = self.operand(c, b, vop);
+        if v == VNONE {
+            return false;
+        }
+        let al = log2(type_align(vi.mty, self.pkg.ptr_bytes)) as u16;
+        let _ = self.inst(O_STORE, T_NONE, al | MEM_NONTEMPORAL, a, v, 0);
+        return true;
+    }
+
     fn memcpy(self: &mut Self, dst: Value, src: Value, n: u32) {
         if n == 0 || dst == src {
             return;
@@ -2432,6 +2473,14 @@ extend Lower {
             self.rep_fn.clear();
             self.rep_fn.push_str(name);
             self.rep_batch.truncate(0);
+        }
+        if self.branch_hints {
+            self.bh_fn.clear();
+            self.bh_fn.push_str(name);
+            self.bh_seq = 0;
+            self.bh_skip = b.module as i32 == self.rt_branch_hints_mod || name.starts_with("__sc_bh_");
+        } else {
+            self.bh_skip = true;
         }
         let ok = self.body_i(c, b, name, cm, cnode, noret);
         if rep != null && unsafe (*rep).on {
@@ -6862,13 +6911,14 @@ extend Lower {
             }
             return self.zero_here(ti.mty);
         }
-        if k == irc::IN_VOLATILE_LOAD {
+        if k == irc::IN_VOLATILE_LOAD || k == irc::IN_NT_LOAD {
             let a = self.operand(c, b, b.oper_arg(rv.a as usize));
             if a == VNONE {
                 return VNONE;
             }
             let al = log2(type_align(ti.mty, self.pkg.ptr_bytes)) as u16;
-            return self.inst(O_LOAD, ti.mty, al | MEM_VOLATILE, a, VNONE, 0);
+            let fl = ast::pick(k == irc::IN_VOLATILE_LOAD, MEM_VOLATILE, MEM_NONTEMPORAL);
+            return self.inst(O_LOAD, ti.mty, al | fl, a, VNONE, 0);
         }
         if k == irc::IN_DECLASSIFY {
             let x = self.operand(c, b, b.oper_arg(rv.a as usize));
@@ -7005,7 +7055,11 @@ extend Lower {
             return self.int_to(v[1], ti.mty, false);
         }
         if k == irc::IN_LIKELY || k == irc::IN_UNLIKELY {
-            self.hints.push(v[0] as u64 << 1 | (k == irc::IN_LIKELY) as u64);
+            let is_likely = k == irc::IN_LIKELY;
+            self.hints.push(v[0] as u64 << 1 | is_likely as u64);
+            if self.branch_hints && !self.bh_skip {
+                self.record_branch_hint(c, v[0], is_likely);
+            }
             return v[0];
         }
         if k == irc::IN_RETURN_ADDRESS {
@@ -7343,12 +7397,16 @@ extend Lower {
             self.memset0(dst, ti.size);
             return true;
         }
-        if rv.kind == irc::RV_INTRINSIC && rv.c == irc::IN_VOLATILE_LOAD {
+        if rv.kind == irc::RV_INTRINSIC && (rv.c == irc::IN_VOLATILE_LOAD || rv.c == irc::IN_NT_LOAD) {
             let a = self.operand(c, b, b.oper_arg(rv.a as usize));
             if a == VNONE {
                 return false;
             }
-            self.volatile_copy(dst, a, ti, true);
+            if rv.c == irc::IN_VOLATILE_LOAD {
+                self.volatile_copy(dst, a, ti, true);
+            } else {
+                self.memcpy(dst, a, ti.size);
+            }
             return true;
         }
         if rv.kind == irc::RV_INTRINSIC && rv.c == irc::IN_TYPE_NAME {
@@ -8431,6 +8489,22 @@ extend Lower {
             }
             if rv.c == irc::IN_VOLATILE_STORE {
                 return self.volatile_store(c, b, rv);
+            }
+            if rv.c == irc::IN_NT_STORE {
+                return self.nt_store(c, b, rv);
+            }
+            if rv.c == irc::IN_PREFETCH_READ || rv.c == irc::IN_PREFETCH_WRITE {
+                let a = self.operand(c, b, b.oper_arg(rv.a as usize));
+                if a == VNONE {
+                    return false;
+                }
+                let op = ast::pick(rv.c == irc::IN_PREFETCH_READ, SYS_PREFETCH_R0, SYS_PREFETCH_W0);
+                let _ = self.inst(O_SYS, T_NONE, op, a, VNONE, VNONE);
+                return true;
+            }
+            if rv.c == irc::IN_SFENCE {
+                let _ = self.inst(O_SYS, T_NONE, SYS_SFENCE, VNONE, VNONE, VNONE);
+                return true;
             }
             if rv.c == irc::IN_ASM {
                 return self.asm_stmt(c, b, rv);
@@ -10008,6 +10082,12 @@ extend Lower {
             "ctx_swap" => SYS_CTXSWAP,
             "ctx_entry" => SYS_CTXENTRY,
             "tpidrro" => SYS_TPIDRRO,
+            "prefetch_r0" => SYS_PREFETCH_R0,
+            "prefetch_r1" => SYS_PREFETCH_R1,
+            "prefetch_r2" => SYS_PREFETCH_R2,
+            "prefetch_rnta" => SYS_PREFETCH_RNTA,
+            "prefetch_w0" => SYS_PREFETCH_W0,
+            "sfence" => SYS_SFENCE,
             _ => SYS_COUNT,
         };
         if code == SYS_COUNT || a.len() != sys_arity(code) as usize {
@@ -14350,6 +14430,194 @@ extend Lower {
         }
     }
 
+    // Instrument one `likely`/`unlikely` call with a relaxed atomic increment on its `[hit, miss]` pair.
+    fn record_branch_hint(self: &mut Self, c: &mut cbe::CEmit, cond: Value, is_likely: bool) {
+        let seq = self.bh_seq;
+        self.bh_seq += 1;
+        let line = if self.loc as usize < self.b.lines.len() {
+            self.b.lines[self.loc as usize].line
+        } else {
+            0u32
+        };
+        let file = Lower::p(c).modules.at(self.m as usize).file.as_str();
+        let kind = if is_likely {
+            "L"
+        } else {
+            "U"
+        };
+        let sym_name = format("{}{}\t{}\t{}\t{}\t{}", BH_PREFIX, self.bh_fn.as_str(), seq, kind, line, file);
+        let sym = self.pkg.symbol(&sym_name, SK_DATA);
+        if self.pkg.syms[sym as usize].def == NONE {
+            let nb: []u8 = [];
+            let nr: []Reloc = [];
+            let _ = self.pkg.add_data(sym, 16, 3, false, nb, nr);
+            self.pend.push(sym);
+        }
+        let nz = self.icmp(C_NE, cond, self.iconst(T_I8, 0));
+        let miss = if is_likely {
+            self.arith(O_XOR, nz, self.iconst(T_I8, 1))
+        } else {
+            nz
+        };
+        let base = self.symaddr(&sym_name, SK_DATA);
+        let idx = self.int_to(miss, self.ptr_int(), false);
+        let slot = self.inst(O_PTRADD, T_PTR, 8, base, idx, 0);
+        let one = self.iconst(T_I64, 1);
+        let _ = self.inst(O_ARMW, T_I64, MO_RELAXED | RMW_ADD << 4, slot, one, 0);
+    }
+
+    /// Pack all `-fbranch-hint-check` site counters into `__sc_bhr.counts`, rewrite every site `O_SYMADDR`
+    /// to its byte offset inside `__sc_bhr.counts`, emit `__sc_bhr.entries` + `__sc_bhr.strings`, and
+    /// define `__sc_bh_table`, `__sc_bh_len`, and `__sc_bh_counts` in `unit`.
+    pub(package) fn branch_hint_registry(self: &mut Self, unit: u32, file: str) {
+        let mut sites = Vector::<(String, u32)>::new();
+        for s in 0..self.pkg.syms.len() {
+            let y = self.pkg.syms[s];
+            let nm = self.pkg.spell(y.name);
+            if y.kind == SK_DATA && y.def != NONE && nm.starts_with(BH_PREFIX) {
+                sites.push((String::from_str(nm.slice(BH_PREFIX.len(), nm.len())), s as u32));
+            }
+        }
+        sites.sort_by(|a: &(String, u32), b: &(String, u32)| a.0.cmp(&b.0));
+        let pb = self.pkg.ptr_bytes;
+        let mut strings = Vector::<u8>::new();
+        let mut init = Vector::<u8>::new();
+        let mut relocs = Vector::<Reloc>::new();
+        // Entry layout: { file: *const u8, file_len: usize, func: *const u8, func_len: usize, line: usize, expect_true: usize }.
+        init.resize_default(sites.len() * 6 * pb as usize);
+        let ss = self.pkg.symbol("__sc_bhr.strings", SK_DATA);
+        let mut sym_off = Vector::<u32>::new();
+        sym_off.assign_fill(self.pkg.syms.len(), NONE);
+        for k in 0..sites.len() {
+            let e = k as u32 * 6 * pb;
+            let raw = sites[k].0.as_str();
+            let cs = sites[k].1;
+            sym_off.set(cs as usize, k as u32 * 16);
+            // Parse `<func>\t<seq>\t<L|U>\t<line>\t<file>`.
+            let mut tabs: [usize; 4] = [0; 4];
+            let mut nt: usize = 0;
+            for i in 0..raw.len() {
+                if raw.byte_at(i) == b'\t' && nt < 4 {
+                    tabs[nt] = i;
+                    nt += 1;
+                }
+            }
+            let func_s = if nt >= 1 {
+                raw.slice(0, tabs[0])
+            } else {
+                raw
+            };
+            let kind_s = if nt >= 3 {
+                raw.slice(tabs[1] + 1, tabs[2])
+            } else {
+                "L"
+            };
+            let line_s = if nt >= 4 {
+                raw.slice(tabs[2] + 1, tabs[3])
+            } else {
+                "0"
+            };
+            let file_s = if nt >= 4 {
+                raw.slice(tabs[3] + 1, raw.len())
+            } else {
+                ""
+            };
+            let expect_true: u64 = if kind_s == "L" {
+                1
+            } else {
+                0
+            };
+            let mut line_num: u64 = 0;
+            for i in 0..line_s.len() {
+                let ch = line_s.byte_at(i);
+                if ch >= b'0' && ch <= b'9' {
+                    line_num = line_num * 10 + (ch - b'0') as u64;
+                }
+            }
+            let file_off = strings.len() as i64;
+            for j in 0..file_s.len() {
+                strings.push(file_s.byte_at(j));
+            }
+            let func_off = strings.len() as i64;
+            for j in 0..func_s.len() {
+                strings.push(func_s.byte_at(j));
+            }
+            relocs.push(Reloc { offset: e, sym: ss, addend: file_off });
+            relocs.push(Reloc { offset: e + 2 * pb, sym: ss, addend: func_off });
+            for j in 0..pb {
+                init.set((e + pb + j) as usize, (file_s.len() as u64 >> (8 * j) as u64) as u8);
+                init.set((e + 3 * pb + j) as usize, (func_s.len() as u64 >> (8 * j) as u64) as u8);
+                init.set((e + 4 * pb + j) as usize, (line_num >> (8 * j) as u64) as u8);
+                init.set((e + 5 * pb + j) as usize, (expect_true >> (8 * j) as u64) as u8);
+            }
+        }
+        let cnt_sym = self.pkg.symbol("__sc_bhr.counts", SK_DATA);
+        let empty_b: []u8 = [];
+        let nr: []Reloc = [];
+        let _ = self.pkg.add_data(cnt_sym, (sites.len() as u32 * 16).max(16), 3, false, empty_b, nr);
+        // Rewrite every site `O_SYMADDR` to `__sc_bhr.counts` + its assigned byte offset.
+        let mut q_off = Vector::<u32>::new();
+        for bi in 0..self.pkg.bodies.len() {
+            let b = self.pkg.bodies.index_mut(bi);
+            let mut has = false;
+            for q in 0..b.syms.len() {
+                let sy = b.syms[q] as usize;
+                if sy < sym_off.len() && sym_off[sy] != NONE {
+                    has = true;
+                    break;
+                }
+            }
+            if !has {
+                continue;
+            }
+            q_off.truncate(0);
+            for q in 0..b.syms.len() {
+                let sy = b.syms[q] as usize;
+                let off = if sy < sym_off.len() {
+                    sym_off[sy]
+                } else {
+                    NONE
+                };
+                q_off.push(off);
+                if off != NONE {
+                    b.syms.set(q, cnt_sym);
+                }
+            }
+            for i in 0..b.insts.len() {
+                let t = b.insts[i];
+                if t.op == O_SYMADDR && q_off[t.a as usize] != NONE {
+                    b.insts.set(
+                        i,
+                        Inst { op: O_SYMADDR, ty: T_PTR, aux: 0, a: t.a, b: q_off[t.a as usize] + t.b, c: VNONE },
+                    );
+                }
+            }
+        }
+        for k in 0..sites.len() {
+            let cs = sites[k].1 as usize;
+            self.pkg.syms.index_mut(cs).def = NONE;
+            self.pkg.syms.index_mut(cs).own = false;
+        }
+        let _ = self.pkg.add_data(ss, (strings.len() as u32).max(1), 0, true, strings[0..strings.len()], nr);
+        let ts = self.pkg.symbol("__sc_bhr.entries", SK_DATA);
+        let _ = self.pkg.add_data(
+            ts,
+            (init.len() as u32).max(pb),
+            log2(pb) as u8,
+            false,
+            init[0..init.len()],
+            relocs[0..relocs.len()],
+        );
+        for s in [ss, ts, cnt_sym] {
+            self.pkg.syms.index_mut(s as usize).unit = unit;
+            self.pkg.syms.index_mut(s as usize).own = true;
+        }
+        let fid = self.pkg.add_file(file);
+        self.reg_fn(unit, fid, "__sc_bh_table", "__sc_bhr.entries", 0);
+        self.reg_fn(unit, fid, "__sc_bh_len", "", sites.len() as u64);
+        self.reg_fn(unit, fid, "__sc_bh_counts", "__sc_bhr.counts", 0);
+    }
+
     // A function of `count_registry` in unit `unit`: `name()` returns the address of `sym` (when non-empty) or `n`.
     fn reg_fn(self: &mut Self, unit: u32, fid: u32, name: str, sym: str, n: u64) {
         self.nbodies += 1;
@@ -14446,6 +14714,13 @@ extend Lower {
             let not: []u32 = [];
             let _ = self.call_sym("__sc_bc_init", noa, not, T_NONE);
             let f = self.symaddr("__sc_bc_dump", SK_FUNC);
+            let fa: []Value = [f];
+            let ft: []u32 = [T_PTR as u32];
+            let _ = self.call_sym("atexit", fa, ft, T_I32);
+        }
+        // A `-fbranch-hint-check` program dumps its `likely`/`unlikely` accuracy report at exit.
+        if self.branch_hints {
+            let f = self.symaddr("__sc_bh_dump", SK_FUNC);
             let fa: []Value = [f];
             let ft: []u32 = [T_PTR as u32];
             let _ = self.call_sym("atexit", fa, ft, T_I32);

@@ -59,6 +59,7 @@ import lir::loops as lu;
 import lir::hold as lhold;
 import lir::ocache as oc;
 import utils::opt_report as optr;
+import utils::layout_report as layrep;
 import target::native as nat;
 import codegen::place as cpl;
 import bindgen::bindgen as bg;
@@ -6458,6 +6459,18 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
             let km = p.rt_counts as usize;
             l.deref_mut().count_registry(km as u32, &p.modules.at(km).file);
+            o.lir = Some(l);
+        }
+    }
+    // A `-fbranch-hint-check` build's registry of its `likely`/`unlikely` sites, once every body is lowered.
+    if (p.cg & bman::CG_BRANCH_HINTS) != 0 && p.ok {
+        if !p.native || p.rt_branch_hints < 0 || o.lir.is_none() {
+            eprintln("error: -fbranch-hint-check needs a native build with std's `rt/branch_hints.spc`");
+            p.ok = false;
+        } else {
+            let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
+            let bm = p.rt_branch_hints as usize;
+            l.deref_mut().branch_hint_registry(bm as u32, &p.modules.at(bm).file);
             o.lir = Some(l);
         }
     }
@@ -20313,6 +20326,9 @@ pub(package) fn run_package(
     } else {
         null
     };
+    if p.ok && p.layout_report.len() != 0 && !layrep::write(p, &p.layout_report) {
+        p.ok = false;
+    }
     cemit_package(p, testing, &plan, live.as_ptr(), target, &mut co, &mut irkeep);
     syntax_done(p, testing, &wms, &mut co);
     lir_stage(p, &mut co);

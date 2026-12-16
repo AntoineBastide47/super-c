@@ -1,12 +1,22 @@
 // NUMA-aware topology queries, node-local allocation, thread pinning, and parallel first-touch memory ops.
 
 import string as cstring;
+import std::mem::ptr as mptr;
+import std::mem::volatile as vol;
 import std::parallel::data as pdata;
 import std::platform::numa as pnuma;
 
 // Chunk size for parallel copy/fill: 64 KiB ensures every worker touches distinct OS pages (4 KiB / 16 KiB)
 // for NUMA first-touch locality without false sharing.
 const PAR_CHUNK_BYTES: usize = 65536;
+// Above 512 KiB on discrete-memory / multi-socket NUMA platforms, stream via `write_nontemporal` + `sfence`
+// to avoid RFO cache-line reads. On Apple Silicon (`macos | ios`), unified-memory `memcpy`/`memset`
+// (`stp` + `dc zva`) outperforms `stnp`.
+const NT_STREAM_THRESHOLD: usize = 524288;
+@platform(macos | ios)
+const NT_STREAM_AUTO: bool = false;
+@platform(linux | android | windows | wasm)
+const NT_STREAM_AUTO: bool = true;
 
 /// Number of online NUMA nodes (always at least 1; 1 on UMA platforms).
 pub fn node_count() usize {
@@ -132,7 +142,95 @@ struct RawFillCtx {
 unsafe extend RawFillCtx as Send {}
 unsafe extend RawFillCtx as Sync {}
 
+// Stream `len` bytes from `src` to `dst` using 64-byte unrolled paired non-temporal stores (`stnp`/`movnti`) + `sfence`.
+unsafe const fn stream_copy_chunk(dst: *mut u8, src: *const u8, len: usize) {
+    let mut i: usize = 0;
+    let mis = dst as usize & 15;
+    if mis != 0 {
+        let head = 16 - mis;
+        let n = if head < len {
+            head
+        } else {
+            len
+        };
+        let _ = unsafe cstring::memcpy(dst, src, n);
+        i = n;
+    }
+    while len - i >= 64 {
+        let s0 = unsafe mptr::read_unaligned::<u64>(src + i);
+        let s1 = unsafe mptr::read_unaligned::<u64>(src + i + 8);
+        let s2 = unsafe mptr::read_unaligned::<u64>(src + i + 16);
+        let s3 = unsafe mptr::read_unaligned::<u64>(src + i + 24);
+        let s4 = unsafe mptr::read_unaligned::<u64>(src + i + 32);
+        let s5 = unsafe mptr::read_unaligned::<u64>(src + i + 40);
+        let s6 = unsafe mptr::read_unaligned::<u64>(src + i + 48);
+        let s7 = unsafe mptr::read_unaligned::<u64>(src + i + 56);
+        let dp = (dst + i) as *mut u64;
+        unsafe vol::write_nontemporal(dp, s0);
+        unsafe vol::write_nontemporal(dp + 1, s1);
+        unsafe vol::write_nontemporal(dp + 2, s2);
+        unsafe vol::write_nontemporal(dp + 3, s3);
+        unsafe vol::write_nontemporal(dp + 4, s4);
+        unsafe vol::write_nontemporal(dp + 5, s5);
+        unsafe vol::write_nontemporal(dp + 6, s6);
+        unsafe vol::write_nontemporal(dp + 7, s7);
+        i += 64;
+    }
+    while len - i >= 16 {
+        let a = unsafe mptr::read_unaligned::<u64>(src + i);
+        let b = unsafe mptr::read_unaligned::<u64>(src + i + 8);
+        let dp = (dst + i) as *mut u64;
+        unsafe vol::write_nontemporal(dp, a);
+        unsafe vol::write_nontemporal(dp + 1, b);
+        i += 16;
+    }
+    if i < len {
+        let _ = unsafe cstring::memcpy(dst + i, src + i, len - i);
+    }
+    vol::sfence();
+}
+
+// Stream `len` bytes of `val` into `dst` using 64-byte unrolled paired non-temporal stores (`stnp`/`movnti`) + `sfence`.
+unsafe const fn stream_fill_chunk(dst: *mut u8, val: u8, len: usize) {
+    let mut i: usize = 0;
+    let mis = dst as usize & 15;
+    if mis != 0 {
+        let head = 16 - mis;
+        let n = if head < len {
+            head
+        } else {
+            len
+        };
+        let _ = unsafe cstring::memset(dst, val, n);
+        i = n;
+    }
+    let word = val as u64 * 0x0101010101010101u64;
+    while len - i >= 64 {
+        let dp = (dst + i) as *mut u64;
+        unsafe vol::write_nontemporal(dp, word);
+        unsafe vol::write_nontemporal(dp + 1, word);
+        unsafe vol::write_nontemporal(dp + 2, word);
+        unsafe vol::write_nontemporal(dp + 3, word);
+        unsafe vol::write_nontemporal(dp + 4, word);
+        unsafe vol::write_nontemporal(dp + 5, word);
+        unsafe vol::write_nontemporal(dp + 6, word);
+        unsafe vol::write_nontemporal(dp + 7, word);
+        i += 64;
+    }
+    while len - i >= 16 {
+        let dp = (dst + i) as *mut u64;
+        unsafe vol::write_nontemporal(dp, word);
+        unsafe vol::write_nontemporal(dp + 1, word);
+        i += 16;
+    }
+    if i < len {
+        let _ = unsafe cstring::memset(dst + i, val, len - i);
+    }
+    vol::sfence();
+}
+
 /// Copy `src` into `dst` in parallel across page-aligned 64 KiB chunks for NUMA first-touch bandwidth.
+/// Uses non-temporal streaming stores when `src.len() >= 512 KiB` to avoid cache pollution.
 /// Panics if `dst.len() != src.len()`.
 pub fn copy_parallel(dst: []mut u8, src: []u8) {
     assert(dst.len() == src.len(), "numa::copy_parallel: length mismatch");
@@ -146,6 +244,7 @@ pub fn copy_parallel(dst: []mut u8, src: []u8) {
         }
         return;
     }
+    let stream = NT_STREAM_AUTO && total >= NT_STREAM_THRESHOLD;
     let nchunks = (total + PAR_CHUNK_BYTES - 1) / PAR_CHUNK_BYTES;
     let ctx = RawCopyCtx { dst: dst.ptr, src: src.ptr, total: total };
     pdata::range(
@@ -158,14 +257,19 @@ pub fn copy_parallel(dst: []mut u8, src: []u8) {
             } else {
                 PAR_CHUNK_BYTES
             };
-            unsafe {
-                let _ = cstring::memcpy(ctx.dst + off, ctx.src + off, len);
+            if stream {
+                unsafe stream_copy_chunk(ctx.dst + off, ctx.src + off, len);
+            } else {
+                unsafe {
+                    let _ = cstring::memcpy(ctx.dst + off, ctx.src + off, len);
+                }
             }
         },
     );
 }
 
 /// Fill `dst` with `val` in parallel across page-aligned 64 KiB chunks for NUMA first-touch placement.
+/// Uses non-temporal streaming stores when `dst.len() >= 512 KiB` to avoid cache pollution.
 pub fn fill_parallel(dst: []mut u8, val: u8) {
     let total = dst.len();
     if total == 0 {
@@ -177,6 +281,7 @@ pub fn fill_parallel(dst: []mut u8, val: u8) {
         }
         return;
     }
+    let stream = NT_STREAM_AUTO && total >= NT_STREAM_THRESHOLD;
     let nchunks = (total + PAR_CHUNK_BYTES - 1) / PAR_CHUNK_BYTES;
     let ctx = RawFillCtx { dst: dst.ptr, total: total, val: val };
     pdata::range(
@@ -189,8 +294,12 @@ pub fn fill_parallel(dst: []mut u8, val: u8) {
             } else {
                 PAR_CHUNK_BYTES
             };
-            unsafe {
-                let _ = cstring::memset(ctx.dst + off, ctx.val, len);
+            if stream {
+                unsafe stream_fill_chunk(ctx.dst + off, ctx.val, len);
+            } else {
+                unsafe {
+                    let _ = cstring::memset(ctx.dst + off, ctx.val, len);
+                }
             }
         },
     );

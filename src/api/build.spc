@@ -457,6 +457,7 @@ const fn context<'a>(m: &mf::Manifest, req: &'a Request) bsys::BuildCtx<'a> {
         simd_dispatch: "",
         sysroot: "",
         opt_report: "",
+        layout_report: "",
     };
 }
 

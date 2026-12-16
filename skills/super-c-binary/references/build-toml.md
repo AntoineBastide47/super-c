@@ -101,6 +101,7 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` ali
 | `prove` | 0..z | Static contract/pattern-type prover (`-fno-prove` skips proofs and checks pattern types at runtime) |
 | `contract-checks` | off | Emit runtime assertions for program-module contracts (off = zero codegen impact) |
 | `block-counts` | off | Native block execution counters written to `$SC_BLOCK_COUNTS` / `$SC_BLOCK_PROFILE` (for `SC_PROFILE_USE`) |
+| `branch-hint-check` | off | Native `likely()`/`unlikely()` hit/miss verifier written as sorted JSONL at exit to `$SC_BRANCH_HINTS` (default stderr) |
 | `relaxed-acquire` | off | Upgrade `MemoryOrder::Relaxed` loads and CAS failure orders to `Acquire` (C header + LIR); alias `-fno-weak-relaxed-atomics` |
 
 ## Build Cache, Proofs, and Wasm C Library
@@ -153,6 +154,7 @@ build-level) -> `--target-feature=L` (`+name`/`-name`) -> implication closure.
 | `--target=T`, `--arch=A`, `--sysroot=DIR` | Cross target (`windows`/`macos`/`linux`/`ios`/`android`/`wasm`), arch (`x86_64`/`aarch64`/`wasm32`), C sysroot |
 | `--emit-c` | Write C tree (`__units`, `__cflags`, `__ldflags`) and skip native compile/link |
 | `--opt-report[=PATH]` | Write deterministic JSONL optimization report (vectorize, inline, bounds checks) to `PATH` (default/`-`: stderr); compiled bytes stay unchanged |
+| `--layout-report[=PATH]` | Write deterministic JSONL struct layout report (size, alignment, holes, 64 B/128 B cache lines, field offsets) to `PATH` (default/`-`: stderr); compiled bytes stay unchanged |
 | `--target-feature=L`, `--target-cpu=L` | CPU feature list / x86_64 level |
 | `--simd-width=256\|512`, `--simd-dispatch=L\|off` | AVX-512 width / runtime vector+scalar dispatch levels |
 | `--bootstrap-tags` | Accept unknown attributes, std `@intrinsic`s, and `build.toml` keys (older compiler building newer source) |

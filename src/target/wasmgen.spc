@@ -2347,7 +2347,7 @@ extend Gen {
         if op == O_SYS {
             // wasm has no spin instruction; the barriers emit nothing. Its other operations are other
             // processors'.
-            if t.aux == SYS_SPIN || t.aux == SYS_BARRIER || t.aux == SYS_KEEP {
+            if t.aux == SYS_SPIN || t.aux == SYS_BARRIER || t.aux == SYS_KEEP || sys_is_prefetch(t.aux) || t.aux == SYS_SFENCE {
                 return true;
             }
             return self.refuse("a system operation of another processor");

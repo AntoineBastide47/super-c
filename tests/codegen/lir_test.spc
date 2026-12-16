@@ -492,6 +492,12 @@ fn @swap
   naked
   sig (ptr, ptr) -> void
 b0(v0: ptr, v1: ptr):
+  sys.prefetch_r0 v0
+  sys.prefetch_r1 v0
+  sys.prefetch_r2 v0
+  sys.prefetch_rnta v0
+  sys.prefetch_w0 v1
+  sys.sfence
   sys.ctxswap v0, v1
   ret
 fn @entry

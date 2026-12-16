@@ -130,6 +130,9 @@ pub(package) const fn super_rt_h() str<'static> {
 #endif
 /* The language's char is unsigned: every compile of the generated tree passes -funsigned-char. */
 _Static_assert(CHAR_MIN == 0, "super-c: compile the generated C with -funsigned-char");
+#if !defined(__GNUC__) && !defined(__clang__)
+#define __builtin_prefetch(p, rw, loc) ((void)(p))
+#endif
 /* wasm's C library (std/rt/libc.spc) cannot define the standard streams and the clocks, which its
    headers declare as `const` objects: the stream names reach them through its `sc_stdio_stream`, and a
    clock is its WASI clock id plus one, which its `clock_gettime` reads. */

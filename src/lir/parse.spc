@@ -972,6 +972,8 @@ extend<'a> Parser<'a> {
         let unlikely = self.keyword("unlikely");
         let novec = self.keyword("novec");
         let epi = self.keyword("epi");
+        let tiled = self.keyword("tiled");
+        let prefetched = self.keyword("prefetched");
         let mut loc = Loc { file: 0, line: 0, col: 0 };
         if !self.line_end_loc(&mut loc) {
             return false;
@@ -991,6 +993,12 @@ extend<'a> Parser<'a> {
         }
         if epi {
             self.body.blocks.index_mut(blk as usize).flags |= BLOCK_EPI;
+        }
+        if tiled {
+            self.body.blocks.index_mut(blk as usize).flags |= BLOCK_TILED;
+        }
+        if prefetched {
+            self.body.blocks.index_mut(blk as usize).flags |= BLOCK_PREFETCHED;
         }
         self.body.begin(blk);
         for j in 0..nums.len() {
@@ -1539,6 +1547,9 @@ extend<'a> Parser<'a> {
                 return self.fail("an alignment is 0 to 15");
             }
             t.aux = al as u16 | ast::pick(self.keyword("volatile"), MEM_VOLATILE, 0);
+            if self.keyword("nt") {
+                t.aux |= MEM_NONTEMPORAL;
+            }
             if self.keyword("tbaa") {
                 let mut tg: u32 = 0;
                 if !self.uint(&mut tg) || tg >= TBAA_TAGS as u32 {

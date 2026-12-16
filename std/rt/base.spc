@@ -1317,6 +1317,34 @@ const MADV_FREE_REUSABLE: i32 = 7;
 const MADV_FREE_REUSE: i32 = 8;
 @platform(linux | android)
 const MADV_DONTNEED: i32 = 4;
+@platform(linux | android)
+const MADV_HUGEPAGE: i32 = 14;
+@platform(linux | android)
+const THP_SIZE: usize = 2097152;
+@platform(linux | android)
+const THP_MASK: usize = THP_SIZE - 1;
+@platform(linux | android)
+static mut THP_STATE: i32 = 0; // 0 = unknown, 1 = enabled, -1 = disabled (`SC_NO_THP=1`)
+
+@platform(linux | android)
+fn thp_enabled() bool {
+    let s = unsafe atomic_load_i32(&mut THP_STATE, RELAXED);
+    if s != 0 {
+        return s > 0;
+    }
+    let v = unsafe c_getenv("SC_NO_THP");
+    let on = v == null || unsafe *v == '\0' || unsafe *v == '0';
+    unsafe atomic_store_i32(
+        &mut THP_STATE,
+        if on {
+            1
+        } else {
+            -1
+        },
+        RELAXED,
+    );
+    return on;
+}
 
 // Declared by the headers only above the build's strict POSIX level, so madvise carries its own prototype.
 @platform(macos | ios | linux | android)
@@ -2836,7 +2864,7 @@ fn slab_meta_alloc(sz: usize) *mut void {
 
 // ---- OS virtual memory for 4 MiB arenas and 64 KiB slabs ----
 
-@platform(macos | ios | linux | android)
+@platform(macos | ios)
 fn slab_os_reserve_arena() *mut u8 {
     let raw = unsafe mmap(null, ARENA_SIZE + SLAB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if raw as isize == -1 {
@@ -2851,6 +2879,35 @@ fn slab_os_reserve_arena() *mut u8 {
     let tail = SLAB_SIZE - head;
     if tail != 0 {
         unsafe munmap(addr_mut::<void>(base + ARENA_SIZE), tail);
+    }
+    return addr_mut::<u8>(base);
+}
+
+@platform(linux | android)
+fn slab_os_reserve_arena() *mut u8 {
+    let use_thp = thp_enabled();
+    let pad = if use_thp {
+        THP_SIZE
+    } else {
+        SLAB_SIZE
+    };
+    let mask = pad - 1;
+    let raw = unsafe mmap(null, ARENA_SIZE + pad, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if raw as isize == -1 {
+        return null;
+    }
+    let addr = raw as usize;
+    let base = addr + mask & ~mask;
+    let head = base - addr;
+    if head != 0 {
+        unsafe munmap(raw, head);
+    }
+    let tail = pad - head;
+    if tail != 0 {
+        unsafe munmap(addr_mut::<void>(base + ARENA_SIZE), tail);
+    }
+    if use_thp {
+        let _ = unsafe madvise(addr_mut::<void>(base), ARENA_SIZE, MADV_HUGEPAGE);
     }
     return addr_mut::<u8>(base);
 }
@@ -4482,7 +4539,7 @@ static mut LARGE_LEN: usize = 0;
 @platform(macos | ios | linux | android | windows)
 static mut LARGE_TOMB: usize = 0;
 
-@platform(macos | ios | linux | android)
+@platform(macos | ios)
 fn large_os_alloc(map_len: usize, align: usize) *mut void {
     if align <= LARGE_PAGE {
         let raw = unsafe mmap(null, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -4510,6 +4567,51 @@ fn large_os_alloc(map_len: usize, align: usize) *mut void {
         unsafe munmap(addr_mut::<void>(base + map_len), tail);
     }
     return addr_mut::<void>(base);
+}
+
+@platform(linux | android)
+fn large_os_alloc(map_len: usize, align: usize) *mut void {
+    let use_thp = map_len >= THP_SIZE && thp_enabled();
+    let eff_align = if use_thp && align < THP_SIZE {
+        THP_SIZE
+    } else {
+        align
+    };
+    let mut res: *mut void = null;
+    if eff_align <= LARGE_PAGE {
+        let raw = unsafe mmap(null, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if raw as isize == -1 {
+            return null;
+        }
+        res = raw;
+    } else {
+        if map_len > ~0usize - eff_align {
+            return null;
+        }
+        let raw = unsafe mmap(null, map_len + eff_align, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if raw as isize == -1 {
+            return null;
+        }
+        let addr = raw as usize;
+        let mask = eff_align - 1;
+        let base = addr + mask & ~mask;
+        let head = base - addr;
+        if head != 0 {
+            unsafe munmap(raw, head);
+        }
+        let tail = eff_align - head;
+        if tail != 0 {
+            unsafe munmap(addr_mut::<void>(base + map_len), tail);
+        }
+        res = addr_mut::<void>(base);
+    }
+    if use_thp {
+        let thp_len = map_len & ~THP_MASK;
+        if thp_len != 0 {
+            let _ = unsafe madvise(res, thp_len, MADV_HUGEPAGE);
+        }
+    }
+    return res;
 }
 
 @platform(windows)

@@ -42,7 +42,7 @@ pub(package) fn key(p: &loader::Package, std_dir: str, target: i32) u64 {
     h = mix_str(h, &p.simd_dispatch);
     h = skey_mix(h, p.build_cfg);
     h = skey_mix(h, p.test_build as u64);
-    h = skey_mix(h, p.cg_on & bman::CG_BLOCK_COUNTS);
+    h = skey_mix(h, p.cg_on & (bman::CG_BLOCK_COUNTS | bman::CG_BRANCH_HINTS));
     h = skey_mix(h, p.bootstrap as u64);
     h = mix_str(h, p.profile_name());
     h = skey_mix(h, p.profiles.len() as u64);

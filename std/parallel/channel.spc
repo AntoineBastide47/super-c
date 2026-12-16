@@ -203,6 +203,57 @@ type CursorPad = Array<u64, 15>;
 @platform(linux | android | windows | wasm)
 type CursorPad = Array<u64, 7>;
 
+@platform(macos | ios)
+const LF_LINE: usize = 128;
+
+@platform(linux | android | windows | wasm)
+const LF_LINE: usize = 64;
+
+// Bijective bit-rotation permutation for power-of-two Vyukov rings: maps consecutive sequence numbers
+// onto distinct cache lines (stride `1 << sh` slots) with zero extra memory. `sh == 0` is identity.
+@inline
+const fn lf_pow2_idx(pos: usize, mask: usize, sh: u8, inv_sh: u8) usize
+    ensures true
+{
+    let raw = pos & mask;
+    if sh == 0 {
+        return raw;
+    }
+    let s = (sh & 63) as usize;
+    let is_ = (inv_sh & 63) as usize;
+    return raw << s & mask | raw >> is_;
+}
+
+// Compute `(sh, inv_sh)` for a power-of-two ring of `cap` `ChanSlot<T>`s so consecutive positions
+// jump by one cache line (`LF_LINE`) when `sizeof(ChanSlot<T>) < LF_LINE` and `cap >= 256`
+// (>= 32 cache lines even for 16 B slots on 128 B Apple Silicon, avoiding wrap-back line bouncing on small rings).
+@inline
+const fn lf_stride_shifts<T>(cap: usize, pow2: bool) (u8, u8)
+    ensures true
+{
+    if !pow2 || cap < 256 {
+        return (0u8, 0u8);
+    }
+    let sz = sizeof(ChanSlot<T>);
+    if sz == 0 || sz >= LF_LINE {
+        return (0u8, 0u8);
+    }
+    let sh: u8 = if sz <= LF_LINE / 8 {
+        3u8
+    } else if sz <= LF_LINE / 4 {
+        2u8
+    } else if sz <= LF_LINE / 2 {
+        1u8
+    } else {
+        0u8
+    };
+    let bits = cap.trailing_zeros();
+    if sh == 0 || bits <= sh as usize || bits >= 64 {
+        return (0u8, 0u8);
+    }
+    return (sh, (bits - sh as usize) as u8);
+}
+
 @arch(x86_64)
 fn select_ready_fence() {
     // Caller already acquired `select_lock` via `lock cmpxchg` (full store-load barrier on x86_64).
@@ -257,6 +308,8 @@ pub struct ChannelInner<T> {
     pub a_closed: i32, // atomic: 0 open, 1 closed
     pub lf: bool, // true: bounded channel with sizeof(T) > 0 uses lock-free Vyukov ring
     pub lf_pow2: bool, // true: `lf_cap` is a power of two (bitmask instead of modulo)
+    pub lf_sh: u8, // cache-line-strided rotation shift (`0` = identity)
+    pub lf_inv_sh: u8, // `log2(lf_cap) - lf_sh`
     pub state: sync::Mutex<ChannelState<T>>,
     // Separate cache lines for send waiters (`send_lock`/`not_full`), recv waiters (`recv_lock`/`not_empty`),
     // and Vyukov producer (`lf_tail`) / consumer (`lf_head`) cursors. `Uninit` leaves padding untouched at
@@ -419,9 +472,21 @@ const fn single_owner(slot: u64, handles: i64) u64 {
 }
 
 @inline
-unsafe fn init_lf_slots<T>(lf_slots: *mut ChanSlot<T>, cap: usize) {
-    for i in 0..cap {
-        unsafe (*(lf_slots + i)).seq = i << 1;
+unsafe fn init_lf_slots<T>(lf_slots: *mut ChanSlot<T>, cap: usize, mask: usize, sh: u8, inv_sh: u8)
+    ensures true
+{
+    if sh == 0 {
+        for idx in 0..cap {
+            unsafe (*(lf_slots + idx)).seq = idx << 1;
+        }
+        return;
+    }
+    let s = (sh & 63) as usize;
+    let is_ = (inv_sh & 63) as usize;
+    // Sequential writes over physical indices using the exact inverse of `lf_pow2_idx`.
+    for idx in 0..cap {
+        let i = idx >> s | idx << is_ & mask;
+        unsafe (*(lf_slots + idx)).seq = i << 1;
     }
 }
 
@@ -472,12 +537,15 @@ pub fn new_block<T>(cap: usize, unbounded: bool) *mut ChannelInner<T>
     let (ro, bytes) = block_layout::<T>(cap, unbounded);
     let mut g = Global {};
     let p = (unsafe g.alloc(alloc_size(bytes), block_align::<T>())) as *mut ChannelInner<T>;
+    let pow2 = (cap & cap - 1) == 0;
+    let mask = cap - 1;
+    let (lf_sh, lf_inv_sh) = lf_stride_shifts::<T>(cap, pow2 && use_lf);
     let mut slots = dangling::<T>();
     let mut lf_slots = dangling::<ChanSlot<T>>();
     if sizeof(T) != 0 {
         if use_lf {
             lf_slots = (unsafe (p as *mut u8 + ro)) as *mut ChanSlot<T>;
-            unsafe init_lf_slots::<T>(lf_slots, cap);
+            unsafe init_lf_slots::<T>(lf_slots, cap, mask, lf_sh, lf_inv_sh);
         } else {
             slots = (unsafe (p as *mut u8 + ro)) as *mut T;
         }
@@ -497,12 +565,14 @@ pub fn new_block<T>(cap: usize, unbounded: bool) *mut ChannelInner<T>
         bytes: bytes,
         lf_slots: lf_slots,
         lf_cap: cap,
-        lf_mask: cap - 1,
+        lf_mask: mask,
         a_senders: 0,
         a_receivers: 0,
         a_closed: 0,
         lf: use_lf,
-        lf_pow2: (cap & cap - 1) == 0,
+        lf_pow2: pow2,
+        lf_sh: lf_sh,
+        lf_inv_sh: lf_inv_sh,
         state: sync::Mutex::<ChannelState<T>>::new(st),
         send_lock: sync::RawMutex { locked: 0, id: 0 },
         not_full: sync::Condvar::new(),
@@ -545,12 +615,14 @@ unsafe fn lf_drop_buffered<T>(p: *mut ChannelInner<T>)
     let cap = unsafe (*p).lf_cap;
     let mask = unsafe (*p).lf_mask;
     let pow2 = unsafe (*p).lf_pow2;
+    let sh = unsafe (*p).lf_sh;
+    let inv_sh = unsafe (*p).lf_inv_sh;
     if cap == 0 {
         return;
     }
     while pos != tail {
         let idx = if pow2 {
-            pos & mask
+            lf_pow2_idx(pos, mask, sh, inv_sh)
         } else {
             pos % cap
         };
@@ -599,11 +671,13 @@ fn lf_try_push<T>(p: *mut ChannelInner<T>, value: T) LfPush<T> {
     let cap = unsafe (*p).lf_cap;
     let mask = unsafe (*p).lf_mask;
     let pow2 = unsafe (*p).lf_pow2;
+    let sh = unsafe (*p).lf_sh;
+    let inv_sh = unsafe (*p).lf_inv_sh;
     let mut pos = unsafe atomic::load_usize(&mut (*p).lf_tail, 0);
     let mut backoff: i32 = 1;
     loop {
         let idx = if pow2 {
-            pos & mask
+            lf_pow2_idx(pos, mask, sh, inv_sh)
         } else {
             pos % cap
         };
@@ -636,11 +710,13 @@ fn lf_try_pop<T>(p: *mut ChannelInner<T>) Option<T> {
     let cap = unsafe (*p).lf_cap;
     let mask = unsafe (*p).lf_mask;
     let pow2 = unsafe (*p).lf_pow2;
+    let sh = unsafe (*p).lf_sh;
+    let inv_sh = unsafe (*p).lf_inv_sh;
     let mut pos = unsafe atomic::load_usize(&mut (*p).lf_head, 0);
     let mut backoff: i32 = 1;
     loop {
         let idx = if pow2 {
-            pos & mask
+            lf_pow2_idx(pos, mask, sh, inv_sh)
         } else {
             pos % cap
         };
@@ -678,6 +754,8 @@ fn lf_commit_push_batch<T>(
     cap: usize,
     mask: usize,
     pow2: bool,
+    sh: u8,
+    inv_sh: u8,
     items: &mut Vector<T>,
 )
     requires 1 <= fit && fit <= items.len() && (!pow2 ==> cap > 0)
@@ -692,7 +770,7 @@ fn lf_commit_push_batch<T>(
             invariant 0 <= k && k <= fit && fit <= want && items.len() as int + k as int == want as int
         {
             let p_k = pos.wrapping_add(k);
-            let slk = unsafe (slots + (p_k & mask));
+            let slk = unsafe (slots + lf_pow2_idx(p_k, mask, sh, inv_sh));
             switch items.pop() {
                 Some(v) => {
                     unsafe (*slk).val = v;
@@ -704,7 +782,7 @@ fn lf_commit_push_batch<T>(
         while k > 1 {
             k = k - 1;
             let p_k = pos.wrapping_add(k);
-            let slk = unsafe (slots + (p_k & mask));
+            let slk = unsafe (slots + lf_pow2_idx(p_k, mask, sh, inv_sh));
             unsafe atomic::store_usize(&mut unsafe (*slk).seq, p_k << 1 | 1, 2);
         }
     } else {
@@ -751,6 +829,8 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
     let cap = unsafe (*p).lf_cap;
     let mask = unsafe (*p).lf_mask;
     let pow2 = unsafe (*p).lf_pow2;
+    let sh = unsafe (*p).lf_sh;
+    let inv_sh = unsafe (*p).lf_inv_sh;
     let mut limit = if want < cap {
         want
     } else {
@@ -766,7 +846,7 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
     let mut backoff: i32 = 1;
     loop {
         let idx0 = if pow2 {
-            pos & mask
+            lf_pow2_idx(pos, mask, sh, inv_sh)
         } else {
             pos % cap
         };
@@ -793,7 +873,7 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
                 invariant 1 <= fit && fit <= limit
             {
                 let p_k = pos.wrapping_add(fit);
-                let slk = unsafe (slots + (p_k & mask));
+                let slk = unsafe (slots + lf_pow2_idx(p_k, mask, sh, inv_sh));
                 if unsafe atomic::load_usize(&mut unsafe (*slk).seq, 0) != p_k << 1 {
                     break;
                 }
@@ -813,7 +893,7 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
         }
         if unsafe atomic::cas_usize(&mut (*p).lf_tail, pos, pos.wrapping_add(fit), false, 0, 0) {
             atomic::fence(1);
-            lf_commit_push_batch(slots, sl0, pos, fit, cap, mask, pow2, items);
+            lf_commit_push_batch(slots, sl0, pos, fit, cap, mask, pow2, sh, inv_sh, items);
             return fit as isize;
         }
         for _ in 0..backoff {
@@ -835,6 +915,8 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
     let cap = unsafe (*p).lf_cap;
     let mask = unsafe (*p).lf_mask;
     let pow2 = unsafe (*p).lf_pow2;
+    let sh = unsafe (*p).lf_sh;
+    let inv_sh = unsafe (*p).lf_inv_sh;
     let limit = if max < cap {
         max
     } else {
@@ -847,7 +929,7 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
     let mut backoff: i32 = 1;
     loop {
         let idx0 = if pow2 {
-            pos & mask
+            lf_pow2_idx(pos, mask, sh, inv_sh)
         } else {
             pos % cap
         };
@@ -874,7 +956,7 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
                 invariant 1 <= fit && fit <= limit
             {
                 let p_k = pos.wrapping_add(fit);
-                let slk = unsafe (slots + (p_k & mask));
+                let slk = unsafe (slots + lf_pow2_idx(p_k, mask, sh, inv_sh));
                 if unsafe atomic::load_usize(&mut unsafe (*slk).seq, 0) != (p_k << 1 | 1) {
                     break;
                 }
@@ -903,7 +985,7 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
                     invariant 0 <= k && k <= fit && out.len() as int == out0 as int + k as int
                 {
                     let p_k = pos.wrapping_add(k);
-                    let slk = unsafe (slots + (p_k & mask));
+                    let slk = unsafe (slots + lf_pow2_idx(p_k, mask, sh, inv_sh));
                     let v = unsafe {
                         (*slk).val
                     };
@@ -913,7 +995,7 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
                 while k > 1 {
                     k = k - 1;
                     let p_k = pos.wrapping_add(k);
-                    let slk = unsafe (slots + (p_k & mask));
+                    let slk = unsafe (slots + lf_pow2_idx(p_k, mask, sh, inv_sh));
                     unsafe atomic::store_usize(&mut unsafe (*slk).seq, p_k.wrapping_add(cap) << 1, 2);
                 }
             } else {
@@ -1913,10 +1995,12 @@ extend<T> Sender<T> as sync::Selectable {
             let cap = inner.lf_cap;
             let mask = inner.lf_mask;
             let pow2 = inner.lf_pow2;
+            let sh = inner.lf_sh;
+            let inv_sh = inner.lf_inv_sh;
             let mut pos = unsafe atomic::load_usize(&mut (*self.inner).lf_tail, 0);
             loop {
                 let idx = if pow2 {
-                    pos & mask
+                    lf_pow2_idx(pos, mask, sh, inv_sh)
                 } else {
                     pos % cap
                 };
@@ -1966,10 +2050,12 @@ extend<T> Receiver<T> as sync::Selectable {
             let cap = inner.lf_cap;
             let mask = inner.lf_mask;
             let pow2 = inner.lf_pow2;
+            let sh = inner.lf_sh;
+            let inv_sh = inner.lf_inv_sh;
             let mut pos = unsafe atomic::load_usize(&mut (*self.inner).lf_head, 0);
             loop {
                 let idx = if pow2 {
-                    pos & mask
+                    lf_pow2_idx(pos, mask, sh, inv_sh)
                 } else {
                     pos % cap
                 };

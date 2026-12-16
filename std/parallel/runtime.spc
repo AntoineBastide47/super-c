@@ -282,6 +282,14 @@ static mut G_REG_PUB: usize = 0;
 const DEQUE_CAP: usize = 256; // power of two; an overflowing push spills to the injection queue
 const INJ_CAP: usize = 16384; // power of two: lock-free Vyukov MPMC injection ring (256 KiB)
 const INJ_MASK: usize = INJ_CAP - 1;
+
+// Bijective 14-bit cache-line-strided index permutation: consecutive sequence numbers jump by
+// 8 `InjSlot`s (128 bytes), eliminating Vyukov MPMC false sharing with zero extra memory.
+@inline
+const fn inj_slot_idx(pos: usize) usize {
+    let raw = pos & INJ_MASK;
+    return raw << 3 & INJ_MASK | raw >> 11;
+}
 const POOL_SHARDS: usize = 8; // power of two: cache-line-padded free-pool shards
 const POOL_SHARD_MASK: usize = POOL_SHARDS - 1;
 const BATCH_MAX: usize = 16; // injected tasks moved to a deque per lock: see `take_injection`
@@ -1522,7 +1530,7 @@ fn ring_push(s: *mut Scheduler, co: *mut Runnable) bool {
     let ring = unsafe (*s).inj_ring;
     let mut pos = unsafe atomic::load_usize(&mut unsafe (*s).inj_tail, 0);
     loop {
-        let sl = unsafe (ring + (pos & INJ_MASK));
+        let sl = unsafe (ring + inj_slot_idx(pos));
         let seq = unsafe atomic::load_usize(&mut unsafe (*sl).seq, 1);
         let dif = seq as isize - pos as isize;
         if dif == 0 {
@@ -1555,7 +1563,7 @@ fn ring_push_chain(s: *mut Scheduler, head: *mut Runnable, n: i32, rem_n: &mut i
         let mut pos = unsafe atomic::load_usize(&mut unsafe (*s).inj_tail, 0);
         let mut fit: usize = 0;
         loop {
-            let sl0 = unsafe (ring + (pos & INJ_MASK));
+            let sl0 = unsafe (ring + inj_slot_idx(pos));
             let seq0 = unsafe atomic::load_usize(&mut unsafe (*sl0).seq, 1);
             let dif0 = seq0 as isize - pos as isize;
             if dif0 < 0 {
@@ -1569,7 +1577,7 @@ fn ring_push_chain(s: *mut Scheduler, head: *mut Runnable, n: i32, rem_n: &mut i
             }
             fit = 1;
             while fit < want {
-                let slk = unsafe (ring + (pos + fit & INJ_MASK));
+                let slk = unsafe (ring + inj_slot_idx(pos + fit));
                 if unsafe atomic::load_usize(&mut unsafe (*slk).seq, 1) != pos + fit {
                     break;
                 }
@@ -1583,7 +1591,7 @@ fn ring_push_chain(s: *mut Scheduler, head: *mut Runnable, n: i32, rem_n: &mut i
         for i in 0..fit {
             let nxt = unsafe (*cur).next;
             unsafe (*cur).next = null;
-            let sli = unsafe (ring + (pos + i & INJ_MASK));
+            let sli = unsafe (ring + inj_slot_idx(pos + i));
             unsafe (*sli).val = cur;
             unsafe atomic::store_usize(&mut unsafe (*sli).seq, pos + i + 1, 2);
             cur = nxt;
@@ -1638,7 +1646,7 @@ fn ring_take_batch(s: *mut Scheduler, w: *mut Worker, approx_len: i32, t0: usize
     let want = 1 + max_extra;
     let mut pos = unsafe atomic::load_usize(&mut unsafe (*s).inj_head, 0);
     loop {
-        let sl0 = unsafe (ring + (pos & INJ_MASK));
+        let sl0 = unsafe (ring + inj_slot_idx(pos));
         let seq0 = unsafe atomic::load_usize(&mut unsafe (*sl0).seq, 1);
         let dif0 = seq0 as isize - (pos + 1) as isize;
         if dif0 < 0 {
@@ -1650,7 +1658,7 @@ fn ring_take_batch(s: *mut Scheduler, w: *mut Worker, approx_len: i32, t0: usize
         }
         let mut n: usize = 1;
         while n < want {
-            let slk = unsafe (ring + (pos + n & INJ_MASK));
+            let slk = unsafe (ring + inj_slot_idx(pos + n));
             if unsafe atomic::load_usize(&mut unsafe (*slk).seq, 1) != pos + n + 1 {
                 break;
             }
@@ -1662,7 +1670,7 @@ fn ring_take_batch(s: *mut Scheduler, w: *mut Worker, approx_len: i32, t0: usize
             let taken = n - 1;
             if taken > 0 {
                 for k in 0..taken {
-                    let slk = unsafe (ring + (pos + 1 + k & INJ_MASK));
+                    let slk = unsafe (ring + inj_slot_idx(pos + 1 + k));
                     let v = unsafe (*slk).val;
                     unsafe atomic::store_usize(&mut unsafe (*slk).seq, pos + 1 + k + INJ_CAP, 2);
                     slot_store(w, t0 + k, v);
@@ -3377,7 +3385,7 @@ fn build_scheduler() *mut Scheduler
     let parkers = (unsafe g.alloc(array_bytes::<Parker>(nw), LINE)) as *mut Parker;
     let inj_ring = (unsafe g.alloc(array_bytes::<InjSlot>(INJ_CAP), LINE)) as *mut InjSlot;
     for i in 0..INJ_CAP {
-        unsafe inj_ring[i] = InjSlot { seq: i, val: null };
+        unsafe inj_ring[inj_slot_idx(i)] = InjSlot { seq: i, val: null };
     }
     let shards = (unsafe g.alloc(array_bytes::<PoolShard>(POOL_SHARDS), LINE)) as *mut PoolShard;
     let words = (nw + 63) / 64;

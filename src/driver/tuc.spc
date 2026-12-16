@@ -257,7 +257,7 @@ pub(package) struct Shapes {
 fn cacheable(p: &loader::Package, gen_root: str) bool {
     return !(gen_root.len() == 0 || p.modules.len() == 0 || p.lir_out != null || ext::reads_ir() || stdlib::getenv(
         "SC_LIR_EVAL",
-    ) != null || stdlib::getenv("SC_PROFILE_USE") != null || !p.native && lct::loaded(p) || (p.cg & bman::CG_BLOCK_COUNTS) != 0);
+    ) != null || stdlib::getenv("SC_PROFILE_USE") != null || !p.native && lct::loaded(p) || (p.cg & (bman::CG_BLOCK_COUNTS | bman::CG_BRANCH_HINTS)) != 0);
 }
 
 /// The shapes of `p`'s modules (`Shapes`) for a cache in `gen_root`, none when the build keeps no cache

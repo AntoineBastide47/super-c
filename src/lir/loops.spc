@@ -489,6 +489,8 @@ pub(package) struct LoopOpt {
     /// Whether the target joins two accesses of adjacent bytes (`Package.apairs`): the copies of each
     /// access go together (`vectorize`).
     pub(package) apairs: bool,
+    /// Whether automatic software prefetch insertion is profitable on the target (`Package.sw_prefetch`).
+    pub(package) sw_prefetch: bool,
     /// The lane sizes whose vectors the target multiplies to their high halves (`Package.vec_mulh`): a plan
     /// divides such lanes by a constant.
     pub(package) vmulh: u8,
@@ -785,6 +787,7 @@ extend LoopOpt {
             vpre: NONE,
             vstep: VNONE,
             apairs: true,
+            sw_prefetch: true,
             lsplit: NONE,
             ledge: NONE,
             cf_h: NONE,
@@ -1026,6 +1029,14 @@ extend LoopOpt {
                 nt += 1;
                 continue;
             }
+            // Loop interchange (column-major -> unit-stride inner) and 2D cache blocking/tiling.
+            if bu.vector != 0 && !pgo_cold_loop && !pgo_low_trip && vec >= VBYTES && lparent[h as usize] != NONE && self.lblocks.len() == 2 {
+                if self.nest_memory_opt(b, ptr, inner, lparent, preh, h, u, lb_at, lbs, cl) {
+                    self.exposed = true;
+                    nt += 1;
+                    continue;
+                }
+            }
             if !pgo_cold_loop && size <= peel_bu {
                 // The counted exit: a branch of the header or the latch. The last copy of a loop that
                 // exits from its header runs the header's test alone, which folds.
@@ -1255,6 +1266,20 @@ extend LoopOpt {
                 // The inner loop's tables again.
                 let _ = self.shape(b, lb_at, lbs, h);
             }
+            // Software prefetch insertion for scalar indirect gather/scatter loops (`a[idx[i]]`)
+            // that SIMD vectorization, interleaving, and unroll-and-jam did not claim, before
+            // scalar unrolling changes the induction step.
+            if self.sw_prefetch && bu.vector != 0 && !pgo_cold_loop && !pgo_low_trip && size <= 48 && self.prefetch_indirect(
+                b,
+                h,
+                p,
+                u,
+                cl,
+            ) {
+                nt += 1;
+                nodup_nt += 1;
+                continue;
+            }
             if part_bu != 0 && !pgo_low_trip {
                 if self.counted(b, h, u) {
                     let k = self.unroll_factor(b, ptr, fmath, h, u, part_bu);
@@ -1283,6 +1308,7 @@ extend LoopOpt {
                     self.version(b, h, p, g);
                     self.exposed = true;
                     nt += 1;
+                    continue;
                 }
             }
         }
@@ -22520,6 +22546,1526 @@ extend LoopOpt {
         }
         return false;
     }
+
+    // ---- Loop interchange, 2D cache blocking/tiling, and indirect prefetch ----
+
+    // Decompose a memory address `addr0` (element size `elem`) inside a 2-level nest `(io, ji)` into:
+    //   (ok, i_kind, j_kind, injective)
+    // where `*_kind` is 0 (invariant), 1 (unit stride == elem), or 2 (strided > elem).
+    // `injective` is true when every `(io, ji)` maps to a distinct address or depends on at most one IV.
+    const fn nest_addr_classify(
+        self: &Self,
+        b: &Body,
+        addr0: Value,
+        elem: u32,
+        io: Value,
+        ji: Value,
+        in_: Value,
+        jn: Value,
+        i0: Value,
+        j0: Value,
+    ) (bool, u8, u8, bool) {
+        if elem == 0 || addr0 == VNONE || (addr0 & (VPARAM | VFLAG)) != 0 {
+            return (false, 0u8, 0u8, false);
+        }
+        let mut i_kind: u8 = 0;
+        let mut j_kind: u8 = 0;
+        let mut si_val: Value = VNONE;
+        let mut si_const: u64 = 0;
+        let mut sj_val: Value = VNONE;
+        let mut sj_const: u64 = 0;
+        let mut cur = addr0;
+        let mut found_base = false;
+        for _ in 0..8 {
+            if !self.defined_in(cur) {
+                found_base = true;
+                break;
+            }
+            if (cur & (VPARAM | VFLAG)) != 0 {
+                return (false, 0u8, 0u8, false);
+            }
+            let t = b.insts[cur as usize];
+            if t.op != O_PTRADD {
+                return (false, 0u8, 0u8, false);
+            }
+            let sc = scale_of(t);
+            if t.b != VNONE && sc != 0 {
+                // Collect up to 4 additive index terms from `t.b`.
+                let mut stack: [Value; 4] = [t.b, VNONE, VNONE, VNONE];
+                let mut sp: usize = 1;
+                let mut steps: u32 = 0;
+                while sp > 0 && steps < 12 {
+                    steps += 1;
+                    sp -= 1;
+                    let mut v = stack[sp];
+                    // Strip ZEXT/SEXT wrappers.
+                    for _ in 0..3 {
+                        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+                            break;
+                        }
+                        let vt = b.insts[v as usize];
+                        if vt.op == O_ZEXT || vt.op == O_SEXT {
+                            v = vt.a;
+                        } else {
+                            break;
+                        }
+                    }
+                    if v == VNONE || !self.defined_in(v) {
+                        continue;
+                    }
+                    if v == io {
+                        if sc == elem && i_kind == 0 {
+                            i_kind = 1;
+                        } else if sc > elem && sc % elem == 0 && i_kind == 0 {
+                            i_kind = 2;
+                            si_const = sc / elem;
+                        } else {
+                            return (false, 0u8, 0u8, false);
+                        }
+                        continue;
+                    }
+                    if v == ji {
+                        if sc == elem && j_kind == 0 {
+                            j_kind = 1;
+                        } else if sc > elem && sc % elem == 0 && j_kind == 0 {
+                            j_kind = 2;
+                            sj_const = sc / elem;
+                        } else {
+                            return (false, 0u8, 0u8, false);
+                        }
+                        continue;
+                    }
+                    if (v & (VPARAM | VFLAG)) != 0 {
+                        return (false, 0u8, 0u8, false);
+                    }
+                    let vt = b.insts[v as usize];
+                    if vt.op == O_ADD && sp + 2 <= 4 {
+                        stack[sp] = vt.a;
+                        stack[sp + 1] = vt.b;
+                        sp += 2;
+                        continue;
+                    }
+                    if vt.op == O_MUL && sc == elem {
+                        let a = vt.a;
+                        let c = vt.b;
+                        // Unwrap ZEXT/SEXT on either side.
+                        let mut a0 = a;
+                        if (a0 & (VPARAM | VFLAG)) == 0 && a0 != VNONE && (b.insts[a0 as usize].op == O_ZEXT || b.insts[a0 as usize].op == O_SEXT) {
+                            a0 = b.insts[a0 as usize].a;
+                        }
+                        let mut c0 = c;
+                        if (c0 & (VPARAM | VFLAG)) == 0 && c0 != VNONE && (b.insts[c0 as usize].op == O_ZEXT || b.insts[c0 as usize].op == O_SEXT) {
+                            c0 = b.insts[c0 as usize].a;
+                        }
+                        if a0 == io && !self.defined_in(c) && i_kind == 0 {
+                            i_kind = 2;
+                            si_val = c;
+                            if is_const(b, c) {
+                                si_const = raw_const(b, c);
+                            }
+                            continue;
+                        }
+                        if c0 == io && !self.defined_in(a) && i_kind == 0 {
+                            i_kind = 2;
+                            si_val = a;
+                            if is_const(b, a) {
+                                si_const = raw_const(b, a);
+                            }
+                            continue;
+                        }
+                        if a0 == ji && !self.defined_in(c) && j_kind == 0 {
+                            j_kind = 2;
+                            sj_val = c;
+                            if is_const(b, c) {
+                                sj_const = raw_const(b, c);
+                            }
+                            continue;
+                        }
+                        if c0 == ji && !self.defined_in(a) && j_kind == 0 {
+                            j_kind = 2;
+                            sj_val = a;
+                            if is_const(b, a) {
+                                sj_const = raw_const(b, a);
+                            }
+                            continue;
+                        }
+                        return (false, 0u8, 0u8, false);
+                    }
+                    if vt.op == O_SHL && sc == elem && is_const(b, vt.b) {
+                        let sh = raw_const(b, vt.b);
+                        if sh >= 1 && sh <= 30 {
+                            let mut a0 = vt.a;
+                            if (a0 & (VPARAM | VFLAG)) == 0 && a0 != VNONE && (b.insts[a0 as usize].op == O_ZEXT || b.insts[a0 as usize].op == O_SEXT) {
+                                a0 = b.insts[a0 as usize].a;
+                            }
+                            let factor = 1u64 << sh;
+                            if a0 == io && i_kind == 0 {
+                                i_kind = 2;
+                                si_const = factor;
+                                continue;
+                            }
+                            if a0 == ji && j_kind == 0 {
+                                j_kind = 2;
+                                sj_const = factor;
+                                continue;
+                            }
+                        }
+                        return (false, 0u8, 0u8, false);
+                    }
+                    return (false, 0u8, 0u8, false);
+                }
+                if sp != 0 {
+                    return (false, 0u8, 0u8, false);
+                }
+            }
+            cur = t.a;
+        }
+        if !found_base {
+            return (false, 0u8, 0u8, false);
+        }
+        let mut inj = false;
+        if i_kind == 1 && j_kind == 0 || i_kind == 0 && j_kind == 1 {
+            inj = true;
+        } else if i_kind == 2 && j_kind == 1 {
+            if is_const(b, j0) && raw_const(b, j0) == 0 {
+                if si_val != VNONE && si_val == jn {
+                    inj = true;
+                } else if si_const != 0 && is_const(b, jn) && si_const >= raw_const(b, jn) {
+                    inj = true;
+                }
+            }
+        } else if i_kind == 1 && j_kind == 2 {
+            if is_const(b, i0) && raw_const(b, i0) == 0 {
+                if sj_val != VNONE && sj_val == in_ {
+                    inj = true;
+                } else if sj_const != 0 && is_const(b, in_) && sj_const >= raw_const(b, in_) {
+                    inj = true;
+                }
+            }
+        }
+        return (true, i_kind, j_kind, inj);
+    }
+
+    // Remap a body instruction using `self.lin_map` (both `pmap` and `imap`).
+    fn nest_remap_inst(self: &Self, b: &mut Body, t0: Inst) Inst {
+        let mut t = t0;
+        let f = op_form(t.op);
+        if lv::operand_a(f) {
+            t.a = self.lin_map(t.a);
+        }
+        if lv::operand_b(f) {
+            t.b = self.lin_map(t.b);
+        }
+        if lv::operand_c(f) {
+            t.c = self.lin_map(t.c);
+        }
+        if f == F_VOP {
+            let at = b.pool.len() as u32;
+            for q in 0..t.b {
+                let v = self.lin_map(b.pool[(t.a + q) as usize]);
+                b.pool.push(v);
+            }
+            t.a = at;
+        }
+        return t;
+    }
+
+    // Prove that `v` is monotone in outer IV `io` over `[0, in_ - 1]` (`dir == 1`: non-decreasing unsigned,
+    // `dir == -1`: non-increasing unsigned), recording any arithmetic ops that require a runtime no-wrap
+    // check at `last_i = in_ - 1`.
+    fn nest_val_mono(
+        self: &Self,
+        b: &Body,
+        v: Value,
+        io: Value,
+        dir: i8,
+        wraps: &mut [u32; 8],
+        nwrap: &mut usize,
+        depth: u32,
+    ) bool {
+        if depth > 12 || v == VNONE {
+            return false;
+        }
+        if !self.defined_in(v) {
+            return true;
+        }
+        if v == io {
+            return dir == 1;
+        }
+        if (v & (VPARAM | VFLAG)) != 0 {
+            return false;
+        }
+        let t = b.insts[v as usize];
+        if dir == 1 {
+            if t.op == O_ADD {
+                if !self.nest_val_mono(b, t.a, io, 1, wraps, nwrap, depth + 1) || !self.nest_val_mono(
+                    b,
+                    t.b,
+                    io,
+                    1,
+                    wraps,
+                    nwrap,
+                    depth + 1,
+                ) {
+                    return false;
+                }
+                return nest_add_wrap(v, wraps, nwrap);
+            }
+            if t.op == O_SHL && is_const(b, t.b) {
+                let sh = raw_const(b, t.b);
+                let bits = ast::pick(t.ty == T_I64, 64u64, 32u64);
+                if sh >= 1 && sh < bits && self.nest_val_mono(b, t.a, io, 1, wraps, nwrap, depth + 1) {
+                    return nest_add_wrap(v, wraps, nwrap);
+                }
+                return false;
+            }
+            if t.op == O_MUL && (t.ty == T_I32 || t.ty == T_I64) {
+                if self.nest_val_mono(b, t.a, io, 1, wraps, nwrap, depth + 1) && self.nest_val_mono(
+                    b,
+                    t.b,
+                    io,
+                    1,
+                    wraps,
+                    nwrap,
+                    depth + 1,
+                ) {
+                    return nest_add_wrap(v, wraps, nwrap);
+                }
+                return false;
+            }
+            return false;
+        }
+        // `dir == -1` (non-increasing unsigned).
+        if t.op == O_SELECT && t.a != VNONE && (t.a & (VPARAM | VFLAG)) == 0 {
+            let ct = b.insts[t.a as usize];
+            if ct.op == O_ICMP {
+                // `min(a, b)` of two non-increasing values is non-increasing.
+                let is_min_ab = (ct.aux == C_ULT || ct.aux == C_ULE) && t.b == ct.a && t.c == ct.b;
+                let is_min_ba = (ct.aux == C_UGT || ct.aux == C_UGE) && t.b == ct.b && t.c == ct.a;
+                if is_min_ab || is_min_ba {
+                    return self.nest_val_mono(b, ct.a, io, -1, wraps, nwrap, depth + 1) && self.nest_val_mono(
+                        b,
+                        ct.b,
+                        io,
+                        -1,
+                        wraps,
+                        nwrap,
+                        depth + 1,
+                    );
+                }
+                // `select(L >u x, tv, 0)` where `L` is invariant and `x` is non-decreasing:
+                // covers saturating subtraction `L - x` and strided capacity `((L - x - 1) >> c) + 1`.
+                let mut lim = VNONE;
+                let mut x = VNONE;
+                if ct.aux == C_UGT {
+                    lim = ct.a;
+                    x = ct.b;
+                } else if ct.aux == C_ULT {
+                    lim = ct.b;
+                    x = ct.a;
+                }
+                if lim != VNONE && is_const(b, t.c) && raw_const(b, t.c) == 0 && !self.defined_in(lim) && self.nest_val_mono(
+                    b,
+                    x,
+                    io,
+                    1,
+                    wraps,
+                    nwrap,
+                    depth + 1,
+                ) {
+                    if t.b != VNONE && (t.b & (VPARAM | VFLAG)) == 0 {
+                        let tv = b.insts[t.b as usize];
+                        if tv.op == O_SUB && tv.a == lim && tv.b == x {
+                            return true;
+                        }
+                        // `((L - x - 1) >> c) + 1` or `((L - x - 1) / s) + 1`
+                        if tv.op == O_ADD && is_const(b, tv.b) && raw_const(b, tv.b) == 1 && tv.a != VNONE && (tv.a & (VPARAM | VFLAG)) == 0 {
+                            let q = b.insts[tv.a as usize];
+                            let bits = ast::pick(tv.ty == T_I64, 64u64, 32u64);
+                            let div_ok = q.op == O_LSHR && is_const(b, q.b) && raw_const(b, q.b) >= 1 && raw_const(
+                                b,
+                                q.b,
+                            ) < bits || q.op == O_UDIV && is_const(b, q.b) && raw_const(b, q.b) >= 2;
+                            if div_ok && q.a != VNONE && (q.a & (VPARAM | VFLAG)) == 0 {
+                                let d = b.insts[q.a as usize];
+                                if d.op == O_SUB && is_const(b, d.b) && raw_const(b, d.b) == 1 && d.a != VNONE && (d.a & (VPARAM | VFLAG)) == 0 {
+                                    let s1 = b.insts[d.a as usize];
+                                    if s1.op == O_SUB && s1.a == lim && s1.b == x {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // Prove that boolean `(v == want)` is monotone non-increasing over `io in [0, in_ - 1]`:
+    // holding at `io = in_ - 1` (with all `wraps` non-overflowing) guarantees it holds for every `io`.
+    fn nest_bool_mono(
+        self: &Self,
+        b: &Body,
+        v: Value,
+        want: bool,
+        io: Value,
+        wraps: &mut [u32; 8],
+        nwrap: &mut usize,
+        depth: u32,
+    ) bool {
+        if depth > 12 || v == VNONE {
+            return false;
+        }
+        if !self.defined_in(v) {
+            return true;
+        }
+        if (v & (VPARAM | VFLAG)) != 0 {
+            return false;
+        }
+        let t = b.insts[v as usize];
+        if want {
+            if t.op == O_AND {
+                return self.nest_bool_mono(b, t.a, true, io, wraps, nwrap, depth + 1) && self.nest_bool_mono(
+                    b,
+                    t.b,
+                    true,
+                    io,
+                    wraps,
+                    nwrap,
+                    depth + 1,
+                );
+            }
+            if t.op == O_ICMP {
+                if t.aux == C_ULT || t.aux == C_ULE {
+                    return self.nest_val_mono(b, t.a, io, 1, wraps, nwrap, depth + 1) && self.nest_val_mono(
+                        b,
+                        t.b,
+                        io,
+                        -1,
+                        wraps,
+                        nwrap,
+                        depth + 1,
+                    );
+                }
+                if t.aux == C_UGT || t.aux == C_UGE {
+                    return self.nest_val_mono(b, t.a, io, -1, wraps, nwrap, depth + 1) && self.nest_val_mono(
+                        b,
+                        t.b,
+                        io,
+                        1,
+                        wraps,
+                        nwrap,
+                        depth + 1,
+                    );
+                }
+            }
+        } else {
+            if t.op == O_OR {
+                return self.nest_bool_mono(b, t.a, false, io, wraps, nwrap, depth + 1) && self.nest_bool_mono(
+                    b,
+                    t.b,
+                    false,
+                    io,
+                    wraps,
+                    nwrap,
+                    depth + 1,
+                );
+            }
+            if t.op == O_ICMP {
+                if t.aux == C_UGT || t.aux == C_UGE {
+                    return self.nest_val_mono(b, t.a, io, 1, wraps, nwrap, depth + 1) && self.nest_val_mono(
+                        b,
+                        t.b,
+                        io,
+                        -1,
+                        wraps,
+                        nwrap,
+                        depth + 1,
+                    );
+                }
+                if t.aux == C_ULT || t.aux == C_ULE {
+                    return self.nest_val_mono(b, t.a, io, -1, wraps, nwrap, depth + 1) && self.nest_val_mono(
+                        b,
+                        t.b,
+                        io,
+                        1,
+                        wraps,
+                        nwrap,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+        return false;
+    }
+
+    // Loop interchange and 2D cache blocking/tiling (`TILE = 32`) on a 2-level counted nest
+    // `(ho -> [chain_a] -> h -> u -> [chain_b] -> ho)`, including BCE-versioned nests whose entry chain
+    // branches on a monotone non-increasing bounds guard to a `BLOCK_COLD` fallback.
+    // Restores `self.shape(b, lb_at, lbs, h)` only if `self.inl` / `self.lblocks` was mutated before failing.
+    fn nest_memory_opt(
+        self: &mut Self,
+        b: &mut Body,
+        ptr: u32,
+        inner: []u32,
+        lparent: []u32,
+        preh: []u32,
+        h: u32,
+        u: u32,
+        lb_at: []u64,
+        lbs: []u32,
+        cl: Classes,
+    ) bool {
+        // O(1) gates before running `counted`: reject non-nested, tiled, multi-param, or non-top-tested headers.
+        let ho = lparent[h as usize];
+        if ho == NONE || preh[ho as usize] == NONE {
+            return false;
+        }
+        let ib = b.blocks[h as usize];
+        let hb = b.blocks[ho as usize];
+        if (ib.flags & (BLOCK_TILED | BLOCK_NOVEC | BLOCK_EPI)) != 0 || ib.param_len != 1 {
+            return false;
+        }
+        if (hb.flags & (BLOCK_TILED | BLOCK_NOVEC | BLOCK_EPI)) != 0 || hb.param_len != 1 {
+            return false;
+        }
+        let po = preh[ho as usize];
+        let tpo = term(b, po);
+        if tpo.op != O_JMP || b.edge_target(tpo.a) != ho || b.edge_nargs(tpo.a) != 1 {
+            return false;
+        }
+        let to = term(b, ho);
+        let th = term(b, h);
+        if to.op != O_BR || th.op != O_BR {
+            return false;
+        }
+        let tb_tgt = b.edge_target(to.b);
+        let tc_tgt = b.edge_target(to.c);
+        let (to_in, to_out) = if tb_tgt == h || tb_tgt as usize < inner.len() && inner[tb_tgt as usize] == ho {
+            (to.b, to.c)
+        } else if tc_tgt == h || tc_tgt as usize < inner.len() && inner[tc_tgt as usize] == ho {
+            (to.c, to.b)
+        } else {
+            return false;
+        };
+        if b.edge_nargs(to_out) != 0 {
+            return false;
+        }
+        let ex = ast::pick(b.edge_target(th.b) == u, th.c, th.b);
+        if b.edge_nargs(ex) != 0 {
+            return false;
+        }
+        if !self.counted(b, h, u) || self.vne || self.vrev || self.vexit {
+            return false;
+        }
+        let ji = self.viv;
+        let jn = self.vn;
+        let jsigned = self.vsigned;
+        let jt = b.params[(ji & ~VPARAM) as usize];
+        if jt != T_I32 && jt != T_I64 || !self.steps_by_one(b, h, u, ji, 0) {
+            return false;
+        }
+        let ho_exit_target = b.edge_target(to_out);
+        let a = b.edge_target(to_in);
+        // Walk entry chain from `a` to `h`, allowing at most one BCE branch to a `BLOCK_COLD` fallback.
+        self.jblk.truncate(0);
+        let mut guard_blk = NONE;
+        let mut guard_idx: usize = 0;
+        let mut guard_val = VNONE;
+        let mut guard_want = true;
+        let mut guard_fast_edge = NONE;
+        if a != h {
+            let mut k = a;
+            let mut reached = false;
+            for _ in 0..JAM_CHAIN {
+                if k == h || self.preds(b, k) != 1 {
+                    return false;
+                }
+                let tk = term(b, k);
+                if tk.op == O_JMP {
+                    self.jblk.push(k);
+                    let nxt = b.edge_target(tk.a);
+                    if nxt == h {
+                        reached = true;
+                        break;
+                    }
+                    k = nxt;
+                } else if tk.op == O_BR && guard_blk == NONE {
+                    let tb = b.edge_target(tk.b);
+                    let tc = b.edge_target(tk.c);
+                    let cb = (b.blocks[tb as usize].flags & BLOCK_COLD) != 0;
+                    let cc = (b.blocks[tc as usize].flags & BLOCK_COLD) != 0;
+                    if cb == cc {
+                        return false;
+                    }
+                    let fast_edge = ast::pick(cc, tk.b, tk.c);
+                    let fast_tgt = b.edge_target(fast_edge);
+                    guard_blk = k;
+                    guard_idx = self.jblk.len();
+                    guard_val = tk.a;
+                    guard_want = cc;
+                    guard_fast_edge = fast_edge;
+                    self.jblk.push(k);
+                    if fast_tgt == h {
+                        reached = true;
+                        break;
+                    }
+                    if b.edge_nargs(fast_edge) != 0 {
+                        return false;
+                    }
+                    k = fast_tgt;
+                } else {
+                    return false;
+                }
+            }
+            if !reached {
+                return false;
+            }
+        }
+        let na = self.jblk.len();
+        // Walk latch chain from `h`'s exit to `ho`. When BCE-versioned, the merge block may also be
+        // reached from the cold fallback path, so require `param_len == 0` instead of `preds == 1`.
+        if guard_blk == NONE {
+            if !self.jam_chain(b, b.edge_target(ex), ho) {
+                return false;
+            }
+        } else {
+            let mut k = b.edge_target(ex);
+            let mut reached = false;
+            for _ in 0..JAM_CHAIN {
+                if k == ho || k as usize >= inner.len() || inner[k as usize] != ho {
+                    return false;
+                }
+                let tk = term(b, k);
+                if tk.op != O_JMP || b.blocks[k as usize].param_len != 0 {
+                    return false;
+                }
+                self.jblk.push(k);
+                let nxt = b.edge_target(tk.a);
+                if nxt == ho {
+                    reached = true;
+                    break;
+                }
+                k = nxt;
+            }
+            if !reached {
+                return false;
+            }
+        }
+        let nj = self.jblk.len();
+        if nj <= na || self.preds(b, h) != 2 || self.preds(b, ho) != 2 {
+            return false;
+        }
+        // Verify every block in `ho`'s natural loop is either `ho`, `h`, `u`, in `jblk`, or (when guarded)
+        // marked `BLOCK_COLD`.
+        let r_ho = lb_at[ho as usize];
+        let ho_lo = (r_ho >> 32) as u32;
+        let ho_hi = r_ho as u32;
+        for q in ho_lo..ho_hi {
+            let k = lbs[q as usize];
+            if k == ho || k == h || k == u {
+                continue;
+            }
+            let mut in_jblk = false;
+            for x in 0..nj {
+                if self.jblk[x] == k {
+                    in_jblk = true;
+                    break;
+                }
+            }
+            if in_jblk {
+                continue;
+            }
+            if guard_blk == NONE || (b.blocks[k as usize].flags & BLOCK_COLD) == 0 {
+                return false;
+            }
+        }
+        // From here on we temporarily set `self.inl`/`self.lblocks` to `ho`'s loop; restore `h` if we fail.
+        let ok = self.nest_memory_opt_ho(
+            b,
+            ptr,
+            ho,
+            po,
+            tpo.a,
+            to_in,
+            ho_exit_target,
+            a,
+            h,
+            u,
+            ji,
+            jn,
+            jsigned,
+            jt,
+            na,
+            nj,
+            guard_blk,
+            guard_idx,
+            guard_val,
+            guard_want,
+            guard_fast_edge,
+            ho_lo,
+            ho_hi,
+            lbs,
+            cl,
+        );
+        if !ok {
+            let _ = self.shape(b, lb_at, lbs, h);
+        }
+        return ok;
+    }
+
+    fn nest_memory_opt_ho(
+        self: &mut Self,
+        b: &mut Body,
+        ptr: u32,
+        ho: u32,
+        po: u32,
+        tpo_a: u32,
+        to_in: u32,
+        ho_exit_target: u32,
+        a: u32,
+        h: u32,
+        u: u32,
+        ji: Value,
+        jn: Value,
+        jsigned: bool,
+        jt: u8,
+        na: usize,
+        nj: usize,
+        guard_blk: u32,
+        guard_idx: usize,
+        guard_val: Value,
+        guard_want: bool,
+        guard_fast_edge: u32,
+        ho_lo: u32,
+        ho_hi: u32,
+        lbs: []u32,
+        cl: Classes,
+    ) bool {
+        let nb = b.blocks.len();
+        for k in 0..nb {
+            self.inl[k] = false;
+        }
+        self.lblocks.truncate(0);
+        for q in ho_lo..ho_hi {
+            let k = lbs[q as usize];
+            self.lblocks.push(k);
+            self.inl[k as usize] = true;
+        }
+        let lc = self.jblk[nj - 1];
+        if !self.counted_by(b, ho, a, lc) || self.vne || self.vrev || self.vexit || !self.steps_by_one(
+            b,
+            ho,
+            lc,
+            self.viv,
+            0,
+        ) {
+            return false;
+        }
+        let io = self.viv;
+        let in_ = self.vn;
+        let isigned = self.vsigned;
+        let it = b.params[(io & ~VPARAM) as usize];
+        if it != T_I32 && it != T_I64 {
+            return false;
+        }
+        let i0 = b.edge_arg(tpo_a, 0);
+        let j_entry_edge = if na == 0 {
+            to_in
+        } else if self.jblk[na - 1] == guard_blk {
+            guard_fast_edge
+        } else {
+            term(b, self.jblk[na - 1]).a
+        };
+        if b.edge_nargs(j_entry_edge) != 1 {
+            return false;
+        }
+        let j0_raw = b.edge_arg(j_entry_edge, 0);
+        let j0_const_in = self.defined_in(j0_raw) && is_const(b, j0_raw);
+        let jn_const_in = self.defined_in(jn) && is_const(b, jn);
+        if self.defined_in(i0) || self.defined_in(in_) || self.defined_in(j0_raw) && !j0_const_in || self.defined_in(jn) && !jn_const_in {
+            return false;
+        }
+        let j0 = j0_raw;
+        // For BCE-versioned nests, prove the guard is monotone non-increasing over `io in [0, in_ - 1]`.
+        let mut wraps: [u32; 8] = [0; 8];
+        let mut nwrap: usize = 0;
+        if guard_blk != NONE {
+            if isigned || !is_const(b, i0) || raw_const(b, i0) != 0 {
+                return false;
+            }
+            if !self.nest_bool_mono(b, guard_val, guard_want, io, &mut wraps, &mut nwrap, 0) {
+                return false;
+            }
+        }
+        // Check purity of entry chain `0..na`, latch chain `na..nj`, and inner body `u`.
+        let mut body_size: u32 = 0;
+        for x in 0..na {
+            let bk = b.blocks[self.jblk[x] as usize];
+            body_size += bk.len - 1;
+            for i in bk.start..bk.start + bk.len - 1 {
+                if !cf_pure(b, b.insts[i as usize]) {
+                    return false;
+                }
+            }
+        }
+        for x in na..nj {
+            let bk = b.blocks[self.jblk[x] as usize];
+            for i in bk.start..bk.start + bk.len - 1 {
+                if !cf_pure(b, b.insts[i as usize]) {
+                    return false;
+                }
+            }
+        }
+        let ib = b.blocks[h as usize];
+        let hb = b.blocks[ho as usize];
+        let ub = b.blocks[u as usize];
+        let tu = term(b, u);
+        let j_step = b.edge_arg(tu.a, 0);
+        body_size += ub.len - 1;
+        if body_size > 64 {
+            return false;
+        }
+        // Collect memory ops in `u` and verify all non-memory ops are pure.
+        let mut mems: [u32; 16] = [0; 16];
+        let mut nmem: usize = 0;
+        let mut nstore: usize = 0;
+        for i in ub.start..ub.start + ub.len - 1 {
+            let t = b.insts[i as usize];
+            if (t.op == O_LOAD || t.op == O_STORE) && (t.aux & MEM_VOLATILE) == 0 {
+                if nmem >= 16 {
+                    return false;
+                }
+                mems[nmem] = i;
+                nmem += 1;
+                if t.op == O_STORE {
+                    nstore += 1;
+                }
+            } else if !cf_pure(b, t) {
+                return false;
+            }
+        }
+        if nstore == 0 {
+            return false;
+        }
+        // Verify no instruction defined inside the outer nest escapes outside `self.inl` (ignore cold
+        // unreachable panic blocks that only belong to `ho`'s fallback path).
+        for k in 0..nb {
+            if self.inl[k] || guard_blk != NONE && (b.blocks[k].flags & BLOCK_COLD) != 0 {
+                continue;
+            }
+            let bk = b.blocks[k];
+            for i in bk.start..bk.start + bk.len {
+                self.outside_uses(b, b.insts[i as usize]);
+                for q in 0..self.uses.len() {
+                    if self.defined_in(self.uses[q]) {
+                        return false;
+                    }
+                }
+            }
+        }
+        // Classify every memory access and check dependence legality + locality cost.
+        let mut cur_cost: u32 = 0;
+        let mut swap_cost: u32 = 0;
+        let mut has_row_major = false;
+        let mut has_col_major = false;
+        for m in 0..nmem {
+            let mi = mems[m];
+            let mt = b.insts[mi as usize];
+            let mty = if mt.op == O_LOAD {
+                mt.ty
+            } else {
+                b.type_of(mt.b)
+            };
+            let elem = type_bytes(mty, ptr);
+            let (ok, ik, jk, inj) = self.nest_addr_classify(b, mt.a, elem, io, ji, in_, jn, i0, j0);
+            if mt.op == O_STORE {
+                if !ok || !inj {
+                    return false;
+                }
+                for m2 in 0..nmem {
+                    if m2 == m {
+                        continue;
+                    }
+                    let mi2 = mems[m2];
+                    let mt2 = b.insts[mi2 as usize];
+                    let mty2 = if mt2.op == O_LOAD {
+                        mt2.ty
+                    } else {
+                        b.type_of(mt2.b)
+                    };
+                    if !self.apart(cl, mi, mi2) {
+                        if !same_address(b, mt.a, mt2.a) || mt.c != mt2.c || type_bytes(mty2, ptr) != elem {
+                            return false;
+                        }
+                    }
+                }
+            } else if !ok {
+                return false;
+            }
+            // Locality cost: invariant = 0, unit-stride = 1, strided = 4.
+            cur_cost += if jk == 0 {
+                0u32
+            } else if jk == 1 {
+                1u32
+            } else {
+                4u32
+            };
+            swap_cost += if ik == 0 {
+                0u32
+            } else if ik == 1 {
+                1u32
+            } else {
+                4u32
+            };
+            if jk == 1 && ik == 2 {
+                has_row_major = true;
+            }
+            if ik == 1 && jk == 2 {
+                has_col_major = true;
+            }
+        }
+        let do_interchange = swap_cost < cur_cost;
+        let mut do_tile = !do_interchange && cur_cost == swap_cost && has_row_major && has_col_major;
+        if do_tile {
+            if is_const(b, in_) && raw_const(b, in_) < 64 || is_const(b, jn) && raw_const(b, jn) < 64 {
+                do_tile = false;
+            }
+        }
+        if !do_interchange && !do_tile {
+            return false;
+        }
+        let l0 = b.locs[hb.start as usize];
+        let icond = ast::pick(isigned, C_SLT, C_ULT);
+        let jcond = ast::pick(jsigned, C_SLT, C_ULT);
+        let mut entry_dom = po;
+        let mut j0_use = j0;
+        let mut jn_use = jn;
+        let mut init_blk = NONE;
+        let mut init_start: u32 = 0;
+        if guard_blk != NONE {
+            // Emit `g_nz` (`i0 < in_ ? g_chk : ho_exit_target`) and `g_chk` (evaluate monotone guard +
+            // no-wrap checks at `last_i = in_ - 1` -> `br ok, fast_entry, ho(i0)`).
+            let g_nz = b.blocks.len() as u32;
+            let g_chk = g_nz + 1;
+            let fast_entry = g_nz + 2;
+            let s_gnz = b.insts.len() as u32;
+            let is_nz = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_ULT, a: i0, b: in_, c: 0 }, l0);
+            self.args.truncate(0);
+            let e_gchk = b.edge(g_chk, &self.args);
+            let e_gexit = b.edge(ho_exit_target, &self.args);
+            let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: is_nz, b: e_gchk, c: e_gexit }, l0);
+            self.vblock(b, g_nz, s_gnz, b.params.len() as u32, 0, 0, po);
+
+            fill(&mut self.imap, b.insts.len(), NONE);
+            fill(&mut self.pmap, b.params.len(), NONE);
+            let s_gchk = b.insts.len() as u32;
+            if j0_const_in {
+                j0_use = self.vconst(b, jt, raw_const(b, j0), l0);
+            }
+            if jn_const_in {
+                jn_use = self.vconst(b, jt, raw_const(b, jn), l0);
+            }
+            let one_g = self.vconst(b, it, 1, l0);
+            let last_i = self.vi(b, Inst { op: O_SUB, ty: it, aux: 0, a: in_, b: one_g, c: 0 }, l0);
+            self.pmap[(io & ~VPARAM) as usize] = last_i;
+            for x in 0..=guard_idx {
+                let bk = b.blocks[self.jblk[x] as usize];
+                for i in bk.start..bk.start + bk.len - 1 {
+                    let nt = self.nest_remap_inst(b, b.insts[i as usize]);
+                    let nv = self.vi(b, nt, b.locs[i as usize]);
+                    self.imap[i as usize] = nv;
+                }
+            }
+            let mut all_ok = self.lin_map(guard_val);
+            if !guard_want {
+                let one_b = self.vconst(b, T_I8, 1, l0);
+                all_ok = self.vi(b, Inst { op: O_XOR, ty: T_I8, aux: 0, a: all_ok, b: one_b, c: 0 }, l0);
+            }
+            for w in 0..nwrap {
+                let wi = wraps[w];
+                let wt = b.insts[wi as usize];
+                let nv = self.imap[wi as usize];
+                let ra = self.lin_map(wt.a);
+                let rb = self.lin_map(wt.b);
+                let ok_w = if wt.op == O_ADD {
+                    self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_UGE, a: nv, b: ra, c: 0 }, l0)
+                } else if wt.op == O_SHL {
+                    let back = self.vi(b, Inst { op: O_LSHR, ty: wt.ty, aux: 0, a: nv, b: rb, c: 0 }, l0);
+                    self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_EQ, a: back, b: ra, c: 0 }, l0)
+                } else {
+                    let hi = self.vi(b, Inst { op: O_OR, ty: wt.ty, aux: 0, a: ra, b: rb, c: 0 }, l0);
+                    let lim = self.vconst(b, wt.ty, ast::pick(wt.ty == T_I64, 0xFFFF_FFFFu64, 0xFFFFu64), l0);
+                    self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_ULE, a: hi, b: lim, c: 0 }, l0)
+                };
+                all_ok = self.vi(b, Inst { op: O_AND, ty: T_I8, aux: 0, a: all_ok, b: ok_w, c: 0 }, l0);
+            }
+            self.args.truncate(0);
+            self.args.push(ast::pick(do_interchange, j0_use, i0));
+            let e_fast = b.edge(fast_entry, &self.args);
+            self.args.truncate(0);
+            self.args.push(i0);
+            let e_slow = b.edge(ho, &self.args);
+            let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: all_ok, b: e_fast, c: e_slow }, l0);
+            self.vblock(b, g_chk, s_gchk, b.params.len() as u32, 0, 0, g_nz);
+            // Retarget `po -> g_nz()` and mark original `ho` as tiled so it is not transformed again.
+            self.args.truncate(0);
+            let e_po = b.edge(g_nz, &self.args);
+            let pob = b.blocks[po as usize];
+            b.insts[(pob.start + pob.len - 1) as usize].a = e_po;
+            b.blocks.index_mut(ho as usize).flags |= BLOCK_TILED;
+            entry_dom = g_chk;
+        } else if j0_const_in || jn_const_in {
+            init_blk = b.blocks.len() as u32;
+            init_start = b.insts.len() as u32;
+            if j0_const_in {
+                j0_use = self.vconst(b, jt, raw_const(b, j0), l0);
+            }
+            if jn_const_in {
+                jn_use = self.vconst(b, jt, raw_const(b, jn), l0);
+            }
+            entry_dom = init_blk;
+        }
+        fill(&mut self.imap, b.insts.len(), NONE);
+        fill(&mut self.pmap, b.params.len(), NONE);
+        if do_interchange {
+            // Build 4 fresh blocks: new_ho (outer j), new_h (inner i), new_u (body), new_lo (j += 1).
+            let new_ho = b.blocks.len() as u32 + (init_blk != NONE) as u32;
+            let new_h = new_ho + 1;
+            let new_u = new_ho + 2;
+            let new_lo = new_ho + 3;
+            if init_blk != NONE {
+                self.args.truncate(0);
+                self.args.push(j0_use);
+                let e_init = b.edge(new_ho, &self.args);
+                let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_init, b: 0, c: 0 }, l0);
+                self.vblock(b, init_blk, init_start, b.params.len() as u32, 0, 0, po);
+            }
+            // new_ho(new_j: jt): br (new_j < jn_use), new_h(i0), ho_exit_target
+            let j_ps = b.params.len() as u32;
+            b.params.push(jt);
+            let new_j = VPARAM | j_ps;
+            let ho_start = b.insts.len() as u32;
+            let jc = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: jcond, a: new_j, b: jn_use, c: 0 }, l0);
+            self.args.truncate(0);
+            self.args.push(i0);
+            let e_to_h = b.edge(new_h, &self.args);
+            self.args.truncate(0);
+            let e_exit = b.edge(ho_exit_target, &self.args);
+            let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: jc, b: e_to_h, c: e_exit }, l0);
+            self.vblock(b, new_ho, ho_start, j_ps, 1, hb.flags & ~BLOCK_EPI | BLOCK_TILED, entry_dom);
+            // new_h(new_i: it): br (new_i < in_), new_u(), new_lo()
+            let i_ps = b.params.len() as u32;
+            b.params.push(it);
+            let new_i = VPARAM | i_ps;
+            let h_start = b.insts.len() as u32;
+            let ic = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: icond, a: new_i, b: in_, c: 0 }, l0);
+            self.args.truncate(0);
+            let e_to_u = b.edge(new_u, &self.args);
+            let e_to_lo = b.edge(new_lo, &self.args);
+            let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: ic, b: e_to_u, c: e_to_lo }, l0);
+            self.vblock(b, new_h, h_start, i_ps, 1, ib.flags & ~BLOCK_EPI, new_ho);
+            // new_u(): copy first chain `0..na` then `u` (skipping old `j_step`), step `new_i += 1`, jmp new_h.
+            self.pmap[(io & ~VPARAM) as usize] = new_i;
+            self.pmap[(ji & ~VPARAM) as usize] = new_j;
+            let u_start = b.insts.len() as u32;
+            for x in 0..na {
+                let bk = b.blocks[self.jblk[x] as usize];
+                for i in bk.start..bk.start + bk.len - 1 {
+                    let nt = self.nest_remap_inst(b, b.insts[i as usize]);
+                    let nv = self.vi(b, nt, b.locs[i as usize]);
+                    self.imap[i as usize] = nv;
+                }
+            }
+            for i in ub.start..ub.start + ub.len - 1 {
+                if i == j_step {
+                    continue;
+                }
+                let nt = self.nest_remap_inst(b, b.insts[i as usize]);
+                let nv = self.vi(b, nt, b.locs[i as usize]);
+                self.imap[i as usize] = nv;
+            }
+            let one_i = self.vconst(b, it, 1, l0);
+            let next_i = self.vi(b, Inst { op: O_ADD, ty: it, aux: 0, a: new_i, b: one_i, c: 0 }, l0);
+            self.args.truncate(0);
+            self.args.push(next_i);
+            let e_back_h = b.edge(new_h, &self.args);
+            let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_back_h, b: 0, c: 0 }, l0);
+            self.vblock(b, new_u, u_start, b.params.len() as u32, 0, ub.flags & ~BLOCK_EPI, new_h);
+            // new_lo(): new_j += 1, jmp new_ho(next_j)
+            let lo_start = b.insts.len() as u32;
+            let one_j = self.vconst(b, jt, 1, l0);
+            let next_j = self.vi(b, Inst { op: O_ADD, ty: jt, aux: 0, a: new_j, b: one_j, c: 0 }, l0);
+            self.args.truncate(0);
+            self.args.push(next_j);
+            let e_back_ho = b.edge(new_ho, &self.args);
+            let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_back_ho, b: 0, c: 0 }, l0);
+            self.vblock(b, new_lo, lo_start, b.params.len() as u32, 0, 0, new_ho);
+            if guard_blk == NONE {
+                self.args.truncate(0);
+                let e_po = if init_blk != NONE {
+                    b.edge(init_blk, &self.args)
+                } else {
+                    self.args.push(j0_use);
+                    b.edge(new_ho, &self.args)
+                };
+                let pob = b.blocks[po as usize];
+                b.insts[(pob.start + pob.len - 1) as usize].a = e_po;
+            }
+            return true;
+        }
+        // 2D cache blocking/tiling (32x32 tiles) with overflow-free upper bounds:
+        let tile: u64 = 32;
+        let t_io = b.blocks.len() as u32 + (init_blk != NONE) as u32;
+        let t_ib = t_io + 1;
+        let t_jo = t_io + 2;
+        let t_jb = t_io + 3;
+        let in_ho = t_io + 4;
+        let in_pre = t_io + 5;
+        let in_h = t_io + 6;
+        let in_u = t_io + 7;
+        let in_lo = t_io + 8;
+        let t_j_latch = t_io + 9;
+        let t_i_latch = t_io + 10;
+        if init_blk != NONE {
+            self.args.truncate(0);
+            self.args.push(i0);
+            let e_init = b.edge(t_io, &self.args);
+            let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_init, b: 0, c: 0 }, l0);
+            self.vblock(b, init_blk, init_start, b.params.len() as u32, 0, 0, po);
+        }
+        // t_io(ii: it)
+        let ii_ps = b.params.len() as u32;
+        b.params.push(it);
+        let ii = VPARAM | ii_ps;
+        let s_tio = b.insts.len() as u32;
+        let c_ii = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: icond, a: ii, b: in_, c: 0 }, l0);
+        self.args.truncate(0);
+        let e_tib = b.edge(t_ib, &self.args);
+        let e_exit = b.edge(ho_exit_target, &self.args);
+        let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: c_ii, b: e_tib, c: e_exit }, l0);
+        self.vblock(b, t_io, s_tio, ii_ps, 1, hb.flags & ~BLOCK_EPI | BLOCK_TILED, entry_dom);
+        // t_ib: i_hi = ii + select((in_ - ii) >u 32, 32, in_ - ii); jmp t_jo(j0_use)
+        let s_tib = b.insts.len() as u32;
+        let rem_i = self.vi(b, Inst { op: O_SUB, ty: it, aux: 0, a: in_, b: ii, c: 0 }, l0);
+        let c32_i = self.vconst(b, it, tile, l0);
+        let full_i = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_UGT, a: rem_i, b: c32_i, c: 0 }, l0);
+        let step_i = self.vi(b, Inst { op: O_SELECT, ty: it, aux: 0, a: full_i, b: c32_i, c: rem_i }, l0);
+        let i_hi = self.vi(b, Inst { op: O_ADD, ty: it, aux: 0, a: ii, b: step_i, c: 0 }, l0);
+        self.args.truncate(0);
+        self.args.push(j0_use);
+        let e_tjo = b.edge(t_jo, &self.args);
+        let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_tjo, b: 0, c: 0 }, l0);
+        self.vblock(b, t_ib, s_tib, b.params.len() as u32, 0, 0, t_io);
+        // t_jo(jj: jt)
+        let jj_ps = b.params.len() as u32;
+        b.params.push(jt);
+        let jj = VPARAM | jj_ps;
+        let s_tjo = b.insts.len() as u32;
+        let c_jj = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: jcond, a: jj, b: jn_use, c: 0 }, l0);
+        self.args.truncate(0);
+        let e_tjb = b.edge(t_jb, &self.args);
+        let e_til = b.edge(t_i_latch, &self.args);
+        let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: c_jj, b: e_tjb, c: e_til }, l0);
+        self.vblock(b, t_jo, s_tjo, jj_ps, 1, hb.flags & ~BLOCK_EPI | BLOCK_TILED, t_ib);
+        // t_jb: j_hi = jj + select((jn_use - jj) >u 32, 32, jn_use - jj); jmp in_ho(ii)
+        let s_tjb = b.insts.len() as u32;
+        let rem_j = self.vi(b, Inst { op: O_SUB, ty: jt, aux: 0, a: jn_use, b: jj, c: 0 }, l0);
+        let c32_j = self.vconst(b, jt, tile, l0);
+        let full_j = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_UGT, a: rem_j, b: c32_j, c: 0 }, l0);
+        let step_j = self.vi(b, Inst { op: O_SELECT, ty: jt, aux: 0, a: full_j, b: c32_j, c: rem_j }, l0);
+        let j_hi = self.vi(b, Inst { op: O_ADD, ty: jt, aux: 0, a: jj, b: step_j, c: 0 }, l0);
+        self.args.truncate(0);
+        self.args.push(ii);
+        let e_inho = b.edge(in_ho, &self.args);
+        let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_inho, b: 0, c: 0 }, l0);
+        self.vblock(b, t_jb, s_tjb, b.params.len() as u32, 0, 0, t_jo);
+        // in_ho(new_i: it)
+        let ni_ps = b.params.len() as u32;
+        b.params.push(it);
+        let new_i = VPARAM | ni_ps;
+        let s_inho = b.insts.len() as u32;
+        let c_ni = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: icond, a: new_i, b: i_hi, c: 0 }, l0);
+        self.args.truncate(0);
+        let e_inpre = b.edge(in_pre, &self.args);
+        let e_tjl = b.edge(t_j_latch, &self.args);
+        let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: c_ni, b: e_inpre, c: e_tjl }, l0);
+        self.vblock(b, in_ho, s_inho, ni_ps, 1, hb.flags & ~BLOCK_EPI | BLOCK_TILED, t_jb);
+        // in_pre: copy chain_a with io -> new_i; jmp in_h(jj)
+        self.pmap[(io & ~VPARAM) as usize] = new_i;
+        let s_inpre = b.insts.len() as u32;
+        for x in 0..na {
+            let bk = b.blocks[self.jblk[x] as usize];
+            for i in bk.start..bk.start + bk.len - 1 {
+                let nt = self.nest_remap_inst(b, b.insts[i as usize]);
+                let nv = self.vi(b, nt, b.locs[i as usize]);
+                self.imap[i as usize] = nv;
+            }
+        }
+        self.args.truncate(0);
+        self.args.push(jj);
+        let e_inh = b.edge(in_h, &self.args);
+        let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_inh, b: 0, c: 0 }, l0);
+        self.vblock(b, in_pre, s_inpre, b.params.len() as u32, 0, 0, in_ho);
+        // in_h(new_j: jt)
+        let nj_ps = b.params.len() as u32;
+        b.params.push(jt);
+        let new_j = VPARAM | nj_ps;
+        let s_inh = b.insts.len() as u32;
+        let c_nj = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: jcond, a: new_j, b: j_hi, c: 0 }, l0);
+        self.args.truncate(0);
+        let e_inu = b.edge(in_u, &self.args);
+        let e_inlo = b.edge(in_lo, &self.args);
+        let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: c_nj, b: e_inu, c: e_inlo }, l0);
+        self.vblock(b, in_h, s_inh, nj_ps, 1, ib.flags & ~BLOCK_EPI | BLOCK_TILED, in_pre);
+        // in_u: copy u with ji -> new_j; step new_j += 1; jmp in_h(next_j)
+        self.pmap[(ji & ~VPARAM) as usize] = new_j;
+        let s_inu = b.insts.len() as u32;
+        for i in ub.start..ub.start + ub.len - 1 {
+            if i == j_step {
+                continue;
+            }
+            let nt = self.nest_remap_inst(b, b.insts[i as usize]);
+            let nv = self.vi(b, nt, b.locs[i as usize]);
+            self.imap[i as usize] = nv;
+        }
+        let one_j = self.vconst(b, jt, 1, l0);
+        let next_j = self.vi(b, Inst { op: O_ADD, ty: jt, aux: 0, a: new_j, b: one_j, c: 0 }, l0);
+        self.args.truncate(0);
+        self.args.push(next_j);
+        let e_back_inh = b.edge(in_h, &self.args);
+        let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_back_inh, b: 0, c: 0 }, l0);
+        self.vblock(b, in_u, s_inu, b.params.len() as u32, 0, ub.flags & ~BLOCK_EPI, in_h);
+        // in_lo: new_i += 1; jmp in_ho(next_i)
+        let s_inlo = b.insts.len() as u32;
+        let one_i = self.vconst(b, it, 1, l0);
+        let next_i = self.vi(b, Inst { op: O_ADD, ty: it, aux: 0, a: new_i, b: one_i, c: 0 }, l0);
+        self.args.truncate(0);
+        self.args.push(next_i);
+        let e_back_inho = b.edge(in_ho, &self.args);
+        let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_back_inho, b: 0, c: 0 }, l0);
+        self.vblock(b, in_lo, s_inlo, b.params.len() as u32, 0, 0, in_ho);
+        // t_j_latch: jmp t_jo(j_hi)
+        let s_tjl = b.insts.len() as u32;
+        self.args.truncate(0);
+        self.args.push(j_hi);
+        let e_back_tjo = b.edge(t_jo, &self.args);
+        let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_back_tjo, b: 0, c: 0 }, l0);
+        self.vblock(b, t_j_latch, s_tjl, b.params.len() as u32, 0, 0, t_jb);
+        // t_i_latch: jmp t_io(i_hi)
+        let s_til = b.insts.len() as u32;
+        self.args.truncate(0);
+        self.args.push(i_hi);
+        let e_back_tio = b.edge(t_io, &self.args);
+        let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_back_tio, b: 0, c: 0 }, l0);
+        self.vblock(b, t_i_latch, s_til, b.params.len() as u32, 0, 0, t_ib);
+        if guard_blk == NONE {
+            self.args.truncate(0);
+            let e_po = if init_blk != NONE {
+                b.edge(init_blk, &self.args)
+            } else {
+                self.args.push(i0);
+                b.edge(t_io, &self.args)
+            };
+            let pob = b.blocks[po as usize];
+            b.insts[(pob.start + pob.len - 1) as usize].a = e_po;
+        }
+        return true;
+    }
+
+    // Insert non-faulting software prefetches (`SYS_PREFETCH_R0` / `SYS_PREFETCH_W0`) 24 iterations ahead
+    // for scalar counted loops performing indirect gather/scatter (`base2[base1[i]]`).
+    // Splits into a clamp-free `0 .. vn - 24` main loop reusing `a1 + 24 * scale1` (2-3 insts/iter) plus
+    // the original `h` tail for the final 24 iterations.
+    fn prefetch_indirect(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, cl: Classes) bool {
+        let hb = b.blocks[h as usize];
+        if (hb.flags & (BLOCK_PREFETCHED | BLOCK_EPI)) != 0 || p == NONE || hb.len != 2 || hb.param_len == 0 || hb.param_len > 8 {
+            return false;
+        }
+        let ub = b.blocks[u as usize];
+        if ub.len <= 2 || ub.len > 48 {
+            return false;
+        }
+        let tp = term(b, p);
+        let np = hb.param_len as u32;
+        if tp.op != O_JMP || b.edge_target(tp.a) != h || b.edge_nargs(tp.a) != np {
+            return false;
+        }
+        let tu = term(b, u);
+        if tu.op != O_JMP || b.edge_target(tu.a) != h || b.edge_nargs(tu.a) != np {
+            return false;
+        }
+        // O(1) fast-path scan: verify `u` has at least one `load/store(ptradd(_, ext?(load(_))))` before
+        // running `self.counted` and alias analysis.
+        let mut has_ind = false;
+        for i in ub.start..ub.start + ub.len - 1 {
+            let m2 = b.insts[i as usize];
+            if m2.op != O_LOAD && m2.op != O_STORE {
+                continue;
+            }
+            if m2.a == VNONE || (m2.a & (VPARAM | VFLAG)) != 0 || !self.in_body(b, u, m2.a) {
+                continue;
+            }
+            let a2 = b.insts[m2.a as usize];
+            if a2.op != O_PTRADD || a2.b == VNONE || scale_of(a2) == 0 {
+                continue;
+            }
+            let mut idx2 = a2.b;
+            if (idx2 & (VPARAM | VFLAG)) == 0 && self.in_body(b, u, idx2) {
+                let et = b.insts[idx2 as usize];
+                if et.op == O_ZEXT || et.op == O_SEXT {
+                    idx2 = et.a;
+                }
+            }
+            if idx2 != VNONE && (idx2 & (VPARAM | VFLAG)) == 0 && self.in_body(b, u, idx2) && b.insts[idx2 as usize].op == O_LOAD {
+                has_ind = true;
+                break;
+            }
+        }
+        if !has_ind {
+            return false;
+        }
+        if !self.counted(b, h, u) || self.vne || self.vrev || self.vexit || self.vsigned {
+            return false;
+        }
+        let iv = self.viv;
+        let vn = self.vn;
+        let qt = b.params[(iv & ~VPARAM) as usize];
+        if qt != T_I32 && qt != T_I64 {
+            return false;
+        }
+        let ivx = (iv & ~VPARAM) - hb.param_start;
+        if !self.steps_by_one(b, h, u, iv, ivx) {
+            return false;
+        }
+        if is_const(b, vn) && raw_const(b, vn) < 48 {
+            return false;
+        }
+        let th = term(b, h);
+        if th.op != O_BR {
+            return false;
+        }
+        let in_edge = ast::pick(b.edge_target(th.b) == u, th.b, th.c);
+        if b.edge_target(in_edge) != u || b.edge_nargs(in_edge) != 0 {
+            return false;
+        }
+        // Verify no trapping/side-effecting ops in `u` (only pure + non-volatile loads/stores) so `ld1`
+        // unconditionally executes for every `iv <u vn`, guaranteeing `base1[iv + 8]` is in-bounds in main.
+        for i in ub.start..ub.start + ub.len - 1 {
+            let t = b.insts[i as usize];
+            if (t.op == O_LOAD || t.op == O_STORE) && (t.aux & MEM_VOLATILE) == 0 {
+                continue;
+            }
+            if t.op == O_SYS && sys_is_prefetch(t.aux) {
+                return false;
+            }
+            if !cf_pure(b, t) {
+                return false;
+            }
+        }
+        // Find up to 2 indirect accesses `mem2 = load/store(ptradd(base2, ext?(ld1), scale2))` where
+        // `ld1 = load(ptradd(base1, ext?(iv), scale1))` is loop-invariant wrt stores in `u`.
+        let dist: u64 = 24;
+        let mut cand_m2: [u32; 2] = [0; 2];
+        let mut cand_ld1: [u32; 2] = [0; 2];
+        let mut cand_write: [bool; 2] = [false; 2];
+        let mut cand_ext2_op: [u8; 2] = [0; 2];
+        let mut cand_ext2_ty: [u8; 2] = [0; 2];
+        let mut nc: usize = 0;
+        for i in ub.start..ub.start + ub.len - 1 {
+            if nc >= 2 {
+                break;
+            }
+            let m2 = b.insts[i as usize];
+            if m2.op != O_LOAD && m2.op != O_STORE {
+                continue;
+            }
+            if m2.a == VNONE || (m2.a & (VPARAM | VFLAG)) != 0 || !self.in_body(b, u, m2.a) {
+                continue;
+            }
+            let a2 = b.insts[m2.a as usize];
+            if a2.op != O_PTRADD || a2.b == VNONE || scale_of(a2) == 0 || self.defined_in(a2.a) {
+                continue;
+            }
+            let mut idx2 = a2.b;
+            let mut ext2_op: u8 = 0;
+            let mut ext2_ty: u8 = 0;
+            if idx2 != VNONE && (idx2 & (VPARAM | VFLAG)) == 0 && self.in_body(b, u, idx2) {
+                let et = b.insts[idx2 as usize];
+                if et.op == O_ZEXT || et.op == O_SEXT {
+                    ext2_op = et.op;
+                    ext2_ty = et.ty;
+                    idx2 = et.a;
+                }
+            }
+            if idx2 == VNONE || (idx2 & (VPARAM | VFLAG)) != 0 || !self.in_body(b, u, idx2) {
+                continue;
+            }
+            let ld1 = b.insts[idx2 as usize];
+            if ld1.op != O_LOAD || !is_int(ld1.ty) || ld1.ty == T_I128 || ld1.a == VNONE || (ld1.a & (VPARAM | VFLAG)) != 0 || !self.in_body(
+                b,
+                u,
+                ld1.a,
+            ) {
+                continue;
+            }
+            let a1 = b.insts[ld1.a as usize];
+            let sc1 = scale_of(a1);
+            if a1.op != O_PTRADD || a1.b == VNONE || sc1 == 0 || self.defined_in(a1.a) {
+                continue;
+            }
+            if ld1.c as u64 + dist * sc1 as u64 > 4095 {
+                continue;
+            }
+            let mut idx1 = a1.b;
+            if idx1 != VNONE && (idx1 & (VPARAM | VFLAG)) == 0 && self.in_body(b, u, idx1) {
+                let et = b.insts[idx1 as usize];
+                if et.op == O_ZEXT {
+                    idx1 = et.a;
+                }
+            }
+            if idx1 != iv {
+                continue;
+            }
+            // Verify no store in `u` aliases `ld1`.
+            let mut alias_ok = true;
+            for j in ub.start..ub.start + ub.len - 1 {
+                if b.insts[j as usize].op == O_STORE && !self.apart(cl, j, idx2) {
+                    alias_ok = false;
+                    break;
+                }
+            }
+            if !alias_ok {
+                continue;
+            }
+            // Deduplicate read-modify-write to the same indirect address (`hist[idx[i]] += 1`).
+            let mut dup = false;
+            for k in 0..nc {
+                let prev = b.insts[cand_m2[k] as usize];
+                if prev.a == m2.a && prev.c == m2.c {
+                    if m2.op == O_STORE {
+                        cand_write[k] = true;
+                    }
+                    dup = true;
+                    break;
+                }
+            }
+            if dup {
+                continue;
+            }
+            cand_m2[nc] = i;
+            cand_ld1[nc] = idx2;
+            cand_write[nc] = m2.op == O_STORE;
+            cand_ext2_op[nc] = ext2_op;
+            cand_ext2_ty[nc] = ext2_ty;
+            nc += 1;
+        }
+        if nc == 0 {
+            return false;
+        }
+        // Build 3 fresh blocks: `pf_chk -> pf_h -> pf_u -> pf_h`, exiting to original `h(pf_params...)`.
+        let l0 = b.locs[ub.start as usize];
+        let pf_chk = b.blocks.len() as u32;
+        let pf_h = pf_chk + 1;
+        let pf_u = pf_chk + 2;
+        // pf_chk: has_main = vn >u dist; pf_end = vn - dist; br has_main, pf_h(init_args), h(init_args)
+        let s_chk = b.insts.len() as u32;
+        let cdist = self.vconst(b, qt, dist, l0);
+        let has_main = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_UGT, a: vn, b: cdist, c: 0 }, l0);
+        let pf_end = self.vi(b, Inst { op: O_SUB, ty: qt, aux: 0, a: vn, b: cdist, c: 0 }, l0);
+        self.args.truncate(0);
+        for q in 0..np {
+            self.args.push(b.edge_arg(tp.a, q));
+        }
+        let e_to_pfh = b.edge(pf_h, &self.args);
+        let e_to_h0 = b.edge(h, &self.args);
+        let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: has_main, b: e_to_pfh, c: e_to_h0 }, l0);
+        self.vblock(b, pf_chk, s_chk, b.params.len() as u32, 0, 0, p);
+        // pf_h(pf_params...): br (pf_iv <u pf_end), pf_u(), h(pf_params...)
+        fill(&mut self.imap, b.insts.len(), NONE);
+        fill(&mut self.pmap, b.params.len(), NONE);
+        let pf_ps = b.params.len() as u32;
+        for q in 0..np {
+            let pt = b.params[(hb.param_start + q) as usize];
+            b.params.push(pt);
+            self.pmap[(hb.param_start + q) as usize] = VPARAM | pf_ps + q;
+        }
+        let pf_iv = VPARAM | pf_ps + ivx;
+        let s_pfh = b.insts.len() as u32;
+        let c_main = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_ULT, a: pf_iv, b: pf_end, c: 0 }, l0);
+        self.args.truncate(0);
+        let e_to_pfu = b.edge(pf_u, &self.args);
+        for q in 0..np {
+            self.args.push(VPARAM | pf_ps + q);
+        }
+        let e_to_tail = b.edge(h, &self.args);
+        let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: c_main, b: e_to_pfu, c: e_to_tail }, l0);
+        self.vblock(b, pf_h, s_pfh, pf_ps, np as u16, hb.flags | BLOCK_PREFETCHED, pf_chk);
+        // pf_u: clone `u` with remapped params, emit clamp-free prefetch reusing `imap[a1] + dist*scale1`,
+        // then jump back to `pf_h`.
+        let s_pfu = b.insts.len() as u32;
+        for i in ub.start..ub.start + ub.len - 1 {
+            let nt = self.nest_remap_inst(b, b.insts[i as usize]);
+            let nv = self.vi(b, nt, b.locs[i as usize]);
+            self.imap[i as usize] = nv;
+        }
+        for c in 0..nc {
+            let m2 = b.insts[cand_m2[c] as usize];
+            let a2 = b.insts[m2.a as usize];
+            let ld1 = b.insts[cand_ld1[c] as usize];
+            let a1 = b.insts[ld1.a as usize];
+            let pf_a1 = self.imap[ld1.a as usize];
+            let pf_off = ld1.c + dist as u32 * scale_of(a1);
+            let ld1_aux = ld1.aux & ~(MEM_VOLATILE | MEM_RANGE | MEM_NONTEMPORAL);
+            let pf_val1 = self.vi(b, Inst { op: O_LOAD, ty: ld1.ty, aux: ld1_aux, a: pf_a1, b: VNONE, c: pf_off }, l0);
+            let pf_idx2 = if cand_ext2_op[c] != 0 {
+                self.vi(b, Inst { op: cand_ext2_op[c], ty: cand_ext2_ty[c], aux: 0, a: pf_val1, b: VNONE, c: 0 }, l0)
+            } else {
+                pf_val1
+            };
+            let mut pf_a2 = self.vi(
+                b,
+                Inst { op: O_PTRADD, ty: T_PTR, aux: a2.aux & PTR_SCALE, a: a2.a, b: pf_idx2, c: a2.c },
+                l0,
+            );
+            if m2.c != 0 {
+                pf_a2 = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: pf_a2, b: VNONE, c: m2.c }, l0);
+            }
+            let pf_op = ast::pick(cand_write[c], SYS_PREFETCH_W0, SYS_PREFETCH_R0);
+            let _ = self.vi(b, Inst { op: O_SYS, ty: T_NONE, aux: pf_op, a: pf_a2, b: VNONE, c: VNONE }, l0);
+        }
+        self.args.truncate(0);
+        for q in 0..np {
+            self.args.push(self.lin_map(b.edge_arg(tu.a, q)));
+        }
+        let e_back = b.edge(pf_h, &self.args);
+        let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_back, b: 0, c: 0 }, l0);
+        self.vblock(b, pf_u, s_pfu, b.params.len() as u32, 0, ub.flags, pf_h);
+        // Retarget `p -> pf_chk()` and mark original `h` prefetched.
+        self.args.truncate(0);
+        let e_p = b.edge(pf_chk, &self.args);
+        let pb = b.blocks[p as usize];
+        b.insts[(pb.start + pb.len - 1) as usize].a = e_p;
+        b.blocks.index_mut(h as usize).flags |= BLOCK_PREFETCHED;
+        return true;
+    }
+}
+
+// Record `v` in `wraps` (deduplicated, up to 8 entries).
+const fn nest_add_wrap(v: u32, wraps: &mut [u32; 8], nwrap: &mut usize) bool {
+    for i in 0..*nwrap {
+        if wraps[i] == v {
+            return true;
+        }
+    }
+    if *nwrap >= 8 {
+        return false;
+    }
+    wraps[*nwrap] = v;
+    *nwrap += 1;
+    return true;
 }
 
 // Strip pointer/integer round-trip casts (`O_INTTOPTR`, `O_PTRTOINT`).

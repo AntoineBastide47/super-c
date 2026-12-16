@@ -336,6 +336,10 @@ pub(package) struct Target {
     pub(package) cenv: u8, // its C environment row (`bindgen::ctarget_data::ROWS`)
     /// Release archive filename published on GitHub Releases; empty when no native release ships.
     pub(package) release_asset: str<'static>,
+    /// Whether automatic software prefetch insertion for indirect gather/scatter loops is profitable
+    /// (`lir::ir::Package::sw_prefetch`). True on x86-64 and non-Apple AArch64; false on Apple Silicon
+    /// (hardware DMP + wide OoO ROB) and wasm32 (no-op).
+    pub(package) sw_prefetch: bool,
 }
 
 pub(package) const SDK_NONE: u8 = 0;
@@ -732,6 +736,7 @@ const fn row(isa: u8, cc: u8, obj: u8, os: u8, triple: str<'static>, cenv: u8) T
         apple_sdk: "",
         cenv: cenv,
         release_asset: "",
+        sw_prefetch: false,
     };
 }
 
@@ -740,12 +745,14 @@ const fn x86(t: Target, features: str<'static>) Target {
     r.long_double_bits = 80;
     r.red_zone = 128;
     r.features = feats(features, ISA_X86);
+    r.sw_prefetch = true;
     return r;
 }
 
 const fn a64(t: Target, features: str<'static>) Target {
     let mut r = t;
     r.features = feats(features, ISA_A64);
+    r.sw_prefetch = true;
     return r;
 }
 
@@ -758,6 +765,7 @@ const fn apple(t: Target, sdk: str<'static>) Target {
         r.red_zone = 128;
         r.page_bytes = 16384;
         r.never = named("sve sve2", ISA_A64);
+        r.sw_prefetch = false;
     }
     return r;
 }

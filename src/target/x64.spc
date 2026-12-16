@@ -1360,6 +1360,64 @@ extend Code {
         }
     }
 
+    /// Non-temporal integer store (`movnti m32/m64, r32/r64`); falls back to `store` for narrower widths.
+    pub(package) fn store_nt(self: &mut Self, sz: u32, src: u8, m: Mem) {
+        if sz == 4 {
+            self.rm_raw(0, 0x0FC3, false, src, m, false);
+        } else if sz == 8 {
+            self.rm_raw(0, 0x0FC3, true, src, m, false);
+        } else {
+            self.store(sz, src, m);
+        }
+    }
+
+    /// Non-temporal vector store (`movntdq`/`vmovntdq`); caller guarantees `m` is `n`-byte aligned.
+    pub(package) fn vstore_nt(self: &mut Self, n: u32, src: u8, m: Mem, avx: bool) {
+        if n == 64 {
+            self.evex_m(0x66, 1, 0xE7, false, 2, src, 0, m, 64);
+        } else if n == 32 {
+            if src >= 16 {
+                self.evex_m(0x66, 1, 0xE7, false, 1, src, 0, m, 32);
+            } else {
+                self.vex_rm_raw(0x66, 1, 0xE7, false, true, src, 0, m);
+            }
+        } else if n == 16 {
+            if avx && src >= 16 {
+                self.evex_m(0x66, 1, 0xE7, false, 0, src, 0, m, 16);
+            } else if avx {
+                self.vex_rm_raw(0x66, 1, 0xE7, false, false, src, 0, m);
+            } else {
+                self.rm_raw(0x66, 0x0FE7, false, src, m, false);
+            }
+        } else {
+            self.vstore(n, src, m);
+        }
+    }
+
+    /// Non-temporal vector load (`movntdqa`/`vmovntdqa`, SSE4.1+/AVX2+); caller guarantees `m` is `n`-byte aligned.
+    pub(package) fn vload_nt(self: &mut Self, n: u32, dst: u8, m: Mem, sse41: bool, avx2: bool) {
+        self.wvec(dst);
+        if n == 64 && avx2 {
+            self.evex_m(0x66, 2, 0x2A, false, 2, dst, 0, m, 64);
+        } else if n == 32 && avx2 {
+            if dst >= 16 {
+                self.evex_m(0x66, 2, 0x2A, false, 1, dst, 0, m, 32);
+            } else {
+                self.vex_rm_raw(0x66, 2, 0x2A, false, true, dst, 0, m);
+            }
+        } else if n == 16 && sse41 {
+            if avx2 && dst >= 16 {
+                self.evex_m(0x66, 2, 0x2A, false, 0, dst, 0, m, 16);
+            } else if avx2 {
+                self.vex_rm_raw(0x66, 2, 0x2A, false, false, dst, 0, m);
+            } else {
+                self.rm_raw(0x66, 0x0F382A, false, dst, m, false);
+            }
+        } else {
+            self.vload(n, dst, m);
+        }
+    }
+
     fn vex_rr_raw(self: &mut Self, pfx: u32, mm: u32, op: u32, w: bool, l: bool, dst: u8, src1: u8, src2: u8) {
         if (dst | src1 | src2) >= 16 {
             let f = evex_form(pfx, map_op(mm, op), dst, w, false);

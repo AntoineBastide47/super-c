@@ -915,6 +915,8 @@ pub(package) struct BuildCtx<'a> {
     pub(package) sysroot: str<'a>,
     /// `--opt-report[=PATH]`: optimization report output path (`"-"` for stderr, empty = off).
     pub(package) opt_report: str<'a>,
+    /// `--layout-report[=PATH]`: struct layout report output path (`"-"` for stderr, empty = off).
+    pub(package) layout_report: str<'a>,
 }
 
 /// The vector width the build's planner prefers on AVX-512: `--simd-width`, else `simd-width`, else 256.
@@ -1036,6 +1038,7 @@ fn emit_closure(
         p.load_user(root, cx.std_dir, cx.target);
     }
     p.opt_report = String::from_str(cx.opt_report);
+    p.layout_report = String::from_str(cx.layout_report);
     for k in 0..m.no_trusted_code.len() {
         p.no_trusted_code.push(m.no_trusted_code.at(k).clone());
     }
@@ -1376,8 +1379,8 @@ pub(package) fn transpile_step(
     let stamp_path = loader::join2(&pdir, ".emit_stamp");
     let mut stamp_new = stamp_path.clone();
     stamp_new.push_str(".new");
-    // The evaluator check and `--opt-report` need every body emitted.
-    let cache_on = stdlib::getenv("SC_NO_EMIT_CACHE") == null && stdlib::getenv("SC_LIR_EVAL") == null && cx.opt_report.len() == 0;
+    // The evaluator check, `--opt-report`, and `--layout-report` need every body emitted.
+    let cache_on = stdlib::getenv("SC_NO_EMIT_CACHE") == null && stdlib::getenv("SC_LIR_EVAL") == null && cx.opt_report.len() == 0 && cx.layout_report.len() == 0;
     let external = cx.transpiler.len() != 0;
     // The emitting compiler's identity, read before the emission: the tree it emits is its function, of
     // whether it holds C (`--emit-c`: no link takes it, as `run_package` decides) or objects, and of the LIR

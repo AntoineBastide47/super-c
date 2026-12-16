@@ -1929,7 +1929,7 @@ extend Gen {
         for x in 0..ni {
             let t = b.insts[x];
             let calls = self.cr.cret[x];
-            let other = t.op == O_SYS && t.aux != SYS_TPIDRRO || t.op == O_VASTART || t.op == O_VAARG;
+            let other = t.op == O_SYS && !sys_is_light(t.aux) || t.op == O_VASTART || t.op == O_VAARG;
             let getter = t.op == O_SYMADDR && !self.remat_inst(x as u32);
             leaf = leaf && !calls && !other && !getter;
             rare = rare && !(calls && !self.cr.rarec[x] && !(tail && self.cr.call_tail_shape(x as u32, t))) && !other;
@@ -2214,7 +2214,7 @@ extend Gen {
     // but one saved around (`rarec`), a system operation, a variadic access, a thread-local getter.
     const fn wide(self: &Self, i: u32) bool {
         let t = self.cr.b().insts[i as usize];
-        return self.cr.cret[i as usize] && !self.cr.rarec[i as usize] || t.op == O_SYS && t.aux != SYS_TPIDRRO || t.op == O_VASTART || t.op == O_VAARG || t.op == O_SYMADDR && !self.remat_inst(
+        return self.cr.cret[i as usize] && !self.cr.rarec[i as usize] || t.op == O_SYS && !sys_is_light(t.aux) || t.op == O_VASTART || t.op == O_VAARG || t.op == O_SYMADDR && !self.remat_inst(
             i,
         );
     }
@@ -2400,7 +2400,7 @@ extend Gen {
             // scratch home.
             let t = b.insts[i];
             let cl = Gen::clobbers(b, t);
-            self.hpre[i + 1] = (cl || t.op == O_PANIC || t.op == O_SYS && t.aux != SYS_TPIDRRO || t.op == O_VASTART || t.op == O_VAARG || t.op == O_SYMADDR && !self.remat_inst(
+            self.hpre[i + 1] = (cl || t.op == O_PANIC || t.op == O_SYS && !sys_is_light(t.aux) || t.op == O_VASTART || t.op == O_VAARG || t.op == O_SYMADDR && !self.remat_inst(
                 i as u32,
             )) as u32;
             if !cl {
@@ -2522,7 +2522,7 @@ extend Gen {
     fn own_need(self: &mut Self, i: u32) u32 {
         let b = self.cr.b();
         let t = b.insts[i as usize];
-        if t.op == O_SYS && t.aux == SYS_TPIDRRO {
+        if t.op == O_SYS && sys_is_light(t.aux) {
             return 1;
         }
         if self.mem_val(i) || t.op == O_ASM || t.op == O_SYS {
@@ -7041,7 +7041,7 @@ extend Gen {
                     self.cr.vt(u.b)
                 };
                 let delta = (u.c as i32) as i64 - (t.c as i32) as i64;
-                if u.a != t.a || mkind(uy, load) != m || delta != size && delta != -size || (u.aux & MEM_VOLATILE) != 0 || self.cr.lv.fold[j as usize] || self.cr.lv.pfold[j as usize] || load && self.stepped.contains(
+                if u.a != t.a || mkind(uy, load) != m || delta != size && delta != -size || (u.aux & MEM_VOLATILE) != 0 || (u.aux & MEM_NONTEMPORAL) != (t.aux & MEM_NONTEMPORAL) || self.cr.lv.fold[j as usize] || self.cr.lv.pfold[j as usize] || load && self.stepped.contains(
                     &j,
                 ) {
                     if load && (u.aux & MEM_VOLATILE) == 0 {
@@ -7109,8 +7109,9 @@ extend Gen {
             };
             // MOVI V31.2D, #0.
             self.emit(0x6F00E41F);
+            let qmode = ast::pick((t.aux & MEM_NONTEMPORAL) != 0, 0u32, 2u32);
             for q in 0..quads {
-                self.emit(a::ldstp(a::M_VQ, false, 2, 31, 31, qb, qo + 32 * q as i32));
+                self.emit(a::ldstp(a::M_VQ, false, qmode, 31, 31, qb, qo + 32 * q as i32));
             }
             self.paired = i + 4 * quads - 1;
             return true;
@@ -7157,11 +7158,12 @@ extend Gen {
             r2
         };
         self.frame_use(base);
-        if step != NONE {
+        let nt = (t.aux & MEM_NONTEMPORAL) != 0;
+        if step != NONE && !nt {
             self.emit(a::ldstp(m, load, 1, n1, n2, base, self.cr.b().insts[step as usize].c as i32));
             self.took_step(step);
         } else {
-            self.emit(a::ldstp(m, load, 2, n1, n2, base, off as i32));
+            self.emit(a::ldstp(m, load, ast::pick(nt, 0u32, 2u32), n1, n2, base, off as i32));
         }
         if load && !vr {
             self.cr.va.index_mut(i as usize).clean = size < 8;
@@ -16755,6 +16757,26 @@ extend Gen {
         }
         if s == SYS_SPIN {
             self.emit(a::ISB);
+            return true;
+        }
+        if s == SYS_SFENCE {
+            self.emit(a::DMB_ISHST);
+            return true;
+        }
+        if sys_is_prefetch(s) {
+            let ra = self.reg(t.a);
+            let prfop = if s == SYS_PREFETCH_R0 {
+                0u32 // pldl1keep
+            } else if s == SYS_PREFETCH_R1 {
+                2u32 // pldl2keep
+            } else if s == SYS_PREFETCH_R2 {
+                4u32 // pldl3keep
+            } else if s == SYS_PREFETCH_RNTA {
+                1u32 // pldl1strm
+            } else {
+                16u32 // pstl1keep
+            };
+            self.emit(a::prfm(prfop, ra, 0));
             return true;
         }
         if s == SYS_SVE {

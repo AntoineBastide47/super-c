@@ -23,6 +23,7 @@
 | `SC_BUILD_MEM_BUDGET` | Cap estimated in-flight bytes across parallel jobs (`64M`, `2G`; invalid value is fatal) |
 | `SC_BLOCK_COUNTS` | `-fblock-counts` binary: append per-function block counts on exit (`%p` = pid) |
 | `SC_BLOCK_PROFILE` | `-fblock-counts` binary: append per-block counts on exit for `SC_PROFILE_USE` |
+| `SC_BRANCH_HINTS` | `-fbranch-hint-check` binary: write sorted JSONL `likely()`/`unlikely()` hit/miss counts on exit (`-` or unset = stderr) |
 | `SC_PROFILE_USE` | Optimizing native build: profile file guiding cold-function/unlikely-block placement (disables unit/opt caches) |
 | `SC_NATIVE_STATS` | Print trimmed dyn table words, per-module native/replay status, and object/optimizer reuse counts |
 | `SC_TYPE_STATS` | Print type-table interning, publication, and layout cache counters (`type-identity.md`) |
@@ -51,6 +52,7 @@
 | `SC_SIMD_TRACE` | Report vector operations lacking a single native `@simd_impl` entry |
 | `SC_VEC_REPORT` | `1`: report loops the LIR vectorizer left scalar and why |
 | `SC_OPT_REPORT` | Path (or `-` for stderr): fallback for `--opt-report[=PATH]` JSONL optimization report |
+| `SC_LAYOUT_REPORT` | Path (or `-` for stderr): fallback for `--layout-report[=PATH]` JSONL struct layout report |
 | `SC_LIR` | `1` or comma-separated module list: lower to LIR and fail on verifier errors (`check.sh` sets `1`) |
 | `SC_LIR_OPT` | `1`/`0`: force LIR optimizer on/off (default: on when `opt-level > 0`) |
 | `SC_LIR_INLINE` | `0`: disable LIR inlining |
@@ -85,6 +87,7 @@
 | `SC_DEADLOCK_DETECT` | Non-`0`: detect coroutine mutex/channel/join deadlock cycles and abort with wait-graph report |
 | `SC_DROP_WAIT_MS` | Hard millisecond wait cap for masked waits inside `Free::free` destructors (`0` = unbounded) |
 | `SC_NUMA_NO_AFFINITY` | Non-`0`: disable `std::numa::pin_thread_to_node` thread pinning |
+| `SC_NO_THP` | Linux/Android: `1` disables `MADV_HUGEPAGE` on `>= 2 MiB` large allocations and 4 MiB arenas (`std/rt/base.spc`) |
 | `SC_IO_BACKEND` | Override `std::parallel::io` backend: `auto`, `io_uring`, `epoll` (Linux), `iocp`, `wsapoll` (Windows) |
 | `SC_IO_NO_URING` | Non-empty: disable Linux `io_uring` in `ffi/sc_io.spc`, `std::parallel::proactor`, and `std::platform::batch_fs` |
 | `SC_BATCH_IO` | `0`: disable batched `io_uring` filesystem I/O in `std::platform::batch_fs` (compiler multi-file reads/writes) |

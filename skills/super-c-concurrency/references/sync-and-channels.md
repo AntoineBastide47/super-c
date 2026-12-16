@@ -81,7 +81,8 @@ contracts:
 - **One allocation and lock-free bounded MPMC ring:** bounded channels place handle counts,
   cache-line-isolated Vyukov ring indices (`head`, `tail`) and inline `ChanSlot<T>` array (using
   2-step turn numbers `2*pos` / `2*pos+1` / `2*(pos+cap)` for exact logical capacity down to
-  `cap == 1`), atomic `a_senders`/`a_receivers`/`a_closed`, and split cache-line-isolated
+  `cap == 1`, and cache-line-strided bit-rotated slot indexing for power-of-two `cap >= 256` to
+  eliminate false sharing between adjacent slots), atomic `a_senders`/`a_receivers`/`a_closed`, and split cache-line-isolated
   `send_lock`+`not_full` / `recv_lock`+`not_empty` wait queues in one block freed by the last
   handle. Non-blocking sends and receives take no mutex; only slow-path parking/waking and
   `select` touch the split side locks. Unbounded channels move to a doubling heap ring on

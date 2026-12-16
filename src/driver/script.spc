@@ -40,6 +40,7 @@ pub(package) struct ScriptOpts<'a> {
     pub(package) cg_off: u64,
     pub(package) lir_out: *mut String,
     pub(package) opt_report: str<'a>,
+    pub(package) layout_report: str<'a>,
     pub(package) no_trusted_code: *const Vector<String>,
     pub(package) forbid_capabilities: *const Vector<String>,
 }
@@ -70,6 +71,7 @@ pub(package) fn run_script(o: &ScriptOpts) i32 {
     let cg_off = o.cg_off;
     let lir_out = o.lir_out;
     let opt_report = o.opt_report;
+    let layout_report = o.layout_report;
     loader::set_load_jobs(jobs);
     let tl0 = ticks_ms();
     // The build settings the prelude's build constants spell, set before the load.
@@ -95,6 +97,7 @@ pub(package) fn run_script(o: &ScriptOpts) i32 {
         p.load_user(path, std_dir, target);
     }
     p.opt_report = String::from_str(opt_report);
+    p.layout_report = String::from_str(layout_report);
     if o.no_trusted_code != null {
         let ntc = unsafe &*o.no_trusted_code;
         for k in 0..ntc.len() {

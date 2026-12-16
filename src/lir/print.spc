@@ -348,6 +348,12 @@ extend Printer {
             if (blk.flags & BLOCK_EPI) != 0 {
                 out.push_str(" epi");
             }
+            if (blk.flags & BLOCK_TILED) != 0 {
+                out.push_str(" tiled");
+            }
+            if (blk.flags & BLOCK_PREFETCHED) != 0 {
+                out.push_str(" prefetched");
+            }
             out.push_byte(b'\n');
             for j in 0..blk.len {
                 self.inst(p, b, blk.start + j, out);
@@ -840,6 +846,9 @@ extend Printer {
         out.format_into(" align {}", t.aux & 15);
         if (t.aux & MEM_VOLATILE) != 0 {
             out.push_str(" volatile");
+        }
+        if (t.aux & MEM_NONTEMPORAL) != 0 {
+            out.push_str(" nt");
         }
         if tbaa(t) != 0 {
             out.format_into(" tbaa {}", tbaa(t));

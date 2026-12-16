@@ -355,7 +355,7 @@ extend Verifier {
                 T_NONE,
             )
         };
-        let ok = if s == SYS_FPSAVE {
+        let ok = if s == SYS_FPSAVE || sys_is_prefetch(s) {
             ta == T_PTR
         } else if s == SYS_GSLOAD {
             ta == T_I64
@@ -423,7 +423,7 @@ extend Verifier {
         }
         if op == O_LOAD || op == O_STORE {
             let vt = ast::pick(op == O_LOAD, t.ty, tb);
-            if ta != T_PTR || vt == T_NONE || op == O_STORE && t.ty != T_NONE || (t.aux & ~(MEM_VOLATILE | MEM_TBAA | MEM_BOOL | MEM_RANGE | MEM_BLOCK | 15)) != 0 {
+            if ta != T_PTR || vt == T_NONE || op == O_STORE && t.ty != T_NONE || (t.aux & ~(MEM_VOLATILE | MEM_TBAA | MEM_BOOL | MEM_RANGE | MEM_BLOCK | MEM_NONTEMPORAL | 15)) != 0 {
                 return self.fail_at(name, b, i, "a pointer address and a typed value");
             }
             if (t.aux & MEM_BLOCK) != 0 && (op != O_LOAD || !is_vec(vt) || 1u32 << (t.aux & 15) as u32 != type_bytes(

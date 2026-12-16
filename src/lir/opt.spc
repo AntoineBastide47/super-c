@@ -1241,7 +1241,9 @@ extend Opt {
 
     @always_inline
     const fn writes_inst(self: &Self, pk: &Package, b: &Body, t: Inst) bool {
-        return (op_flags(t.op) & OF_MEM_WRITE) != 0 && (t.op != O_CALL || (self.call_fx(pk, b, t) & (FX_WRITE | FX_ARG | FX_PREEMPT)) != 0);
+        return (op_flags(t.op) & OF_MEM_WRITE) != 0 && (t.op != O_CALL || (self.call_fx(pk, b, t) & (FX_WRITE | FX_ARG | FX_PREEMPT)) != 0) && !(t.op == O_SYS && sys_is_prefetch(
+            t.aux,
+        ));
     }
 
     const fn call_ret_range(self: &Self, t: Inst) Option<(i64, i64)> {
@@ -2838,6 +2840,7 @@ extend Opt {
         }
         self.unr.vops = pk.vops;
         self.unr.apairs = pk.apairs;
+        self.unr.sw_prefetch = pk.sw_prefetch;
         self.unr.vmulh = pk.vec_mulh;
         self.unr.vaccs = pk.vec_accs;
         self.unr.vhomes = ast::pick(
@@ -7564,7 +7567,9 @@ extend Opt {
                                     self.cf_work.push(i);
                                 }
                             } else if (fl & OF_ESC_ALWAYS) != 0 {
-                                self.esc_work.push(i);
+                                if !(t.op == O_SYS && sys_is_prefetch(t.aux)) {
+                                    self.esc_work.push(i);
+                                }
                             } else {
                                 switch t.op {
                                     ir::O_SLOTADDR => {
@@ -7661,7 +7666,9 @@ extend Opt {
                         continue;
                     }
                     if (fl & OF_ESC_ALWAYS) != 0 {
-                        self.esc_work.push(i as u32);
+                        if !(t.op == O_SYS && sys_is_prefetch(t.aux)) {
+                            self.esc_work.push(i as u32);
+                        }
                         continue;
                     }
                     switch t.op {
@@ -11807,7 +11814,7 @@ extend Opt {
     // Whether active instruction `w` before candidate load `u` (with fault safety `safe_ld`) in an arm blocks
     // hoisting `u` above `w`.
     fn inst_blocks_load(self: &Self, pk: &Package, b: &Body, w: Inst, u: Inst, safe_ld: bool) bool {
-        if w.op == O_CALL || w.op == O_CALLIND || w.op == O_ASM || w.op == O_SYS || w.op == O_VAARG || w.op == O_VASTART || w.op == O_VAEND || w.op == O_ALOAD || w.op == O_ASTORE || w.op == O_ARMW || w.op == O_ACAS || w.op == O_FENCE {
+        if w.op == O_CALL || w.op == O_CALLIND || w.op == O_ASM || w.op == O_SYS && !sys_is_prefetch(w.aux) || w.op == O_VAARG || w.op == O_VASTART || w.op == O_VAEND || w.op == O_ALOAD || w.op == O_ASTORE || w.op == O_ARMW || w.op == O_ACAS || w.op == O_FENCE {
             return true;
         }
         if self.writes_inst(pk, b, w) {
@@ -12031,7 +12038,9 @@ extend Opt {
                 self.remember(u.a, u.c, u.ty, i, rst, self.member(i) & term_mem, rtag);
                 continue;
             }
-            let is_call0 = raw.op == O_CALL || raw.op == O_CALLIND || raw.op == O_ASM || raw.op == O_SYS;
+            let is_call0 = raw.op == O_CALL || raw.op == O_CALLIND || raw.op == O_ASM || raw.op == O_SYS && !sys_is_prefetch(
+                raw.aux,
+            );
             if !pure_op(u.op) || u.op == O_ICONST || u.op == O_FCONST || u.op == O_WCONST || is_vec(u.ty) {
                 arm0_eff = arm0_eff || !self.arm_barrier_free(pk, b, raw);
                 arm0_call = arm0_call || is_call0;
@@ -12112,7 +12121,9 @@ extend Opt {
                     }
                     let wraw = b.insts[j as usize];
                     arm_eff = arm_eff || !self.arm_barrier_free(pk, b, wraw);
-                    arm_call = arm_call || wraw.op == O_CALL || wraw.op == O_CALLIND || wraw.op == O_ASM || wraw.op == O_SYS;
+                    arm_call = arm_call || wraw.op == O_CALL || wraw.op == O_CALLIND || wraw.op == O_ASM || wraw.op == O_SYS && !sys_is_prefetch(
+                        wraw.aux,
+                    );
                     if trap_div && arm_eff || is_div && arm_call {
                         break;
                     }
@@ -29355,8 +29366,9 @@ extend Opt {
             return false;
         }
         for j in b.blocks[k as usize].start..i {
-            let op = b.insts[j as usize].op;
-            if op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_SYS || op >= O_SDIV && op <= O_UREM || op == O_VAARG {
+            let t = b.insts[j as usize];
+            let op = t.op;
+            if op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_SYS && !sys_is_prefetch(t.aux) || op >= O_SDIV && op <= O_UREM || op == O_VAARG {
                 return false;
             }
         }
@@ -37262,11 +37274,9 @@ fn writes_homes(pk: &Package, b: &Body) bool {
             for q in 0..copies.len() {
                 call = call && !(op == O_CALL && bk.len == 2 && copies[q] as u32 == t.a);
             }
-            if call && !(i + 1 == end && b.insts[end as usize].op == O_UNREACHABLE) || op == O_SYS && t.aux != SYS_TPIDRRO || op == O_VASTART || op == O_VAARG || tls_addr(
-                pk,
-                b,
-                t,
-            ) {
+            if call && !(i + 1 == end && b.insts[end as usize].op == O_UNREACHABLE) || op == O_SYS && !sys_is_light(
+                t.aux,
+            ) || op == O_VASTART || op == O_VAARG || tls_addr(pk, b, t) {
                 return true;
             }
         }
@@ -39127,7 +39137,9 @@ const fn body_pure_for_checked_acc(pk: &Package, b: &Body, j: u32, trap_msg: u32
                 if t.a != trap_msg {
                     return false;
                 }
-            } else if t.op == O_STORE || t.op == O_MEMCPY || t.op == O_MEMSET || t.op == O_CALLIND || t.op == O_ASM || t.op == O_SYS || t.op >= O_ALOAD && t.op <= O_FENCE || t.op >= O_VASTART && t.op <= O_VAEND || t.op == O_VOP && !droppable(
+            } else if t.op == O_STORE || t.op == O_MEMCPY || t.op == O_MEMSET || t.op == O_CALLIND || t.op == O_ASM || t.op == O_SYS && !sys_is_prefetch(
+                t.aux,
+            ) || t.op >= O_ALOAD && t.op <= O_FENCE || t.op >= O_VASTART && t.op <= O_VAEND || t.op == O_VOP && !droppable(
                 t,
             ) {
                 return false;

@@ -2485,6 +2485,8 @@ OPTIONS:
                            their compile and link in `__cflags` and `__ldflags`) and nothing more
     --opt-report[=PATH]    build/release: write JSONL optimization report (vectorization, inlining,
                            bounds checks) to PATH (default or `-`: stderr); does not change bytes
+    --layout-report[=PATH] build/release: write JSONL struct layout report (size, alignment, holes,
+                           64B/128B cache lines) to PATH (default or `-`: stderr); does not change bytes
     --lib                  build only the [lib] target
     --link=NAME            bindgen: library the generated bindings link against
     --header=SPELLING      bindgen: how the generated module spells the #include
@@ -2508,7 +2510,8 @@ OPTIONS:
                            finite-math-only, signed-zeros, fp-contract=fast (-ffp-contract=off),
                            function-sections, data-sections, vectorize, strict-aliasing, plt (-fno-plt),
                            block-counts (native: write each function's block executions at exit to
-                           $SC_BLOCK_COUNTS, `%p` the process id)
+                           $SC_BLOCK_COUNTS, `%p` the process id), branch-hint-check (native: write
+                           likely()/unlikely() hit/miss counts at exit to $SC_BRANCH_HINTS)
     --const-eval-steps=N   compile-time evaluation step budget
     --const-eval-memory=B  compile-time evaluation memory budget (B, or NK/NM/NG)
     --no-lint              disable the on-by-default lints during a build
@@ -2584,6 +2587,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut opt_report = ""; // build/release: --opt-report[=PATH] (`"-"`: stderr)
     let mut opt_report_abs = String::new();
     let opt_report_env = stdlib::get_env("SC_OPT_REPORT").unwrap_or(String::new());
+    let mut layout_report = ""; // build/release: --layout-report[=PATH] (`"-"`: stderr)
+    let mut layout_report_abs = String::new();
+    let layout_report_env = stdlib::get_env("SC_LAYOUT_REPORT").unwrap_or(String::new());
     let mut bg_link = ""; // bindgen: --link=NAME, the library the bindings need on the link line
     let mut bg_header = ""; // bindgen: --header=SPELLING, how the emitted module #includes it
     let mut bg_incs = Vector::<String>::new(); // bindgen: -I search paths
@@ -2706,6 +2712,10 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     opt_report = "-";
                 } else if arg.starts_with("--opt-report=") && arg.len() > 13 {
                     opt_report = arg[13..];
+                } else if arg == "--layout-report" {
+                    layout_report = "-";
+                } else if arg.starts_with("--layout-report=") && arg.len() > 16 {
+                    layout_report = arg[16..];
                 } else if arg.starts_with("--") || file.len() != 0 {
                     co.reject(arg);
                 } else {
@@ -3059,6 +3069,15 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         opt_report_abs.push_str(opt_report);
         opt_report = opt_report_abs.as_str();
     }
+    if layout_report.len() == 0 && (mode == Mode::MODE_BUILD || mode == Mode::MODE_RELEASE) && layout_report_env.len() != 0 {
+        layout_report = layout_report_env.as_str();
+    }
+    if layout_report.len() != 0 && layout_report != "-" && !path::is_absolute(layout_report) {
+        layout_report_abs = canon_cwd();
+        layout_report_abs.push_byte(b'/');
+        layout_report_abs.push_str(layout_report);
+        layout_report = layout_report_abs.as_str();
+    }
     if co.diag_json {
         if co.diag_json_path.len() != 0 && !path::is_absolute(&co.diag_json_path) {
             let mut abs = canon_cwd();
@@ -3245,6 +3264,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     simd_dispatch: co.simd_dispatch.as_str(),
                     sysroot: "",
                     opt_report: "",
+                    layout_report: "",
                 };
                 return bsys::manifest_tools(&tm, &argv, &tcx);
             }
@@ -3325,6 +3345,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             simd_dispatch: co.simd_dispatch.as_str(),
             sysroot: bo.sysroot,
             opt_report: opt_report,
+            layout_report: layout_report,
         };
         return bsys::manifest_emit(&man, bo.profile, file, emit_sub, &cx, emit_id, emit_c);
     }
@@ -3396,6 +3417,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 simd_dispatch: co.simd_dispatch.as_str(),
                 sysroot: bo.sysroot,
                 opt_report: opt_report,
+                layout_report: layout_report,
             };
             if bo.out_dir.len() != 0 {
                 man.out_dir = String::from_str(bo.out_dir);
@@ -3466,6 +3488,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         cg_off: co.cg_off,
         lir_out: null,
         opt_report: opt_report,
+        layout_report: layout_report,
         no_trusted_code: &co.no_trusted_code,
         forbid_capabilities: &co.forbid_capabilities,
     };

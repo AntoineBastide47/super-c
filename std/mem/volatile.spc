@@ -8,6 +8,61 @@ unsafe const fn volatile_load<T>(p: *const T) T;
 @intrinsic("mem.volatile_store")
 unsafe const fn volatile_store<T>(p: *mut T, v: T);
 
+@intrinsic("mem.prefetch_read")
+unsafe const fn intrin_prefetch_read<T>(p: *const T);
+
+@intrinsic("mem.prefetch_write")
+unsafe const fn intrin_prefetch_write<T>(p: *mut T);
+
+@intrinsic("mem.nontemporal_load")
+unsafe const fn intrin_nt_load<T>(p: *const T) T;
+
+@intrinsic("mem.nontemporal_store")
+unsafe const fn intrin_nt_store<T>(p: *mut T, v: T);
+
+@intrinsic("mem.sfence")
+unsafe const fn intrin_sfence();
+
+/// Hint to the processor to prefetch the cache line holding `p` for reading into L1 (`prefetcht0`/`prfm pldl1keep`).
+/// Pure performance hint: never faults even if `p` is unmapped.
+pub const fn prefetch_read<T>(p: *const T)
+    panics if false
+{
+    unsafe intrin_prefetch_read(p);
+}
+
+/// Hint to the processor to prefetch the cache line holding `p` for writing (`prefetchw`/`prfm pstl1keep`).
+/// Pure performance hint: never faults even if `p` is unmapped.
+pub const fn prefetch_write<T>(p: *mut T)
+    panics if false
+{
+    unsafe intrin_prefetch_write(p);
+}
+
+/// Read `*p` with a non-temporal (streaming) cache hint (`movntdqa`/`ldnp` where supported).
+/// Safety: `p` is non-null, aligned for `T`, and points to an initialized `T`.
+pub unsafe const fn read_nontemporal<T: Copy>(p: *const T) T
+    panics if false
+{
+    return unsafe intrin_nt_load(p);
+}
+
+/// Store `v` at `*p` with a non-temporal (streaming) cache hint (`movnti`/`movntdq`/`stnp` where supported).
+/// Call `sfence()` before publishing written memory to other threads on x86-64.
+/// Safety: `p` is non-null, aligned for `T`, and valid for writes of a `T`.
+pub unsafe const fn write_nontemporal<T: Copy>(p: *mut T, v: T)
+    panics if false
+{
+    unsafe intrin_nt_store(p, v);
+}
+
+/// Order prior non-temporal stores before subsequent stores (`sfence` on x86-64, `dmb ishst` on arm64).
+pub const fn sfence()
+    panics if false
+{
+    unsafe intrin_sfence();
+}
+
 /// The value at `p`, read with one volatile access: no compiler pass removes the read, merges it with
 /// another access, or moves it across another volatile access.
 /// Safety: `p` is non-null, aligned for `T`, and points to an initialized `T`.

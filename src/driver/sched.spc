@@ -12,6 +12,12 @@ import driver::taskctl as tctl;
 const EMPTY_JOB: u32 = 0xFFFFFFFFu32;
 pub(package) const NO_GROUP: u32 = 0xFFFFFFFFu32;
 
+@platform(macos | ios)
+const SCHED_LINE: usize = 128;
+@platform(linux | android | windows | wasm)
+const SCHED_LINE: usize = 64;
+const LVL_STRIDE: usize = SCHED_LINE / 8;
+
 /// A job graph: `pending[j]` counts the dependencies job `j` still waits for, `succ` (CSR by
 /// job) lists the jobs that wait for it, `order` is the serial execution order (a topological
 /// order: every job after its dependencies), `est` the estimated bytes each job puts in flight
@@ -282,24 +288,30 @@ fn run_indep_worker(w: IndepWorker) {
 // before higher-level jobs wait on them, guaranteeing deadlock freedom.
 // ============================================================================
 
+@ordered
 struct DagState {
+    // Line 0+: read-only job graph & dispatch pointers (never mutated by workers).
     g: *const Jobs,
     pend: *mut u32,
     buf: *mut u32,
     lvl_off: *const usize,
-    lvl_head: *mut usize,
-    lvl_tail: *mut usize,
+    lvl_head: *mut usize, // strided by `LVL_STRIDE` usizes so each level sits on its own cache line
+    lvl_tail: *mut usize, // strided by `LVL_STRIDE` usizes so each level sits on its own cache line
     nlevels: usize,
     has_levels: bool,
-    floor: UnsafeCell<usize>,
-    done: UnsafeCell<usize>,
-    waiters: UnsafeCell<u32>,
-    wake_mu: psync::Mutex<u32>,
-    wake_cv: psync::Condvar,
     run: fn(*mut void, u32, usize) void,
     ctx: *mut void,
     ctl: *const tctl::Ctl,
     seed: u32,
+    // Separate cache lines for hot cross-worker atomics (`floor`, `done`, `waiters` + wake lock).
+    _pad0: [u8; SCHED_LINE],
+    floor: UnsafeCell<usize>,
+    _pad1: [u8; SCHED_LINE],
+    done: UnsafeCell<usize>,
+    _pad2: [u8; SCHED_LINE],
+    waiters: UnsafeCell<u32>,
+    wake_mu: psync::Mutex<u32>,
+    wake_cv: psync::Condvar,
 }
 
 struct DagWorker {
@@ -313,11 +325,11 @@ fn dag_has_ready_any(st: &DagState) bool {
     let f = unsafe atomic::load_usize(st.floor.get(), 4);
     for l in f..st.nlevels {
         let end = unsafe *(st.lvl_off + l + 1);
-        let h = unsafe atomic::load_usize(unsafe (st.lvl_head + l), 4);
+        let h = unsafe atomic::load_usize(unsafe (st.lvl_head + l * LVL_STRIDE), 4);
         if h >= end {
             continue;
         }
-        if h < unsafe atomic::load_usize(unsafe (st.lvl_tail + l), 4) {
+        if h < unsafe atomic::load_usize(unsafe (st.lvl_tail + l * LVL_STRIDE), 4) {
             return true;
         }
         if unsafe atomic::load_u32(unsafe (st.buf + h), 4) != EMPTY_JOB {
@@ -338,7 +350,7 @@ fn dag_finish_job(st: &DagState, g: &Jobs, j: u32) bool {
             } else {
                 0
             };
-            let pos = unsafe atomic::add_usize(unsafe (st.lvl_tail + sl), 1, 0);
+            let pos = unsafe atomic::add_usize(unsafe (st.lvl_tail + sl * LVL_STRIDE), 1, 0);
             unsafe atomic::store_u32(unsafe (st.buf + pos), s, 4);
             pushed += 1;
         }
@@ -374,7 +386,7 @@ fn run_dag_worker(w: DagWorker) {
         let mut l = f;
         while l < st.nlevels {
             let end = unsafe *(st.lvl_off + l + 1);
-            let h = unsafe atomic::load_usize(unsafe (st.lvl_head + l), 0);
+            let h = unsafe atomic::load_usize(unsafe (st.lvl_head + l * LVL_STRIDE), 0);
             if h >= end {
                 if l == f {
                     let _ = unsafe atomic::cas_usize(st.floor.get(), f, f + 1, true, 0, 0);
@@ -385,13 +397,13 @@ fn run_dag_worker(w: DagWorker) {
             }
             let v = unsafe atomic::load_u32(unsafe (st.buf + h), 1);
             if v != EMPTY_JOB {
-                if unsafe atomic::cas_usize(unsafe (st.lvl_head + l), h, h + 1, true, 1, 0) {
+                if unsafe atomic::cas_usize(unsafe (st.lvl_head + l * LVL_STRIDE), h, h + 1, true, 1, 0) {
                     j = v;
                     break;
                 }
                 continue;
             }
-            if h < unsafe atomic::load_usize(unsafe (st.lvl_tail + l), 0) {
+            if h < unsafe atomic::load_usize(unsafe (st.lvl_tail + l * LVL_STRIDE), 0) {
                 saw_inflight = true;
                 break;
             }
@@ -434,7 +446,9 @@ fn run_dag_worker(w: DagWorker) {
 // the same module in hot cache.
 // ============================================================================
 
+@ordered
 struct GrpState {
+    // Line 0+: read-only dispatch & group-table pointers.
     g: *const Jobs,
     pend: *mut u32,
     buf: *mut u32,
@@ -445,14 +459,17 @@ struct GrpState {
     grp_ready: *mut u64,
     ngroups: usize, // `0..ngroups` are exclusive groups; bucket `ngroups` is ungrouped
     nwords: usize,
-    done: UnsafeCell<usize>,
-    waiters: UnsafeCell<u32>,
-    wake_mu: psync::Mutex<u32>,
-    wake_cv: psync::Condvar,
     run: fn(*mut void, u32, usize) void,
     ctx: *mut void,
     ctl: *const tctl::Ctl,
     seed: u32,
+    // Separate cache lines for hot completion counter vs sleeper wake state.
+    _pad0: [u8; SCHED_LINE],
+    done: UnsafeCell<usize>,
+    _pad1: [u8; SCHED_LINE],
+    waiters: UnsafeCell<u32>,
+    wake_mu: psync::Mutex<u32>,
+    wake_cv: psync::Condvar,
 }
 
 struct GrpWorker {
@@ -823,14 +840,16 @@ pub(package) fn run_jobs_workers(
             grp_ready: grp_ready.index_mut(0),
             ngroups: ngroups,
             nwords: nwords,
-            done: UnsafeCell::new(0usize),
-            waiters: UnsafeCell::new(0u32),
-            wake_mu: psync::Mutex::<u32>::new(0),
-            wake_cv: psync::Condvar::new(),
             run: run,
             ctx: ctx,
             ctl: ctl,
             seed: seed,
+            _pad0: [0u8; SCHED_LINE],
+            done: UnsafeCell::new(0usize),
+            _pad1: [0u8; SCHED_LINE],
+            waiters: UnsafeCell::new(0u32),
+            wake_mu: psync::Mutex::<u32>::new(0),
+            wake_cv: psync::Condvar::new(),
         };
         let wg = psync::WaitGroup::new();
         wg.add(nworkers as i64);
@@ -877,11 +896,15 @@ pub(package) fn run_jobs_workers(
     for _ in 0..g.n {
         buf.push(EMPTY_JOB);
     }
-    let mut lvl_head = Vector::<usize>::with_capacity(nlevels);
-    let mut lvl_tail = Vector::<usize>::with_capacity(nlevels);
+    let mut lvl_head = Vector::<usize>::with_capacity(nlevels * LVL_STRIDE);
+    let mut lvl_tail = Vector::<usize>::with_capacity(nlevels * LVL_STRIDE);
     for l in 0..nlevels {
         lvl_head.push(lvl_off[l]);
         lvl_tail.push(lvl_off[l]);
+        for _ in 1..LVL_STRIDE {
+            lvl_head.push(0);
+            lvl_tail.push(0);
+        }
     }
 
     let mut ready = Vector::<u32>::new();
@@ -903,9 +926,9 @@ pub(package) fn run_jobs_workers(
             } else {
                 0
             };
-            let pos = lvl_tail[sl];
+            let pos = lvl_tail[sl * LVL_STRIDE];
             buf.set(pos, j);
-            lvl_tail.set(sl, pos + 1);
+            lvl_tail.set(sl * LVL_STRIDE, pos + 1);
         }
     } else if ready.len() > 0 {
         let j0 = ready[top];
@@ -914,9 +937,9 @@ pub(package) fn run_jobs_workers(
         } else {
             0
         };
-        let p0 = lvl_tail[sl0];
+        let p0 = lvl_tail[sl0 * LVL_STRIDE];
         buf.set(p0, j0);
-        lvl_tail.set(sl0, p0 + 1);
+        lvl_tail.set(sl0 * LVL_STRIDE, p0 + 1);
         for i in 0..ready.len() {
             if i != top {
                 let j = ready[i];
@@ -925,9 +948,9 @@ pub(package) fn run_jobs_workers(
                 } else {
                     0
                 };
-                let pos = lvl_tail[sl];
+                let pos = lvl_tail[sl * LVL_STRIDE];
                 buf.set(pos, j);
-                lvl_tail.set(sl, pos + 1);
+                lvl_tail.set(sl * LVL_STRIDE, pos + 1);
             }
         }
     }
@@ -942,15 +965,18 @@ pub(package) fn run_jobs_workers(
         lvl_tail: lvl_tail.index_mut(0),
         nlevels: nlevels,
         has_levels: has_levels,
-        floor: UnsafeCell::new(0usize),
-        done: UnsafeCell::new(0usize),
-        waiters: UnsafeCell::new(0u32),
-        wake_mu: psync::Mutex::<u32>::new(0),
-        wake_cv: psync::Condvar::new(),
         run: run,
         ctx: ctx,
         ctl: ctl,
         seed: seed,
+        _pad0: [0u8; SCHED_LINE],
+        floor: UnsafeCell::new(0usize),
+        _pad1: [0u8; SCHED_LINE],
+        done: UnsafeCell::new(0usize),
+        _pad2: [0u8; SCHED_LINE],
+        waiters: UnsafeCell::new(0u32),
+        wake_mu: psync::Mutex::<u32>::new(0),
+        wake_cv: psync::Condvar::new(),
     };
     let wg = psync::WaitGroup::new();
     wg.add(nworkers as i64);

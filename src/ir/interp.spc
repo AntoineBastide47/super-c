@@ -7711,8 +7711,8 @@ extend Interp {
             if rv.c == ir::IN_RETURN_ADDRESS {
                 return self.trap_none(IT_TRAP_UNSUPPORTED, "a return address has no compile-time value");
             }
-            if rv.c == ir::IN_VOLATILE_LOAD {
-                // At compile time a volatile access is an ordinary one.
+            if rv.c == ir::IN_VOLATILE_LOAD || rv.c == ir::IN_NT_LOAD {
+                // At compile time a volatile or non-temporal access is an ordinary one.
                 let pv = self.operand(b, env, b.oper_arg(rv.a as usize));
                 let mut v = none();
                 if self.failed || !self.loadp(pv, &mut v) {
@@ -7720,12 +7720,15 @@ extend Interp {
                 }
                 return v;
             }
-            if rv.c == ir::IN_VOLATILE_STORE {
+            if rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE {
                 let pv = self.operand(b, env, b.oper_arg(rv.a as usize));
                 let v = self.operand(b, env, b.oper_arg((rv.a + 1) as usize));
                 if self.failed || !self.store_through(pv, v) {
                     return self.bail();
                 }
+                return iv_unit();
+            }
+            if rv.c == ir::IN_PREFETCH_READ || rv.c == ir::IN_PREFETCH_WRITE || rv.c == ir::IN_SFENCE {
                 return iv_unit();
             }
             if rv.c == ir::IN_BOUNDS || rv.c == ir::IN_BOUNDS_PROVEN {

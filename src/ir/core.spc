@@ -665,6 +665,15 @@ pub(package) const fn simd_intrinsic(name: str) u32 {
     if name == "mem.volatile_load" || name == "mem.volatile_store" {
         return SI_HINT << 8 | pick(name == "mem.volatile_load", IN_VOLATILE_LOAD, IN_VOLATILE_STORE) as u32;
     }
+    if name == "mem.prefetch_read" || name == "mem.prefetch_write" {
+        return SI_HINT << 8 | pick(name == "mem.prefetch_read", IN_PREFETCH_READ, IN_PREFETCH_WRITE) as u32;
+    }
+    if name == "mem.nontemporal_load" || name == "mem.nontemporal_store" {
+        return SI_HINT << 8 | pick(name == "mem.nontemporal_load", IN_NT_LOAD, IN_NT_STORE) as u32;
+    }
+    if name == "mem.sfence" {
+        return SI_HINT << 8 | IN_SFENCE as u32;
+    }
     if name == "secret.declassify" {
         return SI_HINT << 8 | IN_DECLASSIFY as u32;
     }
@@ -918,6 +927,14 @@ pub(package) const IN_TYPE_NAME: u8 = 29;
 /// IN_DECLASSIFY(x): `x` unchanged (`std::crypto::secret`'s `declassify`): the constant-time check
 /// (`lir::ct`) no longer counts the value as secret.
 pub(package) const IN_DECLASSIFY: u8 = 30;
+/// IN_PREFETCH_READ(p) / IN_PREFETCH_WRITE(p): software cache prefetch hints on address `p`.
+pub(package) const IN_PREFETCH_READ: u8 = 31;
+pub(package) const IN_PREFETCH_WRITE: u8 = 32;
+/// IN_NT_LOAD(p) / IN_NT_STORE(p, v): non-temporal (streaming) cache-bypassing load and store.
+pub(package) const IN_NT_LOAD: u8 = 33;
+pub(package) const IN_NT_STORE: u8 = 34;
+/// IN_SFENCE(): store fence ordering prior non-temporal stores.
+pub(package) const IN_SFENCE: u8 = 35;
 
 /// True for the intrinsics whose `b` is a type, not an operand count: the measuring, describing and
 /// naming intrinsics and `dangling`.

@@ -449,9 +449,16 @@ pub(package) const fn mrs_tpidrro(rt: u32) u32 {
     return 0xD53BD060 | rt;
 }
 
+/// PRFM `prfop`, [rn, #imm12*8]: software prefetch (`prfop`: 0=pldl1keep, 1=pldl1strm, 2=pldl2keep,
+/// 4=pldl3keep, 16=pstl1keep, 17=pstl1strm).
+pub(package) const fn prfm(prfop: u32, rn: u32, imm12: u32) u32 {
+    return 0xF9800000 | (imm12 & 0xFFF) << 10 | (rn & 31) << 5 | prfop & 31;
+}
+
 pub(package) const RET: u32 = 0xD65F03C0;
 pub(package) const NOP: u32 = 0xD503201F;
 pub(package) const DMB_ISH: u32 = 0xD5033BBF;
+pub(package) const DMB_ISHST: u32 = 0xD5033ABF;
 
 pub(package) const fn brk(imm: u32) u32 {
     return 0xD4200000 | (imm & 0xFFFF) << 5;
