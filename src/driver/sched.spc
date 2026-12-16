@@ -7,16 +7,23 @@ import stdlib;
 import atomic;
 import std::parallel::runtime as prt;
 import std::parallel::sync as psync;
+import std::mem::cache as mem_cache;
+import std::numa as numa;
 import driver::taskctl as tctl;
 
 const EMPTY_JOB: u32 = 0xFFFFFFFFu32;
 pub(package) const NO_GROUP: u32 = 0xFFFFFFFFu32;
 
-@platform(macos | ios)
-const SCHED_LINE: usize = 128;
-@platform(linux | android | windows | wasm)
-const SCHED_LINE: usize = 64;
+const SCHED_LINE: usize = mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE;
 const LVL_STRIDE: usize = SCHED_LINE / 8;
+
+// Spread large shared job-graph arrays across NUMA nodes on multi-socket hosts so workers share
+// aggregate memory bandwidth instead of saturating the launching node's memory controller.
+fn interleave_u32(p: *mut u32, count: usize) {
+    if count >= 16384 && numa::node_count() > 1 {
+        let _ = unsafe numa::set_memory_policy(p, count * 4, numa::MemPolicy::Interleave(0));
+    }
+}
 
 /// A job graph: `pending[j]` counts the dependencies job `j` still waits for, `succ` (CSR by
 /// job) lists the jobs that wait for it, `order` is the serial execution order (a topological
@@ -304,12 +311,9 @@ struct DagState {
     ctl: *const tctl::Ctl,
     seed: u32,
     // Separate cache lines for hot cross-worker atomics (`floor`, `done`, `waiters` + wake lock).
-    _pad0: [u8; SCHED_LINE],
-    floor: UnsafeCell<usize>,
-    _pad1: [u8; SCHED_LINE],
-    done: UnsafeCell<usize>,
-    _pad2: [u8; SCHED_LINE],
-    waiters: UnsafeCell<u32>,
+    floor: mem_cache::CachePadded<UnsafeCell<usize>>,
+    done: mem_cache::CachePadded<UnsafeCell<usize>>,
+    waiters: mem_cache::CachePadded<UnsafeCell<u32>>,
     wake_mu: psync::Mutex<u32>,
     wake_cv: psync::Condvar,
 }
@@ -322,7 +326,7 @@ struct DagWorker {
 unsafe extend DagWorker as Send {}
 
 fn dag_has_ready_any(st: &DagState) bool {
-    let f = unsafe atomic::load_usize(st.floor.get(), 4);
+    let f = unsafe atomic::load_usize(st.floor.get().get(), 4);
     for l in f..st.nlevels {
         let end = unsafe *(st.lvl_off + l + 1);
         let h = unsafe atomic::load_usize(unsafe (st.lvl_head + l * LVL_STRIDE), 4);
@@ -355,15 +359,15 @@ fn dag_finish_job(st: &DagState, g: &Jobs, j: u32) bool {
             pushed += 1;
         }
     }
-    let prev_done = unsafe atomic::add_usize(st.done.get(), 1, 4);
+    let prev_done = unsafe atomic::add_usize(st.done.get().get(), 1, 4);
     if prev_done + 1 >= g.n {
-        if unsafe atomic::load_u32(st.waiters.get(), 4) != 0 {
+        if unsafe atomic::load_u32(st.waiters.get().get(), 4) != 0 {
             let _g = st.wake_mu.lock();
             st.wake_cv.notify_all();
         }
         return true;
     }
-    if pushed > 0 && unsafe atomic::load_u32(st.waiters.get(), 4) != 0 {
+    if pushed > 0 && unsafe atomic::load_u32(st.waiters.get().get(), 4) != 0 {
         let _g = st.wake_mu.lock();
         if pushed == 1 {
             st.wake_cv.notify_one();
@@ -381,7 +385,7 @@ fn run_dag_worker(w: DagWorker) {
     let run = st.run;
     loop {
         let mut j = EMPTY_JOB;
-        let mut f = unsafe atomic::load_usize(st.floor.get(), 0);
+        let mut f = unsafe atomic::load_usize(st.floor.get().get(), 0);
         let mut saw_inflight = false;
         let mut l = f;
         while l < st.nlevels {
@@ -389,7 +393,7 @@ fn run_dag_worker(w: DagWorker) {
             let h = unsafe atomic::load_usize(unsafe (st.lvl_head + l * LVL_STRIDE), 0);
             if h >= end {
                 if l == f {
-                    let _ = unsafe atomic::cas_usize(st.floor.get(), f, f + 1, true, 0, 0);
+                    let _ = unsafe atomic::cas_usize(st.floor.get().get(), f, f + 1, true, 0, 0);
                     f += 1;
                 }
                 l += 1;
@@ -410,19 +414,19 @@ fn run_dag_worker(w: DagWorker) {
             l += 1;
         }
         if j == EMPTY_JOB {
-            if unsafe atomic::load_usize(st.done.get(), 1) >= n {
+            if unsafe atomic::load_usize(st.done.get().get(), 1) >= n {
                 return;
             }
             if saw_inflight {
                 prt::yield_now();
                 continue;
             }
-            let _ = unsafe atomic::add_u32(st.waiters.get(), 1, 4);
+            let _ = unsafe atomic::add_u32(st.waiters.get().get(), 1, 4);
             let guard = st.wake_mu.lock();
-            if !dag_has_ready_any(st) && unsafe atomic::load_usize(st.done.get(), 4) < n {
+            if !dag_has_ready_any(st) && unsafe atomic::load_usize(st.done.get().get(), 4) < n {
                 st.wake_cv.wait_masked(&guard);
             }
-            let _ = unsafe atomic::sub_u32(st.waiters.get(), 1, 4);
+            let _ = unsafe atomic::sub_u32(st.waiters.get().get(), 1, 4);
             continue;
         }
         delay_if(j, st.seed);
@@ -464,10 +468,8 @@ struct GrpState {
     ctl: *const tctl::Ctl,
     seed: u32,
     // Separate cache lines for hot completion counter vs sleeper wake state.
-    _pad0: [u8; SCHED_LINE],
-    done: UnsafeCell<usize>,
-    _pad1: [u8; SCHED_LINE],
-    waiters: UnsafeCell<u32>,
+    done: mem_cache::CachePadded<UnsafeCell<usize>>,
+    waiters: mem_cache::CachePadded<UnsafeCell<u32>>,
     wake_mu: psync::Mutex<u32>,
     wake_cv: psync::Condvar,
 }
@@ -561,15 +563,15 @@ fn grp_run_one(st: &GrpState, j: u32, wid: usize, own_gr: usize) bool {
             wake_other += 1;
         }
     }
-    let prev_done = unsafe atomic::add_usize(st.done.get(), 1, 4);
+    let prev_done = unsafe atomic::add_usize(st.done.get().get(), 1, 4);
     if prev_done + 1 >= g.n {
-        if unsafe atomic::load_u32(st.waiters.get(), 4) != 0 {
+        if unsafe atomic::load_u32(st.waiters.get().get(), 4) != 0 {
             let _g = st.wake_mu.lock();
             st.wake_cv.notify_all();
         }
         return true;
     }
-    if wake_other > 0 && unsafe atomic::load_u32(st.waiters.get(), 4) != 0 {
+    if wake_other > 0 && unsafe atomic::load_u32(st.waiters.get().get(), 4) != 0 {
         let _g = st.wake_mu.lock();
         if wake_other == 1 {
             st.wake_cv.notify_one();
@@ -642,26 +644,26 @@ fn run_grp_worker(w: GrpWorker) {
             unsafe atomic::store_u32(unsafe (st.grp_busy + gr), 0, 4);
             if h < unsafe atomic::load_usize(tp, 4) {
                 let _ = unsafe atomic::or_u64(unsafe (st.grp_ready + (gr >> 6)), bit, 4);
-                if unsafe atomic::load_u32(st.waiters.get(), 4) != 0 {
+                if unsafe atomic::load_u32(st.waiters.get().get(), 4) != 0 {
                     let _g = st.wake_mu.lock();
                     st.wake_cv.notify_one();
                 }
             }
             continue;
         }
-        if unsafe atomic::load_usize(st.done.get(), 1) >= n {
+        if unsafe atomic::load_usize(st.done.get().get(), 1) >= n {
             return;
         }
         if saw_inflight {
             prt::yield_now();
             continue;
         }
-        let _ = unsafe atomic::add_u32(st.waiters.get(), 1, 4);
+        let _ = unsafe atomic::add_u32(st.waiters.get().get(), 1, 4);
         let guard = st.wake_mu.lock();
-        if !grp_has_claimable(st) && unsafe atomic::load_usize(st.done.get(), 4) < n {
+        if !grp_has_claimable(st) && unsafe atomic::load_usize(st.done.get().get(), 4) < n {
             st.wake_cv.wait_masked(&guard);
         }
-        let _ = unsafe atomic::sub_u32(st.waiters.get(), 1, 4);
+        let _ = unsafe atomic::sub_u32(st.waiters.get().get(), 1, 4);
     }
 }
 
@@ -829,6 +831,11 @@ pub(package) fn run_jobs_workers(
             }
         }
         let pend: *mut u32 = g.pending.index_mut(0);
+        if g.succ.len() > 0 {
+            interleave_u32(g.succ.index_mut(0), g.succ.len());
+        }
+        interleave_u32(pend, g.n);
+        interleave_u32(buf.index_mut(0), g.n);
         let st = GrpState {
             g: g,
             pend: pend,
@@ -844,10 +851,8 @@ pub(package) fn run_jobs_workers(
             ctx: ctx,
             ctl: ctl,
             seed: seed,
-            _pad0: [0u8; SCHED_LINE],
-            done: UnsafeCell::new(0usize),
-            _pad1: [0u8; SCHED_LINE],
-            waiters: UnsafeCell::new(0u32),
+            done: mem_cache::CachePadded::<UnsafeCell<usize>>::new(UnsafeCell::new(0usize)),
+            waiters: mem_cache::CachePadded::<UnsafeCell<u32>>::new(UnsafeCell::new(0u32)),
             wake_mu: psync::Mutex::<u32>::new(0),
             wake_cv: psync::Condvar::new(),
         };
@@ -956,6 +961,11 @@ pub(package) fn run_jobs_workers(
     }
 
     let pend: *mut u32 = g.pending.index_mut(0);
+    if g.succ.len() > 0 {
+        interleave_u32(g.succ.index_mut(0), g.succ.len());
+    }
+    interleave_u32(pend, g.n);
+    interleave_u32(buf.index_mut(0), g.n);
     let st = DagState {
         g: g,
         pend: pend,
@@ -969,12 +979,9 @@ pub(package) fn run_jobs_workers(
         ctx: ctx,
         ctl: ctl,
         seed: seed,
-        _pad0: [0u8; SCHED_LINE],
-        floor: UnsafeCell::new(0usize),
-        _pad1: [0u8; SCHED_LINE],
-        done: UnsafeCell::new(0usize),
-        _pad2: [0u8; SCHED_LINE],
-        waiters: UnsafeCell::new(0u32),
+        floor: mem_cache::CachePadded::<UnsafeCell<usize>>::new(UnsafeCell::new(0usize)),
+        done: mem_cache::CachePadded::<UnsafeCell<usize>>::new(UnsafeCell::new(0usize)),
+        waiters: mem_cache::CachePadded::<UnsafeCell<u32>>::new(UnsafeCell::new(0u32)),
         wake_mu: psync::Mutex::<u32>::new(0),
         wake_cv: psync::Condvar::new(),
     };

@@ -35,6 +35,8 @@ const SIGN_BIT: u64 = 1u64 << 63;
 // across threads and coroutine migrations. A 1024-entry epoch-tagged lock-free direct-mapped cache
 // (`(epoch << 32) | id`, acquire/release) absorbs repeat lookups without locks or static TLS; misses
 // lock only their hash shard (`h & 63`).
+import std::mem::cache as mem_cache;
+
 const BIG_SHARDS: usize = 64;
 const BIG_SHARD_MASK: usize = BIG_SHARDS - 1;
 const BIG_CHUNK_SHIFT: usize = 10;
@@ -42,18 +44,17 @@ const BIG_CHUNK_LEN: usize = 1 << BIG_CHUNK_SHIFT;
 const BIG_CHUNK_MASK: usize = BIG_CHUNK_LEN - 1;
 const BIG_MAX_CHUNKS_PER_SHARD: usize = 16;
 
+@align(mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE as u32)
 struct BigShard {
     lock: i32,
-    _pad0: i32,
     len: usize,
     nchunks: usize,
     tab: usize,
     cap: usize,
-    _pad: [u64; 11],
 }
 
 const fn big_shard_zero() BigShard {
-    return BigShard { lock: 0, _pad0: 0, len: 0, nchunks: 0, tab: 0, cap: 0, _pad: [0u64; 11] };
+    return BigShard { lock: 0, len: 0, nchunks: 0, tab: 0, cap: 0 };
 }
 
 const BIG_CACHE_LEN: usize = 4096;

@@ -17002,7 +17002,7 @@ extend Prover {
                     continue;
                 }
                 let rv = cb.rvalue(st.rvalue);
-                if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE) {
+                if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) {
                     return FP_ALL, NONE;
                 }
                 let pl = cb.place(st.place);
@@ -21906,7 +21906,7 @@ extend Prover {
                     continue;
                 }
                 let rv = cb.rvalue(st.rvalue);
-                if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE) {
+                if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) {
                     return NONE;
                 }
                 let pl = cb.place(st.place);
@@ -30193,7 +30193,7 @@ extend Prover {
         }
 
         let rv = cb.rvalue(s.rvalue);
-        if !all && rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE) {
+        if !all && rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) {
             self.mem_event(cb, cm, state);
         }
         // A borrow whose references end with a call: open until that call returns (`chain_close`).
@@ -42522,7 +42522,7 @@ extend Prover {
                 }
                 let pl = b.place(st.place);
                 let simd_w = rv.kind == ir::RV_SIMD && (ir::simd_op(rv.c).effect == ir::SM_WRITE || ir::simd_op(rv.c).effect == ir::SM_WRITE_LANES);
-                let plain = !(rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE) || simd_w);
+                let plain = !(rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) || simd_w);
                 if pl.proj_len != 0 && b.proj(pl.proj_start).kind == ir::PJ_DEREF && prefs.contains(
                     &ref_origin(b, &ldef, pl.base),
                 ) && !self.has_deref(b, &pl, 1) && plain {
@@ -44102,7 +44102,7 @@ extend Prover {
                         let simd_w = rv.kind == ir::RV_SIMD && (ir::simd_op(rv.c).effect == ir::SM_WRITE || ir::simd_op(
                             rv.c,
                         ).effect == ir::SM_WRITE_LANES);
-                        if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE) || simd_w {
+                        if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) || simd_w {
                             only_slice_writes = false;
                             break;
                         }

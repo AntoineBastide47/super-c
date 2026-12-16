@@ -23,6 +23,7 @@ import sc_runtime;
 import std::parallel::sync as sync;
 import std::parallel::atomics as atomics;
 import std::time;
+import std::mem::cache as mem_cache;
 import std::parallel::runtime as runtime;
 import std::spec::arith;
 
@@ -189,25 +190,14 @@ extend<T> ChannelState<T> as Free {
     }
 }
 
-// Platform-sized uninitialized cache-line padding so hot wait locks and Vyukov cursors sit on
-// separate cache lines (128B on Apple Silicon, 64B elsewhere) without zeroing padding bytes in `new_block`.
-@platform(macos | ios)
-type WaitPad = Array<u64, 12>;
+// Wait-queue lock + condvar pair placed on its own cache line via `CachePadded<ChanWait>`.
+@no_const
+pub struct ChanWait {
+    pub lock: sync::RawMutex,
+    pub cv: sync::Condvar,
+}
 
-@platform(linux | android | windows | wasm)
-type WaitPad = Array<u64, 4>;
-
-@platform(macos | ios)
-type CursorPad = Array<u64, 15>;
-
-@platform(linux | android | windows | wasm)
-type CursorPad = Array<u64, 7>;
-
-@platform(macos | ios)
-const LF_LINE: usize = 128;
-
-@platform(linux | android | windows | wasm)
-const LF_LINE: usize = 64;
+const LF_LINE: usize = mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE;
 
 // Bijective bit-rotation permutation for power-of-two Vyukov rings: maps consecutive sequence numbers
 // onto distinct cache lines (stride `1 << sh` slots) with zero extra memory. `sh == 0` is identity.
@@ -311,19 +301,11 @@ pub struct ChannelInner<T> {
     pub lf_sh: u8, // cache-line-strided rotation shift (`0` = identity)
     pub lf_inv_sh: u8, // `log2(lf_cap) - lf_sh`
     pub state: sync::Mutex<ChannelState<T>>,
-    // Separate cache lines for send waiters (`send_lock`/`not_full`), recv waiters (`recv_lock`/`not_empty`),
-    // and Vyukov producer (`lf_tail`) / consumer (`lf_head`) cursors. `Uninit` leaves padding untouched at
-    // construction time so `new_block` writes only live fields.
-    pub send_lock: sync::RawMutex,
-    pub not_full: sync::Condvar,
-    pad_send: Uninit<WaitPad>,
-    pub recv_lock: sync::RawMutex,
-    pub not_empty: sync::Condvar,
-    pad_recv: Uninit<WaitPad>,
-    pub lf_tail: usize, // atomic: next producer sequence position
-    pad_tail: Uninit<CursorPad>,
-    pub lf_head: usize, // atomic: next consumer sequence position
-    pad_head: Uninit<CursorPad>,
+    // Separate cache lines for send waiters, recv waiters, and Vyukov producer/consumer cursors.
+    pub send_wait: mem_cache::CachePadded<ChanWait>,
+    pub recv_wait: mem_cache::CachePadded<ChanWait>,
+    pub lf_tail: mem_cache::CachePadded<usize>, // atomic: next producer sequence position
+    pub lf_head: mem_cache::CachePadded<usize>, // atomic: next consumer sequence position
 }
 
 /// A bounded or unbounded MPMC channel. Create it with `Channel::<T>::bounded(n)` or `unbounded()`, then
@@ -574,16 +556,14 @@ pub fn new_block<T>(cap: usize, unbounded: bool) *mut ChannelInner<T>
         lf_sh: lf_sh,
         lf_inv_sh: lf_inv_sh,
         state: sync::Mutex::<ChannelState<T>>::new(st),
-        send_lock: sync::RawMutex { locked: 0, id: 0 },
-        not_full: sync::Condvar::new(),
-        pad_send: Uninit::<WaitPad> { none: 0 },
-        recv_lock: sync::RawMutex { locked: 0, id: 0 },
-        not_empty: sync::Condvar::new(),
-        pad_recv: Uninit::<WaitPad> { none: 0 },
-        lf_tail: 0,
-        pad_tail: Uninit::<CursorPad> { none: 0 },
-        lf_head: 0,
-        pad_head: Uninit::<CursorPad> { none: 0 },
+        send_wait: mem_cache::CachePadded::<ChanWait>::new(
+            ChanWait { lock: sync::RawMutex { locked: 0, id: 0 }, cv: sync::Condvar::new() },
+        ),
+        recv_wait: mem_cache::CachePadded::<ChanWait>::new(
+            ChanWait { lock: sync::RawMutex { locked: 0, id: 0 }, cv: sync::Condvar::new() },
+        ),
+        lf_tail: mem_cache::CachePadded::<usize>::new(0usize),
+        lf_head: mem_cache::CachePadded::<usize>::new(0usize),
     };
     return p;
 }
@@ -609,8 +589,8 @@ unsafe fn lf_drop_buffered<T>(p: *mut ChannelInner<T>)
     if !unsafe (*p).lf {
         return;
     }
-    let mut pos = unsafe (*p).lf_head;
-    let tail = unsafe (*p).lf_tail;
+    let mut pos = *unsafe (*p).lf_head.get();
+    let tail = *unsafe (*p).lf_tail.get();
     let slots = unsafe (*p).lf_slots;
     let cap = unsafe (*p).lf_cap;
     let mask = unsafe (*p).lf_mask;
@@ -673,7 +653,7 @@ fn lf_try_push<T>(p: *mut ChannelInner<T>, value: T) LfPush<T> {
     let pow2 = unsafe (*p).lf_pow2;
     let sh = unsafe (*p).lf_sh;
     let inv_sh = unsafe (*p).lf_inv_sh;
-    let mut pos = unsafe atomic::load_usize(&mut (*p).lf_tail, 0);
+    let mut pos = unsafe atomic::load_usize((*p).lf_tail.as_mut_ptr(), 0);
     let mut backoff: i32 = 1;
     loop {
         let idx = if pow2 {
@@ -686,7 +666,7 @@ fn lf_try_push<T>(p: *mut ChannelInner<T>, value: T) LfPush<T> {
         let turn = pos << 1;
         let dif = seq as isize - turn as isize;
         if dif == 0 {
-            if unsafe atomic::cas_usize(&mut (*p).lf_tail, pos, pos + 1, false, 0, 0) {
+            if unsafe atomic::cas_usize((*p).lf_tail.as_mut_ptr(), pos, pos + 1, false, 0, 0) {
                 unsafe (*sl).val = value;
                 unsafe atomic::store_usize(&mut unsafe (*sl).seq, turn | 1, LF_PUB_ORDER);
                 return Pushed;
@@ -700,7 +680,7 @@ fn lf_try_push<T>(p: *mut ChannelInner<T>, value: T) LfPush<T> {
         if backoff < 8 {
             backoff = backoff << 1;
         }
-        pos = unsafe atomic::load_usize(&mut (*p).lf_tail, 0);
+        pos = unsafe atomic::load_usize((*p).lf_tail.as_mut_ptr(), 0);
     }
 }
 
@@ -712,7 +692,7 @@ fn lf_try_pop<T>(p: *mut ChannelInner<T>) Option<T> {
     let pow2 = unsafe (*p).lf_pow2;
     let sh = unsafe (*p).lf_sh;
     let inv_sh = unsafe (*p).lf_inv_sh;
-    let mut pos = unsafe atomic::load_usize(&mut (*p).lf_head, 0);
+    let mut pos = unsafe atomic::load_usize((*p).lf_head.as_mut_ptr(), 0);
     let mut backoff: i32 = 1;
     loop {
         let idx = if pow2 {
@@ -725,7 +705,7 @@ fn lf_try_pop<T>(p: *mut ChannelInner<T>) Option<T> {
         let want = pos << 1 | 1;
         let dif = seq as isize - want as isize;
         if dif == 0 {
-            if unsafe atomic::cas_usize(&mut (*p).lf_head, pos, pos + 1, false, 0, 0) {
+            if unsafe atomic::cas_usize((*p).lf_head.as_mut_ptr(), pos, pos + 1, false, 0, 0) {
                 let v = unsafe {
                     (*sl).val
                 };
@@ -741,7 +721,7 @@ fn lf_try_pop<T>(p: *mut ChannelInner<T>) Option<T> {
         if backoff < 8 {
             backoff = backoff << 1;
         }
-        pos = unsafe atomic::load_usize(&mut (*p).lf_head, 0);
+        pos = unsafe atomic::load_usize((*p).lf_head.as_mut_ptr(), 0);
     }
 }
 
@@ -842,7 +822,7 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
     if limit == 0 {
         return 0;
     }
-    let mut pos = unsafe atomic::load_usize(&mut (*p).lf_tail, 0);
+    let mut pos = unsafe atomic::load_usize((*p).lf_tail.as_mut_ptr(), 0);
     let mut backoff: i32 = 1;
     loop {
         let idx0 = if pow2 {
@@ -864,7 +844,7 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
             if backoff < 8 {
                 backoff = backoff << 1;
             }
-            pos = unsafe atomic::load_usize(&mut (*p).lf_tail, 0);
+            pos = unsafe atomic::load_usize((*p).lf_tail.as_mut_ptr(), 0);
             continue;
         }
         let mut fit: usize = 1;
@@ -891,7 +871,7 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
                 fit = fit + 1;
             }
         }
-        if unsafe atomic::cas_usize(&mut (*p).lf_tail, pos, pos.wrapping_add(fit), false, 0, 0) {
+        if unsafe atomic::cas_usize((*p).lf_tail.as_mut_ptr(), pos, pos.wrapping_add(fit), false, 0, 0) {
             atomic::fence(1);
             lf_commit_push_batch(slots, sl0, pos, fit, cap, mask, pow2, sh, inv_sh, items);
             return fit as isize;
@@ -902,7 +882,7 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
         if backoff < 8 {
             backoff = backoff << 1;
         }
-        pos = unsafe atomic::load_usize(&mut (*p).lf_tail, 0);
+        pos = unsafe atomic::load_usize((*p).lf_tail.as_mut_ptr(), 0);
     }
 }
 
@@ -925,7 +905,7 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
     if limit == 0 {
         return 0;
     }
-    let mut pos = unsafe atomic::load_usize(&mut (*p).lf_head, 0);
+    let mut pos = unsafe atomic::load_usize((*p).lf_head.as_mut_ptr(), 0);
     let mut backoff: i32 = 1;
     loop {
         let idx0 = if pow2 {
@@ -947,7 +927,7 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
             if backoff < 8 {
                 backoff = backoff << 1;
             }
-            pos = unsafe atomic::load_usize(&mut (*p).lf_head, 0);
+            pos = unsafe atomic::load_usize((*p).lf_head.as_mut_ptr(), 0);
             continue;
         }
         let mut fit: usize = 1;
@@ -974,7 +954,7 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
                 fit = fit + 1;
             }
         }
-        if unsafe atomic::cas_usize(&mut (*p).lf_head, pos, pos.wrapping_add(fit), false, 0, 0) {
+        if unsafe atomic::cas_usize((*p).lf_head.as_mut_ptr(), pos, pos.wrapping_add(fit), false, 0, 0) {
             atomic::fence(1);
             out.reserve(fit);
             ghost let out0 = out.len();
@@ -1026,7 +1006,7 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
         if backoff < 8 {
             backoff = backoff << 1;
         }
-        pos = unsafe atomic::load_usize(&mut (*p).lf_head, 0);
+        pos = unsafe atomic::load_usize((*p).lf_head.as_mut_ptr(), 0);
     }
 }
 
@@ -1037,14 +1017,14 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
 fn lf_wake_recv<T>(p: *mut ChannelInner<T>, n: usize) {
     lf_wake_fence();
     let inner = &unsafe p[0];
-    if unlikely(unsafe lf_lock_is_locked(&mut (*p).recv_lock) || inner.not_empty.has_waiters()) {
-        unsafe sync::raw_mutex_lock(&mut (*p).recv_lock);
+    if unlikely(unsafe lf_lock_is_locked(&mut (*p).recv_wait.get_mut().lock) || inner.recv_wait.get().cv.has_waiters()) {
+        unsafe sync::raw_mutex_lock(&mut (*p).recv_wait.get_mut().lock);
         if n == 1 {
-            inner.not_empty.notify_one();
+            inner.recv_wait.get().cv.notify_one();
         } else {
-            inner.not_empty.notify_some(n);
+            inner.recv_wait.get().cv.notify_some(n);
         }
-        unsafe sync::raw_mutex_unlock(&mut (*p).recv_lock);
+        unsafe sync::raw_mutex_unlock(&mut (*p).recv_wait.get_mut().lock);
     }
 }
 
@@ -1053,14 +1033,14 @@ fn lf_wake_recv<T>(p: *mut ChannelInner<T>, n: usize) {
 fn lf_wake_send<T>(p: *mut ChannelInner<T>, n: usize) {
     lf_wake_fence();
     let inner = &unsafe p[0];
-    if unlikely(unsafe lf_lock_is_locked(&mut (*p).send_lock) || inner.not_full.has_waiters()) {
-        unsafe sync::raw_mutex_lock(&mut (*p).send_lock);
+    if unlikely(unsafe lf_lock_is_locked(&mut (*p).send_wait.get_mut().lock) || inner.send_wait.get().cv.has_waiters()) {
+        unsafe sync::raw_mutex_lock(&mut (*p).send_wait.get_mut().lock);
         if n == 1 {
-            inner.not_full.notify_one();
+            inner.send_wait.get().cv.notify_one();
         } else {
-            inner.not_full.notify_some(n);
+            inner.send_wait.get().cv.notify_some(n);
         }
-        unsafe sync::raw_mutex_unlock(&mut (*p).send_lock);
+        unsafe sync::raw_mutex_unlock(&mut (*p).send_wait.get_mut().lock);
     }
 }
 
@@ -1149,7 +1129,7 @@ extend<T> Sender<T> {
                         val = v;
                     },
                 }
-                if !inner.not_full.has_waiters() && runtime::worker_count() > 1 {
+                if !inner.send_wait.get().cv.has_waiters() && runtime::worker_count() > 1 {
                     let mut spins: i32 = 0;
                     while spins < LF_WAIT_SPINS {
                         sc_runtime::sc_rt_cpu_relax();
@@ -1165,7 +1145,7 @@ extend<T> Sender<T> {
                                 val = v;
                             },
                         }
-                        if inner.not_full.has_waiters() {
+                        if inner.send_wait.get().cv.has_waiters() {
                             break;
                         }
                         spins = spins + 1;
@@ -1178,16 +1158,16 @@ extend<T> Sender<T> {
                     let n_rcv = unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1);
                     holder = single_owner(g.get().sole_receiver, n_rcv);
                 }
-                unsafe sync::raw_mutex_lock(&mut (*self.inner).send_lock);
+                unsafe sync::raw_mutex_lock(&mut (*self.inner).send_wait.get_mut().lock);
                 atomic::fence(4);
                 switch lf_try_push(self.inner, val) {
                     Pushed => {
-                        unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+                        unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_wait.get_mut().lock);
                         lf_wake_recv(self.inner, 1);
                         return Sent;
                     },
                     Closed(v) => {
-                        unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+                        unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_wait.get_mut().lock);
                         return Rejected(v);
                     },
                     Full(v) => {
@@ -1203,13 +1183,13 @@ extend<T> Sender<T> {
                     eff_dl = sd;
                 }
                 if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
-                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_wait.get_mut().lock);
                     return Rejected(val);
                 }
                 let n_senders = (unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1)) as u64;
                 let n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
-                let r = unsafe inner.not_full.wait_raw_ex_unlock(
-                    &mut (*self.inner).send_lock,
+                let r = unsafe inner.send_wait.get().cv.wait_raw_ex_unlock(
+                    &mut (*self.inner).send_wait.get_mut().lock,
                     eff_dl,
                     true,
                     runtime::WK_CHANNEL_SEND,
@@ -1241,7 +1221,7 @@ extend<T> Sender<T> {
                 }
                 if likely(s.count < s.cap || s.unbounded) {
                     s.push(value);
-                    inner.not_empty.notify_one();
+                    inner.recv_wait.get().cv.notify_one();
                     return Sent;
                 }
                 n_senders = (unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1)) as u64;
@@ -1259,7 +1239,7 @@ extend<T> Sender<T> {
             if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
                 return Rejected(value);
             }
-            let r = unsafe inner.not_full.wait_raw_ex(
+            let r = unsafe inner.send_wait.get().cv.wait_raw_ex(
                 g.lock_handle(),
                 eff_dl,
                 true,
@@ -1307,7 +1287,7 @@ extend<T> Sender<T> {
             return Rejected(value);
         }
         s.push(value);
-        inner.not_empty.notify_one();
+        inner.recv_wait.get().cv.notify_one();
         return Sent;
     }
     @inline
@@ -1317,7 +1297,7 @@ extend<T> Sender<T> {
         ensures |r| r > 0 ==> r as int <= old(items.len()) as int && items.len() as int + r as int == old(items.len()) as int
     {
         let inner = self.get();
-        if !inner.not_full.has_waiters() && runtime::worker_count() > 1 {
+        if !inner.send_wait.get().cv.has_waiters() && runtime::worker_count() > 1 {
             let mut spins: i32 = 0;
             while spins < LF_WAIT_SPINS
                 invariant items.len() == old(items.len())
@@ -1327,7 +1307,7 @@ extend<T> Sender<T> {
                 if got != 0 {
                     return got;
                 }
-                if inner.not_full.has_waiters() {
+                if inner.send_wait.get().cv.has_waiters() {
                     break;
                 }
                 spins = spins + 1;
@@ -1379,17 +1359,17 @@ extend<T> Sender<T> {
                 let n_rcv = unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1);
                 holder = single_owner(g.get().sole_receiver, n_rcv);
             }
-            unsafe sync::raw_mutex_lock(&mut (*self.inner).send_lock);
+            unsafe sync::raw_mutex_lock(&mut (*self.inner).send_wait.get_mut().lock);
             atomic::fence(4);
             let p2 = lf_try_push_batch(self.inner, items);
             if p2 > 0 {
-                unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+                unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_wait.get_mut().lock);
                 sent = sent + p2 as usize;
                 lf_wake_recv(self.inner, p2 as usize);
                 continue;
             }
             if p2 < 0 {
-                unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+                unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_wait.get_mut().lock);
                 open = false;
                 break;
             }
@@ -1398,14 +1378,14 @@ extend<T> Sender<T> {
             }
             let sd = runtime::current_deadline();
             if sd != 0 && time::remaining_ns(sd) == 0 {
-                unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+                unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_wait.get_mut().lock);
                 cancelled = true;
                 break;
             }
             let n_senders = (unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1)) as u64;
             let n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
-            let r = unsafe inner.not_full.wait_raw_ex_unlock(
-                &mut (*self.inner).send_lock,
+            let r = unsafe inner.send_wait.get().cv.wait_raw_ex_unlock(
+                &mut (*self.inner).send_wait.get_mut().lock,
                 sd,
                 true,
                 runtime::WK_CHANNEL_SEND,
@@ -1478,7 +1458,7 @@ extend<T> Sender<T> {
                     cancelled = true;
                     break;
                 }
-                let r = unsafe inner.not_full.wait_raw_ex(
+                let r = unsafe inner.send_wait.get().cv.wait_raw_ex(
                     g.lock_handle(),
                     sd,
                     true,
@@ -1514,7 +1494,7 @@ extend<T> Sender<T> {
                     }
                 }
                 sent = sent + n;
-                inner.not_empty.notify_some(n);
+                inner.recv_wait.get().cv.notify_some(n);
             }
         }
         items.reverse();
@@ -1526,37 +1506,38 @@ extend<T> Sender<T> {
         if inner.lf {
             unsafe atomic::store_i32(&mut (*self.inner).a_closed, 1, 2);
             atomic::fence(4);
-            unsafe sync::raw_mutex_lock(&mut (*self.inner).recv_lock);
-            inner.not_empty.notify_all();
-            unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
-            unsafe sync::raw_mutex_lock(&mut (*self.inner).send_lock);
-            inner.not_full.notify_all();
-            unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+            unsafe sync::raw_mutex_lock(&mut (*self.inner).recv_wait.get_mut().lock);
+            inner.recv_wait.get().cv.notify_all();
+            unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
+            unsafe sync::raw_mutex_lock(&mut (*self.inner).send_wait.get_mut().lock);
+            inner.send_wait.get().cv.notify_all();
+            unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_wait.get_mut().lock);
             return;
         }
         let _g = inner.state.lock();
         unsafe atomic::store_i32(&mut (*self.inner).a_closed, 1, 2);
-        inner.not_empty.notify_all();
-        inner.not_full.notify_all();
+        inner.recv_wait.get().cv.notify_all();
+        inner.send_wait.get().cv.notify_all();
     }
 }
 
 extend<T> Sender<T> as Free {
     pub fn free(self: &mut Sender<T>) {
-        let inner = self.get();
-        if unsafe atomic::sub_i64(&mut (*self.inner).a_senders, 1, 3) == 1 {
+        let p = self.inner;
+        if unsafe atomic::sub_i64(&mut (*p).a_senders, 1, 3) == 1 {
             // No producers left: wake blocked receivers under the lock so they cannot miss the transition.
-            if inner.lf {
+            if unsafe (*p).lf {
                 atomic::fence(4);
-                unsafe sync::raw_mutex_lock(&mut (*self.inner).recv_lock);
-                inner.not_empty.notify_all();
-                unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+                unsafe sync::raw_mutex_lock(&mut (*p).recv_wait.get_mut().lock);
+                (unsafe (*p).recv_wait.get()).cv.notify_all();
+                unsafe sync::raw_mutex_unlock(&mut (*p).recv_wait.get_mut().lock);
             } else {
+                let inner = self.get();
                 let _g = inner.state.lock();
-                inner.not_empty.notify_all();
+                inner.recv_wait.get().cv.notify_all();
             }
         }
-        unsafe release(self.inner);
+        unsafe release(p);
     }
 }
 
@@ -1596,7 +1577,7 @@ extend<T> Receiver<T> {
                     },
                     None => {},
                 }
-                if !inner.not_empty.has_waiters() && runtime::worker_count() > 1 {
+                if !inner.recv_wait.get().cv.has_waiters() && runtime::worker_count() > 1 {
                     let mut spins: i32 = 0;
                     while spins < LF_WAIT_SPINS {
                         if unlikely(
@@ -1615,7 +1596,7 @@ extend<T> Receiver<T> {
                             },
                             None => {},
                         }
-                        if inner.not_empty.has_waiters() {
+                        if inner.recv_wait.get().cv.has_waiters() {
                             break;
                         }
                         spins = spins + 1;
@@ -1628,11 +1609,11 @@ extend<T> Receiver<T> {
                     let n_snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
                     holder = single_owner(g.get().sole_sender, n_snd);
                 }
-                unsafe sync::raw_mutex_lock(&mut (*self.inner).recv_lock);
+                unsafe sync::raw_mutex_lock(&mut (*self.inner).recv_wait.get_mut().lock);
                 atomic::fence(4);
                 switch lf_try_pop(self.inner) {
                     Some(v) => {
-                        unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+                        unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
                         lf_wake_send(self.inner, 1);
                         return Some(v);
                     },
@@ -1641,10 +1622,10 @@ extend<T> Receiver<T> {
                 let closed = unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0;
                 let snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
                 if closed || snd == 0 {
-                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
                     // Drain any in-flight sender that claimed a slot before close() before reporting empty.
-                    if unsafe atomic::load_usize(&mut (*self.inner).lf_head, 1) != unsafe atomic::load_usize(
-                        &mut (*self.inner).lf_tail,
+                    if unsafe atomic::load_usize((*self.inner).lf_head.as_mut_ptr(), 1) != unsafe atomic::load_usize(
+                        (*self.inner).lf_tail.as_mut_ptr(),
                         1,
                     ) {
                         sc_runtime::sc_rt_cpu_relax();
@@ -1661,12 +1642,12 @@ extend<T> Receiver<T> {
                     eff_dl = sd;
                 }
                 if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
-                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
                     return None;
                 }
                 let n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
-                let r = unsafe inner.not_empty.wait_raw_ex_unlock(
-                    &mut (*self.inner).recv_lock,
+                let r = unsafe inner.recv_wait.get().cv.wait_raw_ex_unlock(
+                    &mut (*self.inner).recv_wait.get_mut().lock,
                     eff_dl,
                     true,
                     runtime::WK_CHANNEL_RECV,
@@ -1693,7 +1674,7 @@ extend<T> Receiver<T> {
                 let sm = g.get_mut();
                 if likely(sm.count > 0) {
                     let v = sm.pop();
-                    inner.not_full.notify_one();
+                    inner.send_wait.get().cv.notify_one();
                     return Some(v);
                 }
                 let closed = unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0;
@@ -1716,7 +1697,7 @@ extend<T> Receiver<T> {
             if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
                 return None;
             }
-            let r = unsafe inner.not_empty.wait_raw_ex(
+            let r = unsafe inner.recv_wait.get().cv.wait_raw_ex(
                 g.lock_handle(),
                 eff_dl,
                 true,
@@ -1759,7 +1740,7 @@ extend<T> Receiver<T> {
             return None;
         }
         let v = s.pop();
-        inner.not_full.notify_one();
+        inner.send_wait.get().cv.notify_one();
         return Some(v);
     }
     @inline
@@ -1781,7 +1762,7 @@ extend<T> Receiver<T> {
                 lf_wake_send(self.inner, got);
                 return got;
             }
-            if !inner.not_empty.has_waiters() && runtime::worker_count() > 1 {
+            if !inner.recv_wait.get().cv.has_waiters() && runtime::worker_count() > 1 {
                 let mut spins: i32 = 0;
                 while spins < LF_WAIT_SPINS
                     invariant out.len() == old(out.len())
@@ -1800,7 +1781,7 @@ extend<T> Receiver<T> {
                         lf_wake_send(self.inner, g_spin);
                         return g_spin;
                     }
-                    if inner.not_empty.has_waiters() {
+                    if inner.recv_wait.get().cv.has_waiters() {
                         break;
                     }
                     spins = spins + 1;
@@ -1812,20 +1793,20 @@ extend<T> Receiver<T> {
                 let n_snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
                 holder = single_owner(g.get().sole_sender, n_snd);
             }
-            unsafe sync::raw_mutex_lock(&mut (*self.inner).recv_lock);
+            unsafe sync::raw_mutex_lock(&mut (*self.inner).recv_wait.get_mut().lock);
             atomic::fence(4);
             let g2 = lf_try_pop_batch(self.inner, out, max);
             if g2 > 0 {
-                unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+                unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
                 lf_wake_send(self.inner, g2);
                 return g2;
             }
             let closed = unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0;
             let snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
             if closed || snd == 0 {
-                unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
-                if unsafe atomic::load_usize(&mut (*self.inner).lf_head, 1) != unsafe atomic::load_usize(
-                    &mut (*self.inner).lf_tail,
+                unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
+                if unsafe atomic::load_usize((*self.inner).lf_head.as_mut_ptr(), 1) != unsafe atomic::load_usize(
+                    (*self.inner).lf_tail.as_mut_ptr(),
                     1,
                 ) {
                     sc_runtime::sc_rt_cpu_relax();
@@ -1838,12 +1819,12 @@ extend<T> Receiver<T> {
             }
             let sd = runtime::current_deadline();
             if sd != 0 && time::remaining_ns(sd) == 0 {
-                unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_lock);
+                unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
                 return 0;
             }
             let n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
-            let r = unsafe inner.not_empty.wait_raw_ex_unlock(
-                &mut (*self.inner).recv_lock,
+            let r = unsafe inner.recv_wait.get().cv.wait_raw_ex_unlock(
+                &mut (*self.inner).recv_wait.get_mut().lock,
                 sd,
                 true,
                 runtime::WK_CHANNEL_RECV,
@@ -1908,7 +1889,7 @@ extend<T> Receiver<T> {
             if sd != 0 && time::remaining_ns(sd) == 0 {
                 return 0;
             }
-            let r = unsafe inner.not_empty.wait_raw_ex(
+            let r = unsafe inner.recv_wait.get().cv.wait_raw_ex(
                 g.lock_handle(),
                 sd,
                 true,
@@ -1939,27 +1920,28 @@ extend<T> Receiver<T> {
             pulled = pulled + 1;
         }
         // Each slot freed can admit one sender.
-        inner.not_full.notify_some(pulled);
+        inner.send_wait.get().cv.notify_some(pulled);
         return pulled;
     }
 }
 
 extend<T> Receiver<T> as Free {
     pub fn free(self: &mut Receiver<T>) {
-        let inner = self.get();
-        if unsafe atomic::sub_i64(&mut (*self.inner).a_receivers, 1, 3) == 1 {
+        let p = self.inner;
+        if unsafe atomic::sub_i64(&mut (*p).a_receivers, 1, 3) == 1 {
             // No consumers left: wake blocked senders under the lock so they cannot miss the transition.
-            if inner.lf {
+            if unsafe (*p).lf {
                 atomic::fence(4);
-                unsafe sync::raw_mutex_lock(&mut (*self.inner).send_lock);
-                inner.not_full.notify_all();
-                unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_lock);
+                unsafe sync::raw_mutex_lock(&mut (*p).send_wait.get_mut().lock);
+                (unsafe (*p).send_wait.get()).cv.notify_all();
+                unsafe sync::raw_mutex_unlock(&mut (*p).send_wait.get_mut().lock);
             } else {
+                let inner = self.get();
                 let _g = inner.state.lock();
-                inner.not_full.notify_all();
+                inner.send_wait.get().cv.notify_all();
             }
         }
-        unsafe release(self.inner);
+        unsafe release(p);
     }
 }
 
@@ -1970,13 +1952,13 @@ extend<T> Sender<T> as sync::Selectable {
     /// The channel's send-wait lock (`send_lock` for lock-free bounded, `state` otherwise).
     pub unsafe fn select_lock(self: &Sender<T>) *mut sync::RawMutex {
         if self.get().lf {
-            return &mut unsafe (*self.inner).send_lock;
+            return &mut unsafe (*self.inner).send_wait.get_mut().lock;
         }
         return unsafe self.get().state.raw_handle();
     }
     /// The queue a blocked `send` waits on.
     pub unsafe fn select_queue(self: &Sender<T>) *const sync::Condvar {
-        return &self.get().not_full;
+        return &self.get().send_wait.get().cv;
     }
     /// Would `try_send` do something other than wait? A closed or receiver-less channel counts as ready:
     /// `try_send` hands the value straight back rather than blocking.
@@ -1997,7 +1979,7 @@ extend<T> Sender<T> as sync::Selectable {
             let pow2 = inner.lf_pow2;
             let sh = inner.lf_sh;
             let inv_sh = inner.lf_inv_sh;
-            let mut pos = unsafe atomic::load_usize(&mut (*self.inner).lf_tail, 0);
+            let mut pos = unsafe atomic::load_usize((*self.inner).lf_tail.as_mut_ptr(), 0);
             loop {
                 let idx = if pow2 {
                     lf_pow2_idx(pos, mask, sh, inv_sh)
@@ -2013,7 +1995,7 @@ extend<T> Sender<T> as sync::Selectable {
                 if dif < 0 {
                     return false;
                 }
-                pos = unsafe atomic::load_usize(&mut (*self.inner).lf_tail, 0);
+                pos = unsafe atomic::load_usize((*self.inner).lf_tail.as_mut_ptr(), 0);
             }
         }
         let s = unsafe inner.state.locked_ref();
@@ -2025,13 +2007,13 @@ extend<T> Receiver<T> as sync::Selectable {
     /// The channel's recv-wait lock (`recv_lock` for lock-free bounded, `state` otherwise).
     pub unsafe fn select_lock(self: &Receiver<T>) *mut sync::RawMutex {
         if self.get().lf {
-            return &mut unsafe (*self.inner).recv_lock;
+            return &mut unsafe (*self.inner).recv_wait.get_mut().lock;
         }
         return unsafe self.get().state.raw_handle();
     }
     /// The queue a blocked `recv` waits on.
     pub unsafe fn select_queue(self: &Receiver<T>) *const sync::Condvar {
-        return &self.get().not_empty;
+        return &self.get().recv_wait.get().cv;
     }
     /// Would `try_recv` do something other than wait? A drained channel with no senders left counts as
     /// ready: `recv` returns `None` at once rather than blocking.
@@ -2052,7 +2034,7 @@ extend<T> Receiver<T> as sync::Selectable {
             let pow2 = inner.lf_pow2;
             let sh = inner.lf_sh;
             let inv_sh = inner.lf_inv_sh;
-            let mut pos = unsafe atomic::load_usize(&mut (*self.inner).lf_head, 0);
+            let mut pos = unsafe atomic::load_usize((*self.inner).lf_head.as_mut_ptr(), 0);
             loop {
                 let idx = if pow2 {
                     lf_pow2_idx(pos, mask, sh, inv_sh)
@@ -2068,7 +2050,7 @@ extend<T> Receiver<T> as sync::Selectable {
                 if dif < 0 {
                     return false;
                 }
-                pos = unsafe atomic::load_usize(&mut (*self.inner).lf_head, 0);
+                pos = unsafe atomic::load_usize((*self.inner).lf_head.as_mut_ptr(), 0);
             }
         }
         let s = unsafe inner.state.locked_ref();

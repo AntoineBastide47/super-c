@@ -912,7 +912,7 @@ fn taint(b: &ir::CoreBody, ow: &mut bfx::Owner) Taint {
             if src == ir::IR_NONE {
                 continue;
             }
-            if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE) && tn.raw == ir::IR_NONE {
+            if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) && tn.raw == ir::IR_NONE {
                 // Inline assembly can keep any address it is given; a volatile store keeps the one
                 // it stores.
                 tn.raw = src;

@@ -18,6 +18,7 @@ import link::util as lku;
 import std::platform::fs;
 import std::platform::process;
 import std::platform::clock as pclock;
+import std::platform::vm;
 import string as cstring;
 import sc_runtime;
 
@@ -657,7 +658,8 @@ pub(package) struct View {
     at: Map<u64, Place>,
     offsets: Vector<u32>,
     bytes: String,
-    file: UnsafeCell<fs::File>,
+    pack_map: Option<vm::Mapping>,
+    file: UnsafeCell<Option<fs::File>>,
     lock: UnsafeCell<i32>,
 }
 
@@ -693,27 +695,47 @@ extend View {
         if !load_raw_strings(&mut r, &mut offsets, &mut bytes) || r.left() != 0 {
             return None;
         }
-        let mut f = switch fs::open(format("{}/pack", dir).as_str(), fs::OpenOptions { read: true }) {
-            Ok(x) => x,
-            Err(_) => {
-                return None;
+        let pack_path = format("{}/pack", dir);
+        let mut pack_map: Option<vm::Mapping> = None;
+        let mut pack_file: Option<fs::File> = None;
+        switch vm::map_file_readonly(&pack_path) {
+            Ok(mut m) => {
+                if m.len() < HEAD {
+                    return None;
+                }
+                let _ = m.advise_all(vm::Advice::Random);
+                let mut hr = Reader::new(m.as_ptr(), HEAD);
+                if hr.u64() != MAGIC || hr.u64() != VER || hr.u64() != cfg_hi || hr.u64() != cfg_lo || hr.u64() != nonce {
+                    return None;
+                }
+                pack_map = Some(m);
             },
-        };
-        let mut hb = Vector::<u8>::new();
-        hb.resize_default(HEAD);
-        if !read_all(&mut f, &mut hb) {
-            return None;
-        }
-        let mut hr = Reader::new(hb.as_ptr(), hb.len());
-        if hr.u64() != MAGIC || hr.u64() != VER || hr.u64() != cfg_hi || hr.u64() != cfg_lo || hr.u64() != nonce {
-            return None;
+            Err(_) => {
+                let mut f = switch fs::open(&pack_path, fs::OpenOptions { read: true }) {
+                    Ok(x) => x,
+                    Err(_) => {
+                        return None;
+                    },
+                };
+                let mut hb = Vector::<u8>::new();
+                hb.resize_default(HEAD);
+                if !read_all(&mut f, &mut hb) {
+                    return None;
+                }
+                let mut hr = Reader::new(hb.as_ptr(), hb.len());
+                if hr.u64() != MAGIC || hr.u64() != VER || hr.u64() != cfg_hi || hr.u64() != cfg_lo || hr.u64() != nonce {
+                    return None;
+                }
+                pack_file = Some(f);
+            },
         }
         return Some(
             View {
                 at: at,
                 offsets: offsets,
                 bytes: bytes,
-                file: UnsafeCell::<fs::File>::new(f),
+                pack_map: pack_map,
+                file: UnsafeCell::<Option<fs::File>>::new(pack_file),
                 lock: UnsafeCell::<i32>::new(0),
             },
         );
@@ -742,11 +764,28 @@ extend View {
         if pl.kb != kb {
             return None;
         }
+        switch &self.pack_map {
+            Some(m) => {
+                let mlen = m.len() as u64;
+                if pl.off > mlen || pl.len > mlen - pl.off {
+                    return None;
+                }
+                let mut r = Reader::new(unsafe (m.as_ptr() + pl.off as usize), pl.len as usize);
+                let mut e = load_new::<Ent>(&mut r);
+                if !r.ok || r.left() != 0 || e.ka != ka || e.kb != kb || !valid(&e, self.str_count()) {
+                    return None;
+                }
+                return Some(replace(&mut e.main, Body::empty()));
+            },
+            None => {},
+        }
         let mut raw = Vector::<u8>::new();
         raw.resize_default(pl.len as usize);
         unsafe sc_runtime::sc_rt_spin_lock(self.lock.get());
-        let f = unsafe &mut *self.file.get();
-        let read = f.seek(fs::SeekFrom::Start(pl.off)).is_ok() && read_all(f, &mut raw);
+        let read = switch unsafe &mut *self.file.get() {
+            Some(f) => f.seek(fs::SeekFrom::Start(pl.off)).is_ok() && read_all(f, &mut raw),
+            None => false,
+        };
         unsafe sc_runtime::sc_rt_spin_unlock(self.lock.get());
         if !read {
             return None;

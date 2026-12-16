@@ -944,6 +944,30 @@ pub unsafe const fn store_aligned<T: SimdElement, const N: usize, const A: usize
     store_unaligned::<T, N>(p, v);
 }
 
+/// Non-temporal (streaming) load of `N` elements at `p`, bypassing cache allocation where supported
+/// (`movntdqa`/`vmovntdqa` on x86-64, `ldnp` on arm64).
+/// Safety: `p` is non-null, aligned to `sizeof(Simd<T, N>)`, and points to `N` initialized elements.
+@intrinsic("simd.load_nt")
+pub unsafe const fn load_nt<T: SimdElement, const N: usize>(p: *const T) Simd<T, N>;
+
+/// Non-temporal (streaming) store of `v` into `N` elements at `p`, bypassing cache allocation where
+/// supported (`movntdq`/`vmovntdq` on x86-64, `stnp` on arm64). Follow streaming stores with
+/// `sfence()` (or `std::mem::volatile::sfence()`) before publishing the memory to other threads on x86-64.
+/// Safety: `p` is non-null, aligned to `sizeof(Simd<T, N>)`, and valid for writes of `N` elements.
+@intrinsic("simd.store_nt")
+pub unsafe const fn store_nt<T: SimdElement, const N: usize>(p: *mut T, v: Simd<T, N>);
+
+@intrinsic("mem.sfence")
+unsafe const fn intrin_simd_sfence();
+
+/// Order prior non-temporal SIMD stores (`store_nt`) before subsequent stores (`sfence` on x86-64,
+/// `dmb ishst` on arm64).
+pub const fn sfence()
+    panics if false
+{
+    unsafe intrin_simd_sfence();
+}
+
 /// The `cols` bytes of each of `rows` rows (one to four, `stride` bytes apart from `src`) by column into
 /// the `cols` words at `dst`: word `j` holds byte `j` of row `r` in bits `8 * r` to `8 * r + 7`, zero for
 /// the rows past `rows`. The operand layout of the four-byte dot products (x86 VPDPBUSD and AMX TDPBSSD,

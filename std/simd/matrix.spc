@@ -5,6 +5,7 @@
 // aside; `f16` and `bf16` inputs widen exactly to `f32` first.
 import std::cpu;
 import std::cpu::detect as detect;
+import std::cpu::topology as topo;
 import std::spec::seq as *;
 import std::simd;
 import sc_sme;
@@ -425,256 +426,353 @@ fn mul_widened<const E: usize, const F: usize>(
     mul_f32_on(c, w[0..m * k], w[m * k..m * k + k * n], m, k, n);
 }
 
+// Column strip width `nb` (multiple of `vec_lanes`) sized so one `c` output strip plus one `b`
+// panel row fits inside L1d (`l1d / 4`), clamped to `[64, 4096]`. Preserves exact `p = 0..k` order.
+fn l1d_strip_elems(elem_bytes: usize, vec_lanes: usize) usize
+    requires elem_bytes > 0 && vec_lanes > 0
+    ensures |r| r >= vec_lanes
+    panics if true
+{
+    let l1d = topo::topology().l1d.size_bytes;
+    let budget = if l1d >= 16384 {
+        l1d / 4
+    } else {
+        8192usize
+    };
+    let mut nb = budget / elem_bytes;
+    if nb < 64 {
+        nb = 64;
+    }
+    if nb > 4096 {
+        nb = 4096;
+    }
+    let blocks = nb / vec_lanes;
+    if blocks == 0 {
+        return vec_lanes;
+    }
+    return blocks * vec_lanes;
+}
+
+// Block edge for `transpose_f32`: one cache line of `f32` elements (16 on 64B lines, 32 on 128B lines).
+fn transpose_block_size() usize
+    ensures |r| r >= 16
+    panics if true
+{
+    let cl = topo::cache_line_size() / 4;
+    if cl >= 32 {
+        return 32;
+    }
+    return 16;
+}
+
 // The portable kernel: each row of `c` from +0.0, then for each p the row of `b` times `a[i][p]` added
-// with one rounding, 16 lanes at a time, `mul_add` past them.
-const fn mul_f32_lanes(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize)
-    panics if false
-{
+// with one rounding, 16 lanes at a time, tiled by L1d column strips.
+fn mul_f32_lanes(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize) {
     if fits(c.len(), m, n) && fits(a.len(), m, k) && fits(b.len(), k, n) {
-        fma_rows_f32(c, a, b, m, k, n, true);
+        fma_rows_f32(c, a, b, m, k, n, true, l1d_strip_elems(4, 16));
     }
 }
 
-const fn mul_add_f32_lanes(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize)
-    panics if false
-{
+fn mul_add_f32_lanes(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize) {
     if fits(c.len(), m, n) && fits(a.len(), m, k) && fits(b.len(), k, n) {
-        fma_rows_f32(c, a, b, m, k, n, false);
+        fma_rows_f32(c, a, b, m, k, n, false, l1d_strip_elems(4, 16));
     }
 }
 
-// Per row of `c` (first set to +0.0 when `zero`), the chains of fused multiply-adds over p in order.
-const fn fma_rows_f32(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize, zero: bool)
+// Per row of `c` (first set to +0.0 when `zero`), the chains of fused multiply-adds over p in order,
+// blocked across columns in strips of `nb` elements so the active output strip stays resident in L1d.
+const fn fma_rows_f32(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize, zero: bool, nb: usize)
     requires m as int * n as int == c.len() as int
     requires m as int * k as int == a.len() as int
     requires k as int * n as int == b.len() as int
+    requires nb >= 16
     panics if false
 {
-    let nv = n - n % 16;
     for i in 0..m {
         mat_row_bound(i as int, m as int, n as int);
         mat_row_bound(i as int, m as int, k as int);
         let row = i * n;
         let arow = i * k;
-        if zero {
-            for j in 0..n {
+        let mut j0: usize = 0;
+        while j0 < n
+            invariant j0 <= n
+            decreases n - j0
+        {
+            let je = if n - j0 < nb {
+                n
+            } else {
+                j0 + nb
+            };
+            let jv = je - (je - j0) % 16;
+            if zero {
+                for j in j0..je {
+                    c[row + j] = 0.0;
+                }
+            }
+            for p in 0..k {
+                mat_row_bound(p as int, k as int, n as int);
+                let x = a[arow + p];
+                let xv = Simd::<f32, 16>::splat(x);
+                let brow = p * n;
+                let mut j = j0;
+                while j < jv
+                    invariant j0 <= j && j <= jv && jv <= je && je <= n && (jv - j) % 16 == 0
+                    decreases jv - j
+                {
+                    simd::store(
+                        c,
+                        row + j,
+                        xv.fma(simd::load::<f32, 16>(b, brow + j), simd::load::<f32, 16>(c, row + j)),
+                    );
+                    j += 16;
+                }
+                while j < je
+                    invariant j <= je && je <= n
+                    decreases je - j
+                {
+                    c[row + j] = x.mul_add(b[brow + j], c[row + j]);
+                    j += 1;
+                }
+            }
+            j0 = je;
+        }
+    }
+}
+
+const fn mul_f64_lanes_checked(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize, nb: usize)
+    requires m as int * n as int == c.len() as int
+    requires m as int * k as int == a.len() as int
+    requires k as int * n as int == b.len() as int
+    requires nb >= 8
+    panics if false
+{
+    for i in 0..m {
+        mat_row_bound(i as int, m as int, n as int);
+        mat_row_bound(i as int, m as int, k as int);
+        let row = i * n;
+        let arow = i * k;
+        let mut j0: usize = 0;
+        while j0 < n
+            invariant j0 <= n
+            decreases n - j0
+        {
+            let je = if n - j0 < nb {
+                n
+            } else {
+                j0 + nb
+            };
+            let jv = je - (je - j0) % 8;
+            for j in j0..je {
                 c[row + j] = 0.0;
             }
-        }
-        for p in 0..k {
-            mat_row_bound(p as int, k as int, n as int);
-            let x = a[arow + p];
-            let xv = Simd::<f32, 16>::splat(x);
-            let brow = p * n;
-            let mut j: usize = 0;
-            while j < nv
-                invariant j <= nv && j % 16 == 0
-                decreases nv - j
-            {
-                simd::store(c, row + j, xv.fma(simd::load::<f32, 16>(b, brow + j), simd::load::<f32, 16>(c, row + j)));
-                j += 16;
+            for p in 0..k {
+                mat_row_bound(p as int, k as int, n as int);
+                let x = a[arow + p];
+                let xv = Simd::<f64, 8>::splat(x);
+                let brow = p * n;
+                let mut j = j0;
+                while j < jv
+                    invariant j0 <= j && j <= jv && jv <= je && je <= n && (jv - j) % 8 == 0
+                    decreases jv - j
+                {
+                    simd::store(c, row + j, xv.fma(simd::load::<f64, 8>(b, brow + j), simd::load::<f64, 8>(c, row + j)));
+                    j += 8;
+                }
+                while j < je
+                    invariant j <= je && je <= n
+                    decreases je - j
+                {
+                    c[row + j] = x.mul_add(b[brow + j], c[row + j]);
+                    j += 1;
+                }
             }
-            while j < n
-                invariant j <= n
-                decreases n - j
-            {
-                c[row + j] = x.mul_add(b[brow + j], c[row + j]);
-                j += 1;
-            }
-        }
-    }
-}
-
-const fn mul_f64_lanes_checked(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize)
-    requires m as int * n as int == c.len() as int
-    requires m as int * k as int == a.len() as int
-    requires k as int * n as int == b.len() as int
-    panics if false
-{
-    let nv = n - n % 8;
-    for i in 0..m {
-        mat_row_bound(i as int, m as int, n as int);
-        mat_row_bound(i as int, m as int, k as int);
-        let row = i * n;
-        let arow = i * k;
-        for j in 0..n {
-            c[row + j] = 0.0;
-        }
-        for p in 0..k {
-            mat_row_bound(p as int, k as int, n as int);
-            let x = a[arow + p];
-            let xv = Simd::<f64, 8>::splat(x);
-            let brow = p * n;
-            let mut j: usize = 0;
-            while j < nv
-                invariant j <= nv && j % 8 == 0
-                decreases nv - j
-            {
-                simd::store(c, row + j, xv.fma(simd::load::<f64, 8>(b, brow + j), simd::load::<f64, 8>(c, row + j)));
-                j += 8;
-            }
-            while j < n
-                invariant j <= n
-                decreases n - j
-            {
-                c[row + j] = x.mul_add(b[brow + j], c[row + j]);
-                j += 1;
-            }
+            j0 = je;
         }
     }
 }
 
-const fn mul_f64_lanes(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize)
-    panics if false
-{
+fn mul_f64_lanes(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize) {
     if fits(c.len(), m, n) && fits(a.len(), m, k) && fits(b.len(), k, n) {
-        mul_f64_lanes_checked(c, a, b, m, k, n);
+        mul_f64_lanes_checked(c, a, b, m, k, n, l1d_strip_elems(8, 8));
     }
 }
 
 // Each row of `c` from 0, then for each p the row of `b` widened to i32 times `a[i][p]`, added modulo 2^32.
-const fn mul_i16_lanes_checked(c: []mut i32, a: []i16, b: []i16, m: usize, k: usize, n: usize)
+const fn mul_i16_lanes_checked(c: []mut i32, a: []i16, b: []i16, m: usize, k: usize, n: usize, nb: usize)
     requires m as int * n as int == c.len() as int
     requires m as int * k as int == a.len() as int
     requires k as int * n as int == b.len() as int
+    requires nb >= 16
     panics if false
 {
-    let nv = n - n % 16;
     for i in 0..m {
         mat_row_bound(i as int, m as int, n as int);
         mat_row_bound(i as int, m as int, k as int);
         let row = i * n;
         let arow = i * k;
-        for j in 0..n {
-            c[row + j] = 0;
-        }
-        for p in 0..k {
-            mat_row_bound(p as int, k as int, n as int);
-            let x = a[arow + p] as i32;
-            let xv = Simd::<i32, 16>::splat(x);
-            let brow = p * n;
-            let mut j: usize = 0;
-            while j < nv
-                invariant j <= nv && j % 16 == 0
-                decreases nv - j
-            {
-                let bv = simd::load::<i16, 16>(b, brow + j).widen::<i32>();
-                simd::store(c, row + j, xv.wrapping_mul(bv).wrapping_add(simd::load::<i32, 16>(c, row + j)));
-                j += 16;
+        let mut j0: usize = 0;
+        while j0 < n
+            invariant j0 <= n
+            decreases n - j0
+        {
+            let je = if n - j0 < nb {
+                n
+            } else {
+                j0 + nb
+            };
+            let jv = je - (je - j0) % 16;
+            for j in j0..je {
+                c[row + j] = 0;
             }
-            while j < n
-                invariant j <= n
-                decreases n - j
-            {
-                c[row + j] = c[row + j].wrapping_add(x.wrapping_mul(b[brow + j]));
-                j += 1;
+            for p in 0..k {
+                mat_row_bound(p as int, k as int, n as int);
+                let x = a[arow + p] as i32;
+                let xv = Simd::<i32, 16>::splat(x);
+                let brow = p * n;
+                let mut j = j0;
+                while j < jv
+                    invariant j0 <= j && j <= jv && jv <= je && je <= n && (jv - j) % 16 == 0
+                    decreases jv - j
+                {
+                    let bv = simd::load::<i16, 16>(b, brow + j).widen::<i32>();
+                    simd::store(c, row + j, xv.wrapping_mul(bv).wrapping_add(simd::load::<i32, 16>(c, row + j)));
+                    j += 16;
+                }
+                while j < je
+                    invariant j <= je && je <= n
+                    decreases je - j
+                {
+                    c[row + j] = c[row + j].wrapping_add(x.wrapping_mul(b[brow + j]));
+                    j += 1;
+                }
             }
+            j0 = je;
         }
     }
 }
 
-const fn mul_i16_lanes(c: []mut i32, a: []i16, b: []i16, m: usize, k: usize, n: usize)
-    panics if false
-{
+fn mul_i16_lanes(c: []mut i32, a: []i16, b: []i16, m: usize, k: usize, n: usize) {
     if fits(c.len(), m, n) && fits(a.len(), m, k) && fits(b.len(), k, n) {
-        mul_i16_lanes_checked(c, a, b, m, k, n);
+        mul_i16_lanes_checked(c, a, b, m, k, n, l1d_strip_elems(4, 16));
     }
 }
 
-const fn mul_i8_lanes_checked(c: []mut i32, a: []i8, b: []i8, m: usize, k: usize, n: usize)
+const fn mul_i8_lanes_checked(c: []mut i32, a: []i8, b: []i8, m: usize, k: usize, n: usize, nb: usize)
     requires m as int * n as int == c.len() as int
     requires m as int * k as int == a.len() as int
     requires k as int * n as int == b.len() as int
+    requires nb >= 16
     panics if false
 {
-    let nv = n - n % 16;
     for i in 0..m {
         mat_row_bound(i as int, m as int, n as int);
         mat_row_bound(i as int, m as int, k as int);
         let row = i * n;
         let arow = i * k;
-        for j in 0..n {
-            c[row + j] = 0;
-        }
-        for p in 0..k {
-            mat_row_bound(p as int, k as int, n as int);
-            let x = a[arow + p] as i32;
-            let xv = Simd::<i32, 16>::splat(x);
-            let brow = p * n;
-            let mut j: usize = 0;
-            while j < nv
-                invariant j <= nv && j % 16 == 0
-                decreases nv - j
-            {
-                let bv = simd::load::<i8, 16>(b, brow + j).widen::<i32>();
-                simd::store(c, row + j, xv.wrapping_mul(bv).wrapping_add(simd::load::<i32, 16>(c, row + j)));
-                j += 16;
+        let mut j0: usize = 0;
+        while j0 < n
+            invariant j0 <= n
+            decreases n - j0
+        {
+            let je = if n - j0 < nb {
+                n
+            } else {
+                j0 + nb
+            };
+            let jv = je - (je - j0) % 16;
+            for j in j0..je {
+                c[row + j] = 0;
             }
-            while j < n
-                invariant j <= n
-                decreases n - j
-            {
-                c[row + j] = c[row + j].wrapping_add(x.wrapping_mul(b[brow + j]));
-                j += 1;
+            for p in 0..k {
+                mat_row_bound(p as int, k as int, n as int);
+                let x = a[arow + p] as i32;
+                let xv = Simd::<i32, 16>::splat(x);
+                let brow = p * n;
+                let mut j = j0;
+                while j < jv
+                    invariant j0 <= j && j <= jv && jv <= je && je <= n && (jv - j) % 16 == 0
+                    decreases jv - j
+                {
+                    let bv = simd::load::<i8, 16>(b, brow + j).widen::<i32>();
+                    simd::store(c, row + j, xv.wrapping_mul(bv).wrapping_add(simd::load::<i32, 16>(c, row + j)));
+                    j += 16;
+                }
+                while j < je
+                    invariant j <= je && je <= n
+                    decreases je - j
+                {
+                    c[row + j] = c[row + j].wrapping_add(x.wrapping_mul(b[brow + j]));
+                    j += 1;
+                }
             }
+            j0 = je;
         }
     }
 }
 
-const fn mul_i8_lanes(c: []mut i32, a: []i8, b: []i8, m: usize, k: usize, n: usize)
-    panics if false
-{
+fn mul_i8_lanes(c: []mut i32, a: []i8, b: []i8, m: usize, k: usize, n: usize) {
     if fits(c.len(), m, n) && fits(a.len(), m, k) && fits(b.len(), k, n) {
-        mul_i8_lanes_checked(c, a, b, m, k, n);
+        mul_i8_lanes_checked(c, a, b, m, k, n, l1d_strip_elems(4, 16));
     }
 }
 
 // `mul_i8_lanes` with the rows of `a` unsigned.
-const fn mul_u8i8_lanes_checked(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize)
+const fn mul_u8i8_lanes_checked(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize, nb: usize)
     requires m as int * n as int == c.len() as int
     requires m as int * k as int == a.len() as int
     requires k as int * n as int == b.len() as int
+    requires nb >= 16
     panics if false
 {
-    let nv = n - n % 16;
     for i in 0..m {
         mat_row_bound(i as int, m as int, n as int);
         mat_row_bound(i as int, m as int, k as int);
         let row = i * n;
         let arow = i * k;
-        for j in 0..n {
-            c[row + j] = 0;
-        }
-        for p in 0..k {
-            mat_row_bound(p as int, k as int, n as int);
-            let x = a[arow + p] as i32;
-            let xv = Simd::<i32, 16>::splat(x);
-            let brow = p * n;
-            let mut j: usize = 0;
-            while j < nv
-                invariant j <= nv && j % 16 == 0
-                decreases nv - j
-            {
-                let bv = simd::load::<i8, 16>(b, brow + j).widen::<i32>();
-                simd::store(c, row + j, xv.wrapping_mul(bv).wrapping_add(simd::load::<i32, 16>(c, row + j)));
-                j += 16;
+        let mut j0: usize = 0;
+        while j0 < n
+            invariant j0 <= n
+            decreases n - j0
+        {
+            let je = if n - j0 < nb {
+                n
+            } else {
+                j0 + nb
+            };
+            let jv = je - (je - j0) % 16;
+            for j in j0..je {
+                c[row + j] = 0;
             }
-            while j < n
-                invariant j <= n
-                decreases n - j
-            {
-                c[row + j] = c[row + j].wrapping_add(x.wrapping_mul(b[brow + j]));
-                j += 1;
+            for p in 0..k {
+                mat_row_bound(p as int, k as int, n as int);
+                let x = a[arow + p] as i32;
+                let xv = Simd::<i32, 16>::splat(x);
+                let brow = p * n;
+                let mut j = j0;
+                while j < jv
+                    invariant j0 <= j && j <= jv && jv <= je && je <= n && (jv - j) % 16 == 0
+                    decreases jv - j
+                {
+                    let bv = simd::load::<i8, 16>(b, brow + j).widen::<i32>();
+                    simd::store(c, row + j, xv.wrapping_mul(bv).wrapping_add(simd::load::<i32, 16>(c, row + j)));
+                    j += 16;
+                }
+                while j < je
+                    invariant j <= je && je <= n
+                    decreases je - j
+                {
+                    c[row + j] = c[row + j].wrapping_add(x.wrapping_mul(b[brow + j]));
+                    j += 1;
+                }
             }
+            j0 = je;
         }
     }
 }
 
-const fn mul_u8i8_lanes(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize)
-    panics if false
-{
+fn mul_u8i8_lanes(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize) {
     if fits(c.len(), m, n) && fits(a.len(), m, k) && fits(b.len(), k, n) {
-        mul_u8i8_lanes_checked(c, a, b, m, k, n);
+        mul_u8i8_lanes_checked(c, a, b, m, k, n, l1d_strip_elems(4, 16));
     }
 }
 
@@ -786,10 +884,12 @@ lemma transpose_rect_merge_rows(d: Seq<f32>, s: Seq<f32>, m: int, n: int, r0: in
     ensures is_transposed_rect(d, s, m, n, r0, r1, c0, c1)
 {}
 
-// The portable transpose: blocks of 16 x 16, so a block's source rows and destination rows stay in cache.
-const fn transpose_f32_blocks_checked(dst: []mut f32, src: []f32, m: usize, n: usize)
+// The portable transpose: blocks of `blk x blk` (cache-line-sized from `std::cpu::topology`) so source and
+// destination rows stay in cache.
+const fn transpose_f32_blocks_checked(dst: []mut f32, src: []f32, m: usize, n: usize, blk: usize)
     requires n as int * m as int == dst.len() as int
     requires m as int * n as int == src.len() as int
+    requires blk >= 16
     ensures dst.view().len() == old(dst.view()).len()
     ensures is_transposed_rect(dst.view(), src.view(), m as int, n as int, 0, m as int, 0, n as int)
     panics if false
@@ -804,10 +904,10 @@ const fn transpose_f32_blocks_checked(dst: []mut f32, src: []f32, m: usize, n: u
         invariant is_transposed_rect(dst.view(), src.view(), m as int, n as int, 0, i0 as int, 0, n as int)
         decreases m - i0
     {
-        let ie = if m - i0 < 16 {
+        let ie = if m - i0 < blk {
             m
         } else {
-            i0 + 16
+            i0 + blk
         };
         let mut j0: usize = 0;
         while j0 < n
@@ -817,10 +917,10 @@ const fn transpose_f32_blocks_checked(dst: []mut f32, src: []f32, m: usize, n: u
             invariant is_transposed_rect(dst.view(), src.view(), m as int, n as int, i0 as int, ie as int, 0, j0 as int)
             decreases n - j0
         {
-            let je = if n - j0 < 16 {
+            let je = if n - j0 < blk {
                 n
             } else {
-                j0 + 16
+                j0 + blk
             };
             for i in i0..ie
                 invariant dst.view().len() == old(dst.view()).len()
@@ -986,10 +1086,75 @@ const fn transpose_f32_blocks_checked(dst: []mut f32, src: []f32, m: usize, n: u
     }
 }
 
-const fn transpose_f32_blocks(dst: []mut f32, src: []f32, m: usize, n: usize)
-    panics if false
-{
+// Streaming 16x16 tiled transpose for matrices whose output exceeds LLC per core on targets without
+// Apple Silicon's write-allocate streaming heuristics: gathers each 16x16 source tile into L1 and
+// streams 16-byte-aligned output rows via `simd::store_nt` + `simd::sfence`.
+@platform(linux | android | windows)
+fn transpose_f32_nt(dst: []mut f32, src: []f32, m: usize, n: usize) {
+    let mut tile: [f32; 256] = [0.0f32; 256];
+    let mut i0: usize = 0;
+    while i0 < m {
+        let ie = if i0 + 16 < m {
+            i0 + 16
+        } else {
+            m
+        };
+        let rows = ie - i0;
+        let mut j0: usize = 0;
+        while j0 < n {
+            let je = if j0 + 16 < n {
+                j0 + 16
+            } else {
+                n
+            };
+            let cols = je - j0;
+            for r in 0..rows {
+                let srow = (i0 + r) * n + j0;
+                for c in 0..cols {
+                    tile[c * 16 + r] = src[srow + c];
+                }
+            }
+            for c in 0..cols {
+                let drow = (j0 + c) * m + i0;
+                let mut r: usize = 0;
+                let dp = unsafe (dst.as_mut_ptr() + drow);
+                let aligned = (dp as usize & 15) == 0;
+                while r + 4 <= rows {
+                    let v = unsafe simd::load_unaligned::<f32, 4>(&tile[c * 16 + r]);
+                    if aligned {
+                        unsafe simd::store_nt::<f32, 4>(dp + r, v);
+                    } else {
+                        unsafe simd::store_unaligned::<f32, 4>(dp + r, v);
+                    }
+                    r += 4;
+                }
+                while r < rows {
+                    dst[drow + r] = tile[c * 16 + r];
+                    r += 1;
+                }
+            }
+            j0 = je;
+        }
+        i0 = ie;
+    }
+    simd::sfence();
+}
+
+@platform(linux | android | windows)
+fn transpose_f32_blocks(dst: []mut f32, src: []f32, m: usize, n: usize) {
     if fits(dst.len(), n, m) && fits(src.len(), m, n) {
-        transpose_f32_blocks_checked(dst, src, m, n);
+        let llc = topo::llc_bytes_per_core();
+        if m >= 16 && n >= 16 && llc > 0 && dst.len() > llc / 4 {
+            transpose_f32_nt(dst, src, m, n);
+            return;
+        }
+        transpose_f32_blocks_checked(dst, src, m, n, transpose_block_size());
+    }
+}
+
+@platform(macos | ios | wasm)
+fn transpose_f32_blocks(dst: []mut f32, src: []f32, m: usize, n: usize) {
+    if fits(dst.len(), n, m) && fits(src.len(), m, n) {
+        transpose_f32_blocks_checked(dst, src, m, n, transpose_block_size());
     }
 }

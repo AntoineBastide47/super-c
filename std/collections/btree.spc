@@ -59,6 +59,7 @@
 
 import std::spec::quant as *;
 import std::mem::ptr;
+import std::mem::volatile as vol;
 import std::spec::seq as *;
 import std::spec::dict as *;
 
@@ -79,6 +80,25 @@ const MIN_LEN: usize = B - 1;
 const APPEND_INSERT_RATIO: usize = 16;
 
 static_assert(B >= 2, "a B-tree node splits into two nodes of at least one key");
+
+// Prefetch the next B-tree node's key cache lines during descent on targets without Apple Silicon's
+// hardware data-memory prefetcher (DMP).
+@platform(linux | android | windows)
+@always_inline
+const fn prefetch_node<K, V>(p: *const Leaf<K, V>)
+    panics if false
+{
+    vol::prefetch_read::<Leaf<K, V>>(p, vol::Locality::T1);
+    if sizeof(Leaf<K, V>) > 64 {
+        vol::prefetch_read::<u8>(unsafe (p as *const u8 + 64), vol::Locality::T1);
+    }
+}
+
+@platform(macos | ios | wasm)
+@always_inline
+const fn prefetch_node<K, V>(_p: *const Leaf<K, V>)
+    panics if false
+{}
 
 // A node. A leaf is this struct alone; an internal node is an `Internal`, whose first field is this
 // header, so a pointer to either is a `*mut Leaf`. Only the first `len` key and value slots hold
@@ -13625,6 +13645,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
             step_child::<K, V, A>(&self.m, i, idx as int, *key);
             ghost let c = self.m.nodes[i].ch[idx as int];
             node = node.edge(idx);
+            prefetch_node::<K, V>(node);
             h -= 1;
             ghost i = c;
         }

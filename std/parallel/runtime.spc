@@ -13,7 +13,10 @@ import stdlib;
 import string as cstring;
 import sc_runtime;
 import std::parallel::platform as platform;
+import std::mem::cache as mem_cache;
 import std::mem::ptr;
+import std::platform::numa as pnuma;
+import std::platform::vm as vm;
 
 // Leak-tracker backtrace suppression (std/rt/base.spc): a coroutine stack has no clean base frame, so the tracker
 // must not unwind it. Brackets each coroutine run slice; a no-op when leak checking is off.
@@ -332,7 +335,7 @@ const RT_STATS: bool = false;
 // Scheduling hooks for race hunts: compiled in only when true. An armed hook delays the worker at one
 // named point (see `sched_hook_arm`), which turns a nanosecond race window into a reproducible one.
 const RT_HOOKS: bool = false;
-const LINE: usize = 128; // cache line, and so the stride between two workers: see `Worker.pad`
+const LINE: usize = mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE; // cache line, and so the stride between two workers: see `Worker`
 
 // Gated on the instruction set, not asserted everywhere: `pad` is sized for 8-byte pointers, and on wasm32
 // the fields add up to less than a line. Nothing is lost there: wasm runs one thread, so no second worker
@@ -433,6 +436,7 @@ static mut G_STATS_EXT: SchedStats = SchedStats::zero();
 /// `@ordered`: the fields sit on the cache lines the comments below give.
 @no_const
 @ordered
+@align(mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE as u32)
 pub struct Worker {
     // The first line holds the ring and the owner's queue state together. Splitting `head` and `tail` onto
     // a line of their own was measured and was 12% WORSE on spawn_to_completion: a push then touches two
@@ -468,7 +472,6 @@ pub struct Worker {
     pub id_next: u64, // the next task id from this worker's block, valid below `id_end`
     pub id_end: u64,
     pub st: SchedStats, // compiled-in statistics, or an unused zero block
-    pub tail_pad: Array<u64, 9>, // to three lines (384 bytes): see the static assertion on `Worker`
 }
 
 /// Where one worker sleeps: a single 5-state futex word padded to a full 128-byte cache line:
@@ -494,10 +497,9 @@ const SPIN_WAKING: i32 = 2;
 
 @no_const
 @ordered
+@align(mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE as u32)
 pub struct Parker {
     pub state: i32, // atomic: PK_*
-    pub pad0: i32,
-    pub pad: Array<u64, 15>,
 }
 
 /// One armed timed park. The deadline, the task and the park token it was armed for travel together: an
@@ -612,18 +614,17 @@ pub struct InjSlot {
     pub val: *mut Runnable,
 }
 
-/// One shard of the shared task-block recycling pool, padded to a full 128-byte cache line so workers
+/// One shard of the shared task-block recycling pool, cache-line-aligned so workers
 /// flushing/refilling different shards never false-share or serialize on one global spinlock.
 @no_const
 @ordered
+@align(mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE as u32)
 pub struct PoolShard {
     pub free_head: *mut Coroutine,
     pub cold_head: *mut Coroutine,
     pub len: i32, // atomic: warm + cold blocks held in this shard
     pub cap: i32, // max blocks this shard holds (sum across shards == Scheduler.free_cap)
     pub spin: i32, // shard spinlock
-    pub pad0: i32,
-    pub pad: Array<u64, 12>,
 }
 
 /// The shared pool. `@ordered` separates hot mutable groups onto distinct 128-byte cache lines so writes to
@@ -2623,12 +2624,6 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
             dl = timer_top(s);
             timer_lock_release(s);
         }
-        if dl == 0 && deadlock_detect_on() && all_other_idle(s, me) && unsafe atomic::load_i32(
-            &mut unsafe (*s).shutting_down,
-            1,
-        ) == 0 && unsafe atomic::load_i32(&mut unsafe (*s).timer_len, 1) == 0 && inj_empty(s) && all_deques_empty(s) {
-            deadlock_check_and_abort(s);
-        }
         // Idle: give the OS the pages of a few cached stacks before sleeping. Bounded per park, and only
         // here, so a busy pool never pays for it and an idle one trims a little on every park.
         pool_trim(s);
@@ -2656,6 +2651,11 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
             }
             spins = 0;
             continue;
+        }
+        // Check for deadlock AFTER publishing this worker's idle bit + SeqCst fence (Dekker order),
+        // so when the last two workers park simultaneously at least one observes every peer idle.
+        if dl == 0 && unlikely(deadlock_detect_on()) && all_other_idle(s, me) && inj_empty(s) && all_deques_empty(s) {
+            deadlock_check_and_abort(s);
         }
         // The timed wait belongs to ONE idle worker: with every idle worker timing its park to the
         // earliest deadline, a run of closely spaced deadlines woke all of them per deadline. The
@@ -3123,6 +3123,12 @@ fn worker_main(arg: *mut void) *mut void {
     let w = arg as *mut Worker;
     let s = unsafe (*w).sched;
     let me = unsafe (*w).idx;
+    // On multi-socket NUMA hosts, pin each worker round-robin to a NUMA node so its stack and
+    // per-worker queues stay local to one memory controller.
+    let numa_nodes = pnuma::node_count();
+    if numa_nodes > 1 {
+        let _ = pnuma::pin_thread_to_node(me % numa_nodes);
+    }
     // A push from this thread lands on this deque.
     unsafe sc_runtime::sc_rt_widx_set(me as i32);
     // Report an overflow rather than dying on a bare fault.
@@ -3383,6 +3389,16 @@ fn build_scheduler() *mut Scheduler
     // Line-aligned: see Worker.pad for why the alignment matters.
     let deques = (unsafe g.alloc(array_bytes::<Worker>(nw), LINE)) as *mut Worker;
     let parkers = (unsafe g.alloc(array_bytes::<Parker>(nw), LINE)) as *mut Parker;
+    if pnuma::node_count() > 1 {
+        let dq_bytes = array_bytes::<Worker>(nw);
+        if dq_bytes >= 4096 {
+            let _ = unsafe pnuma::set_memory_policy(deques, dq_bytes, pnuma::MemPolicy::Interleave(0));
+        }
+        let pk_bytes = array_bytes::<Parker>(nw);
+        if pk_bytes >= 4096 {
+            let _ = unsafe pnuma::set_memory_policy(parkers, pk_bytes, pnuma::MemPolicy::Interleave(0));
+        }
+    }
     let inj_ring = (unsafe g.alloc(array_bytes::<InjSlot>(INJ_CAP), LINE)) as *mut InjSlot;
     for i in 0..INJ_CAP {
         unsafe inj_ring[inj_slot_idx(i)] = InjSlot { seq: i, val: null };
@@ -3404,15 +3420,7 @@ fn build_scheduler() *mut Scheduler
         } else {
             0
         };
-        unsafe shards[i] = PoolShard {
-            free_head: null,
-            cold_head: null,
-            len: 0,
-            cap: sc,
-            spin: 0,
-            pad0: 0,
-            pad: Array::<u64, 12>::new(),
-        };
+        unsafe shards[i] = PoolShard { free_head: null, cold_head: null, len: 0, cap: sc, spin: 0 };
     }
     // Every deque buffer is empty until built, so a failure below releases only what exists.
     for i in 0..nw {
@@ -3458,7 +3466,7 @@ fn build_scheduler() *mut Scheduler
     for i in 0..nw
         invariant Global::owns(s, sched_bytes(), CO_ALIGN)
     {
-        unsafe parkers[i] = Parker { state: PK_AWAKE, pad0: 0, pad: Array::<u64, 15>::new() };
+        unsafe parkers[i] = Parker { state: PK_AWAKE };
     }
     for i in 0..nw
         invariant Global::owns(s, sched_bytes(), CO_ALIGN)
@@ -3487,7 +3495,6 @@ fn build_scheduler() *mut Scheduler
             id_next: 0,
             id_end: 0,
             st: SchedStats::zero(),
-            tail_pad: Array::<u64, 9>::new(),
         };
     }
     // Before any worker exists, so every safepoint's read of the hook happens-after this write.
@@ -3588,6 +3595,27 @@ pub unsafe fn spawn_coroutine(entry: fn(*mut void) void, env: *mut void)
     spawn_coroutine_env(entry, env, null, 0);
 }
 
+// Prefault the top two pages of a freshly mapped or freshly reused stack so initial frames avoid
+// minor page faults on first touch. Stacks grow downward from `stk + size`.
+fn prefault_stack_top(stk: *mut void, size: usize) {
+    let pg = sc_runtime::sc_rt_page_size();
+    if pg == 0 || size == 0 {
+        return;
+    }
+    let two_pg = if pg <= usize::MAX / 2 {
+        pg * 2
+    } else {
+        pg
+    };
+    let n = if size < two_pg {
+        size
+    } else {
+        two_pg
+    };
+    let top = unsafe (stk as *mut u8 + (size - n));
+    let _ = unsafe vm::advise(top, n, vm::Advice::WillNeed);
+}
+
 /// `spawn_coroutine` with the closure moved INTO the record: `inline_len` bytes at `inline_src` (at most
 /// `ENV_INLINE`, 8-aligned) are copied into the block's own storage and `entry` receives their address, so
 /// a reused block allocates nothing. The caller has given the bytes up (`submit` forgets its closure).
@@ -3618,6 +3646,7 @@ pub unsafe fn spawn_coroutine_env(entry: fn(*mut void) void, env: *mut void, inl
             co_free(co);
             panic("scheduler: cannot map a guarded task stack");
         }
+        prefault_stack_top(stk, size);
         // The context lives in the record where it fits: zeroed here, armed by the first worker to run
         // the task (`inited`). The fallback platforms keep a heap block.
         let mut ctx: *mut void = null;
@@ -3650,6 +3679,7 @@ pub unsafe fn spawn_coroutine_env(entry: fn(*mut void) void, env: *mut void, inl
         unsafe sc_runtime::sc_rt_ctx_drop((*co).ctx);
         if unlikely(unsafe (*co).trimmed != 0) {
             unsafe sc_runtime::sc_rt_stack_reuse((*co).stack, (*co).stack_size);
+            prefault_stack_top(unsafe (*co).stack, unsafe (*co).stack_size);
         }
         // Open the slot's next generation BEFORE the task fields are rewritten: lock-free atomic fetch-add
         // bumps gen and sets WRITING so any stale canceller fails immediately or drains before we write.
@@ -4840,7 +4870,7 @@ fn all_other_idle(s: *mut Scheduler, me: usize) bool {
         if i == me {
             continue;
         }
-        let word = unsafe atomic::load_u64(unsafe ((*s).idle.as_ptr() + i / 64), 1);
+        let word = unsafe atomic::load_u64(unsafe ((*s).idle.as_ptr() + i / 64), 4);
         if (word & 1u64 << (i % 64) as u64) == 0 {
             return false;
         }

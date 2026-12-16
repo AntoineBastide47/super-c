@@ -671,6 +671,9 @@ pub(package) const fn simd_intrinsic(name: str) u32 {
     if name == "mem.nontemporal_load" || name == "mem.nontemporal_store" {
         return SI_HINT << 8 | pick(name == "mem.nontemporal_load", IN_NT_LOAD, IN_NT_STORE) as u32;
     }
+    if name == "simd.load_nt" || name == "simd.store_nt" {
+        return SI_HINT << 8 | pick(name == "simd.load_nt", IN_SIMD_LOAD_NT, IN_SIMD_STORE_NT) as u32;
+    }
     if name == "mem.sfence" {
         return SI_HINT << 8 | IN_SFENCE as u32;
     }
@@ -935,6 +938,9 @@ pub(package) const IN_NT_LOAD: u8 = 33;
 pub(package) const IN_NT_STORE: u8 = 34;
 /// IN_SFENCE(): store fence ordering prior non-temporal stores.
 pub(package) const IN_SFENCE: u8 = 35;
+/// IN_SIMD_LOAD_NT(p) / IN_SIMD_STORE_NT(p, v): non-temporal SIMD load/store via element pointer `p`.
+pub(package) const IN_SIMD_LOAD_NT: u8 = 36;
+pub(package) const IN_SIMD_STORE_NT: u8 = 37;
 
 /// True for the intrinsics whose `b` is a type, not an operand count: the measuring, describing and
 /// naming intrinsics and `dangling`.

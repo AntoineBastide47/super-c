@@ -1405,17 +1405,20 @@ pub(package) const SYS_CTXENTRY: u16 = 11;
 pub(package) const SYS_SVE: u16 = 12;
 /// i64: the EL0 read-only thread pointer register `tpidrro_el0` (arm64).
 pub(package) const SYS_TPIDRRO: u16 = 13;
-/// Software prefetch hints on pointer `a` (no result): read L1/L2/L3/NTA, or write L1 (`prefetchw`/`pstl1keep`).
+/// Software prefetch hints on pointer `a` (no result): read or write L1/L2/L3/NTA.
 pub(package) const SYS_PREFETCH_R0: u16 = 14;
 pub(package) const SYS_PREFETCH_R1: u16 = 15;
 pub(package) const SYS_PREFETCH_R2: u16 = 16;
 pub(package) const SYS_PREFETCH_RNTA: u16 = 17;
 pub(package) const SYS_PREFETCH_W0: u16 = 18;
+pub(package) const SYS_PREFETCH_W1: u16 = 19;
+pub(package) const SYS_PREFETCH_W2: u16 = 20;
+pub(package) const SYS_PREFETCH_WNTA: u16 = 21;
 /// Store fence for ordering non-temporal stores (`sfence` on x86-64, `dmb ishst` on arm64, no-op on wasm).
-pub(package) const SYS_SFENCE: u16 = 19;
-pub(package) const SYS_COUNT: u16 = 20;
+pub(package) const SYS_SFENCE: u16 = 22;
+pub(package) const SYS_COUNT: u16 = 23;
 
-const SYS_NAMES: [(str<'static>, u8); 20] = [
+const SYS_NAMES: [(str<'static>, u8); 23] = [
     ("spin", 0),
     ("barrier", 0),
     ("keep", 1),
@@ -1435,13 +1438,16 @@ const SYS_NAMES: [(str<'static>, u8); 20] = [
     ("prefetch_r2", 1),
     ("prefetch_rnta", 1),
     ("prefetch_w0", 1),
+    ("prefetch_w1", 1),
+    ("prefetch_w2", 1),
+    ("prefetch_wnta", 1),
     ("sfence", 0),
 ];
 
 /// Whether `O_SYS` operation `s` is a software prefetch hint (no observable memory read/write).
 @always_inline
 pub(package) const fn sys_is_prefetch(s: u16) bool {
-    return s >= SYS_PREFETCH_R0 && s <= SYS_PREFETCH_W0;
+    return s >= SYS_PREFETCH_R0 && s <= SYS_PREFETCH_WNTA;
 }
 
 /// Whether `O_SYS` operation `s` is a lightweight single-instruction op that does not force a stack frame

@@ -16767,14 +16767,20 @@ extend Gen {
             let ra = self.reg(t.a);
             let prfop = if s == SYS_PREFETCH_R0 {
                 0u32 // pldl1keep
+            } else if s == SYS_PREFETCH_RNTA {
+                1u32 // pldl1strm
             } else if s == SYS_PREFETCH_R1 {
                 2u32 // pldl2keep
             } else if s == SYS_PREFETCH_R2 {
                 4u32 // pldl3keep
-            } else if s == SYS_PREFETCH_RNTA {
-                1u32 // pldl1strm
-            } else {
+            } else if s == SYS_PREFETCH_W0 {
                 16u32 // pstl1keep
+            } else if s == SYS_PREFETCH_WNTA {
+                17u32 // pstl1strm
+            } else if s == SYS_PREFETCH_W1 {
+                18u32 // pstl2keep
+            } else {
+                20u32 // pstl3keep
             };
             self.emit(a::prfm(prfop, ra, 0));
             return true;

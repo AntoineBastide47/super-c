@@ -79,7 +79,7 @@ pub(package) fn stmt_effect(b: &ir::CoreBody, s: &ir::Statement) Effect {
             return effect(EF_PTR, b.oper_arg(rv.a as usize));
         }
     }
-    if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE) {
+    if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) {
         return effect(EF_PTR, b.oper_arg(rv.a as usize));
     }
     if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_ASM {

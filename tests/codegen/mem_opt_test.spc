@@ -18,6 +18,8 @@ import target::table as tgt;
 import std::mem::volatile as vol;
 import std::numa as numa;
 import std::parallel::channel as chan;
+import tests::harness as h;
+import tests::cli_harness as cli;
 
 const OPT_BUDGET: lu::Budgets = lu::Budgets {
     peel: 0,
@@ -82,6 +84,9 @@ b0(v0: ptr, v1: ptr):
   sys.prefetch_r2 v0
   sys.prefetch_rnta v0
   sys.prefetch_w0 v1
+  sys.prefetch_w1 v1
+  sys.prefetch_w2 v1
+  sys.prefetch_wnta v1
   v2 = load.i64 v0 align 8 nt
   store v2, v1 align 8 nt
   sys.sfence
@@ -91,6 +96,9 @@ b0(v0: ptr, v1: ptr):
     let printed = body_text(&p, "stream_ops");
     assert(printed.as_str().contains("sys.prefetch_r0"), "prints sys.prefetch_r0");
     assert(printed.as_str().contains("sys.prefetch_w0"), "prints sys.prefetch_w0");
+    assert(printed.as_str().contains("sys.prefetch_w1"), "prints sys.prefetch_w1");
+    assert(printed.as_str().contains("sys.prefetch_w2"), "prints sys.prefetch_w2");
+    assert(printed.as_str().contains("sys.prefetch_wnta"), "prints sys.prefetch_wnta");
     assert(printed.as_str().contains("load.i64") && printed.as_str().contains(" nt"), "prints load nt");
     assert(printed.as_str().contains("store ") && printed.as_str().contains(" nt"), "prints store nt");
     assert(printed.as_str().contains("sys.sfence"), "prints sys.sfence");
@@ -457,8 +465,14 @@ fn runtime_prefetch_nontemporal_and_numa_streaming() {
         buf.push(i * 13);
     }
     let p = buf.as_mut_ptr();
-    vol::prefetch_read(p);
-    unsafe vol::prefetch_write(p + 8);
+    vol::prefetch_read(p, vol::Locality::T0);
+    vol::prefetch_read(p, vol::Locality::T1);
+    vol::prefetch_read(p, vol::Locality::T2);
+    vol::prefetch_read(p, vol::Locality::Nta);
+    unsafe vol::prefetch_write(p + 8, vol::Locality::T0);
+    unsafe vol::prefetch_write(p + 8, vol::Locality::T1);
+    unsafe vol::prefetch_write(p + 8, vol::Locality::T2);
+    unsafe vol::prefetch_write(p + 8, vol::Locality::Nta);
     unsafe vol::write_nontemporal(p + 4, 0xCAFEBABE12345678u64);
     vol::sfence();
     let got = unsafe vol::read_nontemporal(p + 4);
@@ -642,4 +656,22 @@ b6:
             "guarded interchange matches",
         );
     }
+}
+
+@test
+fn emit_c_prefetch_locality_and_simd_nt() {
+    let src = "import std::mem::volatile as vol;\nimport std::simd as simd;\nfn use_ops(p: *mut f32) f32 {\n  vol::prefetch_read(p, vol::Locality::T0);\n  vol::prefetch_read(p, vol::Locality::T1);\n  vol::prefetch_read(p, vol::Locality::T2);\n  vol::prefetch_read(p, vol::Locality::Nta);\n  vol::prefetch_write(p, vol::Locality::T0);\n  vol::prefetch_write(p, vol::Locality::T1);\n  vol::prefetch_write(p, vol::Locality::T2);\n  vol::prefetch_write(p, vol::Locality::Nta);\n  let v = unsafe simd::load_nt::<f32, 4>(p);\n  unsafe simd::store_nt::<f32, 4>(p, v);\n  vol::sfence();\n  return v.get(0);\n}\nfn main() i32 {\n  let mut a: [f32; 4] = [1.0, 2.0, 3.0, 4.0];\n  let x = use_ops(&mut a[0]);\n  return if x == 1.0 { 0 } else { 1 };\n}\n";
+    let cb = h::diff_build(src, ["--emit-c"]);
+    assert(cb.built, "prefetch + simd nt compiles to C");
+    let code = cli::read_text(format("{}/build/debug/raw/main.c", cb.proj.dir()).as_str());
+    assert(code.len() != 0, "emitted main.c is non-empty");
+    assert(code.contains(", 0, 3);"), "emits __builtin_prefetch read T0");
+    assert(code.contains(", 0, 2);"), "emits __builtin_prefetch read T1");
+    assert(code.contains(", 0, 1);"), "emits __builtin_prefetch read T2");
+    assert(code.contains(", 0, 0);"), "emits __builtin_prefetch read Nta");
+    assert(code.contains(", 1, 3);"), "emits __builtin_prefetch write T0");
+    assert(code.contains(", 1, 2);"), "emits __builtin_prefetch write T1");
+    assert(code.contains(", 1, 1);"), "emits __builtin_prefetch write T2");
+    assert(code.contains(", 1, 0);"), "emits __builtin_prefetch write Nta");
+    assert(code.contains("__sc_ntv") && code.contains("memcpy("), "emits simd load_nt/store_nt memcpy");
 }

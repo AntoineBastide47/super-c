@@ -572,12 +572,12 @@ fn memory_counters(process: *mut void, pmc: &mut ProcessMemoryCounters) bool {
 
 // ---- allocation accounting -----------------------------------------------------------------------------
 //
-// Counted: every `malloc`, `calloc` and `realloc` call made by this binary's own object code (the program,
-// std, the runtime, the ffi shims) while accounting is enabled; `realloc` counts its new size. Not counted:
-// `free`, aligned allocation calls (std's Global makes them only for types aligned above what malloc
-// guarantees), and the allocations the C library makes internally on Apple (two-level namespace: libc binds
-// its own malloc) and on Windows (the C runtime DLL binds its own); glibc binds ours, so on Linux those count
-// too. wasm and Android count nothing: `supported` is 0.
+// Counted: every `malloc`, `calloc`, `realloc`, and over-aligned (`aligned_alloc` / `_aligned_malloc`)
+// call made by this binary's own object code (the program, std, the runtime, the ffi shims) while
+// accounting is enabled; `realloc` counts its new size. Not counted: `free`, and the allocations the C
+// library makes internally on Apple (two-level namespace: libc binds its own malloc) and on Windows
+// (the C runtime DLL binds its own); glibc binds ours, so on Linux those count too. wasm and Android
+// count nothing: `supported` is 0.
 //
 // Accounting is per thread (a cache line per thread, handed out on the thread's first counted call, never
 // reclaimed, at most ACCT_THREADS; later threads share one atomic line), so counting costs the owning thread
@@ -720,6 +720,7 @@ struct Zone {
 extern "C" {
     fn malloc_default_zone() *mut Zone;
     fn malloc_zone_from_ptr(p: *const void) *mut Zone;
+    fn malloc_zone_memalign(z: *mut Zone, align: usize, size: usize) *mut void;
 }
 
 // The default zone, cached on first use (atomic, as an address). Its own entry points are called: the zone
@@ -773,6 +774,19 @@ unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
     return unsafe (*z).realloc(z, p, n);
 }
 
+/// C11 `aligned_alloc`: counted, then the default zone's `memalign`.
+@platform(macos | ios)
+@export("aligned_alloc")
+unsafe fn counted_aligned_alloc(align: usize, n: usize) *mut void {
+    note(n);
+    let a = if align < sizeof(usize) {
+        sizeof(usize)
+    } else {
+        align
+    };
+    return unsafe malloc_zone_memalign(zone0(), a, n);
+}
+
 /// C `free`: the zone that owns `p`; a pointer of no zone is ignored.
 @platform(macos | ios)
 @export("free")
@@ -792,6 +806,7 @@ extern "C" {
     fn __libc_malloc(n: usize) *mut void;
     fn __libc_calloc(c: usize, n: usize) *mut void;
     fn __libc_realloc(p: *mut void, n: usize) *mut void;
+    fn __libc_memalign(align: usize, n: usize) *mut void;
     fn __libc_free(p: *mut void);
 }
 
@@ -819,6 +834,14 @@ unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
     return unsafe __libc_realloc(p, n);
 }
 
+/// C11 `aligned_alloc`: counted, then glibc's `__libc_memalign`.
+@platform(linux)
+@export("aligned_alloc")
+unsafe fn counted_aligned_alloc(align: usize, n: usize) *mut void {
+    note(n);
+    return unsafe __libc_memalign(align, n);
+}
+
 /// C `free`: glibc's.
 @platform(linux)
 @export("free")
@@ -834,6 +857,7 @@ extern "C" {
     fn _malloc_base(n: usize) *mut void;
     fn _calloc_base(c: usize, n: usize) *mut void;
     fn _realloc_base(p: *mut void, n: usize) *mut void;
+    fn _aligned_offset_malloc(n: usize, align: usize, offset: usize) *mut void;
     fn _free_base(p: *mut void);
 }
 
@@ -859,6 +883,14 @@ unsafe fn counted_calloc(c: usize, n: usize) *mut void {
 unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
     note(n);
     return unsafe _realloc_base(p, n);
+}
+
+/// UCRT `_aligned_malloc`: counted, then the C runtime's `_aligned_offset_malloc`.
+@platform(windows)
+@export("_aligned_malloc")
+unsafe fn counted_aligned_malloc(n: usize, align: usize) *mut void {
+    note(n);
+    return unsafe _aligned_offset_malloc(n, align, 0);
 }
 
 /// C `free`: the C runtime's.

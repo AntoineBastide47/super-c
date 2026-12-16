@@ -151,8 +151,8 @@ limits = "WebAssembly: no run-time detection; the features are the build's (an e
 capabilities = [
     "CPUID and XGETBV (x86_64)",
     "`sysctlbyname` (macOS, iOS)",
-    "`getauxval` (Linux, Android)",
-    "`IsProcessorFeaturePresent` (Windows on aarch64)",
+    "`getauxval` and `/sys/devices/system/cpu` sysfs (Linux, Android)",
+    "`IsProcessorFeaturePresent` and `GetLogicalProcessorInformationEx` (Windows)",
     "`arch_prctl(ARCH_REQ_XCOMP_PERM)` (Linux x86_64, on `request` of an AMX feature)",
 ]
 accelerations = []
@@ -160,7 +160,7 @@ allocator = "Never allocates."
 thread_safety = "Safe from every thread; `dispatch` publishes its choice with a release store, and two first callers store the same choice."
 blocking = "Never blocks."
 errors = "No errors: a feature the operating system does not report reads as absent."
-platform_ffi = ["detect"]
+platform_ffi = ["detect", "topology"]
 
 [package.fs]
 tier = 3

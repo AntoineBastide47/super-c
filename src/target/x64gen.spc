@@ -15310,14 +15310,14 @@ extend Gen {
             if s == SYS_PREFETCH_W0 {
                 self.c.rm(0, 0x0F0D, false, 1, x::at(ra, 0), false); // prefetchw [ra]
             } else {
-                let reg_op = if s == SYS_PREFETCH_RNTA {
-                    0u8
+                let reg_op = if s == SYS_PREFETCH_RNTA || s == SYS_PREFETCH_WNTA {
+                    0u8 // prefetchnta
                 } else if s == SYS_PREFETCH_R0 {
-                    1u8
-                } else if s == SYS_PREFETCH_R1 {
-                    2u8
+                    1u8 // prefetcht0
+                } else if s == SYS_PREFETCH_R1 || s == SYS_PREFETCH_W1 {
+                    2u8 // prefetcht1
                 } else {
-                    3u8
+                    3u8 // prefetcht2
                 };
                 self.c.rm(0, 0x0F18, false, reg_op, x::at(ra, 0), false); // prefetchnta/t0/t1/t2 [ra]
             }

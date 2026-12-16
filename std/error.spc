@@ -163,6 +163,7 @@ pub enum IoOp {
     Commit,
     Protect,
     Release,
+    Advise,
     ThreadCreate,
     ThreadJoin,
     Signal,

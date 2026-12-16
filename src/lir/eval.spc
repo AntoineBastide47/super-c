@@ -1309,9 +1309,7 @@ extend Eval {
         switch ic {
             Ic::MALLOC | Ic::ALIGNED | Ic::CALLOC => {
                 let sz = ast::pick(ic == Ic::CALLOC, args[0].wrapping_mul(args[1]), args[0]);
-                if ic != Ic::ALIGNED {
-                    self.count_alloc(sz);
-                }
+                self.count_alloc(sz);
                 let p = self.heap_new(sz, OB_HEAP, NONE);
                 self.put(dst, p);
                 return p != 0;

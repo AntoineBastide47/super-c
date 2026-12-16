@@ -47,6 +47,7 @@ import sc_io;
 import std::parallel::runtime as runtime;
 import std::parallel::proactor as proactor;
 import std::time;
+import std::mem::cache as mem_cache;
 import std::mem::ptr;
 
 @platform(linux)
@@ -194,6 +195,12 @@ fn ch_append(ch: &mut ChBuf, fd: i32, dir: i32) {
 // every event on separate lines: the command head takes a compare-and-swap from every worker that arms,
 // and must not invalidate the line the reactor finds its poller and table on.
 @no_const
+pub struct PollState {
+    pub sleeping: i32, // atomic: the reactor is in, or about to enter, its blocking poll
+    pub events: u64, // atomic: readiness events delivered so far; workers read it around their registration
+}
+
+@no_const
 pub struct Reactor
     invariant owns_array::<FdRec, Global>(self.recs, self.nrec)
     invariant Global::owns(self.regs, (REG_SLOTS + 1) * R_ALIGN, R_ALIGN)
@@ -203,19 +210,13 @@ pub struct Reactor
     recs: *mut FdRec, // the record table, indexed by descriptor number; reactor-owned
     nrec: usize,
     pub deferred: i32, // acknowledgements waiting for an arm still on its way: see `do_disarm`
-    pub pad4: i32,
     regs: *mut i32, // REG_SLOTS + 1 registration counters, one line each: see `G_CLOSING`
-    pub pad0: Array<u64, 9>,
-    pub cmds: usize, // atomic: the command list head, tagged with CMD_*, 0 when empty
-    pub pad1: Array<u64, 15>,
-    pub sleeping: i32, // atomic: the reactor is in, or about to enter, its blocking poll
-    pub pad2: i32,
-    pub events: u64, // atomic: readiness events delivered so far; workers read it around their registration
-    pub pad3: Array<u64, 14>,
+    pub cmds: mem_cache::CachePadded<usize>, // atomic: the command list head, tagged with CMD_*, 0 when empty
+    pub poll: mem_cache::CachePadded<PollState>,
     pub st: IoStats,
 }
 
-const R_ALIGN: usize = 128; // the largest line any supported core has (Apple M-series L2)
+const R_ALIGN: usize = mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE;
 
 // A chain of claimed tasks, linked through their run headers, handed to the scheduler in one operation.
 @no_const
@@ -234,7 +235,7 @@ static mut G_REACTOR: *mut Reactor = null
 // worker increments/decrements on every `commit_arm` never dirty the read-mostly `G_STATE`/`G_REACTOR`/
 // `G_CLOSING`/`G_CLOSES` line.
 @no_const
-@align(128)
+@align(mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE as u32)
 struct UsersLine {
     pub count: i32,
 }
@@ -729,7 +730,7 @@ fn rearm_interest(r: *mut Reactor, fd: i32, rec: *mut FdRec, rearm: i32, b: &mut
 // Take every queued command and run them oldest first, so a wait's arm precedes its disarm whenever both
 // were published in that order.
 fn drain_commands(r: *mut Reactor, b: &mut Batch, ch: &mut ChBuf, evs: &mut EvBuf, gens: &mut GenBuf) {
-    let mut v = unsafe atomic::swap_usize(&mut unsafe (*r).cmds, 0, 4);
+    let mut v = unsafe atomic::swap_usize((*r).cmds.as_mut_ptr(), 0, 4);
     if v == 0 {
         return;
     }
@@ -767,7 +768,7 @@ fn process_events(r: *mut Reactor, evs: &mut EvBuf, gens: &GenBuf, n: i32, b: &m
     }
     // Single writer (`reactor_main`): accumulate the event stamp locally and publish `(*r).events` once at
     // the end of the batch (before `sleeping = 1`) instead of executing `n` SeqCst RMWs inside the loop.
-    let mut ev_seq = unsafe (*r).events;
+    let mut ev_seq = unsafe (*r).poll.get().events;
     for i in 0..n as usize {
         let fd = unsafe evs.e[3 * i];
         let ready = unsafe evs.e[3 * i + 1];
@@ -835,7 +836,7 @@ fn process_events(r: *mut Reactor, evs: &mut EvBuf, gens: &GenBuf, n: i32, b: &m
             rearm_interest(r, fd, rec, rearm, b, ch);
         }
     }
-    unsafe atomic::store_u64(&mut unsafe (*r).events, ev_seq, 4);
+    unsafe atomic::store_u64(&mut unsafe (*r).poll.get_mut().events, ev_seq, 4);
 }
 
 // Shutdown: every armed wait is settled as not ready; its disarm follows and is acknowledged.
@@ -891,9 +892,9 @@ fn reactor_main(arg: *mut void) *mut void {
         batch_flush(r, &mut b);
         // Sleep only with an empty command list: a pusher that sees `sleeping` writes the wake pipe, and
         // one that pushed before this store is caught by the load after it (both sides SeqCst).
-        unsafe atomic::store_i32(&mut unsafe (*r).sleeping, 1, 4);
-        if unsafe atomic::load_usize(&mut unsafe (*r).cmds, 4) != 0 {
-            unsafe atomic::store_i32(&mut unsafe (*r).sleeping, 0, 4);
+        unsafe atomic::store_i32(&mut unsafe (*r).poll.get_mut().sleeping, 1, 4);
+        if unsafe atomic::load_usize((*r).cmds.as_mut_ptr(), 4) != 0 {
+            unsafe atomic::store_i32(&mut unsafe (*r).poll.get_mut().sleeping, 0, 4);
             continue;
         }
         if io_stats_on() {
@@ -912,7 +913,7 @@ fn reactor_main(arg: *mut void) *mut void {
                 -1
             },
         );
-        unsafe atomic::store_i32(&mut unsafe (*r).sleeping, 0, 4);
+        unsafe atomic::store_i32(&mut unsafe (*r).poll.get_mut().sleeping, 0, 4);
         if n < 0 {
             panic("reactor: the poller failed");
         }
@@ -939,13 +940,13 @@ fn push_cmd(r: *mut Reactor, n: *mut IoWait, tag: usize, wake: bool) {
     let tagged = n as usize | tag;
     let link = cmd_link(tagged);
     loop {
-        let head = unsafe atomic::load_usize(&mut unsafe (*r).cmds, 0);
+        let head = unsafe atomic::load_usize((*r).cmds.as_mut_ptr(), 0);
         unsafe link[0] = head;
-        if unsafe atomic::cas_usize(&mut unsafe (*r).cmds, head, tagged, false, 4, 0) {
+        if unsafe atomic::cas_usize((*r).cmds.as_mut_ptr(), head, tagged, false, 4, 0) {
             break;
         }
     }
-    if wake && unsafe atomic::load_i32(&mut unsafe (*r).sleeping, 4) != 0 {
+    if wake && unsafe atomic::load_i32(&mut unsafe (*r).poll.get_mut().sleeping, 4) != 0 {
         if io_stats_on() {
             // Pushers run on any thread: an atomic add.
             let _ = unsafe atomic::add_u64(&mut unsafe (*r).st.pipe_wakes, 1, 0);
@@ -997,15 +998,9 @@ fn build_reactor() *mut Reactor
         recs: recs,
         nrec: REC_INIT,
         deferred: 0,
-        pad4: 0,
         regs: regs,
-        pad0: Array::<u64, 9>::new(),
-        cmds: 0,
-        pad1: Array::<u64, 15>::new(),
-        sleeping: 0,
-        pad2: 0,
-        events: 0,
-        pad3: Array::<u64, 14>::new(),
+        cmds: mem_cache::CachePadded::<usize>::new(0usize),
+        poll: mem_cache::CachePadded::<PollState>::new(PollState { sleeping: 0, events: 0 }),
         st: IoStats {
             arms: 0,
             disarms: 0,
@@ -1106,12 +1101,12 @@ fn io_diag() {
         return;
     }
     l.put(" sleeping ");
-    l.snum(unsafe atomic::load_i32(&mut unsafe (*r).sleeping, 0));
+    l.snum(unsafe atomic::load_i32(&mut unsafe (*r).poll.get_mut().sleeping, 0));
     l.put(" events ");
-    l.num(unsafe atomic::load_u64(&mut unsafe (*r).events, 0));
+    l.num(unsafe atomic::load_u64(&mut unsafe (*r).poll.get_mut().events, 0));
     l.put(" commands queued ");
     l.num(
-        if unsafe atomic::load_usize(&mut unsafe (*r).cmds, 0) != 0 {
+        if unsafe atomic::load_usize((*r).cmds.as_mut_ptr(), 0) != 0 {
             1u64
         } else {
             0u64
@@ -1235,7 +1230,7 @@ fn commit_arm(p: *mut void) {
         let _ = unsafe atomic::add_u64(&mut unsafe (*r).st.sets, 1, 0);
     }
     let closes = unsafe atomic::load_u64(&mut unsafe G_CLOSES, 4);
-    let seq = unsafe atomic::load_u64(&mut unsafe (*r).events, 4);
+    let seq = unsafe atomic::load_u64(&mut unsafe (*r).poll.get_mut().events, 4);
     unsafe (*n).seq = seq;
     let rc = register(r, unsafe (*n).fd, unsafe (*n).dir, 1);
     unsafe (*n).rc = rc;
@@ -1251,10 +1246,10 @@ fn commit_arm(p: *mut void) {
     // then sees. Likewise a close between the two reads may have taken the registration with it (the
     // kernel drops a closed descriptor's interests) after its report was processed, leaving this arm with
     // no event and no wake. A close after the push is ordered behind the arm on the command list.
-    if rc == 0 && (unsafe atomic::load_u64(&mut unsafe (*r).events, 4) != seq || unsafe atomic::load_u64(
+    if rc == 0 && (unsafe atomic::load_u64(&mut unsafe (*r).poll.get_mut().events, 4) != seq || unsafe atomic::load_u64(
         &mut unsafe G_CLOSES,
         4,
-    ) != closes) && unsafe atomic::load_i32(&mut unsafe (*r).sleeping, 4) != 0 {
+    ) != closes) && unsafe atomic::load_i32(&mut unsafe (*r).poll.get_mut().sleeping, 4) != 0 {
         unsafe sc_io::sc_io_wake((*r).poller);
     }
     let _ = unsafe atomic::sub_i32(&mut unsafe G_USERS_LINE.count, 1, 4);

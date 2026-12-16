@@ -1,14 +1,29 @@
-// NUMA topology discovery, page placement, and thread affinity substrate.
+// NUMA topology discovery, page placement policies, current CPU/node queries, and thread affinity substrate.
 //
-// Linux: direct syscalls (`mbind`, `get_mempolicy`, `sched_setaffinity`) and `/sys/devices/system/node`
-// sysfs files — zero dependency on `libnuma`.
-// Other targets (macOS, iOS, Android, Windows, WASI): honest single-node (UMA) implementation.
+// Linux: direct syscalls (`mbind`, `get_mempolicy`, `getcpu`, `sched_setaffinity`) and
+// `/sys/devices/system/node` sysfs files — zero dependency on `libnuma`.
+// macOS/iOS: `pthread_cpu_number_np` for current CPU; honest single-node (UMA) placement.
+// Windows: `GetCurrentProcessorNumber` / `SetThreadAffinityMask`; honest single-node placement.
+// Android/WASI: honest single-node fallback.
 
 import sc_runtime;
 import stdlib;
 import string as cstring;
 import std::platform::env as penv;
 import std::platform::fs as pfs;
+
+/// NUMA page placement policy (`MPOL_DEFAULT`, `MPOL_PREFERRED`, `MPOL_BIND`, `MPOL_INTERLEAVE`).
+@derive(Copy, Eq)
+pub enum MemPolicy {
+    /// Operating system default policy (local-node first-touch allocation).
+    Default,
+    /// Prefer allocating pages on `node`, falling back to other nodes under memory pressure (`MPOL_PREFERRED`).
+    Preferred(usize),
+    /// Strictly bind pages to `node` (`MPOL_BIND`).
+    Bind(usize),
+    /// Round-robin interleave pages across the node bitmask (`MPOL_INTERLEAVE`; `0` interleaves across all online nodes).
+    Interleave(u64),
+}
 
 @platform(!windows)
 extern "C" "stdlib.h" {
@@ -19,6 +34,18 @@ extern "C" "stdlib.h" {
 extern "C" "malloc.h" {
     fn _aligned_malloc(size: usize, alignment: usize) *mut void;
     fn _aligned_free(memblock: *mut void) void;
+}
+
+@platform(windows)
+extern "C" "windows.h" {
+    fn GetCurrentProcessorNumber() u32;
+    fn GetCurrentThread() *mut void;
+    fn SetThreadAffinityMask(thread: *mut void, mask: usize) usize;
+}
+
+@platform(macos | ios)
+extern "C" {
+    fn pthread_cpu_number_np(cpu_out: *mut usize) i32;
 }
 
 @platform(!windows)
@@ -87,6 +114,9 @@ const SYS_GET_MEMPOLICY: stdlib::c_long = 239;
 @platform(linux)
 @arch(x86_64)
 const SYS_SCHED_SETAFFINITY: stdlib::c_long = 203;
+@platform(linux)
+@arch(x86_64)
+const SYS_GETCPU: stdlib::c_long = 309;
 
 @platform(linux)
 @arch(aarch64)
@@ -97,9 +127,18 @@ const SYS_GET_MEMPOLICY: stdlib::c_long = 236;
 @platform(linux)
 @arch(aarch64)
 const SYS_SCHED_SETAFFINITY: stdlib::c_long = 122;
+@platform(linux)
+@arch(aarch64)
+const SYS_GETCPU: stdlib::c_long = 168;
 
 @platform(linux)
+const MPOL_DEFAULT: usize = 0;
+@platform(linux)
+const MPOL_PREFERRED: usize = 1;
+@platform(linux)
 const MPOL_BIND: usize = 2;
+@platform(linux)
+const MPOL_INTERLEAVE: usize = 3;
 @platform(linux)
 const MPOL_MF_MOVE: usize = 2;
 @platform(linux)
@@ -107,8 +146,8 @@ const MPOL_F_NODE: usize = 1;
 @platform(linux)
 const MPOL_F_ADDR: usize = 2;
 
-/// Parse a Linux sysfs integer range list (e.g. `"0"`, `"0-1"`, `"0,2-3,8-11"`), calling `on_id` for each ID
-/// and returning `max_id + 1` (or 0 if empty/unparseable).
+/// Parse a Linux sysfs integer range list (e.g. `"0"`, `"0-1"`, `"0,2-3,8-11"`),
+/// returning `max_id + 1` (or 0 if empty/unparseable).
 pub const fn parse_sysfs_list(text: str, bits: []mut u64) usize {
     let mut max_plus_one: usize = 0;
     let mut i: usize = 0;
@@ -261,6 +300,60 @@ pub fn node_of(ptr: *const void) i32 {
     return 0;
 }
 
+/// Logical CPU index currently executing the calling thread (advisory: thread may migrate immediately after).
+@platform(linux)
+pub fn current_cpu() i32 {
+    let mut cpu: u32 = 0;
+    let mut node: u32 = 0;
+    let rc = unsafe syscall(SYS_GETCPU, &mut cpu, &mut node, null as *mut void);
+    if rc == 0 {
+        return cpu as i32;
+    }
+    return 0;
+}
+
+@platform(macos | ios)
+pub fn current_cpu() i32 {
+    let mut cpu: usize = 0;
+    if unsafe pthread_cpu_number_np(&mut cpu) == 0 {
+        return cpu as i32;
+    }
+    return 0;
+}
+
+@platform(windows)
+pub fn current_cpu() i32 {
+    return (unsafe GetCurrentProcessorNumber()) as i32;
+}
+
+@platform(android | wasm)
+pub fn current_cpu() i32 {
+    return 0;
+}
+
+/// NUMA node index currently executing the calling thread (`0` on UMA platforms).
+@platform(linux)
+pub fn current_node() usize {
+    let mut cpu: u32 = 0;
+    let mut node: u32 = 0;
+    let rc = unsafe syscall(SYS_GETCPU, &mut cpu, &mut node, null as *mut void);
+    if rc == 0 {
+        let nc = node_count();
+        let n = node as usize;
+        return if n < nc {
+            n
+        } else {
+            0
+        };
+    }
+    return 0;
+}
+
+@platform(!linux)
+pub fn current_node() usize {
+    return 0;
+}
+
 @platform(linux)
 pub fn pin_thread_to_node(node: usize) bool {
     if affinity_disabled() {
@@ -293,6 +386,141 @@ pub fn pin_thread_to_node(node: usize) bool {
     return node == 0;
 }
 
+/// Pin the calling OS thread to a single logical `cpu`.
+/// Returns `false` if `SC_NUMA_NO_AFFINITY=1`, `cpu` is out of range, or the OS does not support hard pinning.
+@platform(linux)
+pub fn pin_thread_to_cpu(cpu: usize) bool {
+    if affinity_disabled() || cpu >= 1024 || cpu >= sc_runtime::sc_rt_ncpu() {
+        return false;
+    }
+    let mut mask: [u64; 16] = [0; 16];
+    mask[cpu / 64] = 1u64 << (cpu % 64) as u64;
+    return unsafe syscall(SYS_SCHED_SETAFFINITY, 0i32, 128usize, (&mask[0]) as *const u64) == 0;
+}
+
+@platform(windows)
+pub fn pin_thread_to_cpu(cpu: usize) bool {
+    if affinity_disabled() || cpu >= 64 || cpu >= sc_runtime::sc_rt_ncpu() {
+        return false;
+    }
+    return unsafe SetThreadAffinityMask(unsafe GetCurrentThread(), 1usize << cpu) != 0;
+}
+
+@platform(macos | ios | android | wasm)
+pub fn pin_thread_to_cpu(_cpu: usize) bool {
+    return false;
+}
+
+/// Pin the calling OS thread to the set of logical CPUs specified by bitmask `mask` (bit `c % 64` of `mask[c / 64]`).
+/// Returns `false` if `SC_NUMA_NO_AFFINITY=1`, `mask` is empty/zero, or the OS does not support hard pinning.
+@platform(linux)
+pub fn pin_thread_to_cpus(mask: []u64) bool {
+    if affinity_disabled() || mask.len() == 0 {
+        return false;
+    }
+    let mut buf: [u64; 16] = [0; 16];
+    let n = if mask.len() > 16 {
+        16usize
+    } else {
+        mask.len()
+    };
+    let mut any = false;
+    for i in 0..n {
+        buf[i] = mask[i];
+        if buf[i] != 0 {
+            any = true;
+        }
+    }
+    if !any {
+        return false;
+    }
+    return unsafe syscall(SYS_SCHED_SETAFFINITY, 0i32, 128usize, (&buf[0]) as *const u64) == 0;
+}
+
+@platform(windows)
+pub fn pin_thread_to_cpus(mask: []u64) bool {
+    if affinity_disabled() || mask.len() == 0 || mask[0] == 0 {
+        return false;
+    }
+    return unsafe SetThreadAffinityMask(unsafe GetCurrentThread(), mask[0] as usize) != 0;
+}
+
+@platform(macos | ios | android | wasm)
+pub fn pin_thread_to_cpus(_mask: []u64) bool {
+    return false;
+}
+
+/// Apply NUMA `policy` to the mapped range `[ptr, ptr + len)` (`mbind` on Linux).
+@platform(linux)
+pub unsafe fn set_memory_policy(ptr: *mut void, len: usize, policy: MemPolicy) bool {
+    if ptr == null || len == 0 {
+        return false;
+    }
+    switch policy {
+        Default => {
+            return unsafe syscall(SYS_MBIND, ptr, len, MPOL_DEFAULT, null as *const u64, 0usize, 0usize) == 0;
+        },
+        Preferred(node) => {
+            if node >= 256 {
+                return false;
+            }
+            let mut nmask: [u64; 4] = [0; 4];
+            nmask[node / 64] = 1u64 << (node % 64) as u64;
+            return unsafe syscall(
+                SYS_MBIND,
+                ptr,
+                len,
+                MPOL_PREFERRED,
+                (&nmask[0]) as *const u64,
+                257usize,
+                MPOL_MF_MOVE,
+            ) == 0;
+        },
+        Bind(node) => {
+            if node >= 256 {
+                return false;
+            }
+            let mut nmask: [u64; 4] = [0; 4];
+            nmask[node / 64] = 1u64 << (node % 64) as u64;
+            return unsafe syscall(SYS_MBIND, ptr, len, MPOL_BIND, (&nmask[0]) as *const u64, 257usize, MPOL_MF_MOVE) == 0;
+        },
+        Interleave(mask_in) => {
+            let mut m = mask_in;
+            if m == 0 {
+                let nc = node_count();
+                m = if nc >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << nc as u64) - 1
+                };
+            }
+            let nmask: [u64; 4] = [m, 0, 0, 0];
+            return unsafe syscall(
+                SYS_MBIND,
+                ptr,
+                len,
+                MPOL_INTERLEAVE,
+                (&nmask[0]) as *const u64,
+                257usize,
+                MPOL_MF_MOVE,
+            ) == 0;
+        },
+    }
+}
+
+@platform(!linux)
+pub unsafe fn set_memory_policy(ptr: *mut void, len: usize, policy: MemPolicy) bool {
+    if ptr == null || len == 0 {
+        return false;
+    }
+    return switch policy {
+        Default => true,
+        Preferred(node) => node == 0,
+        Bind(node) => node == 0,
+        Interleave(mask) => mask == 0 || (mask & 1) != 0,
+    };
+}
+
 @platform(linux)
 fn round_up_page(bytes: usize) usize {
     let ps = sc_runtime::sc_rt_page_size();
@@ -304,8 +532,9 @@ fn round_up_page(bytes: usize) usize {
     return bytes + p - 1 & ~(p - 1);
 }
 
+/// Allocate `bytes` aligned to `align` using NUMA placement `policy` (release with `free_with_policy`).
 @platform(linux)
-pub unsafe fn alloc_on_node(node: usize, bytes: usize, align: usize) *mut u8 {
+pub unsafe fn alloc_with_policy(policy: MemPolicy, bytes: usize, align: usize) *mut u8 {
     if bytes == 0 {
         return null;
     }
@@ -326,26 +555,14 @@ pub unsafe fn alloc_on_node(node: usize, bytes: usize, align: usize) *mut u8 {
         if ptr == null || ptr as isize == -1 {
             return null;
         }
-        if node < 256 {
-            let mut nmask: [u64; 4] = [0; 4];
-            nmask[node / 64] = 1u64 << (node % 64) as u64;
-            let _ = unsafe syscall(
-                SYS_MBIND,
-                ptr,
-                map_len,
-                MPOL_BIND,
-                (&nmask[0]) as *const u64,
-                257usize,
-                MPOL_MF_MOVE,
-            );
-        }
+        let _ = unsafe set_memory_policy(ptr, map_len, policy);
         return ptr as *mut u8;
     }
     return unsafe host_alloc_aligned(bytes, eff_align);
 }
 
 @platform(linux)
-pub unsafe fn free_on_node(ptr: *mut u8, bytes: usize, align: usize) {
+pub unsafe fn free_with_policy(ptr: *mut u8, bytes: usize, align: usize) {
     if ptr == null || bytes == 0 {
         return;
     }
@@ -371,7 +588,7 @@ pub unsafe fn free_on_node(ptr: *mut u8, bytes: usize, align: usize) {
 }
 
 @platform(!linux)
-pub unsafe fn alloc_on_node(_node: usize, bytes: usize, align: usize) *mut u8 {
+pub unsafe fn alloc_with_policy(_policy: MemPolicy, bytes: usize, align: usize) *mut u8 {
     if bytes == 0 {
         return null;
     }
@@ -384,9 +601,17 @@ pub unsafe fn alloc_on_node(_node: usize, bytes: usize, align: usize) *mut u8 {
 }
 
 @platform(!linux)
-pub unsafe fn free_on_node(ptr: *mut u8, bytes: usize, _align: usize) {
+pub unsafe fn free_with_policy(ptr: *mut u8, bytes: usize, _align: usize) {
     if ptr == null || bytes == 0 {
         return;
     }
     unsafe host_free_aligned(ptr);
+}
+
+pub unsafe fn alloc_on_node(node: usize, bytes: usize, align: usize) *mut u8 {
+    return unsafe alloc_with_policy(MemPolicy::Bind(node), bytes, align);
+}
+
+pub unsafe fn free_on_node(ptr: *mut u8, bytes: usize, align: usize) {
+    unsafe free_with_policy(ptr, bytes, align);
 }

@@ -8903,10 +8903,48 @@ extend CEmit {
             if rv0.kind == ir::RV_INTRINSIC && (rv0.c == ir::IN_VOLATILE_STORE || rv0.c == ir::IN_NT_STORE) {
                 return self.emit_volatile_store(o, b, &rv0);
             }
+            if rv0.kind == ir::RV_INTRINSIC && rv0.c == ir::IN_SIMD_STORE_NT {
+                let p = b.oper_arg(rv0.a as usize);
+                let v = b.oper_arg((rv0.a + 1) as usize);
+                let vt = self.operand_ty(b, v);
+                o.push_str("  { ");
+                let mut ok = self.ty_c(b.module, vt, "__sc_ntv", o);
+                o.push_str(" = ");
+                ok = ok && self.emit_operand(b, v, o);
+                o.push_str("; memcpy((void *)(");
+                ok = ok && self.emit_operand(b, p, o);
+                o.push_str("), &__sc_ntv, sizeof(__sc_ntv)); }\n");
+                return ok;
+            }
+            if rv0.kind == ir::RV_INTRINSIC && rv0.c == ir::IN_SIMD_LOAD_NT {
+                let p = b.oper_arg(rv0.a as usize);
+                let mut d = self.sget();
+                let mut ok = self.emit_place(b, s.place, &mut d);
+                o.format_into("  memcpy(&{}, (const void *)(", d.as_str());
+                ok = ok && self.emit_operand(b, p, o);
+                o.format_into("), sizeof({}));\n", d.as_str());
+                self.sput(d);
+                return ok;
+            }
             if rv0.kind == ir::RV_INTRINSIC && (rv0.c == ir::IN_PREFETCH_READ || rv0.c == ir::IN_PREFETCH_WRITE) {
                 o.push_str("  __builtin_prefetch((const void *)(");
                 let ok = self.emit_operand(b, b.oper_arg(rv0.a as usize), o);
-                o.push_str(mbe::if_s(rv0.c == ir::IN_PREFETCH_READ, "), 0, 3);\n", "), 1, 3);\n"));
+                let mut loc: i64 = 3;
+                if rv0.b >= 2 {
+                    let lop = b.operand(b.oper_arg((rv0.a + 1) as usize));
+                    if lop.kind == ir::OP_CONST && b.constant(lop.data).kind == ir::CK_INT {
+                        loc = b.constant(lop.data).val;
+                    }
+                }
+                let loc_s = switch loc {
+                    0 => "0",
+                    1 => "1",
+                    2 => "2",
+                    _ => "3",
+                };
+                o.push_str(mbe::if_s(rv0.c == ir::IN_PREFETCH_READ, "), 0, ", "), 1, "));
+                o.push_str(loc_s);
+                o.push_str(");\n");
                 return ok;
             }
             if rv0.kind == ir::RV_INTRINSIC && rv0.c == ir::IN_SFENCE {

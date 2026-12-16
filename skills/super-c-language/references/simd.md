@@ -37,7 +37,9 @@ Prelude compiler types declared in `std/simd.spc` (`Simd<T, N>`, `Mask<N>`).
     `narrow_wrapping`, `bitcast::<U, M>`, `low_half`/`high_half`, `simd::concat`.
 - **Contiguous memory:** `simd::load(s, start)` / `simd::store(s, start, v)` check `N` lanes
   once (`start <= len && N <= len - start`; BCE eliminates constant-`N` loop checks). Unsafe raw
-  forms: `load_unaligned`/`store_unaligned`, `load_aligned`/`store_aligned`.
+  forms: `load_unaligned`/`store_unaligned`, `load_aligned`/`store_aligned`, and non-temporal
+  streaming `load_nt`/`store_nt` with `simd::sfence()` (CTFE-evaluable; lower to `MEM_NONTEMPORAL`
+  and `mem.sfence` in LIR).
 - **Rearrangement:** constant-index `swizzle(v, idx)` / `shuffle(a, b, idx)` (checked at compile
   time, no function values), dynamic `swizzle_or_zero`/`swizzle_checked`, `reverse`,
   `rotate_lanes_{left,right}`, `interleave_{low,high}`, `deinterleave_{even,odd}`, `zip`/`unzip`,
@@ -91,6 +93,9 @@ CPU features select instructions only; lane results and traps never change.
 - **`std::cpu::detect`:** lock-free, allocation-free startup detection (`features`, `has`,
   `has_level`, `static_features`, `detected`, `request`). Test overrides: `SC_CPU_OFF`,
   `SC_SIMD_LEVEL`.
+- **`std::cpu::topology`:** Tier-1 allocation-free cache and core topology query (`topology`,
+  `logical_cores`, `physical_cores`, `cache_line_size`, `llc_bytes`, `llc_bytes_per_core`,
+  shared-LLC `SiblingGroup`s; also re-exported via `std::platform::cpu`).
 - **`detect::dispatch(d, table, fallback)` (`unsafe`):** caches first supported function pointer
   (`F: FnPtr`) in a `static mut D: detect::Dispatch` with release/acquire atomics. Each table
   row's feature must imply all features its function requires (lint checked).

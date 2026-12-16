@@ -36,6 +36,7 @@ import atomic;
 import sc_runtime;
 import std::parallel::runtime as runtime;
 import std::parallel::atomics as atomics;
+import std::cpu::topology as topo;
 import std::spec::arith;
 
 // Chunks per worker. More than one lets a worker that finishes early pick up another chunk, which is most of
@@ -74,14 +75,58 @@ pub struct Options {
     // Dynamic: indices per claim. Guided: the floor. Every schedule: one chunk at most per this many
     // units. 0 picks a default from the size.
     pub grain_size: usize,
+    // Optional cap on effective parallelism (0 uses every scheduler worker). Use `Options::physical_cores()`
+    // to avoid SMT L1d thrashing on compute-bound loops.
+    pub max_workers: usize,
 }
 
 extend Options {
     /// Static scheduling with an automatic grain: what the plain `range`/`each`/... forms use.
     pub const fn default() Options
-        ensures |r| r.grain_size == 0
+        ensures |r| r.grain_size == 0 && r.max_workers == 0
     {
-        return Options { schedule: Static, grain_size: 0 };
+        return Options { schedule: Static, grain_size: 0, max_workers: 0 };
+    }
+
+    /// Cap effective parallelism to the host's physical core count (`std::cpu::topology::physical_cores()`)
+    /// so L1d-intensive loops avoid SMT sibling thrashing.
+    pub fn physical_cores() Options {
+        let phys = topo::physical_cores();
+        return Options {
+            schedule: Static,
+            grain_size: 0,
+            max_workers: if phys > 0 {
+                phys
+            } else {
+                1
+            },
+        };
+    }
+
+    /// Cap parallelism to physical cores and size the minimum chunk grain so each worker's chunk fits
+    /// comfortably within half of its share of last-level cache (`llc_bytes_per_core() / 2`).
+    pub fn llc_blocked(bytes_per_elem: usize) Options {
+        let phys = topo::physical_cores();
+        let half_llc = topo::llc_bytes_per_core() / 2;
+        let grain = if bytes_per_elem > 0 && half_llc >= bytes_per_elem {
+            let g = half_llc / bytes_per_elem;
+            if g >= MIN_UNITS_PER_CHUNK {
+                g
+            } else {
+                MIN_UNITS_PER_CHUNK
+            }
+        } else {
+            0usize
+        };
+        return Options {
+            schedule: Static,
+            grain_size: grain,
+            max_workers: if phys > 0 {
+                phys
+            } else {
+                1
+            },
+        };
     }
 }
 
@@ -367,7 +412,10 @@ pub fn chunk_count(total: usize, opts: Options) usize
     if runtime::in_job() {
         return 1;
     }
-    let nw = runtime::worker_count();
+    let mut nw = runtime::worker_count();
+    if opts.max_workers > 0 && opts.max_workers < nw {
+        nw = opts.max_workers;
+    }
     if nw <= 1 {
         return 1;
     }
@@ -466,6 +514,9 @@ unsafe fn dispatch_multi(
     panics if true
 {
     let mut nw = runtime::worker_count();
+    if opts.max_workers > 0 && opts.max_workers < nw {
+        nw = opts.max_workers;
+    }
     if nw == 0 {
         nw = 1;
     } else if nw > usize::MAX / 8 {

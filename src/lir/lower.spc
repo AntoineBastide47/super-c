@@ -2134,7 +2134,17 @@ extend Lower {
             if src == VNONE {
                 return false;
             }
-            self.memcpy(a, src, vi.size);
+            if vi.size >= 16 && (vi.size & 15) == 0 && vi.align >= 16 {
+                let vt = vec_type(T_I64, 2);
+                let mut off: u32 = 0;
+                while off < vi.size {
+                    let v = self.inst(O_LOAD, vt, 4, src, VNONE, off);
+                    let _ = self.inst(O_STORE, T_NONE, 4 | MEM_NONTEMPORAL, a, v, off);
+                    off += 16;
+                }
+            } else {
+                self.memcpy(a, src, vi.size);
+            }
             return true;
         }
         let v = self.operand(c, b, vop);
@@ -6911,7 +6921,7 @@ extend Lower {
             }
             return self.zero_here(ti.mty);
         }
-        if k == irc::IN_VOLATILE_LOAD || k == irc::IN_NT_LOAD {
+        if k == irc::IN_VOLATILE_LOAD || k == irc::IN_NT_LOAD || k == irc::IN_SIMD_LOAD_NT {
             let a = self.operand(c, b, b.oper_arg(rv.a as usize));
             if a == VNONE {
                 return VNONE;
@@ -7397,13 +7407,21 @@ extend Lower {
             self.memset0(dst, ti.size);
             return true;
         }
-        if rv.kind == irc::RV_INTRINSIC && (rv.c == irc::IN_VOLATILE_LOAD || rv.c == irc::IN_NT_LOAD) {
+        if rv.kind == irc::RV_INTRINSIC && (rv.c == irc::IN_VOLATILE_LOAD || rv.c == irc::IN_NT_LOAD || rv.c == irc::IN_SIMD_LOAD_NT) {
             let a = self.operand(c, b, b.oper_arg(rv.a as usize));
             if a == VNONE {
                 return false;
             }
             if rv.c == irc::IN_VOLATILE_LOAD {
                 self.volatile_copy(dst, a, ti, true);
+            } else if ti.size >= 16 && (ti.size & 15) == 0 && ti.align >= 16 {
+                let vt = vec_type(T_I64, 2);
+                let mut off: u32 = 0;
+                while off < ti.size {
+                    let v = self.inst(O_LOAD, vt, 4 | MEM_NONTEMPORAL, a, VNONE, off);
+                    let _ = self.inst(O_STORE, T_NONE, 4, dst, v, off);
+                    off += 16;
+                }
             } else {
                 self.memcpy(dst, a, ti.size);
             }
@@ -8490,7 +8508,7 @@ extend Lower {
             if rv.c == irc::IN_VOLATILE_STORE {
                 return self.volatile_store(c, b, rv);
             }
-            if rv.c == irc::IN_NT_STORE {
+            if rv.c == irc::IN_NT_STORE || rv.c == irc::IN_SIMD_STORE_NT {
                 return self.nt_store(c, b, rv);
             }
             if rv.c == irc::IN_PREFETCH_READ || rv.c == irc::IN_PREFETCH_WRITE {
@@ -8498,7 +8516,28 @@ extend Lower {
                 if a == VNONE {
                     return false;
                 }
-                let op = ast::pick(rv.c == irc::IN_PREFETCH_READ, SYS_PREFETCH_R0, SYS_PREFETCH_W0);
+                let mut loc: i64 = 3;
+                if rv.b >= 2 {
+                    let lop = b.operand(b.oper_arg((rv.a + 1) as usize));
+                    if lop.kind == irc::OP_CONST && b.constant(lop.data).kind == irc::CK_INT {
+                        loc = b.constant(lop.data).val;
+                    }
+                }
+                let op = if rv.c == irc::IN_PREFETCH_READ {
+                    switch loc {
+                        0 => SYS_PREFETCH_RNTA,
+                        1 => SYS_PREFETCH_R2,
+                        2 => SYS_PREFETCH_R1,
+                        _ => SYS_PREFETCH_R0,
+                    }
+                } else {
+                    switch loc {
+                        0 => SYS_PREFETCH_WNTA,
+                        1 => SYS_PREFETCH_W2,
+                        2 => SYS_PREFETCH_W1,
+                        _ => SYS_PREFETCH_W0,
+                    }
+                };
                 let _ = self.inst(O_SYS, T_NONE, op, a, VNONE, VNONE);
                 return true;
             }
@@ -10087,6 +10126,9 @@ extend Lower {
             "prefetch_r2" => SYS_PREFETCH_R2,
             "prefetch_rnta" => SYS_PREFETCH_RNTA,
             "prefetch_w0" => SYS_PREFETCH_W0,
+            "prefetch_w1" => SYS_PREFETCH_W1,
+            "prefetch_w2" => SYS_PREFETCH_W2,
+            "prefetch_wnta" => SYS_PREFETCH_WNTA,
             "sfence" => SYS_SFENCE,
             _ => SYS_COUNT,
         };

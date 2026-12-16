@@ -1,7 +1,6 @@
 // NUMA-aware topology queries, node-local allocation, thread pinning, and parallel first-touch memory ops.
 
 import string as cstring;
-import std::mem::ptr as mptr;
 import std::mem::volatile as vol;
 import std::parallel::data as pdata;
 import std::platform::numa as pnuma;
@@ -18,6 +17,9 @@ const NT_STREAM_AUTO: bool = false;
 @platform(linux | android | windows | wasm)
 const NT_STREAM_AUTO: bool = true;
 
+/// NUMA page placement policy (`Default`, `Preferred(node)`, `Bind(node)`, `Interleave(node_mask)`).
+pub type MemPolicy = pnuma::MemPolicy;
+
 /// Number of online NUMA nodes (always at least 1; 1 on UMA platforms).
 pub fn node_count() usize {
     return pnuma::node_count();
@@ -28,10 +30,46 @@ pub fn node_of(ptr: *const void) i32 {
     return pnuma::node_of(ptr);
 }
 
+/// Logical CPU index currently running the calling thread (advisory).
+pub fn current_cpu() i32 {
+    return pnuma::current_cpu();
+}
+
+/// NUMA node currently running the calling thread (`0` on UMA platforms).
+pub fn current_node() usize {
+    return pnuma::current_node();
+}
+
 /// Pin the calling OS thread to the CPUs of NUMA `node`.
 /// Returns `false` if `SC_NUMA_NO_AFFINITY=1`, `node >= node_count()`, or the OS refuses affinity.
 pub fn pin_thread_to_node(node: usize) bool {
     return pnuma::pin_thread_to_node(node);
+}
+
+/// Pin the calling OS thread to a single logical `cpu`.
+/// Returns `false` if `SC_NUMA_NO_AFFINITY=1`, `cpu` is out of range, or the OS lacks hard pinning.
+pub fn pin_thread_to_cpu(cpu: usize) bool {
+    return pnuma::pin_thread_to_cpu(cpu);
+}
+
+/// Pin the calling OS thread to the logical CPUs selected by `mask` (bit `c % 64` of `mask[c / 64]`).
+pub fn pin_thread_to_cpus(mask: []u64) bool {
+    return pnuma::pin_thread_to_cpus(mask);
+}
+
+/// Apply NUMA placement `policy` to the mapped range `[ptr, ptr + len)` (`mbind` on Linux).
+pub unsafe fn set_memory_policy(ptr: *mut void, len: usize, policy: MemPolicy) bool {
+    return unsafe pnuma::set_memory_policy(ptr, len, policy);
+}
+
+/// Allocate `bytes` aligned to `align` using NUMA placement `policy` (free with `free_with_policy`).
+pub unsafe fn alloc_with_policy(policy: MemPolicy, bytes: usize, align: usize) *mut u8 {
+    return unsafe pnuma::alloc_with_policy(policy, bytes, align);
+}
+
+/// Release memory previously returned by `alloc_with_policy` with the exact same `(bytes, align)`.
+pub unsafe fn free_with_policy(ptr: *mut u8, bytes: usize, align: usize) {
+    unsafe pnuma::free_with_policy(ptr, bytes, align);
 }
 
 /// Allocate `bytes` aligned to `align` bound to NUMA `node` (must be freed with `free_on_node`).
@@ -49,19 +87,23 @@ pub const fn parse_sysfs_list(text: str, bits: []mut u64) usize {
     return pnuma::parse_sysfs_list(text, bits);
 }
 
-/// Owning contiguous buffer of `T: Copy + Zeroable` allocated on a specific NUMA node.
+/// Owning contiguous buffer of `T` allocated with a NUMA placement policy.
 @no_const
 pub struct NumaBuffer<T> {
     ptr: *mut T,
     len: usize,
     node_id: usize,
+    mem_policy: MemPolicy,
 }
+
+unsafe extend<T: Send> NumaBuffer<T> as Send {}
+unsafe extend<T: Sync> NumaBuffer<T> as Sync {}
 
 extend<T> NumaBuffer<T> as Free {
     pub fn free(self: &mut NumaBuffer<T>) {
         if self.ptr != null && self.len != 0 {
             let bytes = self.len * sizeof(T);
-            unsafe free_on_node(self.ptr as *mut u8, bytes, alignof(T));
+            unsafe free_with_policy(self.ptr as *mut u8, bytes, alignof(T));
             self.ptr = null;
             self.len = 0;
         }
@@ -69,25 +111,40 @@ extend<T> NumaBuffer<T> as Free {
 }
 
 extend<T: Copy> NumaBuffer<T> {
-    /// Allocate `len` elements bound to NUMA `node` and fill each slot with `val`.
-    pub fn new_filled(node: usize, len: usize, val: T) NumaBuffer<T> {
+    /// Allocate `len` elements with placement `policy` and fill each slot with `val`.
+    pub fn new_with_policy(policy: MemPolicy, len: usize, val: T) NumaBuffer<T> {
+        let node = switch policy {
+            Bind(n) => n,
+            Preferred(n) => n,
+            _ => 0usize,
+        };
         if len == 0 || sizeof(T) == 0 {
-            return NumaBuffer::<T> { ptr: null, len: len, node_id: node };
+            return NumaBuffer::<T> { ptr: null, len: len, node_id: node, mem_policy: policy };
         }
         let bytes = len * sizeof(T);
-        let raw = unsafe alloc_on_node(node, bytes, alignof(T));
-        assert(raw != null, "NumaBuffer::new_filled: allocation failed");
+        let raw = unsafe alloc_with_policy(policy, bytes, alignof(T));
+        assert(raw != null, "NumaBuffer::new_with_policy: allocation failed");
         let ptr = raw as *mut T;
         for i in 0..len {
             unsafe {
                 *(ptr + i) = val;
             }
         }
-        return NumaBuffer::<T> { ptr: ptr, len: len, node_id: node };
+        return NumaBuffer::<T> { ptr: ptr, len: len, node_id: node, mem_policy: policy };
+    }
+
+    /// Allocate `len` elements bound to NUMA `node` and fill each slot with `val`.
+    pub fn new_filled(node: usize, len: usize, val: T) NumaBuffer<T> {
+        return NumaBuffer::<T>::new_with_policy(MemPolicy::Bind(node), len, val);
     }
 }
 
 extend<T: Copy + Default> NumaBuffer<T> {
+    /// Allocate `len` elements with placement `policy`, initialized with `T::default()`.
+    pub fn new_zeroed_with_policy(policy: MemPolicy, len: usize) NumaBuffer<T> {
+        return NumaBuffer::<T>::new_with_policy(policy, len, T::default());
+    }
+
     /// Allocate `len` elements bound to NUMA `node`, initialized with `T::default()`.
     pub fn new_zeroed(node: usize, len: usize) NumaBuffer<T> {
         return NumaBuffer::<T>::new_filled(node, len, T::default());
@@ -107,6 +164,10 @@ extend<T> NumaBuffer<T> {
         return self.node_id;
     }
 
+    pub fn policy(self: &Self) MemPolicy {
+        return self.mem_policy;
+    }
+
     pub fn as_ptr(self: &Self) *const T {
         return self.ptr;
     }
@@ -121,6 +182,72 @@ extend<T> NumaBuffer<T> {
 
     pub fn as_mut_slice(self: &mut Self) []mut T {
         return unsafe SliceMut::<T> { ptr: self.ptr, len: self.len };
+    }
+}
+
+/// Read-only per-NUMA-node replicated table: keeps one node-bound `NumaBuffer<T>` replica per online
+/// NUMA node so threads read locally without cross-socket interconnect traffic.
+@no_const
+pub struct Replicated<T> {
+    replicas: Vector<NumaBuffer<T>>,
+    len: usize,
+}
+
+unsafe extend<T: Send> Replicated<T> as Send {}
+unsafe extend<T: Sync> Replicated<T> as Sync {}
+
+extend<T: Copy> Replicated<T> {
+    /// Replicate `src` onto every online NUMA node (`0..node_count()`).
+    pub fn from_slice(src: []T) Replicated<T> {
+        let nc = node_count();
+        let n = src.len();
+        let mut reps = Vector::<NumaBuffer<T>>::with_capacity(nc);
+        for nd in 0..nc {
+            if n == 0 || sizeof(T) == 0 {
+                reps.push(NumaBuffer::<T> { ptr: null, len: n, node_id: nd, mem_policy: MemPolicy::Bind(nd) });
+            } else {
+                let bytes = n * sizeof(T);
+                let raw = unsafe alloc_with_policy(MemPolicy::Bind(nd), bytes, alignof(T));
+                assert(raw != null, "Replicated::from_slice: allocation failed");
+                unsafe {
+                    let _ = cstring::memcpy(raw, src.ptr, bytes);
+                }
+                reps.push(NumaBuffer::<T> { ptr: raw as *mut T, len: n, node_id: nd, mem_policy: MemPolicy::Bind(nd) });
+            }
+        }
+        return Replicated::<T> { replicas: reps, len: n };
+    }
+}
+
+extend<T> Replicated<T> {
+    /// Number of node-local replicas (equals `node_count()` at construction).
+    pub fn node_count(self: &Self) usize {
+        return self.replicas.len();
+    }
+
+    /// Number of elements in each replica.
+    pub fn len(self: &Self) usize {
+        return self.len;
+    }
+
+    /// Whether each replica has zero elements.
+    pub fn is_empty(self: &Self) bool {
+        return self.len == 0;
+    }
+
+    /// Read-only view of the replica bound to NUMA `node` (falls back to node 0 if `node >= node_count()`).
+    pub fn for_node(self: &Self, node: usize) []T {
+        let idx = if node < self.replicas.len() {
+            node
+        } else {
+            0usize
+        };
+        return self.replicas[idx].as_slice();
+    }
+
+    /// Read-only view of the replica local to the calling thread's current NUMA node.
+    pub fn local(self: &Self) []T {
+        return self.for_node(current_node());
     }
 }
 
@@ -142,95 +269,8 @@ struct RawFillCtx {
 unsafe extend RawFillCtx as Send {}
 unsafe extend RawFillCtx as Sync {}
 
-// Stream `len` bytes from `src` to `dst` using 64-byte unrolled paired non-temporal stores (`stnp`/`movnti`) + `sfence`.
-unsafe const fn stream_copy_chunk(dst: *mut u8, src: *const u8, len: usize) {
-    let mut i: usize = 0;
-    let mis = dst as usize & 15;
-    if mis != 0 {
-        let head = 16 - mis;
-        let n = if head < len {
-            head
-        } else {
-            len
-        };
-        let _ = unsafe cstring::memcpy(dst, src, n);
-        i = n;
-    }
-    while len - i >= 64 {
-        let s0 = unsafe mptr::read_unaligned::<u64>(src + i);
-        let s1 = unsafe mptr::read_unaligned::<u64>(src + i + 8);
-        let s2 = unsafe mptr::read_unaligned::<u64>(src + i + 16);
-        let s3 = unsafe mptr::read_unaligned::<u64>(src + i + 24);
-        let s4 = unsafe mptr::read_unaligned::<u64>(src + i + 32);
-        let s5 = unsafe mptr::read_unaligned::<u64>(src + i + 40);
-        let s6 = unsafe mptr::read_unaligned::<u64>(src + i + 48);
-        let s7 = unsafe mptr::read_unaligned::<u64>(src + i + 56);
-        let dp = (dst + i) as *mut u64;
-        unsafe vol::write_nontemporal(dp, s0);
-        unsafe vol::write_nontemporal(dp + 1, s1);
-        unsafe vol::write_nontemporal(dp + 2, s2);
-        unsafe vol::write_nontemporal(dp + 3, s3);
-        unsafe vol::write_nontemporal(dp + 4, s4);
-        unsafe vol::write_nontemporal(dp + 5, s5);
-        unsafe vol::write_nontemporal(dp + 6, s6);
-        unsafe vol::write_nontemporal(dp + 7, s7);
-        i += 64;
-    }
-    while len - i >= 16 {
-        let a = unsafe mptr::read_unaligned::<u64>(src + i);
-        let b = unsafe mptr::read_unaligned::<u64>(src + i + 8);
-        let dp = (dst + i) as *mut u64;
-        unsafe vol::write_nontemporal(dp, a);
-        unsafe vol::write_nontemporal(dp + 1, b);
-        i += 16;
-    }
-    if i < len {
-        let _ = unsafe cstring::memcpy(dst + i, src + i, len - i);
-    }
-    vol::sfence();
-}
-
-// Stream `len` bytes of `val` into `dst` using 64-byte unrolled paired non-temporal stores (`stnp`/`movnti`) + `sfence`.
-unsafe const fn stream_fill_chunk(dst: *mut u8, val: u8, len: usize) {
-    let mut i: usize = 0;
-    let mis = dst as usize & 15;
-    if mis != 0 {
-        let head = 16 - mis;
-        let n = if head < len {
-            head
-        } else {
-            len
-        };
-        let _ = unsafe cstring::memset(dst, val, n);
-        i = n;
-    }
-    let word = val as u64 * 0x0101010101010101u64;
-    while len - i >= 64 {
-        let dp = (dst + i) as *mut u64;
-        unsafe vol::write_nontemporal(dp, word);
-        unsafe vol::write_nontemporal(dp + 1, word);
-        unsafe vol::write_nontemporal(dp + 2, word);
-        unsafe vol::write_nontemporal(dp + 3, word);
-        unsafe vol::write_nontemporal(dp + 4, word);
-        unsafe vol::write_nontemporal(dp + 5, word);
-        unsafe vol::write_nontemporal(dp + 6, word);
-        unsafe vol::write_nontemporal(dp + 7, word);
-        i += 64;
-    }
-    while len - i >= 16 {
-        let dp = (dst + i) as *mut u64;
-        unsafe vol::write_nontemporal(dp, word);
-        unsafe vol::write_nontemporal(dp + 1, word);
-        i += 16;
-    }
-    if i < len {
-        let _ = unsafe cstring::memset(dst + i, val, len - i);
-    }
-    vol::sfence();
-}
-
 /// Copy `src` into `dst` in parallel across page-aligned 64 KiB chunks for NUMA first-touch bandwidth.
-/// Uses non-temporal streaming stores when `src.len() >= 512 KiB` to avoid cache pollution.
+/// Uses non-temporal streaming stores when `src.len() >= 512 KiB` on discrete-memory targets.
 /// Panics if `dst.len() != src.len()`.
 pub fn copy_parallel(dst: []mut u8, src: []u8) {
     assert(dst.len() == src.len(), "numa::copy_parallel: length mismatch");
@@ -258,7 +298,7 @@ pub fn copy_parallel(dst: []mut u8, src: []u8) {
                 PAR_CHUNK_BYTES
             };
             if stream {
-                unsafe stream_copy_chunk(ctx.dst + off, ctx.src + off, len);
+                unsafe vol::copy_non_temporal(ctx.dst + off, ctx.src + off, len);
             } else {
                 unsafe {
                     let _ = cstring::memcpy(ctx.dst + off, ctx.src + off, len);
@@ -269,7 +309,7 @@ pub fn copy_parallel(dst: []mut u8, src: []u8) {
 }
 
 /// Fill `dst` with `val` in parallel across page-aligned 64 KiB chunks for NUMA first-touch placement.
-/// Uses non-temporal streaming stores when `dst.len() >= 512 KiB` to avoid cache pollution.
+/// Uses non-temporal streaming stores when `dst.len() >= 512 KiB` on discrete-memory targets.
 pub fn fill_parallel(dst: []mut u8, val: u8) {
     let total = dst.len();
     if total == 0 {
@@ -295,12 +335,69 @@ pub fn fill_parallel(dst: []mut u8, val: u8) {
                 PAR_CHUNK_BYTES
             };
             if stream {
-                unsafe stream_fill_chunk(ctx.dst + off, ctx.val, len);
+                unsafe vol::fill_non_temporal(ctx.dst + off, ctx.val, len);
             } else {
                 unsafe {
                     let _ = cstring::memset(ctx.dst + off, ctx.val, len);
                 }
             }
+        },
+    );
+}
+
+/// Stream `src` into `dst` using non-temporal stores across parallel 64 KiB chunks when large,
+/// bypassing cache allocation for outputs exceeding LLC. Panics if `dst.len() != src.len()`.
+pub fn copy_non_temporal(dst: []mut u8, src: []u8) {
+    assert(dst.len() == src.len(), "numa::copy_non_temporal: length mismatch");
+    let total = src.len();
+    if total == 0 {
+        return;
+    }
+    if total < PAR_CHUNK_BYTES * 2 {
+        unsafe vol::copy_non_temporal(dst.ptr, src.ptr, total);
+        return;
+    }
+    let nchunks = (total + PAR_CHUNK_BYTES - 1) / PAR_CHUNK_BYTES;
+    let ctx = RawCopyCtx { dst: dst.ptr, src: src.ptr, total: total };
+    pdata::range(
+        0..nchunks,
+        |ci| {
+            let off = ci * PAR_CHUNK_BYTES;
+            let rem = ctx.total - off;
+            let len = if rem < PAR_CHUNK_BYTES {
+                rem
+            } else {
+                PAR_CHUNK_BYTES
+            };
+            unsafe vol::copy_non_temporal(ctx.dst + off, ctx.src + off, len);
+        },
+    );
+}
+
+/// Stream `val` into `dst` using non-temporal stores across parallel 64 KiB chunks when large,
+/// bypassing cache allocation for outputs exceeding LLC.
+pub fn fill_non_temporal(dst: []mut u8, val: u8) {
+    let total = dst.len();
+    if total == 0 {
+        return;
+    }
+    if total < PAR_CHUNK_BYTES * 2 {
+        unsafe vol::fill_non_temporal(dst.ptr, val, total);
+        return;
+    }
+    let nchunks = (total + PAR_CHUNK_BYTES - 1) / PAR_CHUNK_BYTES;
+    let ctx = RawFillCtx { dst: dst.ptr, total: total, val: val };
+    pdata::range(
+        0..nchunks,
+        |ci| {
+            let off = ci * PAR_CHUNK_BYTES;
+            let rem = ctx.total - off;
+            let len = if rem < PAR_CHUNK_BYTES {
+                rem
+            } else {
+                PAR_CHUNK_BYTES
+            };
+            unsafe vol::fill_non_temporal(ctx.dst + off, ctx.val, len);
         },
     );
 }

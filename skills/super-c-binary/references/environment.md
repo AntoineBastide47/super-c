@@ -86,7 +86,7 @@
 | `SC_TASK_SEED` | Deterministic seeded ready-queue permutation seed for schedule exploration |
 | `SC_DEADLOCK_DETECT` | Non-`0`: detect coroutine mutex/channel/join deadlock cycles and abort with wait-graph report |
 | `SC_DROP_WAIT_MS` | Hard millisecond wait cap for masked waits inside `Free::free` destructors (`0` = unbounded) |
-| `SC_NUMA_NO_AFFINITY` | Non-`0`: disable `std::numa::pin_thread_to_node` thread pinning |
+| `SC_NUMA_NO_AFFINITY` | Non-`0`: disable `std::numa` thread pinning (`pin_thread_to_node`, `pin_thread_to_cpu`, `pin_thread_to_cpus`) |
 | `SC_NO_THP` | Linux/Android: `1` disables `MADV_HUGEPAGE` on `>= 2 MiB` large allocations and 4 MiB arenas (`std/rt/base.spc`) |
 | `SC_IO_BACKEND` | Override `std::parallel::io` backend: `auto`, `io_uring`, `epoll` (Linux), `iocp`, `wsapoll` (Windows) |
 | `SC_IO_NO_URING` | Non-empty: disable Linux `io_uring` in `ffi/sc_io.spc`, `std::parallel::proactor`, and `std::platform::batch_fs` |

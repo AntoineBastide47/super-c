@@ -34,9 +34,10 @@ borrowck accepts race-free parallel mutation while still rejecting aliasing borr
 - **Combinators:** `disjoint::scatter`, `disjoint::for_ranges`, and `disjoint::for_tiles` expose the same patterns as library helpers.
 
 Also available: `parallel::chunks_mut`, `parallel::sections` (fork-join via `Sections::add`),
-and `*_with` variants taking `Options` (`grain_size`, schedule). `Static` splits into at most 4
-chunks per worker (`Dynamic` and `Guided` into at most 1 chunk per worker) and 1 chunk per 16
-units (or per `grain_size` when non-zero; set `grain_size: 1` for a few heavy units). Chunk 0
+and `*_with` variants taking `Options` (`grain_size`, `schedule`, `max_workers`, plus
+`Options::physical_cores()` and `Options::llc_blocked(bytes_per_elem)`). `Static` splits into at
+most 4 chunks per worker (`Dynamic` and `Guided` into at most 1 chunk per worker) and 1 chunk per
+16 units (or per `grain_size` when non-zero; set `grain_size: 1` for a few heavy units). Chunk 0
 runs inline on the caller while remaining chunks dispatch via a stack-allocated job buffer (up
 to 64 submitted jobs) and a lockless task-aware latch. `chunks_mut` uses 1 window per grain;
 `sections` claims 1 section per chunk.

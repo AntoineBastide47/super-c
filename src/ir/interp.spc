@@ -7731,6 +7731,58 @@ extend Interp {
             if rv.c == ir::IN_PREFETCH_READ || rv.c == ir::IN_PREFETCH_WRITE || rv.c == ir::IN_SFENCE {
                 return iv_unit();
             }
+            if rv.c == ir::IN_SIMD_LOAD_NT || rv.c == ir::IN_SIMD_STORE_NT {
+                let p = self.operand(b, env, b.oper_arg(rv.a as usize));
+                let load = rv.c == ir::IN_SIMD_LOAD_NT;
+                let v0 = if load {
+                    none()
+                } else {
+                    self.operand(b, env, b.oper_arg((rv.a + 1) as usize))
+                };
+                if self.failed {
+                    return none();
+                }
+                let vty = if load {
+                    rv.target
+                } else {
+                    b.operand(b.oper_arg((rv.a + 1) as usize)).ty
+                };
+                let mut n: u64 = 0;
+                let mut em: ModuleId = 0;
+                let mut et = TYPE_NONE;
+                let mut bt = BuiltinType::BT_VOID;
+                if !self.vshape(b.module, vty, &mut n, &mut em, &mut et, &mut bt) {
+                    return self.bail();
+                }
+                let mut id: u32 = 0;
+                if load {
+                    id = self.obj_new(n);
+                    if id == 0 {
+                        return none();
+                    }
+                }
+                for i in 0..n {
+                    let mut obj: u32 = 0;
+                    let mut slot: u32 = 0;
+                    let mut cur = none();
+                    if !self.ptr_elem(b, p, i as i64, et, &mut obj, &mut slot, &mut cur) {
+                        return none();
+                    }
+                    if load {
+                        let mut l = cur;
+                        l.tm = em;
+                        l.ty = et;
+                        unsafe (*self.obj_ptr(id)).slots.set(i as usize, l);
+                    } else {
+                        unsafe (*self.obj_ptr(obj)).slots.set(slot as usize, self.vlane(v0, i, em, et));
+                    }
+                }
+                if !load {
+                    return iv_unit();
+                }
+                self.vec_tag(id, b.module, rv.target);
+                return IVal { kind: IV_OBJ, tm: b.module, ty: rv.target, i: id, f: 0.0 };
+            }
             if rv.c == ir::IN_BOUNDS || rv.c == ir::IN_BOUNDS_PROVEN {
                 // PROVEN keeps the identical check here: CTFE catches a false proof as a trap
                 let iv = self.operand(b, env, b.oper_arg(rv.a as usize));
