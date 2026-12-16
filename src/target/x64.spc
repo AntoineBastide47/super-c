@@ -1399,6 +1399,12 @@ extend Code {
         }
     }
 
+    /// `dst` = `m` when condition `cc` holds (4 or 8 bytes).
+    pub(package) fn cmov_rm(self: &mut Self, cc: u32, sz: u32, dst: u8, m: Mem) {
+        self.wgp(dst);
+        self.rm_raw(0, 0x0F40 + cc, sz == 8, dst, m, false);
+    }
+
     /// bsr (`rev`) or bsf `dst`, `src`: the index of the highest (lowest) set bit; ZF when `src` is 0.
     pub(package) fn bsx(self: &mut Self, rev: bool, sz: u32, dst: u8, src: u8) {
         let at = self.len();

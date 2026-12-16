@@ -13994,7 +13994,7 @@ const fn loop_budgets(p: &loader::Package, opt: i32, cg: u64) lu::Budgets {
         },
         version_checks: if opt == 3 {
             if tight {
-                2u32
+                4u32
             } else {
                 u32::MAX
             }
@@ -14003,7 +14003,7 @@ const fn loop_budgets(p: &loader::Package, opt: i32, cg: u64) lu::Budgets {
         },
         unswitch: if (cg & bman::CG_UNSWITCH) != 0 {
             if tight {
-                24u32
+                36u32
             } else {
                 50u32
             }

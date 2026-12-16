@@ -3224,11 +3224,12 @@ extend Live {
                 }
                 let px = b.insts.len() as u32 + tb.param_start + q;
                 if ne == 2 {
-                    let o = self.pos[b.edge_target(edge_of(b, t, 1 - e)) as usize];
-                    if self.lend[tk as usize] == NONE || o >= self.pos[tk as usize] && o <= self.lend[tk as usize] || self.end[px as usize] > self.lend[tk as usize] && reads_before(
+                    let ob = b.edge_target(edge_of(b, t, 1 - e));
+                    let o = self.pos[ob as usize];
+                    if self.lend[tk as usize] == NONE || self.in_loop(tk, ob) || o != NONE && self.end[px as usize] >= o && reads_before(
                         self,
                         b,
-                        b.edge_target(edge_of(b, t, 1 - e)),
+                        ob,
                         tk,
                         VPARAM | px - b.insts.len() as u32,
                         &self.pos,

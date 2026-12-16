@@ -36,7 +36,7 @@ pub(package) const NONE_INLINES: Budget = Budget { warm: 0, all: 0 };
 pub(package) const SHRINK: Budget = Budget { warm: 8, all: 24 };
 pub(package) const SIZE: Budget = Budget { warm: 12, all: 48 };
 pub(package) const X64_SPEED: Budget = Budget { warm: 28, all: 100 };
-pub(package) const X64_FAST: Budget = Budget { warm: 40, all: 140 };
+pub(package) const X64_FAST: Budget = Budget { warm: 44, all: 160 };
 pub(package) const SPEED: Budget = Budget { warm: 40, all: 160 };
 pub(package) const FAST: Budget = Budget { warm: 60, all: 240 };
 
@@ -139,7 +139,7 @@ pub(package) const fn bounded(b: &Body, bu: Budget) bool {
 
 /// Whether body `b` may fit an expanded PGO hot-site budget (`2x`, capped at 384 instructions).
 pub(package) const fn bounded_pgo(b: &Body, bu: Budget) bool {
-    return bu.all >= SPEED.all && b.insts.len() as u32 <= (bu.all * 2).min(384u32);
+    return bu.all >= X64_SPEED.all && b.insts.len() as u32 <= (bu.all * 2).min(384u32);
 }
 
 // Quick O(arity) check before `folds_small`: folding requires at least one integer constant or slot-derived
@@ -803,7 +803,7 @@ extend Inliner {
     /// body `c` (body index `ci`) under speed inline budget `bu`, capped at `SELF_PEEL_CAP` instructions.
     /// Returns whether any self-call was inlined.
     pub(package) fn peel_self(self: &mut Self, pk: &Package, ci: u32, bu: Budget, c: &mut Body) bool {
-        if bu.all < SPEED.all || c.naked || c.sig == NONE || c.slots.len() != 0 || c.blocks.len() == 0 {
+        if bu.all < X64_SPEED.all || c.naked || c.sig == NONE || c.slots.len() != 0 || c.blocks.len() == 0 {
             return false;
         }
         if (c.pool[c.sig as usize + 1] & SIG_VARIADIC) != 0 {
@@ -1213,7 +1213,7 @@ extend Inliner {
                     continue;
                 }
                 if !loops_done {
-                    if !known_acyclic && bu.all >= SPEED.all {
+                    if !known_acyclic && bu.all >= X64_SPEED.all {
                         self.mark_loops(c);
                     } else {
                         fill(&mut self.in_loop, c.blocks.len(), false);
@@ -1236,7 +1236,7 @@ extend Inliner {
                 // on any warm non-slow call site (net neutral on code size because the callee disappears),
                 // or on a warm loop call site with a higher ceiling.
                 let sole_n = e.insts.len() as u32;
-                let sole_loop = self.in_loop[k] && bu.all >= SPEED.all && (!c_small || ci_sole) && (sole_n <= ast::pick(
+                let sole_loop = self.in_loop[k] && bu.all >= X64_SPEED.all && (!c_small || ci_sole) && (sole_n <= ast::pick(
                     bu.all >= FAST.all,
                     800u32,
                     600u32,
@@ -1282,7 +1282,7 @@ extend Inliner {
                 } else {
                     (bu.warm * 3 / 2).min(96u32)
                 };
-                let pgo_hot = pgo_have && !cold && (bk.flags & BLOCK_RARE) == 0 && pgo_cnt >= hot_thresh && bu.all >= SPEED.all && e.insts.len() as u32 <= hot_all && warm_count(
+                let pgo_hot = pgo_have && !cold && (bk.flags & BLOCK_RARE) == 0 && pgo_cnt >= hot_thresh && bu.all >= X64_SPEED.all && e.insts.len() as u32 <= hot_all && warm_count(
                     e,
                     hot_warm,
                 ) <= hot_warm;
@@ -1303,17 +1303,17 @@ extend Inliner {
                     c,
                     i,
                     false,
-                ) == 0 && (sole_slot || bu.all >= SPEED.all && (sole_gen || sole_loop));
+                ) == 0 && (sole_slot || bu.all >= X64_SPEED.all && (sole_gen || sole_loop));
                 let (cb, cf, cap_large) = if (bk.flags & BLOCK_RARE) != 0 || pgo_cold || slow_site {
                     (SHRINK, IL_SHRINK, false)
                 } else if k != 0 && !self.in_loop[k] && size > 200 && bu.warm > SPEED.warm && !super_hot {
-                    (SPEED, 0u8, true)
+                    (ast::pick(bu.all < FAST.all, X64_SPEED, SPEED), 0u8, true)
                 } else {
                     (bu, IL_SMALL, false)
                 };
                 let lwarm = bu.warm + bu.warm / 3;
                 let lall = bu.warm + bu.warm / 2;
-                let leaf_ok = !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && e.insts.len() as u32 <= lall && warm_leaf(
+                let leaf_ok = !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && bu.all >= X64_SPEED.all && e.insts.len() as u32 <= lall && warm_leaf(
                     pk,
                     e,
                 ) && (self.in_loop[k] && warm_count(e, lwarm) <= lwarm || bu.warm >= FAST.warm && (e.insts.len() as u32 <= 64 && warm_ops(

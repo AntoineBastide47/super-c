@@ -117,9 +117,12 @@ function. Never emit wrong machine code.
   outlining).
 - **x86-64:** `btc` for the top bit, CFG-wide narrow zero-extension analysis
   (`Core::plan_clean_z`), bottom-up IPRA across module SCCs and same-part pieces (`x64gen.spc`,
-  `native.spc`), constant-multiply `lea`/shift chains, spilled/stack-arg `cmp`/`test` memory-immediate
-  and narrow memory-register folding (`Code::test_mi`), `LDOP_REACH = 32` load-op folding, SysV
-  `xscr_cap = 3` XMM scratch pool, and rewind emitted code only through `cut`.
+  `native.spc`), constant-multiply `lea`/shift chains and `ptradd`/`shl` `lea` stride chains,
+  spilled/stack-arg `cmp`/`test`/`mul`/`sext`/`zext`/`cmov` memory-operand folding (`Code::test_mi`,
+  `Code::cmov_rm`) with memory-compare flag reuse (`held_end`), 32-bit `cmov` clean-bit tracking,
+  `add`/`sub` countdown and 8-bit logic `zf` reuse, CSR-base `H_REMAT` rematerialization,
+  post-RA loop latch rotation (`rotate_latches`), Win64 leaf shadow-space elision (`win_leaf`),
+  `LDOP_REACH = 32` load-op folding, and rewind emitted code only through `cut`.
 - **Both:** redundant copy-backs are skipped.
 
 ## Target-Specific Folds and Notes

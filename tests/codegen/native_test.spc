@@ -9292,10 +9292,10 @@ b0(v0: i32, v1: i32):
     let mut obj = Vector::<u8>::new();
     let x64 = tgt::axis_index("x86_64", true);
     assert(object_of(lir, tgt::axis_index("linux", false), x64, OMIT_FP, &mut obj), "the System V object");
-    // sub ecx, edi; cmovae rax, rcx. sub eax, esi; mov ecx, 0; cmovb rax, rcx.
-    let ab: [u8; 6] = [0x29, 0xF9, 0x48, 0x0F, 0x43, 0xC1];
-    let ss: [u8; 11] = [0x29, 0xF0, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x48, 0x0F, 0x42, 0xC1];
-    assert(holds(&obj, ab[0..6]) && holds(&obj, ss[0..11]), "absd, satsub");
+    // sub ecx, edi; cmovae eax, ecx. sub eax, esi; mov ecx, 0; cmovb eax, ecx.
+    let ab: [u8; 5] = [0x29, 0xF9, 0x0F, 0x43, 0xC1];
+    let ss: [u8; 10] = [0x29, 0xF0, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x42, 0xC1];
+    assert(holds(&obj, ab[0..5]) && holds(&obj, ss[0..10]), "absd, satsub");
     let drv = M"(#include <stdint.h>
 uint32_t absd(uint32_t, uint32_t);
 uint32_t satsub(uint32_t, uint32_t);
@@ -11964,9 +11964,9 @@ b0(v0: i32, v1: i32):
     let mut obj = Vector::<u8>::new();
     let x64 = tgt::axis_index("x86_64", true);
     assert(object_of(lir, tgt::axis_index("linux", false), x64, OMIT_FP, &mut obj), "the System V object");
-    // mov eax, 0xFFFFFFFF; cmovae rax, rdi; ret.
-    let sel: [u8; 10] = [0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0x48, 0x0F, 0x43, 0xC7, 0xC3];
-    assert(holds(&obj, sel[0..10]), "sat");
+    // mov eax, 0xFFFFFFFF; cmovae eax, edi; ret.
+    let sel: [u8; 9] = [0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x43, 0xC7, 0xC3];
+    assert(holds(&obj, sel[0..9]), "sat");
     let drv = M"(#include <stdint.h>
 uint32_t sat(uint32_t, uint32_t);
 int main(void) {
@@ -24269,8 +24269,8 @@ const fn x64_vcopies(obj: &Vector<u8>) u32 {
 // On x86-64 the emitters write a result over the operand that holds the plan's register: a sum over its
 // second operand (`@addb`: `swaps`), an indexed pointer sum over its index (`@lea`: one `lea` reads both
 // operands before it writes, `def_read`), a vector select over its false side, the accumulator of a
-// maximum (`@vmax`). Two register copies are left (the product into the result register, the count
-// before its shift) and four vector copies (the selects' temporaries). They give the C results.
+// maximum (`@vmax`). One register copy is left (the product into the result register; `@vmax`'s
+// `* 16` index uses `lea` directly) and four vector copies (the selects' temporaries). They give the C results.
 @test
 fn x86_64_emitters_write_over_the_operand_in_the_plans_register() {
     let lir = M"(lir ptr 8
@@ -24323,7 +24323,7 @@ b2:
     let x64 = tgt::axis_index("x86_64", true);
     assert(object_of(lir, tgt::axis_index("windows", false), x64, OMIT_FP, &mut obj), "the Windows object");
     assert(object_of(lir, tgt::axis_index("linux", false), x64, OMIT_FP, &mut obj), "the Linux object");
-    assert_eq(x64_copies(&obj), 2);
+    assert_eq(x64_copies(&obj), 1);
     assert_eq(x64_vcopies(&obj), 4);
     if !cli::has_cc() {
         return; // a C driver links it

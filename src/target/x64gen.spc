@@ -1782,26 +1782,13 @@ extend Gen {
             return sr;
         }
         let fixed = self.cr.va[x as usize].home == H_FIXED || self.cr.homed(x);
-        // A callee-saved register `alloc` gave a loop's temporary (saved, no home) counts as a caller-saved one.
-        let temps = self.xalloc | self.valloc | self.xfix & self.cr.csr & ~self.cr.fixed_busy;
-        if !fixed && (temps & bit(ra)) != 0 && (is_v(t) || is_vec(t)) == ra >= V0 {
+        if !fixed && (is_v(t) || is_vec(t)) == ra >= V0 {
             let own = self.cr.owner[ra as usize];
             let temp = own == NONE && (self.cr.tmps & bit(ra)) != 0;
-            // A segment keeps its register to its span's end: its value gives it to no other.
-            let seg = self.cr.lv.seg_val(xa);
-            // Under a plan the register of an operand that ends here is free of the plan's values until the
-            // next instruction's result: a temporary that instruction alone reads takes it.
-            let brief = seg && x as usize < self.cr.b().insts.len() && self.cr.lv.uses[x as usize] == 1 && x + 1 < self.cr.b().insts.len() as u32 && self.cr.lv.def_blk[x as usize + 1] == self.cr.lv.def_blk[x as usize] && self.reads(
-                x + 1,
-                v,
-            );
-            // Or no later segment or exit edge in the block needs the register (`lv::Live::releases_reg`).
-            let solo = seg && self.cr.lv.releases_reg(self.cr.b(), self.cr.pos, self.cr.cur, xa, ra);
-            let dies = own == xa && (!seg || brief || solo) && self.cr.lv.uses[xa as usize] == 0 && self.cr.lv.end[xa as usize] == self.cr.pos;
             // A loop header parameter whose last read this is, which only the back edge writes on, and each
             // value after it on the way to the one that edge passes (`step_chain`): `v` holds the register,
             // which the parameter keeps (owner, home) for that value (`step_reg`), as a jump's parameter home.
-            let first = own == xa && !temp && !dies && self.step_chain(x, xa, ra);
+            let first = own == xa && !temp && self.step_chain(x, xa, ra);
             let next = self.chain_x == xa && self.chain_r == ra && self.cr.va[xa as usize].reg == ra && self.cr.lv.uses[xa as usize] == 0 && self.cr.lv.end[xa as usize] == self.cr.pos;
             if first || next {
                 if next {
@@ -1821,17 +1808,32 @@ extend Gen {
                 w.clean = false;
                 return ra;
             }
-            if temp || dies {
-                if dies {
-                    self.cr.va.index_mut(xa as usize).reg = NOREG;
-                    self.cr.va.index_mut(xa as usize).dirty = false;
-                    if solo {
-                        self.cr.fixed_busy &= ~bit(ra);
+            // A callee-saved register `alloc` gave a loop's temporary (saved, no home) counts as a caller-saved one.
+            let temps = self.xalloc | self.valloc | self.xfix & self.cr.csr & ~self.cr.fixed_busy;
+            if (temps & bit(ra)) != 0 {
+                // A segment keeps its register to its span's end: its value gives it to no other.
+                let seg = self.cr.lv.seg_val(xa);
+                // Under a plan the register of an operand that ends here is free of the plan's values until the
+                // next instruction's result: a temporary that instruction alone reads takes it.
+                let brief = seg && x as usize < self.cr.b().insts.len() && self.cr.lv.uses[x as usize] == 1 && x + 1 < self.cr.b().insts.len() as u32 && self.cr.lv.def_blk[x as usize + 1] == self.cr.lv.def_blk[x as usize] && self.reads(
+                    x + 1,
+                    v,
+                );
+                // Or no later segment or exit edge in the block needs the register (`lv::Live::releases_reg`).
+                let solo = seg && self.cr.lv.releases_reg(self.cr.b(), self.cr.pos, self.cr.cur, xa, ra);
+                let dies = own == xa && (!seg || brief || solo) && self.cr.lv.uses[xa as usize] == 0 && self.cr.lv.end[xa as usize] == self.cr.pos;
+                if temp || dies {
+                    if dies {
+                        self.cr.va.index_mut(xa as usize).reg = NOREG;
+                        self.cr.va.index_mut(xa as usize).dirty = false;
+                        if solo {
+                            self.cr.fixed_busy &= ~bit(ra);
+                        }
                     }
+                    self.cr.tmps &= ~bit(ra);
+                    self.cr.bind(x, ra);
+                    return ra;
                 }
-                self.cr.tmps &= ~bit(ra);
-                self.cr.bind(x, ra);
-                return ra;
             }
         }
         // The plan's register for `v` may be `ra`: the emitter reads `a` before it writes.
@@ -2411,7 +2413,7 @@ extend Gen {
         gc::plan_block_calls(self, NEED_MIN, pins, xtotal, false, Gen::clobbers);
         self.xhome = self.xscr;
         if leaf {
-            self.xhome |= self.homes_free(b);
+            self.xhome |= self.homes_free(b) & ~iclob;
         }
         self.cr.lv.clob_at.truncate(0);
         let mut any_ipra = false;
@@ -2542,6 +2544,66 @@ extend Gen {
             self.xfix | ast::pick(self.win, VSAVE_WIN, 0u64),
             "x64gen: a callee-saved home in a block without the frame",
         );
+        // Rematerialize spilled `ptradd(base, #imm32)` and `add/sub(base, #imm32)` whose base lives
+        // exclusively in a dedicated CSR (defined outside loops or in the same single-block span):
+        // avoids a stack slot + spill store + reload, and `ptradd` folds directly into `[br + disp32]`.
+        if !self.cr.shrink && (self.cr.opf & lv::OP_ASM) == 0 && self.cr.lv.npred[0] == 0 && self.cr.lv.seg_x.len() != 0 {
+            for x in 0..ni {
+                if self.cr.lv.seg_val(x as u32) || self.cr.va[x].home != H_NONE || self.cr.lv.pfold[x] || self.cr.lv.seen(
+                    x as u32,
+                ) != x as u32 {
+                    continue;
+                }
+                let d = self.cr.lv.def_blk[x];
+                if d == NONE || self.cr.lv.pos[d as usize] == NONE {
+                    continue;
+                }
+                if self.cr.lv.end[x] <= self.cr.lv.pos[d as usize] && !self.cr.crosses_c(x as u32) {
+                    continue;
+                }
+                let t = b.insts[x];
+                let mut base_v: Value = VNONE;
+                if t.op == O_PTRADD && t.b == VNONE && t.a != VNONE && (t.a & VFLAG) == 0 {
+                    base_v = t.a;
+                } else if (t.op == O_ADD || t.op == O_SUB) && (type_bytes(t.ty, self.cr.ptr) == 4 || type_bytes(
+                    t.ty,
+                    self.cr.ptr,
+                ) == 8) {
+                    let bits = type_bits(t.ty, self.cr.ptr);
+                    let mut imm: i32 = 0;
+                    if t.a != VNONE && (t.a & VFLAG) == 0 && self.imm32_of(t.b, bits, &mut imm) && !(t.op == O_SUB && imm == -2147483648) {
+                        base_v = t.a;
+                    } else if t.op == O_ADD && t.b != VNONE && (t.b & VFLAG) == 0 && self.imm32_of(t.a, bits, &mut imm) {
+                        base_v = t.b;
+                    }
+                }
+                if base_v == VNONE {
+                    continue;
+                }
+                let bx = self.cr.vx(base_v);
+                let db = self.cr.lv.def_blk[bx as usize];
+                if db == NONE || self.cr.lv.pos[db as usize] == NONE || self.cr.lv.seg_mem[bx as usize] || !self.cr.lv.seg_val(
+                    bx,
+                ) {
+                    continue;
+                }
+                if self.cr.lv.inner[db as usize] != NONE && !(db == d && self.cr.lv.end[x] <= self.cr.lv.pos[d as usize]) {
+                    continue;
+                }
+                if (base_v & VPARAM) == 0 && (self.cr.lv.seen(base_v) != base_v || self.cr.lv.pfold[bx as usize] || self.cr.va[bx as usize].home != H_NONE) {
+                    continue;
+                }
+                let seg = self.cr.lv.vseg[bx as usize];
+                if seg == NONE || self.cr.lv.vnext[seg as usize] != NONE || self.cr.lv.seg_a[seg as usize] > self.cr.lv.pos[d as usize] {
+                    continue;
+                }
+                let r = self.cr.lv.seg_r[seg as usize];
+                if (bit(r) & self.xfix) == 0 || self.cr.lv.rhead[r as usize] != seg || self.cr.lv.rnext[seg as usize] != NONE {
+                    continue;
+                }
+                self.cr.va.index_mut(x).home = H_REMAT;
+            }
+        }
         self.late = late;
     }
 
@@ -3683,7 +3745,7 @@ extend Gen as RegGen {
             self.ld(t, r, x::at(ast::pick(va.home == H_SLOT, x::RSP, self.fb), va.off));
             return;
         }
-        let i = self.cr.b().insts[v as usize];
+        let i = self.cr.b().insts[x as usize];
         if i.op == O_ICONST {
             self.mov_imm(r, i.b as u64 << 32 | i.a as u64, type_bytes(t, self.cr.ptr));
         } else if i.op == O_FCONST {
@@ -3696,6 +3758,28 @@ extend Gen as RegGen {
             self.c.lea(r, x::at(b, o as i32));
         } else if i.op == O_SLOTADDR {
             self.c.lea(r, x::at(x::RSP, self.cr.slot_off[i.a as usize] as i32));
+        } else if i.op == O_PTRADD {
+            let br = self.cr.lv.seg_r[self.cr.lv.vseg[self.cr.vx(i.a) as usize] as usize];
+            self.c.lea(r, x::at(br, i.c as i32));
+        } else if i.op == O_ADD || i.op == O_SUB {
+            let sz = type_bytes(i.ty, self.cr.ptr);
+            let bits = sz * 8;
+            let mut imm: i32 = 0;
+            let (base_v, disp) = if self.imm32_of(i.b, bits, &mut imm) {
+                (
+                    i.a,
+                    if i.op == O_SUB {
+                        -imm
+                    } else {
+                        imm
+                    }
+                )
+            } else {
+                let _ = self.imm32_of(i.a, bits, &mut imm);
+                (i.b, imm)
+            };
+            let br = self.cr.lv.seg_r[self.cr.lv.vseg[self.cr.vx(base_v) as usize] as usize];
+            self.lea_to(sz, r, x::at(br, disp));
         } else {
             self.sym_addr(r, i.a, i.b as i32);
         }
@@ -5607,8 +5691,19 @@ extend Gen {
 
     // The address `v` + `off` as a base register and an offset: a slot or frame address folds in.
     fn addr(self: &mut Self, v: Value, off: i64) (u8, i64) {
-        if (v & (VPARAM | VFLAG)) == 0 && self.cr.va[v as usize].home == H_REMAT && self.cr.va[v as usize].reg == NOREG && self.cr.b().insts[v as usize].op == O_SLOTADDR && self.cr.salias[self.cr.b().insts[v as usize].a as usize] != NONE {
-            return self.slot_mem(self.cr.b().insts[v as usize].a, off);
+        let x = self.cr.vx(v);
+        if x as usize < self.cr.b().insts.len() && self.cr.va[x as usize].home == H_REMAT && self.cr.va[x as usize].reg == NOREG {
+            let it = self.cr.b().insts[x as usize];
+            if it.op == O_SLOTADDR && self.cr.salias[it.a as usize] != NONE {
+                return self.slot_mem(it.a, off);
+            }
+            if it.op == O_PTRADD {
+                let sum = (it.c as i32) as i64 + off;
+                if sum >= -2147483648 && sum <= 2147483647 {
+                    let br = self.cr.lv.seg_r[self.cr.lv.vseg[self.cr.vx(it.a) as usize] as usize];
+                    return (br, sum);
+                }
+            }
         }
         let (fr, base, at) = self.cr.frame_addr(v, x::RSP, self.fb, S1);
         if fr {
@@ -5764,7 +5859,7 @@ extend Gen {
             return self.icmp128(i, t);
         }
         // Read as a byte alone (`bytes_only`): `setcc` with no register zeroed nor extension after.
-        let raw = !self.cr.fusable(i, i) && self.bytes_only(i, BYTES_DEPTH);
+        let raw = !self.cr.fusable(i, i) && self.bytes_only(i, BYTES_DEPTH, true);
         let zi = ast::pick(self.cr.fusable(i, i) || raw, NONE, i);
         let cc = self.compare(t, zi);
         self.raw = raw;
@@ -5772,10 +5867,29 @@ extend Gen {
         return true;
     }
 
+    // Whether the instruction immediately after `i` in its block compares `i` for equality/inequality
+    // with 0 (so emitting `add`/`sub` instead of `lea` sets ZF directly and elides `test`).
+    const fn next_tests_zero(self: &Self, i: u32) bool {
+        let b = self.cr.b();
+        let bk = b.blocks[self.cr.lv.def_blk[i as usize] as usize];
+        if i + 1 >= bk.start + bk.len {
+            return false;
+        }
+        let nxt = b.insts[i as usize + 1];
+        if nxt.op != O_ICMP || nxt.aux != C_EQ && nxt.aux != C_NE {
+            return false;
+        }
+        let mut kz: u64 = 0;
+        return nxt.a == i && self.cr.const_of(nxt.b, &mut kz) && kz == 0 || nxt.b == i && self.cr.const_of(
+            nxt.a,
+            &mut kz,
+        ) && kz == 0;
+    }
+
     // Whether every read of value `i` is in its block and takes the low byte alone: an 8-bit `and`, `or`
     // or `xor` with a comparison (two zeroings for at most one extension of the result) or whose own reads
-    // do so (within `depth` of them), a return, a branch on it, a select's condition, a byte store of it.
-    fn bytes_only(self: &Self, i: u32, depth: u32) bool {
+    // do so (within `depth` of them), a return (when `allow_ret`), a branch on it, a select's condition, a byte store of it.
+    fn bytes_only(self: &Self, i: u32, depth: u32, allow_ret: bool) bool {
         let b = self.cr.b();
         let k = self.cr.lv.def_blk[i as usize];
         if self.cr.lv.end[i as usize] != self.cr.lv.pos[k as usize] {
@@ -5797,7 +5911,8 @@ extend Gen {
             let ok = logic && other != i && ((other & (VPARAM | VFLAG)) == 0 && b.insts[other as usize].op == O_ICMP || depth != 0 && self.bytes_only(
                 j,
                 depth - 1,
-            )) || t.op == O_RET || t.op == O_BR && t.a == i && !self.edge_reads(t, i) || t.op == O_SELECT && t.a == i && t.b != i && t.c != i || t.op == O_STORE && t.b == i && t.a != i;
+                allow_ret,
+            )) || allow_ret && t.op == O_RET || t.op == O_BR && t.a == i && !self.edge_reads(t, i) || t.op == O_SELECT && t.a == i && t.b != i && t.c != i || t.op == O_STORE && t.b == i && t.a != i;
             if !ok {
                 return false;
             }
@@ -5910,6 +6025,16 @@ extend Gen {
             self.reflag(s0);
             return icond(t.aux);
         }
+        // Reuse flags from an identical comparison (register or memory) just emitted.
+        if self.held_end == self.c.len() && self.cr.blk_at[self.cr.lv.order[self.cr.pos as usize] as usize] < self.held_end {
+            if self.held_a == t.a && self.held_b == t.b {
+                return icond(t.aux);
+            }
+            // The flags of the operands the other way.
+            if self.held_a == t.b && self.held_b == t.a {
+                return icond(mirror(t.aux));
+            }
+        }
         // A folded truncation's low bits are its source's (`lv::FOLD_TRUNC`), which the sized compare reads.
         let na = self.cr.narrow_src(t.a);
         let nb = self.cr.narrow_src(t.b);
@@ -5923,7 +6048,9 @@ extend Gen {
             self.zero_for(zi, NOREG, NOREG);
             self.c.alu_mi(x::CMP, sz, at, k);
             self.cmp_at = NONE;
-            self.held_end = NONE;
+            self.held_a = t.a;
+            self.held_b = t.b;
+            self.held_end = self.c.len();
             return icond(t.aux);
         }
         let mb = !imm && bits >= 8 && self.mem_home(nb) && !self.mem_home(na);
@@ -5943,7 +6070,9 @@ extend Gen {
                 self.c.alu_mr(x::CMP, sz, at, ro);
             }
             self.cmp_at = NONE;
-            self.held_end = NONE;
+            self.held_a = t.a;
+            self.held_b = t.b;
+            self.held_end = self.c.len();
             return icond(t.aux);
         }
         let ra = self.reg(na);
@@ -5956,15 +6085,6 @@ extend Gen {
         let z = self.zf;
         if imm && k == 0 && (t.aux == C_EQ || t.aux == C_NE) && z.at == self.c.len() && z.pos == self.cr.pos && z.reg == ra && z.sz == sz {
             return icond(t.aux);
-        }
-        if self.held_end == self.c.len() && self.cr.blk_at[self.cr.lv.order[self.cr.pos as usize] as usize] < self.held_end {
-            if self.held_a == t.a && self.held_b == t.b {
-                return icond(t.aux);
-            }
-            // The flags of the operands the other way.
-            if self.held_a == t.b && self.held_b == t.a {
-                return icond(mirror(t.aux));
-            }
         }
         self.zero_for(zi, ra, rb);
         let s0 = self.c.len();
@@ -5992,10 +6112,9 @@ extend Gen {
         if vx == NONE {
             return false;
         }
+        let ty = self.cr.vt(v);
         let va = self.cr.va[vx as usize];
-        return va.reg == NOREG && (va.home == H_ARG || va.home == H_SLOT) && is_int(self.cr.vt(v)) && !in_mem(
-            self.cr.vt(v),
-        );
+        return va.reg == NOREG && (va.home == H_ARG || va.home == H_SLOT) && (is_int(ty) || ty == T_PTR) && !in_mem(ty);
     }
 
     // Whether `v` is a load its use reads in memory (`lv::FOLD_LDOP`).
@@ -6534,9 +6653,10 @@ extend Gen {
             // register, where `add` would take a copy first or after.
             if kc {
                 let sum = op == O_ADD || op == O_SUB && k != -2147483648;
+                let zf_next = sum && !small && self.next_tests_zero(i);
                 // An `and` of the low 8 or 16 bits is a `movzx`, which writes any register too.
                 let zx = op == O_AND && (k == 0xFF || k == 0xFFFF);
-                let n = if sum || zx {
+                let n = if sum && !zf_next || zx {
                     self.next_reg(i)
                 } else {
                     NOREG
@@ -6553,7 +6673,7 @@ extend Gen {
                     return true;
                 }
                 // A 32-bit operation clears the bits above (`lv::FOLD_ZX32`).
-                if rd != ra && sum {
+                if rd != ra && sum && !zf_next {
                     self.lea_to(
                         sz,
                         rd,
@@ -6607,8 +6727,18 @@ extend Gen {
             if rd != ra {
                 self.move_reg(t.ty, rd, ra);
             }
-            self.c.alu_rr(aop, sz, rd, rb);
-            self.zf = Zf { reg: rd, sz: sz, at: self.c.len(), pos: self.cr.pos };
+            let clean_b = small && (op == O_AND && (ca || cb) || (op == O_OR || op == O_XOR) && ca && cb);
+            let bsz = ast::pick(
+                bits == 8 && (op == O_AND || op == O_OR || op == O_XOR) && !clean_b && (self.cr.next_reads(i, i) || self.bytes_only(
+                    i,
+                    2,
+                    false,
+                )),
+                1u32,
+                sz,
+            );
+            self.c.alu_rr(aop, bsz, rd, rb);
+            self.zf = Zf { reg: rd, sz: bsz, at: self.c.len(), pos: self.cr.pos };
             self.cr.va.index_mut(i as usize).clean = bits == 32;
             if op == O_SUB && !small {
                 // Its flags are a compare's of its operands (`compare`).
@@ -6616,7 +6746,7 @@ extend Gen {
                 self.held_b = t.b;
                 self.held_end = self.c.len();
             }
-            if small && (op == O_AND && (ca || cb) || (op == O_OR || op == O_XOR) && ca && cb) {
+            if clean_b {
                 self.cr.va.index_mut(i as usize).clean = true;
             }
             return true;
@@ -6624,6 +6754,21 @@ extend Gen {
         if op == O_MUL {
             let ka = !kc && self.imm32_of(t.a, bits, &mut k);
             let va = ast::pick(ka, t.b, t.a);
+            if !kc && !ka && !small {
+                let mb = self.mem_home(t.b);
+                if mb || self.mem_home(t.a) {
+                    let (m, o) = if mb {
+                        (t.b, t.a)
+                    } else {
+                        (t.a, t.b)
+                    };
+                    let ro = self.reg(o);
+                    let rd = self.def_from(i, o, ro);
+                    let mv = self.cr.va[self.cr.vx(m) as usize];
+                    self.c.imul_rm(sz, rd, x::at(ast::pick(mv.home == H_SLOT, x::RSP, self.fb), mv.off));
+                    return true;
+                }
+            }
             let mut ra = self.reg(va);
             if (kc || ka) && self.mul_const(i, va, sz, ra, k) {
                 return true;
@@ -6695,6 +6840,25 @@ extend Gen {
                     t,
                     kk,
                 );
+                if op == O_SHL && kk >= 1 && kk <= 3 && !small {
+                    let n = self.next_reg(i);
+                    let rd = if n != NOREG && n != ra {
+                        self.def(i)
+                    } else {
+                        self.def_over(i, src, ra)
+                    };
+                    if rd != ra {
+                        if kk == 1 {
+                            self.lea_to(sz, rd, x::ix(ra, ra, 0, 0));
+                        } else {
+                            self.lea_to(sz, rd, x::ix(x::NOREG, ra, kk as u8, 0));
+                        }
+                        self.cr.va.index_mut(i as usize).clean = bits == 32;
+                        return true;
+                    }
+                    self.c.shift_ri(x::SHL, sz, rd, kk as u32);
+                    return true;
+                }
                 let rd = if small && op != O_SHL {
                     let r = self.def(i);
                     self.c.ext(bits / 8, 4, op == O_ASHR, r, ra);
@@ -7332,6 +7496,13 @@ extend Gen {
         let fb = type_bits(from, self.cr.ptr);
         let tb = type_bits(to, self.cr.ptr);
         if op == O_SEXT || op == O_ZEXT {
+            if self.mem_home(t.a) {
+                let rd = self.def(i);
+                let mv = self.cr.va[self.cr.vx(t.a) as usize];
+                self.c.load(fb / 8, op == O_SEXT, rd, x::at(ast::pick(mv.home == H_SLOT, x::RSP, self.fb), mv.off));
+                self.cr.va.index_mut(i as usize).clean = op == O_ZEXT;
+                return true;
+            }
             let ra = self.reg(t.a);
             // A zero extension of a value whose register holds nothing above its bits (a byte load's, say)
             // gives it another type.
@@ -7602,12 +7773,25 @@ extend Gen {
             sc = scale.trailing_zeros() as u8;
         } else if (scale & scale - 1) == 0 {
             // A power of two past 8: the index shifted by the rest, scaled by 8.
-            if idx != S0 {
-                self.c.mov_rr(8, S0, idx);
+            let sh = scale.trailing_zeros() as u32 - 3;
+            if idx != S0 && sh == 1 {
+                self.c.lea(S0, x::ix(idx, idx, 0, 0));
+            } else if idx != S0 && sh <= 3 {
+                self.c.lea(S0, x::ix(x::NOREG, idx, sh as u8, 0));
+            } else {
+                if idx != S0 {
+                    self.c.mov_rr(8, S0, idx);
+                }
+                self.c.shift_ri(x::SHL, 8, S0, sh);
             }
-            self.c.shift_ri(x::SHL, 8, S0, scale.trailing_zeros() as u32 - 3);
             idx = S0;
             sc = 3;
+        } else if scale != 0 && scale.trailing_zeros() <= 3 && (scale >> scale.trailing_zeros() as u32 == 3 || scale >> scale.trailing_zeros() as u32 == 5 || scale >> scale.trailing_zeros() as u32 == 9) {
+            let tz = scale.trailing_zeros() as u8;
+            let odd = scale >> tz as u32;
+            self.c.lea(S0, x::ix(idx, idx, (odd - 1).trailing_zeros() as u8, 0));
+            idx = S0;
+            sc = tz;
         } else {
             self.c.imul_ri(8, S0, idx, scale as i32);
             idx = S0;
@@ -8374,7 +8558,16 @@ extend Gen {
             return x::CC_NE;
         }
         let r = self.reg(v);
-        let sz = ast::pick(self.cr.va[cx as usize].clean && !self.cr.narrow(v), 4u32, 1u32);
+        let cl = self.cr.va[cx as usize].clean && !self.cr.narrow(v);
+        let z = self.zf;
+        if z.at == self.c.len() && z.pos == self.cr.pos && z.reg == r && (z.sz == 1 || cl && z.sz == 4) {
+            self.cr.btest_x = cx;
+            self.btest_end = self.c.len();
+            self.cr.btest_cc = x::CC_NE;
+            self.keep_flags = true;
+            return x::CC_NE;
+        }
+        let sz = ast::pick(cl, 4u32, 1u32);
         self.c.test_rr(sz, r, r);
         self.cr.btest_x = cx;
         self.btest_end = self.c.len();
@@ -8509,18 +8702,48 @@ extend Gen {
         } else {
             self.plan_reg(i)
         };
+        let ssz = type_bytes(ty, self.cr.ptr);
+        let csz: u32 = ast::pick(ssz == 4, 4, 8);
         if t.b != t.c && self.cr.const_of(t.b, &mut kc) && !self.cr.const_of(t.c, &mut kc) && rcw != NOREG && !(self.dies_here(
             t.c,
         ) && want == rcw) && !self.planned(i, t.c, rcw) {
             let rc = self.reg(t.c);
             let rd = self.def(i);
             self.materialize(t.b, rd);
-            self.c.cmov(x::invert(cc), 8, rd, rc);
+            self.c.cmov(x::invert(cc), csz, rd, rc);
+            self.cr.va.index_mut(i as usize).clean = ssz == 4;
+            return true;
+        }
+        if t.b != t.c && (ssz == 4 || ssz == 8) && self.mem_home(t.b) {
+            let mv = self.cr.va[self.cr.vx(t.b) as usize];
+            let m = x::at(ast::pick(mv.home == H_SLOT, x::RSP, self.fb), mv.off);
+            let rd = if rcw != NOREG {
+                let rc = self.reg(t.c);
+                self.def_from(i, t.c, rc)
+            } else {
+                let d = self.def(i);
+                self.materialize(t.c, d);
+                d
+            };
+            self.c.cmov_rm(cc, ssz, rd, m);
+            self.cr.va.index_mut(i as usize).clean = ssz == 4;
             return true;
         }
         // The false side straight into the result's register: a constant or a spilled value takes no
         // register of its own.
         let rb = self.reg(t.b);
+        if t.b != t.c && (ssz == 4 || ssz == 8) && self.mem_home(t.c) && (self.dies_here(t.b) || self.planned(
+            i,
+            t.b,
+            rb,
+        )) {
+            let mv = self.cr.va[self.cr.vx(t.c) as usize];
+            let m = x::at(ast::pick(mv.home == H_SLOT, x::RSP, self.fb), mv.off);
+            let rd = self.def_from(i, t.b, rb);
+            self.c.cmov_rm(x::invert(cc), ssz, rd, m);
+            self.cr.va.index_mut(i as usize).clean = ssz == 4;
+            return true;
+        }
         // A constant false side when the true side's register, which dies here, is the one wanted: the
         // result takes it, and the constant moves in with the condition inverted.
         if t.b != t.c && self.cr.const_of(t.c, &mut kc) && (self.dies_here(t.b) && want == rb || self.planned(
@@ -8532,15 +8755,17 @@ extend Gen {
             self.materialize(t.c, rk);
             let rd = self.def_over(i, t.b, rb);
             if rd != rb {
-                self.c.mov_rr(8, rd, rb);
+                self.c.mov_rr(csz, rd, rb);
             }
-            self.c.cmov(x::invert(cc), 8, rd, rk);
+            self.c.cmov(x::invert(cc), csz, rd, rk);
+            self.cr.va.index_mut(i as usize).clean = ssz == 4;
             return true;
         }
         if t.b == t.c || self.cr.const_of(t.c, &mut kc) || self.cr.va[self.cr.vx(t.c) as usize].reg == NOREG {
             let rd = self.def(i);
             self.materialize(t.c, rd);
-            self.c.cmov(cc, 8, rd, rb);
+            self.c.cmov(cc, csz, rd, rb);
+            self.cr.va.index_mut(i as usize).clean = ssz == 4;
             return true;
         }
         // Both in registers: the result takes the register of a side that dies here when that one is
@@ -8553,7 +8778,8 @@ extend Gen {
         if !tb && !(dc && (want == rc || free)) {
             let rd = self.def(i);
             self.materialize(t.c, rd);
-            self.c.cmov(cc, 8, rd, rb);
+            self.c.cmov(cc, csz, rd, rb);
+            self.cr.va.index_mut(i as usize).clean = ssz == 4;
             return true;
         }
         let (s, rs, ro, c1) = if tb {
@@ -8563,9 +8789,10 @@ extend Gen {
         };
         let rd = self.def_over(i, s, rs);
         if rd != rs {
-            self.c.mov_rr(8, rd, rs);
+            self.c.mov_rr(csz, rd, rs);
         }
-        self.c.cmov(c1, 8, rd, ro);
+        self.c.cmov(c1, csz, rd, ro);
+        self.cr.va.index_mut(i as usize).clean = ssz == 4;
         return true;
     }
 
@@ -9502,7 +9729,13 @@ extend Gen {
             return x::CC_NE;
         }
         let r = self.reg(v);
-        let sz = ast::pick(self.cr.va[cx as usize].clean && !self.cr.narrow(v), 4u32, 1u32);
+        let cl = self.cr.va[cx as usize].clean && !self.cr.narrow(v);
+        let z = self.zf;
+        if z.at == self.c.len() && z.pos == self.cr.pos && z.reg == r && (z.sz == 1 || cl && z.sz == 4) {
+            self.keep_flags = true;
+            return x::CC_NE;
+        }
+        let sz = ast::pick(cl, 4u32, 1u32);
         self.c.test_rr(sz, r, r);
         self.keep_flags = true;
         return x::CC_NE;
@@ -10991,6 +11224,392 @@ extend Gen {
         }
     }
 
+    // Post-RA loop latch rotation: move small warm latches ending in an unconditional `jmp header`
+    // (`E9 rel32`) immediately before their loop header so `jmp header` elides into fallthrough and
+    // in-loop branches to the latch become short backward jumps (mirroring `a64gen::rotate_latches`).
+    fn rotate_latches(self: &mut Self, rotated_to: &mut Vector<u32>) {
+        let p = unsafe &*self.cr.pkg;
+        if !p.tail || p.debug || self.cr.shrink || self.pm || self.c.dead.len() != 0 || self.jt.len() != 0 || self.c.len() < 16 || self.c.len() > 200000 {
+            return;
+        }
+        let np = self.cr.lv.order.len();
+        let nb_real = self.cr.lv.inner.len();
+        let nb_blks = self.cr.blk_at.len();
+        if np < 3 || nb_real < 3 || self.cr.fix.len() < 2 {
+            return;
+        }
+        let mut any_hdr = false;
+        for ph in 1..np {
+            let h = self.cr.lv.order[ph] as usize;
+            if self.cr.lv.inner[h] == h as u32 && !self.cr.lv.rare[h] {
+                any_hdr = true;
+                break;
+            }
+        }
+        if !any_hdr {
+            return;
+        }
+        fill(rotated_to, nb_blks, NONE);
+        let mut sblks = Vector::<u64>::with_capacity(nb_blks);
+        let mut known_j = Vector::<u32>::with_capacity(self.cr.fix.len() + self.cr.epi.len() + self.cr.tails.len());
+        let mut intern_j = Vector::<u32>::new();
+        for _pass in 0..8u32 {
+            let body_n = self.c.len();
+            sblks.truncate(0);
+            for x in 0..nb_blks {
+                let ax = self.cr.blk_at[x];
+                if ax != NONE {
+                    sblks.push(ax as u64 << 32 | x as u64);
+                }
+            }
+            sblks.sort();
+            let ns = sblks.len();
+            known_j.truncate(0);
+            for q in 0..self.cr.fix.len() {
+                known_j.push((self.cr.fix[q] >> 32) as u32);
+            }
+            for q in 0..self.cr.epi.len() {
+                known_j.push(self.cr.epi[q]);
+            }
+            for q in 0..self.cr.tails.len() {
+                known_j.push((self.cr.tails[q] >> 32) as u32);
+            }
+            known_j.sort();
+            intern_j.truncate(0);
+            for ji in 0..self.c.jumps.len() {
+                let j = self.c.jumps[ji];
+                if known_j.binary_search(&j).is_err() {
+                    intern_j.push(j);
+                }
+            }
+            let mut found = false;
+            let mut best_h: u32 = NONE;
+            let mut best_l: u32 = NONE;
+            let mut best_hs: u32 = 0;
+            let mut best_ls: u32 = 0;
+            let mut best_le: u32 = 0;
+            let mut best_qend: usize = 0;
+            let mut best_pre = false;
+            let mut best_ft = false;
+            for q_end in 0..self.cr.fix.len() {
+                let f = self.cr.fix[q_end];
+                let at = (f >> 32) as u32;
+                let h = f as u32;
+                if h as usize >= nb_real || rotated_to[h as usize] != NONE || self.cr.lv.inner[h as usize] != h || self.cr.lv.rare[h as usize] {
+                    continue;
+                }
+                if at < 1 || at + 4 > body_n || self.c.b[(at - 1) as usize] != 0xE9 {
+                    continue;
+                }
+                let hs = self.cr.blk_at[h as usize];
+                if hs == NONE || hs == 0 || hs >= body_n || at < hs + 4 {
+                    continue;
+                }
+                let le = at + 4;
+                // Binary search `sblks` for the unique block `l` ending at `le` (`ls < le`, next >= `le`).
+                let mut lo: usize = 0;
+                let mut hi = ns;
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if (sblks[mid] >> 32) as u32 < le {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo == 0 {
+                    continue;
+                }
+                let real_le = if lo < ns {
+                    (sblks[lo] >> 32) as u32
+                } else {
+                    body_n
+                };
+                if real_le != le {
+                    continue;
+                }
+                let ls = (sblks[lo - 1] >> 32) as u32;
+                let l = sblks[lo - 1] as u32;
+                if lo >= 2 && (sblks[lo - 2] >> 32) as u32 == ls {
+                    continue;
+                }
+                if l as usize >= nb_real || l == h || self.cr.lv.rare[l as usize] || self.cr.lv.inner[l as usize] != h || ls <= hs || le <= ls + 5 || le - ls > 64 {
+                    continue;
+                }
+                let ph = self.cr.lv.pos[h as usize];
+                let pl = self.cr.lv.pos[l as usize];
+                if ph == NONE || pl == NONE || pl <= ph {
+                    continue;
+                }
+                // Reject aliased header block start (`h_alias`).
+                let mut hlo: usize = 0;
+                let mut hhi = ns;
+                while hlo < hhi {
+                    let mid = (hlo + hhi) / 2;
+                    if (sblks[mid] >> 32) as u32 < hs {
+                        hlo = mid + 1;
+                    } else {
+                        hhi = mid;
+                    }
+                }
+                if hlo + 1 < ns && (sblks[hlo + 1] >> 32) as u32 == hs {
+                    continue;
+                }
+                let mut in_jumps = false;
+                for q in 0..self.cr.fix.len() {
+                    let fq = self.cr.fix[q];
+                    let qa = (fq >> 32) as u32;
+                    if qa >= hs && qa < ls && fq as u32 == l {
+                        in_jumps = true;
+                        break;
+                    }
+                }
+                if !in_jumps || self.c.jumps.binary_search(&(le - 4)).is_err() {
+                    continue;
+                }
+                let mut bad = self.stop != NONE && self.stop >= ls && self.stop < le;
+                for q in 0..self.cr.rels.len() {
+                    let ra = self.cr.rels[q].at;
+                    if ra >= ls && ra < le {
+                        bad = true;
+                        break;
+                    }
+                }
+                if !bad {
+                    for q in 0..self.cr.epi.len() {
+                        let ea = self.cr.epi[q];
+                        if ea >= ls && ea < le {
+                            bad = true;
+                            break;
+                        }
+                    }
+                }
+                if !bad {
+                    for q in 0..self.cr.tails.len() {
+                        let ta = (self.cr.tails[q] >> 32) as u32;
+                        if ta >= ls && ta < le {
+                            bad = true;
+                            break;
+                        }
+                    }
+                }
+                if !bad {
+                    for ji in 0..intern_j.len() {
+                        let j = intern_j[ji];
+                        let u0 = self.c.b[j as usize] as u32;
+                        let u1 = self.c.b[j as usize + 1] as u32;
+                        let u2 = self.c.b[j as usize + 2] as u32;
+                        let u3 = self.c.b[j as usize + 3] as u32;
+                        let disp = (u0 | u1 << 8 | u2 << 16 | u3 << 24) as i32;
+                        let tgt = (j as i64 + 4 + disp as i64) as u32;
+                        let rj: u32 = if j < hs {
+                            0
+                        } else if j < ls {
+                            1
+                        } else if j < le - 5 {
+                            2
+                        } else if j >= le {
+                            3
+                        } else {
+                            4
+                        };
+                        let rt: u32 = if tgt < hs {
+                            0
+                        } else if tgt < ls {
+                            1
+                        } else if tgt < le - 5 {
+                            2
+                        } else if tgt >= le {
+                            3
+                        } else {
+                            4
+                        };
+                        if rj == 4 || rt == 4 || rj != rt {
+                            bad = true;
+                            break;
+                        }
+                    }
+                }
+                if bad {
+                    continue;
+                }
+                let pre_ends_jmp = hs >= 5 && self.c.b[(hs - 5) as usize] == 0xE9 && known_j.binary_search(&(hs - 4)).is_ok();
+                let ft_ends_jmp = ls >= 5 && self.c.b[(ls - 5) as usize] == 0xE9 && known_j.binary_search(&(ls - 4)).is_ok();
+                found = true;
+                best_h = h;
+                best_l = l;
+                best_hs = hs;
+                best_ls = ls;
+                best_le = le;
+                best_qend = q_end;
+                best_pre = !pre_ends_jmp;
+                best_ft = !ft_ends_jmp;
+                break;
+            }
+            if !found {
+                break;
+            }
+            rotated_to[best_h as usize] = best_l;
+            let pre_len: u32 = ast::pick(best_pre, 5u32, 0u32);
+            let lbody: u32 = best_le - 5 - best_ls;
+            let ft_len: u32 = ast::pick(best_ft, 5u32, 0u32);
+            let mut nb = Vector::<u8>::with_capacity((body_n + pre_len + ft_len) as usize);
+            nb.extend_from_slice(self.c.b[0..best_hs as usize]);
+            if best_pre {
+                nb.push(0xE9);
+                nb.push(0);
+                nb.push(0);
+                nb.push(0);
+                nb.push(0);
+            }
+            nb.extend_from_slice(self.c.b[best_ls as usize..(best_le - 5) as usize]);
+            nb.extend_from_slice(self.c.b[best_hs as usize..best_ls as usize]);
+            if best_ft {
+                nb.push(0xE9);
+                nb.push(0);
+                nb.push(0);
+                nb.push(0);
+                nb.push(0);
+            }
+            nb.extend_from_slice(self.c.b[best_le as usize..body_n as usize]);
+            let hs = best_hs;
+            let ls = best_ls;
+            let le = best_le;
+            let tail_delta = pre_len as i64 + ft_len as i64 - 5;
+            for k in 0..nb_blks {
+                let x = self.cr.blk_at[k];
+                if x == NONE {
+                    continue;
+                }
+                self.cr.blk_at[k] = if x < hs {
+                    x
+                } else if x < ls {
+                    x + pre_len + lbody
+                } else if x < le {
+                    x - ls + hs + pre_len
+                } else {
+                    (x as i64 + tail_delta) as u32
+                };
+            }
+            let mut wf: usize = 0;
+            for q in 0..self.cr.fix.len() {
+                if q == best_qend {
+                    continue;
+                }
+                let f = self.cr.fix[q];
+                let x = (f >> 32) as u32;
+                let nx = if x < hs {
+                    x
+                } else if x < ls {
+                    x + pre_len + lbody
+                } else if x < le {
+                    x - ls + hs + pre_len
+                } else {
+                    (x as i64 + tail_delta) as u32
+                };
+                self.cr.fix[wf] = nx as u64 << 32 | f & 0xFFFFFFFF;
+                wf += 1;
+            }
+            self.cr.fix.truncate(wf);
+            let mut wj: usize = 0;
+            for ji in 0..self.c.jumps.len() {
+                let x = self.c.jumps[ji];
+                if x == le - 4 {
+                    continue;
+                }
+                let nx = if x < hs {
+                    x
+                } else if x < ls {
+                    x + pre_len + lbody
+                } else if x < le {
+                    x - ls + hs + pre_len
+                } else {
+                    (x as i64 + tail_delta) as u32
+                };
+                self.c.jumps[wj] = nx;
+                wj += 1;
+            }
+            self.c.jumps.truncate(wj);
+            if best_pre {
+                let pa = hs + 1;
+                self.cr.fix.push(pa as u64 << 32 | best_h as u64);
+                self.c.jumps.push(pa);
+            }
+            if best_ft {
+                let fa = ls + pre_len + lbody + 1;
+                self.cr.fix.push(fa as u64 << 32 | best_l as u64);
+                self.c.jumps.push(fa);
+            }
+            self.c.jumps.sort();
+            for q in 0..self.cr.epi.len() {
+                let x = self.cr.epi[q];
+                self.cr.epi[q] = if x < hs {
+                    x
+                } else if x < ls {
+                    x + pre_len + lbody
+                } else if x < le {
+                    x - ls + hs + pre_len
+                } else {
+                    (x as i64 + tail_delta) as u32
+                };
+            }
+            if self.cr.epi.len() > 1 {
+                self.cr.epi.sort();
+            }
+            for q in 0..self.cr.tails.len() {
+                let t = self.cr.tails[q];
+                let x = (t >> 32) as u32;
+                let nx = if x < hs {
+                    x
+                } else if x < ls {
+                    x + pre_len + lbody
+                } else if x < le {
+                    x - ls + hs + pre_len
+                } else {
+                    (x as i64 + tail_delta) as u32
+                };
+                self.cr.tails[q] = nx as u64 << 32 | t & 0xFFFFFFFF;
+            }
+            for q in 0..self.cr.rels.len() {
+                let x = self.cr.rels[q].at;
+                self.cr.rels.index_mut(q).at = if x < hs {
+                    x
+                } else if x < ls {
+                    x + pre_len + lbody
+                } else if x < le {
+                    x - ls + hs + pre_len
+                } else {
+                    (x as i64 + tail_delta) as u32
+                };
+            }
+            for q in 0..self.c.in_at.len() {
+                let x = self.c.in_at[q];
+                self.c.in_at[q] = if x < hs {
+                    x
+                } else if x < ls {
+                    x + pre_len + lbody
+                } else if x < le {
+                    x - ls + hs + pre_len
+                } else {
+                    (x as i64 + tail_delta) as u32
+                };
+            }
+            if self.stop != NONE && self.stop <= body_n {
+                let x = self.stop;
+                self.stop = if x < hs {
+                    x
+                } else if x < ls {
+                    x + pre_len + lbody
+                } else if x < le {
+                    x - ls + hs + pre_len
+                } else {
+                    (x as i64 + tail_delta) as u32
+                };
+            }
+            self.c.b = nb;
+        }
+    }
+
     // `finish_in` with the prologue's code (`pro`, `pro_warm`) and pooled scratch (`fin`), kept across bodies.
     fn finish(self: &mut Self, s: u32) bool {
         let mut pro = replace(&mut self.pro, x::Code::new());
@@ -11044,6 +11663,8 @@ extend Gen {
             let nc = self.c.len();
             self.cut(nc as usize - 5);
         }
+        let mut rotated_to = Vector::<u32>::new();
+        self.rotate_latches(&mut rotated_to);
         // Microsoft x64 unwinds an rsp the prologue moves by constants only, or one a frame register gives
         // back: an over-aligned frame keeps the allocated frame's bottom in a callee-saved register the body
         // leaves alone (the unwind information's frame register), then aligns rsp.
@@ -11094,7 +11715,8 @@ extend Gen {
         // spill or frame register) needs neither the callees' home area nor an aligned frame.
         let bare = !self.pm && self.win && !self.called && self.cr.canary < 0 && (self.cr.opf & lv::OP_ASM) == 0 && omit && fp == NOREG && self.cr.spill_base == self.out_size && self.cr.spill_top == 0 && self.cr.max_align <= 16;
         let b = self.cr.b();
-        let mut leaf = !self.pm && (!self.win && !self.called && self.cr.canary < 0 && (self.cr.opf & lv::OP_ASM) == 0 || bare);
+        let win_leaf = self.win && !self.called && self.cr.canary < 0 && (self.cr.opf & lv::OP_ASM) == 0 && omit && fp == NOREG && f.xregs.len() == 0 && self.cr.max_align <= 16;
+        let mut leaf = !self.pm && (!self.win && !self.called && self.cr.canary < 0 && (self.cr.opf & lv::OP_ASM) == 0 || bare || win_leaf);
         for k in 0..b.slots.len() {
             leaf = leaf && b.slots[k].align_log2 <= 3;
         }
@@ -11691,7 +12313,12 @@ extend Gen {
                     }
                 }
                 if !has_child {
-                    f.heads.push(self.cr.blk_at[k]);
+                    let top = if k < rotated_to.len() && rotated_to[k] != NONE {
+                        self.cr.blk_at[rotated_to[k] as usize]
+                    } else {
+                        self.cr.blk_at[k]
+                    };
+                    f.heads.push(top);
                 }
             }
             f.heads.sort();
