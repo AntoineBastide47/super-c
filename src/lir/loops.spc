@@ -1275,10 +1275,159 @@ extend LoopOpt {
                 }
             }
         }
+        if nt == 0 && bu.peel != 0 && self.peel_small_outer(
+            b,
+            ptr,
+            inner,
+            lparent,
+            preh,
+            iblk,
+            pblk,
+            lb_at,
+            lbs,
+            dpre,
+            dpost,
+            bu.peel,
+        ) {
+            return true;
+        }
         if nt != 0 && nodup_nt == nt {
             self.no_dup = true;
         }
         return nt != 0;
+    }
+
+    // Fully peel a small constant-trip outer loop (`2..=8` active iterations, within `peel_bu`) whose
+    // counter feeds an inner loop's initial parameter or comparison bound (e.g., triangular nests
+    // `for i in 0..N { for j in i+1..N }`), exposing constant-trip inner loops for the next round.
+    fn peel_small_outer(
+        self: &mut Self,
+        b: &mut Body,
+        ptr: u32,
+        inner: []u32,
+        lparent: []u32,
+        preh: []u32,
+        iblk: []u32,
+        pblk: []u32,
+        lb_at: []u64,
+        lbs: []u32,
+        dpre: []u32,
+        dpost: []u32,
+        peel_bu: u32,
+    ) bool {
+        let nb = b.blocks.len();
+        let mut any_nested = false;
+        for k in 0..nb {
+            if lparent[k] != NONE {
+                any_nested = true;
+                break;
+            }
+        }
+        if !any_nested {
+            return false;
+        }
+        fill(&mut self.ot_has_inner, nb, false);
+        for k in 0..nb {
+            if lparent[k] != NONE {
+                self.ot_has_inner[lparent[k] as usize] = true;
+            }
+        }
+        let ocand = self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost, true);
+        let pgo_have = b.counts.len() == nb && nb != 0 && b.counts[0] != 0;
+        for c in 0..ocand.len() {
+            let h = ocand[c];
+            if !self.ot_has_inner[h as usize] || preh[h as usize] == NONE {
+                continue;
+            }
+            if pgo_have && b.counts[h as usize] == 0 {
+                continue;
+            }
+            let p = preh[h as usize];
+            if term(b, p).op != O_JMP || b.edge_target(term(b, p).a) != h {
+                continue;
+            }
+            let size = self.shape(b, lb_at, lbs, h);
+            if size == 0 || size > peel_bu {
+                continue;
+            }
+            let mut ok = true;
+            for j in 0..self.lblocks.len() {
+                let k = self.lblocks[j];
+                if inner[k as usize] == k && k != h && self.ot_has_inner[k as usize] {
+                    ok = false;
+                    break;
+                }
+                let bk = b.blocks[k as usize];
+                for i in bk.start..bk.start + bk.len {
+                    let op = b.insts[i as usize].op;
+                    if op == O_CALL || op == O_CALLIND {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let u = self.latch;
+            let mut n = self.trip(b, ptr, h, p, u, h);
+            let mut last: u32 = 1;
+            if n == 0 && u != h {
+                n = self.trip(b, ptr, h, p, u, u);
+                last = 0;
+            }
+            if n < 2 || n - last > 8 || (n - last) * self.residual(b) + last > peel_bu {
+                continue;
+            }
+            let ctr = self.ctr;
+            let mut inner_dep = false;
+            for j in 0..self.lblocks.len() {
+                let k = self.lblocks[j];
+                let ik = inner[k as usize];
+                if ik != NONE && lparent[ik as usize] == h {
+                    let bk = b.blocks[k as usize];
+                    for i in bk.start..bk.start + bk.len {
+                        let t = b.insts[i as usize];
+                        if t.op == O_ICMP && (ctr_derived(b, t.a, ctr) || ctr_derived(b, t.b, ctr)) {
+                            inner_dep = true;
+                            break;
+                        }
+                    }
+                } else {
+                    b.succ_edges(term(b, k), &mut self.edges);
+                    for ei in 0..self.edges.len() {
+                        let e = self.edges[ei];
+                        let tg = b.edge_target(e);
+                        if tg != h && inner[tg as usize] == tg && lparent[tg as usize] == h {
+                            for q in 0..b.edge_nargs(e) {
+                                if ctr_derived(b, b.edge_arg(e, q), ctr) {
+                                    inner_dep = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if inner_dep {
+                            break;
+                        }
+                    }
+                }
+                if inner_dep {
+                    break;
+                }
+            }
+            if !inner_dep {
+                continue;
+            }
+            if self.close(b, h, dpre, dpost) {
+                self.peel(b, h, p, n);
+                self.exposed = true;
+                return true;
+            }
+        }
+        return false;
     }
 
     /// Rotate the single-entry loops of `b` (outer-to-inner, with or without preheaders, single or multiple
@@ -27315,3 +27464,15 @@ lemma nuw_nsw_iv_no_wrap(i: int, step: int, n: int, hi: int)
     requires step >= 1 && i < n && n <= hi && i + step <= hi
     ensures i < i + step && i + step <= hi && n - (i + step) < n - i
 {}
+
+// Whether value `v` is loop counter `ctr` or a single-step instruction directly reading `ctr`.
+const fn ctr_derived(b: &Body, v: Value, ctr: Value) bool {
+    if v == ctr {
+        return true;
+    }
+    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+        return false;
+    }
+    let t = b.insts[v as usize];
+    return t.a == ctr || t.b == ctr;
+}

@@ -45,6 +45,7 @@ pub(package) const MF_CALL: u16 = 256;
 pub(package) const MF_VOL: u16 = 512;
 const MF_FP: u16 = 1024;
 const MF_SF64: u16 = 2048;
+const MF_NO_LDP: u16 = 4096;
 
 // Memory addressing sub-kinds (`MInst.sub` for MO_LDR/MO_STR/MO_LDP/MO_STP).
 const MS_UIMM: u8 = 0;
@@ -6272,6 +6273,46 @@ fn pass4_hoist_sp_oob(
     return changed;
 }
 
+// Whether a live store in the 16 instructions before `at` in `insts[lo..at]` writes part of
+// `[off_lo, off_lo + pair_size)` off `rn` without writing the exact same full range (`stp` / wide `str`).
+const fn mir_store_fwd_hazard(insts: &Vector<MInst>, lo: usize, at: usize, rn: u32, off_lo: i32, pair_size: i32) bool {
+    let hi = off_lo + pair_size;
+    let bbit = gbit(rn, true);
+    let mut k = at;
+    let mut budget: u32 = 16;
+    while k > lo && budget != 0 {
+        k -= 1;
+        let mk = insts[k];
+        if (mk.fl & MF_DEAD) != 0 {
+            continue;
+        }
+        budget -= 1;
+        if (mk.fl & (MF_CALL | MF_VOL)) != 0 || (mk.wr & bbit) != 0 {
+            return false;
+        }
+        if (mk.fl & MF_STORE) != 0 {
+            let (sok, sm, sload, _, srn, soff) = decode_single_ldst(mk.w);
+            if sok && !sload {
+                if srn == rn {
+                    let ssz = 1i32 << a::msize(sm) as i32;
+                    if soff < hi && off_lo < soff + ssz {
+                        return !(soff == off_lo && ssz == pair_size);
+                    }
+                }
+                continue;
+            }
+            let (pok, pm, pload, _, _, prn, poff) = decode_pair_ldst(mk.w);
+            if pok && !pload && prn == rn {
+                let psz = 2 * (1i32 << a::msize(pm) as i32);
+                if poff < hi && off_lo < poff + psz {
+                    return !(poff == off_lo && psz == pair_size);
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn pass4_pair_segment(
     insts: &mut Vector<MInst>,
     lo: usize,
@@ -6288,7 +6329,7 @@ fn pass4_pair_segment(
             continue;
         }
         let (ok1, m1, load1, r1, rn1, off1) = decode_single_ldst(insts[i].w);
-        if !ok1 || !pairable_kind(m1) {
+        if !ok1 || !pairable_kind(m1) || load1 && (insts[i].fl & MF_NO_LDP) != 0 {
             i += 1;
             continue;
         }
@@ -6326,7 +6367,7 @@ fn pass4_pair_segment(
                             off_ok = true;
                         }
                     }
-                    let load_ok = !load1 || r1 != r2 && (fp || r1 != use_rn && r2 != use_rn && r1 != rn1 && r1 < 31 && r2 < 31);
+                    let load_ok = !load1 || (insts[j].fl & MF_NO_LDP) == 0 && r1 != r2 && (fp || r1 != use_rn && r2 != use_rn && r1 != rn1 && r1 < 31 && r2 < 31);
                     if load_ok && off_ok {
                         let r2b = if fp {
                             vbit(r2)
@@ -6355,7 +6396,7 @@ fn pass4_pair_segment(
                                     break;
                                 }
                             }
-                            if can_hoist {
+                            if can_hoist && !mir_store_fwd_hazard(insts, lo, i, use_rn, use_off, 2 * scale) {
                                 let nw = a::ldstp(m1, true, 2, rt1, rt2, use_rn, use_off);
                                 insts[i] = decode_minst(nw, insts[i].src, false);
                                 insts.index_mut(j).fl |= MF_DEAD;
@@ -6382,7 +6423,7 @@ fn pass4_pair_segment(
                                     break;
                                 }
                             }
-                            if can_sink {
+                            if can_sink && !mir_store_fwd_hazard(insts, lo, j, use_rn, use_off, 2 * scale) {
                                 let nw = a::ldstp(m1, true, 2, rt1, rt2, use_rn, use_off);
                                 insts[j] = decode_minst(nw, insts[j].src, false);
                                 insts.index_mut(i).fl |= MF_DEAD;
@@ -8690,7 +8731,10 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
     let mut sp_or_fp_wr = false;
     for i in 0..n {
         let pinned = (flags[i] & 2) != 0;
-        let mi = decode_minst(code[i], i as u32, pinned);
+        let mut mi = decode_minst(code[i], i as u32, pinned);
+        if (flags[i] & 64) != 0 {
+            mi.fl |= MF_NO_LDP;
+        }
         if (mi.wr & (SP_BIT | 1u64 << a::FP as u64)) != 0 {
             sp_or_fp_wr = true;
         }

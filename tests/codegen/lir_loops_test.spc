@@ -23601,3 +23601,145 @@ b3:
     let t3 = text_of(&vec_after, "sum_field_range");
     assert(t3.contains("v4i32"), t3.as_str());
 }
+
+// A small constant-trip outer loop whose counter seeds an inner loop's start peels so each
+// resulting inner loop gets a constant trip count and fully unrolls into straight-line code.
+@test
+fn triangular_nested_loops_peel_and_unroll() {
+    let src = M"(lir ptr 8
+sym @tri fn global
+fn @tri
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  v3 = iconst.i64 5
+  jmp b1(v1, v0)
+b1(v4: i64, v5: i64):
+  v6 = icmp.slt v4, v3
+  br v6, b2, b6
+b2:
+  v7 = add.i64 v4, v2
+  jmp b3(v7, v5)
+b3(v8: i64, v9: i64):
+  v10 = icmp.slt v8, v3
+  br v10, b4, b5
+b4:
+  v11 = add.i64 v4, v2
+  v12 = add.i64 v8, v2
+  v13 = mul.i64 v11, v12
+  v14 = add.i64 v9, v13
+  v15 = add.i64 v8, v2
+  jmp b3(v15, v14)
+b5:
+  v16 = add.i64 v4, v2
+  jmp b1(v16, v9)
+b6:
+  ret v5
+)";
+    let (b, a) = optimized(src, PEEL);
+    let t = text_of(&a, "tri");
+    assert(!t.contains("br ") && !t.contains("jmp "), t.as_str());
+    // Sum over 0 <= i < j < 5 of (i + 1) * (j + 1) = 85.
+    for x in [0u64, 7, 100] {
+        let args: []u64 = [x];
+        same_outcome(&b, &a, "tri", args, x + 85, false);
+    }
+}
+
+// `schedule_fp_chains` hoists independent `fdiv`/`fsqrt` chains ahead of scalar consumers so SLP
+// `fdiv_seeds` packs them into `v2f64` with register `vinsert` gathers (no stack slot) and
+// `extract_lanes` scalar extracts; coupled store groups sharing computed `(vx, vy)` intermediates
+// also batch-pack together cleanly.
+@test
+fn slp_packs_independent_fdiv_fsqrt_and_coupled_stores() {
+    let src = M"(lir ptr 8
+sym @div_pair fn global
+sym @coupled_stores fn global
+sym @run_coupled fn global
+fn @div_pair
+  sig (f64, f64, f64, f64, f64) -> f64
+b0(v0: f64, v1: f64, v2: f64, v3: f64, v4: f64):
+  v5 = fmul.f64 v1, v1
+  v6 = fmul.f64 v2, v2
+  v7 = fadd.f64 v5, v6
+  v8 = fsqrt.f64 v7
+  v9 = fmul.f64 v7, v8
+  v10 = fdiv.f64 v0, v9
+  v11 = fmul.f64 v1, v10
+  v12 = fmul.f64 v2, v10
+  v13 = fadd.f64 v11, v12
+  v14 = fmul.f64 v3, v3
+  v15 = fmul.f64 v4, v4
+  v16 = fadd.f64 v14, v15
+  v17 = fsqrt.f64 v16
+  v18 = fmul.f64 v16, v17
+  v19 = fdiv.f64 v0, v18
+  v20 = fmul.f64 v3, v19
+  v21 = fmul.f64 v4, v19
+  v22 = fadd.f64 v20, v21
+  v23 = fadd.f64 v13, v22
+  ret v23
+fn @coupled_stores
+  sig (ptr, f64, f64, f64) -> void
+b0(v0: ptr, v1: f64, v2: f64, v3: f64):
+  v4 = load.f64 v0 align 3
+  v5 = load.f64 v0+8 align 3
+  v6 = load.f64 v0+16 align 3
+  v7 = load.f64 v0+24 align 3
+  v8 = fmul.f64 v4, v2
+  v9 = fmul.f64 v5, v2
+  v10 = fsub.f64 v6, v8
+  v11 = fsub.f64 v7, v9
+  v12 = fmul.f64 v4, v3
+  v13 = fmul.f64 v5, v3
+  v14 = fadd.f64 v10, v12
+  v15 = fadd.f64 v11, v13
+  store v14, v0+16 align 3
+  store v15, v0+24 align 3
+  v16 = fmul.f64 v1, v14
+  v17 = fmul.f64 v1, v15
+  v18 = fadd.f64 v4, v16
+  v19 = fadd.f64 v5, v17
+  store v18, v0 align 3
+  store v19, v0+8 align 3
+  ret
+fn @run_coupled
+  sig (f64, f64, f64, f64, f64, f64) -> f64
+  slot s0 size 32 align 3
+b0(v0: f64, v1: f64, v2: f64, v3: f64, v4: f64, v5: f64):
+  v6 = slotaddr s0
+  store v0, v6 align 3
+  store v1, v6+8 align 3
+  store v2, v6+16 align 3
+  store v3, v6+24 align 3
+  call @coupled_stores(v6, v4, v5, v4) : (ptr, f64, f64, f64) -> void
+  v7 = load.f64 v6 align 3
+  v8 = load.f64 v6+8 align 3
+  v9 = load.f64 v6+16 align 3
+  v10 = load.f64 v6+24 align 3
+  v11 = fadd.f64 v7, v8
+  v12 = fadd.f64 v9, v10
+  v13 = fadd.f64 v11, v12
+  ret v13
+)";
+    let (b, a) = optimized(src, VECTOR);
+    let td = text_of(&a, "div_pair");
+    assert(td.contains("fsqrt.v2f64") && td.contains("fdiv.v2f64"), td.as_str());
+    assert(!td.contains("fsqrt.f64") && !td.contains("fdiv.f64"), td.as_str());
+    assert(!td.contains("slot s"), td.as_str());
+    let d_args: []u64 = [0.01f64.to_bits(), 3.0f64.to_bits(), 4.0f64.to_bits(), 5.0f64.to_bits(), 12.0f64.to_bits()];
+    same_as(&b, &a, "div_pair", d_args);
+    let tc = text_of(&a, "coupled_stores");
+    assert(count(&tc, "load.v2f64") == 2 && !tc.contains("load.f64"), tc.as_str());
+    assert(count(&tc, "store ") == 2, tc.as_str());
+    let c_args: []u64 = [
+        1.5f64.to_bits(),
+        (-2.25f64).to_bits(),
+        0.5f64.to_bits(),
+        1.25f64.to_bits(),
+        0.01f64.to_bits(),
+        0.25f64.to_bits(),
+    ];
+    same_as(&b, &a, "run_coupled", c_args);
+}

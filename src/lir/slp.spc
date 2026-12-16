@@ -112,6 +112,7 @@ pub(package) struct Slp {
     groups: Vector<(u32, u32)>, // per store seed: its first `stores` index, the pack of its values
     reds: Vector<(u32, u32, u32)>, // per sum seed: its root add, its first pack in `rpk`, their count
     bvs: Vector<(u32, u32)>, // per insert seed: its last insert, the pack of its lanes
+    froots: Vector<u32>, // per fdiv/fsqrt seed: its root pack (lanes extracted via O_VEXTRACT)
     ins_a: Vector<u32>, // per instruction, the inserts that take it as their vector
     rpk: Vector<u32>, // the packs of the sum seeds' terms, `n` terms each
     rpneg: Vector<u64>, // parallel to `rpk`: bitmask of lanes to negate before combining
@@ -126,8 +127,10 @@ pub(package) struct Slp {
     hfa: bool, // a homogeneous float aggregate parameter or result passes in registers (`Package.hfa_regs`)
     sclaim: Vector<bool>, // per instruction, whether a store seed holds it
     extr: Vector<Value>, // per block parameter of a PK_PARAM pack, its lane out of the vector
+    iextr: Vector<Value>, // per instruction of a PK_OP/PK_ALTOP/PK_LOAD pack with external scalar uses, its lane extract
     edges: Vector<u32>,
     fixed: Vector<bool>, // per instruction made, whether it reads vectors (no lane's scalar)
+    vec_at: Vector<u32>, // per instruction made, the instruction `at` it precedes (NONE: block tail)
     /// Instruction << 32 | an instruction made to run right before it, in order.
     pub(package) pre: Vector<u64>,
     /// Block << 32 | an instruction made to run at its end before its terminator, in order.
@@ -168,6 +171,7 @@ extend Slp {
         self.hfa = hfa;
         self.reds.truncate(0);
         self.bvs.truncate(0);
+        self.froots.truncate(0);
         self.rrest.truncate(0);
         self.rterm.truncate(0);
         self.rtneg.truncate(0);
@@ -227,6 +231,7 @@ extend Slp {
         fill(&mut self.inuse, ni, 0);
         fill(&mut self.kept, ni, false);
         fill(&mut self.ins_a, ni, 0);
+        let mut has_fdiv_sqrt = false;
         for i in 0..ni {
             for q in ops_at[i]..ops_at[i + 1] {
                 let v = ops[q as usize];
@@ -237,6 +242,9 @@ extend Slp {
             let t = b.insts[i];
             if t.op == O_VINSERT && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
                 self.ins_a[t.a as usize] += 1;
+            }
+            if t.op == O_FDIV || t.op == O_FSQRT {
+                has_fdiv_sqrt = true;
             }
         }
         for k in 1..nb {
@@ -251,6 +259,11 @@ extend Slp {
         }
         for k in 0..nb {
             self.insert_seeds(b, k as u32);
+        }
+        if has_fdiv_sqrt {
+            for k in 0..nb {
+                self.fdiv_seeds(b, k as u32);
+            }
         }
         // What the loops' carried vectors save counts too (`paid`), with every seed's reads known; they stay
         // whatever it is.
@@ -267,7 +280,12 @@ extend Slp {
             let pk = self.packs[p];
             let l0 = self.lv[pk.lane as usize];
             if pk.kind == PK_OP || pk.kind == PK_ALTOP || pk.kind == PK_LOAD {
-                gain += (pk.real - 1) as u64 * w[self.iblk[pk.tpl as usize] as usize];
+                let op_w = if pk.kind == PK_OP && (b.insts[pk.tpl as usize].op == O_FDIV || b.insts[pk.tpl as usize].op == O_FSQRT) {
+                    6u64
+                } else {
+                    1u64
+                };
+                gain += (pk.real - 1) as u64 * op_w * w[self.iblk[pk.tpl as usize] as usize];
                 if pk.kind == PK_ALTOP {
                     cost += ast::pick(is_int(pk.ty), 2u64, 1u64) * w[self.iblk[pk.tpl as usize] as usize];
                 }
@@ -288,6 +306,8 @@ extend Slp {
                 };
                 cost += if self.consts(b, pk) || pk.kind == PK_SPLAT {
                     1u64
+                } else if pk.n == 2 && pk.ty == T_F64 {
+                    2u64
                 } else {
                     pk.n as u64 + 1 + GATHER_COST
                 } * w[k as usize];
@@ -301,6 +321,11 @@ extend Slp {
         for x in 0..self.bvs.len() {
             let (i, vp) = self.bvs[x];
             gain += self.packs[vp as usize].n as u64 * w[self.iblk[i as usize] as usize];
+        }
+        // An fdiv/fsqrt seed extracts its scalar lanes after the vector op.
+        for x in 0..self.froots.len() {
+            let pk = self.packs[self.froots[x] as usize];
+            cost += pk.n as u64 * w[self.iblk[pk.tpl as usize] as usize];
         }
         for g in 0..self.groups.len() {
             let (s0, vp) = self.groups[g];
@@ -327,7 +352,9 @@ extend Slp {
         self.tail.truncate(0);
         self.blk.truncate(0);
         self.fixed.truncate(0);
+        self.vec_at.truncate(0);
         fill(&mut self.extr, b.params.len(), VNONE);
+        fill(&mut self.iextr, ni, VNONE);
         // The parameters first: their lanes come out at their blocks' start, before any other use.
         for p in 0..self.packs.len() {
             if self.packs[p].kind == PK_PARAM {
@@ -426,7 +453,94 @@ extend Slp {
                 b.insts[s as usize] = Inst { op: O_ICONST, ty: T_I32, aux: 0, a: 0, b: 0, c: VNONE };
             }
         }
+        self.extract_lanes(b, ni);
         self.remap(b, ni);
+    }
+
+    // Replace remaining external scalar uses of vectorized `PK_OP`/`PK_ALTOP`/`PK_LOAD` lanes with
+    // `O_VEXTRACT` from the already-emitted vector so redundant scalar loads and arithmetic die cleanly.
+    fn extract_lanes(self: &mut Self, b: &mut Body, ni: usize) {
+        let cur_n = b.insts.len();
+        for p in 0..self.packs.len() {
+            let pk = self.packs[p];
+            if pk.vec == VNONE || pk.kind != PK_OP && pk.kind != PK_ALTOP && pk.kind != PK_LOAD {
+                continue;
+            }
+            if pk.vec as usize < ni || pk.n < 2 || type_bytes(pk.ty, self.ptr) * pk.n > 16 {
+                continue;
+            }
+            let mut is_froot = false;
+            for fi in 0..self.froots.len() {
+                if self.froots[fi] == p as u32 {
+                    is_froot = true;
+                    break;
+                }
+            }
+            let vi = pk.vec as usize - ni;
+            let pb = self.blk[vi];
+            let pat = self.vec_at[vi];
+            if pat == NONE || pat as usize >= ni {
+                continue;
+            }
+            for q in 0..pk.n {
+                let v = self.lv[(pk.lane + q) as usize];
+                if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || v as usize >= ni {
+                    continue;
+                }
+                if self.iown[v as usize] != p as u32 || self.iextr[v as usize] != VNONE {
+                    continue;
+                }
+                let mut need_extr = is_froot || self.uses[v as usize] > self.inuse[v as usize];
+                if !need_extr {
+                    for j in ni..cur_n {
+                        if !self.fixed[j - ni] && slp_inst_uses(b, b.insts[j], v) {
+                            need_extr = true;
+                            break;
+                        }
+                    }
+                }
+                if !need_extr {
+                    continue;
+                }
+                if self.iblk[v as usize] != pb {
+                    continue;
+                }
+                let mut dom_ok = true;
+                if pat > v {
+                    for u in v + 1..pat {
+                        if slp_inst_uses(b, b.insts[u as usize], v) {
+                            if self.iown[u as usize] == NONE || self.uses[u as usize] > self.inuse[u as usize] {
+                                dom_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if dom_ok {
+                    for j in ni..cur_n {
+                        if !self.fixed[j - ni] && self.blk[j - ni] == pb && self.vec_at[j - ni] != NONE && self.vec_at[j - ni] <= pat && slp_inst_uses(
+                            b,
+                            b.insts[j],
+                            v,
+                        ) {
+                            dom_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !dom_ok {
+                    continue;
+                }
+                let ex = self.make(
+                    b,
+                    Inst { op: O_VEXTRACT, ty: pk.ty, aux: q as u16, a: pk.vec, b: VNONE, c: VNONE },
+                    pb,
+                    pat,
+                    true,
+                );
+                self.iextr[v as usize] = ex;
+            }
+        }
     }
 
     // The lanes of the widest pack of `ty` (32- and 64-bit lanes only), 0 for another type.
@@ -692,8 +806,25 @@ extend Slp {
     // group's last (`apart`: the vector store goes there), whose values pack into instructions, loads or
     // parameters.
     fn store_seeds(self: &mut Self, b: &Body, k: u32) {
+        let rejected = self.store_seeds_pass(b, k, false);
+        // If multiple store groups were rejected individually (e.g., coupled `(vx, vy)` + `(x, y)`
+        // stores whose shared intermediate packs only become dead once both groups pack), try
+        // packing all remaining unclaimed store groups in block `k` together and evaluate `pays` once.
+        if rejected >= 2 {
+            let _ = self.store_seeds_pass(b, k, true);
+        }
+    }
+
+    fn store_seeds_pass(self: &mut Self, b: &Body, k: u32, batch: bool) u32 {
         let bk = b.blocks[k as usize];
         let end = bk.start + bk.len - 1;
+        let np_b = self.packs.len();
+        let nl_b = self.lv.len();
+        let ne_b = self.eargs.len();
+        let ns_b = self.stores.len();
+        let ng_b = self.groups.len();
+        let mut saved_b: i64 = 0;
+        let mut rejected: u32 = 0;
         for i in bk.start..end {
             let t = b.insts[i as usize];
             if t.op != O_STORE || (t.aux & MEM_VOLATILE) != 0 || self.sclaim[i as usize] {
@@ -764,10 +895,15 @@ extend Slp {
                 for q in 0..m {
                     self.use_lane(self.tmp[at + q as usize], 1);
                 }
-                keep = self.pays(b, np0, saved);
-                if !keep {
-                    for q in 0..m {
-                        self.use_lane(self.tmp[at + q as usize], -1);
+                if batch {
+                    saved_b += saved;
+                } else {
+                    keep = self.pays(b, np0, saved);
+                    if !keep {
+                        rejected += 1;
+                        for q in 0..m {
+                            self.use_lane(self.tmp[at + q as usize], -1);
+                        }
                     }
                 }
             }
@@ -784,6 +920,17 @@ extend Slp {
                 self.sclaim[self.stores[q] as usize] = true;
             }
         }
+        if batch && self.groups.len() > ng_b && !self.pays(b, np_b, saved_b) {
+            for q in ns_b..self.stores.len() {
+                let s = self.stores[q];
+                self.use_lane(b.insts[s as usize].b, -1);
+                self.sclaim[s as usize] = false;
+            }
+            self.groups.truncate(ng_b);
+            self.stores.truncate(ns_b);
+            self.drop_packs(b, np_b, nl_b, ne_b);
+        }
+        return rejected;
     }
 
     // The inserts of block `k` that fill every lane of a vector of the widest pack's type (the outermost
@@ -848,6 +995,93 @@ extend Slp {
                 continue;
             }
             self.bvs.push((i, vp));
+        }
+    }
+
+    // Independent float `fdiv` or `fsqrt` operations in block `k` whose scalar lanes have no uses
+    // before the last lane of the group: packing them halves non-pipelined div/sqrt throughput and
+    // extracts their scalar results via `extract_lanes`.
+    fn fdiv_seeds(self: &mut Self, b: &Body, k: u32) {
+        let bk = b.blocks[k as usize];
+        if bk.len < 4 {
+            return;
+        }
+        let end = bk.start + bk.len - 1;
+        for pass in 0..2u32 {
+            let want_op = ast::pick(pass == 0, O_FDIV, O_FSQRT);
+            for i in bk.start..end {
+                let t = b.insts[i as usize];
+                if t.op != want_op || t.ty != T_F64 && t.ty != T_F32 || self.iown[i as usize] != NONE || self.uses[i as usize] == 0 {
+                    continue;
+                }
+                let n = self.lane_count(t.ty);
+                if n < 2 {
+                    continue;
+                }
+                let size = type_bytes(t.ty, self.ptr);
+                let at = self.tmp.len();
+                self.tmp.push(i);
+                let hi = end.min(i + 256);
+                let mut scan_u = i + 1;
+                for j in i + 1..hi {
+                    if self.tmp.len() - at >= n as usize {
+                        break;
+                    }
+                    // Stop if any already-collected lane is used before or at `j`.
+                    let mut blocked = false;
+                    while scan_u <= j {
+                        let ut = b.insts[scan_u as usize];
+                        for q in at..self.tmp.len() {
+                            if slp_inst_uses(b, ut, self.tmp[q]) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        if blocked {
+                            break;
+                        }
+                        scan_u += 1;
+                    }
+                    if blocked {
+                        break;
+                    }
+                    let u = b.insts[j as usize];
+                    if u.op == want_op && u.ty == t.ty && self.iown[j as usize] == NONE && self.uses[j as usize] > 0 {
+                        self.tmp.push(j);
+                    }
+                }
+                let got = (self.tmp.len() - at) as u32;
+                let m = fit(got, n, size);
+                if m == 0 {
+                    self.tmp.truncate(at);
+                    continue;
+                }
+                let last = self.tmp[at + m as usize - 1];
+                let np0 = self.packs.len();
+                let nl0 = self.lv.len();
+                let ne0 = self.eargs.len();
+                let vp = self.build(b, at as u32, m, t.ty, k, last, 0);
+                let mut keep = vp != NONE && self.packs[vp as usize].kind == PK_OP;
+                if keep {
+                    for q in 0..m {
+                        let cq = self.tmp[at + q as usize];
+                        self.use_lane(cq, self.uses[cq as usize] as i32);
+                    }
+                    keep = self.pays(b, np0, -(m as i64) * self.wgt[k as usize] as i64);
+                    if !keep {
+                        for q in 0..m {
+                            let cq = self.tmp[at + q as usize];
+                            self.use_lane(cq, -(self.uses[cq as usize] as i32));
+                        }
+                    }
+                }
+                self.tmp.truncate(at);
+                if !keep {
+                    self.drop_packs(b, np0, nl0, ne0);
+                    continue;
+                }
+                self.froots.push(vp);
+            }
         }
     }
 
@@ -1561,10 +1795,20 @@ extend Slp {
                         }
                     }
                 }
+                let op_w = if pk.kind == PK_OP && (b.insts[pk.tpl as usize].op == O_FDIV || b.insts[pk.tpl as usize].op == O_FSQRT) {
+                    6i64
+                } else {
+                    1i64
+                };
                 let extra = ast::pick(pk.kind == PK_ALTOP, ast::pick(is_int(pk.ty), 2i64, 1i64), 0i64);
-                gain += (real - 1 - extra) * self.wgt[self.iblk[pk.tpl as usize] as usize] as i64;
+                gain += ((real - 1) * op_w - extra) * self.wgt[self.iblk[pk.tpl as usize] as usize] as i64;
             } else if pk.kind == PK_GATHER && !self.consts(b, pk) {
-                gain -= (pk.n as i64 + 1 + GATHER_COST as i64) * self.wgt[pk.blk as usize] as i64;
+                let gc = if pk.n == 2 && pk.ty == T_F64 {
+                    2i64
+                } else {
+                    pk.n as i64 + 1 + GATHER_COST as i64
+                };
+                gain -= gc * self.wgt[pk.blk as usize] as i64;
             } else if pk.kind == PK_PERM {
                 gain -= perm_cost(pk) as i64 * self.wgt[pk.blk as usize] as i64;
             } else if pk.kind == PK_EXTR {
@@ -1713,6 +1957,7 @@ extend Slp {
         }
         self.blk.push(k);
         self.fixed.push(fixed);
+        self.vec_at.push(at);
         return v;
     }
 
@@ -1983,21 +2228,41 @@ extend Slp {
                 v = self.make(b, Inst { op: O_SPLAT, ty: vt, aux: 0, a: l0, b: VNONE, c: VNONE }, k, at, false);
             } else {
                 let size = type_bytes(pk.ty, self.ptr);
-                let sa = self.slot(b, k, at, pk.n * size);
-                for q in 0..pk.n {
-                    let mut x = self.lv[(pk.lane + q) as usize];
-                    if x == VNONE {
-                        x = self.make(b, Inst { op: O_ICONST, ty: pk.ty, aux: 0, a: 0, b: 0, c: VNONE }, k, at, false);
+                if pk.n == 2 && pk.ty == T_F64 {
+                    let x0 = self.lv[pk.lane as usize];
+                    let x1 = self.lv[(pk.lane + 1) as usize];
+                    let s0 = self.make(b, Inst { op: O_SPLAT, ty: vt, aux: 0, a: x0, b: VNONE, c: VNONE }, k, at, false);
+                    v = self.make(b, Inst { op: O_VINSERT, ty: vt, aux: 1, a: s0, b: x1, c: VNONE }, k, at, false);
+                } else {
+                    let sa = self.slot(b, k, at, pk.n * size);
+                    for q in 0..pk.n {
+                        let mut x = self.lv[(pk.lane + q) as usize];
+                        if x == VNONE {
+                            x = self.make(
+                                b,
+                                Inst { op: O_ICONST, ty: pk.ty, aux: 0, a: 0, b: 0, c: VNONE },
+                                k,
+                                at,
+                                false,
+                            );
+                        }
+                        let _ = self.make(
+                            b,
+                            Inst {
+                                op: O_STORE,
+                                ty: T_NONE,
+                                aux: size.trailing_zeros() as u16,
+                                a: sa,
+                                b: x,
+                                c: q * size,
+                            },
+                            k,
+                            at,
+                            false,
+                        );
                     }
-                    let _ = self.make(
-                        b,
-                        Inst { op: O_STORE, ty: T_NONE, aux: size.trailing_zeros() as u16, a: sa, b: x, c: q * size },
-                        k,
-                        at,
-                        false,
-                    );
+                    v = self.make(b, Inst { op: O_LOAD, ty: vt, aux: 4, a: sa, b: VNONE, c: 0 }, k, at, false);
                 }
-                v = self.make(b, Inst { op: O_LOAD, ty: vt, aux: 4, a: sa, b: VNONE, c: 0 }, k, at, false);
             }
         }
         self.packs.index_mut(p as usize).vec = v;
@@ -2084,22 +2349,22 @@ extend Slp {
             let mut t = b.insts[i];
             let f = op_form(t.op);
             if lv::operand_a(f) {
-                t.a = self.lane_of(t.a);
+                t.a = self.lane_of_at(t.a, i, ni);
             }
             if lv::operand_b(f) {
-                t.b = self.lane_of(t.b);
+                t.b = self.lane_of_at(t.b, i, ni);
             }
             if lv::operand_c(f) {
-                t.c = self.lane_of(t.c);
+                t.c = self.lane_of_at(t.c, i, ni);
             }
             b.insts[i] = t;
             if f == F_CALL || f == F_CALLIND {
                 for q in 0..t.aux as u32 {
-                    b.pool[(t.c + q) as usize] = self.lane_of(b.pool[(t.c + q) as usize]);
+                    b.pool[(t.c + q) as usize] = self.lane_of_at(b.pool[(t.c + q) as usize], i, ni);
                 }
             } else if f == F_VOP || f == F_ASM {
                 for q in 0..t.b {
-                    b.pool[(t.a + q) as usize] = self.lane_of(b.pool[(t.a + q) as usize]);
+                    b.pool[(t.a + q) as usize] = self.lane_of_at(b.pool[(t.a + q) as usize], i, ni);
                 }
             } else if f == F_JMP || f == F_BR || f == F_SWITCH {
                 b.succ_edges(t, &mut self.edges);
@@ -2110,7 +2375,7 @@ extend Slp {
                         let p = tb.param_start + q;
                         let o = self.pown[p as usize];
                         if o == NONE || self.lv[self.packs[o as usize].lane as usize] != (VPARAM | p) {
-                            b.pool[(e + 2 + q) as usize] = self.lane_of(b.edge_arg(e, q));
+                            b.pool[(e + 2 + q) as usize] = self.lane_of_at(b.edge_arg(e, q), i, ni);
                         }
                     }
                 }
@@ -2118,13 +2383,49 @@ extend Slp {
         }
     }
 
-    // Value `v`, or its lane out of a vector parameter.
-    const fn lane_of(self: &Self, v: Value) Value {
-        if v == VNONE || (v & VPARAM) == 0 || (v & VFLAG) != 0 || self.extr[(v & ~VPARAM) as usize] == VNONE {
+    // Value `v`, or its lane out of a vector parameter or vectorized instruction pack when the
+    // extract dominates use site `use_i`.
+    const fn lane_of_at(self: &Self, v: Value, use_i: usize, ni: usize) Value {
+        if v == VNONE || (v & VFLAG) != 0 {
             return v;
         }
-        return self.extr[(v & ~VPARAM) as usize];
+        if (v & VPARAM) != 0 {
+            let e = self.extr[(v & ~VPARAM) as usize];
+            return ast::pick(e != VNONE, e, v);
+        }
+        if v as usize < self.iextr.len() && self.iextr[v as usize] != VNONE {
+            let ex = self.iextr[v as usize];
+            if use_i < ni {
+                let pat = self.vec_at[ex as usize - ni];
+                if self.iblk[use_i] == self.iblk[v as usize] && use_i as u32 < pat {
+                    return v;
+                }
+            }
+            return ex;
+        }
+        return v;
     }
+}
+
+const fn slp_inst_uses(b: &Body, t: Inst, v: Value) bool {
+    let f = op_form(t.op);
+    if lv::operand_a(f) && t.a == v || lv::operand_b(f) && t.b == v || lv::operand_c(f) && t.c == v {
+        return true;
+    }
+    if f == F_CALL || f == F_CALLIND {
+        for q in 0..t.aux as u32 {
+            if b.pool[(t.c + q) as usize] == v {
+                return true;
+            }
+        }
+    } else if f == F_VOP || f == F_ASM {
+        for q in 0..t.b {
+            if b.pool[(t.a + q) as usize] == v {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // The lane count of a vector of scalar type `ty`: 0 when it packs none (lanes of 4 bytes and more).

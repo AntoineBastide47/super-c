@@ -981,6 +981,9 @@ pub(package) struct Gen {
     // The jump tables' entries (`jump_table`): the entry's and its table's read-only data offsets, the
     // dispatch's position, the target block (or JT_CODE | a position in the code).
     jt: Vector<(u32, u32, u32, u32)>,
+    // Compact 1-byte / 2-byte / 4-byte rodata offset jump tables (zero `.rodata` relocations):
+    // `(jt_start, span, ro_off, movzx_at, lea_disp_at, rel_idx)`.
+    cjt: Vector<(u32, u32, u32, u32, u32, u32)>,
     stop: u32, // the end of the last terminator that does not fall through (a panic, a trap), NONE before one
     // The sibling calls (`sibling`): each one's jump's displacement field << 32 | its callee's object
     // symbol (NONE: the callee in r11); whether the body may make them; the return they replace.
@@ -1128,6 +1131,7 @@ extend Gen {
         self.resv = 0;
         self.save_off = -1;
         self.jt.truncate(0);
+        self.cjt.truncate(0);
         self.stop = NONE;
         self.pro.clear();
         self.pro_warm.clear();
@@ -5087,6 +5091,7 @@ extend Gen {
         self.last_goto = NONE;
         self.mv_end = NONE;
         self.jt.truncate(0);
+        self.cjt.truncate(0);
         self.stop = NONE;
         self.div_pair = NONE;
         self.div_mul = NONE;
@@ -9553,6 +9558,84 @@ extend Gen {
             self.c.alu_ri(x::CMP, ast::pick(sz == 8, 8u32, 4), S0, (span - 1) as i32);
             self.to_default(x::CC_A, d, &mut ds);
         }
+        // Compact 1-byte / 2-byte / 4-byte rodata offset table (zero `.rodata` relocations):
+        // `lea r11, [rip + tab]; movzx r10d, byte ptr [r11 + r10]; lea r11, [rip + min_off]; add r10, r11; jmp r10`.
+        // `finish` upgrades the 5-byte `movzx` in place to 2-byte or 4-byte when the target span exceeds 255 bytes.
+        if span >= 16 && span <= 256 && (self.cr.opf & lv::OP_ASM) == 0 {
+            let mut zs = Vector::<u8>::new();
+            zs.resize_default(span as usize);
+            let tk = self.cr.rodata_sym("__sc_tab.", &zs, 0);
+            let ro_off = self.cr.obj().syms[tk as usize].off as u32;
+            self.c.lea(S1, x::rip());
+            let rel_idx = self.cr.rels.len() as u32;
+            self.reloc_rip(x::R_PC32, tk, 0);
+            let from = self.c.len();
+            // movzx r10d, byte ptr [r11 + r10] (5 bytes: 47 0F B6 14 13)
+            self.c.byte(0x47);
+            self.c.byte(0x0F);
+            self.c.byte(0xB6);
+            self.c.byte(0x14);
+            self.c.byte(0x13);
+            // lea r11, [rip + disp32] (7 bytes; disp32 patched in `finish` to `min_off`)
+            self.c.lea(S1, x::rip());
+            let lea_disp_at = self.c.len() - 4;
+            self.c.alu_rr(x::ADD, 8, S0, S1);
+            self.c.byte(0x41);
+            self.c.byte(0xFF);
+            self.c.byte(0xE2);
+            let jt_start = self.jt.len() as u32;
+            self.cjt.push((jt_start, span, ro_off, from, lea_disp_at, rel_idx));
+            let mut cs_edges = Vector::<u32>::new();
+            let mut cs_xs = Vector::<u64>::new();
+            let mut dx = Vector::<u32>::new();
+            for x in 0..span {
+                let e = es[x as usize];
+                if !self.cr.moves_needed(e) {
+                    self.jt.push((NONE, 0, from, b.edge_target(e)));
+                } else if e == d {
+                    dx.push(x);
+                    self.jt.push((NONE, 0, from, 0));
+                } else {
+                    let mut idx = cs_edges.len();
+                    for k in 0..cs_edges.len() {
+                        if cs_edges[k] == e {
+                            idx = k;
+                            break;
+                        }
+                    }
+                    if idx == cs_edges.len() {
+                        cs_edges.push(e);
+                    }
+                    cs_xs.push(x as u64 << 32 | idx as u64);
+                    self.jt.push((NONE, 0, from, 0));
+                }
+            }
+            let total = cs_edges.len() + ast::pick(ds.len() + dx.len() != 0, 1usize, 0);
+            let mut done: usize = 0;
+            if ds.len() + dx.len() != 0 {
+                let at = self.c.len();
+                for q in 0..ds.len() {
+                    self.c.land(ds[q], at);
+                }
+                for q in 0..dx.len() {
+                    self.jt[(jt_start + dx[q]) as usize] = (NONE, 0, from, JT_CODE | at);
+                }
+                done += 1;
+                gc::edge_jump(self, d, done < total);
+            }
+            for k in 0..cs_edges.len() {
+                let at = self.c.len();
+                for q in 0..cs_xs.len() {
+                    if (cs_xs[q] & 0xFFFFFFFF) as usize == k {
+                        let x = (cs_xs[q] >> 32) as u32;
+                        self.jt[(jt_start + x) as usize] = (NONE, 0, from, JT_CODE | at);
+                    }
+                }
+                done += 1;
+                gc::edge_jump(self, cs_edges[k], done < total);
+            }
+            return true;
+        }
         // lea r11, [rip + table]; movsxd r10, [r11 + 4*r10]; add r10, r11; jmp r10
         let mut zs = Vector::<u8>::new();
         zs.resize_default(4 * span as usize);
@@ -10639,6 +10722,11 @@ extend Gen {
             f.ats.push(((self.cr.rows[q] >> 32) as u32).min(body_n));
         }
         f.ats.extend_from_slice(&f.jto);
+        let cjt0 = f.ats.len();
+        for q in 0..self.cjt.len() {
+            f.ats.push(self.cjt[q].3);
+            f.ats.push(self.cjt[q].4);
+        }
         // Each loop that holds a call, in a block that is not rare: its first byte and the end of its last
         // such block of the body, for `line_fit`.
         let lp0 = f.ats.len();
@@ -10743,6 +10831,67 @@ extend Gen {
         for q in 0..f.jto.len() {
             f.jto[q] = f.ats[nr + self.cr.rows.len() + q];
         }
+        // Patch compact jump tables' `lea [rip + min_off]`, `movzx` width, and `.rodata` bytes before emitting code.
+        for ci in 0..self.cjt.len() {
+            let (jt_start, span, ro_off, _, _, rel_idx) = self.cjt[ci];
+            let movzx_at = f.ats[cjt0 + 2 * ci] as usize;
+            let lea_disp_at = f.ats[cjt0 + 2 * ci + 1] as usize;
+            let mut min_off = NONE;
+            let mut max_off = 0u32;
+            for x in 0..span as usize {
+                let to = f.jto[jt_start as usize + x];
+                if to < min_off {
+                    min_off = to;
+                }
+                if to > max_off {
+                    max_off = to;
+                }
+            }
+            let disp = ((min_off as i64 - (lea_disp_at as i64 + 4)) as i32) as u32;
+            self.c.b[lea_disp_at] = (disp & 0xFF) as u8;
+            self.c.b[lea_disp_at + 1] = (disp >> 8 & 0xFF) as u8;
+            self.c.b[lea_disp_at + 2] = (disp >> 16 & 0xFF) as u8;
+            self.c.b[lea_disp_at + 3] = (disp >> 24 & 0xFF) as u8;
+            let range = max_off - min_off;
+            if range <= 255 {
+                let ro = self.cr.obj().secs.index_mut(ob::S_RODATA as usize);
+                for x in 0..span as usize {
+                    ro.bytes[ro_off as usize + x] = (f.jto[jt_start as usize + x] - min_off) as u8;
+                }
+            } else if range <= 65535 {
+                // Upgrade 5-byte `movzx r10d, byte ptr [r11 + r10]` -> `movzx r10d, word ptr [r11 + 2*r10]`.
+                self.c.b[movzx_at] = 0x47;
+                self.c.b[movzx_at + 1] = 0x0F;
+                self.c.b[movzx_at + 2] = 0xB7;
+                self.c.b[movzx_at + 3] = 0x14;
+                self.c.b[movzx_at + 4] = 0x53;
+                let mut bs = Vector::<u8>::new();
+                for x in 0..span as usize {
+                    let v = f.jto[jt_start as usize + x] - min_off;
+                    bs.push((v & 0xFF) as u8);
+                    bs.push((v >> 8 & 0xFF) as u8);
+                }
+                let new_tk = self.cr.rodata_sym("__sc_tab.", &bs, 1);
+                self.cr.rels.index_mut(rel_idx as usize).sym = new_tk;
+            } else {
+                // Upgrade 5-byte `movzx` -> `mov r10d, dword ptr [r11 + 4*r10]; nop`.
+                self.c.b[movzx_at] = 0x47;
+                self.c.b[movzx_at + 1] = 0x8B;
+                self.c.b[movzx_at + 2] = 0x14;
+                self.c.b[movzx_at + 3] = 0x93;
+                self.c.b[movzx_at + 4] = 0x90;
+                let mut bs = Vector::<u8>::new();
+                for x in 0..span as usize {
+                    let v = f.jto[jt_start as usize + x] - min_off;
+                    bs.push((v & 0xFF) as u8);
+                    bs.push((v >> 8 & 0xFF) as u8);
+                    bs.push((v >> 16 & 0xFF) as u8);
+                    bs.push((v >> 24 & 0xFF) as u8);
+                }
+                let new_tk = self.cr.rodata_sym("__sc_tab.", &bs, 2);
+                self.cr.rels.index_mut(rel_idx as usize).sym = new_tk;
+            }
+        }
         let body_end = f.ats[f.ats.len() - 1];
         let framed_at = f.ats[f.ats.len() - 2];
         let framed_end = f.ats[f.ats.len() - 3];
@@ -10809,7 +10958,9 @@ extend Gen {
         // Each jump table entry: its target less the table's start.
         for q in 0..f.jto.len() {
             let (e, t, _, _) = self.jt[q];
-            o.reloc_part(ob::S_RODATA, x::R_PC32, e, k2, lead + f.jto[q] + e - t);
+            if e != NONE {
+                o.reloc_part(ob::S_RODATA, x::R_PC32, e, k2, lead + f.jto[q] + e - t);
+            }
         }
         if p.debug {
             let b = self.cr.b();

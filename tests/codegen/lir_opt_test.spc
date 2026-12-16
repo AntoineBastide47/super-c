@@ -29167,3 +29167,175 @@ b0(v0: i64, v1: i64):
     }
     assert(!has_icmp, "both RET_RANGE and RET_REL/RET_REL2 fold caller's comparisons");
 }
+
+// A loop with a `BLOCK_RARE` cold call (`@grow`) promotes both written (`len` at +8) and read-only
+// (`cap` at +16) scalar places into registers across the hot loop, writing back `len` before the cold
+// call and on loop exit, and reloading `cap` after the cold call. A non-rare call blocks promotion.
+@test
+fn a_loop_keeps_places_across_a_cold_call() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @grow fn global noinline
+sym @push_cold fn global noinline
+sym @push_hot fn global noinline
+sym @run_cold fn global
+sym @run_hot fn global
+fn @grow
+  sig (ptr) -> void
+  ref p0 24 noalias
+b0(v0: ptr):
+  v1 = load.i64 v0+16 align 3
+  v2 = iconst.i64 4
+  v3 = add.i64 v1, v2
+  store v3, v0+16 align 3
+  v4 = load.i64 v0+8 align 3
+  v5 = iconst.i64 100
+  v6 = add.i64 v4, v5
+  store v6, v0 align 3
+  ret
+fn @push_cold
+  sig (ptr, i64) -> void
+  ref p0 24 noalias
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jmp b1(v2)
+b1(v4: i64):
+  v5 = icmp.ult v4, v1
+  br v5, b2, b5
+b2:
+  v6 = load.i64 v0+8 align 3
+  v7 = load.i64 v0+16 align 3
+  v8 = icmp.eq v6, v7
+  br v8, b3, b4
+b3: cold unlikely
+  call @grow(v0) : (ptr) -> void
+  jmp b4
+b4:
+  v9 = load.i64 v0+8 align 3
+  v10 = add.i64 v9, v3
+  store v10, v0+8 align 3
+  v11 = add.i64 v4, v3
+  jmp b1(v11)
+b5:
+  ret
+fn @push_hot
+  sig (ptr, i64) -> void
+  ref p0 24 noalias
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jmp b1(v2)
+b1(v4: i64):
+  v5 = icmp.ult v4, v1
+  br v5, b2, b5
+b2:
+  v6 = load.i64 v0+8 align 3
+  v7 = load.i64 v0+16 align 3
+  v8 = icmp.eq v6, v7
+  br v8, b3, b4
+b3:
+  call @grow(v0) : (ptr) -> void
+  jmp b4
+b4:
+  v9 = load.i64 v0+8 align 3
+  v10 = add.i64 v9, v3
+  store v10, v0+8 align 3
+  v11 = add.i64 v4, v3
+  jmp b1(v11)
+b5:
+  ret
+fn @run_cold
+  sig (i64) -> i64
+  slot s0 size 24 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  v3 = iconst.i64 2
+  store v2, v1 align 3
+  store v2, v1+8 align 3
+  store v3, v1+16 align 3
+  call @push_cold(v1, v0) : (ptr, i64) -> void
+  v4 = load.i64 v1 align 3
+  v5 = load.i64 v1+8 align 3
+  v6 = load.i64 v1+16 align 3
+  v7 = add.i64 v4, v5
+  v8 = add.i64 v7, v6
+  ret v8
+fn @run_hot
+  sig (i64) -> i64
+  slot s0 size 24 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  v3 = iconst.i64 2
+  store v2, v1 align 3
+  store v2, v1+8 align 3
+  store v3, v1+16 align 3
+  call @push_hot(v1, v0) : (ptr, i64) -> void
+  v4 = load.i64 v1 align 3
+  v5 = load.i64 v1+8 align 3
+  v6 = load.i64 v1+16 align 3
+  v7 = add.i64 v4, v5
+  v8 = add.i64 v7, v6
+  ret v8
+)",
+    );
+    // Cold call: `push_cold` reloads `cap` (+16) only inside the cold block (after `@grow`) and holds both
+    // `len` (+8) and `cap` (+16) in registers across the hot loop body.
+    let s_cold = a.find_symbol("push_cold");
+    let bc = &a.bodies[a.syms[s_cold as usize].def as usize];
+    let mut hot_loads: u32 = 0;
+    let mut hot_stores: u32 = 0;
+    let mut cold_reloads: u32 = 0;
+    let mut cold_wbs: u32 = 0;
+    for k in 0..bc.blocks.len() {
+        let bk = bc.blocks[k];
+        let rare = (bk.flags & BLOCK_RARE) != 0;
+        let is_entry = k == 0;
+        // Count loads/stores in loop hot blocks vs cold blocks (skipping entry/exit blocks).
+        let te = bc.insts[(bk.start + bk.len - 1) as usize].op;
+        let is_exit = te == O_RET;
+        for i in bk.start..bk.start + bk.len {
+            let t = bc.insts[i as usize];
+            if t.op == O_LOAD {
+                if rare {
+                    cold_reloads += 1;
+                } else if !is_entry && !is_exit {
+                    hot_loads += 1;
+                }
+            } else if t.op == O_STORE {
+                if rare {
+                    cold_wbs += 1;
+                } else if !is_entry && !is_exit {
+                    hot_stores += 1;
+                }
+            }
+        }
+    }
+    assert(hot_loads == 0 && hot_stores == 0, "cold-call loop keeps len and cap in registers across hot blocks");
+    assert(cold_wbs >= 1 && cold_reloads >= 1, "cold block writes back len and reloads cap across @grow");
+    // Hot call: `push_hot` cannot promote across the non-rare call, so loads/stores remain in hot blocks.
+    let s_hot = a.find_symbol("push_hot");
+    let bh = &a.bodies[a.syms[s_hot as usize].def as usize];
+    let mut non_rare_mem: u32 = 0;
+    for k in 1..bh.blocks.len() {
+        let bk = bh.blocks[k];
+        if bc.blocks.len() > 0 && (bk.flags & BLOCK_RARE) == 0 && bh.insts[(bk.start + bk.len - 1) as usize].op != O_RET {
+            for i in bk.start..bk.start + bk.len {
+                let op = bh.insts[i as usize].op;
+                if op == O_LOAD || op == O_STORE {
+                    non_rare_mem += 1;
+                }
+            }
+        }
+    }
+    assert(non_rare_mem >= 2, "non-rare call keeps len/cap accesses in memory");
+    // Semantic equivalence across 0 iterations, no-grow (1, 2), single-grow (3), and multi-grow (11).
+    let cases: [](u64, u64) = [(0, 2), (1, 3), (2, 4), (3, 111), (11, 135)];
+    for tc in cases {
+        let args: []u64 = [tc.0];
+        same_result(&b, &a, "run_cold", args, tc.1);
+        same_result(&b, &a, "run_hot", args, tc.1);
+    }
+}

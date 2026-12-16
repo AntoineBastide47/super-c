@@ -329,7 +329,9 @@ pub(package) const fn switch_span(b: &Body, t: Inst, bits: u32, min: &mut u64, s
     } else {
         (slo ^ sb, shi - slo)
     };
-    if d >= TABLE_MAX as u64 || 2 * (d + 1) > 5 * n as u64 {
+    let dense = 2 * (d + 1) <= 5 * n as u64;
+    let compact_byte = b.insts.len() <= 240 && d < 256 && n >= 8 && 3 * (d + 1) <= 20 * n as u64;
+    if d >= TABLE_MAX as u64 || !dense && !compact_byte {
         return false;
     }
     *min = lo;

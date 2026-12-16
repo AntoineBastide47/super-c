@@ -738,6 +738,53 @@ const fn pairable_kind(m: u32) bool {
     return m == a::M_W || m == a::M_X || m == a::M_VS || m == a::M_VD || m == a::M_VQ;
 }
 
+// Whether a store in the 16 instructions before `last` in `out[seg_start..=last]` writes part of the
+// byte range `[lo, lo + pair_size)` off `rn`, without writing the exact same full range (`stp` / wide
+// `str`). Merging two `ldr`s into `ldp` across such a narrower store triggers a ~15-cycle partial
+// store-to-load forwarding stall on Apple Silicon and ARMv8 out-of-order cores.
+const fn peep_store_fwd_hazard(out: []u32, seg_start: usize, last: usize, rn: u32, lo: i32, pair_size: i32) bool {
+    let hi = lo + pair_size;
+    let mut k = last;
+    let mut budget: u32 = 16;
+    while k > seg_start && budget != 0 {
+        k -= 1;
+        budget -= 1;
+        let pw = out[k];
+        let (ok, pm, pload, _, prn, poff) = decode_ldst(pw);
+        if ok && !pload {
+            if prn == rn {
+                let psize = 1i32 << a::msize(pm) as i32;
+                if poff < hi && lo < poff + psize {
+                    return !(poff == lo && psize == pair_size);
+                }
+            }
+            continue;
+        }
+        let (sp_ok, sm, _, _, srn, soff) = decode_stp_signed(pw);
+        if sp_ok {
+            if srn == rn {
+                let ssize = 2 * (1i32 << a::msize(sm) as i32);
+                if soff < hi && lo < soff + ssize {
+                    return !(soff == lo && ssize == pair_size);
+                }
+            }
+            continue;
+        }
+        // Stop on calls (`bl`/`blr`) or any instruction that modifies the base register `rn`.
+        if (pw & 0xFC000000) == 0x94000000 || (pw & 0xFFFFFC1F) == 0xD63F0000 {
+            return false;
+        }
+        if rn == 31 {
+            if (pw & 0x7F80001F) == 0x1100001F || (pw & 0x7F80001F) == 0x5100001F {
+                return false;
+            }
+        } else if (pw & 31) == rn && (is_pure_gp_alu(pw) || ok && pload || (pw & 0x3BC00000) == 0x29400000) {
+            return false;
+        }
+    }
+    return false;
+}
+
 // Whether `w` is a pure register-only GP ALU instruction writing only GP register `rd < 31` (never SP,
 // never memory, never branches/traps).
 const fn is_pure_gp_alu(w: u32) bool {
@@ -783,6 +830,9 @@ const PF_TARGET: u8 = 1;
 const PF_PIN: u8 = 2;
 const PF_FIXUP: u8 = 4;
 const PF_NORET: u8 = 32;
+const PF_NO_LDP: u8 = 64;
+// A compact jump table entry targeting a code word offset rather than a block index (`Gen.cjt_ent`).
+const CJT_CODE: u32 = 0x80000000;
 
 /// The arm64 generator of one object.
 // Registers that any standard AAPCS64 call may clobber: x0..x17, x30, v0..v7, v8..v15 (upper 64 bits), v16..v31.
@@ -1082,6 +1132,15 @@ pub(package) struct Gen {
     track_pos: u32,
     // Volatile load/store code word ranges (`start << 32 | end`) pinned against post-ISel peephole.
     vol_ranges: Vector<u64>,
+    no_ldp: Vector<u32>,
+    // Compact 1-byte rodata offset jump tables (`jump_table` -> `finish_in`):
+    // `cjt_hdr`: `(adr_w << 32 | ro_off)`, `cjt_meta`: `(ent_start << 32 | span)`,
+    // `cjt_ent`: block index or `CJT_CODE | stub_w`.
+    cjt_hdr: Vector<u64>,
+    cjt_meta: Vector<u64>,
+    cjt_ent: Vector<u32>,
+    // A compact 1-byte jump table overflowed 255 words: retry once with inline `b` tables.
+    wide_jt: bool,
     // Indices into `cr.rels` of non-returning `BL` relocations (panics, dead-end calls) ignored by IPRA.
     noret_rels: Vector<u32>,
     // Returning `const_call` relocations: `(rel_idx << 32 | callee_pkg_sym)` and arg-register clobber mask.
@@ -4350,6 +4409,10 @@ extend Gen {
         fill(&mut self.zin, b.blocks.len(), 0);
         self.code.truncate(0);
         self.vol_ranges.truncate(0);
+        self.no_ldp.truncate(0);
+        self.cjt_hdr.truncate(0);
+        self.cjt_meta.truncate(0);
+        self.cjt_ent.truncate(0);
         self.noret_rels.truncate(0);
         self.const_rels.truncate(0);
         self.const_argm.truncate(0);
@@ -4420,10 +4483,20 @@ extend Gen {
         if unsafe (*self.cr.pkg).tail {
             self.mir_opt();
         }
+        let was_wide = self.wide_jt;
         if self.finish(s) {
             return true;
         }
-        if self.cr.err.len() != 0 || self.far {
+        if self.cr.err.len() != 0 {
+            return false;
+        }
+        if self.wide_jt && !was_wide {
+            self.cr.again = true;
+            let ok = self.func_once(s, local);
+            self.wide_jt = false;
+            return ok;
+        }
+        if self.far {
             return false;
         }
         // A conditional branch out of range: once more, every one of them over a `B`.
@@ -6810,6 +6883,128 @@ extend Gen {
         return true;
     }
 
+    // Whether a recent store (within 16 instructions, hopping up to 4 single-predecessor or hot loop-latch
+    // blocks) wrote part of `[lo, lo + pair_size)` off `addr`, without writing the exact same full range
+    // (`stp` / wide store). Suppressing `ldp` avoids partial store-to-load forwarding stalls.
+    const fn store_fwd_hazard(self: &Self, i: u32, addr: Value, lo: i64, pair_size: i64) bool {
+        let b = self.cr.b();
+        let hi = lo + pair_size;
+        let half = pair_size / 2;
+        let start_bi = self.cr.lv.def_blk[i as usize];
+        let mut bi = start_bi;
+        let mut cur = i;
+        let mut stop_at = b.blocks[bi as usize].start;
+        let mut wrapped = false;
+        let mut budget: u32 = 16;
+        for _ in 0..4u32 {
+            let bk = b.blocks[bi as usize];
+            while cur > stop_at {
+                cur -= 1;
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                let s = b.insts[cur as usize];
+                if s.op == O_STORE {
+                    if s.a == addr {
+                        let slo = (s.c as i32) as i64;
+                        let ssz = type_bytes(self.cr.vt(s.b), self.cr.ptr) as i64;
+                        if slo < hi && lo < slo + ssz {
+                            if slo == lo && ssz == pair_size {
+                                return false;
+                            }
+                            // An adjacent store covering the other half pairs into an exact `stp` of `[lo, hi)`.
+                            if ssz == half && (slo == lo || slo == lo + half) {
+                                let want = ast::pick(slo == lo, lo + half, lo);
+                                let mut exact_pair = false;
+                                if cur > bk.start {
+                                    let p = b.insts[(cur - 1) as usize];
+                                    if p.op == O_STORE && p.a == addr && (p.c as i32) as i64 == want && type_bytes(
+                                        self.cr.vt(p.b),
+                                        self.cr.ptr,
+                                    ) as i64 == half {
+                                        exact_pair = true;
+                                    }
+                                }
+                                if !exact_pair && cur + 1 < bk.start + bk.len {
+                                    let n = b.insts[(cur + 1) as usize];
+                                    if n.op == O_STORE && n.a == addr && (n.c as i32) as i64 == want && type_bytes(
+                                        self.cr.vt(n.b),
+                                        self.cr.ptr,
+                                    ) as i64 == half {
+                                        exact_pair = true;
+                                    }
+                                }
+                                if exact_pair {
+                                    return false;
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                    continue;
+                }
+                if s.op == O_CALL || s.op == O_CALLIND || s.op == O_MEMCPY || s.op == O_MEMSET || s.op == O_ASM || s.op == O_FENCE {
+                    return false;
+                }
+            }
+            if wrapped || budget == 0 || (bi + 1) as usize >= self.cr.lv.pat.len() {
+                return false;
+            }
+            let p0 = self.cr.lv.pat[bi as usize];
+            let p1 = self.cr.lv.pat[(bi + 1) as usize];
+            let mut prev = NONE;
+            if p1 - p0 == 1 {
+                prev = self.cr.lv.preds[p0 as usize];
+            } else if bi as usize < self.cr.lv.inner.len() && self.cr.lv.inner[bi as usize] == bi {
+                // Loop header: follow a unique hot in-loop latch predecessor.
+                let mut nl: u32 = 0;
+                for q in p0..p1 {
+                    let pr = self.cr.lv.preds[q as usize];
+                    if (b.blocks[pr as usize].flags & BLOCK_RARE) != 0 {
+                        continue;
+                    }
+                    let mut l = self.cr.lv.inner[pr as usize];
+                    let mut inside = false;
+                    for _ in 0..b.blocks.len() {
+                        if l == NONE {
+                            break;
+                        }
+                        if l == bi {
+                            inside = true;
+                            break;
+                        }
+                        l = self.cr.lv.parent[l as usize];
+                    }
+                    if inside {
+                        prev = pr;
+                        nl += 1;
+                    }
+                }
+                if nl != 1 {
+                    prev = NONE;
+                }
+            }
+            if prev == NONE {
+                return false;
+            }
+            bi = prev;
+            let pbk = b.blocks[bi as usize];
+            cur = if pbk.len != 0 {
+                pbk.start + pbk.len - 1
+            } else {
+                pbk.start
+            };
+            if bi == start_bi {
+                wrapped = true;
+                stop_at = i + 1;
+            } else {
+                stop_at = pbk.start;
+            }
+        }
+        return false;
+    }
+
     // A matching access within eight instructions: one of the same access kind (`mkind`: an `i64` and a
     // `ptr` pair), the bytes after or before through the same address value. Crossing memory or control
     // flow is forbidden; a store's source must already exist where the pair executes. A load passes the
@@ -7101,7 +7296,17 @@ extend Gen {
                 return true;
             }
         }
-        let partner = self.pair_next(i);
+        let mut partner = self.pair_next(i);
+        let mut no_pair = false;
+        if partner != NONE {
+            let u = self.cr.b().insts[partner as usize];
+            let size = type_bytes(ty, self.cr.ptr) as i64;
+            let lo = (t.c as i32).min(u.c as i32) as i64;
+            if self.store_fwd_hazard(i, t.a, lo, 2 * size) {
+                partner = NONE;
+                no_pair = true;
+            }
+        }
         if partner != NONE {
             let (base, off) = self.addr(t.a, t.c as i32);
             let size = type_bytes(ty, self.cr.ptr) as i64;
@@ -7162,6 +7367,9 @@ extend Gen {
         if in_vreg(ty) {
             let rd = self.vec_def(i);
             self.mem(mkind(ty, true), true, rd, base, off);
+            if no_pair && self.code.len() != 0 {
+                self.no_ldp.push((self.code.len() - 1) as u32);
+            }
             return true;
         }
         if in_mem(ty) {
@@ -7174,6 +7382,9 @@ extend Gen {
         }
         let rd = self.def_step(i);
         self.mem(mkind(ty, true), true, rd, base, off);
+        if no_pair && self.code.len() != 0 {
+            self.no_ldp.push((self.code.len() - 1) as u32);
+        }
         self.cr.va.index_mut(i as usize).clean = !is_v(ty) && type_bits(ty, self.cr.ptr) < 64;
         return true;
     }
@@ -9278,6 +9489,82 @@ extend Gen {
             self.emit(a::cmp_imm(bits == 64, ix, span - 1));
             self.to_default(a::bcond(a::HI, 0), gc::BTest { kind: T_CC, cc: a::HI, reg: 0 }, d, &mut ds);
         }
+        // Compact 1-byte rodata offset table for medium/large spans in small-to-medium functions:
+        // replaces `span` inline trampoline `b` words with `span` bytes in `.rodata` and a direct `br x16`.
+        if !self.wide_jt && !self.far && span >= 16 && span <= 256 && b.insts.len() <= 240 {
+            let mut zs = Vector::<u8>::new();
+            zs.resize_default(span as usize);
+            let tk = self.cr.rodata_sym("__sc_tab.", &zs, 0);
+            let ro_off = self.cr.obj().syms[tk as usize].off as u32;
+            let ext: u32 = ast::pick(bits == 64, 3, 2);
+            self.reloc(a::R_PAGE21, tk, 0);
+            self.emit(a::adr(true, a::IP0, 0));
+            self.reloc(a::R_PAGEOFF12, tk, 0);
+            self.emit(a::add_imm(true, a::IP0, a::IP0, 0));
+            self.emit(a::ldst_ext(a::M_B, true, a::IP1, a::IP0, ix, false, ext));
+            let adr_w = self.code.len() as u32;
+            self.emit(a::adr(false, a::IP0, 0));
+            self.emit(a::addsub_ext(true, 0, false, a::IP0, a::IP0, a::IP1, 2, 2));
+            self.emit(0xD61F0000u32 | a::IP0 << 5);
+            let ent_start = self.cjt_ent.len() as u32;
+            self.cjt_hdr.push(adr_w as u64 << 32 | ro_off as u64);
+            self.cjt_meta.push(ent_start as u64 << 32 | span as u64);
+            let mut cs_edges = Vector::<u32>::new();
+            let mut cs_xs = Vector::<u64>::new();
+            let mut dx = Vector::<u32>::new();
+            for x in 0..span {
+                let e = es[x as usize];
+                if !self.cr.moves_needed(e) {
+                    self.cr.join_note(b.edge_target(e));
+                    self.cjt_ent.push(b.edge_target(e));
+                } else if e == d {
+                    dx.push(x);
+                    self.cjt_ent.push(0);
+                } else {
+                    let mut idx = cs_edges.len();
+                    for k in 0..cs_edges.len() {
+                        if cs_edges[k] == e {
+                            idx = k;
+                            break;
+                        }
+                    }
+                    if idx == cs_edges.len() {
+                        cs_edges.push(e);
+                    }
+                    cs_xs.push(x as u64 << 32 | idx as u64);
+                    self.cjt_ent.push(0);
+                }
+            }
+            let total = cs_edges.len() + ast::pick(ds.len() + dx.len() != 0, 1usize, 0);
+            let mut done: usize = 0;
+            if ds.len() + dx.len() != 0 {
+                let at = self.code.len() as u32;
+                self.landed = at;
+                self.reset_track();
+                for q in 0..ds.len() {
+                    self.here(ds[q]);
+                }
+                for q in 0..dx.len() {
+                    self.cjt_ent[(ent_start + dx[q]) as usize] = CJT_CODE | at;
+                }
+                done += 1;
+                gc::edge_jump(self, d, done < total);
+            }
+            for k in 0..cs_edges.len() {
+                let at = self.code.len() as u32;
+                self.landed = at;
+                self.reset_track();
+                for q in 0..cs_xs.len() {
+                    if (cs_xs[q] & 0xFFFFFFFF) as usize == k {
+                        let x = (cs_xs[q] >> 32) as u32;
+                        self.cjt_ent[(ent_start + x) as usize] = CJT_CODE | at;
+                    }
+                }
+                done += 1;
+                gc::edge_jump(self, cs_edges[k], done < total);
+            }
+            return true;
+        }
         // ADR x16 to the table, three words on; x16 += the index * 4 (UXTW or UXTX); BR x16.
         self.emit(a::adr(false, a::IP0, 12));
         self.emit(a::addsub_ext(true, 0, false, a::IP0, a::IP0, ix, 2 | (bits == 64) as u32, 2));
@@ -9748,6 +10035,30 @@ extend Gen {
                 j += 1;
             }
         }
+        for q in 0..self.no_ldp.len() {
+            let w = self.no_ldp[q] as usize;
+            if w < n {
+                self.p_flags[w] |= PF_NO_LDP;
+            }
+        }
+        for q in 0..self.cjt_hdr.len() {
+            let aw = (self.cjt_hdr[q] >> 32) as usize;
+            if aw < n {
+                self.p_flags[aw] |= PF_PIN | PF_FIXUP;
+            }
+            if aw + 1 < n {
+                self.p_flags[aw + 1] |= PF_PIN;
+            }
+        }
+        for q in 0..self.cjt_ent.len() {
+            let e = self.cjt_ent[q];
+            if (e & CJT_CODE) != 0 {
+                let tw = (e & ~CJT_CODE) as usize;
+                if tw < n {
+                    self.p_flags[tw] |= PF_TARGET;
+                }
+            }
+        }
         // Scan already-patched internal PC-relative branches and `adr` instructions so their targets
         // act as segment barriers and their displacements are repatched accurately after compaction.
         for i in 0..n {
@@ -9825,7 +10136,7 @@ extend Gen {
                 let (ld_ok, m2, load2, r2, rn2, off2) = decode_ldst(w);
 
                 // (b) Load-after-store forwarding from immediately preceding `str` or `stp`.
-                if ld_ok && load2 && self.p_out.len() > seg_start && self.p_pin[self.p_out.len() - 1] == 0 {
+                if ld_ok && load2 && self.p_out.len() > seg_start && (self.p_pin[self.p_out.len() - 1] & 1) == 0 {
                     let prev = self.p_out[self.p_out.len() - 1];
                     let mut fwd_hit = false;
                     let mut src_r: u32 = 0;
@@ -9914,7 +10225,7 @@ extend Gen {
                 }
 
                 // (b2) Pair load-after-store forwarding from immediately preceding `stp` (`stp r1, r2, [rn, #off]; ldp d1, d2, [rn, #off]`).
-                if !ld_ok && self.p_out.len() > seg_start && self.p_pin[self.p_out.len() - 1] == 0 && (w & 0x3BC00000) == 0x29400000 {
+                if !ld_ok && self.p_out.len() > seg_start && (self.p_pin[self.p_out.len() - 1] & 1) == 0 && (w & 0x3BC00000) == 0x29400000 {
                     let prev = self.p_out[self.p_out.len() - 1];
                     let (sp_ok, sm, srt1, srt2, srn, soff) = decode_stp_signed(prev);
                     if sp_ok && prev >> 30 == w >> 30 && (prev & 0x04000000) == (w & 0x04000000) && (w >> 5 & 31) == srn {
@@ -9982,11 +10293,18 @@ extend Gen {
                     let scale = 1i32 << a::msize(m2) as i32;
                     let last = self.p_out.len() - 1;
                     let mut paired = false;
-                    if self.p_pin[last] == 0 {
+                    if (self.p_pin[last] & 1) == 0 {
                         let (p_ok, m1, load1, r1, rn1, off1) = decode_ldst(self.p_out[last]);
                         if p_ok && m1 == m2 && load1 == load2 && rn1 == rn2 && (off2 == off1 + scale || off2 == off1 - scale) {
                             let lo = ast::pick(off1 < off2, off1, off2);
-                            let load_ok = !load1 || r1 != r2 && (m1 >= a::M_VB || r1 != rn1 && r1 < 31 && r2 < 31);
+                            let load_ok = !load1 || (self.p_pin[last] & 2) == 0 && (fl & PF_NO_LDP) == 0 && r1 != r2 && (m1 >= a::M_VB || r1 != rn1 && r1 < 31 && r2 < 31) && !peep_store_fwd_hazard(
+                                &self.p_out,
+                                seg_start,
+                                last,
+                                rn1,
+                                lo,
+                                2 * scale,
+                            );
                             if load_ok && lo % scale == 0 && lo >= -64 * scale && lo <= 63 * scale {
                                 let (rt1, rt2) = if off1 < off2 {
                                     (r1, r2)
@@ -10007,7 +10325,7 @@ extend Gen {
                     }
                     // Also pair two stores separated by a single pure GP ALU instruction that writes
                     // neither the base nor the first store's GP source register.
-                    if !paired && !load2 && self.p_out.len() >= seg_start + 2 && self.p_pin[last] == 0 && self.p_pin[last - 1] == 0 {
+                    if !paired && !load2 && self.p_out.len() >= seg_start + 2 && (self.p_pin[last] & 1) == 0 && (self.p_pin[last - 1] & 1) == 0 {
                         let mid = self.p_out[last];
                         if is_pure_gp_alu(mid) {
                             let (p_ok, m1, load1, r1, rn1, off1) = decode_ldst(self.p_out[last - 1]);
@@ -10042,7 +10360,7 @@ extend Gen {
                 }
 
                 // (c2) Dead `mov rB, rA` immediately overwritten by `w` without reading `rB`.
-                if self.p_out.len() > seg_start && self.p_pin[self.p_out.len() - 1] == 0 {
+                if self.p_out.len() > seg_start && (self.p_pin[self.p_out.len() - 1] & 1) == 0 {
                     let last = self.p_out.len() - 1;
                     let prev = self.p_out[last];
                     if (prev & 0x7FE0FFE0) == 0x2A0003E0 {
@@ -10064,7 +10382,7 @@ extend Gen {
 
             self.p_remap[i] = self.p_out.len() as u32;
             self.p_out.push(w);
-            self.p_pin.push(ast::pick(pinned, 1u8, 0u8));
+            self.p_pin.push(ast::pick(pinned, 1u8, 0u8) | ast::pick((fl & PF_NO_LDP) != 0, 2u8, 0u8));
             self.p_src.push(i as u32);
             if (w & 0x1C000000) == 0x14000000 {
                 tr.reset();
@@ -10165,6 +10483,30 @@ extend Gen {
                 j += 1;
             }
         }
+        for q in 0..self.no_ldp.len() {
+            let w = self.no_ldp[q] as usize;
+            if w < n {
+                self.p_flags[w] |= PF_NO_LDP;
+            }
+        }
+        for q in 0..self.cjt_hdr.len() {
+            let aw = (self.cjt_hdr[q] >> 32) as usize;
+            if aw < n {
+                self.p_flags[aw] |= PF_PIN | PF_FIXUP;
+            }
+            if aw + 1 < n {
+                self.p_flags[aw + 1] |= PF_PIN;
+            }
+        }
+        for q in 0..self.cjt_ent.len() {
+            let e = self.cjt_ent[q];
+            if (e & CJT_CODE) != 0 {
+                let tw = (e & ~CJT_CODE) as usize;
+                if tw < n {
+                    self.p_flags[tw] |= PF_TARGET;
+                }
+            }
+        }
         for i in 0..n {
             let fl = self.p_flags[i];
             if (fl & PF_FIXUP) != 0 {
@@ -10263,7 +10605,9 @@ extend Gen {
             0i32
         };
         self.mir_buf.used_fp_frame = false;
-        self.cleanup_branches();
+        if self.cjt_hdr.len() == 0 {
+            self.cleanup_branches();
+        }
         n = self.code.len();
         if n < 2 {
             return;
@@ -10306,18 +10650,20 @@ extend Gen {
             self.apply_code_remap(n);
         }
         self.fold_pageoff();
-        self.outline_tick_stubs();
-        self.outline_cold_seqs();
-        self.relocate_tick_blocks();
-        self.cleanup_branches();
-        if self.reorder_blocks() {
+        if self.cjt_hdr.len() == 0 {
+            self.outline_tick_stubs();
+            self.outline_cold_seqs();
+            self.relocate_tick_blocks();
             self.cleanup_branches();
-        }
-        if self.rotate_latches() {
-            self.cleanup_branches();
-        }
-        if self.merge_tails() {
-            self.cleanup_branches();
+            if self.reorder_blocks() {
+                self.cleanup_branches();
+            }
+            if self.rotate_latches() {
+                self.cleanup_branches();
+            }
+            if self.merge_tails() {
+                self.cleanup_branches();
+            }
         }
     }
 
@@ -12824,6 +13170,30 @@ extend Gen {
                 };
                 self.vol_ranges[q] = nlo << 32 | nhi;
             }
+            for q in 0..self.no_ldp.len() {
+                let ow = self.no_ldp[q] as usize;
+                self.no_ldp[q] = if ow <= n {
+                    self.p_remap[ow]
+                } else {
+                    new_n as u32
+                };
+            }
+            for q in 0..self.cjt_hdr.len() {
+                let h = self.cjt_hdr[q];
+                let ow = (h >> 32) as usize;
+                if ow <= n {
+                    self.cjt_hdr[q] = self.p_remap[ow] as u64 << 32 | h & 0xFFFFFFFF;
+                }
+            }
+            for q in 0..self.cjt_ent.len() {
+                let e = self.cjt_ent[q];
+                if (e & CJT_CODE) != 0 {
+                    let ow = (e & ~CJT_CODE) as usize;
+                    if ow <= n {
+                        self.cjt_ent[q] = CJT_CODE | self.p_remap[ow];
+                    }
+                }
+            }
             let mut nr: usize = 0;
             for q in 0..self.cr.rows.len() {
                 let r = self.cr.rows[q];
@@ -13185,7 +13555,7 @@ extend Gen {
         // warm prefix uses a strict prefix of the function's CSR pairs.
         let mut per_csr_sw = false;
         let mut per_csr_plan = mir::analyze_per_csr_shrink(self.code[0..0], 0, 0);
-        if p_fin.tail && !sw && !leaf && !self.pm && np >= 2 && self.cr.canary < 0 && self.dit < 0 && self.cr.max_align <= 16 && (self.cr.opf & (lv::OP_RETADDR | lv::OP_VASTART | lv::OP_ASM)) == 0 && !self.stub && self.cr.copy_k == 0 && self.cr.tails.len() == 0 && self.code.len() as u32 == body_n {
+        if self.cjt_hdr.len() == 0 && p_fin.tail && !sw && !leaf && !self.pm && np >= 2 && self.cr.canary < 0 && self.dit < 0 && self.cr.max_align <= 16 && (self.cr.opf & (lv::OP_RETADDR | lv::OP_VASTART | lv::OP_ASM)) == 0 && !self.stub && self.cr.copy_k == 0 && self.cr.tails.len() == 0 && self.code.len() as u32 == body_n {
             let (ok_p, split_ra, plan_p) = self.choose_per_csr_split(body_n, thru);
             if ok_p {
                 per_csr_sw = true;
@@ -13249,7 +13619,7 @@ extend Gen {
         // is itself an unconditional `b ra`, drop it so warm code falls straight into the prologue.
         let mut inlined_pro = false;
         let mut ins_ra = ra;
-        if (sw || per_csr_sw) && ra > 0 && ra < body_n && self.code.len() as u32 == body_n && self.cr.canary < 0 && self.dit < 0 && p_fin.tail && !p_fin.debug {
+        if self.cjt_hdr.len() == 0 && (sw || per_csr_sw) && ra > 0 && ra < body_n && self.code.len() as u32 == body_n && self.cr.canary < 0 && self.dit < 0 && p_fin.tail && !p_fin.debug {
             let in_pro_len = if csr_sw || per_csr_sw {
                 pro_csr.len()
             } else {
@@ -13369,7 +13739,7 @@ extend Gen {
         // Place the shared epilogue ahead of a trailing rare/cold block suffix when the last warm word is an
         // unconditional branch to the epilogue: eliminates the hot `b epilogue` over cold trap blocks.
         let mut epi_target = body_n;
-        if used && !popped && !lone && epi.len() > 1 && epi_out_sym == NONE && self.cr.canary < 0 && self.dit < 0 && !self.pm && self.cr.tails.len() == 0 && self.code.len() as u32 == body_n {
+        if self.cjt_hdr.len() == 0 && used && !popped && !lone && epi.len() > 1 && epi_out_sym == NONE && self.cr.canary < 0 && self.dit < 0 && !self.pm && self.cr.tails.len() == 0 && self.code.len() as u32 == body_n {
             let mut m = self.cr.lv.order.len();
             while m > 0 && self.cr.lv.rare[self.cr.lv.order[m - 1] as usize] {
                 m -= 1;
@@ -13571,6 +13941,118 @@ extend Gen {
             }
             self.code[w as usize] = a::repatch(self.code[w as usize], off as i32);
         }
+        // Patch compact 1-byte rodata offset jump tables; retry once with inline `b` tables on range overflow.
+        for ci in 0..self.cjt_hdr.len() {
+            let adr_w = (self.cjt_hdr[ci] >> 32) as u32;
+            let ro_off = self.cjt_hdr[ci] as u32;
+            let ent_start = (self.cjt_meta[ci] >> 32) as usize;
+            let span = self.cjt_meta[ci] as usize;
+            let mut resolved = Vector::<u32>::new();
+            let mut min_w = NONE;
+            let mut max_w = 0u32;
+            for x in 0..span {
+                let raw = self.cjt_ent[ent_start + x];
+                let mut to = if (raw & CJT_CODE) != 0 {
+                    raw & ~CJT_CODE
+                } else {
+                    self.cr.blk_at[raw as usize]
+                };
+                for _ in 0..8 {
+                    switch thru.get(&to) {
+                        Some(nx) => {
+                            to = *nx;
+                        },
+                        None => {
+                            break;
+                        },
+                    }
+                }
+                if to > body_n {
+                    to = body_n;
+                }
+                if (sw || per_csr_sw) && adr_w < ra && to >= ra {
+                    let base = body_n + elen;
+                    to = if to >= body_n || epi_target != body_n && to == epi_target {
+                        if wret == NONE {
+                            wret = base + stubs.len() as u32;
+                            if csr_sw || per_csr_sw {
+                                stubs.extend_copy(epi_warm);
+                            } else {
+                                stubs.push(a::RET);
+                            }
+                        }
+                        wret
+                    } else if inlined_pro && to == ra {
+                        ins_ra
+                    } else {
+                        switch enter.get(&to) {
+                            Some(nx) => *nx,
+                            None => {
+                                let at = base + stubs.len() as u32;
+                                if csr_sw || per_csr_sw {
+                                    stubs.extend_copy(pro_csr);
+                                } else {
+                                    stubs.extend_copy(pro);
+                                }
+                                let bw = base + stubs.len() as u32;
+                                stubs.push(a::b(((to as i64 - bw as i64) * 4) as i32));
+                                enter.insert(to, at);
+                                at
+                            },
+                        }
+                    };
+                } else if sw && adr_w >= ra && to >= body_n && !used && epi_target == body_n {
+                    if fret == NONE {
+                        fret = body_n + elen + stubs.len() as u32;
+                        stubs.extend_copy(epi);
+                    }
+                    to = fret;
+                } else if (sw || per_csr_sw) && adr_w >= ra && to < ra {
+                    let base = body_n + elen;
+                    to = (switch leave.get(&to) {
+                        Some(nx) => *nx,
+                        None => {
+                            let at = base + stubs.len() as u32;
+                            if per_csr_sw {
+                                per_csr_plan.emit_fp_cold_restore(stubs);
+                            } else if csr_sw {
+                                for j2 in 0..np {
+                                    let (m, r) = pair_at(xs, vs, j2);
+                                    stubs.push(a::ldstp(m, true, 2, r + 1, r, a::FP, -(16 * (j2 + 1) as i32)));
+                                }
+                                stubs.push(a::ldstp(a::M_X, true, 2, a::FP, a::LR, a::FP, 0));
+                            } else {
+                                for e in 0..epi.len() - 1 {
+                                    stubs.push(epi[e]);
+                                }
+                            }
+                            let bw = base + stubs.len() as u32;
+                            stubs.push(a::b(((to as i64 - bw as i64) * 4) as i32));
+                            leave.insert(to, at);
+                            at
+                        },
+                    });
+                }
+                if to < min_w {
+                    min_w = to;
+                }
+                if to > max_w {
+                    max_w = to;
+                }
+                resolved.push(to);
+            }
+            let adr_off = (min_w as i64 - adr_w as i64) * 4;
+            if max_w - min_w > 255 || adr_off < -(1i64 << 20) || adr_off >= 1i64 << 20 {
+                self.wide_jt = true;
+                return false;
+            }
+            self.code[adr_w as usize] = a::adr(false, a::IP0, adr_off as i32);
+            let o_cjt = self.cr.obj();
+            let ro = o_cjt.secs.index_mut(ob::S_RODATA as usize);
+            for x in 0..span {
+                ro.bytes[ro_off as usize + x] = (resolved[x] - min_w) as u8;
+            }
+        }
         for q in 0..self.cr.epi.len() {
             let w = self.cr.epi[q];
             let is_uncond = (self.code[w as usize] & 0xFC000000) == 0x14000000;
@@ -13617,7 +14099,7 @@ extend Gen {
             reached = reached || self.cr.blk_at[(self.cr.fix[q] as u32) as usize] >= body_n;
         }
         let mut epi_tail_os = NONE;
-        if !sw && nt != 0 && !reached && self.cr.epi.len() == 0 && self.code.len() as u32 == body_n && (self.cr.tails[nt - 1] >> 32) as u32 + 1 == body_n {
+        if self.cjt_hdr.len() == 0 && !sw && nt != 0 && !reached && self.cr.epi.len() == 0 && self.code.len() as u32 == body_n && (self.cr.tails[nt - 1] >> 32) as u32 + 1 == body_n {
             let os = self.cr.tails[nt - 1] as u32;
             epi_tail_os = os;
             let _ = self.cr.tails.pop();

@@ -725,7 +725,7 @@ extend Run {
         }
         // The places loops keep in registers, before the loop transforms: a final value then takes a sum
         // that went through memory.
-        if sc.o.promote_places(p, b) {
+        if sc.o.promote_places(p, b, false) {
             let _ = sc.o.run(p, b, true);
         }
         // A body callers may inline keeps its form before the loop transforms and the packing: when those
@@ -835,6 +835,12 @@ extend Run {
         if let Some(x) = own_loops {
             r.pools.loops.give(sc.o.swap_loops(x));
         }
+        // Hoist ready FP div/sqrt dependency chains before SLP so independent pairs sit adjacent
+        // for `fdiv_seeds` packing without intermediate scalar uses blocking vectorization.
+        let has_fdiv = (bu.vector != 0 || bu.peel != 0 || bu.partial != 0) && sc.o.has_fdiv_sqrt(b);
+        if has_fdiv && schedule_fp_chains(b, p.ptr_bytes) {
+            sc.o.forget();
+        }
         // Then the packing of straight-line values into vectors, on the loops' final shape.
         if bu.vector != 0 {
             let form = sc.o.slp(p, b);
@@ -859,7 +865,7 @@ extend Run {
             sc.o.forget();
         }
         // Once the walks forwarded the loads of the allocations' blocks; the run folds their null tests.
-        let placed = sc.o.promote_places(p, b);
+        let placed = sc.o.promote_places(p, b, true);
         // Where the backend computes them in registers: arm64 every vector; x86-64 up to 32 bytes (one
         // `pmax` where it has one, else a `pcmpgt` mask, as the select).
         let vector = p.cpu_of(b).vector;
@@ -901,6 +907,9 @@ extend Run {
             so.forget();
         }
         let _ = param_twins(b, p.ptr_bytes);
+        if has_fdiv && schedule_fp_chains(b, p.ptr_bytes) {
+            sc.o.forget();
+        }
         sc.o.estimate(p, b);
         if r.print.len() != 0 {
             r.print_body(p, j, b);
@@ -2428,4 +2437,443 @@ fn record_kept_bounds(p: &Package, fn_name: str, b: &Body, out: &mut Vector<optr
             },
         );
     }
+}
+
+const fn fsched_pure_notrap(op: u8) bool {
+    if op >= O_ICONST && op <= O_INTTOPTR || op == O_PTRADD || op == O_SELECT || op == O_FMA || op == O_MULHU || op == O_MULHS || op == O_BSWAP || op == O_BITREV || op >= O_CLZ && op <= O_POPCNT || op == O_SPLAT || op == O_VCMP || op == O_VSEL || op == O_VUNZIP || op == O_HTOF || op == O_FTOH || op == O_FSQRT || op == O_VZIPLO || op == O_VZIPHI || op == O_VEXTRACT || op == O_VINSERT || op == O_VSUMW || op == O_VMULW || op == O_VDOT || op == O_SECRET || op == O_PUBLIC {
+        return op != O_SYMADDR && !(op >= O_SDIV && op <= O_UREM);
+    }
+    return false;
+}
+
+const fn fsched_remap_val(v: Value, base: u32, end: u32, inv: []u32) Value {
+    if v == VNONE || (v & VPARAM) != 0 {
+        return v;
+    }
+    let fl = v & VFLAG;
+    let raw = v & ~VFLAG;
+    if raw >= base && raw < end {
+        return fl | base + inv[(raw - base) as usize];
+    }
+    return v;
+}
+
+// Greedy critical-path list scheduler for blocks containing multiple `O_FDIV`/`O_FSQRT` chains:
+// hoists ready head chains (divisions, square roots, and their transitive in-block producers) ahead
+// of non-head updates while capping non-head live values at `CAP = 6`, using exact same-base
+// non-overlapping load/store offsets so later chains can overlap earlier updates on both ARM64 and x86-64.
+fn schedule_fp_chains(b: &mut Body, ptr: u32) bool {
+    const FSCHED_CAP: usize = 6;
+    const FSCHED_EXP_CAP: usize = 10;
+    const FSCHED_MAX: usize = 1024;
+    let mut any_changed = false;
+    let mut edges = Vector::<u32>::new();
+    for bi in 0..b.blocks.len() {
+        let bk = b.blocks[bi];
+        if bk.len <= 6 {
+            continue;
+        }
+        let n = bk.len as usize - 1;
+        if n > FSCHED_MAX {
+            continue;
+        }
+        let base = bk.start;
+        let end = base + n as u32;
+        let mut exp_cnt: u32 = 0;
+        for k in 0..n {
+            let op = b.insts[base as usize + k].op;
+            if op == O_FDIV || op == O_FSQRT {
+                exp_cnt += 1;
+            }
+        }
+        if exp_cnt < 2 {
+            continue;
+        }
+        // Build flat adjacency lists for data + memory/barrier dependencies.
+        let mut p_head = Vector::<u32>::new();
+        let mut p_to = Vector::<u32>::new();
+        let mut p_next = Vector::<u32>::new();
+        let mut s_head = Vector::<u32>::new();
+        let mut s_to = Vector::<u32>::new();
+        let mut s_next = Vector::<u32>::new();
+        let mut u_head = Vector::<u32>::new();
+        let mut u_to = Vector::<u32>::new();
+        let mut u_next = Vector::<u32>::new();
+        let mut npred = Vector::<u32>::new();
+        let mut used_in = Vector::<u32>::new();
+        let mut seen = Vector::<u32>::new();
+        fill(&mut p_head, n, NONE);
+        fill(&mut s_head, n, NONE);
+        fill(&mut u_head, n, NONE);
+        fill(&mut npred, n, 0u32);
+        fill(&mut used_in, n, 0u32);
+        fill(&mut seen, n, NONE);
+        let mut mem_base = Vector::<Value>::new();
+        let mut mem_off = Vector::<i64>::new();
+        let mut mem_sz = Vector::<i64>::new();
+        let mut loads = Vector::<usize>::new();
+        let mut stores = Vector::<usize>::new();
+        let mut last_bar: usize = NONE as usize;
+        fill(&mut mem_base, n, VNONE);
+        fill(&mut mem_off, n, 0i64);
+        fill(&mut mem_sz, n, 0i64);
+        let mut ops = Vector::<Value>::new();
+        for k in 0..n {
+            let t = b.insts[base as usize + k];
+            ops.truncate(0);
+            let f = op_form(t.op);
+            if lv::operand_a(f) {
+                ops.push(t.a);
+            }
+            if lv::operand_b(f) {
+                ops.push(t.b);
+            }
+            if lv::operand_c(f) {
+                ops.push(t.c);
+            }
+            if f == F_CALL || f == F_CALLIND {
+                for q in 0..t.aux as u32 {
+                    ops.push(b.pool[(t.c + q) as usize]);
+                }
+            } else if f == F_VOP || f == F_ASM {
+                for q in 0..t.b {
+                    ops.push(b.pool[(t.a + q) as usize]);
+                }
+            }
+            for oi in 0..ops.len() {
+                let raw = ops[oi] & ~VFLAG;
+                if ops[oi] == VNONE || (ops[oi] & VPARAM) != 0 || raw < base || raw >= end {
+                    continue;
+                }
+                let p = (raw - base) as usize;
+                if seen[p] != k as u32 {
+                    seen[p] = k as u32;
+                    let pe = p_to.len() as u32;
+                    p_to.push(p as u32);
+                    p_next.push(p_head[k]);
+                    p_head[k] = pe;
+                    let se = s_to.len() as u32;
+                    s_to.push(k as u32);
+                    s_next.push(s_head[p]);
+                    s_head[p] = se;
+                    let ue = u_to.len() as u32;
+                    u_to.push(k as u32);
+                    u_next.push(u_head[p]);
+                    u_head[p] = ue;
+                    npred[k] += 1;
+                    used_in[p] += 1;
+                }
+            }
+            if fsched_pure_notrap(t.op) {
+                continue;
+            }
+            if (t.op == O_LOAD || t.op == O_STORE) && (t.aux & MEM_VOLATILE) == 0 {
+                let (mb, mo) = address(b, t);
+                let ms = if t.op == O_LOAD {
+                    type_bytes(t.ty, ptr) as i64
+                } else {
+                    type_bytes(b.type_of(t.b), ptr) as i64
+                };
+                mem_base[k] = mb;
+                mem_off[k] = mo;
+                mem_sz[k] = ms;
+                if last_bar != NONE as usize && seen[last_bar] != k as u32 {
+                    seen[last_bar] = k as u32;
+                    let pe = p_to.len() as u32;
+                    p_to.push(last_bar as u32);
+                    p_next.push(p_head[k]);
+                    p_head[k] = pe;
+                    let se = s_to.len() as u32;
+                    s_to.push(k as u32);
+                    s_next.push(s_head[last_bar]);
+                    s_head[last_bar] = se;
+                    npred[k] += 1;
+                }
+                for si in 0..stores.len() {
+                    let s = stores[si];
+                    let alias = mb == VNONE || mem_base[s] == VNONE || mb != mem_base[s] || mo < mem_off[s] + mem_sz[s] && mem_off[s] < mo + ms;
+                    if alias && seen[s] != k as u32 {
+                        seen[s] = k as u32;
+                        let pe = p_to.len() as u32;
+                        p_to.push(s as u32);
+                        p_next.push(p_head[k]);
+                        p_head[k] = pe;
+                        let se = s_to.len() as u32;
+                        s_to.push(k as u32);
+                        s_next.push(s_head[s]);
+                        s_head[s] = se;
+                        npred[k] += 1;
+                    }
+                }
+                if t.op == O_STORE {
+                    for li in 0..loads.len() {
+                        let l = loads[li];
+                        let alias = mb == VNONE || mem_base[l] == VNONE || mb != mem_base[l] || mo < mem_off[l] + mem_sz[l] && mem_off[l] < mo + ms;
+                        if alias && seen[l] != k as u32 {
+                            seen[l] = k as u32;
+                            let pe = p_to.len() as u32;
+                            p_to.push(l as u32);
+                            p_next.push(p_head[k]);
+                            p_head[k] = pe;
+                            let se = s_to.len() as u32;
+                            s_to.push(k as u32);
+                            s_next.push(s_head[l]);
+                            s_head[l] = se;
+                            npred[k] += 1;
+                        }
+                    }
+                    stores.push(k);
+                } else {
+                    loads.push(k);
+                }
+            } else {
+                // Full barrier for calls, atomics, traps, volatile accesses, and unknown ops.
+                if last_bar != NONE as usize && seen[last_bar] != k as u32 {
+                    seen[last_bar] = k as u32;
+                    let pe = p_to.len() as u32;
+                    p_to.push(last_bar as u32);
+                    p_next.push(p_head[k]);
+                    p_head[k] = pe;
+                    let se = s_to.len() as u32;
+                    s_to.push(k as u32);
+                    s_next.push(s_head[last_bar]);
+                    s_head[last_bar] = se;
+                    npred[k] += 1;
+                }
+                for si in 0..stores.len() {
+                    let s = stores[si];
+                    if seen[s] != k as u32 {
+                        seen[s] = k as u32;
+                        let pe = p_to.len() as u32;
+                        p_to.push(s as u32);
+                        p_next.push(p_head[k]);
+                        p_head[k] = pe;
+                        let se = s_to.len() as u32;
+                        s_to.push(k as u32);
+                        s_next.push(s_head[s]);
+                        s_head[s] = se;
+                        npred[k] += 1;
+                    }
+                }
+                for li in 0..loads.len() {
+                    let l = loads[li];
+                    if seen[l] != k as u32 {
+                        seen[l] = k as u32;
+                        let pe = p_to.len() as u32;
+                        p_to.push(l as u32);
+                        p_next.push(p_head[k]);
+                        p_head[k] = pe;
+                        let se = s_to.len() as u32;
+                        s_to.push(k as u32);
+                        s_next.push(s_head[l]);
+                        s_head[l] = se;
+                        npred[k] += 1;
+                    }
+                }
+                last_bar = k;
+                loads.truncate(0);
+                stores.truncate(0);
+            }
+        }
+        // Mark head chain: `O_FDIV`/`O_FSQRT` and every in-block dataflow producer feeding one.
+        // `exp_w[k]` holds the lane width of a root `O_FDIV` or standalone `O_FSQRT` (not feeding
+        // another div/sqrt) so hoisting bounds in-flight div/sqrt lanes (`FSCHED_EXP_CAP`).
+        let mut head = Vector::<bool>::new();
+        let mut exp_w = Vector::<usize>::new();
+        fill(&mut head, n, false);
+        fill(&mut exp_w, n, 0usize);
+        let mut k_rev = n;
+        while k_rev > 0 {
+            k_rev -= 1;
+            let inst_k = b.insts[base as usize + k_rev];
+            let op = inst_k.op;
+            let mut has_h_user = false;
+            let mut e = u_head[k_rev];
+            while e != NONE {
+                if head[u_to[e as usize] as usize] {
+                    has_h_user = true;
+                    break;
+                }
+                e = u_next[e as usize];
+            }
+            let is_exp_extr = op == O_VEXTRACT && inst_k.a != VNONE && (inst_k.a & (VPARAM | VFLAG)) == 0 && inst_k.a >= base && inst_k.a < end && (b.insts[inst_k.a as usize].op == O_FDIV || b.insts[inst_k.a as usize].op == O_FSQRT);
+            let is_exp = op == O_FDIV || op == O_FSQRT || is_exp_extr;
+            if is_exp && !has_h_user {
+                exp_w[k_rev] = if is_vec(inst_k.ty) {
+                    lanes(inst_k.ty) as usize
+                } else {
+                    1usize
+                };
+            }
+            head[k_rev] = is_exp || has_h_user;
+        }
+        // Greedy list scheduling: ready heads first while fewer than `FSCHED_EXP_CAP` div/sqrt
+        // lanes are in flight; otherwise prefer ready instructions with the lowest net live delta
+        // (finishing consumer chains to release registers before opening new ones).
+        let mut rem_users = Vector::<u32>::new();
+        rem_users.extend_copy(&used_in);
+        let mut ready = Vector::<usize>::new();
+        for k in 0..n {
+            if npred[k] == 0 {
+                ready.push(k);
+            }
+        }
+        let mut live: usize = 0;
+        let mut exp_live: usize = 0;
+        let mut order = Vector::<u32>::new();
+        while ready.len() != 0 {
+            let mut best_ri: usize = NONE as usize;
+            let mut best_k: usize = 0;
+            let mut best_pri = false;
+            let mut best_delta: i32 = 1000000;
+            let want_head = exp_live < FSCHED_EXP_CAP;
+            for ri in 0..ready.len() {
+                let r = ready[ri];
+                let rpri = if want_head {
+                    head[r]
+                } else {
+                    !head[r]
+                };
+                let mut delta: i32 = 0;
+                if !want_head && live >= FSCHED_CAP {
+                    if used_in[r] > 0 {
+                        delta += 1;
+                    }
+                    let mut e = p_head[r];
+                    while e != NONE {
+                        let p = p_to[e as usize] as usize;
+                        if rem_users[p] == 1 {
+                            let mut ue = u_head[p];
+                            while ue != NONE {
+                                if u_to[ue as usize] as usize == r {
+                                    delta -= 1;
+                                    break;
+                                }
+                                ue = u_next[ue as usize];
+                            }
+                        }
+                        e = p_next[e as usize];
+                    }
+                }
+                if best_ri == NONE as usize || rpri && !best_pri || rpri == best_pri && (!want_head && live >= FSCHED_CAP && delta < best_delta || (want_head || live < FSCHED_CAP || delta == best_delta) && r < best_k) {
+                    best_ri = ri;
+                    best_k = r;
+                    best_pri = rpri;
+                    best_delta = delta;
+                }
+            }
+            let last_r = ready.pop().unwrap();
+            if best_ri < ready.len() {
+                ready[best_ri] = last_r;
+            }
+            order.push(best_k as u32);
+            // Update live pressure for dataflow predecessors of `best_k`.
+            let mut e = p_head[best_k];
+            while e != NONE {
+                let p = p_to[e as usize] as usize;
+                let mut is_data = false;
+                let mut ue = u_head[p];
+                while ue != NONE {
+                    if u_to[ue as usize] as usize == best_k {
+                        is_data = true;
+                        break;
+                    }
+                    ue = u_next[ue as usize];
+                }
+                if is_data && rem_users[p] > 0 {
+                    rem_users[p] -= 1;
+                    if rem_users[p] == 0 {
+                        live -= 1;
+                        exp_live -= exp_w[p];
+                    }
+                }
+                e = p_next[e as usize];
+            }
+            if used_in[best_k] > 0 {
+                live += 1;
+                exp_live += exp_w[best_k];
+            }
+            let mut se = s_head[best_k];
+            while se != NONE {
+                let su = s_to[se as usize] as usize;
+                npred[su] -= 1;
+                if npred[su] == 0 {
+                    ready.push(su);
+                }
+                se = s_next[se as usize];
+            }
+        }
+        if order.len() != n {
+            continue;
+        }
+        let mut same = true;
+        for j in 0..n {
+            if order[j] as usize != j {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            continue;
+        }
+        let mut inv = Vector::<u32>::new();
+        fill(&mut inv, n, 0u32);
+        let mut new_insts = Vector::<Inst>::new();
+        let mut new_locs = Vector::<u32>::new();
+        let mut new_inl = Vector::<u32>::new();
+        let has_inl = b.inl.len() != 0;
+        for j in 0..n {
+            let old_k = order[j] as usize;
+            inv[old_k] = j as u32;
+            new_insts.push(b.insts[base as usize + old_k]);
+            new_locs.push(b.locs[base as usize + old_k]);
+            if has_inl {
+                new_inl.push(b.inl[base as usize + old_k]);
+            }
+        }
+        for j in 0..n {
+            b.insts[base as usize + j] = new_insts[j];
+            b.locs[base as usize + j] = new_locs[j];
+            if has_inl {
+                b.inl[base as usize + j] = new_inl[j];
+            }
+        }
+        // Remap every reference to instructions in `[base .. end)` across the body.
+        for i in 0..b.insts.len() {
+            let mut t = b.insts[i];
+            let f = op_form(t.op);
+            if lv::operand_a(f) {
+                t.a = fsched_remap_val(t.a, base, end, &inv);
+            }
+            if lv::operand_b(f) {
+                t.b = fsched_remap_val(t.b, base, end, &inv);
+            }
+            if lv::operand_c(f) {
+                t.c = fsched_remap_val(t.c, base, end, &inv);
+            }
+            b.insts[i] = t;
+            if f == F_CALL || f == F_CALLIND {
+                for q in 0..t.aux as u32 {
+                    let idx = (t.c + q) as usize;
+                    b.pool[idx] = fsched_remap_val(b.pool[idx], base, end, &inv);
+                }
+            } else if f == F_VOP || f == F_ASM {
+                for q in 0..t.b {
+                    let idx = (t.a + q) as usize;
+                    b.pool[idx] = fsched_remap_val(b.pool[idx], base, end, &inv);
+                }
+            } else if f == F_JMP || f == F_BR || f == F_SWITCH {
+                b.succ_edges(t, &mut edges);
+                for ei in 0..edges.len() {
+                    let e = edges[ei];
+                    for q in 0..b.edge_nargs(e) {
+                        let idx = (e + 2 + q) as usize;
+                        b.pool[idx] = fsched_remap_val(b.pool[idx], base, end, &inv);
+                    }
+                }
+            }
+        }
+        any_changed = true;
+    }
+    return any_changed;
 }

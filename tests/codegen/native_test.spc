@@ -34832,3 +34832,172 @@ b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i
     assert(has_test_mi, "emits folded test byte [rsp+..], imm8 on spilled value");
     assert(coff_section(&o_w, ".text") >> 32 > 0, "win64 spilled cmp/test text emitted");
 }
+
+@test
+fn a64_store_forwarding_suppresses_partial_ldp() {
+    // A narrower store to one half of an adjacent 8+8 load pair must suppress `ldp` pairing (both
+    // straight-line and across a loop latch) to avoid partial store-to-load forwarding stalls, while
+    // adjacent loads with no recent partial store still merge into `ldp`.
+    let partial_lir = M"(lir ptr 8
+sym @partial_hazard fn global
+fn @partial_hazard
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  store v1, v0+8 align 3
+  v2 = load.i64 v0+8 align 3
+  v3 = load.i64 v0+16 align 3
+  v4 = add.i64 v2, v3
+  ret v4
+)";
+    let loop_lir = M"(lir ptr 8
+sym @loop_hazard fn global
+fn @loop_hazard
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jmp b1(v2)
+b1(v4: i64):
+  v5 = load.i64 v0+8 align 3
+  v6 = load.i64 v0+16 align 3
+  v7 = add.i64 v5, v6
+  store v7, v0+8 align 3
+  v8 = add.i64 v4, v3
+  v9 = icmp.ult v8, v1
+  br v9, b1(v8), b2
+b2:
+  ret v7
+)";
+    let clean_lir = M"(lir ptr 8
+sym @no_hazard fn global
+fn @no_hazard
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.i64 v0+8 align 3
+  v2 = load.i64 v0+16 align 3
+  v3 = add.i64 v1, v2
+  ret v3
+)";
+    let linux = tgt::axis_index("linux", false);
+    let a64 = tgt::axis_index("aarch64", true);
+    let mut o_part = Vector::<u8>::new();
+    let mut o_loop = Vector::<u8>::new();
+    let mut o_clean = Vector::<u8>::new();
+    assert(object_of(partial_lir, linux, a64, TAIL | OMIT_FP, &mut o_part), "partial_hazard emits");
+    assert(object_of(loop_lir, linux, a64, TAIL | OMIT_FP, &mut o_loop), "loop_hazard emits");
+    assert(object_of(clean_lir, linux, a64, TAIL | OMIT_FP, &mut o_clean), "no_hazard emits");
+    // Signed-offset 64-bit GP `ldp`: opc=10, V=0, mode=010 (signed offset), L=1 -> 0xA9400000 (mask 0xFFC00000).
+    assert_eq(elf_text_count(&o_part, 0xFFC00000, 0xA9400000), 0u32);
+    assert_eq(elf_text_count(&o_loop, 0xFFC00000, 0xA9400000), 0u32);
+    assert(elf_text_count(&o_clean, 0xFFC00000, 0xA9400000) >= 1u32, "clean adjacent loads still emit ldp");
+}
+
+@test
+fn compact_byte_jump_tables_arm64_and_x64() {
+    // Sparse byte switch (18 cases across 9..=125, span 117, ~15.4% density) uses a 1-byte rodata
+    // offset table on both ARM64 (`ldrb w17, [x16, ...]` + `adr` + `add` + `br x16`) and x86-64
+    // (`movzx r10d, byte ptr [r11 + r10]`), and runs identically for all 256 byte values.
+    let lir = M"(lir ptr 8
+sym @classify fn global
+fn @classify
+  sig (i8, i32) -> i32
+b0(v0: i8, v1: i32):
+  v2 = iconst.i32 7
+  switch v0 [9 -> b1, 10 -> b1, 13 -> b1, 32 -> b1, 34 -> b2(v1), 44 -> b3, 45 -> b4, 48 -> b4, 49 -> b4, 50 -> b4, 58 -> b3, 91 -> b3, 93 -> b3, 102 -> b5, 110 -> b6, 116 -> b5, 123 -> b3, 125 -> b3] else b2(v2)
+b1:
+  v3 = iconst.i32 1
+  v4 = add.i32 v1, v3
+  ret v4
+b2(v5: i32):
+  v6 = iconst.i32 11
+  v7 = mul.i32 v5, v6
+  ret v7
+b3:
+  v8 = iconst.i32 3
+  v9 = xor.i32 v1, v8
+  ret v9
+b4:
+  v10 = iconst.i32 4
+  v11 = sub.i32 v1, v10
+  ret v11
+b5:
+  v12 = iconst.i32 5
+  v13 = add.i32 v1, v12
+  ret v13
+b6:
+  v14 = iconst.i32 6
+  v15 = xor.i32 v1, v14
+  ret v15
+)";
+    let linux = tgt::axis_index("linux", false);
+    let a64 = tgt::axis_index("aarch64", true);
+    let x64 = tgt::axis_index("x86_64", true);
+    let mut o_a64 = Vector::<u8>::new();
+    let mut o_x64 = Vector::<u8>::new();
+    assert(object_of(lir, linux, a64, TAIL | OMIT_FP, &mut o_a64), "a64 compact jt emits");
+    assert(object_of(lir, linux, x64, TAIL | OMIT_FP, &mut o_x64), "x64 compact jt emits");
+    // ARM64: `ldrb w17, [x16, w..., uxtw]` (`0x38604A11` masked by `0xFFE0FFFF`) and `br x16` (`0xD61F0200`).
+    assert(elf_text_count(&o_a64, 0xFFE0FFFF, 0x38604A11) >= 1u32, "a64 emits ldrb byte table load");
+    assert(elf_text_count(&o_a64, 0xFFFFFFFF, 0xD61F0200) >= 1u32, "a64 emits br x16 dispatch");
+    let (_, a64_ts) = elf_text(&o_a64);
+    assert(a64_ts < 320, "a64 compact jump table avoids 117-word inline branch table");
+    // x86-64: `47 0F B6 14 13` (`movzx r10d, byte ptr [r11 + r10]`).
+    let (xo, xs) = elf_text(&o_x64);
+    let xtx = o_x64[xo..xo + xs];
+    let mut has_movzx_b = false;
+    for k in 0..xtx.len() {
+        if k + 4 < xtx.len() && xtx[k] == 0x47u8 && xtx[k + 1] == 0x0Fu8 && xtx[k + 2] == 0xB6u8 && xtx[k + 3] == 0x14u8 && xtx[k + 4] == 0x13u8 {
+            has_movzx_b = true;
+            break;
+        }
+    }
+    assert(has_movzx_b, "x64 emits 1-byte movzx r10d, byte ptr [r11 + r10]");
+    // Wide-body switch (>255 bytes on x86-64): upgrades in place to 2-byte `47 0F B7 14 53` and
+    // exercises ARM64 `wide_jt` retry fallback cleanly when >255 words.
+    let mut wide = String::from(
+        "lir ptr 8\nsym @wide_sw fn global\nfn @wide_sw\n  sig (i32, i32) -> i32\nb0(v0: i32, v1: i32):\n  switch v0 [0 -> b1, 1 -> b2, 2 -> b3, 3 -> b4, 4 -> b5, 5 -> b6, 6 -> b7, 7 -> b8, 8 -> b9, 9 -> b10, 10 -> b11, 11 -> b12, 12 -> b13, 13 -> b14, 14 -> b15, 15 -> b16] else b17\n",
+    );
+    let mut vn: u32 = 2;
+    for b_idx in 1..17u32 {
+        let hdr = format("b{}:\n", b_idx);
+        wide.push_str(&hdr);
+        let mut prev = 1u32;
+        for step in 0..7u32 {
+            let c = vn;
+            vn += 1;
+            let r = vn;
+            vn += 1;
+            let body = format(
+                "  v{} = iconst.i32 {}\n  v{} = mul.i32 v{}, v{}\n",
+                c,
+                70001u32 + b_idx * 17 + step * 31,
+                r,
+                prev,
+                c,
+            );
+            wide.push_str(&body);
+            prev = r;
+        }
+        let tail = format("  ret v{}\n", prev);
+        wide.push_str(&tail);
+    }
+    wide.push_str("b17:\n  ret v1\n");
+    let mut o_xa = Vector::<u8>::new();
+    let mut o_xx = Vector::<u8>::new();
+    assert(object_of(&wide, linux, a64, TAIL | OMIT_FP, &mut o_xa), "a64 wide switch emits cleanly");
+    assert(object_of(&wide, linux, x64, TAIL | OMIT_FP, &mut o_xx), "x64 wide switch emits cleanly");
+    let (wxo, wxs) = elf_text(&o_xx);
+    let wxtx = o_xx[wxo..wxo + wxs];
+    let mut has_movzx_w = false;
+    for k in 0..wxtx.len() {
+        if k + 4 < wxtx.len() && wxtx[k] == 0x47u8 && wxtx[k + 1] == 0x0Fu8 && wxtx[k + 2] == 0xB7u8 && wxtx[k + 3] == 0x14u8 && wxtx[k + 4] == 0x53u8 {
+            has_movzx_w = true;
+            break;
+        }
+    }
+    assert(has_movzx_w, "x64 upgrades wide switch to 2-byte movzx r10d, word ptr [r11 + 2*r10]");
+    if cli::has_cc() {
+        let drv = "#include <stdint.h>\nint32_t classify(uint8_t, int32_t);\nint main(void) {\n  for (int x = 0; x < 256; x++) {\n    int32_t w;\n    if (x == 9 || x == 10 || x == 13 || x == 32) w = 100 + 1;\n    else if (x == 34) w = 100 * 11;\n    else if (x == 44 || x == 58 || x == 91 || x == 93 || x == 123 || x == 125) w = 100 ^ 3;\n    else if (x == 45 || x == 48 || x == 49 || x == 50) w = 100 - 4;\n    else if (x == 102 || x == 116) w = 100 + 5;\n    else if (x == 110) w = 100 ^ 6;\n    else w = 7 * 11;\n    if (classify((uint8_t)x, 100) != w) return x + 1;\n  }\n  return 0;\n}\n";
+        assert_eq(run_native(lir, drv), 0);
+    }
+}

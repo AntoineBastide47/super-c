@@ -112,8 +112,9 @@ function. Never emit wrong machine code.
   bottom-up IPRA across module SCCs and same-part pieces (`src/driver/emit.spc`, `a64gen.spc`),
   and at `opt >= 2` a release-only flat-array MIR optimizer (`src/target/a64mir.spc`: copy/zero
   prop, CFG branch-narrowed `zbits`, dead-write elim, flag/branch/`ccmp` fusion, store-to-load
-  fwd/CSE, `ldp`/`stp` pairing including `[x29, #-off]` OOB stack pairing/folding, pre/post-index
-  folding, local list scheduling, per-CSR shrink-wrap, cold-only outlining).
+  fwd/CSE, store-forwarding-guarded `ldp`/`stp` pairing including `[x29, #-off]` OOB stack
+  pairing/folding, pre/post-index folding, local list scheduling, per-CSR shrink-wrap, cold-only
+  outlining).
 - **x86-64:** `btc` for the top bit, CFG-wide narrow zero-extension analysis
   (`Core::plan_clean_z`), bottom-up IPRA across module SCCs and same-part pieces (`x64gen.spc`,
   `native.spc`), constant-multiply `lea`/shift chains, spilled/stack-arg `cmp`/`test` memory-immediate
@@ -124,12 +125,14 @@ function. Never emit wrong machine code.
 ## Target-Specific Folds and Notes
 
 Read the target `.spc` file for full tables:
-  - **arm64 (`a64gen.spc`):** load/store pairing (`pair_next`, up to 7 pure scalar ops),
-    `FOLD_XUSE`/`FOLD_XIDX` extended operands, `FOLD_CCMP` chains, `FOLD_FJOIN`, SVE
-    predicated `FOLD_PRED`, PSTATE.DIT save/set/restore for `@constant_time`, direct and indirect
-    sibling tail calls (`b`, `br x16`, and `-fno-plt` GOT jumps; guaranteed in all profiles for
-    `@tail_call`, refusing non-register arguments).
-  - **x86-64 (`x64gen.spc`):** `Code::relax` short jumps + jump tables, `FOLD_LDOP` right
+  - **arm64 (`a64gen.spc`):** load/store pairing (`pair_next`, up to 7 pure scalar ops) with
+    partial-store forwarding hazard guards (`store_fwd_hazard`), compact 1-byte rodata word-offset
+    jump tables (with wide-table retry), `FOLD_XUSE`/`FOLD_XIDX` extended operands, `FOLD_CCMP`
+    chains, `FOLD_FJOIN`, SVE predicated `FOLD_PRED`, PSTATE.DIT save/set/restore for
+    `@constant_time`, direct and indirect sibling tail calls (`b`, `br x16`, and `-fno-plt` GOT
+    jumps; guaranteed in all profiles for `@tail_call`, refusing non-register arguments).
+  - **x86-64 (`x64gen.spc`):** `Code::relax` short jumps + adaptive 1/2/4-byte zero-relocation
+    rodata offset jump tables, `FOLD_LDOP` right
     memory operands, `FOLD_ZLANE`, `FOLD_VCMEM`, `FOLD_LEA`, AVX-512 predicated `FOLD_PRED`
     masked loop remainders up to 64 bytes (`vpred`), VEX encoding across all SSE ops and
     intrinsic templates in AVX2 bodies (`Code.vex` + `vzeroupper`), EVEX-safe float sign reads
