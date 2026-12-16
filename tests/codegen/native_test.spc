@@ -10986,6 +10986,29 @@ b0(v0: ptr):
     }
 }
 
+// arm64: an atomic access whose offset address goes through x17 must compute x17 after loading its
+// value operands, so reloading a spilled operand from a large (>32 KB) stack frame cannot clobber x17.
+@test
+fn atomic_rmw_in_large_frame_preserves_address_register() {
+    let lir = M"(lir ptr 8
+sym @clobber fn extern
+sym @set_bit fn global
+fn @set_bit
+  sig (ptr, i64) -> i64
+  slot s0 36864 align 8
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = call @clobber(v2, v1) -> i64
+  v4 = armw.or.i64 v1, v0+8 release
+  v5 = add.i64 v4, v3
+  ret v5
+)";
+    let drv = "#include <stdint.h>\nint64_t clobber(void *p, int64_t x) { ((volatile char *)p)[0] = (char)x; return x + 1; }\nint64_t set_bit(int64_t *a, int64_t m);\nint main(void) {\n  int64_t a[2] = { 0, 3 };\n  int64_t r = set_bit(a, 4);\n  if (a[1] != 7 || r != 8) return 1;\n  return 0;\n}\n";
+    if cli::has_cc() {
+        assert_eq(run_native(lir, drv), 0);
+    }
+}
+
 // arm64: a value made in the register of an operand that dies at it (`take_dying`), before a conversion
 // that keeps its bits and whose result the plan holds in that same register (`next_reg` binds the result
 // there): the result keeps the register. The 0 or 1 of two comparisons of a byte, zero-extended into a

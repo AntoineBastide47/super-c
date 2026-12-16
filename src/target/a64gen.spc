@@ -8477,23 +8477,16 @@ extend Gen {
             }
             return true;
         }
-        // The address in a register.
-        let (base, off) = self.addr(
-            t.a,
-            if op == O_ACAS {
-                0
-            } else {
-                t.c as i32
-            },
-        );
-        let rp = if base == a::SP || base == a::FP || off != 0 {
-            self.add_off(a::IP1 as u8, base, off);
-            a::IP1
-        } else {
-            base
-        };
         if op == O_ALOAD {
+            let (base, off) = self.addr(t.a, t.c as i32);
             let rd = self.def_step(i) as u32;
+            // Compute the offset address into x17 only after operand loads and `def_step` (which may use x17 for large stack offsets).
+            let rp = if base == a::SP || base == a::FP || off != 0 {
+                self.add_off(a::IP1 as u8, base, off);
+                a::IP1
+            } else {
+                base
+            };
             if ord == MO_ACQUIRE && self.cpu().rcpc {
                 self.emit(a::ldapr(size, rd, rp));
             } else {
@@ -8504,19 +8497,47 @@ extend Gen {
         }
         if op == O_ASTORE {
             let rv = self.reg(t.b) as u32;
+            let (base, off) = self.addr(t.a, t.c as i32);
+            let rp = if base == a::SP || base == a::FP || off != 0 {
+                self.add_off(a::IP1 as u8, base, off);
+                a::IP1
+            } else {
+                base
+            };
             self.emit(a::ldar(size, false, rv, rp));
             return true;
         }
         if op == O_ARMW {
             let r = t.aux >> 4;
             let rv = self.reg(t.b) as u32;
+            let (base, off) = self.addr(t.a, t.c as i32);
             // One instruction with LSE, which reads its operands before it writes: a dying one's register.
             let rd = self.def_step(i) as u32;
             if !self.cpu().lse {
-                self.llsc_rmw(size, r, acq, rel, rv, rd, rp);
+                let need_ip1 = base == a::SP || base == a::FP || off != 0;
+                // The old value's register, which the loop reads after the load: not one of the operands.
+                let o = if rd == rv || !need_ip1 && rd == base {
+                    self.tmp(false) as u32
+                } else {
+                    rd
+                };
+                let s = self.tmp(false) as u32;
+                let rp = if need_ip1 {
+                    self.add_off(a::IP1 as u8, base, off);
+                    a::IP1
+                } else {
+                    base
+                };
+                self.llsc_rmw(size, r, acq, rel, rv, rd, rp, o, s);
                 self.cr.va.index_mut(i as usize).clean = size < 3;
                 return true;
             }
+            let rp = if base == a::SP || base == a::FP || off != 0 {
+                self.add_off(a::IP1 as u8, base, off);
+                a::IP1
+            } else {
+                base
+            };
             let mut src = rv;
             let opc = if r == RMW_XCHG {
                 a::LSE_SWP
@@ -8546,6 +8567,18 @@ extend Gen {
         let rel2 = rel || fo == MO_SEQ_CST;
         let re = self.reg(t.b) as u32;
         let rn = self.reg(t.c) as u32;
+        let (base, off) = self.addr(t.a, 0);
+        let s = if self.cpu().lse {
+            0u32
+        } else {
+            self.tmp(false) as u32
+        };
+        let rp = if base == a::SP || base == a::FP || off != 0 {
+            self.add_off(a::IP1 as u8, base, off);
+            a::IP1
+        } else {
+            base
+        };
         if self.cpu().lse {
             self.emit(a::mov_reg(true, a::IP0, re));
             self.emit(a::cas(size, acq2, rel2, a::IP0, rn, rp));
@@ -8553,7 +8586,6 @@ extend Gen {
         } else {
             // x16 takes the old value; the store runs when it equals the expected one, again while
             // another write broke the exclusive access. The flags hold the last comparison.
-            let s = self.tmp(false) as u32;
             let top = self.code.len();
             self.emit(a::ldxr(size, acq2, a::IP0, rp));
             self.cmp_old(size, re);
@@ -8600,15 +8632,8 @@ extend Gen {
     // (into `rd`) by an exclusive load, the new one into x16, an exclusive store, again while another
     // write broke the exclusive access. `acq` and `rel` order the load and the store (both for a
     // sequentially consistent one, as GCC's loop).
-    fn llsc_rmw(self: &mut Self, size: u32, r: u32, acq: bool, rel: bool, rv: u32, rd: u32, rp: u32) {
+    fn llsc_rmw(self: &mut Self, size: u32, r: u32, acq: bool, rel: bool, rv: u32, rd: u32, rp: u32, o: u32, s: u32) {
         let sf = size == 3;
-        // The old value's register, which the loop reads after the load: not one of the operands.
-        let o = if rd == rv || rd == rp {
-            self.tmp(false) as u32
-        } else {
-            rd
-        };
-        let s = self.tmp(false) as u32;
         let top = self.code.len();
         self.emit(a::ldxr(size, acq, o, rp));
         let src = if r == RMW_XCHG {

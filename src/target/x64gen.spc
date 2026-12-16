@@ -1821,7 +1821,9 @@ extend Gen {
                 );
                 // Or no later segment or exit edge in the block needs the register (`lv::Live::releases_reg`).
                 let solo = seg && self.cr.lv.releases_reg(self.cr.b(), self.cr.pos, self.cr.cur, xa, ra);
-                let dies = own == xa && (!seg || brief || solo) && self.cr.lv.uses[xa as usize] == 0 && self.cr.lv.end[xa as usize] == self.cr.pos;
+                let vxa = self.cr.va[xa as usize];
+                let clean_mem = (vxa.home == H_SLOT || vxa.home == H_ARG) && !vxa.dirty;
+                let dies = own == xa && (!seg || brief || solo) && self.cr.lv.uses[xa as usize] == 0 && (self.cr.lv.end[xa as usize] == self.cr.pos || clean_mem);
                 if temp || dies {
                     if dies {
                         self.cr.va.index_mut(xa as usize).reg = NOREG;
@@ -5999,6 +6001,9 @@ extend Gen {
             }
             let mut k: i32 = 0;
             let imm = self.imm32_of(n.b, bits.max(32), &mut k);
+            let mut ku: u64 = 0;
+            let sign64 = !imm && bits == 64 && (t.aux == C_EQ || t.aux == C_NE) && self.cr.const_of(n.b, &mut ku) && ku == 0x8000000000000000u64;
+            let sign_imm = imm && (t.aux == C_EQ || t.aux == C_NE) && (bits == 32 && k as u32 == 0x80000000u32 || bits == 16 && k as u32 == 0x8000u32 || bits == 8 && k as u32 == 0x80u32);
             if imm && self.mem_home(n.a) {
                 let mv = self.cr.va[self.cr.vx(n.a) as usize];
                 let at = x::at(ast::pick(mv.home == H_SLOT, x::RSP, self.fb), mv.off);
@@ -6009,6 +6014,13 @@ extend Gen {
                 return icond(t.aux);
             }
             let ra = self.reg(n.a);
+            if sign_imm || sign64 {
+                self.zero_for(zi, ra, NOREG);
+                let s0 = self.c.len();
+                self.c.test_rr(sz, ra, ra);
+                self.reflag(s0);
+                return ast::pick(t.aux == C_NE, x::CC_S, x::CC_NS);
+            }
             let tz = ast::pick(bits < 32, 4u32, sz);
             let rb = if imm {
                 NOREG

@@ -1236,11 +1236,12 @@ extend Inliner {
                 // on any warm non-slow call site (net neutral on code size because the callee disappears),
                 // or on a warm loop call site with a higher ceiling.
                 let sole_n = e.insts.len() as u32;
+                let sole_fast = bu.all >= X64_FAST.all;
                 let sole_loop = self.in_loop[k] && bu.all >= X64_SPEED.all && (!c_small || ci_sole) && (sole_n <= ast::pick(
-                    bu.all >= FAST.all,
+                    sole_fast,
                     800u32,
                     600u32,
-                ) && size + sole_n <= 3000 || sole_n <= ast::pick(bu.all >= FAST.all, 400u32, 300u32) && size + sole_n <= 6000);
+                ) && size + sole_n <= 3000 || sole_n <= ast::pick(sole_fast, 400u32, 300u32) && size + sole_n <= 6000);
                 let sole_gen = (!c_small || c_fwd || ci_sole) && sole_n <= bu.all && size + sole_n <= 2800;
                 let sole_slot = sole_n <= bu.all * 2 && size + sole_n <= 3000 && slot_params(
                     e,
@@ -1318,7 +1319,9 @@ extend Inliner {
                     e,
                 ) && (self.in_loop[k] && warm_count(e, lwarm) <= lwarm || bu.warm >= FAST.warm && (e.insts.len() as u32 <= 64 && warm_ops(
                     e,
-                ) <= SPEED.warm || (k == 0 || size <= 700) && e.insts.len() as u32 <= 80 && warm_ops(e) <= bu.warm));
+                ) <= SPEED.warm || (k == 0 || size <= 700) && e.insts.len() as u32 <= 80 && warm_ops(e) <= bu.warm) || bu.warm >= X64_FAST.warm && (k == 0 || size <= 300) && e.insts.len() as u32 <= 56 && warm_ops(
+                    e,
+                ) <= 28);
                 let fits_base = if pgo_cold {
                     (f & IL_SHRINK) != 0 && e.insts.len() as u32 <= 6
                 } else if pgo_hot {

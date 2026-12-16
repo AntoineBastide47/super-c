@@ -34,7 +34,8 @@ set.
    - Supports whole-range homes, multi-part partial-block spans with a stack home (`Live::spans`,
      `Live::more_parts` up to `SEG_PARTS = 4` disjoint segments per value, `seg_mem`),
      RAGreedy active eviction and loop/call splitting (`Live::evict`), caller-saved across-call saves
-     (`Live::past_put`, `seg_past`), and shrink-wrapped split segments (`frame_put`).
+     (`Live::past_put`, `seg_past`, charging reload-only `1` op/call when `!stored` or `WANT_REMAT`),
+     and shrink-wrapped split segments (`frame_put`).
    - Generator contract (`place::Core`): `seg_reset` after `assign`, set `fixed_busy` from
      `bmask` (releasing `solo` registers when values end), `seg_leave`/`seg_bind` at block
      entry, `seg_take`/`settle` at definitions, `seg_store` for stack-backed segments,
@@ -118,11 +119,13 @@ function. Never emit wrong machine code.
 - **x86-64:** `btc` for the top bit, CFG-wide narrow zero-extension analysis
   (`Core::plan_clean_z`), bottom-up IPRA across module SCCs and same-part pieces (`x64gen.spc`,
   `native.spc`), constant-multiply `lea`/shift chains and `ptradd`/`shl` `lea` stride chains,
+  cross-block `FOLD_XADDR` address folding (2..=4 load/store uses, looking through `FOLD_ZX32`),
   spilled/stack-arg `cmp`/`test`/`mul`/`sext`/`zext`/`cmov` memory-operand folding (`Code::test_mi`,
-  `Code::cmov_rm`) with memory-compare flag reuse (`held_end`), 32-bit `cmov` clean-bit tracking,
-  `add`/`sub` countdown and 8-bit logic `zf` reuse, CSR-base `H_REMAT` rematerialization,
-  post-RA loop latch rotation (`rotate_latches`), Win64 leaf shadow-space elision (`win_leaf`),
-  `LDOP_REACH = 32` load-op folding, and rewind emitted code only through `cut`.
+  `Code::cmov_rm`) with memory-compare flag reuse (`held_end`), sign-bit `and` test fusion
+  (`test_rr` + `CC_S`/`CC_NS`), `def_over` clean spill-copy register reuse, 32-bit `cmov`
+  clean-bit tracking, `add`/`sub` countdown and 8-bit logic `zf` reuse, CSR-base `H_REMAT`
+  rematerialization, post-RA loop latch rotation (`rotate_latches`), Win64 leaf shadow-space
+  elision (`win_leaf`), `LDOP_REACH = 32` load-op folding, and rewind emitted code only through `cut`.
 - **Both:** redundant copy-backs are skipped.
 
 ## Target-Specific Folds and Notes

@@ -3625,34 +3625,89 @@ extend Live {
         }
     }
 
-    // `FOLD_XADDR` over `b`: each address `ptradd` that the loads and stores of its block alone read, as
-    // their address, folds into them all.
+    // `FOLD_XADDR` over `b`: each address `ptradd` (scale 1, 2, 4, or 8, `c == 0`) that loads and stores
+    // read solely as their address folds into them all — within its block (any count), or across blocks
+    // (2..=4 uses) when both base and index are already outer/shared values and no use runs hotter than
+    // the `ptradd`'s block (mirroring `FOLD_XIDX` on ARM64).
     const fn fold_addrs(self: &mut Self, b: &Body) {
+        let ni = b.insts.len();
+        let mut any_m = false;
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
-            for i in bk.start..bk.start + bk.len {
-                let p = b.insts[i as usize];
+            for j in bk.start..bk.start + bk.len {
+                let pa = self.addr_of(b, j);
+                if pa == NONE || self.fold[j as usize] {
+                    continue;
+                }
+                let p = b.insts[pa as usize];
                 if p.op != O_PTRADD || p.b == VNONE || p.c != 0 || scale_of(p) != 1 && scale_of(p) != 2 && scale_of(p) != 4 && scale_of(
                     p,
-                ) != 8 || self.pfold[i as usize] || self.count[i as usize] == 0 {
+                ) != 8 || self.pfold[pa as usize] || self.count[pa as usize] == 0 {
                     continue;
                 }
-                let mut n: u32 = 0;
-                for j in i + 1..bk.start + bk.len {
-                    if self.addr_of(b, j) == i {
-                        n += 1;
-                    }
+                if !any_m {
+                    fill(&mut self.cnd, ni, 0);
+                    fill(&mut self.andu, ni, 0);
+                    any_m = true;
                 }
-                if n != self.count[i as usize] {
-                    continue;
-                }
-                self.pfold[i as usize] = true;
-                for j in i + 1..bk.start + bk.len {
-                    if self.addr_of(b, j) == i {
-                        self.fold[j as usize] = true;
+                self.cnd[pa as usize] += 1;
+                let pb = self.def_blk[pa as usize];
+                let ub = k as u32;
+                if ub != pb {
+                    if self.freq[ub as usize] > self.freq[pb as usize] {
+                        self.andu[pa as usize] |= 2;
+                    } else {
+                        self.andu[pa as usize] |= 1;
                     }
                 }
             }
+        }
+        if !any_m {
+            return;
+        }
+        for j in 0..ni {
+            if self.fold[j] {
+                continue;
+            }
+            let pa = self.addr_of(b, j as u32);
+            if pa == NONE {
+                continue;
+            }
+            let cnt = self.count[pa as usize];
+            if self.cnd[pa as usize] != cnt || (self.andu[pa as usize] & 2) != 0 {
+                continue;
+            }
+            if !self.pfold[pa as usize] {
+                let p = b.insts[pa as usize];
+                let pb = self.def_blk[pa as usize];
+                let cross = (self.andu[pa as usize] & 1) != 0;
+                let ok = if !cross {
+                    true
+                } else if cnt > 4 {
+                    false
+                } else {
+                    let va = self.seen(p.a);
+                    let mut vb = self.seen(p.b);
+                    // `fold_addrs` runs before `views` (`FOLD_ZX32`), so look through a 32-to-64
+                    // zero-extension that `views` will fold into its 32-bit source.
+                    if is_inst(vb) && b.insts[vb as usize].op == O_ZEXT && b.type_of(b.insts[vb as usize].a) == T_I32 && b.insts[vb as usize].ty == T_I64 {
+                        let za = b.insts[vb as usize].a;
+                        let op32 = (self.fold_ops & FOLD_ZX32) != 0 && is_inst(za) && self.def_blk[za as usize] == self.def_blk[vb as usize] && (b.insts[za as usize].op == O_ADD || b.insts[za as usize].op == O_SUB || b.insts[za as usize].op == O_AND || b.insts[za as usize].op == O_OR || b.insts[za as usize].op == O_XOR);
+                        if self.zero_above(b, za, ZERO_DEPTH) || op32 {
+                            vb = za;
+                        }
+                    }
+                    let a_shared = (va & (VPARAM | VFLAG)) != 0 || self.count[va as usize] > 1 || self.def_blk[va as usize] != pb;
+                    let b_shared = (vb & (VPARAM | VFLAG)) != 0 || self.count[vb as usize] > 1 || self.def_blk[vb as usize] != pb;
+                    a_shared && b_shared
+                };
+                if !ok {
+                    self.cnd[pa as usize] = 0;
+                    continue;
+                }
+                self.pfold[pa as usize] = true;
+            }
+            self.fold[j] = true;
         }
     }
 
@@ -7876,6 +7931,7 @@ extend Live {
         if self.ccount.len() != b.insts.len() + 1 {
             return false;
         }
+        let per_call: u32 = ast::pick(!stored || (w & WANT_REMAT) != 0, 1u32, 2u32);
         let nl = self.lblk.len();
         let mut mem = ast::pick(stored, self.freq[self.def_blk[x as usize] as usize], 0u64);
         let mut stat_mem: u32 = ast::pick(stored, 1u32, 0u32);
@@ -7892,9 +7948,13 @@ extend Live {
                 }
             }
             let (first, last) = self.crossed(b, q, self.llo[i], self.lhi[i]);
-            stat_saves += (self.ccount[last as usize] - self.ccount[first as usize]) * 2;
+            stat_saves += (self.ccount[last as usize] - self.ccount[first as usize]) * per_call;
         }
-        let cost = self.saves_cost(b);
+        let cost = if per_call == 1 {
+            self.saves_cost(b) / 2
+        } else {
+            self.saves_cost(b)
+        };
         if cost >= mem || mem - cost <= min_gain || !in_loop && stat_saves > stat_mem {
             return false;
         }
