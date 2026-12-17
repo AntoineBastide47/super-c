@@ -60,15 +60,6 @@ const fn flt(i: u32) f32 {
 
 // ---- the cores ----------------------------------------------------------------------------------------
 
-// The leading zero bits of (lo, hi).
-@platform(linux | android | windows | wasm)
-const fn clz(lo: u64, hi: u64) u32 {
-    if hi != 0 {
-        return hi.leading_zeros() as u32;
-    }
-    return 64 + lo.leading_zeros() as u32;
-}
-
 // (lo, hi) shifted left by `s` (below 128).
 @platform(linux | android | windows | wasm)
 const fn shl(lo: u64, hi: u64, s: u32) Pair {
@@ -101,7 +92,7 @@ const fn neg(x: Pair) Pair {
 
 // The 128-bit product of `a` and `b`, from 32-bit pieces. No product or sum here overflows, and none is
 // checked: wasm's check of a 64-bit product calls `__multi3`, this routine's caller.
-@platform(wasm)
+@platform(linux | android | windows | wasm)
 const fn mul64(a: u64, b: u64) Pair {
     let a0 = a & 0xFFFFFFFF;
     let a1 = a >> 32;
@@ -118,8 +109,55 @@ const fn mul64(a: u64, b: u64) Pair {
     };
 }
 
-// The quotient (`rem` false) or remainder of a / b, unsigned (b nonzero): binary long division from the
-// divisor aligned under the dividend's top bit, at most 128 steps.
+// Unsigned 128-by-64 division `(hi * 2^64 + lo) / d` (requires `hi < d`, `d != 0`), returning `(q, rem)`:
+// normalized 2-by-1 base-2^32 Knuth step (bounded to at most 3 corrections per 32-bit digit).
+@platform(linux | android | windows | wasm)
+const fn div128_by_64(hi: u64, lo: u64, d: u64) (u64, u64) {
+    let s = d.leading_zeros() as u32;
+    let dn = d << s as u64;
+    let d1 = dn >> 32;
+    let d0 = dn & 0xFFFFFFFF;
+    let un32 = if s == 0 {
+        hi
+    } else {
+        hi << s as u64 | lo >> (64 - s) as u64
+    };
+    let un10 = lo << s as u64;
+    let un1 = un10 >> 32;
+    let un0 = un10 & 0xFFFFFFFF;
+    let mut q1 = un32 / d1;
+    let mut rhat = un32.wrapping_sub(q1.wrapping_mul(d1));
+    for _ in 0..3 {
+        if q1 >= 1u64 << 32 || q1.wrapping_mul(d0) > (rhat << 32 | un1) {
+            q1 -= 1;
+            rhat += d1;
+            if rhat >= 1u64 << 32 {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    let un21 = (un32 << 32 | un1).wrapping_sub(q1.wrapping_mul(dn));
+    let mut q0 = un21 / d1;
+    let mut rhat0 = un21.wrapping_sub(q0.wrapping_mul(d1));
+    for _ in 0..3 {
+        if q0 >= 1u64 << 32 || q0.wrapping_mul(d0) > (rhat0 << 32 | un0) {
+            q0 -= 1;
+            rhat0 += d1;
+            if rhat0 >= 1u64 << 32 {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    let rem = (un21 << 32 | un0).wrapping_sub(q0.wrapping_mul(dn)) >> s as u64;
+    return (q1 << 32 | q0, rem);
+}
+
+// The quotient (`rem` false) or remainder of a / b, unsigned (b nonzero): 64-bit fast path, normalized
+// Knuth 128-by-64 division when `b.hi == 0`, and normalized single-estimate 128-by-128 division else.
 @platform(linux | android | windows | wasm)
 fn udivmod(a: Pair, b: Pair, rem: bool) Pair {
     if a.hi == 0 && b.hi == 0 {
@@ -136,25 +174,59 @@ fn udivmod(a: Pair, b: Pair, rem: bool) Pair {
             Pair { lo: 0, hi: 0 }
         };
     }
-    let s = clz(b.lo, b.hi) - clz(a.lo, a.hi);
-    let mut d = shl(b.lo, b.hi, s);
-    let mut r = a;
-    let mut q = Pair { lo: 0, hi: 0 };
-    for _ in 0..s + 1 {
-        q = shl(q.lo, q.hi, 1);
-        if r.hi > d.hi || r.hi == d.hi && r.lo >= d.lo {
-            let borrow = (r.lo < d.lo) as u64;
-            r.lo = r.lo.wrapping_sub(d.lo);
-            r.hi = r.hi.wrapping_sub(d.hi).wrapping_sub(borrow);
-            q.lo |= 1;
+    if b.hi == 0 {
+        let mut qhi: u64 = 0;
+        let mut rhi = a.hi;
+        if rhi >= b.lo {
+            qhi = rhi / b.lo;
+            rhi = rhi % b.lo;
         }
-        d = shr(d.lo, d.hi, 1);
+        let (qlo, rlo) = div128_by_64(rhi, a.lo, b.lo);
+        return if rem {
+            Pair { lo: rlo, hi: 0 }
+        } else {
+            Pair { lo: qlo, hi: qhi }
+        };
     }
-    return if rem {
-        r
+    let n = b.hi.leading_zeros() as u32;
+    let d1 = if n == 0 {
+        b.hi
     } else {
-        q
+        b.hi << n as u64 | b.lo >> (64 - n) as u64
     };
+    let a2 = if n == 0 {
+        0u64
+    } else {
+        a.hi >> (64 - n) as u64
+    };
+    let a1 = if n == 0 {
+        a.hi
+    } else {
+        a.hi << n as u64 | a.lo >> (64 - n) as u64
+    };
+    let (mut q, _) = div128_by_64(a2, a1, d1);
+    let p0 = mul64(q, b.lo);
+    let p1 = mul64(q, b.hi);
+    let mut plo = p0.lo;
+    let mut phi = p1.lo.wrapping_add(p0.hi);
+    let mut ptop = p1.hi.wrapping_add((phi < p1.lo) as u64);
+    for _ in 0..2 {
+        if ptop == 0 && (phi < a.hi || phi == a.hi && plo <= a.lo) {
+            break;
+        }
+        q -= 1;
+        let brw = (plo < b.lo) as u64;
+        plo = plo.wrapping_sub(b.lo);
+        let sub_hi = b.hi.wrapping_add(brw);
+        let brw2 = (sub_hi < b.hi || phi < sub_hi) as u64;
+        phi = phi.wrapping_sub(sub_hi);
+        ptop = ptop.wrapping_sub(brw2);
+    }
+    if rem {
+        let borrow = (a.lo < plo) as u64;
+        return Pair { lo: a.lo.wrapping_sub(plo), hi: a.hi.wrapping_sub(phi).wrapping_sub(borrow) };
+    }
+    return Pair { lo: q, hi: 0 };
 }
 
 // The magnitude of signed `x`, and whether it is negative.

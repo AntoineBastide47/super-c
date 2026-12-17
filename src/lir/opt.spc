@@ -18988,7 +18988,7 @@ extend Opt {
                     if r.is_some() {
                         return Some((r.unwrap() == (t.aux == C_EQ)) as u64);
                     }
-                    if y.unwrap() == 0 && nonnull(b, a, ptr) {
+                    if y.unwrap() == 0 && (nonnull(b, a, ptr) || nonzero_int(b, a, ptr)) {
                         return Some((t.aux == C_NE) as u64);
                     }
                 }
@@ -19014,7 +19014,7 @@ extend Opt {
                         }
                         return Some((r.unwrap() == (t.aux == C_UGE)) as u64);
                     }
-                    if x.unwrap() == 0 && nonnull(b, a, ptr) {
+                    if x.unwrap() == 0 && (nonnull(b, a, ptr) || nonzero_int(b, a, ptr)) {
                         return Some((t.aux == C_NE || t.aux == C_ULT) as u64);
                     }
                 }
@@ -37942,6 +37942,95 @@ const fn inner(b: &Body, k: u32) bool {
 // walk forwarded the copy's entry parameters, after `frozen` ran.
 const fn view_word(b: &Body, t: Inst) bool {
     return t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 && inner(b, entry_param(b, t.a));
+}
+
+// Conservative unsigned bounds `(lo, hi)` of integer value `v` of `b` (within its bit width, up to
+// `depth` levels of pure integer operations).
+const fn int_bounds(b: &Body, v: Value, ptr: u32, depth: u32) (u64, u64) {
+    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+        return (0, u64::MAX);
+    }
+    let t = b.insts[v as usize];
+    let bits = type_bits(t.ty, ptr);
+    if !is_int(t.ty) || bits == 0 || bits > 64 {
+        return (0, u64::MAX);
+    }
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits as u64) - 1
+    };
+    if let Some(c) = int_bits(b, v) {
+        let k = c & mask;
+        return (k, k);
+    }
+    if depth == 0 {
+        return (0, mask);
+    }
+    if t.op == O_ZEXT {
+        let sb = type_bits(b.type_of(t.a), ptr);
+        if sb > 0 && sb < bits {
+            return (0, (1u64 << sb as u64) - 1);
+        }
+        return (0, mask);
+    }
+    if t.op == O_AND {
+        let ma = int_bits(b, t.a);
+        let mb = int_bits(b, t.b);
+        let mv = if mb.is_some() {
+            mb
+        } else {
+            ma
+        };
+        if let Some(c) = mv {
+            return (0, c & mask);
+        }
+        return (0, mask);
+    }
+    if t.op == O_OR {
+        let ca = int_bits(b, t.a);
+        let cb = int_bits(b, t.b);
+        let mut lo: u64 = 0;
+        if let Some(c) = ca {
+            lo |= c & mask;
+        }
+        if let Some(c) = cb {
+            lo |= c & mask;
+        }
+        return (lo, mask);
+    }
+    if t.op == O_LSHR {
+        if let Some(c) = int_bits(b, t.b) {
+            if c < bits as u64 {
+                return (0, mask >> c);
+            }
+        }
+        return (0, mask);
+    }
+    if t.op == O_ADD {
+        let mut x = t.a;
+        let mut c = int_bits(b, t.b);
+        if c.is_none() {
+            x = t.b;
+            c = int_bits(b, t.a);
+        }
+        if let Some(cv) = c {
+            let k = cv & mask;
+            let (xlo, xhi) = int_bounds(b, x, ptr, depth - 1);
+            if xhi <= mask - k {
+                return (xlo + k, xhi + k);
+            }
+            if (t.aux & ARITH_NUW) != 0 && k > 0 {
+                return (k, mask);
+            }
+        }
+    }
+    return (0, mask);
+}
+
+// Whether integer value `v` of `b` is provably nonzero via `int_bounds`.
+const fn nonzero_int(b: &Body, v: Value, ptr: u32) bool {
+    return int_bounds(b, v, ptr, 4).0 != 0;
 }
 
 // Whether value `v` of `b` is never null: a reference parameter (`ref_param`), the address a reference

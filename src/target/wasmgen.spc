@@ -2932,6 +2932,187 @@ extend Gen {
         }
     }
 
+    // Address `v` as `(local, offset)`: folds a stack slot's frame offset without a scratch local when
+    // `so + n` stays in unsigned 32-bit memarg range.
+    fn mem_base(self: &mut Self, v: Value, n: u32) (u32, u32) {
+        let mut so: u32 = 0;
+        if self.slot_addr_of(v, 0, &mut so) && so <= 0xFFFFFFFFu32 - n {
+            return (self.fp, so);
+        }
+        self.get(v);
+        let l = self.tmp(w::I32);
+        self.c.local(w::LOCAL_SET, l);
+        return (l, 0);
+    }
+
+    // Fill `n` bytes at `dl + doff` with `byte`, using `v128.store` (when SIMD128 is enabled) or `i64.store`
+    // and overlapping tail stores to avoid `memory.fill` hostcalls on small constant sizes.
+    fn fill_mem(self: &mut Self, dl: u32, doff: u32, byte: Value, n: u32) {
+        if n == 0 {
+            return;
+        }
+        let mut kv: u64 = 0;
+        let is_const = self.const_of(byte, &mut kv);
+        let b8 = kv & 0xFF;
+        if self.simd && n >= 16 {
+            let vl = if n > 16 {
+                let l = self.tmp(w::V128);
+                if is_const {
+                    let bb = b8 * 0x0101010101010101u64;
+                    self.vconst(bb, bb);
+                } else {
+                    self.get(byte);
+                    self.sop(V_SPLAT[0]);
+                }
+                self.c.local(w::LOCAL_SET, l);
+                l
+            } else {
+                NONE
+            };
+            let mut k: u32 = 0;
+            while k + 16 <= n {
+                self.c.local(w::LOCAL_GET, dl);
+                if vl != NONE {
+                    self.c.local(w::LOCAL_GET, vl);
+                } else if is_const {
+                    let bb = b8 * 0x0101010101010101u64;
+                    self.vconst(bb, bb);
+                } else {
+                    self.get(byte);
+                    self.sop(V_SPLAT[0]);
+                }
+                self.sop(w::V128_STORE);
+                self.c.memarg(0, doff + k);
+                k += 16;
+            }
+            if k < n {
+                self.c.local(w::LOCAL_GET, dl);
+                self.c.local(w::LOCAL_GET, vl);
+                self.sop(w::V128_STORE);
+                self.c.memarg(0, doff + n - 16);
+            }
+            return;
+        }
+        if n >= 8 {
+            let wl = if n > 8 {
+                let l = self.tmp(w::I64);
+                if is_const {
+                    self.c.i64_const((b8 * 0x0101010101010101u64) as i64);
+                } else {
+                    self.get(byte);
+                    self.c.i32_const(0xFF);
+                    self.c.op(w::I32_AND);
+                    self.c.op(w::I64_EXTEND_I32_U);
+                    self.c.i64_const(0x0101010101010101i64);
+                    self.c.op(w::I64_MUL);
+                }
+                self.c.local(w::LOCAL_SET, l);
+                l
+            } else {
+                NONE
+            };
+            let mut k: u32 = 0;
+            while k + 8 <= n {
+                self.c.local(w::LOCAL_GET, dl);
+                if wl != NONE {
+                    self.c.local(w::LOCAL_GET, wl);
+                } else if is_const {
+                    self.c.i64_const((b8 * 0x0101010101010101u64) as i64);
+                } else {
+                    self.get(byte);
+                    self.c.i32_const(0xFF);
+                    self.c.op(w::I32_AND);
+                    self.c.op(w::I64_EXTEND_I32_U);
+                    self.c.i64_const(0x0101010101010101i64);
+                    self.c.op(w::I64_MUL);
+                }
+                self.store_al(T_I64, doff + k, 0);
+                k += 8;
+            }
+            if k < n {
+                self.c.local(w::LOCAL_GET, dl);
+                self.c.local(w::LOCAL_GET, wl);
+                self.store_al(T_I64, doff + n - 8, 0);
+            }
+            return;
+        }
+        if n >= 4 {
+            let bl = if n > 4 {
+                let l = self.tmp(w::I32);
+                if is_const {
+                    self.c.i32_const((b8 * 0x01010101u64) as i32);
+                } else {
+                    self.get(byte);
+                    self.c.i32_const(0xFF);
+                    self.c.op(w::I32_AND);
+                    self.c.i32_const(0x01010101i32);
+                    self.c.op(w::I32_MUL);
+                }
+                self.c.local(w::LOCAL_SET, l);
+                l
+            } else {
+                NONE
+            };
+            self.c.local(w::LOCAL_GET, dl);
+            if bl != NONE {
+                self.c.local(w::LOCAL_GET, bl);
+            } else if is_const {
+                self.c.i32_const((b8 * 0x01010101u64) as i32);
+            } else {
+                self.get(byte);
+                self.c.i32_const(0xFF);
+                self.c.op(w::I32_AND);
+                self.c.i32_const(0x01010101i32);
+                self.c.op(w::I32_MUL);
+            }
+            self.store_al(T_I32, doff, 0);
+            if n > 4 {
+                self.c.local(w::LOCAL_GET, dl);
+                self.c.local(w::LOCAL_GET, bl);
+                self.store_al(T_I32, doff + n - 4, 0);
+            }
+            return;
+        }
+        let mut k: u32 = 0;
+        let bl = if !is_const && n == 3 {
+            let l = self.tmp(w::I32);
+            self.get(byte);
+            self.c.local(w::LOCAL_SET, l);
+            l
+        } else {
+            NONE
+        };
+        if n >= 2 {
+            self.c.local(w::LOCAL_GET, dl);
+            if is_const {
+                self.c.i32_const((b8 * 0x0101u64) as i32);
+            } else {
+                if bl != NONE {
+                    self.c.local(w::LOCAL_GET, bl);
+                } else {
+                    self.get(byte);
+                }
+                self.c.i32_const(0xFF);
+                self.c.op(w::I32_AND);
+                self.c.i32_const(0x0101i32);
+                self.c.op(w::I32_MUL);
+            }
+            self.store_al(T_I16, doff, 0);
+            k = 2;
+        }
+        if k < n {
+            self.c.local(w::LOCAL_GET, dl);
+            if is_const {
+                self.c.i32_const(b8 as i32);
+            } else if bl != NONE {
+                self.c.local(w::LOCAL_GET, bl);
+            } else {
+                self.get(byte);
+            }
+            self.store_al(T_I8, doff + k, 0);
+        }
+    }
+
     // Narrow integer of type `t` on the stack (zero-extended in i32): sign-extended to 32 bits.
     fn sx(self: &mut Self, t: u8) {
         if t == T_I8 {
@@ -3090,6 +3271,19 @@ extend Gen {
             return self.asm_inst(t);
         }
         if op == O_MEMCPY || op == O_MEMSET {
+            let mut n: u64 = 0;
+            let lim: u64 = ast::pick(self.simd, 128u64, 64u64);
+            if self.const_of(t.c, &mut n) && n > 0 && n <= lim && (op == O_MEMSET || t.aux != MEM_OVERLAP) {
+                let nu = n as u32;
+                let (dl, doff) = self.mem_base(t.a, nu);
+                if op == O_MEMSET {
+                    self.fill_mem(dl, doff, t.b, nu);
+                } else {
+                    let (sl, soff) = self.mem_base(t.b, nu);
+                    self.copy_mem(dl, doff, sl, soff, nu);
+                }
+                return true;
+            }
             // The bulk memory forms (`memory.copy` takes overlapping regions as memmove does), on memory 0.
             self.get(t.a);
             self.get(t.b);

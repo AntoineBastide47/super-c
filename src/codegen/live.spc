@@ -2827,11 +2827,17 @@ extend Live {
             }
         }
         let mut k: u64 = 0;
-        if t.op != O_SHL && t.op != O_LSHR || !const_of(b, t.b, &mut k) || k >= bits as u64 {
+        if t.op != O_SHL && t.op != O_LSHR && t.op != O_ASHR || !const_of(b, t.b, &mut k) || k >= bits as u64 {
             return false;
+        }
+        if bits == 32 && k > 0 {
+            return true;
         }
         if t.op == O_LSHR {
             return self.zero_above(b, t.a, d - 1);
+        }
+        if t.op == O_ASHR {
+            return false;
         }
         return shl_fits(b, t, k) && !self.sunk[t.a as usize] && self.carry[t.a as usize] == CARRY_NONE;
     }

@@ -11009,6 +11009,55 @@ b0(v0: ptr, v1: i64):
     }
 }
 
+// wasm32: constant-size memset and non-overlapping memcpy up to 128 B emit inline v128/i64 stores
+// instead of `memory.fill` (`0xFC 0x0B`) or `memory.copy` (`0xFC 0x0A`) bulk-memory hostcalls.
+@test
+fn wasm_small_const_memset_and_memcpy_inline_without_bulk_ops() {
+    let small = M"(lir ptr 4
+sym @f64 fn global
+sym @c128 fn global
+fn @f64
+  sig (ptr, i8) -> void
+b0(v0: ptr, v1: i8):
+  v2 = iconst.i32 64
+  memset v0, v1, v2
+  ret
+fn @c128
+  sig (ptr, ptr) -> void
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i32 128
+  memcpy v0, v1, v2
+  ret
+)";
+    let large = M"(lir ptr 4
+sym @f256 fn global
+fn @f256
+  sig (ptr, i8) -> void
+b0(v0: ptr, v1: i8):
+  v2 = iconst.i32 256
+  memset v0, v1, v2
+  ret
+)";
+    let mut ws = Vector::<u8>::new();
+    let mut wl = Vector::<u8>::new();
+    assert(object_of(small, tgt::axis_index("wasm", false), tgt::axis_index("wasm32", true), 0, &mut ws), "small wasm");
+    assert(object_of(large, tgt::axis_index("wasm", false), tgt::axis_index("wasm32", true), 0, &mut wl), "large wasm");
+    let mut small_bulk = false;
+    for k in 0..ws.len() - 2 {
+        if ws[k] == 0xFC && (ws[k + 1] == 0x0A || ws[k + 1] == 0x0B) && ws[k + 2] == 0x00 {
+            small_bulk = true;
+        }
+    }
+    let mut large_bulk = false;
+    for k in 0..wl.len() - 2 {
+        if wl[k] == 0xFC && wl[k + 1] == 0x0B && wl[k + 2] == 0x00 {
+            large_bulk = true;
+        }
+    }
+    assert(!small_bulk, "wasm32 <=128B memset/memcpy must inline without memory.fill/copy");
+    assert(large_bulk, "wasm32 256B memset should still use memory.fill");
+}
+
 // arm64: a value made in the register of an operand that dies at it (`take_dying`), before a conversion
 // that keeps its bits and whose result the plan holds in that same register (`next_reg` binds the result
 // there): the result keeps the register. The 0 or 1 of two comparisons of a byte, zero-extended into a

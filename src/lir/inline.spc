@@ -1236,13 +1236,19 @@ extend Inliner {
                 // on any warm non-slow call site (net neutral on code size because the callee disappears),
                 // or on a warm loop call site with a higher ceiling.
                 let sole_n = e.insts.len() as u32;
-                let sole_fast = bu.all >= X64_FAST.all;
+                let sole_fast = bu.warm >= X64_FAST.warm;
+                let e_sb = slot_bytes(e);
+                let low_frame = e_sb <= 1024 && slot_bytes(c) + e_sb <= 2048;
                 let sole_loop = self.in_loop[k] && bu.all >= X64_SPEED.all && (!c_small || ci_sole) && (sole_n <= ast::pick(
                     sole_fast,
                     800u32,
                     600u32,
-                ) && size + sole_n <= 3000 || sole_n <= ast::pick(sole_fast, 400u32, 300u32) && size + sole_n <= 6000);
-                let sole_gen = (!c_small || c_fwd || ci_sole) && sole_n <= bu.all && size + sole_n <= 2800;
+                ) && size + sole_n <= 3000 || sole_n <= ast::pick(sole_fast, 400u32, 300u32) && size + sole_n <= 6000 || sole_fast && low_frame && (sole_n <= 1000 && size + sole_n <= 4500 || sole_n <= 600 && size + sole_n <= 6500));
+                let sole_gen = (!c_small || c_fwd || ci_sole) && (sole_n <= bu.all && size + sole_n <= 2800 || sole_fast && low_frame && sole_n <= ast::pick(
+                    bu.all >= FAST.all,
+                    1800u32,
+                    1050u32,
+                ) && size + sole_n <= ast::pick(bu.all >= FAST.all, 5000u32, 3600u32));
                 let sole_slot = sole_n <= bu.all * 2 && size + sole_n <= 3000 && slot_params(
                     e,
                     c,
@@ -2193,6 +2199,15 @@ const fn site_of(c: &Body, i: u32, copy: bool) u32 {
     } else {
         s
     };
+}
+
+// Total bytes of the stack slots of body `b`.
+const fn slot_bytes(b: &Body) u64 {
+    let mut sum: u64 = 0;
+    for s in 0..b.slots.len() {
+        sum += b.slots[s].size;
+    }
+    return sum;
 }
 
 // The new value of callee value `v` at site `s`.

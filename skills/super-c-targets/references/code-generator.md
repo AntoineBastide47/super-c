@@ -82,15 +82,16 @@ function. Never emit wrong machine code.
   (`split_pairs`), with multi-word carry chains fused via `FOLD_ADC`. Narrow integer upper bits
   are undefined unless tracked `Va.clean`.
 - **Views (`FOLD_VIEW`):** bit-preserving conversions (truncations, ptr/int casts, same-size
-  vector casts, zero extensions of `zero_above` values) alias their operand (`Live::view`,
-  `Live::seen`, `Live::arg`) with zero registers and zero emitted instructions. Reloads bind
-  the full value; `Core::narrow` disables `clean` shortcuts on narrower views; `Live::wide`
-  values extend at definition and store 8 bytes wide.
+  vector casts, zero extensions of `zero_above` values including 32-bit constant non-zero shifts)
+  alias their operand (`Live::view`, `Live::seen`, `Live::arg`) with zero registers and zero
+  emitted instructions. Reloads bind the full value; `Core::narrow` disables `clean` shortcuts on
+  narrower views; `Live::wide` values extend at definition and store 8 bytes wide.
 - **Inline block copies/fills (`mem_block`):** constant `memcpy`/`memset` up to 128 bytes
-  (`place::MEM_INLINE`; 256 bytes on arm64 and x86-64 for `memset` and non-overlapping `memcpy`)
-  emit inline; overlapping copies (`memcpy.overlap`) load all chunks before storing (never copy
-  overlapping enum fields chunk by chunk). Warm variable-size `memset`/`memcpy` call per-object
-  shared SIMD leaf stubs in warm `S_TEXT` (`__sc_out.mset0`, `__sc_out.mset`, `__sc_out.mcpy`,
+  (`place::MEM_INLINE`; 256 bytes on arm64 and x86-64 for `memset` and non-overlapping `memcpy`,
+  128 bytes on wasm32 with SIMD128 `v128.store` or 64 bytes scalar `i64.store`) emit inline;
+  overlapping copies (`memcpy.overlap`) load all chunks before storing (never copy overlapping
+  enum fields chunk by chunk). Warm variable-size `memset`/`memcpy` call per-object shared SIMD
+  leaf stubs in warm `S_TEXT` (`__sc_out.mset0`, `__sc_out.mset`, `__sc_out.mcpy`,
   `__sc_out.mmov`) up to 2048 bytes (`memset`), 512 bytes (`memcpy`), and 64 bytes overlap-safe
   (`memcpy.overlap`), tail-branching to libc above that limit.
 - **Hardened atomics (`CG_RELAXED_ACQUIRE`):** when `-frelaxed-acquire` / `-fno-weak-relaxed-atomics`
@@ -152,9 +153,12 @@ Read the target `.spc` file for full tables:
     arguments).
   - **Wasm32 (`wasmgen.spc`):** `VOP_VDOT` widening dot reductions
     (`i32x4.relaxed_dot_i8x16_i7x16_add_s` on `relaxed-simd`, `extadd_pairwise` fallback on
-    `simd128`), `@tail_call` bodies lower returning direct and indirect calls to
-    `return_call` (`0x12`) and `return_call_indirect` (`0x13`), emit the `+tail-call` target
-    feature in `wasmobj.spc`, and refuse if a tail call cannot lower.
+    `simd128`), `Isa.fill_inline = true` inlining constant-size `O_MEMSET` and non-overlapping
+    `O_MEMCPY` up to 128 B with SIMD128 `v128.store`/`v128.load` (64 B scalar `i64.store`) via
+    `fill_mem`/`copy_mem` before falling back to `memory.fill`/`memory.copy`, and `@tail_call`
+    bodies lower returning direct and indirect calls to `return_call` (`0x12`) and
+    `return_call_indirect` (`0x13`), emit the `+tail-call` target feature in `wasmobj.spc`, and
+    refuse if a tail call cannot lower.
   - **Assembly (`src/target/assembler.spc`):** module-level and inline `O_ASM` assemble via
     the ISA tables; `.alt_entry` marks secondary function entries (`SF_ALT`).
   - **Scalar copy levels:** see `super-c-compiler-internals` (`references/simd-backends.md`).

@@ -29665,3 +29665,45 @@ b6:
         same_result(&before, &after, "drive", args, want);
     }
 }
+
+@test
+fn nonzero_add_zext_threads_past_zero_check() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @ext fn global
+sym @probe fn global
+fn @probe
+  sig (i32, i32) -> i64
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 3
+  v5 = iconst.i64 2
+  v6 = zext.i64 v0
+  v7 = add.i64 v6, v4
+  v8 = icmp.ne v1, v2
+  br v8, b1, b2
+b1:
+  v9 = add.i64 v7, v5
+  jmp b3(v9)
+b2:
+  v10 = call.i64 @ext(v7) : (i64) -> i64
+  jmp b3(v10)
+b3(v11: i64):
+  v12 = icmp.ne v11, v3
+  br v12, b4, b5
+b4:
+  v13 = add.i64 v11, v4
+  ret v13
+b5:
+  ret v3
+)",
+    );
+    verified(&a);
+    let t = text_of(&a, "probe");
+    // `b1` (`zext(u32) + 3 + 2`) is provably nonzero and must thread past the `!= 0` check straight to
+    // the return-add block, collapsing `b3` into `b2` (5 blocks `b0..b4` instead of 6).
+    assert(!t.contains("b5:"), t.as_str());
+    assert(t.contains("v11 = icmp.ne v10, v4"), t.as_str());
+    let _ = b;
+}
