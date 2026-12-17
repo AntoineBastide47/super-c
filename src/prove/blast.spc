@@ -890,6 +890,21 @@ extend Blaster {
         return self.ok;
     }
 
+    // Assert formula `t` (`pos`) guarded by a fresh assumption literal `act` (`act ==> (pos ? t : !t)`).
+    // Returns `act` (positive literal), or `NONE` on encoding limit.
+    pub(package) fn assert_guarded(self: &mut Self, tm: &Terms, t: u32, pos: bool) u32 {
+        let l = self.form(tm, t);
+        if l == NONE {
+            return NONE;
+        }
+        let act = self.fresh();
+        self.cnf.push_binary(act ^ 1, l ^ (!pos) as u32);
+        if !self.ok {
+            return NONE;
+        }
+        return act;
+    }
+
     // Assert all theory literals `lits` in bit-blasting mode: first fix top-level integer leaves
     // equated to constants so downstream gates fold away, then encode top-level integer equalities
     // and disequalities directly without an `eqv` gate chain.

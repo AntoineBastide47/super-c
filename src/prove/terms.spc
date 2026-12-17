@@ -1452,6 +1452,8 @@ pub(package) struct Terms {
     ix_ctrl: Vector<u8>,
     ix_vals: Vector<u32>,
     ix_len: usize,
+    ix_dirty: Vector<u32>,
+    ix_dirty_full: bool,
     pub(package) true_id: u32,
     pub(package) false_id: u32,
     pub(package) args: Vector<u32>,
@@ -1533,6 +1535,8 @@ extend Terms {
             ix_ctrl: Vector::<u8>::new(),
             ix_vals: Vector::<u32>::new(),
             ix_len: 0,
+            ix_dirty: Vector::<u32>::new(),
+            ix_dirty_full: false,
             true_id: NONE,
             false_id: NONE,
             args: Vector::<u32>::new(),
@@ -1572,8 +1576,18 @@ extend Terms {
                 fill_u8(&mut self.ix_ctrl, CTRL_EMPTY);
             }
         } else if self.ix_ctrl.len() != 0 {
-            fill_u8(&mut self.ix_ctrl, CTRL_EMPTY);
+            if !self.ix_dirty_full && self.ix_dirty.len() * 8 < self.ix_ctrl.len() {
+                let cp = self.ix_ctrl.as_mut_ptr();
+                let dp = self.ix_dirty.as_ptr();
+                for i in 0..self.ix_dirty.len() {
+                    unsafe cp[dp[i] as usize] = CTRL_EMPTY;
+                }
+            } else {
+                fill_u8(&mut self.ix_ctrl, CTRL_EMPTY);
+            }
         }
+        self.ix_dirty.clear_copy();
+        self.ix_dirty_full = false;
         self.ix_len = 0;
         self.true_id = NONE;
         self.false_id = NONE;
@@ -1602,6 +1616,33 @@ extend Terms {
         vec_decommit_keep(&mut self.mfs, 65536, 4 * 1024 * 1024);
         vec_decommit_keep(&mut self.mst, 65536, 4 * 1024 * 1024);
         self.big_guard.clear_if_sole();
+    }
+
+    // O(touched) reset for small pure mathematical bodies: clears only occupied SwissTable slots
+    // and resets compact vectors without decommit or full-table memset.
+    pub(package) fn reset_fast(self: &mut Self) {
+        if self.ix_dirty_full || self.big_seen || self.choices.len() != 0 || self.shapes.len() != 0 || self.ts.len() > 512 || self.ix_ctrl.len() > 65536 {
+            self.clear();
+            return;
+        }
+        let cp = self.ix_ctrl.as_mut_ptr();
+        let dp = self.ix_dirty.as_ptr();
+        for i in 0..self.ix_dirty.len() {
+            unsafe cp[dp[i] as usize] = CTRL_EMPTY;
+        }
+        self.ix_dirty.clear_copy();
+        self.ix_len = 0;
+        self.ts.clear_copy();
+        if self.nums.len() > 2 {
+            self.nums.truncate_copy(2);
+        }
+        self.true_id = NONE;
+        self.false_id = NONE;
+        self.args.clear_copy();
+        self.nvars = 0;
+        self.bitty.clear_copy();
+        self.lf.clear_copy();
+        self.forms.clear_copy();
     }
 
     @always_inline
@@ -1763,6 +1804,7 @@ extend Terms {
             self.ix_ctrl = nc;
             self.ix_vals = nv;
         }
+        self.ix_dirty_full = true;
         let ng = new_cap >> 4;
         let gmask = ng - 1;
         let empty_v = Simd::<u8, 16>::splat(CTRL_EMPTY);
@@ -1900,6 +1942,13 @@ extend Terms {
         self.ts.push(t);
         unsafe self.ix_ctrl.as_mut_ptr()[slot] = (h >> 57) as u8;
         unsafe self.ix_vals.as_mut_ptr()[slot] = n;
+        if !self.ix_dirty_full {
+            if self.ix_dirty.len() < 512 {
+                self.ix_dirty.push(slot as u32);
+            } else {
+                self.ix_dirty_full = true;
+            }
+        }
         self.ix_len += 1;
         self.lf.push(NONE);
         if op == T_ADD || op == T_SUB || op == T_NEG || mul_const {

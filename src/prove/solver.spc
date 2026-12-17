@@ -753,6 +753,22 @@ struct Lp {
     col_bits: Vector<u64>, // column-major row-occurrence bitmatrix: `col_stride` words per var
     col_stride: usize,
     expl: Vector<QMult>, // the last conflict
+    diff_head: Vector<u32>,
+    diff_edges: Vector<DiffEdge>,
+    diff_dist: Vector<i64>,
+    diff_pred_v: Vector<u32>,
+    diff_pred_e: Vector<u32>,
+    diff_cnt: Vector<u32>,
+    diff_inq: Vector<u8>,
+    diff_q: Vector<u32>,
+    diff_skip_lo: Vector<u32>,
+    diff_skip_hi: Vector<u32>,
+    diff_has_lo: Vector<u8>,
+    diff_has_hi: Vector<u8>,
+    diff_lo: Vector<i64>,
+    diff_hi: Vector<i64>,
+    diff_lo_r: Vector<RowRef>,
+    diff_hi_r: Vector<RowRef>,
     ovf: LpOvf,
     ovf_seen: bool, // a load since `Solver::implies` began ran out of bits
     big: bool, // a load or a row since `Solver::lemma_found` began was over the tableau's bound
@@ -760,6 +776,15 @@ struct Lp {
 }
 
 const NO_ROW: RowRef = RowRef { i: NONE, kind: RW_IN };
+
+// Directed edge `u -> to` of weight `w` encoding `x_to - x_u <= w` in the `i64` difference-logic fast path.
+@derive(Copy)
+struct DiffEdge {
+    to: u32,
+    next: u32,
+    w: i64,
+    r: RowRef,
+}
 
 // A nonzero cell of a tableau row: its variable and coefficient.
 struct Cell {
@@ -804,6 +829,431 @@ extend Lp {
         vec_decommit_keep(&mut self.acc, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.col_bits, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.expl, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_head, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_edges, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_dist, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_pred_v, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_pred_e, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_cnt, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_inq, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_q, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_skip_lo, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_skip_hi, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_has_lo, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_has_hi, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_lo, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_hi, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_lo_r, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_hi_r, KEEP, VA_CAP);
+    }
+
+    @always_inline
+    fn diff_add_edge(self: &mut Self, from: u32, to: u32, w: i64, r: RowRef) {
+        let ei = self.diff_edges.len() as u32;
+        let next = self.diff_head[from as usize];
+        self.diff_edges.push(DiffEdge { to: to, next: next, w: w, r: r });
+        self.diff_head.set(from as usize, ei);
+    }
+
+    // Pure-`i64` difference-logic fast path (FIFO SPFA with immediate 1-var bound conflict check
+    // and predecessor-chain cycle detection) for systems where every row has
+    // 0, 1, or 2 terms with unit opposite coefficients (`x - y <= k`, `x <= k`, `-x <= k`) and
+    // inline `i64` constants. Returns:
+    // - `L_CONFLICT` with an exact `Q = 1` Farkas cycle certificate in `self.expl`,
+    // - `L_FEAS` with an exact integer model in `self.val[0..self.na]` satisfying all bounds, or
+    // - `L_ABORT` when any row is non-difference or any intermediate value overflows `i64`
+    //   (caller then escalates cleanly to full `Num`/`Q` Simplex).
+    pub(package) fn try_diff_i64(
+        self: &mut Self,
+        tm: &Terms,
+        rows: &Vector<LRow>,
+        pool: &Vector<LinTerm>,
+        warm: &Map<u32, Num>,
+        from_warm: bool,
+    ) u8 {
+        const RAW_ONE: u64 = 2u64;
+        const RAW_NEG_ONE: u64 = (-2i64) as u64;
+        let nr = rows.len();
+        if nr > 4096 {
+            return L_ABORT;
+        }
+        // Fast structural check before touching any map or graph buffers.
+        for r in 0..nr {
+            let x = rows[r];
+            if x.len > 2 || (x.k.raw & 1) != 0 {
+                return L_ABORT;
+            }
+            if x.len == 1 {
+                let c0 = pool[x.start as usize].c.raw;
+                if c0 != RAW_ONE && c0 != RAW_NEG_ONE {
+                    return L_ABORT;
+                }
+            } else if x.len == 2 {
+                let c0 = pool[x.start as usize].c.raw;
+                let c1 = pool[x.start as usize + 1].c.raw;
+                if !(c0 == RAW_ONE && c1 == RAW_NEG_ONE || c0 == RAW_NEG_ONE && c1 == RAW_ONE) {
+                    return L_ABORT;
+                }
+            }
+        }
+        self.atom.clear_copy();
+        self.ix.clear();
+        for j in 0..pool.len() {
+            let t = pool[j].atom;
+            let (_, added) = self.ix.get_or_insert(t, self.atom.len() as u32);
+            if added {
+                self.atom.push(t);
+                if self.atom.len() > 2048 {
+                    return L_ABORT;
+                }
+            }
+        }
+        let na = self.atom.len();
+        let z = na as u32;
+        let nv = na + 1;
+        vec_simd_fill_u32(&mut self.diff_head, nv, NONE);
+        self.diff_edges.clear_copy();
+        self.diff_skip_lo.clear_copy();
+        self.diff_skip_hi.clear_copy();
+        if self.diff_dist.len() < nv {
+            self.diff_dist.resize_default(nv);
+        }
+        self.diff_dist.set(na, 0);
+        vec_simd_fill_u8(&mut self.diff_has_lo, na, 0);
+        vec_simd_fill_u8(&mut self.diff_has_hi, na, 0);
+        if self.diff_lo.len() < na {
+            self.diff_lo.resize_default(na);
+            self.diff_hi.resize_default(na);
+            let empty_r = RowRef { i: 0, kind: 0 };
+            self.diff_lo_r.reserve(na - self.diff_lo_r.len());
+            self.diff_hi_r.reserve(na - self.diff_hi_r.len());
+            while self.diff_lo_r.len() < na {
+                self.diff_lo_r.push(empty_r);
+                self.diff_hi_r.push(empty_r);
+            }
+        }
+        let q1 = q_int(Num::one());
+        // Add atom type bounds (`RW_LO`: `0 - x <= -lo`, `RW_HI`: `x - 0 <= hi`) in negated-potential
+        // form `y = -x` (`u -> v` with weight `w` encodes `x_u - x_v <= w`, i.e. `y_v - y_u <= w`),
+        // tracking tightest 1-variable bounds for immediate 2-row conflict certification.
+        for j in 0..na {
+            let t = self.atom[j];
+            let (lo, hi) = tm.atom_bounds(t);
+            let mut has_l = false;
+            let mut li: i64 = 0;
+            if let Some(l) = lo {
+                if (l.raw & 1) == 0 {
+                    has_l = true;
+                    li = l.to_i64_inline();
+                    let lr = RowRef { i: t, kind: RW_LO };
+                    self.diff_has_lo.set(j, 1);
+                    self.diff_lo.set(j, li);
+                    self.diff_lo_r.set(j, lr);
+                    self.diff_add_edge(z, j as u32, -li, lr);
+                } else {
+                    self.diff_skip_lo.push(j as u32);
+                }
+            }
+            let mut has_h = false;
+            let mut hi_i: i64 = 0;
+            if let Some(h) = hi {
+                if (h.raw & 1) == 0 {
+                    has_h = true;
+                    hi_i = h.to_i64_inline();
+                    let hr = RowRef { i: t, kind: RW_HI };
+                    self.diff_has_hi.set(j, 1);
+                    self.diff_hi.set(j, hi_i);
+                    self.diff_hi_r.set(j, hr);
+                    self.diff_add_edge(j as u32, z, hi_i, hr);
+                } else {
+                    self.diff_skip_hi.push(j as u32);
+                }
+            }
+            if has_l && has_h && li > hi_i {
+                self.na = na;
+                self.nr = 0;
+                self.nv = na;
+                self.expl.clear_copy();
+                self.expl.push(QMult { r: self.diff_lo_r[j], q: q1 });
+                self.expl.push(QMult { r: self.diff_hi_r[j], q: q1 });
+                self.ovf_seen = self.ovf_seen || self.ovf.hit;
+                self.ovf.hit = false;
+                self.pivots = 0;
+                return L_CONFLICT;
+            }
+            let mut w0: i64 = 0;
+            if from_warm {
+                if let Some(wx) = warm.get(&t) {
+                    if (wx.raw & 1) == 0 {
+                        w0 = wx.to_i64_inline();
+                    } else {
+                        return L_ABORT;
+                    }
+                }
+            }
+            if has_l && w0 < li {
+                w0 = li;
+            }
+            if has_h && w0 > hi_i {
+                w0 = hi_i;
+            }
+            self.diff_dist.set(j, -w0);
+        }
+        // Add difference rows (`sum c_i * x_i + k <= 0` => `sum c_i * x_i <= -k`).
+        // Check 0-term and 1-term bound contradictions immediately in row order so minimal
+        // 1- or 2-row cores are always found before any multi-hop SPFA cycle.
+        for r in 0..nr {
+            let x = rows[r];
+            let w = -x.k.to_i64_inline();
+            if x.len == 0 {
+                if w < 0 {
+                    self.na = na;
+                    self.nr = 0;
+                    self.nv = na;
+                    self.expl.clear_copy();
+                    self.expl.push(QMult { r: x.r, q: q1 });
+                    self.ovf_seen = self.ovf_seen || self.ovf.hit;
+                    self.ovf.hit = false;
+                    self.pivots = 0;
+                    return L_CONFLICT;
+                }
+                continue;
+            }
+            if x.len == 1 {
+                let e0 = pool[x.start as usize];
+                let va = *self.ix.get(&e0.atom).unwrap();
+                let vi = va as usize;
+                if e0.c.raw == RAW_ONE {
+                    // x_a <= w
+                    if self.diff_has_lo[vi] != 0 && self.diff_lo[vi] > w {
+                        self.na = na;
+                        self.nr = 0;
+                        self.nv = na;
+                        self.expl.clear_copy();
+                        self.expl.push(QMult { r: self.diff_lo_r[vi], q: q1 });
+                        self.expl.push(QMult { r: x.r, q: q1 });
+                        self.ovf_seen = self.ovf_seen || self.ovf.hit;
+                        self.ovf.hit = false;
+                        self.pivots = 0;
+                        return L_CONFLICT;
+                    }
+                    if self.diff_has_hi[vi] == 0 || w < self.diff_hi[vi] {
+                        self.diff_has_hi.set(vi, 1);
+                        self.diff_hi.set(vi, w);
+                        self.diff_hi_r.set(vi, x.r);
+                    }
+                    self.diff_add_edge(va, z, w, x.r);
+                    if w != i64::MIN && -w > self.diff_dist[vi] {
+                        self.diff_dist.set(vi, -w);
+                    }
+                } else {
+                    // -x_a <= w  =>  x_a >= -w
+                    let lb = -w;
+                    if self.diff_has_hi[vi] != 0 && lb > self.diff_hi[vi] {
+                        self.na = na;
+                        self.nr = 0;
+                        self.nv = na;
+                        self.expl.clear_copy();
+                        self.expl.push(QMult { r: x.r, q: q1 });
+                        self.expl.push(QMult { r: self.diff_hi_r[vi], q: q1 });
+                        self.ovf_seen = self.ovf_seen || self.ovf.hit;
+                        self.ovf.hit = false;
+                        self.pivots = 0;
+                        return L_CONFLICT;
+                    }
+                    if self.diff_has_lo[vi] == 0 || lb > self.diff_lo[vi] {
+                        self.diff_has_lo.set(vi, 1);
+                        self.diff_lo.set(vi, lb);
+                        self.diff_lo_r.set(vi, x.r);
+                    }
+                    self.diff_add_edge(z, va, w, x.r);
+                    if w < self.diff_dist[vi] {
+                        self.diff_dist.set(vi, w);
+                    }
+                }
+                continue;
+            }
+            let e0 = pool[x.start as usize];
+            let e1 = pool[x.start as usize + 1];
+            let va = *self.ix.get(&e0.atom).unwrap();
+            let vb = *self.ix.get(&e1.atom).unwrap();
+            if va == vb {
+                if w < 0 {
+                    self.na = na;
+                    self.nr = 0;
+                    self.nv = na;
+                    self.expl.clear_copy();
+                    self.expl.push(QMult { r: x.r, q: q1 });
+                    self.ovf_seen = self.ovf_seen || self.ovf.hit;
+                    self.ovf.hit = false;
+                    self.pivots = 0;
+                    return L_CONFLICT;
+                }
+                continue;
+            }
+            if e0.c.raw == RAW_ONE {
+                // x_a - x_b <= w  =>  edge a -> b of weight w
+                self.diff_add_edge(va, vb, w, x.r);
+            } else {
+                // x_b - x_a <= w  =>  edge b -> a of weight w
+                self.diff_add_edge(vb, va, w, x.r);
+            }
+        }
+        // FIFO SPFA with immediate predecessor-chain cycle check so shortest-hop contradictions
+        // are certified on first wrap-around (avoiding value-biased SLF cycles and multi-round overflow).
+        let qcap = nv + 1;
+        vec_simd_fill_u32(&mut self.diff_pred_v, nv, NONE);
+        vec_simd_fill_u32(&mut self.diff_pred_e, nv, NONE);
+        vec_simd_fill_u32(&mut self.diff_cnt, nv, 0);
+        vec_simd_fill_u8(&mut self.diff_inq, nv, 0);
+        if self.diff_q.len() < qcap {
+            vec_grow_zero_u32(&mut self.diff_q, qcap);
+        }
+        let mut qh: usize = 0;
+        let mut qt: usize = 0;
+        for u in 0..nv {
+            if self.diff_head[u] != NONE {
+                self.diff_inq.set(u, 1);
+                self.diff_q.set(qt, u as u32);
+                qt += 1;
+            }
+        }
+        let max_pops = (nv * 16).max(256).min(16384);
+        let max_edges = self.diff_edges.len();
+        for _step in 0..max_pops {
+            if qh == qt {
+                break;
+            }
+            let u = self.diff_q[qh] as usize;
+            qh = pick(qh + 1 == qcap, 0usize, qh + 1);
+            self.diff_inq.set(u, 0);
+            let du = self.diff_dist[u];
+            let mut ei = self.diff_head[u];
+            for _e in 0..max_edges {
+                if ei == NONE {
+                    break;
+                }
+                let ed = self.diff_edges[ei as usize];
+                let v = ed.to as usize;
+                let cand = switch du.checked_add(ed.w) {
+                    Some(val) => val,
+                    None => {
+                        return L_ABORT;
+                    },
+                };
+                if cand < self.diff_dist[v] {
+                    self.diff_dist.set(v, cand);
+                    self.diff_pred_v.set(v, u as u32);
+                    self.diff_pred_e.set(v, ei);
+                    let cv = self.diff_cnt[v] + 1;
+                    self.diff_cnt.set(v, cv);
+                    // Detect a cycle immediately by checking if `v` appears on `u`'s predecessor chain
+                    // (bounded walk up to `nv` when `cv >= 2` or `u == v`).
+                    let mut hit_cycle = u == v || cv >= nv as u32;
+                    if !hit_cycle && cv >= 2 {
+                        let mut walk = u;
+                        let max_walk = nv.min(16);
+                        for _w in 0..max_walk {
+                            let pv = self.diff_pred_v[walk];
+                            if pv == NONE {
+                                break;
+                            }
+                            if pv as usize == v {
+                                hit_cycle = true;
+                                break;
+                            }
+                            walk = pv as usize;
+                        }
+                    }
+                    if hit_cycle {
+                        let mut cur = v;
+                        if cv >= nv as u32 {
+                            for _b in 0..nv {
+                                let pv = self.diff_pred_v[cur];
+                                if pv == NONE {
+                                    return L_ABORT;
+                                }
+                                cur = pv as usize;
+                            }
+                        }
+                        let start = cur;
+                        self.expl.clear_copy();
+                        let mut cyc_sum: i128 = 0;
+                        let mut cyc_ok = false;
+                        for _c in 0..nv + 1 {
+                            let pe = self.diff_pred_e[cur];
+                            let pv = self.diff_pred_v[cur];
+                            if pe == NONE || pv == NONE {
+                                break;
+                            }
+                            let ced = self.diff_edges[pe as usize];
+                            cyc_sum += ced.w;
+                            self.expl.push(QMult { r: ced.r, q: q1 });
+                            cur = pv as usize;
+                            if cur == start {
+                                cyc_ok = true;
+                                break;
+                            }
+                        }
+                        if !cyc_ok || cyc_sum >= 0 {
+                            return L_ABORT;
+                        }
+                        self.na = na;
+                        self.nr = 0;
+                        self.nv = na;
+                        self.ovf_seen = self.ovf_seen || self.ovf.hit;
+                        self.ovf.hit = false;
+                        self.pivots = 0;
+                        return L_CONFLICT;
+                    }
+                    if self.diff_inq[v] == 0 {
+                        self.diff_inq.set(v, 1);
+                        self.diff_q.set(qt, v as u32);
+                        qt = pick(qt + 1 == qcap, 0usize, qt + 1);
+                    }
+                }
+                ei = ed.next;
+            }
+        }
+        if qh != qt {
+            return L_ABORT;
+        }
+        // Feasible: shift by virtual zero node `z` (`x_j = y_z - y_j`) to extract an exact integer model.
+        let dz = self.diff_dist[na];
+        self.val.clear_copy();
+        for j in 0..na {
+            let vj = switch dz.checked_sub(self.diff_dist[j]) {
+                Some(val) => val,
+                None => {
+                    return L_ABORT;
+                },
+            };
+            self.val.push(q_int(Num::from_i64(vj)));
+        }
+        // Verify any skipped non-inline atom bounds (`u64::MAX`, `i64::MIN`, etc.).
+        for k in 0..self.diff_skip_lo.len() {
+            let idx = self.diff_skip_lo[k] as usize;
+            if let Some(lb) = tm.low(self.atom[idx]) {
+                if self.val[idx].n < lb {
+                    return L_ABORT;
+                }
+            }
+        }
+        for k in 0..self.diff_skip_hi.len() {
+            let idx = self.diff_skip_hi[k] as usize;
+            if let Some(hb) = tm.high(self.atom[idx]) {
+                if hb < self.val[idx].n {
+                    return L_ABORT;
+                }
+            }
+        }
+        self.na = na;
+        self.nr = 0;
+        self.nv = na;
+        self.ovf_seen = self.ovf_seen || self.ovf.hit;
+        self.ovf.hit = false;
+        self.pivots = 0;
+        return L_FEAS;
     }
 
     // Set up the rows `rows` (terms in `pool`), each atom as near 0 as its bounds allow, or with
@@ -1197,6 +1647,9 @@ extend Lp {
         old.extend_copy(&self.scratch);
         let pr = old;
         // Single pass over column `j`'s occurrence bitmatrix: update `val` and eliminate `j` together.
+        let one = Num::one();
+        let theta_inline = theta.d.raw == 2 && (theta.n.raw & 1) == 0;
+        let ti = pick(theta_inline, theta.n.to_i64_inline(), 0i64);
         let base = j * self.col_stride;
         let stride = self.col_stride;
         let mut w: usize = 0;
@@ -1224,8 +1677,22 @@ extend Lp {
                 if c.n.is_zero() {
                     continue;
                 }
+                let c_inline = c.d.raw == 2 && (c.n.raw & 1) == 0;
+                let ci = pick(c_inline, c.n.to_i64_inline(), 0i64);
                 let vw = self.var_of[r2] as usize;
-                self.val.set(vw, q_add(self.val[vw], q_mul(c, theta, &mut self.ovf), &mut self.ovf));
+                let cur_v = self.val[vw];
+                let mut val_fast = false;
+                if c_inline && theta_inline && cur_v.d.raw == 2 && (cur_v.n.raw & 1) == 0 {
+                    if let Some(prod) = (c.n.raw as i64).checked_mul(ti) {
+                        if let Some(sum) = (cur_v.n.raw as i64).checked_add(prod) {
+                            self.val.set(vw, Q { n: Num { raw: sum as u64 }, d: one });
+                            val_fast = true;
+                        }
+                    }
+                }
+                if !val_fast {
+                    self.val.set(vw, q_add(cur_v, q_mul(c, theta, &mut self.ovf), &mut self.ovf));
+                }
                 let mut cur = replace(self.rows.index_mut(r2), Vector::<Cell>::new());
                 self.scratch.clear_copy();
                 let (mut p, mut q) = (0usize, 0usize);
@@ -1248,16 +1715,41 @@ extend Lp {
                         self.scratch.push(cur[p]);
                         p += 1;
                     } else if pj < cj {
-                        let nv = q_mul(c, pr[q].q, &mut self.ovf);
+                        let prq = pr[q].q;
                         q += 1;
+                        let mut nv = Q { n: Num::zero(), d: one };
+                        let mut fast_ok = false;
+                        if c_inline && prq.d.raw == 2 && (prq.n.raw & 1) == 0 {
+                            if let Some(prod) = (prq.n.raw as i64).checked_mul(ci) {
+                                nv = Q { n: Num { raw: prod as u64 }, d: one };
+                                fast_ok = true;
+                            }
+                        }
+                        if !fast_ok {
+                            nv = q_mul(c, prq, &mut self.ovf);
+                        }
                         if !nv.n.is_zero() {
                             self.scratch.push(Cell { j: pj, q: nv });
                             self.col_set(r2, pj as usize);
                         }
                     } else {
-                        let nv = q_add(cur[p].q, q_mul(c, pr[q].q, &mut self.ovf), &mut self.ovf);
+                        let curp = cur[p].q;
+                        let prq = pr[q].q;
                         p += 1;
                         q += 1;
+                        let mut nv = Q { n: Num::zero(), d: one };
+                        let mut fast_ok = false;
+                        if c_inline && curp.d.raw == 2 && (curp.n.raw & 1) == 0 && prq.d.raw == 2 && (prq.n.raw & 1) == 0 {
+                            if let Some(prod) = (prq.n.raw as i64).checked_mul(ci) {
+                                if let Some(sum) = (curp.n.raw as i64).checked_add(prod) {
+                                    nv = Q { n: Num { raw: sum as u64 }, d: one };
+                                    fast_ok = true;
+                                }
+                            }
+                        }
+                        if !fast_ok {
+                            nv = q_add(curp, q_mul(c, prq, &mut self.ovf), &mut self.ovf);
+                        }
                         if !nv.n.is_zero() {
                             self.scratch.push(Cell { j: cj, q: nv });
                         } else {
@@ -2202,21 +2694,48 @@ extend Solver {
                 }
                 continue;
             }
+            let use_inc = !bits;
+            let mut retried_proof = false;
             for _r in 0..SPLITS_MAX + 1 {
-                if !self.kn.seal(tm, hyps, goal) {
-                    break;
-                }
-                let sb = self.sat_budget(SAT_STEPS);
-                let r = self.sat.solve_checked(self.kn.sk_lr_begin(), sb, false);
-                if !self.spend(self.sat.steps / SAT_STEP_COST) {
-                    break;
-                }
-                if r == SAT_REFUTED {
-                    out = self.kn.covered_lr();
-                    break;
-                }
-                if r != SAT_MODEL {
-                    break;
+                if use_inc {
+                    if !self.kn.seal_inc(tm, hyps, goal) {
+                        break;
+                    }
+                    let sb = self.sat_budget(SAT_STEPS);
+                    let r = self.sat.solve_inc(self.kn.skeleton(), self.kn.sk_inc_gen, self.kn.sk_assump, sb);
+                    if !self.spend(self.sat.steps / SAT_STEP_COST) {
+                        break;
+                    }
+                    if r == SAT_REFUTED {
+                        out = self.kn.covered_inc(self.sat.proof_ptr(), self.sat.proof_len());
+                        break;
+                    }
+                    if r == SAT_ABORT && self.sat.inc_proof_over() && !retried_proof {
+                        retried_proof = true;
+                        self.kn.reset_inc();
+                        self.sat.inc_reset();
+                        continue;
+                    }
+                    if r != SAT_MODEL {
+                        break;
+                    }
+                } else {
+                    self.kn.reset_inc();
+                    if !self.kn.seal(tm, hyps, goal) {
+                        break;
+                    }
+                    let sb = self.sat_budget(SAT_STEPS);
+                    let r = self.sat.solve_checked(self.kn.sk_lr_begin(), sb, false);
+                    if !self.spend(self.sat.steps / SAT_STEP_COST) {
+                        break;
+                    }
+                    if r == SAT_REFUTED {
+                        out = self.kn.covered_lr();
+                        break;
+                    }
+                    if r != SAT_MODEL {
+                        break;
+                    }
                 }
                 let mut root = NONE_LIT;
                 lits.clear_copy();
@@ -2480,12 +2999,13 @@ extend Solver {
     // integer disequality, the side of a disjunction that holds (of a conjunction that fails), both
     // sides of an equality of booleans (`model_lits`).
     fn forced(self: &mut Self, tm: &Terms, t: u32) bool {
+        let rl = self.sat.root_level();
         let x = tm.ref_at(t);
         if (x.op == T_EQ || x.op == T_NE) && tm.is_int(x.a) {
             let a = self.kn.skel().atom_var(t, SEL_LT);
-            return a != NONE && self.sat.level_of(a) == 0;
+            return a != NONE && self.sat.level_of(a) <= rl;
         }
-        return self.model_level(tm, t) == 0;
+        return self.model_level(tm, t) <= rl;
     }
 
     // The decision level at which the SAT model fixes the value of formula `t` (NONE for an atom the
@@ -2771,6 +3291,7 @@ extend Solver {
             return;
         }
         self.dirty = false;
+        self.sat.inc_reset();
         const KEEP: usize = 65536;
         const VA_CAP: usize = 8 * 1024 * 1024;
         self.cc_valid = false;
@@ -4569,6 +5090,21 @@ extend Solver {
         }
         self.wit = false;
         let upto = self.pf.facts.len() as u32;
+        let dr = self.lp.try_diff_i64(tm, &self.lrows, &self.lpool, &self.warm, true);
+        if dr == L_FEAS {
+            return NONE;
+        }
+        if dr == L_CONFLICT {
+            if !self.spend(1) {
+                return NONE;
+            }
+            let root = self.new_node();
+            if !self.leaf(root) {
+                return NONE;
+            }
+            self.pf.trees.push(Tree { root: root, ha: a, hb: b, upto: upto });
+            return (self.pf.trees.len() - 1) as u32;
+        }
         if !self.lp.load(tm, &self.lrows, &self.lpool, &self.warm, true) {
             return NONE;
         }
@@ -5457,6 +5993,36 @@ extend Solver {
     // (`Lp::load`): L_CONFLICT with the root of a tree that refutes them, L_FEAS with an integer model
     // in `lp.val` (kept in `warm`), or L_ABORT past a bound.
     fn bb(self: &mut Self, tm: &Terms, from_warm: bool) (u8, u32) {
+        let dr = self.lp.try_diff_i64(tm, &self.lrows, &self.lpool, &self.warm, from_warm);
+        if dr == L_CONFLICT {
+            if !self.spend(1) {
+                return L_ABORT, NONE;
+            }
+            let root = self.new_node();
+            if !self.leaf(root) {
+                return L_ABORT, NONE;
+            }
+            return L_CONFLICT, root;
+        }
+        if dr == L_FEAS {
+            let mut has_mul = false;
+            for a in 0..self.lp.na {
+                let tx = tm.ref_at(self.lp.atom[a]);
+                if tx.op == T_MUL && tm.ref_at(tx.a).op != T_INT && tm.ref_at(tx.b).op != T_INT {
+                    has_mul = true;
+                    break;
+                }
+            }
+            if !has_mul {
+                if !self.spend(1) {
+                    return L_ABORT, NONE;
+                }
+                for a in 0..self.lp.na {
+                    self.warm.insert(self.lp.atom[a], self.lp.val[a].n);
+                }
+                return L_FEAS, NONE;
+            }
+        }
         if !self.lp.load(tm, &self.lrows, &self.lpool, &self.warm, from_warm) {
             return L_ABORT, NONE;
         }

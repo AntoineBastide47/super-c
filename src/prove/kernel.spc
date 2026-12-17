@@ -770,6 +770,164 @@ extend Lrat {
         return false;
     }
 
+    // Verify an incremental LRAT proof containing interleaved original-clause markers
+    // `(id, LRAT_ORIG_TAG, cnf_idx)` and derived RUP steps against `cnf`.
+    // Succeeds when either the empty clause `[]` or the unit clause `[assump ^ 1]` is derived.
+    pub(package) fn check_inc(self: &mut Self, cnf: &Cnf, assump: u32, pf_p: *const u32, pf_len: usize) bool {
+        self.spans.clear_copy();
+        let nv = cnf.nv as usize;
+        let nl = 2 * nv;
+        let nl32 = nl as u32;
+        if self.val.len() < nl {
+            self.val.resize_default(nl);
+        }
+        let cnf_lp = cnf.p_lits;
+        let cnf_ep = cnf.p_ends;
+        let cnf_nc = cnf.ends_len as u32;
+        let cnf_lits_len = cnf.lits_len;
+        let vp = self.val.as_mut_ptr();
+        let mut tp = self.touched.as_mut_ptr();
+        let want_unit = if assump != NONE {
+            assump ^ 1
+        } else {
+            NONE
+        };
+        let mut p: usize = 0;
+        for _s in 0..pf_len {
+            if p >= pf_len {
+                break;
+            }
+            if p + 2 > pf_len {
+                return false;
+            }
+            let id = unsafe pf_p[p];
+            let n_raw = unsafe pf_p[p + 1];
+            if id != self.spans.len() as u32 + 1 {
+                return false;
+            }
+            if n_raw == LRAT_ORIG_TAG {
+                if p + 3 > pf_len {
+                    return false;
+                }
+                let ci = unsafe pf_p[p + 2];
+                if ci >= cnf_nc {
+                    return false;
+                }
+                if want_unit != NONE {
+                    let cs = if ci == 0 {
+                        0usize
+                    } else {
+                        (unsafe cnf_ep[ci as usize - 1]) as usize
+                    };
+                    let ce = (unsafe cnf_ep[ci as usize]) as usize;
+                    if cs <= ce && ce <= cnf_lits_len {
+                        let mut only_want = true;
+                        for q in cs..ce {
+                            if unsafe cnf_lp[q] != want_unit {
+                                only_want = false;
+                                break;
+                            }
+                        }
+                        if only_want {
+                            return true;
+                        }
+                    }
+                }
+                self.spans.push(ci);
+                p += 3;
+                continue;
+            }
+            let n = n_raw as usize;
+            if n >= 0x7FFFFFFF || p + 3 + n > pf_len {
+                return false;
+            }
+            let ls = p + 2;
+            let nh = (unsafe pf_p[ls + n]) as usize;
+            let hs = ls + n + 1;
+            if hs + nh > pf_len {
+                return false;
+            }
+            p = hs + nh;
+            let step_need = n + nh;
+            if unlikely(step_need > self.touched.len()) {
+                self.touched.resize_default(step_need.max(self.touched.len() * 2).max(64));
+                tp = self.touched.as_mut_ptr();
+            }
+            self.touched_len = 0;
+            let mut holds = false;
+            for j in ls..ls + n {
+                let l = unsafe pf_p[j];
+                if l >= nl32 {
+                    self.undo();
+                    return false;
+                }
+                if unsafe vp[l as usize] == 1 {
+                    holds = true;
+                }
+                let nl_l = (l ^ 1) as usize;
+                if unsafe vp[nl_l] == 0 {
+                    unsafe vp[nl_l] = 1;
+                    unsafe vp[l as usize] = 2;
+                    unsafe tp[self.touched_len] = l ^ 1;
+                    self.touched_len += 1;
+                }
+            }
+            let sp_p = self.spans.as_ptr();
+            if !holds {
+                for j in hs..hs + nh {
+                    let h = unsafe pf_p[j];
+                    if unlikely(h == 0 || h >= id) {
+                        self.undo();
+                        return false;
+                    }
+                    let sp = unsafe sp_p[(h - 1) as usize];
+                    let res = if sp >> 63 == 0 {
+                        let ci = sp as usize;
+                        let cs = if ci == 0 {
+                            0usize
+                        } else {
+                            (unsafe cnf_ep[ci - 1]) as usize
+                        };
+                        let ce = (unsafe cnf_ep[ci]) as usize;
+                        if unlikely(cs > ce || ce > cnf_lits_len) {
+                            HINT_SAT
+                        } else {
+                            scan_hint(cnf_lp, cs, ce, vp, nl32)
+                        }
+                    } else {
+                        let d_ls = (sp & 0xFFFFFFFFu64) as usize;
+                        let d_n = (sp >> 32 & 0x7FFFFFFFu64) as usize;
+                        scan_hint(pf_p, d_ls, d_ls + d_n, vp, nl32)
+                    };
+                    if unlikely(res == HINT_SAT) {
+                        self.undo();
+                        return false;
+                    }
+                    if unlikely(res == NONE) {
+                        holds = true;
+                        break;
+                    }
+                    let rl = res as usize;
+                    if unsafe vp[rl] == 0 {
+                        unsafe vp[rl] = 1;
+                        unsafe vp[rl ^ 1] = 2;
+                        unsafe tp[self.touched_len] = res;
+                        self.touched_len += 1;
+                    }
+                }
+            }
+            self.undo();
+            if !holds {
+                return false;
+            }
+            if n == 0 || want_unit != NONE && n == 1 && unsafe pf_p[ls] == want_unit {
+                return true;
+            }
+            self.spans.push(1u64 << 63 | n as u64 << 32 | ls as u64);
+        }
+        return false;
+    }
+
     const fn undo(self: &mut Self) {
         let n = self.touched_len;
         let tp = self.touched.as_ptr();
@@ -780,6 +938,9 @@ extend Lrat {
         self.touched_len = 0;
     }
 }
+
+// Marker word in incremental LRAT proofs indicating `(id, LRAT_ORIG_TAG, cnf_idx)`.
+pub(package) const LRAT_ORIG_TAG: u32 = 0xFFFFFFFFu32;
 
 // The checker's scratch.
 pub(package) struct Kernel {
@@ -817,6 +978,10 @@ pub(package) struct Kernel {
     // What the skeleton holds of the current refutation (`seal`): its formulas, the lemmas before
     // `sk_lems`, and the earlier refutations' lemmas `lused` names before `sk_used`.
     sk_on: bool,
+    sk_inc_on: bool,
+    pub(package) sk_inc_gen: u32,
+    pub(package) sk_assump: u32,
+    sk_goal_acts: HashU32U32,
     sk_lems: u32,
     sk_used: u32,
     // The formulas the first call of the refutation encoded: a later call with others is refused.
@@ -986,6 +1151,10 @@ extend Kernel {
             call0: 0,
             lused: Vector::<u32>::new(),
             sk_on: false,
+            sk_inc_on: false,
+            sk_inc_gen: 1,
+            sk_assump: NONE,
+            sk_goal_acts: HashU32U32::new(),
             sk_lems: 0,
             sk_used: 0,
             sk_hyps: Vector::<u32>::new(),
@@ -1014,6 +1183,18 @@ extend Kernel {
             self.lused_now = 1;
         }
         self.sk_on = false;
+        self.sk_lems = self.call0;
+        self.sk_used = 0;
+    }
+
+    // Invalidate any active incremental skeleton session.
+    pub(package) const fn reset_inc(self: &mut Self) {
+        self.sk_inc_on = false;
+        self.sk_assump = NONE;
+        self.sk_inc_gen = self.sk_inc_gen.wrapping_add(1);
+        if self.sk_inc_gen == 0 {
+            self.sk_inc_gen = 1;
+        }
     }
 
     // The lemmas accepted so far.
@@ -1033,6 +1214,7 @@ extend Kernel {
     /// Drop every lemma: their terms are gone (or the lemma table hit its cap mid-body).
     pub(package) const fn forget(self: &mut Self) {
         self.sk_on = false;
+        self.reset_inc();
         self.sk_lems = 0;
         self.sk_used = 0;
         self.call0 = 0;
@@ -1366,6 +1548,89 @@ extend Kernel {
         self.sk_lems = self.lwatch.len() as u32;
         self.sk_used = self.lused.len() as u32;
         return true;
+    }
+
+    // Incremental assumption-guarded skeleton encoder: appends only delta hypotheses when `hyps`
+    // monotonically extends `self.sk_hyps`, reuses cached goal activation literals `goal -> act_g`,
+    // and appends only newly derived/used theory lemmas.
+    pub(package) fn seal_inc(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32) bool {
+        self.sk_on = false;
+        let old_nh = self.sk_hyps.len();
+        let can_extend = self.sk_inc_on && goal == self.sk_goal && hyps.len() >= old_nh && self.sk.cnf.ends_len < 65536 && hyps.as_slice()[0..old_nh] == self.sk_hyps.as_slice();
+        if can_extend {
+            for j in old_nh..hyps.len() {
+                if !self.sk.assert(tm, hyps[j], true) {
+                    self.reset_inc();
+                    return false;
+                }
+            }
+            for j in old_nh..hyps.len() {
+                self.sk_hyps.push(hyps[j]);
+            }
+            if let Some(a) = self.sk_goal_acts.get(&goal) {
+                self.sk_assump = *a;
+            } else {
+                let act = self.sk.assert_guarded(tm, goal, false);
+                if act == NONE {
+                    self.reset_inc();
+                    return false;
+                }
+                self.sk_goal_acts.insert(goal, act);
+                self.sk_assump = act;
+            }
+            self.sk_goal = goal;
+        } else {
+            self.reset_inc();
+            self.sk_hyps.clear_copy();
+            self.sk_hyps.extend_copy(hyps);
+            self.sk_goal = goal;
+            if self.sk_goal_acts.len() != 0 {
+                self.sk_goal_acts.clear_keeping(1024);
+            }
+            self.sk.reset(false);
+            for j in 0..hyps.len() {
+                if !self.sk.assert(tm, hyps[j], true) {
+                    return false;
+                }
+            }
+            let act = self.sk.assert_guarded(tm, goal, false);
+            if act == NONE {
+                return false;
+            }
+            self.sk_goal_acts.insert(goal, act);
+            self.sk_assump = act;
+            self.sk_inc_on = true;
+            self.sk_lems = self.call0;
+            self.sk_used = 0;
+        }
+        let n = self.lwatch.len() as u32 - self.sk_lems;
+        for j in 0..n + self.lused.len() as u32 - self.sk_used {
+            let id = if j < n {
+                (self.sk_lems + j) as usize
+            } else {
+                self.lused[(self.sk_used + j - n) as usize] as usize
+            };
+            self.seal_c.clear_copy();
+            let lw = self.lwatch[id];
+            for q in lw.start as usize..lw.end as usize {
+                self.seal_c.push(self.lems[q]);
+            }
+            if !self.sk.negation(tm, &self.seal_c) {
+                self.reset_inc();
+                return false;
+            }
+        }
+        self.sk_lems = self.lwatch.len() as u32;
+        self.sk_used = self.lused.len() as u32;
+        return true;
+    }
+
+    // Whether incremental LRAT proof `pf_p[0..pf_len]` refutes `self.sk.cnf` under `self.sk_assump`.
+    pub(package) fn covered_inc(self: &mut Self, pf_p: *const u32, pf_len: usize) bool {
+        if !self.sk_inc_on || self.sk_assump == NONE {
+            return false;
+        }
+        return self.lr.check_inc(&self.sk.cnf, self.sk_assump, pf_p, pf_len);
     }
 
     // The bits of the theory literals `lits`, as clauses (`bits`), for a SAT refutation.

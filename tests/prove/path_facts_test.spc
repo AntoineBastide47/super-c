@@ -192,3 +192,107 @@ fn path_facts_float_nan_and_unit_lits_soundness() {
     assert(!sv.implies(&tm, &hyps, g_lt, false), "unit_lits rejects strict bound");
     assert(!sv.implies(&tm, &hyps, feq_xx, true), "unit_lits rejects NaN float reflexivity");
 }
+
+@test
+fn path_facts_descent_helpers_and_terms_reset_fast() {
+    let mut tm = Terms::new();
+    let x = tm.var(W_INT, true);
+    let y = tm.var(W_INT, true);
+    let z = tm.var(W_INT, true);
+    let w = tm.var(W_INT, true);
+    let zero = tm.int(wide(0), W_INT, true);
+    let two = tm.int(wide(2), W_INT, true);
+    let three = tm.int(wide(3), W_INT, true);
+    let five = tm.int(wide(5), W_INT, true);
+
+    let mut pf = PathFacts::new();
+    let mut pc = Vector::<u32>::new();
+    pc.push(tm.cmp(T_LE, three, x));
+    pc.push(tm.cmp(T_LE, zero, y));
+    pc.push(tm.cmp(T_LE, y, two));
+    pc.push(tm.cmp(T_LE, zero, z));
+    pc.push(tm.cmp(T_LE, z, three));
+    pc.push(tm.cmp(T_LE, five, w));
+    pf.sync(&tm, &pc);
+
+    assert(pf.entails_ge_const(&tm, x, 3), "x >= 3 entails_ge_const(3)");
+    assert(pf.entails_ge_const(&tm, x, 0), "x >= 3 entails_ge_const(0)");
+    assert(!pf.entails_ge_const(&tm, x, 4), "x >= 3 does not entail_ge_const(4)");
+
+    // Multi-child linear sum (3 terms: y + z - w <= 0 since y <= 2, z <= 3, w >= 5).
+    let yz = tm.arith(T_ADD, y, z, W_INT, true);
+    let yz_le_w = tm.cmp(T_LE, yz, w);
+    let yz_lt_w = tm.cmp(T_LT, yz, w);
+    assert(pf.entails(&tm, yz_le_w), "entails_lin_le proves y + z <= w");
+    assert(!pf.entails(&tm, yz_lt_w), "entails_lin_le rejects strict y + z < w");
+
+    // Verify `Terms::reset_fast` clears interning cleanly without stale term hits.
+    tm.reset_fast();
+    let x2 = tm.var(W_INT, true);
+    let y2 = tm.var(W_INT, true);
+    let eq2 = tm.cmp(T_EQ, x2, y2);
+    assert(x2 != y2, "fresh vars after reset_fast remain distinct");
+    let pc2 = Vector::<u32>::new();
+    pf.reset();
+    pf.sync(&tm, &pc2);
+    assert(!pf.entails(&tm, eq2), "reset_fast does not retain stale facts");
+}
+
+@test
+fn incremental_sat_and_diff_i64_escalation() {
+    let mut tm = Terms::new();
+    let mut sv = sv0::Solver::new();
+
+    let a = tm.var(W_INT, true);
+    let b = tm.var(W_INT, true);
+    let c = tm.var(W_INT, true);
+    let p = tm.var(1, false);
+    let q = tm.var(1, false);
+    let zero = tm.int(wide(0), W_INT, true);
+    let one = tm.int(wide(1), W_INT, true);
+
+    // Non-unit disjunctive queries exercising incremental SAT (`seal_inc` + `solve_inc` + `covered_inc`):
+    // Start with `p || q` and `p ==> a <= b`, `q ==> a <= b`, then switch goals and extend `hyps`.
+    let a_le_b = tm.cmp(T_LE, a, b);
+    let b_le_c = tm.cmp(T_LE, b, c);
+    let a_le_c = tm.cmp(T_LE, a, c);
+    let a_lt_c = tm.cmp(T_LT, a, c);
+    let p_or_q = tm.or(p, q);
+    let np_or_ab = tm.or(tm.not(p), a_le_b);
+    let nq_or_ab = tm.or(tm.not(q), a_le_b);
+
+    let mut hyps = Vector::<u32>::new();
+    hyps.push(p_or_q);
+    hyps.push(np_or_ab);
+    hyps.push(nq_or_ab);
+    assert(sv.implies(&tm, &hyps, a_le_b, false), "incremental SAT proves disjunctive a <= b");
+    assert(!sv.implies(&tm, &hyps, a_le_c, false), "incremental SAT rejects unproved a <= c on same hyps");
+
+    // Monotonically extend `hyps` with `b <= c`: reuses incremental SAT session + learned clauses.
+    hyps.push(b_le_c);
+    assert(sv.implies(&tm, &hyps, a_le_c, false), "incremental SAT proves a <= c after extending hyps");
+    assert(!sv.implies(&tm, &hyps, a_lt_c, false), "incremental SAT rejects strict a < c after extending hyps");
+
+    // Difference-logic i64 cycle (negative cycle) AND overflow escalation to full Num/Q Simplex.
+    let mut dhyps = Vector::<u32>::new();
+    dhyps.push(tm.cmp(T_LT, a, b));
+    dhyps.push(tm.cmp(T_LT, b, c));
+    dhyps.push(tm.cmp(T_LT, c, a));
+    let goal_false = tm.cmp(T_EQ, zero, one);
+    assert(sv.implies(&tm, &dhyps, goal_false, false), "diff_i64 certifies 3-cycle a < b < c < a");
+
+    // Overflow escalation: constants beyond `i64` inline range (`i64::MAX`) must escalate cleanly
+    // to full `Num`/`Q` Simplex without panicking or losing soundness.
+    let x = tm.var(W_INT, true);
+    let y = tm.var(W_INT, true);
+    let big = tm.int(wide(i64::MAX), W_INT, true);
+    let x_sub_y = tm.arith(T_SUB, x, y, W_INT, true);
+    let y_sub_x = tm.arith(T_SUB, y, x, W_INT, true);
+    let mut big_hyps = Vector::<u32>::new();
+    big_hyps.push(tm.cmp(T_LE, x_sub_y, big));
+    big_hyps.push(tm.cmp(T_LE, y_sub_x, big));
+    assert(!sv.implies(&tm, &big_hyps, goal_false, false), "big i64 difference bounds remain satisfiable");
+    let big_m1 = tm.int(wide(i64::MAX) + wide(1), W_INT, true);
+    big_hyps.push(tm.cmp(T_LE, big_m1, x_sub_y));
+    assert(sv.implies(&tm, &big_hyps, goal_false, false), "big difference contradiction escalates cleanly to Num/Q");
+}

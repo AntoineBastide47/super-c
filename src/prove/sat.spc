@@ -210,6 +210,15 @@ pub(package) struct Sat {
     proof_words: usize,
     lr: *mut Lrat,
     lr_spill: *mut Lrat,
+    // Incremental assumption-based SAT session state (`solve_inc`).
+    inc_active: bool,
+    inc_gen: u32,
+    inc_nv: u32,
+    inc_nc: usize,
+    inc_root_unsat: bool,
+    inc_assump_lv: u32,
+    inc_last_assump: u32,
+    inc_proof_over_flag: bool,
 }
 
 extend Sat {
@@ -240,6 +249,13 @@ extend Sat {
         let va_aux: usize = pick(tight, 32 * 1024 * 1024, 32 * 1024 * 1024);
         self.lr = null;
         self.lr_spill = null;
+        self.inc_active = false;
+        self.inc_nc = 0;
+        self.inc_nv = 0;
+        self.inc_root_unsat = false;
+        self.inc_assump_lv = 0;
+        self.inc_last_assump = NONE;
+        self.inc_proof_over_flag = false;
         if self.pool.len() * sizeof(u32) > keep {
             vec_decommit_keep(&mut self.pool, keep, va_pool);
             self.pool_cap = 0;
@@ -675,6 +691,13 @@ extend Sat {
     pub(package) fn solve_prior(self: &mut Self, cnf: &Cnf, budget: u32, do_probe: bool, prior: &Vector<u32>) u8 {
         self.lr = null;
         self.lr_spill = null;
+        self.inc_active = false;
+        self.inc_nc = 0;
+        self.inc_nv = 0;
+        self.inc_root_unsat = false;
+        self.inc_assump_lv = 0;
+        self.inc_last_assump = NONE;
+        self.inc_proof_over_flag = false;
         return self.solve_core(cnf, budget, do_probe, prior);
     }
 
@@ -702,6 +725,13 @@ extend Sat {
         }
         self.lr = null;
         self.lr_spill = null;
+        self.inc_active = false;
+        self.inc_nc = 0;
+        self.inc_nv = 0;
+        self.inc_root_unsat = false;
+        self.inc_assump_lv = 0;
+        self.inc_last_assump = NONE;
+        self.inc_proof_over_flag = false;
         return res;
     }
 
@@ -905,6 +935,455 @@ extend Sat {
         self.next_reduce = REDUCE_INIT;
         self.reduce_inc = REDUCE_INIT;
         self.next_id = 1;
+        self.inc_active = false;
+        self.inc_nv = 0;
+        self.inc_nc = 0;
+        self.inc_root_unsat = false;
+        self.inc_assump_lv = 0;
+        self.inc_last_assump = NONE;
+        self.inc_proof_over_flag = false;
+    }
+
+    // Drop any live incremental SAT session.
+    pub(package) const fn inc_reset(self: &mut Self) {
+        self.inc_active = false;
+        self.inc_nv = 0;
+        self.inc_nc = 0;
+        self.inc_root_unsat = false;
+        self.inc_assump_lv = 0;
+        self.inc_last_assump = NONE;
+        self.inc_proof_over_flag = false;
+    }
+
+    // Decision level of forced root/assumption assignments in the last `SAT_MODEL` result.
+    pub(package) const fn root_level(self: &Self) u32 {
+        return self.inc_assump_lv;
+    }
+
+    // Pointer and word length of the current proof buffer (used by `Kernel::covered_inc`).
+    pub(package) const fn proof_ptr(self: &Self) *const u32 {
+        return self.p_proof;
+    }
+
+    pub(package) const fn proof_len(self: &Self) usize {
+        return self.proof_len;
+    }
+
+    pub(package) const fn inc_proof_over(self: &Self) bool {
+        return self.inc_proof_over_flag;
+    }
+
+    // Emit a 3-word origin clause record `(cid, LRAT_ORIG_TAG, cnf_idx)` into `self.proof`.
+    fn emit_orig(self: &mut Self, cid: u32, cnf_idx: u32) {
+        let need = self.proof_len + 3;
+        if unlikely(need > self.proof_cap) {
+            self.grow_proof(need);
+        }
+        let pf = self.p_proof;
+        let pw = self.proof_len;
+        unsafe pf[pw] = cid;
+        unsafe pf[pw + 1] = LRAT_ORIG_TAG;
+        unsafe pf[pw + 2] = cnf_idx;
+        self.proof_len = pw + 3;
+        self.proof_words = self.proof_len;
+    }
+
+    // Grow per-variable/per-literal incremental tables from `self.inc_nv` to `new_nv`,
+    // preserving all assignments, watches, activities, and learned clauses on `[0..old_nv)`.
+    fn grow_vars_inc(self: &mut Self, new_nv: u32) {
+        let old_nv = self.inc_nv as usize;
+        let old_nl = 2 * old_nv;
+        let new_n = new_nv as usize;
+        let new_nl = 2 * new_n;
+        if self.whead.len() < new_nl {
+            self.whead.reserve(new_nl - self.whead.len());
+            while self.whead.len() < new_nl {
+                self.whead.push(NONE);
+            }
+        }
+        let wp = self.whead.as_mut_ptr();
+        for i in old_nl..new_nl {
+            unsafe wp[i] = NONE;
+        }
+        self.p_whead = wp;
+        if self.val.len() < new_nl {
+            self.val.reserve(new_nl - self.val.len());
+            while self.val.len() < new_nl {
+                self.val.push(V_UNSET);
+            }
+        }
+        let vp = self.val.as_mut_ptr();
+        for i in old_nl..new_nl {
+            unsafe vp[i] = V_UNSET;
+        }
+        self.p_val = vp;
+        if self.vdata.len() < new_n {
+            self.vdata.resize_default(new_n);
+        }
+        let vdp = self.vdata.as_mut_ptr();
+        for i in old_nv..new_n {
+            unsafe vdp[i] = VarData::default();
+        }
+        self.p_vdata = vdp;
+        if self.dec.len() < new_n {
+            self.dec.resize_default(new_n);
+        }
+        let dp = self.dec.as_mut_ptr();
+        for i in old_nv..new_n {
+            unsafe dp[i] = DecVar::default();
+        }
+        self.p_dec = dp;
+        if self.trail.len() < new_n {
+            vec_grow_zero_u32(&mut self.trail, new_n);
+            self.p_trail = self.trail.as_mut_ptr();
+        }
+        if self.lmark.len() < new_nl {
+            vec_grow_zero_u16(&mut self.lmark, new_nl);
+        }
+        let lmp = self.lmark.as_mut_ptr();
+        for i in old_nl..new_nl {
+            unsafe lmp[i] = 0;
+        }
+        self.p_lmark = lmp;
+        self.nl = new_nl;
+        self.inc_nv = new_nv;
+        if self.cursor as usize > old_nv {
+            self.cursor = old_nv as u32;
+        }
+        if unlikely(self.lims_cap == 0 || self.heap_cap <= new_n || self.bumped_cap <= new_n) {
+            self.ensure_search_bufs(new_n);
+        }
+    }
+
+    // Load one delta clause `[s, e)` with proof id `id` at level 0 in incremental mode, preserving
+    // the 2-watched-literal invariant when some literals are already assigned at level 0.
+    fn inc_load_clause(self: &mut Self, clits: *const u32, s: u32, e: u32, id: u32) bool {
+        let raw = e - s;
+        if raw == 0 {
+            self.step0(id);
+            return false;
+        }
+        if raw == 1 {
+            return self.load_unit(unsafe clits[s as usize], id);
+        }
+        if unlikely(self.lmark.len() < self.nl) {
+            vec_grow_zero_u16(&mut self.lmark, self.nl);
+            self.p_lmark = self.lmark.as_mut_ptr();
+        }
+        self.lstamp = self.lstamp.wrapping_add(1);
+        if unlikely(self.lstamp == 0) {
+            zero_vec(&mut self.lmark);
+            self.lstamp = 1;
+        }
+        let st = self.lstamp;
+        let lmp = self.p_lmark;
+        let start = self.pool_len;
+        let lbase = start + HDR_WORDS;
+        let pp = self.p_pool;
+        let vp = self.p_val;
+        let mut p = lbase;
+        let mut n_unset: usize = 0;
+        let mut u0_pos: usize = 0;
+        let mut u1_pos: usize = 0;
+        for j in s..e {
+            let l = unsafe clits[j as usize];
+            if unsafe lmp[(l ^ 1) as usize] == st {
+                return true;
+            }
+            if unsafe lmp[l as usize] != st {
+                unsafe lmp[l as usize] = st;
+                let lv = unsafe vp[l as usize];
+                if lv == V_TRUE {
+                    return true;
+                }
+                if lv == V_UNSET {
+                    if n_unset == 0 {
+                        u0_pos = p - lbase;
+                    } else if n_unset == 1 {
+                        u1_pos = p - lbase;
+                    }
+                    n_unset += 1;
+                }
+                unsafe pp[p] = l;
+                p += 1;
+            }
+        }
+        let n = p - lbase;
+        if n == 0 {
+            self.step0(id);
+            return false;
+        }
+        if n == 1 {
+            return self.load_unit(unsafe pp[lbase], id);
+        }
+        let vd = self.p_vdata;
+        if n_unset == 0 {
+            if unlikely(self.units_cap <= n) {
+                let _ = self.grow_units(n + 1);
+            }
+            let uout = self.p_units;
+            for j in 0..n {
+                unsafe uout[j] = unsafe vd[(unsafe pp[lbase + j] >> 1) as usize].aux;
+            }
+            unsafe uout[n] = id;
+            self.units_len = n + 1;
+            self.empty_step();
+            return false;
+        }
+        if n_unset == 1 {
+            let u0 = unsafe pp[lbase + u0_pos];
+            let uid = self.next_id;
+            self.next_id += 1;
+            let need = self.proof_len + 4 + n;
+            if unlikely(need > self.proof_cap) {
+                self.grow_proof(need);
+            }
+            let pf = self.p_proof;
+            let mut pw = self.proof_len;
+            unsafe pf[pw] = uid;
+            unsafe pf[pw + 1] = 1;
+            unsafe pf[pw + 2] = u0;
+            unsafe pf[pw + 3] = n as u32;
+            pw += 4;
+            for j in 0..n {
+                if j != u0_pos {
+                    unsafe pf[pw] = unsafe vd[(unsafe pp[lbase + j] >> 1) as usize].aux;
+                    pw += 1;
+                }
+            }
+            unsafe pf[pw] = id;
+            self.proof_len = pw + 1;
+            self.proof_words = self.proof_len;
+            self.assign_no_reason(u0);
+            unsafe vd[(u0 >> 1) as usize].aux = uid;
+            return true;
+        }
+        // Place two `V_UNSET` literals at watched positions 0 and 1 (`u0_pos < u1_pos` always).
+        if u0_pos != 0 {
+            let tmp = unsafe pp[lbase];
+            unsafe pp[lbase] = unsafe pp[lbase + u0_pos];
+            unsafe pp[lbase + u0_pos] = tmp;
+        }
+        if u1_pos != 1 {
+            let tmp = unsafe pp[lbase + 1];
+            unsafe pp[lbase + 1] = unsafe pp[lbase + u1_pos];
+            unsafe pp[lbase + u1_pos] = tmp;
+        }
+        if n == 2 {
+            let _ = self.add_binary(unsafe pp[lbase], unsafe pp[lbase + 1], id);
+            return true;
+        }
+        self.pool_len = p;
+        let _ = self.add_long_clause(start as u32, n as u32, id, 0);
+        return true;
+    }
+
+    // Incrementally sync delta variables/clauses from `cnf` (session generation `gen`) and solve
+    // under optional single assumption literal `assump` (or `NONE`), preserving learned clauses,
+    // watches, VSIDS activities, and level-0 units across calls.
+    pub(package) fn solve_inc(self: &mut Self, cnf: &Cnf, gen: u32, assump: u32, budget: u32) u8 {
+        self.lr = null;
+        self.lr_spill = null;
+        self.steps = 0;
+        self.inc_proof_over_flag = false;
+        let fresh = !self.inc_active || self.inc_gen != gen || self.inc_nc > cnf.ends_len || self.inc_nv > cnf.nv;
+        if fresh {
+            self.reset(cnf.nv);
+            self.inc_active = true;
+            self.inc_gen = gen;
+            self.inc_nv = cnf.nv;
+            self.inc_nc = 0;
+            self.inc_root_unsat = false;
+            self.inc_assump_lv = 0;
+            self.inc_last_assump = assump;
+        } else {
+            if self.lims_len > 0 {
+                let keep = (unsafe self.p_lims[0]) as usize;
+                self.unwind_trail(keep, 0, false);
+            }
+            if self.phase_dirty {
+                self.phase_epoch = self.phase_epoch.wrapping_add(1);
+                if unlikely(self.phase_epoch == 0) {
+                    let dn = self.dec.len();
+                    let dp2 = self.dec.as_mut_ptr();
+                    for j in 0..dn {
+                        unsafe dp2[j].phase_epoch = 0;
+                    }
+                    self.phase_epoch = 1;
+                }
+                self.phase_dirty = false;
+            }
+            if self.heap_len != 0 || self.bumped_len != 0 {
+                let hpp = self.heap.as_ptr();
+                let dp = self.dec.as_mut_ptr();
+                let hlen = self.heap_len;
+                for hj in 0..hlen {
+                    unsafe dp[(unsafe hpp[hj]) as usize].hpos = NONE;
+                }
+                self.heap_len = 0;
+                let bmp = self.bumped.as_ptr();
+                let blen = self.bumped_len;
+                for bj in 0..blen {
+                    unsafe dp[(unsafe bmp[bj]) as usize].act = 0;
+                }
+                self.bumped_len = 0;
+                self.inc = 1;
+                self.cursor = 0;
+            }
+            self.inc_last_assump = assump;
+            if cnf.nv > self.inc_nv {
+                self.grow_vars_inc(cnf.nv);
+            }
+        }
+        if self.inc_root_unsat {
+            return SAT_REFUTED;
+        }
+        let nc = cnf.ends_len;
+        if nc > self.inc_nc {
+            let prev_lits = if self.inc_nc == 0 {
+                0usize
+            } else {
+                (unsafe cnf.p_ends[self.inc_nc - 1]) as usize
+            };
+            let delta_lits = cnf.lits_len - prev_lits;
+            let delta_cls = nc - self.inc_nc;
+            let need_pool = self.pool_len + delta_lits + delta_cls * HDR_WORDS + 16;
+            if unlikely(need_pool > self.pool_cap) {
+                self.grow_pool(need_pool);
+            }
+            if unlikely(self.nclauses + delta_cls > self.cl_cap) {
+                self.grow_clauses(self.nclauses + delta_cls);
+            }
+            let ep = cnf.p_ends;
+            let clits = cnf.p_lits;
+            let mut s: u32 = if self.inc_nc == 0 {
+                0u32
+            } else {
+                unsafe ep[self.inc_nc - 1]
+            };
+            for j in self.inc_nc..nc {
+                let e = unsafe ep[j];
+                let cid = self.next_id;
+                self.next_id += 1;
+                self.emit_orig(cid, j as u32);
+                if !self.inc_load_clause(clits, s, e, cid) {
+                    self.inc_root_unsat = true;
+                    self.inc_nc = j + 1;
+                    return SAT_REFUTED;
+                }
+                s = e;
+            }
+            if fresh {
+                self.orig_pool_end = self.pool_len as u32;
+            }
+            self.inc_nc = nc;
+        }
+        if budget == 0 {
+            return SAT_ABORT;
+        }
+        let c0 = self.propagate();
+        if unlikely(self.steps > budget || self.proof_words > PROOF_MAX) {
+            self.inc_proof_over_flag = self.proof_words > PROOF_MAX;
+            return SAT_ABORT;
+        }
+        if c0 != NONE {
+            self.refute_at_root(c0);
+            self.inc_root_unsat = true;
+            return SAT_REFUTED;
+        }
+        if assump != NONE && unsafe self.p_val[assump as usize] == V_FALSE {
+            return SAT_REFUTED;
+        }
+        let nv = cnf.nv as usize;
+        if unlikely(self.lims_cap == 0 || self.heap_cap <= nv || self.bumped_cap <= nv) {
+            self.ensure_search_bufs(nv);
+        }
+        return self.search_assuming(assump, budget);
+    }
+
+    fn search_assuming(self: &mut Self, assump: u32, budget: u32) u8 {
+        let mut luby_u: u32 = 1;
+        let mut luby_v: u32 = 1;
+        let mut left = RESTART_UNIT;
+        self.inc_assump_lv = 0;
+        if assump != NONE && unsafe self.p_val[assump as usize] == V_UNSET {
+            if unlikely(self.lims_len == self.lims_cap) {
+                let _ = self.grow_lims(self.lims_len + 1);
+            }
+            unsafe self.p_lims[self.lims_len] = self.trail_len as u32;
+            self.lims_len += 1;
+            self.assign_no_reason(assump);
+            self.inc_assump_lv = 1;
+        }
+        for _k in 0..budget {
+            let c = self.propagate();
+            if unlikely(self.steps > budget || self.proof_words > PROOF_MAX) {
+                self.inc_proof_over_flag = self.proof_words > PROOF_MAX;
+                return SAT_ABORT;
+            }
+            if c != NONE {
+                if unlikely(self.lims_len == 0) {
+                    self.refute_at_root(c);
+                    self.inc_root_unsat = true;
+                    return SAT_REFUTED;
+                }
+                self.conflicts += 1;
+                let _ = self.analyze(c);
+                left = left.saturating_sub(1);
+                if self.lims_len == 0 && assump != NONE && unsafe self.p_val[assump as usize] == V_FALSE {
+                    return SAT_REFUTED;
+                }
+                continue;
+            }
+            if self.lims_len == 0 && assump != NONE {
+                let av = unsafe self.p_val[assump as usize];
+                if av == V_FALSE {
+                    return SAT_REFUTED;
+                }
+                if av == V_UNSET {
+                    if unlikely(self.lims_len == self.lims_cap) {
+                        let _ = self.grow_lims(self.lims_len + 1);
+                    }
+                    unsafe self.p_lims[self.lims_len] = self.trail_len as u32;
+                    self.lims_len += 1;
+                    self.assign_no_reason(assump);
+                    self.inc_assump_lv = 1;
+                    continue;
+                }
+                self.inc_assump_lv = 0;
+            }
+            if unlikely(left == 0) {
+                if (luby_u & luby_u.wrapping_neg()) == luby_v {
+                    luby_u += 1;
+                    luby_v = 1;
+                } else {
+                    luby_v = luby_v.saturating_mul(2);
+                }
+                left = RESTART_UNIT.saturating_mul(luby_v);
+                self.backtrack(0);
+                if unlikely(self.conflicts >= self.next_reduce) {
+                    self.reduce_db();
+                }
+                continue;
+            }
+            if unlikely(self.conflicts >= self.next_reduce) {
+                self.reduce_db();
+            }
+            let v = self.pick_var();
+            if unlikely(v == NONE) {
+                return SAT_MODEL;
+            }
+            if unlikely(self.lims_len == self.lims_cap) {
+                let _ = self.grow_lims(self.lims_len + 1);
+            }
+            unsafe self.p_lims[self.lims_len] = self.trail_len as u32;
+            self.lims_len += 1;
+            let dp = self.p_dec;
+            let vi = v as usize;
+            let sign: u32 = pick(unsafe dp[vi].phase_epoch == self.phase_epoch, unsafe dp[vi].phase, 1u32);
+            self.assign_no_reason(v << 1 | sign);
+        }
+        return SAT_ABORT;
     }
 
     fn load_unit(self: &mut Self, l: u32, id: u32) bool {

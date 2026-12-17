@@ -10493,3 +10493,117 @@ fn main() i32 { return 0; }
     assert(r.ok(), "Peano induction lemmas and deep DAG specs (f12, f20) prove");
     p.free();
 }
+
+@test
+fn syntactic_descend_and_pure_lemma_soundness() {
+    // Positive cases: x - k under x >= k, nat x - 1 under x > 0, Seq skip/take descent,
+    // and enum structural size descent, plus consecutive pure math lemmas.
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(import std::spec::seq as *;
+
+enum Step {
+    Done,
+    More(u32),
+}
+
+spec fn steps_left(s: Step) nat {
+    return switch s {
+        Step::Done => 0,
+        Step::More(k) => 1 + (k as nat),
+    };
+}
+
+lemma sum_step2(n: int)
+    requires n >= 0
+    ensures n >= 0
+    decreases n
+{
+    if n >= 2 {
+        sum_step2(n - 2);
+    }
+}
+
+lemma nat_dec(n: nat)
+    ensures n >= 0
+    decreases n
+{
+    if n > 0 {
+        nat_dec(n - 1);
+    }
+}
+
+lemma seq_skip_dec(s: Seq<int>)
+    ensures s.len() >= 0
+    decreases s.len()
+{
+    if s.len() > 0 {
+        seq_skip_dec(s.skip(1));
+    }
+}
+
+lemma seq_take_dec(s: Seq<int>)
+    ensures s.len() >= 0
+    decreases s.len()
+{
+    if s.len() > 0 {
+        seq_take_dec(s.take(s.len() - 1));
+    }
+}
+
+lemma step_dec(s: Step)
+    ensures steps_left(s) >= 0
+    decreases steps_left(s)
+{
+    switch s {
+        Step::Done => {},
+        Step::More(k) => {
+            if k > 0 {
+                step_dec(Step::More(k - 1));
+            } else {
+                step_dec(Step::Done);
+            }
+        },
+    }
+}
+
+lemma pure_a(x: int, y: int)
+    requires x >= 0 && y >= 0
+    ensures x + y >= 0
+{}
+
+lemma pure_b(x: int)
+    requires x >= 5
+    ensures x >= 1
+{}
+
+fn main() i32 { return 0; }
+)",
+    );
+    let r = p.compile("main.spc");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "valid structural descent patterns and pure math lemmas prove");
+    p.free();
+
+    // Negative soundness cases: every invalid descent must be rejected.
+    let mut b = cli::Batch::new("", "");
+    b.add(
+        "step 2 under n >= 1 can violate n - 2 >= 0",
+        "lemma bad_step(n: int) requires n >= 0 decreases n { if n >= 1 { bad_step(n - 2); } }\nfn main() i32 { return 0; }\n",
+        "cannot prove",
+    );
+    b.add(
+        "skip(0) does not strictly decrease Seq length",
+        "import std::spec::seq as *;\nlemma bad_skip0(s: Seq<int>) decreases s.len() { if s.len() > 0 { bad_skip0(s.skip(0)); } }\nfn main() i32 { return 0; }\n",
+        "cannot prove that the 'decreases' measure decreases at this call",
+    );
+    b.add(
+        "take(s.len()) does not strictly decrease Seq length",
+        "import std::spec::seq as *;\nlemma bad_take_same(s: Seq<int>) decreases s.len() { if s.len() > 0 { bad_take_same(s.take(s.len())); } }\nfn main() i32 { return 0; }\n",
+        "cannot prove that the 'decreases' measure decreases at this call",
+    );
+    h::expect_build_errs(b);
+}

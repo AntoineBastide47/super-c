@@ -1103,6 +1103,118 @@ extend PathFacts {
         return false;
     }
 
+    fn entails_lin_le(self: &mut Self, tm: &Terms, out: &mut Vector<LinTerm>, k: &Num) bool {
+        let n = out.len();
+        let e = switch merge_terms(out, 0, n) {
+            Some(v) => v,
+            None => {
+                return false;
+            },
+        };
+        if !fits_i64(k) {
+            return false;
+        }
+        let ki = (k.limb(0) as i64) as i128;
+        if e == 0 {
+            return ki <= 0;
+        }
+        if e == 1 {
+            let c0 = out[0].c;
+            if !fits_i64(&c0) {
+                return false;
+            }
+            let c0i = (c0.limb(0) as i64) as i128;
+            let r = self.find(out[0].atom);
+            let ri = r as usize;
+            if c0i > 0 {
+                if ri < self.has_hi.len() && self.has_hi[ri] {
+                    let bv = self.hi[ri] as i128;
+                    if let Some(p) = c0i.checked_mul(&bv) {
+                        if let Some(s) = p.checked_add(&ki) {
+                            return s <= 0;
+                        }
+                    }
+                }
+            } else if c0i < 0 {
+                let (hl, lv) = self.lo_bound(tm, r);
+                if hl {
+                    let bv = lv as i128;
+                    if let Some(p) = c0i.checked_mul(&bv) {
+                        if let Some(s) = p.checked_add(&ki) {
+                            return s <= 0;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        if e == 2 {
+            let c0 = out[0].c;
+            let c1 = out[1].c;
+            if fits_i64(&c0) && fits_i64(&c1) {
+                let c0i = c0.limb(0) as i64;
+                let c1i = c1.limb(0) as i64;
+                let ru = self.find(out[0].atom);
+                let rv = self.find(out[1].atom);
+                if c0i == 1 && c1i == -1 {
+                    let (hl, lv) = self.lo_bound(tm, rv);
+                    if ru as usize < self.has_hi.len() && self.has_hi[ru as usize] && hl && self.hi[ru as usize] as i128 - lv + ki <= 0 {
+                        return true;
+                    }
+                    if self.diff_reaches(ru, rv, 0i128 - ki) {
+                        return true;
+                    }
+                } else if c0i == -1 && c1i == 1 {
+                    let (hl, lv) = self.lo_bound(tm, ru);
+                    if rv as usize < self.has_hi.len() && self.has_hi[rv as usize] && hl && self.hi[rv as usize] as i128 - lv + ki <= 0 {
+                        return true;
+                    }
+                    if self.diff_reaches(rv, ru, 0i128 - ki) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if e <= 8 {
+            let mut sum = ki;
+            for j in 0..e {
+                let cj_num = out[j].c;
+                if !fits_i64(&cj_num) {
+                    return false;
+                }
+                let cj = (cj_num.limb(0) as i64) as i128;
+                let rj = self.find(out[j].atom);
+                let bnd = if cj > 0 {
+                    if rj as usize < self.has_hi.len() && self.has_hi[rj as usize] {
+                        self.hi[rj as usize] as i128
+                    } else {
+                        return false;
+                    }
+                } else if cj < 0 {
+                    let (hl, lv) = self.lo_bound(tm, rj);
+                    if hl {
+                        lv as i128
+                    } else {
+                        return false;
+                    }
+                } else {
+                    0i128
+                };
+                if let Some(p) = cj.checked_mul(&bnd) {
+                    if let Some(s) = sum.checked_add(&p) {
+                        sum = s;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            return sum <= 0;
+        }
+        return false;
+    }
+
     // Whether `PathFacts` entails `a - b + off <= 0` for integer terms `a, b`.
     pub(package) fn entails_le(self: &mut Self, tm: &Terms, a: u32, b: u32, off: i64) bool {
         if self.unsat {
@@ -1119,92 +1231,43 @@ extend PathFacts {
             self.vis_atoms.clear_copy();
             self.expand_lin_into(tm, b, Num::from_i64(-1), &mut k, &mut out, 0)
         };
-        if !ok {
-            self.lin_buf = out;
-            return false;
-        }
-        let n = out.len();
-        let e = switch merge_terms(&mut out, 0, n) {
-            Some(v) => v,
-            None => {
-                self.lin_buf = out;
-                return false;
-            },
+        let res = if ok {
+            self.entails_lin_le(tm, &mut out, &k)
+        } else {
+            false
         };
-        if !fits_i64(&k) {
-            self.lin_buf = out;
+        self.lin_buf = out;
+        return res;
+    }
+
+    // Whether `PathFacts` entails `x >= c` (zero term allocation).
+    pub(package) fn entails_ge_const(self: &mut Self, tm: &Terms, x: u32, c: i64) bool {
+        if self.unsat {
+            return true;
+        }
+        if !tm.is_int(x) {
             return false;
         }
-        let ki = (k.limb(0) as i64) as i128;
-        let mut res = false;
-        if e == 0 {
-            res = ki <= 0;
-        } else if e == 1 {
-            let c0 = out[0].c;
-            if fits_i64(&c0) {
-                let c0i = (c0.limb(0) as i64) as i128;
-                let r = self.find(out[0].atom);
-                let ri = r as usize;
-                if c0i > 0 {
-                    if ri < self.has_hi.len() && self.has_hi[ri] {
-                        res = c0i * self.hi[ri] + ki <= 0;
-                    }
-                } else if c0i < 0 {
-                    let (hl, lv) = self.lo_bound(tm, r);
-                    if hl {
-                        res = c0i * lv + ki <= 0;
-                    }
-                }
-            }
-        } else if e == 2 {
-            let c0 = out[0].c;
-            let c1 = out[1].c;
-            if fits_i64(&c0) && fits_i64(&c1) {
-                let c0i = c0.limb(0) as i64;
-                let c1i = c1.limb(0) as i64;
-                let ru = self.find(out[0].atom);
-                let rv = self.find(out[1].atom);
-                if c0i == 1 && c1i == -1 {
-                    let (hl, lv) = self.lo_bound(tm, rv);
-                    if ru as usize < self.has_hi.len() && self.has_hi[ru as usize] && hl && self.hi[ru as usize] as i128 - lv + ki <= 0 {
-                        res = true;
-                    } else {
-                        res = self.diff_reaches(ru, rv, 0i128 - ki);
-                    }
-                } else if c0i == -1 && c1i == 1 {
-                    let (hl, lv) = self.lo_bound(tm, ru);
-                    if rv as usize < self.has_hi.len() && self.has_hi[rv as usize] && hl && self.hi[rv as usize] as i128 - lv + ki <= 0 {
-                        res = true;
-                    } else {
-                        res = self.diff_reaches(rv, ru, 0i128 - ki);
-                    }
-                } else {
-                    let mut sum = ki;
-                    let mut all_ok = true;
-                    for j in 0..2usize {
-                        let cj = (out[j].c.limb(0) as i64) as i128;
-                        let rj = self.find(out[j].atom);
-                        if cj > 0 {
-                            if rj as usize < self.has_hi.len() && self.has_hi[rj as usize] {
-                                sum += cj * self.hi[rj as usize];
-                            } else {
-                                all_ok = false;
-                                break;
-                            }
-                        } else if cj < 0 {
-                            let (hl, lv) = self.lo_bound(tm, rj);
-                            if hl {
-                                sum += cj * lv;
-                            } else {
-                                all_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    res = all_ok && sum <= 0;
-                }
-            }
+        let tx = tm.ref_at(x);
+        if tx.op == T_INT {
+            let n = tm.num(tx);
+            return fits_i64(&n) && n.limb(0) as i64 >= c;
         }
+        let r = self.find(x);
+        let (hl, lv) = self.lo_bound(tm, r);
+        if hl && lv >= c {
+            return true;
+        }
+        let mut out = replace(&mut self.lin_buf, Vector::<LinTerm>::new());
+        out.clear_copy();
+        let mut k = Num::from_i64(c);
+        self.vis_atoms.clear_copy();
+        let ok = self.expand_lin_into(tm, x, Num::from_i64(-1), &mut k, &mut out, 0);
+        let res = if ok {
+            self.entails_lin_le(tm, &mut out, &k)
+        } else {
+            false
+        };
         self.lin_buf = out;
         return res;
     }

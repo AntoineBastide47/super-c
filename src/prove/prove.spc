@@ -2433,6 +2433,9 @@ struct Prover {
     ens_memo_args: Vector<u32>,
     conv_out: Vector<LinTerm>,
     conv_vis: Vector<u32>,
+    // Pure mathematical lemma/spec fn fast path state.
+    pure_body: bool,
+    pure_clean: bool,
     wnf_memo: HashU32U32,
     wnf_gen: u32,
     conv_memo: HashU64U32,
@@ -3298,6 +3301,8 @@ extend Prover {
             ens_memo_args: Vector::<u32>::new(),
             conv_out: Vector::<LinTerm>::new(),
             conv_vis: Vector::<u32>::new(),
+            pure_body: false,
+            pure_clean: false,
             wnf_memo: HashU32U32::new(),
             wnf_gen: 0,
             conv_memo: HashU64U32::new(),
@@ -15044,6 +15049,7 @@ extend Prover {
         if self.lazy_eager_n != 0 {
             self.materialize_eager_lazy();
         }
+        self.pure_body = false;
         self.sv.gave_up = false;
         self.refuted_goal = false;
         let s0 = self.sv.steps;
@@ -35099,6 +35105,7 @@ extend Prover {
     // Fact `f` of every obligation that names term `r` (`add_defs`). A definition made of derived facts alone
     // is derived too (`holds` tries a goal without it first).
     fn anchor(self: &mut Self, r: u32, f: u32) {
+        self.pure_body = false;
         if let Some(i) = self.def_of.get(&r) {
             let j = (*i) as usize;
             let g = self.tm.and(self.defs[j], f);
@@ -40355,6 +40362,194 @@ extend Prover {
         };
     }
 
+    // O(1) compact arena reset between consecutive pure mathematical lemma/spec fn bodies
+    // that stayed entirely on the `PathFacts` + lazy WHNF fast path without touching heap/solver maps.
+    fn clear_terms_pure(self: &mut Self) {
+        let nt_clear = self.tm.ts.len();
+        if nt_clear != 0 && self.term_flags.len() != 0 {
+            let zn = nt_clear.min(self.term_flags.len());
+            unsafe ptr::write_bytes(self.term_flags.as_mut_ptr(), 0, zn);
+        }
+        self.tm.reset_fast();
+        self.pf.reset();
+        if self.proved.head.len() != 0 {
+            self.proved.clear();
+        }
+        if self.lazy_spec.len() != 0 {
+            self.lazy_spec.clear_keeping(4096);
+        }
+        self.lazy_specs.clear_copy();
+        self.lazy_args.clear_copy();
+        self.lazy_binds.clear_copy();
+        self.lazy_eager_n = 0;
+        self.eager_lazy = false;
+        self.ens_memo_si.clear_copy();
+        self.ens_memo_f.clear_copy();
+        self.ens_memo_mem.clear_copy();
+        self.ens_memo_st.clear_copy();
+        self.ens_memo_args.clear_copy();
+        if self.wnf_memo.len() != 0 {
+            self.wnf_memo.clear_keeping(4096);
+        }
+        self.wnf_gen = 0;
+        if self.conv_memo.len() != 0 {
+            self.conv_memo.clear_keeping(4096);
+        }
+        self.conv_gen = 0;
+        if self.lwnf_map.len() != 0 {
+            self.lwnf_map.clear_keeping(4096);
+        }
+        self.lwnf_gen = 0;
+        self.lwnf_k.clear_copy();
+        self.lwnf_st.clear_copy();
+        self.lwnf_len.clear_copy();
+        self.lwnf_pool.clear_copy();
+        if self.prods.len() != 0 {
+            self.prods.clear_keeping(4096);
+        }
+        if self.exact.len() != 0 {
+            self.exact.clear_keeping(4096);
+        }
+        if self.def_of.len() != 0 {
+            self.def_of.clear_keeping(8192);
+        }
+        self.defs.clear_copy();
+        self.unfolding.clear_copy();
+        if self.lf_eqs.len() != 0 {
+            self.lf_eqs.clear_keeping(4096);
+        }
+        if self.lf_eq_fact.len() != 0 {
+            self.lf_eq_fact.clear_keeping(4096);
+        }
+        if self.vname.len() != 0 {
+            self.vname.clear();
+        }
+        self.pdef.clear_copy();
+        self.pan_cond = NONE;
+        self.refine_pan = NONE;
+        self.refine_ep = NONE;
+        self.ov_src = 0;
+        self.ov = 0;
+        self.exact_body = false;
+    }
+
+    // Whether `b` is a pure acyclic mathematical lemma/spec fn body (only integer/bool/void locals,
+    // no pointers, references, heap, `@owned`, `static mut`, invariants, floats, bitops, or quantifiers).
+    fn is_pure_math_body(self: &Self, b: &ir::CoreBody) bool {
+        if b.quants.len() != 0 {
+            return false;
+        }
+        if self.ast_of(b.owner.module).attr_of(b.owner.node, AttrKind::ATTR_OPAQUE) != null {
+            return false;
+        }
+        for j in 0..b.contracts.len() {
+            let k = b.contracts[j].kind;
+            if k != CT_REQUIRES && k != CT_ENSURES && k != CT_DECREASES && k != CT_GHOST && k != CT_ASSERT {
+                return false;
+            }
+        }
+        let ast = self.ast_of(b.module);
+        for l in 0..b.locals_len() {
+            let loc = b.local(l as u32);
+            if loc.storage == ir::LS_STATIC_REF {
+                return false;
+            }
+            let y = *ast.type_at(loc.ty);
+            if y.kind != TypeKind::TYPE_BUILTIN || y.has_pat() {
+                return false;
+            }
+            let bt = unsafe y.as_data.builtin;
+            if bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64 || bt == BuiltinType::BT_C32 || bt == BuiltinType::BT_C64 || bt == BuiltinType::BT_VALIST || bt == BuiltinType::BT_COUNT {
+                return false;
+            }
+        }
+        let nb = b.blocks_len();
+        for c in 0..nb {
+            let bb = b.block(c as u32);
+            let tm = bb.term;
+            if tm.kind == ir::TM_DROP {
+                return false;
+            }
+            if tm.kind == ir::TM_GOTO || tm.kind == ir::TM_ASSERT {
+                if tm.t0 as usize <= c {
+                    return false;
+                }
+            } else if tm.kind == ir::TM_CALL {
+                if tm.t0 as usize <= c || tm.intr != ir::CI_NONE || tm.callee.node == NODE_NONE || tm.recv != TYPE_NONE || tm.targs_len != 0 || !self.is_ghost(
+                    tm.callee,
+                ) {
+                    return false;
+                }
+                for ai in tm.args_start..tm.args_start + tm.args_len {
+                    let op = b.operand(b.oper_arg(ai as usize));
+                    if op.kind != ir::OP_CONST && b.place(op.data).proj_len != 0 {
+                        return false;
+                    }
+                }
+                for di in tm.dests_start..tm.dests_start + tm.dests_len {
+                    if b.place(b.dest_arg(di as usize)).proj_len != 0 {
+                        return false;
+                    }
+                }
+            } else if tm.kind == ir::TM_SWITCH {
+                if tm.t0 as usize <= c {
+                    return false;
+                }
+                for ai in tm.sw_start..tm.sw_start + tm.sw_len {
+                    if (b.switch_pair(ai as usize) & 0xFFFFFFFFu64) as usize <= c {
+                        return false;
+                    }
+                }
+            }
+            for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+                let st = b.stmt(sid);
+                if st.kind == ir::ST_STORAGE_LIVE || st.kind == ir::ST_STORAGE_DEAD {
+                    continue;
+                }
+                if st.kind != ir::ST_ASSIGN || b.place(st.place).proj_len != 0 {
+                    return false;
+                }
+                let rv = b.rvalue(st.rvalue);
+                if rv.kind == ir::RV_USE {
+                    if rv.b != 0 {
+                        return false;
+                    }
+                    let op = b.operand(rv.a);
+                    if op.kind != ir::OP_CONST && b.place(op.data).proj_len != 0 {
+                        return false;
+                    }
+                } else if rv.kind == ir::RV_UNARY {
+                    if rv.b == tt::TokenType::Tilde as u8 {
+                        return false;
+                    }
+                    let op = b.operand(rv.a);
+                    if op.kind != ir::OP_CONST && b.place(op.data).proj_len != 0 {
+                        return false;
+                    }
+                } else if rv.kind == ir::RV_BINARY {
+                    if rv.c == tt::TokenType::Ampersand as u8 || rv.c == tt::TokenType::Pipe as u8 || rv.c == tt::TokenType::Caret as u8 || rv.c == tt::TokenType::LeftShift as u8 || rv.c == tt::TokenType::RightShift as u8 {
+                        return false;
+                    }
+                    let oa = b.operand(rv.a);
+                    let ob = b.operand(rv.b);
+                    if oa.kind != ir::OP_CONST && b.place(oa.data).proj_len != 0 || ob.kind != ir::OP_CONST && b.place(
+                        ob.data,
+                    ).proj_len != 0 {
+                        return false;
+                    }
+                } else if rv.kind == ir::RV_CAST {
+                    let op = b.operand(rv.a);
+                    if op.kind != ir::OP_CONST && b.place(op.data).proj_len != 0 {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // A new term table, and no fact over the old one's terms.
     fn clear_terms(self: &mut Self) {
         let nt_clear = self.tm.ts.len();
@@ -43380,16 +43575,37 @@ extend Prover {
         } else {
             FACTS_WALK_ONLY
         };
-        self.chk_ok.clear();
-        self.chk_dead.clear();
-        self.sw_seen.clear();
-        self.sw_live.clear();
+        if self.chk_ok.len() != 0 {
+            self.chk_ok.clear();
+        }
+        if self.chk_dead.len() != 0 {
+            self.chk_dead.clear();
+        }
+        if self.sw_seen.len() != 0 {
+            self.sw_seen.clear();
+        }
+        if self.sw_live.len() != 0 {
+            self.sw_live.clear();
+        }
         self.after_req_blk = b.entry;
         self.pan_cond = NONE;
         self.refine_pan = NONE;
         self.b = bp;
-        self.clear_terms();
-        self.own_alloc = self.alloc_conf_key(b.owner);
+        let pure = own && self.ghost_fn && !refining && !self.facts_on && !self.facts_only && self.soft_check_k == 0 && !self.in_static && self.const_subst.len() == 0 && self.cf_denied.len() == 0 && self.cf_assumed.len() == 0 && self.eq_assumed.len() == 0 && self.is_pure_math_body(
+            b,
+        );
+        if pure && self.pure_clean {
+            self.clear_terms_pure();
+        } else {
+            self.clear_terms();
+        }
+        self.pure_body = pure;
+        self.pure_clean = false;
+        self.own_alloc = if pure {
+            0
+        } else {
+            self.alloc_conf_key(b.owner)
+        };
         for l in 0..b.locals_len() {
             let (w, _sg) = self.ty_of(b.module, b.local(l as u32).ty);
             self.exact_body = self.exact_body || exact_w(w);
@@ -43405,10 +43621,12 @@ extend Prover {
         }
         self.over = false;
         self.over_at.clear();
-        self.failed.clear();
+        if self.failed.len() != 0 {
+            self.failed.clear();
+        }
         self.begin_sites(b, !own);
         // A caller counts the blocks a clause names from its terms: an `@opaque` call shows none.
-        if self.ghost_fn && self.ast_of(b.owner.module).attr_of(b.owner.node, AttrKind::ATTR_OPAQUE) != null && self.body_owns(
+        if !pure && self.ghost_fn && self.ast_of(b.owner.module).attr_of(b.owner.node, AttrKind::ATTR_OPAQUE) != null && self.body_owns(
             b.owner,
             0,
         ) {
@@ -43426,15 +43644,17 @@ extend Prover {
         }
         self.omi_on = false;
         self.omi_lend = false;
-        if own {
-            self.omi_set();
-        }
-        if own && self.ghost_fn {
-            self.omi_on = self.omi_has(b.owner.module as u64 << 32 | b.owner.node as u64);
-        }
-        if own && !self.ghost_fn && self.omi_nonempty() {
-            for l in b.returns..b.returns + b.args {
-                self.omi_lend = self.omi_lend || self.omi_ty(b.module, b.local(l).ty);
+        if !pure {
+            if own {
+                self.omi_set();
+            }
+            if own && self.ghost_fn {
+                self.omi_on = self.omi_has(b.owner.module as u64 << 32 | b.owner.node as u64);
+            }
+            if own && !self.ghost_fn && self.omi_nonempty() {
+                for l in b.returns..b.returns + b.args {
+                    self.omi_lend = self.omi_lend || self.omi_ty(b.module, b.local(l).ty);
+                }
             }
         }
         // A conversion into a pattern type is no contract of the function: it proves no overflow. Nor is a
@@ -43449,7 +43669,7 @@ extend Prover {
         self.no_panic = (clauses || ref_clauses || self.soft_check_k != 0) && !self.ghost_fn;
         // Ghost code must end: a spec function or a lemma as a function with a measure does.
         self.fn_dec = self.has_fn_dec(b) || self.ghost_fn;
-        if own {
+        if own && !pure {
             self.loops_end(b);
         }
         self.work_reset();
@@ -43457,57 +43677,82 @@ extend Prover {
         self.slot_ty.clear();
         self.slot_of.clear_copy();
         fill(&mut self.slot_of, b.locals_len());
-        for l in b.returns..b.returns + b.args {
-            let py = *self.ast_of(b.module).type_at(b.local(l).ty);
-            // A pointer made from it reaches it as `leak` records (an escape, or an inline array alone).
-            if py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
-                self.slot_of.set(l as usize, b.locals_len() as u32 + self.slot_ty.len() as u32);
-                self.slot_ty.push(py.as_data.elem);
-                self.tracked.push(true);
-                self.is_mem.push(true);
-                self.mem_list.push(self.slot_of[l as usize]);
+        if pure {
+            self.fld_slots.clear_copy();
+            self.inv_locs.clear_copy();
+            self.inv_end = NONE;
+            self.drv.clear_copy();
+            self.drv.resize_default(b.locals_len());
+            self.own_exp.clear_copy();
+            self.own_exp.resize_default(b.locals_len());
+            if self.ctr_tmp.len() != 0 {
+                self.ctr_tmp.clear();
             }
+        } else {
+            for l in b.returns..b.returns + b.args {
+                let py = *self.ast_of(b.module).type_at(b.local(l).ty);
+                // A pointer made from it reaches it as `leak` records (an escape, or an inline array alone).
+                if py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
+                    self.slot_of.set(l as usize, b.locals_len() as u32 + self.slot_ty.len() as u32);
+                    self.slot_ty.push(py.as_data.elem);
+                    self.tracked.push(true);
+                    self.is_mem.push(true);
+                    self.mem_list.push(self.slot_of[l as usize]);
+                }
+            }
+            self.field_slots(b);
+            self.inv_scan(b);
+            self.drv_scan(b);
+            self.launder_check(b);
+            self.own_scan(b);
+            self.ctr_scan(b);
         }
-        self.field_slots(b);
-        self.inv_scan(b);
-        self.drv_scan(b);
-        self.launder_check(b);
-        self.own_scan(b);
-        self.ctr_scan(b);
         let mut st = Vector::<u32>::new();
         fill(&mut st, b.locals_len() + self.slot_ty.len() + 1);
         let ne = st.len() - 1;
         st.set(ne, self.tm.var(W_OTHER, false));
-        self.vname.clear();
+        if self.vname.len() != 0 {
+            self.vname.clear();
+        }
         self.sref.clear_copy();
         for l in b.returns..b.returns + b.args {
-            let sl = self.slot_of[l as usize];
-            if sl != NONE {
-                self.forget(b, b.module, &mut st, sl);
-                st.set(l as usize, self.tm.make0(T_MREF, sl, 0, W_OTHER, false));
-                continue;
+            if !pure {
+                let sl = self.slot_of[l as usize];
+                if sl != NONE {
+                    self.forget(b, b.module, &mut st, sl);
+                    st.set(l as usize, self.tm.make0(T_MREF, sl, 0, W_OTHER, false));
+                    continue;
+                }
             }
             self.forget(b, b.module, &mut st, l);
             self.vname.insert(st[l as usize], l);
-            let py = *self.ast_of(b.module).type_at(b.local(l).ty);
-            if py.kind == TypeKind::TYPE_REFERENCE && py.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 {
-                self.sref.push(st[l as usize]);
+            if !pure {
+                let py = *self.ast_of(b.module).type_at(b.local(l).ty);
+                if py.kind == TypeKind::TYPE_REFERENCE && py.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 {
+                    self.sref.push(st[l as usize]);
+                }
             }
         }
         // The `&mut` fields given slots: references to them.
-        let mut q: usize = 0;
-        while q < self.fld_slots.len() {
-            let (h, k, sl) = (self.fld_slots[q], self.fld_slots[q + 1], self.fld_slots[q + 2]);
-            self.forget(b, b.module, &mut st, sl);
-            let r = self.tm.make0(T_MREF, sl, 0, W_OTHER, false);
-            st.set(h as usize, self.tm.upd(st[h as usize], k, r));
-            q += 3;
+        if !pure {
+            let mut q: usize = 0;
+            while q < self.fld_slots.len() {
+                let (h, k, sl) = (self.fld_slots[q], self.fld_slots[q + 1], self.fld_slots[q + 2]);
+                self.forget(b, b.module, &mut st, sl);
+                let r = self.tm.make0(T_MREF, sl, 0, W_OTHER, false);
+                st.set(h as usize, self.tm.upd(st[h as usize], k, r));
+                q += 3;
+            }
         }
         self.p_entry.clear_copy();
-        self.hdr_none.clear();
-        for l in b.returns..b.returns + b.args {
-            if !b.local(l).is_mutable && self.inv_locs.contains(&l) {
-                self.p_entry.push(l as u64 << 32 | st[l as usize] as u64);
+        if self.hdr_none.len() != 0 {
+            self.hdr_none.clear();
+        }
+        if !pure {
+            for l in b.returns..b.returns + b.args {
+                if !b.local(l).is_mutable && self.inv_locs.contains(&l) {
+                    self.p_entry.push(l as u64 << 32 | st[l as usize] as u64);
+                }
             }
         }
         // Per-instance soft-float equivalence (`prove_soft_equiv`): build the trusted IEEE model term from
@@ -43592,29 +43837,33 @@ extend Prover {
         }
         // The refinement walk starts from the interface's `requires`.
         let mut pc0 = Vector::<u32>::new();
-        self.inv_enter(b, &st, &mut pc0);
-        // Every valid `Simd<T, N>` / `Mask<N>` type has power-of-two lane count in `2..=64`.
-        for l in 0..b.locals_len() {
-            let mut lty = b.local(l as u32).ty;
-            let (mut lm, mut lt, mut lsf) = self.resolve_at(b.module, lty, 0);
-            let ly = *self.ast_of(lm).type_at(lt);
-            if ly.kind == TypeKind::TYPE_REFERENCE {
-                lty = ly.as_data.elem;
-                let (m2, t2, s2) = self.resolve_at(lm, lty, lsf);
-                lm = m2;
-                lt = t2;
-                lsf = s2;
-            }
-            let sy = *self.ast_of(lm).type_at(lt);
-            if (sy.kind == TypeKind::TYPE_SIMD || sy.kind == TypeKind::TYPE_MASK) && sy.arr_sym() {
-                let nt = self.const_type_term_from(lm, sy.as_data.arr.len as TypeId, lsf);
-                if nt != NONE {
-                    let nw = self.tm.at(nt).w;
-                    let nsg = self.tm.at(nt).sg;
-                    push_uniq(&mut pc0, self.tm.cmp(T_LE, self.tm.int(wide(2), nw, nsg), nt));
-                    push_uniq(&mut pc0, self.tm.cmp(T_LE, nt, self.tm.int(wide(64), nw, nsg)));
+        if !pure {
+            self.inv_enter(b, &st, &mut pc0);
+            // Every valid `Simd<T, N>` / `Mask<N>` type has power-of-two lane count in `2..=64`.
+            for l in 0..b.locals_len() {
+                let mut lty = b.local(l as u32).ty;
+                let (mut lm, mut lt, mut lsf) = self.resolve_at(b.module, lty, 0);
+                let ly = *self.ast_of(lm).type_at(lt);
+                if ly.kind == TypeKind::TYPE_REFERENCE {
+                    lty = ly.as_data.elem;
+                    let (m2, t2, s2) = self.resolve_at(lm, lty, lsf);
+                    lm = m2;
+                    lt = t2;
+                    lsf = s2;
+                }
+                let sy = *self.ast_of(lm).type_at(lt);
+                if (sy.kind == TypeKind::TYPE_SIMD || sy.kind == TypeKind::TYPE_MASK) && sy.arr_sym() {
+                    let nt = self.const_type_term_from(lm, sy.as_data.arr.len as TypeId, lsf);
+                    if nt != NONE {
+                        let nw = self.tm.at(nt).w;
+                        let nsg = self.tm.at(nt).sg;
+                        push_uniq(&mut pc0, self.tm.cmp(T_LE, self.tm.int(wide(2), nw, nsg), nt));
+                        push_uniq(&mut pc0, self.tm.cmp(T_LE, nt, self.tm.int(wide(64), nw, nsg)));
+                    }
                 }
             }
+        } else {
+            self.ent_ref.clear_copy();
         }
         self.refine_args.clear_copy();
         self.refine_ep = NONE;
@@ -43664,6 +43913,10 @@ extend Prover {
         let first = Path { state: st, pc: pc0, blk: b.entry, from: NONE, m0: NONE };
         self.push_path(first);
         self.walk_paths(b, own);
+        if self.pure_body && self.sv.steps == 0 && !self.has_inv_term && !self.has_seq_term && self.qclo.len() == 0 && self.ov_kind.len() == 1 && self.tm.ts.len() <= 512 {
+            self.pure_clean = true;
+        }
+        self.pure_body = false;
     }
 
     // Walk the queued paths of body `b` (its own walk when `own`): at the end each check that held on
@@ -43743,51 +43996,75 @@ extend Prover {
     // refinement walk, the body's second).
     fn begin_sites(self: &mut Self, b: &ir::CoreBody, refining: bool) {
         let nb = b.blocks_len();
-        // A strictly forward CFG (`target > c` for every edge) is acyclic: skip `Facts::begin` (dominators + `scan_defs`).
-        let mut forward_dag = true;
-        for c in 0..nb {
-            let tm = b.block(c as u32).term;
-            if tm.kind == ir::TM_GOTO || tm.kind == ir::TM_ASSERT || tm.kind == ir::TM_CALL || tm.kind == ir::TM_DROP {
-                if tm.t0 as usize <= c {
-                    forward_dag = false;
-                    break;
-                }
-            } else if tm.kind == ir::TM_SWITCH {
-                if tm.t0 as usize <= c {
-                    forward_dag = false;
-                    break;
-                }
-                for ai in tm.sw_start..tm.sw_start + tm.sw_len {
-                    if (b.switch_pair(ai as usize) & 0xFFFFFFFFu64) as usize <= c {
+        if self.pure_body {
+            self.fx.rpo.clear_copy();
+            self.fx.rpo_of.clear_copy();
+            let nl = b.locals_len();
+            self.pref_tg.clear_copy();
+            self.pref_tgty.clear();
+            self.pref_m.clear();
+            self.pref_at.clear_copy();
+            self.pref_n.clear_copy();
+            self.pref_key.clear_copy();
+            self.pref_ty.clear();
+            self.pref_km.clear();
+            self.pref_by.clear();
+            self.tracked.clear_copy();
+            self.tracked.assign_fill(nl, true);
+            self.is_mem.clear_copy();
+            self.is_mem.assign_fill(nl, false);
+            self.mem_list.clear_copy();
+            self.has_st_inv = false;
+            fill(&mut self.site_of_chain, nb);
+            fill(&mut self.site_of_pred, nb);
+            fill(&mut self.chunk_of, nb);
+        } else {
+            // A strictly forward CFG (`target > c` for every edge) is acyclic: skip `Facts::begin` (dominators + `scan_defs`).
+            let mut forward_dag = true;
+            for c in 0..nb {
+                let tm = b.block(c as u32).term;
+                if tm.kind == ir::TM_GOTO || tm.kind == ir::TM_ASSERT || tm.kind == ir::TM_CALL || tm.kind == ir::TM_DROP {
+                    if tm.t0 as usize <= c {
                         forward_dag = false;
                         break;
                     }
-                }
-                if !forward_dag {
-                    break;
+                } else if tm.kind == ir::TM_SWITCH {
+                    if tm.t0 as usize <= c {
+                        forward_dag = false;
+                        break;
+                    }
+                    for ai in tm.sw_start..tm.sw_start + tm.sw_len {
+                        if (b.switch_pair(ai as usize) & 0xFFFFFFFFu64) as usize <= c {
+                            forward_dag = false;
+                            break;
+                        }
+                    }
+                    if !forward_dag {
+                        break;
+                    }
                 }
             }
-        }
-        if forward_dag {
-            self.fx.rpo.clear_copy();
-            self.fx.rpo_of.clear_copy();
-        } else {
-            self.fx.begin(b, self.p);
-        }
-        self.scan_tracked(b);
-        fill(&mut self.site_of_chain, nb);
-        fill(&mut self.site_of_pred, nb);
-        fill(&mut self.chunk_of, nb);
-        for c in 0..nb {
-            let bb = b.block(c as u32);
-            if bb.term.kind != ir::TM_GOTO || bb.stmt_len == 0 {
-                continue;
+            if forward_dag {
+                self.fx.rpo.clear_copy();
+                self.fx.rpo_of.clear_copy();
+            } else {
+                self.fx.begin(b, self.p);
             }
-            let s = b.stmt(bb.stmt_start + bb.stmt_len - 1);
-            if s.kind == ir::ST_ASSIGN && b.rvalue(s.rvalue).kind == ir::RV_INTRINSIC && b.rvalue(s.rvalue).c == ir::IN_CHUNK && b.block(
-                bb.term.t0,
-            ).term.kind == ir::TM_SWITCH {
-                self.chunk_of.set(bb.term.t0 as usize, c as u32);
+            self.scan_tracked(b);
+            fill(&mut self.site_of_chain, nb);
+            fill(&mut self.site_of_pred, nb);
+            fill(&mut self.chunk_of, nb);
+            for c in 0..nb {
+                let bb = b.block(c as u32);
+                if bb.term.kind != ir::TM_GOTO || bb.stmt_len == 0 {
+                    continue;
+                }
+                let s = b.stmt(bb.stmt_start + bb.stmt_len - 1);
+                if s.kind == ir::ST_ASSIGN && b.rvalue(s.rvalue).kind == ir::RV_INTRINSIC && b.rvalue(s.rvalue).c == ir::IN_CHUNK && b.block(
+                    bb.term.t0,
+                ).term.kind == ir::TM_SWITCH {
+                    self.chunk_of.set(bb.term.t0 as usize, c as u32);
+                }
             }
         }
         self.gblk.clear_copy();
@@ -44392,6 +44669,85 @@ extend Prover {
         return c.owner != b.owner.node && (c.kind == CT_INVARIANT || c.kind == CT_DECREASES);
     }
 
+    // Fast syntactic structural descent check for `0 <= v && v < m` against `PathFacts`
+    // (zero term allocation on common arithmetic, `Seq` slice, and 1-step WHNF enum measures).
+    fn syntactic_descend(self: &mut Self, pc: &Vector<u32>, v: u32, m: u32) bool {
+        if v == NONE || m == NONE || self.over || self.quiet || self.in_static && self.chain_depth == 0 || self.refining && !self.refine_all {
+            return false;
+        }
+        if !self.tm.is_int(v) || !self.tm.is_int(m) || self.steps + self.sv.steps >= self.budget {
+            return false;
+        }
+        self.pf.sync(&self.tm, pc);
+        self.steps = self.steps.saturating_add(1 + self.pf.last_work);
+        if self.steps + self.sv.steps > self.budget {
+            return false;
+        }
+        if self.pf.unsat {
+            self.ob_count = self.ob_count.wrapping_add(1);
+            self.ob_proved = true;
+            return true;
+        }
+        // Pattern 1: direct arithmetic/constant descent (`x - k` under `x >= k` / `x > 0`, `hi - lo`, etc.).
+        let nonneg = self.not_negative(v) || self.pf.entails_ge_const(&self.tm, v, 0);
+        if nonneg && self.pf.entails_le(&self.tm, v, m, 1) {
+            self.ob_count = self.ob_count.wrapping_add(1);
+            self.ob_proved = true;
+            return true;
+        }
+        // Pattern 2: `Seq` slice descent (`s.skip(k)`, `s.take(s.len() - k)`, `s.subrange(lo, hi)`).
+        // Under `0 <= lo <= hi`, `SQ_SUB`'s length axiom gives `SQ_LEN(SQ_SUB(s, lo, hi)) == hi - lo >= 0`.
+        if self.sq_of(v) == SQ_LEN {
+            let sv = self.tm.args[self.tm.at(v).a as usize];
+            if self.sq_of(sv) == SQ_SUB {
+                let sx = self.tm.at(sv);
+                let lo = self.tm.args[(sx.a + 1) as usize];
+                let hi = self.tm.args[(sx.a + 2) as usize];
+                let lo_nn = self.not_negative(lo) || self.pf.entails_ge_const(&self.tm, lo, 0);
+                if lo_nn && self.pf.entails_le(&self.tm, lo, hi, 0) {
+                    let hi_le_m = hi == m || self.pf.same(hi, m) || self.pf.entails_le(&self.tm, hi, m, 0);
+                    if hi_le_m && (self.pf.entails_ge_const(&self.tm, lo, 1) || self.pf.entails_le(&self.tm, hi, m, 1)) {
+                        self.ob_count = self.ob_count.wrapping_add(1);
+                        self.ob_proved = true;
+                        return true;
+                    }
+                }
+            }
+        }
+        // Pattern 3: enum subterm match / `T_CALL` measure 1-step WHNF (`size(child) < size(parent)`).
+        if (self.tm.ref_at(m).op == T_CALL || self.tm.ref_at(v).op == T_CALL) && (self.def_of.len() != 0 || self.lazy_spec.len() != 0 || self.key_to_def.len() != 0) {
+            let wm = if self.tm.ref_at(m).op == T_CALL {
+                let w = self.wnf_one(m);
+                if w != NONE {
+                    w
+                } else {
+                    m
+                }
+            } else {
+                m
+            };
+            let wv = if self.tm.ref_at(v).op == T_CALL {
+                let w = self.wnf_one(v);
+                if w != NONE {
+                    w
+                } else {
+                    v
+                }
+            } else {
+                v
+            };
+            if (wm != m || wv != v) && self.tm.is_int(wv) && self.tm.is_int(wm) {
+                let nn = nonneg || self.not_negative(wv) || self.pf.entails_ge_const(&self.tm, wv, 0);
+                if nn && self.pf.entails_le(&self.tm, wv, wm, 1) {
+                    self.ob_count = self.ob_count.wrapping_add(1);
+                    self.ob_proved = true;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // The obligation that measure `v` is at least 0 and below `m` (false when either is unknown).
     fn decrease(self: &mut Self, v: u32, m: u32) u32 {
         if v == NONE || m == NONE || !self.tm.is_int(v) || !self.tm.is_int(m) {
@@ -44439,15 +44795,17 @@ extend Prover {
                         m = (path.lm[q] & 0xFFFFFFFFu64) as u32;
                     }
                 }
-                let goal = self.decrease(v, m);
-                self.oblige_str(
-                    &path.pc,
-                    goal,
-                    OB_DECREASES << 56 | 1 << 40 | decs[j] as u64,
-                    self.site_span(b.module, s),
-                    "cannot prove that this 'decreases' measure decreases in each iteration",
-                    "it must stay at least 0 and be smaller than at the iteration's start",
-                );
+                if !self.syntactic_descend(&path.pc, v, m) {
+                    let goal = self.decrease(v, m);
+                    self.oblige_str(
+                        &path.pc,
+                        goal,
+                        OB_DECREASES << 56 | 1 << 40 | decs[j] as u64,
+                        self.site_span(b.module, s),
+                        "cannot prove that this 'decreases' measure decreases in each iteration",
+                        "it must stay at least 0 and be smaller than at the iteration's start",
+                    );
+                }
             }
         }
         let mut lfs = self.take_u32();
@@ -47263,15 +47621,17 @@ extend Prover {
         let none = tok::Span { start: 0, end: 0 };
         let (_f, v) = self.chain(cb, cm, cb.contracts[site as usize], &frame, &path.pc, true, none);
         self.mem = null;
-        let goal = self.decrease(v, path.m0);
-        self.oblige(
-            &path.pc,
-            goal,
-            OB_DECREASES << 56 | 3 << 40 | t.span.start as u64,
-            t.span,
-            format("cannot prove that the 'decreases' measure decreases at this call of '{}'", name.as_str()),
-            String::from_str("it must stay at least 0 and be smaller than the caller's at its start"),
-        );
+        if !self.syntactic_descend(&path.pc, v, path.m0) {
+            let goal = self.decrease(v, path.m0);
+            self.oblige(
+                &path.pc,
+                goal,
+                OB_DECREASES << 56 | 3 << 40 | t.span.start as u64,
+                t.span,
+                format("cannot prove that the 'decreases' measure decreases at this call of '{}'", name.as_str()),
+                String::from_str("it must stay at least 0 and be smaller than the caller's at its start"),
+            );
+        }
     }
 
     // Call `t` on `path`: the callee's `requires` hold, its `decreases` measure decreases at a call of
@@ -47496,15 +47856,17 @@ extend Prover {
                                 }
                                 let mem = path.state[path.state.len() - 1];
                                 let v = self.tmpl_eval_slice(pl.dec_node, xs[0..t.args_len as usize], false, mem, 0);
-                                let goal = self.decrease(v, path.m0);
-                                self.oblige_str(
-                                    &path.pc,
-                                    goal,
-                                    OB_DECREASES << 56 | t.span.start as u64,
-                                    t.span,
-                                    "cannot prove that the 'decreases' measure decreases at this call",
-                                    "it must stay at least 0 and be smaller than at the function's start",
-                                );
+                                if !self.syntactic_descend(&path.pc, v, path.m0) {
+                                    let goal = self.decrease(v, path.m0);
+                                    self.oblige_str(
+                                        &path.pc,
+                                        goal,
+                                        OB_DECREASES << 56 | t.span.start as u64,
+                                        t.span,
+                                        "cannot prove that the 'decreases' measure decreases at this call",
+                                        "it must stay at least 0 and be smaller than at the function's start",
+                                    );
+                                }
                             }
                             self.write_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), r, false);
                             return;
@@ -47523,15 +47885,17 @@ extend Prover {
                         let mem = path.state[path.state.len() - 1];
                         if own && pl.has_dec {
                             let v = self.tmpl_eval_slice(pl.dec_node, xs[0..t.args_len as usize], false, mem, 0);
-                            let goal = self.decrease(v, path.m0);
-                            self.oblige_str(
-                                &path.pc,
-                                goal,
-                                OB_DECREASES << 56 | t.span.start as u64,
-                                t.span,
-                                "cannot prove that the 'decreases' measure decreases at this call",
-                                "it must stay at least 0 and be smaller than at the function's start",
-                            );
+                            if !self.syntactic_descend(&path.pc, v, path.m0) {
+                                let goal = self.decrease(v, path.m0);
+                                self.oblige_str(
+                                    &path.pc,
+                                    goal,
+                                    OB_DECREASES << 56 | t.span.start as u64,
+                                    t.span,
+                                    "cannot prove that the 'decreases' measure decreases at this call",
+                                    "it must stay at least 0 and be smaller than at the function's start",
+                                );
+                            }
                         }
                         if !self.in_ghost || pl.ends {
                             for j in pl.ens_st..pl.ens_st + pl.ens_n {
@@ -47553,6 +47917,7 @@ extend Prover {
             }
         }
 
+        self.pure_body = false;
         // A byte copy into a block or an inline array: those bytes (`mem_copy`).
         if t.intr != ir::CI_NONE && self.mem_copy(b, path, t) {
             return;
@@ -48090,15 +48455,17 @@ extend Prover {
                     }
                 } else if s.kind == CT_DECREASES && own && !self.loop_site(cb, j as u32) {
                     let (_f, v) = self.chain(cb, cm, s, &frame, &path.pc, true, t.span);
-                    let goal = self.decrease(v, path.m0);
-                    self.oblige_str(
-                        &path.pc,
-                        goal,
-                        OB_DECREASES << 56 | t.span.start as u64,
-                        t.span,
-                        "cannot prove that the 'decreases' measure decreases at this call",
-                        "it must stay at least 0 and be smaller than at the function's start",
-                    );
+                    if !self.syntactic_descend(&path.pc, v, path.m0) {
+                        let goal = self.decrease(v, path.m0);
+                        self.oblige_str(
+                            &path.pc,
+                            goal,
+                            OB_DECREASES << 56 | t.span.start as u64,
+                            t.span,
+                            "cannot prove that the 'decreases' measure decreases at this call",
+                            "it must stay at least 0 and be smaller than at the function's start",
+                        );
+                    }
                 }
             }
             if track_np {
