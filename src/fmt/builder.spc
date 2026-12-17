@@ -1863,15 +1863,19 @@ extend Builder {
                 }
             },
             NODE_BLOCK => {
-                // `assert P by { .. };`: the block owns the clause.
+                // `assert P by { .. };` or `calc { .. }`: the block owns the clause.
                 let (cs, ce) = unsafe (*self.ast).contracts_of(id);
                 if ce > cs {
                     let c = *unsafe (*self.ast).contracts.at(cs as usize);
-                    self.st.push(self.p.txt("assert "));
-                    self.st.push(self.b_cond(c.expr));
-                    self.st.push(self.p.txt(" by "));
-                    self.st.push(self.b_block(id));
-                    self.st.push(self.p.txt(";"));
+                    if c.kind == CT_CALC {
+                        self.st.push(self.b_calc(id, c.expr));
+                    } else {
+                        self.st.push(self.p.txt("assert "));
+                        self.st.push(self.b_cond(c.expr));
+                        self.st.push(self.p.txt(" by "));
+                        self.st.push(self.b_block(id));
+                        self.st.push(self.p.txt(";"));
+                    }
                 } else {
                     self.st.push(self.b_block(id));
                 }
@@ -2057,6 +2061,61 @@ extend Builder {
             }
         }
         return self.b_block(id);
+    }
+
+    fn b_calc(self: &mut Self, id: NodeId, e0: NodeId) d::DocId {
+        let n = self.nd(id);
+        let stmts = n.as_data.block.statements;
+        let v = self.st.len();
+        self.st.push(self.p.txt("calc {"));
+        let body = self.st.len();
+        self.st.push(self.p.hardline());
+        self.st.push(self.b_expr(e0));
+        for i in 0..stmts.len {
+            let sid = self.list_at(stmts, i);
+            let (scs, sce) = unsafe (*self.ast).contracts_of(sid);
+            if sce <= scs {
+                continue;
+            }
+            let sc = *unsafe (*self.ast).contracts.at(scs as usize);
+            let op = calc_step_op(sc.kind);
+            let hint = calc_step_hint(sc.kind);
+            let op_s: str<'static> = switch op {
+                0 => "== ",
+                1 => "<= ",
+                2 => "< ",
+                3 => ">= ",
+                _ => "> ",
+            };
+            self.st.push(self.p.hardline());
+            self.st.push(self.p.txt(op_s));
+            self.st.push(self.b_expr(sc.expr));
+            if hint == CALC_HINT_UNFOLD && sc.binder != NODE_NONE {
+                self.st.push(self.p.txt(" by unfold("));
+                self.st.push(self.b_expr(sc.binder));
+                self.st.push(self.p.txt(")"));
+            } else if hint == CALC_HINT_REWRITE {
+                self.st.push(self.p.txt(" by rewrite("));
+                let rws = self.nd(sid).as_data.block.statements;
+                for j in 0..rws.len {
+                    if j > 0 {
+                        self.st.push(self.p.txt(", "));
+                    }
+                    let rs = self.list_at(rws, j);
+                    self.st.push(self.b_expr(self.nd(rs).as_data.single.value));
+                }
+                self.st.push(self.p.txt(")"));
+            } else if hint == CALC_HINT_BLOCK {
+                self.st.push(self.p.txt(" by "));
+                self.st.push(self.b_block(sid));
+            }
+            self.st.push(self.p.txt(";"));
+        }
+        let ic = self.cat(body);
+        self.st.push(self.p.indent(ic));
+        self.st.push(self.p.hardline());
+        self.st.push(self.p.txt("}"));
+        return self.cat(v);
     }
 
     fn b_block(self: &mut Self, id: NodeId) d::DocId {

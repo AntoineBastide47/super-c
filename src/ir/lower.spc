@@ -1560,7 +1560,9 @@ extend Lowerer {
         switch k {
             NodeKind::NODE_BLOCK => {
                 let (cs, ce) = unsafe (&*self.f.ast).contracts_of(id);
-                if ce > cs && !self.in_site {
+                if ce > cs && unsafe (&*self.f.ast).contracts.at(cs as usize).kind == CT_CALC {
+                    self.lower_calc(id, cs, self.in_site);
+                } else if ce > cs && !self.in_site {
                     self.lower_ghost_site(id, CT_ASSERT, cs);
                 } else {
                     self.lower_block(id);
@@ -2011,6 +2013,91 @@ extend Lowerer {
         }
         self.in_site = outer;
         self.finish_contract_site(b0, s0, l0, pred, chain, tm, clause, kind, ir::IR_NONE);
+    }
+
+    // Lower `calc { e0 op1 e1 [by ...]; ... }`: each step evaluates its justification block, lowers
+    // `e_i` once into a ghost temp local, and asserts `prev op_i cur` with `tm.sw_len = ir::ASSERT_CALC_STEP` and
+    // `tm.callee = unfold_def` (for `by unfold(f)`). Outside an enclosing ghost site, each step is its
+    // own sequential ghost `ContractSite` so `skip_contracts` drops all of them in non-ghost bodies.
+    fn lower_calc(self: &mut Self, id: NodeId, cs: u32, in_outer_site: bool) {
+        let a = self.f.ast;
+        let e0 = unsafe (*a).contracts.at(cs as usize).expr;
+        let stmts = self.f.node(id).as_data.block.statements;
+        if stmts.len == 0 {
+            return;
+        }
+        let outer = replace(&mut self.in_site, true);
+        let mut prev_pl = ir::IR_NONE;
+        for i in 0..stmts.len {
+            if self.err.len() != 0 {
+                break;
+            }
+            let sid = unsafe self.f.list(stmts)[i as usize];
+            let (scs, sce) = unsafe (*a).contracts_of(sid);
+            if sce <= scs {
+                continue;
+            }
+            let sc = *unsafe (*a).contracts.at(scs as usize);
+            let op_code = calc_step_op(sc.kind);
+            let hint = calc_step_hint(sc.kind);
+            let tok_op: tt::TokenType = switch op_code {
+                0 => tt::TokenType::EqualEqual,
+                1 => tt::TokenType::LessThanEqual,
+                2 => tt::TokenType::LessThan,
+                3 => tt::TokenType::GreaterThanEqual,
+                _ => tt::TokenType::GreaterThan,
+            };
+            let esp = self.f.node(sc.expr).span;
+            let step_sp = tok::Span { start: sc.at, end: esp.end };
+            let (b0, s0, l0) = (self.t.blocks.len(), self.t.statements.len(), self.t.locals.len());
+            let pred = self.cur;
+            let mut chain = pred;
+            if !in_outer_site {
+                chain = self.open_block();
+                self.seal(ir::goto_term(chain, step_sp), chain);
+            }
+            if prev_pl == ir::IR_NONE {
+                let e0sp = self.f.node(e0).span;
+                let e0op = self.lower_expr(e0);
+                if self.err.len() != 0 || e0op == ir::IR_NONE {
+                    break;
+                }
+                prev_pl = self.op_place(e0op, e0sp);
+                let pb = self.t.places.at(prev_pl as usize).base;
+                self.t.locals.index_mut(pb as usize).dkind = ir::LK_GHOST;
+            }
+            self.lower_block(sid);
+            if self.err.len() != 0 {
+                break;
+            }
+            let cur_op = self.lower_expr(sc.expr);
+            if self.err.len() != 0 || cur_op == ir::IR_NONE {
+                break;
+            }
+            let cur_pl = self.op_place(cur_op, esp);
+            let cb_loc = self.t.places.at(cur_pl as usize).base;
+            self.t.locals.index_mut(cb_loc as usize).dkind = ir::LK_GHOST;
+            let lop = self.copy_op(prev_pl);
+            let rop = self.copy_op(cur_pl);
+            let cmp_op = self.bool_bin(lop, rop, tok_op, step_sp);
+            let mut tm = ir::term0(ir::TM_ASSERT, step_sp);
+            tm.a = cmp_op;
+            tm.sw_len = ir::ASSERT_CALC_STEP;
+            if hint == CALC_HINT_UNFOLD && sc.binder != NODE_NONE {
+                tm.callee = unsafe (*a).resolution_def(sc.binder);
+            }
+            if !in_outer_site {
+                self.in_site = outer;
+                self.finish_contract_site(b0, s0, l0, pred, chain, tm, scs, sc.kind, ir::IR_NONE);
+                self.in_site = true;
+            } else {
+                let cont = self.open_block();
+                tm.t0 = cont;
+                self.seal(tm, cont);
+            }
+            prev_pl = cur_pl;
+        }
+        self.in_site = outer;
     }
 
     fn finish_contract_site(

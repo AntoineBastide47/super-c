@@ -38521,6 +38521,133 @@ extend TypeChecker {
         }
     }
 
+    fn resolve_calc_unfold(self: &mut Self, target: NodeId) DefId {
+        let a = self.cur_ast();
+        let n = unsafe (*a).at_const(target);
+        if n.kind == NodeKind::NODE_IDENTIFIER {
+            let d = unsafe (*a).resolution_def(target);
+            if d.node != NODE_NONE {
+                return d;
+            }
+        } else if n.kind == NodeKind::NODE_MEMBER && unsafe n.as_data.member.path {
+            let mem = n.as_data.member.member;
+            let d = unsafe (*a).resolution_def(mem);
+            if d.node != NODE_NONE {
+                return d;
+            }
+            let d2 = unsafe (*a).resolution_def(target);
+            if d2.node != NODE_NONE {
+                return d2;
+            }
+        }
+        return DefId { module: 0, node: NODE_NONE };
+    }
+
+    fn check_calc_block(self: &mut Self, id: NodeId, cs: u32) {
+        let a = self.cur_ast();
+        let stmts = unsafe (*a).at_const(id).as_data.block.statements;
+        let ok = (!self.tc_in_ghost_fn()) as u32;
+        self.ghost += 1;
+        self.ghost_blk += 1;
+        self.old_ok += ok;
+        let saved_lf = self.loop_floor;
+        self.loop_floor = self.nloops;
+        let e0 = unsafe (*a).contracts.at(cs as usize).expr;
+        let mut prev_expr = e0;
+        let mut prev_ty = self.tc_unpat(e0, self.check_expr(e0));
+        let mut dir: i32 = 0;
+        for i in 0..stmts.len {
+            let sid = unsafe (*a).list(stmts)[i as usize];
+            let (scs, sce) = unsafe (*a).contracts_of(sid);
+            if sce <= scs {
+                continue;
+            }
+            let sc = *unsafe (*a).contracts.at(scs as usize);
+            let op = calc_step_op(sc.kind);
+            let hint = calc_step_hint(sc.kind);
+            let step_sp = tok::Span { start: sc.at, end: unsafe (*a).at_const(sc.expr).span.end };
+            if (op == CALC_OP_LE || op == CALC_OP_LT) && dir < 0 || (op == CALC_OP_GE || op == CALC_OP_GT) && dir > 0 {
+                self.errors.emit_span(
+                    dc::MISMATCHED_TYPES_EXPECTED_FOUND,
+                    step_sp,
+                    format("cannot mix '<'/'<=' and '>'/'>=' in the same 'calc' block"),
+                );
+            } else if op == CALC_OP_LE || op == CALC_OP_LT {
+                dir = 1;
+            } else if op == CALC_OP_GE || op == CALC_OP_GT {
+                dir = -1;
+            }
+            let jstmts = unsafe (*a).at_const(sid).as_data.block.statements;
+            for j in 0..jstmts.len {
+                let js = unsafe (*a).list(jstmts)[j as usize];
+                self.check_stmt(js);
+            }
+            if hint == CALC_HINT_UNFOLD && sc.binder != NODE_NONE {
+                let ud = self.resolve_calc_unfold(sc.binder);
+                let mut is_spec = false;
+                if ud.node != NODE_NONE && (ud.node & NODE_BODY) == 0 {
+                    let ua = self.mod_ast(ud.module);
+                    if unsafe (*ua).valid(ud.node) && unsafe (*ua).at_const(ud.node).kind == NodeKind::NODE_FUNCTION {
+                        is_spec = unsafe (*ua).ext(ud.node).function.is_spec();
+                    }
+                }
+                if !is_spec {
+                    self.errors.emit_span(
+                        dc::MISMATCHED_TYPES_EXPECTED_FOUND,
+                        unsafe (*a).at_const(sc.binder).span,
+                        format("'unfold' in a 'calc' step requires a 'spec fn'"),
+                    );
+                } else {
+                    unsafe (*a).set_resolution_def(sc.binder, ud);
+                }
+            }
+            let ei = sc.expr;
+            let rwant = if prev_ty != TYPE_NONE && !untyped(prev_ty) && (self.is_int(prev_ty) || bt_is_float(
+                self.bt_of(prev_ty),
+            )) {
+                prev_ty
+            } else {
+                TYPE_NONE
+            };
+            let cur_ty = self.tc_unpat(ei, self.check_expr_w(ei, rwant));
+            let ls = self.tc_strip_refs(prev_ty);
+            let rs = self.tc_strip_refs(cur_ty);
+            if ls != TYPE_NONE && rs != TYPE_NONE && !untyped(ls) && !untyped(rs) {
+                let ord = op != CALC_OP_EQ;
+                let li = self.is_int(ls);
+                let ri = self.is_int(rs);
+                let lf = bt_is_float(self.bt_of(ls));
+                let rf = bt_is_float(self.bt_of(rs));
+                if li && ri {
+                    let lbt = self.bt_of(ls);
+                    let rbt = self.bt_of(rs);
+                    let both_spec = (lbt == BuiltinType::BT_INT || lbt == BuiltinType::BT_NAT) && (rbt == BuiltinType::BT_INT || rbt == BuiltinType::BT_NAT);
+                    if ls != rs && !both_spec && !self.compatible(ls, ei) && !self.compatible(rs, prev_expr) {
+                        self.err_mismatch(ei, prev_ty);
+                    }
+                } else if lf && rf {
+                    if ls != rs {
+                        self.err_mismatch(ei, prev_ty);
+                    }
+                } else if ord {
+                    self.errors.emit_span(
+                        dc::MISMATCHED_TYPES_EXPECTED_FOUND,
+                        step_sp,
+                        format("ordering operator in 'calc' requires numeric operands"),
+                    );
+                } else if ls != rs && !self.compatible(ls, ei) && !self.compatible(rs, prev_expr) {
+                    self.err_mismatch(ei, prev_ty);
+                }
+            }
+            prev_expr = ei;
+            prev_ty = cur_ty;
+        }
+        self.loop_floor = saved_lf;
+        self.old_ok -= ok;
+        self.ghost_blk -= 1;
+        self.ghost -= 1;
+    }
+
     fn check_stmt_i(self: &mut Self, id: NodeId) {
         let a = self.cur_ast();
         unsafe (*a).wl_yield();
@@ -38531,8 +38658,12 @@ extend TypeChecker {
             },
             NODE_BLOCK => {
                 let stmts = unsafe (*a).at_const(id).as_data.block.statements;
-                // `assert P by { .. }`: a ghost block, then P.
+                // `assert P by { .. }` or `calc { .. }`: a ghost block.
                 let (cs, ce) = unsafe (*a).contracts_of(id);
+                if ce > cs && unsafe (*a).contracts.at(cs as usize).kind == CT_CALC {
+                    self.check_calc_block(id, cs);
+                    return;
+                }
                 let g = (ce > cs) as u32;
                 let ok = g & (!self.tc_in_ghost_fn()) as u32;
                 self.ghost += g;

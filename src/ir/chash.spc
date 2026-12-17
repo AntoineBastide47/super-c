@@ -33,9 +33,163 @@ const fn mix_span_text(h: u64, src: str, sp: tok::Span) u64 {
     return mix(h, 0);
 }
 
-const fn def_key(mh_id: &Vector<u64>, d: DefId) u64 {
+/// Build a `NodeId`-shift-invariant canonical symbol ID for every top-level declaration and
+/// `extend`/`interface` method in `p` (`module << 32 | node -> sym_id`). When `rev` is non-null,
+/// also populates the reverse map (`sym_id -> module << 32 | node`).
+pub(package) fn build_sym_map(p: &loader::Package, mh_id: &Vector<u64>, rev: *mut Map<u64, u64>) Map<u64, u64> {
+    let mut out = Map::<u64, u64>::new();
+    let n = p.modules.len();
+    let mut owner_h = Map::<NodeId, u64>::new();
+    let mut seen = Map::<u64, u32>::new();
+    for m in 0..n {
+        if !p.modules.at(m).has_ast {
+            continue;
+        }
+        let a = unsafe &*p.module_ast_const(m as ModuleId);
+        let src = p.modules.at(m).source.as_str();
+        let mh = if m < mh_id.len() {
+            mh_id[m]
+        } else {
+            m as u64
+        };
+        let nb = pick(a.decl_end != 0, a.decl_end as usize, a.nodes.len());
+        owner_h.clear();
+        seen.clear();
+        // Pass 1: tag methods inside `extend` and `interface` blocks with their owner header text.
+        for id in 1..nb {
+            let nid = id as NodeId;
+            let nd = a.at_const(nid);
+            if nd.kind == NodeKind::NODE_EXTEND {
+                let ex = unsafe a.ext(nid).extend_def;
+                let mut oh = mix(mh, 0x4558545F3031u64);
+                if ex.target_type != NODE_NONE {
+                    oh = mix_span_text(oh, src, a.at_const(ex.target_type).span);
+                }
+                if ex.interface_type != NODE_NONE {
+                    oh = mix_span_text(oh, src, a.at_const(ex.interface_type).span);
+                }
+                for j in 0..ex.items.len {
+                    let mid = unsafe a.list(ex.items)[j as usize];
+                    owner_h.insert(mid, oh);
+                }
+            } else if nd.kind == NodeKind::NODE_INTERFACE {
+                let it = a.ext(nid).interface_def;
+                let mut oh = mix(mh, 0x4946435F3031u64);
+                let inm = a.item_name(nid);
+                if inm != NODE_NONE {
+                    oh = mix_span_text(oh, src, a.at_const(inm).as_data.name.text);
+                }
+                for j in 0..it.items.len {
+                    let mid = unsafe a.list(it.items)[j as usize];
+                    owner_h.insert(mid, oh);
+                }
+            }
+        }
+        // Pass 2: assign deterministic symbol IDs to declarations in source order.
+        for id in 1..nb {
+            let nid = id as NodeId;
+            let nd = a.at_const(nid);
+            let nm = a.item_name(nid);
+            let mut nsp = tok::Span { start: 0, end: 0 };
+            if nm != NODE_NONE && a.valid(nm) && a.at_const(nm).kind == NodeKind::NODE_IDENTIFIER {
+                nsp = a.at_const(nm).as_data.name.text;
+            } else if nd.kind == NodeKind::NODE_LET {
+                let sn = nd.as_data.let_stmt.name;
+                if sn != NODE_NONE && a.valid(sn) && a.at_const(sn).kind == NodeKind::NODE_IDENTIFIER {
+                    nsp = a.at_const(sn).as_data.name.text;
+                }
+            } else {
+                continue;
+            }
+            if nsp.end <= nsp.start {
+                continue;
+            }
+            let oh = owner_h.get(&nid).map(|x: &u64| *x).unwrap_or(0);
+            let base = mix_span_text(mix(mix(mh, nd.kind as u64), oh), src, nsp);
+            let ord = seen.get(&base).map(|x: &u32| *x).unwrap_or(0);
+            seen.insert(base, ord + 1);
+            let sid = mix(base, ord) | 1;
+            let dk = m as u64 << 32 | nid as u64;
+            out.insert(dk, sid);
+            if rev != null {
+                unsafe (*rev).insert(sid, dk);
+            }
+        }
+    }
+    return out;
+}
+
+/// Hash of all non-function declarations and struct invariants in module `m`, invariant to editing,
+/// adding, or removing top-level functions, lemmas, or non-invariant `extend` methods.
+pub(package) fn nonfn_mod_hash(p: &loader::Package, m: usize) u64 {
+    if m >= p.modules.len() || !p.modules.at(m).has_ast {
+        return 0;
+    }
+    let a = unsafe &*p.module_ast_const(m as ModuleId);
+    if a.root == NODE_NONE || !a.valid(a.root) || a.at_const(a.root).kind != NodeKind::NODE_PROGRAM {
+        return 0;
+    }
+    let src = p.modules.at(m).source.as_str();
+    let items = a.at_const(a.root).as_data.program.items;
+    let mut h = BASIS ^ 0x4E4F4E464E5F3031u64;
+    for j in 0..items.len {
+        let id = unsafe a.list(items)[j as usize];
+        if !a.valid(id) {
+            continue;
+        }
+        let nd = a.at_const(id);
+        if nd.kind == NodeKind::NODE_FUNCTION {
+            let sp = nd.span;
+            if sp.end >= sp.start + 9 && sp.end as usize <= src.len() && src.slice(
+                sp.start as usize,
+                sp.start as usize + 9,
+            ) == "invariant" {
+                h = mix_span_text(mix(h, 0x494E565F464Eu64), src, sp);
+            }
+            continue;
+        }
+        if nd.kind == NodeKind::NODE_EXTEND {
+            let ex = unsafe a.ext(id).extend_def;
+            h = mix(h, 0x4558545F484452u64 | ex.is_unsafe as u64 << 56);
+            if ex.target_type != NODE_NONE {
+                h = mix_span_text(h, src, a.at_const(ex.target_type).span);
+            }
+            if ex.interface_type != NODE_NONE {
+                h = mix_span_text(h, src, a.at_const(ex.interface_type).span);
+            }
+            for k in 0..ex.items.len {
+                let mid = unsafe a.list(ex.items)[k as usize];
+                if !a.valid(mid) {
+                    continue;
+                }
+                let mnd = a.at_const(mid);
+                if mnd.kind == NodeKind::NODE_FUNCTION {
+                    let sp = mnd.span;
+                    if sp.end >= sp.start + 9 && sp.end as usize <= src.len() && src.slice(
+                        sp.start as usize,
+                        sp.start as usize + 9,
+                    ) == "invariant" {
+                        h = mix_span_text(mix(h, 0x494E565F4558u64), src, sp);
+                    }
+                } else {
+                    h = mix_span_text(mix(h, mnd.kind as u64), src, mnd.span);
+                }
+            }
+            continue;
+        }
+        h = mix_span_text(mix(h, nd.kind as u64), src, nd.span);
+    }
+    return h;
+}
+
+pub(package) fn def_key(mh_id: &Vector<u64>, sym_map: *const Map<u64, u64>, d: DefId) u64 {
     if d.node == NODE_NONE {
         return 0;
+    }
+    if sym_map != null && (d.node & NODE_BODY) == 0 {
+        if let Some(s) = unsafe (*sym_map).get(&(d.module as u64 << 32 | d.node as u64)) {
+            return *s;
+        }
     }
     let mh = if d.module as usize < mh_id.len() {
         mh_id[d.module as usize]
@@ -45,7 +199,15 @@ const fn def_key(mh_id: &Vector<u64>, d: DefId) u64 {
     return mix(mh, d.node);
 }
 
-fn ty_hash_rec(p: &loader::Package, m: ModuleId, t: TypeId, mh_id: &Vector<u64>, cache: &mut Map<u32, u64>, depth: u32) u64 {
+fn ty_hash_rec(
+    p: &loader::Package,
+    m: ModuleId,
+    t: TypeId,
+    mh_id: &Vector<u64>,
+    sym_map: *const Map<u64, u64>,
+    cache: &mut Map<u32, u64>,
+    depth: u32,
+) u64 {
     if t == TYPE_NONE || depth > 32 {
         return 0xFF;
     }
@@ -60,42 +222,42 @@ fn ty_hash_rec(p: &loader::Package, m: ModuleId, t: TypeId, mh_id: &Vector<u64>,
     let k = ty.kind;
     let mut h = mix(mix(0x54595F4348415348u64, k as u64), ty.qualifier);
     if k == TypeKind::TYPE_POINTER || k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_SLICE {
-        h = mix(h, ty_hash_rec(p, m, ty.as_data.elem, mh_id, cache, depth + 1));
+        h = mix(h, ty_hash_rec(p, m, ty.as_data.elem, mh_id, sym_map, cache, depth + 1));
     } else if ty.arr_sym() {
-        h = mix(h, ty_hash_rec(p, m, ty.as_data.arr.len, mh_id, cache, depth + 1));
-        h = mix(h, ty_hash_rec(p, m, ty.as_data.arr.elem, mh_id, cache, depth + 1));
+        h = mix(h, ty_hash_rec(p, m, ty.as_data.arr.len, mh_id, sym_map, cache, depth + 1));
+        h = mix(h, ty_hash_rec(p, m, ty.as_data.arr.elem, mh_id, sym_map, cache, depth + 1));
     } else if k == TypeKind::TYPE_ARRAY {
-        h = mix(mix(h, ty.as_data.arr.len), ty_hash_rec(p, m, ty.as_data.arr.elem, mh_id, cache, depth + 1));
+        h = mix(mix(h, ty.as_data.arr.len), ty_hash_rec(p, m, ty.as_data.arr.elem, mh_id, sym_map, cache, depth + 1));
     } else if ty.fn_sig() {
         let nr = a.sig_len(&ty, true);
         let np = a.sig_len(&ty, false);
         let nl = a.sig_lt_len(&ty);
         h = mix(h, nr as u64 | np as u64 << 24 | nl as u64 << 48);
         for i in 0..nr {
-            h = mix(h, ty_hash_rec(p, m, a.sig_at(&ty, true, i), mh_id, cache, depth + 1));
+            h = mix(h, ty_hash_rec(p, m, a.sig_at(&ty, true, i), mh_id, sym_map, cache, depth + 1));
         }
         for i in 0..np {
-            h = mix(h, ty_hash_rec(p, m, a.sig_at(&ty, false, i), mh_id, cache, depth + 1));
+            h = mix(h, ty_hash_rec(p, m, a.sig_at(&ty, false, i), mh_id, sym_map, cache, depth + 1));
         }
         for i in 0..nl {
             h = mix(h, a.sig_lt_class(&ty, i));
         }
     } else if k == TypeKind::TYPE_INSTANCE || k == TypeKind::TYPE_DYN || k == TypeKind::TYPE_ASSOC {
         let inst = *a.instance(ty.as_data.inst);
-        h = mix(h, def_key(mh_id, DefId { module: inst.module, node: inst.decl }));
+        h = mix(h, def_key(mh_id, sym_map, DefId { module: inst.module, node: inst.decl }));
         h = mix(h, inst.n);
         for i in 0..inst.n {
-            h = mix(h, ty_hash_rec(p, m, unsafe inst.args[i as usize], mh_id, cache, depth + 1));
+            h = mix(h, ty_hash_rec(p, m, unsafe inst.args[i as usize], mh_id, sym_map, cache, depth + 1));
         }
     } else if k == TypeKind::TYPE_BUILTIN {
         h = mix(h, (unsafe ty.as_data.builtin) as u64);
     } else if k == TypeKind::TYPE_CONST {
         h = mix(h, ty.as_data.value as u64);
     } else if k == TypeKind::TYPE_FIELD_PROJECTION {
-        h = mix(h, def_key(mh_id, DefId { module: ty.module, node: ty.as_data.proj.binder }));
-        h = mix(h, ty_hash_rec(p, m, ty.as_data.proj.owner, mh_id, cache, depth + 1));
+        h = mix(h, def_key(mh_id, sym_map, DefId { module: ty.module, node: ty.as_data.proj.binder }));
+        h = mix(h, ty_hash_rec(p, m, ty.as_data.proj.owner, mh_id, sym_map, cache, depth + 1));
     } else if k == TypeKind::TYPE_STRUCT || k == TypeKind::TYPE_ENUM || k == TypeKind::TYPE_OPAQUE || k == TypeKind::TYPE_GENERIC || k == TypeKind::TYPE_FUNCTION || k == TypeKind::TYPE_CONST_EXPR {
-        h = mix(h, def_key(mh_id, DefId { module: ty.module, node: ty.as_data.decl }));
+        h = mix(h, def_key(mh_id, sym_map, DefId { module: ty.module, node: ty.as_data.decl }));
     }
     h = h | 1;
     if depth <= 28 {
@@ -104,14 +266,21 @@ fn ty_hash_rec(p: &loader::Package, m: ModuleId, t: TypeId, mh_id: &Vector<u64>,
     return h;
 }
 
-fn ty_key(p: &loader::Package, m: ModuleId, t: TypeId, mh_id: &Vector<u64>, cache: &mut Map<u32, u64>) u64 {
+fn ty_key(
+    p: &loader::Package,
+    m: ModuleId,
+    t: TypeId,
+    mh_id: &Vector<u64>,
+    sym_map: *const Map<u64, u64>,
+    cache: &mut Map<u32, u64>,
+) u64 {
     if t == TYPE_NONE {
         return 0;
     }
     if let Some(v) = cache.get(&t) {
         return *v;
     }
-    return ty_hash_rec(p, m, t, mh_id, cache, 0);
+    return ty_hash_rec(p, m, t, mh_id, sym_map, cache, 0);
 }
 
 fn hash_const(
@@ -119,10 +288,11 @@ fn hash_const(
     b: &ir::CoreBody,
     c: ir::Constant,
     mh_id: &Vector<u64>,
+    sym_map: *const Map<u64, u64>,
     tcache: &mut Map<u32, u64>,
     mut h: u64,
 ) u64 {
-    h = mix(mix(h, c.kind), ty_key(p, b.module, c.ty, mh_id, tcache));
+    h = mix(mix(h, c.kind), ty_key(p, b.module, c.ty, mh_id, sym_map, tcache));
     if c.kind == ir::CK_INT || c.kind == ir::CK_BOOL || c.kind == ir::CK_FBITS {
         return mix(h, c.val as u64);
     }
@@ -164,13 +334,13 @@ fn hash_const(
         return h;
     }
     if c.kind == ir::CK_ITEM {
-        h = mix(h, def_key(mh_id, c.item));
+        h = mix(h, def_key(mh_id, sym_map, c.item));
         let st = c.targ_start() as usize;
         let ln = c.targ_len() as usize;
         h = mix(h, ln as u64);
         if st <= b.targ_pool.len() && ln <= b.targ_pool.len() - st {
             for j in 0..ln {
-                h = mix(h, ty_key(p, b.module, b.targ_pool[st + j], mh_id, tcache));
+                h = mix(h, ty_key(p, b.module, b.targ_pool[st + j], mh_id, sym_map, tcache));
             }
         }
         return h;
@@ -179,21 +349,66 @@ fn hash_const(
 }
 
 /// Complete canonical Core IR hash of body `b`. `tcache` caches `TypeId` hashes for `b.module`.
-pub(package) fn body_hash(p: &loader::Package, b: &ir::CoreBody, mh_id: &Vector<u64>, tcache: &mut Map<u32, u64>) u64 {
-    let mut h = mix(BASIS, def_key(mh_id, b.owner));
+pub(package) fn body_hash(
+    p: &loader::Package,
+    b: &ir::CoreBody,
+    mh_id: &Vector<u64>,
+    sym_map: *const Map<u64, u64>,
+    tcache: &mut Map<u32, u64>,
+) u64 {
+    let mut h = mix(BASIS, def_key(mh_id, sym_map, b.owner));
     h = mix(h, b.args as u64 | b.returns as u64 << 32);
     // Omit `inst_ticks`: it is a codegen-only preemption flag that the prover never reads; hashing
     // it would invalidate every std proof record (including prelude interface shells) whenever a
     // build adds or removes `launch`.
     let flags: u64 = b.is_generic as u64 | b.has_reflect as u64 << 1 | b.has_lists as u64 << 2 | b.has_unchecked as u64 << 3 | b.has_zst_cond as u64 << 4 | b.has_uninit_decl as u64 << 5 | b.elaborated as u64 << 6;
     h = mix(h, flags);
+    if (b.owner.node & NODE_BODY) == 0 && b.owner.module as usize < p.modules.len() && p.modules.at(
+        b.owner.module as usize,
+    ).has_ast {
+        let a = unsafe &*p.module_ast_const(b.owner.module);
+        if a.valid(b.owner.node) && a.at_const(b.owner.node).kind == NodeKind::NODE_FUNCTION {
+            let fn_flags = a.ext(b.owner.node).function.flags as u64;
+            let mut abits: u64 = fn_flags;
+            if a.attr_of(b.owner.node, AttrKind::ATTR_OPAQUE) != null {
+                abits |= 1u64 << 8;
+            }
+            if a.attr_of(b.owner.node, AttrKind::ATTR_PROVE_EXHAUSTIVE) != null {
+                abits |= 1u64 << 9;
+            }
+            if a.attr_of(b.owner.node, AttrKind::ATTR_TRUSTED) != null {
+                abits |= 1u64 << 10;
+            }
+            if a.attr_of(b.owner.node, AttrKind::ATTR_ASSOCIATIVE_MATH) != null {
+                abits |= 1u64 << 11;
+            }
+            if a.attr_of(b.owner.node, AttrKind::ATTR_NORETURN) != null {
+                abits |= 1u64 << 12;
+            }
+            let uattr = a.attr_of(b.owner.node, AttrKind::ATTR_UNSAFE);
+            if uattr != null {
+                abits |= 1u64 << 13 | (unsafe (*uattr).arg) as u64 << 16;
+            }
+            h = mix(h, abits);
+            let rattr = a.attr_of(b.owner.node, AttrKind::ATTR_REFINES);
+            if rattr != null {
+                let sp = unsafe (*rattr).str_span;
+                let src = p.modules.at(b.owner.module as usize).source.as_str();
+                if sp.end as usize <= src.len() && sp.start <= sp.end {
+                    h = mix(h, mix_str(0x524546494E4553u64, src.slice(sp.start as usize, sp.end as usize)));
+                } else {
+                    h = mix(h, 0x524546494E4553u64);
+                }
+            }
+        }
+    }
 
     let nl = b.locals_len();
     h = mix(h, nl as u64);
     for i in 0..nl {
         let l = b.local(i as u32);
         let lf = l.storage as u64 | l.is_mutable as u64 << 8 | l.dkind as u64 << 16;
-        h = mix(mix(mix(h, ty_key(p, b.module, l.ty, mh_id, tcache)), lf), def_key(mh_id, l.item));
+        h = mix(mix(mix(h, ty_key(p, b.module, l.ty, mh_id, sym_map, tcache)), lf), def_key(mh_id, sym_map, l.item));
     }
 
     let npj = b.projs_len();
@@ -205,7 +420,10 @@ pub(package) fn body_hash(p: &loader::Package, b: &ir::CoreBody, mh_id: &Vector<
         } else {
             pj.data
         };
-        h = mix(mix(mix(h, pj.kind), d as u64 | pj.sub as u64 << 32), ty_key(p, b.module, pj.ty, mh_id, tcache));
+        h = mix(
+            mix(mix(h, pj.kind), d as u64 | pj.sub as u64 << 32),
+            ty_key(p, b.module, pj.ty, mh_id, sym_map, tcache),
+        );
     }
 
     let npl = b.places_len();
@@ -214,7 +432,7 @@ pub(package) fn body_hash(p: &loader::Package, b: &ir::CoreBody, mh_id: &Vector<
         let pl = b.place(i as u32);
         h = mix(
             mix(mix(h, pl.base), pl.proj_start as u64 | pl.proj_len as u64 << 32),
-            ty_key(p, b.module, pl.ty, mh_id, tcache),
+            ty_key(p, b.module, pl.ty, mh_id, sym_map, tcache),
         );
     }
 
@@ -222,13 +440,13 @@ pub(package) fn body_hash(p: &loader::Package, b: &ir::CoreBody, mh_id: &Vector<
     h = mix(h, nop as u64);
     for i in 0..nop {
         let op = b.operand(i as u32);
-        h = mix(mix(h, op.kind as u64 | op.data as u64 << 8), ty_key(p, b.module, op.ty, mh_id, tcache));
+        h = mix(mix(h, op.kind as u64 | op.data as u64 << 8), ty_key(p, b.module, op.ty, mh_id, sym_map, tcache));
     }
 
     let nc = b.consts_len();
     h = mix(h, nc as u64);
     for i in 0..nc {
-        h = hash_const(p, b, b.constant(i as u32), mh_id, tcache, h);
+        h = hash_const(p, b, b.constant(i as u32), mh_id, sym_map, tcache, h);
     }
 
     let nrv = b.rvalues_len();
@@ -236,15 +454,15 @@ pub(package) fn body_hash(p: &loader::Package, b: &ir::CoreBody, mh_id: &Vector<
     for i in 0..nrv {
         let r = b.rvalue_ref(i as u32);
         let tag = r.kind as u64 | r.c as u64 << 8 | r.pflags as u64 << 16;
-        h = mix(mix(h, tag), ty_key(p, b.module, r.target, mh_id, tcache));
+        h = mix(mix(h, tag), ty_key(p, b.module, r.target, mh_id, sym_map, tcache));
         if r.kind == ir::RV_DYN {
-            h = mix(mix(h, r.a), ty_key(p, b.module, r.b, mh_id, tcache));
+            h = mix(mix(h, r.a), ty_key(p, b.module, r.b, mh_id, sym_map, tcache));
         } else if r.kind == ir::RV_INTRINSIC && ir::type_payload(r.c) {
-            h = mix(mix(mix(h, r.a), ty_key(p, b.module, r.b, mh_id, tcache)), def_key(mh_id, r.item));
+            h = mix(mix(mix(h, r.a), ty_key(p, b.module, r.b, mh_id, sym_map, tcache)), def_key(mh_id, sym_map, r.item));
         } else if r.kind == ir::RV_SLICE || r.kind == ir::RV_SIMD {
             h = mix(mix(h, r.a as u64 | r.b as u64 << 32), r.item.node);
         } else {
-            h = mix(mix(h, r.a as u64 | r.b as u64 << 32), def_key(mh_id, r.item));
+            h = mix(mix(h, r.a as u64 | r.b as u64 << 32), def_key(mh_id, sym_map, r.item));
         }
     }
 
@@ -311,15 +529,18 @@ pub(package) fn body_hash(p: &loader::Package, b: &ir::CoreBody, mh_id: &Vector<
         h = mix(h, t.args_start as u64 | t.args_len as u64 << 32);
         h = mix(h, t.dests_start as u64 | t.dests_len as u64 << 32);
         h = mix(h, t.sw_start as u64 | t.sw_len as u64 << 32);
-        h = mix(h, def_key(mh_id, t.callee));
-        h = mix(mix(h, ty_key(p, b.module, t.iface, mh_id, tcache)), ty_key(p, b.module, t.recv, mh_id, tcache));
+        h = mix(h, def_key(mh_id, sym_map, t.callee));
+        h = mix(
+            mix(h, ty_key(p, b.module, t.iface, mh_id, sym_map, tcache)),
+            ty_key(p, b.module, t.recv, mh_id, sym_map, tcache),
+        );
         if t.targs_len != 0 {
             let st = t.targs_start as usize;
             let ln = t.targs_len as usize;
             h = mix(h, ln as u64);
             if st <= b.targ_pool.len() && ln <= b.targ_pool.len() - st {
                 for j in 0..ln {
-                    h = mix(h, ty_key(p, b.module, b.targ_pool[st + j], mh_id, tcache));
+                    h = mix(h, ty_key(p, b.module, b.targ_pool[st + j], mh_id, sym_map, tcache));
                 }
             }
         }
@@ -369,6 +590,7 @@ fn canon_local(
     next_l: &mut u32,
     tcache: &mut Map<u32, u64>,
     mh_id: &Vector<u64>,
+    sym_map: *const Map<u64, u64>,
     mut h: u64,
 ) u64 {
     if l < fixed {
@@ -384,7 +606,7 @@ fn canon_local(
     if l as usize < b.locals_len() {
         let ld = b.local(l);
         let lf = ld.storage as u64 | ld.is_mutable as u64 << 8 | ld.dkind as u64 << 16;
-        h = mix(mix(mix(h, ty_key(p, b.module, ld.ty, mh_id, tcache)), lf), def_key(mh_id, ld.item));
+        h = mix(mix(mix(h, ty_key(p, b.module, ld.ty, mh_id, sym_map, tcache)), lf), def_key(mh_id, sym_map, ld.item));
     }
     return h;
 }
@@ -398,6 +620,7 @@ fn canon_place(
     next_l: &mut u32,
     tcache: &mut Map<u32, u64>,
     mh_id: &Vector<u64>,
+    sym_map: *const Map<u64, u64>,
     mut h: u64,
     depth: u32,
 ) u64 {
@@ -405,8 +628,8 @@ fn canon_place(
         return mix(h, 0xFF);
     }
     let pl = b.place(pl_id);
-    h = canon_local(p, b, pl.base, fixed, lmap, next_l, tcache, mh_id, h);
-    h = mix(mix(h, pl.proj_len), ty_key(p, b.module, pl.ty, mh_id, tcache));
+    h = canon_local(p, b, pl.base, fixed, lmap, next_l, tcache, mh_id, sym_map, h);
+    h = mix(mix(h, pl.proj_len), ty_key(p, b.module, pl.ty, mh_id, sym_map, tcache));
     let npj = b.projs_len();
     for j in 0..pl.proj_len {
         let idx = pl.proj_start as usize + j as usize;
@@ -414,9 +637,9 @@ fn canon_place(
             break;
         }
         let pj = b.proj(idx as u32);
-        h = mix(mix(h, pj.kind), ty_key(p, b.module, pj.ty, mh_id, tcache));
+        h = mix(mix(h, pj.kind), ty_key(p, b.module, pj.ty, mh_id, sym_map, tcache));
         if pj.kind == ir::PJ_INDEX_OP {
-            h = canon_op(p, b, pj.data, fixed, lmap, next_l, tcache, mh_id, h, depth + 1);
+            h = canon_op(p, b, pj.data, fixed, lmap, next_l, tcache, mh_id, sym_map, h, depth + 1);
         } else {
             let d = if pj.kind == ir::PJ_FIELD {
                 ir::field_data(&pj)
@@ -438,6 +661,7 @@ fn canon_op(
     next_l: &mut u32,
     tcache: &mut Map<u32, u64>,
     mh_id: &Vector<u64>,
+    sym_map: *const Map<u64, u64>,
     mut h: u64,
     depth: u32,
 ) u64 {
@@ -445,14 +669,14 @@ fn canon_op(
         return mix(h, 0xFE);
     }
     let op = b.operand(op_id);
-    h = mix(mix(h, op.kind), ty_key(p, b.module, op.ty, mh_id, tcache));
+    h = mix(mix(h, op.kind), ty_key(p, b.module, op.ty, mh_id, sym_map, tcache));
     if op.kind == ir::OP_CONST {
         if op.data as usize < b.consts_len() {
-            return hash_const(p, b, b.constant(op.data), mh_id, tcache, h);
+            return hash_const(p, b, b.constant(op.data), mh_id, sym_map, tcache, h);
         }
         return mix(h, 0);
     }
-    return canon_place(p, b, op.data, fixed, lmap, next_l, tcache, mh_id, h, depth + 1);
+    return canon_place(p, b, op.data, fixed, lmap, next_l, tcache, mh_id, sym_map, h, depth + 1);
 }
 
 fn canon_rvalue(
@@ -464,6 +688,7 @@ fn canon_rvalue(
     next_l: &mut u32,
     tcache: &mut Map<u32, u64>,
     mh_id: &Vector<u64>,
+    sym_map: *const Map<u64, u64>,
     mut h: u64,
 ) u64 {
     if rv_id == ir::IR_NONE || rv_id as usize >= b.rvalues_len() {
@@ -471,38 +696,38 @@ fn canon_rvalue(
     }
     let r = b.rvalue_ref(rv_id);
     let tag = r.kind as u64 | r.c as u64 << 8 | r.pflags as u64 << 16;
-    h = mix(mix(h, tag), ty_key(p, b.module, r.target, mh_id, tcache));
+    h = mix(mix(h, tag), ty_key(p, b.module, r.target, mh_id, sym_map, tcache));
     if r.kind == ir::RV_USE {
         h = mix(h, r.b);
-        return canon_op(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, h, 0);
+        return canon_op(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, sym_map, h, 0);
     }
     if r.kind == ir::RV_REF || r.kind == ir::RV_ADDR {
         h = mix(h, r.b);
-        return canon_place(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, h, 0);
+        return canon_place(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, sym_map, h, 0);
     }
     if r.kind == ir::RV_LEN || r.kind == ir::RV_DISCRIMINANT {
-        return canon_place(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, h, 0);
+        return canon_place(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, sym_map, h, 0);
     }
     if r.kind == ir::RV_UNARY || r.kind == ir::RV_CAST {
         h = mix(h, r.b);
-        return canon_op(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, h, 0);
+        return canon_op(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, sym_map, h, 0);
     }
     if r.kind == ir::RV_BINARY || r.kind == ir::RV_REPEAT {
-        h = mix(h, def_key(mh_id, r.item));
-        h = canon_op(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, h, 0);
-        return canon_op(p, b, r.b, fixed, lmap, next_l, tcache, mh_id, h, 0);
+        h = mix(h, def_key(mh_id, sym_map, r.item));
+        h = canon_op(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, sym_map, h, 0);
+        return canon_op(p, b, r.b, fixed, lmap, next_l, tcache, mh_id, sym_map, h, 0);
     }
     if r.kind == ir::RV_DYN {
-        h = mix(h, ty_key(p, b.module, r.b, mh_id, tcache));
-        return canon_op(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, h, 0);
+        h = mix(h, ty_key(p, b.module, r.b, mh_id, sym_map, tcache));
+        return canon_op(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, sym_map, h, 0);
     }
     if r.kind == ir::RV_INTRINSIC && ir::type_payload(r.c) {
-        return mix(mix(mix(h, r.a), ty_key(p, b.module, r.b, mh_id, tcache)), def_key(mh_id, r.item));
+        return mix(mix(mix(h, r.a), ty_key(p, b.module, r.b, mh_id, sym_map, tcache)), def_key(mh_id, sym_map, r.item));
     }
     if r.kind == ir::RV_SLICE {
-        h = canon_place(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, h, 0);
-        h = canon_op(p, b, r.b, fixed, lmap, next_l, tcache, mh_id, h, 0);
-        return canon_op(p, b, r.item.node, fixed, lmap, next_l, tcache, mh_id, h, 0);
+        h = canon_place(p, b, r.a, fixed, lmap, next_l, tcache, mh_id, sym_map, h, 0);
+        h = canon_op(p, b, r.b, fixed, lmap, next_l, tcache, mh_id, sym_map, h, 0);
+        return canon_op(p, b, r.item.node, fixed, lmap, next_l, tcache, mh_id, sym_map, h, 0);
     }
     if ir::has_op_range(r) {
         if r.kind == ir::RV_SIMD {
@@ -520,7 +745,7 @@ fn canon_rvalue(
                 h = mix(h, 0);
             }
         } else {
-            h = mix(h, def_key(mh_id, r.item));
+            h = mix(h, def_key(mh_id, sym_map, r.item));
         }
         let nopol = b.oper_pool_len();
         h = mix(h, r.b);
@@ -529,11 +754,11 @@ fn canon_rvalue(
             if idx >= nopol {
                 break;
             }
-            h = canon_op(p, b, b.oper_arg(idx), fixed, lmap, next_l, tcache, mh_id, h, 0);
+            h = canon_op(p, b, b.oper_arg(idx), fixed, lmap, next_l, tcache, mh_id, sym_map, h, 0);
         }
         return h;
     }
-    return mix(mix(h, r.a as u64 | r.b as u64 << 32), def_key(mh_id, r.item));
+    return mix(mix(h, r.a as u64 | r.b as u64 << 32), def_key(mh_id, sym_map, r.item));
 }
 
 const fn rel_blk(blk: u32, lo: u32, hi: u32) u32 {
@@ -551,6 +776,7 @@ pub(package) fn contract_hash(
     b: &ir::CoreBody,
     bh: u64,
     mh_id: &Vector<u64>,
+    sym_map: *const Map<u64, u64>,
     tcache: &mut Map<u32, u64>,
 ) u64 {
     let om = b.owner.module as usize;
@@ -574,12 +800,12 @@ pub(package) fn contract_hash(
     if !any {
         return 0;
     }
-    let mut h = mix(BASIS ^ 0x434F4E5452414354u64, def_key(mh_id, b.owner));
+    let mut h = mix(BASIS ^ 0x434F4E5452414354u64, def_key(mh_id, sym_map, b.owner));
     h = mix(h, b.args as u64 | b.returns as u64 << 32);
     let fixed = (b.args + b.returns).min(b.locals_len() as u32);
     for i in 0..fixed {
         let l = b.local(i);
-        h = mix(mix(h, ty_key(p, b.module, l.ty, mh_id, tcache)), l.storage as u64 | l.is_mutable as u64 << 8);
+        h = mix(mix(h, ty_key(p, b.module, l.ty, mh_id, sym_map, tcache)), l.storage as u64 | l.is_mutable as u64 << 8);
     }
     let mut lmap = Map::<u32, u32>::new();
     let mut seen_cl = Set::<u64>::new();
@@ -602,7 +828,7 @@ pub(package) fn contract_hash(
         let lo = cs.chain;
         let hi = cs.cont.min(nbb);
         h = mix(h, cs.kind as u64 | rel_blk(cs.check, lo, hi) as u64 << 32);
-        h = canon_op(p, b, cs.value, fixed, &mut lmap, &mut next_l, tcache, mh_id, h, 0);
+        h = canon_op(p, b, cs.value, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
         if lo < hi {
             for bk in lo..hi {
                 let bb = b.block_ref(bk);
@@ -615,17 +841,17 @@ pub(package) fn contract_hash(
                     let st = b.stmt_ref(sidx as u32);
                     h = mix(h, st.kind);
                     if st.kind == ir::ST_ASSIGN {
-                        h = canon_place(p, b, st.place, fixed, &mut lmap, &mut next_l, tcache, mh_id, h, 0);
-                        h = canon_rvalue(p, b, st.rvalue, fixed, &mut lmap, &mut next_l, tcache, mh_id, h);
+                        h = canon_place(p, b, st.place, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
+                        h = canon_rvalue(p, b, st.rvalue, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h);
                     } else {
-                        h = canon_local(p, b, st.a, fixed, &mut lmap, &mut next_l, tcache, mh_id, h);
+                        h = canon_local(p, b, st.a, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h);
                     }
                 }
                 let t = bb.term;
                 let tflags = t.kind as u64 | t.is_variadic as u64 << 8 | t.intr as u64 << 16 | t.proved as u64 << 24;
                 h = mix(mix(h, tflags), rel_blk(t.t0, lo, hi));
                 if t.kind == ir::TM_ASSERT || t.kind == ir::TM_SWITCH {
-                    h = canon_op(p, b, t.a, fixed, &mut lmap, &mut next_l, tcache, mh_id, h, 0);
+                    h = canon_op(p, b, t.a, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
                     if t.kind == ir::TM_SWITCH {
                         h = mix(h, t.sw_len);
                         for k in 0..t.sw_len {
@@ -640,15 +866,15 @@ pub(package) fn contract_hash(
                         }
                     }
                 } else if t.kind == ir::TM_DROP {
-                    h = canon_place(p, b, t.a, fixed, &mut lmap, &mut next_l, tcache, mh_id, h, 0);
+                    h = canon_place(p, b, t.a, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
                 } else if t.kind == ir::TM_CALL {
-                    h = mix(h, def_key(mh_id, t.callee));
+                    h = mix(h, def_key(mh_id, sym_map, t.callee));
                     if t.callee.node == NODE_NONE {
-                        h = canon_op(p, b, t.a, fixed, &mut lmap, &mut next_l, tcache, mh_id, h, 0);
+                        h = canon_op(p, b, t.a, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
                     }
                     h = mix(
-                        mix(h, ty_key(p, b.module, t.iface, mh_id, tcache)),
-                        ty_key(p, b.module, t.recv, mh_id, tcache),
+                        mix(h, ty_key(p, b.module, t.iface, mh_id, sym_map, tcache)),
+                        ty_key(p, b.module, t.recv, mh_id, sym_map, tcache),
                     );
                     if t.targs_len != 0 {
                         let st = t.targs_start as usize;
@@ -656,7 +882,7 @@ pub(package) fn contract_hash(
                         h = mix(h, ln as u64);
                         if st <= b.targ_pool.len() && ln <= b.targ_pool.len() - st {
                             for j in 0..ln {
-                                h = mix(h, ty_key(p, b.module, b.targ_pool[st + j], mh_id, tcache));
+                                h = mix(h, ty_key(p, b.module, b.targ_pool[st + j], mh_id, sym_map, tcache));
                             }
                         }
                     }
@@ -666,7 +892,7 @@ pub(package) fn contract_hash(
                         if idx >= nopol {
                             break;
                         }
-                        h = canon_op(p, b, b.oper_arg(idx), fixed, &mut lmap, &mut next_l, tcache, mh_id, h, 0);
+                        h = canon_op(p, b, b.oper_arg(idx), fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
                     }
                     h = mix(h, t.dests_len);
                     for j in 0..t.dests_len {
@@ -674,7 +900,19 @@ pub(package) fn contract_hash(
                         if idx >= ndpol {
                             break;
                         }
-                        h = canon_place(p, b, b.dest_arg(idx), fixed, &mut lmap, &mut next_l, tcache, mh_id, h, 0);
+                        h = canon_place(
+                            p,
+                            b,
+                            b.dest_arg(idx),
+                            fixed,
+                            &mut lmap,
+                            &mut next_l,
+                            tcache,
+                            mh_id,
+                            sym_map,
+                            h,
+                            0,
+                        );
                     }
                 }
             }
@@ -683,10 +921,10 @@ pub(package) fn contract_hash(
                 if qs.entry >= lo && qs.exit <= hi {
                     h = mix(h, rel_blk(qs.entry, lo, hi) as u64 | rel_blk(qs.body, lo, hi) as u64 << 32);
                     h = mix(h, rel_blk(qs.check, lo, hi) as u64 | rel_blk(qs.exit, lo, hi) as u64 << 32);
-                    h = canon_local(p, b, qs.var, fixed, &mut lmap, &mut next_l, tcache, mh_id, h);
-                    h = canon_op(p, b, qs.lo, fixed, &mut lmap, &mut next_l, tcache, mh_id, h, 0);
-                    h = canon_op(p, b, qs.hi, fixed, &mut lmap, &mut next_l, tcache, mh_id, h, 0);
-                    h = canon_place(p, b, qs.result, fixed, &mut lmap, &mut next_l, tcache, mh_id, h, 0);
+                    h = canon_local(p, b, qs.var, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h);
+                    h = canon_op(p, b, qs.lo, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
+                    h = canon_op(p, b, qs.hi, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
+                    h = canon_place(p, b, qs.result, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
                     h = mix(h, qs.flags);
                 }
             }

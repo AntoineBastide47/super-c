@@ -1722,6 +1722,8 @@ fn spec_clause_words(a: *const Ast, src: str, out: &mut Vector<Tok>) {
             word_tok(src, r.at, "ghost", out);
         } else if r.kind == CT_PANICS {
             word_tok(src, r.at, "panics", out);
+        } else if r.kind == CT_CALC {
+            word_tok(src, r.at, "calc", out);
         } else if r.kind <= CT_ASSERT || r.kind == CT_TYPE_INVARIANT {
             word_tok(src, r.at, contract_word(r.kind), out);
         }

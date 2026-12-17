@@ -66,9 +66,16 @@ several results,
 
 ## Ghost Code
 
-Ghost code (`spec fn`, `lemma`, clauses, `assert P by { B };`, lemma call statements `l(x)`,
-`v.l(x)`, `T::l(v, x)` including built-in and `Mask`/`Simd` type paths, `ghost` statements) is
-proved and never emitted (even under `-fcontract-checks`).
+Ghost code (`spec fn`, `lemma`, clauses, `assert P by { B };`, `calc { ... }`, lemma call statements
+`l(x)`, `v.l(x)`, `T::l(v, x)` including built-in and `Mask`/`Simd` type paths, `ghost` statements)
+is proved and never emitted (even under `-fcontract-checks`).
+
+- `calc { e0 OP e1 [by ...]; OP e2 [by ...]; }` writes an optional explicit equational/relational
+  proof chain inside `lemma`, `assert ... by`, or `fn` bodies (`OP` is `==`, `<=`, `<`, `>=`, or
+  `>`; `<`/`<=` cannot mix with `>`/`>=` in one chain). Each step may add `by unfold(spec_fn)`
+  (1-step unfold of a `spec fn`), `by rewrite(e1, ...)` (lemma calls/equations), `by { ... }`
+  (local ghost block), or omit `by` for automatic proving; the final relation `e0 OP_total en` is
+  assumed after the block. `calc`, `unfold`, and `rewrite` are contextual identifiers.
 
 - `int` and `nat` (`>= 0`) are arbitrary-precision ghost-only integers (`+ - * / %`, comparisons,
   truncating `/` and `%`; `nat < 0` is an overflow obligation).

@@ -17044,14 +17044,45 @@ fn ap_job_w(ctx: *mut void, j: u32, wid: usize) {
 // A module's proofs replay when the record passes integrity verification, its key is present, and every
 // one of its `@d` lines still holds.
 const PROVE_RECORD: str<'static> = "__sc_prove";
+// Per-item (`DefId`) proof record prefix inside the build tree (`__sc_prove_items_<mh_id>`):
+// replays unchanged items inside modified modules when their 128-bit key and per-item dynamic `@id`
+// reads still hold.
+const PROVE_ITEMS_PREFIX: str<'static> = "__sc_prove_items_";
+
+struct ProveModHashCtx {
+    p: *const loader::Package,
+    mods: *const Vector<usize>,
+    own_id: *mut u64,
+    nonfn_h: *mut u64,
+}
+
+fn prove_mod_hash_w(arg: *mut void, idx: u32, _wid: usize) {
+    let c = unsafe &*(arg as *const ProveModHashCtx);
+    let p = unsafe &*c.p;
+    let m = unsafe (*c.mods)[idx as usize];
+    let oid = tuc::canon_module_hash(p, m as ModuleId);
+    let nfh = irch::nonfn_mod_hash(p, m);
+    unsafe {
+        *(c.own_id + m) = oid;
+        *(c.nonfn_h + m) = nfh;
+    }
+}
+
+fn prove_items_mod_path(gen_root: str, mh: u64) String {
+    let mut name = String::with_capacity(34);
+    name.push_str(PROVE_ITEMS_PREFIX);
+    push_hex64(&mut name, mh);
+    return build_out_path(gen_root, &name, "");
+}
 // Bump when proof-record format or proof-key hashing in `driver::emit` changes (`driver::emit` is
 // intentionally outside `is_prover_module` so driver edits do not wipe the proof cache).
-const PROVE_CACHE_VERSION: u64 = 2;
+const PROVE_CACHE_VERSION: u64 = 3;
 
 struct ProveHashCtx {
     p: *const loader::Package,
     keep: *const irl::Keep,
     mh_id: *const Vector<u64>,
+    sym_map: *const Map<u64, u64>,
     buckets: *const Vector<Vector<usize>>,
     body_h: *mut u64,
     contract_h: *mut u64,
@@ -17067,8 +17098,8 @@ fn prove_hash_job_w(arg: *mut void, idx: u32, _wid: usize) {
     for j in 0..ks.len() {
         let k = ks[j];
         let b = &keep.kept.at(k).body;
-        let bh = irch::body_hash(p, b, mh_id, &mut tcache);
-        let ch_v = irch::contract_hash(p, b, bh, mh_id, &mut tcache);
+        let bh = irch::body_hash(p, b, mh_id, c.sym_map, &mut tcache);
+        let ch_v = irch::contract_hash(p, b, bh, mh_id, c.sym_map, &mut tcache);
         unsafe {
             *(c.body_h + k) = bh;
             *(c.contract_h + k) = ch_v;
@@ -17519,9 +17550,11 @@ fn prove_keys(
     target: i32,
     sh: &tuc::Shapes,
     mh_id: &Vector<u64>,
+    sym_map: &Map<u64, u64>,
     omi: &Map<u64, bool>,
     mod_contract_h: &Vector<u64>,
     mod_shell_h: &Vector<u64>,
+    item_base: &mut Vector<u64>,
 ) Vector<u64> {
     let n = p.modules.len();
     let fmath = p.cg & bman::CG_FAST_MATH;
@@ -17559,16 +17592,50 @@ fn prove_keys(
     if omi.len() != 0 {
         for k in 0..keep.kept.len() {
             let d = keep.kept.at(k).body.owner;
-            if omi.contains_key(&(d.module as u64 << 32 | d.node as u64)) {
+            let dk = d.module as u64 << 32 | d.node as u64;
+            if omi.contains_key(&dk) {
                 let ym = d.module as usize;
-                let oh = ch::splitmix(skey_mix(mh_id[ym], d.node) ^ 0x4F4D495F53455431u64);
+                let sk = sym_map.get(&dk).map(|x: &u64| *x).unwrap_or(skey_mix(mh_id[ym], d.node));
+                let oh = ch::splitmix(sk ^ 0x4F4D495F53455431u64);
                 omi_mod.set(ym, omi_mod[ym].wrapping_add(oh));
             }
         }
     }
+    let mut own_ids = Vector::<u64>::with_capacity(n);
+    own_ids.resize_default(n);
+    let mut nonfn_hs = Vector::<u64>::with_capacity(n);
+    nonfn_hs.resize_default(n);
+    let mut user_mods = Vector::<usize>::new();
+    for m in 0..n {
+        let md = p.modules.at(m);
+        if md.has_ast && !p.in_std(m) && !in_std_tree(p, m) {
+            user_mods.push(m);
+        } else {
+            own_ids.set(m, md.src_id);
+            nonfn_hs.set(m, irch::nonfn_mod_hash(p, m));
+        }
+    }
+    if user_mods.len() == 1 || p.jobs <= 1 {
+        for j in 0..user_mods.len() {
+            let m = user_mods[j];
+            own_ids.set(m, tuc::canon_module_hash(p, m as ModuleId));
+            nonfn_hs.set(m, irch::nonfn_mod_hash(p, m));
+        }
+    } else if user_mods.len() > 1 {
+        let mut mctx = ProveModHashCtx {
+            p: p,
+            mods: &user_mods,
+            own_id: own_ids.index_mut(0),
+            nonfn_h: nonfn_hs.index_mut(0),
+        };
+        let mut mg = sch::Jobs::independent(user_mods.len());
+        sch::run_jobs_workers(&mut mg, p.jobs, prove_mod_hash_w, &mut mctx, null);
+    }
     let shaped = sh.mh.len() == n;
     let mut h1 = Vector::<u64>::with_capacity(n);
     let mut h2 = Vector::<u64>::with_capacity(n);
+    let mut ib1 = Vector::<u64>::with_capacity(n);
+    let mut ib2 = Vector::<u64>::with_capacity(n);
     let mut s1 = Vector::<u64>::with_capacity(n);
     let mut s2 = Vector::<u64>::with_capacity(n);
     for m in 0..n {
@@ -17578,13 +17645,17 @@ fn prove_keys(
         let shh = mod_shell_h[m];
         let mch = mod_contract_h[m];
         let f_own = mh_id[m] ^ ceh[m].rotate_left(7) ^ bch.rotate_left(13) ^ om.rotate_left(23) ^ shh.rotate_left(31);
-        let own_id = if md.has_ast && !p.in_std(m) && !in_std_tree(p, m) {
-            tuc::canon_module_hash(p, m as ModuleId)
-        } else {
-            md.src_id
-        };
+        let own_id = own_ids[m];
         h1.push(ch::splitmix(f_own ^ own_id));
         h2.push(ch::splitmix(f_own.wrapping_add(own_id).rotate_left(29) ^ 0xD6E8FEB86659FD93u64));
+        // Per-item module base: excludes function bodies/contracts so editing one lemma in module `m`
+        // preserves the base hash of all unchanged items in `m`.
+        let nfh = nonfn_hs[m];
+        let f_ib = mh_id[m] ^ (ceh[n + 1 + m] ^ cmv[m]).rotate_left(7) ^ bch.rotate_left(13) ^ om.rotate_left(23) ^ shh.rotate_left(
+            31,
+        );
+        ib1.push(ch::splitmix(f_ib ^ nfh ^ 0x4954454D5F3031u64));
+        ib2.push(ch::splitmix(f_ib.wrapping_add(nfh).rotate_left(29) ^ 0x4954454D5F3032u64));
         if p.in_std(m) || in_std_tree(p, m) {
             // Std/ffi modules are self-contained and bc_lazy: an importer's key depends on their
             // canonical identity, full source bytes, build-constant flags, and interface contract
@@ -17619,6 +17690,8 @@ fn prove_keys(
     let ps = pick(p.prove_steps == prv::DEFAULT_STEP_BUDGET, 0u32, p.prove_steps);
     let cc_on = (p.cg & bman::CG_CONTRACT_CHECKS) != 0;
     let mut keys = Vector::<u64>::with_capacity(2 * n);
+    item_base.clear();
+    item_base.reserve(2 * n);
     let mut seen = Vector::<u32>::new();
     for _m in 0..n {
         seen.push(0);
@@ -17628,18 +17701,26 @@ fn prove_keys(
         let tag = m as u32 + 1;
         let mut k1 = pre1 ^ ch::splitmix(h1[m]);
         let mut k2 = pre2 ^ ch::splitmix(h2[m] ^ 1);
+        let mut bk1 = pre1 ^ ch::splitmix(ib1[m]);
+        let mut bk2 = pre2 ^ ch::splitmix(ib2[m] ^ 1);
         if fmath != 0 && mod_fmath[m] {
             k1 = ch::splitmix(k1 ^ fmath ^ 0x464D4154485F3031u64);
             k2 = ch::splitmix(k2.wrapping_add(fmath ^ 0x464D4154485F3032u64));
+            bk1 = ch::splitmix(bk1 ^ fmath ^ 0x464D4154485F3031u64);
+            bk2 = ch::splitmix(bk2.wrapping_add(fmath ^ 0x464D4154485F3032u64));
         }
         if !p.in_std(m) {
             if ps != 0 {
                 k1 = ch::splitmix(k1 ^ ps as u64);
                 k2 = ch::splitmix(k2.wrapping_add(ps));
+                bk1 = ch::splitmix(bk1 ^ ps as u64);
+                bk2 = ch::splitmix(bk2.wrapping_add(ps));
             }
             if cc_on {
                 k1 = ch::splitmix(k1 ^ 0x43435F4F4E5F3031u64);
                 k2 = ch::splitmix(k2.wrapping_add(0x43435F4F4E5F3032u64));
+                bk1 = ch::splitmix(bk1 ^ 0x43435F4F4E5F3031u64);
+                bk2 = ch::splitmix(bk2.wrapping_add(0x43435F4F4E5F3032u64));
             }
         }
         work.clear();
@@ -17671,10 +17752,14 @@ fn prove_keys(
             if seen[y] == tag && y != m && y as i32 != bmod && !p.modules.at(y).prelude {
                 k1 = k1.wrapping_add(s1[y]);
                 k2 = k2.wrapping_add(s2[y]);
+                bk1 = bk1.wrapping_add(s1[y]);
+                bk2 = bk2.wrapping_add(s2[y]);
             }
         }
         keys.push(k1);
         keys.push(k2);
+        item_base.push(bk1);
+        item_base.push(bk2);
     }
     return keys;
 }
@@ -17725,6 +17810,172 @@ fn read_holds(
     h: u64,
 ) bool {
     return h != 0 && read_hash(p, beh, irh, shh, cloh, key) == h;
+}
+
+fn push_hex64(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push_byte(b'0');
+        return;
+    }
+    let mut buf: [u8; 16] = [0; 16];
+    let mut len: usize = 0;
+    while v != 0 {
+        let d = (v & 15) as u8;
+        buf[len] = if d < 10 {
+            b'0' + d
+        } else {
+            b'a' + (d - 10)
+        };
+        len += 1;
+        v >>= 4;
+    }
+    while len > 0 {
+        len -= 1;
+        out.push_byte(buf[len]);
+    }
+}
+
+// NodeId-shift-invariant read hash for per-item `@id` lines: uses `sym_map` + Core IR hash (`irh`/`shh`)
+// + `beh` in O(1) without re-walking the AST; falls back to `canon_fn_hash` only for unkept functions.
+fn item_read_hash(
+    p: &loader::Package,
+    beh: &Map<u64, u64>,
+    irh: &Map<u64, u64>,
+    shh: &Map<u64, u64>,
+    cloh: &Vector<u64>,
+    sym_map: &Map<u64, u64>,
+    key: u64,
+) u64 {
+    let node = (key & 0xFFFFFFFF) as NodeId;
+    if node == NODE_NONE {
+        return read_hash(p, beh, irh, shh, cloh, key);
+    }
+    let mut sid: u64 = 0;
+    if let Some(s) = sym_map.get(&key) {
+        sid = *s;
+    } else {
+        return read_hash(p, beh, irh, shh, cloh, key);
+    }
+    let be = beh.get(&key).map(|x: &u64| *x).unwrap_or(0);
+    if let Some(ih) = irh.get(&key) {
+        let mut h = skey_mix(sid, *ih) | 1;
+        if be != 0 {
+            h = skey_mix(h, be) | 1;
+        }
+        return h;
+    }
+    if let Some(sh) = shh.get(&key) {
+        let mut h = skey_mix(sid, *sh) | 1;
+        if be != 0 {
+            h = skey_mix(h, be) | 1;
+        }
+        return h;
+    }
+    let dm = (key >> 32) as usize;
+    if dm >= p.modules.len() || !p.modules.at(dm).has_ast {
+        return 0;
+    }
+    let a = unsafe &*p.module_ast_const(dm as ModuleId);
+    if Ast::in_body(node) || !a.valid(node) || a.at_const(node).kind != NodeKind::NODE_FUNCTION {
+        return 0;
+    }
+    let cfh = tuc::canon_fn_hash(p, dm as ModuleId, node, true);
+    let mut h = skey_mix(sid, cfh) | 1;
+    if be != 0 {
+        h = skey_mix(h, be) | 1;
+    }
+    return h;
+}
+
+fn is_transparent_spec_def(p: &loader::Package, d: DefId) bool {
+    if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || d.module as usize >= p.modules.len() {
+        return false;
+    }
+    if !p.modules.at(d.module as usize).has_ast {
+        return false;
+    }
+    let a = unsafe &*p.module_ast_const(d.module);
+    if !a.valid(d.node) || a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+        return false;
+    }
+    return a.ext(d.node).function.is_spec() && a.attr_of(d.node, AttrKind::ATTR_OPAQUE) == null;
+}
+
+fn collect_body_refs(b: &irc::CoreBody, out: &mut Vector<DefId>) {
+    out.clear_copy();
+    for bi in 0..b.blocks_len() {
+        let t = b.block_ref(bi as u32).term;
+        if (t.kind == irc::TM_CALL || t.kind == irc::TM_ASSERT) && t.callee.node != NODE_NONE && (t.callee.node & NODE_BODY) == 0 {
+            out.push(t.callee);
+        }
+    }
+    for ci in 0..b.consts_len() {
+        let c = b.constant(ci as u32);
+        if c.kind == irc::CK_ITEM && c.item.node != NODE_NONE && (c.item.node & NODE_BODY) == 0 {
+            out.push(c.item);
+        }
+    }
+    for li in 0..b.locals_len() {
+        let l = b.local(li as u32);
+        if l.item.node != NODE_NONE && (l.item.node & NODE_BODY) == 0 {
+            out.push(l.item);
+        }
+    }
+}
+
+fn transparent_spec_trans_hash(
+    p: &loader::Package,
+    keep: &irl::Keep,
+    sym_map: &Map<u64, u64>,
+    mh_id: &Vector<u64>,
+    beh: &Map<u64, u64>,
+    body_h_map: &Map<u64, u64>,
+    contract_h_map: &Map<u64, u64>,
+    shell_h_map: &Map<u64, u64>,
+    def_to_kept: &Map<u64, usize>,
+    memo: &mut Map<u64, u64>,
+    root_dk: u64,
+) u64 {
+    if let Some(v) = memo.get(&root_dk) {
+        return *v;
+    }
+    let mut vis = Set::<u64>::new();
+    let mut q = Vector::<u64>::new();
+    let mut refs = Vector::<DefId>::new();
+    vis.insert(root_dk);
+    q.push(root_dk);
+    let mut acc: u64 = 0;
+    let mut qi: usize = 0;
+    while qi < q.len() {
+        let cur = q[qi];
+        qi += 1;
+        let cm = (cur >> 32) as usize;
+        let cn = (cur & 0xFFFFFFFF) as NodeId;
+        let sk = sym_map.get(&cur).map(|x: &u64| *x).unwrap_or(skey_mix(mh_id[cm], cn));
+        let bh = body_h_map.get(&cur).map(|x: &u64| *x).unwrap_or(0);
+        let ch_v = contract_h_map.get(&cur).map(|x: &u64| *x).unwrap_or(0);
+        let be = beh.get(&cur).map(|x: &u64| *x).unwrap_or(0);
+        acc = acc.wrapping_add(ch::splitmix(sk ^ bh ^ ch_v.rotate_left(17) ^ be.rotate_left(31) ^ 0x535045435F3031u64));
+        if let Some(ki) = def_to_kept.get(&cur) {
+            collect_body_refs(&keep.kept.at(*ki).body, &mut refs);
+            for j in 0..refs.len() {
+                let d = refs[j];
+                let dk = d.module as u64 << 32 | d.node as u64;
+                let dsk = sym_map.get(&dk).map(|x: &u64| *x).unwrap_or(skey_mix(mh_id[d.module as usize], d.node));
+                let dch = contract_h_map.get(&dk).map(|x: &u64| *x).unwrap_or(
+                    shell_h_map.get(&dk).map(|x: &u64| *x).unwrap_or(0),
+                );
+                acc = acc.wrapping_add(ch::splitmix(dsk ^ dch ^ 0x535045435F4354u64));
+                if is_transparent_spec_def(p, d) && !vis.contains(&dk) {
+                    vis.insert(dk);
+                    q.push(dk);
+                }
+            }
+        }
+    }
+    let out = acc | 1;
+    memo.insert(root_dk, out);
+    return out;
 }
 
 // Resolve canonical module name `file` via `by_file` and `mnames`, returning `usize::MAX` if absent.
@@ -17793,8 +18044,16 @@ fn prove_cached(
     let mut mod_shell_h = Vector::<u64>::new();
     let mut mod_clo_body_h = Vector::<u64>::new();
     let mut body_h_map = Map::<u64, u64>::new();
+    let mut contract_h_map = Map::<u64, u64>::new();
+    let mut def_to_kept = Map::<u64, usize>::new();
     let mut shell_h_map = Map::<u64, u64>::new();
     let mut std_contract_h = Map::<u64, u64>::new();
+    let mut sym_to_def = Map::<u64, u64>::new();
+    let sym_map = if cache {
+        irch::build_sym_map(p, &mh_id, &mut sym_to_def)
+    } else {
+        Map::<u64, u64>::new()
+    };
     if cache {
         let nk = keep.kept.len();
         body_h.resize_default(nk);
@@ -17808,7 +18067,7 @@ fn prove_cached(
             for k in 0..nk {
                 let bm = keep.kept.at(k).body.module as usize;
                 let mut bi = mod_ix[bm];
-                if bi == usize::MAX {
+                if bi == usize::MAX || buckets.at(bi).len() >= 64 {
                     bi = buckets.len();
                     mod_ix.set(bm, bi);
                     buckets.push(Vector::<usize>::new());
@@ -17819,6 +18078,7 @@ fn prove_cached(
                 p: p,
                 keep: keep,
                 mh_id: &mh_id,
+                sym_map: &sym_map,
                 buckets: &buckets,
                 body_h: body_h.index_mut(0),
                 contract_h: contract_h.index_mut(0),
@@ -17841,6 +18101,10 @@ fn prove_cached(
             let dk = b.owner.module as u64 << 32 | b.owner.node as u64;
             if (b.owner.node & NODE_BODY) == 0 {
                 body_h_map.insert(dk, bh);
+                def_to_kept.insert(dk, k);
+                if ch_v != 0 {
+                    contract_h_map.insert(dk, ch_v);
+                }
                 if om < n && p.modules.at(om).has_ast {
                     let a = unsafe &*p.module_ast_const(b.owner.module);
                     if a.past_decls(b.owner.node) && a.valid(b.owner.node) && a.at_const(b.owner.node).kind != NodeKind::NODE_FUNCTION {
@@ -17854,7 +18118,8 @@ fn prove_cached(
                 if p.in_std(om) || in_std_tree(p, om) {
                     std_contract_h.insert(dk, ch_v);
                 } else {
-                    let mh = ch::splitmix(skey_mix(mh_id[om], b.owner.node) ^ ch_v ^ 0x434F4E545F3031u64);
+                    let sk = sym_map.get(&dk).map(|x: &u64| *x).unwrap_or(skey_mix(mh_id[om], b.owner.node));
+                    let mh = ch::splitmix(sk ^ ch_v ^ 0x434F4E545F3031u64);
                     mod_contract_h.set(om, mod_contract_h[om].wrapping_add(mh));
                 }
             }
@@ -17885,15 +18150,18 @@ fn prove_cached(
                 if !lw.lower_fn(o) {
                     continue;
                 }
-                let sh_h = irch::body_hash(p, &lw.body, &mh_id, &mut tcache);
-                shell_h_map.insert(m as u64 << 32 | o as u64, sh_h);
-                let mh = ch::splitmix(skey_mix(mh_id[m], o) ^ sh_h ^ 0x5348454C4C5F3031u64);
+                let sh_h = irch::body_hash(p, &lw.body, &mh_id, &sym_map, &mut tcache);
+                let sk_dk = m as u64 << 32 | o as u64;
+                shell_h_map.insert(sk_dk, sh_h);
+                let sk = sym_map.get(&sk_dk).map(|x: &u64| *x).unwrap_or(skey_mix(mh_id[m], o));
+                let mh = ch::splitmix(sk ^ sh_h ^ 0x5348454C4C5F3031u64);
                 mod_shell_h.set(m, mod_shell_h[m].wrapping_add(mh));
             }
         }
     }
+    let mut item_base = Vector::<u64>::new();
     let mut keys = if cache {
-        prove_keys(p, keep, target, sh, &mh_id, &omi, &mod_contract_h, &mod_shell_h)
+        prove_keys(p, keep, target, sh, &mh_id, &sym_map, &omi, &mod_contract_h, &mod_shell_h, &mut item_base)
     } else {
         Vector::<u64>::new()
     };
@@ -18209,21 +18477,352 @@ fn prove_cached(
             }
         }
     }
+    // Per-item (`DefId`) proof caching for modules that missed the module-level record:
+    // hashes each kept body on `(item_base, sym_id, body_h, beh, scc_h, callee_contracts,
+    // transitive_transparent_specs)` and validates per-item `@id` dynamic reads.
+    let nk = keep.kept.len();
+    let mut any_unskipped = false;
+    for m in 0..n {
+        if !skip[m] {
+            any_unskipped = true;
+            break;
+        }
+    }
+    let use_item_cache = tree_cache && any_unskipped && p.proof_only.len() == 0 && !full_std_only && nk != 0;
+    let mut skip_body = Vector::<bool>::new();
+    let mut item_elig = Vector::<bool>::new();
+    let mut item_k1 = Vector::<u64>::new();
+    let mut item_k2 = Vector::<u64>::new();
+    let mut item_reads = Vector::<Vector<u64>>::new();
+    let mut item_facts = Vector::<u64>::new();
+    let mut item_hits: usize = 0;
+    let mut item_total: usize = 0;
+    if use_item_cache {
+        skip_body.resize_default(nk);
+        item_elig.resize_default(nk);
+        item_k1.resize_default(nk);
+        item_k2.resize_default(nk);
+        item_reads.reserve(nk);
+        for _k in 0..nk {
+            item_reads.push(Vector::<u64>::new());
+        }
+        // SCC hashes using `sym_map` (immune to `NodeId` shifts).
+        let mut scc_members = Map::<u32, u64>::new();
+        for k in 0..nk {
+            if k < comp.len() && comp[k] != recur::NONE {
+                let o = keep.kept.at(k).body.owner;
+                let dk = o.module as u64 << 32 | o.node as u64;
+                let sk = sym_map.get(&dk).map(|x: &u64| *x).unwrap_or(skey_mix(mh_id[o.module as usize], o.node));
+                let h = ch::splitmix(sk ^ body_h[k] ^ contract_h[k].rotate_left(19) ^ 0x632BE59BD9B4E019u64);
+                let c = scc_members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0);
+                scc_members.insert(comp[k], c.wrapping_add(h));
+            }
+        }
+        let mut spec_memo = Map::<u64, u64>::new();
+        let mut refs = Vector::<DefId>::new();
+        let mut ref_dks = Vector::<u64>::new();
+        let mut k1_to_k = Map::<u64, usize>::new();
+        for k in 0..nk {
+            let b = &keep.kept.at(k).body;
+            let bm = b.module as usize;
+            if b.blocks_len() == 0 || skip[bm] {
+                continue;
+            }
+            let d = b.owner;
+            if (d.node & NODE_BODY) != 0 || d.module as usize != bm {
+                continue;
+            }
+            if !p.modules.at(bm).has_ast {
+                continue;
+            }
+            let a = unsafe &*p.module_ast_const(d.module);
+            if !a.valid(d.node) || a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+                continue;
+            }
+            let dk = d.module as u64 << 32 | d.node as u64;
+            let mut sk: u64 = 0;
+            if let Some(s) = sym_map.get(&dk) {
+                sk = *s;
+            } else {
+                continue;
+            }
+            item_total += 1;
+            let be = beh.get(&dk).map(|x: &u64| *x).unwrap_or(0);
+            let mut dep_h: u64 = 0;
+            collect_body_refs(b, &mut refs);
+            ref_dks.clear_copy();
+            for j in 0..refs.len() {
+                let rd = refs[j];
+                let rdk = rd.module as u64 << 32 | rd.node as u64;
+                if rdk != dk {
+                    ref_dks.push(rdk);
+                }
+            }
+            if ref_dks.len() > 1 {
+                ref_dks.sort();
+                ref_dks.dedup();
+            }
+            for j in 0..ref_dks.len() {
+                let rdk = ref_dks[j];
+                let rd = DefId { module: (rdk >> 32) as ModuleId, node: (rdk & 0xFFFFFFFF) as NodeId };
+                let rsk = sym_map.get(&rdk).map(|x: &u64| *x).unwrap_or(skey_mix(mh_id[rd.module as usize], rd.node));
+                let rch = contract_h_map.get(&rdk).map(|x: &u64| *x).unwrap_or(
+                    shell_h_map.get(&rdk).map(|x: &u64| *x).unwrap_or(0),
+                );
+                dep_h = dep_h.wrapping_add(ch::splitmix(rsk ^ rch ^ 0x43414C4C5F3031u64));
+                if is_transparent_spec_def(p, rd) {
+                    let sth = transparent_spec_trans_hash(
+                        p,
+                        keep,
+                        &sym_map,
+                        &mh_id,
+                        &beh,
+                        &body_h_map,
+                        &contract_h_map,
+                        &shell_h_map,
+                        &def_to_kept,
+                        &mut spec_memo,
+                        rdk,
+                    );
+                    dep_h = dep_h.wrapping_add(ch::splitmix(rsk ^ sth ^ 0x54535045435F31u64));
+                }
+            }
+            let scc_h = if k < comp.len() && comp[k] != recur::NONE {
+                scc_members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0)
+            } else {
+                0
+            };
+            let mix_own = ch::splitmix(sk ^ body_h[k] ^ be.rotate_left(13) ^ scc_h.rotate_left(29));
+            let k1 = ch::splitmix(item_base[2 * bm] ^ mix_own ^ dep_h.rotate_left(17)) | 1;
+            let k2 = ch::splitmix(
+                item_base[2 * bm + 1].wrapping_add(mix_own) ^ dep_h.rotate_left(41) ^ 0xA0761D6478BD642Fu64,
+            ) | 1;
+            item_elig.set(k, true);
+            item_k1.set(k, k1);
+            item_k2.set(k, k2);
+            k1_to_k.insert(k1, k);
+        }
+        // Single-pass streaming parse of each unskipped module's per-item record (`__sc_prove_items_<mh_id>`).
+        for m in 0..n {
+            if skip[m] {
+                continue;
+            }
+            let mpath = prove_items_mod_path(&p.gen_root, mh_id[m]);
+            let old_items_raw = loader::read_file(&mpath).unwrap_or(String::new());
+            if let Some(old_items) = verify_record(&old_items_raw) {
+                let mut active = false;
+                let mut cur_k: usize = 0;
+                let mut cur_bad = false;
+                let mut cur_reads = Vector::<u64>::new();
+                let mut cur_facts = Vector::<u64>::new();
+                for line in old_items.split("\n") {
+                    if line.len() == 0 {
+                        continue;
+                    }
+                    if line.starts_with("i ") {
+                        if active && !cur_bad {
+                            skip_body.set(cur_k, true);
+                            item_hits += 1;
+                            if cur_reads.len() != 0 {
+                                item_reads.set(cur_k, replace(&mut cur_reads, Vector::<u64>::new()));
+                            }
+                            for fi in 0..cur_facts.len() {
+                                let pay = cur_facts[fi];
+                                if fact_valid(&keep.kept.at(cur_k).body, pay) {
+                                    let f = cur_k as u64 << 32 | pay;
+                                    facts.push(f);
+                                    item_facts.push(f);
+                                }
+                            }
+                        }
+                        active = false;
+                        cur_bad = false;
+                        cur_reads.clear_copy();
+                        cur_facts.clear_copy();
+                        let r0 = line.slice(2, line.len());
+                        let s0 = r0.find(" ");
+                        if s0 < 0 {
+                            continue;
+                        }
+                        switch (parse_hex64(r0.slice(0, s0 as usize)), parse_hex64(r0.slice(s0 as usize + 1, r0.len()))) {
+                            (Some(k1), Some(k2)) => {
+                                if let Some(k) = k1_to_k.get(&k1) {
+                                    if keep.kept.at(*k).body.module as usize == m && item_k2[*k] == k2 {
+                                        active = true;
+                                        cur_k = *k;
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    } else if active && !cur_bad && line.starts_with("@id ") {
+                        let r1 = line.slice(4, line.len());
+                        if r1.starts_with("s ") {
+                            let t0 = r1.slice(2, r1.len());
+                            let sp = t0.find(" ");
+                            if sp < 0 {
+                                cur_bad = true;
+                                continue;
+                            }
+                            switch (
+                                parse_hex64(t0.slice(0, sp as usize)),
+                                parse_hex64(t0.slice(sp as usize + 1, t0.len()))
+                            ) {
+                                (Some(dep_sym), Some(h)) => {
+                                    if let Some(dk) = sym_to_def.get(&dep_sym) {
+                                        let cur_h = item_read_hash(
+                                            p,
+                                            &beh,
+                                            &body_h_map,
+                                            &shell_h_map,
+                                            &mod_clo_body_h,
+                                            &sym_map,
+                                            *dk,
+                                        );
+                                        if h == 0 || cur_h != h {
+                                            cur_bad = true;
+                                        } else {
+                                            cur_reads.push(*dk);
+                                        }
+                                    } else {
+                                        cur_bad = true;
+                                    }
+                                },
+                                _ => {
+                                    cur_bad = true;
+                                },
+                            }
+                        } else if r1.starts_with("n ") {
+                            let t0 = r1.slice(2, r1.len());
+                            let sp0 = t0.find(" ");
+                            if sp0 < 0 {
+                                cur_bad = true;
+                                continue;
+                            }
+                            let t1 = t0.slice(sp0 as usize + 1, t0.len());
+                            let sp1 = t1.find(" ");
+                            if sp1 < 0 {
+                                cur_bad = true;
+                                continue;
+                            }
+                            let file = t1.slice(sp1 as usize + 1, t1.len());
+                            switch (parse_hex64(t0.slice(0, sp0 as usize)), parse_hex64(t1.slice(0, sp1 as usize))) {
+                                (Some(node), Some(h)) => {
+                                    let dm = lookup_mod_file(&by_file, &mnames, file);
+                                    if dm == usize::MAX {
+                                        cur_bad = true;
+                                        continue;
+                                    }
+                                    let dk = dm as u64 << 32 | node;
+                                    let cur_h = item_read_hash(
+                                        p,
+                                        &beh,
+                                        &body_h_map,
+                                        &shell_h_map,
+                                        &mod_clo_body_h,
+                                        &sym_map,
+                                        dk,
+                                    );
+                                    if h == 0 || cur_h != h {
+                                        cur_bad = true;
+                                    } else {
+                                        cur_reads.push(dk);
+                                    }
+                                },
+                                _ => {
+                                    cur_bad = true;
+                                },
+                            }
+                        } else {
+                            cur_bad = true;
+                        }
+                    } else if active && !cur_bad && line.starts_with("ip ") {
+                        if let Some(pay) = parse_hex64(line.slice(3, line.len())) {
+                            cur_facts.push(pay);
+                        }
+                    }
+                }
+                if active && !cur_bad {
+                    skip_body.set(cur_k, true);
+                    item_hits += 1;
+                    if cur_reads.len() != 0 {
+                        item_reads.set(cur_k, cur_reads);
+                    }
+                    for fi in 0..cur_facts.len() {
+                        let pay = cur_facts[fi];
+                        if fact_valid(&keep.kept.at(cur_k).body, pay) {
+                            let f = cur_k as u64 << 32 | pay;
+                            facts.push(f);
+                            item_facts.push(f);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut held = Vector::<bool>::with_capacity(n);
     held.resize_default(n);
     let mut fresh = Vector::<u64>::new();
     let mut walked = Vector::<Vector<u64>>::new();
+    let mut body_reads = Vector::<Vector<u64>>::new();
+    let mut body_held = Vector::<bool>::new();
     let mut warned: u32 = 0;
     let mut pl = loader::ProofLint { spent: 0, hints: Vector::<loader::ProofHint>::new() };
-    let ok = run_prove_kept(p, keep, comp, &skip, &omi, &mut held, &mut fresh, &mut walked, &mut warned, &mut pl);
+    let sb_ptr: *const Vector<bool> = if use_item_cache {
+        &skip_body
+    } else {
+        null
+    };
+    let br_ptr: *mut Vector<Vector<u64>> = if use_item_cache {
+        &mut body_reads
+    } else {
+        null
+    };
+    let bh_ptr: *mut Vector<bool> = if use_item_cache {
+        &mut body_held
+    } else {
+        null
+    };
+    let ok = run_prove_kept(
+        p,
+        keep,
+        comp,
+        &skip,
+        sb_ptr,
+        &omi,
+        &mut held,
+        &mut fresh,
+        &mut walked,
+        br_ptr,
+        bh_ptr,
+        &mut warned,
+        &mut pl,
+    );
     for m in 0..n {
         if !skip[m] && m < walked.len() {
-            // Its own bodies count by its source (the key).
+            // Its own bodies count by its source (the key); include replayed per-item reads too.
             let mut own = Vector::<u64>::new();
             for j in 0..walked[m].len() {
                 let r = walked[m][j];
                 if (r >> 32) as usize != m || (r & 0xFFFFFFFF) as NodeId == NODE_NONE {
                     own.push(r);
+                }
+            }
+            if use_item_cache {
+                for k in 0..nk {
+                    if skip_body[k] && keep.kept.at(k).body.module as usize == m {
+                        let ir = item_reads.at(k);
+                        for j in 0..ir.len() {
+                            let r = ir[j];
+                            if (r >> 32) as usize != m || (r & 0xFFFFFFFF) as NodeId == NODE_NONE {
+                                own.push(r);
+                            }
+                        }
+                    }
+                }
+                if own.len() > 1 {
+                    own.sort();
+                    own.dedup();
                 }
             }
             reads.set(m, own);
@@ -18235,6 +18834,133 @@ fn prove_cached(
             nh += skip[m] as u32;
         }
         eprint("prove: {} to prove, {} from the proof record, {} workers\n", n - nh as usize, nh, p.jobs);
+        if use_item_cache && item_total != 0 {
+            eprint("prove items: {} to prove, {} from the item cache\n", item_total - item_hits, item_hits);
+        }
+    }
+    if use_item_cache {
+        // Bucket per-item facts (`k -> payloads`) and per-module eligible items so each unskipped module
+        // writes its own compact `__sc_prove_items_<mh_id>` record without touching skipped modules.
+        let mut kfacts = Map::<usize, Vector<u64>>::new();
+        for j in 0..item_facts.len() + fresh.len() {
+            let f = if j < item_facts.len() {
+                item_facts[j]
+            } else {
+                fresh[j - item_facts.len()]
+            };
+            let k = (f >> 32) as usize;
+            if k < nk && item_elig[k] && (skip_body[k] || k < body_held.len() && body_held[k]) {
+                let pay = f & 0xFFFFFFFFu64;
+                if let Some(v) = kfacts.get_mut(&k) {
+                    v.push(pay);
+                } else {
+                    let mut v = Vector::<u64>::new();
+                    v.push(pay);
+                    kfacts.insert(k, v);
+                }
+            }
+        }
+        let mut by_mod = Vector::<Vector<usize>>::with_capacity(n);
+        for _m in 0..n {
+            by_mod.push(Vector::<usize>::new());
+        }
+        for k in 0..nk {
+            if item_elig[k] && (skip_body[k] || k < body_held.len() && body_held[k]) {
+                by_mod.index_mut(keep.kept.at(k).body.module as usize).push(k);
+            }
+        }
+        let ik1_ptr = item_k1.as_ptr();
+        let mut rds_sym = Vector::<u64>::new();
+        mkdir_p(&p.gen_root);
+        for m in 0..n {
+            if skip[m] || by_mod.at(m).len() == 0 {
+                continue;
+            }
+            let ord = by_mod.index_mut(m);
+            ord.sort_by(
+                |a: &usize, b: &usize| {
+                    let ka = unsafe *(ik1_ptr + *a);
+                    let kb = unsafe *(ik1_ptr + *b);
+                    return if ka < kb {
+                        -1
+                    } else if ka > kb {
+                        1
+                    } else {
+                        0
+                    };
+                },
+            );
+            let mut iout = String::with_capacity(ord.len() * 80);
+            for oi in 0..ord.len() {
+                let k = (*ord)[oi];
+                let k1 = item_k1[k];
+                let k2 = item_k2[k];
+                iout.push_str("i ");
+                push_hex64(&mut iout, k1);
+                iout.push_byte(b' ');
+                push_hex64(&mut iout, k2);
+                iout.push_byte(b'\n');
+                let d = keep.kept.at(k).body.owner;
+                let own_dk = d.module as u64 << 32 | d.node as u64;
+                let rds = if skip_body[k] {
+                    item_reads.at(k)
+                } else {
+                    body_reads.at(k)
+                };
+                if rds.len() != 0 {
+                    rds_sym.clear_copy();
+                    for j in 0..rds.len() {
+                        let r = rds[j];
+                        if r != own_dk {
+                            rds_sym.push(r);
+                        }
+                    }
+                    if rds_sym.len() > 1 {
+                        rds_sym.sort();
+                        rds_sym.dedup();
+                    }
+                    for j in 0..rds_sym.len() {
+                        let r = rds_sym[j];
+                        let rh = item_read_hash(p, &beh, &body_h_map, &shell_h_map, &mod_clo_body_h, &sym_map, r);
+                        if rh == 0 {
+                            continue;
+                        }
+                        let rnode = (r & 0xFFFFFFFF) as NodeId;
+                        if rnode != NODE_NONE {
+                            if let Some(dsym) = sym_map.get(&r) {
+                                iout.push_str("@id s ");
+                                push_hex64(&mut iout, *dsym);
+                                iout.push_byte(b' ');
+                                push_hex64(&mut iout, rh);
+                                iout.push_byte(b'\n');
+                                continue;
+                            }
+                        }
+                        iout.push_str("@id n ");
+                        push_hex64(&mut iout, rnode);
+                        iout.push_byte(b' ');
+                        push_hex64(&mut iout, rh);
+                        iout.push_byte(b' ');
+                        iout.push_str(mnames.at((r >> 32) as usize).as_str());
+                        iout.push_byte(b'\n');
+                    }
+                }
+                if let Some(vf) = kfacts.get_mut(&k) {
+                    if vf.len() > 1 {
+                        vf.sort();
+                        vf.dedup();
+                    }
+                    for j in 0..vf.len() {
+                        iout.push_str("ip ");
+                        push_hex64(&mut iout, (*vf)[j]);
+                        iout.push_byte(b'\n');
+                    }
+                }
+            }
+            seal_record(&mut iout);
+            let mpath = prove_items_mod_path(&p.gen_root, mh_id[m]);
+            let _ = write_file_atomic(&mpath, &iout);
+        }
     }
     if tree_cache {
         let mut est_out: usize = n * 48 + (facts.len() + fresh.len()) * 96;
@@ -18324,15 +19050,15 @@ fn prove_cached(
         for _m in 0..n {
             lines.push(Vector::<String>::new());
         }
-        for j in 0..fresh.len() {
-            let b = &keep.kept.at((fresh[j] >> 32) as usize).body;
+        for j in 0..item_facts.len() + fresh.len() {
+            let f = if j < item_facts.len() {
+                item_facts[j]
+            } else {
+                fresh[j - item_facts.len()]
+            };
+            let b = &keep.kept.at((f >> 32) as usize).body;
             lines.index_mut(b.module as usize).push(
-                format(
-                    "{:x} {:x} {}",
-                    b.owner.node,
-                    fresh[j] & 0xFFFFFFFFu64,
-                    mnames.at(b.owner.module as usize).as_str(),
-                ),
+                format("{:x} {:x} {}", b.owner.node, f & 0xFFFFFFFFu64, mnames.at(b.owner.module as usize).as_str()),
             );
         }
         mkdir_p(&p.prove_dir);
@@ -19045,10 +19771,13 @@ fn run_prove_kept(
     keep: &irl::Keep,
     comp: &Vector<u32>,
     skip: &Vector<bool>,
+    skip_body: *const Vector<bool>,
     omi_in: *const Map<u64, bool>,
     held: &mut Vector<bool>,
     facts: &mut Vector<u64>,
     walked: &mut Vector<Vector<u64>>,
+    body_reads: *mut Vector<Vector<u64>>,
+    body_held: *mut Vector<bool>,
     warned: &mut u32,
     pl: &mut loader::ProofLint,
 ) bool {
@@ -19061,7 +19790,21 @@ fn run_prove_kept(
     if locks {
         set_stage_locks(p, true);
     }
-    let ok = prv::check_kept(p, keep, comp, skip, omi_in, held, facts, walked, warned, pl);
+    let ok = prv::check_kept(
+        p,
+        keep,
+        comp,
+        skip,
+        skip_body,
+        omi_in,
+        held,
+        facts,
+        walked,
+        body_reads,
+        body_held,
+        warned,
+        pl,
+    );
     if locks {
         set_stage_locks(p, false);
     }
@@ -19088,7 +19831,21 @@ fn lint_proofs(p: &mut loader::Package, keep: &irl::Keep, comp: &Vector<u32>, on
     let mut walked = Vector::<Vector<u64>>::new();
     let mut warned: u32 = 0;
     let mut pl = loader::ProofLint { spent: 0, hints: Vector::<loader::ProofHint>::new() };
-    let ok = run_prove_kept(p, keep, comp, &skip, null, &mut held, &mut facts, &mut walked, &mut warned, &mut pl);
+    let ok = run_prove_kept(
+        p,
+        keep,
+        comp,
+        &skip,
+        null,
+        null,
+        &mut held,
+        &mut facts,
+        &mut walked,
+        null,
+        null,
+        &mut warned,
+        &mut pl,
+    );
     p.ok = ok && p.ok;
     p.lint_warnings = p.lint_warnings + warned;
     p.proof_lint = pl;

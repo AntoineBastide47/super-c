@@ -1135,6 +1135,9 @@ pub(package) const RET_CANCEL: u32 = 1;
 pub(package) const TM_DROP: u8 = 4; // place; t0 = successor
 pub(package) const TM_ASSERT: u8 = 5; // a = condition OperandId; t0 = success
 pub(package) const TM_UNREACHABLE: u8 = 6;
+/// `Terminator.sw_len` marker on `TM_ASSERT` (with `args_len == 0`) for an explicit `calc` step;
+/// disjoint from runtime `assert_eq`/`assert_ne`/`assert_no_alloc` flavors (`0..5`, `args_len == 4`).
+pub(package) const ASSERT_CALC_STEP: u32 = 16;
 
 /// Verified intrinsic calls (Terminator.intr): a TM_CALL of the extern C memory or atomic routine the
 /// kind names, with the routine's arity and a pointer or reference first argument (CI_FENCE takes
@@ -1418,7 +1421,7 @@ pub(package) const fn in_blocks(bits: &Vector<u64>, blk: u32) bool {
 
 /// Whether a contract site of kind `k` is ghost code in a body: no build runs it.
 pub(package) const fn is_ghost_site(k: u32) bool {
-    return k == CT_ASSERT || k == CT_GHOST || k == CT_OLD || k == CT_STATIC;
+    return k == CT_ASSERT || k == CT_GHOST || k == CT_OLD || k == CT_STATIC || k == CT_CALC || is_calc_step(k);
 }
 
 /// One lowered body. All ranges index the body-local pools below; nothing points at another body.

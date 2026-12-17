@@ -22,7 +22,7 @@ Read only the file the task needs:
 
 - [syntax-cheatsheet.md](references/syntax-cheatsheet.md): Rust habits vs Super-C forms quick table.
 - [basics.md](references/basics.md): bindings, mutability, functions, constant-time (`Secret`, `@constant_time`), structs, methods, enums, pattern matching.
-- [contracts-and-specs.md](references/contracts-and-specs.md): contracts (`requires`/`ensures`/`decreases`/`panics if`), `@prove_exhaustive`, ghost code (`spec fn`, `lemma`, `int`/`nat`), specs (`forall`/`old`/`Seq`), struct invariants.
+- [contracts-and-specs.md](references/contracts-and-specs.md): contracts (`requires`/`ensures`/`decreases`/`panics if`), `@prove_exhaustive`, ghost code (`spec fn`, `lemma`, `calc`, `int`/`nat`), specs (`forall`/`old`/`Seq`), struct invariants.
 - [types.md](references/types.md): scalars, literals, struct layout, pointers/refs, enums, pattern types, tuples, unions, aliases.
 - [generics-and-interfaces.md](references/generics-and-interfaces.md): generics, const generics, keyed/blanket extends, operators, closures, fn types, interfaces, `@derive`, `dyn`.
 - [ownership.md](references/ownership.md): RAII, moves, references, borrowing, `unsafe`.

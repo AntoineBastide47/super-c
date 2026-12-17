@@ -114,13 +114,15 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` ali
 - **Prelude image (`<base>/.prelude/<key><compiler>.img`):** caches checked std prelude keyed by
   std dir, target/arch/features/profile/flags/budgets, compiler `exe_id`, and std file hashes +
   dir listings. Disable with `SC_NO_CACHE=1`.
-- **Proof cache (`__sc_prove` + `<base>/.prove/<key>`):** skips re-proving unchanged modules
-  whose `prover_id` (prover and direct IR-analysis source hash via `is_prover_module`, shared
-  across compiler profiles), canonical Core IR body/contract/shell hashes (`ir::chash`), transitive
-  shapes, CTFE reads, and `@d` callee body hashes match. `SC_PROVE_FULL_STD=1` (or a
-  comma-separated `std::...` module list) writes subset-independent `std` records; read-only
-  bundled `std` proofs resolve from `SC_STD_PROVE_DIR` or `<std_root>/../prove`. `SC_CEMIT_STATS=1`
-  reports hit/miss counts.
+- **Proof cache (`__sc_prove` + `__sc_prove_items_<id>` + `<base>/.prove/<key>`):** skips
+  re-proving unchanged modules whose `prover_id` (prover and direct IR-analysis source hash via
+  `is_prover_module`, shared across compiler profiles), canonical Core IR body/contract/shell
+  hashes (`ir::chash`), transitive shapes, CTFE reads, and `@d` callee body hashes match. When a
+  module changes, per-module `__sc_prove_items_<id>` records skip unchanged items (`DefId`) whose
+  canonical body hash, module non-fn hash, CTFE reads, and transitive callee contract/transparent
+  spec hashes still match. `SC_PROVE_FULL_STD=1` (or a comma-separated `std::...` module list)
+  writes subset-independent `std` records; read-only bundled `std` proofs resolve from
+  `SC_STD_PROVE_DIR` or `<std_root>/../prove`. `SC_CEMIT_STATS=1` reports hit/miss counts.
 - **Shared `std` object cache (`<base>/.obj/<key>`):** reuses compiled non-prelude `std` native
   objects (`SCO1` envelope with IPRA clobber masks and byte hash) across cold builds when target,
   profile, compiler, and inputs match. Disable with `SC_NO_CACHE=1`.

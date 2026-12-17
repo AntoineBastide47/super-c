@@ -10607,3 +10607,266 @@ fn main() i32 { return 0; }
     );
     h::expect_build_errs(b);
 }
+
+// Explicit equational/relational `calc` blocks (`by unfold(...)`, `by rewrite(...)`, `by { ... }`,
+// bare steps), contextual identifier compatibility, formatter round-trip, and negative soundness checks.
+@test
+fn calc_rewrite_and_unfold_soundness() {
+    let p = cli::proj_new();
+    let src = M"(spec fn padd(a: nat, b: nat) nat
+    decreases a
+{
+    return if a == 0 { b } else { 1 + padd(a - 1, b) };
+}
+
+lemma padd_zero(a: nat)
+    ensures padd(a, 0) == a
+    decreases a
+{
+    if a == 0 {
+        calc {
+            padd(0, 0)
+            == 0 by unfold(padd);
+        }
+    } else {
+        calc {
+            padd(a, 0)
+            == 1 + padd(a - 1, 0) by unfold(padd);
+            == 1 + (a - 1) by rewrite(padd_zero(a - 1));
+            == a;
+        }
+    }
+}
+
+lemma padd_succ(a: nat, b: nat)
+    ensures 1 + padd(a, b) == padd(a, 1 + b)
+    decreases a
+{
+    if a == 0 {
+        calc {
+            1 + padd(0, b)
+            == 1 + b by unfold(padd);
+            == padd(0, 1 + b) by unfold(padd);
+        }
+    } else {
+        calc {
+            1 + padd(a, b)
+            == 1 + (1 + padd(a - 1, b)) by unfold(padd);
+            == 1 + padd(a - 1, 1 + b) by rewrite(padd_succ(a - 1, b));
+            == padd(a, 1 + b) by unfold(padd);
+        }
+    }
+}
+
+lemma padd_comm(a: nat, b: nat)
+    ensures padd(a, b) == padd(b, a)
+    decreases a
+{
+    if a == 0 {
+        calc {
+            padd(0, b)
+            == b by unfold(padd);
+            == padd(b, 0) by rewrite(padd_zero(b));
+        }
+    } else {
+        calc {
+            padd(a, b)
+            == 1 + padd(a - 1, b) by unfold(padd);
+            == 1 + padd(b, a - 1) by rewrite(padd_comm(a - 1, b));
+            == padd(b, a) by rewrite(padd_succ(b, a - 1));
+        }
+    }
+}
+
+lemma ineq_chain(x: int, y: int, z: int)
+    requires x <= y && y < z
+    ensures x < z + 1
+{
+    calc {
+        x
+        <= y by {};
+        < z;
+        <= z + 1;
+    }
+}
+
+lemma desc_chain(x: int, y: int, z: int)
+    requires x >= y && y > z
+    ensures x > z - 1
+{
+    calc {
+        x
+        >= y;
+        > z;
+        >= z - 1;
+    }
+}
+
+fn runtime_calc_and_contextual_names(x: i32) i32
+    requires x >= 0 && x < 100
+    ensures |r| r == x + 2
+{
+    let calc: i32 = x + 1;
+    let unfold: i32 = 1;
+    let rewrite: i32 = calc + unfold;
+    calc {
+        rewrite as int
+        == calc as int + 1;
+        == x as int + 2;
+    }
+    assert rewrite == x + 2 by {
+        calc {
+            rewrite as int
+            == x as int + 2;
+        }
+    };
+    return rewrite;
+}
+
+fn main() i32 {
+    return runtime_calc_and_contextual_names(5) - 7;
+}
+)";
+    p.mkfile("main.spc", src);
+    let r = p.native_build("", "main.spc");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "valid calc blocks with unfold, rewrite, inequalities, and contextual names prove");
+    assert_eq(p.run_bin(), 0);
+
+    // Formatter round-trip idempotence on `calc`.
+    if !cli::on_wasm() {
+        let f1 = cli::superc_in(p.dir(), "fmt main.spc");
+        assert(f1.ok(), "fmt succeeds on file with calc blocks");
+        let f2 = cli::superc_in(p.dir(), "fmt --check main.spc");
+        assert(f2.ok(), "fmt --check is idempotent on calc blocks");
+        let r2 = p.native_build("", "main.spc");
+        assert(r2.ok(), "formatted file with calc blocks still compiles and proves");
+    }
+    p.free();
+
+    // Negative soundness and typecheck rejections.
+    let mut b = cli::Batch::new("", "");
+    b.add(
+        "false calc equality step is rejected",
+        "lemma bad_eq(x: int) ensures x == x + 1 { calc { x == x + 1; } }\nfn main() i32 { return 0; }\n",
+        "cannot prove",
+    );
+    b.add(
+        "calc step whose rewrite does not prove RHS is rejected",
+        "lemma id_lem(x: int) ensures x == x {}\nlemma bad_rw(x: int, y: int) ensures x == y { calc { x == y by rewrite(id_lem(x)); } }\nfn main() i32 { return 0; }\n",
+        "cannot prove",
+    );
+    b.add(
+        "mixed ascending and descending calc operators are rejected",
+        "lemma bad_mix(x: int, y: int) requires x <= y { calc { x <= y; >= x; } }\nfn main() i32 { return 0; }\n",
+        "cannot mix",
+    );
+    b.add(
+        "by unfold on a non-spec function is rejected",
+        "fn rt_f(x: int) int { return x; }\nlemma bad_unfold(x: int) { calc { x == x by unfold(rt_f); } }\nfn main() i32 { return 0; }\n",
+        "spec",
+    );
+    b.add(
+        "by unfold on an opaque spec fn does not reveal its body in a regular fn",
+        "@opaque\nspec fn secret(x: int) int { return x + 1; }\nfn leak(x: i32) ensures secret(x as int) == x as int + 1 { calc { secret(x as int) == x as int + 1 by unfold(secret); } }\nfn main() i32 { return 0; }\n",
+        "cannot prove",
+    );
+    h::expect_build_errs(b);
+}
+
+// Per-item (`DefId`) proof caching inside modified modules: editing 1 lemma re-proves only that item,
+// inserting a lemma at line 1 preserves downstream hits, failed items are never cached, and callee
+// contract or transparent spec fn edits invalidate dependents soundly.
+@test
+fn per_item_proof_cache_incremental_and_soundness() {
+    let p = cli::proj_new();
+    let cache = format("{}/cache", p.dir());
+    let _env = cli::set_env("SC_CACHE_DIR", &cache);
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    let mk_src = |top: str, spec_base: str, succ_ens: str, a_ens: str, a_body: str| {
+        return format(
+            "{}spec fn padd(a: nat, b: nat) nat\n    decreases a\n{{\n    return if a == 0 {{ {} }} else {{ 1 + padd(a - 1, b) }};\n}}\n\nlemma padd_zero(a: nat)\n    ensures padd(a, 0) == a\n    decreases a\n{{\n    if a > 0 {{ padd_zero(a - 1); }}\n}}\n\nlemma padd_succ(a: nat, b: nat)\n    ensures {}\n    decreases a\n{{\n    if a > 0 {{ padd_succ(a - 1, b); }}\n}}\n\nlemma padd_comm(a: nat, b: nat)\n    ensures padd(a, b) == padd(b, a)\n    decreases a\n{{\n    if a == 0 {{\n        padd_zero(b);\n    }} else {{\n        padd_comm(a - 1, b);\n        padd_succ(b, a - 1);\n    }}\n}}\n\nlemma indep_a(x: int)\n    requires x >= 0\n    ensures {}\n{{{}}}\n\nlemma indep_b(x: int)\n    requires x >= 2\n    ensures x >= 1\n{{}}\n\nfn main() i32 {{ return 0; }}\n",
+            top,
+            spec_base,
+            succ_ens,
+            a_ens,
+            a_body,
+        );
+    };
+    let base_src = mk_src("", "b", "1 + padd(a, b) == padd(a, 1 + b)", "x + 1 >= 1", "");
+    p.mkfile("src/main.spc", &base_src);
+    let root = p.dir();
+
+    // 1. Cold build populates both module and per-item proof caches.
+    let r1 = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
+    assert(r1.ok() && r1.out_has(", 0 from the proof record"), "cold build proves all modules");
+
+    // 2. Edit 1 independent lemma's body: only that 1 item re-proves; the other 6 items hit cache.
+    let edited_a = mk_src("", "b", "1 + padd(a, b) == padd(a, 1 + b)", "x + 1 >= 1", "\n    let _t: int = x;\n");
+    p.mkfile("src/main.spc", &edited_a);
+    let r2 = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
+    assert(
+        r2.ok() && r2.out_has("prove: 1 to prove") && r2.out_has("prove items: 1 to prove, 6 from the item cache"),
+        "editing 1 lemma re-proves only that 1 item",
+    );
+
+    // 3. Insert a brand new lemma at line 1: symbol-based hashing preserves all 7 existing item hits.
+    let top_l = "lemma inserted_top(z: int) requires z > 0 ensures z >= 1 {}\n\n";
+    let inserted = mk_src(top_l, "b", "1 + padd(a, b) == padd(a, 1 + b)", "x + 1 >= 1", "\n    let _t: int = x;\n");
+    p.mkfile("src/main.spc", &inserted);
+    let r3 = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
+    assert(
+        r3.ok() && r3.out_has("prove: 1 to prove") && r3.out_has("prove items: 1 to prove, 7 from the item cache"),
+        "inserting a lemma at line 1 preserves cache hits for all downstream items",
+    );
+
+    // 4. Soundness: breaking 1 lemma fails immediately and is never cached across retries.
+    let broken_a = mk_src(top_l, "b", "1 + padd(a, b) == padd(a, 1 + b)", "x + 1 >= 99", "\n    let _t: int = x;\n");
+    p.mkfile("src/main.spc", &broken_a);
+    let r4 = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
+    assert(
+        r4.exit != 0 && r4.out_has("cannot prove this 'ensures' clause") && r4.out_has(
+            "prove items: 1 to prove, 7 from the item cache",
+        ),
+        "breaking 1 lemma fails while keeping untouched items cached",
+    );
+    let r4b = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
+    assert(
+        r4b.exit != 0 && r4b.out_has("cannot prove this 'ensures' clause") && r4b.out_has(
+            "prove items: 1 to prove, 7 from the item cache",
+        ),
+        "a failed item is never cached on retry",
+    );
+
+    // 5. Soundness: weakening a callee lemma's `ensures` invalidates and rejects its caller.
+    let weak_callee = mk_src(
+        top_l,
+        "b",
+        "1 + padd(a, b) == padd(a, 1 + b) || a == 7",
+        "x + 1 >= 1",
+        "\n    let _t: int = x;\n",
+    );
+    p.mkfile("src/main.spc", &weak_callee);
+    let r5 = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
+    assert(
+        r5.exit != 0 && r5.out_has("cannot prove this 'ensures' clause"),
+        "weakening a callee lemma contract invalidates its caller",
+    );
+
+    // 6. Soundness: editing a transparent `spec fn`'s body invalidates and rejects lemmas depending on it.
+    let broken_spec = mk_src(
+        top_l,
+        "b + 1",
+        "1 + padd(a, b) == padd(a, 1 + b)",
+        "x + 1 >= 1",
+        "\n    let _t: int = x;\n",
+    );
+    p.mkfile("src/main.spc", &broken_spec);
+    let r6 = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
+    assert(
+        r6.exit != 0 && r6.out_has("cannot prove this 'ensures' clause"),
+        "editing a transparent spec fn body invalidates dependent lemmas",
+    );
+}

@@ -1299,8 +1299,11 @@ fn proof_cands(q: &loader::Package, m: usize, out: &mut Vector<u64>, claims: &mu
             steps_in.push(n.span.start as u64 << 32 | n.span.end as u64);
         } else if n.kind == NodeKind::NODE_BLOCK {
             let (cs, ce) = unsafe (*a).contracts_of(id);
-            if ce > cs && unsafe (*a).contracts.at(cs as usize).kind == CT_ASSERT {
-                steps_in.push((unsafe (*a).contracts.at(cs as usize).at) as u64 << 32 | n.span.end as u64);
+            if ce > cs {
+                let ck = unsafe (*a).contracts.at(cs as usize).kind;
+                if ck == CT_ASSERT || ck == CT_CALC {
+                    steps_in.push((unsafe (*a).contracts.at(cs as usize).at) as u64 << 32 | n.span.end as u64);
+                }
             }
         }
     }

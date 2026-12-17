@@ -261,11 +261,45 @@ pub(package) const CT_PANICS: u32 = 10;
 // A `static_assert(c, ..)` statement of a body: a Core site only (no record), the test of `c`. Every
 // instance that builds meets it, so the prover assumes it there.
 pub(package) const CT_STATIC: u32 = 11;
+// `calc { e0 op1 e1 [by ...]; ... }`: the outer `NODE_BLOCK` owns a `CT_CALC` record whose `expr`
+// is `e0` and whose statements are per-step `NODE_BLOCK`s. Each step block owns a `CT_CALC_STEP`
+// record (`CT_CALC_STEP | op << 8 | hint << 16`): `expr` is `e_i`, `binder` is the `unfold(f)`
+// target node (or `NODE_NONE`), and the block holds `rewrite(...)` call statements or `by { ... }`.
+pub(package) const CT_CALC: u32 = 12;
+pub(package) const CT_CALC_STEP: u32 = 13;
+pub(package) const CALC_OP_EQ: u32 = 0;
+pub(package) const CALC_OP_LE: u32 = 1;
+pub(package) const CALC_OP_LT: u32 = 2;
+pub(package) const CALC_OP_GE: u32 = 3;
+pub(package) const CALC_OP_GT: u32 = 4;
+pub(package) const CALC_HINT_NONE: u32 = 0;
+pub(package) const CALC_HINT_UNFOLD: u32 = 1;
+pub(package) const CALC_HINT_REWRITE: u32 = 2;
+pub(package) const CALC_HINT_BLOCK: u32 = 3;
+
+pub(package) const fn ct_calc_step(op: u32, hint: u32) u32 {
+    return CT_CALC_STEP | op << 8 | hint << 16;
+}
+
+pub(package) const fn is_calc_step(k: u32) bool {
+    return (k & 0xFF) == CT_CALC_STEP;
+}
+
+pub(package) const fn calc_step_op(k: u32) u32 {
+    return k >> 8 & 0xFF;
+}
+
+pub(package) const fn calc_step_hint(k: u32) u32 {
+    return k >> 16 & 0xFF;
+}
 
 /// The keyword of a contract clause of kind `k` (`CT_*`).
 pub(package) const fn contract_word(k: u32) str<'static> {
     if k == CT_PANICS {
         return "panics if";
+    }
+    if k == CT_CALC || is_calc_step(k) {
+        return "calc";
     }
     let words: []str<'static> = ["requires", "ensures", "decreases", "invariant", "assert"];
     return words[pick(k as usize < words.len(), k as usize, 3usize)];

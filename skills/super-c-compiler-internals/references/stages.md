@@ -91,12 +91,14 @@ by emission. Per function (`bc_fn`):
   and call-queued generic `static_assert`s and constants before proofs ([ctfe.md](ctfe.md)).
 - `prove_cached` / `prv::check_kept` (`src/prove/`): hard error on builds with contracts or
   pattern types unless `-fno-prove`. Runs parallel per-body proof checking (deterministic merge)
-  using hash-consed terms (`terms.spc`), lazy DPLL(T) with congruence closure + exact rational
-  simplex + branch-and-bound + NLA/Gomory cuts (`solver.spc`), bit-blasting (`blast.spc`) + CDCL
-  SAT with LRAT proofs (`sat.spc`), kernel verification (`kernel.spc`), bounded enumeration,
-  quantifier instantiation, native `Seq`/struct invariants/`@owned` blocks, and `@prove_exhaustive`
-  via CTFE. Proved bounds checks become `CHECK_PROVER` twins; module proof results cache across
-  builds. Then `skip_kept_contracts` empties non-checked contract chains.
+  using hash-consed terms (`terms.spc`), path e-graph/bounds and lazy memoized WHNF (`prove.spc`),
+  lazy DPLL(T) with congruence closure + `i64` difference-logic/simplex escalating to exact
+  rational simplex + branch-and-bound + NLA/Gomory cuts (`solver.spc`), bit-blasting (`blast.spc`)
+  + incremental CDCL SAT with LRAT proofs (`sat.spc`), kernel verification (`kernel.spc`), bounded
+  enumeration, quantifier instantiation, native `Seq`/struct invariants/`@owned` blocks, explicit
+  `calc` step fast-paths, and `@prove_exhaustive` via CTFE. Proved bounds checks become
+  `CHECK_PROVER` twins; module and per-item (`DefId`) proof results cache across builds. Then
+  `skip_kept_contracts` empties non-checked contract chains.
 - `check_always_panics`: hard error on user modules (parallel per module).
 - Builds test plan on `--test`.
 

@@ -23,11 +23,13 @@ Contract skipping and fact extraction live in `src/ir/contracts.spc` (outside `s
 
 ### Contract and Spec Sites
 
-- Each `requires`/`ensures`/`decreases`/`invariant`/`assert ... by`/`ghost`/pattern-type check
-  lowers to a `ContractSite` block chain ending in `TM_ASSERT`. `old(e)` lowers to `CT_OLD`
-  (`CT_OLD_RUN` under `-fcontract-checks`); `ghost let`/`ghost x = e` use `CT_GHOST` (`LK_GHOST`,
-  no storage deaths); `forall`/`exists` record `QuantSite` in `quants` (prover reads as one
-  formula; `-fcontract-checks` executes the loop).
+- Each `requires`/`ensures`/`decreases`/`invariant`/`assert ... by`/`calc`/`ghost`/pattern-type
+  check lowers to a `ContractSite` block chain ending in `TM_ASSERT` (`calc` lowers to sequential
+  ghost `ContractSite`s from `CT_CALC`/`CT_CALC_STEP`, tagging step asserts with
+  `ir::ASSERT_CALC_STEP`). `old(e)` lowers to `CT_OLD` (`CT_OLD_RUN` under `-fcontract-checks`);
+  `ghost let`/`ghost x = e` use `CT_GHOST` (`LK_GHOST`, no storage deaths); `forall`/`exists`
+  record `QuantSite` in `quants` (prover reads as one formula; `-fcontract-checks` executes the
+  loop).
 - `src/prove/prove.spc` checks kept bodies before `skip_contracts` (`src/ir/contracts.spc`) empties
   chains to `TM_UNREACHABLE` (unless `-fcontract-checks` or `-fno-prove` for `CT_PATTERN`; ghost
   sites are always skipped). Proved contracts and facts bridge into Core IR and LIR: `entry_ranges`,

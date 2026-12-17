@@ -1720,13 +1720,32 @@ extend Resolver {
         let kind = self.ast.at_const(id).kind;
         switch kind {
             NODE_BLOCK => {
-                // `assert P by { .. }`: a ghost block, then P in its enclosing scope.
+                // `assert P by { .. }` or `calc { .. }`: a ghost block.
                 let (cs, ce) = self.ast.contracts_of(id);
-                let g = (ce > cs) as u32;
-                self.ghost += g;
-                self.resolve_block(id);
-                self.ghost -= g;
-                self.resolve_contracts(id);
+                if ce > cs {
+                    let c = *self.ast.contracts.at(cs as usize);
+                    if c.kind == CT_CALC {
+                        self.ghost += 1;
+                        self.resolve_expr(c.expr);
+                        self.resolve_block(id);
+                        self.ghost -= 1;
+                    } else if is_calc_step(c.kind) {
+                        self.ghost += 1;
+                        self.resolve_block(id);
+                        self.resolve_expr(c.expr);
+                        if c.binder != NODE_NONE {
+                            self.resolve_expr(c.binder);
+                        }
+                        self.ghost -= 1;
+                    } else {
+                        self.ghost += 1;
+                        self.resolve_block(id);
+                        self.ghost -= 1;
+                        self.resolve_contracts(id);
+                    }
+                } else {
+                    self.resolve_block(id);
+                }
             },
             NODE_LET => {
                 let ld = unsafe self.ast.at_const(id).as_data.let_stmt;

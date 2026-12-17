@@ -40335,7 +40335,7 @@ extend Prover {
             return b.block(s.check).term.span;
         }
         let sp = self.site_span(b.module, s);
-        if s.kind != CT_ASSERT {
+        if s.kind != CT_ASSERT && s.kind != CT_CALC && !is_calc_step(s.kind) {
             return sp;
         }
         let a = self.ast_of(b.module);
@@ -40444,7 +40444,9 @@ extend Prover {
         }
         for j in 0..b.contracts.len() {
             let k = b.contracts[j].kind;
-            if k != CT_REQUIRES && k != CT_ENSURES && k != CT_DECREASES && k != CT_GHOST && k != CT_ASSERT {
+            if k != CT_REQUIRES && k != CT_ENSURES && k != CT_DECREASES && k != CT_GHOST && k != CT_ASSERT && k != CT_CALC && !is_calc_step(
+                k,
+            ) {
                 return false;
             }
         }
@@ -44748,6 +44750,112 @@ extend Prover {
         return false;
     }
 
+    // Unfold calls to `target` (1 step via `wnf_one`) inside term `t` for `calc` `by unfold(f)`.
+    fn calc_unfold_term(self: &mut Self, t: u32, target: DefId, depth: u32) u32 {
+        if t == NONE || depth >= 8 {
+            return t;
+        }
+        let x = self.tm.at(t);
+        if x.op == T_CALL {
+            let mut hit = false;
+            let kn = self.tm.num(&x);
+            if kn.is_inline() && !kn.is_negative() {
+                let ck = kn.limb(0);
+                if let Some(d) = self.key_to_def.get(&ck) {
+                    hit = d.module == target.module && d.node == target.node;
+                }
+            }
+            if !hit {
+                if let Some(li) = self.lazy_spec.get(&t) {
+                    let ls = self.lazy_specs[(*li) as usize];
+                    hit = ls.callee.module == target.module && ls.callee.node == target.node;
+                }
+            }
+            if hit {
+                let w = self.wnf_one(t);
+                if w != NONE {
+                    return w;
+                }
+            }
+            if x.b != 0 && kn.is_inline() && !kn.is_negative() {
+                let mut changed = false;
+                let mut nargs = Vector::<u32>::with_capacity(x.b as usize);
+                for j in 0..x.b {
+                    let a = self.tm.args[(x.a + j) as usize];
+                    let na = self.calc_unfold_term(a, target, depth + 1);
+                    if na != a {
+                        changed = true;
+                    }
+                    nargs.push(na);
+                }
+                if changed {
+                    return self.tm.call(kn.limb(0), &nargs, x.w, x.sg);
+                }
+            }
+            return t;
+        }
+        if x.op == T_ADD || x.op == T_SUB || x.op == T_MUL {
+            let na = self.calc_unfold_term(x.a, target, depth + 1);
+            let nb = self.calc_unfold_term(x.b, target, depth + 1);
+            if na != x.a || nb != x.b {
+                return self.tm.arith(x.op, na, nb, x.w, x.sg);
+            }
+        } else if x.op == T_NEG {
+            let na = self.calc_unfold_term(x.a, target, depth + 1);
+            if na != x.a {
+                return self.tm.neg(na, x.w, x.sg);
+            }
+        }
+        return t;
+    }
+
+    // Fast-path verification of a single `calc` step: targeted `by unfold(f)` (1-step WHNF),
+    // `PathFacts::entails`, and rigid `conv_eq` + 1-step e-graph congruence before falling back to SMT.
+    fn prove_calc_step(self: &mut Self, pc: &Vector<u32>, c: u32, unfold_def: DefId, span: tok::Span, me: u32) {
+        if self.over || self.quiet || self.in_static && self.chain_depth == 0 {
+            self.oblige_str(pc, c, OB_GHOST << 56 | me as u64, span, "cannot prove this 'calc' step", "");
+            return;
+        }
+        self.pf.sync(&self.tm, pc);
+        self.steps = self.steps.saturating_add(1 + self.pf.last_work);
+        if self.steps + self.sv.steps <= self.budget {
+            if self.pf.unsat || self.tm.is_true(c) {
+                self.ob_count = self.ob_count.wrapping_add(1);
+                self.ob_proved = true;
+                return;
+            }
+            let mut goal = c;
+            let mut xc = self.tm.at(c);
+            if unfold_def.node != NODE_NONE && (xc.op == T_EQ || xc.op == T_LT || xc.op == T_LE) {
+                let uk = unfold_def.module as u64 << 32 | unfold_def.node as u64;
+                let hidden = self.ast_of(unfold_def.module).attr_of(unfold_def.node, AttrKind::ATTR_OPAQUE) != null && !self.reveal.contains(
+                    &uk,
+                );
+                if !hidden {
+                    let na = self.calc_unfold_term(xc.a, unfold_def, 0);
+                    let nb = self.calc_unfold_term(xc.b, unfold_def, 0);
+                    if na != xc.a || nb != xc.b {
+                        goal = self.tm.cmp(xc.op, na, nb);
+                        xc = self.tm.at(goal);
+                    }
+                }
+            }
+            if self.tm.is_true(goal) || self.pf.entails(&self.tm, goal) {
+                self.ob_count = self.ob_count.wrapping_add(1);
+                self.ob_proved = true;
+                return;
+            }
+            if xc.op == T_EQ && self.conv_eq(xc.a, xc.b, 0, 0) {
+                self.ob_count = self.ob_count.wrapping_add(1);
+                self.ob_proved = true;
+                return;
+            }
+            self.oblige_str(pc, goal, OB_GHOST << 56 | me as u64, span, "cannot prove this 'calc' step", "");
+            return;
+        }
+        self.oblige_str(pc, c, OB_GHOST << 56 | me as u64, span, "cannot prove this 'calc' step", "");
+    }
+
     // The obligation that measure `v` is at least 0 and below `m` (false when either is unknown).
     fn decrease(self: &mut Self, v: u32, m: u32) u32 {
         if v == NONE || m == NONE || !self.tm.is_int(v) || !self.tm.is_int(m) {
@@ -47277,11 +47385,16 @@ extend Prover {
                 );
                 Self::inv_proved(&mut path.pc, &fs);
             }
-            let mut assert_by = false;
-            for j in 0..b.contracts.len() {
-                assert_by = assert_by || b.contracts[j].check == me && b.contracts[j].kind == CT_ASSERT;
+            let calc_step = t.sw_len == ir::ASSERT_CALC_STEP && t.args_len == 0;
+            let mut assert_by = calc_step;
+            if !assert_by {
+                for j in 0..b.contracts.len() {
+                    assert_by = assert_by || b.contracts[j].check == me && b.contracts[j].kind == CT_ASSERT;
+                }
             }
-            if self.in_ghost {
+            if calc_step {
+                self.prove_calc_step(&path.pc, c, t.callee, t.span, me);
+            } else if self.in_ghost {
                 self.oblige_str(
                     &path.pc,
                     c,
@@ -51942,17 +52055,22 @@ fn prove_exhaustive(
     pv: &mut Prover,
     p: &loader::Package,
     keep: &irl::Keep,
-    skip: &Vector<bool>,
+    out: &Vector<bool>,
     reads: &mut Vector<Vector<u64>>,
+    body_reads: *mut Vector<Vector<u64>>,
+    body_held: *mut Vector<bool>,
 ) {
     let mut jobs = Vector::<PJob>::new();
     for k in 0..keep.kept.len() {
         let kb = keep.kept.at(k);
-        if kb.body.blocks_len() != 0 && !skip[kb.body.module as usize] && pv.exhaustive(kb.body.owner) {
+        if !out[k] && pv.exhaustive(kb.body.owner) {
             let job = pv.exhaustive_job(k);
             let rd = pv.take_reads();
             if reads.len() != 0 {
                 reads.index_mut(kb.body.module as usize).extend_copy(&rd);
+            }
+            if body_reads != null {
+                unsafe (*body_reads).index_mut(k).extend_copy(&rd);
             }
             switch job {
                 Some(j) => {
@@ -52029,14 +52147,24 @@ fn prove_exhaustive(
     for j in 0..jobs.len() {
         let mut done = false;
         while c < parts.len() && parts[c].job as usize == j {
+            let jk = jobs[j].k;
             if reads.len() != 0 {
-                let rm = reads.index_mut(keep.kept.at(jobs[j].k).body.module as usize);
+                let rm = reads.index_mut(keep.kept.at(jk).body.module as usize);
                 for i in 0..parts[c].reads.len() {
                     rm.push(parts[c].reads[i] & 0xFFFFFFFFFFFF);
                 }
             }
+            if body_reads != null {
+                let br = unsafe (*body_reads).index_mut(jk);
+                for i in 0..parts[c].reads.len() {
+                    br.push(parts[c].reads[i] & 0xFFFFFFFFFFFF);
+                }
+            }
             if !done && parts[c].at != NO_INPUT {
                 done = true;
+                if body_held != null {
+                    unsafe (*body_held).set(jk, false);
+                }
                 pv.report_part(&jobs[j], &parts[c]);
             }
             c += 1;
@@ -52109,13 +52237,14 @@ pub(package) fn check_module(
         }
         *next = k + 1;
     }
-    let mut skip = Vector::<bool>::with_capacity(p.modules.len());
-    for i in 0..p.modules.len() {
-        skip.push(i != m);
+    let mut out = Vector::<bool>::with_capacity(keep.kept.len());
+    for k in 0..keep.kept.len() {
+        let kb = keep.kept.at(k);
+        out.push(kb.body.blocks_len() == 0 || kb.body.module as usize != m);
     }
     // The language server keeps no proof record: no reads.
     let mut none = Vector::<Vector<u64>>::new();
-    prove_exhaustive(&mut pv, p, keep, &skip, &mut none);
+    prove_exhaustive(&mut pv, p, keep, &out, &mut none, null, null);
     errs.append(pv.errs.index_mut(m));
     return true;
 }
@@ -52176,13 +52305,17 @@ pub(package) fn check_kept(
     keep: &irl::Keep,
     comp: &Vector<u32>,
     skip: &Vector<bool>,
+    skip_body: *const Vector<bool>,
     omi_in: *const Map<u64, bool>,
     held: &mut Vector<bool>,
     facts: &mut Vector<u64>,
     reads: &mut Vector<Vector<u64>>,
+    body_reads: *mut Vector<Vector<u64>>,
+    body_held: *mut Vector<bool>,
     warned: &mut u32,
     lint: &mut loader::ProofLint,
 ) bool {
+    let n = keep.kept.len();
     let mut any_mod = false;
     for m in 0..p.modules.len() {
         if !skip[m] {
@@ -52197,7 +52330,81 @@ pub(package) fn check_kept(
             held.set(m, true);
         }
         facts.clear();
+        if body_reads != null {
+            unsafe (*body_reads).clear();
+            for _k in 0..n {
+                unsafe (*body_reads).push(Vector::<u64>::new());
+            }
+        }
+        if body_held != null {
+            unsafe (*body_held).clear();
+            for _k in 0..n {
+                unsafe (*body_held).push(true);
+            }
+        }
         return true;
+    }
+    // The bodies to prove: of the modules `skip` leaves, those not in `skip_body` and matching `proof_only`.
+    let mut out = Vector::<bool>::with_capacity(n);
+    let mut nq_total: usize = 0;
+    for k in 0..n {
+        let kb = keep.kept.at(k);
+        let mut o = kb.body.blocks_len() == 0 || skip[kb.body.module as usize] || skip_body != null && unsafe (*skip_body)[k];
+        if !o && p.proof_only.len() != 0 {
+            let d = kb.body.owner;
+            o = true;
+            if (d.node & NODE_BODY) == 0 {
+                let sp = unsafe (*p.module_ast_const(d.module)).at_const(d.node).span;
+                let call = p.proof_only[0];
+                o = !(sp.start <= call && call < sp.end);
+                for j in 1..p.proof_only.len() {
+                    o = o && sp.start != p.proof_only[j];
+                }
+            }
+        }
+        if !o {
+            nq_total += 1;
+        }
+        out.push(o);
+    }
+    if nq_total == 0 {
+        let mut any_shell = false;
+        for m in 0..p.modules.len() {
+            if !skip[m] && p.modules.at(m).has_ast {
+                let a = unsafe &*p.module_ast_const(m as ModuleId);
+                for j in 0..a.contracts.len() {
+                    let o = a.contracts.at(j).owner;
+                    if (o & NODE_BODY) == 0 && a.at_const(o).kind == NodeKind::NODE_FUNCTION && a.ext(o).function.body == NODE_NONE {
+                        any_shell = true;
+                        break;
+                    }
+                }
+                if any_shell {
+                    break;
+                }
+            }
+        }
+        if !any_shell {
+            reads.clear();
+            for m in 0..p.modules.len() {
+                reads.push(Vector::<u64>::new());
+                held.set(m, true);
+            }
+            facts.clear();
+            if body_reads != null {
+                unsafe (*body_reads).clear();
+                for _k in 0..n {
+                    unsafe (*body_reads).push(Vector::<u64>::new());
+                }
+            }
+            if body_held != null {
+                unsafe (*body_held).clear();
+                for _k in 0..n {
+                    unsafe (*body_held).push(true);
+                }
+            }
+            return true;
+        }
     }
     let mut deps = Map::<u64, Vector<u64>>::new();
     let impure = impure_consts(p, keep, &mut deps);
@@ -52241,36 +52448,45 @@ pub(package) fn check_kept(
     for _m in 0..p.modules.len() {
         reads.push(Vector::<u64>::new());
     }
-    let n = keep.kept.len();
-    // The bodies to prove: of the modules `skip` leaves, those `proof_only` names when it is set.
-    let mut out = Vector::<bool>::with_capacity(n);
-    for k in 0..n {
-        let kb = keep.kept.at(k);
-        let mut o = kb.body.blocks_len() == 0 || skip[kb.body.module as usize];
-        if !o && p.proof_only.len() != 0 {
-            let d = kb.body.owner;
-            o = true;
-            if (d.node & NODE_BODY) == 0 {
-                let sp = unsafe (*p.module_ast_const(d.module)).at_const(d.node).span;
-                let call = p.proof_only[0];
-                o = !(sp.start <= call && call < sp.end);
-                for j in 1..p.proof_only.len() {
-                    o = o && sp.start != p.proof_only[j];
-                }
-            }
+    if body_reads != null {
+        unsafe (*body_reads).clear();
+        for _k in 0..n {
+            unsafe (*body_reads).push(Vector::<u64>::new());
         }
-        out.push(o);
     }
-    if p.jobs == 1 || n < 2 {
+    if body_held != null {
+        unsafe (*body_held).clear();
+        for _k in 0..n {
+            unsafe (*body_held).push(true);
+        }
+    }
+    if p.jobs == 1 || nq_total < 2 {
         let mut last_m: usize = usize::MAX;
         for k in 0..n {
             if !out[k] {
                 let m = keep.kept.at(k).body.module as usize;
-                if last_m != usize::MAX && last_m != m {
-                    pv.take_reads_into(reads.index_mut(last_m));
+                if body_reads != null || body_held != null {
+                    let e0 = pv.errs.at(m).errors.len();
+                    pv.prove_kept(k);
+                    if body_held != null {
+                        unsafe (*body_held).set(k, pv.errs.at(m).errors.len() == e0);
+                    }
+                    if body_reads != null {
+                        let br = unsafe (*body_reads).index_mut(k);
+                        pv.take_reads_into(br);
+                        if br.len() != 0 {
+                            reads.index_mut(m).extend_copy(br);
+                        }
+                    } else {
+                        pv.take_reads_into(reads.index_mut(m));
+                    }
+                } else {
+                    if last_m != usize::MAX && last_m != m {
+                        pv.take_reads_into(reads.index_mut(last_m));
+                    }
+                    last_m = m;
+                    pv.prove_kept(k);
                 }
-                last_m = m;
-                pv.prove_kept(k);
             }
         }
         if last_m != usize::MAX {
@@ -52357,6 +52573,11 @@ pub(package) fn check_kept(
             wreads.push(wr);
         }
         let wra = wreads.as_mut_ptr() as usize;
+        let bra = if body_reads != null {
+            (unsafe (*body_reads).as_mut_ptr()) as usize
+        } else {
+            0usize
+        };
         if nq != 0 {
             let mut next_q: u64 = 0;
             let qna = ((&mut next_q) as *mut u64) as usize;
@@ -52384,12 +52605,19 @@ pub(package) fn check_kept(
                         }
                         let k = (od[q] & 0xFFFFFFFFu64) as usize;
                         let m = kp.kept.at(k).body.module as usize;
-                        if last_m != usize::MAX && last_m != m {
+                        if bra == 0 && last_m != usize::MAX && last_m != m {
                             w.take_reads_into(wr_c.index_mut(last_m));
                         }
                         last_m = m;
                         let s0 = w.spent;
                         w.prove_kept(k);
+                        if bra != 0 {
+                            let br_k = unsafe &mut *(ptr::from_addr_mut::<Vector<u64>>(bra) + k);
+                            w.take_reads_into(br_k);
+                            if br_k.len() != 0 {
+                                wr_c.index_mut(m).extend_copy(br_k);
+                            }
+                        }
                         if w.errs.at(m).errors.len() != 0 || w.errs.at(m).warns.len() != 0 {
                             unsafe *(ptr::from_addr_mut::<diag::Errors>(oa) + k) = replace(
                                 w.errs.index_mut(m),
@@ -52410,7 +52638,7 @@ pub(package) fn check_kept(
                             );
                         }
                     }
-                    if last_m != usize::MAX {
+                    if bra == 0 && last_m != usize::MAX {
                         w.take_reads_into(wr_c.index_mut(last_m));
                     }
                 },
@@ -52418,6 +52646,9 @@ pub(package) fn check_kept(
         }
         for k in 0..n {
             let m = keep.kept.at(k).body.module as usize;
+            if body_held != null && outs.at(k).errors.len() != 0 {
+                unsafe (*body_held).set(k, false);
+            }
             if outs.at(k).errors.len() != 0 || outs.at(k).warns.len() != 0 {
                 pv.errs.index_mut(m).append(outs.index_mut(k));
             }
@@ -52445,10 +52676,19 @@ pub(package) fn check_kept(
             }
         }
     }
-    prove_exhaustive(&mut pv, p, keep, skip, reads);
+    prove_exhaustive(&mut pv, p, keep, &out, reads, body_reads, body_held);
     for m in 0..p.modules.len() {
         reads.index_mut(m).sort();
         reads.index_mut(m).dedup();
+    }
+    if body_reads != null {
+        for k in 0..n {
+            let br = unsafe (*body_reads).index_mut(k);
+            if br.len() > 1 {
+                br.sort();
+                br.dedup();
+            }
+        }
     }
     lint.spent += pv.spent;
     move_hints(&mut lint.hints, &mut pv.hints);

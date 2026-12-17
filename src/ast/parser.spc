@@ -1232,6 +1232,130 @@ extend Parser {
         return blk;
     }
 
+    // Whether the next tokens start `calc { .. }`: the contextual word `calc` followed by `{`.
+    const fn at_calc_stmt(self: &Self) bool {
+        return self.at_word("calc") && self.current + 1 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::LeftBrace;
+    }
+
+    const fn calc_rel_op(self: &Self) i32 {
+        return switch self.binary_op() {
+            EqualEqual => CALC_OP_EQ as i32,
+            LessThanEqual => CALC_OP_LE as i32,
+            LessThan => CALC_OP_LT as i32,
+            GreaterThanEqual => CALC_OP_GE as i32,
+            GreaterThan => CALC_OP_GT as i32,
+            _ => -1,
+        };
+    }
+
+    // `calc { e0 op1 e1 [by unfold(f) | by rewrite(c, ...) | by { ... }]; ... }`:
+    // outer `NODE_BLOCK` owns `CT_CALC` (`expr = e0`); each statement is a per-step `NODE_BLOCK`
+    // owning `ct_calc_step(op, hint)` (`expr = e_i`, `binder = unfold target or NODE_NONE`).
+    fn parse_calc_stmt(self: &mut Self) NodeId {
+        let calc_at = self.raw_peek().start();
+        self.advance(); // `calc`
+        self.expect(TokenType::LeftBrace, "'{'");
+        self.spec += 1;
+        let e0 = self.parse_binary_level_mode(10, ExpressionGrammar::EXPR_CONDITION);
+        let outer_mark = self.ast.mark();
+        let mut steps: u32 = 0;
+        while !self.check(TokenType::RightBrace) && !self.at_end() {
+            let op_i = self.calc_rel_op();
+            if op_i < 0 {
+                self.error_here("expected '==', '<=', '<', '>=' or '>' to start a 'calc' step");
+                self.advance();
+                continue;
+            }
+            let step_at = self.raw_peek().start();
+            let op_n = Parser::op_tokens(self.binary_op());
+            for _a in 0..op_n {
+                self.advance();
+            }
+            let ei = self.parse_binary_level_mode(10, ExpressionGrammar::EXPR_CONDITION);
+            let mut hint = CALC_HINT_NONE;
+            let mut binder = NODE_NONE;
+            let mut step_blk = NODE_NONE;
+            if self.at_word("by") {
+                self.advance();
+                if self.at_word("unfold") && self.current + 1 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::LeftParen {
+                    hint = CALC_HINT_UNFOLD;
+                    self.advance(); // `unfold`
+                    self.advance(); // `(`
+                    binder = self.parse_binary_level_mode(10, ExpressionGrammar::EXPR_CONDITION);
+                    self.expect(TokenType::RightParen, "')'");
+                    let sm = self.ast.mark();
+                    let sl = self.ast.commit(sm);
+                    step_blk = self.fin(NodeKind::NODE_BLOCK, step_at, NodeAs { block: BlockData { statements: sl } });
+                } else if self.at_word("rewrite") && self.current + 1 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::LeftParen {
+                    hint = CALC_HINT_REWRITE;
+                    self.advance(); // `rewrite`
+                    self.advance(); // `(`
+                    let sm = self.ast.mark();
+                    if !self.check(TokenType::RightParen) {
+                        for _rw in 0..64 {
+                            let rw_start = self.raw_peek().start();
+                            let rw_expr = self.parse_expression();
+                            let rw_stmt = self.fin(
+                                NodeKind::NODE_EXPRESSION_STATEMENT,
+                                rw_start,
+                                NodeAs { single: SingleData { value: rw_expr, semi: true } },
+                            );
+                            self.ast.push(rw_stmt);
+                            if !self.match(TokenType::Comma) || self.check(TokenType::RightParen) {
+                                break;
+                            }
+                        }
+                    }
+                    let sl = self.ast.commit(sm);
+                    self.expect(TokenType::RightParen, "')'");
+                    step_blk = self.fin(NodeKind::NODE_BLOCK, step_at, NodeAs { block: BlockData { statements: sl } });
+                } else if self.check(TokenType::LeftBrace) {
+                    hint = CALC_HINT_BLOCK;
+                    step_blk = self.parse_block();
+                } else {
+                    self.error_here("expected 'unfold(...)', 'rewrite(...)' or '{ ... }' after 'by' in 'calc' step");
+                    let sm = self.ast.mark();
+                    let sl = self.ast.commit(sm);
+                    step_blk = self.fin(NodeKind::NODE_BLOCK, step_at, NodeAs { block: BlockData { statements: sl } });
+                }
+            } else {
+                let sm = self.ast.mark();
+                let sl = self.ast.commit(sm);
+                step_blk = self.fin(NodeKind::NODE_BLOCK, step_at, NodeAs { block: BlockData { statements: sl } });
+            }
+            let _ = self.match(TokenType::Semicolon);
+            let mut scs = Vector::<Contract>::new();
+            scs.push(
+                Contract {
+                    owner: NODE_NONE,
+                    binder: binder,
+                    expr: ei,
+                    kind: ct_calc_step(op_i as u32, hint),
+                    at: step_at,
+                },
+            );
+            self.ast.set_contracts(step_blk, &scs);
+            self.ast.push(step_blk);
+            steps += 1;
+            if steps >= 1024 {
+                self.error_here("too many steps in 'calc' block");
+                break;
+            }
+        }
+        let step_list = self.ast.commit(outer_mark);
+        self.spec -= 1;
+        self.expect(TokenType::RightBrace, "'}'");
+        let _ = self.match(TokenType::Semicolon);
+        if steps == 0 {
+            self.error_here("a 'calc' block needs at least one step");
+        }
+        let blk = self.fin(NodeKind::NODE_BLOCK, calc_at, NodeAs { block: BlockData { statements: step_list } });
+        let mut cs = Vector::<Contract>::new();
+        cs.push(Contract { owner: NODE_NONE, binder: NODE_NONE, expr: e0, kind: CT_CALC, at: calc_at });
+        self.ast.set_contracts(blk, &cs);
+        return blk;
+    }
+
     // Whether the next tokens start a ghost statement: the word `ghost` before `let`, before the name an
     // assignment writes (two names in a row start no other statement), before `unsafe` (a ghost
     // field written through a raw pointer: `ghost unsafe (*n).g = e;`), or before `(*` (`ghost (*p).g = e;`).
@@ -4484,6 +4608,9 @@ extend Parser {
         }
         if self.at_assert_by() {
             return self.parse_assert_by();
+        }
+        if self.at_calc_stmt() {
+            return self.parse_calc_stmt();
         }
         if self.at_ghost_stmt() {
             return self.parse_ghost_stmt();

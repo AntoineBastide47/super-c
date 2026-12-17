@@ -2460,7 +2460,21 @@ pub fn check_all(xs: []u32, dst: []mut u32, arr: &[u32; 8], i: usize, k: usize, 
     let mut warned: u32 = 0;
     let mut lint = loader::ProofLint { spent: 0, hints: Vector::<loader::ProofHint>::new() };
     assert(
-        prv::check_kept(&p, &keep, &comp, &skip, null, &mut held, &mut facts, &mut reads, &mut warned, &mut lint),
+        prv::check_kept(
+            &p,
+            &keep,
+            &comp,
+            &skip,
+            null,
+            null,
+            &mut held,
+            &mut facts,
+            &mut reads,
+            null,
+            null,
+            &mut warned,
+            &mut lint,
+        ),
         "all obligations prove cleanly",
     );
     let mut cbits = Vector::<u64>::new();
