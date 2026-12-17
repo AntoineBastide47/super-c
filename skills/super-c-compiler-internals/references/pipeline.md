@@ -16,8 +16,7 @@ platform_filter           -- @platform/@arch/@when gating: compact items by targ
   |                          index_append indexes the new modules
   |
 resolve + HIR, per module -- resolver::resolve, then hir::lower_module immediately after
-  |                          (parallel frontier under --jobs, serial below 256 KiB of user
-  |                          source: Package::analysis_jobs; HIR = the sugar-keyword desugar)
+  |                          (parallel frontier under --jobs; HIR = the sugar-keyword desugar)
 typecheck, per item       -- type inference, obligations, instance recording; item jobs over
   |                          the schedule graph's components (driver::sched), one checker per
   |                          module under its lease, visibility by the static component rule

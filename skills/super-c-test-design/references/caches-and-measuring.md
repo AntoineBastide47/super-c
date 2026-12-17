@@ -22,9 +22,8 @@
   test builds).
 - Pass `--jobs=1` in tests that spawn one worker per CPU (the suite already runs one test per
   core).
-- To compare serial vs parallel compilation, pad sources to >= 256 KiB (`cli::par_sized`,
-  `Package::analysis_jobs`), pass `--jobs=N` and `cli::NO_JOBSERVER`, and assert the printed
-  worker count.
+- To compare serial vs parallel compilation, pass `--jobs=N` and `cli::NO_JOBSERVER`, and assert
+  the printed worker count.
 
 ## Harness and Platform Rules
 

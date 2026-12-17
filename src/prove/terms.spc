@@ -3795,6 +3795,26 @@ extend HybridU32Map {
         return self.len;
     }
 
+    pub(package) const fn ovf_empty(self: &Self) bool {
+        return self.ovf.len == 0;
+    }
+
+    @always_inline
+    pub(package) const fn remove_fast(self: &mut Self, k: u32) bool {
+        if unlikely(self.ovf.len != 0) {
+            return false;
+        }
+        let ku = k as usize;
+        if likely(ku < self.fast.len()) {
+            let p = unsafe (self.fast.as_mut_ptr() + ku);
+            if unsafe (*p).stamp == self.now {
+                unsafe (*p).stamp = 0;
+                self.len -= 1;
+            }
+        }
+        return true;
+    }
+
     pub(package) const fn clear(self: &mut Self) {
         self.len = 0;
         if self.fast.len() != 0 {

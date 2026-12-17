@@ -663,6 +663,15 @@ pub(package) struct PreludeCarry {
     pub(package) state: Vector<u8>,
     pub(package) ret_attr: Vector<u8>,
     pub(package) dyn_edges: Set<u64>,
+    /// Cached prelude proof-key metadata (populated in `check_prelude`, verified by `prove_mh`
+    /// before reuse in `prove_cached`).
+    pub(package) prove_mh: Vector<u64>,
+    pub(package) prove_nonfn: Vector<u64>,
+    pub(package) prove_shell_h: Vector<u64>,
+    pub(package) prove_shells: Vector<u64>,
+    pub(package) prove_sym_off: Vector<u32>,
+    pub(package) prove_sym_len: Vector<u32>,
+    pub(package) prove_sids: Vector<u64>,
 }
 
 extend ItemMeta as PlainPersist {}
@@ -2399,12 +2408,6 @@ fn parse_source_q(source: &mut String, file: str, bootstrap_tags: bool, recycled
 
 // Package construction + module loading.
 
-/// Parallel analysis pays for itself only past this much user (non-prelude) source. Below it the
-/// worker pool costs about as much CPU as the whole serial compile and saves a few milliseconds of
-/// wall time at most (release build, serial vs parallel: 30 KiB 24 vs 23 ms, 118 KiB 30 vs 25 ms,
-/// 472 KiB 57 vs 36 ms).
-pub(package) const PAR_MIN_USER_BYTES: usize = 262144; // 256 KiB
-
 const fn norm_std_path(p: str) str {
     return if p.starts_with("__std::") {
         p.slice(2, p.len())
@@ -3501,25 +3504,6 @@ extend Package {
             return self.features;
         }
         return cf::close(cf::join(self.features, self.fn_features(m, f)));
-    }
-
-    /// The analysis worker count for this loaded package: `jobs` when the analyzed source is large
-    /// enough for the parallel frontiers to pay for themselves, else 1 (see PAR_MIN_USER_BYTES).
-    pub(package) fn analysis_jobs(self: &Self, jobs: u32) u32 {
-        if jobs == 1 {
-            return 1;
-        }
-        let fenv = full_std_env();
-        let mut bytes: usize = 0;
-        for i in 0..self.modules.len() {
-            if !self.modules.at(i).prelude || full_std_matches(&fenv, &self.modules.at(i).path) {
-                bytes += self.modules.at(i).source.len();
-            }
-        }
-        if bytes < PAR_MIN_USER_BYTES {
-            return 1;
-        }
-        return jobs;
     }
 
     /// Drop @platform-gated items that don't match the build target BEFORE resolution, so inactive code is

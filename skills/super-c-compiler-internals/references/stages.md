@@ -96,9 +96,10 @@ by emission. Per function (`bc_fn`):
   rational simplex + branch-and-bound + NLA/Gomory cuts (`solver.spc`), bit-blasting (`blast.spc`)
   + incremental CDCL SAT with LRAT proofs (`sat.spc`), kernel verification (`kernel.spc`), bounded
   enumeration, quantifier instantiation, native `Seq`/struct invariants/`@owned` blocks, explicit
-  `calc` step fast-paths, and `@prove_exhaustive` via CTFE. Proved bounds checks become
-  `CHECK_PROVER` twins; module and per-item (`DefId`) proof results cache across builds. Then
-  `skip_kept_contracts` empties non-checked contract chains.
+  `calc` step fast-paths (`conv_eq`, bounded `Z[vars]` polynomial normalizer, sound BV shift/OR
+  identities), and `@prove_exhaustive` via CTFE. Proved bounds checks become `CHECK_PROVER` twins;
+  prelude proof metadata carries through `PreludeCarry`, and module and per-item (`DefId`) proof
+  results cache across builds. Then `skip_kept_contracts` empties non-checked contract chains.
 - `check_always_panics`: hard error on user modules (parallel per module).
 - Builds test plan on `--test`.
 

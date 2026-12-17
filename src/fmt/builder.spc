@@ -2070,7 +2070,7 @@ extend Builder {
         self.st.push(self.p.txt("calc {"));
         let body = self.st.len();
         self.st.push(self.p.hardline());
-        self.st.push(self.b_expr(e0));
+        self.st.push(self.b_expr_prec(e0, 10));
         for i in 0..stmts.len {
             let sid = self.list_at(stmts, i);
             let (scs, sce) = unsafe (*self.ast).contracts_of(sid);
@@ -2089,10 +2089,10 @@ extend Builder {
             };
             self.st.push(self.p.hardline());
             self.st.push(self.p.txt(op_s));
-            self.st.push(self.b_expr(sc.expr));
+            self.st.push(self.b_expr_prec(sc.expr, 10));
             if hint == CALC_HINT_UNFOLD && sc.binder != NODE_NONE {
                 self.st.push(self.p.txt(" by unfold("));
-                self.st.push(self.b_expr(sc.binder));
+                self.st.push(self.b_expr_prec(sc.binder, 10));
                 self.st.push(self.p.txt(")"));
             } else if hint == CALC_HINT_REWRITE {
                 self.st.push(self.p.txt(" by rewrite("));

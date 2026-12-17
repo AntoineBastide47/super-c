@@ -559,7 +559,7 @@ fn lint_pass(
     sc: bool,
 ) i32 {
     // Parallel analysis; resolves to 1 on wasm.
-    p.jobs = p.analysis_jobs(bsys::cpu_count());
+    p.jobs = bsys::cpu_count();
     if p.jobs == 1 {
         prt::shutdown(); // parallel loading may have started the pool
     }
@@ -1259,7 +1259,7 @@ fn proof_probe(
     unsafe diag::SILENT = true;
     let mut q = lint_load_over(files, root, alt, std_dir, target, test_build, ovf, ovt);
     if q.ok {
-        q.jobs = q.analysis_jobs(bsys::cpu_count());
+        q.jobs = bsys::cpu_count();
         if q.jobs == 1 {
             prt::shutdown();
         }
@@ -1685,7 +1685,7 @@ const fn simp_same(want: &Vector<SimpRec>, now: &Vector<SimpRec>, f: u32) bool {
 
 // Resolve and type-check `p` as a lint pass does, nothing after: whether it found no error.
 fn simp_check(p: &mut loader::Package, target: i32, ce_steps: u32, ce_mem: u64) bool {
-    p.jobs = p.analysis_jobs(bsys::cpu_count());
+    p.jobs = bsys::cpu_count();
     if p.jobs == 1 {
         prt::shutdown();
     }

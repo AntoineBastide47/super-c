@@ -1068,10 +1068,7 @@ fn emit_closure(
             },
         );
     }
-    p.jobs = p.analysis_jobs(jobs);
-    if p.jobs == 1 && jobs != 1 {
-        prt::shutdown(); // parallel loading may have started the pool
-    }
+    p.jobs = jobs;
     p.cir = &mut cirv;
     let mut rc = run_package(&mut p, topts, "", cx.target, cx.lint, sink);
     if rc == 0 && p.lib_build && !write_exports(&p, srcgen) {

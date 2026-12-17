@@ -1233,6 +1233,184 @@ extend TermMark {
     }
 }
 
+const CALC_POLY_MAX_TERMS: usize = 64;
+const CALC_POLY_MAX_DEG: usize = 8;
+
+struct CalcMono {
+    coeff: i128,
+    deg: u8,
+    vars: [u32; 8],
+}
+
+struct CalcPoly {
+    len: u8,
+    ms: [CalcMono; 64],
+}
+
+fn calc_num_i128(n: &Num) Option<i128> {
+    if n.is_inline() {
+        return Some(n.to_i64_inline());
+    }
+    let neg = n.is_negative();
+    let ext: u64 = pick(neg, u64::MAX, 0u64);
+    let b = n.to_big();
+    for i in 2..NUM_LIMBS {
+        if b.limb(i) != ext {
+            return None;
+        }
+    }
+    let l1 = b.limb(1);
+    if l1 >> 63 != 0 != neg {
+        return None;
+    }
+    let u = b.limb(0) as u128 | l1 as u128 << 64;
+    return Some(u as i128);
+}
+
+const fn calc_mono_zero() CalcMono {
+    return CalcMono { coeff: 0, deg: 0, vars: [0; 8] };
+}
+
+const fn calc_poly_zero() CalcPoly {
+    return CalcPoly { len: 0, ms: [calc_mono_zero(); 64] };
+}
+
+const fn calc_mono_cmp(a: &CalcMono, b: &CalcMono) i32 {
+    if a.deg != b.deg {
+        return pick(a.deg < b.deg, -1, 1);
+    }
+    for i in 0..a.deg as usize {
+        if a.vars[i] != b.vars[i] {
+            return pick(a.vars[i] < b.vars[i], -1, 1);
+        }
+    }
+    return 0;
+}
+
+fn calc_poly_insert(out: &mut CalcPoly, m: CalcMono) bool {
+    if m.coeff == 0 {
+        return true;
+    }
+    let n = out.len as usize;
+    let mut pos: usize = n;
+    for i in 0..n {
+        let c = calc_mono_cmp(&out.ms[i], &m);
+        if c == 0 {
+            let sum = switch out.ms[i].coeff.checked_add(&m.coeff) {
+                Some(v) => v,
+                None => {
+                    return false;
+                },
+            };
+            if sum == 0 {
+                for j in i + 1..n {
+                    out.ms[j - 1] = out.ms[j];
+                }
+                out.len -= 1;
+            } else {
+                out.ms[i].coeff = sum;
+            }
+            return true;
+        }
+        if c > 0 {
+            pos = i;
+            break;
+        }
+    }
+    if n >= CALC_POLY_MAX_TERMS {
+        return false;
+    }
+    let mut j = n;
+    while j > pos {
+        out.ms[j] = out.ms[j - 1];
+        j -= 1;
+    }
+    out.ms[pos] = m;
+    out.len += 1;
+    return true;
+}
+
+fn calc_poly_neg(p: &mut CalcPoly) bool {
+    let z: i128 = 0;
+    for i in 0..p.len as usize {
+        p.ms[i].coeff = (switch z.checked_sub(&p.ms[i].coeff) {
+            Some(v) => v,
+            None => {
+                return false;
+            },
+        });
+    }
+    return true;
+}
+
+fn calc_poly_add_into(dst: &mut CalcPoly, src: &CalcPoly, sign: i128) bool {
+    for i in 0..src.len as usize {
+        let mut m = src.ms[i];
+        m.coeff = (switch m.coeff.checked_mul(&sign) {
+            Some(v) => v,
+            None => {
+                return false;
+            },
+        });
+        if !calc_poly_insert(dst, m) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn calc_poly_mul(a: &CalcPoly, b: &CalcPoly, out: &mut CalcPoly) bool {
+    out.len = 0;
+    for i in 0..a.len as usize {
+        let ma = &a.ms[i];
+        for j in 0..b.len as usize {
+            let mb = &b.ms[j];
+            let da = ma.deg as usize;
+            let db = mb.deg as usize;
+            let d = da + db;
+            if d > CALC_POLY_MAX_DEG {
+                return false;
+            }
+            let c = switch ma.coeff.checked_mul(&mb.coeff) {
+                Some(v) => v,
+                None => {
+                    return false;
+                },
+            };
+            let mut m = calc_mono_zero();
+            m.coeff = c;
+            m.deg = d as u8;
+            let mut ia: usize = 0;
+            let mut ib: usize = 0;
+            let mut k: usize = 0;
+            while ia < da && ib < db {
+                if ma.vars[ia] <= mb.vars[ib] {
+                    m.vars[k] = ma.vars[ia];
+                    ia += 1;
+                } else {
+                    m.vars[k] = mb.vars[ib];
+                    ib += 1;
+                }
+                k += 1;
+            }
+            while ia < da {
+                m.vars[k] = ma.vars[ia];
+                ia += 1;
+                k += 1;
+            }
+            while ib < db {
+                m.vars[k] = mb.vars[ib];
+                ib += 1;
+                k += 1;
+            }
+            if !calc_poly_insert(out, m) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // Reusable flat O(1) epoch-stamped scratch for hot term-id sets/maps in `Prover` (zero hashing/alloc).
 struct ProverScratch {
     nt_stamp: Vector<u16>,
@@ -44809,8 +44987,377 @@ extend Prover {
         return t;
     }
 
+    // Strip a lossless widening cast into exact `int`. Never strips fixed-width casts.
+    const fn calc_strip_wint(self: &Self, mut t: u32) u32 {
+        for _k in 0..4 {
+            let x = self.tm.ref_at(t);
+            if x.op == T_CAST && x.w == W_INT && self.tm.is_int(x.a) {
+                t = x.a;
+            } else {
+                break;
+            }
+        }
+        return t;
+    }
+
+    // Expand an exact integer term into a bounded canonical multivariate polynomial over Z
+    // (<= 64 monomials, max degree 8, checked `i128` coefficients). Fixed-width `T_CAST` and
+    // non-ring operations stay opaque atoms canonicalized by `PathFacts::find`.
+    fn calc_poly_expand(
+        self: &mut Self,
+        t: u32,
+        expand_eq: bool,
+        depth: u32,
+        seen: &mut [u32; 12],
+        seen_len: &mut usize,
+        out: &mut CalcPoly,
+    ) bool {
+        if depth > 12 {
+            return false;
+        }
+        let x = self.tm.at(t);
+        if x.op == T_INT {
+            let c = switch calc_num_i128(self.tm.num_ref(&x)) {
+                Some(v) => v,
+                None => {
+                    return false;
+                },
+            };
+            out.len = 0;
+            if c != 0 {
+                let mut m = calc_mono_zero();
+                m.coeff = c;
+                out.ms[0] = m;
+                out.len = 1;
+            }
+            return true;
+        }
+        if x.op == T_CAST && x.w == W_INT && self.tm.is_int(x.a) {
+            return self.calc_poly_expand(x.a, expand_eq, depth + 1, seen, seen_len, out);
+        }
+        if x.op == T_NEG {
+            if !self.calc_poly_expand(x.a, expand_eq, depth + 1, seen, seen_len, out) {
+                return false;
+            }
+            return calc_poly_neg(out);
+        }
+        if x.op == T_ADD || x.op == T_SUB {
+            if !self.calc_poly_expand(x.a, expand_eq, depth + 1, seen, seen_len, out) {
+                return false;
+            }
+            let mut rhs = calc_poly_zero();
+            if !self.calc_poly_expand(x.b, expand_eq, depth + 1, seen, seen_len, &mut rhs) {
+                return false;
+            }
+            return calc_poly_add_into(out, &rhs, pick(x.op == T_ADD, 1i128, -1i128));
+        }
+        if x.op == T_MUL {
+            let mut lhs = calc_poly_zero();
+            let mut rhs = calc_poly_zero();
+            if !self.calc_poly_expand(x.a, expand_eq, depth + 1, seen, seen_len, &mut lhs) {
+                return false;
+            }
+            if !self.calc_poly_expand(x.b, expand_eq, depth + 1, seen, seen_len, &mut rhs) {
+                return false;
+            }
+            return calc_poly_mul(&lhs, &rhs, out);
+        }
+        let r = self.pf.find(t);
+        let mut cur = r;
+        let mut compound = NONE;
+        for _k in 0..16 {
+            let xm = self.tm.ref_at(cur);
+            if xm.op == T_INT {
+                if let Some(c) = calc_num_i128(self.tm.num_ref(xm)) {
+                    out.len = 0;
+                    if c != 0 {
+                        let mut m = calc_mono_zero();
+                        m.coeff = c;
+                        out.ms[0] = m;
+                        out.len = 1;
+                    }
+                    return true;
+                }
+            }
+            if expand_eq && compound == NONE && cur != t && self.tm.is_int(cur) {
+                let is_ring = xm.op == T_ADD || xm.op == T_SUB || xm.op == T_MUL || xm.op == T_NEG || xm.op == T_CAST && xm.w == W_INT && self.tm.is_int(
+                    xm.a,
+                );
+                if is_ring {
+                    compound = cur;
+                }
+            }
+            let nxt = self.pf.class_next(cur);
+            if nxt == r || nxt == cur {
+                break;
+            }
+            cur = nxt;
+        }
+        if expand_eq && compound != NONE && *seen_len < 12 {
+            let mut in_seen = false;
+            for i in 0..*seen_len {
+                if seen[i] == r {
+                    in_seen = true;
+                    break;
+                }
+            }
+            if !in_seen {
+                let sl = *seen_len;
+                seen[sl] = r;
+                *seen_len = sl + 1;
+                let ok = self.calc_poly_expand(compound, true, depth + 1, seen, seen_len, out);
+                *seen_len = sl;
+                if ok {
+                    return true;
+                }
+            }
+        }
+        out.len = 1;
+        let mut m = calc_mono_zero();
+        m.coeff = 1;
+        m.deg = 1;
+        m.vars[0] = r;
+        out.ms[0] = m;
+        return true;
+    }
+
+    // Check `a op b` (`T_EQ`, `T_LE`, `T_LT`) by normalizing `a - b` in Z[vars].
+    fn calc_poly_check_pass(self: &mut Self, op: u8, a: u32, b: u32, expand_eq: bool) bool {
+        let mut pa = calc_poly_zero();
+        let mut pb = calc_poly_zero();
+        let mut seen: [u32; 12] = [NONE; 12];
+        let mut seen_len: usize = 0;
+        if !self.calc_poly_expand(a, expand_eq, 0, &mut seen, &mut seen_len, &mut pa) {
+            return false;
+        }
+        seen_len = 0;
+        if !self.calc_poly_expand(b, expand_eq, 0, &mut seen, &mut seen_len, &mut pb) {
+            return false;
+        }
+        if !calc_poly_add_into(&mut pa, &pb, -1) {
+            return false;
+        }
+        if op == T_EQ {
+            return pa.len == 0;
+        }
+        let mut upper: i128 = 0;
+        for i in 0..pa.len as usize {
+            let m = &pa.ms[i];
+            if m.deg == 0 {
+                upper = (switch upper.checked_add(&m.coeff) {
+                    Some(v) => v,
+                    None => {
+                        return false;
+                    },
+                });
+            } else {
+                if m.coeff > 0 {
+                    return false;
+                }
+                let mut all_ge1 = true;
+                for j in 0..m.deg as usize {
+                    let v = m.vars[j];
+                    if !self.pf.entails_ge_const(&self.tm, v, 0) {
+                        return false;
+                    }
+                    if all_ge1 && !self.pf.entails_ge_const(&self.tm, v, 1) {
+                        all_ge1 = false;
+                    }
+                }
+                if all_ge1 {
+                    upper = (switch upper.checked_add(&m.coeff) {
+                        Some(v) => v,
+                        None => {
+                            return false;
+                        },
+                    });
+                }
+            }
+        }
+        return if op == T_LE {
+            upper <= 0
+        } else {
+            upper < 0
+        };
+    }
+
+    fn calc_poly_check(self: &mut Self, op: u8, a: u32, b: u32) bool {
+        if self.calc_poly_check_pass(op, a, b, false) {
+            return true;
+        }
+        return self.calc_poly_check_pass(op, a, b, true);
+    }
+
+    // Shift composition: `(x << s1) << s2 == x << s3` and `(x >> s1) >> s2 == x >> s3`
+    // under `0 <= s1`, `0 <= s2`, `s3 < w`, and exact `s1 + s2 == s3`.
+    fn calc_bv_shift_comp(self: &mut Self, nested: u32, single: u32) bool {
+        let xn = self.tm.at(nested);
+        let xs = self.tm.at(single);
+        if xs.op != T_SHL && xs.op != T_SHR {
+            return false;
+        }
+        if xn.op != xs.op || xn.w != xs.w || xn.sg != xs.sg || xs.w <= W_BOOL || exact_w(xs.w) || xs.w > 128 {
+            return false;
+        }
+        let s2 = xn.b;
+        let s3 = xs.b;
+        if !self.tm.is_int(s2) || !self.tm.is_int(s3) {
+            return false;
+        }
+        let w_t = self.tm.int(Num::from_i64(xs.w), W_INT, true);
+        if !self.pf.entails_ge_const(&self.tm, s2, 0) || !self.pf.entails_le(&self.tm, s3, w_t, 1) {
+            return false;
+        }
+        let mut cur = xn.a;
+        for _k in 0..8 {
+            let xi = self.tm.at(cur);
+            if xi.op == xs.op && xi.w == xs.w && xi.sg == xs.sg && self.pf.same(xi.a, xs.a) {
+                let s1 = xi.b;
+                if self.tm.is_int(s1) && self.pf.entails_ge_const(&self.tm, s1, 0) {
+                    let sum = self.tm.arith(T_ADD, s1, s2, W_INT, true);
+                    if self.pf.entails_lin_eq(&self.tm, sum, s3) {
+                        return true;
+                    }
+                }
+            }
+            let nxt = self.pf.class_next(cur);
+            if nxt == xn.a || nxt == cur {
+                break;
+            }
+            cur = nxt;
+        }
+        return false;
+    }
+
+    // Unit shift cancellation: `((1 << k) >> k) == 1` for unsigned fixed-width `w <= 128` under `0 <= k < w`.
+    fn calc_bv_unit_shift(self: &mut Self, sh: u32, one: u32) bool {
+        let x = self.tm.at(sh);
+        if x.op != T_SHR || x.sg || x.w <= W_BOOL || exact_w(x.w) || x.w > 128 {
+            return false;
+        }
+        let one_t = self.tm.int(Num::one(), x.w, false);
+        if !self.pf.entails_lin_eq(&self.tm, one, one_t) {
+            return false;
+        }
+        let k2 = x.b;
+        if !self.tm.is_int(k2) {
+            return false;
+        }
+        let w_t = self.tm.int(Num::from_i64(x.w), W_INT, true);
+        if !self.pf.entails_ge_const(&self.tm, k2, 0) || !self.pf.entails_le(&self.tm, k2, w_t, 1) {
+            return false;
+        }
+        let mut cur = x.a;
+        for _k in 0..8 {
+            let xi = self.tm.at(cur);
+            if xi.op == T_SHL && xi.w == x.w && !xi.sg && self.tm.is_int(xi.b) {
+                if self.pf.entails_lin_eq(&self.tm, xi.a, one_t) && self.pf.entails_lin_eq(&self.tm, xi.b, k2) {
+                    return true;
+                }
+            }
+            let nxt = self.pf.class_next(cur);
+            if nxt == x.a || nxt == cur {
+                break;
+            }
+            cur = nxt;
+        }
+        return false;
+    }
+
+    // Disjoint-bit OR: `(u | v) == u + v` (optionally widened to `int`) for unsigned fixed-width `u, v`
+    // when `PathFacts` entails `(u & v) == 0`.
+    fn calc_bv_disjoint_or(self: &mut Self, bor_t: u32, add_t: u32) bool {
+        let bt = self.calc_strip_wint(bor_t);
+        let at = self.calc_strip_wint(add_t);
+        let xb = self.tm.at(bt);
+        let xa = self.tm.at(at);
+        if xb.op != T_BOR || xb.sg || xb.w <= W_BOOL || exact_w(xb.w) || xb.w > 128 {
+            return false;
+        }
+        if xa.op != T_ADD {
+            return false;
+        }
+        let au = self.calc_strip_wint(xa.a);
+        let av = self.calc_strip_wint(xa.b);
+        let matched = self.pf.same(xb.a, au) && self.pf.same(xb.b, av) || self.pf.same(xb.a, av) && self.pf.same(
+            xb.b,
+            au,
+        );
+        if !matched {
+            return false;
+        }
+        let band = self.tm.arith(T_BAND, xb.a, xb.b, xb.w, false);
+        let zero = self.tm.int(Num::zero(), xb.w, false);
+        return self.pf.entails_eq(&self.tm, band, zero, 0);
+    }
+
+    // Shift distribution over bitwise OR/AND/XOR: `(u bop v) sop k == (u sop k) bop (v sop k)`
+    // under `0 <= k < w` for `sop in {T_SHL, T_SHR}` and `bop in {T_BOR, T_BAND, T_BXOR}`.
+    fn calc_bv_shift_dist(self: &mut Self, sh_t: u32, bit_t: u32, depth: u32) bool {
+        let xs = self.tm.at(sh_t);
+        let xb = self.tm.at(bit_t);
+        if xs.op != T_SHL && xs.op != T_SHR {
+            return false;
+        }
+        if xb.op != T_BOR && xb.op != T_BAND && xb.op != T_BXOR {
+            return false;
+        }
+        if xs.w != xb.w || xs.sg != xb.sg || xs.w <= W_BOOL || exact_w(xs.w) || xs.w > 128 {
+            return false;
+        }
+        let k = xs.b;
+        if !self.tm.is_int(k) {
+            return false;
+        }
+        let w_t = self.tm.int(Num::from_i64(xs.w), W_INT, true);
+        if !self.pf.entails_ge_const(&self.tm, k, 0) || !self.pf.entails_le(&self.tm, k, w_t, 1) {
+            return false;
+        }
+        let mut cur = xs.a;
+        for _k in 0..8 {
+            let xi = self.tm.at(cur);
+            if xi.op == xb.op && xi.w == xs.w && xi.sg == xs.sg {
+                let s1 = self.tm.arith(xs.op, xi.a, k, xs.w, xs.sg);
+                let s2 = self.tm.arith(xs.op, xi.b, k, xs.w, xs.sg);
+                let m11 = self.pf.same(s1, xb.a) || depth == 0 && self.calc_bv_eq(s1, xb.a, 1);
+                let m22 = m11 && (self.pf.same(s2, xb.b) || depth == 0 && self.calc_bv_eq(s2, xb.b, 1));
+                if m22 {
+                    return true;
+                }
+                let m12 = self.pf.same(s1, xb.b) || depth == 0 && self.calc_bv_eq(s1, xb.b, 1);
+                let m21 = m12 && (self.pf.same(s2, xb.a) || depth == 0 && self.calc_bv_eq(s2, xb.a, 1));
+                if m21 {
+                    return true;
+                }
+            }
+            let nxt = self.pf.class_next(cur);
+            if nxt == xs.a || nxt == cur {
+                break;
+            }
+            cur = nxt;
+        }
+        return false;
+    }
+
+    fn calc_bv_eq(self: &mut Self, a: u32, b: u32, depth: u32) bool {
+        if self.calc_bv_shift_comp(a, b) || self.calc_bv_shift_comp(b, a) {
+            return true;
+        }
+        if self.calc_bv_unit_shift(a, b) || self.calc_bv_unit_shift(b, a) {
+            return true;
+        }
+        if self.calc_bv_disjoint_or(a, b) || self.calc_bv_disjoint_or(b, a) {
+            return true;
+        }
+        if self.calc_bv_shift_dist(a, b, depth) || self.calc_bv_shift_dist(b, a, depth) {
+            return true;
+        }
+        return false;
+    }
+
     // Fast-path verification of a single `calc` step: targeted `by unfold(f)` (1-step WHNF),
-    // `PathFacts::entails`, and rigid `conv_eq` + 1-step e-graph congruence before falling back to SMT.
+    // `PathFacts::entails`, rigid `conv_eq` + 1-step e-graph congruence, bounded Z[vars]
+    // polynomial ring normalizer, and sound BV shift/OR identities before falling back to SMT.
     fn prove_calc_step(self: &mut Self, pc: &Vector<u32>, c: u32, unfold_def: DefId, span: tok::Span, me: u32) {
         if self.over || self.quiet || self.in_static && self.chain_depth == 0 {
             self.oblige_str(pc, c, OB_GHOST << 56 | me as u64, span, "cannot prove this 'calc' step", "");
@@ -44849,6 +45396,18 @@ extend Prover {
                 self.ob_count = self.ob_count.wrapping_add(1);
                 self.ob_proved = true;
                 return;
+            }
+            if (xc.op == T_EQ || xc.op == T_LE || xc.op == T_LT) && self.tm.is_int(xc.a) && self.tm.is_int(xc.b) {
+                if self.calc_poly_check(xc.op, xc.a, xc.b) {
+                    self.ob_count = self.ob_count.wrapping_add(1);
+                    self.ob_proved = true;
+                    return;
+                }
+                if xc.op == T_EQ && self.calc_bv_eq(xc.a, xc.b, 0) {
+                    self.ob_count = self.ob_count.wrapping_add(1);
+                    self.ob_proved = true;
+                    return;
+                }
             }
             self.oblige_str(pc, goal, OB_GHOST << 56 | me as u64, span, "cannot prove this 'calc' step", "");
             return;
@@ -52437,11 +52996,109 @@ pub(package) fn check_kept(
     };
     let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
     pv.rd_on = true;
-    let mut all = Vector::<bool>::with_capacity(p.modules.len());
-    for _m in 0..p.modules.len() {
-        all.push(true);
+    // Only lower bodyless interface contract shells (and eagerly build `iface_extends`) when at
+    // least one body to prove or unskipped module can touch an interface, conformance, struct
+    // invariant, `@refines`, drop, indirect call, or callee outside unskipped kept bodies.
+    let mut need_shells = false;
+    for m in 0..p.modules.len() {
+        if !skip[m] && p.modules.at(m).has_ast {
+            let a = unsafe &*p.module_ast_const(m as ModuleId);
+            for j in 0..a.contracts.len() {
+                let o = a.contracts.at(j).owner;
+                if (o & NODE_BODY) == 0 {
+                    let ok = a.at_const(o).kind;
+                    if ok == NodeKind::NODE_STRUCT || ok == NodeKind::NODE_ENUM || ok == NodeKind::NODE_FUNCTION && a.ext(
+                        o,
+                    ).function.body == NODE_NONE {
+                        need_shells = true;
+                        break;
+                    }
+                }
+            }
+            if need_shells {
+                break;
+            }
+        }
     }
-    pv.lower_shells(&mut sh, &all);
+    if !need_shells {
+        for k in 0..n {
+            if out[k] {
+                continue;
+            }
+            let b = &keep.kept.at(k).body;
+            if b.is_generic {
+                need_shells = true;
+                break;
+            }
+            let d = b.owner;
+            if (d.node & NODE_BODY) == 0 && d.module as usize < p.modules.len() && p.modules.at(d.module as usize).has_ast {
+                let a = unsafe &*p.module_ast_const(d.module);
+                if a.valid(d.node) {
+                    if a.attr_of(d.node, AttrKind::ATTR_REFINES) != null {
+                        need_shells = true;
+                        break;
+                    }
+                    let ct = a.container_of(d.node);
+                    if ct != NODE_NONE && (a.at_const(ct).kind == NodeKind::NODE_INTERFACE || a.at_const(ct).kind == NodeKind::NODE_EXTEND && a.ext(
+                        ct,
+                    ).extend_def.interface_type != NODE_NONE) {
+                        need_shells = true;
+                        break;
+                    }
+                }
+            }
+            for bi in 0..b.blocks_len() {
+                let t = b.block_ref(bi as u32).term;
+                if t.kind == ir::TM_DROP {
+                    need_shells = true;
+                    break;
+                }
+                if t.kind == ir::TM_CALL {
+                    if t.iface != TYPE_NONE || t.callee.node == NODE_NONE {
+                        need_shells = true;
+                        break;
+                    }
+                    let cm = t.callee.module as usize;
+                    if cm < skip.len() && skip[cm] {
+                        need_shells = true;
+                        break;
+                    }
+                    if (t.callee.node & NODE_BODY) == 0 {
+                        if !keep.ix.contains_key(&skey_mix(0, t.callee.module as u64 << 32 | t.callee.node as u64)) {
+                            need_shells = true;
+                            break;
+                        }
+                        if cm < p.modules.len() && p.modules.at(cm).has_ast {
+                            let ca = unsafe &*p.module_ast_const(t.callee.module);
+                            if ca.valid(t.callee.node) {
+                                if ca.attr_of(t.callee.node, AttrKind::ATTR_REFINES) != null {
+                                    need_shells = true;
+                                    break;
+                                }
+                                let cct = ca.container_of(t.callee.node);
+                                if cct != NODE_NONE && (ca.at_const(cct).kind == NodeKind::NODE_INTERFACE || ca.at_const(
+                                    cct,
+                                ).kind == NodeKind::NODE_EXTEND && ca.ext(cct).extend_def.interface_type != NODE_NONE) {
+                                    need_shells = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if need_shells {
+                break;
+            }
+        }
+    }
+    if need_shells {
+        let mut all = Vector::<bool>::with_capacity(p.modules.len());
+        for _m in 0..p.modules.len() {
+            all.push(true);
+        }
+        pv.lower_shells(&mut sh, &all);
+    }
     pv.sh = &sh;
     let _ = pv.take_reads();
     reads.clear();
@@ -52506,7 +53163,9 @@ pub(package) fn check_kept(
         // bodies from `order` (heaviest proof/CFG bodies first, tiny facts-only bodies last as
         // fine-grained tail filler so all workers finish together). Concurrent heavy bit-blasts
         // remain bounded by `sh.bits_pool`.
-        sh.iface_extends = pv.ensure_iface_extends();
+        if need_shells {
+            sh.iface_extends = pv.ensure_iface_extends();
+        }
         let mut inv_types = Set::<u64>::new();
         for k in 0..n {
             let kb = &keep.kept.at(k).body;
@@ -52525,17 +53184,7 @@ pub(package) fn check_kept(
                 }
             }
         }
-        let mut outs = Vector::<diag::Errors>::with_capacity(n);
-        let mut fouts = Vector::<Vector<u64>>::with_capacity(n);
-        let mut souts = Vector::<u64>::new();
-        let mut houts = Vector::<Vector<loader::ProofHint>>::with_capacity(n);
-        for _k in 0..n {
-            outs.push(diag::Errors::new());
-            fouts.push(Vector::<u64>::new());
-            houts.push(Vector::<loader::ProofHint>::new());
-        }
-        souts.resize_default(n);
-        let mut order = Vector::<u64>::new();
+        let mut order = Vector::<u64>::with_capacity(nq_total);
         for k in 0..n {
             if !out[k] {
                 let kb = &keep.kept.at(k).body;
@@ -52553,6 +53202,16 @@ pub(package) fn check_kept(
         }
         order.sort();
         let nq = order.len();
+        let mut outs = Vector::<diag::Errors>::with_capacity(nq);
+        let mut fouts = Vector::<Vector<u64>>::with_capacity(nq);
+        let mut souts = Vector::<u64>::new();
+        let mut houts = Vector::<Vector<loader::ProofHint>>::with_capacity(nq);
+        for _q in 0..nq {
+            outs.push(diag::Errors::new());
+            fouts.push(Vector::<u64>::new());
+            houts.push(Vector::<loader::ProofHint>::new());
+        }
+        souts.resize_default(nq);
         let pa = (p as *const loader::Package) as usize;
         let ka = (keep as *const irl::Keep) as usize;
         let ha = ((&sh) as *const Shared) as usize;
@@ -52582,6 +53241,7 @@ pub(package) fn check_kept(
             let mut next_q: u64 = 0;
             let qna = ((&mut next_q) as *mut u64) as usize;
             let doa = ((&order) as *const Vector<u64>) as usize;
+            let single_cut = nworkers * 8;
             dpar::range_with(
                 0..nworkers,
                 dpar::Options { schedule: dpar::Schedule::Dynamic, grain_size: 1 },
@@ -52598,11 +53258,24 @@ pub(package) fn check_kept(
                     }
                     let _ = w.take_reads();
                     let mut last_m: usize = usize::MAX;
+                    let mut q_cur: usize = 0;
+                    let mut q_end: usize = 0;
                     for _i in 0..nq {
-                        let q = (unsafe atomic::add_u64(ptr::from_addr_mut::<u64>(qna), 1, 0)) as usize;
-                        if q >= nq {
-                            break;
+                        if q_cur >= q_end {
+                            let step: u64 = if q_cur < single_cut || nq < single_cut * 2 {
+                                1
+                            } else {
+                                16
+                            };
+                            let q0 = (unsafe atomic::add_u64(ptr::from_addr_mut::<u64>(qna), step, 0)) as usize;
+                            if q0 >= nq {
+                                break;
+                            }
+                            q_cur = q0;
+                            q_end = (q0 + step as usize).min(nq);
                         }
+                        let q = q_cur;
+                        q_cur += 1;
                         let k = (od[q] & 0xFFFFFFFFu64) as usize;
                         let m = kp.kept.at(k).body.module as usize;
                         if bra == 0 && last_m != usize::MAX && last_m != m {
@@ -52619,20 +53292,20 @@ pub(package) fn check_kept(
                             }
                         }
                         if w.errs.at(m).errors.len() != 0 || w.errs.at(m).warns.len() != 0 {
-                            unsafe *(ptr::from_addr_mut::<diag::Errors>(oa) + k) = replace(
+                            unsafe *(ptr::from_addr_mut::<diag::Errors>(oa) + q) = replace(
                                 w.errs.index_mut(m),
                                 diag::Errors::new(),
                             );
                         }
                         if w.facts.len() != 0 {
-                            unsafe *(ptr::from_addr_mut::<Vector<u64>>(fa) + k) = replace(
+                            unsafe *(ptr::from_addr_mut::<Vector<u64>>(fa) + q) = replace(
                                 &mut w.facts,
                                 Vector::<u64>::new(),
                             );
                         }
-                        unsafe *(ptr::from_addr_mut::<u64>(ca) + k) = w.spent - s0;
+                        unsafe *(ptr::from_addr_mut::<u64>(ca) + q) = w.spent - s0;
                         if w.hints.len() != 0 {
-                            unsafe *(ptr::from_addr_mut::<Vector<loader::ProofHint>>(ga) + k) = replace(
+                            unsafe *(ptr::from_addr_mut::<Vector<loader::ProofHint>>(ga) + q) = replace(
                                 &mut w.hints,
                                 Vector::<loader::ProofHint>::new(),
                             );
@@ -52644,16 +53317,25 @@ pub(package) fn check_kept(
                 },
             );
         }
-        for k in 0..n {
+        // Merge in ascending `k` order to preserve exact diagnostic and fact ordering.
+        let mut q_by_k = Vector::<u64>::with_capacity(nq);
+        for q in 0..nq {
+            let k = order[q] & 0xFFFFFFFFu64;
+            q_by_k.push(k << 32 | q as u64);
+        }
+        q_by_k.sort();
+        for qi in 0..nq {
+            let k = (q_by_k[qi] >> 32) as usize;
+            let q = (q_by_k[qi] & 0xFFFFFFFFu64) as usize;
             let m = keep.kept.at(k).body.module as usize;
-            if body_held != null && outs.at(k).errors.len() != 0 {
+            if body_held != null && outs.at(q).errors.len() != 0 {
                 unsafe (*body_held).set(k, false);
             }
-            if outs.at(k).errors.len() != 0 || outs.at(k).warns.len() != 0 {
-                pv.errs.index_mut(m).append(outs.index_mut(k));
+            if outs.at(q).errors.len() != 0 || outs.at(q).warns.len() != 0 {
+                pv.errs.index_mut(m).append(outs.index_mut(q));
             }
-            if fouts.at(k).len() != 0 {
-                pv.facts.extend_copy(fouts.at(k));
+            if fouts.at(q).len() != 0 {
+                pv.facts.extend_copy(fouts.at(q));
             }
         }
         for c in 0..nworkers {
@@ -52663,9 +53345,10 @@ pub(package) fn check_kept(
                 }
             }
         }
-        for k in 0..n {
-            lint.spent += souts[k];
-            move_hints(&mut lint.hints, houts.index_mut(k));
+        for qi in 0..nq {
+            let q = (q_by_k[qi] & 0xFFFFFFFFu64) as usize;
+            lint.spent += souts[q];
+            move_hints(&mut lint.hints, houts.index_mut(q));
         }
         for m in 0..p.modules.len() {
             if pv.errs.at(m).errors.len() > 1 {

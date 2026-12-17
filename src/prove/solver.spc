@@ -2241,6 +2241,8 @@ pub(package) struct Solver {
     eqm_head: HashU64U32, // reusable hash chain for `eq_row_mask`
     eqm_prev: Vector<u32>,
     cc_lend: Vector<u32>,
+    cc_prev_lend: Vector<u32>,
+    cc_k_terms: Vector<u32>,
     cc_fillp: Vector<u32>,
     kuf: KeyFind,
     s_apps: Vector<u32>,
@@ -2445,7 +2447,10 @@ extend Solver {
             }
             return r;
         }
-        return self.implies_bits_inner(tm, hyps, goal, splits);
+        let r = self.implies_bits_inner(tm, hyps, goal, splits);
+        self.kn.reset_inc();
+        self.sat.inc_reset();
+        return r;
     }
 
     fn implies_bits_inner(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32, splits: &Vector<u64>) u8 {
@@ -3388,6 +3393,8 @@ extend Solver {
         vec_decommit_keep(&mut self.ulist, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.ehead, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.cc_lend, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cc_prev_lend, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cc_k_terms, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.cc_fillp, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.edges, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.enext, KEEP, VA_CAP);
@@ -3803,6 +3810,10 @@ extend Solver {
         strict: bool,
     ) bool {
         if sub.len() != 0 && Solver::has_bits(tm, sub) && self.kn.blast_cegar(tm, sub) {
+            if self.bits_pool == null {
+                self.kn.reset_inc();
+                self.sat.inc_reset();
+            }
             // An attempt before a split (no `guess`) has a smaller SAT search: its literals often have a
             // model the split then removes, and a search for that model can take all the steps.
             let cap = pick(guess, SAT_STEPS, SAT_EARLY_STEPS);
@@ -6899,41 +6910,79 @@ extend Solver {
             d0 = d1;
             l0 = l1;
         }
-        // The last build's roots, ending at a literal of these, start these: its terms stay.
-        let old = self.cc_roots.len();
+        // Find the longest matching literal prefix of the previous build: exact extension keeps
+        // everything; partial match rolls back only the diverged tail when `cc_ix` has no overflow.
         let mut start_k: usize = 0;
-        let mut keep = self.cc_valid && old <= self.queue.len();
-        if keep && old != 0 {
-            keep = false;
-            for k in 0..self.cc_lend.len() {
-                if self.cc_lend[k] as usize == old {
-                    keep = true;
-                    start_k = k + 1;
-                    break;
-                }
-            }
-        }
-        if keep {
+        let mut keep = false;
+        let prev_nk = self.cc_prev_lend.len();
+        if self.cc_valid && prev_nk != 0 && self.cc_k_terms.len() == prev_nk {
+            let max_k = prev_nk.min(self.cc_lend.len());
             let qp = self.queue.as_ptr();
             let rp0 = self.cc_roots.as_ptr();
-            let mut j: usize = 0;
-            while j + 4 <= old {
-                let vq = unsafe simd::load_unaligned::<u32, 4>(qp + j);
-                let vr = unsafe simd::load_unaligned::<u32, 4>(rp0 + j);
-                if simd::reduce_or((vq ^ vr).bitcast::<u64, 2>()) != 0 {
-                    keep = false;
+            let mut match_k: usize = 0;
+            let mut prev_r: usize = 0;
+            for k in 0..max_k {
+                let end_r = self.cc_lend[k] as usize;
+                if end_r != self.cc_prev_lend[k] as usize {
                     break;
                 }
-                j += 4;
-            }
-            if keep {
-                while j < old {
-                    if unsafe qp[j] != unsafe rp0[j] {
-                        keep = false;
+                let mut eq_seg = true;
+                let mut j = prev_r;
+                while j + 4 <= end_r {
+                    let vq = unsafe simd::load_unaligned::<u32, 4>(qp + j);
+                    let vr = unsafe simd::load_unaligned::<u32, 4>(rp0 + j);
+                    if simd::reduce_or((vq ^ vr).bitcast::<u64, 2>()) != 0 {
+                        eq_seg = false;
                         break;
                     }
-                    j += 1;
+                    j += 4;
                 }
+                if eq_seg {
+                    while j < end_r {
+                        if unsafe qp[j] != unsafe rp0[j] {
+                            eq_seg = false;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                if !eq_seg {
+                    break;
+                }
+                match_k = k + 1;
+                prev_r = end_r;
+            }
+            if match_k == prev_nk {
+                keep = true;
+                start_k = match_k;
+            } else if match_k > 0 && self.cc_ix.ovf_empty() {
+                let keep_n = self.cc_k_terms[match_k - 1] as usize;
+                let cur_n = self.cc_term.len();
+                for ci in keep_n..cur_n {
+                    let _ = self.cc_ix.remove_fast(self.cc_term[ci]);
+                }
+                self.cc_term.truncate_copy(keep_n);
+                let kn32 = keep_n as u32;
+                while self.cc_consts.len() != 0 && self.cc_consts[self.cc_consts.len() - 1] >= kn32 {
+                    self.cc_consts.truncate_copy(self.cc_consts.len() - 1);
+                }
+                while self.cc_sels.len() != 0 && self.cc_sels[self.cc_sels.len() - 1] >= kn32 {
+                    self.cc_sels.truncate_copy(self.cc_sels.len() - 1);
+                }
+                while self.cc_seq_at.len() != 0 && self.cc_seq_at[self.cc_seq_at.len() - 1] >= kn32 {
+                    self.cc_seq_at.truncate_copy(self.cc_seq_at.len() - 1);
+                }
+                while self.cc_seq_viewa.len() != 0 && self.cc_seq_viewa[self.cc_seq_viewa.len() - 1] >= kn32 {
+                    self.cc_seq_viewa.truncate_copy(self.cc_seq_viewa.len() - 1);
+                }
+                let o_keep = self.ostart[keep_n] as usize;
+                self.ostart.truncate_copy(keep_n + 1);
+                self.olist.truncate_copy(o_keep);
+                self.cc_roots.truncate_copy(self.cc_prev_lend[match_k - 1] as usize);
+                self.cc_prev_lend.truncate_copy(match_k);
+                self.cc_k_terms.truncate_copy(match_k);
+                keep = true;
+                start_k = match_k;
             }
         }
         if !keep {
@@ -6948,6 +6997,8 @@ extend Solver {
             self.ostart.push(0);
             self.olist.clear_copy();
             self.cc_roots.clear_copy();
+            self.cc_prev_lend.clear_copy();
+            self.cc_k_terms.clear_copy();
         }
         let n0 = self.cc_term.len();
         let mut q = n0;
@@ -7018,6 +7069,8 @@ extend Solver {
                 self.cc_valid = false;
                 return false;
             }
+            self.cc_prev_lend.push(self.cc_lend[k]);
+            self.cc_k_terms.push(self.cc_term.len() as u32);
         }
         let n = self.cc_term.len();
         self.ostart.push(self.olist.len() as u32);

@@ -1556,7 +1556,7 @@ extend Kernel {
     pub(package) fn seal_inc(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32) bool {
         self.sk_on = false;
         let old_nh = self.sk_hyps.len();
-        let can_extend = self.sk_inc_on && goal == self.sk_goal && hyps.len() >= old_nh && self.sk.cnf.ends_len < 65536 && hyps.as_slice()[0..old_nh] == self.sk_hyps.as_slice();
+        let can_extend = self.sk_inc_on && (goal == self.sk_goal || self.sk_goal_acts.len() < 12 && self.sk.cnf.ends_len < 16384) && hyps.len() >= old_nh && self.sk.cnf.ends_len < 65536 && hyps.as_slice()[0..old_nh] == self.sk_hyps.as_slice();
         if can_extend {
             for j in old_nh..hyps.len() {
                 if !self.sk.assert(tm, hyps[j], true) {

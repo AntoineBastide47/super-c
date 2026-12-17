@@ -3114,6 +3114,76 @@ extend<'a> CanonHasher<'a> {
             }
         }
     }
+    fn hash_nonfn_module_ast(self: &mut Self) {
+        let a = unsafe &*self.a;
+        if a.nodes.len() == 0 {
+            self.mix_tokens_of(tok::Span::new(0, self.src.len() as u32));
+            return;
+        }
+        let root = a.root;
+        if !self.node_ok(root) || a.at_const(root).kind != NodeKind::NODE_PROGRAM {
+            self.mix_tokens_of(tok::Span::new(0, self.src.len() as u32));
+            return;
+        }
+        let items = a.at_const(root).as_data.program.items;
+        self.mix(0x4E4F4E464E5F3032u64);
+        for i in 0..items.len {
+            let iid = unsafe a.list(items)[i as usize];
+            if !self.node_ok(iid) {
+                continue;
+            }
+            let k = a.at_const(iid).kind;
+            if k == NodeKind::NODE_FUNCTION {
+                let sp = a.at_const(iid).span;
+                if sp.end >= sp.start + 9 && sp.end as usize <= self.src.len() && self.src.slice(
+                    sp.start as usize,
+                    sp.start as usize + 9,
+                ) == "invariant" {
+                    self.mix(0x494E565F464Eu64);
+                    self.hash_fn(iid, true);
+                }
+            } else if k == NodeKind::NODE_EXTEND {
+                let ex = unsafe a.ext(iid).extend_def;
+                self.mix(0x455854454E445F30u64);
+                self.mix(ex.is_unsafe as u64);
+                self.mix_attrs(iid);
+                self.mix_lifetimes(iid);
+                self.mix(ex.generics.len);
+                for g in 0..ex.generics.len {
+                    let gid = unsafe a.list(ex.generics)[g as usize];
+                    if self.node_ok(gid) {
+                        self.mix_tokens_of(a.at_const(gid).span);
+                    }
+                }
+                if self.node_ok(ex.target_type) {
+                    self.mix_tokens_of(a.at_const(ex.target_type).span);
+                }
+                if self.node_ok(ex.interface_type) {
+                    self.mix_tokens_of(a.at_const(ex.interface_type).span);
+                }
+                for j in 0..ex.items.len {
+                    let mid = unsafe a.list(ex.items)[j as usize];
+                    if !self.node_ok(mid) {
+                        continue;
+                    }
+                    if a.at_const(mid).kind == NodeKind::NODE_FUNCTION {
+                        let sp = a.at_const(mid).span;
+                        if sp.end >= sp.start + 9 && sp.end as usize <= self.src.len() && self.src.slice(
+                            sp.start as usize,
+                            sp.start as usize + 9,
+                        ) == "invariant" {
+                            self.mix(0x494E565F4558u64);
+                            self.hash_fn(mid, true);
+                        }
+                    } else {
+                        self.mix_tokens_of(a.at_const(mid).span);
+                    }
+                }
+            } else {
+                self.mix_tokens_of(a.at_const(iid).span);
+            }
+        }
+    }
 }
 
 /// Comment-, whitespace-, and local/parameter-rename-invariant hash of function `fn_node` in `a`.
@@ -3150,4 +3220,18 @@ pub(package) fn canon_module_hash(p: &loader::Package, m: ModuleId) u64 {
     let a = unsafe &*p.module_ast_const(m);
     let src = p.modules[m as usize].source.as_str();
     return canon_ast_module_hash(a, src);
+}
+
+/// Comment- and whitespace-invariant hash of all non-function declarations and struct invariants in
+/// module `m` of package `p` (skips regular function bodies, which `prove_cached` hashes in parallel
+/// via canonical Core IR).
+pub(package) fn canon_nonfn_module_hash(p: &loader::Package, m: ModuleId) u64 {
+    if m as usize >= p.modules.len() || !p.modules[m as usize].has_ast {
+        return 0;
+    }
+    let a = unsafe &*p.module_ast_const(m);
+    let src = p.modules[m as usize].source.as_str();
+    let mut ch = CanonHasher::new(a, src);
+    ch.hash_nonfn_module_ast();
+    return ch.h;
 }

@@ -33,16 +33,138 @@ const fn mix_span_text(h: u64, src: str, sp: tok::Span) u64 {
     return mix(h, 0);
 }
 
-/// Build a `NodeId`-shift-invariant canonical symbol ID for every top-level declaration and
-/// `extend`/`interface` method in `p` (`module << 32 | node -> sym_id`). When `rev` is non-null,
-/// also populates the reverse map (`sym_id -> module << 32 | node`).
-pub(package) fn build_sym_map(p: &loader::Package, mh_id: &Vector<u64>, rev: *mut Map<u64, u64>) Map<u64, u64> {
-    let mut out = Map::<u64, u64>::new();
-    let n = p.modules.len();
-    let mut owner_h = Map::<NodeId, u64>::new();
+/// Flat `NodeId`-shift-invariant canonical symbol ID table (`(module, node) -> sym_id`, 0 if absent).
+/// Indexed directly by `mod_off[m] + node` to avoid hash-map construction and lookups per declaration.
+pub(package) struct SymTable {
+    pub(package) mod_off: Vector<u32>,
+    pub(package) mod_len: Vector<u32>,
+    pub(package) sids: Vector<u64>,
+}
+
+extend SymTable {
+    pub(package) const fn new() SymTable {
+        return SymTable { mod_off: Vector::<u32>::new(), mod_len: Vector::<u32>::new(), sids: Vector::<u64>::new() };
+    }
+
+    pub(package) const fn get(self: &SymTable, m: usize, node: u32) u64 {
+        if m >= self.mod_len.len() || node >= self.mod_len[m] {
+            return 0;
+        }
+        return self.sids[(self.mod_off[m] + node) as usize];
+    }
+
+    pub(package) const fn get_dk(self: &SymTable, dk: u64) u64 {
+        return self.get((dk >> 32) as usize, (dk & 0xFFFFFFFF) as u32);
+    }
+
+    /// Reverse map (`sym_id -> module << 32 | node`), built lazily only when an item cache has `@id s` reads.
+    pub(package) fn build_rev(self: &SymTable) Map<u64, u64> {
+        let mut rev = Map::<u64, u64>::new();
+        let nm = self.mod_len.len();
+        for m in 0..nm {
+            let off = self.mod_off[m] as usize;
+            let len = self.mod_len[m] as usize;
+            let mhi = m as u64 << 32;
+            for node in 1..len {
+                let sid = self.sids[off + node];
+                if sid != 0 {
+                    rev.insert(sid, mhi | node as u64);
+                }
+            }
+        }
+        return rev;
+    }
+}
+
+/// Append one module's canonical symbol IDs into `out_sids`, returning the slot count (`decl_end`).
+pub(package) fn build_sym_mod(a: &Ast, src: str, mh: u64, out_sids: &mut Vector<u64>) u32 {
+    let nb = pick(a.decl_end != 0, a.decl_end as usize, a.nodes.len());
+    let base_off = out_sids.len();
+    out_sids.resize_default(base_off + nb);
+    let mut owner_h = Vector::<u64>::new();
+    owner_h.resize_default(nb);
     let mut seen = Map::<u64, u32>::new();
-    for m in 0..n {
+    // Pass 1: tag methods inside `extend` and `interface` blocks with their owner header text.
+    for id in 1..nb {
+        let nid = id as NodeId;
+        let nd = a.at_const(nid);
+        if nd.kind == NodeKind::NODE_EXTEND {
+            let ex = unsafe a.ext(nid).extend_def;
+            let mut oh = mix(mh, 0x4558545F3031u64);
+            if ex.target_type != NODE_NONE {
+                oh = mix_span_text(oh, src, a.at_const(ex.target_type).span);
+            }
+            if ex.interface_type != NODE_NONE {
+                oh = mix_span_text(oh, src, a.at_const(ex.interface_type).span);
+            }
+            for j in 0..ex.items.len {
+                let mid = unsafe a.list(ex.items)[j as usize];
+                if mid as usize < nb {
+                    owner_h.set(mid as usize, oh);
+                }
+            }
+        } else if nd.kind == NodeKind::NODE_INTERFACE {
+            let it = a.ext(nid).interface_def;
+            let mut oh = mix(mh, 0x4946435F3031u64);
+            let inm = a.item_name(nid);
+            if inm != NODE_NONE {
+                oh = mix_span_text(oh, src, a.at_const(inm).as_data.name.text);
+            }
+            for j in 0..it.items.len {
+                let mid = unsafe a.list(it.items)[j as usize];
+                if mid as usize < nb {
+                    owner_h.set(mid as usize, oh);
+                }
+            }
+        }
+    }
+    // Pass 2: assign deterministic symbol IDs to declarations in source order.
+    for id in 1..nb {
+        let nid = id as NodeId;
+        let nd = a.at_const(nid);
+        let nm = a.item_name(nid);
+        let mut nsp = tok::Span { start: 0, end: 0 };
+        if nm != NODE_NONE && a.valid(nm) && a.at_const(nm).kind == NodeKind::NODE_IDENTIFIER {
+            nsp = a.at_const(nm).as_data.name.text;
+        } else if nd.kind == NodeKind::NODE_LET {
+            let sn = nd.as_data.let_stmt.name;
+            if sn != NODE_NONE && a.valid(sn) && a.at_const(sn).kind == NodeKind::NODE_IDENTIFIER {
+                nsp = a.at_const(sn).as_data.name.text;
+            }
+        } else {
+            continue;
+        }
+        if nsp.end <= nsp.start {
+            continue;
+        }
+        let oh = owner_h[id];
+        let base = mix_span_text(mix(mix(mh, nd.kind as u64), oh), src, nsp);
+        let ord = seen.get(&base).map(|x: &u32| *x).unwrap_or(0);
+        seen.insert(base, ord + 1);
+        let sid = mix(base, ord) | 1;
+        out_sids.set(base_off + id, sid);
+    }
+    return nb as u32;
+}
+
+/// Build a flat `SymTable` for every module in `p`, reusing `p.carry.prove_sids` for prelude modules
+/// when `pre_n > 0`.
+pub(package) fn build_sym_table(p: &loader::Package, mh_id: &Vector<u64>, pre_n: usize) SymTable {
+    let n = p.modules.len();
+    let mut out = SymTable::new();
+    out.mod_off.reserve(n);
+    out.mod_len.reserve(n);
+    let mut start_m: usize = 0;
+    if pre_n > 0 && pre_n <= n && p.carry.prove_sym_off.len() == pre_n && p.carry.prove_sym_len.len() == pre_n {
+        out.mod_off.extend_copy(&p.carry.prove_sym_off);
+        out.mod_len.extend_copy(&p.carry.prove_sym_len);
+        out.sids.extend_copy(&p.carry.prove_sids);
+        start_m = pre_n;
+    }
+    for m in start_m..n {
+        out.mod_off.push(out.sids.len() as u32);
         if !p.modules.at(m).has_ast {
+            out.mod_len.push(0);
             continue;
         }
         let a = unsafe &*p.module_ast_const(m as ModuleId);
@@ -52,69 +174,8 @@ pub(package) fn build_sym_map(p: &loader::Package, mh_id: &Vector<u64>, rev: *mu
         } else {
             m as u64
         };
-        let nb = pick(a.decl_end != 0, a.decl_end as usize, a.nodes.len());
-        owner_h.clear();
-        seen.clear();
-        // Pass 1: tag methods inside `extend` and `interface` blocks with their owner header text.
-        for id in 1..nb {
-            let nid = id as NodeId;
-            let nd = a.at_const(nid);
-            if nd.kind == NodeKind::NODE_EXTEND {
-                let ex = unsafe a.ext(nid).extend_def;
-                let mut oh = mix(mh, 0x4558545F3031u64);
-                if ex.target_type != NODE_NONE {
-                    oh = mix_span_text(oh, src, a.at_const(ex.target_type).span);
-                }
-                if ex.interface_type != NODE_NONE {
-                    oh = mix_span_text(oh, src, a.at_const(ex.interface_type).span);
-                }
-                for j in 0..ex.items.len {
-                    let mid = unsafe a.list(ex.items)[j as usize];
-                    owner_h.insert(mid, oh);
-                }
-            } else if nd.kind == NodeKind::NODE_INTERFACE {
-                let it = a.ext(nid).interface_def;
-                let mut oh = mix(mh, 0x4946435F3031u64);
-                let inm = a.item_name(nid);
-                if inm != NODE_NONE {
-                    oh = mix_span_text(oh, src, a.at_const(inm).as_data.name.text);
-                }
-                for j in 0..it.items.len {
-                    let mid = unsafe a.list(it.items)[j as usize];
-                    owner_h.insert(mid, oh);
-                }
-            }
-        }
-        // Pass 2: assign deterministic symbol IDs to declarations in source order.
-        for id in 1..nb {
-            let nid = id as NodeId;
-            let nd = a.at_const(nid);
-            let nm = a.item_name(nid);
-            let mut nsp = tok::Span { start: 0, end: 0 };
-            if nm != NODE_NONE && a.valid(nm) && a.at_const(nm).kind == NodeKind::NODE_IDENTIFIER {
-                nsp = a.at_const(nm).as_data.name.text;
-            } else if nd.kind == NodeKind::NODE_LET {
-                let sn = nd.as_data.let_stmt.name;
-                if sn != NODE_NONE && a.valid(sn) && a.at_const(sn).kind == NodeKind::NODE_IDENTIFIER {
-                    nsp = a.at_const(sn).as_data.name.text;
-                }
-            } else {
-                continue;
-            }
-            if nsp.end <= nsp.start {
-                continue;
-            }
-            let oh = owner_h.get(&nid).map(|x: &u64| *x).unwrap_or(0);
-            let base = mix_span_text(mix(mix(mh, nd.kind as u64), oh), src, nsp);
-            let ord = seen.get(&base).map(|x: &u32| *x).unwrap_or(0);
-            seen.insert(base, ord + 1);
-            let sid = mix(base, ord) | 1;
-            let dk = m as u64 << 32 | nid as u64;
-            out.insert(dk, sid);
-            if rev != null {
-                unsafe (*rev).insert(sid, dk);
-            }
-        }
+        let nb = build_sym_mod(a, src, mh, &mut out.sids);
+        out.mod_len.push(nb);
     }
     return out;
 }
@@ -182,13 +243,14 @@ pub(package) fn nonfn_mod_hash(p: &loader::Package, m: usize) u64 {
     return h;
 }
 
-pub(package) fn def_key(mh_id: &Vector<u64>, sym_map: *const Map<u64, u64>, d: DefId) u64 {
+pub(package) const fn def_key(mh_id: &Vector<u64>, sym_map: *const SymTable, d: DefId) u64 {
     if d.node == NODE_NONE {
         return 0;
     }
     if sym_map != null && (d.node & NODE_BODY) == 0 {
-        if let Some(s) = unsafe (*sym_map).get(&(d.module as u64 << 32 | d.node as u64)) {
-            return *s;
+        let s = unsafe (*sym_map).get(d.module as usize, d.node);
+        if s != 0 {
+            return s;
         }
     }
     let mh = if d.module as usize < mh_id.len() {
@@ -204,7 +266,7 @@ fn ty_hash_rec(
     m: ModuleId,
     t: TypeId,
     mh_id: &Vector<u64>,
-    sym_map: *const Map<u64, u64>,
+    sym_map: *const SymTable,
     cache: &mut Map<u32, u64>,
     depth: u32,
 ) u64 {
@@ -271,7 +333,7 @@ fn ty_key(
     m: ModuleId,
     t: TypeId,
     mh_id: &Vector<u64>,
-    sym_map: *const Map<u64, u64>,
+    sym_map: *const SymTable,
     cache: &mut Map<u32, u64>,
 ) u64 {
     if t == TYPE_NONE {
@@ -288,7 +350,7 @@ fn hash_const(
     b: &ir::CoreBody,
     c: ir::Constant,
     mh_id: &Vector<u64>,
-    sym_map: *const Map<u64, u64>,
+    sym_map: *const SymTable,
     tcache: &mut Map<u32, u64>,
     mut h: u64,
 ) u64 {
@@ -353,7 +415,7 @@ pub(package) fn body_hash(
     p: &loader::Package,
     b: &ir::CoreBody,
     mh_id: &Vector<u64>,
-    sym_map: *const Map<u64, u64>,
+    sym_map: *const SymTable,
     tcache: &mut Map<u32, u64>,
 ) u64 {
     let mut h = mix(BASIS, def_key(mh_id, sym_map, b.owner));
@@ -590,7 +652,7 @@ fn canon_local(
     next_l: &mut u32,
     tcache: &mut Map<u32, u64>,
     mh_id: &Vector<u64>,
-    sym_map: *const Map<u64, u64>,
+    sym_map: *const SymTable,
     mut h: u64,
 ) u64 {
     if l < fixed {
@@ -620,7 +682,7 @@ fn canon_place(
     next_l: &mut u32,
     tcache: &mut Map<u32, u64>,
     mh_id: &Vector<u64>,
-    sym_map: *const Map<u64, u64>,
+    sym_map: *const SymTable,
     mut h: u64,
     depth: u32,
 ) u64 {
@@ -661,7 +723,7 @@ fn canon_op(
     next_l: &mut u32,
     tcache: &mut Map<u32, u64>,
     mh_id: &Vector<u64>,
-    sym_map: *const Map<u64, u64>,
+    sym_map: *const SymTable,
     mut h: u64,
     depth: u32,
 ) u64 {
@@ -688,7 +750,7 @@ fn canon_rvalue(
     next_l: &mut u32,
     tcache: &mut Map<u32, u64>,
     mh_id: &Vector<u64>,
-    sym_map: *const Map<u64, u64>,
+    sym_map: *const SymTable,
     mut h: u64,
 ) u64 {
     if rv_id == ir::IR_NONE || rv_id as usize >= b.rvalues_len() {
@@ -770,14 +832,17 @@ const fn rel_blk(blk: u32, lo: u32, hi: u32) u32 {
 
 /// Canonical hash of the caller-visible contract surface of `b` (0 when `b` is neither a `spec fn`
 /// nor carries caller-visible `requires`/`ensures`/`old`/`panics if`/`invariant` clauses). Body-only
-/// edits to non-spec functions leave this hash unchanged.
-pub(package) fn contract_hash(
+/// edits to non-spec functions leave this hash unchanged. Reuses caller-owned `lmap`/`seen_cl`
+/// scratch maps to avoid per-body heap allocations.
+pub(package) fn contract_hash_reuse(
     p: &loader::Package,
     b: &ir::CoreBody,
     bh: u64,
     mh_id: &Vector<u64>,
-    sym_map: *const Map<u64, u64>,
+    sym_map: *const SymTable,
     tcache: &mut Map<u32, u64>,
+    lmap: &mut Map<u32, u32>,
+    seen_cl: &mut Set<u64>,
 ) u64 {
     let om = b.owner.module as usize;
     let mut is_spec = false;
@@ -807,8 +872,8 @@ pub(package) fn contract_hash(
         let l = b.local(i);
         h = mix(mix(h, ty_key(p, b.module, l.ty, mh_id, sym_map, tcache)), l.storage as u64 | l.is_mutable as u64 << 8);
     }
-    let mut lmap = Map::<u32, u32>::new();
-    let mut seen_cl = Set::<u64>::new();
+    lmap.clear();
+    seen_cl.clear();
     let mut next_l = fixed;
     let nbb = b.blocks_len() as u32;
     let nst = b.stmts_len();
@@ -828,7 +893,7 @@ pub(package) fn contract_hash(
         let lo = cs.chain;
         let hi = cs.cont.min(nbb);
         h = mix(h, cs.kind as u64 | rel_blk(cs.check, lo, hi) as u64 << 32);
-        h = canon_op(p, b, cs.value, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
+        h = canon_op(p, b, cs.value, fixed, lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
         if lo < hi {
             for bk in lo..hi {
                 let bb = b.block_ref(bk);
@@ -841,17 +906,17 @@ pub(package) fn contract_hash(
                     let st = b.stmt_ref(sidx as u32);
                     h = mix(h, st.kind);
                     if st.kind == ir::ST_ASSIGN {
-                        h = canon_place(p, b, st.place, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
-                        h = canon_rvalue(p, b, st.rvalue, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h);
+                        h = canon_place(p, b, st.place, fixed, lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
+                        h = canon_rvalue(p, b, st.rvalue, fixed, lmap, &mut next_l, tcache, mh_id, sym_map, h);
                     } else {
-                        h = canon_local(p, b, st.a, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h);
+                        h = canon_local(p, b, st.a, fixed, lmap, &mut next_l, tcache, mh_id, sym_map, h);
                     }
                 }
                 let t = bb.term;
                 let tflags = t.kind as u64 | t.is_variadic as u64 << 8 | t.intr as u64 << 16 | t.proved as u64 << 24;
                 h = mix(mix(h, tflags), rel_blk(t.t0, lo, hi));
                 if t.kind == ir::TM_ASSERT || t.kind == ir::TM_SWITCH {
-                    h = canon_op(p, b, t.a, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
+                    h = canon_op(p, b, t.a, fixed, lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
                     if t.kind == ir::TM_SWITCH {
                         h = mix(h, t.sw_len);
                         for k in 0..t.sw_len {
@@ -866,11 +931,11 @@ pub(package) fn contract_hash(
                         }
                     }
                 } else if t.kind == ir::TM_DROP {
-                    h = canon_place(p, b, t.a, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
+                    h = canon_place(p, b, t.a, fixed, lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
                 } else if t.kind == ir::TM_CALL {
                     h = mix(h, def_key(mh_id, sym_map, t.callee));
                     if t.callee.node == NODE_NONE {
-                        h = canon_op(p, b, t.a, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
+                        h = canon_op(p, b, t.a, fixed, lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
                     }
                     h = mix(
                         mix(h, ty_key(p, b.module, t.iface, mh_id, sym_map, tcache)),
@@ -892,7 +957,7 @@ pub(package) fn contract_hash(
                         if idx >= nopol {
                             break;
                         }
-                        h = canon_op(p, b, b.oper_arg(idx), fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
+                        h = canon_op(p, b, b.oper_arg(idx), fixed, lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
                     }
                     h = mix(h, t.dests_len);
                     for j in 0..t.dests_len {
@@ -900,19 +965,7 @@ pub(package) fn contract_hash(
                         if idx >= ndpol {
                             break;
                         }
-                        h = canon_place(
-                            p,
-                            b,
-                            b.dest_arg(idx),
-                            fixed,
-                            &mut lmap,
-                            &mut next_l,
-                            tcache,
-                            mh_id,
-                            sym_map,
-                            h,
-                            0,
-                        );
+                        h = canon_place(p, b, b.dest_arg(idx), fixed, lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
                     }
                 }
             }
@@ -921,10 +974,10 @@ pub(package) fn contract_hash(
                 if qs.entry >= lo && qs.exit <= hi {
                     h = mix(h, rel_blk(qs.entry, lo, hi) as u64 | rel_blk(qs.body, lo, hi) as u64 << 32);
                     h = mix(h, rel_blk(qs.check, lo, hi) as u64 | rel_blk(qs.exit, lo, hi) as u64 << 32);
-                    h = canon_local(p, b, qs.var, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h);
-                    h = canon_op(p, b, qs.lo, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
-                    h = canon_op(p, b, qs.hi, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
-                    h = canon_place(p, b, qs.result, fixed, &mut lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
+                    h = canon_local(p, b, qs.var, fixed, lmap, &mut next_l, tcache, mh_id, sym_map, h);
+                    h = canon_op(p, b, qs.lo, fixed, lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
+                    h = canon_op(p, b, qs.hi, fixed, lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
+                    h = canon_place(p, b, qs.result, fixed, lmap, &mut next_l, tcache, mh_id, sym_map, h, 0);
                     h = mix(h, qs.flags);
                 }
             }

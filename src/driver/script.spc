@@ -3,7 +3,6 @@
 // the command line and the compiler API, which asks for the program's LIR (`lir_out`).
 import stdio;
 import stdlib;
-import driver_shim as shim;
 import std::parallel::runtime as prt;
 import module::loader as loader;
 import ast::ast as *;
@@ -139,12 +138,7 @@ pub(package) fn run_script(o: &ScriptOpts) i32 {
         prt::shutdown(); // parallel loading started the pool; the leak gate needs it gone
     }
     if p.ok {
-        p.jobs = p.analysis_jobs(jobs);
-        if p.jobs == 1 && jobs != 1 {
-            prt::shutdown(); // parallel loading may have started the pool
-            // A serial compile hands its slots back.
-            unsafe shim::sc_jobserver_release_claim();
-        }
+        p.jobs = jobs;
         p.cir = &mut cirv;
         // One process builds a tree at a time, as in a manifest build.
         default_gen_root(&mut p);

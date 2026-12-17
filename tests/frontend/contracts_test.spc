@@ -10776,6 +10776,162 @@ fn main() i32 {
     h::expect_build_errs(b);
 }
 
+// `calc` bounded polynomial ring normalizer (`Z[vars]`) and sound bitvector fast paths
+// (shift composition, unit shift cancellation, disjoint-bit OR, shift distribution) plus
+// negative soundness tests for wrapping arithmetic, signed shifts, and missing guards.
+@test
+fn calc_poly_and_bv_fast_paths_soundness() {
+    let p = cli::proj_new();
+    let src = M"(lemma poly_ring_identities(n: int, p: int, e: int, a: int, b: int, q2: int, r2: int, x0: int, x1: int, y0: int, y1: int)
+    ensures n * (p + e) == n * p + n * e
+    ensures a * (q2 * b + r2) == q2 * (a * b) + r2 * a
+    ensures (x1 * 1000000000000 + x0) * (y1 * 1000000000000 + y0) == x1 * y1 * 1000000000000000000000000 + (x1 * y0 + x0 * y1) * 1000000000000 + x0 * y0
+{
+    calc {
+        n * (p + e)
+        == n * p + n * e;
+    }
+    calc {
+        a * (q2 * b + r2)
+        == q2 * (a * b) + r2 * a;
+    }
+    calc {
+        (x1 * 1000000000000 + x0) * (y1 * 1000000000000 + y0)
+        == x1 * y1 * 1000000000000000000000000 + (x1 * y0 + x0 * y1) * 1000000000000 + x0 * y0;
+    }
+}
+
+lemma poly_eclass_and_ineq(t: int, k: int, d: int, p: int, a: int, b: int, c: int, q: int)
+    requires p == t * k && a >= 0 && c >= 0 && d > 0
+    ensures t * (k - d) == p - t * d
+    ensures a * b <= a * (b + c)
+    ensures q * d < (q + 1) * d
+{
+    calc {
+        t * (k - d)
+        == t * k - t * d;
+        == p - t * d;
+    }
+    calc {
+        a * b
+        <= a * (b + c);
+    }
+    calc {
+        q * d
+        < (q + 1) * d;
+    }
+}
+
+lemma bv_shift_and_or_identities(x: u64, sx: i64, q: u128, a: u64, b: u64, sa: i64, sb: i64, i: usize, u: u64, v: u64)
+    requires a < 64 && b < 64 && a + b < 64 && sa >= 0 && sa < 64 && sb >= 0 && sb < 64 && sa + sb < 64 && i < 127 && (u & v) == 0
+    ensures x << a << b == x << a + b
+    ensures x >> a >> b == x >> a + b
+    ensures sx >> sa >> sb == sx >> sa + sb
+    ensures 1u128 << i >> i == 1
+    ensures (q | 1u128 << i) >> i == (q >> i | 1)
+    ensures (q >> i | 1) << i == (q >> i << i | 1u128 << i)
+    ensures (u | v) as int == u as int + v as int
+{
+    calc {
+        x << a << b
+        == x << a + b;
+    }
+    calc {
+        x >> a >> b
+        == x >> a + b;
+    }
+    calc {
+        sx >> sa >> sb
+        == sx >> sa + sb;
+    }
+    calc {
+        1u128 << i >> i
+        == 1;
+    }
+    calc {
+        (q | 1u128 << i) >> i
+        == (q >> i | 1);
+    }
+    calc {
+        (q >> i | 1) << i
+        == (q >> i << i | 1u128 << i);
+    }
+    calc {
+        (u | v) as int
+        == u as int + v as int;
+    }
+}
+
+lemma bv_shift_alias_eclass(x: u64, k: u64)
+    requires k >= 1 && k < 64
+    ensures x << k - 1 << 1 == x << k
+{
+    let y = x << k - 1;
+    calc {
+        y << 1
+        == x << k;
+    }
+}
+
+fn main() i32 {
+    return 0;
+}
+)";
+    p.mkfile("main.spc", src);
+    let r = p.native_build("", "main.spc");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "valid calc poly ring and BV fast-path identities prove");
+    if !cli::on_wasm() {
+        let f1 = cli::superc_in(p.dir(), "fmt main.spc");
+        assert(f1.ok(), "fmt succeeds on file with calc bitwise/poly steps");
+        let f2 = cli::superc_in(p.dir(), "fmt --check main.spc");
+        assert(f2.ok(), "fmt --check is idempotent on calc bitwise/poly steps");
+        let r2 = p.native_build("", "main.spc");
+        assert(r2.ok(), "formatted calc bitwise/poly steps still parse and prove");
+    }
+    p.free();
+
+    let mut b = cli::Batch::new("", "");
+    b.add(
+        "wrapping u64 add is not equated to exact int sum by calc_poly_check",
+        "lemma bad_wrap(a: u64) ensures a.wrapping_add(1) as int == a as int + 1 { calc { a.wrapping_add(1) as int == a as int + 1; } }\nfn main() i32 { return 0; }\n",
+        "cannot prove",
+    );
+    b.add(
+        "signed unit shift cancellation (1i8 << 7) >> 7 == 1i8 is rejected",
+        "lemma bad_signed_unit() ensures (1i8 << 7) >> 7 == 1i8 { calc { (1i8 << 7) >> 7 == 1i8; } }\nfn main() i32 { return 0; }\n",
+        "cannot prove",
+    );
+    b.add(
+        "disjoint-bit OR without (a & b) == 0 is rejected",
+        "lemma bad_or(u: u64, v: u64) ensures (u | v) as int == u as int + v as int { calc { (u | v) as int == u as int + v as int; } }\nfn main() i32 { return 0; }\n",
+        "cannot prove",
+    );
+    b.add(
+        "strict poly inequality fails when factor may be zero",
+        "lemma bad_strict(q: int, d: int) requires d >= 0 ensures q * d < (q + 1) * d { calc { q * d < (q + 1) * d; } }\nfn main() i32 { return 0; }\n",
+        "cannot prove",
+    );
+    b.add(
+        "non-negative poly inequality fails when factor may be negative",
+        "lemma bad_sign(a: int, b: int, c: int) requires c >= 0 ensures a * b <= a * (b + c) { calc { a * b <= a * (b + c); } }\nfn main() i32 { return 0; }\n",
+        "cannot prove",
+    );
+    b.add(
+        "shift composition fails when sum of shift counts can reach bit width",
+        "lemma bad_shift(x: u64, a: u64, b: u64) requires a <= 32 && b <= 32 ensures x << a << b == x << a + b { calc { x << a << b == x << a + b; } }\nfn main() i32 { return 0; }\n",
+        "cannot prove",
+    );
+    b.add(
+        "shift composition fails when combined shift count does not equal a + b",
+        "lemma bad_shift_sum(x: u64, a: u64, b: u64) requires a < 30 && b < 30 ensures x << a << b == x << a + b + 1 { calc { x << a << b == x << a + b + 1; } }\nfn main() i32 { return 0; }\n",
+        "cannot prove",
+    );
+    h::expect_build_errs(b);
+}
+
 // Per-item (`DefId`) proof caching inside modified modules: editing 1 lemma re-proves only that item,
 // inserting a lemma at line 1 preserves downstream hits, failed items are never cached, and callee
 // contract or transparent spec fn edits invalidate dependents soundly.
