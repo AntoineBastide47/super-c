@@ -1512,3 +1512,389 @@ fn simd_sort_and_is_sorted_in_comptime() {
         "ctfe f64 +0.0 < +subnormal",
     );
 }
+
+const fn adv_unpop(h: &mut Vector<usize>, pos: &mut Vector<usize>, m: &mut usize, v: usize) {
+    let e = h[v];
+    let mut u = v;
+    while u > 1 {
+        let pk = h[u / 2];
+        h[u] = pk;
+        pos[pk] = u;
+        u /= 2;
+    }
+    let mm = *m;
+    h[1] = mm;
+    pos[mm] = 1;
+    h[mm + 1] = e;
+    pos[e] = mm + 1;
+    *m = mm + 1;
+}
+
+// Reverse-pop max-heap keys 0..n that make top-down binary heapsort compare keys 0 and 1 on ~3/8 of pops.
+fn adv_heap_keys(n: usize) Vector<usize> {
+    let mut h = Vector::<usize>::with_capacity(n + 2);
+    h.resize_default(n + 2);
+    let mut pos = Vector::<usize>::with_capacity(n + 2);
+    pos.resize_default(n + 2);
+    let mut m: usize = 2;
+    h[1] = 1;
+    pos[1] = 1;
+    h[2] = 0;
+    pos[0] = 2;
+    while m < n {
+        let x = pos[0];
+        let y = pos[1];
+        let j = x / 2;
+        if (x ^ y) == 1 && j % 4 == 0 && j >= 4 && (x > y && x == m || y >= x && y == m) {
+            let steps: [usize; 6] = [j + 1, j, j + 2, j + 3, j, j];
+            for s in steps {
+                if m < n {
+                    adv_unpop(&mut h, &mut pos, &mut m, s);
+                }
+            }
+            if m < n {
+                adv_unpop(&mut h, &mut pos, &mut m, pos[0]);
+            }
+            if m < n {
+                adv_unpop(&mut h, &mut pos, &mut m, pos[1]);
+            }
+        } else {
+            adv_unpop(&mut h, &mut pos, &mut m, pos[0]);
+            if m < n && (pos[0] ^ pos[1]) != 1 {
+                adv_unpop(&mut h, &mut pos, &mut m, pos[1]);
+            }
+        }
+    }
+    let mut out = Vector::<usize>::with_capacity(n);
+    for i in 1..n + 1 {
+        out.push(h[i]);
+    }
+    return out;
+}
+
+const fn adv_unbreak_patterns(a: &mut Vector<usize>) {
+    let n = a.len();
+    if n < 8 {
+        return;
+    }
+    let mut seed = n as u64;
+    let mut mask: usize = 1;
+    while mask < n && mask <= usize::MAX / 2 {
+        mask = mask << 1;
+    }
+    mask = if mask >= n {
+        mask - 1
+    } else {
+        usize::MAX
+    };
+    let pos = n / 4 * 2;
+    let mut p0: [usize; 3] = [0; 3];
+    let mut p1: [usize; 3] = [0; 3];
+    for i in 0..3usize {
+        seed = seed ^ seed << 13;
+        seed = seed ^ seed >> 7;
+        seed = seed ^ seed << 17;
+        let mut other = seed as usize & mask;
+        if other >= n {
+            other = other % n;
+        }
+        p0[i] = pos - 1 + i;
+        p1[i] = other;
+    }
+    let mut i: usize = 3;
+    while i > 0 {
+        i -= 1;
+        let t = a[p0[i]];
+        a[p0[i]] = a[p1[i]];
+        a[p1[i]] = t;
+    }
+}
+
+const fn adv_partition_lomuto(a: &mut Vector<usize>, pi: usize) usize {
+    let n = a.len();
+    let t0 = a[0];
+    a[0] = a[pi];
+    a[pi] = t0;
+    let piv = a[0];
+    let mut l: usize = 1;
+    while l < n && a[l] < piv {
+        l += 1;
+    }
+    let mut r = n;
+    while l < r && !(a[r - 1] < piv) {
+        r -= 1;
+    }
+    let mut split = l;
+    if l < r {
+        let first = a[l];
+        let mut lt = l;
+        for i in l + 1..r {
+            let is_left = a[i] < piv;
+            a[i - 1] = a[lt];
+            a[lt] = a[i];
+            lt += is_left as usize;
+        }
+        let is_left = first < piv;
+        a[r - 1] = a[lt];
+        a[lt] = first;
+        lt += is_left as usize;
+        split = lt;
+    }
+    let mid = split - 1;
+    let tm = a[0];
+    a[0] = a[mid];
+    a[mid] = tm;
+    return mid;
+}
+
+// Wrap a payload of keys 0..payload_n with inverted ninther/break-patterns/Lomuto layers so PDQSort
+// exhausts `limit` and delivers the exact payload to `pdq_fallback`.
+fn build_pdq_adversary(payload: &Vector<usize>) Vector<usize> {
+    let payload_n = payload.len();
+    let mut total = payload_n;
+    let mut levels: usize = 0;
+    for _ in 0..10 {
+        levels = 64 - (total as u64).leading_zeros() + 1;
+        total = payload_n + 9 * levels;
+    }
+    let mut cur = payload.clone();
+    for k in 1..levels + 1 {
+        let prev_n = cur.len();
+        let len = prev_n + 9;
+        let q = len / 4;
+        let pos: [usize; 9] = [q - 1, q, q + 1, 2 * q - 1, 2 * q, 2 * q + 1, 3 * q - 1, 3 * q, 3 * q + 1];
+        let mut markers = Vector::<usize>::with_capacity(len);
+        for i in 0..len {
+            markers.push(i);
+        }
+        for p in pos {
+            markers[p] = len;
+        }
+        if k == levels {
+            markers[pos[0]] = len + 1;
+        }
+        let mid = adv_partition_lomuto(&mut markers, pos[4]);
+        assert_eq(mid, prev_n);
+        let batch = payload_n + k - 1;
+        let mut next = Vector::<usize>::with_capacity(len);
+        next.resize_default(len);
+        for p in pos {
+            next[p] = batch;
+        }
+        if k == levels {
+            next[pos[0]] = payload_n + levels;
+        }
+        for j in 0..mid {
+            next[markers[j]] = cur[j];
+        }
+        if k < levels {
+            adv_unbreak_patterns(&mut next);
+        }
+        cur = next;
+    }
+    return cur;
+}
+
+static mut ADV_PAIR_CMPS: u64 = 0;
+static mut ADV_TOTAL_CMPS: u64 = 0;
+
+@derive(Copy, Eq)
+struct AdvKey {
+    pub k: usize,
+}
+
+extend AdvKey as Ord {
+    pub fn cmp(self: &AdvKey, other: &AdvKey) i32 {
+        unsafe ADV_TOTAL_CMPS += 1;
+        if self.k == 0 && other.k == 1 || self.k == 1 && other.k == 0 {
+            unsafe ADV_PAIR_CMPS += 1;
+        }
+        return self.k.cmp(&other.k);
+    }
+}
+
+@test
+fn pdq_fallback_avoids_quadratic_pair_comparisons() {
+    let n: usize = 2000;
+    let payload = adv_heap_keys(n);
+    let raw = build_pdq_adversary(&payload);
+    let total = raw.len();
+    let mut v = Vector::<AdvKey>::with_capacity(total);
+    for x in raw.as_slice() {
+        v.push(AdvKey { k: x });
+    }
+    let _ = unsafe sc_lk_stats_enable();
+    let mut before: [u64; 2] = [0, 0];
+    let mut after: [u64; 2] = [0, 0];
+    unsafe {
+        ADV_PAIR_CMPS = 0;
+        ADV_TOTAL_CMPS = 0;
+        sc_lk_counts(&mut before[0]);
+    }
+    v.sort();
+    unsafe sc_lk_counts(&mut after[0]);
+    assert_eq(after[0], before[0]);
+    assert_eq(after[1], before[1]);
+    for i in 1..total {
+        assert(v[i - 1].k <= v[i].k, "adversarial sort result must be sorted");
+    }
+    assert_eq(v[0].k, 0);
+    assert_eq(v[1].k, 1);
+    assert_eq(v[total - 1].k, n + (64 - (total as u64).leading_zeros() + 1));
+    // Binary heapsort fallback compares keys (0, 1) ~3/8 * n (~750) times; Powersort+SymMerge keeps it O(log n).
+    assert(unsafe ADV_PAIR_CMPS < 32, "keys 0 and 1 compared too many times in pdq fallback");
+    // Total comparisons stay O(n log n).
+    assert(unsafe ADV_TOTAL_CMPS < total as u64 * 32, "total comparisons exceeded O(n log n)");
+}
+
+// Exercise `pdq_fallback` inside CTFE: 105 elements (33-element heap payload + 8 steering levels of 9) of a
+// non-primitive struct so `simd_sort_dispatch` is skipped and `sort_pdq` exhausts `limit` at compile time.
+@derive(Copy, Eq)
+struct CtfeKey {
+    pub k: u32,
+}
+
+extend CtfeKey as Ord {
+    pub const fn cmp(self: &CtfeKey, other: &CtfeKey) i32 {
+        if self.k < other.k {
+            return -1;
+        }
+        if self.k > other.k {
+            return 1;
+        }
+        return 0;
+    }
+}
+
+const fn ctfe_pdq_fallback() bool {
+    let raw: [u32; 105] = [
+        28,
+        23,
+        31,
+        22,
+        18,
+        36,
+        26,
+        21,
+        36,
+        33,
+        33,
+        34,
+        34,
+        34,
+        35,
+        35,
+        36,
+        36,
+        37,
+        37,
+        38,
+        38,
+        38,
+        39,
+        39,
+        41,
+        40,
+        40,
+        39,
+        38,
+        36,
+        35,
+        33,
+        5,
+        17,
+        29,
+        37,
+        33,
+        25,
+        19,
+        20,
+        10,
+        2,
+        35,
+        33,
+        30,
+        35,
+        37,
+        36,
+        0,
+        39,
+        40,
+        40,
+        40,
+        35,
+        14,
+        34,
+        13,
+        12,
+        36,
+        3,
+        15,
+        16,
+        27,
+        33,
+        34,
+        34,
+        34,
+        33,
+        35,
+        38,
+        37,
+        38,
+        38,
+        38,
+        37,
+        39,
+        40,
+        40,
+        40,
+        39,
+        39,
+        37,
+        36,
+        36,
+        35,
+        37,
+        33,
+        39,
+        6,
+        34,
+        8,
+        9,
+        11,
+        24,
+        38,
+        1,
+        32,
+        33,
+        34,
+        35,
+        4,
+        37,
+        7,
+        39,
+    ];
+    let mut a: [CtfeKey; 105] = [CtfeKey { k: 0 }; 105];
+    let mut i: usize = 0;
+    while i < 105 {
+        a[i] = CtfeKey { k: raw[i] };
+        i += 1;
+    }
+    a[0..].sort();
+    let mut ok = true;
+    let mut j: usize = 1;
+    while j < 105 {
+        if a[j - 1].k > a[j].k {
+            ok = false;
+        }
+        j += 1;
+    }
+    return ok && a[0].k == 0 && a[1].k == 1 && a[104].k == 41;
+}
+
+const CTFE_PDQ_OK: bool = ctfe_pdq_fallback();
+
+@test
+fn ctfe_sort_hits_pdq_fallback() {
+    assert(CTFE_PDQ_OK, "ctfe pdq_fallback sort");
+}

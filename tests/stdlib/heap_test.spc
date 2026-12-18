@@ -185,3 +185,45 @@ fn operations_meet_the_comparison_bounds() {
     // pop_heap: at most 2 log2(n) comparisons each.
     assert(unsafe CMPS <= 2 * n as u64 * 2 * (lg + 1));
 }
+
+static mut ZERO_PAIR_CMPS: u64 = 0;
+
+struct ZeroKey {
+    pub v: i64,
+}
+
+extend ZeroKey as Eq {
+    pub fn eq(self: &ZeroKey, other: &ZeroKey) bool {
+        return self.v == other.v;
+    }
+}
+
+extend ZeroKey as Ord {
+    pub fn cmp(self: &ZeroKey, other: &ZeroKey) i32 {
+        if self.v == 0 && other.v == 0 {
+            unsafe ZERO_PAIR_CMPS += 1;
+        }
+        return self.v.cmp(&other.v);
+    }
+}
+
+@test
+fn into_sorted_vector_avoids_floyd_quadratic_comparisons() {
+    let n: usize = 2000;
+    let mut v = Vector::<ZeroKey>::with_capacity(n + 2);
+    for _ in 0..n {
+        v.push(ZeroKey { v: 1 });
+    }
+    v.push(ZeroKey { v: 0 });
+    v.push(ZeroKey { v: 0 });
+    let h = heap::BinaryHeap::<ZeroKey>::from_vector(v);
+    unsafe ZERO_PAIR_CMPS = 0;
+    let sorted = h.into_sorted_vector();
+    assert_eq(sorted.len(), n + 2);
+    assert_eq(sorted[0].v, 0);
+    assert_eq(sorted[1].v, 0);
+    assert_eq(sorted[2].v, 1);
+    assert_eq(sorted[n + 1].v, 1);
+    // Floyd sort_heap compares the two minimum keys against each other ~n (~2000) times.
+    assert(unsafe ZERO_PAIR_CMPS < 32);
+}

@@ -289,8 +289,9 @@ extend<T> SliceMut<T> as IndexMut<T, []mut T> {
 // Sorting is pattern-defeating quicksort (Peters, arXiv:2106.05123): insertion sort below 21 elements,
 // a median-of-three or Tukey-ninther pivot, a branchless Lomuto partition with a moving gap for elements
 // up to 96 bytes and a Hoare partition above, an equal-elements partition when the pivot equals the
-// previous one, pattern breaking after an unbalanced partition, and heapsort once the bad partitions
-// exceed log2(n), which bounds the worst case. The stable sort is Powersort (Munro and Wild, ESA 2018)
+// previous one, pattern breaking after an unbalanced partition, and an in-place Powersort fallback once
+// the bad partitions exceed log2(n), which bounds both element and key-byte comparisons in the worst
+// case (primitive SIMD paths keep heapsort since scalar comparisons are O(1)). The stable sort is Powersort (Munro and Wild, ESA 2018)
 // over natural runs (extended to at least 16 elements by insertion sort) with a branchless buffered merge
 // using scratch for half the input; integers in their natural order take a least-significant-digit radix
 // sort instead from 512 elements. The in-place stable sort is blitsort's rotate quicksort (van den Hoven):
@@ -4307,9 +4308,40 @@ lemma elem_le_sub_cf<T, L: SortLess<T>>(s: Seq<T>, pred: int, lo: int, mid: int,
     ensures cell_free::<T>() && L::ordered() ==> elem_le_range::<T, L>(s, pred, lo, mid)
 {}
 
+// Cold in-place fallback for PDQSort after `limit` unbalanced partitions: Powersort + SymMerge over a
+// 4 KiB stack buffer keeps every element to O(log^2 n) comparisons (avoiding heapsort's Theta(n)
+// re-comparisons on variable-length keys) with no heap allocation and O(log n) stack.
+@noinline
+fn pdq_fallback<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L)
+    requires lo <= hi && hi <= v.len()
+    ensures v.view().len() == old(v.view()).len()
+    ensures cell_free::<T>() ==> seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures cell_free::<T>() ==> seq_perm(v.view(), old(v.view()))
+    ensures cell_free::<T>() && L::ordered() ==> seq_sorted_range::<T, L>(v.view(), lo as int, hi as int)
+    panics if true
+{
+    if hi > isize::MAX as usize {
+        pdq_heapsort(v, lo, hi, less);
+        return;
+    }
+    if sizeof(T) == 0 {
+        stable_powersort(v, lo, hi, less, unsafe SliceMut::<T> { ptr: null, len: 0 });
+        return;
+    }
+    let mut stack: [u64; 512] = [0; 512];
+    let buf_ptr = ((&mut stack[0]) as *mut u64) as *mut T;
+    let room: usize = if alignof(T) <= 8 {
+        STABLE_STACK_BYTES / sizeof(T)
+    } else {
+        0
+    };
+    let buf = unsafe SliceMut::<T> { ptr: buf_ptr, len: room };
+    stable_powersort(v, lo, hi, less, buf);
+}
+
 // Pattern-defeating quicksort of `v[lo0..hi0)`. When `has_pred0` is true, `v[pred0]` is a pivot to the
 // left of `lo0` that is not greater than any element in `[lo0, hi0)`. After `limit0` unbalanced
-// partitions the rest is heapsorted.
+// partitions the rest falls back to in-place Powersort (`pdq_fallback`).
 fn sort_pdq<T, L: SortLess<T>>(v: []mut T, lo0: usize, hi0: usize, less: L, has_pred0: bool, pred0: usize, limit0: u32)
     requires lo0 <= hi0 && hi0 <= v.len() && (!has_pred0 || pred0 < lo0)
     requires cell_free::<T>() && L::ordered() && has_pred0 ==> elem_le_range::<T, L>(
@@ -4379,7 +4411,7 @@ fn sort_pdq<T, L: SortLess<T>>(v: []mut T, lo0: usize, hi0: usize, less: L, has_
         }
         if limit == 0 {
             ghost let sb = v.view();
-            pdq_heapsort(v, lo, hi, less);
+            pdq_fallback(v, lo, hi, less);
             pdq_keep_cf::<T, L>(v.view(), sb, s0, lo0 as int, lo as int, hi as int, hi0 as int, has_pred, pred as int);
             pdq_finish_cf::<T, L>(v.view(), lo0 as int, lo as int, hi as int, hi0 as int);
             return;

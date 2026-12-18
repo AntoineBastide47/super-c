@@ -326,7 +326,7 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
         ) ==> seq_sorted(r.view()))
     {
         let mut v = self.into_vector();
-        v.as_mut_slice().sort_heap();
+        v.as_mut_slice().sort();
         return v;
     }
 }
